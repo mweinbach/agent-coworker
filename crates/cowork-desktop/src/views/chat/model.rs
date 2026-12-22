@@ -11,8 +11,11 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use base64::Engine;
 use chrono::{DateTime, Datelike, Local, TimeZone};
+use cowork_protocol::code_mode::{
+    ParsedCodeModeCall, code_mode_parent_item_id, code_mode_root_item_id, extract_code_mode_calls,
+    is_code_mode_tool_name, is_code_mode_wait_tool_name,
+};
 use cowork_protocol::{TurnAttachmentInputPart, TurnReference};
 use rune_kit::diff::{self, FileDiff};
 use serde_json::Value;
@@ -142,7 +145,7 @@ fn looks_like_meeting_notes(path: &str) -> bool {
 }
 
 /// Suggestions only use explicit selections and already-cached root names, never a scan.
-pub(super) fn landing_starter_prompts(
+pub(crate) fn landing_starter_prompts(
     files: &[String],
     root: &[crate::state::WorkspaceFileEntry],
 ) -> impl Iterator<Item = &'static StarterPrompt> {
@@ -230,18 +233,160 @@ fn repeats_native_command(previous: &FeedItem, code: &str) -> bool {
         || serde_json::to_string(&cmd).is_ok_and(|quoted| code.contains(&quoted))
 }
 
+/// Synthetic step ID for one statically parsed call inside a legacy/streaming `codeMode` item.
+/// Single-call scripts reuse `parent_id` so existing disclosure and diff keys stay unchanged.
+pub(super) fn code_mode_step_id(parent_id: &str, index: usize, total: usize) -> String {
+    if total == 1 {
+        parent_id.to_owned()
+    } else {
+        format!("{parent_id}:step:{index}")
+    }
+}
+
+/// Splits a multi-call synthetic `codeMode` step ID (`<parent>:step:<index>`).
+pub(super) fn parse_code_mode_step_id(step_id: &str) -> Option<(&str, usize)> {
+    let (parent, idx) = step_id.rsplit_once(":step:")?;
+    (!parent.is_empty()).then_some((parent, idx.parse().ok()?))
+}
+
+/// Returns `true` when `feed[index + 1..]` (before the next user message) contains at least one
+/// runtime-emitted nested tool item belonging to the `codeMode` item `id`.
+pub(super) fn has_runtime_code_mode_children(feed: &[FeedItem], index: usize, id: &str) -> bool {
+    for item in &feed[index.saturating_add(1)..] {
+        if is_user_message(item) {
+            break;
+        }
+        if let FeedItem::Tool { id: child_id, .. } = item
+            && code_mode_parent_item_id(child_id) == Some(id)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Statically parsed `tools.*(...)` calls for a `codeMode` item that has no runtime-emitted child
+/// tool items (historical transcripts or scripts still streaming their arguments).
+pub(super) fn legacy_code_mode_calls(
+    tool_name: &str,
+    input: &Value,
+    has_runtime_children: bool,
+    developer_mode: bool,
+) -> Vec<ParsedCodeModeCall> {
+    if developer_mode || has_runtime_children || !is_code_mode_tool_name(tool_name) {
+        return Vec::new();
+    }
+    command_script(input)
+        .map(extract_code_mode_calls)
+        .unwrap_or_default()
+}
+
+/// Compact label summarizing distinct tool names parsed from a failed multi-call legacy script.
+pub(super) fn format_parsed_code_mode_summary_name(calls: &[ParsedCodeModeCall]) -> String {
+    let mut names = Vec::new();
+    for call in calls {
+        if !names
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&call.tool_name))
+        {
+            names.push(call.tool_name.clone());
+        }
+    }
+    match names.as_slice() {
+        [] => "Code Mode".to_string(),
+        [one] => humanize_tool_name(one),
+        [first, second] => format!(
+            "{} + {}",
+            humanize_tool_name(first),
+            humanize_tool_name(second)
+        ),
+        [first, rest @ ..] => format!("{} + {} more", humanize_tool_name(first), rest.len()),
+    }
+}
+
+fn is_code_mode_wait_hidden(
+    feed: &[FeedItem],
+    index: usize,
+    input: &Value,
+    output: Option<&Value>,
+    status: ToolRunStatus,
+) -> bool {
+    if matches!(status, ToolRunStatus::Failed | ToolRunStatus::Declined) {
+        return false;
+    }
+    if input.get("terminate") == Some(&Value::Bool(true)) {
+        return false;
+    }
+    let out_status = output.and_then(|o| o.get("status")).and_then(Value::as_str);
+    if out_status == Some("cancelled") {
+        return false;
+    }
+    if status == ToolRunStatus::Completed && out_status == Some("running") {
+        return true;
+    }
+    let Some(cell_id) = json_str(input, &["cellId", "cell_id"]) else {
+        return false;
+    };
+    for (cm_index, item) in feed[..index].iter().enumerate().rev() {
+        if is_user_message(item) {
+            break;
+        }
+        if let FeedItem::Tool {
+            id: cm_id,
+            tool_name,
+            output: cm_output,
+            ..
+        } = item
+            && is_code_mode_tool_name(tool_name)
+            && cm_output
+                .as_ref()
+                .and_then(|o| json_str(o, &["cellId", "cell_id"]))
+                == Some(cell_id)
+        {
+            return has_runtime_code_mode_children(feed, cm_index, cm_id);
+        }
+    }
+    false
+}
+
 /// Newest first, so checking the displayed page need not walk earlier history.
 pub(super) fn displayable_indices(
     feed: &[FeedItem],
     developer_mode: bool,
 ) -> impl Iterator<Item = usize> + Clone {
+    // Children always appear after their parent `codeMode` item, so walking newest-first sees
+    // every emitted child before reaching its parent without an upfront scan of the full feed.
+    let mut code_mode_parents_with_children: HashSet<&str> = HashSet::new();
     feed.iter()
         .enumerate()
         .rev()
         .filter_map(move |(index, item)| {
+            if let FeedItem::Tool { id, .. } = item
+                && let Some(parent_id) = code_mode_parent_item_id(id)
+            {
+                code_mode_parents_with_children.insert(parent_id);
+            }
             let visible = match item {
                 FeedItem::Todos { .. } => false,
                 FeedItem::Log { .. } | FeedItem::System { .. } => developer_mode,
+                FeedItem::Tool {
+                    id,
+                    tool_name,
+                    status,
+                    ..
+                } if !developer_mode && is_code_mode_tool_name(tool_name) => {
+                    matches!(status, ToolRunStatus::Failed | ToolRunStatus::Declined)
+                        || !code_mode_parents_with_children.contains(id.as_str())
+                }
+                FeedItem::Tool {
+                    tool_name,
+                    input,
+                    output,
+                    status,
+                    ..
+                } if !developer_mode && is_code_mode_wait_tool_name(tool_name) => {
+                    !is_code_mode_wait_hidden(feed, index, input, output.as_ref(), *status)
+                }
                 FeedItem::Tool {
                     tool_name,
                     input,
@@ -281,49 +426,9 @@ pub(super) fn select_feed_window(
 pub(super) enum ChatRenderItem {
     Row(usize),
     ActivityGroup(ActivityGroup),
-    /// The "Worked for 1m 14s" line that folds a turn's steps and interim notes.
-    WorkHeader(TurnWork),
-    /// The hairline between a finished turn's folded work and its final answer.
-    WorkDivider(String),
 }
 
-/// A turn's work: everything between the user's message and the final answer.
-/// A live turn's work stays open by default; a finished turn's folds away.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct TurnWork {
-    pub id: String,
-    pub started_at_ms: i64,
-    /// When the final answer began. `None` while the turn is live.
-    pub ended_at_ms: Option<i64>,
-}
-
-impl TurnWork {
-    pub fn is_live(&self) -> bool {
-        self.ended_at_ms.is_none()
-    }
-
-    pub fn default_open(&self) -> bool {
-        self.is_live()
-    }
-
-    /// "Worked for 1m 14s", or "Working for 12s" while live (just "Working" under a second).
-    pub fn label(&self, now_ms: i64) -> String {
-        let end = self.ended_at_ms.unwrap_or(now_ms);
-        let elapsed = if self.started_at_ms > 0 {
-            (end - self.started_at_ms).max(0)
-        } else {
-            0
-        };
-        match (self.is_live(), elapsed >= 1000) {
-            (true, true) => format!("Working for {}", format_duration_compact(elapsed)),
-            (true, false) => "Working".to_string(),
-            (false, true) => format!("Worked for {}", format_duration_compact(elapsed)),
-            (false, false) => "Worked for less than a second".to_string(),
-        }
-    }
-}
-
-fn is_user_message(item: &FeedItem) -> bool {
+pub(super) fn is_user_message(item: &FeedItem) -> bool {
     matches!(
         item,
         FeedItem::Message {
@@ -331,148 +436,6 @@ fn is_user_message(item: &FeedItem) -> bool {
             ..
         }
     )
-}
-
-/// Folds each turn's steps and interim notes under one "Worked for" line.
-///
-/// A finished turn whose final answer follows its last step becomes
-/// `[header, (work…), divider, answer…]`, with the work present only while the header is open.
-/// The live trailing turn keeps its rows in place under a "Working for" header. Turns without
-/// steps, and finished turns that never reached an answer, render unchanged so a failure and
-/// its Retry stay in view.
-pub(super) fn fold_turn_work(
-    feed: &[FeedItem],
-    items: Vec<ChatRenderItem>,
-    thread_busy: bool,
-    is_open: impl Fn(&str, bool) -> bool,
-) -> Vec<ChatRenderItem> {
-    let mut out = Vec::with_capacity(items.len() + 4);
-    let mut turn: Vec<ChatRenderItem> = Vec::new();
-    // The user message that opened the current turn, if it is on this page.
-    let mut opener: Option<usize> = None;
-    let mut iter = items.into_iter().peekable();
-    loop {
-        let next = iter.next();
-        let boundary = match &next {
-            None => true,
-            Some(ChatRenderItem::Row(i)) => is_user_message(&feed[*i]),
-            Some(_) => false,
-        };
-        if !boundary {
-            turn.extend(next);
-            continue;
-        }
-        let trailing = next.is_none();
-        let live = trailing && thread_busy;
-        fold_one_turn(
-            feed,
-            opener,
-            std::mem::take(&mut turn),
-            live,
-            &is_open,
-            &mut out,
-        );
-        match next {
-            Some(item @ ChatRenderItem::Row(i)) => {
-                opener = Some(i);
-                out.push(item);
-            }
-            _ => break,
-        }
-    }
-    out
-}
-
-fn fold_one_turn(
-    feed: &[FeedItem],
-    opener: Option<usize>,
-    turn: Vec<ChatRenderItem>,
-    live: bool,
-    is_open: &impl Fn(&str, bool) -> bool,
-    out: &mut Vec<ChatRenderItem>,
-) {
-    let last_step = turn
-        .iter()
-        .rposition(|item| matches!(item, ChatRenderItem::ActivityGroup(_)));
-    let Some(last_step) = last_step else {
-        out.extend(turn);
-        return;
-    };
-    let first_index = |item: &ChatRenderItem| match item {
-        ChatRenderItem::Row(i) => Some(*i),
-        ChatRenderItem::ActivityGroup(g) => g.indices.first().copied(),
-        _ => None,
-    };
-    // A turn cut by the pager still dates from the user message before it.
-    let opener = opener.or_else(|| {
-        let first = turn.iter().find_map(first_index)?;
-        feed[..first].iter().rposition(is_user_message)
-    });
-    let id_source = opener
-        .or_else(|| turn.iter().find_map(first_index))
-        .map(|i| item_id(&feed[i]).to_string())
-        .unwrap_or_default();
-    let started_at_ms = opener
-        .or_else(|| turn.iter().find_map(first_index))
-        .map_or(0, |i| item_timestamp_ms(&feed[i]));
-    let id = format!("work-{id_source}");
-
-    if live {
-        let work = TurnWork {
-            id,
-            started_at_ms,
-            ended_at_ms: None,
-        };
-        let open = is_open(&work.id, work.default_open());
-        out.push(ChatRenderItem::WorkHeader(work));
-        if open {
-            out.extend(turn);
-        } else {
-            out.extend(turn.into_iter().filter(|item| {
-                matches!(item, ChatRenderItem::Row(i) if html_render_ref(&feed[*i]).is_some())
-            }));
-        }
-        return;
-    }
-
-    let answer = turn.iter().rposition(|item| {
-        matches!(item, ChatRenderItem::Row(i) if matches!(
-            feed[*i],
-            FeedItem::Message { role: FeedMessageRole::Assistant, .. }
-        ))
-    });
-    let Some(answer) = answer.filter(|&a| a > last_step) else {
-        out.extend(turn);
-        return;
-    };
-    let ChatRenderItem::Row(answer_index) = turn[answer] else {
-        unreachable!("the answer position was matched as a row");
-    };
-    let work = TurnWork {
-        id,
-        started_at_ms,
-        ended_at_ms: Some(item_timestamp_ms(&feed[answer_index])),
-    };
-    let open = is_open(&work.id, work.default_open());
-    let divider = ChatRenderItem::WorkDivider(work.id.clone());
-    out.push(ChatRenderItem::WorkHeader(work));
-    let mut turn = turn;
-    let tail = turn.split_off(answer);
-    let mut visible_renders = Vec::new();
-    let mut folded = Vec::with_capacity(turn.len());
-    for item in turn {
-        if matches!(item, ChatRenderItem::Row(i) if html_render_ref(&feed[i]).is_some()) {
-            visible_renders.push(item);
-        } else {
-            folded.push(item);
-        }
-    }
-    if open {
-        out.extend(folded);
-    }
-    out.push(divider);
-    out.extend(visible_renders);
-    out.extend(tail);
 }
 
 /// A nonempty run of reasoning and tool steps in display order. Indices need not be
@@ -506,34 +469,93 @@ impl ActivityGroup {
         })
     }
 
+    #[cfg(test)]
     pub fn current_action(&self, feed: &[FeedItem]) -> String {
-        match self.active_tool(feed) {
-            Some(FeedItem::Tool { tool_name, .. }) => live_phrase(step_kind(tool_name), tool_name),
+        self.current_action_for_mode(feed, false)
+    }
+
+    pub(super) fn current_action_for_mode(
+        &self,
+        feed: &[FeedItem],
+        developer_mode: bool,
+    ) -> String {
+        let active = self.indices.iter().rev().copied().find(|&i| {
+            matches!(
+                feed[i],
+                FeedItem::Tool {
+                    status: ToolRunStatus::Pending | ToolRunStatus::Running,
+                    ..
+                }
+            )
+        });
+        match active.map(|i| (i, &feed[i])) {
+            Some((
+                index,
+                FeedItem::Tool {
+                    id,
+                    tool_name,
+                    input,
+                    ..
+                },
+            )) => {
+                let has_children = has_runtime_code_mode_children(feed, index, id);
+                let parsed = legacy_code_mode_calls(tool_name, input, has_children, developer_mode);
+                if let Some(last) = parsed.last() {
+                    live_phrase(step_kind(&last.tool_name), &last.tool_name)
+                } else {
+                    live_phrase(step_kind(tool_name), tool_name)
+                }
+            }
             _ => "Thinking".to_string(),
         }
     }
 
+    #[cfg(test)]
     pub fn summary_label(&self, feed: &[FeedItem]) -> String {
-        let steps: Vec<_> = self
-            .items(feed)
-            .filter_map(|item| {
-                let FeedItem::Tool {
-                    tool_name,
-                    input,
-                    status,
-                    ..
-                } = item
-                else {
-                    return None;
-                };
+        self.summary_label_for_mode(feed, false)
+    }
+
+    pub(super) fn summary_label_for_mode(&self, feed: &[FeedItem], developer_mode: bool) -> String {
+        let mut steps = Vec::new();
+        for &index in &self.indices {
+            let FeedItem::Tool {
+                id,
+                tool_name,
+                input,
+                status,
+                ..
+            } = &feed[index]
+            else {
+                continue;
+            };
+            let has_children = has_runtime_code_mode_children(feed, index, id);
+            let parsed = legacy_code_mode_calls(tool_name, input, has_children, developer_mode);
+            if parsed.is_empty() {
                 let kind = step_kind(tool_name);
-                Some(StepFact {
+                steps.push(StepFact {
                     kind,
                     status: *status,
                     name: step_name(kind, tool_name, input),
-                })
-            })
-            .collect();
+                });
+            } else if parsed.len() > 1
+                && matches!(status, ToolRunStatus::Failed | ToolRunStatus::Declined)
+            {
+                steps.push(StepFact {
+                    kind: StepKind::Other,
+                    status: *status,
+                    name: Some(format_parsed_code_mode_summary_name(&parsed)),
+                });
+            } else {
+                for call in parsed {
+                    let kind = step_kind(&call.tool_name);
+                    steps.push(StepFact {
+                        kind,
+                        status: *status,
+                        name: step_name(kind, &call.tool_name, &call.input),
+                    });
+                }
+            }
+        }
         if steps.is_empty() {
             "Thought".to_string()
         } else {
@@ -596,7 +618,10 @@ fn chat_runs<'a>(
 }
 
 fn activity_disclosure(feed: &[FeedItem], indices: &[usize]) -> (String, bool) {
-    let id = format!("activity-{}", item_id(&feed[indices[0]]));
+    let id = format!(
+        "activity-{}",
+        code_mode_root_item_id(item_id(&feed[indices[0]]))
+    );
     let failed = indices.iter().any(|&i| {
         matches!(
             feed[i],
@@ -946,9 +971,6 @@ pub(super) fn tool_subject(tool_name: &str, input: &Value) -> String {
         "waitforagent" | "wait_for_agent" => json_str(input, &["agentId", "id", "target"])
             .map(str::to_string)
             .unwrap_or_default(),
-        "visualize" => json_str(input, &["title"])
-            .map(str::to_string)
-            .unwrap_or_default(),
         _ if cowork_protocol::html_render::is_html_render_tool_name(tool_name)
             || cowork_protocol::html_render::is_html_preview_tool_name(tool_name) =>
         {
@@ -1017,7 +1039,7 @@ pub fn step_kind(tool_name: &str) -> StepKind {
         "todowrite" | "todo_write" | "update_plan" | "updateplan" => StepKind::Plan,
         "spawnagent" | "spawn_agent" => StepKind::Subagent,
         "waitforagent" | "wait_for_agent" => StepKind::WaitAgent,
-        "toolsearch" | "tool_search" | "codemode" | "code_mode" | "visualize" | "html_render"
+        "toolsearch" | "tool_search" | "codemode" | "code_mode" | "html_render"
         | "html_preview" => StepKind::Other,
         _ if cowork_protocol::html_render::is_html_render_tool_name(tool_name)
             || cowork_protocol::html_render::is_html_preview_tool_name(tool_name) =>
@@ -1309,21 +1331,46 @@ pub fn tool_line_stats(
 }
 
 /// Sums [`tool_line_stats`] over a group's tools: the `+N −N` at the end of its summary.
-pub(super) fn group_line_stats<'a>(items: impl Iterator<Item = &'a FeedItem>) -> (usize, usize) {
+pub(super) fn group_line_stats(
+    feed: &[FeedItem],
+    indices: &[usize],
+    developer_mode: bool,
+) -> (usize, usize) {
     let mut total = (0, 0);
-    for item in items {
-        if let FeedItem::Tool {
+    for &index in indices {
+        let FeedItem::Tool {
+            id,
             tool_name,
             input,
             output,
             diff,
             ..
-        } = item
-            && let Some((added, removed)) =
+        } = &feed[index]
+        else {
+            continue;
+        };
+        let parsed = legacy_code_mode_calls(
+            tool_name,
+            input,
+            has_runtime_code_mode_children(feed, index, id),
+            developer_mode,
+        );
+        if parsed.is_empty() {
+            if let Some((added, removed)) =
                 tool_line_stats(tool_name, input, output.as_ref(), diff.as_deref())
-        {
-            total.0 += added;
-            total.1 += removed;
+            {
+                total.0 += added;
+                total.1 += removed;
+            }
+        } else {
+            for call in parsed {
+                if let Some((added, removed)) =
+                    tool_line_stats(&call.tool_name, &call.input, None, None)
+                {
+                    total.0 += added;
+                    total.1 += removed;
+                }
+            }
         }
     }
     total
@@ -1392,7 +1439,7 @@ pub fn command_script(input: &Value) -> Option<&str> {
     json_str(input, &["code", "source"])
 }
 
-/// Formatted source code extracted from a `codeMode` or `visualize` tool call.
+/// Formatted source code extracted from a `codeMode` or `html_render` tool call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCodePreview<'a> {
     pub label: &'static str,
@@ -1400,7 +1447,7 @@ pub struct ToolCodePreview<'a> {
     pub code: Cow<'a, str>,
 }
 
-/// Extracts unescaped code/markup from `codeMode` or `visualize` inputs for bounded preview.
+/// Extracts unescaped code/markup from `codeMode` or `html_render` inputs for bounded preview.
 pub fn tool_code_preview<'a>(tool_name: &str, input: &'a Value) -> Option<ToolCodePreview<'a>> {
     let lower = tool_name.to_ascii_lowercase();
     match lower.as_str() {
@@ -1422,35 +1469,6 @@ pub fn tool_code_preview<'a>(tool_name: &str, input: &'a Value) -> Option<ToolCo
                 code: Cow::Borrowed(html),
             })
         }
-        "visualize" => {
-            if let Some(js) = json_str(input, &["javascript"]) {
-                return Some(ToolCodePreview {
-                    label: "JavaScript",
-                    lang: "javascript",
-                    code: Cow::Borrowed(js),
-                });
-            }
-            if let Some(html) = json_str(input, &["html"]) {
-                let is_svg = html.trim_start().starts_with("<svg")
-                    || html.contains("<svg ")
-                    || html.contains("<svg>");
-                return Some(ToolCodePreview {
-                    label: if is_svg { "SVG" } else { "HTML" },
-                    lang: if is_svg { "xml" } else { "html" },
-                    code: Cow::Borrowed(html),
-                });
-            }
-            if let Some(chart) = input.get("chart").filter(|v| !v.is_null())
-                && let Ok(pretty) = serde_json::to_string_pretty(chart)
-            {
-                return Some(ToolCodePreview {
-                    label: "Chart",
-                    lang: "json",
-                    code: Cow::Owned(pretty),
-                });
-            }
-            None
-        }
         _ => None,
     }
 }
@@ -1470,6 +1488,66 @@ fn shell_script<S: AsRef<str>>(argv: &[S]) -> Option<&str> {
         .then_some(script.as_ref())
 }
 
+/// Splits a shell-quoted command string into POSIX words (single/double quotes and backslash
+/// escapes), returning `None` on an unclosed quote or trailing backslash.
+fn split_posix_shell_words(input: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            c if c.is_whitespace() => {
+                if in_token {
+                    words.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            '\'' => {
+                in_token = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => current.push(c),
+                    }
+                }
+            }
+            '"' => {
+                in_token = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => match chars.next()? {
+                            '\n' => {}
+                            c @ ('"' | '\\' | '$' | '`') => current.push(c),
+                            c => {
+                                current.push('\\');
+                                current.push(c);
+                            }
+                        },
+                        c => current.push(c),
+                    }
+                }
+            }
+            '\\' => {
+                let escaped = chars.next()?;
+                if escaped != '\n' {
+                    in_token = true;
+                    current.push(escaped);
+                }
+            }
+            c => {
+                in_token = true;
+                current.push(c);
+            }
+        }
+    }
+    if in_token {
+        words.push(current);
+    }
+    Some(words)
+}
+
 /// Codex sends a shell-quoted string; other tools send argv. Unwrap only a
 /// standalone shell invocation. Keep the original text for ordinary commands.
 pub fn command_line(input: &Value) -> Option<String> {
@@ -1477,7 +1555,7 @@ pub fn command_line(input: &Value) -> Option<String> {
         Value::String(s) => {
             let s = s.trim();
             if command_shell(s.split_whitespace().next()?)
-                && let Some(argv) = shlex::split(s)
+                && let Some(argv) = split_posix_shell_words(s)
                 && let Some(script) = shell_script(&argv)
             {
                 script.to_string()
@@ -2650,7 +2728,11 @@ pub(super) fn attachment_display_info_meta(
         (AttachmentCategory::Image, "Image attachment")
     } else if matches!(ext.as_str(), "csv") {
         (AttachmentCategory::Spreadsheet, "CSV spreadsheet")
-    } else if matches!(ext.as_str(), "xlsx" | "xls" | "ods") || lower_mime.contains("spreadsheet") {
+    } else if matches!(
+        ext.as_str(),
+        "xlsx" | "xlsm" | "xlam" | "xlsb" | "xls" | "xla" | "ods"
+    ) || lower_mime.contains("spreadsheet")
+    {
         (AttachmentCategory::Spreadsheet, "Spreadsheet")
     } else if ext == "pdf" || lower_mime == "application/pdf" {
         (AttachmentCategory::Pdf, "PDF document")
@@ -2693,8 +2775,8 @@ pub fn attachment_display_info(part: &TurnAttachmentInputPart) -> AttachmentDisp
     } = part
         && mime_type.starts_with("image/")
     {
-        info.decoded_image_bytes = base64::engine::general_purpose::STANDARD
-            .decode(content_base64.trim())
+        info.decoded_image_bytes = data_encoding::BASE64
+            .decode(content_base64.trim().as_bytes())
             .ok();
     }
     info
@@ -2994,14 +3076,11 @@ pub fn classify_tool_source(tool_name: &str, input: &Value) -> ToolSourceKind {
             server: humanize_mcp_server_name(server),
         };
     }
-    if lower == "visualize"
-        || cowork_protocol::html_render::is_html_render_tool_name(tool_name)
+    if cowork_protocol::html_render::is_html_render_tool_name(tool_name)
         || cowork_protocol::html_render::is_html_preview_tool_name(tool_name)
         || (matches!(lower.as_str(), "codemode" | "code_mode")
             && json_str(input, &["code"]).is_some_and(|code| {
-                code.contains("tools.visualize(")
-                    || code.contains("tools.html_render(")
-                    || code.contains("tools.html_preview(")
+                code.contains("tools.html_render(") || code.contains("tools.html_preview(")
             }))
     {
         return ToolSourceKind::Visualize;
@@ -3294,114 +3373,6 @@ mod tests {
             assert_eq!(group.is_retryable, !busy);
             assert!(!should_show_working_placeholder(&f, &visible, busy));
         }
-    }
-
-    #[test]
-    fn finished_turns_fold_their_work_above_the_answer() {
-        use crate::{demo_reasoning, demo_text, demo_tool};
-        use FeedMessageRole::{Assistant, User};
-
-        let read = |id: &str, at| {
-            demo_tool(
-                id,
-                "read",
-                ToolRunStatus::Completed,
-                json!({"path":"Cargo.toml"}),
-                None,
-                at,
-            )
-        };
-        let f = [
-            demo_text("u1", User, "Check status", 1_000),
-            demo_reasoning("r1", "Checking crate layout", 2_000),
-            demo_text("a1", Assistant, "Looking at Cargo.toml now.", 3_000),
-            read("t1", 4_000),
-            demo_text("a2", Assistant, "All dependencies look good.", 75_000),
-            demo_text("u2", User, "Thanks", 80_000),
-            demo_text("a3", Assistant, "Anytime.", 81_000),
-            demo_text("u3", User, "Look again", 90_000),
-            read("t2", 91_000),
-        ];
-        let (visible, _) = select_feed_window(&f, false, f.len());
-        let shape = |rows: &[ChatRenderItem]| -> Vec<String> {
-            rows.iter()
-                .map(|r| match r {
-                    ChatRenderItem::Row(i) => item_id(&f[*i]).to_string(),
-                    ChatRenderItem::ActivityGroup(g) => g.id.clone(),
-                    ChatRenderItem::WorkHeader(w) => format!("header:{}", w.id),
-                    ChatRenderItem::WorkDivider(id) => format!("divider:{id}"),
-                })
-                .collect()
-        };
-
-        // Settled: the first turn folds to its answer; the reply-only turn and the turn that
-        // never answered render as before.
-        let closed = fold_turn_work(
-            &f,
-            build_chat_render_items(&f, &visible, false),
-            false,
-            |_, d| d,
-        );
-        assert_eq!(
-            shape(&closed),
-            [
-                "u1",
-                "header:work-u1",
-                "divider:work-u1",
-                "a2",
-                "u2",
-                "a3",
-                "u3",
-                "activity-t2"
-            ]
-        );
-        let ChatRenderItem::WorkHeader(work) = &closed[1] else {
-            panic!("the header follows the user message");
-        };
-        assert_eq!(work.label(0), "Worked for 1m 14s");
-
-        // Opened, the folded steps and interim note reappear between header and divider.
-        let open = fold_turn_work(
-            &f,
-            build_chat_render_items(&f, &visible, false),
-            false,
-            |_, _| true,
-        );
-        assert_eq!(
-            shape(&open)[..7],
-            [
-                "u1",
-                "header:work-u1",
-                "activity-r1",
-                "a1",
-                "activity-t1",
-                "divider:work-u1",
-                "a2"
-            ]
-        );
-
-        // Live: the trailing turn keeps its steps in view under a ticking header.
-        let live = fold_turn_work(
-            &f,
-            build_chat_render_items(&f, &visible, true),
-            true,
-            |_, d| d,
-        );
-        assert_eq!(shape(&live)[6..], ["u3", "header:work-u3", "activity-t2"]);
-        let ChatRenderItem::WorkHeader(work) = &live[7] else {
-            panic!("the live header follows the user message");
-        };
-        assert_eq!(work.label(103_000), "Working for 13s");
-
-        // A page that starts mid-turn still dates the work from its user message.
-        let (page, _) = select_feed_window(&f[..5], false, 3);
-        let cut = fold_turn_work(
-            &f,
-            build_chat_render_items(&f, &page, false),
-            false,
-            |_, d| d,
-        );
-        assert_eq!(shape(&cut), ["header:work-u1", "divider:work-u1", "a2"]);
     }
 
     fn fact(kind: StepKind, status: ToolRunStatus, name: Option<&str>) -> StepFact {
@@ -3757,7 +3728,7 @@ mod tests {
         use ToolRunStatus::Completed as Done;
         assert_eq!(step_kind("toolSearch"), Other);
         assert_eq!(step_kind("codeMode"), Other);
-        assert_eq!(step_kind("visualize"), Other);
+        assert_eq!(step_kind("html_render"), Other);
 
         let tool_search_and_web = [
             fact(step_kind("codeMode"), Done, Some("Code Mode")),
@@ -3783,33 +3754,21 @@ mod tests {
     }
 
     #[test]
-    fn tool_code_preview_extracts_code_mode_and_visualize_sources() {
+    fn tool_code_preview_extracts_code_mode_and_html_render_sources() {
         let cm_input = json!({ "code": "const x = 1;\nreturn x;" });
         let cm = tool_code_preview("codeMode", &cm_input).expect("codeMode preview");
         assert_eq!(cm.label, "JavaScript");
         assert_eq!(cm.lang, "javascript");
         assert_eq!(cm.code, "const x = 1;\nreturn x;");
 
-        let vis_svg_input = json!({ "title": "Arch", "html": "<svg viewBox=\"0 0 10 10\"></svg>" });
-        let vis_svg =
-            tool_code_preview("visualize", &vis_svg_input).expect("visualize svg preview");
-        assert_eq!(vis_svg.label, "SVG");
-        assert_eq!(vis_svg.lang, "xml");
+        let html_input = json!({ "title": "Arch", "html": "<!doctype html><svg></svg>" });
+        let html = tool_code_preview("html_render", &html_input).expect("html_render preview");
+        assert_eq!(html.label, "HTML");
+        assert_eq!(html.lang, "html");
         assert_eq!(
-            step_object(StepKind::Other, "visualize", &json!({ "title": "Arch" })),
+            step_object(StepKind::Other, "html_render", &json!({ "title": "Arch" })),
             "Arch"
         );
-
-        let vis_js_input = json!({ "javascript": "return '<circle/>';" });
-        let vis_js = tool_code_preview("visualize", &vis_js_input).expect("visualize js preview");
-        assert_eq!(vis_js.label, "JavaScript");
-        assert_eq!(vis_js.lang, "javascript");
-
-        let vis_html_input = json!({ "html": "<figure>hi</figure>" });
-        let vis_html =
-            tool_code_preview("visualize", &vis_html_input).expect("visualize html preview");
-        assert_eq!(vis_html.label, "HTML");
-        assert_eq!(vis_html.lang, "html");
     }
 
     #[test]
@@ -3836,5 +3795,164 @@ mod tests {
         let active = group.active_tool(&feed).expect("active tool");
         assert_eq!(item_timestamp_ms(active), 18_000);
         assert_eq!(group.current_action(&feed), "Running Code Mode");
+    }
+
+    #[test]
+    fn code_mode_runtime_children_fold_wrappers_and_preserve_group_id() {
+        use crate::demo_tool;
+        use ToolRunStatus::{Completed, Failed, Running};
+
+        let mut feed = vec![demo_tool(
+            "toolCall:t1:cm1",
+            "codeMode",
+            Running,
+            json!({ "code": "await tools.read({ filePath: 'src/lib.rs' });", "yieldMs": 0 }),
+            None,
+            1_000,
+        )];
+        let (vis_before, _) = select_feed_window(&feed, false, 20);
+        assert_eq!(vis_before, vec![0]);
+        let groups_before = build_chat_render_items(&feed, &vis_before, true);
+        let [ChatRenderItem::ActivityGroup(g_before)] = groups_before.as_slice() else {
+            panic!("expected single group before child arrives");
+        };
+        assert_eq!(g_before.id, "activity-toolCall:t1:cm1");
+        assert_eq!(g_before.current_action(&feed), "Reading file");
+        assert_eq!(
+            g_before.current_action_for_mode(&feed, true),
+            "Running Code Mode"
+        );
+
+        // Parent yields a cell and a runtime nested `read` starts; `codeMode` hides behind it.
+        if let FeedItem::Tool { status, output, .. } = &mut feed[0] {
+            *status = Completed;
+            *output = Some(json!({ "status": "running", "cellId": "cell-7" }));
+        }
+        feed.push(demo_tool(
+            "toolCall:t1:cm1:codeMode:u1",
+            "read",
+            Running,
+            json!({ "filePath": "src/lib.rs" }),
+            None,
+            1_100,
+        ));
+        feed.push(demo_tool(
+            "toolCall:t1:wait1",
+            "codeModeWait",
+            Completed,
+            json!({ "cellId": "cell-7" }),
+            Some(json!({ "status": "running", "cellId": "cell-7" })),
+            1_200,
+        ));
+        feed.push(demo_tool(
+            "toolCall:t1:wait2",
+            "codeModeWait",
+            Completed,
+            json!({ "cellId": "cell-7" }),
+            Some(json!({ "ok": true })),
+            1_300,
+        ));
+
+        let (vis_after, _) = select_feed_window(&feed, false, 20);
+        assert_eq!(
+            vis_after,
+            vec![1],
+            "only the real nested read should be visible"
+        );
+        let groups_after = build_chat_render_items(&feed, &vis_after, true);
+        let [ChatRenderItem::ActivityGroup(g_after)] = groups_after.as_slice() else {
+            panic!("expected single group after child arrives");
+        };
+        assert_eq!(
+            g_after.id, "activity-toolCall:t1:cm1",
+            "group disclosure ID must stay stable when leading codeMode hides"
+        );
+        assert_eq!(g_after.current_action(&feed), "Reading file");
+
+        // Developer mode reveals the wrapper and polling calls again.
+        let (vis_dev, _) = select_feed_window(&feed, true, 20);
+        assert_eq!(vis_dev, vec![0, 1, 2, 3]);
+
+        // A failed `codeMode` wrapper stays visible even when it has runtime children.
+        feed.push(demo_tool(
+            "toolCall:t1:cm-fail",
+            "codeMode",
+            Failed,
+            json!({ "code": "await tools.read('a.rs'); throw new Error('boom');" }),
+            None,
+            2_000,
+        ));
+        feed.push(demo_tool(
+            "toolCall:t1:cm-fail:codeMode:u2",
+            "read",
+            Completed,
+            json!({ "filePath": "a.rs" }),
+            Some(json!("ok")),
+            2_100,
+        ));
+        let (vis_fail, _) = select_feed_window(&feed, false, 20);
+        assert_eq!(vis_fail, vec![1, 4, 5]);
+        assert!(has_runtime_code_mode_children(
+            &feed,
+            4,
+            "toolCall:t1:cm-fail"
+        ));
+    }
+
+    #[test]
+    fn legacy_code_mode_summaries_and_line_stats_use_parsed_calls() {
+        use crate::demo_tool;
+        use ToolRunStatus::{Completed, Failed};
+
+        let feed = [
+            demo_tool(
+                "cm-multi",
+                "codeMode",
+                Completed,
+                json!({
+                    "code": r#"
+                        await tools.webSearch({ query: "lutnick nvidia" });
+                        await tools.webFetch({ url: "https://example.com" });
+                        await tools.edit({ filePath: "notes.md", oldString: "a", newString: "a\nb\nc" });
+                    "#
+                }),
+                None,
+                100,
+            ),
+            demo_tool(
+                "cm-err",
+                "codeMode",
+                Failed,
+                json!({ "code": "await tools.webSearch('a'); await tools.webFetch('https://x');" }),
+                None,
+                200,
+            ),
+        ];
+        let g = ActivityGroup {
+            id: "activity-cm-multi".into(),
+            indices: vec![0],
+            is_live: false,
+            is_retryable: false,
+            default_open: false,
+        };
+        assert_eq!(
+            g.summary_label(&feed),
+            "Searched the web, fetched a page, edited a file"
+        );
+        assert_eq!(g.summary_label_for_mode(&feed, true), "Used Code Mode");
+        assert_eq!(group_line_stats(&feed, &[0], false), (2, 0));
+        assert_eq!(group_line_stats(&feed, &[0], true), (0, 0));
+
+        let g_err = ActivityGroup {
+            id: "activity-cm-err".into(),
+            indices: vec![1],
+            is_live: false,
+            is_retryable: true,
+            default_open: true,
+        };
+        assert_eq!(
+            g_err.summary_label(&feed),
+            "Using Web Search + Web Fetch, 1 failed"
+        );
     }
 }

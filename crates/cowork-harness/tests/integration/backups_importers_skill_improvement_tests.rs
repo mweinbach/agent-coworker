@@ -1360,8 +1360,8 @@ async fn default_model_backed_skill_improver_executes_bounded_shadow_tool_loop_a
     let ws = base.join("workspace");
 
     let step_counter = Arc::new(AtomicUsize::new(0));
-    let captured_requests: Arc<parking_lot::Mutex<Vec<serde_json::Value>>> =
-        Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let captured_requests: Arc<cowork_config::sync::Mutex<Vec<serde_json::Value>>> =
+        Arc::new(cowork_config::sync::Mutex::new(Vec::new()));
     let sc = Arc::clone(&step_counter);
     let cr = Arc::clone(&captured_requests);
 

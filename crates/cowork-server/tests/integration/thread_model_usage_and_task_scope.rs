@@ -690,6 +690,9 @@ async fn task_routes_require_authorized_canonical_cwd() {
 #[tokio::test]
 async fn direct_turn_on_persisted_child_keeps_restrictions() {
     let mut iso = Iso::new("cowork-child-scope-");
+    // Reads the declared tool list, which deferred tool search would hide.
+    iso.env
+        .insert("COWORK_DEFERRED_TOOL_SEARCH".into(), "0".into());
     let mock = start_mock(&mut iso).await;
     let target = iso.workspace.join("should-not-exist.txt");
     mock.replies.lock().unwrap().extend([

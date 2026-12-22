@@ -208,6 +208,8 @@ export class JsonRpcSocket {
     }
   >();
   private queuedOperations: QueuedOperation[] = [];
+  private activeFlushRequeuedCount: number | null = null;
+  private activeFlushAbortError: Error | null = null;
 
   constructor(opts: JsonRpcSocketOpts) {
     this.clientInfo = opts.clientInfo;
@@ -293,12 +295,13 @@ export class JsonRpcSocket {
     this.settleReadyPromise(closedError);
     this.rejectQueuedRequests(closedError);
     this.rejectPendingRequests(closedError, false);
+    const ws = this.ws;
+    this.ws = null;
     try {
-      this.ws?.close();
+      ws?.close();
     } catch {
       // ignore
     }
-    this.ws = null;
   }
 
   async request(
@@ -339,12 +342,7 @@ export class JsonRpcSocket {
       }
       return false;
     }
-    try {
-      this.ws.send(JSON.stringify({ method, ...(params !== undefined ? { params } : {}) }));
-      return true;
-    } catch {
-      return false;
-    }
+    return this.sendPayload({ method, ...(params !== undefined ? { params } : {}) }) === "sent";
   }
 
   respond(id: string | number, result: unknown, opts?: { retryable?: boolean }): boolean {
@@ -362,11 +360,25 @@ export class JsonRpcSocket {
       }
       return false;
     }
+    return this.sendPayload({ id, result }) === "sent";
+  }
+
+  private sendPayload(payload: unknown): "sent" | "serialize_failed" | "send_failed" {
+    const ws = this.ws;
+    if (!this.initialized || !ws || ws.readyState !== this.WebSocketImpl.OPEN) {
+      return "send_failed";
+    }
+    let serialized: string;
     try {
-      this.ws.send(JSON.stringify({ id, result }));
-      return true;
+      serialized = JSON.stringify(payload);
     } catch {
-      return false;
+      return "serialize_failed";
+    }
+    try {
+      ws.send(serialized);
+      return "sent";
+    } catch {
+      return "send_failed";
     }
   }
 
@@ -400,6 +412,9 @@ export class JsonRpcSocket {
   }
 
   private doConnect() {
+    if (this.intentionalClose || this.ws) {
+      return;
+    }
     this.initialized = false;
     this.reconnectExhausted = false;
     this.pendingInitializationFailure = null;
@@ -644,45 +659,99 @@ export class JsonRpcSocket {
     params?: unknown,
     opts?: JsonRpcSocketRequestOptions,
   ): Promise<unknown> {
+    const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+    const timeoutMs = Math.max(0, opts?.timeoutMs ?? this.requestTimeoutMs);
+    const outcome = this.dispatchRequest({
+      method,
+      params,
+      retryOnDisconnect: opts?.retryOnDisconnect === true,
+      timeoutMs,
+      resolve,
+      reject,
+    });
+    if (outcome === "requeue") {
+      if (this.queuedOperations.length < this.maxQueuedMessages) {
+        this.queuedOperations.push({
+          kind: "request",
+          method,
+          params,
+          retryOnDisconnect: true,
+          timeoutMs,
+          resolve,
+          reject,
+        });
+      } else {
+        reject(new Error("JSON-RPC retry queue is full"));
+      }
+    }
+    return await promise;
+  }
+
+  private dispatchRequest(operation: {
+    method: string;
+    params?: unknown;
+    retryOnDisconnect: boolean;
+    timeoutMs: number;
+    resolve: (value: unknown) => void;
+    reject: (error: Error) => void;
+  }): "sent" | "serialize_failed" | "send_failed" | "requeue" {
+    const { method, params, retryOnDisconnect, timeoutMs, resolve, reject } = operation;
     const ws = this.ws;
     if (!ws || ws.readyState !== this.WebSocketImpl.OPEN) {
-      throw new Error(`JSON-RPC socket is not open for request: ${method}`);
+      reject(new Error(`JSON-RPC socket is not open for request: ${method}`));
+      return "send_failed";
     }
-    const id = ++this.nextId;
-    const timeoutMs = Math.max(0, opts?.timeoutMs ?? this.requestTimeoutMs);
-    const promise = new Promise<unknown>((resolve, reject) => {
-      const pending = {
-        method,
-        params,
-        retryOnDisconnect: opts?.retryOnDisconnect === true,
-        timeoutMs,
-        timeoutHandle: null as unknown,
-        resolve,
-        reject,
-      };
-      this.pendingRequests.set(id, pending);
-      if (method !== "initialize" && timeoutMs > 0) {
-        pending.timeoutHandle = this.timers.setTimeout(() => {
-          if (this.pendingRequests.get(id) !== pending) {
-            return;
-          }
-          this.pendingRequests.delete(id);
-          pending.timeoutHandle = null;
-          reject(new Error(`JSON-RPC request ${method} timed out after ${timeoutMs}ms`));
-        }, timeoutMs);
-      }
-    });
+    const id = this.nextId + 1;
+    let serialized: string;
     try {
-      ws.send(JSON.stringify({ id, method, ...(params !== undefined ? { params } : {}) }));
+      serialized = JSON.stringify({ id, method, ...(params !== undefined ? { params } : {}) });
     } catch (error) {
-      const pending = this.pendingRequests.get(id);
-      if (pending?.timeoutHandle !== null && pending?.timeoutHandle !== undefined) {
+      reject(error instanceof Error ? error : new Error(String(error)));
+      return "serialize_failed";
+    }
+    this.nextId = id;
+    const pending = {
+      method,
+      params,
+      retryOnDisconnect,
+      timeoutMs,
+      timeoutHandle: null as unknown,
+      resolve,
+      reject,
+    };
+    this.pendingRequests.set(id, pending);
+    if (method !== "initialize" && timeoutMs > 0) {
+      pending.timeoutHandle = this.timers.setTimeout(() => {
+        if (this.pendingRequests.get(id) !== pending) {
+          return;
+        }
+        this.pendingRequests.delete(id);
+        pending.timeoutHandle = null;
+        reject(new Error(`JSON-RPC request ${method} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+    }
+    try {
+      ws.send(serialized);
+      return "sent";
+    } catch (error) {
+      if (this.pendingRequests.get(id) !== pending) {
+        return "send_failed";
+      }
+      if (pending.timeoutHandle !== null) {
         this.timers.clearTimeout(pending.timeoutHandle);
       }
       this.pendingRequests.delete(id);
-      throw error instanceof Error ? error : new Error(String(error));
+      if (
+        retryOnDisconnect &&
+        this.autoReconnect &&
+        !this.intentionalClose &&
+        !this.reconnectExhausted
+      ) {
+        return "requeue";
+      }
+      reject(error instanceof Error ? error : new Error(String(error)));
+      return "send_failed";
     }
-    return await promise;
   }
 
   private handleResponse(message: JsonRpcLiteClientResponse) {
@@ -713,36 +782,70 @@ export class JsonRpcSocket {
     }
     const queued = this.queuedOperations;
     this.queuedOperations = [];
-    for (const [index, operation] of queued.entries()) {
-      if (!this.initialized || !this.ws || this.ws.readyState !== this.WebSocketImpl.OPEN) {
-        this.queuedOperations.unshift(...queued.slice(index));
-        return;
-      }
-      if (operation.kind === "notification") {
-        if (!this.notify(operation.method, operation.params)) {
-          this.queuedOperations.unshift(...queued.slice(index));
+    this.activeFlushRequeuedCount = 0;
+    this.activeFlushAbortError = null;
+    try {
+      for (const [index, operation] of queued.entries()) {
+        if (!this.initialized || !this.ws || this.ws.readyState !== this.WebSocketImpl.OPEN) {
+          this.requeueRemainingFlush(queued.slice(index));
           return;
         }
-        continue;
-      }
-      if (operation.kind === "response") {
-        if (!this.respond(operation.id, operation.result)) {
-          this.queuedOperations.unshift(...queued.slice(index));
-          return;
+        if (operation.kind === "notification") {
+          const outcome = this.sendPayload({
+            method: operation.method,
+            ...(operation.params !== undefined ? { params: operation.params } : {}),
+          });
+          if (outcome === "send_failed") {
+            this.requeueRemainingFlush(queued.slice(index));
+            return;
+          }
+          continue;
         }
-        continue;
-      }
-      void this.sendRequestNow(operation.method, operation.params, {
-        retryOnDisconnect: operation.retryOnDisconnect,
-        ...(operation.timeoutMs !== undefined ? { timeoutMs: operation.timeoutMs } : {}),
-      })
-        .then((result) => {
-          operation.resolve(result);
-        })
-        .catch((error) => {
-          operation.reject(error instanceof Error ? error : new Error(String(error)));
+        if (operation.kind === "response") {
+          const outcome = this.sendPayload({ id: operation.id, result: operation.result });
+          if (outcome === "send_failed") {
+            this.requeueRemainingFlush(queued.slice(index));
+            return;
+          }
+          continue;
+        }
+        const outcome = this.dispatchRequest({
+          method: operation.method,
+          params: operation.params,
+          retryOnDisconnect: operation.retryOnDisconnect,
+          timeoutMs: Math.max(0, operation.timeoutMs ?? this.requestTimeoutMs),
+          resolve: operation.resolve,
+          reject: operation.reject,
         });
+        if (outcome === "requeue") {
+          this.requeueRemainingFlush(queued.slice(index));
+          return;
+        }
+        if (outcome === "send_failed") {
+          this.requeueRemainingFlush(queued.slice(index + 1));
+          return;
+        }
+      }
+    } finally {
+      this.activeFlushRequeuedCount = null;
+      this.activeFlushAbortError = null;
     }
+  }
+
+  private requeueRemainingFlush(remaining: QueuedOperation[]) {
+    if (remaining.length === 0) {
+      return;
+    }
+    const abortError = this.activeFlushAbortError;
+    if (abortError !== null) {
+      for (const operation of remaining) {
+        if (operation.kind !== "request") continue;
+        operation.reject(abortError);
+      }
+      return;
+    }
+    const insertAt = Math.min(this.activeFlushRequeuedCount ?? 0, this.queuedOperations.length);
+    this.queuedOperations.splice(insertAt, 0, ...remaining);
   }
 
   private scheduleReconnect(reason: Error) {
@@ -767,9 +870,15 @@ export class JsonRpcSocket {
       queuedOperationCount: this.queuedOperations.length,
       pendingRequestCount: this.pendingRequests.size,
     });
+    if (this.intentionalClose || this.ws || this.reconnectTimer !== null) {
+      return;
+    }
     this.reconnectAttempt += 1;
     this.reconnectTimer = this.timers.setTimeout(() => {
       this.reconnectTimer = null;
+      if (this.intentionalClose || this.ws) {
+        return;
+      }
       this.doConnect();
     }, delay);
   }
@@ -798,6 +907,9 @@ export class JsonRpcSocket {
             resolve: pending.resolve,
             reject: pending.reject,
           });
+          if (this.activeFlushRequeuedCount !== null) {
+            this.activeFlushRequeuedCount += 1;
+          }
           continue;
         }
         pending.reject(new Error("JSON-RPC retry queue is full"));
@@ -809,6 +921,10 @@ export class JsonRpcSocket {
   }
 
   private rejectQueuedRequests(error: Error) {
+    if (this.activeFlushRequeuedCount !== null) {
+      this.activeFlushRequeuedCount = 0;
+      this.activeFlushAbortError ??= error;
+    }
     const queued = this.queuedOperations;
     this.queuedOperations = [];
     for (const operation of queued) {

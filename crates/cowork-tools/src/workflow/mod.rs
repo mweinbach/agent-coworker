@@ -98,7 +98,7 @@ impl BuiltinTool for WorkflowTool {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": WORKFLOW_DEFINITION_MAX_BYTES,
-                    "description": "TypeScript module exporting `meta` and a default async function."
+                    "description": "TypeScript module exporting `meta` and a default async function. Not supported: imports, #private members, class static blocks, new.target, `using`, Symbol(...), Reflect, Proxy, and `new` on a plain function (use a class)."
                 },
                 "scope": {
                     "type": "string",

@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+use cowork_config::sync::{Mutex, RwLock};
 use cowork_config::{AgentConfig, canonicalize_sync};
-use dashmap::DashMap;
 
 use crate::client::{ConnectOptions, ListedTool};
 use crate::credentials::{credentials_path_for_scope, now_epoch_ms};
@@ -121,7 +121,7 @@ struct ConfigSnapshotEntry {
 
 #[derive(Default)]
 struct McpConfigSnapshotCache {
-    entries: DashMap<PathBuf, ConfigSnapshotEntry>,
+    entries: RwLock<HashMap<PathBuf, ConfigSnapshotEntry>>,
     /// Monotonic counter bumped on explicit invalidations so an in-flight load that raced
     /// with `invalidate_workspace` / `invalidate_all` never installs a stale snapshot.
     invalidation_seq: AtomicU64,
@@ -135,11 +135,14 @@ impl McpConfigSnapshotCache {
     ) -> Result<(Arc<Vec<HydratedMcpServer>>, String), String> {
         let stamp = ConfigStamp::capture(config);
         let now = Instant::now();
-        if let Some(entry) = self.entries.get(ws_key)
-            && entry.stamp == stamp
-            && now.duration_since(entry.captured_at) < CONFIG_SNAPSHOT_TTL
         {
-            return Ok((Arc::clone(&entry.desired_servers), entry.desired_fp.clone()));
+            let entries = self.entries.read();
+            if let Some(entry) = entries.get(ws_key)
+                && entry.stamp == stamp
+                && now.duration_since(entry.captured_at) < CONFIG_SNAPSHOT_TTL
+            {
+                return Ok((Arc::clone(&entry.desired_servers), entry.desired_fp.clone()));
+            }
         }
 
         let seq_before = self.invalidation_seq.load(Ordering::Acquire);
@@ -147,7 +150,7 @@ impl McpConfigSnapshotCache {
         let desired_fp = WorkspaceMcpToolCache::desired_generation_fingerprint(&desired_servers);
 
         if self.invalidation_seq.load(Ordering::Acquire) == seq_before {
-            self.entries.insert(
+            self.entries.write().insert(
                 ws_key.to_path_buf(),
                 ConfigSnapshotEntry {
                     stamp,
@@ -163,12 +166,12 @@ impl McpConfigSnapshotCache {
 
     fn invalidate_workspace(&self, ws_key: &Path) {
         self.invalidation_seq.fetch_add(1, Ordering::AcqRel);
-        self.entries.remove(ws_key);
+        self.entries.write().remove(ws_key);
     }
 
     fn invalidate_all(&self) {
         self.invalidation_seq.fetch_add(1, Ordering::AcqRel);
-        self.entries.clear();
+        self.entries.write().clear();
     }
 }
 
@@ -194,7 +197,7 @@ struct CacheGeneration {
     tools: Vec<LoadedMcpTool>,
     errors: Vec<McpToolErrorEntry>,
     failed_servers_retry_after_ms: HashMap<String, u64>,
-    lifecycle: parking_lot::Mutex<GenerationLifecycle>,
+    lifecycle: Mutex<GenerationLifecycle>,
 }
 
 /// Lease/retirement state of one cache generation.
@@ -236,7 +239,7 @@ impl CacheGeneration {
             tools,
             errors,
             failed_servers_retry_after_ms,
-            lifecycle: parking_lot::Mutex::new(GenerationLifecycle::default()),
+            lifecycle: Mutex::new(GenerationLifecycle::default()),
         }
     }
 
@@ -409,7 +412,7 @@ impl WorkspaceCacheState {
     }
 }
 
-type SharedWorkspaceState = Arc<parking_lot::Mutex<WorkspaceCacheState>>;
+type SharedWorkspaceState = Arc<Mutex<WorkspaceCacheState>>;
 
 /// Generation-refcounted workspace MCP connection & tool cache.
 ///
@@ -427,8 +430,8 @@ type SharedWorkspaceState = Arc<parking_lot::Mutex<WorkspaceCacheState>>;
 ///    before closing unreferenced server connections.
 #[derive(Default)]
 pub struct WorkspaceMcpToolCache {
-    workspaces: DashMap<PathBuf, SharedWorkspaceState>,
-    session_to_workspace: DashMap<String, PathBuf>,
+    workspaces: RwLock<HashMap<PathBuf, SharedWorkspaceState>>,
+    session_to_workspace: RwLock<HashMap<String, PathBuf>>,
     config_snapshots: McpConfigSnapshotCache,
     /// The recorded MCP tasks this Cowork's live calls are following, across all its
     /// connections (see [`TaskClaims`]).
@@ -456,10 +459,7 @@ impl WorkspaceMcpToolCache {
     }
 
     fn workspace_states(&self) -> Vec<SharedWorkspaceState> {
-        self.workspaces
-            .iter()
-            .map(|e| Arc::clone(e.value()))
-            .collect()
+        self.workspaces.read().values().map(Arc::clone).collect()
     }
 
     /// Leases the current (or freshly built) workspace generation, then invokes `f` outside every
@@ -509,12 +509,12 @@ impl WorkspaceMcpToolCache {
         }
 
         let ws_key = Self::workspace_key(config);
-        let ws_state = self
-            .workspaces
-            .entry(ws_key.clone())
-            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(WorkspaceCacheState::new())))
-            .value()
-            .clone();
+        let ws_state = Arc::clone(
+            self.workspaces
+                .write()
+                .entry(ws_key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(WorkspaceCacheState::new()))),
+        );
 
         // Register the session once, under the workspace lock, so a concurrent `close_session`
         // either sees both the binding and the membership or neither.
@@ -522,6 +522,7 @@ impl WorkspaceMcpToolCache {
             let mut state = ws_state.lock();
             state.sessions.insert(session_id.to_owned());
             self.session_to_workspace
+                .write()
                 .insert(session_id.to_owned(), ws_key.clone())
         };
         if let Some(previous_ws) = previous_ws.filter(|prev| *prev != ws_key) {
@@ -770,7 +771,7 @@ impl WorkspaceMcpToolCache {
         qualified_name: &str,
     ) -> Option<McpToolAnnotations> {
         let key = canonicalize_sync(working_dir);
-        let ws_state = self.workspaces.get(&key).map(|e| Arc::clone(e.value()))?;
+        let ws_state = self.workspaces.read().get(&key).map(Arc::clone)?;
         let current = ws_state.lock().current.clone()?;
         current
             .tools
@@ -784,7 +785,7 @@ impl WorkspaceMcpToolCache {
         working_dir: &Path,
     ) -> HashMap<String, Vec<crate::types::McpIcon>> {
         let key = canonicalize_sync(working_dir);
-        let Some(ws_state) = self.workspaces.get(&key).map(|e| Arc::clone(e.value())) else {
+        let Some(ws_state) = self.workspaces.read().get(&key).map(Arc::clone) else {
             return HashMap::new();
         };
         let current = ws_state.lock().current.clone();
@@ -807,7 +808,7 @@ impl WorkspaceMcpToolCache {
     pub async fn invalidate_workspace(&self, working_dir: &Path) {
         let key = canonicalize_sync(working_dir);
         self.config_snapshots.invalidate_workspace(&key);
-        let Some(ws_state) = self.workspaces.get(&key).map(|e| Arc::clone(e.value())) else {
+        let Some(ws_state) = self.workspaces.read().get(&key).map(Arc::clone) else {
             return;
         };
         let prev = ws_state.lock().invalidate();
@@ -833,7 +834,7 @@ impl WorkspaceMcpToolCache {
     /// retires the workspace's active MCP generation. A build still in flight for that workspace
     /// is not waited for: its eventual result is retired after serving its waiting callers.
     pub async fn close_session(&self, session_id: &str) {
-        let Some((_, ws_key)) = self.session_to_workspace.remove(session_id) else {
+        let Some(ws_key) = self.session_to_workspace.write().remove(session_id) else {
             return;
         };
         self.detach_session(&ws_key, session_id).await;
@@ -842,7 +843,7 @@ impl WorkspaceMcpToolCache {
     /// Removes `session_id` from `ws_key`'s sessions, retiring the workspace generation when it
     /// was the last one.
     async fn detach_session(&self, ws_key: &Path, session_id: &str) {
-        let Some(ws_state) = self.workspaces.get(ws_key).map(|e| Arc::clone(e.value())) else {
+        let Some(ws_state) = self.workspaces.read().get(ws_key).map(Arc::clone) else {
             return;
         };
         let prev = {
@@ -863,9 +864,9 @@ impl WorkspaceMcpToolCache {
     /// Retires and closes all cached MCP generations across every workspace on server shutdown.
     pub async fn close_all(&self) {
         self.config_snapshots.invalidate_all();
-        self.session_to_workspace.clear();
+        self.session_to_workspace.write().clear();
         let states = self.workspace_states();
-        self.workspaces.clear();
+        self.workspaces.write().clear();
         let retired: Vec<Arc<CacheGeneration>> = states
             .iter()
             .filter_map(|ws_state| {

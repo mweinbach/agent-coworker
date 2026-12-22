@@ -174,12 +174,17 @@ pub struct ShellUiState {
     pub onboarding_step: usize,
     pub onboarding_confirm_discard: bool,
     pub onboarding_expanded_provider: Option<String>,
+    /// Frozen provider ID order captured when an onboarding card expands so background refreshes
+    /// or saving credentials never jump rows out from under the cursor.
+    pub onboarding_provider_order: Vec<String>,
     pub onboarding_api_key_edit: TextEdit,
     pub onboarding_api_key_revealed: bool,
     pub onboarding_oauth_code_edit: TextEdit,
     pub onboarding_lmstudio_url_edit: TextEdit,
     pub onboarding_open_select: Option<String>,
     pub onboarding_completion_error: Option<String>,
+    /// Signature (`ws:check:status:detail`) of a creation readiness banner dismissed by the user.
+    pub dismissed_readiness_signature: Option<String>,
     pub selected_workflow_run_id: Option<String>,
     pub task_create_open: bool,
     pub task_create_submitting: bool,
@@ -201,7 +206,7 @@ pub struct ShellUiState {
     pub active_side_tab: Option<super::side_tabs::SideTab>,
     pub side_tab_add_open: bool,
     pub files_drop_hover: bool,
-    pub open_file_previews: HashMap<String, crate::state::FilePreviewState>,
+    pub open_file_previews: HashMap<(String, String), crate::state::FilePreviewState>,
     pub inline_toast_claims: HashMap<String, usize>,
     pub renaming_file_key: Option<(String, String)>,
     pub renaming_file_edit: TextEdit,
@@ -236,6 +241,7 @@ impl ShellUiState {
         self.onboarding_step = 0;
         self.onboarding_confirm_discard = false;
         self.onboarding_expanded_provider = None;
+        self.onboarding_provider_order.clear();
         self.onboarding_api_key_edit = TextEdit::new("");
         self.onboarding_api_key_revealed = false;
         self.onboarding_oauth_code_edit = TextEdit::new("");
@@ -373,12 +379,14 @@ impl Default for ShellUiState {
             onboarding_step: 0,
             onboarding_confirm_discard: false,
             onboarding_expanded_provider: None,
+            onboarding_provider_order: Vec::new(),
             onboarding_api_key_edit: TextEdit::new(""),
             onboarding_api_key_revealed: false,
             onboarding_oauth_code_edit: TextEdit::new(""),
             onboarding_lmstudio_url_edit: TextEdit::new(""),
             onboarding_open_select: None,
             onboarding_completion_error: None,
+            dismissed_readiness_signature: None,
             selected_workflow_run_id: None,
             task_create_open: false,
             task_create_submitting: false,
@@ -599,9 +607,7 @@ fn is_active_task_feedback_open(s: &AppState) -> bool {
         })
 }
 
-/// True when a blocking modal, dialog, onboarding step, or popup overlay (excluding the
-/// application menu bar) is currently active.
-pub(crate) fn any_non_menu_overlay_open(s: &AppState) -> bool {
+fn has_non_menu_overlay_excluding_thread_menu(s: &AppState) -> bool {
     s.command_palette_open
         || s.chat_ui.image_viewer.is_open()
         || s.shell_ui.search_overlay_open
@@ -612,7 +618,6 @@ pub(crate) fn any_non_menu_overlay_open(s: &AppState) -> bool {
         || s.shell_ui.pending_delete_thread_id.is_some()
         || s.shell_ui.pending_trash_entry.is_some()
         || s.shell_ui.selected_workflow_run_id.is_some()
-        || s.shell_ui.context_menu_thread_id.is_some()
         || s.shell_ui.new_thread_section_thread_id.is_some()
         || s.shell_ui.file_context_menu.is_some()
         || s.shell_ui.toolbar_popover_open
@@ -626,6 +631,28 @@ pub(crate) fn any_non_menu_overlay_open(s: &AppState) -> bool {
                 .cancel_subagents_thread_id
                 .as_deref()
                 .is_some_and(|id| s.threads.iter().any(|t| t.id == id)))
+}
+
+/// True when a blocking modal, dialog, onboarding step, or popup overlay (excluding the
+/// application menu bar) is currently active.
+pub(crate) fn any_non_menu_overlay_open(s: &AppState) -> bool {
+    has_non_menu_overlay_excluding_thread_menu(s) || s.shell_ui.context_menu_thread_id.is_some()
+}
+
+/// Dismisses the sidebar thread context menu and resets its anchor and submenu state.
+pub(super) fn close_thread_context_menu(s: &mut AppState) {
+    s.shell_ui.context_menu_thread_id = None;
+    s.shell_ui.context_menu_anchor_key = None;
+    s.shell_ui.context_menu_point = None;
+    s.shell_ui.thread_menu_panel = ThreadMenuPanel::Main;
+}
+
+fn is_left_sidebar_visible(s: &AppState) -> bool {
+    if s.shell_ui.layout_width() < super::helpers::NARROW_BREAKPOINT {
+        s.shell_ui.left_overlay_open
+    } else {
+        s.sidebar.is_open()
+    }
 }
 
 /// Starts inline renaming for a chat and seeds the editor with its current title.
@@ -651,7 +678,16 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn handle_thread_menu_shortcut(s: &mut AppState, ev: &KeyEvent) -> bool {
-    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+    if ev.mods.cmd
+        || ev.mods.ctrl
+        || ev.mods.alt
+        || s.window_mode != WindowMode::Main
+        || s.route().view == ViewId::Settings
+        || !is_left_sidebar_visible(s)
+        || s.shell_ui.menu_bar.is_active()
+        || has_non_menu_overlay_excluding_thread_menu(s)
+        || has_focused_text_input(s)
+    {
         return false;
     }
     let Some(thread_id) = s.shell_ui.context_menu_thread_id.clone() else {
@@ -678,18 +714,12 @@ fn handle_thread_menu_shortcut(s: &mut AppState, ev: &KeyEvent) -> bool {
         }
         "a" => Some(Action::Chat(ChatAction::ArchiveThread(thread_id))),
         "d" => {
-            s.shell_ui.context_menu_thread_id = None;
-            s.shell_ui.context_menu_anchor_key = None;
-            s.shell_ui.context_menu_point = None;
-            s.shell_ui.thread_menu_panel = ThreadMenuPanel::Main;
+            close_thread_context_menu(s);
             s.shell_ui.pending_delete_thread_id = Some(thread_id);
             return true;
         }
         "r" => {
-            s.shell_ui.context_menu_thread_id = None;
-            s.shell_ui.context_menu_anchor_key = None;
-            s.shell_ui.context_menu_point = None;
-            s.shell_ui.thread_menu_panel = ThreadMenuPanel::Main;
+            close_thread_context_menu(s);
             begin_thread_rename(s, thread_id);
             return true;
         }
@@ -697,15 +727,15 @@ fn handle_thread_menu_shortcut(s: &mut AppState, ev: &KeyEvent) -> bool {
     }) else {
         return false;
     };
-    s.shell_ui.context_menu_thread_id = None;
-    s.shell_ui.context_menu_anchor_key = None;
-    s.shell_ui.context_menu_point = None;
-    s.shell_ui.thread_menu_panel = ThreadMenuPanel::Main;
+    close_thread_context_menu(s);
     s.dispatch(action);
     true
 }
 
 fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key != Key::Escape && s.chat_ui.genui.handle_select_key(ev) {
+        return true;
+    }
     if ev.key != Key::Escape
         && !has_blocking_overlay_or_focused_input(s)
         && s.route().view != ViewId::Settings
@@ -723,6 +753,7 @@ fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if s.shell_ui.menu_bar.is_active() || s.shell_ui.menu_bar.temp_revealed {
             super::menu_bar::dismiss_menu_bar(s, tx, false);
         }
+        close_thread_context_menu(s);
         if s.shell_ui.layout_width() < super::helpers::NARROW_BREAKPOINT {
             if s.route().view == ViewId::Settings {
                 s.settings_ui.mobile_nav_open = !s.settings_ui.mobile_nav_open;
@@ -754,6 +785,7 @@ fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if s.shell_ui.menu_bar.is_active() || s.shell_ui.menu_bar.temp_revealed {
             super::menu_bar::dismiss_menu_bar(s, tx, false);
         }
+        close_thread_context_menu(s);
         let opening = !s.shell_ui.search_overlay_open;
         if opening {
             if s.command_palette_open {
@@ -836,6 +868,7 @@ fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     if s.window_mode == WindowMode::Main && ev.is_command(',') && !ev.mods.shift {
+        close_thread_context_menu(s);
         s.dispatch(Action::Navigate(NavAction::OpenSettings(None)));
         return true;
     }
@@ -914,10 +947,14 @@ fn has_blocking_overlay_or_focused_input(s: &AppState) -> bool {
         || s.chat_ui.reasoning_open
         || s.chat_ui.landing_target_open
         || s.chat_ui.model_combobox.is_open()
-        || s.chat_ui.model_picker_search.focused
         || s.chat_ui.active_sources_drawer.is_some()
         || s.chat_ui.active_citation_popover.is_some()
         || s.chat_ui.active_mention_popover.is_some()
+        || has_focused_text_input(s)
+}
+
+fn has_focused_text_input(s: &AppState) -> bool {
+    s.chat_ui.model_picker_search.focused
         || s.composer_edit.focused
         || s.sidebar_search_edit.focused
         || s.command_palette_edit.focused
@@ -1027,9 +1064,7 @@ pub fn handle_escape(s: &mut AppState) -> bool {
         if s.shell_ui.thread_menu_panel != ThreadMenuPanel::Main {
             s.shell_ui.thread_menu_panel = ThreadMenuPanel::Main;
         } else {
-            s.shell_ui.context_menu_thread_id = None;
-            s.shell_ui.context_menu_anchor_key = None;
-            s.shell_ui.context_menu_point = None;
+            close_thread_context_menu(s);
         }
         return true;
     }
@@ -1129,6 +1164,9 @@ pub fn handle_escape(s: &mut AppState) -> bool {
     }
     if s.chat_ui.active_mention_popover.is_some() {
         s.chat_ui.active_mention_popover = None;
+        return true;
+    }
+    if s.chat_ui.genui.close_popovers() {
         return true;
     }
     if s.chat_ui.image_viewer.is_open() {
@@ -1518,6 +1556,7 @@ mod tests {
     #[test]
     fn thread_menu_shortcuts_pin_and_close_the_menu() {
         let mut s = AppState::default();
+        s.onboarding.completed = true;
         s.threads.push(ThreadRecord {
             id: "th-shortcut".into(),
             title: "Shortcut".into(),
@@ -1655,5 +1694,117 @@ mod tests {
             .find(|item| item.key == "pal-th-th-moved")
             .expect("moved chat should appear in palette");
         assert_eq!(pal_moved.subtitle, "App");
+    }
+
+    #[test]
+    fn shell_shortcuts_close_thread_context_menu() {
+        let cmd = rune::Mods {
+            cmd: true,
+            ..Default::default()
+        };
+        let cmd_shift = rune::Mods {
+            cmd: true,
+            shift: true,
+            ..Default::default()
+        };
+        let events = [
+            KeyEvent {
+                key: Key::Command('b'),
+                mods: cmd,
+            },
+            KeyEvent {
+                key: Key::Command('k'),
+                mods: cmd,
+            },
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_shift,
+            },
+            KeyEvent {
+                key: Key::Command(','),
+                mods: cmd,
+            },
+        ];
+        for ev in events {
+            let mut s = AppState::default();
+            s.onboarding.completed = true;
+            s.shell_ui.context_menu_thread_id = Some("th-1".into());
+            s.shell_ui.context_menu_anchor_key = Some("thread-actions-th-1".into());
+            s.shell_ui.context_menu_point = Some(PointerPress { x: 10.0, y: 20.0 });
+            s.shell_ui.thread_menu_panel = ThreadMenuPanel::Projects;
+            let mut tx = Tx::default();
+            assert!(handle_key(&mut s, &ev, &mut tx), "ev={ev:?}");
+            assert!(s.shell_ui.context_menu_thread_id.is_none());
+            assert!(s.shell_ui.context_menu_anchor_key.is_none());
+            assert!(s.shell_ui.context_menu_point.is_none());
+            assert_eq!(s.shell_ui.thread_menu_panel, ThreadMenuPanel::Main);
+        }
+    }
+
+    #[test]
+    fn thread_menu_shortcuts_respect_mode_route_sidebar_overlay_and_focus() {
+        let base_state = || {
+            let mut s = AppState::default();
+            s.onboarding.completed = true;
+            s.threads.push(ThreadRecord {
+                id: "th-1".into(),
+                title: "Chat".into(),
+                ..Default::default()
+            });
+            s.shell_ui.context_menu_thread_id = Some("th-1".into());
+            s
+        };
+        let pin = KeyEvent {
+            key: Key::Text("p".into()),
+            mods: Default::default(),
+        };
+        let assert_blocked = |mut s: AppState, label: &str| {
+            let mut tx = Tx::default();
+            assert!(!handle_key(&mut s, &pin, &mut tx), "{label}");
+            assert!(!s.threads[0].pinned, "{label}");
+            assert_eq!(
+                s.shell_ui.context_menu_thread_id.as_deref(),
+                Some("th-1"),
+                "{label}"
+            );
+        };
+
+        let mut s = base_state();
+        s.window_mode = WindowMode::Thread;
+        assert_blocked(s, "non-main window mode");
+
+        let mut s = base_state();
+        s.dispatch(Action::Navigate(NavAction::OpenSettings(None)));
+        assert_blocked(s, "settings route");
+
+        let mut s = base_state();
+        s.sidebar.set_open(false);
+        assert_blocked(s, "collapsed wide sidebar");
+
+        let mut s = base_state();
+        s.shell_ui.viewport_width = 640.0;
+        s.shell_ui.left_overlay_open = false;
+        assert_blocked(s, "closed narrow sidebar drawer");
+
+        let mut s = base_state();
+        s.command_palette_open = true;
+        assert_blocked(s, "command palette overlay");
+
+        let mut s = base_state();
+        s.onboarding.completed = false;
+        assert_blocked(s, "onboarding overlay");
+
+        let mut s = base_state();
+        s.composer_edit.focused = true;
+        assert_blocked(s, "focused text input");
+
+        // Narrow viewport with the left overlay drawer open still accepts thread menu shortcuts.
+        let mut s = base_state();
+        s.shell_ui.viewport_width = 640.0;
+        s.shell_ui.left_overlay_open = true;
+        let mut tx = Tx::default();
+        assert!(handle_key(&mut s, &pin, &mut tx));
+        assert!(s.threads[0].pinned);
+        assert!(s.shell_ui.context_menu_thread_id.is_none());
     }
 }

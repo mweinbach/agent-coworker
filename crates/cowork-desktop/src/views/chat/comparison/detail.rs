@@ -11,7 +11,7 @@ use super::ComparisonView;
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{self, trace::BACK_CHEVRON};
 use crate::views::chat::genui::{handoff, spec_str};
-use crate::views::chat::{icons, visualization};
+use crate::views::chat::{icons, interactive_chart};
 
 pub(crate) fn view(
     k: &Kit,
@@ -50,14 +50,26 @@ pub(crate) fn view(
         .max_w(layout::TRANSCRIPT_MAX_WIDTH)
         .gap(layout::SPACE_XL)
         .child(intro);
-    if let Some(id) = spec_str(spec, "visualization") {
-        report = report.child(visualization::embed(
+    if let Some(chart_val) = spec.get("chart").filter(|v| v.is_object())
+        && let Ok(chart) =
+            serde_json::from_value::<cowork_protocol::chart::Chart>(chart_val.clone())
+        && chart.validate().is_ok()
+    {
+        let chart_key = handoff_chart_key(&detail.thread_id, spec, &chart);
+        report = report.child(interactive_chart::view(
             t,
-            id,
+            std::rc::Rc::new(chart),
+            &chart_key,
+            charts,
+            None,
+        ));
+    } else if let Some(image_val) = spec.get("image").filter(|v| v.is_object()) {
+        report = report.child(crate::views::chat::genui::image_cell(
+            t,
+            image_val,
             detail.workspace_path.as_deref(),
             cache,
-            charts,
-            &detail.thread_id,
+            480.0,
         ));
     }
     report = report.child(criteria(k, t, detail));
@@ -140,6 +152,44 @@ pub(crate) fn view(
                     ),
             ),
         )
+}
+
+fn handoff_chart_key(
+    thread_id: &str,
+    spec: &Value,
+    chart: &cowork_protocol::chart::Chart,
+) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let norm_bits = |v: f64| {
+        if v == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            v.to_bits()
+        }
+    };
+    let mut hasher = DefaultHasher::new();
+    spec_str(spec, "id").hash(&mut hasher);
+    spec_str(spec, "title").hash(&mut hasher);
+    chart.title.hash(&mut hasher);
+    std::mem::discriminant(&chart.kind).hash(&mut hasher);
+    chart.unit.hash(&mut hasher);
+    chart.labels.hash(&mut hasher);
+    for series in &chart.series {
+        series.name.hash(&mut hasher);
+        series.values.len().hash(&mut hasher);
+        for &v in &series.values {
+            norm_bits(v).hash(&mut hasher);
+        }
+    }
+    chart.target.map(norm_bits).hash(&mut hasher);
+    format!(
+        "{thread_id}:handoff-chart:{}:{}:{:016x}",
+        chart.labels.len(),
+        chart.series.len(),
+        hasher.finish()
+    )
 }
 
 fn section() -> El {
@@ -383,5 +433,41 @@ mod tests {
             value_text(Some(&json!("Not provided"))).as_deref(),
             Some("Not provided")
         );
+    }
+
+    #[test]
+    fn distinct_comparison_handoffs_use_distinct_chart_keys() {
+        let chart_a: cowork_protocol::chart::Chart = serde_json::from_value(json!({
+            "title": "Latency",
+            "kind": "bar",
+            "unit": "ms",
+            "labels": ["A", "B", "C"],
+            "series": [
+                {"name": "One", "values": [10, 20, 30]},
+                {"name": "Two", "values": [15, 25, 35]}
+            ]
+        }))
+        .unwrap();
+        let chart_b: cowork_protocol::chart::Chart = serde_json::from_value(json!({
+            "title": "Cost",
+            "kind": "bar",
+            "unit": "usd",
+            "labels": ["X", "Y"],
+            "series": [{"name": "Only", "values": [5, 8]}]
+        }))
+        .unwrap();
+        let spec_a = json!({"id": "cmp-1", "title": "First comparison"});
+        let spec_b = json!({"id": "cmp-2", "title": "Second comparison"});
+
+        let key_a1 = super::handoff_chart_key("thread-1", &spec_a, &chart_a);
+        let key_a2 = super::handoff_chart_key("thread-1", &spec_a, &chart_a);
+        let key_b = super::handoff_chart_key("thread-1", &spec_b, &chart_b);
+        let key_same_chart_diff_spec = super::handoff_chart_key("thread-1", &spec_b, &chart_a);
+        let key_other_thread = super::handoff_chart_key("thread-2", &spec_a, &chart_a);
+
+        assert_eq!(key_a1, key_a2);
+        assert_ne!(key_a1, key_b);
+        assert_ne!(key_a1, key_same_chart_diff_spec);
+        assert_ne!(key_a1, key_other_thread);
     }
 }

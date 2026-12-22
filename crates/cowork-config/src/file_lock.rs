@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use crate::sync::Mutex;
 use rusqlite::{Connection, ErrorCode};
 use sha2::{Digest, Sha256};
 
@@ -47,7 +47,7 @@ struct ResolvedLockSet {
 #[derive(Default)]
 struct PathGate {
     locked: Mutex<bool>,
-    sync_waiters: parking_lot::Condvar,
+    sync_waiters: crate::sync::Condvar,
     async_waiters: tokio::sync::Notify,
 }
 
@@ -125,7 +125,7 @@ fn stable_path_identity(target_path: &Path) -> String {
 }
 
 fn database_path_for_identity(identity: &str, lock_root: &Path) -> PathBuf {
-    let hash = hex::encode(Sha256::digest(identity.as_bytes()));
+    let hash = data_encoding::HEXLOWER.encode(&Sha256::digest(identity.as_bytes()));
     lock_root.join(format!("{hash}.sqlite"))
 }
 
@@ -429,6 +429,27 @@ where
     let res = callback();
     held.release_all();
     res
+}
+
+/// Synchronous [`with_file_lock_sync`] variant returning `Result<T, String>` (mapping
+/// [`ConfigError`] via [`ToString`]) for callers without a custom `From<ConfigError>` error type.
+pub fn with_file_lock_sync_string<T, F>(
+    target_path: &Path,
+    callback: F,
+    opts: FileLockOptions,
+) -> std::result::Result<T, String>
+where
+    F: FnOnce() -> std::result::Result<T, String>,
+{
+    struct StringError(String);
+
+    impl From<ConfigError> for StringError {
+        fn from(err: ConfigError) -> Self {
+            Self(err.to_string())
+        }
+    }
+
+    with_file_lock_sync(target_path, || callback().map_err(StringError), opts).map_err(|e| e.0)
 }
 
 /// Async cross-process + in-process advisory SQLite file lock (`locks/files/<sha256>.sqlite`).

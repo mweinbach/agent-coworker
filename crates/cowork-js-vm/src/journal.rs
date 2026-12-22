@@ -1,17 +1,19 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
 
-use parking_lot::Mutex;
-use regex::Regex;
+use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::sync::Mutex;
+
 const RESULT_OPEN: &str = "<workflow_result>";
 const RESULT_CLOSE: &str = "</workflow_result>";
+/// Maximum workflow replay journal size read into memory on resume (`64 MiB`).
+const MAX_WORKFLOW_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,12 +36,16 @@ pub struct WorkflowJournalOpenOptions {
 }
 
 pub fn assert_safe_workflow_run_id(run_id: &str) -> Result<String, String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"^wf_[A-Za-z0-9][A-Za-z0-9_-]{0,63}$").expect("valid workflow run id regex")
-    });
     let trimmed = run_id.trim();
-    if !re.is_match(trimmed) {
+    let valid = trimmed.strip_prefix("wf_").is_some_and(|rest| {
+        let bytes = rest.as_bytes();
+        (1..=64).contains(&bytes.len())
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes[1..]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    });
+    if !valid {
         return Err(format!(
             "invalid workflow run id \"{run_id}\": expected wf_ followed by letters, digits, _ or -"
         ));
@@ -117,7 +123,7 @@ pub fn hash_workflow_args(args: &Value) -> String {
     let canonical = canonicalize_json(effective);
     let mut hasher = Sha256::new();
     hasher.update(canonical.as_bytes());
-    hex::encode(hasher.finalize())
+    HEXLOWER.encode(&hasher.finalize())
 }
 
 pub fn digest_agent_call(args_hash: &str, prompt: &str, opts: &Value) -> String {
@@ -129,7 +135,7 @@ pub fn digest_agent_call(args_hash: &str, prompt: &str, opts: &Value) -> String 
     let canonical = canonicalize_json(&envelope);
     let mut hasher = Sha256::new();
     hasher.update(canonical.as_bytes());
-    hex::encode(hasher.finalize())
+    HEXLOWER.encode(&hasher.finalize())
 }
 
 fn is_symlink_or_reparse_point(path: &Path) -> Result<bool, String> {
@@ -301,16 +307,35 @@ impl WorkflowJournal {
         let path_cloned = path.clone();
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             ensure_unlinked_cowork_path(&cowork_dir_cloned, &path_cloned)?;
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path_cloned)
-                .map_err(|e| {
-                    format!(
-                        "failed opening workflow journal {}: {e}",
+            match fs::symlink_metadata(&path_cloned) {
+                Ok(meta) if !meta.is_file() => {
+                    return Err(format!(
+                        "refusing to write non-regular workflow journal {}",
                         path_cloned.display()
-                    )
-                })?;
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "failed inspecting workflow journal {}: {e}",
+                        path_cloned.display()
+                    ));
+                }
+            }
+            let mut opts = OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let mut file = opts.open(&path_cloned).map_err(|e| {
+                format!(
+                    "failed opening workflow journal {}: {e}",
+                    path_cloned.display()
+                )
+            })?;
             let meta = file.metadata().map_err(|e| {
                 format!(
                     "failed inspecting workflow journal {}: {e}",
@@ -343,7 +368,39 @@ impl WorkflowJournal {
 }
 
 fn read_journal_entries(file_path: &Path) -> Vec<WorkflowJournalEntry> {
-    let Ok(raw) = fs::read_to_string(file_path) else {
+    read_journal_entries_bounded(file_path, MAX_WORKFLOW_JOURNAL_BYTES)
+}
+
+fn read_journal_entries_bounded(file_path: &Path, max_bytes: u64) -> Vec<WorkflowJournalEntry> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let Ok(file) = opts.open(file_path) else {
+        return Vec::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > max_bytes {
+        return Vec::new();
+    }
+    let cap = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap.min(1 << 20));
+    if file
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    if bytes.len() as u64 > max_bytes {
+        return Vec::new();
+    }
+    let Ok(raw) = String::from_utf8(bytes) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -508,5 +565,66 @@ pub fn validate_against_json_schema(
         Ok(SchemaValidation::Ok(parsed))
     } else {
         Ok(SchemaValidation::Invalid(issues))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_entry() -> WorkflowJournalEntry {
+        WorkflowJournalEntry {
+            index: 0,
+            digest: "abc".to_owned(),
+            phase: None,
+            label: Some("step".to_owned()),
+            result: json!({"ok": true}),
+            agent_id: Some("agent-1".to_owned()),
+            usd_cost: Some(0.01),
+        }
+    }
+
+    #[tokio::test]
+    async fn journal_read_and_append_enforce_bounds_and_regular_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = sample_entry();
+        let line = format!("{}\n", serde_json::to_string(&entry).unwrap());
+        let file = tmp.path().join("journal.jsonl");
+        fs::write(&file, &line).unwrap();
+
+        assert_eq!(
+            read_journal_entries_bounded(&file, line.len() as u64),
+            vec![entry]
+        );
+        assert!(read_journal_entries_bounded(&file, line.len() as u64 - 1).is_empty());
+
+        let dir = tmp.path().join("dir.jsonl");
+        fs::create_dir(&dir).unwrap();
+        assert!(read_journal_entries_bounded(&dir, MAX_WORKFLOW_JOURNAL_BYTES).is_empty());
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link.jsonl");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(read_journal_entries_bounded(&link, MAX_WORKFLOW_JOURNAL_BYTES).is_empty());
+
+            let cowork_dir = tmp.path().join(".cowork");
+            let journal = WorkflowJournal::open(WorkflowJournalOpenOptions {
+                project_cowork_dir: cowork_dir.clone(),
+                run_id: "wf_append_symlink".to_owned(),
+                resume_from_run_id: None,
+                persist: true,
+            })
+            .await
+            .unwrap();
+            let outside = tmp.path().join("outside.jsonl");
+            fs::write(&outside, "").unwrap();
+            let target = workflow_run_dir(&cowork_dir, "wf_append_symlink")
+                .unwrap()
+                .join("journal.jsonl");
+            std::os::unix::fs::symlink(&outside, &target).unwrap();
+            assert!(journal.append(&sample_entry()).await.is_err());
+            assert!(fs::read_to_string(&outside).unwrap().is_empty());
+        }
     }
 }

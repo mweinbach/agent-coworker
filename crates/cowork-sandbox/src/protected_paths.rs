@@ -5,9 +5,9 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use cowork_config::canonicalize_sync;
+use cowork_config::sync::Mutex;
 use ignore::{WalkBuilder, WalkState};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind};
-use parking_lot::Mutex;
 
 use crate::env_utils::host_platform;
 use crate::policy::canonical_tmp_alias;
@@ -225,8 +225,9 @@ impl WorkspaceProtectedPathsCache {
             // Initial scan via `ignore::WalkBuilder` + start `notify::RecommendedWatcher`. Other
             // workspaces are not kept waiting meanwhile: the walk and the watcher attach can
             // take a while, and every sandboxed command in the process takes this lock.
-            let entry =
-                parking_lot::MutexGuard::unlocked(&mut guard, || self.populate_root_entry(&root));
+            let entry = cowork_config::sync::MutexGuard::unlocked(&mut guard, || {
+                self.populate_root_entry(&root)
+            });
             collect_filtered_candidates(
                 &entry.candidates,
                 &root,

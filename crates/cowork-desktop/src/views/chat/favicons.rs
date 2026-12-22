@@ -4,11 +4,12 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use rune::{Color, El, Image, ImageCache, SurfaceFit, el, text};
 use rune_kit::Kit;
+use tokio::sync::mpsc;
 
 use crate::theme::ThemeTokens;
 
@@ -16,6 +17,7 @@ const MAX_CACHE_ENTRIES: usize = 256;
 const MAX_FAVICON_BYTES: usize = 128 * 1024;
 const MAX_CONCURRENT_FETCHES: usize = 6;
 const FETCH_TIMEOUT_SECS: u64 = 4;
+const MAX_FAVICON_REDIRECTS: usize = 4;
 
 static FAVICON_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -44,10 +46,35 @@ struct FaviconCache {
     tx: mpsc::Sender<FaviconJob>,
 }
 
+struct InFlightGuard {
+    set: Arc<Mutex<HashSet<String>>>,
+    domain: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.domain);
+    }
+}
+
+fn insert_cache_entry(
+    entries: &mut HashMap<String, FaviconEntry>,
+    domain: String,
+    entry: FaviconEntry,
+) {
+    if !entries.contains_key(&domain) && entries.len() >= MAX_CACHE_ENTRIES {
+        entries.clear();
+    }
+    entries.insert(domain, entry);
+}
+
 fn global_cache() -> &'static FaviconCache {
     static CACHE: OnceLock<FaviconCache> = OnceLock::new();
     CACHE.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<FaviconJob>();
+        let (tx, rx) = mpsc::channel::<FaviconJob>(MAX_CACHE_ENTRIES);
         let _ = std::thread::Builder::new()
             .name("cowork-favicons".into())
             .spawn(move || run_worker(rx));
@@ -58,24 +85,36 @@ fn global_cache() -> &'static FaviconCache {
     })
 }
 
-fn run_worker(rx: mpsc::Receiver<FaviconJob>) {
+fn run_worker(mut rx: mpsc::Receiver<FaviconJob>) {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     else {
         return;
     };
-    let client = reqwest::Client::builder()
+    let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
-        .redirect(reqwest::redirect::Policy::limited(4))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if should_follow_redirect(attempt.previous().len(), attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
         .user_agent("CoworkDesktop/1.0")
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::warn!("Failed to build favicon HTTP client: {err}");
+            return;
+        }
+    };
     let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES));
 
     rt.block_on(async move {
-        let mut in_flight: HashSet<String> = HashSet::new();
-        while let Ok(first) = rx.recv() {
+        let in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        while let Some(first) = rx.recv().await {
             let mut batch = vec![first];
             while batch.len() < 32
                 && let Ok(next) = rx.try_recv()
@@ -83,12 +122,43 @@ fn run_worker(rx: mpsc::Receiver<FaviconJob>) {
                 batch.push(next);
             }
             for job in batch {
-                if !in_flight.insert(job.domain.clone()) {
-                    continue;
+                enum Admit {
+                    Added,
+                    Duplicate,
+                    Full,
                 }
+                let admit = {
+                    let mut set = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                    if set.contains(&job.domain) {
+                        Admit::Duplicate
+                    } else if set.len() >= MAX_CACHE_ENTRIES {
+                        Admit::Full
+                    } else {
+                        set.insert(job.domain.clone());
+                        Admit::Added
+                    }
+                };
+                match admit {
+                    Admit::Duplicate => continue,
+                    Admit::Full => {
+                        if let Some(cache) = global_cache_opt()
+                            && let Ok(mut guard) = cache.entries.lock()
+                            && matches!(guard.get(&job.domain), Some(FaviconEntry::Pending))
+                        {
+                            guard.remove(&job.domain);
+                        }
+                        continue;
+                    }
+                    Admit::Added => {}
+                }
+                let in_flight_guard = InFlightGuard {
+                    set: Arc::clone(&in_flight),
+                    domain: job.domain.clone(),
+                };
                 let client = client.clone();
                 let sem = Arc::clone(&sem);
                 tokio::spawn(async move {
+                    let _guard = in_flight_guard;
                     let Ok(_permit) = sem.acquire_owned().await else {
                         return;
                     };
@@ -96,22 +166,15 @@ fn run_worker(rx: mpsc::Receiver<FaviconJob>) {
                     if let Some(cache) = global_cache_opt()
                         && let Ok(mut guard) = cache.entries.lock()
                     {
-                        match fetched {
-                            Some((bytes, mime)) => {
-                                guard.insert(job.domain, FaviconEntry::Ready { bytes, mime });
-                            }
-                            None => {
-                                guard.insert(job.domain, FaviconEntry::Failed);
-                            }
-                        }
+                        let entry = match fetched {
+                            Some((bytes, mime)) => FaviconEntry::Ready { bytes, mime },
+                            None => FaviconEntry::Failed,
+                        };
+                        insert_cache_entry(&mut guard, job.domain, entry);
                     }
                     FAVICON_GENERATION.fetch_add(1, Ordering::Release);
                     (job.waker)();
                 });
-            }
-            // Keep the local dedup set bounded on long sessions.
-            if in_flight.len() > MAX_CACHE_ENTRIES {
-                in_flight.clear();
             }
         }
     });
@@ -126,7 +189,7 @@ async fn fetch_favicon_bytes(
     domain: &str,
 ) -> Option<(Arc<[u8]>, &'static str)> {
     let url = format!("https://www.google.com/s2/favicons?domain={domain}&sz=64");
-    let resp = client.get(&url).send().await.ok()?;
+    let mut resp = client.get(&url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -136,17 +199,28 @@ async fn fetch_favicon_bytes(
         .and_then(|v| v.to_str().ok())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    if let Some(len) = resp.content_length()
-        && len as usize > MAX_FAVICON_BYTES
+    let content_len = resp.content_length();
+    if let Some(len) = content_len
+        && len > MAX_FAVICON_BYTES as u64
     {
         return None;
     }
-    let bytes = resp.bytes().await.ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_FAVICON_BYTES {
+    let mut bytes = Vec::with_capacity(
+        content_len
+            .and_then(|len| usize::try_from(len).ok())
+            .map_or(0, |len| len.min(MAX_FAVICON_BYTES)),
+    );
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_FAVICON_BYTES {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.is_empty() {
         return None;
     }
     let mime = sniff_favicon_mime(&bytes, &content_type)?;
-    Some((Arc::<[u8]>::from(bytes.as_ref()), mime))
+    Some((Arc::<[u8]>::from(bytes), mime))
 }
 
 fn sniff_favicon_mime(bytes: &[u8], content_type: &str) -> Option<&'static str> {
@@ -176,6 +250,68 @@ fn sniff_favicon_mime(bytes: &[u8], content_type: &str) -> Option<&'static str> 
     }
 }
 
+fn is_ip_or_internal_host(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    let unbracketed = lower
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(&lower);
+    if unbracketed.is_empty()
+        || lower.starts_with('[')
+        || lower.ends_with(']')
+        || unbracketed.parse::<std::net::IpAddr>().is_ok()
+    {
+        return true;
+    }
+    if unbracketed == "localhost"
+        || unbracketed.ends_with(".localhost")
+        || unbracketed.ends_with(".local")
+        || unbracketed.ends_with(".localdomain")
+        || unbracketed.ends_with(".internal")
+        || unbracketed.ends_with(".home.arpa")
+        || unbracketed.ends_with(".lan")
+        || unbracketed.ends_with(".intranet")
+        || unbracketed.ends_with(".invalid")
+    {
+        return true;
+    }
+    unbracketed.split('.').all(|label| {
+        !label.is_empty()
+            && (label.bytes().all(|b| b.is_ascii_digit())
+                || label.strip_prefix("0x").is_some_and(|hex| {
+                    !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                }))
+    })
+}
+
+fn is_allowed_redirect_url(url: &url::Url) -> bool {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if matches!(
+        url.host(),
+        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) | None
+    ) {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    !lower.is_empty()
+        && lower.len() <= 253
+        && lower.contains('.')
+        && !is_ip_or_internal_host(&lower)
+        && lower
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        && !lower.split('.').any(str::is_empty)
+}
+
+fn should_follow_redirect(previous_len: usize, next: &url::Url) -> bool {
+    previous_len <= MAX_FAVICON_REDIRECTS && is_allowed_redirect_url(next)
+}
+
 /// Validates and normalizes a domain name suitable for favicon lookup.
 /// Rejects redirect hosts, localhost, IP-like strings, and non-DNS characters.
 pub fn normalize_favicon_domain(raw: &str) -> Option<String> {
@@ -184,30 +320,33 @@ pub fn normalize_favicon_domain(raw: &str) -> Option<String> {
         return None;
     }
     let host = if trimmed.contains("://") {
-        url::Url::parse(trimmed).ok()?.host_str()?.to_string()
+        let parsed = url::Url::parse(trimmed).ok()?;
+        if matches!(
+            parsed.host(),
+            Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) | None
+        ) {
+            return None;
+        }
+        parsed.host_str()?.to_string()
     } else {
-        trimmed
-            .split('/')
-            .next()
-            .unwrap_or(trimmed)
-            .split(':')
-            .next()
-            .unwrap_or(trimmed)
-            .to_string()
+        let authority = trimmed.split('/').next().unwrap_or(trimmed);
+        if authority.starts_with('[') || authority.contains('@') {
+            return None;
+        }
+        authority.split(':').next().unwrap_or(authority).to_string()
     };
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
     let stripped = lower.strip_prefix("www.").unwrap_or(&lower);
     if stripped.is_empty()
         || stripped.len() > 253
         || !stripped.contains('.')
-        || stripped == "localhost"
+        || is_ip_or_internal_host(&lower)
+        || is_ip_or_internal_host(stripped)
         || stripped == "vertexaisearch.cloud.google.com"
-        || stripped.ends_with(".local")
-        || stripped.ends_with(".invalid")
         || !stripped
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
-        || stripped.split('.').any(|lbl| lbl.is_empty())
+        || stripped.split('.').any(str::is_empty)
     {
         return None;
     }
@@ -230,14 +369,18 @@ pub fn get_favicon(
             Some(existing) => Some(existing.clone()),
             None if fetch => {
                 if let Some(wake) = waker {
-                    if guard.len() >= MAX_CACHE_ENTRIES {
-                        guard.clear();
-                    }
-                    guard.insert(norm.clone(), FaviconEntry::Pending);
-                    let _ = cache.tx.send(FaviconJob {
-                        domain: norm,
+                    match cache.tx.try_send(FaviconJob {
+                        domain: norm.clone(),
                         waker: Arc::clone(wake),
-                    });
+                    }) {
+                        Ok(()) => {
+                            insert_cache_entry(&mut guard, norm, FaviconEntry::Pending);
+                        }
+                        Err(
+                            mpsc::error::TrySendError::Full(_)
+                            | mpsc::error::TrySendError::Closed(_),
+                        ) => {}
+                    }
                 }
                 None
             }
@@ -354,6 +497,119 @@ mod tests {
         );
         assert_eq!(normalize_favicon_domain("localhost"), None);
         assert_eq!(normalize_favicon_domain("example.invalid"), None);
+    }
+
+    #[test]
+    fn normalize_favicon_domain_rejects_ip_literals_and_internal_hosts() {
+        for rejected in [
+            "127.0.0.1",
+            "192.168.1.1",
+            "10.0.0.1:8080",
+            "127.0.0.1.",
+            "www.127.0.0.1",
+            "https://127.0.0.1/favicon.ico",
+            "::1",
+            "[::1]",
+            "[::1]:8443",
+            "https://[::1]/favicon.ico",
+            "2001:db8::1",
+            "0177.0.0.1",
+            "127.1",
+            "0x7f.0.0.1",
+            "https://0177.0.0.1/",
+            "sub.localhost",
+            "printer.local",
+            "metadata.google.internal",
+            "user@example.com",
+        ] {
+            assert_eq!(
+                normalize_favicon_domain(rejected),
+                None,
+                "expected rejection for {rejected}"
+            );
+        }
+        assert_eq!(
+            normalize_favicon_domain("3com.com"),
+            Some("3com.com".into())
+        );
+    }
+
+    #[test]
+    fn redirect_policy_allows_only_https_public_hosts_within_hop_limit() {
+        let ok =
+            url::Url::parse("https://t3.gstatic.com/faviconV2?url=https://example.com").unwrap();
+        assert!(should_follow_redirect(1, &ok));
+        assert!(should_follow_redirect(MAX_FAVICON_REDIRECTS, &ok));
+        assert!(!should_follow_redirect(MAX_FAVICON_REDIRECTS + 1, &ok));
+
+        for blocked in [
+            "http://t3.gstatic.com/faviconV2",
+            "https://127.0.0.1/favicon.ico",
+            "https://[::1]/favicon.ico",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://localhost/favicon.ico",
+            "https://api.localhost/favicon.ico",
+            "https://metadata.google.internal/x",
+            "https://service.local/x",
+            "https://intranet/x",
+            "https://user:pass@t3.gstatic.com/x",
+        ] {
+            let parsed = url::Url::parse(blocked).unwrap();
+            assert!(
+                !should_follow_redirect(1, &parsed),
+                "expected redirect blocked for {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn in_flight_guard_removes_domain_on_drop_and_panic() {
+        let set = Arc::new(Mutex::new(HashSet::new()));
+        set.lock().unwrap().insert("a.com".to_string());
+        {
+            let _guard = InFlightGuard {
+                set: Arc::clone(&set),
+                domain: "a.com".to_string(),
+            };
+            assert!(set.lock().unwrap().contains("a.com"));
+        }
+        assert!(!set.lock().unwrap().contains("a.com"));
+
+        set.lock().unwrap().insert("b.com".to_string());
+        let set_panic = Arc::clone(&set);
+        let res = std::panic::catch_unwind(move || {
+            let _guard = InFlightGuard {
+                set: set_panic,
+                domain: "b.com".to_string(),
+            };
+            panic!("boom");
+        });
+        assert!(res.is_err());
+        assert!(!set.lock().unwrap().contains("b.com"));
+    }
+
+    #[test]
+    fn insert_cache_entry_enforces_max_entries() {
+        let mut entries = HashMap::new();
+        for i in 0..MAX_CACHE_ENTRIES {
+            insert_cache_entry(&mut entries, format!("d{i}.example"), FaviconEntry::Failed);
+        }
+        assert_eq!(entries.len(), MAX_CACHE_ENTRIES);
+        // Updating an existing entry does not clear the cache.
+        insert_cache_entry(
+            &mut entries,
+            "d0.example".to_string(),
+            FaviconEntry::Pending,
+        );
+        assert_eq!(entries.len(), MAX_CACHE_ENTRIES);
+        // Inserting a brand-new entry past capacity evicts so len stays bounded.
+        insert_cache_entry(
+            &mut entries,
+            "extra.example".to_string(),
+            FaviconEntry::Failed,
+        );
+        assert!(entries.len() <= MAX_CACHE_ENTRIES);
+        assert!(entries.contains_key("extra.example"));
     }
 
     #[test]

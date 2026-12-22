@@ -21,6 +21,8 @@ env:
   # on ephemeral CI runners so target/ stays compact and cacheable.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_INCREMENTAL: "0"
+  # Use the git CLI instead of libgit2 for large HTTPS git dependencies (rune, darkline, psychoscript).
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
 jobs:
   complexity:
@@ -87,8 +89,7 @@ jobs:
       - name: Setup Rust cache
         uses: ./.github/actions/setup-rust-cache
         with:
-          cache-scope: linux-dev
-          save-cache: "false"
+          cache-scope: protocol-manifest
 
       - name: Check for tracked build artifacts
         run: |
@@ -139,9 +140,6 @@ jobs:
       - name: Setup Linux sandbox
         uses: ./.github/actions/setup-linux-sandbox
 
-      - name: Setup Linux desktop dependencies
-        uses: ./.github/actions/setup-linux-desktop
-
       - name: Setup Rust cache
         uses: ./.github/actions/setup-rust-cache
         with:
@@ -186,6 +184,8 @@ jobs:
 
       - name: Setup Linux desktop dependencies
         uses: ./.github/actions/setup-linux-desktop
+        with:
+          skip-apt-update: "true"
 
       # cowork-server's desktop sidecar seam tests drive the Bun schema tooling.
       - name: Setup dependencies
@@ -200,19 +200,14 @@ jobs:
         run: cargo test --workspace --no-fail-fast
 
       - name: Desktop server e2e roundtrip
-        run: cargo build -p cowork-server --bin cowork-server && cargo test -p cowork-desktop --test e2e_roundtrip -- --ignored
+        run: cargo build --workspace --bin cowork-server && cargo test --workspace --test e2e_roundtrip -- --ignored
 
+  # Linux x64 sandbox and server integration suites already run on `ubuntu-latest` in `rust-test`
+  # and `test`; keeping only ARM64 avoids duplicating those runs and stops an `ubuntu-24.04`
+  # (glibc 2.39) job from restoring `ubuntu-latest`'s (`ubuntu-26.04`, glibc 2.42) `linux-dev` cache.
   linux-sandbox:
-    name: Linux native sandbox (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+    name: Linux native sandbox (arm64)
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -228,11 +223,11 @@ jobs:
         uses: ./.github/actions/setup-rust-cache
         with:
           cache-scope: linux-dev
-          save-cache: ${{ matrix.arch == 'arm64' && 'true' || 'false' }}
+          save-cache: "true"
 
       - name: Verify native runner architecture
         env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_ARCH: arm64
         run: bun -e 'if (process.platform !== "linux" || process.arch !== process.env.EXPECTED_ARCH) throw new Error("Native Linux runner architecture mismatch")'
 
       - name: Rust sandbox, runtime, and QuickJS VM regressions
@@ -266,11 +261,12 @@ jobs:
 
       # Replays every command the validator approves through the runner's own bash, dash, sh
       # and zsh, and writes the replay kit and fixture for the release-line run below.
+      # `--workspace` preserves `linux-dev`'s unified feature set so external deps stay cached.
       - name: Approved commands in the runner's shells
         env:
           COWORK_SHELL_DIFFERENTIAL_EXPORT: ${{ runner.temp }}/shell-kit
           COWORK_SHELL_DIFFERENTIAL_FIXTURE_DIR: ${{ runner.temp }}/shell-fixture
-        run: cargo test -p cowork-harness --test native_shell_differential -- --nocapture
+        run: cargo test --workspace --test native_shell_differential -- --nocapture
 
       # The official images carry every upstream patch for their release line. Each one replays
       # the same approved commands on its own copy of the fixture, mounted at the path the
@@ -339,23 +335,30 @@ jobs:
         with:
           cache-scope: windows-smoke-${{ matrix.arch }}
 
-      - name: Rust sandbox, runtime, and QuickJS VM regressions
-        run: cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-storage
-
-      - name: Rune desktop crate tests (Windows)
-        run: cargo test -p cowork-desktop -- --test-threads=4
+      # Skip the live MXC test function here (libtest --skip matches test names, not target names)
+      # so the next step runs it once with `--nocapture` for host PSEC diagnostics.
+      - name: Rust sandbox, runtime, QuickJS VM, storage, and desktop tests (Windows)
+        run: cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-storage -p cowork-desktop -- --test-threads=4 --skip windows_mxc_enforces_sandbox_or_fails_closed_when_psec_absent
 
       - name: Windows MXC sandbox enforcement
         shell: pwsh
         run: |
-          cargo test -p cowork-sandbox --test windows_mxc_live -- --nocapture
+          cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-storage -p cowork-desktop --test windows_mxc_live -- --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          cargo test -p cowork-tools --test bash_approval_parity_tests windows_bash_uses_host_sandbox -- --exact
+          cargo test --workspace --test bash_approval_parity_tests windows_bash_uses_host_sandbox -- --exact
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           bun run test -- test/build-desktop-resources.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Prebuild Rust server and CLI binaries
+        shell: pwsh
+        run: |
+          cargo build --workspace --bin cowork-server --bin cowork
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "COWORK_TEST_SERVER_BINARY=$(Join-Path $env:GITHUB_WORKSPACE 'target\debug\cowork-server.exe')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "COWORK_TEST_CLI_BINARY=$(Join-Path $env:GITHUB_WORKSPACE 'target\debug\cowork.exe')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Windows path and server smoke tests
         run: >
@@ -388,11 +391,18 @@ jobs:
         with:
           cache-scope: macos-smoke
 
-      - name: Rust sandbox, runtime, and QuickJS VM regressions
-        run: cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm
+      # Include `cowork-storage` so `serde_json/unbounded_depth` stays unified with the
+      # `cargo build --workspace` step below instead of recompiling `serde_json` and dependents.
+      - name: Rust sandbox, runtime, QuickJS VM, storage, and desktop tests (macOS)
+        run: cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-storage -p cowork-desktop -- --test-threads=4
 
-      - name: Rune desktop crate tests (macOS)
-        run: cargo test -p cowork-desktop -- --test-threads=4
+      - name: Prebuild Rust server and CLI binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --workspace --bin cowork-server --bin cowork
+          echo "COWORK_TEST_SERVER_BINARY=$GITHUB_WORKSPACE/target/debug/cowork-server" >> "$GITHUB_ENV"
+          echo "COWORK_TEST_CLI_BINARY=$GITHUB_WORKSPACE/target/debug/cowork" >> "$GITHUB_ENV"
 
       - name: macOS runtime and resource smoke
         run: >
@@ -427,9 +437,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Setup dependencies
-        uses: ./.github/actions/setup-bun
-
       - name: Setup Rust cache
         uses: ./.github/actions/setup-rust-cache
         with:
@@ -437,7 +444,7 @@ jobs:
           save-cache: "false"
 
       - name: Remote MCP smoke tests
-        run: cargo test -p cowork-mcp --test remote_grep_smoke -- --nocapture
+        run: cargo test --workspace --test remote_grep_smoke -- --nocapture
 
   build-smoke:
     name: Build smoke tests
@@ -449,17 +456,20 @@ jobs:
 
       - name: Setup dependencies
         uses: ./.github/actions/setup-bun
+        with:
+          install-command: ""
+          save-cache: "false"
 
       - name: Setup Rust cache
         uses: ./.github/actions/setup-rust-cache
         with:
           cache-scope: linux-release
 
-      - name: Build desktop resources
-        run: bun run build:desktop-resources
-
       - name: Build cowork-server binary
         run: bun run build:server-binary
+
+      - name: Build desktop resources
+        run: bun run build:desktop-resources -- --sidecar-binary dist/cowork-server
 
   mobile:
     name: Mobile
@@ -501,8 +511,5 @@ jobs:
           grep -q '"packageName":"cowork-pinned-https"' "$RUNNER_TEMP/mobile-autolinking-android.json"
           grep -q '"co.weinbach.cowork.mobile.pinnedhttps.CoworkPinnedHttpsModule"' "$RUNNER_TEMP/mobile-autolinking-android.json"
 
-      - name: Export iOS mobile bundle
-        run: cd apps/mobile && bunx expo export --platform ios --output-dir "$RUNNER_TEMP/cowork-mobile-ios" --clear
-
-      - name: Export Android mobile bundle
-        run: cd apps/mobile && bunx expo export --platform android --output-dir "$RUNNER_TEMP/cowork-mobile-android" --clear
+      - name: Export iOS and Android mobile bundles
+        run: cd apps/mobile && bunx expo export --platform ios --platform android --output-dir "$RUNNER_TEMP/cowork-mobile" --clear

@@ -751,6 +751,7 @@ async fn auth_connections_custom_models_preferences_and_24h_discovery_cache_stor
         tool_api_keys: Some(ToolApiKeys {
             exa: Some("exa-key".to_string()),
             parallel: None,
+            perplexity: Some("perplexity-key".to_string()),
         }),
     };
     write_connection_store(&paths, &store).await.unwrap();

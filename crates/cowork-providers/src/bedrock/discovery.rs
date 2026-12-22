@@ -11,8 +11,10 @@ use crate::bedrock::auth::{
     BedrockAuthConfig, BedrockAuthMethod, is_valid_bedrock_bearer_endpoint_url,
     sign_bedrock_request,
 };
+use crate::sse::{MAX_ERROR_BODY_BYTES, read_body_capped, read_body_limited};
 
 const DISCOVERY_TIMEOUT_SECS: u64 = 10;
+const MAX_DISCOVERY_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Claude thinking efforts by family + version (shared with request building), so new
 /// releases such as `claude-haiku-5-5` / `claude-mythos-5` are detected and `none` / `xhigh`
@@ -53,7 +55,7 @@ pub fn compute_bedrock_auth_fingerprint(auth: &BedrockAuthConfig) -> String {
             });
         }
     }
-    hex::encode(hasher.finalize())
+    data_encoding::HEXLOWER.encode(&hasher.finalize())
 }
 
 #[derive(Debug, Deserialize)]
@@ -198,7 +200,7 @@ async fn signed_get_json<T: serde::de::DeserializeOwned>(
 
     let status = resp.status();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_body_capped(resp, MAX_ERROR_BODY_BYTES).await;
         return Err(ProviderTransportError::http(
             status.as_u16(),
             format!(
@@ -210,7 +212,14 @@ async fn signed_get_json<T: serde::de::DeserializeOwned>(
         ));
     }
 
-    resp.json::<T>().await.map_err(|err| {
+    let body = read_body_limited(resp, MAX_DISCOVERY_BODY_BYTES)
+        .await
+        .map_err(|err| {
+            ProviderTransportError::protocol(format!(
+                "Invalid Bedrock control-plane JSON from {url}: {err}"
+            ))
+        })?;
+    serde_json::from_slice::<T>(&body).map_err(|err| {
         ProviderTransportError::protocol(format!(
             "Invalid Bedrock control-plane JSON from {url}: {err}"
         ))

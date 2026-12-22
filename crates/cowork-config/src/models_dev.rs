@@ -23,13 +23,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
-use parking_lot::RwLock;
+use crate::sync::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::paths::AiCoworkerPaths;
 use crate::provider_specs::ProviderWireProtocol;
 use crate::providers::ProviderName;
+use crate::stores::read_regular_file_to_string_bounded;
 
 /// Public models.dev catalog endpoint.
 pub const MODELS_DEV_API_URL: &str = "https://models.dev/api.json";
@@ -39,6 +40,7 @@ pub const MODELS_DEV_REFRESH_ENV: &str = "COWORK_MODELS_DEV_REFRESH";
 pub const MODELS_DEV_CACHE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
 const BUNDLED_SNAPSHOT_JSON: &str = include_str!("../../../config/models-dev.json");
+const MAX_MODELS_DEV_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TEXT_CHARS: usize = 300;
 const MAX_NAME_CHARS: usize = 120;
 const KNOWN_EFFORTS: [&str; 8] = [
@@ -698,7 +700,8 @@ pub fn models_dev_cache_path(paths: &AiCoworkerPaths) -> PathBuf {
 
 /// Reads the refreshed catalog cache; a missing or invalid file reads as `None`.
 pub fn read_models_dev_cache_sync(paths: &AiCoworkerPaths) -> Option<ModelsDevSnapshot> {
-    let raw = std::fs::read_to_string(models_dev_cache_path(paths)).ok()?;
+    let path = models_dev_cache_path(paths);
+    let raw = read_regular_file_to_string_bounded(&path, MAX_MODELS_DEV_CACHE_BYTES).ok()?;
     serde_json::from_str::<ModelsDevSnapshot>(&raw)
         .ok()
         .map(ModelsDevSnapshot::sanitize)
@@ -720,7 +723,7 @@ pub fn load_models_dev_cache(paths: &AiCoworkerPaths) -> bool {
 }
 
 /// Cache files [`ensure_models_dev_cache_loaded`] already read, with the `(mtime, len)` seen.
-static LOADED_CACHES: LazyLock<parking_lot::Mutex<HashMap<PathBuf, CacheStamp>>> =
+static LOADED_CACHES: LazyLock<crate::sync::Mutex<HashMap<PathBuf, CacheStamp>>> =
     LazyLock::new(Default::default);
 type CacheStamp = (Option<std::time::SystemTime>, u64);
 
@@ -989,5 +992,32 @@ mod tests {
             Some("MiniMax-M3")
         );
         assert!(sanitized.model(ProviderName::Minimax, "unknown").is_none());
+    }
+
+    #[test]
+    fn read_models_dev_cache_sync_rejects_oversized_and_symlinked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::get_ai_coworker_paths(Some(dir.path()), &HashMap::new());
+        assert!(read_models_dev_cache_sync(&paths).is_none());
+
+        let snapshot = ModelsDevSnapshot::default();
+        write_models_dev_cache_sync(&paths, &snapshot).unwrap();
+        assert!(read_models_dev_cache_sync(&paths).is_some());
+
+        let cache_path = models_dev_cache_path(&paths);
+        std::fs::File::create(&cache_path)
+            .unwrap()
+            .set_len(MAX_MODELS_DEV_CACHE_BYTES + 1)
+            .unwrap();
+        assert!(read_models_dev_cache_sync(&paths).is_none());
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside.json");
+            std::fs::write(&outside, serde_json::to_string(&snapshot).unwrap()).unwrap();
+            std::fs::remove_file(&cache_path).unwrap();
+            std::os::unix::fs::symlink(&outside, &cache_path).unwrap();
+            assert!(read_models_dev_cache_sync(&paths).is_none());
+        }
     }
 }

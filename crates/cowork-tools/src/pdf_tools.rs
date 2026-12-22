@@ -243,7 +243,10 @@ fn map_new_ids(value: &mut Value, report: &SaveReport) {
 enum PdfWritePolicy {
     Deny,
     DryRunCheck,
-    Authorized(Vec<PathBuf>),
+    Authorized {
+        files: Vec<PathBuf>,
+        precreated_dir: Option<PathBuf>,
+    },
 }
 
 struct CoworkPdfHost {
@@ -271,7 +274,10 @@ impl pdf::Host for CoworkPdfHost {
                     return assert_write_path_allowed(&resolved, &self.ctx)
                         .map_err(|e| e.to_string());
                 }
-                PdfWritePolicy::Authorized(allowed) => {
+                PdfWritePolicy::Authorized {
+                    files,
+                    precreated_dir,
+                } => {
                     if self.ctx.is_cancelled() {
                         return Err("Write operation cancelled.".into());
                     }
@@ -282,7 +288,16 @@ impl pdf::Host for CoworkPdfHost {
                         .map_err(|e| e.to_string())?;
                     let checked = assert_write_path_allowed(&resolved, &self.ctx)
                         .map_err(|e| e.to_string())?;
-                    if !allowed.iter().any(|path| path == &checked) {
+                    if precreated_dir.as_deref() == Some(checked.as_path()) {
+                        if fs::symlink_metadata(&checked).is_ok_and(|m| m.is_dir()) {
+                            return Ok(checked);
+                        }
+                        return Err(format!(
+                            "Write path '{}' is not a valid images directory.",
+                            checked.display()
+                        ));
+                    }
+                    if !files.iter().any(|path| path == &checked) {
                         return Err(format!(
                             "Write path '{}' was not authorized.",
                             checked.display()
@@ -300,7 +315,20 @@ impl pdf::Host for CoworkPdfHost {
         }
         let resolved =
             resolve_tool_path(p, &self.ctx.working_directory).map_err(|e| e.to_string())?;
-        assert_read_path_allowed(&resolved, &self.ctx).map_err(|e| e.to_string())
+        let checked = assert_read_path_allowed(&resolved, &self.ctx).map_err(|e| e.to_string())?;
+        let file = open_read_checked(&self.ctx, &checked).map_err(|e| e.to_string())?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("Failed to stat {}: {e}", checked.display()))?;
+        if meta.len() > MAX_PDF_BYTES {
+            return Err(format!(
+                "{} exceeds the {} PDF tool limit.",
+                checked.display(),
+                format_byte_limit(MAX_PDF_BYTES)
+            ));
+        }
+        drop(file);
+        Ok(checked)
     }
 
     fn password(&self) -> Option<String> {
@@ -710,6 +738,7 @@ impl BuiltinTool for PdfMcpTool {
         let is_read = pdf::reads(&op) && !exports_to_file;
 
         let mut write_policy = PdfWritePolicy::Deny;
+        let mut precreate_img_dir: Option<(PathBuf, PathBuf)> = None;
         if exports_to_file {
             if ctx.read_only_role {
                 return Err(ToolError::PathDenied(
@@ -813,16 +842,23 @@ impl BuiltinTool for PdfMcpTool {
                     )));
                 }
                 let auth_dest = authorize_file_change(&dest_path, ctx, "write").await?;
-                let mut allowed = vec![auth_dest.clone()];
                 if wants_images {
                     let img_dir_path = match explicit_images_dir.as_deref() {
                         Some(dir) => resolve_tool_path(dir, &ctx.working_directory)?,
                         None => derived_images_dir(&auth_dest),
                     };
                     let auth_img_dir = authorize_file_change(&img_dir_path, ctx, "write").await?;
-                    allowed.push(auth_img_dir);
+                    if auth_img_dir == auth_dest {
+                        return Err(ToolError::InvalidArguments(
+                            "'images_dir' must differ from the export destination file.".into(),
+                        ));
+                    }
+                    precreate_img_dir = Some((img_dir_path, auth_img_dir));
                 }
-                write_policy = PdfWritePolicy::Authorized(allowed);
+                write_policy = PdfWritePolicy::Authorized {
+                    files: vec![auth_dest],
+                    precreated_dir: None,
+                };
             }
         }
 
@@ -839,14 +875,65 @@ impl BuiltinTool for PdfMcpTool {
                 let base = edit_doc
                     .engine_document(0)
                     .map_err(|e| ToolError::Execution(format!("Failed to open PDF: {e}")))?;
+                let mut created_img_dir: Option<PathBuf> = None;
+                if let Some((raw_img_dir, auth_img_dir)) = precreate_img_dir {
+                    if let Some(parent) = auth_img_dir.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        if !parent.exists() {
+                            fs::create_dir_all(parent).map_err(|e| {
+                                ToolError::Execution(format!(
+                                    "Failed to create parent directory for {}: {e}",
+                                    raw_img_dir.display()
+                                ))
+                            })?;
+                        }
+                        let rechecked = assert_write_path_allowed(&raw_img_dir, &ctx_owned)?;
+                        let real_parent = fs::canonicalize(parent).map_err(|e| {
+                            ToolError::Execution(format!(
+                                "Failed to verify parent directory {}: {e}",
+                                parent.display()
+                            ))
+                        })?;
+                        if rechecked != auth_img_dir || real_parent != parent {
+                            return Err(ToolError::PathDenied(format!(
+                                "Write path '{}' changed before export.",
+                                raw_img_dir.display()
+                            )));
+                        }
+                    }
+                    match fs::create_dir(&auth_img_dir) {
+                        Ok(()) => created_img_dir = Some(auth_img_dir),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            return Err(ToolError::InvalidArguments(format!(
+                                "{} already exists; pick a new 'images_dir' path.",
+                                raw_img_dir.display()
+                            )));
+                        }
+                        Err(e) => {
+                            return Err(ToolError::Execution(format!(
+                                "Failed to create {}: {e}",
+                                raw_img_dir.display()
+                            )));
+                        }
+                    }
+                }
+                if let PdfWritePolicy::Authorized { precreated_dir, .. } = &mut write_policy {
+                    *precreated_dir = created_img_dir.clone();
+                }
                 let host = CoworkPdfHost {
                     ctx: ctx_owned,
                     password,
                     write_policy,
                 };
-                let mut done =
+                let call_res =
                     pdf::call(Kind::File, &inner_name, &args, &mut edit_doc, &base, &host)
-                        .map_err(ToolError::InvalidArguments)?;
+                        .map_err(ToolError::InvalidArguments);
+                if let Some(ref dir) = created_img_dir {
+                    // Remove the pre-created directory if no images were written into it.
+                    let _ = fs::remove_dir(dir);
+                }
+                let mut done = call_res?;
                 if dry_run && !done.ops.is_empty() {
                     done.answer["dry_run"] = json!(true);
                 }
@@ -1421,5 +1508,40 @@ mod tests {
             .unwrap_err();
         assert!(render_err.to_string().contains("cancelled"), "{render_err}");
         drop(tx);
+    }
+
+    #[test]
+    fn pdf_host_secondary_read_checks_regular_file_and_size_limit() {
+        let (_tmp, ctx, _pdf_path) = setup();
+        let host = CoworkPdfHost {
+            ctx: ctx.clone(),
+            password: None,
+            write_policy: PdfWritePolicy::Deny,
+        };
+
+        let ok_file = ctx.working_directory.join("note.txt");
+        fs::write(&ok_file, b"hello").unwrap();
+        assert_eq!(pdf::Host::path(&host, "note.txt", false).unwrap(), ok_file);
+
+        let subdir = ctx.working_directory.join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        assert!(pdf::Host::path(&host, "subdir", false).is_err());
+
+        let big = ctx.working_directory.join("oversized.bin");
+        fs::File::create(&big)
+            .unwrap()
+            .set_len(MAX_PDF_BYTES + 1)
+            .unwrap();
+        let err = pdf::Host::path(&host, "oversized.bin", false).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let fifo = ctx.working_directory.join("pipe.bin");
+            let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: `c_fifo` is a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            assert!(pdf::Host::path(&host, "pipe.bin", false).is_err());
+        }
     }
 }

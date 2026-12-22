@@ -10,6 +10,7 @@ import {
   useAccessibilityAnnouncement,
 } from "@/features/accessibility/mobile-accessibility";
 import { useMemoryStore } from "@/features/cowork/memoryStore";
+import { getOfflineCacheScope } from "@/features/cowork/offlineCacheStorage";
 import { useWorkspaceStore } from "@/features/cowork/workspaceStore";
 import { usePairingStore } from "@/features/pairing/pairingStore";
 import { isWorkspaceConnectionReady } from "@/features/relay/connectionState";
@@ -69,7 +70,15 @@ export default function MemoryScreen() {
   const upsertMemory = useMemoryStore((s) => s.upsertMemory);
   const deleteMemory = useMemoryStore((s) => s.deleteMemory);
   const isConnected = usePairingStore((s) => isWorkspaceConnectionReady(s.connectionState));
+  const connectedDesktopId = usePairingStore((s) => s.connectionState.connectedMacDeviceId);
+  const desktopId = connectedDesktopId ?? getOfflineCacheScope().desktopId;
   const activeWorkspaceCwd = useWorkspaceStore((s) => s.activeWorkspaceCwd);
+  const scopeKey = JSON.stringify([desktopId ?? "", activeWorkspaceCwd ?? ""]);
+  const scopeRef = useRef({ key: scopeKey, version: 0 });
+  if (scopeRef.current.key !== scopeKey) {
+    scopeRef.current = { key: scopeKey, version: scopeRef.current.version + 1 };
+  }
+  const previousScopeKeyRef = useRef(scopeKey);
   const [editorOpen, setEditorOpen] = useState(false);
   const [draftMode, setDraftMode] = useState<"create" | "upsert">("create");
   // Paired devices may only change workspace memory; user memory loads into every workspace, so
@@ -83,6 +92,20 @@ export default function MemoryScreen() {
   useAccessibilityAnnouncement(error ?? (loading ? "Loading memory entries" : null));
 
   useEffect(() => {
+    if (previousScopeKeyRef.current === scopeKey) {
+      return;
+    }
+    previousScopeKeyRef.current = scopeKey;
+    draftRevision.current += 1;
+    setEditorOpen(false);
+    setDraftMode("create");
+    setDraftId("");
+    setDraftContent("");
+    savingRef.current = false;
+    setIsSaving(false);
+  }, [scopeKey]);
+
+  useEffect(() => {
     if (isConnected && activeWorkspaceCwd) {
       void fetchMemories();
     }
@@ -92,6 +115,7 @@ export default function MemoryScreen() {
 
   const handleSave = async () => {
     if (!draftContent.trim() || savingRef.current) return;
+    const requestScope = scopeRef.current;
     savingRef.current = true;
     setIsSaving(true);
     const revision = draftRevision.current;
@@ -102,24 +126,31 @@ export default function MemoryScreen() {
         draftContent.trim(),
         draftMode,
       );
+      if (scopeRef.current !== requestScope) return;
       if (!saved || revision !== draftRevision.current) return;
       setDraftId("");
       setDraftContent("");
       setDraftMode("create");
       setEditorOpen(false);
     } finally {
-      savingRef.current = false;
-      setIsSaving(false);
+      if (scopeRef.current === requestScope) {
+        savingRef.current = false;
+        setIsSaving(false);
+      }
     }
   };
 
   const handleDelete = (entry: (typeof entries)[number]) => {
+    const requestScope = scopeRef.current;
     Alert.alert("Delete memory?", `Remove this ${entry.scope} memory entry?`, [
       { text: "Cancel", style: "cancel" },
       {
         text: "Delete",
         style: "destructive",
-        onPress: () => void deleteMemory(entry.scope, entry.id),
+        onPress: () => {
+          if (scopeRef.current !== requestScope) return;
+          void deleteMemory(entry.scope, entry.id);
+        },
       },
     ]);
   };

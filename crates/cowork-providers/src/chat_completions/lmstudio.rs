@@ -8,13 +8,17 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValu
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::sse::build_http_client;
+use crate::sse::{
+    MAX_ERROR_BODY_BYTES, build_http_client, build_loopback_http_client, read_body_capped,
+    read_body_limited,
+};
 
 /// Shared with `cowork-config` so the discovery-cache writer (provider catalog) and reader
 /// (config default-model resolution) normalize endpoints identically.
 pub use cowork_config::{DEFAULT_LM_STUDIO_BASE_URL, normalize_lmstudio_base_url};
 const MODEL_LIST_TIMEOUT_MS: u64 = 2_000;
 const MODEL_MUTATION_TIMEOUT_MS: u64 = 120_000;
+const MAX_LMSTUDIO_JSON_BODY_BYTES: usize = 16 * 1024 * 1024;
 const START_DEFAULT_TIMEOUT_MS: u64 = 20_000;
 const START_MAX_TIMEOUT_MS: u64 = 60_000;
 const START_POLL_INTERVAL_MS: u64 = 500;
@@ -225,10 +229,13 @@ pub struct LmStudioControlClient {
 
 impl LmStudioControlClient {
     pub fn new(options: LmStudioOptions) -> Self {
-        Self {
-            options,
-            client: build_http_client().expect("rustls HTTP client"),
+        let client = if is_loopback_lmstudio_url(&options.base_url) {
+            build_loopback_http_client()
+        } else {
+            build_http_client()
         }
+        .expect("rustls HTTP client");
+        Self { options, client }
     }
 
     fn build_headers(&self) -> Result<HeaderMap, ProviderTransportError> {
@@ -286,7 +293,7 @@ impl LmStudioControlClient {
 
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_body_capped(resp, MAX_ERROR_BODY_BYTES).await;
             return Err(ProviderTransportError::http(
                 status.as_u16(),
                 format!(
@@ -298,7 +305,14 @@ impl LmStudioControlClient {
             ));
         }
 
-        let parsed: LmStudioModelsEnvelope = resp.json().await.map_err(|err| {
+        let body = read_body_limited(resp, MAX_LMSTUDIO_JSON_BODY_BYTES)
+            .await
+            .map_err(|err| {
+                ProviderTransportError::protocol(format!(
+                    "LM Studio returned invalid JSON from {url}: {err}"
+                ))
+            })?;
+        let parsed: LmStudioModelsEnvelope = serde_json::from_slice(&body).map_err(|err| {
             ProviderTransportError::protocol(format!(
                 "LM Studio returned invalid JSON from {url}: {err}"
             ))
@@ -346,7 +360,7 @@ impl LmStudioControlClient {
 
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_body_capped(resp, MAX_ERROR_BODY_BYTES).await;
             return Err(ProviderTransportError::http(
                 status.as_u16(),
                 format!(
@@ -358,7 +372,12 @@ impl LmStudioControlClient {
             ));
         }
 
-        resp.json::<LmStudioLoadResult>().await.map_err(|err| {
+        let body = read_body_limited(resp, MAX_LMSTUDIO_JSON_BODY_BYTES)
+            .await
+            .map_err(|err| {
+                ProviderTransportError::protocol(format!("Invalid LM Studio load response: {err}"))
+            })?;
+        serde_json::from_slice::<LmStudioLoadResult>(&body).map_err(|err| {
             ProviderTransportError::protocol(format!("Invalid LM Studio load response: {err}"))
         })
     }
@@ -382,7 +401,7 @@ impl LmStudioControlClient {
 
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_body_capped(resp, MAX_ERROR_BODY_BYTES).await;
             return Err(ProviderTransportError::http(
                 status.as_u16(),
                 format!(
@@ -476,6 +495,16 @@ fn extract_port_str(base_url: &str) -> String {
         }
     }
     "1234".to_string()
+}
+
+struct KillOnDropChild(Option<tokio::process::Child>);
+
+impl Drop for KillOnDropChild {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            let _ = child.start_kill();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -652,14 +681,15 @@ impl LmStudioLocalService {
         cmd.stderr(std::process::Stdio::null());
         cmd.env_remove(cowork_sandbox::PARENT_MANAGED_ENV_VAR);
 
-        let mut child_opt = cmd.spawn().ok();
+        let mut child_guard = KillOnDropChild(cmd.spawn().ok());
 
         while Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(START_POLL_INTERVAL_MS)).await;
             let (running, _) = self.probe_running(&opts).await;
             if running {
-                // Reap the launcher child in the background once it exits so it never leaks as a zombie.
-                if let Some(mut child) = child_opt.take() {
+                // Disarm the drop guard and reap the launcher child in the background once it exits
+                // so it never leaks as a zombie and is not killed if the runtime shuts down later.
+                if let Some(mut child) = child_guard.0.take() {
                     tokio::spawn(async move {
                         let _ = child.wait().await;
                     });
@@ -674,9 +704,10 @@ impl LmStudioLocalService {
             }
         }
 
-        if let Some(mut child) = child_opt.take() {
+        if let Some(child) = child_guard.0.as_mut() {
             let _ = child.kill().await;
         }
+        let _ = child_guard.0.take();
 
         Ok(LmStudioLocalStartResult {
             ok: false,

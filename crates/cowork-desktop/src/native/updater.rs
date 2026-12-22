@@ -21,8 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use data_encoding::BASE64 as BASE64_STANDARD;
 use rune_update::config::UpdaterConfig as RuneUpdaterConfig;
 use rune_update::feed::{CheckCtx, Feed, FeedOutcome, StaticJsonFeed};
 use rune_update::hooks::{ProfileLease, UpdateHooks};
@@ -193,7 +192,11 @@ fn version_banner(version: &str) -> String {
 
 /// Decodes a base64 Ed25519 public key.
 pub fn decode_public_key(raw: &str) -> Option<[u8; 32]> {
-    BASE64_STANDARD.decode(raw.trim()).ok()?.try_into().ok()
+    BASE64_STANDARD
+        .decode(raw.trim().as_bytes())
+        .ok()?
+        .try_into()
+        .ok()
 }
 
 fn ensure_updatable_config(cfg: &UpdaterConfig) -> Result<[u8; 32], &'static str> {

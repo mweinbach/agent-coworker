@@ -75,13 +75,24 @@ pub(crate) fn resolve_allowed_reveal_roots_with(
 }
 
 fn spawn_detached_os_command(program: &str, args: &[String]) -> Result<()> {
-    Command::new(program)
+    let child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .with_context(|| format!("Failed to launch {program}"))?;
+    #[cfg(unix)]
+    {
+        let mut child = child;
+        let _ = std::thread::Builder::new()
+            .name("cowork-reap".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+    #[cfg(not(unix))]
+    let _ = child;
     Ok(())
 }
 
@@ -327,8 +338,6 @@ pub fn materialize_artifact_preview_file(
     mime_type: &str,
     data_url: &str,
 ) -> Result<PathBuf> {
-    use base64::Engine as _;
-
     let trimmed = data_url.trim();
     let Some(rest) = trimmed.strip_prefix("data:") else {
         bail!("Artifact preview must be a data: URL.");
@@ -354,8 +363,8 @@ pub fn materialize_artifact_preview_file(
     if cleaned_b64.len() > MAX_ARTIFACT_PREVIEW_OPEN_BYTES.saturating_mul(2) {
         bail!("Artifact preview exceeds maximum allowed size.");
     }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(&cleaned_b64)
+    let bytes = data_encoding::BASE64
+        .decode(cleaned_b64.as_bytes())
         .context("Failed to decode artifact preview base64 payload")?;
     if bytes.is_empty() || bytes.len() > MAX_ARTIFACT_PREVIEW_OPEN_BYTES {
         bail!("Artifact preview payload size is out of bounds.");
@@ -463,14 +472,19 @@ pub async fn fetch_image_bytes(
         let Some((header, payload)) = rest.split_once(',') else {
             bail!("Malformed data URL");
         };
-        if !header.ends_with(";base64") {
-            bail!("Only base64-encoded image data URLs are supported");
-        }
         let mime = header
-            .strip_suffix(";base64")
+            .split(';')
+            .next()
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
+        let is_base64 = header
+            .split(';')
+            .skip(1)
+            .any(|p| p.trim().eq_ignore_ascii_case("base64"));
+        if !is_base64 {
+            bail!("Only base64-encoded image data URLs are supported");
+        }
         if !mime.starts_with("image/") || mime == "image/svg+xml" {
             bail!("Blocked unsupported data URL image MIME type");
         }
@@ -592,6 +606,10 @@ fn is_publicly_routable_ipv4(v4: Ipv4Addr) -> bool {
     if a == 192 && b == 0 && c == 0 {
         return false;
     }
+    // 6to4 relay anycast (192.88.99.0/24)
+    if a == 192 && b == 88 && c == 99 {
+        return false;
+    }
     // Benchmarking (198.18.0.0/15)
     if a == 198 && (b == 18 || b == 19) {
         return false;
@@ -627,12 +645,32 @@ fn is_publicly_routable_ip(ip: IpAddr) -> bool {
             if (segs[0] & 0xffc0) == 0xfe80 || (segs[0] & 0xffc0) == 0xfec0 {
                 return false;
             }
+            // Discard-only prefix (0100::/64)
+            if segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 {
+                return false;
+            }
+            // Teredo tunneling (2001:0000::/32)
+            if segs[0] == 0x2001 && segs[1] == 0x0000 {
+                return false;
+            }
+            // Benchmarking (2001:0002::/48)
+            if segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000 {
+                return false;
+            }
             // Documentation prefix (2001:db8::/32)
             if segs[0] == 0x2001 && segs[1] == 0x0db8 {
                 return false;
             }
+            // 6to4 prefix (2002::/16)
+            if segs[0] == 0x2002 {
+                return false;
+            }
             // NAT64 well-known and local-use prefixes (64:ff9b::/96, 64:ff9b:1::/48)
             if segs[0] == 0x0064 && segs[1] == 0xff9b {
+                return false;
+            }
+            // IPv4-translated prefix (::ffff:0:0:0/96)
+            if matches!(segs, [0, 0, 0, 0, 0xffff, 0, _, _]) {
                 return false;
             }
             true
@@ -732,6 +770,12 @@ mod tests {
         assert_eq!(mime.as_deref(), Some("image/png"));
         assert_eq!(bytes, b"hello");
 
+        let (mime, bytes) = fetch_image_bytes("data:image/png;charset=utf-8;base64,aGVsbG8=", 1024)
+            .await
+            .unwrap();
+        assert_eq!(mime.as_deref(), Some("image/png"));
+        assert_eq!(bytes, b"hello");
+
         let err = fetch_image_bytes("file:///etc/passwd", 1024)
             .await
             .unwrap_err()
@@ -785,6 +829,33 @@ mod tests {
         assert!(!is_publicly_routable_ip(IpAddr::V6(
             "64:ff9b:1::10.0.0.1".parse().unwrap()
         )));
+        assert!(!is_publicly_routable_ip(IpAddr::V4(Ipv4Addr::new(
+            192, 88, 99, 1
+        ))));
+        assert!(!is_publicly_routable_ip(IpAddr::V6(
+            "2002:7f00:1::1".parse().unwrap()
+        )));
+        assert!(!is_publicly_routable_ip(IpAddr::V6(
+            "2001:0000:4136:e378::1".parse().unwrap()
+        )));
+        assert!(!is_publicly_routable_ip(IpAddr::V6(
+            "2001:0002::1".parse().unwrap()
+        )));
+        assert!(!is_publicly_routable_ip(IpAddr::V6(
+            "0100::1".parse().unwrap()
+        )));
+        assert!(!is_publicly_routable_ip(IpAddr::V6(
+            "::ffff:0:127.0.0.1".parse().unwrap()
+        )));
+        assert!(!is_publicly_routable_ip(IpAddr::V6(
+            "::ffff:192.88.99.1".parse().unwrap()
+        )));
+        assert!(is_publicly_routable_ip(IpAddr::V6(
+            "2001:4860:4860::8888".parse().unwrap()
+        )));
+        assert!(is_publicly_routable_ip(IpAddr::V6(
+            "2001:2:1::1".parse().unwrap()
+        )));
 
         for blocked in [
             "http://127.0.0.1:8080/a.png",
@@ -795,6 +866,10 @@ mod tests {
             "http://localhost:7337/a.png",
             "https://user:pass@8.8.8.8/a.png",
             "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+            "data:image/svg+xml;charset=utf-8;base64,PHN2Zz48L3N2Zz4=",
+            "data:IMAGE/SVG+XML ; charset=utf-8 ; base64,PHN2Zz48L3N2Zz4=",
+            "data:image/svg+xml;base64;charset=utf-8,PHN2Zz48L3N2Zz4=",
+            "data:image/png,not-base64",
         ] {
             assert!(
                 fetch_image_bytes(blocked, 1024).await.is_err(),

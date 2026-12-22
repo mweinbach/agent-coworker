@@ -15,11 +15,11 @@ use axum::Router;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::post;
+use cowork_config::sync::Mutex;
 use cowork_mcp::{
     HydratedMcpServer, LoadedMcpTool, McpAuthScope, McpCallContext, McpClientHost, McpConfigSource,
     McpRoot, McpServerConfig, McpServerTransport, load_mcp_tools,
 };
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 
 use crate::node_bin;

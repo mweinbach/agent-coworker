@@ -1,10 +1,12 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use chrono::Utc;
+use cowork_config::sync::Mutex;
 use cowork_config::{ProviderName, ToolCallingConfig, ToolCallingStrategy};
 use cowork_inference::{
     CanonicalMessage, Citation, ClientCapabilities as ProjectorCapabilities, ContentBlock,
@@ -22,13 +24,13 @@ use cowork_providers::{
 };
 use cowork_sandbox::{SandboxPolicy, policy_allows_network};
 use cowork_tools::{
-    ApprovalDecisionRequest, ApprovalHandler, CatalogToolSearchTool, CodeModeCells, CodeModeTool,
-    CostTrackerBridge, DeferredToolCatalog, StructuredQuestionOption, StructuredUserQuestion,
-    ToolBatchCall, ToolExecutionContext, ToolMap, ToolOutput, assert_write_path_allowed,
-    create_builtin_tools, execute_tool_batch, maybe_spill_tool_output_with_inner,
-    native_mcp_server_allowed,
+    ApprovalDecisionRequest, ApprovalHandler, CatalogToolSearchTool, CodeModeCallEvent,
+    CodeModeCallEventSink, CodeModeCells, CodeModeTool, CostTrackerBridge, DeferredToolCatalog,
+    StructuredQuestionOption, StructuredUserQuestion, ToolBatchCall, ToolExecutionContext, ToolMap,
+    ToolOutput, assert_write_path_allowed, canonicalize_with_missing_tail, create_builtin_tools,
+    execute_tool_batch, maybe_spill_tool_output_with_inner, native_mcp_server_allowed,
+    normalize_lexical_path, protected_credential_roots,
 };
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -139,7 +141,7 @@ pub struct TurnStepRunner {
 /// turn starts dispatches the same tools the provider is told about.
 #[derive(Clone, Default)]
 pub struct CodexBridgeCatalog {
-    inner: Arc<parking_lot::RwLock<Option<BridgeCatalogState>>>,
+    inner: Arc<cowork_config::sync::RwLock<Option<BridgeCatalogState>>>,
 }
 
 #[derive(Clone)]
@@ -236,6 +238,41 @@ impl TurnStepRunner {
         TurnCancellationHandle {
             cancel_token: self.cancel_token.clone(),
             cancel_tx: self.cancel_tx.clone(),
+        }
+    }
+
+    /// The events that open a turn: `TurnStarted`, then the user message that started it.
+    fn opening_events(&self) -> Vec<StreamEvent> {
+        let mut events = vec![StreamEvent::TurnStarted {
+            turn_id: self.cfg.turn_id.clone(),
+        }];
+        if let Some((text, client_message_id)) = &self.cfg.initial_user_message {
+            events.push(StreamEvent::UserMessage {
+                turn_id: self.cfg.turn_id.clone(),
+                text: text.clone(),
+                client_message_id: client_message_id.clone(),
+                steer_request_id: None,
+                annotations: tool_retry_turn_annotation(&self.tool_retry_targets)
+                    .into_iter()
+                    .collect(),
+            });
+        }
+        events
+    }
+
+    /// Emits the turn's opening events for a turn that fails before `run_turn` can, so the
+    /// request it accepted still reaches clients and the journal.
+    pub fn emit_opening_events(&self, sink: &dyn HarnessEventSink) {
+        let mut projector = StreamEventProjector::new(
+            &self.cfg.thread_id,
+            ProjectorCapabilities {
+                tool_retry_lineage: self.cfg.tool_retry_lineage,
+            },
+        );
+        for event in self.opening_events() {
+            for notif in projector.project(&event) {
+                sink.send_notification(&notif.method, notif.params);
+            }
         }
     }
 
@@ -346,12 +383,14 @@ impl TurnStepRunner {
         } else {
             false
         };
+        let code_mode_events_open = Arc::new(AtomicBool::new(true));
         let teardown = TurnTeardownGuard {
             tool_ctx,
             installed_cost_bridge,
             codex_catalog: self.codex_catalog.clone(),
             steer: Arc::clone(steer),
             interactions: Arc::clone(interactions),
+            code_mode_events_open: Arc::clone(&code_mode_events_open),
             completed_normally: false,
         };
 
@@ -765,40 +804,39 @@ impl TurnStepRunner {
             )
         });
 
-        let mut projector = StreamEventProjector::new(
+        let projector = Arc::new(Mutex::new(StreamEventProjector::new(
             &self.cfg.thread_id,
             ProjectorCapabilities {
                 tool_retry_lineage: self.cfg.tool_retry_lineage,
             },
-        );
+        )));
 
-        let retry_tracker = ToolRetryAttemptTracker::new(self.tool_retry_targets.clone());
+        let retry_tracker = Arc::new(ToolRetryAttemptTracker::new(
+            self.tool_retry_targets.clone(),
+        ));
         let emit_stream_event = |proj: &mut StreamEventProjector, ev: &StreamEvent| {
-            let annotated = retry_tracker.observe(ev);
-            for notif in proj.project(annotated.as_ref().unwrap_or(ev)) {
-                sink.send_notification(&notif.method, notif.params);
-            }
+            project_and_send(proj, &retry_tracker, sink.as_ref(), ev);
+        };
+        let make_code_mode_sink = |call_id: &str| -> CodeModeCallEventSink {
+            let item_prefix = format!("toolCall:{}:", self.cfg.turn_id);
+            let parent_key = projector
+                .lock()
+                .current_tool_item_id(&self.cfg.turn_id, call_id)
+                .and_then(|id| id.strip_prefix(&item_prefix))
+                .unwrap_or(call_id)
+                .to_owned();
+            build_code_mode_call_sink(
+                self.cfg.turn_id.clone(),
+                parent_key,
+                Arc::clone(&projector),
+                Arc::clone(&retry_tracker),
+                Arc::clone(&sink),
+                Arc::clone(&code_mode_events_open),
+            )
         };
 
-        emit_stream_event(
-            &mut projector,
-            &StreamEvent::TurnStarted {
-                turn_id: self.cfg.turn_id.clone(),
-            },
-        );
-        if let Some((ref user_text, ref client_msg_id)) = self.cfg.initial_user_message {
-            emit_stream_event(
-                &mut projector,
-                &StreamEvent::UserMessage {
-                    turn_id: self.cfg.turn_id.clone(),
-                    text: user_text.clone(),
-                    client_message_id: client_msg_id.clone(),
-                    steer_request_id: None,
-                    annotations: tool_retry_turn_annotation(&self.tool_retry_targets)
-                        .into_iter()
-                        .collect(),
-                },
-            );
+        for event in self.opening_events() {
+            emit_stream_event(&mut projector.lock(), &event);
         }
 
         let mut current_continuation = initial_continuation;
@@ -809,6 +847,10 @@ impl TurnStepRunner {
         // True only when the final loop iteration ran to completion (no `break`), i.e. the turn
         // used up its step budget.
         let mut steps_exhausted = false;
+        // Native steers that could not be recorded into history because their step aborted or
+        // failed without partial assistant output; held here so turn-end settlement rejects them
+        // with correlated errors.
+        let mut unrecorded_native_steers = Vec::new();
         // Precompute static tool definitions once per turn; only harness `toolSearch` mutates them.
         let mut static_step_tools: Option<(Vec<ToolDefinition>, Vec<String>)> =
             if self.tools_disabled {
@@ -894,7 +936,7 @@ impl TurnStepRunner {
                     sink.send_notification(notif.method_name(), notif.to_json_value());
                 }
                 emit_stream_event(
-                    &mut projector,
+                    &mut projector.lock(),
                     &StreamEvent::Error {
                         turn_id: self.cfg.turn_id.clone(),
                         message: msg,
@@ -917,7 +959,7 @@ impl TurnStepRunner {
                         &self.cfg.turn_id,
                         entry,
                         &mut history,
-                        &mut projector,
+                        &mut projector.lock(),
                         &emit_stream_event,
                     );
                 }
@@ -941,7 +983,18 @@ impl TurnStepRunner {
                         if let Some(cells) = &cells {
                             cells.extend_definitions(&mut defs);
                         }
-                        let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
+                        // Deferral only hides schemas; it withholds nothing. Providers derive
+                        // their native tools and sandbox from this list, so it names every
+                        // permitted tool, not just the ones declared so far.
+                        let mut names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
+                        for name in deferred_catalog.inner_tools().keys() {
+                            if !activated.contains(name) {
+                                names.push(name.clone());
+                            }
+                        }
+                        if enable_mcp && cowork_tools::mcp_access_enabled(teardown.tool_ctx) {
+                            names.push("mcpCall".to_owned());
+                        }
                         cached_deferred_tools = Some((act_len, defs.clone(), names.clone()));
                         (defs, names)
                     }
@@ -978,7 +1031,7 @@ impl TurnStepRunner {
                 Ok(policy) => policy,
                 Err(message) => {
                     emit_stream_event(
-                        &mut projector,
+                        &mut projector.lock(),
                         &StreamEvent::Error {
                             turn_id: self.cfg.turn_id.clone(),
                             message,
@@ -1028,11 +1081,11 @@ impl TurnStepRunner {
             let max_attempts = policy.max_attempts.max(1);
             let mut delivered_steers = Vec::new();
             let step_result = {
-                // Native acknowledgements and provider tokens share one ordered projector.
-                let projection = Mutex::new(&mut projector);
+                // Native acknowledgements, provider tokens, and detached Code Mode cells share one
+                // ordered projector; never hold the mutex across an `.await`.
                 let mut sink_fn = |ev: StreamEvent| {
                     partial_output.lock().observe(&ev);
-                    emit_stream_event(&mut projection.lock(), &ev);
+                    emit_stream_event(&mut projector.lock(), &ev);
                 };
                 let step = async {
                     execute_step_with_sink(
@@ -1070,7 +1123,7 @@ impl TurnStepRunner {
                         entries = steer.next_native_delivery(), if self.cfg.provider == ProviderName::CodexCli => {
                             for entry in &entries {
                                 emit_steer_user_message_event(
-                                    &self.cfg.turn_id, entry, &mut projection.lock(), &emit_stream_event,
+                                    &self.cfg.turn_id, entry, &mut projector.lock(), &emit_stream_event,
                                 );
                             }
                             delivered_steers.extend(entries);
@@ -1105,7 +1158,7 @@ impl TurnStepRunner {
                     aborted: true,
                 });
                 // Close the old bubble before the steer, even when no TextEnd arrived.
-                for notif in projector.finish_partial_step(&self.cfg.turn_id) {
+                for notif in projector.lock().finish_partial_step(&self.cfg.turn_id) {
                     sink.send_notification(&notif.method, notif.params);
                 }
                 if let Some(partial) = partial_output.into_inner().into_message() {
@@ -1121,20 +1174,22 @@ impl TurnStepRunner {
                 steer.interrupt_codex_if_bound();
             }
             steer.clear_codex_binding();
-            // Acknowledgements racing completion still need their user item. Those already
-            // shown live are retained for history only and never resubmitted to the provider.
+            // Acknowledgements racing completion still need their user item, but only if the step
+            // actually records them into history (so an abort or partial-less failure does not
+            // emit a ghost `UserMessage`). Those already shown live are never resubmitted.
             steer.settle_native_deliveries().await;
-            for entry in steer.take_natively_delivered() {
-                emit_steer_user_message_event(
-                    &self.cfg.turn_id,
-                    &entry,
-                    &mut projector,
-                    &emit_stream_event,
-                );
-                delivered_steers.push(entry);
-            }
+            let settled_steers = steer.take_natively_delivered();
             let step_ok = match step_result {
                 Ok(res) => {
+                    for entry in settled_steers {
+                        emit_steer_user_message_event(
+                            &self.cfg.turn_id,
+                            &entry,
+                            &mut projector.lock(),
+                            &emit_stream_event,
+                        );
+                        delivered_steers.push(entry);
+                    }
                     model_call(ModelCallOutcome::Completed {
                         assistant: &res.assistant,
                         usage: &res.usage,
@@ -1150,16 +1205,30 @@ impl TurnStepRunner {
                     });
                     if is_abort {
                         status = "interrupted".to_owned();
+                        unrecorded_native_steers.extend(delivered_steers);
+                        unrecorded_native_steers.extend(settled_steers);
                     } else {
                         status = "failed".to_owned();
                         // Never leave a dangling user tail or include tool calls that didn't run.
                         if let Some(partial) = partial_output.into_inner().into_message() {
+                            for entry in settled_steers {
+                                emit_steer_user_message_event(
+                                    &self.cfg.turn_id,
+                                    &entry,
+                                    &mut projector.lock(),
+                                    &emit_stream_event,
+                                );
+                                delivered_steers.push(entry);
+                            }
                             history
                                 .extend(delivered_steers.into_iter().map(build_steer_user_message));
                             history.push(partial);
+                        } else {
+                            unrecorded_native_steers.extend(delivered_steers);
+                            unrecorded_native_steers.extend(settled_steers);
                         }
                         emit_stream_event(
-                            &mut projector,
+                            &mut projector.lock(),
                             &StreamEvent::Error {
                                 turn_id: self.cfg.turn_id.clone(),
                                 message: err.message,
@@ -1378,7 +1447,7 @@ impl TurnStepRunner {
                         ))),
                         teardown.tool_ctx,
                         None,
-                        &mut projector,
+                        &mut projector.lock(),
                         &emit_stream_event,
                     ));
                 }
@@ -1394,7 +1463,13 @@ impl TurnStepRunner {
                     if let Some(cells) = &mut cells
                         && cells.handles(call)
                     {
-                        let result = cells.dispatch(call, teardown.tool_ctx).await;
+                        let code_mode_ctx = (call.tool_name == "codeMode").then(|| {
+                            let mut ctx = teardown.tool_ctx.clone();
+                            ctx.on_code_mode_call = Some(make_code_mode_sink(&call.call_id));
+                            ctx
+                        });
+                        let dispatch_ctx = code_mode_ctx.as_ref().unwrap_or(teardown.tool_ctx);
+                        let result = cells.dispatch(call, dispatch_ctx).await;
                         result_slots[idx] = Some(finalize_tool_call_result(
                             &self.cfg.turn_id,
                             ToolCallIdent {
@@ -1410,9 +1485,13 @@ impl TurnStepRunner {
                             } else {
                                 self.cfg.overflow_threshold_chars
                             },
-                            &mut projector,
+                            &mut projector.lock(),
                             &emit_stream_event,
                         ));
+                        if self.cancel_token.is_cancelled() || *self.cancel_rx.borrow() {
+                            interrupted_mid_batch = true;
+                            break;
+                        }
                         idx += 1;
                         continue;
                     }
@@ -1460,29 +1539,48 @@ impl TurnStepRunner {
                             raw_res,
                             teardown.tool_ctx,
                             self.cfg.overflow_threshold_chars,
-                            &mut projector,
+                            &mut projector.lock(),
                             &emit_stream_event,
                         ));
+                        if self.cancel_token.is_cancelled() || *self.cancel_rx.borrow() {
+                            interrupted_mid_batch = true;
+                            break;
+                        }
                         idx += 1;
                         continue;
                     }
 
                     let batch_start = idx;
-                    while idx < tool_calls.len()
-                        && !cells.as_ref().is_some_and(|c| c.handles(&tool_calls[idx]))
-                        && !(use_harness_tool_search
-                            && matches!(
-                                tool_calls[idx].tool_name.as_str(),
-                                "toolSearch" | "toolCall"
-                            ))
-                    {
+                    if call.tool_name == "codeMode" {
+                        // Isolate each `codeMode` call so its nested observer binds to its own call ID.
                         idx += 1;
+                    } else {
+                        while idx < tool_calls.len()
+                            && !cells.as_ref().is_some_and(|c| c.handles(&tool_calls[idx]))
+                            && tool_calls[idx].tool_name != "codeMode"
+                            && !(use_harness_tool_search
+                                && matches!(
+                                    tool_calls[idx].tool_name.as_str(),
+                                    "toolSearch" | "toolCall"
+                                ))
+                        {
+                            idx += 1;
+                        }
                     }
 
+                    let code_mode_ctx = (idx - batch_start == 1
+                        && tool_calls[batch_start].tool_name == "codeMode")
+                        .then(|| {
+                            let mut ctx = teardown.tool_ctx.clone();
+                            ctx.on_code_mode_call =
+                                Some(make_code_mode_sink(&tool_calls[batch_start].call_id));
+                            ctx
+                        });
+                    let batch_ctx = code_mode_ctx.as_ref().unwrap_or(teardown.tool_ctx);
                     let batch_results = execute_tool_batch(
                         &tools_map,
                         &tool_calls[batch_start..idx],
-                        teardown.tool_ctx,
+                        batch_ctx,
                         None,
                     )
                     .await;
@@ -1534,7 +1632,7 @@ impl TurnStepRunner {
                                 b_res.output,
                                 teardown.tool_ctx,
                                 self.cfg.overflow_threshold_chars,
-                                &mut projector,
+                                &mut projector.lock(),
                                 &emit_stream_event,
                             ));
                         }
@@ -1567,7 +1665,7 @@ impl TurnStepRunner {
                         )),
                         teardown.tool_ctx,
                         None,
-                        &mut projector,
+                        &mut projector.lock(),
                         &emit_stream_event,
                     ));
                 }
@@ -1636,15 +1734,35 @@ impl TurnStepRunner {
         steer.clear_codex_binding();
         steer.close_admission();
         steer.settle_native_deliveries().await;
+        let mut rejected_steers = unrecorded_native_steers;
         for entry in steer.take_natively_delivered() {
-            record_late_native_steer_message(
+            if let Some(unrecorded) = record_late_native_steer_message(
                 &self.cfg.turn_id,
                 entry,
                 &mut history,
-                &mut projector,
+                &mut projector.lock(),
                 &emit_stream_event,
-            );
+            ) {
+                rejected_steers.push(unrecorded);
+            }
         }
+        let unsettled_native = steer.drain_unsettled_native();
+        // Re-check after clearing timed-out in-flight entries so a later steer that already
+        // succeeded is not left stranded behind a head-of-line-blocked RPC.
+        for entry in steer.take_natively_delivered() {
+            if let Some(unrecorded) = record_late_native_steer_message(
+                &self.cfg.turn_id,
+                entry,
+                &mut history,
+                &mut projector.lock(),
+                &emit_stream_event,
+            ) {
+                rejected_steers.push(unrecorded);
+            }
+        }
+        rejected_steers.extend(unsettled_native);
+        rejected_steers.extend(steer.drain_pending());
+
         let rejection_message = if status == "interrupted" {
             STEER_REJECTED_INTERRUPTED
         } else if steps_exhausted {
@@ -1652,9 +1770,9 @@ impl TurnStepRunner {
         } else {
             STEER_REJECTED_TURN_ENDED
         };
-        for entry in steer.drain_pending() {
+        for entry in rejected_steers {
             emit_stream_event(
-                &mut projector,
+                &mut projector.lock(),
                 &StreamEvent::Error {
                     turn_id: self.cfg.turn_id.clone(),
                     message: rejection_message.to_owned(),
@@ -1665,11 +1783,25 @@ impl TurnStepRunner {
             );
         }
 
+        // Running out of steps otherwise looks exactly like the model finishing its work.
+        if steps_exhausted && status == "completed" {
+            emit_stream_event(
+                &mut projector.lock(),
+                &StreamEvent::Error {
+                    turn_id: self.cfg.turn_id.clone(),
+                    message: max_steps_notice(max_steps),
+                    code: Some("validation_failed".to_owned()),
+                    steer_request_id: None,
+                    client_message_id: None,
+                },
+            );
+        }
+
         interactions.cancel_all_pending("Turn ended.");
         teardown.finish();
 
         emit_stream_event(
-            &mut projector,
+            &mut projector.lock(),
             &StreamEvent::TurnCompleted {
                 turn_id: self.cfg.turn_id.clone(),
                 status: status.clone(),
@@ -1759,11 +1891,13 @@ struct TurnTeardownGuard<'a> {
     codex_catalog: CodexBridgeCatalog,
     steer: Arc<SteerCoordinator>,
     interactions: Arc<InteractionManager>,
+    code_mode_events_open: Arc<AtomicBool>,
     completed_normally: bool,
 }
 
 impl TurnTeardownGuard<'_> {
     fn finish(mut self) {
+        self.code_mode_events_open.store(false, Ordering::Release);
         if self.installed_cost_bridge {
             self.tool_ctx.cost_tracker_bridge = None;
             self.codex_catalog.clear_cost_bridge();
@@ -1777,6 +1911,7 @@ impl Drop for TurnTeardownGuard<'_> {
         if self.completed_normally {
             return;
         }
+        self.code_mode_events_open.store(false, Ordering::Release);
         if self.installed_cost_bridge {
             self.tool_ctx.cost_tracker_bridge = None;
             self.codex_catalog.clear_cost_bridge();
@@ -1786,6 +1921,240 @@ impl Drop for TurnTeardownGuard<'_> {
         self.interactions
             .cancel_all_pending("Turn aborted unexpectedly.");
     }
+}
+
+/// Cap for projected nested `codeMode` tool payloads stored in the journal and sent over WS.
+/// The JS VM itself still receives the un-truncated value from the tool bridge.
+const MAX_NESTED_TOOL_ARGS_BYTES: usize = 128 * 1024;
+const MAX_NESTED_TOOL_RESULT_BYTES: usize = 64 * 1024;
+const NESTED_TOOL_STRING_LIMITS: [usize; 5] = [60_000, 16_000, 4_000, 1_000, 250];
+const NESTED_TOOL_ARRAY_LIMITS: [usize; 3] = [64, 16, 4];
+
+/// What the user sees when a turn stops because it used up its step budget.
+fn max_steps_notice(max_steps: usize) -> String {
+    let steps = if max_steps == 1 { "step" } else { "steps" };
+    format!(
+        "Stopped after reaching the limit of {max_steps} {steps} for one turn, so the work may be unfinished. Send another message to continue."
+    )
+}
+
+fn project_and_send(
+    proj: &mut StreamEventProjector,
+    retry_tracker: &ToolRetryAttemptTracker,
+    sink: &dyn HarnessEventSink,
+    ev: &StreamEvent,
+) {
+    let annotated = retry_tracker.observe(ev);
+    for notif in proj.project(annotated.as_ref().unwrap_or(ev)) {
+        sink.send_notification(&notif.method, notif.params);
+    }
+}
+
+fn build_code_mode_call_sink(
+    turn_id: String,
+    parent_key: String,
+    projector: Arc<Mutex<StreamEventProjector>>,
+    retry_tracker: Arc<ToolRetryAttemptTracker>,
+    sink: Arc<dyn HarnessEventSink>,
+    open: Arc<AtomicBool>,
+) -> CodeModeCallEventSink {
+    Arc::new(move |event| match event {
+        CodeModeCallEvent::Start {
+            call_id,
+            operation,
+            name,
+            input,
+            ..
+        } => {
+            let raw_args = if operation == "call" {
+                input.get("arguments").cloned().unwrap_or(Value::Null)
+            } else {
+                input
+            };
+            let bounded =
+                bound_nested_tool_value(&name, raw_args, MAX_NESTED_TOOL_ARGS_BYTES, false);
+            let args_map = match bounded {
+                Value::Object(map) => map,
+                Value::Null => Map::new(),
+                other => Map::from_iter([("input".to_owned(), other)]),
+            };
+            let key = cowork_protocol::code_mode::code_mode_child_call_key(&parent_key, &call_id);
+            let mut proj = projector.lock();
+            if !open.load(Ordering::Acquire) {
+                return;
+            }
+            project_and_send(
+                &mut proj,
+                &retry_tracker,
+                sink.as_ref(),
+                &StreamEvent::ToolCallStart {
+                    turn_id: turn_id.clone(),
+                    key: key.clone(),
+                    name: name.clone(),
+                    initial_args: (!args_map.is_empty()).then(|| args_map.clone()),
+                },
+            );
+            project_and_send(
+                &mut proj,
+                &retry_tracker,
+                sink.as_ref(),
+                &StreamEvent::ToolCallEnd {
+                    turn_id: turn_id.clone(),
+                    key,
+                    name,
+                    arguments: Some(args_map),
+                    retry_of: None,
+                    input_digest: None,
+                },
+            );
+        }
+        CodeModeCallEvent::End {
+            call_id,
+            name,
+            status,
+            output,
+            error,
+            ..
+        } => {
+            let denied = status == "denied";
+            let is_error = status != "succeeded";
+            let result = if !is_error {
+                bound_nested_tool_value(
+                    &name,
+                    output.unwrap_or(Value::Null),
+                    MAX_NESTED_TOOL_RESULT_BYTES,
+                    true,
+                )
+            } else {
+                let message = error.unwrap_or_else(|| {
+                    if status == "cancelled" {
+                        "Tool call cancelled.".to_owned()
+                    } else {
+                        "Tool call failed.".to_owned()
+                    }
+                });
+                json!({ "error": message })
+            };
+            let key = cowork_protocol::code_mode::code_mode_child_call_key(&parent_key, &call_id);
+            let mut proj = projector.lock();
+            if !open.load(Ordering::Acquire) {
+                return;
+            }
+            project_and_send(
+                &mut proj,
+                &retry_tracker,
+                sink.as_ref(),
+                &StreamEvent::ToolResult {
+                    turn_id: turn_id.clone(),
+                    key,
+                    name,
+                    result,
+                    is_error,
+                    denied,
+                },
+            );
+        }
+    })
+}
+
+fn json_byte_len(value: &Value) -> usize {
+    #[derive(Default)]
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter::default();
+    if serde_json::to_writer(&mut counter, value).is_ok() {
+        counter.0
+    } else {
+        usize::MAX
+    }
+}
+
+fn shrink_json_for_projection(
+    value: &Value,
+    max_str_chars: usize,
+    max_array_items: Option<usize>,
+) -> Value {
+    match value {
+        Value::String(s) => {
+            let len = s.chars().count();
+            if len > max_str_chars {
+                let omitted = len - max_str_chars;
+                let prefix: String = s.chars().take(max_str_chars).collect();
+                Value::String(format!("{prefix}… [truncated {omitted} chars]"))
+            } else {
+                value.clone()
+            }
+        }
+        Value::Array(items) => {
+            let cap = max_array_items.unwrap_or(items.len());
+            let mut out = Vec::with_capacity(items.len().min(cap) + 1);
+            for item in items.iter().take(cap) {
+                out.push(shrink_json_for_projection(
+                    item,
+                    max_str_chars,
+                    max_array_items,
+                ));
+            }
+            if items.len() > cap {
+                out.push(Value::String(format!(
+                    "… [truncated {} items]",
+                    items.len() - cap
+                )));
+            }
+            Value::Array(out)
+        }
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        shrink_json_for_projection(v, max_str_chars, max_array_items),
+                    )
+                })
+                .collect(),
+        ),
+        _ => value.clone(),
+    }
+}
+
+fn bound_nested_tool_value(
+    tool_name: &str,
+    value: Value,
+    max_bytes: usize,
+    is_result: bool,
+) -> Value {
+    // `html_render` / `html_preview` results carry small attachment metadata that the UI must keep
+    // intact to mount inline renders.
+    if is_result
+        && (cowork_protocol::html_render::is_html_render_tool_name(tool_name)
+            || cowork_protocol::html_render::is_html_preview_tool_name(tool_name))
+    {
+        return value;
+    }
+    if json_byte_len(&value) <= max_bytes {
+        return value;
+    }
+    for str_limit in NESTED_TOOL_STRING_LIMITS {
+        let candidate = shrink_json_for_projection(&value, str_limit, None);
+        if json_byte_len(&candidate) <= max_bytes {
+            return candidate;
+        }
+    }
+    for arr_limit in NESTED_TOOL_ARRAY_LIMITS {
+        let candidate = shrink_json_for_projection(&value, 250, Some(arr_limit));
+        if json_byte_len(&candidate) <= max_bytes {
+            return candidate;
+        }
+    }
+    shrink_json_for_projection(&value, 120, Some(1))
 }
 
 struct TurnSharedCostBridge {
@@ -1981,22 +2350,30 @@ fn record_steer_message<F>(
     history.push(build_steer_user_message(entry));
 }
 
+/// Inserts a late natively delivered steer before a trailing assistant message and emits its
+/// `UserMessage` stream event. Returns `Some(entry)` without emitting or mutating `history` when
+/// there is no trailing assistant message (never leaving a dangling `User` tail) so the caller can
+/// reject it with a correlated `StreamEvent::Error`.
 fn record_late_native_steer_message<F>(
     turn_id: &str,
     entry: crate::steer::SteerEntry,
     history: &mut Vec<CanonicalMessage>,
     projector: &mut StreamEventProjector,
     emit: &F,
-) where
+) -> Option<crate::steer::SteerEntry>
+where
     F: Fn(&mut StreamEventProjector, &StreamEvent),
 {
-    emit_steer_user_message_event(turn_id, &entry, projector, emit);
     if history
         .last()
         .is_some_and(|m| m.role == MessageRole::Assistant)
     {
+        emit_steer_user_message_event(turn_id, &entry, projector, emit);
         let insert_idx = history.len() - 1;
         history.insert(insert_idx, build_steer_user_message(entry));
+        None
+    } else {
+        Some(entry)
     }
 }
 
@@ -2285,7 +2662,7 @@ pub fn digest_tool_input(tool_name: &str, args: &Value) -> Value {
     );
     json!({
         "algorithm": "sha256",
-        "value": hex::encode(Sha256::digest(canonical.as_bytes())),
+        "value": data_encoding::HEXLOWER.encode(&Sha256::digest(canonical.as_bytes())),
         "canonicalBytes": canonical.len(),
     })
 }
@@ -2718,10 +3095,122 @@ fn is_codex_file_change_approval(method: &str) -> bool {
     method.contains("fileChange") || method == "applyPatchApproval"
 }
 
+/// Blocks writes targeting protected credential roots, `cowork_home`, or `.git` / `.cowork`
+/// segments even on unscoped `DangerFullAccess` Codex file approvals (where arbitrary
+/// out-of-workspace roots such as `/somewhere/else` remain permitted). When `is_grant_root` is
+/// `true`, also rejects any root that covers a protected root as an ancestor (such as `/`,
+/// `<HOME>`, a parent of `cowork_home`, or a strict ancestor of `working_directory`).
+fn assert_not_protected_write_target(
+    path: &Path,
+    ctx: &ToolExecutionContext,
+    is_grant_root: bool,
+) -> Result<(), String> {
+    let lexical = normalize_lexical_path(path);
+    let resolved = canonicalize_with_missing_tail(path);
+    let path_within = |candidate: &Path, root: &Path| -> bool {
+        let mut cand_it = candidate.components();
+        for root_comp in root.components() {
+            match (cand_it.next(), root_comp) {
+                (Some(Component::Normal(a)), Component::Normal(b))
+                    if a.to_string_lossy()
+                        .eq_ignore_ascii_case(&b.to_string_lossy()) => {}
+                (Some(a), b) if a == b => {}
+                _ => return false,
+            }
+        }
+        true
+    };
+    let same_path = |a: &Path, b: &Path| path_within(a, b) && path_within(b, a);
+    let ws_lex = normalize_lexical_path(&ctx.working_directory);
+    let ws_canon = canonicalize_with_missing_tail(&ctx.working_directory);
+    let is_workspace_root = same_path(&lexical, &ws_lex) || same_path(&resolved, &ws_canon);
+    let mut ws_auth_roots = vec![ctx.working_directory.join(".cowork").join("auth")];
+    if let Some(project_root) = ctx
+        .agent_config
+        .as_ref()
+        .and_then(|c| c.project_cowork_dir.parent())
+    {
+        ws_auth_roots.push(project_root.join(".cowork").join("auth"));
+    }
+    let is_ws_auth_root = |root_lex: &Path, root_canon: &Path| {
+        ws_auth_roots.iter().any(|wa| {
+            let wa_lex = normalize_lexical_path(wa);
+            let wa_canon = canonicalize_with_missing_tail(wa);
+            same_path(root_lex, &wa_lex) || same_path(root_canon, &wa_canon)
+        })
+    };
+
+    let mut protected_roots = protected_credential_roots(ctx);
+    protected_roots.push(ctx.cowork_home.clone());
+    for root in protected_roots {
+        let root_lex = normalize_lexical_path(&root);
+        let root_canon = canonicalize_with_missing_tail(&root);
+        if path_within(&lexical, &root_lex)
+            || path_within(&lexical, &root_canon)
+            || path_within(&resolved, &root_lex)
+            || path_within(&resolved, &root_canon)
+        {
+            return Err(format!(
+                "Write access to protected path is blocked: {}",
+                resolved.display()
+            ));
+        }
+        if is_grant_root
+            && (path_within(&root_lex, &lexical)
+                || path_within(&root_canon, &lexical)
+                || path_within(&root_lex, &resolved)
+                || path_within(&root_canon, &resolved))
+        {
+            // An exact `grantRoot` of `working_directory` remains permitted when workspace MCP
+            // credentials (`<workspace>/.cowork/auth`) are absent; any strict ancestor of the
+            // workspace or any root covering user/home/Cowork-home protected directories is denied.
+            let allow_exact_workspace_without_auth = is_workspace_root
+                && is_ws_auth_root(&root_lex, &root_canon)
+                && std::fs::symlink_metadata(&root_lex).is_err()
+                && std::fs::symlink_metadata(&root_canon).is_err();
+            if !allow_exact_workspace_without_auth {
+                return Err(format!(
+                    "Write grant root covering protected path is blocked: {}",
+                    resolved.display()
+                ));
+            }
+        }
+    }
+    if is_grant_root
+        && !is_workspace_root
+        && (path_within(&ws_lex, &lexical)
+            || path_within(&ws_canon, &lexical)
+            || path_within(&ws_lex, &resolved)
+            || path_within(&ws_canon, &resolved))
+    {
+        return Err(format!(
+            "Write grant root covering workspace root is blocked: {}",
+            resolved.display()
+        ));
+    }
+    for (candidate, ws) in [(&lexical, &ws_lex), (&resolved, &ws_canon)] {
+        let rel = candidate.strip_prefix(ws).unwrap_or(candidate);
+        for comp in rel.components() {
+            if let Component::Normal(os) = comp {
+                let s = os.to_string_lossy();
+                if s.eq_ignore_ascii_case(".git") || s.eq_ignore_ascii_case(".cowork") {
+                    return Err(format!(
+                        "Write access to protected '{s}' directory is blocked: {}",
+                        resolved.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// TS `assertApprovalPreservesPolicy`: a native Codex approval must not let the child escape the
 /// hard floors `resolve_codex_sandbox_and_approval_policy` put on the turn. Command escalation is
-/// refused outright for scoped, read-only and network-disabled turns; scoped file grants must keep
-/// `grantRoot` and every listed path inside the assigned `targetPaths`.
+/// refused outright for scoped, read-only and network-disabled turns; file grants validate
+/// `grantRoot` and every listed path against `assert_write_path_allowed` whenever scoped or not
+/// `DangerFullAccess` (and still block protected credential roots, `cowork_home`, `.git`, and
+/// `.cowork` under `DangerFullAccess`).
 fn assert_codex_approval_preserves_policy(
     ctx: &ToolExecutionContext,
     is_file_change: bool,
@@ -2773,21 +3262,30 @@ fn assert_codex_approval_preserves_policy(
             policy.kind_str()
         ));
     }
-    if !scoped {
-        return Ok(());
-    }
+    let full_access = matches!(policy, SandboxPolicy::DangerFullAccess { .. });
 
-    // Codex grants access to grantRoot, not merely the displayed patch paths. Without an explicit
-    // root the extent of a native file grant is ambiguous.
-    let grant_root = params
-        .get("grantRoot")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or("Scoped file approval requires an explicit grantRoot.")?;
+    // Codex grants access to `grantRoot`, not merely the displayed patch paths. Preserve exact
+    // bytes (do not trim) so a trailing space such as `"src "` cannot be silently normalized to
+    // `"src"` before validation.
+    let grant_root = match params.get("grantRoot") {
+        None | Some(Value::Null) => {
+            if scoped {
+                return Err("Scoped file approval requires an explicit grantRoot.".into());
+            }
+            None
+        }
+        Some(Value::String(s)) if !s.trim().is_empty() && !s.contains('\0') => Some(s.as_str()),
+        Some(_) => {
+            return Err(if scoped {
+                "Scoped file approval requires an explicit grantRoot.".into()
+            } else {
+                "Invalid file approval grantRoot.".into()
+            });
+        }
+    };
     let cwd = match params.get("cwd") {
         None | Some(Value::Null) => ctx.working_directory.clone(),
-        Some(Value::String(s)) if !s.trim().is_empty() => PathBuf::from(s),
+        Some(Value::String(s)) if !s.trim().is_empty() && !s.contains('\0') => PathBuf::from(s),
         Some(_) => return Err("Invalid file approval cwd.".into()),
     };
     let mut targets: Vec<&Value> = Vec::new();
@@ -2811,14 +3309,32 @@ fn assert_codex_approval_preserves_policy(
     };
     targets.extend(&change_keys);
 
-    let grant_root = Value::String(grant_root.to_owned());
-    for target in std::iter::once(&grant_root).chain(targets) {
-        let Some(raw) = target.as_str().filter(|s| !s.trim().is_empty()) else {
-            return Err("Scoped file approval contains an ambiguous target.".into());
+    if !full_access && ctx.yolo && grant_root.is_none() && targets.is_empty() {
+        return Err(
+            "File approval under YOLO requires an explicit grantRoot or target path when workspace-write policy is active."
+                .into(),
+        );
+    }
+
+    let grant_root_val = grant_root.map(|s| Value::String(s.to_owned()));
+    for (is_grant_root, target) in grant_root_val
+        .iter()
+        .map(|v| (true, v))
+        .chain(targets.into_iter().map(|v| (false, v)))
+    {
+        let Some(raw) = target
+            .as_str()
+            .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+        else {
+            return Err("File approval contains an ambiguous target.".into());
         };
         // `path.resolve(workingDirectory, cwd, target)`: absolute segments replace the base.
         let resolved = ctx.working_directory.join(&cwd).join(raw);
-        assert_write_path_allowed(&resolved, ctx).map_err(|e| e.to_string())?;
+        if scoped || !full_access {
+            assert_write_path_allowed(&resolved, ctx).map_err(|e| e.to_string())?;
+        } else {
+            assert_not_protected_write_target(&resolved, ctx, is_grant_root)?;
+        }
     }
     Ok(())
 }
@@ -2852,22 +3368,40 @@ impl CodexDynamicBridge {
         params: &Value,
     ) -> bool {
         if is_file_change {
-            let fp = ["grantRoot", "path", "filePath"]
+            let target_display = ["grantRoot", "path", "filePath"]
                 .iter()
-                .find_map(|key| params.get(*key).and_then(Value::as_str))
-                .map(PathBuf::from)
-                .unwrap_or_else(|| self.tool_ctx.working_directory.clone());
+                .find_map(|key| {
+                    params
+                        .get(*key)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                })
+                .or_else(|| {
+                    let changes = params.get("fileChanges").and_then(Value::as_object)?;
+                    let mut keys: Vec<&str> = changes
+                        .keys()
+                        .map(String::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .collect();
+                    if keys.is_empty() {
+                        return None;
+                    }
+                    keys.sort_unstable();
+                    Some(keys.join(", "))
+                })
+                .unwrap_or_else(|| self.tool_ctx.working_directory.display().to_string());
             return self
                 .interactions
                 .approve_command(ApprovalDecisionRequest {
-                    command: format!("apply_patch {}", fp.display()),
+                    command: format!("apply_patch {target_display}"),
                     reason: params
                         .get("reason")
                         .and_then(Value::as_str)
                         .unwrap_or("requires_manual_review")
                         .to_owned(),
                     category: Some("filesystem".to_owned()),
-                    detail: Some(format!("Modify file {}", fp.display())),
+                    detail: Some(format!("Modify file {target_display}")),
                     cwd: self.tool_ctx.working_directory.clone(),
                 })
                 .await
@@ -4798,5 +5332,549 @@ mod tests {
         let (status, transport) = run_budget_probe(cfg, Duration::from_millis(400)).await;
         assert_eq!(status, "completed");
         assert!(transport.seen.lock()[0].0, "Codex gets an unbounded budget");
+    }
+
+    #[test]
+    fn unscoped_codex_file_approval_enforces_workspace_write_and_protected_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let mut ctx = ToolExecutionContext::new_for_tests(
+            home.clone(),
+            ws.clone(),
+            ProviderName::CodexCli,
+            "m",
+        );
+        // Default `new_for_tests` policy is unscoped `WorkspaceWrite`, `yolo = false`.
+        assert!(
+            assert_codex_approval_preserves_policy(&ctx, true, &json!({ "grantRoot": "/etc" }))
+                .is_err()
+        );
+        assert!(
+            assert_codex_approval_preserves_policy(
+                &ctx,
+                true,
+                &json!({ "fileChanges": { "/etc/passwd": { "type": "update" } } }),
+            )
+            .is_err()
+        );
+        assert!(
+            assert_codex_approval_preserves_policy(
+                &ctx,
+                true,
+                &json!({ "path": ws.join(".git/hooks/pre-commit").to_string_lossy() }),
+            )
+            .is_err()
+        );
+        assert!(
+            assert_codex_approval_preserves_policy(&ctx, true, &json!({ "reason": "edit" }))
+                .is_ok()
+        );
+
+        // Under YOLO + `WorkspaceWrite`, an explicit target/root is required and stays confined.
+        ctx.yolo = true;
+        assert!(
+            assert_codex_approval_preserves_policy(&ctx, true, &json!({ "reason": "edit" }))
+                .is_err()
+        );
+        assert!(
+            assert_codex_approval_preserves_policy(
+                &ctx,
+                true,
+                &json!({ "path": ws.join("src/a.rs").to_string_lossy() }),
+            )
+            .is_ok()
+        );
+
+        // `grantRoot` must not be trimmed before validation.
+        let mut scoped_ctx = ctx.clone();
+        scoped_ctx.target_paths = Some(vec![ws.join("src")]);
+        assert!(
+            assert_codex_approval_preserves_policy(
+                &scoped_ctx,
+                true,
+                &json!({ "grantRoot": "src " })
+            )
+            .is_err()
+        );
+
+        // Unscoped `DangerFullAccess` still permits ordinary external roots while blocking
+        // credential roots, `cowork_home`, `.git`, and `.cowork`.
+        let mut full_ctx = ctx;
+        full_ctx.sandbox_policy = SandboxPolicy::DangerFullAccess {
+            network: Some(true),
+        };
+        assert!(
+            assert_codex_approval_preserves_policy(
+                &full_ctx,
+                true,
+                &json!({ "grantRoot": "/somewhere/else" }),
+            )
+            .is_ok()
+        );
+        for blocked in [
+            home.join(".ssh/authorized_keys"),
+            home.join(".cowork/sessions.db"),
+            ws.join(".git/config"),
+            ws.join(".cowork/config.json"),
+        ] {
+            assert!(
+                assert_codex_approval_preserves_policy(
+                    &full_ctx,
+                    true,
+                    &json!({ "path": blocked.to_string_lossy() }),
+                )
+                .is_err(),
+                "DangerFullAccess must still block {}",
+                blocked.display()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prompt_native_approval_displays_file_changes_keys_for_legacy_patch() {
+        #[derive(Default)]
+        struct CaptureRequests {
+            requests: Mutex<Vec<(String, Value)>>,
+            seen: tokio::sync::Notify,
+        }
+        impl HarnessEventSink for CaptureRequests {
+            fn send_notification(&self, _method: &str, _params: Value) {}
+            fn send_server_request(&self, request_id: &str, _method: &str, params: Value) {
+                self.requests.lock().push((request_id.to_owned(), params));
+                self.seen.notify_waiters();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let sink = Arc::new(CaptureRequests::default());
+        let im = Arc::new(InteractionManager::new(
+            "t",
+            Arc::clone(&sink) as Arc<dyn HarnessEventSink>,
+        ));
+        let ctx = ToolExecutionContext::new_for_tests(home, ws, ProviderName::CodexCli, "m");
+        let bridge = TurnStepRunner::build_codex_dynamic_tool_handler(
+            ToolMap::new(),
+            ctx,
+            Arc::clone(&im),
+            None,
+        );
+
+        let notified = sink.seen.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let params = json!({
+            "fileChanges": {
+                "src/b.rs": { "type": "update" },
+                "src/a.rs": { "type": "add" }
+            }
+        });
+        let call =
+            tokio::spawn(
+                async move { bridge.request_approval("applyPatchApproval", &params).await },
+            );
+        if sink.requests.lock().is_empty() {
+            tokio::time::timeout(Duration::from_secs(2), notified)
+                .await
+                .expect("prompt emitted");
+        }
+        let (req_id, payload) = sink.requests.lock()[0].clone();
+        im.resolve_client_response(&req_id, &json!({ "approved": false }))
+            .unwrap();
+        assert!(!call.await.unwrap());
+        assert_eq!(payload["command"], json!("apply_patch src/a.rs, src/b.rs"));
+    }
+
+    #[test]
+    fn record_late_native_steer_only_emits_when_inserted_before_assistant() {
+        let mut projector = StreamEventProjector::new(
+            "t",
+            ProjectorCapabilities {
+                tool_retry_lineage: false,
+            },
+        );
+        let emitted = Mutex::new(Vec::<String>::new());
+        let emit = |_proj: &mut StreamEventProjector, ev: &StreamEvent| {
+            if let StreamEvent::UserMessage { text, .. } = ev {
+                emitted.lock().push(text.clone());
+            }
+        };
+        let entry = crate::steer::SteerEntry {
+            request_id: "steer_1".to_owned(),
+            text: "late".to_owned(),
+            client_message_id: Some("cm-late".to_owned()),
+            content: Vec::new(),
+            delivered_natively: true,
+        };
+
+        let mut history = vec![new_user_text_message("hi")];
+        let returned = record_late_native_steer_message(
+            "turn",
+            entry.clone(),
+            &mut history,
+            &mut projector,
+            &emit,
+        );
+        assert_eq!(
+            returned.as_ref().map(|e| e.request_id.as_str()),
+            Some("steer_1")
+        );
+        assert_eq!(history.len(), 1);
+        assert!(emitted.lock().is_empty());
+
+        let mut assistant = new_user_text_message("done");
+        assistant.role = MessageRole::Assistant;
+        history.push(assistant);
+        let returned =
+            record_late_native_steer_message("turn", entry, &mut history, &mut projector, &emit);
+        assert!(returned.is_none());
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[1].role, MessageRole::User);
+        assert_eq!(history[2].role, MessageRole::Assistant);
+        assert_eq!(*emitted.lock(), vec!["late".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn unsettled_native_steer_and_partial_less_failure_are_rejected_without_user_message() {
+        struct FinalTextTransport;
+        #[async_trait]
+        impl ProviderTransport for FinalTextTransport {
+            async fn stream_step(
+                &self,
+                _req: ProviderStepRequest,
+                _budget: &StepBudget,
+                _on_event: &mut cowork_providers::StreamEventCallback<'_>,
+            ) -> Result<
+                cowork_providers::ProviderStepResult,
+                cowork_inference::ProviderTransportError,
+            > {
+                let mut assistant = new_user_text_message("done");
+                assistant.role = MessageRole::Assistant;
+                Ok(cowork_providers::ProviderStepResult {
+                    assistant,
+                    persisted_assistant: None,
+                    usage: TurnUsage::default(),
+                    continuation: None,
+                    raw_events: Vec::new(),
+                    model_usages: Vec::new(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Arc::new(RecordingSink::default());
+        let sink: Arc<dyn HarnessEventSink> = recorder.clone();
+        let im = Arc::new(InteractionManager::new("t", Arc::clone(&sink)));
+        let steer = Arc::new(
+            SteerCoordinator::new("t", "turn", Arc::clone(&sink), None)
+                .with_native_settlement_timeout_for_tests(Duration::from_millis(20)),
+        );
+        let resp = steer
+            .enqueue_steer("Also check the tests.".to_owned(), Some("cm-1".to_owned()))
+            .unwrap();
+        let guard = steer.mark_native_in_flight_for_tests(resp["steerRequestId"].as_str().unwrap());
+
+        let mut ctx = ToolExecutionContext::new_for_tests(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            ProviderName::CodexCli,
+            "m",
+        );
+        let mut cost = SessionCostTracker::new("t", None);
+        let outcome = TurnStepRunner::new(test_config(ProviderName::CodexCli, "m", 4))
+            .run_turn(
+                Arc::new(FinalTextTransport),
+                vec![new_user_text_message("hi")],
+                &mut ctx,
+                &im,
+                &steer,
+                &mut cost,
+                None,
+                sink,
+            )
+            .await;
+        assert_eq!(outcome.status, "completed");
+        let notifs = recorder.notifications.lock().clone();
+        assert_steer_rejected(&outcome, &notifs, &steer, STEER_REJECTED_TURN_ENDED);
+        drop(guard);
+        assert_eq!(steer.native_in_flight_count_for_tests(), 0);
+
+        // Late-settled native steer on a failed step with no partial assistant output must not
+        // emit a ghost `UserMessage` and must be rejected with its originating ids.
+        struct FailWithDeliveredSteerTransport {
+            steer: Arc<SteerCoordinator>,
+        }
+        #[async_trait]
+        impl ProviderTransport for FailWithDeliveredSteerTransport {
+            async fn stream_step(
+                &self,
+                _req: ProviderStepRequest,
+                _budget: &StepBudget,
+                _on_event: &mut cowork_providers::StreamEventCallback<'_>,
+            ) -> Result<
+                cowork_providers::ProviderStepResult,
+                cowork_inference::ProviderTransportError,
+            > {
+                let resp = self
+                    .steer
+                    .enqueue_steer("Also check the tests.".to_owned(), Some("cm-1".to_owned()))
+                    .unwrap();
+                self.steer
+                    .mark_natively_delivered_for_tests(resp["steerRequestId"].as_str().unwrap());
+                Err(cowork_inference::ProviderTransportError::protocol("boom"))
+            }
+        }
+
+        let recorder2 = Arc::new(RecordingSink::default());
+        let sink2: Arc<dyn HarnessEventSink> = recorder2.clone();
+        let im2 = Arc::new(InteractionManager::new("t", Arc::clone(&sink2)));
+        let steer2 = Arc::new(SteerCoordinator::new("t", "turn", Arc::clone(&sink2), None));
+        let mut ctx2 = ToolExecutionContext::new_for_tests(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            ProviderName::Openai,
+            "gpt-test",
+        );
+        let mut cost2 = SessionCostTracker::new("t", None);
+        let outcome2 = TurnStepRunner::new(test_config(ProviderName::Openai, "gpt-test", 4))
+            .run_turn(
+                Arc::new(FailWithDeliveredSteerTransport {
+                    steer: Arc::clone(&steer2),
+                }),
+                vec![new_user_text_message("hi")],
+                &mut ctx2,
+                &im2,
+                &steer2,
+                &mut cost2,
+                None,
+                sink2,
+            )
+            .await;
+        assert_eq!(outcome2.status, "failed");
+        assert_eq!(outcome2.messages.len(), 1);
+        let notifs2 = recorder2.notifications.lock().clone();
+        assert_steer_rejected(&outcome2, &notifs2, &steer2, STEER_REJECTED_TURN_ENDED);
+    }
+
+    #[test]
+    fn danger_full_access_grant_root_blocks_ancestors_of_protected_roots() {
+        let home_tmp = tempfile::tempdir().unwrap();
+        let ws_tmp = tempfile::tempdir().unwrap();
+        let home_parent = home_tmp.path().canonicalize().unwrap();
+        let home = home_parent.join("home");
+        let cowork_parent = home_parent.join("state");
+        let cowork_home = cowork_parent.join(".cowork");
+        let ws_parent = ws_tmp.path().canonicalize().unwrap();
+        let ws = ws_parent.join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cowork_home).unwrap();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+
+        let mut ctx = ToolExecutionContext::new_for_tests(
+            home.clone(),
+            ws.clone(),
+            ProviderName::CodexCli,
+            "m",
+        );
+        ctx.cowork_home = cowork_home.clone();
+        ctx.sandbox_policy = SandboxPolicy::DangerFullAccess {
+            network: Some(true),
+        };
+        ctx.yolo = true;
+
+        let blocked_roots = [
+            home_parent.clone(),
+            home.clone(),
+            cowork_parent,
+            cowork_home,
+            ws_parent,
+            home.join(".ssh"),
+            home.join(".aws"),
+            home.join(".gnupg"),
+            home.join(".kube"),
+            home.join(".azure"),
+            ws.join(".git"),
+            ws.join(".cowork"),
+        ];
+        for root in blocked_roots {
+            assert!(
+                assert_codex_approval_preserves_policy(
+                    &ctx,
+                    true,
+                    &json!({ "grantRoot": root.to_string_lossy() }),
+                )
+                .is_err(),
+                "grantRoot {} must be blocked under DangerFullAccess",
+                root.display()
+            );
+        }
+        #[cfg(unix)]
+        assert!(
+            assert_codex_approval_preserves_policy(&ctx, true, &json!({ "grantRoot": "/" }))
+                .is_err(),
+            "grantRoot '/' must be blocked under DangerFullAccess"
+        );
+
+        // Exact workspace root without `.cowork/auth`, a subdirectory, and an unrelated external
+        // root remain permitted.
+        assert!(
+            assert_codex_approval_preserves_policy(
+                &ctx,
+                true,
+                &json!({ "grantRoot": ws.to_string_lossy() }),
+            )
+            .is_ok()
+        );
+        assert!(
+            assert_codex_approval_preserves_policy(
+                &ctx,
+                true,
+                &json!({ "grantRoot": ws.join("src").to_string_lossy() }),
+            )
+            .is_ok()
+        );
+        assert!(
+            assert_codex_approval_preserves_policy(
+                &ctx,
+                true,
+                &json!({ "grantRoot": "/somewhere/else" }),
+            )
+            .is_ok()
+        );
+
+        // Once `<workspace>/.cowork/auth` exists, granting the whole workspace root is blocked.
+        std::fs::create_dir_all(ws.join(".cowork/auth")).unwrap();
+        assert!(
+            assert_codex_approval_preserves_policy(
+                &ctx,
+                true,
+                &json!({ "grantRoot": ws.to_string_lossy() }),
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn mid_step_native_steer_is_rejected_on_abort_and_partial_less_failure() {
+        struct MidStepNativeSteerFailTransport {
+            steer: Arc<SteerCoordinator>,
+            recorder: Arc<RecordingSink>,
+            handle: TurnCancellationHandle,
+            abort: bool,
+        }
+        #[async_trait]
+        impl ProviderTransport for MidStepNativeSteerFailTransport {
+            async fn stream_step(
+                &self,
+                _req: ProviderStepRequest,
+                _budget: &StepBudget,
+                _on_event: &mut cowork_providers::StreamEventCallback<'_>,
+            ) -> Result<
+                cowork_providers::ProviderStepResult,
+                cowork_inference::ProviderTransportError,
+            > {
+                let resp = self
+                    .steer
+                    .enqueue_steer("Mid-step guidance".to_owned(), Some("cm-mid".to_owned()))
+                    .unwrap();
+                let req_id = resp["steerRequestId"].as_str().unwrap().to_owned();
+                self.steer.mark_natively_delivered_for_tests(&req_id);
+                // Ensure the select loop drained the entry into `delivered_steers` before returning.
+                for _ in 0..32 {
+                    if self.recorder.notifications.lock().iter().any(|(m, p)| {
+                        m == "item/completed"
+                            && p["item"]["type"] == "userMessage"
+                            && p["item"]["steerRequestId"] == req_id
+                    }) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                if self.abort {
+                    self.handle.interrupt("stop");
+                    Err(cowork_inference::ProviderTransportError::aborted("aborted"))
+                } else {
+                    Err(cowork_inference::ProviderTransportError::protocol("boom"))
+                }
+            }
+        }
+
+        for (abort, expected_status, expected_msg) in [
+            (true, "interrupted", STEER_REJECTED_INTERRUPTED),
+            (false, "failed", STEER_REJECTED_TURN_ENDED),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let runner = TurnStepRunner::new(test_config(ProviderName::CodexCli, "m", 4));
+            let recorder = Arc::new(RecordingSink::default());
+            let sink: Arc<dyn HarnessEventSink> = recorder.clone();
+            let im = Arc::new(InteractionManager::new("t", Arc::clone(&sink)));
+            let steer = Arc::new(SteerCoordinator::new("t", "turn", Arc::clone(&sink), None));
+            let transport = Arc::new(MidStepNativeSteerFailTransport {
+                steer: Arc::clone(&steer),
+                recorder: Arc::clone(&recorder),
+                handle: runner.cancellation_handle(),
+                abort,
+            });
+            let mut ctx = ToolExecutionContext::new_for_tests(
+                dir.path().to_path_buf(),
+                dir.path().to_path_buf(),
+                ProviderName::CodexCli,
+                "m",
+            );
+            let mut cost = SessionCostTracker::new("t", None);
+            let outcome = runner
+                .run_turn(
+                    transport,
+                    vec![new_user_text_message("hi")],
+                    &mut ctx,
+                    &im,
+                    &steer,
+                    &mut cost,
+                    None,
+                    sink,
+                )
+                .await;
+            assert_eq!(outcome.status, expected_status);
+            assert_eq!(
+                outcome.messages.len(),
+                1,
+                "unrecorded steer must stay out of history"
+            );
+            assert!(!steer.has_pending());
+            let notifs = recorder.notifications.lock().clone();
+            let req_id = notifs
+                .iter()
+                .find(|(m, _)| m == "cowork/session/steerAccepted")
+                .and_then(|(_, p)| p["steerRequestId"].as_str())
+                .expect("steer accepted")
+                .to_owned();
+            let err_idx = notifs
+                .iter()
+                .position(|(m, p)| {
+                    m == "item/completed"
+                        && p["item"]["type"] == "error"
+                        && p["item"]["steerRequestId"] == req_id
+                })
+                .expect("mid-step delivered steer must be rejected with a correlated error");
+            assert_eq!(notifs[err_idx].1["item"]["clientMessageId"], "cm-mid");
+            assert_eq!(notifs[err_idx].1["item"]["message"], expected_msg);
+            assert_eq!(notifs[err_idx].1["item"]["code"], "validation_failed");
+            let completed_idx = notifs
+                .iter()
+                .position(|(m, _)| m == "turn/completed")
+                .expect("turn completed");
+            assert!(err_idx < completed_idx);
+        }
     }
 }

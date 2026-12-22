@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use cowork_config::canonicalize_sync;
 use cowork_sandbox::scratch_roots;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -75,6 +76,45 @@ impl Drop for EphemeralPythonEnv {
             let _ = std::fs::remove_dir_all(&self.venv_dir);
         }
     }
+}
+
+/// Kills a spawned `uv` process group on drop unless disarmed after `child.wait()` reaps it.
+/// Declare immediately after `child` so Rust drops this guard (while the leader PID is still
+/// unreaped) before dropping `child`.
+#[cfg(unix)]
+struct ProcessGroupGuard(Option<i32>);
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    fn new(raw_pid: Option<u32>) -> Self {
+        let pgid = raw_pid.and_then(|p| i32::try_from(p).ok());
+        Self(pgid.filter(|&p| p > 0))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0.take() {
+            // SAFETY: `pgid` is positive and leads the process group created via
+            // `process_group(0)`, and `child` stays owned and unreaped until this guard drops.
+            unsafe {
+                let _ = libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+async fn read_pipe<R: AsyncRead + Unpin>(pipe: Option<R>) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    if let Some(mut reader) = pipe {
+        reader.read_to_end(&mut buf).await?;
+    }
+    Ok(buf)
 }
 
 /// Manages `<cowork_home>/cache/uv` and provisions cached or ephemeral virtual environments
@@ -201,33 +241,42 @@ impl UvPythonManager {
         #[cfg(unix)]
         cmd.process_group(0);
 
-        let child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             EnvError::UvFailed(format!("Failed spawning {}: {e}", uv_bin.display()))
         })?;
         #[cfg(unix)]
-        let pid = child.id();
+        let mut group_guard = ProcessGroupGuard::new(child.id());
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let wait_and_read = async {
+            let (_, stderr) = tokio::try_join!(read_pipe(stdout_pipe), read_pipe(stderr_pipe))?;
+            let status = child.wait().await?;
+            Ok::<_, std::io::Error>((status, stderr))
+        };
 
-        match tokio::time::timeout(self.cfg.timeout, child.wait_with_output()).await {
-            Ok(Ok(out)) => {
-                if out.status.success() {
+        match tokio::time::timeout(self.cfg.timeout, wait_and_read).await {
+            Ok(Ok((status, stderr))) => {
+                #[cfg(unix)]
+                group_guard.disarm();
+                if status.success() {
                     Ok(())
                 } else {
                     Err(EnvError::UvFailed(format!(
                         "uv {:?} exited with {:?}: {}",
                         args,
-                        out.status.code(),
-                        String::from_utf8_lossy(&out.stderr).trim()
+                        status.code(),
+                        String::from_utf8_lossy(&stderr).trim()
                     )))
                 }
             }
             Ok(Err(e)) => Err(EnvError::UvFailed(format!("uv wait failed: {e}"))),
             Err(_) => {
+                // Kill the whole process group while `child` is still owned and unreaped,
+                // then give the child a brief moment to be reaped before returning.
                 #[cfg(unix)]
-                if let Some(raw_pid) = pid {
-                    unsafe {
-                        let _ = libc::killpg(raw_pid as i32, libc::SIGKILL);
-                    }
-                }
+                drop(group_guard);
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
                 Err(EnvError::UvFailed(format!(
                     "uv {:?} timed out after {}ms",
                     args,
@@ -314,5 +363,94 @@ impl UvPythonManager {
             env_paths,
             cleaned: false,
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn process_group_guard_ignores_non_positive_and_overflowing_pids() {
+        assert_eq!(ProcessGroupGuard::new(None).0, None);
+        assert_eq!(ProcessGroupGuard::new(Some(0)).0, None);
+        assert_eq!(ProcessGroupGuard::new(Some(u32::MAX)).0, None);
+        assert_eq!(ProcessGroupGuard::new(Some(i32::MAX as u32 + 1)).0, None);
+        let mut guard = ProcessGroupGuard::new(Some(42));
+        assert_eq!(guard.0, Some(42));
+        guard.disarm();
+        assert_eq!(guard.0, None);
+    }
+
+    #[tokio::test]
+    async fn cancelled_run_uv_kills_process_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uv_bin = tmp.path().join("uv");
+        let pid_file = tmp.path().join("child.pid");
+        std::fs::write(&uv_bin, "#!/bin/sh\nsleep 30 &\necho $! > \"$1\"\nwait\n").unwrap();
+        std::fs::set_permissions(&uv_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mgr = UvPythonManager::new(UvManagerConfig {
+            cowork_home: tmp.path().join("cowork"),
+            uv_binary: Some(uv_bin),
+            base_python: tmp.path().join("python3"),
+            wheelhouse_dir: None,
+            offline: true,
+            timeout: Duration::from_secs(30),
+        });
+        let args = vec![pid_file.to_string_lossy().into_owned()];
+
+        let pid: i32 = tokio::select! {
+            res = mgr.run_uv(&args) => {
+                panic!("expected run_uv to stay pending until cancelled, got {res:?}");
+            }
+            pid = async {
+                for _ in 0..200 {
+                    if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                        && raw.ends_with('\n')
+                        && let Some(line) = raw.lines().next()
+                        && let Ok(pid) = line.trim().parse::<i32>()
+                    {
+                        return pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                panic!("timed out waiting for fake uv pid file");
+            } => pid,
+        };
+
+        let mut gone = false;
+        for _ in 0..200 {
+            // SAFETY: signal 0 only probes whether `pid` exists.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            gone,
+            "grandchild {pid} must be killed when run_uv is dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_uv_timeout_returns_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uv_bin = tmp.path().join("uv");
+        std::fs::write(&uv_bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&uv_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mgr = UvPythonManager::new(UvManagerConfig {
+            cowork_home: tmp.path().join("cowork"),
+            uv_binary: Some(uv_bin),
+            base_python: tmp.path().join("python3"),
+            wheelhouse_dir: None,
+            offline: true,
+            timeout: Duration::from_millis(100),
+        });
+
+        let err = mgr.run_uv(&[]).await.unwrap_err().to_string();
+        assert!(err.contains("timed out"), "{err}");
     }
 }

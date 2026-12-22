@@ -1,5 +1,5 @@
 //! Inline dot-wave working indicator shared by a feed's placeholder and live trace.
-//! Draws a crisp 3-dot harmonic wave into a 2x `tiny_skia` pixel buffer so animating it
+//! Draws a crisp 3-dot harmonic wave into a 2x straight-alpha RGBA pixel buffer so animating it
 //! never invalidates the virtual transcript layout.
 
 use std::cell::{Cell, RefCell};
@@ -62,14 +62,14 @@ fn color_to_srgb8(color: Color) -> [u8; 3] {
 }
 
 fn paint_dot_wave(target: &Pixels, rgb: [u8; 3], elapsed: Option<f64>) {
-    use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
-
     let side = OrbSize::Inline.points() as u32 * 2;
     let s = side as f64;
-    let mut image = Pixmap::new(side, side).unwrap();
     let cy = s * 0.5;
     let gap = s * 0.27;
     let base_r = s * 0.095;
+    let side_usize = side as usize;
+    let max_coord = s - 1.0;
+    let mut rgba = vec![0u8; side_usize * side_usize * 4];
 
     for i in -1..=1 {
         let (lift, scale, alpha) = match elapsed {
@@ -93,27 +93,25 @@ fn paint_dot_wave(target: &Pixels, rgb: [u8; 3], elapsed: Option<f64>) {
         let cy_dot = cy - lift;
         let r = base_r * scale;
 
-        let mut paint = Paint::default();
-        paint.set_color_rgba8(rgb[0], rgb[1], rgb[2], (alpha * 255.0).round() as u8);
-        paint.anti_alias = true;
-        if let Some(circle) = PathBuilder::from_circle(cx as f32, cy_dot as f32, r as f32) {
-            image.fill_path(
-                &circle,
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
-        }
-    }
-
-    // tiny-skia writes premultiplied RGBA; Rune Pixels expects straight alpha.
-    let mut rgba = image.take();
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        let a = u32::from(pixel[3]);
-        if a != 0 && a != 255 {
-            for ch in &mut pixel[..3] {
-                *ch = ((u32::from(*ch) * 255 + a / 2) / a).min(255) as u8;
+        // The 3 dots stay separated (gap = 0.27s > 2 * max_r ≈ 0.20s), so taking max alpha
+        // on the shared RGB writes straight-alpha RGBA directly with no demultiply pass.
+        let min_x = (cx - r - 1.0).floor().clamp(0.0, max_coord) as usize;
+        let max_x = (cx + r + 1.0).ceil().clamp(0.0, max_coord) as usize;
+        let min_y = (cy_dot - r - 1.0).floor().clamp(0.0, max_coord) as usize;
+        let max_y = (cy_dot + r + 1.0).ceil().clamp(0.0, max_coord) as usize;
+        for y in min_y..=max_y {
+            let dy = (y as f64 + 0.5) - cy_dot;
+            for x in min_x..=max_x {
+                let dx = (x as f64 + 0.5) - cx;
+                let cov = (r + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let a = (cov * alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+                    let idx = (y * side_usize + x) * 4;
+                    if a > rgba[idx + 3] {
+                        rgba[idx..idx + 3].copy_from_slice(&rgb);
+                        rgba[idx + 3] = a;
+                    }
+                }
             }
         }
     }

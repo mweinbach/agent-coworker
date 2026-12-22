@@ -2,8 +2,10 @@
 //! `apps/desktop/electron/services/telemetryStatus.ts` and `src/telemetry/config.ts`.
 
 use std::collections::HashMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde_json::{Map, Value, json};
+use url::{Host, Url};
 
 use crate::state::{PersistedDesktopState, PrivacyTelemetrySettings};
 
@@ -54,11 +56,22 @@ pub(crate) fn coalesce_env_or_build(
     coalesce_env(env, keys).or_else(|| build_fallbacks.iter().find_map(|raw| build_time_env(*raw)))
 }
 
+pub(crate) fn is_strict_loopback_url(parsed: &Url) -> bool {
+    match parsed.host() {
+        Some(Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
+        Some(Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+        None => false,
+    }
+}
+
 pub(crate) fn normalize_http_url(raw: Option<&String>) -> Option<String> {
     let candidate = normalize_env_value(raw)?;
-    let parsed = url::Url::parse(&candidate).ok()?;
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return None;
+    let parsed = Url::parse(&candidate).ok()?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_strict_loopback_url(&parsed) => {}
+        _ => return None,
     }
     Some(parsed.as_str().trim_end_matches('/').to_string())
 }
@@ -423,5 +436,49 @@ mod tests {
             resolve_desktop_telemetry_status_with_runtime(&state, None, &env, false, Some(&ok_rt));
         assert_eq!(connected["cloudSync"]["status"], "connected");
         assert_eq!(connected["cloudSync"]["label"], "Connected");
+    }
+
+    #[test]
+    fn normalize_http_url_requires_https_for_non_loopback_hosts() {
+        assert!(normalize_http_url(None).is_none());
+
+        for (raw, expected) in [
+            ("https://example.com/", "https://example.com"),
+            ("https://127.0.0.1:8443", "https://127.0.0.1:8443"),
+            ("http://127.0.0.1:8787/", "http://127.0.0.1:8787"),
+            ("http://[::1]:8787/", "http://[::1]:8787"),
+            ("http://localhost:8787/", "http://localhost:8787"),
+            ("http://LOCALHOST:8787", "http://localhost:8787"),
+        ] {
+            let owned = raw.to_string();
+            assert_eq!(
+                normalize_http_url(Some(&owned)).as_deref(),
+                Some(expected),
+                "expected {raw} to normalize to {expected}"
+            );
+        }
+
+        for rejected in [
+            "",
+            "   ",
+            "http://example.com",
+            "http://10.0.0.1:8787",
+            "http://127.0.0.2:8787",
+            "http://0.0.0.0:8787",
+            "http://localhost.evil.com",
+            "http://foo.localhost:8787",
+            "http://127.0.0.1@evil.com",
+            "http://[::ffff:127.0.0.1]:8787",
+            "ftp://127.0.0.1/upload",
+            "ws://localhost:8080",
+            "file://localhost/etc/passwd",
+            "not a url",
+        ] {
+            let owned = rejected.to_string();
+            assert!(
+                normalize_http_url(Some(&owned)).is_none(),
+                "expected {rejected} to be rejected"
+            );
+        }
     }
 }

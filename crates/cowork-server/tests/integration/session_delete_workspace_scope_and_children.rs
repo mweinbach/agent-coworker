@@ -491,7 +491,14 @@ async fn conditional_delete_waiting_on_a_restore_preserves_the_session() {
     {
         let deleting = rt.session_db.delete_session_tree(&root, Some(&token));
         tokio::pin!(deleting);
-        assert!(futures_util::poll!(&mut deleting).is_pending());
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(
+                deleting.as_mut(),
+                cx,
+            )))
+            .await
+            .is_pending()
+        );
         restore.send(()).unwrap();
         assert!(!writer.await.unwrap().archived);
         assert!(deleting.await.is_err());

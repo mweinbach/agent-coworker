@@ -28,6 +28,7 @@ runs:
   steps:
     - name: Compute dependency cache hash
       id: cache-hash
+      if: ${{ inputs.install-command != '' }}
       shell: bash
       env:
         CACHE_DEPENDENCY_PATH: ${{ inputs.cache-dependency-path }}
@@ -64,7 +65,7 @@ runs:
         bun-version-file: ".bun-version"
 
     - name: Restore and save Bun cache
-      if: ${{ inputs.save-cache == 'true' }}
+      if: ${{ inputs.install-command != '' && inputs.save-cache == 'true' }}
       uses: actions/cache@v4
       with:
         path: ~/.bun/install/cache
@@ -74,7 +75,7 @@ runs:
           ${{ runner.os }}-${{ runner.arch }}-bun-root-
 
     - name: Restore Bun cache
-      if: ${{ inputs.save-cache != 'true' }}
+      if: ${{ inputs.install-command != '' && inputs.save-cache != 'true' }}
       uses: actions/cache/restore@v4
       with:
         path: ~/.bun/install/cache

@@ -157,6 +157,14 @@ pub fn resolve_workflow_concurrency(ws: &WorkspaceRecord) -> u64 {
         .unwrap_or(WORKFLOW_CONCURRENCY_DEFAULT)
 }
 
+fn workflow_concurrency_for_apply(s: &AppState, ws_id: &str, fallback: u64) -> u64 {
+    if s.settings_ui.workflow_concurrency_synced_ws.as_deref() == Some(ws_id) {
+        clamp_workflow_concurrency(&s.settings_ui.workflow_concurrency_edit.text, fallback)
+    } else {
+        fallback
+    }
+}
+
 /// Returns true when the selected `<provider>:<model>` target supports reasoning effort.
 pub fn model_supports_reasoning(selection: &str) -> bool {
     let provider = selection.split(':').next().unwrap_or("");
@@ -512,11 +520,9 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         .child(
             secondary_button("Apply")
                 .control_size(ControlSize::Small)
+                .disabled(!synced_match)
                 .on_press(move |s: &mut AppState| {
-                    let clamped = clamp_workflow_concurrency(
-                        &s.settings_ui.workflow_concurrency_edit.text,
-                        eff_for_apply,
-                    );
+                    let clamped = workflow_concurrency_for_apply(s, &ws_apply, eff_for_apply);
                     s.settings_ui.workflow_concurrency_edit = TextEdit::new(clamped.to_string());
                     s.settings_ui.workflow_concurrency_synced_ws = Some(ws_apply.clone());
                     s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
@@ -1627,4 +1633,28 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 .build(k),
         ])
         .with_overlays(overlays)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::workflow_concurrency_for_apply;
+    use crate::state::AppState;
+    use rune::TextEdit;
+
+    #[test]
+    fn workflow_concurrency_apply_ignores_unsynced_workspace_edit() {
+        let mut s = AppState::default();
+        s.settings_ui.workflow_concurrency_edit = TextEdit::new("3");
+
+        assert_eq!(workflow_concurrency_for_apply(&s, "ws-a", 10), 10);
+
+        s.settings_ui.workflow_concurrency_synced_ws = Some("ws-b".into());
+        assert_eq!(workflow_concurrency_for_apply(&s, "ws-a", 10), 10);
+
+        s.settings_ui.workflow_concurrency_synced_ws = Some("ws-a".into());
+        assert_eq!(workflow_concurrency_for_apply(&s, "ws-a", 10), 3);
+
+        s.settings_ui.workflow_concurrency_edit = TextEdit::new("999");
+        assert_eq!(workflow_concurrency_for_apply(&s, "ws-a", 10), 16);
+    }
 }

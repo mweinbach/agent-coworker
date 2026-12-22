@@ -16,6 +16,7 @@ const DEFAULT_RECONNECT_BASE_DELAY_MS = 500;
 const DEFAULT_RECONNECT_MAX_DELAY_MS = 30_000;
 const DEFAULT_MAX_RECONNECT_ATTEMPTS = 12;
 const DEFAULT_MAX_CONSECUTIVE_REQUEST_FAILURES = 2;
+const MAX_SSE_BUFFER_BYTES = 16 * 1024 * 1024;
 const DESKTOP_IDENTITY_CHANGED_ERROR =
   "Cowork Desktop restarted or rotated its certificate. Scan the QR code again to reconnect.";
 const SUPERSEDED_CONNECTION_ERROR =
@@ -274,10 +275,13 @@ export class SecureTransportClient {
 
   async recoverForegroundSession(): Promise<SecureTransportSnapshot> {
     await this.loadTrustedState();
-    if (!this.activeSession || this.connectionStatus === "error") {
+    if (
+      !this.activeSession ||
+      this.connectionStatus === "error" ||
+      this.connectionStatus === "pairing"
+    ) {
       return this.snapshot();
     }
-    this.operationGeneration += 1;
     this.clearReconnectTimer();
     this.lastError = null;
     this.setConnectionStatus("reconnecting");
@@ -671,12 +675,16 @@ export class SecureTransportClient {
             return;
           }
           this.reconnectAttempt = 0;
+          this.consecutiveRequestFailures = 0;
           this.lastError = null;
           if (this.connectionStatus !== "connected") {
             this.setConnectionStatus("connected");
           }
         },
         onMessage: (text) => {
+          if (this.eventAbortController !== controller) {
+            return;
+          }
           for (const listener of this.plaintextListeners) {
             listener(text);
           }
@@ -846,13 +854,8 @@ function isFatalSessionError(message: string): boolean {
 }
 
 function isRepinRequiredError(message: string): boolean {
-  return (
-    /\b(?:Pinned HTTPS certificate mismatch|certificate mismatch|SSL|TLS|handshake)\b/i.test(
-      message,
-    ) ||
-    /\b(?:ECONNREFUSED|connection refused|network request failed|timed out|could not connect|Failed to connect)\b/i.test(
-      message,
-    )
+  return /\b(?:Pinned HTTPS certificate mismatch|certificate mismatch|SSL|TLS|handshake)\b/i.test(
+    message,
   );
 }
 
@@ -1110,13 +1113,26 @@ async function readSseStream(
   },
 ): Promise<void> {
   try {
-    const parser = createSseParser(opts.onMessage);
     let streamEnded = false;
     let streamOpened = false;
     let cleanupStream: (() => void) | null = null;
     const onAbort = () => {
       cleanupStream?.();
+      cleanupStream = null;
     };
+    const failStream = (message: string) => {
+      if (streamEnded) {
+        return;
+      }
+      streamEnded = true;
+      opts.signal.removeEventListener("abort", onAbort);
+      cleanupStream?.();
+      cleanupStream = null;
+      if (!opts.signal.aborted) {
+        opts.onError(message);
+      }
+    };
+    const parser = createSseParser(opts.onMessage, failStream);
     const markOpen = () => {
       if (streamOpened || streamEnded || opts.signal.aborted) {
         return;
@@ -1144,20 +1160,18 @@ async function readSseStream(
           }
         },
         onClose: (reason) => {
+          if (streamEnded) {
+            return;
+          }
           streamEnded = true;
           opts.signal.removeEventListener("abort", onAbort);
+          cleanupStream = null;
           if (!opts.signal.aborted) {
             parser.flush();
             opts.onClose(reason);
           }
         },
-        onError: (message) => {
-          streamEnded = true;
-          opts.signal.removeEventListener("abort", onAbort);
-          if (!opts.signal.aborted) {
-            opts.onError(message);
-          }
-        },
+        onError: failStream,
       },
     );
     if (streamCleanup) {
@@ -1191,7 +1205,9 @@ async function readSseStream(
     if (opts.signal.aborted) {
       return;
     }
-    parser.push(body);
+    if (!parser.push(body)) {
+      return;
+    }
     parser.flush();
     opts.onClose("Event stream closed.");
   } catch (error) {
@@ -1201,39 +1217,134 @@ async function readSseStream(
   }
 }
 
-function createSseParser(onMessage: (text: string) => void): {
-  push(chunk: string): void;
+function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length) {
+      const next = text.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function createSseParser(
+  onMessage: (text: string) => void,
+  onError: (message: string) => void,
+): {
+  push(chunk: string): boolean;
   flush(): void;
 } {
   let buffer = "";
+  let bufferedBytes = 0;
+  let pendingCr = false;
+  let failed = false;
 
-  const drain = (flush: boolean) => {
-    const normalized = buffer.replace(/\r\n/g, "\n");
-    const parts = normalized.split("\n\n");
-    const completeParts = flush ? parts : parts.slice(0, -1);
-    buffer = flush ? "" : (parts.at(-1) ?? "");
-    for (const part of completeParts) {
-      const data = part
-        .split("\n")
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice("data:".length).trimStart())
-        .join("\n");
-      if (data) {
-        onMessage(data);
-      }
+  const fail = () => {
+    buffer = "";
+    bufferedBytes = 0;
+    pendingCr = false;
+    failed = true;
+    onError(`SSE event exceeded maximum size of ${MAX_SSE_BUFFER_BYTES} bytes.`);
+  };
+
+  const dispatch = (part: string) => {
+    const data = part
+      .split("\n")
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice("data:".length).trimStart())
+      .join("\n");
+    if (data) {
+      onMessage(data);
     }
   };
 
   return {
-    push(chunk: string) {
-      buffer += chunk;
-      drain(false);
+    push(chunk: string): boolean {
+      if (failed) {
+        return false;
+      }
+      if (!chunk) {
+        return true;
+      }
+      let normalized = chunk;
+      let prefix = "";
+      if (pendingCr) {
+        pendingCr = false;
+        if (normalized.startsWith("\n")) {
+          prefix = "\n";
+          normalized = normalized.slice(1);
+        } else {
+          prefix = "\r";
+        }
+      }
+      if (normalized.endsWith("\r")) {
+        pendingCr = true;
+        normalized = normalized.slice(0, -1);
+      }
+      const replaced = normalized.replace(/\r\n/g, "\n");
+      normalized = prefix ? `${prefix}${replaced}` : replaced;
+
+      const prevLen = buffer.length;
+      if (normalized) {
+        buffer += normalized;
+        bufferedBytes += utf8ByteLength(normalized);
+      }
+
+      let eventStart = 0;
+      let delimiterIndex = buffer.indexOf("\n\n", Math.max(0, prevLen - 1));
+      while (delimiterIndex !== -1) {
+        const part = buffer.slice(eventStart, delimiterIndex);
+        const partBytes = utf8ByteLength(part);
+        if (partBytes > MAX_SSE_BUFFER_BYTES) {
+          fail();
+          return false;
+        }
+        bufferedBytes = Math.max(0, bufferedBytes - (partBytes + 2));
+        eventStart = delimiterIndex + 2;
+        dispatch(part);
+        if (failed) {
+          return false;
+        }
+        delimiterIndex = buffer.indexOf("\n\n", eventStart);
+      }
+
+      if (eventStart > 0) {
+        buffer = buffer.slice(eventStart);
+        if (!buffer) {
+          bufferedBytes = 0;
+        }
+      }
+
+      if (bufferedBytes + (pendingCr ? 1 : 0) > MAX_SSE_BUFFER_BYTES) {
+        fail();
+        return false;
+      }
+      return true;
     },
     flush() {
-      if (buffer.trim()) {
-        buffer += "\n\n";
+      if (failed) {
+        return;
       }
-      drain(true);
+      const remaining = pendingCr ? `${buffer}\r` : buffer;
+      buffer = "";
+      bufferedBytes = 0;
+      pendingCr = false;
+      if (remaining.trim()) {
+        dispatch(remaining);
+      }
     },
   };
 }

@@ -8,8 +8,8 @@ use cowork_storage::{FileLockOptions, with_file_lock_sync};
 use uuid::Uuid;
 
 use crate::context::{
-    ToolError, ToolExecutionContext, ToolResult, assert_visualization_write_path_allowed,
-    assert_write_path_allowed, canonicalize_with_missing_tail,
+    ToolError, ToolExecutionContext, ToolResult, assert_write_path_allowed,
+    canonicalize_with_missing_tail,
 };
 
 mod metadata;
@@ -376,22 +376,6 @@ pub(crate) async fn authorize_file_change(
     tool_name: &str,
 ) -> ToolResult<PathBuf> {
     authorize_change_with(target_path, ctx, tool_name, assert_write_path_allowed).await
-}
-
-/// Same approval and revalidation flow as [`authorize_file_change`], allowing a Quick chat's
-/// own `visualizations/` artifact directory under `<cowork_home>/chats/`.
-pub(crate) async fn authorize_visualization_change(
-    target_path: &Path,
-    ctx: &ToolExecutionContext,
-    tool_name: &str,
-) -> ToolResult<PathBuf> {
-    authorize_change_with(
-        target_path,
-        ctx,
-        tool_name,
-        assert_visualization_write_path_allowed,
-    )
-    .await
 }
 
 async fn authorize_change_with(

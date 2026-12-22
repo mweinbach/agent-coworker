@@ -202,6 +202,30 @@ function parseWin32Root(path: string): Win32Root {
   return { device, rootEnd, isAbsolute: absolute };
 }
 
+/**
+ * Guards a relative, device-less normalized win32 tail from being reinterpreted as a
+ * drive-prefixed path (CVE-2024-36139, e.g. `./C:\b` or `a\..\C:\b` → `.\C:\b`).
+ * Matches Bun 1.5's tail-only `node:path.win32.normalize` predicate (oven-sh/bun#50729,
+ * #50772): inspects the post-normalization tail and skips tails starting with `..` (so
+ * `..\C:\b`, `...\C:\b`, and `a\C:\..` → `a` are not given a leading `.\`, unlike
+ * Node's pre-normalization scan).
+ */
+function relativeTailMayNameDrive(tail: string): boolean {
+  if (tail.startsWith("..")) return false;
+  let index = tail.indexOf(":");
+  if (index === -1) return false;
+  if (index === 1 && isDriveLetter(tail.charCodeAt(0))) {
+    return true;
+  }
+  while (index !== -1) {
+    if (index === tail.length - 1 || isWin32Separator(tail.charCodeAt(index + 1))) {
+      return true;
+    }
+    index = tail.indexOf(":", index + 1);
+  }
+  return false;
+}
+
 function normalizeWin32(path: string): string {
   const len = path.length;
   if (len === 0) return ".";
@@ -246,6 +270,9 @@ function normalizeWin32(path: string): string {
     rootEnd < len ? normalizeString(path.slice(rootEnd), !absolute, "\\", isWin32Separator) : "";
   if (tail.length === 0 && !absolute) tail = ".";
   if (tail.length > 0 && isWin32Separator(path.charCodeAt(len - 1))) tail += "\\";
+  if (!absolute && device === undefined && relativeTailMayNameDrive(tail)) {
+    return `.\\${tail}`;
+  }
   if (device === undefined) {
     return absolute ? `\\${tail}` : tail;
   }

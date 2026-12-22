@@ -4,13 +4,13 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_config::{LoadConfigOptions, ProviderName, load_config};
 use cowork_storage::{MemoryScope, MemoryStore};
 use cowork_tools::{
     ApprovalDecisionRequest, ApprovalHandler, ToolExecutionContext, ToolOutput,
     create_builtin_tools,
 };
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 
 struct ScriptedAsker {

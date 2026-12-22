@@ -8,12 +8,14 @@
 //! status for `telemetry_status`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
+use url::{Host, Url};
 use uuid::Uuid;
 
 use crate::actions::SidebarSectionKey;
@@ -140,6 +142,31 @@ impl CloudSyncRuntimeStatus {
     }
 }
 
+fn is_strict_loopback_url(parsed: &Url) -> bool {
+    match parsed.host() {
+        Some(Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
+        Some(Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+        None => false,
+    }
+}
+
+fn is_loopback_endpoint(endpoint: &str) -> bool {
+    Url::parse(endpoint)
+        .ok()
+        .is_some_and(|parsed| is_strict_loopback_url(&parsed))
+}
+
+fn normalize_cloud_sync_endpoint(raw: Option<&String>) -> Option<String> {
+    let normalized = normalize_http_url(raw)?;
+    let parsed = Url::parse(&normalized).ok()?;
+    if parsed.scheme() == "https" || is_strict_loopback_url(&parsed) {
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
 /// Resolves effective cloud preferences sync configuration from persisted desktop settings,
 /// raw `state.json` `cloudSync` config, and process environment variables.
 pub fn resolve_cloud_sync_config(
@@ -154,12 +181,13 @@ pub fn resolve_cloud_sync_config(
         .and_then(|d| d.get("cloudSync"))
         .and_then(Value::as_object);
 
-    let endpoint = normalize_http_url(env.get("COWORK_CLOUD_SYNC_ENDPOINT")).or_else(|| {
-        cloud_obj
-            .and_then(|o| o.get("endpoint"))
-            .and_then(Value::as_str)
-            .and_then(|s| normalize_http_url(Some(&s.to_string())))
-    });
+    let endpoint =
+        normalize_cloud_sync_endpoint(env.get("COWORK_CLOUD_SYNC_ENDPOINT")).or_else(|| {
+            cloud_obj
+                .and_then(|o| o.get("endpoint"))
+                .and_then(Value::as_str)
+                .and_then(|s| normalize_cloud_sync_endpoint(Some(&s.to_string())))
+        });
     let token = normalize_env_value(env.get("COWORK_CLOUD_SYNC_TOKEN"));
     let sync_settings = cloud_obj
         .and_then(|o| o.get("syncSettings"))
@@ -485,17 +513,19 @@ impl CloudSyncService {
             _ => {}
         }
 
+        let endpoint = next_cfg.endpoint.clone().unwrap_or_default();
         if guard.sender.is_none() {
             guard.sender = Some(spawn_cloud_sync_worker(
                 Arc::clone(&self.inner),
                 guard.generation,
                 self.http_timeout,
+                is_loopback_endpoint(&endpoint),
             ));
         }
         let revision = guard.latest_patch_revision.wrapping_add(1);
         guard.latest_patch_revision = revision;
         guard.pending = Some(PendingPatch {
-            endpoint: next_cfg.endpoint.clone().unwrap_or_default(),
+            endpoint,
             token: next_cfg.token,
             target_key: target_key.unwrap_or_default(),
             digest,
@@ -735,12 +765,19 @@ fn spawn_cloud_sync_worker(
     inner: Arc<Mutex<CloudSyncInner>>,
     generation: u64,
     timeout: Duration,
+    is_loopback: bool,
 ) -> mpsc::Sender<CloudSyncSignal> {
     let (tx, mut rx) = mpsc::channel::<CloudSyncSignal>(CLOUD_SYNC_QUEUE_CAPACITY);
-    let client = reqwest::Client::builder()
+    let mut client_builder = reqwest::Client::builder()
         .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    if is_loopback {
+        // Keep loopback sync requests and bearer tokens off system HTTP proxies.
+        client_builder = client_builder.no_proxy();
+    }
+    let client = client_builder
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+        .expect("failed to initialize cloud sync HTTP client");
 
     let worker = async move {
         // Revision of the patch that last failed, and how many retries it has had.
@@ -1442,5 +1479,125 @@ mod tests {
         let packaged_opt_in = resolve_cloud_sync_config(&privacy, None, &env, true);
         assert!(!packaged_opt_in.enabled);
         assert!(!packaged_opt_in.is_active());
+    }
+
+    #[test]
+    fn resolve_cloud_sync_config_requires_https_for_non_loopback_endpoints() {
+        let privacy = PrivacyTelemetrySettings {
+            cloud_sync_enabled: true,
+            ..PrivacyTelemetrySettings::default()
+        };
+
+        for allowed in [
+            "https://sync.example.com",
+            "https://127.0.0.1:8443",
+            "http://127.0.0.1:8787",
+            "http://[::1]:8787",
+            "http://localhost:8787",
+            "http://LOCALHOST:8787",
+        ] {
+            let env = HashMap::from([("COWORK_CLOUD_SYNC_ENDPOINT".into(), allowed.into())]);
+            let cfg = resolve_cloud_sync_config(&privacy, None, &env, false);
+            assert!(
+                cfg.endpoint.is_some() && cfg.is_active(),
+                "expected {allowed} to be accepted"
+            );
+        }
+
+        for rejected in [
+            "http://sync.example.com",
+            "http://10.0.0.1:8787",
+            "http://127.0.0.2:8787",
+            "http://localhost.evil.com",
+            "http://foo.localhost:8787",
+            "http://127.0.0.1@evil.com",
+            "http://[::ffff:127.0.0.1]:8787",
+        ] {
+            let env = HashMap::from([("COWORK_CLOUD_SYNC_ENDPOINT".into(), rejected.into())]);
+            let cfg = resolve_cloud_sync_config(&privacy, None, &env, false);
+            assert!(
+                cfg.endpoint.is_none() && !cfg.is_active(),
+                "expected env endpoint {rejected} to be rejected"
+            );
+
+            let raw_doc = json!({
+                "cloudSync": {
+                    "provider": "custom",
+                    "endpoint": rejected
+                }
+            });
+            let state_cfg =
+                resolve_cloud_sync_config(&privacy, Some(&raw_doc), &HashMap::new(), false);
+            assert!(
+                state_cfg.endpoint.is_none() && !state_cfg.is_active(),
+                "expected state endpoint {rejected} to be rejected"
+            );
+        }
+
+        assert!(is_loopback_endpoint("http://127.0.0.1:8787"));
+        assert!(is_loopback_endpoint("https://127.0.0.1:8443"));
+        assert!(is_loopback_endpoint("http://[::1]:8787"));
+        assert!(is_loopback_endpoint("http://localhost:8787"));
+        assert!(!is_loopback_endpoint("https://sync.example.com"));
+        assert!(!is_loopback_endpoint("http://127.0.0.2:8787"));
+        assert!(!is_loopback_endpoint("https://localhost.example.com"));
+    }
+
+    #[tokio::test]
+    async fn cloud_sync_does_not_follow_redirects() {
+        let target_hits = Arc::new(Mutex::new(0usize));
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        let target_hits_srv = Arc::clone(&target_hits);
+        let target_server = tokio::spawn(async move {
+            while target_listener.accept().await.is_ok() {
+                *target_hits_srv.lock().unwrap() += 1;
+            }
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    if read_http_request(&mut stream).await.is_some() {
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/v1/patch\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let env = HashMap::from([(
+            "COWORK_CLOUD_SYNC_ENDPOINT".into(),
+            format!("http://127.0.0.1:{port}"),
+        )]);
+        let mut persisted = PersistedDesktopState::default();
+        persisted.settings.privacy_telemetry.cloud_sync_enabled = true;
+
+        let svc = CloudSyncService::with_timeout(
+            false,
+            &persisted.settings.privacy_telemetry,
+            None,
+            &env,
+            None,
+            Duration::from_secs(3),
+        );
+        let _ = svc.sync_persisted_state(&persisted, None, &env);
+        svc.flush().await;
+
+        let status = svc.status_for_env(&persisted.settings.privacy_telemetry, None, &env);
+        assert_eq!(status.status, "error");
+        assert_eq!(status.message.as_deref(), Some("HTTP 302"));
+        assert_eq!(*target_hits.lock().unwrap(), 0);
+
+        svc.shutdown();
+        server.abort();
+        target_server.abort();
     }
 }

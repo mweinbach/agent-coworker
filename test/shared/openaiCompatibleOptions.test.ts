@@ -270,6 +270,28 @@ describe("OpenAI compatible provider option helpers", () => {
         },
       }),
     ).toBe(false);
+    expect(
+      getGoogleNativeWebSearchFromProviderOptions({
+        "codex-cli": {
+          webSearchBackend: "perplexity",
+        },
+      }),
+    ).toBe(false);
+    expect(
+      getLocalWebSearchProviderFromProviderOptions({
+        "codex-cli": {
+          webSearchBackend: "perplexity",
+        },
+      }),
+    ).toBe("perplexity");
+    expect(
+      getLocalWebSearchProviderFromProviderOptions({
+        "codex-cli": {
+          webSearchBackend: "native",
+          webSearchFallbackBackend: "perplexity",
+        },
+      }),
+    ).toBe("perplexity");
   });
 
   test("mergeEditableOpenAiCompatibleProviderOptions preserves explicit empty Gemini thinkingConfig clears", () => {

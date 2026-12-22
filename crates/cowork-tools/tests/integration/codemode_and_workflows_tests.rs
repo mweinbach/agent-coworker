@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_config::{AgentConfig, LoadConfigOptions, ProviderName, load_config};
 use cowork_inference::{BudgetStatus, BudgetThresholds, SessionCostTracker};
 use cowork_sandbox::SandboxPolicy;
@@ -13,7 +14,6 @@ use cowork_tools::{
     ToolError, ToolExecutionContext, WorkflowTool, assert_write_path_allowed, create_builtin_tools,
     upsert_retained_workflow_run,
 };
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 

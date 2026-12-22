@@ -20,9 +20,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use cowork_config::sync::Mutex;
 use notify::event::{AccessKind, AccessMode};
 use notify::{Event, EventKind, RecursiveMode, Watcher};
-use parking_lot::Mutex;
 
 use crate::http_desktop::WebDesktopService;
 use crate::registry::ServerRuntimeState;

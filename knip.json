@@ -1,18 +1,11 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
-  "rules": {
-    "dependencies": "off",
-    "optionalPeerDependencies": "off",
-    "unlisted": "off",
-    "unresolved": "off",
-    "binaries": "off",
-    "duplicates": "off"
-  },
   "workspaces": {
     ".": {
       "entry": ["scripts/*.ts", "test/**/*.{ts,tsx}"],
       "project": ["src/**/*.{ts,tsx}", "scripts/**/*.ts"],
-      "ignore": ["src/generated/**"]
+      "ignore": ["src/generated/**"],
+      "ignoreDependencies": ["expo-router", "expo-secure-store", "react-native"]
     },
     "packages/harness": {
       "entry": ["src/*.ts"],
@@ -20,7 +13,8 @@
     },
     "apps/mobile": {
       "entry": ["index.js", "src/app/**/*.{ts,tsx}", "plugins/*.js"],
-      "project": ["src/**/*.{ts,tsx}", "plugins/*.js"]
+      "project": ["src/**/*.{ts,tsx}", "plugins/*.js"],
+      "ignoreDependencies": ["expo-modules-core", "expo-system-ui", "expo-updates"]
     }
   }
 }

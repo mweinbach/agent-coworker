@@ -1,6 +1,5 @@
-import { Image } from "expo-image";
 import { useState } from "react";
-import { Linking, Pressable, ScrollView, Text, View } from "react-native";
+import { Image, Linking, Pressable, ScrollView, Text, View } from "react-native";
 
 import {
   MAX_DYNAMIC_TYPE_MULTIPLIER,
@@ -56,7 +55,7 @@ function SourceFavicon({ url }: { url: string }) {
       accessible={false}
       source={{ uri: src }}
       style={{ width: 20, height: 20, borderRadius: 4 }}
-      contentFit="contain"
+      resizeMode="contain"
       onError={() => setFailed(true)}
     />
   );

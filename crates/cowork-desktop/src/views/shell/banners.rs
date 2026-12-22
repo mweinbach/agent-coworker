@@ -3,7 +3,7 @@
 
 use cowork_protocol::{CreationReadinessCheck, CreationRepairAction};
 use rune::{El, ScrollSpec, col, el, icon, row, text};
-use rune_kit::{ControlSize, Kit, Spinner, glyphs};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, Spinner, glyphs};
 
 use crate::actions::{Action, NativeAction, NavAction, SettingsAction, ShellAction};
 use crate::router::{SettingsPageId, ViewId};
@@ -75,6 +75,7 @@ pub fn build_primary_content(
         ViewId::Settings => false,
     };
     if on_creation_screen
+        && !super::onboarding::is_onboarding_visible(s)
         && let Some(readiness_banner) =
             build_creation_readiness_notice(s, active_ws.map(|w| w.id.clone()), k, t)
     {
@@ -390,14 +391,34 @@ fn build_creation_readiness_notice(
     let detail = first_issue
         .map(|c| c.message.as_str())
         .unwrap_or("Connect a provider or finish runtime checks before starting new chats.");
-    let glyph_tone = if first_issue.is_some_and(|c| c.status == "pending") {
+    let signature = format!(
+        "{}:{}:{}:{detail}",
+        ws_id.as_deref().unwrap_or(""),
+        first_issue.map(|c| c.id.as_str()).unwrap_or(""),
+        first_issue.map(|c| c.status.as_str()).unwrap_or(""),
+    );
+    if s.shell_ui.dismissed_readiness_signature.as_deref() == Some(signature.as_str()) {
+        return None;
+    }
+
+    let is_pending = first_issue.is_some_and(|c| c.status == "pending");
+    let glyph_tone = if is_pending {
         Tone::Accent
     } else {
         Tone::Warning
     };
 
+    let repair_action = first_issue.and_then(|c| c.repair_action.as_ref());
+    let opens_provider_settings = matches!(
+        repair_action,
+        Some(
+            CreationRepairAction::OpenProviderSettings { .. }
+                | CreationRepairAction::ConnectProvider { .. }
+        )
+    );
+
     let mut actions = Vec::new();
-    if let Some(repair) = first_issue.and_then(|c| c.repair_action.as_ref()) {
+    if let Some(repair) = repair_action {
         let label = repair_action_label(repair);
         let repair_cloned = repair.clone();
         let ws_cloned = ws_id;
@@ -410,39 +431,55 @@ fn build_creation_readiness_notice(
                         workspace_id: ws_cloned.clone(),
                     }));
                 })
-                .build(k),
+                .build(k)
+                .key("creation-readiness-repair-btn"),
+        );
+    }
+
+    if !opens_provider_settings {
+        actions.push(
+            secondary_button("Provider settings")
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    s.dispatch_tx(
+                        Action::Navigate(NavAction::OpenSettingsIntent {
+                            page: SettingsPageId::Models,
+                            tab: None,
+                            section: None,
+                            new_provider: false,
+                        }),
+                        tx,
+                    );
+                })
+                .build(k)
+                .key("creation-readiness-settings-btn"),
         );
     }
 
     actions.push(
-        secondary_button("Provider settings")
+        IconButton::new(k.glyph.close)
+            .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
-            .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
-                s.dispatch_tx(
-                    Action::Navigate(NavAction::OpenSettingsIntent {
-                        page: SettingsPageId::Models,
-                        tab: None,
-                        section: None,
-                        new_provider: false,
-                    }),
-                    tx,
-                );
+            .label("Dismiss notice")
+            .on_press(move |s: &mut AppState| {
+                s.shell_ui.dismissed_readiness_signature = Some(signature.clone());
             })
-            .build(k),
+            .build(k)
+            .key("dismiss-creation-readiness-notice"),
     );
 
-    let mut callout = Callout::new(title)
-        .icon(&icons::INFO)
-        .tone(glyph_tone)
-        .description(detail);
-    for action in actions {
-        callout = callout.action(action);
+    let mut banner = Banner::new(glyph_tone, title)
+        .detail(detail)
+        .trailing(row().gap(layout::SPACE_XS).center_y().children(actions));
+    if is_pending {
+        banner = banner.leading(
+            Spinner::new()
+                .size(layout::ICON_SM)
+                .color(t.accent)
+                .build(k),
+        );
     }
-    Some(
-        el().key("creation-readiness-notice")
-            .w_full()
-            .child(callout.build(k, t)),
-    )
+    Some(banner.build(k, t).key("creation-readiness-notice"))
 }
 
 fn readiness_issue_title(issue: Option<&CreationReadinessCheck>) -> &'static str {
@@ -865,13 +902,15 @@ mod tests {
                     provider: "google".into(),
                 }),
             };
-            AppState {
+            let mut s = AppState {
                 workspace_creation_preflight: Some(CreationPreflightResult {
                     ready: false,
                     checks: vec![check],
                 }),
                 ..Default::default()
-            }
+            };
+            s.onboarding.completed = true;
+            s
         }
 
         fn primary_view(state: &AppState, cx: &mut rune::Cx<AppState>) -> El {
@@ -885,7 +924,7 @@ mod tests {
             build_primary_content(state, &kit, &tok, el().w_full().h_full(), false)
         }
 
-        // On new chat landing, the notice renders.
+        // On new chat landing, the notice renders without a redundant Provider settings button.
         let mut landing_rt = rune::Runtime::new(
             blocked_state(),
             primary_view,
@@ -893,8 +932,57 @@ mod tests {
             rune::Env::new(true, 1.0),
         );
         landing_rt.frame(0.0);
+        let landing_tree = landing_rt.a11y_json();
+        assert!(landing_tree.contains("Provider credentials required"));
+        assert!(!landing_tree.contains("\"Provider settings\""));
+
+        // Dismissing hides the notice until the issue signature changes or resolves.
+        let (dx, dy) = landing_rt
+            .find("dismiss-creation-readiness-notice")
+            .expect("missing dismiss button on readiness banner");
+        landing_rt.pointer_move(dx, dy);
+        landing_rt.pointer_down(dx, dy);
+        landing_rt.pointer_up(dx, dy);
+        landing_rt.frame(0.0);
         assert!(
-            landing_rt
+            !landing_rt
+                .a11y_json()
+                .contains("Provider credentials required")
+        );
+
+        // OpenProviderSettings also omits the redundant secondary Provider settings button.
+        let mut open_settings_state = blocked_state();
+        open_settings_state
+            .workspace_creation_preflight
+            .as_mut()
+            .unwrap()
+            .checks[0]
+            .repair_action = Some(CreationRepairAction::OpenProviderSettings {
+            provider: "google".into(),
+        });
+        let mut open_rt = rune::Runtime::new(
+            open_settings_state,
+            primary_view,
+            (800.0, 600.0),
+            rune::Env::new(true, 1.0),
+        );
+        open_rt.frame(0.0);
+        let open_tree = open_rt.a11y_json();
+        assert!(open_tree.contains("Open provider settings"));
+        assert!(!open_tree.contains("\"Provider settings\""));
+
+        // While onboarding is visible, the readiness banner is suppressed behind the modal.
+        let mut onboarding_state = blocked_state();
+        onboarding_state.onboarding.completed = false;
+        let mut onboarding_rt = rune::Runtime::new(
+            onboarding_state,
+            primary_view,
+            (800.0, 600.0),
+            rune::Env::new(true, 1.0),
+        );
+        onboarding_rt.frame(0.0);
+        assert!(
+            !onboarding_rt
                 .a11y_json()
                 .contains("Provider credentials required")
         );

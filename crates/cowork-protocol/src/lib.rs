@@ -14,8 +14,10 @@
 //!   `cowork-server __export-jsonrpc-schema`.
 
 pub mod chart;
+pub mod code_mode;
 pub mod envelope;
 pub mod file_change;
+pub mod genui;
 pub mod html_render;
 pub mod methods;
 pub mod notifications;
@@ -85,28 +87,13 @@ pub use schemas::{
 };
 
 /// Current Cowork WebSocket protocol version (`docs/websocket-protocol.md`).
-pub const WEBSOCKET_PROTOCOL_VERSION: &str = "7.51";
+pub const WEBSOCKET_PROTOCOL_VERSION: &str = "7.52";
 
 /// Current JSON-RPC-lite wire envelope version.
 pub const JSONRPC_PROTOCOL_VERSION: &str = "0.1";
 
 /// Required WebSocket subprotocol negotiated on `GET /ws`.
 pub const WEBSOCKET_SUBPROTOCOL: &str = "cowork.jsonrpc.v1";
-
-/// Shared figure budget: a PNG the tool emits must fit the native viewer's decoder limits.
-pub const VISUALIZATION_MAX_SIDE: u32 = 1600;
-pub const VISUALIZATION_MAX_PIXELS: u32 = 1_200_000;
-pub const VISUALIZATION_MAX_PNG_BYTES: usize = 700 * 1024;
-
-/// Map the content ID in a visualization embed to the tool's workspace-local PNG.
-/// Never interpret chat text as a filename, URL, or platform-specific path.
-pub fn visualization_path(id: &str) -> Option<String> {
-    (id.len() == 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))
-    .then(|| format!("visualizations/{id}.png"))
-}
 
 /// Canonical JSON-RPC-lite error codes.
 pub mod error_codes {
@@ -126,7 +113,7 @@ mod tests {
 
     #[test]
     fn protocol_constants_match_wire_contract() {
-        assert_eq!(WEBSOCKET_PROTOCOL_VERSION, "7.51");
+        assert_eq!(WEBSOCKET_PROTOCOL_VERSION, "7.52");
         assert_eq!(JSONRPC_PROTOCOL_VERSION, "0.1");
         assert_eq!(WEBSOCKET_SUBPROTOCOL, "cowork.jsonrpc.v1");
         assert_eq!(error_codes::PARSE_ERROR, -32700);

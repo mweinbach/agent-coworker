@@ -1,19 +1,20 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Router;
-use axum::body::{Body, to_bytes};
+use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, FromRequestParts, State};
 use axum::http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use axum::routing::any;
 use cowork_config::get_one_off_chats_root;
+use cowork_config::sync::RwLock;
 use cowork_protocol::{
     JsonRpcLiteClientMessage, JsonRpcLiteOutbound, WEBSOCKET_SUBPROTOCOL,
     decode_client_message_bytes, parse_client_message, parse_client_message_value,
 };
-use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -44,7 +45,7 @@ const MAX_WS_FRAME_BYTES: usize = 40 * 1024 * 1024;
 #[derive(Clone)]
 pub struct AppState {
     pub runtime: Arc<ServerRuntimeState>,
-    pub http_clients: Arc<DashMap<String, Arc<ConnectionRpcState>>>,
+    pub http_clients: Arc<RwLock<HashMap<String, Arc<ConnectionRpcState>>>>,
     pub shutdown: ShutdownCoordinator,
     /// The working directory as the caller passed it (absolute, lexically normalized, not
     /// realpath'd): TS `config.workingDirectory`. Reported by `/cowork/health` and as the `cwd`
@@ -191,7 +192,7 @@ const MAX_DESKTOP_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FS_MUTATION_BODY_BYTES: usize = 64 * 1024;
 
 fn max_desktop_route_body_bytes(pathname: &str) -> (usize, &'static str) {
-    if pathname == "/cowork/desktop/transcripts/batch" {
+    if pathname == "/cowork/desktop/transcript/batch" {
         (
             crate::desktop_transcript_inbox::TRANSCRIPT_REQUEST_BODY_MAX_BYTES,
             "Transcript request body exceeds the byte limit",
@@ -207,6 +208,25 @@ fn exceeds_declared_content_length(headers: &axum::http::HeaderMap, max_bytes: u
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok())
         .is_some_and(|n| n > max_bytes as u64)
+}
+
+fn resolve_allowed_fs_roots(runtime: &ServerRuntimeState) -> Vec<PathBuf> {
+    match &runtime.desktop_service {
+        Some(svc) => svc.allowed_fs_roots(&runtime.working_directory),
+        None => vec![
+            runtime.working_directory.clone(),
+            get_one_off_chats_root(&runtime.homedir),
+        ],
+    }
+}
+
+enum FsSyncOp {
+    List,
+    Read,
+    Preview,
+    CreateDirectory(Bytes),
+    Rename(Bytes),
+    Trash(Bytes),
 }
 
 async fn dispatch_http_or_ws(
@@ -262,15 +282,28 @@ async fn dispatch_http_or_ws(
                 return handle_workspace_lifecycle(action, &body, &state.runtime).await;
             }
         }
-        return handle_desktop_route(
-            method,
-            pathname,
-            query,
-            &headers,
-            &body,
-            &state.runtime.working_directory,
-            state.runtime.desktop_service.as_deref(),
-        );
+        let method = method.clone();
+        let pathname = pathname.to_owned();
+        let query = query.map(str::to_owned);
+        let runtime = Arc::clone(&state.runtime);
+        return tokio::task::spawn_blocking(move || {
+            handle_desktop_route(
+                &method,
+                &pathname,
+                query.as_deref(),
+                &headers,
+                &body,
+                &runtime.working_directory,
+                runtime.desktop_service.as_deref(),
+            )
+        })
+        .await
+        .unwrap_or_else(|err| {
+            plain_text(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Desktop route task failed: {err}"),
+            )
+        });
     }
 
     if method == Method::GET
@@ -281,65 +314,89 @@ async fn dispatch_http_or_ws(
     }
 
     if pathname.starts_with("/cowork/fs/") {
-        let allowed_roots = match &state.runtime.desktop_service {
-            Some(svc) => svc.allowed_fs_roots(&state.runtime.working_directory),
-            None => vec![
-                state.runtime.working_directory.clone(),
-                get_one_off_chats_root(&state.runtime.homedir),
-            ],
-        };
-        let cwd = &state.runtime.working_directory;
-        let res = match (method.as_str(), pathname) {
-            ("GET", "/cowork/fs/list") => handle_fs_list(&allowed_roots, cwd, query),
-            ("GET", "/cowork/fs/read") => handle_fs_read(&allowed_roots, cwd, query),
-            ("GET", "/cowork/fs/preview") => handle_fs_preview(&allowed_roots, cwd, query),
-            ("GET", "/cowork/fs/open") => handle_fs_open(&allowed_roots, cwd, query, false).await,
-            ("GET", "/cowork/fs/reveal") => handle_fs_open(&allowed_roots, cwd, query, true).await,
-            ("POST", "/cowork/fs/create-directory") => {
+        if method == Method::GET && matches!(pathname, "/cowork/fs/open" | "/cowork/fs/reveal") {
+            let reveal = pathname == "/cowork/fs/reveal";
+            let runtime = Arc::clone(&state.runtime);
+            let allowed_roots =
+                match tokio::task::spawn_blocking(move || resolve_allowed_fs_roots(&runtime)).await
+                {
+                    Ok(roots) => roots,
+                    Err(err) => {
+                        return plain_text(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("Filesystem route task failed: {err}"),
+                        );
+                    }
+                };
+            return match handle_fs_open(
+                &allowed_roots,
+                &state.runtime.working_directory,
+                query,
+                reveal,
+            )
+            .await
+            {
+                Ok(resp) => resp,
+                Err(err) => err.into_response(),
+            };
+        }
+
+        let op = match (method.as_str(), pathname) {
+            ("GET", "/cowork/fs/list") => FsSyncOp::List,
+            ("GET", "/cowork/fs/read") => FsSyncOp::Read,
+            ("GET", "/cowork/fs/preview") => FsSyncOp::Preview,
+            ("POST", "/cowork/fs/create-directory" | "/cowork/fs/rename" | "/cowork/fs/trash") => {
                 if exceeds_declared_content_length(req.headers(), MAX_FS_MUTATION_BODY_BYTES) {
                     return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
                 }
                 let Ok(body) = to_bytes(req.into_body(), MAX_FS_MUTATION_BODY_BYTES).await else {
                     return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
                 };
-                handle_fs_create_directory(&allowed_roots, cwd, &body)
-            }
-            ("POST", "/cowork/fs/rename") => {
-                if exceeds_declared_content_length(req.headers(), MAX_FS_MUTATION_BODY_BYTES) {
-                    return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
+                match pathname {
+                    "/cowork/fs/create-directory" => FsSyncOp::CreateDirectory(body),
+                    "/cowork/fs/rename" => FsSyncOp::Rename(body),
+                    _ => FsSyncOp::Trash(body),
                 }
-                let Ok(body) = to_bytes(req.into_body(), MAX_FS_MUTATION_BODY_BYTES).await else {
-                    return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
-                };
-                handle_fs_rename_with_listener(&allowed_roots, cwd, &body, &|event| {
-                    broadcast_workspace_file_changed(
-                        &state.runtime,
-                        &state.reported_working_directory,
-                        &event,
-                    );
-                })
-            }
-            ("POST", "/cowork/fs/trash") => {
-                if exceeds_declared_content_length(req.headers(), MAX_FS_MUTATION_BODY_BYTES) {
-                    return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
-                }
-                let Ok(body) = to_bytes(req.into_body(), MAX_FS_MUTATION_BODY_BYTES).await else {
-                    return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
-                };
-                handle_fs_trash_with_listener(&allowed_roots, cwd, &body, &|event| {
-                    broadcast_workspace_file_changed(
-                        &state.runtime,
-                        &state.reported_working_directory,
-                        &event,
-                    );
-                })
             }
             _ => return plain_text(StatusCode::NOT_FOUND, "Not found"),
         };
-        return match res {
-            Ok(resp) => resp,
-            Err(err) => err.into_response(),
-        };
+
+        let runtime = Arc::clone(&state.runtime);
+        let reported_cwd = Arc::clone(&state.reported_working_directory);
+        let query = query.map(str::to_owned);
+        return tokio::task::spawn_blocking(move || {
+            let allowed_roots = resolve_allowed_fs_roots(&runtime);
+            let cwd = &runtime.working_directory;
+            let res = match op {
+                FsSyncOp::List => handle_fs_list(&allowed_roots, cwd, query.as_deref()),
+                FsSyncOp::Read => handle_fs_read(&allowed_roots, cwd, query.as_deref()),
+                FsSyncOp::Preview => handle_fs_preview(&allowed_roots, cwd, query.as_deref()),
+                FsSyncOp::CreateDirectory(body) => {
+                    handle_fs_create_directory(&allowed_roots, cwd, &body)
+                }
+                FsSyncOp::Rename(body) => {
+                    handle_fs_rename_with_listener(&allowed_roots, cwd, &body, &|event| {
+                        broadcast_workspace_file_changed(&runtime, &reported_cwd, &event);
+                    })
+                }
+                FsSyncOp::Trash(body) => {
+                    handle_fs_trash_with_listener(&allowed_roots, cwd, &body, &|event| {
+                        broadcast_workspace_file_changed(&runtime, &reported_cwd, &event);
+                    })
+                }
+            };
+            match res {
+                Ok(resp) => resp,
+                Err(err) => err.into_response(),
+            }
+        })
+        .await
+        .unwrap_or_else(|err| {
+            plain_text(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Filesystem route task failed: {err}"),
+            )
+        });
     }
 
     if pathname.starts_with("/cowork") {
@@ -580,34 +637,34 @@ const MAX_HTTP_CLIENTS: usize = 256;
 fn evict_idle_http_clients(state: &AppState, keep_client_id: &str) {
     let stale: Vec<(String, String)> = state
         .http_clients
+        .read()
         .iter()
-        .filter(|entry| {
-            entry.key() != keep_client_id && entry.value().idle_for() > HTTP_CLIENT_IDLE_TTL
-        })
-        .map(|entry| (entry.key().clone(), entry.value().connection_id.clone()))
+        .filter(|(k, v)| k.as_str() != keep_client_id && v.idle_for() > HTTP_CLIENT_IDLE_TTL)
+        .map(|(k, v)| (k.clone(), v.connection_id.clone()))
         .collect();
     for (client_id, connection_id) in stale {
-        state.http_clients.remove(&client_id);
+        let removed = state.http_clients.write().remove(&client_id);
+        drop(removed);
         state.runtime.remove_connection(&connection_id);
     }
-    if state.http_clients.len() > MAX_HTTP_CLIENTS {
+    if state.http_clients.read().len() > MAX_HTTP_CLIENTS {
         let mut candidates: Vec<(std::time::Duration, String, String)> = state
             .http_clients
+            .read()
             .iter()
-            .filter(|entry| entry.key() != keep_client_id)
-            .map(|entry| {
-                (
-                    entry.value().idle_for(),
-                    entry.key().clone(),
-                    entry.value().connection_id.clone(),
-                )
-            })
+            .filter(|(k, _)| k.as_str() != keep_client_id)
+            .map(|(k, v)| (v.idle_for(), k.clone(), v.connection_id.clone()))
             .collect();
         // Evict most-idle (oldest touched) first.
         candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-        let to_drop = state.http_clients.len().saturating_sub(MAX_HTTP_CLIENTS);
+        let to_drop = state
+            .http_clients
+            .read()
+            .len()
+            .saturating_sub(MAX_HTTP_CLIENTS);
         for (_, client_id, connection_id) in candidates.into_iter().take(to_drop) {
-            state.http_clients.remove(&client_id);
+            let removed = state.http_clients.write().remove(&client_id);
+            drop(removed);
             state.runtime.remove_connection(&connection_id);
         }
     }
@@ -666,18 +723,19 @@ async fn handle_loopback_rpc(
         Err(err) => return json_resp(StatusCode::BAD_REQUEST, &json!({ "error": err })),
     };
 
-    let conn_state = state
-        .http_clients
-        .entry(client_id.clone())
-        .or_insert_with(|| {
-            Arc::new(ConnectionRpcState::new(
-                format!("http:{client_id}:{}", Uuid::new_v4()),
-                "http",
-                Some(WEBSOCKET_SUBPROTOCOL.to_owned()),
-            ))
-        })
-        .value()
-        .clone();
+    let conn_state = Arc::clone(
+        state
+            .http_clients
+            .write()
+            .entry(client_id.clone())
+            .or_insert_with(|| {
+                Arc::new(ConnectionRpcState::new(
+                    format!("http:{client_id}:{}", Uuid::new_v4()),
+                    "http",
+                    Some(WEBSOCKET_SUBPROTOCOL.to_owned()),
+                ))
+            }),
+    );
 
     conn_state.touch();
     evict_idle_http_clients(state, &client_id);
@@ -715,4 +773,27 @@ pub fn parse_http_jsonrpc_payload(raw: &Value) -> Result<JsonRpcLiteClientMessag
             .map_err(|err| err.error.message);
     }
     parse_client_message_value(raw).map_err(|err| err.error.message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_desktop_route_body_bytes_uses_transcript_limit_for_batch_route() {
+        let (limit, msg) = max_desktop_route_body_bytes("/cowork/desktop/transcript/batch");
+        assert_eq!(limit, 272 * 1024);
+        assert_eq!(
+            limit,
+            crate::desktop_transcript_inbox::TRANSCRIPT_REQUEST_BODY_MAX_BYTES
+        );
+        assert_eq!(msg, "Transcript request body exceeds the byte limit");
+
+        let (other_limit, other_msg) = max_desktop_route_body_bytes("/cowork/desktop/state");
+        assert_eq!(other_limit, MAX_DESKTOP_JSON_BODY_BYTES);
+        assert_eq!(other_msg, "Payload too large");
+
+        let (typo_limit, _) = max_desktop_route_body_bytes("/cowork/desktop/transcripts/batch");
+        assert_eq!(typo_limit, MAX_DESKTOP_JSON_BODY_BYTES);
+    }
 }

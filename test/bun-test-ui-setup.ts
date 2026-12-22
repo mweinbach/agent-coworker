@@ -57,21 +57,18 @@ mock.module("react-dom", () => sharedReactDom);
 mock.module("react-dom/client", () => sharedReactDomClient);
 mock.module("react-dom/server", () => sharedReactDomServer);
 
-try {
-  const mobileRequire = createRequire(path.resolve("apps/mobile/package.json"));
-  const mobileReactPath = mobileRequire.resolve("react");
-  const mobileReactJsxRuntimePath = mobileRequire.resolve("react/jsx-runtime");
-  const mobileReactJsxDevRuntimePath = mobileRequire.resolve("react/jsx-dev-runtime");
-  const mobileReactDomPath = mobileRequire.resolve("react-dom");
-  const mobileReactDomClientPath = mobileRequire.resolve("react-dom/client");
-  const mobileReactDomServerPath = mobileRequire.resolve("react-dom/server");
-
-  mock.module(mobileReactPath, () => sharedReact);
-  mock.module(mobileReactJsxRuntimePath, () => sharedJsxRuntime);
-  mock.module(mobileReactJsxDevRuntimePath, () => sharedJsxDevRuntime);
-  mock.module(mobileReactDomPath, () => sharedReactDom);
-  mock.module(mobileReactDomClientPath, () => sharedReactDomClient);
-  mock.module(mobileReactDomServerPath, () => sharedReactDomServer);
-} catch {
-  // Mobile workspace deps are not installed in every CI job.
+const mobileRequire = createRequire(path.resolve("apps/mobile/package.json"));
+for (const [specifier, sharedModule] of [
+  ["react", sharedReact],
+  ["react/jsx-runtime", sharedJsxRuntime],
+  ["react/jsx-dev-runtime", sharedJsxDevRuntime],
+  ["react-dom", sharedReactDom],
+  ["react-dom/client", sharedReactDomClient],
+  ["react-dom/server", sharedReactDomServer],
+] as const) {
+  try {
+    mock.module(mobileRequire.resolve(specifier), () => sharedModule);
+  } catch {
+    // Not every mobile package is installed in every CI job (and react-dom is absent on mobile).
+  }
 }

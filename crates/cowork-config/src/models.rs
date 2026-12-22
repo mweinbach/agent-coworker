@@ -517,7 +517,7 @@ impl ModelRegistry {
     /// an earlier `Arc` keep the registry they started with.
     pub fn shared(built_in_dir: &Path) -> std::sync::Arc<Self> {
         type SharedRegistries = HashMap<PathBuf, (u64, std::sync::Arc<ModelRegistry>)>;
-        static SHARED: std::sync::LazyLock<parking_lot::RwLock<SharedRegistries>> =
+        static SHARED: std::sync::LazyLock<crate::sync::RwLock<SharedRegistries>> =
             std::sync::LazyLock::new(Default::default);
         // Read before building: an install racing the build then costs one extra rebuild
         // instead of tagging a stale registry as current.

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use cowork_config::{
     AgentConfig, FileLockOptions, canonicalize_sync, file_lock_root_for_cowork_home,
-    harden_private_file_sync, is_inside, normalize_lexical_path, with_file_lock_sync,
+    harden_private_file_sync, is_inside, normalize_lexical_path, with_file_lock_sync_string,
     write_text_file_atomic,
 };
 use serde::{Deserialize, Serialize};
@@ -322,12 +322,11 @@ where
     let path = plugin_overrides_path(config, scope);
     let lock_root = file_lock_root_for_cowork_home(&config.user_cowork_dir);
     guard_plugin_overrides_path(config, scope, &path)?;
-    with_file_lock_sync::<R, anyhow::Error, _>(
+    with_file_lock_sync_string(
         &path,
         || {
-            guard_plugin_overrides_path(config, scope, &path).map_err(|e| anyhow::anyhow!(e))?;
-            let mut current =
-                try_read_plugin_overrides_file(&path).map_err(|e| anyhow::anyhow!(e))?;
+            guard_plugin_overrides_path(config, scope, &path)?;
+            let mut current = try_read_plugin_overrides_file(&path)?;
             let result = f(&mut current);
             current.version = PLUGIN_OVERRIDES_DOCUMENT_VERSION;
             current.updated_at =
@@ -339,8 +338,11 @@ where
                 .map(str::to_owned)
                 .collect();
             current.removed_default_plugins = tombstones.into_iter().collect();
-            let serialized = format!("{}\n", serde_json::to_string_pretty(&current)?);
-            write_text_file_atomic(&path, &serialized, Some(0o600))?;
+            let serialized = format!(
+                "{}\n",
+                serde_json::to_string_pretty(&current).map_err(|e| e.to_string())?
+            );
+            write_text_file_atomic(&path, &serialized, Some(0o600)).map_err(|e| e.to_string())?;
             harden_private_file_sync(&path);
             Ok(result)
         },
@@ -349,7 +351,6 @@ where
             ..Default::default()
         },
     )
-    .map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone)]

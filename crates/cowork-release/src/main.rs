@@ -6,96 +6,377 @@
 //! - `manifest`: turns per-platform `updater-fragment-*.json` files into a signed `latest.json`.
 //! - `verify`: checks a `latest.json` against a public key and the payload files next to it.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
 
 mod manifest;
 
 use manifest::{ReleaseIdentity, SIGNING_KEY_ENV};
 
-#[derive(Parser)]
-#[command(
-    name = "cowork-release",
-    about = "Desktop self-updater release tooling"
-)]
+const TOP_USAGE: &str = "\
+Desktop self-updater release tooling
+
+Usage: cowork-release <COMMAND>
+
+Commands:
+  keygen      Generate a new Ed25519 signing key pair (prints JSON with base64 keys)
+  public-key  Print the base64 public key for the signing key in COWORK_UPDATER_SIGNING_KEY
+  pack        Pack a directory into a deterministic .tar.zst update payload
+  manifest    Build and sign a schema: 1 latest.json from updater-fragment-*.json files
+  verify      Verify a signed latest.json and the payload files it names
+
+Options:
+  -h, --help  Print help";
+
+const KEYGEN_USAGE: &str = "Usage: cowork-release keygen";
+const PUBLIC_KEY_USAGE: &str = "Usage: cowork-release public-key";
+const PACK_USAGE: &str = "Usage: cowork-release pack --src <SRC> --out <OUT> [--root-prefix <ROOT_PREFIX>] [--level <LEVEL>]";
+const MANIFEST_USAGE: &str = "Usage: cowork-release manifest --fragments-dir <DIR> --version <VERSION> --tag <TAG> [--owner <OWNER>] [--repo <REPO>] --sequence <SEQUENCE> [--notes <NOTES>] --out <OUT> [--unsigned]";
+const VERIFY_USAGE: &str = "Usage: cowork-release verify --manifest <MANIFEST> --public-key <PUBLIC_KEY> [--dir <DIR>] [--version <VERSION>] [--tag <TAG>] [--owner <OWNER>] [--repo <REPO>] [--require-targets <TARGETS,...>]";
+
 struct Cli {
-    #[command(subcommand)]
     command: Command,
 }
 
-#[derive(Subcommand)]
 enum Command {
-    /// Generate a new Ed25519 signing key pair (prints JSON with base64 keys).
     Keygen,
-    /// Print the base64 public key for the signing key in `COWORK_UPDATER_SIGNING_KEY`.
     PublicKey,
-    /// Pack a directory into a deterministic `.tar.zst` update payload.
     Pack {
-        /// Directory whose contents are packed.
-        #[arg(long)]
         src: PathBuf,
-        /// Output `.tar.zst` path.
-        #[arg(long)]
         out: PathBuf,
-        /// Single top-level directory every entry is placed under (for example `Cowork.app`).
-        #[arg(long)]
         root_prefix: Option<String>,
-        /// Zstandard level.
-        #[arg(long, default_value_t = 19)]
         level: i32,
     },
-    /// Build and sign a `schema: 1` `latest.json` from `updater-fragment-*.json` files.
     Manifest {
-        /// Directory searched recursively for `updater-fragment-*.json` files.
-        #[arg(long)]
         fragments_dir: PathBuf,
-        #[arg(long)]
         version: String,
-        /// Release tag the payloads are uploaded to.
-        #[arg(long)]
         tag: String,
-        #[arg(long, default_value = manifest::DEFAULT_OWNER)]
         owner: String,
-        #[arg(long, default_value = manifest::DEFAULT_REPO)]
         repo: String,
-        /// Monotonic release sequence (clients refuse a manifest older than one they've seen).
-        #[arg(long)]
         sequence: u64,
-        #[arg(long)]
         notes: Option<String>,
-        /// Output path.
-        #[arg(long)]
         out: PathBuf,
-        /// Write targets without signatures (local testing only; clients reject them).
-        #[arg(long)]
         unsigned: bool,
     },
-    /// Verify a signed `latest.json` and the payload files it names.
     Verify {
-        #[arg(long)]
         manifest: PathBuf,
-        /// Base64 Ed25519 public key the app embeds (`COWORK_UPDATER_PUBKEY`).
-        #[arg(long)]
         public_key: String,
-        /// Directory holding the payload files (defaults to the manifest's directory).
-        #[arg(long)]
         dir: Option<PathBuf>,
-        /// Expected release version.
-        #[arg(long)]
         version: Option<String>,
-        /// Expected release tag every payload URL must point at.
-        #[arg(long)]
         tag: Option<String>,
-        #[arg(long, default_value = manifest::DEFAULT_OWNER)]
         owner: String,
-        #[arg(long, default_value = manifest::DEFAULT_REPO)]
         repo: String,
-        /// Target keys that must be present (comma-separated).
-        #[arg(long, value_delimiter = ',')]
         require_targets: Vec<String>,
     },
+}
+
+enum ParseOutcome {
+    Help(&'static str),
+    Err(String, &'static str),
+}
+
+fn next_flag(
+    iter: &mut std::iter::Peekable<std::vec::IntoIter<OsString>>,
+    usage: &'static str,
+) -> std::result::Result<Option<(String, Option<OsString>)>, ParseOutcome> {
+    let Some(raw) = iter.next() else {
+        return Ok(None);
+    };
+    let s = raw.to_str().ok_or_else(|| {
+        ParseOutcome::Err(format!("unexpected non-UTF-8 argument {raw:?}"), usage)
+    })?;
+    if s == "-h" || s == "--help" {
+        return Err(ParseOutcome::Help(usage));
+    }
+    if let Some((flag, val)) = s.split_once('=')
+        && flag.starts_with("--")
+    {
+        return Ok(Some((flag.to_owned(), Some(OsString::from(val)))));
+    }
+    Ok(Some((s.to_owned(), None)))
+}
+
+fn take_os(
+    flag: &str,
+    inline: Option<OsString>,
+    iter: &mut std::iter::Peekable<std::vec::IntoIter<OsString>>,
+    usage: &'static str,
+) -> std::result::Result<OsString, ParseOutcome> {
+    if let Some(value) = inline {
+        return Ok(value);
+    }
+    let value = iter
+        .next()
+        .ok_or_else(|| ParseOutcome::Err(format!("a value is required for '{flag}'"), usage))?;
+    // `--out --unsigned` is a forgotten value, not a file named `--unsigned`.
+    if value.len() > 1 && value.as_encoded_bytes().starts_with(b"-") {
+        return Err(ParseOutcome::Err(
+            format!("a value is required for '{flag}' but {value:?} was found"),
+            usage,
+        ));
+    }
+    Ok(value)
+}
+
+fn take_string(
+    flag: &str,
+    inline: Option<OsString>,
+    iter: &mut std::iter::Peekable<std::vec::IntoIter<OsString>>,
+    usage: &'static str,
+) -> std::result::Result<String, ParseOutcome> {
+    let val = take_os(flag, inline, iter, usage)?;
+    val.into_string().map_err(|bad| {
+        ParseOutcome::Err(format!("invalid UTF-8 value for '{flag}': {bad:?}"), usage)
+    })
+}
+
+fn require<T>(
+    val: Option<T>,
+    flag: &str,
+    usage: &'static str,
+) -> std::result::Result<T, ParseOutcome> {
+    val.ok_or_else(|| {
+        ParseOutcome::Err(
+            format!("the following required argument was not provided: {flag}"),
+            usage,
+        )
+    })
+}
+
+fn parse_no_args(
+    mut iter: std::iter::Peekable<std::vec::IntoIter<OsString>>,
+    usage: &'static str,
+) -> std::result::Result<(), ParseOutcome> {
+    if let Some((arg, _)) = next_flag(&mut iter, usage)? {
+        return Err(ParseOutcome::Err(
+            format!("unexpected argument '{arg}'"),
+            usage,
+        ));
+    }
+    Ok(())
+}
+
+impl Cli {
+    fn parse() -> Self {
+        match Self::try_parse_from(std::env::args_os().skip(1).collect()) {
+            Ok(cli) => cli,
+            Err(ParseOutcome::Help(usage)) => {
+                println!("{usage}");
+                std::process::exit(0);
+            }
+            Err(ParseOutcome::Err(msg, usage)) => {
+                eprintln!("error: {msg}\n\n{usage}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    fn try_parse_from(args: Vec<OsString>) -> std::result::Result<Self, ParseOutcome> {
+        let mut iter = args.into_iter().peekable();
+        let Some(sub_raw) = iter.next() else {
+            return Err(ParseOutcome::Err(
+                "a subcommand is required".to_owned(),
+                TOP_USAGE,
+            ));
+        };
+        let sub = sub_raw.to_str().ok_or_else(|| {
+            ParseOutcome::Err(format!("unrecognized subcommand {sub_raw:?}"), TOP_USAGE)
+        })?;
+        let command = match sub {
+            "-h" | "--help" => return Err(ParseOutcome::Help(TOP_USAGE)),
+            "keygen" => {
+                parse_no_args(iter, KEYGEN_USAGE)?;
+                Command::Keygen
+            }
+            "public-key" => {
+                parse_no_args(iter, PUBLIC_KEY_USAGE)?;
+                Command::PublicKey
+            }
+            "pack" => {
+                let (mut src, mut out, mut root_prefix, mut level) = (None, None, None, 19_i32);
+                while let Some((flag, inline)) = next_flag(&mut iter, PACK_USAGE)? {
+                    match flag.as_str() {
+                        "--src" => {
+                            src = Some(PathBuf::from(take_os(
+                                &flag, inline, &mut iter, PACK_USAGE,
+                            )?))
+                        }
+                        "--out" => {
+                            out = Some(PathBuf::from(take_os(
+                                &flag, inline, &mut iter, PACK_USAGE,
+                            )?))
+                        }
+                        "--root-prefix" => {
+                            root_prefix = Some(take_string(&flag, inline, &mut iter, PACK_USAGE)?)
+                        }
+                        "--level" => {
+                            let s = take_string(&flag, inline, &mut iter, PACK_USAGE)?;
+                            level = s.parse::<i32>().map_err(|e| {
+                                ParseOutcome::Err(
+                                    format!("invalid value '{s}' for '--level': {e}"),
+                                    PACK_USAGE,
+                                )
+                            })?;
+                        }
+                        other => {
+                            return Err(ParseOutcome::Err(
+                                format!("unexpected argument '{other}'"),
+                                PACK_USAGE,
+                            ));
+                        }
+                    }
+                }
+                Command::Pack {
+                    src: require(src, "--src <SRC>", PACK_USAGE)?,
+                    out: require(out, "--out <OUT>", PACK_USAGE)?,
+                    root_prefix,
+                    level,
+                }
+            }
+            "manifest" => {
+                let (mut fragments_dir, mut version, mut tag, mut sequence, mut notes, mut out) =
+                    (None, None, None, None, None, None);
+                let mut owner = manifest::DEFAULT_OWNER.to_owned();
+                let mut repo = manifest::DEFAULT_REPO.to_owned();
+                let mut unsigned = false;
+                while let Some((flag, inline)) = next_flag(&mut iter, MANIFEST_USAGE)? {
+                    match flag.as_str() {
+                        "--fragments-dir" => {
+                            fragments_dir = Some(PathBuf::from(take_os(
+                                &flag,
+                                inline,
+                                &mut iter,
+                                MANIFEST_USAGE,
+                            )?));
+                        }
+                        "--version" => {
+                            version = Some(take_string(&flag, inline, &mut iter, MANIFEST_USAGE)?)
+                        }
+                        "--tag" => {
+                            tag = Some(take_string(&flag, inline, &mut iter, MANIFEST_USAGE)?)
+                        }
+                        "--owner" => owner = take_string(&flag, inline, &mut iter, MANIFEST_USAGE)?,
+                        "--repo" => repo = take_string(&flag, inline, &mut iter, MANIFEST_USAGE)?,
+                        "--sequence" => {
+                            let s = take_string(&flag, inline, &mut iter, MANIFEST_USAGE)?;
+                            sequence = Some(s.parse::<u64>().map_err(|e| {
+                                ParseOutcome::Err(
+                                    format!("invalid value '{s}' for '--sequence': {e}"),
+                                    MANIFEST_USAGE,
+                                )
+                            })?);
+                        }
+                        "--notes" => {
+                            notes = Some(take_string(&flag, inline, &mut iter, MANIFEST_USAGE)?)
+                        }
+                        "--out" => {
+                            out = Some(PathBuf::from(take_os(
+                                &flag,
+                                inline,
+                                &mut iter,
+                                MANIFEST_USAGE,
+                            )?))
+                        }
+                        "--unsigned" => {
+                            if inline.is_some() {
+                                return Err(ParseOutcome::Err(
+                                    "unexpected value for flag '--unsigned'".to_owned(),
+                                    MANIFEST_USAGE,
+                                ));
+                            }
+                            unsigned = true;
+                        }
+                        other => {
+                            return Err(ParseOutcome::Err(
+                                format!("unexpected argument '{other}'"),
+                                MANIFEST_USAGE,
+                            ));
+                        }
+                    }
+                }
+                Command::Manifest {
+                    fragments_dir: require(fragments_dir, "--fragments-dir <DIR>", MANIFEST_USAGE)?,
+                    version: require(version, "--version <VERSION>", MANIFEST_USAGE)?,
+                    tag: require(tag, "--tag <TAG>", MANIFEST_USAGE)?,
+                    owner,
+                    repo,
+                    sequence: require(sequence, "--sequence <SEQUENCE>", MANIFEST_USAGE)?,
+                    notes,
+                    out: require(out, "--out <OUT>", MANIFEST_USAGE)?,
+                    unsigned,
+                }
+            }
+            "verify" => {
+                let (mut manifest_path, mut public_key, mut dir, mut version, mut tag) =
+                    (None, None, None, None, None);
+                let mut owner = manifest::DEFAULT_OWNER.to_owned();
+                let mut repo = manifest::DEFAULT_REPO.to_owned();
+                let mut require_targets = Vec::new();
+                while let Some((flag, inline)) = next_flag(&mut iter, VERIFY_USAGE)? {
+                    match flag.as_str() {
+                        "--manifest" => {
+                            manifest_path = Some(PathBuf::from(take_os(
+                                &flag,
+                                inline,
+                                &mut iter,
+                                VERIFY_USAGE,
+                            )?));
+                        }
+                        "--public-key" => {
+                            public_key = Some(take_string(&flag, inline, &mut iter, VERIFY_USAGE)?)
+                        }
+                        "--dir" => {
+                            dir = Some(PathBuf::from(take_os(
+                                &flag,
+                                inline,
+                                &mut iter,
+                                VERIFY_USAGE,
+                            )?))
+                        }
+                        "--version" => {
+                            version = Some(take_string(&flag, inline, &mut iter, VERIFY_USAGE)?)
+                        }
+                        "--tag" => tag = Some(take_string(&flag, inline, &mut iter, VERIFY_USAGE)?),
+                        "--owner" => owner = take_string(&flag, inline, &mut iter, VERIFY_USAGE)?,
+                        "--repo" => repo = take_string(&flag, inline, &mut iter, VERIFY_USAGE)?,
+                        "--require-targets" => {
+                            let s = take_string(&flag, inline, &mut iter, VERIFY_USAGE)?;
+                            require_targets.extend(
+                                s.split(',')
+                                    .filter(|part| !part.is_empty())
+                                    .map(str::to_owned),
+                            );
+                        }
+                        other => {
+                            return Err(ParseOutcome::Err(
+                                format!("unexpected argument '{other}'"),
+                                VERIFY_USAGE,
+                            ));
+                        }
+                    }
+                }
+                Command::Verify {
+                    manifest: require(manifest_path, "--manifest <MANIFEST>", VERIFY_USAGE)?,
+                    public_key: require(public_key, "--public-key <PUBLIC_KEY>", VERIFY_USAGE)?,
+                    dir,
+                    version,
+                    tag,
+                    owner,
+                    repo,
+                    require_targets,
+                }
+            }
+            other => {
+                return Err(ParseOutcome::Err(
+                    format!("unrecognized subcommand '{other}'"),
+                    TOP_USAGE,
+                ));
+            }
+        };
+        Ok(Self { command })
+    }
 }
 
 fn main() -> Result<()> {
@@ -226,4 +507,24 @@ fn pack(src: &Path, out: &Path, root_prefix: Option<&str>, level: i32) -> Result
         stats.uncompressed_bytes
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn value_flags_do_not_swallow_the_next_flag() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args.iter().map(OsString::from).collect());
+        for args in [
+            ["pack", "--src", "--out", "/tmp/out"],
+            ["verify", "--manifest", "/tmp/latest.json", "--public-key"],
+        ] {
+            assert!(matches!(parse(&args), Err(ParseOutcome::Err(..))));
+        }
+        assert!(matches!(
+            parse(&["pack", "--src", "/tmp/in", "--out=--odd"]).map(|cli| cli.command),
+            Ok(Command::Pack { out, .. }) if out == Path::new("--odd")
+        ));
+    }
 }

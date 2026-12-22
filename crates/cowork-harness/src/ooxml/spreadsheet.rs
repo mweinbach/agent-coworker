@@ -2,10 +2,10 @@
 //! (`src/server/spreadsheet/{read,write,util}.ts` parity).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::{Cursor, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{Cursor, Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 #[cfg(not(unix))]
 use std::time::UNIX_EPOCH;
@@ -24,14 +24,15 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use super::xlsx::{
-    CellCoords, CellRangeCoords, MAX_COLUMN_WIDTH_PX, MAX_OOXML_COLUMN_WIDTH, MAX_SPREADSHEET_COLS,
-    SpreadsheetCellStyle, SpreadsheetChartSummary, SpreadsheetTableSummary, decode_column_width,
-    encode_cell_address, encode_cell_range, encode_column_width, expand_shared_formula,
-    parse_cell_address, parse_cell_range, parse_strict_a1_address, parse_xlsx_workbook,
+    CellCoords, CellRangeCoords, MAX_COLUMN_WIDTH_PX, MAX_EXPANDED_SHARED_FORMULA_BYTES,
+    MAX_OOXML_COLUMN_WIDTH, MAX_SPREADSHEET_COLS, MAX_XLSX_CELLS, SpreadsheetCellStyle,
+    SpreadsheetChartSummary, SpreadsheetTableSummary, decode_column_width, encode_cell_address,
+    encode_cell_range, encode_column_width, expand_shared_formula, parse_cell_address,
+    parse_cell_range, parse_strict_a1_address, parse_xlsx_workbook,
 };
 use super::zip_guard::{
-    local_tag_name, open_bounded_zip, read_relationships, read_zip_bytes, read_zip_text,
-    resolve_relationship_target, unescape_xml_str,
+    MAX_OOXML_COMPRESSED_BYTES, local_tag_name, open_bounded_zip, read_relationships,
+    read_zip_bytes, read_zip_text, resolve_relationship_target, unescape_xml_str,
 };
 
 pub const OUTSIDE_WORKSPACE_MESSAGE: &str = "Path is outside the workspace root.";
@@ -41,6 +42,7 @@ pub const MAX_SNAPSHOT_ROWS_PER_SHEET: usize = 2_000;
 pub const MAX_SNAPSHOT_COLS_PER_SHEET: usize = 200;
 pub const MAX_BATCH_PATCH_OPERATIONS: usize = 50_000;
 pub const MAX_CSV_EXPANSION_ENTRIES: usize = 50_000;
+pub const MAX_CSV_BYTES: usize = 50 * 1024 * 1024;
 
 pub use cowork_protocol::file_change::{FileChangeVersion, file_change_version_from_metadata};
 
@@ -404,6 +406,55 @@ fn stat_identity(meta: &fs::Metadata) -> FileStatIdentity {
     }
 }
 
+fn open_regular_file_nofollow(path: &Path) -> Result<(fs::File, fs::Metadata), std::io::Error> {
+    #[cfg(not(unix))]
+    {
+        let lmeta = fs::symlink_metadata(path)?;
+        if lmeta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Path is a symbolic link.",
+            ));
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Path is not a file.",
+        ));
+    }
+    Ok((file, meta))
+}
+
+fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, fs::Metadata), std::io::Error> {
+    let (file, meta) = open_regular_file_nofollow(path)?;
+    let limit = max_bytes as u64;
+    if meta.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Spreadsheet file exceeds the {max_bytes}-byte size limit."),
+        ));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(4 * 1024 * 1024));
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Spreadsheet file exceeds the {max_bytes}-byte size limit."),
+        ));
+    }
+    Ok((bytes, meta))
+}
+
 pub fn read_file_change_version(path: &Path) -> Result<FileChangeVersion, std::io::Error> {
     let meta = fs::metadata(path)?;
     if !meta.is_file() {
@@ -529,18 +580,12 @@ pub fn read_spreadsheet_workbook_snapshot(
             "Spreadsheet workbook snapshots support CSV and XLSX files.",
         );
     };
-    let meta = match fs::metadata(&resolved) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return SpreadsheetWorkbookSnapshotResult::err(
-                "not_found",
-                "Spreadsheet file was not found.",
-            );
-        }
-        Err(e) => return SpreadsheetWorkbookSnapshotResult::err("parse_error", e.to_string()),
+    let max_bytes = match kind {
+        SpreadsheetFileKind::Csv => MAX_CSV_BYTES,
+        SpreadsheetFileKind::Xlsx => MAX_OOXML_COMPRESSED_BYTES,
     };
-    let bytes = match fs::read(&resolved) {
-        Ok(b) => b,
+    let (bytes, meta) = match read_bounded_regular_file(&resolved, max_bytes) {
+        Ok(pair) => pair,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return SpreadsheetWorkbookSnapshotResult::err(
                 "not_found",
@@ -635,7 +680,7 @@ pub fn read_spreadsheet_workbook_snapshot(
             if let Err(msg) = validate_xlsx_zip_signature(&bytes) {
                 return SpreadsheetWorkbookSnapshotResult::err("parse_error", msg);
             }
-            let parsed = match parse_xlsx_workbook(&bytes, None) {
+            let parsed = match parse_xlsx_workbook(&bytes, Some(MAX_XLSX_CELLS)) {
                 Ok(p) => p,
                 Err(msg) => {
                     if msg.contains("does not contain any worksheets") {
@@ -975,15 +1020,16 @@ fn execute_locked_ops(
     operations: &[SpreadsheetBatchPatchOperation],
     expected_version: Option<&FileChangeVersion>,
 ) -> Result<(), BatchOpFailure> {
-    let source_meta = fs::metadata(resolved_path).map_err(|e| BatchOpFailure {
-        index: None,
-        kind: if e.kind() == std::io::ErrorKind::NotFound {
-            "not_found"
-        } else {
-            "write_error"
-        },
-        message: e.to_string(),
-    })?;
+    let (_, source_meta) =
+        open_regular_file_nofollow(resolved_path).map_err(|e| BatchOpFailure {
+            index: None,
+            kind: if e.kind() == std::io::ErrorKind::NotFound {
+                "not_found"
+            } else {
+                "write_error"
+            },
+            message: e.to_string(),
+        })?;
     if let Some(expected) = expected_version {
         let current = file_change_version_from_metadata(&source_meta);
         if current.fingerprint != expected.fingerprint {
@@ -1030,10 +1076,31 @@ fn write_file_atomic_checked(
         .unwrap_or("spreadsheet");
     let tmp = parent.join(format!(".{base}.{}.tmp", Uuid::new_v4()));
     let write_res = (|| -> Result<(), String> {
-        fs::write(&tmp, data).map_err(|e| e.to_string())?;
+        let orig_meta = fs::symlink_metadata(file_path).map_err(|e| e.to_string())?;
+        if orig_meta.file_type().is_symlink()
+            || !orig_meta.is_file()
+            || stat_identity(&orig_meta) != source_id
+        {
+            return Err(FILE_CHANGED_MESSAGE.to_owned());
+        }
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        let mode = orig_meta.permissions().mode() & 0o777;
+        #[cfg(unix)]
+        opts.mode(mode);
+        let mut tmp_file = opts.open(&tmp).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        tmp_file
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| e.to_string())?;
+        tmp_file.write_all(data).map_err(|e| e.to_string())?;
+        drop(tmp_file);
         let current_meta = fs::symlink_metadata(file_path).map_err(|e| e.to_string())?;
-        let current_id = stat_identity(&current_meta);
-        if !current_meta.is_file() || current_id != source_id {
+        if current_meta.file_type().is_symlink()
+            || !current_meta.is_file()
+            || stat_identity(&current_meta) != source_id
+        {
             return Err(FILE_CHANGED_MESSAGE.to_owned());
         }
         fs::rename(&tmp, file_path).map_err(|e| e.to_string())?;
@@ -1056,11 +1123,23 @@ fn run_csv_ops(
     operations: &[SpreadsheetBatchPatchOperation],
     source_id: FileStatIdentity,
 ) -> Result<(), BatchOpFailure> {
-    let raw_bytes = fs::read(file_path).map_err(|e| BatchOpFailure {
-        index: None,
-        kind: "write_error",
-        message: e.to_string(),
-    })?;
+    let (raw_bytes, read_meta) =
+        read_bounded_regular_file(file_path, MAX_CSV_BYTES).map_err(|e| BatchOpFailure {
+            index: None,
+            kind: if e.kind() == std::io::ErrorKind::InvalidData {
+                "parse_error"
+            } else {
+                "write_error"
+            },
+            message: e.to_string(),
+        })?;
+    if stat_identity(&read_meta) != source_id {
+        return Err(BatchOpFailure {
+            index: None,
+            kind: "write_error",
+            message: FILE_CHANGED_MESSAGE.to_owned(),
+        });
+    }
     let raw = std::str::from_utf8(&raw_bytes).map_err(|e| BatchOpFailure {
         index: None,
         kind: "parse_error",
@@ -1184,6 +1263,7 @@ struct XlsxPatchSession {
     styles_editor: Option<StylesheetEditor>,
     styles_dirty: bool,
     workbook_dirty: bool,
+    expanded_shared_formula_bytes: usize,
 }
 
 impl XlsxPatchSession {
@@ -1234,6 +1314,7 @@ impl XlsxPatchSession {
             styles_editor: None,
             styles_dirty: false,
             workbook_dirty: false,
+            expanded_shared_formula_bytes: 0,
         })
     }
 
@@ -1336,11 +1417,23 @@ fn run_xlsx_ops(
     operations: &[SpreadsheetBatchPatchOperation],
     source_id: FileStatIdentity,
 ) -> Result<(), BatchOpFailure> {
-    let bytes = fs::read(file_path).map_err(|e| BatchOpFailure {
-        index: None,
-        kind: "write_error",
-        message: e.to_string(),
-    })?;
+    let (bytes, read_meta) = read_bounded_regular_file(file_path, MAX_OOXML_COMPRESSED_BYTES)
+        .map_err(|e| BatchOpFailure {
+            index: None,
+            kind: if e.kind() == std::io::ErrorKind::InvalidData {
+                "parse_error"
+            } else {
+                "write_error"
+            },
+            message: e.to_string(),
+        })?;
+    if stat_identity(&read_meta) != source_id {
+        return Err(BatchOpFailure {
+            index: None,
+            kind: "write_error",
+            message: FILE_CHANGED_MESSAGE.to_owned(),
+        });
+    }
     let mut session = XlsxPatchSession::from_bytes(&bytes)?;
 
     for (idx, op) in operations.iter().enumerate() {
@@ -1513,7 +1606,13 @@ fn apply_xlsx_cell_op(
     let cell_xml = encode_cell_xml(&cell_ref, &style_attr, raw_input);
     // Overwriting a shared-formula master would orphan its `<f t="shared" si="N"/>` followers,
     // which Excel reports as a corrupt workbook; give each follower its own expanded formula.
-    let sheet_xml = detach_shared_formula_followers(&sheet_xml, addr, &cell_ref);
+    let sheet_xml = detach_shared_formula_followers(
+        &sheet_xml,
+        addr,
+        &cell_ref,
+        &mut session.expanded_shared_formula_bytes,
+    )
+    .map_err(|m| ("parse_error", m))?;
     let next_xml =
         apply_cell_edit(&sheet_xml, addr, &cell_ref, &cell_xml).map_err(|m| ("parse_error", m))?;
     session.set_text_part(&part_path, next_xml);
@@ -1803,9 +1902,11 @@ fn register_styles_part(session: &mut XlsxPatchSession) -> Result<bool, String> 
             .filter_map(|c| c.get(1)?.as_str().parse::<usize>().ok())
             .max()
             .unwrap_or(0);
+        let next_id = max_id
+            .checked_add(1)
+            .ok_or_else(|| "Workbook relationship ID overflow".to_owned())?;
         let rel_tag = format!(
-            r#"<Relationship Id="rId{}" Type="{OOXML_STYLES_REL_TYPE}" Target="styles.xml"/>"#,
-            max_id + 1
+            r#"<Relationship Id="rId{next_id}" Type="{OOXML_STYLES_REL_TYPE}" Target="styles.xml"/>"#,
         );
         let next = if rels_xml.contains("</Relationships>") {
             rels_xml.replacen("</Relationships>", &format!("{rel_tag}</Relationships>"), 1)
@@ -1866,7 +1967,28 @@ fn get_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
 /// When `cell_ref` is the master of a shared formula group, rewrites every follower of that group
 /// in `xml` as a standalone `<f>` holding the master's formula translated to the follower's
 /// position. Other cells, and sheets without such a master, are returned unchanged.
-fn detach_shared_formula_followers(xml: &str, master: CellCoords, cell_ref: &str) -> String {
+fn detach_shared_formula_followers(
+    xml: &str,
+    master: CellCoords,
+    cell_ref: &str,
+    expanded_bytes: &mut usize,
+) -> Result<String, String> {
+    detach_shared_formula_followers_with_limit(
+        xml,
+        master,
+        cell_ref,
+        expanded_bytes,
+        MAX_EXPANDED_SHARED_FORMULA_BYTES,
+    )
+}
+
+fn detach_shared_formula_followers_with_limit(
+    xml: &str,
+    master: CellCoords,
+    cell_ref: &str,
+    expanded_bytes: &mut usize,
+    max_expanded_bytes: usize,
+) -> Result<String, String> {
     static F_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     static CELL_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let f_re = F_RE.get_or_init(|| Regex::new(r"(?s)<f\b([^>]*?)(?:/>|>(.*?)</f>)").unwrap());
@@ -1881,51 +2003,64 @@ fn detach_shared_formula_followers(xml: &str, master: CellCoords, cell_ref: &str
     };
 
     let Some((start, end, false)) = find_cell_span(xml, cell_ref) else {
-        return xml.to_owned();
+        return Ok(xml.to_owned());
     };
     let Some((master_si, master_formula)) = f_re.captures(&xml[start..end]).and_then(|caps| {
         let si = shared_si(caps.get(1)?.as_str())?;
         let text = unescape_xml_str(caps.get(2)?.as_str());
         (!text.is_empty()).then_some((si, text))
     }) else {
-        return xml.to_owned();
+        return Ok(xml.to_owned());
     };
 
-    cell_re
-        .replace_all(xml, |caps: &regex::Captures<'_>| {
-            let whole = &caps[0];
-            let (Some(open_attrs), Some(inner)) = (caps.get(1), caps.get(2)) else {
-                return whole.to_owned();
-            };
-            let Some(follower) = get_xml_attr(open_attrs.as_str(), "r")
-                .as_deref()
-                .and_then(parse_cell_address)
-            else {
-                return whole.to_owned();
-            };
-            if follower == master {
-                return whole.to_owned();
-            }
-            let Some(f) = f_re.captures(inner.as_str()) else {
-                return whole.to_owned();
-            };
-            let is_follower = shared_si(&f[1]).as_deref() == Some(master_si.as_str())
-                && f.get(2).is_none_or(|text| text.as_str().is_empty());
-            if !is_follower {
-                return whole.to_owned();
-            }
-            let expanded = expand_shared_formula(&master_formula, master, follower);
-            let f_span = f.get(0).expect("whole match");
-            let inner_start = inner.start() - caps.get(0).expect("whole match").start();
-            let mut out = String::with_capacity(whole.len() + expanded.len());
-            out.push_str(&whole[..inner_start + f_span.start()]);
-            out.push_str("<f>");
-            out.push_str(&escape_xml_text(&expanded));
-            out.push_str("</f>");
-            out.push_str(&whole[inner_start + f_span.end()..]);
-            out
-        })
-        .into_owned()
+    let mut out = String::with_capacity(xml.len());
+    let mut cursor = 0usize;
+    for caps in cell_re.captures_iter(xml) {
+        let (Some(open_attrs), Some(inner)) = (caps.get(1), caps.get(2)) else {
+            continue;
+        };
+        let Some(follower) = get_xml_attr(open_attrs.as_str(), "r")
+            .as_deref()
+            .and_then(parse_cell_address)
+        else {
+            continue;
+        };
+        if follower == master {
+            continue;
+        }
+        let Some(f) = f_re.captures(inner.as_str()) else {
+            continue;
+        };
+        let is_follower = shared_si(&f[1]).as_deref() == Some(master_si.as_str())
+            && f.get(2).is_none_or(|text| text.as_str().is_empty());
+        if !is_follower {
+            continue;
+        }
+        if *expanded_bytes >= max_expanded_bytes {
+            return Err(format!(
+                "XLSX shared formula expansion exceeds the {max_expanded_bytes}-byte limit."
+            ));
+        }
+        let expanded = expand_shared_formula(&master_formula, master, follower);
+        let escaped = escape_xml_text(&expanded);
+        let next = expanded_bytes.saturating_add(escaped.len());
+        if next > max_expanded_bytes {
+            return Err(format!(
+                "XLSX shared formula expansion exceeds the {max_expanded_bytes}-byte limit."
+            ));
+        }
+        *expanded_bytes = next;
+        let f_span = f.get(0).expect("whole match");
+        let f_abs_start = inner.start() + f_span.start();
+        let f_abs_end = inner.start() + f_span.end();
+        out.push_str(&xml[cursor..f_abs_start]);
+        out.push_str("<f>");
+        out.push_str(&escaped);
+        out.push_str("</f>");
+        cursor = f_abs_end;
+    }
+    out.push_str(&xml[cursor..]);
+    Ok(out)
 }
 
 fn escape_xml_text(value: &str) -> String {
@@ -2968,5 +3103,104 @@ mod tests {
         assert_eq!(out.matches("<cols").count(), 1, "{out}");
         assert!(out.contains(r#"<col min="1" max="1""#), "{out}");
         assert!(out.contains(r#"<col min="3" max="3""#), "{out}");
+    }
+
+    #[test]
+    fn detach_shared_formula_followers_enforces_byte_budget() {
+        let xml = r#"<row r="1"><c r="B1"><f t="shared" ref="B1:B3" si="0">A1+10</f></c></row><row r="2"><c r="B2"><f t="shared" si="0"/></c></row><row r="3"><c r="B3"><f t="shared" si="0"/></c></row>"#;
+        let master = CellCoords { row: 0, col: 1 };
+        let mut used = 0usize;
+        let detached =
+            detach_shared_formula_followers_with_limit(xml, master, "B1", &mut used, 10).unwrap();
+        assert_eq!(used, 10);
+        assert!(detached.contains("<f>A2+10</f>"));
+        assert!(detached.contains("<f>A3+10</f>"));
+
+        let mut used = 0usize;
+        let err = detach_shared_formula_followers_with_limit(xml, master, "B1", &mut used, 9)
+            .expect_err("exceeding budget must fail");
+        assert!(
+            err.contains("shared formula expansion"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[test]
+    fn read_bounded_regular_file_enforces_limit_and_rejects_non_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("data.csv");
+        fs::write(&file, b"a,b,c").unwrap();
+
+        let (bytes, _) = read_bounded_regular_file(&file, 5).unwrap();
+        assert_eq!(bytes, b"a,b,c");
+
+        let err = read_bounded_regular_file(&file, 4).expect_err("oversized file must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        assert!(
+            read_bounded_regular_file(dir.path(), 1024).is_err(),
+            "directory must fail"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.csv");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(
+                read_bounded_regular_file(&link, 1024).is_err(),
+                "symlink must be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_checked_preserves_unix_mode_and_rejects_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sheet.csv");
+        fs::write(&file, b"old").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        let meta = fs::symlink_metadata(&file).unwrap();
+        let id = stat_identity(&meta);
+
+        write_file_atomic_checked(&file, b"new", id).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+        let after = fs::symlink_metadata(&file).unwrap();
+        assert_eq!(after.permissions().mode() & 0o777, 0o640);
+
+        let target = dir.path().join("target.csv");
+        fs::write(&target, b"target").unwrap();
+        let link = dir.path().join("sym.csv");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let link_id = stat_identity(&fs::symlink_metadata(&link).unwrap());
+        assert!(write_file_atomic_checked(&link, b"evil", link_id).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"target");
+    }
+
+    #[test]
+    fn register_styles_part_rejects_relationship_id_overflow() {
+        let mut text_overrides = BTreeMap::new();
+        text_overrides.insert(
+            "xl/_rels/workbook.xml.rels".to_owned(),
+            format!(
+                r#"<Relationships><Relationship Id="rId{}" Type="http://example.com" Target="worksheets/sheet1.xml"/></Relationships>"#,
+                usize::MAX
+            ),
+        );
+        let mut session = XlsxPatchSession {
+            part_order: vec!["xl/_rels/workbook.xml.rels".to_owned()],
+            raw_parts: BTreeMap::new(),
+            text_overrides,
+            removed_parts: BTreeSet::new(),
+            sheet_parts_by_name: Vec::new(),
+            dirty_sheets: BTreeSet::new(),
+            styles_editor: None,
+            styles_dirty: false,
+            workbook_dirty: false,
+            expanded_shared_formula_bytes: 0,
+        };
+        let err = register_styles_part(&mut session)
+            .expect_err("rId == usize::MAX must return overflow error");
+        assert!(err.contains("overflow"), "unexpected: {err}");
     }
 }

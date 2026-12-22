@@ -207,7 +207,7 @@ async fn sqlite_fallback_keeps_distinct_notes_and_dedupes_identical_ones() {
 
 /// Mock memory model that replies with the next scripted note on each call.
 struct ScriptedModel {
-    replies: parking_lot::Mutex<Vec<String>>,
+    replies: cowork_config::sync::Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -252,7 +252,7 @@ async fn model_extracted_notes_sharing_a_prefix_are_both_retained() {
     let python = "Prefer Python for all one-off automation scripts in this repo.";
     let postgres = "Prefer Python for all one-off automation and PostgreSQL for data.";
     let model = Arc::new(ScriptedModel {
-        replies: parking_lot::Mutex::new(vec![
+        replies: cowork_config::sync::Mutex::new(vec![
             python.to_owned(),
             postgres.to_owned(),
             python.to_owned(),

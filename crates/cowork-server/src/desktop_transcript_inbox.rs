@@ -11,11 +11,12 @@
 //! transcript.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cowork_config::{ensure_private_dir_sync, harden_private_file_sync};
+use cowork_storage::safe_open::{open_no_follow, restore_blocking_mode};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::Value;
@@ -26,6 +27,8 @@ pub const TRANSCRIPT_EVENTS_MAX_BYTES: usize = 256 * 1024;
 const TRANSCRIPT_REQUEST_ENVELOPE_RESERVE_BYTES: usize = 16 * 1024;
 pub const TRANSCRIPT_REQUEST_BODY_MAX_BYTES: usize =
     TRANSCRIPT_EVENTS_MAX_BYTES + TRANSCRIPT_REQUEST_ENVELOPE_RESERVE_BYTES;
+/// Maximum number of bytes read from a projected `<threadId>.jsonl` transcript file.
+pub const MAX_TRANSCRIPT_READ_BYTES: u64 = 64 * 1024 * 1024;
 pub const TRANSCRIPT_DEDUPE_MAX_BATCHES: i64 = 10_000;
 pub const TRANSCRIPT_DEDUPE_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 /// Largest integer JS can represent exactly (`Number.MAX_SAFE_INTEGER`).
@@ -198,11 +201,63 @@ struct Projection {
     needs_newline: bool,
 }
 
-fn read_projection(path: &Path) -> std::io::Result<Projection> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
+const TRANSCRIPT_TOO_LARGE_MESSAGE: &str = "Transcript file exceeds the byte limit";
+
+enum BoundedReadError {
+    TooLarge,
+    Io(std::io::Error),
+}
+
+fn read_transcript_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Option<String>, BoundedReadError> {
+    let file = match open_no_follow(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(BoundedReadError::Io(err)),
+    };
+    let meta = file.metadata().map_err(BoundedReadError::Io)?;
+    if !meta.is_file() {
+        return Err(BoundedReadError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Transcript path is not a regular file",
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+    restore_blocking_mode(&file);
+    let mut buf = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(BoundedReadError::Io)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+    String::from_utf8(buf).map(Some).map_err(|err| {
+        BoundedReadError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    })
+}
+
+/// Reads a projected transcript JSONL file without following symlinks and within
+/// [`MAX_TRANSCRIPT_READ_BYTES`]. Returns `Ok(None)` when the file does not exist and a `413`
+/// [`TranscriptInboxError`] when it exceeds the limit.
+pub(crate) fn read_transcript_file(path: &Path) -> Result<Option<String>, TranscriptInboxError> {
+    read_transcript_file_bounded(path, MAX_TRANSCRIPT_READ_BYTES).map_err(|err| match err {
+        BoundedReadError::TooLarge => TranscriptInboxError::new(TRANSCRIPT_TOO_LARGE_MESSAGE, 413),
+        BoundedReadError::Io(io_err) => TranscriptInboxError::new(io_err.to_string(), 500),
+    })
+}
+
+fn read_projection(path: &Path) -> Result<Projection, Fail> {
+    let raw = match read_transcript_file_bounded(path, MAX_TRANSCRIPT_READ_BYTES) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => String::new(),
+        Err(BoundedReadError::TooLarge) => {
+            return Err(TranscriptInboxError::new(TRANSCRIPT_TOO_LARGE_MESSAGE, 413).into());
+        }
+        Err(BoundedReadError::Io(err)) => return Err(Fail::Io(err)),
     };
     let mut events = HashMap::new();
     for line in raw.lines() {
@@ -231,7 +286,7 @@ pub struct TranscriptInbox {
     retention_ms: i64,
     /// Serializes in-process writers; SQLite `BEGIN IMMEDIATE` plus the busy
     /// timeout covers other processes sharing the store.
-    lock: parking_lot::Mutex<bool>,
+    lock: cowork_config::sync::Mutex<bool>,
 }
 
 impl TranscriptInbox {
@@ -242,7 +297,7 @@ impl TranscriptInbox {
             transcripts_dir: user_data_dir.join("transcripts"),
             max_batches: TRANSCRIPT_DEDUPE_MAX_BATCHES,
             retention_ms: TRANSCRIPT_DEDUPE_RETENTION_MS,
-            lock: parking_lot::Mutex::new(false),
+            lock: cowork_config::sync::Mutex::new(false),
         }
     }
 
@@ -350,7 +405,7 @@ impl TranscriptInbox {
                 413,
             ));
         }
-        let digest = hex::encode(Sha256::digest(serialized.as_bytes()));
+        let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(serialized.as_bytes()));
         let timestamp = now_ms();
 
         let mut initialized = self.lock.lock();
@@ -870,7 +925,9 @@ fn matches_typescript_receipt(
         original.push('}');
     }
     original.push(']');
-    if rows.next()?.is_some() || hex::encode(Sha256::digest(original.as_bytes())) != digest {
+    if rows.next()?.is_some()
+        || data_encoding::HEXLOWER.encode(&Sha256::digest(original.as_bytes())) != digest
+    {
         return Ok(false);
     }
     // Verify the retry supplied the same events, in the same order. The receipt
@@ -906,4 +963,61 @@ fn read_generation_state_in_database(
 
 fn read_generation_in_database(db: &Connection, thread_id: &str) -> Result<i64, rusqlite::Error> {
     Ok(read_generation_state_in_database(db, thread_id)?.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_transcript_file_bounded_enforces_limit_and_missing_returns_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing.jsonl");
+        assert!(matches!(
+            read_transcript_file_bounded(&missing, 16),
+            Ok(None)
+        ));
+
+        let exact = tmp.path().join("exact.jsonl");
+        std::fs::write(&exact, "0123456789abcdef").unwrap();
+        assert_eq!(
+            read_transcript_file_bounded(&exact, 16)
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("0123456789abcdef")
+        );
+
+        let over = tmp.path().join("over.jsonl");
+        std::fs::write(&over, "0123456789abcdefg").unwrap();
+        assert!(matches!(
+            read_transcript_file_bounded(&over, 16),
+            Err(BoundedReadError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn read_transcript_file_returns_413_for_oversized_and_rejects_non_regular() {
+        let tmp = tempfile::tempdir().unwrap();
+        let big = tmp.path().join("big.jsonl");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(MAX_TRANSCRIPT_READ_BYTES + 1).unwrap();
+        let err = read_transcript_file(&big).unwrap_err();
+        assert_eq!(err.status, 413);
+
+        let dir = tmp.path().join("dir.jsonl");
+        std::fs::create_dir(&dir).unwrap();
+        let err = read_transcript_file(&dir).unwrap_err();
+        assert_eq!(err.status, 500);
+
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("target.jsonl");
+            std::fs::write(&target, "{}\n").unwrap();
+            let link = tmp.path().join("link.jsonl");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let err = read_transcript_file(&link).unwrap_err();
+            assert_eq!(err.status, 500);
+        }
+    }
 }

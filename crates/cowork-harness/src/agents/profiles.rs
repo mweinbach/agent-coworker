@@ -1,13 +1,16 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use chrono::Utc;
 use cowork_config::{
-    FileLockOptions, file_lock_root_for_cowork_home, harden_private_file_sync, with_file_lock_sync,
-    write_text_file_atomic,
+    FileLockOptions, file_lock_root_for_cowork_home, harden_private_file_sync,
+    with_file_lock_sync_string, write_text_file_atomic,
 };
+use cowork_storage::safe_open::{open_no_follow, restore_blocking_mode, same_file_identity};
+use cowork_tools::fs_tools::opened_file_real_path;
 use serde::{Deserialize, Serialize};
 
 use crate::agents::roles::{BUILTIN_AGENT_ROLES, lookup_builtin_role};
@@ -17,6 +20,7 @@ const MAIN_AGENT_PROFILE_ID: &str = "default";
 /// Reserved: `<workspace>/.cowork/agent-profiles/workspace-overrides.json` is the overrides file,
 /// not a profile (TS `WORKSPACE_OVERRIDES_PROFILE_ID`).
 const WORKSPACE_OVERRIDES_PROFILE_ID: &str = "workspace-overrides";
+const MAX_PROFILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -205,19 +209,21 @@ impl AgentProfilesStore {
         F: FnOnce() -> Result<R, String>,
     {
         let lock_root = file_lock_root_for_cowork_home(&self.user_cowork_dir);
-        with_file_lock_sync::<R, anyhow::Error, _>(
+        with_file_lock_sync_string(
             target,
-            || f().map_err(|m| anyhow::anyhow!(m)),
+            f,
             FileLockOptions {
                 lock_root: Some(lock_root),
                 ..Default::default()
             },
         )
-        .map_err(|e| e.to_string())
     }
 
     fn read_disabled_globals(&self) -> BTreeSet<String> {
-        fs::read_to_string(self.overrides_path())
+        let Ok(canonical_dir) = fs::canonicalize(&self.workspace_profiles_dir) else {
+            return BTreeSet::new();
+        };
+        read_confined_profile_file(&self.overrides_path(), &canonical_dir)
             .ok()
             .and_then(|s| serde_json::from_str::<WorkspaceProfileOverridesFile>(&s).ok())
             .map(|f| f.disabled_global_profile_ids.into_iter().collect())
@@ -230,11 +236,15 @@ impl AgentProfilesStore {
         dir: &Path,
         diagnostics: &mut Vec<AgentProfileDiagnostic>,
     ) -> Vec<(PathBuf, AgentProfileDefinition)> {
+        let Ok(canonical_dir) = fs::canonicalize(dir) else {
+            return Vec::new();
+        };
         let Ok(rd) = fs::read_dir(dir) else {
             return Vec::new();
         };
         let mut files: Vec<PathBuf> = rd
             .flatten()
+            .filter(|e| e.file_type().is_ok_and(|ft| ft.is_file()))
             .map(|e| e.path())
             .filter(|p| {
                 p.extension().and_then(|e| e.to_str()) == Some("json")
@@ -244,7 +254,7 @@ impl AgentProfilesStore {
         files.sort();
         let mut out = Vec::new();
         for f in files {
-            match fs::read_to_string(&f) {
+            match read_confined_profile_file(&f, &canonical_dir) {
                 Ok(raw) => match serde_json::from_str::<AgentProfileDefinition>(&raw) {
                     Ok(def) => {
                         if def.id.trim().eq_ignore_ascii_case(MAIN_AGENT_PROFILE_ID) {
@@ -271,7 +281,7 @@ impl AgentProfilesStore {
                     scope,
                     path: f.to_string_lossy().into_owned(),
                     severity: "error".to_owned(),
-                    message: e.to_string(),
+                    message: e,
                 }),
             }
         }
@@ -546,6 +556,63 @@ impl AgentProfilesStore {
     }
 }
 
+fn real_path_within(root: &Path, child: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let lower = |p: &Path| PathBuf::from(cowork_config::windows_path_compare_key(p));
+        lower(child).starts_with(lower(root))
+    }
+    #[cfg(not(windows))]
+    {
+        child.starts_with(root)
+    }
+}
+
+fn read_confined_profile_file(path: &Path, canonical_scope_dir: &Path) -> Result<String, String> {
+    let lstat = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if lstat.file_type().is_symlink() || !lstat.is_file() {
+        return Err("Agent profile path must be a regular file, not a symlink.".to_owned());
+    }
+    if lstat.len() > MAX_PROFILE_BYTES {
+        return Err(format!(
+            "Agent profile file exceeds the {MAX_PROFILE_BYTES}-byte limit."
+        ));
+    }
+    let file = open_no_follow(path).map_err(|e| e.to_string())?;
+    let fstat = file.metadata().map_err(|e| e.to_string())?;
+    if !fstat.is_file() {
+        return Err("Agent profile path must be a regular file.".to_owned());
+    }
+    if !same_file_identity(&lstat, &fstat) {
+        return Err("Agent profile file changed while opening.".to_owned());
+    }
+    if fstat.len() > MAX_PROFILE_BYTES {
+        return Err(format!(
+            "Agent profile file exceeds the {MAX_PROFILE_BYTES}-byte limit."
+        ));
+    }
+    let real = opened_file_real_path(&file, path)
+        .map_err(|e| format!("Could not verify opened agent profile path: {e}"))?;
+    if !real_path_within(canonical_scope_dir, &real) {
+        return Err("Agent profile file resolves outside its profile directory.".to_owned());
+    }
+    restore_blocking_mode(&file);
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(fstat.len())
+            .unwrap_or(0)
+            .min(MAX_PROFILE_BYTES as usize),
+    );
+    file.take(MAX_PROFILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_PROFILE_BYTES {
+        return Err(format!(
+            "Agent profile file exceeds the {MAX_PROFILE_BYTES}-byte limit."
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| format!("Agent profile file is not valid UTF-8: {e}"))
+}
+
 fn to_profile_snapshot(
     scope: AgentProfileScope,
     def: &AgentProfileDefinition,
@@ -812,5 +879,71 @@ mod tests {
         assert_eq!(snapshot.default_context_mode.as_deref(), Some("full"));
         let explorer = fx.store.resolve_profile("explorer").unwrap();
         assert_eq!(explorer.default_context_mode, None);
+    }
+
+    #[test]
+    fn profile_and_overrides_reads_reject_symlinks_and_oversized_files() {
+        let fx = fixture();
+        let ws_dir = fx.workspace.join(".cowork/agent-profiles");
+
+        // Oversized profile is skipped with a diagnostic.
+        let huge = format!(
+            r#"{{"version":1,"id":"huge","displayName":"Huge","prompt":"{}"}}"#,
+            "x".repeat(MAX_PROFILE_BYTES as usize)
+        );
+        fs::write(ws_dir.join("huge.json"), huge).unwrap();
+
+        // Oversized overrides file is ignored.
+        let huge_ov = format!(
+            r#"{{"version":1,"disabledGlobalProfileIds":["worker","{}"]}}"#,
+            "y".repeat(MAX_PROFILE_BYTES as usize)
+        );
+        fs::write(ws_dir.join("workspace-overrides.json"), huge_ov).unwrap();
+
+        let cat = fx.store.read_catalog();
+        assert!(!cat.profiles.iter().any(|p| p.profile.id == "huge"));
+        assert!(
+            cat.diagnostics
+                .iter()
+                .any(|d| d.message.contains("exceeds the")),
+            "{:?}",
+            cat.diagnostics
+        );
+        let worker = cat
+            .profiles
+            .iter()
+            .find(|p| p.profile.id == "worker" && p.scope == AgentProfileScope::Global)
+            .unwrap();
+        assert_eq!(worker.workspace_disabled, None);
+
+        #[cfg(unix)]
+        {
+            let outside_profile = fx.cowork_home.join("outside-profile.json");
+            fs::write(
+                &outside_profile,
+                serde_json::to_string(&profile("leaked")).unwrap(),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&outside_profile, ws_dir.join("leaked.json")).unwrap();
+
+            let outside_ov = fx.cowork_home.join("outside-ov.json");
+            fs::write(
+                &outside_ov,
+                r#"{"version":1,"disabledGlobalProfileIds":["worker"]}"#,
+            )
+            .unwrap();
+            fs::remove_file(ws_dir.join("workspace-overrides.json")).unwrap();
+            std::os::unix::fs::symlink(&outside_ov, ws_dir.join("workspace-overrides.json"))
+                .unwrap();
+
+            let cat = fx.store.read_catalog();
+            assert!(!cat.profiles.iter().any(|p| p.profile.id == "leaked"));
+            let worker = cat
+                .profiles
+                .iter()
+                .find(|p| p.profile.id == "worker" && p.scope == AgentProfileScope::Global)
+                .unwrap();
+            assert_eq!(worker.workspace_disabled, None);
+        }
     }
 }

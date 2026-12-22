@@ -14,7 +14,6 @@ use rune_kit::{ControlSize, Kit, scroll_bar};
 
 use crate::state::{AppState, ChatInteraction, FeedItem, FeedMessageRole, ThreadAgentSummary};
 use crate::theme::{ThemeTokens, layout};
-use crate::views::base::{TraceSummary, hairline};
 
 use super::activity::{ActivityCardContext, build_activity_group_card};
 use super::components::{
@@ -24,8 +23,8 @@ use super::components::{
 use super::feed_row::{FeedRowContext, build_feed_row};
 use super::interaction::{build_interaction_card, interaction_card_key};
 use super::model::{
-    ActivityGroup, ChatRenderItem, MentionCatalog, TurnWork, build_chat_render_items,
-    cached_mention_catalog_for_state, day_bucket_key, fold_turn_work, format_day_separator,
+    ActivityGroup, ChatRenderItem, MentionCatalog, build_chat_render_items,
+    cached_mention_catalog_for_state, day_bucket_key, format_day_separator, is_user_message,
     item_id, item_is_streaming, item_timestamp_ms, local_day_bucket, select_feed_window,
     should_show_working_placeholder,
 };
@@ -64,19 +63,26 @@ fn collect_turn_tools(feed: &[FeedItem], msg_idx: usize) -> Vec<super::state::To
             break;
         }
     }
-    feed[start..msg_idx]
-        .iter()
-        .filter_map(|item| match item {
-            FeedItem::Tool {
-                id,
-                tool_name,
-                title,
-                status,
-                input,
-                output,
-                error,
-                ..
-            } => Some(super::state::ToolSourceEntry {
+    let mut out = Vec::new();
+    for (offset, item) in feed[start..msg_idx].iter().enumerate() {
+        let index = start + offset;
+        let FeedItem::Tool {
+            id,
+            tool_name,
+            title,
+            status,
+            input,
+            output,
+            error,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        let has_children = super::model::has_runtime_code_mode_children(feed, index, id);
+        let parsed = super::model::legacy_code_mode_calls(tool_name, input, has_children, false);
+        if parsed.is_empty() {
+            out.push(super::state::ToolSourceEntry {
                 id: id.clone(),
                 tool_name: tool_name.clone(),
                 title: title.clone(),
@@ -84,10 +90,23 @@ fn collect_turn_tools(feed: &[FeedItem], msg_idx: usize) -> Vec<super::state::To
                 input: input.clone(),
                 output: output.clone(),
                 error: error.clone(),
-            }),
-            _ => None,
-        })
-        .collect()
+            });
+        } else {
+            let total = parsed.len();
+            for (sub, call) in parsed.into_iter().enumerate() {
+                out.push(super::state::ToolSourceEntry {
+                    id: super::model::code_mode_step_id(id, sub, total),
+                    tool_name: call.tool_name,
+                    title: None,
+                    status: *status,
+                    input: call.input,
+                    output: (total == 1).then(|| output.clone()).flatten(),
+                    error: (total == 1).then(|| error.clone()).flatten(),
+                });
+            }
+        }
+    }
+    out
 }
 
 impl<'s> FeedRefs<'s> {
@@ -144,21 +163,18 @@ enum RowSpec {
     Group {
         key: String,
         group: ActivityGroup,
-        /// Start timestamp of the outer live `TurnWork` header when it was omitted for a single
-        /// trailing live group so the group header shows the turn timer while no tool is active.
+        /// Start timestamp of the trailing live turn's opening user message so the group header
+        /// shows elapsed time while thinking with no active tool.
         inline_turn_started_at_ms: Option<i64>,
     },
-    /// The hairline between a turn's folded work and its final answer.
-    WorkDivider { key: String },
 }
 
 impl RowSpec {
     fn key(&self) -> &str {
         match self {
-            RowSpec::Ready { key, .. }
-            | RowSpec::Item { key, .. }
-            | RowSpec::Group { key, .. }
-            | RowSpec::WorkDivider { key } => key,
+            RowSpec::Ready { key, .. } | RowSpec::Item { key, .. } | RowSpec::Group { key, .. } => {
+                key
+            }
         }
     }
 }
@@ -167,6 +183,7 @@ impl RowSpec {
 /// at layout time after the view has returned.
 struct FeedRows {
     rows: Vec<RowSpec>,
+    thread_key: String,
     thread_id: String,
     workspace_id: Option<String>,
     workspace_path: Option<String>,
@@ -188,7 +205,6 @@ impl FeedRows {
         let (k, t) = (&self.kit, &self.tokens);
         match spec {
             RowSpec::Ready { el, .. } => el.as_ref().clone(),
-            RowSpec::WorkDivider { key } => work_divider_row(t).key(key.as_str()),
             RowSpec::Item { key, id, index } => {
                 let refs = FeedRefs::resolve(s, &self.thread_id, self.is_agent_viewer);
                 let resolved = refs
@@ -212,10 +228,7 @@ impl FeedRows {
                         role: FeedMessageRole::Assistant,
                         ..
                     }
-                ) && matches!(
-                    self.rows.get(i + 1),
-                    Some(RowSpec::Group { .. } | RowSpec::WorkDivider { .. })
-                );
+                ) && matches!(self.rows.get(i + 1), Some(RowSpec::Group { .. }));
                 let turn_tools = if matches!(
                     item,
                     FeedItem::Message {
@@ -285,6 +298,7 @@ impl FeedRows {
                 if item_has_images(item) {
                     super::attachments::image_decode_generation().hash(&mut h);
                     s.chat_ui.charts.revision.hash(&mut h);
+                    s.chat_ui.genui.revision.hash(&mut h);
                 }
                 memo(key.as_str(), h.finish(), || {
                     build_feed_row(s, k, t, item, &ctx)
@@ -306,6 +320,7 @@ impl FeedRows {
                     return col().key(key.as_str());
                 }
                 let ctx = ActivityCardContext {
+                    thread_key: &self.thread_key,
                     thread_id: &self.thread_id,
                     is_agent_viewer: self.is_agent_viewer,
                     workspace_id: self.workspace_id.as_deref(),
@@ -395,6 +410,7 @@ pub(super) fn compute_feed_surface_version(
     (
         visible_count,
         s.chat_ui.feed_scroll(props.thread_key),
+        s.chat_ui.dismissed_stop_group(props.thread_key),
         copied_key,
         catalog_sig,
         refs.last_event_seq,
@@ -429,6 +445,7 @@ pub(super) fn compute_feed_surface_version(
     super::math::raster_generation().hash(&mut h);
     super::attachments::image_decode_generation().hash(&mut h);
     s.chat_ui.charts.revision.hash(&mut h);
+    s.chat_ui.genui.revision.hash(&mut h);
     s.chat_ui.html_renders.revision.hash(&mut h);
     Some(h.finish())
 }
@@ -500,8 +517,6 @@ fn estimate_virtual_row_height(
                     36.0
                 }
             }
-            ChatRenderItem::WorkHeader(_) => 26.0,
-            ChatRenderItem::WorkDivider(_) => 1.0,
         };
         sum += est;
     }
@@ -546,12 +561,7 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
         ));
     }
 
-    let render_items = fold_turn_work(
-        refs.feed,
-        build_chat_render_items(refs.feed, &visible, props.thread_busy),
-        props.thread_busy,
-        |id, default_open| s.chat_ui.is_activity_expanded(id, default_open),
-    );
+    let render_items = build_chat_render_items(refs.feed, &visible, props.thread_busy);
     let (catalog, catalog_sig) = cached_mention_catalog_for_state(s);
     let copied_key = s
         .chat_ui
@@ -627,7 +637,6 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
             }))
         });
 
-    let mut pending_inline_turn_started_at_ms: Option<i64> = None;
     let render_items_len = render_items.len();
     for (node_idx, node) in render_items.into_iter().enumerate() {
         let ts = match &node {
@@ -635,8 +644,6 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
             ChatRenderItem::ActivityGroup(group) => {
                 Some(item_timestamp_ms(&refs.feed[group.indices[0]]))
             }
-            // A turn's header and divider sit inside the day its user message opened.
-            ChatRenderItem::WorkHeader(_) | ChatRenderItem::WorkDivider(_) => None,
         };
         if let Some((ts, bucket)) = ts.and_then(|ts| Some((ts, day_bucket_key(ts)?))) {
             if prev_bucket.is_some() && prev_bucket != Some(bucket) {
@@ -663,37 +670,21 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
                 });
             }
             ChatRenderItem::ActivityGroup(group) => {
-                let inline_turn_started_at_ms = pending_inline_turn_started_at_ms
-                    .take()
-                    .filter(|_| group.is_live && node_idx + 1 == render_items_len);
+                let inline_turn_started_at_ms = (group.is_live && node_idx + 1 == render_items_len)
+                    .then(|| {
+                        let first = group.indices[0];
+                        refs.feed[..first]
+                            .iter()
+                            .rposition(is_user_message)
+                            .map_or_else(
+                                || item_timestamp_ms(&refs.feed[first]),
+                                |i| item_timestamp_ms(&refs.feed[i]),
+                            )
+                    });
                 rows.push(RowSpec::Group {
                     key: format!("group:{}", group.id),
                     group,
                     inline_turn_started_at_ms,
-                });
-            }
-            ChatRenderItem::WorkHeader(work) => {
-                // Avoid stacking "Working for Xs" directly above a single live ActivityGroup's
-                // own disclosure header; multi-step live turns, folded live turns, and completed
-                // turns keep their outer TurnWork header.
-                let redundant_live_single =
-                    work.is_live() && node_idx + 2 == render_items_len && last_is_live_group;
-                if redundant_live_single {
-                    pending_inline_turn_started_at_ms = Some(work.started_at_ms);
-                    continue;
-                }
-                let now_ms = (s.live_clock_secs() * 1000.0) as i64;
-                let open = s
-                    .chat_ui
-                    .is_activity_expanded(&work.id, work.default_open());
-                rows.push(RowSpec::Ready {
-                    key: format!("work:{}", work.id),
-                    el: Box::new(work_header_row(k, t, &work, open, now_ms)),
-                });
-            }
-            ChatRenderItem::WorkDivider(id) => {
-                rows.push(RowSpec::WorkDivider {
-                    key: format!("work-divider:{id}"),
                 });
             }
         }
@@ -739,7 +730,7 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
 
     // Rows are built by index at layout time, so a commit builds and hashes only the mounted
     // window (the viewport and its overscan) rather than every row in the loaded page.
-    let expanded_live_group_header = props.thread_busy.then_some(()).and_then(|()| {
+    let expanded_live_group_id = props.thread_busy.then_some(()).and_then(|()| {
         if let Some(RowSpec::Group { group, .. }) = rows
             .iter()
             .rev()
@@ -747,14 +738,28 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
             && group.is_live
             && s.chat_ui.expanded_activity_groups.get(&group.id).copied() == Some(true)
         {
-            Some(format!("group-hdr:{}", group.id))
+            Some(group.id.clone())
         } else {
             None
         }
     });
+    // Track one-shot dismissal in `ChatUiState` rather than relying solely on Rune's internal
+    // `StopState`: toggling `stick_bottom` to `false` while detached clears Rune's disarmed key,
+    // which otherwise re-arms the guard and snaps the viewport back to the group header every time
+    // the user scrolls down to the bottom.
+    let expanded_live_group_header = expanded_live_group_id
+        .as_deref()
+        .filter(|id| {
+            !scroll_state.is_detached()
+                && !live_detail_open
+                && s.chat_ui.dismissed_stop_group(props.thread_key) != Some(*id)
+        })
+        .map(|id| format!("group-hdr:{id}"));
+    let stop_group_at = expanded_live_group_id.clone();
     let row_count = rows.len();
     let feed_rows = Rc::new(FeedRows {
         rows,
+        thread_key: props.thread_key.to_string(),
         thread_id: props.thread_id.to_string(),
         workspace_id: props.workspace_id.map(str::to_string),
         workspace_path: props.workspace_path.map(str::to_string),
@@ -809,8 +814,14 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
         })
         .scroll_edge_fade(FEED_SCROLL_EDGE_FADE)
         .on_at_bottom(move |s: &mut AppState, at| {
+            let was_detached = s.chat_ui.feed_scroll(&tk_at).is_detached();
             s.chat_ui
                 .update_scroll_state(&tk_at, Some(at), None, total_items);
+            if let Some(group_id) = &stop_group_at
+                && (!at || was_detached)
+            {
+                s.chat_ui.dismiss_stop_group(&tk_at, group_id);
+            }
         })
         .on_far_from_bottom_under(160.0, &frame_key_str, move |s: &mut AppState, far| {
             s.chat_ui
@@ -856,8 +867,12 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
             .springs(SpringPair::new(enter.springs.enter, Spring::NONE));
         let tk_jump = props.thread_key.to_string();
         let vp_jump = props.viewport_key.to_string();
+        let stop_group_jump = expanded_live_group_id.clone();
         let pill = scroll_to_latest_pill(k, t, unseen, move |s: &mut AppState, tx: &mut Tx| {
             s.chat_ui.mark_jumped_to_latest(&tk_jump, total_items);
+            if let Some(group_id) = &stop_group_jump {
+                s.chat_ui.dismiss_stop_group(&tk_jump, group_id);
+            }
             tx.scroll_to_bottom(&vp_jump);
         });
         frame = frame.child(
@@ -872,21 +887,6 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
     }
 
     frame
-}
-
-/// "Worked for 1m 14s ›": pressing it opens or folds the turn's work above its answer.
-fn work_header_row(k: &Kit, t: &ThemeTokens, work: &TurnWork, open: bool, now_ms: i64) -> El {
-    let toggle_id = work.id.clone();
-    let line = TraceSummary::new(work.label(now_ms))
-        .open(open)
-        .on_toggle(move |s: &mut AppState| s.chat_ui.toggle_activity(&toggle_id, open))
-        .build(k, t);
-    row().w_full().max_w(768.0).min_w(0.0).child(line)
-}
-
-/// The hairline between a finished turn's work line and its answer.
-fn work_divider_row(t: &ThemeTokens) -> El {
-    col().w_full().max_w(768.0).child(hairline(t))
 }
 
 fn next_day_separator_key(
@@ -1328,20 +1328,28 @@ mod tests {
         let mut rt_multi = live_demo_runtime(multi_live, true);
         rt_multi.update(|s, _| s.now_secs = 1_700_000_014.0);
         rt_multi.frame(1.0 / 60.0);
-        assert!(rt_multi.presented("work:work-u1").is_some());
+        assert!(rt_multi.presented("work:work-u1").is_none());
         let multi_a11y = rt_multi.accessibility_json().to_string();
         assert!(
-            multi_a11y.contains("Working for 14s"),
-            "multi-step live turn must keep outer Working for 14s header: {multi_a11y}"
+            !multi_a11y.contains("Working for 14s") && !multi_a11y.contains("Worked for"),
+            "multi-step live turn must not render a Worked/Working for wrapper header: {multi_a11y}"
         );
         assert!(
-            !multi_a11y.contains("Thinking 14s") && !multi_a11y.contains("Thinking 11s"),
-            "multi-step live turn must not show a duplicate timer on inner Thinking: {multi_a11y}"
+            multi_a11y.contains("First thought"),
+            "settled reasoning group should show its first line: {multi_a11y}"
+        );
+        assert!(
+            multi_a11y.contains("Thinking 14s"),
+            "trailing live reasoning group should show turn elapsed time: {multi_a11y}"
         );
 
         let completed = vec![
             crate::demo_text("u1", FeedMessageRole::User, "Go", 1_700_000_000_000),
-            crate::demo_reasoning("r1", "Thought", 1_700_000_001_000),
+            crate::demo_reasoning(
+                "r1",
+                "Investigating Thunderbolt networking capabilities",
+                1_700_000_001_000,
+            ),
             crate::demo_text(
                 "a-final",
                 FeedMessageRole::Assistant,
@@ -1350,6 +1358,232 @@ mod tests {
             ),
         ];
         let rt_done = live_demo_runtime(completed, false);
-        assert!(rt_done.presented("work:work-u1").is_some());
+        assert!(rt_done.presented("work:work-u1").is_none());
+        assert!(rt_done.presented("group-hdr:activity-r1").is_some());
+        let done_a11y = rt_done.accessibility_json().to_string();
+        assert!(
+            !done_a11y.contains("Worked for"),
+            "completed turn must not render Worked for header: {done_a11y}"
+        );
+        assert!(
+            done_a11y.contains("Investigating Thunderbolt networking capabilities"),
+            "completed reasoning-only group should show its first line: {done_a11y}"
+        );
+    }
+
+    #[test]
+    fn expanded_live_group_stop_fires_once_and_does_not_snap_back_on_scroll_down() {
+        let mut feed: Vec<FeedItem> = (0..18)
+            .map(|i| {
+                crate::demo_text(
+                    &format!("m{i}"),
+                    if i % 2 == 0 {
+                        FeedMessageRole::User
+                    } else {
+                        FeedMessageRole::Assistant
+                    },
+                    &"Long enough line to make the chat transcript scroll comfortably. ".repeat(5),
+                    1_700_000_000_000 + i * 1_000,
+                )
+            })
+            .collect();
+        feed.push(crate::demo_text(
+            "u-live",
+            FeedMessageRole::User,
+            "Explain more",
+            1_700_000_020_000,
+        ));
+        for k in 0..4 {
+            let mut r = crate::demo_reasoning(
+                &format!("r{k}"),
+                &format!(
+                    "**Step {k}**\n\n{}",
+                    "Detailed thinking paragraph explaining what we are checking and why it matters. "
+                        .repeat(8)
+                ),
+                1_700_000_021_000 + k * 2_000,
+            );
+            if let FeedItem::Reasoning { streaming, .. } = &mut r {
+                *streaming = k == 3;
+            }
+            feed.push(r);
+            if k < 3 {
+                feed.push(crate::demo_tool(
+                    &format!("t{k}"),
+                    "codeMode",
+                    ToolRunStatus::Completed,
+                    json!({ "code": "return 1;" }),
+                    Some(json!({ "ok": true })),
+                    1_700_000_022_000 + k * 2_000,
+                ));
+            }
+        }
+        let mut rt = live_demo_runtime(feed, true);
+
+        // Expanding a tall live group stops once at its header instead of burying the header.
+        rt.update(|s, _| s.chat_ui.toggle_activity("activity-r0", false));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, stopped_off) = rt.scroll_offset_f64("chat-feed-scroll").unwrap();
+        let (_, stopped_max) = rt.scroll_max_f64("chat-feed-scroll").unwrap();
+        assert!(
+            stopped_off < stopped_max - 100.0,
+            "expected stop above bottom"
+        );
+        assert!(
+            rt.presented("group-hdr:activity-r0")
+                .is_some_and(|(r, _)| r[1] > 0.0 && r[1] < 80.0),
+            "expected group header anchored near viewport top"
+        );
+
+        // Scrolling down past the header to the bottom (and continuing into the bottom wall)
+        // must be strictly monotonic and stay pinned without snapping back to the header.
+        let (x, y) = rt.find("chat-feed-scroll").unwrap();
+        let mut prev_off = stopped_off;
+        for step in 0..20 {
+            rt.wheel(x, y, -120.0);
+            rt.frame(1.0 / 60.0);
+            let (_, off) = rt.scroll_offset_f64("chat-feed-scroll").unwrap();
+            assert!(
+                off >= prev_off - 0.5,
+                "step {step}: downward scroll snapped back from {prev_off} to {off}"
+            );
+            prev_off = off;
+        }
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, off) = rt.scroll_offset_f64("chat-feed-scroll").unwrap();
+        let (_, max) = rt.scroll_max_f64("chat-feed-scroll").unwrap();
+        assert!(
+            (off - max).abs() < 1.0,
+            "expected at bottom: off={off} max={max}"
+        );
+        assert_eq!(rt.scroll_pinned("chat-feed-scroll"), Some(true));
+
+        // Extra bottom-wall ticks (and phased trackpad momentum) must not snap back.
+        for dy in [-2.0, -40.0, -1.0] {
+            rt.wheel(x, y, dy);
+            rt.frame(1.0 / 60.0);
+            let (_, off_now) = rt.scroll_offset_f64("chat-feed-scroll").unwrap();
+            let (_, max_now) = rt.scroll_max_f64("chat-feed-scroll").unwrap();
+            assert!(
+                (off_now - max_now).abs() < 1.0,
+                "wall tick dy={dy} snapped back: off={off_now} max={max_now}"
+            );
+        }
+
+        // Appending a new running tool keeps the pinned viewport at the bottom.
+        rt.update(|s, _| {
+            s.thread_runtime_by_id
+                .get_mut("th-demo")
+                .unwrap()
+                .push_feed_item(crate::demo_tool(
+                    "t3",
+                    "codeMode",
+                    ToolRunStatus::Running,
+                    json!({ "code": "return 2;" }),
+                    None,
+                    1_700_000_035_000,
+                ));
+        });
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, off_after) = rt.scroll_offset_f64("chat-feed-scroll").unwrap();
+        let (_, max_after) = rt.scroll_max_f64("chat-feed-scroll").unwrap();
+        assert!(max_after > max);
+        assert!(
+            (off_after - max_after).abs() < 1.0,
+            "new tool detached pinned bottom: off={off_after} max={max_after}"
+        );
+        assert_eq!(rt.scroll_pinned("chat-feed-scroll"), Some(true));
+
+        // Opening and closing a tool detail while at bottom must not re-arm the snap-back.
+        rt.update(|s, _| s.chat_ui.toggle_tool("t2", false));
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.update(|s, _| s.chat_ui.toggle_tool("t2", true));
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.wheel(x, y, -20.0);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, off_tool) = rt.scroll_offset_f64("chat-feed-scroll").unwrap();
+        let (_, max_tool) = rt.scroll_max_f64("chat-feed-scroll").unwrap();
+        assert!(
+            (off_tool - max_tool).abs() < 2.0,
+            "closing tool detail snapped back: off={off_tool} max={max_tool}"
+        );
+
+        // Scrolling up stays detached even across `tx.settle()` (e.g. toggling a toolbar popover).
+        rt.wheel(x, y, 400.0);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, detached_off) = rt.scroll_offset_f64("chat-feed-scroll").unwrap();
+        rt.update(|s, tx| {
+            s.shell_ui.toolbar_popover_open = true;
+            tx.settle();
+        });
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, settled_off) = rt.scroll_offset_f64("chat-feed-scroll").unwrap();
+        assert!(
+            (settled_off - detached_off).abs() < 2.0,
+            "tx.settle() yanked detached viewport: before={detached_off} after={settled_off}"
+        );
+
+        // Clicking the jump pill after a new item arrives lands and stays at the bottom.
+        rt.update(|s, _| {
+            s.shell_ui.toolbar_popover_open = false;
+            s.thread_runtime_by_id
+                .get_mut("th-demo")
+                .unwrap()
+                .push_feed_item(crate::demo_reasoning(
+                    "r4",
+                    "More thought",
+                    1_700_000_040_000,
+                ));
+        });
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (px, py) = rt.find("jump-to-latest-pill").expect("jump pill");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.wheel(x, y, -20.0);
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, off_pill) = rt.scroll_offset_f64("chat-feed-scroll").unwrap();
+        let (_, max_pill) = rt.scroll_max_f64("chat-feed-scroll").unwrap();
+        assert!(
+            (off_pill - max_pill).abs() < 1.0,
+            "jump pill did not stay at bottom: off={off_pill} max={max_pill}"
+        );
+
+        // Collapsing and re-opening the live group re-arms the stop guard once.
+        rt.update(|s, _| s.chat_ui.toggle_activity("activity-r0", true));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.update(|s, _| s.chat_ui.toggle_activity("activity-r0", false));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.presented("group-hdr:activity-r0")
+                .is_some_and(|(r, _)| r[1] > 0.0 && r[1] < 80.0),
+            "re-opened live group should stop once at header again"
+        );
     }
 }

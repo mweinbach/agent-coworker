@@ -109,7 +109,7 @@ When agent control is enabled, the following tools are also available: `listAgen
 
 For non-Codex providers, Cowork exposes the full built-in toolbelt plus the deferred MCP search/call tools. For `codex-cli`, Cowork uses a hybrid boundary: Codex app-server owns local shell execution, sandboxing, approvals, filesystem reads/writes/edits/search, and native web search/fetch. Cowork exposes only coordination tools such as subagents, ask/todos/memory/skills, plus Cowork-managed `toolSearch` and `mcpCall` as Codex app-server `dynamicTools`.
 
-`webSearch` is backed by either Exa or Parallel depending on configured credentials (`EXA_API_KEY` / `PARALLEL_API_KEY` or `toolApiKeys` in `~/.cowork/auth/connections.json`) and is not exposed to `codex-cli` turns in hybrid mode (`crates/cowork-tools/src/web.rs`).
+`webSearch` is backed by Exa, Parallel, or Perplexity depending on configured backend/credentials (`EXA_API_KEY` / `PARALLEL_API_KEY` / `PERPLEXITY_API_KEY` or `toolApiKeys` in `~/.cowork/auth/connections.json`) and is not exposed to `codex-cli` turns in hybrid mode (`crates/cowork-tools/src/web.rs`). Perplexity uses `POST https://api.perplexity.ai/search` for web results and the Perplexity Agent API `image_search` tool (`POST https://api.perplexity.ai/v1/agent`) when `searchType: "image"` or `includeImages: true` is requested.
 
 Each tool implements `BuiltinTool` (`crates/cowork-tools/src/context.rs`) and executes with a `ToolExecutionContext` providing access to:
 

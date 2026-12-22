@@ -80,6 +80,13 @@ impl ToolAccessTab {
     }
 }
 
+/// What the Manage Models dialog asks about before doing it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManageModelsConfirm {
+    RemoveCustomModel(String),
+    ResetDefaults,
+}
+
 /// Open right-click context menu for a model row inside the Manage Models dialog.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ManageModelContextMenu {
@@ -132,6 +139,8 @@ pub struct SettingsUiState {
     pub chats_search_edit: TextEdit,
     pub chats_workspace_filter: Option<String>,
     pub chats_confirm_delete_id: Option<String>,
+    /// The auto-delete period waiting for confirmation because it would delete chats now.
+    pub chats_confirm_retention_days: Option<u32>,
     pub(crate) conversation_import: Option<super::conversation_import::ImportDialog>,
     pub import_selected_sources: HashSet<String>,
     pub import_path_edit: TextEdit,
@@ -139,7 +148,7 @@ pub struct SettingsUiState {
     // Backups page
     pub backup_selected_id: Option<String>,
     pub backup_file_query_edit: TextEdit,
-    pub backup_restore_confirm_open: bool,
+    pub backup_restore_confirm_id: Option<(String, String)>,
     pub backup_delete_confirm_id: Option<String>,
     pub backup_file_tree: TreeModel<String>,
 
@@ -149,8 +158,11 @@ pub struct SettingsUiState {
     pub provider_logout_confirm_id: Option<String>,
     pub provider_new_dialog_open: bool,
     pub manage_models_provider_id: Option<String>,
+    pub manage_models_workspace_id: Option<String>,
     pub manage_models_for: Option<String>,
     pub manage_models_context_menu: Option<ManageModelContextMenu>,
+    /// The destructive change in the Manage Models dialog waiting for confirmation.
+    pub manage_models_confirm: Option<ManageModelsConfirm>,
     pub provider_search_edit: TextEdit,
     pub models_search_edit: TextEdit,
     pub api_key_edit: TextEdit,
@@ -159,6 +171,7 @@ pub struct SettingsUiState {
     pub provider_config_field_edits: HashMap<String, TextEdit>,
     pub tool_key_exa_edit: TextEdit,
     pub tool_key_parallel_edit: TextEdit,
+    pub tool_key_perplexity_edit: TextEdit,
     pub base_url_edit: TextEdit,
     pub provider_lmstudio_url_edit: TextEdit,
     pub oauth_code_edit: TextEdit,
@@ -237,10 +250,10 @@ pub struct SettingsUiState {
     pub install_target_edit: TextEdit,
     pub selected_plugin_id: Option<String>,
     pub selected_skill_id: Option<String>,
-    pub developer_overflow_threshold_synced: Option<String>,
+    pub developer_overflow_threshold_synced: Option<(String, String)>,
 
     // Slice 5 draft/confirm state (Behavior, Subagents, Profile & Memory)
-    pub workspace_share_confirm_open: bool,
+    pub workspace_share_confirm_workspace_id: Option<String>,
     pub workspace_remove_confirm_id: Option<String>,
     pub workspace_yolo_confirm: Option<(String, bool)>,
     pub workspace_advanced_open: bool,
@@ -277,7 +290,7 @@ pub struct SettingsUiState {
     pub advanced_memory_desc_edit: TextEdit,
     pub advanced_memory_delete_confirm_slug: Option<String>,
     pub expanded_advanced_memory_slugs: HashSet<String>,
-    pub skill_restore_confirm_name: Option<String>,
+    pub skill_restore_confirm_name: Option<(String, String)>,
 
     // Slice 6 draft/confirm state (Tool Access, MCP Servers, Connectors)
     pub tool_access_synced_tab: Option<String>,
@@ -367,6 +380,7 @@ impl Default for SettingsUiState {
             chats_search_edit: TextEdit::new(""),
             chats_workspace_filter: None,
             chats_confirm_delete_id: None,
+            chats_confirm_retention_days: None,
             conversation_import: None,
             import_selected_sources: HashSet::from([
                 "codex".to_string(),
@@ -375,7 +389,7 @@ impl Default for SettingsUiState {
             import_path_edit: TextEdit::new(""),
             backup_selected_id: None,
             backup_file_query_edit: TextEdit::new(""),
-            backup_restore_confirm_open: false,
+            backup_restore_confirm_id: None,
             backup_delete_confirm_id: None,
             backup_file_tree: TreeModel::new(),
             expanded_provider_id: None,
@@ -383,8 +397,10 @@ impl Default for SettingsUiState {
             provider_logout_confirm_id: None,
             provider_new_dialog_open: false,
             manage_models_provider_id: None,
+            manage_models_workspace_id: None,
             manage_models_for: None,
             manage_models_context_menu: None,
+            manage_models_confirm: None,
             provider_search_edit: TextEdit::new(""),
             models_search_edit: TextEdit::new(""),
             api_key_edit: TextEdit::new(""),
@@ -393,6 +409,7 @@ impl Default for SettingsUiState {
             provider_config_field_edits: HashMap::new(),
             tool_key_exa_edit: TextEdit::new(""),
             tool_key_parallel_edit: TextEdit::new(""),
+            tool_key_perplexity_edit: TextEdit::new(""),
             base_url_edit: TextEdit::new(""),
             provider_lmstudio_url_edit: TextEdit::new("http://127.0.0.1:1234"),
             oauth_code_edit: TextEdit::new(""),
@@ -462,7 +479,7 @@ impl Default for SettingsUiState {
             selected_plugin_id: None,
             selected_skill_id: None,
             developer_overflow_threshold_synced: None,
-            workspace_share_confirm_open: false,
+            workspace_share_confirm_workspace_id: None,
             workspace_remove_confirm_id: None,
             workspace_yolo_confirm: None,
             workspace_advanced_open: false,

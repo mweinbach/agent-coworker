@@ -289,7 +289,7 @@ impl TraceSummary {
         self
     }
 
-    /// Tooltip text, also read as the line's description ("Worked for 8s").
+    /// Tooltip text, also read as the line's description ("8s").
     pub fn help(mut self, help: impl Into<String>) -> Self {
         self.help = Some(help.into());
         self
@@ -304,6 +304,12 @@ impl TraceSummary {
     /// Called when the line is pressed: flips the group open or closed.
     pub fn on_toggle(mut self, f: impl Fn(&mut AppState) + 'static) -> Self {
         self.on_toggle = Some(handler(f));
+        self
+    }
+
+    /// Called with the commit's [`Tx`] when the line is pressed.
+    pub fn on_toggle_tx(mut self, f: impl Fn(&mut AppState, &mut Tx) + 'static) -> Self {
+        self.on_toggle = Some(Box::new(f));
         self
     }
 
@@ -566,6 +572,12 @@ impl TraceNote {
     /// Called when the header row (or the cut-down line) is pressed.
     pub fn on_toggle(mut self, f: impl Fn(&mut AppState) + 'static) -> Self {
         self.on_toggle = Some(handler(f));
+        self
+    }
+
+    /// Called with the commit's [`Tx`] when the header row (or the cut-down line) is pressed.
+    pub fn on_toggle_tx(mut self, f: impl Fn(&mut AppState, &mut Tx) + 'static) -> Self {
+        self.on_toggle = Some(Box::new(f));
         self
     }
 

@@ -22,7 +22,7 @@ use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::sse::build_http_client;
+use crate::sse::{MAX_ERROR_BODY_BYTES, build_http_client, read_body_capped};
 use crate::transport::{
     ProviderStepRequest, ProviderStepResult, ProviderTransport, StreamEventCallback,
     ToolDefinition, request_disables_all_tools,
@@ -1383,7 +1383,7 @@ impl ProviderTransport for BedrockConverseTransport {
                                 hdrs.insert(k.as_str().to_ascii_lowercase(), s.to_string());
                             }
                         }
-                        let text = resp.text().await.unwrap_or_default();
+                        let text = read_body_capped(resp, MAX_ERROR_BODY_BYTES).await;
                         return Err(ProviderTransportError::http(
                             status.as_u16(),
                             format!("Bedrock HTTP {}: {}", status.as_u16(), text.trim()),
@@ -1806,9 +1806,10 @@ impl ProviderTransport for BedrockConverseTransport {
                     };
 
                     let content: Vec<ContentBlock> = finished_blocks.into_values().collect();
-                    if content
-                        .iter()
-                        .any(|b| matches!(b, ContentBlock::ToolCall { .. }))
+                    if stop_reason != StopReason::Length
+                        && content
+                            .iter()
+                            .any(|b| matches!(b, ContentBlock::ToolCall { .. }))
                     {
                         stop_reason = StopReason::ToolUse;
                     }

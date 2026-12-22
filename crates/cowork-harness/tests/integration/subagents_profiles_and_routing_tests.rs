@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_config::{ChildModelRoutingMode, LoadConfigOptions, ProviderName, load_config};
 use cowork_harness::agents::{
     AgentControl, AgentControlConfig, AgentProfileDefinition, AgentProfileScope,
@@ -18,7 +19,6 @@ use cowork_inference::{
 };
 use cowork_storage::{SessionDb, SessionDbOptions};
 use cowork_tools::{AgentControlBridge, ToolExecutionContext, create_builtin_tools};
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -1321,9 +1321,9 @@ async fn dropped_spawn_mid_persist_releases_its_reserved_slot() {
     // A spawn that survives the same write lock must wake a concurrent quiesce as soon as it
     // installs a cancellable child. The executor cannot finish until quiesce cancels it.
     let mut spawning = Box::pin(control.spawn(req(), &[], &[], None));
-    assert!(futures_util::poll!(&mut spawning).is_pending());
+    assert!(super::poll_once(&mut spawning).await.is_pending());
     let mut quiescing = Box::pin(control.quiesce_children(Duration::from_secs(5)));
-    assert!(futures_util::poll!(&mut quiescing).is_pending());
+    assert!(super::poll_once(&mut quiescing).await.is_pending());
     release_tx.send(()).unwrap();
     holder.await.unwrap().unwrap();
     let (spawned, quiesced) = tokio::join!(spawning, quiescing);

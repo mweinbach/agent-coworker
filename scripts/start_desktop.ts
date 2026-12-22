@@ -3,7 +3,7 @@ import { constants } from "node:os";
 import path from "node:path";
 
 import { defaultInspectSocket } from "./rune_cli";
-import { buildWorkspaceDevBinaries } from "./workspaceRustBinary";
+import { buildWorkspaceDevBinaries, FULL_WORKSPACE_UNIFY_PACKAGES } from "./workspaceRustBinary";
 
 /**
  * Builds the `cowork-server` sidecar and the desktop app in one Cargo run, then starts the
@@ -24,7 +24,9 @@ if (wantsInspect && !forwardedArgs.includes("--inspect-socket")) {
 
 let desktop: string;
 try {
-  desktop = buildWorkspaceDevBinaries(root, ["cowork-server", "cowork-desktop"])["cowork-desktop"];
+  desktop = buildWorkspaceDevBinaries(root, ["cowork-server", "cowork-desktop"], process.env, {
+    unifyPackages: FULL_WORKSPACE_UNIFY_PACKAGES,
+  })["cowork-desktop"];
 } catch (error) {
   console.error(error instanceof Error ? error.message : error);
   process.exit(1);

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_config::{AgentConfig, LoadConfigOptions, load_config};
 use cowork_harness::agents::{
     AgentControl, AgentControlConfig, AgentSpawnRequest, ChildTurnError, ChildTurnExecutor,
@@ -18,7 +19,6 @@ use cowork_inference::{
     CanonicalMessage, ContentBlock, MessageRole, ProviderOpaqueMeta, ToolResultPart, TurnUsage,
 };
 use cowork_storage::{SessionDb, SessionDbOptions};
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -392,9 +392,9 @@ async fn close_and_resume_wait_for_the_interrupted_child_transcript() {
         .agent_id;
     executor.tool_step_done.notified().await;
     let mut closing = Box::pin(control.close(&c));
-    assert!(futures_util::poll!(&mut closing).is_pending());
+    assert!(super::poll_once(&mut closing).await.is_pending());
     let mut resuming = Box::pin(control.resume(&c));
-    assert!(futures_util::poll!(&mut resuming).is_pending());
+    assert!(super::poll_once(&mut resuming).await.is_pending());
     assert_eq!(control.inspect(&c).unwrap().agent.lifecycle_state, "closed");
     executor.release_cleanup.notify_one();
     let (closed, resumed) = tokio::join!(closing, resuming);

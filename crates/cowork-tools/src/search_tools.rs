@@ -24,17 +24,17 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Reverse;
+use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
-use grep_regex::{RegexMatcher, RegexMatcherBuilder};
-use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
 use regex::Regex;
+use regex::bytes::{Regex as BytesRegex, RegexBuilder as BytesRegexBuilder};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
@@ -57,6 +57,12 @@ const MAX_GREP_TIMEOUT_SECS: u64 = 600;
 const MAX_GREP_CONTEXT_LINES: u64 = 50;
 /// TS `grep` ran rg with `maxBuffer: 1024 * 1024 * 10`; past it the run failed.
 const GREP_MAX_OUTPUT_BYTES: usize = 1024 * 1024 * 10;
+/// Read buffer size for in-process grep (matches ripgrep/grep-searcher's 64 KiB default).
+const GREP_READ_BUFFER_BYTES: usize = 64 * 1024;
+/// Compiled-regex and lazy-DFA cache limits ripgrep's matcher used; the `regex` defaults (10 MB
+/// and 2 MB) refuse or slow down large patterns it accepted.
+const GREP_REGEX_SIZE_LIMIT: usize = 100 << 20;
+const GREP_REGEX_DFA_SIZE_LIMIT: usize = 1000 << 20;
 
 // ---------------------------------------------------------------------------------------------
 // Checked, no-follow open (swap point for fs_tools' `open_read_checked`)
@@ -641,8 +647,237 @@ pub(crate) enum GrepOutcome {
     Stopped(GrepStop),
 }
 
+fn build_grep_regex(pattern: &str, case_sensitive: bool) -> Result<BytesRegex, String> {
+    let regex = BytesRegexBuilder::new(pattern)
+        .case_insensitive(!case_sensitive)
+        .multi_line(false)
+        .size_limit(GREP_REGEX_SIZE_LIMIT)
+        .dfa_size_limit(GREP_REGEX_DFA_SIZE_LIMIT)
+        .build()
+        .map_err(|e| e.to_string())?;
+    if NewlineScan::requires_newline(pattern) {
+        // ripgrep's wording. Lines are searched one at a time, so this could never match.
+        return Err(r#"the literal "\n" is not allowed in a regex"#.to_owned());
+    }
+    Ok(regex)
+}
+
+/// What one piece of a pattern matches, as far as [`NewlineScan`] cares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Piece {
+    /// A newline and nothing else.
+    Newline,
+    /// One character, which may be something other than a newline.
+    Char,
+    /// Anything else: an assertion, a sequence, a repetition, a capture.
+    Other,
+}
+
+/// A piece of the pattern has to match a newline.
+struct NewlineRequired;
+
+/// Finds newlines a line-by-line search can never match, with ripgrep's rule: a newline is refused
+/// (`a\nb`, `\n+`, `foo(\n|$)`) unless it is one choice of a set of single characters
+/// (`[\n;]`, `\s`, `(\n|;)`), which then just never picks it. ripgrep also refuses a few of those
+/// sets because of how it simplifies them (`\s|\n`); here they search for the other choices.
+struct NewlineScan<'p> {
+    pattern: &'p str,
+    pos: usize,
+    /// Inline flags in force, as pattern text (`(?x)(?-u)`).
+    flags: String,
+    /// Whether `x` is on: whitespace and `#` comments are not part of the pattern.
+    verbose: bool,
+}
+
+impl<'p> NewlineScan<'p> {
+    /// `pattern` must already compile: the scan relies on its syntax being valid.
+    fn requires_newline(pattern: &'p str) -> bool {
+        // Every way to spell a newline; most patterns stop here.
+        if !["\n", r"\n", r"\x", r"\u", r"\U"]
+            .iter()
+            .any(|spelling| pattern.contains(spelling))
+        {
+            return false;
+        }
+        let mut scan = Self {
+            pattern,
+            pos: 0,
+            flags: String::new(),
+            verbose: false,
+        };
+        !matches!(scan.alternation(), Ok(Piece::Char | Piece::Other))
+    }
+
+    fn rest(&self) -> &'p str {
+        &self.pattern[self.pos..]
+    }
+
+    /// Scans `a|b|...` up to the end of the enclosing group (its `)` is left) or pattern.
+    fn alternation(&mut self) -> Result<Piece, NewlineRequired> {
+        let mut choices = Vec::new();
+        let mut sequence = Vec::new();
+        loop {
+            let next = self.rest().chars().next();
+            if matches!(next, None | Some('|' | ')')) {
+                choices.push(match sequence[..] {
+                    [only] => only,
+                    _ if sequence.contains(&Piece::Newline) => return Err(NewlineRequired),
+                    _ => Piece::Other,
+                });
+                sequence.clear();
+                if next != Some('|') {
+                    break;
+                }
+                self.pos += 1;
+                continue;
+            }
+            match next.unwrap_or_default() {
+                '(' => sequence.extend(self.group()?),
+                '[' => sequence.push(self.class()),
+                '\\' => sequence.push(self.escape()),
+                // The digits of `{2,3}` are then read as characters, which changes nothing: the
+                // sequence already has more than one piece.
+                '*' | '+' | '?' | '{' => {
+                    self.pos += 1;
+                    if sequence.pop() == Some(Piece::Newline) {
+                        return Err(NewlineRequired);
+                    }
+                    sequence.push(Piece::Other);
+                }
+                '^' | '$' => {
+                    self.pos += 1;
+                    sequence.push(Piece::Other);
+                }
+                '#' if self.verbose => {
+                    let comment = self.rest();
+                    self.pos += comment.find('\n').map_or(comment.len(), |end| end + 1);
+                }
+                c => {
+                    self.pos += c.len_utf8();
+                    if !(self.verbose && c.is_whitespace()) {
+                        sequence.push(if c == '\n' {
+                            Piece::Newline
+                        } else {
+                            Piece::Char
+                        });
+                    }
+                }
+            }
+        }
+        if let [only] = choices[..] {
+            return Ok(only);
+        }
+        if choices.contains(&Piece::Other) {
+            return if choices.contains(&Piece::Newline) {
+                Err(NewlineRequired)
+            } else {
+                Ok(Piece::Other)
+            };
+        }
+        Ok(if choices.contains(&Piece::Char) {
+            Piece::Char
+        } else {
+            Piece::Newline
+        })
+    }
+
+    /// Scans `(...)`; `None` for a bare flag group such as `(?i)`, which matches nothing itself.
+    fn group(&mut self) -> Result<Option<Piece>, NewlineRequired> {
+        let outer = (self.flags.clone(), self.verbose);
+        self.pos += 1;
+        if self.verbose {
+            self.pos += self.rest().len() - self.rest().trim_start().len();
+        }
+        let mut capture = true;
+        if self.rest().starts_with("?P<") || self.rest().starts_with("?<") {
+            self.pos += self.rest().find('>').map_or(0, |end| end + 1);
+        } else if let Some(flags) = self.rest().strip_prefix('?') {
+            let len = flags.find([':', ')']).unwrap_or(flags.len());
+            let (flags, end) = (&flags[..len], flags[len..].chars().next());
+            self.pos += 1 + len;
+            if !flags.is_empty() {
+                self.flags.push_str(&format!("(?{flags})"));
+                if let Some(at) = flags.find('x') {
+                    self.verbose = !flags[..at].contains('-');
+                }
+            }
+            self.pos += 1;
+            if end == Some(')') {
+                return Ok(None);
+            }
+            capture = false;
+        }
+        let inner = self.alternation()?;
+        self.pos += 1;
+        (self.flags, self.verbose) = outer;
+        if !capture {
+            return Ok(Some(inner));
+        }
+        if inner == Piece::Newline {
+            return Err(NewlineRequired);
+        }
+        Ok(Some(Piece::Other))
+    }
+
+    /// Scans `[...]`, which ends at the first `]` that makes it compile.
+    fn class(&mut self) -> Piece {
+        let class = self.rest();
+        for (at, _) in class.match_indices(']') {
+            if let Ok(regex) = BytesRegex::new(&format!(r"{}\A{}\z", self.flags, &class[..=at])) {
+                self.pos += at + 1;
+                return Self::class_piece(&regex);
+            }
+        }
+        self.pos = self.pattern.len();
+        Piece::Char
+    }
+
+    fn class_piece(regex: &BytesRegex) -> Piece {
+        let matches_another = || {
+            ('\0'..=char::MAX)
+                .filter(|c| *c != '\n')
+                .any(|c| regex.is_match(c.encode_utf8(&mut [0; 4]).as_bytes()))
+                || (0x80..=0xFF).any(|byte| regex.is_match(&[byte]))
+        };
+        if regex.is_match(b"\n") && !matches_another() {
+            Piece::Newline
+        } else {
+            Piece::Char
+        }
+    }
+
+    fn escape(&mut self) -> Piece {
+        let escaped = &self.rest()[1..];
+        let kind = escaped.chars().next().unwrap_or_default();
+        self.pos += 1 + kind.len_utf8();
+        let braced = self.rest().starts_with('{');
+        match kind {
+            'n' | '\n' => Piece::Newline,
+            'x' | 'u' | 'U' | 'p' | 'P' => {
+                let len = match kind {
+                    _ if braced => self.rest().find('}').map_or(0, |end| end + 1),
+                    'x' => 2,
+                    'u' => 4,
+                    'U' => 8,
+                    _ => self.rest().chars().next().map_or(0, char::len_utf8),
+                };
+                let value = self.rest().get(..len).unwrap_or_default();
+                self.pos += value.len();
+                let digits = value.trim_matches(|c: char| "{}".contains(c) || c.is_whitespace());
+                if !matches!(kind, 'p' | 'P') && u32::from_str_radix(digits, 16) == Ok(0xA) {
+                    Piece::Newline
+                } else {
+                    Piece::Char
+                }
+            }
+            'A' | 'z' | 'b' | 'B' | '<' | '>' => Piece::Other,
+            _ => Piece::Char,
+        }
+    }
+}
+
 pub(crate) struct GrepParams<'a> {
-    pub matcher: &'a RegexMatcher,
+    pub matcher: &'a BytesRegex,
     pub context_lines: usize,
     pub file_glob: Option<&'a str>,
     /// Separator semantics for `file_glob` (production: [`PathFlavor::host`]).
@@ -656,14 +891,19 @@ struct GrepPrinter {
     overflowed: bool,
 }
 
+fn decimal_digits(n: u64) -> usize {
+    if n == 0 { 1 } else { (n.ilog10() as usize) + 1 }
+}
+
 impl GrepPrinter {
     fn push(&mut self, line: &str) -> bool {
-        self.out.push_str(line);
-        self.out.push('\n');
-        if self.out.len() > GREP_MAX_OUTPUT_BYTES {
+        let needed = line.len().saturating_add(1);
+        if needed > GREP_MAX_OUTPUT_BYTES.saturating_sub(self.out.len()) {
             self.overflowed = true;
             return false;
         }
+        self.out.push_str(line);
+        self.out.push('\n');
         true
     }
 }
@@ -684,37 +924,49 @@ impl FileSink<'_> {
                 return false;
             }
         }
-        let text = String::from_utf8_lossy(bytes);
-        let text = text.strip_suffix('\n').unwrap_or(&text);
+        let raw = bytes.strip_suffix(b"\n").unwrap_or(bytes);
         let line_number = line_number.unwrap_or(1);
-        let line = match self.path {
-            Some(path) => format!("{path}{sep}{line_number}{sep}{text}"),
-            None => format!("{line_number}{sep}{text}"),
-        };
-        self.push(&line)
+        let sep_len = sep.len_utf8();
+        let overhead = match self.path {
+            Some(path) => path.len().saturating_add(sep_len),
+            None => 0,
+        }
+        .saturating_add(decimal_digits(line_number))
+        .saturating_add(sep_len)
+        .saturating_add(1); // trailing '\n'
+        let remaining = GREP_MAX_OUTPUT_BYTES.saturating_sub(self.printer.out.len());
+        // Lossy UTF-8 decoding only expands bytes (invalid sequences become 3-byte U+FFFD), so
+        // `raw.len()` is a strict lower bound on the formatted line body length.
+        if overhead > remaining || raw.len() > remaining - overhead {
+            self.printer.overflowed = true;
+            return false;
+        }
+        let text_budget = remaining - overhead;
+        let text = String::from_utf8_lossy(raw);
+        if text.len() > text_budget {
+            self.printer.overflowed = true;
+            return false;
+        }
+        if let Some(path) = self.path {
+            self.printer.out.push_str(path);
+            self.printer.out.push(sep);
+        }
+        let _ = std::fmt::Write::write_fmt(&mut self.printer.out, format_args!("{line_number}"));
+        self.printer.out.push(sep);
+        self.printer.out.push_str(&text);
+        self.printer.out.push('\n');
+        true
     }
 
     fn push(&mut self, line: &str) -> bool {
         self.printer.push(line)
     }
-}
 
-impl Sink for FileSink<'_> {
-    type Error = io::Error;
-
-    fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, io::Error> {
-        Ok(self.emit(':', mat.line_number(), mat.bytes()))
-    }
-
-    fn context(&mut self, _searcher: &Searcher, ctx: &SinkContext<'_>) -> Result<bool, io::Error> {
-        Ok(self.emit('-', ctx.line_number(), ctx.bytes()))
-    }
-
-    fn context_break(&mut self, _searcher: &Searcher) -> Result<bool, io::Error> {
+    fn context_break(&mut self) -> bool {
         if self.printer.context_enabled {
-            return Ok(self.push("--"));
+            return self.push("--");
         }
-        Ok(true)
+        true
     }
 }
 
@@ -736,8 +988,261 @@ impl<R: Read> Read for StopAwareReader<'_, R> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum TextEncoding {
+    /// Nothing has been read yet.
+    Unknown,
+    /// UTF-8 or anything else: passed through as it is.
+    Bytes,
+    Utf16 {
+        big_endian: bool,
+    },
+}
+
+/// Drops a UTF-8 byte-order mark and transcodes UTF-16 (recognized by its BOM) to UTF-8 while
+/// reading, as ripgrep does. A file without a BOM passes through with its read sizes unchanged, so
+/// NUL detection sees the same chunks.
+struct BomReader<R> {
+    inner: R,
+    encoding: TextEncoding,
+    /// UTF-16 input not decoded yet: between reads, at most a lead surrogate and an odd byte.
+    raw: Vec<u8>,
+    /// Decoded text, handed out up to `text_pos`.
+    text: String,
+    text_pos: usize,
+}
+
+impl<R: Read> BomReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            encoding: TextEncoding::Unknown,
+            raw: Vec::new(),
+            text: String::new(),
+            text_pos: 0,
+        }
+    }
+
+    fn read_utf16(&mut self, buf: &mut [u8], big_endian: bool) -> io::Result<usize> {
+        loop {
+            let ready = &self.text.as_bytes()[self.text_pos..];
+            if !ready.is_empty() {
+                let len = ready.len().min(buf.len());
+                buf[..len].copy_from_slice(&ready[..len]);
+                self.text_pos += len;
+                return Ok(len);
+            }
+            self.text.clear();
+            self.text_pos = 0;
+            self.decode_utf16(big_endian);
+            if !self.text.is_empty() {
+                continue;
+            }
+
+            let pending = self.raw.len();
+            self.raw.resize(pending + GREP_READ_BUFFER_BYTES, 0);
+            let read = self.inner.read(&mut self.raw[pending..]);
+            self.raw
+                .truncate(pending + read.as_ref().copied().unwrap_or(0));
+            if read? == 0 {
+                if self.raw.is_empty() {
+                    return Ok(0);
+                }
+                // The file ends inside a character.
+                self.raw.clear();
+                self.text.push(char::REPLACEMENT_CHARACTER);
+            }
+        }
+    }
+
+    /// Moves every complete character of `raw` to `text`.
+    fn decode_utf16(&mut self, big_endian: bool) {
+        let mut units: Vec<u16> = self
+            .raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|unit| match big_endian {
+                true => u16::from_be_bytes(*unit),
+                false => u16::from_le_bytes(*unit),
+            })
+            .collect();
+        // A lead surrogate at the end waits for the other half of its pair.
+        units.pop_if(|unit| (0xD800..0xDC00).contains(unit));
+        self.raw.drain(..units.len() * 2);
+        self.text
+            .extend(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+    }
+}
+
+impl<R: Read> Read for BomReader<R> {
+    /// `buf` must hold a BOM (3 bytes) on the first call; the search's `BufReader` passes 64 KiB.
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let TextEncoding::Unknown = self.encoding {
+            let mut len = 0;
+            while len < 3 {
+                match self.inner.read(&mut buf[len..]) {
+                    Ok(0) => break,
+                    Ok(n) => len += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            self.encoding = TextEncoding::Bytes;
+            match buf[..len] {
+                [0xEF, 0xBB, 0xBF, ..] => {
+                    buf.copy_within(3..len, 0);
+                    len -= 3;
+                    if len == 0 {
+                        // Not the end of the file yet.
+                        return self.inner.read(buf);
+                    }
+                }
+                [a @ (0xFF | 0xFE), b @ (0xFF | 0xFE), ..] if a != b => {
+                    self.encoding = TextEncoding::Utf16 {
+                        big_endian: a == 0xFE,
+                    };
+                    self.raw.extend_from_slice(&buf[2..len]);
+                }
+                _ => {}
+            }
+            if let TextEncoding::Bytes = self.encoding {
+                return Ok(len);
+            }
+        }
+        match self.encoding {
+            TextEncoding::Utf16 { big_endian } => self.read_utf16(buf, big_endian),
+            _ => self.inner.read(buf),
+        }
+    }
+}
+
+/// Reusable per-search scratch buffers for line-oriented scanning.
+struct LineSearcher {
+    line_buf: Vec<u8>,
+    before: VecDeque<(u64, Vec<u8>)>,
+}
+
+impl LineSearcher {
+    fn new(context_lines: usize) -> Self {
+        Self {
+            line_buf: Vec::new(),
+            before: VecDeque::with_capacity(context_lines),
+        }
+    }
+
+    fn reset(&mut self) {
+        if self.line_buf.capacity() > GREP_READ_BUFFER_BYTES {
+            self.line_buf = Vec::new();
+        } else {
+            self.line_buf.clear();
+        }
+        self.before.clear();
+    }
+
+    /// Scans `reader` line-by-line (terminated by `b'\n'`), quitting immediately without emitting
+    /// matches from any read chunk that contains a NUL byte (`BinaryDetection::quit(0)` semantics).
+    fn search_reader<R: Read>(
+        &mut self,
+        matcher: &BytesRegex,
+        context_lines: usize,
+        reader: R,
+        sink: &mut FileSink<'_>,
+    ) -> io::Result<()> {
+        self.reset();
+        let mut reader = BufReader::with_capacity(GREP_READ_BUFFER_BYTES, BomReader::new(reader));
+        let line_buf = &mut self.line_buf;
+        let before = &mut self.before;
+        let mut line_no: u64 = 0;
+        let mut after_remaining: usize = 0;
+        let mut last_emitted_line: Option<u64> = None;
+
+        let mut handle_line = |line: &[u8]| -> bool {
+            line_no += 1;
+            if matcher.is_match(line) {
+                let first_in_group = before.front().map_or(line_no, |(n, _)| *n);
+                if context_lines > 0
+                    && let Some(prev) = last_emitted_line
+                    && first_in_group > prev + 1
+                    && !sink.context_break()
+                {
+                    return false;
+                }
+                while let Some((ctx_no, ctx_line)) = before.pop_front() {
+                    if !sink.emit('-', Some(ctx_no), &ctx_line) {
+                        return false;
+                    }
+                }
+                if !sink.emit(':', Some(line_no), line) {
+                    return false;
+                }
+                last_emitted_line = Some(line_no);
+                after_remaining = context_lines;
+            } else if after_remaining > 0 {
+                if !sink.emit('-', Some(line_no), line) {
+                    return false;
+                }
+                last_emitted_line = Some(line_no);
+                after_remaining -= 1;
+            } else if context_lines > 0 {
+                if before.len() == context_lines {
+                    before.pop_front();
+                }
+                before.push_back((line_no, line.to_vec()));
+            }
+            true
+        };
+
+        loop {
+            let chunk = match reader.fill_buf() {
+                Ok([]) => break,
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            if memchr::memchr(b'\0', chunk).is_some() {
+                return Ok(());
+            }
+            let chunk_len = chunk.len();
+            let mut pos = 0;
+            let mut keep_going = true;
+            while pos < chunk_len {
+                let rest = &chunk[pos..];
+                match memchr::memchr(b'\n', rest) {
+                    Some(rel) => {
+                        if line_buf.is_empty() {
+                            keep_going = handle_line(&rest[..rel]);
+                        } else {
+                            line_buf.extend_from_slice(&rest[..rel]);
+                            keep_going = handle_line(line_buf);
+                            line_buf.clear();
+                        }
+                        pos += rel + 1;
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                    None => {
+                        line_buf.extend_from_slice(rest);
+                        break;
+                    }
+                }
+            }
+            reader.consume(chunk_len);
+            if !keep_going {
+                return Ok(());
+            }
+        }
+        if !line_buf.is_empty() {
+            let _ = handle_line(line_buf);
+            line_buf.clear();
+        }
+        Ok(())
+    }
+}
+
 fn search_one(
-    searcher: &mut Searcher,
+    searcher: &mut LineSearcher,
     params: &GrepParams<'_>,
     file: File,
     display: Option<&str>,
@@ -750,13 +1255,13 @@ fn search_one(
         should_stop,
         stopped: &stopped,
     };
-    let sink = FileSink {
+    let mut sink = FileSink {
         path: display,
         printer,
         started: false,
     };
     // Per-file read errors are skipped, like rg (which reports them on stderr).
-    let _ = searcher.search_reader(params.matcher, reader, sink);
+    let _ = searcher.search_reader(params.matcher, params.context_lines, reader, &mut sink);
     if let Some(reason) = stopped.get() {
         return Some(GrepOutcome::Stopped(reason));
     }
@@ -773,12 +1278,7 @@ pub(crate) fn run_grep(
     checker: &dyn Fn(&Path) -> bool,
     should_stop: &dyn Fn() -> Option<GrepStop>,
 ) -> ToolResult<GrepOutcome> {
-    let mut searcher = SearcherBuilder::new()
-        .binary_detection(BinaryDetection::quit(0))
-        .line_number(true)
-        .before_context(params.context_lines)
-        .after_context(params.context_lines)
-        .build();
+    let mut searcher = LineSearcher::new(params.context_lines);
     let mut printer = GrepPrinter {
         out: String::new(),
         context_enabled: params.context_lines > 0,
@@ -994,13 +1494,9 @@ impl BuiltinTool for GrepTool {
         let cancel_rx = ctx.cancel_rx.clone();
 
         tokio::task::spawn_blocking(move || -> ToolResult<ToolOutput> {
-            let matcher = RegexMatcherBuilder::new()
-                .case_insensitive(!case_sensitive)
-                .line_terminator(Some(b'\n'))
-                .build(&pattern)
-                .map_err(|e| {
-                    ToolError::InvalidArguments(format!("Invalid regex pattern '{pattern}': {e}"))
-                })?;
+            let matcher = build_grep_regex(&pattern, case_sensitive).map_err(|e| {
+                ToolError::InvalidArguments(format!("Invalid regex pattern '{pattern}': {e}"))
+            })?;
             let params = GrepParams {
                 matcher: &matcher,
                 context_lines,
@@ -1139,7 +1635,7 @@ mod tests {
             fs::create_dir_all(tmp.path().join(dir)).unwrap();
             fs::write(tmp.path().join(dir).join("f.txt"), "needle\n").unwrap();
         }
-        let matcher = RegexMatcherBuilder::new().build("needle").unwrap();
+        let matcher = build_grep_regex("needle", true).unwrap();
         let params = GrepParams {
             matcher: &matcher,
             context_lines: 0,
@@ -1162,7 +1658,7 @@ mod tests {
         fs::create_dir_all(tmp.path().join("sub")).unwrap();
         fs::write(tmp.path().join("sub").join("a.rs"), "needle\n").unwrap();
         fs::write(tmp.path().join("b.rs"), "needle\n").unwrap();
-        let matcher = RegexMatcherBuilder::new().build("needle").unwrap();
+        let matcher = build_grep_regex("needle", true).unwrap();
         let run = |glob: &str, flavor: PathFlavor| {
             let params = GrepParams {
                 matcher: &matcher,
@@ -1219,7 +1715,7 @@ mod tests {
     fn timeout_is_applied_within_a_single_large_file() {
         let tmp = tempfile::tempdir().unwrap();
         let path = big_file(tmp.path(), 200_000); // ~12MB, many buffer refills
-        let matcher = RegexMatcherBuilder::new().build("needle").unwrap();
+        let matcher = build_grep_regex("needle", true).unwrap();
         let params = GrepParams {
             matcher: &matcher,
             context_lines: 0,
@@ -1249,5 +1745,206 @@ mod tests {
         let expired = deadline_stop_check(Instant::now(), None);
         let outcome = run_grep(&path, &params, &allow_all, &expired).unwrap();
         assert_eq!(outcome, GrepOutcome::Stopped(GrepStop::Timeout));
+    }
+
+    #[test]
+    fn file_sink_checks_remaining_budget_before_appending() {
+        assert_eq!(decimal_digits(0), 1);
+        assert_eq!(decimal_digits(9), 1);
+        assert_eq!(decimal_digits(10), 2);
+        assert_eq!(decimal_digits(u64::MAX), 20);
+
+        // Exact fit succeeds: "a.ts:10:hi\n" is 11 bytes.
+        let mut printer = GrepPrinter {
+            out: "x".repeat(GREP_MAX_OUTPUT_BYTES - 11),
+            context_enabled: false,
+            overflowed: false,
+        };
+        let mut sink = FileSink {
+            path: Some("a.ts"),
+            printer: &mut printer,
+            started: false,
+        };
+        assert!(sink.emit(':', Some(10), b"hi\n"));
+        assert!(!printer.overflowed);
+        assert_eq!(printer.out.len(), GREP_MAX_OUTPUT_BYTES);
+        assert!(printer.out.ends_with("a.ts:10:hi\n"));
+
+        // One byte over overflows without growing `printer.out`.
+        let mut printer = GrepPrinter {
+            out: "x".repeat(GREP_MAX_OUTPUT_BYTES - 10),
+            context_enabled: false,
+            overflowed: false,
+        };
+        let mut sink = FileSink {
+            path: Some("a.ts"),
+            printer: &mut printer,
+            started: false,
+        };
+        assert!(!sink.emit(':', Some(10), b"hi\n"));
+        assert!(printer.overflowed);
+        assert_eq!(printer.out.len(), GREP_MAX_OUTPUT_BYTES - 10);
+
+        // Invalid UTF-8 whose lossy expansion crosses the budget overflows without appending.
+        // Overhead for "1:" + "\n" is 3 bytes; raw b"\xff" is 1 byte but expands to 3 bytes (6 > 5).
+        let mut printer = GrepPrinter {
+            out: "x".repeat(GREP_MAX_OUTPUT_BYTES - 5),
+            context_enabled: false,
+            overflowed: false,
+        };
+        let mut sink = FileSink {
+            path: None,
+            printer: &mut printer,
+            started: false,
+        };
+        assert!(!sink.emit(':', Some(1), b"\xff\n"));
+        assert!(printer.overflowed);
+        assert_eq!(printer.out.len(), GREP_MAX_OUTPUT_BYTES - 5);
+    }
+
+    fn grep_bytes(pattern: &str, data: &[u8]) -> String {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("f.cs");
+        fs::write(&path, data).unwrap();
+        let matcher = build_grep_regex(pattern, true).unwrap();
+        let params = GrepParams {
+            matcher: &matcher,
+            context_lines: 0,
+            file_glob: None,
+            path_flavor: PathFlavor::host(),
+        };
+        match run_grep(&path, &params, &allow_all, &|| None).unwrap() {
+            GrepOutcome::Output(out) => out,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn utf16(text: &str, big_endian: bool) -> Vec<u8> {
+        format!("\u{feff}{text}")
+            .encode_utf16()
+            .flat_map(|unit| match big_endian {
+                true => unit.to_be_bytes(),
+                false => unit.to_le_bytes(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn grep_strips_a_utf8_bom_and_transcodes_utf16() {
+        let text = "using System;\nclass Ünï { } // 🦀\n";
+        let bom = [b"\xEF\xBB\xBF", text.as_bytes()].concat();
+        for data in [
+            text.as_bytes().to_vec(),
+            bom,
+            utf16(text, false),
+            utf16(text, true),
+        ] {
+            assert_eq!(grep_bytes("^using", &data), "1:using System;\n");
+            assert_eq!(grep_bytes("Ü.*🦀$", &data), "2:class Ünï { } // 🦀\n");
+        }
+        assert_eq!(grep_bytes(".", b"\xEF\xBB\xBF"), "");
+        assert_eq!(grep_bytes(".", b"\xFF\xFE"), "");
+    }
+
+    #[test]
+    fn grep_utf16_is_streamed_across_buffers_and_keeps_nul_detection() {
+        // An odd line length moves surrogate pairs across every read boundary.
+        let line = format!("{}🦀needle\n", "x".repeat(76));
+        let text = line.repeat(5_000);
+        let expected: String = (1..=5_000).map(|n| format!("{n}:{line}")).collect();
+        assert!(grep_bytes("🦀needle$", &utf16(&text, false)) == expected);
+
+        assert_eq!(grep_bytes("needle", &utf16("needle\n\0", false)), "");
+        // Truncated input ends in U+FFFD: half a unit, or half a surrogate pair.
+        let mut cut = utf16("needle🦀", false);
+        cut.pop();
+        assert_eq!(grep_bytes("needle", &cut), "1:needle\u{fffd}\n");
+        cut.pop();
+        assert_eq!(grep_bytes("needle", &cut), "1:needle\u{fffd}\n");
+    }
+
+    /// Verdicts checked against grep-regex 0.1.15 with `line_terminator(b'\n')`.
+    #[test]
+    fn grep_refuses_patterns_that_need_a_newline() {
+        for refused in [
+            "foo\nbar",
+            r"foo\nbar",
+            r"\n",
+            r"a\x0Ab",
+            r"a\x{A}b",
+            "a\\u{A}b",
+            r"a\n?",
+            r"a(\n|$)",
+            r"a|b\n",
+            r"(\n)",
+            r"[\n]",
+            r"[\s&&\n]",
+            "(?x) a \\n # c",
+            "(?x: a ) \n",
+        ] {
+            let err = build_grep_regex(refused, true).unwrap_err();
+            assert_eq!(err, r#"the literal "\n" is not allowed in a regex"#);
+        }
+        for accepted in [
+            r"\s",
+            r"[^a]",
+            r"[\n;]",
+            r"(\n|;)",
+            r"(?:a|\n|b)",
+            r"\\n",
+            r"[]\n]",
+            r"\x41",
+            "(?x) a # not \\n\n b",
+            "(?x)\n a",
+        ] {
+            assert!(build_grep_regex(accepted, true).is_ok(), "{accepted:?}");
+        }
+        assert_eq!(grep_bytes(r"a[\n;]", b"a;\na\n"), "1:a;\n");
+        // Refused by grep-regex, although the other choice can match.
+        assert_eq!(grep_bytes(r"\d|\n", b"a\n1\n"), "2:1\n");
+    }
+
+    #[test]
+    fn grep_accepts_patterns_over_the_regex_crate_default_size_limit() {
+        let pattern = r"\w{400}";
+        assert!(BytesRegex::new(pattern).is_err());
+        assert!(build_grep_regex(pattern, true).is_ok());
+    }
+
+    #[test]
+    fn line_searcher_quits_on_nul_and_handles_context_breaks_and_trailing_line() {
+        let matcher = build_grep_regex("hit", true).unwrap();
+        let run = |data: &[u8], ctx: usize| {
+            let mut searcher = LineSearcher::new(ctx);
+            let mut printer = GrepPrinter {
+                out: String::new(),
+                context_enabled: ctx > 0,
+                overflowed: false,
+            };
+            let mut sink = FileSink {
+                path: None,
+                printer: &mut printer,
+                started: false,
+            };
+            searcher
+                .search_reader(&matcher, ctx, data, &mut sink)
+                .unwrap();
+            printer.out
+        };
+
+        // NUL byte in the read chunk suppresses matches from that chunk.
+        assert_eq!(run(b"hit 1\n\x00hit 2\n", 0), "");
+        // Adjacent context windows (gap of 0) must not emit `--`.
+        assert_eq!(
+            run(b"hit 1\n2\n3\nhit 4", 1),
+            "1:hit 1\n2-2\n3-3\n4:hit 4\n"
+        );
+        // Gap of 1 line emits `--`.
+        assert_eq!(
+            run(b"hit 1\n2\n3\n4\nhit 5\n", 1),
+            "1:hit 1\n2-2\n--\n4-4\n5:hit 5\n"
+        );
+        // Empty input emits nothing.
+        assert_eq!(run(b"", 1), "");
     }
 }

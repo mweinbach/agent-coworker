@@ -351,7 +351,7 @@ impl AppState {
         ) {
             return false;
         }
-        if !self.can_leave_sheet() {
+        if !self.can_leave_sheet() || self.defer_pdf_navigation(action) {
             return true;
         }
         if self.office_has_edits() {

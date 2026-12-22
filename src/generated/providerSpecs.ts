@@ -95,6 +95,11 @@ export const PROVIDER_SPECS: { readonly [P in GeneratedProviderName]: ProviderSp
         "id": "parallel_api_key",
         "type": "api",
         "label": "Parallel API key (web search)"
+      },
+      {
+        "id": "perplexity_api_key",
+        "type": "api",
+        "label": "Perplexity API key (web & image search)"
       }
     ],
   },

@@ -11,10 +11,10 @@ use std::sync::Arc;
 #[cfg(not(unix))]
 use std::time::UNIX_EPOCH;
 
+use cowork_config::sync::Mutex;
 use cowork_config::{ConfigError, FileLockOptions, with_file_lock};
 use cowork_storage::sha256_hex;
 use cowork_tools::context::passes_pre_canonical_gate;
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -183,11 +183,40 @@ impl From<ConfigError> for CanvasOpError {
     }
 }
 
+type KeyedAsyncLocks<K> = Mutex<HashMap<K, Arc<tokio::sync::Mutex<()>>>>;
+
+struct LockMapEntryGuard<'a, K: Eq + std::hash::Hash> {
+    locks: &'a KeyedAsyncLocks<K>,
+    key: K,
+    entry: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl<K: Eq + std::hash::Hash> LockMapEntryGuard<'_, K> {
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.entry.lock().await
+    }
+}
+
+impl<K: Eq + std::hash::Hash> Drop for LockMapEntryGuard<'_, K> {
+    fn drop(&mut self) {
+        let mut map = self.locks.lock();
+        // Clones are only taken under the map lock, so a count of 2 (the map's and ours) means no
+        // other caller holds or is waiting on this mutex.
+        if map
+            .get(&self.key)
+            .is_some_and(|held| Arc::ptr_eq(held, &self.entry))
+            && Arc::strong_count(&self.entry) == 2
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
 pub struct CanvasDocumentPersistenceService {
     cowork_home: PathBuf,
     sessions: Mutex<HashMap<String, CanvasSessionEntry>>,
-    session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    path_locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    session_locks: KeyedAsyncLocks<String>,
+    path_locks: KeyedAsyncLocks<PathBuf>,
 }
 
 impl CanvasDocumentPersistenceService {
@@ -204,20 +233,52 @@ impl CanvasDocumentPersistenceService {
         format!("{document_id}:{generation}")
     }
 
-    fn session_mutex(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn session_mutex(&self, key: &str) -> LockMapEntryGuard<'_, String> {
         let mut map = self.session_locks.lock();
-        Arc::clone(
+        let entry = Arc::clone(
             map.entry(key.to_owned())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        )
+        );
+        LockMapEntryGuard {
+            locks: &self.session_locks,
+            key: key.to_owned(),
+            entry,
+        }
     }
 
-    fn path_mutex(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    fn session_mutex_if_present(&self, key: &str) -> Option<LockMapEntryGuard<'_, String>> {
+        let sessions = self.sessions.lock();
+        let mut map = self.session_locks.lock();
+        if let Some(existing) = map.get(key) {
+            return Some(LockMapEntryGuard {
+                locks: &self.session_locks,
+                key: key.to_owned(),
+                entry: Arc::clone(existing),
+            });
+        }
+        if !sessions.contains_key(key) {
+            return None;
+        }
+        let entry = Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(key.to_owned(), Arc::clone(&entry));
+        Some(LockMapEntryGuard {
+            locks: &self.session_locks,
+            key: key.to_owned(),
+            entry,
+        })
+    }
+
+    fn path_mutex(&self, path: &Path) -> LockMapEntryGuard<'_, PathBuf> {
         let mut map = self.path_locks.lock();
-        Arc::clone(
+        let entry = Arc::clone(
             map.entry(path.to_path_buf())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        )
+        );
+        LockMapEntryGuard {
+            locks: &self.path_locks,
+            key: path.to_path_buf(),
+            entry,
+        }
     }
 
     fn lock_options(&self) -> FileLockOptions {
@@ -639,13 +700,14 @@ impl CanvasDocumentPersistenceService {
         req: CanvasDocumentSessionRef,
     ) -> Result<CanvasDocumentCloseResult, String> {
         let key = Self::session_key(&req.document_id, req.generation);
-        let s_mutex = self.session_mutex(&key);
-        let _s_guard = s_mutex.lock().await;
-        let maybe_session = self.sessions.lock().get(&key).cloned();
-        if let Some(session) = maybe_session {
-            assert_session_workspace(server_workspace_root, &session.workspace_root)
-                .map_err(|_| OUTSIDE_WORKSPACE_MESSAGE.to_owned())?;
-            self.sessions.lock().remove(&key);
+        if let Some(s_mutex) = self.session_mutex_if_present(&key) {
+            let _s_guard = s_mutex.lock().await;
+            let maybe_session = self.sessions.lock().get(&key).cloned();
+            if let Some(session) = maybe_session {
+                assert_session_workspace(server_workspace_root, &session.workspace_root)
+                    .map_err(|_| OUTSIDE_WORKSPACE_MESSAGE.to_owned())?;
+                self.sessions.lock().remove(&key);
+            }
         }
         Ok(CanvasDocumentCloseResult {
             ok: true,
@@ -884,7 +946,7 @@ fn read_stable_bytes(
         if total_read != after.len() as usize || !same_meta_snapshot(&before, &after) {
             continue;
         }
-        let digest = hex::encode(hasher.finalize());
+        let digest = data_encoding::HEXLOWER.encode(&hasher.finalize());
         return Ok((prefix, revision_from_meta_and_digest(&after, &digest)));
     }
     Err(CanvasOpError::Io(
@@ -1213,5 +1275,95 @@ fn verify_committed_identity(
 fn sync_directory_best_effort(dir: &Path) {
     if let Ok(handle) = File::open(dir) {
         let _ = handle.sync_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lock_maps_skip_unknown_close_and_evict_after_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let ws = root.join("ws");
+        let cowork_home = root.join("home/.cowork");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&cowork_home).unwrap();
+        let doc_path = ws.join("note.txt");
+        fs::write(&doc_path, "v1").unwrap();
+
+        let svc = CanvasDocumentPersistenceService::new(&cowork_home);
+
+        // Closing unknown sessions must never insert into `session_locks`.
+        for i in 0..5 {
+            svc.close(
+                &ws,
+                CanvasDocumentSessionRef {
+                    document_id: format!("missing-{i}"),
+                    generation: 1,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        assert!(svc.session_locks.lock().is_empty());
+
+        let opened = svc
+            .open(
+                &ws,
+                CanvasDocumentOpenRequest {
+                    path: "note.txt".to_owned(),
+                    document_id: "doc-1".to_owned(),
+                    generation: 1,
+                    max_bytes: None,
+                },
+            )
+            .await;
+        assert!(matches!(opened, CanvasDocumentOpenResult::Ok { .. }));
+
+        let saved = svc
+            .save(
+                &ws,
+                CanvasDocumentSaveRequest {
+                    document_id: "doc-1".to_owned(),
+                    generation: 1,
+                    edit_revision: 1,
+                    content: "v2".to_owned(),
+                },
+            )
+            .await;
+        assert!(matches!(saved, CanvasDocumentSaveResult::Ok { .. }));
+        assert!(svc.session_locks.lock().is_empty());
+        assert!(svc.path_locks.lock().is_empty());
+
+        let saved_as = svc
+            .save_as(
+                &ws,
+                CanvasDocumentSaveAsRequest {
+                    document_id: "doc-1".to_owned(),
+                    generation: 1,
+                    edit_revision: 2,
+                    content: "v3".to_owned(),
+                    path: "note-copy.txt".to_owned(),
+                },
+            )
+            .await;
+        assert!(matches!(saved_as, CanvasDocumentSaveResult::Ok { .. }));
+        assert!(svc.session_locks.lock().is_empty());
+        assert!(svc.path_locks.lock().is_empty());
+
+        svc.close(
+            &ws,
+            CanvasDocumentSessionRef {
+                document_id: "doc-1".to_owned(),
+                generation: 1,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(svc.session_locks.lock().is_empty());
+        assert!(svc.path_locks.lock().is_empty());
+        assert!(svc.sessions.lock().is_empty());
     }
 }

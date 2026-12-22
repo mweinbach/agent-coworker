@@ -152,6 +152,12 @@ impl WorkspaceRootsController {
         Ok(canonical)
     }
 
+    /// Returns `true` if `workspace_id` is already bound to a persisted or unpersisted root.
+    pub fn is_workspace_registered(&self, workspace_id: &str) -> bool {
+        self.persisted_by_workspace_id.contains_key(workspace_id)
+            || self.unpersisted_by_workspace_id.contains_key(workspace_id)
+    }
+
     /// Creates and approves a new one-off chat workspace directory strictly inside `one_off_chats_root`.
     pub fn approve_one_off_chat_workspace(
         &mut self,
@@ -160,6 +166,9 @@ impl WorkspaceRootsController {
         one_off_chats_root: &Path,
     ) -> Result<PathBuf> {
         assert_safe_id(workspace_id, "workspaceId")?;
+        if self.is_workspace_registered(workspace_id) {
+            bail!("Workspace root is already registered for {workspace_id}");
+        }
         let lexical = cowork_config::normalize_lexical_path(root_path);
         let chats_lexical = cowork_config::normalize_lexical_path(one_off_chats_root);
         let canonical_chats = canonicalize_sync(one_off_chats_root);
@@ -310,6 +319,59 @@ struct AuthorizedUploadSource {
     expires_at: SystemTime,
 }
 
+/// Opens `path` read-only without following final-component symlinks (or blocking on Unix
+/// FIFOs), verifies the opened handle is a regular non-reparse-point file, and restores
+/// blocking mode on Unix.
+pub(crate) fn open_regular_file_no_follow(path: &Path) -> std::io::Result<(File, fs::Metadata)> {
+    #[cfg(not(any(unix, windows)))]
+    if fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(std::io::Error::other(
+            "Source path must not be a symbolic link.",
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::other(
+                "Source path must not be a symbolic link or reparse point.",
+            ));
+        }
+    }
+    if !meta.is_file() {
+        return Err(std::io::Error::other("Source path is not a file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is a valid open descriptor owned by `file` for the duration of these calls.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 && flags & libc::O_NONBLOCK != 0 {
+                libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+            }
+        }
+    }
+    Ok((file, meta))
+}
+
 /// One-time token/identity store binding a user-picked file to an upload operation.
 #[derive(Debug, Default)]
 pub struct AuthorizedUploadRegistry {
@@ -374,18 +436,7 @@ impl AuthorizedUploadRegistry {
             bail!("Upload source file changed after authorization. Select the file again.");
         }
 
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        let file = opts.open(expected_path)?;
-        let opened_meta = file.metadata()?;
-        if !opened_meta.is_file() {
-            bail!("Source path is not a file");
-        }
+        let (file, opened_meta) = open_regular_file_no_follow(expected_path)?;
         if UploadSourceIdentity::from_metadata(&opened_meta) != entry.identity {
             bail!("Upload source file changed after authorization. Select the file again.");
         }
@@ -493,6 +544,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn approve_one_off_chat_workspace_rejects_already_registered_workspace_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let chats_root = temp.path().join("chats");
+        fs::create_dir_all(&repo).unwrap();
+
+        let mut controller = WorkspaceRootsController::new();
+        controller.set_persisted_workspaces([("ws-persisted", repo.as_path())]);
+
+        let persisted_hijack = chats_root.join("chat-persisted");
+        assert!(
+            controller
+                .approve_one_off_chat_workspace("ws-persisted", &persisted_hijack, &chats_root)
+                .is_err()
+        );
+        assert!(!persisted_hijack.exists());
+        assert!(
+            controller
+                .resolve_authorized_workspace_root("ws-persisted", Some(&repo))
+                .is_ok()
+        );
+        assert!(
+            controller
+                .resolve_authorized_workspace_root("ws-persisted", Some(&persisted_hijack))
+                .is_err()
+        );
+
+        let chat_a = chats_root.join("chat-a");
+        let chat_b = chats_root.join("chat-b");
+        assert!(
+            controller
+                .approve_one_off_chat_workspace("ws-oneoff", &chat_a, &chats_root)
+                .is_ok()
+        );
+        assert!(
+            controller
+                .approve_one_off_chat_workspace("ws-oneoff", &chat_b, &chats_root)
+                .is_err()
+        );
+        assert!(!chat_b.exists());
+        assert!(
+            controller
+                .resolve_authorized_workspace_root("ws-oneoff", Some(&chat_a))
+                .is_ok()
+        );
+        assert!(
+            controller
+                .resolve_authorized_workspace_root("ws-oneoff", Some(&chat_b))
+                .is_err()
+        );
+
+        assert!(controller.is_workspace_registered("ws-persisted"));
+        assert!(controller.is_workspace_registered("ws-oneoff"));
+        assert!(!controller.is_workspace_registered("ws-unknown"));
+        controller.unregister_workspace("ws-oneoff");
+        assert!(!controller.is_workspace_registered("ws-oneoff"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn approve_one_off_chat_workspace_rejects_symlinks_before_writing_or_chmod() {
@@ -589,6 +699,30 @@ mod tests {
         let token2 = registry.authorize_file(&file).unwrap();
         fs::write(&file, "tampered-longer").unwrap();
         assert!(registry.consume_and_open(&token2, &file).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_no_follow_rejects_symlinks_and_restores_blocking_mode() {
+        use std::os::fd::AsRawFd;
+
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("plain.txt");
+        let dir = temp.path().join("subdir");
+        let link = temp.path().join("link.txt");
+        fs::write(&file, "ok").unwrap();
+        fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+
+        let (opened, meta) = open_regular_file_no_follow(&file).unwrap();
+        assert!(meta.is_file());
+        // SAFETY: `opened` owns the descriptor for the duration of the `fcntl` query.
+        let flags = unsafe { libc::fcntl(opened.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
+
+        assert!(open_regular_file_no_follow(&link).is_err());
+        assert!(open_regular_file_no_follow(&dir).is_err());
     }
 
     #[test]

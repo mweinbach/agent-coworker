@@ -8,7 +8,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use base64::Engine as _;
 use cowork_protocol::TurnAttachmentInputPart;
 use rune::{El, Image, ImageCache, SurfaceFit, col, el, icon, row, text};
 use rune_kit::Kit;
@@ -20,6 +19,12 @@ use super::icons;
 use super::model::{AttachmentCategory, AttachmentDisplayInfo, attachment_display_info_meta};
 
 const MAX_BASE64_CACHE_ENTRIES: usize = 64;
+const MAX_BASE64_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DATA_URL_DECODED_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BASE64_COMPACT_BYTES: usize = MAX_DATA_URL_DECODED_BYTES.div_ceil(3) * 4;
+/// Allows line-wrapping whitespace overhead while rejecting oversized payloads before scanning.
+const MAX_BASE64_RAW_BYTES: usize = MAX_BASE64_COMPACT_BYTES + MAX_BASE64_COMPACT_BYTES / 16;
+const MAX_DATA_URL_PERCENT_BYTES: usize = MAX_DATA_URL_DECODED_BYTES * 3;
 /// Side of the thumbnail / file-type tile at the start of an attachment chip.
 const ATTACHMENT_THUMB: f32 = 32.0;
 
@@ -43,16 +48,32 @@ thread_local! {
 type Base64CacheKey = (u64, usize, u64);
 type Base64CacheEntry = (u64, Arc<[u8]>);
 
-#[derive(Default)]
 struct Base64DecodeCache {
     tick: u64,
+    total_bytes: usize,
+    max_bytes: usize,
     entries: HashMap<Base64CacheKey, Base64CacheEntry>,
 }
 
+impl Default for Base64DecodeCache {
+    fn default() -> Self {
+        Self::with_max_bytes(MAX_BASE64_CACHE_BYTES)
+    }
+}
+
 impl Base64DecodeCache {
+    fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            tick: 0,
+            total_bytes: 0,
+            max_bytes,
+            entries: HashMap::new(),
+        }
+    }
+
     fn get_or_decode(&mut self, raw_b64: &str) -> Option<Arc<[u8]>> {
         let trimmed = raw_b64.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.len() > MAX_BASE64_RAW_BYTES {
             return None;
         }
         let key = base64_cache_key(trimmed);
@@ -62,31 +83,44 @@ impl Base64DecodeCache {
             *entry_tick = now_tick;
             return Some(Arc::clone(bytes));
         }
-        let decoded: Arc<[u8]> = if trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
-            let compact: Vec<u8> = trimmed
-                .bytes()
-                .filter(|b| !b.is_ascii_whitespace())
-                .collect();
-            base64::engine::general_purpose::STANDARD
-                .decode(&compact)
-                .ok()?
-                .into()
+        let decoded = if trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+            let compact_len = trimmed.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+            if compact_len > MAX_BASE64_COMPACT_BYTES {
+                return None;
+            }
+            let mut compact = Vec::with_capacity(compact_len);
+            compact.extend(trimmed.bytes().filter(|b| !b.is_ascii_whitespace()));
+            data_encoding::BASE64.decode(&compact).ok()?
         } else {
-            base64::engine::general_purpose::STANDARD
-                .decode(trimmed)
-                .ok()?
-                .into()
+            if trimmed.len() > MAX_BASE64_COMPACT_BYTES {
+                return None;
+            }
+            data_encoding::BASE64.decode(trimmed.as_bytes()).ok()?
         };
-        if self.entries.len() >= MAX_BASE64_CACHE_ENTRIES
-            && let Some(oldest_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (t, _))| *t)
-                .map(|(k, _)| *k)
-        {
-            self.entries.remove(&oldest_key);
+        if decoded.len() > MAX_DATA_URL_DECODED_BYTES {
+            return None;
         }
-        self.entries.insert(key, (now_tick, Arc::clone(&decoded)));
+        let decoded: Arc<[u8]> = decoded.into();
+        let entry_len = decoded.len();
+        if entry_len <= self.max_bytes {
+            while self.entries.len() >= MAX_BASE64_CACHE_ENTRIES
+                || self.total_bytes.saturating_add(entry_len) > self.max_bytes
+            {
+                let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (t, _))| *t)
+                    .map(|(k, _)| *k)
+                else {
+                    break;
+                };
+                if let Some((_, evicted)) = self.entries.remove(&oldest_key) {
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+                }
+            }
+            self.total_bytes = self.total_bytes.saturating_add(entry_len);
+            self.entries.insert(key, (now_tick, Arc::clone(&decoded)));
+        }
         Some(decoded)
     }
 }
@@ -100,11 +134,14 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode_bytes(input: &str) -> Vec<u8> {
+fn percent_decode_bytes(input: &str, max_decoded_bytes: usize) -> Option<Vec<u8>> {
     let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Vec::with_capacity(bytes.len().min(max_decoded_bytes));
     let mut i = 0;
     while i < bytes.len() {
+        if out.len() >= max_decoded_bytes {
+            return None;
+        }
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
             && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
@@ -116,7 +153,7 @@ fn percent_decode_bytes(input: &str) -> Vec<u8> {
         out.push(bytes[i]);
         i += 1;
     }
-    out
+    Some(out)
 }
 
 fn decode_data_url_payload(meta: &str, payload: &str) -> Option<Arc<[u8]>> {
@@ -125,11 +162,17 @@ fn decode_data_url_payload(meta: &str, payload: &str) -> Option<Arc<[u8]>> {
         .skip(1)
         .any(|param| param.trim().eq_ignore_ascii_case("base64"));
     if is_base64 {
-        decode_base64_cached(payload)
-    } else if payload.contains('%') {
-        Some(Arc::<[u8]>::from(percent_decode_bytes(payload)))
-    } else {
+        return decode_base64_cached(payload);
+    }
+    if payload.len() > MAX_DATA_URL_PERCENT_BYTES {
+        return None;
+    }
+    if payload.contains('%') {
+        percent_decode_bytes(payload, MAX_DATA_URL_DECODED_BYTES).map(Arc::<[u8]>::from)
+    } else if payload.len() <= MAX_DATA_URL_DECODED_BYTES {
         Some(Arc::<[u8]>::from(payload.as_bytes()))
+    } else {
+        None
     }
 }
 
@@ -370,16 +413,30 @@ pub(crate) fn expandable_document_image(frame: El, image: &Image, alt: &str) -> 
     super::image_preview::expandable(frame, image, label)
 }
 
+/// Fitted logical width for `image` when clamped to `(max_w, max_h)` while preserving aspect ratio.
+pub(super) fn fitted_image_width(image: &Image, max_w: f32, max_h: f32) -> Option<f32> {
+    let [w, h] = image.size()?;
+    if w == 0 || h == 0 || !max_w.is_finite() || !max_h.is_finite() || max_w <= 0.0 || max_h <= 0.0
+    {
+        return None;
+    }
+    let ratio = w as f32 / h as f32;
+    Some((w as f32).min(max_w).min(max_h * ratio))
+}
+
 /// Clamp both dimensions together. A height cap alone leaves a stretched or cropped
 /// portrait in a wide column, especially in the middle of a window resize.
 pub(super) fn fitted_image(frame: El, image: &Image, max_w: f32, max_h: f32) -> El {
     let Some([w, h]) = image.size() else {
         return frame;
     };
+    let Some(fitted_w) = fitted_image_width(image, max_w, max_h) else {
+        return frame;
+    };
     let ratio = w as f32 / h as f32;
     frame
         .w_full()
-        .max_w((w as f32).min(max_w).min(max_h * ratio))
+        .max_w(fitted_w)
         .aspect_ratio(ratio)
         .pixels_fit(image.pixels(), SurfaceFit::Fit)
 }
@@ -823,5 +880,68 @@ mod tests {
             Some(cowork_config::canonicalize_sync(&secret2))
         );
         assert!(decode_image_from_uri("pic.png", ws_link.to_str(), None).is_none());
+    }
+
+    #[test]
+    fn base64_decode_cache_evicts_oldest_entries_to_stay_within_byte_budget() {
+        let mut cache = Base64DecodeCache::with_max_bytes(10);
+        let a = data_encoding::BASE64.encode(b"aaaa");
+        let b = data_encoding::BASE64.encode(b"bbbb");
+        let c = data_encoding::BASE64.encode(b"ccccc");
+        let huge = data_encoding::BASE64.encode(b"0123456789a");
+
+        assert_eq!(cache.get_or_decode(&a).as_deref(), Some(b"aaaa".as_slice()));
+        assert_eq!(cache.get_or_decode(&b).as_deref(), Some(b"bbbb".as_slice()));
+        assert_eq!(cache.total_bytes, 8);
+        assert_eq!(cache.entries.len(), 2);
+
+        // Touch `a` so `b` becomes the least recently used entry.
+        assert_eq!(cache.get_or_decode(&a).as_deref(), Some(b"aaaa".as_slice()));
+        assert_eq!(
+            cache.get_or_decode(&c).as_deref(),
+            Some(b"ccccc".as_slice())
+        );
+        assert_eq!(cache.total_bytes, 9);
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.entries.contains_key(&base64_cache_key(&a)));
+        assert!(!cache.entries.contains_key(&base64_cache_key(&b)));
+        assert!(cache.entries.contains_key(&base64_cache_key(&c)));
+
+        // Entries larger than `max_bytes` still decode but are not cached.
+        assert_eq!(
+            cache.get_or_decode(&huge).as_deref(),
+            Some(b"0123456789a".as_slice())
+        );
+        assert_eq!(cache.total_bytes, 9);
+        assert!(!cache.entries.contains_key(&base64_cache_key(&huge)));
+    }
+
+    #[test]
+    fn decode_data_url_payload_enforces_size_limits() {
+        assert_eq!(percent_decode_bytes("a%20b", 3), Some(b"a b".to_vec()));
+        assert_eq!(percent_decode_bytes("a%20b", 2), None);
+
+        {
+            let oversized_plain = "a".repeat(MAX_DATA_URL_DECODED_BYTES + 1);
+            assert!(decode_data_url_payload("image/svg+xml", &oversized_plain).is_none());
+        }
+        {
+            let oversized_pct = format!("{}%20", "a".repeat(MAX_DATA_URL_DECODED_BYTES));
+            assert!(decode_data_url_payload("image/svg+xml", &oversized_pct).is_none());
+        }
+        {
+            let oversized_b64 = "A".repeat(MAX_BASE64_COMPACT_BYTES + 4);
+            assert!(decode_data_url_payload("image/png;base64", &oversized_b64).is_none());
+        }
+        {
+            let exact_over_b64 =
+                data_encoding::BASE64.encode(&vec![0u8; MAX_DATA_URL_DECODED_BYTES + 1]);
+            assert_eq!(exact_over_b64.len(), MAX_BASE64_COMPACT_BYTES);
+            assert!(decode_data_url_payload("image/png;base64", &exact_over_b64).is_none());
+        }
+        {
+            let oversized_ws_b64 = format!("A{}A==", "\n".repeat(MAX_BASE64_RAW_BYTES));
+            assert!(decode_data_url_payload("image/png;base64", &oversized_ws_b64).is_none());
+        }
     }
 }

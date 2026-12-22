@@ -1055,6 +1055,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 .filter_map(|bk| {
                     let skill_name = bk.get("skillName").and_then(Value::as_str)?;
                     let skill_owned = skill_name.to_string();
+                    let ws_for_restore = ws_id.clone();
                     Some(
                         row()
                             .w_full()
@@ -1068,7 +1069,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                                     .icon(&icons::REFRESH_CCW)
                                     .on_press(move |s: &mut AppState| {
                                         s.settings_ui.skill_restore_confirm_name =
-                                            Some(skill_owned.clone());
+                                            Some((ws_for_restore.clone(), skill_owned.clone()));
                                     })
                                     .build(k),
                             ),
@@ -1105,25 +1106,37 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     }
 
     // Skill restore confirmation modal
-    if let Some(skill_name) = s.settings_ui.skill_restore_confirm_name.clone() {
-        let ws_restore = ws_id;
+    if let Some((pinned_ws, pinned_skill)) = s.settings_ui.skill_restore_confirm_name.as_ref()
+        && pinned_ws == &ws_id
+    {
+        let ws_restore = pinned_ws.clone();
+        let expected_skill = pinned_skill.clone();
         confirm_dialog(
             ConfirmDialogSpec {
                 key: "skill-restore-confirm",
                 open: true,
                 title: "Restore skill",
                 description: format!(
-                    "Restore \"{skill_name}\" from its pre-improvement backup? Current local changes in that skill will be replaced by the stored backup."
+                    "Restore \"{expected_skill}\" from its pre-improvement backup? Current local changes in that skill will be replaced by the stored backup."
                 ),
                 confirm_label: "Restore",
                 danger: true,
             },
             |s| s.settings_ui.skill_restore_confirm_name = None,
             move |s| {
-                s.settings_ui.skill_restore_confirm_name = None;
+                if active_workspace(s).is_none_or(|w| w.id != ws_restore) {
+                    return;
+                }
+                let Some((workspace_id, skill_name)) = s
+                    .settings_ui
+                    .skill_restore_confirm_name
+                    .take_if(|(w, name)| w == &ws_restore && name == &expected_skill)
+                else {
+                    return;
+                };
                 s.dispatch(Action::Settings(SettingsAction::RestoreSkillImprovement {
-                    workspace_id: ws_restore.clone(),
-                    skill_name: skill_name.clone(),
+                    workspace_id,
+                    skill_name,
                 }));
             },
             k,

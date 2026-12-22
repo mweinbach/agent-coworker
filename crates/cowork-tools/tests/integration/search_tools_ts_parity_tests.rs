@@ -396,6 +396,41 @@ async fn grep_single_file_context_up_to_50_and_no_match_cap() {
 }
 
 #[tokio::test]
+async fn grep_newline_pattern_is_an_explicit_error_and_boms_are_handled() {
+    let fx = fixture(true);
+    let err = run(&fx.ctx, "grep", json!({ "pattern": "l1\nneedle" }))
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("Invalid regex pattern")
+            && err.contains(r#"the literal "\n" is not allowed in a regex"#),
+        "{err}"
+    );
+
+    let utf16: Vec<u8> = "\u{feff}needle wide\r\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    fs::write(fx.ws.join("wide.cs"), utf16).unwrap();
+    fs::write(fx.ws.join("bom.cs"), "\u{feff}needle bom\n").unwrap();
+    let out = run(
+        &fx.ctx,
+        "grep",
+        json!({ "pattern": "^needle", "fileGlob": "*.cs" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        out,
+        format!(
+            "{}:1:needle bom\n{}:1:needle wide\r\n",
+            fx.ws.join("bom.cs").display(),
+            fx.ws.join("wide.cs").display()
+        )
+    );
+}
+
+#[tokio::test]
 async fn grep_timeout_bounds_match_ts() {
     let fx = fixture(true);
     let ok = run(

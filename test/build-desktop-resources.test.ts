@@ -16,6 +16,8 @@ describe("desktop resource build helpers", () => {
     expect(inputs).toContain(path.join(root, "crates", "cowork-server"));
     expect(inputs).not.toContain(path.join(root, "crates", "cowork-desktop"));
     expect(inputs).not.toContain(path.join(root, "crates", "cowork-cli"));
+    expect(inputs).not.toContain(path.join(root, "crates", "cowork-release"));
+    expect(inputs).not.toContain(path.join(root, "crates", "cowork-visualization"));
     expect(resolveStagedBinariesDir(root)).toBe(path.join(root, "dist", "binaries"));
   });
 

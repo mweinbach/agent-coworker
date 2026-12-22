@@ -3,8 +3,8 @@
 pub mod decoder;
 pub mod documents;
 pub(crate) mod office;
+mod other_formats;
 pub mod pdf;
-pub(crate) mod pdf_gpu;
 pub(crate) mod pdf_ocr;
 pub mod presentation;
 pub mod spreadsheet;

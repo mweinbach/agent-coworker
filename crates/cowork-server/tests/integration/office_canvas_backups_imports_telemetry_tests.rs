@@ -2230,12 +2230,12 @@ async fn server_redacted_daily_jsonl_logs_and_nonblocking_telemetry_exporters_e2
     let langfuse_hits = Arc::new(AtomicUsize::new(0));
     let sentry_hits = Arc::new(AtomicUsize::new(0));
     let posthog_hits = Arc::new(AtomicUsize::new(0));
-    let sentry_payloads: Arc<parking_lot::Mutex<Vec<String>>> =
-        Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let langfuse_auth: Arc<parking_lot::Mutex<Option<String>>> =
-        Arc::new(parking_lot::Mutex::new(None));
-    let posthog_payloads: Arc<parking_lot::Mutex<Vec<Value>>> =
-        Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let sentry_payloads: Arc<cowork_config::sync::Mutex<Vec<String>>> =
+        Arc::new(cowork_config::sync::Mutex::new(Vec::new()));
+    let langfuse_auth: Arc<cowork_config::sync::Mutex<Option<String>>> =
+        Arc::new(cowork_config::sync::Mutex::new(None));
+    let posthog_payloads: Arc<cowork_config::sync::Mutex<Vec<Value>>> =
+        Arc::new(cowork_config::sync::Mutex::new(Vec::new()));
 
     let lf_hits_ref = Arc::clone(&langfuse_hits);
     let lf_auth_ref = Arc::clone(&langfuse_auth);
@@ -2532,11 +2532,10 @@ async fn server_redacted_daily_jsonl_logs_and_nonblocking_telemetry_exporters_e2
 async fn server_presentation_preview_resolves_bootstrapped_runtime_env_and_rejects_tampered_runtime()
  {
     use cowork_env::{
-        RuntimeInstallOptions, TrustedKeyRing, build_signed_v1_zip_fixture, install_v1_zip_runtime,
-        resolve_host_asset,
+        RuntimeInstallOptions, TrustedKeyRing, build_signed_v1_zip_fixture,
+        ed25519_public_key_bytes_from_seed, install_v1_zip_runtime, resolve_host_asset,
     };
     use cowork_server::start_server_with_trusted_keys;
-    use ed25519_dalek::SigningKey;
     use std::os::unix::fs::PermissionsExt;
 
     let mut iso = IsolatedServerEnv::new("cowork-srv-pres-rt-");
@@ -2602,9 +2601,12 @@ printf '\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x0
 
     let asset = resolve_host_asset().unwrap();
     let key_id = "srv-pres-key-1";
-    let signing_key = SigningKey::from_bytes(&[0x66_u8; 32]);
+    let signing_key_seed = [0x66_u8; 32];
     let mut ring = TrustedKeyRing::with_official_defaults();
-    ring.insert_verifying_key(key_id, signing_key.verifying_key());
+    ring.insert_verifying_key(
+        key_id,
+        ed25519_public_key_bytes_from_seed(&signing_key_seed),
+    );
 
     let zip_path = iso.base.join("runtime.zip");
     build_signed_v1_zip_fixture(
@@ -2612,7 +2614,7 @@ printf '\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x0
         "2026-06-22",
         &asset,
         key_id,
-        &signing_key,
+        &signing_key_seed,
         &zip_path,
     )
     .unwrap();
@@ -2751,8 +2753,8 @@ async fn server_telemetry_gates_langfuse_on_observability_enabled_and_honors_pac
 
     let langfuse_hits = Arc::new(AtomicUsize::new(0));
     let sentry_hits = Arc::new(AtomicUsize::new(0));
-    let posthog_payloads: Arc<parking_lot::Mutex<Vec<Value>>> =
-        Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let posthog_payloads: Arc<cowork_config::sync::Mutex<Vec<Value>>> =
+        Arc::new(cowork_config::sync::Mutex::new(Vec::new()));
 
     let lf_ref = Arc::clone(&langfuse_hits);
     let st_ref = Arc::clone(&sentry_hits);
@@ -3070,8 +3072,8 @@ fn span_attr_int(span: &Value, key: &str) -> Option<i64> {
 /// returns every span exported for it.
 async fn run_tool_then_answer_turn_spans(record_payloads: bool) -> Vec<Value> {
     let mut iso = IsolatedServerEnv::new("cowork-srv-model-call-spans-");
-    let otlp_bodies: Arc<parking_lot::Mutex<Vec<Value>>> =
-        Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let otlp_bodies: Arc<cowork_config::sync::Mutex<Vec<Value>>> =
+        Arc::new(cowork_config::sync::Mutex::new(Vec::new()));
     let otlp_ref = Arc::clone(&otlp_bodies);
 
     let mock_app = Router::new()
@@ -3431,8 +3433,8 @@ async fn langfuse_export_follows_live_observability_consent_changes() {
 #[tokio::test]
 async fn server_product_analytics_drops_events_for_invalid_installation_id() {
     let mut iso = IsolatedServerEnv::new("cowork-srv-ph-install-id-");
-    let posthog_payloads: Arc<parking_lot::Mutex<Vec<Value>>> =
-        Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let posthog_payloads: Arc<cowork_config::sync::Mutex<Vec<Value>>> =
+        Arc::new(cowork_config::sync::Mutex::new(Vec::new()));
     let ph_ref = Arc::clone(&posthog_payloads);
     let mock_app = Router::new()
         .route(

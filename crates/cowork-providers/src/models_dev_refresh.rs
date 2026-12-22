@@ -18,7 +18,7 @@ use cowork_config::models_dev::{
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, ETAG, IF_NONE_MATCH, USER_AGENT};
 
-use crate::sse::build_http_client;
+use crate::sse::{build_http_client, build_loopback_http_client};
 
 /// Overrides the catalog URL (tests and mirrors): must be `https://…` or a loopback `http://`.
 pub const MODELS_DEV_URL_ENV: &str = "COWORK_MODELS_DEV_URL";
@@ -40,6 +40,15 @@ pub enum ModelsDevRefreshOutcome {
     Failed(String),
 }
 
+fn is_loopback_host(parsed: &url::Url) -> bool {
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+        None => false,
+    }
+}
+
 fn is_allowed_catalog_url(raw: &str) -> bool {
     let Ok(parsed) = url::Url::parse(raw) else {
         return false;
@@ -49,14 +58,22 @@ fn is_allowed_catalog_url(raw: &str) -> bool {
     }
     match parsed.scheme() {
         "https" => parsed.host().is_some(),
-        "http" => match parsed.host() {
-            Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-            Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
-            Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
-            None => false,
-        },
+        "http" => is_loopback_host(&parsed),
         _ => false,
     }
+}
+
+fn uses_loopback_http_client(raw: &str) -> bool {
+    url::Url::parse(raw).is_ok_and(|parsed| is_loopback_host(&parsed))
+}
+
+fn build_catalog_client(url: &str) -> Result<reqwest::Client, String> {
+    let client = if uses_loopback_http_client(url) {
+        build_loopback_http_client()
+    } else {
+        build_http_client()
+    };
+    client.map_err(|e| e.to_string())
 }
 
 fn catalog_url(env: &HashMap<String, String>) -> String {
@@ -100,9 +117,10 @@ async fn fetch(
     env: &HashMap<String, String>,
     cached: Option<cowork_config::models_dev::ModelsDevSnapshot>,
 ) -> Result<ModelsDevRefreshOutcome, String> {
-    let client = build_http_client().map_err(|e| e.to_string())?;
+    let url = catalog_url(env);
+    let client = build_catalog_client(&url)?;
     let mut req = client
-        .get(catalog_url(env))
+        .get(url)
         .header(ACCEPT, "application/json")
         .header(USER_AGENT, "cowork-models-catalog")
         .timeout(FETCH_TIMEOUT);
@@ -244,5 +262,34 @@ mod tests {
             "{outcome:?}"
         );
         assert!(read_models_dev_cache_sync(&paths).is_none());
+    }
+
+    #[test]
+    fn loopback_catalog_urls_select_no_proxy_client() {
+        for loopback in [
+            "http://127.0.0.1:8080/api.json",
+            "https://127.0.0.1:8443/api.json",
+            "http://localhost:8080/api.json",
+            "http://LOCALHOST/api.json",
+            "http://[::1]:8080/api.json",
+            "https://[::1]/api.json",
+        ] {
+            assert!(
+                uses_loopback_http_client(loopback),
+                "expected loopback client for {loopback}"
+            );
+            assert!(build_catalog_client(loopback).is_ok(), "{loopback}");
+        }
+        for remote in [
+            MODELS_DEV_API_URL,
+            "https://localhost.attacker.example/api.json",
+            "https://127.0.0.2/api.json",
+            "https://[::ffff:127.0.0.1]/api.json",
+        ] {
+            assert!(
+                !uses_loopback_http_client(remote),
+                "expected standard client for {remote}"
+            );
+        }
     }
 }

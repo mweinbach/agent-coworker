@@ -48,7 +48,7 @@ fn canonical_temp_dir(prefix: &str) -> (TempDir, PathBuf) {
 /// `${sanitizeSegment(name)}-${sha256(path.resolve(root)).hex.slice(0, 16)}`
 /// (equivalent to `printf '%s' <path> | sha256sum | cut -c1-16`).
 fn ts_backup_key(sanitized_name: &str, resolved_root: &str) -> String {
-    let digest = hex::encode(Sha256::digest(resolved_root.as_bytes()));
+    let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(resolved_root.as_bytes()));
     format!("{sanitized_name}-{}", &digest[..16])
 }
 

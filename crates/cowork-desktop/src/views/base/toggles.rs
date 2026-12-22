@@ -27,7 +27,11 @@ pub fn segmented_control(control: SegmentedControl, k: &Kit) -> El {
         calm.motion.control = Spring::new(k.motion.control.duration, 0.0);
         control.build(&calm)
     };
-    row().shrink().child(segmented_groove(k, built))
+    row()
+        .shrink()
+        .max_w_full()
+        .min_w(0.0)
+        .child(segmented_groove(k, built).max_w_full().min_w(0.0))
 }
 
 /// Re-fills a built `rune_kit::SegmentedControl` with a soft groove so the selected pill (the

@@ -1,4 +1,4 @@
-import { create } from "zustand";
+import { create } from "../../lib/createStore";
 import { clearLegacyOfflineCache } from "../cowork/offlineCacheStorage";
 import { flushThreadOfflineCache, forgetDesktopOfflineCache } from "../cowork/threadStore";
 import type { RelayTrustedDesktop } from "../relay/relayTypes";
@@ -34,6 +34,19 @@ const INITIAL_CONNECTION_STATE: SecureTransportSnapshot = {
 };
 
 let pairingOperation = 0;
+const desktopOperationById = new Map<string, number>();
+
+function startDesktopOperation(macDeviceId: string): number {
+  const operation = ++pairingOperation;
+  desktopOperationById.set(macDeviceId, operation);
+  return operation;
+}
+
+function finishDesktopOperation(macDeviceId: string, operation: number): void {
+  if (desktopOperationById.get(macDeviceId) === operation) {
+    desktopOperationById.delete(macDeviceId);
+  }
+}
 
 export const usePairingStore = create<PairingStoreState>((set, get) => ({
   trustedMacs: [],
@@ -78,28 +91,37 @@ export const usePairingStore = create<PairingStoreState>((set, get) => ({
     set({ listenerCleanup: [] });
   },
   async connectWithQr(payload) {
-    const operation = ++pairingOperation;
-    const connectionState = await defaultSecureTransportClient.connectFromQrPayload(payload);
-    if (operation !== pairingOperation) return;
-    if (get().listenerCleanup.length === 0)
-      set({
-        trustedMacs: connectionState.trustedDesktops,
-        connectionState,
-      });
+    const operation = startDesktopOperation(payload.identityPub);
+    try {
+      const connectionState = await defaultSecureTransportClient.connectFromQrPayload(payload);
+      if (operation !== pairingOperation) return;
+      if (get().listenerCleanup.length === 0)
+        set({
+          trustedMacs: connectionState.trustedDesktops,
+          connectionState,
+        });
 
-    if (connectionState.status === "error") {
-      throw new Error(connectionState.lastError || "Failed to pair with desktop.");
+      if (connectionState.status === "error") {
+        throw new Error(connectionState.lastError || "Failed to pair with desktop.");
+      }
+    } finally {
+      finishDesktopOperation(payload.identityPub, operation);
     }
   },
   async reconnectTrusted(macDeviceId) {
-    const operation = ++pairingOperation;
-    const connectionState = await defaultSecureTransportClient.reconnectTrustedDesktop(macDeviceId);
-    if (operation !== pairingOperation) return;
-    if (get().listenerCleanup.length === 0)
-      set({
-        trustedMacs: connectionState.trustedDesktops,
-        connectionState,
-      });
+    const operation = startDesktopOperation(macDeviceId);
+    try {
+      const connectionState =
+        await defaultSecureTransportClient.reconnectTrustedDesktop(macDeviceId);
+      if (operation !== pairingOperation) return;
+      if (get().listenerCleanup.length === 0)
+        set({
+          trustedMacs: connectionState.trustedDesktops,
+          connectionState,
+        });
+    } finally {
+      finishDesktopOperation(macDeviceId, operation);
+    }
   },
   async disconnect() {
     const operation = ++pairingOperation;
@@ -112,17 +134,23 @@ export const usePairingStore = create<PairingStoreState>((set, get) => ({
       });
   },
   async forgetTrustedMac(macDeviceId) {
-    const operation = ++pairingOperation;
-    await flushThreadOfflineCache();
-    await clearLegacyOfflineCache(macDeviceId);
-    if (operation !== pairingOperation) return;
-    const connectionState = await defaultSecureTransportClient.forgetTrustedDesktop(macDeviceId);
-    await forgetDesktopOfflineCache(macDeviceId);
-    if (operation !== pairingOperation) return;
-    if (get().listenerCleanup.length === 0)
-      set({
-        trustedMacs: connectionState.trustedDesktops,
-        connectionState,
-      });
+    const operation = startDesktopOperation(macDeviceId);
+    try {
+      await flushThreadOfflineCache();
+      if (desktopOperationById.get(macDeviceId) !== operation) return;
+      await clearLegacyOfflineCache(macDeviceId);
+      if (desktopOperationById.get(macDeviceId) !== operation) return;
+      const connectionState = await defaultSecureTransportClient.forgetTrustedDesktop(macDeviceId);
+      if (desktopOperationById.get(macDeviceId) !== operation) return;
+      await forgetDesktopOfflineCache(macDeviceId);
+      if (operation !== pairingOperation) return;
+      if (get().listenerCleanup.length === 0)
+        set({
+          trustedMacs: connectionState.trustedDesktops,
+          connectionState,
+        });
+    } finally {
+      finishDesktopOperation(macDeviceId, operation);
+    }
   },
 }));

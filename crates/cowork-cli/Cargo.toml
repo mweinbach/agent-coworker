@@ -6,6 +6,9 @@ license-file.workspace = true
 publish = false
 description = "Standalone native Rust interactive terminal REPL (`cowork` binary) and headless CLI client."
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "cowork"
 path = "src/main.rs"
@@ -13,7 +16,6 @@ test = false
 
 [dependencies]
 anyhow.workspace = true
-clap.workspace = true
 cowork-config.workspace = true
 cowork-protocol.workspace = true
 cowork-sandbox.workspace = true
@@ -21,7 +23,6 @@ cowork-server.workspace = true
 cowork-tools.workspace = true
 futures-util.workspace = true
 rustyline.workspace = true
-rpassword = "7"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -29,7 +30,13 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 uuid.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [dev-dependencies]
-axum.workspace = true
+axum = { workspace = true, features = ["json"] }
 tempfile.workspace = true
 url.workspace = true

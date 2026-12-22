@@ -37,9 +37,30 @@ use crate::google_reasoning::{
     GoogleApiThinkingHint, apply_google_reasoning_metadata, extract_google_api_model_thinking,
     google_api_hint_from_runtime_options, resolve_google_model_reasoning,
 };
-use crate::sse::build_http_client;
+use crate::sse::{
+    build_http_client, client_for_endpoint, read_body_limited, validate_provider_endpoint_url,
+};
 
 const DEFAULT_DISCOVERY_TIMEOUT_MS: u64 = 10_000;
+const MAX_CATALOG_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+async fn read_catalog_json(resp: reqwest::Response) -> Result<Value, String> {
+    let body = read_body_limited(resp, MAX_CATALOG_RESPONSE_BYTES).await?;
+    serde_json::from_slice(&body).map_err(|e| e.to_string())
+}
+
+fn resolve_bedrock_discovery_client(
+    default_client: &reqwest::Client,
+    base_url_override: Option<&str>,
+) -> Result<reqwest::Client, String> {
+    match base_url_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(override_url) => {
+            validate_provider_endpoint_url(override_url)?;
+            client_for_endpoint(override_url, default_client).map_err(|e| e.message)
+        }
+        None => Ok(default_client.clone()),
+    }
+}
 
 /// `ProviderCatalogModelEntry::runtime_options` key recording a model's compaction mode when
 /// enabled (`"auto"`; omitted when `"disabled"`).
@@ -533,6 +554,21 @@ fn static_reasoning_for_supported(
     })
 }
 
+fn stamp_google_built_in_reasoning(
+    runtime_options: &mut Option<Map<String, Value>>,
+    model_id: &str,
+    reasoning: &Option<ProviderCatalogReasoning>,
+) {
+    if reasoning.is_none()
+        && cowork_config::models_dev::model_capabilities(ProviderName::Google, model_id)
+            .is_some_and(|c| c.supports_reasoning)
+    {
+        runtime_options
+            .get_or_insert_with(Map::new)
+            .insert("reasoningSupported".to_string(), Value::Bool(true));
+    }
+}
+
 fn static_catalog_entry(
     provider: ProviderName,
     all: &[SupportedModel],
@@ -560,6 +596,7 @@ fn static_catalog_entry(
             let reasoning = if provider == ProviderName::Google {
                 let resolved = resolve_google_model_reasoning(paths, google_base_url, &m.id, None);
                 apply_google_reasoning_metadata(&mut runtime_options, &resolved, None);
+                stamp_google_built_in_reasoning(&mut runtime_options, &m.id, &resolved.reasoning);
                 resolved.reasoning
             } else {
                 static_reasoning_for_supported(m, paths, google_base_url)
@@ -732,7 +769,9 @@ async fn discover_api_models_http(
             format!("{raw_endpoint}/v1beta/models")
         };
         let url = format!("{endpoint}?pageSize=1000");
-        let resp = client
+        validate_provider_endpoint_url(&url)?;
+        let req_client = client_for_endpoint(&url, client).map_err(|e| e.message)?;
+        let resp = req_client
             .get(&url)
             .header(ACCEPT, "application/json")
             .header("x-goog-api-key", key)
@@ -743,7 +782,7 @@ async fn discover_api_models_http(
         if !resp.status().is_success() {
             return Err(format!("google model list failed: {}", resp.status()));
         }
-        let payload: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let payload = read_catalog_json(resp).await?;
         let mut models = Vec::new();
         for rec in extract_records_from_payload(&payload) {
             let Some(raw_name) = rec
@@ -834,6 +873,8 @@ async fn discover_api_models_http(
         } else {
             format!("{raw_endpoint}/v1/models")
         };
+        validate_provider_endpoint_url(&endpoint)?;
+        let req_client = client_for_endpoint(&endpoint, client).map_err(|e| e.message)?;
         let is_oauth = key.contains("sk-ant-oat");
         let mut models = Vec::new();
         let mut after_id: Option<String> = None;
@@ -845,7 +886,7 @@ async fn discover_api_models_http(
                 ),
                 None => format!("{endpoint}?limit=100"),
             };
-            let mut req = client
+            let mut req = req_client
                 .get(&url)
                 .header(ACCEPT, "application/json")
                 .header("anthropic-version", "2023-06-01")
@@ -861,7 +902,7 @@ async fn discover_api_models_http(
             if !resp.status().is_success() {
                 return Err(format!("anthropic model list failed: {}", resp.status()));
             }
-            let payload: Value = resp.json().await.map_err(|e| e.to_string())?;
+            let payload = read_catalog_json(resp).await?;
             for rec in extract_records_from_payload(&payload) {
                 let Some(model_id) = rec.get("id").and_then(Value::as_str) else {
                     continue;
@@ -935,12 +976,15 @@ async fn discover_api_models_http(
 
     let base_url = base_url_override
         .unwrap_or_else(|| default_discovery_base_url(provider))
+        .trim()
         .trim_end_matches('/');
     let url = if base_url.ends_with("/models") {
         base_url.to_string()
     } else {
         format!("{base_url}/models")
     };
+    validate_provider_endpoint_url(&url)?;
+    let req_client = client_for_endpoint(&url, client).map_err(|e| e.message)?;
 
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
@@ -953,7 +997,7 @@ async fn discover_api_models_http(
         }
     }
 
-    let resp = client
+    let resp = req_client
         .get(&url)
         .headers(headers)
         .timeout(timeout)
@@ -968,7 +1012,7 @@ async fn discover_api_models_http(
         ));
     }
 
-    let payload: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let payload = read_catalog_json(resp).await?;
     let mut models = Vec::new();
     for rec in extract_records_from_payload(&payload) {
         let Some(model_id) = rec
@@ -1063,6 +1107,7 @@ async fn discover_lmstudio_models_read_only(
 ) -> Result<ModelDiscoveryResult, String> {
     let mut lm_opts = resolve_lmstudio_options(&HashMap::new(), None, api_key);
     let normalized = crate::chat_completions::normalize_lmstudio_base_url(Some(base_url));
+    validate_provider_endpoint_url(&normalized)?;
     lm_opts.inference_base_url = format!("{normalized}/v1");
     lm_opts.api_base_url = format!("{normalized}/api/v1");
     lm_opts.base_url = normalized.clone();
@@ -1076,7 +1121,8 @@ async fn discover_lmstudio_models_read_only(
         headers.insert(AUTHORIZATION, hv);
     }
 
-    let v1_resp = client
+    let v1_client = client_for_endpoint(&v1_url, client).map_err(|e| e.message)?;
+    let v1_resp = v1_client
         .get(&v1_url)
         .headers(headers)
         .timeout(timeout.min(Duration::from_millis(2_500)))
@@ -1125,7 +1171,7 @@ async fn discover_lmstudio_models_read_only(
         ));
     }
 
-    let payload: Value = v1_resp.json().await.map_err(|e| e.to_string())?;
+    let payload = read_catalog_json(v1_resp).await?;
     let mut raw_ids = Vec::new();
     for rec in extract_records_from_payload(&payload) {
         let Some(id) = rec
@@ -1285,6 +1331,11 @@ fn catalog_entry_from_discovery(
                 api_hint.as_ref(),
             );
             apply_google_reasoning_metadata(&mut runtime_options, &resolved, api_hint.as_ref());
+            stamp_google_built_in_reasoning(
+                &mut runtime_options,
+                &resolved_id,
+                &resolved.reasoning,
+            );
             resolved.reasoning
         } else {
             dm.reasoning
@@ -1353,6 +1404,19 @@ fn catalog_entry_from_discovery(
                 (&b.id, &b.display_name, b.description.as_deref()),
                 &supported_by_id,
             )
+        });
+    } else if !matches!(
+        provider,
+        ProviderName::Bedrock | ProviderName::CodexCli | ProviderName::AntigravityAcp
+    ) {
+        let default_id = discovered_default.as_deref().or(static_default.as_deref());
+        models.sort_by(|a, b| {
+            let a_is_default = default_id == Some(a.id.as_str());
+            let b_is_default = default_id == Some(b.id.as_str());
+            (!a_is_default)
+                .cmp(&!b_is_default)
+                .then_with(|| locale_compare_ids(&a.display_name, &b.display_name))
+                .then_with(|| locale_compare_ids(&a.id, &b.id))
         });
     }
 
@@ -1460,6 +1524,7 @@ fn merge_custom_models_and_preferences(
             {
                 let resolved = resolve_google_model_reasoning(paths, google_base_url, &cm.id, None);
                 apply_google_reasoning_metadata(&mut runtime_options, &resolved, None);
+                stamp_google_built_in_reasoning(&mut runtime_options, &cm.id, &resolved.reasoning);
                 resolved.reasoning
             } else {
                 None
@@ -1604,8 +1669,12 @@ async fn client_logins(
     store: &ConnectionStore,
     workspace_roots: &[PathBuf],
     refresh: bool,
+    only_provider: Option<ProviderName>,
 ) -> HashMap<ProviderName, crate::native_login::Client> {
     let check = |provider| async move {
+        if only_provider.is_some_and(|target| target != provider) {
+            return None;
+        }
         if resolve_provider_api_key(provider, Some(store), &opts.env).is_some() {
             return None;
         }
@@ -1643,13 +1712,28 @@ pub async fn build_provider_catalog_for_workspaces(
     opts: &CatalogBuildOptions,
     workspace_roots: &[PathBuf],
 ) -> ProviderCatalogPayload {
+    build_provider_catalog_for_workspaces_scoped(opts, workspace_roots, None).await
+}
+
+pub async fn build_provider_catalog_for_workspaces_scoped(
+    opts: &CatalogBuildOptions,
+    workspace_roots: &[PathBuf],
+    only_provider: Option<ProviderName>,
+) -> ProviderCatalogPayload {
     let built_in_dir = opts.built_in_dir.as_path();
     let paths: AiCoworkerPaths = get_ai_coworker_paths(Some(&opts.homedir), &opts.env);
     let store = read_connection_store(&paths)
         .await
         .unwrap_or_else(|_| ConnectionStore::empty());
     let (logins, custom_store, prefs_store) = tokio::join!(
-        client_logins(opts, &paths, &store, workspace_roots, opts.refresh),
+        client_logins(
+            opts,
+            &paths,
+            &store,
+            workspace_roots,
+            opts.refresh,
+            only_provider
+        ),
         async {
             read_custom_model_store(&paths)
                 .await
@@ -1681,7 +1765,118 @@ pub async fn build_provider_catalog_for_workspaces(
 
     let provider_results = join_all(ProviderName::ALL.into_iter().map(|provider| async move {
         let builtin_models = load_builtin_models_for(built_in_dir, provider);
-        let (raw_entry, is_connected) = match provider {
+        let (raw_entry, is_connected) = if only_provider.is_some_and(|target| target != provider) {
+            let has_saved = store.services.get(&provider).is_some_and(|e| {
+                matches!(e.mode, ConnectionMode::ApiKey | ConnectionMode::Oauth)
+            });
+            match provider {
+                ProviderName::Lmstudio => {
+                    let lm_opts = lmstudio_catalog_endpoint(opts, store);
+                    let cached =
+                        read_model_discovery_cache(paths, provider, Some(&lm_opts.cache_scope()))
+                            .await;
+                    let entry = match cached {
+                        Some(c) => catalog_entry_from_discovery(
+                            &builtin_models,
+                            provider,
+                            &cache_to_discovery(&c),
+                            None,
+                            None,
+                            Some(paths),
+                            google_base_url,
+                        ),
+                        None => static_catalog_entry(
+                            provider,
+                            &builtin_models,
+                            Some(paths),
+                            google_base_url,
+                        ),
+                    };
+                    let is_conn = lm_opts.api_key.is_some() || !entry.models.is_empty();
+                    (entry, is_conn)
+                }
+                ProviderName::Bedrock => (
+                    static_catalog_entry(provider, &builtin_models, Some(paths), google_base_url),
+                    has_saved,
+                ),
+                ProviderName::CodexCli => {
+                    let cached = read_model_discovery_cache(paths, provider, None).await;
+                    let entry = match cached {
+                        Some(c) => catalog_entry_from_discovery(
+                            &builtin_models,
+                            provider,
+                            &cache_to_discovery(&c),
+                            None,
+                            None,
+                            Some(paths),
+                            google_base_url,
+                        ),
+                        None => static_catalog_entry(
+                            provider,
+                            &builtin_models,
+                            Some(paths),
+                            google_base_url,
+                        ),
+                    };
+                    let is_conn = paths.codex_auth_dir.join("auth.json").is_file()
+                        || has_saved
+                        || crate::native_login::cached(provider, &paths.root_dir, &opts.env);
+                    (entry, is_conn)
+                }
+                ProviderName::AntigravityAcp => {
+                    let api_key = resolve_provider_api_key(provider, Some(store), &opts.env);
+                    let adc = api_key.is_none() && antigravity_adc_requested(&opts.env);
+                    let cached = read_model_discovery_cache(paths, provider, None).await;
+                    let entry = match cached {
+                        Some(c) => catalog_entry_from_discovery(
+                            &builtin_models,
+                            provider,
+                            &cache_to_discovery(&c),
+                            None,
+                            None,
+                            Some(paths),
+                            google_base_url,
+                        ),
+                        None => static_catalog_entry(
+                            provider,
+                            &builtin_models,
+                            Some(paths),
+                            google_base_url,
+                        ),
+                    };
+                    let is_conn = api_key.is_some()
+                        || adc
+                        || has_saved
+                        || crate::native_login::cached(provider, &paths.root_dir, &opts.env);
+                    (entry, is_conn)
+                }
+                _ => {
+                    let cached = read_model_discovery_cache(paths, provider, None).await;
+                    let entry = match cached {
+                        Some(c) => catalog_entry_from_discovery(
+                            &builtin_models,
+                            provider,
+                            &cache_to_discovery(&c),
+                            None,
+                            None,
+                            Some(paths),
+                            google_base_url,
+                        ),
+                        None => static_catalog_entry(
+                            provider,
+                            &builtin_models,
+                            Some(paths),
+                            google_base_url,
+                        ),
+                    };
+                    let is_conn = has_configured_credentials(provider, store, &opts.env)
+                        || (provider == ProviderName::ClaudeSdk
+                            && crate::native_login::cached(provider, &paths.root_dir, &opts.env));
+                    (entry, is_conn)
+                }
+            }
+        } else {
+            match provider {
             ProviderName::Lmstudio => {
                 let lm_opts = lmstudio_catalog_endpoint(opts, store);
                 let scope = lm_opts.cache_scope();
@@ -1800,7 +1995,15 @@ pub async fn build_provider_catalog_for_workspaces(
                             .get(&ProviderName::Bedrock)
                             .map(String::as_str)
                             .filter(|u| !u.to_ascii_lowercase().contains("bedrock-runtime."));
-                        match discover_bedrock_models(client, &auth, base_ov).await {
+                        let bedrock_res = match resolve_bedrock_discovery_client(client, base_ov) {
+                            Ok(bedrock_client) => {
+                                discover_bedrock_models(&bedrock_client, &auth, base_ov).await
+                            }
+                            Err(msg) => {
+                                Err(cowork_inference::ProviderTransportError::protocol(msg))
+                            }
+                        };
+                        match bedrock_res {
                             Ok(models) => {
                                 let disc = ModelDiscoveryResult {
                                     provider,
@@ -2468,6 +2671,7 @@ pub async fn build_provider_catalog_for_workspaces(
                 };
                 (entry, has_creds)
             }
+        }
         };
 
         let finalized = merge_custom_models_and_preferences(
@@ -2699,6 +2903,14 @@ fn build_saved_api_key_masks(
         {
             out.insert("parallel_api_key".into(), mask_api_key(par));
         }
+        if let Some(pplx) = tools
+            .perplexity
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.insert("perplexity_api_key".into(), mask_api_key(pplx));
+        }
     }
     (!out.is_empty()).then_some(out)
 }
@@ -2741,7 +2953,7 @@ pub async fn build_provider_statuses_for_workspaces(
     let store = read_connection_store(&paths)
         .await
         .unwrap_or_else(|_| ConnectionStore::empty());
-    let logins = client_logins(opts, &paths, &store, workspace_roots, true).await;
+    let logins = client_logins(opts, &paths, &store, workspace_roots, true, None).await;
     let checked_at = Utc::now().to_rfc3339();
     let client = build_http_client().expect("rustls HTTP client");
     let timeout = Duration::from_millis(
@@ -2838,7 +3050,10 @@ pub async fn build_provider_statuses_for_workspaces(
                         .get(&ProviderName::Bedrock)
                         .map(String::as_str)
                         .filter(|u| !u.to_ascii_lowercase().contains("bedrock-runtime."));
-                    if let Ok(models) = discover_bedrock_models(&client, &auth, base_ov).await {
+                    if let Ok(bedrock_client) = resolve_bedrock_discovery_client(&client, base_ov)
+                        && let Ok(models) =
+                            discover_bedrock_models(&bedrock_client, &auth, base_ov).await
+                    {
                         verified = true;
                         let scope = compute_bedrock_auth_fingerprint(&auth);
                         let _ = write_model_discovery_cache(
@@ -3300,5 +3515,133 @@ mod google_catalog_tests {
                 .and_then(Value::as_str),
             Some("legacy-unsupported")
         );
+    }
+
+    #[tokio::test]
+    async fn catalog_discovery_rejects_invalid_endpoints_and_accepts_loopback() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let app = axum::Router::new().fallback(move || {
+            let hits = Arc::clone(&hits_clone);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (
+                    axum::http::StatusCode::OK,
+                    axum::Json(serde_json::json!({ "data": [], "models": [] })),
+                )
+            }
+        });
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let proxied_client = reqwest::Client::builder()
+            .use_rustls_tls()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
+            .build()
+            .unwrap();
+        let timeout = Duration::from_secs(2);
+        let userinfo_url = format!("http://user:pass@127.0.0.1:{port}/v1");
+
+        for provider in [
+            ProviderName::Google,
+            ProviderName::Anthropic,
+            ProviderName::Openai,
+        ] {
+            for bad in [
+                "http://api.example.com/v1",
+                "http://127.0.0.2:8080/v1",
+                userinfo_url.as_str(),
+                "https://user:pass@api.example.com/v1",
+            ] {
+                assert!(
+                    discover_api_models_http(
+                        &proxied_client,
+                        &[],
+                        provider,
+                        Some("test-key"),
+                        Some(bad),
+                        timeout,
+                        None,
+                    )
+                    .await
+                    .is_err(),
+                    "{provider:?} {bad}"
+                );
+            }
+        }
+        for bad in [
+            "http://192.168.1.20:1234",
+            userinfo_url.as_str(),
+            "ftp://127.0.0.1:1234",
+        ] {
+            assert!(
+                discover_lmstudio_models_read_only(&proxied_client, bad, Some("test-key"), timeout)
+                    .await
+                    .is_err(),
+                "{bad}"
+            );
+            assert!(
+                resolve_bedrock_discovery_client(&proxied_client, Some(bad)).is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let loopback_base = format!("http://127.0.0.1:{port}");
+        let loopback_v1 = format!("http://127.0.0.1:{port}/v1");
+        for (provider, url) in [
+            (ProviderName::Google, loopback_base.as_str()),
+            (ProviderName::Anthropic, loopback_base.as_str()),
+            (ProviderName::Openai, loopback_v1.as_str()),
+        ] {
+            assert!(
+                discover_api_models_http(
+                    &proxied_client,
+                    &[],
+                    provider,
+                    Some("test-key"),
+                    Some(url),
+                    timeout,
+                    None,
+                )
+                .await
+                .is_ok(),
+                "{provider:?}"
+            );
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        assert!(
+            discover_lmstudio_models_read_only(
+                &proxied_client,
+                &loopback_base,
+                Some("test-key"),
+                timeout,
+            )
+            .await
+            .is_ok()
+        );
+        assert!(hits.load(Ordering::SeqCst) >= 4);
+
+        let bedrock_client =
+            resolve_bedrock_discovery_client(&proxied_client, Some(&loopback_base)).unwrap();
+        assert_eq!(
+            bedrock_client
+                .get(&loopback_base)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(resolve_bedrock_discovery_client(&proxied_client, None).is_ok());
+
+        server.abort();
     }
 }

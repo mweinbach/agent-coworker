@@ -57,10 +57,22 @@ impl Compaction {
         let kept = prefix
             .iter()
             .filter(|m| !matches!(m.role, MessageRole::Assistant | MessageRole::Tool));
+        let tail_starts_with_thinking_assistant = tail.first().is_some_and(|m| {
+            m.role == MessageRole::Assistant
+                && m.content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::Thinking { .. }))
+        });
+        let mut summary = snapshot.summary.clone();
+        if tail_starts_with_thinking_assistant && summary.role == MessageRole::Assistant {
+            // Avoid merging a plain-text assistant summary ahead of an assistant message holding
+            // thinking/redacted_thinking blocks (Anthropic rejects `[text, thinking, ...]`).
+            summary.role = MessageRole::User;
+        }
         Cow::Owned(
-            kept.chain(std::iter::once(&snapshot.summary))
-                .chain(tail)
-                .cloned()
+            kept.cloned()
+                .chain(std::iter::once(summary))
+                .chain(tail.iter().cloned())
                 .collect(),
         )
     }
@@ -228,6 +240,57 @@ mod tests {
         message.role = MessageRole::Assistant;
         message.stop_reason = Some(StopReason::Length);
         assert!(validated_summary(&message).is_none());
+    }
+
+    #[test]
+    fn view_flips_summary_role_only_before_thinking_assistant_tail() {
+        use cowork_inference::ProviderOpaqueMeta;
+
+        let mut raw_summary = new_user_text_message("handoff");
+        raw_summary.role = MessageRole::Assistant;
+        let summary = validated_summary(&raw_summary).expect("valid summary");
+        assert_eq!(summary.role, MessageRole::Assistant);
+
+        let state = Compaction {
+            active: Some(Snapshot {
+                through: 1,
+                summary,
+            }),
+            ..Compaction::default()
+        };
+
+        let user = new_user_text_message("task");
+        let mut plain_assistant = new_user_text_message("next");
+        plain_assistant.role = MessageRole::Assistant;
+        let plain_history = [user.clone(), plain_assistant];
+        let plain_view = state.view(&plain_history);
+        assert_eq!(plain_view[1].role, MessageRole::Assistant);
+
+        for redacted in [false, true] {
+            let mut thinking_assistant = new_user_text_message("next");
+            thinking_assistant.role = MessageRole::Assistant;
+            thinking_assistant.content.insert(
+                0,
+                ContentBlock::Thinking {
+                    text: "thought".to_owned(),
+                    summary: None,
+                    redacted,
+                    signature: Some("sig".to_owned()),
+                    provider_meta: ProviderOpaqueMeta::default(),
+                },
+            );
+            let thinking_history = [user.clone(), thinking_assistant];
+            let thinking_view = state.view(&thinking_history);
+            assert_eq!(thinking_view[1].role, MessageRole::User);
+        }
+
+        // The stored snapshot remains `Assistant` when a subsequent tail does not start with thinking.
+        let user_tail_history = [user.clone(), new_user_text_message("steer")];
+        assert_eq!(
+            state.view(&user_tail_history)[1].role,
+            MessageRole::Assistant
+        );
+        assert_eq!(state.view(&[user])[1].role, MessageRole::Assistant);
     }
 
     #[tokio::test]

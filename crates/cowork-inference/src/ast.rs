@@ -327,7 +327,7 @@ pub fn sanitize_tool_call_id_segment(
 
     let mut hasher = Sha256::new();
     hasher.update(hash_source.as_bytes());
-    let digest = hex::encode(hasher.finalize());
+    let digest = data_encoding::HEXLOWER.encode(&hasher.finalize());
     let hash_suffix = &digest[..TOOL_CALL_ID_HASH_HEX_LEN.min(digest.len())];
 
     let mut cleaned: String = raw

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_harness::tasks::{
     ArtifactBlobInput, ArtifactComparisonService, ArtifactPreviewService,
     CaptureArtifactVersionRequest, RegisterArtifactRequest, RestoreArtifactVersionRequest,
@@ -18,7 +19,6 @@ use cowork_storage::{
     TaskDirectiveQuestionOptionInput, TaskQuestionUrgency, TaskRecord, TaskReviewVerdict,
     TaskStatus, WorkItemStatus, parse_and_validate_task_creation_input,
 };
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zip::ZipWriter;

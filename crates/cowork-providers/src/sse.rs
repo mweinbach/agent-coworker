@@ -1,9 +1,10 @@
 use std::collections::HashMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 use std::time::Duration;
 
+use cowork_config::sse::SseParser;
 use cowork_inference::ProviderTransportError;
-use eventsource_stream::Eventsource;
 use futures_util::{Stream, StreamExt};
 use reqwest::header::{CONTENT_TYPE, HeaderMap};
 use serde_json::Value;
@@ -41,7 +42,9 @@ struct ProxyEnvKey {
     https_proxy: Option<String>,
     https_proxy_lower: Option<String>,
     all_proxy: Option<String>,
+    all_proxy_lower: Option<String>,
     no_proxy: Option<String>,
+    no_proxy_lower: Option<String>,
 }
 
 impl ProxyEnvKey {
@@ -52,13 +55,17 @@ impl ProxyEnvKey {
             https_proxy: std::env::var("HTTPS_PROXY").ok(),
             https_proxy_lower: std::env::var("https_proxy").ok(),
             all_proxy: std::env::var("ALL_PROXY").ok(),
+            all_proxy_lower: std::env::var("all_proxy").ok(),
             no_proxy: std::env::var("NO_PROXY").ok(),
+            no_proxy_lower: std::env::var("no_proxy").ok(),
         }
     }
 }
 
-static SHARED_HTTP_CLIENT: parking_lot::Mutex<Option<(ProxyEnvKey, reqwest::Client)>> =
-    parking_lot::Mutex::new(None);
+static SHARED_HTTP_CLIENT: cowork_config::sync::Mutex<Option<(ProxyEnvKey, reqwest::Client)>> =
+    cowork_config::sync::Mutex::new(None);
+static SHARED_LOOPBACK_HTTP_CLIENT: cowork_config::sync::Mutex<Option<reqwest::Client>> =
+    cowork_config::sync::Mutex::new(None);
 
 fn pooled_http_client(
     cache: &mut Option<(ProxyEnvKey, reqwest::Client)>,
@@ -95,6 +102,93 @@ pub fn build_http_client() -> Result<reqwest::Client, ProviderTransportError> {
     pooled_http_client(&mut SHARED_HTTP_CLIENT.lock(), key, new_http_client)
 }
 
+fn new_loopback_http_client() -> Result<reqwest::Client, ProviderTransportError> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .use_rustls_tls()
+        .redirect(same_origin_redirect_policy())
+        .tcp_keepalive(Duration::from_secs(30))
+        .build()
+        .map_err(|err| {
+            ProviderTransportError::network(format!("Failed to build loopback HTTP client: {err}"))
+        })
+}
+
+/// Builds (or reuses) the shared pooled HTTP client configured with `.no_proxy()` for loopback
+/// provider endpoints so host proxy settings never intercept local traffic.
+pub(crate) fn build_loopback_http_client() -> Result<reqwest::Client, ProviderTransportError> {
+    let mut cache = SHARED_LOOPBACK_HTTP_CLIENT.lock();
+    if let Some(client) = cache.as_ref() {
+        return Ok(client.clone());
+    }
+    let client = new_loopback_http_client()?;
+    *cache = Some(client.clone());
+    Ok(client)
+}
+
+/// Returns `true` when `url`'s host is strictly `127.0.0.1`, `::1`, or `localhost`
+/// (case-insensitively).
+pub(crate) fn is_strict_loopback_url(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+/// Validates a provider endpoint URL before sending credentials: trims whitespace, rejects control
+/// characters and embedded userinfo, requires `http(s)`, and allows cleartext `http` only for
+/// strictly loopback hosts (`127.0.0.1`, `::1`, or `localhost`).
+pub(crate) fn validate_provider_endpoint_url(raw: &str) -> Result<url::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Provider endpoint URL must not be empty".to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("Provider endpoint URL must not contain control characters".to_string());
+    }
+    let parsed =
+        url::Url::parse(trimmed).map_err(|err| format!("Invalid provider endpoint URL: {err}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Provider endpoint URL must not include embedded credentials".to_string());
+    }
+    match parsed.scheme() {
+        "https" if parsed.has_host() => Ok(parsed),
+        "http" if is_strict_loopback_url(&parsed) => Ok(parsed),
+        "http" => Err(
+            "Provider endpoint URL must use https:// (or http:// on localhost, 127.0.0.1, or ::1)"
+                .to_string(),
+        ),
+        _ => Err("Provider endpoint URL must use https:// or http://".to_string()),
+    }
+}
+
+/// Returns the shared loopback (`.no_proxy()`) HTTP client when `url` targets a strictly loopback
+/// host, otherwise clones `default_client`.
+pub(crate) fn client_for_endpoint(
+    url: &str,
+    default_client: &reqwest::Client,
+) -> Result<reqwest::Client, ProviderTransportError> {
+    if url::Url::parse(url.trim()).is_ok_and(|parsed| is_strict_loopback_url(&parsed)) {
+        build_loopback_http_client()
+    } else {
+        Ok(default_client.clone())
+    }
+}
+
+/// Returns the shared loopback (`.no_proxy()`) HTTP client when `url` targets a strictly loopback
+/// host, otherwise the shared pooled default HTTP client.
+pub(crate) fn build_http_client_for_url(
+    url: &str,
+) -> Result<reqwest::Client, ProviderTransportError> {
+    if url::Url::parse(url.trim()).is_ok_and(|parsed| is_strict_loopback_url(&parsed)) {
+        build_loopback_http_client()
+    } else {
+        build_http_client()
+    }
+}
+
 /// Sends `request` and waits for the response headers, failing with a timeout error when they do
 /// not arrive within `header_timeout` (connect + TLS + request upload + response headers).
 ///
@@ -117,7 +211,7 @@ pub async fn send_with_header_timeout(
 }
 
 /// Sends a JSON `POST` request and converts a `2xx` response body into a streaming `BoxedSseStream`
-/// via `eventsource-stream`. Non-`2xx` responses capture HTTP headers (`retry-after`,
+/// via [`SseParser`]. Non-`2xx` responses capture HTTP headers (`retry-after`,
 /// `retry-after-ms`, `x-should-retry`) and extract vendor error messages cleanly.
 ///
 /// `header_timeout` bounds only the wait for response headers (see [`send_with_header_timeout`]);
@@ -178,43 +272,80 @@ pub(crate) async fn read_body_capped(response: reqwest::Response, limit: usize) 
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-/// Decodes a byte stream into SSE frames. Bytes go through [`LossyUtf8Decoder`] first:
-/// `eventsource-stream` buffers everything after an invalid UTF-8 byte forever, stalling the
-/// stream, whereas the SSE spec decodes the body with UTF-8 decode (invalid bytes become U+FFFD).
+/// Reads `response`'s body into bytes, failing if reading fails or the body exceeds `max_bytes`.
+pub(crate) async fn read_body_limited(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(format!("response body exceeded {max_bytes}-byte limit"));
+    }
+    let mut buf = Vec::new();
+    let mut body = response.bytes_stream();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|err| err.to_string())?;
+        if chunk.len() > max_bytes.saturating_sub(buf.len()) {
+            return Err(format!("response body exceeded {max_bytes}-byte limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Decodes a byte stream into SSE frames using [`LossyUtf8Decoder`] (WHATWG UTF-8 decode: invalid
+/// bytes become U+FFFD instead of stalling) and [`SseParser`] (strips at most one leading BOM).
 fn sse_frames<S, B, E>(bytes: S) -> BoxedSseStream
 where
     S: Stream<Item = Result<B, E>> + Send + 'static,
     B: AsRef<[u8]>,
     E: std::fmt::Display + 'static,
 {
-    let decoded = futures_util::stream::unfold(
-        (Box::pin(bytes), LossyUtf8Decoder::default(), false),
-        |(mut bytes, mut decoder, done)| async move {
-            if done {
-                return None;
-            }
-            match bytes.next().await {
-                Some(Ok(chunk)) => {
-                    let text = decoder.decode(chunk.as_ref());
-                    Some((Ok(text), (bytes, decoder, false)))
+    Box::pin(futures_util::stream::unfold(
+        (
+            Box::pin(bytes),
+            LossyUtf8Decoder::default(),
+            SseParser::new(),
+            false,
+        ),
+        |(mut bytes, mut decoder, mut parser, mut done)| async move {
+            loop {
+                if let Some(ev) = parser.pop_event() {
+                    return Some((
+                        Ok(SseFrame {
+                            event: ev.event,
+                            data: ev.data,
+                        }),
+                        (bytes, decoder, parser, done),
+                    ));
                 }
-                Some(Err(err)) => Some((Err(err), (bytes, decoder, false))),
-                None => {
-                    let tail = decoder.finish();
-                    Some((Ok(tail), (bytes, decoder, true)))
+                if done {
+                    return None;
+                }
+                match bytes.next().await {
+                    Some(Ok(chunk)) => {
+                        let text = decoder.decode(chunk.as_ref());
+                        parser.push(&text);
+                    }
+                    Some(Err(err)) => {
+                        return Some((
+                            Err(ProviderTransportError::network(format!(
+                                "SSE stream decode error: {err}"
+                            ))),
+                            (bytes, decoder, parser, done),
+                        ));
+                    }
+                    None => {
+                        let tail = decoder.finish();
+                        done = true;
+                        parser.push(&tail);
+                    }
                 }
             }
         },
-    );
-    Box::pin(decoded.eventsource().map(|item| match item {
-        Ok(ev) => Ok(SseFrame {
-            event: ev.event,
-            data: ev.data,
-        }),
-        Err(err) => Err(ProviderTransportError::network(format!(
-            "SSE stream decode error: {err}"
-        ))),
-    }))
+    ))
 }
 
 /// Streaming WHATWG "UTF-8 decode": each maximal invalid subsequence becomes one U+FFFD, and only a
@@ -383,7 +514,7 @@ mod tests {
                             }
                             tokio::time::sleep(gap).await;
                             let frame = frames[i % frames.len()].clone();
-                            Some((Ok::<_, Infallible>(bytes::Bytes::from(frame)), i + 1))
+                            Some((Ok::<_, Infallible>(axum::body::Bytes::from(frame)), i + 1))
                         }
                     });
                     Response::builder()
@@ -805,12 +936,24 @@ mod tests {
             http_proxy: Some("http://127.0.0.1:8888".to_string()),
             ..Default::default()
         };
+        let all_proxy_lower = ProxyEnvKey {
+            all_proxy_lower: Some("http://127.0.0.1:9999".to_string()),
+            ..Default::default()
+        };
+        let no_proxy_lower = ProxyEnvKey {
+            no_proxy_lower: Some("localhost,127.0.0.1".to_string()),
+            ..Default::default()
+        };
         for (key, expected) in [
             (direct.clone(), 1),
             (direct.clone(), 1),
             (proxy.clone(), 2),
             (proxy, 2),
-            (direct, 3),
+            (all_proxy_lower.clone(), 3),
+            (all_proxy_lower, 3),
+            (no_proxy_lower.clone(), 4),
+            (no_proxy_lower, 4),
+            (direct, 5),
         ] {
             pooled_http_client(&mut cache, key, || {
                 builds += 1;
@@ -833,5 +976,201 @@ mod tests {
         assert_eq!(decoder.decode(b""), "");
         assert_eq!(decoder.pending.capacity(), 0);
         assert_eq!(decoder.finish(), "");
+    }
+
+    #[tokio::test]
+    async fn leading_utf8_bom_and_split_bom_parse_without_panicking() {
+        assert_eq!(
+            collect_frames(vec![b"\xEF\xBB\xBFdata: hello\n\n"]).await,
+            vec!["hello"]
+        );
+        assert_eq!(
+            collect_frames(vec![b"", b"\xEF", b"\xBB\xBF", b"data: split\n\n"]).await,
+            vec!["split"]
+        );
+        assert_eq!(
+            collect_frames(vec![b"\xEF\xBB", b"\xBFdata: split2\n\n"]).await,
+            vec!["split2"]
+        );
+        assert_eq!(
+            collect_frames(vec![
+                b"\xEF\xBB\xBF\xEF\xBB\xBFdata: ignored\n\ndata: after\n\n"
+            ])
+            .await,
+            vec!["after"]
+        );
+        assert_eq!(
+            collect_frames(vec![
+                b"\xEF\xBB\xBF",
+                b"\xEF\xBB\xBFdata: ignored\n\ndata: after\n\n",
+            ])
+            .await,
+            vec!["after"]
+        );
+        assert!(collect_frames(vec![b"\xEF\xBB\xBF"]).await.is_empty());
+        assert_eq!(
+            collect_frames(vec![b"data: \xEF\xBB\xBFmid\n\n"]).await,
+            vec!["\u{feff}mid"]
+        );
+    }
+
+    #[tokio::test]
+    async fn read_body_limited_enforces_exact_byte_bound() {
+        let client = build_loopback_http_client().unwrap();
+        let exact_url =
+            spawn_fixed_response_server(200, Some("application/json"), "12345".into()).await;
+        let resp = client.post(&exact_url).send().await.unwrap();
+        assert_eq!(read_body_limited(resp, 5).await.unwrap(), b"12345");
+
+        let over_url =
+            spawn_fixed_response_server(200, Some("application/json"), "123456".into()).await;
+        let resp = client.post(&over_url).send().await.unwrap();
+        let err = read_body_limited(resp, 5).await.unwrap_err();
+        assert!(err.contains("5-byte limit"), "{err}");
+
+        let (stream_url, server) = spawn_slow_sse_server(
+            "/",
+            vec!["123".to_owned(), "456".to_owned()],
+            Duration::from_millis(1),
+            false,
+        )
+        .await;
+        let resp = client.post(&stream_url).send().await.unwrap();
+        let err = read_body_limited(resp, 5).await.unwrap_err();
+        server.abort();
+        assert!(err.contains("5-byte limit"), "{err}");
+    }
+
+    #[test]
+    fn provider_endpoint_url_validation_allows_https_and_strict_loopback_only() {
+        for loopback in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:8080/v1",
+            "https://127.0.0.1:8443/v1",
+            "http://[::1]:8080/v1",
+            "http://localhost:1234",
+            "http://LOCALHOST/v1/messages",
+            "HTTP://LocalHost:8080/v1",
+        ] {
+            let parsed = url::Url::parse(loopback).unwrap();
+            assert!(is_strict_loopback_url(&parsed), "{loopback}");
+            assert!(
+                validate_provider_endpoint_url(loopback).is_ok(),
+                "{loopback}"
+            );
+        }
+
+        for remote_https in [
+            "https://api.openai.com/v1/responses",
+            "  https://api.anthropic.com/v1/messages  ",
+            "https://generativelanguage.googleapis.com/v1beta/interactions",
+        ] {
+            let parsed = validate_provider_endpoint_url(remote_https).unwrap();
+            assert!(!is_strict_loopback_url(&parsed), "{remote_https}");
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "not-a-url",
+            "http://api.example.com/v1",
+            "http://10.0.0.1:8080/v1",
+            "http://127.0.0.2:8080/v1",
+            "http://0.0.0.0:8080/v1",
+            "http://[::ffff:127.0.0.1]:8080/v1",
+            "http://localhost.evil.example/v1",
+            "http://sub.localhost/v1",
+            "http://localhost./v1",
+            "http://user@127.0.0.1:8080/v1",
+            "http://user:supersecret@127.0.0.1:8080/v1",
+            "http://:supersecret@127.0.0.1:8080/v1",
+            "https://user:supersecret@api.openai.com/v1",
+            "http://127.0.0.1@evil.example/v1",
+            "ftp://127.0.0.1/v1",
+            "file:///etc/passwd",
+            "ws://127.0.0.1:8080/v1",
+            "http://loc\talhost:8080/v1",
+        ] {
+            let Err(err) = validate_provider_endpoint_url(invalid) else {
+                panic!("expected rejection for {invalid:?}");
+            };
+            assert!(
+                !err.contains("supersecret"),
+                "validation error leaked embedded password: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn client_for_endpoint_bypasses_default_proxy_only_for_strict_loopback() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let target_url =
+            spawn_fixed_response_server(200, Some("text/plain"), "direct".into()).await;
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&proxy_hits);
+        let proxy_server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = proxy_listener.accept().await {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nvia-proxy",
+                    )
+                    .await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let proxied_default = reqwest::Client::builder()
+            .use_rustls_tls()
+            .proxy(reqwest::Proxy::all(format!("http://{proxy_addr}")).unwrap())
+            .build()
+            .unwrap();
+
+        let loopback_client = client_for_endpoint(&target_url, &proxied_default).unwrap();
+        let direct_body = loopback_client
+            .post(&target_url)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(direct_body, "direct");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
+
+        let remote_client =
+            client_for_endpoint("http://example.invalid/", &proxied_default).unwrap();
+        let proxied_body = remote_client
+            .get("http://example.invalid/")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(proxied_body, "via-proxy");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        let built_loopback = build_http_client_for_url(&target_url).unwrap();
+        assert_eq!(
+            built_loopback
+                .post(&target_url)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert!(build_http_client_for_url("https://api.example.com/v1").is_ok());
+
+        proxy_server.abort();
     }
 }

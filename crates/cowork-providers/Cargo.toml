@@ -6,28 +6,26 @@ license-file.workspace = true
 publish = false
 description = "8 native Rust wire transports covering all 16 registered LLM providers, ProviderQuirks, and OAuth 2.1 PKCE."
 
+[lib]
+doctest = false
+
 [dependencies]
 async-trait.workspace = true
 aws-config.workspace = true
 aws-credential-types.workspace = true
 aws-runtime.workspace = true
 aws-sigv4.workspace = true
-aws-smithy-eventstream.workspace = true
 aws-smithy-runtime-api.workspace = true
-aws-smithy-types.workspace = true
 axum.workspace = true
-bytes.workspace = true
 chrono.workspace = true
 cowork-config.workspace = true
 cowork-inference.workspace = true
 cowork-sandbox.workspace = true
+crc32fast.workspace = true
 data-encoding.workspace = true
-eventsource-stream.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
-hex.workspace = true
-parking_lot.workspace = true
-rand.workspace = true
+getrandom.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -41,4 +39,5 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+axum = { workspace = true, features = ["json"] }
 tempfile.workspace = true

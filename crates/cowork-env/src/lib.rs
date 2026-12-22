@@ -34,12 +34,14 @@ pub use error::{EnvError, Result};
 pub use installer::{
     DEFAULT_BOOTSTRAP_LOCK_TIMEOUT, DEFAULT_COWORK_RUNTIME_BASE_URL,
     DEFAULT_COWORK_RUNTIME_REPOSITORY, DEFAULT_COWORK_RUNTIME_VERSION, EnsureRuntimeOptions,
-    RuntimeConsumerLease, RuntimeInstallOptions, bootstrap_lock_path, build_signed_v1_zip_fixture,
-    build_signed_v2_pack_tar_zst_fixture, checksum_from_text, consumer_lease_lock_path,
-    ensure_cowork_runtime_ready, ensure_leased_cowork_runtime_ready, has_active_consumer_lease,
-    install_v1_zip_runtime, install_v2_pack_set, prune_installed_runtimes, read_current_pointer,
-    runtime_root_dir, with_runtime_bootstrap_lock, with_runtime_bootstrap_lock_sync,
+    RuntimeConsumerLease, RuntimeInstallOptions, bootstrap_lock_path, checksum_from_text,
+    consumer_lease_lock_path, ensure_cowork_runtime_ready, ensure_leased_cowork_runtime_ready,
+    has_active_consumer_lease, install_v1_zip_runtime, install_v2_pack_set,
+    prune_installed_runtimes, read_current_pointer, runtime_root_dir, with_runtime_bootstrap_lock,
+    with_runtime_bootstrap_lock_sync,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use installer::{build_signed_v1_zip_fixture, build_signed_v2_pack_tar_zst_fixture};
 pub use integrity::{
     attestation_sidecar_path, compute_tree_state_digest_parallel, hash_bytes_dual,
     hash_regular_file, remove_sealed_tree, seal_tree_readonly, unseal_tree_for_removal,
@@ -57,6 +59,8 @@ pub use manifest::{
     resolve_asset_for_platform, resolve_host_asset, runtime_asset_file_name, runtime_release_tag,
     validate_runtime_version,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use manifest::{ed25519_public_key_bytes_from_seed, ed25519_public_key_pem_from_seed};
 pub use shell::{
     POWERSHELL_EXIT_CODE_GUARD, ShellCandidate, ShellEnvOptions, ShellExecutionOptions,
     ShellExecutionOutput, ShellExecutionPlan, ShellPlanOptions, ShellTempScript,

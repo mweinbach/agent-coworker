@@ -51,8 +51,8 @@ impl std::fmt::Debug for UpstreamAuth {
 impl UpstreamAuth {
     fn generate_proxy_token(&self) -> String {
         let mut raw = [0u8; 32];
-        rand::fill(&mut raw);
-        let hex_token = hex::encode(raw);
+        getrandom::fill(&mut raw).expect("OS CSPRNG unavailable");
+        let hex_token = data_encoding::HEXLOWER.encode(&raw);
         match self {
             Self::AnthropicApiKey(_) => format!("sk-ant-api03-cowork-proxy-{hex_token}"),
             Self::AnthropicOAuthToken(_) => format!("sk-ant-oat01-cowork-proxy-{hex_token}"),
@@ -137,23 +137,46 @@ pub(crate) struct CredentialBrokerProxy {
     server_task: JoinHandle<()>,
 }
 
+fn is_strict_loopback_host(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Ipv4(ip) => *ip == std::net::Ipv4Addr::LOCALHOST,
+        url::Host::Ipv6(ip) => *ip == std::net::Ipv6Addr::LOCALHOST,
+        url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+    }
+}
+
+fn is_allowed_upstream_url(url: &Url) -> bool {
+    match url.scheme() {
+        "https" => url.host().is_some(),
+        "http" => url.host().as_ref().is_some_and(is_strict_loopback_host),
+        _ => false,
+    }
+}
+
 impl CredentialBrokerProxy {
     pub(crate) async fn start(upstream_base_url: &str, auth: UpstreamAuth) -> Result<Self, String> {
         let trimmed = upstream_base_url.trim().trim_end_matches('/');
         let upstream_base = Url::parse(trimmed)
             .map_err(|err| format!("Invalid upstream provider URL '{trimmed}': {err}"))?;
-        if !matches!(upstream_base.scheme(), "http" | "https") || upstream_base.host_str().is_none()
-        {
+        if !is_allowed_upstream_url(&upstream_base) {
             return Err(format!(
-                "Upstream provider URL must use http:// or https:// with a host: '{trimmed}'"
+                "Upstream provider URL must use https:// (or http:// on loopback) with a host: '{trimmed}'"
             ));
         }
 
         // Disable automatic redirects so an upstream 3xx can never forward the real
         // provider credential to an attacker-controlled third-party host.
-        let client = reqwest::Client::builder()
+        let mut client_builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(PROXY_CONNECT_TIMEOUT)
+            .connect_timeout(PROXY_CONNECT_TIMEOUT);
+        if upstream_base
+            .host()
+            .as_ref()
+            .is_some_and(is_strict_loopback_host)
+        {
+            client_builder = client_builder.no_proxy();
+        }
+        let client = client_builder
             .build()
             .map_err(|err| format!("Failed to construct credential proxy HTTP client: {err}"))?;
 
@@ -211,7 +234,7 @@ impl Drop for CredentialBrokerProxy {
     }
 }
 
-/// Ensures `127.0.0.1` and `localhost` are present in `NO_PROXY` / `no_proxy` so host proxy
+/// Ensures `127.0.0.1`, `localhost`, and `::1` are present in `NO_PROXY` / `no_proxy` so host proxy
 /// settings never intercept local loopback credential brokering.
 pub(crate) fn merge_loopback_no_proxy(existing: Option<&str>) -> String {
     let mut entries: Vec<String> = existing
@@ -221,7 +244,7 @@ pub(crate) fn merge_loopback_no_proxy(existing: Option<&str>) -> String {
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .collect();
-    for required in ["127.0.0.1", "localhost"] {
+    for required in ["127.0.0.1", "localhost", "::1"] {
         if !entries.iter().any(|e| e.eq_ignore_ascii_case(required)) {
             entries.push(required.to_owned());
         }
@@ -509,5 +532,55 @@ mod tests {
                 "path should have been rejected: {bad:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn start_requires_https_unless_upstream_host_is_strictly_loopback() {
+        for allowed in [
+            "https://api.anthropic.com",
+            "https://gateway.example.com:8443/v1",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "http://localhost:8080",
+            "http://LOCALHOST/v1",
+        ] {
+            let parsed = Url::parse(allowed).unwrap();
+            assert!(
+                is_allowed_upstream_url(&parsed),
+                "upstream URL should be allowed: {allowed}"
+            );
+        }
+
+        for rejected in [
+            "http://api.anthropic.com",
+            "http://10.0.0.1:8080",
+            "http://127.0.0.2:8080",
+            "http://127.0.0.1@evil.example",
+            "http://localhost.evil.example",
+            "http://[::ffff:127.0.0.1]:8080",
+            "ftp://127.0.0.1:21",
+        ] {
+            let err = CredentialBrokerProxy::start(
+                rejected,
+                UpstreamAuth::AnthropicApiKey("sk-ant-test".to_owned()),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("upstream URL should be rejected: {rejected}"));
+            assert!(err.contains("https://"), "{rejected}: {err}");
+        }
+    }
+
+    #[test]
+    fn merge_loopback_no_proxy_includes_ipv6_loopback_without_duplicates() {
+        assert_eq!(merge_loopback_no_proxy(None), "127.0.0.1,localhost,::1");
+        assert_eq!(
+            merge_loopback_no_proxy(Some("corp.internal, LOCALHOST , ::1")),
+            "corp.internal,LOCALHOST,::1,127.0.0.1"
+        );
+        assert_eq!(
+            merge_loopback_no_proxy(Some("127.0.0.1,localhost")),
+            "127.0.0.1,localhost,::1"
+        );
     }
 }

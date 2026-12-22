@@ -6,10 +6,11 @@ license-file.workspace = true
 publish = false
 description = "Built-in agent tools (bash, read/write/edit, in-process glob/grep, SSRF-safe webFetch/webSearch, memory, threadManagement)."
 
+[lib]
+doctest = false
+
 [dependencies]
 async-trait.workspace = true
-cap-fs-ext = "4"
-cap-std = "4"
 chrono.workspace = true
 cowork-config.workspace = true
 cowork-env.workspace = true
@@ -17,26 +18,20 @@ cowork-inference.workspace = true
 cowork-js-vm.workspace = true
 cowork-mcp.workspace = true
 cowork-protocol.workspace = true
-cowork-visualization.workspace = true
 cowork-sandbox.workspace = true
 cowork-storage.workspace = true
 data-encoding.workspace = true
 futures-util.workspace = true
-grep-regex.workspace = true
-grep-searcher.workspace = true
-hex.workspace = true
 htmd.workspace = true
 ignore.workspace = true
 jsonschema.workspace = true
-libc.workspace = true
-parking_lot.workspace = true
-png = "0.18"
+memchr.workspace = true
+png.workspace = true
 reader-core.workspace = true
 reader-mcp.workspace = true
 reader-ops.workspace = true
 regex.workspace = true
 reqwest.workspace = true
-scraper.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
@@ -47,15 +42,12 @@ tokio-util.workspace = true
 url.workspace = true
 uuid.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
-xattr = "1.7"
-
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-xattr = "1.7"
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem"] }
+windows-sys.workspace = true
 
 [dev-dependencies]
-axum.workspace = true
+axum = { workspace = true, features = ["json"] }
 tempfile.workspace = true

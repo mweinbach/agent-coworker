@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use cowork_config::sync::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -14,6 +14,10 @@ use crate::write_coordinator::now_iso;
 
 pub const HOT_MEMORY_ID: &str = "hot";
 pub const HOT_CACHE_PROMPT_LIMIT: usize = 16_000;
+/// Maximum raw byte size of a single legacy Markdown file imported into `memory.sqlite` (1 MiB).
+const MAX_LEGACY_MEMORY_FILE_BYTES: usize = 1024 * 1024;
+/// Maximum cumulative raw bytes read across all legacy Markdown files in one import (16 MiB).
+const MAX_LEGACY_MEMORY_IMPORT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -451,8 +455,8 @@ enum LegacyImportConfinement {
 ///
 /// - A symlinked workspace `.cowork` skips the import entirely and leaves the marker unset: the
 ///   database it would mark lives at the link target, which may be another workspace's store.
-/// - A source that resolves outside the root is a deliberate, permanent refusal: it is skipped
-///   (with a warning) and the import can still be marked done.
+/// - A source that resolves outside the root or exceeds the per-file / cumulative byte limit is a
+///   deliberate, permanent skip (with a warning) and the import can still be marked done.
 /// - Only a missing file or directory (including a dangling symlink) is otherwise skipped. Any
 ///   other read or traversal failure (`ELOOP`, permissions, I/O) propagates before the completion
 ///   marker is written, so a transient error leaves the import retryable.
@@ -460,6 +464,22 @@ fn ensure_legacy_imported(
     conn: &mut Connection,
     db_path: &Path,
     confinement: LegacyImportConfinement,
+) -> Result<()> {
+    ensure_legacy_imported_with_limits(
+        conn,
+        db_path,
+        confinement,
+        MAX_LEGACY_MEMORY_FILE_BYTES,
+        MAX_LEGACY_MEMORY_IMPORT_BYTES,
+    )
+}
+
+fn ensure_legacy_imported_with_limits(
+    conn: &mut Connection,
+    db_path: &Path,
+    confinement: LegacyImportConfinement,
+    max_file_bytes: usize,
+    max_total_bytes: usize,
 ) -> Result<()> {
     let imported: Option<String> = conn
         .query_row(
@@ -479,12 +499,17 @@ fn ensure_legacy_imported(
         return Ok(());
     };
     let mut to_import: Vec<(String, String)> = Vec::new();
+    let mut remaining_bytes = max_total_bytes;
 
     let hot_path = agent_dir.join("AGENT.md");
-    if let Some(hot) = read_confined_text(&hot_path, &root)?
-        && !hot.trim().is_empty()
-    {
-        to_import.push((HOT_MEMORY_ID.to_string(), hot));
+    if remaining_bytes > 0 {
+        let limit = max_file_bytes.min(remaining_bytes);
+        if let ConfinedRead::Loaded { text, bytes } = read_confined_text(&hot_path, &root, limit)? {
+            remaining_bytes = remaining_bytes.saturating_sub(bytes);
+            if !text.trim().is_empty() {
+                to_import.push((HOT_MEMORY_ID.to_string(), text));
+            }
+        }
     }
 
     let memory_dir = agent_dir.join("memory");
@@ -492,8 +517,30 @@ fn ensure_legacy_imported(
     md_files.sort();
 
     for file_path in md_files {
-        let Some(content) = read_confined_text(&file_path, &root)? else {
-            continue;
+        if remaining_bytes == 0 {
+            tracing::warn!(
+                limit = max_total_bytes,
+                "stopping legacy memory import: cumulative byte budget exhausted"
+            );
+            break;
+        }
+        let limit = max_file_bytes.min(remaining_bytes);
+        let content = match read_confined_text(&file_path, &root, limit)? {
+            ConfinedRead::Skip => continue,
+            ConfinedRead::ExceedsLimit => {
+                if remaining_bytes < max_file_bytes {
+                    tracing::warn!(
+                        limit = max_total_bytes,
+                        "stopping legacy memory import: cumulative byte budget reached"
+                    );
+                    break;
+                }
+                continue;
+            }
+            ConfinedRead::Loaded { text, bytes } => {
+                remaining_bytes = remaining_bytes.saturating_sub(bytes);
+                text
+            }
         };
         if content.trim().is_empty() {
             continue;
@@ -592,20 +639,27 @@ fn resolve_confined(path: &Path, root: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(canonical))
 }
 
-/// TS `readTextIfExists`, confined to `root`: `None` for a missing file or one that resolves
-/// outside `root`; every other error propagates. The resolved path is opened without following
-/// a final symlink (`O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT`), so a link swapped in after
-/// resolution fails the (retryable) import instead of being read. Bytes are decoded lossily like
-/// `Bun.file().text()`, so non-UTF-8 content never blocks the import.
-fn read_confined_text(path: &Path, root: &Path) -> Result<Option<String>> {
+enum ConfinedRead {
+    Skip,
+    ExceedsLimit,
+    Loaded { text: String, bytes: usize },
+}
+
+/// TS `readTextIfExists`, confined to `root` and capped at `max_bytes`: `Skip` for a missing file
+/// or one that resolves outside `root`, `ExceedsLimit` (with a warning) when the file is larger
+/// than `max_bytes`, and every other error propagates. The resolved path is opened without
+/// following a final symlink (`O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT`), so a link swapped in
+/// after resolution fails the (retryable) import instead of being read. Bytes are decoded lossily
+/// like `Bun.file().text()`, so non-UTF-8 content never blocks the import.
+fn read_confined_text(path: &Path, root: &Path, max_bytes: usize) -> Result<ConfinedRead> {
     use std::io::Read;
 
     let Some(canonical) = resolve_confined(path, root)? else {
-        return Ok(None);
+        return Ok(ConfinedRead::Skip);
     };
-    let mut file = match crate::safe_open::open_no_follow(&canonical) {
+    let file = match crate::safe_open::open_no_follow(&canonical) {
         Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(ConfinedRead::Skip),
         Err(err) => return Err(err.into()),
     };
     let meta = file.metadata()?;
@@ -616,10 +670,33 @@ fn read_confined_text(path: &Path, root: &Path) -> Result<Option<String>> {
         ))
         .into());
     }
+    let limit_u64 = max_bytes as u64;
+    if meta.len() > limit_u64 {
+        tracing::warn!(
+            path = %path.display(),
+            size = meta.len(),
+            limit = max_bytes,
+            "skipping legacy memory source exceeding byte limit"
+        );
+        return Ok(ConfinedRead::ExceedsLimit);
+    }
     crate::safe_open::restore_blocking_mode(&file);
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    file.take(limit_u64.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        tracing::warn!(
+            path = %path.display(),
+            limit = max_bytes,
+            "skipping legacy memory source exceeding byte limit"
+        );
+        return Ok(ConfinedRead::ExceedsLimit);
+    }
+    let byte_len = bytes.len();
+    Ok(ConfinedRead::Loaded {
+        text: String::from_utf8_lossy(&bytes).into_owned(),
+        bytes: byte_len,
+    })
 }
 
 /// TS `walkMarkdownFiles`, confined to `root`: follows symlinked files and directories
@@ -728,4 +805,83 @@ fn truncate_for_prompt(content: &str, limit: usize) -> String {
     }
     let prefix: String = content.chars().take(limit).collect();
     format!("{prefix}\n\n…[hot cache truncated at {limit} characters]")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_import_skips_oversized_files_and_enforces_cumulative_budget() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent_dir = dir.path().join("ws").join(".cowork");
+        let memory_dir = agent_dir.join("memory");
+        fs::create_dir_all(&memory_dir).unwrap();
+
+        let hot_content = "h".repeat(64);
+        let fits_content = "b".repeat(50);
+        fs::write(agent_dir.join("AGENT.md"), &hot_content).unwrap();
+        fs::write(memory_dir.join("01-too-big.md"), "x".repeat(65)).unwrap();
+        fs::write(memory_dir.join("02-fits.md"), &fits_content).unwrap();
+        // Remaining budget is 150 - 64 - 50 = 36 bytes; 40 bytes stops the import.
+        fs::write(memory_dir.join("03-over-budget.md"), "c".repeat(40)).unwrap();
+        fs::write(memory_dir.join("04-after-budget.md"), "d".repeat(10)).unwrap();
+
+        let db_path = agent_dir.join("memory.sqlite");
+        let mut conn = Connection::open(&db_path).unwrap();
+        ensure_schema(&conn).unwrap();
+        ensure_legacy_imported_with_limits(
+            &mut conn,
+            &db_path,
+            LegacyImportConfinement::WorkspaceRoot,
+            64,
+            150,
+        )
+        .unwrap();
+
+        let mut stmt = conn
+            .prepare("SELECT id, content FROM memories ORDER BY id")
+            .unwrap();
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(|r| r.expect("row"))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("02-fits".to_string(), fits_content),
+                (HOT_MEMORY_ID.to_string(), hot_content),
+            ]
+        );
+
+        let marker: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'legacy_import_done'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(marker, "1");
+    }
+
+    #[test]
+    fn read_confined_text_respects_default_per_file_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::canonicalize(dir.path()).unwrap();
+
+        let exact = dir.path().join("exact.md");
+        fs::write(&exact, vec![b'a'; MAX_LEGACY_MEMORY_FILE_BYTES]).unwrap();
+        assert!(matches!(
+            read_confined_text(&exact, &root, MAX_LEGACY_MEMORY_FILE_BYTES),
+            Ok(ConfinedRead::Loaded { bytes, .. }) if bytes == MAX_LEGACY_MEMORY_FILE_BYTES
+        ));
+
+        let over = dir.path().join("over.md");
+        fs::write(&over, vec![b'a'; MAX_LEGACY_MEMORY_FILE_BYTES + 1]).unwrap();
+        assert!(matches!(
+            read_confined_text(&over, &root, MAX_LEGACY_MEMORY_FILE_BYTES),
+            Ok(ConfinedRead::ExceedsLimit)
+        ));
+    }
 }

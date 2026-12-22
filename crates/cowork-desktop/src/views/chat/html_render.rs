@@ -35,6 +35,8 @@ use super::markdown::is_allowed_external_url;
 
 #[cfg(cowork_has_webview)]
 const MAX_MOUNTED_VIEWS: usize = 20;
+#[cfg(cowork_has_webview)]
+const MAX_EVENT_INBOX_LEN: usize = 256;
 const MAX_CACHED_HEIGHTS: usize = 200;
 const CHAT_COLUMN_WIDTH: f32 = 768.0;
 const FULLSCREEN_KEY: &str = "__fullscreen__";
@@ -93,8 +95,41 @@ impl EventInbox {
 
     #[cfg(cowork_has_webview)]
     fn push(&self, entry_key: String, ev: BridgeEvent) {
-        if let Ok(mut q) = self.queue.lock() {
-            q.push((entry_key, ev));
+        let should_wake = {
+            let Ok(mut q) = self.queue.lock() else {
+                return;
+            };
+            if let BridgeEvent::Size(next_height) = ev
+                && let Some((_, BridgeEvent::Size(height))) = q
+                    .iter_mut()
+                    .rev()
+                    .find(|(k, e)| k == &entry_key && matches!(e, BridgeEvent::Size(_)))
+            {
+                *height = next_height;
+                false
+            } else if q.len() >= MAX_EVENT_INBOX_LEN {
+                let is_critical = |e: &BridgeEvent| {
+                    matches!(
+                        e,
+                        BridgeEvent::Loaded | BridgeEvent::Error | BridgeEvent::Escape
+                    )
+                };
+                if is_critical(&ev)
+                    && let Some(drop_idx) = q.iter().position(|(_, e)| !is_critical(e))
+                {
+                    q.remove(drop_idx);
+                    q.push((entry_key, ev));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                q.push((entry_key, ev));
+                true
+            }
+        };
+        if !should_wake {
+            return;
         }
         let wake = self.waker.lock().ok().and_then(|w| w.clone());
         if let Some(wake) = wake {
@@ -625,7 +660,7 @@ impl Expanded {
             .fullscreen_height
             .map(|ch| (ch * zoom_factor + 52.0).ceil())
             .unwrap_or(max_body_h)
-            .clamp(220.0, max_body_h);
+            .clamp(220.0_f32.min(max_body_h), max_body_h);
 
         let endpoint = workspace_http_endpoint(s, self.workspace_id.as_deref());
         let (theme_json, bg_css, theme_sig) = theme_payload(t);
@@ -1395,7 +1430,6 @@ fn theme_payload(t: &ThemeTokens) -> (String, String, u64) {
 
 /// Decodes a `data:image/...;base64,...` URI into raw image bytes (capped at 10 MiB).
 pub(crate) fn decode_data_image_uri(src: &str) -> Option<Vec<u8>> {
-    use base64::Engine;
     let rest = src.strip_prefix("data:").or_else(|| {
         src.get(..5)
             .filter(|p| p.eq_ignore_ascii_case("data:"))
@@ -1409,9 +1443,7 @@ pub(crate) fn decode_data_image_uri(src: &str) -> Option<Vec<u8>> {
     if body.len() > 14 * 1024 * 1024 {
         return None;
     }
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(body.trim())
-        .ok()?;
+    let decoded = data_encoding::BASE64.decode(body.trim().as_bytes()).ok()?;
     (decoded.len() <= 10 * 1024 * 1024).then_some(decoded)
 }
 
@@ -1420,8 +1452,7 @@ mod tests {
     use super::*;
     use crate::state::{FeedItem, FeedMessageRole, ToolRunStatus};
     use crate::views::chat::model::{
-        ChatRenderItem, build_chat_render_items, fold_turn_work, html_render_ref,
-        select_feed_window,
+        ChatRenderItem, build_chat_render_items, html_render_ref, select_feed_window,
     };
 
     const ID: &str = "hr-0123456789abcdef0123456789abcdef-html";
@@ -1527,8 +1558,7 @@ mod tests {
         assert!(html_render_ref(&feed[1]).is_none());
         let (visible, _) = select_feed_window(&feed, false, 20);
         let raw = build_chat_render_items(&feed, &visible, false);
-        let folded = fold_turn_work(&feed, raw, false, |_, default_open| default_open);
-        let row_indices: Vec<usize> = folded
+        let row_indices: Vec<usize> = raw
             .iter()
             .filter_map(|item| match item {
                 ChatRenderItem::Row(i) => Some(*i),
@@ -1536,7 +1566,7 @@ mod tests {
             })
             .collect();
         // User (0), completed html_render (2), and final assistant reply (3) stay visible, with
-        // html_render placed directly above the reply while html_preview stays folded.
+        // html_render placed directly above the reply while html_preview stays in its activity group.
         assert_eq!(row_indices, vec![0, 2, 3]);
     }
 
@@ -1606,5 +1636,71 @@ mod tests {
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
         assert!(dirty.load(Ordering::Acquire));
         assert_eq!(inbox.drain().len(), 1);
+    }
+
+    #[cfg(cowork_has_webview)]
+    #[test]
+    fn event_inbox_coalesces_size_and_caps_queue() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let inbox = EventInbox::new();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_for_waker = Arc::clone(&wakes);
+        let waker: Waker = Arc::new(move || {
+            wakes_for_waker.fetch_add(1, Ordering::Relaxed);
+        });
+        inbox.set_notify(Some(&waker));
+
+        // Coalesce consecutive and interleaved Size events for the same key without re-waking.
+        inbox.push("a".to_owned(), BridgeEvent::Size(100.0));
+        inbox.push("a".to_owned(), BridgeEvent::Size(240.0));
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        inbox.push("b".to_owned(), BridgeEvent::Size(320.0));
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        inbox.push("a".to_owned(), BridgeEvent::Zoom(1));
+        inbox.push("a".to_owned(), BridgeEvent::Size(480.0));
+        assert_eq!(wakes.load(Ordering::Relaxed), 3);
+
+        let drained = inbox.drain();
+        assert_eq!(drained.len(), 3);
+        assert!(
+            matches!(&drained[0], (k, BridgeEvent::Size(h)) if k == "a" && (*h - 480.0).abs() < 0.01)
+        );
+        assert!(
+            matches!(&drained[1], (k, BridgeEvent::Size(h)) if k == "b" && (*h - 320.0).abs() < 0.01)
+        );
+        assert!(matches!(&drained[2], (k, BridgeEvent::Zoom(1)) if k == "a"));
+
+        // Cap drops excess non-critical events while still coalescing pending Size and keeping
+        // critical lifecycle events by evicting the oldest non-critical entry.
+        wakes.store(0, Ordering::Relaxed);
+        for i in 0..(MAX_EVENT_INBOX_LEN - 1) {
+            inbox.push("k".to_owned(), BridgeEvent::Zoom(i as i32));
+        }
+        inbox.push("k".to_owned(), BridgeEvent::Size(10.0));
+        assert_eq!(wakes.load(Ordering::Relaxed), MAX_EVENT_INBOX_LEN);
+
+        inbox.push("k".to_owned(), BridgeEvent::Zoom(999));
+        assert_eq!(wakes.load(Ordering::Relaxed), MAX_EVENT_INBOX_LEN);
+
+        inbox.push("k".to_owned(), BridgeEvent::Size(99.0));
+        assert_eq!(wakes.load(Ordering::Relaxed), MAX_EVENT_INBOX_LEN);
+
+        inbox.push("k".to_owned(), BridgeEvent::Error);
+        assert_eq!(wakes.load(Ordering::Relaxed), MAX_EVENT_INBOX_LEN + 1);
+
+        let drained = inbox.drain();
+        assert_eq!(drained.len(), MAX_EVENT_INBOX_LEN);
+        assert!(matches!(&drained[0], (_, BridgeEvent::Zoom(1))));
+        assert!(drained.iter().any(
+            |(k, e)| k == "k" && matches!(e, BridgeEvent::Size(h) if (*h - 99.0).abs() < 0.01)
+        ));
+        assert!(matches!(drained.last(), Some((k, BridgeEvent::Error)) if k == "k"));
+
+        // When completely full of critical events, additional critical events are also dropped.
+        for _ in 0..(MAX_EVENT_INBOX_LEN + 10) {
+            inbox.push("k".to_owned(), BridgeEvent::Error);
+        }
+        assert_eq!(inbox.drain().len(), MAX_EVENT_INBOX_LEN);
     }
 }

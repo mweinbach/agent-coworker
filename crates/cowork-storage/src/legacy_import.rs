@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use cowork_config::ProviderName;
@@ -10,8 +11,13 @@ use crate::error::Result;
 use crate::session_db::{decode_stored_json, read_session_record_from_conn};
 use crate::types::{PersistedSessionRecord, SessionKind, SessionTitleSource};
 
+/// Maximum raw byte size of a single legacy `sessions/*.json` snapshot imported at migration time
+/// (64 MiB).
+const MAX_LEGACY_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+
 /// Imports legacy `sessions/*.json` snapshots (versions `1..=7`) idempotently during migration `2`.
-/// Corrupt or schema-incompatible files are skipped without aborting startup.
+/// Corrupt, symlinked, non-regular, oversized, or schema-incompatible files are skipped without
+/// aborting startup.
 pub fn import_legacy_snapshots_from_dir(conn: &mut Connection, sessions_dir: &Path) -> Result<()> {
     let entries = match fs::read_dir(sessions_dir) {
         Ok(dir) => dir,
@@ -29,7 +35,7 @@ pub fn import_legacy_snapshots_from_dir(conn: &mut Connection, sessions_dir: &Pa
     json_paths.sort();
 
     for path in json_paths {
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Some(raw) = read_legacy_snapshot_file(&path, MAX_LEGACY_SNAPSHOT_BYTES) else {
             continue;
         };
         let Ok(parsed) = decode_stored_json::<Value>(&raw) else {
@@ -42,6 +48,55 @@ pub fn import_legacy_snapshots_from_dir(conn: &mut Connection, sessions_dir: &Pa
     }
 
     Ok(())
+}
+
+/// Opens a legacy snapshot without following a final-component symlink, verifies it is a regular
+/// file (rejecting FIFOs, devices, directories, and reparse points), and reads at most
+/// `max_bytes` of UTF-8 text.
+fn read_legacy_snapshot_file(path: &Path, max_bytes: usize) -> Option<String> {
+    let file = match crate::safe_open::open_no_follow(path) {
+        Ok(file) => file,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "skipping unreadable legacy session snapshot"
+            );
+            return None;
+        }
+    };
+    let meta = file.metadata().ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        tracing::warn!(
+            path = %path.display(),
+            "skipping non-regular or symlinked legacy session snapshot"
+        );
+        return None;
+    }
+    let limit_u64 = max_bytes as u64;
+    if meta.len() > limit_u64 {
+        tracing::warn!(
+            path = %path.display(),
+            size = meta.len(),
+            limit = max_bytes,
+            "skipping legacy session snapshot exceeding byte limit"
+        );
+        return None;
+    }
+    crate::safe_open::restore_blocking_mode(&file);
+    let mut raw = Vec::new();
+    file.take(limit_u64.saturating_add(1))
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() > max_bytes {
+        tracing::warn!(
+            path = %path.display(),
+            limit = max_bytes,
+            "skipping legacy session snapshot exceeding byte limit"
+        );
+        return None;
+    }
+    String::from_utf8(raw).ok()
 }
 
 struct ParsedLegacySnapshot {
@@ -711,5 +766,99 @@ mod tests {
             )),
             ""
         );
+    }
+
+    #[test]
+    fn read_legacy_snapshot_file_enforces_size_cap_utf8_and_regular_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exact = dir.path().join("exact.json");
+        let exact_body = r#"{"ok":123456789}"#;
+        assert_eq!(exact_body.len(), 16);
+        fs::write(&exact, exact_body).unwrap();
+        assert_eq!(
+            read_legacy_snapshot_file(&exact, 16).as_deref(),
+            Some(exact_body)
+        );
+
+        let too_big = dir.path().join("too-big.json");
+        fs::write(&too_big, format!("{exact_body} ")).unwrap();
+        assert_eq!(read_legacy_snapshot_file(&too_big, 16), None);
+
+        let invalid_utf8 = dir.path().join("invalid.json");
+        fs::write(&invalid_utf8, [0xff_u8, 0xfe_u8]).unwrap();
+        assert_eq!(read_legacy_snapshot_file(&invalid_utf8, 16), None);
+
+        let subdir = dir.path().join("subdir.json");
+        fs::create_dir_all(&subdir).unwrap();
+        assert_eq!(read_legacy_snapshot_file(&subdir, 16), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_legacy_snapshots_skips_symlinks_and_fifos() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sessions_dir = dir.path().join("sessions");
+        fs::create_dir_all(&sessions_dir).unwrap();
+
+        let snapshot_json = |id: &str| {
+            serde_json::to_string(&json!({
+                "version": 1,
+                "sessionId": id,
+                "createdAt": "2026-01-01T00:00:00.000Z",
+                "updatedAt": "2026-01-01T00:00:00.000Z",
+                "session": {
+                    "title": id,
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                },
+                "config": {
+                    "workingDirectory": "/tmp",
+                },
+                "context": {
+                    "messages": [],
+                },
+            }))
+            .unwrap()
+        };
+
+        let outside = dir.path().join("outside.json");
+        fs::write(&outside, snapshot_json("from-symlink")).unwrap();
+        std::os::unix::fs::symlink(&outside, sessions_dir.join("01-link.json")).unwrap();
+
+        let fifo = sessions_dir.join("02-fifo.json");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path passed to `mkfifo`.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        fs::write(
+            sessions_dir.join("03-valid.json"),
+            snapshot_json("valid-session"),
+        )
+        .unwrap();
+
+        let db_path = dir.path().join("sessions.db");
+        let mut conn = Connection::open(&db_path).unwrap();
+        crate::migrations::bootstrap_session_db(&mut conn, 5_000, |_| Ok(())).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sessions_dir_for_thread = sessions_dir.clone();
+        std::thread::spawn(move || {
+            let res = import_legacy_snapshots_from_dir(&mut conn, &sessions_dir_for_thread);
+            let _ = tx.send((conn, res));
+        });
+        let (conn, res) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("FIFO snapshot entry must not block import");
+        res.expect("import succeeds");
+
+        let mut stmt = conn
+            .prepare("SELECT session_id FROM sessions ORDER BY session_id")
+            .unwrap();
+        let ids: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|r| r.expect("row"))
+            .collect();
+        assert_eq!(ids, vec!["valid-session"]);
     }
 }

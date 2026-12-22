@@ -123,11 +123,6 @@ const reactNativeMockFactory = () => ({
 mockMobileModule("react-native", reactNativeMockFactory);
 mock.module(path.resolve("apps/mobile/node_modules/react-native"), reactNativeMockFactory);
 
-const swipeableMockFactory = () => ({
-  default: NativeView,
-});
-mockMobileModule("react-native-gesture-handler/Swipeable", swipeableMockFactory);
-
 type CapturedScreen = {
   kind: "screen" | "stack";
   name?: string;

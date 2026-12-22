@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use cowork_sandbox::{host_arch, host_platform};
 use data_encoding::BASE64;
-use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{EnvError, Result};
@@ -107,8 +106,55 @@ pub fn resolve_host_asset() -> Result<String> {
     resolve_asset_for_platform(host_platform(), host_arch())
 }
 
-/// Parses an Ed25519 verifying key from SPKI PEM, 44-byte SPKI DER base64, raw 32-byte base64, or 64-char hex.
-pub fn parse_ed25519_verifying_key(encoded: &str) -> Result<VerifyingKey> {
+/// Returns `true` when `encoded` is a non-canonical compressed Edwards25519 point (`y >= p` or
+/// negative sign bit for `x = 0`) or lies in the 8-element torsion subgroup (matching
+/// `ed25519-dalek::VerifyingKey::verify_strict` / `curve25519_dalek::constants::EIGHT_TORSION`).
+pub(crate) fn is_non_canonical_or_small_order_ed25519_point(encoded: &[u8; 32]) -> bool {
+    // p = 2^255 - 19: reject y >= p (little-endian low 255 bits).
+    let y_low_255_top = encoded[31] & 0x7f;
+    if y_low_255_top == 0x7f && encoded[1..31].iter().all(|&b| b == 0xff) && encoded[0] >= 0xed {
+        return true;
+    }
+
+    // The 8 canonical torsion points collapse to 5 unique y-coordinates (ignoring the sign bit
+    // in bit 255, which also rejects the 2 non-canonical sign-bit encodings of x = 0 at y = 1
+    // and y = p - 1):
+    // - order 1: (0, 1)    -> 0100..0000
+    // - order 2: (0, p-1)  -> ecff..ff7f
+    // - order 4: (±i, 0)   -> 0000..0000 / 0000..0080
+    // - order 8 (4 points) -> 26e8..fc05 / ..fc85 and c717..037a / ..03fa
+    const TORSION_Y: [[u8; 32]; 5] = [
+        [0u8; 32],
+        [
+            0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0,
+        ],
+        [
+            0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0x7f,
+        ],
+        [
+            0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef,
+            0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88,
+            0x6d, 0x53, 0xfc, 0x05,
+        ],
+        [
+            0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10,
+            0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77,
+            0x92, 0xac, 0x03, 0x7a,
+        ],
+    ];
+
+    let mut y = *encoded;
+    y[31] &= 0x7f;
+    TORSION_Y.contains(&y)
+}
+
+/// Parses an Ed25519 verifying key from SPKI PEM, 44-byte SPKI DER base64, raw 32-byte base64, or
+/// 64-char hex. Rejects non-canonical and small-order torsion points here; full curve-point
+/// membership is enforced at verify time by `aws_lc_rs::signature::ED25519`.
+pub fn parse_ed25519_verifying_key(encoded: &str) -> Result<[u8; 32]> {
     let trimmed = encoded.trim();
     if trimmed.is_empty() {
         return Err(EnvError::Signature("Empty Ed25519 public key".to_owned()));
@@ -129,7 +175,8 @@ pub fn parse_ed25519_verifying_key(encoded: &str) -> Result<VerifyingKey> {
     };
 
     let raw_bytes = if body.len() == 64 && body.bytes().all(|b| b.is_ascii_hexdigit()) {
-        hex::decode(&body)
+        data_encoding::HEXLOWER_PERMISSIVE
+            .decode(body.as_bytes())
             .map_err(|e| EnvError::Signature(format!("Invalid hex Ed25519 key: {e}")))?
     } else {
         BASE64
@@ -152,14 +199,46 @@ pub fn parse_ed25519_verifying_key(encoded: &str) -> Result<VerifyingKey> {
         )));
     };
 
-    VerifyingKey::from_bytes(&key_bytes)
-        .map_err(|e| EnvError::Signature(format!("Malformed Ed25519 public key curve point: {e}")))
+    if is_non_canonical_or_small_order_ed25519_point(&key_bytes) {
+        return Err(EnvError::Signature(
+            "Invalid Ed25519 public key: non-canonical or small-order point".to_owned(),
+        ));
+    }
+
+    Ok(key_bytes)
+}
+
+/// Derives the raw 32-byte Ed25519 public key for a 32-byte signing seed.
+#[cfg(any(test, feature = "test-support"))]
+pub fn ed25519_public_key_bytes_from_seed(seed: &[u8; 32]) -> [u8; 32] {
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
+
+    let key_pair =
+        Ed25519KeyPair::from_seed_unchecked(seed).expect("valid 32-byte Ed25519 signing seed");
+    key_pair
+        .public_key()
+        .as_ref()
+        .try_into()
+        .expect("Ed25519 public key is 32 bytes")
+}
+
+/// Derives the RFC 8410 SPKI PEM Ed25519 public key for a 32-byte signing seed.
+#[cfg(any(test, feature = "test-support"))]
+pub fn ed25519_public_key_pem_from_seed(seed: &[u8; 32]) -> String {
+    let pub_bytes = ed25519_public_key_bytes_from_seed(seed);
+    let mut spki = [0u8; 44];
+    spki[..12].copy_from_slice(&ED25519_SPKI_DER_PREFIX);
+    spki[12..].copy_from_slice(&pub_bytes);
+    format!(
+        "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----",
+        BASE64.encode(&spki)
+    )
 }
 
 /// Key ring of trusted Ed25519 release public keys indexed by `keyId`.
 #[derive(Debug, Clone, Default)]
 pub struct TrustedKeyRing {
-    keys: HashMap<String, VerifyingKey>,
+    keys: HashMap<String, [u8; 32]>,
 }
 
 impl TrustedKeyRing {
@@ -178,11 +257,11 @@ impl TrustedKeyRing {
         ring
     }
 
-    pub fn insert_verifying_key(&mut self, key_id: impl Into<String>, key: VerifyingKey) {
+    pub fn insert_verifying_key(&mut self, key_id: impl Into<String>, key: [u8; 32]) {
         self.keys.insert(key_id.into(), key);
     }
 
-    pub fn get(&self, key_id: &str) -> Option<&VerifyingKey> {
+    pub fn get(&self, key_id: &str) -> Option<&[u8; 32]> {
         self.keys.get(key_id)
     }
 
@@ -780,8 +859,78 @@ mod tests {
     fn official_spki_pem_key_parses_into_ed25519_verifying_key() {
         let vk = parse_ed25519_verifying_key(OFFICIAL_RUNTIME_PUBLIC_KEY_PEM)
             .expect("parse official SPKI PEM");
-        assert_eq!(vk.as_bytes().len(), 32);
+        assert_eq!(vk.len(), 32);
         let ring = TrustedKeyRing::with_official_defaults();
         assert!(ring.get(OFFICIAL_RUNTIME_KEY_ID).is_some());
+    }
+
+    #[test]
+    fn rejects_small_order_and_non_canonical_ed25519_points() {
+        const BAD_POINTS: [&str; 12] = [
+            // 8 canonical torsion points (orders 1, 2, 4, 8)
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000080",
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            // Non-canonical sign bits for x = 0 (y = 1, y = p - 1)
+            "0100000000000000000000000000000000000000000000000000000000000080",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            // Non-canonical y >= p (y = p, y = p + 1)
+            "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        ];
+
+        let valid_pk = ed25519_public_key_bytes_from_seed(&[7u8; 32]);
+        assert!(!is_non_canonical_or_small_order_ed25519_point(&valid_pk));
+
+        for hex_pt in BAD_POINTS {
+            assert!(
+                parse_ed25519_verifying_key(hex_pt).is_err(),
+                "expected parse_ed25519_verifying_key to reject {hex_pt}"
+            );
+            let raw: [u8; 32] = data_encoding::HEXLOWER
+                .decode(hex_pt.as_bytes())
+                .unwrap()
+                .try_into()
+                .unwrap();
+
+            // Reject as trusted key A even if inserted directly, bypassing parse.
+            let mut ring_bad_a = TrustedKeyRing::empty();
+            ring_bad_a.insert_verifying_key("bad", raw);
+            let mut sig_bad_r = [0u8; 64];
+            sig_bad_r[..32].copy_from_slice(&raw);
+            let env_bad_r = RuntimeSignatureEnvelope {
+                schema_version: 1,
+                algorithm: "Ed25519".to_owned(),
+                key_id: "bad".to_owned(),
+                signature: BASE64.encode(&sig_bad_r),
+            };
+            let err_a = crate::integrity::verify_ed25519_envelope(b"msg", &env_bad_r, &ring_bad_a)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err_a.contains("small-order"),
+                "unexpected error for A={hex_pt}: {err_a}"
+            );
+
+            // Reject as signature R with a valid prime-order key A.
+            let mut ring_ok = TrustedKeyRing::empty();
+            ring_ok.insert_verifying_key("ok", valid_pk);
+            let env_ok_r = RuntimeSignatureEnvelope {
+                key_id: "ok".to_owned(),
+                ..env_bad_r
+            };
+            let err_r = crate::integrity::verify_ed25519_envelope(b"msg", &env_ok_r, &ring_ok)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err_r.contains("small-order"),
+                "unexpected error for R={hex_pt}: {err_r}"
+            );
+        }
     }
 }

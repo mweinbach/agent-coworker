@@ -114,6 +114,8 @@ pub enum ShellAction {
     DismissExternalUrl,
     OpenLmStudioStartModal(LmStudioStartModalState),
     DismissLmStudioStartModal,
+    /// Closes the LM Studio dialog and checks again whether a chat can start.
+    RecheckCreationReadiness,
     RequestConfirmDialog(ConfirmDialogRequest),
     ResolveConfirmDialog {
         id: String,
@@ -300,6 +302,10 @@ pub enum SettingsAction {
     SetMotionStyle(MotionStyle),
     RefreshProviderCatalog {
         workspace_id: String,
+    },
+    RefreshProviderModels {
+        workspace_id: String,
+        provider: String,
     },
     SetProviderApiKey {
         workspace_id: String,
@@ -651,7 +657,6 @@ pub enum SettingsAction {
         connector_id: String,
         enabled: bool,
     },
-    DismissSettingsMutationError,
     CreateBackup {
         workspace_id: String,
         target_session_id: String,
@@ -1172,6 +1177,10 @@ pub enum StoreEvent {
         title: String,
         description: Option<String>,
         tone: NotificationTone,
+    },
+    /// Saving desktop state started failing (`error`), or works again (`None`).
+    StateSaveHealth {
+        error: Option<String>,
     },
     MenuInvoked(String),
     QuickChatToggled,

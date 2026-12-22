@@ -1,15 +1,14 @@
-import { memo, useMemo, useState } from "react";
-import { Linking, Pressable, Text, View } from "react-native";
+import { memo, useMemo } from "react";
+import { Linking, Text, View } from "react-native";
+import { CodeBlock } from "@/components/thread/code-block";
+import { GenerativeUiBlock } from "@/components/thread/generative-ui-block";
 import {
   areMarkdownRevisionPropsEqual,
   type MarkdownRevisionProps,
 } from "@/components/thread/markdown-memo";
 import { parseRichBlocks, type RichBlock } from "@/components/thread/markdownParser";
 import { SourcesCarousel } from "@/components/thread/sources-carousel";
-import {
-  MAX_DYNAMIC_TYPE_MULTIPLIER,
-  minimumTouchTarget,
-} from "@/features/accessibility/mobile-accessibility";
+import { MAX_DYNAMIC_TYPE_MULTIPLIER } from "@/features/accessibility/mobile-accessibility";
 import {
   formatLinkDisplayLabel,
   normalizeInlineLinkHref,
@@ -18,6 +17,9 @@ import {
 import { useAppTheme } from "@/theme/use-app-theme";
 
 export type MarkdownTextProps = MarkdownRevisionProps;
+
+/** Card and callout bodies are Markdown, which may hold another `ui` fence. */
+const MAX_GENERATIVE_UI_DEPTH = 3;
 
 function InlineText({
   text,
@@ -102,81 +104,6 @@ function InlineText({
         return <Text key={runKey}>{run.content}</Text>;
       })}
     </Text>
-  );
-}
-
-function CodeBlock({ language, content }: { language: string; content: string }) {
-  const theme = useAppTheme();
-  const [expanded, setExpanded] = useState(false);
-  const lines = content.split("\n");
-  const isLong = lines.length > 12;
-  const displayContent = isLong && !expanded ? `${lines.slice(0, 10).join("\n")}\n...` : content;
-
-  return (
-    <View
-      style={{
-        borderRadius: 14,
-        borderCurve: "continuous",
-        overflow: "hidden",
-        backgroundColor: theme.surfaceMuted,
-        borderWidth: 1,
-        borderColor: theme.borderMuted,
-      }}
-    >
-      {language ? (
-        <View
-          style={{
-            paddingHorizontal: 12,
-            paddingVertical: 6,
-            borderBottomWidth: 1,
-            borderBottomColor: theme.borderMuted,
-          }}
-        >
-          <Text
-            style={{
-              color: theme.textTertiary,
-              fontSize: 11,
-              fontWeight: "600",
-              textTransform: "uppercase",
-            }}
-          >
-            {language}
-          </Text>
-        </View>
-      ) : null}
-      <Text
-        selectable
-        style={{
-          fontFamily: theme.fontFamilyMono,
-          fontSize: 12,
-          lineHeight: 18,
-          color: theme.text,
-          padding: 12,
-        }}
-      >
-        {displayContent}
-      </Text>
-      {isLong ? (
-        <Pressable
-          accessibilityLabel={expanded ? "Collapse code block" : "Expand code block"}
-          accessibilityRole="button"
-          accessibilityState={{ expanded }}
-          onPress={() => setExpanded(!expanded)}
-          style={{
-            minHeight: minimumTouchTarget(),
-            justifyContent: "center",
-            paddingHorizontal: 12,
-            paddingVertical: 8,
-            borderTopWidth: 1,
-            borderTopColor: theme.borderMuted,
-          }}
-        >
-          <Text style={{ color: theme.primary, fontSize: 12, fontWeight: "600" }}>
-            {expanded ? "Collapse" : `Show all ${lines.length} lines`}
-          </Text>
-        </Pressable>
-      ) : null}
-    </View>
   );
 }
 
@@ -265,12 +192,36 @@ function RichBlockView({
   block,
   color,
   variant,
+  streaming,
+  depth,
 }: {
   block: RichBlock;
   color: string;
   variant: "default" | "reasoning";
+  streaming: boolean;
+  depth: number;
 }) {
   switch (block.type) {
+    case "ui":
+      if (depth >= MAX_GENERATIVE_UI_DEPTH) {
+        return <CodeBlock language="ui" content={block.source} />;
+      }
+      return (
+        <GenerativeUiBlock
+          source={block.source}
+          complete={block.complete}
+          streaming={streaming}
+          renderMarkdown={(text) => (
+            <MarkdownBlocks
+              text={text}
+              color={color}
+              variant={variant}
+              streaming={false}
+              depth={depth + 1}
+            />
+          )}
+        />
+      );
     case "code":
       return <CodeBlock language={block.language} content={block.content} />;
     case "heading":
@@ -288,13 +239,23 @@ function RichBlockView({
   }
 }
 
-function MarkdownTextComponent({ text, color, variant = "default" }: MarkdownTextProps) {
-  const theme = useAppTheme();
+function MarkdownBlocks({
+  text,
+  color,
+  variant,
+  streaming,
+  depth,
+}: {
+  text: string;
+  color: string;
+  variant: "default" | "reasoning";
+  streaming: boolean;
+  depth: number;
+}) {
   const blocks = useMemo(() => parseRichBlocks(text), [text]);
-  const textColor = color ?? theme.text;
 
   if (blocks.length === 1 && blocks[0].type === "paragraph") {
-    return <InlineText text={blocks[0].content} color={textColor} variant={variant} />;
+    return <InlineText text={blocks[0].content} color={color} variant={variant} />;
   }
 
   return (
@@ -303,11 +264,31 @@ function MarkdownTextComponent({ text, color, variant = "default" }: MarkdownTex
         <RichBlockView
           key={`${index}:${block.type}`}
           block={block}
-          color={textColor}
+          color={color}
           variant={variant}
+          streaming={streaming}
+          depth={depth}
         />
       ))}
     </View>
+  );
+}
+
+function MarkdownTextComponent({
+  text,
+  color,
+  variant = "default",
+  streaming = false,
+}: MarkdownTextProps) {
+  const theme = useAppTheme();
+  return (
+    <MarkdownBlocks
+      text={text}
+      color={color ?? theme.text}
+      variant={variant}
+      streaming={streaming}
+      depth={0}
+    />
   );
 }
 

@@ -7,7 +7,7 @@
 //!   3. Google Gemini Interactions SSE (`google`)
 //!   4. OpenAI Chat Completions SSE + declarative `ProviderQuirks` (`together`, `fireworks`,
 //!      `firepass`, `nvidia`, `minimax`, `lmstudio`, `opencode-go`, `opencode-zen`, `baseten`)
-//!   5. AWS Bedrock ConverseStream (`bedrock` via `aws-smithy-eventstream` + `aws-sigv4`/Bearer)
+//!   5. AWS Bedrock ConverseStream (`bedrock` via inlined EventStream framing + `aws-sigv4`/Bearer)
 //!   6. Codex App-Server stdio JSON-RPC (`codex-cli` under isolated `~/.cowork/auth/codex-cli`)
 //!   7. Claude Code SDK stream-json stdio (`claude-sdk` under isolated
 //!      `~/.cowork/auth/claude-sdk`)

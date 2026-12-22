@@ -197,6 +197,7 @@ static SCENES: &[SceneEntry] = &[
     ("chat-demo", scene_chat_demo),
     ("activity", scene_activity),
     ("insights", scene_insights),
+    ("genui", scene_genui),
     ("handoff", scene_handoff),
     ("comparison", scene_comparison),
     ("comparison-csv", scene_comparison_csv),
@@ -234,7 +235,7 @@ fn scene_default(state: &mut AppState) {
 
 fn scene_activity(state: &mut AppState) {
     apply_scene_env_overrides(state);
-    state.activity_preview = Some(views::base::BeamPalette::Colorful);
+    state.activity_preview = true;
 }
 
 fn scene_light(state: &mut AppState) {
@@ -292,6 +293,7 @@ fn seed_demo_workspace(state: &mut AppState, name: &str, path: &str) {
                     enabled: true,
                     custom: false,
                     supports_reasoning: true,
+                    built_in_reasoning: false,
                     reasoning_efforts: vec![
                         "low".to_string(),
                         "medium".to_string(),
@@ -306,6 +308,7 @@ fn seed_demo_workspace(state: &mut AppState, name: &str, path: &str) {
                     enabled: true,
                     custom: false,
                     supports_reasoning: false,
+                    built_in_reasoning: false,
                     reasoning_efforts: Vec::new(),
                     default_reasoning_effort: None,
                     compaction: Default::default(),
@@ -323,6 +326,7 @@ fn seed_demo_workspace(state: &mut AppState, name: &str, path: &str) {
                 enabled: true,
                 custom: false,
                 supports_reasoning: false,
+                built_in_reasoning: false,
                 reasoning_efforts: Vec::new(),
                 default_reasoning_effort: None,
                 compaction: Default::default(),
@@ -408,6 +412,42 @@ fn scene_insights(state: &mut AppState) {
             "result",
             state::FeedMessageRole::Assistant,
             include_str!("../examples/release-check/Report.md"),
+            2,
+        ),
+    ]);
+    state
+        .workspace_socket_by_id
+        .insert("ws-demo".into(), ws::WsConnectionState::Connected);
+    state.dispatch(Action::Navigate(NavAction::OpenThread(id.into())));
+}
+
+/// Interactive GenUI demo exercising reactive JSX primitives, SVG, Diff, Tabs, and Chart.
+fn scene_genui(state: &mut AppState) {
+    seed_example_workspace(state, "GenUI demo", "genui-demo");
+    let id = "genui-demo";
+    state.threads.push(state::ThreadRecord {
+        id: id.into(),
+        workspace_id: "ws-demo".into(),
+        title: "Canary rollout planner".into(),
+        status: state::ThreadStatus::Active,
+        session_id: Some(id.into()),
+        provider: Some("openai".into()),
+        model: Some("gpt-5.4".into()),
+        ..Default::default()
+    });
+    let rt = state.thread_runtime_by_id.entry(id.into()).or_default();
+    rt.hydrated = true;
+    rt.replace_feed(vec![
+        demo_text(
+            "request",
+            state::FeedMessageRole::User,
+            "Give me an interactive rollout planner for v2.4 with checks, diff, and traffic split.",
+            1,
+        ),
+        demo_text(
+            "result",
+            state::FeedMessageRole::Assistant,
+            include_str!("../examples/genui-demo/Reply.md"),
             2,
         ),
     ]);
@@ -631,6 +671,7 @@ fn scene_chat_demo(state: &mut AppState) {
                         enabled: true,
                         custom: false,
                         supports_reasoning: true,
+                        built_in_reasoning: false,
                         reasoning_efforts: vec![
                             "low".to_string(),
                             "medium".to_string(),
@@ -646,6 +687,7 @@ fn scene_chat_demo(state: &mut AppState) {
                         enabled: true,
                         custom: false,
                         supports_reasoning: true,
+                        built_in_reasoning: false,
                         reasoning_efforts: vec![
                             "low".to_string(),
                             "medium".to_string(),
@@ -661,6 +703,7 @@ fn scene_chat_demo(state: &mut AppState) {
                         enabled: true,
                         custom: false,
                         supports_reasoning: false,
+                        built_in_reasoning: false,
                         reasoning_efforts: Vec::new(),
                         default_reasoning_effort: None,
                         compaction: Default::default(),
@@ -679,6 +722,7 @@ fn scene_chat_demo(state: &mut AppState) {
                         enabled: true,
                         custom: false,
                         supports_reasoning: true,
+                        built_in_reasoning: false,
                         reasoning_efforts: vec![
                             "low".to_string(),
                             "medium".to_string(),
@@ -694,6 +738,7 @@ fn scene_chat_demo(state: &mut AppState) {
                         enabled: true,
                         custom: false,
                         supports_reasoning: false,
+                        built_in_reasoning: false,
                         reasoning_efforts: Vec::new(),
                         default_reasoning_effort: None,
                         compaction: Default::default(),
@@ -711,6 +756,7 @@ fn scene_chat_demo(state: &mut AppState) {
                     enabled: true,
                     custom: false,
                     supports_reasoning: false,
+                    built_in_reasoning: false,
                     reasoning_efforts: Vec::new(),
                     default_reasoning_effort: None,
                     compaction: Default::default(),
@@ -727,6 +773,7 @@ fn scene_chat_demo(state: &mut AppState) {
                     enabled: true,
                     custom: false,
                     supports_reasoning: true,
+                    built_in_reasoning: false,
                     reasoning_efforts: vec![
                         "low".to_string(),
                         "medium".to_string(),
@@ -787,7 +834,8 @@ fn apply_scene_composer(state: &mut AppState) {
 /// A small teal PNG the trace fixture uses as a read image and a tool image.
 const DEMO_TEAL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAUAAAADICAIAAAAWZq/8AAABvUlEQVR42u3TQQkAAAgEwYtgXj9WN4QvYWASLGyqB3gqEoCBAQMDBgYDAwYGDAwYGAwMGBgwMBgYMDBgYMDAYGDAwICBAQODgQEDAwYGAwMGBgwMGBgMDBgYMDBgYDAwYGDAwGBgwMCAgQEDg4EBAwMGBgOrAAYGDAwYGAwMGBgwMGBgMDBgYMDAYGDAwICBAQODgQEDAwYGDAwGBgwMGBgMDBgYMDBgYDAwYGDAwICBwcCAgQEDg4EBAwMGBgwMBgYMDBgYDAwYGDAwYGAwMGBgwMCAgcHAgIEBA4OBAQMDBgYMDAYGDAwYGDAwGBgwMGBgMDBgYMDAgIHBwICBAQMDBgYDAwYGDAwGBgwMGBgwMBgYMDBgYDAwYGDAwICBwcCAgQEDAwYGAwMGBgwMBgYMDBgYMDAYGDAwYGDAwGBgwMCAgcHAgIEBAwMGBgMDBgYMDAZWAQwMGBgwMBgYMDBgYMDAYGDAwICBwcCAgQEDAwYGAwMGBgwMGBgMDBgYMDAYGDAwYGDAwGBgwMCAgQEDg4EBAwMGBgMDBgYMDBgYDAwYGDAwGBgwMGBgwMBgYMDAgIEBA4OBAQMDFwvs+NkfgrJRWAAAAABJRU5ErkJggg==";
 
-fn demo_tool(
+#[doc(hidden)]
+pub fn demo_tool(
     id: &str,
     tool_name: &str,
     status: state::ToolRunStatus,
@@ -812,7 +860,13 @@ fn demo_tool(
     }
 }
 
-fn demo_text(id: &str, role: state::FeedMessageRole, content: &str, ts: i64) -> state::FeedItem {
+#[doc(hidden)]
+pub fn demo_text(
+    id: &str,
+    role: state::FeedMessageRole,
+    content: &str,
+    ts: i64,
+) -> state::FeedItem {
     state::FeedItem::Message {
         id: id.to_string(),
         role,
@@ -826,7 +880,8 @@ fn demo_text(id: &str, role: state::FeedMessageRole, content: &str, ts: i64) -> 
     }
 }
 
-fn demo_reasoning(id: &str, content: &str, ts: i64) -> state::FeedItem {
+#[doc(hidden)]
+pub fn demo_reasoning(id: &str, content: &str, ts: i64) -> state::FeedItem {
     state::FeedItem::Reasoning {
         id: id.to_string(),
         content: content.to_string(),
@@ -1268,6 +1323,9 @@ fn setup_app(state: &mut AppState, waker: Waker) {
     state.services.ws_tx = Some(ws_tx);
     state.services.native_tx = Some(native_tx);
     state.services.window_tx = Some(window_tx);
+    if let Some(path) = native::genui_state_path() {
+        state.chat_ui.genui.attach_store(path);
+    }
     state.shared_dirty = true;
     WINDOW_HUB.with(|cell| {
         let mut hub = cell.borrow_mut();
@@ -1337,7 +1395,7 @@ fn apply_popup_window_command(
 
 fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     state.app_elapsed_secs = now;
-    if state.activity_preview.is_some() {
+    if state.activity_preview {
         if state.effective_reduce_motion() {
             return false;
         }
@@ -1352,7 +1410,17 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
             .chat_ui
             .image_viewer
             .poll(state.nav.current().active_thread_id.as_deref(), now, tx);
-    changed |= state.chat_ui.charts.poll(now, tx);
+    let genui_waker = state
+        .services
+        .poll_waker
+        .as_ref()
+        .or(state.services.waker.as_ref());
+    let genui_inputs_changed = state.chat_ui.sync_genui_inputs_snapshot();
+    let genui_changed = state.chat_ui.genui.poll(genui_waker, tx);
+    if genui_inputs_changed || genui_changed {
+        changed = true;
+        state.shared_dirty = true;
+    }
     changed |= views::preview::pdf::poll(state, tx);
     let (html_changed, html_actions) = state.chat_ui.html_renders.poll(
         state
@@ -1611,6 +1679,11 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         if let Some(delay) = clock_wake {
             tx.wake_at(state.app_elapsed_secs + delay);
         }
+        let (toast_expired, toast_wake) = state.tick_toasts();
+        changed |= toast_expired;
+        if let Some(delay) = toast_wake {
+            tx.wake_at(state.app_elapsed_secs + delay);
+        }
     }
     if state.shell_ui.os_accessibility.take_system_dark_changed()
         && state.desktop_settings.theme == theme::ThemePreference::System
@@ -1745,8 +1818,8 @@ fn root_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             cx.foreground(tokens.text_base);
             cx.focus_ring(2.0, 2.5, tokens.focus_ring);
             cx.web_focus();
-            if let Some(palette) = state.activity_preview {
-                return views::base::activity::gallery(state, kit, tokens, palette);
+            if state.activity_preview {
+                return views::base::activity::gallery(state, tokens);
             }
             views::shell::view(state, cx, kit, tokens)
         },
@@ -1897,7 +1970,6 @@ pub fn run() {
         // display's full rate.
         .ambient_fps(60.0)
         .reveal_fps(30.0)
-        .compositor(views::preview::pdf_gpu::PdfCompositor::new())
         .turn_scope(enter_shared_turn, leave_shared_turn);
 
     #[cfg(debug_assertions)]
@@ -1953,7 +2025,6 @@ pub fn run() {
         .titlebar(Titlebar::new(theme::layout::TITLEBAR_HEIGHT).traffic_lights(14.0, 11.0))
         .windowless()
         .keep_running()
-        .compositor(views::preview::pdf_gpu::PdfCompositor::new())
         .turn_scope(enter_shared_turn, leave_shared_turn)
         .on_window(|window_handle| {
             native::on_window_opened(WINDOW_THREAD, window_handle);
@@ -1979,7 +2050,6 @@ pub fn run() {
     });
 
     native::configure_app(app).run();
-    views::preview::pdf_gpu::settle();
 }
 
 #[cfg(all(test, debug_assertions))]
@@ -4223,9 +4293,6 @@ mod motion_and_theme_runtime_tests {
             ));
             rt_state.sync_item_revs();
             s.thread_runtime_by_id.insert("th-anim".into(), rt_state);
-            s.chat_ui
-                .expanded_activity_groups
-                .insert("work-r-anim".into(), true);
             s.chat_ui
                 .expanded_activity_groups
                 .insert("activity-r-anim".into(), true);

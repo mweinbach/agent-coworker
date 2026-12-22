@@ -1,33 +1,23 @@
-import { Image } from "expo-image";
-import type { ColorValue, ImageStyle, StyleProp } from "react-native";
+import { type SFSymbol as SFSymbolName, SymbolView } from "expo-symbols";
+import type { ColorValue, StyleProp, ViewStyle } from "react-native";
 
 type SFSymbolProps = {
   name: string;
   size?: number;
   color: ColorValue;
-  style?: StyleProp<ImageStyle>;
+  style?: StyleProp<ViewStyle>;
 };
-
-function nativeSymbolSource(name: string): `sf:${string}` {
-  return `sf:${name}`;
-}
 
 export function SFSymbol({ name, size = 20, color, style }: SFSymbolProps) {
   return (
-    <Image
+    <SymbolView
       accessibilityElementsHidden
       accessible={false}
-      contentFit="contain"
-      source={nativeSymbolSource(name)}
-      style={[
-        {
-          width: size,
-          height: size,
-          color,
-          fontSize: size,
-        },
-        style,
-      ]}
+      name={name as SFSymbolName}
+      resizeMode="scaleAspectFit"
+      size={size}
+      style={style}
+      tintColor={color}
     />
   );
 }

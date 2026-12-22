@@ -7,9 +7,10 @@
 //! - **`codeMode` on psychoscript**: A confined pure-Rust bytecode VM (no ambient I/O, no
 //!   `eval`) whose only reach outside is the `tools` / `console` host functions
 //!   (`code_mode.rs`), with heap, time and value-depth limits.
-//! - **Isolated `rquickjs` runtime (workflows)**: Cross-platform per-isolate heap limits
-//!   (`Runtime::set_memory_limit`), stack limits, wall-clock interrupt handlers, frozen intrinsics,
-//!   and deterministic RNG/clock traps with zero ambient filesystem or network globals.
+//! - **Isolated psychoscript runtime (workflows)**: Cross-platform per-isolate heap limits
+//!   (`Limits::max_heap_bytes`), stack bounds, wall-clock and per-slice timeouts, frozen
+//!   intrinsics, and deterministic RNG/clock providers with zero ambient filesystem or network
+//!   globals.
 //! - **Execution surfaces**: Host bridges for `codeMode` (`tools.<name>(input)`, plus
 //!   `tools.search` / `tools.call`) and
 //!   journal-replayed `workflows/*.ts` (`WorkflowJournal` with `resumeFromRunId`).
@@ -17,13 +18,16 @@
 pub mod code_mode;
 pub mod journal;
 pub mod realm;
+pub(crate) mod sync;
+#[cfg(test)]
+mod test_child;
 pub mod transpile;
 pub mod workflow_vm;
 
-/// Default per-isolate QuickJS heap ceiling in bytes (`64 MiB`).
+/// Default per-isolate heap ceiling in bytes (`64 MiB`).
 pub const DEFAULT_ISOLATE_HEAP_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
-/// Default per-isolate QuickJS max stack size in bytes (`1 MiB`).
+/// Default per-isolate max stack size hint in bytes (`1 MiB`).
 pub const DEFAULT_ISOLATE_MAX_STACK_BYTES: usize = 1024 * 1024;
 
 pub use code_mode::{
@@ -60,6 +64,5 @@ mod tests {
         assert_eq!(DEFAULT_ISOLATE_HEAP_LIMIT_BYTES, 64 * 1024 * 1024);
         assert_eq!(DEFAULT_ISOLATE_MAX_STACK_BYTES, 1024 * 1024);
         assert_eq!(DEFAULT_WALL_CLOCK_TIMEOUT_MS, 30_000);
-        assert_eq!(cowork_storage::LATEST_SESSION_DB_SCHEMA_VERSION, 29);
     }
 }

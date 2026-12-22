@@ -13,7 +13,7 @@ are swept automatically. Set `COWORK_SERVER_FILE_LOGS=0` to disable.
 
 The server also runs best-effort startup maintenance (`crates/cowork-storage/src/session_db.rs` and `crates/cowork-server/src/lib.rs`):
 stale `running`/`pending_init` execution states are reconciled to `interrupted` before any turn can
-start, leaked session snapshot temp files are swept, and session-backup roots are pruned (closed-session retention plus aging out
+start, turns whose process died are closed as `interrupted`, leaked session snapshot temp files are swept, and session-backup roots are pruned (closed-session retention plus aging out
 orphaned, corrupt, abandoned-active, and leaked staging directories).
 
 ## Config Resolution

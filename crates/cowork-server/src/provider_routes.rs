@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use cowork_config::{
     AiCoworkerPaths, ConnectionMode, FileLockOptions, ModelCompactionMode, ModelPreferenceUpdate,
-    ProviderName, StoredConnection, ToolApiKeys, ToolCallingStrategy, clear_model_discovery_cache,
+    ProviderName, StoredConnection, ToolCallingStrategy, clear_model_discovery_cache,
     delete_custom_model, file_lock_root_for_cowork_home, get_ai_coworker_paths,
     purge_provider_config_refs, read_connection_store, read_connection_store_for_update_sync,
     remove_provider_connection, remove_provider_custom_models, reset_model_preferences,
@@ -47,7 +47,9 @@ use cowork_providers::codex_app_server::{
 };
 use cowork_providers::oauth::{OAuthMode, PkceOAuthConfig};
 use serde_json::{Map, Value, json};
+use tokio::io::AsyncReadExt;
 
+use crate::observability::is_strict_loopback_url;
 use crate::registry::ServerRuntimeState;
 
 pub(crate) struct PendingCodexLogin {
@@ -58,10 +60,116 @@ pub(crate) struct PendingCodexLogin {
     pub notif_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<CodexNotification>>,
 }
 
+fn validate_external_auth_url(raw: &str) -> Result<(), String> {
+    let reject = || {
+        "Refused to open an invalid authentication URL (must use https:// or loopback http:// without userinfo or control characters)."
+            .to_owned()
+    };
+    if raw.is_empty()
+        || raw != raw.trim()
+        || raw.starts_with('-')
+        || raw.chars().any(char::is_control)
+    {
+        return Err(reject());
+    }
+    let parsed = url::Url::parse(raw).map_err(|_| reject())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(reject());
+    }
+    let allowed = match parsed.scheme() {
+        "https" => parsed.has_host(),
+        "http" => match parsed.host() {
+            Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+            Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+            Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            None => false,
+        },
+        _ => false,
+    };
+    if !allowed {
+        return Err(reject());
+    }
+    Ok(())
+}
+
+const BROWSER_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_BROWSER_OPEN_STDERR_BYTES: usize = 16 * 1024;
+const SAFE_BROWSER_OPENER_ENV_KEYS: &[&str] = &[
+    "COWORK_TEST_AUTH_OPEN_LOG",
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "XDG_CURRENT_DESKTOP",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "BROWSER",
+    "XAUTHORITY",
+    "SystemRoot",
+    "WINDIR",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "USERPROFILE",
+    "COMSPEC",
+    "PATHEXT",
+    "XPC_FLAGS",
+    "XPC_SERVICE_NAME",
+    "__CF_USER_TEXT_ENCODING",
+];
+
+fn is_safe_browser_opener_env_key(key: &str) -> bool {
+    if cfg!(windows) {
+        key.as_bytes()
+            .get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"LC_"))
+            || SAFE_BROWSER_OPENER_ENV_KEYS
+                .iter()
+                .any(|allowed| key.eq_ignore_ascii_case(allowed))
+    } else {
+        key.starts_with("LC_") || SAFE_BROWSER_OPENER_ENV_KEYS.contains(&key)
+    }
+}
+
+fn build_provider_probe_http_client(base_url: Option<&str>) -> Option<reqwest::Client> {
+    let is_loopback = base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| url::Url::parse(raw).ok())
+        .is_some_and(|parsed| is_strict_loopback_url(&parsed));
+    if is_loopback {
+        // `cowork_providers::sse::build_loopback_http_client` is `pub(crate)`; build a `.no_proxy()`
+        // client directly so loopback probes bypass `HTTP_PROXY`/`ALL_PROXY`.
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()
+            .ok()
+    } else {
+        cowork_providers::build_http_client().ok()
+    }
+}
+
 async fn open_external_url_for_auth(
     url: &str,
     env: &HashMap<String, String>,
 ) -> Result<(), String> {
+    open_external_url_for_auth_with_timeout(url, env, BROWSER_OPEN_TIMEOUT).await
+}
+
+async fn open_external_url_for_auth_with_timeout(
+    url: &str,
+    env: &HashMap<String, String>,
+    timeout: Duration,
+) -> Result<(), String> {
+    validate_external_auth_url(url)?;
+
     if env
         .get("COWORK_DISABLE_BROWSER_OPEN")
         .map(|v| v.trim())
@@ -80,7 +188,7 @@ async fn open_external_url_for_auth(
         c
     } else if cfg!(target_os = "macos") {
         let mut c = tokio::process::Command::new("open");
-        c.arg(url);
+        c.arg("--").arg(url);
         c
     } else if cfg!(target_os = "windows") {
         let mut c = tokio::process::Command::new("rundll32.exe");
@@ -88,30 +196,66 @@ async fn open_external_url_for_auth(
         c
     } else {
         let mut c = tokio::process::Command::new("xdg-open");
-        c.arg(url);
+        c.arg("--").arg(url);
         c
     };
 
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
-        .envs(env);
+        .env_clear()
+        .envs(
+            env.iter()
+                .filter(|(k, _)| is_safe_browser_opener_env_key(k)),
+        )
+        .kill_on_drop(true);
 
-    let output = cmd.output().await.map_err(|e| {
+    let mut child = cmd.spawn().map_err(|e| {
         format!("Unable to open the Codex app-server ChatGPT login URL in a browser: {e}")
     })?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let stderr = child.stderr.take();
+    let (status_res, stderr_bytes) = tokio::time::timeout(timeout, async move {
+        let read_stderr = async move {
+            let mut buf = Vec::new();
+            if let Some(stderr) = stderr {
+                let _ = stderr
+                    .take(MAX_BROWSER_OPEN_STDERR_BYTES as u64)
+                    .read_to_end(&mut buf)
+                    .await;
+            }
+            buf
+        };
+        tokio::join!(child.wait(), read_stderr)
+    })
+    .await
+    .map_err(|_| {
+        "Unable to open the Codex app-server ChatGPT login URL in a browser: timed out.".to_owned()
+    })?;
+    let status = status_res.map_err(|e| {
+        format!("Unable to open the Codex app-server ChatGPT login URL in a browser: {e}")
+    })?;
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
         return Err(if detail.is_empty() {
             format!(
-                "Unable to open the Codex app-server ChatGPT login URL in a browser (exit status {}).",
-                output.status
+                "Unable to open the Codex app-server ChatGPT login URL in a browser (exit status {status})."
             )
         } else {
             format!("Unable to open the Codex app-server ChatGPT login URL in a browser: {detail}")
         });
     }
     Ok(())
+}
+
+fn is_valid_loopback_lmstudio_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    is_loopback_lmstudio_url(raw)
+        && matches!(parsed.scheme(), "http" | "https")
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.fragment().is_none()
 }
 
 fn is_opencode_sibling_pair(target: ProviderName, source: ProviderName) -> bool {
@@ -182,13 +326,24 @@ impl ServerRuntimeState {
     }
 
     pub async fn read_provider_catalog(&self, cwd: &Path, refresh: bool) -> Value {
+        self.read_provider_catalog_for_provider(cwd, refresh, None)
+            .await
+    }
+
+    pub async fn read_provider_catalog_for_provider(
+        &self,
+        cwd: &Path,
+        refresh: bool,
+        provider: Option<ProviderName>,
+    ) -> Value {
         if refresh {
             self.invalidate_prompt_provider_catalog_cache();
         }
         let opts = self.catalog_build_options(cwd, refresh);
-        let payload = cowork_providers::catalog::build_provider_catalog_for_workspaces(
+        let payload = cowork_providers::catalog::build_provider_catalog_for_workspaces_scoped(
             &opts,
             &self.provider_workspace_roots(cwd),
+            provider,
         )
         .await;
         let mut defaults: Map<String, Value> = payload
@@ -321,7 +476,11 @@ impl ServerRuntimeState {
                 }
             }
             let inflight_key = (base_url_key.clone(), norm.clone());
-            if self.google_reasoning_probes_in_flight.insert(inflight_key) {
+            if self
+                .google_reasoning_probes_in_flight
+                .write()
+                .insert(inflight_key)
+            {
                 to_probe.push((norm, trimmed.to_owned()));
             }
         }
@@ -344,8 +503,9 @@ impl ServerRuntimeState {
             }
             impl Drop for InFlightProbeGuard {
                 fn drop(&mut self) {
+                    let mut inflight = self.runtime.google_reasoning_probes_in_flight.write();
                     for key in &self.keys {
-                        self.runtime.google_reasoning_probes_in_flight.remove(key);
+                        inflight.remove(key);
                     }
                 }
             }
@@ -362,7 +522,7 @@ impl ServerRuntimeState {
             ) else {
                 return;
             };
-            let Ok(client) = cowork_providers::build_http_client() else {
+            let Some(client) = build_provider_probe_http_client(base_url.as_deref()) else {
                 return;
             };
 
@@ -412,16 +572,24 @@ impl ServerRuntimeState {
             .resolve_workspace_path(params.cwd.as_deref(), "cowork/provider/catalog/read")
             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
         let refresh = params.refresh.unwrap_or(false);
-        let event = self.read_provider_catalog(&cwd, refresh).await;
-        if let Some(google_models) = event
-            .get("all")
-            .and_then(Value::as_array)
-            .and_then(|all| {
-                all.iter()
-                    .find(|entry| entry.get("id").and_then(Value::as_str) == Some("google"))
-            })
-            .and_then(|entry| entry.get("models"))
-            .and_then(Value::as_array)
+        let target_provider = params
+            .provider
+            .as_deref()
+            .map(parse_provider_param)
+            .transpose()?;
+        let event = self
+            .read_provider_catalog_for_provider(&cwd, refresh, target_provider)
+            .await;
+        if target_provider.is_none_or(|p| p == ProviderName::Google)
+            && let Some(google_models) = event
+                .get("all")
+                .and_then(Value::as_array)
+                .and_then(|all| {
+                    all.iter()
+                        .find(|entry| entry.get("id").and_then(Value::as_str) == Some("google"))
+                })
+                .and_then(|entry| entry.get("models"))
+                .and_then(Value::as_array)
         {
             let to_probe: Vec<String> = google_models
                 .iter()
@@ -656,7 +824,8 @@ impl ServerRuntimeState {
             );
             if let Some(ref key) = api_key
                 && (refresh || resolved.needs_probe())
-                && let Ok(client) = cowork_providers::build_http_client()
+                && let Some(client) =
+                    build_provider_probe_http_client(effective_base_url.as_deref())
             {
                 let outcome = cowork_providers::probe_google_model_reasoning_efforts(
                     &paths,
@@ -937,6 +1106,14 @@ impl ServerRuntimeState {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        if let Some(raw_url) = requested_base_url
+            && !is_valid_loopback_lmstudio_url(raw_url)
+        {
+            return Err(JsonRpcLiteError::new(
+                error_codes::INVALID_PARAMS,
+                "Only http/https loopback LM Studio URLs without credentials or fragments may be queried",
+            ));
+        }
         let client_overrode_base_url = requested_base_url.is_some_and(|raw| {
             cowork_config::normalize_lmstudio_base_url(Some(raw)) != configured_lms.base_url
         });
@@ -993,10 +1170,10 @@ impl ServerRuntimeState {
             .filter(|s| !s.is_empty());
         let target_base_url = requested_base_url.unwrap_or(&configured_lms.base_url);
 
-        if !is_loopback_lmstudio_url(target_base_url) {
+        if !is_valid_loopback_lmstudio_url(target_base_url) {
             return Err(JsonRpcLiteError::new(
                 error_codes::INVALID_PARAMS,
-                format!("Only loopback LM Studio URLs may be auto-started: {target_base_url}"),
+                "Only http/https loopback LM Studio URLs without credentials or fragments may be auto-started",
             ));
         }
 
@@ -1120,10 +1297,11 @@ impl ServerRuntimeState {
                 .await
                 .map_err(|e| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, e.message))?;
             // A new authorize supersedes the previous one: drop it so its listeners close.
-            if let Some(previous) = self
+            let previous = self
                 .oauth_challenges_by_provider
-                .insert((provider, method_id.to_owned()), ch.challenge_id.clone())
-            {
+                .write()
+                .insert((provider, method_id.to_owned()), ch.challenge_id.clone());
+            if let Some(previous) = previous {
                 self.oauth_manager.cancel_challenge(&previous);
             }
             return Ok(json!({
@@ -1159,7 +1337,7 @@ impl ServerRuntimeState {
                 .map_err(|e| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, e.message))?;
             let auth_url = login_challenge.auth_url.clone();
 
-            self.pending_codex_logins.insert(
+            let previous = self.pending_codex_logins.write().insert(
                 (provider, method_id.to_owned()),
                 PendingCodexLogin {
                     client,
@@ -1169,6 +1347,7 @@ impl ServerRuntimeState {
                     notif_rx: tokio::sync::Mutex::new(notif_rx),
                 },
             );
+            drop(previous);
 
             return Ok(json!({
                 "event": {
@@ -1236,10 +1415,11 @@ impl ServerRuntimeState {
         }
 
         let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
-        if let Some((_, challenge_id)) = self
+        let challenge_id = self
             .oauth_challenges_by_provider
-            .remove(&(provider, method_id.to_owned()))
-        {
+            .write()
+            .remove(&(provider, method_id.to_owned()));
+        if let Some(challenge_id) = challenge_id {
             let creds_file = paths
                 .auth_dir
                 .join(format!("oauth-{}.json", provider.as_str()));
@@ -1294,10 +1474,11 @@ impl ServerRuntimeState {
             }
         }
 
-        if let Some((_, pending)) = self
+        let pending = self
             .pending_codex_logins
-            .remove(&(provider, method_id.to_owned()))
-        {
+            .write()
+            .remove(&(provider, method_id.to_owned()));
+        if let Some(pending) = pending {
             let mut rx = pending.notif_rx.lock().await;
             let auth_url = pending.auth_url.clone();
             let env_snapshot = self.env.clone();
@@ -1392,7 +1573,16 @@ impl ServerRuntimeState {
             .await;
 
         if provider == ProviderName::CodexCli {
-            self.pending_codex_logins.retain(|(p, _), _| *p != provider);
+            let removed_logins: Vec<_> = {
+                let mut logins = self.pending_codex_logins.write();
+                let keys: Vec<_> = logins
+                    .keys()
+                    .filter(|(p, _)| *p == provider)
+                    .cloned()
+                    .collect();
+                keys.into_iter().filter_map(|k| logins.remove(&k)).collect()
+            };
+            drop(removed_logins);
             let codex_home = resolve_codex_home(&paths.root_dir);
             let active_client = match self.codex_pool.first_active_for_home(&codex_home).await {
                 Some(client) => Some(client),
@@ -1468,14 +1658,17 @@ impl ServerRuntimeState {
         if oauth_file.exists() {
             let _ = std::fs::remove_file(&oauth_file);
         }
-        let stale_challenges: Vec<String> = self
-            .oauth_challenges_by_provider
-            .iter()
-            .filter(|entry| entry.key().0 == provider)
-            .map(|entry| entry.value().clone())
-            .collect();
-        self.oauth_challenges_by_provider
-            .retain(|(p, _), _| *p != provider);
+        let stale_challenges: Vec<String> = {
+            let mut challenges = self.oauth_challenges_by_provider.write();
+            let keys: Vec<_> = challenges
+                .keys()
+                .filter(|(p, _)| *p == provider)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| challenges.remove(&k))
+                .collect()
+        };
         for challenge_id in stale_challenges {
             self.oauth_manager.cancel_challenge(&challenge_id);
         }
@@ -1516,8 +1709,9 @@ impl ServerRuntimeState {
     /// server's own, each live session's, and each directory that has a persisted thread.
     fn known_workspace_dirs(&self, cwd: &std::path::Path) -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = vec![cwd.to_path_buf(), self.working_directory.clone()];
-        for entry in self.sessions.iter() {
-            dirs.push(PathBuf::from(entry.value().lock().cwd.as_str()));
+        let live_sessions: Vec<_> = self.sessions.read().values().cloned().collect();
+        for live in live_sessions {
+            dirs.push(PathBuf::from(live.lock().cwd.as_str()));
         }
         if let Ok(persisted) = self.session_db.list_workspace_directories() {
             dirs.extend(persisted.into_iter().map(PathBuf::from));
@@ -1597,7 +1791,10 @@ impl ServerRuntimeState {
         let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
 
         if provider == ProviderName::Google
-            && (method_id == "exa_api_key" || method_id == "parallel_api_key")
+            && matches!(
+                method_id,
+                "exa_api_key" | "parallel_api_key" | "perplexity_api_key"
+            )
         {
             let lock_root = file_lock_root_for_cowork_home(&paths.root_dir);
             let paths_clone = paths.clone();
@@ -1608,14 +1805,12 @@ impl ServerRuntimeState {
                 || async move {
                     // Never rewrite (and so wipe) a store we could not read.
                     let mut store = read_connection_store_for_update_sync(&paths_clone)?;
-                    let mut tool_keys = store.tool_api_keys.unwrap_or(ToolApiKeys {
-                        exa: None,
-                        parallel: None,
-                    });
-                    if method_owned == "exa_api_key" {
-                        tool_keys.exa = Some(key_owned.clone());
-                    } else {
-                        tool_keys.parallel = Some(key_owned.clone());
+                    let mut tool_keys = store.tool_api_keys.unwrap_or_default();
+                    match method_owned.as_str() {
+                        "exa_api_key" => tool_keys.exa = Some(key_owned.clone()),
+                        "parallel_api_key" => tool_keys.parallel = Some(key_owned.clone()),
+                        "perplexity_api_key" => tool_keys.perplexity = Some(key_owned.clone()),
+                        _ => {}
                     }
                     store.tool_api_keys = Some(tool_keys);
                     store.updated_at =
@@ -1631,10 +1826,10 @@ impl ServerRuntimeState {
             .await
             .map_err(|e| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string()))?;
 
-            let msg = if method_id == "exa_api_key" {
-                "Exa API key saved for web search."
-            } else {
-                "Parallel API key saved for web search."
+            let msg = match method_id {
+                "exa_api_key" => "Exa API key saved for web search.",
+                "parallel_api_key" => "Parallel API key saved for web search.",
+                _ => "Perplexity API key saved for web and image search.",
             };
             return Ok(json!({
                 "event": {
@@ -2160,5 +2355,347 @@ impl ServerRuntimeState {
         .map_err(|e| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.message))?;
 
         Ok(json!({ "event": event }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        is_valid_loopback_lmstudio_url, open_external_url_for_auth, validate_external_auth_url,
+    };
+
+    #[tokio::test]
+    async fn external_auth_url_validation() {
+        let disabled_env = std::collections::HashMap::from([(
+            "COWORK_DISABLE_BROWSER_OPEN".to_owned(),
+            "1".to_owned(),
+        )]);
+        for valid in [
+            "https://auth.openai.com/authorize?state=abc",
+            "https://127.0.0.1:8443/callback",
+            "http://127.0.0.1:9/codex-chatgpt-login?state=42",
+            "http://localhost:8080/callback",
+            "http://LOCALHOST/callback",
+            "http://[::1]:8080/callback",
+        ] {
+            assert!(validate_external_auth_url(valid).is_ok(), "{valid}");
+            assert!(
+                open_external_url_for_auth(valid, &disabled_env)
+                    .await
+                    .is_ok(),
+                "{valid}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "-a",
+            "--args=calc",
+            " https://auth.openai.com/authorize",
+            "https://auth.openai.com/authorize\n",
+            "https://auth.openai.com/a\nb",
+            "https://auth.openai.com/a\0b",
+            "https://auth.openai.com/a\tb",
+            "http://auth.openai.com/authorize",
+            "http://127.0.0.2/callback",
+            "http://169.254.169.254/latest/meta-data",
+            "http://localhost.evil.example/callback",
+            "https://user:supersecret@auth.openai.com/authorize",
+            "https://user@auth.openai.com/authorize",
+            "https://:pass@auth.openai.com/authorize",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "not-a-url",
+        ] {
+            let err = open_external_url_for_auth(invalid, &disabled_env)
+                .await
+                .expect_err(invalid);
+            assert!(
+                !err.contains("supersecret"),
+                "error must not echo credentials: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_lmstudio_status_url_validation() {
+        for valid in [
+            "http://127.0.0.1:1234",
+            "https://127.0.0.1:1234",
+            "http://localhost:1234/v1",
+            "http://[::1]:1234",
+            "https://LOCALHOST:1234/api/v1",
+        ] {
+            assert!(is_valid_loopback_lmstudio_url(valid), "{valid}");
+        }
+
+        for invalid in [
+            "https://example.com:1234",
+            "http://169.254.169.254/latest/meta-data",
+            "http://user@127.0.0.1:1234",
+            "http://user:pass@127.0.0.1:1234",
+            "http://:pass@127.0.0.1:1234",
+            "http://127.0.0.1:1234#frag",
+            "http://127.0.0.1:1234#",
+            "ftp://localhost:1234",
+            "file://localhost/etc/passwd",
+            "ws://127.0.0.1:1234",
+            "not-a-url",
+        ] {
+            assert!(!is_valid_loopback_lmstudio_url(invalid), "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lmstudio_local_start_rejects_invalid_loopback_urls() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        use cowork_storage::{SessionDb, SessionDbOptions, ThreadJournal};
+
+        use super::{ProviderLmStudioLocalStartParams, ServerRuntimeState, error_codes};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let cowork_root = home.join(".cowork");
+        let env = HashMap::from([
+            ("HOME".to_owned(), home.to_string_lossy().into_owned()),
+            (
+                "COWORK_HOME_OVERRIDE".to_owned(),
+                cowork_root.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let db = Arc::new(
+            SessionDb::open(SessionDbOptions {
+                root_dir: cowork_root.clone(),
+                db_path: Some(cowork_root.join("sessions.db")),
+                sessions_dir: cowork_root.join("sessions"),
+                busy_timeout_ms: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let journal = Arc::new(ThreadJournal::new(Arc::clone(&db)));
+        let runtime = Arc::new(ServerRuntimeState::new(
+            ws,
+            home,
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            env,
+            false,
+            db,
+            journal,
+            None,
+            None,
+            None,
+            false,
+            64,
+        ));
+
+        for invalid in [
+            "https://example.com:1234",
+            "http://user:supersecret@127.0.0.1:1234",
+            "http://127.0.0.1:1234#frag",
+            "ftp://localhost:1234",
+            "ws://127.0.0.1:1234",
+        ] {
+            let err = runtime
+                .handle_lmstudio_local_start(&ProviderLmStudioLocalStartParams {
+                    cwd: None,
+                    base_url: Some(invalid.to_owned()),
+                    timeout_ms: Some(100),
+                })
+                .await
+                .expect_err(invalid);
+            assert_eq!(err.code, error_codes::INVALID_PARAMS, "{invalid}");
+            assert!(
+                !err.message.contains("supersecret"),
+                "error must not echo credentials: {}",
+                err.message
+            );
+        }
+
+        runtime.shutdown().await;
+    }
+
+    #[test]
+    fn browser_opener_env_allowlist_and_probe_client_builders() {
+        use super::{build_provider_probe_http_client, is_safe_browser_opener_env_key};
+
+        for allowed in [
+            "COWORK_TEST_AUTH_OPEN_LOG",
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "LC_MESSAGES",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XDG_RUNTIME_DIR",
+            "XDG_CURRENT_DESKTOP",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "BROWSER",
+            "XAUTHORITY",
+            "SystemRoot",
+            "WINDIR",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "USERPROFILE",
+            "COMSPEC",
+            "PATHEXT",
+            "XPC_FLAGS",
+            "XPC_SERVICE_NAME",
+            "__CF_USER_TEXT_ENCODING",
+        ] {
+            assert!(is_safe_browser_opener_env_key(allowed), "{allowed}");
+        }
+        for denied in [
+            "COWORK_BROWSER_ACCESS_TOKEN",
+            "COWORK_DESKTOP_PARENT_MANAGED",
+            "COWORK_BROWSER_OPENER_COMMAND",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "LC",
+        ] {
+            assert!(!is_safe_browser_opener_env_key(denied), "{denied}");
+        }
+
+        assert!(build_provider_probe_http_client(Some("http://127.0.0.1:8080")).is_some());
+        assert!(build_provider_probe_http_client(Some("https://localhost:8443")).is_some());
+        assert!(build_provider_probe_http_client(Some("http://[::1]:8080")).is_some());
+        assert!(
+            build_provider_probe_http_client(Some("https://generativelanguage.googleapis.com"))
+                .is_some()
+        );
+        assert!(build_provider_probe_http_client(None).is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_external_url_for_auth_filters_env_caps_stderr_and_times_out() {
+        use std::collections::HashMap;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        use super::{MAX_BROWSER_OPEN_STDERR_BYTES, open_external_url_for_auth_with_timeout};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path_env =
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".to_owned());
+
+        let env_log = tmp.path().join("env.log");
+        let dump_script = tmp.path().join("dump_env.sh");
+        std::fs::write(
+            &dump_script,
+            "#!/bin/sh\nenv > \"$COWORK_TEST_AUTH_OPEN_LOG\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&dump_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HashMap::from([
+            ("PATH".to_owned(), path_env.clone()),
+            ("LANG".to_owned(), "en_US.UTF-8".to_owned()),
+            ("LC_CTYPE".to_owned(), "UTF-8".to_owned()),
+            (
+                "COWORK_TEST_AUTH_OPEN_LOG".to_owned(),
+                env_log.to_string_lossy().into_owned(),
+            ),
+            (
+                "COWORK_BROWSER_OPENER_COMMAND".to_owned(),
+                dump_script.to_string_lossy().into_owned(),
+            ),
+            (
+                "COWORK_BROWSER_ACCESS_TOKEN".to_owned(),
+                "supersecret-token".to_owned(),
+            ),
+            ("COWORK_DESKTOP_PARENT_MANAGED".to_owned(), "1".to_owned()),
+            ("OPENAI_API_KEY".to_owned(), "sk-supersecret".to_owned()),
+        ]);
+        open_external_url_for_auth_with_timeout(
+            "http://127.0.0.1:9/callback",
+            &env,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let dumped = std::fs::read_to_string(&env_log).unwrap();
+        assert!(dumped.contains("COWORK_TEST_AUTH_OPEN_LOG="), "{dumped}");
+        assert!(dumped.contains("LANG=en_US.UTF-8"), "{dumped}");
+        assert!(dumped.contains("LC_CTYPE=UTF-8"), "{dumped}");
+        assert!(!dumped.contains("COWORK_BROWSER_ACCESS_TOKEN"), "{dumped}");
+        assert!(
+            !dumped.contains("COWORK_DESKTOP_PARENT_MANAGED"),
+            "{dumped}"
+        );
+        assert!(!dumped.contains("OPENAI_API_KEY"), "{dumped}");
+        assert!(
+            !dumped.contains("COWORK_BROWSER_OPENER_COMMAND"),
+            "{dumped}"
+        );
+
+        let noisy_script = tmp.path().join("noisy.sh");
+        std::fs::write(
+            &noisy_script,
+            "#!/bin/sh\ndd if=/dev/zero bs=1024 count=128 >&2 2>/dev/null\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&noisy_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let noisy_env = HashMap::from([
+            ("PATH".to_owned(), path_env.clone()),
+            (
+                "COWORK_BROWSER_OPENER_COMMAND".to_owned(),
+                noisy_script.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let err = open_external_url_for_auth_with_timeout(
+            "http://127.0.0.1:9/callback",
+            &noisy_env,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("Unable to open the Codex app-server ChatGPT login URL"));
+        assert!(
+            err.len() > MAX_BROWSER_OPEN_STDERR_BYTES
+                && err.len() <= MAX_BROWSER_OPEN_STDERR_BYTES + 256,
+            "stderr should be capped at 16 KiB, got {} bytes",
+            err.len()
+        );
+
+        let slow_script = tmp.path().join("slow.sh");
+        std::fs::write(&slow_script, "#!/bin/sh\nexec sleep 10\n").unwrap();
+        std::fs::set_permissions(&slow_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let slow_env = HashMap::from([
+            ("PATH".to_owned(), path_env),
+            (
+                "COWORK_BROWSER_OPENER_COMMAND".to_owned(),
+                slow_script.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let started = Instant::now();
+        let err = open_external_url_for_auth_with_timeout(
+            "http://127.0.0.1:9/callback",
+            &slow_env,
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "slow opener should time out promptly: {:?}",
+            started.elapsed()
+        );
     }
 }

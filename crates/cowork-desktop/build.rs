@@ -3,20 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn main() {
-    for var in [
-        "COWORK_APP_VERSION",
-        "COWORK_UPDATER_PUBKEY",
-        "COWORK_UPDATER_FEED_URL",
-        "COWORK_SENTRY_DSN",
-        "COWORK_SENTRY_ENVIRONMENT",
-        "SENTRY_ENVIRONMENT",
-        "COWORK_POSTHOG_KEY",
-        "COWORK_POSTHOG_HOST",
-        "COWORK_POSTHOG_ENVIRONMENT",
-        "COWORK_PRODUCT_ANALYTICS_ENV",
-    ] {
-        println!("cargo:rerun-if-env-changed={var}");
-    }
+    // Other build-time config vars are read solely via `option_env!` in `src/` and
+    // tracked automatically by rustc/Cargo dep-info; only `COWORK_APP_VERSION` is read here.
+    println!("cargo:rerun-if-env-changed=COWORK_APP_VERSION");
     println!("cargo::rustc-check-cfg=cfg(cowork_has_wkwebview)");
     println!("cargo::rustc-check-cfg=cfg(cowork_has_webview)");
     println!("cargo:rerun-if-changed=packaging/Packager.toml");
@@ -43,56 +32,61 @@ fn build_macos_wkwebview() {
 
     println!("cargo:rerun-if-changed=native/html_render_macos.m");
 
-    let run_stdout = |prog: &str, args: &[&str]| -> Option<String> {
-        let out = Command::new(prog).args(args).output().ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-            .filter(|s| !s.is_empty())
-    };
-    let Some(sdk_path) = run_stdout("xcrun", &["--show-sdk-path"]) else {
-        return;
-    };
-    let Some(clang) = run_stdout("xcrun", &["--find", "clang"]) else {
-        return;
-    };
-    let Some(ar) = run_stdout("xcrun", &["--find", "ar"]) else {
-        return;
-    };
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| "aarch64".to_owned());
-    let arch = if target_arch == "aarch64" {
-        "arm64"
-    } else {
-        target_arch.as_str()
-    };
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set"));
     let src = Path::new("native/html_render_macos.m");
     let obj = out_dir.join("html_render_macos.o");
     let lib = out_dir.join("libcowork_html_render.a");
 
-    let status = Command::new(&clang)
-        .args(["-fobjc-arc", "-O2", "-arch", arch, "-isysroot"])
-        .arg(&sdk_path)
-        .args(["-mmacosx-version-min=12.0", "-c"])
-        .arg(src)
-        .arg("-o")
-        .arg(&obj)
-        .status()
-        .expect("failed to invoke clang");
-    assert!(
-        status.success(),
-        "clang failed to compile native/html_render_macos.m"
-    );
-    let status = Command::new(&ar)
-        .args(["rcs"])
-        .arg(&lib)
-        .arg(&obj)
-        .status()
-        .expect("failed to invoke ar");
-    assert!(
-        status.success(),
-        "ar failed to pack libcowork_html_render.a"
-    );
+    if !is_archive_fresh(&lib, &[src, Path::new("build.rs")]) {
+        let run_stdout = |prog: &str, args: &[&str]| -> Option<String> {
+            let out = Command::new(prog).args(args).output().ok()?;
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        let Some(sdk_path) = run_stdout("xcrun", &["--show-sdk-path"]) else {
+            return;
+        };
+        let Some(clang) = run_stdout("xcrun", &["--find", "clang"]) else {
+            return;
+        };
+        let Some(ar) = run_stdout("xcrun", &["--find", "ar"]) else {
+            return;
+        };
+        let target_arch =
+            env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| "aarch64".to_owned());
+        let arch = if target_arch == "aarch64" {
+            "arm64"
+        } else {
+            target_arch.as_str()
+        };
+
+        let status = Command::new(&clang)
+            .args(["-fobjc-arc", "-O2", "-arch", arch, "-isysroot"])
+            .arg(&sdk_path)
+            .args(["-mmacosx-version-min=12.0", "-c"])
+            .arg(src)
+            .arg("-o")
+            .arg(&obj)
+            .status()
+            .expect("failed to invoke clang");
+        assert!(
+            status.success(),
+            "clang failed to compile native/html_render_macos.m"
+        );
+        let status = Command::new(&ar)
+            .env("ZERO_AR_DATE", "1")
+            .args(["rcs"])
+            .arg(&lib)
+            .arg(&obj)
+            .status()
+            .expect("failed to invoke ar");
+        assert!(
+            status.success(),
+            "ar failed to pack libcowork_html_render.a"
+        );
+    }
 
     println!("cargo:rustc-cfg=cowork_has_wkwebview");
     println!("cargo:rustc-cfg=cowork_has_webview");
@@ -101,6 +95,23 @@ fn build_macos_wkwebview() {
     println!("cargo:rustc-link-lib=framework=WebKit");
     println!("cargo:rustc-link-lib=framework=AppKit");
     println!("cargo:rustc-link-lib=framework=Foundation");
+}
+
+fn is_archive_fresh(archive: &Path, inputs: &[&Path]) -> bool {
+    let Ok(archive_meta) = fs::metadata(archive) else {
+        return false;
+    };
+    if archive_meta.len() == 0 {
+        return false;
+    }
+    let Ok(archive_mtime) = archive_meta.modified() else {
+        return false;
+    };
+    inputs.iter().all(|input| {
+        fs::metadata(input)
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|mtime| mtime < archive_mtime)
+    })
 }
 
 fn normalize_version(raw: &str) -> Option<String> {

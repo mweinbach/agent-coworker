@@ -1,19 +1,18 @@
-//! Native PDF preview and editor powered by Darkline (`reader-core`, `reader-ops`,
-//! `reader-render-gpu`, and `reader-ocr`).
+//! Native PDF preview and editor powered by Darkline (`reader-core`, `reader-ops`, and
+//! `reader-ocr`).
 //!
 //! Only the native file reader opens the selected file; [`PdfPreview::with_version`] parses its
 //! authorized, capped byte snapshot via [`Document::from_bytes`] so subsequent renders, text
 //! extraction, OCR, edits, and searches never reopen the filesystem path. Pages render on
 //! Darkline's background [`PageRenderer`] as low-resolution whole-page previews under sharp 512 px
-//! tiles, and promote to GPU vector rendering via [`super::pdf_gpu::PdfCompositor`] once pipelines
-//! and page display lists are ready (unless `READER_GPU=0`). Edits and annotations run on
-//! [`EditDoc`] via in-memory overlays ([`Document::with_overlay`]) with undo/redo, and save
-//! atomically through `NativeCommand::SavePdfPreview` using Darkline's durable temp-file writer.
+//! tiles. Edits and annotations run on [`EditDoc`] via in-memory overlays
+//! ([`Document::with_overlay`]) with undo/redo, and save atomically through
+//! `NativeCommand::SavePdfPreview` using Darkline's durable temp-file writer.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use cowork_protocol::file_change::FileChangeVersion;
@@ -33,14 +32,13 @@ use rune::{
 };
 use rune_kit::{ControlSize, Kit, TextInput, glyphs};
 
-use super::pdf_gpu::{self, PdfGpuScenes};
 use super::pdf_ocr::{OcrState, PdfOcr};
 use crate::actions::{Action, NativeCommand, ShellAction};
 use crate::state::{AppState, PreviewImage};
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{
-    FilledInput, ToolbarButton, composer_shadows, ghost_button, hairline, icons as base_icons,
-    primary_button, secondary_button,
+    FilledInput, ToolbarButton, composer_shadows, danger_button, ghost_button, hairline,
+    icons as base_icons, primary_button, secondary_button,
 };
 use crate::views::chat::icons as chat_icons;
 use crate::views::shell::icons as shell_icons;
@@ -61,6 +59,10 @@ const SCROLL_SYNC_STEP: f32 = 96.0;
 const MAX_FIND_DRAIN_PER_POLL: usize = 64;
 const SELECT_HIT_SLACK: f32 = 8.0;
 const NOTE_MARKER_SIZE: f32 = 18.0;
+const MIN_PAGE_PT: f32 = 1.0;
+const MAX_PAGE_PT: f32 = 14_400.0;
+const MAX_RENDER_SCALE: f32 = 64.0;
+const MAX_LAYOUT_EXTENT: f32 = 1.0e9;
 
 /// Linear 0..1 sRGB triples written into PDF annotations, matching `ThemeTokens::pdf_markup_colors`.
 const MARKUP_RGB: [[f64; 3]; 4] = [
@@ -154,7 +156,7 @@ struct InitialPreview {
 /// Immutable handle to an opened PDF snapshot stored inside [`PreviewImage::Pdf`].
 ///
 /// Cheap to clone across `active_file_preview` and `open_file_previews`. Per-document viewport,
-/// zoom, scroll, selection, search, GPU, OCR, and edit state live in [`PdfViewerState`], keyed by
+/// zoom, scroll, selection, search, OCR, and edit state live in [`PdfViewerState`], keyed by
 /// [`Document::id`].
 #[derive(Clone)]
 pub struct PdfPreview {
@@ -218,7 +220,10 @@ impl PartialEq for PdfSaveDoc {
 
 fn sanitize_size(size: Size) -> Size {
     if size.w.is_finite() && size.h.is_finite() && size.w > 0.0 && size.h > 0.0 {
-        size
+        Size::new(
+            size.w.clamp(MIN_PAGE_PT, MAX_PAGE_PT),
+            size.h.clamp(MIN_PAGE_PT, MAX_PAGE_PT),
+        )
     } else {
         Size::new(612.0, 792.0)
     }
@@ -332,45 +337,89 @@ impl PdfLayout {
         viewport: [f32; 2],
         dpr: f32,
     ) -> Self {
-        let dpr = dpr.clamp(0.5, 4.0);
-        let vw = viewport[0].max(1.0);
-        let vh = viewport[1].max(1.0);
+        let dpr = if dpr.is_finite() {
+            dpr.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        let vw = if viewport[0].is_finite() {
+            viewport[0].clamp(1.0, MAX_LAYOUT_EXTENT)
+        } else {
+            DEFAULT_VIEWPORT[0]
+        };
+        let vh = if viewport[1].is_finite() {
+            viewport[1].clamp(1.0, MAX_LAYOUT_EXTENT)
+        } else {
+            DEFAULT_VIEWPORT[1]
+        };
         // Reserve 2 pt for the sheet's left/right outline so Fit Width never overflows.
         let avail_w = (vw - PAGE_PADDING * 2.0 - 2.0).max(160.0);
         let avail_h = (vh - PAGE_PADDING * 2.0 - 2.0).max(160.0);
-        let ref_size = sizes
-            .get(ref_page.min(sizes.len().saturating_sub(1)))
-            .copied()
-            .unwrap_or_else(|| Size::new(612.0, 792.0));
+        let ref_size = sanitize_size(
+            sizes
+                .get(ref_page.min(sizes.len().saturating_sub(1)))
+                .copied()
+                .unwrap_or_else(|| Size::new(612.0, 792.0)),
+        );
         let fit_w = avail_w / ref_size.w;
         let raw_zoom = match zoom_mode {
             PdfZoomMode::FitWidth => fit_w,
             PdfZoomMode::FitPage => fit_w.min(avail_h / ref_size.h),
-            PdfZoomMode::Custom => fit_w * custom_zoom.clamp(MIN_ZOOM, MAX_ZOOM),
+            PdfZoomMode::Custom => {
+                let z = if custom_zoom.is_finite() {
+                    custom_zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+                } else {
+                    1.0
+                };
+                fit_w * z
+            }
         };
-        let zoom = (TileKey::quantize(raw_zoom * dpr) as f32 / 256.0 / dpr).max(0.05);
-        let snap = |v: f32| (v * dpr).round() / dpr;
+        let render_scale = if raw_zoom.is_nan() {
+            dpr
+        } else {
+            (raw_zoom * dpr).clamp(0.0, MAX_RENDER_SCALE)
+        };
+        let zoom = (TileKey::quantize(render_scale) as f32 / 256.0 / dpr).max(0.05);
+        let snap = |v: f32| {
+            let snapped = (v * dpr).round() / dpr;
+            if snapped.is_finite() { snapped } else { v }
+        };
 
-        let max_page_w = sizes.iter().map(|s| s.w * zoom).fold(0.0_f32, f32::max);
-        let width = vw.max(max_page_w + PAGE_PADDING * 2.0);
+        let max_page_w = sizes
+            .iter()
+            .map(|s| sanitize_size(*s).w * zoom)
+            .fold(0.0_f32, f32::max);
+        let raw_width = vw.max(max_page_w + PAGE_PADDING * 2.0);
+        let width = if raw_width.is_finite() {
+            raw_width.min(MAX_LAYOUT_EXTENT)
+        } else {
+            MAX_LAYOUT_EXTENT
+        };
         let len = sizes.len();
         let mut tops = Vec::with_capacity(len);
         let mut bottoms = Vec::with_capacity(len);
         let mut lefts = Vec::with_capacity(len);
         let mut y = PAGE_PADDING;
         for (idx, s) in sizes.iter().enumerate() {
+            let s = sanitize_size(*s);
             if idx > 0 {
-                y += PAGE_GAP;
+                y = (y + PAGE_GAP).min(MAX_LAYOUT_EXTENT);
             }
-            let top = snap(y);
-            let ph = (s.h * zoom).max(1.0);
-            let pw = (s.w * zoom).max(1.0);
+            let top = snap(y).min(MAX_LAYOUT_EXTENT);
+            let ph = (s.h * zoom).clamp(1.0, MAX_LAYOUT_EXTENT);
+            let pw = (s.w * zoom).clamp(1.0, MAX_LAYOUT_EXTENT);
+            let bottom = (top + ph).min(MAX_LAYOUT_EXTENT);
             tops.push(top);
-            bottoms.push(top + ph);
+            bottoms.push(bottom);
             lefts.push(snap(((width - pw) * 0.5).max(PAGE_PADDING)));
-            y = top + ph;
+            y = bottom;
         }
-        let height = vh.max(y + PAGE_PADDING);
+        let raw_height = vh.max(y + PAGE_PADDING);
+        let height = if raw_height.is_finite() {
+            raw_height.min(MAX_LAYOUT_EXTENT)
+        } else {
+            MAX_LAYOUT_EXTENT
+        };
         Self {
             zoom,
             sizes,
@@ -479,12 +528,158 @@ impl ScrollShared {
     }
 }
 
+struct LatestSlot<J> {
+    pending: Option<J>,
+    shutdown: bool,
+}
+
+/// Lazily-started single-thread worker whose pending slot keeps only the newest job.
+struct LatestWorker<J: Send + 'static> {
+    name: &'static str,
+    shared: Arc<(Mutex<LatestSlot<J>>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl<J: Send + 'static> LatestWorker<J> {
+    fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            shared: Arc::new((
+                Mutex::new(LatestSlot {
+                    pending: None,
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+            handle: None,
+        }
+    }
+
+    fn clear_pending(&self) {
+        self.shared
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending = None;
+    }
+
+    fn submit(&mut self, job: J, run: fn(J)) {
+        if self
+            .handle
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+            && let Some(dead) = self.handle.take()
+        {
+            let _ = dead.join();
+        }
+        {
+            let mut slot = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            slot.pending = Some(job);
+        }
+        if self.handle.is_none() {
+            let shared = Arc::clone(&self.shared);
+            self.handle = std::thread::Builder::new()
+                .name(self.name.into())
+                .spawn(move || {
+                    let (lock, cv) = &*shared;
+                    loop {
+                        let next = {
+                            let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if slot.shutdown {
+                                    return;
+                                }
+                                if let Some(job) = slot.pending.take() {
+                                    break job;
+                                }
+                                slot = cv.wait(slot).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        run(next);
+                    }
+                })
+                .ok();
+            if self.handle.is_none() {
+                self.clear_pending();
+            }
+        } else {
+            self.shared.1.notify_one();
+        }
+    }
+}
+
+impl<J: Send + 'static> Drop for LatestWorker<J> {
+    fn drop(&mut self) {
+        {
+            let mut slot = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            slot.shutdown = true;
+            slot.pending = None;
+        }
+        self.shared.1.notify_one();
+        // Detach rather than joining so closing a PDF while a background job is running never
+        // blocks the UI thread.
+        drop(self.handle.take());
+    }
+}
+
 enum FindMsg {
     Page(u64, PageMatches),
     Done(u64, usize),
 }
 
-#[derive(Default)]
+struct FindJob {
+    doc: Document,
+    req: FindRequest,
+    cancel: CancelToken,
+    generation: u64,
+    tx: mpsc::Sender<FindMsg>,
+    waker: Option<Waker>,
+}
+
+fn run_find_job(job: FindJob) {
+    if job.cancel.is_cancelled() {
+        return;
+    }
+    let res = job.doc.find(&job.req, &job.cancel, |event| {
+        if let FindEvent::Page(pm) = event
+            && !pm.matches.is_empty()
+        {
+            if job.tx.send(FindMsg::Page(job.generation, pm)).is_err() {
+                return false;
+            }
+            if let Some(w) = job.waker.as_ref() {
+                w();
+            }
+        }
+        true
+    });
+    let total = res.map_or(0, |s| s.progress.hits);
+    let _ = job.tx.send(FindMsg::Done(job.generation, total));
+    if let Some(w) = job.waker.as_ref() {
+        w();
+    }
+}
+
+struct SizesJob {
+    doc: Document,
+    tx: mpsc::Sender<Vec<Size>>,
+    waker: Option<Waker>,
+}
+
+fn run_sizes_job(job: SizesJob) {
+    let exact: Vec<Size> = job
+        .doc
+        .page_sizes()
+        .into_iter()
+        .map(sanitize_size)
+        .collect();
+    if job.tx.send(exact).is_ok()
+        && let Some(w) = job.waker.as_ref()
+    {
+        w();
+    }
+}
+
 struct PdfSearch {
     generation: u64,
     query: String,
@@ -496,11 +691,39 @@ struct PdfSearch {
     resolved: HashMap<usize, Vec<SearchHit>>,
     total_hits: usize,
     current: Option<(usize, usize)>,
+    worker: LatestWorker<FindJob>,
+}
+
+impl Default for PdfSearch {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            query: String::new(),
+            cancel: CancelToken::new(),
+            rx: None,
+            done: false,
+            start_page: 0,
+            pages: BTreeMap::new(),
+            resolved: HashMap::new(),
+            total_hits: 0,
+            current: None,
+            worker: LatestWorker::new("cowork-pdf-find"),
+        }
+    }
+}
+
+impl Drop for PdfSearch {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.rx = None;
+        self.worker.clear_pending();
+    }
 }
 
 impl PdfSearch {
     fn clear(&mut self) {
         self.cancel.cancel();
+        self.worker.clear_pending();
         self.generation = self.generation.wrapping_add(1);
         self.query.clear();
         self.rx = None;
@@ -539,28 +762,17 @@ impl PdfSearch {
             build_index: true,
             ..FindRequest::new(compiled)
         };
-        let _ = std::thread::Builder::new()
-            .name("cowork-pdf-find".into())
-            .spawn(move || {
-                let res = doc.find(&req, &cancel, |event| {
-                    if let FindEvent::Page(pm) = event
-                        && !pm.matches.is_empty()
-                    {
-                        if tx.send(FindMsg::Page(generation, pm)).is_err() {
-                            return false;
-                        }
-                        if let Some(w) = waker.as_ref() {
-                            w();
-                        }
-                    }
-                    true
-                });
-                let total = res.map_or(0, |s| s.progress.hits);
-                let _ = tx.send(FindMsg::Done(generation, total));
-                if let Some(w) = waker.as_ref() {
-                    w();
-                }
-            });
+        self.worker.submit(
+            FindJob {
+                doc,
+                req,
+                cancel,
+                generation,
+                tx,
+                waker,
+            },
+            run_find_job,
+        );
     }
 
     fn drain(&mut self) -> (bool, Option<(usize, usize)>) {
@@ -696,7 +908,7 @@ impl PdfSearch {
     }
 }
 
-struct PdfDocView {
+pub(crate) struct PdfDocView {
     base_doc: Document,
     display_doc: Document,
     edit: Option<EditDoc>,
@@ -704,6 +916,7 @@ struct PdfDocView {
     file_version: Option<FileChangeVersion>,
     sizes: Arc<Vec<Size>>,
     sizes_rx: Option<mpsc::Receiver<Vec<Size>>>,
+    sizes_worker: LatestWorker<SizesJob>,
     current_page: usize,
     ref_page: usize,
     zoom_mode: PdfZoomMode,
@@ -727,33 +940,32 @@ struct PdfDocView {
     tool: PdfTool,
     color_idx: usize,
     selected_annot: Option<SelectedAnnot>,
-    saving: bool,
+    pub(crate) saving: bool,
     pending_save_req: Option<String>,
     pending_save_mark: Option<u64>,
     stale: bool,
+    pending_external_version: Option<Option<FileChangeVersion>>,
     save_error: Option<String>,
     save_conflict: bool,
+    pending_leave: Option<Action>,
 }
 
 impl PdfDocView {
     fn new(preview: &PdfPreview, waker: Option<Waker>) -> Self {
         let sizes = Arc::clone(&preview.sizes);
+        let mut sizes_worker = LatestWorker::new("cowork-pdf-sizes");
         let sizes_rx = if preview.sizes_exact {
             None
         } else {
-            let doc = preview.doc.clone();
             let (tx, rx) = mpsc::channel();
-            let _ = std::thread::Builder::new()
-                .name("cowork-pdf-sizes".into())
-                .spawn(move || {
-                    let exact: Vec<Size> =
-                        doc.page_sizes().into_iter().map(sanitize_size).collect();
-                    if tx.send(exact).is_ok()
-                        && let Some(w) = waker.as_ref()
-                    {
-                        w();
-                    }
-                });
+            sizes_worker.submit(
+                SizesJob {
+                    doc: preview.doc.clone(),
+                    tx,
+                    waker,
+                },
+                run_sizes_job,
+            );
             Some(rx)
         };
         let layout = PdfLayout::compute(
@@ -772,6 +984,7 @@ impl PdfDocView {
             file_version: preview.version.clone(),
             sizes,
             sizes_rx,
+            sizes_worker,
             current_page: 0,
             ref_page: 0,
             zoom_mode: PdfZoomMode::FitWidth,
@@ -798,16 +1011,31 @@ impl PdfDocView {
             pending_save_req: None,
             pending_save_mark: None,
             stale: false,
+            pending_external_version: None,
             save_error: None,
             save_conflict: false,
+            pending_leave: None,
         }
+    }
+
+    fn request_sizes(&mut self, waker: Option<Waker>) {
+        let (tx, rx) = mpsc::channel();
+        self.sizes_rx = Some(rx);
+        self.sizes_worker.submit(
+            SizesJob {
+                doc: self.display_doc.clone(),
+                tx,
+                waker,
+            },
+            run_sizes_job,
+        );
     }
 
     fn render_id(&self) -> u64 {
         self.display_doc.id()
     }
 
-    fn dirty(&self) -> bool {
+    pub(crate) fn dirty(&self) -> bool {
         self.edit
             .as_ref()
             .is_some_and(|e| e.state_mark() != self.saved_mark)
@@ -924,15 +1152,14 @@ impl PdfDocView {
 
 /// Ephemeral PDF viewer host stored once on `PreviewUiState`.
 ///
-/// The background [`PageRenderer`], [`PdfGpuScenes`], and [`PdfOcr`] workers are all constructed
-/// lazily on first PDF use, so windows that never open a PDF allocate zero worker threads.
+/// The background [`PageRenderer`] and [`PdfOcr`] workers are both constructed lazily on first PDF
+/// use, so windows that never open a PDF allocate zero worker threads.
 pub(crate) struct PdfViewerState {
     renderer: Option<Arc<PageRenderer>>,
-    pub(crate) gpu: Option<PdfGpuScenes>,
     ocr: Option<PdfOcr>,
     notify_has_waker: bool,
     landed: Arc<AtomicBool>,
-    docs: HashMap<u64, PdfDocView>,
+    pub(crate) docs: HashMap<u64, PdfDocView>,
     tiles: HashMap<TileKey, ShownTile>,
     active_doc: Option<u64>,
     pub(crate) find_open: bool,
@@ -947,7 +1174,6 @@ impl Default for PdfViewerState {
     fn default() -> Self {
         Self {
             renderer: None,
-            gpu: None,
             ocr: None,
             notify_has_waker: false,
             landed: Arc::new(AtomicBool::new(false)),
@@ -976,29 +1202,6 @@ impl Drop for PdfViewerState {
 }
 
 impl PdfViewerState {
-    pub(crate) fn has_open_docs(&self) -> bool {
-        !self.docs.is_empty()
-    }
-
-    pub(crate) fn active_visible_pages(&self) -> Option<(u64, Range<usize>)> {
-        let base_id = self.active_doc?;
-        let view = self.docs.get(&base_id)?;
-        let y = view.scroll.pos()[1];
-        Some((view.render_id(), view.layout.range(y, y + view.viewport[1])))
-    }
-
-    pub(crate) fn forget_cpu_tiles_for_gpu(&mut self, display_id: u64, pages: Range<usize>) {
-        if let Some(r) = self.renderer.as_ref() {
-            r.forget_tiles(display_id, pages.clone());
-        }
-        if let Some(base_id) = self.active_doc
-            && let Some(view) = self.docs.get(&base_id)
-            && view.render_id() == display_id
-        {
-            view.display_doc.forget_lists(pages, false);
-        }
-    }
-
     fn ensure_renderer(&mut self, waker: Option<&Waker>) -> Arc<PageRenderer> {
         let renderer = self
             .renderer
@@ -1012,11 +1215,6 @@ impl PdfViewerState {
                     w();
                 }
             });
-            if let Some(g) = self.gpu.as_ref()
-                && let Some(w) = waker.cloned()
-            {
-                g.set_waker(w);
-            }
             if let Some(o) = self.ocr.as_ref()
                 && let Some(w) = waker.cloned()
             {
@@ -1030,21 +1228,6 @@ impl PdfViewerState {
             });
         }
         Arc::clone(renderer)
-    }
-
-    fn ensure_gpu(&mut self, waker: Option<&Waker>) {
-        if self.gpu.is_none()
-            && let Some(scenes) = PdfGpuScenes::new()
-        {
-            if let Some(w) = waker.cloned() {
-                scenes.set_waker(w);
-            }
-            self.gpu = Some(scenes);
-        } else if let Some(g) = self.gpu.as_ref()
-            && let Some(w) = waker.cloned()
-        {
-            g.set_waker(w);
-        }
     }
 
     fn ensure_ocr(&mut self, waker: Option<&Waker>) -> &mut PdfOcr {
@@ -1079,11 +1262,7 @@ impl PdfViewerState {
             return;
         };
         if matches!(key.kind, TileKind::Tile { .. })
-            && (TileKey::quantize(view.layout.zoom * view.dpr) != key.scale_q
-                || self
-                    .gpu
-                    .as_ref()
-                    .is_some_and(|g| g.draws(key.doc, key.page as usize)))
+            && TileKey::quantize(view.layout.zoom * view.dpr) != key.scale_q
         {
             return;
         }
@@ -1117,12 +1296,6 @@ impl PdfViewerState {
                         r.forget(rid);
                     }
                 }
-                if let Some(g) = self.gpu.as_ref() {
-                    g.forget(*id);
-                    if rid != *id {
-                        g.forget(rid);
-                    }
-                }
                 if let Some(o) = self.ocr.as_mut() {
                     o.forget(*id);
                     if rid != *id {
@@ -1151,9 +1324,6 @@ impl PdfViewerState {
         let base_id = preview.doc.id();
         self.active_doc = Some(base_id);
         let renderer = self.ensure_renderer(waker);
-        if !scene_mode {
-            self.ensure_gpu(waker);
-        }
 
         let (
             doc,
@@ -1233,18 +1403,6 @@ impl PdfViewerState {
         let _ = scroll;
         let rs = zoom * dpr;
 
-        // Feed GPU scene builders once GPU pipelines are ready/racing or initial CPU tiles settled.
-        if let Some(g) = self.gpu.as_ref()
-            && !scene_mode
-            && (g.on_gpu() || g.is_racing() || sharp_scale.is_some())
-        {
-            g.want(
-                &doc,
-                vis.clone().chain(near.clone().filter(|p| !vis.contains(p))),
-                rs,
-            );
-        }
-
         // Feed background OCR for visible pages and one page ahead/behind in live windows.
         if !scene_mode {
             let ocr_pages: Vec<usize> = vis
@@ -1261,9 +1419,6 @@ impl PdfViewerState {
             self.ensure_ocr(waker).want(&doc, ocr_pages);
         }
 
-        let gpu_draws = |page: usize| {
-            !scene_mode && self.gpu.as_ref().is_some_and(|g| g.draws(render_id, page))
-        };
         let mut jobs: Vec<TileJob> = Vec::new();
         let mut show: HashSet<TileKey> = HashSet::new();
         let make_job = |key: TileKey| TileJob {
@@ -1282,7 +1437,7 @@ impl PdfViewerState {
         }
 
         let mut tiles = Vec::new();
-        for page in vis.clone().filter(|p| !gpu_draws(*p)) {
+        for page in vis.clone() {
             tiles_in(
                 (render_id, layers),
                 page,
@@ -1326,10 +1481,7 @@ impl PdfViewerState {
             view_rect.y1 + viewport[1] * 0.5,
         );
         let mut ahead = Vec::new();
-        for page in layout_snapshot
-            .range(ahead_rect.y0, ahead_rect.y1)
-            .filter(|p| !gpu_draws(*p))
-        {
+        for page in layout_snapshot.range(ahead_rect.y0, ahead_rect.y1) {
             tiles_in(
                 (render_id, layers),
                 page,
@@ -1370,20 +1522,11 @@ impl PdfViewerState {
                 TileKind::Preview => r.intersects(&view_rect),
             }
         };
-        let mut missing_tiles: HashSet<u32> = tiles
+        let missing_tiles: HashSet<u32> = tiles
             .iter()
             .filter(|k| on_screen(k) && !self.tiles.contains_key(k) && !renderer.has(k))
             .map(|k| k.page)
             .collect();
-        if let Some(g) = self.gpu.as_ref()
-            && !scene_mode
-        {
-            missing_tiles.extend(
-                vis.clone()
-                    .filter(|&p| g.draws(render_id, p) && !g.has(render_id, p))
-                    .map(|p| p as u32),
-            );
-        }
         let held: HashSet<u32> = if since.elapsed() >= ZOOM_HOLD {
             HashSet::new()
         } else {
@@ -1526,20 +1669,24 @@ fn tiles_in(
     out: &mut Vec<TileKey>,
 ) {
     let r = page_rect.intersect(&view);
-    if r.is_empty() {
+    if r.is_empty() || !zoom.is_finite() || zoom <= 0.0 || !rs.is_finite() || rs <= 0.0 {
         return;
     }
     let k = rs / zoom;
+    if !k.is_finite() || k <= 0.0 {
+        return;
+    }
     let fw = (page_rect.width() * k).ceil();
     let fh = (page_rect.height() * k).ceil();
     let t = TILE as f32;
-    let c0 = (((r.x0 - page_rect.x0) * k) / t).floor().max(0.0) as u32;
-    let c1 = (((r.x1 - page_rect.x0) * k).min(fw) / t).ceil() as u32;
-    let r0 = (((r.y0 - page_rect.y0) * k) / t).floor().max(0.0) as u32;
-    let r1 = (((r.y1 - page_rect.y0) * k).min(fh) / t).ceil() as u32;
+    let max_end = usize::from(u16::MAX) + 1;
+    let c0 = ((((r.x0 - page_rect.x0) * k) / t).floor().max(0.0) as usize).min(max_end);
+    let c1 = ((((r.x1 - page_rect.x0) * k).min(fw) / t).ceil().max(0.0) as usize).min(max_end);
+    let r0 = ((((r.y0 - page_rect.y0) * k) / t).floor().max(0.0) as usize).min(max_end);
+    let r1 = ((((r.y1 - page_rect.y0) * k).min(fh) / t).ceil().max(0.0) as usize).min(max_end);
     for row in r0..r1 {
         for col in c0..c1 {
-            out.push(TileKey::tile(doc, page, rs, col, row).with_layers(layers));
+            out.push(TileKey::tile(doc, page, rs, col as u32, row as u32).with_layers(layers));
         }
     }
 }
@@ -1560,7 +1707,7 @@ fn active_pdf_with_path(s: &AppState) -> Option<(String, PdfPreview)> {
     }
     if let Some(crate::views::shell::side_tabs::SideTab::File { path, .. }) =
         &s.shell_ui.active_side_tab
-        && let Some(preview) = s.shell_ui.open_file_previews.get(path)
+        && let Some(preview) = crate::views::shell::side_tabs::open_file_preview(s, path)
         && let Some(PreviewImage::Pdf(pdf)) = preview.image.as_ref()
     {
         return Some((preview.path.clone(), pdf.clone()));
@@ -1650,6 +1797,9 @@ pub(crate) fn handle_external_change(
         && (view.dirty() || view.saving)
     {
         view.stale = true;
+        if view.saving {
+            view.pending_external_version = Some(incoming.cloned());
+        }
         return true;
     }
     false
@@ -1663,35 +1813,88 @@ pub(crate) fn apply_saved(
     path: String,
     result: Result<FileChangeVersion, String>,
 ) {
-    let Some(view) = s.preview_ui.pdf.docs.get_mut(&doc_id) else {
-        return;
-    };
-    if view.pending_save_req.as_deref() != Some(request_id.as_str()) {
-        return;
-    }
-    view.pending_save_req = None;
-    let saved_mark = view.pending_save_mark.take();
-    view.saving = false;
-    match result {
-        Ok(version) => {
-            if let Some(mark) = saved_mark {
-                view.saved_mark = mark;
+    let mut next_leave = None;
+    {
+        let Some(view) = s.preview_ui.pdf.docs.get_mut(&doc_id) else {
+            return;
+        };
+        if view.pending_save_req.as_deref() != Some(request_id.as_str()) {
+            return;
+        }
+        view.pending_save_req = None;
+        let saved_mark = view.pending_save_mark.take();
+        let pending_external = view.pending_external_version.take();
+        view.saving = false;
+        match result {
+            Ok(version) => {
+                if let Some(mark) = saved_mark {
+                    view.saved_mark = mark;
+                }
+                view.file_version = Some(version.clone());
+                view.stale = match pending_external {
+                    None => false,
+                    Some(Some(ref v)) if v == &version => false,
+                    Some(_) => true,
+                };
+                view.save_error = None;
+                view.save_conflict = false;
+                if !view.dirty() {
+                    next_leave = view.pending_leave.take();
+                }
+                s.preview_ui.pdf.last_saved_version = Some((path, version));
             }
-            view.file_version = Some(version.clone());
-            view.stale = false;
-            view.save_error = None;
-            view.save_conflict = false;
-            s.preview_ui.pdf.last_saved_version = Some((path, version));
+            Err(err) => {
+                view.pending_leave = None;
+                view.save_conflict = err.starts_with("conflict:");
+                view.save_error = Some(err.strip_prefix("conflict:").unwrap_or(&err).trim().into());
+            }
         }
-        Err(err) => {
-            view.save_conflict = err.starts_with("conflict:");
-            view.save_error = Some(err.strip_prefix("conflict:").unwrap_or(&err).trim().into());
+    }
+    if let Some(action) = next_leave {
+        s.dispatch(action);
+    }
+}
+
+impl AppState {
+    pub(crate) fn defer_pdf_navigation(&mut self, action: &Action) -> bool {
+        let Some(preview) = active_pdf_preview(self) else {
+            return false;
+        };
+        let Some(view) = self.preview_ui.pdf.docs.get_mut(&preview.doc_id()) else {
+            return false;
+        };
+        if view.dirty() || view.saving {
+            view.pending_leave = Some(action.clone());
+            return true;
         }
+        view.pending_leave = None;
+        false
+    }
+}
+
+fn discard_pdf_edits_and_leave(s: &mut AppState, doc_id: u64) {
+    let next = if let Some(view) = s.preview_ui.pdf.docs.get_mut(&doc_id) {
+        if view.saving {
+            return;
+        }
+        view.edit = None;
+        view.display_doc = view.base_doc.clone();
+        view.selected_annot = None;
+        view.stale = false;
+        view.pending_external_version = None;
+        view.save_error = None;
+        view.save_conflict = false;
+        view.pending_leave.take()
+    } else {
+        None
+    };
+    if let Some(action) = next {
+        s.dispatch(action);
     }
 }
 
 /// Synchronizes ephemeral PDF view entries with open previews: prunes closed documents (freeing
-/// cached tiles, GPU scenes, OCR jobs, and searches) and ensures the active PDF has a `PdfDocView`
+/// cached tiles, OCR jobs, and searches) and ensures the active PDF has a `PdfDocView`
 /// ready before its first frame without spawning worker threads until layout or poll runs.
 pub(crate) fn sync_open(s: &mut AppState) {
     if !s.preview_ui.pdf.docs.is_empty() {
@@ -1707,20 +1910,13 @@ pub(crate) fn sync_open(s: &mut AppState) {
     }
 }
 
-/// Drains newly landed Darkline tiles, GPU scenes, OCR events, background page sizes, scroll
+/// Drains newly landed Darkline tiles, OCR events, background page sizes, scroll
 /// syncs, and search hits. Returns `true` only when visible PDF state changed.
 pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
     let active = active_pdf_preview(s);
-    let has_gpu_landed = s
-        .preview_ui
-        .pdf
-        .gpu
-        .as_ref()
-        .is_some_and(PdfGpuScenes::take_landed);
     if active.is_none()
         && s.preview_ui.pdf.docs.is_empty()
         && !s.preview_ui.pdf.landed.load(Ordering::Acquire)
-        && !has_gpu_landed
     {
         return false;
     }
@@ -1734,7 +1930,7 @@ pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
     let dpr = tx.scale().clamp(0.5, 4.0);
     let waker = waker_for(s);
     let scene_mode = s.scene_mode;
-    let landed = s.preview_ui.pdf.landed.swap(false, Ordering::AcqRel) || has_gpu_landed;
+    let landed = s.preview_ui.pdf.landed.swap(false, Ordering::AcqRel);
     let mut changed = false;
     let mut jump_to_hit = None;
     let mut needs_sync = landed || s.preview_ui.pdf.active_doc != Some(doc_id);
@@ -1822,7 +2018,6 @@ fn refresh_overlay(
     s: &mut AppState,
     doc_id: u64,
     pairs: &[(usize, usize)],
-    redrawn: &HashSet<usize>,
     relayout: bool,
     tx: &mut Tx,
 ) -> Result<(), String> {
@@ -1860,22 +2055,11 @@ fn refresh_overlay(
             view.sizes = Arc::new(raw.into_iter().map(sanitize_size).collect());
             view.current_page = view.current_page.min(view.sizes.len().saturating_sub(1));
             view.ref_page = view.current_page;
-            if !exact {
-                let doc = view.display_doc.clone();
-                let wake = waker.clone();
-                let (stx, srx) = mpsc::channel();
-                let _ = std::thread::Builder::new()
-                    .name("cowork-pdf-sizes".into())
-                    .spawn(move || {
-                        let all: Vec<Size> =
-                            doc.page_sizes().into_iter().map(sanitize_size).collect();
-                        if stx.send(all).is_ok()
-                            && let Some(w) = wake.as_ref()
-                        {
-                            w();
-                        }
-                    });
-                view.sizes_rx = Some(srx);
+            if exact {
+                view.sizes_rx = None;
+                view.sizes_worker.clear_pending();
+            } else {
+                view.request_sizes(waker.clone());
             }
             view.relayout();
         }
@@ -1893,9 +2077,6 @@ fn refresh_overlay(
     if old_id != new_id {
         if let Some(r) = s.preview_ui.pdf.renderer.as_ref() {
             r.replace_doc(old_id, new_id, pairs);
-        }
-        if let Some(g) = s.preview_ui.pdf.gpu.as_ref() {
-            g.replace_doc(old_id, new_id, pairs, redrawn);
         }
         if let Some(o) = s.preview_ui.pdf.ocr.as_mut() {
             o.carry(old_id, new_id, pairs);
@@ -1984,7 +2165,7 @@ fn apply_text_markup(s: &mut AppState, doc_id: u64, kind: TextMarkKind, tx: &mut
                 .filter(|p| !redrawn.contains(p))
                 .map(|p| (p, p))
                 .collect();
-            if let Err(err) = refresh_overlay(s, doc_id, &pairs, &redrawn, false, tx) {
+            if let Err(err) = refresh_overlay(s, doc_id, &pairs, false, tx) {
                 ensure_view_mut(s, &preview).save_error = Some(err);
             }
         }
@@ -2026,13 +2207,11 @@ fn add_note_at(s: &mut AppState, doc_id: u64, page: usize, pt: Point, tx: &mut T
     };
     match res {
         Ok(_) => {
-            let mut redrawn = HashSet::new();
-            redrawn.insert(page);
             let pairs: Vec<(usize, usize)> = (0..page_count)
                 .filter(|p| *p != page)
                 .map(|p| (p, p))
                 .collect();
-            if let Err(err) = refresh_overlay(s, doc_id, &pairs, &redrawn, false, tx) {
+            if let Err(err) = refresh_overlay(s, doc_id, &pairs, false, tx) {
                 ensure_view_mut(s, &preview).save_error = Some(err);
                 return;
             }
@@ -2124,13 +2303,11 @@ fn commit_annot_contents(s: &mut AppState, doc_id: u64, tx: &mut Tx) {
     };
     match res {
         Ok(()) => {
-            let mut redrawn = HashSet::new();
-            redrawn.insert(sel.page);
             let pairs: Vec<(usize, usize)> = (0..page_count)
                 .filter(|p| *p != sel.page)
                 .map(|p| (p, p))
                 .collect();
-            if let Err(err) = refresh_overlay(s, doc_id, &pairs, &redrawn, false, tx) {
+            if let Err(err) = refresh_overlay(s, doc_id, &pairs, false, tx) {
                 ensure_view_mut(s, &preview).save_error = Some(err);
             } else {
                 s.preview_ui.pdf.annot_edit.focused = false;
@@ -2168,13 +2345,11 @@ fn delete_selected_annot(s: &mut AppState, doc_id: u64, tx: &mut Tx) {
         Ok(()) => {
             ensure_view_mut(s, &preview).selected_annot = None;
             s.preview_ui.pdf.annot_edit = TextEdit::default();
-            let mut redrawn = HashSet::new();
-            redrawn.insert(sel.page);
             let pairs: Vec<(usize, usize)> = (0..page_count)
                 .filter(|p| *p != sel.page)
                 .map(|p| (p, p))
                 .collect();
-            if let Err(err) = refresh_overlay(s, doc_id, &pairs, &redrawn, false, tx) {
+            if let Err(err) = refresh_overlay(s, doc_id, &pairs, false, tx) {
                 ensure_view_mut(s, &preview).save_error = Some(err);
             }
         }
@@ -2207,13 +2382,11 @@ fn rotate_current_page(s: &mut AppState, doc_id: u64, tx: &mut Tx) {
     };
     match res {
         Ok(()) => {
-            let mut redrawn = HashSet::new();
-            redrawn.insert(page);
             let pairs: Vec<(usize, usize)> = (0..page_count)
                 .filter(|p| *p != page)
                 .map(|p| (p, p))
                 .collect();
-            if let Err(err) = refresh_overlay(s, doc_id, &pairs, &redrawn, true, tx) {
+            if let Err(err) = refresh_overlay(s, doc_id, &pairs, true, tx) {
                 ensure_view_mut(s, &preview).save_error = Some(err);
             }
         }
@@ -2262,7 +2435,7 @@ fn delete_current_page(s: &mut AppState, doc_id: u64, tx: &mut Tx) {
                 .filter(|&i| i != page)
                 .map(|i| (i, if i > page { i - 1 } else { i }))
                 .collect();
-            if let Err(err) = refresh_overlay(s, doc_id, &pairs, &HashSet::new(), true, tx) {
+            if let Err(err) = refresh_overlay(s, doc_id, &pairs, true, tx) {
                 ensure_view_mut(s, &preview).save_error = Some(err);
             }
         }
@@ -2298,9 +2471,7 @@ fn undo_or_redo(s: &mut AppState, doc_id: u64, redo: bool, tx: &mut Tx) {
             let view = ensure_view_mut(s, &preview);
             view.selected_annot = None;
             view.selection = None;
-            let n = view.sizes.len();
-            let redrawn: HashSet<usize> = (0..n).collect();
-            if let Err(err) = refresh_overlay(s, doc_id, &[], &redrawn, true, tx) {
+            if let Err(err) = refresh_overlay(s, doc_id, &[], true, tx) {
                 ensure_view_mut(s, &preview).save_error = Some(err);
             }
         }
@@ -2340,6 +2511,7 @@ fn save_pdf(s: &mut AppState, doc_id: u64, force: bool) {
         view.save_conflict = false;
         view.pending_save_req = Some(request_id.clone());
         view.pending_save_mark = Some(save_mark);
+        view.pending_external_version = None;
     }
     s.send_native(NativeCommand::SavePdfPreview {
         request_id,
@@ -2360,8 +2532,10 @@ fn reload_pdf_discarding_edits(s: &mut AppState, doc_id: u64) {
     remember_pose(s, &path, doc_id);
     if let Some(view) = s.preview_ui.pdf.docs.get_mut(&preview.doc_id()) {
         view.stale = false;
+        view.pending_external_version = None;
         view.edit = None;
         view.selected_annot = None;
+        view.pending_leave = None;
     }
     s.refresh_editor_preview(&workspace_id, &path);
 }
@@ -2776,6 +2950,7 @@ fn paint_shown(el: El, shown: &ShownTile) -> El {
 pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens) -> El {
     let doc_id = pdf.doc_id();
     let view = s.preview_ui.pdf.docs.get(&doc_id);
+    let has_pending_leave = view.is_some_and(|v| v.pending_leave.is_some());
     let (
         display_doc,
         count,
@@ -3107,21 +3282,6 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
             sheet = sheet.child(paint_shown(tile_el, shown));
         }
 
-        if !s.scene_mode
-            && s.preview_ui
-                .pdf
-                .gpu
-                .as_ref()
-                .is_some_and(|g| g.has(render_id, page_idx))
-        {
-            sheet = sheet.child(
-                pdf_gpu::effect_slot(render_id, page_idx)
-                    .key("gpu")
-                    .absolute(0.0, 0.0)
-                    .size(r.width(), r.height()),
-            );
-        }
-
         if let Some(v) = view {
             if let Some(hits) = v.search.resolved.get(&page_idx) {
                 for (hit_idx, hit) in hits.iter().enumerate() {
@@ -3163,7 +3323,7 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
         }
 
         // Sticky-note markers (`/Text`) drawn at a fixed screen size because `no_zoom` is false
-        // on tile and GPU renders.
+        // on tile renders.
         let annots = display_doc.annots(page_idx);
         for annot in annots.iter().filter(|a| a.note() && a.reply_to.is_none()) {
             let ax = (annot.rect[0] * z).clamp(0.0, (r.width() - NOTE_MARKER_SIZE).max(0.0));
@@ -3584,6 +3744,60 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
         root = root.child(edit_bar).child(hairline(t));
     }
 
+    if has_pending_leave && (dirty || saving) {
+        let label = if saving {
+            "Waiting for PDF save to finish…"
+        } else {
+            "Save your PDF edits before leaving?"
+        };
+        let leave_banner = col()
+            .key("pdf-leave-notice")
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(8.0)
+            .gap(6.0)
+            .fill(t.fill_soft)
+            .child(text(label).font(t.label).color(t.text_base).wrap())
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(6.0)
+                    .child(
+                        secondary_button("Keep editing")
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut AppState| {
+                                if let Some(view) = s.preview_ui.pdf.docs.get_mut(&doc_id) {
+                                    view.pending_leave = None;
+                                }
+                            })
+                            .build(k)
+                            .key("pdf-leave-stay"),
+                    )
+                    .child(
+                        danger_button("Discard")
+                            .control_size(ControlSize::Small)
+                            .disabled(saving)
+                            .on_press(move |s: &mut AppState| {
+                                discard_pdf_edits_and_leave(s, doc_id);
+                            })
+                            .build(k)
+                            .key("pdf-leave-discard"),
+                    )
+                    .child(
+                        primary_button("Save changes")
+                            .control_size(ControlSize::Small)
+                            .disabled(!dirty || saving)
+                            .on_press(move |s: &mut AppState| save_pdf(s, doc_id, false))
+                            .build(k)
+                            .key("pdf-leave-save"),
+                    ),
+            );
+        root = root.child(leave_banner).child(hairline(t));
+    }
+
     if stale || save_error.is_some() {
         let mut notice = row()
             .key("pdf-edit-notice")
@@ -3985,7 +4199,7 @@ pub(super) mod tests {
         state
             .shell_ui
             .open_file_previews
-            .insert(path.clone(), preview);
+            .insert((preview.workspace_id.clone(), path.clone()), preview);
         crate::views::shell::side_tabs::open_file_tab(&mut state, path, title);
         state.sync_preview_ui();
 
@@ -4147,7 +4361,6 @@ pub(super) mod tests {
         let mut tx = Tx::default();
         assert!(!poll(&mut empty, &mut tx));
         assert!(empty.preview_ui.pdf.renderer.is_none());
-        assert!(empty.preview_ui.pdf.gpu.is_none());
         assert!(empty.preview_ui.pdf.ocr.is_none());
 
         let mut rt = runtime(read_pdf(&build_two_page_pdf()));
@@ -4206,5 +4419,272 @@ pub(super) mod tests {
         assert!(!doc_view(&rt).saving);
         assert_eq!(doc_view(&rt).saved_mark, first_mark);
         assert!(doc_view(&rt).dirty());
+    }
+
+    #[test]
+    fn sanitize_size_clamps_bounds_and_falls_back_on_invalid() {
+        for bad in [
+            Size::new(0.0, 100.0),
+            Size::new(100.0, -1.0),
+            Size::new(f32::NAN, 100.0),
+            Size::new(100.0, f32::INFINITY),
+            Size::new(f32::NEG_INFINITY, 100.0),
+        ] {
+            let s = sanitize_size(bad);
+            assert_eq!((s.w, s.h), (612.0, 792.0));
+        }
+        let tiny = sanitize_size(Size::new(0.001, 0.25));
+        assert_eq!((tiny.w, tiny.h), (MIN_PAGE_PT, MIN_PAGE_PT));
+        let huge = sanitize_size(Size::new(99_999.0, 20_000.0));
+        assert_eq!((huge.w, huge.h), (MAX_PAGE_PT, MAX_PAGE_PT));
+        let normal = sanitize_size(Size::new(595.0, 842.0));
+        assert_eq!((normal.w, normal.h), (595.0, 842.0));
+    }
+
+    #[test]
+    fn layout_and_tiles_clamp_extreme_zoom_and_coordinates() {
+        let sizes = Arc::new(vec![Size::new(1.0, 1.0), Size::new(14_400.0, 14_400.0)]);
+        let layout = PdfLayout::compute(
+            sizes,
+            PdfZoomMode::Custom,
+            f32::INFINITY,
+            0,
+            [f32::INFINITY, f32::NAN],
+            4.0,
+        );
+        assert!(layout.zoom.is_finite());
+        assert!(layout.zoom * 4.0 <= MAX_RENDER_SCALE + 0.01);
+        assert!(layout.width.is_finite());
+        assert!(layout.height.is_finite());
+
+        let mut out = Vec::new();
+        let far_page = Rect::from_xywh(0.0, 0.0, 1.0e9, 1.0e9);
+        let far_view = Rect::from_xywh(1.0e8, 1.0e8, 512.0, 512.0);
+        tiles_in((1, 0), 0, far_page, far_view, 1.0, 1.0, &mut out);
+        assert!(out.is_empty());
+
+        let edge_origin = f32::from(u16::MAX) * TILE as f32;
+        let edge_view = Rect::from_xywh(edge_origin, edge_origin, 2048.0, 2048.0);
+        tiles_in((1, 0), 0, far_page, edge_view, 1.0, 1.0, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].kind,
+            TileKind::Tile {
+                col: u16::MAX,
+                row: u16::MAX
+            }
+        );
+    }
+
+    #[test]
+    fn apply_saved_preserves_stale_for_distinct_or_unknown_external_change() {
+        let make_ver = |tag: &str, size: u64| FileChangeVersion {
+            modified_at_ms: size as f64,
+            change_time_ms: size as f64,
+            size,
+            fingerprint: tag.to_string(),
+        };
+        let mut rt = runtime(read_pdf(&build_text_and_link_pdf()));
+        let doc_id = pdf_handle(&rt).doc_id();
+        let path = rt.state.active_file_preview.as_ref().unwrap().path.clone();
+
+        let start_save = |rt: &mut Runtime<AppState>, req: &str| {
+            let view = rt.state.preview_ui.pdf.docs.get_mut(&doc_id).unwrap();
+            view.saving = true;
+            view.stale = false;
+            view.pending_save_req = Some(req.to_string());
+            view.pending_external_version = None;
+        };
+
+        let saved = make_ver("v-saved", 100);
+        let other = make_ver("v-other", 200);
+
+        start_save(&mut rt, "req-1");
+        assert!(handle_external_change(&mut rt.state, &path, Some(&other)));
+        apply_saved(
+            &mut rt.state,
+            "req-1".into(),
+            doc_id,
+            path.clone(),
+            Ok(saved.clone()),
+        );
+        assert!(doc_view(&rt).stale);
+
+        start_save(&mut rt, "req-2");
+        assert!(handle_external_change(&mut rt.state, &path, None));
+        apply_saved(
+            &mut rt.state,
+            "req-2".into(),
+            doc_id,
+            path.clone(),
+            Ok(saved.clone()),
+        );
+        assert!(doc_view(&rt).stale);
+
+        start_save(&mut rt, "req-3");
+        rt.state.preview_ui.pdf.last_saved_version = None;
+        assert!(handle_external_change(&mut rt.state, &path, Some(&saved)));
+        apply_saved(
+            &mut rt.state,
+            "req-3".into(),
+            doc_id,
+            path.clone(),
+            Ok(saved.clone()),
+        );
+        assert!(!doc_view(&rt).stale);
+
+        start_save(&mut rt, "req-4");
+        apply_saved(&mut rt.state, "req-4".into(), doc_id, path, Ok(saved));
+        assert!(!doc_view(&rt).stale);
+    }
+
+    #[test]
+    fn latest_worker_reuses_single_thread_and_overwrites_pending_job() {
+        struct Job {
+            id: usize,
+            gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+            started: Option<mpsc::Sender<()>>,
+            done: mpsc::Sender<(usize, std::thread::ThreadId)>,
+        }
+        fn run(job: Job) {
+            if let Some(started) = job.started {
+                let _ = started.send(());
+            }
+            if let Some(gate) = job.gate {
+                let (lock, cv) = &*gate;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
+            }
+            let _ = job.done.send((job.id, std::thread::current().id()));
+        }
+
+        let mut worker = LatestWorker::new("cowork-pdf-test");
+        assert!(worker.handle.is_none());
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        worker.submit(
+            Job {
+                id: 1,
+                gate: Some(Arc::clone(&gate)),
+                started: Some(started_tx),
+                done: done_tx.clone(),
+            },
+            run,
+        );
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        for id in [2, 3] {
+            worker.submit(
+                Job {
+                    id,
+                    gate: None,
+                    started: None,
+                    done: done_tx.clone(),
+                },
+                run,
+            );
+        }
+
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+
+        let (id1, tid1) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (id_last, tid_last) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(id1, 1);
+        assert_eq!(id_last, 3);
+        assert_eq!(tid1, tid_last);
+    }
+
+    #[test]
+    fn latest_worker_drop_detaches_without_blocking_on_in_flight_job() {
+        struct Job {
+            id: usize,
+            gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+            started: Option<mpsc::Sender<()>>,
+            done: mpsc::Sender<usize>,
+        }
+        fn run(job: Job) {
+            if let Some(tx) = job.started {
+                let _ = tx.send(());
+            }
+            if let Some(gate) = job.gate {
+                let (lock, cv) = &*gate;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
+            }
+            let _ = job.done.send(job.id);
+        }
+
+        let mut worker = LatestWorker::new("cowork-pdf-drop-test");
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        worker.submit(
+            Job {
+                id: 1,
+                gate: Some(Arc::clone(&gate)),
+                started: Some(started_tx),
+                done: done_tx.clone(),
+            },
+            run,
+        );
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.submit(
+            Job {
+                id: 2,
+                gate: None,
+                started: None,
+                done: done_tx,
+            },
+            run,
+        );
+
+        let started_drop = Instant::now();
+        drop(worker);
+        assert!(started_drop.elapsed() < Duration::from_secs(1));
+
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn dirty_pdf_defers_navigation_until_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dirty.pdf");
+        fs::write(&path, build_text_and_link_pdf()).unwrap();
+        let roots = vec![dir.path().to_owned()];
+        let preview =
+            load_file_preview_state(&roots, "ws", &path, DEFAULT_PREVIEW_MAX_BYTES).unwrap();
+        let mut rt = runtime(preview);
+        let doc_id = pdf_handle(&rt).doc_id();
+
+        assert!(
+            !rt.state
+                .defer_pdf_navigation(&Action::Shell(ShellAction::CloseFilePreview))
+        );
+
+        rt.update(|s, tx| rotate_current_page(s, doc_id, tx));
+        assert!(doc_view(&rt).dirty());
+
+        rt.state
+            .dispatch(Action::Shell(ShellAction::CloseFilePreview));
+        assert!(rt.state.active_file_preview.is_some());
+        assert!(doc_view(&rt).pending_leave.is_some());
+
+        discard_pdf_edits_and_leave(&mut rt.state, doc_id);
+        assert!(rt.state.active_file_preview.is_none());
     }
 }

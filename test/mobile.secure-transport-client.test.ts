@@ -1091,7 +1091,7 @@ describe("mobile secure transport client", () => {
           return await new Promise<Response>(() => {});
         }
         if (request.url.endsWith("/rpc")) {
-          throw new Error("Network request failed: Could not connect to the server");
+          throw new Error("Pinned HTTPS certificate mismatch.");
         }
         return new Response("", { status: 404 });
       }) as never,
@@ -1106,10 +1106,10 @@ describe("mobile secure transport client", () => {
     await client.connectFromQrPayload(buildPayload({ hosts: ["192.168.1.10"] }));
     pairing = false;
 
-    await expect(client.sendPlaintext("{}")).rejects.toThrow(/Could not connect/);
+    await expect(client.sendPlaintext("{}")).rejects.toThrow(/certificate mismatch/);
     expect((await client.getSnapshot()).status).toBe("connecting");
 
-    await expect(client.sendPlaintext("{}")).rejects.toThrow(/Could not connect/);
+    await expect(client.sendPlaintext("{}")).rejects.toThrow(/certificate mismatch/);
 
     const snapshot = await client.getSnapshot();
     expect(snapshot).toMatchObject({
@@ -1166,7 +1166,7 @@ describe("mobile secure transport client", () => {
         }
         if (request.url.endsWith("/rpc")) {
           if (rpcShouldFail) {
-            throw new Error("Network request failed: Could not connect to the server");
+            throw new Error("Pinned HTTPS certificate mismatch.");
           }
           return new Response("", { status: 200 });
         }
@@ -1178,11 +1178,11 @@ describe("mobile secure transport client", () => {
     await client.connectFromQrPayload(buildPayload({ hosts: ["192.168.1.10"] }));
     pairing = false;
 
-    await expect(client.sendPlaintext("{}")).rejects.toThrow(/Could not connect/);
+    await expect(client.sendPlaintext("{}")).rejects.toThrow(/certificate mismatch/);
     rpcShouldFail = false;
     await client.sendPlaintext("{}");
     rpcShouldFail = true;
-    await expect(client.sendPlaintext("{}")).rejects.toThrow(/Could not connect/);
+    await expect(client.sendPlaintext("{}")).rejects.toThrow(/certificate mismatch/);
 
     expect((await client.getSnapshot()).status).toBe("connecting");
   });

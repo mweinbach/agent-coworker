@@ -104,7 +104,7 @@ The session runtime path does not currently enforce raw-loop strict validation s
 
 ## Feature Flags
 
-The native desktop app resolves the switches in **Settings → Desktop → Optional features** in `crates/cowork-desktop/src/state.rs`. The UI and native worker use the same resolver. For each of these three switches, an explicit environment value wins over the saved desktop preference, followed by the default of off. This applies to packaged and development builds. Use `1` to enable a feature or `0` to disable it.
+The native desktop app resolves the switches in **Settings → Desktop → Optional features** in `crates/cowork-desktop/src/state/`. The UI and native worker use the same resolver. For each of these three switches, an explicit environment value wins over the saved desktop preference, followed by the default of off. This applies to packaged and development builds. Use `1` to enable a feature or `0` to disable it.
 
 | Switch             | Environment variable          | Effect                                                                                                                                                                                                                                                                    |
 | ------------------ | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

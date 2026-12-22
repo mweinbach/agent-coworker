@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
 
 pub type MobileH3AdminState = crate::mobile_h3::server::MobileH3Server;
@@ -348,6 +347,8 @@ impl ShutdownCoordinator {
             return;
         }
         let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.is_triggered() {
             return;
         }
@@ -390,19 +391,63 @@ impl ShutdownCoordinator {
 
         if parent_managed {
             let stdin_coord = self.clone();
-            tokio::spawn(async move {
-                let mut stdin = tokio::io::stdin();
-                let mut buf = [0u8; 256];
-                loop {
-                    match stdin.read(&mut buf).await {
-                        Ok(0) | Err(_) => {
-                            stdin_coord.trigger();
-                            break;
+            let (eof_tx, eof_rx) = tokio::sync::oneshot::channel::<()>();
+            if std::thread::Builder::new()
+                .name("stdin-eof".into())
+                .spawn(move || {
+                    use std::io::Read;
+                    let mut stdin = std::io::stdin();
+                    let mut buf = [0u8; 256];
+                    loop {
+                        match stdin.read(&mut buf) {
+                            Ok(0) => {
+                                let _ = eof_tx.send(());
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => {
+                                let _ = eof_tx.send(());
+                                break;
+                            }
                         }
-                        Ok(_) => {}
                     }
-                }
+                })
+                .is_err()
+            {
+                stdin_coord.trigger();
+                return;
+            }
+            tokio::spawn(async move {
+                let _ = eof_rx.await;
+                stdin_coord.trigger();
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_coordinator_cancelled_does_not_lose_wakeup() {
+        let already = ShutdownCoordinator::new();
+        already.trigger();
+        tokio::time::timeout(std::time::Duration::from_secs(1), already.cancelled())
+            .await
+            .expect("already-triggered coordinator should resolve immediately");
+
+        for _ in 0..200 {
+            let coord = ShutdownCoordinator::new();
+            let trigger_coord = coord.clone();
+            let handle = tokio::spawn(async move {
+                trigger_coord.trigger();
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(2), coord.cancelled())
+                .await
+                .expect("cancelled() must not lose a concurrent trigger() wakeup");
+            handle.await.unwrap();
         }
     }
 }

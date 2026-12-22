@@ -6,7 +6,10 @@
 //! `SessionDb::persist_external_conversation_import`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -33,6 +36,8 @@ const MAX_HANDOFF_CHARS: usize = 80_000;
 const MAX_RECENT_VISIBLE_MESSAGES: usize = 40;
 const MAX_TOOL_SUMMARY_CHARS: usize = 20_000;
 const MAX_SUMMARY_CHARS: usize = 20_000;
+const MAX_IMPORT_JSONL_BYTES: usize = 128 * 1024 * 1024;
+const MAX_CLAUDE_CONFIG_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ConversationImportSource {
@@ -1240,8 +1245,50 @@ fn list_jsonl_files_recursive(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Result<String, std::io::Error> {
+    #[cfg(not(unix))]
+    {
+        let lmeta = fs::symlink_metadata(path)?;
+        if lmeta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Path is a symbolic link.",
+            ));
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Path is not a regular file.",
+        ));
+    }
+    let limit = max_bytes as u64;
+    if meta.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Transcript file exceeds the {max_bytes}-byte size limit."),
+        ));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(4 * 1024 * 1024));
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Transcript file exceeds the {max_bytes}-byte size limit."),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+}
+
 fn read_jsonl_records(path: &Path, warnings: &mut Vec<ConversationImportWarning>) -> Vec<JsJson> {
-    match fs::read_to_string(path) {
+    match read_bounded_utf8_file(path, MAX_IMPORT_JSONL_BYTES) {
         Ok(raw) => parse_jsonl_records(&raw, warnings),
         Err(_) => {
             warnings.push(ConversationImportWarning {
@@ -1559,26 +1606,66 @@ fn node_path_resolve(base: &Path, relative: &str) -> PathBuf {
     out
 }
 
-fn resolve_codex_rollout_path(codex_root: &Path, rollout_path: &str) -> PathBuf {
-    if Path::new(rollout_path).is_absolute() {
-        return PathBuf::from(rollout_path);
+fn resolve_codex_rollout_path(codex_root: &Path, rollout_path: &str) -> Option<PathBuf> {
+    let canon_codex_root = fs::canonicalize(codex_root).ok()?;
+    let base_root = canonicalize_sync(codex_root);
+    let p = Path::new(rollout_path);
+    let is_abs = p.is_absolute();
+    let candidates: Vec<PathBuf> = if is_abs {
+        vec![p.to_path_buf()]
+    } else {
+        vec![
+            node_path_resolve(&base_root, rollout_path),
+            node_path_resolve(&base_root.join("sessions"), rollout_path),
+            node_path_resolve(&base_root.join("archived_sessions"), rollout_path),
+        ]
+    };
+    for candidate in candidates {
+        if !is_abs && !candidate.starts_with(&base_root) {
+            continue;
+        }
+        if !cowork_tools::context::passes_pre_canonical_gate(&candidate, codex_root) {
+            continue;
+        }
+        let Ok(lmeta) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+            continue;
+        }
+        let Ok(canon) = fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if canon.starts_with(&canon_codex_root) {
+            return Some(canon);
+        }
     }
-    let candidates = [
-        node_path_resolve(codex_root, rollout_path),
-        node_path_resolve(&codex_root.join("sessions"), rollout_path),
-        node_path_resolve(&codex_root.join("archived_sessions"), rollout_path),
-    ];
-    if let Some(found) = candidates.iter().find(|c| c.exists()) {
-        return found.clone();
-    }
-    let [_, sessions_candidate, _] = candidates;
-    sessions_candidate
+    None
 }
 
-/// `threadRowToConversation` for one `threads` row; `load_rollout` reads a rollout's records.
+/// Purely lexical helper for virtual-path parity fixtures (no filesystem confinement).
+#[cfg(test)]
 fn codex_thread_row_to_conversation(
     row: &Map<String, Value>,
     codex_root: &Path,
+    load_rollout: &mut dyn FnMut(&Path, &mut Vec<ConversationImportWarning>) -> Vec<JsJson>,
+) -> Option<ExternalConversation> {
+    let raw_rollout = value_non_blank(row.get("rollout_path"));
+    let resolved = raw_rollout.map(|rel| {
+        if Path::new(rel).is_absolute() {
+            PathBuf::from(rel)
+        } else {
+            node_path_resolve(&codex_root.join("sessions"), rel)
+        }
+    });
+    codex_thread_row_to_conversation_inner(row, resolved, raw_rollout.is_some(), load_rollout)
+}
+
+/// `threadRowToConversation` for one `threads` row; `load_rollout` reads a rollout's records.
+fn codex_thread_row_to_conversation_inner(
+    row: &Map<String, Value>,
+    rollout_path: Option<PathBuf>,
+    had_raw_rollout_path: bool,
     load_rollout: &mut dyn FnMut(&Path, &mut Vec<ConversationImportWarning>) -> Vec<JsJson>,
 ) -> Option<ExternalConversation> {
     let source_id = value_non_blank(row.get("id"))
@@ -1591,8 +1678,6 @@ fn codex_thread_row_to_conversation(
         "1970-01-01T00:00:00.000Z",
     );
     let updated_at = codex_row_timestamp(row, "updated_at_ms", "updated_at", &created_at);
-    let rollout_path = value_non_blank(row.get("rollout_path"))
-        .map(|rel| resolve_codex_rollout_path(codex_root, rel));
 
     let mut warnings = Vec::new();
     let items = match rollout_path.as_deref() {
@@ -1601,9 +1686,14 @@ fn codex_thread_row_to_conversation(
             parse_codex_rollout_records(&records, &source_id, &updated_at, &mut warnings)
         }
         None => {
+            let message = if had_raw_rollout_path {
+                "Codex thread rollout path is missing or outside the Codex directory.".to_owned()
+            } else {
+                "Codex thread did not include a rollout path.".to_owned()
+            };
             warnings.push(ConversationImportWarning {
                 code: ConversationImportWarningCode::ParsePartial,
-                message: "Codex thread did not include a rollout path.".to_owned(),
+                message,
             });
             Vec::new()
         }
@@ -1726,12 +1816,24 @@ fn preview_codex_candidate(
         return Vec::new();
     };
 
-    let codex_root = path.parent().unwrap_or_else(|| Path::new("."));
+    let codex_root = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let mut load_rollout = |rollout: &Path, warnings: &mut Vec<ConversationImportWarning>| {
         read_jsonl_records(rollout, warnings)
     };
     rows.flatten()
-        .filter_map(|row| codex_thread_row_to_conversation(&row, codex_root, &mut load_rollout))
+        .filter_map(|row| {
+            let raw_rollout = value_non_blank(row.get("rollout_path"));
+            let resolved = raw_rollout.and_then(|rel| resolve_codex_rollout_path(codex_root, rel));
+            codex_thread_row_to_conversation_inner(
+                &row,
+                resolved,
+                raw_rollout.is_some(),
+                &mut load_rollout,
+            )
+        })
         .collect()
 }
 
@@ -1769,7 +1871,7 @@ fn read_known_claude_project_paths(projects_root: &Path) -> HashMap<String, Opti
         return map;
     };
     let config_path = home_parent.join(".claude.json");
-    let Ok(raw) = fs::read_to_string(config_path) else {
+    let Ok(raw) = read_bounded_utf8_file(&config_path, MAX_CLAUDE_CONFIG_JSON_BYTES) else {
         return map;
     };
     let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
@@ -3185,3 +3287,144 @@ impl ConversationImportService {
 #[cfg(test)]
 #[path = "conversations_fingerprint_tests.rs"]
 mod fingerprint_tests;
+
+#[cfg(test)]
+mod codex_rollout_security_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_codex_rollout_path_confines_to_codex_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let codex_root = dir.path().join("codex");
+        let sessions = codex_root.join("sessions");
+        let archived = codex_root.join("archived_sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(&archived).unwrap();
+
+        let direct = codex_root.join("direct.jsonl");
+        let session_file = sessions.join("s1.jsonl");
+        let archived_file = archived.join("a1.jsonl");
+        let outside = dir.path().join("secret.jsonl");
+        for p in [&direct, &session_file, &archived_file, &outside] {
+            fs::write(p, "{}\n").unwrap();
+        }
+
+        let canon_direct = fs::canonicalize(&direct).unwrap();
+        let canon_session = fs::canonicalize(&session_file).unwrap();
+        let canon_archived = fs::canonicalize(&archived_file).unwrap();
+
+        assert_eq!(
+            resolve_codex_rollout_path(&codex_root, "direct.jsonl"),
+            Some(canon_direct)
+        );
+        assert_eq!(
+            resolve_codex_rollout_path(&codex_root, "s1.jsonl"),
+            Some(canon_session.clone())
+        );
+        assert_eq!(
+            resolve_codex_rollout_path(&codex_root, "sessions/s1.jsonl"),
+            Some(canon_session.clone())
+        );
+        assert_eq!(
+            resolve_codex_rollout_path(&codex_root, &session_file.to_string_lossy()),
+            Some(canon_session)
+        );
+        assert_eq!(
+            resolve_codex_rollout_path(&codex_root, "a1.jsonl"),
+            Some(canon_archived)
+        );
+
+        // Escapes, missing files, and directories must be rejected.
+        assert_eq!(
+            resolve_codex_rollout_path(&codex_root, &outside.to_string_lossy()),
+            None
+        );
+        assert_eq!(
+            resolve_codex_rollout_path(&codex_root, "../secret.jsonl"),
+            None
+        );
+        assert_eq!(
+            resolve_codex_rollout_path(&codex_root, "../../secret.jsonl"),
+            None
+        );
+        assert_eq!(resolve_codex_rollout_path(&codex_root, "sessions"), None);
+        assert_eq!(
+            resolve_codex_rollout_path(&codex_root, "missing.jsonl"),
+            None
+        );
+
+        #[cfg(unix)]
+        {
+            let link_out = sessions.join("escape.jsonl");
+            std::os::unix::fs::symlink(&outside, &link_out).unwrap();
+            assert_eq!(
+                resolve_codex_rollout_path(&codex_root, "escape.jsonl"),
+                None
+            );
+
+            let link_in = sessions.join("alias.jsonl");
+            std::os::unix::fs::symlink(&session_file, &link_in).unwrap();
+            assert_eq!(resolve_codex_rollout_path(&codex_root, "alias.jsonl"), None);
+
+            let link_dir = sessions.join("ext");
+            std::os::unix::fs::symlink(dir.path(), &link_dir).unwrap();
+            assert_eq!(
+                resolve_codex_rollout_path(&codex_root, "sessions/ext/secret.jsonl"),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn read_bounded_utf8_file_enforces_size_and_file_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.jsonl");
+        fs::write(&file, "{}\n").unwrap();
+
+        assert_eq!(read_bounded_utf8_file(&file, 3).unwrap(), "{}\n");
+        let err = read_bounded_utf8_file(&file, 2).expect_err("oversized JSONL must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(read_bounded_utf8_file(dir.path(), 1024).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.jsonl");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(read_bounded_utf8_file(&link, 1024).is_err());
+        }
+    }
+
+    #[test]
+    fn read_known_claude_project_paths_enforces_size_limit_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects_root = dir.path().join(".claude").join("projects");
+        fs::create_dir_all(&projects_root).unwrap();
+        let config = dir.path().join(".claude.json");
+
+        fs::write(&config, r#"{"projects":{"/Users/alice/my-app":{}}}"#).unwrap();
+        let known = read_known_claude_project_paths(&projects_root);
+        assert_eq!(
+            known.get("-Users-alice-my-app"),
+            Some(&Some("/Users/alice/my-app".to_owned()))
+        );
+
+        let prefix = r#"{"projects":{"/Users/alice/my-app":{}},"pad":""#;
+        let suffix = r#""}"#;
+        let pad_len = MAX_CLAUDE_CONFIG_JSON_BYTES + 1 - prefix.len() - suffix.len();
+        let mut oversized = String::with_capacity(MAX_CLAUDE_CONFIG_JSON_BYTES + 1);
+        oversized.push_str(prefix);
+        oversized.extend(std::iter::repeat_n('a', pad_len));
+        oversized.push_str(suffix);
+        fs::write(&config, oversized).unwrap();
+        assert!(read_known_claude_project_paths(&projects_root).is_empty());
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside-claude.json");
+            fs::write(&outside, r#"{"projects":{"/Users/alice/secret":{}}}"#).unwrap();
+            fs::remove_file(&config).unwrap();
+            std::os::unix::fs::symlink(&outside, &config).unwrap();
+            assert!(read_known_claude_project_paths(&projects_root).is_empty());
+        }
+    }
+}

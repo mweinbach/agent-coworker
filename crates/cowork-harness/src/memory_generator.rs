@@ -399,7 +399,7 @@ pub fn generated_note_target(
 
 /// Short, stable hash of a note's content used to make its storage identity collision-resistant.
 fn content_digest(body: &str) -> String {
-    hex::encode(&Sha256::digest(body.as_bytes())[..4])
+    data_encoding::HEXLOWER.encode(&Sha256::digest(body.as_bytes())[..4])
 }
 
 /// `base`, or the first of `base-2`, `base-3`, … that `taken` does not claim.

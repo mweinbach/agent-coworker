@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use cowork_config::same_workspace_path;
+use cowork_config::sync::Mutex;
 use cowork_protocol::{
     ClientInfo, CommandExecuteParams, CommandListParams, ConnectorsOpenAiNativeListParams,
     ConnectorsOpenAiNativeRefreshParams, ConnectorsOpenAiNativeSetEnabledParams,
@@ -32,7 +33,6 @@ use cowork_protocol::{
     WorkspaceBootstrapParams, WorkspaceListParams, WorkspaceSwitchParams, error_codes,
     parse_initialize_params, parse_initialized_params,
 };
-use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 

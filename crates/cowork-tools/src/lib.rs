@@ -23,8 +23,6 @@ pub mod search_tools;
 pub mod task_tools;
 pub mod text_codec;
 pub mod thread_tools;
-#[allow(dead_code)]
-mod visualize;
 pub mod web;
 pub mod workflow;
 pub mod worktree;
@@ -46,11 +44,12 @@ pub use code_mode_tool::{
 };
 pub use context::{
     ASK_SKIP_TOKEN, AgentControlBridge, ApprovalDecisionRequest, ApprovalHandler,
-    BeforeToolInvocationHook, BuiltinTool, CostTrackerBridge, DnsOverrideFn, HtmlPreviewBridge,
-    HtmlPreviewConsoleMessage, HtmlPreviewRequest, HtmlPreviewResponse, McpSampler,
-    McpSamplingMessage, McpSamplingRequest, McpSamplingResponse, StructuredQuestionOption,
-    StructuredUserQuestion, TaskToolBridge, ThreadControlBridge, TodosUpdatedCallback, ToolError,
-    ToolExecutionContext, ToolExecutionPolicy, ToolOutput, ToolResult, WorkflowProgressCallback,
+    BeforeToolInvocationHook, BuiltinTool, CodeModeCallEvent, CodeModeCallEventSink,
+    CostTrackerBridge, DnsOverrideFn, HtmlPreviewBridge, HtmlPreviewConsoleMessage,
+    HtmlPreviewRequest, HtmlPreviewResponse, McpSampler, McpSamplingMessage, McpSamplingRequest,
+    McpSamplingResponse, StructuredQuestionOption, StructuredUserQuestion, TaskToolBridge,
+    ThreadControlBridge, TodosUpdatedCallback, ToolError, ToolExecutionContext,
+    ToolExecutionPolicy, ToolOutput, ToolResult, WorkflowProgressCallback,
     assert_read_path_allowed, assert_write_path_allowed, canonicalize_with_missing_tail,
     cowork_home_read_roots, create_read_path_checker, lexical_tool_path,
     normalize_and_validate_args, normalize_lexical_path, protected_credential_roots,
@@ -63,9 +62,10 @@ pub use interactive::{
     SkillScope, SkillTool, TodoWriteTool, confine_skill_dir, discover_skills,
     discover_skills_for_config, encode_confined_icon_data_url, frame_untrusted_skill_body,
     is_builtin_skill_feature_gated, is_valid_skill_slug, parse_and_validate_skill_md,
-    read_confined_file_bytes, read_confined_text_file, read_skill_agent_interface_metadata,
-    read_skill_md_confined, render_skill_body_for_model, resolve_scoped_skill_dir,
-    skill_dir_must_stay_in_root, skill_policy_overlay, split_yaml_frontmatter,
+    parse_skill_frontmatter, read_confined_file_bytes, read_confined_text_file,
+    read_skill_agent_interface_metadata, read_skill_md_confined, render_skill_body_for_model,
+    resolve_scoped_skill_dir, skill_dir_must_stay_in_root, skill_policy_overlay,
+    split_yaml_frontmatter,
 };
 pub use mcp_tools::{
     DEFAULT_TOOL_SEARCH_LIMIT, LoadedMcpBuiltinToolAdapter, MAX_TOOL_SEARCH_LIMIT, McpCallTool,

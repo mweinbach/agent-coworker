@@ -25,9 +25,9 @@ use cowork_harness::canvas::{
 };
 use cowork_harness::importers::{
     ConversationImportRunInput, ConversationImportService, ConversationSourceRequest,
-    ConversationSourceSelectionOptions, ConversationWorkspaceMappingInput, ExternalImportSource,
-    ImportableKind, KnownWorkspaceEntry, SelectedConversationInput, import_external_plugin,
-    import_external_skill, list_importable,
+    ConversationSourceSelectionOptions, ConversationWorkspaceMappingInput, ExternalHome,
+    ExternalImportSource, ImportableKind, KnownWorkspaceEntry, SelectedConversationInput,
+    import_external_plugin, import_external_skill, list_importable, resolve_external_home,
 };
 use cowork_harness::ooxml::{
     FileChangeVersion, MAX_BATCH_PATCH_OPERATIONS, SpreadsheetBatchPatchOperation,
@@ -49,7 +49,7 @@ use serde_json::{Value, json};
 use crate::extension_mcp_agent_routes::build_mcp_servers_event;
 use crate::http_desktop::build_workspace_summaries;
 use crate::jsonrpc::ConnectionRpcState;
-use crate::registry::ServerRuntimeState;
+use crate::registry::{ServerRuntimeState, SessionBusyClaimGuard};
 use crate::workspace_file_monitor::WorkspaceFileChangeEvent;
 
 const BACKUPS_DISABLED_MESSAGE: &str = "Workspace backup APIs are disabled. Enable backups for this workspace or session to use advanced backup snapshots.";
@@ -417,15 +417,17 @@ impl ServerRuntimeState {
             let Some(rt) = weak_busy.upgrade() else {
                 return false;
             };
-            if !rt.active_turns.is_empty() {
+            if !rt.active_turns.read().is_empty() {
                 return true;
             }
-            if rt.sessions.iter().any(|e| e.value().lock().busy) {
+            let live_sessions: Vec<_> = rt.sessions.read().values().cloned().collect();
+            if live_sessions.into_iter().any(|live| live.lock().busy) {
                 return true;
             }
-            rt.agent_controls
-                .iter()
-                .any(|c| c.value().list(false).iter().any(|a| a.busy))
+            let controls: Vec<_> = rt.agent_controls.read().values().cloned().collect();
+            controls
+                .into_iter()
+                .any(|ctrl| ctrl.list(false).iter().any(|a| a.busy))
         });
 
         let weak_mut = Arc::downgrade(self);
@@ -437,8 +439,9 @@ impl ServerRuntimeState {
                     }
                     let cwds: Vec<PathBuf> = rt
                         .workspace_subscribers
-                        .iter()
-                        .map(|e| PathBuf::from(e.key()))
+                        .read()
+                        .keys()
+                        .map(PathBuf::from)
                         .collect();
                     if let Ok(handle) = tokio::runtime::Handle::try_current() {
                         for cwd in cwds {
@@ -462,8 +465,9 @@ impl ServerRuntimeState {
                 };
                 let cwds: Vec<PathBuf> = rt
                     .workspace_subscribers
-                    .iter()
-                    .map(|e| PathBuf::from(e.key()))
+                    .read()
+                    .keys()
+                    .map(PathBuf::from)
                     .collect();
                 for cwd in cwds {
                     rt.broadcast_control_event(&cwd, &val);
@@ -853,10 +857,11 @@ impl ServerRuntimeState {
                 );
             }
         }
-        for entry in self.sessions.iter() {
-            let live = entry.value().lock();
+        let live_sessions: Vec<_> = self.sessions.read().values().cloned().collect();
+        for live_arc in live_sessions {
+            let live = live_arc.lock();
             if live.cwd == cwd_str {
-                let busy = live.busy || self.active_turns.contains_key(&live.id);
+                let busy = live.busy || self.active_turns.read().contains_key(&live.id);
                 map.insert(
                     live.id.clone(),
                     SessionLookupMetadata {
@@ -872,25 +877,19 @@ impl ServerRuntimeState {
         map
     }
 
-    fn ensure_target_session_not_busy(
+    fn claim_target_session_busy(
         &self,
         target_session_id: &str,
-    ) -> Result<(), JsonRpcLiteError> {
-        if self.active_turns.contains_key(target_session_id) {
-            return Err(JsonRpcLiteError::new(
-                error_codes::INVALID_REQUEST,
-                "Session is busy",
-            ));
-        }
-        if let Some(live_arc) = self.get_live_thread(target_session_id)
-            && live_arc.lock().busy
-        {
-            return Err(JsonRpcLiteError::new(
-                error_codes::INVALID_REQUEST,
-                "Session is busy",
-            ));
-        }
-        Ok(())
+    ) -> Result<Option<SessionBusyClaimGuard>, JsonRpcLiteError> {
+        self.try_claim_session_busy(target_session_id)
+            .map_err(|err| {
+                let message = if err == "Agent is busy" {
+                    "Session is busy".to_owned()
+                } else {
+                    err
+                };
+                JsonRpcLiteError::new(error_codes::INVALID_REQUEST, message)
+            })
     }
 
     pub async fn handle_workspace_backups_rpc(
@@ -995,8 +994,12 @@ impl ServerRuntimeState {
                         BACKUPS_DISABLED_MESSAGE,
                     ));
                 }
-                self.ensure_target_session_not_busy(&target_sid)?;
                 let lookup = self.collect_backup_session_lookup(&cwd);
+                let busy_guard = if lookup.contains_key(&target_sid) {
+                    self.claim_target_session_busy(&target_sid)?
+                } else {
+                    None
+                };
                 let meta_hint = lookup.get(&target_sid).cloned();
                 // A thread of this workspace (live or persisted) may get its first backup here.
                 let owned_by_workspace = meta_hint.is_some();
@@ -1051,6 +1054,7 @@ impl ServerRuntimeState {
                         )
                     })?;
 
+                drop(busy_guard);
                 if let Some(ref state) = maybe_state
                     && self.get_live_thread(&target_sid).is_some()
                 {
@@ -1083,8 +1087,12 @@ impl ServerRuntimeState {
                         BACKUPS_DISABLED_MESSAGE,
                     ));
                 }
-                self.ensure_target_session_not_busy(&target_sid)?;
                 let lookup = self.collect_backup_session_lookup(&cwd);
+                let busy_guard = if lookup.contains_key(&target_sid) {
+                    self.claim_target_session_busy(&target_sid)?
+                } else {
+                    None
+                };
                 let session_id = self.get_or_create_workspace_state_id(&cwd);
                 let bm = Arc::clone(&self.backup_manager);
                 let cwd_for_op = cwd.clone();
@@ -1115,6 +1123,7 @@ impl ServerRuntimeState {
                     )
                 })?;
 
+                drop(busy_guard);
                 if self.get_live_thread(&target_sid).is_some() {
                     self.emit_session_backup_state(&target_sid, None, "restore", &state);
                 }
@@ -1141,8 +1150,12 @@ impl ServerRuntimeState {
                         BACKUPS_DISABLED_MESSAGE,
                     ));
                 }
-                self.ensure_target_session_not_busy(&target_sid)?;
                 let lookup = self.collect_backup_session_lookup(&cwd);
+                let busy_guard = if lookup.contains_key(&target_sid) {
+                    self.claim_target_session_busy(&target_sid)?
+                } else {
+                    None
+                };
                 let session_id = self.get_or_create_workspace_state_id(&cwd);
                 let bm = Arc::clone(&self.backup_manager);
                 let cwd_for_op = cwd.clone();
@@ -1173,6 +1186,7 @@ impl ServerRuntimeState {
                     )
                 })?;
 
+                drop(busy_guard);
                 if self.get_live_thread(&target_sid).is_some() {
                     self.emit_session_backup_state(&target_sid, None, "delete", &state);
                 }
@@ -1198,8 +1212,12 @@ impl ServerRuntimeState {
                         BACKUPS_DISABLED_MESSAGE,
                     ));
                 }
-                self.ensure_target_session_not_busy(&target_sid)?;
                 let lookup = self.collect_backup_session_lookup(&cwd);
+                let busy_guard = if lookup.contains_key(&target_sid) {
+                    self.claim_target_session_busy(&target_sid)?
+                } else {
+                    None
+                };
                 let session_id = self.get_or_create_workspace_state_id(&cwd);
                 let bm = Arc::clone(&self.backup_manager);
                 let cwd_for_op = cwd.clone();
@@ -1224,7 +1242,7 @@ impl ServerRuntimeState {
                     )
                 })?;
 
-                if let Some(live_arc) = self.get_live_thread(&target_sid) {
+                let emit_disabled = if let Some(live_arc) = self.get_live_thread(&target_sid) {
                     {
                         let mut live = live_arc.lock();
                         live.config_overrides
@@ -1233,6 +1251,12 @@ impl ServerRuntimeState {
                     let _ = self
                         .persist_live_session(&live_arc, "backup_entry_deleted")
                         .await;
+                    true
+                } else {
+                    false
+                };
+                drop(busy_guard);
+                if emit_disabled {
                     let disabled_state =
                         self.backup_manager
                             .read_session_backup_state(&target_sid, &cwd, false);
@@ -1303,12 +1327,20 @@ impl ServerRuntimeState {
                 })?;
                 let session_id = self.get_or_create_workspace_state_id(&cwd);
                 let ext = ExtensionManager::new(self.env.clone());
-                let _ = p.source;
+                let external_home = resolve_external_home(&cfg, p.source, None);
+                let cowork_home_dir = self.homedir.join(".cowork");
+                let canonical_source = validate_external_import_source_path(
+                    method,
+                    Path::new(&source_path),
+                    &external_home,
+                    ImportableKind::Plugin,
+                    &[cfg.user_cowork_dir.as_path(), cowork_home_dir.as_path()],
+                )?;
 
                 import_external_plugin(
                     &ext,
                     &cfg,
-                    Path::new(&source_path),
+                    &canonical_source,
                     p.conversion_required,
                     &p.target_scope,
                 )
@@ -1389,9 +1421,17 @@ impl ServerRuntimeState {
                 })?;
                 let session_id = self.get_or_create_workspace_state_id(&cwd);
                 let ext = ExtensionManager::new(self.env.clone());
-                let _ = p.source;
+                let external_home = resolve_external_home(&cfg, p.source, None);
+                let cowork_home_dir = self.homedir.join(".cowork");
+                let canonical_source = validate_external_import_source_path(
+                    method,
+                    Path::new(&source_path),
+                    &external_home,
+                    ImportableKind::Skill,
+                    &[cfg.user_cowork_dir.as_path(), cowork_home_dir.as_path()],
+                )?;
 
-                import_external_skill(&ext, &cfg, Path::new(&source_path), &p.target_scope)
+                import_external_skill(&ext, &cfg, &canonical_source, &p.target_scope)
                     .await
                     .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, m))?;
 
@@ -1748,6 +1788,60 @@ fn import_workspace_refusal(
     None
 }
 
+fn validate_external_import_source_path(
+    method: &str,
+    source_path: &Path,
+    external_home: &ExternalHome,
+    kind: ImportableKind,
+    cowork_roots: &[&Path],
+) -> Result<PathBuf, JsonRpcLiteError> {
+    let raw_canonical = std::fs::canonicalize(source_path).map_err(|_| {
+        JsonRpcLiteError::new(
+            error_codes::INVALID_PARAMS,
+            format!(
+                "{method}: sourcePath must be an existing directory inside the resolved {} {} directory",
+                external_home.source.as_str(),
+                kind.as_str()
+            ),
+        )
+    })?;
+    let canonical = canonicalize_sync(&raw_canonical);
+    if !canonical.is_dir() {
+        return Err(JsonRpcLiteError::new(
+            error_codes::INVALID_PARAMS,
+            format!("{method}: sourcePath must be an existing directory"),
+        ));
+    }
+    if cowork_roots.iter().any(|root| is_inside(root, &canonical)) {
+        return Err(JsonRpcLiteError::new(
+            error_codes::INVALID_PARAMS,
+            format!("{method}: sourcePath cannot be inside a Cowork data directory"),
+        ));
+    }
+    let allowed_roots: &[PathBuf] = match kind {
+        ImportableKind::Plugin => &external_home.plugin_scan_roots,
+        ImportableKind::Skill => std::slice::from_ref(&external_home.skills_dir),
+    };
+    let in_allowed_root = allowed_roots.iter().any(|root| {
+        let Ok(raw_root) = std::fs::canonicalize(root) else {
+            return false;
+        };
+        let canon_root = canonicalize_sync(&raw_root);
+        canonical != canon_root && is_inside(&canon_root, &canonical)
+    });
+    if !in_allowed_root {
+        return Err(JsonRpcLiteError::new(
+            error_codes::INVALID_PARAMS,
+            format!(
+                "{method}: sourcePath must be inside the resolved {} {} directory",
+                external_home.source.as_str(),
+                kind.as_str()
+            ),
+        ));
+    }
+    Ok(canonical)
+}
+
 fn validate_spreadsheet_patch_ops(
     method: &str,
     ops: &[SpreadsheetBatchPatchOperation],
@@ -1941,6 +2035,148 @@ mod tests {
                 Some("A Cowork data directory cannot be imported as a workspace."),
                 "{}",
                 data_dir.display()
+            );
+        }
+    }
+
+    #[test]
+    fn validate_external_import_source_path_enforces_roots_and_blocks_cowork_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = canonicalize_sync(tmp.path());
+        let home = base.join("home");
+        let cowork_root = home.join(".cowork");
+        let cowork_auth = cowork_root.join("auth");
+        let claude_home = home.join(".claude");
+        let claude_cache = claude_home.join("plugins/cache");
+        let claude_market = claude_home.join("plugins/marketplaces");
+        let claude_plugin = claude_cache.join("acme/1.0.0");
+        let claude_market_plugin = claude_market.join("official/kit");
+        let claude_other = claude_home.join("projects/p1");
+        let codex_home = home.join(".codex");
+        let codex_skills = codex_home.join("skills");
+        let codex_skill = codex_skills.join("helper");
+        let outside_dir = base.join("outside");
+        let skill_file = codex_skills.join("not-a-dir.txt");
+
+        for dir in [
+            &cowork_auth,
+            &claude_plugin,
+            &claude_market_plugin,
+            &claude_other,
+            &codex_skill,
+            &outside_dir,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(&skill_file, "hi").unwrap();
+
+        let claude = ExternalHome {
+            source: ExternalImportSource::Claude,
+            home_dir: claude_home.clone(),
+            exists: true,
+            plugin_scan_roots: vec![claude_cache.clone(), claude_market.clone()],
+            skills_dir: claude_home.join("skills"),
+        };
+        let codex = ExternalHome {
+            source: ExternalImportSource::Codex,
+            home_dir: codex_home.clone(),
+            exists: true,
+            plugin_scan_roots: vec![codex_home.join("plugins/cache")],
+            skills_dir: codex_skills.clone(),
+        };
+        let cowork_roots = [cowork_root.as_path()];
+
+        assert_eq!(
+            validate_external_import_source_path(
+                "cowork/import/plugin",
+                &claude_plugin,
+                &claude,
+                ImportableKind::Plugin,
+                &cowork_roots,
+            )
+            .unwrap(),
+            claude_plugin
+        );
+        assert_eq!(
+            validate_external_import_source_path(
+                "cowork/import/plugin",
+                &claude_market_plugin,
+                &claude,
+                ImportableKind::Plugin,
+                &cowork_roots,
+            )
+            .unwrap(),
+            claude_market_plugin
+        );
+        assert_eq!(
+            validate_external_import_source_path(
+                "cowork/import/skill",
+                &codex_skill,
+                &codex,
+                ImportableKind::Skill,
+                &cowork_roots,
+            )
+            .unwrap(),
+            codex_skill
+        );
+
+        let missing = codex_skills.join("missing");
+        let traversal = claude_cache.join("../../outside");
+        for (home_cfg, kind, bad_path) in [
+            (&claude, ImportableKind::Plugin, &claude_cache),
+            (&claude, ImportableKind::Plugin, &claude_other),
+            (&claude, ImportableKind::Plugin, &outside_dir),
+            (&claude, ImportableKind::Plugin, &traversal),
+            (&claude, ImportableKind::Plugin, &cowork_root),
+            (&claude, ImportableKind::Plugin, &cowork_auth),
+            (&codex, ImportableKind::Plugin, &claude_plugin),
+            (&codex, ImportableKind::Skill, &codex_skills),
+            (&codex, ImportableKind::Skill, &skill_file),
+            (&codex, ImportableKind::Skill, &missing),
+            (&codex, ImportableKind::Skill, &cowork_auth),
+        ] {
+            let err = validate_external_import_source_path(
+                "cowork/import/test",
+                bad_path,
+                home_cfg,
+                kind,
+                &cowork_roots,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code,
+                error_codes::INVALID_PARAMS,
+                "{}",
+                bad_path.display()
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let escaped_link = codex_skills.join("escaped");
+            std::os::unix::fs::symlink(&outside_dir, &escaped_link).unwrap();
+            assert!(
+                validate_external_import_source_path(
+                    "cowork/import/skill",
+                    &escaped_link,
+                    &codex,
+                    ImportableKind::Skill,
+                    &cowork_roots,
+                )
+                .is_err()
+            );
+
+            let cowork_link = claude_cache.join("cowork-link");
+            std::os::unix::fs::symlink(&cowork_auth, &cowork_link).unwrap();
+            assert!(
+                validate_external_import_source_path(
+                    "cowork/import/plugin",
+                    &cowork_link,
+                    &claude,
+                    ImportableKind::Plugin,
+                    &cowork_roots,
+                )
+                .is_err()
             );
         }
     }

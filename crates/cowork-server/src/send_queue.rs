@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use cowork_config::sync::Mutex;
 use cowork_protocol::is_evictable_stream_delta;
-use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -57,6 +57,10 @@ pub struct SendQueueStats {
     pub queue_depth_by_connection: HashMap<String, usize>,
 }
 
+/// Maximum number of recently removed connection IDs remembered so a racing `send`,
+/// `send_prepared`, or `set_connection_capabilities` cannot resurrect a disconnected queue entry.
+const MAX_REMOVED_CONNECTION_TOMBSTONES: usize = 1024;
+
 #[derive(Debug)]
 struct InnerQueue {
     max_capacity: usize,
@@ -68,6 +72,23 @@ struct InnerQueue {
     external_sink_failures: u64,
     max_queue_depth: usize,
     connections: HashMap<String, ConnectionQueueState>,
+    removed: HashSet<String>,
+    removed_order: VecDeque<String>,
+}
+
+impl InnerQueue {
+    fn record_removed(&mut self, connection_id: &str) {
+        self.connections.remove(connection_id);
+        if self.removed.insert(connection_id.to_owned()) {
+            self.removed_order.push_back(connection_id.to_owned());
+            while self.removed_order.len() > MAX_REMOVED_CONNECTION_TOMBSTONES {
+                let Some(oldest) = self.removed_order.pop_front() else {
+                    break;
+                };
+                self.removed.remove(&oldest);
+            }
+        }
+    }
 }
 
 /// Bounded per-connection outbound queue (`500` cap) that evicts only streaming deltas under backpressure.
@@ -135,7 +156,22 @@ impl SocketSendQueue {
                 external_sink_failures: 0,
                 max_queue_depth: 0,
                 connections: HashMap::new(),
+                removed: HashSet::new(),
+                removed_order: VecDeque::new(),
             }),
+        }
+    }
+
+    /// Clears any prior removal tombstone so a re-registered connection ID can queue frames again.
+    pub fn register_connection(&self, connection_id: &str) {
+        let mut guard = self.inner.lock();
+        if guard.removed.remove(connection_id)
+            && let Some(pos) = guard
+                .removed_order
+                .iter()
+                .position(|id| id == connection_id)
+        {
+            guard.removed_order.remove(pos);
         }
     }
 
@@ -146,6 +182,9 @@ impl SocketSendQueue {
         tool_retry_lineage: bool,
     ) {
         let mut guard = self.inner.lock();
+        if guard.removed.contains(connection_id) {
+            return;
+        }
         let state = guard
             .connections
             .entry(connection_id.to_owned())
@@ -155,7 +194,7 @@ impl SocketSendQueue {
     }
 
     pub fn remove_connection(&self, connection_id: &str) {
-        self.inner.lock().connections.remove(connection_id);
+        self.inner.lock().record_removed(connection_id);
     }
 
     pub fn tool_retry_lineage_enabled(&self, connection_id: &str) -> bool {
@@ -190,6 +229,9 @@ impl SocketSendQueue {
         F: FnMut(&str) -> SendSinkOutcome,
     {
         let mut guard = self.inner.lock();
+        if guard.removed.contains(connection_id) {
+            return SendEnqueueOutcome::Ok;
+        }
         let max_capacity = guard.max_capacity;
 
         // Check overflow, notification opt-out & toolRetryLineage projection
@@ -241,7 +283,7 @@ impl SocketSendQueue {
                     return SendEnqueueOutcome::Ok;
                 }
                 SendSinkOutcome::Closed => {
-                    guard.connections.remove(connection_id);
+                    guard.record_removed(connection_id);
                     return SendEnqueueOutcome::Ok;
                 }
                 SendSinkOutcome::Backpressured => {}
@@ -311,6 +353,9 @@ impl SocketSendQueue {
         F: FnMut(&str) -> SendSinkOutcome,
     {
         let mut guard = self.inner.lock();
+        if guard.removed.contains(connection_id) {
+            return SendEnqueueOutcome::Ok;
+        }
         let max_capacity = guard.max_capacity;
         let (overflowed, opted_out, retry_lineage) = guard
             .connections
@@ -354,7 +399,7 @@ impl SocketSendQueue {
                     return SendEnqueueOutcome::Ok;
                 }
                 SendSinkOutcome::Closed => {
-                    guard.connections.remove(connection_id);
+                    guard.record_removed(connection_id);
                     return SendEnqueueOutcome::Ok;
                 }
                 SendSinkOutcome::Backpressured => {}
@@ -429,7 +474,7 @@ impl SocketSendQueue {
                     break;
                 }
                 SendSinkOutcome::Closed => {
-                    guard.connections.remove(connection_id);
+                    guard.record_removed(connection_id);
                     return;
                 }
             }
@@ -454,5 +499,120 @@ impl SocketSendQueue {
             max_queue_depth: guard.max_queue_depth,
             queue_depth_by_connection: depth,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn removed_connection_is_not_resurrected_until_reregistered() {
+        let queue = SocketSendQueue::new(4);
+        let payload = json!({ "id": 1, "result": { "ok": true } });
+        let mut prepared = PreparedBroadcastFrame::new(&payload);
+
+        // Sending without prior `register_connection` remains supported for existing callers.
+        assert_eq!(
+            queue.send("conn-1", &payload, |_| SendSinkOutcome::Backpressured),
+            SendEnqueueOutcome::Ok
+        );
+        assert!(queue.inner.lock().connections.contains_key("conn-1"));
+
+        queue.remove_connection("conn-1");
+        assert!(!queue.inner.lock().connections.contains_key("conn-1"));
+
+        // Duplicate removal does not duplicate FIFO order entries.
+        queue.remove_connection("conn-1");
+        {
+            let guard = queue.inner.lock();
+            assert_eq!(guard.removed.len(), 1);
+            assert_eq!(guard.removed_order.len(), 1);
+        }
+
+        // Racing capability updates, `send`, and `send_prepared` must not resurrect the entry.
+        queue.set_connection_capabilities("conn-1", HashSet::from(["foo".to_owned()]), true);
+        let mut sink_called = false;
+        assert_eq!(
+            queue.send("conn-1", &payload, |_| {
+                sink_called = true;
+                SendSinkOutcome::AcceptedThenBackpressured
+            }),
+            SendEnqueueOutcome::Ok
+        );
+        assert_eq!(
+            queue.send_prepared("conn-1", &mut prepared, |_| {
+                sink_called = true;
+                SendSinkOutcome::Backpressured
+            }),
+            SendEnqueueOutcome::Ok
+        );
+        assert!(!sink_called);
+        assert!(!queue.inner.lock().connections.contains_key("conn-1"));
+        assert!(!queue.tool_retry_lineage_enabled("conn-1"));
+
+        // Re-registering the same ID clears the tombstone and removes it from `removed_order`.
+        queue.register_connection("conn-1");
+        {
+            let guard = queue.inner.lock();
+            assert!(guard.removed.is_empty());
+            assert!(guard.removed_order.is_empty());
+        }
+        queue.set_connection_capabilities("conn-1", HashSet::new(), true);
+        assert!(queue.tool_retry_lineage_enabled("conn-1"));
+        assert_eq!(
+            queue.send("conn-1", &payload, |_| SendSinkOutcome::Backpressured),
+            SendEnqueueOutcome::Ok
+        );
+        assert_eq!(
+            queue.stats().queue_depth_by_connection.get("conn-1"),
+            Some(&1)
+        );
+    }
+
+    #[test]
+    fn closed_sink_and_tombstone_bound_are_enforced() {
+        let queue = SocketSendQueue::new(4);
+        let payload = json!({ "id": 1, "result": {} });
+
+        assert_eq!(
+            queue.send("closed-send", &payload, |_| SendSinkOutcome::Closed),
+            SendEnqueueOutcome::Ok
+        );
+        assert_eq!(
+            queue.send("closed-send", &payload, |_| SendSinkOutcome::Backpressured),
+            SendEnqueueOutcome::Ok
+        );
+        assert!(!queue.inner.lock().connections.contains_key("closed-send"));
+
+        let mut prepared = PreparedBroadcastFrame::new(&payload);
+        assert_eq!(
+            queue.send_prepared("closed-prep", &mut prepared, |_| SendSinkOutcome::Closed),
+            SendEnqueueOutcome::Ok
+        );
+        assert_eq!(
+            queue.send_prepared("closed-prep", &mut prepared, |_| {
+                SendSinkOutcome::Backpressured
+            }),
+            SendEnqueueOutcome::Ok
+        );
+        assert!(!queue.inner.lock().connections.contains_key("closed-prep"));
+
+        assert_eq!(
+            queue.send("closed-flush", &payload, |_| SendSinkOutcome::Backpressured),
+            SendEnqueueOutcome::Ok
+        );
+        queue.flush("closed-flush", |_| SendSinkOutcome::Closed);
+        queue.set_connection_capabilities("closed-flush", HashSet::new(), true);
+        assert!(!queue.inner.lock().connections.contains_key("closed-flush"));
+
+        for i in 0..(MAX_REMOVED_CONNECTION_TOMBSTONES + 16) {
+            queue.remove_connection(&format!("conn-{i}"));
+        }
+        let guard = queue.inner.lock();
+        assert_eq!(guard.removed.len(), MAX_REMOVED_CONNECTION_TOMBSTONES);
+        assert_eq!(guard.removed_order.len(), MAX_REMOVED_CONNECTION_TOMBSTONES);
     }
 }

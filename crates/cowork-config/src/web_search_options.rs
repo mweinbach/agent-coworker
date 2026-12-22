@@ -5,9 +5,9 @@
 use serde_json::{Map, Value};
 
 /// Legacy `CODEX_WEB_SEARCH_BACKEND_VALUES`.
-const CODEX_WEB_SEARCH_BACKENDS: [&str; 3] = ["native", "exa", "parallel"];
+const CODEX_WEB_SEARCH_BACKENDS: [&str; 4] = ["native", "exa", "parallel", "perplexity"];
 /// Legacy `LOCAL_WEB_SEARCH_PROVIDER_VALUES`.
-const LOCAL_WEB_SEARCH_PROVIDERS: [&str; 2] = ["exa", "parallel"];
+const LOCAL_WEB_SEARCH_PROVIDERS: [&str; 3] = ["exa", "parallel", "perplexity"];
 
 /// Legacy `pickBoolean`: a boolean, or a string spelling one (`1/true/yes/y/on`,
 /// `0/false/no/n/off`, trimmed and case-insensitive).
@@ -28,7 +28,7 @@ fn section<'a>(options: &'a Map<String, Value>, key: &str) -> Option<&'a Map<Str
 }
 
 /// Legacy `getCodexWebSearchBackendFromProviderOptions` without a fallback: the
-/// `codex-cli.webSearchBackend` value when it is exactly `native`, `exa`, or `parallel`.
+/// `codex-cli.webSearchBackend` value when it is `native`, `exa`, `parallel`, or `perplexity`.
 pub fn codex_web_search_backend(options: Option<&Map<String, Value>>) -> Option<&'static str> {
     let raw = section(options?, "codex-cli")?
         .get("webSearchBackend")
@@ -38,12 +38,14 @@ pub fn codex_web_search_backend(options: Option<&Map<String, Value>>) -> Option<
         .find(|backend| *backend == raw)
 }
 
-/// Legacy `getLocalWebSearchProviderFromProviderOptions`: `"exa"` or `"parallel"`. A local Codex
-/// backend wins, then `codex-cli.webSearchFallbackBackend`, then `"exa"`.
+/// Legacy `getLocalWebSearchProviderFromProviderOptions`: `"exa"`, `"parallel"`, or
+/// `"perplexity"`. A local Codex backend wins, then `codex-cli.webSearchFallbackBackend`, then
+/// `"exa"`.
 pub fn local_web_search_provider(options: Option<&Map<String, Value>>) -> &'static str {
     match codex_web_search_backend(options) {
         Some("exa") => return "exa",
         Some("parallel") => return "parallel",
+        Some("perplexity") => return "perplexity",
         _ => {}
     }
     options
@@ -128,5 +130,13 @@ mod tests {
         assert_eq!(local_web_search_provider(Some(&options)), "exa");
         let options = opts(json!({ "codex-cli": { "webSearchFallbackBackend": "bing" } }));
         assert_eq!(local_web_search_provider(Some(&options)), "exa");
+        let options = opts(json!({ "codex-cli": { "webSearchBackend": "perplexity" } }));
+        assert_eq!(local_web_search_provider(Some(&options)), "perplexity");
+        assert!(!google_native_web_search_enabled(Some(&options)));
+        let options = opts(json!({
+            "codex-cli": { "webSearchBackend": "native", "webSearchFallbackBackend": "perplexity" }
+        }));
+        assert_eq!(local_web_search_provider(Some(&options)), "perplexity");
+        assert!(google_native_web_search_enabled(Some(&options)));
     }
 }

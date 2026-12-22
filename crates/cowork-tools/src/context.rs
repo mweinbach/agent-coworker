@@ -208,6 +208,8 @@ pub trait TaskToolBridge: Send + Sync {
 pub type DnsOverrideFn =
     Arc<dyn Fn(&str, u16) -> Result<(Vec<IpAddr>, Option<SocketAddr>), String> + Send + Sync>;
 
+pub use cowork_js_vm::{CodeModeCallEvent, CodeModeCallEventSink};
+
 pub type TodosUpdatedCallback = Arc<dyn Fn(Vec<Value>) + Send + Sync>;
 
 pub type WorkflowProgressCallback = Arc<dyn Fn(Value) + Send + Sync>;
@@ -268,6 +270,8 @@ pub struct ToolExecutionContext {
     pub advanced_memory_store: Option<Arc<AdvancedMemoryStore>>,
     pub on_todos_updated: Option<TodosUpdatedCallback>,
     pub on_workflow_progress: Option<WorkflowProgressCallback>,
+    /// Optional lifecycle observer for nested tool calls executed inside harness `codeMode`.
+    pub on_code_mode_call: Option<CodeModeCallEventSink>,
     pub cost_tracker_bridge: Option<Arc<dyn CostTrackerBridge>>,
     pub cancel_rx: Option<watch::Receiver<bool>>,
     pub dns_override_for_tests: Option<DnsOverrideFn>,
@@ -431,6 +435,7 @@ impl ToolExecutionContext {
             advanced_memory_store: None,
             on_todos_updated: None,
             on_workflow_progress: None,
+            on_code_mode_call: None,
             cost_tracker_bridge: None,
             cancel_rx: None,
             dns_override_for_tests: None,
@@ -1023,6 +1028,19 @@ fn starts_with_ignore_ascii_case(path: &Path, root: &Path) -> bool {
     })
 }
 
+/// Deny-side counterpart to [`is_within`]: canonicalizes `root` (with missing tail) and compares
+/// components ASCII-case-insensitively (also folding Windows verbatim drive spellings via
+/// [`LexicalPath`], matching [`in_credential_root`]).
+fn is_within_ignore_ascii_case(path: &Path, root: &Path) -> bool {
+    let canon_root = canonicalize_with_missing_tail(root);
+    if starts_with_ignore_ascii_case(path, &canon_root) {
+        return true;
+    }
+    let flavor = PathFlavor::host();
+    LexicalPath::parse(&path.to_string_lossy(), flavor)
+        .is_inside_ignore_ascii_case(&LexicalPath::parse(&canon_root.to_string_lossy(), flavor))
+}
+
 /// Credential directories that model-driven tools may never read or write: provider/MCP
 /// credentials (`~/.cowork/auth`, `<workspace>/.cowork/auth`, `<project>/.cowork/auth`), the
 /// mobile pairing TLS key / OpenTunnel identity (`~/.cowork/mobile-pairing`), and well-known
@@ -1067,7 +1085,7 @@ pub fn cowork_home_read_roots(cowork_home: &Path) -> Vec<PathBuf> {
 /// limited to `cowork_home_read_roots`: a read root that covers more of Cowork home (or all of
 /// it) never makes its config/logs/sessions readable.
 fn in_external_read_root(resolved: &Path, ctx: &ToolExecutionContext) -> bool {
-    if is_within(resolved, &ctx.cowork_home)
+    if is_within_ignore_ascii_case(resolved, &ctx.cowork_home)
         && !cowork_home_read_roots(&ctx.cowork_home)
             .iter()
             .any(|r| is_within(resolved, r))
@@ -1283,27 +1301,11 @@ pub fn assert_write_path_allowed(path: &Path, ctx: &ToolExecutionContext) -> Too
     assert_write_path_allowed_with(path, ctx, &canonicalize_with_missing_tail)
 }
 
-/// Authorizes writes for the `visualize` tool. Matches [`assert_write_path_allowed`], except
-/// that in a Quick chat whose working directory is a direct child of `<cowork_home>/chats/`,
-/// the session's own `visualizations/` directory is allowed while every other path under
-/// `cowork_home` (credentials, config, DBs, sibling chats) stays blocked.
-pub(crate) fn assert_visualization_write_path_allowed(
-    path: &Path,
-    ctx: &ToolExecutionContext,
-) -> ToolResult<PathBuf> {
-    assert_write_path_allowed_impl(path, ctx, &canonicalize_with_missing_tail, false, true)
-}
-
 fn current_one_off_chat_workspace(ctx: &ToolExecutionContext) -> Option<PathBuf> {
     let chats_root = canonicalize_with_missing_tail(&ctx.cowork_home.join("chats"));
     let ws = canonicalize_with_missing_tail(&ctx.working_directory);
     let parent = ws.parent()?;
     (parent == chats_root && ws != chats_root).then_some(ws)
-}
-
-fn is_in_current_one_off_chat_visualizations(resolved: &Path, ctx: &ToolExecutionContext) -> bool {
-    current_one_off_chat_workspace(ctx)
-        .is_some_and(|ws| is_within(resolved, &ws.join("visualizations")))
 }
 
 fn is_in_current_one_off_chat_scratchpad(resolved: &Path, ctx: &ToolExecutionContext) -> bool {
@@ -1337,7 +1339,7 @@ pub fn assert_spill_path_allowed(path: &Path, ctx: &ToolExecutionContext) -> Too
         )));
     }
     let resolved =
-        assert_write_path_allowed_impl(path, ctx, &canonicalize_with_missing_tail, true, false)?;
+        assert_write_path_allowed_impl(path, ctx, &canonicalize_with_missing_tail, true)?;
     assert_read_path_allowed(path, ctx)?;
     Ok(resolved)
 }
@@ -1349,7 +1351,7 @@ fn assert_write_path_allowed_with(
     ctx: &ToolExecutionContext,
     canonicalize: &dyn Fn(&Path) -> PathBuf,
 ) -> ToolResult<PathBuf> {
-    assert_write_path_allowed_impl(path, ctx, canonicalize, false, false)
+    assert_write_path_allowed_impl(path, ctx, canonicalize, false)
 }
 
 fn assert_write_path_allowed_impl(
@@ -1357,7 +1359,6 @@ fn assert_write_path_allowed_impl(
     ctx: &ToolExecutionContext,
     canonicalize: &dyn Fn(&Path) -> PathBuf,
     allow_harness_scratchpad: bool,
-    allow_one_off_visualization: bool,
 ) -> ToolResult<PathBuf> {
     // 1. Purely lexical checks (no filesystem access for the target).
     let lexical = normalize_lexical_path(path);
@@ -1432,12 +1433,7 @@ fn assert_write_path_allowed_impl(
     }
     let in_one_off_scratchpad =
         allow_harness_scratchpad && is_in_current_one_off_chat_scratchpad(&resolved, ctx);
-    let in_one_off_visualizations =
-        allow_one_off_visualization && is_in_current_one_off_chat_visualizations(&resolved, ctx);
-    if is_within(&resolved, &ctx.cowork_home)
-        && !in_one_off_visualizations
-        && !in_one_off_scratchpad
-    {
+    if is_within_ignore_ascii_case(&resolved, &ctx.cowork_home) && !in_one_off_scratchpad {
         return Err(ToolError::PathDenied(format!(
             "Write access to protected Cowork state directory is blocked: {}",
             resolved.display()
@@ -1449,7 +1445,7 @@ fn assert_write_path_allowed_impl(
             .join("workflows")
             .join("inputs"),
     );
-    if is_within(&resolved, &wf_inputs) {
+    if is_within_ignore_ascii_case(&resolved, &wf_inputs) {
         return Err(ToolError::PathDenied(format!(
             "Write access to read-only workflow input directory is blocked: {}",
             resolved.display()
@@ -1488,7 +1484,9 @@ fn assert_write_path_allowed_impl(
             "File writes are blocked in read-only sandbox policy.".to_owned(),
         )),
         SandboxPolicy::NoProjectWrite { project_roots, .. } => {
-            let blocked_in_proj = project_roots.iter().any(|r| is_within(&resolved, r));
+            let blocked_in_proj = project_roots
+                .iter()
+                .any(|r| is_within_ignore_ascii_case(&resolved, r));
             let in_tmp = no_project_write_roots(project_roots)
                 .iter()
                 .any(|r| is_within(&resolved, r));
@@ -1627,6 +1625,53 @@ mod lexical_gate_tests {
             .to_string();
         assert!(err.contains("network automount path"), "{err}");
         assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn deny_checks_fold_ascii_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = ctx_in(tmp.path());
+
+        let wf_case = ctx
+            .working_directory
+            .join(".modelscratchpad")
+            .join("WORKFLOWS")
+            .join("INPUTS")
+            .join("in.txt");
+        let err = assert_write_path_allowed(&wf_case, &ctx).unwrap_err();
+        assert!(err.to_string().contains("workflow input"), "{err}");
+
+        ctx.read_roots.push(ctx.homedir.clone());
+        let cowork_read = ctx.homedir.join(".COWORK").join("sessions").join("s.json");
+        assert!(assert_read_path_allowed(&cowork_read, &ctx).is_err());
+
+        ctx.cowork_home = ctx.homedir.join("cowork-state");
+        ctx.sandbox_policy = SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![ctx.homedir.clone()],
+            writable_root_kinds: Default::default(),
+            network: false,
+        };
+        let cowork_write = ctx
+            .homedir
+            .join("COWORK-STATE")
+            .join("sessions")
+            .join("s.json");
+        let err = assert_write_path_allowed(&cowork_write, &ctx).unwrap_err();
+        assert!(err.to_string().contains("Cowork state directory"), "{err}");
+
+        let proj = ctx.homedir.join("MyProject");
+        assert!(is_within_ignore_ascii_case(
+            &ctx.homedir.join("myproject"),
+            &proj
+        ));
+        assert!(is_within_ignore_ascii_case(
+            &ctx.homedir.join("MYPROJECT").join("src").join("lib.rs"),
+            &proj
+        ));
+        assert!(!is_within_ignore_ascii_case(
+            &ctx.homedir.join("myproject2").join("src"),
+            &proj
+        ));
     }
 
     #[cfg(windows)]

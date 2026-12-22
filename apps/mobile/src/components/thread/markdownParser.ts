@@ -1,6 +1,7 @@
 import { normalizeInlineLinkHref } from "@/features/cowork/inlineMarkdown";
 
 type CodeBlockData = { type: "code"; language: string; content: string };
+type UiBlockData = { type: "ui"; source: string; complete: boolean };
 
 export type RichBlock =
   | { type: "paragraph"; content: string }
@@ -9,7 +10,8 @@ export type RichBlock =
   | { type: "numbered-list"; items: string[] }
   | { type: "sources"; items: Array<{ label: string; href: string }> }
   | { type: "horizontal-rule" }
-  | CodeBlockData;
+  | CodeBlockData
+  | UiBlockData;
 
 const HORIZONTAL_RULE_PATTERN = /^[ \t]*([-*_])[ \t]*(?:\1[ \t]*){2,}$/;
 
@@ -31,6 +33,67 @@ function extractLinkFromLine(line: string): { label: string; href: string } | nu
   }
 
   return null;
+}
+
+const FENCE_PATTERN = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const UI_FENCE_HINT = /(?:```|~~~)[ \t]*ui(?![^\s])/;
+
+/**
+ * Pull `ui` fences out before the ordinary Markdown pass, following the desktop splitter
+ * (`split_ui_blocks` in genui.rs): a `ui` fence nested inside another fence stays verbatim, and
+ * only a bare marker at least as long as the opener closes a block.
+ */
+function splitUiBlocks(text: string): Array<{ type: "text"; content: string } | UiBlockData> {
+  if (!UI_FENCE_HINT.test(text)) return [{ type: "text", content: text }];
+
+  const blocks: Array<{ type: "text"; content: string } | UiBlockData> = [];
+  let open: { marker: string; length: number; ui: boolean } | null = null;
+  let pending: string[] = [];
+  const flushText = () => {
+    if (pending.length > 0) blocks.push({ type: "text", content: pending.join("\n") });
+    pending = [];
+  };
+
+  for (const line of text.split("\n")) {
+    const match = FENCE_PATTERN.exec(line);
+    const marker = match?.[1] ?? "";
+    const info = match?.[2] ?? "";
+
+    if (open) {
+      const closes = marker[0] === open.marker && marker.length >= open.length && !info.trim();
+      if (!closes) {
+        pending.push(line);
+        continue;
+      }
+      if (open.ui) {
+        blocks.push({ type: "ui", source: pending.join("\n"), complete: true });
+        pending = [];
+      } else {
+        pending.push(line);
+      }
+      open = null;
+      continue;
+    }
+
+    // An info string after backticks cannot contain a backtick: that is inline code.
+    if (!match || (marker[0] === "`" && info.includes("`"))) {
+      pending.push(line);
+      continue;
+    }
+    open = { marker: marker[0], length: marker.length, ui: info.trim().split(/\s+/)[0] === "ui" };
+    if (open.ui) {
+      flushText();
+    } else {
+      pending.push(line);
+    }
+  }
+
+  if (open?.ui) {
+    blocks.push({ type: "ui", source: pending.join("\n"), complete: false });
+  } else {
+    flushText();
+  }
+  return blocks;
 }
 
 function parseCodeBlocks(text: string): Array<{ type: "text"; content: string } | CodeBlockData> {
@@ -142,15 +205,20 @@ function parseTextSections(text: string): RichBlock[] {
 }
 
 export function parseRichBlocks(text: string): RichBlock[] {
-  const codeAwareBlocks = parseCodeBlocks(text);
   const richBlocks: RichBlock[] = [];
 
-  for (const block of codeAwareBlocks) {
-    if (block.type === "code") {
-      richBlocks.push(block);
+  for (const segment of splitUiBlocks(text.replace(/\r\n?/g, "\n"))) {
+    if (segment.type === "ui") {
+      richBlocks.push(segment);
       continue;
     }
-    richBlocks.push(...parseTextSections(block.content));
+    for (const block of parseCodeBlocks(segment.content)) {
+      if (block.type === "code") {
+        richBlocks.push(block);
+        continue;
+      }
+      richBlocks.push(...parseTextSections(block.content));
+    }
   }
 
   return richBlocks;

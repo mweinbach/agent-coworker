@@ -3,7 +3,7 @@
 //! the plain input fill) while focused, a gray wash under the pointer.
 
 use rune::{El, Icon, TextEdit, Tx, col, el, icon, row, text};
-use rune_kit::{Kit, Select, SelectAppearance, TextArea, TextInput};
+use rune_kit::{Kit, Placement, Select, SelectAppearance, TextArea, TextInput};
 
 use super::{DISABLED_OPACITY, Handler, attach_press, handler, icons};
 use crate::state::AppState;
@@ -412,6 +412,13 @@ pub fn filled_select(
     fk.c.bg_base = t.fill_soft;
     fk.elevation = std::mem::take(&mut fk.elevation).with_input(Vec::new());
     s.motion_tokens()
-        .build_select(select.appearance(SelectAppearance::Field), &fk, layer)
+        .build_select(
+            select
+                .appearance(SelectAppearance::Field)
+                .placement(Placement::BottomStart)
+                .match_trigger_width(),
+            &fk,
+            layer,
+        )
         .h(layout::FIELD_HEIGHT)
 }

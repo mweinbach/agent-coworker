@@ -255,7 +255,6 @@ pub(crate) fn text_view(
 mod tests {
     use std::fs;
 
-    use base64::Engine as _;
     use rune::{Cx, Env, Runtime};
 
     use super::super::tests::{build_stored_zip, encode_png_slide_data_url};
@@ -327,8 +326,8 @@ mod tests {
           <Relationship Id="rFoot" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>
         </Relationships>"#;
         let url = encode_png_slide_data_url(64, 64, [35, 120, 200]);
-        let png = base64::engine::general_purpose::STANDARD
-            .decode(url.split_once(',').unwrap().1)
+        let png = data_encoding::BASE64
+            .decode(url.split_once(',').unwrap().1.as_bytes())
             .unwrap();
         let bytes = build_stored_zip(&[
             ("word/document.xml", doc),

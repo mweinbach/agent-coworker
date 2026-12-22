@@ -5,14 +5,14 @@
 //!
 //! Resolved icons are kept by server name and merged into every `mcp_servers` event.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use cowork_config::sync::Mutex;
 use cowork_mcp::{MAX_MCP_ICON_DATA_URI_BYTES, McpIcon, McpServerCatalogEntry};
 use data_encoding::BASE64;
 use futures_util::StreamExt;
-use parking_lot::Mutex;
 use url::Url;
 
 /// Largest icon fetched, in bytes.
@@ -21,16 +21,61 @@ const MAX_REDIRECTS: usize = 3;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long one refresh may wait on icon fetches before the event goes out without them.
 const REFRESH_BUDGET: Duration = Duration::from_secs(3);
+const MAX_SERVER_ICON_ENTRIES: usize = 256;
+const MAX_FETCHED_ICONS: usize = 256;
+
+/// Small FIFO-bounded map so untrusted server names or icon URLs cannot grow caches unboundedly.
+struct BoundedCache<V> {
+    entries: HashMap<String, V>,
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+impl<V> BoundedCache<V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            cap,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&V> {
+        self.entries.get(key)
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn insert(&mut self, key: String, value: V) {
+        if let Some(slot) = self.entries.get_mut(&key) {
+            *slot = value;
+            return;
+        }
+        while self.entries.len() >= self.cap {
+            let Some(oldest) = self.order.pop_front() else {
+                self.entries.clear();
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        if self.cap > 0 {
+            self.order.push_back(key.clone());
+            self.entries.insert(key, value);
+        }
+    }
+}
 
 /// Resolved icons by server name.
-static SERVER_ICONS: LazyLock<Mutex<HashMap<String, Vec<McpIcon>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static SERVER_ICONS: LazyLock<Mutex<BoundedCache<Vec<McpIcon>>>> =
+    LazyLock::new(|| Mutex::new(BoundedCache::new(MAX_SERVER_ICON_ENTRIES)));
 /// Fetch outcomes by `https:` source (`None`: it could not be used), so each is fetched once.
 /// A fetched icon: its MIME type and `data:` URI.
 type FetchedIcon = (String, String);
 
-static FETCHED: LazyLock<Mutex<HashMap<String, Option<FetchedIcon>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static FETCHED: LazyLock<Mutex<BoundedCache<Option<FetchedIcon>>>> =
+    LazyLock::new(|| Mutex::new(BoundedCache::new(MAX_FETCHED_ICONS)));
 
 /// The image type the bytes are, from their magic numbers.
 fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
@@ -50,12 +95,16 @@ fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+fn has_allowed_icon_url(url: &Url) -> bool {
+    url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+}
+
 /// Fetches an `https:` icon: `(mime, data URI)`, or `None` when it is unreachable, not public,
 /// too large, or not an image.
 async fn fetch_icon(src: &str) -> Option<FetchedIcon> {
     let mut url = Url::parse(src).ok()?;
     for _ in 0..=MAX_REDIRECTS {
-        if url.scheme() != "https" {
+        if !has_allowed_icon_url(&url) {
             return None;
         }
         let (host, addr) = cowork_tools::web::resolve_and_validate_url_target(&url, None)
@@ -211,5 +260,53 @@ mod tests {
         .unwrap();
         apply_server_icons(&mut entries);
         assert_eq!(entries[0].server_icons.as_deref(), Some(&[data][..]));
+    }
+
+    #[test]
+    fn bounded_cache_evicts_oldest_and_updates_existing_in_place() {
+        let mut cache = BoundedCache::new(2);
+        cache.insert("a".to_owned(), 1);
+        cache.insert("b".to_owned(), 2);
+        // Updating an existing key replaces in place without evicting.
+        cache.insert("a".to_owned(), 10);
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.get("a"), Some(&10));
+        assert_eq!(cache.get("b"), Some(&2));
+
+        // Inserting a third distinct key evicts the oldest ("a").
+        cache.insert("c".to_owned(), 3);
+        assert_eq!(cache.entries.len(), 2);
+        assert!(!cache.contains_key("a"));
+        assert_eq!(cache.get("b"), Some(&2));
+        assert_eq!(cache.get("c"), Some(&3));
+        assert_eq!(MAX_FETCHED_ICONS, 256);
+        assert_eq!(MAX_SERVER_ICON_ENTRIES, 256);
+    }
+
+    #[tokio::test]
+    async fn rejects_icon_urls_and_redirects_with_userinfo_or_non_https() {
+        let base = Url::parse("https://example.com/icon.png").unwrap();
+        assert!(has_allowed_icon_url(&base));
+        assert!(!has_allowed_icon_url(
+            &Url::parse("http://example.com/icon.png").unwrap()
+        ));
+        assert!(!has_allowed_icon_url(
+            &base
+                .join("https://user:pass@cdn.example.com/icon.png")
+                .unwrap()
+        ));
+        assert!(!has_allowed_icon_url(
+            &base.join("https://user@cdn.example.com/icon.png").unwrap()
+        ));
+        assert!(!has_allowed_icon_url(
+            &base.join("https://:pass@cdn.example.com/icon.png").unwrap()
+        ));
+        assert_eq!(
+            fetch_icon("https://user:pass@example.com/icon.png").await,
+            None
+        );
+        assert_eq!(fetch_icon("https://user@example.com/icon.png").await, None);
+        assert_eq!(fetch_icon("https://:pass@example.com/icon.png").await, None);
+        assert_eq!(fetch_icon("http://example.com/icon.png").await, None);
     }
 }

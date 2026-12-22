@@ -673,9 +673,31 @@ fn clean_env(env: &HashMap<String, String>, key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+pub(crate) fn is_strict_loopback_url(parsed: &Url) -> bool {
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+        None => false,
+    }
+}
+
+fn is_allowed_telemetry_url(parsed: &Url) -> bool {
+    match parsed.scheme() {
+        "https" => parsed.has_host(),
+        "http" => is_strict_loopback_url(parsed),
+        _ => false,
+    }
+}
+
 fn normalize_http_url(raw: &str) -> Option<String> {
     let parsed = Url::parse(raw.trim()).ok()?;
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+    if !is_allowed_telemetry_url(&parsed)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
         return None;
     }
     Some(parsed.as_str().trim_end_matches('/').to_owned())
@@ -683,7 +705,7 @@ fn normalize_http_url(raw: &str) -> Option<String> {
 
 pub fn parse_sentry_dsn(raw: &str) -> Option<(String, String)> {
     let parsed = Url::parse(raw.trim()).ok()?;
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+    if !is_allowed_telemetry_url(&parsed) {
         return None;
     }
     let public_key = parsed.username().trim();
@@ -1570,13 +1592,48 @@ enum TelemetryCommand {
     Flush(oneshot::Sender<()>),
 }
 
+fn build_telemetry_http_client(no_proxy: bool) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(TELEMETRY_HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none());
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build()
+}
+
+fn is_strict_loopback_endpoint(endpoint: &str) -> bool {
+    Url::parse(endpoint).is_ok_and(|parsed| is_strict_loopback_url(&parsed))
+}
+
+fn select_telemetry_client<'a>(
+    endpoint: &str,
+    default_client: &'a reqwest::Client,
+    loopback_client: &'a reqwest::Client,
+) -> &'a reqwest::Client {
+    if is_strict_loopback_endpoint(endpoint) {
+        loopback_client
+    } else {
+        default_client
+    }
+}
+
 /// Starts the non-blocking export worker and returns its queue.
 fn spawn_telemetry_worker() -> mpsc::Sender<TelemetryCommand> {
     let (tx, mut rx) = mpsc::channel::<TelemetryCommand>(TELEMETRY_QUEUE_CAPACITY);
-    let client = reqwest::Client::builder()
-        .timeout(TELEMETRY_HTTP_TIMEOUT)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let (default_client, loopback_client) = match (
+        build_telemetry_http_client(false),
+        build_telemetry_http_client(true),
+    ) {
+        (Ok(default_client), Ok(loopback_client)) => (default_client, loopback_client),
+        (Err(err), _) | (_, Err(err)) => {
+            tracing::warn!(
+                error = %err,
+                "failed to build telemetry HTTP client; disabling telemetry export worker"
+            );
+            return tx;
+        }
+    };
 
     let worker_fut = async move {
         while let Some(cmd) = rx.recv().await {
@@ -1586,7 +1643,7 @@ fn spawn_telemetry_worker() -> mpsc::Sender<TelemetryCommand> {
                     auth,
                     body,
                 } => {
-                    let _ = client
+                    let _ = select_telemetry_client(&endpoint, &default_client, &loopback_client)
                         .post(&endpoint)
                         .header("authorization", auth)
                         .header("content-type", "application/json")
@@ -1599,7 +1656,7 @@ fn spawn_telemetry_worker() -> mpsc::Sender<TelemetryCommand> {
                     auth,
                     envelope,
                 } => {
-                    let _ = client
+                    let _ = select_telemetry_client(&endpoint, &default_client, &loopback_client)
                         .post(&endpoint)
                         .header("x-sentry-auth", auth)
                         .header("content-type", "application/x-sentry-envelope")
@@ -1608,7 +1665,7 @@ fn spawn_telemetry_worker() -> mpsc::Sender<TelemetryCommand> {
                         .await;
                 }
                 TelemetryCommand::PostHog { endpoint, body } => {
-                    let _ = client
+                    let _ = select_telemetry_client(&endpoint, &default_client, &loopback_client)
                         .post(&endpoint)
                         .header("content-type", "application/json")
                         .json(&body)
@@ -2481,5 +2538,165 @@ mod tests {
         }
         assert!(posthog_for(Some(&"a".repeat(129))).is_none());
         assert!(posthog_for(None).is_none());
+    }
+
+    #[tokio::test]
+    async fn telemetry_http_client_does_not_follow_redirects() {
+        let target_hits = Arc::new(AtomicBool::new(false));
+        let target_hits_route = Arc::clone(&target_hits);
+        let app = axum::Router::new()
+            .route(
+                "/ingest",
+                axum::routing::post(|| async { axum::response::Redirect::temporary("/target") }),
+            )
+            .route(
+                "/target",
+                axum::routing::any(move || {
+                    let target_hits = Arc::clone(&target_hits_route);
+                    async move {
+                        target_hits.store(true, Ordering::SeqCst);
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = build_telemetry_http_client(true).expect("build telemetry client");
+        let resp = client
+            .post(format!("http://{addr}/ingest"))
+            .header("authorization", "Basic secret")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        assert!(
+            !target_hits.load(Ordering::SeqCst),
+            "telemetry client must not follow redirects"
+        );
+    }
+
+    #[test]
+    fn telemetry_urls_require_https_outside_loopback_and_reject_unsafe_parts() {
+        for (raw, expected) in [
+            ("https://cloud.langfuse.com", "https://cloud.langfuse.com"),
+            (
+                "  https://us.i.posthog.com/sub/  ",
+                "https://us.i.posthog.com/sub",
+            ),
+            ("http://127.0.0.1:8080/", "http://127.0.0.1:8080"),
+            ("http://localhost:3000", "http://localhost:3000"),
+            ("http://LOCALHOST:3000/v1/", "http://localhost:3000/v1"),
+            ("http://[::1]:8080/", "http://[::1]:8080"),
+        ] {
+            assert_eq!(normalize_http_url(raw).as_deref(), Some(expected), "{raw}");
+        }
+
+        for bad in [
+            "http://cloud.langfuse.com",
+            "http://192.168.1.10:3000",
+            "http://127.0.0.2:3000",
+            "http://[::ffff:127.0.0.1]:3000",
+            "http://0.0.0.0:3000",
+            "http://localhost.evil.example",
+            "ftp://127.0.0.1:8080",
+            "https://user@cloud.langfuse.com",
+            "https://:pass@cloud.langfuse.com",
+            "https://user:pass@cloud.langfuse.com",
+            "https://cloud.langfuse.com?a=1",
+            "https://cloud.langfuse.com#frag",
+            "http://127.0.0.1:3000?a=1",
+        ] {
+            assert!(
+                normalize_http_url(bad).is_none(),
+                "{bad:?} must be rejected"
+            );
+        }
+
+        for good_dsn in [
+            "https://pub@sentry.example/42",
+            "http://pub@127.0.0.1:9000/42",
+            "http://pub@localhost:9000/42",
+            "http://pub@[::1]:9000/42",
+        ] {
+            assert!(
+                parse_sentry_dsn(good_dsn).is_some(),
+                "{good_dsn:?} must be accepted"
+            );
+        }
+
+        for bad_dsn in [
+            "http://pub@sentry.example/42",
+            "http://pub@10.0.0.5:9000/42",
+            "http://pub@127.0.0.2:9000/42",
+            "http://pub@[::ffff:127.0.0.1]:9000/42",
+        ] {
+            assert!(
+                parse_sentry_dsn(bad_dsn).is_none(),
+                "{bad_dsn:?} must be rejected"
+            );
+        }
+
+        let env = HashMap::from([
+            ("COWORK_TELEMETRY_MODE".to_owned(), "local-dev".to_owned()),
+            ("AGENT_OBSERVABILITY_ENABLED".to_owned(), "1".to_owned()),
+            ("LANGFUSE_PUBLIC_KEY".to_owned(), "pk".to_owned()),
+            ("LANGFUSE_SECRET_KEY".to_owned(), "sk".to_owned()),
+            (
+                "LANGFUSE_BASE_URL".to_owned(),
+                "http://langfuse.example".to_owned(),
+            ),
+            ("COWORK_CRASH_REPORTS_ENABLED".to_owned(), "1".to_owned()),
+            (
+                "SENTRY_DSN".to_owned(),
+                "http://pub@sentry.example/1".to_owned(),
+            ),
+            (
+                "COWORK_PRODUCT_ANALYTICS_ENABLED".to_owned(),
+                "1".to_owned(),
+            ),
+            ("COWORK_POSTHOG_KEY".to_owned(), "phc_test".to_owned()),
+            (
+                "COWORK_PRODUCT_ANALYTICS_INSTALLATION_ID".to_owned(),
+                "anon_0123456789abcdef0123456789abcdef".to_owned(),
+            ),
+            (
+                "COWORK_POSTHOG_HOST".to_owned(),
+                "http://posthog.example".to_owned(),
+            ),
+        ]);
+        let resolved = resolve_server_telemetry_exporters(&env, None);
+        assert!(resolved.langfuse.is_none());
+        assert!(resolved.sentry.is_none());
+        assert!(resolved.posthog.is_none());
+    }
+
+    #[test]
+    fn telemetry_loopback_client_selection_and_builders() {
+        assert!(build_telemetry_http_client(false).is_ok());
+        assert!(build_telemetry_http_client(true).is_ok());
+        for loopback in [
+            "http://127.0.0.1:8080/api/public/otel/v1/traces",
+            "https://127.0.0.1:8443/capture/",
+            "http://localhost:3000/ingest",
+            "http://LOCALHOST:3000/ingest",
+            "http://[::1]:9000/api/1/envelope/",
+        ] {
+            assert!(is_strict_loopback_endpoint(loopback), "{loopback}");
+        }
+        for remote in [
+            "https://cloud.langfuse.com/api/public/otel/v1/traces",
+            "https://us.i.posthog.com/capture/",
+            "http://127.0.0.2:8080/ingest",
+            "http://[::ffff:127.0.0.1]:8080/ingest",
+            "http://localhost.evil.example/ingest",
+            "not-a-url",
+        ] {
+            assert!(!is_strict_loopback_endpoint(remote), "{remote}");
+        }
     }
 }

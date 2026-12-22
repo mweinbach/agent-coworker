@@ -259,27 +259,69 @@ fn copy_authorized_upload_with(
     bail!("Too many colliding upload filenames in uploads directory")
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst)?;
+fn open_source_file_nofollow(src: &Path) -> io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(src)
+}
+
+fn copy_open_file_to_new_dest(
+    mut src: fs::File,
+    dst_path: &Path,
+    mut dst: fs::File,
+) -> io::Result<()> {
+    if let Err(err) = io::copy(&mut src, &mut dst).and_then(|_| dst.flush()) {
+        drop(dst);
+        let _ = fs::remove_file(dst_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn copy_file_to_new_dest(src: &Path, dst: &Path) -> Result<()> {
+    let src_file = open_source_file_nofollow(src)?;
+    if !src_file.metadata()?.is_file() {
+        bail!("Source path is not a regular file");
+    }
+    let dst_file = OpenOptions::new().write(true).create_new(true).open(dst)?;
+    copy_open_file_to_new_dest(src_file, dst, dst_file)?;
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path, canonical_root_dst: &Path) -> Result<()> {
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
         if file_type.is_symlink() {
             continue;
         }
+        let entry_path = entry.path();
+        if is_same_path(&canonicalize_sync(&entry_path), canonical_root_dst) {
+            continue;
+        }
         let target = dst.join(entry.file_name());
         if file_type.is_dir() {
-            copy_dir_recursive(&entry.path(), &target)?;
+            fs::create_dir(&target)?;
+            copy_dir_recursive(&entry_path, &target, canonical_root_dst)?;
         } else if file_type.is_file() {
-            fs::copy(entry.path(), target)?;
+            copy_file_to_new_dest(&entry_path, &target)?;
         }
     }
     Ok(())
 }
 
+fn is_dest_slot_available(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(err) if err.kind() == ErrorKind::NotFound)
+}
+
 fn unique_dest_path(target_dir: &Path, name: &str) -> Result<PathBuf> {
     let candidate = target_dir.join(name);
-    if !candidate.exists() {
+    if is_dest_slot_available(&candidate) {
         return Ok(candidate);
     }
     let path = Path::new(name);
@@ -291,8 +333,32 @@ fn unique_dest_path(target_dir: &Path, name: &str) -> Result<PathBuf> {
             _ => format!("{stem} ({i})"),
         };
         let next = target_dir.join(alt);
-        if !next.exists() {
+        if is_dest_slot_available(&next) {
             return Ok(next);
+        }
+    }
+    bail!("Too many colliding filenames in destination directory")
+}
+
+fn open_unique_dest_file(target_dir: &Path, name: &str) -> Result<(PathBuf, fs::File)> {
+    for _ in 0..1000 {
+        let dst = unique_dest_path(target_dir, name)?;
+        match OpenOptions::new().write(true).create_new(true).open(&dst) {
+            Ok(file) => return Ok((dst, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    bail!("Too many colliding filenames in destination directory")
+}
+
+fn create_unique_dest_dir(target_dir: &Path, name: &str) -> Result<PathBuf> {
+    for _ in 0..1000 {
+        let dst = unique_dest_path(target_dir, name)?;
+        match fs::create_dir(&dst) {
+            Ok(()) => return Ok(dst),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
         }
     }
     bail!("Too many colliding filenames in destination directory")
@@ -320,16 +386,23 @@ pub fn copy_dropped_paths_to_workspace(
         if validate_single_entry_name(raw_name, "name").is_err() {
             continue;
         }
-        let dst = unique_dest_path(&safe_dir, raw_name)?;
         if meta.is_dir() {
-            // Avoid copying a directory into itself or a descendant.
-            if safe_dir.starts_with(src) {
+            // Avoid copying a directory into itself or a descendant (including symlinked parents).
+            let canonical_src = canonicalize_sync(src);
+            if is_path_equal_or_inside(&canonical_src, &safe_dir) {
                 continue;
             }
-            copy_dir_recursive(src, &dst)?;
+            let dst = create_unique_dest_dir(&safe_dir, raw_name)?;
+            let canonical_dst = canonicalize_sync(&dst);
+            copy_dir_recursive(src, &dst, &canonical_dst)?;
             copied += 1;
         } else if meta.is_file() {
-            fs::copy(src, &dst)?;
+            let src_file = open_source_file_nofollow(src)?;
+            if !src_file.metadata()?.is_file() {
+                continue;
+            }
+            let (dst, dst_file) = open_unique_dest_file(&safe_dir, raw_name)?;
+            copy_open_file_to_new_dest(src_file, &dst, dst_file)?;
             copied += 1;
         }
     }
@@ -375,6 +448,55 @@ mod tests {
             fs::read_to_string(ws.path().join("notes (2).txt")).unwrap(),
             "second"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dropped_paths_does_not_overwrite_dangling_symlink() {
+        let ws = tempdir().unwrap();
+        let src = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let outside_target = outside.path().join("should-not-exist.txt");
+        let link = ws.path().join("notes.txt");
+        std::os::unix::fs::symlink(&outside_target, &link).unwrap();
+
+        let dropped = src.path().join("notes.txt");
+        fs::write(&dropped, "dropped").unwrap();
+
+        let roots = vec![ws.path().to_path_buf()];
+        let copied = copy_dropped_paths_to_workspace(&roots, ws.path(), &[dropped]).unwrap();
+        assert_eq!(copied, 1);
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!outside_target.exists());
+        assert_eq!(
+            fs::read_to_string(ws.path().join("notes (2).txt")).unwrap(),
+            "dropped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dropped_paths_skips_directory_via_symlinked_parent() {
+        let tmp = tempdir().unwrap();
+        let real_parent = tmp.path().join("real");
+        let ws = real_parent.join("workspace");
+        let sub = ws.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(ws.join("file.txt"), "hello").unwrap();
+
+        let link_parent = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+        let aliased_ws = link_parent.join("workspace");
+
+        let roots = vec![ws];
+        let copied = copy_dropped_paths_to_workspace(&roots, &sub, &[aliased_ws]).unwrap();
+        assert_eq!(copied, 0);
+        assert!(!sub.join("workspace").exists());
     }
 
     #[test]

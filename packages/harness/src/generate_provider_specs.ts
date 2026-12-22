@@ -356,8 +356,16 @@ async function main() {
 
   const specs = parseProviderSpecs(await readText(PROVIDER_SPECS_SOURCE_REL));
   const outPath = path.join(REPO_ROOT, GENERATED_PROVIDER_SPECS_REL);
+  const rendered = renderProviderSpecsModule(specs);
+  const existing = await fs.readFile(outPath, "utf-8").catch(() => null);
+  if (existing === rendered) {
+    console.log(
+      `[provider-specs] ${GENERATED_PROVIDER_SPECS_REL} unchanged (${String(specs.length)} providers)`,
+    );
+    return;
+  }
   await fs.mkdir(path.dirname(outPath), { recursive: true });
-  await fs.writeFile(outPath, renderProviderSpecsModule(specs), "utf-8");
+  await fs.writeFile(outPath, rendered, "utf-8");
   console.log(
     `[provider-specs] wrote ${GENERATED_PROVIDER_SPECS_REL} (${String(specs.length)} providers)`,
   );

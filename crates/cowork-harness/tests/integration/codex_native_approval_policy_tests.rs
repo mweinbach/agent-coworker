@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use cowork_config::sync::Mutex;
 use cowork_config::{ProviderName, SandboxConfig, SandboxMode};
 use cowork_harness::{HarnessEventSink, InteractionManager, TurnStepRunner};
 #[cfg(unix)]
@@ -23,7 +24,6 @@ use cowork_providers::codex_app_server::DynamicToolHandler;
 use cowork_providers::{ClaudeSdkTransport, ProviderStepRequest, ProviderTransport};
 use cowork_sandbox::{ResolveSandboxPolicyInput, resolve_sandbox_policy};
 use cowork_tools::{ToolExecutionContext, ToolMap};
-use parking_lot::Mutex;
 #[cfg(unix)]
 use serde_json::Map;
 use serde_json::{Value, json};

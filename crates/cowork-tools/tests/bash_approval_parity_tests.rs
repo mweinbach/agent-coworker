@@ -8,11 +8,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use cowork_config::ProviderName;
+use cowork_config::sync::Mutex;
 use cowork_tools::{
     ApprovalDecisionRequest, ApprovalHandler, ToolExecutionContext, ToolOutput,
     create_builtin_tools,
 };
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use uuid::Uuid;
 

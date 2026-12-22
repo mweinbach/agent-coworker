@@ -1,12 +1,3 @@
-import { Button, Host } from "@expo/ui/swift-ui";
-import {
-  accessibilityLabel as accessibilityLabelModifier,
-  buttonStyle,
-  controlSize,
-  disabled as disabledModifier,
-  tint,
-} from "@expo/ui/swift-ui/modifiers";
-import { GlassView, isLiquidGlassAvailable } from "expo-glass-effect";
 import { Pressable, View } from "react-native";
 
 import { SFSymbol } from "@/components/ui/sf-symbol";
@@ -51,27 +42,8 @@ function ComposerActionButton({
   performAction: () => void;
 }) {
   const theme = useAppTheme();
-  const useLiquidGlass = process.env.EXPO_OS === "ios" && isLiquidGlassAvailable();
   const fillColor = isBusy ? theme.danger : theme.primary;
   const targetSize = minimumTouchTarget();
-
-  if (useLiquidGlass) {
-    return (
-      <Host matchContents style={{ width: targetSize, height: targetSize }}>
-        <Button
-          onPress={performAction}
-          systemImage={actionIcon}
-          modifiers={[
-            accessibilityLabelModifier(actionAccessibilityLabel),
-            buttonStyle(actionEnabled ? "glassProminent" : "glass"),
-            controlSize("regular"),
-            tint(fillColor),
-            disabledModifier(!actionEnabled),
-          ]}
-        />
-      </Host>
-    );
-  }
 
   return (
     <Pressable
@@ -126,7 +98,6 @@ export function ComposerBar({
     isStopping,
     submitLabel,
   });
-  const shouldUseGlass = process.env.EXPO_OS === "ios" && isLiquidGlassAvailable();
   const glassColors = glassFallbackColors(theme.isDark);
 
   return (
@@ -143,30 +114,13 @@ export function ComposerBar({
           borderCurve: "continuous",
           borderWidth: 1,
           borderColor: glassColors.border,
-          backgroundColor: shouldUseGlass ? "transparent" : glassColors.fill,
+          backgroundColor: glassColors.fill,
           paddingLeft: 16,
           paddingRight: 8,
           paddingVertical: 8,
           boxShadow: glassColors.shadow,
         }}
       >
-        {shouldUseGlass ? (
-          <GlassView
-            pointerEvents="none"
-            isInteractive
-            glassEffectStyle="regular"
-            tintColor={theme.surface}
-            style={{
-              position: "absolute",
-              top: 0,
-              right: 0,
-              bottom: 0,
-              left: 0,
-              borderRadius: 22,
-              borderCurve: "continuous",
-            }}
-          />
-        ) : null}
         <ComposerTextInput
           value={value}
           onChangeText={onChangeText}

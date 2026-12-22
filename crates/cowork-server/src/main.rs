@@ -1,4 +1,3 @@
-use clap::Parser;
 use cowork_server::{ServerCli, ServerSubcommand, run_from_cli_with_parent_flag};
 
 fn main() -> anyhow::Result<()> {

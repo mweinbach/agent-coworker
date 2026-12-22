@@ -107,7 +107,7 @@ fn make_tar_gz(entry_name: &str, contents: &[u8]) -> Vec<u8> {
 #[tokio::test]
 async fn claude_sdk_installer_verifies_sha256_and_fails_closed_on_tampering() {
     let payload = b"#!/bin/sh\necho mock-claude-binary\n".to_vec();
-    let good_sha256 = hex::encode(Sha256::digest(&payload));
+    let good_sha256 = data_encoding::HEXLOWER.encode(&Sha256::digest(&payload));
     let target = ManagedRuntimeTarget::host().unwrap();
     let platform_key = cowork_providers::claude_sdk::installer::claude_platform_key(&target)
         .unwrap()
@@ -243,7 +243,7 @@ async fn antigravity_acp_installer_verifies_sha512_extracts_and_fails_closed() {
     } else {
         make_tar_gz("antigravity", b"#!/bin/sh\necho mock-agy\n")
     };
-    let good_sha512 = hex::encode(Sha512::digest(&payload));
+    let good_sha512 = data_encoding::HEXLOWER.encode(&Sha512::digest(&payload));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -2041,7 +2041,7 @@ async fn claude_sdk_and_antigravity_broker_credentials_via_loopback_proxy_withou
 
     use axum::http::HeaderMap;
     use axum::routing::post;
-    use parking_lot::Mutex;
+    use cowork_config::sync::Mutex;
 
     type ObservedUpstreamRequest = (String, Option<String>, Option<String>, Option<String>);
 
@@ -2574,7 +2574,7 @@ for line in sys.stdin:
 struct RecordingHarnessToolHandler {
     allow_native_approval: bool,
     approval_calls: AtomicUsize,
-    tool_calls: parking_lot::Mutex<Vec<(String, Map<String, Value>)>>,
+    tool_calls: cowork_config::sync::Mutex<Vec<(String, Map<String, Value>)>>,
 }
 
 #[cfg(unix)]
@@ -2583,7 +2583,7 @@ impl RecordingHarnessToolHandler {
         Self {
             allow_native_approval,
             approval_calls: AtomicUsize::new(0),
-            tool_calls: parking_lot::Mutex::new(Vec::new()),
+            tool_calls: cowork_config::sync::Mutex::new(Vec::new()),
         }
     }
 }

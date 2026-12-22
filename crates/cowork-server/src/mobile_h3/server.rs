@@ -1,6 +1,8 @@
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
@@ -8,22 +10,27 @@ use axum::body::{Body, to_bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, Method, Request, Response, StatusCode, header};
 use axum::routing::any;
+use cowork_config::sync::{Mutex, RwLock};
 use cowork_protocol::{JsonRpcLiteError, JsonRpcLiteResponse, error_codes};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use hyper_util::service::TowerToHyperService;
-use parking_lot::{Mutex, RwLock};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde_json::{Map, Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 
+use crate::jsonrpc::ConnectionRpcState;
 use crate::mobile_h3::cert::{
     load_or_create_persisted_quic_certificate, persist_h3_listener_port, resolve_persisted_h3_port,
 };
-use crate::mobile_h3::connection::{DEFAULT_SSE_KEEPALIVE_INTERVAL, H3DeviceConnections};
+use crate::mobile_h3::connection::{
+    DEFAULT_SSE_KEEPALIVE_INTERVAL, H3DeviceConnections, SseDeviceEventStream,
+};
 use crate::mobile_h3::opentunnel::{
     DEFAULT_ATTACH_TIMEOUT, DEFAULT_CERT_POLL_INTERVAL, DEFAULT_CERT_POLL_TIMEOUT,
     OpenTunnelBridgeHandle, OpenTunnelBridgeOptions, OpenTunnelProvisionOptions,
@@ -31,24 +38,33 @@ use crate::mobile_h3::opentunnel::{
     load_or_provision_open_tunnel_identity, normalize_api_url,
 };
 use crate::mobile_h3::pairing_store::{
-    ExpectedDeviceId, find_h3_trusted_device_by_session_token, forget_h3_trusted_device,
-    forget_h3_trusted_devices, list_h3_trusted_devices, load_h3_pairing_store_state,
-    remember_h3_trusted_device, update_h3_trusted_device_permissions, verify_h3_session_token,
+    ExpectedDeviceId, H3TrustedDeviceRecord, find_h3_trusted_device_by_session_token,
+    forget_h3_trusted_device, forget_h3_trusted_devices, list_h3_trusted_devices,
+    load_h3_pairing_store_state, remember_h3_trusted_device, update_h3_trusted_device_permissions,
+    verify_h3_session_token,
 };
 use crate::mobile_h3::permissions::{
-    apply_trusted_device_permissions, get_h3_request_denial, get_required_h3_permissions,
-    parse_http_jsonrpc_payload, workspace_targets_allowed,
+    MobilePermissionKey, apply_trusted_device_permissions, get_h3_local_source_denial,
+    get_h3_request_denial, get_required_h3_permissions, parse_http_jsonrpc_payload,
+    workspace_targets_allowed,
 };
 use crate::mobile_h3::ticket::{
     CoworkPairingTicket, CoworkTicketScheme, H3PairingSession, create_h3_pairing_session,
     decode_cowork_pairing_ticket, encode_cowork_pairing_ticket, verify_h3_pairing_nonce,
 };
 use crate::registry::ServerRuntimeState;
-use crate::startup::{MobileH3ListeningInfo, MobileTrustedDevice, ShutdownCoordinator};
+use crate::startup::{
+    MobileDevicePermissions, MobileH3ListeningInfo, MobileTrustedDevice, ShutdownCoordinator,
+};
 
 const MOBILE_DEVICE_ID_HEADER: &str = "x-cowork-mobile-device-id";
 const MAX_MOBILE_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const PAIRING_SESSION_LIFETIME_MS: i64 = 10 * 60 * 1000;
+const MAX_CONCURRENT_MOBILE_CONNECTIONS: usize = 256;
+const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP2_CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 #[derive(Clone)]
 pub struct StartMobileH3ServerOptions {
@@ -198,6 +214,10 @@ impl MobileH3Server {
     }
 
     pub async fn stop(&self) {
+        self.stop_with_timeout(Duration::from_secs(3)).await;
+    }
+
+    async fn stop_with_timeout(&self, timeout: Duration) {
         self.shutdown.trigger();
         self.device_connections.close_all();
         let bridge = self.open_tunnel_bridge.lock().take();
@@ -205,8 +225,12 @@ impl MobileH3Server {
             b.stop().await;
         }
         let task = self.accept_task.lock().take();
-        if let Some(t) = task {
-            let _ = tokio::time::timeout(Duration::from_secs(3), t).await;
+        if let Some(mut accept_task) = task
+            && tokio::time::timeout(timeout, &mut accept_task)
+                .await
+                .is_err()
+        {
+            accept_task.abort();
         }
     }
 }
@@ -238,24 +262,99 @@ fn bridge_local_host(bound: std::net::IpAddr) -> String {
 /// Re-reads the pairing store after a request registered a device connection or event stream. A
 /// revoke that completed while the request was authenticating closes the device's connections
 /// before the request recreated them, so a device that is no longer trusted (under this session
-/// token) has its connection closed again and the request is refused.
+/// token) has its connection closed again and `None` is returned. Returning the fresh record also
+/// lets callers apply up-to-date permissions and detect concurrent downgrades.
 async fn confirm_still_trusted(
     st: &MobileH3RouteState,
     session_token: Option<&str>,
     device_id_header: Option<&str>,
     device_id: &str,
-) -> bool {
-    let still_trusted = find_h3_trusted_device_by_session_token(
+) -> Option<H3TrustedDeviceRecord> {
+    let record = find_h3_trusted_device_by_session_token(
         &st.store_root_path,
         session_token,
         ExpectedDeviceId::Header(device_id_header),
     )
     .await
-    .is_some_and(|record| record.device_id == device_id);
-    if !still_trusted {
+    .filter(|record| record.device_id == device_id);
+    if record.is_none() {
         st.device_connections.close(device_id);
     }
-    still_trusted
+    record
+}
+
+/// Returns the first stream-authorizing permission revoked between the initial snapshot and the
+/// post-registration re-read (matching the grants that trigger connection closure in
+/// [`MobileH3Server::update_trusted_device_permissions`]).
+fn revoked_stream_permission(
+    before: &MobileDevicePermissions,
+    after: &MobileDevicePermissions,
+) -> Option<MobilePermissionKey> {
+    if before.conversations && !after.conversations {
+        Some(MobilePermissionKey::Conversations)
+    } else if before.workspace_settings && !after.workspace_settings {
+        Some(MobilePermissionKey::WorkspaceSettings)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SseStreamRejection {
+    Unauthorized,
+    PermissionRevoked(MobilePermissionKey),
+}
+
+async fn refresh_rpc_device_permissions(
+    st: &MobileH3RouteState,
+    session_token: Option<&str>,
+    device_id_header: Option<&str>,
+    device_id: &str,
+    conn_state: &ConnectionRpcState,
+) -> Option<H3TrustedDeviceRecord> {
+    let fresh_record =
+        confirm_still_trusted(st, session_token, device_id_header, device_id).await?;
+    apply_trusted_device_permissions(&st.runtime, conn_state, &fresh_record);
+    Some(fresh_record)
+}
+
+async fn finalize_sse_stream(
+    st: &MobileH3RouteState,
+    trusted_device: &H3TrustedDeviceRecord,
+    session_token: Option<&str>,
+    device_id_header: Option<&str>,
+    sse_stream: SseDeviceEventStream,
+) -> Result<SseDeviceEventStream, SseStreamRejection> {
+    let Some(fresh_record) = confirm_still_trusted(
+        st,
+        session_token,
+        device_id_header,
+        &trusted_device.device_id,
+    )
+    .await
+    else {
+        drop(sse_stream);
+        return Err(SseStreamRejection::Unauthorized);
+    };
+    apply_trusted_device_permissions(&st.runtime, sse_stream.conn_state(), &fresh_record);
+    if let Some(revoked) =
+        revoked_stream_permission(&trusted_device.permissions, &fresh_record.permissions)
+    {
+        drop(sse_stream);
+        return Err(SseStreamRejection::PermissionRevoked(revoked));
+    }
+    Ok(sse_stream)
+}
+
+fn permission_required_response(perm: MobilePermissionKey) -> Response<Body> {
+    let key_str = perm.as_str();
+    json_response(
+        StatusCode::FORBIDDEN,
+        &json!({
+            "error": format!("Mobile device permission required: {key_str}."),
+            "permission": key_str,
+        }),
+    )
 }
 
 fn format_bind_addr(host: &str, port: u16) -> String {
@@ -540,38 +639,30 @@ async fn handle_mobile_request(
                 }
             };
 
-            let (conn, created) = st
+            let conn = st
                 .device_connections
-                .get_or_create_tracked(&trusted_device.device_id);
-            if created
-                && !confirm_still_trusted(
-                    &st,
-                    session_token,
-                    device_id_header,
-                    &trusted_device.device_id,
-                )
-                .await
-            {
+                .get_or_create(&trusted_device.device_id);
+            let Some(trusted_device) = refresh_rpc_device_permissions(
+                &st,
+                session_token,
+                device_id_header,
+                &trusted_device.device_id,
+                &conn.conn_state,
+            )
+            .await
+            else {
                 return json_response(
                     StatusCode::UNAUTHORIZED,
                     &json!({ "error": "Unauthorized." }),
                 );
-            }
-            apply_trusted_device_permissions(&st.runtime, &conn.conn_state, &trusted_device);
+            };
 
             let required = get_required_h3_permissions(&message);
             if let Some(missing) = required
                 .into_iter()
                 .find(|perm| !perm.is_granted_on(&trusted_device.permissions))
             {
-                let key_str = missing.as_str();
-                return json_response(
-                    StatusCode::FORBIDDEN,
-                    &json!({
-                        "error": format!("Mobile device permission required: {key_str}."),
-                        "permission": key_str,
-                    }),
-                );
+                return permission_required_response(missing);
             }
 
             // Param-level refusals no grant can lift. A request gets an ordinary JSON-RPC error so
@@ -579,7 +670,9 @@ async fn handle_mobile_request(
             // granting would not fix); a notification has no id to answer, so it gets the 403.
             if let Some(denial) = get_h3_request_denial(&message, |cwd, paths| {
                 workspace_targets_allowed(&st.runtime, cwd, paths)
-            }) {
+            })
+            .or_else(|| get_h3_local_source_denial(&st.runtime, &message))
+            {
                 let error = JsonRpcLiteError::with_data(
                     error_codes::INVALID_REQUEST,
                     denial.message(),
@@ -621,27 +714,29 @@ async fn handle_mobile_request(
         }
 
         if is_events {
-            let conn = st
-                .device_connections
-                .get_or_create(&trusted_device.device_id);
-            apply_trusted_device_permissions(&st.runtime, &conn.conn_state, &trusted_device);
             let sse_stream = st
                 .device_connections
                 .open_sse_stream(&trusted_device.device_id);
-            if !confirm_still_trusted(
+            let sse_stream = match finalize_sse_stream(
                 &st,
+                &trusted_device,
                 session_token,
                 device_id_header,
-                &trusted_device.device_id,
+                sse_stream,
             )
             .await
             {
-                drop(sse_stream);
-                return json_response(
-                    StatusCode::UNAUTHORIZED,
-                    &json!({ "error": "Unauthorized." }),
-                );
-            }
+                Ok(stream) => stream,
+                Err(SseStreamRejection::Unauthorized) => {
+                    return json_response(
+                        StatusCode::UNAUTHORIZED,
+                        &json!({ "error": "Unauthorized." }),
+                    );
+                }
+                Err(SseStreamRejection::PermissionRevoked(revoked)) => {
+                    return permission_required_response(revoked);
+                }
+            };
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "text/event-stream")
@@ -676,6 +771,119 @@ fn open_tunnel_host_hints(
             .map(|h| format!("{}:{local_port}", format_url_host(h))),
     );
     hints
+}
+
+/// Builds the HTTP/1+HTTP/2 connection builder with a Tokio timer, HTTP/1 header-read timeout,
+/// and HTTP/2 keep-alive pings (`hyper` panics if `header_read_timeout` is configured without a
+/// timer).
+fn build_mobile_conn_builder(header_read_timeout: Duration) -> AutoConnBuilder<TokioExecutor> {
+    let mut builder = AutoConnBuilder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_read_timeout);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Some(HTTP2_KEEP_ALIVE_INTERVAL))
+        .keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT);
+    builder
+}
+
+/// Stream that replays an already-read prefix before delegating reads to `inner`.
+struct PrefixedStream<S> {
+    prefix: [u8; HTTP2_CLIENT_PREFACE.len()],
+    pos: usize,
+    len: usize,
+    inner: S,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.pos < this.len {
+            let available = &this.prefix[this.pos..this.len];
+            let to_copy = available.len().min(buf.remaining());
+            buf.put_slice(&available[..to_copy]);
+            this.pos += to_copy;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+}
+
+/// Bounds `AutoConnBuilder`'s initial protocol-sniffing read (`ReadVersion`), which has no timer
+/// of its own and would otherwise stall indefinitely on a peer sending 0 bytes or a partial HTTP/2
+/// preface. Returns as soon as the bytes diverge from [`HTTP2_CLIENT_PREFACE`] or the full
+/// 24-byte preface arrives.
+async fn read_http_version_prefix<S>(
+    mut stream: S,
+    timeout: Duration,
+) -> std::io::Result<PrefixedStream<S>>
+where
+    S: AsyncRead + Unpin,
+{
+    tokio::time::timeout(timeout, async {
+        let mut prefix = [0u8; HTTP2_CLIENT_PREFACE.len()];
+        let mut len = 0;
+        while len < HTTP2_CLIENT_PREFACE.len() {
+            let n = stream.read(&mut prefix[len..]).await?;
+            if n == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
+            len += n;
+            if prefix[..len] != HTTP2_CLIENT_PREFACE[..len] {
+                break;
+            }
+        }
+        Ok(PrefixedStream {
+            prefix,
+            pos: 0,
+            len,
+            inner: stream,
+        })
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out waiting for HTTP version prefix",
+        )
+    })?
 }
 
 pub async fn start_mobile_h3_server(
@@ -853,6 +1061,7 @@ pub async fn start_mobile_h3_server(
 
     let shutdown = ShutdownCoordinator::new();
     let accept_shutdown = shutdown.clone();
+    let conn_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_MOBILE_CONNECTIONS));
     let accept_task = tokio::spawn(async move {
         loop {
             let accepted = tokio::select! {
@@ -862,19 +1071,31 @@ pub async fn start_mobile_h3_server(
             let Ok((tcp_stream, _)) = accepted else {
                 continue;
             };
+            let Ok(permit) = Arc::clone(&conn_permits).try_acquire_owned() else {
+                drop(tcp_stream);
+                continue;
+            };
             let acceptor = tls_acceptor.clone();
             let app = router.clone();
             let conn_shutdown = accept_shutdown.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let Ok(Ok(tls_stream)) =
                     tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp_stream))
                         .await
                 else {
                     return;
                 };
-                let io = TokioIo::new(tls_stream);
+                let prefixed = tokio::select! {
+                    _ = conn_shutdown.cancelled() => return,
+                    res = read_http_version_prefix(tls_stream, HTTP1_HEADER_READ_TIMEOUT) => res,
+                };
+                let Ok(stream) = prefixed else {
+                    return;
+                };
+                let io = TokioIo::new(stream);
                 let svc = TowerToHyperService::new(app);
-                let builder = AutoConnBuilder::new(TokioExecutor::new());
+                let builder = build_mobile_conn_builder(HTTP1_HEADER_READ_TIMEOUT);
                 let conn = builder.serve_connection(io, svc);
                 tokio::pin!(conn);
                 tokio::select! {
@@ -965,5 +1186,453 @@ mod tests {
             open_tunnel_host_hints("tun_1.opentunnel.xyz", &["127.0.0.1".to_owned()], 50_123),
             vec!["tun_1.opentunnel.xyz"]
         );
+    }
+
+    #[test]
+    fn connection_semaphore_caps_at_max_concurrent_connections() {
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_MOBILE_CONNECTIONS));
+        let mut held = Vec::with_capacity(MAX_CONCURRENT_MOBILE_CONNECTIONS);
+        for _ in 0..MAX_CONCURRENT_MOBILE_CONNECTIONS {
+            held.push(Arc::clone(&sem).try_acquire_owned().unwrap());
+        }
+        assert!(Arc::clone(&sem).try_acquire_owned().is_err());
+        held.pop();
+        assert!(Arc::clone(&sem).try_acquire_owned().is_ok());
+    }
+
+    #[tokio::test]
+    async fn mobile_conn_builder_closes_stalled_http1_headers() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut client, server) = tokio::io::duplex(64);
+        client.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        let app: Router = Router::new().route("/", any(|| async { "ok" }));
+        let builder = build_mobile_conn_builder(Duration::from_millis(50));
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            builder.serve_connection(TokioIo::new(server), TowerToHyperService::new(app)),
+        )
+        .await
+        .expect("header read timeout should close stalled HTTP/1 connection");
+        assert!(res.is_err());
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn read_http_version_prefix_times_out_on_stalled_zero_byte_and_partial_h2_streams() {
+        use tokio::io::AsyncWriteExt;
+
+        for (label, initial) in [
+            ("zero-byte", &b""[..]),
+            ("single-h2-byte", &b"P"[..]),
+            ("partial-h2-preface", &b"PRI * HTTP/2.0"[..]),
+        ] {
+            let (mut client, server) = tokio::io::duplex(64);
+            if !initial.is_empty() {
+                client.write_all(initial).await.unwrap();
+            }
+            let res = tokio::time::timeout(
+                Duration::from_secs(2),
+                read_http_version_prefix(server, Duration::from_millis(50)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{label}: prefix read should time out promptly"));
+            let Err(err) = res else {
+                panic!("{label}: expected timeout error, got prefixed stream");
+            };
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{label}");
+            let mut buf = [0u8; 8];
+            let eof = tokio::time::timeout(Duration::from_secs(1), client.read(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("{label}: server stream should drop on timeout"))
+                .unwrap();
+            assert_eq!(eof, 0, "{label}: expected EOF after dropped server stream");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_http_version_prefix_replays_h2_preface_and_serves_http1() {
+        use tokio::io::AsyncWriteExt;
+
+        // Immediate EOF fails closed without waiting for the timeout.
+        let (client, server) = tokio::io::duplex(64);
+        drop(client);
+        let eof_res = tokio::time::timeout(
+            Duration::from_secs(1),
+            read_http_version_prefix(server, Duration::from_secs(5)),
+        )
+        .await
+        .expect("EOF should return immediately");
+        let Err(err) = eof_res else {
+            panic!("expected UnexpectedEof");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // Full HTTP/2 preface stops at 24 bytes and replays cleanly in small reads before inner.
+        let (mut client, server) = tokio::io::duplex(64);
+        let mut payload = HTTP2_CLIENT_PREFACE.to_vec();
+        payload.extend_from_slice(b"extra");
+        client.write_all(&payload).await.unwrap();
+        drop(client);
+        let h2_res = read_http_version_prefix(server, Duration::from_secs(1)).await;
+        let Ok(mut prefixed) = h2_res else {
+            panic!("expected full HTTP/2 preface to succeed");
+        };
+        assert_eq!(prefixed.len, HTTP2_CLIENT_PREFACE.len());
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 5];
+        loop {
+            let n = prefixed.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(out, payload);
+
+        // HTTP/1 request diverges on the first byte and serves cleanly through AutoConnBuilder.
+        let (mut client, server) = tokio::io::duplex(1024);
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let h1_res = read_http_version_prefix(server, Duration::from_secs(1)).await;
+        let Ok(prefixed) = h1_res else {
+            panic!("expected HTTP/1 prefix to succeed");
+        };
+        let app: Router = Router::new().route("/", any(|| async { "ok" }));
+        let builder = build_mobile_conn_builder(Duration::from_secs(1));
+        let (serve_res, resp) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                builder.serve_connection(TokioIo::new(prefixed), TowerToHyperService::new(app)),
+            ),
+            async {
+                let mut buf = Vec::new();
+                tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut buf))
+                    .await
+                    .expect("HTTP/1 response should complete")
+                    .unwrap();
+                buf
+            }
+        );
+        serve_res.expect("serve_connection should finish").unwrap();
+        let resp_text = String::from_utf8(resp).unwrap();
+        assert!(resp_text.starts_with("HTTP/1.1 200 OK\r\n"), "{resp_text}");
+        assert!(resp_text.ends_with("\r\n\r\nok"), "{resp_text}");
+    }
+
+    async fn test_route_state(root: &std::path::Path) -> (MobileH3RouteState, ShutdownCoordinator) {
+        use std::collections::HashMap;
+
+        use cowork_storage::{SessionDb, SessionDbOptions, ThreadJournal};
+
+        let session_db = Arc::new(
+            SessionDb::open(SessionDbOptions {
+                root_dir: root.to_path_buf(),
+                db_path: Some(root.join("sessions.db")),
+                sessions_dir: root.join("sessions"),
+                busy_timeout_ms: None,
+            })
+            .await
+            .expect("open session db"),
+        );
+        let journal = Arc::new(ThreadJournal::new(Arc::clone(&session_db)));
+        let runtime = Arc::new(ServerRuntimeState::new(
+            root.join("workspace"),
+            root.join("home"),
+            root.join("builtin"),
+            HashMap::new(),
+            false,
+            session_db,
+            journal,
+            None,
+            None,
+            None,
+            false,
+            16,
+        ));
+        let pairing_session = create_h3_pairing_session(PAIRING_SESSION_LIFETIME_MS);
+        let ticket = CoworkPairingTicket {
+            v: 1,
+            scheme: CoworkTicketScheme::H3,
+            hosts: vec!["127.0.0.1".to_owned()],
+            port: 443,
+            cert_sha256: "a".repeat(64),
+            spki_sha256: "b".repeat(43),
+            identity_pub: "c".repeat(43),
+            nonce: pairing_session.nonce.clone(),
+            expires_at: pairing_session.expires_at,
+        };
+        let info = Arc::new(RwLock::new(MobileH3ListeningInfo {
+            url: String::new(),
+            port: 0,
+            host_hints: Vec::new(),
+            ticket: String::new(),
+            admin_token: "admin".to_owned(),
+            cert_sha256: "a".repeat(64),
+            spki_sha256: "b".repeat(43),
+            identity_pub: "c".repeat(43),
+            nonce: pairing_session.nonce.clone(),
+            expires_at: pairing_session.expires_at,
+            trusted_device: None,
+            trusted_devices: Vec::new(),
+        }));
+        let device_connections =
+            H3DeviceConnections::new(Arc::clone(&runtime), Duration::from_secs(3600));
+        let state = MobileH3RouteState {
+            runtime,
+            store_root_path: root.join("store"),
+            admin_token: "admin".to_owned(),
+            pairing_session,
+            pairing_consumed: Arc::new(AtomicBool::new(false)),
+            expected_ticket: Arc::new(RwLock::new(ticket)),
+            open_tunnel_active: Arc::new(AtomicBool::new(false)),
+            info,
+            device_connections,
+        };
+        (state, ShutdownCoordinator::new())
+    }
+
+    #[tokio::test]
+    async fn stop_aborts_unresponsive_accept_task_on_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, shutdown) = test_route_state(tmp.path()).await;
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let accept_task = tokio::spawn(async move {
+            let _guard = done_tx;
+            std::future::pending::<()>().await;
+        });
+        let server = MobileH3Server {
+            info: st.info,
+            local_port: 0,
+            store_root_path: st.store_root_path,
+            device_connections: st.device_connections,
+            open_tunnel_bridge: Mutex::new(None),
+            shutdown,
+            accept_task: Mutex::new(Some(accept_task)),
+        };
+
+        server.stop_with_timeout(Duration::from_millis(30)).await;
+        assert!(server.shutdown.is_triggered());
+        tokio::time::timeout(Duration::from_secs(1), done_rx)
+            .await
+            .expect("timed-out accept task must be aborted promptly")
+            .unwrap_err();
+    }
+
+    #[test]
+    fn revoked_stream_permission_flags_only_downgraded_stream_grants() {
+        let none = MobileDevicePermissions::default();
+        let all_stream = MobileDevicePermissions {
+            conversations: true,
+            workspace_settings: true,
+            turns: true,
+            ..Default::default()
+        };
+        assert_eq!(revoked_stream_permission(&none, &none), None);
+        assert_eq!(revoked_stream_permission(&none, &all_stream), None);
+        assert_eq!(
+            revoked_stream_permission(
+                &all_stream,
+                &MobileDevicePermissions {
+                    turns: false,
+                    ..all_stream.clone()
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            revoked_stream_permission(
+                &all_stream,
+                &MobileDevicePermissions {
+                    conversations: false,
+                    ..all_stream.clone()
+                }
+            ),
+            Some(MobilePermissionKey::Conversations)
+        );
+        assert_eq!(
+            revoked_stream_permission(
+                &all_stream,
+                &MobileDevicePermissions {
+                    workspace_settings: false,
+                    ..all_stream
+                }
+            ),
+            Some(MobilePermissionKey::WorkspaceSettings)
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_permission_refresh_prevents_stale_reelevation_on_existing_connection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, _) = test_route_state(tmp.path()).await;
+        remember_h3_trusted_device(&st.store_root_path, "phone-1", "pub-1", None, "tok-1")
+            .await
+            .unwrap();
+        let grant_patch = json!({
+            "conversations": true,
+            "turns": true,
+            "workspaceSettings": true
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let granted =
+            update_h3_trusted_device_permissions(&st.store_root_path, "phone-1", &grant_patch)
+                .await
+                .unwrap()
+                .unwrap();
+
+        let (conn, created) = st.device_connections.get_or_create_tracked("phone-1");
+        assert!(created);
+        apply_trusted_device_permissions(&st.runtime, &conn.conn_state, &granted);
+        assert!(conn.conn_state.task_mutation_allowed());
+
+        // Concurrent downgrade of `turns` on an already-existing connection (`created == false`).
+        let revoke_turns = json!({ "turns": false }).as_object().unwrap().clone();
+        update_h3_trusted_device_permissions(&st.store_root_path, "phone-1", &revoke_turns)
+            .await
+            .unwrap()
+            .unwrap();
+        let (reused, created_again) = st.device_connections.get_or_create_tracked("phone-1");
+        assert!(!created_again);
+        assert!(Arc::ptr_eq(&conn, &reused));
+
+        let fresh = refresh_rpc_device_permissions(
+            &st,
+            Some("tok-1"),
+            Some("phone-1"),
+            "phone-1",
+            &reused.conn_state,
+        )
+        .await
+        .expect("device should remain trusted");
+        assert!(!fresh.permissions.turns);
+        assert!(reused.conn_state.task_read_allowed());
+        assert!(!reused.conn_state.task_mutation_allowed());
+
+        // Concurrent device revocation closes the existing connection and returns `None`.
+        forget_h3_trusted_device(&st.store_root_path, "phone-1")
+            .await
+            .unwrap();
+        assert!(
+            refresh_rpc_device_permissions(
+                &st,
+                Some("tok-1"),
+                Some("phone-1"),
+                "phone-1",
+                &reused.conn_state,
+            )
+            .await
+            .is_none()
+        );
+        assert!(!st.device_connections.is_current("phone-1", &reused));
+        st.device_connections.close_all();
+    }
+
+    #[tokio::test]
+    async fn finalize_sse_stream_rejects_concurrent_downgrade_and_revocation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, _) = test_route_state(tmp.path()).await;
+        remember_h3_trusted_device(&st.store_root_path, "phone-1", "pub-1", None, "tok-1")
+            .await
+            .unwrap();
+        let grant_patch = json!({
+            "conversations": true,
+            "workspaceSettings": true,
+            "turns": true
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let granted =
+            update_h3_trusted_device_permissions(&st.store_root_path, "phone-1", &grant_patch)
+                .await
+                .unwrap()
+                .unwrap();
+
+        // Downgrading `turns` alone keeps the stream open but applies the fresh flags.
+        let revoke_turns = json!({ "turns": false }).as_object().unwrap().clone();
+        let after_turns =
+            update_h3_trusted_device_permissions(&st.store_root_path, "phone-1", &revoke_turns)
+                .await
+                .unwrap()
+                .unwrap();
+        let stream = st.device_connections.open_sse_stream("phone-1");
+        let Ok(stream) =
+            finalize_sse_stream(&st, &granted, Some("tok-1"), Some("phone-1"), stream).await
+        else {
+            panic!("revoking turns alone must not reject SSE stream");
+        };
+        assert!(stream.conn_state().task_read_allowed());
+        assert!(!stream.conn_state().task_mutation_allowed());
+        assert!(
+            st.runtime
+                .is_workspace_control_events_allowed(&stream.conn_state().connection_id)
+        );
+        drop(stream);
+
+        // Concurrent `workspaceSettings` revocation drops the stream and reports 403 reason.
+        let revoke_ws = json!({ "workspaceSettings": false })
+            .as_object()
+            .unwrap()
+            .clone();
+        let after_ws =
+            update_h3_trusted_device_permissions(&st.store_root_path, "phone-1", &revoke_ws)
+                .await
+                .unwrap()
+                .unwrap();
+        let stream = st.device_connections.open_sse_stream("phone-1");
+        let conn = st.device_connections.get_or_create("phone-1");
+        let Err(reason) =
+            finalize_sse_stream(&st, &after_turns, Some("tok-1"), Some("phone-1"), stream).await
+        else {
+            panic!("expected workspaceSettings revocation to reject SSE stream");
+        };
+        assert_eq!(
+            reason,
+            SseStreamRejection::PermissionRevoked(MobilePermissionKey::WorkspaceSettings)
+        );
+        assert!(!st.device_connections.is_current("phone-1", &conn));
+
+        // Concurrent `conversations` revocation drops the stream and reports 403 reason.
+        let revoke_conv = json!({ "conversations": false })
+            .as_object()
+            .unwrap()
+            .clone();
+        let after_conv =
+            update_h3_trusted_device_permissions(&st.store_root_path, "phone-1", &revoke_conv)
+                .await
+                .unwrap()
+                .unwrap();
+        let stream = st.device_connections.open_sse_stream("phone-1");
+        let conn = st.device_connections.get_or_create("phone-1");
+        let Err(reason) =
+            finalize_sse_stream(&st, &after_ws, Some("tok-1"), Some("phone-1"), stream).await
+        else {
+            panic!("expected conversations revocation to reject SSE stream");
+        };
+        assert_eq!(
+            reason,
+            SseStreamRejection::PermissionRevoked(MobilePermissionKey::Conversations)
+        );
+        assert!(!st.device_connections.is_current("phone-1", &conn));
+
+        // Concurrent device revocation drops the stream and reports 401.
+        forget_h3_trusted_device(&st.store_root_path, "phone-1")
+            .await
+            .unwrap();
+        let stream = st.device_connections.open_sse_stream("phone-1");
+        let conn = st.device_connections.get_or_create("phone-1");
+        let Err(reason) =
+            finalize_sse_stream(&st, &after_conv, Some("tok-1"), Some("phone-1"), stream).await
+        else {
+            panic!("expected device revocation to reject SSE stream");
+        };
+        assert_eq!(reason, SseStreamRejection::Unauthorized);
+        assert!(!st.device_connections.is_current("phone-1", &conn));
+        st.device_connections.close_all();
     }
 }

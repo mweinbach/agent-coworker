@@ -196,6 +196,9 @@ was dropped. Silent truncation reads as "covered everything" when it did not.
 ## Rules the sandbox enforces
 
 - **No imports, no require, no eval.** Everything is the default export's argument.
+- **Some JavaScript is not supported** and does not compile: `#private` members,
+  class static blocks, `new.target`, `using`, `Symbol(...)`, `Reflect`, `Proxy`, and
+  `new` on a plain function (use a class).
 - **`meta` must be a pure literal** — no variables, calls, or interpolation.
 - **`Date.now()`, `new Date()` and `Math.random()` throw.** They would break run
   resume. `new Date(0)` and the rest of `Math` work. Derive variation from `args`

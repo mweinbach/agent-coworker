@@ -1,9 +1,11 @@
 //! Regression tests for `turn/start` admission races, legacy history migration, tool-retry
-//! lineage, and attachment-preserving `turn/steer`.
+//! lineage, attachment-preserving `turn/steer`, and turns keeping their history across
+//! shutdowns, crashes and failed starts.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,6 +39,8 @@ struct Env {
     workspace: PathBuf,
     env: HashMap<String, String>,
     bodies: Arc<Mutex<Vec<Value>>>,
+    /// Makes LM Studio's model preparation fail, so a turn fails before it reaches the model.
+    lmstudio_broken: Arc<AtomicBool>,
 }
 
 impl Env {
@@ -54,6 +58,8 @@ impl Env {
         let bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let bodies_route = Arc::clone(&bodies);
         let script = Arc::new(script);
+        let lmstudio_broken = Arc::new(AtomicBool::new(false));
+        let broken_route = Arc::clone(&lmstudio_broken);
         let app = Router::new().route(
             "/v1/chat/completions",
             post(move |body: axum::body::Bytes| {
@@ -98,12 +104,18 @@ impl Env {
         // is already loaded, so nothing reloads.
         .route(
             "/api/v1/models",
-            get(|| async {
-                axum::Json(json!({ "models": [{
-                    "key": "local-model",
-                    "type": "llm",
-                    "loaded_instances": [{ "id": "local-model:1", "config": { "context_length": 8192 } }]
-                }] }))
+            get(move || {
+                let broken = broken_route.load(Ordering::SeqCst);
+                async move {
+                    if broken {
+                        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                    }
+                    Ok(axum::Json(json!({ "models": [{
+                        "key": "local-model",
+                        "type": "llm",
+                        "loaded_instances": [{ "id": "local-model:1", "config": { "context_length": 8192 } }]
+                    }] })))
+                }
             }),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -139,7 +151,61 @@ impl Env {
             workspace,
             env,
             bodies,
+            lmstudio_broken,
         }
+    }
+
+    fn open_db(&self) -> rusqlite::Connection {
+        let paths = get_ai_coworker_paths(Some(&self.home), &self.env);
+        let db = rusqlite::Connection::open(paths.root_dir.join("sessions.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db
+    }
+
+    /// The model history stored for a thread, as another process would load it.
+    fn stored_messages(&self, thread_id: &str) -> Vec<Value> {
+        let raw: String = self
+            .open_db()
+            .query_row(
+                "SELECT messages_json FROM session_state WHERE session_id = ?1",
+                [thread_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    /// `(event_type, turn status)` of a thread's journal.
+    fn journal(&self, thread_id: &str) -> Vec<(String, Option<String>)> {
+        let db = self.open_db();
+        let mut stmt = db
+            .prepare(
+                "SELECT event_type, payload_json FROM thread_journal_events
+                 WHERE thread_id = ?1 ORDER BY seq",
+            )
+            .unwrap();
+        stmt.query_map([thread_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .map(|row| {
+            let (event_type, payload) = row.unwrap();
+            let payload: Value = serde_json::from_str(&payload).unwrap();
+            let status = payload["turn"]["status"].as_str().map(str::to_owned);
+            (event_type, status)
+        })
+        .collect()
+    }
+
+    /// Waits until the model has been asked for `count` steps.
+    async fn wait_for_model_requests(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while self.bodies().len() < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the model was never asked");
     }
 
     fn options(&self) -> ServerOptions {
@@ -783,6 +849,17 @@ async fn session_max_steps_override_limits_the_turn() {
         1,
         "maxSteps: 1 must stop after one step"
     );
+    let errors = completed_items(&notifs, "error");
+    assert_eq!(errors.len(), 1, "{notifs:?}");
+    assert_eq!(
+        errors[0]["message"],
+        "Stopped after reaching the limit of 1 step for one turn, so the work may be unfinished. Send another message to continue."
+    );
+
+    // A turn the model finishes itself, on its last allowed step, says nothing.
+    let mut notifs = Vec::new();
+    run_turn(&mut ws, "t2", &thread_id, "and now answer", &mut notifs).await;
+    assert!(completed_items(&notifs, "error").is_empty(), "{notifs:?}");
 }
 
 fn tool_names(body: &Value) -> Vec<String> {
@@ -798,7 +875,10 @@ fn tool_names(body: &Value) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn session_enable_memory_false_override_removes_memory_tool() {
-    let env = Env::new(vec![(0, chat_sse_text("one")), (0, chat_sse_text("two"))]).await;
+    let mut env = Env::new(vec![(0, chat_sse_text("one")), (0, chat_sse_text("two"))]).await;
+    // Reads the declared tool list, which deferred tool search would hide.
+    env.env
+        .insert("COWORK_DEFERRED_TOOL_SEARCH".into(), "0".into());
     let server = start_server(env.options()).await.unwrap();
     let mut ws = connect(server.ws_url()).await;
     let thread_id = start_thread(&mut ws, &env.workspace).await;
@@ -875,4 +955,346 @@ async fn inline_attachments_stage_into_configured_uploads_directory() {
         .join("configured-uploads/User Uploads/notes.txt");
     assert_eq!(std::fs::read(&staged).unwrap(), b"hello uploads");
     assert!(!env.workspace.join("uploads/User Uploads").exists());
+}
+
+/// Starts a turn, waits for it to end, and returns `(turn id, status)`.
+async fn run_turn(
+    ws: &mut WsStream,
+    id: &str,
+    thread_id: &str,
+    input: &str,
+    notifs: &mut Vec<Value>,
+) -> (String, String) {
+    let turn_id = begin_turn(ws, id, thread_id, input, notifs).await;
+    await_turn_completed(ws, &turn_id, notifs).await;
+    let status = turn_status(notifs, &turn_id);
+    (turn_id, status)
+}
+
+async fn begin_turn(
+    ws: &mut WsStream,
+    id: &str,
+    thread_id: &str,
+    input: &str,
+    notifs: &mut Vec<Value>,
+) -> String {
+    let res = call_collecting(
+        ws,
+        id,
+        "turn/start",
+        json!({ "threadId": thread_id, "input": input }),
+        notifs,
+    )
+    .await;
+    res["result"]["turn"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{res}"))
+        .to_owned()
+}
+
+fn turn_status(notifs: &[Value], turn_id: &str) -> String {
+    notifs
+        .iter()
+        .find(|v| v["method"] == "turn/completed" && v["params"]["turn"]["id"] == turn_id)
+        .and_then(|v| v["params"]["turn"]["status"].as_str())
+        .unwrap()
+        .to_owned()
+}
+
+/// How many user messages in `messages` contain `text`.
+fn user_messages_with(messages: &[Value], text: &str) -> usize {
+    messages
+        .iter()
+        .filter(|m| m["role"] == "user" && m["content"].to_string().contains(text))
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_mid_turn_keeps_the_turns_work_in_the_models_history() {
+    let env = Env::new(vec![
+        (
+            0,
+            chat_sse_tool_call("call_1", "read", &json!({ "filePath": "a.txt" })),
+        ),
+        (60_000, chat_sse_text("never sent")),
+        (0, chat_sse_text("carrying on")),
+    ])
+    .await;
+    fs::write(env.workspace.join("a.txt"), "contents of a").unwrap();
+    let server = start_server(env.options()).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let thread_id = start_thread(&mut ws, &env.workspace).await;
+    begin_turn(&mut ws, "t1", &thread_id, "read a.txt", &mut Vec::new()).await;
+    env.wait_for_model_requests(2).await;
+
+    let stopping = std::time::Instant::now();
+    server.shutdown().await;
+    assert!(
+        stopping.elapsed() < Duration::from_secs(4),
+        "the desktop kills its server after 4 s: {:?}",
+        stopping.elapsed()
+    );
+    let stored = env.stored_messages(&thread_id);
+    assert_eq!(user_messages_with(&stored, "read a.txt"), 1, "{stored:?}");
+    assert!(
+        stored
+            .iter()
+            .any(|m| m["role"] == "tool" && m.to_string().contains("contents of a")),
+        "the finished step was lost: {stored:?}"
+    );
+    assert_eq!(
+        env.journal(&thread_id).last().unwrap(),
+        &("turn/completed".to_owned(), Some("interrupted".to_owned()))
+    );
+
+    // After a restart the model still knows what it was doing.
+    let server = start_server(env.options()).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let (_, status) = run_turn(&mut ws, "t2", &thread_id, "continue", &mut Vec::new()).await;
+    assert_eq!(status, "completed");
+    let body = env.bodies().last().unwrap()["messages"].to_string();
+    assert!(body.contains("read a.txt"), "{body}");
+    assert!(body.contains("contents of a"), "{body}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_releases_a_turn_blocked_on_approval() {
+    let env = Env::new(vec![(
+        0,
+        chat_sse_tool_call("call_1", "bash", &json!({ "command": "rm -f gone.txt" })),
+    )])
+    .await;
+    let mut options = env.options();
+    options.yolo = false;
+    let server = start_server(options).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let thread_id = start_thread(&mut ws, &env.workspace).await;
+    let mut notifs = Vec::new();
+    begin_turn(&mut ws, "t1", &thread_id, "delete it", &mut notifs).await;
+    let asked = |v: &Value| v["method"] == "item/commandExecution/requestApproval";
+    while !notifs.iter().any(asked) {
+        let frame = tokio::time::timeout(Duration::from_secs(20), ws.next())
+            .await
+            .expect("approval request timeout")
+            .expect("ws open")
+            .expect("frame");
+        if let WsMessage::Text(txt) = frame {
+            notifs.push(serde_json::from_str(&txt).unwrap());
+        }
+    }
+
+    let stopping = std::time::Instant::now();
+    server.shutdown().await;
+    assert!(
+        stopping.elapsed() < Duration::from_secs(2),
+        "the pending approval held shutdown up: {:?}",
+        stopping.elapsed()
+    );
+    let stored = env.stored_messages(&thread_id);
+    assert_eq!(user_messages_with(&stored, "delete it"), 1, "{stored:?}");
+    assert!(
+        stored.iter().any(|m| m["role"] == "assistant"),
+        "{stored:?}"
+    );
+}
+
+/// A killed process never reaches the end-of-turn save, so the request has to be stored first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accepted_message_is_stored_while_the_turn_runs_and_only_once_after() {
+    let env = Env::new(vec![
+        (0, chat_sse_text("first answer")),
+        (1_500, chat_sse_text("second answer")),
+    ])
+    .await;
+    let server = start_server(env.options()).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let thread_id = start_thread(&mut ws, &env.workspace).await;
+    run_turn(&mut ws, "t1", &thread_id, "first ask", &mut Vec::new()).await;
+
+    let mut notifs = Vec::new();
+    let turn_id = begin_turn(&mut ws, "t2", &thread_id, "second ask", &mut notifs).await;
+    env.wait_for_model_requests(2).await;
+    let during = env.stored_messages(&thread_id);
+    assert_eq!(during.len(), 3, "{during:?}");
+    assert_eq!(user_messages_with(&during, "second ask"), 1, "{during:?}");
+    // Recovery tells this turn from an abandoned one by the owner journaled before it starts.
+    let journal = env.journal(&thread_id);
+    let position = |name: &str| {
+        journal
+            .iter()
+            .rposition(|(event, _)| event == name)
+            .unwrap()
+    };
+    assert!(position("internal/turnOwner") < position("turn/started"));
+
+    await_turn_completed(&mut ws, &turn_id, &mut notifs).await;
+    let after = env.stored_messages(&thread_id);
+    assert_eq!(after.len(), 4, "{after:?}");
+    assert_eq!(user_messages_with(&after, "second ask"), 1, "{after:?}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newer_transcript_from_another_process_survives_the_accepted_message() {
+    let env = Env::new(vec![(0, chat_sse_text("answered"))]).await;
+    let server = start_server(env.options()).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let thread_id = start_thread_with(&mut ws, &env.workspace, "lmstudio", "local-model").await;
+    send(
+        &mut ws,
+        json!({
+            "id": "t1",
+            "method": "turn/start",
+            "params": { "threadId": thread_id, "input": "local ask" }
+        }),
+    )
+    .await;
+    // The thread is reserved, and setup now waits on LM Studio's slow probe.
+    let live = server.runtime().get_live_thread(&thread_id).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !live.lock().busy {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the turn never reserved the thread");
+    let db = env.open_db();
+    db.execute(
+        "UPDATE session_state SET messages_json = ?2 WHERE session_id = ?1",
+        [
+            thread_id.as_str(),
+            r#"[{"role":"user","content":"sibling ask"},{"role":"assistant","content":"sibling answer"}]"#,
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE sessions SET last_event_seq = last_event_seq + 1, message_count = 2
+         WHERE session_id = ?1",
+        [thread_id.as_str()],
+    )
+    .unwrap();
+
+    let mut notifs = Vec::new();
+    let res = await_responses(&mut ws, &["t1"], &mut notifs).await;
+    let turn_id = res["t1"]["result"]["turn"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    await_turn_completed(&mut ws, &turn_id, &mut notifs).await;
+    assert_eq!(turn_status(&notifs, &turn_id), "completed", "{notifs:?}");
+    let body = env.bodies()[0]["messages"].to_string();
+    assert!(body.contains("sibling answer"), "{body}");
+    let stored = env.stored_messages(&thread_id);
+    assert_eq!(stored.len(), 4, "{stored:?}");
+    assert_eq!(user_messages_with(&stored, "sibling ask"), 1, "{stored:?}");
+    assert_eq!(user_messages_with(&stored, "local ask"), 1, "{stored:?}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_that_fails_before_the_model_keeps_its_request() {
+    let env = Env::new(vec![(0, chat_sse_text("done now"))]).await;
+    env.lmstudio_broken.store(true, Ordering::SeqCst);
+    let server = start_server(env.options()).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let thread_id = start_thread_with(&mut ws, &env.workspace, "lmstudio", "local-model").await;
+
+    let mut notifs = Vec::new();
+    let (turn_id, status) =
+        run_turn(&mut ws, "t1", &thread_id, "book the flight", &mut notifs).await;
+    assert_eq!(status, "failed");
+    assert!(env.bodies().is_empty());
+    let shown = completed_items(&notifs, "userMessage");
+    assert_eq!(shown.len(), 1, "{notifs:?}");
+    assert!(shown[0].to_string().contains("book the flight"));
+    let read = call(
+        &mut ws,
+        "read",
+        "thread/read",
+        json!({ "threadId": thread_id, "includeTurns": true }),
+    )
+    .await;
+    let turns = read["result"]["thread"]["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 1, "{read}");
+    assert_eq!(turns[0]["id"], turn_id);
+    assert!(turns[0]["items"].to_string().contains("book the flight"));
+
+    env.lmstudio_broken.store(false, Ordering::SeqCst);
+    let (_, status) = run_turn(&mut ws, "t2", &thread_id, "try again", &mut Vec::new()).await;
+    assert_eq!(status, "completed");
+    let body = env.bodies()[0]["messages"].to_string();
+    assert!(body.contains("book the flight"), "{body}");
+    let stored = env.stored_messages(&thread_id);
+    assert_eq!(user_messages_with(&stored, "book the flight"), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupt_naming_an_earlier_turn_leaves_the_current_one_running() {
+    let env = Env::new(vec![
+        (0, chat_sse_text("one")),
+        (1_000, chat_sse_text("two")),
+        (60_000, chat_sse_text("never sent")),
+    ])
+    .await;
+    let server = start_server(env.options()).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let thread_id = start_thread(&mut ws, &env.workspace).await;
+    let mut notifs = Vec::new();
+    let (first, _) = run_turn(&mut ws, "t1", &thread_id, "one", &mut notifs).await;
+
+    let second = begin_turn(&mut ws, "t2", &thread_id, "two", &mut notifs).await;
+    let late = call_collecting(
+        &mut ws,
+        "stop-1",
+        "turn/interrupt",
+        json!({ "threadId": thread_id, "turnId": first, "includeSubagents": true }),
+        &mut notifs,
+    )
+    .await;
+    assert_eq!(late["result"], json!({ "interrupted": false }));
+    await_turn_completed(&mut ws, &second, &mut notifs).await;
+    assert_eq!(turn_status(&notifs, &second), "completed");
+
+    let third = begin_turn(&mut ws, "t3", &thread_id, "three", &mut notifs).await;
+    let stop = call_collecting(
+        &mut ws,
+        "stop-3",
+        "turn/interrupt",
+        json!({ "threadId": thread_id, "turnId": third }),
+        &mut notifs,
+    )
+    .await;
+    assert_eq!(stop["result"], json!({ "interrupted": true }));
+    await_turn_completed(&mut ws, &third, &mut notifs).await;
+    assert_eq!(turn_status(&notifs, &third), "interrupted");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_snapshot_write_does_not_fail_a_saved_turn() {
+    let env = Env::new(vec![(0, chat_sse_text("saved answer"))]).await;
+    let server = start_server(env.options()).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let thread_id = start_thread(&mut ws, &env.workspace).await;
+    env.open_db()
+        .execute_batch(
+            "CREATE TRIGGER no_snapshot_insert BEFORE INSERT ON session_snapshots
+             BEGIN SELECT RAISE(ABORT, 'snapshot refused'); END;
+             CREATE TRIGGER no_snapshot_update BEFORE UPDATE ON session_snapshots
+             BEGIN SELECT RAISE(ABORT, 'snapshot refused'); END;",
+        )
+        .unwrap();
+
+    let mut notifs = Vec::new();
+    let (_, status) = run_turn(&mut ws, "t1", &thread_id, "hello", &mut notifs).await;
+    assert_eq!(status, "completed", "{notifs:?}");
+    assert!(!notifs.iter().any(|v| v["method"] == "error"), "{notifs:?}");
+    assert!(
+        env.stored_messages(&thread_id)
+            .iter()
+            .any(|m| m.to_string().contains("saved answer"))
+    );
+    server.shutdown().await;
 }

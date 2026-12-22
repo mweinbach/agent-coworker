@@ -11,13 +11,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cowork_config::canonicalize_sync;
+use cowork_config::sync::Mutex;
 use cowork_env::{
     DEFAULT_COWORK_RUNTIME_VERSION, EnsureRuntimeOptions, PreparedRuntime, RuntimeInstallOptions,
-    TrustedKeyRing, build_signed_v1_zip_fixture, ensure_cowork_runtime_ready,
-    install_v1_zip_runtime, read_current_pointer, resolve_host_asset, runtime_asset_file_name,
+    TrustedKeyRing, build_signed_v1_zip_fixture, ed25519_public_key_bytes_from_seed,
+    ensure_cowork_runtime_ready, install_v1_zip_runtime, read_current_pointer, resolve_host_asset,
+    runtime_asset_file_name,
 };
-use ed25519_dalek::SigningKey;
-use parking_lot::Mutex;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -32,7 +32,7 @@ struct Fixture {
     staging: PathBuf,
     asset: String,
     key_id: String,
-    signing_key: SigningKey,
+    signing_key: [u8; 32],
     trusted_keys: TrustedKeyRing,
 }
 
@@ -73,9 +73,12 @@ fn fixture(prefix: &str) -> Fixture {
     .unwrap();
 
     let key_id = "test-runtime-key-1".to_owned();
-    let signing_key = SigningKey::from_bytes(&[0x42_u8; 32]);
+    let signing_key = [0x42_u8; 32];
     let mut trusted_keys = TrustedKeyRing::with_official_defaults();
-    trusted_keys.insert_verifying_key(key_id.clone(), signing_key.verifying_key());
+    trusted_keys.insert_verifying_key(
+        key_id.clone(),
+        ed25519_public_key_bytes_from_seed(&signing_key),
+    );
     Fixture {
         home: root.join("home"),
         staging,
@@ -255,7 +258,7 @@ async fn serve_release(
         use sha2::Digest;
         format!(
             "{} *{file_name}\n",
-            hex::encode(sha2::Sha256::digest(bytes))
+            data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(bytes))
         )
         .into_bytes()
     });

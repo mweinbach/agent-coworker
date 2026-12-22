@@ -6,21 +6,22 @@ license-file.workspace = true
 publish = false
 description = "Clean non-login shell env builder, v1/v2 signed runtime packs, uv Python envs, and isolated SofficeRunner pool."
 
+[lib]
+doctest = false
+
+[features]
+test-support = []
+
 [dependencies]
+aws-lc-rs.workspace = true
 blake3.workspace = true
 chrono.workspace = true
 cowork-config.workspace = true
 cowork-sandbox.workspace = true
-dashmap.workspace = true
 data-encoding.workspace = true
-ed25519-dalek.workspace = true
-fs4.workspace = true
-hex.workspace = true
-libc.workspace = true
-parking_lot.workspace = true
-rayon.workspace = true
 regex.workspace = true
 reqwest.workspace = true
+rune-zstd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -32,7 +33,10 @@ url.workspace = true
 uuid.workspace = true
 walkdir.workspace = true
 zip.workspace = true
-zstd.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
+cowork-env = { path = ".", features = ["test-support"] }
 tempfile.workspace = true

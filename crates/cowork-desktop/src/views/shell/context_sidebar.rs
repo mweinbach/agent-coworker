@@ -957,35 +957,65 @@ fn build_explorer_rename_row(
     }
 }
 
-/// Resolves a workspace-relative explorer entry path against the owning workspace root.
-pub(crate) fn resolve_explorer_fs_path(s: &AppState, workspace_id: &str, raw: &str) -> String {
-    let Some(root) = s
+fn normalize_lexical_abs_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::path::{Component, PathBuf};
+
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out.is_absolute().then_some(out)
+}
+
+/// Resolves an explorer entry path strictly within its owning workspace root.
+///
+/// Returns `None` when `workspace_id` is missing from `s.workspaces`, the workspace root is not
+/// absolute, or `raw` does not resolve to an absolute path strictly under the workspace root.
+pub(crate) fn resolve_explorer_fs_path_checked(
+    s: &AppState,
+    workspace_id: &str,
+    raw: &str,
+) -> Option<String> {
+    let root = s
         .workspaces
         .iter()
         .find(|w| w.id == workspace_id)
-        .map(|w| w.path.as_str())
-    else {
-        return raw.to_string();
-    };
+        .map(|w| w.path.trim())
+        .filter(|p| !p.is_empty())?;
+    let norm_root = normalize_lexical_abs_path(std::path::Path::new(root))?;
+
     let trimmed = raw.trim();
-    if trimmed.is_empty() || matches!(trimmed, "." | "./") {
-        return root.to_string();
+    if trimmed.is_empty() {
+        return None;
     }
     let mut rel = trimmed;
     while let Some(rest) = rel.strip_prefix("./") {
         rel = rest;
     }
     if rel.is_empty() || rel == "." {
-        return root.to_string();
+        return None;
     }
-    if std::path::Path::new(rel).is_absolute() {
-        raw.to_string()
+    let raw_path = std::path::Path::new(rel);
+    let joined = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
     } else {
-        std::path::Path::new(root)
-            .join(rel)
-            .to_string_lossy()
-            .into_owned()
+        norm_root.join(raw_path)
+    };
+    let norm_target = normalize_lexical_abs_path(&joined)?;
+    if !norm_target.starts_with(&norm_root) || norm_target == norm_root {
+        return None;
     }
+    Some(norm_target.to_string_lossy().into_owned())
 }
 
 /// Computes the workspace-relative parent directory for refreshing `ListWorkspaceFiles`.
@@ -1078,16 +1108,20 @@ fn push_explorer_context_menu(
             .inset()
             .on_click(move |s: &mut AppState| {
                 close(s);
-                let full_path = resolve_explorer_fs_path(s, &ws_reveal, &path_reveal);
-                s.dispatch(Action::Native(NativeAction::RevealInOs(full_path)));
+                if let Some(full_path) =
+                    resolve_explorer_fs_path_checked(s, &ws_reveal, &path_reveal)
+                {
+                    s.dispatch(Action::Native(NativeAction::RevealInOs(full_path)));
+                }
             })
             .build(k, t),
         MenuRow::new("Copy Full Path")
             .icon(&glyphs::COPY)
             .on_click(move |s: &mut AppState| {
                 close(s);
-                let full_path = resolve_explorer_fs_path(s, &ws_copy, &path_copy);
-                s.dispatch(Action::Native(NativeAction::CopyText(full_path)));
+                if let Some(full_path) = resolve_explorer_fs_path_checked(s, &ws_copy, &path_copy) {
+                    s.dispatch(Action::Native(NativeAction::CopyText(full_path)));
+                }
             })
             .build(k, t),
         menu_separator(t),
@@ -1201,8 +1235,8 @@ fn push_explorer_tree(
             let path_btn = entry.path.clone();
             let name_btn = entry.name.clone();
 
-            let abs_drag_path =
-                std::path::PathBuf::from(resolve_explorer_fs_path(s, ws_id, &entry.path));
+            let abs_drag_path = resolve_explorer_fs_path_checked(s, ws_id, &entry.path)
+                .map(std::path::PathBuf::from);
             let mut item = row()
                 .key(format!("ws-file-{}", entry.path))
                 .w_full()
@@ -1215,13 +1249,6 @@ fn push_explorer_tree(
                 .hover_group()
                 .motion(s.motion_tokens().effects.fast)
                 .hover(t.hover)
-                .drag_out(move |_: &AppState| {
-                    Some(
-                        rune::DragItem::new()
-                            .file(abs_drag_path.clone())
-                            .within_app(),
-                    )
-                })
                 .on_press(move |s: &mut AppState| {
                     open_or_toggle_explorer_entry(s, &ws_id_owned, &path, is_dir);
                 })
@@ -1244,6 +1271,15 @@ fn push_explorer_tree(
                         .grow(1.0)
                         .shrink(),
                 );
+            if let Some(abs_drag_path) = abs_drag_path {
+                item = item.drag_out(move |_: &AppState| {
+                    Some(
+                        rune::DragItem::new()
+                            .file(abs_drag_path.clone())
+                            .within_app(),
+                    )
+                });
+            }
             if let Some(git_st) = &entry.git_status {
                 item = item.child(text(git_st.clone()).font(t.ui_small).color(t.accent));
             } else if let Some(size) = entry.size_bytes
@@ -1287,7 +1323,9 @@ fn push_explorer_tree(
             if let Some(menu) = active_menu {
                 push_explorer_context_menu(s, menu, expanded, k, t, layer);
             }
-            if is_dir {
+            if is_dir
+                && let Some(open_path) = resolve_explorer_fs_path_checked(s, ws_id, &entry.path)
+            {
                 let (open_icon, open_label) = if cfg!(target_os = "macos") {
                     (&icons::FINDER, "Open in Finder")
                 } else if cfg!(target_os = "windows") {
@@ -1295,7 +1333,6 @@ fn push_explorer_tree(
                 } else {
                     (&icons::FOLDER, "Open in file manager")
                 };
-                let open_path = resolve_explorer_fs_path(s, ws_id, &entry.path);
                 let open_btn = IconButton::new(open_icon)
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
@@ -1617,12 +1654,16 @@ mod tests {
             ..Default::default()
         });
 
-        let resolve = |path| std::path::PathBuf::from(resolve_explorer_fs_path(&s, "ws-1", path));
-        assert_eq!(resolve("src/main.rs"), root.join("src").join("main.rs"));
-        assert_eq!(resolve("./notes.md"), root.join("notes.md"));
-        assert_eq!(resolve("."), root);
+        let resolve =
+            |path| resolve_explorer_fs_path_checked(&s, "ws-1", path).map(std::path::PathBuf::from);
+        assert_eq!(
+            resolve("src/main.rs"),
+            Some(root.join("src").join("main.rs"))
+        );
+        assert_eq!(resolve("./notes.md"), Some(root.join("notes.md")));
+        assert_eq!(resolve("."), None);
         let readme = root.join("README.md");
-        assert_eq!(resolve(readme.to_str().unwrap()), readme);
+        assert_eq!(resolve(readme.to_str().unwrap()), Some(readme.clone()));
 
         assert_eq!(explorer_parent_dir(&s, "ws-1", "notes.md"), "");
         assert_eq!(explorer_parent_dir(&s, "ws-1", "src/main.rs"), "src");
@@ -1742,6 +1783,65 @@ mod tests {
             menu_rect[2] >= 220.0,
             "explorer menu must expand to >= 220px to avoid label truncation, got w={}",
             menu_rect[2]
+        );
+    }
+
+    #[test]
+    fn resolve_explorer_fs_path_checked_rejects_missing_workspace_and_escapes() {
+        let root = std::env::temp_dir().join("cowork-checked-ws");
+        let sibling = std::env::temp_dir().join("cowork-checked-ws-other");
+        let mut s = AppState::default();
+        s.workspaces.push(crate::state::WorkspaceRecord {
+            id: "ws-1".into(),
+            name: "Demo".into(),
+            path: root.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        s.workspaces.push(crate::state::WorkspaceRecord {
+            id: "ws-rel".into(),
+            name: "Relative".into(),
+            path: "relative/ws".into(),
+            ..Default::default()
+        });
+
+        let expected = root
+            .join("src")
+            .join("notes.md")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            resolve_explorer_fs_path_checked(&s, "ws-1", "src/notes.md"),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            resolve_explorer_fs_path_checked(&s, "ws-1", "./src/notes.md"),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            resolve_explorer_fs_path_checked(&s, "ws-1", &expected),
+            Some(expected)
+        );
+
+        assert_eq!(
+            resolve_explorer_fs_path_checked(&s, "ws-missing", "a.md"),
+            None
+        );
+        assert_eq!(resolve_explorer_fs_path_checked(&s, "ws-rel", "a.md"), None);
+        assert_eq!(resolve_explorer_fs_path_checked(&s, "ws-1", ""), None);
+        assert_eq!(resolve_explorer_fs_path_checked(&s, "ws-1", "."), None);
+        assert_eq!(resolve_explorer_fs_path_checked(&s, "ws-1", "./"), None);
+        assert_eq!(
+            resolve_explorer_fs_path_checked(&s, "ws-1", root.to_str().unwrap()),
+            None
+        );
+        assert_eq!(resolve_explorer_fs_path_checked(&s, "ws-1", "src/.."), None);
+        assert_eq!(
+            resolve_explorer_fs_path_checked(&s, "ws-1", "../escape.md"),
+            None
+        );
+        assert_eq!(
+            resolve_explorer_fs_path_checked(&s, "ws-1", sibling.join("a.md").to_str().unwrap()),
+            None
         );
     }
 }

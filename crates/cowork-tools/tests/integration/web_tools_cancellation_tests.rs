@@ -93,6 +93,18 @@ async fn web_search_exa_and_parallel_stop_on_cancel() {
             "COWORK_PARALLEL_SEARCH_URL",
             Some(json!({ "webSearchBackend": "parallel" })),
         ),
+        (
+            "PERPLEXITY_API_KEY",
+            "pplx_key",
+            "COWORK_PERPLEXITY_SEARCH_URL",
+            Some(json!({ "webSearchBackend": "perplexity" })),
+        ),
+        (
+            "PERPLEXITY_API_KEY",
+            "pplx_key",
+            "COWORK_PERPLEXITY_AGENT_URL",
+            Some(json!({ "webSearchBackend": "perplexity" })),
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (mut ctx, cancel) = ctx_with_cancel(&dir);
@@ -102,7 +114,12 @@ async fn web_search_exa_and_parallel_stop_on_cancel() {
         if let Some(codex) = extra {
             ctx.provider_options.insert("codex-cli".to_owned(), codex);
         }
-        run_cancelled(ctx, cancel, "webSearch", json!({ "query": "stalled" })).await;
+        let args = if url_var == "COWORK_PERPLEXITY_AGENT_URL" {
+            json!({ "query": "stalled", "searchType": "image" })
+        } else {
+            json!({ "query": "stalled" })
+        };
+        run_cancelled(ctx, cancel, "webSearch", args).await;
     }
 }
 

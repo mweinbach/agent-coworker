@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -12,7 +11,7 @@ use crate::paths::{
     AiCoworkerPaths, ensure_ai_coworker_home, harden_private_file_sync, write_text_file_atomic,
 };
 use crate::providers::ProviderName;
-use crate::stores::normalize_custom_model_id;
+use crate::stores::{normalize_custom_model_id, read_store_file_to_string};
 
 const MODEL_PREFERENCES_STORE_FILENAME: &str = "model-preferences.json";
 
@@ -211,7 +210,7 @@ fn parse_model_preferences_store_json(
 }
 
 fn read_model_preferences_store_from_file_sync(file_path: &Path) -> Result<ModelPreferencesStore> {
-    let raw = match fs::read_to_string(file_path) {
+    let raw = match read_store_file_to_string(file_path) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(ModelPreferencesStore::empty());
@@ -261,7 +260,7 @@ fn read_model_preferences_store_for_update_sync(
     paths: &AiCoworkerPaths,
 ) -> Result<ModelPreferencesStore> {
     let file_path = model_preferences_store_path(paths);
-    let raw = match fs::read_to_string(&file_path) {
+    let raw = match read_store_file_to_string(&file_path) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(ModelPreferencesStore::empty());

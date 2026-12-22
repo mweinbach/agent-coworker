@@ -19,7 +19,7 @@ use cowork_inference::{
     validate_continuation_state,
 };
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -30,7 +30,9 @@ use crate::harness_mcp_bridge::{
     filter_bridged_harness_tools, render_harness_mcp_bridge_instructions,
 };
 use crate::managed_runtime::{
-    format_stderr_tail, kill_managed_process_tree, push_stderr_tail, spawn_managed_stdio_process,
+    MAX_STDIO_STDERR_LINE_BYTES, MAX_STDIO_STDOUT_LINE_BYTES, format_stderr_tail,
+    kill_managed_process_tree, push_stderr_tail, read_bounded_line_into,
+    read_bounded_line_lossy_truncated, spawn_managed_stdio_process,
 };
 use crate::native_permission_coordinator::{
     NativePermissionCoordinator, bridged_tool_may_mutate_filesystem,
@@ -331,14 +333,25 @@ impl ClaudeCanUseToolDecision {
             )
         {
             if bridged_tool_may_mutate_filesystem(bridged_canonical) {
-                let tool_use_id = req_body
+                let Some(id) = req_body
                     .get("tool_use_id")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|id| !id.is_empty());
+                    .filter(|id| !id.is_empty())
+                else {
+                    return (
+                        false,
+                        "Tool execution denied: the native runtime did not identify this bridged mutating tool call."
+                            .to_owned(),
+                    );
+                };
                 let _serialization_permit = self.coordinator.begin_filesystem_decision().await;
-                if let Some(id) = tool_use_id {
-                    self.coordinator.track_mutation(Some(id)).await;
+                if !self.coordinator.track_mutation(Some(id)).await {
+                    return (
+                        false,
+                        "Tool execution denied: the native runtime did not identify this bridged mutating tool call."
+                            .to_owned(),
+                    );
                 }
             }
             return (true, String::new());
@@ -1325,12 +1338,15 @@ impl ClaudeSdkTransport {
         })?;
         let child_stderr = child.stderr.take();
 
-        let stderr_tail: Arc<parking_lot::Mutex<VecDeque<String>>> = Arc::default();
+        let stderr_tail: Arc<cowork_config::sync::Mutex<VecDeque<String>>> = Arc::default();
         let stderr_task = child_stderr.map(|stderr| {
             let tail = Arc::clone(&stderr_tail);
             tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                let mut reader = BufReader::new(stderr);
+                while let Ok(Some(line)) =
+                    read_bounded_line_lossy_truncated(&mut reader, MAX_STDIO_STDERR_LINE_BYTES)
+                        .await
+                {
                     push_stderr_tail(&mut tail.lock(), line);
                 }
             })
@@ -1401,7 +1417,8 @@ impl ClaudeSdkTransport {
 
         let stream_res = budget
             .run(async {
-                let mut lines = BufReader::new(child_stdout).lines();
+                let mut reader = BufReader::new(child_stdout);
+                let mut line_buf = Vec::new();
                 loop {
                     let line = tokio::select! {
                         biased;
@@ -1414,7 +1431,11 @@ impl ClaudeSdkTransport {
                             let _ = stdin_for_ctrl.send(interrupt.to_string());
                             return Err(ProviderTransportError::aborted("Model turn aborted."));
                         }
-                        next = lines.next_line() => match next {
+                        next = read_bounded_line_into(
+                            &mut reader,
+                            &mut line_buf,
+                            MAX_STDIO_STDOUT_LINE_BYTES,
+                        ) => match next {
                             Ok(Some(line)) => line,
                             Ok(None) => break,
                             Err(err) => {
@@ -2225,5 +2246,89 @@ mod model_usage_tests {
         let fp_no_think =
             claude_fingerprint(&no_think_req, &[], &no_think_req.messages[..2], false);
         assert_ne!(fp_on, fp_no_think);
+    }
+
+    #[tokio::test]
+    async fn bridged_mutating_tool_without_tool_use_id_is_denied() {
+        use crate::codex_app_server::DynamicToolCallOutput;
+        use crate::transport::ToolDefinition;
+
+        struct NoopHandler;
+
+        #[async_trait]
+        impl DynamicToolHandler for NoopHandler {
+            async fn call_tool(
+                &self,
+                _name: &str,
+                _arguments: Map<String, Value>,
+            ) -> DynamicToolCallOutput {
+                DynamicToolCallOutput::text("ok", false)
+            }
+        }
+
+        let handler: Arc<dyn DynamicToolHandler> = Arc::new(NoopHandler);
+        let coordinator = Arc::new(NativePermissionCoordinator::default());
+        let bridge = HarnessMcpBridge::start(
+            vec![
+                ToolDefinition {
+                    name: "codeMode".to_owned(),
+                    description: "run".to_owned(),
+                    parameters: json!({ "type": "object" }),
+                },
+                ToolDefinition {
+                    name: "webFetch".to_owned(),
+                    description: "fetch".to_owned(),
+                    parameters: json!({ "type": "object" }),
+                },
+            ],
+            Arc::clone(&handler),
+            Some(Arc::clone(&coordinator)),
+        )
+        .await
+        .expect("start bridge");
+
+        let decision = ClaudeCanUseToolDecision {
+            tool_handler: Some(handler),
+            tools_disabled: false,
+            authorized_tool_names: Arc::new(None),
+            mcp_lookup: Some(bridge.lookup()),
+            coordinator: Arc::clone(&coordinator),
+        };
+
+        for req in [
+            json!({ "tool_name": "mcp__cowork__codeMode", "input": {} }),
+            json!({ "tool_name": "mcp__cowork__codeMode", "tool_use_id": "   ", "input": {} }),
+        ] {
+            let (approved, msg) = decision.decide(&req).await;
+            assert!(!approved, "must deny bridged mutation without id: {req}");
+            assert!(!msg.is_empty());
+        }
+
+        let (approved, _) = decision
+            .decide(&json!({ "tool_name": "mcp__cowork__webFetch", "input": {} }))
+            .await;
+        assert!(approved);
+
+        let (approved, _) = decision
+            .decide(&json!({
+                "tool_name": "mcp__cowork__codeMode",
+                "tool_use_id": "tu-bridge-1",
+                "input": {}
+            }))
+            .await;
+        assert!(approved);
+        let waiter = {
+            let coord = Arc::clone(&coordinator);
+            tokio::spawn(async move {
+                let _permit = coord.begin_filesystem_decision().await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished(), "tracked bridged mutation must block");
+        coordinator.complete_tool("tu-bridge-1").await;
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("released after completion")
+            .unwrap();
     }
 }

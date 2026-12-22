@@ -24,7 +24,7 @@ use crate::state::PrivacyTelemetrySettings;
 use super::local_logs::{DiagnosticsRedactionContext, redact_diagnostic_text, strip_url_secrets};
 use super::telemetry_status::{
     build_time_env, coalesce_env, coalesce_env_or_build, is_network_telemetry_globally_disabled,
-    resolve_packaging_mode, resolve_telemetry_consent,
+    is_strict_loopback_url, resolve_packaging_mode, resolve_telemetry_consent,
 };
 
 const MAX_BREADCRUMBS: usize = 50;
@@ -92,8 +92,10 @@ pub fn parse_sentry_dsn(raw: &str, client_header: &str) -> Option<SentryDsn> {
         return None;
     }
     let parsed = Url::parse(trimmed).ok()?;
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return None;
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_strict_loopback_url(&parsed) => {}
+        _ => return None,
     }
     let public_key = parsed.username().trim();
     if public_key.is_empty() {
@@ -471,12 +473,38 @@ enum SentryJob {
     Flush(oneshot::Sender<()>),
 }
 
-fn spawn_sentry_worker(timeout: Duration) -> mpsc::Sender<SentryJob> {
-    let (tx, mut rx) = mpsc::channel::<SentryJob>(SENTRY_QUEUE_CAPACITY);
-    let client = reqwest::Client::builder()
+fn is_loopback_endpoint(endpoint: &str) -> bool {
+    Url::parse(endpoint)
+        .ok()
+        .is_some_and(|parsed| is_strict_loopback_url(&parsed))
+}
+
+fn build_sentry_client(
+    timeout: Duration,
+    is_loopback: bool,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
         .timeout(timeout)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+        .redirect(reqwest::redirect::Policy::none());
+    if is_loopback {
+        // Keep loopback crash reports and DSN keys off system HTTP proxies.
+        builder = builder.no_proxy();
+    }
+    builder.build()
+}
+
+fn spawn_sentry_worker(timeout: Duration, is_loopback: bool) -> Option<mpsc::Sender<SentryJob>> {
+    let client = match build_sentry_client(timeout, is_loopback) {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to initialize Sentry HTTP client; skipping crash report worker"
+            );
+            return None;
+        }
+    };
+    let (tx, mut rx) = mpsc::channel::<SentryJob>(SENTRY_QUEUE_CAPACITY);
 
     let worker = async move {
         while let Some(job) = rx.recv().await {
@@ -515,24 +543,40 @@ fn spawn_sentry_worker(timeout: Duration) -> mpsc::Sender<SentryJob> {
                 }
             });
     }
-    tx
+    Some(tx)
 }
 
 fn post_envelope_blocking(endpoint: String, auth_header: String, envelope: String) {
-    let handle = std::thread::Builder::new()
+    post_envelope_blocking_with_timeout(
+        endpoint,
+        auth_header,
+        envelope,
+        SENTRY_PANIC_FLUSH_TIMEOUT,
+    );
+}
+
+fn post_envelope_blocking_with_timeout(
+    endpoint: String,
+    auth_header: String,
+    envelope: String,
+    timeout: Duration,
+) {
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let spawned = std::thread::Builder::new()
         .name("cowork-sentry-panic-flush".to_string())
         .spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
             else {
+                let _ = done_tx.try_send(());
                 return;
             };
             rt.block_on(async move {
-                let client = reqwest::Client::builder()
-                    .timeout(SENTRY_PANIC_FLUSH_TIMEOUT)
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new());
+                let Ok(client) = build_sentry_client(timeout, is_loopback_endpoint(&endpoint))
+                else {
+                    return;
+                };
                 let _ = client
                     .post(&endpoint)
                     .header("x-sentry-auth", auth_header)
@@ -541,9 +585,10 @@ fn post_envelope_blocking(endpoint: String, auth_header: String, envelope: Strin
                     .send()
                     .await;
             });
+            let _ = done_tx.try_send(());
         });
-    if let Ok(join_handle) = handle {
-        let _ = join_handle.join();
+    if spawned.is_ok() {
+        let _ = done_rx.recv_timeout(timeout.saturating_add(Duration::from_millis(250)));
     }
 }
 
@@ -571,12 +616,16 @@ impl CrashReportingService {
     ) -> Self {
         let config = resolve_crash_reporting_config(settings, env, is_packaged, None);
         let redaction = DiagnosticsRedactionContext {
-            home_dir: dirs::home_dir(),
+            home_dir: cowork_config::paths::home_dir(),
             workspace_paths,
             max_string_length: Some(MAX_SCRUB_STRING_LEN),
         };
         let sender = if config.is_active() {
-            Some(spawn_sentry_worker(SENTRY_HTTP_TIMEOUT))
+            let is_loopback = config
+                .dsn
+                .as_ref()
+                .is_some_and(|dsn| is_loopback_endpoint(&dsn.envelope_endpoint));
+            spawn_sentry_worker(SENTRY_HTTP_TIMEOUT, is_loopback)
         } else {
             None
         };
@@ -601,11 +650,20 @@ impl CrashReportingService {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let next_cfg =
             resolve_crash_reporting_config(settings, env, guard.config.is_packaged, None);
+        let prev_loopback = guard
+            .config
+            .dsn
+            .as_ref()
+            .is_some_and(|dsn| is_loopback_endpoint(&dsn.envelope_endpoint));
+        let next_loopback = next_cfg
+            .dsn
+            .as_ref()
+            .is_some_and(|dsn| is_loopback_endpoint(&dsn.envelope_endpoint));
         let active = next_cfg.is_active();
         guard.config = next_cfg;
         guard.redaction.workspace_paths = workspace_paths;
-        if active && guard.sender.is_none() {
-            guard.sender = Some(spawn_sentry_worker(SENTRY_HTTP_TIMEOUT));
+        if active && (guard.sender.is_none() || prev_loopback != next_loopback) {
+            guard.sender = spawn_sentry_worker(SENTRY_HTTP_TIMEOUT, next_loopback);
         } else if !active {
             guard.sender = None;
         }
@@ -1110,5 +1168,143 @@ mod tests {
             .as_deref(),
             Some("beta")
         );
+    }
+
+    #[test]
+    fn parse_sentry_dsn_requires_https_for_non_loopback_hosts() {
+        for allowed in [
+            "https://key@sentry.example.com/1",
+            "https://key@127.0.0.1:8443/1",
+            "http://key@127.0.0.1:9000/1",
+            "http://key@[::1]:9000/1",
+            "http://key@localhost:9000/1",
+            "http://key@LOCALHOST:9000/1",
+        ] {
+            assert!(
+                parse_sentry_dsn(allowed, "cowork-desktop/1.0").is_some(),
+                "expected {allowed} to be accepted"
+            );
+        }
+
+        for rejected in [
+            "http://key@sentry.example.com/1",
+            "http://key@127.0.0.2/1",
+            "http://key@0.0.0.0/1",
+            "http://key@sub.localhost/1",
+            "http://key@localhost.evil.com/1",
+            "http://key@127.0.0.1@evil.com/1",
+            "http://key@[::ffff:127.0.0.1]/1",
+            "ftp://key@127.0.0.1/1",
+            "ws://key@localhost/1",
+        ] {
+            assert!(
+                parse_sentry_dsn(rejected, "cowork-desktop/1.0").is_none(),
+                "expected {rejected} to be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sentry_worker_and_panic_flush_do_not_follow_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        let target_hits_srv = Arc::clone(&target_hits);
+        let target_server = tokio::spawn(async move {
+            while target_listener.accept().await.is_ok() {
+                target_hits_srv.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let redirect_hits = Arc::new(AtomicUsize::new(0));
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_port = redirect_listener.local_addr().unwrap().port();
+        let redirect_hits_srv = Arc::clone(&redirect_hits);
+        let redirect_server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = redirect_listener.accept().await {
+                redirect_hits_srv.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    while let Ok(n) = stream.read(&mut tmp).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/api/1/envelope/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dsn = format!("http://pubkey@127.0.0.1:{redirect_port}/1");
+        let settings = PrivacyTelemetrySettings {
+            crash_reports_enabled: true,
+            ..Default::default()
+        };
+        let service =
+            CrashReportingService::new(false, Vec::new(), &settings, &test_env(Some(&dsn)));
+        assert!(
+            service
+                .capture_exception("Err", "redirect test", BTreeMap::new(), None)
+                .is_some()
+        );
+        service.flush().await;
+        service.shutdown();
+
+        let endpoint = format!("http://127.0.0.1:{redirect_port}/api/1/envelope/");
+        tokio::task::spawn_blocking(move || {
+            post_envelope_blocking_with_timeout(
+                endpoint,
+                "Sentry sentry_version=7, sentry_key=pubkey".to_string(),
+                "{}".to_string(),
+                Duration::from_secs(3),
+            );
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(redirect_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(target_hits.load(Ordering::Relaxed), 0);
+
+        redirect_server.abort();
+        target_server.abort();
+    }
+
+    #[test]
+    fn post_envelope_blocking_bounds_wait_on_stalled_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                let _ = release_rx.recv();
+            }
+        });
+
+        let started = std::time::Instant::now();
+        post_envelope_blocking_with_timeout(
+            format!("http://{addr}/api/1/envelope/"),
+            "Sentry sentry_version=7, sentry_key=pubkey".to_string(),
+            "{}".to_string(),
+            Duration::from_millis(150),
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "panic flush wait exceeded bound: {:?}",
+            started.elapsed()
+        );
+
+        let _ = release_tx.send(());
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = server.join();
     }
 }

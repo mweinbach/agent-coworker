@@ -8,6 +8,7 @@ use uuid::Uuid;
 pub const MODEL_SCRATCHPAD_DIRNAME: &str = ".ModelScratchpad";
 pub const WORKFLOW_INLINE_PROMPT_CHARS: usize = 20_000;
 pub const WORKFLOW_MAX_PROMPT_CHARS: usize = 2_000_000;
+const WORKFLOW_MAX_PROMPT_BYTES: u64 = (WORKFLOW_MAX_PROMPT_CHARS as u64).saturating_mul(4);
 const DEFAULT_INPUT_FORMAT: &str = "md";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,7 +98,20 @@ fn assert_safe_input_directories(working_directory: &Path) -> Result<(), String>
     Ok(())
 }
 
-fn open_safe_workflow_input(absolute_path: &Path) -> Result<File, std::io::Error> {
+fn canonical_strictly_within(root: &Path, child: &Path) -> bool {
+    if cfg!(windows) {
+        let root_low = PathBuf::from(cowork_config::windows_path_compare_key(root));
+        let child_low = PathBuf::from(cowork_config::windows_path_compare_key(child));
+        child_low != root_low && child_low.starts_with(&root_low)
+    } else {
+        child != root && child.starts_with(root)
+    }
+}
+
+fn open_safe_workflow_input(
+    absolute_path: &Path,
+    working_directory_canon: &Path,
+) -> Result<File, std::io::Error> {
     let expected = fs::symlink_metadata(absolute_path)?;
     if expected.file_type().is_symlink() {
         return Err(std::io::Error::new(
@@ -112,14 +126,7 @@ fn open_safe_workflow_input(absolute_path: &Path) -> Result<File, std::io::Error
         ));
     }
 
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = opts.open(absolute_path)?;
+    let file = crate::fs_tools::open_no_follow(absolute_path)?;
     let actual = file.metadata()?;
     if !actual.is_file() {
         return Err(std::io::Error::new(
@@ -149,14 +156,47 @@ fn open_safe_workflow_input(absolute_path: &Path) -> Result<File, std::io::Error
             ));
         }
     }
+    if actual.len() > WORKFLOW_MAX_PROMPT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} exceeds {WORKFLOW_MAX_PROMPT_BYTES}-byte limit",
+                absolute_path.display()
+            ),
+        ));
+    }
+    let real = crate::fs_tools::opened_file_real_path(&file, absolute_path)?;
+    if !canonical_strictly_within(working_directory_canon, &real) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{} resolves outside {}",
+                absolute_path.display(),
+                working_directory_canon.display()
+            ),
+        ));
+    }
+    crate::fs_tools::restore_blocking_mode(&file);
     Ok(file)
 }
 
-fn read_existing_workflow_input(absolute_path: &Path) -> Result<Option<String>, String> {
-    match open_safe_workflow_input(absolute_path) {
-        Ok(mut f) => {
-            let mut s = String::new();
-            f.read_to_string(&mut s)
+fn read_existing_workflow_input(
+    absolute_path: &Path,
+    working_directory_canon: &Path,
+) -> Result<Option<String>, String> {
+    match open_safe_workflow_input(absolute_path, working_directory_canon) {
+        Ok(f) => {
+            let mut bytes = Vec::new();
+            f.take(WORKFLOW_MAX_PROMPT_BYTES.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("failed reading {}: {e}", absolute_path.display()))?;
+            if bytes.len() as u64 > WORKFLOW_MAX_PROMPT_BYTES {
+                return Err(format!(
+                    "{} exceeds {WORKFLOW_MAX_PROMPT_BYTES}-byte limit",
+                    absolute_path.display()
+                ));
+            }
+            let s = String::from_utf8(bytes)
                 .map_err(|e| format!("failed reading {}: {e}", absolute_path.display()))?;
             Ok(Some(s))
         }
@@ -182,7 +222,7 @@ pub fn spill_workflow_prompt_to_file(
     hasher.update(fmt.as_bytes());
     hasher.update(b"\0");
     hasher.update(prompt.as_bytes());
-    let digest = hex::encode(hasher.finalize());
+    let digest = data_encoding::HEXLOWER.encode(&hasher.finalize());
 
     let rel_target = format!("{MODEL_SCRATCHPAD_DIRNAME}/workflows/inputs/{digest}.{fmt}");
     let input_dir = working_directory
@@ -208,8 +248,10 @@ pub fn spill_workflow_prompt_to_file(
         }
     }
     assert_safe_input_directories(working_directory)?;
+    let working_dir_canon = fs::canonicalize(working_directory)
+        .map_err(|e| format!("failed resolving {}: {e}", working_directory.display()))?;
 
-    let existing = read_existing_workflow_input(&absolute_path)?;
+    let existing = read_existing_workflow_input(&absolute_path, &working_dir_canon)?;
     if let Some(ref prev) = existing
         && prev != prompt
     {
@@ -220,6 +262,7 @@ pub fn spill_workflow_prompt_to_file(
     }
 
     if existing.is_none() {
+        assert_safe_input_directories(working_directory)?;
         let temp_path = input_dir.join(format!("{digest}.{fmt}.{}.tmp", Uuid::new_v4()));
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -240,9 +283,15 @@ pub fn spill_workflow_prompt_to_file(
         }
         drop(temp_file);
 
+        if let Err(e) = assert_safe_input_directories(working_directory) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(e);
+        }
         if let Err(rename_err) = fs::rename(&temp_path, &absolute_path) {
             let _ = fs::remove_file(&temp_path);
-            let concurrent = read_existing_workflow_input(&absolute_path).ok().flatten();
+            let concurrent = read_existing_workflow_input(&absolute_path, &working_dir_canon)
+                .ok()
+                .flatten();
             if concurrent.as_deref() != Some(prompt) {
                 return Err(format!(
                     "failed finalizing workflow input file {}: {rename_err}",
@@ -254,7 +303,8 @@ pub fn spill_workflow_prompt_to_file(
         }
     }
 
-    let verified = open_safe_workflow_input(&absolute_path).map_err(|e| e.to_string())?;
+    let verified =
+        open_safe_workflow_input(&absolute_path, &working_dir_canon).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -281,4 +331,48 @@ pub fn spill_workflow_prompt_to_file(
         chars: char_count,
         format: fmt,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spill_rejects_oversized_existing_file_and_outside_real_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+
+        let prompt = "hello workflow";
+        let first = spill_workflow_prompt_to_file(prompt, &ws, Some("txt")).unwrap();
+        let second = spill_workflow_prompt_to_file(prompt, &ws, Some("txt")).unwrap();
+        assert_eq!(first.absolute_path, second.absolute_path);
+
+        let oversized = ws.join("oversized.txt");
+        let f = File::create(&oversized).unwrap();
+        f.set_len(WORKFLOW_MAX_PROMPT_BYTES + 1).unwrap();
+        drop(f);
+        let err = read_existing_workflow_input(&oversized, &ws_canon).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, "secret").unwrap();
+        let err = open_safe_workflow_input(&outside, &ws_canon).unwrap_err();
+        assert!(err.to_string().contains("outside"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let link = ws.join("link.txt");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let err = open_safe_workflow_input(&link, &ws_canon).unwrap_err();
+            assert!(err.to_string().contains("symbolic link"), "{err}");
+
+            let ws2 = tmp.path().join("ws2");
+            fs::create_dir_all(&ws2).unwrap();
+            std::os::unix::fs::symlink(tmp.path(), ws2.join(MODEL_SCRATCHPAD_DIRNAME)).unwrap();
+            let err = spill_workflow_prompt_to_file(prompt, &ws2, None).unwrap_err();
+            assert!(err.contains("symbolic link"), "{err}");
+        }
+    }
 }

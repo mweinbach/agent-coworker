@@ -6,8 +6,9 @@
 //! with explicit confirmation + `COWORK_DISABLE_NETWORK_TELEMETRY` checks before optional upload.
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,6 +21,7 @@ use cowork_config::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use url::{Host, Url};
 
 use super::local_logs::{
     DiagnosticsRedactionContext, LocalLogFileName, LocalLogger, redact_diagnostic_text,
@@ -35,6 +37,7 @@ const DIAGNOSTICS_DIR_NAME: &str = "diagnostics";
 const DIAGNOSTICS_FILE_PREFIX: &str = "cowork-diagnostics-";
 const LOG_TAIL_BYTES: usize = 64 * 1024;
 const MAX_BUNDLE_BYTES: usize = 5 * 1024 * 1024;
+const MAX_UPLOAD_RESPONSE_BYTES: usize = 64 * 1024;
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const PRIVATE_FILE_MODE: u32 = 0o600;
 
@@ -288,23 +291,10 @@ impl DiagnosticsService {
             opts.custom_flags(libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         let file = opts.open(&safe_path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            bail!("Diagnostics bundle is not a regular file.");
-        }
-        if meta.len() as usize > MAX_BUNDLE_BYTES {
-            bail!("Diagnostics bundle is too large to upload.");
-        }
+        let payload = read_bundle_payload(file, MAX_BUNDLE_BYTES)?;
 
-        let mut payload = String::new();
-        file.take(MAX_BUNDLE_BYTES as u64 + 1)
-            .read_to_string(&mut payload)?;
-
-        let client = reqwest::Client::builder()
-            .timeout(UPLOAD_TIMEOUT)
-            .build()
-            .context("Failed to initialize upload client")?;
-        let resp = client
+        let client = build_upload_client(&endpoint)?;
+        let mut resp = client
             .post(endpoint)
             .header("content-type", "application/json")
             .body(payload)
@@ -319,7 +309,7 @@ impl DiagnosticsService {
             );
         }
 
-        let parsed: Value = resp.json().await.unwrap_or(Value::Null);
+        let parsed = read_upload_response_json(&mut resp, MAX_UPLOAD_RESPONSE_BYTES).await;
         let diagnostic_id = parsed
             .get("diagnosticId")
             .or_else(|| parsed.get("id"))
@@ -366,7 +356,69 @@ impl DiagnosticsService {
     }
 }
 
-fn read_upload_url(env: &HashMap<String, String>) -> Option<url::Url> {
+fn read_bundle_payload(file: File, max_bytes: usize) -> Result<String> {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        bail!("Diagnostics bundle is not a regular file.");
+    }
+    if meta.len() > max_bytes as u64 {
+        bail!("Diagnostics bundle is too large to upload.");
+    }
+
+    let mut payload = String::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_string(&mut payload)?;
+    if payload.len() > max_bytes {
+        bail!("Diagnostics bundle is too large to upload.");
+    }
+    Ok(payload)
+}
+
+fn build_upload_client(endpoint: &Url) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(UPLOAD_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none());
+    if is_strict_loopback_url(endpoint) {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .context("Failed to initialize upload client")
+}
+
+async fn read_upload_response_json(resp: &mut reqwest::Response, max_bytes: usize) -> Value {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Value::Null;
+    }
+    let mut body = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len().saturating_add(chunk.len()) > max_bytes {
+                    return Value::Null;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return Value::Null,
+        }
+    }
+    serde_json::from_slice(&body).unwrap_or(Value::Null)
+}
+
+fn is_strict_loopback_url(parsed: &Url) -> bool {
+    match parsed.host() {
+        Some(Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
+        Some(Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+        None => false,
+    }
+}
+
+fn read_upload_url(env: &HashMap<String, String>) -> Option<Url> {
     let raw = env
         .get("COWORK_DIAGNOSTICS_UPLOAD_URL")
         .map(String::as_str)
@@ -374,11 +426,11 @@ fn read_upload_url(env: &HashMap<String, String>) -> Option<url::Url> {
     if raw.is_empty() {
         return None;
     }
-    let parsed = url::Url::parse(raw).ok()?;
-    if matches!(parsed.scheme(), "http" | "https") {
-        Some(parsed)
-    } else {
-        None
+    let parsed = Url::parse(raw).ok()?;
+    match parsed.scheme() {
+        "https" => Some(parsed),
+        "http" if is_strict_loopback_url(&parsed) => Some(parsed),
+        _ => None,
     }
 }
 
@@ -467,5 +519,139 @@ mod tests {
             parsed["crashReports"]["recentReportIds"],
             json!(["evt-abc-123"])
         );
+    }
+
+    #[test]
+    fn read_upload_url_requires_https_for_non_loopback_hosts() {
+        let parse = |raw: &str| {
+            let mut env = HashMap::new();
+            env.insert("COWORK_DIAGNOSTICS_UPLOAD_URL".to_string(), raw.to_string());
+            read_upload_url(&env)
+        };
+
+        for allowed in [
+            "https://diag.example.com/upload",
+            "https://localhost:8443/upload",
+            "http://127.0.0.1:8787/upload",
+            "http://[::1]:8787/upload",
+            "http://localhost:8787/upload",
+            "http://LOCALHOST:8787/upload",
+        ] {
+            assert!(parse(allowed).is_some(), "expected allowed: {allowed}");
+        }
+
+        for rejected in [
+            "",
+            "   ",
+            "http://diag.example.com/upload",
+            "http://127.0.0.2:8787/upload",
+            "http://0.0.0.0:8787/upload",
+            "http://localhost.example.com/upload",
+            "http://sub.localhost/upload",
+            "ftp://127.0.0.1/upload",
+            "not a url",
+        ] {
+            assert!(parse(rejected).is_none(), "expected rejected: {rejected}");
+        }
+    }
+
+    #[test]
+    fn read_bundle_payload_enforces_byte_limit() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("bundle.json");
+        let content = r#"{"ok":1234567890}"#;
+        fs::write(&path, content).unwrap();
+
+        let exact = File::open(&path).unwrap();
+        assert_eq!(read_bundle_payload(exact, content.len()).unwrap(), content);
+
+        let too_big = File::open(&path).unwrap();
+        let err = read_bundle_payload(too_big, content.len() - 1).unwrap_err();
+        assert!(err.to_string().contains("too large"));
+    }
+
+    #[tokio::test]
+    async fn upload_client_disables_redirects_and_caps_response_json() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let redirect = concat!(
+                "HTTP/1.1 302 Found\r\n",
+                "Location: http://127.0.0.1:1/nope\r\n",
+                "Content-Length: 0\r\n",
+                "Connection: close\r\n\r\n",
+            )
+            .to_string();
+            let ok_body = r#"{"id":"diag-123"}"#;
+            let ok_resp = format!(
+                concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Content-Type: application/json\r\n",
+                    "Content-Length: {}\r\n",
+                    "Connection: close\r\n\r\n{}",
+                ),
+                ok_body.len(),
+                ok_body,
+            );
+            let big_body = format!(r#"{{"id":"{}"}}"#, "a".repeat(48));
+            let chunked_big = format!(
+                concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Content-Type: application/json\r\n",
+                    "Transfer-Encoding: chunked\r\n",
+                    "Connection: close\r\n\r\n",
+                    "{:x}\r\n{}\r\n0\r\n\r\n",
+                ),
+                big_body.len(),
+                big_body,
+            );
+            let sized_big = format!(
+                concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Content-Type: application/json\r\n",
+                    "Content-Length: {}\r\n",
+                    "Connection: close\r\n\r\n{}",
+                ),
+                big_body.len(),
+                big_body,
+            );
+
+            for response in [redirect, ok_resp, chunked_big, sized_big] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let endpoint = Url::parse(&format!("http://{addr}/upload")).unwrap();
+        let client = build_upload_client(&endpoint).unwrap();
+
+        let redirect_resp = client.post(endpoint.clone()).send().await.unwrap();
+        assert_eq!(redirect_resp.status().as_u16(), 302);
+
+        let mut ok_resp = client.post(endpoint.clone()).send().await.unwrap();
+        assert_eq!(
+            read_upload_response_json(&mut ok_resp, 64).await,
+            json!({ "id": "diag-123" })
+        );
+
+        let mut chunked_resp = client.post(endpoint.clone()).send().await.unwrap();
+        assert_eq!(
+            read_upload_response_json(&mut chunked_resp, 32).await,
+            Value::Null
+        );
+
+        let mut sized_resp = client.post(endpoint).send().await.unwrap();
+        assert_eq!(
+            read_upload_response_json(&mut sized_resp, 32).await,
+            Value::Null
+        );
+
+        server.await.unwrap();
     }
 }

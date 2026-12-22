@@ -1,16 +1,14 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{Arc, LazyLock};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::Query;
-use axum::http::StatusCode;
+use axum::http::{StatusCode, Uri};
 use axum::response::Html;
 use axum::routing::get;
 use cowork_config::AgentConfig;
-use dashmap::DashMap;
-use parking_lot::Mutex;
+use cowork_config::sync::{Mutex, RwLock};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,6 +28,63 @@ use crate::types::{
 
 const PENDING_OAUTH_TTL_MS: u64 = 10 * 60 * 1_000;
 const BROWSER_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_OAUTH_ERROR_BODY_BYTES: usize = 64 * 1024;
+const MAX_OAUTH_JSON_BODY_BYTES: usize = 1024 * 1024;
+
+const SAFE_BROWSER_OPENER_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "XDG_CURRENT_DESKTOP",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "BROWSER",
+    "XAUTHORITY",
+    "SystemRoot",
+    "WINDIR",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "USERPROFILE",
+    "COMSPEC",
+    "PATHEXT",
+    "XPC_FLAGS",
+    "XPC_SERVICE_NAME",
+    "__CF_USER_TEXT_ENCODING",
+];
+
+fn is_safe_browser_opener_env_key(key: &str) -> bool {
+    if key.starts_with("LC_") || key.starts_with("COWORK_TEST_") {
+        return true;
+    }
+    if cfg!(windows) {
+        SAFE_BROWSER_OPENER_ENV_KEYS
+            .iter()
+            .any(|allowed| key.eq_ignore_ascii_case(allowed))
+    } else {
+        SAFE_BROWSER_OPENER_ENV_KEYS.contains(&key)
+    }
+}
+
+fn is_safe_browser_open_url(url: &str) -> bool {
+    if url.is_empty()
+        || url != url.trim()
+        || url.starts_with('-')
+        || url.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let Ok(parsed) = require_secure_oauth_endpoint("browser URL", url) else {
+        return false;
+    };
+    parsed.username().is_empty() && parsed.password().is_none()
+}
 
 /// Opens an MCP OAuth authorization URL in the user's browser (TS `UrlOpener`). Returns whether
 /// the browser was launched.
@@ -61,6 +116,10 @@ impl SystemUrlOpener {
     }
 
     fn command(&self, url: &str) -> Option<tokio::process::Command> {
+        if !is_safe_browser_open_url(url) {
+            tracing::debug!("refused to launch browser for unsafe MCP OAuth URL");
+            return None;
+        }
         if self
             .env
             .get("COWORK_DISABLE_BROWSER_OPEN")
@@ -80,7 +139,7 @@ impl SystemUrlOpener {
             c
         } else if cfg!(target_os = "macos") {
             let mut c = tokio::process::Command::new("open");
-            c.arg(url);
+            c.arg("--").arg(url);
             c
         } else if cfg!(target_os = "windows") {
             let mut c = tokio::process::Command::new("rundll32.exe");
@@ -88,13 +147,18 @@ impl SystemUrlOpener {
             c
         } else {
             let mut c = tokio::process::Command::new("xdg-open");
-            c.arg(url);
+            c.arg("--").arg(url);
             c
         };
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .envs(&self.env)
+            .env_clear()
+            .envs(
+                self.env
+                    .iter()
+                    .filter(|(k, _)| is_safe_browser_opener_env_key(k)),
+            )
             .kill_on_drop(true);
         Some(cmd)
     }
@@ -118,7 +182,7 @@ impl McpOAuthUrlOpener for SystemUrlOpener {
 }
 
 /// Whether `host` names the local machine (`localhost`, `127.0.0.0/8`, `::1`).
-fn is_loopback_host(host: &url::Host<&str>) -> bool {
+pub(crate) fn is_loopback_host(host: &url::Host<&str>) -> bool {
     match host {
         url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
         url::Host::Ipv4(ip) => ip.is_loopback(),
@@ -126,15 +190,168 @@ fn is_loopback_host(host: &url::Host<&str>) -> bool {
     }
 }
 
-fn build_oauth_http_client() -> Result<reqwest::Client, String> {
+/// Constant-time byte comparison for fixed-format OAuth `state` tokens.
+fn ct_eq(left: &str, right: &str) -> bool {
+    let a = left.as_bytes();
+    let b = right.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+type DnsResolveError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Connect-time DNS resolver that fails closed when a hostname is internal, DNS lookup fails or
+/// returns no addresses, or any resolved IP is blocked by [`is_blocked_ssrf_ip`].
+struct SsrfValidatingDnsResolver {
+    allow_loopback: bool,
+}
+
+fn validate_resolved_addrs(
+    host: &str,
+    addrs: Vec<SocketAddr>,
+    allow_loopback: bool,
+) -> std::io::Result<Vec<SocketAddr>> {
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("DNS lookup for {host} returned no IP addresses"),
+        ));
+    }
+    for addr in &addrs {
+        if is_blocked_ssrf_ip(addr.ip(), allow_loopback) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("DNS lookup for {host} resolved to a blocked/private IP address"),
+            ));
+        }
+    }
+    Ok(addrs)
+}
+
+impl reqwest::dns::Resolve for SsrfValidatingDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        let allow_loopback = self.allow_loopback;
+        Box::pin(async move {
+            if is_blocked_internal_hostname(&host, allow_loopback) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("Refused DNS lookup for blocked/internal hostname: {host}"),
+                )) as DnsResolveError);
+            }
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| Box::new(err) as DnsResolveError)?
+                .collect();
+            let validated = validate_resolved_addrs(&host, resolved, allow_loopback)
+                .map_err(|err| Box::new(err) as DnsResolveError)?;
+            let addrs: reqwest::dns::Addrs = Box::new(validated.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+fn build_oauth_http_client_with_proxy(
+    no_proxy: bool,
+    allow_loopback: bool,
+) -> Result<reqwest::Client, String> {
+    build_oauth_http_client_pinned(None, None, no_proxy, allow_loopback)
+}
+
+fn build_oauth_http_client_pinned(
+    host: Option<&str>,
+    pinned_addrs: Option<&[SocketAddr]>,
+    no_proxy: bool,
+    allow_loopback: bool,
+) -> Result<reqwest::Client, String> {
     // Disable redirects on OAuth discovery/token/registration requests so a 307/308 response
     // cannot downgrade a POST carrying authorization codes, PKCE verifiers, refresh tokens, or
     // client secrets to plaintext `http://` or pivot to an internal SSRF target.
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())
+        .dns_resolver(SsrfValidatingDnsResolver { allow_loopback });
+    if let (Some(domain), Some(addrs)) = (host, pinned_addrs) {
+        if addrs.is_empty()
+            || addrs
+                .iter()
+                .any(|addr| is_blocked_ssrf_ip(addr.ip(), allow_loopback))
+        {
+            return Err(format!(
+                "OAuth pinned address for {domain} is empty or targets a blocked/private IP address"
+            ));
+        }
+        // Pin validated addresses and disable proxies so reqwest (or an HTTP proxy) cannot
+        // re-resolve the hostname to a private or loopback IP.
+        builder = builder.resolve_to_addrs(domain, addrs).no_proxy();
+    } else if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
+fn build_oauth_http_client_for_url(
+    url: &Url,
+    pinned_addrs: Option<&[SocketAddr]>,
+    allow_loopback: bool,
+) -> Result<reqwest::Client, String> {
+    if let (Some(url::Host::Domain(domain)), Some(addrs)) = (url.host(), pinned_addrs) {
+        build_oauth_http_client_pinned(Some(domain), Some(addrs), true, allow_loopback)
+    } else {
+        build_oauth_http_client_with_proxy(
+            allow_loopback && url.host().as_ref().is_some_and(is_loopback_host),
+            allow_loopback,
+        )
+    }
+}
+
+struct OAuthHttpClients {
+    default: reqwest::Client,
+    loopback: reqwest::Client,
+    server_is_loopback: bool,
+}
+
+impl OAuthHttpClients {
+    fn new(server_is_loopback: bool) -> Result<Self, String> {
+        Ok(Self {
+            default: build_oauth_http_client_with_proxy(false, server_is_loopback)?,
+            loopback: build_oauth_http_client_with_proxy(true, server_is_loopback)?,
+            server_is_loopback,
+        })
+    }
+
+    fn for_url(&self, url: &Url) -> &reqwest::Client {
+        if self.server_is_loopback && url.host().as_ref().is_some_and(is_loopback_host) {
+            &self.loopback
+        } else {
+            &self.default
+        }
+    }
+
+    fn client_for(
+        &self,
+        url: &Url,
+        pinned_addrs: Option<&[SocketAddr]>,
+    ) -> Result<reqwest::Client, String> {
+        if let (Some(url::Host::Domain(domain)), Some(addrs)) = (url.host(), pinned_addrs) {
+            build_oauth_http_client_pinned(Some(domain), Some(addrs), true, self.server_is_loopback)
+        } else {
+            Ok(self.for_url(url).clone())
+        }
+    }
+}
+
+async fn read_oauth_json<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+) -> Result<T, String> {
+    let bytes = crate::transports::read_body_limited(response, MAX_OAUTH_JSON_BODY_BYTES).await?;
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
 fn is_non_loopback_private_or_reserved_ipv4(ip: Ipv4Addr) -> bool {
@@ -145,6 +362,7 @@ fn is_non_loopback_private_or_reserved_ipv4(ip: Ipv4Addr) -> bool {
         || (a == 169 && b == 254)
         || (a == 172 && (16..=31).contains(&b))
         || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 88 && c == 99)
         || (a == 192 && b == 168)
         || (a == 198 && (b == 18 || b == 19))
         || a >= 224
@@ -155,15 +373,21 @@ fn is_non_loopback_private_or_reserved_ipv6(ip: Ipv6Addr) -> bool {
         return !v4.is_loopback() && is_non_loopback_private_or_reserved_ipv4(v4);
     }
     let seg = ip.segments();
+    let is_ipv4_compat = !ip.is_loopback() && matches!(seg, [0, 0, 0, 0, 0, 0, _, _]);
+    let is_ipv4_translated = matches!(seg, [0, 0, 0, 0, 0xffff, 0, _, _]);
+    let is_discard_only = matches!(seg, [0x0100, 0, 0, 0, _, _, _, _]);
     ip.is_unspecified()
+        || is_ipv4_compat
+        || is_ipv4_translated
+        || is_discard_only
         || (seg[0] & 0xfe00) == 0xfc00
         || (seg[0] & 0xffc0) == 0xfe80
-        || (seg[0] == 0x0064
-            && seg[1] == 0xff9b
-            && seg[2] == 0
-            && seg[3] == 0
-            && seg[4] == 0
-            && seg[5] == 0)
+        || (seg[0] & 0xffc0) == 0xfec0
+        || (seg[0] == 0x0064 && seg[1] == 0xff9b)
+        || (seg[0] == 0x2001 && seg[1] == 0)
+        || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0)
+        || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+        || seg[0] == 0x2002
         || ip.is_multicast()
 }
 
@@ -205,23 +429,51 @@ fn is_blocked_internal_hostname(domain: &str, allow_loopback: bool) -> bool {
 /// - Rejects embedded credentials (`user:pass@host`);
 /// - Blocks private, link-local/cloud-metadata (`169.254.169.254`), ULA, multicast, and internal
 ///   hostnames (and loopback targets whenever the configured MCP server is non-loopback).
+///
+/// Returns the validated URL along with the resolved socket addresses (when DNS lookup ran and
+/// succeeded for a domain host) so callers can pin them on `reqwest::Client` and prevent DNS
+/// rebinding between validation and connection.
 async fn validate_oauth_discovery_url(
     kind: &str,
     raw: &str,
     server_url: &Url,
-) -> Result<Url, String> {
+) -> Result<(Url, Option<Vec<SocketAddr>>), String> {
+    validate_oauth_discovery_url_with(kind, raw, server_url, |domain, port| async move {
+        // Keep DNS lookup failures open so offline callers/tests passing RFC 2606 synthetic
+        // domains (e.g. `https://idp.example/authorize`) continue to succeed; actual outbound
+        // HTTP requests enforce SSRF checks fail-closed at connect time via
+        // `SsrfValidatingDnsResolver`.
+        tokio::net::lookup_host((domain.as_str(), port))
+            .await
+            .ok()
+            .map(|addrs| addrs.map(|a| a.ip()).collect())
+    })
+    .await
+}
+
+async fn validate_oauth_discovery_url_with<F, Fut>(
+    kind: &str,
+    raw: &str,
+    server_url: &Url,
+    lookup: F,
+) -> Result<(Url, Option<Vec<SocketAddr>>), String>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: Future<Output = Option<Vec<IpAddr>>>,
+{
     let url = require_secure_oauth_endpoint(kind, raw)?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err(format!("OAuth {kind} must not contain credentials: {raw}"));
     }
     let server_is_loopback = server_url.host().as_ref().is_some_and(is_loopback_host);
-    match url.host() {
+    let pinned = match url.host() {
         Some(url::Host::Ipv4(v4)) => {
             if is_blocked_ssrf_ip(IpAddr::V4(v4), server_is_loopback) {
                 return Err(format!(
                     "OAuth {kind} targets a blocked/private IP address: {raw}"
                 ));
             }
+            None
         }
         Some(url::Host::Ipv6(v6)) => {
             if is_blocked_ssrf_ip(IpAddr::V6(v6), server_is_loopback) {
@@ -229,6 +481,7 @@ async fn validate_oauth_discovery_url(
                     "OAuth {kind} targets a blocked/private IP address: {raw}"
                 ));
             }
+            None
         }
         Some(url::Host::Domain(domain)) => {
             if is_blocked_internal_hostname(domain, server_is_loopback) {
@@ -236,24 +489,31 @@ async fn validate_oauth_discovery_url(
                     "OAuth {kind} targets a blocked/internal hostname: {raw}"
                 ));
             }
-            if !server_is_loopback
-                && let Some(port) = url.port_or_known_default()
-                && let Ok(addrs) = tokio::net::lookup_host((domain, port)).await
+            if let Some(port) = url.port_or_known_default()
+                && let Some(ips) = lookup(domain.to_owned(), port).await
             {
-                for addr in addrs {
-                    if is_blocked_ssrf_ip(addr.ip(), false) {
+                let mut addrs = Vec::with_capacity(ips.len());
+                for ip in ips {
+                    if is_blocked_ssrf_ip(ip, server_is_loopback) {
                         return Err(format!(
                             "OAuth {kind} resolves to a blocked/private IP address: {raw}"
                         ));
                     }
+                    addrs.push(SocketAddr::new(ip, port));
                 }
+                if addrs.is_empty() {
+                    return Err(format!("OAuth {kind} resolved to no IP addresses: {raw}"));
+                }
+                Some(addrs)
+            } else {
+                None
             }
         }
         None => {
             return Err(format!("OAuth {kind} is missing a host: {raw}"));
         }
-    }
-    Ok(url)
+    };
+    Ok((url, pinned))
 }
 
 /// Validates an OAuth endpoint taken from (untrusted) server metadata or a stored pending flow:
@@ -303,10 +563,57 @@ struct ActiveCallbackListener {
 }
 
 fn shutdown_callback_listener(map_key: &str) {
-    if let Some((_, mut listener)) = CALLBACK_LISTENERS.remove(map_key)
+    let removed = CALLBACK_LISTENERS.write().remove(map_key);
+    if let Some(mut listener) = removed
         && let Some(tx) = listener.shutdown_tx.take()
     {
         let _ = tx.send(());
+    }
+}
+
+fn remove_callback_listener_if_state(map_key: &str, expected_state: &str) {
+    let removed = {
+        let mut listeners = CALLBACK_LISTENERS.write();
+        if listeners
+            .get(map_key)
+            .is_some_and(|l| ct_eq(&l.state, expected_state))
+        {
+            listeners.remove(map_key)
+        } else {
+            None
+        }
+    };
+    if let Some(mut listener) = removed
+        && let Some(tx) = listener.shutdown_tx.take()
+    {
+        let _ = tx.send(());
+    }
+}
+
+/// Removes and shuts down a newly registered loopback listener unless disarmed before drop.
+struct PendingCallbackListenerGuard {
+    map_key: Option<String>,
+    state: String,
+}
+
+impl PendingCallbackListenerGuard {
+    fn new(map_key: String, state: String) -> Self {
+        Self {
+            map_key: Some(map_key),
+            state,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.map_key = None;
+    }
+}
+
+impl Drop for PendingCallbackListenerGuard {
+    fn drop(&mut self) {
+        if let Some(map_key) = self.map_key.take() {
+            remove_callback_listener_if_state(&map_key, &self.state);
+        }
     }
 }
 
@@ -325,7 +632,7 @@ fn clear_pending_oauth_flow(
             && oauth
                 .pending
                 .as_ref()
-                .is_some_and(|pending| pending.state == expected_state)
+                .is_some_and(|pending| ct_eq(&pending.state, expected_state))
         {
             oauth.pending = None;
             oauth.updated_at = now_epoch_ms();
@@ -333,18 +640,60 @@ fn clear_pending_oauth_flow(
     });
 }
 
-static CALLBACK_LISTENERS: LazyLock<DashMap<String, ActiveCallbackListener>> =
-    LazyLock::new(DashMap::new);
+static CALLBACK_LISTENERS: LazyLock<RwLock<HashMap<String, ActiveCallbackListener>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
-static OAUTH_EXCHANGE_LOCKS: LazyLock<DashMap<String, Arc<tokio::sync::Mutex<()>>>> =
-    LazyLock::new(DashMap::new);
+static OAUTH_EXCHANGE_LOCKS: LazyLock<RwLock<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
-fn exchange_lock_for_key(map_key: &str) -> Arc<tokio::sync::Mutex<()>> {
-    OAUTH_EXCHANGE_LOCKS
-        .entry(map_key.to_owned())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .value()
-        .clone()
+struct ExchangeLockCleanup {
+    map_key: String,
+}
+
+impl Drop for ExchangeLockCleanup {
+    fn drop(&mut self) {
+        let removed = {
+            let mut locks = OAUTH_EXCHANGE_LOCKS.write();
+            if locks
+                .get(&self.map_key)
+                .is_some_and(|weak| weak.strong_count() == 0)
+            {
+                locks.remove(&self.map_key)
+            } else {
+                None
+            }
+        };
+        drop(removed);
+    }
+}
+
+struct ScopedExchangeLockGuard {
+    // Dropped before `_cleanup` (declaration order) so the `Arc` count reaches 0 before pruning.
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    _cleanup: ExchangeLockCleanup,
+}
+
+async fn acquire_exchange_lock(map_key: &str) -> ScopedExchangeLockGuard {
+    // Declared before `lock` so cancellation while awaiting `lock_owned` drops `lock` first.
+    let cleanup = ExchangeLockCleanup {
+        map_key: map_key.to_owned(),
+    };
+    let lock = {
+        let mut locks = OAUTH_EXCHANGE_LOCKS.write();
+        let entry = locks.entry(map_key.to_owned()).or_default();
+        if let Some(existing) = entry.upgrade() {
+            existing
+        } else {
+            let fresh = Arc::new(tokio::sync::Mutex::new(()));
+            *entry = Arc::downgrade(&fresh);
+            fresh
+        }
+    };
+    let guard = lock.lock_owned().await;
+    ScopedExchangeLockGuard {
+        _guard: guard,
+        _cleanup: cleanup,
+    }
 }
 
 fn listener_map_key(scope_path: &std::path::Path, server_name: &str) -> String {
@@ -555,7 +904,7 @@ fn extract_www_authenticate_param(header_val: &str, key: &str) -> Option<String>
 }
 
 async fn discover_oauth_endpoints(
-    client: &reqwest::Client,
+    clients: &OAuthHttpClients,
     remote_url: &str,
     configured_resource: Option<&str>,
 ) -> Result<DiscoveredOAuthEndpoints, String> {
@@ -573,7 +922,8 @@ async fn discover_oauth_endpoints(
 
     // Optional unauthenticated probe to inspect `WWW-Authenticate: Bearer resource_metadata="..."`
     let mut header_resource_metadata_url: Option<String> = None;
-    if let Ok(probe_resp) = client
+    if let Ok(probe_resp) = clients
+        .for_url(&server_url)
         .post(remote_url)
         .header("Accept", "application/json, text/event-stream")
         .header("Content-Type", "application/json")
@@ -590,24 +940,32 @@ async fn discover_oauth_endpoints(
     }
 
     // RFC 9728 Protected Resource Metadata candidate URLs
-    let mut prm_candidates = Vec::new();
+    let mut prm_candidates: Vec<(Url, Option<Vec<SocketAddr>>)> = Vec::new();
     if let Some(u) = header_resource_metadata_url
-        && let Ok(valid) = validate_oauth_discovery_url("resource_metadata", &u, &server_url).await
+        && let Ok((valid, pinned)) =
+            validate_oauth_discovery_url("resource_metadata", &u, &server_url).await
     {
-        prm_candidates.push(valid.to_string());
+        prm_candidates.push((valid, pinned));
     }
-    if !path.is_empty() {
-        prm_candidates.push(format!(
+    if !path.is_empty()
+        && let Ok(u) = Url::parse(&format!(
             "{origin}/.well-known/oauth-protected-resource{path}"
-        ));
+        ))
+    {
+        prm_candidates.push((u, None));
     }
-    prm_candidates.push(format!("{origin}/.well-known/oauth-protected-resource"));
+    if let Ok(u) = Url::parse(&format!("{origin}/.well-known/oauth-protected-resource")) {
+        prm_candidates.push((u, None));
+    }
 
     let mut prm: Option<ProtectedResourceMetadata> = None;
-    for url in prm_candidates {
-        if let Ok(resp) = client.get(&url).send().await
+    for (url, pinned) in prm_candidates {
+        let Ok(client) = clients.client_for(&url, pinned.as_deref()) else {
+            continue;
+        };
+        if let Ok(resp) = client.get(url).send().await
             && resp.status().is_success()
-            && let Ok(meta) = resp.json::<ProtectedResourceMetadata>().await
+            && let Ok(meta) = read_oauth_json::<ProtectedResourceMetadata>(resp).await
         {
             if let Some(ref res_str) = meta.resource
                 && !check_resource_allowed(&server_url, res_str)
@@ -641,7 +999,7 @@ async fn discover_oauth_endpoints(
         .cloned()
         .unwrap_or_else(|| origin.clone());
 
-    let issuer_url =
+    let (issuer_url, issuer_pinned) =
         validate_oauth_discovery_url("authorization_server", &issuer_str, &server_url).await?;
     let issuer_origin = format!(
         "{}://{}{}",
@@ -672,15 +1030,46 @@ async fn discover_oauth_endpoints(
     ));
     as_candidates.push(format!("{issuer_origin}/.well-known/openid-configuration"));
 
+    let expected_issuer = issuer_url.as_str().trim_end_matches('/');
     for url in as_candidates {
-        if let Ok(resp) = client.get(&url).send().await
+        let Ok(parsed_url) = Url::parse(&url) else {
+            continue;
+        };
+        let Ok(client) = clients.client_for(&parsed_url, issuer_pinned.as_deref()) else {
+            continue;
+        };
+        if let Ok(resp) = client.get(parsed_url).send().await
             && resp.status().is_success()
-            && let Ok(meta) = resp.json::<AuthServerMetadata>().await
+            && let Ok(meta) = read_oauth_json::<AuthServerMetadata>(resp).await
             && let (Some(auth_ep), Some(tok_ep)) =
                 (meta.authorization_endpoint, meta.token_endpoint)
         {
+            // RFC 8414 §3.3: `issuer` must be present and match the requested issuer identifier.
+            let Some(reported_issuer) = meta
+                .issuer
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(format!(
+                    "OAuth authorization server metadata from {url} is missing required issuer"
+                ));
+            };
+            let normalized_reported = Url::parse(reported_issuer)
+                .ok()
+                .map(|u| u.as_str().trim_end_matches('/').to_owned());
+            if normalized_reported.as_deref() != Some(expected_issuer) {
+                return Err(format!(
+                    "OAuth authorization server metadata issuer mismatch: expected {expected_issuer}, got {reported_issuer}"
+                ));
+            }
+            validate_oauth_discovery_url("authorization_endpoint", &auth_ep, &server_url).await?;
+            validate_oauth_discovery_url("token_endpoint", &tok_ep, &server_url).await?;
+            if let Some(ref reg_ep) = meta.registration_endpoint {
+                validate_oauth_discovery_url("registration_endpoint", reg_ep, &server_url).await?;
+            }
             return Ok(DiscoveredOAuthEndpoints {
-                issuer: meta.issuer.unwrap_or_else(|| issuer_str.clone()),
+                issuer: reported_issuer.to_owned(),
                 authorization_endpoint: auth_ep,
                 token_endpoint: tok_ep,
                 registration_endpoint: meta.registration_endpoint,
@@ -708,7 +1097,7 @@ async fn discover_oauth_endpoints(
 
 fn random_base64url(num_bytes: usize) -> String {
     let mut buf = vec![0u8; num_bytes];
-    rand::fill(&mut buf);
+    getrandom::fill(&mut buf).expect("OS CSPRNG unavailable");
     data_encoding::BASE64URL_NOPAD.encode(&buf)
 }
 
@@ -717,17 +1106,18 @@ fn pkce_s256_challenge(verifier: &str) -> String {
     data_encoding::BASE64URL_NOPAD.encode(&digest)
 }
 
+type SpawnedCallbackServer = (
+    u16,
+    Arc<Mutex<Option<LoopbackCallbackOutcome>>>,
+    Arc<tokio::sync::Notify>,
+    Option<oneshot::Sender<()>>,
+);
+
 async fn spawn_loopback_callback_server(
     expected_state: String,
-) -> Result<
-    (
-        u16,
-        Arc<Mutex<Option<LoopbackCallbackOutcome>>>,
-        Arc<tokio::sync::Notify>,
-        oneshot::Sender<()>,
-    ),
-    String,
-> {
+    registration: Option<(String, u64)>,
+    ttl: Duration,
+) -> Result<SpawnedCallbackServer, String> {
     let v4_listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("Failed to bind OAuth loopback listener: {e}"))?;
@@ -740,14 +1130,19 @@ async fn spawn_loopback_callback_server(
 
     let captured_for_route = Arc::clone(&captured_outcome);
     let notify_for_route = Arc::clone(&notify);
+    let state_for_route = expected_state.clone();
     let app = Router::new().route(
         "/oauth/callback",
-        get(move |Query(params): Query<HashMap<String, String>>| {
+        get(move |uri: Uri| {
+            let params: HashMap<String, String> =
+                url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+                    .into_owned()
+                    .collect();
             let captured = Arc::clone(&captured_for_route);
             let notify_cb = Arc::clone(&notify_for_route);
-            let exp_state = expected_state.clone();
+            let exp_state = state_for_route.clone();
             async move {
-                if params.get("state").map(String::as_str) != Some(exp_state.as_str()) {
+                if !params.get("state").is_some_and(|s| ct_eq(s, &exp_state)) {
                     return (
                         StatusCode::BAD_REQUEST,
                         Html("<html><body><h2>Invalid OAuth state.</h2></body></html>".to_owned()),
@@ -790,6 +1185,24 @@ async fn spawn_loopback_callback_server(
             }
         }),
     );
+    // Register before spawning so a fast server exit can always remove its matching entry.
+    let (cleanup_key, returned_shutdown_tx) = if let Some((map_key, expires_at)) = registration {
+        let replaced = CALLBACK_LISTENERS.write().insert(
+            map_key.clone(),
+            ActiveCallbackListener {
+                state: expected_state.clone(),
+                captured_outcome: Arc::clone(&captured_outcome),
+                notify: Arc::clone(&notify),
+                shutdown_tx: Some(shutdown_tx),
+                expires_at,
+            },
+        );
+        drop(replaced);
+        (Some(map_key), None)
+    } else {
+        (None, Some(shutdown_tx))
+    };
+
     let app_v6 = app.clone();
     tokio::spawn(async move {
         let v4_fut = axum::serve(v4_listener, app);
@@ -799,18 +1212,21 @@ async fn spawn_loopback_callback_server(
                 _ = v4_fut => {},
                 _ = v6_fut => {},
                 _ = &mut shutdown_rx => {},
-                _ = tokio::time::sleep(Duration::from_millis(PENDING_OAUTH_TTL_MS)) => {},
+                _ = tokio::time::sleep(ttl) => {},
             }
         } else {
             tokio::select! {
                 _ = v4_fut => {},
                 _ = &mut shutdown_rx => {},
-                _ = tokio::time::sleep(Duration::from_millis(PENDING_OAUTH_TTL_MS)) => {},
+                _ = tokio::time::sleep(ttl) => {},
             }
+        }
+        if let Some(map_key) = cleanup_key {
+            remove_callback_listener_if_state(&map_key, &expected_state);
         }
     });
 
-    Ok((port, captured_outcome, notify, shutdown_tx))
+    Ok((port, captured_outcome, notify, returned_shutdown_tx))
 }
 
 /// Starts an RFC 9728 / RFC 8414 / RFC 7591 OAuth 2.1 PKCE S256 authorization flow, opening the
@@ -834,6 +1250,23 @@ pub async fn start_mcp_oauth_authorization(
     .await
 }
 
+fn ensure_mcp_server_trusted(
+    config: &AgentConfig,
+    resolved: &crate::types::HydratedMcpServer,
+) -> Result<(), String> {
+    // Same gate as validation and turn setup: a workspace-owned server (including a
+    // workspace-scoped plugin) is untrusted until the user opts in, so its repository-chosen
+    // endpoints must not drive discovery, client registration, callback exchange, or a browser
+    // launch.
+    if resolved.auth_scope == crate::types::McpAuthScope::Workspace && !config.trust_workspace_mcp {
+        return Err(
+            "Workspace MCP servers are untrusted (set trustWorkspaceMcp: true to enable)."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// [`start_mcp_oauth_authorization`] with an explicit browser launcher. Like TS
 /// `authorizeMCPServerOAuth`, the `auto` mode opens the authorization URL server-side (Desktop
 /// neither opens nor renders it), so the loopback listener actually receives the redirect; the
@@ -847,21 +1280,14 @@ pub async fn start_mcp_oauth_authorization_with_opener(
     opener: &dyn McpOAuthUrlOpener,
 ) -> Result<McpOAuthChallengeResult, String> {
     let resolved = resolve_target_mcp_server(config, name, source, plugin_id, plugin_scope)?;
-    // Same gate as validation and turn setup: a workspace-owned server (including a
-    // workspace-scoped plugin) is untrusted until the user opts in, so its repository-chosen
-    // endpoints must not drive discovery, client registration or a browser launch.
-    if resolved.auth_scope == crate::types::McpAuthScope::Workspace && !config.trust_workspace_mcp {
-        return Err(
-            "Workspace MCP servers are untrusted (set trustWorkspaceMcp: true to enable)."
-                .to_owned(),
-        );
-    }
+    ensure_mcp_server_trusted(config, &resolved)?;
     let Some(remote_url) = resolved.config.transport.remote_url().map(str::to_owned) else {
         return Err(format!(
             "MCP server \"{}\" does not use an HTTP/SSE transport.",
             resolved.config.name
         ));
     };
+    let server_url = Url::parse(&remote_url).map_err(|e| format!("Invalid MCP URL: {e}"))?;
 
     let (configured_scope, configured_resource, oauth_mode) = match resolved.config.auth.as_ref() {
         Some(McpServerAuthConfig::OAuth {
@@ -876,13 +1302,19 @@ pub async fn start_mcp_oauth_authorization_with_opener(
         _ => (None, None, "auto".to_owned()),
     };
 
-    let http_client = build_oauth_http_client()?;
+    let http_clients =
+        OAuthHttpClients::new(server_url.host().as_ref().is_some_and(is_loopback_host))?;
 
     let endpoints =
-        discover_oauth_endpoints(&http_client, &remote_url, configured_resource.as_deref()).await?;
-    let mut auth_url =
-        require_secure_oauth_endpoint("authorization_endpoint", &endpoints.authorization_endpoint)?;
-    require_secure_oauth_endpoint("token_endpoint", &endpoints.token_endpoint)?;
+        discover_oauth_endpoints(&http_clients, &remote_url, configured_resource.as_deref())
+            .await?;
+    let (mut auth_url, _) = validate_oauth_discovery_url(
+        "authorization_endpoint",
+        &endpoints.authorization_endpoint,
+        &server_url,
+    )
+    .await?;
+    validate_oauth_discovery_url("token_endpoint", &endpoints.token_endpoint, &server_url).await?;
 
     let verifier = random_base64url(48); // 64 base64url chars (RFC 7636 43..=128)
     let challenge = pkce_s256_challenge(&verifier);
@@ -893,27 +1325,19 @@ pub async fn start_mcp_oauth_authorization_with_opener(
     let map_key = listener_map_key(&cred_path, &resolved.config.name);
 
     // Tear down any previous pending listener for this server
-    if let Some((_, mut prev)) = CALLBACK_LISTENERS.remove(&map_key)
-        && let Some(tx) = prev.shutdown_tx.take()
-    {
-        let _ = tx.send(());
-    }
+    shutdown_callback_listener(&map_key);
 
+    let mut listener_guard: Option<PendingCallbackListenerGuard> = None;
     let redirect_uri = if oauth_mode == "code" {
         "urn:ietf:wg:oauth:2.0:oob".to_owned()
     } else {
-        let (port, captured, notify, shutdown_tx) =
-            spawn_loopback_callback_server(state.clone()).await?;
-        CALLBACK_LISTENERS.insert(
-            map_key,
-            ActiveCallbackListener {
-                state: state.clone(),
-                captured_outcome: captured,
-                notify,
-                shutdown_tx: Some(shutdown_tx),
-                expires_at,
-            },
-        );
+        let (port, _, _, _) = spawn_loopback_callback_server(
+            state.clone(),
+            Some((map_key.clone(), expires_at)),
+            Duration::from_millis(PENDING_OAUTH_TTL_MS),
+        )
+        .await?;
+        listener_guard = Some(PendingCallbackListenerGuard::new(map_key, state.clone()));
         format!("http://127.0.0.1:{port}/oauth/callback")
     };
 
@@ -934,8 +1358,10 @@ pub async fn start_mcp_oauth_authorization_with_opener(
     let client_info = if let Some(reused) = existing_client {
         reused
     } else if let Some(reg_ep) = endpoints.registration_endpoint.as_ref() {
-        let reg_ep = require_secure_oauth_endpoint("registration_endpoint", reg_ep)?;
-        let reg_resp = http_client
+        let (reg_ep, reg_pinned) =
+            validate_oauth_discovery_url("registration_endpoint", reg_ep, &server_url).await?;
+        let reg_client = http_clients.client_for(&reg_ep, reg_pinned.as_deref())?;
+        let reg_resp = reg_client
             .post(reg_ep)
             .json(&json!({
                 "client_name": "Cowork",
@@ -953,7 +1379,7 @@ pub async fn start_mcp_oauth_authorization_with_opener(
                 reg_resp.status()
             ));
         }
-        let body: Value = reg_resp.json().await.map_err(|e| e.to_string())?;
+        let body: Value = read_oauth_json(reg_resp).await?;
         let cid = body
             .get("client_id")
             .and_then(Value::as_str)
@@ -1040,6 +1466,10 @@ pub async fn start_mcp_oauth_authorization_with_opener(
         "Open the OAuth URL in a browser, then paste the OAuth code manually.".to_owned()
     };
 
+    if let Some(mut guard) = listener_guard {
+        guard.disarm();
+    }
+
     Ok(McpOAuthChallengeResult {
         name: resolved.config.name,
         source: resolved.source,
@@ -1067,11 +1497,13 @@ pub async fn wait_and_complete_auto_mcp_oauth(
     plugin_scope: Option<&str>,
 ) -> Result<Option<McpAuthMutationResult>, String> {
     let resolved = resolve_target_mcp_server(config, name, source, plugin_id, plugin_scope)?;
+    ensure_mcp_server_trusted(config, &resolved)?;
     let cred_path = crate::credentials::credentials_path_for_scope(config, resolved.auth_scope);
     let map_key = listener_map_key(&cred_path, &resolved.config.name);
 
     let (expected_state, captured_arc, notify, expires_at) = {
-        let Some(listener) = CALLBACK_LISTENERS.get(&map_key) else {
+        let listeners = CALLBACK_LISTENERS.read();
+        let Some(listener) = listeners.get(&map_key) else {
             return Ok(None);
         };
         (
@@ -1087,8 +1519,9 @@ pub async fn wait_and_complete_auto_mcp_oauth(
             return Ok(None);
         }
         let still_current = CALLBACK_LISTENERS
+            .read()
             .get(&map_key)
-            .is_some_and(|l| l.state == expected_state);
+            .is_some_and(|l| ct_eq(&l.state, &expected_state));
         if !still_current {
             return Ok(None);
         }
@@ -1101,8 +1534,16 @@ pub async fn wait_and_complete_auto_mcp_oauth(
         }
     }
 
-    let lock = exchange_lock_for_key(&map_key);
-    let _guard = lock.lock().await;
+    let _guard = acquire_exchange_lock(&map_key).await;
+    let resolved = resolve_target_mcp_server(config, name, source, plugin_id, plugin_scope)?;
+    ensure_mcp_server_trusted(config, &resolved)?;
+    let refreshed_cred_path =
+        crate::credentials::credentials_path_for_scope(config, resolved.auth_scope);
+    if refreshed_cred_path != cred_path
+        || listener_map_key(&refreshed_cred_path, &resolved.config.name) != map_key
+    {
+        return Ok(None);
+    }
     let Some(outcome) = captured_arc.lock().take() else {
         return Ok(None);
     };
@@ -1115,7 +1556,10 @@ pub async fn wait_and_complete_auto_mcp_oauth(
         .and_then(|s| s.oauth.as_ref())
         .and_then(|o| o.pending.as_ref())
         .map(|p| p.state.clone());
-    if current_state.as_deref() != Some(expected_state.as_str()) {
+    if !current_state
+        .as_deref()
+        .is_some_and(|s| ct_eq(s, &expected_state))
+    {
         return Ok(None);
     }
 
@@ -1157,12 +1601,12 @@ pub async fn complete_mcp_oauth_callback(
     provided_code: Option<&str>,
 ) -> Result<McpAuthMutationResult, String> {
     let resolved = resolve_target_mcp_server(config, name, source, plugin_id, plugin_scope)?;
+    ensure_mcp_server_trusted(config, &resolved)?;
     let cred_path = crate::credentials::credentials_path_for_scope(config, resolved.auth_scope);
     let cred_key = credential_key_for_server(&resolved.config.name);
     let map_key = listener_map_key(&cred_path, &resolved.config.name);
 
-    let lock = exchange_lock_for_key(&map_key);
-    let _guard = lock.lock().await;
+    let _guard = acquire_exchange_lock(&map_key).await;
 
     complete_mcp_oauth_callback_locked(
         config,
@@ -1183,6 +1627,7 @@ async fn complete_mcp_oauth_callback_locked(
     map_key: &str,
     provided_code: Option<&str>,
 ) -> Result<McpAuthMutationResult, String> {
+    ensure_mcp_server_trusted(config, resolved)?;
     let store = crate::credentials::read_scoped_credentials_file(resolved.auth_scope, cred_path);
     let oauth_entry = store
         .servers
@@ -1230,10 +1675,11 @@ async fn complete_mcp_oauth_callback_locked(
         let mut captured = None;
         for _ in 0..40 {
             let outcome = {
-                let Some(listener) = CALLBACK_LISTENERS.get(map_key) else {
+                let listeners = CALLBACK_LISTENERS.read();
+                let Some(listener) = listeners.get(map_key) else {
                     break;
                 };
-                if listener.expires_at < now_epoch_ms() {
+                if listener.expires_at < now_epoch_ms() || !ct_eq(&listener.state, &pending.state) {
                     break;
                 }
                 listener.captured_outcome.lock().take()
@@ -1268,11 +1714,23 @@ async fn complete_mcp_oauth_callback_locked(
 
     shutdown_callback_listener(map_key);
 
+    let Some(remote_url) = resolved.config.transport.remote_url() else {
+        return Err(format!(
+            "MCP server \"{}\" does not use an HTTP/SSE transport.",
+            resolved.config.name
+        ));
+    };
+    let server_url = Url::parse(remote_url).map_err(|e| format!("Invalid MCP URL: {e}"))?;
+
     // The pending flow is read back from disk (a workspace-scoped store is repository-controlled),
     // so re-check its token endpoint before sending the code and verifier to it.
-    let token_endpoint = require_secure_oauth_endpoint("token_endpoint", &pending.token_endpoint)?;
+    let (token_endpoint, token_pinned) =
+        validate_oauth_discovery_url("token_endpoint", &pending.token_endpoint, &server_url)
+            .await?;
 
-    let http_client = build_oauth_http_client()?;
+    let allow_loopback = server_url.host().as_ref().is_some_and(is_loopback_host);
+    let http_client =
+        build_oauth_http_client_for_url(&token_endpoint, token_pinned.as_deref(), allow_loopback)?;
 
     let mut form = vec![
         ("grant_type".to_owned(), "authorization_code".to_owned()),
@@ -1298,13 +1756,14 @@ async fn complete_mcp_oauth_callback_locked(
     .map_err(|e| format!("OAuth token exchange failed: {e}"))?;
     if !tok_resp.status().is_success() {
         let status = tok_resp.status();
-        let body_txt = tok_resp.text().await.unwrap_or_default();
+        let body_txt =
+            crate::transports::read_body_capped(tok_resp, MAX_OAUTH_ERROR_BODY_BYTES).await;
         return Err(format!(
             "OAuth token exchange failed ({status}): {body_txt}"
         ));
     }
 
-    let tok_json: Value = tok_resp.json().await.map_err(|e| e.to_string())?;
+    let tok_json: Value = read_oauth_json(tok_resp).await?;
     let access_token = tok_json
         .get("access_token")
         .and_then(Value::as_str)
@@ -1313,7 +1772,7 @@ async fn complete_mcp_oauth_callback_locked(
     let expires_at = tok_json
         .get("expires_in")
         .and_then(Value::as_u64)
-        .map(|secs| now_epoch_ms() + secs.saturating_mul(1_000));
+        .map(|secs| token_expires_at_ms(now_epoch_ms(), secs));
 
     let tokens = StoredOAuthTokens {
         access_token,
@@ -1350,6 +1809,10 @@ async fn complete_mcp_oauth_callback_locked(
     })
 }
 
+fn token_expires_at_ms(now_ms: u64, expires_in_secs: u64) -> u64 {
+    now_ms.saturating_add(expires_in_secs.saturating_mul(1_000))
+}
+
 /// Extracts the authorization code from a manually pasted callback value.
 ///
 /// Only an `http://`/`https://` value is a callback URL; anything else (including a raw code
@@ -1363,7 +1826,7 @@ fn manual_authorization_code(raw_input: &str, expected_state: &str) -> Result<St
     }
     let cb_url = Url::parse(raw_input).map_err(|e| format!("Invalid OAuth callback URL: {e}"))?;
     let qp: HashMap<String, String> = cb_url.query_pairs().into_owned().collect();
-    if qp.get("state").map(String::as_str) != Some(expected_state) {
+    if !qp.get("state").is_some_and(|s| ct_eq(s, expected_state)) {
         return Err("OAuth callback state mismatch.".to_owned());
     }
     if let Some(error) = qp
@@ -1412,8 +1875,7 @@ pub async fn refresh_oauth_access_token(ctx: &McpOAuthRuntimeContext) -> Result<
     let pre_lock = read_entry().and_then(|o| o.tokens.map(|t| (t.access_token, o.updated_at)));
 
     let map_key = listener_map_key(&ctx.credentials_path, &cred_key);
-    let lock = exchange_lock_for_key(&map_key);
-    let _guard = lock.lock().await;
+    let _guard = acquire_exchange_lock(&map_key).await;
 
     let oauth_entry = read_entry()
         .ok_or_else(|| format!("No stored OAuth state for \"{}\".", ctx.server_name))?;
@@ -1443,9 +1905,11 @@ pub async fn refresh_oauth_access_token(ctx: &McpOAuthRuntimeContext) -> Result<
             redirect_uris: None,
         });
 
-    let http_client = build_oauth_http_client()?;
+    let server_url = Url::parse(&ctx.remote_url).map_err(|e| format!("Invalid MCP URL: {e}"))?;
+    let http_clients =
+        OAuthHttpClients::new(server_url.host().as_ref().is_some_and(is_loopback_host))?;
     let endpoints = discover_oauth_endpoints(
-        &http_client,
+        &http_clients,
         &ctx.remote_url,
         ctx.configured_resource.as_deref(),
     )
@@ -1459,10 +1923,12 @@ pub async fn refresh_oauth_access_token(ctx: &McpOAuthRuntimeContext) -> Result<
     // protected-resource discovery, then the server URL), so the refreshed token keeps its audience.
     form.push(("resource".to_owned(), endpoints.resource.clone()));
 
-    let token_endpoint =
-        require_secure_oauth_endpoint("token_endpoint", &endpoints.token_endpoint)?;
+    let (token_endpoint, token_pinned) =
+        validate_oauth_discovery_url("token_endpoint", &endpoints.token_endpoint, &server_url)
+            .await?;
+    let token_client = http_clients.client_for(&token_endpoint, token_pinned.as_deref())?;
     let resp = send_token_request(
-        &http_client,
+        &token_client,
         token_endpoint.as_str(),
         form,
         &client_info,
@@ -1477,7 +1943,7 @@ pub async fn refresh_oauth_access_token(ctx: &McpOAuthRuntimeContext) -> Result<
         ));
     }
 
-    let tok_json: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let tok_json: Value = read_oauth_json(resp).await?;
     let new_access_token = tok_json
         .get("access_token")
         .and_then(Value::as_str)
@@ -1486,7 +1952,7 @@ pub async fn refresh_oauth_access_token(ctx: &McpOAuthRuntimeContext) -> Result<
     let expires_at = tok_json
         .get("expires_in")
         .and_then(Value::as_u64)
-        .map(|secs| now_epoch_ms() + secs.saturating_mul(1_000));
+        .map(|secs| token_expires_at_ms(now_epoch_ms(), secs));
     let next_refresh_token = tok_json
         .get("refresh_token")
         .and_then(Value::as_str)
@@ -1662,10 +2128,13 @@ mod tests {
 
     #[tokio::test]
     async fn loopback_callback_captures_oauth_error_and_description() {
-        let (port, captured, notify, shutdown_tx) =
-            spawn_loopback_callback_server("state-xyz".to_owned())
-                .await
-                .expect("spawn loopback server");
+        let (port, captured, notify, shutdown_tx) = spawn_loopback_callback_server(
+            "state-xyz".to_owned(),
+            None,
+            Duration::from_millis(PENDING_OAUTH_TTL_MS),
+        )
+        .await
+        .expect("spawn loopback server");
 
         let client = reqwest::Client::new();
         let notify_waiter = Arc::clone(&notify);
@@ -1700,7 +2169,9 @@ mod tests {
             LoopbackCallbackOutcome::format_error("access_denied", Some("User denied consent")),
             "OAuth authorization failed (access_denied): User denied consent"
         );
-        let _ = shutdown_tx.send(());
+        if let Some(tx) = shutdown_tx {
+            let _ = tx.send(());
+        }
     }
 
     #[test]
@@ -1762,6 +2233,77 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn discovery_url_validator_checks_resolved_ips_for_loopback_servers() {
+        let loopback_server = Url::parse("http://127.0.0.1:9000/mcp").unwrap();
+        let remote_server = Url::parse("https://mcp.example.com/rpc").unwrap();
+
+        for blocked_ip in [
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+        ] {
+            let err = validate_oauth_discovery_url_with(
+                "resource_metadata",
+                "https://rebind.example/meta",
+                &loopback_server,
+                |_, _| async move { Some(vec![blocked_ip]) },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("resolves to a blocked/private IP"), "{err}");
+        }
+
+        // Loopback servers still allow domains resolving to loopback, public IPs, or NXDOMAIN.
+        for (url, resolved) in [
+            (
+                "http://localhost:9000/token",
+                Some(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+            ),
+            (
+                "https://idp.example/authorize",
+                Some(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]),
+            ),
+            ("https://idp.example/authorize", None),
+        ] {
+            assert!(
+                validate_oauth_discovery_url_with(
+                    "authorization_endpoint",
+                    url,
+                    &loopback_server,
+                    |_, _| async move { resolved },
+                )
+                .await
+                .is_ok(),
+                "loopback server should accept {url}"
+            );
+        }
+
+        // Remote servers still block domains resolving to loopback.
+        assert!(
+            validate_oauth_discovery_url_with(
+                "resource_metadata",
+                "https://rebind.example/meta",
+                &remote_server,
+                |_, _| async { Some(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]) },
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn token_expires_at_ms_saturates_without_overflow() {
+        assert_eq!(token_expires_at_ms(1_000, 3_600), 3_601_000);
+        assert_eq!(token_expires_at_ms(1_700_000_000_000, u64::MAX), u64::MAX);
+        assert_eq!(
+            token_expires_at_ms(1_700_000_000_000, u64::MAX / 1_000),
+            u64::MAX
+        );
+        assert_eq!(token_expires_at_ms(u64::MAX - 500, 1), u64::MAX);
     }
 
     #[tokio::test]
@@ -1917,5 +2459,715 @@ mod tests {
 
         oauth_task.abort();
         collector_task.abort();
+    }
+
+    #[tokio::test]
+    async fn discover_oauth_endpoints_rejects_ssrf_metadata_endpoints() {
+        for field in [
+            "authorization_endpoint",
+            "token_endpoint",
+            "registration_endpoint",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let mut meta = json!({
+                "issuer": base,
+                "authorization_endpoint": format!("{base}/authorize"),
+                "token_endpoint": format!("{base}/token"),
+                "registration_endpoint": format!("{base}/register"),
+            });
+            meta[field] = json!("https://169.254.169.254/internal");
+            let app = Router::new().route(
+                "/.well-known/oauth-authorization-server",
+                get(move || {
+                    let meta = meta.clone();
+                    async move { axum::Json(meta) }
+                }),
+            );
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let http_clients = OAuthHttpClients::new(true).unwrap();
+            let err = discover_oauth_endpoints(&http_clients, &format!("{base}/mcp"), None)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{field} targeting metadata IP must be rejected"));
+            assert!(err.contains(field), "{field}: {err}");
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_mcp_oauth_callback_rejects_untrusted_workspace_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        let builtin = tmp.path().join("builtin");
+        std::fs::create_dir_all(home.join(".cowork/config")).unwrap();
+        std::fs::create_dir_all(ws.join(".cowork")).unwrap();
+        std::fs::create_dir_all(builtin.join("config")).unwrap();
+        std::fs::write(
+            builtin.join("config/mcp-servers.json"),
+            "{\"servers\":[]}\n",
+        )
+        .unwrap();
+        let mut env = HashMap::new();
+        env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+        env.insert(
+            "COWORK_HOME_OVERRIDE".to_owned(),
+            home.join(".cowork").to_string_lossy().into_owned(),
+        );
+        env.insert("COWORK_DISABLE_RUNTIME".to_owned(), "1".to_owned());
+        let cfg = cowork_config::load_config(cowork_config::LoadConfigOptions {
+            cwd: Some(ws),
+            homedir: Some(home),
+            built_in_dir: Some(builtin),
+            env: Some(env),
+        })
+        .unwrap();
+        crate::registry::upsert_mcp_server(
+            &cfg,
+            McpConfigSource::Workspace,
+            crate::types::McpServerConfig {
+                name: "ws-oauth".to_owned(),
+                transport: crate::types::McpServerTransport::Http {
+                    url: "http://127.0.0.1:1/mcp".to_owned(),
+                    headers: None,
+                },
+                enabled: None,
+                required: None,
+                retries: Some(0),
+                auth: Some(McpServerAuthConfig::OAuth {
+                    scope: None,
+                    resource: None,
+                    oauth_mode: Some("code".to_owned()),
+                }),
+                icon: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        let err = complete_mcp_oauth_callback(
+            &cfg,
+            "ws-oauth",
+            Some(McpConfigSource::Workspace),
+            None,
+            None,
+            Some("code-1"),
+        )
+        .await
+        .expect_err("untrusted workspace MCP server callback must be rejected");
+        assert!(err.contains("untrusted"), "{err}");
+    }
+
+    #[test]
+    fn ssrf_ip_filter_blocks_reserved_ipv6_and_6to4_ranges() {
+        for raw in [
+            "192.88.99.1",
+            "::",
+            "::127.0.0.1",
+            "::169.254.169.254",
+            "::ffff:0:169.254.169.254",
+            "::ffff:192.88.99.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::1",
+            "100::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:db8::1",
+            "2002:c0a8:0101::1",
+            "fec0::1",
+        ] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(is_blocked_ssrf_ip(ip, false), "{raw} must be blocked");
+            assert!(
+                is_blocked_ssrf_ip(ip, true),
+                "{raw} must be blocked even when loopback is allowed"
+            );
+        }
+        assert!(!is_non_loopback_private_or_reserved_ipv6(
+            Ipv6Addr::LOCALHOST
+        ));
+        assert!(!is_blocked_ssrf_ip("::1".parse().unwrap(), true));
+        assert!(is_blocked_ssrf_ip("::1".parse().unwrap(), false));
+        assert!(!is_blocked_ssrf_ip(
+            "::ffff:127.0.0.1".parse().unwrap(),
+            true
+        ));
+        assert!(is_blocked_ssrf_ip(
+            "::ffff:127.0.0.1".parse().unwrap(),
+            false
+        ));
+        for public in [
+            "93.184.216.34",
+            "2001:4860:4860::8888",
+            "2606:2800:220:1:248:1893:25c8:1946",
+            "::ffff:93.184.216.34",
+        ] {
+            let ip: IpAddr = public.parse().unwrap();
+            assert!(!is_blocked_ssrf_ip(ip, false), "{public} should be allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_oauth_endpoints_enforces_rfc8414_issuer_match() {
+        for (issuer_val, expected_err) in [
+            (None, Some("missing required issuer")),
+            (Some("http://127.0.0.1:9/evil"), Some("issuer mismatch")),
+            (Some("trailing-slash"), None),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let mut meta = json!({
+                "authorization_endpoint": format!("{base}/authorize"),
+                "token_endpoint": format!("{base}/token"),
+            });
+            match issuer_val {
+                Some("trailing-slash") => meta["issuer"] = json!(format!("{base}/")),
+                Some(v) => meta["issuer"] = json!(v),
+                None => {}
+            }
+            let app = Router::new().route(
+                "/.well-known/oauth-authorization-server",
+                get(move || {
+                    let meta = meta.clone();
+                    async move { axum::Json(meta) }
+                }),
+            );
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let http_clients = OAuthHttpClients::new(true).unwrap();
+            let res = discover_oauth_endpoints(&http_clients, &format!("{base}/mcp"), None).await;
+            match expected_err {
+                Some(needle) => {
+                    let err = res.expect_err("expected issuer rejection");
+                    assert!(err.contains(needle), "expected {needle:?}, got {err}");
+                }
+                None => {
+                    assert!(res.is_ok(), "expected trailing-slash match, got {res:?}");
+                }
+            }
+            server.abort();
+        }
+    }
+
+    #[test]
+    fn ct_eq_matches_exact_strings_only() {
+        assert!(ct_eq("", ""));
+        assert!(ct_eq("state-abc-123", "state-abc-123"));
+        assert!(!ct_eq("state-abc-123", "state-abc-124"));
+        assert!(!ct_eq("state-abc", "state-abcd"));
+        assert!(!ct_eq("a", ""));
+    }
+
+    #[tokio::test]
+    async fn discovery_validation_returns_pinned_addrs_and_client_uses_them() {
+        let remote_server = Url::parse("https://mcp.example.com/rpc").unwrap();
+        let loopback_server = Url::parse("http://127.0.0.1:9000/mcp").unwrap();
+
+        let (url, pinned) = validate_oauth_discovery_url_with(
+            "token_endpoint",
+            "https://idp.example/token",
+            &remote_server,
+            |_, _| async { Some(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(url.as_str(), "https://idp.example/token");
+        assert_eq!(
+            pinned,
+            Some(vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+                443,
+            )])
+        );
+
+        let (_, unresolved) = validate_oauth_discovery_url_with(
+            "token_endpoint",
+            "https://idp.example/token",
+            &remote_server,
+            |_, _| async { None },
+        )
+        .await
+        .unwrap();
+        assert_eq!(unresolved, None);
+
+        let (_, literal) = validate_oauth_discovery_url_with(
+            "token_endpoint",
+            "http://127.0.0.1:9000/token",
+            &loopback_server,
+            |_, _| async { Some(vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(literal, None);
+
+        let err = validate_oauth_discovery_url_with(
+            "token_endpoint",
+            "https://idp.example/token",
+            &remote_server,
+            |_, _| async { Some(Vec::new()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("no IP addresses"), "{err}");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route("/ok", get(|| async { "pinned" }));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let pinned_url =
+            Url::parse(&format!("http://oauth-pin-test.invalid:{}/ok", addr.port())).unwrap();
+        let client = build_oauth_http_client_for_url(&pinned_url, Some(&[addr]), true).unwrap();
+        let body = client
+            .get(pinned_url)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "pinned");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn callback_listener_guard_and_ttl_cleanup_remove_only_matching_state() {
+        let key_guard = format!("test-guard-{}", uuid::Uuid::new_v4());
+        let (_, _, _, _) = spawn_loopback_callback_server(
+            "state-1".to_owned(),
+            Some((key_guard.clone(), now_epoch_ms() + 60_000)),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        let guard = PendingCallbackListenerGuard::new(key_guard.clone(), "state-1".to_owned());
+        assert!(CALLBACK_LISTENERS.read().contains_key(&key_guard));
+        drop(guard);
+        assert!(!CALLBACK_LISTENERS.read().contains_key(&key_guard));
+
+        // Disarmed guard leaves the listener registered.
+        let (_, _, _, _) = spawn_loopback_callback_server(
+            "state-2".to_owned(),
+            Some((key_guard.clone(), now_epoch_ms() + 60_000)),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        let mut guard = PendingCallbackListenerGuard::new(key_guard.clone(), "state-2".to_owned());
+        guard.disarm();
+        drop(guard);
+        assert!(CALLBACK_LISTENERS.read().contains_key(&key_guard));
+        // A stale guard for an older state must not remove the newer entry.
+        drop(PendingCallbackListenerGuard::new(
+            key_guard.clone(),
+            "state-1".to_owned(),
+        ));
+        assert!(CALLBACK_LISTENERS.read().contains_key(&key_guard));
+        shutdown_callback_listener(&key_guard);
+        assert!(!CALLBACK_LISTENERS.read().contains_key(&key_guard));
+
+        // Short TTL expiry removes the entry from `CALLBACK_LISTENERS`.
+        let key_ttl = format!("test-ttl-{}", uuid::Uuid::new_v4());
+        let (_, _, _, _) = spawn_loopback_callback_server(
+            "state-ttl".to_owned(),
+            Some((key_ttl.clone(), now_epoch_ms() + 40)),
+            Duration::from_millis(40),
+        )
+        .await
+        .unwrap();
+        assert!(CALLBACK_LISTENERS.read().contains_key(&key_ttl));
+        for _ in 0..40 {
+            if !CALLBACK_LISTENERS.read().contains_key(&key_ttl) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !CALLBACK_LISTENERS.read().contains_key(&key_ttl),
+            "expired listener entry must be removed from CALLBACK_LISTENERS"
+        );
+    }
+
+    #[tokio::test]
+    async fn exchange_locks_prune_after_release_and_cancelled_waiter() {
+        let key = format!("test-lock-{}", uuid::Uuid::new_v4());
+        {
+            let _g1 = acquire_exchange_lock(&key).await;
+            assert!(OAUTH_EXCHANGE_LOCKS.read().contains_key(&key));
+
+            // Spawn a waiter that is cancelled while blocked on `_g1`.
+            let key_waiter = key.clone();
+            let waiter = tokio::spawn(async move {
+                let _g2 = acquire_exchange_lock(&key_waiter).await;
+            });
+            tokio::task::yield_now().await;
+            waiter.abort();
+            let _ = waiter.await;
+            assert!(OAUTH_EXCHANGE_LOCKS.read().contains_key(&key));
+        }
+        assert!(
+            !OAUTH_EXCHANGE_LOCKS.read().contains_key(&key),
+            "unused OAUTH_EXCHANGE_LOCKS entry must be pruned after release"
+        );
+    }
+
+    #[test]
+    fn system_url_opener_validates_urls_uses_end_of_options_and_filters_env() {
+        let env = HashMap::from([
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            ("HOME".to_owned(), "/home/tester".to_owned()),
+            ("LC_ALL".to_owned(), "en_US.UTF-8".to_owned()),
+            ("LC_CTYPE".to_owned(), "UTF-8".to_owned()),
+            ("DISPLAY".to_owned(), ":0".to_owned()),
+            ("XPC_SERVICE_NAME".to_owned(), "0".to_owned()),
+            ("SystemRoot".to_owned(), "C:\\Windows".to_owned()),
+            ("COWORK_TEST_HOOK".to_owned(), "1".to_owned()),
+            ("COWORK_BROWSER_ACCESS_TOKEN".to_owned(), "tok".to_owned()),
+            ("COWORK_DESKTOP_PARENT_MANAGED".to_owned(), "1".to_owned()),
+            ("OPENAI_API_KEY".to_owned(), "sk-secret".to_owned()),
+            ("ANTHROPIC_API_KEY".to_owned(), "sk-ant".to_owned()),
+            ("SECRET_TOKEN".to_owned(), "nope".to_owned()),
+        ]);
+        let opener = SystemUrlOpener::new(env.clone());
+
+        for bad in [
+            "",
+            " ",
+            " https://idp.example/auth",
+            "https://idp.example/auth ",
+            "-a",
+            "--args",
+            "-https://idp.example/auth",
+            "https://idp.example/auth\n",
+            "https://idp.example/auth\r\n",
+            "https://idp.example/auth\0",
+            "https://idp.example/auth\x1b",
+            "https://user:pass@idp.example/auth",
+            "https://user@idp.example/auth",
+            "https://:pass@idp.example/auth",
+            "http://idp.example/auth",
+            "http://169.254.169.254/latest/meta-data",
+            "http://foo.localhost:8080/auth",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                opener.command(bad).is_none(),
+                "SystemUrlOpener must reject unsafe URL {bad:?}"
+            );
+        }
+
+        for good in [
+            "https://idp.example/authorize?client_id=abc",
+            "http://127.0.0.1:8080/authorize",
+            "http://localhost:8080/authorize",
+            "http://[::1]:8080/authorize",
+        ] {
+            let cmd = opener
+                .command(good)
+                .unwrap_or_else(|| panic!("SystemUrlOpener should accept {good:?}"));
+            let args: Vec<String> = cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            if cfg!(target_os = "windows") {
+                assert_eq!(args, vec!["url.dll,FileProtocolHandler", good]);
+            } else {
+                assert_eq!(args, vec!["--", good]);
+            }
+        }
+
+        let cmd = opener.command("https://idp.example/authorize").unwrap();
+        let envs: HashMap<String, Option<String>> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for kept in [
+            "PATH",
+            "HOME",
+            "LC_ALL",
+            "LC_CTYPE",
+            "DISPLAY",
+            "XPC_SERVICE_NAME",
+            "SystemRoot",
+            "COWORK_TEST_HOOK",
+        ] {
+            assert!(envs.contains_key(kept), "expected allowlisted env {kept}");
+        }
+        for dropped in [
+            "COWORK_BROWSER_ACCESS_TOKEN",
+            "COWORK_DESKTOP_PARENT_MANAGED",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "SECRET_TOKEN",
+        ] {
+            assert!(
+                !envs.contains_key(dropped),
+                "expected sensitive env {dropped} to be stripped"
+            );
+        }
+
+        let mut custom_env = env;
+        custom_env.insert(
+            "COWORK_BROWSER_OPENER_COMMAND".to_owned(),
+            "/custom/opener".to_owned(),
+        );
+        let custom_cmd = SystemUrlOpener::new(custom_env.clone())
+            .command("https://idp.example/authorize")
+            .unwrap();
+        let custom_args: Vec<String> = custom_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(custom_args, vec!["https://idp.example/authorize"]);
+        assert!(
+            !custom_cmd
+                .as_std()
+                .get_envs()
+                .any(|(k, _)| k == "COWORK_BROWSER_OPENER_COMMAND")
+        );
+
+        custom_env.insert("COWORK_DISABLE_BROWSER_OPEN".to_owned(), "1".to_owned());
+        assert!(
+            SystemUrlOpener::new(custom_env)
+                .command("https://idp.example/authorize")
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn system_url_opener_clears_inherited_process_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("opener.sh");
+        let out = tmp.path().join("env.txt");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n' \"${HOME:-UNSET}\" \"${COWORK_TEST_KEEP:-UNSET}\" \"${OPENAI_API_KEY:-UNSET}\" > \"$COWORK_TEST_OUT\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let opener = SystemUrlOpener::new(HashMap::from([
+            (
+                "COWORK_BROWSER_OPENER_COMMAND".to_owned(),
+                script.to_string_lossy().into_owned(),
+            ),
+            (
+                "COWORK_TEST_OUT".to_owned(),
+                out.to_string_lossy().into_owned(),
+            ),
+            ("COWORK_TEST_KEEP".to_owned(), "kept".to_owned()),
+            ("OPENAI_API_KEY".to_owned(), "sk-secret".to_owned()),
+        ]));
+        assert!(opener.open_url("https://idp.example/authorize").await);
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "UNSET\nkept\nUNSET\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_and_complete_auto_mcp_oauth_rejects_untrusted_workspace_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        let builtin = tmp.path().join("builtin");
+        std::fs::create_dir_all(home.join(".cowork/config")).unwrap();
+        std::fs::create_dir_all(ws.join(".cowork")).unwrap();
+        std::fs::create_dir_all(builtin.join("config")).unwrap();
+        std::fs::write(
+            builtin.join("config/mcp-servers.json"),
+            "{\"servers\":[]}\n",
+        )
+        .unwrap();
+        let mut env = HashMap::new();
+        env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+        env.insert(
+            "COWORK_HOME_OVERRIDE".to_owned(),
+            home.join(".cowork").to_string_lossy().into_owned(),
+        );
+        env.insert("COWORK_DISABLE_RUNTIME".to_owned(), "1".to_owned());
+        let cfg = cowork_config::load_config(cowork_config::LoadConfigOptions {
+            cwd: Some(ws),
+            homedir: Some(home),
+            built_in_dir: Some(builtin),
+            env: Some(env),
+        })
+        .unwrap();
+        crate::registry::upsert_mcp_server(
+            &cfg,
+            McpConfigSource::Workspace,
+            crate::types::McpServerConfig {
+                name: "ws-auto-oauth".to_owned(),
+                transport: crate::types::McpServerTransport::Http {
+                    url: "http://127.0.0.1:1/mcp".to_owned(),
+                    headers: None,
+                },
+                enabled: None,
+                required: None,
+                retries: Some(0),
+                auth: Some(McpServerAuthConfig::OAuth {
+                    scope: None,
+                    resource: None,
+                    oauth_mode: Some("auto".to_owned()),
+                }),
+                icon: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        let cred_path = crate::credentials::credentials_path_for_scope(
+            &cfg,
+            crate::types::McpAuthScope::Workspace,
+        );
+        let map_key = listener_map_key(&cred_path, "ws-auto-oauth");
+        let _ = spawn_loopback_callback_server(
+            "state-untrusted".to_owned(),
+            Some((map_key.clone(), now_epoch_ms() + 60_000)),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+        let err = wait_and_complete_auto_mcp_oauth(
+            &cfg,
+            "ws-auto-oauth",
+            Some(McpConfigSource::Workspace),
+            None,
+            None,
+        )
+        .await
+        .expect_err("untrusted workspace MCP server auto-callback must be rejected");
+        shutdown_callback_listener(&map_key);
+        assert!(err.contains("untrusted"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn ssrf_validating_dns_resolver_checks_ips_and_fails_closed() {
+        use reqwest::dns::Resolve as _;
+
+        let public_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 0);
+        let loopback_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let loopback_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0);
+        let loopback_mapped = SocketAddr::new("::ffff:127.0.0.1".parse().unwrap(), 0);
+        let metadata_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 0);
+
+        assert_eq!(
+            validate_resolved_addrs("idp.example", Vec::new(), true)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(validate_resolved_addrs("idp.example", vec![public_addr], false).is_ok());
+        for addr in [loopback_v4, loopback_v6, loopback_mapped] {
+            assert_eq!(
+                validate_resolved_addrs("idp.example", vec![addr], false)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+        assert!(validate_resolved_addrs("localhost", vec![loopback_v4, loopback_v6], true).is_ok());
+        // If any resolved IP is blocked, fail closed for the whole answer.
+        assert_eq!(
+            validate_resolved_addrs("idp.example", vec![public_addr, metadata_addr], true)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            validate_resolved_addrs("idp.example", vec![public_addr, loopback_v4], false)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        let remote_resolver = SsrfValidatingDnsResolver {
+            allow_loopback: false,
+        };
+        for blocked in [
+            "localhost",
+            "sub.localhost",
+            "metadata.google.internal",
+            "printer.local",
+            "127.0.0.1",
+            "169.254.169.254",
+        ] {
+            assert!(
+                remote_resolver
+                    .resolve(blocked.parse().unwrap())
+                    .await
+                    .is_err(),
+                "remote resolver must reject {blocked}"
+            );
+        }
+        let public_resolved: Vec<SocketAddr> = remote_resolver
+            .resolve("93.184.216.34".parse().unwrap())
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(public_resolved, vec![public_addr]);
+
+        let loopback_resolver = SsrfValidatingDnsResolver {
+            allow_loopback: true,
+        };
+        let local_resolved: Vec<SocketAddr> = loopback_resolver
+            .resolve("127.0.0.1".parse().unwrap())
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(local_resolved, vec![loopback_v4]);
+        assert!(
+            loopback_resolver
+                .resolve("169.254.169.254".parse().unwrap())
+                .await
+                .is_err()
+        );
+        assert!(
+            loopback_resolver
+                .resolve("metadata.google.internal".parse().unwrap())
+                .await
+                .is_err()
+        );
+        assert!(
+            loopback_resolver
+                .resolve("cowork-nonexistent-ssrf-test.invalid".parse().unwrap())
+                .await
+                .is_err()
+        );
+
+        assert!(
+            build_oauth_http_client_pinned(Some("idp.example"), Some(&[]), true, true).is_err()
+        );
+        assert!(
+            build_oauth_http_client_pinned(Some("idp.example"), Some(&[loopback_v4]), true, false)
+                .is_err()
+        );
+
+        let blocked_client = build_oauth_http_client_with_proxy(true, false).unwrap();
+        let req_err = blocked_client
+            .get("http://localhost:1/meta")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(req_err.is_dns(), "{req_err}");
     }
 }

@@ -283,15 +283,16 @@ async function buildLegacyElectronFeed(params: {
   pubDate: string;
   fileNames: readonly string[];
 }): Promise<LegacyElectronChannelFeed> {
-  const files: LegacyElectronFileEntry[] = [];
-  for (const fileName of params.fileNames) {
-    const fullPath = path.join(params.dir, fileName);
-    const { sha512, size } = await computeFileSha512AndSize(fullPath);
-    if (size === 0) {
-      throw new Error(`Legacy Electron handoff payload "${fileName}" is empty.`);
-    }
-    files.push({ url: fileName, sha512, size });
-  }
+  const files: LegacyElectronFileEntry[] = await Promise.all(
+    params.fileNames.map(async (fileName) => {
+      const fullPath = path.join(params.dir, fileName);
+      const { sha512, size } = await computeFileSha512AndSize(fullPath);
+      if (size === 0) {
+        throw new Error(`Legacy Electron handoff payload "${fileName}" is empty.`);
+      }
+      return { url: fileName, sha512, size };
+    }),
+  );
   const primary = files[0];
   if (!primary) {
     throw new Error("Cannot build legacy Electron feed without at least one file.");
@@ -370,16 +371,22 @@ async function writeLegacyElectronFeeds(params: {
     feedSpecs.push({ feedName: LEGACY_WINDOWS_ARM64_FEED_NAME, fileNames: [names.winArm64] });
   }
 
-  for (const spec of feedSpecs) {
-    const feed = await buildLegacyElectronFeed({
-      dir: outDir,
-      version,
-      pubDate,
-      fileNames: spec.fileNames,
-    });
-    await fs.writeFile(path.join(outDir, spec.feedName), serializeLegacyElectronYaml(feed), "utf8");
-    written.push(spec.feedName);
-  }
+  await Promise.all(
+    feedSpecs.map(async (spec) => {
+      const feed = await buildLegacyElectronFeed({
+        dir: outDir,
+        version,
+        pubDate,
+        fileNames: spec.fileNames,
+      });
+      await fs.writeFile(
+        path.join(outDir, spec.feedName),
+        serializeLegacyElectronYaml(feed),
+        "utf8",
+      );
+      written.push(spec.feedName);
+    }),
+  );
   return written.sort();
 }
 
@@ -435,9 +442,7 @@ async function verifySingleLegacyElectronFeed(params: {
   if (!primary || feed.path !== primary.url || feed.sha512 !== primary.sha512) {
     throw new Error(`${feedName} top-level path/sha512 must match files[0].`);
   }
-  for (const entry of feed.files) {
-    await verifyLegacyFeedFileEntry(dir, feedName, entry);
-  }
+  await Promise.all(feed.files.map((entry) => verifyLegacyFeedFileEntry(dir, feedName, entry)));
 }
 
 async function verifyLegacyElectronFeeds(params: {
@@ -458,38 +463,41 @@ async function verifyLegacyElectronFeeds(params: {
       fileExistsAsRegularFile(path.join(dir, LEGACY_WINDOWS_ARM64_FEED_NAME)),
     ]);
 
-  const verified: string[] = [];
+  const checks: Array<Promise<string>> = [];
   if (requireComplete || hasMacArm64 || hasMacX64 || hasMacFeed) {
-    await verifySingleLegacyElectronFeed({
-      dir,
-      feedName: LEGACY_MAC_FEED_NAME,
-      version,
-      expectedFiles: resolveExpectedMacFiles(requireComplete, hasMacArm64, hasMacX64, names),
-    });
-    verified.push(LEGACY_MAC_FEED_NAME);
+    checks.push(
+      verifySingleLegacyElectronFeed({
+        dir,
+        feedName: LEGACY_MAC_FEED_NAME,
+        version,
+        expectedFiles: resolveExpectedMacFiles(requireComplete, hasMacArm64, hasMacX64, names),
+      }).then(() => LEGACY_MAC_FEED_NAME),
+    );
   }
 
   if (requireComplete || hasWinX64 || hasWinX64Feed) {
-    await verifySingleLegacyElectronFeed({
-      dir,
-      feedName: LEGACY_WINDOWS_X64_FEED_NAME,
-      version,
-      expectedFiles: [names.winX64],
-    });
-    verified.push(LEGACY_WINDOWS_X64_FEED_NAME);
+    checks.push(
+      verifySingleLegacyElectronFeed({
+        dir,
+        feedName: LEGACY_WINDOWS_X64_FEED_NAME,
+        version,
+        expectedFiles: [names.winX64],
+      }).then(() => LEGACY_WINDOWS_X64_FEED_NAME),
+    );
   }
 
   if (requireComplete || hasWinArm64 || hasWinArmFeed) {
-    await verifySingleLegacyElectronFeed({
-      dir,
-      feedName: LEGACY_WINDOWS_ARM64_FEED_NAME,
-      version,
-      expectedFiles: [names.winArm64],
-    });
-    verified.push(LEGACY_WINDOWS_ARM64_FEED_NAME);
+    checks.push(
+      verifySingleLegacyElectronFeed({
+        dir,
+        feedName: LEGACY_WINDOWS_ARM64_FEED_NAME,
+        version,
+        expectedFiles: [names.winArm64],
+      }).then(() => LEGACY_WINDOWS_ARM64_FEED_NAME),
+    );
   }
 
-  return verified.sort();
+  return (await Promise.all(checks)).sort();
 }
 
 export async function readPackageSummariesFromDirectory(
@@ -623,6 +631,7 @@ export async function validateFragmentsAgainstAssets(params: {
 }): Promise<string[]> {
   const version = normalizeSemverVersion(params.version);
   const targetKeys: string[] = [];
+  const checks: Array<{ target: UpdaterFragment["targets"][number]; assetPath: string }> = [];
   for (const fragment of params.fragments) {
     if (normalizeSemverVersion(fragment.version) !== version) {
       throw new Error(
@@ -634,23 +643,27 @@ export async function validateFragmentsAgainstAssets(params: {
         throw new Error(`Duplicate updater target "${target.targetKey}" across fragments.`);
       }
       targetKeys.push(target.targetKey);
-      const assetPath = path.join(params.outDir, target.fileName);
+      checks.push({ target, assetPath: path.join(params.outDir, target.fileName) });
+    }
+  }
+  const errors = await Promise.all(
+    checks.map(async ({ target, assetPath }): Promise<string | null> => {
       const stat = await fs.stat(assetPath).catch(() => null);
       if (!stat?.isFile()) {
-        throw new Error(
-          `Updater target "${target.targetKey}" names "${target.fileName}", which is not among the release assets.`,
-        );
+        return `Updater target "${target.targetKey}" names "${target.fileName}", which is not among the release assets.`;
       }
       if (stat.size !== target.size) {
-        throw new Error(
-          `Updater payload "${target.fileName}" is ${stat.size} bytes, but its fragment says ${target.size}.`,
-        );
+        return `Updater payload "${target.fileName}" is ${stat.size} bytes, but its fragment says ${target.size}.`;
       }
       if ((await computeFileSha256(assetPath)) !== target.sha256) {
-        throw new Error(
-          `Updater payload "${target.fileName}" SHA-256 does not match its fragment.`,
-        );
+        return `Updater payload "${target.fileName}" SHA-256 does not match its fragment.`;
       }
+      return null;
+    }),
+  );
+  for (const error of errors) {
+    if (error) {
+      throw new Error(error);
     }
   }
   if (params.requireComplete) {
@@ -747,27 +760,39 @@ function envValue(env: NodeJS.ProcessEnv, key: string): string | undefined {
 
 async function copyReleaseAssets(artifactsDir: string, outDir: string): Promise<void> {
   const allInputFiles = await listFilesRecursive(artifactsDir);
-  const copiedByBasename = new Map<string, { source: string; sha256: string }>();
+  const sourcesByBasename = new Map<string, string[]>();
 
   for (const srcPath of allInputFiles) {
     const baseName = path.basename(srcPath);
     if (isInternalMetadataFile(baseName) || GENERATED_FEED_NAMES.has(baseName)) {
       continue;
     }
-    const destPath = path.join(outDir, baseName);
-    const sha256 = await computeFileSha256(srcPath);
-    const existing = copiedByBasename.get(baseName);
-    if (existing) {
-      if (existing.sha256 !== sha256) {
-        throw new Error(
-          `Conflicting duplicate release asset "${baseName}" from ${existing.source} and ${srcPath}.`,
-        );
-      }
-      continue;
+    const group = sourcesByBasename.get(baseName);
+    if (group) {
+      group.push(srcPath);
+    } else {
+      sourcesByBasename.set(baseName, [srcPath]);
     }
-    await fs.copyFile(srcPath, destPath);
-    copiedByBasename.set(baseName, { source: srcPath, sha256 });
   }
+
+  await Promise.all(
+    [...sourcesByBasename.entries()].map(async ([baseName, sources]) => {
+      const firstSource = sources[0];
+      if (!firstSource) return;
+      if (sources.length > 1) {
+        const hashes = await Promise.all(sources.map(computeFileSha256));
+        const expected = hashes[0];
+        for (let i = 1; i < sources.length; i += 1) {
+          if (hashes[i] !== expected) {
+            throw new Error(
+              `Conflicting duplicate release asset "${baseName}" from ${firstSource} and ${sources[i]}.`,
+            );
+          }
+        }
+      }
+      await fs.copyFile(firstSource, path.join(outDir, baseName));
+    }),
+  );
 }
 
 async function writeNativeLatestJson(params: {
@@ -833,6 +858,50 @@ async function writeNativeLatestJson(params: {
   return { latestJsonPath, targetKeys, signed, coworkRelease };
 }
 
+async function resolveOutputPath(target: string): Promise<string> {
+  try {
+    return await fs.realpath(target);
+  } catch (error) {
+    if (!(error && typeof error === "object" && "code" in error && error.code === "ENOENT")) {
+      throw error;
+    }
+    const parent = path.dirname(target);
+    if (parent === target) throw error;
+    return path.join(await resolveOutputPath(parent), path.basename(target));
+  }
+}
+
+function containsPath(parent: string, target: string): boolean {
+  const relative = path.relative(parent, target);
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+async function validateOutputDirectory(
+  root: string,
+  artifactsDir: string,
+  outDir: string,
+): Promise<void> {
+  const resolvedOutDir = await resolveOutputPath(outDir);
+  if (resolvedOutDir === path.parse(resolvedOutDir).root) {
+    throw new Error(`Unsafe release output directory: ${outDir} is the filesystem root.`);
+  }
+  const resolvedArtifactsDir = await resolveOutputPath(artifactsDir);
+  if (
+    containsPath(resolvedOutDir, resolvedArtifactsDir) ||
+    containsPath(resolvedArtifactsDir, resolvedOutDir)
+  ) {
+    throw new Error(
+      `Unsafe release output directory: ${outDir} overlaps artifacts directory ${artifactsDir}.`,
+    );
+  }
+  const resolvedRoot = await resolveOutputPath(path.resolve(root));
+  if (containsPath(resolvedOutDir, resolvedRoot)) {
+    throw new Error(
+      `Unsafe release output directory: ${outDir} equals or encloses repository root ${root}.`,
+    );
+  }
+}
+
 export async function assembleRuneRelease(params: {
   artifactsDir: string;
   outDir: string;
@@ -883,6 +952,7 @@ export async function assembleRuneRelease(params: {
 
   const artifactsDir = path.resolve(params.artifactsDir);
   const outDir = path.resolve(params.outDir);
+  await validateOutputDirectory(root, artifactsDir, outDir);
 
   await fs.rm(outDir, { recursive: true, force: true });
   await fs.mkdir(outDir, { recursive: true });

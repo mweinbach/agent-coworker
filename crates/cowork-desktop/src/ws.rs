@@ -18,20 +18,28 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::actions::{CoalescedDeltaChunk, StoreEvent};
 
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const MAX_RECONNECT_ATTEMPTS: u32 = 10;
 pub const BASE_RECONNECT_DELAY_MS: u64 = 500;
 pub const MAX_RECONNECT_DELAY_MS: u64 = 30_000;
 pub const MAX_QUEUED_REQUESTS: usize = 128;
+/// Largest frame and message accepted from a workspace server. A presentation preview or a
+/// 16 MiB artifact arrives base64-encoded in one message (about 21.4 MiB plus its JSON), which
+/// is over tungstenite's default 16 MiB frame limit, so that reply used to drop the connection.
+/// 40 MiB matches the limit `cowork-server` sets on its own side (`MAX_WS_FRAME_BYTES`) and
+/// still bounds what one message can make the app allocate.
+pub const MAX_INBOUND_MESSAGE_BYTES: usize = 40 * 1024 * 1024;
 const STREAM_DELTA_COALESCE_WINDOW: Duration = Duration::from_millis(8);
 
 /// Required WebSocket subprotocol string for `cowork-server`.
@@ -102,6 +110,11 @@ pub enum WsCommand {
         workspace_id: String,
         ws_url: String,
         browser_access_token: Option<String>,
+    },
+    /// A server start was requested: hold retryable requests for this workspace until
+    /// `ConnectWorkspace` (it is listening) or `DisconnectWorkspace` (it did not start).
+    AwaitWorkspace {
+        workspace_id: String,
     },
     DisconnectWorkspace {
         workspace_id: String,
@@ -262,9 +275,51 @@ struct PendingStreamDelta {
 
 enum WorkspaceActorMsg {
     SendRequest(QueuedRequest),
-    SendNotification { method: String, params: Value },
-    SendServerResponse { id: JsonRpcLiteId, result: Value },
+    SendNotification {
+        method: String,
+        params: Value,
+    },
+    SendServerResponse {
+        id: JsonRpcLiteId,
+        result: Value,
+    },
+    /// Another connection replaces this one (the server restarted). Retryable requests that
+    /// are still unanswered move there instead of failing.
+    HandOff(mpsc::UnboundedSender<WorkspaceActorMsg>),
     Disconnect,
+}
+
+/// Moves this connection's unanswered retryable requests to its replacement.
+fn hand_off_requests(
+    next: &mpsc::UnboundedSender<WorkspaceActorMsg>,
+    pending: &mut HashMap<String, InFlightRequest>,
+    queued: &mut VecDeque<QueuedRequest>,
+) {
+    let mut moved: Vec<QueuedRequest> = queued.drain(..).collect();
+    pending.retain(|_, req| {
+        if !req.retry_on_disconnect {
+            return true;
+        }
+        moved.push(QueuedRequest {
+            request_id: req.request_id,
+            method: std::mem::take(&mut req.method),
+            params: std::mem::take(&mut req.params),
+            timeout_ms: req.timeout_ms,
+            retry_on_disconnect: true,
+        });
+        false
+    });
+    moved.sort_by_key(|req| req.request_id);
+    for req in moved {
+        let _ = next.send(WorkspaceActorMsg::SendRequest(req));
+    }
+}
+
+/// Queues a request in the order it was made: requests handed off from a replaced connection
+/// can arrive after newer ones.
+fn queue_in_order(queued: &mut VecDeque<QueuedRequest>, req: QueuedRequest) {
+    let at = queued.partition_point(|other| other.request_id < req.request_id);
+    queued.insert(at, req);
 }
 
 fn emit_event(event_tx: &mpsc::UnboundedSender<StoreEvent>, wake: &EventWake, event: StoreEvent) {
@@ -303,6 +358,9 @@ async fn ws_manager_loop(
     wake: EventWake,
 ) {
     let mut actors: HashMap<String, mpsc::UnboundedSender<WorkspaceActorMsg>> = HashMap::new();
+    // Retryable requests made while a workspace's server is starting, before it has a
+    // connection to queue them on. An entry exists only between a start request and its outcome.
+    let mut awaiting: HashMap<String, VecDeque<QueuedRequest>> = HashMap::new();
     let mut next_epoch: u64 = 1;
 
     while let Some(cmd) = cmd_rx.recv().await {
@@ -312,12 +370,15 @@ async fn ws_manager_loop(
                 ws_url,
                 browser_access_token,
             } => {
-                if let Some(prev) = actors.remove(&workspace_id) {
-                    let _ = prev.send(WorkspaceActorMsg::Disconnect);
-                }
                 let epoch = next_epoch;
                 next_epoch = next_epoch.saturating_add(1);
                 let (actor_tx, actor_rx) = mpsc::unbounded_channel();
+                for req in awaiting.remove(&workspace_id).unwrap_or_default() {
+                    let _ = actor_tx.send(WorkspaceActorMsg::SendRequest(req));
+                }
+                if let Some(prev) = actors.remove(&workspace_id) {
+                    let _ = prev.send(WorkspaceActorMsg::HandOff(actor_tx.clone()));
+                }
                 actors.insert(workspace_id.clone(), actor_tx);
                 let tx = event_tx.clone();
                 let wk = wake.clone();
@@ -331,7 +392,24 @@ async fn ws_manager_loop(
                     wk,
                 ));
             }
+            WsCommand::AwaitWorkspace { workspace_id } => {
+                let live = actors
+                    .get(&workspace_id)
+                    .is_some_and(|actor| !actor.is_closed());
+                if !live {
+                    awaiting.entry(workspace_id).or_default();
+                }
+            }
             WsCommand::DisconnectWorkspace { workspace_id } => {
+                if let Some(mut held) = awaiting.remove(&workspace_id) {
+                    drain_queued_errors(
+                        &mut held,
+                        &event_tx,
+                        &wake,
+                        &workspace_id,
+                        "The workspace server did not start",
+                    );
+                }
                 if let Some(prev) = actors.remove(&workspace_id) {
                     let _ = prev.send(WorkspaceActorMsg::Disconnect);
                 } else {
@@ -363,8 +441,21 @@ async fn ws_manager_loop(
                     timeout_ms,
                     retry_on_disconnect,
                 };
-                if let Some(tx) = actors.get(&workspace_id) {
-                    if tx.send(WorkspaceActorMsg::SendRequest(req)).is_err() {
+                let unsent = match actors.get(&workspace_id) {
+                    Some(tx) => tx
+                        .send(WorkspaceActorMsg::SendRequest(req))
+                        .err()
+                        .map(|unsent| unsent.0),
+                    None => Some(WorkspaceActorMsg::SendRequest(req)),
+                };
+                let Some(WorkspaceActorMsg::SendRequest(req)) = unsent else {
+                    continue;
+                };
+                match awaiting.get_mut(&workspace_id) {
+                    Some(held) if retry_on_disconnect && held.len() < MAX_QUEUED_REQUESTS => {
+                        held.push_back(req);
+                    }
+                    _ => {
                         fail_disconnected_request(
                             &event_tx,
                             &wake,
@@ -373,8 +464,6 @@ async fn ws_manager_loop(
                             method,
                         );
                     }
-                } else {
-                    fail_disconnected_request(&event_tx, &wake, &workspace_id, request_id, method);
                 }
             }
             WsCommand::SendNotification {
@@ -525,7 +614,13 @@ async fn workspace_connection_actor(
             },
         );
 
-        let connect_fut = timeout(OPEN_TIMEOUT, connect_async(request));
+        let ws_config = WebSocketConfig::default()
+            .max_frame_size(Some(MAX_INBOUND_MESSAGE_BYTES))
+            .max_message_size(Some(MAX_INBOUND_MESSAGE_BYTES));
+        let connect_fut = timeout(
+            OPEN_TIMEOUT,
+            connect_async_with_config(request, Some(ws_config), false),
+        );
         tokio::pin!(connect_fut);
         let connect_res = loop {
             tokio::select! {
@@ -533,6 +628,11 @@ async fn workspace_connection_actor(
                 msg = msg_rx.recv() => {
                     match msg {
                         Some(WorkspaceActorMsg::Disconnect) | None => {
+                            stopped_intentionally = true;
+                            break None;
+                        }
+                        Some(WorkspaceActorMsg::HandOff(next)) => {
+                            hand_off_requests(&next, &mut HashMap::new(), &mut queued);
                             stopped_intentionally = true;
                             break None;
                         }
@@ -619,12 +719,12 @@ async fn workspace_connection_actor(
         let init_result = match init_outcome {
             HandshakeOutcome::Ready(res) => res,
             HandshakeOutcome::DisconnectedByClient => {
-                let _ = ws_stream.close(None).await;
+                let _ = timeout(CLOSE_TIMEOUT, ws_stream.close(None)).await;
                 stopped_intentionally = true;
                 break;
             }
             HandshakeOutcome::Failed(reason) => {
-                let _ = ws_stream.close(None).await;
+                let _ = timeout(CLOSE_TIMEOUT, ws_stream.close(None)).await;
                 match wait_for_reconnect(
                     &mut reconnect_attempt,
                     reason,
@@ -772,6 +872,10 @@ where
                         Some(WorkspaceActorMsg::Disconnect) | None => {
                             return HandshakeOutcome::DisconnectedByClient;
                         }
+                        Some(WorkspaceActorMsg::HandOff(next)) => {
+                            hand_off_requests(&next, &mut HashMap::new(), queued);
+                            return HandshakeOutcome::DisconnectedByClient;
+                        }
                         Some(other) => {
                             handle_offline_msg(other, queued, event_tx, waker, workspace_id);
                         }
@@ -895,7 +999,7 @@ where
 
     while let Some(req) = queued.pop_front() {
         if let Err((req, err)) = send_request_wire(&mut ws_stream, &mut pending, req).await {
-            if req.retry_on_disconnect && queued.len() < MAX_QUEUED_REQUESTS {
+            if req.retry_on_disconnect {
                 queued.push_front(req);
             } else {
                 fail_disconnected_request(
@@ -926,9 +1030,12 @@ where
             biased;
             msg = msg_rx.recv() => {
                 match msg {
-                    Some(WorkspaceActorMsg::Disconnect) | None => {
+                    msg @ (Some(WorkspaceActorMsg::Disconnect | WorkspaceActorMsg::HandOff(_)) | None) => {
                         flush_pending_delta(&mut pending_delta, event_tx, waker, workspace_id);
-                        let _ = ws_stream.close().await;
+                        if let Some(WorkspaceActorMsg::HandOff(next)) = msg {
+                            hand_off_requests(&next, &mut pending, queued);
+                        }
+                        let _ = timeout(CLOSE_TIMEOUT, ws_stream.close()).await;
                         requeue_or_fail_pending(
                             &mut pending,
                             queued,
@@ -941,7 +1048,7 @@ where
                     }
                     Some(WorkspaceActorMsg::SendRequest(req)) => {
                         if let Err((req, err)) = send_request_wire(&mut ws_stream, &mut pending, req).await {
-                            if req.retry_on_disconnect && queued.len() < MAX_QUEUED_REQUESTS {
+                            if req.retry_on_disconnect {
                                 queued.push_back(req);
                             } else {
                                 fail_disconnected_request(event_tx, waker, workspace_id, req.request_id, req.method);
@@ -1279,9 +1386,12 @@ fn requeue_or_fail_pending(
 ) {
     let mut items: Vec<InFlightRequest> = pending.drain().map(|(_, v)| v).collect();
     items.sort_by_key(|r| r.request_id);
+
+    let mut retryable = Vec::with_capacity(items.len());
+    let mut to_fail = Vec::new();
     for item in items {
-        if item.retry_on_disconnect && queued.len() < MAX_QUEUED_REQUESTS {
-            queued.push_back(QueuedRequest {
+        if item.retry_on_disconnect {
+            retryable.push(QueuedRequest {
                 request_id: item.request_id,
                 method: item.method,
                 params: item.params,
@@ -1289,21 +1399,34 @@ fn requeue_or_fail_pending(
                 retry_on_disconnect: true,
             });
         } else {
-            emit_event(
-                event_tx,
-                waker,
-                StoreEvent::WsResponse {
-                    workspace_id: workspace_id.to_string(),
-                    request_id: item.request_id,
-                    method: item.method,
-                    result: Err(WsRpcError {
-                        code: WsRpcError::DISCONNECTED,
-                        message: reason.to_string(),
-                        data: None,
-                    }),
-                },
-            );
+            to_fail.push((item.request_id, item.method));
         }
+    }
+
+    let existing = std::mem::take(queued);
+    for req in retryable.into_iter().chain(existing) {
+        if queued.len() < MAX_QUEUED_REQUESTS {
+            queued.push_back(req);
+        } else {
+            to_fail.push((req.request_id, req.method));
+        }
+    }
+
+    for (request_id, method) in to_fail {
+        emit_event(
+            event_tx,
+            waker,
+            StoreEvent::WsResponse {
+                workspace_id: workspace_id.to_string(),
+                request_id,
+                method,
+                result: Err(WsRpcError {
+                    code: WsRpcError::DISCONNECTED,
+                    message: reason.to_string(),
+                    data: None,
+                }),
+            },
+        );
     }
 }
 
@@ -1317,7 +1440,7 @@ fn handle_offline_msg(
     match msg {
         WorkspaceActorMsg::SendRequest(req) => {
             if req.retry_on_disconnect && queued.len() < MAX_QUEUED_REQUESTS {
-                queued.push_back(req);
+                queue_in_order(queued, req);
             } else {
                 fail_disconnected_request(
                     event_tx,
@@ -1340,7 +1463,9 @@ fn handle_offline_msg(
                 },
             );
         }
-        WorkspaceActorMsg::SendNotification { .. } | WorkspaceActorMsg::Disconnect => {}
+        WorkspaceActorMsg::SendNotification { .. }
+        | WorkspaceActorMsg::HandOff(_)
+        | WorkspaceActorMsg::Disconnect => {}
     }
 }
 
@@ -1431,6 +1556,10 @@ async fn wait_for_reconnect(
             msg = msg_rx.recv() => {
                 match msg {
                     Some(WorkspaceActorMsg::Disconnect) | None => {
+                        return ReconnectWaitOutcome::DisconnectedByClient;
+                    }
+                    Some(WorkspaceActorMsg::HandOff(next)) => {
+                        hand_off_requests(&next, &mut HashMap::new(), queued);
                         return ReconnectWaitOutcome::DisconnectedByClient;
                     }
                     Some(other) => handle_offline_msg(other, queued, event_tx, waker, workspace_id),
@@ -1630,6 +1759,201 @@ mod tests {
             );
             assert!(seen_methods.contains(&"initialized".to_string()));
             assert!(seen_methods.contains(&"thread/list".to_string()));
+        });
+    }
+
+    fn send_request(id: u64, method: &str, retry: bool) -> WsCommand {
+        WsCommand::SendRequest {
+            workspace_id: "ws-1".to_string(),
+            request_id: id,
+            method: method.to_string(),
+            params: json!({ "id": id }),
+            timeout_ms: Some(5000),
+            retry_on_disconnect: retry,
+        }
+    }
+
+    fn connect(ws_url: &str) -> WsCommand {
+        WsCommand::ConnectWorkspace {
+            workspace_id: "ws-1".to_string(),
+            ws_url: ws_url.to_string(),
+            browser_access_token: None,
+        }
+    }
+
+    fn await_workspace() -> WsCommand {
+        WsCommand::AwaitWorkspace {
+            workspace_id: "ws-1".to_string(),
+        }
+    }
+
+    /// The answers to these requests, in arrival order: `(request_id, error message)`.
+    async fn responses(
+        event_rx: &mut mpsc::UnboundedReceiver<StoreEvent>,
+        count: usize,
+    ) -> Vec<(u64, Result<Value, String>)> {
+        let mut seen = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while seen.len() < count {
+            match tokio::time::timeout_at(deadline, event_rx.recv()).await {
+                Ok(Some(StoreEvent::WsResponse {
+                    request_id, result, ..
+                })) => seen.push((request_id, result.map_err(|err| err.message))),
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        seen
+    }
+
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .unwrap()
+    }
+
+    /// A server that completes the handshake and answers every other request with `answer`, or
+    /// leaves it unanswered on `None`. Reports the ids it received.
+    #[allow(clippy::result_large_err)]
+    async fn spawn_answering_server(
+        answer: Option<Value>,
+    ) -> (String, mpsc::UnboundedReceiver<u64>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        let (seen_tx, seen_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let ws = accept_hdr_async(stream, |_: &Request, mut resp: Response| {
+                    resp.headers_mut().insert(
+                        "Sec-WebSocket-Protocol",
+                        HeaderValue::from_static(SUBPROTOCOL),
+                    );
+                    Ok(resp)
+                })
+                .await
+                .unwrap();
+                let (mut sink, mut stream) = ws.split();
+                while let Some(Ok(Message::Text(txt))) = stream.next().await {
+                    let val: Value = serde_json::from_str(&txt).unwrap();
+                    let result = match val["method"].as_str() {
+                        Some("initialize") => Some(json!({
+                            "serverInfo": { "name": "mock", "subprotocol": SUBPROTOCOL },
+                            "protocolVersion": "1.0",
+                            "transport": { "type": "websocket", "protocolMode": "jsonrpc" },
+                            "capabilities": { "experimentalApi": true, "toolRetryLineage": true },
+                        })),
+                        Some("initialized") | None => continue,
+                        Some(_) => {
+                            let _ = seen_tx.send(val["params"]["id"].as_u64().unwrap());
+                            answer.clone()
+                        }
+                    };
+                    if let Some(result) = result {
+                        let reply = json!({ "id": val["id"], "result": result });
+                        if sink.send(Message::text(reply.to_string())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        (ws_url, seen_rx)
+    }
+
+    #[test]
+    fn requests_made_while_the_server_starts_are_sent_in_order_once_it_connects() {
+        test_runtime().block_on(async {
+            let (ws_url, mut seen) = spawn_answering_server(Some(json!({}))).await;
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let cmd_tx = spawn_ws_manager(event_tx, None);
+            cmd_tx.send(send_request(1, "thread/list", true)).unwrap();
+            cmd_tx.send(await_workspace()).unwrap();
+            cmd_tx.send(send_request(2, "thread/start", true)).unwrap();
+            cmd_tx.send(send_request(3, "thread/read", false)).unwrap();
+            cmd_tx.send(send_request(4, "turn/start", true)).unwrap();
+            // Without a pending start, and for a request that may not be repeated, the
+            // failure is immediate.
+            let failed = responses(&mut event_rx, 2).await;
+            assert_eq!(failed[0].0, 1);
+            assert_eq!(failed[1].0, 3);
+            assert!(failed.iter().all(|(_, result)| result.is_err()));
+
+            cmd_tx.send(connect(&ws_url)).unwrap();
+            let mut answered = responses(&mut event_rx, 2).await;
+            answered.sort_by_key(|(id, _)| *id);
+            assert_eq!(answered, [(2, Ok(json!({}))), (4, Ok(json!({})))]);
+            assert_eq!((seen.recv().await, seen.recv().await), (Some(2), Some(4)));
+            cmd_tx.send(WsCommand::Shutdown).unwrap();
+        });
+    }
+
+    #[test]
+    fn requests_held_for_a_server_that_fails_to_start_report_the_failure() {
+        test_runtime().block_on(async {
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let cmd_tx = spawn_ws_manager(event_tx, None);
+            cmd_tx.send(await_workspace()).unwrap();
+            cmd_tx.send(send_request(1, "turn/start", true)).unwrap();
+            cmd_tx
+                .send(WsCommand::DisconnectWorkspace {
+                    workspace_id: "ws-1".to_string(),
+                })
+                .unwrap();
+            cmd_tx.send(send_request(2, "turn/start", true)).unwrap();
+            let failed = responses(&mut event_rx, 2).await;
+            assert_eq!(failed.len(), 2);
+            assert_eq!(
+                failed[0],
+                (1, Err("The workspace server did not start".to_string()))
+            );
+            assert_eq!(failed[1].0, 2);
+            cmd_tx.send(WsCommand::Shutdown).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_replaced_connection_hands_its_unanswered_requests_to_the_new_one() {
+        test_runtime().block_on(async {
+            let (silent_url, mut silent_seen) = spawn_answering_server(None).await;
+            let (ws_url, mut seen) = spawn_answering_server(Some(json!({}))).await;
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let cmd_tx = spawn_ws_manager(event_tx, None);
+            cmd_tx.send(connect(&silent_url)).unwrap();
+            cmd_tx.send(send_request(1, "thread/start", true)).unwrap();
+            cmd_tx.send(send_request(2, "turn/start", true)).unwrap();
+            assert_eq!(silent_seen.recv().await, Some(1));
+            assert_eq!(silent_seen.recv().await, Some(2));
+
+            cmd_tx.send(connect(&ws_url)).unwrap();
+            let mut answered = responses(&mut event_rx, 2).await;
+            answered.sort_by_key(|(id, _)| *id);
+            assert_eq!(answered, [(1, Ok(json!({}))), (2, Ok(json!({})))]);
+            assert_eq!((seen.recv().await, seen.recv().await), (Some(1), Some(2)));
+            cmd_tx.send(WsCommand::Shutdown).unwrap();
+        });
+    }
+
+    #[test]
+    fn accepts_a_message_larger_than_the_websocket_library_default() {
+        // Rendered slides arrive as base64 in one message.
+        let slides = "a".repeat(21 * 1024 * 1024);
+        assert!(slides.len() < MAX_INBOUND_MESSAGE_BYTES);
+        test_runtime().block_on(async {
+            let (ws_url, _seen) =
+                spawn_answering_server(Some(json!({ "slides": slides.clone() }))).await;
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let cmd_tx = spawn_ws_manager(event_tx, None);
+            cmd_tx.send(connect(&ws_url)).unwrap();
+            cmd_tx.send(send_request(1, "slides/read", true)).unwrap();
+            let answered = responses(&mut event_rx, 1).await;
+            let result = answered
+                .first()
+                .and_then(|(_, result)| result.as_ref().ok())
+                .expect("large message accepted");
+            assert_eq!(result["slides"].as_str().map(str::len), Some(slides.len()));
+            cmd_tx.send(WsCommand::Shutdown).unwrap();
         });
     }
 
@@ -2147,5 +2471,73 @@ mod tests {
             "stale reasoning chunk seq 55 must not be duplicated: {:?}",
             rt.feed.first()
         );
+    }
+
+    #[test]
+    fn requeue_or_fail_pending_preserves_order_and_bounds_queue() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let waker = EventWake::default();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let make_in_flight = |request_id: u64, retry_on_disconnect: bool| InFlightRequest {
+            request_id,
+            method: format!("m/{request_id}"),
+            params: json!({}),
+            timeout_ms: None,
+            retry_on_disconnect,
+            deadline,
+        };
+        let make_queued = |request_id: u64| QueuedRequest {
+            request_id,
+            method: format!("m/{request_id}"),
+            params: json!({}),
+            timeout_ms: None,
+            retry_on_disconnect: true,
+        };
+
+        let mut pending = HashMap::from([
+            ("3".to_string(), make_in_flight(3, true)),
+            ("1".to_string(), make_in_flight(1, true)),
+            ("2".to_string(), make_in_flight(2, false)),
+        ]);
+        let mut queued = VecDeque::from([make_queued(4), make_queued(5)]);
+
+        requeue_or_fail_pending(&mut pending, &mut queued, &event_tx, &waker, "ws-1", "lost");
+
+        assert!(pending.is_empty());
+        let ids: Vec<u64> = queued.iter().map(|r| r.request_id).collect();
+        assert_eq!(ids, vec![1, 3, 4, 5]);
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            StoreEvent::WsResponse {
+                request_id: 2,
+                result: Err(err),
+                ..
+            } if err.code == WsRpcError::DISCONNECTED
+        ));
+        assert!(event_rx.try_recv().is_err());
+
+        // When pending + queued exceeds MAX_QUEUED_REQUESTS, keep oldest and fail newest overflow.
+        let mut pending = HashMap::new();
+        for id in 1..=MAX_QUEUED_REQUESTS as u64 {
+            pending.insert(id.to_string(), make_in_flight(id, true));
+        }
+        let overflow_id = MAX_QUEUED_REQUESTS as u64 + 1;
+        let mut queued = VecDeque::from([make_queued(overflow_id)]);
+        requeue_or_fail_pending(&mut pending, &mut queued, &event_tx, &waker, "ws-1", "lost");
+        assert_eq!(queued.len(), MAX_QUEUED_REQUESTS);
+        assert_eq!(queued.front().unwrap().request_id, 1);
+        assert_eq!(
+            queued.back().unwrap().request_id,
+            MAX_QUEUED_REQUESTS as u64
+        );
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            StoreEvent::WsResponse {
+                request_id,
+                result: Err(err),
+                ..
+            } if request_id == overflow_id && err.code == WsRpcError::DISCONNECTED
+        ));
+        assert!(event_rx.try_recv().is_err());
     }
 }

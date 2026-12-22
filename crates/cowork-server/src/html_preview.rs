@@ -26,6 +26,52 @@ const PROCESS_GRACE_MS: u64 = 3_000;
 #[cfg(cowork_has_wkwebview)]
 const MAX_STDIN_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STDOUT_BYTES: usize = 32 * 1024 * 1024;
+const SAFE_HELPER_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "XPC_FLAGS",
+    "XPC_SERVICE_NAME",
+    "TERM",
+    "__CF_USER_TEXT_ENCODING",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "SystemRoot",
+    "WINDIR",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "USERPROFILE",
+    "COMSPEC",
+    "PATHEXT",
+];
+
+fn is_safe_helper_env_key(key: &str) -> bool {
+    if cfg!(windows) {
+        SAFE_HELPER_ENV_KEYS
+            .iter()
+            .any(|allowed| key.eq_ignore_ascii_case(allowed))
+    } else {
+        SAFE_HELPER_ENV_KEYS.contains(&key)
+    }
+}
+
+fn filter_helper_env<I>(vars: I) -> Vec<(String, String)>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    vars.into_iter()
+        .filter(|(k, _)| is_safe_helper_env_key(k))
+        .collect()
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -146,6 +192,82 @@ fn resolve_helper_exe() -> Option<PathBuf> {
     }
 }
 
+async fn kill_oversized_helper(child: &mut tokio::process::Child) -> String {
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+    "HTML preview response exceeded maximum size".to_owned()
+}
+
+async fn run_helper_io(
+    child: tokio::process::Child,
+    payload: Vec<u8>,
+    deadline: Duration,
+) -> Result<Vec<u8>, String> {
+    run_helper_io_with_limit(child, payload, deadline, MAX_STDOUT_BYTES).await
+}
+
+async fn run_helper_io_with_limit(
+    mut child: tokio::process::Child,
+    payload: Vec<u8>,
+    deadline: Duration,
+    max_stdout_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let stdin = child.stdin.take();
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "missing preview helper stdout".to_owned())?;
+    let io_fut = async move {
+        let write_fut = async move {
+            if let Some(mut stdin) = stdin {
+                stdin
+                    .write_all(&payload)
+                    .await
+                    .map_err(|e| format!("failed to write preview request: {e}"))?;
+                let _ = stdin.shutdown().await;
+                drop(stdin);
+            }
+            Ok::<(), String>(())
+        };
+        let read_fut = async move {
+            let mut out = Vec::new();
+            stdout
+                .take((max_stdout_bytes as u64).saturating_add(1))
+                .read_to_end(&mut out)
+                .await
+                .map_err(|e| format!("failed to read preview output: {e}"))?;
+            Ok::<Vec<u8>, String>(out)
+        };
+        tokio::pin!(write_fut);
+        tokio::pin!(read_fut);
+        let (write_res, read_res) = tokio::select! {
+            read_res = &mut read_fut => {
+                if let Ok(ref out) = read_res
+                    && out.len() > max_stdout_bytes
+                {
+                    return Err(kill_oversized_helper(&mut child).await);
+                }
+                (write_fut.await, read_res)
+            }
+            write_res = &mut write_fut => {
+                let read_res = read_fut.await;
+                (write_res, read_res)
+            }
+        };
+        if let Ok(ref out) = read_res
+            && out.len() > max_stdout_bytes
+        {
+            return Err(kill_oversized_helper(&mut child).await);
+        }
+        let _ = child.wait().await;
+        write_res?;
+        read_res
+    };
+    tokio::time::timeout(deadline, io_fut)
+        .await
+        .map_err(|_| "Timed out waiting for HTML preview helper".to_owned())?
+}
+
 /// [`HtmlPreviewBridge`] implementation backed by `cowork-server __html-preview`.
 #[derive(Debug, Default)]
 pub struct ServerHtmlPreviewBridge;
@@ -169,8 +291,10 @@ impl ServerHtmlPreviewBridge {
             .map_err(|_| "preview semaphore closed".to_owned())?;
 
         let payload = serde_json::to_vec(req).map_err(|e| e.to_string())?;
-        let mut child = Command::new(exe)
+        let child = Command::new(exe)
             .arg("__html-preview")
+            .env_clear()
+            .envs(filter_helper_env(std::env::vars()))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -178,33 +302,8 @@ impl ServerHtmlPreviewBridge {
             .spawn()
             .map_err(|e| format!("failed to spawn preview helper: {e}"))?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(&payload)
-                .await
-                .map_err(|e| format!("failed to write preview request: {e}"))?;
-            let _ = stdin.shutdown().await;
-        }
-
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "missing preview helper stdout".to_owned())?;
-
-        let deadline = Duration::from_millis(req.timeout_ms + PROCESS_GRACE_MS);
-        let read_fut = async move {
-            let mut out = Vec::new();
-            stdout
-                .take((MAX_STDOUT_BYTES as u64) + 1)
-                .read_to_end(&mut out)
-                .await
-                .map_err(|e| format!("failed to read preview output: {e}"))?;
-            let _ = child.wait().await;
-            Ok::<Vec<u8>, String>(out)
-        };
-        let raw = tokio::time::timeout(deadline, read_fut)
-            .await
-            .map_err(|_| "Timed out waiting for HTML preview helper".to_owned())??;
+        let deadline = Duration::from_millis(req.timeout_ms.saturating_add(PROCESS_GRACE_MS));
+        let raw = run_helper_io(child, payload, deadline).await?;
         if raw.len() > MAX_STDOUT_BYTES {
             return Err("HTML preview response exceeded maximum size".to_owned());
         }
@@ -265,5 +364,107 @@ impl HtmlPreviewBridge for ServerHtmlPreviewBridge {
             Ok(resp) => resp.heights,
             Err(_) => Vec::new(),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_helper_io_times_out_when_stdin_blocks() {
+        let child = Command::new("sh")
+            .args(["-c", "exec sleep 10"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sh");
+        // Exceeds the OS pipe buffer so stdin.write_all would block without a timeout.
+        let payload = vec![b'x'; 2 * 1024 * 1024];
+        let err = run_helper_io(child, payload, Duration::from_millis(250))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Timed out waiting for HTML preview helper");
+    }
+
+    #[tokio::test]
+    async fn run_helper_io_delivers_eof_and_reads_large_echo() {
+        let child = Command::new("sh")
+            .args(["-c", "exec cat"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sh");
+        let payload = vec![b'a'; 512 * 1024];
+        let out = run_helper_io(child, payload.clone(), Duration::from_secs(5))
+            .await
+            .expect("cat should finish after stdin EOF");
+        assert_eq!(out, payload);
+    }
+
+    #[tokio::test]
+    async fn run_helper_io_kills_child_when_stdout_exceeds_limit() {
+        let child = Command::new("sh")
+            .args([
+                "-c",
+                "trap '' PIPE; dd if=/dev/zero bs=1024 count=512 2>/dev/null; exec sleep 10",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sh");
+        let started = std::time::Instant::now();
+        let err = run_helper_io_with_limit(child, Vec::new(), Duration::from_secs(5), 64 * 1024)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "HTML preview response exceeded maximum size");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "oversized helper should be killed promptly instead of waiting for deadline: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn filter_helper_env_forwards_only_safe_allowlist() {
+        let input = [
+            ("PATH", "/usr/bin:/bin"),
+            ("HOME", "/Users/test"),
+            ("TMPDIR", "/tmp"),
+            ("LANG", "en_US.UTF-8"),
+            ("LC_ALL", "en_US.UTF-8"),
+            ("LC_CTYPE", "UTF-8"),
+            ("XPC_FLAGS", "0x0"),
+            ("__CF_USER_TEXT_ENCODING", "0x1F5:0:0"),
+            ("COWORK_BROWSER_ACCESS_TOKEN", "secret-token"),
+            ("COWORK_DESKTOP_PARENT_MANAGED", "1"),
+            ("OPENAI_API_KEY", "sk-secret"),
+            ("ANTHROPIC_API_KEY", "sk-ant-secret"),
+            ("CUSTOM_UNLISTED_VAR", "nope"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()));
+
+        let filtered = filter_helper_env(input);
+        let keys: Vec<&str> = filtered.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "PATH",
+                "HOME",
+                "TMPDIR",
+                "LANG",
+                "LC_ALL",
+                "LC_CTYPE",
+                "XPC_FLAGS",
+                "__CF_USER_TEXT_ENCODING",
+            ]
+        );
     }
 }

@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::sse::{build_http_client, post_json_sse};
+use crate::sse::{
+    build_http_client, client_for_endpoint, post_json_sse, validate_provider_endpoint_url,
+};
 use crate::transport::{
     ProviderStepRequest, ProviderStepResult, ProviderTransport, StreamEventCallback,
     ToolDefinition, candidate_continuation_splits,
@@ -29,11 +31,11 @@ const GOOGLE_COMPACTION_STEP_META_KEY: &str = "googleCompactionStep";
 const GOOGLE_COMPACTION_USAGE_META_KEY: &str = "googleCompactionUsage";
 const MAX_REJECTED_SYSTEM_INPUT_ENDPOINTS: usize = 512;
 
-static GOOGLE_SYSTEM_INPUT_REJECTED: OnceLock<parking_lot::RwLock<HashSet<String>>> =
+static GOOGLE_SYSTEM_INPUT_REJECTED: OnceLock<cowork_config::sync::RwLock<HashSet<String>>> =
     OnceLock::new();
 
-fn rejected_system_input_cache() -> &'static parking_lot::RwLock<HashSet<String>> {
-    GOOGLE_SYSTEM_INPUT_REJECTED.get_or_init(|| parking_lot::RwLock::new(HashSet::new()))
+fn rejected_system_input_cache() -> &'static cowork_config::sync::RwLock<HashSet<String>> {
+    GOOGLE_SYSTEM_INPUT_REJECTED.get_or_init(|| cowork_config::sync::RwLock::new(HashSet::new()))
 }
 
 fn system_input_cache_key(endpoint: &str, model_id: &str) -> String {
@@ -498,12 +500,14 @@ impl ProviderTransport for GoogleInteractionsTransport {
             .unwrap_or_else(|| {
                 crate::default_inference_base_url(cowork_config::ProviderName::Google)
             })
+            .trim()
             .trim_end_matches('/');
         let endpoint = if base_url.ends_with("/v1beta") || base_url.ends_with("/v1alpha") {
             format!("{base_url}/interactions")
         } else {
             format!("{base_url}/{DEFAULT_GOOGLE_API_VERSION}/interactions")
         };
+        validate_provider_endpoint_url(&endpoint).map_err(ProviderTransportError::protocol)?;
 
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -841,7 +845,7 @@ impl GoogleInteractionsTransport {
         budget: &StepBudget,
         sink: &mut S,
     ) -> Result<ProviderStepResult, ProviderTransportError> {
-        let client = self.client.clone();
+        let client = client_for_endpoint(endpoint, &self.client)?;
         let base_url = base_url.to_string();
         let endpoint = endpoint.to_string();
         let headers = headers.clone();
@@ -4172,11 +4176,18 @@ impl GoogleStreamState {
                 Some(GoogleSlotState::NativeTool {
                     role: ProviderNativeToolRole::Call,
                     arguments,
+                    arg_buffer,
                     ..
                 }),
                 _,
-            )
-            | (
+            ) => {
+                if arg_buffer.is_empty() {
+                    arguments.clone()
+                } else {
+                    parse_partial_json_object(arg_buffer)
+                }
+            }
+            (
                 _,
                 Some(ContentBlock::ProviderNativeTool {
                     role: ProviderNativeToolRole::Call,
@@ -4489,12 +4500,10 @@ impl GoogleStreamState {
                             id,
                             name,
                             role,
-                            arguments,
                             arg_buffer,
                             ..
                         }) => {
                             arg_buffer.push_str(chunk);
-                            *arguments = parse_partial_json_object(arg_buffer);
                             if *role == ProviderNativeToolRole::Call {
                                 emit(StreamEvent::ToolCallDelta {
                                     turn_id: self.turn_id.clone(),
@@ -6115,6 +6124,55 @@ mod interactions_wire_tests {
     }
 
     #[test]
+    fn native_tool_arguments_delta_defers_parsing_until_read_or_finalize() {
+        let mut state = GoogleStreamState::new("turn_native".into(), "gemini-2.5-pro".into());
+        let mut events = Vec::new();
+        for raw in [
+            json!({ "event_type": "interaction.start", "interaction": { "id": "inter_n" } }),
+            json!({
+                "event_type": "step.start",
+                "index": 0,
+                "step": { "type": "google_search_call", "id": "gs_1" }
+            }),
+            json!({
+                "event_type": "step.delta",
+                "index": 0,
+                "delta": { "type": "arguments_delta", "arguments": "{\"queries\":[\"a\"" }
+            }),
+            json!({
+                "event_type": "step.delta",
+                "index": 0,
+                "delta": { "type": "arguments_delta", "arguments": ",\"b\"]}" }
+            }),
+        ] {
+            let ev: GoogleSseEvent = serde_json::from_value(raw).unwrap();
+            state.handle_event(ev, &mut |e| events.push(e)).unwrap();
+        }
+        assert!(matches!(
+            state.slots.get(&0),
+            Some(GoogleSlotState::NativeTool { arguments, .. }) if arguments.is_empty()
+        ));
+        assert_eq!(
+            state.native_call_arguments("gs_1").get("queries"),
+            Some(&json!(["a", "b"]))
+        );
+
+        let stop_ev: GoogleSseEvent =
+            serde_json::from_value(json!({ "event_type": "step.stop", "index": 0 })).unwrap();
+        state
+            .handle_event(stop_ev, &mut |e| events.push(e))
+            .unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            StreamEvent::ToolCallEnd {
+                key,
+                arguments: Some(args),
+                ..
+            } if key == "gs_1" && args.get("queries") == Some(&json!(["a", "b"]))
+        )));
+    }
+
+    #[test]
     fn google_model_system_input_gate_matches_v1beta_gemini_4_plus_chat_models() {
         let v1beta = "https://generativelanguage.googleapis.com/v1beta/interactions";
         let v1alpha = "https://generativelanguage.googleapis.com/v1alpha/interactions";
@@ -6560,5 +6618,79 @@ mod interactions_wire_tests {
             json!([{ "type": "string" }, { "type": "integer" }])
         );
         assert_eq!(sanitized["properties"]["type"]["type"], "string");
+    }
+
+    #[tokio::test]
+    async fn google_stream_step_rejects_invalid_endpoints_and_accepts_loopback() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let app = axum::Router::new().route(
+            "/v1beta/interactions",
+            axum::routing::post(move || {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                async { (axum::http::StatusCode::UNAUTHORIZED, "reached") }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let transport = GoogleInteractionsTransport {
+            client: reqwest::Client::builder()
+                .use_rustls_tls()
+                .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
+                .build()
+                .unwrap(),
+        };
+        let make_req = |base_url: &str| ProviderStepRequest {
+            model_id: "gemini-3-flash-preview".into(),
+            base_url: Some(base_url.to_string()),
+            api_key: Some("goog-test-key".into()),
+            extra_headers: HashMap::new(),
+            system_prompt: String::new(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            authorized_tool_names: None,
+            provider_options: Map::new(),
+            continuation: None,
+            policy: cowork_inference::RequestPolicy {
+                timeout_ms: 2_000,
+                step_timeout_ms: 5_000,
+                max_attempts: 1,
+                base_delay_ms: 10,
+                max_retry_delay_ms: 50,
+            },
+            turn_id: "turn-endpoint-test".into(),
+        };
+
+        let userinfo_url = format!("http://user:pass@127.0.0.1:{port}");
+        let budget = StepBudget::new(5_000, None);
+        for bad in [
+            "http://api.example.com",
+            "http://127.0.0.2:8080",
+            userinfo_url.as_str(),
+            "https://user:pass@generativelanguage.googleapis.com",
+        ] {
+            let err = transport
+                .stream_step(make_req(bad), &budget, &mut |_| {})
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, None, "{bad}: {err:?}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let loopback_url = format!("http://127.0.0.1:{port}");
+        let err = transport
+            .stream_step(make_req(&loopback_url), &budget, &mut |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, Some(401), "{err:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
     }
 }

@@ -15,7 +15,7 @@ use crate::context::{
     assert_read_path_allowed, assert_write_path_allowed, lexical_tool_path,
     normalize_and_validate_args, resolve_tool_path,
 };
-use crate::mutation::{ExistingRead, StagedContent, with_file_mutation, with_file_mutation_staged};
+use crate::mutation::{ExistingRead, StagedContent, with_file_mutation_staged};
 use crate::text_codec::{
     LineEnding, TextEncoding, decode_text_buffer, detect_bom, detect_dominant_eol,
     encode_text_buffer, normalize_to_lf, replace_respecting_eol,
@@ -1123,27 +1123,37 @@ impl BuiltinTool for EditTool {
             assert_edit_file_size(&display, meta.len())?;
         }
 
-        let replacements = with_file_mutation(&target, ctx, "edit", move |snapshot| {
-            let prev_bytes = snapshot.bytes.ok_or_else(|| {
-                ToolError::Execution(format!(
-                    "File '{}' does not exist. Use the write tool to create new files.",
-                    display
-                ))
-            })?;
-            assert_edit_file_size(&display, prev_bytes.len() as u64)?;
-            let decoded = decode_text_buffer(&prev_bytes)?;
-            assert_edit_projection(&decoded.text, &old_string, &new_string, replace_all)?;
-            let (updated_lf, count) =
-                replace_respecting_eol(&decoded.text, &old_string, &new_string, replace_all)?;
-            let encoded = encode_text_buffer(&updated_lf, decoded.encoding, decoded.dominant_eol);
-            if encoded.len() as u64 > MAX_EDIT_FILE_BYTES {
-                return Err(ToolError::Execution(format!(
-                    "edit blocked: encoded result would be {} bytes (max {MAX_EDIT_FILE_BYTES}).",
-                    encoded.len()
-                )));
-            }
-            Ok((encoded, count))
-        })
+        let replacements = with_file_mutation_staged(
+            &target,
+            ctx,
+            "edit",
+            ExistingRead::Prefix(MAX_EDIT_FILE_BYTES as usize),
+            move |snapshot| {
+                let prev_bytes = snapshot.bytes.ok_or_else(|| {
+                    ToolError::Execution(format!(
+                        "File '{}' does not exist. Use the write tool to create new files.",
+                        display
+                    ))
+                })?;
+                if snapshot.bytes_truncated {
+                    assert_edit_file_size(&display, MAX_EDIT_FILE_BYTES + 1)?;
+                }
+                assert_edit_file_size(&display, prev_bytes.len() as u64)?;
+                let decoded = decode_text_buffer(&prev_bytes)?;
+                assert_edit_projection(&decoded.text, &old_string, &new_string, replace_all)?;
+                let (updated_lf, count) =
+                    replace_respecting_eol(&decoded.text, &old_string, &new_string, replace_all)?;
+                let encoded =
+                    encode_text_buffer(&updated_lf, decoded.encoding, decoded.dominant_eol);
+                if encoded.len() as u64 > MAX_EDIT_FILE_BYTES {
+                    return Err(ToolError::Execution(format!(
+                        "edit blocked: encoded result would be {} bytes (max {MAX_EDIT_FILE_BYTES}).",
+                        encoded.len()
+                    )));
+                }
+                Ok((StagedContent::Replace(encoded), count))
+            },
+        )
         .await?;
 
         Ok(ToolOutput::Text(format!(
@@ -1191,4 +1201,86 @@ fn assert_edit_projection(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{ApprovalDecisionRequest, ApprovalHandler};
+    use cowork_config::ProviderName;
+
+    struct GrowDuringApproval;
+
+    #[async_trait]
+    impl ApprovalHandler for GrowDuringApproval {
+        async fn approve_command(&self, _req: ApprovalDecisionRequest) -> Result<bool, String> {
+            Ok(true)
+        }
+
+        async fn approve_file_change(
+            &self,
+            path: &Path,
+            _reason: Option<&str>,
+        ) -> Result<bool, String> {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .and_then(|file| file.set_len(MAX_EDIT_FILE_BYTES + 1024))
+                .map_err(|e| e.to_string())?;
+            Ok(true)
+        }
+
+        async fn ask_user(
+            &self,
+            _question: &str,
+            _options: Option<Vec<String>>,
+        ) -> Result<String, String> {
+            Err("unexpected ask_user".to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_rejects_file_growing_past_limit_during_approval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let mut ctx = ToolExecutionContext::new_for_tests(
+            fs::canonicalize(&home).unwrap(),
+            fs::canonicalize(&ws).unwrap(),
+            ProviderName::Openai,
+            "gpt-5.4",
+        );
+        ctx.approval_handler = Some(Arc::new(GrowDuringApproval));
+
+        let file = ctx.working_directory.join("growing.txt");
+        fs::write(&file, "a").unwrap();
+
+        let err = EditTool
+            .execute(
+                json!({
+                    "filePath": "growing.txt",
+                    "oldString": "a",
+                    "newString": "b",
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                &ctx,
+            )
+            .await
+            .expect_err("oversized file after growth during approval");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, ToolError::Execution(_))
+                && msg.contains("edit blocked:")
+                && msg.contains(&format!("(max {MAX_EDIT_FILE_BYTES})")),
+            "unexpected error: {msg}"
+        );
+        assert_eq!(
+            fs::metadata(&file).unwrap().len(),
+            MAX_EDIT_FILE_BYTES + 1024
+        );
+    }
 }

@@ -73,25 +73,18 @@ function runAndExit(command: string, args: string[]): never {
   process.exit(result.status ?? 1);
 }
 
-function installPinnedRune(): never {
+function installPinnedRune(force: boolean): never {
   const pin = readPin();
   const cargo = resolveExecutable("cargo");
-  runAndExit(cargo, [
-    "install",
-    "--git",
-    pin.repo,
-    "--rev",
-    pin.rev,
-    "rune-cli",
-    "--locked",
-    "--force",
-  ]);
+  const args = ["install", "--git", pin.repo, "--rev", pin.rev, "rune-cli", "--locked"];
+  if (force) args.push("--force");
+  runAndExit(cargo, args);
 }
 
 if (import.meta.main) {
   const [sub, ...rest] = process.argv.slice(2);
   if (sub === "install") {
-    installPinnedRune();
+    installPinnedRune(rest.includes("--force"));
   }
   if (sub === "socket") {
     console.log(defaultInspectSocket());

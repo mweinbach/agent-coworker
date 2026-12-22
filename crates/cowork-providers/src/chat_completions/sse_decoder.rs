@@ -853,7 +853,7 @@ impl ChatCompletionsStreamAccumulator {
         content.extend(text_blocks.into_iter().flatten());
         content.extend(tool_blocks.into_iter().flatten());
 
-        let stop_reason = if has_tools {
+        let stop_reason = if has_tools && mapped_stop_reason != StopReason::Length {
             StopReason::ToolUse
         } else {
             mapped_stop_reason
@@ -892,5 +892,33 @@ impl ChatCompletionsStreamAccumulator {
             raw_events: self.raw_events,
             model_usages: Vec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finalize_preserves_length_stop_reason_when_tool_calls_present() {
+        for (finish_reason, expected) in [
+            ("length", StopReason::Length),
+            ("tool_calls", StopReason::ToolUse),
+            ("stop", StopReason::ToolUse),
+        ] {
+            let mut acc = ChatCompletionsStreamAccumulator::new(
+                ProviderName::Openai,
+                "gpt-5".to_owned(),
+                "turn-1".to_owned(),
+                false,
+                &[],
+            );
+            let frame = format!(
+                r#"{{"choices":[{{"index":0,"delta":{{"tool_calls":[{{"index":0,"id":"call_1","type":"function","function":{{"name":"read","arguments":"{{}}"}}}}]}},"finish_reason":"{finish_reason}"}}]}}"#
+            );
+            acc.push_data_frame(&frame, &mut |_| {}).unwrap();
+            let result = acc.finalize(&mut |_| {}).unwrap();
+            assert_eq!(result.assistant.stop_reason, Some(expected));
+        }
     }
 }

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_config::{AgentConfig, LoadConfigOptions, ProviderName, load_config};
 use cowork_harness::{
     AgentControl, AgentControlConfig, ChildTurnError, ChildTurnExecutor, ChildTurnInput,
@@ -20,7 +21,6 @@ use cowork_providers::{
 };
 use cowork_storage::{SessionDb, SessionDbOptions};
 use cowork_tools::{AgentControlBridge, ToolExecutionContext};
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -1193,4 +1193,330 @@ async fn turn_runner_exposes_profile_allowed_mcp_servers_to_read_only_roles() {
     assert!(!unprofiled.contains("served-by:"), "{unprofiled}");
 
     server_task.abort();
+}
+
+#[tokio::test]
+async fn code_mode_emits_nested_tool_calls_with_parent_links_denials_and_bounded_outputs() {
+    let mut iso = setup_env("harness-cm-nested-").await;
+    iso.cfg.provider = ProviderName::Openai;
+    iso.cfg.model = "gpt-5.4".to_owned();
+    iso.cfg.tool_calling.deferred_tool_search = true;
+    iso.cfg.tool_calling.code_mode = true;
+    iso.cfg.tool_calling.strategy = cowork_config::ToolCallingStrategy::Harness;
+
+    let big_content = format!("{}\n", "a".repeat(600)).repeat(200);
+    fs::write(iso.ws.join("big.txt"), &big_content).unwrap();
+    fs::write(iso.ws.join("note.txt"), "hello nested\n").unwrap();
+
+    let outside_dir = tempfile::Builder::new()
+        .prefix("harness-cm-outside-")
+        .tempdir_in(test_temp_base())
+        .unwrap();
+    let outside_file = outside_dir.path().join("secret.txt");
+    fs::write(&outside_file, "top-secret").unwrap();
+    let outside_quoted =
+        serde_json::to_string(&outside_file.to_string_lossy().to_string()).unwrap();
+
+    let observed_len = Arc::new(Mutex::new(None::<u64>));
+    let observed_len_ref = Arc::clone(&observed_len);
+
+    let script_one = format!(
+        r#"
+        const found = await tools.search("read");
+        const small = await tools.read({{ filePath: "note.txt" }});
+        const big = await tools.call("read", {{ filePath: "big.txt", limit: 500 }});
+        let denied = false;
+        try {{ await tools.read({{ filePath: {outside_quoted} }}); }} catch {{ denied = true; }}
+        let missing = false;
+        try {{ await tools.read({{ filePath: "does-not-exist.txt" }}); }} catch {{ missing = true; }}
+        return {{ found: found.tools.length, smallLen: String(small).length, bigLen: String(big).length, denied, missing }};
+        "#
+    );
+
+    let transport = Arc::new(QueueTransport::new(vec![
+        Box::new(move |_req| {
+            Ok(ProviderStepResult {
+                assistant: assistant_msg(vec![
+                    ContentBlock::ToolCall {
+                        id: "tc_sync".to_owned(),
+                        name: "codeMode".to_owned(),
+                        arguments: serde_json::from_value(json!({ "code": script_one })).unwrap(),
+                        partial_json: None,
+                        provider_meta: ProviderOpaqueMeta::default(),
+                    },
+                    ContentBlock::ToolCall {
+                        id: "tc_cell".to_owned(),
+                        name: "codeMode".to_owned(),
+                        arguments: serde_json::from_value(json!({
+                            "yieldMs": 0,
+                            "code": r#"return await tools.glob("*.txt");"#
+                        }))
+                        .unwrap(),
+                        partial_json: None,
+                        provider_meta: ProviderOpaqueMeta::default(),
+                    },
+                ]),
+                persisted_assistant: None,
+                usage: TurnUsage::default(),
+                continuation: None,
+                raw_events: Vec::new(),
+                model_usages: Vec::new(),
+            })
+        }),
+        Box::new(move |req| {
+            let tool_msg = req
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == MessageRole::Tool)
+                .expect("tool result message");
+            let ContentBlock::ToolResult {
+                structured_meta: Some(ref first_val),
+                ..
+            } = tool_msg.content[0]
+            else {
+                panic!("expected first tool result");
+            };
+            assert_eq!(first_val["denied"], true);
+            assert_eq!(first_val["missing"], true);
+            *observed_len_ref.lock() = first_val["bigLen"].as_u64();
+
+            let ContentBlock::ToolResult {
+                structured_meta: Some(ref cell_val),
+                ..
+            } = tool_msg.content[1]
+            else {
+                panic!("expected cell tool result");
+            };
+            if cell_val["status"] == "running" {
+                Ok(ProviderStepResult {
+                    assistant: assistant_msg(vec![ContentBlock::ToolCall {
+                        id: "tc_wait".to_owned(),
+                        name: "codeModeWait".to_owned(),
+                        arguments: serde_json::from_value(json!({
+                            "cellId": cell_val["cellId"]
+                        }))
+                        .unwrap(),
+                        partial_json: None,
+                        provider_meta: ProviderOpaqueMeta::default(),
+                    }]),
+                    persisted_assistant: None,
+                    usage: TurnUsage::default(),
+                    continuation: None,
+                    raw_events: Vec::new(),
+                    model_usages: Vec::new(),
+                })
+            } else {
+                Ok(ProviderStepResult {
+                    assistant: assistant_msg(vec![ContentBlock::Text {
+                        text: "done".to_owned(),
+                        phase: None,
+                        citations: Vec::new(),
+                        provider_meta: ProviderOpaqueMeta::default(),
+                    }]),
+                    persisted_assistant: None,
+                    usage: TurnUsage::default(),
+                    continuation: None,
+                    raw_events: Vec::new(),
+                    model_usages: Vec::new(),
+                })
+            }
+        }),
+        Box::new(move |_req| {
+            Ok(ProviderStepResult {
+                assistant: assistant_msg(vec![ContentBlock::Text {
+                    text: "done".to_owned(),
+                    phase: None,
+                    citations: Vec::new(),
+                    provider_meta: ProviderOpaqueMeta::default(),
+                }]),
+                persisted_assistant: None,
+                usage: TurnUsage::default(),
+                continuation: None,
+                raw_events: Vec::new(),
+                model_usages: Vec::new(),
+            })
+        }),
+    ]));
+
+    let mut tool_ctx = ToolExecutionContext::new_for_tests(
+        iso.home.clone(),
+        iso.ws.clone(),
+        ProviderName::Openai,
+        "gpt-5.4",
+    );
+    tool_ctx.built_in_dir = Some(iso.cfg.built_in_dir.clone());
+    tool_ctx.agent_config = Some(Arc::new(iso.cfg.clone()));
+
+    let sink = Arc::new(RecordingSink::default());
+    let interactions = Arc::new(InteractionManager::new(
+        "sess-nested",
+        sink.clone() as Arc<dyn HarnessEventSink>,
+    ));
+    let steer = Arc::new(SteerCoordinator::new(
+        "sess-nested",
+        "turn-nested",
+        sink.clone() as Arc<dyn HarnessEventSink>,
+        None,
+    ));
+    let mut cost_tracker = SessionCostTracker::new("sess-nested", None);
+    let runner = TurnStepRunner::new(TurnRunConfig {
+        thread_id: "sess-nested".to_owned(),
+        turn_id: "turn-nested".to_owned(),
+        provider: ProviderName::Openai,
+        model_id: "gpt-5.4".to_owned(),
+        base_url: None,
+        api_key: None,
+        extra_headers: HashMap::new(),
+        system_prompt: "test".to_owned(),
+        provider_options: Map::new(),
+        deferred_tool_search: true,
+        max_steps: 4,
+        step_timeout_ms: 15_000,
+        overflow_threshold_chars: None,
+        tool_retry_lineage: true,
+        initial_user_message: Some(("Inspect files".to_owned(), None)),
+        model_max_retries: None,
+    });
+
+    let outcome = runner
+        .run_turn(
+            transport,
+            Vec::new(),
+            &mut tool_ctx,
+            &interactions,
+            &steer,
+            &mut cost_tracker,
+            None,
+            sink.clone() as Arc<dyn HarnessEventSink>,
+        )
+        .await;
+    assert_eq!(outcome.status, "completed");
+    assert!(
+        observed_len.lock().unwrap_or(0) > 100_000,
+        "JS VM must still receive the full un-truncated file output"
+    );
+
+    // Canonical history must only contain the model's `codeMode` / `codeModeWait` calls.
+    for msg in &outcome.messages {
+        for block in &msg.content {
+            if let ContentBlock::ToolCall { name, .. } = block {
+                assert!(
+                    matches!(name.as_str(), "codeMode" | "codeModeWait"),
+                    "unexpected nested tool call persisted to canonical history: {name}"
+                );
+            }
+        }
+    }
+
+    let notifs = sink.notifications.lock().clone();
+    let turn_done_pos = notifs
+        .iter()
+        .position(|(m, _)| m == "turn/completed")
+        .expect("turn/completed");
+    assert_eq!(
+        turn_done_pos,
+        notifs.len() - 1,
+        "no nested notifications may arrive after turn/completed"
+    );
+
+    // Every emitted toolCall item must stick strictly to the existing wire schema keys.
+    let allowed_keys = [
+        "id",
+        "type",
+        "toolName",
+        "state",
+        "args",
+        "result",
+        "retryOf",
+        "inputDigest",
+        "approval",
+    ];
+    let mut final_nested = Vec::<Value>::new();
+    for (method, params) in &notifs {
+        if matches!(method.as_str(), "item/started" | "item/completed")
+            && let Some(item) = params.get("item")
+            && item.get("type") == Some(&json!("toolCall"))
+        {
+            for k in item.as_object().unwrap().keys() {
+                assert!(
+                    allowed_keys.contains(&k.as_str()),
+                    "unexpected toolCall wire key '{k}' in {item}"
+                );
+            }
+            let id = item["id"].as_str().unwrap();
+            let state = item["state"].as_str().unwrap();
+            if method == "item/completed"
+                && cowork_protocol::code_mode::code_mode_parent_item_id(id).is_some()
+                && matches!(state, "output-available" | "output-error" | "output-denied")
+            {
+                final_nested.push(item.clone());
+            }
+        }
+    }
+
+    let sync_children: Vec<&Value> = final_nested
+        .iter()
+        .filter(|it| {
+            cowork_protocol::code_mode::code_mode_parent_item_id(it["id"].as_str().unwrap())
+                == Some("toolCall:turn-nested:tc_sync")
+        })
+        .collect();
+    assert!(
+        sync_children
+            .iter()
+            .any(|it| it["toolName"] == "toolSearch" && it["args"]["query"] == "read"),
+        "expected toolSearch child: {sync_children:?}"
+    );
+    assert!(
+        sync_children.iter().any(|it| {
+            it["toolName"] == "read"
+                && it["args"]["filePath"] == "note.txt"
+                && it["state"] == "output-available"
+        }),
+        "expected unwrapped direct read child: {sync_children:?}"
+    );
+    let big_child = sync_children
+        .iter()
+        .find(|it| it["toolName"] == "read" && it["args"]["filePath"] == "big.txt")
+        .expect("expected unwrapped tools.call read child");
+    assert_eq!(big_child["state"], "output-available");
+    let big_result_json = serde_json::to_string(&big_child["result"]).unwrap();
+    assert!(
+        big_result_json.len() <= 64 * 1024 + 512,
+        "projected nested result must be bounded (got {} bytes)",
+        big_result_json.len()
+    );
+    assert!(
+        big_result_json.contains("[truncated"),
+        "expected projected nested result to be truncated"
+    );
+    assert!(
+        sync_children.iter().any(|it| {
+            it["toolName"] == "read"
+                && it["args"]["filePath"]
+                    .as_str()
+                    .is_some_and(|p| p.ends_with("secret.txt"))
+                && it["state"] == "output-denied"
+        }),
+        "expected PathDenied child as output-denied: {sync_children:?}"
+    );
+    assert!(
+        sync_children.iter().any(|it| {
+            it["toolName"] == "read"
+                && it["args"]["filePath"] == "does-not-exist.txt"
+                && it["state"] == "output-error"
+        }),
+        "expected missing file child as output-error: {sync_children:?}"
+    );
+
+    assert!(
+        final_nested.iter().any(|it| {
+            it["toolName"] == "glob"
+                && it["args"]["pattern"] == "*.txt"
+                && cowork_protocol::code_mode::code_mode_parent_item_id(it["id"].as_str().unwrap())
+                    == Some("toolCall:turn-nested:tc_cell")
+        }),
+        "expected yielding cell glob child linked to tc_cell: {final_nested:?}"
+    );
 }

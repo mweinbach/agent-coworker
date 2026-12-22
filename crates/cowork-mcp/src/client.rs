@@ -23,8 +23,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dashmap::DashMap;
-use parking_lot::Mutex;
+use cowork_config::sync::{Mutex, RwLock};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
@@ -262,9 +261,9 @@ pub(crate) struct ClientHandler {
     workspace_roots: Vec<McpRoot>,
     hosts: Arc<HostRegistry>,
     /// Activity counters by progress token: each `notifications/progress` bumps one.
-    progress: DashMap<String, ProgressListener>,
+    progress: RwLock<HashMap<String, ProgressListener>>,
     /// Wake-ups by task id for pushed task status.
-    task_updates: DashMap<String, Arc<tokio::sync::Notify>>,
+    task_updates: RwLock<HashMap<String, Arc<tokio::sync::Notify>>>,
     tools_changed: AtomicBool,
 }
 
@@ -279,8 +278,8 @@ impl ClientHandler {
                 .into_iter()
                 .collect(),
             hosts: Arc::new(HostRegistry::default()),
-            progress: DashMap::new(),
-            task_updates: DashMap::new(),
+            progress: RwLock::new(HashMap::new()),
+            task_updates: RwLock::new(HashMap::new()),
             tools_changed: AtomicBool::new(false),
         })
     }
@@ -339,6 +338,7 @@ impl ClientHandler {
     ) -> (watch::Receiver<u64>, ProgressGuard<'_>) {
         let (tx, rx) = watch::channel(0);
         self.progress
+            .write()
             .insert(token.to_owned(), (tx, host.map(Arc::clone)));
         (
             rx,
@@ -352,9 +352,9 @@ impl ClientHandler {
     fn task_notifier(&self, task_id: &str) -> Arc<tokio::sync::Notify> {
         Arc::clone(
             self.task_updates
+                .write()
                 .entry(task_id.to_owned())
-                .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
-                .value(),
+                .or_insert_with(|| Arc::new(tokio::sync::Notify::new())),
         )
     }
 }
@@ -366,7 +366,8 @@ struct ProgressGuard<'a> {
 
 impl Drop for ProgressGuard<'_> {
     fn drop(&mut self) {
-        self.handler.progress.remove(&self.token);
+        let removed = self.handler.progress.write().remove(&self.token);
+        drop(removed);
     }
 }
 
@@ -395,19 +396,22 @@ impl ServerMessageSink for ClientHandler {
                 let Some(key) = params.get("progressToken").and_then(token_key) else {
                     return;
                 };
-                if let Some(entry) = self.progress.get(&key) {
-                    let (activity, host) = entry.value();
-                    activity.send_modify(|n| *n += 1);
-                    if let (Some(host), Some(progress)) =
-                        (host, params.get("progress").and_then(Value::as_f64))
-                    {
-                        host.on_progress(
-                            &self.server_name,
-                            progress,
-                            params.get("total").and_then(Value::as_f64),
-                            params.get("message").and_then(Value::as_str),
-                        );
-                    }
+                let host = {
+                    let progress = self.progress.read();
+                    progress.get(&key).and_then(|(activity, host)| {
+                        activity.send_modify(|n| *n += 1);
+                        host.clone()
+                    })
+                };
+                if let (Some(host), Some(progress)) =
+                    (host, params.get("progress").and_then(Value::as_f64))
+                {
+                    host.on_progress(
+                        &self.server_name,
+                        progress,
+                        params.get("total").and_then(Value::as_f64),
+                        params.get("message").and_then(Value::as_str),
+                    );
                 }
             }
             "notifications/message" => {
@@ -434,7 +438,7 @@ impl ServerMessageSink for ClientHandler {
             }
             "notifications/tasks/status" | "notifications/tasks" => {
                 if let Some(task_id) = params.get("taskId").and_then(Value::as_str)
-                    && let Some(notify) = self.task_updates.get(task_id)
+                    && let Some(notify) = self.task_updates.read().get(task_id).map(Arc::clone)
                 {
                     notify.notify_waiters();
                 }
@@ -1323,17 +1327,15 @@ impl McpConnection {
     }
 
     /// Waits for the next poll: the task's interval, or earlier when its status is pushed.
-    async fn wait_for_task(&self, state: &TaskState) {
+    /// Callers must pin and enable `notified` before polling `tasks/get` so a concurrent
+    /// `notify_waiters()` push is not lost before waiting begins.
+    async fn wait_for_task(state: &TaskState, notified: impl Future<Output = ()>) {
         let interval = state
             .poll_interval_ms
             .map(Duration::from_millis)
             .unwrap_or(DEFAULT_TASK_POLL)
             .clamp(effective_min_task_poll(), MAX_TASK_POLL);
-        let notify = self.handler.task_notifier(&state.task_id);
-        tokio::select! {
-            () = tokio::time::sleep(interval) => {}
-            () = notify.notified() => {}
-        }
+        let _ = tokio::time::timeout(interval, notified).await;
     }
 
     /// A status poll's answer as a task, a malformed one leaving the task's fate unknown.
@@ -1361,17 +1363,21 @@ impl McpConnection {
             )
         })?;
         cancel.task_id = Some(state.task_id.clone());
+        let notify = self.handler.task_notifier(&state.task_id);
+        let next_update = notify.notified();
+        tokio::pin!(next_update);
+        next_update.as_mut().enable();
         let started = tokio::time::Instant::now();
         loop {
             match state.status {
                 TaskStatus::Completed => {
                     if let Some(result) = state.result.take() {
-                        self.handler.task_updates.remove(&state.task_id);
+                        self.handler.task_updates.write().remove(&state.task_id);
                         return Ok(result);
                     }
                 }
                 TaskStatus::Failed => {
-                    self.handler.task_updates.remove(&state.task_id);
+                    self.handler.task_updates.write().remove(&state.task_id);
                     let err = state.error.take().unwrap_or(RpcError {
                         code: protocol::INTERNAL_ERROR,
                         message: state
@@ -1383,7 +1389,7 @@ impl McpConnection {
                     return Err(describe_error(&self.server_name, &TransportError::Rpc(err)).into());
                 }
                 TaskStatus::Cancelled => {
-                    self.handler.task_updates.remove(&state.task_id);
+                    self.handler.task_updates.write().remove(&state.task_id);
                     return Err(format!(
                         "MCP task {} on \"{}\" was cancelled",
                         state.task_id, self.server_name
@@ -1414,10 +1420,10 @@ impl McpConnection {
                         )
                         .await?;
                     } else {
-                        self.wait_for_task(&state).await;
+                        Self::wait_for_task(&state, next_update.as_mut()).await;
                     }
                 }
-                TaskStatus::Working => self.wait_for_task(&state).await,
+                TaskStatus::Working => Self::wait_for_task(&state, next_update.as_mut()).await,
             }
             if started.elapsed() > effective_task_hard_timeout() {
                 return Err(TaskError::GivenUp {
@@ -1425,6 +1431,8 @@ impl McpConnection {
                     task_id: state.task_id,
                 });
             }
+            next_update.set(notify.notified());
+            next_update.as_mut().enable();
             let polled = self
                 .task_poll(
                     "tasks/get",
@@ -1452,12 +1460,16 @@ impl McpConnection {
             )
         })?;
         cancel.task_id = Some(state.task_id.clone());
+        let notify = self.handler.task_notifier(&state.task_id);
+        let next_update = notify.notified();
+        tokio::pin!(next_update);
+        next_update.as_mut().enable();
         let started = tokio::time::Instant::now();
         loop {
             match state.status {
-                TaskStatus::Working => self.wait_for_task(&state).await,
+                TaskStatus::Working => Self::wait_for_task(&state, next_update.as_mut()).await,
                 TaskStatus::Cancelled => {
-                    self.handler.task_updates.remove(&state.task_id);
+                    self.handler.task_updates.write().remove(&state.task_id);
                     return Err(format!(
                         "MCP task {} on \"{}\" was cancelled",
                         state.task_id, self.server_name
@@ -1481,7 +1493,7 @@ impl McpConnection {
                             }
                             other => self.task_failure(&state.task_id, &other),
                         });
-                    self.handler.task_updates.remove(&state.task_id);
+                    self.handler.task_updates.write().remove(&state.task_id);
                     return outcome;
                 }
             }
@@ -1491,6 +1503,8 @@ impl McpConnection {
                     task_id: state.task_id,
                 });
             }
+            next_update.set(notify.notified());
+            next_update.as_mut().enable();
             let polled = self
                 .task_poll(
                     "tasks/get",
@@ -2909,6 +2923,38 @@ mod overdue_task_tests {
     #[tokio::test]
     async fn an_unconfirmed_cancel_keeps_an_overdue_legacy_task_to_resume() {
         an_unconfirmed_cancel_keeps_the_overdue_task_to_resume(true).await;
+    }
+
+    #[tokio::test]
+    async fn wait_for_task_catches_pre_armed_notify_waiters() {
+        let notify = tokio::sync::Notify::new();
+        let next_update = notify.notified();
+        tokio::pin!(next_update);
+        next_update.as_mut().enable();
+        notify.notify_waiters();
+
+        let state = TaskState::parse(&json!({
+            "taskId": "t1",
+            "status": "working",
+            "pollIntervalMs": 10_000,
+        }))
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            McpConnection::wait_for_task(&state, next_update.as_mut()),
+        )
+        .await
+        .expect("enabled task notifier must wake before the poll interval");
+
+        next_update.set(notify.notified());
+        next_update.as_mut().enable();
+        notify.notify_waiters();
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            McpConnection::wait_for_task(&state, next_update.as_mut()),
+        )
+        .await
+        .expect("re-armed task notifier must wake before the poll interval");
     }
 }
 

@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -9,29 +10,34 @@ use std::time::{Duration, Instant};
 
 use cowork_config::canonicalize_sync;
 use cowork_sandbox::{host_arch, host_platform};
+#[cfg(any(test, feature = "test-support"))]
 use data_encoding::BASE64;
-use ed25519_dalek::{Signer, SigningKey};
-use rayon::prelude::*;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
+#[cfg(any(test, feature = "test-support"))]
+use crate::archive::assert_safe_relative_runtime_path;
 use crate::archive::{
-    ArchiveFormat, assert_safe_relative_runtime_path, detect_archive_format,
-    extract_v1_zip_archive, extract_v2_tar_zst_archive,
+    ArchiveFormat, detect_archive_format, extract_v1_zip_archive, extract_v2_tar_zst_archive,
 };
 use crate::error::{EnvError, Result};
+#[cfg(any(test, feature = "test-support"))]
+use crate::integrity::{hash_bytes_dual, try_map_parallel};
 use crate::integrity::{
-    hash_bytes_dual, hash_regular_file, remove_sealed_tree, seal_tree_readonly,
-    verify_ed25519_envelope, verify_installed_runtime, verify_integrity_tree_parallel,
+    hash_regular_file, remove_sealed_tree, seal_tree_readonly, verify_ed25519_envelope,
+    verify_installed_runtime, verify_integrity_tree_parallel,
 };
 use crate::manifest::{
-    InstalledRuntimePointer, IntegrityEntryKind, IntegrityFileEntry, PreparedRuntime,
-    RuntimeComponents, RuntimeIntegrityManifest, RuntimeManifest, RuntimeManifestComponent,
-    RuntimeManifestIntegrityRef, RuntimeManifestPaths, RuntimeManifestPayload,
-    RuntimeManifestSource, RuntimePackId, RuntimePackManifest, RuntimeProgressCallback,
-    RuntimeSignatureEnvelope, StartupProgressEvent, TrustedKeyRing, compatible_hosts_for_asset,
-    is_asset_compatible_with_host, resolve_host_asset, runtime_asset_file_name,
-    runtime_release_tag, validate_runtime_version,
+    InstalledRuntimePointer, PreparedRuntime, RuntimeComponents, RuntimeIntegrityManifest,
+    RuntimeManifest, RuntimeManifestPaths, RuntimePackId, RuntimePackManifest,
+    RuntimeProgressCallback, RuntimeSignatureEnvelope, StartupProgressEvent, TrustedKeyRing,
+    compatible_hosts_for_asset, is_asset_compatible_with_host, resolve_host_asset,
+    runtime_asset_file_name, runtime_release_tag, validate_runtime_version,
+};
+#[cfg(any(test, feature = "test-support"))]
+use crate::manifest::{
+    IntegrityEntryKind, IntegrityFileEntry, RuntimeManifestComponent, RuntimeManifestIntegrityRef,
+    RuntimeManifestPayload, RuntimeManifestSource,
 };
 use crate::shell::{ShellEnvOptions, build_canonical_shell_env, redact_secrets};
 
@@ -53,7 +59,7 @@ pub fn runtime_root_dir(homedir: &Path) -> PathBuf {
     homedir.join(".cowork").join("runtime")
 }
 
-/// The `fs4` advisory lock file serializing runtime lifecycle work. It is deliberately not
+/// The `std::fs::File` advisory lock file serializing runtime lifecycle work. It is deliberately not
 /// [`legacy_bootstrap_lock_path`]: earlier installers own that path as a directory barrier.
 pub fn bootstrap_lock_path(homedir: &Path) -> PathBuf {
     runtime_root_dir(homedir).join(".bootstrap-v2.lock")
@@ -230,15 +236,15 @@ fn classify_legacy_barrier(path: &Path) -> Result<LegacyBarrierState> {
             .write(true)
             .open(path)
             .map_err(io_at(path))?;
-        return match <File as fs4::FileExt>::try_lock(&file) {
+        return match file.try_lock() {
             Ok(()) => {
-                let _ = <File as fs4::FileExt>::unlock(&file);
+                let _ = file.unlock();
                 Ok(LegacyBarrierState::StaleLockFile)
             }
-            Err(fs4::TryLockError::WouldBlock) => Ok(LegacyBarrierState::Live(
+            Err(TryLockError::WouldBlock) => Ok(LegacyBarrierState::Live(
                 "a pre-release installer holds the lock file".to_owned(),
             )),
-            Err(fs4::TryLockError::Error(err)) => Err(io_at(path)(err)),
+            Err(TryLockError::Error(err)) => Err(io_at(path)(err)),
         };
     }
     if !ft.is_dir() {
@@ -408,7 +414,7 @@ fn acquire_legacy_barrier(
     }
 }
 
-/// Synchronous single-writer bootstrap lock helper: an `fs4` lock on [`bootstrap_lock_path`],
+/// Synchronous single-writer bootstrap lock helper: an advisory `std::fs::File` lock on [`bootstrap_lock_path`],
 /// then the legacy `.bootstrap.lock` directory barrier (see [`legacy_bootstrap_lock_path`]).
 pub fn with_runtime_bootstrap_lock_sync<T, F>(
     homedir: &Path,
@@ -434,24 +440,24 @@ where
     let lock_path = bootstrap_lock_path(homedir);
     let file = open_lock_file(&lock_path)?;
 
-    match <File as fs4::FileExt>::try_lock(&file) {
+    match file.try_lock() {
         Ok(()) => {}
-        Err(fs4::TryLockError::WouldBlock) => {
+        Err(TryLockError::WouldBlock) => {
             report_wait();
             loop {
                 std::thread::sleep(Duration::from_millis(15));
-                match <File as fs4::FileExt>::try_lock(&file) {
+                match file.try_lock() {
                     Ok(()) => break,
-                    Err(fs4::TryLockError::WouldBlock) => {
+                    Err(TryLockError::WouldBlock) => {
                         if Instant::now() >= deadline {
                             return Err(EnvError::LockTimeout { path: lock_path });
                         }
                     }
-                    Err(fs4::TryLockError::Error(err)) => return Err(EnvError::Io(err)),
+                    Err(TryLockError::Error(err)) => return Err(EnvError::Io(err)),
                 }
             }
         }
-        Err(fs4::TryLockError::Error(err)) => return Err(EnvError::Io(err)),
+        Err(TryLockError::Error(err)) => return Err(EnvError::Io(err)),
     }
 
     let result = match acquire_legacy_barrier(homedir, deadline, &mut report_wait) {
@@ -462,7 +468,7 @@ where
         }
         Err(err) => Err(err),
     };
-    let _ = <File as fs4::FileExt>::unlock(&file);
+    let _ = file.unlock();
     result
 }
 
@@ -500,7 +506,7 @@ impl RuntimeConsumerLease {
         let canonical = canonicalize_sync(runtime_dir);
         let lease_path = consumer_lease_lock_path(&canonical);
         let file = open_lock_file(&lease_path)?;
-        <File as fs4::FileExt>::lock_shared(&file)?;
+        file.lock_shared()?;
         if !canonical.is_dir() {
             return Err(EnvError::Lock(format!(
                 "Cannot lease missing runtime {}",
@@ -520,7 +526,7 @@ impl RuntimeConsumerLease {
 
 impl Drop for RuntimeConsumerLease {
     fn drop(&mut self) {
-        let _ = <File as fs4::FileExt>::unlock(&self.file);
+        let _ = self.file.unlock();
     }
 }
 
@@ -529,10 +535,10 @@ impl Drop for RuntimeConsumerLease {
 fn try_lock_unused_runtime(runtime_dir: &Path) -> Result<Option<File>> {
     let path = consumer_lease_lock_path(&canonicalize_sync(runtime_dir));
     let file = open_lock_file(&path)?;
-    match <File as fs4::FileExt>::try_lock(&file) {
+    match file.try_lock() {
         Ok(()) => Ok(Some(file)),
-        Err(fs4::TryLockError::WouldBlock) => Ok(None),
-        Err(fs4::TryLockError::Error(err)) => Err(err.into()),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(err)) => Err(err.into()),
     }
 }
 
@@ -1305,7 +1311,7 @@ fn promote_staged_runtime(
 /// error rolls the promotion back and keeps the previous installation current.
 pub type RuntimeExecutableProbe = Arc<dyn Fn(&PreparedRuntime) -> Result<()> + Send + Sync>;
 
-type ProbeOverrides = parking_lot::Mutex<HashMap<PathBuf, (u64, RuntimeExecutableProbe)>>;
+type ProbeOverrides = cowork_config::sync::Mutex<HashMap<PathBuf, (u64, RuntimeExecutableProbe)>>;
 
 fn executable_probe_overrides() -> &'static ProbeOverrides {
     static OVERRIDES: OnceLock<ProbeOverrides> = OnceLock::new();
@@ -1686,8 +1692,7 @@ fn read_pack_id_from_tar_zst(archive_path: &Path) -> Result<RuntimePackId> {
         path: archive_path.to_path_buf(),
         source,
     })?;
-    let decoder = zstd::stream::read::Decoder::new(file)
-        .map_err(|e| EnvError::Archive(format!("zstd decode init failed: {e}")))?;
+    let decoder = rune_zstd::Decoder::new(file);
     let mut tar_archive = tar::Archive::new(decoder);
     let entries = tar_archive
         .entries()
@@ -1752,6 +1757,208 @@ fn read_pack_id_from_tar_zst(archive_path: &Path) -> Result<RuntimePackId> {
     )))
 }
 
+const MAX_DOWNLOAD_REDIRECTS: usize = 10;
+
+/// Whether `url` targets a strictly loopback host (`127.0.0.1`, `::1`, or `localhost`).
+fn is_strict_loopback_host(url: &reqwest::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+        None => false,
+    }
+}
+
+fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || a == 0
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 198 && (b == 18 || b == 19))
+        || a >= 224
+}
+
+fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_non_public_ipv4(v4);
+    }
+    let seg = ip.segments();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || seg[..6] == [0; 6]
+        || (seg[..4] == [0; 4] && seg[4] == 0xffff && seg[5] == 0)
+        || seg[..4] == [0x0100, 0, 0, 0]
+        || (seg[0] & 0xfe00) == 0xfc00
+        || (seg[0] & 0xffc0) == 0xfe80
+        || (seg[0] & 0xffc0) == 0xfec0
+        || (seg[0] == 0x0064 && seg[1] == 0xff9b)
+        || (seg[0] == 0x2001 && seg[1] == 0)
+        || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0)
+        || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+        || seg[0] == 0x2002
+}
+
+fn is_non_public_redirect_host(url: &reqwest::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) => is_non_public_ipv4(v4),
+        Some(url::Host::Ipv6(v6)) => is_non_public_ipv6(v6),
+        Some(url::Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            lower.is_empty()
+                || matches!(
+                    lower.as_str(),
+                    "localhost"
+                        | "metadata"
+                        | "metadata.google.internal"
+                        | "metadata.goog"
+                        | "instance-data"
+                        | "broadcasthost"
+                )
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+                || lower.ends_with(".home.arpa")
+        }
+        None => true,
+    }
+}
+
+/// Validates a redirect hop for runtime release downloads. Cross-origin HTTPS redirects (such as
+/// `github.com` -> `objects.githubusercontent.com`) are permitted.
+fn check_download_redirect(
+    previous: &[reqwest::Url],
+    next: &reqwest::Url,
+    allow_network: bool,
+) -> std::result::Result<(), &'static str> {
+    if previous.len() > MAX_DOWNLOAD_REDIRECTS {
+        return Err("too many redirects");
+    }
+    let Some(initial) = previous.first() else {
+        return Err("missing initial URL for redirect");
+    };
+    if !matches!(next.scheme(), "http" | "https") {
+        return Err("refused redirect to non-http(s) URL");
+    }
+    if previous.iter().any(|prev| prev.scheme() == "https") && next.scheme() != "https" {
+        return Err("refused redirect downgrading HTTPS to non-HTTPS");
+    }
+    if !next.username().is_empty() || next.password().is_some() {
+        return Err("refused redirect containing embedded credentials");
+    }
+    if next.host().is_none() {
+        return Err("redirect target missing host");
+    }
+    if !is_strict_loopback_host(initial) && is_non_public_redirect_host(next) {
+        return Err("refused redirect to loopback, private, or link-local host");
+    }
+    if !allow_network && !is_strict_loopback_host(next) {
+        return Err("refused redirect to non-loopback host while network is disabled");
+    }
+    Ok(())
+}
+
+fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_non_public_ipv4(v4),
+        IpAddr::V6(v6) => is_non_public_ipv6(v6),
+    }
+}
+
+fn validate_public_resolved_addrs(
+    host: &str,
+    addrs: impl IntoIterator<Item = SocketAddr>,
+) -> std::io::Result<Vec<SocketAddr>> {
+    let mut public = Vec::new();
+    for addr in addrs {
+        if is_non_public_ip(addr.ip()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refused connection to {host}: resolved to non-public address {}",
+                    addr.ip()
+                ),
+            ));
+        }
+        public.push(addr);
+    }
+    if public.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("DNS lookup for {host} returned no addresses"),
+        ));
+    }
+    Ok(public)
+}
+
+/// DNS resolver that rejects empty lookups and any hostname resolving to a non-public IP address,
+/// preventing redirects to domains pointing at loopback, private, link-local, or metadata ranges.
+#[derive(Debug)]
+struct PublicOnlyDnsResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let host = name.as_str();
+            let addrs = tokio::net::lookup_host((host, 0))
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
+            let public = validate_public_resolved_addrs(host, addrs)
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
+            Ok(Box::new(public.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// Builds a `reqwest::Client` for runtime archive downloads with validated redirects, public-only
+/// DNS resolution for non-loopback targets, and proxy bypass when `target_url` is strictly
+/// loopback (`127.0.0.1`, `::1`, `localhost`).
+fn build_download_http_client(
+    target_url: &str,
+    connect_timeout: Duration,
+    allow_network: bool,
+) -> Result<reqwest::Client> {
+    let parsed = reqwest::Url::parse(target_url).map_err(|e| {
+        EnvError::Archive(format!("Invalid runtime download URL {target_url}: {e}"))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(EnvError::Archive(format!(
+            "Unsupported runtime download URL scheme: {}",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(EnvError::Archive(
+            "Runtime download URL must not contain embedded credentials".to_owned(),
+        ));
+    }
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        match check_download_redirect(attempt.previous(), attempt.url(), allow_network) {
+            Ok(()) => attempt.follow(),
+            Err(msg) => attempt.error(msg),
+        }
+    });
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .redirect(policy);
+    if is_strict_loopback_host(&parsed) {
+        builder = builder.no_proxy();
+    } else {
+        builder = builder.dns_resolver(PublicOnlyDnsResolver);
+    }
+    builder
+        .build()
+        .map_err(|e| EnvError::Archive(format!("Failed building HTTP client: {e}")))
+}
+
 async fn download_runtime_release_streaming(
     base_url: &str,
     repository: &str,
@@ -1779,11 +1986,8 @@ async fn download_runtime_release_streaming(
         ));
     }
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .build()
-        .map_err(|e| EnvError::Archive(format!("Failed building HTTP client: {e}")))?;
+    // `ensure_cowork_runtime_ready` already gated on `allow_network` before calling here.
+    let client = build_download_http_client(&checksum_url, DOWNLOAD_CONNECT_TIMEOUT, true)?;
 
     let mut checksum_resp =
         tokio::time::timeout(DOWNLOAD_CONNECT_TIMEOUT, client.get(&checksum_url).send())
@@ -1903,7 +2107,7 @@ async fn download_runtime_release_streaming(
     tokio::io::AsyncWriteExt::flush(&mut out_file).await?;
     drop(out_file);
 
-    let actual_sha256 = hex::encode(sha256_hasher.finalize());
+    let actual_sha256 = data_encoding::HEXLOWER.encode(&sha256_hasher.finalize());
     if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
         let _ = std::fs::remove_file(&partial_path);
         return Err(EnvError::Integrity(format!(
@@ -2360,6 +2564,7 @@ async fn recover_with_fallback_runtime_async(
         .map_err(|e| EnvError::Lock(format!("Runtime fallback join failure: {e}")))?
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn collect_integrity_entries_parallel(
     root: &Path,
     excluded: &HashSet<&str>,
@@ -2399,9 +2604,9 @@ fn collect_integrity_entries_parallel(
     disk_entries.sort_by(|a, b| a.0.cmp(&b.0));
     trusted_symlinks.sort();
 
-    let files = disk_entries
-        .par_iter()
-        .map(|(rel, full, is_link)| -> Result<IntegrityFileEntry> {
+    let files = try_map_parallel(
+        &disk_entries,
+        |(rel, full, is_link)| -> Result<IntegrityFileEntry> {
             if *is_link {
                 let target = std::fs::read_link(full)?
                     .to_string_lossy()
@@ -2424,26 +2629,30 @@ fn collect_integrity_entries_parallel(
                     blake3: Some(blake3),
                 })
             }
-        })
-        .collect::<Result<Vec<_>>>()?;
+        },
+    )?;
 
     Ok((files, trusted_symlinks))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn sign_bytes_envelope(
     bytes: &[u8],
     key_id: &str,
-    signing_key: &SigningKey,
+    signing_key_seed: &[u8; 32],
 ) -> RuntimeSignatureEnvelope {
-    let sig = signing_key.sign(bytes);
+    let key_pair = aws_lc_rs::signature::Ed25519KeyPair::from_seed_unchecked(signing_key_seed)
+        .expect("valid 32-byte Ed25519 signing seed");
+    let sig = key_pair.sign(bytes);
     RuntimeSignatureEnvelope {
         schema_version: 1,
         algorithm: "Ed25519".to_owned(),
         key_id: key_id.to_owned(),
-        signature: BASE64.encode(&sig.to_bytes()),
+        signature: BASE64.encode(sig.as_ref()),
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn detect_staging_manifest_paths(staging: &Path) -> RuntimeManifestPaths {
     let pick = |rel: &str| staging.join(rel).exists().then(|| rel.to_owned());
     let poppler_bin = staging
@@ -2479,12 +2688,13 @@ fn detect_staging_manifest_paths(staging: &Path) -> RuntimeManifestPaths {
 }
 
 /// Builds a signed v1 `.zip` Cowork runtime archive from `staging_dir` for packaging or deterministic offline tests.
+#[cfg(any(test, feature = "test-support"))]
 pub fn build_signed_v1_zip_fixture(
     staging_dir: &Path,
     version: &str,
     asset: &str,
     key_id: &str,
-    signing_key: &SigningKey,
+    signing_key_seed: &[u8; 32],
     output_zip_path: &Path,
 ) -> Result<()> {
     let tmp_build = staging_dir
@@ -2584,7 +2794,7 @@ pub fn build_signed_v1_zip_fixture(
         entrypoints,
     };
     let int_bytes = serde_json::to_vec_pretty(&integrity).unwrap();
-    let sig_env = sign_bytes_envelope(&int_bytes, key_id, signing_key);
+    let sig_env = sign_bytes_envelope(&int_bytes, key_id, signing_key_seed);
 
     std::fs::write(tmp_build.join("runtime-integrity.json"), &int_bytes)?;
     std::fs::write(
@@ -2645,6 +2855,7 @@ pub fn build_signed_v1_zip_fixture(
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn belongs_to_pack(rel_path: &str, pack_id: RuntimePackId) -> bool {
     match pack_id {
         RuntimePackId::Core => {
@@ -2666,13 +2877,14 @@ fn belongs_to_pack(rel_path: &str, pack_id: RuntimePackId) -> bool {
 }
 
 /// Builds a signed modular v2 `.tar.zst` runtime pack (`core`, `python-wheels`, or `libreoffice`).
+#[cfg(any(test, feature = "test-support"))]
 pub fn build_signed_v2_pack_tar_zst_fixture(
     staging_dir: &Path,
     pack_id: RuntimePackId,
     version: &str,
     asset: &str,
     key_id: &str,
-    signing_key: &SigningKey,
+    signing_key_seed: &[u8; 32],
     output_tar_zst_path: &Path,
 ) -> Result<()> {
     let tmp_pack = staging_dir.parent().unwrap_or(staging_dir).join(format!(
@@ -2813,7 +3025,7 @@ pub fn build_signed_v2_pack_tar_zst_fixture(
         entrypoints: BTreeMap::new(),
     };
     let int_bytes = serde_json::to_vec_pretty(&integrity).unwrap();
-    let sig_env = sign_bytes_envelope(&int_bytes, key_id, signing_key);
+    let sig_env = sign_bytes_envelope(&int_bytes, key_id, signing_key_seed);
 
     std::fs::write(tmp_pack.join("pack-integrity.json"), &int_bytes)?;
     std::fs::write(
@@ -2822,8 +3034,7 @@ pub fn build_signed_v2_pack_tar_zst_fixture(
     )?;
 
     let out_file = File::create(output_tar_zst_path)?;
-    let encoder = zstd::stream::write::Encoder::new(out_file, 3)
-        .map_err(|e| EnvError::Archive(format!("zstd encoder init failed: {e}")))?;
+    let encoder = rune_zstd::Encoder::new(out_file, 3);
     let mut tar_builder = tar::Builder::new(encoder);
     tar_builder.follow_symlinks(false);
     tar_builder
@@ -2838,4 +3049,188 @@ pub fn build_signed_v2_pack_tar_zst_fixture(
 
     let _ = std::fs::remove_dir_all(&tmp_pack);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(raw: &str) -> reqwest::Url {
+        reqwest::Url::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn strict_loopback_host_matches_only_canonical_loopback() {
+        for raw in [
+            "http://127.0.0.1:8080/a",
+            "https://127.0.0.1/a",
+            "http://[::1]:8080/a",
+            "http://localhost:8080/a",
+            "http://LOCALHOST/a",
+        ] {
+            assert!(is_strict_loopback_host(&url(raw)), "{raw} should match");
+        }
+        for raw in [
+            "http://127.0.0.2:8080/a",
+            "http://sub.localhost:8080/a",
+            "https://github.com/a",
+            "http://169.254.169.254/a",
+        ] {
+            assert!(
+                !is_strict_loopback_host(&url(raw)),
+                "{raw} should not match"
+            );
+        }
+    }
+
+    #[test]
+    fn download_redirect_policy_enforces_hops_schemes_userinfo_and_ssrf() {
+        let gh = url("https://github.com/org/repo/releases/download/v1/rt.zip");
+        let cdn = url("https://objects.githubusercontent.com/bucket/rt.zip");
+        let local = url("http://127.0.0.1:8080/rt.zip");
+        let local_next = url("http://localhost:8081/rt.zip");
+
+        // Cross-origin HTTPS redirect (GitHub -> release CDN) is allowed.
+        assert!(check_download_redirect(std::slice::from_ref(&gh), &cdn, true).is_ok());
+
+        // Up to MAX_DOWNLOAD_REDIRECTS hops allowed; the next hop is rejected.
+        let at_limit: [reqwest::Url; MAX_DOWNLOAD_REDIRECTS] = std::array::from_fn(|_| gh.clone());
+        let over_limit: [reqwest::Url; MAX_DOWNLOAD_REDIRECTS + 1] =
+            std::array::from_fn(|_| gh.clone());
+        assert!(check_download_redirect(&at_limit, &cdn, true).is_ok());
+        assert!(check_download_redirect(&over_limit, &cdn, true).is_err());
+        assert!(check_download_redirect(&[], &cdn, true).is_err());
+
+        // Reject non-http(s), HTTPS downgrade, and embedded credentials.
+        assert!(
+            check_download_redirect(std::slice::from_ref(&gh), &url("file:///etc/passwd"), true)
+                .is_err()
+        );
+        assert!(
+            check_download_redirect(
+                std::slice::from_ref(&gh),
+                &url("http://objects.githubusercontent.com/rt.zip"),
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            check_download_redirect(
+                &[local.clone(), gh.clone()],
+                &url("http://127.0.0.1:8080/downgrade"),
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            check_download_redirect(
+                std::slice::from_ref(&gh),
+                &url("https://user:pass@objects.githubusercontent.com/rt.zip"),
+                true
+            )
+            .is_err()
+        );
+
+        // Reject loopback/private/link-local/metadata redirects from a non-loopback initial URL.
+        for blocked in [
+            "https://127.0.0.1/secret",
+            "https://127.0.0.2/secret",
+            "https://[::1]/secret",
+            "https://localhost/secret",
+            "https://10.0.0.1/secret",
+            "https://172.16.0.1/secret",
+            "https://192.168.1.1/secret",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[fe80::1]/secret",
+            "https://[fc00::1]/secret",
+            "https://[::ffff:127.0.0.1]/secret",
+            "https://metadata.google.internal/computeMetadata/v1/",
+        ] {
+            assert!(
+                check_download_redirect(std::slice::from_ref(&gh), &url(blocked), true).is_err(),
+                "expected redirect to {blocked} to be rejected"
+            );
+        }
+
+        // With `allow_network == false`, only strictly loopback targets are allowed.
+        assert!(check_download_redirect(std::slice::from_ref(&local), &local_next, false).is_ok());
+        assert!(check_download_redirect(std::slice::from_ref(&local), &cdn, false).is_err());
+        assert!(
+            check_download_redirect(&[local], &url("http://127.0.0.2:8080/rt.zip"), false).is_err()
+        );
+
+        // Client builder rejects non-http(s) and embedded userinfo, accepts valid URLs.
+        assert!(
+            build_download_http_client(
+                "http://127.0.0.1:8080/rt.zip",
+                Duration::from_secs(5),
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            build_download_http_client("file:///etc/passwd", Duration::from_secs(5), true).is_err()
+        );
+        assert!(
+            build_download_http_client(
+                "https://user:pass@github.com/rt.zip",
+                Duration::from_secs(5),
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn public_only_dns_resolver_rejects_non_public_and_empty_results() {
+        use reqwest::dns::{Name, Resolve};
+
+        let resolver = PublicOnlyDnsResolver;
+        for blocked in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "localhost",
+        ] {
+            let name: Name = blocked.parse().expect("valid DNS name");
+            assert!(
+                resolver.resolve(name).await.is_err(),
+                "expected resolver to reject {blocked}"
+            );
+        }
+
+        for allowed in ["1.1.1.1", "2606:4700:4700::1111"] {
+            let name: Name = allowed.parse().expect("valid DNS name");
+            let addrs: Vec<SocketAddr> = resolver
+                .resolve(name)
+                .await
+                .unwrap_or_else(|err| panic!("expected resolver to allow {allowed}: {err}"))
+                .collect();
+            assert_eq!(addrs.len(), 1, "expected one addr for {allowed}");
+        }
+
+        assert!(validate_public_resolved_addrs("empty.example", std::iter::empty()).is_err());
+        let mixed = [
+            SocketAddr::from(([1, 1, 1, 1], 0)),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        ];
+        assert!(validate_public_resolved_addrs("rebind.example", mixed).is_err());
+        let public = [SocketAddr::from(([1, 1, 1, 1], 0))];
+        assert_eq!(
+            validate_public_resolved_addrs("pub.example", public).unwrap(),
+            public
+        );
+
+        assert!(
+            build_download_http_client(
+                "https://github.com/org/repo/releases/download/v1/rt.zip",
+                Duration::from_secs(5),
+                true,
+            )
+            .is_ok()
+        );
+    }
 }

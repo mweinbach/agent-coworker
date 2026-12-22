@@ -1419,6 +1419,9 @@ async fn task_feature_flag_gating_and_all_26_task_routes_end_to_end() {
 #[tokio::test]
 async fn chat_to_task_promotion_locks_blocking_question_resume_and_3_round_review_e2e() {
     let mut iso = IsolatedTaskServerEnv::new("cowork-task-promo-", true);
+    // Reads the declared tool list, which deferred tool search would hide.
+    iso.env
+        .insert("COWORK_DEFERRED_TOOL_SEARCH".into(), "0".into());
     let sneaky_path = iso.workspace.join("sneaky-same-step.txt");
     let deliverable_path = iso.workspace.join("deliverable.md");
 

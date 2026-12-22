@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::Url;
 
-use crate::sse::build_http_client;
+use crate::sse::{build_http_client_for_url, read_body_limited, validate_provider_endpoint_url};
 
 /// Internal request-scoped `provider_options` key carrying the resolved [`NativeToolCallingPlan`].
 /// Keeping this in `provider_options` avoids breaking `ProviderStepRequest` / `ToolDefinition`
@@ -38,7 +38,6 @@ const NON_PROGRAMMATIC_TOOL_NAMES: &[&str] = &[
     "toolCall",
     "mcpCall",
     "codeMode",
-    "visualize",
     "html_render",
     "html_preview",
 ];
@@ -47,6 +46,7 @@ const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 const DEFAULT_CAPABILITY_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_ENDPOINT_CHECK_TIMEOUT: Duration = Duration::from_millis(2_500);
 const MAX_CACHED_ENDPOINTS: usize = 512;
+const MAX_ENDPOINT_PROBE_BODY_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -257,12 +257,12 @@ struct CachedCapabilityEntry {
 }
 
 static CAPABILITY_CACHE: OnceLock<
-    parking_lot::RwLock<HashMap<CapabilityCacheKey, CachedCapabilityEntry>>,
+    cowork_config::sync::RwLock<HashMap<CapabilityCacheKey, CachedCapabilityEntry>>,
 > = OnceLock::new();
 
 fn capability_cache()
--> &'static parking_lot::RwLock<HashMap<CapabilityCacheKey, CachedCapabilityEntry>> {
-    CAPABILITY_CACHE.get_or_init(|| parking_lot::RwLock::new(HashMap::new()))
+-> &'static cowork_config::sync::RwLock<HashMap<CapabilityCacheKey, CachedCapabilityEntry>> {
+    CAPABILITY_CACHE.get_or_init(|| cowork_config::sync::RwLock::new(HashMap::new()))
 }
 
 fn insert_cached_capability(
@@ -459,7 +459,7 @@ pub fn classify_static_endpoint_capabilities(
                         (
                             Some(NativeToolSearchKind::OpenRouterResponses),
                             None,
-                            Some("OpenRouter Responses openrouter:tool_search + Cowork QuickJS codeMode".to_string()),
+                            Some("OpenRouter Responses openrouter:tool_search + Cowork psychoscript codeMode".to_string()),
                         )
                     } else {
                         (
@@ -504,7 +504,7 @@ pub fn classify_static_endpoint_capabilities(
                         (
                             Some(NativeToolSearchKind::AnthropicBm25),
                             None,
-                            Some("Anthropic Messages native BM25 tool search + Cowork QuickJS codeMode".to_string()),
+                            Some("Anthropic Messages native BM25 tool search + Cowork psychoscript codeMode".to_string()),
                         )
                     } else {
                         (
@@ -522,7 +522,7 @@ pub fn classify_static_endpoint_capabilities(
                             Some(NativeToolSearchKind::AnthropicRegex),
                             None,
                             Some(
-                                "OpenRouter Anthropic regex tool search + Cowork QuickJS codeMode"
+                                "OpenRouter Anthropic regex tool search + Cowork psychoscript codeMode"
                                     .to_string(),
                             ),
                         )
@@ -563,7 +563,7 @@ pub fn classify_static_endpoint_capabilities(
             source: EndpointCapabilitySource::StaticClassifier,
             checked_at_ms: None,
             detail: Some(format!(
-                "Provider '{}' uses Cowork's built-in Rust toolSearch and QuickJS codeMode harness",
+                "Provider '{}' uses Cowork's built-in Rust toolSearch and psychoscript codeMode harness",
                 provider.as_str()
             )),
         },
@@ -737,11 +737,20 @@ pub async fn check_endpoint_capabilities(
         return caps;
     };
 
-    let Ok(client) = build_http_client() else {
+    let eff_base = effective_base_url(provider, base_url);
+    if let Err(reason) = validate_provider_endpoint_url(&eff_base) {
+        let mut caps = static_caps;
+        caps.native_tool_search = None;
+        caps.native_programmatic_tool_calling = None;
+        caps.checked_at_ms = Some(now_ms);
+        caps.detail = Some(reason);
+        return caps;
+    }
+
+    let Ok(client) = build_http_client_for_url(&eff_base) else {
         return static_caps;
     };
 
-    let eff_base = effective_base_url(provider, base_url);
     let host = parse_endpoint_host(&eff_base);
 
     let probed = match provider {
@@ -887,7 +896,14 @@ async fn probe_anthropic_model_endpoint(
     };
 
     let status = resp.status();
-    let body_json: Option<Value> = resp.json().await.ok();
+    let body_json: Option<Value> = if status.is_success() {
+        read_body_limited(resp, MAX_ENDPOINT_PROBE_BODY_BYTES)
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    } else {
+        None
+    };
 
     if status.is_success()
         && let Some(json) = body_json
@@ -1056,7 +1072,14 @@ async fn probe_openai_model_endpoint(
 
     let status = resp.status();
     let has_openai_processing_header = resp.headers().contains_key("openai-processing-ms");
-    let body_json: Option<Value> = resp.json().await.ok();
+    let body_json: Option<Value> = if status.is_success() {
+        read_body_limited(resp, MAX_ENDPOINT_PROBE_BODY_BYTES)
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    } else {
+        None
+    };
 
     if status.is_success()
         && let Some(json) = body_json
@@ -1314,5 +1337,76 @@ mod tests {
             );
         }
         assert!(cache.len() <= MAX_CACHED_ENDPOINTS);
+    }
+
+    #[tokio::test]
+    async fn check_endpoint_capabilities_rejects_invalid_endpoints_and_accepts_loopback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let app = axum::Router::new().fallback(move || {
+            let hits = Arc::clone(&hits_clone);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                axum::http::StatusCode::NOT_FOUND
+            }
+        });
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let userinfo_url = format!("http://user:pass@127.0.0.1:{port}/v1");
+        for (provider, model_id) in [
+            (ProviderName::Anthropic, "claude-sonnet-4-6-endpoint-guard"),
+            (ProviderName::Openai, "gpt-5.4-endpoint-guard"),
+        ] {
+            for bad in [
+                "http://api.example.com/v1",
+                "http://api.anthropic.com",
+                "http://127.0.0.2:8080/v1",
+                userinfo_url.as_str(),
+                "https://user:pass@api.openai.com/v1",
+            ] {
+                let caps = check_endpoint_capabilities(
+                    provider,
+                    Some(bad),
+                    model_id,
+                    Some("sk-test"),
+                    None,
+                    true,
+                )
+                .await;
+                assert_eq!(
+                    caps.source,
+                    EndpointCapabilitySource::StaticClassifier,
+                    "{provider:?} {bad}"
+                );
+                assert_eq!(caps.native_tool_search, None, "{provider:?} {bad}");
+                assert_eq!(
+                    caps.native_programmatic_tool_calling, None,
+                    "{provider:?} {bad}"
+                );
+                assert!(caps.detail.is_some(), "{provider:?} {bad}");
+            }
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let loopback_v1 = format!("http://127.0.0.1:{port}/v1");
+        let caps = check_endpoint_capabilities(
+            ProviderName::Openai,
+            Some(&loopback_v1),
+            "gpt-5.4-endpoint-guard",
+            Some("sk-test"),
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(caps.source, EndpointCapabilitySource::EndpointCheck);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
     }
 }

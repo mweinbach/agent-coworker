@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use cowork_config::sync::Mutex;
 use cowork_config::{ProviderName, SandboxConfig, SandboxMode, same_workspace_path};
-use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -20,7 +20,8 @@ use crate::types::{
     PersistedSessionSummary, PersistedThreadJournalEvent, PersistedThreadJournalFailure,
     PersistedThreadMetadata, PersistedThreadMetadataPatch, RootThreadListRow, RootThreadListing,
     SessionDbOptions, SessionKind, SessionPersistenceStatus, SessionTitleSource,
-    StartupReconciliationReport, ThreadJournalEventInput, ThreadSection, UpsertThreadSectionInput,
+    StartupReconciliationReport, TURN_OWNER_EVENT, ThreadJournalEventInput, ThreadSection,
+    UpsertThreadSectionInput,
 };
 use crate::write_coordinator::{
     SessionDbWriteCoordinator, SessionDbWriteCoordinatorOptions, SessionDbWriteLockDiagnostics,
@@ -1092,8 +1093,10 @@ impl SessionDb {
         after_seq: u64,
         limit: Option<usize>,
     ) -> Result<Vec<PersistedThreadJournalEvent>> {
-        // SQLite treats a negative LIMIT as unbounded.
-        let limit = limit.map_or(-1, |n| n.max(1) as i64);
+        let Ok(after_seq) = i64::try_from(after_seq) else {
+            return Ok(Vec::new());
+        };
+        let limit = clamp_journal_limit(limit);
         self.with_read_conn(|conn| {
             query_journal_events(
                 conn,
@@ -1102,7 +1105,7 @@ impl SessionDb {
                  FROM thread_journal_events
                  WHERE thread_id = ?1 AND seq > ?2
                  ORDER BY seq ASC LIMIT ?3",
-                params![thread_id, after_seq as i64, limit],
+                params![thread_id, after_seq, limit],
             )
         })
     }
@@ -2081,7 +2084,9 @@ impl SessionDb {
     ///   `has_pending_approval` in both `sessions` and `session_snapshots`, and appends a
     ///   `session.interrupted` event.
     /// - Appends `turn/completed` with `status: "interrupted"` in `thread_journal_events` for any
-    ///   open `turn/started` turn on reconciled sessions.
+    ///   open `turn/started` turn on reconciled sessions, and on every other session (root chats
+    ///   carry no `execution_state`) whose latest turn is open and not owned by a live sibling
+    ///   process ([`TURN_OWNER_EVENT`]).
     /// - Transitions stale `tasks` (`status IN ('working', 'planning')`) in the target workspace
     ///   whose sessions crashed to `failed`, releasing any active `task_work_item_claims`.
     pub async fn reconcile_stale_execution_states(
@@ -2644,32 +2649,43 @@ fn reconcile_stale_execution_states_sync(
     let mut turns_interrupted = 0_usize;
     for session_id in &reconciled_session_ids {
         let open_turns = find_open_journal_turns(&tx, session_id)?;
-        if open_turns.is_empty() {
+        turns_interrupted += close_journal_turns(&tx, session_id, &open_turns, &now)?;
+    }
+
+    // Root chats (and child agents taking a direct user turn) have no transient
+    // `execution_state`, so a crash shows only as a turn the journal never closed.
+    for session_id in sessions_with_open_latest_turn(&tx, workspace_filter)? {
+        if has_live_sibling_owner(&tx, &session_id, current_pid)? {
             continue;
         }
-        let latest_seq: i64 = tx
-            .query_row(
-                "SELECT seq FROM thread_journal_events
-                 WHERE thread_id = ?1 ORDER BY seq DESC LIMIT 1",
-                params![session_id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
-        for (next_seq, turn_id) in (latest_seq + 1..).zip(open_turns) {
-            let payload_json = serde_json::to_string(&json!({
-                "turn": {
-                    "id": turn_id,
-                    "status": "interrupted",
-                }
-            }))?;
+        let mut abandoned = Vec::new();
+        for turn_id in find_open_journal_turns(&tx, &session_id)? {
+            if !turn_has_live_sibling_owner(&tx, &session_id, &turn_id, current_pid)? {
+                abandoned.push(turn_id);
+            }
+        }
+        if abandoned.is_empty() {
+            continue;
+        }
+        turns_interrupted += close_journal_turns(&tx, &session_id, &abandoned, &now)?;
+        // A prompt the dead process was waiting on can no longer be answered.
+        let cleared = tx.execute(
+            "UPDATE sessions SET has_pending_ask = 0, has_pending_approval = 0
+             WHERE session_id = ?1 AND (has_pending_ask <> 0 OR has_pending_approval <> 0)",
+            params![session_id],
+        )?;
+        if cleared > 0 {
             tx.execute(
-                "INSERT INTO thread_journal_events (
-                   thread_id, seq, ts, event_type, turn_id, item_id, request_id, payload_json
-                 ) VALUES (?1, ?2, ?3, 'turn/completed', ?4, NULL, NULL, ?5)",
-                params![session_id, next_seq, now, turn_id, payload_json],
+                "UPDATE session_snapshots
+                 SET snapshot_json = json_set(
+                       snapshot_json,
+                       '$.hasPendingAsk', json('false'),
+                       '$.hasPendingApproval', json('false')
+                     )
+                 WHERE session_id = ?1
+                   AND json_valid(snapshot_json)",
+                params![session_id],
             )?;
-            turns_interrupted += 1;
         }
     }
 
@@ -2774,6 +2790,97 @@ fn reconcile_stale_execution_states_sync(
         turns_interrupted,
         tasks_reconciled,
     })
+}
+
+/// Sessions (in `workspace_filter`, when given) whose newest journaled turn boundary is a
+/// `turn/started`, i.e. whose latest turn never completed.
+fn sessions_with_open_latest_turn(
+    conn: &Connection,
+    workspace_filter: Option<&str>,
+) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.session_id, s.working_directory
+         FROM sessions s
+         WHERE (
+             SELECT j.event_type
+             FROM thread_journal_events j
+             WHERE j.thread_id = s.session_id
+               AND j.event_type IN ('turn/started', 'turn/completed')
+             ORDER BY j.seq DESC
+             LIMIT 1
+         ) = 'turn/started'
+         ORDER BY s.session_id",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut sessions = Vec::new();
+    for row in rows {
+        let (session_id, working_directory) = row?;
+        if workspace_filter.is_none_or(|target| same_workspace_path(&working_directory, target)) {
+            sessions.push(session_id);
+        }
+    }
+    Ok(sessions)
+}
+
+/// Whether the process that journaled [`TURN_OWNER_EVENT`] for `turn_id` is another live one.
+/// A turn without the event predates it and has no known owner.
+fn turn_has_live_sibling_owner(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    current_pid: u32,
+) -> Result<bool> {
+    let payload: Option<String> = conn
+        .query_row(
+            "SELECT payload_json FROM thread_journal_events
+             WHERE thread_id = ?1 AND event_type = ?2 AND turn_id = ?3
+             ORDER BY seq DESC LIMIT 1",
+            params![thread_id, TURN_OWNER_EVENT, turn_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let owner_pid = payload
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|payload| payload.get("ownerPid").and_then(Value::as_u64))
+        .and_then(|pid| u32::try_from(pid).ok());
+    Ok(owner_pid.is_some_and(|pid| pid != current_pid && process_alive(pid)))
+}
+
+/// Appends an `interrupted` `turn/completed` for each of `turn_ids`; returns how many.
+fn close_journal_turns(
+    tx: &Connection,
+    thread_id: &str,
+    turn_ids: &[String],
+    now: &str,
+) -> Result<usize> {
+    if turn_ids.is_empty() {
+        return Ok(0);
+    }
+    let latest_seq: i64 = tx
+        .query_row(
+            "SELECT seq FROM thread_journal_events
+             WHERE thread_id = ?1 ORDER BY seq DESC LIMIT 1",
+            params![thread_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    for (next_seq, turn_id) in (latest_seq + 1..).zip(turn_ids) {
+        let payload_json = serde_json::to_string(&json!({
+            "threadId": thread_id,
+            "turn": {
+                "id": turn_id,
+                "status": "interrupted",
+            }
+        }))?;
+        tx.execute(
+            "INSERT INTO thread_journal_events (
+               thread_id, seq, ts, event_type, turn_id, item_id, request_id, payload_json
+             ) VALUES (?1, ?2, ?3, 'turn/completed', ?4, NULL, NULL, ?5)",
+            params![thread_id, next_seq, now, turn_id, payload_json],
+        )?;
+    }
+    Ok(turn_ids.len())
 }
 
 fn find_open_journal_turns(conn: &Connection, thread_id: &str) -> Result<Vec<String>> {
@@ -3076,6 +3183,11 @@ struct RawSessionRecordRow {
     cost_tracker_json: Option<String>,
 }
 
+fn clamp_journal_limit(limit: Option<usize>) -> i64 {
+    // SQLite treats a negative LIMIT as unbounded.
+    limit.map_or(-1, |n| i64::try_from(n.max(1)).unwrap_or(i64::MAX))
+}
+
 fn query_journal_events(
     conn: &Connection,
     thread_id: &str,
@@ -3128,5 +3240,80 @@ fn parse_persisted_sandbox(session_id: &str, raw: &str) -> Option<SandboxConfig>
             );
             Some(UNPARSEABLE_SANDBOX_FALLBACK)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn list_thread_journal_events_handles_u64_and_usize_overflow() {
+        assert_eq!(clamp_journal_limit(None), -1);
+        assert_eq!(clamp_journal_limit(Some(0)), 1);
+        assert_eq!(clamp_journal_limit(Some(5)), 5);
+        assert!(clamp_journal_limit(Some(usize::MAX)) > 0);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(clamp_journal_limit(Some(usize::MAX)), i64::MAX);
+            assert_eq!(clamp_journal_limit(Some((i64::MAX as usize) + 1)), i64::MAX);
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let db = SessionDb::open(SessionDbOptions {
+            root_dir: tmp.path().join("root"),
+            sessions_dir,
+            db_path: None,
+            busy_timeout_ms: Some(5_000),
+        })
+        .await
+        .unwrap();
+
+        let inputs: Vec<ThreadJournalEventInput> = (1..=2)
+            .map(|n| ThreadJournalEventInput {
+                thread_id: "thread-1".to_owned(),
+                ts: "2026-01-01T00:00:00.000Z".to_owned(),
+                event_type: "item/completed".to_owned(),
+                turn_id: None,
+                item_id: None,
+                request_id: None,
+                payload: json!({ "n": n }),
+            })
+            .collect();
+        assert_eq!(
+            db.append_thread_journal_events(&inputs).await.unwrap(),
+            vec![1, 2]
+        );
+
+        for after_seq in [i64::MAX as u64, (i64::MAX as u64) + 1, u64::MAX] {
+            let events = db
+                .list_thread_journal_events("thread-1", after_seq, None)
+                .unwrap();
+            assert!(
+                events.is_empty(),
+                "after_seq={after_seq} must not wrap negative and replay history: {events:?}"
+            );
+        }
+
+        assert_eq!(
+            db.list_thread_journal_events("thread-1", 0, Some(1))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.list_thread_journal_events("thread-1", 0, Some(usize::MAX))
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let snap = db
+            .read_thread_journal_replay_snapshot("thread-1", u64::MAX)
+            .unwrap();
+        assert_eq!(snap.tail_seq, 2);
+        assert!(snap.events.is_none());
     }
 }

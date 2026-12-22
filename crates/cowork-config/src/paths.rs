@@ -411,12 +411,104 @@ pub fn crosses_protected_metadata(base: &Path, target: &Path, platform: &str) ->
     false
 }
 
-/// Resolves the effective user home directory honoring `COWORK_HOME_OVERRIDE`,
-/// `HOME` on non-Windows platforms, and falling back to OS home directory.
+fn get_env_for_platform<'a>(
+    env: &'a HashMap<String, String>,
+    name: &str,
+    platform: &str,
+) -> Option<&'a str> {
+    if let Some(value) = env.get(name) {
+        return Some(value.as_str());
+    }
+    if platform != "win32" {
+        return None;
+    }
+    env.iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+        .min_by_key(|(key, _)| key.as_str())
+        .map(|(_, value)| value.as_str())
+}
+
+/// Returns the current user's home directory, ignoring empty values.
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::home_dir().filter(|p| !p.as_os_str().is_empty())
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn xdg_dir(env_var: &str, fallback_rel: &str) -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os(env_var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        && dir.is_absolute()
+    {
+        return Some(dir);
+    }
+    home_dir().map(|home| home.join(fallback_rel))
+}
+
+#[cfg(windows)]
+fn windows_env_dir(env_var: &str) -> Option<PathBuf> {
+    std::env::var_os(env_var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Returns the user's configuration directory (`~/Library/Application Support` on macOS,
+/// `%APPDATA%` on Windows, `$XDG_CONFIG_HOME` or `~/.config` elsewhere).
+pub fn config_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        home_dir().map(|home| home.join("Library/Application Support"))
+    }
+    #[cfg(windows)]
+    {
+        windows_env_dir("APPDATA")
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        xdg_dir("XDG_CONFIG_HOME", ".config")
+    }
+}
+
+/// Returns the user's local data directory (`~/Library/Application Support` on macOS,
+/// `%LOCALAPPDATA%` on Windows, `$XDG_DATA_HOME` or `~/.local/share` elsewhere).
+pub fn data_local_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        home_dir().map(|home| home.join("Library/Application Support"))
+    }
+    #[cfg(windows)]
+    {
+        windows_env_dir("LOCALAPPDATA")
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        xdg_dir("XDG_DATA_HOME", ".local/share")
+    }
+}
+
+/// Returns the user's cache directory (`~/Library/Caches` on macOS, `%LOCALAPPDATA%` on Windows,
+/// `$XDG_CACHE_HOME` or `~/.cache` elsewhere).
+pub fn cache_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        home_dir().map(|home| home.join("Library/Caches"))
+    }
+    #[cfg(windows)]
+    {
+        windows_env_dir("LOCALAPPDATA")
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        xdg_dir("XDG_CACHE_HOME", ".cache")
+    }
+}
+
+/// Resolves the effective user home directory honoring `COWORK_HOME_OVERRIDE`
+/// (case-insensitively on `win32`), `HOME` on non-Windows platforms, and falling back to the OS
+/// home directory.
 pub fn resolve_home_dir(env: &HashMap<String, String>, platform: &str) -> PathBuf {
-    if let Some(override_dir) = env
-        .get(COWORK_HOME_OVERRIDE_ENV)
-        .map(|s| s.trim())
+    if let Some(override_dir) = get_env_for_platform(env, COWORK_HOME_OVERRIDE_ENV, platform)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         return canonicalize_sync(Path::new(override_dir));
@@ -428,7 +520,7 @@ pub fn resolve_home_dir(env: &HashMap<String, String>, platform: &str) -> PathBu
         return canonicalize_sync(Path::new(posix_home));
     }
 
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+    home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub fn env_map_from_process() -> HashMap<String, String> {
@@ -573,7 +665,7 @@ pub fn html_render_scoped_token(browser_access_token: &str, attachment_id: &str)
     hasher.update(browser_access_token.as_bytes());
     hasher.update(b":");
     hasher.update(attachment_id.as_bytes());
-    hex::encode(hasher.finalize())
+    data_encoding::HEXLOWER.encode(&hasher.finalize())
 }
 
 /// Writes `contents` atomically via a sibling temporary file and applies optional POSIX mode.
@@ -708,5 +800,48 @@ mod tests {
         );
         // Names that merely start with a device name are ordinary.
         assert!(strip_windows_verbatim_prefix(r"\\?\C:\console\conf\com10\lpt").is_some());
+    }
+
+    #[test]
+    fn resolve_home_dir_matches_override_case_insensitively_on_win32_only() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let override_dir = tmp.path().join("custom-home");
+        let exact_dir = tmp.path().join("exact-home");
+        let posix_home = tmp.path().join("posix-home");
+        fs::create_dir_all(&override_dir).unwrap();
+        fs::create_dir_all(&exact_dir).unwrap();
+        fs::create_dir_all(&posix_home).unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(
+            "cowork_home_override".to_string(),
+            format!(" {} ", override_dir.to_string_lossy()),
+        );
+        env.insert(
+            "HOME".to_string(),
+            posix_home.to_string_lossy().into_owned(),
+        );
+
+        assert_eq!(
+            resolve_home_dir(&env, "win32"),
+            canonicalize_sync(&override_dir)
+        );
+        assert_eq!(
+            resolve_home_dir(&env, "darwin"),
+            canonicalize_sync(&posix_home)
+        );
+        assert_eq!(
+            resolve_home_dir(&env, "linux"),
+            canonicalize_sync(&posix_home)
+        );
+
+        env.insert(
+            COWORK_HOME_OVERRIDE_ENV.to_string(),
+            exact_dir.to_string_lossy().into_owned(),
+        );
+        assert_eq!(
+            resolve_home_dir(&env, "win32"),
+            canonicalize_sync(&exact_dir)
+        );
     }
 }

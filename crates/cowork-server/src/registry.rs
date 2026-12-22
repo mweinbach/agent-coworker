@@ -4,6 +4,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use base64_helper::decode_base64_permissive;
+use cowork_config::sync::{Mutex, RwLock};
 use cowork_config::{
     AgentConfig, ChildModelRoutingMode, EDITABLE_PROVIDER_OPTION_SECTIONS, LoadConfigOptions,
     ModelRegistry, ProjectConfigPatch, ProviderName, ToolCallingPatch, ToolCallingStrategy,
@@ -27,8 +28,6 @@ use cowork_storage::{
     SessionPersistenceStatus, SessionTitleSource, ThreadJournal, ThreadJournalEventInput,
     ThreadSection, UpsertThreadSectionInput,
 };
-use dashmap::{DashMap, DashSet};
-use parking_lot::{Mutex, RwLock};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, mpsc};
@@ -38,6 +37,25 @@ use crate::http_desktop::WebDesktopService;
 use crate::send_queue::{SendEnqueueOutcome, SendSinkOutcome, SocketSendQueue};
 use crate::startup::MobileH3AdminState;
 
+/// Atomically removes `key` when `pred(key, value)` holds under `map`'s write lock, returning
+/// the removed `(K, V)` so the caller drops `V` after the lock is released.
+pub(crate) fn map_remove_if<K, V, Q>(
+    map: &RwLock<HashMap<K, V>>,
+    key: &Q,
+    pred: impl FnOnce(&K, &V) -> bool,
+) -> Option<(K, V)>
+where
+    K: Eq + std::hash::Hash + std::borrow::Borrow<Q>,
+    Q: Eq + std::hash::Hash + ?Sized,
+{
+    let mut guard = map.write();
+    if guard.get_key_value(key).is_some_and(|(k, v)| pred(k, v)) {
+        guard.remove_entry(key)
+    } else {
+        None
+    }
+}
+
 pub const DEFAULT_IDLE_EVICTION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 pub const DEFAULT_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const THREAD_READ_JOURNAL_BATCH_SIZE: usize = 250;
@@ -45,6 +63,18 @@ const THREAD_READ_JOURNAL_BATCH_SIZE: usize = 250;
 const UNREGISTERED_WORKSPACE_METHODS: &[&str] = &["cowork/creation/preflight"];
 /// TS `MAX_ATTACHMENT_UPLOAD_BASE64_SIZE`: the base64 length of a 100 MB upload.
 const MAX_ATTACHMENT_UPLOAD_BASE64_SIZE: usize = (100usize * 1024 * 1024).div_ceil(3) * 4;
+
+fn fallback_backup_dir_name() -> String {
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        format!("cowork-session-backups-{}", unsafe { libc::geteuid() })
+    }
+    #[cfg(not(unix))]
+    {
+        "cowork-session-backups".to_owned()
+    }
+}
 
 /// Turn id of the synthetic leading turn `thread/read` uses for unjournaled seed messages
 /// (matches the TS thread-management `readThread` "seed" turn).
@@ -281,7 +311,7 @@ pub(crate) struct ThreadEmitGateState {
 }
 
 impl ThreadEmitGate {
-    pub(crate) fn lock(&self) -> parking_lot::MutexGuard<'_, ThreadEmitGateState> {
+    pub(crate) fn lock(&self) -> cowork_config::sync::MutexGuard<'_, ThreadEmitGateState> {
         self.state.lock()
     }
 
@@ -304,6 +334,22 @@ impl ThreadEmitGate {
 
     fn all_persisted(&self) -> bool {
         self.unpersisted.load(std::sync::atomic::Ordering::SeqCst) == 0
+    }
+
+    /// Waits (until `deadline`) for every emitted event to be durable in the journal.
+    async fn wait_until_persisted(&self, deadline: Instant) {
+        loop {
+            let persisted = self.persisted.notified();
+            tokio::pin!(persisted);
+            persisted.as_mut().enable();
+            if self.all_persisted()
+                || tokio::time::timeout_at(deadline.into(), persisted)
+                    .await
+                    .is_err()
+            {
+                return;
+            }
+        }
     }
 }
 
@@ -363,6 +409,11 @@ pub struct LiveSession {
     pub harness_context: Option<Value>,
     pub config_overrides: Map<String, Value>,
     pub messages: Vec<Value>,
+    /// The running turn's accepted user message, until that turn stores its own transcript.
+    /// Every persist meanwhile writes it after `messages`, so a server that dies mid-turn
+    /// leaves the request in the model's history. It stays out of `messages` because thread
+    /// reads show that turn from its journaled items.
+    pub pending_turn_message: Option<Value>,
     /// The stored system prompt of a non-root (child agent) session, carried so metadata
     /// persists (title, model, config, ...) write it back unchanged. Always empty for root
     /// sessions, which rebuild their prompt every turn (`AgentSessionFromPersisted.ts`
@@ -451,8 +502,19 @@ impl LiveSession {
             has_pending_ask: self.has_pending_ask,
             has_pending_approval: self.has_pending_approval,
             system_prompt: self.system_prompt.clone(),
-            messages: self.messages.clone(),
-            last_memory_generated_index: self.last_memory_generated_index,
+            messages: self
+                .messages
+                .iter()
+                .chain(&self.pending_turn_message)
+                .cloned()
+                .collect(),
+            // Storage defaults an absent cursor to the whole transcript, which must not count
+            // a request the memory generator has not seen answered.
+            last_memory_generated_index: self.last_memory_generated_index.or_else(|| {
+                self.pending_turn_message
+                    .is_some()
+                    .then_some(self.messages.len())
+            }),
             provider_state: self.provider_state.clone(),
             todos: self.todos.clone(),
             harness_context: self.harness_context.clone(),
@@ -528,6 +590,10 @@ impl LiveSession {
     fn refresh_root(&mut self, mut fresh: Self) {
         fresh.subscribers = std::mem::take(&mut self.subscribers);
         fresh.idle_since = self.idle_since;
+        // A running turn keeps its hold on the session and its accepted message.
+        fresh.busy = self.busy;
+        fresh.active_cost_tracker = self.active_cost_tracker.take();
+        fresh.pending_turn_message = self.pending_turn_message.take();
         for (key, value) in std::mem::take(&mut self.config_overrides) {
             if !matches!(
                 key.as_str(),
@@ -625,6 +691,7 @@ impl LiveSession {
             harness_context: record.harness_context,
             config_overrides,
             messages: record.messages,
+            pending_turn_message: None,
             system_prompt: if record.session_kind == SessionKind::Root {
                 String::new()
             } else {
@@ -737,6 +804,33 @@ impl Default for ConnectionAccessFlags {
     }
 }
 
+/// RAII guard holding `LiveSession::busy = true` (with `idle_since` cleared) while a mutating
+/// operation runs on a thread, restoring `idle_since` when unsubscribed and waking
+/// [`ServerRuntimeState::turn_settled_notify`] on drop.
+pub(crate) struct SessionBusyClaimGuard {
+    live: Arc<Mutex<LiveSession>>,
+    turn_settled_notify: Arc<Notify>,
+}
+
+impl SessionBusyClaimGuard {
+    pub(crate) fn live(&self) -> &Arc<Mutex<LiveSession>> {
+        &self.live
+    }
+}
+
+impl Drop for SessionBusyClaimGuard {
+    fn drop(&mut self) {
+        {
+            let mut live = self.live.lock();
+            live.busy = false;
+            if live.subscribers.is_empty() {
+                live.idle_since = Some(Instant::now());
+            }
+        }
+        self.turn_settled_notify.notify_waiters();
+    }
+}
+
 pub struct ServerRuntimeState {
     pub working_directory: PathBuf,
     pub homedir: PathBuf,
@@ -768,7 +862,7 @@ pub struct ServerRuntimeState {
     pub(crate) turn_settled_notify: Arc<Notify>,
     pub(crate) skill_mutation_bus: Mutex<Option<Arc<cowork_harness::SkillMutationBus>>>,
     pub(crate) skill_watcher_seq: std::sync::atomic::AtomicU64,
-    pub(crate) agent_controls: DashMap<String, Arc<cowork_harness::AgentControl>>,
+    pub(crate) agent_controls: RwLock<HashMap<String, Arc<cowork_harness::AgentControl>>>,
     runtime_env_overlay: RwLock<HashMap<String, String>>,
     /// Managed runtime refused by [`Self::effective_tool_env`]'s integrity re-check; its
     /// entries stay stripped from every later tool env.
@@ -779,53 +873,64 @@ pub struct ServerRuntimeState {
     startup_notify: Arc<Notify>,
     bootstrap_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub(crate) oauth_manager: Arc<cowork_providers::PkceOAuthManager>,
-    pub(crate) oauth_challenges_by_provider: DashMap<(ProviderName, String), String>,
+    pub(crate) oauth_challenges_by_provider: RwLock<HashMap<(ProviderName, String), String>>,
     pub(crate) codex_pool: Arc<cowork_providers::codex_app_server::CodexAppServerPool>,
     pub(crate) pending_codex_logins:
-        DashMap<(ProviderName, String), crate::provider_routes::PendingCodexLogin>,
-    pub(crate) active_turns: DashMap<String, crate::jsonrpc_turn::ActiveTurnControl>,
+        RwLock<HashMap<(ProviderName, String), crate::provider_routes::PendingCodexLogin>>,
+    pub(crate) active_turns: RwLock<HashMap<String, crate::jsonrpc_turn::ActiveTurnControl>>,
     /// Sessions deleted (or being deleted) by `cowork/session/delete`. Session ids are never
     /// reused, so a tombstone makes late writers (a cancelled turn's final persist, title or
     /// memory jobs) no-ops instead of resurrecting the deleted rows.
     deleted_sessions: RwLock<HashSet<String>>,
+    /// Set (under the `deleted_sessions` write lock) once shutdown starts; no turn is admitted
+    /// afterwards.
+    shutting_down: std::sync::atomic::AtomicBool,
     /// Per-thread advanced-memory generation queue (TS `AgentSession.memoryGenerationQueue`).
     /// An entry exists only while a generation holds or waits on it; the last guard to release
     /// removes it (see `MemoryGenerationGuard`).
-    pub(crate) memory_generation_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
-    pub(crate) interaction_managers: DashMap<String, Arc<cowork_harness::InteractionManager>>,
+    pub(crate) memory_generation_locks: RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) interaction_managers:
+        RwLock<HashMap<String, Arc<cowork_harness::InteractionManager>>>,
     /// Interaction managers replaced by a later turn, kept (bounded by count and the receipt
     /// window) so a retried answer to an already-resolved server request is still recognized as
     /// a duplicate after the next turn starts (see `retire_interaction_manager`).
-    pub(crate) retired_interaction_managers: DashMap<
-        String,
-        std::collections::VecDeque<(Instant, Arc<cowork_harness::InteractionManager>)>,
+    #[allow(clippy::type_complexity)]
+    pub(crate) retired_interaction_managers: RwLock<
+        HashMap<
+            String,
+            std::collections::VecDeque<(Instant, Arc<cowork_harness::InteractionManager>)>,
+        >,
     >,
     /// Setup-phase interrupt flags of reserved turns: `turn/start` reserves the thread before its
     /// async setup and publishes `active_turns` only once the runner exists, so a
     /// `turn/interrupt` in between sets this flag and the turn ends before its first step.
-    pub(crate) turn_setup_interrupts: DashMap<String, Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) turn_setup_interrupts: RwLock<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
     /// Serializes each session's `persist_live_session` writes.
-    pub(crate) session_persist_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    pub(crate) session_persist_locks: RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Per-thread emission/resume cut (see [`ThreadEmitGate`]).
-    pub(crate) thread_emit_gates: DashMap<String, Arc<ThreadEmitGate>>,
-    pub(crate) idempotency_ledgers: DashMap<String, Arc<cowork_harness::TurnIdempotencyLedger>>,
-    pub(crate) sessions: DashMap<String, Arc<Mutex<LiveSession>>>,
-    pub(crate) creation_keys: DashMap<String, String>,
-    pub(crate) ws_sinks: DashMap<String, WsSinkEntry>,
-    pub(crate) closed_connections: DashMap<String, Instant>,
-    pub(crate) connection_access: DashMap<String, ConnectionAccessFlags>,
-    pub(crate) workspace_state_ids: DashMap<String, String>,
-    pub(crate) workspace_subscribers: DashMap<String, HashSet<String>>,
+    pub(crate) thread_emit_gates: RwLock<HashMap<String, Arc<ThreadEmitGate>>>,
+    pub(crate) idempotency_ledgers:
+        RwLock<HashMap<String, Arc<cowork_harness::TurnIdempotencyLedger>>>,
+    pub(crate) sessions: RwLock<HashMap<String, Arc<Mutex<LiveSession>>>>,
+    pub(crate) creation_keys: RwLock<HashMap<String, String>>,
+    pub(crate) ws_sinks: RwLock<HashMap<String, WsSinkEntry>>,
+    pub(crate) closed_connections: RwLock<HashMap<String, Instant>>,
+    pub(crate) connection_access: RwLock<HashMap<String, ConnectionAccessFlags>>,
+    pub(crate) workspace_state_ids: RwLock<HashMap<String, String>>,
+    pub(crate) workspace_subscribers: RwLock<HashMap<String, HashSet<String>>>,
     /// Short-TTL cache for per-workspace `PromptProviderCatalog` snapshots built at turn start.
-    pub(crate) prompt_provider_catalog_cache: DashMap<
-        PathBuf,
-        (
-            Instant,
-            cowork_harness::system_prompt::PromptProviderCatalog,
-        ),
+    #[allow(clippy::type_complexity)]
+    pub(crate) prompt_provider_catalog_cache: RwLock<
+        HashMap<
+            PathBuf,
+            (
+                Instant,
+                cowork_harness::system_prompt::PromptProviderCatalog,
+            ),
+        >,
     >,
     /// In-flight background Google Gemini reasoning-effort probes keyed by `(base_url_key, lower_model_id)`.
-    pub(crate) google_reasoning_probes_in_flight: DashSet<(String, String)>,
+    pub(crate) google_reasoning_probes_in_flight: RwLock<HashSet<(String, String)>>,
 }
 
 impl ServerRuntimeState {
@@ -844,9 +949,9 @@ impl ServerRuntimeState {
         network_exposed_listener: bool,
         max_pending_requests: usize,
     ) -> Self {
-        let sandbox_manager = cowork_sandbox::SandboxManager::with_cache(Arc::new(
-            cowork_sandbox::WorkspaceProtectedPathsCache::new(),
-        ));
+        // Shares the process-wide cache with shell commands: it waits only briefly for the OS to
+        // start watching a folder, so a busy host cannot stall a document preview.
+        let sandbox_manager = cowork_sandbox::SandboxManager::new();
         let soffice_runner = Arc::new(cowork_env::SofficeRunner::new(
             cowork_env::SofficeRunnerConfig {
                 max_concurrent: 2,
@@ -903,7 +1008,7 @@ impl ServerRuntimeState {
             .or_else(|| env.get("TEMP"))
             .map(PathBuf::from)
             .unwrap_or_else(|| ai_paths.root_dir.join("tmp"))
-            .join("cowork-session-backups");
+            .join(fallback_backup_dir_name());
         let backup_manager = Arc::new(
             cowork_harness::backups::WorkspaceBackupManager::with_fallback_root(
                 ai_paths.root_dir.clone(),
@@ -977,7 +1082,7 @@ impl ServerRuntimeState {
             turn_settled_notify: Arc::new(Notify::new()),
             skill_mutation_bus: Mutex::new(None),
             skill_watcher_seq: std::sync::atomic::AtomicU64::new(0),
-            agent_controls: DashMap::new(),
+            agent_controls: RwLock::new(HashMap::new()),
             runtime_env_overlay: RwLock::new(HashMap::new()),
             runtime_refused_dir: RwLock::new(None),
             runtime_trusted_keys: RwLock::new(cowork_env::TrustedKeyRing::with_official_defaults()),
@@ -990,32 +1095,33 @@ impl ServerRuntimeState {
             startup_notify: Arc::new(Notify::new()),
             bootstrap_task: Mutex::new(None),
             oauth_manager: Arc::new(cowork_providers::PkceOAuthManager::new()),
-            oauth_challenges_by_provider: DashMap::new(),
+            oauth_challenges_by_provider: RwLock::new(HashMap::new()),
             codex_pool: Arc::new(cowork_providers::codex_app_server::CodexAppServerPool::new()),
-            pending_codex_logins: DashMap::new(),
-            active_turns: DashMap::new(),
+            pending_codex_logins: RwLock::new(HashMap::new()),
+            active_turns: RwLock::new(HashMap::new()),
             deleted_sessions: RwLock::new(HashSet::new()),
-            memory_generation_locks: DashMap::new(),
-            interaction_managers: DashMap::new(),
-            retired_interaction_managers: DashMap::new(),
-            turn_setup_interrupts: DashMap::new(),
-            thread_emit_gates: DashMap::new(),
-            session_persist_locks: DashMap::new(),
-            idempotency_ledgers: DashMap::new(),
-            sessions: DashMap::new(),
-            creation_keys: DashMap::new(),
-            ws_sinks: DashMap::new(),
-            closed_connections: DashMap::new(),
-            connection_access: DashMap::new(),
-            workspace_state_ids: DashMap::new(),
-            workspace_subscribers: DashMap::new(),
-            prompt_provider_catalog_cache: DashMap::new(),
-            google_reasoning_probes_in_flight: DashSet::new(),
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
+            memory_generation_locks: RwLock::new(HashMap::new()),
+            interaction_managers: RwLock::new(HashMap::new()),
+            retired_interaction_managers: RwLock::new(HashMap::new()),
+            turn_setup_interrupts: RwLock::new(HashMap::new()),
+            thread_emit_gates: RwLock::new(HashMap::new()),
+            session_persist_locks: RwLock::new(HashMap::new()),
+            idempotency_ledgers: RwLock::new(HashMap::new()),
+            sessions: RwLock::new(HashMap::new()),
+            creation_keys: RwLock::new(HashMap::new()),
+            ws_sinks: RwLock::new(HashMap::new()),
+            closed_connections: RwLock::new(HashMap::new()),
+            connection_access: RwLock::new(HashMap::new()),
+            workspace_state_ids: RwLock::new(HashMap::new()),
+            workspace_subscribers: RwLock::new(HashMap::new()),
+            prompt_provider_catalog_cache: RwLock::new(HashMap::new()),
+            google_reasoning_probes_in_flight: RwLock::new(HashSet::new()),
         }
     }
 
     pub fn active_session_count(&self) -> usize {
-        self.sessions.len()
+        self.sessions.read().len()
     }
 
     /// The model registry for this runtime's built-in dir. It follows the active models.dev
@@ -1031,10 +1137,14 @@ impl ServerRuntimeState {
         cwd: &Path,
     ) -> cowork_harness::system_prompt::PromptProviderCatalog {
         const TTL: Duration = Duration::from_secs(10);
-        if let Some(entry) = self.prompt_provider_catalog_cache.get(cwd)
-            && entry.0.elapsed() < TTL
-        {
-            return entry.1.clone();
+        let cached = self
+            .prompt_provider_catalog_cache
+            .read()
+            .get(cwd)
+            .filter(|(ts, _)| ts.elapsed() < TTL)
+            .map(|(_, catalog)| catalog.clone());
+        if let Some(catalog) = cached {
+            return catalog;
         }
         let catalog = cowork_harness::system_prompt::PromptProviderCatalog::from_snapshot(
             cowork_providers::read_provider_catalog_snapshot(
@@ -1042,13 +1152,17 @@ impl ServerRuntimeState {
             )
             .await,
         );
-        self.prompt_provider_catalog_cache
+        let prev = self
+            .prompt_provider_catalog_cache
+            .write()
             .insert(cwd.to_path_buf(), (Instant::now(), catalog.clone()));
+        drop(prev);
         catalog
     }
 
     pub(crate) fn invalidate_prompt_provider_catalog_cache(&self) {
-        self.prompt_provider_catalog_cache.clear();
+        let cleared = std::mem::take(&mut *self.prompt_provider_catalog_cache.write());
+        drop(cleared);
     }
 
     pub fn load_workspace_config(&self, cwd: &Path) -> anyhow::Result<AgentConfig> {
@@ -1071,8 +1185,9 @@ impl ServerRuntimeState {
         tx: mpsc::Sender<String>,
     ) -> tokio_util::sync::CancellationToken {
         let overflow_cancel = tokio_util::sync::CancellationToken::new();
-        self.closed_connections.remove(connection_id);
-        self.ws_sinks.insert(
+        self.closed_connections.write().remove(connection_id);
+        self.send_queue.register_connection(connection_id);
+        let prev = self.ws_sinks.write().insert(
             connection_id.to_owned(),
             WsSinkEntry {
                 tx,
@@ -1080,11 +1195,12 @@ impl ServerRuntimeState {
                 overflow_cancel: overflow_cancel.clone(),
             },
         );
+        drop(prev);
         overflow_cancel
     }
 
     pub fn mark_connection_ready(&self, connection_id: &str) {
-        if let Some(entry) = self.ws_sinks.get(connection_id) {
+        if let Some(entry) = self.ws_sinks.read().get(connection_id) {
             entry
                 .ready
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -1093,19 +1209,15 @@ impl ServerRuntimeState {
 
     pub fn ready_ws_connection_ids(&self) -> Vec<String> {
         self.ws_sinks
+            .read()
             .iter()
-            .filter(|entry| {
-                entry
-                    .value()
-                    .ready
-                    .load(std::sync::atomic::Ordering::Acquire)
-            })
-            .map(|entry| entry.key().clone())
+            .filter(|(_, entry)| entry.ready.load(std::sync::atomic::Ordering::Acquire))
+            .map(|(cid, _)| cid.clone())
             .collect()
     }
 
     pub fn is_connection_closed(&self, connection_id: &str) -> bool {
-        self.closed_connections.contains_key(connection_id)
+        self.closed_connections.read().contains_key(connection_id)
     }
 
     pub fn set_mobile_h3(&self, mobile_h3: Option<Arc<MobileH3AdminState>>) {
@@ -1122,9 +1234,10 @@ impl ServerRuntimeState {
         }
         let previous = self
             .connection_access
+            .write()
             .insert(connection_id.to_owned(), flags);
         if self.is_connection_closed(connection_id) {
-            self.connection_access.remove(connection_id);
+            self.connection_access.write().remove(connection_id);
             return;
         }
         // Mobile requests reapply the current grants on every RPC.
@@ -1135,8 +1248,8 @@ impl ServerRuntimeState {
             self.task_subscribers.remove_connection(connection_id);
         }
         if !flags.workspace_control_events_allowed {
-            for mut entry in self.workspace_subscribers.iter_mut() {
-                entry.value_mut().remove(connection_id);
+            for subscribers in self.workspace_subscribers.write().values_mut() {
+                subscribers.remove(connection_id);
             }
         }
     }
@@ -1150,12 +1263,13 @@ impl ServerRuntimeState {
             return false;
         }
         self.workspace_subscribers
+            .write()
             .entry(key.to_owned())
             .or_default()
             .insert(connection_id.to_owned());
         // A disconnect or a change of mobile grants can race the insertion.
         if !allowed() {
-            if let Some(mut subscribers) = self.workspace_subscribers.get_mut(key) {
+            if let Some(subscribers) = self.workspace_subscribers.write().get_mut(key) {
                 subscribers.remove(connection_id);
             }
             return false;
@@ -1165,15 +1279,17 @@ impl ServerRuntimeState {
 
     pub fn is_workspace_control_events_allowed(&self, connection_id: &str) -> bool {
         self.connection_access
+            .read()
             .get(connection_id)
-            .map(|r| r.value().workspace_control_events_allowed)
+            .map(|r| r.workspace_control_events_allowed)
             .unwrap_or(true)
     }
 
     pub fn is_task_read_allowed(&self, connection_id: &str) -> bool {
         self.connection_access
+            .read()
             .get(connection_id)
-            .map(|r| r.value().task_read_allowed)
+            .map(|r| r.task_read_allowed)
             .unwrap_or(true)
     }
 
@@ -1181,23 +1297,26 @@ impl ServerRuntimeState {
         // Tombstone FIRST before sweeping subscribers so any concurrent `subscribe` /
         // `subscribe_workspace_control` racing disconnect cannot re-insert a zombie id (`SRV-16`).
         let now = Instant::now();
-        self.closed_connections
-            .insert(connection_id.to_owned(), now);
-        if self.closed_connections.len() > CLOSED_CONNECTION_TOMBSTONE_PRUNE_THRESHOLD {
-            self.closed_connections
-                .retain(|_, ts| ts.elapsed() < CLOSED_CONNECTION_TOMBSTONE_TTL);
+        {
+            let mut closed = self.closed_connections.write();
+            closed.insert(connection_id.to_owned(), now);
+            if closed.len() > CLOSED_CONNECTION_TOMBSTONE_PRUNE_THRESHOLD {
+                closed.retain(|_, ts| ts.elapsed() < CLOSED_CONNECTION_TOMBSTONE_TTL);
+            }
         }
-        if let Some((_, sink)) = self.ws_sinks.remove(connection_id) {
+        let sink = self.ws_sinks.write().remove(connection_id);
+        if let Some(sink) = sink {
             sink.overflow_cancel.cancel();
         }
-        self.connection_access.remove(connection_id);
+        self.connection_access.write().remove(connection_id);
         self.send_queue.remove_connection(connection_id);
         self.task_subscribers.remove_connection(connection_id);
-        for mut entry in self.workspace_subscribers.iter_mut() {
-            entry.value_mut().remove(connection_id);
+        for subscribers in self.workspace_subscribers.write().values_mut() {
+            subscribers.remove(connection_id);
         }
-        for entry in self.sessions.iter() {
-            let mut live = entry.value().lock();
+        let live_sessions: Vec<_> = self.sessions.read().values().cloned().collect();
+        for live_arc in live_sessions {
+            let mut live = live_arc.lock();
             if live.subscribers.remove(connection_id) && live.subscribers.is_empty() {
                 live.idle_since = Some(now);
             }
@@ -1260,9 +1379,15 @@ impl ServerRuntimeState {
         let mut prepared = crate::send_queue::PreparedBroadcastFrame::new(payload);
         let mut overflowed_cids = Vec::new();
         for cid in cids {
-            let Some(tx) = self.ws_sinks.get(cid).map(|r| r.value().tx.clone()) else {
+            if self.is_connection_closed(cid) {
+                continue;
+            }
+            let Some(tx) = self.ws_sinks.read().get(cid).map(|r| r.tx.clone()) else {
                 continue;
             };
+            if self.is_connection_closed(cid) {
+                continue;
+            }
             let outcome = self
                 .send_queue
                 .send_prepared(cid, &mut prepared, |serialized| {
@@ -1274,6 +1399,8 @@ impl ServerRuntimeState {
                 });
             if outcome == SendEnqueueOutcome::Overflowed {
                 overflowed_cids.push(cid.clone());
+            } else if self.is_connection_closed(cid) {
+                self.send_queue.remove_connection(cid);
             }
         }
         for cid in overflowed_cids {
@@ -1327,10 +1454,19 @@ impl ServerRuntimeState {
 
     pub(crate) fn interrupt_session_for_quiesce(&self, session_id: &str, reason: &str) {
         self.interrupt_turn_setup(session_id);
-        if let Some(ctrl) = self.active_turns.get(session_id) {
-            ctrl.cancel.interrupt(reason);
-            ctrl.steer.interrupt_codex_if_bound();
-            ctrl.interactions.cancel_all_pending(reason);
+        // Release the `active_turns` read guard before interrupting or cancelling
+        // pending interactions to preserve lock order (matching `handle_turn_steer`).
+        let active = self.active_turns.read().get(session_id).map(|ctrl| {
+            (
+                ctrl.cancel.clone(),
+                Arc::clone(&ctrl.steer),
+                Arc::clone(&ctrl.interactions),
+            )
+        });
+        if let Some((cancel, steer, interactions)) = active {
+            cancel.interrupt(reason);
+            steer.interrupt_codex_if_bound();
+            interactions.cancel_all_pending(reason);
         }
         if let Some(live_arc) = self.get_live_thread(session_id) {
             let mut live = live_arc.lock();
@@ -1341,13 +1477,20 @@ impl ServerRuntimeState {
     }
 
     pub fn send_value_to_connection(&self, connection_id: &str, payload: &Value) {
+        if self.is_connection_closed(connection_id) {
+            return;
+        }
         let Some(tx) = self
             .ws_sinks
+            .read()
             .get(connection_id)
-            .map(|r| r.value().tx.clone())
+            .map(|r| r.tx.clone())
         else {
             return;
         };
+        if self.is_connection_closed(connection_id) {
+            return;
+        }
         let outcome = self.send_queue.send(connection_id, payload, |serialized| {
             match tx.try_send(serialized.to_owned()) {
                 Ok(()) => SendSinkOutcome::Accepted,
@@ -1357,14 +1500,17 @@ impl ServerRuntimeState {
         });
         if outcome == SendEnqueueOutcome::Overflowed {
             self.disconnect_overflowed_connection(connection_id);
+        } else if self.is_connection_closed(connection_id) {
+            self.send_queue.remove_connection(connection_id);
         }
     }
 
     pub fn flush_connection_queue(&self, connection_id: &str) {
         let Some(tx) = self
             .ws_sinks
+            .read()
             .get(connection_id)
-            .map(|r| r.value().tx.clone())
+            .map(|r| r.tx.clone())
         else {
             self.send_queue.remove_connection(connection_id);
             return;
@@ -1983,9 +2129,8 @@ impl ServerRuntimeState {
                 })
             })
             .collect();
-        let agents = self
-            .agent_controls
-            .get(&live.id)
+        let agent_ctrl = self.agent_controls.read().get(&live.id).cloned();
+        let agents = agent_ctrl
             .and_then(|ctrl| serde_json::to_value(ctrl.list(true)).ok())
             .unwrap_or_else(|| json!([]));
         let session_usage = live.effective_session_usage_snapshot();
@@ -2043,14 +2188,14 @@ impl ServerRuntimeState {
         };
         let persist_lock = Arc::clone(
             self.session_persist_locks
+                .write()
                 .entry(thread_id.clone())
-                .or_default()
-                .value(),
+                .or_default(),
         );
         let _persisting = persist_lock.lock().await;
         let mut live = live_arc.lock();
         if !live.busy
-            && !self.active_turns.contains_key(&thread_id)
+            && !self.active_turns.read().contains_key(&thread_id)
             && let Some(record) = self
                 .session_db
                 .get_newer_session_record(&thread_id, live.stored_seq)?
@@ -2100,9 +2245,9 @@ impl ServerRuntimeState {
         let lock_id = live_arc.lock().id.clone();
         let persist_lock = Arc::clone(
             self.session_persist_locks
+                .write()
                 .entry(lock_id)
-                .or_default()
-                .value(),
+                .or_default(),
         );
         let _persisting = persist_lock.lock().await;
         let (session_id, snapshot_data, root_revision, child_budget) = {
@@ -2139,7 +2284,7 @@ impl ServerRuntimeState {
                     if let Some(record) = self.session_db.get_session_record(&session_id)? {
                         let mut live = live_arc.lock();
                         if live_is_authoritative
-                            || (!live.busy && !self.active_turns.contains_key(&session_id))
+                            || (!live.busy && !self.active_turns.read().contains_key(&session_id))
                         {
                             live.refresh_root(self.hydrate_session(record));
                         }
@@ -2178,9 +2323,15 @@ impl ServerRuntimeState {
             }
             self.build_session_snapshot_for_live(&live)
         };
-        self.session_db
+        // The session row above is the saved turn; the snapshot is a projection rebuilt by the
+        // next persist, so failing to write it must not report the turn as lost.
+        if let Err(error) = self
+            .session_db
             .persist_session_snapshot_at_revision(&session_id, &snapshot_json, Some(seq))
-            .await?;
+            .await
+        {
+            tracing::warn!(%session_id, %error, "Could not save the session snapshot");
+        }
         // A delete may have committed between the check above and these writes; undo them so
         // the deleted session cannot reappear.
         if self.is_session_deleted(&session_id) {
@@ -2229,12 +2380,18 @@ impl ServerRuntimeState {
     pub(crate) fn turn_admission_guard(
         &self,
         thread_id: &str,
-    ) -> Result<parking_lot::RwLockReadGuard<'_, HashSet<String>>, JsonRpcLiteError> {
+    ) -> Result<cowork_config::sync::RwLockReadGuard<'_, HashSet<String>>, JsonRpcLiteError> {
         let deleted = self.deleted_sessions.read();
         if deleted.contains(thread_id) {
             return Err(JsonRpcLiteError::new(
                 error_codes::INVALID_PARAMS,
                 format!("Unknown thread: {thread_id}"),
+            ));
+        }
+        if self.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(JsonRpcLiteError::new(
+                error_codes::INVALID_REQUEST,
+                "The server is shutting down.",
             ));
         }
         Ok(deleted)
@@ -2255,8 +2412,10 @@ impl ServerRuntimeState {
             .filter(|s| !s.is_empty())
             .map(|cid| format!("{cwd_str}\0{cid}"));
 
-        if let Some(key) = &creation_key
-            && let Some(existing_id) = self.creation_keys.get(key).map(|v| v.value().clone())
+        let existing_id = creation_key
+            .as_ref()
+            .and_then(|key| self.creation_keys.read().get(key).cloned());
+        if let Some(existing_id) = existing_id
             && let Some(live_arc) = self.try_load_thread(&existing_id)?
         {
             self.subscribe(connection_id, &existing_id);
@@ -2343,6 +2502,7 @@ impl ServerRuntimeState {
             harness_context: None,
             config_overrides: Map::new(),
             messages: Vec::new(),
+            pending_turn_message: None,
             system_prompt: String::new(),
             subscribers,
             idle_since: None,
@@ -2374,9 +2534,11 @@ impl ServerRuntimeState {
                 if self.is_session_deleted(&bound) {
                     return Err(format!("Unknown thread: {bound}"));
                 }
-                self.creation_keys.insert(key.clone(), bound.clone());
+                self.creation_keys
+                    .write()
+                    .insert(key.clone(), bound.clone());
                 if self.is_session_deleted(&bound) {
-                    self.creation_keys.retain(|_, v| v != &bound);
+                    self.creation_keys.write().retain(|_, v| v != &bound);
                     return Err(format!("Unknown thread: {bound}"));
                 }
                 let Some(seq) = created_seq else {
@@ -2393,7 +2555,7 @@ impl ServerRuntimeState {
 
         // Check tombstone before inserting into `self.sessions` (`SRV-19`).
         if self.is_session_deleted(&winning_id) {
-            self.creation_keys.retain(|_, v| v != &winning_id);
+            self.creation_keys.write().retain(|_, v| v != &winning_id);
             return Err(format!("Unknown thread: {winning_id}"));
         }
 
@@ -2401,16 +2563,17 @@ impl ServerRuntimeState {
         // creator installs its instance; keep whichever was installed first so every caller
         // shares one subscriber set and one `busy` reservation.
         let created = Arc::new(Mutex::new(live));
-        let installed = self
-            .sessions
-            .entry(winning_id.clone())
-            .or_insert_with(|| Arc::clone(&created))
-            .value()
-            .clone();
-        if self.is_session_deleted(&winning_id) {
+        let installed = Arc::clone(
             self.sessions
-                .remove_if(&winning_id, |_, v| Arc::ptr_eq(v, &created));
-            self.creation_keys.retain(|_, v| v != &winning_id);
+                .write()
+                .entry(winning_id.clone())
+                .or_insert_with(|| Arc::clone(&created)),
+        );
+        if self.is_session_deleted(&winning_id) {
+            drop(map_remove_if(&self.sessions, &winning_id, |_, v| {
+                Arc::ptr_eq(v, &created)
+            }));
+            self.creation_keys.write().retain(|_, v| v != &winning_id);
             return Err(format!("Unknown thread: {winning_id}"));
         }
         let live_arc = if Arc::ptr_eq(&installed, &created) {
@@ -2426,9 +2589,10 @@ impl ServerRuntimeState {
         .map_err(|e| format!("Failed to persist thread: {e}"))?;
 
         if self.is_session_deleted(&winning_id) {
-            self.sessions
-                .remove_if(&winning_id, |_, v| Arc::ptr_eq(v, &live_arc));
-            self.creation_keys.retain(|_, v| v != &winning_id);
+            drop(map_remove_if(&self.sessions, &winning_id, |_, v| {
+                Arc::ptr_eq(v, &live_arc)
+            }));
+            self.creation_keys.write().retain(|_, v| v != &winning_id);
             return Err(format!("Unknown thread: {winning_id}"));
         }
 
@@ -2460,9 +2624,9 @@ impl ServerRuntimeState {
         let session_id = live_arc.lock().id.clone();
         let persist_lock = Arc::clone(
             self.session_persist_locks
+                .write()
                 .entry(session_id.clone())
-                .or_default()
-                .value(),
+                .or_default(),
         );
         let _persisting = persist_lock.lock().await;
         if self.is_session_deleted(&session_id) {
@@ -2513,7 +2677,7 @@ impl ServerRuntimeState {
     }
 
     pub fn get_live_thread(&self, thread_id: &str) -> Option<Arc<Mutex<LiveSession>>> {
-        self.sessions.get(thread_id).map(|r| r.value().clone())
+        self.sessions.read().get(thread_id).cloned()
     }
 
     /// Gets a live thread or rehydrates it from `SessionDb` if previously evicted.
@@ -2541,22 +2705,87 @@ impl ServerRuntimeState {
         // thread since the miss above. Keep whichever instance was installed first so every
         // caller shares one subscriber set and one `busy` reservation; a losing hydration is
         // plain data with no side effects and is simply dropped.
-        let installed = self
-            .sessions
-            .entry(thread_id.to_owned())
-            .or_insert_with(|| Arc::clone(&hydrated))
-            .value()
-            .clone();
+        let installed = Arc::clone(
+            self.sessions
+                .write()
+                .entry(thread_id.to_owned())
+                .or_insert_with(|| Arc::clone(&hydrated)),
+        );
         // A delete tombstones before it drops the live entry; re-check so a hydration that
         // raced past the check above cannot leave a deleted thread live.
         if self.is_session_deleted(thread_id) {
             if Arc::ptr_eq(&installed, &hydrated) {
-                self.sessions
-                    .remove_if(thread_id, |_, v| Arc::ptr_eq(v, &installed));
+                drop(map_remove_if(&self.sessions, thread_id, |_, v| {
+                    Arc::ptr_eq(v, &installed)
+                }));
             }
             return Ok(None);
         }
         Ok(Some(installed))
+    }
+
+    /// Claims `live.busy` on `thread_id` only if it is currently loaded in memory.
+    /// Returns `Ok(None)` when unloaded (unless a turn is active or in setup).
+    pub(crate) fn try_claim_session_busy_if_loaded(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<SessionBusyClaimGuard>, String> {
+        loop {
+            if self.turn_setup_interrupts.read().contains_key(thread_id) {
+                return Err("Agent is busy".to_owned());
+            }
+            let Some(live_arc) = self.get_live_thread(thread_id) else {
+                if self.turn_setup_interrupts.read().contains_key(thread_id)
+                    || self.active_turns.read().contains_key(thread_id)
+                {
+                    return Err("Agent is busy".to_owned());
+                }
+                return Ok(None);
+            };
+            {
+                let mut live = live_arc.lock();
+                if live.busy || self.active_turns.read().contains_key(thread_id) {
+                    return Err("Agent is busy".to_owned());
+                }
+                live.busy = true;
+                live.idle_since = None;
+            }
+            let guard = SessionBusyClaimGuard {
+                live: Arc::clone(&live_arc),
+                turn_settled_notify: Arc::clone(&self.turn_settled_notify),
+            };
+            // Re-check after releasing `live_arc.lock()` (preserving `sessions -> live` lock
+            // order) so an idle eviction racing our claim cannot leave us holding a detached
+            // `LiveSession` instead of the active map entry.
+            if self
+                .get_live_thread(thread_id)
+                .is_some_and(|current| Arc::ptr_eq(&current, &live_arc))
+            {
+                return Ok(Some(guard));
+            }
+            drop(guard);
+        }
+    }
+
+    /// Loads `thread_id` from `SessionDb` if needed and claims `live.busy` on the active entry.
+    /// Returns `Ok(None)` when the thread does not exist (unless a turn is active or in setup).
+    pub(crate) fn try_claim_session_busy(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<SessionBusyClaimGuard>, String> {
+        loop {
+            if let Some(guard) = self.try_claim_session_busy_if_loaded(thread_id)? {
+                return Ok(Some(guard));
+            }
+            if self.try_load_thread(thread_id)?.is_none() {
+                if self.turn_setup_interrupts.read().contains_key(thread_id)
+                    || self.active_turns.read().contains_key(thread_id)
+                {
+                    return Err("Agent is busy".to_owned());
+                }
+                return Ok(None);
+            }
+        }
     }
 
     /// Validates that `thread_id` exists and registers `connection_id` as a subscriber, mirroring
@@ -2650,44 +2879,114 @@ impl ServerRuntimeState {
     /// Evicts unsubscribed, non-busy sessions idle for at least `max_idle` from memory without deleting `sessions.db` rows.
     pub fn evict_idle_sessions(&self, max_idle: Duration) -> usize {
         let mut to_evict = Vec::new();
-        for entry in self.sessions.iter() {
-            let id = entry.key();
+        let snapshot: Vec<(String, Arc<Mutex<LiveSession>>)> = self
+            .sessions
+            .read()
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        for (id, live_arc) in snapshot {
             let has_running_children = self
                 .agent_controls
-                .get(id)
+                .read()
+                .get(&id)
+                .cloned()
                 .is_some_and(|ctrl| ctrl.list(false).iter().any(|a| a.busy));
             if has_running_children {
                 continue;
             }
-            let live = entry.value().lock();
+            let live = live_arc.lock();
             if live.subscribers.is_empty()
                 && !live.busy
-                && !self.active_turns.contains_key(id)
+                && !self.active_turns.read().contains_key(&id)
                 && live
                     .idle_since
                     .is_some_and(|since| since.elapsed() >= max_idle)
             {
-                to_evict.push(id.clone());
+                to_evict.push(id);
             }
         }
         let mut count = 0;
         for id in to_evict {
+            let prev_im = self.interaction_managers.read().get(&id).cloned();
             let has_running_children = self
                 .agent_controls
+                .read()
                 .get(&id)
+                .cloned()
                 .is_some_and(|ctrl| ctrl.list(false).iter().any(|a| a.busy));
-            // Check and remove under the map's shard lock so a concurrent `subscribe` either
+            // Check and remove under the map's write lock so a concurrent `subscribe` either
             // registers first (and keeps the session) or observes the eviction and rehydrates.
-            if !has_running_children
-                && !self.active_turns.contains_key(&id)
-                && self
-                    .sessions
-                    .remove_if(&id, |_, v| {
-                        let l = v.lock();
-                        l.subscribers.is_empty() && !l.busy && !self.active_turns.contains_key(&id)
-                    })
-                    .is_some()
+            let evicted = if !has_running_children
+                && !self.turn_setup_interrupts.read().contains_key(&id)
+                && !self.active_turns.read().contains_key(&id)
             {
+                map_remove_if(&self.sessions, &id, |_, v| {
+                    let l = v.lock();
+                    l.subscribers.is_empty()
+                        && !l.busy
+                        && !self.active_turns.read().contains_key(&id)
+                })
+            } else {
+                None
+            };
+            if let Some(evicted_session) = evicted {
+                drop(evicted_session);
+                // Preserve `sessions -> active_turns -> interaction_managers` lock order and drop
+                // removed `Arc`s only after the map locks release. Prune auxiliary per-thread
+                // maps only while `id` stays absent from `sessions`, `turn_setup_interrupts`, and
+                // `active_turns`, and no external holder shares the `Arc`.
+                let pruned = {
+                    let sessions = self.sessions.read();
+                    if !sessions.contains_key(&id)
+                        && !self.turn_setup_interrupts.read().contains_key(&id)
+                    {
+                        let active_turns = self.active_turns.read();
+                        if !active_turns.contains_key(&id) {
+                            let has_running_children = self
+                                .agent_controls
+                                .read()
+                                .get(&id)
+                                .cloned()
+                                .is_some_and(|ctrl| ctrl.list(false).iter().any(|a| a.busy));
+                            let im = if let Some(prev_im) = prev_im
+                                && !has_running_children
+                            {
+                                map_remove_if(&self.interaction_managers, &id, |_, im| {
+                                    Arc::ptr_eq(im, &prev_im) && !im.has_pending()
+                                })
+                            } else {
+                                None
+                            };
+                            let ledger = map_remove_if(&self.idempotency_ledgers, &id, |_, v| {
+                                Arc::strong_count(v) == 1
+                            });
+                            let gate = map_remove_if(&self.thread_emit_gates, &id, |_, v| {
+                                Arc::strong_count(v) == 1
+                                    && v.all_persisted()
+                                    && v.lock().emitted_requests.is_empty()
+                            });
+                            let persist_lock =
+                                map_remove_if(&self.session_persist_locks, &id, |_, v| {
+                                    Arc::strong_count(v) == 1
+                                });
+                            let ctrl = if !has_running_children {
+                                map_remove_if(&self.agent_controls, &id, |_, v| {
+                                    Arc::strong_count(v) == 1
+                                        && !v.list(false).iter().any(|a| a.busy)
+                                })
+                            } else {
+                                None
+                            };
+                            Some((im, ledger, gate, persist_lock, ctrl))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                drop(pruned);
                 let cache = Arc::clone(&self.mcp_tool_cache);
                 let evicted_id = id.clone();
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -2698,11 +2997,29 @@ impl ServerRuntimeState {
                 count += 1;
             }
         }
+        self.prune_retired_interaction_managers();
         count
     }
 
     pub fn build_replay_health(&self, thread_id: &str, after_seq: u64) -> Option<ReplayHealth> {
-        let health = self.journal.get_health(thread_id).ok()?;
+        let health = match self.journal.get_health(thread_id) {
+            Ok(health) => health,
+            Err(err) => {
+                tracing::warn!(
+                    thread_id,
+                    error = %err,
+                    "failed to read thread journal health; requiring snapshot"
+                );
+                return Some(ReplayHealth {
+                    trusted: false,
+                    snapshot_required: true,
+                    reason: "journal_read_failed".to_owned(),
+                    tail_seq: 0,
+                    failed_write_count: 0,
+                    dropped_event_count: 0,
+                });
+            }
+        };
         let reason = if !health.trusted {
             "journal_write_failed"
         } else if after_seq > health.tail_seq {
@@ -2764,7 +3081,7 @@ impl ServerRuntimeState {
                 }
                 let mut replayed_request_ids = HashSet::new();
                 if after_seq > 0
-                    && replay_health.as_ref().is_none_or(|h| h.trusted)
+                    && replay_health.as_ref().is_some_and(|h| h.trusted)
                     && let Ok(events) = self.journal.list(thread_id, after_seq, None)
                 {
                     for ev in events {
@@ -2779,11 +3096,8 @@ impl ServerRuntimeState {
                 // Prompts still awaiting an answer that the journal slice did not carry go to the
                 // resuming connection only: they are already journaled and were broadcast to the
                 // other subscribers (TS `pendingPromptEvents` / `skipPendingPromptRequestIds`).
-                if let Some(im) = self
-                    .interaction_managers
-                    .get(thread_id)
-                    .map(|im| Arc::clone(im.value()))
-                {
+                let im = self.interaction_managers.read().get(thread_id).cloned();
+                if let Some(im) = im {
                     for (request_id, method, params) in
                         crate::jsonrpc_turn::capture_pending_server_requests(&im)
                     {
@@ -2845,9 +3159,9 @@ impl ServerRuntimeState {
     pub(crate) fn thread_emit_gate(&self, thread_id: &str) -> Arc<ThreadEmitGate> {
         Arc::clone(
             self.thread_emit_gates
+                .write()
                 .entry(thread_id.to_owned())
-                .or_default()
-                .value(),
+                .or_default(),
         )
     }
 
@@ -3063,8 +3377,9 @@ impl ServerRuntimeState {
             .map(|row| (row.session.session_id.clone(), row))
             .collect();
         let mut threads = Vec::with_capacity(stored.len());
-        for entry in self.sessions.iter() {
-            let live = entry.value().lock();
+        let live_sessions: Vec<_> = self.sessions.read().values().cloned().collect();
+        for live_arc in live_sessions {
+            let live = live_arc.lock();
             if live.session_kind != SessionKind::Root
                 || live.parent_session_id.is_some()
                 || live.role.is_some()
@@ -3324,46 +3639,93 @@ impl ServerRuntimeState {
     }
 
     pub async fn set_session_title(&self, thread_id: &str, title: &str) -> Result<Value, String> {
-        let Some(live_arc) = self.try_load_thread(thread_id)? else {
+        if self.is_session_deleted(thread_id) {
+            return Err(format!("Unknown thread: {thread_id}"));
+        }
+        let Some(mut live_arc) = self.try_load_thread(thread_id)? else {
+            if self.is_session_deleted(thread_id) {
+                return Err(format!("Unknown thread: {thread_id}"));
+            }
             return Err("cowork/session/title/set requires threadId and title".to_owned());
         };
-        self.refresh_idle_root(&live_arc)
-            .await
-            .map_err(|e| e.to_string())?;
         let trimmed = title.trim();
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let (event, changed) = {
-            let mut live = live_arc.lock();
-            let prev = (live.title.clone(), live.title_source);
-            live.title = if trimmed.is_empty() {
-                "New session".to_owned()
-            } else {
-                trimmed.to_owned()
+        let mut attempts = 0usize;
+        let (event, changed) = loop {
+            attempts += 1;
+            self.refresh_idle_root(&live_arc)
+                .await
+                .map_err(|e| e.to_string())?;
+            if self.is_session_deleted(thread_id) {
+                return Err(format!("Unknown thread: {thread_id}"));
+            }
+            if !self
+                .get_live_thread(thread_id)
+                .is_some_and(|current| Arc::ptr_eq(&current, &live_arc))
+            {
+                if attempts >= 4 {
+                    return Err(
+                        "Thread was evicted while updating session title; please retry.".to_owned(),
+                    );
+                }
+                live_arc = self
+                    .try_load_thread(thread_id)?
+                    .ok_or_else(|| format!("Unknown thread: {thread_id}"))?;
+                continue;
+            }
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let result = {
+                let mut live = live_arc.lock();
+                let prev = (live.title.clone(), live.title_source);
+                live.title = if trimmed.is_empty() {
+                    "New session".to_owned()
+                } else {
+                    trimmed.to_owned()
+                };
+                live.title_source = if trimmed.is_empty() {
+                    SessionTitleSource::Default
+                } else {
+                    SessionTitleSource::Manual
+                };
+                live.title_model = None;
+                live.updated_at = now;
+                let changed = prev != (live.title.clone(), live.title_source);
+                let event = json!({
+                    "type": "session_info",
+                    "sessionId": live.id,
+                    "title": live.title,
+                    "titleSource": live.title_source,
+                    "titleModel": live.title_model,
+                    "createdAt": live.created_at,
+                    "updatedAt": live.updated_at,
+                    "provider": live.provider,
+                    "model": live.model,
+                });
+                (event, changed)
             };
-            live.title_source = if trimmed.is_empty() {
-                SessionTitleSource::Default
-            } else {
-                SessionTitleSource::Manual
-            };
-            live.title_model = None;
-            live.updated_at = now;
-            let changed = prev != (live.title.clone(), live.title_source);
-            let event = json!({
-                "type": "session_info",
-                "sessionId": live.id,
-                "title": live.title,
-                "titleSource": live.title_source,
-                "titleModel": live.title_model,
-                "createdAt": live.created_at,
-                "updatedAt": live.updated_at,
-                "provider": live.provider,
-                "model": live.model,
-            });
-            (event, changed)
+            if self.is_session_deleted(thread_id) {
+                return Err(format!("Unknown thread: {thread_id}"));
+            }
+            if self
+                .get_live_thread(thread_id)
+                .is_some_and(|current| Arc::ptr_eq(&current, &live_arc))
+            {
+                break result;
+            }
+            if attempts >= 4 {
+                return Err(
+                    "Thread was evicted while updating session title; please retry.".to_owned(),
+                );
+            }
+            live_arc = self
+                .try_load_thread(thread_id)?
+                .ok_or_else(|| format!("Unknown thread: {thread_id}"))?;
         };
         self.persist_live_session(&live_arc, "session_info")
             .await
             .map_err(|e| e.to_string())?;
+        if self.is_session_deleted(thread_id) {
+            return Err(format!("Unknown thread: {thread_id}"));
+        }
         // `SessionMetadataManager.updateSessionInfo` emitted `session_info` (projected as
         // `cowork/session/info`) to every subscriber when the title actually changed.
         if changed {
@@ -3392,21 +3754,21 @@ impl ServerRuntimeState {
         model: &str,
     ) -> Result<Value, String> {
         self.ensure_thread_execution_workspace(thread_id)?;
-        let Some(live_arc) = self.load_thread(thread_id) else {
-            return Err("cowork/session/model/set requires threadId and model".to_owned());
-        };
         let trimmed_model = model.trim();
         if trimmed_model.is_empty() {
             return Err("Model ID must not be empty".to_owned());
         }
+        // `ProviderAuthManager.setModel` rejected a switch while the agent was running: the
+        // turn writes its provider continuation state back to the session when it settles.
+        // Hold `SessionBusyClaimGuard` across workspace-default and session persistence so a
+        // concurrent `turn/start`, config write, or idle eviction cannot race the switch.
+        let Some(busy_guard) = self.try_claim_session_busy(thread_id)? else {
+            return Err("cowork/session/model/set requires threadId and model".to_owned());
+        };
+        let live_arc = Arc::clone(busy_guard.live());
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let (event, root_selection) = {
             let mut live = live_arc.lock();
-            // `ProviderAuthManager.setModel` rejected a switch while the agent was running: the
-            // turn writes its provider continuation state back to the session when it settles.
-            if live.busy || self.active_turns.contains_key(thread_id) {
-                return Err("Agent is busy".to_owned());
-            }
             let prev_provider = live.provider;
             let prev_model = live.model.clone();
             if let Some(p_str) = provider_raw.map(str::trim).filter(|s| !s.is_empty()) {
@@ -3459,6 +3821,7 @@ impl ServerRuntimeState {
         self.persist_live_session(&live_arc, "config_updated")
             .await
             .map_err(|e| e.to_string())?;
+        drop(busy_guard);
         // TS `applyPreparedModelSelection` emitted the update through the notification
         // projector, so every client subscribed to the thread (not only the requester) learns
         // the new selection.
@@ -3806,8 +4169,14 @@ impl ServerRuntimeState {
         thread_id: &str,
         patch: Map<String, Value>,
     ) -> Result<Value, String> {
+        if self.is_session_deleted(thread_id) {
+            return Err(format!("Unknown thread: {thread_id}"));
+        }
         self.ensure_thread_execution_workspace(thread_id)?;
-        let Some(live_arc) = self.load_thread(thread_id) else {
+        let Some(mut live_arc) = self.load_thread(thread_id) else {
+            if self.is_session_deleted(thread_id) {
+                return Err(format!("Unknown thread: {thread_id}"));
+            }
             return Err("cowork/session/config/set requires threadId and config".to_owned());
         };
         let cwd = PathBuf::from(live_arc.lock().cwd.clone());
@@ -3822,6 +4191,9 @@ impl ServerRuntimeState {
         // change `cfg` itself).
         let cfg_before = cfg.clone();
         if self.should_persist_session_config(&live_arc, &cfg, &patch, &mut proj_patch) {
+            if self.is_session_deleted(thread_id) {
+                return Err(format!("Unknown thread: {thread_id}"));
+            }
             // Root sessions persist accepted settings to the workspace (and, for user-scoped
             // keys, the user) config before applying them, as `applyPreparedConfigUpdate` did
             // through `persistProjectConfigPatchImpl`; a failed write rejects the update.
@@ -3834,6 +4206,9 @@ impl ServerRuntimeState {
             )
             .await
             .map_err(|e| format!("Failed to persist config defaults: {e}"))?;
+            if self.is_session_deleted(thread_id) {
+                return Err(format!("Unknown thread: {thread_id}"));
+            }
             cfg = self
                 .load_workspace_config(&cwd)
                 .map_err(|e| e.to_string())?;
@@ -3842,72 +4217,113 @@ impl ServerRuntimeState {
         let refreshes_prompt = SYSTEM_PROMPT_REFRESH_CONFIG_KEYS
             .iter()
             .any(|k| patch.contains_key(*k));
-        let (event, meta_for_backup, refreshed_child_prompt, config_changed) = {
-            let mut live = live_arc.lock();
-            let before =
-                self.build_session_config_event(&live.id, &cfg, Some(&live.config_overrides));
-            let prior_overrides = live.config_overrides.clone();
-            merge_session_config_overrides(&mut live.config_overrides, patch);
-            live.updated_at =
-                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            let evt = self.build_session_config_event(&live.id, &cfg, Some(&live.config_overrides));
-            // Only root sessions rebuild their prompt every turn; a child keeps its saved prompt,
-            // so a change to a key TS refreshed `state.system` on re-renders the child's profile
-            // section into it (keeping its role/profile prompt and `systemPromptSuffix`) and it
-            // is persisted below, surviving later turns and restarts.
-            let refreshed_child_prompt = (refreshes_prompt
-                && live.session_kind != SessionKind::Root
-                && before["config"] != evt["config"])
-                .then(|| {
-                    let mut effective = cfg.clone();
-                    crate::jsonrpc_turn::apply_session_config_overrides(
-                        &mut effective,
-                        &live.config_overrides,
-                    );
-                    let base = cowork_harness::agents::persisted_child_system_prompt(
-                        &self.built_in_dir,
-                        &live.system_prompt,
-                        live.role.as_deref(),
-                        live.profile.as_ref(),
-                    );
-                    live.system_prompt = cowork_harness::agents::with_child_user_profile_section(
-                        &base,
-                        &effective.user_name,
-                        &effective.user_profile,
-                    );
-                    (live.parent_session_id.clone(), live.system_prompt.clone())
+        // `cowork/session/config/set` is allowed while a turn is running, so we do not claim
+        // `SessionBusyClaimGuard` here. Instead, verify `live_arc` is still the active entry
+        // in `self.sessions` (and not deleted) after `persist_project_config_patch` and after
+        // releasing `live_arc.lock()` (preserving `sessions -> live` lock order).
+        let mut attempts = 0usize;
+        let (event, meta_for_backup, refreshed_child_prompt, config_changed) = loop {
+            attempts += 1;
+            if self.is_session_deleted(thread_id) {
+                return Err(format!("Unknown thread: {thread_id}"));
+            }
+            match self.get_live_thread(thread_id) {
+                Some(current) if Arc::ptr_eq(&current, &live_arc) => {}
+                Some(current) => live_arc = current,
+                None => {
+                    live_arc = self
+                        .try_load_thread(thread_id)?
+                        .ok_or_else(|| format!("Unknown thread: {thread_id}"))?;
+                }
+            }
+            let result = {
+                let mut live = live_arc.lock();
+                let before =
+                    self.build_session_config_event(&live.id, &cfg, Some(&live.config_overrides));
+                let prior_overrides = live.config_overrides.clone();
+                merge_session_config_overrides(&mut live.config_overrides, patch.clone());
+                live.updated_at =
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let evt =
+                    self.build_session_config_event(&live.id, &cfg, Some(&live.config_overrides));
+                // Only root sessions rebuild their prompt every turn; a child keeps its saved prompt,
+                // so a change to a key TS refreshed `state.system` on re-renders the child's profile
+                // section into it (keeping its role/profile prompt and `systemPromptSuffix`) and it
+                // is persisted below, surviving later turns and restarts.
+                let refreshed_child_prompt = (refreshes_prompt
+                    && live.session_kind != SessionKind::Root
+                    && before["config"] != evt["config"])
+                    .then(|| {
+                        let mut effective = cfg.clone();
+                        crate::jsonrpc_turn::apply_session_config_overrides(
+                            &mut effective,
+                            &live.config_overrides,
+                        );
+                        let base = cowork_harness::agents::persisted_child_system_prompt(
+                            &self.built_in_dir,
+                            &live.system_prompt,
+                            live.role.as_deref(),
+                            live.profile.as_ref(),
+                        );
+                        live.system_prompt =
+                            cowork_harness::agents::with_child_user_profile_section(
+                                &base,
+                                &effective.user_name,
+                                &effective.user_profile,
+                            );
+                        (live.parent_session_id.clone(), live.system_prompt.clone())
+                    });
+                let meta = backups_toggled.map(|enabled| {
+                    (
+                        enabled,
+                        live.id.clone(),
+                        live.title.clone(),
+                        live.provider.as_str().to_owned(),
+                        live.model.clone(),
+                    )
                 });
-            let meta = backups_toggled.map(|enabled| {
-                (
-                    enabled,
-                    live.id.clone(),
-                    live.title.clone(),
-                    live.provider.as_str().to_owned(),
-                    live.model.clone(),
-                )
-            });
-            let config_changed = self.build_session_config_event(
-                &live.id,
-                &cfg_before,
-                Some(&prior_overrides),
-            )["config"]
-                != evt["config"];
-            (evt, meta, refreshed_child_prompt, config_changed)
+                let config_changed =
+                    self.build_session_config_event(&live.id, &cfg_before, Some(&prior_overrides))
+                        ["config"]
+                        != evt["config"];
+                (evt, meta, refreshed_child_prompt, config_changed)
+            };
+            if self.is_session_deleted(thread_id) {
+                return Err(format!("Unknown thread: {thread_id}"));
+            }
+            if self
+                .get_live_thread(thread_id)
+                .is_some_and(|current| Arc::ptr_eq(&current, &live_arc))
+            {
+                break result;
+            }
+            if attempts >= 4 {
+                return Err(
+                    "Thread was evicted while updating session config; please retry.".to_owned(),
+                );
+            }
         };
+        if self.is_session_deleted(thread_id) {
+            return Err(format!("Unknown thread: {thread_id}"));
+        }
         // The parent's hydrated controller runs the child's executor turns and persists the
         // child with its own copy of the prompt; update it before persisting so neither path
         // writes back the stale one.
-        if let Some((Some(parent_id), prompt)) = refreshed_child_prompt
-            && let Some(ctrl) = self
-                .agent_controls
-                .get(&parent_id)
-                .map(|c| Arc::clone(c.value()))
-        {
-            ctrl.set_child_system_prompt(thread_id, &prompt);
+        if let Some((Some(parent_id), prompt)) = refreshed_child_prompt {
+            let ctrl = self.agent_controls.read().get(&parent_id).cloned();
+            if let Some(ctrl) = ctrl {
+                ctrl.set_child_system_prompt(thread_id, &prompt);
+            }
+        }
+        if self.is_session_deleted(thread_id) {
+            return Err(format!("Unknown thread: {thread_id}"));
         }
         self.persist_live_session(&live_arc, "session_config")
             .await
             .map_err(|e| e.to_string())?;
+        if self.is_session_deleted(thread_id) {
+            return Err(format!("Unknown thread: {thread_id}"));
+        }
         self.refresh_agent_control_config(thread_id);
         // `SessionMetadataManager.applyPreparedConfigUpdate` emitted `session_config`
         // (`cowork/session/config`) to the thread's subscribers once an accepted change was
@@ -3916,6 +4332,9 @@ impl ServerRuntimeState {
             self.broadcast_session_event(thread_id, "cowork/session/config", &event);
         }
         if let Some((enabled, id, title, provider, model)) = meta_for_backup {
+            if self.is_session_deleted(thread_id) {
+                return Err(format!("Unknown thread: {thread_id}"));
+            }
             // The initial snapshot may copy a large workspace. Keep filesystem work
             // off the RPC executor while preserving event ordering for this update.
             let manager = Arc::clone(&self.backup_manager);
@@ -3930,6 +4349,9 @@ impl ServerRuntimeState {
             })
             .await
             .map_err(|e| format!("Failed to read session backup state: {e}"))?;
+            if self.is_session_deleted(thread_id) {
+                return Err(format!("Unknown thread: {thread_id}"));
+            }
             self.emit_session_backup_state(thread_id, None, "requested", &state);
         }
         Ok(event)
@@ -4055,7 +4477,7 @@ impl ServerRuntimeState {
             if !same_workspace_path(&cwd.to_string_lossy(), &live.cwd) {
                 return Err("Target session is outside the active workspace".to_owned());
             }
-            if live.busy || self.active_turns.contains_key(thread_id) {
+            if live.busy || self.active_turns.read().contains_key(thread_id) {
                 return Err("Agent is busy".to_owned());
             }
         }
@@ -4089,7 +4511,7 @@ impl ServerRuntimeState {
         };
         // Resolve and validate the target thread before any write: an unknown, foreign,
         // running or task-locked thread must not change the workspace defaults either.
-        let target = match thread_id {
+        let mut target = match thread_id {
             Some(tid) => {
                 let Some(live_arc) = self.load_thread(tid) else {
                     return Err("Unknown thread".to_owned());
@@ -4145,23 +4567,36 @@ impl ServerRuntimeState {
         // Hold an RAII busy reservation on the targeted thread BEFORE mutating
         // `.cowork/config.json` on disk so a concurrent `turn/start` cannot race the write and
         // leave `.cowork/config.json` mutated after returning `Err("Agent is busy")` (`SRV-18`).
-        struct BusyClaimGuard {
-            live: Arc<Mutex<LiveSession>>,
-        }
-        impl Drop for BusyClaimGuard {
-            fn drop(&mut self) {
-                self.live.lock().busy = false;
+        let busy_guard = if let Some((tid, live_arc)) = &mut target {
+            loop {
+                {
+                    let mut live = live_arc.lock();
+                    if live.busy || self.active_turns.read().contains_key(*tid) {
+                        return Err("Agent is busy".to_owned());
+                    }
+                    live.busy = true;
+                    live.idle_since = None;
+                }
+                let guard = SessionBusyClaimGuard {
+                    live: Arc::clone(live_arc),
+                    turn_settled_notify: Arc::clone(&self.turn_settled_notify),
+                };
+                // Re-check after releasing `live_arc.lock()` (preserving `sessions -> live` lock
+                // order) so idle eviction racing config loads cannot leave us claiming a detached
+                // `LiveSession` instead of the active map entry.
+                if self
+                    .get_live_thread(tid)
+                    .is_some_and(|current| Arc::ptr_eq(&current, live_arc))
+                {
+                    break Some(guard);
+                }
+                drop(guard);
+                let Some(reloaded) = self.load_thread(tid) else {
+                    return Err("Unknown thread".to_owned());
+                };
+                self.check_session_defaults_target(cwd, tid, &reloaded)?;
+                *live_arc = reloaded;
             }
-        }
-        let busy_guard = if let Some((tid, live_arc)) = &target {
-            let mut live = live_arc.lock();
-            if live.busy || self.active_turns.contains_key(*tid) {
-                return Err("Agent is busy".to_owned());
-            }
-            live.busy = true;
-            Some(BusyClaimGuard {
-                live: Arc::clone(live_arc),
-            })
         } else {
             None
         };
@@ -4351,11 +4786,8 @@ impl ServerRuntimeState {
         }
         self.deleted_sessions.write().extend(tree.iter().cloned());
         // Signal the children now; they are awaited below once the root turn has settled.
-        if let Some(ctrl) = self
-            .agent_controls
-            .get(target_session_id)
-            .map(|c| Arc::clone(c.value()))
-        {
+        let ctrl = self.agent_controls.read().get(target_session_id).cloned();
+        if let Some(ctrl) = ctrl {
             ctrl.interrupt_running_children();
         }
         // Cancel the active root turn and wait (bounded) for it to settle so its tools stop and
@@ -4373,12 +4805,25 @@ impl ServerRuntimeState {
         for id in &tree_ids {
             self.journal.wait_for_idle(id).await;
             self.mcp_tool_cache.close_session(id).await;
-            self.sessions.remove(id);
-            self.thread_emit_gates.remove(id);
-            self.session_persist_locks.remove(id);
-            self.retired_interaction_managers.remove(id);
+            let removed_session = self.sessions.write().remove(id);
+            drop(removed_session);
+            let removed_gate = self.thread_emit_gates.write().remove(id);
+            drop(removed_gate);
+            let removed_persist = self.session_persist_locks.write().remove(id);
+            drop(removed_persist);
+            let im = self.interaction_managers.write().remove(id);
+            if let Some(im) = im {
+                im.cancel_all_pending("Chat deleted");
+            }
+            let removed_retired = self.retired_interaction_managers.write().remove(id);
+            drop(removed_retired);
+            if !self.active_turns.read().contains_key(id) {
+                let removed_ledger = self.idempotency_ledgers.write().remove(id);
+                drop(removed_ledger);
+            }
         }
         self.creation_keys
+            .write()
             .retain(|_, bound_id| !tree_ids.contains(bound_id));
         // Normally this is the first durable delete. For retention, sweep any final writes
         // against the captured IDs after the turns and journal have drained.
@@ -4408,11 +4853,13 @@ impl ServerRuntimeState {
     async fn wait_for_turns_to_settle(&self, session_ids: &[String], deadline: Instant) {
         loop {
             let notified = self.turn_settled_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             // In the handoff the runner is installed before its setup flag is removed.
             // Look at setup first so we cannot miss a turn that activates between the reads.
             let Some(busy) = session_ids.iter().find(|id| {
-                self.turn_setup_interrupts.contains_key(id.as_str())
-                    || self.active_turns.contains_key(id.as_str())
+                self.turn_setup_interrupts.read().contains_key(id.as_str())
+                    || self.active_turns.read().contains_key(id.as_str())
             }) else {
                 return;
             };
@@ -4420,11 +4867,59 @@ impl ServerRuntimeState {
             if remaining.is_zero() {
                 tracing::warn!(
                     session_id = busy.as_str(),
-                    "active turn did not settle before chat delete; deleting anyway"
+                    "active turn did not settle in time; continuing without it"
                 );
                 return;
             }
             let _ = tokio::time::timeout(remaining.min(Duration::from_millis(50)), notified).await;
+        }
+    }
+
+    /// Stops admitting turns, interrupts every running turn and child agent, and waits (bounded)
+    /// until they have stored their transcripts and journal entries. A turn's messages are only
+    /// saved when it ends, so closing the database under one would lose its work. Later calls
+    /// return at once.
+    pub(crate) async fn settle_turns_for_shutdown(&self) {
+        const REASON: &str = "Server shutting down";
+        let already_settled = {
+            // Excludes a turn being published right now: it is either listed below or refused.
+            let _admissions = self.deleted_sessions.write();
+            self.shutting_down
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        };
+        if already_settled {
+            return;
+        }
+        let deadline = Instant::now() + SHUTDOWN_TURN_SETTLE_TIMEOUT;
+        let controls: Vec<_> = self.agent_controls.read().values().cloned().collect();
+        for ctrl in &controls {
+            ctrl.interrupt_running_children();
+        }
+        let mut turn_ids: HashSet<String> =
+            self.turn_setup_interrupts.read().keys().cloned().collect();
+        turn_ids.extend(self.active_turns.read().keys().cloned());
+        let turn_ids: Vec<String> = turn_ids.into_iter().collect();
+        for id in &turn_ids {
+            self.interrupt_session_for_quiesce(id, REASON);
+        }
+        // A child agent's approval waits on its parent's manager, which may have no active turn.
+        let managers: Vec<_> = self.interaction_managers.read().values().cloned().collect();
+        for im in managers {
+            im.cancel_all_pending(REASON);
+        }
+        self.wait_for_turns_to_settle(&turn_ids, deadline).await;
+        for ctrl in controls {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if let Err(error) = ctrl.quiesce_children(remaining).await {
+                tracing::warn!("{error} Shutting down anyway.");
+            }
+        }
+        // A settled turn's `turn/completed` may still be on its way to the journal.
+        for id in &turn_ids {
+            let gate = self.thread_emit_gates.read().get(id).cloned();
+            if let Some(gate) = gate {
+                gate.wait_until_persisted(deadline).await;
+            }
         }
     }
 
@@ -4447,7 +4942,8 @@ impl ServerRuntimeState {
                 self.interrupt_session_for_quiesce(&session_id, "Chat deleted");
             }
             let mut children = Vec::new();
-            if let Some((_, ctrl)) = self.agent_controls.remove(&session_id) {
+            let ctrl = self.agent_controls.write().remove(&session_id);
+            if let Some(ctrl) = ctrl {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if let Err(e) = ctrl.quiesce_children(remaining).await {
                     tracing::warn!(session_id = session_id.as_str(), "{e}; deleting anyway");
@@ -4471,14 +4967,14 @@ impl ServerRuntimeState {
 
     pub(crate) fn get_or_create_workspace_state_id(&self, cwd: &Path) -> String {
         let key = cwd.to_string_lossy().into_owned();
-        if let Some(existing) = self.workspace_state_ids.get(&key) {
-            return existing.value().clone();
+        if let Some(existing) = self.workspace_state_ids.read().get(&key) {
+            return existing.clone();
         }
         // Atomic get-or-insert so concurrent first callers all observe the same id.
         self.workspace_state_ids
+            .write()
             .entry(key)
             .or_insert_with(|| format!("jsonrpc-control:{}", Uuid::new_v4()))
-            .value()
             .clone()
     }
 
@@ -4488,9 +4984,11 @@ impl ServerRuntimeState {
         cwd: &Path,
     ) -> Result<Vec<Value>, String> {
         let key = cwd.to_string_lossy().into_owned();
-        for mut sub in self.workspace_subscribers.iter_mut() {
-            if sub.key() != &key {
-                sub.value_mut().remove(connection_id);
+        {
+            for (sub_key, subscribers) in self.workspace_subscribers.write().iter_mut() {
+                if sub_key != &key {
+                    subscribers.remove(connection_id);
+                }
             }
         }
         self.add_workspace_subscriber(connection_id, &key);
@@ -4737,6 +5235,8 @@ impl ServerRuntimeState {
 
         let provider_label = provider_entry
             .and_then(|e| e["name"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or(provider_str);
 
         if let Some(entry) = provider_entry
@@ -4749,10 +5249,16 @@ impl ServerRuntimeState {
                 repair_action: None,
             });
         } else {
+            let detail = provider_entry
+                .and_then(|e| e["message"].as_str())
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{provider_label} is unavailable."));
             checks.push(CreationReadinessCheck {
                 id: "provider_connected".to_owned(),
                 status: "blocked".to_owned(),
-                message: format!("Provider {provider_str} is unavailable."),
+                message: detail,
                 repair_action: Some(CreationRepairAction::OpenProviderSettings {
                     provider: provider_str.to_owned(),
                 }),
@@ -4889,6 +5395,8 @@ impl ServerRuntimeState {
                 }
             }
             let notified = self.startup_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let st = self.startup_state.lock();
                 if st.ready || st.error.is_some() {
@@ -5101,13 +5609,12 @@ impl ServerRuntimeState {
         parent_session_id: &str,
         include_closed: bool,
     ) -> Vec<cowork_harness::PersistentAgentSummary> {
-        self.agent_controls
-            .get(parent_session_id)
-            .map(|c| c.list(include_closed))
-            .unwrap_or_default()
+        let ctrl = self.agent_controls.read().get(parent_session_id).cloned();
+        ctrl.map(|c| c.list(include_closed)).unwrap_or_default()
     }
 
     pub async fn shutdown(&self) {
+        self.settle_turns_for_shutdown().await;
         let mobile_h3 = self.mobile_h3.write().take();
         if let Some(h3) = mobile_h3 {
             h3.stop().await;
@@ -5131,19 +5638,38 @@ impl ServerRuntimeState {
         {
             h.abort();
         }
-        for entry in self.agent_controls.iter() {
-            entry.value().interrupt_running_children();
+        let controls: Vec<_> = self
+            .agent_controls
+            .write()
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        for ctrl in controls {
+            ctrl.interrupt_running_children();
         }
-        self.agent_controls.clear();
         self.mcp_tool_cache.close_all().await;
         self.soffice_runner.shutdown().await;
         *self.runtime_lease.lock() = None;
-        self.pending_codex_logins.clear();
+        let cleared_logins = std::mem::take(&mut *self.pending_codex_logins.write());
+        drop(cleared_logins);
         self.codex_pool.close_all().await;
         self.task_subscribers.clear();
-        self.connection_access.clear();
-        self.ws_sinks.clear();
-        self.sessions.clear();
+        self.connection_access.write().clear();
+        let cleared_sinks = std::mem::take(&mut *self.ws_sinks.write());
+        drop(cleared_sinks);
+        let cleared_sessions = std::mem::take(&mut *self.sessions.write());
+        drop(cleared_sessions);
+        let active_ims: Vec<Arc<cowork_harness::InteractionManager>> = self
+            .interaction_managers
+            .write()
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        for im in active_ims {
+            im.cancel_all_pending("Server shutting down");
+        }
+        let cleared_retired = std::mem::take(&mut *self.retired_interaction_managers.write());
+        drop(cleared_retired);
         self.journal.close().await;
         self.session_db.close();
         self.observability
@@ -5378,14 +5904,20 @@ pub fn expand_command_template(template: &str, arguments: &str) -> String {
 /// Upper bound on how long `cowork/session/delete` waits for a cancelled turn to settle.
 const DELETE_SESSION_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Upper bound on how long shutdown waits for interrupted turns to save themselves. The desktop
+/// kills its server 4 s after closing stdin and the server gives up on itself after 9 s, so this
+/// leaves time to close the journal and database.
+const SHUTDOWN_TURN_SETTLE_TIMEOUT: Duration = Duration::from_millis(2_500);
+
 // `src/shared/openaiCompatibleOptions.ts` value sets for the editable provider options.
 const EDITABLE_REASONING_EFFORT_VALUES: [&str; 8] = [
     "none", "minimal", "light", "low", "medium", "high", "xhigh", "max",
 ];
 const EDITABLE_REASONING_SUMMARY_VALUES: [&str; 3] = ["auto", "concise", "detailed"];
 const EDITABLE_TEXT_VERBOSITY_VALUES: [&str; 3] = ["low", "medium", "high"];
-const EDITABLE_CODEX_WEB_SEARCH_BACKEND_VALUES: [&str; 3] = ["native", "exa", "parallel"];
-const EDITABLE_LOCAL_WEB_SEARCH_PROVIDER_VALUES: [&str; 2] = ["exa", "parallel"];
+const EDITABLE_CODEX_WEB_SEARCH_BACKEND_VALUES: [&str; 4] =
+    ["native", "exa", "parallel", "perplexity"];
+const EDITABLE_LOCAL_WEB_SEARCH_PROVIDER_VALUES: [&str; 3] = ["exa", "parallel", "perplexity"];
 const EDITABLE_CODEX_WEB_SEARCH_MODE_VALUES: [&str; 3] = ["disabled", "cached", "live"];
 const EDITABLE_CODEX_WEB_SEARCH_CONTEXT_SIZE_VALUES: [&str; 3] = ["low", "medium", "high"];
 /// `GOOGLE_THINKING_LEVEL_VALUES` (`src/shared/googleThinking.ts`): every level some Gemini model
@@ -6634,5 +7166,664 @@ mod tests {
         assert!(!declared(&before).iter().any(|e| e == "none"));
         // Reads between installs reuse one registry.
         assert!(Arc::ptr_eq(&after, &runtime.model_registry()));
+    }
+
+    async fn make_test_runtime() -> (tempfile::TempDir, PathBuf, Arc<ServerRuntimeState>) {
+        use cowork_storage::{SessionDb, SessionDbOptions};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(ws.join(".cowork")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let ws = canonicalize_sync(&ws);
+        let home = canonicalize_sync(&home);
+        let cowork_root = home.join(".cowork");
+        let mut env = HashMap::new();
+        env.insert("HOME".into(), home.to_string_lossy().into_owned());
+        env.insert(
+            "COWORK_HOME_OVERRIDE".into(),
+            cowork_root.to_string_lossy().into_owned(),
+        );
+        let session_db = Arc::new(
+            SessionDb::open(SessionDbOptions {
+                root_dir: cowork_root.clone(),
+                db_path: Some(cowork_root.join("sessions.db")),
+                sessions_dir: cowork_root.join("sessions"),
+                busy_timeout_ms: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let journal = Arc::new(ThreadJournal::new(Arc::clone(&session_db)));
+        let runtime = Arc::new(ServerRuntimeState::new(
+            ws.clone(),
+            home,
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            env,
+            false,
+            session_db,
+            journal,
+            None,
+            None,
+            None,
+            false,
+            64,
+        ));
+        (tmp, ws, runtime)
+    }
+
+    #[tokio::test]
+    async fn evict_delete_and_shutdown_clean_up_interaction_managers() {
+        use cowork_harness::{HarnessEventSink, InteractionManager};
+        use cowork_tools::{ApprovalDecisionRequest, ApprovalHandler};
+
+        struct NoopSink;
+        impl HarnessEventSink for NoopSink {
+            fn send_notification(&self, _method: &str, _params: Value) {}
+            fn send_server_request(&self, _request_id: &str, _method: &str, _params: Value) {}
+        }
+
+        let (_tmp, ws, runtime) = make_test_runtime().await;
+        let sink: Arc<dyn HarnessEventSink> = Arc::new(NoopSink);
+        let cmd_req = || ApprovalDecisionRequest {
+            command: "rm -rf build".to_owned(),
+            reason: String::new(),
+            detail: None,
+            category: None,
+            cwd: ws.clone(),
+        };
+
+        // Idle eviction removes an interaction manager with no pending prompts.
+        let (thread_a, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-1")
+            .await
+            .unwrap();
+        let im_a = Arc::new(InteractionManager::new(&thread_a.id, Arc::clone(&sink)));
+        runtime
+            .interaction_managers
+            .write()
+            .insert(thread_a.id.clone(), im_a);
+        runtime.unsubscribe("conn-1", &thread_a.id);
+        assert_eq!(runtime.evict_idle_sessions(Duration::ZERO), 1);
+        assert!(
+            !runtime
+                .interaction_managers
+                .read()
+                .contains_key(&thread_a.id)
+        );
+
+        // Idle eviction preserves an interaction manager while a prompt is pending; delete
+        // cancels and removes it along with retired managers and the idempotency ledger.
+        let (thread_b, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-1")
+            .await
+            .unwrap();
+        let im_b = Arc::new(
+            InteractionManager::new(&thread_b.id, Arc::clone(&sink)).with_prompt_timeout(None),
+        );
+        runtime
+            .interaction_managers
+            .write()
+            .insert(thread_b.id.clone(), Arc::clone(&im_b));
+        runtime
+            .retired_interaction_managers
+            .write()
+            .entry(thread_b.id.clone())
+            .or_default()
+            .push_back((Instant::now(), Arc::clone(&im_b)));
+        let _ = runtime.ensure_thread_idempotency_ledger(&thread_b.id);
+        let waiter_b = {
+            let im = Arc::clone(&im_b);
+            let req = cmd_req();
+            tokio::spawn(async move { im.approve_command(req).await })
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !im_b.has_pending() {
+            assert!(Instant::now() < deadline, "prompt b did not become pending");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        runtime.unsubscribe("conn-1", &thread_b.id);
+        assert_eq!(runtime.evict_idle_sessions(Duration::ZERO), 1);
+        assert!(
+            runtime
+                .interaction_managers
+                .read()
+                .contains_key(&thread_b.id)
+        );
+
+        runtime.delete_session(&ws, &thread_b.id).await.unwrap();
+        assert!(
+            !runtime
+                .interaction_managers
+                .read()
+                .contains_key(&thread_b.id)
+        );
+        assert!(
+            !runtime
+                .retired_interaction_managers
+                .read()
+                .contains_key(&thread_b.id)
+        );
+        assert!(
+            !runtime
+                .idempotency_ledgers
+                .read()
+                .contains_key(&thread_b.id)
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), waiter_b)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+
+        // Shutdown cancels pending prompts and clears both active and retired manager maps.
+        let (thread_c, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-1")
+            .await
+            .unwrap();
+        let im_c = Arc::new(InteractionManager::new(&thread_c.id, sink).with_prompt_timeout(None));
+        runtime
+            .interaction_managers
+            .write()
+            .insert(thread_c.id.clone(), Arc::clone(&im_c));
+        runtime
+            .retired_interaction_managers
+            .write()
+            .entry(thread_c.id.clone())
+            .or_default()
+            .push_back((Instant::now(), Arc::clone(&im_c)));
+        let waiter_c = {
+            let im = Arc::clone(&im_c);
+            let req = cmd_req();
+            tokio::spawn(async move { im.approve_command(req).await })
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !im_c.has_pending() {
+            assert!(Instant::now() < deadline, "prompt c did not become pending");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        runtime.shutdown().await;
+        assert!(runtime.interaction_managers.read().is_empty());
+        assert!(runtime.retired_interaction_managers.read().is_empty());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), waiter_c)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_session_defaults_restores_idle_since_and_notifies_waiters() {
+        let (_tmp, ws, runtime) = make_test_runtime().await;
+        let (thread, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-1")
+            .await
+            .unwrap();
+        let tid = thread.id;
+        runtime.unsubscribe("conn-1", &tid);
+        let live_arc = runtime.get_live_thread(&tid).unwrap();
+        live_arc.lock().idle_since = None;
+
+        let notified = runtime.turn_settled_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        runtime
+            .apply_session_defaults(&ws, Some(&tid), None, None, Some(false), None)
+            .await
+            .unwrap();
+        {
+            let live = live_arc.lock();
+            assert!(!live.busy);
+            assert!(live.idle_since.is_some());
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), notified)
+                .await
+                .is_ok(),
+            "BusyClaimGuard::drop must wake turn_settled_notify waiters"
+        );
+
+        let subscribed = runtime.subscribe("conn-2", &tid).unwrap();
+        runtime
+            .apply_session_defaults(&ws, Some(&tid), None, None, Some(true), None)
+            .await
+            .unwrap();
+        {
+            let live = subscribed.lock();
+            assert!(!live.busy);
+            assert!(live.idle_since.is_none());
+        }
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn evict_idle_sessions_prunes_unreferenced_auxiliary_maps() {
+        let (_tmp, ws, runtime) = make_test_runtime().await;
+        let (thread_a, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-1")
+            .await
+            .unwrap();
+        let _ = runtime.ensure_thread_idempotency_ledger(&thread_a.id);
+        let _ = runtime.thread_emit_gate(&thread_a.id);
+        runtime
+            .session_persist_locks
+            .write()
+            .entry(thread_a.id.clone())
+            .or_default();
+        runtime.unsubscribe("conn-1", &thread_a.id);
+        assert_eq!(runtime.evict_idle_sessions(Duration::ZERO), 1);
+        assert!(
+            !runtime
+                .idempotency_ledgers
+                .read()
+                .contains_key(&thread_a.id)
+        );
+        assert!(!runtime.thread_emit_gates.read().contains_key(&thread_a.id));
+        assert!(
+            !runtime
+                .session_persist_locks
+                .read()
+                .contains_key(&thread_a.id)
+        );
+
+        let (thread_b, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-1")
+            .await
+            .unwrap();
+        let held_ledger = runtime.ensure_thread_idempotency_ledger(&thread_b.id);
+        let held_gate = runtime.thread_emit_gate(&thread_b.id);
+        let held_persist = Arc::clone(
+            runtime
+                .session_persist_locks
+                .write()
+                .entry(thread_b.id.clone())
+                .or_default(),
+        );
+        runtime.unsubscribe("conn-1", &thread_b.id);
+        assert_eq!(runtime.evict_idle_sessions(Duration::ZERO), 1);
+        assert!(
+            runtime
+                .idempotency_ledgers
+                .read()
+                .contains_key(&thread_b.id)
+        );
+        assert!(runtime.thread_emit_gates.read().contains_key(&thread_b.id));
+        assert!(
+            runtime
+                .session_persist_locks
+                .read()
+                .contains_key(&thread_b.id)
+        );
+        drop((held_ledger, held_gate, held_persist));
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn try_claim_session_busy_and_set_session_model_guard_lifecycle() {
+        let (_tmp, ws, runtime) = make_test_runtime().await;
+        let (thread, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-1")
+            .await
+            .unwrap();
+        let tid = thread.id;
+        runtime.unsubscribe("conn-1", &tid);
+
+        assert!(
+            runtime
+                .try_claim_session_busy("missing-thread")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            runtime
+                .try_claim_session_busy_if_loaded("missing-thread")
+                .unwrap()
+                .is_none()
+        );
+
+        assert_eq!(runtime.evict_idle_sessions(Duration::ZERO), 1);
+        assert!(
+            runtime
+                .try_claim_session_busy_if_loaded(&tid)
+                .unwrap()
+                .is_none()
+        );
+
+        let guard = runtime
+            .try_claim_session_busy(&tid)
+            .unwrap()
+            .expect("loads and claims evicted thread");
+        let live_arc = Arc::clone(guard.live());
+        assert!(live_arc.lock().busy);
+        assert_eq!(
+            runtime.try_claim_session_busy(&tid).err().as_deref(),
+            Some("Agent is busy")
+        );
+        assert_eq!(
+            runtime
+                .set_session_model(&tid, Some("openai"), "gpt-5")
+                .await
+                .unwrap_err(),
+            "Agent is busy"
+        );
+
+        let notified = runtime.turn_settled_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        drop(guard);
+        {
+            let live = live_arc.lock();
+            assert!(!live.busy);
+            assert!(live.idle_since.is_some());
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), notified)
+                .await
+                .is_ok()
+        );
+
+        assert!(
+            runtime
+                .set_session_model(&tid, Some("no-such-provider"), "gpt-5")
+                .await
+                .is_err()
+        );
+        assert!(!live_arc.lock().busy);
+
+        runtime.turn_setup_interrupts.write().insert(
+            "setup-only".to_owned(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        assert_eq!(
+            runtime
+                .try_claim_session_busy("setup-only")
+                .err()
+                .as_deref(),
+            Some("Agent is busy")
+        );
+        runtime.turn_setup_interrupts.write().remove("setup-only");
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn build_replay_health_fails_closed_when_journal_errors() {
+        let (_tmp, _ws, runtime) = make_test_runtime().await;
+        runtime.shutdown().await;
+
+        let health = runtime
+            .build_replay_health("thread-after-close", 0)
+            .expect("untrusted health on journal error");
+        assert!(!health.trusted);
+        assert!(health.snapshot_required);
+        assert_eq!(health.reason, "journal_read_failed");
+        assert_eq!(health.tail_seq, 0);
+    }
+
+    #[tokio::test]
+    async fn wait_for_startup_ready_and_turns_to_settle_wake_on_notify() {
+        let (_tmp, _ws, runtime) = make_test_runtime().await;
+        {
+            let mut st = runtime.startup_state.lock();
+            st.ready = false;
+            st.error = None;
+        }
+        let rt_startup = Arc::clone(&runtime);
+        let startup_waiter = tokio::spawn(async move {
+            rt_startup.wait_for_startup_ready().await;
+        });
+        tokio::task::yield_now().await;
+        runtime.startup_state.lock().ready = true;
+        runtime.startup_notify.notify_waiters();
+        tokio::time::timeout(Duration::from_millis(500), startup_waiter)
+            .await
+            .unwrap()
+            .unwrap();
+
+        runtime.turn_setup_interrupts.write().insert(
+            "t-settle".to_owned(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let rt_settle = Arc::clone(&runtime);
+        let settle_waiter = tokio::spawn(async move {
+            rt_settle
+                .wait_for_turns_to_settle(
+                    &["t-settle".to_owned()],
+                    Instant::now() + Duration::from_secs(2),
+                )
+                .await;
+        });
+        tokio::task::yield_now().await;
+        runtime.turn_setup_interrupts.write().remove("t-settle");
+        runtime.turn_settled_notify.notify_waiters();
+        tokio::time::timeout(Duration::from_millis(500), settle_waiter)
+            .await
+            .unwrap()
+            .unwrap();
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn set_session_title_and_config_handle_eviction_and_deletion() {
+        async fn wait_for_lock_waiter(lock: &Arc<tokio::sync::Mutex<()>>) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Arc::strong_count(lock) < 3 {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for task to reach session_persist_locks"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        let (_tmp, ws, runtime) = make_test_runtime().await;
+
+        // 1. `set_session_title` reloads the active `Arc` if evicted during `refresh_idle_root`.
+        let (thread_evict, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-evict")
+            .await
+            .unwrap();
+        let tid_evict = thread_evict.id;
+        runtime.unsubscribe("conn-evict", &tid_evict);
+        let old_arc = runtime.get_live_thread(&tid_evict).unwrap();
+        let persist_lock = Arc::clone(
+            runtime
+                .session_persist_locks
+                .write()
+                .entry(tid_evict.clone())
+                .or_default(),
+        );
+        let hold = persist_lock.lock().await;
+        let rt_title = Arc::clone(&runtime);
+        let tid_clone = tid_evict.clone();
+        let title_task =
+            tokio::spawn(
+                async move { rt_title.set_session_title(&tid_clone, "After Evict").await },
+            );
+        wait_for_lock_waiter(&persist_lock).await;
+        assert_eq!(runtime.evict_idle_sessions(Duration::ZERO), 1);
+        let fresh_arc = runtime.load_thread(&tid_evict).unwrap();
+        assert!(!Arc::ptr_eq(&old_arc, &fresh_arc));
+        drop(hold);
+        let evt = tokio::time::timeout(Duration::from_secs(2), title_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(evt["title"], "After Evict");
+        assert_eq!(fresh_arc.lock().title, "After Evict");
+        assert_ne!(old_arc.lock().title, "After Evict");
+
+        // 2. `set_session_title` aborts without broadcasting if deleted during `refresh_idle_root`.
+        let (tx_del, mut rx_del) = mpsc::channel(8);
+        let _cancel_del = runtime.register_ws_sink("conn-del", tx_del);
+        let (thread_del, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-del")
+            .await
+            .unwrap();
+        let tid_del = thread_del.id;
+        while rx_del.try_recv().is_ok() {}
+        let persist_lock_del = Arc::clone(
+            runtime
+                .session_persist_locks
+                .write()
+                .entry(tid_del.clone())
+                .or_default(),
+        );
+        let hold_del = persist_lock_del.lock().await;
+        let rt_del = Arc::clone(&runtime);
+        let tid_del_clone = tid_del.clone();
+        let del_task = tokio::spawn(async move {
+            rt_del
+                .set_session_title(&tid_del_clone, "Should Fail")
+                .await
+        });
+        wait_for_lock_waiter(&persist_lock_del).await;
+        runtime.deleted_sessions.write().insert(tid_del);
+        drop(hold_del);
+        let err = tokio::time::timeout(Duration::from_secs(2), del_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("Unknown thread"), "{err}");
+        assert!(rx_del.try_recv().is_err());
+
+        // 3. `set_session_config` rejects already-tombstoned threads before touching backups/DB.
+        let (thread_cfg_del, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-cfg-del")
+            .await
+            .unwrap();
+        let tid_cfg_del = thread_cfg_del.id;
+        runtime.deleted_sessions.write().insert(tid_cfg_del.clone());
+        let mut backup_patch = Map::new();
+        backup_patch.insert("backupsEnabled".to_owned(), json!(true));
+        let err = runtime
+            .set_session_config(&tid_cfg_del, backup_patch)
+            .await
+            .unwrap_err();
+        assert!(err.contains("Unknown thread"), "{err}");
+
+        // 4. `set_session_config` remains allowed while busy and aborts without broadcasting if
+        // deleted while persisting.
+        let (tx_cfg, mut rx_cfg) = mpsc::channel(8);
+        let _cancel_cfg = runtime.register_ws_sink("conn-cfg", tx_cfg);
+        let (thread_cfg, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-cfg")
+            .await
+            .unwrap();
+        let tid_cfg = thread_cfg.id;
+        let live_cfg = runtime.get_live_thread(&tid_cfg).unwrap();
+        live_cfg.lock().busy = true;
+        let mut busy_patch = Map::new();
+        busy_patch.insert("maxSteps".to_owned(), json!(12));
+        let ok_evt = runtime
+            .set_session_config(&tid_cfg, busy_patch)
+            .await
+            .expect("set_session_config must remain allowed mid-turn");
+        assert_eq!(ok_evt["config"]["maxSteps"], 12);
+        live_cfg.lock().busy = false;
+        while rx_cfg.try_recv().is_ok() {}
+
+        let persist_lock_cfg = Arc::clone(
+            runtime
+                .session_persist_locks
+                .write()
+                .entry(tid_cfg.clone())
+                .or_default(),
+        );
+        let hold_cfg = persist_lock_cfg.lock().await;
+        let rt_cfg = Arc::clone(&runtime);
+        let tid_cfg_clone = tid_cfg.clone();
+        let cfg_task = tokio::spawn(async move {
+            let mut patch = Map::new();
+            patch.insert("yolo".to_owned(), json!(true));
+            patch.insert("backupsEnabled".to_owned(), json!(true));
+            rt_cfg.set_session_config(&tid_cfg_clone, patch).await
+        });
+        wait_for_lock_waiter(&persist_lock_cfg).await;
+        runtime.deleted_sessions.write().insert(tid_cfg);
+        drop(hold_cfg);
+        let err = tokio::time::timeout(Duration::from_secs(2), cfg_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("Unknown thread"), "{err}");
+        assert!(rx_cfg.try_recv().is_err());
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn remove_connection_prevents_send_queue_resurrection_until_reregistered() {
+        let (_tmp, _ws, runtime) = make_test_runtime().await;
+        let (tx1, _rx1) = mpsc::channel(1);
+        let (tx2, _rx2) = mpsc::channel(1);
+        tx1.try_send("fill".to_owned()).unwrap();
+        tx2.try_send("fill".to_owned()).unwrap();
+        let _c1 = runtime.register_ws_sink("c1", tx1);
+        let _c2 = runtime.register_ws_sink("c2", tx2);
+
+        runtime.remove_connection("c1");
+        assert!(runtime.is_connection_closed("c1"));
+        runtime.send_value_to_connection("c1", &json!({ "id": 1, "result": {} }));
+        runtime.broadcast_value_to_connections(
+            &["c1".to_owned(), "c2".to_owned()],
+            &json!({ "id": 2, "result": {} }),
+        );
+        // Simulate a late send that already cloned `tx` before `remove_connection` ran.
+        assert_eq!(
+            runtime
+                .send_queue
+                .send("c1", &json!({ "id": 3, "result": {} }), |_| {
+                    SendSinkOutcome::Backpressured
+                }),
+            SendEnqueueOutcome::Ok
+        );
+        let stats = runtime.send_queue.stats();
+        assert!(!stats.queue_depth_by_connection.contains_key("c1"));
+        assert_eq!(stats.queue_depth_by_connection.get("c2"), Some(&1));
+
+        // Re-registering clears closed and send-queue tombstones so frames queue again.
+        let (tx1_new, _rx1_new) = mpsc::channel(1);
+        tx1_new.try_send("fill".to_owned()).unwrap();
+        let _c1_new = runtime.register_ws_sink("c1", tx1_new);
+        assert!(!runtime.is_connection_closed("c1"));
+        runtime.send_value_to_connection("c1", &json!({ "id": 4, "result": {} }));
+        assert_eq!(
+            runtime
+                .send_queue
+                .stats()
+                .queue_depth_by_connection
+                .get("c1"),
+            Some(&1)
+        );
+
+        runtime.shutdown().await;
+    }
+
+    #[test]
+    fn fallback_backup_dir_name_is_uid_scoped_on_unix() {
+        let name = fallback_backup_dir_name();
+        #[cfg(unix)]
+        {
+            // SAFETY: `geteuid` has no preconditions and cannot fail.
+            let expected = format!("cowork-session-backups-{}", unsafe { libc::geteuid() });
+            assert_eq!(name, expected);
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(name, "cowork-session-backups");
+        }
     }
 }

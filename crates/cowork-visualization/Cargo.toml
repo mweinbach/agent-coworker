@@ -4,13 +4,24 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 publish = false
-description = "Bounded JavaScript and SVG renderer shared by Cowork tools and Rune."
+description = "Sandboxed GenUI JSX compiler, psychoscript runtime, and sanitized SVG renderer."
+
+[lib]
+doctest = false
 
 [dependencies]
 cowork-protocol.workspace = true
-rquickjs.workspace = true
-serde.workspace = true
+data-encoding.workspace = true
+oxc_allocator.workspace = true
+oxc_ast.workspace = true
+oxc_codegen.workspace = true
+oxc_parser.workspace = true
+oxc_semantic.workspace = true
+oxc_span.workspace = true
+oxc_transformer.workspace = true
+psychoscript.workspace = true
+resvg = { version = "0.50", default-features = false, features = ["text"] }
 serde_json.workspace = true
-resvg = { version = "0.45.1", default-features = false, features = ["text"] }
-svgtypes = "0.15.3"
+sha2.workspace = true
+svgtypes = "0.16"
 ttf-noto-sans = { version = "0.1.2", features = ["bold"] }

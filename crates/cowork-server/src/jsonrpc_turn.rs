@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
+use cowork_config::sync::Mutex;
 use cowork_config::{
     AgentConfig, ProviderName, SandboxMode as ConfigSandboxMode, ToolCallingConfig,
     ToolCallingStrategy, canonicalize_sync, get_ai_coworker_paths, read_connection_store,
@@ -48,7 +49,6 @@ use cowork_tools::{
     ApprovalHandler, ToolExecutionContext, create_builtin_tools, discover_skills,
     discover_skills_for_config,
 };
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -56,7 +56,7 @@ use uuid::Uuid;
 use crate::memory_and_fork_routes::{
     ServerThreadControlBridge, advance_memory_cursor, memory_generation_model_ref,
 };
-use crate::registry::{LiveSession, ServerRuntimeState, ThreadEmitGate};
+use crate::registry::{LiveSession, ServerRuntimeState, ThreadEmitGate, map_remove_if};
 
 const DEFAULT_MAX_TURN_STEPS: usize = 100;
 const USER_MESSAGE_ACCEPTED_EVENT: &str = "internal/userMessageAccepted";
@@ -91,11 +91,11 @@ fn parse_references_param(raw: Option<&[Value]>) -> Result<Vec<TurnReference>, J
 }
 
 struct ServerHarnessEventSink {
-    runtime: Arc<ServerRuntimeState>,
+    runtime: Weak<ServerRuntimeState>,
     thread_id: String,
     fallback_conn_id: Mutex<Option<String>>,
     turn_id: Mutex<Option<String>>,
-    live_session: Arc<Mutex<LiveSession>>,
+    live_session: Weak<Mutex<LiveSession>>,
     journal_tx: Mutex<Option<mpsc::UnboundedSender<ThreadJournalEventInput>>>,
     deferred_turn_completed: Mutex<Option<Value>>,
     /// Orders this thread's journaled broadcasts against the `thread/resume` replay cut.
@@ -161,12 +161,15 @@ impl ServerHarnessEventSink {
     /// The Langfuse exporter the current on-disk config consents to. Re-resolved for every span
     /// so a consent change (e.g. `observabilityEnabled` turned off through
     /// `cowork/session/defaults/apply`) applies to the next span without a restart.
-    fn current_langfuse(&self) -> Option<crate::observability::LangfuseExporterConfig> {
-        let telemetry = self.runtime.observability.telemetry();
+    fn current_langfuse(
+        &self,
+        runtime: &ServerRuntimeState,
+    ) -> Option<crate::observability::LangfuseExporterConfig> {
+        let telemetry = runtime.observability.telemetry();
         if telemetry.langfuse_disabled_for_process() {
             return None;
         }
-        let cfg = self.runtime.load_workspace_config(&self.config_cwd).ok();
+        let cfg = runtime.load_workspace_config(&self.config_cwd).ok();
         telemetry.resolve_langfuse(cfg.as_ref())
     }
 
@@ -189,7 +192,13 @@ impl ServerHarnessEventSink {
         let Some(turn_id) = self.turn_id.lock().clone() else {
             return;
         };
-        let Some(active_tracker) = self.live_session.lock().active_cost_tracker.clone() else {
+        let Some(live_session) = self.live_session.upgrade() else {
+            return;
+        };
+        let Some(active_tracker) = live_session.lock().active_cost_tracker.clone() else {
+            return;
+        };
+        let Some(runtime) = self.runtime.upgrade() else {
             return;
         };
         // Snapshot without mutating `active_cost_tracker`: `TurnStepRunner` records the
@@ -205,8 +214,7 @@ impl ServerHarnessEventSink {
             method: "cowork/session/usage".to_owned(),
             params: Some(event),
         });
-        self.runtime
-            .broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
+        runtime.broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
     }
 
     /// Exports the turn's own `cowork.turn` span when the current config consents.
@@ -216,10 +224,13 @@ impl ServerHarnessEventSink {
         duration_ms: u64,
         attributes: std::collections::BTreeMap<String, Value>,
     ) {
-        let Some(langfuse) = self.current_langfuse() else {
+        let Some(runtime) = self.runtime.upgrade() else {
             return;
         };
-        self.runtime.observability.emit_span(
+        let Some(langfuse) = self.current_langfuse(&runtime) else {
+            return;
+        };
+        runtime.observability.emit_span(
             &langfuse,
             &crate::observability::ObservabilitySpanInput {
                 name: "cowork.turn".to_owned(),
@@ -253,6 +264,14 @@ impl ServerHarnessEventSink {
         persist_error: Option<&str>,
         skip_journal: bool,
     ) {
+        let Some(runtime) = self.runtime.upgrade() else {
+            let mut live = live_session.lock();
+            live.busy = false;
+            if live.subscribers.is_empty() {
+                live.idle_since = Some(std::time::Instant::now());
+            }
+            return;
+        };
         if let Some(error) = persist_error {
             let err_payload = SessionErrorNotification::new(self.thread_id.clone(), error)
                 .with_code("internal_error")
@@ -264,8 +283,7 @@ impl ServerHarnessEventSink {
                     method: "error".to_owned(),
                     params: Some(err_payload),
                 });
-                self.runtime
-                    .broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
+                runtime.broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
             } else {
                 self.send_notification("error", err_payload);
             }
@@ -284,7 +302,7 @@ impl ServerHarnessEventSink {
             let done_rx = if !skip_journal && let Some(ref params) = params {
                 let (done_tx, done_rx) = tokio::sync::oneshot::channel();
                 self.emit_gate.begin_journal_write();
-                let journal = Arc::clone(&self.runtime.journal);
+                let journal = Arc::clone(&runtime.journal);
                 let gate = Arc::clone(&self.emit_gate);
                 let entry = ThreadJournalEventInput {
                     thread_id: self.thread_id.clone(),
@@ -312,8 +330,15 @@ impl ServerHarnessEventSink {
             // (lock order: `emit_gate` -> `live_session`, matching `resume_thread`) so a client
             // reacting immediately to `turn/completed` never hits a stale busy error, while no
             // concurrent mutator/evictor could see `busy == false` before DB persistence.
-            self.runtime.active_turns.remove(&self.thread_id);
-            live_session.lock().busy = false;
+            let removed_turn = runtime.active_turns.write().remove(&self.thread_id);
+            drop(removed_turn);
+            {
+                let mut live = live_session.lock();
+                live.busy = false;
+                if live.subscribers.is_empty() {
+                    live.idle_since = Some(std::time::Instant::now());
+                }
+            }
 
             if let Some(params) = params {
                 let fallback = self.fallback_conn_id.lock().clone();
@@ -321,20 +346,19 @@ impl ServerHarnessEventSink {
                     method: "turn/completed".to_owned(),
                     params: Some(params),
                 });
-                self.runtime
-                    .broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
+                runtime.broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
             }
             (done_rx, ())
         };
         if let Some(done_rx) = done_rx {
             let _ = done_rx.await;
         }
-        self.runtime.turn_settled_notify.notify_waiters();
+        runtime.turn_settled_notify.notify_waiters();
     }
 
     /// Queues `entry` for the journal; called under the emit gate. The turn's journal writer
     /// (or the fallback task) marks the write finished once it is durable.
-    fn enqueue_journal(&self, entry: ThreadJournalEventInput) {
+    fn enqueue_journal(&self, runtime: &ServerRuntimeState, entry: ThreadJournalEventInput) {
         self.emit_gate.begin_journal_write();
         let entry = match self.journal_tx.lock().as_ref() {
             Some(tx) => match tx.send(entry) {
@@ -343,7 +367,7 @@ impl ServerHarnessEventSink {
             },
             None => entry,
         };
-        let journal = Arc::clone(&self.runtime.journal);
+        let journal = Arc::clone(&runtime.journal);
         let gate = Arc::clone(&self.emit_gate);
         tokio::spawn(async move {
             let _ = journal.enqueue(entry).await;
@@ -356,11 +380,14 @@ impl HarnessEventSink for ServerHarnessEventSink {
     fn record_model_call(&self, call: &ModelCallRecord<'_>) {
         // Always push live token counts between steps, independent of Langfuse consent.
         self.emit_live_step_usage(call);
-        // Nothing is built (and no payload serialized) unless the current config consents.
-        let Some(langfuse) = self.current_langfuse() else {
+        let Some(runtime) = self.runtime.upgrade() else {
             return;
         };
-        let observability = &self.runtime.observability;
+        // Nothing is built (and no payload serialized) unless the current config consents.
+        let Some(langfuse) = self.current_langfuse(&runtime) else {
+            return;
+        };
+        let observability = &runtime.observability;
         let trace = crate::observability::ObservabilitySpanTrace {
             trace_id: self.span_trace_id.clone(),
             span_id: crate::observability::ObservabilitySpanTrace::new_span_id(),
@@ -379,12 +406,25 @@ impl HarnessEventSink for ServerHarnessEventSink {
     }
 
     fn send_notification(&self, method: &str, params: Value) {
-        if method == "serverRequest/resolved"
-            && let Some(im) = self.runtime.interaction_managers.get(&self.thread_id)
+        let Some(runtime) = self.runtime.upgrade() else {
+            return;
+        };
+        let pending_flags = if method == "serverRequest/resolved" {
+            let im = runtime
+                .interaction_managers
+                .read()
+                .get(&self.thread_id)
+                .cloned();
+            im.map(|im| im.pending_flags())
+        } else {
+            None
+        };
+        if let Some((has_approval, has_ask)) = pending_flags
+            && let Some(live_session) = self.live_session.upgrade()
         {
-            let mut live = self.live_session.lock();
-            live.has_pending_approval = im.has_pending_approval();
-            live.has_pending_ask = im.has_pending_ask();
+            let mut live = live_session.lock();
+            live.has_pending_approval = has_approval;
+            live.has_pending_ask = has_ask;
         }
 
         if method == "cowork/log" {
@@ -393,7 +433,7 @@ impl HarnessEventSink for ServerHarnessEventSink {
                 .or_else(|| params.get("message"))
                 .and_then(Value::as_str)
             {
-                self.runtime
+                runtime
                     .observability
                     .record_session_log(&self.thread_id, line);
             }
@@ -401,7 +441,7 @@ impl HarnessEventSink for ServerHarnessEventSink {
             if let Some(msg) = params.get("message").and_then(Value::as_str) {
                 let code = params.get("code").and_then(Value::as_str);
                 let source = params.get("source").and_then(Value::as_str);
-                self.runtime
+                runtime
                     .observability
                     .record_session_error(&self.thread_id, msg, code, source);
             }
@@ -413,7 +453,7 @@ impl HarnessEventSink for ServerHarnessEventSink {
                     if let Some(msg) = item.get("message").and_then(Value::as_str) {
                         let code = item.get("code").and_then(Value::as_str);
                         let source = item.get("source").and_then(Value::as_str);
-                        self.runtime.observability.record_session_error(
+                        runtime.observability.record_session_error(
                             &self.thread_id,
                             msg,
                             code,
@@ -427,7 +467,7 @@ impl HarnessEventSink for ServerHarnessEventSink {
                         .or_else(|| item.get("line"))
                         .and_then(Value::as_str)
                     {
-                        self.runtime
+                        runtime
                             .observability
                             .record_session_log(&self.thread_id, line);
                     }
@@ -474,31 +514,36 @@ impl HarnessEventSink for ServerHarnessEventSink {
         {
             gate.emitted_requests.remove(request_id);
         }
-        self.enqueue_journal(ThreadJournalEventInput {
-            thread_id: self.thread_id.clone(),
-            ts,
-            event_type: method.to_owned(),
-            turn_id,
-            item_id,
-            request_id: req_id,
-            payload: params.clone(),
-        });
+        self.enqueue_journal(
+            &runtime,
+            ThreadJournalEventInput {
+                thread_id: self.thread_id.clone(),
+                ts,
+                event_type: method.to_owned(),
+                turn_id,
+                item_id,
+                request_id: req_id,
+                payload: params.clone(),
+            },
+        );
 
         let fallback = self.fallback_conn_id.lock().clone();
         let outbound = JsonRpcLiteOutbound::Notification(JsonRpcLiteNotification {
             method: method.to_owned(),
             params: Some(params),
         });
-        self.runtime
-            .broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
+        runtime.broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
     }
 
     fn send_server_request(&self, request_id: &str, method: &str, params: Value) {
         if capture_replayed_request(request_id, method, &params) {
             return;
         }
-        {
-            let mut live = self.live_session.lock();
+        let Some(runtime) = self.runtime.upgrade() else {
+            return;
+        };
+        if let Some(live_session) = self.live_session.upgrade() {
+            let mut live = live_session.lock();
             if method == "item/tool/requestUserInput" {
                 live.has_pending_ask = true;
             } else {
@@ -515,18 +560,21 @@ impl HarnessEventSink for ServerHarnessEventSink {
 
         let mut gate = self.emit_gate.lock();
         gate.emitted_requests.insert(request_id.to_owned());
-        self.enqueue_journal(ThreadJournalEventInput {
-            thread_id: self.thread_id.clone(),
-            ts,
-            event_type: format!("request:{method}"),
-            turn_id,
-            item_id: params
-                .get("itemId")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            request_id: Some(request_id.to_owned()),
-            payload: params.clone(),
-        });
+        self.enqueue_journal(
+            &runtime,
+            ThreadJournalEventInput {
+                thread_id: self.thread_id.clone(),
+                ts,
+                event_type: format!("request:{method}"),
+                turn_id,
+                item_id: params
+                    .get("itemId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                request_id: Some(request_id.to_owned()),
+                payload: params.clone(),
+            },
+        );
 
         let fallback = self.fallback_conn_id.lock().clone();
         let outbound = JsonRpcLiteOutbound::ServerRequest(JsonRpcLiteRequest {
@@ -534,8 +582,7 @@ impl HarnessEventSink for ServerHarnessEventSink {
             method: method.to_owned(),
             params: Some(params),
         });
-        self.runtime
-            .broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
+        runtime.broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
     }
 }
 
@@ -668,6 +715,14 @@ pub(crate) fn turn_start_retry_key(retry: Option<&TurnRetrySpec>) -> Option<Stri
     serde_json::to_string(&retry_ids).ok()
 }
 
+/// Whether a session write lost to a newer one by another process sharing `sessions.db`.
+fn is_revision_conflict(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<cowork_storage::StorageError>(),
+        Some(cowork_storage::StorageError::Conflict(_))
+    )
+}
+
 /// Releases a thread's `busy` reservation (taken atomically with the busy check in
 /// `turn/start`) unless the turn was committed to `active_turns`.
 struct TurnReservation {
@@ -691,11 +746,11 @@ impl TurnReservation {
     }
 
     fn release_setup_interrupt(&self) -> bool {
-        self.runtime
-            .turn_setup_interrupts
-            .remove_if(&self.thread_id, |_, flag| {
-                Arc::ptr_eq(flag, &self.setup_interrupt)
-            });
+        drop(map_remove_if(
+            &self.runtime.turn_setup_interrupts,
+            &self.thread_id,
+            |_, flag| Arc::ptr_eq(flag, &self.setup_interrupt),
+        ));
         self.setup_interrupt
             .load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -1428,8 +1483,9 @@ impl ServerRuntimeState {
         &self,
         thread_id: &str,
     ) -> Arc<TurnIdempotencyLedger> {
-        if let Some(existing) = self.idempotency_ledgers.get(thread_id) {
-            return Arc::clone(existing.value());
+        let existing = self.idempotency_ledgers.read().get(thread_id).cloned();
+        if let Some(existing) = existing {
+            return existing;
         }
         let ledger = Arc::new(TurnIdempotencyLedger::new());
         match self
@@ -1440,6 +1496,7 @@ impl ServerRuntimeState {
                 for ev in events {
                     ledger.hydrate_from_journal_payload(&ev.payload);
                 }
+                ledger.finish_hydration();
             }
             Err(err) => {
                 tracing::warn!(%thread_id, error = %err, "idempotency ledger hydration failed; misses will consult the journal");
@@ -1448,9 +1505,9 @@ impl ServerRuntimeState {
         }
         Arc::clone(
             self.idempotency_ledgers
+                .write()
                 .entry(thread_id.to_owned())
-                .or_insert(ledger)
-                .value(),
+                .or_insert(ledger),
         )
     }
 
@@ -1479,28 +1536,135 @@ impl ServerRuntimeState {
     /// server-request receipts survive the turn boundary (bounded by count and age per thread).
     fn retire_interaction_manager(&self, thread_id: &str, manager: Arc<InteractionManager>) {
         let now = std::time::Instant::now();
-        let mut retired = self
-            .retired_interaction_managers
-            .entry(thread_id.to_owned())
-            .or_default();
-        retired.retain(|(at, _)| now.duration_since(*at) <= RETIRED_INTERACTION_MANAGER_TTL);
-        while retired.len() >= MAX_RETIRED_INTERACTION_MANAGERS_PER_THREAD {
-            retired.pop_front();
+        let mut evicted = Vec::new();
+        {
+            let mut map = self.retired_interaction_managers.write();
+            let retired = map.entry(thread_id.to_owned()).or_default();
+            let mut i = 0;
+            while i < retired.len() {
+                if now.duration_since(retired[i].0) > RETIRED_INTERACTION_MANAGER_TTL {
+                    if let Some((_, old)) = retired.remove(i) {
+                        evicted.push(old);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            while retired.len() >= MAX_RETIRED_INTERACTION_MANAGERS_PER_THREAD {
+                if let Some((_, old)) = retired.pop_front() {
+                    evicted.push(old);
+                }
+            }
+            retired.push_back((now, manager));
         }
-        retired.push_back((now, manager));
+        drop(evicted);
     }
 
     fn retired_interaction_owner(&self, request_id: &str) -> Option<Arc<InteractionManager>> {
         let now = std::time::Instant::now();
-        self.retired_interaction_managers.iter().find_map(|entry| {
-            entry
-                .value()
-                .iter()
-                .rev()
-                .filter(|(at, _)| now.duration_since(*at) <= RETIRED_INTERACTION_MANAGER_TTL)
-                .find(|(_, mgr)| mgr.owns_request_id(request_id))
-                .map(|(_, mgr)| Arc::clone(mgr))
+        let candidates: Vec<Arc<InteractionManager>> = self
+            .retired_interaction_managers
+            .read()
+            .values()
+            .flat_map(|retired| {
+                retired
+                    .iter()
+                    .rev()
+                    .filter(|(at, _)| now.duration_since(*at) <= RETIRED_INTERACTION_MANAGER_TTL)
+                    .map(|(_, mgr)| Arc::clone(mgr))
+            })
+            .collect();
+        candidates
+            .into_iter()
+            .find(|mgr| mgr.owns_request_id(request_id))
+    }
+
+    /// Drops retired interaction managers past [`RETIRED_INTERACTION_MANAGER_TTL`], removing
+    /// empty per-thread buckets so idle threads do not retain expired entries indefinitely.
+    pub(crate) fn prune_retired_interaction_managers(&self) {
+        let now = std::time::Instant::now();
+        let mut evicted = Vec::new();
+        {
+            let mut map = self.retired_interaction_managers.write();
+            map.retain(|_, retired| {
+                let mut i = 0;
+                while i < retired.len() {
+                    if now.duration_since(retired[i].0) > RETIRED_INTERACTION_MANAGER_TTL {
+                        if let Some((_, old)) = retired.remove(i) {
+                            evicted.push(old);
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                !retired.is_empty()
+            });
+        }
+        drop(evicted);
+    }
+
+    fn new_thread_event_sink(
+        self: &Arc<Self>,
+        thread_id: &str,
+        fallback_conn_id: Option<String>,
+        turn_id: Option<String>,
+        live_session: &Arc<Mutex<LiveSession>>,
+        config_cwd: PathBuf,
+    ) -> Arc<ServerHarnessEventSink> {
+        Arc::new(ServerHarnessEventSink {
+            runtime: Arc::downgrade(self),
+            thread_id: thread_id.to_owned(),
+            fallback_conn_id: Mutex::new(fallback_conn_id),
+            turn_id: Mutex::new(turn_id),
+            live_session: Arc::downgrade(live_session),
+            journal_tx: Mutex::new(None),
+            deferred_turn_completed: Mutex::new(None),
+            emit_gate: self.thread_emit_gate(thread_id),
+            span_trace_id: crate::observability::ObservabilitySpanTrace::new_trace_id(),
+            turn_span_id: crate::observability::ObservabilitySpanTrace::new_span_id(),
+            config_cwd,
         })
+    }
+
+    /// Returns the thread's registered `InteractionManager` with its approval policy synchronized
+    /// to `(yolo, require_file_change_approval)`, creating and registering one bound to the
+    /// thread's live session when none is currently installed.
+    pub(crate) fn ensure_thread_interaction_manager(
+        self: &Arc<Self>,
+        thread_id: &str,
+        yolo: bool,
+        require_file_change_approval: bool,
+    ) -> Option<Arc<InteractionManager>> {
+        let existing = self.interaction_managers.read().get(thread_id).cloned();
+        if let Some(im) = existing {
+            if !self.active_turns.read().contains_key(thread_id)
+                && !im.matches_approval_policy(yolo, require_file_change_approval)
+            {
+                im.set_approval_policy(yolo, require_file_change_approval);
+            }
+            return Some(im);
+        }
+        let live_arc = self.load_thread(thread_id)?;
+        let config_cwd = PathBuf::from(live_arc.lock().cwd.clone());
+        let sink: Arc<dyn HarnessEventSink> =
+            self.new_thread_event_sink(thread_id, None, None, &live_arc, config_cwd);
+        let created = Arc::new(
+            InteractionManager::new(thread_id, sink)
+                .with_yolo(yolo)
+                .with_file_change_approval(require_file_change_approval),
+        );
+        let im = Arc::clone(
+            self.interaction_managers
+                .write()
+                .entry(thread_id.to_owned())
+                .or_insert(created),
+        );
+        if !self.active_turns.read().contains_key(thread_id)
+            && !im.matches_approval_policy(yolo, require_file_change_approval)
+        {
+            im.set_approval_policy(yolo, require_file_change_approval);
+        }
+        Some(im)
     }
 
     pub(crate) fn resolve_client_interaction_response(
@@ -1515,9 +1679,11 @@ impl ServerRuntimeState {
 
         let mut owner: Option<Arc<InteractionManager>> = None;
         let mut is_active_owner = false;
-        for entry in self.interaction_managers.iter() {
-            if entry.value().owns_request_id(&req_id_str) {
-                owner = Some(Arc::clone(entry.value()));
+        let active_managers: Vec<Arc<InteractionManager>> =
+            self.interaction_managers.read().values().cloned().collect();
+        for mgr in active_managers {
+            if mgr.owns_request_id(&req_id_str) {
+                owner = Some(mgr);
                 is_active_owner = true;
                 break;
             }
@@ -1572,12 +1738,16 @@ impl ServerRuntimeState {
                 let still_active_owner = is_active_owner
                     && self
                         .interaction_managers
+                        .read()
                         .get(&thread_id)
-                        .is_some_and(|cur| Arc::ptr_eq(cur.value(), &mgr));
-                if still_active_owner && let Some(live_arc) = self.get_live_thread(&thread_id) {
-                    let mut live = live_arc.lock();
-                    live.has_pending_approval = mgr.has_pending_approval();
-                    live.has_pending_ask = mgr.has_pending_ask();
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &mgr));
+                if still_active_owner {
+                    let (has_approval, has_ask) = mgr.pending_flags();
+                    if let Some(live_arc) = self.get_live_thread(&thread_id) {
+                        let mut live = live_arc.lock();
+                        live.has_pending_approval = has_approval;
+                        live.has_pending_ask = has_ask;
+                    }
                 }
                 if val.get("status").and_then(Value::as_str) == Some("already_applied") {
                     self.send_to_connection(
@@ -1766,7 +1936,7 @@ impl ServerRuntimeState {
                 let reserved = {
                     let _admission = self.turn_admission_guard(&params.thread_id)?;
                     let mut live = live_arc.lock();
-                    if live.busy || self.active_turns.contains_key(&params.thread_id) {
+                    if live.busy || self.active_turns.read().contains_key(&params.thread_id) {
                         return Err(JsonRpcLiteError::new(
                             error_codes::INVALID_REQUEST,
                             "A turn is already in progress on this thread.",
@@ -1778,7 +1948,7 @@ impl ServerRuntimeState {
                     live.idle_since.take()
                 };
                 // Verify `live_arc` is still the live Arc registered in `self.sessions` AFTER
-                // dropping `live_arc.lock()` (preserving DashMap-shard -> live lock order) so an
+                // dropping `live_arc.lock()` (preserving `sessions` -> `live` lock order) so an
                 // idle eviction racing our reservation cannot allow two turns on the same thread
                 // (`SRV-15`).
                 if !self
@@ -1812,8 +1982,11 @@ impl ServerRuntimeState {
                 }
 
                 // Published only after confirming `live_arc` is the active live session.
-                self.turn_setup_interrupts
+                let prev_interrupt = self
+                    .turn_setup_interrupts
+                    .write()
                     .insert(params.thread_id.clone(), Arc::clone(&setup_interrupt));
+                drop(prev_interrupt);
                 let mut live = live_arc.lock();
                 // The parent's `AgentControl` may have run a follow-up on this child since this
                 // cache last saw its row; start from the stored transcript then.
@@ -2130,19 +2303,13 @@ impl ServerRuntimeState {
             .unwrap_or(false)
             && !effective_yolo;
 
-        let sink_impl = Arc::new(ServerHarnessEventSink {
-            runtime: Arc::clone(self),
-            thread_id: params.thread_id.clone(),
-            fallback_conn_id: Mutex::new(Some(connection_id.to_owned())),
-            turn_id: Mutex::new(Some(turn_id.clone())),
-            live_session: Arc::clone(&live_arc),
-            journal_tx: Mutex::new(None),
-            deferred_turn_completed: Mutex::new(None),
-            emit_gate: self.thread_emit_gate(&params.thread_id),
-            span_trace_id: crate::observability::ObservabilitySpanTrace::new_trace_id(),
-            turn_span_id: crate::observability::ObservabilitySpanTrace::new_span_id(),
-            config_cwd: cwd_path.clone(),
-        });
+        let sink_impl = self.new_thread_event_sink(
+            &params.thread_id,
+            Some(connection_id.to_owned()),
+            Some(turn_id.clone()),
+            &live_arc,
+            cwd_path.clone(),
+        );
         let sink: Arc<dyn HarnessEventSink> = sink_impl.clone();
 
         let interactions = Arc::new(
@@ -2459,28 +2626,33 @@ impl ServerRuntimeState {
                     "replayed": true,
                 }));
             }
-            match self.active_turns.entry(params.thread_id.clone()) {
-                dashmap::mapref::entry::Entry::Occupied(_) => {
-                    materialized.rollback();
-                    return Err(JsonRpcLiteError::new(
-                        error_codes::INVALID_REQUEST,
-                        "A turn is already in progress on this thread.",
-                    ));
-                }
-                dashmap::mapref::entry::Entry::Vacant(slot) => {
-                    if let Some(previous) = self
-                        .interaction_managers
-                        .insert(params.thread_id.clone(), Arc::clone(&interactions))
-                    {
-                        self.retire_interaction_manager(&params.thread_id, previous);
+            {
+                let mut active_turns = self.active_turns.write();
+                match active_turns.entry(params.thread_id.clone()) {
+                    std::collections::hash_map::Entry::Occupied(_) => {
+                        drop(active_turns);
+                        materialized.rollback();
+                        return Err(JsonRpcLiteError::new(
+                            error_codes::INVALID_REQUEST,
+                            "A turn is already in progress on this thread.",
+                        ));
                     }
-                    slot.insert(ActiveTurnControl {
-                        turn_id: turn_id.clone(),
-                        cancel: cancel_handle,
-                        steer: Arc::clone(&steer),
-                        interactions: Arc::clone(&interactions),
-                        mention_context,
-                    });
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        let previous = self
+                            .interaction_managers
+                            .write()
+                            .insert(params.thread_id.clone(), Arc::clone(&interactions));
+                        if let Some(previous) = previous {
+                            self.retire_interaction_manager(&params.thread_id, previous);
+                        }
+                        slot.insert(ActiveTurnControl {
+                            turn_id: turn_id.clone(),
+                            cancel: cancel_handle,
+                            steer: Arc::clone(&steer),
+                            interactions: Arc::clone(&interactions),
+                            mention_context,
+                        });
+                    }
                 }
             }
             params
@@ -2659,21 +2831,36 @@ impl ServerRuntimeState {
         // first event until the request has returned its answer or been dropped.
         let (receipt_written_tx, mut receipt_written_rx) = mpsc::channel::<()>(1);
         tokio::spawn(async move {
-            if let Some(accepted_payload) = accepted_journal_payload
-                && !runtime.is_session_deleted(&thread_id)
-            {
-                let _ = runtime
-                    .journal
-                    .enqueue(ThreadJournalEventInput {
+            let mut user_blocks = materialized.content_blocks;
+            for skill_block in mentions.injected_skill_blocks {
+                user_blocks.push(new_text_block(&skill_block));
+            }
+            if user_blocks.is_empty() {
+                user_blocks.push(new_text_block(&materialized.display_text));
+            }
+            let user_message = new_canonical_message(MessageRole::User, user_blocks);
+            runtime
+                .persist_accepted_turn_message(&live_for_task, &user_message)
+                .await;
+            if !runtime.is_session_deleted(&thread_id) {
+                let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let mut events = vec![ThreadJournalEventInput::turn_owner(
+                    &thread_id,
+                    &turn_id,
+                    ts.clone(),
+                )];
+                if let Some(payload) = accepted_journal_payload {
+                    events.push(ThreadJournalEventInput {
                         thread_id: thread_id.clone(),
-                        ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                        ts,
                         event_type: USER_MESSAGE_ACCEPTED_EVENT.to_owned(),
                         turn_id: Some(turn_id.clone()),
                         item_id: None,
                         request_id: None,
-                        payload: accepted_payload,
-                    })
-                    .await;
+                        payload,
+                    });
+                }
+                let _ = runtime.journal.enqueue_batch(events).await;
             }
             let _ = receipt_written_tx.send(()).await;
             receipt_written_tx.closed().await;
@@ -2733,15 +2920,7 @@ impl ServerRuntimeState {
             }
             let mut history = stored_history.messages.clone();
             let turn_message_start_index = history.len();
-
-            let mut user_blocks = materialized.content_blocks;
-            for skill_block in mentions.injected_skill_blocks {
-                user_blocks.push(new_text_block(&skill_block));
-            }
-            if user_blocks.is_empty() {
-                user_blocks.push(new_text_block(&materialized.display_text));
-            }
-            history.push(new_canonical_message(MessageRole::User, user_blocks));
+            history.push(user_message);
 
             let live_for_todos = Arc::clone(&live_for_task);
             let runtime_for_todos = Arc::clone(&runtime);
@@ -2878,6 +3057,7 @@ impl ServerRuntimeState {
                 task_bridge,
                 cost_tracker_bridge: None,
                 on_workflow_progress: Some(on_workflow_progress),
+                on_code_mode_call: None,
                 in_task_context,
                 stop_after_step: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 before_tool_invocation: Some(before_tool_hook),
@@ -3038,6 +3218,7 @@ impl ServerRuntimeState {
                         live.has_pending_approval = false;
                         live.has_pending_ask = false;
                         live.updated_at = now;
+                        live.pending_turn_message = None;
                         live.messages = serialized_msgs.clone();
                         live.message_count = live.messages.len();
                         live.last_message_preview = Some(preview);
@@ -3048,12 +3229,7 @@ impl ServerRuntimeState {
                     let persist_res = runtime
                         .persist_live_session_after_turn(&live_for_task, "turn/completed")
                         .await;
-                    let is_conflict = persist_res.as_ref().is_err_and(|e| {
-                        matches!(
-                            e.downcast_ref::<cowork_storage::StorageError>(),
-                            Some(cowork_storage::StorageError::Conflict(_))
-                        )
-                    });
+                    let is_conflict = persist_res.as_ref().is_err_and(is_revision_conflict);
                     let persist_error = persist_res
                         .err()
                         .map(|e| format!("Failed to save this turn: {e}"));
@@ -3385,6 +3561,8 @@ impl ServerRuntimeState {
                     }
                 }
                 Err(msg) => {
+                    // `run_turn` never ran, so the accepted request is still unannounced.
+                    runner.emit_opening_events(sink.as_ref());
                     sink.send_notification(
                         "error",
                         SessionErrorNotification::new(thread_id.clone(), &msg)
@@ -3434,18 +3612,19 @@ impl ServerRuntimeState {
                         live.has_pending_ask = false;
                         live.updated_at =
                             chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                        // Keep the request in the model's history, so "try again" has it.
+                        let request = live.pending_turn_message.take();
+                        live.messages.extend(request);
+                        live.message_count = live.messages.len();
+                        live.last_message_preview =
+                            Some(effective_display_text.chars().take(180).collect());
                     }
                     sink_impl.clear_turn_journal_tx();
                     let _ = journal_writer.await;
                     let persist_res = runtime
                         .persist_live_session_after_turn(&live_for_task, "turn/completed")
                         .await;
-                    let is_conflict = persist_res.as_ref().is_err_and(|e| {
-                        matches!(
-                            e.downcast_ref::<cowork_storage::StorageError>(),
-                            Some(cowork_storage::StorageError::Conflict(_))
-                        )
-                    });
+                    let is_conflict = persist_res.as_ref().is_err_and(is_revision_conflict);
                     let persist_error = persist_res
                         .err()
                         .map(|e| format!("Failed to save this turn: {e}"));
@@ -3537,45 +3716,52 @@ impl ServerRuntimeState {
             ));
         }
 
-        let Some(ctrl) = self.active_turns.get(&params.thread_id) else {
-            return Err(JsonRpcLiteError::new(
-                error_codes::INVALID_REQUEST,
-                format!("No active turn to steer on thread {}", params.thread_id),
-            ));
+        let (steer, mention_context) = {
+            let active_turns = self.active_turns.read();
+            let Some(ctrl) = active_turns.get(&params.thread_id) else {
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_REQUEST,
+                    format!("No active turn to steer on thread {}", params.thread_id),
+                ));
+            };
+            if let Some(expected_turn) = params.turn_id.as_deref().filter(|s| !s.trim().is_empty())
+                && ctrl.turn_id != expected_turn
+            {
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_REQUEST,
+                    format!(
+                        "Active turn {} does not match requested turnId {}",
+                        ctrl.turn_id, expected_turn
+                    ),
+                ));
+            }
+            // A subagent turn run by its parent's `AgentControl` executor emits nothing to thread
+            // subscribers and has no live session here, so an external steer would be applied
+            // silently (text) or fail on the missing session (attachments). Only turns this server
+            // runs for the thread (whose interaction manager is the registered one) take steers.
+            let server_run_turn = self
+                .interaction_managers
+                .read()
+                .get(&params.thread_id)
+                .is_some_and(|im| Arc::ptr_eq(im, &ctrl.interactions));
+            if !server_run_turn {
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_REQUEST,
+                    format!(
+                        "Thread {} is running a subagent turn driven by its parent agent; turn/steer is not supported for it. Send input through the parent agent instead.",
+                        params.thread_id
+                    ),
+                ));
+            }
+            // Release the `active_turns` read guard before resolving/enqueueing the steer,
+            // locking `sessions -> live`, or running attachment I/O to preserve lock order.
+            (Arc::clone(&ctrl.steer), Arc::clone(&ctrl.mention_context))
         };
-        if let Some(expected_turn) = params.turn_id.as_deref().filter(|s| !s.trim().is_empty())
-            && ctrl.turn_id != expected_turn
-        {
-            return Err(JsonRpcLiteError::new(
-                error_codes::INVALID_REQUEST,
-                format!(
-                    "Active turn {} does not match requested turnId {}",
-                    ctrl.turn_id, expected_turn
-                ),
-            ));
-        }
-        // A subagent turn run by its parent's `AgentControl` executor emits nothing to thread
-        // subscribers and has no live session here, so an external steer would be applied
-        // silently (text) or fail on the missing session (attachments). Only turns this server
-        // runs for the thread (whose interaction manager is the registered one) take steers.
-        let server_run_turn = self
-            .interaction_managers
-            .get(&params.thread_id)
-            .is_some_and(|im| Arc::ptr_eq(im.value(), &ctrl.interactions));
-        if !server_run_turn {
-            return Err(JsonRpcLiteError::new(
-                error_codes::INVALID_REQUEST,
-                format!(
-                    "Thread {} is running a subagent turn driven by its parent agent; turn/steer is not supported for it. Send input through the parent agent instead.",
-                    params.thread_id
-                ),
-            ));
-        }
 
         // Legacy `resolveSteerReferences`: explicit references (then `@` mentions) fold the
         // referenced skills' bodies into the model-facing steer message ahead of its content.
         let references = parse_references_param(params.references.as_deref())?;
-        let mentions = ctrl.mention_context.resolve(&extracted.text, &references);
+        let mentions = mention_context.resolve(&extracted.text, &references);
         let reference_context = (!mentions.injected_skill_blocks.is_empty()).then(|| {
             new_text_block(&format!(
                 "Reference context for this steer:\n\n{}",
@@ -3607,7 +3793,7 @@ impl ServerRuntimeState {
                 }
                 None => Vec::new(),
             };
-            return ctrl.steer.enqueue_steer_with_content(
+            return steer.enqueue_steer_with_content(
                 extracted.text,
                 content,
                 dedupe_key,
@@ -3671,7 +3857,7 @@ impl ServerRuntimeState {
         if let Some(reference_block) = reference_context {
             content.insert(0, reference_block);
         }
-        let result = ctrl.steer.enqueue_steer_with_content(
+        let result = steer.enqueue_steer_with_content(
             materialized.display_text.clone(),
             content,
             dedupe_key,
@@ -3687,10 +3873,40 @@ impl ServerRuntimeState {
         result
     }
 
+    /// Saves the user message of a turn that was just accepted, ahead of the turn itself: the
+    /// transcript is otherwise only written when a turn ends, so a crash would leave the model
+    /// with no memory of the request. The turn's own persist replaces it (see
+    /// `LiveSession::pending_turn_message`).
+    async fn persist_accepted_turn_message(
+        &self,
+        live: &Arc<Mutex<LiveSession>>,
+        message: &CanonicalMessage,
+    ) {
+        const MAX_ATTEMPTS: usize = 3;
+        live.lock().pending_turn_message = serde_json::to_value(message).ok();
+        for attempt in 1..=MAX_ATTEMPTS {
+            match self
+                .persist_live_session_after_turn(live, "turn/accepted")
+                .await
+            {
+                Ok(()) => return,
+                // Another process saved the session during setup. The conflict reloaded its
+                // newer transcript, which this turn now continues from.
+                Err(error) if attempt < MAX_ATTEMPTS && is_revision_conflict(&error) => {}
+                Err(error) => {
+                    // The turn still runs, and reports its own failure to save if it has one.
+                    tracing::warn!(%error, "Could not save the accepted user message");
+                    return;
+                }
+            }
+        }
+    }
+
     /// Flag setup before checking `active_turns`: activation installs the runner before
     /// removing and reading this flag, so one phase always receives the interrupt.
     pub(crate) fn interrupt_turn_setup(&self, thread_id: &str) -> bool {
         self.turn_setup_interrupts
+            .read()
             .get(thread_id)
             .map(|flag| flag.store(true, std::sync::atomic::Ordering::SeqCst))
             .is_some()
@@ -3700,21 +3916,57 @@ impl ServerRuntimeState {
         &self,
         params: &TurnInterruptParams,
     ) -> Result<Value, JsonRpcLiteError> {
+        // A Stop meant for a turn that has since ended must not touch the one that followed it. A
+        // turn still being set up has not told any client its id, so it never matches.
+        let requested_turn = params
+            .turn_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if let Some(requested) = requested_turn {
+            let active_turn = self
+                .active_turns
+                .read()
+                .get(&params.thread_id)
+                .map(|ctrl| ctrl.turn_id.clone());
+            let superseded = match active_turn {
+                Some(active) => active != requested,
+                None => self
+                    .turn_setup_interrupts
+                    .read()
+                    .contains_key(&params.thread_id),
+            };
+            if superseded {
+                return Ok(json!({ "interrupted": false }));
+            }
+        }
         let mut interrupted_children = 0usize;
         // Only an explicit `includeSubagents: true` cancels child agents (legacy
         // `TurnExecutionManager.cancel` parity; omitted means the thread's own turn only).
-        if params.include_subagents == Some(true)
-            && let Some(agent_ctrl) = self.agent_controls.get(&params.thread_id)
-        {
+        let agent_ctrl = (params.include_subagents == Some(true))
+            .then(|| self.agent_controls.read().get(&params.thread_id).cloned())
+            .flatten();
+        if let Some(agent_ctrl) = agent_ctrl {
             interrupted_children = agent_ctrl.interrupt_running_children();
         }
-        let interrupted_in_setup = self.interrupt_turn_setup(&params.thread_id);
-        if let Some(ctrl) = self.active_turns.get(&params.thread_id) {
-            ctrl.cancel.interrupt("Turn interrupted by user");
-            ctrl.steer.interrupt_codex_if_bound();
-            ctrl.interactions
-                .cancel_all_pending("Turn interrupted by user");
-            drop(ctrl);
+        let interrupted_in_setup =
+            requested_turn.is_none() && self.interrupt_turn_setup(&params.thread_id);
+        let active = self
+            .active_turns
+            .read()
+            .get(&params.thread_id)
+            .filter(|ctrl| requested_turn.is_none_or(|id| id == ctrl.turn_id))
+            .map(|ctrl| {
+                (
+                    ctrl.cancel.clone(),
+                    Arc::clone(&ctrl.steer),
+                    Arc::clone(&ctrl.interactions),
+                )
+            });
+        if let Some((cancel, steer, interactions)) = active {
+            cancel.interrupt("Turn interrupted by user");
+            steer.interrupt_codex_if_bound();
+            interactions.cancel_all_pending("Turn interrupted by user");
             if let Some(live_arc) = self.get_live_thread(&params.thread_id) {
                 let mut live = live_arc.lock();
                 live.provider_state = None;
@@ -4120,7 +4372,7 @@ mod tests {
         use cowork_tools::ApprovalHandler;
 
         struct CapturingSink {
-            requests: parking_lot::Mutex<Vec<String>>,
+            requests: cowork_config::sync::Mutex<Vec<String>>,
         }
         impl HarnessEventSink for CapturingSink {
             fn send_notification(&self, _method: &str, _params: Value) {}
@@ -4174,11 +4426,12 @@ mod tests {
         let live_arc = runtime.subscribe("conn-1", &tid).unwrap();
 
         let sink1 = Arc::new(CapturingSink {
-            requests: parking_lot::Mutex::new(Vec::new()),
+            requests: cowork_config::sync::Mutex::new(Vec::new()),
         });
         let im1 = Arc::new(InteractionManager::new(&tid, sink1.clone()));
         runtime
             .interaction_managers
+            .write()
             .insert(tid.clone(), Arc::clone(&im1));
         let im1_ask = Arc::clone(&im1);
         let ask_task = tokio::spawn(async move { im1_ask.ask_user("Need input?", None).await });
@@ -4210,11 +4463,12 @@ mod tests {
 
         // Retire im1 and install Turn 2 im2 with an active pending approval (XCORE-05).
         let sink2 = Arc::new(CapturingSink {
-            requests: parking_lot::Mutex::new(Vec::new()),
+            requests: cowork_config::sync::Mutex::new(Vec::new()),
         });
         let im2 = Arc::new(InteractionManager::new(&tid, sink2));
         let prev = runtime
             .interaction_managers
+            .write()
             .insert(tid.clone(), Arc::clone(&im2))
             .unwrap();
         runtime.retire_interaction_manager(&tid, prev);
@@ -4235,7 +4489,7 @@ mod tests {
         use std::task::{Context, Poll, Waker};
         use std::time::Duration;
 
-        let prompts: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
+        let prompts: Arc<cowork_config::sync::Mutex<Vec<String>>> = Arc::default();
         let prompts_route = Arc::clone(&prompts);
         let app = axum::Router::new().route(
             "/v1/chat/completions",
@@ -4337,7 +4591,7 @@ mod tests {
                 if let Poll::Ready(done) = request.as_mut().poll(&mut cx) {
                     panic!("turn/start finished before it could be dropped: {done:?}");
                 }
-                if runtime.active_turns.contains_key(&tid) {
+                if runtime.active_turns.read().contains_key(&tid) {
                     break;
                 }
                 assert!(
@@ -4349,7 +4603,7 @@ mod tests {
         }
 
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while runtime.active_turns.contains_key(&tid) || live.lock().busy {
+        while runtime.active_turns.read().contains_key(&tid) || live.lock().busy {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the accepted turn never settled after its request was dropped"
@@ -4367,5 +4621,197 @@ mod tests {
         let second = start_params("cid-next", "second message");
         let next = runtime.handle_turn_start("conn-1", false, &second).await;
         assert!(next.is_ok(), "the thread must accept a new turn: {next:?}");
+    }
+
+    #[tokio::test]
+    async fn event_sink_uses_weak_refs_and_ensure_interaction_manager_syncs_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let cowork_root = home.join(".cowork");
+        let mut env = HashMap::new();
+        env.insert("HOME".into(), home.to_string_lossy().into_owned());
+        env.insert(
+            "COWORK_HOME_OVERRIDE".into(),
+            cowork_root.to_string_lossy().into_owned(),
+        );
+        let db = Arc::new(
+            cowork_storage::SessionDb::open(cowork_storage::SessionDbOptions {
+                root_dir: cowork_root.clone(),
+                db_path: Some(cowork_root.join("sessions.db")),
+                sessions_dir: cowork_root.join("sessions"),
+                busy_timeout_ms: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let journal = Arc::new(cowork_storage::ThreadJournal::new(Arc::clone(&db)));
+        let runtime = Arc::new(ServerRuntimeState::new(
+            ws.clone(),
+            home,
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            env,
+            false,
+            db,
+            journal,
+            None,
+            None,
+            None,
+            false,
+            64,
+        ));
+
+        let (thread, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-1")
+            .await
+            .unwrap();
+        let tid = thread.id;
+        assert!(
+            runtime
+                .ensure_thread_interaction_manager("missing-thread", false, false)
+                .is_none()
+        );
+
+        let im1 = runtime
+            .ensure_thread_interaction_manager(&tid, true, false)
+            .expect("registers interaction manager for existing thread");
+        assert!(im1.matches_approval_policy(true, false));
+        assert!(runtime.interaction_managers.read().contains_key(&tid));
+
+        let im2 = runtime
+            .ensure_thread_interaction_manager(&tid, false, true)
+            .expect("reuses registered interaction manager");
+        assert!(Arc::ptr_eq(&im1, &im2));
+        assert!(im2.matches_approval_policy(false, true));
+        drop(im2);
+
+        let (live_weak, held_sink) = {
+            let live_arc = runtime.get_live_thread(&tid).unwrap();
+            let sink: Arc<dyn HarnessEventSink> =
+                runtime.new_thread_event_sink(&tid, None, None, &live_arc, ws.clone());
+            (Arc::downgrade(&live_arc), sink)
+        };
+        let rt_weak = Arc::downgrade(&runtime);
+
+        // Dropping `runtime` while `interaction_managers`, `im1`, and `held_sink` remain live
+        // must release both `ServerRuntimeState` and `LiveSession`.
+        drop(runtime);
+        assert!(
+            rt_weak.upgrade().is_none(),
+            "event sink must not retain ServerRuntimeState"
+        );
+        assert!(
+            live_weak.upgrade().is_none(),
+            "event sink must not retain LiveSession"
+        );
+
+        // Late sink notifications and requests after runtime drop must no-op cleanly.
+        held_sink.send_notification("cowork/log", json!({ "line": "after drop" }));
+        held_sink.send_server_request(
+            "req-after-drop",
+            "item/commandExecution/requestApproval",
+            json!({}),
+        );
+        drop(im1);
+        drop(held_sink);
+    }
+
+    #[tokio::test]
+    async fn finalize_turn_completed_restores_idle_since_when_unsubscribed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let cowork_root = home.join(".cowork");
+        let env = HashMap::from([
+            ("HOME".to_owned(), home.to_string_lossy().into_owned()),
+            (
+                "COWORK_HOME_OVERRIDE".to_owned(),
+                cowork_root.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let db = Arc::new(
+            cowork_storage::SessionDb::open(cowork_storage::SessionDbOptions {
+                root_dir: cowork_root.clone(),
+                db_path: Some(cowork_root.join("sessions.db")),
+                sessions_dir: cowork_root.join("sessions"),
+                busy_timeout_ms: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let journal = Arc::new(cowork_storage::ThreadJournal::new(Arc::clone(&db)));
+        let runtime = Arc::new(ServerRuntimeState::new(
+            ws.clone(),
+            home,
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            env,
+            false,
+            db,
+            journal,
+            None,
+            None,
+            None,
+            false,
+            64,
+        ));
+        let (thread, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-1")
+            .await
+            .unwrap();
+        let tid = thread.id;
+        let live_arc = runtime.subscribe("conn-1", &tid).unwrap();
+        let sink = runtime.new_thread_event_sink(&tid, None, None, &live_arc, ws);
+
+        // Subscribed: `idle_since` stays `None` after clearing `busy`.
+        {
+            let mut live = live_arc.lock();
+            live.busy = true;
+            live.idle_since = None;
+        }
+        sink.finalize_and_emit_turn_completed(&live_arc, None, true)
+            .await;
+        {
+            let live = live_arc.lock();
+            assert!(!live.busy);
+            assert!(live.idle_since.is_none());
+        }
+
+        // Unsubscribed with live runtime: `idle_since` is restored so eviction can reclaim it.
+        runtime.unsubscribe("conn-1", &tid);
+        {
+            let mut live = live_arc.lock();
+            live.busy = true;
+            live.idle_since = None;
+        }
+        sink.finalize_and_emit_turn_completed(&live_arc, None, true)
+            .await;
+        {
+            let live = live_arc.lock();
+            assert!(!live.busy);
+            assert!(live.idle_since.is_some());
+        }
+        assert_eq!(
+            runtime.evict_idle_sessions(std::time::Duration::ZERO),
+            1,
+            "unsubscribed session must be evictable after turn finalization"
+        );
+
+        // Dropped runtime early-return path also clears `busy` and restores `idle_since`.
+        runtime.shutdown().await;
+        drop(runtime);
+        {
+            let mut live = live_arc.lock();
+            live.busy = true;
+            live.idle_since = None;
+        }
+        sink.finalize_and_emit_turn_completed(&live_arc, None, true)
+            .await;
+        let live = live_arc.lock();
+        assert!(!live.busy);
+        assert!(live.idle_since.is_some());
     }
 }

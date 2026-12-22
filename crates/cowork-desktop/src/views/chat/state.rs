@@ -4,7 +4,8 @@
 //! collapsibles, popovers, scroll indicators, and per-prompt edit buffers stay clean without
 //! coupling core store reducers to widget-level details.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 
 use rune::TextEdit;
 use rune_kit::ComboboxState;
@@ -17,6 +18,8 @@ use super::model::{MentionItem, awaiting_tool_approval};
 pub const DEFAULT_VISIBLE_FEED_COUNT: usize = 80;
 pub const FEED_OLDER_PAGE_SIZE: usize = 60;
 const COPY_FEEDBACK_DURATION_SECS: f64 = 1.6;
+const MAX_TOOL_DIFF_STATES: usize = 32;
+const MAX_GENUI_INPUTS: usize = 128;
 
 /// Resolved external source attached to an assistant citation chip or sources popover.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -256,6 +259,11 @@ impl CanvasUiState {
 pub struct ChatUiState {
     pub(crate) comparison: Option<super::comparison::ComparisonView>,
     pub(crate) charts: super::interactive_chart::Charts,
+    pub(crate) genui: super::genui::GenUiHost,
+    pub(crate) genui_inputs: HashMap<String, TextEdit>,
+    genui_inputs_order: VecDeque<String>,
+    pub(crate) genui_inputs_snapshot: Rc<HashMap<String, TextEdit>>,
+    pub(crate) genui_inputs_dirty: bool,
     pub(crate) html_renders: super::html_render::HtmlRenders,
     pub(crate) working_orbs: super::working::WorkingOrbs,
     pub(crate) image_viewer: super::image_preview::ImageViewer,
@@ -279,6 +287,8 @@ pub struct ChatUiState {
     pub tool_diff_fingerprints: HashMap<String, u64>,
     /// Per-tool revision counter bumped when `tool_diff_states` is created or switched between Unified/Split.
     pub tool_diff_rev: HashMap<String, u64>,
+    /// Insertion/refresh order of cached `tool_diff_states` keys (oldest at front).
+    tool_diff_order: VecDeque<String>,
     /// Immutable empty fallback used by `DiffView` closures if a state entry is cleared mid-frame.
     pub(super) empty_diff_state: DiffState,
     /// Error feed row IDs whose full text is expanded.
@@ -327,6 +337,9 @@ pub struct ChatUiState {
     /// Number of tail feed items currently rendered per thread key.
     pub feed_visible_count_by_thread: HashMap<String, usize>,
     feed_scroll_by_thread: HashMap<String, FeedScroll>,
+    /// Live activity group ID whose one-shot `stick_bottom_stop_at` guard has already fired or
+    /// been explicitly scrolled past/jumped past, so toggling `stick_bottom` cannot re-arm it.
+    dismissed_stop_group_by_thread: HashMap<String, String>,
     /// Nested live activity timeline scroll at-bottom tracking, keyed by group ID.
     pub activity_at_bottom: HashMap<String, bool>,
     /// Transient `"Copied"` indicator `(target_key, expires_at_secs)`.
@@ -351,6 +364,11 @@ impl Default for ChatUiState {
             comparison: None,
             image_viewer: Default::default(),
             charts: Default::default(),
+            genui: Default::default(),
+            genui_inputs: HashMap::new(),
+            genui_inputs_order: VecDeque::new(),
+            genui_inputs_snapshot: Rc::new(HashMap::new()),
+            genui_inputs_dirty: false,
             html_renders: Default::default(),
             working_orbs: Default::default(),
             expanded_activity_groups: HashMap::new(),
@@ -362,6 +380,7 @@ impl Default for ChatUiState {
             tool_diff_meta: HashMap::new(),
             tool_diff_fingerprints: HashMap::new(),
             tool_diff_rev: HashMap::new(),
+            tool_diff_order: VecDeque::new(),
             empty_diff_state: DiffState::new(Vec::new()),
             expanded_errors: HashSet::new(),
             active_sources_drawer: None,
@@ -386,6 +405,7 @@ impl Default for ChatUiState {
             cancel_subagents_thread_id: None,
             feed_visible_count_by_thread: HashMap::new(),
             feed_scroll_by_thread: HashMap::new(),
+            dismissed_stop_group_by_thread: HashMap::new(),
             activity_at_bottom: HashMap::new(),
             copied_feedback: None,
             ask_text_edits: HashMap::new(),
@@ -414,6 +434,40 @@ impl std::fmt::Debug for ChatUiState {
 }
 
 impl ChatUiState {
+    /// Returns a mutable GenUI text input buffer for `key`, seeding it with `seed` when absent,
+    /// marking the snapshot dirty, refreshing recency, and evicting the oldest entries past
+    /// `MAX_GENUI_INPUTS`.
+    pub(crate) fn genui_input_mut(&mut self, key: &str, seed: &str) -> &mut TextEdit {
+        self.genui_inputs_dirty = true;
+        let is_new = !self.genui_inputs.contains_key(key);
+        self.genui_inputs_order.retain(|existing| existing != key);
+        if is_new {
+            while self.genui_inputs.len() >= MAX_GENUI_INPUTS {
+                let Some(oldest) = self.genui_inputs_order.pop_front() else {
+                    break;
+                };
+                self.genui_inputs.remove(&oldest);
+            }
+        }
+        self.genui_inputs_order.push_back(key.to_string());
+        self.genui_inputs.entry(key.to_string()).or_insert_with(|| {
+            let mut edit = TextEdit::default();
+            edit.replace_text(seed);
+            edit
+        })
+    }
+
+    /// Refreshes the immutable `Rc` snapshot of interactive GenUI text inputs when edited.
+    pub(crate) fn sync_genui_inputs_snapshot(&mut self) -> bool {
+        if !self.genui_inputs_dirty {
+            return false;
+        }
+        self.genui_inputs_dirty = false;
+        self.genui_inputs_snapshot = Rc::new(self.genui_inputs.clone());
+        self.genui.bump();
+        true
+    }
+
     /// Returns true while a copy badge for `key` should show confirmation feedback.
     pub fn is_copied(&self, key: &str, now_secs: f64) -> bool {
         matches!(
@@ -439,6 +493,10 @@ impl ChatUiState {
     pub fn toggle_activity(&mut self, group_id: &str, currently_open: bool) {
         self.expanded_activity_groups
             .insert(group_id.to_string(), !currently_open);
+        if currently_open {
+            self.dismissed_stop_group_by_thread
+                .retain(|_, dismissed| dismissed != group_id);
+        }
     }
 
     /// Returns whether an individual tool detail card should be expanded.
@@ -450,9 +508,28 @@ impl ChatUiState {
     }
 
     pub(super) fn has_open_diff(&self, item: &FeedItem, pending: &[ChatInteraction]) -> bool {
-        matches!(item, FeedItem::Tool { id, status, .. }
-            if self.tool_diff_states.contains_key(id)
-                && self.is_tool_expanded(id, awaiting_tool_approval(pending, id) || *status == ToolRunStatus::Failed))
+        let FeedItem::Tool {
+            id,
+            tool_name,
+            status,
+            ..
+        } = item
+        else {
+            return false;
+        };
+        let default_open = awaiting_tool_approval(pending, id) || *status == ToolRunStatus::Failed;
+        if self.tool_diff_states.contains_key(id) && self.is_tool_expanded(id, default_open) {
+            return true;
+        }
+        if cowork_protocol::code_mode::is_code_mode_tool_name(tool_name)
+            && !self.tool_diff_states.is_empty()
+        {
+            return self.tool_diff_states.keys().any(|k| {
+                super::model::parse_code_mode_step_id(k).is_some_and(|(parent, _)| parent == id)
+                    && self.is_tool_expanded(k, default_open)
+            });
+        }
+        false
     }
 
     /// Toggles an individual tool detail card relative to its current state.
@@ -497,6 +574,55 @@ impl ChatUiState {
     pub fn bump_tool_diff_rev(&mut self, tool_id: &str) {
         let entry = self.tool_diff_rev.entry(tool_id.to_string()).or_insert(0);
         *entry = entry.wrapping_add(1);
+    }
+
+    /// Inserts or replaces an interactive diff state and its paired caches, keeping at most
+    /// `MAX_TOOL_DIFF_STATES` entries and refreshing recency on re-insert.
+    pub(crate) fn insert_tool_diff_state(
+        &mut self,
+        tool_id: &str,
+        state: DiffState,
+        meta: (usize, usize),
+        fp: u64,
+    ) {
+        self.tool_diff_order.retain(|id| id != tool_id);
+        self.tool_diff_order.push_back(tool_id.to_string());
+        self.tool_diff_states.insert(tool_id.to_string(), state);
+        self.tool_diff_meta.insert(tool_id.to_string(), meta);
+        self.tool_diff_fingerprints.insert(tool_id.to_string(), fp);
+        self.bump_tool_diff_rev(tool_id);
+        while self.tool_diff_states.len() > MAX_TOOL_DIFF_STATES {
+            let Some(oldest) = self.tool_diff_order.pop_front() else {
+                break;
+            };
+            if oldest == tool_id {
+                continue;
+            }
+            self.tool_diff_states.remove(&oldest);
+            self.tool_diff_meta.remove(&oldest);
+            self.tool_diff_fingerprints.remove(&oldest);
+            self.tool_diff_rev.remove(&oldest);
+        }
+    }
+
+    /// Removes a cached interactive diff state and keeps `tool_diff_order` in sync.
+    pub(crate) fn remove_tool_diff_state(&mut self, tool_id: &str) {
+        if self.tool_diff_states.remove(tool_id).is_some() {
+            self.tool_diff_order.retain(|id| id != tool_id);
+            self.tool_diff_meta.remove(tool_id);
+            self.tool_diff_fingerprints.remove(tool_id);
+            self.bump_tool_diff_rev(tool_id);
+        }
+    }
+
+    /// Drops per-thread UI caches for a deleted thread or removed workspace.
+    /// Subagent feed keys (`"agent:{agent_id}"`) are left untouched.
+    pub(crate) fn prune_for_removed_thread(&mut self, thread_id: &str) {
+        self.feed_visible_count_by_thread.remove(thread_id);
+        self.feed_scroll_by_thread.remove(thread_id);
+        self.dismissed_stop_group_by_thread.remove(thread_id);
+        self.activity_at_bottom.remove(thread_id);
+        self.cached_composer_edits.remove(thread_id);
     }
 
     /// Returns the number of tail feed items visible for `thread_key`.
@@ -572,6 +698,23 @@ impl ChatUiState {
             .unwrap_or_default()
     }
 
+    pub(super) fn dismissed_stop_group(&self, thread_key: &str) -> Option<&str> {
+        self.dismissed_stop_group_by_thread
+            .get(thread_key)
+            .map(String::as_str)
+    }
+
+    pub(super) fn dismiss_stop_group(&mut self, thread_key: &str, group_id: &str) {
+        if self
+            .dismissed_stop_group_by_thread
+            .get(thread_key)
+            .is_none_or(|existing| existing != group_id)
+        {
+            self.dismissed_stop_group_by_thread
+                .insert(thread_key.to_owned(), group_id.to_owned());
+        }
+    }
+
     /// Clears transient `ask` form buffers and active step for `req_key` after WS confirmation.
     pub fn clear_ask_request_by_key(&mut self, req_key: &str) {
         self.ask_active_question_idx.remove(req_key);
@@ -643,5 +786,96 @@ mod tests {
         assert!(!ui.update_near_top("chat", false));
         assert!(ui.update_near_top("chat", true));
         assert!(!ui.feed_scroll("chat").is_scrolled_from_top());
+    }
+
+    #[test]
+    fn insert_tool_diff_state_evicts_oldest_and_refreshes_reinsert_order() {
+        let mut ui = ChatUiState::default();
+        for i in 0..MAX_TOOL_DIFF_STATES {
+            let id = format!("tool-{i}");
+            ui.insert_tool_diff_state(&id, DiffState::new(Vec::new()), (1, i), i as u64);
+        }
+        assert_eq!(ui.tool_diff_states.len(), MAX_TOOL_DIFF_STATES);
+        assert_eq!(ui.tool_diff_meta.len(), MAX_TOOL_DIFF_STATES);
+        assert_eq!(ui.tool_diff_fingerprints.len(), MAX_TOOL_DIFF_STATES);
+        assert_eq!(ui.tool_diff_rev.len(), MAX_TOOL_DIFF_STATES);
+
+        // Refreshing tool-0 moves it to the back so tool-1 is evicted next.
+        ui.insert_tool_diff_state("tool-0", DiffState::new(Vec::new()), (2, 10), 999);
+        assert_eq!(ui.tool_diff_rev.get("tool-0").copied(), Some(2));
+        ui.insert_tool_diff_state("tool-extra", DiffState::new(Vec::new()), (1, 1), 1000);
+
+        assert_eq!(ui.tool_diff_states.len(), MAX_TOOL_DIFF_STATES);
+        assert!(ui.tool_diff_states.contains_key("tool-0"));
+        assert!(ui.tool_diff_states.contains_key("tool-extra"));
+        assert!(!ui.tool_diff_states.contains_key("tool-1"));
+        assert!(!ui.tool_diff_meta.contains_key("tool-1"));
+        assert!(!ui.tool_diff_fingerprints.contains_key("tool-1"));
+        assert!(!ui.tool_diff_rev.contains_key("tool-1"));
+
+        ui.remove_tool_diff_state("tool-0");
+        assert!(!ui.tool_diff_states.contains_key("tool-0"));
+        assert!(!ui.tool_diff_order.iter().any(|id| id == "tool-0"));
+    }
+
+    #[test]
+    fn prune_for_removed_thread_clears_matching_keys_and_preserves_subagents() {
+        let mut ui = ChatUiState::default();
+        ui.feed_visible_count_by_thread.insert("th-1".into(), 120);
+        ui.feed_visible_count_by_thread
+            .insert("agent:child-1".into(), 80);
+        ui.update_scroll_state("th-1", Some(false), None, 10);
+        ui.update_scroll_state("agent:child-1", Some(false), None, 10);
+        ui.activity_at_bottom.insert("th-1".into(), true);
+        ui.activity_at_bottom.insert("group-1".into(), false);
+        ui.cached_composer_edits
+            .insert("th-1".into(), TextEdit::new("draft"));
+        ui.cached_composer_edits
+            .insert("th-2".into(), TextEdit::new("keep"));
+
+        ui.prune_for_removed_thread("th-1");
+
+        assert!(!ui.feed_visible_count_by_thread.contains_key("th-1"));
+        assert_eq!(
+            ui.feed_visible_count_by_thread.get("agent:child-1"),
+            Some(&80)
+        );
+        assert!(!ui.feed_scroll("th-1").is_detached());
+        assert!(ui.feed_scroll("agent:child-1").is_detached());
+        assert!(!ui.activity_at_bottom.contains_key("th-1"));
+        assert_eq!(ui.activity_at_bottom.get("group-1"), Some(&false));
+        assert!(!ui.cached_composer_edits.contains_key("th-1"));
+        assert_eq!(
+            ui.cached_composer_edits
+                .get("th-2")
+                .map(|e| e.text.as_str()),
+            Some("keep")
+        );
+    }
+
+    #[test]
+    fn genui_input_mut_caps_entries_and_refreshes_recency() {
+        let mut ui = ChatUiState::default();
+        for i in 0..MAX_GENUI_INPUTS {
+            let key = format!("field-{i}");
+            let seed = format!("seed-{i}");
+            assert_eq!(ui.genui_input_mut(&key, &seed).text, seed);
+        }
+        assert_eq!(ui.genui_inputs.len(), MAX_GENUI_INPUTS);
+        assert_eq!(ui.genui_inputs_order.len(), MAX_GENUI_INPUTS);
+        assert!(ui.genui_inputs_dirty);
+
+        // Accessing field-0 preserves its existing buffer, marks dirty, and moves it to newest.
+        ui.genui_inputs_dirty = false;
+        assert_eq!(ui.genui_input_mut("field-0", "ignored-seed").text, "seed-0");
+        assert!(ui.genui_inputs_dirty);
+
+        ui.genui_input_mut("field-extra", "extra");
+        assert_eq!(ui.genui_inputs.len(), MAX_GENUI_INPUTS);
+        assert_eq!(ui.genui_inputs_order.len(), MAX_GENUI_INPUTS);
+        assert!(ui.genui_inputs.contains_key("field-0"));
+        assert!(ui.genui_inputs.contains_key("field-extra"));
+        assert!(!ui.genui_inputs.contains_key("field-1"));
+        assert!(!ui.genui_inputs_order.iter().any(|k| k == "field-1"));
     }
 }

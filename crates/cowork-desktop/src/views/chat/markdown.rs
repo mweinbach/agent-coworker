@@ -2,30 +2,31 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use rune::{
-    Color, Cursor, El, Family, ImageCache, LinkPaint, Span, TextStyle, Tx, col, icon, memo, row,
-    text,
+    Color, Cursor, El, Family, ImageCache, LinkPaint, Span, TextEdit, TextStyle, Tx, Waker, col,
+    icon, memo, row, text,
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Kit, Markdown, MarkdownStyle, ScrollBar, ScrollBarStyle,
     TableShrink,
 };
+use rune_markdown::{Event, Options, Parser, Tag, TagEnd};
 
 use crate::actions::{Action, NativeAction, ShellAction};
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
 
 use super::attachments::{
-    decode_image_from_uri, fitted_image, image_decode_generation, resolve_lexical_local_path,
-    resolve_safe_local_path,
+    decode_image_from_uri, fitted_image, fitted_image_width, image_decode_generation,
+    resolve_lexical_local_path, resolve_safe_local_path,
 };
-use super::genui::{self, UiSegment};
+use super::genui::{self, GenUiHost, UiSegment};
 use super::icons;
 use super::math::{
     MathBlockSegment, MathChunk, MathParagraphKind, markdown_ends_with_list_item,
@@ -35,7 +36,6 @@ use super::math::{
 };
 use super::model::{display_domain, format_source_display};
 use super::state::CitationSource;
-use super::visualization::{self, Segment};
 
 const CITATION_SCHEME: &str = "cowork-citation:";
 const WORKSPACE_FILE_SCHEME: &str = "cowork-file:";
@@ -49,6 +49,10 @@ type CitationClickRef<'a> = &'a dyn Fn(&mut AppState, usize, &mut Tx);
 #[derive(Clone, Default)]
 pub struct MarkdownHooks {
     pub(crate) charts: super::interactive_chart::Charts,
+    pub(crate) genui: GenUiHost,
+    pub(crate) genui_inputs: Rc<HashMap<String, TextEdit>>,
+    pub(crate) genui_waker: Option<Waker>,
+    pub(crate) genui_sync_eval: bool,
     /// Returns true when the given block copy key (`"{msg_key}:code:{idx}"`) recently copied.
     pub is_copied: Option<CopyStateCheck>,
     /// Currently active copied key, if any, used to scope block-level streaming memo invalidation.
@@ -878,14 +882,7 @@ fn desktop_markdown_with_depth(
                         hooks.clone(),
                         genui::MAX_GENUI_RECURSION_DEPTH,
                     ),
-                    UiSegment::Block {
-                        complete: false, ..
-                    } => genui::render_ui_pending(t, &seg_key),
-                    UiSegment::Block { body, .. } => {
-                        let spec = match serde_json::from_str(body.trim()) {
-                            Ok(spec) => spec,
-                            Err(err) => return genui::render_ui_invalid(t, &seg_key, &err),
-                        };
+                    UiSegment::Block { body, complete } => {
                         let render_md = |md: &str, key: &str| {
                             desktop_markdown_with_depth(
                                 k,
@@ -903,11 +900,13 @@ fn desktop_markdown_with_depth(
                                 genui_depth + 1,
                             )
                         };
-                        genui::render_ui_spec(
+                        genui::render_ui_block(
                             k,
                             t,
-                            &spec,
+                            body,
+                            complete,
                             &seg_key,
+                            &hooks,
                             workspace_id,
                             workspace_path,
                             external_cache.as_deref(),
@@ -920,6 +919,9 @@ fn desktop_markdown_with_depth(
                         .active_copied_key
                         .as_deref()
                         .filter(|key| key.starts_with(&seg_key));
+                    let genui_rev = matches!(seg, UiSegment::Block { .. })
+                        .then_some(hooks.genui.revision)
+                        .unwrap_or(0);
                     let version = (
                         ctx,
                         genui_depth,
@@ -928,6 +930,7 @@ fn desktop_markdown_with_depth(
                         image_decode_generation(),
                         raster_generation(),
                         hooks.charts.revision,
+                        genui_rev,
                     );
                     // Give memo its own wrapper. Card and image keys belong to controls
                     // inside it, including the target that regains focus after zoom.
@@ -942,54 +945,23 @@ fn desktop_markdown_with_depth(
             return stack;
         }
     }
-    let render_body = |md: &str, key: &str, live: bool, cache| {
-        desktop_markdown_body(
-            k,
-            t,
-            md,
-            key,
-            compact,
-            live,
-            reduce_motion,
-            workspace_id,
-            workspace_path,
-            citations,
-            cache,
-            &hooks,
-        )
-    };
-    if let Some(segments) = visualization::split(src, streaming) {
-        let mut stack = col().key(format!("{key_prefix}:visualizations")).w_full();
-        let count = segments.len();
-        for (idx, segment) in segments.into_iter().enumerate() {
-            let key = format!("{key_prefix}:viz:{idx}");
-            stack = stack.child(match segment {
-                Segment::Markdown(md) => render_body(
-                    md,
-                    &key,
-                    streaming && idx + 1 == count,
-                    external_cache.clone(),
-                )
-                .mt(segment_gap(idx, Some(md), compact)),
-                Segment::Reference(id) => visualization::embed(
-                    t,
-                    id,
-                    workspace_path,
-                    external_cache.as_deref(),
-                    &hooks.charts,
-                    &key,
-                )
-                .key(key)
-                .mt(segment_gap(idx, None, compact)),
-            });
-        }
-        return stack;
-    }
-    render_body(src, key_prefix, streaming, external_cache)
+    desktop_markdown_body(
+        k,
+        t,
+        src,
+        key_prefix,
+        compact,
+        streaming,
+        reduce_motion,
+        workspace_id,
+        workspace_path,
+        citations,
+        external_cache,
+        &hooks,
+    )
 }
 
-/// Space above segment `idx` of a Markdown answer split around GenUI blocks or visualization
-/// embeds. Each Markdown segment renders as its own document, which drops a leading heading's top
+/// Space above segment `idx` of a Markdown answer split around GenUI blocks. Each Markdown segment renders as its own document, which drops a leading heading's top
 /// margin; without restoring it, a heading after a card sits as close to the card as to its own
 /// content. Values match rune-kit's default heading margins (28 / 24 / 20 above H1 / H2 / H3+).
 fn segment_gap(idx: usize, md: Option<&str>, compact: bool) -> f32 {
@@ -1519,6 +1491,90 @@ fn split_table_segments(src: &str) -> Option<TableSplit<'_>> {
     })
 }
 
+/// Gives a table that directly follows a line of text a blank line of its own.
+///
+/// GFM lets a table interrupt a paragraph, and models write it that way all the time ("Here are
+/// the results:" and then the table), but the parser only starts one at the top of a block and
+/// would show the rows as text full of pipes.
+fn separate_tables(src: String) -> String {
+    if !src.contains('|') || !src.contains('-') {
+        return src;
+    }
+    let cells = |line: &str| {
+        let line = line.trim();
+        let line = line.strip_prefix('|').unwrap_or(line);
+        let line = line
+            .strip_suffix('|')
+            .filter(|rest| !rest.ends_with('\\'))
+            .unwrap_or(line);
+        1 + line
+            .char_indices()
+            .filter(|&(i, c)| c == '|' && !line[..i].ends_with('\\'))
+            .count()
+    };
+    let is_delimiter = |line: &str| {
+        let line = line.trim();
+        line.contains('|')
+            && line.trim_matches('|').split('|').all(|cell| {
+                let cell = cell.trim();
+                let cell = cell.strip_prefix(':').unwrap_or(cell);
+                let cell = cell.strip_suffix(':').unwrap_or(cell);
+                !cell.is_empty() && cell.bytes().all(|b| b == b'-')
+            })
+    };
+
+    let lines: Vec<&str> = src.split_inclusive('\n').collect();
+    let mut breaks = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    let mut in_table = false;
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        let marker = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'));
+        let run = marker.map_or(0, |c| trimmed.chars().take_while(|x| *x == c).count());
+        if let Some((open, len)) = fence {
+            if marker == Some(open) && run >= len && trimmed.chars().all(|c| c == open) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(c) = marker
+            && run >= 3
+        {
+            fence = Some((c, run));
+            in_table = false;
+            continue;
+        }
+        if trimmed.is_empty() {
+            in_table = false;
+            continue;
+        }
+        // A quoted table needs its marker on the blank line too; leave those alone.
+        if in_table || !trimmed.contains('|') || trimmed.starts_with('>') {
+            continue;
+        }
+        let Some(next) = lines.get(i + 1) else {
+            continue;
+        };
+        if is_delimiter(next) && cells(next) == cells(trimmed) {
+            in_table = true;
+            if i > 0 && !lines[i - 1].trim().is_empty() {
+                breaks.push(i);
+            }
+        }
+    }
+    if breaks.is_empty() {
+        return src;
+    }
+    let mut out = String::with_capacity(src.len() + breaks.len());
+    for (i, line) in lines.iter().enumerate() {
+        if breaks.contains(&i) {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 fn table_has_ref_def(src: &str) -> bool {
     let mut lines = Vec::new();
     let mut offset = 0usize;
@@ -1864,10 +1920,23 @@ fn build_markdown_el(
                 } else {
                     frame.alt
                 };
-                return super::image_preview::expandable(
-                    col().w_full().items_center().child(styled),
+                let trigger = if let Some(fitted_w) = fitted_image_width(
                     frame.image,
-                    label,
+                    crate::theme::layout::TRANSCRIPT_MAX_WIDTH,
+                    420.0,
+                ) {
+                    col()
+                        .w_full()
+                        .min_w(0.0)
+                        .max_w(fitted_w)
+                        .radius(crate::theme::layout::RADIUS_MD)
+                        .clip_rounded(crate::theme::layout::RADIUS_MD)
+                        .child(styled)
+                } else {
+                    styled
+                };
+                return col().w_full().min_w(0.0).items_center().child(
+                    super::image_preview::expandable(trigger, frame.image, label),
                 );
             }
             let src_open = frame.src.to_string();
@@ -1948,6 +2017,7 @@ fn desktop_markdown_chunk(
     external_cache: Option<Arc<ImageCache>>,
     hooks: &MarkdownHooks,
 ) -> El {
+    let normalized = separate_tables(normalized);
     let style = markdown_style(k, t, compact, None);
     let body_font = markdown_body_font(k, t, compact);
 
@@ -2901,6 +2971,38 @@ mod tests {
                 .any(|e| e.key.as_deref() == Some("tbl-test:tbl:1:code:0:copy")),
             "fenced code block keeps its copy header beside a split table"
         );
+    }
+
+    #[test]
+    fn a_table_may_directly_follow_text() {
+        let table = "| A | B |\n|---|:-:|\n| 1 | 2 |";
+        let src = separate_tables(format!("Intro\nHere it is:\n{table}\n\nOutro"));
+        let split = split_table_segments(&src).expect("table detected");
+        assert_eq!(
+            split.segments,
+            vec![
+                TableSegment::Markdown("Intro\nHere it is:"),
+                TableSegment::Table(table),
+                TableSegment::Markdown("Outro"),
+            ]
+        );
+        let bare = separate_tables("Results\nA | B\n--- | ---\n1 | 2".into());
+        assert_eq!(bare, "Results\n\nA | B\n--- | ---\n1 | 2");
+        let listed = separate_tables("- Item\n  | A | B |\n  | --- | --- |\n  | 1 | 2 |\n".into());
+        assert!(split_table_segments(&listed).is_some_and(|split| split.has_nested_table));
+
+        for unchanged in [
+            format!("Intro\n\n{table}"),
+            table.to_owned(),
+            format!("```md\nIntro\n{table}\n```"),
+            format!("~~~\n```\nIntro\n{table}\n~~~"),
+            format!("{table}\n|---|---|\n| 3 | 4 |"),
+            "a | b\nc | d".to_owned(),
+            "Either a | b | c\n--- | ---".to_owned(),
+            "Heading | x\n---".to_owned(),
+        ] {
+            assert_eq!(separate_tables(unchanged.clone()), unchanged);
+        }
     }
 
     #[test]

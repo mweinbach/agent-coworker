@@ -22,8 +22,8 @@ use crate::state::PrivacyTelemetrySettings;
 use super::persistence::PersistenceService;
 use super::telemetry_status::{
     build_time_env, build_time_http_url, coalesce_env, coalesce_env_or_build,
-    is_network_telemetry_globally_disabled, normalize_env_value, normalize_http_url,
-    resolve_telemetry_consent,
+    is_network_telemetry_globally_disabled, is_strict_loopback_url, normalize_env_value,
+    normalize_http_url, resolve_telemetry_consent,
 };
 
 const DEFAULT_POSTHOG_HOST: &str = "https://us.i.posthog.com";
@@ -795,12 +795,34 @@ async fn send_analytics_batch(client: &reqwest::Client, batch: &mut Vec<QueuedPr
         .await;
 }
 
-fn spawn_analytics_worker(timeout: Duration) -> mpsc::Sender<AnalyticsJob> {
-    let (tx, mut rx) = mpsc::channel::<AnalyticsJob>(ANALYTICS_QUEUE_CAPACITY);
-    let client = reqwest::Client::builder()
+fn is_loopback_host(host: &str) -> bool {
+    url::Url::parse(host)
+        .ok()
+        .is_some_and(|parsed| is_strict_loopback_url(&parsed))
+}
+
+fn spawn_analytics_worker(
+    timeout: Duration,
+    is_loopback: bool,
+) -> Option<mpsc::Sender<AnalyticsJob>> {
+    let mut builder = reqwest::Client::builder()
         .timeout(timeout)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+        .redirect(reqwest::redirect::Policy::none());
+    if is_loopback {
+        // Keep loopback analytics batches and API keys off system HTTP proxies.
+        builder = builder.no_proxy();
+    }
+    let client = match builder.build() {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to initialize product analytics HTTP client; skipping worker"
+            );
+            return None;
+        }
+    };
+    let (tx, mut rx) = mpsc::channel::<AnalyticsJob>(ANALYTICS_QUEUE_CAPACITY);
 
     let worker = async move {
         let mut pending: Vec<QueuedProductEvent> = Vec::with_capacity(ANALYTICS_BATCH_SIZE);
@@ -858,7 +880,7 @@ fn spawn_analytics_worker(timeout: Duration) -> mpsc::Sender<AnalyticsJob> {
                 }
             });
     }
-    tx
+    Some(tx)
 }
 
 struct ProductAnalyticsInner {
@@ -926,7 +948,7 @@ impl ProductAnalyticsService {
             "desktop",
         );
         let sender = if cfg.is_active() {
-            Some(spawn_analytics_worker(ANALYTICS_HTTP_TIMEOUT))
+            spawn_analytics_worker(ANALYTICS_HTTP_TIMEOUT, is_loopback_host(&cfg.host))
         } else {
             None
         };
@@ -986,10 +1008,12 @@ impl ProductAnalyticsService {
                 None,
                 "desktop",
             );
+            let prev_loopback = is_loopback_host(&guard.config.host);
+            let next_loopback = is_loopback_host(&next_cfg.host);
             let active = next_cfg.is_active();
             guard.config = next_cfg;
-            if active && guard.sender.is_none() {
-                guard.sender = Some(spawn_analytics_worker(ANALYTICS_HTTP_TIMEOUT));
+            if active && (guard.sender.is_none() || prev_loopback != next_loopback) {
+                guard.sender = spawn_analytics_worker(ANALYTICS_HTTP_TIMEOUT, next_loopback);
             } else if !active {
                 guard.sender = None;
             }
@@ -1319,5 +1343,95 @@ mod tests {
             &[Some("production")],
         );
         assert_eq!(normalize_environment(override_raw, &env, true), "beta");
+    }
+
+    #[test]
+    fn resolve_product_analytics_config_rejects_non_loopback_http_host() {
+        let settings = PrivacyTelemetrySettings::default();
+        let mut env = HashMap::from([(
+            "COWORK_POSTHOG_HOST".to_string(),
+            "http://posthog.example.com".to_string(),
+        )]);
+        let cfg =
+            resolve_product_analytics_config(&settings, None, &env, false, Some("1.0"), "desktop");
+        assert_ne!(cfg.host, "http://posthog.example.com");
+        assert!(
+            url::Url::parse(&cfg.host)
+                .is_ok_and(|u| u.scheme() == "https" || is_strict_loopback_url(&u))
+        );
+
+        env.insert(
+            "COWORK_POSTHOG_HOST".to_string(),
+            "http://127.0.0.1:8123/".to_string(),
+        );
+        let local_cfg =
+            resolve_product_analytics_config(&settings, None, &env, false, Some("1.0"), "desktop");
+        assert_eq!(local_cfg.host, "http://127.0.0.1:8123");
+        assert!(is_loopback_host(&local_cfg.host));
+        assert!(!is_loopback_host("https://us.i.posthog.com"));
+    }
+
+    #[tokio::test]
+    async fn analytics_worker_does_not_follow_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        let target_hits_srv = Arc::clone(&target_hits);
+        let target_server = tokio::spawn(async move {
+            while target_listener.accept().await.is_ok() {
+                target_hits_srv.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let redirect_hits = Arc::new(AtomicUsize::new(0));
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_port = redirect_listener.local_addr().unwrap().port();
+        let redirect_hits_srv = Arc::clone(&redirect_hits);
+        let redirect_server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = redirect_listener.accept().await {
+                redirect_hits_srv.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    while let Ok(n) = stream.read(&mut tmp).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/batch/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let settings = PrivacyTelemetrySettings {
+            product_analytics_enabled: true,
+            ..Default::default()
+        };
+        let env = HashMap::from([
+            ("COWORK_POSTHOG_KEY".to_string(), "phc_test_key".to_string()),
+            (
+                "COWORK_POSTHOG_HOST".to_string(),
+                format!("http://127.0.0.1:{redirect_port}"),
+            ),
+        ]);
+        let service = ProductAnalyticsService::new(false, &settings, None, None, &env);
+        assert!(service.capture_event("workspace_added", &BTreeMap::new()));
+        service.flush().await;
+
+        assert!(redirect_hits.load(Ordering::Relaxed) >= 1);
+        assert_eq!(target_hits.load(Ordering::Relaxed), 0);
+
+        service.shutdown();
+        redirect_server.abort();
+        target_server.abort();
     }
 }

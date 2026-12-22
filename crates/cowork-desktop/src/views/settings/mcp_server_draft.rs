@@ -420,68 +420,82 @@ pub fn build_mcp_server_config_with_extras(
         .and_then(|b| b.get("auth").or_else(|| b.pointer("/transport/auth")))
         .filter(|v| !v.is_null());
 
-    let auth_value: Option<Value> = match auth_kind.as_str() {
-        "api_key" => {
-            let mut auth = existing_auth
-                .and_then(Value::as_object)
-                .filter(|obj| obj.get("type").and_then(Value::as_str) == Some("api_key"))
-                .cloned()
-                .unwrap_or_default();
-            auth.insert("type".to_string(), json!("api_key"));
-            if !extras.header_name.trim().is_empty() {
-                auth.insert("headerName".to_string(), json!(extras.header_name.trim()));
-            } else {
-                auth.remove("headerName");
-            }
-            if !extras.prefix.trim().is_empty() {
-                auth.insert("prefix".to_string(), json!(extras.prefix.trim()));
-            } else {
-                auth.remove("prefix");
-            }
-            if !extras.key_id.trim().is_empty() {
-                auth.insert("keyId".to_string(), json!(extras.key_id.trim()));
-            } else {
-                auth.remove("keyId");
-            }
-            Some(Value::Object(auth))
-        }
-        "oauth" => {
-            let mut auth = existing_auth
-                .and_then(Value::as_object)
-                .filter(|obj| {
-                    matches!(
-                        obj.get("type").and_then(Value::as_str),
-                        Some("oauth" | "oauth_pending")
-                    )
-                })
-                .cloned()
-                .unwrap_or_default();
-            auth.insert("type".to_string(), json!("oauth"));
-            if !extras.oauth_scope.trim().is_empty() {
-                auth.insert("scope".to_string(), json!(extras.oauth_scope.trim()));
-            } else {
-                auth.remove("scope");
-            }
-            if !extras.oauth_resource.trim().is_empty() {
-                auth.insert("resource".to_string(), json!(extras.oauth_resource.trim()));
-            } else {
-                auth.remove("resource");
-            }
-            let mode = if extras.oauth_mode.trim().eq_ignore_ascii_case("code") {
-                "code"
-            } else {
-                "auto"
+    let auth_value: Option<Value> = if kind == "stdio" {
+        if base_transport_kind == Some("stdio") {
+            let existing_type = existing_auth
+                .and_then(|a| a.get("type"))
+                .and_then(Value::as_str);
+            let matches_existing = match auth_kind.as_str() {
+                "api_key" => existing_type == Some("api_key"),
+                "oauth" => matches!(existing_type, Some("oauth" | "oauth_pending")),
+                _ => true,
             };
-            auth.insert("oauthMode".to_string(), json!(mode));
-            Some(Value::Object(auth))
+            existing_auth.filter(|_| matches_existing).cloned()
+        } else {
+            None
         }
-        _ => {
-            if kind == "stdio" {
-                existing_auth.cloned()
-            } else if existing_auth.is_some() {
-                Some(json!({ "type": "none" }))
-            } else {
-                None
+    } else {
+        match auth_kind.as_str() {
+            "api_key" => {
+                let mut auth = existing_auth
+                    .and_then(Value::as_object)
+                    .filter(|obj| obj.get("type").and_then(Value::as_str) == Some("api_key"))
+                    .cloned()
+                    .unwrap_or_default();
+                auth.insert("type".to_string(), json!("api_key"));
+                if !extras.header_name.trim().is_empty() {
+                    auth.insert("headerName".to_string(), json!(extras.header_name.trim()));
+                } else {
+                    auth.remove("headerName");
+                }
+                if !extras.prefix.trim().is_empty() {
+                    auth.insert("prefix".to_string(), json!(extras.prefix.trim()));
+                } else {
+                    auth.remove("prefix");
+                }
+                if !extras.key_id.trim().is_empty() {
+                    auth.insert("keyId".to_string(), json!(extras.key_id.trim()));
+                } else {
+                    auth.remove("keyId");
+                }
+                Some(Value::Object(auth))
+            }
+            "oauth" => {
+                let mut auth = existing_auth
+                    .and_then(Value::as_object)
+                    .filter(|obj| {
+                        matches!(
+                            obj.get("type").and_then(Value::as_str),
+                            Some("oauth" | "oauth_pending")
+                        )
+                    })
+                    .cloned()
+                    .unwrap_or_default();
+                auth.insert("type".to_string(), json!("oauth"));
+                if !extras.oauth_scope.trim().is_empty() {
+                    auth.insert("scope".to_string(), json!(extras.oauth_scope.trim()));
+                } else {
+                    auth.remove("scope");
+                }
+                if !extras.oauth_resource.trim().is_empty() {
+                    auth.insert("resource".to_string(), json!(extras.oauth_resource.trim()));
+                } else {
+                    auth.remove("resource");
+                }
+                let mode = if extras.oauth_mode.trim().eq_ignore_ascii_case("code") {
+                    "code"
+                } else {
+                    "auto"
+                };
+                auth.insert("oauthMode".to_string(), json!(mode));
+                Some(Value::Object(auth))
+            }
+            _ => {
+                if existing_auth.is_some() {
+                    Some(json!({ "type": "none" }))
+                } else {
+                    None
+                }
             }
         }
     };
@@ -632,5 +646,97 @@ pub fn draft_from_summary(summary: &McpServerSummary) -> McpDraftInput {
         url,
         env_lines: format_kv_object(transport_obj.get("env"), "="),
         header_lines: format_kv_object(transport_obj.get("headers"), ": "),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stdio_draft() -> McpDraftInput {
+        McpDraftInput {
+            name: "local-tool".into(),
+            transport: "stdio".into(),
+            command: "npx".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn stdio_drops_remote_auth_unless_preserved_from_stdio_base() {
+        let draft = stdio_draft();
+
+        // New stdio server ignores stale remote auth selections.
+        for auth_type in ["api_key", "oauth"] {
+            let extras = McpServerDraftExtras {
+                auth_type: auth_type.into(),
+                ..Default::default()
+            };
+            let (_, cfg) = build_mcp_server_config_with_extras(&draft, &extras, None).unwrap();
+            assert!(cfg.get("auth").is_none(), "auth_type={auth_type}");
+        }
+
+        // Switching from a remote HTTP server to stdio drops existing auth.
+        let http_base = json!({
+            "transport": { "type": "http", "url": "https://example.com/mcp" },
+            "auth": { "type": "oauth", "scope": "read" }
+        });
+        for auth_type in ["oauth", "none"] {
+            let extras = McpServerDraftExtras {
+                auth_type: auth_type.into(),
+                ..Default::default()
+            };
+            let (_, cfg) =
+                build_mcp_server_config_with_extras(&draft, &extras, Some(&http_base)).unwrap();
+            assert!(cfg.get("auth").is_none(), "switched auth_type={auth_type}");
+        }
+
+        // Editing an existing stdio server preserves matching auth, and drops mismatched auth.
+        let stdio_base = json!({
+            "transport": { "type": "stdio", "command": "npx" },
+            "auth": { "type": "api_key", "keyId": "k1" }
+        });
+        let (_, kept_none) = build_mcp_server_config_with_extras(
+            &draft,
+            &McpServerDraftExtras::default(),
+            Some(&stdio_base),
+        )
+        .unwrap();
+        assert_eq!(kept_none["auth"], stdio_base["auth"]);
+
+        let (_, kept_same) = build_mcp_server_config_with_extras(
+            &draft,
+            &McpServerDraftExtras {
+                auth_type: "api_key".into(),
+                ..Default::default()
+            },
+            Some(&stdio_base),
+        )
+        .unwrap();
+        assert_eq!(kept_same["auth"], stdio_base["auth"]);
+
+        let (_, dropped_switched) = build_mcp_server_config_with_extras(
+            &draft,
+            &McpServerDraftExtras {
+                auth_type: "oauth".into(),
+                ..Default::default()
+            },
+            Some(&stdio_base),
+        )
+        .unwrap();
+        assert!(dropped_switched.get("auth").is_none());
+
+        // Existing stdio server without auth does not gain remote auth.
+        let stdio_no_auth = json!({ "transport": { "type": "stdio", "command": "npx" } });
+        let (_, still_none) = build_mcp_server_config_with_extras(
+            &draft,
+            &McpServerDraftExtras {
+                auth_type: "oauth".into(),
+                ..Default::default()
+            },
+            Some(&stdio_no_auth),
+        )
+        .unwrap();
+        assert!(still_none.get("auth").is_none());
     }
 }

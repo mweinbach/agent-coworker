@@ -148,6 +148,13 @@ describe("repository architecture and config invariants", () => {
         ) {
           continue;
         }
+        // Finds an installed Codex program to run. It never opens the files beside it.
+        if (
+          rel === "crates/cowork-providers/src/codex_app_server/isolation.rs" &&
+          text === '".codex/packages/standalone/current/bin",'
+        ) {
+          continue;
+        }
         // `.codex-plugin` is a workspace/remote plugin manifest dir, not `~/.codex`.
         if (/(?:["'`/~\\])\.codex(?:\/|["'`])/.test(text)) {
           violations.push(`${rel}:${line}: ${text}`);

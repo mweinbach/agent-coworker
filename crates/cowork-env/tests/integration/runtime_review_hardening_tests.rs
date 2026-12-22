@@ -19,21 +19,24 @@ use cowork_env::{
     EnsureRuntimeOptions, PreparedRuntime, RuntimeInstallOptions, RuntimeIntegrityManifest,
     RuntimeManifestPaths, RuntimePackId, RuntimePaths, RuntimeSignatureEnvelope, TrustedKeyRing,
     build_signed_v1_zip_fixture, build_signed_v2_pack_tar_zst_fixture, checksum_from_text,
-    ensure_cowork_runtime_ready, extract_v2_tar_zst_archive, install_v1_zip_runtime,
-    install_v2_pack_set, resolve_host_asset, unseal_tree_for_removal, verify_installed_runtime,
+    ed25519_public_key_bytes_from_seed, ensure_cowork_runtime_ready, extract_v2_tar_zst_archive,
+    install_v1_zip_runtime, install_v2_pack_set, resolve_host_asset, unseal_tree_for_removal,
+    verify_installed_runtime,
 };
-use ed25519_dalek::{Signer, SigningKey};
 
 const DIGEST_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const DIGEST_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const STALE_VERSION: &str = "2026-01-01";
 const V2_VERSION: &str = "2026-07-01";
 
-fn test_keypair() -> (String, SigningKey, TrustedKeyRing) {
+fn test_keypair() -> (String, [u8; 32], TrustedKeyRing) {
     let key_id = "test-runtime-key-1".to_owned();
-    let signing_key = SigningKey::from_bytes(&[0x42_u8; 32]);
+    let signing_key = [0x42_u8; 32];
     let mut ring = TrustedKeyRing::with_official_defaults();
-    ring.insert_verifying_key(key_id.clone(), signing_key.verifying_key());
+    ring.insert_verifying_key(
+        key_id.clone(),
+        ed25519_public_key_bytes_from_seed(&signing_key),
+    );
     (key_id, signing_key, ring)
 }
 
@@ -100,7 +103,7 @@ async fn oversized_pack_json_is_rejected_before_signature_verification() {
     let archive = root.join("cowork-runtime-core.tar.zst");
     {
         let file = std::fs::File::create(&archive).unwrap();
-        let encoder = zstd::stream::write::Encoder::new(file, 1).unwrap();
+        let encoder = rune_zstd::Encoder::new(file, 1);
         let mut builder = tar::Builder::new(encoder);
         let body = vec![b' '; 1024 * 1024 + 16];
         let mut header = tar::Header::new_gnu();
@@ -114,7 +117,7 @@ async fn oversized_pack_json_is_rejected_before_signature_verification() {
     }
     let sha = {
         use sha2::Digest;
-        hex::encode(sha2::Sha256::digest(std::fs::read(&archive).unwrap()))
+        data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(std::fs::read(&archive).unwrap()))
     };
     let (_, _, trusted_keys) = test_keypair();
     let err = ensure_cowork_runtime_ready(EnsureRuntimeOptions {
@@ -145,7 +148,7 @@ struct V1Fixture {
     staging: PathBuf,
     asset: String,
     key_id: String,
-    signing_key: SigningKey,
+    signing_key: [u8; 32],
     trusted_keys: TrustedKeyRing,
 }
 
@@ -320,7 +323,7 @@ fn symlink_nested_under_another_symlink_resolves_from_its_physical_parent() {
 
 fn write_tar_zst_with_symlink(path: &Path, link: &str, target: &str) {
     let file = std::fs::File::create(path).unwrap();
-    let encoder = zstd::stream::write::Encoder::new(file, 1).unwrap();
+    let encoder = rune_zstd::Encoder::new(file, 1);
     let mut builder = tar::Builder::new(encoder);
     let mut header = tar::Header::new_gnu();
     header.set_size(0);
@@ -410,7 +413,7 @@ struct V2Install {
     _tmp: tempfile::TempDir,
     runtime: PreparedRuntime,
     key_id: String,
-    signing_key: SigningKey,
+    signing_key: [u8; 32],
     trusted_keys: TrustedKeyRing,
 }
 
@@ -488,11 +491,13 @@ impl V2Install {
             serde_json::from_slice(&std::fs::read(&int_path).unwrap()).unwrap();
         edit(&mut integrity);
         let bytes = serde_json::to_vec_pretty(&integrity).unwrap();
+        let key_pair =
+            aws_lc_rs::signature::Ed25519KeyPair::from_seed_unchecked(&self.signing_key).unwrap();
         let envelope = RuntimeSignatureEnvelope {
             schema_version: 1,
             algorithm: "Ed25519".to_owned(),
             key_id: self.key_id.clone(),
-            signature: data_encoding::BASE64.encode(&self.signing_key.sign(&bytes).to_bytes()),
+            signature: data_encoding::BASE64.encode(key_pair.sign(&bytes).as_ref()),
         };
         replace_file(&int_path, &bytes);
         replace_file(

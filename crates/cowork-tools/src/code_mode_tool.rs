@@ -2,12 +2,13 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_inference::{MediaKind, MediaSource, ToolResultPart};
 use cowork_js_vm::{
-    CodeModeCatalog, CodeModeExecutionResult, CodeModeLimits, CodeModeOptions,
-    RESERVED_CODE_MODE_TOOL_NAMES, code_mode_string_parameter, execute_code_mode,
+    CodeModeCallEvent, CodeModeCallEventSink, CodeModeCatalog, CodeModeExecutionResult,
+    CodeModeLimits, CodeModeOptions, RESERVED_CODE_MODE_TOOL_NAMES, code_mode_string_parameter,
+    execute_code_mode,
 };
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -120,6 +121,18 @@ impl Drop for AbortOnDrop {
     }
 }
 
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+const MAX_OBSERVED_ERROR_CHARS: usize = 4_000;
+
+type DeniedToolErrors = Arc<Mutex<Vec<(String, String)>>>;
+
 struct HarnessCodeModeCatalogBridge {
     catalog: DeferredToolCatalog,
     ctx: ToolExecutionContext,
@@ -129,9 +142,22 @@ struct HarnessCodeModeCatalogBridge {
     /// lock across both `check_before_tool_invocation` and `tool.execute` so `Promise.all` inside
     /// `codeMode` cannot overlap mutating calls or race the task-mutation lock.
     execution_lock: Arc<tokio::sync::RwLock<()>>,
+    /// Records `(tool_name, clipped_message)` for `ToolError::PathDenied` so the `on_call_event`
+    /// observer preserves `"denied"` instead of flattening it into `"failed"`.
+    denied_errors: Option<DeniedToolErrors>,
 }
 
 impl HarnessCodeModeCatalogBridge {
+    fn map_tool_error(&self, tool_name: &str, err: ToolError) -> String {
+        let is_denied = matches!(err, ToolError::PathDenied(_));
+        let msg = err.to_string();
+        if is_denied && let Some(ref denied) = self.denied_errors {
+            let clipped: String = msg.chars().take(MAX_OBSERVED_ERROR_CHARS).collect();
+            denied.lock().push((tool_name.to_owned(), clipped));
+        }
+        msg
+    }
+
     fn derived_context_with_cancel(
         &self,
         cancel: &CancellationToken,
@@ -176,6 +202,7 @@ impl HarnessCodeModeCatalogBridge {
 
         let mut child_ctx = self.ctx.clone();
         child_ctx.cancel_rx = Some(rx);
+        child_ctx.on_code_mode_call = None;
         (child_ctx, AbortOnDrop(watcher))
     }
 }
@@ -197,7 +224,7 @@ impl CodeModeCatalog for HarnessCodeModeCatalogBridge {
         }
         self.ctx
             .check_before_tool_invocation("toolSearch")
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| self.map_tool_error("toolSearch", e))?;
         let args = params.as_object().cloned().unwrap_or_default();
         let found = self
             .catalog
@@ -289,7 +316,7 @@ impl CodeModeCatalog for HarnessCodeModeCatalogBridge {
 
         self.ctx
             .check_before_tool_invocation(name)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| self.map_tool_error(name, e))?;
 
         let args_map = match arguments {
             Value::Null => Map::new(),
@@ -314,7 +341,7 @@ impl CodeModeCatalog for HarnessCodeModeCatalogBridge {
 
         let out = tokio::select! {
             res = tool.execute(args_map, &child_ctx) => {
-                res.map_err(|e| e.to_string())?
+                res.map_err(|e| self.map_tool_error(name, e))?
             }
             _ = cancel_grace => {
                 return Err("code mode cancelled".to_owned());
@@ -403,8 +430,11 @@ impl CodeModeTool {
         code: &str,
         ctx: &ToolExecutionContext,
     ) -> ToolResult<CodeModeExecutionResult> {
-        self.run(code, ctx, self.limits.clone(), CancellationToken::new())
-            .await
+        // Non-yielding path: the token belongs strictly to this call, so dropping the future
+        // cancels the VM immediately without affecting detached cells managed by `code_mode_cells`.
+        let cancel_token = CancellationToken::new();
+        let _cancel_guard = CancelOnDrop(cancel_token.clone());
+        self.run(code, ctx, self.limits.clone(), cancel_token).await
     }
 
     pub(super) async fn run(
@@ -433,11 +463,38 @@ impl CodeModeTool {
             }))
         });
 
+        let (denied_errors, on_call_event) = match ctx.on_code_mode_call.clone() {
+            Some(sink) => {
+                let denied = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+                let denied_for_sink = Arc::clone(&denied);
+                let wrapped: CodeModeCallEventSink = Arc::new(move |mut event| {
+                    if let CodeModeCallEvent::End {
+                        ref name,
+                        ref mut status,
+                        error: Some(ref err),
+                        ..
+                    } = event
+                        && status == "failed"
+                    {
+                        let mut guard = denied_for_sink.lock();
+                        if let Some(pos) = guard.iter().position(|(n, m)| n == name && m == err) {
+                            guard.remove(pos);
+                            *status = "denied".to_owned();
+                        }
+                    }
+                    sink(event);
+                });
+                (Some(denied), Some(wrapped))
+            }
+            None => (None, None),
+        };
+
         let bridge = Arc::new(HarnessCodeModeCatalogBridge {
             catalog: self.catalog.clone(),
             ctx: ctx.clone(),
             activated: self.activated.clone(),
             execution_lock: Arc::new(tokio::sync::RwLock::new(())),
+            denied_errors,
         });
 
         let res = execute_code_mode(
@@ -446,7 +503,7 @@ impl CodeModeTool {
             CodeModeOptions {
                 limits,
                 cancel_token: Some(cancel_token),
-                on_call_event: None,
+                on_call_event,
             },
         )
         .await;
@@ -589,4 +646,18 @@ fn base64_image_part(mime_type: &str, data: &str) -> Option<ToolResultPart> {
             data: data.to_owned(),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_on_drop_cancels_token_when_dropped() {
+        let token = CancellationToken::new();
+        let guard = CancelOnDrop(token.clone());
+        assert!(!token.is_cancelled());
+        drop(guard);
+        assert!(token.is_cancelled());
+    }
 }

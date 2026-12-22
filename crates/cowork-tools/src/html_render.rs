@@ -34,7 +34,10 @@ use crate::context::{
     BuiltinTool, HtmlPreviewRequest, ToolError, ToolExecutionContext, ToolOutput, ToolResult,
     assert_read_path_allowed, normalize_and_validate_args,
 };
-use crate::fs_tools::model_supports_image_input;
+use crate::fs_tools::{
+    is_symlink_open_error, model_supports_image_input, open_no_follow, open_read_checked,
+    restore_blocking_mode,
+};
 
 const RENDER_DIR_NAME: &str = "html-renders";
 const SESSION_INDEX_DIR_NAME: &str = "sessions";
@@ -55,18 +58,26 @@ pub fn read_html_render_file(
     }
     let dir = html_renders_dir(cowork_home);
     let path = dir.join(format!("{attachment_id}.html"));
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+    let file = match open_no_follow(&path) {
+        Ok(f) => f,
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                || is_symlink_open_error(&e)
+                || (cfg!(windows)
+                    && e.kind() == io::ErrorKind::PermissionDenied
+                    && fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file())) =>
+        {
+            return Ok(None);
+        }
         Err(e) => return Err(e),
     };
+    let meta = file.metadata()?;
     if !meta.is_file() || meta.len() > HTML_RENDER_MAX_PAGE_BYTES as u64 {
         return Ok(None);
     }
-    let mut file = fs::File::open(&path)?;
+    restore_blocking_mode(&file);
     let mut buf = Vec::with_capacity(meta.len() as usize);
-    Read::by_ref(&mut file)
-        .take((HTML_RENDER_MAX_PAGE_BYTES as u64) + 1)
+    file.take((HTML_RENDER_MAX_PAGE_BYTES as u64) + 1)
         .read_to_end(&mut buf)?;
     if buf.len() > HTML_RENDER_MAX_PAGE_BYTES {
         return Ok(None);
@@ -75,7 +86,7 @@ pub fn read_html_render_file(
 }
 
 fn session_index_key(session_id: &str) -> String {
-    hex::encode(Sha256::digest(session_id.as_bytes()))
+    data_encoding::HEXLOWER.encode(&Sha256::digest(session_id.as_bytes()))
 }
 
 /// Removes all persisted HTML renders owned by any of `session_ids`. Best-effort.
@@ -196,21 +207,28 @@ fn read_html_file(raw_path: &str, ctx: &ToolExecutionContext) -> ToolResult<Stri
             "`path` must resolve to an .html or .htm file.".into(),
         ));
     }
-    let meta = fs::symlink_metadata(&resolved)
+    let file = open_read_checked(ctx, &resolved).map_err(|e| match e {
+        ToolError::PathDenied(_) => e,
+        other => ToolError::InvalidArguments(format!("Cannot read {raw_path}: {other}")),
+    })?;
+    let meta = file
+        .metadata()
         .map_err(|e| ToolError::InvalidArguments(format!("Cannot read {raw_path}: {e}")))?;
     if !meta.is_file() || !is_single_link(&meta) {
         return Err(ToolError::PathDenied(
             "`path` must be a regular, unlinked HTML file (no symlinks or hard links).".into(),
         ));
     }
-    if meta.len() as usize > HTML_RENDER_MAX_PAGE_BYTES {
+    if meta.len() > HTML_RENDER_MAX_PAGE_BYTES as u64 {
         return Err(ToolError::InvalidArguments(format!(
             "{raw_path} is {}; a page must be at most {}.",
-            format_mib(meta.len() as usize),
+            format_mib(usize::try_from(meta.len()).unwrap_or(usize::MAX)),
             format_mib(HTML_RENDER_MAX_PAGE_BYTES)
         )));
     }
-    let bytes = fs::read(&resolved)
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take((HTML_RENDER_MAX_PAGE_BYTES as u64) + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| ToolError::InvalidArguments(format!("Cannot read {raw_path}: {e}")))?;
     if bytes.len() > HTML_RENDER_MAX_PAGE_BYTES {
         return Err(ToolError::InvalidArguments(format!(
@@ -304,6 +322,9 @@ fn inline_local_images(html: &str, ctx: &ToolExecutionContext) -> ToolResult<Str
         if raw_file.starts_with("//") {
             continue;
         }
+        if is_inside_comment_or_text_attr(html, start) {
+            continue;
+        }
         let explicit_file = whole.as_str().to_ascii_lowercase().starts_with("file://");
         let looks_local_abs = explicit_file
             || raw_file.starts_with("/Users/")
@@ -313,14 +334,8 @@ fn inline_local_images(html: &str, ctx: &ToolExecutionContext) -> ToolResult<Str
             || raw_file.starts_with("/private/")
             || raw_file.starts_with("/Volumes/")
             || raw_file.starts_with("/opt/");
-        if !looks_local_abs && !Path::new(raw_file).exists() {
-            continue;
-        }
-        if is_inside_comment_or_text_attr(html, start) {
-            continue;
-        }
         if !can_read_local {
-            if !denied.iter().any(|p| p == raw_file) {
+            if looks_local_abs && !denied.iter().any(|p| p == raw_file) {
                 denied.push(raw_file.to_owned());
             }
             continue;
@@ -331,13 +346,27 @@ fn inline_local_images(html: &str, ctx: &ToolExecutionContext) -> ToolResult<Str
             let resolved = match assert_read_path_allowed(Path::new(raw_file), ctx) {
                 Ok(p) => p,
                 Err(_) => {
+                    if looks_local_abs && !missing.iter().any(|p| p == raw_file) {
+                        missing.push(raw_file.to_owned());
+                    }
+                    continue;
+                }
+            };
+            let file = match open_read_checked(ctx, &resolved) {
+                Ok(f) => f,
+                Err(ToolError::Execution(msg))
+                    if !looks_local_abs && msg.starts_with("File not found:") =>
+                {
+                    continue;
+                }
+                Err(_) => {
                     if !missing.iter().any(|p| p == raw_file) {
                         missing.push(raw_file.to_owned());
                     }
                     continue;
                 }
             };
-            let meta = match fs::symlink_metadata(&resolved) {
+            let meta = match file.metadata() {
                 Ok(m) if m.is_file() && is_single_link(&m) => m,
                 _ => {
                     if !missing.iter().any(|p| p == raw_file) {
@@ -346,22 +375,24 @@ fn inline_local_images(html: &str, ctx: &ToolExecutionContext) -> ToolResult<Str
                     continue;
                 }
             };
-            if meta.len() as usize > HTML_RENDER_MAX_IMAGE_BYTES {
+            if meta.len() > HTML_RENDER_MAX_IMAGE_BYTES as u64 {
                 return Err(ToolError::InvalidArguments(format!(
                     "{raw_file} is {}; each local image must be at most {}.",
-                    format_mib(meta.len() as usize),
+                    format_mib(usize::try_from(meta.len()).unwrap_or(usize::MAX)),
                     format_mib(HTML_RENDER_MAX_IMAGE_BYTES)
                 )));
             }
-            let bytes = match fs::read(&resolved) {
-                Ok(b) => b,
-                Err(_) => {
-                    if !missing.iter().any(|p| p == raw_file) {
-                        missing.push(raw_file.to_owned());
-                    }
-                    continue;
+            let mut bytes = Vec::with_capacity(meta.len() as usize);
+            if file
+                .take((HTML_RENDER_MAX_IMAGE_BYTES as u64) + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                if !missing.iter().any(|p| p == raw_file) {
+                    missing.push(raw_file.to_owned());
                 }
-            };
+                continue;
+            }
             if bytes.len() > HTML_RENDER_MAX_IMAGE_BYTES {
                 return Err(ToolError::InvalidArguments(format!(
                     "{raw_file} is {}; each local image must be at most {}.",
@@ -554,7 +585,12 @@ impl BuiltinTool for HtmlPreviewTool {
             .and_then(Value::as_str)
             .map(str::to_owned);
 
-        let prepared = prepare_html_document(html, path, ctx)?;
+        let ctx_for_prepare = ctx.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            prepare_html_document(html, path, &ctx_for_prepare)
+        })
+        .await
+        .map_err(|e| ToolError::Execution(e.to_string()))??;
 
         let Some(bridge) = ctx.html_preview_bridge.as_ref() else {
             return Ok(ToolOutput::Json(json!({
@@ -619,7 +655,7 @@ pub(crate) struct HtmlRenderTool;
 
 static HTML_RENDER_DESCRIPTION: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "Render a self-contained HTML page (HTML, CSS, SVG, Canvas, JS) inline above your reply for charts, diagrams, mockups, interactive calculators, tables, and visual answers. \
+        "Escape hatch for bespoke self-contained HTML pages (HTML, CSS, SVG, Canvas, WebGL, Web Audio, JS) rendered inline above your reply when native inline `ui` JSX blocks (cards, stats, controls, diffs, native `<Chart>`, and `<svg>`) are not enough. \
 Pass exactly one of html or path, plus title and height. Shown automatically — do not write a reference marker in your reply. \
 {HTML_RENDER_LAYOUT_GUIDE} {HTML_RENDER_THEME_GUIDE}"
     )
@@ -698,7 +734,12 @@ impl BuiltinTool for HtmlRenderTool {
             .clamp(HTML_RENDER_MIN_HEIGHT as u64, HTML_RENDER_MAX_HEIGHT as u64)
             as u32;
 
-        let prepared = prepare_html_document(html, path, ctx)?;
+        let ctx_for_prepare = ctx.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            prepare_html_document(html, path, &ctx_for_prepare)
+        })
+        .await
+        .map_err(|e| ToolError::Execution(e.to_string()))??;
         let attachment_id = format!("hr-{}-html", Uuid::new_v4().simple());
 
         if ctx.is_cancelled() {
@@ -893,5 +934,134 @@ mod tests {
         .unwrap();
         assert!(stored.contains("src=\"data:image/png;base64,"));
         assert!(stored.contains(&format!("alt=\"{p}\"")));
+    }
+
+    #[test]
+    fn inline_local_images_avoids_outside_oracle_and_preserves_web_paths() {
+        let (_tmp, mut ctx) = test_ctx();
+        let web_html = "<!doctype html><html><body><img src=\"/assets/logo.png\"></body></html>";
+        assert_eq!(inline_local_images(web_html, &ctx).unwrap(), web_html);
+
+        // Inside comments or text attributes, even local-looking missing paths are ignored.
+        let comment_html = "<!-- /Users/missing/pic.png --><img alt=\"/Users/missing/pic.png\">";
+        assert_eq!(
+            inline_local_images(comment_html, &ctx).unwrap(),
+            comment_html
+        );
+
+        // Outside-root local-looking paths report the same generic error whether they exist or not.
+        #[cfg(unix)]
+        {
+            let outside_existing = _tmp.path().join("outside-exists.png");
+            fs::write(&outside_existing, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+            let outside_missing = _tmp.path().join("outside-missing.png");
+            let err_exists = inline_local_images(
+                &format!("<img src=\"file://{}\">", outside_existing.display()),
+                &ctx,
+            )
+            .unwrap_err();
+            let err_missing = inline_local_images(
+                &format!("<img src=\"file://{}\">", outside_missing.display()),
+                &ctx,
+            )
+            .unwrap_err();
+            assert!(matches!(err_exists, ToolError::InvalidArguments(_)));
+            assert!(matches!(err_missing, ToolError::InvalidArguments(_)));
+            assert_eq!(
+                err_exists
+                    .to_string()
+                    .replace(&outside_existing.display().to_string(), "<P>"),
+                err_missing
+                    .to_string()
+                    .replace(&outside_missing.display().to_string(), "<P>"),
+            );
+        }
+
+        // Read-only mode denies explicit local-looking paths without rejecting web-relative paths
+        // or paths inside comments.
+        ctx.sandbox_policy = SandboxPolicy::ReadOnly { network: true };
+        assert_eq!(inline_local_images(web_html, &ctx).unwrap(), web_html);
+        assert_eq!(
+            inline_local_images(comment_html, &ctx).unwrap(),
+            comment_html
+        );
+        let denied = inline_local_images("<img src=\"/Users/missing/pic.png\">", &ctx).unwrap_err();
+        assert!(matches!(denied, ToolError::PathDenied(_)), "{denied}");
+    }
+
+    #[test]
+    fn html_reads_reject_symlinks_hardlinks_non_regular_and_oversized() {
+        let (_tmp, ctx) = test_ctx();
+        let renders = html_renders_dir(&ctx.cowork_home);
+        fs::create_dir_all(&renders).unwrap();
+
+        let dir_id = "hr-000000000001-html";
+        fs::create_dir(renders.join(format!("{dir_id}.html"))).unwrap();
+        assert!(
+            read_html_render_file(&ctx.cowork_home, dir_id)
+                .unwrap()
+                .is_none()
+        );
+
+        let big_id = "hr-000000000002-html";
+        fs::File::create(renders.join(format!("{big_id}.html")))
+            .unwrap()
+            .set_len((HTML_RENDER_MAX_PAGE_BYTES as u64) + 1)
+            .unwrap();
+        assert!(
+            read_html_render_file(&ctx.cowork_home, big_id)
+                .unwrap()
+                .is_none()
+        );
+
+        #[cfg(unix)]
+        {
+            let secret = _tmp.path().join("secret.html");
+            fs::write(&secret, "<!doctype html><html><body>secret</body></html>").unwrap();
+            let link_id = "hr-000000000003-html";
+            std::os::unix::fs::symlink(&secret, renders.join(format!("{link_id}.html"))).unwrap();
+            assert!(
+                read_html_render_file(&ctx.cowork_home, link_id)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        let ok_html = ctx.working_directory.join("ok.html");
+        fs::write(&ok_html, "<!doctype html><html><body>ok</body></html>").unwrap();
+        assert!(
+            read_html_file(&ok_html.to_string_lossy(), &ctx)
+                .unwrap()
+                .contains("ok")
+        );
+
+        let big_html = ctx.working_directory.join("big.html");
+        fs::File::create(&big_html)
+            .unwrap()
+            .set_len((HTML_RENDER_MAX_PAGE_BYTES as u64) + 1)
+            .unwrap();
+        assert!(matches!(
+            read_html_file(&big_html.to_string_lossy(), &ctx),
+            Err(ToolError::InvalidArguments(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            let linked_html = ctx.working_directory.join("linked.html");
+            fs::hard_link(&ok_html, &linked_html).unwrap();
+            assert!(matches!(
+                read_html_file(&linked_html.to_string_lossy(), &ctx),
+                Err(ToolError::PathDenied(_))
+            ));
+
+            let png = ctx.working_directory.join("img.png");
+            let linked_png = ctx.working_directory.join("img-link.png");
+            fs::write(&png, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+            fs::hard_link(&png, &linked_png).unwrap();
+            assert!(matches!(
+                inline_local_images(&format!("<img src=\"{}\">", linked_png.display()), &ctx),
+                Err(ToolError::InvalidArguments(_))
+            ));
+        }
     }
 }

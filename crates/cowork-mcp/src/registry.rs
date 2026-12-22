@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use cowork_config::{
     AgentConfig, FileLockOptions, canonicalize_sync, file_lock_root_for_cowork_home,
-    harden_private_file_sync, is_inside, normalize_lexical_path, with_file_lock_sync,
+    harden_private_file_sync, is_inside, normalize_lexical_path, with_file_lock_sync_string,
     write_text_file_atomic,
 };
 use serde_json::{Value, json};
@@ -1003,35 +1003,37 @@ where
     };
     guard().map_err(|e| e.to_string())?;
 
-    with_file_lock_sync::<(), anyhow::Error, _>(
+    with_file_lock_sync_string(
         &path,
         || {
-            guard()?;
+            guard().map_err(|e| e.to_string())?;
             let mut servers: Vec<McpServerConfig> = if path.exists() {
-                let raw = crate::read_config_file(&path)?;
-                let val: Value = serde_json::from_str(&raw)?;
+                let raw = crate::read_config_file(&path).map_err(|e| e.to_string())?;
+                let val: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
                 let arr = val
                     .as_object()
                     .and_then(|o| o.get("servers"))
                     .and_then(Value::as_array)
                     .ok_or_else(|| {
-                        anyhow::anyhow!("Expected {{\"servers\": [...]}} in {}", path.display())
+                        format!("Expected {{\"servers\": [...]}} in {}", path.display())
                     })?;
                 arr.iter()
                     .map(|v| serde_json::from_value::<McpServerConfig>(v.clone()))
-                    .collect::<Result<Vec<_>, _>>()?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?
             } else {
                 Vec::new()
             };
 
-            f(&mut servers).map_err(|msg| anyhow::anyhow!("{msg}"))?;
+            f(&mut servers)?;
 
             servers.sort_by(|a, b| a.name.cmp(&b.name));
             let payload = format!(
                 "{}\n",
-                serde_json::to_string_pretty(&json!({ "servers": servers }))?
+                serde_json::to_string_pretty(&json!({ "servers": servers }))
+                    .map_err(|e| e.to_string())?
             );
-            write_text_file_atomic(&path, &payload, Some(0o600))?;
+            write_text_file_atomic(&path, &payload, Some(0o600)).map_err(|e| e.to_string())?;
             harden_private_file_sync(&path);
             Ok(())
         },
@@ -1040,7 +1042,6 @@ where
             ..Default::default()
         },
     )
-    .map_err(|e| e.to_string())
 }
 
 /// Inserts or updates a server in `workspace` or `user` `mcp-servers.json`, migrating stored credentials on rename.

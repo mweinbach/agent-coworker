@@ -99,6 +99,19 @@ export function latestRetryableActivityGroupId(renderItems: ChatRenderItem[]): s
   return null;
 }
 
+/** The assistant message an active turn is still writing, if its newest output is a message. */
+export function streamingAssistantMessageId(renderItems: ChatRenderItem[]): string | null {
+  for (let index = renderItems.length - 1; index >= 0; index -= 1) {
+    const entry = renderItems[index];
+    if (!entry) continue;
+    if (entry.kind === "activity-group") return null;
+    if (entry.item.kind === "message") {
+      return entry.item.role === "assistant" ? entry.item.id : null;
+    }
+  }
+  return null;
+}
+
 export function parseReasoningSections(text: string): Array<{ title: string; body: string }> {
   const normalized = normalizeReasoningMarkdown(text);
   if (!normalized) return [];

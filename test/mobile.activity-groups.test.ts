@@ -3,6 +3,7 @@ import {
   buildChatRenderItems,
   latestRetryableActivityGroupId,
   parseReasoningSections,
+  streamingAssistantMessageId,
   summarizeActivityGroup,
   unresolvedToolFailureIds,
 } from "../apps/mobile/src/features/cowork/activityGroups";
@@ -452,6 +453,28 @@ describe("mobile chat activity groups", () => {
         ]),
       ),
     ).toBeNull();
+  });
+
+  test("only the assistant message at the tail of the feed is still streaming", () => {
+    const ts = "2024-01-01T00:00:00.000Z";
+    const user: SessionFeedItem = { id: "u", kind: "message", role: "user", ts, text: "Go" };
+    const reply: SessionFeedItem = { id: "a", kind: "message", role: "assistant", ts, text: "Hi" };
+    const log: SessionFeedItem = { id: "l", kind: "log", ts, line: "note" };
+    const tool: SessionFeedItem = {
+      id: "t",
+      kind: "tool",
+      ts,
+      name: "read",
+      state: "output-error",
+    };
+    const streamingId = (feed: SessionFeedItem[]) =>
+      streamingAssistantMessageId(buildChatRenderItems(feed));
+
+    expect(streamingId([user, reply])).toBe("a");
+    expect(streamingId([user, reply, log])).toBe("a");
+    expect(streamingId([user, reply, tool])).toBeNull();
+    expect(streamingId([user, reply, user])).toBeNull();
+    expect(streamingId([])).toBeNull();
   });
 
   test("parseReasoningSections splits bold headings into collapsible sections", () => {

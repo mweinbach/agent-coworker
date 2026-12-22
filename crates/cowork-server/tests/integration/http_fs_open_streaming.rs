@@ -67,7 +67,7 @@ async fn open(
 /// Compares a streamed body chunk-by-chunk against the file on disk, returning the chunk count.
 async fn assert_stream_matches_file<S, E>(mut stream: S, path: &Path) -> usize
 where
-    S: futures_util::Stream<Item = Result<bytes::Bytes, E>> + Unpin,
+    S: futures_util::Stream<Item = Result<axum::body::Bytes, E>> + Unpin,
     E: std::fmt::Debug,
 {
     let mut expected = std::fs::File::open(path).unwrap();

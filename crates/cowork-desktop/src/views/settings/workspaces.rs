@@ -385,6 +385,32 @@ pub(crate) fn sync_workspace_defaults_everywhere(s: &mut AppState, source_id: &s
     }
 }
 
+fn workspace_display_name(ws: &WorkspaceRecord) -> String {
+    if ws.one_off_chat {
+        "Chats".to_string()
+    } else if ws.name.trim().is_empty() {
+        ws.path.clone()
+    } else {
+        ws.name.clone()
+    }
+}
+
+fn confirm_share_settings(s: &mut AppState, source_ws_id: &str) -> bool {
+    s.settings_ui.workspace_share_confirm_workspace_id = None;
+    if !s
+        .workspaces
+        .iter()
+        .any(|w| w.id == source_ws_id && !w.archived)
+    {
+        return false;
+    }
+    update_desktop_settings(s, |next| {
+        next.per_workspace_settings = false;
+    });
+    sync_workspace_defaults_everywhere(s, source_ws_id);
+    true
+}
+
 /// Builds the Behavior (`SettingsPageId::Defaults`) settings view.
 pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let workspace_picker_enabled = feature_enabled(s, "workspacePicker");
@@ -413,13 +439,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     };
 
     let ws_id = ws.id.clone();
-    let ws_name = if ws.one_off_chat {
-        "Chats".to_string()
-    } else if ws.name.trim().is_empty() {
-        ws.path.clone()
-    } else {
-        ws.name.clone()
-    };
+    let ws_name = workspace_display_name(ws);
     let runtime = s.workspace_runtime_by_id.get(&ws_id);
     let targets = management_targets(s);
     let active_target = find_management_target(s, &targets, Some(ws_id.as_str()));
@@ -692,6 +712,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let mut adv_section = Section::new().child(adv_toggle.build(k, t));
     if adv_open {
         let active_ws_count = s.workspaces.iter().filter(|w| !w.archived).count();
+        let ws_id_share_toggle = ws_id.clone();
         let per_ws_row = SettingRow::new("Configure settings per folder or chat")
             .description(
                 "When enabled, each folder or one-off chat can keep different provider, model, and behavior settings.",
@@ -700,7 +721,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 .on_toggle(move |s: &mut AppState| {
                     let currently_on = s.desktop_settings.per_workspace_settings;
                     if currently_on && active_ws_count > 1 {
-                        s.settings_ui.workspace_share_confirm_open = true;
+                        s.settings_ui.workspace_share_confirm_workspace_id =
+                            Some(ws_id_share_toggle.clone());
                     } else {
                         update_desktop_settings(s, |next| {
                             next.per_workspace_settings = !currently_on;
@@ -789,24 +811,27 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         );
     }
 
-    if s.settings_ui.workspace_share_confirm_open {
-        let ws_id_share = ws_id.clone();
+    if let Some(ws_id_share) = s.settings_ui.workspace_share_confirm_workspace_id.clone()
+        && let Some(share_ws) = s
+            .workspaces
+            .iter()
+            .find(|w| w.id == ws_id_share && !w.archived)
+    {
+        let share_name = workspace_display_name(share_ws);
         confirm_dialog(
             ConfirmDialogSpec {
                 key: "behavior-share-settings-confirm",
                 open: true,
                 title: "Share settings everywhere",
-                description: "All folders and chats will be synced to the current settings. This will overwrite provider, model, and behavior settings on other folders and chats.".to_string(),
+                description: format!(
+                    "All folders and chats will be synced to the settings from \"{share_name}\". This will overwrite provider, model, and behavior settings on other folders and chats."
+                ),
                 confirm_label: "Share settings",
                 danger: true,
             },
-            |s| s.settings_ui.workspace_share_confirm_open = false,
+            |s| s.settings_ui.workspace_share_confirm_workspace_id = None,
             move |s| {
-                s.settings_ui.workspace_share_confirm_open = false;
-                update_desktop_settings(s, |next| {
-                    next.per_workspace_settings = false;
-                });
-                sync_workspace_defaults_everywhere(s, &ws_id_share);
+                confirm_share_settings(s, &ws_id_share);
             },
             k,
             &mut overlays,
@@ -1423,4 +1448,66 @@ fn models_defaults_sections_inner(
             .child(subagent_row)
             .build(k, t),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirm_share_settings_requires_existing_unarchived_pinned_workspace() {
+        let mut s = AppState::default();
+        s.desktop_settings.per_workspace_settings = true;
+        s.workspaces.push(WorkspaceRecord {
+            id: "ws-active".into(),
+            name: "Alpha".into(),
+            path: "/tmp/alpha".into(),
+            ..Default::default()
+        });
+        s.workspaces.push(WorkspaceRecord {
+            id: "ws-archived".into(),
+            name: "Old".into(),
+            path: "/tmp/old".into(),
+            archived: true,
+            ..Default::default()
+        });
+
+        s.settings_ui.workspace_share_confirm_workspace_id = Some("ws-missing".into());
+        assert!(!confirm_share_settings(&mut s, "ws-missing"));
+        assert_eq!(s.settings_ui.workspace_share_confirm_workspace_id, None);
+        assert!(s.desktop_settings.per_workspace_settings);
+
+        s.settings_ui.workspace_share_confirm_workspace_id = Some("ws-archived".into());
+        assert!(!confirm_share_settings(&mut s, "ws-archived"));
+        assert_eq!(s.settings_ui.workspace_share_confirm_workspace_id, None);
+        assert!(s.desktop_settings.per_workspace_settings);
+
+        s.settings_ui.workspace_share_confirm_workspace_id = Some("ws-active".into());
+        assert!(confirm_share_settings(&mut s, "ws-active"));
+        assert_eq!(s.settings_ui.workspace_share_confirm_workspace_id, None);
+        assert!(!s.desktop_settings.per_workspace_settings);
+    }
+
+    #[test]
+    fn workspace_display_name_handles_one_off_blank_and_named() {
+        let chat = WorkspaceRecord {
+            one_off_chat: true,
+            ..Default::default()
+        };
+        assert_eq!(workspace_display_name(&chat), "Chats");
+
+        let unnamed = WorkspaceRecord {
+            name: "   ".into(),
+            path: "/tmp/repo".into(),
+            ..Default::default()
+        };
+        assert_eq!(workspace_display_name(&unnamed), "/tmp/repo");
+
+        let named = WorkspaceRecord {
+            name: "Repo".into(),
+            path: "/tmp/repo".into(),
+            ..Default::default()
+        };
+        assert_eq!(workspace_display_name(&named), "Repo");
+    }
 }

@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::catalog::ProviderCatalogReasoning;
+use crate::sse::{
+    MAX_ERROR_BODY_BYTES, client_for_endpoint, read_body_capped, read_body_limited,
+    validate_provider_endpoint_url,
+};
 
 /// Canonical Google Gemini `thinking_level` values in ascending order.
 /// `"dynamic"` and `"none"` are never real Gemini 3+ `thinking_level` values.
@@ -29,6 +33,7 @@ const PROBE_TTL_SUPPORTED_MS: i64 = 7 * 24 * 60 * 60 * 1000; // 7 days
 const PROBE_TTL_UNAVAILABLE_MS: i64 = 60 * 60 * 1000; // 1 hour
 const CACHE_SCHEMA_VERSION: u32 = 1;
 const MAX_GLOBAL_IN_MEMORY_ENTRIES: usize = 512;
+const MAX_GOOGLE_MODEL_METADATA_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Provenance of a resolved Gemini reasoning-effort configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,12 +185,12 @@ struct GoogleReasoningMemoryCache {
     global: GlobalCacheState,
 }
 
-static GOOGLE_REASONING_CACHE: OnceLock<parking_lot::RwLock<GoogleReasoningMemoryCache>> =
+static GOOGLE_REASONING_CACHE: OnceLock<cowork_config::sync::RwLock<GoogleReasoningMemoryCache>> =
     OnceLock::new();
 
-fn memory_cache() -> &'static parking_lot::RwLock<GoogleReasoningMemoryCache> {
+fn memory_cache() -> &'static cowork_config::sync::RwLock<GoogleReasoningMemoryCache> {
     GOOGLE_REASONING_CACHE
-        .get_or_init(|| parking_lot::RwLock::new(GoogleReasoningMemoryCache::default()))
+        .get_or_init(|| cowork_config::sync::RwLock::new(GoogleReasoningMemoryCache::default()))
 }
 
 pub fn clear_google_reasoning_cache_for_tests() {
@@ -749,6 +754,16 @@ pub fn resolve_google_model_reasoning(
         };
     }
 
+    // 5b. Non-thinking Gemini media families (e.g. Omni video-generation models) should not be
+    // treated as reasoning models by the generic `*flash*` heuristic fallback unless an explicit
+    // API hint or probe above opted them in.
+    if lower_id.starts_with("gemini-omni") {
+        return ResolvedGoogleReasoning {
+            reasoning: None,
+            source: GoogleReasoningSource::KnownTable,
+        };
+    }
+
     // 6. Heuristic fallback for unlisted Gemini 3+/4+/5+/EAP/custom models.
     let levels = subtract_rejected(
         canonicalize_levels(fallback_google_thinking_levels(&lower_id)),
@@ -1029,6 +1044,12 @@ async fn probe_single_thinking_level(
     level: &str,
     timeout: Duration,
 ) -> LevelProbeResult {
+    if validate_provider_endpoint_url(interactions_url).is_err() {
+        return LevelProbeResult::Inconclusive;
+    }
+    let Ok(client) = client_for_endpoint(interactions_url, client) else {
+        return LevelProbeResult::Inconclusive;
+    };
     let body = json!({
         "model": model_id,
         "input": ".",
@@ -1054,7 +1075,7 @@ async fn probe_single_thinking_level(
     };
 
     let status = resp.status().as_u16();
-    let text = resp.text().await.unwrap_or_default();
+    let text = read_body_capped(resp, MAX_ERROR_BODY_BYTES).await;
     match status {
         200..=299 => {
             if let Ok(val) = serde_json::from_str::<Value>(&text)
@@ -1116,6 +1137,14 @@ pub async fn probe_google_model_reasoning_efforts(
         return GoogleReasoningProbeOutcome::SkippedFresh;
     }
 
+    let model_url = build_google_model_url(base_url, &norm_model);
+    let interactions_url = build_google_interactions_url(base_url);
+    if validate_provider_endpoint_url(&model_url).is_err()
+        || validate_provider_endpoint_url(&interactions_url).is_err()
+    {
+        return GoogleReasoningProbeOutcome::Inconclusive;
+    }
+
     let entry_key = cache_entry_key(base_url, &norm_model);
     let now_ms = Utc::now().timestamp_millis();
     if !force_refresh
@@ -1126,8 +1155,12 @@ pub async fn probe_google_model_reasoning_efforts(
         return GoogleReasoningProbeOutcome::SkippedFresh;
     }
 
+    let Ok(request_client) = client_for_endpoint(&model_url, client) else {
+        return GoogleReasoningProbeOutcome::Inconclusive;
+    };
+    let client = &request_client;
+
     // Step 1: Check `GET /v1beta/models/{encoded_model}` metadata.
-    let model_url = build_google_model_url(base_url, &norm_model);
     let get_resp = match client
         .get(&model_url)
         .header(ACCEPT, "application/json")
@@ -1143,7 +1176,10 @@ pub async fn probe_google_model_reasoning_efforts(
     let get_status = get_resp.status().as_u16();
     match get_status {
         200..=299 => {
-            if let Ok(json_val) = get_resp.json::<Value>().await {
+            if let Ok(body) =
+                read_body_limited(get_resp, MAX_GOOGLE_MODEL_METADATA_BODY_BYTES).await
+                && let Ok(json_val) = serde_json::from_slice::<Value>(&body)
+            {
                 match extract_google_api_model_thinking(&json_val) {
                     GoogleApiThinkingHint::ExplicitLevels(levels) => {
                         let checked = Utc::now().timestamp_millis();
@@ -1196,7 +1232,6 @@ pub async fn probe_google_model_reasoning_efforts(
     }
 
     // Step 2: Probe `POST /v1beta/interactions` — fail fast on `"low"` first.
-    let interactions_url = build_google_interactions_url(base_url);
     let low_res = probe_single_thinking_level(
         client,
         &interactions_url,
@@ -1958,5 +1993,100 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn google_reasoning_probe_rejects_invalid_endpoints_and_accepts_loopback() {
+        let (_dir, paths) = isolated_paths();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let app = Router::new().fallback(move || {
+            let hits = Arc::clone(&hits_clone);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                StatusCode::UNAUTHORIZED
+            }
+        });
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let proxied_client = reqwest::Client::builder()
+            .use_rustls_tls()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
+            .build()
+            .unwrap();
+        let timeout = Duration::from_secs(2);
+        let userinfo_url = format!("http://user:pass@127.0.0.1:{port}");
+        for bad in [
+            "http://api.example.com",
+            "http://127.0.0.2:8080",
+            userinfo_url.as_str(),
+            "https://user:pass@generativelanguage.googleapis.com",
+        ] {
+            assert_eq!(
+                probe_google_model_reasoning_efforts(
+                    &paths,
+                    &proxied_client,
+                    Some(bad),
+                    "test-key",
+                    "gemini-4-endpoint-guard",
+                    timeout,
+                    true,
+                )
+                .await,
+                GoogleReasoningProbeOutcome::Inconclusive,
+                "{bad}"
+            );
+            assert_eq!(
+                probe_single_thinking_level(
+                    &proxied_client,
+                    bad,
+                    "test-key",
+                    "gemini-4-endpoint-guard",
+                    "low",
+                    timeout,
+                )
+                .await,
+                LevelProbeResult::Inconclusive,
+                "{bad}"
+            );
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let loopback_url = format!("http://127.0.0.1:{port}");
+        assert_eq!(
+            probe_google_model_reasoning_efforts(
+                &paths,
+                &proxied_client,
+                Some(&loopback_url),
+                "test-key",
+                "gemini-4-endpoint-guard",
+                timeout,
+                true,
+            )
+            .await,
+            GoogleReasoningProbeOutcome::Inconclusive
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let interactions_url = format!("{loopback_url}/v1beta/interactions");
+        assert_eq!(
+            probe_single_thinking_level(
+                &proxied_client,
+                &interactions_url,
+                "test-key",
+                "gemini-4-endpoint-guard",
+                "low",
+                timeout,
+            )
+            .await,
+            LevelProbeResult::Inconclusive
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        server.abort();
     }
 }

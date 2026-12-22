@@ -537,12 +537,11 @@ pub(super) fn toolbar(
             .label(format!("Value of {}", e.address))
             .placeholder("Cell value")
             .on_edit(|s: &mut AppState| {
-                &mut s
-                    .preview_ui
-                    .sheet_editor
-                    .as_mut()
-                    .expect("editor is mounted")
-                    .input
+                if let Some(editor) = s.preview_ui.sheet_editor.as_mut() {
+                    &mut editor.input
+                } else {
+                    &mut s.preview_ui.retired_field
+                }
             })
             .on_change(|s: &mut AppState, _| {
                 if let Some(e) = &mut s.preview_ui.sheet_editor {
@@ -588,6 +587,21 @@ pub(super) fn toolbar(
                     .focusable(true)
                     .on_key_preview(handle_key)
                     .label(format!("Selection {}", e.address)),
+            )
+            .child(
+                // The grid clips long values, and these workbooks have no field to read them in.
+                text(if e.anchor == e.end {
+                    e.original.clone()
+                } else {
+                    String::new()
+                })
+                .key("spreadsheet-value")
+                .font(t.body)
+                .color(t.text_base)
+                .truncate()
+                .help(e.original.clone())
+                .grow(1.)
+                .min_w(0.),
             )
             .child(
                 secondary_button("Copy")
@@ -1049,6 +1063,11 @@ mod tests {
         let mut rt = runtime(state, 620.);
         click(&mut rt, "Ada");
         assert!(!editor(&rt).editable());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("spreadsheet-value"))
+        );
         key(&mut rt, Key::Right, true);
         assert_eq!(editor(&rt).address, "A2:B2");
         assert_eq!(

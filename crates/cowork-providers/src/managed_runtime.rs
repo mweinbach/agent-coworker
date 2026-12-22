@@ -18,19 +18,20 @@
 //!    strip inherited provider env vars and use a process group for descendant cleanup.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use cowork_config::sync::Mutex;
 use cowork_config::{
     ConfigError, FileLockOptions, ensure_private_dir_sync, file_lock_root_for_cowork_home,
     with_file_lock,
 };
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use tokio::process::{Child, Command};
 use uuid::Uuid;
 
@@ -349,10 +350,49 @@ pub fn parse_override_args(raw: Option<&str>) -> Vec<String> {
     out
 }
 
+const MAX_INSTALL_REDIRECTS: usize = 10;
+
+fn check_install_redirect(
+    previous: &[reqwest::Url],
+    next: &reqwest::Url,
+    allow_url: &impl Fn(&reqwest::Url) -> bool,
+) -> Result<(), &'static str> {
+    if previous.len() > MAX_INSTALL_REDIRECTS {
+        return Err("too many redirects");
+    }
+    if previous.iter().any(|prev| prev.scheme() == "https") && next.scheme() != "https" {
+        return Err("refused redirect downgrading HTTPS to non-HTTPS");
+    }
+    if !allow_url(next) {
+        return Err("refused redirect to disallowed URL");
+    }
+    Ok(())
+}
+
+/// Builds an HTTP client for managed-runtime installs (max 10 redirects, never downgrading
+/// HTTPS to non-HTTPS).
 pub fn build_install_http_client(label: &str) -> Result<reqwest::Client, String> {
+    build_install_http_client_with_redirect(label, |_| true)
+}
+
+/// Builds an HTTP client for managed-runtime installs (max 10 redirects, never downgrading
+/// HTTPS to non-HTTPS) and validates every redirect target with `allow_url`.
+pub fn build_install_http_client_with_redirect<F>(
+    label: &str,
+    allow_url: F,
+) -> Result<reqwest::Client, String>
+where
+    F: Fn(&reqwest::Url) -> bool + Send + Sync + 'static,
+{
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        match check_install_redirect(attempt.previous(), attempt.url(), &allow_url) {
+            Ok(()) => attempt.follow(),
+            Err(msg) => attempt.error(msg),
+        }
+    });
     reqwest::Client::builder()
         .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::limited(10))
+        .redirect(policy)
         .build()
         .map_err(|e| format!("Failed to build HTTP client for {label} install: {e}"))
 }
@@ -493,8 +533,8 @@ pub async fn download_and_verify(
         file.flush()
             .map_err(|e| format!("Failed to write {}: {e}", dest.display()))?;
         let actual = match (sha256, sha512) {
-            (Some(h), _) => hex::encode(h.finalize()),
-            (_, Some(h)) => hex::encode(h.finalize()),
+            (Some(h), _) => data_encoding::HEXLOWER.encode(&h.finalize()),
+            (_, Some(h)) => data_encoding::HEXLOWER.encode(&h.finalize()),
             _ => unreachable!(),
         };
         if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
@@ -781,6 +821,7 @@ const AMBIENT_CREDENTIAL_ENV_PREFIXES: &[&str] = &[
     "GEMINI_",
     "GOOGLE_API_KEY",
     "GOOGLE_GEMINI_",
+    "GOOGLE_GENERATIVE_AI_API_KEY",
     "OPENAI_API_KEY",
     "CODEX_API_KEY",
     "OPENROUTER_API_KEY",
@@ -791,12 +832,22 @@ const AMBIENT_CREDENTIAL_ENV_PREFIXES: &[&str] = &[
     "MINIMAX_API_KEY",
     "OPENCODE_API_KEY",
     "LMSTUDIO_API_KEY",
+    "LM_STUDIO_API_KEY",
+    "LM_STUDIO_API_TOKEN",
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
     "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
     "LANGFUSE_SECRET_KEY",
     "LANGFUSE_PUBLIC_KEY",
+];
+
+/// Internal Cowork host secrets that managed runtime subprocesses must never inherit.
+const INTERNAL_SECRET_ENV_VARS: [&str; 3] = [
+    "COWORK_BROWSER_ACCESS_TOKEN",
+    "COWORK_CLOUD_SYNC_TOKEN",
+    "COWORK_UPDATER_SIGNING_KEY",
 ];
 
 /// Environment variables that change where a shell command's relative paths point, which no
@@ -959,6 +1010,9 @@ pub fn build_isolated_runtime_env(
                 .iter()
                 .any(|prefix| upper.starts_with(prefix))
             || k.eq_ignore_ascii_case(cowork_sandbox::PARENT_MANAGED_ENV_VAR)
+            || INTERNAL_SECRET_ENV_VARS
+                .iter()
+                .any(|name| k.eq_ignore_ascii_case(name))
             || SHELL_PATH_REDIRECT_ENV_VARS
                 .iter()
                 .chain(&UTILITY_OPTION_ENV_VARS)
@@ -1117,6 +1171,162 @@ pub(crate) fn format_stderr_tail(tail: &VecDeque<String>) -> Option<String> {
     (!tail.is_empty()).then(|| tail.iter().cloned().collect::<Vec<_>>().join("\n"))
 }
 
+/// Maximum byte length of a single JSON-RPC / NDJSON line read from a managed runtime's stdout
+/// (excluding the trailing `\n` or `\r\n`).
+pub(crate) const MAX_STDIO_STDOUT_LINE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum byte length retained for a single line read from a managed runtime's stderr; longer
+/// lines are drained through `\n` without allocating further.
+pub(crate) const MAX_STDIO_STDERR_LINE_BYTES: usize = 64 * 1024;
+
+/// Reads a single UTF-8 line from `reader` (stripping a trailing `\n` or `\r\n`), returning
+/// `Ok(None)` at clean EOF and [`io::ErrorKind::InvalidData`] if the line exceeds `max_bytes`.
+///
+/// Prefer [`read_bounded_line_into`] inside `tokio::select!` loops where cancellation safety
+/// across polls is required.
+pub(crate) async fn read_bounded_line<R>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<String>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut buf = Vec::new();
+    read_bounded_line_into(reader, &mut buf, max_bytes).await
+}
+
+/// Cancel-safe variant of [`read_bounded_line`] that stores in-progress bytes in `buf` across
+/// `fill_buf().await` suspension points. Callers in `tokio::select!` must pass the same `buf`
+/// across iterations without modifying it; `buf` is emptied whenever a line, EOF, or error is
+/// returned.
+pub(crate) async fn read_bounded_line_into<R>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<Option<String>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            if buf.len() > max_bytes {
+                buf.clear();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "line exceeded maximum byte limit",
+                ));
+            }
+            let owned = std::mem::take(buf);
+            return String::from_utf8(owned)
+                .map(Some)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
+        }
+
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            let mut seg = &available[..nl];
+            let strip_buf_cr = if seg.is_empty() {
+                buf.last() == Some(&b'\r')
+            } else {
+                if let Some(without_cr) = seg.strip_suffix(b"\r") {
+                    seg = without_cr;
+                }
+                false
+            };
+            let final_len = (buf.len() - usize::from(strip_buf_cr)).saturating_add(seg.len());
+            if final_len > max_bytes {
+                reader.consume(nl + 1);
+                buf.clear();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "line exceeded maximum byte limit",
+                ));
+            }
+            if strip_buf_cr {
+                buf.pop();
+            }
+            buf.extend_from_slice(seg);
+            reader.consume(nl + 1);
+            let owned = std::mem::take(buf);
+            return String::from_utf8(owned)
+                .map(Some)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
+        }
+
+        let avail_len = available.len();
+        let new_len = buf.len().saturating_add(avail_len);
+        // Allow one extra byte when it is a trailing `\r` in case the next chunk starts with `\n`,
+        // so a `max_bytes`-byte line terminated by `\r\n` split across chunks succeeds.
+        let pending_cr = new_len == max_bytes.saturating_add(1) && available.last() == Some(&b'\r');
+        if new_len > max_bytes && !pending_cr {
+            reader.consume(avail_len);
+            buf.clear();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "line exceeded maximum byte limit",
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(avail_len);
+    }
+}
+
+/// Reads a single line from `reader` (stripping a trailing `\n` or `\r\n`), retaining at most
+/// `max_bytes` bytes and draining any remaining bytes through `\n` without allocating further.
+/// Invalid UTF-8 sequences are replaced lossily. Returns `Ok(None)` at clean EOF.
+pub(crate) async fn read_bounded_line_lossy_truncated<R>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<String>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut buf = Vec::new();
+    let mut saw_any = false;
+    let mut truncated = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if !saw_any {
+                return Ok(None);
+            }
+            break;
+        }
+        saw_any = true;
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            if !truncated {
+                let seg = available[..nl]
+                    .strip_suffix(b"\r")
+                    .unwrap_or(&available[..nl]);
+                if nl == 0 && buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
+                let room = max_bytes.saturating_sub(buf.len());
+                buf.extend_from_slice(&seg[..seg.len().min(room)]);
+            }
+            reader.consume(nl + 1);
+            break;
+        }
+        let avail_len = available.len();
+        if !truncated {
+            let room = max_bytes.saturating_sub(buf.len());
+            if avail_len <= room {
+                buf.extend_from_slice(available);
+            } else {
+                buf.extend_from_slice(&available[..room]);
+                truncated = true;
+            }
+        }
+        reader.consume(avail_len);
+    }
+    Ok(Some(match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    }))
+}
+
 #[cfg(any(windows, test))]
 fn windows_taskkill_args(pid: u32) -> [String; 4] {
     [
@@ -1154,14 +1364,21 @@ pub async fn kill_managed_process_tree(mut child: Child) {
             .stderr(Stdio::null())
             .status()
             .await;
-        let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
-        let _ = Command::new("kill")
-            .args(["-s", "KILL", "--", &pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+        if tokio::time::timeout(Duration::from_millis(500), child.wait())
+            .await
+            .is_err()
+            && child.id().is_some()
+        {
+            // Only escalate to SIGKILL while the leader has not been reaped, so a recycled
+            // PID/PGID can never be signalled.
+            let _ = Command::new("kill")
+                .args(["-s", "KILL", "--", &pgid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
     }
     #[cfg(windows)]
     if let Some(pid) = child.id() {
@@ -1581,6 +1798,34 @@ mod isolated_env_tests {
         assert_eq!(env.get("GREP_COLORS").map(String::as_str), Some("mt=01;31"));
         assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
     }
+
+    #[test]
+    fn isolated_runtime_env_drops_internal_secrets_and_additional_credentials() {
+        let home = tempfile::tempdir().unwrap();
+        let dropped = [
+            "COWORK_BROWSER_ACCESS_TOKEN",
+            "cowork_browser_access_token",
+            "COWORK_CLOUD_SYNC_TOKEN",
+            "Cowork_Cloud_Sync_Token",
+            "COWORK_UPDATER_SIGNING_KEY",
+            "cowork_updater_signing_key",
+            "GOOGLE_GENERATIVE_AI_API_KEY",
+            "google_generative_ai_api_key",
+            "LM_STUDIO_API_KEY",
+            "LM_STUDIO_API_TOKEN",
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+        ];
+        let mut parent = HashMap::from([("PATH".to_owned(), "/usr/bin".to_owned())]);
+        for name in dropped {
+            parent.insert(name.to_owned(), "secret".to_owned());
+        }
+        let (_, env) = build_isolated_runtime_env(home.path(), "example", &[], &[], &parent);
+        for name in dropped {
+            assert!(!env.contains_key(name), "{name} leaked: {env:?}");
+        }
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+    }
 }
 
 #[cfg(test)]
@@ -1656,5 +1901,259 @@ mod stderr_tail_tests {
             .map(|i| format!("line {i}"))
             .collect();
         assert_eq!(format_stderr_tail(&tail).unwrap(), lines.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod install_redirect_tests {
+    use super::*;
+
+    #[test]
+    fn check_install_redirect_blocks_https_downgrades_hop_limit_and_disallowed_urls() {
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        let allow_all = |_: &reqwest::Url| true;
+
+        assert!(
+            check_install_redirect(
+                &[u("https://a.example/1")],
+                &u("https://b.example/2"),
+                &allow_all
+            )
+            .is_ok()
+        );
+        assert!(
+            check_install_redirect(
+                &[u("http://127.0.0.1/1")],
+                &u("http://127.0.0.1/2"),
+                &allow_all
+            )
+            .is_ok()
+        );
+        assert!(
+            check_install_redirect(
+                &[u("http://a.example/1")],
+                &u("https://a.example/2"),
+                &allow_all
+            )
+            .is_ok()
+        );
+        assert!(
+            check_install_redirect(
+                &[u("https://a.example/1")],
+                &u("http://a.example/2"),
+                &allow_all
+            )
+            .unwrap_err()
+            .contains("HTTPS")
+        );
+        assert!(
+            check_install_redirect(
+                &[u("http://a.example/1"), u("https://b.example/2")],
+                &u("http://c.example/3"),
+                &allow_all,
+            )
+            .unwrap_err()
+            .contains("HTTPS")
+        );
+
+        let ten = vec![u("https://a.example/x"); MAX_INSTALL_REDIRECTS];
+        assert!(check_install_redirect(&ten, &u("https://a.example/y"), &allow_all).is_ok());
+        let eleven = vec![u("https://a.example/x"); MAX_INSTALL_REDIRECTS + 1];
+        assert_eq!(
+            check_install_redirect(&eleven, &u("https://a.example/y"), &allow_all),
+            Err("too many redirects")
+        );
+
+        assert_eq!(
+            check_install_redirect(
+                &[u("https://a.example/1")],
+                &u("https://evil.example/2"),
+                &|next| { next.host_str() == Some("a.example") }
+            ),
+            Err("refused redirect to disallowed URL")
+        );
+    }
+
+    #[tokio::test]
+    async fn install_client_enforces_redirect_predicate_against_server() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Router;
+        use axum::response::Redirect;
+        use axum::routing::get;
+
+        let blocked_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&blocked_hits);
+        let app = Router::new()
+            .route("/to-ok", get(|| async { Redirect::temporary("/allowed") }))
+            .route("/allowed", get(|| async { "ok" }))
+            .route(
+                "/to-blocked",
+                get(|| async { Redirect::temporary("/forbidden") }),
+            )
+            .route(
+                "/forbidden",
+                get(move || {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    async { "nope" }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client =
+            build_install_http_client_with_redirect("test", |next| next.path() != "/forbidden")
+                .unwrap();
+        let body = client
+            .get(format!("{base}/to-ok"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "ok");
+
+        assert!(
+            client
+                .get(format!("{base}/to-blocked"))
+                .send()
+                .await
+                .is_err()
+        );
+        assert_eq!(blocked_hits.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
+}
+
+#[cfg(test)]
+mod bounded_line_tests {
+    use super::*;
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn read_bounded_line_enforces_limit_and_strips_crlf() {
+        let mut reader = BufReader::with_capacity(2, &b"abcd\nefgh\r\n\r\n\nijkl"[..]);
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_bounded_line_into(&mut reader, &mut buf, 4)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("abcd")
+        );
+        assert_eq!(
+            read_bounded_line_into(&mut reader, &mut buf, 4)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("efgh")
+        );
+        assert_eq!(
+            read_bounded_line_into(&mut reader, &mut buf, 4)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            read_bounded_line_into(&mut reader, &mut buf, 4)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            read_bounded_line_into(&mut reader, &mut buf, 4)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("ijkl")
+        );
+        assert_eq!(
+            read_bounded_line_into(&mut reader, &mut buf, 4)
+                .await
+                .unwrap(),
+            None
+        );
+
+        for oversized in [
+            &b"abcde\n"[..],
+            &b"abcde\r\n"[..],
+            &b"abcd\r"[..],
+            &b"abcdefghij"[..],
+            &b"abcd\r\r\n"[..],
+        ] {
+            let mut r = BufReader::with_capacity(3, oversized);
+            let err = read_bounded_line(&mut r, 4)
+                .await
+                .expect_err("oversized line must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_into_is_cancel_safe_across_select() {
+        let (mut writer, reader_half) = tokio::io::duplex(64);
+        let mut reader = BufReader::new(reader_half);
+        let mut buf = Vec::new();
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+
+        writer.write_all(b"he").await.unwrap();
+        tokio::task::yield_now().await;
+        let _ = cancel_tx.send(());
+
+        let cancelled;
+        tokio::select! {
+            biased;
+            res = read_bounded_line_into(&mut reader, &mut buf, 16) => {
+                panic!("unexpected completion before newline: {res:?}");
+            }
+            _ = cancel_rx => {
+                cancelled = true;
+            }
+        }
+        assert!(cancelled);
+        assert_eq!(buf, b"he");
+
+        writer.write_all(b"llo\r\n").await.unwrap();
+        let line = read_bounded_line_into(&mut reader, &mut buf, 16)
+            .await
+            .unwrap();
+        assert_eq!(line.as_deref(), Some("hello"));
+        assert!(buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_lossy_truncated_caps_and_drains() {
+        let mut reader = BufReader::with_capacity(2, &b"abcdefghij\nnext\r\n\xff\xfeok\n"[..]);
+        assert_eq!(
+            read_bounded_line_lossy_truncated(&mut reader, 4)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("abcd")
+        );
+        assert_eq!(
+            read_bounded_line_lossy_truncated(&mut reader, 4)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("next")
+        );
+        let lossy = read_bounded_line_lossy_truncated(&mut reader, 16)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(lossy.ends_with("ok") && lossy.contains('\u{FFFD}'));
+        assert_eq!(
+            read_bounded_line_lossy_truncated(&mut reader, 4)
+                .await
+                .unwrap(),
+            None
+        );
     }
 }

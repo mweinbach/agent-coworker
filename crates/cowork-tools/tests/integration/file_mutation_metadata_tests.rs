@@ -8,6 +8,119 @@ use cowork_config::ProviderName;
 use cowork_tools::{ToolExecutionContext, create_builtin_tools};
 use serde_json::{Value, json};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn xattr_set(path: &Path, name: &str, value: &[u8]) -> std::io::Result<()> {
+    use std::ffi::{CString, c_void};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let c_name =
+        CString::new(name).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::setxattr(
+            c_path.as_ptr(),
+            c_name.as_ptr(),
+            value.as_ptr().cast::<c_void>(),
+            value.len(),
+            0,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let rc = unsafe {
+        libc::setxattr(
+            c_path.as_ptr(),
+            c_name.as_ptr(),
+            value.as_ptr().cast::<c_void>(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn xattr_get(path: &Path, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+    use std::ffi::{CString, c_void};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let c_name =
+        CString::new(name).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    #[cfg(target_os = "linux")]
+    const MISSING_ERRNO: libc::c_int = libc::ENODATA;
+    #[cfg(target_os = "macos")]
+    const MISSING_ERRNO: libc::c_int = libc::ENOATTR;
+
+    for _ in 0..8 {
+        #[cfg(target_os = "linux")]
+        let len =
+            unsafe { libc::getxattr(c_path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
+        #[cfg(target_os = "macos")]
+        let len = unsafe {
+            libc::getxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+            )
+        };
+        if len < 0 {
+            let err = std::io::Error::last_os_error();
+            return if err.raw_os_error() == Some(MISSING_ERRNO) {
+                Ok(None)
+            } else {
+                Err(err)
+            };
+        }
+        if len == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let mut buf = vec![0u8; len as usize];
+        #[cfg(target_os = "linux")]
+        let n = unsafe {
+            libc::getxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf.len(),
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let n = unsafe {
+            libc::getxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf.len(),
+                0,
+                0,
+            )
+        };
+        if n >= 0 {
+            buf.truncate(n as usize);
+            return Ok(Some(buf));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(MISSING_ERRNO) {
+            return Ok(None);
+        }
+        if err.raw_os_error() != Some(libc::ERANGE) {
+            return Err(err);
+        }
+    }
+    Err(std::io::Error::from_raw_os_error(libc::ERANGE))
+}
+
 fn fixture(root: &Path) -> (PathBuf, ToolExecutionContext) {
     let root = fs::canonicalize(root).unwrap();
     let home = root.join("home");
@@ -37,8 +150,8 @@ async fn mutate(
 async fn edit_overwrite_and_append_retain_file_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let (file, ctx) = fixture(dir.path());
-    #[cfg(unix)]
-    xattr::set(&file, "user.cowork.test", b"tag").unwrap();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    xattr_set(&file, "user.cowork.test", b"tag").unwrap();
     #[cfg(windows)]
     let stream = file.with_file_name("notes.txt:metadata");
     #[cfg(windows)]
@@ -94,9 +207,9 @@ async fn edit_overwrite_and_append_retain_file_metadata() {
     ] {
         mutate(&ctx, tool, args).await.unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), expected);
-        #[cfg(unix)]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert_eq!(
-            xattr::get(&file, "user.cowork.test").unwrap().as_deref(),
+            xattr_get(&file, "user.cowork.test").unwrap().as_deref(),
             Some(b"tag".as_slice())
         );
         #[cfg(windows)]
@@ -141,7 +254,7 @@ async fn edit_keeps_the_files_acl_not_the_parents_current_default() {
         bytes
     };
     let access = "system.posix_acl_access";
-    xattr::set(file.parent().unwrap(), "system.posix_acl_default", &acl(4)).unwrap();
+    xattr_set(file.parent().unwrap(), "system.posix_acl_default", &acl(4)).unwrap();
     // File predates the parent's default ACL. A fresh stage would inherit the named ACE.
     mutate(
         &ctx,
@@ -150,8 +263,8 @@ async fn edit_keeps_the_files_acl_not_the_parents_current_default() {
     )
     .await
     .unwrap();
-    assert!(xattr::get(&file, access).unwrap().is_none());
-    xattr::set(&file, access, &acl(0)).unwrap();
+    assert!(xattr_get(&file, access).unwrap().is_none());
+    xattr_set(&file, access, &acl(0)).unwrap();
     mutate(
         &ctx,
         "write",
@@ -159,7 +272,7 @@ async fn edit_keeps_the_files_acl_not_the_parents_current_default() {
     )
     .await
     .unwrap();
-    assert_eq!(xattr::get(&file, access).unwrap(), Some(acl(0)));
+    assert_eq!(xattr_get(&file, access).unwrap(), Some(acl(0)));
 }
 
 #[cfg(unix)]

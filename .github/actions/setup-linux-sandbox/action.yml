@@ -1,14 +1,24 @@
 name: Setup Linux sandbox
 description: Install bubblewrap and allow unprivileged user namespaces so Rust sandbox, shell, and LibreOffice tests run under real OS enforcement on Linux runners.
 
+inputs:
+  skip-apt-update:
+    description: Skip `apt-get update` when an earlier step in the same job already refreshed package lists.
+    required: false
+    default: "false"
+
 runs:
   using: composite
   steps:
     - name: Install bubblewrap and permit user namespaces
       shell: bash
+      env:
+        SKIP_APT_UPDATE: ${{ inputs.skip-apt-update }}
       run: |
         set -euo pipefail
-        sudo apt-get update
+        if [ "$SKIP_APT_UPDATE" != "true" ]; then
+          sudo apt-get update
+        fi
         sudo apt-get install --yes --no-install-recommends bubblewrap python3
         # Permit namespace creation on this disposable CI host. Workloads
         # still run unprivileged with filesystem, network, and seccomp checks.

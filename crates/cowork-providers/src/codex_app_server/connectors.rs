@@ -142,19 +142,50 @@ pub async fn start_codex_chatgpt_login(
         .await
 }
 
+fn is_allowed_codex_login_url(raw: &str) -> bool {
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.scheme() {
+        "https" => parsed.has_host(),
+        "http" => match parsed.host() {
+            Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+            Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+            Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
 pub fn parse_codex_chatgpt_login_challenge(
     started: &Value,
 ) -> Result<CodexChatGptLoginChallenge, ProviderTransportError> {
-    let auth_url = started
+    let raw_auth_url = started
         .get("authUrl")
         .or_else(|| started.get("url"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
         .ok_or_else(|| {
             ProviderTransportError::protocol("codex app-server did not return a ChatGPT login URL.")
-        })?
-        .to_string();
+        })?;
+    let auth_url = raw_auth_url.trim();
+    if auth_url.is_empty() {
+        return Err(ProviderTransportError::protocol(
+            "codex app-server did not return a ChatGPT login URL.",
+        ));
+    }
+    if raw_auth_url.chars().any(char::is_control) || !is_allowed_codex_login_url(auth_url) {
+        return Err(ProviderTransportError::protocol(
+            "codex app-server returned an invalid ChatGPT login URL.",
+        ));
+    }
+    let auth_url = auth_url.to_string();
     let login_id = started
         .get("loginId")
         .or_else(|| started.get("id"))
@@ -737,5 +768,63 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(explicit.supports_image_input, Some(false));
+    }
+
+    #[test]
+    fn parse_codex_chatgpt_login_challenge_validates_auth_url() {
+        for valid in [
+            "https://auth.openai.com/authorize?state=1",
+            "https://127.0.0.1:8443/callback",
+            "http://127.0.0.1:9/codex-chatgpt-login?state=42",
+            "http://localhost:8080/callback",
+            "http://LOCALHOST/callback",
+            "http://[::1]:8080/callback",
+        ] {
+            let parsed = parse_codex_chatgpt_login_challenge(&json!({
+                "authUrl": valid,
+                "loginId": "login-1",
+            }))
+            .unwrap_or_else(|e| panic!("{valid} should be accepted: {}", e.message));
+            assert_eq!(parsed.auth_url, valid);
+            assert_eq!(parsed.login_id, "login-1");
+        }
+
+        let alias = parse_codex_chatgpt_login_challenge(&json!({
+            "url": " https://auth.openai.com/authorize ",
+            "id": "login-2",
+        }))
+        .expect("url/id aliases should be accepted");
+        assert_eq!(alias.auth_url, "https://auth.openai.com/authorize");
+        assert_eq!(alias.login_id, "login-2");
+
+        for invalid in [
+            "",
+            "   ",
+            "not-a-url",
+            "http://auth.openai.com/authorize",
+            "http://127.0.0.2/callback",
+            "http://169.254.169.254/latest/meta-data",
+            "http://localhost.evil.example/callback",
+            "https://user:supersecret@auth.openai.com/authorize",
+            "https://user@auth.openai.com/authorize",
+            "https://:pass@auth.openai.com/authorize",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://auth.openai.com/a\nb",
+            "https://auth.openai.com/a\r\n",
+            "https://auth.openai.com/a\0b",
+            "https://auth.openai.com/a\tb",
+        ] {
+            let err = parse_codex_chatgpt_login_challenge(&json!({
+                "authUrl": invalid,
+                "loginId": "login-1",
+            }))
+            .expect_err(invalid);
+            assert!(
+                !err.message.contains("supersecret"),
+                "error must not echo credentials: {}",
+                err.message
+            );
+        }
     }
 }

@@ -9,12 +9,10 @@ use std::time::Instant;
 use cowork_config::canonicalize_sync;
 #[cfg(unix)]
 use cowork_env::{
-    RuntimeInstallOptions, TrustedKeyRing, build_signed_v1_zip_fixture, install_v1_zip_runtime,
-    resolve_host_asset,
+    RuntimeInstallOptions, TrustedKeyRing, build_signed_v1_zip_fixture,
+    ed25519_public_key_bytes_from_seed, install_v1_zip_runtime, resolve_host_asset,
 };
 use cowork_server::{ServerOptions, start_server};
-#[cfg(unix)]
-use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -268,9 +266,12 @@ printf '%%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%%%EOF\n' > "${outdir}/
 
     let asset = resolve_host_asset().unwrap();
     let key_id = "test-srv-key-1";
-    let signing_key = SigningKey::from_bytes(&[0x77_u8; 32]);
+    let signing_key_seed = [0x77_u8; 32];
     let mut ring = TrustedKeyRing::with_official_defaults();
-    ring.insert_verifying_key(key_id, signing_key.verifying_key());
+    ring.insert_verifying_key(
+        key_id,
+        ed25519_public_key_bytes_from_seed(&signing_key_seed),
+    );
 
     let zip_path = root.join("runtime.zip");
     build_signed_v1_zip_fixture(
@@ -278,7 +279,7 @@ printf '%%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%%%EOF\n' > "${outdir}/
         "2026-06-22",
         &asset,
         key_id,
-        &signing_key,
+        &signing_key_seed,
         &zip_path,
     )
     .unwrap();

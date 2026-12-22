@@ -8,13 +8,14 @@
 //! **Deprecated:** Durable Task mode is deprecated and off by default. Do not build new
 //! features on top of this module.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
+use cowork_config::sync::{Mutex, RwLock};
 use cowork_storage::{
     AgentExecutionState, ArtifactVersionStore, ArtifactVersionStoreOptions, CreateTaskRecordInput,
     MAX_TASK_REVIEW_ROUNDS, QueueTaskQuestionsInput, ResolveTaskQuestionsInput,
@@ -33,8 +34,6 @@ use cowork_storage::{
     get_pending_task_review, get_task_review_rounds_from_records, stable_stringify,
 };
 use cowork_tools::context::passes_pre_canonical_gate;
-use dashmap::DashMap;
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -270,8 +269,8 @@ pub struct TaskCoordinator {
     quiescer: Mutex<Option<Arc<dyn TaskThreadQuiescer>>>,
     thread_factory: Mutex<Option<Arc<dyn TaskThreadFactory>>>,
     continuation_dispatcher: Mutex<Option<Arc<dyn TaskContinuationDispatcher>>>,
-    task_mutation_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
-    continuation_attempts: DashMap<String, u64>,
+    task_mutation_locks: RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    continuation_attempts: RwLock<HashMap<String, u64>>,
     artifact_settlement_retry_delay: Mutex<Option<ArtifactSettlementRetryDelay>>,
     artifact_settlement_retries:
         Mutex<std::collections::HashMap<String, ArtifactSettlementRetryState>>,
@@ -313,8 +312,8 @@ impl TaskCoordinator {
             quiescer: Mutex::new(options.quiesce_task_threads),
             thread_factory: Mutex::new(None),
             continuation_dispatcher: Mutex::new(None),
-            task_mutation_locks: DashMap::new(),
-            continuation_attempts: DashMap::new(),
+            task_mutation_locks: RwLock::new(HashMap::new()),
+            continuation_attempts: RwLock::new(HashMap::new()),
             artifact_settlement_retry_delay: Mutex::new(None),
             artifact_settlement_retries: Mutex::new(std::collections::HashMap::new()),
         }))
@@ -383,11 +382,13 @@ impl TaskCoordinator {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T, TaskCoordinatorError>>,
     {
-        let lock = self
-            .task_mutation_locks
-            .entry(task_id.to_owned())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
+        let lock = {
+            let mut locks = self.task_mutation_locks.write();
+            locks
+                .entry(task_id.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
         let _guard = lock.lock().await;
         if let Some(pending_lock) = get_pending_terminal_task_lock(task_id)
             && !Self::allows_pending_terminal_mutation(task_id)
@@ -418,12 +419,15 @@ impl TaskCoordinator {
 
     fn prepare_continuation_attempt(&self, task_id: &str) -> u64 {
         let token = NEXT_CONTINUATION_ATTEMPT.fetch_add(1, Ordering::Relaxed);
-        self.continuation_attempts.insert(task_id.to_owned(), token);
+        self.continuation_attempts
+            .write()
+            .insert(task_id.to_owned(), token);
         token
     }
 
     fn is_current_continuation_attempt(&self, task_id: &str, attempt: u64) -> bool {
         self.continuation_attempts
+            .read()
             .get(task_id)
             .is_some_and(|v| *v == attempt)
     }
@@ -4073,7 +4077,7 @@ impl TaskCoordinator {
         terminal_guard.release();
         match result {
             Ok(task) => {
-                self.continuation_attempts.remove(&task.id);
+                self.continuation_attempts.write().remove(&task.id);
                 self.cancel_pending_artifact_settlement_retry(&task.id);
                 self.notify_updated(&task);
                 Ok(task)
@@ -4308,7 +4312,7 @@ impl TaskCoordinator {
         }
         let updated = res?;
         if is_terminal_task_status(updated.status) {
-            self.continuation_attempts.remove(&task.id);
+            self.continuation_attempts.write().remove(&task.id);
         }
         self.notify_updated(&updated);
         Ok(updated)
@@ -4355,7 +4359,7 @@ impl TaskCoordinator {
                 thread_id,
             })
             .await?;
-        self.continuation_attempts.remove(&task.id);
+        self.continuation_attempts.write().remove(&task.id);
         self.notify_updated(&updated);
         Ok(updated)
     }

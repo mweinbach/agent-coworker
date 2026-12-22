@@ -1,7 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 
+use cowork_config::sync::{Mutex, MutexGuard};
 use cowork_protocol::{JsonRpcLiteError, TurnAttachmentInputPart, TurnToolsMode, error_codes};
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -28,9 +28,11 @@ pub struct IdempotencyCheckOutcome {
 struct LedgerCache {
     /// Least recently used first.
     records: VecDeque<AcceptedTurnRecord>,
-    /// Keys already seen during hydration or acceptance, preserving first-acceptance
-    /// canonicality across >256 hydrated receipts even after LRU eviction.
-    seen_keys: HashSet<String>,
+    /// Keys evicted from `records` during journal hydration only, preserving first-acceptance
+    /// canonicality across >256 hydrated receipts without retaining keys across runtime turns.
+    /// Never populated by runtime insertions and released on the first post-hydration lookup or
+    /// admission.
+    hydration_seen_keys: HashSet<String>,
     /// The cache has dropped at least one accepted receipt, so a miss is not authoritative.
     evicted: bool,
 }
@@ -46,13 +48,20 @@ impl LedgerCache {
         Some(record)
     }
 
-    fn insert(&mut self, record: AcceptedTurnRecord) {
-        self.seen_keys.insert(record.client_message_id.clone());
+    fn insert(&mut self, record: AcceptedTurnRecord) -> Option<AcceptedTurnRecord> {
+        let mut evicted = None;
         while self.records.len() >= MAX_IDEMPOTENCY_ENTRIES {
-            self.records.pop_front();
+            evicted = self.records.pop_front();
             self.evicted = true;
         }
         self.records.push_back(record);
+        evicted
+    }
+
+    fn clear_hydration_seen(&mut self) {
+        if self.hydration_seen_keys.capacity() > 0 {
+            self.hydration_seen_keys = HashSet::new();
+        }
     }
 }
 
@@ -141,7 +150,7 @@ impl TurnIdempotencyLedger {
             hasher.update((retry.len() as u64).to_le_bytes());
             hasher.update(retry.as_bytes());
         }
-        hex::encode(hasher.finalize())
+        data_encoding::HEXLOWER.encode(&hasher.finalize())
     }
 
     pub fn hydrate_from_journal_payload(&self, payload: &Value) {
@@ -150,7 +159,9 @@ impl TurnIdempotencyLedger {
         };
         let mut guard = self.cache.lock();
         // The first acceptance of a key is canonical even if it was evicted from the LRU.
-        if guard.seen_keys.contains(&record.client_message_id)
+        if guard
+            .hydration_seen_keys
+            .contains(&record.client_message_id)
             || guard
                 .records
                 .iter()
@@ -158,22 +169,37 @@ impl TurnIdempotencyLedger {
         {
             return;
         }
-        guard.insert(record);
+        if let Some(evicted) = guard.insert(record) {
+            guard.hydration_seen_keys.insert(evicted.client_message_id);
+        }
     }
 
-    /// On a cache miss after eviction, loads the key's canonical durable receipt (the
-    /// `internal/userMessageAccepted` journal payload) via `load_receipt` into the cache
-    /// while continuously holding `guard`.
-    fn ensure_cached_locked(
-        guard: &mut LedgerCache,
+    /// Releases the hydration-only deduplication set once journal replay finishes. Also invoked
+    /// automatically on the first post-hydration lookup or admission.
+    pub fn finish_hydration(&self) {
+        self.cache.lock().clear_hydration_seen();
+    }
+
+    /// Acquires `self.cache` and, on a cache miss after eviction, loads the key's canonical
+    /// durable receipt (`internal/userMessageAccepted`) via `load_receipt` **without** holding the
+    /// mutex, then re-acquires and re-checks `records` before inserting so first-acceptance
+    /// canonicality is preserved.
+    fn lock_and_ensure_cached(
+        &self,
         cid: &str,
         load_receipt: impl FnOnce(&str) -> Option<Value>,
-    ) {
-        if !guard.evicted || guard.records.iter().any(|r| r.client_message_id == cid) {
-            return;
+    ) -> MutexGuard<'_, LedgerCache> {
+        {
+            let mut guard = self.cache.lock();
+            guard.clear_hydration_seen();
+            if !guard.evicted || guard.records.iter().any(|r| r.client_message_id == cid) {
+                return guard;
+            }
         }
-        if let Some(payload) = load_receipt(cid)
-            && let Some(record) = parse_journal_payload(&payload)
+        let loaded = load_receipt(cid).and_then(|payload| parse_journal_payload(&payload));
+        let mut guard = self.cache.lock();
+        guard.clear_hydration_seen();
+        if let Some(record) = loaded
             && !guard
                 .records
                 .iter()
@@ -181,6 +207,7 @@ impl TurnIdempotencyLedger {
         {
             guard.insert(record);
         }
+        guard
     }
 
     fn classify(
@@ -278,9 +305,9 @@ impl TurnIdempotencyLedger {
             references_key,
             retry_key,
         );
-        let mut guard = self.cache.lock();
-        Self::ensure_cached_locked(&mut guard, cid, load_receipt);
+        let mut guard = self.lock_and_ensure_cached(cid, load_receipt);
         let existing = guard.find(cid);
+        drop(guard);
         existing
             .map(|existing| Self::classify(existing, cid, fp))
             .transpose()
@@ -348,8 +375,8 @@ impl TurnIdempotencyLedger {
     }
 
     /// Like [`Self::check_or_record_turn_with_journal`], also binding optional `references_key`
-    /// and `retry_key` into the idempotency fingerprint, and holding the cache lock continuously
-    /// across journal lookup and insertion.
+    /// and `retry_key` into the idempotency fingerprint. Releases the cache mutex while invoking
+    /// `load_receipt` and re-checks the cache before inserting.
     #[allow(clippy::too_many_arguments)]
     pub fn check_or_record_turn_with_journal_and_context(
         &self,
@@ -377,8 +404,7 @@ impl TurnIdempotencyLedger {
                 was_duplicate: false,
             });
         }
-        let mut guard = self.cache.lock();
-        Self::ensure_cached_locked(&mut guard, cid, load_receipt);
+        let mut guard = self.lock_and_ensure_cached(cid, load_receipt);
         if let Some(existing) = guard.find(cid) {
             return Self::classify(existing, cid, fp);
         }
@@ -410,5 +436,84 @@ mod tests {
         );
         assert_eq!(default_mode, legacy);
         assert_ne!(tools_disabled, legacy);
+    }
+
+    #[test]
+    fn runtime_insertions_do_not_grow_hydration_seen_keys_and_post_hydration_clears_it() {
+        let ledger = TurnIdempotencyLedger::new();
+        for i in 0..(MAX_IDEMPOTENCY_ENTRIES + 40) {
+            ledger
+                .check_or_record(&format!("rt-{i}"), &format!("turn-{i}"), "hi", &[])
+                .unwrap();
+        }
+        {
+            let guard = ledger.cache.lock();
+            assert_eq!(guard.records.len(), MAX_IDEMPOTENCY_ENTRIES);
+            assert!(guard.hydration_seen_keys.is_empty());
+            assert_eq!(guard.hydration_seen_keys.capacity(), 0);
+        }
+
+        let hydrated = TurnIdempotencyLedger::new();
+        let fp = TurnIdempotencyLedger::fingerprint_input("first", &[]);
+        hydrated.hydrate_from_journal_payload(&TurnIdempotencyLedger::build_journal_payload(
+            "h-0",
+            "turn-first",
+            &fp,
+        ));
+        for i in 1..=(MAX_IDEMPOTENCY_ENTRIES + 5) {
+            hydrated.hydrate_from_journal_payload(&TurnIdempotencyLedger::build_journal_payload(
+                &format!("h-{i}"),
+                &format!("turn-{i}"),
+                "fp",
+            ));
+        }
+        assert!(hydrated.cache.lock().hydration_seen_keys.contains("h-0"));
+        // Duplicate of evicted key during hydration is ignored.
+        hydrated.hydrate_from_journal_payload(&TurnIdempotencyLedger::build_journal_payload(
+            "h-0", "turn-dup", &fp,
+        ));
+        assert!(
+            !hydrated
+                .cache
+                .lock()
+                .records
+                .iter()
+                .any(|r| r.client_message_id == "h-0")
+        );
+
+        let canonical = TurnIdempotencyLedger::build_journal_payload("h-0", "turn-first", &fp);
+        let outcome = hydrated
+            .lookup_existing_with_journal("h-0", "first", &[], |_| Some(canonical.clone()))
+            .unwrap()
+            .expect("evicted key restored from journal");
+        assert_eq!(outcome.turn_id, "turn-first");
+        let guard = hydrated.cache.lock();
+        assert!(guard.hydration_seen_keys.is_empty());
+        assert_eq!(guard.hydration_seen_keys.capacity(), 0);
+    }
+
+    #[test]
+    fn load_receipt_runs_without_holding_cache_lock_and_preserves_concurrent_insert() {
+        let ledger = TurnIdempotencyLedger::new();
+        ledger.mark_incomplete();
+        let fp = TurnIdempotencyLedger::fingerprint_input("payload", &[]);
+        let stale_journal = TurnIdempotencyLedger::build_journal_payload("cid-race", "turn-2", &fp);
+
+        let mut unlocked_during_lookup = false;
+        let outcome = ledger
+            .check_or_record_with_journal("cid-race", "turn-proposed", "payload", &[], |_| {
+                unlocked_during_lookup = ledger.cache.try_lock().is_some();
+                // Simulate another thread recording canonical `turn-1` while we were unlocked.
+                ledger.cache.lock().insert(AcceptedTurnRecord {
+                    client_message_id: "cid-race".to_owned(),
+                    turn_id: "turn-1".to_owned(),
+                    payload_fingerprint: fp.clone(),
+                });
+                Some(stale_journal.clone())
+            })
+            .unwrap();
+        assert!(unlocked_during_lookup);
+        assert!(outcome.was_duplicate);
+        assert_eq!(outcome.turn_id, "turn-1");
     }
 }

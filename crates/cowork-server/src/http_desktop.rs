@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, Response, StatusCode, header};
@@ -9,6 +11,7 @@ use cowork_config::{
     is_path_inside_one_off_chats_root, write_text_file_atomic,
 };
 use cowork_protocol::JsonRpcWorkspaceSummary;
+use cowork_storage::safe_open::{open_no_follow, restore_blocking_mode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -20,6 +23,7 @@ use crate::desktop_state_watcher::StateChangeHub;
 use crate::desktop_transcript_inbox::{
     MAX_SAFE_INTEGER, TRANSCRIPT_REQUEST_BODY_MAX_BYTES, TRANSCRIPT_REQUEST_MAX_EVENTS,
     TranscriptInbox, TranscriptInboxError, TranscriptInboxEvent, is_valid_batch_id,
+    read_transcript_file,
 };
 use crate::registry::ServerRuntimeState;
 use crate::security::{constant_time_token_eq, read_bearer_token};
@@ -63,18 +67,70 @@ pub fn resolve_user_data_dir(homedir: &Path, env: &HashMap<String, String>) -> P
     }
 }
 
+const MAX_DESKTOP_STATE_BYTES: u64 = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StateFileSig {
     modified: Option<std::time::SystemTime>,
     len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_nanos: i128,
+}
+
+impl StateFileSig {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime_nanos: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+        }
+    }
 }
 
 fn read_state_file_sig(path: &Path) -> Option<StateFileSig> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some(StateFileSig {
-        modified: meta.modified().ok(),
-        len: meta.len(),
-    })
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.is_file().then(|| StateFileSig::from_metadata(&meta))
+}
+
+fn read_state_file_bounded(path: &Path, max_bytes: u64) -> std::io::Result<(String, StateFileSig)> {
+    let file = open_no_follow(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "state.json is not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("state.json exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    restore_blocking_mode(&file);
+    let mut buf = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("state.json exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    let raw = String::from_utf8(buf)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    Ok((raw, StateFileSig::from_metadata(&meta)))
 }
 
 /// Manages `<userDataDir>/state.json`, one-off chat workspaces, and transcript JSONL persistence when `COWORK_WEB_DESKTOP_SERVICE=1`.
@@ -87,8 +143,10 @@ pub struct WebDesktopService {
     state_changes: StateChangeHub,
     /// SQLite-backed transcript inbox (TS `TranscriptInbox`).
     transcript_inbox: TranscriptInbox,
-    /// Memoized normalized `state.json` keyed by `(mtime, len)`.
-    cached_state: parking_lot::Mutex<Option<(StateFileSig, Value)>>,
+    /// Memoized normalized `state.json` keyed by file signature.
+    cached_state: cowork_config::sync::Mutex<Option<(StateFileSig, Value)>>,
+    /// Generation bumped on every in-process write so unlocked loads cannot cache stale state.
+    state_cache_gen: AtomicU64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -121,7 +179,8 @@ impl WebDesktopService {
             workspace_servers: WorkspaceServers::default(),
             state_changes: StateChangeHub::default(),
             transcript_inbox,
-            cached_state: parking_lot::Mutex::new(None),
+            cached_state: cowork_config::sync::Mutex::new(None),
+            state_cache_gen: AtomicU64::new(0),
         }
     }
 
@@ -161,28 +220,39 @@ impl WebDesktopService {
     /// when no valid workspace remains.
     pub fn load_state_json(&self, fallback_cwd: &Path) -> Value {
         let state_file = self.state_file_path();
+        let pre_sig_gen = self.state_cache_gen.load(Ordering::Acquire);
         let sig = read_state_file_sig(&state_file);
         let mut state = if let Some(cur_sig) = sig {
-            let hit = self
-                .cached_state
-                .lock()
-                .as_ref()
-                .and_then(|(cached_sig, val)| (*cached_sig == cur_sig).then(|| val.clone()));
+            let (hit, cache_gen) = {
+                let cached = self.cached_state.lock();
+                let hit = cached
+                    .as_ref()
+                    .and_then(|(cached_sig, val)| (*cached_sig == cur_sig).then(|| val.clone()));
+                (hit, self.state_cache_gen.load(Ordering::Acquire))
+            };
             if let Some(val) = hit {
                 val
             } else {
-                let loaded = match std::fs::read_to_string(&state_file) {
-                    Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-                        Ok(parsed) => normalize_state(&parsed, &self.homedir),
+                match read_state_file_bounded(&state_file, MAX_DESKTOP_STATE_BYTES) {
+                    Ok((raw, file_sig)) => match serde_json::from_str::<Value>(&raw) {
+                        Ok(parsed) => {
+                            let loaded = normalize_state(&parsed, &self.homedir);
+                            let mut cached = self.cached_state.lock();
+                            if self.state_cache_gen.load(Ordering::Acquire) == cache_gen {
+                                *cached = Some((file_sig, loaded.clone()));
+                            }
+                            loaded
+                        }
                         Err(_) => default_state(),
                     },
                     Err(_) => default_state(),
-                };
-                *self.cached_state.lock() = Some((cur_sig, loaded.clone()));
-                loaded
+                }
             }
         } else {
-            *self.cached_state.lock() = None;
+            let mut cached = self.cached_state.lock();
+            if self.state_cache_gen.load(Ordering::Acquire) == pre_sig_gen {
+                *cached = None;
+            }
             default_state()
         };
         let has_workspaces = state
@@ -211,6 +281,7 @@ impl WebDesktopService {
             let mut cached = self.cached_state.lock();
             let _file_lock = self.acquire_state_file_lock()?;
             write_text_file_atomic(&state_file, &serialized, Some(0o600))?;
+            self.state_cache_gen.fetch_add(1, Ordering::AcqRel);
             *cached = read_state_file_sig(&state_file).map(|s| (s, normalized.clone()));
             self.state_changes.record_signature(&state_file);
         }
@@ -230,12 +301,14 @@ impl WebDesktopService {
         let (result, changed) = {
             let mut cached = self.cached_state.lock();
             let _file_lock = self.acquire_state_file_lock()?;
-            let mut state = match std::fs::read_to_string(&state_file) {
-                Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-                    Ok(parsed) => normalize_state(&parsed, &self.homedir),
-                    Err(_) => default_state(),
-                },
-                Err(_) => default_state(),
+            let mut state = match read_state_file_bounded(&state_file, MAX_DESKTOP_STATE_BYTES) {
+                Ok((raw, _)) => {
+                    let parsed = serde_json::from_str::<Value>(&raw)
+                        .map_err(|err| anyhow::anyhow!("Failed to parse state.json: {err}"))?;
+                    normalize_state(&parsed, &self.homedir)
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => default_state(),
+                Err(err) => return Err(err.into()),
             };
             let has_workspaces = state
                 .get("workspaces")
@@ -251,6 +324,7 @@ impl WebDesktopService {
                 let normalized = normalize_state(&state, &self.homedir);
                 let serialized = serde_json::to_string(&normalized)?;
                 write_text_file_atomic(&state_file, &serialized, Some(0o600))?;
+                self.state_cache_gen.fetch_add(1, Ordering::AcqRel);
                 *cached = read_state_file_sig(&state_file).map(|s| (s, normalized));
                 self.state_changes.record_signature(&state_file);
             }
@@ -389,10 +463,8 @@ impl WebDesktopService {
     pub fn read_transcript(&self, thread_id: &str) -> Result<Vec<Value>, TranscriptInboxError> {
         self.transcript_inbox.project_pending(Some(thread_id))?;
         let path = self.transcript_inbox.transcript_file_path(thread_id)?;
-        let raw = match std::fs::read_to_string(&path) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(TranscriptInboxError::new(e.to_string(), 500)),
+        let Some(raw) = read_transcript_file(&path)? else {
+            return Ok(Vec::new());
         };
         Ok(raw
             .lines()
@@ -960,12 +1032,33 @@ pub async fn handle_mobile_h3_admin_route(
         }
     }
 
+    fn percent_decode_utf8(input: &str) -> Result<String, std::string::FromUtf8Error> {
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                )
+            {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out)
+    }
+
     if let Some(rest) = pathname.strip_prefix("/mobile-h3/trusted/") {
         if let Some(encoded_id) = rest.strip_suffix("/permissions")
             && method == Method::PATCH
         {
-            let Ok(decoded_cow) = percent_encoding::percent_decode_str(encoded_id).decode_utf8()
-            else {
+            let Ok(decoded_cow) = percent_decode_utf8(encoded_id) else {
                 return json_response(
                     StatusCode::BAD_REQUEST,
                     &json!({ "error": "Invalid device identifier." }),
@@ -1027,7 +1120,7 @@ pub async fn handle_mobile_h3_admin_route(
                 }
             }
         } else if method == Method::DELETE && !rest.contains('/') {
-            let Ok(decoded_cow) = percent_encoding::percent_decode_str(rest).decode_utf8() else {
+            let Ok(decoded_cow) = percent_decode_utf8(rest) else {
                 return json_response(
                     StatusCode::BAD_REQUEST,
                     &json!({ "error": "Invalid device identifier." }),
@@ -1058,4 +1151,180 @@ pub async fn handle_mobile_h3_admin_route(
     }
 
     plain_response(StatusCode::NOT_FOUND, "Not found")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop_transcript_inbox::MAX_TRANSCRIPT_READ_BYTES;
+
+    fn test_service() -> (tempfile::TempDir, WebDesktopService, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let user_data = tmp.path().join("userdata");
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&user_data).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let svc = WebDesktopService::new(home, user_data);
+        (tmp, svc, workspace)
+    }
+
+    #[test]
+    fn update_state_json_initializes_when_missing_and_bumps_cache_gen_on_write() {
+        let (_tmp, svc, workspace) = test_service();
+        assert_eq!(svc.state_cache_gen.load(Ordering::Acquire), 0);
+
+        svc.update_state_json(&workspace, |_| ((), false)).unwrap();
+        assert_eq!(svc.state_cache_gen.load(Ordering::Acquire), 0);
+        assert!(!svc.state_file_path().exists());
+
+        svc.update_state_json(&workspace, |state| {
+            state["developerMode"] = json!(true);
+            ((), true)
+        })
+        .unwrap();
+        assert_eq!(svc.state_cache_gen.load(Ordering::Acquire), 1);
+        assert_eq!(
+            svc.load_state_json(&workspace)["developerMode"],
+            json!(true)
+        );
+
+        svc.save_state_json(json!({ "developerMode": false }))
+            .unwrap();
+        assert_eq!(svc.state_cache_gen.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn update_state_json_propagates_corrupt_json_and_oversized_or_non_regular_files() {
+        let (_tmp, svc, workspace) = test_service();
+        let state_file = svc.state_file_path();
+
+        std::fs::write(&state_file, "{corrupt").unwrap();
+        assert!(
+            svc.update_state_json(&workspace, |_| ((), true)).is_err(),
+            "corrupt state.json must not be silently overwritten"
+        );
+        assert_eq!(std::fs::read_to_string(&state_file).unwrap(), "{corrupt");
+
+        let big = std::fs::File::create(&state_file).unwrap();
+        big.set_len(MAX_DESKTOP_STATE_BYTES + 1).unwrap();
+        drop(big);
+        assert!(svc.update_state_json(&workspace, |_| ((), true)).is_err());
+        assert_eq!(
+            std::fs::metadata(&state_file).unwrap().len(),
+            MAX_DESKTOP_STATE_BYTES + 1
+        );
+        std::fs::remove_file(&state_file).unwrap();
+
+        std::fs::create_dir(&state_file).unwrap();
+        assert!(svc.update_state_json(&workspace, |_| ((), true)).is_err());
+        std::fs::remove_dir(&state_file).unwrap();
+
+        #[cfg(unix)]
+        {
+            let target = svc.user_data_dir().join("target.json");
+            std::fs::write(&target, r#"{"developerMode":true}"#).unwrap();
+            std::os::unix::fs::symlink(&target, &state_file).unwrap();
+            assert!(svc.update_state_json(&workspace, |_| ((), true)).is_err());
+            assert_eq!(
+                std::fs::read_to_string(&target).unwrap(),
+                r#"{"developerMode":true}"#
+            );
+        }
+    }
+
+    #[test]
+    fn read_state_file_bounded_checks_exact_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exact = tmp.path().join("exact.json");
+        std::fs::write(&exact, "12345678").unwrap();
+        let (raw, _) = read_state_file_bounded(&exact, 8).unwrap();
+        assert_eq!(raw, "12345678");
+
+        let over = tmp.path().join("over.json");
+        std::fs::write(&over, "123456789").unwrap();
+        let err = read_state_file_bounded(&over, 8).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn load_state_json_never_caches_default_on_parse_error() {
+        let (_tmp, svc, workspace) = test_service();
+        let state_file = svc.state_file_path();
+
+        std::fs::write(&state_file, "{bad").unwrap();
+        let loaded = svc.load_state_json(&workspace);
+        assert_eq!(loaded["developerMode"], json!(false));
+        assert!(svc.cached_state.lock().is_none());
+
+        std::fs::write(&state_file, r#"{"developerMode":true}"#).unwrap();
+        assert_eq!(
+            svc.load_state_json(&workspace)["developerMode"],
+            json!(true)
+        );
+        let valid_sig = read_state_file_sig(&state_file).unwrap();
+        assert_eq!(
+            svc.cached_state.lock().as_ref().map(|(s, _)| *s),
+            Some(valid_sig)
+        );
+
+        std::fs::write(&state_file, "{still-bad").unwrap();
+        let bad_sig = read_state_file_sig(&state_file).unwrap();
+        assert_eq!(
+            svc.load_state_json(&workspace)["developerMode"],
+            json!(false)
+        );
+        assert_ne!(
+            svc.cached_state.lock().as_ref().map(|(s, _)| *s),
+            Some(bad_sig)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_file_sig_distinguishes_inode_with_same_len_and_mtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a.json");
+        let b = tmp.path().join("b.json");
+        let ts = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for (path, body) in [(&a, "aaaa"), (&b, "bbbb")] {
+            std::fs::write(path, body).unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(ts).unwrap();
+        }
+        assert_ne!(read_state_file_sig(&a), read_state_file_sig(&b));
+    }
+
+    #[test]
+    fn get_transcript_route_returns_413_for_oversized_file() {
+        let (_tmp, svc, workspace) = test_service();
+        let transcripts_dir = svc.user_data_dir().join("transcripts");
+        std::fs::create_dir_all(&transcripts_dir).unwrap();
+        let big = transcripts_dir.join("big.jsonl");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(MAX_TRANSCRIPT_READ_BYTES + 1)
+            .unwrap();
+
+        let resp = handle_desktop_route(
+            &Method::GET,
+            "/cowork/desktop/transcript",
+            Some("threadId=big"),
+            &HeaderMap::new(),
+            &[],
+            &workspace,
+            Some(&svc),
+        );
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        #[cfg(unix)]
+        {
+            let target = svc.user_data_dir().join("secret.jsonl");
+            std::fs::write(&target, "").unwrap();
+            std::os::unix::fs::symlink(&target, transcripts_dir.join("link.jsonl")).unwrap();
+            let err = svc.read_transcript("link").unwrap_err();
+            assert_eq!(err.status, 500);
+        }
+    }
 }

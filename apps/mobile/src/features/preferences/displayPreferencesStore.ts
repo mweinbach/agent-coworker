@@ -1,4 +1,4 @@
-import { create } from "zustand";
+import { create } from "../../lib/createStore";
 
 const DISPLAY_PREFERENCES_CACHE_KEY = "displayPreferences";
 

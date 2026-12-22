@@ -58,7 +58,12 @@ fn masks_api_keys_and_exposes_all_16_provider_auth_methods() {
     let google_ids: Vec<&str> = google.iter().filter_map(|m| m["id"].as_str()).collect();
     assert_eq!(
         google_ids,
-        vec!["api_key", "exa_api_key", "parallel_api_key"]
+        vec![
+            "api_key",
+            "exa_api_key",
+            "parallel_api_key",
+            "perplexity_api_key"
+        ]
     );
 
     let bedrock = methods["bedrock"].as_array().unwrap();

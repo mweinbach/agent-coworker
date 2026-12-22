@@ -545,6 +545,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     );
                 }
 
+                let ws_restore_btn = target.id.clone();
+                let backup_id_for_restore = snapshot.selection_id.clone();
                 actions = actions.child(
                     secondary_button(if checkpoint_opt.is_some() {
                         "Restore checkpoint"
@@ -552,8 +554,9 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                         "Restore backup"
                     })
                     .icon(&icons::REFRESH_CCW)
-                    .on_press(|s: &mut AppState| {
-                        s.settings_ui.backup_restore_confirm_open = true;
+                    .on_press(move |s: &mut AppState| {
+                        s.settings_ui.backup_restore_confirm_id =
+                            Some((ws_restore_btn.clone(), backup_id_for_restore.clone()));
                     })
                     .build(k)
                     .key("backup-restore-btn"),
@@ -707,96 +710,114 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     blocks.push(split_card);
 
     let mut overlays = Vec::new();
-    if let (Some(target), Some(snapshot)) = (active_target, selected_backup.as_ref()) {
-        if s.settings_ui.backup_restore_confirm_open {
-            let ws_restore = target.id.clone();
-            let backup_id_restore = snapshot.selection_id.clone();
-            confirm_dialog(
-                ConfirmDialogSpec {
-                    key: "backup-restore-confirm",
-                    open: true,
-                    title: "Restore workspace from backup?",
-                    description: format!(
-                        "Overwrites modified files in {} using snapshot {}. A safety checkpoint is created first.",
-                        target.label, snapshot.selection_id
-                    ),
-                    confirm_label: "Restore backup",
-                    danger: true,
-                },
-                |s| {
-                    s.settings_ui.backup_restore_confirm_open = false;
-                },
-                move |s| {
-                    s.settings_ui.backup_restore_confirm_open = false;
-                    let (session_id, cp_opt) = split_backup_id(&backup_id_restore);
-                    if let Some(cp_id) = cp_opt {
-                        s.dispatch(Action::Settings(SettingsAction::RestoreBackupCheckpoint {
-                            workspace_id: ws_restore.clone(),
-                            target_session_id: session_id.to_string(),
-                            checkpoint_id: Some(cp_id.to_string()),
-                        }));
-                    } else {
-                        s.dispatch(Action::Settings(SettingsAction::RestoreBackup {
-                            workspace_id: ws_restore.clone(),
-                            backup_id: backup_id_restore.clone(),
-                        }));
-                    }
-                },
-                k,
-                &mut overlays,
-            );
-        }
+    if let Some(target) = active_target
+        && let Some((pinned_ws, pinned_id)) = s.settings_ui.backup_restore_confirm_id.as_ref()
+        && pinned_ws == &target.id
+    {
+        let ws_restore = pinned_ws.clone();
+        let backup_id_restore = pinned_id.clone();
+        confirm_dialog(
+            ConfirmDialogSpec {
+                key: "backup-restore-confirm",
+                open: true,
+                title: "Restore workspace from backup?",
+                description: format!(
+                    "Overwrites modified files in {} using snapshot {}. A safety checkpoint is created first.",
+                    target.label, pinned_id
+                ),
+                confirm_label: "Restore backup",
+                danger: true,
+            },
+            |s| {
+                s.settings_ui.backup_restore_confirm_id = None;
+            },
+            move |s| {
+                let matches_active = {
+                    let targets = management_targets(s);
+                    find_management_target(s, &targets, s.resolve_management_workspace_id())
+                        .is_some_and(|t| t.id == ws_restore)
+                };
+                if !matches_active {
+                    return;
+                }
+                let Some((ws_id, backup_id)) = s
+                    .settings_ui
+                    .backup_restore_confirm_id
+                    .take_if(|(w, b)| w == &ws_restore && b == &backup_id_restore)
+                else {
+                    return;
+                };
+                let (session_id, cp_opt) = split_backup_id(&backup_id);
+                if let Some(cp_id) = cp_opt {
+                    s.dispatch(Action::Settings(SettingsAction::RestoreBackupCheckpoint {
+                        workspace_id: ws_id,
+                        target_session_id: session_id.to_string(),
+                        checkpoint_id: Some(cp_id.to_string()),
+                    }));
+                } else {
+                    s.dispatch(Action::Settings(SettingsAction::RestoreBackup {
+                        workspace_id: ws_id,
+                        backup_id,
+                    }));
+                }
+            },
+            k,
+            &mut overlays,
+        );
+    }
 
-        if let Some(del_id) = s.settings_ui.backup_delete_confirm_id.as_deref() {
-            let ws_del = target.id.clone();
-            let is_cp_delete = split_backup_id(del_id).1.is_some();
-            confirm_dialog(
-                ConfirmDialogSpec {
-                    key: "backup-delete-confirm",
-                    open: true,
-                    title: if is_cp_delete {
-                        "Delete backup checkpoint?"
-                    } else {
-                        "Delete backup entry?"
-                    },
-                    description: if is_cp_delete {
-                        format!("Permanently removes checkpoint {del_id} from backup storage.")
-                    } else {
-                        format!(
-                            "Permanently removes backup {del_id} and its checkpoints from backup storage."
-                        )
-                    },
-                    confirm_label: if is_cp_delete {
-                        "Delete checkpoint"
-                    } else {
-                        "Delete backup"
-                    },
-                    danger: true,
+    if let Some(target) = active_target
+        && selected_backup.is_some()
+        && let Some(del_id) = s.settings_ui.backup_delete_confirm_id.as_deref()
+    {
+        let ws_del = target.id.clone();
+        let is_cp_delete = split_backup_id(del_id).1.is_some();
+        confirm_dialog(
+            ConfirmDialogSpec {
+                key: "backup-delete-confirm",
+                open: true,
+                title: if is_cp_delete {
+                    "Delete backup checkpoint?"
+                } else {
+                    "Delete backup entry?"
                 },
-                |s| {
-                    s.settings_ui.backup_delete_confirm_id = None;
+                description: if is_cp_delete {
+                    format!("Permanently removes checkpoint {del_id} from backup storage.")
+                } else {
+                    format!(
+                        "Permanently removes backup {del_id} and its checkpoints from backup storage."
+                    )
                 },
-                move |s| {
-                    if let Some(id) = s.settings_ui.backup_delete_confirm_id.take() {
-                        let (session_id, cp_opt) = split_backup_id(&id);
-                        if let Some(cp_id) = cp_opt {
-                            s.dispatch(Action::Settings(SettingsAction::DeleteBackup {
-                                workspace_id: ws_del.clone(),
-                                target_session_id: session_id.to_string(),
-                                checkpoint_id: cp_id.to_string(),
-                            }));
-                        } else {
-                            s.dispatch(Action::Settings(SettingsAction::DeleteBackupEntry {
-                                workspace_id: ws_del.clone(),
-                                target_session_id: session_id.to_string(),
-                            }));
-                        }
+                confirm_label: if is_cp_delete {
+                    "Delete checkpoint"
+                } else {
+                    "Delete backup"
+                },
+                danger: true,
+            },
+            |s| {
+                s.settings_ui.backup_delete_confirm_id = None;
+            },
+            move |s| {
+                if let Some(id) = s.settings_ui.backup_delete_confirm_id.take() {
+                    let (session_id, cp_opt) = split_backup_id(&id);
+                    if let Some(cp_id) = cp_opt {
+                        s.dispatch(Action::Settings(SettingsAction::DeleteBackup {
+                            workspace_id: ws_del.clone(),
+                            target_session_id: session_id.to_string(),
+                            checkpoint_id: cp_id.to_string(),
+                        }));
+                    } else {
+                        s.dispatch(Action::Settings(SettingsAction::DeleteBackupEntry {
+                            workspace_id: ws_del.clone(),
+                            target_session_id: session_id.to_string(),
+                        }));
                     }
-                },
-                k,
-                &mut overlays,
-            );
-        }
+                }
+            },
+            k,
+            &mut overlays,
+        );
     }
 
     let body = k.scroll_bar(

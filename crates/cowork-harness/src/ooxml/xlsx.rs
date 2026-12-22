@@ -1,6 +1,6 @@
 //! Native Rust `.xlsx` OOXML parser (`src/server/artifacts/xlsx.ts` & `src/server/spreadsheet/ooxml.ts` parity).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -15,6 +15,7 @@ use super::zip_guard::{
 };
 
 pub const MAX_XLSX_CELLS: usize = 1_000_000;
+pub const MAX_EXPANDED_SHARED_FORMULA_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SPREADSHEET_ROWS: usize = 1_048_576;
 pub const MAX_SPREADSHEET_COLS: usize = 16_384;
 
@@ -263,7 +264,11 @@ pub fn encode_col_name(mut col_0based: usize) -> String {
 }
 
 pub fn encode_cell_address(coords: CellCoords) -> String {
-    format!("{}{}", encode_col_name(coords.col), coords.row + 1)
+    format!(
+        "{}{}",
+        encode_col_name(coords.col),
+        coords.row.saturating_add(1)
+    )
 }
 
 pub fn parse_cell_range(range_ref: &str) -> Option<CellRangeCoords> {
@@ -394,6 +399,8 @@ pub fn parse_xlsx_workbook(
     };
 
     let mut total_cells = 0usize;
+    let mut expanded_formula_bytes = 0usize;
+    let mut seen_sheet_parts = HashSet::new();
     let mut sheets = Vec::with_capacity(wb_sheets.len());
     for (index, meta) in wb_sheets.into_iter().enumerate() {
         let part_path = meta
@@ -402,6 +409,10 @@ pub fn parse_xlsx_workbook(
             .and_then(|rid| wb_rels.get(rid))
             .map(|rel| resolve_relationship_target("xl/workbook.xml", &rel.target))
             .unwrap_or_else(|| format!("xl/worksheets/sheet{}.xml", index + 1));
+
+        if !seen_sheet_parts.insert(part_path.clone()) {
+            continue;
+        }
 
         let Some(sheet_xml) = try_read_zip_text(&mut archive, &part_path)? else {
             continue;
@@ -413,6 +424,8 @@ pub fn parse_xlsx_workbook(
             styles.as_ref(),
             date1904,
             max_total_cells.map(|cap| cap.saturating_sub(total_cells)),
+            &mut expanded_formula_bytes,
+            MAX_EXPANDED_SHARED_FORMULA_BYTES,
         )?;
         total_cells = total_cells.saturating_add(parsed_ws.cells.len());
         if let Some(cap) = max_total_cells
@@ -1293,6 +1306,29 @@ pub(crate) fn expand_shared_formula(
     )
 }
 
+fn expand_shared_formula_bounded(
+    master_formula: &str,
+    master: CellCoords,
+    follower: CellCoords,
+    used_bytes: &mut usize,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if *used_bytes >= max_bytes && !master_formula.is_empty() {
+        return Err(format!(
+            "XLSX shared formula expansion exceeds the {max_bytes}-byte limit."
+        ));
+    }
+    let expanded = expand_shared_formula(master_formula, master, follower);
+    let next = used_bytes.saturating_add(expanded.len());
+    if next > max_bytes {
+        return Err(format!(
+            "XLSX shared formula expansion exceeds the {max_bytes}-byte limit."
+        ));
+    }
+    *used_bytes = next;
+    Ok(expanded)
+}
+
 /// Reads `t` and `si` from an `<f>` tag; returns the shared index when `t="shared"`.
 fn shared_formula_index(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
     let mut is_shared = false;
@@ -1322,6 +1358,8 @@ fn parse_worksheet_xml(
     styles: Option<&XlsxStyleTables>,
     date1904: bool,
     cell_cap: Option<usize>,
+    expanded_formula_bytes: &mut usize,
+    max_expanded_formula_bytes: usize,
 ) -> Result<ParsedWorksheetXml, String> {
     let mut reader = Reader::from_str(xml);
     let mut buf = Vec::new();
@@ -1370,16 +1408,26 @@ fn parse_worksheet_xml(
                     "row" => {
                         next_col_0based = 0;
                         for attr in e.attributes().flatten() {
-                            if local_tag_name(attr.key.as_ref()) == "r"
-                                && let Ok(r1) = unescape_xml_str(&attr.value).parse::<usize>()
-                                && r1 >= 1
-                            {
-                                cur_row_0based = r1 - 1;
+                            if local_tag_name(attr.key.as_ref()) == "r" {
+                                match unescape_xml_str(&attr.value).parse::<usize>() {
+                                    Ok(r1) if (1..=MAX_SPREADSHEET_ROWS).contains(&r1) => {
+                                        cur_row_0based = r1 - 1;
+                                    }
+                                    _ => {
+                                        // Mark the row out of range so cells without explicit
+                                        // coordinates are skipped instead of aliasing another row
+                                        // or overflowing row indices.
+                                        cur_row_0based = MAX_SPREADSHEET_ROWS;
+                                    }
+                                }
                             }
                         }
                     }
                     "c" => {
-                        in_cell = true;
+                        in_cell = false;
+                        in_v = false;
+                        in_f = false;
+                        in_is_t = false;
                         cur_type.clear();
                         cur_style_idx = None;
                         val_buf.clear();
@@ -1404,9 +1452,12 @@ fn parse_worksheet_xml(
                             row: cur_row_0based,
                             col: next_col_0based,
                         });
-                        next_col_0based = coords.col + 1;
-                        cur_coords = coords;
-                        cur_addr = encode_cell_address(coords);
+                        next_col_0based = coords.col.saturating_add(1);
+                        if coords.row < MAX_SPREADSHEET_ROWS && coords.col < MAX_SPREADSHEET_COLS {
+                            in_cell = true;
+                            cur_coords = coords;
+                            cur_addr = encode_cell_address(coords);
+                        }
                     }
                     "v" if in_cell => {
                         in_v = true;
@@ -1476,31 +1527,33 @@ fn parse_worksheet_xml(
                             row: cur_row_0based,
                             col: next_col_0based,
                         });
-                        next_col_0based = coords.col + 1;
-                        let style = style_idx
-                            .and_then(|idx| styles.map(|st| st.style_for_xf(idx).0))
-                            .flatten();
-                        if style.is_some() {
-                            if let Some(cap) = cell_cap
-                                && cells.len() + 1 > cap
-                            {
-                                return Err(format!(
-                                    "XLSX package exceeds the {MAX_XLSX_CELLS}-cell parsing limit."
-                                ));
-                            }
-                            cells.insert(
-                                coords,
-                                ParsedXlsxCell {
+                        next_col_0based = coords.col.saturating_add(1);
+                        if coords.row < MAX_SPREADSHEET_ROWS && coords.col < MAX_SPREADSHEET_COLS {
+                            let style = style_idx
+                                .and_then(|idx| styles.map(|st| st.style_for_xf(idx).0))
+                                .flatten();
+                            if style.is_some() {
+                                if let Some(cap) = cell_cap
+                                    && cells.len() + 1 > cap
+                                {
+                                    return Err(format!(
+                                        "XLSX package exceeds the {MAX_XLSX_CELLS}-cell parsing limit."
+                                    ));
+                                }
+                                cells.insert(
                                     coords,
-                                    address: encode_cell_address(coords),
-                                    cell_type: None,
-                                    raw_value: None,
-                                    display_value: String::new(),
-                                    formula: None,
-                                    style,
-                                    is_date: false,
-                                },
-                            );
+                                    ParsedXlsxCell {
+                                        coords,
+                                        address: encode_cell_address(coords),
+                                        cell_type: None,
+                                        raw_value: None,
+                                        display_value: String::new(),
+                                        formula: None,
+                                        style,
+                                        is_date: false,
+                                    },
+                                );
+                            }
                         }
                     }
                     "mergeCell" => {
@@ -1568,7 +1621,7 @@ fn parse_worksheet_xml(
                     "f" => in_f = false,
                     "t" => in_is_t = false,
                     "rPh" if phonetic_depth > 0 => phonetic_depth -= 1,
-                    "row" => cur_row_0based += 1,
+                    "row" => cur_row_0based = cur_row_0based.saturating_add(1),
                     "c" if in_cell => {
                         in_cell = false;
                         in_v = false;
@@ -1586,8 +1639,13 @@ fn parse_worksheet_xml(
                                 }
                                 None => match shared_masters.get(&si) {
                                     Some((master, text)) => {
-                                        formula =
-                                            Some(expand_shared_formula(text, *master, cur_coords));
+                                        formula = Some(expand_shared_formula_bounded(
+                                            text,
+                                            *master,
+                                            cur_coords,
+                                            expanded_formula_bytes,
+                                            max_expanded_formula_bytes,
+                                        )?);
                                     }
                                     None => pending_followers.push((cur_coords, si)),
                                 },
@@ -1641,7 +1699,13 @@ fn parse_worksheet_xml(
         let Some((master, text)) = shared_masters.get(&si) else {
             continue;
         };
-        let expanded = expand_shared_formula(text, *master, coords);
+        let expanded = expand_shared_formula_bounded(
+            text,
+            *master,
+            coords,
+            expanded_formula_bytes,
+            max_expanded_formula_bytes,
+        )?;
         if let Some(cell) = cells.get_mut(&coords) {
             cell.formula = Some(expanded);
             continue;
@@ -1894,6 +1958,7 @@ fn read_sheet_tables(
     table_rel_ids: &[String],
 ) -> Vec<SpreadsheetTableSummary> {
     let mut tables = Vec::new();
+    let mut seen_parts = HashSet::new();
     for rid in table_rel_ids {
         let Some(rel) = rels.get(rid) else {
             continue;
@@ -1902,6 +1967,9 @@ fn read_sheet_tables(
             continue;
         }
         let target_part = resolve_relationship_target(worksheet_part, &rel.target);
+        if !seen_parts.insert(target_part.clone()) {
+            continue;
+        }
         let Ok(Some(xml)) = try_read_zip_text(archive, &target_part) else {
             continue;
         };
@@ -1963,6 +2031,8 @@ fn read_sheet_charts(
     drawing_rel_ids: &[String],
 ) -> Vec<SpreadsheetChartSummary> {
     let mut charts = Vec::new();
+    let mut seen_drawings = HashSet::new();
+    let mut seen_charts = HashSet::new();
     for rid in drawing_rel_ids {
         let Some(rel) = rels.get(rid) else {
             continue;
@@ -1971,6 +2041,9 @@ fn read_sheet_charts(
             continue;
         }
         let drawing_part = resolve_relationship_target(worksheet_part, &rel.target);
+        if !seen_drawings.insert(drawing_part.clone()) {
+            continue;
+        }
         let Ok(Some(drawing_xml)) = try_read_zip_text(archive, &drawing_part) else {
             continue;
         };
@@ -1985,6 +2058,9 @@ fn read_sheet_charts(
                 continue;
             }
             let chart_part = resolve_relationship_target(&drawing_part, &chart_rel.target);
+            if !seen_charts.insert(chart_part.clone()) {
+                continue;
+            }
             let id = chart_part
                 .rsplit('/')
                 .next()
@@ -2186,7 +2262,26 @@ fn parse_chart_metadata(xml: &str) -> (Option<String>, Option<String>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_shared_strings, read_ooxml_color};
+    use std::io::{Cursor, Write};
+
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    use super::{
+        CellCoords, encode_cell_address, parse_shared_strings, parse_worksheet_xml,
+        parse_xlsx_workbook, read_ooxml_color,
+    };
+
+    fn build_xlsx(entries: &[(&str, &str)]) -> Vec<u8> {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for &(name, data) in entries {
+            writer
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(data.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
 
     #[test]
     fn self_closing_shared_string_items_keep_their_index() {
@@ -2217,5 +2312,99 @@ mod tests {
         for bad in ["0é12345", "ééé12", "FFGG0000", "FF00", "", "€€"] {
             assert_eq!(read_ooxml_color(Some(bad), None, None, None), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn shared_formula_expansion_enforces_cumulative_byte_budget() {
+        // Master before followers: each follower expands to "A2+B2+C2+D2" (11 bytes) and "A3+B3+C3+D3" (11 bytes).
+        let xml = r#"<worksheet><sheetData><row r="1"><c r="E1"><f t="shared" ref="E1:E3" si="0">A1+B1+C1+D1</f></c></row><row r="2"><c r="E2"><f t="shared" si="0"/></c></row><row r="3"><c r="E3"><f t="shared" si="0"/></c></row></sheetData></worksheet>"#;
+        let mut used = 0usize;
+        assert!(parse_worksheet_xml(xml, &[], None, false, None, &mut used, 22).is_ok());
+        assert_eq!(used, 22);
+
+        let mut used = 0usize;
+        let err = parse_worksheet_xml(xml, &[], None, false, None, &mut used, 21)
+            .err()
+            .expect("exceeding shared-formula budget must fail");
+        assert!(
+            err.contains("shared formula expansion"),
+            "unexpected: {err}"
+        );
+
+        // Followers before master (resolved from `pending_followers`).
+        let rev_xml = r#"<worksheet><sheetData><row r="2"><c r="E2"><f t="shared" si="0"/></c></row><row r="3"><c r="E3"><f t="shared" si="0"/></c></row><row r="1"><c r="E1"><f t="shared" ref="E1:E3" si="0">A1+B1+C1+D1</f></c></row></sheetData></worksheet>"#;
+        let mut used = 0usize;
+        let err = parse_worksheet_xml(rev_xml, &[], None, false, None, &mut used, 21)
+            .err()
+            .expect("pending followers exceeding budget must fail");
+        assert!(
+            err.contains("shared formula expansion"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[test]
+    fn duplicate_worksheet_table_and_chart_parts_are_deduplicated() {
+        let bytes = build_xlsx(&[
+            (
+                "xl/workbook.xml",
+                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/><sheet name="S2" sheetId="2" r:id="rId1"/><sheet name="S3" sheetId="3" r:id="rId2"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="./worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData><drawing r:id="d1"/><drawing r:id="d2"/><tableParts count="2"><tablePart r:id="t1"/><tablePart r:id="t2"/></tableParts></worksheet>"#,
+            ),
+            (
+                "xl/worksheets/_rels/sheet1.xml.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="t1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/><Relationship Id="t2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/><Relationship Id="d1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/><Relationship Id="d2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#,
+            ),
+            ("xl/tables/table1.xml", r#"<table name="T1" ref="A1:A1"/>"#),
+            (
+                "xl/drawings/drawing1.xml",
+                r#"<wsDr xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><twoCellAnchor><chart r:id="c1"/></twoCellAnchor><twoCellAnchor><chart r:id="c2"/></twoCellAnchor></wsDr>"#,
+            ),
+            (
+                "xl/drawings/_rels/drawing1.xml.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="c1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/><Relationship Id="c2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/charts/chart1.xml",
+                r#"<chartSpace><chart><plotArea><barChart/></plotArea></chart></chartSpace>"#,
+            ),
+        ]);
+
+        let wb = parse_xlsx_workbook(&bytes, None).unwrap();
+        assert_eq!(wb.sheets.len(), 1);
+        assert_eq!(wb.sheets[0].tables.len(), 1);
+        assert_eq!(wb.sheets[0].charts.len(), 1);
+    }
+
+    #[test]
+    fn out_of_range_row_indices_never_overflow_or_panic() {
+        let xml = concat!(
+            r#"<worksheet><sheetData>"#,
+            r#"<row r="1"><c r="A1"><v>1</v></c></row>"#,
+            r#"<row r="18446744073709551615"><c><v>2</v></c><c s="0"/></row>"#,
+            r#"<row><c><v>3</v></c></row>"#,
+            r#"<row r="1048576"><c><v>4</v></c></row>"#,
+            r#"<row><c><v>5</v></c></row>"#,
+            r#"<row r="2"><c><v>6</v></c></row>"#,
+            r#"</sheetData></worksheet>"#,
+        );
+        let mut used = 0usize;
+        let parsed = parse_worksheet_xml(xml, &[], None, false, None, &mut used, 1024).unwrap();
+        let addresses: Vec<&str> = parsed.cells.values().map(|c| c.address.as_str()).collect();
+        assert_eq!(addresses, vec!["A1", "A2", "A1048576"]);
+        assert_eq!(
+            encode_cell_address(CellCoords {
+                row: usize::MAX,
+                col: 0,
+            }),
+            format!("A{}", usize::MAX)
+        );
     }
 }

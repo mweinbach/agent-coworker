@@ -202,10 +202,33 @@ fn hash_reasoning_ui<H: Hasher>(ui: &ChatUiState, id: &str, h: &mut H) {
 pub fn hash_activity_item_ui(ui: &ChatUiState, item: &FeedItem, h: &mut impl Hasher) {
     match item {
         FeedItem::Reasoning { id, .. } => hash_reasoning_ui(ui, id, h),
-        FeedItem::Tool { id, .. } => {
+        FeedItem::Tool { id, tool_name, .. } => {
             ui.expanded_tool_details.get(id).hash(h);
             ui.expanded_raw_io.contains(id).hash(h);
             ui.tool_diff_rev.get(id).hash(h);
+            if cowork_protocol::code_mode::is_code_mode_tool_name(tool_name) {
+                ui.expanded_raw_io.contains(&format!("{id}:script")).hash(h);
+                if !ui.expanded_tool_details.is_empty()
+                    || !ui.expanded_raw_io.is_empty()
+                    || !ui.tool_diff_rev.is_empty()
+                {
+                    let prefix = format!("{id}:step:");
+                    set_signature(
+                        ui.expanded_tool_details
+                            .iter()
+                            .filter(|(k, _)| k.starts_with(&prefix)),
+                    )
+                    .hash(h);
+                    set_signature(ui.expanded_raw_io.iter().filter(|k| k.starts_with(&prefix)))
+                        .hash(h);
+                    set_signature(
+                        ui.tool_diff_rev
+                            .iter()
+                            .filter(|(k, _)| k.starts_with(&prefix)),
+                    )
+                    .hash(h);
+                }
+            }
         }
         _ => {}
     }
@@ -236,9 +259,7 @@ pub fn item_has_images(item: &FeedItem) -> bool {
 }
 
 fn markdown_has_images(content: &str) -> bool {
-    content.contains("![")
-        || content.contains(super::visualization::MARKER)
-        || super::genui::may_have_ui_fence(content)
+    content.contains("![") || super::genui::may_have_ui_fence(content)
 }
 
 /// Whether a tool step's opened detail may show a decoded image: images in its output, or the

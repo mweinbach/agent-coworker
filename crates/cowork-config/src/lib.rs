@@ -27,7 +27,9 @@ pub mod patch_store;
 pub mod paths;
 pub mod provider_specs;
 pub mod providers;
+pub mod sse;
 pub mod stores;
+pub mod sync;
 pub mod web_search_options;
 
 use serde::{Deserialize, Serialize};
@@ -40,7 +42,7 @@ pub use feature_flags::{
 };
 pub use file_lock::{
     FILE_LOCK_ACQUIRE_TIMEOUT_MS, FileLockOptions, file_lock_root_for_cowork_home,
-    lock_database_path_for, with_file_lock, with_file_lock_sync,
+    lock_database_path_for, with_file_lock, with_file_lock_sync, with_file_lock_sync_string,
 };
 pub use lmstudio::{
     DEFAULT_LM_STUDIO_BASE_URL, LmStudioDiscoveryEndpoint, lmstudio_discovery_cache_scope,
@@ -137,9 +139,10 @@ pub fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-/// Re-exported protocol version verified across foundation crates.
+/// Protocol version verified against `cowork-protocol` in unit tests so `cowork-config`
+/// stays free of a normal dependency on `cowork-protocol`.
 pub fn supported_protocol_version() -> &'static str {
-    cowork_protocol::WEBSOCKET_PROTOCOL_VERSION
+    "7.52"
 }
 
 #[cfg(test)]
@@ -153,6 +156,10 @@ mod tests {
         assert!(ConfigTier::Workspace < ConfigTier::Environment);
         assert_eq!(FEATURE_FLAG_NAMES.len(), 8);
         assert!(FEATURE_FLAG_NAMES.contains(&"remoteAccess"));
-        assert_eq!(supported_protocol_version(), "7.51");
+        assert_eq!(supported_protocol_version(), "7.52");
+        assert_eq!(
+            supported_protocol_version(),
+            cowork_protocol::WEBSOCKET_PROTOCOL_VERSION
+        );
     }
 }

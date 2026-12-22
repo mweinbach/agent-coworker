@@ -16,11 +16,11 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::post;
+use cowork_config::sync::Mutex;
 use cowork_config::{AgentConfig, LoadConfigOptions, load_config};
 use cowork_mcp::{
     McpConfigSource, McpServerConfig, McpServerTransport, WorkspaceMcpToolCache, upsert_mcp_server,
 };
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore};

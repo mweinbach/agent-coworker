@@ -326,6 +326,16 @@ fn build_assistant_message_row(
         )),
         on_citation_click,
         charts: s.chat_ui.charts.clone(),
+        genui: s.chat_ui.genui.clone(),
+        genui_inputs: s.chat_ui.genui_inputs_snapshot.clone(),
+        genui_waker: s
+            .services
+            .poll_waker
+            .clone()
+            .or_else(|| s.services.waker.clone()),
+        genui_sync_eval: s.scene_mode
+            && s.services.poll_waker.is_none()
+            && s.services.waker.is_none(),
         math_waker: s.services.waker.clone(),
         math_scale: Some((2.0 * s.ui_scale).clamp(2.0, 4.0)),
     };
@@ -647,9 +657,15 @@ fn find_external_url_ranges(text: &str, truncated: bool) -> Vec<Range<usize>> {
     let mut pos = 0usize;
     while pos < bytes.len() {
         let rest = &text[pos..];
-        let scheme_len = if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case("https://") {
+        let scheme_len = if rest
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        {
             Some(8)
-        } else if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("http://") {
+        } else if rest
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        {
             Some(7)
         } else {
             None
@@ -1049,6 +1065,8 @@ pub fn render_active_feed_popovers(s: &AppState, k: &Kit, t: &ThemeTokens, overl
             6.0,
         ));
     }
+
+    super::genui::render_active_genui_popovers(s, k, t, overlays);
 }
 
 #[cfg(test)]
@@ -1177,6 +1195,22 @@ mod tests {
             .map(|r| &truncated[r])
             .collect();
         assert_eq!(truncated_urls, vec!["https://example.com/ok"]);
+    }
+
+    #[test]
+    fn find_external_url_ranges_handles_multibyte_utf8_boundaries() {
+        assert!(find_external_url_ranges("Error — timeout", false).is_empty());
+        assert!(find_external_url_ranges("a—b—c—d—e", false).is_empty());
+
+        let mixed = "エラー — 参照: https://example.com/docs を確認, 日本語http://example.org/a";
+        let urls: Vec<&str> = find_external_url_ranges(mixed, false)
+            .into_iter()
+            .map(|r| &mixed[r])
+            .collect();
+        assert_eq!(
+            urls,
+            vec!["https://example.com/docs", "http://example.org/a"]
+        );
     }
 
     fn error_card_test_state() -> AppState {
@@ -1573,7 +1607,7 @@ mod tests {
                 },
                 ToolSourceEntry {
                     id: "tool-viz-1".into(),
-                    tool_name: "visualize".into(),
+                    tool_name: "html_render".into(),
                     title: None,
                     status: crate::state::ToolRunStatus::Completed,
                     input: serde_json::json!({ "title": "Release timeline" }),

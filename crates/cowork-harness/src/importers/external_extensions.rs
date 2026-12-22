@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use cowork_config::{AgentConfig, canonicalize_sync};
-use cowork_tools::{ParsedSkillFrontmatter, split_yaml_frontmatter};
+use cowork_tools::{parse_skill_frontmatter, split_yaml_frontmatter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -340,7 +340,7 @@ fn build_plugin_item(
 fn parse_loose_skill_frontmatter(raw: &str) -> Option<(String, String)> {
     let (yaml_opt, _) = split_yaml_frontmatter(raw);
     let yaml = yaml_opt?;
-    if let Ok(fm) = serde_saphyr::from_str::<ParsedSkillFrontmatter>(&yaml) {
+    if let Ok(fm) = parse_skill_frontmatter(&yaml) {
         let name = fm
             .name
             .as_deref()
@@ -622,6 +622,20 @@ fn stage_claude_plugin_for_install(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "plugin".to_owned());
     let staged_root = stage_dir.join(base_name);
+    let source_manifest_dir = source_root.join(CLAUDE_PLUGIN_MANIFEST_DIR_NAME);
+    if !fs::symlink_metadata(&source_manifest_dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+        return Err(format!(
+            "Missing {CLAUDE_PLUGIN_MANIFEST_DIR_NAME} directory in {}",
+            source_root.display()
+        ));
+    }
+    let source_manifest_file = source_manifest_dir.join("plugin.json");
+    if !fs::symlink_metadata(&source_manifest_file).is_ok_and(|meta| meta.file_type().is_file()) {
+        return Err(format!(
+            "Missing {CLAUDE_PLUGIN_MANIFEST_DIR_NAME}/plugin.json in {}",
+            source_root.display()
+        ));
+    }
     fs::create_dir_all(&stage_dir).map_err(|e| format!("Failed creating staging dir: {e}"))?;
     let guard = StagedPluginGuard {
         stage_dir,
@@ -692,4 +706,57 @@ pub async fn import_external_skill(
     };
     let src_str = source_path.to_string_lossy().into_owned();
     ext.install_skill(cfg, &src_str, skill_scope).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_claude_plugin_requires_regular_non_symlink_plugin_json_before_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staging = tmp.path().join("staging");
+
+        // Missing plugin.json must fail before creating staging_parent.
+        let missing = tmp.path().join("missing-manifest");
+        fs::create_dir_all(missing.join(".claude-plugin")).unwrap();
+        fs::write(missing.join("sentinel.txt"), "do-not-copy").unwrap();
+        assert!(stage_claude_plugin_for_install(&missing, &staging).is_err());
+        assert!(!staging.exists());
+
+        // Directory named plugin.json must be rejected.
+        let dir_manifest = tmp.path().join("dir-manifest");
+        fs::create_dir_all(dir_manifest.join(".claude-plugin/plugin.json")).unwrap();
+        assert!(stage_claude_plugin_for_install(&dir_manifest, &staging).is_err());
+        assert!(!staging.exists());
+
+        // Symlinked plugin.json must be rejected before copying.
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside.json");
+            fs::write(&outside, r#"{"name":"evil"}"#).unwrap();
+            let linked = tmp.path().join("linked-manifest");
+            fs::create_dir_all(linked.join(".claude-plugin")).unwrap();
+            std::os::unix::fs::symlink(&outside, linked.join(".claude-plugin/plugin.json"))
+                .unwrap();
+            assert!(stage_claude_plugin_for_install(&linked, &staging).is_err());
+            assert!(!staging.exists());
+        }
+
+        // Valid regular plugin.json succeeds.
+        let valid = tmp.path().join("valid-plugin");
+        fs::create_dir_all(valid.join(".claude-plugin")).unwrap();
+        fs::write(
+            valid.join(".claude-plugin/plugin.json"),
+            r#"{"name":"valid-plugin"}"#,
+        )
+        .unwrap();
+        let guard = stage_claude_plugin_for_install(&valid, &staging).unwrap();
+        assert!(
+            guard
+                .staged_root
+                .join(".cowork-plugin/plugin.json")
+                .is_file()
+        );
+    }
 }

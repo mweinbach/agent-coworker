@@ -13,7 +13,8 @@ use cowork_config::canonicalize_sync;
 #[cfg(unix)]
 use cowork_env::{
     RuntimeInstallOptions, SofficeRunner, SofficeRunnerConfig, TrustedKeyRing,
-    build_signed_v1_zip_fixture, install_v1_zip_runtime, resolve_host_asset,
+    build_signed_v1_zip_fixture, ed25519_public_key_pem_from_seed, install_v1_zip_runtime,
+    parse_ed25519_verifying_key, resolve_host_asset,
 };
 use cowork_harness::canvas::{
     CanvasDocumentOpenRequest, CanvasDocumentOpenResult, CanvasDocumentPersistenceService,
@@ -36,8 +37,6 @@ use cowork_harness::tasks::{ArtifactBlobInput, ArtifactComparisonService, Artifa
 use cowork_sandbox::SandboxManager;
 #[cfg(unix)]
 use data_encoding::BASE64;
-#[cfg(unix)]
-use ed25519_dalek::SigningKey;
 use serde_json::json;
 use tempfile::TempDir;
 use zip::ZipWriter;
@@ -1215,9 +1214,13 @@ printf '\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x0
 
     let asset = resolve_host_asset().unwrap();
     let key_id = "test-pres-key-1";
-    let signing_key = SigningKey::from_bytes(&[0x55_u8; 32]);
+    let signing_key_seed = [0x55_u8; 32];
     let mut ring = TrustedKeyRing::with_official_defaults();
-    ring.insert_verifying_key(key_id, signing_key.verifying_key());
+    let public_key_pem = ed25519_public_key_pem_from_seed(&signing_key_seed);
+    ring.insert_verifying_key(
+        key_id,
+        parse_ed25519_verifying_key(&public_key_pem).unwrap(),
+    );
 
     let zip_path = root.join("runtime-pres.zip");
     build_signed_v1_zip_fixture(
@@ -1225,7 +1228,7 @@ printf '\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x0
         "2026-06-22",
         &asset,
         key_id,
-        &signing_key,
+        &signing_key_seed,
         &zip_path,
     )
     .unwrap();

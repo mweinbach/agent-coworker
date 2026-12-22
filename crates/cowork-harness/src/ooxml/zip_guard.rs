@@ -14,6 +14,7 @@ use zip::ZipArchive;
 pub const MAX_OOXML_COMPRESSED_BYTES: usize = 100 * 1024 * 1024;
 pub const MAX_OOXML_ENTRIES: usize = 10_000;
 pub const MAX_OOXML_UNCOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_OOXML_TOTAL_READ_BYTES: usize = MAX_OOXML_UNCOMPRESSED_BYTES * 2;
 pub const MAX_OOXML_ENTRY_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_OOXML_TEXT_CHARS: usize = 8 * 1024 * 1024;
 
@@ -38,13 +39,15 @@ pub struct OoxmlRelationship {
 ///
 /// Part contents are only reachable through [`read_zip_bytes`] (and the text/relationship/media
 /// readers built on it), which share one decompressed-byte budget per archive: every part's
-/// actual decompressed length must equal its declared `size()`, and the bytes actually inflated
-/// across all distinct parts may not exceed [`MAX_OOXML_UNCOMPRESSED_BYTES`]. Header sizes are
-/// never trusted on their own.
+/// actual decompressed length must equal its declared `size()`, the bytes actually inflated
+/// across all distinct parts may not exceed [`MAX_OOXML_UNCOMPRESSED_BYTES`], and cumulative bytes
+/// read across all calls (including repeated reads of the same part) may not exceed
+/// [`MAX_OOXML_TOTAL_READ_BYTES`]. Header sizes are never trusted on their own.
 pub struct BoundedZipArchive<'a> {
     archive: ZipArchive<Cursor<&'a [u8]>>,
     part_names: Vec<String>,
     decompressed_bytes: u64,
+    total_read_bytes: u64,
     counted_parts: HashSet<String>,
 }
 
@@ -53,6 +56,7 @@ impl std::fmt::Debug for BoundedZipArchive<'_> {
         f.debug_struct("BoundedZipArchive")
             .field("part_names", &self.part_names)
             .field("decompressed_bytes", &self.decompressed_bytes)
+            .field("total_read_bytes", &self.total_read_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -131,6 +135,7 @@ pub fn open_bounded_zip(bytes: &[u8]) -> Result<BoundedZipArchive<'_>, String> {
         archive,
         part_names,
         decompressed_bytes: 0,
+        total_read_bytes: 0,
         counted_parts: HashSet::new(),
     })
 }
@@ -176,14 +181,16 @@ fn is_xml_or_rels_part(name: &str) -> bool {
 ///
 /// The read is capped one byte past the part's declared size, so a spoofed (e.g. zero) header
 /// size cannot inflate more than that; a part whose decompressed length differs from its
-/// declared size is rejected. Bytes actually inflated are charged to the archive-wide
-/// [`MAX_OOXML_UNCOMPRESSED_BYTES`] budget (once per distinct part, since re-reads of an
-/// immutable part yield identical bytes).
+/// declared size is rejected. Distinct parts are charged once to [`MAX_OOXML_UNCOMPRESSED_BYTES`],
+/// and every read (including re-reads) is charged to [`MAX_OOXML_TOTAL_READ_BYTES`] so repeated
+/// references to the same part cannot amplify inflation beyond the archive budget.
 pub fn read_zip_bytes(archive: &mut BoundedZipArchive<'_>, part: &str) -> Result<Vec<u8>, String> {
     validate_zip_entry_name(part)?;
     let already_counted = archive.counted_parts.contains(part);
     let remaining =
         (MAX_OOXML_UNCOMPRESSED_BYTES as u64).saturating_sub(archive.decompressed_bytes);
+    let remaining_total =
+        (MAX_OOXML_TOTAL_READ_BYTES as u64).saturating_sub(archive.total_read_bytes);
     let file = archive
         .archive
         .by_name(part)
@@ -199,11 +206,17 @@ pub fn read_zip_bytes(archive: &mut BoundedZipArchive<'_>, part: &str) -> Result
             "Office package exceeds the {MAX_OOXML_UNCOMPRESSED_BYTES}-byte uncompressed-size limit."
         ));
     }
+    if declared > remaining_total {
+        return Err(format!(
+            "Office package exceeds the {MAX_OOXML_TOTAL_READ_BYTES}-byte cumulative read limit."
+        ));
+    }
     let mut buf = Vec::with_capacity((declared as usize).min(4 * 1024 * 1024));
     file.take(declared + 1)
         .read_to_end(&mut buf)
         .map_err(|e| format!("Failed reading Office part {part}: {e}"))?;
     let actual = buf.len() as u64;
+    archive.total_read_bytes = archive.total_read_bytes.saturating_add(actual);
     if actual != declared {
         return Err(format!(
             "Office package part {part} decompressed size does not match its declared size."
@@ -434,6 +447,7 @@ pub fn read_media(
         })
         .collect();
     names.sort();
+    names.dedup();
     let mut media = Vec::new();
     for name in names {
         let bytes = read_zip_bytes(archive, &name)?;
@@ -446,4 +460,45 @@ pub fn read_media(
         });
     }
     Ok(media)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    use super::*;
+
+    #[test]
+    fn repeated_reads_enforce_cumulative_total_read_cap() {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file("word/media/a.bin", SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"abcdef").unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+
+        let mut archive = open_bounded_zip(&bytes).unwrap();
+        archive.total_read_bytes = (MAX_OOXML_TOTAL_READ_BYTES as u64) - 10;
+
+        assert_eq!(
+            read_zip_bytes(&mut archive, "word/media/a.bin").unwrap(),
+            b"abcdef"
+        );
+        assert_eq!(archive.decompressed_bytes(), 6);
+        assert_eq!(
+            archive.total_read_bytes,
+            (MAX_OOXML_TOTAL_READ_BYTES as u64) - 4
+        );
+
+        let err = read_zip_bytes(&mut archive, "word/media/a.bin")
+            .expect_err("second read exceeding cumulative cap must fail");
+        assert!(
+            err.contains("cumulative read limit"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(archive.decompressed_bytes(), 6);
+    }
 }

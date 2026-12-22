@@ -1,4 +1,5 @@
-import { Ionicons, MaterialCommunityIcons, MaterialIcons } from "@expo/vector-icons";
+import MaterialCommunityIcons from "@expo/vector-icons/MaterialCommunityIcons";
+import MaterialIcons from "@expo/vector-icons/MaterialIcons";
 import type { ColorValue, StyleProp, TextStyle } from "react-native";
 
 type SFSymbolProps = {
@@ -23,6 +24,7 @@ const ICON_MAP = {
   },
   "camera.fill": { family: "material", name: "photo-camera" },
   "chart.bar": { family: "material", name: "bar-chart" },
+  "checkmark.circle.fill": { family: "material", name: "check-circle" },
   "checkmark.shield.fill": { family: "community", name: "shield-check" },
   "chevron.down": { family: "material", name: "keyboard-arrow-down" },
   "chevron.right": { family: "material", name: "keyboard-arrow-right" },
@@ -49,8 +51,10 @@ const ICON_MAP = {
   "folder.fill": { family: "material", name: "folder" },
   "arrow.up.arrow.down": { family: "material", name: "swap-vert" },
   "gearshape.2": { family: "material", name: "settings" },
+  "lightbulb.fill": { family: "material", name: "lightbulb" },
   "line.3.horizontal": { family: "material", name: "drag-handle" },
   "iphone.and.arrow.forward": { family: "community", name: "cellphone-link" },
+  "info.circle.fill": { family: "material", name: "info" },
   "key.fill": { family: "community", name: "key-variant" },
   "lock.shield.fill": { family: "community", name: "shield-lock" },
   "macbook.and.iphone": { family: "community", name: "devices" },
@@ -65,12 +69,9 @@ const ICON_MAP = {
   "square.grid.2x2": { family: "material", name: "grid-view" },
   "stop.fill": { family: "material", name: "stop" },
   touchid: { family: "material", name: "fingerprint" },
-  wifi: { family: "ionicons", name: "wifi" },
+  wifi: { family: "material", name: "wifi" },
   xmark: { family: "material", name: "close" },
-} as const satisfies Record<
-  string,
-  { family: "community" | "ionicons" | "material"; name: string }
->;
+} as const satisfies Record<string, { family: "community" | "material"; name: string }>;
 
 export function SFSymbol({ name, size = 20, color, style }: SFSymbolProps) {
   const icon = ICON_MAP[name as keyof typeof ICON_MAP] ?? {
@@ -84,19 +85,6 @@ export function SFSymbol({ name, size = 20, color, style }: SFSymbolProps) {
         accessibilityElementsHidden
         accessible={false}
         name={icon.name as keyof typeof MaterialCommunityIcons.glyphMap}
-        size={size}
-        color={color}
-        style={style}
-      />
-    );
-  }
-
-  if (icon.family === "ionicons") {
-    return (
-      <Ionicons
-        accessibilityElementsHidden
-        accessible={false}
-        name={icon.name as keyof typeof Ionicons.glyphMap}
         size={size}
         color={color}
         style={style}

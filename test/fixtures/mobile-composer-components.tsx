@@ -176,10 +176,6 @@ mockMobileModule("@expo/ui/swift-ui/modifiers", () => ({
   },
   tint: modifier("tint"),
 }));
-mockMobileModule("expo-glass-effect", () => ({
-  GlassView: nativeContainer,
-  isLiquidGlassAvailable: () => false,
-}));
 mockLocalModule("@/components/ui/sf-symbol", "apps/mobile/src/components/ui/sf-symbol", () => ({
   SFSymbol: ({ name }: { name: string }) => createElement("span", { "data-system-name": name }),
 }));

@@ -10,13 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use cowork_config::sync::Mutex;
 use cowork_server::http_fs::{handle_fs_rename_with_listener, handle_fs_trash_with_listener};
 use cowork_server::workspace_file_monitor::{
     WorkspaceFileChangeEvent, WorkspaceFileChangeKind, WorkspaceFileChangeMonitor,
 };
 use cowork_server::{ServerOptions, start_server};
 use futures_util::{SinkExt, StreamExt};
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;

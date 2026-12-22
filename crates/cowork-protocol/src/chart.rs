@@ -1,37 +1,49 @@
-//! Interactive visualization data. The desktop only reads this inert payload,
-//! never the surrounding markup or scripts of the portable document.
+//! Native interactive chart specification shared between inline GenUI blocks and clients.
 use serde::{Deserialize, Serialize};
 
-pub const DATA_START: &str = r#"<script id="cowork-chart" type="application/json">"#;
-pub const DATA_END: &str = "</script>";
-
-pub fn path(id: &str) -> Option<String> {
-    super::visualization_path(id).map(|_| format!("visualizations/{id}.html"))
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Line,
+    #[default]
     Bar,
+    #[serde(
+        rename = "horizontal",
+        alias = "hbar",
+        alias = "horizontalBar",
+        alias = "horizontal_bar",
+        alias = "horizontal-bar"
+    )]
+    HorizontalBar,
+    Area,
+    #[serde(
+        rename = "stacked",
+        alias = "stackedBar",
+        alias = "stacked_bar",
+        alias = "stacked-bar"
+    )]
+    Stacked,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Series {
     pub name: String,
     pub values: Vec<f64>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Chart {
+    #[serde(default)]
     pub title: String,
+    #[serde(default)]
     pub kind: Kind,
     #[serde(default)]
     pub unit: String,
     pub labels: Vec<String>,
     pub series: Vec<Series>,
+    #[serde(default)]
     pub target: Option<f64>,
 }
 
@@ -40,7 +52,9 @@ impl Chart {
         let label = |s: &str, n| {
             !s.trim().is_empty() && s.chars().count() <= n && !s.contains(char::is_control)
         };
-        if !label(&self.title, 100) || (!self.unit.is_empty() && !label(&self.unit, 16)) {
+        if (!self.title.is_empty() && !label(&self.title, 100))
+            || (!self.unit.is_empty() && !label(&self.unit, 16))
+        {
             return Err(
                 "Use a chart title of 1–100 characters and an optional unit of up to 16 characters"
                     .into(),
@@ -94,23 +108,6 @@ impl Chart {
         }
         (lo, hi)
     }
-
-    pub fn data_element(&self) -> String {
-        let json = serde_json::to_string(self)
-            .expect("serializable chart")
-            .replace('&', "\\u0026")
-            .replace('<', "\\u003c")
-            .replace('>', "\\u003e");
-        format!("{DATA_START}{json}{DATA_END}")
-    }
-
-    pub fn from_document(bytes: &[u8]) -> Option<Self> {
-        let (_, rest) = std::str::from_utf8(bytes).ok()?.split_once(DATA_START)?;
-        let (json, _) = rest.split_once(DATA_END)?;
-        let chart: Self = serde_json::from_str(json).ok()?;
-        chart.validate().ok()?;
-        Some(chart)
-    }
 }
 
 pub fn tick(v: f64) -> String {
@@ -133,4 +130,48 @@ pub fn tick(v: f64) -> String {
         "{}{unit}",
         formatted.trim_end_matches('0').trim_end_matches('.')
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chart_allows_omitted_title_and_horizontal_bar_aliases() {
+        for alias in [
+            "horizontal",
+            "hbar",
+            "horizontalBar",
+            "horizontal_bar",
+            "horizontal-bar",
+        ] {
+            let raw = format!(
+                r#"{{"kind":"{alias}","labels":["A","B"],"series":[{{"name":"S","values":[1,2]}}]}}"#
+            );
+            let chart: Chart = serde_json::from_str(&raw).expect(alias);
+            assert_eq!(chart.title, "");
+            assert_eq!(chart.kind, Kind::HorizontalBar);
+            assert!(chart.validate().is_ok(), "{alias}: {:?}", chart.validate());
+        }
+        let whitespace_title: Chart = serde_json::from_str(
+            r#"{"title":"   ","labels":["A"],"series":[{"name":"S","values":[1]}]}"#,
+        )
+        .unwrap();
+        assert!(whitespace_title.validate().is_err());
+
+        for (raw_kind, expected) in [
+            ("area", Kind::Area),
+            ("stacked", Kind::Stacked),
+            ("stackedBar", Kind::Stacked),
+            ("stacked_bar", Kind::Stacked),
+            ("stacked-bar", Kind::Stacked),
+        ] {
+            let raw = format!(
+                r#"{{"kind":"{raw_kind}","labels":["A","B"],"series":[{{"name":"S","values":[1,2]}}]}}"#
+            );
+            let chart: Chart = serde_json::from_str(&raw).expect(raw_kind);
+            assert_eq!(chart.kind, expected);
+            assert!(chart.validate().is_ok());
+        }
+    }
 }

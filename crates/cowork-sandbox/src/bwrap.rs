@@ -478,6 +478,7 @@ fn push_read_deny_masks(
     // First overlay `.cowork` parent directories that have at least one missing/dangling
     // read-denied child so future credential files created mid-command cannot appear in the
     // container, while preserving pre-existing non-denied siblings (e.g. `skills`, `plugins`).
+    let mut masked: Vec<PathBuf> = Vec::new();
     let mut overlaid_parents: Vec<PathBuf> = Vec::new();
     for parent in missing_cowork_parents {
         if overlaid_parents.iter().any(|m| parent.starts_with(m)) {
@@ -486,25 +487,30 @@ fn push_read_deny_masks(
         let parent_str = parent.to_string_lossy().into_owned();
         args.extend(["--tmpfs".to_owned(), parent_str.clone()]);
 
+        let mut rebound_children: HashSet<PathBuf> = HashSet::new();
         if !custom_predicates && let Ok(rd) = std::fs::read_dir(&parent) {
             let mut safe_children: Vec<PathBuf> = Vec::new();
             for entry in rd.flatten() {
                 let child = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&child) else {
+                    continue;
+                };
+                let is_symlink = meta.file_type().is_symlink();
+                // Skip dangling symlinks.
+                if is_symlink && !child.exists() {
+                    continue;
+                }
                 let child_canon = canonicalize_sync(&child);
+                // Also skip symlink children pointing to an ancestor of any read-denied root so
+                // `--ro-bind-try` cannot alias-mount a directory like `<home>` inside `.cowork`.
                 let is_denied = all_denied_normalized.iter().any(|d| {
                     child == *d
                         || child.starts_with(d)
                         || child_canon == *d
                         || child_canon.starts_with(d)
+                        || (is_symlink && (d.starts_with(&child_canon) || d.starts_with(&child)))
                 });
                 if is_denied {
-                    continue;
-                }
-                // Skip symlinks pointing to unreadable/denied targets or dangling links.
-                if let Ok(meta) = std::fs::symlink_metadata(&child)
-                    && meta.file_type().is_symlink()
-                    && !child.exists()
-                {
                     continue;
                 }
                 safe_children.push(child);
@@ -513,33 +519,39 @@ fn push_read_deny_masks(
             for child in safe_children {
                 let child_str = child.to_string_lossy().into_owned();
                 args.extend(["--ro-bind-try".to_owned(), child_str.clone(), child_str]);
+                rebound_children.insert(child);
             }
         }
 
-        // Also explicitly mount empty ro-tmpfs / /dev/null on any existing denied child under
-        // this overlaid `.cowork` parent (mounted inside the writable tmpfs before `--remount-ro`)
-        // so callers and tests observe explicit child masks alongside the sealed parent tmpfs.
+        // Explicitly mask existing denied entries under this overlaid `.cowork` parent (mounted
+        // after re-binding `safe_children` and before `--remount-ro`, ancestors first because
+        // `existing_targets` is sorted by depth): direct children are always explicitly masked so
+        // callers and tests observe them alongside the sealed parent tmpfs, while nested entries
+        // (depth >= 2) are masked when their immediate child under `parent` was re-bound and
+        // skipped when that child was omitted.
         for target in &existing_targets {
-            if target.parent() == Some(parent.as_path()) {
-                let target_str = target.to_string_lossy().into_owned();
-                if is_dir_fn(target) {
-                    args.extend([
-                        "--tmpfs".to_owned(),
-                        target_str.clone(),
-                        "--remount-ro".to_owned(),
-                        target_str,
-                    ]);
-                } else {
-                    args.extend(["--ro-bind".to_owned(), "/dev/null".to_owned(), target_str]);
-                }
+            let Ok(rel) = target.strip_prefix(&parent) else {
+                continue;
+            };
+            let mut comps = rel.components();
+            let Some(Component::Normal(first)) = comps.next() else {
+                continue;
+            };
+            let is_direct_child = comps.next().is_none();
+            if !is_direct_child && !rebound_children.contains(&parent.join(first)) {
+                continue;
             }
+            if masked.iter().any(|m| target.starts_with(m)) {
+                continue;
+            }
+            push_single_read_deny_mask(args, target, is_dir_fn);
+            masked.push(target.clone());
         }
 
         args.extend(["--remount-ro".to_owned(), parent_str]);
         overlaid_parents.push(parent);
     }
 
-    let mut masked: Vec<PathBuf> = Vec::new();
     for target in existing_targets {
         if overlaid_parents
             .iter()
@@ -550,18 +562,26 @@ fn push_read_deny_masks(
         if masked.iter().any(|m| target.starts_with(m)) {
             continue;
         }
-        let target_str = target.to_string_lossy().into_owned();
-        if is_dir_fn(&target) {
-            args.extend([
-                "--tmpfs".to_owned(),
-                target_str.clone(),
-                "--remount-ro".to_owned(),
-                target_str,
-            ]);
-        } else {
-            args.extend(["--ro-bind".to_owned(), "/dev/null".to_owned(), target_str]);
-        }
+        push_single_read_deny_mask(args, &target, is_dir_fn);
         masked.push(target);
+    }
+}
+
+fn push_single_read_deny_mask(
+    args: &mut Vec<String>,
+    target: &Path,
+    is_dir_fn: &dyn Fn(&Path) -> bool,
+) {
+    let target_str = target.to_string_lossy().into_owned();
+    if is_dir_fn(target) {
+        args.extend([
+            "--tmpfs".to_owned(),
+            target_str.clone(),
+            "--remount-ro".to_owned(),
+            target_str,
+        ]);
+    } else {
+        args.extend(["--ro-bind".to_owned(), "/dev/null".to_owned(), target_str]);
     }
 }
 
@@ -775,6 +795,178 @@ mod tests {
                 .iter()
                 .any(|a| a.replace('\\', "/").contains("/tmp/ws-b")),
             "unrelated /tmp/ws-b must not appear in bwrap args: {:?}",
+            cmd.args
+        );
+    }
+
+    fn arg_pos(args: &[String], window: &[&str]) -> usize {
+        args.windows(window.len())
+            .position(|w| w.iter().zip(window).all(|(a, b)| a == b))
+            .unwrap_or_else(|| panic!("expected {window:?} in bwrap args: {args:?}"))
+    }
+
+    #[test]
+    fn overlay_masks_nested_denied_paths_and_skips_unrebound_ancestors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonicalize_sync(tmp.path());
+        let home = root.join("home");
+        let cowork = home.join(".cowork");
+        let skills = cowork.join("skills");
+        let secret_dir = skills.join("nested").join("secret_dir");
+        let secret_leaf = secret_dir.join("leaf.txt");
+        let token_file = skills.join("token.json");
+        let auth_dir = cowork.join("auth");
+        let auth_inner = auth_dir.join("inner.json");
+        let missing_pairing = cowork.join("mobile-pairing");
+
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        std::fs::write(&secret_leaf, "leaf").unwrap();
+        std::fs::write(&token_file, "token").unwrap();
+        std::fs::create_dir_all(&auth_dir).unwrap();
+        std::fs::write(&auth_inner, "inner").unwrap();
+
+        let denied = [
+            missing_pairing.clone(),
+            secret_leaf.clone(),
+            auth_inner.clone(),
+            secret_dir.clone(),
+            auth_dir.clone(),
+            token_file.clone(),
+        ];
+        let cmd = build_bwrap_command(
+            Path::new("/usr/bin/bwrap"),
+            &SandboxCommand::new("/bin/true", Vec::<String>::new()),
+            &SandboxPolicy::ReadOnly { network: true },
+            &home,
+            BwrapBuildOptions {
+                sandbox_exec_path: Some(Path::new("/opt/cowork/bin/cowork-server")),
+                read_denied_roots: &denied,
+                ..Default::default()
+            },
+        );
+
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let cowork_s = s(&cowork);
+        let skills_s = s(&skills);
+        let secret_dir_s = s(&secret_dir);
+        let token_s = s(&token_file);
+        let auth_s = s(&auth_dir);
+
+        let tmpfs_pos = arg_pos(&cmd.args, &["--tmpfs", &cowork_s]);
+        let skills_pos = arg_pos(&cmd.args, &["--ro-bind-try", &skills_s, &skills_s]);
+        let secret_pos = arg_pos(
+            &cmd.args,
+            &["--tmpfs", &secret_dir_s, "--remount-ro", &secret_dir_s],
+        );
+        let token_pos = arg_pos(&cmd.args, &["--ro-bind", "/dev/null", &token_s]);
+        let remount_pos = arg_pos(&cmd.args, &["--remount-ro", &cowork_s]);
+
+        assert!(tmpfs_pos < skills_pos, "{:?}", cmd.args);
+        assert!(
+            skills_pos < secret_pos && secret_pos < remount_pos,
+            "{:?}",
+            cmd.args
+        );
+        assert!(
+            skills_pos < token_pos && token_pos < remount_pos,
+            "{:?}",
+            cmd.args
+        );
+
+        assert_eq!(
+            cmd.args
+                .windows(4)
+                .filter(|w| *w == ["--tmpfs", auth_s.as_str(), "--remount-ro", auth_s.as_str()])
+                .count(),
+            1,
+            "{:?}",
+            cmd.args
+        );
+        assert!(
+            !cmd.args
+                .windows(3)
+                .any(|w| w == ["--ro-bind-try", auth_s.as_str(), auth_s.as_str()]),
+            "{:?}",
+            cmd.args
+        );
+        for omitted in [&secret_leaf, &auth_inner, &missing_pairing] {
+            assert!(
+                !cmd.args.contains(&s(omitted)),
+                "omitted path {omitted:?} must not appear in args: {:?}",
+                cmd.args
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overlay_skips_symlink_children_pointing_to_denied_ancestors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonicalize_sync(tmp.path());
+        let home = root.join("home");
+        let cowork = home.join(".cowork");
+        let skills = cowork.join("skills");
+        let nested_secret = skills.join("nested").join("secret");
+        let ssh = home.join(".ssh");
+        let benign = home.join("benign");
+
+        std::fs::create_dir_all(&nested_secret).unwrap();
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::create_dir_all(&benign).unwrap();
+        std::fs::write(ssh.join("id_rsa"), "secret").unwrap();
+        std::fs::write(benign.join("ok.txt"), "ok").unwrap();
+
+        let link_home = cowork.join("link_home");
+        let link_skills = cowork.join("link_skills");
+        let link_benign = cowork.join("link_benign");
+        let link_dangling = cowork.join("link_dangling");
+        std::os::unix::fs::symlink(&home, &link_home).unwrap();
+        std::os::unix::fs::symlink(&skills, &link_skills).unwrap();
+        std::os::unix::fs::symlink(&benign, &link_benign).unwrap();
+        std::os::unix::fs::symlink(home.join("does-not-exist"), &link_dangling).unwrap();
+
+        let denied = [
+            cowork.join("mobile-pairing"),
+            ssh.clone(),
+            nested_secret.clone(),
+        ];
+        let cmd = build_bwrap_command(
+            Path::new("/usr/bin/bwrap"),
+            &SandboxCommand::new("/bin/true", Vec::<String>::new()),
+            &SandboxPolicy::ReadOnly { network: true },
+            &home,
+            BwrapBuildOptions {
+                sandbox_exec_path: Some(Path::new("/opt/cowork/bin/cowork-server")),
+                read_denied_roots: &denied,
+                ..Default::default()
+            },
+        );
+
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        for skipped in [&link_home, &link_skills, &link_dangling] {
+            assert!(
+                !cmd.args.contains(&s(skipped)),
+                "symlink {skipped:?} must not be re-bound: {:?}",
+                cmd.args
+            );
+        }
+        let link_benign_s = s(&link_benign);
+        let skills_s = s(&skills);
+        let nested_s = s(&nested_secret);
+        let cowork_s = s(&cowork);
+        arg_pos(
+            &cmd.args,
+            &["--ro-bind-try", &link_benign_s, &link_benign_s],
+        );
+        let skills_pos = arg_pos(&cmd.args, &["--ro-bind-try", &skills_s, &skills_s]);
+        let nested_pos = arg_pos(
+            &cmd.args,
+            &["--tmpfs", &nested_s, "--remount-ro", &nested_s],
+        );
+        let remount_pos = arg_pos(&cmd.args, &["--remount-ro", &cowork_s]);
+        assert!(
+            skills_pos < nested_pos && nested_pos < remount_pos,
+            "{:?}",
             cmd.args
         );
     }

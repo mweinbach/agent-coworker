@@ -49,12 +49,14 @@ pub fn format_estimated_cost(cost: Option<f64>) -> String {
     }
 }
 
-/// Adds `cost` into a running estimate. An unpriced entry (`None`) makes the whole sum
-/// unknown: showing only the priced part would understate spend as if the rest were free.
+/// Adds `cost` into a running estimate. An unpriced, non-finite, or overflowing entry makes the
+/// whole sum unknown: showing only the priced part would understate spend as if the rest were free.
 fn add_cost(acc: &mut Option<f64>, cost: Option<f64>) {
     *acc = match (*acc, cost) {
-        (Some(total), Some(c)) if c.is_finite() => Some(total + c),
-        (Some(total), Some(_)) => Some(total),
+        (Some(total), Some(c)) if total.is_finite() && c.is_finite() => {
+            let sum = total + c;
+            sum.is_finite().then_some(sum)
+        }
         _ => None,
     };
 }
@@ -1053,4 +1055,38 @@ fn build_workspaces_section(s: &AppState, k: &Kit, t: &ThemeTokens) -> El {
         }
     }
     section.build(k, t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::add_cost;
+
+    #[test]
+    fn add_cost_sums_finite_values_and_propagates_unknown_for_invalid_or_overflow() {
+        let mut acc = Some(1.0);
+        add_cost(&mut acc, Some(0.5));
+        assert_eq!(acc, Some(1.5));
+
+        let mut none_acc = Some(1.0);
+        add_cost(&mut none_acc, None);
+        assert_eq!(none_acc, None);
+
+        let mut already_none = None;
+        add_cost(&mut already_none, Some(1.0));
+        assert_eq!(already_none, None);
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut acc_bad = Some(1.0);
+            add_cost(&mut acc_bad, Some(bad));
+            assert_eq!(acc_bad, None);
+
+            let mut bad_start = Some(bad);
+            add_cost(&mut bad_start, Some(1.0));
+            assert_eq!(bad_start, None);
+        }
+
+        let mut overflow = Some(f64::MAX);
+        add_cost(&mut overflow, Some(f64::MAX));
+        assert_eq!(overflow, None);
+    }
 }

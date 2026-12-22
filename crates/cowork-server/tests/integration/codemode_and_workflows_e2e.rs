@@ -244,8 +244,8 @@ async fn websocket_codemode_and_deep_research_workflow_with_journal_resume_e2e()
     // Shared counters for child LLM requests and 1-turn JSON Schema repair verification!
     let child_llm_calls = Arc::new(AtomicUsize::new(0));
     let plan_attempts = Arc::new(AtomicUsize::new(0));
-    let last_run_id_slot: Arc<parking_lot::Mutex<Option<String>>> =
-        Arc::new(parking_lot::Mutex::new(None));
+    let last_run_id_slot: Arc<cowork_config::sync::Mutex<Option<String>>> =
+        Arc::new(cowork_config::sync::Mutex::new(None));
 
     let child_calls_ref = Arc::clone(&child_llm_calls);
     let plan_attempts_ref = Arc::clone(&plan_attempts);

@@ -36,6 +36,7 @@ import {
   type McpUpsertServer,
   useMcpStore,
 } from "@/features/cowork/mcpStore";
+import { getOfflineCacheScope } from "@/features/cowork/offlineCacheStorage";
 import { useWorkspaceStore } from "@/features/cowork/workspaceStore";
 import { usePairingStore } from "@/features/pairing/pairingStore";
 import { isWorkspaceConnectionReady } from "@/features/relay/connectionState";
@@ -46,6 +47,25 @@ function transportSummary(server: McpUpsertServer) {
     return `${server.transport.command}${server.transport.args?.length ? ` ${server.transport.args.join(" ")}` : ""}`;
   }
   return server.transport.url;
+}
+
+function credentialScopeKey(desktopId: string | null, activeWorkspaceCwd: string | null): string {
+  return JSON.stringify([desktopId ?? "", activeWorkspaceCwd ?? ""]);
+}
+
+function mcpServerKey(
+  desktopId: string | null,
+  activeWorkspaceCwd: string | null,
+  server: Pick<McpServerEntry, "name" | "source" | "pluginId" | "pluginScope">,
+): string {
+  return JSON.stringify([
+    desktopId ?? "",
+    activeWorkspaceCwd ?? "",
+    server.source,
+    server.pluginId ?? "",
+    server.pluginScope ?? "",
+    server.name,
+  ]);
 }
 
 export default function McpServersScreen() {
@@ -66,7 +86,15 @@ export default function McpServersScreen() {
   const lastAuthChallenge = useMcpStore((s) => s.lastAuthChallenge);
   const lastAuthResult = useMcpStore((s) => s.lastAuthResult);
   const isConnected = usePairingStore((s) => isWorkspaceConnectionReady(s.connectionState));
+  const connectedDesktopId = usePairingStore((s) => s.connectionState.connectedMacDeviceId);
+  const desktopId = connectedDesktopId ?? getOfflineCacheScope().desktopId;
   const activeWorkspaceCwd = useWorkspaceStore((s) => s.activeWorkspaceCwd);
+  const scopeKey = credentialScopeKey(desktopId, activeWorkspaceCwd);
+  const scopeRef = useRef({ key: scopeKey, version: 0 });
+  if (scopeRef.current.key !== scopeKey) {
+    scopeRef.current = { key: scopeKey, version: scopeRef.current.version + 1 };
+  }
+  const previousScopeKeyRef = useRef(scopeKey);
   const [editorVisible, setEditorVisible] = useState(false);
   const [draft, setDraftState] = useState<McpServerDraft>(emptyDraft);
   const draftRevision = useRef(0);
@@ -90,15 +118,42 @@ export default function McpServersScreen() {
   };
 
   useEffect(() => {
+    if (previousScopeKeyRef.current === scopeKey) {
+      return;
+    }
+    previousScopeKeyRef.current = scopeKey;
+    credentialRequests.current.clear();
+    setApiKeyDrafts({});
+    setOauthCodeDrafts({});
+    setCredentialPending({});
+    draftRevision.current += 1;
+    setEditorVisible(false);
+    setDraftState(emptyDraft());
+    setPreviousName(undefined);
+    setEditingSource(undefined);
+    setLocalError(null);
+    savingRef.current = false;
+    setIsSaving(false);
+  }, [scopeKey]);
+
+  useEffect(() => {
     if (isConnected && activeWorkspaceCwd) {
       void fetchServers();
     }
   }, [isConnected, activeWorkspaceCwd, fetchServers]);
 
   const handleDelete = (name: string, source: EditableMcpServerSource) => {
+    const requestScope = scopeRef.current;
     Alert.alert("Delete MCP server?", `Remove "${name}" from this ${source} configuration?`, [
       { text: "Cancel", style: "cancel" },
-      { text: "Delete", style: "destructive", onPress: () => void deleteServer(name, source) },
+      {
+        text: "Delete",
+        style: "destructive",
+        onPress: () => {
+          if (scopeRef.current !== requestScope) return;
+          void deleteServer(name, source);
+        },
+      },
     ]);
   };
 
@@ -123,22 +178,27 @@ export default function McpServersScreen() {
 
   const saveDraft = async () => {
     if (savingRef.current) return;
+    const requestScope = scopeRef.current;
     savingRef.current = true;
     setIsSaving(true);
     setLocalError(null);
     const revision = draftRevision.current;
     try {
       const saved = await upsertServer(toServerConfig(draft), previousName, editingSource);
+      if (scopeRef.current !== requestScope) return;
       if (!saved || revision !== draftRevision.current) return;
       setEditorVisible(false);
       setDraft(emptyDraft());
       setPreviousName(undefined);
       setEditingSource(undefined);
     } catch (error) {
+      if (scopeRef.current !== requestScope) return;
       setLocalError(error instanceof Error ? error.message : "Could not save this integration.");
     } finally {
-      savingRef.current = false;
-      setIsSaving(false);
+      if (scopeRef.current === requestScope) {
+        savingRef.current = false;
+        setIsSaving(false);
+      }
     }
   };
 
@@ -149,8 +209,10 @@ export default function McpServersScreen() {
       pluginId: server.pluginId,
       pluginScope: server.pluginScope,
     };
-    const key = `${kind}:${name}`;
-    const value = kind === "api-key" ? apiKeyDrafts[name] : oauthCodeDrafts[name];
+    const requestScope = scopeRef.current;
+    const serverKey = mcpServerKey(desktopId, activeWorkspaceCwd, server);
+    const key = `${kind}:${serverKey}`;
+    const value = kind === "api-key" ? apiKeyDrafts[serverKey] : oauthCodeDrafts[serverKey];
     if (credentialRequests.current.has(key) || (kind === "api-key" && !value?.trim())) return;
     credentialRequests.current.add(key);
     setCredentialPending((current) => ({ ...current, [key]: true }));
@@ -160,15 +222,21 @@ export default function McpServersScreen() {
         kind === "api-key"
           ? await setServerApiKey(name, (value ?? "").trim(), lookup)
           : await callbackServer(name, value, lookup);
+      if (scopeRef.current !== requestScope) return;
       if (saved) {
         const clearDraft = kind === "api-key" ? setApiKeyDrafts : setOauthCodeDrafts;
-        clearDraft((current) => (current[name] === value ? { ...current, [name]: "" } : current));
+        clearDraft((current) =>
+          current[serverKey] === value ? { ...current, [serverKey]: "" } : current,
+        );
       }
     } catch (error) {
+      if (scopeRef.current !== requestScope) return;
       setLocalError(error instanceof Error ? error.message : "Could not save these credentials.");
     } finally {
-      credentialRequests.current.delete(key);
-      setCredentialPending((current) => ({ ...current, [key]: false }));
+      if (scopeRef.current === requestScope) {
+        credentialRequests.current.delete(key);
+        setCredentialPending((current) => ({ ...current, [key]: false }));
+      }
     }
   };
 
@@ -662,11 +730,14 @@ export default function McpServersScreen() {
       {servers.length > 0 ? (
         <GroupedSection title="Configured servers" footer={`${servers.length} MCP servers`}>
           {servers.map((server, index) => {
+            const serverKey = mcpServerKey(desktopId, activeWorkspaceCwd, server);
+            const apiKeyPending = Boolean(credentialPending[`api-key:${serverKey}`]);
+            const oauthPending = Boolean(credentialPending[`oauth:${serverKey}`]);
             const validation = validationByName[server.name];
             const isLast = index === servers.length - 1;
             return (
               <View
-                key={server.name}
+                key={serverKey}
                 style={{
                   gap: 8,
                   paddingHorizontal: 14,
@@ -727,9 +798,9 @@ export default function McpServersScreen() {
                   <View style={{ gap: 8 }}>
                     <TextInput
                       accessibilityLabel={`API key for ${server.name}`}
-                      value={apiKeyDrafts[server.name] ?? ""}
+                      value={apiKeyDrafts[serverKey] ?? ""}
                       onChangeText={(value) => {
-                        setApiKeyDrafts((state) => ({ ...state, [server.name]: value }));
+                        setApiKeyDrafts((state) => ({ ...state, [serverKey]: value }));
                       }}
                       placeholder="Set API key"
                       placeholderTextColor={theme.textTertiary}
@@ -752,15 +823,10 @@ export default function McpServersScreen() {
                       accessibilityLabel={`Save API key for ${server.name}`}
                       accessibilityRole="button"
                       accessibilityState={{
-                        busy: Boolean(credentialPending[`api-key:${server.name}`]),
-                        disabled:
-                          Boolean(credentialPending[`api-key:${server.name}`]) ||
-                          !apiKeyDrafts[server.name]?.trim(),
+                        busy: apiKeyPending,
+                        disabled: apiKeyPending || !apiKeyDrafts[serverKey]?.trim(),
                       }}
-                      disabled={
-                        Boolean(credentialPending[`api-key:${server.name}`]) ||
-                        !apiKeyDrafts[server.name]?.trim()
-                      }
+                      disabled={apiKeyPending || !apiKeyDrafts[serverKey]?.trim()}
                       onPress={() => {
                         void saveCredential(server, "api-key");
                       }}
@@ -819,9 +885,9 @@ export default function McpServersScreen() {
                         ) : null}
                         <TextInput
                           accessibilityLabel={`OAuth code for ${server.name}`}
-                          value={oauthCodeDrafts[server.name] ?? ""}
+                          value={oauthCodeDrafts[serverKey] ?? ""}
                           onChangeText={(value) => {
-                            setOauthCodeDrafts((state) => ({ ...state, [server.name]: value }));
+                            setOauthCodeDrafts((state) => ({ ...state, [serverKey]: value }));
                           }}
                           placeholder="Paste code if prompted"
                           placeholderTextColor={theme.textTertiary}
@@ -843,10 +909,10 @@ export default function McpServersScreen() {
                           accessibilityLabel={`Submit OAuth code for ${server.name}`}
                           accessibilityRole="button"
                           accessibilityState={{
-                            busy: Boolean(credentialPending[`oauth:${server.name}`]),
-                            disabled: Boolean(credentialPending[`oauth:${server.name}`]),
+                            busy: oauthPending,
+                            disabled: oauthPending,
                           }}
-                          disabled={Boolean(credentialPending[`oauth:${server.name}`])}
+                          disabled={oauthPending}
                           onPress={() => {
                             void saveCredential(server, "oauth");
                           }}

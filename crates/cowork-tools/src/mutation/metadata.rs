@@ -45,30 +45,132 @@ pub(super) fn preserve(_source: &File, _stage: &File) -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn copy_linux_xattrs(source: &File, stage: &File) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    use xattr::FileExt;
+    use std::ffi::{CStr, CString, c_void};
+    use std::os::fd::AsRawFd;
+    use std::ptr;
 
-    let attrs = match source.list_xattr() {
+    const MAX_XATTR_RETRIES: usize = 8;
+
+    fn list_xattrs(fd: libc::c_int) -> io::Result<Vec<CString>> {
+        for _ in 0..MAX_XATTR_RETRIES {
+            // SAFETY: `fd` is a live descriptor; null pointer with size 0 queries the byte length.
+            let len = unsafe { libc::flistxattr(fd, ptr::null_mut(), 0) };
+            if len < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if len == 0 {
+                return Ok(Vec::new());
+            }
+            let mut buf = vec![0u8; len as usize];
+            // SAFETY: `fd` is live and `buf` is valid for `buf.len()` writable bytes.
+            let n = unsafe { libc::flistxattr(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n >= 0 {
+                buf.truncate(n as usize);
+                return buf
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        CString::new(s).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+                    })
+                    .collect();
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ERANGE) {
+                return Err(err);
+            }
+        }
+        Err(io::Error::from_raw_os_error(libc::ERANGE))
+    }
+
+    fn get_xattr(fd: libc::c_int, name: &CStr) -> io::Result<Option<Vec<u8>>> {
+        for _ in 0..MAX_XATTR_RETRIES {
+            // SAFETY: `fd` is live, `name` is NUL-terminated, and size 0 queries the byte length.
+            let len = unsafe { libc::fgetxattr(fd, name.as_ptr(), ptr::null_mut(), 0) };
+            if len < 0 {
+                let err = io::Error::last_os_error();
+                return if err.raw_os_error() == Some(libc::ENODATA) {
+                    Ok(None)
+                } else {
+                    Err(err)
+                };
+            }
+            if len == 0 {
+                return Ok(Some(Vec::new()));
+            }
+            let mut buf = vec![0u8; len as usize];
+            // SAFETY: `fd` is live, `name` is NUL-terminated, and `buf` holds `buf.len()` bytes.
+            let n = unsafe {
+                libc::fgetxattr(
+                    fd,
+                    name.as_ptr(),
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    buf.len(),
+                )
+            };
+            if n >= 0 {
+                buf.truncate(n as usize);
+                return Ok(Some(buf));
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENODATA) {
+                return Ok(None);
+            }
+            if err.raw_os_error() != Some(libc::ERANGE) {
+                return Err(err);
+            }
+        }
+        Err(io::Error::from_raw_os_error(libc::ERANGE))
+    }
+
+    fn set_xattr(fd: libc::c_int, name: &CStr, value: &[u8]) -> io::Result<()> {
+        // SAFETY: `fd` is live, `name` is NUL-terminated, and `value` is valid for `value.len()` bytes.
+        let rc = unsafe {
+            libc::fsetxattr(
+                fd,
+                name.as_ptr(),
+                value.as_ptr().cast::<c_void>(),
+                value.len(),
+                0,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    fn remove_xattr(fd: libc::c_int, name: &CStr) -> io::Result<()> {
+        // SAFETY: `fd` is live and `name` is NUL-terminated.
+        if unsafe { libc::fremovexattr(fd, name.as_ptr()) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    let (src_fd, dst_fd) = (source.as_raw_fd(), stage.as_raw_fd());
+    let attrs = match list_xattrs(src_fd) {
         Ok(attrs) => attrs,
         Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => return Ok(()),
         Err(e) => return Err(e),
     };
-    const ACCESS_ACL: &str = "system.posix_acl_access";
+    const ACCESS_ACL: &CStr = c"system.posix_acl_access";
     // POSIX ACLs are stored as xattrs. A default ACL on the parent may have given the
     // stage an access ACL that the original explicitly lacked.
-    let acl = |file: &File| match file.get_xattr(ACCESS_ACL) {
+    let acl = |fd: libc::c_int| match get_xattr(fd, ACCESS_ACL) {
         Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => Ok(None),
         result => result,
     };
-    let desired = acl(source)?;
-    if desired != acl(stage)? {
+    let desired = acl(src_fd)?;
+    if desired != acl(dst_fd)? {
         match desired {
-            Some(acl) => stage.set_xattr(ACCESS_ACL, &acl)?,
-            None => stage.remove_xattr(ACCESS_ACL)?,
+            Some(acl) => set_xattr(dst_fd, ACCESS_ACL, &acl)?,
+            None => remove_xattr(dst_fd, ACCESS_ACL)?,
         }
     }
     for name in attrs {
-        if name.as_bytes() == ACCESS_ACL.as_bytes() {
+        if name.as_c_str() == ACCESS_ACL {
             continue;
         }
         if matches!(
@@ -79,12 +181,11 @@ fn copy_linux_xattrs(source: &File, stage: &File) -> io::Result<()> {
                 "refusing to transfer privileges or a signature to changed file contents",
             ));
         }
-        let value = source
-            .get_xattr(&name)?
+        let value = get_xattr(src_fd, &name)?
             .ok_or_else(|| io::Error::other("file attributes changed during mutation"))?;
         // An automatically assigned SELinux label may already be correct, but not settable.
-        if stage.get_xattr(&name)?.as_ref() != Some(&value) {
-            stage.set_xattr(name, &value)?;
+        if get_xattr(dst_fd, &name)?.as_ref() != Some(&value) {
+            set_xattr(dst_fd, &name, &value)?;
         }
     }
     Ok(())

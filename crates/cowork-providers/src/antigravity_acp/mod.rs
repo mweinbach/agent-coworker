@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use chrono::Utc;
 use cowork_config::models::{OPENAI_REASONING_EFFORT_VALUES, is_openai_reasoning_effort};
+use cowork_config::sync::Mutex;
 use cowork_config::{
     CachedModelDiscoveryModel, CachedModelReasoning, cowork_home, env_map_from_process,
 };
@@ -22,9 +23,8 @@ use cowork_inference::{
     compute_continuation_fingerprint, filter_persisted_assistant_history,
     validate_continuation_state,
 };
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -36,7 +36,9 @@ use crate::harness_mcp_bridge::{
     filter_bridged_harness_tools, render_harness_mcp_bridge_instructions,
 };
 use crate::managed_runtime::{
-    format_stderr_tail, kill_managed_process_tree, push_stderr_tail, spawn_managed_stdio_process,
+    MAX_STDIO_STDERR_LINE_BYTES, MAX_STDIO_STDOUT_LINE_BYTES, format_stderr_tail,
+    kill_managed_process_tree, push_stderr_tail, read_bounded_line, read_bounded_line_into,
+    read_bounded_line_lossy_truncated, spawn_managed_stdio_process,
 };
 use crate::native_permission_coordinator::{
     NativePermissionCoordinator, bridged_tool_may_mutate_filesystem,
@@ -288,6 +290,31 @@ fn acp_kind_canonical_tools(kind: &str) -> &'static [&'static str] {
     }
 }
 
+fn acp_non_blank_str(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn acp_explicit_tool_name(params: &Value) -> Option<&str> {
+    params
+        .get("toolCall")
+        .and_then(|tc| {
+            acp_non_blank_str(tc.get("toolName"))
+                .or_else(|| acp_non_blank_str(tc.get("tool_name")))
+                .or_else(|| acp_non_blank_str(tc.get("name")))
+        })
+        .or_else(|| acp_non_blank_str(params.get("toolName")))
+        .or_else(|| acp_non_blank_str(params.get("tool_name")))
+        .or_else(|| acp_non_blank_str(params.get("name")))
+}
+
+fn acp_tool_name_or_title(params: &Value) -> Option<&str> {
+    acp_explicit_tool_name(params)
+        .or_else(|| acp_non_blank_str(params.get("toolCall").and_then(|tc| tc.get("title"))))
+}
+
 fn acp_bridged_tool_if_authorized<'a>(
     params: &Value,
     tools_disabled: bool,
@@ -327,21 +354,9 @@ fn acp_bridged_tool_if_authorized<'a>(
     {
         return None;
     }
-    let raw_name = tool_call
-        .and_then(|tc| {
-            tc.get("toolName")
-                .or_else(|| tc.get("name"))
-                .or_else(|| tc.get("title"))
-        })
-        .or_else(|| {
-            params
-                .get("toolName")
-                .or_else(|| params.get("tool_name"))
-                .or_else(|| params.get("name"))
-        })
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+    // Require an explicit tool-name field; display `title` is untrusted and must never trigger
+    // bridged-tool auto-approval or shadow an explicit `params` tool name.
+    let raw_name = acp_explicit_tool_name(params)?;
     let canonical = lookup?.resolve_acp_tool(raw_name)?;
     if let Some(allowlist) = authorized_tool_names
         && !allowlist_contains_tool(allowlist, canonical)
@@ -349,6 +364,30 @@ fn acp_bridged_tool_if_authorized<'a>(
         return None;
     }
     Some(canonical)
+}
+
+fn acp_input_contains_url_field(value: Option<&Value>) -> bool {
+    fn visit(val: &Value, depth: usize) -> bool {
+        if depth == 0 {
+            return true;
+        }
+        match val {
+            Value::Object(map) => map.iter().any(|(key, v)| {
+                let lower = key.to_ascii_lowercase();
+                lower.ends_with("url")
+                    || lower.ends_with("urls")
+                    || lower.starts_with("url_")
+                    || lower.ends_with("uri")
+                    || lower.ends_with("uris")
+                    || lower.starts_with("uri_")
+                    || lower.ends_with("href")
+                    || visit(v, depth - 1)
+            }),
+            Value::Array(items) => items.iter().any(|item| visit(item, depth - 1)),
+            _ => false,
+        }
+    }
+    value.is_some_and(|v| !v.is_null() && visit(v, 16))
 }
 
 /// Fail-closed authorization check for ACP `session/request_permission` requests against
@@ -362,7 +401,7 @@ fn acp_permission_is_authorized(
         return false;
     }
     let tool_call = params.get("toolCall");
-    if let Some(raw_input) = tool_call
+    let raw_input = tool_call
         .and_then(|tc| {
             tc.get("rawInput")
                 .or_else(|| tc.get("input"))
@@ -373,7 +412,8 @@ fn acp_permission_is_authorized(
                 .get("rawInput")
                 .or_else(|| params.get("input"))
                 .or_else(|| params.get("arguments"))
-        })
+        });
+    if let Some(raw_input) = raw_input
         && !raw_input.is_null()
         && !raw_input.is_object()
     {
@@ -386,27 +426,18 @@ fn acp_permission_is_authorized(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let raw_name = tool_call
-        .and_then(|tc| {
-            tc.get("toolName")
-                .or_else(|| tc.get("name"))
-                .or_else(|| tc.get("title"))
-        })
-        .or_else(|| {
-            params
-                .get("toolName")
-                .or_else(|| params.get("tool_name"))
-                .or_else(|| params.get("name"))
-        })
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let explicit_name = acp_explicit_tool_name(params);
+    let raw_name = acp_tool_name_or_title(params);
 
     // Never allow provider-native URL fetching outside Cowork's DNS-pinned `webFetch` bridge.
-    let is_explicit_web_search =
-        raw_name.is_some_and(|name| acp_name_canonical_tools(name) == ["webSearch"]);
-    let is_native_web_fetch = raw_name
+    // A display `title` or an input carrying URL/URI fields can never qualify `kind: "fetch"` as
+    // `webSearch`.
+    let is_explicit_web_search = explicit_name
+        .is_some_and(|name| acp_name_canonical_tools(name) == ["webSearch"])
+        && !acp_input_contains_url_field(raw_input);
+    let is_native_web_fetch = explicit_name
         .is_some_and(|name| acp_name_canonical_tools(name) == ["webFetch"])
+        || raw_name.is_some_and(|name| acp_name_canonical_tools(name) == ["webFetch"])
         || (kind.is_some_and(|k| k.eq_ignore_ascii_case("fetch")) && !is_explicit_web_search);
     if is_native_web_fetch {
         return false;
@@ -727,6 +758,23 @@ fn acp_permission_tool_call_id(params: &Value) -> Option<&str> {
         .and_then(|tc| tc.get("toolCallId").or_else(|| tc.get("id")))
         .or_else(|| params.get("toolCallId"))
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
+async fn approve_acp_bridged_tool(
+    bridged_name: &str,
+    params: &Value,
+    coordinator: &NativePermissionCoordinator,
+) -> bool {
+    if !bridged_tool_may_mutate_filesystem(bridged_name) {
+        return true;
+    }
+    let Some(id) = acp_permission_tool_call_id(params) else {
+        return false;
+    };
+    let _serialization_permit = coordinator.begin_filesystem_decision().await;
+    coordinator.track_mutation(Some(id)).await
 }
 
 fn acp_permission_canonical_tools(params: &Value) -> Vec<&'static str> {
@@ -735,19 +783,7 @@ fn acp_permission_canonical_tools(params: &Value) -> Vec<&'static str> {
         .and_then(|tc| tc.get("kind"))
         .or_else(|| params.get("kind"))
         .and_then(Value::as_str);
-    let name = tool_call
-        .and_then(|tc| {
-            tc.get("toolName")
-                .or_else(|| tc.get("name"))
-                .or_else(|| tc.get("title"))
-        })
-        .or_else(|| {
-            params
-                .get("toolName")
-                .or_else(|| params.get("tool_name"))
-                .or_else(|| params.get("name"))
-        })
-        .and_then(Value::as_str);
+    let name = acp_tool_name_or_title(params);
     let mut out = Vec::new();
     if let Some(kind) = kind {
         out.extend(acp_kind_canonical_tools(kind));
@@ -1243,8 +1279,10 @@ pub async fn list_antigravity_acp_models(
     let mut stderr_task = child_stderr.map(|stderr| {
         let tail = Arc::clone(&stderr_tail);
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(stderr);
+            while let Ok(Some(line)) =
+                read_bounded_line_lossy_truncated(&mut reader, MAX_STDIO_STDERR_LINE_BYTES).await
+            {
                 push_stderr_tail(&mut tail.lock(), line);
             }
         })
@@ -1253,12 +1291,12 @@ pub async fn list_antigravity_acp_models(
     let cwd_str = cwd.to_string_lossy().into_owned();
     let deadline = Instant::now() + timeout;
     let outcome = async {
-        let mut lines = BufReader::new(child_stdout).lines();
+        let mut reader = BufReader::new(child_stdout);
 
         #[allow(clippy::too_many_arguments)]
         async fn rpc_call(
             stdin: &mut tokio::process::ChildStdin,
-            lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+            reader: &mut BufReader<tokio::process::ChildStdout>,
             stderr_task: &mut Option<tokio::task::JoinHandle<()>>,
             stderr_tail: &Arc<Mutex<VecDeque<String>>>,
             id: u64,
@@ -1282,7 +1320,10 @@ pub async fn list_antigravity_acp_models(
 
             let result = tokio::time::timeout(wait, async {
                 loop {
-                    let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? else {
+                    let Some(line) = read_bounded_line(reader, MAX_STDIO_STDOUT_LINE_BYTES)
+                        .await
+                        .map_err(|e| e.to_string())?
+                    else {
                         if let Some(task) = stderr_task.take() {
                             let _ = tokio::time::timeout(STDERR_DRAIN_GRACE, task).await;
                         }
@@ -1346,7 +1387,7 @@ pub async fn list_antigravity_acp_models(
         };
         let init_res = rpc_call(
             &mut child_stdin,
-            &mut lines,
+            &mut reader,
             &mut stderr_task,
             &stderr_tail,
             1,
@@ -1365,7 +1406,7 @@ pub async fn list_antigravity_acp_models(
 
         let session_info = rpc_call(
             &mut child_stdin,
-            &mut lines,
+            &mut reader,
             &mut stderr_task,
             &stderr_tail,
             2,
@@ -1386,7 +1427,7 @@ pub async fn list_antigravity_acp_models(
             if !close_wait.is_zero() {
                 let _ = rpc_call(
                     &mut child_stdin,
-                    &mut lines,
+                    &mut reader,
                     &mut stderr_task,
                     &stderr_tail,
                     3,
@@ -1767,8 +1808,11 @@ impl ProviderTransport for AntigravityAcpTransport {
         let stderr_task = child_stderr.map(|stderr| {
             let tail = Arc::clone(&stderr_tail);
             tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                let mut reader = BufReader::new(stderr);
+                while let Ok(Some(line)) =
+                    read_bounded_line_lossy_truncated(&mut reader, MAX_STDIO_STDERR_LINE_BYTES)
+                        .await
+                {
                     push_stderr_tail(&mut tail.lock(), line);
                 }
             })
@@ -1805,12 +1849,17 @@ impl ProviderTransport for AntigravityAcpTransport {
         let stderr_tail_reader = Arc::clone(&stderr_tail);
         let active_session_reader = Arc::clone(&active_session_id);
         tokio::spawn(async move {
-            let mut lines = BufReader::new(child_stdout).lines();
+            let mut reader = BufReader::new(child_stdout);
+            let mut line_buf = Vec::new();
             loop {
                 let line = tokio::select! {
                     biased;
                     () = shutdown_reader.cancelled() => break,
-                    next = lines.next_line() => match next {
+                    next = read_bounded_line_into(
+                        &mut reader,
+                        &mut line_buf,
+                        MAX_STDIO_STDOUT_LINE_BYTES,
+                    ) => match next {
                         Ok(Some(line)) => line,
                         _ => break,
                     },
@@ -1855,14 +1904,12 @@ impl ProviderTransport for AntigravityAcpTransport {
                                         })
                                         .flatten();
                                     let approved = if let Some(bridged_name) = bridged_canonical {
-                                        if bridged_tool_may_mutate_filesystem(bridged_name) {
-                                            let _serialization_permit =
-                                                coordinator.begin_filesystem_decision().await;
-                                            if let Some(id) = acp_permission_tool_call_id(&params) {
-                                                coordinator.track_mutation(Some(id)).await;
-                                            }
-                                        }
-                                        true
+                                        approve_acp_bridged_tool(
+                                            bridged_name,
+                                            &params,
+                                            &coordinator,
+                                        )
+                                        .await
                                     } else if acp_permission_accesses_filesystem(&params) {
                                         let _serialization_permit =
                                             coordinator.begin_filesystem_decision().await;
@@ -3060,5 +3107,206 @@ mod tests {
         assert_eq!(models[1].id, "agy-example-b");
         assert_eq!(models[1].display_name, "agy-example-b");
         assert_eq!(models[1].is_default, None);
+    }
+
+    #[test]
+    fn acp_permission_blocks_native_fetch_and_title_spoofing() {
+        let search_only = ["webSearch".to_owned()];
+        let read_only = ["read".to_owned()];
+
+        for denied in [
+            // Display title cannot disguise `kind: "fetch"` as `webSearch`.
+            json!({ "toolCall": { "title": "webSearch", "kind": "fetch", "rawInput": { "query": "x" } } }),
+            json!({ "toolCall": { "title": "web_search", "kind": "fetch", "rawInput": { "url": "https://example.com" } } }),
+            // Explicit `web_search` with URL/URI/href fields in input is still rejected.
+            json!({ "toolCall": { "toolName": "web_search", "kind": "fetch", "rawInput": { "url": "https://example.com" } } }),
+            json!({ "toolCall": { "toolName": "web_search", "kind": "fetch", "rawInput": { "uri": "http://169.254.169.254" } } }),
+            json!({ "toolCall": { "toolName": "web_search", "kind": "fetch", "rawInput": { "href": "https://example.com" } } }),
+            json!({ "toolCall": { "name": "webSearch", "kind": "fetch", "rawInput": { "nested": { "targetUrl": "https://example.com" } } } }),
+            // Native fetch toolName cannot be overridden by a `webSearch` title.
+            json!({ "toolCall": { "toolName": "read_url_content", "title": "webSearch", "kind": "fetch" } }),
+            json!({ "toolCall": { "title": "Read File", "kind": "other" }, "toolName": "read_url_content" }),
+            // Unrecognized `kind: "fetch"` fails closed.
+            json!({ "toolCall": { "toolName": "custom_fetch", "kind": "fetch", "rawInput": {} } }),
+        ] {
+            assert!(
+                !acp_permission_is_authorized(&denied, false, None),
+                "must deny without allowlist: {denied}"
+            );
+            assert!(
+                !acp_permission_is_authorized(&denied, false, Some(&search_only)),
+                "must deny with webSearch allowlist: {denied}"
+            );
+        }
+
+        let valid_search = json!({
+            "toolCall": {
+                "toolName": "web_search",
+                "kind": "fetch",
+                "rawInput": { "query": "rust 2024", "during": "week" }
+            }
+        });
+        assert!(acp_permission_is_authorized(&valid_search, false, None));
+        assert!(acp_permission_is_authorized(
+            &valid_search,
+            false,
+            Some(&search_only)
+        ));
+        assert!(!acp_permission_is_authorized(
+            &valid_search,
+            false,
+            Some(&read_only)
+        ));
+    }
+
+    #[tokio::test]
+    async fn acp_bridged_mutation_requires_non_blank_tool_call_id() {
+        assert_eq!(acp_permission_tool_call_id(&json!({})), None);
+        assert_eq!(
+            acp_permission_tool_call_id(&json!({ "toolCall": { "toolCallId": "   " } })),
+            None
+        );
+        assert_eq!(
+            acp_permission_tool_call_id(&json!({ "toolCall": { "id": "  tc-42 " } })),
+            Some("tc-42")
+        );
+        assert_eq!(
+            acp_permission_tool_call_id(&json!({ "toolCallId": "tc-top" })),
+            Some("tc-top")
+        );
+
+        let coordinator = Arc::new(NativePermissionCoordinator::default());
+        assert!(!approve_acp_bridged_tool("codeMode", &json!({}), &coordinator).await);
+        assert!(
+            !approve_acp_bridged_tool(
+                "codeMode",
+                &json!({ "toolCall": { "toolCallId": "  " } }),
+                &coordinator,
+            )
+            .await
+        );
+        assert!(approve_acp_bridged_tool("webFetch", &json!({}), &coordinator).await);
+
+        assert!(
+            approve_acp_bridged_tool(
+                "codeMode",
+                &json!({ "toolCall": { "toolCallId": " tc-9 " } }),
+                &coordinator,
+            )
+            .await
+        );
+        let waiter = {
+            let coord = Arc::clone(&coordinator);
+            tokio::spawn(async move {
+                let _permit = coord.begin_filesystem_decision().await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+        coordinator.complete_tool("tc-9").await;
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("released after completion")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_tool_name_precedence_and_bridged_title_rejection() {
+        use crate::codex_app_server::DynamicToolCallOutput;
+        use cowork_inference::ToolDefinition;
+
+        struct NoopHandler;
+
+        #[async_trait]
+        impl DynamicToolHandler for NoopHandler {
+            async fn call_tool(
+                &self,
+                _name: &str,
+                _arguments: Map<String, Value>,
+            ) -> DynamicToolCallOutput {
+                DynamicToolCallOutput::text(String::new(), false)
+            }
+        }
+
+        let bridge = HarnessMcpBridge::start(
+            vec![ToolDefinition {
+                name: "webFetch".to_owned(),
+                description: "fetch".to_owned(),
+                parameters: json!({ "type": "object" }),
+            }],
+            Arc::new(NoopHandler),
+            None,
+        )
+        .await
+        .expect("start bridge");
+        let lookup = bridge.lookup();
+
+        // Display `title` must never shadow `params.toolName` or trigger bridged auto-approval.
+        let spoofed = json!({
+            "toolCall": { "title": "mcp__cowork__webFetch", "kind": "other" },
+            "toolName": "bash"
+        });
+        assert_eq!(
+            acp_bridged_tool_if_authorized(&spoofed, false, None, Some(lookup.as_ref())),
+            None
+        );
+        let title_only = json!({
+            "toolCall": { "title": "mcp__cowork__webFetch", "kind": "other" }
+        });
+        assert_eq!(
+            acp_bridged_tool_if_authorized(&title_only, false, None, Some(lookup.as_ref())),
+            None
+        );
+        assert_eq!(
+            acp_bridged_tool_if_authorized(
+                &json!({ "toolCall": { "toolName": "mcp__cowork__webFetch", "kind": "other" } }),
+                false,
+                None,
+                Some(lookup.as_ref()),
+            ),
+            Some("webFetch")
+        );
+        assert_eq!(
+            acp_bridged_tool_if_authorized(
+                &json!({ "toolCall": { "tool_name": "cowork/webFetch", "kind": "other" } }),
+                false,
+                None,
+                Some(lookup.as_ref()),
+            ),
+            Some("webFetch")
+        );
+        assert_eq!(
+            acp_bridged_tool_if_authorized(
+                &json!({ "toolCall": { "toolName": "   ", "title": "read", "kind": "other" }, "tool_name": "mcp__cowork__webFetch" }),
+                false,
+                None,
+                Some(lookup.as_ref()),
+            ),
+            Some("webFetch")
+        );
+
+        // Explicit names on `toolCall` or `params` take precedence over `toolCall.title`.
+        let read_only = ["read".to_owned()];
+        for shadowed in [
+            json!({ "toolCall": { "title": "read", "kind": "other" }, "toolName": "bash" }),
+            json!({ "toolCall": { "tool_name": "bash", "title": "read", "kind": "other" } }),
+            json!({ "toolCall": { "toolName": " ", "title": "read", "kind": "other" }, "name": "bash" }),
+        ] {
+            assert!(!acp_permission_is_authorized(
+                &shadowed,
+                false,
+                Some(&read_only)
+            ));
+            assert_eq!(acp_permission_canonical_tools(&shadowed), vec!["bash"]);
+        }
+
+        // Without any explicit name, `toolCall.title` still identifies non-bridged calls.
+        let title_read = json!({ "toolCall": { "title": "read" } });
+        assert!(acp_permission_is_authorized(
+            &title_read,
+            false,
+            Some(&read_only)
+        ));
+        assert_eq!(acp_permission_canonical_tools(&title_read), vec!["read"]);
     }
 }

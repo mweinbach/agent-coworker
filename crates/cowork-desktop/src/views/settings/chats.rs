@@ -12,8 +12,7 @@ use crate::actions::{Action, ChatAction, SettingsAction};
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
 use crate::views::base::{
-    Banner, EmptyState, SettingRow, Tone, filled_select, search_field, secondary_button,
-    status_badge,
+    EmptyState, SettingRow, Tone, filled_select, search_field, secondary_button, status_badge,
 };
 use crate::views::settings::primitives::{
     ConfirmDialogSpec, Section, confirm_dialog, contains_ascii_ci, format_timestamp_friendly,
@@ -45,16 +44,35 @@ fn days_for_retention_label(label: &str) -> u32 {
         .unwrap_or(30)
 }
 
+fn set_retention_days(s: &mut AppState, days: u32) {
+    update_desktop_settings(s, |next| {
+        next.archived_chats_auto_delete_days = days;
+    });
+}
+
+/// Applies an auto-delete period, asking first when it would delete chats right away.
+pub(super) fn choose_retention_days(s: &mut AppState, days: u32) {
+    if s.expired_archived_chat_count(days) > 0 {
+        s.settings_ui.chats_confirm_retention_days = Some(days);
+    } else {
+        set_retention_days(s, days);
+    }
+}
+
+fn chats_phrase(count: usize) -> String {
+    if count == 1 {
+        "1 chat".to_owned()
+    } else {
+        format!("{count} chats")
+    }
+}
+
 /// Renders the Chats (Archived Conversations & Import) settings page.
 pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let active_ws_id = s.resolve_management_workspace_id();
 
     let mut overlays = Vec::new();
     let mut blocks: Vec<El> = Vec::new();
-
-    if let Some(err) = s.settings_mutation_error.as_deref() {
-        blocks.push(Banner::new(Tone::Danger, err).build(k, t));
-    }
 
     // 1. Conversation import section
     let import_section = Section::new()
@@ -103,10 +121,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             })
             .on_choose(|s: &mut AppState, chosen, _tx| {
                 s.settings_ui.open_select_key = None;
-                let days = days_for_retention_label(chosen);
-                update_desktop_settings(s, |next| {
-                    next.archived_chats_auto_delete_days = days;
-                });
+                choose_retention_days(s, days_for_retention_label(chosen));
             }),
         k,
         t,
@@ -115,11 +130,11 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
 
     let retention_section = Section::new()
         .title("Retention")
-        .description("Automatically clean up archived chats after a chosen period.")
+        .description("Delete archived chats for good after a chosen period.")
         .child(
             SettingRow::new("Auto-delete archived chats")
                 .description(
-                    "Applies locally across archived threads older than the selected threshold.",
+                    "Permanently deletes archived chats and their transcripts in every workspace once they have been archived this long.",
                 )
                 .control(retention_select)
                 .build(k, t),
@@ -362,6 +377,34 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             |s| {
                 if let Some(thread_id) = s.settings_ui.chats_confirm_delete_id.take() {
                     s.dispatch(Action::Chat(ChatAction::DeleteThread(thread_id)));
+                }
+            },
+            k,
+            &mut overlays,
+        );
+    }
+
+    if let Some(days) = s.settings_ui.chats_confirm_retention_days {
+        let count = s.expired_archived_chat_count(days);
+        let chats = chats_phrase(count);
+        let were = if count == 1 { "was" } else { "were" };
+        confirm_dialog(
+            ConfirmDialogSpec {
+                key: "chats-confirm-retention-dialog",
+                open: true,
+                title: "Delete older archived chats?",
+                description: format!(
+                    "{chats} {were} archived more than {days} days ago and will be permanently deleted with their transcripts. Chats you archive later are deleted {days} days after that. This cannot be undone."
+                ),
+                confirm_label: "Delete and turn on",
+                danger: true,
+            },
+            |s| {
+                s.settings_ui.chats_confirm_retention_days = None;
+            },
+            |s| {
+                if let Some(days) = s.settings_ui.chats_confirm_retention_days.take() {
+                    set_retention_days(s, days);
                 }
             },
             k,

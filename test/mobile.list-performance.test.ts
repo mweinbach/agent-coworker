@@ -141,6 +141,13 @@ describe("mobile long-list performance contracts", () => {
     expect(invalidated).toBe(1);
   });
 
+  test("Markdown re-renders when its message stops streaming", () => {
+    const props = { text: "```ui\n<Card>" };
+    expect(
+      areMarkdownRevisionPropsEqual({ ...props, streaming: true }, { ...props, streaming: false }),
+    ).toBe(false);
+  });
+
   test("a 1,000-row home fixture is flattened for SectionList", () => {
     const threads = Array.from({ length: MOBILE_LONG_FIXTURE_SIZE }, (_, index) =>
       makeHomeThread(index),

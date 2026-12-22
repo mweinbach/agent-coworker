@@ -44,7 +44,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
 use cowork_config::canonicalize_sync;
 use rune::{App, AppHandle};
 use serde_json::{Map, Value, json};
@@ -165,6 +164,18 @@ pub fn claim_profile_instance() -> bool {
     let env = cowork_config::env_map_from_process();
     let user_data_dir = resolve_desktop_user_data_dir(is_packaged_build(), &env);
     single_instance::claim_for_process(&user_data_dir)
+}
+
+const GENUI_STATE_FILE_NAME: &str = "genui-state.json";
+
+/// Returns the per-profile file used to persist reactive GenUI hook state, or `None` for
+/// headless scene/snapshot runs so they never touch the user's profile.
+pub(crate) fn genui_state_path() -> Option<PathBuf> {
+    if is_headless_invocation() {
+        return None;
+    }
+    let env = cowork_config::env_map_from_process();
+    Some(resolve_desktop_user_data_dir(is_packaged_build(), &env).join(GENUI_STATE_FILE_NAME))
 }
 
 fn shared_window_state_store() -> &'static WindowStateStore {
@@ -414,7 +425,6 @@ pub fn configure_app(app: App<AppState>) -> App<AppState> {
         .on_quit(|state, _tx| {
             flush_window_bounds_for("main");
             on_shutdown(state);
-            crate::views::preview::pdf_gpu::settle();
         })
 }
 
@@ -497,7 +507,7 @@ fn trigger_dev_server_reload(server_manager: &ServerManager) {
     );
     handle.update(move |state, _| {
         for id in ids {
-            state.dispatch(crate::actions::Action::Native(
+            state.dispatch_confirmed(crate::actions::Action::Native(
                 crate::actions::NativeAction::RestartWorkspaceServer(id),
             ));
         }
@@ -711,6 +721,8 @@ struct NativeWorkerContext {
     tray: QuickChatTrayController,
     last_feature_flags: HashMap<String, bool>,
     last_privacy: Option<PrivacyTelemetrySettings>,
+    /// The last write of `state.json` failed, and the UI is showing it.
+    state_save_failing: bool,
     last_emitted_telemetry_status: Option<Value>,
     last_applied_workspace_roots: Vec<(String, String)>,
     watched_explorer_scopes: WatchedExplorerScopes,
@@ -890,6 +902,7 @@ impl NativeWorkerContext {
             tray,
             last_feature_flags: HashMap::new(),
             last_privacy: None,
+            state_save_failing: false,
             last_emitted_telemetry_status: None,
             last_applied_workspace_roots: Vec::new(),
             watched_explorer_scopes: Arc::new(Mutex::new(HashMap::new())),
@@ -1057,9 +1070,18 @@ impl NativeWorkerContext {
                 let saved_core = persistence::core_state_from_document(&doc);
                 runtime_snapshot.workspaces = saved_core.workspaces;
                 runtime_snapshot.workspace_order = saved_core.workspace_order;
+                if std::mem::take(&mut self.state_save_failing) {
+                    (self.emit)(StoreEvent::StateSaveHealth { error: None });
+                }
                 Some(doc)
             }
             Err(err) => {
+                // Saves are frequent: report the failure once, not on every attempt.
+                if !std::mem::replace(&mut self.state_save_failing, true) {
+                    (self.emit)(StoreEvent::StateSaveHealth {
+                        error: Some(err.to_string()),
+                    });
+                }
                 let meta = json!({ "error": err.to_string() });
                 self.logger.write(
                     LocalLogFileName::Server,
@@ -1131,7 +1153,9 @@ impl NativeWorkerContext {
             return Ok(valid);
         }
 
-        if let Some(raw_path) = candidate {
+        if !guard.is_workspace_registered(workspace_id)
+            && let Some(raw_path) = candidate
+        {
             let env = cowork_config::env_map_from_process();
             let home = cowork_config::resolve_home_dir(&env, cowork_config::host_platform());
             let chats_root = cowork_config::get_one_off_chats_root(&home);
@@ -1165,16 +1189,18 @@ impl NativeWorkerContext {
             return Ok(resolved);
         }
 
-        // Allow newly created one-off chat directories strictly inside `~/.cowork/chats`.
-        let env = cowork_config::env_map_from_process();
-        let home = cowork_config::resolve_home_dir(&env, cowork_config::host_platform());
-        let chats_root = cowork_config::get_one_off_chats_root(&home);
-        let lexical = cowork_config::normalize_lexical_path(raw_path);
-        let chats_lexical = cowork_config::normalize_lexical_path(&chats_root);
-        if cowork_config::is_inside(&chats_lexical, &lexical) && lexical != chats_lexical {
-            return guard
-                .approve_one_off_chat_workspace(workspace_id, raw_path, &chats_root)
-                .map_err(|err| err.to_string());
+        if !guard.is_workspace_registered(workspace_id) {
+            // Allow newly created one-off chat directories strictly inside `~/.cowork/chats`.
+            let env = cowork_config::env_map_from_process();
+            let home = cowork_config::resolve_home_dir(&env, cowork_config::host_platform());
+            let chats_root = cowork_config::get_one_off_chats_root(&home);
+            let lexical = cowork_config::normalize_lexical_path(raw_path);
+            let chats_lexical = cowork_config::normalize_lexical_path(&chats_root);
+            if cowork_config::is_inside(&chats_lexical, &lexical) && lexical != chats_lexical {
+                return guard
+                    .approve_one_off_chat_workspace(workspace_id, raw_path, &chats_root)
+                    .map_err(|err| err.to_string());
+            }
         }
 
         Err(
@@ -1603,7 +1629,7 @@ impl NativeWorkerContext {
                                     upload_token: Some(token),
                                 });
                             }
-                            let mut file = {
+                            let file = {
                                 let mut reg =
                                     uploads.lock().unwrap_or_else(|e| e.into_inner());
                                 reg.consume_and_open(&token, &path).map_err(|err| {
@@ -1611,11 +1637,17 @@ impl NativeWorkerContext {
                                 })?
                             };
                             let mut bytes = Vec::new();
-                            file.read_to_end(&mut bytes).map_err(|err| {
-                                format!("Unable to read \"{filename_for_task}\": {err}")
-                            })?;
-                            let content_base64 =
-                                base64::engine::general_purpose::STANDARD.encode(&bytes);
+                            file.take(MAX_COMPOSER_INLINE_BYTES + 1)
+                                .read_to_end(&mut bytes)
+                                .map_err(|err| {
+                                    format!("Unable to read \"{filename_for_task}\": {err}")
+                                })?;
+                            if bytes.len() as u64 > MAX_COMPOSER_INLINE_BYTES {
+                                return Err(format!(
+                                    "\"{filename_for_task}\" changed size while reading and exceeds the 10 MB inline limit. Please attach it again."
+                                ));
+                            }
+                            let content_base64 = data_encoding::BASE64.encode(&bytes);
                             let (data_url, width, height) = if mime_for_task.starts_with("image/") {
                                 let (w, h) = crate::state::probe_image_dimensions(&bytes)
                                     .map(|(w, h)| (Some(w), Some(h)))
@@ -3116,6 +3148,45 @@ mod tests {
             ctx.persistence.load_core_state().unwrap().feature_flags,
             saved.feature_flags
         );
+    }
+
+    #[test]
+    fn a_failing_state_save_is_reported_once_and_cleared_when_a_save_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_data_dir = tmp.path().join("Cowork");
+        let env = HashMap::from([
+            (
+                "HOME".to_string(),
+                tmp.path().join("home").to_string_lossy().into_owned(),
+            ),
+            (
+                persistence::DESKTOP_USER_DATA_DIR_ENV.to_string(),
+                user_data_dir.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let emit: Arc<dyn Fn(StoreEvent) + Send + Sync> = Arc::new(move |ev| {
+            if let StoreEvent::StateSaveHealth { error } = ev {
+                captured.lock().unwrap().push(error.is_some());
+            }
+        });
+        let mut ctx = NativeWorkerContext::initialize_with_env(emit, false, &env, false);
+        let snapshot = PersistedDesktopState::default();
+        ctx.save_persisted_state_with_env(&snapshot, &env);
+        assert!(events.lock().unwrap().is_empty());
+
+        // A file where the data folder belongs makes every write fail.
+        std::fs::rename(&user_data_dir, tmp.path().join("moved")).unwrap();
+        std::fs::write(&user_data_dir, b"").unwrap();
+        ctx.save_persisted_state_with_env(&snapshot, &env);
+        ctx.save_persisted_state_with_env(&snapshot, &env);
+        assert_eq!(*events.lock().unwrap(), [true]);
+
+        std::fs::remove_file(&user_data_dir).unwrap();
+        ctx.save_persisted_state_with_env(&snapshot, &env);
+        ctx.save_persisted_state_with_env(&snapshot, &env);
+        assert_eq!(*events.lock().unwrap(), [true, false]);
     }
 
     #[test]

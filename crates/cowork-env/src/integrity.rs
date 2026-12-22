@@ -1,15 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use cowork_config::canonicalize_sync;
+use cowork_config::sync::{Mutex, RwLock};
 use cowork_sandbox::{host_arch, host_platform};
-use dashmap::DashMap;
-use data_encoding::BASE64;
-use ed25519_dalek::Signature;
-use rayon::prelude::*;
+use data_encoding::{BASE64, HEXLOWER};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha256};
 use walkdir::WalkDir;
@@ -36,9 +37,91 @@ struct VerifiedAttestationRecord {
     tree_state_blake3: String,
 }
 
-fn memory_attestation_cache() -> &'static DashMap<PathBuf, VerifiedAttestationRecord> {
-    static CACHE: OnceLock<DashMap<PathBuf, VerifiedAttestationRecord>> = OnceLock::new();
-    CACHE.get_or_init(DashMap::new)
+fn memory_attestation_cache() -> &'static RwLock<HashMap<PathBuf, VerifiedAttestationRecord>> {
+    static CACHE: OnceLock<RwLock<HashMap<PathBuf, VerifiedAttestationRecord>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Maps `items` across bounded scoped OS threads, preserving input order and stopping early on
+/// the first error.
+pub(crate) fn try_map_parallel<T, U, E, F>(items: &[T], f: F) -> std::result::Result<Vec<U>, E>
+where
+    T: Sync,
+    U: Send,
+    E: Send,
+    F: Fn(&T) -> std::result::Result<U, E> + Sync,
+{
+    let len = items.len();
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let workers = std::thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(len);
+    if workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let first_err: Mutex<Option<E>> = Mutex::new(None);
+    let chunks = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| {
+                let mut local = Vec::new();
+                while !failed.load(Ordering::Acquire) {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= len {
+                        break;
+                    }
+                    match f(&items[idx]) {
+                        Ok(value) => local.push((idx, value)),
+                        Err(err) => {
+                            let mut slot = first_err.lock();
+                            if slot.is_none() {
+                                *slot = Some(err);
+                            }
+                            failed.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| match handle.join() {
+                Ok(chunk) => chunk,
+                Err(payload) => std::panic::resume_unwind(payload),
+            })
+            .collect::<Vec<_>>()
+    });
+
+    if let Some(err) = first_err.into_inner() {
+        return Err(err);
+    }
+    let mut slots: Vec<Option<U>> = (0..len).map(|_| None).collect();
+    for chunk in chunks {
+        for (idx, value) in chunk {
+            slots[idx] = Some(value);
+        }
+    }
+    Ok(slots
+        .into_iter()
+        .map(|slot| slot.expect("every parallel item populated"))
+        .collect())
+}
+
+fn try_for_each_parallel<T, E, F>(items: &[T], f: F) -> std::result::Result<(), E>
+where
+    T: Sync,
+    E: Send,
+    F: Fn(&T) -> std::result::Result<(), E> + Sync,
+{
+    try_map_parallel(items, f).map(|_| ())
 }
 
 pub fn attestation_sidecar_path(runtime_dir: &Path) -> PathBuf {
@@ -47,7 +130,9 @@ pub fn attestation_sidecar_path(runtime_dir: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Verifies a detached `RuntimeSignatureEnvelope` (`Ed25519`) against `TrustedKeyRing`.
+/// Verifies a detached `RuntimeSignatureEnvelope` (`Ed25519`) against `TrustedKeyRing` using
+/// `aws-lc-rs` (RFC 8032 §5.1.7: canonical `S < L`, canonical `R` re-encoding, non-cofactored
+/// verification, and curve-point check on the trusted public key).
 pub fn verify_ed25519_envelope(
     raw_manifest_bytes: &[u8],
     envelope: &RuntimeSignatureEnvelope,
@@ -77,9 +162,18 @@ pub fn verify_ed25519_envelope(
     let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
         EnvError::Signature("Invalid Ed25519 signature byte length (expected 64)".to_owned())
     })?;
-    let signature = Signature::from_bytes(&sig_arr);
-    verifying_key
-        .verify_strict(raw_manifest_bytes, &signature)
+    let sig_r: &[u8; 32] = sig_arr[..32]
+        .try_into()
+        .expect("64-byte signature always starts with 32-byte R");
+    if crate::manifest::is_non_canonical_or_small_order_ed25519_point(verifying_key)
+        || crate::manifest::is_non_canonical_or_small_order_ed25519_point(sig_r)
+    {
+        return Err(EnvError::Signature(
+            "Ed25519 signature check failed: non-canonical or small-order point".to_owned(),
+        ));
+    }
+    UnparsedPublicKey::new(&ED25519, verifying_key.as_slice())
+        .verify(raw_manifest_bytes, &sig_arr)
         .map_err(|e| EnvError::Signature(format!("Ed25519 signature check failed: {e}")))
 }
 
@@ -103,7 +197,7 @@ pub fn hash_regular_file(path: &Path) -> Result<(String, String, u64)> {
         total += n as u64;
     }
     Ok((
-        hex::encode(sha.finalize()),
+        HEXLOWER.encode(&sha.finalize()),
         b3.finalize().to_hex().to_string(),
         total,
     ))
@@ -111,7 +205,7 @@ pub fn hash_regular_file(path: &Path) -> Result<(String, String, u64)> {
 
 /// Computes `(sha256_hex, blake3_hex, byte_len)` over UTF-8 bytes.
 pub fn hash_bytes_dual(bytes: &[u8]) -> (String, String, u64) {
-    let sha = hex::encode(Sha256::digest(bytes));
+    let sha = HEXLOWER.encode(&Sha256::digest(bytes));
     let b3 = blake3::hash(bytes).to_hex().to_string();
     (sha, b3, bytes.len() as u64)
 }
@@ -240,8 +334,8 @@ pub fn verify_integrity_tree_parallel(
         }
     }
 
-    // Parallel verification across CPU cores via `rayon`.
-    files.par_iter().try_for_each(|entry| -> Result<()> {
+    // Parallel verification across CPU cores using bounded scoped threads.
+    try_for_each_parallel(files, |entry| -> Result<()> {
         let full_path = root_dir.join(&entry.path);
         let meta = std::fs::symlink_metadata(&full_path).map_err(|source| EnvError::IoPath {
             path: full_path.clone(),
@@ -359,9 +453,8 @@ pub fn compute_tree_state_digest_parallel(root_dir: &Path) -> Result<String> {
         paths.push((rel, de.path().to_path_buf()));
     }
 
-    let mut records: Vec<(String, String)> = paths
-        .par_iter()
-        .map(|(rel, p)| -> Result<(String, String)> {
+    let mut records: Vec<(String, String)> =
+        try_map_parallel(&paths, |(rel, p)| -> Result<(String, String)> {
             let meta = std::fs::symlink_metadata(p)?;
             let ft = meta.file_type();
             let kind = if ft.is_symlink() {
@@ -421,8 +514,7 @@ pub fn compute_tree_state_digest_parallel(root_dir: &Path) -> Result<String> {
                 }
             };
             Ok((rel.clone(), stat_line))
-        })
-        .collect::<Result<Vec<_>>>()?;
+        })?;
 
     records.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -514,7 +606,7 @@ fn symlink_target_fingerprint(link: &Path) -> Result<String> {
         path: link.to_path_buf(),
         source,
     })?;
-    Ok(hex::encode(target.as_os_str().as_encoded_bytes()))
+    Ok(HEXLOWER.encode(target.as_os_str().as_encoded_bytes()))
 }
 
 /// Seals a verified runtime directory tree read-only (`0555` on executables/dirs, `0444` on files).
@@ -603,7 +695,9 @@ pub fn unseal_tree_for_removal(root_dir: &Path) -> Result<()> {
 
 /// Unseals and deletes an installed or staging runtime directory and its attestation sidecar.
 pub fn remove_sealed_tree(root_dir: &Path) -> Result<()> {
-    memory_attestation_cache().remove(&canonicalize_sync(root_dir));
+    memory_attestation_cache()
+        .write()
+        .remove(&canonicalize_sync(root_dir));
     let sidecar = attestation_sidecar_path(root_dir);
     let _ = std::fs::remove_file(&sidecar);
     if root_dir.exists() {
@@ -972,13 +1066,17 @@ pub fn verify_installed_runtime(
     let sidecar_path = attestation_sidecar_path(&canonical_root);
 
     let cache_hit = if !force_full_verify {
-        if let Some(mem) = memory_attestation_cache().get(&canonical_root)
-            && mem.runtime_version == manifest.version
-            && mem.asset == manifest.asset
-            && mem.signature_blake3 == sig_digest
-            && mem.tree_state_blake3 == tree_digest
-            && mem.key_id == key_id_record
-        {
+        let mem_hit = memory_attestation_cache()
+            .read()
+            .get(&canonical_root)
+            .is_some_and(|mem| {
+                mem.runtime_version == manifest.version
+                    && mem.asset == manifest.asset
+                    && mem.signature_blake3 == sig_digest
+                    && mem.tree_state_blake3 == tree_digest
+                    && mem.key_id == key_id_record
+            });
+        if mem_hit {
             true
         } else if let Ok(disk_raw) = std::fs::read_to_string(&sidecar_path)
             && let Ok(disk_rec) = serde_json::from_str::<VerifiedAttestationRecord>(&disk_raw)
@@ -989,7 +1087,9 @@ pub fn verify_installed_runtime(
             && disk_rec.tree_state_blake3 == tree_digest
             && disk_rec.key_id == key_id_record
         {
-            memory_attestation_cache().insert(canonical_root.clone(), disk_rec);
+            memory_attestation_cache()
+                .write()
+                .insert(canonical_root.clone(), disk_rec);
             true
         } else {
             false
@@ -1010,7 +1110,7 @@ pub fn verify_installed_runtime(
         // (TS `trustVerifiedRuntimeTree`): only a stable tree earns the fast path.
         let tree_digest_after = compute_tree_state_digest_parallel(&canonical_root)?;
         if tree_digest_after != tree_digest {
-            memory_attestation_cache().remove(&canonical_root);
+            memory_attestation_cache().write().remove(&canonical_root);
             let _ = std::fs::remove_file(&sidecar_path);
             return Err(EnvError::Integrity(format!(
                 "Runtime changed while it was being verified: {}",
@@ -1029,7 +1129,9 @@ pub fn verify_installed_runtime(
         if let Ok(json_bytes) = serde_json::to_vec_pretty(&rec) {
             let _ = std::fs::write(&sidecar_path, json_bytes);
         }
-        memory_attestation_cache().insert(canonical_root.clone(), rec);
+        memory_attestation_cache()
+            .write()
+            .insert(canonical_root.clone(), rec);
     }
 
     let paths = RuntimePaths::from_manifest_paths(&canonical_root, &manifest.paths)?;

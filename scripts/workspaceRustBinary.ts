@@ -3,7 +3,7 @@ import fsSync, { existsSync } from "node:fs";
 import path from "node:path";
 
 import { getEnv, mergePathDirs, setEnv } from "../src/platform/env";
-import { which } from "../src/platform/exec";
+import { resolveSpawn, which } from "../src/platform/exec";
 import { hostArch, hostPlatform } from "../src/platform/host";
 import { home } from "../src/platform/paths";
 import { resolvePackagedSidecarFilename, resolveStagedBinariesDir } from "../src/platform/sidecar";
@@ -14,6 +14,20 @@ export type WorkspaceBinary =
   | "cowork-server"
   | "cowork-desktop"
   | "cowork-protocol-manifest";
+
+/**
+ * Root packages passed to dev `cargo build` invocations so Cargo's feature unification matches
+ * `cargo test --workspace` (including `cowork-release`, whose `rune-update/packaging` feature
+ * would otherwise force recompiling `cowork-desktop` between build and test). `--bin` still limits
+ * compilation to the requested binaries without building unrequested packages.
+ */
+export const FULL_WORKSPACE_UNIFY_PACKAGES = [
+  "cowork-server",
+  "cowork-cli",
+  "cowork-protocol",
+  "cowork-desktop",
+  "cowork-release",
+] as const;
 
 function firstSubdir(dir: string): string | null {
   try {
@@ -127,7 +141,7 @@ function cargoPackage(name: WorkspaceBinary): string {
 
 export function buildWorkspaceDevBinaryArgs(
   names: readonly WorkspaceBinary[],
-  options?: { unifyPackages?: readonly string[] },
+  options?: { unifyPackages?: readonly string[]; quiet?: boolean },
 ): string[] {
   if (names.length === 0) {
     throw new Error("buildWorkspaceDevBinaryArgs requires at least one binary name.");
@@ -146,6 +160,7 @@ export function buildWorkspaceDevBinaryArgs(
   }
   return [
     "build",
+    ...(options?.quiet ? ["--quiet"] : []),
     ...packages.flatMap((pkg) => ["-p", pkg]),
     ...names.flatMap((name) => ["--bin", name]),
     "--message-format=json-render-diagnostics",
@@ -157,15 +172,18 @@ export function buildWorkspaceDevBinaries<T extends WorkspaceBinary>(
   root: string,
   names: readonly T[],
   env: NodeJS.ProcessEnv = process.env,
-  options?: { unifyPackages?: readonly string[] },
+  options?: { unifyPackages?: readonly string[]; quiet?: boolean; cargoPath?: string },
 ): Record<T, string> {
   const args = buildWorkspaceDevBinaryArgs(names, options);
-  const build = spawnSync("cargo", args, {
+  const plan = resolveSpawn(options?.cargoPath ?? "cargo", args, { env, cwd: root });
+  const build = spawnSync(plan.file, plan.args, {
     cwd: root,
     env,
     stdio: ["ignore", "pipe", "inherit"],
     encoding: "utf8",
     maxBuffer: 32 * 1024 * 1024,
+    windowsHide: true,
+    ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
   });
   if (build.error || build.status !== 0) {
     throw new Error(
@@ -184,8 +202,9 @@ export function buildWorkspaceBinary(
   root: string,
   name: WorkspaceBinary,
   env: NodeJS.ProcessEnv = process.env,
+  options?: { unifyPackages?: readonly string[]; quiet?: boolean; cargoPath?: string },
 ): string {
-  return buildWorkspaceDevBinaries(root, [name], env)[name];
+  return buildWorkspaceDevBinaries(root, [name], env, options)[name];
 }
 
 function reportedExecutable(output: string, name: string): string {
@@ -256,8 +275,9 @@ export function resolveWorkspaceServerBinary(
   env: NodeJS.ProcessEnv = process.env,
   { includeStaged = true } = {},
 ): string {
+  const unify = { unifyPackages: FULL_WORKSPACE_UNIFY_PACKAGES };
   if (cargoAvailable(root, env)) {
-    return buildWorkspaceBinary(root, "cowork-server", env);
+    return buildWorkspaceBinary(root, "cowork-server", env, unify);
   }
   const platform = hostPlatform();
   const arch = hostArch();
@@ -279,6 +299,6 @@ export function resolveWorkspaceServerBinary(
   // Nothing prebuilt: attempt the build anyway so the caller sees Cargo's error.
   return (
     candidates.find((candidate) => existsSync(candidate)) ??
-    buildWorkspaceBinary(root, "cowork-server", env)
+    buildWorkspaceBinary(root, "cowork-server", env, unify)
   );
 }

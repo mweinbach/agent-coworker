@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use parking_lot::Mutex;
 use psychoscript::{
     Diagnostic, DiagnosticKind, Failure, HostError, HostFunction, HostResult, HostString,
     HostValue, Limits, MAX_VALUE_DEPTH_LIMIT, Namespace, ProgramOptions, Resolved, Runtime,
@@ -31,9 +30,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::realm::{
-    BoundedConsoleBuffer, DEFAULT_MAX_CONSOLE_LINE_CHARS, DEFAULT_MAX_CONSOLE_LOGS,
-    DEFAULT_WALL_CLOCK_TIMEOUT_MS, VmError,
+    BoundedConsoleBuffer, ComputeWatchdog, DEFAULT_MAX_CONSOLE_LINE_CHARS,
+    DEFAULT_MAX_CONSOLE_LOGS, DEFAULT_WALL_CLOCK_TIMEOUT_MS, VmError,
 };
+use crate::sync::Mutex;
 use crate::transpile::{CODE_MODE_ENTRY_FUNCTION, compile_code_mode_function};
 use crate::{DEFAULT_ISOLATE_HEAP_LIMIT_BYTES, DEFAULT_ISOLATE_MAX_STACK_BYTES};
 
@@ -334,6 +334,8 @@ struct HostState {
     fatal: Mutex<Option<String>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     inflight: watch::Sender<usize>,
+    /// Holds the compute limit; every host call that can wait goes through it.
+    watchdog: Option<Arc<ComputeWatchdog>>,
     console: Mutex<BoundedConsoleBuffer>,
 }
 
@@ -403,7 +405,11 @@ impl HostState {
             tasks.push(task);
         }
 
-        match reply_rx.await {
+        let reply = match &self.watchdog {
+            Some(watchdog) => watchdog.watch(reply_rx).await,
+            None => reply_rx.await,
+        };
+        match reply {
             Ok(CallReply::Value(value)) => Ok(HostValue::from_json(&value)),
             Ok(CallReply::Error(message)) => Err(program_error(message)),
             Ok(CallReply::Fatal(message)) => self.fail_run(message),
@@ -807,6 +813,7 @@ fn drain_function(state: &Arc<HostState>) -> HostValue {
     let state = Arc::clone(state);
     HostValue::from(HostFunction::new_async(move |_args, _call| {
         let mut inflight = state.inflight.subscribe();
+        // The calls it waits for are watched themselves (`HostState::dispatch`).
         async move {
             if *inflight.borrow_and_update() == 0 {
                 return Ok(HostValue::Bool(false));
@@ -817,11 +824,15 @@ fn drain_function(state: &Arc<HostState>) -> HostValue {
     }))
 }
 
-fn map_diagnostic(diagnostic: &Diagnostic, limits: &CodeModeLimits) -> VmError {
+fn map_diagnostic(
+    diagnostic: &Diagnostic,
+    limits: &CodeModeLimits,
+    compute_limit_ms: u64,
+) -> VmError {
     let message = diagnostic.message_lossy();
     match diagnostic.kind {
         DiagnosticKind::SliceExceeded => VmError::TimedOut {
-            timeout_ms: DEFAULT_WALL_CLOCK_TIMEOUT_MS,
+            timeout_ms: compute_limit_ms,
         },
         DiagnosticKind::TimeoutExceeded => VmError::TimedOut {
             timeout_ms: limits.timeout_ms,
@@ -847,10 +858,15 @@ enum RunEnd {
     Failed(String),
     Cancelled,
     TimedOut,
+    ComputeLimit,
 }
 
 /// One run's psychoscript runtime: `tools`, `console` and the drain as its only host globals.
-fn build_runtime(state: &Arc<HostState>, limits: &CodeModeLimits) -> Runtime {
+fn build_runtime(
+    state: &Arc<HostState>,
+    limits: &CodeModeLimits,
+    slice_ms: Option<u64>,
+) -> Runtime {
     let state = Arc::clone(state);
     Runtime::make()
         .globals(move |_run| {
@@ -861,9 +877,7 @@ fn build_runtime(state: &Arc<HostState>, limits: &CodeModeLimits) -> Runtime {
             ]
         })
         .limits(Limits {
-            // Long-lived cells can wait on host I/O, not compute uninterrupted for ten minutes.
-            slice_ms: (limits.timeout_ms > DEFAULT_WALL_CLOCK_TIMEOUT_MS)
-                .then_some(DEFAULT_WALL_CLOCK_TIMEOUT_MS),
+            slice_ms,
             timeout_ms: Some(limits.timeout_ms),
             max_heap_bytes: Some(limits.max_memory_bytes as u64),
             max_value_depth: Some(MAX_VALUE_DEPTH_LIMIT),
@@ -876,6 +890,14 @@ fn build_runtime(state: &Arc<HostState>, limits: &CodeModeLimits) -> Runtime {
         })
 }
 
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// Strips TypeScript via `oxc` (`SemanticBuilder` + `Transformer`), then runs the `codeMode` async
 /// body on a fresh psychoscript VM with heap, time and value-depth caps and bounded
 /// `tools.search` / `tools.call` RPCs.
@@ -883,6 +905,15 @@ pub async fn execute_code_mode(
     code: &str,
     catalog: Arc<dyn CodeModeCatalog>,
     options: CodeModeOptions,
+) -> Result<CodeModeExecutionResult, VmError> {
+    execute_with_compute_limit(code, catalog, options, DEFAULT_WALL_CLOCK_TIMEOUT_MS).await
+}
+
+async fn execute_with_compute_limit(
+    code: &str,
+    catalog: Arc<dyn CodeModeCatalog>,
+    options: CodeModeOptions,
+    compute_limit_ms: u64,
 ) -> Result<CodeModeExecutionResult, VmError> {
     let limits = options.limits;
     limits.validate()?;
@@ -910,6 +941,9 @@ pub async fn execute_code_mode(
 
     let execution_id = Uuid::new_v4().to_string();
     let (inflight, _) = watch::channel(0usize);
+    // Long-lived cells can wait on host I/O, not compute uninterrupted for ten minutes.
+    let slice_ms = (limits.timeout_ms > compute_limit_ms).then_some(compute_limit_ms);
+    let watchdog = slice_ms.map(ComputeWatchdog::new);
     let direct_tools = catalog.tool_names();
     let state = Arc::new(HostState {
         catalog,
@@ -925,6 +959,7 @@ pub async fn execute_code_mode(
         fatal: Mutex::new(None),
         tasks: Mutex::new(Vec::new()),
         inflight,
+        watchdog: watchdog.clone(),
         console: Mutex::new(BoundedConsoleBuffer::new(
             limits.max_console_logs,
             limits.max_console_line_chars,
@@ -933,8 +968,8 @@ pub async fn execute_code_mode(
 
     // psychoscript checks its clock between VM steps, and a single poll can compute for a long time
     // (e.g. repeated full collections near the heap cap), so the VM gets a thread of its own: the
-    // deadline and Stop below always return on time, and dropping `abort` ends the run at its next
-    // yield. Catalog calls still run on the caller's runtime (`HostState::tokio`).
+    // deadline, Stop and `ComputeWatchdog` below always return on time, and dropping `abort` ends
+    // the run at its next yield. Catalog calls still run on the caller's runtime (`HostState::tokio`).
     // A detached `std::thread` rather than `spawn_blocking`, so an abandoned, still-computing VM
     // never holds up the Tokio runtime's shutdown.
     let (abort, aborted) = oneshot::channel::<()>();
@@ -950,7 +985,7 @@ pub async fn execute_code_mode(
                     .build()
                     .map_err(|e| format!("failed building the codeMode runtime: {e}"))?;
                 local.block_on(async move {
-                    let runtime = build_runtime(&vm_state, &vm_limits);
+                    let runtime = build_runtime(&vm_state, &vm_limits, slice_ms);
                     let program_options = ProgramOptions::new().run_id(execution_id);
                     tokio::select! {
                         outcome = runtime.execute_async(program.as_str(), &program_options) => Ok(Some(outcome)),
@@ -967,10 +1002,18 @@ pub async fn execute_code_mode(
         )));
     }
 
+    let _cancel_guard = CancelOnDrop(state.cancel.clone());
+
     let parent_cancel = options.cancel_token;
     let parent_cancelled = async {
         match &parent_cancel {
             Some(token) => token.cancelled().await,
+            None => std::future::pending().await,
+        }
+    };
+    let stuck = async {
+        match &watchdog {
+            Some(watchdog) => watchdog.expired().await,
             None => std::future::pending().await,
         }
     };
@@ -983,6 +1026,7 @@ pub async fn execute_code_mode(
         },
         () = parent_cancelled => RunEnd::Cancelled,
         () = tokio::time::sleep(Duration::from_millis(limits.timeout_ms)) => RunEnd::TimedOut,
+        () = stuck => RunEnd::ComputeLimit,
     };
     drop(abort);
 
@@ -1003,6 +1047,11 @@ pub async fn execute_code_mode(
                 timeout_ms: limits.timeout_ms,
             });
         }
+        RunEnd::ComputeLimit => {
+            return Err(VmError::TimedOut {
+                timeout_ms: compute_limit_ms,
+            });
+        }
         RunEnd::Failed(message) => return Err(VmError::Execution(message)),
         RunEnd::Finished(Err(_interrupted)) => {
             return Err(VmError::Execution(
@@ -1014,7 +1063,7 @@ pub async fn execute_code_mode(
 
     let value = outcome
         .json()
-        .map_err(|diagnostic| map_diagnostic(&diagnostic, &limits))?;
+        .map_err(|diagnostic| map_diagnostic(&diagnostic, &limits, compute_limit_ms))?;
     let value_len = json_serialized_byte_len(&value);
     if value_len > limits.max_output_bytes {
         return Err(VmError::Execution(
@@ -1032,4 +1081,130 @@ pub async fn execute_code_mode(
         logs_truncated,
         call_count: state.call_count.load(Ordering::SeqCst),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_child::ran_in_child;
+    use tokio::sync::Notify;
+
+    struct SlowCatalog;
+
+    #[async_trait]
+    impl CodeModeCatalog for SlowCatalog {
+        async fn search(&self, _query: &str, _cancel: CancellationToken) -> Result<Value, String> {
+            Ok(json!([]))
+        }
+
+        async fn call(
+            &self,
+            _name: &str,
+            _arguments: Value,
+            _cancel: CancellationToken,
+        ) -> Result<Value, String> {
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
+            Ok(json!(true))
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_limit_stops_a_backtracking_regex_but_not_tool_calls() {
+        if ran_in_child(
+            "code_mode::tests::compute_limit_stops_a_backtracking_regex_but_not_tool_calls",
+        ) {
+            return;
+        }
+        let run = |code: &'static str| {
+            let options = CodeModeOptions {
+                limits: CodeModeLimits {
+                    timeout_ms: 60_000,
+                    ..CodeModeLimits::default()
+                },
+                ..CodeModeOptions::default()
+            };
+            execute_with_compute_limit(code, Arc::new(SlowCatalog), options, 500)
+        };
+        // An awaited call, then one only the epilogue waits for; both outlast the limit.
+        let waited =
+            run(r#"const x = await tools.call("slow", {}); tools.call("slow", {}); return x;"#)
+                .await
+                .expect("tool calls do not count");
+        assert_eq!(waited.value, json!(true));
+        assert_eq!(waited.call_count, 2);
+
+        let started = Instant::now();
+        let stuck =
+            run(r#"await tools.call("slow", {}); return /^(a+)+$/.test("a".repeat(64) + "b");"#)
+                .await;
+        assert!(
+            matches!(stuck, Err(VmError::TimedOut { timeout_ms: 500 })),
+            "{stuck:?}"
+        );
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(1_700), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    }
+
+    struct BlockingCatalog {
+        started: Arc<Notify>,
+        cancelled: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl CodeModeCatalog for BlockingCatalog {
+        async fn search(&self, _query: &str, _cancel: CancellationToken) -> Result<Value, String> {
+            Ok(json!([]))
+        }
+
+        async fn call(
+            &self,
+            _name: &str,
+            _arguments: Value,
+            cancel: CancellationToken,
+        ) -> Result<Value, String> {
+            self.started.notify_one();
+            cancel.cancelled().await;
+            self.cancelled.notify_one();
+            Err("cancelled".to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_execute_code_mode_cancels_inflight_catalog_calls() {
+        let started = Arc::new(Notify::new());
+        let cancelled = Arc::new(Notify::new());
+        let catalog = Arc::new(BlockingCatalog {
+            started: Arc::clone(&started),
+            cancelled: Arc::clone(&cancelled),
+        });
+        let started_wait = started.notified();
+        let cancelled_wait = cancelled.notified();
+
+        let task = tokio::spawn(async move {
+            execute_code_mode(
+                r#"return await tools.call("slow", {});"#,
+                catalog,
+                CodeModeOptions {
+                    limits: CodeModeLimits {
+                        timeout_ms: 10_000,
+                        ..CodeModeLimits::default()
+                    },
+                    cancel_token: None,
+                    on_call_event: None,
+                },
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), started_wait)
+            .await
+            .expect("catalog call should start");
+        task.abort();
+        let _ = task.await;
+
+        tokio::time::timeout(Duration::from_secs(5), cancelled_wait)
+            .await
+            .expect("dropping execute_code_mode should cancel in-flight catalog call");
+    }
 }

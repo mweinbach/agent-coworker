@@ -526,11 +526,17 @@ export default function WorkspaceGeneralScreen() {
             <View style={{ gap: 8 }}>
               <SectionLabel>Backend</SectionLabel>
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-                {(["native", "exa", "parallel"] as const).map((backend) => (
+                {(["native", "exa", "parallel", "perplexity"] as const).map((backend) => (
                   <ChoicePill
                     key={backend}
                     label={
-                      backend === "exa" ? "Exa" : backend === "parallel" ? "Parallel" : "Native"
+                      backend === "exa"
+                        ? "Exa"
+                        : backend === "parallel"
+                          ? "Parallel"
+                          : backend === "perplexity"
+                            ? "Perplexity"
+                            : "Native"
                     }
                     selected={(codexOptions?.webSearchBackend ?? "native") === backend}
                     onPress={() => {

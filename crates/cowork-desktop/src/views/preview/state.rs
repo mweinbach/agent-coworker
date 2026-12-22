@@ -256,7 +256,8 @@ pub struct PreviewUiState {
     pub active_slide: usize,
     pub presentation_layout: PresentationLayoutMode,
     /// Width available to the slide stage and thumbnails after native pane layout.
-    pub(crate) presentation_width: Option<f32>,
+    #[doc(hidden)]
+    pub presentation_width: Option<f32>,
 }
 
 impl Default for PreviewUiState {

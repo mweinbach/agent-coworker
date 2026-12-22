@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
@@ -8,7 +8,12 @@ import path from "node:path";
 import readline from "node:readline";
 import { parseArgs as parseNodeArgs } from "node:util";
 
-import { binaryName, resolveSpawn, which } from "../../../src/platform/exec";
+import {
+  buildWorkspaceDevBinaries,
+  FULL_WORKSPACE_UNIFY_PACKAGES,
+} from "../../../scripts/workspaceRustBinary";
+import { redactCredentialText } from "../../../src/diagnostics/sensitiveText";
+import { binaryName, which } from "../../../src/platform/exec";
 import { coworkHome, home } from "../../../src/platform/paths";
 import type {
   AgentConfig,
@@ -271,22 +276,14 @@ function resolveCoworkServerBinary(): string {
   };
   const cargoPath = which("cargo", { env });
   if (cargoPath) {
-    const plan = resolveSpawn(cargoPath, ["build", "-p", "cowork-server"], {
-      env,
-      cwd: REPO_ROOT,
-    });
-    execFileSync(plan.file, plan.args, {
-      cwd: REPO_ROOT,
-      env,
-      stdio: "inherit",
-      windowsHide: true,
-    });
-    const debugCandidate = path.join(REPO_ROOT, "target", "debug", exe);
-    if (fsSync.existsSync(debugCandidate)) return debugCandidate;
+    return buildWorkspaceDevBinaries(REPO_ROOT, ["cowork-server"], env, {
+      unifyPackages: FULL_WORKSPACE_UNIFY_PACKAGES,
+      cargoPath,
+    })["cowork-server"];
   }
 
   throw new Error(
-    `Compiled ${exe} binary not found in target/{release,debug}. Run \`cargo build -p cowork-server\` first.`,
+    `Compiled ${exe} binary not found in target/{release,debug}. Run \`cargo build --workspace --bin cowork-server\` first.`,
   );
 }
 
@@ -1154,7 +1151,7 @@ export async function executeRawLoopRun(
         runId: run.id,
         attempt,
         ok: outcome.ok,
-        ...(outcome.error === undefined ? {} : { error: outcome.error }),
+        ...(outcome.error === undefined ? {} : { error: redactCredentialText(outcome.error) }),
       }),
     );
     if (outcome.ok) break;
@@ -1172,16 +1169,16 @@ export async function executeRawLoopRun(
     serializeRawLoopTrace(buildAttemptTrace(traceBase, final, finishedAt)),
     "utf-8",
   );
-  await fs.writeFile(path.join(runDir, "attempts.json"), safeJsonStringify(attempts), "utf-8");
+  await fs.writeFile(path.join(runDir, "attempts.json"), serializeRawLoopTrace(attempts), "utf-8");
   await fs.writeFile(
     path.join(runDir, "tool-log.txt"),
-    `${final.toolLogLines.join("\n")}\n`,
+    redactCredentialText(`${final.toolLogLines.join("\n")}\n`),
     "utf-8",
   );
-  await fs.writeFile(path.join(runDir, "final.txt"), final.text, "utf-8");
+  await fs.writeFile(path.join(runDir, "final.txt"), redactCredentialText(final.text), "utf-8");
   await fs.writeFile(
     path.join(runDir, "run_meta.json"),
-    safeJsonStringify({
+    serializeRawLoopTrace({
       runId: run.id,
       provider: run.provider,
       model: run.model,

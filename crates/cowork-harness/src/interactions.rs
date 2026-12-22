@@ -1,14 +1,15 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_protocol::{JsonRpcLiteError, SessionLogNotification, error_codes};
 use cowork_tools::{
     ASK_SKIP_TOKEN, ApprovalDecisionRequest, ApprovalHandler, StructuredUserQuestion,
 };
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -103,8 +104,14 @@ pub struct InteractionManager {
     thread_id: String,
     turn_id: Option<String>,
     sink: Arc<dyn HarnessEventSink>,
-    yolo: bool,
-    require_file_change_approval: bool,
+    yolo: AtomicBool,
+    require_file_change_approval: AtomicBool,
+    /// Serializes prompt emission/resolution/cancellation/re-emission so `serverRequest/resolved`
+    /// cannot overtake an emitted or re-emitted prompt, without holding `state` across sink
+    /// callbacks.
+    /// Lock order: `emit_lock` -> `state`, and `emit_lock` -> sink (never `state` -> sink or
+    /// `state` -> `emit_lock`).
+    emit_lock: Mutex<()>,
     state: Mutex<InteractionState>,
     /// `None` disables the abandoned-prompt backstop.
     prompt_timeout: Option<Duration>,
@@ -128,6 +135,7 @@ impl Drop for PendingPromptGuard<'_> {
         if !self.armed {
             return;
         }
+        let _emit = self.manager.emit_lock.lock();
         let removed = self
             .manager
             .state
@@ -164,8 +172,9 @@ impl InteractionManager {
             thread_id: thread_id.into(),
             turn_id: None,
             sink,
-            yolo: false,
-            require_file_change_approval: false,
+            yolo: AtomicBool::new(false),
+            require_file_change_approval: AtomicBool::new(false),
+            emit_lock: Mutex::new(()),
             state: Mutex::new(InteractionState {
                 pending: HashMap::new(),
                 receipts: VecDeque::new(),
@@ -190,13 +199,25 @@ impl InteractionManager {
     }
 
     pub fn with_yolo(mut self, yolo: bool) -> Self {
-        self.yolo = yolo;
+        self.yolo = AtomicBool::new(yolo);
         self
     }
 
     pub fn with_file_change_approval(mut self, required: bool) -> Self {
-        self.require_file_change_approval = required;
+        self.require_file_change_approval = AtomicBool::new(required);
         self
+    }
+
+    pub fn matches_approval_policy(&self, yolo: bool, require_file_change_approval: bool) -> bool {
+        self.yolo.load(Ordering::Acquire) == yolo
+            && self.require_file_change_approval.load(Ordering::Acquire)
+                == require_file_change_approval
+    }
+
+    pub fn set_approval_policy(&self, yolo: bool, require_file_change_approval: bool) {
+        self.yolo.store(yolo, Ordering::Release);
+        self.require_file_change_approval
+            .store(require_file_change_approval, Ordering::Release);
     }
 
     pub fn thread_id(&self) -> &str {
@@ -210,6 +231,10 @@ impl InteractionManager {
         }
         state.prune_expired_receipts(Instant::now());
         state.receipts.iter().any(|r| r.request_id == request_id)
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.state.lock().pending.is_empty()
     }
 
     pub fn has_pending_approval(&self) -> bool {
@@ -226,6 +251,20 @@ impl InteractionManager {
             .pending
             .values()
             .any(|p| matches!(p, PendingPrompt::UserInput { .. }))
+    }
+
+    /// Returns `(has_pending_approval, has_pending_ask)` from a single `state` lock acquisition.
+    pub fn pending_flags(&self) -> (bool, bool) {
+        let state = self.state.lock();
+        let mut has_approval = false;
+        let mut has_ask = false;
+        for prompt in state.pending.values() {
+            match prompt {
+                PendingPrompt::Approval { .. } => has_approval = true,
+                PendingPrompt::UserInput { .. } => has_ask = true,
+            }
+        }
+        (has_approval, has_ask)
     }
 
     pub fn replay_pending_requests(&self) {
@@ -247,6 +286,7 @@ impl InteractionManager {
     }
 
     pub fn cancel_all_pending(&self, reason: &str) {
+        let _emit = self.emit_lock.lock();
         let drained: Vec<(String, PendingPrompt)> = self.state.lock().pending.drain().collect();
         for (req_id, prompt) in drained {
             let fallback_response = match prompt {
@@ -279,6 +319,7 @@ impl InteractionManager {
         request_id: &str,
         result: &Value,
     ) -> Result<Value, JsonRpcLiteError> {
+        let _emit = self.emit_lock.lock();
         let normalized_response = {
             let mut state = self.state.lock();
             let now = Instant::now();
@@ -343,7 +384,11 @@ impl InteractionManager {
                             json!({ "kind": "ask", "answer": answer })
                         }
                         Err(validation_msg) => {
-                            // Put the prompt back and re-emit so the user can retry or skip!
+                            // Put the prompt back and drop `state` before calling the sink so
+                            // callers locking `emit_gate`/`sessions` -> `state` cannot deadlock;
+                            // `_emit` stays held across `send_server_request` so a concurrent
+                            // `cancel_all_pending` cannot emit `serverRequest/resolved` ahead of
+                            // the re-emitted prompt.
                             state.pending.insert(
                                 request_id.to_owned(),
                                 PendingPrompt::UserInput {
@@ -421,25 +466,36 @@ impl InteractionManager {
             }
             Err(_) => {
                 // Only act if still pending: a response (or cancellation) that won the race has
-                // already removed the entry and sent on the channel.
-                if self.state.lock().pending.remove(request_id).is_none() {
+                // already removed the entry and sent on the channel. Scope `_emit` outside the
+                // fallback `rx.await` so the guard is never held across an await point.
+                let timed_out = {
+                    let _emit = self.emit_lock.lock();
+                    if self.state.lock().pending.remove(request_id).is_some() {
+                        guard.armed = false;
+                        let response = match kind {
+                            PromptKind::Approval => {
+                                Some(json!({ "kind": "approval", "approved": false }))
+                            }
+                            PromptKind::Ask => None,
+                        };
+                        let mut params = Map::new();
+                        params.insert("threadId".to_owned(), Value::String(self.thread_id.clone()));
+                        params.insert("requestId".to_owned(), Value::String(request_id.to_owned()));
+                        if let Some(response) = response {
+                            params.insert("response".to_owned(), response);
+                        }
+                        self.sink
+                            .send_notification("serverRequest/resolved", Value::Object(params));
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !timed_out {
                     let outcome = rx.await.map_err(|_| cancelled_message.to_owned())?;
                     guard.armed = false;
                     return outcome;
                 }
-                guard.armed = false;
-                let response = match kind {
-                    PromptKind::Approval => Some(json!({ "kind": "approval", "approved": false })),
-                    PromptKind::Ask => None,
-                };
-                let mut params = Map::new();
-                params.insert("threadId".to_owned(), Value::String(self.thread_id.clone()));
-                params.insert("requestId".to_owned(), Value::String(request_id.to_owned()));
-                if let Some(response) = response {
-                    params.insert("response".to_owned(), response);
-                }
-                self.sink
-                    .send_notification("serverRequest/resolved", Value::Object(params));
                 let label = match kind {
                     PromptKind::Approval => "approval",
                     PromptKind::Ask => "ask",
@@ -457,6 +513,21 @@ impl InteractionManager {
                 T::timed_out()
             }
         }
+    }
+
+    /// Inserts `prompt` into `pending` and emits the initial server request while holding
+    /// `emit_lock` (dropping `state` before invoking `sink`) so a concurrent `cancel_all_pending`
+    /// cannot emit `serverRequest/resolved` ahead of the prompt.
+    fn insert_and_emit_prompt(&self, request_id: &str, prompt: PendingPrompt) {
+        let (method, params) = match &prompt {
+            PendingPrompt::Approval { method, params, .. }
+            | PendingPrompt::UserInput { method, params, .. } => (method.clone(), params.clone()),
+        };
+        let _emit = self.emit_lock.lock();
+        let mut state = self.state.lock();
+        state.pending.insert(request_id.to_owned(), prompt);
+        drop(state);
+        self.sink.send_server_request(request_id, &method, params);
     }
 
     fn build_base_request_params(&self, request_id: &str, item_id: String) -> Map<String, Value> {
@@ -600,7 +671,7 @@ fn parse_single_user_input_answer(result: &Value) -> Result<String, String> {
 #[async_trait]
 impl ApprovalHandler for InteractionManager {
     async fn approve_command(&self, req: ApprovalDecisionRequest) -> Result<bool, String> {
-        if self.yolo {
+        if self.yolo.load(Ordering::Acquire) {
             return Ok(true);
         }
         let request_id = format!("req_cmd_{}", Uuid::new_v4());
@@ -631,15 +702,7 @@ impl ApprovalHandler for InteractionManager {
         let params = Value::Object(params_map);
 
         let (tx, rx) = oneshot::channel();
-        self.state.lock().pending.insert(
-            request_id.clone(),
-            PendingPrompt::Approval {
-                method: method.clone(),
-                params: params.clone(),
-                tx,
-            },
-        );
-        self.sink.send_server_request(&request_id, &method, params);
+        self.insert_and_emit_prompt(&request_id, PendingPrompt::Approval { method, params, tx });
         self.await_prompt(
             &request_id,
             PromptKind::Approval,
@@ -650,7 +713,9 @@ impl ApprovalHandler for InteractionManager {
     }
 
     async fn approve_file_change(&self, path: &Path, reason: Option<&str>) -> Result<bool, String> {
-        if self.yolo || !self.require_file_change_approval {
+        if self.yolo.load(Ordering::Acquire)
+            || !self.require_file_change_approval.load(Ordering::Acquire)
+        {
             return Ok(true);
         }
         let request_id = format!("req_file_{}", Uuid::new_v4());
@@ -680,15 +745,7 @@ impl ApprovalHandler for InteractionManager {
         let params = Value::Object(params_map);
 
         let (tx, rx) = oneshot::channel();
-        self.state.lock().pending.insert(
-            request_id.clone(),
-            PendingPrompt::Approval {
-                method: method.clone(),
-                params: params.clone(),
-                tx,
-            },
-        );
-        self.sink.send_server_request(&request_id, &method, params);
+        self.insert_and_emit_prompt(&request_id, PendingPrompt::Approval { method, params, tx });
         self.await_prompt(
             &request_id,
             PromptKind::Approval,
@@ -717,15 +774,7 @@ impl ApprovalHandler for InteractionManager {
         let params = Value::Object(params_map);
 
         let (tx, rx) = oneshot::channel();
-        self.state.lock().pending.insert(
-            request_id.clone(),
-            PendingPrompt::UserInput {
-                method: method.clone(),
-                params: params.clone(),
-                tx,
-            },
-        );
-        self.sink.send_server_request(&request_id, &method, params);
+        self.insert_and_emit_prompt(&request_id, PendingPrompt::UserInput { method, params, tx });
         self.await_prompt(
             &request_id,
             PromptKind::Ask,
@@ -925,5 +974,218 @@ mod tests {
         im.resolve_client_response(&request_id, &json!({ "answer": "yes" }))
             .expect("answer applied");
         assert_eq!(waiter.await.unwrap(), Ok("yes".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn approval_policy_updates_and_has_pending_reflect_live_state() {
+        let sink = Arc::new(RecordingSink::default());
+        let im = Arc::new(
+            InteractionManager::new("thread-1", sink.clone() as Arc<dyn HarnessEventSink>)
+                .with_yolo(true)
+                .with_prompt_timeout(None),
+        );
+        assert!(!im.has_pending());
+        assert!(im.matches_approval_policy(true, false));
+        assert!(!im.matches_approval_policy(false, false));
+        assert_eq!(im.approve_command(command_request()).await, Ok(true));
+        assert_eq!(
+            im.approve_file_change(Path::new("a.txt"), None).await,
+            Ok(true)
+        );
+        assert!(sink.requests.lock().is_empty());
+
+        im.set_approval_policy(false, true);
+        assert!(im.matches_approval_policy(false, true));
+        assert!(!im.matches_approval_policy(true, false));
+
+        let cmd_waiter = {
+            let im = Arc::clone(&im);
+            tokio::spawn(async move { im.approve_command(command_request()).await })
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let cmd_req_id = loop {
+            if let Some(req) = sink.requests.lock().first() {
+                break req.0.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "command approval was not emitted"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(im.has_pending());
+        im.resolve_client_response(&cmd_req_id, &json!({ "decision": "decline" }))
+            .expect("decline applied");
+        assert_eq!(cmd_waiter.await.unwrap(), Ok(false));
+        assert!(!im.has_pending());
+
+        let file_waiter = {
+            let im = Arc::clone(&im);
+            tokio::spawn(async move {
+                im.approve_file_change(Path::new("a.txt"), Some("edit"))
+                    .await
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let file_req_id = loop {
+            if let Some(req) = sink.requests.lock().get(1) {
+                break req.0.clone();
+            }
+            assert!(Instant::now() < deadline, "file approval was not emitted");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(im.has_pending());
+        im.resolve_client_response(&file_req_id, &json!({ "decision": "accept" }))
+            .expect("accept applied");
+        assert_eq!(file_waiter.await.unwrap(), Ok(true));
+        assert!(!im.has_pending());
+    }
+
+    #[tokio::test]
+    async fn invalid_ask_reemit_orders_before_concurrent_cancel_without_holding_state() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{OnceLock, Weak, mpsc};
+
+        struct OrderingSink {
+            manager: OnceLock<Weak<InteractionManager>>,
+            first_req_id: Mutex<Option<String>>,
+            request_calls: AtomicUsize,
+            reemit_entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            events: Mutex<Vec<&'static str>>,
+        }
+
+        impl HarnessEventSink for OrderingSink {
+            fn send_notification(&self, method: &str, _params: Value) {
+                if method == "serverRequest/resolved" {
+                    self.events.lock().push("resolved");
+                }
+            }
+
+            fn send_server_request(&self, request_id: &str, _method: &str, _params: Value) {
+                if self.request_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    *self.first_req_id.lock() = Some(request_id.to_owned());
+                    return;
+                }
+                // Reading `pending_flags` inside the sink must not deadlock (`state` is unlocked).
+                let im = self
+                    .manager
+                    .get()
+                    .and_then(Weak::upgrade)
+                    .expect("manager registered");
+                assert_eq!(im.pending_flags(), (false, true));
+                if let Some(tx) = self.reemit_entered_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                std::thread::sleep(Duration::from_millis(40));
+                self.events.lock().push("reemit");
+            }
+        }
+
+        let (reemit_entered_tx, reemit_entered_rx) = mpsc::channel();
+        let sink = Arc::new(OrderingSink {
+            manager: OnceLock::new(),
+            first_req_id: Mutex::new(None),
+            request_calls: AtomicUsize::new(0),
+            reemit_entered_tx: Mutex::new(Some(reemit_entered_tx)),
+            events: Mutex::new(Vec::new()),
+        });
+        let im = Arc::new(
+            InteractionManager::new("thread-1", sink.clone() as Arc<dyn HarnessEventSink>)
+                .with_prompt_timeout(None),
+        );
+        assert!(sink.manager.set(Arc::downgrade(&im)).is_ok());
+
+        let waiter = {
+            let im = Arc::clone(&im);
+            tokio::spawn(async move { im.ask_user("Name?", None).await })
+        };
+        let req_id = loop {
+            if let Some(id) = sink.first_req_id.lock().clone() {
+                break id;
+            }
+            tokio::task::yield_now().await;
+        };
+
+        let canceller = {
+            let im = Arc::clone(&im);
+            std::thread::spawn(move || {
+                reemit_entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("re-emit entered");
+                im.cancel_all_pending("cancelled");
+            })
+        };
+
+        let err = im
+            .resolve_client_response(&req_id, &json!({ "answer": "   " }))
+            .expect_err("blank answer must fail validation");
+        assert_eq!(err.code, error_codes::INVALID_PARAMS);
+
+        canceller.join().expect("canceller thread finished");
+        assert_eq!(waiter.await.unwrap(), Err("cancelled".to_owned()));
+        assert_eq!(im.pending_flags(), (false, false));
+        assert_eq!(*sink.events.lock(), vec!["reemit", "resolved"]);
+    }
+
+    #[tokio::test]
+    async fn initial_prompt_emit_orders_before_concurrent_cancel_without_holding_state() {
+        use std::sync::{OnceLock, Weak, mpsc};
+
+        struct OrderingSink {
+            manager: OnceLock<Weak<InteractionManager>>,
+            emit_entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            events: Mutex<Vec<&'static str>>,
+        }
+
+        impl HarnessEventSink for OrderingSink {
+            fn send_notification(&self, method: &str, _params: Value) {
+                if method == "serverRequest/resolved" {
+                    self.events.lock().push("resolved");
+                }
+            }
+
+            fn send_server_request(&self, _request_id: &str, _method: &str, _params: Value) {
+                // Reading `pending_flags` inside the sink must not deadlock (`state` is unlocked).
+                let im = self
+                    .manager
+                    .get()
+                    .and_then(Weak::upgrade)
+                    .expect("manager registered");
+                assert_eq!(im.pending_flags(), (true, false));
+                if let Some(tx) = self.emit_entered_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                std::thread::sleep(Duration::from_millis(40));
+                self.events.lock().push("emit");
+            }
+        }
+
+        let (emit_entered_tx, emit_entered_rx) = mpsc::channel();
+        let sink = Arc::new(OrderingSink {
+            manager: OnceLock::new(),
+            emit_entered_tx: Mutex::new(Some(emit_entered_tx)),
+            events: Mutex::new(Vec::new()),
+        });
+        let im = Arc::new(
+            InteractionManager::new("thread-1", sink.clone() as Arc<dyn HarnessEventSink>)
+                .with_prompt_timeout(None),
+        );
+        assert!(sink.manager.set(Arc::downgrade(&im)).is_ok());
+
+        let canceller = {
+            let im = Arc::clone(&im);
+            std::thread::spawn(move || {
+                emit_entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("emit entered");
+                im.cancel_all_pending("cancelled");
+            })
+        };
+
+        let result = im.approve_command(command_request()).await;
+        canceller.join().expect("canceller thread finished");
+        assert_eq!(result, Err("cancelled".to_owned()));
+        assert_eq!(im.pending_flags(), (false, false));
+        assert_eq!(*sink.events.lock(), vec!["emit", "resolved"]);
     }
 }

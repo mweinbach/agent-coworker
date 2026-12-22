@@ -1,6 +1,6 @@
 //! Native Rust `.pptx` snapshot extractor (`src/server/artifacts/pptx.ts` parity).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use cowork_storage::sha256_hex;
@@ -11,13 +11,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::zip_guard::{
-    BoundedZipArchive, OoxmlMedia, archive_file_names, decode_general_ref, decode_xml_text,
-    local_tag_name, normalize_whitespace, open_bounded_zip, read_media, read_relationships,
-    read_zip_text, resolve_relationship_target, try_read_zip_text, unescape_xml_str,
+    BoundedZipArchive, MAX_OOXML_TEXT_CHARS, OoxmlMedia, archive_file_names, decode_general_ref,
+    decode_xml_text, local_tag_name, normalize_whitespace, open_bounded_zip, read_media,
+    read_relationships, read_zip_text, resolve_relationship_target, try_read_zip_text,
+    unescape_xml_str,
 };
 
 pub const MAX_PPTX_SLIDES: usize = 10_000;
 pub const MAX_PPTX_SHAPES_PER_SLIDE: usize = 50_000;
+pub const MAX_PPTX_SHAPE_DEPTH: usize = 64;
+pub const MAX_PPTX_SHAPE_TEXT_BYTES: usize = MAX_OOXML_TEXT_CHARS * 2;
 
 #[derive(Debug, Clone, Default)]
 pub struct PptxExtractOptions {
@@ -101,8 +104,15 @@ pub fn extract_pptx_snapshot_with_options(
     }
 
     let mut slides = Vec::with_capacity(ordered.len());
+    let mut seen_notes = HashSet::new();
     for (index, entry) in ordered.into_iter().enumerate() {
-        slides.push(read_slide(&mut archive, entry, index, options)?);
+        slides.push(read_slide(
+            &mut archive,
+            entry,
+            index,
+            options,
+            &mut seen_notes,
+        )?);
     }
 
     let media = if options.include_media {
@@ -120,6 +130,7 @@ pub(super) fn read_ordered_slide_parts(
     if let Some(pres_xml) = try_read_zip_text(archive, "ppt/presentation.xml")? {
         let rels = read_relationships(archive, "ppt/presentation.xml")?;
         let mut ordered = Vec::new();
+        let mut seen_parts = HashSet::new();
         let mut reader = Reader::from_str(&pres_xml);
         let mut buf = Vec::new();
         loop {
@@ -142,10 +153,13 @@ pub(super) fn read_ordered_slide_parts(
                         && let Some(rel) = rels.get(&r_id)
                         && rel.rel_type.contains("/slide")
                     {
-                        ordered.push(OrderedSlidePart {
-                            id: stable_id.unwrap_or_else(|| r_id.clone()),
-                            part: resolve_relationship_target("ppt/presentation.xml", &rel.target),
-                        });
+                        let part = resolve_relationship_target("ppt/presentation.xml", &rel.target);
+                        if seen_parts.insert(part.clone()) {
+                            ordered.push(OrderedSlidePart {
+                                id: stable_id.unwrap_or(r_id),
+                                part,
+                            });
+                        }
                     }
                 }
                 Ok(Event::Eof) => break,
@@ -163,6 +177,7 @@ pub(super) fn read_ordered_slide_parts(
     let slide_re = SLIDE_RE.get_or_init(|| {
         Regex::new(r"(?i)^ppt/slides/slide(\d+)\.xml$").expect("valid slide regex")
     });
+    let mut seen_parts = HashSet::new();
     let mut fallback: Vec<(usize, String)> = archive_file_names(archive)
         .into_iter()
         .filter_map(|name| {
@@ -172,7 +187,7 @@ pub(super) fn read_ordered_slide_parts(
                 .as_str()
                 .parse::<usize>()
                 .unwrap_or(usize::MAX);
-            Some((num, name))
+            seen_parts.insert(name.clone()).then_some((num, name))
         })
         .collect();
     fallback.sort_by_key(|(num, _)| *num);
@@ -195,6 +210,7 @@ fn read_slide(
     entry: OrderedSlidePart,
     index: usize,
     options: &PptxExtractOptions,
+    seen_notes: &mut HashSet<String>,
 ) -> Result<PptxSlide, String> {
     let slide_xml = read_zip_text(archive, &entry.part)?;
     let rels = read_relationships(archive, &entry.part)?;
@@ -224,7 +240,9 @@ fn read_slide(
         ));
     }
 
-    let notes = if let Some(np) = notes_part {
+    let notes = if let Some(np) = notes_part
+        && seen_notes.insert(np.clone())
+    {
         match try_read_zip_text(archive, &np)? {
             Some(notes_xml) => collect_drawing_text(&notes_xml)?,
             None => String::new(),
@@ -303,7 +321,7 @@ fn parse_slide_shapes(xml: &str, part: &str) -> Result<Vec<PptxShape>, String> {
     struct ActiveShape {
         tag: String,
         shape_type: &'static str,
-        depth: usize,
+        open_depth: usize,
         id: Option<String>,
         name: Option<String>,
         tokens: Vec<String>,
@@ -318,6 +336,9 @@ fn parse_slide_shapes(xml: &str, part: &str) -> Result<Vec<PptxShape>, String> {
     let mut stack: Vec<ActiveShape> = Vec::new();
     // Preserve TS ordering: ["sp", "pic", "graphicFrame", "cxnSp", "grpSp"]
     let mut by_kind: [Vec<PptxShape>; 5] = Default::default();
+    let mut completed_shapes = 0usize;
+    let mut xml_depth = 0usize;
+    let mut total_shape_text_bytes = 0usize;
     let mut in_text_tag = false;
     let mut cur_token = String::new();
 
@@ -330,22 +351,45 @@ fn parse_slide_shapes(xml: &str, part: &str) -> Result<Vec<PptxShape>, String> {
             _ => 4,
         }
     };
+    let append_token_chunk = |cur_token: &mut String,
+                              chunk: &str,
+                              stack_len: usize,
+                              used_bytes: usize|
+     -> Result<(), String> {
+        let next_len = cur_token.len().saturating_add(chunk.len());
+        let projected = next_len.saturating_mul(stack_len.max(1));
+        if used_bytes.saturating_add(projected) > MAX_PPTX_SHAPE_TEXT_BYTES {
+            return Err(format!(
+                "PPTX slide exceeds the {MAX_PPTX_SHAPE_TEXT_BYTES}-byte text budget: {part}"
+            ));
+        }
+        cur_token.push_str(chunk);
+        Ok(())
+    };
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
+                xml_depth = xml_depth.saturating_add(1);
                 let tag = local_tag_name(e.name().as_ref());
                 if tag == "sld" {
                     has_sld = true;
                 }
-                for active in &mut stack {
-                    active.depth += 1;
-                }
                 if let Some(st) = shape_type_for_tag(&tag) {
+                    if stack.len() >= MAX_PPTX_SHAPE_DEPTH {
+                        return Err(format!(
+                            "PPTX slide exceeds the {MAX_PPTX_SHAPE_DEPTH}-level nested shape limit: {part}"
+                        ));
+                    }
+                    if completed_shapes.saturating_add(stack.len()) >= MAX_PPTX_SHAPES_PER_SLIDE {
+                        return Err(format!(
+                            "PPTX slide exceeds the {MAX_PPTX_SHAPES_PER_SLIDE}-shape limit: {part}"
+                        ));
+                    }
                     stack.push(ActiveShape {
                         tag: tag.clone(),
                         shape_type: st,
-                        depth: 1,
+                        open_depth: xml_depth,
                         id: None,
                         name: None,
                         tokens: Vec::new(),
@@ -357,9 +401,10 @@ fn parse_slide_shapes(xml: &str, part: &str) -> Result<Vec<PptxShape>, String> {
                         in_xfrm: false,
                     });
                 } else if let Some(top) = stack.last_mut() {
+                    let rel_depth = xml_depth.saturating_sub(top.open_depth);
                     match tag.as_str() {
                         "nvSpPr" | "nvPicPr" | "nvGraphicFramePr" | "nvCxnSpPr" | "nvGrpSpPr"
-                            if top.depth == 2 =>
+                            if rel_depth == 1 =>
                         {
                             top.in_nv_pr = true;
                         }
@@ -374,7 +419,7 @@ fn parse_slide_shapes(xml: &str, part: &str) -> Result<Vec<PptxShape>, String> {
                                 }
                             }
                         }
-                        "xfrm" if top.depth <= 3 => {
+                        "xfrm" if rel_depth <= 2 => {
                             top.in_xfrm = true;
                         }
                         "off" if top.in_xfrm => {
@@ -413,6 +458,12 @@ fn parse_slide_shapes(xml: &str, part: &str) -> Result<Vec<PptxShape>, String> {
                     has_sld = true;
                 }
                 if let Some(st) = shape_type_for_tag(&tag) {
+                    if completed_shapes.saturating_add(stack.len()) >= MAX_PPTX_SHAPES_PER_SLIDE {
+                        return Err(format!(
+                            "PPTX slide exceeds the {MAX_PPTX_SHAPES_PER_SLIDE}-shape limit: {part}"
+                        ));
+                    }
+                    completed_shapes += 1;
                     by_kind[kind_slot(st)].push(PptxShape {
                         shape_type: st.to_owned(),
                         id: None,
@@ -463,10 +514,20 @@ fn parse_slide_shapes(xml: &str, part: &str) -> Result<Vec<PptxShape>, String> {
                 }
             }
             Ok(Event::Text(t)) if in_text_tag => {
-                cur_token.push_str(&decode_xml_text(&t));
+                append_token_chunk(
+                    &mut cur_token,
+                    &decode_xml_text(&t),
+                    stack.len(),
+                    total_shape_text_bytes,
+                )?;
             }
             Ok(Event::GeneralRef(g)) if in_text_tag => {
-                cur_token.push_str(&decode_general_ref(&g));
+                append_token_chunk(
+                    &mut cur_token,
+                    &decode_general_ref(&g),
+                    stack.len(),
+                    total_shape_text_bytes,
+                )?;
             }
             Ok(Event::End(e)) => {
                 let tag = local_tag_name(e.name().as_ref());
@@ -474,6 +535,13 @@ fn parse_slide_shapes(xml: &str, part: &str) -> Result<Vec<PptxShape>, String> {
                     in_text_tag = false;
                     if !cur_token.is_empty() {
                         let tok = std::mem::take(&mut cur_token);
+                        let charge = tok.len().saturating_mul(stack.len());
+                        total_shape_text_bytes = total_shape_text_bytes.saturating_add(charge);
+                        if total_shape_text_bytes > MAX_PPTX_SHAPE_TEXT_BYTES {
+                            return Err(format!(
+                                "PPTX slide exceeds the {MAX_PPTX_SHAPE_TEXT_BYTES}-byte text budget: {part}"
+                            ));
+                        }
                         for active in &mut stack {
                             active.tokens.push(tok.clone());
                         }
@@ -481,9 +549,10 @@ fn parse_slide_shapes(xml: &str, part: &str) -> Result<Vec<PptxShape>, String> {
                 }
                 let should_pop = stack
                     .last()
-                    .is_some_and(|top| top.depth == 1 && top.tag == tag);
+                    .is_some_and(|top| top.open_depth == xml_depth && top.tag == tag);
                 if should_pop {
                     if let Some(done) = stack.pop() {
+                        completed_shapes += 1;
                         by_kind[kind_slot(done.shape_type)].push(PptxShape {
                             shape_type: done.shape_type.to_owned(),
                             id: done.id,
@@ -505,9 +574,7 @@ fn parse_slide_shapes(xml: &str, part: &str) -> Result<Vec<PptxShape>, String> {
                         top.in_xfrm = false;
                     }
                 }
-                for active in &mut stack {
-                    active.depth = active.depth.saturating_sub(1);
-                }
+                xml_depth = xml_depth.saturating_sub(1);
             }
             Ok(Event::Eof) => break,
             Err(e) => return Err(format!("PPTX slide XML parse error ({part}): {e}")),
@@ -558,4 +625,131 @@ fn collect_drawing_text(xml: &str) -> Result<String, String> {
         buf.clear();
     }
     Ok(normalize_whitespace(&tokens.join(" ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write};
+
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    use super::{
+        MAX_PPTX_SHAPE_DEPTH, MAX_PPTX_SHAPES_PER_SLIDE, extract_pptx_snapshot, parse_slide_shapes,
+    };
+
+    fn build_pptx(entries: &[(&str, &str)]) -> Vec<u8> {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for &(name, data) in entries {
+            writer
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(data.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn duplicate_slide_and_notes_targets_are_deduplicated() {
+        let pptx = build_pptx(&[
+            (
+                "ppt/presentation.xml",
+                r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId1"/><p:sldId id="258" r:id="rId2"/><p:sldId id="259" r:id="rId3"/></p:sldIdLst></p:presentation>"#,
+            ),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="./slides/slide1.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/slides/slide1.xml",
+                r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>One</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+            ),
+            (
+                "ppt/slides/slide2.xml",
+                r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Two</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+            ),
+            (
+                "ppt/slides/_rels/slide1.xml.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/slides/_rels/slide2.xml.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/notesSlides/notesSlide1.xml",
+                r#"<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:t>Shared note</a:t></p:notes>"#,
+            ),
+        ]);
+
+        let snap = extract_pptx_snapshot(&pptx).unwrap();
+        assert_eq!(snap.slides.len(), 2);
+        assert_eq!(snap.slides[0].part, "ppt/slides/slide1.xml");
+        assert_eq!(snap.slides[0].notes, "Shared note");
+        assert_eq!(snap.slides[1].part, "ppt/slides/slide2.xml");
+        assert_eq!(snap.slides[1].notes, "");
+    }
+
+    #[test]
+    fn deeply_nested_group_shapes_and_text_amplification_are_bounded() {
+        let wrap = |inner: &str| {
+            format!(
+                r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree>{inner}</p:spTree></p:cSld></p:sld>"#
+            )
+        };
+
+        // Nested shape preserves id, name, transform, and text propagation via `xml_depth`.
+        let nested_xml = wrap(
+            r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="1" name="Grp"/></p:nvGrpSpPr><p:sp><p:nvSpPr><p:cNvPr id="7" name="Box"/></p:nvSpPr><p:spPr><a:xfrm><a:off x="10" y="20"/><a:ext cx="30" cy="40"/></a:xfrm></p:spPr><p:txBody><a:p><a:r><a:t>hi</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp>"#,
+        );
+        let shapes = parse_slide_shapes(&nested_xml, "ppt/slides/slide1.xml").unwrap();
+        assert_eq!(shapes.len(), 2);
+        assert_eq!(shapes[0].shape_type, "shape");
+        assert_eq!(shapes[0].id.as_deref(), Some("7"));
+        assert_eq!(shapes[0].name.as_deref(), Some("Box"));
+        assert_eq!(shapes[0].x, Some(10.0));
+        assert_eq!(shapes[0].y, Some(20.0));
+        assert_eq!(shapes[0].width, Some(30.0));
+        assert_eq!(shapes[0].height, Some(40.0));
+        assert_eq!(shapes[0].text, "hi");
+        assert_eq!(shapes[1].shape_type, "group");
+        assert_eq!(shapes[1].id.as_deref(), Some("1"));
+        assert_eq!(shapes[1].text, "hi");
+
+        // Exact depth limit succeeds; one level deeper fails.
+        let at_limit = wrap(&format!(
+            "{}{}",
+            "<p:grpSp>".repeat(MAX_PPTX_SHAPE_DEPTH),
+            "</p:grpSp>".repeat(MAX_PPTX_SHAPE_DEPTH),
+        ));
+        assert_eq!(
+            parse_slide_shapes(&at_limit, "ppt/slides/slide1.xml")
+                .unwrap()
+                .len(),
+            MAX_PPTX_SHAPE_DEPTH
+        );
+
+        let over_limit = wrap(&format!(
+            "{}{}",
+            "<p:grpSp>".repeat(MAX_PPTX_SHAPE_DEPTH + 1),
+            "</p:grpSp>".repeat(MAX_PPTX_SHAPE_DEPTH + 1),
+        ));
+        let err = parse_slide_shapes(&over_limit, "ppt/slides/slide1.xml").unwrap_err();
+        assert!(err.contains("nested shape limit"), "unexpected: {err}");
+
+        // 64 nested shapes * 300 KB token exceeds the 16 MiB cumulative text budget.
+        let payload = "a".repeat(300_000);
+        let amplified = wrap(&format!(
+            "{}<p:sp><p:txBody><a:p><a:r><a:t>{payload}</a:t></a:r></a:p></p:txBody></p:sp>{}",
+            "<p:grpSp>".repeat(MAX_PPTX_SHAPE_DEPTH - 1),
+            "</p:grpSp>".repeat(MAX_PPTX_SHAPE_DEPTH - 1),
+        ));
+        let err = parse_slide_shapes(&amplified, "ppt/slides/slide1.xml").unwrap_err();
+        assert!(err.contains("text budget"), "unexpected: {err}");
+
+        // Empty self-closing shapes are counted incrementally against `MAX_PPTX_SHAPES_PER_SLIDE`.
+        let too_many = wrap(&"<p:sp/>".repeat(MAX_PPTX_SHAPES_PER_SLIDE + 1));
+        let err = parse_slide_shapes(&too_many, "ppt/slides/slide1.xml").unwrap_err();
+        assert!(err.contains("shape limit"), "unexpected: {err}");
+    }
 }

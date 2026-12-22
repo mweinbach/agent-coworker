@@ -309,11 +309,13 @@ function withoutReleaseSecrets(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 
 /**
  * Returns the `cowork-release` binary: `COWORK_RELEASE_BIN` when set, otherwise a host
- * `cargo build -p cowork-release --release` in `root`.
+ * `cargo build -p cowork-release --release` in `root`. When `rustTarget` is given (for native
+ * builds, matching the desktop/server `--target` dir), Cargo shares `target/<rustTarget>/release`.
  */
 export async function resolveCoworkReleaseBin(params: {
   root: string;
   env?: NodeJS.ProcessEnv;
+  rustTarget?: string;
 }): Promise<string> {
   const env = params.env ?? process.env;
   const override = env.COWORK_RELEASE_BIN?.trim();
@@ -327,33 +329,46 @@ export async function resolveCoworkReleaseBin(params: {
   const targetDir = env.CARGO_TARGET_DIR?.trim()
     ? path.resolve(params.root, env.CARGO_TARGET_DIR.trim())
     : path.join(params.root, "target");
+  const args = [
+    "cargo",
+    "build",
+    "-p",
+    "cowork-release",
+    "--release",
+    "--locked",
+    ...(params.rustTarget ? ["--target", params.rustTarget] : []),
+  ];
   console.log("[release] Building cowork-release (host, release)...");
-  await runCommand(["cargo", "build", "-p", "cowork-release", "--release", "--locked"], {
+  await runCommand(args, {
     cwd: params.root,
     env: withoutReleaseSecrets(env),
   });
-  const bin = path.join(
-    targetDir,
-    "release",
-    hostPlatform() === "win32" ? "cowork-release.exe" : "cowork-release",
-  );
+  const exeName = hostPlatform() === "win32" ? "cowork-release.exe" : "cowork-release";
+  const bin = params.rustTarget
+    ? path.join(targetDir, params.rustTarget, "release", exeName)
+    : path.join(targetDir, "release", exeName);
   if (!fsSync.existsSync(bin)) {
     throw new Error(`cargo build did not produce ${bin}`);
   }
   return bin;
 }
 
-/** A runner that resolves (and if needed builds) `cowork-release` on first use. */
+/** A runner that resolves (and if needed builds) `cowork-release` on first use or warmup. */
 export function createCoworkReleaseRunner(params: {
   root: string;
   env?: NodeJS.ProcessEnv;
-}): CoworkReleaseRunner {
+  rustTarget?: string;
+}): CoworkReleaseRunner & { warmup: () => Promise<string> } {
   let bin: Promise<string> | undefined;
-  return async (args, options = {}) => {
+  const warmup = (): Promise<string> => {
     bin ??= resolveCoworkReleaseBin(params);
-    await runCommand([await bin, ...args], {
+    return bin;
+  };
+  const runner: CoworkReleaseRunner = async (args, options = {}) => {
+    await runCommand([await warmup(), ...args], {
       cwd: params.root,
       env: options.env ?? withoutReleaseSecrets(params.env ?? process.env),
     });
   };
+  return Object.assign(runner, { warmup });
 }

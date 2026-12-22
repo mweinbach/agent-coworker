@@ -16,7 +16,10 @@ use rune::{El, TextEdit, col, el, row, text};
 use rune_kit::{ControlSize, Dialog, Kit, Select, TextInput};
 use serde_json::{Value, json};
 
-use crate::actions::{Action, NavAction, SettingsAction};
+#[cfg(test)]
+use crate::actions::NavAction;
+use crate::actions::{Action, SettingsAction};
+#[cfg(test)]
 use crate::router::SettingsPageId;
 use crate::state::{AppState, PluginSummary, ProviderStatusSummary, SkillSummary, WorkspaceRecord};
 use crate::theme::{ThemeTokens, layout};
@@ -44,16 +47,20 @@ pub const WEB_SEARCH_BACKENDS: &[(&str, &str)] = &[
     ("native", "Provider native"),
     ("exa", "Exa Search"),
     ("parallel", "Parallel Search"),
+    ("perplexity", "Perplexity Search"),
 ];
 
 /// Supported local search fallback identifiers when `webSearchBackend == "native"`.
-pub const LOCAL_SEARCH_FALLBACKS: &[(&str, &str)] =
-    &[("exa", "Exa Search"), ("parallel", "Parallel Search")];
+pub const LOCAL_SEARCH_FALLBACKS: &[(&str, &str)] = &[
+    ("exa", "Exa Search"),
+    ("parallel", "Parallel Search"),
+    ("perplexity", "Perplexity Search"),
+];
 
 /// Supported Codex web search mode options.
 pub const CODEX_WEB_SEARCH_MODES: &[&str] = &["disabled", "cached", "live"];
 
-/// Resolves the effective search provider (`"native" | "exa" | "parallel"`) from `providerOptions`.
+/// Resolves the effective search provider (`"native" | "exa" | "parallel" | "perplexity"`) from `providerOptions`.
 pub fn workspace_search_provider(provider_options: Option<&Value>) -> &'static str {
     let codex_backend = provider_options
         .and_then(|v| v.pointer("/codex-cli/webSearchBackend"))
@@ -70,18 +77,20 @@ pub fn workspace_search_provider(provider_options: Option<&Value>) -> &'static s
         match codex_backend {
             "exa" => "exa",
             "parallel" => "parallel",
+            "perplexity" => "perplexity",
             _ => "native",
         }
     }
 }
 
-/// Resolves the non-Codex fallback local search provider (`"exa" | "parallel"`).
+/// Resolves the non-Codex fallback local search provider (`"exa" | "parallel" | "perplexity"`).
 pub fn workspace_local_search_fallback(provider_options: Option<&Value>) -> &'static str {
     match provider_options
         .and_then(|v| v.pointer("/codex-cli/webSearchFallbackBackend"))
         .and_then(Value::as_str)
     {
         Some("parallel") => "parallel",
+        Some("perplexity") => "perplexity",
         _ => "exa",
     }
 }
@@ -103,6 +112,7 @@ pub fn patch_search_provider(existing: Option<&Value>, backend: &str) -> Value {
     let normalized = match backend {
         "exa" => "exa",
         "parallel" => "parallel",
+        "perplexity" => "perplexity",
         _ => "native",
     };
     let mut root = existing
@@ -130,10 +140,10 @@ pub fn patch_search_provider(existing: Option<&Value>, backend: &str) -> Value {
 
 /// Produces an updated `providerOptions` map for changing local fallback provider.
 pub fn patch_local_search_fallback(existing: Option<&Value>, fallback: &str) -> Value {
-    let normalized = if fallback == "parallel" {
-        "parallel"
-    } else {
-        "exa"
+    let normalized = match fallback {
+        "parallel" => "parallel",
+        "perplexity" => "perplexity",
+        _ => "exa",
     };
     patch_codex_option(existing, "webSearchFallbackBackend", json!(normalized))
 }
@@ -641,34 +651,6 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
 
     let mut overlays = Vec::new();
     let mut children = Vec::new();
-
-    if let Some(err) = s
-        .settings_mutation_error
-        .as_deref()
-        .filter(|e| !e.trim().is_empty())
-    {
-        children.push(
-            row()
-                .w_full()
-                .items_center()
-                .gap(8.0)
-                .child(
-                    el().grow(1.0)
-                        .min_w(0.0)
-                        .child(Banner::new(Tone::Danger, err).build(k, t)),
-                )
-                .child(
-                    secondary_button("Dismiss")
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut AppState| {
-                            s.dispatch(Action::Settings(
-                                SettingsAction::DismissSettingsMutationError,
-                            ));
-                        })
-                        .build(k),
-                ),
-        );
-    }
 
     let mut tabs: Vec<(&'static str, ToolAccessTab)> = vec![
         ("Plugins", ToolAccessTab::Plugins),
@@ -2514,45 +2496,59 @@ fn search_tab_view(
 fn tool_providers_section(s: &AppState, ws: &WorkspaceRecord, k: &Kit, t: &ThemeTokens) -> El {
     let mut section = Section::new()
         .title("Tool providers")
-        .description("API keys powering local web search tools for models without native search.")
-        .action(
-            secondary_button("Configure in Models")
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
-                    s.dispatch_tx(
-                        Action::Navigate(NavAction::OpenSettings(Some(SettingsPageId::Models))),
-                        tx,
-                    );
-                })
-                .build(k),
-        );
+        .description("API keys powering local web search tools for models without native search.");
 
     let statuses = workspace_provider_statuses(s, Some(ws.id.as_str()));
     let google_status = statuses.iter().find(|st| st.provider == "google");
 
-    for (method_id, name, subtitle, is_exa) in [
+    #[derive(Clone, Copy)]
+    enum ToolKeySlot {
+        Exa,
+        Parallel,
+        Perplexity,
+    }
+    impl ToolKeySlot {
+        fn edit(self, s: &AppState) -> &rune::TextEdit {
+            match self {
+                Self::Exa => &s.settings_ui.tool_key_exa_edit,
+                Self::Parallel => &s.settings_ui.tool_key_parallel_edit,
+                Self::Perplexity => &s.settings_ui.tool_key_perplexity_edit,
+            }
+        }
+        fn edit_mut(self, s: &mut AppState) -> &mut rune::TextEdit {
+            match self {
+                Self::Exa => &mut s.settings_ui.tool_key_exa_edit,
+                Self::Parallel => &mut s.settings_ui.tool_key_parallel_edit,
+                Self::Perplexity => &mut s.settings_ui.tool_key_perplexity_edit,
+            }
+        }
+    }
+
+    for (method_id, name, subtitle, slot) in [
         (
             "exa_api_key",
             "Exa Search",
             "Semantic web search and page content extraction.",
-            true,
+            ToolKeySlot::Exa,
         ),
         (
             "parallel_api_key",
             "Parallel Search",
             "Parallel AI search queries and curated web extracts.",
-            false,
+            ToolKeySlot::Parallel,
+        ),
+        (
+            "perplexity_api_key",
+            "Perplexity Search",
+            "Perplexity Search API for ranked web results, plus Agent API image search.",
+            ToolKeySlot::Perplexity,
         ),
     ] {
         let saved_mask = google_status
             .and_then(|st| st.saved_api_key_masks.get(method_id))
             .filter(|m| !m.trim().is_empty());
         let connected = saved_mask.is_some();
-        let edit = if is_exa {
-            &s.settings_ui.tool_key_exa_edit
-        } else {
-            &s.settings_ui.tool_key_parallel_edit
-        };
+        let edit = slot.edit(s);
         let empty = edit.text.trim().is_empty();
         let ws_id = ws.id.clone();
         let method_owned = method_id.to_string();
@@ -2616,13 +2612,7 @@ fn tool_providers_section(s: &AppState, ws: &WorkspaceRecord, k: &Kit, t: &Theme
                                         "Paste API key..."
                                     })
                                     .secure()
-                                    .on_edit(move |s: &mut AppState| {
-                                        if is_exa {
-                                            &mut s.settings_ui.tool_key_exa_edit
-                                        } else {
-                                            &mut s.settings_ui.tool_key_parallel_edit
-                                        }
-                                    }),
+                                    .on_edit(move |s: &mut AppState| slot.edit_mut(s)),
                                 edit,
                             )
                             .width(280.0)
@@ -2633,11 +2623,7 @@ fn tool_providers_section(s: &AppState, ws: &WorkspaceRecord, k: &Kit, t: &Theme
                                 .icon(&icons::KEY)
                                 .disabled(empty)
                                 .on_press(move |s: &mut AppState| {
-                                    let val = if is_exa {
-                                        s.settings_ui.tool_key_exa_edit.text.trim().to_string()
-                                    } else {
-                                        s.settings_ui.tool_key_parallel_edit.text.trim().to_string()
-                                    };
+                                    let val = slot.edit(s).text.trim().to_string();
                                     if !val.is_empty() {
                                         s.dispatch(Action::Settings(
                                             SettingsAction::SetProviderApiKeyForMethod {
@@ -2647,13 +2633,7 @@ fn tool_providers_section(s: &AppState, ws: &WorkspaceRecord, k: &Kit, t: &Theme
                                                 api_key: val,
                                             },
                                         ));
-                                        if is_exa {
-                                            s.settings_ui.tool_key_exa_edit =
-                                                rune::TextEdit::new("");
-                                        } else {
-                                            s.settings_ui.tool_key_parallel_edit =
-                                                rune::TextEdit::new("");
-                                        }
+                                        *slot.edit_mut(s) = rune::TextEdit::new("");
                                     }
                                 })
                                 .build(k),

@@ -10,10 +10,9 @@ use std::path::Path;
 use cowork_config::canonicalize_sync;
 use cowork_env::{
     RuntimeInstallOptions, TrustedKeyRing, attestation_sidecar_path, build_signed_v1_zip_fixture,
-    install_v1_zip_runtime, resolve_host_asset,
+    ed25519_public_key_bytes_from_seed, install_v1_zip_runtime, resolve_host_asset,
 };
 use cowork_server::ServerOptions;
-use ed25519_dalek::SigningKey;
 
 fn write_executable(path: &Path, body: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -49,16 +48,19 @@ fn install_signed_runtime(
 
     let asset = resolve_host_asset().unwrap();
     let key_id = "test-srv-recheck-key";
-    let signing_key = SigningKey::from_bytes(&[0x5a_u8; 32]);
+    let signing_key_seed = [0x5a_u8; 32];
     let mut ring = TrustedKeyRing::with_official_defaults();
-    ring.insert_verifying_key(key_id, signing_key.verifying_key());
+    ring.insert_verifying_key(
+        key_id,
+        ed25519_public_key_bytes_from_seed(&signing_key_seed),
+    );
     let zip_path = root.join("runtime.zip");
     build_signed_v1_zip_fixture(
         &staging,
         "2026-06-22",
         &asset,
         key_id,
-        &signing_key,
+        &signing_key_seed,
         &zip_path,
     )
     .unwrap();

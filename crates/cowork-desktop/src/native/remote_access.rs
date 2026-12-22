@@ -130,6 +130,7 @@ pub fn remote_access_state_from_mobile_h3(
             trusted_phones: Vec::new(),
             error,
             relay_url: None,
+            workspace_id: None,
         };
     };
 
@@ -153,6 +154,7 @@ pub fn remote_access_state_from_mobile_h3(
         trusted_phones,
         error,
         relay_url,
+        workspace_id: None,
     }
 }
 
@@ -345,7 +347,7 @@ impl RemoteAccessBridge {
             }
         };
         if let Some(ev) = next_emit {
-            (self.emit)(StoreEvent::RemoteAccessChanged(ev));
+            self.emit_state(ev);
         }
         self.sync_poller();
     }
@@ -368,7 +370,7 @@ impl RemoteAccessBridge {
             }
         };
         if let Some(ev) = next_emit {
-            (self.emit)(StoreEvent::RemoteAccessChanged(ev));
+            self.emit_state(ev);
         }
         self.sync_poller();
     }
@@ -395,7 +397,7 @@ impl RemoteAccessBridge {
             }
         };
         if let Some(ev) = next_emit {
-            (self.emit)(StoreEvent::RemoteAccessChanged(ev));
+            self.emit_state(ev);
         }
         self.sync_poller();
     }
@@ -509,6 +511,7 @@ impl RemoteAccessBridge {
             trusted_phones: Vec::new(),
             error: None,
             relay_url: None,
+            workspace_id: None,
         });
     }
 
@@ -851,12 +854,23 @@ impl RemoteAccessBridge {
         .await;
     }
 
+    /// Sends `state` to the UI with the workspace whose server carries the endpoint.
+    fn emit_state(&self, mut state: RemoteAccessState) {
+        state.workspace_id = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_workspace_id
+            .clone();
+        (self.emit)(StoreEvent::RemoteAccessChanged(state));
+    }
+
     fn publish_state(&self, state: RemoteAccessState) {
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.last_state = state.clone();
         }
-        (self.emit)(StoreEvent::RemoteAccessChanged(state));
+        self.emit_state(state);
         self.sync_poller();
     }
 

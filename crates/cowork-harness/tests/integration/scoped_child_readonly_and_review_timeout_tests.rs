@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_config::{LoadConfigOptions, ProviderName, SandboxConfig, SandboxMode, load_config};
 use cowork_harness::agents::{
     AgentControl, AgentControlConfig, AgentSpawnRequest, ChildTurnError, ChildTurnExecutor,
@@ -20,7 +21,6 @@ use cowork_harness::agents::{
 use cowork_inference::TurnUsage;
 use cowork_sandbox::{ResolveSandboxPolicyInput, SandboxPolicy, resolve_sandbox_policy};
 use cowork_storage::{SessionDb, SessionDbOptions};
-use parking_lot::Mutex;
 use tokio::sync::Notify;
 use uuid::Uuid;
 

@@ -290,6 +290,19 @@ async fn codex_dynamic_workflow_call_sees_the_session_cost_bridge() {
     );
 
     let log = iso.logged();
+    // Deferred tool search hides schemas only: Codex keeps the session's own shell and sandbox.
+    let thread_start = log
+        .iter()
+        .find(|m| m["method"] == "thread/start")
+        .unwrap_or_else(|| panic!("no thread/start sent to Codex: {log:?}"));
+    assert_ne!(
+        thread_start["params"]["sandbox"], "read-only",
+        "{thread_start}"
+    );
+    assert_ne!(
+        thread_start["params"]["config"]["features"]["shell_tool"], false,
+        "{thread_start}"
+    );
     let reply = log
         .iter()
         .find(|m| m["id"] == "srv-0" && m.get("method").is_none())

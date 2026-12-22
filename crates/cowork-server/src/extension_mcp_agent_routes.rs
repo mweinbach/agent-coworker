@@ -5,6 +5,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_config::{
     AgentConfig, ChildModelRoutingMode, ProviderName, ToolCallingConfig, ToolCallingStrategy,
     canonicalize_sync, get_ai_coworker_paths, normalize_child_routing_config,
@@ -41,7 +42,6 @@ use cowork_sandbox::{
 };
 use cowork_storage::SessionKind;
 use cowork_tools::{ApprovalHandler, ToolExecutionContext, discover_skills_for_config};
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -50,7 +50,9 @@ use crate::jsonrpc_turn::{
     ActiveTurnControl, build_memory_prompt_section, new_canonical_message, new_text_block,
     parse_stored_canonical_messages, select_provider_transport,
 };
-use crate::registry::{LiveSession, ServerRuntimeState, overlay_session_provider_options};
+use crate::registry::{
+    LiveSession, ServerRuntimeState, map_remove_if, overlay_session_provider_options,
+};
 
 /// Points a turn's tool env (`HOME`, `COWORK_HOME_OVERRIDE`) at the user home. Both name the
 /// home, not the Cowork dir: consumers such as `windows_sandbox_home` and `resolve_home_dir`
@@ -84,9 +86,11 @@ struct ChildActiveTurnGuard {
 
 impl Drop for ChildActiveTurnGuard {
     fn drop(&mut self) {
-        self.runtime
-            .active_turns
-            .remove_if(&self.agent_id, |_, ctrl| ctrl.turn_id == self.turn_id);
+        drop(map_remove_if(
+            &self.runtime.active_turns,
+            &self.agent_id,
+            |_, ctrl| ctrl.turn_id == self.turn_id,
+        ));
         self.runtime.turn_settled_notify.notify_waiters();
     }
 }
@@ -160,7 +164,7 @@ impl ServerRuntimeState {
             };
             {
                 let mut live = live_arc.lock();
-                if live.busy || self.active_turns.contains_key(agent_id) {
+                if live.busy || self.active_turns.read().contains_key(agent_id) {
                     return Err(format!(
                         "Child agent '{agent_id}' is already running a turn; wait for it to finish."
                     ));
@@ -547,21 +551,24 @@ impl ChildTurnExecutor for ServerChildTurnExecutor {
         ));
         // `AgentControl` holds the child's thread reservation (`reserve_child_turn`) for this
         // run, so no direct turn can own the slot; never replace one that somehow does.
-        match runtime.active_turns.entry(input.agent_id.clone()) {
-            dashmap::mapref::entry::Entry::Occupied(_) => {
-                return Err(ChildTurnError::from(format!(
-                    "Child agent '{}' is already running a turn.",
-                    input.agent_id
-                )));
-            }
-            dashmap::mapref::entry::Entry::Vacant(slot) => {
-                slot.insert(ActiveTurnControl {
-                    turn_id: turn_id.clone(),
-                    cancel: runner.cancellation_handle(),
-                    steer: Arc::clone(&child_steer),
-                    interactions: Arc::clone(&child_im),
-                    mention_context,
-                });
+        {
+            let mut active_turns = runtime.active_turns.write();
+            match active_turns.entry(input.agent_id.clone()) {
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    return Err(ChildTurnError::from(format!(
+                        "Child agent '{}' is already running a turn.",
+                        input.agent_id
+                    )));
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(ActiveTurnControl {
+                        turn_id: turn_id.clone(),
+                        cancel: runner.cancellation_handle(),
+                        steer: Arc::clone(&child_steer),
+                        interactions: Arc::clone(&child_im),
+                        mention_context,
+                    });
+                }
             }
         }
         let _active_turn_guard = ChildActiveTurnGuard {
@@ -570,13 +577,21 @@ impl ChildTurnExecutor for ServerChildTurnExecutor {
             turn_id: turn_id.clone(),
         };
 
+        let require_file_approval = merged_provider_opts
+            .get("requireFileChangeApproval")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            && !effective_yolo;
         let parent_approval: Option<Arc<dyn ApprovalHandler>> = if effective_yolo {
             None
         } else {
             runtime
-                .interaction_managers
-                .get(&input.parent_session_id)
-                .map(|im| Arc::clone(im.value()) as Arc<dyn ApprovalHandler>)
+                .ensure_thread_interaction_manager(
+                    &input.parent_session_id,
+                    effective_yolo,
+                    require_file_approval,
+                )
+                .map(|im| im as Arc<dyn ApprovalHandler>)
         };
 
         let mut tool_env = runtime.effective_tool_env();
@@ -627,6 +642,7 @@ impl ChildTurnExecutor for ServerChildTurnExecutor {
             task_bridge: None,
             cost_tracker_bridge: None,
             on_workflow_progress: None,
+            on_code_mode_call: None,
             in_task_context: false,
             stop_after_step: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             before_tool_invocation: Some(child_before_tool),
@@ -824,22 +840,28 @@ impl ServerRuntimeState {
 
     pub(crate) fn workspace_mutation_block_reason(&self, cwd: &Path) -> Option<String> {
         let cwd_str = cwd.to_string_lossy();
-        for entry in self.sessions.iter() {
-            let id = entry.key().clone();
+        let snapshot: Vec<(String, Arc<Mutex<LiveSession>>)> = self
+            .sessions
+            .read()
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        for (id, live_arc) in snapshot {
             let (is_cwd, busy) = {
-                let live = entry.value().lock();
+                let live = live_arc.lock();
                 (live.cwd == cwd_str, live.busy)
             };
             if !is_cwd {
                 continue;
             }
-            if busy || self.active_turns.contains_key(&id) {
+            if busy || self.active_turns.read().contains_key(&id) {
                 return Some(
                     "Skills and plugins cannot be modified while a turn is active in this workspace."
                         .to_owned(),
                 );
             }
-            if let Some(ctrl) = self.agent_controls.get(&id)
+            let ctrl = self.agent_controls.read().get(&id).cloned();
+            if let Some(ctrl) = ctrl
                 && ctrl.list(false).iter().any(|a| a.busy)
             {
                 return Some(
@@ -853,9 +875,10 @@ impl ServerRuntimeState {
 
     fn broadcast_workspace_notification(&self, cwd: &Path, outbound: &JsonRpcLiteOutbound) {
         // Queue overflow disconnects the recipient and sweeps the subscription map.
-        // Release the shard guard before sending, and serialize the frame once.
+        // Release the map read guard before sending, and serialize the frame once.
         let recipients: Vec<String> = self
             .workspace_subscribers
+            .read()
             .get(cwd.to_string_lossy().as_ref())
             .map(|subs| {
                 subs.iter()
@@ -948,9 +971,10 @@ impl ServerRuntimeState {
     pub async fn broadcast_all_workspace_control_refreshes(self: &Arc<Self>) {
         let cwds: Vec<PathBuf> = self
             .workspace_subscribers
+            .read()
             .iter()
-            .filter(|e| !e.value().is_empty())
-            .map(|e| PathBuf::from(e.key().clone()))
+            .filter(|(_, subs)| !subs.is_empty())
+            .map(|(k, _)| PathBuf::from(k))
             .collect();
         for cwd in cwds {
             self.broadcast_workspace_control_refresh(&cwd).await;
@@ -1030,11 +1054,7 @@ impl ServerRuntimeState {
     /// Pushes a thread's current effective config into its cached child-agent controller, if
     /// one exists, so routing changes apply without waiting for the next turn.
     pub(crate) fn refresh_agent_control_config(&self, thread_id: &str) {
-        let Some(ctrl) = self
-            .agent_controls
-            .get(thread_id)
-            .map(|c| Arc::clone(c.value()))
-        else {
+        let Some(ctrl) = self.agent_controls.read().get(thread_id).cloned() else {
             return;
         };
         let Some(live_arc) = self.get_live_thread(thread_id) else {
@@ -1060,9 +1080,8 @@ impl ServerRuntimeState {
                 .ok_or_else(|| format!("Unknown thread: {thread_id}"))?,
         };
 
-        if let Some(existing) = self.agent_controls.get(thread_id) {
-            let ctrl = Arc::clone(existing.value());
-            drop(existing);
+        let existing = self.agent_controls.read().get(thread_id).cloned();
+        if let Some(ctrl) = existing {
             // The cached controller outlives turns; re-derive its parent config so session
             // config changes (e.g. child model routing) apply to the next spawn.
             if let Ok(cfg) = self.agent_control_config(cwd, &live_arc) {
@@ -1140,17 +1159,24 @@ impl ServerRuntimeState {
         });
 
         // Concurrent first-time callers can all reach this point (the lookup above and the
-        // `.await` in between are not atomic). Install under the map entry's shard lock and hand
+        // `.await` in between are not atomic). Install under the map's write lock and hand
         // every caller the winning controller, so children, list/input/close and the
         // per-parent slot cap all go through one instance. A losing controller has spawned no
         // tasks or watchers (construction only hydrates rows and stores closures), so dropping
         // it is side-effect free.
-        Ok(Arc::clone(
-            self.agent_controls
-                .entry(thread_id.to_owned())
-                .or_insert(ctrl)
-                .value(),
-        ))
+        let (winner, dropped) = {
+            let mut controls = self.agent_controls.write();
+            match controls.entry(thread_id.to_owned()) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    (Arc::clone(entry.get()), Some(ctrl))
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    (Arc::clone(slot.insert(ctrl)), None)
+                }
+            }
+        };
+        drop(dropped);
+        Ok(winner)
     }
 
     // =========================================================================
@@ -1515,7 +1541,7 @@ impl ServerRuntimeState {
                     "cowork/plugins/update" => {
                         let plugin_id = req_str(method, &params_obj, "pluginId")?;
                         let scope = opt_plugin_scope(method, &params_obj)?;
-                        invalidate_all_mcp = scope.as_deref() == Some("user");
+                        invalidate_all_mcp = plugin_mutation_invalidates_all_mcp(scope.as_deref());
                         ext.update_plugin(&cfg, &plugin_id, scope.as_deref())
                             .await
                             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, m))?;
@@ -1523,21 +1549,21 @@ impl ServerRuntimeState {
                     "cowork/plugins/enable" => {
                         let plugin_id = req_str(method, &params_obj, "pluginId")?;
                         let scope = opt_plugin_scope(method, &params_obj)?;
-                        invalidate_all_mcp = scope.as_deref() == Some("user");
+                        invalidate_all_mcp = plugin_mutation_invalidates_all_mcp(scope.as_deref());
                         ext.set_plugin_enabled(&cfg, &plugin_id, scope.as_deref(), true)
                             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, m))?;
                     }
                     "cowork/plugins/disable" => {
                         let plugin_id = req_str(method, &params_obj, "pluginId")?;
                         let scope = opt_plugin_scope(method, &params_obj)?;
-                        invalidate_all_mcp = scope.as_deref() == Some("user");
+                        invalidate_all_mcp = plugin_mutation_invalidates_all_mcp(scope.as_deref());
                         ext.set_plugin_enabled(&cfg, &plugin_id, scope.as_deref(), false)
                             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, m))?;
                     }
                     _ => {
                         let plugin_id = req_str(method, &params_obj, "pluginId")?;
                         let scope = opt_plugin_scope(method, &params_obj)?;
-                        invalidate_all_mcp = scope.as_deref() == Some("user");
+                        invalidate_all_mcp = plugin_mutation_invalidates_all_mcp(scope.as_deref());
                         ext.delete_plugin(&cfg, &plugin_id, scope.as_deref())
                             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, m))?;
                     }
@@ -1808,7 +1834,7 @@ impl ServerRuntimeState {
                     plugin_scope.as_deref(),
                 )
                 .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, m))?;
-                if source == McpConfigSource::User || plugin_scope.as_deref() == Some("user") {
+                if mcp_set_enabled_invalidates_all(source, plugin_scope.as_deref()) {
                     self.mcp_tool_cache.invalidate_all().await;
                 } else {
                     self.mcp_tool_cache
@@ -2774,6 +2800,16 @@ fn req_str_untrimmed(
         })
 }
 
+fn plugin_mutation_invalidates_all_mcp(scope: Option<&str>) -> bool {
+    // Omitted scope may target a user-scoped plugin, so invalidate every workspace cache.
+    scope != Some("workspace")
+}
+
+fn mcp_set_enabled_invalidates_all(source: McpConfigSource, plugin_scope: Option<&str>) -> bool {
+    source == McpConfigSource::User
+        || (source == McpConfigSource::Plugin && plugin_mutation_invalidates_all_mcp(plugin_scope))
+}
+
 fn opt_plugin_scope(
     method: &str,
     map: &Map<String, Value>,
@@ -2941,5 +2977,45 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn plugin_mutation_invalidates_all_mcp_unless_workspace_scoped() {
+        assert!(plugin_mutation_invalidates_all_mcp(Some("user")));
+        assert!(plugin_mutation_invalidates_all_mcp(None));
+        assert!(!plugin_mutation_invalidates_all_mcp(Some("workspace")));
+    }
+
+    #[test]
+    fn mcp_set_enabled_invalidates_all_for_user_and_non_workspace_plugins() {
+        assert!(mcp_set_enabled_invalidates_all(McpConfigSource::User, None));
+        assert!(mcp_set_enabled_invalidates_all(
+            McpConfigSource::User,
+            Some("workspace")
+        ));
+        assert!(mcp_set_enabled_invalidates_all(
+            McpConfigSource::Plugin,
+            Some("user")
+        ));
+        assert!(mcp_set_enabled_invalidates_all(
+            McpConfigSource::Plugin,
+            None
+        ));
+        assert!(!mcp_set_enabled_invalidates_all(
+            McpConfigSource::Plugin,
+            Some("workspace")
+        ));
+        assert!(!mcp_set_enabled_invalidates_all(
+            McpConfigSource::Workspace,
+            None
+        ));
+        assert!(!mcp_set_enabled_invalidates_all(
+            McpConfigSource::Workspace,
+            Some("user")
+        ));
+        assert!(!mcp_set_enabled_invalidates_all(
+            McpConfigSource::System,
+            None
+        ));
     }
 }

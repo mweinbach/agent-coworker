@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -6,10 +7,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cowork_config::AgentConfig;
-use dashmap::DashMap;
-use eventsource_stream::Eventsource;
-use futures_util::StreamExt;
-use parking_lot::Mutex;
+use cowork_config::sse::{SseEvent, SseParser};
+use cowork_config::sync::{Mutex, RwLock};
+use futures_util::{Stream, StreamExt};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -32,11 +32,19 @@ use crate::types::{
 /// Largest stdout frame accepted from a stdio server. Enforced while reading, so a server that
 /// streams one unterminated message cannot grow the line buffer without bound.
 const MAX_STDIO_LINE_BYTES: usize = 10 * 1024 * 1024;
+/// Upper bound on HTTP error response bodies buffered into memory.
+const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// Upper bound on HTTP JSON-RPC response bodies buffered into memory.
+const MAX_HTTP_JSON_BODY_BYTES: usize = MAX_STDIO_LINE_BYTES;
 /// Chunk size used to discard stdio stderr without buffering whole lines.
 const STDERR_DRAIN_CHUNK_BYTES: usize = 8 * 1024;
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const SSE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const VALIDATION_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounded queue depth for server-initiated JSON-RPC requests read off a legacy SSE stream.
+const MAX_PENDING_SSE_SERVER_REQUESTS: usize = 128;
+/// Maximum concurrent responder tasks spawned for server-initiated requests per transport.
+const MAX_CONCURRENT_SERVER_REQUESTS: usize = 32;
 
 const SAFE_ENV_PASSTHROUGH_KEYS: &[&str] = &[
     "HOME",
@@ -162,7 +170,7 @@ pub(crate) struct RequestOptions {
     pub id_slot: Option<Arc<AtomicU64>>,
 }
 
-type PendingMap = DashMap<u64, oneshot::Sender<Result<Value, TransportError>>>;
+type PendingMap = RwLock<HashMap<u64, oneshot::Sender<Result<Value, TransportError>>>>;
 
 /// Handles what a server sends that is not a response to us: its requests (`ping`,
 /// `roots/list`, `sampling/createMessage`, `elicitation/create`) and its notifications
@@ -465,13 +473,14 @@ impl StdioTransport {
             .ok_or_else(|| "Failed to open stdout pipe for MCP stdio child".to_owned())?;
         let stderr = child.stderr.take();
 
-        let pending: Arc<PendingMap> = Arc::new(DashMap::new());
+        let pending: Arc<PendingMap> = Arc::new(RwLock::new(HashMap::new()));
         let pending_reader = Arc::clone(&pending);
         let stdin: SharedStdin = Arc::new(tokio::sync::Mutex::new(Some(stdin)));
         let reply_stdin = Arc::clone(&stdin);
         let reader_done = Arc::new(AtomicBool::new(false));
         let reader_done_flag = Arc::clone(&reader_done);
 
+        let reply_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SERVER_REQUESTS));
         let reader_task = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut buf = Vec::with_capacity(4096);
@@ -500,11 +509,19 @@ impl StdioTransport {
                 }
                 if let Ok(msg) = serde_json::from_str::<Value>(trimmed) {
                     for req in dispatch_incoming(&pending_reader, &msg, sink.as_ref()) {
+                        let Ok(permit) = Arc::clone(&reply_permits).try_acquire_owned() else {
+                            tracing::warn!(
+                                method = %req.method,
+                                "dropping MCP stdio server-initiated request: concurrency limit reached"
+                            );
+                            continue;
+                        };
                         // Off the reader task: answering may wait on the user (elicitation),
                         // and a full stdin pipe must never stall response dispatch.
                         let stdin = Arc::clone(&reply_stdin);
                         let sink = Arc::clone(&sink);
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let reply = answer_server_request(sink.as_ref(), req).await;
                             let _ = write_stdio_frame(&stdin, &reply).await;
                         });
@@ -514,11 +531,9 @@ impl StdioTransport {
             // Flag first (marks the connection unhealthy), then drain: a request that registers
             // after the drain sees the flag.
             reader_done_flag.store(true, Ordering::SeqCst);
-            let keys: Vec<u64> = pending_reader.iter().map(|e| *e.key()).collect();
-            for k in keys {
-                if let Some((_, tx)) = pending_reader.remove(&k) {
-                    let _ = tx.send(Err(TransportError::Other(exit_reason.clone())));
-                }
+            let drained: Vec<_> = pending_reader.write().drain().map(|(_, tx)| tx).collect();
+            for tx in drained {
+                let _ = tx.send(Err(TransportError::Other(exit_reason.clone())));
             }
         });
 
@@ -642,9 +657,9 @@ impl RpcTransport for StdioTransport {
             slot.store(id, Ordering::SeqCst);
         }
         let (tx, rx) = oneshot::channel();
-        self.pending.insert(id, tx);
+        self.pending.write().insert(id, tx);
         if self.reader_done.load(Ordering::SeqCst) {
-            self.pending.remove(&id);
+            self.pending.write().remove(&id);
             return Err("MCP stdio server closed stdout".to_owned().into());
         }
 
@@ -670,7 +685,7 @@ impl RpcTransport for StdioTransport {
             || format!("MCP stdio request \"{method}\" timed out"),
         )
         .await;
-        self.pending.remove(&id);
+        self.pending.write().remove(&id);
         outcome
     }
 
@@ -727,11 +742,9 @@ impl RpcTransport for StdioTransport {
         }
         // The aborted reader may not have drained in-flight requests; fail them now rather
         // than leaving callers waiting for the request timeout.
-        let keys: Vec<u64> = self.pending.iter().map(|e| *e.key()).collect();
-        for k in keys {
-            if let Some((_, tx)) = self.pending.remove(&k) {
-                let _ = tx.send(Err("MCP stdio connection is closed".to_owned().into()));
-            }
+        let drained: Vec<_> = self.pending.write().drain().map(|(_, tx)| tx).collect();
+        for tx in drained {
+            let _ = tx.send(Err("MCP stdio connection is closed".to_owned().into()));
         }
     }
 }
@@ -795,10 +808,7 @@ impl SseTransport {
         sink: Arc<dyn ServerMessageSink>,
     ) -> Result<Arc<Self>, String> {
         let sse_url = Url::parse(sse_url_str).map_err(|e| format!("Invalid SSE URL: {e}"))?;
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client = build_mcp_http_client(&sse_url)?;
         let mut headers = initial_headers.cloned().unwrap_or_default();
 
         // Bound only the wait for response headers; the event stream body stays unbounded.
@@ -808,17 +818,18 @@ impl SseTransport {
         )
         .await
         .map_err(|_| "Timed out waiting for MCP SSE stream response".to_owned())??;
-        let mut event_stream = resp.bytes_stream().eventsource();
+        let mut event_stream = safe_eventsource_stream(resp.bytes_stream());
 
         let (ep_tx, ep_rx) = oneshot::channel::<Result<Url, String>>();
         let mut ep_tx_opt = Some(ep_tx);
-        let pending: Arc<PendingMap> = Arc::new(DashMap::new());
+        let pending: Arc<PendingMap> = Arc::new(RwLock::new(HashMap::new()));
         let pending_reader = Arc::clone(&pending);
         let stream_sink = Arc::clone(&sink);
         let base_sse_url = sse_url.clone();
         // Server-initiated requests are answered and POSTed by a responder task that owns the
         // transport (headers/OAuth); the stream task only queues them.
-        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<IncomingRequest>();
+        let (reply_tx, mut reply_rx) =
+            tokio::sync::mpsc::channel::<IncomingRequest>(MAX_PENDING_SSE_SERVER_REQUESTS);
         let stream_done = Arc::new(AtomicBool::new(false));
         let stream_done_flag = Arc::clone(&stream_done);
 
@@ -851,7 +862,16 @@ impl SseTransport {
                     && let Ok(msg) = serde_json::from_str::<Value>(ev.data.trim())
                 {
                     for req in dispatch_incoming(&pending_reader, &msg, stream_sink.as_ref()) {
-                        let _ = reply_tx.send(req);
+                        match reply_tx.try_send(req) {
+                            Ok(()) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(dropped)) => {
+                                tracing::warn!(
+                                    method = %dropped.method,
+                                    "dropping MCP SSE server-initiated request: responder queue full"
+                                );
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                        }
                     }
                 }
             }
@@ -862,11 +882,9 @@ impl SseTransport {
             }
             // Flag first, then drain: a request that registers after the drain sees the flag.
             stream_done_flag.store(true, Ordering::SeqCst);
-            let keys: Vec<u64> = pending_reader.iter().map(|e| *e.key()).collect();
-            for k in keys {
-                if let Some((_, tx)) = pending_reader.remove(&k) {
-                    let _ = tx.send(Err("MCP SSE stream closed".to_owned().into()));
-                }
+            let drained: Vec<_> = pending_reader.write().drain().map(|(_, tx)| tx).collect();
+            for tx in drained {
+                let _ = tx.send(Err("MCP SSE stream closed".to_owned().into()));
             }
         })));
 
@@ -891,14 +909,23 @@ impl SseTransport {
             reply_task: Mutex::new(None),
         });
         let weak = Arc::downgrade(&transport);
+        let reply_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SERVER_REQUESTS));
         let reply_task = tokio::spawn(async move {
             while let Some(req) = reply_rx.recv().await {
                 let Some(transport) = weak.upgrade() else {
                     break;
                 };
+                let Ok(permit) = Arc::clone(&reply_permits).try_acquire_owned() else {
+                    tracing::warn!(
+                        method = %req.method,
+                        "dropping MCP SSE server-initiated request: concurrency limit reached"
+                    );
+                    continue;
+                };
                 // Answer each request on its own task: one waiting on the user must not hold
                 // up the others.
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let reply = answer_server_request(transport.sink.as_ref(), req).await;
                     let _ = tokio::time::timeout(
                         transport.request_timeout,
@@ -978,12 +1005,16 @@ impl SseTransport {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if ct.contains("application/json")
-                && let Ok(txt) = resp.text().await
-                && !txt.trim().is_empty()
-                && let Ok(val) = serde_json::from_str::<Value>(&txt)
-            {
-                return Ok(Some(val));
+            if ct.contains("application/json") {
+                let bytes = read_body_limited(resp, MAX_HTTP_JSON_BODY_BYTES)
+                    .await
+                    .map_err(|e| format!("MCP SSE POST response failed: {e}"))?;
+                if let Ok(txt) = std::str::from_utf8(&bytes)
+                    && !txt.trim().is_empty()
+                    && let Ok(val) = serde_json::from_str::<Value>(txt)
+                {
+                    return Ok(Some(val));
+                }
             }
             return Ok(None);
         }
@@ -1004,9 +1035,9 @@ impl RpcTransport for SseTransport {
             slot.store(id, Ordering::SeqCst);
         }
         let (tx, rx) = oneshot::channel();
-        self.pending.insert(id, tx);
+        self.pending.write().insert(id, tx);
         if self.stream_done.load(Ordering::SeqCst) {
-            self.pending.remove(&id);
+            self.pending.write().remove(&id);
             return Err("MCP SSE stream closed".to_owned().into());
         }
 
@@ -1038,7 +1069,7 @@ impl RpcTransport for SseTransport {
             || format!("MCP SSE request \"{method}\" timed out"),
         )
         .await;
-        self.pending.remove(&id);
+        self.pending.write().remove(&id);
         outcome
     }
 
@@ -1064,11 +1095,9 @@ impl RpcTransport for SseTransport {
         if let Some(handle) = self.reply_task.lock().take() {
             handle.abort();
         }
-        let keys: Vec<u64> = self.pending.iter().map(|e| *e.key()).collect();
-        for k in keys {
-            if let Some((_, tx)) = self.pending.remove(&k) {
-                let _ = tx.send(Err("MCP SSE transport closed".to_owned().into()));
-            }
+        let drained: Vec<_> = self.pending.write().drain().map(|(_, tx)| tx).collect();
+        for tx in drained {
+            let _ = tx.send(Err("MCP SSE transport closed".to_owned().into()));
         }
     }
 
@@ -1103,6 +1132,7 @@ struct StreamableHttpTransport {
     server_stream_retry_base_ms: AtomicU64,
     request_timeout: Duration,
     sink: Arc<dyn ServerMessageSink>,
+    reply_permits: Arc<tokio::sync::Semaphore>,
     stream_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -1162,10 +1192,7 @@ impl StreamableHttpTransport {
         let url = Url::parse(url_str).map_err(|e| format!("Invalid HTTP MCP URL: {e}"))?;
         // No client-wide timeout: each request carries its own deadline, and long-lived
         // streams (GET server stream, `subscriptions/listen`) must stay open.
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client = build_mcp_http_client(&url)?;
         Ok(Arc::new(Self {
             client,
             url,
@@ -1181,6 +1208,7 @@ impl StreamableHttpTransport {
             server_stream_retry_base_ms: AtomicU64::new(SERVER_STREAM_RETRY_BASE_MS),
             request_timeout: timeouts.request,
             sink,
+            reply_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SERVER_REQUESTS)),
             stream_task: Mutex::new(None),
         }))
     }
@@ -1277,7 +1305,7 @@ impl StreamableHttpTransport {
                 return Err(TransportError::SessionExpired);
             }
             if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
+                let body = read_body_capped(resp, MAX_HTTP_ERROR_BODY_BYTES).await;
                 return Err(TransportError::Http {
                     status: status.as_u16(),
                     body,
@@ -1308,7 +1336,7 @@ impl StreamableHttpTransport {
                 .to_ascii_lowercase();
 
             if ct.contains("text/event-stream") {
-                let mut stream = resp.bytes_stream().eventsource();
+                let mut stream = safe_eventsource_stream(resp.bytes_stream());
                 while let Some(item) = stream.next().await {
                     let ev = item.map_err(|e| {
                         TransportError::Other(format!("MCP StreamableHTTP SSE error: {e}"))
@@ -1335,7 +1363,14 @@ impl StreamableHttpTransport {
                         .to_owned(),
                 ));
             }
-            let msg: Value = resp.json().await.map_err(|e| {
+            let bytes = read_body_limited(resp, MAX_HTTP_JSON_BODY_BYTES)
+                .await
+                .map_err(|e| {
+                    TransportError::Other(format!(
+                        "Invalid JSON from MCP StreamableHTTP server: {e}"
+                    ))
+                })?;
+            let msg: Value = serde_json::from_slice(&bytes).map_err(|e| {
                 TransportError::Other(format!("Invalid JSON from MCP StreamableHTTP server: {e}"))
             })?;
             let (result, requests) = route_http_message(&msg, want_id, self.sink.as_ref());
@@ -1362,7 +1397,7 @@ impl StreamableHttpTransport {
         weak: &std::sync::Weak<Self>,
         last_event_id: &mut Option<String>,
     ) -> ServerStreamEnd {
-        let (request, sink) = {
+        let (request, sink, reply_permits) = {
             let Some(this) = weak.upgrade() else {
                 return ServerStreamEnd::Unsupported;
             };
@@ -1383,7 +1418,7 @@ impl StreamableHttpTransport {
             if let Some(id) = last_event_id.as_deref() {
                 req = req.header("Last-Event-ID", id);
             }
-            (req, Arc::clone(&this.sink))
+            (req, Arc::clone(&this.sink), Arc::clone(&this.reply_permits))
         };
         let resp = match request.send().await {
             Ok(resp) => resp,
@@ -1401,7 +1436,7 @@ impl StreamableHttpTransport {
             }
             _ => return ServerStreamEnd::Failed,
         }
-        let mut stream = resp.bytes_stream().eventsource();
+        let mut stream = safe_eventsource_stream(resp.bytes_stream());
         while let Some(item) = stream.next().await {
             let Ok(ev) = item else {
                 break;
@@ -1416,9 +1451,17 @@ impl StreamableHttpTransport {
             // requests have already failed; only server requests and notifications matter.
             let (_, requests) = route_http_message(&msg, 0, sink.as_ref());
             for req in requests {
+                let Ok(permit) = Arc::clone(&reply_permits).try_acquire_owned() else {
+                    tracing::warn!(
+                        method = %req.method,
+                        "dropping MCP StreamableHTTP server-initiated request: concurrency limit reached"
+                    );
+                    continue;
+                };
                 let weak = weak.clone();
                 let sink = Arc::clone(&sink);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let reply = answer_server_request(sink.as_ref(), req).await;
                     if let Some(this) = weak.upgrade() {
                         let _ = tokio::time::timeout(
@@ -1906,10 +1949,294 @@ pub async fn validate_mcp_server_with_env(
 // Helpers
 // ============================================================================
 
+const MAX_HTTP_REDIRECTS: usize = 5;
+
 fn same_origin(a: &Url, b: &Url) -> bool {
     a.scheme() == b.scheme()
         && a.host_str() == b.host_str()
         && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn should_follow_redirect(previous: &[Url], next: &Url) -> bool {
+    previous.len() <= MAX_HTTP_REDIRECTS
+        && previous.last().is_some_and(|prev| {
+            same_origin(prev, next) && !(prev.scheme() == "https" && next.scheme() == "http")
+        })
+}
+
+fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if should_follow_redirect(attempt.previous(), attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+fn build_mcp_http_client(url: &Url) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(same_origin_redirect_policy());
+    if url
+        .host()
+        .as_ref()
+        .is_some_and(crate::oauth::is_loopback_host)
+    {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
+/// Reads at most `limit` bytes of `response`'s body (lossily decoded), dropping the rest.
+pub(crate) async fn read_body_capped(response: reqwest::Response, limit: usize) -> String {
+    let mut buf = Vec::new();
+    let mut body = response.bytes_stream();
+    while let Some(Ok(chunk)) = body.next().await {
+        let room = limit.saturating_sub(buf.len());
+        if chunk.len() >= room {
+            buf.extend_from_slice(&chunk[..room]);
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Reads `response`'s body into bytes, failing if reading fails or the body exceeds `max_bytes`.
+pub(crate) async fn read_body_limited(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(format!("response body exceeded {max_bytes}-byte limit"));
+    }
+    let mut buf = Vec::new();
+    let mut body = response.bytes_stream();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|err| err.to_string())?;
+        if chunk.len() > max_bytes.saturating_sub(buf.len()) {
+            return Err(format!("response body exceeded {max_bytes}-byte limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+#[derive(Debug)]
+enum SseStreamError<E> {
+    Transport(E),
+    EventTooLarge(usize),
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for SseStreamError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(err) => std::fmt::Display::fmt(err, f),
+            Self::EventTooLarge(limit) => write!(f, "SSE event exceeded {limit}-byte limit"),
+        }
+    }
+}
+
+type BoxedEventStream<E> = Pin<Box<dyn Stream<Item = Result<SseEvent, SseStreamError<E>>> + Send>>;
+
+/// Tracks the byte length of the current in-flight SSE event across chunks, resetting whenever a
+/// blank line (`\n\n`, `\r\n\r\n`, `\r\r`, or mixed consecutive EOLs) terminates the event.
+struct SseEventSizeTracker {
+    bytes: usize,
+    at_line_start: bool,
+    pending_cr: bool,
+    /// Deferred reset after a blank-line `\r` so an immediately following `\n` (completing a
+    /// `\r\n` terminator) is still counted against the ending event's limit before resetting.
+    reset_next: bool,
+}
+
+impl SseEventSizeTracker {
+    fn new() -> Self {
+        Self {
+            bytes: 0,
+            at_line_start: true,
+            pending_cr: false,
+            reset_next: false,
+        }
+    }
+
+    fn push(&mut self, data: &[u8], max_bytes: usize) -> bool {
+        for &b in data {
+            if self.reset_next && b != b'\n' {
+                self.bytes = 0;
+                self.reset_next = false;
+            }
+            self.bytes = self.bytes.saturating_add(1);
+            if self.bytes > max_bytes {
+                return false;
+            }
+            match b {
+                b'\r' => {
+                    if self.at_line_start {
+                        self.reset_next = true;
+                    } else {
+                        self.at_line_start = true;
+                    }
+                    self.pending_cr = true;
+                }
+                b'\n' => {
+                    if self.pending_cr {
+                        self.pending_cr = false;
+                        if self.reset_next {
+                            self.bytes = 0;
+                            self.reset_next = false;
+                        }
+                    } else if self.at_line_start {
+                        self.bytes = 0;
+                    } else {
+                        self.at_line_start = true;
+                    }
+                }
+                _ => {
+                    self.pending_cr = false;
+                    self.at_line_start = false;
+                }
+            }
+        }
+        true
+    }
+}
+
+struct SseDecodeState<S> {
+    bytes: Pin<Box<S>>,
+    decoder: LossyUtf8Decoder,
+    tracker: SseEventSizeTracker,
+    parser: SseParser,
+    max_event_bytes: usize,
+    done: bool,
+}
+
+/// Decodes a byte stream through a streaming lossy UTF-8 decoder, strips at most one leading
+/// UTF-8 BOM (`\u{feff}`), bounds each buffered SSE event/line to [`MAX_HTTP_JSON_BODY_BYTES`],
+/// and parses WHATWG SSE frames via [`SseParser`].
+fn safe_eventsource_stream<S, B, E>(bytes: S) -> BoxedEventStream<E>
+where
+    S: Stream<Item = Result<B, E>> + Send + 'static,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display + Send + 'static,
+{
+    safe_eventsource_stream_with_limit(bytes, MAX_HTTP_JSON_BODY_BYTES)
+}
+
+fn safe_eventsource_stream_with_limit<S, B, E>(
+    bytes: S,
+    max_event_bytes: usize,
+) -> BoxedEventStream<E>
+where
+    S: Stream<Item = Result<B, E>> + Send + 'static,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display + Send + 'static,
+{
+    let initial = SseDecodeState {
+        bytes: Box::pin(bytes),
+        decoder: LossyUtf8Decoder::default(),
+        tracker: SseEventSizeTracker::new(),
+        parser: SseParser::new(),
+        max_event_bytes,
+        done: false,
+    };
+    Box::pin(futures_util::stream::unfold(
+        initial,
+        |mut state| async move {
+            loop {
+                if let Some(ev) = state.parser.pop_event() {
+                    return Some((Ok(ev), state));
+                }
+                if state.done {
+                    return None;
+                }
+                match state.bytes.next().await {
+                    Some(Ok(chunk)) => {
+                        let text = state.decoder.decode(chunk.as_ref());
+                        if !state.tracker.push(text.as_bytes(), state.max_event_bytes) {
+                            state.done = true;
+                            return Some((
+                                Err(SseStreamError::EventTooLarge(state.max_event_bytes)),
+                                state,
+                            ));
+                        }
+                        state.parser.push(&text);
+                    }
+                    Some(Err(err)) => {
+                        return Some((Err(SseStreamError::Transport(err)), state));
+                    }
+                    None => {
+                        let tail = state.decoder.finish();
+                        state.done = true;
+                        if !state.tracker.push(tail.as_bytes(), state.max_event_bytes) {
+                            return Some((
+                                Err(SseStreamError::EventTooLarge(state.max_event_bytes)),
+                                state,
+                            ));
+                        }
+                        state.parser.push(&tail);
+                    }
+                }
+            }
+        },
+    ))
+}
+
+#[derive(Default)]
+struct LossyUtf8Decoder {
+    pending: Vec<u8>,
+}
+
+impl LossyUtf8Decoder {
+    fn decode(&mut self, chunk: &[u8]) -> String {
+        if self.pending.is_empty()
+            && let Ok(valid) = std::str::from_utf8(chunk)
+        {
+            return valid.to_owned();
+        }
+        self.pending.extend_from_slice(chunk);
+        let mut out = String::with_capacity(self.pending.len());
+        let mut rest = self.pending.as_slice();
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    rest = &[];
+                    break;
+                }
+                Err(err) => {
+                    let (valid, after) = rest.split_at(err.valid_up_to());
+                    out.push_str(std::str::from_utf8(valid).unwrap_or_default());
+                    match err.error_len() {
+                        Some(invalid_len) => {
+                            out.push(char::REPLACEMENT_CHARACTER);
+                            rest = &after[invalid_len..];
+                        }
+                        None => {
+                            rest = after;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let consumed = self.pending.len() - rest.len();
+        self.pending.drain(..consumed);
+        out
+    }
+
+    fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            String::new()
+        } else {
+            self.pending.clear();
+            char::REPLACEMENT_CHARACTER.to_string()
+        }
+    }
 }
 
 fn set_bearer_header(headers: &mut HashMap<String, String>, token: &str) {
@@ -1991,7 +2318,8 @@ fn dispatch_incoming(
     for frame in frames(msg) {
         match classify_frame(frame) {
             IncomingFrame::Response(id) => {
-                if let Some((_, tx)) = pending.remove(&id) {
+                let tx = pending.write().remove(&id);
+                if let Some(tx) = tx {
                     let _ = tx.send(response_outcome(frame));
                 }
             }
@@ -2048,6 +2376,466 @@ fn extract_matching_rpc_result(msg: &Value, want_id: u64) -> Option<Result<Value
     route_http_message(msg, want_id, &DefaultServerMessageSink)
         .0
         .map(|r| r.map_err(|e| e.to_string()))
+}
+
+#[cfg(test)]
+mod redirect_policy_tests {
+    use super::*;
+
+    #[test]
+    fn allows_same_origin_redirects_up_to_limit_and_blocks_cross_origin_or_downgrade() {
+        let base = Url::parse("https://mcp.example.com/v1").unwrap();
+        let same_path = Url::parse("https://mcp.example.com/v2").unwrap();
+        let same_default_port = Url::parse("https://mcp.example.com:443/v2").unwrap();
+        let other_host = Url::parse("https://evil.example/v2").unwrap();
+        let downgrade = Url::parse("http://mcp.example.com/v2").unwrap();
+        let other_port = Url::parse("http://127.0.0.1:8081/mcp").unwrap();
+        let local = Url::parse("http://127.0.0.1:8080/mcp").unwrap();
+
+        assert!(should_follow_redirect(
+            std::slice::from_ref(&base),
+            &same_path
+        ));
+        assert!(should_follow_redirect(
+            std::slice::from_ref(&base),
+            &same_default_port
+        ));
+        let at_limit: [Url; MAX_HTTP_REDIRECTS] = std::array::from_fn(|_| base.clone());
+        let over_limit: [Url; MAX_HTTP_REDIRECTS + 1] = std::array::from_fn(|_| base.clone());
+        assert!(should_follow_redirect(&at_limit, &same_path));
+        assert!(!should_follow_redirect(&over_limit, &same_path));
+        assert!(!should_follow_redirect(&[], &same_path));
+        assert!(!should_follow_redirect(
+            std::slice::from_ref(&base),
+            &other_host
+        ));
+        assert!(!should_follow_redirect(
+            std::slice::from_ref(&base),
+            &downgrade
+        ));
+        assert!(!should_follow_redirect(
+            std::slice::from_ref(&local),
+            &other_port
+        ));
+    }
+}
+
+#[cfg(test)]
+mod sse_and_body_limit_tests {
+    use std::convert::Infallible;
+
+    use super::*;
+
+    async fn collect_data(chunks: Vec<&'static [u8]>) -> Vec<String> {
+        let bytes = futures_util::stream::iter(chunks.into_iter().map(Ok::<_, Infallible>));
+        safe_eventsource_stream(bytes)
+            .map(|ev| ev.expect("lossy UTF-8 decoding never fails").data)
+            .collect()
+            .await
+    }
+
+    #[tokio::test]
+    async fn safe_eventsource_stream_handles_bom_double_bom_and_invalid_utf8() {
+        assert_eq!(
+            collect_data(vec![b"\xEF\xBB\xBFdata: hello\n\n"]).await,
+            vec!["hello"]
+        );
+        assert_eq!(
+            collect_data(vec![b"", b"\xEF", b"\xBB\xBF", b"data: split\n\n"]).await,
+            vec!["split"]
+        );
+        assert_eq!(
+            collect_data(vec![
+                b"\xEF\xBB\xBF\xEF\xBB\xBFdata: ignored\n\ndata: after\n\n"
+            ])
+            .await,
+            vec!["after"]
+        );
+        assert_eq!(
+            collect_data(vec![
+                b"\xEF\xBB\xBF",
+                b"\xEF\xBB\xBFdata: ignored\n\ndata: after\n\n",
+            ])
+            .await,
+            vec!["after"]
+        );
+        assert!(collect_data(vec![b"\xEF\xBB\xBF"]).await.is_empty());
+        assert_eq!(
+            collect_data(vec![b"data: a\xFFb\n\n"]).await,
+            vec!["a\u{FFFD}b"]
+        );
+
+        let bytes = futures_util::stream::iter([Ok::<_, Infallible>(
+            &b"\xEF\xBB\xBFid: 7\nevent: endpoint\ndata: /msg\n\n"[..],
+        )]);
+        let events: Vec<_> = safe_eventsource_stream(bytes)
+            .map(Result::unwrap)
+            .collect()
+            .await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, "7");
+        assert_eq!(events[0].event, "endpoint");
+        assert_eq!(events[0].data, "/msg");
+    }
+
+    #[tokio::test]
+    async fn safe_eventsource_stream_enforces_max_event_size_across_boundaries() {
+        let run = |chunks: Vec<&'static [u8]>, limit: usize| async move {
+            let bytes = futures_util::stream::iter(chunks.into_iter().map(Ok::<_, Infallible>));
+            safe_eventsource_stream_with_limit(bytes, limit)
+                .collect::<Vec<_>>()
+                .await
+        };
+
+        // Exact limit succeeds; 1 byte over fails.
+        let ok = run(vec![b"data: 01234567\n\n"], 16).await;
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].as_ref().unwrap().data, "01234567");
+
+        let over = run(vec![b"data: 012345678\n\n"], 16).await;
+        assert_eq!(over.len(), 1);
+        assert!(
+            matches!(over[0], Err(SseStreamError::EventTooLarge(16))),
+            "expected EventTooLarge, got {:?}",
+            over[0]
+        );
+
+        // Blank-line boundaries (`\n\n`, split `\r\n\r` + `\n`, split `\r` + `\r`) reset the
+        // counter so multiple events exceeding the single-event cap in total succeed.
+        for chunks in [
+            vec![&b"data: 012345\n"[..], &b"\ndata: 6789ab\n\n"[..]],
+            vec![&b"data: 0123\r\n\r"[..], &b"\ndata: 4567\r\n\r\n"[..]],
+            vec![&b"data: 012345\r"[..], &b"\rdata: 6789ab\n\n"[..]],
+        ] {
+            let items = run(chunks, 16).await;
+            assert_eq!(items.len(), 2, "got {items:?}");
+            assert!(items.iter().all(Result::is_ok), "got {items:?}");
+        }
+
+        // A single split CRLF (`\r` then `\n`) is NOT a blank line, so bytes stay accumulated.
+        let single_crlf = run(vec![b"data: 0123\r", b"\ndata: 4567\r\n\r\n"], 16).await;
+        assert_eq!(single_crlf.len(), 1);
+        assert!(
+            single_crlf[0]
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("exceeded 16-byte limit"),
+            "got {:?}",
+            single_crlf[0]
+        );
+
+        // CRLF- and CR-terminated events enforce the exact limit including the trailing `\n`.
+        let crlf_exact = run(vec![b"data: 012345\r\n\r\n"], 16).await;
+        assert_eq!(crlf_exact.len(), 1);
+        assert_eq!(crlf_exact[0].as_ref().unwrap().data, "012345");
+
+        for over_crlf in [
+            vec![&b"data: 0123456\r\n\r\n"[..]],
+            vec![&b"data: 0123456\r\n\r"[..], &b"\n"[..]],
+            vec![&b"data: 01234567\n\r\n"[..]],
+        ] {
+            let items = run(over_crlf, 16).await;
+            assert!(
+                items
+                    .iter()
+                    .any(|item| matches!(item, Err(SseStreamError::EventTooLarge(16)))),
+                "expected EventTooLarge(16), got {items:?}"
+            );
+        }
+
+        let crlf_split_exact =
+            run(vec![b"data: 012345\r\n\r", b"\ndata: 012345\r\n\r\n"], 16).await;
+        assert_eq!(crlf_split_exact.len(), 2);
+        assert!(crlf_split_exact.iter().all(Result::is_ok));
+
+        // Verify `\r\r` resets the tracker at the exact 16-byte boundary across consecutive events.
+        let cr_exact = run(vec![b"data: 01234567\r\rdata: 01234567\n\n"], 16).await;
+        assert_eq!(cr_exact.len(), 2, "got {cr_exact:?}");
+        assert!(cr_exact.iter().all(Result::is_ok), "got {cr_exact:?}");
+
+        let mut tracker = SseEventSizeTracker::new();
+        assert!(tracker.push(b"data: 01234567\r\rdata: 01234567\r\r", 16));
+        let mut tracker_over = SseEventSizeTracker::new();
+        assert!(!tracker_over.push(b"data: 012345678\r\r", 16));
+    }
+
+    #[tokio::test]
+    async fn read_body_limited_and_capped_enforce_byte_bounds() {
+        use axum::Router;
+        use axum::body::Body;
+        use axum::response::Response;
+        use axum::routing::get;
+        use tokio::net::TcpListener;
+
+        let app = Router::new()
+            .route("/exact", get(|| async { "12345" }))
+            .route("/over", get(|| async { "123456" }))
+            .route("/long", get(|| async { "abcdefghij" }))
+            .route(
+                "/chunked",
+                get(|| async {
+                    let stream = futures_util::stream::iter([
+                        Ok::<_, Infallible>(axum::body::Bytes::from_static(b"123")),
+                        Ok(axum::body::Bytes::from_static(b"456")),
+                    ]);
+                    Response::builder()
+                        .status(200)
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base_url = Url::parse(&base).unwrap();
+        let client = build_mcp_http_client(&base_url).unwrap();
+
+        let resp = client.get(format!("{base}/exact")).send().await.unwrap();
+        assert_eq!(read_body_limited(resp, 5).await.unwrap(), b"12345");
+
+        let resp = client.get(format!("{base}/over")).send().await.unwrap();
+        let err = read_body_limited(resp, 5).await.unwrap_err();
+        assert!(err.contains("5-byte limit"), "{err}");
+
+        let resp = client.get(format!("{base}/chunked")).send().await.unwrap();
+        let err = read_body_limited(resp, 5).await.unwrap_err();
+        assert!(err.contains("5-byte limit"), "{err}");
+
+        let resp = client.get(format!("{base}/long")).send().await.unwrap();
+        assert_eq!(read_body_capped(resp, 4).await, "abcd");
+
+        server.abort();
+    }
+}
+
+#[cfg(test)]
+mod server_request_bound_tests {
+    use std::convert::Infallible;
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    struct BlockingSink {
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        after_count: Arc<AtomicUsize>,
+        release: tokio::sync::watch::Receiver<bool>,
+    }
+
+    #[async_trait]
+    impl ServerMessageSink for BlockingSink {
+        async fn handle_request(&self, method: &str, _params: Value) -> Result<Value, Value> {
+            if method == "after" {
+                self.after_count.fetch_add(1, Ordering::SeqCst);
+                return Ok(json!({}));
+            }
+            let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+            let mut rx = self.release.clone();
+            let _ = rx.wait_for(|&open| open).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(json!({}))
+        }
+
+        fn handle_notification(&self, _method: &str, _params: &Value) {}
+    }
+
+    #[tokio::test]
+    async fn sse_bounds_queued_and_concurrent_server_requests_without_deadlock() {
+        use axum::Router;
+        use axum::body::Body;
+        use axum::response::Response;
+        use axum::routing::{get, post};
+        use tokio::net::TcpListener;
+
+        let (sse_tx, sse_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        sse_tx
+            .send("event: endpoint\ndata: /msg\n\n".to_owned())
+            .unwrap();
+        let rx_slot = Arc::new(Mutex::new(Some(sse_rx)));
+        let tx_for_post = sse_tx.clone();
+        let app = Router::new()
+            .route(
+                "/sse",
+                get(move || {
+                    let rx_slot = Arc::clone(&rx_slot);
+                    async move {
+                        let rx = rx_slot.lock().take().expect("single SSE connection");
+                        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                            rx.recv().await.map(|chunk| {
+                                (Ok::<_, Infallible>(axum::body::Bytes::from(chunk)), rx)
+                            })
+                        });
+                        Response::builder()
+                            .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from_stream(stream))
+                            .unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/msg",
+                post(move |body: String| {
+                    let tx = tx_for_post.clone();
+                    async move {
+                        if let Ok(msg) = serde_json::from_str::<Value>(&body)
+                            && msg.get("method").is_some()
+                        {
+                            let reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": { "ok": true },
+                            });
+                            let _ = tx.send(format!("data: {reply}\n\n"));
+                        }
+                        StatusCode::ACCEPTED
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let after_count = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let sink: Arc<dyn ServerMessageSink> = Arc::new(BlockingSink {
+            in_flight: Arc::clone(&in_flight),
+            max_in_flight: Arc::clone(&max_in_flight),
+            after_count: Arc::clone(&after_count),
+            release: release_rx,
+        });
+
+        let transport = SseTransport::connect_with_sink(
+            &format!("http://{addr}/sse"),
+            None,
+            None,
+            TransportTimeouts {
+                connect: Duration::from_secs(5),
+                request: Duration::from_secs(5),
+            },
+            sink,
+        )
+        .await
+        .unwrap();
+
+        let mut burst = String::new();
+        for id in 1..=(MAX_PENDING_SSE_SERVER_REQUESTS + 64) {
+            burst.push_str(&format!(
+                "data: {{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"slow\"}}\n\n"
+            ));
+        }
+        sse_tx.send(burst).unwrap();
+
+        for _ in 0..200 {
+            if in_flight.load(Ordering::SeqCst) == MAX_CONCURRENT_SERVER_REQUESTS {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            in_flight.load(Ordering::SeqCst),
+            MAX_CONCURRENT_SERVER_REQUESTS
+        );
+        assert_eq!(
+            max_in_flight.load(Ordering::SeqCst),
+            MAX_CONCURRENT_SERVER_REQUESTS
+        );
+
+        // Client responses must keep flowing even while all responder permits are occupied.
+        let res = transport.request("echo", None).await.unwrap();
+        assert_eq!(res, json!({ "ok": true }));
+
+        release_tx.send(true).unwrap();
+        for _ in 0..200 {
+            if in_flight.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+
+        for id in 10_000..10_050 {
+            let _ = sse_tx.send(format!(
+                "data: {{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"after\"}}\n\n"
+            ));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if after_count.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+        }
+        assert!(
+            after_count.load(Ordering::SeqCst) > 0,
+            "SSE responder permits must be released after handlers finish"
+        );
+
+        transport.close().await;
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_bounds_concurrent_server_requests_without_deadlock() {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let after_count = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let sink: Arc<dyn ServerMessageSink> = Arc::new(BlockingSink {
+            in_flight: Arc::clone(&in_flight),
+            max_in_flight: Arc::clone(&max_in_flight),
+            after_count,
+            release: release_rx,
+        });
+        let total = MAX_CONCURRENT_SERVER_REQUESTS + 16;
+        let script = format!(
+            "i=1; while [ \"$i\" -le {total} ]; do printf '{{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"slow\"}}\\n' \"$i\"; i=$((i + 1)); done; read line; printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"ok\":true}}}}\\n'; exec sleep 10"
+        );
+        let transport = StdioTransport::connect_with_sink(
+            "/bin/sh",
+            &["-c".to_owned(), script],
+            None,
+            &HashMap::new(),
+            None,
+            TransportTimeouts {
+                connect: Duration::from_secs(5),
+                request: Duration::from_secs(5),
+            },
+            MAX_STDIO_LINE_BYTES,
+            sink,
+        )
+        .await
+        .unwrap();
+
+        for _ in 0..200 {
+            if in_flight.load(Ordering::SeqCst) == MAX_CONCURRENT_SERVER_REQUESTS {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            in_flight.load(Ordering::SeqCst),
+            MAX_CONCURRENT_SERVER_REQUESTS
+        );
+        assert_eq!(
+            max_in_flight.load(Ordering::SeqCst),
+            MAX_CONCURRENT_SERVER_REQUESTS
+        );
+
+        let res = transport.request("echo", None).await.unwrap();
+        assert_eq!(res, json!({ "ok": true }));
+
+        let _ = release_tx.send(true);
+        transport.close().await;
+    }
 }
 
 #[cfg(test)]

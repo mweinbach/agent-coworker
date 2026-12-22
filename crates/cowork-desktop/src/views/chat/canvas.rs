@@ -23,7 +23,9 @@ use rune_kit::{
 
 use crate::actions::{Action, ChatAction, NativeAction, ShellAction};
 use crate::native::dialogs::build_save_canvas_dialog;
-use crate::state::{AppState, CanvasDocumentStatus, ServerLifecycleState, ThreadBusyPolicy};
+use crate::state::{
+    AppState, CanvasDocumentRevision, CanvasDocumentStatus, ServerLifecycleState, ThreadBusyPolicy,
+};
 use crate::theme::{ThemeTokens, layout};
 use crate::views::SubviewOutput;
 use crate::views::base::{self, Tone, ToolbarButton, status_badge};
@@ -715,36 +717,134 @@ fn trigger_save(s: &mut AppState, doc: &ResolvedCanvasDoc) {
     );
 }
 
+enum SaveAsTarget {
+    Live {
+        document_id: String,
+        generation: u64,
+        edit_revision: Option<u64>,
+        revision: Option<CanvasDocumentRevision>,
+    },
+    Preview {
+        doc_identity: String,
+    },
+}
+
+fn preview_doc_identity(s: &AppState) -> Option<String> {
+    if let Some(ref fx) = s.chat_ui.canvas.fixture {
+        return Some(format!("fixture\0{}\0{}", fx.workspace_id, fx.path));
+    }
+    if s.canvas_document.is_some() {
+        return None;
+    }
+    let preview = s.active_file_preview.as_ref()?;
+    Some(format!(
+        "preview\0{}\0{}",
+        preview.workspace_id, preview.path
+    ))
+}
+
+fn apply_save_as_dialog_result<P: AsRef<Path>, E: std::fmt::Display>(
+    s: &mut AppState,
+    doc: &ResolvedCanvasDoc,
+    expected: &SaveAsTarget,
+    result: Result<Option<P>, E>,
+) {
+    let skip_sync_for_newer_clean = match expected {
+        SaveAsTarget::Live {
+            document_id,
+            generation,
+            edit_revision,
+            revision,
+        } => {
+            if s.chat_ui.canvas.fixture.is_some() {
+                return;
+            }
+            let Some(session) = s.canvas_document.as_ref().filter(|session| {
+                session.document_id == *document_id && session.generation == *generation
+            }) else {
+                return;
+            };
+            let has_newer = edit_revision.is_some_and(|rev| session.edit_revision > rev)
+                || session.revision != *revision
+                || session.disk_content != *doc.disk_content;
+            !session.dirty() && !s.chat_ui.canvas.is_dirty() && has_newer
+        }
+        SaveAsTarget::Preview { doc_identity } => {
+            if preview_doc_identity(s).as_deref() != Some(doc_identity.as_str()) {
+                return;
+            }
+            false
+        }
+    };
+
+    if matches!(result, Ok(None)) {
+        return;
+    }
+
+    let current_doc = resolve_active_canvas_doc(s);
+    let doc_for_sync = current_doc.as_deref().unwrap_or(doc);
+    if !skip_sync_for_newer_clean {
+        ensure_canvas_synced(&mut s.chat_ui.canvas, doc_for_sync, false);
+    }
+
+    match result {
+        Ok(Some(chosen_path)) => {
+            let chosen_path = chosen_path.as_ref();
+            if let SaveAsTarget::Live {
+                document_id,
+                generation,
+                ..
+            } = expected
+            {
+                if !skip_sync_for_newer_clean {
+                    sync_live_draft(s, doc_for_sync);
+                }
+                s.chat_ui.canvas.local_error = None;
+                if s.canvas_document.as_ref().is_some_and(|session| {
+                    session.document_id == *document_id && session.generation == *generation
+                }) {
+                    s.dispatch(Action::Chat(ChatAction::SaveCanvasDocumentAs {
+                        path: chosen_path.to_string_lossy().into_owned(),
+                    }));
+                }
+            } else {
+                s.chat_ui.canvas.local_error = Some(format!(
+                    "Selected \"{}\" for Save As; live workspace document session is unavailable for this preview.",
+                    chosen_path.display()
+                ));
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            s.chat_ui.canvas.local_error = Some(format!("Could not open Save As dialog: {err}"));
+        }
+    }
+}
+
 fn trigger_save_as_dialog(s: &AppState, tx: &mut Tx, doc: &Rc<ResolvedCanvasDoc>) {
     if doc.truncated {
         return;
     }
     let suggested = resolve_canvas_abs_path(s, &doc.workspace_id, &doc.path);
     let opts = build_save_canvas_dialog(&suggested);
+    let expected = if let Some(ref live) = doc.live_session {
+        let matching_session = s.canvas_document.as_ref().filter(|session| {
+            session.document_id == live.document_id && session.generation == live.generation
+        });
+        SaveAsTarget::Live {
+            document_id: live.document_id.clone(),
+            generation: live.generation,
+            edit_revision: matching_session.map(|session| session.edit_revision),
+            revision: matching_session.and_then(|session| session.revision.clone()),
+        }
+    } else {
+        SaveAsTarget::Preview {
+            doc_identity: doc.doc_identity.clone(),
+        }
+    };
     let doc_for_cb = Rc::clone(doc);
     tx.save_file(opts, move |s: &mut AppState, result, _| {
-        ensure_canvas_synced(&mut s.chat_ui.canvas, &doc_for_cb, false);
-        match result {
-            Ok(Some(chosen_path)) => {
-                if doc_for_cb.live_session.is_some() {
-                    sync_live_draft(s, &doc_for_cb);
-                    s.chat_ui.canvas.local_error = None;
-                    s.dispatch(Action::Chat(ChatAction::SaveCanvasDocumentAs {
-                        path: chosen_path.to_string_lossy().into_owned(),
-                    }));
-                } else {
-                    s.chat_ui.canvas.local_error = Some(format!(
-                        "Selected \"{}\" for Save As; live workspace document session is unavailable for this preview.",
-                        chosen_path.display()
-                    ));
-                }
-            }
-            Ok(None) => {}
-            Err(err) => {
-                s.chat_ui.canvas.local_error =
-                    Some(format!("Could not open Save As dialog: {err}"));
-            }
-        }
+        apply_save_as_dialog_result(s, &doc_for_cb, &expected, result);
     });
 }
 
@@ -1107,6 +1207,7 @@ pub fn canvas_pane(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> Option<Subvi
         doc_math_gen.hash(&mut h);
         doc_img_gen.hash(&mut h);
         s.chat_ui.charts.revision.hash(&mut h);
+        s.chat_ui.genui.revision.hash(&mut h);
         memo("canvas-pane", h.finish(), build_root)
     };
 
@@ -1859,6 +1960,7 @@ impl CanvasDocBlocks {
             math_gen,
             img_gen,
             s.chat_ui.charts.revision,
+            s.chat_ui.genui.revision,
         )
             .hash(&mut h);
         memo(blk_key.as_str(), h.finish(), || {
@@ -1878,6 +1980,16 @@ impl CanvasDocBlocks {
                 self.external_cache.clone(),
                 MarkdownHooks {
                     charts: s.chat_ui.charts.clone(),
+                    genui: s.chat_ui.genui.clone(),
+                    genui_inputs: s.chat_ui.genui_inputs_snapshot.clone(),
+                    genui_waker: s
+                        .services
+                        .poll_waker
+                        .clone()
+                        .or_else(|| s.services.waker.clone()),
+                    genui_sync_eval: s.scene_mode
+                        && s.services.poll_waker.is_none()
+                        && s.services.waker.is_none(),
                     is_copied: Some(Rc::new(move |key: &str| {
                         active_copied_check.as_deref() == Some(key)
                     })),
@@ -1998,6 +2110,7 @@ fn build_document_tab(
     inputs.doc_math_gen.hash(&mut h);
     inputs.doc_img_gen.hash(&mut h);
     s.chat_ui.charts.revision.hash(&mut h);
+    s.chat_ui.genui.revision.hash(&mut h);
     inputs.dark.hash(&mut h);
     s.effective_reduced_transparency().hash(&mut h);
     s.effective_high_contrast().hash(&mut h);
@@ -2032,6 +2145,16 @@ fn build_document_tab(
                 external_cache,
                 MarkdownHooks {
                     charts: s.chat_ui.charts.clone(),
+                    genui: s.chat_ui.genui.clone(),
+                    genui_inputs: s.chat_ui.genui_inputs_snapshot.clone(),
+                    genui_waker: s
+                        .services
+                        .poll_waker
+                        .clone()
+                        .or_else(|| s.services.waker.clone()),
+                    genui_sync_eval: s.scene_mode
+                        && s.services.poll_waker.is_none()
+                        && s.services.waker.is_none(),
                     is_copied: Some(Rc::new(move |key: &str| {
                         active_copied_check.as_deref() == Some(key)
                     })),
@@ -2973,5 +3096,119 @@ mod tests {
             rt.state.canvas_document.as_ref().unwrap().draft_content,
             "[café](https://example.org)"
         );
+    }
+
+    #[test]
+    fn save_as_dialog_result_ignores_stale_targets_and_preserves_newer_clean_content() {
+        use crate::state::{CanvasDocumentSession, FilePreviewState};
+        use crate::ws::WsCommand;
+
+        let make_session = |doc_id: &str, generation: u64, content: &str| CanvasDocumentSession {
+            workspace_id: "ws-1".into(),
+            document_id: doc_id.into(),
+            generation,
+            path: "notes.md".into(),
+            disk_content: content.into(),
+            draft_content: content.into(),
+            edit_revision: 1,
+            last_saved_edit_revision: 1,
+            truncated: false,
+            revision: None,
+            status: CanvasDocumentStatus::Ready,
+            last_saved_at_secs: None,
+            dirty_since_secs: None,
+            last_poll_secs: 0.0,
+        };
+
+        let mut s = AppState {
+            canvas_document: Some(make_session("doc-1", 1, "v1")),
+            ..Default::default()
+        };
+        let stale_doc = resolve_active_canvas_doc(&s).unwrap();
+        ensure_canvas_synced(&mut s.chat_ui.canvas, &stale_doc, false);
+        let expected_live = SaveAsTarget::Live {
+            document_id: "doc-1".into(),
+            generation: 1,
+            edit_revision: Some(1),
+            revision: None,
+        };
+
+        // Switched document: must not touch editor state, local_error, or dispatch saveAs.
+        s.canvas_document = Some(make_session("doc-2", 1, "other"));
+        s.chat_ui.canvas.source_edit = TextEdit::new("other-unsaved");
+        apply_save_as_dialog_result(
+            &mut s,
+            &stale_doc,
+            &expected_live,
+            Ok::<_, &'static str>(Some(PathBuf::from("copy.md"))),
+        );
+        assert_eq!(s.chat_ui.canvas.source_edit.text, "other-unsaved");
+        assert!(s.chat_ui.canvas.local_error.is_none());
+        assert!(s.services.emitted_ws_commands.is_empty());
+
+        // Same document_id, newer generation, error result: must not set local_error.
+        s.canvas_document = Some(make_session("doc-1", 2, "reloaded"));
+        apply_save_as_dialog_result(
+            &mut s,
+            &stale_doc,
+            &expected_live,
+            Err::<Option<PathBuf>, _>("dialog failed"),
+        );
+        assert!(s.chat_ui.canvas.local_error.is_none());
+
+        // Same document_id and generation, clean session updated on disk to "v2" while UI buffer
+        // is still clean at "v1": must not revert draft_content to "v1" or overwrite source_edit.
+        let mut s = AppState {
+            canvas_document: Some(make_session("doc-1", 1, "v1")),
+            ..Default::default()
+        };
+        let opened_doc = resolve_active_canvas_doc(&s).unwrap();
+        ensure_canvas_synced(&mut s.chat_ui.canvas, &opened_doc, false);
+        let doc_mut = s.canvas_document.as_mut().unwrap();
+        doc_mut.disk_content = "v2".into();
+        doc_mut.draft_content = "v2".into();
+        doc_mut.edit_revision = 2;
+        doc_mut.last_saved_edit_revision = 2;
+        apply_save_as_dialog_result(
+            &mut s,
+            &opened_doc,
+            &expected_live,
+            Ok::<_, &'static str>(Some(PathBuf::from("copy.md"))),
+        );
+        assert_eq!(s.canvas_document.as_ref().unwrap().draft_content, "v2");
+        assert!(s.services.emitted_ws_commands.iter().any(|cmd| matches!(
+            cmd,
+            WsCommand::SendRequest { method, params, .. }
+                if method == "cowork/workspace/document/saveAs" && params["content"] == "v2"
+        )));
+
+        // Stale preview callback must not set local_error after switching previews.
+        let mut s = AppState {
+            active_file_preview: Some(FilePreviewState {
+                workspace_id: "ws-1".into(),
+                path: "a.md".into(),
+                title: "a.md".into(),
+                content: Some("a".into()),
+                is_binary: false,
+                is_markdown: true,
+                truncated: false,
+                error: None,
+                spreadsheet: None,
+                image: None,
+                presentation: None,
+            }),
+            ..Default::default()
+        };
+        let preview_expected = SaveAsTarget::Preview {
+            doc_identity: "preview\0ws-1\0a.md".into(),
+        };
+        s.active_file_preview.as_mut().unwrap().path = "b.md".into();
+        apply_save_as_dialog_result(
+            &mut s,
+            &opened_doc,
+            &preview_expected,
+            Ok::<_, &'static str>(Some(PathBuf::from("a-copy.md"))),
+        );
+        assert!(s.chat_ui.canvas.local_error.is_none());
     }
 }

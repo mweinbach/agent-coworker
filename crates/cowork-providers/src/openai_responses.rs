@@ -24,7 +24,9 @@ use crate::endpoint_capabilities::{
     NativeToolSearchKind, read_native_tool_calling_plan, record_rejected_native_capability,
     resolve_endpoint_tool_capabilities, write_native_tool_calling_plan,
 };
-use crate::sse::{build_http_client, post_json_sse};
+use crate::sse::{
+    build_http_client, client_for_endpoint, post_json_sse, validate_provider_endpoint_url,
+};
 use crate::transport::{
     ProviderStepRequest, ProviderStepResult, ProviderTransport, StreamEventCallback,
     ToolDefinition, candidate_continuation_splits, request_disables_all_tools,
@@ -40,7 +42,7 @@ pub struct OpenAiResponsesTransport {
     /// `previous_response_id` handles OpenAI rejected through this transport. The harness
     /// retries a failed step with the same request (and the server builds one transport per
     /// turn), so a handle rejected once is never sent again from this instance.
-    rejected_response_ids: Arc<parking_lot::Mutex<HashSet<String>>>,
+    rejected_response_ids: Arc<cowork_config::sync::Mutex<HashSet<String>>>,
 }
 
 impl Default for OpenAiResponsesTransport {
@@ -125,6 +127,7 @@ impl ProviderTransport for OpenAiResponsesTransport {
         } else {
             format!("{base_url}/responses")
         };
+        validate_provider_endpoint_url(&endpoint).map_err(ProviderTransportError::protocol)?;
 
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -345,6 +348,7 @@ impl OpenAiResponsesTransport {
             }
             on_event(ev);
         };
+        let client = client_for_endpoint(endpoint, &self.client)?;
         let wire_body = Arc::new(wire_body);
         let attempt_timeout_ms = request.policy.timeout_ms;
         execute_step_with_sink(
@@ -352,7 +356,7 @@ impl OpenAiResponsesTransport {
             budget,
             &mut sink,
             &mut |_attempt_no, mut emit| {
-                let client = self.client.clone();
+                let client = client.clone();
                 let endpoint = endpoint.to_owned();
                 let headers = headers.clone();
                 let wire_body = Arc::clone(&wire_body);
@@ -1554,7 +1558,7 @@ impl OpenAiStreamState {
                     return Ok(());
                 };
                 let slot = env.output_index.unwrap_or(self.next_auto_slot);
-                self.next_auto_slot = self.next_auto_slot.max(slot + 1);
+                self.next_auto_slot = self.next_auto_slot.max(slot.saturating_add(1));
                 let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
                 let item_id = item
                     .get("id")
@@ -1827,7 +1831,7 @@ impl OpenAiStreamState {
                 let removed_active = resolved_slot.and_then(|s| self.open_items.remove(&s));
                 let slot = resolved_slot.unwrap_or_else(|| {
                     let s = env.output_index.unwrap_or(self.next_auto_slot);
-                    self.next_auto_slot = self.next_auto_slot.max(s + 1);
+                    self.next_auto_slot = self.next_auto_slot.max(s.saturating_add(1));
                     s
                 });
 
@@ -2677,5 +2681,109 @@ mod payload_options_tests {
                     && name == "bash"
                     && arguments.get("command").and_then(Value::as_str) == Some("ls")
         )));
+    }
+
+    #[test]
+    fn output_index_max_saturates_next_auto_slot() {
+        let mut added_state = OpenAiStreamState::new("turn_max_a".into(), "gpt-5.4".into());
+        let added: OpenAiResponsesSseEnvelope = serde_json::from_value(json!({
+            "type": "response.output_item.added",
+            "output_index": usize::MAX,
+            "item": { "id": "msg_max", "type": "message" }
+        }))
+        .unwrap();
+        added_state.handle_event(added, &mut |_| {}).unwrap();
+        assert_eq!(added_state.next_auto_slot, usize::MAX);
+
+        let mut done_state = OpenAiStreamState::new("turn_max_d".into(), "gpt-5.4".into());
+        let done: OpenAiResponsesSseEnvelope = serde_json::from_value(json!({
+            "type": "response.output_item.done",
+            "output_index": usize::MAX,
+            "item": {
+                "id": "fc_max",
+                "call_id": "call_max",
+                "type": "function_call",
+                "name": "bash",
+                "arguments": "{}"
+            }
+        }))
+        .unwrap();
+        done_state.handle_event(done, &mut |_| {}).unwrap();
+        assert_eq!(done_state.next_auto_slot, usize::MAX);
+    }
+
+    #[tokio::test]
+    async fn openai_stream_step_rejects_invalid_endpoints_and_accepts_loopback() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let app = axum::Router::new().route(
+            "/v1/responses",
+            axum::routing::post(move || {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                async { (axum::http::StatusCode::UNAUTHORIZED, "reached") }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let transport = OpenAiResponsesTransport {
+            client: reqwest::Client::builder()
+                .use_rustls_tls()
+                .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
+                .build()
+                .unwrap(),
+            rejected_response_ids: Arc::default(),
+        };
+        let make_req = |base_url: &str| ProviderStepRequest {
+            model_id: "gpt-5.4".into(),
+            base_url: Some(base_url.to_string()),
+            api_key: Some("sk-openai-test".into()),
+            extra_headers: HashMap::new(),
+            system_prompt: String::new(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            authorized_tool_names: None,
+            provider_options: Map::new(),
+            continuation: None,
+            policy: cowork_inference::RequestPolicy {
+                timeout_ms: 2_000,
+                step_timeout_ms: 5_000,
+                max_attempts: 1,
+                base_delay_ms: 10,
+                max_retry_delay_ms: 50,
+            },
+            turn_id: "turn-endpoint-test".into(),
+        };
+
+        let userinfo_url = format!("http://user:pass@127.0.0.1:{port}/v1");
+        let budget = StepBudget::new(5_000, None);
+        for bad in [
+            "http://api.example.com/v1",
+            "http://127.0.0.2:8080/v1",
+            userinfo_url.as_str(),
+            "https://user:pass@api.openai.com/v1",
+        ] {
+            let err = transport
+                .stream_step(make_req(bad), &budget, &mut |_| {})
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, None, "{bad}: {err:?}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let loopback_url = format!("http://127.0.0.1:{port}/v1");
+        let err = transport
+            .stream_step(make_req(&loopback_url), &budget, &mut |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, Some(401), "{err:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
     }
 }

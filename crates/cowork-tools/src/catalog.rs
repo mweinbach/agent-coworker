@@ -39,10 +39,10 @@ pub const MAX_PARALLEL_READ_BATCH: usize = 4;
 
 pub type ToolMap = BTreeMap<String, Arc<dyn BuiltinTool>>;
 
-/// TS `createTools`' `includeLegacyWebSearch` (`src/tools/index.ts`): the custom Exa/Parallel
-/// `webSearch` tool is omitted when Gemini's native Google Search is active, and for
-/// `codex-cli` unless its web-search backend is a local one (`exa` / `parallel`), since the
-/// native backend (the default) already searches.
+/// TS `createTools`' `includeLegacyWebSearch` (`src/tools/index.ts`): the custom
+/// Exa/Parallel/Perplexity `webSearch` tool is omitted when Gemini's native Google Search is
+/// active, and for `codex-cli` unless its web-search backend is a local one (`exa` / `parallel` /
+/// `perplexity`), since the native backend (the default) already searches.
 pub fn includes_custom_web_search(ctx: &ToolExecutionContext) -> bool {
     match ctx.provider {
         ProviderName::Google => !google_native_web_search_enabled(Some(&ctx.provider_options)),

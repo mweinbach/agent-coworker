@@ -408,7 +408,19 @@ pub fn default_credential_read_denied_roots(
         &["HOME"]
     };
     for key in os_home_keys {
-        if let Some(home) = env.get(*key).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+        if platform == "win32" {
+            let mut matching: Vec<&str> = env
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v.trim())
+                .filter(|v| !v.is_empty())
+                .collect();
+            matching.sort_unstable();
+            matching.dedup();
+            for home in matching {
+                homes.push(canonicalize_sync(Path::new(home)));
+            }
+        } else if let Some(home) = env.get(*key).map(|v| v.trim()).filter(|v| !v.is_empty()) {
             homes.push(canonicalize_sync(Path::new(home)));
         }
     }
@@ -886,6 +898,23 @@ fn exec_linux_seccomp_stage(_deny_network: bool, _command: &[String]) -> i32 {
     125
 }
 
+#[cfg(any(windows, test))]
+fn build_windows_mxc_stage_child_env(
+    host_env: &HashMap<String, String>,
+    allow_network: bool,
+) -> HashMap<String, String> {
+    let mut child_env = minimal_sandbox_env(host_env, "win32");
+    child_env.insert(
+        "COWORK_SANDBOX".to_owned(),
+        SandboxType::Windows.as_str().to_owned(),
+    );
+    if !allow_network {
+        child_env.insert("COWORK_SANDBOX_NETWORK_DISABLED".to_owned(), "1".to_owned());
+    }
+    remove_env(&mut child_env, PARENT_MANAGED_ENV_VAR, "win32");
+    child_env
+}
+
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn exec_windows_mxc_stage(
@@ -930,15 +959,7 @@ fn exec_windows_mxc_stage(
         file: command[0].clone(),
         args: command[1..].to_vec(),
     };
-    let mut child_env = host_env.clone();
-    child_env.insert(
-        "COWORK_SANDBOX".to_owned(),
-        SandboxType::Windows.as_str().to_owned(),
-    );
-    if !allow_network {
-        child_env.insert("COWORK_SANDBOX_NETWORK_DISABLED".to_owned(), "1".to_owned());
-    }
-    remove_env(&mut child_env, PARENT_MANAGED_ENV_VAR, "win32");
+    let child_env = build_windows_mxc_stage_child_env(&host_env, allow_network);
 
     crate::windows::run_windows_mxc_inherited(
         &inner,
@@ -1058,5 +1079,88 @@ mod tests {
         assert_eq!(json["sandbox"], "linux-bwrap");
         assert!(json["sandboxEnv"].is_object());
         assert_eq!(json["enforcement"]["network"], true);
+    }
+
+    #[test]
+    fn windows_mxc_stage_child_env_uses_minimal_allowlist_and_sets_markers() {
+        let host_env = HashMap::from([
+            ("Path".to_owned(), r"C:\Windows\System32".to_owned()),
+            ("SystemRoot".to_owned(), r"C:\Windows".to_owned()),
+            ("USERPROFILE".to_owned(), r"C:\Users\alice".to_owned()),
+            ("OPENAI_API_KEY".to_owned(), "sk-secret".to_owned()),
+            ("AWS_SECRET_ACCESS_KEY".to_owned(), "aws-secret".to_owned()),
+            (PARENT_MANAGED_ENV_VAR.to_owned(), "1".to_owned()),
+            (PARENT_MANAGED_ENV_VAR.to_ascii_lowercase(), "1".to_owned()),
+        ]);
+
+        let offline = build_windows_mxc_stage_child_env(&host_env, false);
+        assert_eq!(
+            offline.get("Path").map(String::as_str),
+            Some(r"C:\Windows\System32")
+        );
+        assert_eq!(
+            offline.get("SystemRoot").map(String::as_str),
+            Some(r"C:\Windows")
+        );
+        assert_eq!(
+            offline.get("USERPROFILE").map(String::as_str),
+            Some(r"C:\Users\alice")
+        );
+        assert!(!offline.contains_key("OPENAI_API_KEY"));
+        assert!(!offline.contains_key("AWS_SECRET_ACCESS_KEY"));
+        assert!(!offline.contains_key(PARENT_MANAGED_ENV_VAR));
+        assert!(!offline.contains_key(&PARENT_MANAGED_ENV_VAR.to_ascii_lowercase()));
+        assert_eq!(
+            offline.get("COWORK_SANDBOX").map(String::as_str),
+            Some(SandboxType::Windows.as_str())
+        );
+        assert_eq!(
+            offline
+                .get("COWORK_SANDBOX_NETWORK_DISABLED")
+                .map(String::as_str),
+            Some("1")
+        );
+
+        let online = build_windows_mxc_stage_child_env(&host_env, true);
+        assert!(!online.contains_key("COWORK_SANDBOX_NETWORK_DISABLED"));
+    }
+
+    #[test]
+    fn default_credential_read_denied_roots_matches_windows_home_keys_case_insensitively() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = canonicalize_sync(tmp.path());
+        let profile_mixed = base.join("profile-mixed");
+        let profile_lower = base.join("profile-lower");
+        let home_lower = base.join("home-lower");
+        let cwd = base.join("work");
+
+        let win_env = HashMap::from([
+            ("USERPROFILE".to_owned(), "   ".to_owned()),
+            (
+                "UserProfile".to_owned(),
+                profile_mixed.to_string_lossy().into_owned(),
+            ),
+            (
+                "userprofile".to_owned(),
+                profile_lower.to_string_lossy().into_owned(),
+            ),
+            ("home".to_owned(), home_lower.to_string_lossy().into_owned()),
+        ]);
+        let win_roots = default_credential_read_denied_roots(&win_env, "win32", &cwd);
+        for dir in [&profile_mixed, &profile_lower, &home_lower] {
+            assert!(win_roots.contains(&dir.join(".ssh")), "{win_roots:?}");
+            assert!(
+                win_roots.contains(&dir.join(".cowork").join("auth")),
+                "{win_roots:?}"
+            );
+        }
+
+        let linux_env =
+            HashMap::from([("home".to_owned(), home_lower.to_string_lossy().into_owned())]);
+        let linux_roots = default_credential_read_denied_roots(&linux_env, "linux", &cwd);
+        assert!(
+            !linux_roots.contains(&home_lower.join(".ssh")),
+            "POSIX env lookup must stay case-sensitive: {linux_roots:?}"
+        );
     }
 }

@@ -118,8 +118,12 @@ typedef NS_ENUM(NSInteger, CoworkScrollRoute) {
 @interface CoworkHtmlViewController : NSObject <WKNavigationDelegate, WKUIDelegate, CoworkHtmlHoverDelegate>
 @property(nonatomic, strong) CoworkHtmlWebView *webView;
 @property(nonatomic, strong) WKUserContentController *ucc;
+@property(nonatomic, copy) NSString *allowedBaseOrigin;
 @property(nonatomic, copy) NSString *allowedFrameOrigin;
 @property(nonatomic, copy) NSString *allowedFramePath;
+@property(nonatomic, strong) WKContentRuleList *ssrfRuleList;
+@property(nonatomic, copy) NSString *ssrfRuleKey;
+@property(nonatomic, assign) NSUInteger ruleGeneration;
 @property(nonatomic, copy) NSString *baseUrl;
 @property(nonatomic, copy) NSString *iframeUrl;
 @property(nonatomic, copy) NSString *title;
@@ -131,6 +135,7 @@ typedef NS_ENUM(NSInteger, CoworkScrollRoute) {
 @property(nonatomic, assign) void *userdata;
 @property(nonatomic, assign) CoworkHtmlEventFn onEvent;
 - (void)handleScriptMessage:(WKScriptMessage *)message;
+- (void)loadWithContentRules;
 - (void)loadWrapper;
 - (void)applyThemeJson:(NSString *)themeJson bgCss:(NSString *)bgCss;
 - (void)applyZoom:(double)zoom;
@@ -174,14 +179,144 @@ static NSString *sanitizeCssBg(NSString *bg) {
   return bg;
 }
 
+static BOOL urlHasUserinfo(NSURL *url) {
+  if (!url) return NO;
+  if (url.user.length > 0 || url.password.length > 0) return YES;
+  NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES];
+  return comps.percentEncodedUser != nil || comps.percentEncodedPassword != nil;
+}
+
 static NSString *originOfUrl(NSURL *url) {
-  if (!url || !url.scheme || !url.host) return @"";
-  if (url.port) {
-    return [NSString stringWithFormat:@"%@://%@:%@", url.scheme.lowercaseString,
-                                      url.host.lowercaseString, url.port];
+  if (!url || !url.scheme || !url.host || urlHasUserinfo(url)) return @"";
+  NSString *host = url.host.lowercaseString;
+  if ([host containsString:@":"] && ![host hasPrefix:@"["]) {
+    host = [NSString stringWithFormat:@"[%@]", host];
   }
-  return [NSString stringWithFormat:@"%@://%@", url.scheme.lowercaseString,
-                                    url.host.lowercaseString];
+  if (url.port) {
+    return [NSString stringWithFormat:@"%@://%@:%@", url.scheme.lowercaseString, host, url.port];
+  }
+  return [NSString stringWithFormat:@"%@://%@", url.scheme.lowercaseString, host];
+}
+
+static NSString *escapeContentRuleLiteral(NSString *raw) {
+  NSCharacterSet *meta = [NSCharacterSet characterSetWithCharactersInString:@"\\.^$*+?()[]{}|"];
+  NSMutableString *out = [NSMutableString stringWithCapacity:raw.length + 8];
+  for (NSUInteger i = 0; i < raw.length; i++) {
+    unichar c = [raw characterAtIndex:i];
+    if ([meta characterIsMember:c]) {
+      [out appendString:@"\\"];
+    }
+    [out appendFormat:@"%C", c];
+  }
+  return out;
+}
+
+static NSString *sanitizeRuleIdentifier(NSString *raw) {
+  NSMutableString *out = [NSMutableString stringWithCapacity:raw.length];
+  for (NSUInteger i = 0; i < raw.length; i++) {
+    unichar c = [raw characterAtIndex:i];
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' ||
+        c == '_') {
+      [out appendFormat:@"%C", c];
+    } else {
+      [out appendString:@"-"];
+    }
+  }
+  return out;
+}
+
+static NSString *buildSsrfContentRules(NSString *baseOrigin, NSString *frameOrigin,
+                                       BOOL allowHtmlRenderDocs) {
+  // Mirrors crates/cowork-server/native/html_preview_macos.m. WebKit WKContentRuleList regexes
+  // disallow `|` disjunctions, so expand each pattern into its own rule across http(s) and ws(s).
+  // Prefix each host with `([^/@]*@)?` so embedded userinfo cannot bypass the host match.
+  NSArray<NSString *> *hostPrefixes = @[
+    @"localhost\\.?$",
+    @"localhost\\.?[:/]",
+    @"[^/]*\\.localhost\\.?$",
+    @"[^/]*\\.localhost\\.?[:/]",
+    @"[^/]*\\.local\\.?$",
+    @"[^/]*\\.local\\.?[:/]",
+    @"[^/]*\\.internal\\.?$",
+    @"[^/]*\\.internal\\.?[:/]",
+    @"0\\.",
+    @"10\\.",
+    @"100\\.6[4-9]\\.",
+    @"100\\.[7-9][0-9]\\.",
+    @"100\\.1[0-1][0-9]\\.",
+    @"100\\.12[0-7]\\.",
+    @"127\\.",
+    @"169\\.254\\.",
+    @"172\\.1[6-9]\\.",
+    @"172\\.2[0-9]\\.",
+    @"172\\.3[0-1]\\.",
+    @"192\\.0\\.0\\.",
+    @"192\\.0\\.2\\.",
+    @"192\\.88\\.99\\.",
+    @"192\\.168\\.",
+    @"198\\.1[89]\\.",
+    @"198\\.51\\.100\\.",
+    @"203\\.0\\.113\\.",
+    @"22[4-9]\\.",
+    @"23[0-9]\\.",
+    @"2[45][0-9]\\.",
+    @"\\[::\\]",
+    @"\\[::1\\]",
+    @"\\[::ffff:",
+    @"\\[0*::[0-9a-fA-F.:]+\\]",
+    @"\\[0*:",
+    @"\\[0*64:0*ff9b:",
+    @"\\[0*100:",
+    @"\\[0*2001:0*:",
+    @"\\[0*2001:0*2:",
+    @"\\[0*2001:0*db8:",
+    @"\\[0*2002:",
+    @"\\[0*f[cd]",
+    @"\\[0*fe[89ab]",
+    @"\\[0*fe[cdef]",
+    @"\\[0*ff",
+  ];
+  NSMutableArray<NSDictionary *> *rules = [NSMutableArray array];
+  [rules addObject:@{
+    @"trigger" : @{@"url-filter" : @"^file://"},
+    @"action" : @{@"type" : @"block"},
+  }];
+  for (NSString *scheme in @[ @"https?://", @"wss?://" ]) {
+    for (NSString *host in hostPrefixes) {
+      [rules addObject:@{
+        @"trigger" : @{
+          @"url-filter" : [NSString stringWithFormat:@"^%@([^/@]*@)?%@", scheme, host],
+        },
+        @"action" : @{@"type" : @"block"},
+      }];
+    }
+  }
+  // Allow only the local wrapper document and `/cowork/html-render/` iframe document loads for the
+  // active workspace server origin. Subresource fetches/images/websockets stay blocked, and
+  // `decidePolicyForNavigationAction` enforces the exact active attachment path.
+  if (baseOrigin.length > 0) {
+    NSString *escBase = escapeContentRuleLiteral(baseOrigin);
+    [rules addObject:@{
+      @"trigger" : @{
+        @"url-filter" : [NSString stringWithFormat:@"^%@/?$", escBase],
+        @"resource-type" : @[ @"document" ],
+      },
+      @"action" : @{@"type" : @"ignore-previous-rules"},
+    }];
+  }
+  if (allowHtmlRenderDocs && frameOrigin.length > 0) {
+    NSString *escFrame = escapeContentRuleLiteral(frameOrigin);
+    [rules addObject:@{
+      @"trigger" : @{
+        @"url-filter" : [NSString stringWithFormat:@"^%@/cowork/html-render/", escFrame],
+        @"resource-type" : @[ @"document" ],
+      },
+      @"action" : @{@"type" : @"ignore-previous-rules"},
+    }];
+  }
+  NSData *data = [NSJSONSerialization dataWithJSONObject:rules options:0 error:nil];
+  if (!data) return nil;
+  return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
 }
 
 @implementation CoworkHtmlViewController
@@ -206,8 +341,107 @@ static NSString *originOfUrl(NSURL *url) {
   }
 }
 
+- (void)loadWithContentRules {
+  if (self.destroyed) return;
+  NSURL *baseNSURL = [NSURL URLWithString:self.baseUrl ?: @""];
+  NSURL *frameNSURL = [NSURL URLWithString:self.iframeUrl ?: @""];
+  NSString *baseOrigin = originOfUrl(baseNSURL);
+  NSString *frameOrigin = originOfUrl(frameNSURL);
+  NSString *framePath = frameNSURL.path ?: @"";
+  BOOL allowRenderDocs = frameOrigin.length > 0 && [framePath hasPrefix:@"/cowork/html-render/"];
+  NSString *cacheKey =
+      [NSString stringWithFormat:@"%@|%@|%d", baseOrigin, frameOrigin, allowRenderDocs ? 1 : 0];
+
+  self.ruleGeneration += 1;
+  NSUInteger gen = self.ruleGeneration;
+
+  if (self.ssrfRuleList && [self.ssrfRuleKey isEqualToString:cacheKey]) {
+    [self loadWrapper];
+    return;
+  }
+
+  self.mainLoaded = NO;
+  [self.webView stopLoading];
+
+  static NSMutableDictionary<NSString *, WKContentRuleList *> *sRuleCache = nil;
+  if (!sRuleCache) {
+    sRuleCache = [NSMutableDictionary dictionary];
+  }
+  WKContentRuleList *cached = sRuleCache[cacheKey];
+  if (cached) {
+    if (self.ssrfRuleList) {
+      [self.ucc removeContentRuleList:self.ssrfRuleList];
+    }
+    [self.ucc addContentRuleList:cached];
+    self.ssrfRuleList = cached;
+    self.ssrfRuleKey = cacheKey;
+    [self loadWrapper];
+    return;
+  }
+
+  typedef void (^CoworkRuleCompileFn)(WKContentRuleList *ruleList, NSError *error);
+  __weak typeof(self) weakSelf = self;
+  CoworkRuleCompileFn apply = ^(WKContentRuleList *ruleList, NSError *error) {
+    __strong typeof(weakSelf) strong = weakSelf;
+    if (!strong || strong.destroyed || strong.ruleGeneration != gen) {
+      return;
+    }
+    if (error || !ruleList) {
+      [strong emitDict:@{@"type" : @"error"}];
+      return;
+    }
+    if (strong.ssrfRuleList) {
+      [strong.ucc removeContentRuleList:strong.ssrfRuleList];
+    }
+    [strong.ucc addContentRuleList:ruleList];
+    strong.ssrfRuleList = ruleList;
+    strong.ssrfRuleKey = cacheKey;
+    [strong loadWrapper];
+  };
+
+  // Coalesce concurrent compilations for the same key so mounting multiple renders at once does
+  // not race `WKContentRuleListStore` on the same identifier (WebKit bug 296313 on macOS < 26).
+  static NSMutableDictionary<NSString *, NSMutableArray<CoworkRuleCompileFn> *> *sPendingCompiles =
+      nil;
+  if (!sPendingCompiles) {
+    sPendingCompiles = [NSMutableDictionary dictionary];
+  }
+  NSMutableArray<CoworkRuleCompileFn> *existingWaiters = sPendingCompiles[cacheKey];
+  if (existingWaiters) {
+    [existingWaiters addObject:[apply copy]];
+    return;
+  }
+
+  NSString *rulesJson = buildSsrfContentRules(baseOrigin, frameOrigin, allowRenderDocs);
+  if (!rulesJson) {
+    [self emitDict:@{@"type" : @"error"}];
+    return;
+  }
+  sPendingCompiles[cacheKey] = [NSMutableArray arrayWithObject:[apply copy]];
+  NSString *identifier = [NSString
+      stringWithFormat:@"cowork-html-render-ssrf-v1-%@", sanitizeRuleIdentifier(cacheKey)];
+  [[WKContentRuleListStore defaultStore]
+      compileContentRuleListForIdentifier:identifier
+                   encodedContentRuleList:rulesJson
+                        completionHandler:^(WKContentRuleList *ruleList, NSError *error) {
+                          NSMutableArray<CoworkRuleCompileFn> *pending = sPendingCompiles[cacheKey];
+                          [sPendingCompiles removeObjectForKey:cacheKey];
+                          if (!error && ruleList) {
+                            if (sRuleCache.count >= 64) {
+                              [sRuleCache removeAllObjects];
+                            }
+                            sRuleCache[cacheKey] = ruleList;
+                          }
+                          for (CoworkRuleCompileFn cb in pending) {
+                            cb(ruleList, error);
+                          }
+                        }];
+}
+
 - (void)loadWrapper {
   self.mainLoaded = NO;
+  NSURL *baseNSURL = [NSURL URLWithString:self.baseUrl ?: @""];
+  self.allowedBaseOrigin = originOfUrl(baseNSURL);
   NSURL *frameNSURL = [NSURL URLWithString:self.iframeUrl ?: @""];
   self.allowedFrameOrigin = originOfUrl(frameNSURL);
   self.allowedFramePath = frameNSURL.path ?: @"";
@@ -402,7 +636,7 @@ static NSString *originOfUrl(NSURL *url) {
   if (self.destroyed) return;
   self.iframeUrl = iframeUrl;
   self.baseUrl = baseUrl;
-  [self loadWrapper];
+  [self loadWithContentRules];
 }
 
 - (void)teardown {
@@ -411,6 +645,9 @@ static NSString *originOfUrl(NSURL *url) {
   self.onEvent = NULL;
   self.userdata = NULL;
   [self.ucc removeScriptMessageHandlerForName:@"coworkBridge"];
+  [self.ucc removeAllContentRuleLists];
+  self.ssrfRuleList = nil;
+  self.ssrfRuleKey = nil;
   self.webView.hoverOwner = nil;
   self.webView.navigationDelegate = nil;
   self.webView.UIDelegate = nil;
@@ -442,14 +679,15 @@ static NSString *originOfUrl(NSURL *url) {
   NSString *str = url.absoluteString ?: @"";
   NSString *scheme = url.scheme.lowercaseString;
   if (navigationAction.targetFrame.isMainFrame) {
-    if (!self.mainLoaded &&
+    NSString *orig = originOfUrl(url);
+    if (!self.mainLoaded && !urlHasUserinfo(url) &&
         ([str isEqualToString:@"about:blank"] || str.length == 0 ||
-         (self.baseUrl && [str hasPrefix:self.baseUrl] &&
+         (self.allowedBaseOrigin.length > 0 && [orig isEqualToString:self.allowedBaseOrigin] &&
           (url.path.length == 0 || [url.path isEqualToString:@"/"])))) {
       decisionHandler(WKNavigationActionPolicyAllow);
       return;
     }
-    if (navigationAction.navigationType == WKNavigationTypeLinkActivated &&
+    if (navigationAction.navigationType == WKNavigationTypeLinkActivated && !urlHasUserinfo(url) &&
         ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"])) {
       [self emitDict:@{@"type" : @"openLink", @"url" : str}];
     }
@@ -464,11 +702,13 @@ static NSString *originOfUrl(NSURL *url) {
   }
   NSString *orig = originOfUrl(url);
   NSString *path = url.path ?: @"";
-  if ([orig isEqualToString:self.allowedFrameOrigin] && [path isEqualToString:self.allowedFramePath]) {
+  if (!urlHasUserinfo(url) && self.allowedFrameOrigin.length > 0 &&
+      self.allowedFramePath.length > 0 && [orig isEqualToString:self.allowedFrameOrigin] &&
+      [path isEqualToString:self.allowedFramePath]) {
     decisionHandler(WKNavigationActionPolicyAllow);
     return;
   }
-  if (navigationAction.navigationType == WKNavigationTypeLinkActivated &&
+  if (navigationAction.navigationType == WKNavigationTypeLinkActivated && !urlHasUserinfo(url) &&
       ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"])) {
     [self emitDict:@{@"type" : @"openLink", @"url" : str}];
   }
@@ -481,7 +721,7 @@ static NSString *originOfUrl(NSURL *url) {
                     windowFeatures:(WKWindowFeatures *)windowFeatures {
   NSURL *url = navigationAction.request.URL;
   NSString *scheme = url.scheme.lowercaseString;
-  if (url.absoluteString.length > 0 &&
+  if (url.absoluteString.length > 0 && !urlHasUserinfo(url) &&
       ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"])) {
     [self emitDict:@{@"type" : @"openLink", @"url" : url.absoluteString}];
   }
@@ -550,7 +790,7 @@ void *cowork_html_view_create(void *parent_ns_view, const char *iframe_url_utf8,
 
     (void)bottom_corner_radius;
     [parent addSubview:wv];
-    [ctrl loadWrapper];
+    [ctrl loadWithContentRules];
 
     return (__bridge_retained void *)ctrl;
   }

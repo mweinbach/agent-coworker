@@ -174,6 +174,13 @@ impl StreamEventProjector {
         self.capabilities
     }
 
+    /// Returns the projected item ID currently bound to `(turn_id, key)`, if any.
+    pub fn current_tool_item_id(&self, turn_id: &str, key: &str) -> Option<&str> {
+        self.tools_by_key
+            .get(&format!("{turn_id}:{key}"))
+            .map(|tool| tool.item_id.as_str())
+    }
+
     /// Finish only streamed prose and reasoning when steering supersedes a generation.
     /// The next model step stays in this turn and must start fresh item occurrences.
     pub fn finish_partial_step(&mut self, turn_id: &str) -> Vec<ProjectedNotification> {

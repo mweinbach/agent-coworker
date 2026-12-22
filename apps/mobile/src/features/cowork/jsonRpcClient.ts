@@ -380,6 +380,9 @@ export class CoworkJsonRpcClient {
           if (readErrorCode(error) !== JSONRPC_INVALID_PARAMS_ERROR_CODE) {
             throw error;
           }
+          if (generation !== this.transportGeneration) {
+            throw new Error("Transport session reset while initializing.");
+          }
           this.serverSupportsToolRetryLineage = false;
           initializeResult = await this.request("initialize", {
             clientInfo: this.clientInfo,
@@ -387,6 +390,9 @@ export class CoworkJsonRpcClient {
               experimentalApi: true,
             },
           });
+        }
+        if (generation !== this.transportGeneration) {
+          throw new Error("Transport session reset while initializing.");
         }
         if (initializeResult && typeof initializeResult === "object") {
           const result = initializeResult as Record<string, unknown>;
@@ -619,6 +625,7 @@ export class CoworkJsonRpcClient {
     params?: unknown,
     retryNotInitialized = true,
   ): Promise<unknown> {
+    const generation = this.transportGeneration;
     const id = ++this.nextId;
     const promise = new Promise<unknown>((resolve, reject) => {
       const timeoutHandle = setTimeout(() => {
@@ -656,11 +663,15 @@ export class CoworkJsonRpcClient {
       if (
         method !== "initialize" &&
         retryNotInitialized &&
+        generation === this.transportGeneration &&
         matchesJsonRpcError(error, JSONRPC_NOT_INITIALIZED_ERROR_CODE, "Not initialized")
       ) {
         this.initialized = false;
         this.initializePromise = null;
         await this.initialize();
+        if (generation !== this.transportGeneration) {
+          throw error;
+        }
         return await this.request(method, params, false);
       }
       throw error;

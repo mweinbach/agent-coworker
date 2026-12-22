@@ -221,8 +221,8 @@ impl HarnessMcpBridge {
         permission_coordinator: Option<Arc<NativePermissionCoordinator>>,
     ) -> Result<Self, String> {
         let mut raw = [0u8; 32];
-        rand::fill(&mut raw);
-        let bearer_token = hex::encode(raw);
+        getrandom::fill(&mut raw).map_err(|e| format!("OS CSPRNG unavailable: {e}"))?;
+        let bearer_token = data_encoding::HEXLOWER.encode(&raw);
         let session_id = Uuid::new_v4().to_string();
 
         let lookup = Arc::new(BridgedToolLookup::new(&tools));

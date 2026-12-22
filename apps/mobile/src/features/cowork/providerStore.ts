@@ -1,10 +1,9 @@
-import { create } from "zustand";
-
 import type {
   ProviderAuthMethod,
   ProviderCatalogEntry,
   ProviderStatusEntry,
 } from "@/cowork-shared/jsonrpcControlSchemas";
+import { create } from "../../lib/createStore";
 import { callParsedControlMethod, isStaleWorkspaceRequestError } from "./controlRpc";
 import { saveToOfflineCache } from "./offlineCacheStorage";
 import { getActiveCoworkJsonRpcClient } from "./runtimeClient";

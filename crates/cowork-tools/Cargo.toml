@@ -52,3 +52,4 @@ windows-sys.workspace = true
 [dev-dependencies]
 axum = { workspace = true, features = ["json"] }
 tempfile.workspace = true
+zip.workspace = true

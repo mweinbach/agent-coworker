@@ -402,8 +402,7 @@ pub fn build_server_env_with_analytics(
         }
         if matches!(
             upper.as_str(),
-            "COWORK_SKIP_DEFAULT_SKILLS_BOOTSTRAP"
-                | "COWORK_ENABLE_TASKS"
+            "COWORK_ENABLE_TASKS"
                 | "COWORK_ENABLE_WORKFLOWS"
                 | "COWORK_H3_MOBILE_PAIRING"
                 | "COWORK_H3_ROTATE_TLS"
@@ -428,8 +427,6 @@ pub fn build_server_env_with_analytics(
         user_data_dir.to_string_lossy().into_owned(),
     );
     next.insert("COWORK_BROWSER_ACCESS_TOKEN".into(), browser_token);
-    next.entry("COWORK_BOOTSTRAP_DEFAULT_SKILLS".into())
-        .or_insert_with(|| "1".into());
     next.entry("COWORK_RUNTIME_ALLOW_NETWORK".into())
         .or_insert_with(|| "1".into());
 

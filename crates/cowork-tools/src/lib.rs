@@ -10,6 +10,7 @@ mod code_mode_cells;
 pub mod code_mode_prompt;
 pub mod code_mode_tool;
 pub mod context;
+mod document_text;
 pub mod fs_tools;
 pub mod html_render;
 pub mod interactive;
@@ -20,6 +21,7 @@ pub mod mutation;
 pub mod office_tools;
 pub mod overflow;
 pub mod pdf_tools;
+pub mod replaced_skills;
 pub mod search_tools;
 pub mod task_tools;
 pub mod text_codec;
@@ -65,8 +67,7 @@ pub use interactive::{
     is_builtin_skill_feature_gated, is_valid_skill_slug, parse_and_validate_skill_md,
     parse_skill_frontmatter, read_confined_file_bytes, read_confined_text_file,
     read_skill_agent_interface_metadata, read_skill_md_confined, render_skill_body_for_model,
-    resolve_scoped_skill_dir, skill_dir_must_stay_in_root, skill_policy_overlay,
-    split_yaml_frontmatter,
+    resolve_scoped_skill_dir, skill_dir_must_stay_in_root, split_yaml_frontmatter,
 };
 pub use mcp_tools::{
     DEFAULT_TOOL_SEARCH_LIMIT, LoadedMcpBuiltinToolAdapter, MAX_TOOL_SEARCH_LIMIT, McpCallTool,
@@ -122,7 +123,7 @@ pub use workflow::{
 pub use worktree::{CreatedWorktree, WorktreeCreateOptions, WorktreeService};
 
 /// Canonical built-in tool identifiers registered by the harness.
-pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 43] = [
+pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 44] = [
     "bash",
     "read",
     "write",
@@ -139,6 +140,7 @@ pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 43] = [
     "pdf_redact",
     "pdf_document",
     "pdf_export",
+    "office_to_pdf",
     "glob",
     "grep",
     "webFetch",

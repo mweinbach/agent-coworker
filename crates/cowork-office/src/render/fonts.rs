@@ -6,6 +6,11 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use fontdb::{Database, Family, ID, Query, Source, Stretch, Style, Weight};
+use skrifa::GlyphId;
+use skrifa::font::glyph::bitmap::{BitmapGlyph, Pixels};
+
+use super::Rect;
+use super::image::ImageData;
 
 const BUNDLED_FAMILY: &str = "Noto Sans";
 
@@ -122,11 +127,15 @@ const FALLBACKS: &[&str] = &[
     "Arial Unicode MS",
 ];
 
+pub(super) type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
 /// A loaded face plus the adjustments needed to stand in for what was asked for.
 #[derive(Clone)]
 pub struct Face {
     pub(crate) id: ID,
     pub(crate) font: skrifa::Font,
+    /// The file and the font's number in it.
+    pub(super) data: (FontBytes, u32),
     /// The family that was found, which can differ from the family requested.
     pub family: String,
     pub(crate) x_scale: f32,
@@ -185,6 +194,62 @@ impl Face {
         }
     }
 
+    /// Whether glyphs may be pictures, as in most emoji fonts.
+    pub(crate) fn has_bitmaps(&self) -> bool {
+        !self.font.bitmap_strikes().is_empty()
+    }
+
+    fn color_bitmap(&self, id: u32) -> Option<BitmapGlyph<'_>> {
+        let glyph = self
+            .font
+            .bitmap_strikes()
+            .select_bitmap(GlyphId::new(id), None)?;
+        // Black and white strikes are for small screen text; the outlines look better.
+        (!matches!(glyph.pixels(), Pixels::Mask(_))).then_some(glyph)
+    }
+
+    /// Where a glyph's picture goes, as fractions of the font size from the start of the baseline,
+    /// with y down.
+    fn bitmap_place(&self, glyph: &BitmapGlyph<'_>) -> Rect {
+        let em = self.units_per_em();
+        let ink = glyph.extents();
+        Rect::new(
+            ink.x_bearing / em,
+            -ink.y_bearing / em,
+            ink.width / em,
+            ink.height / em,
+        )
+    }
+
+    /// The picture for a glyph and its place.
+    pub(crate) fn bitmap(&self, id: u32) -> Option<(ImageData, Rect)> {
+        let glyph = self.color_bitmap(id)?;
+        let image = match glyph.pixels() {
+            Pixels::Png(bytes) => ImageData::decode(bytes).ok()?,
+            Pixels::Bgra(pixels) => ImageData {
+                width: pixels.width(),
+                height: pixels.height(),
+                rgba: pixels
+                    .rows()
+                    .flat_map(|row| row.as_chunks::<4>().0)
+                    .flat_map(|&[b, g, r, a]| {
+                        let straight = |c: u8| (u16::from(c) * 255 / u16::from(a.max(1))) as u8;
+                        [straight(r), straight(g), straight(b), a]
+                    })
+                    .collect(),
+            },
+            Pixels::Mask(_) => return None,
+        };
+        Some((image, self.bitmap_place(&glyph)))
+    }
+
+    /// The advance of a glyph drawn as a picture, as a fraction of the font size. Emoji fonts give
+    /// far more room than the picture needs.
+    pub(crate) fn bitmap_advance(&self, id: u32) -> Option<f32> {
+        let place = self.bitmap_place(&self.color_bitmap(id)?);
+        Some(place.x.max(0.0) * 2.0 + place.w + 0.06)
+    }
+
     pub fn has_char(&self, c: char) -> bool {
         self.font
             .charmap()
@@ -195,15 +260,21 @@ impl Face {
 
 type FaceKey = (String, bool, bool);
 
+#[derive(Clone)]
+struct Loaded {
+    font: skrifa::Font,
+    data: (FontBytes, u32),
+}
+
 #[derive(Default)]
 struct Cache {
-    fonts: HashMap<ID, Option<skrifa::Font>>,
+    fonts: HashMap<ID, Option<Loaded>>,
     faces: HashMap<FaceKey, Arc<Face>>,
     fallback: HashMap<(char, bool, bool), Option<Arc<Face>>>,
 }
 
 pub struct FontBook {
-    db: Database,
+    db: Arc<Database>,
     cache: Mutex<Cache>,
 }
 
@@ -230,6 +301,10 @@ impl FontBook {
         Self::from_database(db)
     }
 
+    pub(super) fn database(&self) -> Arc<Database> {
+        self.db.clone()
+    }
+
     /// Only the bundled faces, for output that is the same on every machine.
     pub fn bundled_only() -> Self {
         Self::from_database(Database::new())
@@ -245,7 +320,7 @@ impl FontBook {
             db.load_font_source(Source::Binary(Arc::new(bytes)));
         }
         Self {
-            db,
+            db: Arc::new(db),
             cache: Mutex::default(),
         }
     }
@@ -259,13 +334,13 @@ impl FontBook {
         })
     }
 
-    fn load(&self, cache: &mut Cache, id: ID) -> Option<skrifa::Font> {
+    fn load(&self, cache: &mut Cache, id: ID) -> Option<Loaded> {
         cache
             .fonts
             .entry(id)
             .or_insert_with(|| {
                 let (source, index) = self.db.face_source(id)?;
-                let data: Arc<dyn AsRef<[u8]> + Send + Sync> = match source {
+                let data: FontBytes = match source {
                     Source::Binary(data) | Source::SharedFile(_, data) => data,
                     Source::File(path) => {
                         let file = std::fs::File::open(path).ok()?;
@@ -274,7 +349,10 @@ impl FontBook {
                         Arc::new(unsafe { memmap2::Mmap::map(&file) }.ok()?)
                     }
                 };
-                skrifa::Font::new(data, index)
+                Some(Loaded {
+                    font: skrifa::Font::new(data.clone(), index)?,
+                    data: (data, index),
+                })
             })
             .clone()
     }
@@ -287,11 +365,12 @@ impl FontBook {
         italic: bool,
         x_scale: f32,
     ) -> Option<Arc<Face>> {
-        let font = self.load(cache, id)?;
+        let Loaded { font, data } = self.load(cache, id)?;
         let info = self.db.face(id)?;
         Some(Arc::new(Face {
             id,
             font,
+            data,
             family: info
                 .families
                 .first()
@@ -358,7 +437,7 @@ impl FontBook {
         let mut found = None;
         for family in FALLBACKS {
             if let Some(id) = self.query(family, bold, italic)
-                && self.load(&mut cache, id).as_ref().is_some_and(has)
+                && self.load(&mut cache, id).is_some_and(|l| has(&l.font))
             {
                 found = Some(id);
                 break;

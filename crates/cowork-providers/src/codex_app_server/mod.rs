@@ -1258,11 +1258,11 @@ fn render_cowork_runtime_instructions(env: &HashMap<String, String>) -> Option<S
         COWORK_RUNTIME_INSTRUCTIONS_HEADING.to_owned(),
         String::new(),
         "Cowork's versioned runtime is already active for this turn. Its tools and dependencies are immutable shared runtime files; create artifacts in a writable workspace or scratch directory.".to_owned(),
-        "Bare Node imports such as `@oai/artifact-tool` resolve through the configured runtime resolver; do not install, copy, link, or search for a second copy.".to_owned(),
+        "Bare Node imports resolve through the configured runtime resolver; do not install, copy, link, or search for a second copy of a package that it provides.".to_owned(),
     ];
     if let Some(node) = value("COWORK_RUNTIME_NODE") {
         lines.push(format!(
-            "Use bundled Node at `{node}` for document, presentation, and spreadsheet builders."
+            "Use bundled Node at `{node}` when a skill requires Node."
         ));
     }
     if let Some(python) = value("COWORK_RUNTIME_PYTHON") {
@@ -1270,13 +1270,8 @@ fn render_cowork_runtime_instructions(env: &HashMap<String, String>) -> Option<S
             "Use bundled Python at `{python}` when a skill requires Python. Never run `pip install` directly into the bundled Python environment (modifying the signed runtime directory invalidates its integrity signature); if extra packages are needed, create a `venv` or use `pip install --target` inside a writable workspace or `/tmp` directory."
         ));
     }
-    if let Some(soffice) = value("COWORK_RUNTIME_SOFFICE") {
-        lines.push(format!(
-            "Use the managed headless-only soffice launcher at `{soffice}` for document conversion and visual QA. It blocks UI and printing modes; never bypass it by invoking LibreOffice's private program files."
-        ));
-    }
     lines.push(
-        "Presentations and spreadsheets use `@oai/artifact-tool`; any soffice fallback resolves through the same managed runtime launcher.".to_owned(),
+        "Cowork's own tools read, edit, create, and render Word, Excel, PowerPoint, and PDF files; prefer them to scripts for these formats.".to_owned(),
     );
     Some(lines.join("\n"))
 }

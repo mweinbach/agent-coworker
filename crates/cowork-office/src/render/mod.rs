@@ -2,19 +2,27 @@
 //!
 //! A layout pass turns a file into [`Page`]s holding [`Op`]s in points (1/72 inch, y down). A
 //! backend then draws them: [`rasterize`] produces pixels for previews and for models that can see
-//! images. Keep format knowledge out of this module and pixels out of the layout passes.
+//! images, and [`write_pdf`] produces a file to share. Keep format knowledge out of this module and pixels out of the layout passes.
 //!
 //! - [`fonts`] finds a face for a family and falls back per character.
 //! - [`text`] shapes, wraps, aligns, and draws paragraphs.
-//! - [`image`] decodes embedded pictures.
+//! - [`image`] decodes and recolors embedded pictures.
+//! - [`pattern`] makes the two-color Office fill patterns.
+//! - [`symbols`] maps the letters of Symbol and Wingdings to Unicode.
 
 pub mod fonts;
 pub mod image;
+mod metafile;
+pub mod pattern;
+mod pdf;
 mod raster;
+mod svg;
+pub mod symbols;
 pub mod text;
 
 use std::sync::Arc;
 
+pub use pdf::{PdfMetadata, write_pdf};
 pub use raster::{RasterOptions, RasterPage, encode_png, rasterize};
 pub use tiny_skia::{LineCap, LineJoin, Path, PathBuilder, Transform};
 
@@ -100,6 +108,14 @@ pub enum Fill {
         radius: f32,
         stops: Vec<GradientStop>,
     },
+    /// A repeated picture. [`pattern::fill`] makes the two-color Office patterns.
+    Tile {
+        image: Arc<ImageData>,
+        /// One copy of the picture. The others line up with it.
+        tile: Rect,
+        /// Blends pixels when scaled. Turn it off for patterns.
+        smooth: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -146,6 +162,15 @@ pub enum Op {
         clip: Option<Path>,
         opacity: f32,
         ops: Vec<Op>,
+    },
+    /// The outline of `ops` in one color, blurred. Put it before the ops it belongs to, which it
+    /// does not draw. With no offset it makes a glow.
+    Shadow {
+        ops: Vec<Op>,
+        color: Color,
+        offset: (f32, f32),
+        /// Points over which the edge fades.
+        blur: f32,
     },
     /// A clickable area. Draws nothing.
     Link {

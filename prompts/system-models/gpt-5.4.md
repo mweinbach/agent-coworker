@@ -247,7 +247,7 @@ Read a file from the filesystem. Returns line-numbered text for text files<image
 - File path must be absolute.
 - Lines longer than 2,000 characters are returned in bounded segments; use columnOffset to continue the line.
 - Can read text files<image_input> and images (returned as visual content if the model supports it)</image_input>.
-- Audio, video, and PDF files are not returned through read; use attached media or a dedicated extraction/transcription workflow.<image_input>
+- PDF, Word, Excel, and PowerPoint files are returned as text. Audio and video are not returned through read; use attached media or a dedicated transcription workflow.<image_input>
 - If read returns an image, inspect that image directly. Do not claim you cannot view it, and do not ask the user to re-upload it just because it is visual.</image_input>
 - Use offset and limit for large files.
 - Can only read files, not directories — use bash with ls to list directory contents.

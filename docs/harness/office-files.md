@@ -80,11 +80,11 @@ Each Office format has four tools. `<format>_read` returns structure and text, `
 
 ### Old PowerPoint files
 
-Cowork opens the format of PowerPoint 97-2003 (`.ppt`, `.pps`, and `.pot`) by converting it to the current one in memory. The preview, the editor, and the agent tools all work on that converted deck, so shapes, text, tables, masters, notes, comments, links, sounds, and transitions can be edited like in any other deck.
+Cowork opens the format of PowerPoint 97-2003 (`.ppt`, `.pps`, and `.pot`) by converting it to the current one in memory. The preview, the editor, and the agent tools all work on that converted deck, so shapes, text, tables, masters, notes, comments, links, sounds, transitions, and animations come along like in any other deck.
 
 - Cowork does not write the old format. **Save as new file** puts the deck into a `.pptx` next to the original (`.ppsx` for `.pps`, `.potx` for `.pot`), and editing goes on in the new file. The old file is never changed. When the name is taken, choose another one with **Save a copy**.
 - `slides_edit` takes an old file with an `output` that ends in `.pptx`, `.ppsx`, or `.potx`. It refuses `in_place`.
-- A line above the slide, and `left_out` in the answers of the tools, name what the new file does not keep. Macros are always left out. Charts and other embedded objects show the picture that the old file has of them, and can be opened in PowerPoint.
+- A line above the slide, and `left_out` in the answers of the tools, name what the new file does not keep. Macros are always left out, and so are animations that shapes only take over from a master in files from PowerPoint 97 and 2000. Charts and other embedded objects show the picture that the old file has of them, and can be opened in PowerPoint.
 - Files with a password are refused. Remove the password in PowerPoint first.
 - A `.pot` file can also be a list of translations. Cowork looks at the contents to tell them apart, and `read`, `write`, and `edit` treat it as text.
 

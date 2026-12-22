@@ -97,6 +97,7 @@ impl Links {
                 remarks.add(Remark::Programs);
                 None
             }
+            (6, _) => Some((String::new(), "ppaction://media".into())),
             _ => None,
         };
         if found.is_none() && sound.is_none() {

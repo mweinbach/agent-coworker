@@ -1,4 +1,5 @@
 mod hostile;
+mod motion;
 mod writer;
 
 use serde_json::{Value, json};
@@ -105,16 +106,23 @@ fn page_with(
 
 /// A title and text that follow the master, with their words in the outline.
 fn placeholders() -> Vec<Vec<u8>> {
-    let title = Shape::new(1, 0x802, [288, 173, 5_472, 893])
+    placeholders_with(Vec::new(), Vec::new())
+}
+
+/// The same with more settings for the title and the text.
+fn placeholders_with(title_client: Vec<Vec<u8>>, body_client: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let mut title = Shape::new(1, 0x802, [288, 173, 5_472, 893])
         .flagged(0x20)
         .with(&[(0x301, 0x402)])
         .place(0, 13)
         .says(vec![atom(3998, &longs(&[0]))]);
-    let body = Shape::new(1, 0x803, [288, 1_008, 5_472, 3_859])
+    let mut body = Shape::new(1, 0x803, [288, 1_008, 5_472, 3_859])
         .flagged(0x20)
         .with(&[(0x301, 0x403)])
         .place(1, 14)
         .says(vec![atom(3998, &longs(&[1]))]);
+    title.client.extend(title_client);
+    body.client.extend(body_client);
     vec![title.write(), body.write()]
 }
 
@@ -493,11 +501,20 @@ fn everything() -> File {
             footers,
             extension(
                 "___PPT10",
-                &[comment(1, "Check this"), comment(2, "And <this>")],
+                &[
+                    comment(1, "Check this"),
+                    comment(2, "And <this>"),
+                    motion::fades(0x803, 0, 3),
+                    motion::builds(0x803),
+                ],
             ),
         ],
     );
-    let second = page(257, 1, words("End", "Two", &[]), &placeholders());
+    let moving = placeholders_with(
+        vec![motion::info([0x10, 1], 1, [1, 12, 0, 1], 0)],
+        vec![motion::info([0x4000, 1], 2, [2, 2, 1, 3], 1)],
+    );
+    let second = page(257, 1, words("End", "Two", &[]), &moving);
     let said = Shape::new(1, 0x901, [432, 2_736, 3_888, 5_328])
         .place(1, 12)
         .says(text(2, "Say hello\rand bye", &[]));
@@ -515,13 +532,14 @@ fn everything() -> File {
         outline: Vec::new(),
     }];
     made.first_number = 5;
-    made.extra = vec![list(
+    made.extra = vec![motion::sounds()];
+    made.extra.push(list(
         0x410,
         &[list(
             0x411,
             &[string(0, "Short"), atom(0x412, &longs(&[257, 99]))],
         )],
-    )];
+    ));
     let title = {
         let text = b"Yearly plan\0";
         // One section with one text property.

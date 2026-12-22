@@ -181,6 +181,12 @@ impl<'s, 'a> Sheet<'s, 'a> {
         self.ids.borrow().get(&old).copied()
     }
 
+    /// The new number of a shape that is written already.
+    pub fn shown_id(&self, old: u32) -> Option<u32> {
+        let is_written = self.written.borrow().contains(&old);
+        self.id_of(old).filter(|_| is_written)
+    }
+
     pub fn has_place(&self, kind: &str) -> bool {
         self.places.borrow().iter().any(|p| p.kind == kind)
     }

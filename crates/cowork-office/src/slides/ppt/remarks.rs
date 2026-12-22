@@ -13,6 +13,7 @@ pub enum Remark {
     Programs,
     BrokenPictures,
     WordArt,
+    SomeAnimations,
     LostTables,
 }
 
@@ -35,6 +36,7 @@ impl Remark {
             Self::WordArt => {
                 "WordArt became text. It is drawn straight here and bent in PowerPoint."
             }
+            Self::SomeAnimations => "Some animations were too unusual to keep.",
             Self::LostTables => "Some tables are too irregular and became separate shapes.",
         }
     }

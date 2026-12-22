@@ -5,6 +5,7 @@
 //! settings. Everything after that treats the result like any other deck. The old file is never
 //! written.
 
+mod effects;
 mod extras;
 mod file;
 mod geometry;
@@ -12,6 +13,7 @@ mod links;
 mod look;
 mod masters;
 mod media;
+mod motion;
 mod objects;
 mod parts;
 mod props;
@@ -23,6 +25,7 @@ mod show;
 mod style;
 mod table;
 mod text;
+mod timeline;
 
 #[cfg(test)]
 mod tests;
@@ -437,7 +440,7 @@ fn write_slide<'a>(
     let own = record.and_then(colors).filter(|_| !takes.colors);
     let map = color_override(book, part, &own.unwrap_or(*from_master), &master.colors)?;
     let settings = record
-        .map(|r| show::settings(book, &sheet, r))
+        .map(|r| show::settings(book, &sheet, &drawing, r))
         .unwrap_or_default();
 
     let mut attrs = String::new();

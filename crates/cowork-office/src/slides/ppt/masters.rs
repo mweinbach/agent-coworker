@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use super::look::{Fill, fill};
+use super::motion::timing;
 use super::props::Color;
 use super::record::Record;
 use super::shape::{Area, Drawing, Masters, Shape};
@@ -179,6 +180,7 @@ pub struct TitleMaster<'a> {
 }
 
 pub struct Master<'a> {
+    record: Record<'a>,
     pub part: String,
     pub drawing: Drawing<'a>,
     pub styles: Styles,
@@ -227,6 +229,7 @@ impl<'a> Master<'a> {
         let mut styles = Styles::new(&book.other);
         styles.read(record, true);
         Self {
+            record,
             part: format!("ppt/slideMasters/slideMaster{number}.xml"),
             drawing: Drawing::read(record, &|n| book.spend(n)),
             styles,
@@ -355,6 +358,7 @@ impl<'a> Master<'a> {
             }
         }
         let colors = color_override(book, &part, &title.colors, &self.colors)?;
+        let timing = timing(&sheet, &title.drawing, title.record);
         let name = if at == 0 {
             "Title Slide".to_owned()
         } else {
@@ -364,7 +368,7 @@ impl<'a> Master<'a> {
             book,
             &part,
             &format!(
-                r#"<p:sldLayout {XMLNS} type="title" preserve="1" showMasterSp="0"><p:cSld name="{name}">{background}<p:spTree>{TREE_HEAD}{shapes}</p:spTree></p:cSld>{colors}</p:sldLayout>"#
+                r#"<p:sldLayout {XMLNS} type="title" preserve="1" showMasterSp="0"><p:cSld name="{name}">{background}<p:spTree>{TREE_HEAD}{shapes}</p:spTree></p:cSld>{colors}{timing}</p:sldLayout>"#
             ),
         )?;
         Ok(Layout {
@@ -582,6 +586,7 @@ impl<'a> Master<'a> {
         );
         let background = background(&sheet, &self.drawing);
         let shapes = sheet.tree(&self.drawing.items);
+        let timing = timing(&sheet, &self.drawing, self.record);
         let theme = format!("ppt/theme/theme{number}.xml");
         let (major, minor) = self.fonts();
         let style = |tag: &str, kind: u16, index: Option<u16>, role: &'static str| {
@@ -612,7 +617,7 @@ impl<'a> Master<'a> {
             );
         }
         let source = format!(
-            r#"<p:sldMaster {XMLNS} preserve="1"><p:cSld>{background}<p:spTree>{TREE_HEAD}{shapes}</p:spTree></p:cSld><p:clrMap {COLOR_MAP}/><p:sldLayoutIdLst>{list}</p:sldLayoutIdLst><p:txStyles>{styles}</p:txStyles></p:sldMaster>"#
+            r#"<p:sldMaster {XMLNS} preserve="1"><p:cSld>{background}<p:spTree>{TREE_HEAD}{shapes}</p:spTree></p:cSld><p:clrMap {COLOR_MAP}/><p:sldLayoutIdLst>{list}</p:sldLayoutIdLst>{timing}<p:txStyles>{styles}</p:txStyles></p:sldMaster>"#
         );
         let kind = format!("{PRESENTATION}.slideMaster+xml");
         parts.add(&self.part, &kind, source.into_bytes())?;

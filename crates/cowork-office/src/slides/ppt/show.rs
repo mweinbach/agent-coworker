@@ -4,9 +4,11 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use super::Book;
+use super::motion::timing;
 use super::parts::Parts;
 use super::props::Color;
 use super::record::Record;
+use super::shape::Drawing;
 use super::sheet::Sheet;
 use crate::slides::edit::XMLNS;
 use crate::slides::xml::escape;
@@ -76,12 +78,18 @@ pub struct SlideSettings {
     pub xml: String,
 }
 
-pub fn settings<'a>(book: &Book<'a>, sheet: &Sheet<'_, 'a>, slide: Record<'a>) -> SlideSettings {
+pub fn settings<'a>(
+    book: &Book<'a>,
+    sheet: &Sheet<'_, 'a>,
+    drawing: &Drawing<'a>,
+    slide: Record<'a>,
+) -> SlideSettings {
     let mut out = SlideSettings::default();
     if let Some(info) = slide.child(SLIDE_INFO) {
         out.is_hidden = info.u16(10).is_some_and(|flags| flags & 4 != 0);
         out.xml = transition(book, sheet.part, info).unwrap_or_default();
     }
+    out.xml.push_str(&timing(sheet, drawing, slide));
     out
 }
 

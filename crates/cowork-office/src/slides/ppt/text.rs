@@ -217,6 +217,24 @@ impl<'a> Body<'a> {
         (paras, chars)
     }
 
+    /// Where each paragraph is, without the mark at its end, and its level.
+    pub fn paragraphs(&self) -> Vec<(Range<usize>, usize)> {
+        let (runs, _) = self.runs();
+        let mut run = 0;
+        let mut start = 0;
+        let texts = self.units.split(|u| *u == 0x0d);
+        texts
+            .map(|text| {
+                while runs[run].end <= start {
+                    run += 1;
+                }
+                let place = start..start + text.len();
+                start = place.end + 1;
+                (place, runs[run].level)
+            })
+            .collect()
+    }
+
     /// The settings of the first character and its paragraph.
     pub fn first_look(&self) -> Level {
         let (mut paras, mut chars) = self.runs();

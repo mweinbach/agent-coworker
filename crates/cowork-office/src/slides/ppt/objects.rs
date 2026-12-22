@@ -12,7 +12,7 @@ use super::sheet::{RECTANGLE, Sheet};
 use crate::slides::xml::escape;
 use crate::zip_guard::MAX_OOXML_ENTRY_BYTES;
 
-const REFERENCE: u16 = 3009;
+pub const REFERENCE: u16 = 3009;
 const EMBEDDED: u16 = 4044;
 const LINKED: u16 = 4046;
 const CONTROL: u16 = 4078;

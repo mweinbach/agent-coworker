@@ -271,6 +271,29 @@ impl<'a> Editor<'a> {
         self.touched.push((sheet, area));
     }
 
+    /// The workbook with the values its formulas have after the operations so far, when those of
+    /// `area` may differ from the stored ones.
+    fn current_values(&mut self, sheet: usize, area: Area) -> Result<Option<Workbook>, String> {
+        if self.touched.is_empty() {
+            return Ok(None);
+        }
+        let xml = self.xml(sheet)?;
+        let has_formulas = self
+            .stored_cells(sheet, area)?
+            .into_iter()
+            .any(|(r, c)| xml.cell(r, c).is_some_and(|e| e.child("f").is_some()));
+        if !has_formulas
+            && !self.typed.iter().any(|t| t.0 == sheet)
+            && self.formula_areas(sheet)?.is_empty()
+        {
+            return Ok(None);
+        }
+        let mut book = self.file.read()?;
+        self.mark_arrays(&mut book)?;
+        recalculate(&mut book, Scope::Changed(&self.touched));
+        Ok(Some(book))
+    }
+
     /// Calculates what depends on the changes and stores the new values.
     fn recalculate(&mut self, before: &Workbook, report: &mut EditReport) -> Result<(), String> {
         let mut book = self.file.read()?;

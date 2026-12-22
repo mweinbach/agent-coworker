@@ -1131,3 +1131,105 @@ fn new_style_formulas_are_stored_as_excel_does_and_shown_as_typed() {
     .unwrap();
     assert!(error.contains("Budget!K9 is not in a table"), "{error}");
 }
+
+#[test]
+fn cells_that_an_array_newly_fills_reach_what_uses_them() {
+    let edited = edit(
+        &new_book(&["S"]),
+        json!([{"op": "set", "cells": {
+            "A1": "=B2", "A2": "=SUM(B:B)", "A3": "=VLOOKUP(3,B:B,1,FALSE)", "B1": "=SEQUENCE(3)"
+        }}]),
+    );
+    assert_eq!(shown(&read(&edited.bytes), "S", "A1:A3"), ["2", "6", "3"]);
+
+    // The array grows later, over cells that a formula already uses.
+    let ops = json!([{"op": "set", "cells": {"D1": 1, "B1": "=SEQUENCE(D1)", "A1": "=B3+10"}}]);
+    let small = edit(&new_book(&["S"]), ops);
+    assert_eq!(shown(&read(&small.bytes), "S", "A1:A1"), ["10"]);
+    let ops = json!([{"op": "set", "cells": {"D1": 4}}]);
+    let grown = edit(&small.bytes, ops);
+    assert_eq!(shown(&read(&grown.bytes), "S", "A1:A1"), ["13"]);
+}
+
+#[test]
+fn an_array_that_changes_its_own_size_is_reported() {
+    let ops = json!([{"op": "set", "cells": {"A1": "=COUNT(B:B)+1", "B1": "=SEQUENCE(A1)"}}]);
+    let edited = edit(&new_book(&["S"]), ops);
+    assert!(edited.report.kept_total > 0);
+}
+
+#[test]
+fn names_with_changing_results_are_calculated_again() {
+    let bytes = edit(
+        &new_book(&["S"]),
+        json!([
+            {"op": "set", "cells": {"A1": 5}},
+            {"op": "define_name", "name": "Inner", "refers_to": "=INDIRECT(\"S!$A$1\")"},
+            {"op": "define_name", "name": "Outer", "refers_to": "=Inner*2"},
+            {"op": "set", "cells": {"B1": "=Outer"}},
+        ]),
+    )
+    .bytes;
+    assert_eq!(shown(&read(&bytes), "S", "B1:B1"), ["10"]);
+    let edited = edit(&bytes, json!([{"op": "set", "cells": {"A1": 7}}]));
+    assert_eq!(shown(&read(&edited.bytes), "S", "B1:B1"), ["14"]);
+}
+
+#[test]
+fn formulas_of_the_same_call_are_sorted_and_copied_by_their_values() {
+    let set = json!({"op": "set", "range": "A1", "values": [[2, "=A1"], [1, "=A2"]]});
+    let sort = json!({"op": "sort", "range": "A1:B2", "by": [{"column": "B"}]});
+    let copy = json!({"op": "copy", "from": "B1:B2", "to": "D1", "what": "values"});
+    let edited = edit(&new_book(&["S"]), json!([set, sort, copy]));
+    let book = read(&edited.bytes);
+    assert_eq!(shown(&book, "S", "A1:B2"), ["1", "1", "2", "2"]);
+    assert_eq!(shown(&book, "S", "D1:D2"), ["1", "2"]);
+    assert_eq!(formula(&book.sheets[0], "D1"), "");
+
+    // Values that are stored but out of date
+    let again = json!([{"op": "set", "cells": {"A1": 9}}, sort, copy]);
+    let book = read(&edit(&edited.bytes, again).bytes);
+    assert_eq!(shown(&book, "S", "A1:B2"), ["2", "2", "9", "9"]);
+    assert_eq!(shown(&book, "S", "D1:D2"), ["2", "9"]);
+}
+
+#[test]
+fn whole_columns_and_rows_are_copied_in_place() {
+    let edited = edit(
+        &new_book(&["S"]),
+        json!([
+            {"op": "set", "cells": {"C5": "x"}},
+            {"op": "copy", "from": "C:C", "to": "E:E"},
+            {"op": "copy", "from": "5:5", "to": "8:8"},
+        ]),
+    );
+    let book = read(&edited.bytes);
+    assert_eq!(shown(&book, "S", "E1:E5"), ["", "", "", "", "x"]);
+    assert_eq!(shown(&book, "S", "A8:E8"), ["", "", "x", "", "x"]);
+}
+
+#[test]
+fn cleared_formats_do_not_return_from_rows_and_columns() {
+    for (range, cell) in [("2:2", "A2"), ("B:B", "B3")] {
+        let edited = edit(
+            &new_book(&["S"]),
+            json!([
+                {"op": "format", "range": range, "number_format": "0%"},
+                {"op": "clear", "range": range, "what": "formats"},
+                {"op": "set", "range": cell, "value": "7", "as_typed": true},
+            ]),
+        );
+        assert_eq!(shown(&read(&edited.bytes), "S", cell), ["7"], "{range}");
+    }
+    // One cell of a row that keeps its format
+    let edited = edit(
+        &new_book(&["S"]),
+        json!([
+            {"op": "format", "range": "2:2", "number_format": "0%"},
+            {"op": "set", "cells": {"A2": 1}},
+            {"op": "clear", "range": "A2", "what": "all"},
+            {"op": "set", "range": "A2:B2", "values": [["7", "7"]], "as_typed": true},
+        ]),
+    );
+    assert_eq!(shown(&read(&edited.bytes), "S", "A2:B2"), ["7", "7%"]);
+}

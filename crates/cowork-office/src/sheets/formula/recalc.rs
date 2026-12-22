@@ -11,6 +11,7 @@ use super::eval::{
 };
 use super::functions::{Kind, find};
 use super::parse::{Expr, parse};
+use super::token::SheetPrefix;
 use crate::sheets::model::{
     Area, ErrorKind, MAX_COLS, MAX_ROWS, Sheet, Value, Workbook, cell_name,
 };
@@ -21,7 +22,11 @@ const BUDGET: u64 = 300_000_000;
 /// Areas up to this size are indexed cell by cell.
 const SMALL_AREA: u64 = 64;
 const MAX_DEPENDENCY_WORK: u64 = 100_000_000;
+/// Names can use names, and a broken file can make a circle of them.
+const MAX_NAME_DEPTH: u32 = 8;
 const STACK_BYTES: usize = 64 << 20;
+/// How often formulas are calculated again because an array filled more cells than before.
+const MAX_SPILL_ROUNDS: usize = 8;
 
 /// Which formulas to calculate.
 pub enum Scope<'a> {
@@ -150,6 +155,8 @@ struct Calculation<'a> {
     waiting: Waiting,
     /// Formulas whose direct references can no longer be calculated ahead.
     no_ahead: HashSet<usize>,
+    /// Arrays that fill more cells than before. What uses those cells may be calculated already.
+    grown: Vec<(usize, Area)>,
     kept: HashMap<usize, String>,
     changed: BTreeSet<Key>,
     calculated: usize,
@@ -194,6 +201,7 @@ impl<'a> Calculation<'a> {
             owners,
             waiting,
             no_ahead: HashSet::new(),
+            grown: Vec::new(),
             kept: HashMap::new(),
             changed: BTreeSet::new(),
             calculated: 0,
@@ -204,10 +212,29 @@ impl<'a> Calculation<'a> {
     }
 
     fn run(mut self) -> Outcome {
-        for id in 0..self.formulas.len() {
-            if self.is_waiting(id) {
-                self.settle(id);
+        self.settle_all();
+        for round in 1.. {
+            let grown = std::mem::take(&mut self.grown);
+            if grown.is_empty() {
+                break;
             }
+            if round > MAX_SPILL_ROUNDS {
+                for id in 0..self.formulas.len() {
+                    if uses_any(&self.formulas[id], &grown) {
+                        self.keep(id, "Its result changes the cells that it uses.");
+                    }
+                }
+                break;
+            }
+            let dirty = find_dirty(self.book, &self.formulas, &grown);
+            for (key, id) in &self.owners {
+                if dirty[*id] {
+                    self.waiting.insert(*key);
+                }
+            }
+            self.no_ahead.clear();
+            self.lookups = RefCell::default();
+            self.settle_all();
         }
         let mut kept: Vec<Kept> = self
             .kept
@@ -227,6 +254,14 @@ impl<'a> Calculation<'a> {
             changed: self.changed.into_iter().collect(),
             calculated: self.calculated,
             kept,
+        }
+    }
+
+    fn settle_all(&mut self) {
+        for id in 0..self.formulas.len() {
+            if self.is_waiting(id) {
+                self.settle(id);
+            }
         }
     }
 
@@ -375,6 +410,9 @@ impl<'a> Calculation<'a> {
             }
         }
         if area != old {
+            if !old.covers(area) {
+                self.grown.push((sheet, area));
+            }
             self.formulas[id].array = Some(area);
             let cell = self.book.sheets[sheet].cell_mut(row, col);
             cell.extra_mut().array = Some(area);
@@ -467,6 +505,21 @@ fn collect(book: &Workbook) -> Vec<Formula> {
     formulas
 }
 
+/// What a defined name stands for in the cell at `key`.
+fn named(book: &Workbook, key: Key, prefix: Option<&SheetPrefix>, name: &str) -> Option<Expr> {
+    let sheet = prefix.map_or(Some(key.0), |p| book.sheet_index(&p.name))?;
+    name_expr(find_name(book, sheet, name)?, key.1, key.2).ok()
+}
+
+/// Whether a formula names one of these cells.
+fn uses_any(formula: &Formula, places: &[(usize, Area)]) -> bool {
+    formula.uses.iter().any(|place| {
+        places
+            .iter()
+            .any(|(s, area)| *s == place.sheet && area.intersect(place.area).is_some())
+    })
+}
+
 /// The cells a formula names, including those behind defined names.
 fn places_in(book: &Workbook, key: Key, expr: &Expr, depth: u32, places: &mut Vec<Place>) {
     let mut visit = |expr: &Expr| places_in(book, key, expr, depth, places);
@@ -488,13 +541,8 @@ fn places_in(book: &Workbook, key: Key, expr: &Expr, depth: u32, places: &mut Ve
             }
         }
         Expr::Name(prefix, name) => {
-            let sheet = prefix
-                .as_ref()
-                .map_or(Some(key.0), |p| book.sheet_index(&p.name));
-            // Names can use names, and a broken file can make a circle of them.
-            if depth < 8
-                && let Some(formula) = sheet.and_then(|s| find_name(book, s, name))
-                && let Ok(expr) = name_expr(formula, key.1, key.2)
+            if depth < MAX_NAME_DEPTH
+                && let Some(expr) = named(book, key, prefix.as_ref(), name)
             {
                 places_in(book, key, &expr, depth + 1, places);
             }
@@ -524,21 +572,26 @@ fn places_in(book: &Workbook, key: Key, expr: &Expr, depth: u32, places: &mut Ve
 }
 
 /// Whether the formula's result can change although no cell it names did.
-fn is_volatile(expr: &Expr) -> bool {
+fn is_volatile(book: &Workbook, key: Key, expr: &Expr, depth: u32) -> bool {
+    let check = |expr: &Expr| is_volatile(book, key, expr, depth);
     match expr {
         Expr::Value(_) | Expr::Missing | Expr::Array(_) | Expr::Reference(..) => false,
-        Expr::Name(..) | Expr::Table(..) => false,
+        Expr::Table(..) => false,
+        Expr::Name(prefix, name) => named(book, key, prefix.as_ref(), name).is_some_and(|expr| {
+            depth >= MAX_NAME_DEPTH || is_volatile(book, key, &expr, depth + 1)
+        }),
         Expr::Range(..) | Expr::Spill(_) => true,
-        Expr::Negate(a) | Expr::Plus(a) | Expr::Percent(a) | Expr::Single(a) => is_volatile(a),
-        Expr::Binary(_, a, b) | Expr::Intersect(a, b) => is_volatile(a) || is_volatile(b),
-        Expr::Union(parts) => parts.iter().any(is_volatile),
+        Expr::Negate(a) | Expr::Plus(a) | Expr::Percent(a) | Expr::Single(a) => check(a),
+        Expr::Binary(_, a, b) | Expr::Intersect(a, b) => check(a) || check(b),
+        Expr::Union(parts) => parts.iter().any(check),
         Expr::Call(name, args) => {
             matches!(
                 name.as_str(),
                 "TODAY" | "NOW" | "OFFSET" | "INDIRECT" | "CELL" | "SHEETS"
-            ) || args.iter().any(is_volatile)
+            ) || args.iter().any(check)
+                || (find(name).is_none() && check(&Expr::Name(None, name.clone())))
         }
-        Expr::Invoke(callee, args) => is_volatile(callee) || args.iter().any(is_volatile),
+        Expr::Invoke(callee, args) => check(callee) || args.iter().any(check),
     }
 }
 
@@ -557,13 +610,11 @@ fn find_dirty(book: &Workbook, formulas: &[Formula], places: &[(usize, Area)]) -
         let touched = places
             .iter()
             .any(|(s, area)| *s == sheet && area.intersect(own).is_some());
-        let volatile = formula.expr.as_ref().map_or(true, is_volatile);
-        let uses_change = formula.uses.iter().any(|place| {
-            places
-                .iter()
-                .any(|(s, area)| *s == place.sheet && area.intersect(place.area).is_some())
-        });
-        if has_no_value || touched || volatile || uses_change {
+        let volatile = formula
+            .expr
+            .as_ref()
+            .map_or(true, |expr| is_volatile(book, formula.key, expr, 0));
+        if has_no_value || touched || volatile || uses_any(formula, places) {
             dirty[id] = true;
             queue.push(id);
         }

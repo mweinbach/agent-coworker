@@ -13,8 +13,8 @@ use crate::sheets::formula::parse::parse;
 use crate::sheets::formula::rewrite::{copy_shift, from_file, needs_table, to_file};
 use crate::sheets::input::{Input, MAX_CELL_CHARS, formatted_input, parse_date_time, parse_typed};
 use crate::sheets::model::{
-    Area, Edge, HAlign, LineStyle, MAX_COLS, MAX_ROWS, VAlign, Value, cell_name, col_name,
-    parse_col,
+    Area, Edge, HAlign, LineStyle, MAX_COLS, MAX_ROWS, VAlign, Value, Workbook, cell_name,
+    col_name, parse_col,
 };
 use crate::sheets::numfmt::{NumberFormat, format_value};
 use crate::sheets::sheet_xml::text_element;
@@ -577,6 +577,13 @@ impl Editor<'_> {
             if area.is_all_rows() {
                 self.style_columns(sheet, area.left, area.right, |_, _| Ok(0))?;
             }
+            if area.is_all_cols() {
+                let rows = &mut self.xml_mut(sheet)?.rows;
+                for (_, row) in rows.range_mut(area.top..=area.bottom) {
+                    row.element.remove_attr("s");
+                    row.element.remove_attr("customFormat");
+                }
+            }
         }
         let label = match what {
             What::All => "Cleared",
@@ -609,6 +616,10 @@ impl Editor<'_> {
         }
         if e.children.is_empty() && style == 0 {
             xml.remove_cell(row, col);
+            // Without a cell, the style of the row or column would show again.
+            if self.style_of(sheet, row, col)? != 0 {
+                self.xml_mut(sheet)?.set_cell(row, col, e);
+            }
         } else {
             xml.set_cell(row, col, e);
         }
@@ -647,12 +658,18 @@ impl Editor<'_> {
         let (target_sheet, target) = self.place(to, sheet)?;
         let used = self.used_area(source_sheet)?;
         // Whole columns and rows are copied as far as there is something in them.
-        let source = if source.is_all_rows() || source.is_all_cols() {
-            used.and_then(|u| u.intersect(source))
-                .unwrap_or(Area::cell(source.top, source.left))
-        } else {
-            source
-        };
+        let mut source = source;
+        let (all_rows, all_cols) = (source.is_all_rows(), source.is_all_cols());
+        if all_rows || all_cols {
+            let filled = used.and_then(|u| u.intersect(source));
+            // What is empty before the first filled cell counts, so that everything keeps its place.
+            if all_rows {
+                source.bottom = filled.map_or(source.top, |f| f.bottom);
+            }
+            if all_cols {
+                source.right = filled.map_or(source.left, |f| f.right);
+            }
+        }
         self.limited(source)?;
         let tiles = |target: u32, source: u32| {
             if target.is_multiple_of(source) {
@@ -677,10 +694,20 @@ impl Editor<'_> {
         }
         let filled = Area::new((target.top, target.left), (bottom as u32, right as u32));
         self.limited(filled)?;
+        let current = match what {
+            What::Values => self.current_values(source_sheet, source)?,
+            _ => None,
+        };
         let mut cells = Vec::new();
         for row in source.top..=source.bottom {
             for col in source.left..=source.right {
-                let content = self.content_of(source_sheet, row, col, what == What::Values)?;
+                let content = match &current {
+                    Some(book) => match value_in(book, source_sheet, row, col) {
+                        Value::Empty => Content::Empty,
+                        value => Content::Value(value),
+                    },
+                    None => self.content_of(source_sheet, row, col, what == What::Values)?,
+                };
                 let style = self.style_of(source_sheet, row, col)?;
                 cells.push((row - source.top, col - source.left, content, style));
             }
@@ -980,13 +1007,17 @@ impl Editor<'_> {
             }
             keys.push((col, key.descending));
         }
+        let current = self.current_values(sheet, area)?;
         let mut rows = Vec::new();
         for row in area.top..=area.bottom {
             let mut values = Vec::new();
             for (col, _) in &keys {
-                values.push(match self.content_of(sheet, row, *col, true)? {
-                    Content::Value(value) => value,
-                    _ => Value::Empty,
+                values.push(match &current {
+                    Some(book) => value_in(book, sheet, row, *col),
+                    None => match self.content_of(sheet, row, *col, true)? {
+                        Content::Value(value) => value,
+                        _ => Value::Empty,
+                    },
                 });
             }
             rows.push((row, values));
@@ -1119,6 +1150,11 @@ pub fn column_index(column: &Column) -> Result<u32, String> {
         Column::Letters(text) => parse_col(text.trim()),
     };
     index.ok_or_else(|| "A column is written as a letter, such as \"C\".".into())
+}
+
+fn value_in(book: &Workbook, sheet: usize, row: u32, col: u32) -> Value {
+    let cell = book.sheets[sheet].cell(row, col);
+    cell.map_or(Value::Empty, |cell| cell.value.clone())
 }
 
 /// A formula with only what Excel would accept, or a reason why not.

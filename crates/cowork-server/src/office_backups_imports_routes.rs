@@ -813,14 +813,9 @@ impl ServerRuntimeState {
                 let cwd = self
                     .resolve_workspace_path(cwd_raw.as_deref(), method)
                     .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
-                let effective_env = self.effective_tool_env();
-                let trusted_keys = self.runtime_trusted_keys.read().clone();
                 let res = preview_presentation_file(PresentationPreviewRequest {
                     cwd: &cwd,
                     file_path: &file_path,
-                    soffice_runner: Some(&self.soffice_runner),
-                    env: &effective_env,
-                    trusted_keys: Some(&trusted_keys),
                     timeout_ms: None,
                 })
                 .await;

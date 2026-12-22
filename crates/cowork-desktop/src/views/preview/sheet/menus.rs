@@ -159,7 +159,7 @@ fn count(n: u32, one: &str) -> String {
 }
 
 /// The filled cells around one cell.
-fn region(v: &SheetView) -> Area {
+pub(super) fn region(v: &SheetView) -> Area {
     let sheet = v.sheet();
     let own = v.area();
     if own.cells() > 1 {
@@ -172,39 +172,44 @@ fn region(v: &SheetView) -> Area {
                 .any(|c| c.1.has_content())
         })
     };
+    // Each edge remembers what was empty there, so that a long table is read only once.
+    let mut empty: [Option<Area>; 4] = [None; 4];
+    let mut has_more = |side: usize, edge: Area| {
+        let known = empty[side].filter(|known| edge.covers(*known));
+        let found = match known {
+            None => has(edge),
+            Some(known) => {
+                let before = Area::new((edge.top, edge.left), (known.top, known.left));
+                let after = Area::new((known.bottom, known.right), (edge.bottom, edge.right));
+                has(before) || has(after)
+            }
+        };
+        empty[side] = (!found).then_some(edge);
+        found
+    };
     let mut area = own;
     loop {
         let before = area;
-        if area.top > 0
-            && has(Area {
-                top: area.top - 1,
-                bottom: area.top - 1,
-                ..area
-            })
-        {
+        let row = |at: u32, area: Area| Area {
+            top: at,
+            bottom: at,
+            ..area
+        };
+        let col = |at: u32, area: Area| Area {
+            left: at,
+            right: at,
+            ..area
+        };
+        if area.top > 0 && has_more(0, row(area.top - 1, area)) {
             area.top -= 1;
         }
-        if has(Area {
-            top: area.bottom + 1,
-            bottom: area.bottom + 1,
-            ..area
-        }) {
+        if has_more(1, row(area.bottom + 1, area)) {
             area.bottom += 1;
         }
-        if area.left > 0
-            && has(Area {
-                left: area.left - 1,
-                right: area.left - 1,
-                ..area
-            })
-        {
+        if area.left > 0 && has_more(2, col(area.left - 1, area)) {
             area.left -= 1;
         }
-        if has(Area {
-            left: area.right + 1,
-            right: area.right + 1,
-            ..area
-        }) {
+        if has_more(3, col(area.right + 1, area)) {
             area.right += 1;
         }
         if area == before {

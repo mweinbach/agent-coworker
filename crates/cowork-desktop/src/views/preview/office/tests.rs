@@ -137,3 +137,19 @@ fn a_deck_conflict_keeps_the_edits_and_leaving_waits_for_the_save() {
     );
     assert!(rt.state.active_file_preview.is_none());
 }
+
+#[test]
+fn an_edited_deck_stays_open_whatever_takes_its_place() {
+    let mut rt = open_deck();
+    rt.state.active_file_preview.as_mut().unwrap().presentation = Some(Box::new(
+        crate::views::preview::PresentationPreviewData::loading(),
+    ));
+    click(&mut rt, "slides-notes");
+    key(&mut rt, Key::Text("Say hello.".into()), false);
+    crate::views::preview::tests::try_every_way_out(&mut rt.state, |s| {
+        let office = s.preview_ui.office.as_deref();
+        office.is_some_and(|e| {
+            e.dirty() && Some(&e.path) == s.active_file_preview.as_ref().map(|p| &p.path)
+        })
+    });
+}

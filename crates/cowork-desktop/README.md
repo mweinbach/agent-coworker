@@ -119,6 +119,12 @@ cargo bench --profile dev -p cowork-desktop --bench ui_perf           # the `car
 
 The dev and test profiles share build artifacts. Most crates stay unoptimized. The root `Cargo.toml` uses level 2 for selected rendering, JSON, and timestamp dependencies, and level 1 for `cowork-desktop` because it compiles Rune's generic `Runtime<AppState>` code.
 
+For repeated optimized builds on your machine, use the `release-fast` profile. It is `release` with incremental compilation, so rebuilds after a small edit are faster, but its build folder is about twice as large. Packaging and published builds keep using `release`. Measure performance with `release` too, because the generated code can differ.
+
+```bash
+cargo build --profile release-fast -p cowork-desktop -p cowork-server --bin cowork-desktop --bin cowork-server
+```
+
 ## Module Ownership Layout
 
 All product/session/tool logic lives in `crates/cowork-server` and `crates/cowork-harness`. Within `crates/cowork-desktop/`:

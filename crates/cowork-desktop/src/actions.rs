@@ -23,6 +23,7 @@ use crate::state::{
 };
 use crate::theme::{AccentPalette, ThemePreference};
 use crate::views::preview::pdf::PdfSaveDoc;
+use crate::views::shell::side_tabs::SideTab;
 use crate::ws::{WsConnectionState, WsRpcError};
 
 /// Ordered sidebar sections matching `apps/desktop/src/app/types.ts`.
@@ -107,6 +108,8 @@ pub enum ShellAction {
     SkipOnboarding,
     OpenFilePreview(Box<FilePreviewState>),
     CloseFilePreview,
+    SelectSideTab(SideTab),
+    CloseSideTab(SideTab),
     SetLandingWorkspace(Option<String>),
     SelectLandingQuickChat,
     RequestExternalUrl(String),

@@ -3,7 +3,7 @@
 use cowork_office::sheets::model::{Area, Sheet, Workbook};
 
 /// Cells one copy may put on the clipboard.
-const MAX_CELLS: u64 = 500_000;
+pub(super) const MAX_CELLS: u64 = 500_000;
 
 /// The shown values with a tab between cells, or a reason when there are too many.
 pub(super) fn to_text(book: &Workbook, sheet: &Sheet, area: Area) -> Result<String, String> {

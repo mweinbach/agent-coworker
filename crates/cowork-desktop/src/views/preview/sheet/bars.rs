@@ -1,11 +1,14 @@
 //! The toolbar, the field with the cell's content, the notices, and the sheet tabs.
 
-use cowork_office::sheets::model::{Area, FileKind, HAlign, Sheet, Value, Visibility, Workbook};
+use cowork_office::sheets::model::{
+    Area, FileKind, HAlign, MAX_COLS, MAX_ROWS, Sheet, Value, Visibility, Workbook,
+};
 use cowork_office::sheets::numfmt;
 use rune::{Cursor, El, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{ControlSize, Kit, SegmentedControl, TextInput};
 use serde_json::json;
 
+use super::select::{self, Cell};
 use super::{
     Change, INPUT, Menu, Mode, SheetView, ask, change, commit, format, icons, keys, menus, raw,
     redo, reload, retry, rgb, undo, view, view_mut,
@@ -342,77 +345,115 @@ fn with_decimals(code: &str, is_more: bool) -> Option<String> {
     is_changed.then_some(out)
 }
 
-/// Adds up the numbers above or beside a cell, or each column of the chosen cells.
-fn add_sum(s: &mut AppState, tx: &mut Tx) {
+/// Adds up the numbers of the chosen cells: each column below its numbers, or one row beside them.
+/// Nothing when no number is chosen.
+fn sums(v: &SheetView) -> Option<Result<Vec<(Cell, Area)>, String>> {
+    let (sheet, metrics) = (v.sheet(), v.canvas.metrics());
+    let area = v.area().intersect(sheet.used_area()?)?;
+    let is_number = |row: u32, col: u32| {
+        let cell = sheet.cell(row, col);
+        cell.is_some_and(|c| matches!(c.value, Value::Number(_)))
+    };
+    let is_free = |at: Cell| {
+        select::is_seen(sheet, metrics, at)
+            && sheet.cell(at.0, at.1).is_none_or(|c| !c.has_content())
+    };
+    let found = if v.area().rows() == 1 {
+        let row = area.top;
+        let last = (area.left..=area.right).rfind(|col| is_number(row, *col))?;
+        (last + 1..MAX_COLS)
+            .find(|col| is_free((row, *col)))
+            .map(|col| {
+                let numbers = Area::new((row, area.left), (row, last));
+                vec![((row, col), numbers)]
+            })
+    } else {
+        let cols: Vec<u32> = (area.left..=area.right)
+            .filter(|col| (area.top..=area.bottom).any(|row| is_number(row, *col)))
+            .collect();
+        let last =
+            (area.top..=area.bottom).rfind(|row| cols.iter().any(|c| is_number(*row, *c)))?;
+        // The sums share a row, as totals do.
+        (last + 1..MAX_ROWS)
+            .find(|row| cols.iter().all(|col| is_free((*row, *col))))
+            .map(|row| {
+                let sum = |col: &u32| ((row, *col), Area::new((area.top, *col), (last, *col)));
+                cols.iter().map(sum).collect()
+            })
+    };
+    Some(found.ok_or("There is no empty cell for the sum.".into()))
+}
+
+/// Adds up the chosen numbers, or those above or beside a single cell.
+pub(super) fn add_sum(s: &mut AppState, tx: &mut Tx) {
     if !commit(s) {
         return;
     }
     let Some(v) = view_mut(s) else { return };
     let area = v.area();
+    let (row, col) = v.cursor;
+    if area.cells() > 1 && v.sheet().merge_at(row, col) != Some(area) {
+        let sums = match sums(v) {
+            None => return,
+            Some(Ok(sums)) => sums,
+            Some(Err(message)) => {
+                v.error = Some(message);
+                return;
+            }
+        };
+        let cells: serde_json::Map<String, serde_json::Value> = sums
+            .iter()
+            .map(|((row, col), numbers)| {
+                let sum = json!(format!("=SUM({numbers})"));
+                (v.named(Area::cell(*row, *col)), sum)
+            })
+            .collect();
+        let at = sums.iter().map(|sum| sum.0);
+        let to = Area::new(
+            at.clone().min().unwrap_or(v.cursor),
+            at.max().unwrap_or(v.cursor),
+        );
+        let op = json!({"op": "set", "cells": cells});
+        change(s, Change::edit(vec![op]).choosing(to));
+        return;
+    }
     let sheet = v.sheet();
     let is_number = |row: u32, col: u32| {
         sheet
             .cell(row, col)
             .is_some_and(|c| matches!(c.value, Value::Number(_)))
     };
-    if area.rows() == 1 {
-        let (row, col) = v.cursor;
-        let mut top = row;
-        while top > 0 && is_number(top - 1, col) {
-            top -= 1;
-        }
-        let mut left = col;
-        while left > 0 && is_number(row, left - 1) {
-            left -= 1;
-        }
-        let range = if top < row {
-            Area::new((top, col), (row - 1, col)).to_string()
-        } else if left < col {
-            Area::new((row, left), (row, col - 1)).to_string()
-        } else {
-            String::new()
-        };
-        // The formula stays open, so that another range can be chosen.
-        let mut input = TextEdit::new(format!("=SUM({range})"));
-        input.set_selection(5, 5 + range.len());
-        v.input = input;
-        v.mode = Mode::Enter;
-        v.pointed = Area::parse(&range).map(|a| {
-            let cells = ((a.top, a.left), (a.bottom, a.right));
-            (5..5 + range.len(), cells.0, cells.1)
-        });
-        tx.focus(INPUT, false);
-        return;
+    let mut top = row;
+    while top > 0 && is_number(top - 1, col) {
+        top -= 1;
     }
-    let is_free = (area.left..=area.right).all(|col| {
-        sheet
-            .cell(area.bottom, col)
-            .is_none_or(|c| !c.has_content())
-    });
-    let last = if is_free {
-        area.bottom - 1
+    let mut left = col;
+    while left > 0 && is_number(row, left - 1) {
+        left -= 1;
+    }
+    let range = if top < row {
+        Area::new((top, col), (row - 1, col)).to_string()
+    } else if left < col {
+        Area::new((row, left), (row, col - 1)).to_string()
     } else {
-        area.bottom
+        String::new()
     };
-    let cells: serde_json::Map<String, serde_json::Value> = (area.left..=area.right)
-        .filter(|col| (area.top..=last).any(|row| is_number(row, *col)))
-        .map(|col| {
-            let range = Area::new((area.top, col), (last, col));
-            (
-                v.named(Area::cell(last + 1, col)),
-                json!(format!("=SUM({range})")),
-            )
-        })
-        .collect();
-    if !cells.is_empty() {
-        change(s, Change::edit(vec![json!({"op": "set", "cells": cells})]));
-    }
+    // The formula stays open, so that another range can be chosen.
+    let mut input = TextEdit::new(format!("=SUM({range})"));
+    input.set_selection(5, 5 + range.len());
+    v.input = input;
+    v.mode = Mode::Enter;
+    v.pointed = Area::parse(&range).map(|a| {
+        let cells = ((a.top, a.left), (a.bottom, a.right));
+        (5..5 + range.len(), cells.0, cells.1)
+    });
+    tx.focus(INPUT, false);
 }
 
 pub(super) fn formula_bar(v: &SheetView, k: &Kit, t: &ThemeTokens) -> El {
-    let area = v.area();
+    let cell = Area::cell(v.cursor.0, v.cursor.1);
     let input = TextInput::new(&v.input)
-        .label(format!("Content of {area}"))
+        .label(format!("Content of {cell}"))
         .read_only(!v.can_edit)
         .on_edit(|s: &mut AppState| match &mut s.preview_ui.sheet {
             Some(v) => &mut v.input,
@@ -429,7 +470,7 @@ pub(super) fn formula_bar(v: &SheetView, k: &Kit, t: &ThemeTokens) -> El {
         .gap(layout::SPACE_SM)
         .center_y()
         .child(
-            text(area.to_string())
+            text(v.address())
                 .key("spreadsheet-address")
                 .font(t.code)
                 .color(t.text_muted)
@@ -526,8 +567,10 @@ pub(super) fn notice(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Option<El> {
 }
 
 /// The state of the file and the sum of the chosen cells.
-fn status(v: &SheetView) -> &'static str {
-    if v.is_refused {
+pub(super) fn status(v: &SheetView) -> &'static str {
+    if v.is_loading && !v.is_refused {
+        "Loading…"
+    } else if v.is_refused {
         "Not saved"
     } else if v.saves() {
         "Saving…"
@@ -535,6 +578,8 @@ fn status(v: &SheetView) -> &'static str {
         "Saved"
     } else if v.can_edit {
         ""
+    } else if v.is_read_only {
+        "This file is read-only"
     } else if v.book.kind == FileKind::Xlsx || v.is_text_file() {
         "Only part of this file is open, so it can only be read"
     } else {

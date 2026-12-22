@@ -219,9 +219,91 @@ pub(crate) fn open_file_preview<'a>(
         .get(&(ws_id.to_string(), path.to_string()))
 }
 
+/// Whether a tab stands for the file that is open in the preview pane.
+pub(crate) fn is_open_file(s: &AppState, tab: &SideTab) -> bool {
+    let SideTab::File { path, .. } = tab else {
+        return false;
+    };
+    let workspace = active_preview_workspace_id(s);
+    s.active_file_preview
+        .as_ref()
+        .is_some_and(|p| p.path == *path && workspace == Some(p.workspace_id.as_str()))
+}
+
+/// Whether choosing a tab puts its file in the place of the one that is open.
+pub(crate) fn replaces_open_file(s: &AppState, tab: &SideTab) -> bool {
+    matches!(tab, SideTab::File { path, .. } if open_file_preview(s, path).is_some())
+        && !is_open_file(s, tab)
+}
+
+/// Brings the open file into view. False when it belongs to a workspace that is not shown.
+pub(crate) fn show_open_file(s: &mut AppState) -> bool {
+    let Some(open) = s.active_file_preview.as_ref() else {
+        return true;
+    };
+    let is_own = |tab: &&SideTab| matches!(tab, SideTab::File { path, .. } if *path == open.path);
+    // A file without a tab fills the main pane, which every workspace shows.
+    let Some(tab) = s.shell_ui.side_tabs.iter().find(is_own).cloned() else {
+        return true;
+    };
+    if active_preview_workspace_id(s) != Some(open.workspace_id.as_str()) {
+        return false;
+    }
+    if !s.shell_ui.preview_maximized {
+        s.shell_ui.active_side_tab = Some(tab);
+        ensure_right_rail_open(s);
+    }
+    true
+}
+
+/// Gives a renamed file its new path in the tabs.
+pub(crate) fn rename_file(s: &mut AppState, workspace: &str, old: &str, new: &str, title: &str) {
+    let key = |path: &str| (workspace.to_owned(), path.to_owned());
+    let Some(mut preview) = s.shell_ui.open_file_previews.remove(&key(old)) else {
+        return;
+    };
+    preview.path = new.to_owned();
+    preview.title = title.to_owned();
+    s.shell_ui.open_file_previews.insert(key(new), preview);
+    let renamed = SideTab::File {
+        path: new.to_owned(),
+        title: title.to_owned(),
+    };
+    let is_old = |tab: &SideTab| matches!(tab, SideTab::File { path, .. } if path == old);
+    let is_elsewhere = s.shell_ui.open_file_previews.keys().any(|k| k.1 == old);
+    if s.shell_ui.active_side_tab.as_ref().is_some_and(is_old) {
+        s.shell_ui.active_side_tab = Some(renamed.clone());
+    }
+    let tabs = &mut s.shell_ui.side_tabs;
+    match tabs.iter().position(is_old) {
+        Some(at) if is_elsewhere => tabs.insert(at + 1, renamed),
+        Some(at) => tabs[at] = renamed,
+        None => {}
+    }
+}
+
+pub(crate) fn apply_select(s: &mut AppState, tab: SideTab) {
+    s.shell_ui.side_tab_add_open = false;
+    if replaces_open_file(s, &tab)
+        && let SideTab::File { path, .. } = &tab
+        && let Some(cached) = open_file_preview(s, path).cloned()
+    {
+        s.active_file_preview = Some(cached);
+        s.sync_preview_ui();
+    }
+    if tab == SideTab::Files {
+        ensure_root_files_loaded(s);
+    }
+    s.shell_ui.active_side_tab = Some(tab);
+}
+
 /// Closes a single tab in the right side rail, clearing its backing state and collapsing the rail
 /// if no tabs remain.
 pub fn close_side_tab(s: &mut AppState, target: &SideTab) {
+    s.dispatch(Action::Shell(ShellAction::CloseSideTab(target.clone())));
+}
+
+pub(crate) fn apply_close(s: &mut AppState, target: &SideTab) {
     let active_ws = active_preview_workspace_id(s).map(str::to_string);
     let (mut tabs, current_active) = effective_side_tabs(s);
     let Some(pos) = tabs.iter().position(|tab| tab == target) else {
@@ -270,24 +352,11 @@ pub fn close_side_tab(s: &mut AppState, target: &SideTab) {
     s.shell_ui.side_tabs = persisted_tabs;
     s.shell_ui.side_tab_add_open = false;
     if current_active.as_ref() == Some(target) {
-        let next = if tabs.is_empty() {
-            None
-        } else {
-            let next_idx = pos.min(tabs.len() - 1);
-            Some(tabs[next_idx].clone())
-        };
-        if let Some(SideTab::File { path, .. }) = &next
-            && let Some(ws_id) = active_ws.as_deref()
-            && let Some(cached) = s
-                .shell_ui
-                .open_file_previews
-                .get(&(ws_id.to_string(), path.clone()))
-                .cloned()
-        {
-            s.active_file_preview = Some(cached);
-            s.sync_preview_ui();
+        s.shell_ui.active_side_tab = None;
+        if let Some(next) = tabs.get(pos.min(tabs.len().saturating_sub(1))).cloned() {
+            // This can put another file in the place of an open one that has changes.
+            s.dispatch(Action::Shell(ShellAction::SelectSideTab(next)));
         }
-        s.shell_ui.active_side_tab = next;
     }
 
     if tabs.is_empty() {
@@ -414,17 +483,9 @@ pub fn build_side_tabs_panel(
                     .role("tab")
                     .label(tab.label().to_string())
                     .on_press(move |s: &mut AppState| {
-                        s.shell_ui.side_tab_add_open = false;
-                        if let SideTab::File { path, .. } = &tab_for_select
-                            && let Some(cached) = open_file_preview(s, path).cloned()
-                        {
-                            s.active_file_preview = Some(cached);
-                            s.sync_preview_ui();
-                        }
-                        s.shell_ui.active_side_tab = Some(tab_for_select.clone());
-                        if tab_for_select == SideTab::Files {
-                            ensure_root_files_loaded(s);
-                        }
+                        s.dispatch(Action::Shell(ShellAction::SelectSideTab(
+                            tab_for_select.clone(),
+                        )));
                     }),
                 t.hover,
                 t.pressed,

@@ -1,12 +1,16 @@
 use std::path::Path;
+use std::time::Instant;
 
 use cowork_office::sheets::{model::Area, write::blank_xlsx};
 use rune::{Key, KeyEvent, Mods, Runtime};
 use serde_json::{Value, json};
 
 use super::*;
+use crate::actions::{NativeCommand, ShellAction, StoreEvent};
 use crate::state::WorkspaceRecord;
 use crate::views::preview::tests::render_preview_root;
+use crate::views::shell::side_tabs::SideTab;
+use crate::ws::WsCommand;
 
 type Rt = Runtime<AppState>;
 
@@ -137,8 +141,93 @@ fn answer(rt: &mut Rt, result: Result<Value, &str>) {
     settle(rt);
 }
 
+/// Like `saved`, for the last save before the sheet closes.
+fn saved_and_closed(rt: &mut Rt, version: &str) {
+    saved(rt, version);
+    assert!(view(&rt.state).is_none());
+}
+
 fn saved(rt: &mut Rt, version: &str) {
     answer(rt, Ok(json!({"ok": true, "version": version})));
+}
+
+/// The changes that were sent to the server.
+fn sent(rt: &Rt) -> Vec<Value> {
+    let commands = rt.state.services.emitted_ws_commands.iter();
+    let patches = commands.filter_map(|c| match c {
+        WsCommand::SendRequest { method, params, .. } if method == PATCH => Some(params.clone()),
+        _ => None,
+    });
+    patches.collect()
+}
+
+/// How often a file was read for the preview.
+fn reads(rt: &Rt) -> usize {
+    let commands = rt.state.services.emitted_native_commands.iter();
+    commands
+        .filter(|c| matches!(c, NativeCommand::ReadFilePreview { .. }))
+        .count()
+}
+
+/// A workbook whose changes are made in the background.
+fn slow_workbook() -> Rt {
+    let rows: Vec<Value> = (0..=MAX_IMMEDIATE_CELLS).map(|i| json!([i])).collect();
+    let mut rt = workbook(json!(rows));
+    rt.state.services.poll_waker = Some(Arc::new(|| {}));
+    rt
+}
+
+/// Waits for the changes that are made in the background.
+fn wait(rt: &mut Rt) {
+    let start = Instant::now();
+    while sheet(rt).job.is_some() {
+        assert!(start.elapsed().as_secs() < 60, "the change takes too long");
+        std::thread::sleep(Duration::from_millis(2));
+        rt.update(|s, tx| {
+            poll(s, tx);
+        });
+    }
+    settle(rt);
+}
+
+/// Presses a key without taking the result of a change in the background.
+fn press_key(rt: &mut Rt, key: Key, mods: Mods) {
+    rt.key(KeyEvent { key, mods });
+    rt.frame(1.0);
+}
+
+fn paste_ahead(rt: &mut Rt, text: &str) {
+    rt.paste(text.to_owned());
+    rt.frame(1.0);
+}
+
+fn type_ahead(rt: &mut Rt, text: &str) {
+    for c in text.chars() {
+        press_key(rt, Key::Text(c.to_string()), NONE);
+    }
+}
+
+fn choose(rt: &mut Rt, area: &str) {
+    rt.update(|_, tx| tx.focus(INPUT, false));
+    let area = Area::parse(area).unwrap();
+    rt.update(move |s, _| {
+        let v = view_mut(s).unwrap();
+        v.choose((area.top, area.left), (area.bottom, area.right));
+    });
+    rt.frame(1.0);
+}
+
+fn edit(rt: &mut Rt, op: Value) {
+    rt.update(move |s, _| {
+        change(s, Change::edit(vec![op]));
+    });
+    settle(rt);
+}
+
+fn notice_change(rt: &mut Rt, version: &str) {
+    let params = json!({"path": "/ws/book.xlsx", "version": version});
+    rt.update(move |s, _| s.apply_workspace_file_changed("ws", &params));
+    settle(rt);
 }
 
 #[test]
@@ -405,7 +494,7 @@ fn a_change_by_someone_else_is_shown_unless_something_is_being_typed() {
     click(&mut rt, "B1");
     let other = workbook(json!([["a", "agent"]]));
     let bytes = sheet(&other).bytes.to_vec();
-    let again = bytes.clone();
+    let again = sheet(&workbook(json!([["a", "later"]]))).bytes.to_vec();
     rt.update(move |s, _| external(s, bytes, "v1"));
     settle(&mut rt);
     assert_eq!(
@@ -417,7 +506,10 @@ fn a_change_by_someone_else_is_shown_unless_something_is_being_typed() {
     rt.update(move |s, _| external(s, again, "v2"));
     settle(&mut rt);
     assert_eq!(sheet(&rt).input.text, "typed");
-    assert!(sheet(&rt).error.is_some() && !rt.state.can_leave_sheet());
+    assert!(sheet(&rt).error.is_some());
+    // The server compares versions, so saving this value cannot overwrite the other change.
+    key(&mut rt, Key::Enter, NONE);
+    assert_eq!(sent(&rt).last().unwrap()["expectedFileVersion"], "v1");
 }
 
 #[test]
@@ -533,4 +625,479 @@ fn chosen_cells_go_into_the_message() {
     let draft = &rt.state.composer_edit.text;
     assert!(draft.starts_with("My question\n\n"));
     assert!(draft.contains("Data!A1:B2") && draft.ends_with("name\ttotal\nAda\t12"));
+}
+
+#[test]
+fn a_change_that_ends_late_leaves_the_chosen_cell_and_the_typed_text() {
+    let mut rt = slow_workbook();
+    click(&mut rt, "C1");
+    paste_ahead(&mut rt, "pasted\tx");
+    assert!(sheet(&rt).job.is_some());
+    choose(&mut rt, "C5");
+    type_ahead(&mut rt, "hello");
+    wait(&mut rt);
+    assert_eq!(input(&rt, "C1"), "pasted");
+    assert_eq!(
+        (sheet(&rt).input.text.as_str(), chosen(&rt).as_str()),
+        ("hello", "C5")
+    );
+    press_key(&mut rt, Key::Enter, NONE);
+    wait(&mut rt);
+    assert_eq!(
+        (input(&rt, "C5").as_str(), input(&rt, "D1").as_str()),
+        ("hello", "x")
+    );
+
+    // Someone who waits sees the cells that changed.
+    choose(&mut rt, "F1");
+    paste_ahead(&mut rt, "1\t2");
+    wait(&mut rt);
+    assert_eq!(chosen(&rt), "F1:G1");
+
+    // Another sheet stays open as well.
+    edit(
+        &mut rt,
+        json!({"op": "add_sheet", "name": "Two", "position": 2}),
+    );
+    wait(&mut rt);
+    edit(&mut rt, json!({"op": "clear", "range": "Data!C1"}));
+    rt.update(|s, _| view_mut(s).unwrap().show_sheet(1));
+    type_ahead(&mut rt, "q");
+    wait(&mut rt);
+    assert_eq!(
+        (sheet(&rt).sheet().name.as_str(), &*sheet(&rt).input.text),
+        ("Two", "q")
+    );
+}
+
+#[test]
+fn a_formula_that_cannot_be_read_comes_back_to_its_cell() {
+    let mut rt = slow_workbook();
+    let bad = "=SUM(A1:A9,,(";
+    click(&mut rt, "C1");
+    type_ahead(&mut rt, bad);
+    press_key(&mut rt, Key::Enter, NONE);
+    // The next value is finished first.
+    type_ahead(&mut rt, "next");
+    wait(&mut rt);
+    assert_eq!(sheet(&rt).input.text, "next");
+    assert!(rt.state.sheet_has_edits());
+    press_key(&mut rt, Key::Enter, NONE);
+    wait(&mut rt);
+    assert_eq!(input(&rt, "C2"), "next");
+    assert_eq!(
+        (sheet(&rt).input.text.as_str(), chosen(&rt).as_str()),
+        (bad, "C1")
+    );
+    assert!(sheet(&rt).error.is_some());
+
+    // Closing waits for the formula, and is given up with it.
+    saved(&mut rt, "v1");
+    rt.update(|s, _| s.dispatch(Action::Shell(ShellAction::CloseFilePreview)));
+    wait(&mut rt);
+    assert_eq!(sheet(&rt).input.text, bad);
+    assert!(rt.state.sheet_has_edits());
+    key(&mut rt, Key::Escape, NONE);
+    write_text(&mut rt, "5");
+    press_key(&mut rt, Key::Enter, NONE);
+    wait(&mut rt);
+    saved(&mut rt, "v2");
+    assert!(rt.state.active_file_preview.is_some());
+}
+
+#[test]
+fn every_change_in_the_queue_is_made_and_counts_as_unsaved() {
+    let mut rt = slow_workbook();
+    click(&mut rt, "C1");
+    type_ahead(&mut rt, "one");
+    press_key(&mut rt, Key::Enter, NONE);
+    wait(&mut rt);
+    saved(&mut rt, "v1");
+    for _ in 0..2 {
+        press_key(&mut rt, Key::Command('z'), CMD);
+    }
+    choose(&mut rt, "C5");
+    type_ahead(&mut rt, "new");
+    press_key(&mut rt, Key::Enter, NONE);
+    assert_eq!(sheet(&rt).waiting.len(), 2);
+    // What waits counts by itself, without the change that is being made.
+    rt.update(|s, _| {
+        let job = view_mut(s).unwrap().job.take();
+        assert!(s.sheet_has_edits() && !s.can_leave_sheet());
+        view_mut(s).unwrap().job = job;
+    });
+    wait(&mut rt);
+    assert_eq!(
+        (input(&rt, "C1").as_str(), input(&rt, "C5").as_str()),
+        ("", "new")
+    );
+}
+
+#[test]
+fn a_copy_ends_when_the_cells_can_have_changed() {
+    for is_cut in [true, false] {
+        let mut rt = workbook(json!([["h"], ["keep"], [null]]));
+        click(&mut rt, "A2");
+        rt.update(move |s, tx| copy(s, is_cut, tx));
+        edit(
+            &mut rt,
+            json!({"op": "insert_rows", "sheet": "Data", "at": 1, "count": 1}),
+        );
+        assert!(sheet(&rt).copied.is_none());
+        click(&mut rt, "C6");
+        rt.paste("keep".to_owned());
+        settle(&mut rt);
+        assert_eq!(
+            (input(&rt, "C6").as_str(), input(&rt, "A2").as_str()),
+            ("keep", "h")
+        );
+    }
+
+    // The same copy goes to several places, and an undo ends it.
+    let mut rt = workbook(json!([[5, "=A1*2"]]));
+    click(&mut rt, "B1");
+    rt.update(|s, tx| copy(s, false, tx));
+    for cell in ["B2", "B3"] {
+        click(&mut rt, cell);
+        rt.paste("10".to_owned());
+        settle(&mut rt);
+    }
+    assert_eq!(input(&rt, "B3"), "=A3*2");
+    key(&mut rt, Key::Command('z'), CMD);
+    assert!(sheet(&rt).copied.is_none());
+    assert_eq!(input(&rt, "B3"), "");
+}
+
+#[test]
+fn a_change_by_someone_else_is_read_once_nothing_is_unsaved() {
+    let mut rt = workbook(json!([["a"]]));
+    click(&mut rt, "B1");
+    write_text(&mut rt, "typed");
+    notice_change(&mut rt, "f1");
+    assert_eq!(reads(&rt), 0);
+    assert!(sheet(&rt).error.is_some());
+    key(&mut rt, Key::Escape, NONE);
+    assert_eq!((reads(&rt), &sheet(&rt).error), (1, &None));
+
+    // A notice and a read can come before the answer to the save that they are about.
+    write_text(&mut rt, "mine");
+    key(&mut rt, Key::Enter, NONE);
+    let bytes = sheet(&rt).bytes.to_vec();
+    notice_change(&mut rt, "v1");
+    rt.update(move |s, _| external(s, bytes, "v1"));
+    settle(&mut rt);
+    saved(&mut rt, "v1");
+    assert!(sheet(&rt).error.is_none() && !sheet(&rt).is_refused);
+    assert_eq!(reads(&rt), 1);
+    write_text(&mut rt, "more");
+    key(&mut rt, Key::Enter, NONE);
+    assert_eq!(sent(&rt).last().unwrap()["expectedFileVersion"], "v1");
+    // This one is about something else.
+    notice_change(&mut rt, "f2");
+    saved(&mut rt, "v2");
+    assert_eq!(reads(&rt), 2);
+}
+
+#[test]
+fn nothing_can_change_while_the_file_is_loaded_again() {
+    let mut rt = workbook(json!([["a"]]));
+    click(&mut rt, "A1");
+    write_text(&mut rt, "mine");
+    key(&mut rt, Key::Enter, NONE);
+    answer(&mut rt, Err("The file changed."));
+    rt.update(|s, _| reload(s));
+    settle(&mut rt);
+    let before = sent(&rt).len();
+    click(&mut rt, "A2");
+    write_text(&mut rt, "late");
+    key(&mut rt, Key::Enter, NONE);
+    key(&mut rt, Key::Delete, NONE);
+    assert_eq!(sent(&rt).len(), before);
+    assert!(!rt.state.sheet_has_edits());
+    assert_eq!(bars::status(sheet(&rt)), "Loading…");
+
+    // The load can fail, and then it can be tried again.
+    rt.state.active_file_preview_request_id = None;
+    rt.update(|s, _| s.sync_preview_ui());
+    settle(&mut rt);
+    assert!(sheet(&rt).error.is_some());
+    let (x, y) = rt.find("sheet-retry").unwrap();
+    drag(&mut rt, (x, y), (x, y));
+    let other = workbook(json!([["theirs"]]));
+    let bytes = sheet(&other).bytes.to_vec();
+    rt.update(move |s, _| external(s, bytes, "v9"));
+    settle(&mut rt);
+    click(&mut rt, "A2");
+    write_text(&mut rt, "ok");
+    key(&mut rt, Key::Enter, NONE);
+    assert_eq!(sent(&rt).last().unwrap()["expectedFileVersion"], "v9");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_is_marked_read_only_cannot_be_changed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.csv");
+    std::fs::write(&path, "a,1\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    if cowork_office::spreadsheet::can_write(&path) {
+        // A superuser may change every file.
+        return;
+    }
+    let mut data = read_spreadsheet(&path, b"a,1\n".to_vec(), false).unwrap();
+    data.file_version = Some(json!("v0"));
+    let mut state = state("a.csv", b"a,1\n".to_vec());
+    state.active_file_preview.as_mut().unwrap().spreadsheet = Some(data);
+    state.preview_ui.sheet = None;
+    state.sync_preview_ui();
+    let mut rt = runtime(state);
+    click(&mut rt, "A1");
+    write_text(&mut rt, "x");
+    key(&mut rt, Key::Enter, NONE);
+    key(&mut rt, Key::Delete, NONE);
+    assert_eq!(input(&rt, "A1"), "a");
+    assert!(sent(&rt).is_empty());
+    assert_eq!(bars::status(sheet(&rt)), "This file is read-only");
+}
+
+#[test]
+fn merged_cells_take_one_value_and_are_passed_as_one() {
+    let merged = || {
+        let mut rt = workbook(json!([[1, 2, 3], ["a", null, null], [4, 5, 6]]));
+        edit(&mut rt, json!({"op": "merge", "range": "Data!A2:C2"}));
+        rt
+    };
+    let mut rt = merged();
+    click(&mut rt, "A2");
+    rt.paste("hello".to_owned());
+    settle(&mut rt);
+    assert_eq!(
+        (input(&rt, "A2").as_str(), &sheet(&rt).error),
+        ("hello", &None)
+    );
+    click(&mut rt, "A1");
+    rt.paste("7\t8\n9\tunder".to_owned());
+    settle(&mut rt);
+    assert_eq!(
+        (input(&rt, "B1").as_str(), input(&rt, "A2").as_str()),
+        ("8", "9")
+    );
+    assert!(sheet(&rt).error.as_ref().unwrap().contains("merged"));
+
+    for (text, last) in [("all", "all"), ("=A9", "=C11")] {
+        let mut rt = merged();
+        choose(&mut rt, "A1:C3");
+        write_text(&mut rt, text);
+        key(&mut rt, Key::Enter, CMD);
+        assert_eq!(
+            (input(&rt, "A1").as_str(), input(&rt, "C3").as_str()),
+            (text, last)
+        );
+        assert_eq!(
+            (input(&rt, "B2"), &sheet(&rt).error),
+            (String::new(), &None)
+        );
+    }
+
+    let mut rt = merged();
+    choose(&mut rt, "A1:C3");
+    for _ in 0..4 {
+        key(&mut rt, Key::Tab, NONE);
+    }
+    assert_eq!(sheet(&rt).cursor, (2, 0));
+    edit(
+        &mut rt,
+        json!({"op": "rows", "rows": "Data!3:3", "hidden": true}),
+    );
+    choose(&mut rt, "A1:A4");
+    key(&mut rt, Key::Enter, NONE);
+    key(&mut rt, Key::Enter, NONE);
+    write_text(&mut rt, "seen");
+    key(&mut rt, Key::Enter, NONE);
+    assert_eq!(
+        (input(&rt, "A3").as_str(), input(&rt, "A4").as_str()),
+        ("4", "seen")
+    );
+}
+
+#[test]
+fn the_cell_in_use_is_named() {
+    let mut rt = workbook(json!([["a"], ["b"], ["c"]]));
+    choose(&mut rt, "A1:A3");
+    key(&mut rt, Key::Enter, NONE);
+    let address = |rt: &Rt| {
+        let elements = rt.elements();
+        let address = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("spreadsheet-address"));
+        address.unwrap().text.clone().unwrap()
+    };
+    assert_eq!(address(&rt), "A2 in A1:A3");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.label.as_deref() == Some("Content of A2"))
+    );
+    click(&mut rt, "B2");
+    assert_eq!(address(&rt), "B2");
+}
+
+#[test]
+fn sums_go_into_the_first_empty_cell_after_the_numbers() {
+    let sum = |values: Value, area: &str| {
+        let mut rt = workbook(values);
+        choose(&mut rt, area);
+        rt.update(bars::add_sum);
+        settle(&mut rt);
+        rt
+    };
+    let column = json!([[1], [2], [3], ["Note"]]);
+    for area in ["A1:A3", "A1:A5", "A:A"] {
+        let rt = sum(column.clone(), area);
+        assert_eq!(
+            (input(&rt, "A4").as_str(), input(&rt, "A5").as_str()),
+            ("Note", "=SUM(A1:A3)"),
+            "{area}"
+        );
+        assert_eq!(sheet(&rt).sheet().used_area().unwrap().bottom, 4);
+    }
+    let rt = sum(json!([[1, 2, 3, null, "x"], [4]]), "A1:D1");
+    assert_eq!(
+        (input(&rt, "A1").as_str(), input(&rt, "D1").as_str()),
+        ("1", "=SUM(A1:C1)")
+    );
+    let rt = sum(json!([[1, 2, 3, "x"]]), "A1:C1");
+    assert_eq!(input(&rt, "E1"), "=SUM(A1:C1)");
+    // Sums of several columns share a row.
+    let rt = sum(json!([["n", 1, 2], ["m", 3, 4], [null, null, 5]]), "A1:C3");
+    assert_eq!(
+        [input(&rt, "A4"), input(&rt, "B4"), input(&rt, "C4")],
+        ["", "=SUM(B1:B3)", "=SUM(C1:C3)"]
+    );
+}
+
+#[test]
+fn the_edge_of_a_column_before_a_hidden_one_resizes_it() {
+    let mut rt = workbook(json!([["a", "b", "c", "d"]]));
+    edit(
+        &mut rt,
+        json!({"op": "columns", "columns": "Data!C:C", "hidden": true}),
+    );
+    let width = |rt: &Rt, col| sheet(rt).sheet().column_points(col);
+    let before = width(&rt, 1);
+    let grid = rt.presented("spreadsheet-grid").unwrap().0;
+    let edge = grid::cell_edge(&rt.state, "B1");
+    let from = (grid[0] + edge, grid[1] + 5.0);
+    drag(&mut rt, from, (from.0 + 40.0, from.1));
+    assert!(width(&rt, 1) > before + 10.0);
+    assert_eq!(width(&rt, 2), 0.0);
+}
+
+#[test]
+fn sorting_from_one_cell_takes_the_whole_table_and_reads_it_once() {
+    let mut rows: Vec<Value> = (0..30_000)
+        .map(|i| json!([30_000 - i, i, null, i]))
+        .collect();
+    // An L-shaped end, and a cell beyond a gap.
+    rows[29_999] = json!([1, null, null, 1]);
+    rows.push(json!([0]));
+    let rt = workbook(json!(rows));
+    let start = Instant::now();
+    assert_eq!(menus::region(sheet(&rt)).to_string(), "A1:B30001");
+    // This takes some milliseconds, and several seconds when each step reads every row.
+    assert!(start.elapsed().as_secs() < 1);
+}
+
+/// A sheet with one value sent, one waiting for that, and one being typed.
+fn half_saved() -> Rt {
+    let mut rt = workbook(json!([[null]]));
+    click(&mut rt, "A1");
+    for text in ["one", "two"] {
+        write_text(&mut rt, text);
+        key(&mut rt, Key::Enter, NONE);
+    }
+    write_text(&mut rt, "three");
+    rt
+}
+
+#[test]
+fn an_edited_sheet_stays_open_whatever_takes_its_place() {
+    let mut rt = half_saved();
+    crate::views::preview::tests::try_every_way_out(&mut rt.state, |s| {
+        let path = s.active_file_preview.as_ref().map(|p| &p.path);
+        view(s).is_some_and(|v| Some(&v.path) == path && !v.unsent.is_empty())
+    });
+}
+
+#[test]
+fn another_file_opens_once_the_sheet_is_saved() {
+    let readme = FilePreviewState {
+        workspace_id: "ws".into(),
+        path: "/ws/readme.txt".into(),
+        title: "readme.txt".into(),
+        ..Default::default()
+    };
+    for is_tab in [true, false] {
+        let mut rt = half_saved();
+        let preview = readme.clone();
+        rt.update(move |s, _| {
+            if is_tab {
+                let key = (preview.workspace_id.clone(), preview.path.clone());
+                s.shell_ui.open_file_previews.insert(key, preview.clone());
+                s.dispatch(Action::Shell(ShellAction::SelectSideTab(SideTab::File {
+                    path: preview.path.clone(),
+                    title: preview.title.clone(),
+                })));
+            } else {
+                s.active_file_preview_request_id = Some("r1".into());
+                s.apply_store_event(StoreEvent::FilePreviewLoaded {
+                    request_id: "r1".into(),
+                    workspace_id: "ws".into(),
+                    path: preview.path.clone(),
+                    result: Ok(preview.clone()),
+                });
+            }
+        });
+        settle(&mut rt);
+        saved(&mut rt, "v1");
+        let values = |ops: &Value| {
+            let ops = ops["operations"].as_array().unwrap().iter();
+            ops.map(|op| op["operation"]["values"][0][0].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(sent(&rt).last().unwrap()), ["two", "three"]);
+        saved_and_closed(&mut rt, "v2");
+        let open = rt.state.active_file_preview.as_ref().unwrap();
+        assert_eq!(open.path, readme.path);
+    }
+}
+
+#[test]
+fn a_renamed_sheet_goes_on_with_its_new_version() {
+    let mut rt = workbook(json!([["a"]]));
+    click(&mut rt, "B1");
+    write_text(&mut rt, "typed");
+    rt.update(|s, _| {
+        s.apply_store_event(StoreEvent::WorkspaceEntryRenamed {
+            workspace_id: "ws".into(),
+            old_path: "/ws/book.xlsx".into(),
+            new_path: "/ws/plan.xlsx".into(),
+        });
+    });
+    assert_eq!(reads(&rt), 1);
+    let bytes = sheet(&rt).bytes.to_vec();
+    rt.update(move |s, _| {
+        let mut data = read_spreadsheet(Path::new("plan.xlsx"), bytes, false).unwrap();
+        data.file_version = Some(json!("v1"));
+        s.active_file_preview.as_mut().unwrap().spreadsheet = Some(data);
+        s.sync_preview_ui();
+    });
+    settle(&mut rt);
+    key(&mut rt, Key::Enter, NONE);
+    let last = sent(&rt).pop().unwrap();
+    assert_eq!(
+        (&last["path"], &last["expectedFileVersion"]),
+        (&json!("/ws/plan.xlsx"), &json!("v1"))
+    );
 }

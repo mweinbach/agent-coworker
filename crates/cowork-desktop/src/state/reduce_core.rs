@@ -809,6 +809,12 @@ fn reduce_shell_impl(app_state: &mut AppState, action: ShellAction) {
             }
             app_state.sync_preview_ui();
         }
+        ShellAction::SelectSideTab(tab) => {
+            crate::views::shell::side_tabs::apply_select(app_state, tab);
+        }
+        ShellAction::CloseSideTab(tab) => {
+            crate::views::shell::side_tabs::apply_close(app_state, &tab);
+        }
         ShellAction::SetLandingWorkspace(ws_id) => {
             let old_key = app_state.composer_key();
             if let Some(ref id) = ws_id

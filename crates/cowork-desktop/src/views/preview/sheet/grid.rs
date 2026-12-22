@@ -884,11 +884,15 @@ impl SheetView {
             }
             if self.can_edit && !self.is_text_file() {
                 for index in first..=last {
-                    let edge = if is_across {
-                        metrics.x(index + 1)
+                    let (low, edge) = if is_across {
+                        (metrics.x(index), metrics.x(index + 1))
                     } else {
-                        metrics.y(index + 1)
+                        (metrics.y(index), metrics.y(index + 1))
                     };
+                    // A hidden one would lie over the edge of the one before it.
+                    if edge <= low {
+                        continue;
+                    }
                     let at = (edge * g.unit - start) as f32 - 3.0;
                     let edge = if is_across {
                         el().absolute(at, 0.0)
@@ -963,12 +967,11 @@ impl SheetView {
 
 pub(super) fn grid(v: &SheetView, t: &ThemeTokens) -> El {
     let g = v.geometry();
-    let area = v.area();
     let mut root = el()
         .key("spreadsheet-grid")
         .role("grid")
         .label(format!("Cells of {}", v.sheet().name))
-        .a11y_value(format!("{area}: {}", v.content(v.cursor)))
+        .a11y_value(format!("{}: {}", v.address(), v.content(v.cursor)))
         .w_full()
         .grow(1.0)
         .shrink()
@@ -1026,6 +1029,7 @@ pub(super) fn grid(v: &SheetView, t: &ThemeTokens) -> El {
                 .inert(),
         );
     }
+    let area = v.area();
     if v.can_edit
         && v.is_ready()
         && !area.is_all_rows()
@@ -1071,6 +1075,14 @@ pub(super) fn grid(v: &SheetView, t: &ThemeTokens) -> El {
     }
     root.children(v.scroll_bar(&g, true, t))
         .children(v.scroll_bar(&g, false, t))
+}
+
+/// How far from the left of the grid a cell ends.
+#[cfg(test)]
+pub(super) fn cell_edge(s: &AppState, name: &str) -> f32 {
+    let v = super::view(s).expect("an open sheet");
+    let area = Area::parse(name).expect("a cell name");
+    v.corner(area).expect("the cell is in view").0
 }
 
 #[cfg(test)]

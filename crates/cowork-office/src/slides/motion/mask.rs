@@ -119,7 +119,11 @@ fn middle(w: f32, h: f32) -> Rect {
 /// A fixed order that looks random, the same on every frame.
 fn shuffled(count: usize) -> Vec<usize> {
     let mut order: Vec<usize> = (0..count).collect();
-    order.sort_by_key(|i| (*i as u32 + 1).wrapping_mul(2_654_435_761).rotate_left(11));
+    order.sort_by_key(|i| {
+        let mixed = (*i as u32 + 1).wrapping_mul(0x9E37_79B1);
+        let mixed = (mixed ^ (mixed >> 15)).wrapping_mul(0x85EB_CA77);
+        mixed ^ (mixed >> 13)
+    });
     order
 }
 

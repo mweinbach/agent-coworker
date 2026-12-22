@@ -381,7 +381,7 @@ fn finish_opening(s: &mut AppState) -> bool {
 
 /// Takes in work that finished in the background.
 pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
-    let mut changed = slides::poll(s) | word::poll(s, tx) | renew(s, tx);
+    let mut changed = slides::poll(s, tx) | word::poll(s, tx) | renew(s, tx);
     let has_opened = finish_opening(s);
     changed |= has_opened;
     let Some(e) = s.preview_ui.office.as_deref_mut() else {

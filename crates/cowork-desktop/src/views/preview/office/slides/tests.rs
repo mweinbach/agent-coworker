@@ -1,4 +1,5 @@
 mod copying;
+mod showing;
 
 use super::super::{open_sample, push_overlays};
 use super::*;
@@ -171,7 +172,7 @@ fn slides_drawn_in_the_background_arrive_once() {
     };
     assert!(!is_new(&rt));
     for _ in 0..500 {
-        poll(&mut rt.state);
+        rt.update_if(poll);
         if is_new(&rt) {
             break;
         }
@@ -179,8 +180,13 @@ fn slides_drawn_in_the_background_arrive_once() {
     }
     assert!(is_new(&rt));
     std::thread::sleep(std::time::Duration::from_millis(200));
-    poll(&mut rt.state);
-    assert!(!poll(&mut rt.state));
+    rt.update_if(poll);
+    let mut changed = true;
+    rt.update_if(|s, tx| {
+        changed = poll(s, tx);
+        changed
+    });
+    assert!(!changed);
 }
 
 #[test]
@@ -321,12 +327,12 @@ fn the_slide_show_skips_hidden_slides_and_ends_after_the_last() {
     });
     rt.frame(0.016);
     click(&mut rt, "slides-present");
-    assert!(deck(&rt).is_showing);
+    assert!(deck(&rt).is_showing());
     rt.frame(0.016);
     key(&mut rt, Key::Right, Mods::default());
     assert_eq!(deck(&rt).index(), 2);
     key(&mut rt, Key::Right, Mods::default());
-    assert!(!deck(&rt).is_showing);
+    assert!(!deck(&rt).is_showing());
 }
 
 /// A deck of one blank slide after `operations`.

@@ -31,9 +31,9 @@ pub use deck::{Deck, SlideRef};
 pub use draw::{DrawOptions, DrawnSlide, ShapeBox, TextFit};
 pub use edit::{Clip, Files, OPERATIONS, Source, file_paths};
 pub use motion::{
-    Class, Command, DIRECTIONS, EFFECTS, Edge, Effect, EffectKind, Media, MediaFile, MediaStart,
-    Motion, Paint, Part, Playing, Pose, Probe, Region, Row, Start, Step, TRANSITIONS, Timeline,
-    Transition, TransitionKind, probe,
+    Class, Command, DIRECTIONS, EFFECTS, Edge, Effect, EffectKind, Filter, Media, MediaFile,
+    MediaStart, Motion, Paint, Part, Playing, Pose, Probe, Region, Row, Start, Step, TRANSITIONS,
+    Timeline, Transition, TransitionKind, probe,
 };
 pub use read::ReadOptions;
 pub use stage::{Actor, Layer, Piece, Stage};

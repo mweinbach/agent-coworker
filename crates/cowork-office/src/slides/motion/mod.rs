@@ -285,6 +285,15 @@ impl Effect {
         })
     }
 
+    /// The largest it gets against its own size, at least 1.
+    pub fn growth(&self) -> f32 {
+        let sizes = self.acts.iter().map(|act| match act.change {
+            Change::Scale { to, .. } => to.0.abs().max(to.1.abs()),
+            _ => 1.0,
+        });
+        sizes.fold(1.0, f32::max)
+    }
+
     /// The color it changes to.
     pub fn color(&self) -> Option<Color> {
         self.acts.iter().find_map(|act| match act.change {

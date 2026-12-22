@@ -17,10 +17,11 @@ use std::sync::Arc;
 use cowork_office::slides::{
     Deck, Files, Look, ParagraphLook, ShapeBox, SlideRef, Source, Words, WordsOf,
 };
-use rune::{Cursor, Mark, MarkRange, TextEdit, Waker, edit::Block};
+use rune::{Cursor, Mark, MarkRange, TextEdit, Tx, Waker, edit::Block};
 use serde_json::{Value, json};
 
 use self::canvas::Gesture;
+use self::show::Show;
 use self::view::Menu;
 use self::worker::{Picture, Want, Worker};
 use super::OfficeEditor;
@@ -88,10 +89,8 @@ pub(super) struct DeckEditor {
     gesture: Option<Gesture>,
     cursor: Cursor,
     main: Option<Picture>,
-    ahead: Option<Picture>,
     thumbs: HashMap<String, Picture>,
     asked: Option<Want>,
-    asked_ahead: Option<Want>,
     asked_thumbs: HashMap<String, (u64, usize)>,
     worker: Worker,
     view_width: f32,
@@ -99,7 +98,7 @@ pub(super) struct DeckEditor {
     scale: f32,
     menu: Option<Menu>,
     error: Option<String>,
-    is_showing: bool,
+    show: Option<Box<Show>>,
 }
 
 fn identity(text: &str) -> Vec<Source> {
@@ -228,10 +227,8 @@ impl DeckEditor {
             gesture: None,
             cursor: Cursor::Default,
             main: None,
-            ahead: None,
             thumbs: HashMap::new(),
             asked: None,
-            asked_ahead: None,
             asked_thumbs: HashMap::new(),
             worker: Worker::default(),
             view_width: 640.0,
@@ -239,7 +236,7 @@ impl DeckEditor {
             scale: 2.0,
             menu: None,
             error: None,
-            is_showing: false,
+            show: None,
         };
         let page = page.min(out.count().saturating_sub(1));
         out.slide = out.id_at(page).unwrap_or_default();
@@ -874,7 +871,7 @@ impl DeckEditor {
     }
 
     fn pixels(&self) -> u32 {
-        let width = if self.is_showing {
+        let width = if self.is_showing() {
             self.show_width
         } else {
             self.view_width
@@ -885,10 +882,10 @@ impl DeckEditor {
 
     /// The picture of the current slide that belongs on screen now.
     fn want(&self) -> Option<Want> {
-        let mut want = self.want_of(self.position(&self.slide)?, self.pixels())?;
-        if self.is_showing {
-            return Some(want);
+        if self.is_showing() {
+            return None;
         }
+        let mut want = self.want_of(self.position(&self.slide)?, self.pixels())?;
         want.prompts = true;
         want.words = match (&self.typing, self.selected.as_slice()) {
             (Some(t), _) => Some(t.of.clone()),
@@ -915,22 +912,13 @@ impl DeckEditor {
             && self.asked.as_ref() != Some(&want)
         {
             self.asked = Some(want.clone());
-            let ready = self.ahead.take_if(|p| p.want == want);
-            if let Some(picture) = ready.or_else(|| now.then(|| want.clone().draw(&deck))) {
-                self.main = Some(picture);
+            if now {
+                self.main = Some(want.draw(&deck));
             } else {
                 self.worker.draw(want, &deck, waker.clone());
             }
         }
-        if self.is_showing
-            && let Some(want) = self
-                .next_shown(true)
-                .and_then(|i| self.want_of(i, self.pixels()))
-            && self.asked_ahead.as_ref() != Some(&want)
-        {
-            self.asked_ahead = Some(want.clone());
-            self.worker.draw_ahead(want, &deck, waker.clone());
-        }
+        self.refresh_show(waker.clone(), now);
         let mut wants = Vec::new();
         let mut is_new = false;
         for index in 0..self.count() {
@@ -966,7 +954,12 @@ impl DeckEditor {
         let done = self.worker.take();
         let mut changed = !done.thumbs.is_empty() || !done.files.is_empty();
         self.thumbs.extend(done.thumbs);
-        self.ahead = done.ahead.or(self.ahead.take());
+        if let Some(show) = &mut self.show {
+            for scene in done.scenes {
+                changed = true;
+                show.take(scene);
+            }
+        }
         for (path, bytes) in done.files {
             self.place_picture(&path, bytes);
         }
@@ -1052,12 +1045,12 @@ pub(super) fn pose(s: &mut AppState, pose: &str) {
                 e.add_shape("roundRect");
                 e.menu = Some(Menu::Fill);
             }
-            "show" => e.is_showing = true,
+            "show" => e.show = Some(Box::new(Show::new())),
             _ => {}
         }
     });
 }
 
-pub(super) fn poll(s: &mut AppState) -> bool {
-    with(s, DeckEditor::collect).unwrap_or(false)
+pub(super) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
+    with(s, DeckEditor::collect).unwrap_or(false) | show::poll(s, tx)
 }

@@ -9,6 +9,8 @@ use cowork_office::slides::{Deck, DrawOptions, Files, ShapeBox, Words, WordsOf};
 use rune::{Pixels, Waker};
 use serde_json::Value;
 
+use super::show::{Scene, SceneWant};
+
 const MAX_PICTURE_BYTES: u64 = 50 * 1024 * 1024;
 
 /// Which picture of a slide is wanted. Two equal wants look the same.
@@ -88,7 +90,7 @@ pub(super) fn load(path: &Path) -> Result<Vec<u8>, String> {
 #[derive(Default)]
 struct Queue {
     main: Option<(Want, Arc<Deck>)>,
-    ahead: Option<(Want, Arc<Deck>)>,
+    scenes: VecDeque<(SceneWant, Arc<Deck>)>,
     thumbs: VecDeque<(Want, Arc<Deck>)>,
     files: VecDeque<PathBuf>,
     is_closed: bool,
@@ -99,7 +101,7 @@ struct Queue {
 #[derive(Default)]
 pub(super) struct Done {
     pub main: Option<Picture>,
-    pub ahead: Option<Picture>,
+    pub scenes: Vec<Scene>,
     pub thumbs: HashMap<String, Picture>,
     pub files: Vec<Loaded>,
 }
@@ -149,9 +151,11 @@ impl Worker {
         self.queue(waker, |q| q.main = Some((want, deck.clone())));
     }
 
-    /// Draws the slide that a slide show needs next.
-    pub fn draw_ahead(&mut self, want: Want, deck: &Arc<Deck>, waker: Option<Waker>) {
-        self.queue(waker, |q| q.ahead = Some((want, deck.clone())));
+    /// Replaces the slides of a show still waiting to be drawn.
+    pub fn draw_scenes(&mut self, wants: Vec<SceneWant>, deck: &Arc<Deck>, waker: Option<Waker>) {
+        self.queue(waker, |q| {
+            q.scenes = wants.into_iter().map(|w| (w, deck.clone())).collect();
+        });
     }
 
     /// Replaces the thumbnails still waiting to be drawn.
@@ -173,7 +177,7 @@ impl Worker {
 fn run(shared: &Shared) {
     enum Job {
         Main(Want, Arc<Deck>),
-        Ahead(Want, Arc<Deck>),
+        Scene(SceneWant, Arc<Deck>),
         Thumb(Want, Arc<Deck>),
         File(PathBuf),
     }
@@ -191,9 +195,9 @@ fn run(shared: &Shared) {
                     .or_else(|| queue.files.pop_front().map(Job::File))
                     .or_else(|| {
                         queue
-                            .ahead
-                            .take()
-                            .map(|(want, deck)| Job::Ahead(want, deck))
+                            .scenes
+                            .pop_front()
+                            .map(|(want, deck)| Job::Scene(want, deck))
                     })
                     .or_else(|| {
                         queue
@@ -214,9 +218,9 @@ fn run(shared: &Shared) {
                 let picture = want.draw(&deck);
                 Box::new(|done| done.main = Some(picture))
             }
-            Job::Ahead(want, deck) => {
-                let picture = want.draw(&deck);
-                Box::new(|done| done.ahead = Some(picture))
+            Job::Scene(want, deck) => {
+                let scene = want.draw(&deck);
+                Box::new(|done| done.scenes.push(scene))
             }
             Job::Thumb(want, deck) => {
                 let picture = want.draw(&deck);

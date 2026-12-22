@@ -16,15 +16,8 @@ pub(super) fn focus(is_typing: bool, tx: &mut Tx) {
     }
 }
 
-fn reveal(e: &DeckEditor, tx: &mut Tx) {
+pub(super) fn reveal(e: &DeckEditor, tx: &mut Tx) {
     tx.scroll_into_view_in("slides-list", format!("slides-thumb-{}", e.index()));
-}
-
-pub(super) fn go_to(s: &mut AppState, index: usize, tx: &mut Tx) {
-    with(s, |e| {
-        e.go_to(index);
-        reveal(e, tx);
-    });
 }
 
 pub(super) fn choose_slide(s: &mut AppState, index: usize, tx: &mut Tx) {

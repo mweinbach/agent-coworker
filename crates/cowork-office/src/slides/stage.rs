@@ -280,6 +280,7 @@ impl Deck {
         let moves = |id: &str| {
             is_split
                 || timeline.effects().any(|e| e.shape == id)
+                || timeline.triggers.iter().any(|t| t.shape == id)
                 || media.iter().any(|m| m.shape == id)
         };
         let mut pieces = Vec::new();

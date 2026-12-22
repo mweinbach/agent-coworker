@@ -1,0 +1,524 @@
+//! Puts the pieces of a slide on screen as they are at a moment. The pictures are finished, so a
+//! frame only places, turns, fades, and clips them.
+
+use std::f32::consts::{FRAC_PI_2, PI};
+
+use cowork_office::render::Rect;
+use cowork_office::slides::{Edge, Part, Pose, Region, TransitionKind};
+use rune::{El, Pixels, SurfaceFit, Tx, el};
+
+use super::player::{Act, Change, Player};
+use super::press_shape;
+use super::scene::{Actor, Drawn, Morph, Scene, Sprite};
+use crate::state::AppState;
+
+/// The soft end of a wipe, as a share of the way.
+const SOFT: f32 = 0.08;
+/// How far a slide drifts while it is revealed.
+const DRIFT: f32 = 0.06;
+/// Copies of shapes in one frame. A slide that would need more fades instead.
+const MAX_COPIES: usize = 4_000;
+
+/// A place in points of the window.
+type Area = [f32; 4];
+
+fn at([x, y, w, h]: Area) -> El {
+    el().absolute(x, y).size(w.max(0.0), h.max(0.0))
+}
+
+fn image(area: Area, pixels: &Pixels) -> El {
+    at(area).pixels_fit(pixels, SurfaceFit::Stretch)
+}
+
+fn smooth(share: f32) -> f32 {
+    share * share * (3.0 - 2.0 * share)
+}
+
+/// One frame of a slide.
+pub(super) struct Frame<'a> {
+    pub scene: &'a Scene,
+    pub act: &'a Act,
+    pub now: f64,
+    /// Points of the window for one point of the slide.
+    pub zoom: f32,
+    /// Shapes with something of their own to start take clicks.
+    pub is_live: bool,
+}
+
+/// Turns, mirrors, and stretches an element around its middle. `along` is the turn, in degrees, of
+/// the sides that `scale` stretches.
+fn transformed(out: El, scale: (f32, f32), along: f32, turn: f32) -> El {
+    if turn == 0.0 && scale == (1.0, 1.0) {
+        return out;
+    }
+    let (sin, cos) = along.to_radians().sin_cos();
+    let (x, y) = scale;
+    let [a, b, d] = [
+        x * cos * cos + y * sin * sin,
+        (x - y) * sin * cos,
+        x * sin * sin + y * cos * cos,
+    ];
+    let (sin, cos) = turn.to_radians().sin_cos();
+    out.transform_matrix([
+        cos * a - sin * b,
+        sin * a + cos * b,
+        cos * b - sin * d,
+        sin * b + cos * d,
+        0.0,
+        0.0,
+    ])
+}
+
+/// Keeps only some regions of `content`, which fills `w` by `h` points.
+fn reveal(w: f32, h: f32, regions: &[Region], content: &dyn Fn() -> El) -> El {
+    let whole = || el().absolute(0.0, 0.0).size(w, h);
+    let clipped = |r: &Rect, inner: El| {
+        at([r.x * w, r.y * h, r.w * w, r.h * h])
+            .clip_soft(0.0)
+            .child(el().absolute(-r.x * w, -r.y * h).size(w, h).child(inner))
+    };
+    // Rune cuts circles. An ellipse is one inside of a stretched element.
+    let stretched = |r: &Rect| {
+        let (rw, rh) = (r.w * w, r.h * h);
+        let size = rw.max(rh).max(0.01);
+        (size, (rw / size).max(0.001), (rh / size).max(0.001))
+    };
+    let kept = regions.iter().filter_map(|region| {
+        Some(match region {
+            Region::Whole(opacity) => whole().layer_opacity(*opacity).child(content()),
+            Region::Soft(edge, share) => {
+                let angle = match edge {
+                    Edge::Left => FRAC_PI_2,
+                    Edge::Right => -FRAC_PI_2,
+                    Edge::Top => PI,
+                    Edge::Bottom => 0.0,
+                };
+                let end = share * (1.0 + SOFT);
+                whole()
+                    .mask_linear(angle, [(end - SOFT, 1.0), (end, 0.0)])
+                    .child(content())
+            }
+            Region::Rect(r) => clipped(r, content()),
+            Region::Ellipse(r) => {
+                let (size, x, y) = stretched(r);
+                el().absolute(r.x * w, r.y * h)
+                    .size(size, size)
+                    .origin(0.0, 0.0)
+                    .scale_xy(x, y)
+                    .clip_rounded(size / 2.0)
+                    .child(
+                        el().absolute(-r.x * w / x, -r.y * h / y)
+                            .size(w, h)
+                            .origin(0.0, 0.0)
+                            .scale_xy(1.0 / x, 1.0 / y)
+                            .child(content()),
+                    )
+            }
+            Region::AroundEllipse(r) => {
+                let (size, x, y) = stretched(r);
+                let middle = [(r.x + r.w / 2.0) * w / x, (r.y + r.h / 2.0) * h / y];
+                el().absolute(0.0, 0.0)
+                    .size(w / x, h / y)
+                    .origin(0.0, 0.0)
+                    .scale_xy(x, y)
+                    .cutout_circle(middle, size / 2.0, size / 2.0)
+                    .child(
+                        el().absolute(0.0, 0.0)
+                            .size(w, h)
+                            .origin(0.0, 0.0)
+                            .scale_xy(1.0 / x, 1.0 / y)
+                            .child(content()),
+                    )
+            }
+            Region::Cut(r, cuts) => {
+                let mut out = content();
+                for (a, b, limit) in cuts {
+                    // A mask that ends hard at a line is a cut.
+                    let (nx, ny) = (a / w, b / h);
+                    let length = nx.hypot(ny);
+                    let (dx, dy) = (nx / length, ny / length);
+                    let way = (w * dx).abs() + (h * dy).abs();
+                    let end = 0.5 + (limit / length - (w * dx + h * dy) / 2.0) / way;
+                    if !end.is_finite() || end <= 0.0 {
+                        return None;
+                    }
+                    if end < 1.0 {
+                        let edge = 0.5 / way;
+                        out = whole()
+                            .mask_linear(dx.atan2(-dy), [(end - edge, 1.0), (end + edge, 0.0)])
+                            .child(out);
+                    }
+                }
+                clipped(r, out)
+            }
+        })
+    });
+    whole().children(kept)
+}
+
+/// Keeps only the regions of a pose. They are measured by `area`, and `content` starts at `from`.
+fn masked(
+    pose: &Pose,
+    area: Rect,
+    from: (f32, f32),
+    zoom: (f32, f32),
+    content: &dyn Fn() -> El,
+) -> El {
+    let Some(regions) = &pose.regions else {
+        return content();
+    };
+    let (x, y) = ((area.x - from.0) * zoom.0, (area.y - from.1) * zoom.1);
+    let (w, h) = (area.w * zoom.0, area.h * zoom.1);
+    let inner = || el().absolute(-x, -y).child(content());
+    at([x, y, w, h]).child(reveal(w, h, regions, &inner))
+}
+
+impl Frame<'_> {
+    fn pose(&self, shape: &str, part: Part, frame: Rect) -> Pose {
+        let (w, h) = (self.scene.width, self.scene.height);
+        let base = Rect::new(frame.x / w, frame.y / h, frame.w / w, frame.h / h);
+        let timeline = &self.scene.timeline;
+        self.act
+            .playing
+            .pose(timeline, (shape, part), base, self.now)
+    }
+
+    /// The middle of `frame` in a pose, in points of the slide.
+    fn middle(&self, pose: &Pose, frame: Rect) -> (f32, f32) {
+        (
+            frame.x + frame.w / 2.0 + pose.shift.0 * self.scene.width,
+            frame.y + frame.h / 2.0 + pose.shift.1 * self.scene.height,
+        )
+    }
+
+    /// An element for what moves with `frame`, inside of one that starts at `from` and is drawn
+    /// at `zoom`. `content` gets the place of the frame's corner and its own zoom.
+    fn posed(
+        &self,
+        pose: &Pose,
+        (frame, from): (Rect, (f32, f32)),
+        zoom: (f32, f32),
+        content: impl FnOnce((f32, f32)) -> El,
+    ) -> Option<El> {
+        let size = (pose.scale.0.abs(), pose.scale.1.abs());
+        if !pose.is_visible || pose.opacity <= 0.0 || size.0 == 0.0 || size.1 == 0.0 {
+            return None;
+        }
+        // The pictures are sharper than the layout, so growing is a matter of layout.
+        let own = (zoom.0 * size.0, zoom.1 * size.1);
+        let (x, y) = self.middle(pose, frame);
+        let (w, h) = (frame.w * own.0, frame.h * own.1);
+        let place = [
+            (x - from.0) * zoom.0 - w / 2.0,
+            (y - from.1) * zoom.1 - h / 2.0,
+            w,
+            h,
+        ];
+        let mirror = (pose.scale.0.signum(), pose.scale.1.signum());
+        let out = transformed(at(place), mirror, 0.0, pose.turn);
+        Some(out.layer_opacity(pose.opacity).child(content(own)))
+    }
+
+    /// The picture of a part, inside of an element that starts at `from`.
+    fn sprite(&self, sprite: &Sprite, from: (f32, f32), zoom: (f32, f32), pose: &Pose) -> El {
+        let r = sprite.rect;
+        let area = [
+            (r.x - from.0) * zoom.0,
+            (r.y - from.1) * zoom.1,
+            r.w * zoom.0,
+            r.h * zoom.1,
+        ];
+        let colors = pose.colors.iter().filter_map(|(paint, to, share)| {
+            let mut own = sprite.colors.iter();
+            let (.., pixels) = own.find(|(p, c, _)| (p, c) == (paint, to))?;
+            Some((pixels, *share))
+        });
+        let whole = [0.0, 0.0, area[2], area[3]];
+        at(area)
+            .child(image(whole, &sprite.pixels))
+            .children(colors.map(|(pixels, share)| image(whole, pixels).layer_opacity(share)))
+    }
+
+    /// The pictures of a shape, inside of an element for its frame.
+    fn sprites(&self, actor: &Actor, zoom: (f32, f32), pose: &Pose) -> El {
+        let from = (actor.frame.x, actor.frame.y);
+        let sprites = actor.sprites.iter().filter_map(|sprite| {
+            let Some(part) = sprite.part else {
+                return Some(self.sprite(sprite, from, zoom, pose));
+            };
+            let own = self.pose(&actor.shape.id, part, sprite.frame);
+            let r = sprite.rect;
+            let corner = (sprite.frame.x, sprite.frame.y);
+            self.posed(&own, (sprite.frame, from), zoom, |zoom| {
+                let picture = || self.sprite(sprite, corner, zoom, &own);
+                masked(&own, r, corner, zoom, &picture)
+            })
+        });
+        el().absolute(0.0, 0.0).children(sprites)
+    }
+
+    /// A shape in its pose, or nothing while it cannot be seen.
+    fn actor(&self, actor: &Actor) -> Option<El> {
+        let pose = self.pose(&actor.shape.id, Part::Whole, actor.frame);
+        let zoom = (self.zoom, self.zoom);
+        let from = (actor.frame.x, actor.frame.y);
+        let out = self.posed(&pose, (actor.frame, (0.0, 0.0)), zoom, |zoom| {
+            let pictures = || self.sprites(actor, zoom, &pose);
+            masked(&pose, actor.area(), from, zoom, &pictures)
+        })?;
+        if !self.is_live {
+            return Some(out);
+        }
+        let id = &actor.shape.id;
+        let out = out.key(format!("slides-show-{id}"));
+        let mut triggers = self.scene.timeline.triggers.iter();
+        if !triggers.any(|t| t.shape == *id) {
+            return Some(out);
+        }
+        let shape = id.clone();
+        let press = move |s: &mut AppState, tx: &mut Tx| press_shape(s, &shape, tx);
+        let name = actor.shape.name.clone();
+        Some(out.role("button").label(name).on_press(press))
+    }
+
+    fn piece(&self, piece: &Drawn) -> Option<El> {
+        match piece {
+            Drawn::Still(sprite) => {
+                let r = sprite.rect;
+                let area = [r.x, r.y, r.w, r.h].map(|v| v * self.zoom);
+                Some(image(area, &sprite.pixels))
+            }
+            Drawn::Moves(actor) => self.actor(actor),
+        }
+    }
+
+    fn size(&self) -> (f32, f32) {
+        (self.scene.width * self.zoom, self.scene.height * self.zoom)
+    }
+
+    /// The whole slide.
+    fn slide(&self) -> El {
+        let (w, h) = self.size();
+        let pieces = self.scene.pieces.iter();
+        el().absolute(0.0, 0.0)
+            .size(w, h)
+            .clip_soft(0.0)
+            .children(pieces.filter_map(|piece| self.piece(piece)))
+    }
+}
+
+/// How far from its place something is that comes from an edge.
+fn away(edge: Edge, share: f32, (w, h): (f32, f32)) -> (f32, f32) {
+    match edge {
+        Edge::Left => (-share * w, 0.0),
+        Edge::Right => (share * w, 0.0),
+        Edge::Top => (0.0, -share * h),
+        Edge::Bottom => (0.0, share * h),
+    }
+}
+
+fn moved((x, y): (f32, f32), (w, h): (f32, f32), content: El) -> El {
+    at([x, y, w, h]).child(content)
+}
+
+/// One slide turning into the next.
+fn change(change: &Change, new: &Frame, now: f64) -> El {
+    let size = new.size();
+    let share = ((now - change.at) as f32 / change.duration).clamp(0.0, 1.0);
+    let old = change.from.as_ref().map(|act| Frame {
+        scene: &act.scene,
+        act,
+        now,
+        zoom: new.scene.width * new.zoom / act.scene.width.max(1.0),
+        is_live: false,
+    });
+    let below = || old.as_ref().map(Frame::slide);
+    let both = |below: Option<El>, above: El| {
+        el().absolute(0.0, 0.0)
+            .size(size.0, size.1)
+            .clip_soft(0.0)
+            .children(below)
+            .child(above)
+    };
+    let step = smooth(share);
+    let rest = 1.0 - step;
+    match change.kind {
+        TransitionKind::Cut => new.slide(),
+        TransitionKind::Fade {
+            through_black: false,
+        } => both(below(), new.slide().layer_opacity(share)),
+        TransitionKind::Fade {
+            through_black: true,
+        } => {
+            let dark = below().filter(|_| share < 0.5);
+            let dark = dark.map(|old| old.layer_opacity(1.0 - share * 2.0));
+            both(dark, new.slide().layer_opacity(share * 2.0 - 1.0))
+        }
+        TransitionKind::Mask(filter) => {
+            let regions = filter.regions(share, true);
+            let count = regions.len() * new.scene.pieces.len();
+            if count > MAX_COPIES {
+                return both(below(), new.slide().layer_opacity(share));
+            }
+            let (w, h) = size;
+            both(below(), reveal(w, h, &regions, &|| new.slide()))
+        }
+        TransitionKind::Push(edge) => {
+            let out = away(edge.opposite(), step, size);
+            let old = below().map(|old| moved(out, size, old));
+            both(old, moved(away(edge, rest, size), size, new.slide()))
+        }
+        TransitionKind::Cover(edge) => {
+            both(below(), moved(away(edge, rest, size), size, new.slide()))
+        }
+        TransitionKind::Uncover(edge) => {
+            let out = away(edge.opposite(), step, size);
+            let old = below().map(|old| moved(out, size, old));
+            both(Some(new.slide()), old.unwrap_or_else(el))
+        }
+        TransitionKind::Reveal(edge) => {
+            let old = below().filter(|_| share < 0.5).map(|old| {
+                let out = away(edge.opposite(), share * DRIFT, size);
+                moved(out, size, old).layer_opacity(1.0 - share * 2.0)
+            });
+            let new = moved(away(edge, (1.0 - share) * DRIFT, size), size, new.slide());
+            both(old, new.layer_opacity(share * 2.0 - 1.0))
+        }
+        TransitionKind::Zoom { inward: true } => {
+            let new = new.slide().scale_xy(step.max(0.01), step.max(0.01));
+            both(below(), new.layer_opacity((share * 3.0).min(1.0)))
+        }
+        TransitionKind::Zoom { inward: false } => {
+            let old = below().filter(|_| rest > 0.01);
+            let old = old.map(|old| {
+                old.scale_xy(rest, rest)
+                    .layer_opacity((3.0 - share * 3.0).min(1.0))
+            });
+            both(Some(new.slide()), old.unwrap_or_else(el))
+        }
+        TransitionKind::Morph => match (&new.scene.morph, &old) {
+            (Some(Morph { from, pairs }), Some(act)) => {
+                let old = Frame {
+                    scene: from,
+                    ..*act
+                };
+                both(None, morph(old, new, pairs, share))
+            }
+            _ => both(below(), new.slide().layer_opacity(share)),
+        },
+    }
+}
+
+fn mix(a: f32, b: f32, share: f32) -> f32 {
+    a + (b - a) * share
+}
+
+/// Every shape on both slides moves from its old place to the new one, and its look fades over.
+fn morph(old: Frame, new: &Frame, pairs: &[(usize, usize)], share: f32) -> El {
+    let step = smooth(share);
+    let still = |frame: &Frame, opacity: f32| -> Vec<El> {
+        let pieces = frame.scene.pieces.iter();
+        let still = pieces.filter(|piece| matches!(piece, Drawn::Still(_)));
+        let still = still.filter_map(|piece| frame.piece(piece));
+        still.map(|el| el.layer_opacity(opacity)).collect()
+    };
+    let old_actors: Vec<&Actor> = old.scene.actors().collect();
+    let gone = old_actors.iter().enumerate();
+    let gone = gone.filter(|(o, _)| pairs.iter().all(|(own, _)| own != o));
+    let gone = gone.filter_map(|(_, actor)| Some(old.actor(actor)?.layer_opacity(1.0 - share)));
+    let (w, h) = new.size();
+    let mut out = el()
+        .absolute(0.0, 0.0)
+        .size(w, h)
+        .children(still(&old, 1.0))
+        .children(still(new, share))
+        .children(gone);
+    for (n, actor) in new.scene.actors().enumerate() {
+        let from = pairs.iter().find(|(_, own)| *own == n);
+        let from = from.and_then(|(o, _)| old_actors.get(*o));
+        // A shape that was hidden on the old slide appears where it belongs.
+        let from = from.and_then(|from| {
+            let pose = old.pose(&from.shape.id, Part::Whole, from.frame);
+            pose.is_visible.then_some((from, pose))
+        });
+        let Some((from, pose)) = from else {
+            out = out.children(new.actor(actor).map(|el| el.layer_opacity(share)));
+            continue;
+        };
+        let end = new.pose(&actor.shape.id, Part::Whole, actor.frame);
+        if !end.is_visible {
+            continue;
+        }
+        let (ax, ay) = old.middle(&pose, from.frame);
+        let (bx, by) = new.middle(&end, actor.frame);
+        let middle = (
+            mix(ax * old.zoom, bx * new.zoom, step),
+            mix(ay * old.zoom, by * new.zoom, step),
+        );
+        let sides = |frame: &Frame, actor: &Actor, pose: &Pose| {
+            let r = actor.shape.rect;
+            let zoom = frame.zoom;
+            (r.w * pose.scale.0 * zoom, r.h * pose.scale.1 * zoom)
+        };
+        let (a, b) = (sides(&old, from, &pose), sides(new, actor, &end));
+        let size = (mix(a.0, b.0, step), mix(a.1, b.1, step));
+        let turn = end.turn + actor.shape.rotation - pose.turn - from.shape.rotation;
+        // The short way around.
+        let turn = (turn + 180.0).rem_euclid(360.0) - 180.0;
+        // Each look stays whole until the other one covers it.
+        let looks = [
+            (
+                &old,
+                *from,
+                &pose,
+                pose.turn + turn * step,
+                2.0 - share * 2.0,
+            ),
+            (
+                new,
+                actor,
+                &end,
+                end.turn + turn * (step - 1.0),
+                share * 2.0,
+            ),
+        ];
+        for (frame, actor, pose, turn, opacity) in looks {
+            let opacity = opacity.clamp(0.0, 1.0) * pose.opacity;
+            if opacity <= 0.0 {
+                continue;
+            }
+            let (w, h) = (actor.frame.w * frame.zoom, actor.frame.h * frame.zoom);
+            // A line has no height to stretch.
+            let stretch = |to: f32, own: f32| {
+                if own * frame.zoom > 0.5 {
+                    to / (own * frame.zoom)
+                } else {
+                    1.0
+                }
+            };
+            let r = actor.shape.rect;
+            let scale = (stretch(size.0, r.w), stretch(size.1, r.h));
+            let place = at([middle.0 - w / 2.0, middle.1 - h / 2.0, w, h]);
+            let look = transformed(place, scale, actor.shape.rotation, turn);
+            let pictures = frame.sprites(actor, (frame.zoom, frame.zoom), pose);
+            out = out.child(look.layer_opacity(opacity).child(pictures));
+        }
+    }
+    out
+}
+
+/// What a player shows now, `width` points wide.
+pub(super) fn stage(player: &Player, now: f64, width: f32, is_live: bool) -> Option<El> {
+    let act = player.act.as_ref()?;
+    let new = Frame {
+        scene: &act.scene,
+        act,
+        now,
+        zoom: width / act.scene.width.max(1.0),
+        is_live: is_live && player.change.is_none(),
+    };
+    Some(match &player.change {
+        Some(own) => change(own, &new, now),
+        None => new.slide(),
+    })
+}

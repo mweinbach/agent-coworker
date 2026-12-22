@@ -15,6 +15,8 @@ const MAX_CELLS: usize = 20_000;
 pub struct DrawnTable {
     pub columns: Vec<f32>,
     pub rows: Vec<f32>,
+    /// Row, column, rows, and columns of each merged cell.
+    pub merged: Vec<[usize; 4]>,
     pub fit: Option<TextFit>,
     /// The words asked for, placed within the table.
     pub words: Option<Words>,
@@ -379,9 +381,15 @@ pub fn draw(
         is_empty,
         area: Rect::new(0.0, 0.0, width, height),
     };
+    let merged = cells
+        .iter()
+        .map(|c| [c.row, c.column, c.row_span, c.column_span])
+        .filter(|[.., rows, columns]| rows * columns > 1)
+        .collect();
     DrawnTable {
         columns,
         rows,
+        merged,
         fit: Some(fit),
         words,
     }

@@ -52,9 +52,20 @@ pub struct ShapeBox {
     pub text: Option<TextFit>,
     /// Column widths and row heights of a table.
     pub grid: Option<(Vec<f32>, Vec<f32>)>,
+    /// Row, column, rows, and columns of each merged cell of a table.
+    pub merged: Vec<[usize; 4]>,
 }
 
 impl ShapeBox {
+    /// The table cell seen at a row and column: the merged cell that covers it, or itself.
+    pub fn cell_over(&self, row: usize, column: usize) -> (usize, usize) {
+        let covers = |[r, c, rows, columns]: &&[usize; 4]| {
+            (*r..r + rows).contains(&row) && (*c..c + columns).contains(&column)
+        };
+        let over = self.merged.iter().find(covers);
+        over.map_or((row, column), |[r, c, ..]| (*r, *c))
+    }
+
     /// The shape's size and place, with its turn and flips.
     pub fn frame(&self) -> Placed {
         Placed {
@@ -402,6 +413,7 @@ impl Painter<'_> {
             has_line: false,
             text: None,
             grid: None,
+            merged: Vec::new(),
         };
         match e.local() {
             "grpSp" => self.group(ctx, e, space, shape, out),
@@ -863,6 +875,7 @@ impl Painter<'_> {
                 ..fit
             });
             shape.grid = Some((drawn.columns, drawn.rows));
+            shape.merged = drawn.merged;
         } else if let Some(reference) = data.child("chart") {
             shape.kind = "chart";
             let part = reference

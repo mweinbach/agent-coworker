@@ -98,28 +98,35 @@ pub(super) struct DeckEditor {
 }
 
 fn identity(text: &str) -> Vec<Source> {
-    (0..text.chars().count())
-        .map(|at| Source { at, is_old: true })
+    text.char_indices()
+        .map(|(at, _)| Source { at, is_old: true })
         .collect()
 }
 
-/// Follows an edit from `before` to `after`. New characters look like the one before them.
-fn follow(before: &str, sources: &[Source], after: &str) -> Vec<Source> {
+/// Follows an edit from `before` to `after`, which left the caret at the byte `caret`. New
+/// characters look like the one before them, or at the start of a line like the one after them.
+fn follow(before: &str, sources: &[Source], after: &str, caret: usize) -> Vec<Source> {
     let old: Vec<char> = before.chars().collect();
     let new: Vec<char> = after.chars().collect();
     let shorter = old.len().min(new.len());
-    let head = (0..shorter).take_while(|&i| old[i] == new[i]).count();
-    let tail = (0..shorter - head)
-        .take_while(|&i| old[old.len() - 1 - i] == new[new.len() - 1 - i])
-        .count();
-    let near = head
-        .checked_sub(1)
-        .or((!sources.is_empty()).then_some(0))
-        .map_or(0, |i| sources[i].at);
-    let added = Source {
-        at: near,
-        is_old: false,
+    let same_end = |most: usize| {
+        (0..most)
+            .take_while(|&i| old[old.len() - 1 - i] == new[new.len() - 1 - i])
+            .count()
     };
+    // Of several equal letters in a row, the caret tells which one is new or gone.
+    let right = after.get(caret..).map_or(0, |rest| rest.chars().count());
+    let most = shorter - same_end(right.min(shorter));
+    let head = (0..most).take_while(|&i| old[i] == new[i]).count();
+    let tail = same_end(shorter - head);
+    let at = match (head.checked_sub(1), sources.get(head)) {
+        (Some(last), _) if new[last] != '\n' => sources[last].at,
+        (_, Some(next)) => next.at,
+        // The text ends with an empty line.
+        (Some(last), None) => sources[last].at + usize::from(sources[last].is_old),
+        (None, None) => 0,
+    };
+    let added = Source { at, is_old: false };
     let mut out = sources[..head].to_vec();
     out.resize(new.len() - tail, added);
     out.extend_from_slice(&sources[old.len() - tail..]);
@@ -167,8 +174,8 @@ fn text_field(words: &Words) -> TextEdit {
         .allow_blocks([Block::Bullet(0), Block::Numbered(0)])
 }
 
-/// The word around a caret, or everything when there is none.
-fn word_at(text: &str, caret: usize) -> Range<usize> {
+/// The word around a caret.
+fn word_at(text: &str, caret: usize) -> Option<Range<usize>> {
     let is_word = |c: &char| c.is_alphanumeric() || *c == '\'';
     let from: usize = text[..caret]
         .chars()
@@ -181,11 +188,7 @@ fn word_at(text: &str, caret: usize) -> Range<usize> {
         .take_while(is_word)
         .map(char::len_utf8)
         .sum();
-    if from + to == 0 {
-        0..text.len()
-    } else {
-        caret - from..caret + to
-    }
+    (from + to > 0).then(|| caret - from..caret + to)
 }
 
 /// Error messages are written for tools, which send several operations at once.
@@ -371,7 +374,9 @@ impl DeckEditor {
     }
 
     fn step(&mut self, back: bool) {
-        self.finish_editing();
+        if !self.finish_editing() {
+            return;
+        }
         let from = if back { &mut self.undo } else { &mut self.redo };
         let Some(step) = from.pop() else { return };
         let other = Step {
@@ -409,12 +414,15 @@ impl DeckEditor {
         let Some(id) = self.id_at(index).filter(|id| *id != self.slide) else {
             return;
         };
-        self.finish_editing();
-        self.show_slide(id);
+        if self.finish_editing() {
+            self.show_slide(id);
+        }
     }
 
     fn add_slide(&mut self, layout: Option<String>) {
-        self.finish_editing();
+        if !self.finish_editing() {
+            return;
+        }
         let mut op = json!({ "op": "add_slide" });
         if self.count() > 0 {
             op["position"] = (self.index() + 2).into();
@@ -426,8 +434,9 @@ impl DeckEditor {
     }
 
     fn duplicate_slide(&mut self) {
-        self.finish_editing();
-        self.open_new_slide(json!({ "op": "duplicate_slide", "slide": self.slide }));
+        if self.finish_editing() {
+            self.open_new_slide(json!({ "op": "duplicate_slide", "slide": self.slide }));
+        }
     }
 
     fn open_new_slide(&mut self, op: Value) {
@@ -439,7 +448,10 @@ impl DeckEditor {
     }
 
     fn delete_slide(&mut self) {
-        self.typing = None;
+        // Undo brings the slide back with the last words typed on it.
+        if !self.finish_editing() {
+            return;
+        }
         self.edit(
             Reach::Slide,
             vec![json!({ "op": "delete_slide", "slide": self.slide })],
@@ -447,7 +459,9 @@ impl DeckEditor {
     }
 
     fn move_slide(&mut self, offset: isize) {
-        self.finish_editing();
+        if !self.finish_editing() {
+            return;
+        }
         let to = self.index().checked_add_signed(offset);
         if let Some(to) = to.filter(|to| *to < self.count()) {
             self.edit(
@@ -470,21 +484,26 @@ impl DeckEditor {
         self.notes_before = text;
     }
 
-    fn keep_notes(&mut self) {
+    /// Writes the notes into the deck. Returns false when they are still only in the field.
+    fn keep_notes(&mut self) -> bool {
         if self.notes.text == self.notes_before || self.part().is_none() {
-            return;
+            return true;
         }
         let text = self.notes.text.clone();
         let op = json!({ "op": "set_notes", "slide": self.slide, "text": text });
-        if self.edit(Reach::Slide, vec![op]).is_some() {
+        let is_kept = self.edit(Reach::Slide, vec![op]).is_some();
+        if is_kept {
             self.notes_before = text;
         }
+        is_kept
     }
 
     // Text
 
     fn begin_typing(&mut self, shape: &str, cell: Option<(usize, usize)>, is_new: bool) -> bool {
-        self.finish_editing();
+        if !self.finish_editing() {
+            return false;
+        }
         let of = WordsOf {
             shape: shape.to_owned(),
             cell,
@@ -527,46 +546,61 @@ impl DeckEditor {
         if t.edit.text == t.words.text {
             t.sources = identity(&t.words.text);
         } else if t.edit.text != t.before {
-            t.sources = follow(&t.before, &t.sources, &t.edit.text);
+            t.sources = follow(&t.before, &t.sources, &t.edit.text, t.edit.focus);
         }
         t.before.clone_from(&t.edit.text);
     }
 
-    /// Writes typed text into the deck and returns to moving shapes.
-    fn finish_typing(&mut self) {
+    /// Writes typed text into the deck and returns to moving shapes. When the text cannot be
+    /// written, it stays open with its error, and this returns false.
+    fn finish_typing(&mut self) -> bool {
         self.typed();
-        let Some(t) = self.typing.take() else { return };
+        let Some(t) = self.typing.take() else {
+            return true;
+        };
         if t.is_new && t.edit.text.trim().is_empty() {
             self.step(true);
             self.redo.clear();
             self.selected.clear();
         } else if t.edit.text != t.words.text {
             let slide = self.slide.clone();
-            self.change(Reach::Slide, "", |deck| {
+            let done = self.change(Reach::Slide, "", |deck| {
                 deck.retype(&slide, &t.of, &t.edit.text, &t.sources)
             });
+            if done.is_none() {
+                self.typing = Some(t);
+                return false;
+            }
         }
         // Drawn at once, so that the words never blink out.
         if let Some(want) = self.want() {
             self.asked = Some(want.clone());
             self.main = Some(want.draw(&self.now.deck));
         }
+        true
     }
 
-    fn finish_editing(&mut self) {
-        self.finish_typing();
-        self.keep_notes();
+    /// Writes what was typed into the deck. What follows must not go on when this returns false,
+    /// as it would lose the text.
+    fn finish_editing(&mut self) -> bool {
+        self.finish_typing() && self.keep_notes()
     }
 
     /// Finishes typing and picks it up again at the same place, so nothing is left out.
-    fn commit_typing(&mut self) {
-        let Some(t) = &self.typing else { return };
+    fn commit_typing(&mut self) -> bool {
+        let Some(t) = &mut self.typing else {
+            return true;
+        };
         let (of, caret) = (t.of.clone(), (t.edit.anchor, t.edit.focus));
-        if t.edit.text == t.words.text {
-            return;
+        if t.edit.text != t.words.text {
+            // Typing goes on in a new text box, even when it holds only a line break so far.
+            t.is_new = false;
+            if !self.finish_typing() {
+                return false;
+            }
+            self.resume_typing(&of, caret);
         }
-        self.finish_typing();
-        self.resume_typing(&of, caret);
+        true
     }
 
     fn resume_typing(&mut self, of: &WordsOf, (anchor, focus): (usize, usize)) {
@@ -625,9 +659,12 @@ impl DeckEditor {
         Some((words.look_at(range), paragraph))
     }
 
-    /// Applies fields of `format_text` to the selected characters or shapes.
+    /// Applies fields of `format_text` to the selected characters or shapes. With only a caret
+    /// that is the word there, or else the paragraph.
     fn format(&mut self, format: Value) {
-        self.commit_typing();
+        if !self.commit_typing() {
+            return;
+        }
         let Some(t) = &self.typing else {
             let operations = self
                 .text_shapes()
@@ -646,7 +683,11 @@ impl DeckEditor {
         let (of, caret) = (t.of.clone(), (t.edit.anchor, t.edit.focus));
         let (from, to) = (caret.0.min(caret.1), caret.0.max(caret.1));
         let range = if from == to {
-            word_at(&t.edit.text, from)
+            let paragraph = || {
+                let own = t.words.paragraphs.iter().find(|p| from <= p.range.end);
+                own.map_or(from..from, |p| p.range.clone())
+            };
+            word_at(&t.edit.text, from).unwrap_or_else(paragraph)
         } else {
             from..to
         };

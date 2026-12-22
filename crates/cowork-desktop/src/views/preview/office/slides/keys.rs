@@ -79,6 +79,9 @@ fn shared_key(e: &mut DeckEditor, ev: &KeyEvent) -> bool {
 
 impl DeckEditor {
     pub(super) fn toggle(&mut self, field: &str) {
+        if !self.commit_typing() {
+            return;
+        }
         let is_on = self.look().is_some_and(|(look, _)| match field {
             "bold" => look.bold,
             "italic" => look.italic,
@@ -208,9 +211,10 @@ pub(super) fn canvas_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     return false;
                 }
             }
-            // Typing on a selected shape replaces its text.
+            // Typing on a selected shape replaces its text. A table has no one text to replace.
             Key::Text(text) if has_shapes => {
-                if !e.type_in_selected() {
+                let is_table = |id: &String| e.shape(id).is_some_and(|s| s.grid.is_some());
+                if e.selected.iter().any(is_table) || !e.type_in_selected() {
                     return false;
                 }
                 if let Some(t) = &mut e.typing {
@@ -236,8 +240,12 @@ pub(super) fn typing_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return super::super::handle_key(s, ev, tx);
     }
     if ev.key == Key::Escape {
-        focus(false, tx);
-        return escape(s);
+        let done = escape(s);
+        // Text that cannot be written stays open, with the caret in it.
+        if with(s, |e| e.typing.is_none()) == Some(true) {
+            focus(false, tx);
+        }
+        return done;
     }
     let done = with(s, |e| {
         let Some(t) = &e.typing else { return false };
@@ -288,9 +296,12 @@ pub(super) fn typing_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 impl DeckEditor {
     /// Goes to the next table cell, or changes the outline level of the paragraph.
     fn tab(&mut self, back: bool) {
+        if !self.commit_typing() {
+            return;
+        }
         let Some(t) = &self.typing else { return };
-        let shape = t.of.shape.clone();
-        let Some((row, column)) = t.of.cell else {
+        let (of, caret) = (t.of.clone(), (t.edit.anchor, t.edit.focus));
+        let Some((row, column)) = of.cell else {
             let level = self
                 .look()
                 .and_then(|(_, p)| p.map(|p| p.level))
@@ -301,18 +312,27 @@ impl DeckEditor {
             }
             return;
         };
-        let size = self.shape(&shape).and_then(|s| s.grid.as_ref());
-        let Some((columns, rows)) = size.map(|(c, r)| (c.len(), r.len())) else {
+        let Some(shape) = self.shape(&of.shape) else {
+            return;
+        };
+        let Some((columns, rows)) = shape.grid.as_ref().map(|(c, r)| (c.len(), r.len())) else {
             return;
         };
         let at = row * columns + column;
+        let cell = |i: usize| (i / columns, i % columns);
+        // What a merged cell covers is not a place to type.
+        let is_seen = |i: &usize| shape.cell_over(cell(*i).0, cell(*i).1) == cell(*i);
         let next = if back {
-            at.checked_sub(1)
+            (0..at).rev().find(is_seen)
         } else {
-            Some(at + 1)
+            (at + 1..rows * columns).find(is_seen)
         };
-        if let Some(next) = next.filter(|n| *n < rows * columns) {
-            self.begin_typing(&shape, Some((next / columns, next % columns)), false);
+        if let Some(next) = next
+            && !self.begin_typing(&of.shape, Some(cell(next)), false)
+        {
+            let error = self.error.take();
+            self.resume_typing(&of, caret);
+            self.error = error;
         }
     }
 }

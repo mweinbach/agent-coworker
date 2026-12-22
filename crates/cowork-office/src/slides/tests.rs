@@ -660,7 +660,7 @@ fn table_cells_can_be_typed_in() {
     };
     let head = words(&deck, 1, &of);
     assert_eq!(head.text, "B");
-    assert!(head.base.bold && head.area.x > 240.0 && head.area.y >= 60.0);
+    assert!(head.look_at(0..0).bold && head.area.x > 240.0 && head.area.y >= 60.0);
     of.cell = Some((1, 1));
     let new = |at| Source { at, is_old: false };
     deck.retype("1", &of, "42", &[new(0), new(0)]).unwrap();

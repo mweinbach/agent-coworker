@@ -19,7 +19,7 @@ use cowork_office::render::{LaidOut, RasterOptions, encode_png, rasterize};
 use serde_json::{Map, Value};
 
 use crate::context::{
-    BuiltinTool, ToolError, ToolExecutionContext, ToolOutput, ToolResult,
+    BuiltinTool, ToolError, ToolExecutionContext, ToolOutput, ToolResult, assert_read_path_allowed,
     assert_write_path_allowed, resolve_tool_path,
 };
 use crate::fs_tools::{model_supports_image_input, open_read_checked};
@@ -51,7 +51,8 @@ pub(crate) fn required_str<'a>(args: &'a Map<String, Value>, key: &str) -> ToolR
 fn read_bytes(ctx: &ToolExecutionContext, path: &Path) -> ToolResult<Vec<u8>> {
     let failed =
         |e: std::io::Error| ToolError::Execution(format!("Failed to read {}: {e}", path.display()));
-    let file = open_read_checked(ctx, path)?;
+    // Opening a path such as `\\host\share` contacts the host, so it is checked before that.
+    let file = open_read_checked(ctx, &assert_read_path_allowed(path, ctx)?)?;
     let mut bytes = Vec::new();
     file.take(MAX_OFFICE_BYTES + 1)
         .read_to_end(&mut bytes)

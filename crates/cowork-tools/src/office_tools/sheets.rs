@@ -777,6 +777,28 @@ mod tests {
         }
     }
 
+    /// Opening a file on another computer signs in there, so a path that is not allowed must be
+    /// refused before that. Files that do not exist show which of the two comes first.
+    #[tokio::test]
+    async fn paths_that_are_not_allowed_are_refused_before_they_are_opened() {
+        let bench = Bench::new();
+        for (tool, args) in [
+            ("doc_read", json!({ "file": "../none/a.docx" })),
+            ("sheet_read", json!({ "file": "../none/a.xlsx" })),
+            ("slides_read", json!({ "file": "../none/a.pptx" })),
+            (
+                "office_to_pdf",
+                json!({ "file": "../none/a.docx", "output": "a.pdf" }),
+            ),
+        ] {
+            let answer = bench.call(tool, args).await;
+            has(
+                &answer,
+                &["Read access outside configured readRoots is blocked"],
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_workbook_is_created_read_edited_and_drawn() {
         let bench = Bench::new();

@@ -5,6 +5,7 @@
 
 mod binary;
 pub mod charts;
+pub mod convert;
 pub mod csv;
 mod drawings;
 pub mod edit;

@@ -95,7 +95,21 @@ fn read_names(names: &[(String, String)], book: &mut Workbook) {
     }
 }
 
+/// The reader for these formats can panic on a damaged file.
+fn guarded(read: impl FnOnce() -> Result<Workbook, String>) -> Result<Workbook, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+        .unwrap_or_else(|_| Err("The workbook is damaged and cannot be read.".into()))
+}
+
 pub fn read_xlsb(bytes: &[u8]) -> Result<Workbook, String> {
+    guarded(|| read_xlsb_file(bytes))
+}
+
+pub fn read_xls(bytes: &[u8]) -> Result<Workbook, String> {
+    guarded(|| read_xls_file(bytes))
+}
+
+fn read_xlsb_file(bytes: &[u8]) -> Result<Workbook, String> {
     let mut file: Xlsb<_> = open_workbook_from_rs(Cursor::new(bytes))
         .map_err(|err: calamine::XlsbError| err.to_string())?;
     let mut book = Workbook::new(FileKind::Xlsb);
@@ -176,7 +190,7 @@ fn finish(book: Workbook) -> Result<Workbook, String> {
     Ok(book)
 }
 
-pub fn read_xls(bytes: &[u8]) -> Result<Workbook, String> {
+fn read_xls_file(bytes: &[u8]) -> Result<Workbook, String> {
     let mut stream = read_workbook_stream(bytes)?;
     let globals = Globals::read(&stream);
     let looks = blank_far_cells(&mut stream, &globals)?;
@@ -755,6 +769,13 @@ mod tests {
             read_xls(&xls(9, &cells)).err().unwrap(),
             "The workbook's sheets overlap."
         );
+    }
+
+    #[test]
+    fn damaged_workbooks_are_an_error() {
+        // A list of merged cells that is shorter than it says.
+        let bytes = xls(1, &[number(0, 0), record(MERGED_CELLS, &[9, 0, 1])]);
+        assert!(read_xls(&bytes).err().unwrap().contains("damaged"));
     }
 
     #[test]

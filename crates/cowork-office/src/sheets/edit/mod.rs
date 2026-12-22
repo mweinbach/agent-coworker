@@ -22,7 +22,7 @@ use super::styles::StyleSheet;
 use super::xlsx::XlsxFile;
 use super::xml::{Document, Element};
 use objects::TableFile;
-pub use ops::{EditOp, parse_ops};
+pub use ops::{EditOp, USAGE, parse_ops};
 
 /// Operations in one call.
 pub const MAX_OPS: usize = 50_000;

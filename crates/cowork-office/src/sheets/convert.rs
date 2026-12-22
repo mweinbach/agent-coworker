@@ -1,0 +1,245 @@
+//! Edits a file of any spreadsheet format, and saves one format as another.
+
+use super::edit::{EditOp, EditReport, Edited, edit_xlsx};
+use super::model::{FileKind, Visibility, Workbook};
+use super::{csv, kind, read, write};
+
+/// What a text file such as .csv can keep.
+const TEXT_OPS: &[&str] = &[
+    "set",
+    "clear",
+    "copy",
+    "replace",
+    "sort",
+    "insert_rows",
+    "delete_rows",
+    "insert_columns",
+    "delete_columns",
+];
+
+pub struct Saved {
+    pub bytes: Vec<u8>,
+    pub report: EditReport,
+    /// What the new file leaves out, in plain words.
+    pub notes: Vec<String>,
+}
+
+fn extension(name: &str) -> String {
+    let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    file.rsplit_once('.')
+        .map_or(String::new(), |n| n.1.to_ascii_lowercase())
+}
+
+fn is_text(extension: &str) -> bool {
+    matches!(extension, "csv" | "tsv")
+}
+
+/// Applies the operations to a file and returns it in the format that `output` names. `sheet` picks
+/// the sheet for a text file, which holds only one.
+pub fn edit_file(
+    bytes: &[u8],
+    source: &str,
+    output: &str,
+    ops: &[EditOp],
+    sheet: Option<&str>,
+) -> Result<Saved, String> {
+    let (from, to) = (extension(source), extension(output));
+    let kind = kind(bytes, source)?;
+    if is_text(&to) && kind == FileKind::Csv {
+        return edit_text(bytes, source, output, ops);
+    }
+    let is_office = matches!(to.as_str(), "xlsx" | "xlsm" | "xltx" | "xltm");
+    let mut notes = Vec::new();
+    let workbook = match kind {
+        FileKind::Xlsx => {
+            if is_office && from != to {
+                return Err(format!(
+                    "A .{from} workbook cannot be saved as .{to}, because the two store macros and templates differently. End the output in .{from}."
+                ));
+            }
+            None
+        }
+        _ if to != "xlsx" && !is_text(&to) => {
+            return Err(format!(
+                "A .{from} file cannot be changed in its own format. Save the result as a new file that ends in .xlsx."
+            ));
+        }
+        _ => {
+            let book = read(bytes, source)?;
+            if book.sheets.iter().any(|s| s.truncated) {
+                return Err("The file is too large to convert.".into());
+            }
+            notes.extend(book.notes.iter().cloned());
+            if kind != FileKind::Csv {
+                notes.push(format!(
+                    "Charts, pictures, comments, and conditional formats of the .{from} file are not in the new file."
+                ));
+            }
+            Some(write::to_xlsx(&book)?)
+        }
+    };
+    if !is_office && !is_text(&to) {
+        return Err("The output has to end in .xlsx, .csv, or .tsv.".into());
+    }
+    let is_converted = workbook.is_some() || is_text(&to);
+    let workbook = workbook.unwrap_or_else(|| bytes.to_vec());
+    let edited = if ops.is_empty() && is_converted {
+        Edited {
+            bytes: workbook,
+            report: EditReport::default(),
+        }
+    } else {
+        edit_xlsx(&workbook, ops)?
+    };
+    if !is_text(&to) {
+        return Ok(Saved {
+            bytes: edited.bytes,
+            report: edited.report,
+            notes,
+        });
+    }
+    let book = read(&edited.bytes, "book.xlsx")?;
+    let index = match sheet {
+        Some(name) => book.sheet_index(name).ok_or_else(|| {
+            super::edit::unknown_sheet(name, book.sheets.iter().map(|s| s.name.as_str()))
+        })?,
+        None => first_visible(&book),
+    };
+    let chosen = &book.sheets[index];
+    if book.sheets.len() > 1 {
+        notes.push(format!(
+            "The text file holds only the sheet \"{}\", because it has no room for others.",
+            chosen.name
+        ));
+    }
+    notes.push("Text files hold values as they are shown, without formulas and formatting.".into());
+    Ok(Saved {
+        bytes: csv::write_csv(&book, chosen, output),
+        report: edited.report,
+        notes,
+    })
+}
+
+fn first_visible(book: &Workbook) -> usize {
+    let shown = book
+        .sheets
+        .iter()
+        .position(|s| s.visibility == Visibility::Visible);
+    shown.unwrap_or(0)
+}
+
+fn edit_text(bytes: &[u8], source: &str, output: &str, ops: &[EditOp]) -> Result<Saved, String> {
+    for (i, op) in ops.iter().enumerate() {
+        if !TEXT_OPS.contains(&op.name()) {
+            return Err(format!(
+                "Operation {} ({}): A text file holds only values. Save as a new file that ends in .xlsx, or use only {}. Nothing was changed.",
+                i + 1,
+                op.name(),
+                TEXT_OPS.join(", ")
+            ));
+        }
+    }
+    let book = csv::read_csv(bytes, source);
+    if book.sheets[0].truncated {
+        return Err("The file is too large to edit.".into());
+    }
+    let edited = edit_xlsx(&write::to_xlsx(&book)?, ops)?;
+    let result = read(&edited.bytes, "book.xlsx")?;
+    let sheet = &result.sheets[0];
+    let mut notes = Vec::new();
+    if sheet
+        .rows
+        .values()
+        .any(|r| r.cells.iter().any(|c| c.1.formula.is_some()))
+    {
+        notes
+            .push("Text files hold values, so only the results of the formulas were saved.".into());
+    }
+    let bytes = if extension(source) == extension(output) {
+        csv::rewrite_csv(bytes, source, &result, sheet)
+    } else {
+        csv::write_csv(&result, sheet, output)
+    };
+    Ok(Saved {
+        bytes,
+        report: edited.report,
+        notes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::sheets::edit::parse_ops;
+    use crate::sheets::model::Value;
+
+    fn save(
+        source: &str,
+        bytes: &[u8],
+        output: &str,
+        ops: serde_json::Value,
+    ) -> Result<Saved, String> {
+        edit_file(bytes, source, output, &parse_ops(&ops).unwrap(), None)
+    }
+
+    #[test]
+    fn text_files_keep_what_the_edit_does_not_touch() {
+        let source = b"id,\"name\",price\n001,\"Desk\",10.50\n002,Lamp,4.00\n";
+        let ops = json!([
+            {"op": "set", "range": "stock!C3", "value": 5},
+            {"op": "insert_rows", "sheet": "stock", "at": 2},
+            {"op": "set", "range": "stock!A2", "values": [["000", "Chair, red", "=C3*2"]]},
+        ]);
+        let saved = save("stock.csv", source, "stock.csv", ops).unwrap();
+        let text = String::from_utf8(saved.bytes).unwrap();
+        assert_eq!(
+            text,
+            "id,\"name\",price\n000,\"Chair, red\",21\n001,\"Desk\",10.50\n002,Lamp,5.00\n"
+        );
+        assert!(saved.notes[0].contains("only the results"));
+        let bold = json!([{"op": "format", "range": "stock!A1", "bold": true}]);
+        assert!(
+            save("stock.csv", source, "stock.csv", bold.clone())
+                .err()
+                .unwrap()
+                .contains(".xlsx")
+        );
+        let book = read(
+            &save("stock.csv", source, "stock.xlsx", bold).unwrap().bytes,
+            "a.xlsx",
+        )
+        .unwrap();
+        let sheet = &book.sheets[0];
+        assert_eq!(sheet.cell(1, 0).unwrap().value, Value::text("001"));
+        assert_eq!(book.shown(sheet.cell(1, 2).unwrap()).text, "10.50");
+        assert!(book.style(sheet.cell(0, 0).unwrap().style).font.bold);
+    }
+
+    #[test]
+    fn old_workbooks_become_new_ones() {
+        let source = include_bytes!("../../tests/fixtures/workbook.xls");
+        let ops = json!([{"op": "set", "range": "Sales!C2", "value": 0}]);
+        assert!(
+            save("a.xls", source, "b.xls", ops.clone())
+                .err()
+                .unwrap()
+                .contains("ends in .xlsx")
+        );
+        let saved = save("a.xls", source, "b.xlsx", ops).unwrap();
+        assert_eq!(saved.report.recalculated[0].cell, "Sales!C6");
+        let book = read(&saved.bytes, "b.xlsx").unwrap();
+        assert_eq!(
+            book.shown(book.sheets[0].cell(5, 2).unwrap()).text,
+            "$98,345.43"
+        );
+        let text = save("b.xlsx", &saved.bytes, "b.tsv", json!([])).unwrap();
+        let text = String::from_utf8(text.bytes).unwrap();
+        assert!(
+            text.starts_with("Region\tDate\tRevenue\tShare\nNorth\t2026-01-15\t$0.00\t25.0%\n"),
+            "{text}"
+        );
+        assert!(save("b.xlsx", &saved.bytes, "b.xlsm", json!([])).is_err());
+    }
+}

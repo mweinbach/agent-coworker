@@ -657,3 +657,23 @@ fn replaced_text_reaches_values_and_formulas() {
         ("SUM(D3:D4)".into(), vec!["220".into()])
     );
 }
+
+#[test]
+fn the_example_of_every_operation_works() {
+    let blank = new_book(&["Budget", "Notes"]);
+    let examples: Vec<Json> = USAGE
+        .iter()
+        .map(|u| serde_json::from_str(u.1).unwrap())
+        .collect();
+    for (usage, example) in USAGE.iter().zip(&examples) {
+        assert_eq!(example["op"], usage.0);
+    }
+    // They build on each other: the table that is resized is added first, and so on.
+    let first = json!([
+        {"op": "set", "range": "Budget!A1", "values": [["Item", "Cost", "Note", "Left", "State", "Month"]]},
+        {"op": "set", "range": "Budget!A2:F41", "value": 2025},
+    ]);
+    let mut ops = parse_ops(&first).unwrap();
+    ops.extend(parse_ops(&json!(examples)).unwrap());
+    edit_xlsx(&blank, &ops).unwrap_or_else(|e| panic!("{e}"));
+}

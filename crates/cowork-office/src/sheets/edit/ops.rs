@@ -359,40 +359,170 @@ impl EditOp {
     }
 }
 
-const NAMES: &[&str] = &[
-    "set",
-    "clear",
-    "copy",
-    "replace",
-    "sort",
-    "insert_rows",
-    "delete_rows",
-    "insert_columns",
-    "delete_columns",
-    "add_sheet",
-    "rename_sheet",
-    "delete_sheet",
-    "move_sheet",
-    "sheet_view",
-    "format",
-    "merge",
-    "unmerge",
-    "columns",
-    "rows",
-    "freeze",
-    "auto_filter",
-    "add_table",
-    "resize_table",
-    "conditional_format",
-    "clear_conditional_formats",
-    "validation",
-    "clear_validation",
-    "add_chart",
-    "delete_drawing",
-    "define_name",
-    "delete_name",
-    "link",
-    "page_setup",
+/// How each operation is written: its name, an example, and what else it takes. Tools and error
+/// messages show these to the model.
+pub const USAGE: &[(&str, &str, &str)] = &[
+    (
+        "set",
+        r#"{"op":"set","range":"Budget!B2:C3","values":[["Rent",1200],["Total","=SUM(C2:C2)"]]}"#,
+        r#""values" has one list for each row and may start from a single cell such as "Budget!B2". Use "value" to put one value in every cell of the range; formulas then adjust as when filling down. Or use "sheet" with "cells", such as {"B2": 5, "D9": "=B2*2"}. Text that starts with = is a formula, a date such as "2026-01-31" becomes a date, ' in front keeps text as text, and null empties a cell."#,
+    ),
+    (
+        "clear",
+        r#"{"op":"clear","range":"Budget!B2:C9","what":"values"}"#,
+        r#""what": all, contents (default), values (keeps formulas), or formats."#,
+    ),
+    (
+        "copy",
+        r#"{"op":"copy","from":"Budget!C2:C2","to":"Budget!C3:C20","what":"all"}"#,
+        r#"Fills the target and adjusts formulas. "what" as in clear."#,
+    ),
+    (
+        "replace",
+        r#"{"op":"replace","find":"2025","replace":"2026","range":"Budget!A1:F40"}"#,
+        r#"Optional: "whole_cell", "match_case". Without a range or sheet it covers the workbook."#,
+    ),
+    (
+        "sort",
+        r#"{"op":"sort","range":"Budget!A1:F40","by":[{"column":"C","descending":true}],"header":true}"#,
+        "",
+    ),
+    (
+        "insert_rows",
+        r#"{"op":"insert_rows","sheet":"Budget","at":5,"count":2}"#,
+        r#"New rows go before row 5. Formulas, charts, and names follow."#,
+    ),
+    (
+        "delete_rows",
+        r#"{"op":"delete_rows","sheet":"Budget","at":5,"count":2}"#,
+        "",
+    ),
+    (
+        "insert_columns",
+        r#"{"op":"insert_columns","sheet":"Budget","at":"C","count":1}"#,
+        "",
+    ),
+    (
+        "delete_columns",
+        r#"{"op":"delete_columns","sheet":"Budget","at":"C","count":1}"#,
+        "",
+    ),
+    (
+        "add_sheet",
+        r#"{"op":"add_sheet","name":"Summary","position":1}"#,
+        "",
+    ),
+    (
+        "rename_sheet",
+        r#"{"op":"rename_sheet","sheet":"Summary","name":"Overview"}"#,
+        "",
+    ),
+    (
+        "delete_sheet",
+        r#"{"op":"delete_sheet","sheet":"Overview"}"#,
+        "",
+    ),
+    (
+        "move_sheet",
+        r#"{"op":"move_sheet","sheet":"Budget","position":1}"#,
+        "",
+    ),
+    (
+        "sheet_view",
+        r##"{"op":"sheet_view","sheet":"Budget","gridlines":false,"tab_color":"#1F3864","active":true,"hidden":false}"##,
+        "",
+    ),
+    (
+        "format",
+        r##"{"op":"format","range":"Budget!A1:F1","bold":true,"fill":"#1F3864","color":"#FFFFFF","align":"center"}"##,
+        r#"Also: number_format, italic, underline, strike, font, size, valign (top, center, bottom), wrap, shrink, indent, rotation, and borders such as {"bottom": "thin #808080"} with all, outline, inside, inside_horizontal, inside_vertical, top, bottom, left, or right."#,
+    ),
+    (
+        "merge",
+        r#"{"op":"merge","range":"Budget!H1:K1","across":false}"#,
+        "",
+    ),
+    ("unmerge", r#"{"op":"unmerge","range":"Budget!H1:K1"}"#, ""),
+    (
+        "columns",
+        r#"{"op":"columns","columns":"Budget!A:C","width":"auto"}"#,
+        r#""width" in characters or "auto". Optional: "hidden"."#,
+    ),
+    (
+        "rows",
+        r#"{"op":"rows","rows":"Budget!1:1","height":24}"#,
+        r#""height" in points or "auto". Optional: "hidden"."#,
+    ),
+    (
+        "freeze",
+        r#"{"op":"freeze","sheet":"Budget","rows":1,"columns":0}"#,
+        "",
+    ),
+    (
+        "auto_filter",
+        r#"{"op":"auto_filter","range":"Budget!A1:F40"}"#,
+        r#""remove": true with a sheet takes it away."#,
+    ),
+    (
+        "add_table",
+        r#"{"op":"add_table","range":"Budget!A1:F40","name":"Costs","style":"TableStyleMedium2"}"#,
+        r#"The first row is the header."#,
+    ),
+    (
+        "resize_table",
+        r#"{"op":"resize_table","name":"Costs","range":"Budget!A1:F60"}"#,
+        "",
+    ),
+    (
+        "conditional_format",
+        r##"{"op":"conditional_format","range":"Budget!D2:D40","rule":{"type":"cell","operator":"<","value":0},"format":{"color":"#9C0006","fill":"#FFC7CE"}}"##,
+        r#"Rule types: cell (operator >, >=, <, <=, =, <>, between, not_between; value, value2), formula (formula), text (operator, text), top (count, percent, bottom), average (below), duplicates (unique), blanks (filled), errors, and without a format: color_scale (colors), data_bar (color), icons (set such as "3Arrows", reverse)."#,
+    ),
+    (
+        "clear_conditional_formats",
+        r#"{"op":"clear_conditional_formats","range":"Budget!A1:F40"}"#,
+        "",
+    ),
+    (
+        "validation",
+        r#"{"op":"validation","range":"Budget!E2:E40","type":"list","list":["Open","Paid"],"message":"Choose a status."}"#,
+        r#"Types: list (a list of choices or a range), whole, decimal, date, time, text_length (operator, value, value2), custom (value is a formula)."#,
+    ),
+    (
+        "clear_validation",
+        r#"{"op":"clear_validation","range":"Budget!E2:E40"}"#,
+        "",
+    ),
+    (
+        "add_chart",
+        r#"{"op":"add_chart","sheet":"Budget","type":"column","title":"Costs by month","categories":"Budget!A2:A13","series":[{"name":"Budget!B1","values":"Budget!B2:B13"}],"at":"H2","width":480,"height":280}"#,
+        r#"Types: column, bar, line, area, pie, doughnut, scatter. Optional: x_title, y_title, legend (top, bottom, left, right, none), stacked, labels, number_format, and a "color" for a series. Sizes are in points."#,
+    ),
+    (
+        "delete_drawing",
+        r#"{"op":"delete_drawing","sheet":"Budget","name":"Chart 1"}"#,
+        r#"Removes a chart, picture, or shape."#,
+    ),
+    (
+        "define_name",
+        r#"{"op":"define_name","name":"TaxRate","refers_to":"=Budget!$B$1"}"#,
+        "",
+    ),
+    (
+        "delete_name",
+        r#"{"op":"delete_name","name":"TaxRate"}"#,
+        "",
+    ),
+    (
+        "link",
+        r#"{"op":"link","range":"Budget!A5","address":"https://example.com","text":"Source"}"#,
+        r##"An address such as "#Notes!A1" leads to a cell. null removes the link."##,
+    ),
+    (
+        "page_setup",
+        r#"{"op":"page_setup","sheet":"Budget","orientation":"landscape","fit_width":1,"fit_height":0,"repeat_rows":"1:1"}"#,
+        r#"Optional: paper (letter, a4, ...), scale, print_area, repeat_columns, gridlines, center, header, footer. 0 pages means as many as needed."#,
+    ),
 ];
 
 fn parse_op(json: &Json) -> Result<EditOp, String> {
@@ -403,12 +533,13 @@ fn parse_op(json: &Json) -> Result<EditOp, String> {
         .get("op")
         .and_then(Json::as_str)
         .ok_or("\"op\" is missing. It names the operation, such as \"set\".")?;
-    if !NAMES.contains(&name) {
+    let Some((_, example, more)) = USAGE.iter().find(|u| u.0 == name) else {
+        let names: Vec<&str> = USAGE.iter().map(|u| u.0).collect();
         return Err(format!(
             "There is no operation \"{name}\". Use one of: {}.",
-            NAMES.join(", ")
+            names.join(", ")
         ));
-    }
+    };
     let mut object = object.clone();
     if name == "format" {
         // The looks stand next to the range, which is easier to write.
@@ -425,7 +556,8 @@ fn parse_op(json: &Json) -> Result<EditOp, String> {
         }
         object.insert("look".into(), Json::Object(look));
     }
-    let action = serde_json::from_value(Json::Object(object)).map_err(|e| format!("{e}."))?;
+    let action = serde_json::from_value(Json::Object(object))
+        .map_err(|e| format!("{e}. It is written like this: {example} {more}"))?;
     Ok(EditOp {
         name: name.to_owned(),
         action,

@@ -6,6 +6,7 @@
 
 mod bars;
 mod clipboard;
+mod drawings;
 mod fill;
 mod grid;
 mod icons;
@@ -129,6 +130,11 @@ enum Drag {
         row: u32,
         points: f32,
     },
+    /// A chart or picture, or an edge of it, from where it was to where it would be.
+    Drawing {
+        from: drawings::Frame,
+        now: drawings::Frame,
+    },
     /// A scroll bar, from where the sheet was scrolled to.
     Bar {
         is_vertical: bool,
@@ -140,6 +146,9 @@ enum Drag {
 enum Menu {
     Cells { x: f32, y: f32 },
     Tab { index: usize, x: f32, y: f32 },
+    Drawing { x: f32, y: f32 },
+    Chart,
+    ChartKind,
     Numbers,
     TextColor,
     FillColor,
@@ -204,6 +213,8 @@ struct Change {
     typed: Option<Typed>,
     /// Whether the cells that were copied stay the same.
     keeps_copy: bool,
+    /// Whether this adds a chart, which is chosen then.
+    picks_new: bool,
 }
 
 impl Change {
@@ -215,6 +226,7 @@ impl Change {
             from: None,
             typed: None,
             keeps_copy: false,
+            picks_new: false,
         }
     }
 
@@ -285,6 +297,7 @@ pub(crate) struct SheetView {
     renaming: Option<(usize, TextEdit)>,
     menu: Option<Menu>,
     copied: Option<Copied>,
+    picked: Option<drawings::Picked>,
     /// The lines of a text file, while it is shown as text.
     raw: Option<raw::Lines>,
     /// The sum and more of the chosen cells.
@@ -401,6 +414,7 @@ impl SheetView {
             renaming: None,
             menu: None,
             copied: None,
+            picked: None,
             raw: None,
             summary: String::new(),
             hides_notes: false,
@@ -497,6 +511,7 @@ impl SheetView {
         self.head = head;
         self.cursor = self.anchor;
         self.row_start = None;
+        self.picked = None;
         self.show_value();
     }
 
@@ -596,7 +611,7 @@ impl SheetView {
     }
 
     fn has_edits(&self) -> bool {
-        !self.is_ready() || self.saves()
+        !self.is_ready() || self.has_typed_chart() || self.saves()
     }
 
     fn step(&self) -> Step {
@@ -751,6 +766,7 @@ fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
             v.unsent = vec![json!({"type": "restore", "content": BASE64.encode(&changed.bytes)})];
         }
     }
+    let picked = v.picked_name();
     v.accept(changed, has_moved);
     if !v.is_refused && (!has_moved || v.is_ready()) {
         v.error = None;
@@ -767,6 +783,12 @@ fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
         }
     } else if v.is_ready() {
         v.show_value();
+    }
+    v.pick_again(picked.filter(|_| v.sheet().name == now.sheet));
+    if change.picks_new && !has_moved {
+        let last = v.sheet().drawings.len().saturating_sub(1);
+        v.pick(last);
+        v.reveal_drawing(last);
     }
     send(s);
     true
@@ -854,7 +876,7 @@ fn reload(s: &mut AppState) {
 fn commit(s: &mut AppState) -> bool {
     let Some(v) = view_mut(s) else { return true };
     if v.is_ready() {
-        return true;
+        return drawings::commit_chart(s);
     }
     let text = v.input.text.clone();
     if text == v.content(v.cursor) {
@@ -1475,7 +1497,7 @@ pub fn render_spreadsheet_preview(s: &AppState, k: &Kit, t: &ThemeTokens) -> El 
         if let Some(notice) = bars::notice(v, k, t) {
             root = root.child(notice);
         }
-        root = root.child(grid::grid(v, t));
+        root = root.child(grid::grid(v, k, t));
     }
     root.child(base::hairline(t)).child(bars::footer(v, k, t))
 }

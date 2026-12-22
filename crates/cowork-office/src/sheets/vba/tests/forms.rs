@@ -697,7 +697,7 @@ fn damaged_and_cut_streams_never_panic() {
     let paths: Vec<_> = file
         .walk_storage("/Entry")
         .unwrap()
-        .filter(|entry| entry.is_stream() && entry.len() > 0)
+        .filter(|entry| entry.is_stream() && !entry.is_empty())
         .map(|entry| entry.path().to_path_buf())
         .collect();
     let mut random = Random(11);

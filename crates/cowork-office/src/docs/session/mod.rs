@@ -113,6 +113,8 @@ pub struct Session {
     newest: u64,
     saved: u64,
     show_changes: bool,
+    /// Tells what was copied here from what was copied in another document.
+    name: Arc<()>,
 }
 
 /// Writes an edited document. This can take a while, so an app runs it away from its window.
@@ -158,6 +160,7 @@ impl Session {
             revision: 0,
             newest: 0,
             saved: 0,
+            name: Arc::default(),
         };
         session.lay_out()?;
         session.read_part();
@@ -350,6 +353,12 @@ impl Session {
         self.upstream = false;
     }
 
+    /// Whether the paragraph with the caret runs from right to left.
+    pub fn is_right_to_left(&self) -> bool {
+        self.para(&self.focus.block)
+            .is_some_and(|p| p.props.bidi == Some(true))
+    }
+
     /// Follows the caret into the part it is in now, and lays out the pages.
     fn settle(&mut self) -> Result<(), String> {
         if let Ok(at) = self.editor.find_para(&self.focus.block) {
@@ -499,23 +508,6 @@ impl Session {
         Ok(())
     }
 
-    /// Blocks between two paragraphs of the same cell or page, or `None` when they cannot be joined.
-    fn between(&self, from: &str, to: &str) -> Option<Vec<String>> {
-        let (from, to) = (self.para(from)?.node, self.para(to)?.node);
-        let xml = self.editor.docx.xml(&self.part);
-        let parent = xml.parent(from).filter(|p| xml.parent(to) == Some(*p))?;
-        let (a, b) = (xml.index_in_parent(from), xml.index_in_parent(to));
-        let mut out = Vec::new();
-        for node in xml.children(parent).get(a + 1..b)? {
-            match xml.tag(*node) {
-                "p" | "tbl" => out.push(self.editor.id_of(&self.part, *node)),
-                "sdt" => return None,
-                _ => {}
-            }
-        }
-        Some(out)
-    }
-
     fn remove_selection(&mut self) -> Result<(), String> {
         if !self.has_selection() {
             return Ok(());
@@ -523,20 +515,17 @@ impl Session {
         let (from, to) = self.range();
         if from.block == to.block {
             self.delete_text(&from.block, from.offset, to.offset)?;
-        } else if let Some(between) = self.between(&from.block, &to.block) {
-            let end = self.text(&from.block).len();
-            self.delete_text(&from.block, from.offset, end)?;
-            self.delete_text(&to.block, 0, to.offset)?;
-            for block in between {
-                self.run(&Op::Delete { block, to: None })?;
-            }
-            self.run(&Op::JoinBlocks {
-                block: from.block.clone(),
-            })?;
         } else {
-            // Cells keep their place in the table and only lose their text.
-            for (block, start, end) in self.selected() {
-                self.delete_text(&block, start, end)?;
+            let first = self.editor.find_para(&from.block)?;
+            let last = self.editor.find_para(&to.block)?;
+            if self.editor.between(&first, &last).is_some() {
+                self.editor
+                    .delete_across((&first, from.offset), (&last, to.offset))?;
+            } else {
+                // Cells keep their place in the table and only lose their text.
+                for (block, start, end) in self.selected() {
+                    self.delete_text(&block, start, end)?;
+                }
             }
         }
         self.focus = from;
@@ -658,10 +647,11 @@ impl Session {
             Side::Forward => (here, there),
         };
         // A table, or the edge of a cell, is between them.
-        if self
-            .between(&first.block, &second.block)
-            .is_none_or(|b| !b.is_empty())
-        {
+        let (a, b) = (
+            self.editor.find_para(&first.block)?,
+            self.editor.find_para(&second.block)?,
+        );
+        if self.editor.between(&a, &b).is_none_or(|b| !b.is_empty()) {
             return Ok(());
         }
         self.change(None, |s| {
@@ -676,6 +666,11 @@ impl Session {
 
     pub fn cut(&mut self) -> Result<Option<Clip>, String> {
         let clip = self.copy();
+        if let Some(loss) = clip.as_ref().and_then(Clip::loss) {
+            return Err(format!(
+                "This cannot be cut, because it could not be pasted again. {loss}"
+            ));
+        }
         self.delete_selection()?;
         Ok(clip)
     }
@@ -806,18 +801,23 @@ impl Session {
                 return Ok(());
             };
             if let Some(label) = &para.label {
-                let level = para.props.num_level.unwrap_or(0);
+                let old = para.props.num_level.unwrap_or(0);
                 let level = if inward {
-                    (level + 1).min(8)
+                    old + 1
                 } else {
-                    level.saturating_sub(1)
+                    old.saturating_sub(1)
                 };
+                let numbering = &s.docx().formats.numbering;
+                let list = para.props.num_id.unwrap_or(0);
+                if level == old || numbering.level(list, level).is_none() {
+                    return Ok(());
+                }
                 let kind = if label.bullet {
                     ListKind::Bullet
                 } else {
                     ListKind::Number
                 };
-                return s.set_level(block, kind, level);
+                return s.list_op(block, kind, Some(level));
             }
             let left = para.props.left.unwrap_or(0.0) + if inward { 36.0 } else { -36.0 };
             s.run(&Op::FormatParagraph {
@@ -830,10 +830,6 @@ impl Session {
             })
             .map(drop)
         })
-    }
-
-    fn set_level(&mut self, block: &str, kind: ListKind, level: usize) -> Result<(), String> {
-        self.list_op(block, kind, Some(level))
     }
 
     /// Tab: the next cell in a table, a level in a list, and otherwise a tab.
@@ -1015,6 +1011,13 @@ impl Session {
     }
 
     pub fn matches(&self, query: &str) -> Vec<Match> {
+        let mut found = self.all_matches(query);
+        found.truncate(MAX_MATCHES);
+        found
+    }
+
+    /// Every match in the part the caret is in.
+    fn all_matches(&self, query: &str) -> Vec<Match> {
         if query.is_empty() {
             return Vec::new();
         }
@@ -1033,7 +1036,6 @@ impl Session {
                     end: m.end(),
                 })
             })
-            .take(MAX_MATCHES)
             .collect()
     }
 
@@ -1061,22 +1063,21 @@ impl Session {
 
     /// Replaces every match and says how many there were.
     pub fn replace_all(&mut self, query: &str, with: &str) -> Result<usize, String> {
-        let count = self.matches(query).len();
-        if count == 0 {
+        let found = self.all_matches(query);
+        if found.is_empty() {
             return Ok(0);
         }
-        let op = Op::ReplaceText {
-            find: query.to_owned(),
-            replace: with.to_owned(),
-            block: None,
-            to: None,
-            match_case: false,
-            whole_word: false,
-            regex: false,
-            expect: None,
-        };
-        self.change(None, |s| s.run(&op).map(drop))?;
-        Ok(count)
+        self.change(None, |s| {
+            // From the end, so that the places of the others still hold.
+            for same in found.chunk_by(|a, b| a.block == b.block) {
+                let at = s.editor.find_para(&same[0].block)?;
+                for m in same.iter().rev() {
+                    s.editor.replace_range(&at, m.start, m.end, with)?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(found.len())
     }
 
     pub fn comments(&self) -> Vec<Comment> {

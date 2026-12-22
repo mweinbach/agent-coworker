@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::docs::create::{NewDocument, create};
+use crate::docs::edit::tests::{articles, body_xml, field_mark, ids, para, run, with_body, words};
 use crate::docs::read::to_markdown;
+use serde_json::json;
 
 fn document(markdown: &str) -> Vec<u8> {
     let spec = NewDocument {
@@ -444,5 +446,308 @@ fn random_edits_can_all_be_undone() {
         while s.undo().unwrap() {}
         assert_eq!(text(&s), before);
         assert!(!s.dirty());
+    }
+}
+
+fn place(session: &Session, para: usize, offset: usize) -> Spot {
+    Spot {
+        block: session.paras[para].id.clone(),
+        offset,
+    }
+}
+
+fn select(session: &mut Session, from: (usize, usize), to: (usize, usize)) {
+    session.anchor = place(session, from.0, from.1);
+    session.focus = place(session, to.0, to.1);
+    session.moved();
+}
+
+/// The body as it would be saved.
+fn body(session: &Session) -> String {
+    body_xml(&save(session.snapshot()).unwrap())
+}
+
+/// A document with most of what a body can hold.
+fn rich() -> Vec<u8> {
+    let bytes = document(
+        "# Title\n\nSome **bold** and [linked](https://example.com) words\n\nsee here\n\n1. First\n   1. Sub\n2. Second\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\nWide \u{1F469}\u{200D}\u{1F4BB} text",
+    );
+    let b = ids(&bytes);
+    let edited = run(
+        &bytes,
+        json!([
+            {"op": "add_footnote", "block": b[2], "find": "see", "text": "The note."},
+            {"op": "add_comment", "block": b[2], "find": "here", "text": "Where?"},
+            {"op": "reply_comment", "comment": "0", "text": "There."},
+            {"op": "resolve_comment", "comment": "0"},
+            {"op": "insert", "after": b[7], "blocks": [{"type": "section_break", "page": {"orientation": "landscape"}}]},
+            {"op": "insert", "after": b[2], "blocks": [{"type": "image", "path": "dot.png", "alt": "Dot"}]},
+        ]),
+    );
+    let xml = body_xml(&edited.bytes);
+    let inner = &xml[xml.find('>').unwrap() + 1..xml.rfind("<w:sectPr").unwrap()];
+    let page = [
+        words("Page "),
+        field_mark("begin"),
+        r#"<w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>"#.into(),
+        field_mark("separate"),
+        words("12"),
+        field_mark("end"),
+        r#"<w:bookmarkStart w:id="70" w:name="mark"/>"#.into(),
+        words(" of many"),
+        r#"<w:bookmarkEnd w:id="70"/>"#.into(),
+    ];
+    let page = para(&page.concat());
+    let control = para(&words("in a control"));
+    let control = format!("<w:sdt><w:sdtPr/><w:sdtContent>{control}</w:sdtContent></w:sdt>");
+    let last = para(&words("Last one"));
+    with_body(&edited.bytes, &format!("{inner}{page}{control}{last}"))
+}
+
+#[test]
+fn a_cut_and_paste_brings_everything_back() {
+    let bytes = rich();
+    let threads = |s: &Session| -> Vec<_> {
+        let all = s.comments().into_iter();
+        all.map(|c| (c.id, c.parent, c.text, c.resolved)).collect()
+    };
+    for tracked in [false, true] {
+        let mut s = Session::open(&bytes, "Ada").unwrap();
+        s.set_tracking(tracked).unwrap();
+        let (before, shown, comments) = (body(&s), text(&s), threads(&s));
+        let end = s.paras.iter().position(|p| p.text.starts_with("Wide"));
+        let end = end.unwrap();
+        select(&mut s, (1, 0), (end, 4));
+        let clip = s.cut().unwrap().unwrap();
+        let cut = body(&s);
+        s.undo().unwrap();
+        assert_eq!(body(&s), before);
+        s.redo().unwrap();
+        assert_eq!(body(&s), cut);
+        s.paste(&clip).unwrap();
+        if tracked {
+            s.settle_changes(true, Vec::new()).unwrap();
+        }
+        assert_eq!(text(&s), shown);
+        let now = Docx::open(&save(s.snapshot()).unwrap()).unwrap();
+        let xml = now.xml(&now.main).outer(now.body());
+        for tag in [
+            "<w:drawing",
+            "<w:footnoteReference",
+            "<w:tbl>",
+            "<w:hyperlink",
+            "<w:sectPr",
+        ] {
+            let count = |xml: &str| xml.matches(tag).count();
+            assert_eq!(count(&xml), count(&before), "{tag} tracked {tracked}");
+        }
+        assert_eq!(threads(&s), comments);
+        // With tracking on, a comment stays with the text it was on.
+        let quote = if tracked { "" } else { "here" };
+        assert_eq!(s.comments()[0].quote, quote);
+        // Another paste has a note and a picture of its own.
+        s.paste(&clip).unwrap();
+        save(s.snapshot()).unwrap();
+        assert_eq!(body(&s).matches("<w:footnoteReference").count(), 2);
+    }
+}
+
+#[test]
+fn a_picture_alone_can_be_cut_and_pasted() {
+    let mut s = Session::open(&rich(), "Ada").unwrap();
+    let pictures = |s: &Session| body(s).matches("<w:drawing").count();
+    let at = s.paras.iter().position(|p| p.text == "\u{fffc}").unwrap();
+    select(&mut s, (at, 0), (at, 3));
+    let clip = s.cut().unwrap().unwrap();
+    assert!(
+        !clip.text().is_empty(),
+        "the clipboard has to hold something"
+    );
+    assert_eq!(pictures(&s), 0);
+    s.go(Motion::Document(Side::Forward), false);
+    s.paste(&clip).unwrap();
+    assert_eq!(pictures(&s), 1);
+    assert_eq!(s.paragraph(), "Last one\u{fffc}");
+}
+
+#[test]
+fn enter_and_backspace_leave_no_tracked_change() {
+    let inner = [para(&words("Hello world")), para(&words("last"))].concat();
+    let mut s = Session::open(&with_body(&document("x"), &inner), "Ada").unwrap();
+    s.set_tracking(true).unwrap();
+    select(&mut s, (0, 6), (0, 6));
+    s.enter().unwrap();
+    s.delete(Side::Back, false).unwrap();
+    assert!(s.changes().is_empty());
+    assert_eq!(text(&s), "Hello world\n\nlast");
+}
+
+#[test]
+fn a_selection_over_a_section_break_or_a_tracked_table_can_be_deleted() {
+    let bytes = document("one\n\ntwo\n\nthree");
+    let b = ids(&bytes);
+    let wide = json!([{"op": "insert", "after": b[0], "blocks": [{"type": "section_break", "page": {"orientation": "landscape"}}]}]);
+    let bytes = run(&bytes, wide).bytes;
+    for tracked in [false, true] {
+        let mut s = Session::open(&bytes, "Ada").unwrap();
+        s.set_tracking(tracked).unwrap();
+        assert_eq!(s.docx().sections().len(), 2);
+        let two = s.paras.iter().position(|p| p.text == "two").unwrap();
+        select(&mut s, (0, 1), (two, 2));
+        s.insert("-").unwrap();
+        if tracked {
+            s.settle_changes(true, Vec::new()).unwrap();
+        }
+        assert_eq!(text(&s), "o-o\n\nthree");
+        assert_eq!(s.docx().sections().len(), 1);
+    }
+
+    let mut s = open("before\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\nafter");
+    let before = text(&s);
+    s.set_tracking(true).unwrap();
+    s.select_all();
+    s.insert("new").unwrap();
+    s.settle_changes(false, Vec::new()).unwrap();
+    assert_eq!(text(&s), before);
+    s.undo().unwrap();
+    s.settle_changes(true, Vec::new()).unwrap();
+    assert_eq!(text(&s), "new");
+}
+
+#[test]
+fn a_table_stays_editable_without_its_first_row() {
+    let mut s = open("| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n\nend");
+    s.edit_table(TableEdit::DeleteRow).unwrap();
+    s.edit_table(TableEdit::DeleteColumn).unwrap();
+    s.edit_table(TableEdit::RowBelow).unwrap();
+    assert_eq!(s.table().map(|t| (t.rows, t.columns)), Some((3, 1)));
+    s.edit_table(TableEdit::DeleteTable).unwrap();
+    assert_eq!(text(&s), "end");
+}
+
+#[test]
+fn tab_changes_only_the_level_of_a_list_item() {
+    let mut s = Session::open(&articles(), "Ada").unwrap();
+    let labels = |s: &Session| -> Vec<Option<String>> {
+        let labels = s.paras.iter().map(|p| p.label.as_ref());
+        labels.map(|l| l.map(|l| l.text.clone())).collect()
+    };
+    let before = labels(&s);
+    assert_eq!(before[3].as_deref(), Some("Article 2"));
+    select(&mut s, (3, 0), (3, 0));
+    s.tab(false).unwrap();
+    assert_ne!(labels(&s)[3], before[3]);
+    assert_eq!(s.paras[3].props.num_id, s.paras[0].props.num_id);
+    s.tab(true).unwrap();
+    assert_eq!(labels(&s), before);
+}
+
+#[test]
+fn replace_all_changes_what_the_search_shows() {
+    let bytes = document("cat one\n\ncat two");
+    let header = json!([{"op": "set_header", "content": {"left": "cat header"}}]);
+    let mut s = Session::open(&run(&bytes, header).bytes, "Ada").unwrap();
+    assert_eq!(s.matches("cat").len(), 2);
+    assert_eq!(s.replace_all("cat", "dog").unwrap(), 2);
+    assert_eq!(text(&s), "dog one\n\ndog two");
+    let part = s.docx().sections()[0]
+        .headers
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    let header = s.docx().xml(&part);
+    assert!(header.outer(header.root()).contains("cat header"));
+}
+
+/// The text that is left when every tracked change is accepted.
+fn accepted(session: &Session) -> Vec<String> {
+    let xml = session.docx().xml(&session.docx().main);
+    let in_gone_row = |p: &Para| {
+        let mut rows = xml.ancestors(p.node).filter(|n| xml.is(*n, "tr"));
+        rows.any(|r| xml.path(r, &["trPr", "del"]).is_some())
+    };
+    let (mut out, mut line) = (Vec::new(), String::new());
+    for para in session.paras.iter().filter(|p| !in_gone_row(p)) {
+        line += &para.text;
+        if para.mark_change.as_ref().is_none_or(|c| c.insertion) {
+            out.push(std::mem::take(&mut line));
+        }
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
+    out
+}
+
+/// After any tracked edits, rejecting them all gives back the original, and accepting them all
+/// gives what was on screen.
+#[test]
+fn random_tracked_edits_can_all_be_rejected_or_accepted() {
+    let bytes = rich();
+    let shape = |s: &Session| {
+        let paras = s.paras.iter().map(|p| (p.text.clone(), p.props.clone()));
+        let xml = body(s);
+        let count = |tag: &str| xml.matches(tag).count();
+        let counts = ["<w:tbl>", "<w:tr>", "<w:sectPr", "<w:drawing", "<w:fldChar"].map(count);
+        (paras.collect::<Vec<_>>(), counts)
+    };
+    let mut random = 0x2545_f491_u32;
+    let mut next = |below: usize| {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        random as usize % below
+    };
+    for round in 0..150 {
+        let mut s = Session::open(&bytes, "Ada").unwrap();
+        let original = shape(&s);
+        s.set_tracking(true).unwrap();
+        let mut clip = None;
+        let mut steps = Vec::new();
+        for _ in 0..1 + round % 6 {
+            let first = next(s.paras.len());
+            let mut spot = |para: usize| {
+                let offset = next(s.paras[para].text.len() + 1);
+                let mut spot = place(&s, para, offset);
+                spot.offset = s.snap(&spot);
+                spot
+            };
+            let from = spot(first);
+            let to = spot(s.index[&from.block]);
+            (s.anchor, s.focus) = (from, to);
+            if next(3) == 0 {
+                let para = next(s.paras.len());
+                let offset = next(s.paras[para].text.len() + 1);
+                s.focus = place(&s, para, offset);
+                s.focus.offset = s.snap(&s.focus);
+            }
+            s.moved();
+            let side = [Side::Back, Side::Forward][next(2)];
+            let step = next(10);
+            steps.push((step, s.range()));
+            let done = match step {
+                0 | 1 => s.insert("Q"),
+                2 => s.insert("x\ny\nz"),
+                3 => s.enter(),
+                4 | 5 => s.delete(side, next(2) == 0),
+                6 => s.toggle(Toggle::Bold),
+                7 => s.set_style("Heading 2"),
+                8 => s.cut().map(|c| clip = c.or(clip.take())),
+                _ => clip.as_ref().map_or(Ok(()), |c| s.paste(c)),
+            };
+            drop(done);
+        }
+        if s.changes().is_empty() {
+            continue;
+        }
+        let edited = accepted(&s);
+        s.settle_changes(false, Vec::new()).unwrap();
+        assert_eq!(shape(&s), original, "reject {steps:?}");
+        s.undo().unwrap();
+        s.settle_changes(true, Vec::new()).unwrap();
+        let now: Vec<String> = s.paras.iter().map(|p| p.text.clone()).collect();
+        assert_eq!(now, edited, "accept {steps:?}");
+        assert!(s.changes().is_empty());
     }
 }

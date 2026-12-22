@@ -76,10 +76,12 @@ impl WordPreview {
         Self::with_note(bytes, None)
     }
 
-    /// Opens an .rtf or .odt file with its basic formatting. `None` for any other format.
+    /// Opens a .doc, .rtf, or .odt file. `None` for any other format.
     pub fn open_converted(bytes: &[u8]) -> Option<Result<Self, String>> {
         let converted = cowork_office::docs::to_docx(bytes)?;
-        Some(converted.and_then(|c| Self::with_note(&c.bytes, c.notes.into_iter().next())))
+        Some(converted.and_then(|c| {
+            Self::with_note(&c.bytes, (!c.notes.is_empty()).then(|| c.notes.join(" ")))
+        }))
     }
 
     fn with_note(bytes: &[u8], note: Option<String>) -> Result<Self, String> {

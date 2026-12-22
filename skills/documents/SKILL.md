@@ -1,6 +1,6 @@
 ---
 name: documents
-description: Use when a Word document (.docx, .docm) is the input or the result, or when a .doc, .rtf, or .odt file has to be read. Read, summarize, or review a document; write a report, memo, letter, proposal, resume, or contract; edit text, headings, lists, tables, pictures, headers, footers, or page setup; add comments; make, accept, or reject tracked changes.
+description: Use when a Word document (.docx, .docm) is the input or the result, or when a .doc, .rtf, or .odt file has to be read, changed, or made into a .docx or PDF. Read, summarize, or review a document; write a report, memo, letter, proposal, resume, or contract; edit text, headings, lists, tables, pictures, headers, footers, or page setup; add comments; make, accept, or reject tracked changes.
 ---
 
 # Word documents
@@ -27,7 +27,7 @@ doc_read {"file": "report.docx", "start": 1, "count": 5, "comments": true, "chan
 doc_render {"file": "report.docx", "pages": "1-2"}
 ```
 
-- `doc_read` returns only the text of a .doc, .rtf, or .odt file. `doc_render` and `office_to_pdf` also show .rtf and .odt files with their basic formatting, but not .doc files. `doc_edit` changes none of these: make a .docx with `doc_create`.
+- `doc_read`, `doc_render`, and `office_to_pdf` also open .doc, .rtf, and .odt files. `doc_edit` changes them too, but always into a new file: pass `output` with a name that ends in .docx, and tell the user that the original is unchanged. Pass on the notes about what the new file leaves out.
 - Each line starts with the block's number and its id in brackets. Edits take the id, not the number. Ids stay the same after edits, so you do not have to read again to go on.
 - Table lines are `r1 | cell | cell`. The table's id starts with `t`. Rows and columns count from 1.
 - A picture is shown as `[picture 7E9A1C05#1, ...]`. That is its id.

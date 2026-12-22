@@ -1261,6 +1261,7 @@ dependencies = [
  "cowork-config",
  "cowork-protocol",
  "data-encoding",
+ "encoding_rs",
  "flate2",
  "fontdb",
  "harfrust 0.15.0",

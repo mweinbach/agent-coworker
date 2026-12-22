@@ -10,7 +10,7 @@ use cowork_office::docs::create::{self, NewDocument};
 use cowork_office::docs::edit::{self, EditOptions, Edited};
 use cowork_office::docs::layout::{Cache, Options, lay_out};
 use cowork_office::docs::read::{self, ReadOptions};
-use cowork_office::docs::{Docx, open_any, to_text};
+use cowork_office::docs::{open_any, to_docx, to_text};
 use cowork_office::render::PageSelection;
 use serde::Deserialize as _;
 use serde_json::{Map, Value, json};
@@ -95,7 +95,7 @@ impl BuiltinTool for DocReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a Word document (.docx, .docm): its outline, headings, paragraphs, lists, tables, headers and footers, comments, and tracked changes, with the block ids that doc_edit takes. Without a narrowing argument it returns the outline, and the blocks too when the document is short. Also returns the plain text of .doc, .rtf, and .odt files."
+        "Read a Word document (.docx, .docm): its outline, headings, paragraphs, lists, tables, headers and footers, comments, and tracked changes, with the block ids that doc_edit takes. Without a narrowing argument it returns the outline, and the blocks too when the document is short. Also reads .doc, .rtf, and .odt files the same way."
     }
 
     fn input_schema(&self) -> Value {
@@ -141,24 +141,33 @@ impl BuiltinTool for DocReadTool {
         };
         let text = with_file(ctx, &file, move |bytes, path| {
             let name = path.to_string_lossy();
-            if matches!(extension(&name).as_str(), "doc" | "rtf" | "odt") {
-                return plain_text(&bytes, &name, &options);
+            let is_older = is_older(&extension(&name));
+            let (docx, notes) = match open_any(&bytes) {
+                // One that is too long to open with its formatting can still be read.
+                Err(_) if is_older => return plain_text(&bytes, &name, &options),
+                opened => opened?,
+            };
+            let mut head = String::new();
+            if is_older {
+                head.push_str("This file stays as it is: doc_edit saves changes as a new .docx.\n");
             }
-            let docx = Docx::open(&bytes)?;
+            for note in notes {
+                head.push_str(&format!("Note: {note}\n"));
+            }
             let narrowed = options.block.is_some()
                 || options.start.is_some()
                 || options.count.is_some()
                 || options.pages.is_some();
             if narrowed {
-                return read::blocks(&docx, &options);
+                return Ok(head + &read::blocks(&docx, &options)?);
             }
             let outline = read::outline(&docx)?;
             let blocks = read::blocks(&docx, &options)?;
             Ok(if blocks.len() <= SHORT_DOCUMENT {
-                format!("{outline}\n{blocks}")
+                format!("{head}{outline}\n{blocks}")
             } else {
                 format!(
-                    "{outline}\nThe document is too long to show here. Pass block (a heading), pages, or start and count to read its blocks."
+                    "{head}{outline}\nThe document is too long to show here. Pass block (a heading), pages, or start and count to read its blocks."
                 )
             })
         })
@@ -167,7 +176,12 @@ impl BuiltinTool for DocReadTool {
     }
 }
 
-/// Lines of a format that has no block ids.
+/// Formats that are read as if they were a .docx, and never written.
+fn is_older(extension: &str) -> bool {
+    matches!(extension, "doc" | "rtf" | "odt")
+}
+
+/// Lines of a file that has no block ids.
 fn plain_text(bytes: &[u8], name: &str, options: &ReadOptions) -> Result<String, String> {
     let text = to_text(bytes, name)?;
     let lines: Vec<&str> = text.lines().collect();
@@ -186,7 +200,7 @@ fn plain_text(bytes: &[u8], name: &str, options: &ReadOptions) -> Result<String,
         last += 1;
     }
     let mut head = format!(
-        "Text only: this format can be read but not edited. Lines {}-{last} of {}.",
+        "Text only: this file can't be opened with its blocks, or edited. Lines {}-{last} of {}.",
         (first + 1).min(lines.len()),
         lines.len()
     );
@@ -250,7 +264,7 @@ impl BuiltinTool for DocEditTool {
     }
 
     fn description(&self) -> &str {
-        "Edit a Word document (.docx, .docm): change, insert, move, or delete paragraphs, headings, lists, tables, and pictures; find and replace; formatting and styles; page setup, headers, footers, and page numbers; table of contents; footnotes; comments; and tracked changes (make, accept, reject). Get block ids from doc_read first. Operations run in order, and nothing is saved if one fails. Everything else in the file stays as it was. Check the result with doc_render."
+        "Edit a Word document (.docx, .docm; .doc, .rtf, and .odt are saved as a new .docx): change, insert, move, or delete paragraphs, headings, lists, tables, and pictures; find and replace; formatting and styles; page setup, headers, footers, and page numbers; table of contents; footnotes; comments; and tracked changes (make, accept, reject). Get block ids from doc_read first. Operations run in order, and nothing is saved if one fails. Everything else in the file stays as it was. Check the result with doc_render."
     }
 
     fn input_schema(&self) -> Value {
@@ -258,7 +272,7 @@ impl BuiltinTool for DocEditTool {
             "type": "object",
             "properties": {
                 "file": { "type": "string", "description": "Path to the document." },
-                "output": { "type": "string", "description": "Path for the edited copy. It must not exist yet. Pass this or in_place." },
+                "output": { "type": "string", "description": "Path for the edited copy. It must not exist yet. Pass this or in_place. For a .doc, .rtf, or .odt file, pass this with a name that ends in .docx." },
                 "in_place": { "type": "boolean", "description": "Change the file itself." },
                 "operations": {
                     "type": "array",
@@ -282,24 +296,42 @@ impl BuiltinTool for DocEditTool {
         let file = required_str(&args, "file")?.to_owned();
         let target = Target::from_args(&args)?;
         let kind = extension(&file);
-        if !matches!(kind.as_str(), "docx" | "docm" | "dotx" | "dotm") {
+        let is_older = is_older(&kind);
+        if !is_older && !matches!(kind.as_str(), "docx" | "docm" | "dotx" | "dotm") {
             return Err(invalid(
-                "doc_edit changes .docx and .docm files. To change another format, read it with doc_read and make a .docx with doc_create.",
+                "doc_edit changes .docx, .docm, .doc, .rtf, and .odt files.",
             ));
         }
-        if let Target::New(output) = &target
-            && extension(output) != kind
-        {
-            return Err(invalid(format!(
-                "'output' must end in .{kind}, like the file."
-            )));
+        match &target {
+            Target::New(output) if is_older && extension(output) != "docx" => {
+                return Err(invalid("'output' must end in .docx."));
+            }
+            Target::New(output) if !is_older && extension(output) != kind => {
+                return Err(invalid(format!(
+                    "'output' must end in .{kind}, like the file."
+                )));
+            }
+            Target::InPlace if is_older => {
+                return Err(invalid(format!(
+                    "A .{kind} file can't be changed itself. Pass 'output' with a new name that ends in .docx."
+                )));
+            }
+            _ => {}
         }
         let ops = args.get("operations").unwrap_or(&Value::Null);
         let ops = edit::read_ops(ops).map_err(ToolError::InvalidArguments)?;
         let options = edit_options(ctx, &args, edit::op_images(&ops)).await?;
         let (path, answer) = write_file(ctx, &file, target, move |bytes, _| {
+            let (bytes, notes) = match to_docx(&bytes) {
+                Some(converted) if is_older => converted.map(|c| (c.bytes, c.notes))?,
+                _ => (bytes, Vec::new()),
+            };
             let edited = edit::apply(&bytes, &ops, options)?;
-            let answer = report(&edited);
+            let mut answer = String::new();
+            for note in notes {
+                answer.push_str(&format!("Note: {note}\n"));
+            }
+            answer.push_str(&report(&edited));
             Ok((edited.bytes, answer))
         })
         .await?;
@@ -379,7 +411,7 @@ impl BuiltinTool for DocRenderTool {
     }
 
     fn description(&self) -> &str {
-        "Show pages of a Word document (.docx, .docm) as pictures, to check layout, page breaks, tables, and pictures. Also shows .rtf and .odt files with their basic formatting. At most 8 pages per call."
+        "Show pages of a Word document (.docx, .docm) as pictures, to check layout, page breaks, tables, and pictures. Also shows .doc, .rtf, and .odt files. At most 8 pages per call."
     }
 
     fn input_schema(&self) -> Value {

@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use cowork_config::{ConfigError, with_file_lock_sync};
+use cowork_office::docs::is_convertible;
 use cowork_office::slides::Deck;
 use cowork_protocol::office::{OfficeContent, OfficeSaveParams, OfficeSnapshot};
 use data_encoding::BASE64;
@@ -84,6 +85,11 @@ fn document_kind(path: &Path) -> Result<&'static str, OfficeError> {
     }
 }
 
+/// Word formats that the editor opens as a .docx, and that are never written back.
+fn is_older_word(path: &Path) -> bool {
+    matches!(extension(path).as_str(), "doc" | "rtf" | "odt")
+}
+
 fn read_archive(root: &Path, path: &Path) -> Result<(Vec<u8>, FileChangeVersion), OfficeError> {
     revalidate_existing_workspace_file(root, path)?;
     if fs::symlink_metadata(path)
@@ -133,7 +139,8 @@ fn decode(bytes: &[u8], kind: &str) -> Result<OfficeContent, OfficeError> {
 }
 
 /// Opens the file to check it, and describes it for an editor that holds the whole file. A file
-/// that could not be saved after an edit is refused here, before anyone works on it.
+/// that could not be saved after an edit is refused here, before anyone works on it. An older
+/// Word format is made into a .docx by the editor, which also tells people what is left out.
 fn whole_file(bytes: &[u8], kind: &str) -> Result<OfficeContent, OfficeError> {
     let page_count = if kind == "slides" {
         Deck::open(bytes).and_then(|deck| {
@@ -186,13 +193,27 @@ pub fn open(
     include_file: bool,
 ) -> Result<OfficeSnapshot, OfficeError> {
     let (root, path) = resolve_existing_workspace_file(cwd, requested_path)?;
-    let kind = document_kind(&path)?;
+    let is_older = include_file && is_older_word(&path);
+    let kind = if is_older {
+        "word"
+    } else {
+        document_kind(&path)?
+    };
     let (bytes, version) = read_archive(&root, &path)?;
     let (content, file) = if include_file {
         if bytes.len() > MAX_INLINE_FILE_BYTES {
             return Err(OfficeError::too_large());
         }
-        (whole_file(&bytes, kind)?, Some(BASE64.encode(&bytes)))
+        let content = if is_older && is_convertible(&bytes) {
+            OfficeContent {
+                kind: kind.to_owned(),
+                page_count: 1,
+                blocks: Vec::new(),
+            }
+        } else {
+            whole_file(&bytes, kind)?
+        };
+        (content, Some(BASE64.encode(&bytes)))
     } else {
         (decode(&bytes, kind)?, None)
     };
@@ -213,6 +234,15 @@ fn copy_destination(
     is_whole: bool,
 ) -> Result<(PathBuf, PathBuf), OfficeError> {
     let (root, path) = resolve_new_workspace_file(cwd, target)?;
+    if is_whole && is_older_word(source) {
+        if extension(&path) == "docx" {
+            return Ok((root, path));
+        }
+        return Err(OfficeError::new(
+            "unsupported_format",
+            "Choose a name that ends in .docx.",
+        ));
+    }
     let kind = document_kind(source)?;
     let same = if is_whole && kind == "slides" {
         document_kind(&path)? == kind
@@ -237,7 +267,7 @@ fn save_copy(
     file: &str,
 ) -> Result<OfficeSnapshot, OfficeError> {
     let (root, destination) = copy_destination(cwd, target, source, true)?;
-    let (bytes, content) = received_file(file, document_kind(source)?, &destination, true)?;
+    let (bytes, content) = received_file(file, document_kind(&destination)?, &destination, true)?;
     let version = create_file_atomically(&root, target, &destination, &bytes)?;
     Ok(OfficeSnapshot {
         ok: true,
@@ -264,6 +294,12 @@ pub fn save(
         return save_copy(cwd, Path::new(&req.path), target, file);
     }
     let (root, source) = resolve_existing_workspace_file(cwd, &req.path)?;
+    if is_older_word(&source) {
+        return Err(OfficeError::new(
+            "unsupported_format",
+            "This file stays as it is. Save your changes as a new .docx file.",
+        ));
+    }
     let kind = document_kind(&source)?;
     let destination = match &req.save_as {
         Some(target) => copy_destination(&root, target, &source, false)?.1,
@@ -387,6 +423,47 @@ mod tests {
                 assert_eq!(fs::read(cwd.join(&changed)).unwrap(), edited);
             }
         }
+    }
+
+    #[test]
+    fn an_older_word_file_is_saved_as_a_new_docx() {
+        let (_dir, cwd, service) = workspace();
+        let edited = BASE64.encode(&fs::read(cwd.join("a.docx")).unwrap());
+        let source = br"{\rtf1 Words\par}";
+        fs::write(cwd.join("Plan.rtf"), source).unwrap();
+        let opened = open(&cwd, "Plan.rtf", true).unwrap();
+        assert_eq!(opened.content.kind, "word");
+        assert_eq!(opened.file, Some(BASE64.encode(source)));
+        assert!(open(&cwd, "Plan.rtf", false).is_err());
+
+        let save_to = |target: Option<&str>| {
+            let request = OfficeSaveParams {
+                cwd: None,
+                path: "Plan.rtf".into(),
+                expected_file_version: opened.version.clone(),
+                changes: Vec::new(),
+                slide_order: None,
+                save_as: target.map(Into::into),
+                file: Some(edited.clone()),
+            };
+            save(&service, &cwd, &request)
+        };
+        // Neither the old file nor another one under an old name gets the new contents.
+        for target in [None, Some("Copy.rtf"), Some("Copy.doc"), Some("Copy.docm")] {
+            assert_eq!(save_to(target).unwrap_err().kind, "unsupported_format");
+        }
+        assert!(
+            save_to(Some("Plan.docx"))
+                .unwrap()
+                .path
+                .ends_with("Plan.docx")
+        );
+        assert_eq!(save_to(Some("Plan.docx")).unwrap_err().kind, "conflict");
+        assert_eq!(fs::read(cwd.join("Plan.rtf")).unwrap(), source);
+        Docx::open(&fs::read(cwd.join("Plan.docx")).unwrap()).unwrap();
+
+        fs::write(cwd.join("bad.doc"), b"not a document").unwrap();
+        assert_eq!(open(&cwd, "bad.doc", true).unwrap_err().kind, "parse_error");
     }
 
     #[test]

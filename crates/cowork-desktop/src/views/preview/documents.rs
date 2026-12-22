@@ -325,11 +325,11 @@ mod tests {
     }
 
     #[test]
-    fn rich_text_shows_as_pages_that_cannot_be_edited() {
+    fn rich_text_shows_as_pages() {
         let source = br"{\rtf1{\b Budget}\par Profit{\pict\wmetafile8 00}\par}";
         let preview = read_file("budget.rtf", source, DEFAULT_PREVIEW_MAX_BYTES);
         assert_eq!(preview.error, None);
-        assert!(!super::super::office::editable(&preview));
+        assert!(super::super::office::editable(&preview));
         let mut rt = runtime(preview);
         rt.frame(0.016);
         rt.frame(0.032);
@@ -352,7 +352,7 @@ mod tests {
         assert!(!note(&rt), "the note can be closed");
 
         let old = read_file("old.doc", b"Not a Word file", DEFAULT_PREVIEW_MAX_BYTES);
-        assert!(old.image.is_none());
+        assert!(old.image.is_none() && !super::super::office::editable(&old));
     }
 
     #[test]

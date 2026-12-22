@@ -74,6 +74,22 @@ fn no_paragraph_leaves_one_line_alone() {
 }
 
 #[test]
+fn short_text_in_columns_starts_in_the_first_one() {
+    let columns = r#"<w:p><w:pPr><w:sectPr><w:type w:val="continuous"/><w:cols w:num="2" w:space="720"/></w:sectPr></w:pPr><w:r><w:t>Right</w:t></w:r></w:p>"#;
+    let one = r#"<w:pPr><w:sectPr><w:type w:val="continuous"/></w:sectPr></w:pPr>"#;
+    // Text after the columns makes them come out even. At the top of a page they always start right.
+    let body = format!(
+        r#"<w:p>{one}<w:r><w:t>Before</w:t></w:r></w:p><w:p><w:r><w:t>Left</w:t></w:r></w:p>{columns}<w:p>{one}<w:r><w:t>After</w:t></w:r></w:p>"#
+    );
+    let placed = lay(&with_body(&body));
+    let lines = &placed.pages[0].lines;
+    let (left, right) = (&lines[1].rect, &lines[2].rect);
+    assert!(left.x < 100.0, "{left:?}");
+    assert!(right.x > left.x + 100.0, "{right:?}");
+    assert!((right.y - left.y).abs() < 1.0);
+}
+
+#[test]
 fn table_headings_repeat_on_every_page() {
     let rows: String = (0..90).map(|n| format!("| row {n} | {n} |\n")).collect();
     let bytes = document(&format!("| Name | Number |\n|---|---|\n{rows}"));

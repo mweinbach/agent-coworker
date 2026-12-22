@@ -1,5 +1,6 @@
 //! Word and PowerPoint editing in the preview pane. The workspace owns the file. It sends the whole
 //! file, the editor changes it in this process, and the workspace takes the edited file back.
+mod older;
 mod slides;
 #[cfg(test)]
 mod tests;
@@ -10,6 +11,7 @@ use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use cowork_office::docs::session::{self, Session};
+use cowork_office::docs::to_docx;
 use cowork_office::slides::{Deck, SlideRef};
 use cowork_protocol::file_change::FileChangeVersion;
 use cowork_protocol::office::{OfficeSaveParams, OfficeSnapshot};
@@ -23,7 +25,8 @@ use crate::actions::{Action, ChatAction, NativeAction, ShellAction};
 use crate::native::dialogs::build_save_canvas_dialog;
 use crate::router::ViewId;
 use crate::state::{
-    AppState, FilePreviewState, NotificationRecord, NotificationTone, is_presentation_preview_path,
+    AppState, FilePreviewState, NotificationRecord, NotificationTone, PreviewImage,
+    is_presentation_preview_path,
 };
 use crate::theme::ThemeTokens;
 use crate::views::preview::pdf::waker_for;
@@ -47,7 +50,8 @@ const MAX_FILE_BYTES: usize = 28 * 1024 * 1024;
 
 /// A file that was opened in the background.
 enum Opened {
-    Word(Box<Session>),
+    /// With what was left out of a file of an older format.
+    Word(Box<Session>, Vec<String>),
     Slides(Deck, Vec<SlideRef>),
 }
 
@@ -84,6 +88,10 @@ pub(crate) struct OfficeEditor {
     looking: Option<u64>,
     /// The newer version of the file, while it is being opened.
     newer: Option<(FileChangeVersion, Receiver<Result<Opened, String>>)>,
+    /// What the .docx made from an older format leaves out.
+    left_out: Vec<String>,
+    /// Which name next to an older file is being saved to, or 0 for a name someone chose.
+    beside: u32,
     /// What happened last, such as "Saved", until the next edit.
     outcome: &'static str,
 }
@@ -166,7 +174,10 @@ fn is_deck(path: &str) -> bool {
 }
 
 pub(crate) fn editable(p: &FilePreviewState) -> bool {
+    // One that only shows as text, or not at all, can't be edited.
+    let has_pages = matches!(p.image, Some(PreviewImage::Word(_)));
     is_word(&p.path)
+        || (older::is_older(&p.path) && (has_pages || p.truncated))
         || is_deck(&p.path)
         || (!p.is_binary
             && p.content.is_some()
@@ -181,7 +192,7 @@ pub(crate) fn start(s: &mut AppState) {
     let workspace_id = p.workspace_id.clone();
     let path = p.path.clone();
     let slides = is_deck(&path);
-    if !is_word(&path) && !slides {
+    if !is_word(&path) && !older::is_older(&path) && !slides {
         s.dispatch(Action::Chat(ChatAction::OpenCanvasDocument {
             workspace_id,
             path,
@@ -223,14 +234,23 @@ pub(crate) fn play(s: &mut AppState, shape: &str) {
 }
 
 fn save(s: &mut AppState, save_as: Option<String>) {
+    let Some(e) = s.preview_ui.office.as_deref_mut() else {
+        return;
+    };
+    if e.busy() || e.version.is_none() || (save_as.is_none() && !e.dirty()) {
+        return;
+    }
+    e.beside = u32::from(save_as.is_none() && older::is_older(&e.path));
+    let save_as = save_as.or_else(|| (e.beside > 0).then(|| older::beside(&e.path, e.beside)));
+    pack(s, save_as);
+}
+
+/// Packs the edited file on a worker, and typing can go on. [`poll`] sends the result.
+fn pack(s: &mut AppState, save_as: Option<String>) {
     let (now, waker) = (s.scene_mode, waker_for(s));
     let Some(e) = s.preview_ui.office.as_deref_mut() else {
         return;
     };
-    let dirty = e.dirty();
-    if e.busy() || e.version.is_none() || (save_as.is_none() && !dirty) {
-        return;
-    }
     type Pack = Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>;
     let pack: Pack = if let Some(deck) = e.deck.as_deref_mut() {
         let deck = deck.snapshot();
@@ -242,7 +262,6 @@ fn save(s: &mut AppState, save_as: Option<String>) {
     } else {
         return;
     };
-    // Packing runs on a worker, and typing can go on. [`poll`] sends the result.
     e.encoding = Some(Encoding {
         save_as,
         file: Some(background(now, waker, move || {
@@ -327,7 +346,10 @@ fn renew(s: &mut AppState, tx: &mut Tx) -> bool {
     };
     let opened = opened.unwrap_or_else(|()| Err("Could not open this document.".into()));
     let shown = match (opened, e.word.as_deref_mut(), e.deck.as_deref_mut()) {
-        (Ok(Opened::Word(session)), Some(word), _) => word.renew(*session),
+        (Ok(Opened::Word(session, left_out)), Some(word), _) => {
+            e.left_out = left_out;
+            word.renew(*session)
+        }
         (Ok(Opened::Slides(deck, slides)), _, Some(open)) => {
             open.renew(deck, slides);
             Ok(())
@@ -365,7 +387,10 @@ fn open_file(file: &str, is_deck: bool) -> Result<Opened, String> {
         .iter()
         .find_map(|name| std::env::var(name).ok())
         .unwrap_or_else(|| "Cowork".into());
-    Session::open(&bytes, &author).map(|s| Opened::Word(Box::new(s)))
+    let converted = to_docx(&bytes).transpose()?;
+    let (bytes, left_out) = converted.map_or((bytes, Vec::new()), |c| (c.bytes, c.notes));
+    let session = Session::open(&bytes, &author)?;
+    Ok(Opened::Word(Box::new(session), left_out))
 }
 
 /// Shows a file that was opened in the background. Returns whether one was ready.
@@ -377,7 +402,10 @@ fn finish_opening(s: &mut AppState) -> bool {
         return false;
     };
     match opened.unwrap_or_else(|()| Err("Could not open this document.".into())) {
-        Ok(Opened::Word(session)) => e.word = Some(word::Word::editor(*session)),
+        Ok(Opened::Word(session, left_out)) => {
+            e.left_out = left_out;
+            e.word = Some(word::Word::editor(*session));
+        }
         Ok(Opened::Slides(deck, slides)) => {
             e.deck = Some(Box::new(slides::DeckEditor::new(deck, slides, e.page)));
             let play = e.play.take();
@@ -434,6 +462,12 @@ fn save_as(s: &mut AppState, tx: &mut Tx) {
     let workspace = e.workspace.clone();
     let mut opts = build_save_canvas_dialog(Path::new(&source));
     opts.title = "Save a copy in this workspace".into();
+    if older::is_older(&source) {
+        let name = older::beside(&source, 1);
+        opts.file_name = Path::new(&name)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+    }
     tx.save_file(opts, move |s: &mut AppState, result, _| {
         let Some(e) = s
             .preview_ui
@@ -588,6 +622,15 @@ impl AppState {
             return true;
         };
         e.pending = None;
+        // The name next to an older file is taken, so its edits go under the next one.
+        let taken = method == SAVE
+            && result.is_ok_and(|v| v["ok"] == false && v["error"]["kind"] == "conflict");
+        if taken && let Some(number) = older::next_name(e) {
+            e.beside = number;
+            let name = older::beside(&e.path, number);
+            pack(self, Some(name));
+            return true;
+        }
         let parsed = result.and_then(|v| {
             if v["ok"] != true {
                 if let Some(kind) = v["error"]["kind"].as_str() {
@@ -613,6 +656,7 @@ impl AppState {
         };
         let saved = method == SAVE;
         let path = snapshot.path.clone();
+        let was_older = older::is_older(&e.path);
         if saved && path != e.path {
             e.path = path.clone();
             if let Some(p) = self.active_file_preview.as_mut() {
@@ -633,7 +677,11 @@ impl AppState {
             e.opening = Some(background(now, waker, move || open_file(&file, is_deck)));
             return true;
         }
-        e.outcome = "Saved";
+        e.outcome = if was_older {
+            "Saved as a new Word file"
+        } else {
+            "Saved"
+        };
         if let Some(word) = e.word.as_deref_mut() {
             word.session_mut().mark_saved(e.sent);
         }

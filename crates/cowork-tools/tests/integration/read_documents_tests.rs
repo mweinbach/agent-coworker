@@ -196,6 +196,49 @@ async fn read_returns_office_text_with_paging_and_names_the_richer_tools() {
     assert!(old.contains("Old words"), "{old}");
 }
 
+/// The older Word formats have the same tools as a .docx. Only the new file is written.
+#[tokio::test]
+async fn an_older_word_file_is_edited_into_a_new_docx() {
+    let f = fixture();
+    let old = include_bytes!("../../../cowork-office/tests/fixtures/made-by-textutil.doc");
+    fs::write(f.ws.join("old.doc"), old).unwrap();
+    let read = f
+        .run("doc_read", json!({ "file": "old.doc" }))
+        .await
+        .unwrap();
+    assert!(read.contains("saves changes as a new .docx"), "{read}");
+    let line = read.lines().find(|l| l.contains("[")).unwrap();
+    let id = line.split(['[', ']']).nth(1).unwrap();
+    let edit = |more: Value| {
+        let mut args = json!({ "file": "old.doc", "operations": [
+            { "op": "set_text", "block": id, "text": "A new title" }
+        ] });
+        args.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        args
+    };
+    for more in [json!({ "in_place": true }), json!({ "output": "new.doc" })] {
+        let error = f.run("doc_edit", edit(more)).await.unwrap_err();
+        assert!(error.to_string().contains(".docx"), "{error}");
+    }
+    let output = json!({ "output": "new.docx" });
+    f.run("doc_edit", edit(output)).await.unwrap();
+    let new = f
+        .run("doc_read", json!({ "file": "new.docx" }))
+        .await
+        .unwrap();
+    assert!(new.contains("A new title"), "{new}");
+    assert_eq!(fs::read(f.ws.join("old.doc")).unwrap(), old);
+    f.run(
+        "office_to_pdf",
+        json!({ "file": "old.doc", "output": "old.pdf" }),
+    )
+    .await
+    .unwrap();
+    assert!(fs::read(f.ws.join("old.pdf")).unwrap().starts_with(b"%PDF"));
+}
+
 #[tokio::test]
 async fn read_returns_pdf_text_by_page_and_points_scans_to_ocr() {
     let f = fixture();

@@ -17,6 +17,7 @@ pub mod mcp_host;
 pub mod mcp_tools;
 pub mod memory;
 pub mod mutation;
+pub mod office_tools;
 pub mod overflow;
 pub mod pdf_tools;
 pub mod search_tools;

@@ -24,6 +24,7 @@ use crate::mcp_tools::{
     SearchableToolEntry, mcp_access_enabled, score_and_paginate_tools_with_options,
 };
 use crate::memory::{ManageMemoryTool, MemoryTool, ReadPastConversationTool, RecallMemoryTool};
+use crate::office_tools::all_office_tools;
 use crate::pdf_tools::all_pdf_tools;
 use crate::search_tools::{GlobTool, GrepTool};
 use crate::task_tools::{CreateTaskTool, ReviewTaskTool, TaskUpdateTool};
@@ -79,6 +80,9 @@ pub fn create_builtin_tools(ctx: &ToolExecutionContext) -> ToolMap {
     register(Arc::new(HtmlRenderTool));
     for pdf_tool in all_pdf_tools() {
         register(pdf_tool);
+    }
+    for tool in all_office_tools() {
+        register(tool);
     }
     register(Arc::new(GlobTool));
     register(Arc::new(GrepTool));

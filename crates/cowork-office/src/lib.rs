@@ -1,8 +1,15 @@
-//! Native Rust OOXML (`.docx`, `.pptx`, `.xlsx`) archive guard, snapshot extractors, and spreadsheet engine.
+//! Native Word, Excel, and PowerPoint support shared by the server, agent tools, and desktop app.
+//!
+//! Nothing here starts another program. Archives are opened through [`zip_guard`], which bounds
+//! entry counts and sizes, and [`render`] lays out and draws pages without an Office install.
 
+pub mod docs;
 pub mod docx;
 pub mod office_edit;
 pub mod pptx;
+pub mod render;
+pub mod sheets;
+pub mod slides;
 pub mod spreadsheet;
 pub mod xlsx;
 pub mod zip_guard;
@@ -45,3 +52,8 @@ pub use zip_guard::{
     read_zip_text, relationship_part_path, resolve_relationship_target, try_read_zip_text,
     validate_zip_entry_name,
 };
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(bytes))
+}

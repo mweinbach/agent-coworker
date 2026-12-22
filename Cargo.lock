@@ -1140,6 +1140,7 @@ dependencies = [
  "cowork-env",
  "cowork-inference",
  "cowork-mcp",
+ "cowork-office",
  "cowork-protocol",
  "cowork-providers",
  "cowork-sandbox",
@@ -1237,6 +1238,37 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "cowork-office"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "cowork-config",
+ "cowork-protocol",
+ "data-encoding",
+ "fontdb",
+ "harfrust 0.15.0",
+ "libc",
+ "memmap2",
+ "png",
+ "quick-xml",
+ "regex",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sha2",
+ "similar",
+ "skrifa 0.49.0",
+ "tempfile",
+ "tiny-skia",
+ "ttf-noto-sans",
+ "unicode-bidi",
+ "unicode-linebreak",
+ "uuid",
+ "zip",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1391,6 +1423,7 @@ dependencies = [
  "cowork-inference",
  "cowork-js-vm",
  "cowork-mcp",
+ "cowork-office",
  "cowork-protocol",
  "cowork-sandbox",
  "cowork-storage",
@@ -1893,12 +1926,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "fontconfig-parser"
+version = "0.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371ed091fc542446597d799cc6fe2839f763edd49b89208b4cad2973674452dd"
+dependencies = [
+ "roxmltree",
+]
+
+[[package]]
 name = "fontdb"
 version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2660c5e9157bf76d2db1294e4a9feba604ef610819a3b591088d0d8392a3290f"
 dependencies = [
+ "fontconfig-parser",
  "log",
+ "memmap2",
  "slotmap",
  "tinyvec",
 ]

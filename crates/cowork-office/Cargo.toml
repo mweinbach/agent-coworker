@@ -1,0 +1,41 @@
+[package]
+name = "cowork-office"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish = false
+description = "Native Word, Excel, and PowerPoint reading, editing, and page rendering shared by the server, agent tools, and desktop app."
+
+[lib]
+doctest = false
+
+[dependencies]
+chrono.workspace = true
+cowork-config.workspace = true
+cowork-protocol.workspace = true
+data-encoding.workspace = true
+fontdb = "0.24"
+harfrust = "0.15"
+memmap2 = "0.9"
+png.workspace = true
+quick-xml.workspace = true
+regex.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+similar.workspace = true
+skrifa = "0.49"
+tiny-skia = "0.12"
+ttf-noto-sans = { version = "0.1.2", features = ["bold", "italic", "bold_italic"] }
+unicode-bidi = "0.3"
+unicode-linebreak = "0.1"
+uuid.workspace = true
+zip.workspace = true
+zune-jpeg = "0.5"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

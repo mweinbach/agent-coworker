@@ -18,6 +18,7 @@
 pub mod error;
 pub mod feature_flags;
 pub mod file_lock;
+pub mod lexical_gate;
 pub mod lmstudio;
 pub mod merge;
 pub mod migration;

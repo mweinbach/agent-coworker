@@ -8,6 +8,7 @@ members = [
   "crates/cowork-providers",
   "crates/cowork-sandbox",
   "crates/cowork-env",
+  "crates/cowork-office",
   "crates/cowork-tools",
   "crates/cowork-visualization",
   "crates/cowork-mcp",
@@ -102,6 +103,10 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.resvg]
 opt-level = 2
+[profile.dev.package.fontdb]
+opt-level = 2
+[profile.dev.package.unicode-linebreak]
+opt-level = 2
 [profile.dev.package.tiny-skia]
 opt-level = 2
 [profile.dev.package.tiny-skia-path]
@@ -150,6 +155,7 @@ cowork-providers = { path = "crates/cowork-providers" }
 cowork-js-vm = { path = "crates/cowork-js-vm" }
 cowork-mcp = { path = "crates/cowork-mcp" }
 cowork-visualization = { path = "crates/cowork-visualization" }
+cowork-office = { path = "crates/cowork-office" }
 cowork-tools = { path = "crates/cowork-tools" }
 cowork-harness = { path = "crates/cowork-harness" }
 cowork-server = { path = "crates/cowork-server" }

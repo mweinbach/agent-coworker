@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
-use cowork_storage::sha256_hex;
+use crate::sha256_hex;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use regex::Regex;

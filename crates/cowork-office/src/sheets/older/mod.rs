@@ -14,6 +14,7 @@ mod extras;
 mod filters;
 mod formula;
 mod functions;
+mod kinds;
 mod links;
 mod looks;
 mod names;
@@ -33,6 +34,8 @@ mod xlsb;
 
 use std::borrow::Cow;
 
+pub use kinds::{can_hold_macros, fit_file_kind, has_old_name, is_workbook, new_path};
+
 use super::model::FileKind;
 
 const COMPOUND_FILE_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
@@ -49,6 +52,14 @@ pub struct Converted {
     /// What the new workbook leaves out, in plain words.
     pub notes: Vec<String>,
     pub has_macros: bool,
+}
+
+/// Whether a file has one of the older formats, whatever its name says.
+pub fn is_old(bytes: &[u8], file_name: &str) -> bool {
+    matches!(
+        super::kind(bytes, file_name),
+        Ok(FileKind::Xls | FileKind::Xlsb | FileKind::Ods)
+    )
 }
 
 /// Converts a workbook in one of the older formats. None for any other file.

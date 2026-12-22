@@ -50,7 +50,8 @@ pub fn convert(bytes: &[u8], keeps_macros: bool) -> Result<Converted, String> {
         .ok_or("The file has no workbook in it.")?;
     let globals = Globals::read(&main)?;
     let mut book = Book::new();
-    book.set_macros(crate::vba::extract_project(bytes), keeps_macros);
+    let project = crate::vba::extract_project(bytes);
+    book.set_macros(project, crate::vba::is_signed(bytes), keeps_macros);
     build(&main, globals, &mut book)?;
     book.finish()
 }

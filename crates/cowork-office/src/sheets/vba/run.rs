@@ -12,8 +12,9 @@ use super::host::Host;
 use super::machine::{self, Machine, STACK};
 use super::objects;
 use super::parser::parse;
-use super::project::{Module, ModuleKind, Project, is_editable, read_project};
+use super::project::{Module, ModuleKind, Project, read_project};
 use crate::sheets::model::{Area, Workbook};
+use crate::sheets::older::modern;
 
 /// How much a macro may do before it is stopped.
 #[derive(Debug, Clone, Copy)]
@@ -177,11 +178,9 @@ fn run(
 ) -> Result<Outcome, Fault> {
     let project = read_project(bytes).map_err(problem)?;
     let project = project.ok_or_else(|| problem("This file has no macros."))?;
-    if !is_editable(bytes) {
-        return Err(problem(
-            "Macros can only be read in this kind of file. Save it as an Excel macro-enabled workbook (.xlsm) in Excel to run them here.",
-        ));
-    }
+    // A macro works on the converted workbook, and so does what it changes.
+    let (bytes, _) = modern(bytes, file_name).map_err(problem)?;
+    let bytes = &*bytes;
     let list = macros(&project);
     let wanted =
         find_macro(&list, name).ok_or_else(|| problem(format!("There is no macro \"{name}\".")))?;

@@ -1,6 +1,11 @@
 //! What the tests of all older formats share.
 
+use crate::sheets::convert::edit_file;
+use crate::sheets::edit::parse_ops;
 use crate::sheets::package::Package;
+use crate::sheets::vba::sample::with_macros;
+use crate::sheets::vba::{Button, Host, Limits, Message, ModuleKind, Question, run_macro};
+use crate::sheets::write::blank_xlsx;
 use crate::sheets::xml::Element;
 
 /// The contents of a record while it grows.
@@ -64,4 +69,61 @@ pub fn noise(seed: u64) -> impl FnMut(usize) -> usize {
         state ^= state << 17;
         (state % limit.max(1) as u64) as usize
     }
+}
+/// A `vbaProject.bin` with a macro that writes into the first cell of the first sheet.
+pub fn project() -> Vec<u8> {
+    let blank = blank_xlsx(&["A".to_owned()]).unwrap();
+    let code = "Sub Fill()\n    Worksheets(1).Range(\"A1\").Value = 41 + 1\n    MsgBox ThisWorkbook.Name\nEnd Sub";
+    let file = with_macros(&blank, &[("Module1", ModuleKind::Standard, code)]).unwrap();
+    let mut package = Package::open(&file).unwrap();
+    package.bytes("xl/vbaProject.bin").unwrap().unwrap()
+}
+
+#[derive(Default)]
+struct Watcher(Vec<String>);
+
+impl Host for Watcher {
+    fn show_message(&mut self, message: Message) -> Option<Button> {
+        self.0.push(message.text);
+        Some(message.buttons[message.default])
+    }
+
+    fn ask(&mut self, _: Question) -> Option<String> {
+        None
+    }
+
+    fn print(&mut self, _: &str) {}
+
+    fn is_stopped(&self) -> bool {
+        false
+    }
+}
+
+/// Runs the macro of [`project`] in an older file and saves what it did.
+pub fn run_and_save(file: &[u8], name: &str) {
+    let mut host = Watcher::default();
+    let outcome = run_macro(file, name, "Fill", &mut host, Limits::ASSISTANT);
+    let outcome = outcome.map_err(|f| f.to_string()).unwrap();
+    assert_eq!(host.0, [name]);
+    let ops = parse_ops(&outcome.ops.into()).unwrap();
+    let saved = edit_file(file, name, "new.xlsm", &ops, None).unwrap();
+    let book = crate::sheets::read(&saved.bytes, "new.xlsm").unwrap();
+    let cell = book.sheets[0].cell(0, 0).unwrap();
+    assert_eq!(cell.value.as_number(), Some(42.0));
+    // The new file still has the macro, which runs there too.
+    let again = run_macro(
+        &saved.bytes,
+        "new.xlsm",
+        "Fill",
+        &mut host,
+        Limits::ASSISTANT,
+    );
+    assert!(again.is_ok());
+}
+
+#[test]
+fn macros_of_an_xls_run_and_go_into_the_new_file() {
+    let plain = include_bytes!("../../../tests/fixtures/workbook.xls");
+    let file = crate::vba::tests::add_project(plain, "/_VBA_PROJECT_CUR", &project());
+    run_and_save(&file, "Old.xls");
 }

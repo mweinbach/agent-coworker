@@ -230,7 +230,17 @@ impl Book {
     }
 
     /// Takes the macros along if there are any and the new file can have them.
-    pub fn set_macros(&mut self, project: Result<Option<Vec<u8>>, String>, is_kept: bool) {
+    pub fn set_macros(
+        &mut self,
+        project: Result<Option<Vec<u8>>, String>,
+        is_signed: bool,
+        is_kept: bool,
+    ) {
+        if is_signed && is_kept {
+            self.note(
+                "The macros were signed, and the new file is not. Excel may ask before it runs them.",
+            );
+        }
         match project {
             Ok(Some(_)) if !is_kept => self
                 .note("The macros are left out. To keep them, save as a file that ends in .xlsm."),

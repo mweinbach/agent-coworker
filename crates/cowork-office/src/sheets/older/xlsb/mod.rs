@@ -25,6 +25,7 @@ use self::sheet::Shared;
 use super::Converted;
 use super::book::{Book, Links, SheetKind};
 use super::formula::Version;
+use crate::sheets::edit::has_signed_macros;
 use crate::sheets::package::{Package, Relationship};
 use crate::sheets::xlsx::MAX_CELLS;
 
@@ -59,7 +60,8 @@ pub fn convert(bytes: &[u8], keeps_macros: bool) -> Result<Converted, String> {
     let strings = part("sharedStrings")?.unwrap_or_default();
     globals.read_strings(&strings, &mut book);
     book.theme = part("theme")?;
-    book.set_macros(part("vbaProject"), keeps_macros);
+    let project = part("vbaProject");
+    book.set_macros(project, has_signed_macros(bytes), keeps_macros);
     globals.read_tables(&mut package)?;
     globals.read_outside(&mut package, |id| {
         let link = connections.iter().find(|c| c.id == id && !c.external)?;

@@ -3,7 +3,7 @@ mod build;
 use self::build::*;
 use crate::sheets::model::{Value, Workbook};
 use crate::sheets::older::Converted;
-use crate::sheets::older::tests::{Data, count, data, find, noise, part_of};
+use crate::sheets::older::tests::{Data, count, data, find, noise, part_of, project, run_and_save};
 use crate::sheets::package::Package;
 
 const DRAWING: &str = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><xdr:twoCellAnchor><xdr:from><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>9</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>14</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="Chart 1"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId1"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor><xdr:oneCellAnchor><xdr:from/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/drawing/2010/slicer"/></a:graphic></xdr:oneCellAnchor></xdr:wsDr>"#;
@@ -680,6 +680,14 @@ fn drawings_tables_notes_and_other_workbooks_come_along() {
             "1 formula could not be read. The last value stays instead.",
         ]
     );
+}
+
+#[test]
+fn macros_run_and_go_into_the_new_file() {
+    let file = whole_workbook(true);
+    let mut package = Package::open(&file).unwrap();
+    package.set("xl/vbaProject.bin", project());
+    run_and_save(&package.save().unwrap(), "Old.xlsb");
 }
 
 #[test]

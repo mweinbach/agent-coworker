@@ -10,6 +10,7 @@ mod buttons;
 mod constants;
 mod convert;
 mod dates;
+pub mod designer;
 mod eval;
 mod excel;
 mod fault;
@@ -31,6 +32,7 @@ mod value;
 mod tests;
 
 pub use buttons::read_buttons;
+pub use designer::{Control, ControlKind, Form};
 pub use fault::{Fault, FaultKind, Place};
 pub use host::{Button, Host, Message, MessageIcon, Question};
 pub use project::{

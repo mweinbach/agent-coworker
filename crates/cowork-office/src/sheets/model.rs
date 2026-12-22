@@ -980,11 +980,12 @@ impl Workbook {
         if let Some(formula) = &cell.formula {
             return format!("={formula}");
         }
+        let code = &self.style(cell.style).number_format;
         match &cell.value {
             Value::Empty => String::new(),
             Value::Text(text) => {
                 let looks_typed = matches!(
-                    super::input::parse_input(text),
+                    super::input::parse_typed(text, code, self.date1904),
                     super::input::Input::Text(ref t) if t.as_str() == &**text
                 );
                 if looks_typed {
@@ -996,16 +997,9 @@ impl Workbook {
             Value::Bool(v) => if *v { "TRUE" } else { "FALSE" }.into(),
             Value::Error(e) => e.as_str().into(),
             Value::Number(v) => {
-                let format = NumberFormat::cached(&self.style(cell.style).number_format);
-                if format.is_date()
-                    && let Some(text) = super::input::date_input(*v, self.date1904)
-                {
-                    return text;
-                }
-                if !format.is_date() && self.style(cell.style).number_format.ends_with('%') {
-                    return format!("{}%", numfmt::full_precision(v * 100.0));
-                }
-                numfmt::full_precision(*v)
+                let format = NumberFormat::cached(code);
+                super::input::formatted_input(*v, &format, self.date1904)
+                    .unwrap_or_else(|| numfmt::full_precision(*v))
             }
         }
     }

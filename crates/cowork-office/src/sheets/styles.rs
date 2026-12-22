@@ -298,6 +298,15 @@ impl StyleSheet {
         }
     }
 
+    /// The number format of a cell style.
+    pub fn format_of(&self, style: u32) -> Arc<str> {
+        let formats = self.doc.root.child("cellXfs");
+        let id = formats
+            .and_then(|f| f.elements().nth(style as usize))
+            .and_then(|xf| xf.index("numFmtId"));
+        self.number_format(id.unwrap_or(0) as u32)
+    }
+
     fn number_format(&self, id: u32) -> Arc<str> {
         let own = self.doc.root.child("numFmts").and_then(|formats| {
             let id = id.to_string();

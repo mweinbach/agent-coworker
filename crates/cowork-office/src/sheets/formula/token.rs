@@ -129,7 +129,7 @@ fn word_end(text: &str, start: usize) -> usize {
 }
 
 /// The end of a bracketed part that starts at `start`. A single quote escapes the next character.
-fn brackets_end(text: &str, start: usize) -> Option<usize> {
+pub fn brackets_end(text: &str, start: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut chars = text[start..].char_indices();
     while let Some((i, c)) = chars.next() {

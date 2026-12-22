@@ -4,25 +4,28 @@ use std::collections::HashMap;
 
 use cowork_protocol::spreadsheet_csv::{CsvDialect, read_csv_dialect, visit_rows};
 
+use super::edit::EditOp;
+use super::input::{Input, formatted_input, parse_input};
 use super::measure::fitting_widths;
 use super::model::{
     Area, ColumnSpan, DEFAULT_COLUMN_CHARS, FileKind, MAX_COLS, MAX_ROWS, Row, Sheet, Style, Value,
     Workbook,
 };
-use super::package::utf16_units;
+use super::numfmt::{NumberFormat, full_precision};
+use super::package::{from_windows, to_windows, utf16_units};
 use super::xlsx::MAX_CELLS;
 
 const ROWS_TO_FIT: u32 = 500;
 
 /// Text files come in many encodings. The usual ones are told apart by their first bytes, and
-/// anything that is not Unicode is read as Western European.
+/// anything that is not Unicode is read as Windows text from Western Europe.
 pub fn decode(bytes: &[u8]) -> String {
     if let Some(units) = utf16_units(bytes) {
         return String::from_utf16_lossy(&units);
     }
     match std::str::from_utf8(bytes) {
         Ok(text) => text.to_owned(),
-        Err(_) => bytes.iter().map(|b| char::from(*b)).collect(),
+        Err(_) => bytes.iter().map(|b| from_windows(*b)).collect(),
     }
 }
 
@@ -58,6 +61,13 @@ fn dialect<'a>(text: &'a str, file_name: &str) -> CsvDialect<'a> {
 }
 
 pub fn read_csv(bytes: &[u8], file_name: &str) -> Workbook {
+    let mut book = read_values(bytes, file_name);
+    fit_columns(&mut book);
+    book
+}
+
+/// The file without column widths, which take most of the time and are not kept in it.
+pub fn read_values(bytes: &[u8], file_name: &str) -> Workbook {
     let text = decode(bytes);
     let dialect = dialect(&text, file_name);
     let mut book = Workbook::new(FileKind::Csv);
@@ -111,7 +121,6 @@ pub fn read_csv(bytes: &[u8], file_name: &str) -> Workbook {
             .push("The file is too large, so its end was not read.".into());
     }
     book.sheets.push(sheet);
-    fit_columns(&mut book);
     book
 }
 
@@ -191,16 +200,29 @@ fn quote(field: &str, delimiter: char) -> String {
     }
 }
 
-fn cell_text(book: &Workbook, sheet: &Sheet, row: u32, col: u32) -> String {
+/// What a file gets for a cell: what it shows, or with `exact` all of its value when the look leaves
+/// out a part of it, as 0.00 does for 1.239.
+fn cell_text(book: &Workbook, sheet: &Sheet, row: u32, col: u32, exact: bool) -> String {
     let Some(cell) = sheet.cell(row, col) else {
         return String::new();
     };
-    match &cell.value {
-        Value::Number(v) if &*book.style(cell.style).number_format == "General" => {
-            super::numfmt::full_precision(*v)
-        }
-        _ => book.shown(cell).text,
+    let shown = || book.shown(cell).text;
+    let Value::Number(v) = cell.value else {
+        return shown();
+    };
+    let format = NumberFormat::cached(&book.style(cell.style).number_format);
+    if format.is_general() {
+        return full_precision(v);
     }
+    let shown = shown();
+    let says = match parse_input(&shown, book.date1904) {
+        Input::Value(Value::Number(says), _) => Some(full_precision(says)),
+        _ => None,
+    };
+    if exact && says != Some(full_precision(v)) {
+        return formatted_input(v, &format, book.date1904).unwrap_or_else(|| full_precision(v));
+    }
+    shown
 }
 
 fn encode_rows(
@@ -208,6 +230,7 @@ fn encode_rows(
     sheet: &Sheet,
     delimiter: char,
     end: &str,
+    exact: bool,
     mut known: HashMap<Vec<String>, &str>,
 ) -> String {
     let used = sheet.used_area();
@@ -219,7 +242,7 @@ fn encode_rows(
             .get(&row)
             .and_then(|r| r.cells.iter().rev().find(|c| c.1.has_content()));
         let mut fields: Vec<String> = (0..last.map_or(0, |c| c.0 + 1))
-            .map(|col| cell_text(book, sheet, row, col))
+            .map(|col| cell_text(book, sheet, row, col, exact))
             .collect();
         if let Some(raw) = known.get_mut(&fields) {
             // A row that is as it was keeps its quotes and its empty fields.
@@ -234,24 +257,31 @@ fn encode_rows(
     out
 }
 
-/// A sheet as a new file.
-pub fn write_csv(book: &Workbook, sheet: &Sheet, file_name: &str) -> Vec<u8> {
+/// A sheet as a new file, with values as they are shown, or with `exact` without rounding them.
+pub fn write_csv(book: &Workbook, sheet: &Sheet, file_name: &str, exact: bool) -> Vec<u8> {
     let delimiter = if file_name.to_ascii_lowercase().ends_with(".tsv") {
         '\t'
     } else {
         ','
     };
-    encode_rows(book, sheet, delimiter, "\n", HashMap::new()).into_bytes()
+    encode_rows(book, sheet, delimiter, "\n", exact, HashMap::new()).into_bytes()
 }
 
-/// The file with the cells of `sheet`. Rows that did not change stay as they are written, and so do
-/// the separator, line ends, and encoding.
-pub fn rewrite_csv(bytes: &[u8], file_name: &str, book: &Workbook, sheet: &Sheet) -> Vec<u8> {
+/// The file with the cells of `sheet` after `ops`. Rows that did not change stay as they are written,
+/// and so do the separator, line ends, blank rows at the end, and encoding.
+pub fn rewrite_csv(
+    bytes: &[u8],
+    file_name: &str,
+    book: &Workbook,
+    sheet: &Sheet,
+    ops: &[EditOp],
+) -> Vec<u8> {
     let text = decode(bytes);
     let dialect = dialect(&text, file_name);
     let raw = raw_rows(dialect.content, dialect.delimiter);
     let mut known: HashMap<Vec<String>, &str> = HashMap::new();
     let mut lines = raw.iter();
+    let mut blank = 0;
     visit_rows(
         dialect.content,
         dialect.delimiter,
@@ -261,6 +291,7 @@ pub fn rewrite_csv(bytes: &[u8], file_name: &str, book: &Workbook, sheet: &Sheet
             while fields.last().is_some_and(String::is_empty) {
                 fields.pop();
             }
+            blank = if fields.is_empty() { blank + 1 } else { 0 };
             if let Some(line) = line {
                 known.entry(fields).or_insert(line);
             }
@@ -274,7 +305,13 @@ pub fn rewrite_csv(bytes: &[u8], file_name: &str, book: &Workbook, sheet: &Sheet
     } else {
         "\n"
     };
-    let mut body = encode_rows(book, sheet, dialect.delimiter, end, known);
+    let mut body = encode_rows(book, sheet, dialect.delimiter, end, true, known);
+    let rows = ops.iter().fold(raw.len(), |rows, op| op.rows_after(rows));
+    let used = sheet.used_area().map_or(0, |a| a.bottom as usize + 1);
+    for line in &raw[raw.len() - blank.min(rows.saturating_sub(used)).min(raw.len())..] {
+        body.push_str(line);
+        body.push_str(end);
+    }
     if !content.is_empty() && !content.ends_with(['\n', '\r']) {
         body.truncate(body.len() - end.len().min(body.len()));
     }
@@ -283,8 +320,10 @@ pub fn rewrite_csv(bytes: &[u8], file_name: &str, book: &Workbook, sheet: &Sheet
     match bytes {
         [0xFF, 0xFE, ..] => wide(&result, [0xFF, 0xFE], u16::to_le_bytes),
         [0xFE, 0xFF, ..] => wide(&result, [0xFE, 0xFF], u16::to_be_bytes),
-        _ if std::str::from_utf8(bytes).is_err() && result.chars().all(|c| u32::from(c) < 256) => {
-            result.chars().map(|c| c as u8).collect()
+        // Characters the old encoding does not have turn the file into Unicode.
+        _ if std::str::from_utf8(bytes).is_err() => {
+            let old: Option<Vec<u8>> = result.chars().map(to_windows).collect();
+            old.unwrap_or_else(|| result.into_bytes())
         }
         _ => result.into_bytes(),
     }
@@ -299,6 +338,26 @@ fn wide(text: &str, mark: [u8; 2], write: fn(u16) -> [u8; 2]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn columns_with_long_text_are_as_wide_as_columns_get() {
+        let long = "word ".repeat(20_000);
+        let source = format!("{long},b,{long}\n{long},bb,c\nx,a text of some length,c\n");
+        let widths = |source: &str| {
+            let columns = &read_csv(source.as_bytes(), "a.csv").sheets[0].columns;
+            columns
+                .iter()
+                .map(|c| (c.first, c.width.unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let wide = widths(&source);
+        let columns: Vec<_> = wide.iter().map(|w| w.0).collect();
+        assert_eq!(columns, [0, 1, 2]);
+        assert_eq!((wide[0].1, wide[2].1), (60.0, 60.0));
+        assert!((10.0..40.0).contains(&wide[1].1), "{wide:?}");
+        // The only column of a file is measured in the same way.
+        assert_eq!(widths(&long), [(0, 60.0)]);
+    }
 
     #[test]
     fn numbers_are_recognized_and_shown_as_written() {
@@ -351,13 +410,32 @@ mod tests {
     fn other_encodings_are_read() {
         assert_eq!(decode(b"caf\xE9"), "café");
         assert_eq!(decode(b"\xFF\xFEa\0\xE9\0"), "aé");
+        assert_eq!(decode(b"\x80 \x93a\x94 \x96\x81"), "€ “a” –\u{81}");
+        for code in 0..=255 {
+            assert_eq!(to_windows(from_windows(code)), Some(code));
+        }
+    }
+
+    #[test]
+    fn windows_text_stays_in_its_encoding() {
+        let source = b"name,note\n\x80 5,\x93old\x94 \x96\nx,y\n";
+        let set = |text: &str| changed(source, |s| s.cell_mut(2, 1).value = Value::text(text));
+        assert_eq!(
+            set("Crème – €"),
+            b"name,note\n\x80 5,\x93old\x94 \x96\nx,Cr\xE8me \x96 \x80\n"
+        );
+        // Text it has no room for makes the file Unicode, with the old text intact.
+        assert_eq!(
+            String::from_utf8(set("→")).unwrap(),
+            "name,note\n€ 5,“old” –\nx,→\n"
+        );
     }
 
     fn changed(source: &[u8], change: impl FnOnce(&mut Sheet)) -> Vec<u8> {
         let mut book = read_csv(source, "a.csv");
         let mut sheet = book.sheets.remove(0);
         change(&mut sheet);
-        rewrite_csv(source, "a.csv", &book, &sheet)
+        rewrite_csv(source, "a.csv", &book, &sheet, &[])
     }
 
     #[test]
@@ -377,6 +455,8 @@ mod tests {
             b"caf\xE9,1\n",
             b"",
             b"a,b\rc,d\r",
+            b"a,b\n,\n\n,",
+            b"\n\n",
         ] {
             assert_eq!(changed(other, |_| {}), other);
         }

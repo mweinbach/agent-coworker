@@ -7,10 +7,10 @@ use super::cells::{Content, read_color, read_content, read_look};
 use super::chart::{KINDS, NewChart, NewSeries};
 use super::ops::{Action, BorderSpec, Look, Rule};
 use super::sheets::WORKBOOK_ORDER;
-use super::structure::resize_columns;
+use super::structure::{bounds, each_rule, resize_columns};
 use super::{Editor, element, format_number, split_range};
 use crate::sheets::formula::parse::parse;
-use crate::sheets::formula::rewrite::{rename_columns, to_file, uses_name};
+use crate::sheets::formula::rewrite::{rename_columns, to_file, uses_name, wrapping_shift};
 use crate::sheets::formula::token::{Tok, same_name, tokenize};
 use crate::sheets::model::{Area, MAX_COLS, Value, cell_name, col_name};
 use crate::sheets::sheet_xml::ORDER;
@@ -72,11 +72,11 @@ fn is_name(name: &str) -> bool {
 }
 
 /// The value of a rule as a formula.
-fn rule_value(value: &Json) -> Result<String, String> {
-    Ok(match read_content(value, false)? {
+fn rule_value(value: &Json, date1904: bool) -> Result<String, String> {
+    Ok(match read_content(value, false, "General", date1904)? {
         Content::Formula(formula) => {
             parse(&formula)?;
-            to_file(&formula)
+            to_file(&formula, None)
         }
         Content::Value(Value::Number(v)) | Content::Formatted(Value::Number(v), _) => {
             format_number(v)
@@ -310,11 +310,15 @@ impl Editor<'_> {
         let name = self.sheet_name(sheet).to_owned();
         if remove {
             let xml = self.xml_mut(sheet)?;
-            xml.doc.root.remove_all("autoFilter");
-            for data in xml.rows.values_mut() {
-                // Rows a filter hid would stay out of sight for good.
-                data.element.remove_attr("hidden");
+            let filter = xml.doc.root.child("autoFilter");
+            let area = filter.and_then(|f| Area::parse(&f.attr("ref")?));
+            if let Some(area) = area.filter(|a| a.top < a.bottom) {
+                for (_, data) in xml.rows.range_mut(area.top + 1..=area.bottom) {
+                    // Rows a filter hid would stay out of sight for good.
+                    data.element.remove_attr("hidden");
+                }
             }
+            xml.doc.root.remove_all("autoFilter");
             self.set_name("_xlnm._FilterDatabase", Some(sheet), None)?;
             return Ok(format!("Removed the filter of sheet \"{name}\"."));
         }
@@ -369,8 +373,28 @@ impl Editor<'_> {
         Ok(existed)
     }
 
-    /// Calculates the formulas that use a name again.
-    fn touch_users(&mut self, name: &str) -> Result<(), String> {
+    /// Calculates formulas again that are `wanted`, or use a name whose formula is.
+    pub fn touch_users(&mut self, wanted: impl Fn(&str) -> bool) -> Result<(), String> {
+        let list = self.file.workbook.root.child("definedNames");
+        let mut names: Vec<(String, String)> = list
+            .into_iter()
+            .flat_map(Element::elements)
+            .filter_map(|n| Some((n.attr("name")?, n.text())))
+            .collect();
+        let mut found: Vec<String> = Vec::new();
+        let is_wanted = |formula: &str, found: &[String]| {
+            wanted(formula) || found.iter().any(|name| uses_name(formula, name))
+        };
+        // Names can use other names.
+        loop {
+            let (more, rest): (Vec<_>, Vec<_>) =
+                names.into_iter().partition(|(_, f)| is_wanted(f, &found));
+            names = rest;
+            if more.is_empty() {
+                break;
+            }
+            found.extend(more.into_iter().map(|(name, _)| name));
+        }
         for sheet in 0..self.file.sheets.len() {
             let Some(xml) = &self.file.sheets[sheet].xml else {
                 continue;
@@ -378,7 +402,7 @@ impl Editor<'_> {
             let mut users = Vec::new();
             for (row, col) in xml.formula_cells() {
                 let text = xml.cell(row, col).and_then(|e| Some(e.child("f")?.text()));
-                if text.is_some_and(|t| t.trim().is_empty() || uses_name(&t, name)) {
+                if text.is_some_and(|t| t.trim().is_empty() || is_wanted(&t, &found)) {
                     users.push(Area::cell(row, col));
                 }
             }
@@ -407,11 +431,11 @@ impl Editor<'_> {
             }
             _ => {
                 parse(text)?;
-                to_file(text)
+                to_file(text, None)
             }
         };
         self.set_name(name, None, Some(&target))?;
-        self.touch_users(name)?;
+        self.touch_users(|f| uses_name(f, name))?;
         Ok(format!("Defined the name \"{name}\" as {target}."))
     }
 
@@ -421,7 +445,7 @@ impl Editor<'_> {
                 "There is no name \"{name}\" for the whole workbook."
             ));
         }
-        self.touch_users(name)?;
+        self.touch_users(|f| uses_name(f, name))?;
         Ok(format!("Deleted the name \"{name}\"."))
     }
 
@@ -548,7 +572,7 @@ impl Editor<'_> {
             Area::new((area.top, area.left), (area.top, area.right)),
         );
         self.sync_tables()?;
-        self.touch_users(&name)?;
+        self.touch_users(|f| uses_name(f, &name))?;
         Ok(format!(
             "Added table \"{name}\" at {}.",
             self.name_of(sheet, area)
@@ -609,7 +633,7 @@ impl Editor<'_> {
             self.xml_mut(sheet)?;
             self.sync_tables()?;
         }
-        self.touch_users(&table.name)?;
+        self.touch_users(|f| uses_name(f, &table.name))?;
         Ok(format!(
             "Table \"{}\" now covers {}.",
             table.name,
@@ -645,6 +669,17 @@ impl Editor<'_> {
             (!left.is_empty()).then(|| left.join(" "))
         };
         let root = &mut self.xml_mut(sheet)?.doc.root;
+        // Formulas are written for the first cell of a rule, which can be cut out.
+        each_rule(root, &[kind], &mut |areas, formula| {
+            let left = cut(areas).and_then(|a| bounds(&a));
+            if let (Some(old), Some(new)) = (bounds(areas), left) {
+                let (rows, cols) = (new.top - old.top, new.left - old.left);
+                if (rows, cols) != (0, 0) {
+                    let text = wrapping_shift(&formula.text(), rows.into(), cols.into());
+                    formula.set_text(&text);
+                }
+            }
+        });
         root.walk_mut(&mut |e| {
             for rule in e.elements_mut().filter(|r| r.local() == kind) {
                 if let Some(list) = rule.attr("sqref") {
@@ -686,6 +721,7 @@ impl Editor<'_> {
         let formula = |text: &str| e("formula").with_text(text);
         let mut item = e("cfRule");
         let mut needs_look = true;
+        let date1904 = self.file.date1904();
         match rule {
             Rule::Cell {
                 operator,
@@ -696,12 +732,12 @@ impl Editor<'_> {
                 item = item
                     .with("type", "cellIs")
                     .with("operator", operator)
-                    .with_child(formula(&rule_value(value)?));
+                    .with_child(formula(&rule_value(value, date1904)?));
                 if operator.ends_with("etween") {
                     let value2 = value2
                         .as_ref()
                         .ok_or("This operator needs \"value2\" as well.")?;
-                    item.push(formula(&rule_value(value2)?));
+                    item.push(formula(&rule_value(value2, date1904)?));
                 }
             }
             Rule::Formula { formula: text } => {
@@ -709,7 +745,7 @@ impl Editor<'_> {
                 parse(text)?;
                 item = item
                     .with("type", "expression")
-                    .with_child(formula(&to_file(text)));
+                    .with_child(formula(&to_file(text, None)));
             }
             Rule::Text { operator, text } => {
                 let quoted = quote_text(text);
@@ -918,6 +954,7 @@ impl Editor<'_> {
         let (sheet, area) = self.place(range, sheet)?;
         let prefix = self.xml(sheet)?.prefix().to_owned();
         let formula = |name: &str, text: &str| element(&prefix, name).with_text(text);
+        let date1904 = self.file.date1904();
         let mut item = element(&prefix, "dataValidation");
         let stored = match kind.as_str() {
             "list" | "whole" | "decimal" | "date" | "time" | "custom" => kind.as_str(),
@@ -981,7 +1018,7 @@ impl Editor<'_> {
                             }
                             None => {
                                 parse(range)?;
-                                to_file(range)
+                                to_file(range, None)
                             }
                         }
                     }
@@ -997,16 +1034,16 @@ impl Editor<'_> {
                 let value = value
                     .as_ref()
                     .ok_or("Give a formula that is true for allowed input as \"value\".")?;
-                item.push(formula("formula1", &rule_value(value)?));
+                item.push(formula("formula1", &rule_value(value, date1904)?));
             }
             _ => {
                 let value = value.as_ref().ok_or("Give the limit as \"value\".")?;
-                item.push(formula("formula1", &rule_value(value)?));
+                item.push(formula("formula1", &rule_value(value, date1904)?));
                 if item.attr("operator").is_none_or(|o| o == "notBetween") {
                     let value2 = value2
                         .as_ref()
                         .ok_or("Give the upper limit as \"value2\".")?;
-                    item.push(formula("formula2", &rule_value(value2)?));
+                    item.push(formula("formula2", &rule_value(value2, date1904)?));
                 }
             }
         }

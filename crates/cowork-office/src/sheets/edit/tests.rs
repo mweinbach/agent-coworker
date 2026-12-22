@@ -677,3 +677,457 @@ fn the_example_of_every_operation_works() {
     ops.extend(parse_ops(&json!(examples)).unwrap());
     edit_xlsx(&blank, &ops).unwrap_or_else(|e| panic!("{e}"));
 }
+
+#[test]
+fn text_typed_into_a_cell_for_text_stays_as_it_is() {
+    let bytes = edit(
+        &new_book(&["Main"]),
+        json!([
+            {"op": "format", "range": "Main!A:A", "number_format": "@"},
+            {"op": "format", "range": "Main!B1:B9", "number_format": "@"}
+        ]),
+    )
+    .bytes;
+    let typed = ["00099", "1234567890123456789", "=1+1", "2026-01-31", "5%"];
+    let rows: Vec<Json> = typed.iter().map(|t| json!([t, t])).collect();
+    let edited = edit(
+        &bytes,
+        json!([{"op": "set", "range": "Main!A1", "values": rows, "as_typed": true}]),
+    );
+    let book = read(&edited.bytes);
+    for col in ["A1:A5", "B1:B5"] {
+        assert_eq!(shown(&book, "Main", col), typed);
+    }
+    let sheet = &book.sheets[0];
+    assert_eq!(formula(sheet, "A3"), "");
+    // What the cell holds can be typed again.
+    assert_eq!(book.input(sheet.cell(2, 0).unwrap()), "=1+1");
+
+    // Without as_typed a formula is still a formula, as the format says how text is read.
+    let edited = edit(
+        &bytes,
+        json!([{"op": "set", "range": "Main!A1", "values": [["2026-01-31", "=1+1"]]}]),
+    );
+    let book = read(&edited.bytes);
+    assert_eq!(shown(&book, "Main", "A1:A1"), ["2026-01-31"]);
+    assert_eq!(formula(&book.sheets[0], "B1"), "1+1");
+}
+
+#[test]
+fn numbers_typed_into_a_percent_cell_are_percentages() {
+    let edited = edit(
+        &new_book(&["Main"]),
+        json!([
+            {"op": "format", "range": "A1:A5", "number_format": "0.0%"},
+            {"op": "set", "range": "A1", "as_typed": true, "values": [["7"], ["0.07"], ["12%"], ["-150"], ["=1+1"]]},
+            {"op": "set", "range": "A6", "value": "7", "as_typed": true}
+        ]),
+    );
+    assert_eq!(
+        shown(&read(&edited.bytes), "Main", "A1:A6"),
+        ["7.0%", "7.0%", "12.0%", "-150.0%", "200.0%", "7"]
+    );
+}
+
+#[test]
+fn dates_follow_the_date_system_of_the_workbook() {
+    let bytes = with_part(&new_book(&["Main"]), "xl/workbook.xml", |xml| {
+        xml.replace("<workbookPr/>", r#"<workbookPr date1904="1"/>"#)
+    });
+    let edited = edit(
+        &bytes,
+        json!([
+            {"op": "set", "range": "A1", "values": [["2026-01-31", "=DATE(2026,1,31)", "=DATEVALUE(\"2026-01-31\")", "2026-01-31 12:00"]]},
+            {"op": "set", "range": "A2", "value": "1/31/2026", "as_typed": true},
+            {"op": "validation", "range": "A3", "type": "date", "operator": ">", "value": "2026-01-31"}
+        ]),
+    );
+    let book = read(&edited.bytes);
+    assert!(book.date1904);
+    let sheet = &book.sheets[0];
+    let value = |row, col| sheet.cell(row, col).unwrap().value.clone();
+    for (row, col, serial) in [
+        (0, 0, 44591.0),
+        (0, 1, 44591.0),
+        (0, 2, 44591.0),
+        (0, 3, 44591.5),
+        (1, 0, 44591.0),
+    ] {
+        assert_eq!(value(row, col), Value::Number(serial), "{row} {col}");
+    }
+    assert_eq!(shown(&book, "Main", "A1:A2"), ["2026-01-31", "1/31/2026"]);
+    assert_eq!(sheet.validations[0].formula1.as_deref(), Some("44591"));
+}
+
+#[test]
+fn replace_matches_dates_and_percentages_as_they_are_typed() {
+    let bytes = edit(
+        &new_book(&["Main"]),
+        json!([
+            {"op": "set", "range": "A1", "values": [["2025-01-20", 0.25, 45678, "in 2025"]]},
+            {"op": "format", "range": "B1", "number_format": "0%"}
+        ]),
+    )
+    .bytes;
+    let edited = edit(
+        &bytes,
+        json!([
+            {"op": "replace", "find": "45", "replace": "46"},
+            {"op": "replace", "find": "0.2", "replace": "0.3"}
+        ]),
+    );
+    let row = |bytes: &[u8]| shown(&read(bytes), "Main", "A1:D1");
+    assert_eq!(
+        row(&edited.bytes),
+        ["2025-01-20", "25%", "46678", "in 2025"]
+    );
+    let steps = &edited.report.steps;
+    assert!(
+        steps[0].starts_with("Replaced \"45\" in 1 cells. Skipped 1 with a date, time, or percentage, such as Main!A1:"),
+        "{steps:?}"
+    );
+    assert!(steps[1].contains("such as Main!B1:"), "{steps:?}");
+
+    let edited = edit(
+        &bytes,
+        json!([
+            {"op": "replace", "find": "2025", "replace": "2026"},
+            {"op": "replace", "find": "5%", "replace": "6%"},
+            {"op": "replace", "find": "2026-01", "replace": "2026-13"}
+        ]),
+    );
+    assert_eq!(
+        row(&edited.bytes),
+        ["2026-01-20", "26%", "45678", "in 2026"]
+    );
+    let last = &edited.report.steps[2];
+    assert!(last.contains("would not be a date"), "{last}");
+}
+
+/// The budget with a partly bold A2 that has a link, a note, and a comment.
+fn annotated() -> Vec<u8> {
+    let bytes = with_part(&budget(), "xl/worksheets/sheet1.xml", |xml| {
+        let start = xml.find(r#"<c t="s" r="A2""#).unwrap();
+        let end = start + xml[start..].find("</c>").unwrap() + 4;
+        let rich = r#"<c r="A2" t="inlineStr"><is><r><rPr><b/></rPr><t>De</t></r><r><t>sk</t></r></is></c>"#;
+        format!("{}{rich}{}", &xml[..start], &xml[end..])
+    });
+    let bytes = edit(
+        &bytes,
+        json!([{"op": "link", "range": "Budget!A2", "address": "https://example.com/desk"}]),
+    )
+    .bytes;
+    let mut package = Package::open(&bytes).unwrap();
+    let sheet = "xl/worksheets/sheet1.xml";
+    for (kind, part, xml) in [
+        (
+            "comments",
+            "xl/comments1.xml",
+            r#"<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>A</author></authors><commentList><comment ref="A2" authorId="0"><text><t>About the desk</t></text></comment></commentList></comments>"#,
+        ),
+        (
+            "threadedComment",
+            "xl/threadedComments/threadedComment1.xml",
+            r#"<ThreadedComments xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments"><threadedComment ref="A2" id="{1}"><text>Hi</text></threadedComment></ThreadedComments>"#,
+        ),
+        (
+            "vmlDrawing",
+            "xl/drawings/vmlDrawing1.vml",
+            r#"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:x="urn:schemas-microsoft-com:office:excel"><v:shape id="s1"><x:ClientData ObjectType="Note"><x:Anchor>1, 15, 1, 2, 3, 31, 5, 1</x:Anchor><x:Row>1</x:Row><x:Column>0</x:Column></x:ClientData></v:shape></xml>"#,
+        ),
+    ] {
+        package.add_part(part, "application/xml", xml).unwrap();
+        package.add_relationship(sheet, kind, part).unwrap();
+    }
+    package.save().unwrap()
+}
+
+#[test]
+fn sorting_moves_rich_text_links_and_notes_with_their_row() {
+    let sort =
+        json!([{"op": "sort", "range": "Budget!A1:D4", "by": [{"column": "B"}], "header": true}]);
+    let edited = edit(&annotated(), sort.clone());
+    check_package(&edited.bytes);
+    let book = read(&edited.bytes);
+    assert_eq!(shown(&book, "Budget", "A2:A4"), ["Lamp", "Desk", "Chair"]);
+    assert_eq!(shown(&book, "Budget", "D2:D5"), ["20", "201", "200", "421"]);
+    let sheet = &book.sheets[0];
+    assert_eq!(formula(sheet, "D3"), "B3*C3");
+    assert_eq!(sheet.cell(2, 0).unwrap().rich().len(), 2);
+    let xml = text(&edited.bytes, "xl/worksheets/sheet1.xml");
+    assert!(xml.contains(r#"<hyperlink ref="A3""#), "{xml}");
+    for part in [
+        "xl/comments1.xml",
+        "xl/threadedComments/threadedComment1.xml",
+    ] {
+        assert!(text(&edited.bytes, part).contains(r#"ref="A3""#), "{part}");
+    }
+    let note = text(&edited.bytes, "xl/drawings/vmlDrawing1.vml");
+    assert!(
+        note.contains("<x:Row>2</x:Row>") && note.contains("1, 15, 2, 2, 3, 31, 6, 1"),
+        "{note}"
+    );
+
+    let wide = edit(
+        &budget(),
+        json!([{"op": "link", "range": "Budget!A2:A3", "address": "https://example.com"}]),
+    );
+    let error = try_edit(&wide.bytes, sort).err().unwrap();
+    assert!(
+        error.contains("The link on A2:A3") && error.contains("link each cell on its own"),
+        "{error}"
+    );
+}
+
+#[test]
+fn removing_a_filter_shows_only_the_rows_it_covered() {
+    let edited = edit(
+        &budget(),
+        json!([
+            {"op": "auto_filter", "range": "Budget!A1:D3"},
+            {"op": "rows", "rows": "Budget!3", "hidden": true},
+            {"op": "rows", "rows": "Budget!20", "hidden": true},
+            {"op": "auto_filter", "sheet": "Budget", "remove": true}
+        ]),
+    );
+    let sheet = &read(&edited.bytes).sheets[0];
+    let hidden: Vec<u32> = sheet
+        .rows
+        .iter()
+        .filter(|r| r.1.hidden)
+        .map(|r| *r.0)
+        .collect();
+    assert_eq!(hidden, [19]);
+}
+
+#[test]
+fn many_array_formulas_can_be_overwritten_at_once() {
+    const COUNT: u32 = 5_000;
+    let bytes = with_part(&new_book(&["Main"]), "xl/worksheets/sheet1.xml", |xml| {
+        let rows: String = (1..=COUNT)
+            .map(|r| format!(r#"<row r="{r}"><c r="A{r}"><f t="array" ref="A{r}">1+1</f><v>2</v></c><c r="B{r}"><f t="shared" si="{r}" ref="B{r}">A{r}</f><v>2</v></c></row>"#))
+            .collect();
+        xml.replace("<sheetData/>", &format!("<sheetData>{rows}</sheetData>"))
+            .replace(
+                "<sheetData></sheetData>",
+                &format!("<sheetData>{rows}</sheetData>"),
+            )
+    });
+    let start = std::time::Instant::now();
+    let edited = edit(
+        &bytes,
+        json!([{"op": "set", "range": format!("A1:B{COUNT}"), "value": 7}]),
+    );
+    // Looking at every formula again for each cell took half a minute.
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    assert_eq!(
+        shown(&read(&edited.bytes), "Main", "A5000:B5000"),
+        ["7", "7"]
+    );
+}
+
+/// The first sheet's formulas of one element, in the order of the file.
+fn rule_texts(bytes: &[u8], part: &str, name: &str) -> Vec<String> {
+    let mut package = Package::open(bytes).unwrap();
+    let mut found = Vec::new();
+    let root = package.document(part).unwrap().unwrap().root;
+    root.walk(&mut |e| {
+        if e.local() == name {
+            found.push(e.text());
+        }
+    });
+    found
+}
+
+#[test]
+fn rules_count_from_the_next_cell_when_their_first_one_goes() {
+    const SHEET: &str = "xl/worksheets/sheet1.xml";
+    let newer = r#"<extLst><ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:conditionalFormattings><x14:conditionalFormatting><x14:cfRule type="expression" id="{1}"><xm:f>$B2&gt;1</xm:f></x14:cfRule><xm:sqref>A2:A9</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>"#;
+    let bytes = edit(
+        &new_book(&["Main"]),
+        json!([
+            {"op": "conditional_format", "range": "A2:C10", "rule": {"type": "formula", "formula": "=$C2=\"Late\""}, "format": {"bold": true}},
+            {"op": "conditional_format", "range": "A2:A10", "rule": {"type": "formula", "formula": "=$A2<>$A1"}, "format": {"bold": true}},
+            {"op": "validation", "range": "E2:E10", "type": "custom", "value": "=AND(E2>0,$A2<>\"\",E2<$H$1)"}
+        ]),
+    )
+    .bytes;
+    let bytes = with_part(&bytes, SHEET, |xml| {
+        xml.replace("</worksheet>", &format!("{newer}</worksheet>"))
+    });
+    let after = |ops: Json| {
+        let edited = edit(&bytes, ops).bytes;
+        let mut texts = rule_texts(&edited, SHEET, "formula");
+        texts.extend(rule_texts(&edited, SHEET, "formula1"));
+        texts.extend(rule_texts(&edited, SHEET, "f"));
+        texts
+    };
+    assert_eq!(
+        after(json!([{"op": "delete_rows", "sheet": "Main", "at": 2, "count": 2}])),
+        [
+            "$C2=\"Late\"",
+            "$A2<>$A1",
+            "AND(E2>0,$A2<>\"\",E2<$H$1)",
+            "$B2>1"
+        ]
+    );
+    let columns = edit(
+        &edit(
+            &new_book(&["Main"]),
+            json!([{"op": "conditional_format", "range": "B2:D9", "rule": {"type": "formula", "formula": "=B2>B$1"}, "format": {"bold": true}}]),
+        )
+        .bytes,
+        json!([{"op": "delete_columns", "sheet": "Main", "at": "B"}]),
+    );
+    assert_eq!(rule_texts(&columns.bytes, SHEET, "formula"), ["B2>B$1"]);
+    // Rows cut out of a rule are gone from it in the same way.
+    assert_eq!(
+        after(json!([{"op": "clear_validation", "range": "E2:E4"}]))[2],
+        "AND(E5>0,$A5<>\"\",E5<$H$1)"
+    );
+}
+
+#[test]
+fn the_formula_of_a_table_column_survives_its_first_row() {
+    const TABLE: &str = "xl/tables/table1.xml";
+    let bytes = edit(
+        &budget(),
+        json!([{"op": "add_table", "range": "Budget!A1:D4", "name": "Costs"}]),
+    )
+    .bytes;
+    let bytes = with_part(&bytes, TABLE, |xml| {
+        let at = xml.find(r#"name="Total""#).unwrap();
+        let end = at + xml[at..].find("/>").unwrap();
+        format!(
+            "{}><calculatedColumnFormula>B2*C2</calculatedColumnFormula></tableColumn>{}",
+            &xml[..end],
+            &xml[end + 2..]
+        )
+    });
+    let edited = edit(
+        &bytes,
+        json!([{"op": "delete_rows", "sheet": "Budget", "at": 2}]),
+    );
+    assert_eq!(
+        rule_texts(&edited.bytes, TABLE, "calculatedColumnFormula"),
+        ["B2*C2"]
+    );
+}
+
+#[test]
+fn references_across_sheets_follow_a_deleted_sheet() {
+    let bytes = edit(
+        &new_book(&["Sum", "Jan", "Feb", "Mar"]),
+        json!([
+            {"op": "set", "cells": {"Jan!A1": 1, "Feb!A1": 2, "Mar!A1": 4}},
+            {"op": "define_name", "name": "Year", "refers_to": "=SUM(Jan:Mar!$A$1)"},
+            {"op": "set", "range": "Sum!A1", "values": [["=SUM(Jan:Mar!A1)", "=Year"]]}
+        ]),
+    )
+    .bytes;
+    for (sheet, value, expected) in [
+        ("Jan", "6", "SUM('Feb:Mar'!A1)"),
+        ("Mar", "3", "SUM('Jan:Feb'!A1)"),
+        ("Feb", "5", "SUM(Jan:Mar!A1)"),
+    ] {
+        let edited = edit(&bytes, json!([{"op": "delete_sheet", "sheet": sheet}]));
+        let book = read(&edited.bytes);
+        assert_eq!(formula(&book.sheets[0], "A1"), expected);
+        assert_eq!(shown(&book, "Sum", "A1:B1"), [value, value], "{sheet}");
+        assert_eq!(edited.report.recalculated_total, 2);
+        let name = expected.replace("A1", "$A$1");
+        assert_eq!(book.names[0].formula, name);
+    }
+    let moved = edit(
+        &bytes,
+        json!([{"op": "move_sheet", "sheet": "Feb", "position": 4}]),
+    );
+    assert_eq!(shown(&read(&moved.bytes), "Sum", "A1:B1"), ["5", "5"]);
+}
+
+#[test]
+fn text_boxes_follow_the_cell_they_show() {
+    let bytes = edit(
+        &budget(),
+        json!([{"op": "add_chart", "sheet": "Budget", "type": "pie", "series": [{"values": "D2:D4"}], "at": "F2"}]),
+    )
+    .bytes;
+    let part = "xl/drawings/drawing1.xml";
+    let bytes = with_part(&bytes, part, |xml| {
+        let shape = r#"<xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>9</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>2</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>11</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:sp macro="" textlink="Budget!$D$5"/><xdr:clientData/></xdr:twoCellAnchor>"#;
+        let own = shape.replace("Budget!$D$5", "$D$5");
+        xml.replace("</xdr:wsDr>", &format!("{shape}{own}</xdr:wsDr>"))
+    });
+    let edited = edit(
+        &bytes,
+        json!([
+            {"op": "insert_rows", "sheet": "Budget", "at": 2},
+            {"op": "rename_sheet", "sheet": "Budget", "name": "Plan 2"}
+        ]),
+    );
+    let xml = text(&edited.bytes, part);
+    for link in [r#"textlink="'Plan 2'!$D$6""#, r#"textlink="$D$6""#] {
+        assert!(xml.contains(link), "{xml}");
+    }
+}
+
+#[test]
+fn new_style_formulas_are_stored_as_excel_does_and_shown_as_typed() {
+    const SHEET: &str = "xl/worksheets/sheet1.xml";
+    let bytes = edit(
+        &budget(),
+        json!([
+            {"op": "add_table", "range": "Budget!A1:D4", "name": "Costs"},
+            {"op": "set", "range": "Budget!D2:D4", "value": "=[@Qty]*[@Price]"},
+            {"op": "set", "range": "Budget!G1", "value": "=SEQUENCE(3)"},
+            {"op": "set", "range": "Budget!H1", "values": [["=SUM(G1#)"], ["=@G1:G3"], ["=Costs[@Qty]"]]},
+        ]),
+    )
+    .bytes;
+    let xml = text(&bytes, SHEET);
+    for stored in [
+        "Costs[[#This Row],[Qty]]*Costs[[#This Row],[Price]]",
+        "SUM(_xlfn.ANCHORARRAY(G1))",
+        "_xlfn.SINGLE(G1:G3)",
+    ] {
+        assert!(xml.contains(stored), "{xml}");
+    }
+    let book = read(&bytes);
+    let sheet = &book.sheets[0];
+    let cells = ["D3", "H1", "H2", "H3"];
+    assert_eq!(
+        cells.map(|cell| formula(sheet, cell)),
+        ["[@Qty]*[@Price]", "SUM(G1#)", "@G1:G3", "Costs[@Qty]"]
+    );
+    assert_eq!(shown(&book, "Budget", "D2:D4"), ["201", "200", "20"]);
+    assert_eq!(shown(&book, "Budget", "H1:H3"), ["6", "2", "4"]);
+
+    // Copies keep the stored form, and cells nobody touched stay as they were.
+    let edited = edit(
+        &bytes,
+        json!([
+            {"op": "copy", "from": "Budget!H1:H2", "to": "Budget!I1"},
+            {"op": "copy", "from": "Budget!D3", "to": "Budget!J3"}
+        ]),
+    );
+    let after = text(&edited.bytes, SHEET);
+    for stored in [
+        "SUM(_xlfn.ANCHORARRAY(H1))",
+        "_xlfn.SINGLE(H1:H3)",
+        "SUM(_xlfn.ANCHORARRAY(G1))",
+        "_xlfn.SINGLE(G1:G3)",
+    ] {
+        assert!(after.contains(stored), "{after}");
+    }
+    assert_eq!(
+        formula(&read(&edited.bytes).sheets[0], "J3"),
+        "Costs[@Qty]*Costs[@Price]"
+    );
+    let error = try_edit(
+        &bytes,
+        json!([{"op": "set", "range": "Budget!K9", "value": "=[@Qty]"}]),
+    )
+    .err()
+    .unwrap();
+    assert!(error.contains("Budget!K9 is not in a table"), "{error}");
+}

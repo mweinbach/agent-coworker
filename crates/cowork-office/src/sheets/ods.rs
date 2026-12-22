@@ -734,6 +734,17 @@ impl OdsReader {
                 self.unread += usize::from(formula.is_none());
                 formula
             });
+            // A formula for a whole matrix says how many cells it fills.
+            let matrix = cell
+                .attr("table:number-matrix-columns-spanned")
+                .filter(|_| formula.is_some())
+                .map(|_| {
+                    let rows = repeat(cell, "table:number-matrix-rows-spanned");
+                    let cols = repeat(cell, "table:number-matrix-columns-spanned");
+                    let bottom = (first + rows - 1).min(MAX_ROWS - 1);
+                    let right = (col + cols - 1).min(MAX_COLS - 1);
+                    Area::new((first, col), (bottom, right))
+                });
             let spans = (
                 repeat(cell, "table:number-rows-spanned"),
                 repeat(cell, "table:number-columns-spanned"),
@@ -746,13 +757,13 @@ impl OdsReader {
                     .merges
                     .push(Area::new((first, col), (bottom, right)));
             }
-            cells.push((col, columns, style, value, text, formula));
+            cells.push((col, columns, style, value, text, formula, matrix));
         }
         let has_looks = hidden || custom;
         for i in 0..count {
             let row = first + i;
             let mut is_done = true;
-            for (col, columns, style, value, text, formula) in &cells {
+            for (col, columns, style, value, text, formula, matrix) in &cells {
                 let is_empty = value.is_empty() && formula.is_none();
                 if is_empty
                     && (*style == 0 || u64::from(count) * u64::from(*columns) > MAX_REPEATED_LOOKS)
@@ -771,6 +782,9 @@ impl OdsReader {
                     cell.value = value.clone();
                     if i == 0 && c == *col {
                         cell.formula = formula.as_deref().map(Arc::from);
+                        if let Some(area) = matrix {
+                            cell.extra_mut().array = Some(*area);
+                        }
                     }
                     let shown = text.as_ref().filter(|t| self.book.shown(cell).text != **t);
                     if let Some(shown) = shown {
@@ -801,7 +815,7 @@ fn read_cell_value(e: &Element) -> (Value, Option<String>) {
     let value = match stored("office:value-type").as_deref() {
         Some("float" | "percentage" | "currency") => number("office:value").map(Value::Number),
         Some("date") => stored("office:date-value")
-            .and_then(|d| parse_date_time(&d.replace('T', " ")))
+            .and_then(|d| parse_date_time(&d.replace('T', " "), false))
             .map(|d| Value::Number(d.0)),
         Some("time") => stored("office:time-value")
             .and_then(|t| duration(&t))
@@ -936,6 +950,25 @@ mod tests {
         assert_eq!(cell(1, 0).value, Value::text("a  b\nc"));
         assert_eq!(sheet.merges[0].to_string(), "A2:B2");
         assert!((sheet.column_points(1) - 72.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn matrix_formulas_stay_array_formulas() {
+        let book = book(
+            r#"<table:table table:name="A"><table:table-row><table:table-cell office:value-type="float" office:value="3"/><table:table-cell office:value-type="float" office:value="3"/>
+<table:table-cell table:formula="of:=SUM([.A1:.B1]*[.A1:.B1])" table:number-matrix-columns-spanned="1" table:number-matrix-rows-spanned="1" office:value-type="float" office:value="18"/>
+<table:table-cell table:formula="of:=[.A1:.B1]*2" table:number-matrix-columns-spanned="2" table:number-matrix-rows-spanned="1" office:value-type="float" office:value="6"/><table:table-cell office:value-type="float" office:value="6"/></table:table-row></table:table>"#,
+        );
+        let bytes = crate::sheets::write::to_xlsx(&book).unwrap();
+        let ops = serde_json::json!([{"op": "set", "range": "A!A1", "value": 1}]);
+        let ops = crate::sheets::edit::parse_ops(&ops).unwrap();
+        let edited = crate::sheets::edit::edit_xlsx(&bytes, &ops).unwrap();
+        let book = crate::sheets::read(&edited.bytes, "a.xlsx").unwrap();
+        let cell = |col| book.sheets[0].cell(0, col).unwrap();
+        assert_eq!(cell(2).array().unwrap().to_string(), "C1");
+        assert_eq!(cell(3).array().unwrap().to_string(), "D1:E1");
+        let values: Vec<_> = (2..5).map(|col| cell(col).value.clone()).collect();
+        assert_eq!(values, [10.0, 2.0, 6.0].map(Value::Number));
     }
 
     #[test]

@@ -440,6 +440,7 @@ pub fn percentile(mut numbers: Vec<f64>, share: f64, inclusive: bool) -> Res<f64
 fn ranked(env: &Env<'_>, args: &[Operand], largest: bool) -> Res {
     let numbers = collect_numbers(env, &args[..1])?;
     env.map(&args[1..], |k| {
+        env.spend(numbers.len() as u64)?;
         Ok(number(nth(numbers.clone(), to_number(&k[0])?, largest)?))
     })
 }
@@ -447,6 +448,7 @@ fn ranked(env: &Env<'_>, args: &[Operand], largest: bool) -> Res {
 fn quantile(env: &Env<'_>, args: &[Operand], parts: f64, inclusive: bool) -> Res {
     let numbers = collect_numbers(env, &args[..1])?;
     env.map(&args[1..], |k| {
+        env.spend(numbers.len() as u64)?;
         let mut share = to_number(&k[0])?;
         if parts != 1.0 {
             share = share.trunc() / parts;
@@ -459,6 +461,7 @@ fn rank(env: &Env<'_>, args: &[Operand], average: bool) -> Res {
     let numbers = collect_numbers(env, &args[1..2])?;
     let ascending = number_of(env, args, 2, 0.0)? != 0.0;
     env.map(&args[..1], |v| {
+        env.spend(numbers.len() as u64)?;
         let value = to_number(&v[0])?;
         let ties = numbers.iter().filter(|n| **n == value).count();
         if ties == 0 {

@@ -1,7 +1,7 @@
 //! Reads what a person types into a cell, the way Excel does.
 
 use super::model::{ErrorKind, Value};
-use super::numfmt::{date_parts, serial_from_date};
+use super::numfmt::{NumberFormat, date_parts, full_precision, serial_from_date};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
@@ -16,7 +16,24 @@ pub enum Input {
 /// Longest text a cell can hold.
 pub const MAX_CELL_CHARS: usize = 32_767;
 
-pub fn parse_input(raw: &str) -> Input {
+/// Reads text typed into a cell that has a number format. A cell for text keeps it as it is, and a
+/// percent cell takes 7 as 7%. Numbers below 1 stay what they are there, so 0.07 is 7% as well.
+pub fn parse_typed(raw: &str, format: &str, date1904: bool) -> Input {
+    let format = NumberFormat::cached(format);
+    if format.is_text() && !raw.is_empty() {
+        return Input::Text(raw.strip_prefix('\'').unwrap_or(raw).to_owned());
+    }
+    match parse_input(raw, date1904) {
+        Input::Value(Value::Number(v), None | Some("#,##0" | "#,##0.00"))
+            if format.is_percent() && v.abs() >= 1.0 =>
+        {
+            Input::Value(Value::Number(v / 100.0), None)
+        }
+        input => input,
+    }
+}
+
+pub fn parse_input(raw: &str, date1904: bool) -> Input {
     if raw.is_empty() {
         return Input::Empty;
     }
@@ -39,7 +56,7 @@ pub fn parse_input(raw: &str) -> Input {
     if let Some((number, format)) = parse_number(trimmed) {
         return Input::Value(Value::Number(number), format);
     }
-    if let Some((serial, format)) = parse_date_time(trimmed) {
+    if let Some((serial, format)) = parse_date_time(trimmed, date1904) {
         return Input::Value(Value::Number(serial), Some(format));
     }
     Input::Text(raw.to_owned())
@@ -158,7 +175,7 @@ fn full_year(text: &str) -> Option<i64> {
     }
 }
 
-fn valid_date(year: i64, month: u32, day: u32) -> Option<f64> {
+fn valid_date(year: i64, month: u32, day: u32, date1904: bool) -> Option<f64> {
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
     let days = match month {
         2 => 28 + u32::from(leap),
@@ -166,26 +183,27 @@ fn valid_date(year: i64, month: u32, day: u32) -> Option<f64> {
         1..=12 => 31,
         _ => return None,
     };
-    ((1900..=9999).contains(&year) && (1..=days).contains(&day))
-        .then(|| serial_from_date(year, month, day, false))
+    let first = if date1904 { 1904 } else { 1900 };
+    ((first..=9999).contains(&year) && (1..=days).contains(&day))
+        .then(|| serial_from_date(year, month, day, date1904))
 }
 
 /// Year first with dashes or slashes, month first with slashes, or a month's name.
-fn parse_date(text: &str) -> Option<(f64, &'static str)> {
+fn parse_date(text: &str, date1904: bool) -> Option<(f64, &'static str)> {
     let separators: &[char] = &['-', '/', ' ', ','];
     let parts: Vec<&str> = text.split(separators).filter(|p| !p.is_empty()).collect();
     let [a, b, c] = parts[..] else { return None };
     let slashes = text.matches('/').count() == 2;
     let dashes = text.matches('-').count() == 2;
     if a.len() == 4 && (slashes || dashes) {
-        let serial = valid_date(full_year(a)?, small(b, 2)?, small(c, 2)?)?;
+        let serial = valid_date(full_year(a)?, small(b, 2)?, small(c, 2)?, date1904)?;
         return Some((serial, "yyyy-mm-dd"));
     }
     if (slashes || dashes) && !text.contains(' ') {
         if let (Some(month), Some(day)) = (small(a, 2), small(b, 2)) {
-            return Some((valid_date(full_year(c)?, month, day)?, "m/d/yyyy"));
+            return Some((valid_date(full_year(c)?, month, day, date1904)?, "m/d/yyyy"));
         }
-        let serial = valid_date(full_year(c)?, month_by_name(b)?, small(a, 2)?)?;
+        let serial = valid_date(full_year(c)?, month_by_name(b)?, small(a, 2)?, date1904)?;
         return Some((serial, "d-mmm-yy"));
     }
     if slashes || dashes || c.len() != 4 {
@@ -196,7 +214,7 @@ fn parse_date(text: &str) -> Option<(f64, &'static str)> {
         (None, Some(month)) => (month, small(a, 2)?),
         _ => return None,
     };
-    Some((valid_date(full_year(c)?, month, day)?, "d-mmm-yy"))
+    Some((valid_date(full_year(c)?, month, day, date1904)?, "d-mmm-yy"))
 }
 
 /// Hours and minutes, with optional seconds and AM or PM, as part of a day.
@@ -236,20 +254,20 @@ fn parse_time(text: &str) -> Option<(f64, &'static str)> {
     Some((total / 86_400.0, format))
 }
 
-/// A date, a time, or both, in the 1900 system.
-pub fn parse_date_time(text: &str) -> Option<(f64, &'static str)> {
+/// A date, a time, or both, in the 1900 system or the one that starts in 1904.
+pub fn parse_date_time(text: &str, date1904: bool) -> Option<(f64, &'static str)> {
     let text = text.trim();
     if !text.is_ascii() || text.len() > 40 || !text.bytes().any(|b| b.is_ascii_digit()) {
         return None;
     }
-    if let Some(found) = parse_date(text).or_else(|| parse_time(text)) {
+    if let Some(found) = parse_date(text, date1904).or_else(|| parse_time(text)) {
         return Some(found);
     }
     let split = text
         .match_indices([' ', 'T'])
         .find(|(i, _)| text[i + 1..].contains(':') && !text[..*i].contains(':'))?
         .0;
-    let (date, _) = parse_date(text[..split].trim_end())?;
+    let (date, _) = parse_date(text[..split].trim_end(), date1904)?;
     let time = text[split + 1..].trim_end_matches('Z').trim();
     let (time, _) = parse_time(time)?;
     let format = if text.starts_with(|c: char| c.is_ascii_digit()) && text.as_bytes()[4] == b'-' {
@@ -258,6 +276,17 @@ pub fn parse_date_time(text: &str) -> Option<(f64, &'static str)> {
         "m/d/yyyy h:mm"
     };
     Some((date + time, format))
+}
+
+/// How a number is typed into a cell for dates or percentages, or none when digits are all it takes.
+pub fn formatted_input(value: f64, format: &NumberFormat, date1904: bool) -> Option<String> {
+    if format.is_date() {
+        date_input(value, date1904)
+    } else {
+        format
+            .is_percent()
+            .then(|| format!("{}%", full_precision(value * 100.0)))
+    }
 }
 
 /// A serial as a date or time that `parse_input` reads back to the same value.
@@ -284,7 +313,7 @@ mod tests {
     use super::*;
 
     fn number(raw: &str) -> Option<(f64, Option<&'static str>)> {
-        match parse_input(raw) {
+        match parse_input(raw, false) {
             Input::Value(Value::Number(v), format) => Some((v, format)),
             _ => None,
         }
@@ -311,7 +340,7 @@ mod tests {
             "inf",
             "NaN",
         ] {
-            assert_eq!(parse_input(text), Input::Text(text.into()), "{text}");
+            assert_eq!(parse_input(text, false), Input::Text(text.into()), "{text}");
         }
     }
 
@@ -341,7 +370,7 @@ mod tests {
             "10-20-30-40",
             "May",
         ] {
-            assert_eq!(parse_input(text), Input::Text(text.into()), "{text}");
+            assert_eq!(parse_input(text, false), Input::Text(text.into()), "{text}");
         }
         for serial in [45_000.0, 45_000.75, 0.5] {
             let text = date_input(serial, false).unwrap();
@@ -351,12 +380,15 @@ mod tests {
 
     #[test]
     fn formulas_and_forced_text() {
-        assert_eq!(parse_input("=A1+1"), Input::Formula("A1+1".into()));
-        assert_eq!(parse_input("="), Input::Text("=".into()));
-        assert_eq!(parse_input("'007"), Input::Text("007".into()));
-        assert_eq!(parse_input("true"), Input::Value(Value::Bool(true), None));
+        assert_eq!(parse_input("=A1+1", false), Input::Formula("A1+1".into()));
+        assert_eq!(parse_input("=", false), Input::Text("=".into()));
+        assert_eq!(parse_input("'007", false), Input::Text("007".into()));
         assert_eq!(
-            parse_input("#N/A"),
+            parse_input("true", false),
+            Input::Value(Value::Bool(true), None)
+        );
+        assert_eq!(
+            parse_input("#N/A", false),
             Input::Value(Value::Error(ErrorKind::Na), None)
         );
     }

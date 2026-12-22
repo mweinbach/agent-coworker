@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::drawings::{read_comments, read_drawings};
-use super::formula::rewrite::{copy_shift, from_file};
+use super::formula::rewrite::{copy_shift, from_file, inside_table};
 use super::model::{
     Area, Cell, ColumnSpan, CondKind, CondRule, CondValue, DefinedName, ErrorKind, FileKind,
     MAX_COLS, MAX_ROWS, PageSetup, RichRun, Row, Sheet, StyleChange, Table, Validation, Value,
@@ -261,13 +261,17 @@ impl<'a> XlsxFile<'a> {
         Ok(())
     }
 
+    /// Whether dates count from 1904 instead of 1900.
+    pub fn date1904(&self) -> bool {
+        let properties = self.workbook.root.child("workbookPr");
+        properties.is_some_and(|e| e.flag("date1904", false))
+    }
+
     /// Reads the parts as they are now into the model.
     pub fn read(&mut self) -> Result<Workbook, String> {
         let mut book = Workbook::new(FileKind::Xlsx);
         let root = &self.workbook.root;
-        book.date1904 = root
-            .child("workbookPr")
-            .is_some_and(|e| e.flag("date1904", false));
+        book.date1904 = self.date1904();
         book.active = root
             .path(&["bookViews", "workbookView"])
             .and_then(|e| e.index("activeTab"))
@@ -330,9 +334,11 @@ impl<'a> XlsxFile<'a> {
     ) -> Result<(), String> {
         read_settings(&xml.doc.root, &self.styles.palette, sheet);
         read_rules(&xml.doc.root, &self.styles.palette, changes, sheet);
-        read_cells(xml, &self.strings, &self.styles, sheet, notes);
+        let date1904 = self.date1904();
+        read_cells(xml, &self.strings, &self.styles, date1904, sheet, notes);
         let part = sheet.part.clone();
         self.read_parts(&part, sheet, notes)?;
+        leave_out_tables(sheet);
         if let Some(links) = xml.doc.root.child("hyperlinks") {
             let targets = self.package.relationships(&part)?;
             for link in links.all("hyperlink").take(MAX_LIST) {
@@ -696,6 +702,7 @@ fn read_cells(
     xml: &SheetXml,
     strings: &[SharedText],
     styles: &StyleSheet,
+    date1904: bool,
     sheet: &mut Sheet,
     notes: &mut Vec<String>,
 ) {
@@ -717,7 +724,7 @@ fn read_cells(
             let Some(e) = xml.cell(index, col) else {
                 continue;
             };
-            let mut cell = read_cell(&e, strings, styles);
+            let mut cell = read_cell(&e, strings, styles, date1904);
             if let Some(f) = e.child("f") {
                 read_formula(f, &e, (index, col), &mut cell, &mut shared, &mut followers);
             }
@@ -741,6 +748,22 @@ fn read_cells(
         let shift = |a: u32, b: u32| i64::from(a) - i64::from(b);
         let formula = copy_shift(text, shift(row, *top), shift(col, *left));
         sheet.cell_mut(row, col).formula = Some(formula.into());
+    }
+}
+
+/// Formulas inside a table leave out its name when they mean their own row, as in `[@Price]`.
+fn leave_out_tables(sheet: &mut Sheet) {
+    for table in &sheet.tables {
+        let area = table.area;
+        for (_, row) in sheet.rows.range_mut(area.top..=area.bottom) {
+            for (col, cell) in &mut row.cells {
+                if (area.left..=area.right).contains(col)
+                    && let Some(formula) = cell.formula.as_mut().filter(|f| f.contains("[@"))
+                {
+                    *formula = inside_table(formula, &table.name).into();
+                }
+            }
+        }
     }
 }
 
@@ -792,7 +815,7 @@ fn read_formula(
     }
 }
 
-fn read_cell(e: &Element, strings: &[SharedText], styles: &StyleSheet) -> Cell {
+fn read_cell(e: &Element, strings: &[SharedText], styles: &StyleSheet, date1904: bool) -> Cell {
     let mut cell = Cell {
         style: e.index("s").unwrap_or(0) as u32,
         ..Cell::default()
@@ -834,7 +857,8 @@ fn read_cell(e: &Element, strings: &[SharedText], styles: &StyleSheet) -> Cell {
             };
         }
         (Some("d"), Some(raw)) => {
-            cell.value = match super::input::parse_date_time(raw.trim().trim_end_matches('Z')) {
+            let text = raw.trim().trim_end_matches('Z');
+            cell.value = match super::input::parse_date_time(text, date1904) {
                 Some((serial, _)) => Value::Number(serial),
                 None => Value::text(raw),
             };

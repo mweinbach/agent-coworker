@@ -249,6 +249,11 @@ impl NumberFormat {
         self.sections.first().is_some_and(Section::is_date)
     }
 
+    pub fn is_percent(&self) -> bool {
+        let first = self.sections.first();
+        first.is_some_and(|s| s.tokens.contains(&Token::Percent))
+    }
+
     pub fn is_general(&self) -> bool {
         matches!(&self.sections[..], [only] if only.tokens == [Token::General])
     }

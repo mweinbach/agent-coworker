@@ -1,21 +1,29 @@
 //! Operations on the content and look of cells.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use serde_json::Value as Json;
 
 use super::ops::{Action, BorderSpec, Column, Look, SortKey, What};
-use super::{EditOp, Editor, FormulaArea, element, format_number};
+use super::{
+    EditOp, Editor, FormulaArea, FormulaAreas, SharedCells, element, format_number, full_name,
+};
 use crate::sheets::formula::parse::parse;
-use crate::sheets::formula::rewrite::{copy_shift, from_file, to_file};
-use crate::sheets::input::{Input, MAX_CELL_CHARS, parse_date_time, parse_input};
+use crate::sheets::formula::rewrite::{copy_shift, from_file, needs_table, to_file};
+use crate::sheets::input::{Input, MAX_CELL_CHARS, formatted_input, parse_date_time, parse_typed};
 use crate::sheets::model::{
     Area, Edge, HAlign, LineStyle, MAX_COLS, MAX_ROWS, VAlign, Value, cell_name, col_name,
     parse_col,
 };
+use crate::sheets::numfmt::{NumberFormat, format_value};
 use crate::sheets::sheet_xml::text_element;
 use crate::sheets::styles::{Change, StylePatch, hex};
 use crate::sheets::xml::Element;
+
+/// Why Replace leaves a date, time, or percentage alone.
+const NOT_AS_TYPED: &str = "the text is only in its stored number or its look, not in the value as it is typed, such as 2026-01-31 or 25%. Set such cells instead.";
+const NOT_A_DATE: &str = "the result would not be a date, time, or percentage.";
 
 /// Texts added to the workbook's list of texts, written when the file is saved.
 #[derive(Default)]
@@ -92,7 +100,7 @@ impl Editor<'_> {
                             "\"{address}\" in \"cells\" has to be a single cell."
                         ));
                     }
-                    let content = read_content(value, as_typed)?;
+                    let content = self.read_for(sheet, (area.top, area.left), value, as_typed)?;
                     self.set_cell(sheet, area.top, area.left, content)?;
                     names.push(self.name_of(sheet, area));
                 }
@@ -107,16 +115,16 @@ impl Editor<'_> {
             (Some(range), Some(value), None, None) => {
                 let (sheet, area) = self.place(range, sheet)?;
                 self.limited(area)?;
-                let content = read_content(value.as_ref().unwrap_or(&Json::Null), as_typed)?;
+                let value = value.as_ref().unwrap_or(&Json::Null);
                 for row in area.top..=area.bottom {
                     for col in area.left..=area.right {
-                        let content = match &content {
+                        let content = match self.read_for(sheet, (row, col), value, as_typed)? {
                             Content::Formula(formula) => Content::Formula(copy_shift(
-                                formula,
+                                &formula,
                                 i64::from(row - area.top),
                                 i64::from(col - area.left),
                             )),
-                            other => other.clone(),
+                            other => other,
                         };
                         self.set_cell(sheet, row, col, content)?;
                     }
@@ -151,8 +159,9 @@ impl Editor<'_> {
                 self.limited(area)?;
                 for (r, row) in values.iter().enumerate() {
                     for (c, value) in row.iter().enumerate() {
-                        let content = read_content(value, as_typed)?;
-                        self.set_cell(sheet, area.top + r as u32, area.left + c as u32, content)?;
+                        let (row, col) = (area.top + r as u32, area.left + c as u32);
+                        let content = self.read_for(sheet, (row, col), value, as_typed)?;
+                        self.set_cell(sheet, row, col, content)?;
                     }
                 }
                 Ok(format!(
@@ -162,6 +171,49 @@ impl Editor<'_> {
             }
             _ => Err(HOW.into()),
         }
+    }
+
+    /// Reads a JSON value for a cell, whose number format decides what text means.
+    fn read_for(
+        &mut self,
+        sheet: usize,
+        (row, col): (u32, u32),
+        value: &Json,
+        as_typed: bool,
+    ) -> Result<Content, String> {
+        let format = match value {
+            Json::String(_) => self.format_at(sheet, row, col)?,
+            _ => "General".into(),
+        };
+        read_content(value, as_typed, &format, self.file.date1904())
+    }
+
+    /// The table a formula is in, when the formula leaves out its name.
+    fn table_around(
+        &mut self,
+        sheet: usize,
+        row: u32,
+        col: u32,
+        formula: &str,
+    ) -> Result<Option<String>, String> {
+        if !needs_table(formula) {
+            return Ok(None);
+        }
+        let table = self.tables_at(sheet, Area::cell(row, col))?.next();
+        match table {
+            Some(table) => Ok(Some(table.name)),
+            None => Err(format!(
+                "{} is not in a table, so its formula has to name the table, as in Sales[@Price]. Or add the table first.",
+                self.name_of(sheet, Area::cell(row, col))
+            )),
+        }
+    }
+
+    fn format_at(&mut self, sheet: usize, row: u32, col: u32) -> Result<Arc<str>, String> {
+        let style = self.style_of(sheet, row, col)?;
+        let styles = &self.file.styles;
+        let format = self.formats.entry(style);
+        Ok(format.or_insert_with(|| styles.format_of(style)).clone())
     }
 
     /// Puts something in a cell and keeps its look.
@@ -175,7 +227,15 @@ impl Editor<'_> {
         let content = check_content(content)
             .map_err(|e| format!("{}: {e}", self.name_of(sheet, Area::cell(row, col))))?;
         self.release_cell(sheet, row, col, content == Content::Empty)?;
+        let is_new = self.xml(sheet)?.cell(row, col).is_none();
         let mut e = self.xml(sheet)?.cell_or_new(row, col);
+        // A new cell looks like the row or column it is in.
+        if is_new && content != Content::Empty {
+            let style = self.style_of(sheet, row, col)?;
+            if style > 0 {
+                e.set_attr("s", &style.to_string());
+            }
+        }
         let prefix = self.xml(sheet)?.prefix().to_owned();
         e.children.clear();
         for name in ["t", "cm", "vm"] {
@@ -185,8 +245,9 @@ impl Editor<'_> {
         match content {
             Content::Empty => {}
             Content::Formula(formula) => {
+                let table = self.table_around(sheet, row, col, &formula)?;
                 let mut f = element(&prefix, "f");
-                f.set_text(&to_file(&formula));
+                f.set_text(&to_file(&formula, table.as_deref()));
                 e.push(f);
                 self.typed.insert((sheet, row, col));
             }
@@ -269,10 +330,7 @@ impl Editor<'_> {
     }
 
     fn release_formula(&mut self, sheet: usize, row: u32, col: u32) -> Result<(), String> {
-        for (area, (top, left)) in self.formula_areas(sheet)? {
-            if !area.contains(row, col) {
-                continue;
-            }
+        while let Some((area, (top, left))) = self.formula_area_at(sheet, row, col)? {
             if (row, col) != (top, left) {
                 return Err(format!(
                     "{} is filled by the formula in {}. Change or clear {} instead.",
@@ -282,21 +340,22 @@ impl Editor<'_> {
                 ));
             }
             // The other cells only show results of this formula.
+            let cells = self.stored_cells(sheet, area)?;
             let xml = self.xml_mut(sheet)?;
-            for r in area.top..=area.bottom {
-                for c in area.left..=area.right {
-                    if (r, c) == (row, col) {
-                        continue;
-                    }
-                    if let Some(mut e) = xml.cell(r, c) {
-                        e.children.clear();
-                        e.remove_attr("t");
-                        xml.set_cell(r, c, e);
-                    }
+            for (r, c) in cells {
+                if (r, c) == (row, col) {
+                    continue;
+                }
+                if let Some(mut e) = xml.cell(r, c) {
+                    e.children.clear();
+                    e.remove_attr("t");
+                    xml.set_cell(r, c, e);
                 }
             }
             self.touch(sheet, area);
-            self.formula_areas.remove(&sheet);
+            if let Some(known) = self.formula_areas.get_mut(&sheet) {
+                known.remove((row, col));
+            }
         }
         self.detach_shared(sheet, row, col)
     }
@@ -304,11 +363,26 @@ impl Editor<'_> {
     /// Areas filled by one formula: arrays and what-if tables. They are few, and kept between
     /// operations on cells.
     pub fn formula_areas(&mut self, sheet: usize) -> Result<Vec<FormulaArea>, String> {
-        if let Some(known) = self.formula_areas.get(&sheet) {
-            return Ok(known.clone());
+        self.find_formula_areas(sheet)?;
+        Ok(self.formula_areas[&sheet].all())
+    }
+
+    fn formula_area_at(
+        &mut self,
+        sheet: usize,
+        row: u32,
+        col: u32,
+    ) -> Result<Option<FormulaArea>, String> {
+        self.find_formula_areas(sheet)?;
+        Ok(self.formula_areas[&sheet].at(row, col))
+    }
+
+    fn find_formula_areas(&mut self, sheet: usize) -> Result<(), String> {
+        if self.formula_areas.contains_key(&sheet) {
+            return Ok(());
         }
         let xml = self.xml(sheet)?;
-        let mut found = Vec::new();
+        let mut found = FormulaAreas::default();
         for (row, col) in xml.formula_cells() {
             let Some(e) = xml.cell(row, col) else {
                 continue;
@@ -317,11 +391,15 @@ impl Editor<'_> {
             if matches!(f.attr("t").as_deref(), Some("array" | "dataTable"))
                 && let Some(area) = f.attr("ref").and_then(|r| Area::parse(&r))
             {
-                found.push((area, (row, col)));
+                if area == Area::cell(row, col) {
+                    found.single.insert((row, col));
+                } else {
+                    found.large.push((area, (row, col)));
+                }
             }
         }
-        self.formula_areas.insert(sheet, found.clone());
-        Ok(found)
+        self.formula_areas.insert(sheet, found);
+        Ok(())
     }
 
     /// Gives the followers of a shared formula their own text when its first cell changes.
@@ -343,10 +421,25 @@ impl Editor<'_> {
         sheet: usize,
         wanted: impl Fn(Option<&str>) -> bool,
     ) -> Result<(), String> {
+        if !self.shared_cells.contains_key(&sheet) {
+            let xml = self.xml(sheet)?;
+            let mut groups = SharedCells::new();
+            for (row, col) in xml.formula_cells() {
+                let formula = xml.cell(row, col).and_then(|e| e.child("f").cloned());
+                if let Some(f) = formula.filter(|f| f.attr("t").as_deref() == Some("shared")) {
+                    groups.entry(f.attr("si")).or_default().push((row, col));
+                }
+            }
+            self.shared_cells.insert(sheet, groups);
+        }
+        let groups = self.shared_cells[&sheet].iter();
+        let cells = groups
+            .filter(|(id, _)| wanted(id.as_deref()))
+            .flat_map(|(_, cells)| cells);
         let xml = self.xml(sheet)?;
         let mut masters: HashMap<String, (u32, u32, String)> = HashMap::new();
         let mut members = Vec::new();
-        for (row, col) in xml.formula_cells() {
+        for &(row, col) in cells {
             let Some(e) = xml.cell(row, col) else {
                 continue;
             };
@@ -471,12 +564,8 @@ impl Editor<'_> {
         if matches!(what, What::All | What::Contents | What::Values) {
             for (row, col) in &cells {
                 // Results inside the area go with their formula.
-                let owner = self
-                    .formula_areas(sheet)?
-                    .into_iter()
-                    .find(|(a, at)| a.contains(*row, *col) && *at != (*row, *col));
-                match owner {
-                    Some((_, at)) if area.contains(at.0, at.1) => continue,
+                match self.formula_area_at(sheet, *row, *col)? {
+                    Some((_, at)) if at != (*row, *col) && area.contains(at.0, at.1) => continue,
                     _ => self.set_cell(sheet, *row, *col, Content::Empty)?,
                 }
             }
@@ -753,6 +842,8 @@ impl Editor<'_> {
         Ok(copy_shift(text, shift(row, *top), shift(col, *left)))
     }
 
+    /// Replaces text in formulas and in values as they are typed: dates as 2026-01-31, and
+    /// percentages as 25%.
     fn replace(
         &mut self,
         find: &str,
@@ -778,21 +869,39 @@ impl Editor<'_> {
             .case_insensitive(!match_case)
             .build()
             .map_err(|_| "\"find\" is too long.")?;
+        let date1904 = self.file.date1904();
         let mut count = 0;
+        // Cells left alone, by reason: how many, and the first one.
+        let mut skipped: BTreeMap<&str, (usize, String)> = BTreeMap::new();
         for (sheet, area) in places {
             for (row, col) in self.stored_cells(sheet, area)? {
                 let content = self.content_of(sheet, row, col, false)?;
+                let code = self.format_at(sheet, row, col)?;
+                let mut typed = None;
                 let old = match &content {
                     Content::Value(Value::Text(text)) => text.to_string(),
                     Content::Formula(formula) => formula.clone(),
-                    Content::Value(Value::Number(v)) => format_number(*v),
+                    Content::Value(Value::Number(v)) => {
+                        typed = formatted_input(*v, &NumberFormat::cached(&code), date1904);
+                        typed.clone().unwrap_or_else(|| format_number(*v))
+                    }
                     _ => continue,
                 };
-                let is_match = match pattern.find(&old) {
-                    Some(m) => !whole_cell || m.len() == old.len(),
+                let is_match = |text: &str| match pattern.find(text) {
+                    Some(m) => !whole_cell || m.len() == text.len(),
                     None => false,
                 };
-                if !is_match {
+                let mut skip = |reason: &'static str| {
+                    let name = full_name(&self.file.sheets[sheet].name, Area::cell(row, col));
+                    skipped.entry(reason).or_insert((0, name)).0 += 1;
+                };
+                if !is_match(&old) {
+                    if let (Some(_), Content::Value(value @ Value::Number(v))) = (&typed, &content)
+                        && (is_match(&format_number(*v))
+                            || is_match(&format_value(&code, value, date1904).text))
+                    {
+                        skip(NOT_AS_TYPED);
+                    }
                     continue;
                 }
                 let new = pattern
@@ -800,6 +909,13 @@ impl Editor<'_> {
                     .into_owned();
                 let content = match content {
                     Content::Formula(_) => Content::Formula(new),
+                    _ if typed.is_some() => match parse_typed(&new, &code, date1904) {
+                        Input::Value(value @ Value::Number(_), _) => Content::Value(value),
+                        _ => {
+                            skip(NOT_A_DATE);
+                            continue;
+                        }
+                    },
                     Content::Value(Value::Number(_)) => match new.parse::<f64>() {
                         Ok(v) if v.is_finite() => Content::Value(Value::Number(v)),
                         _ => Content::Value(Value::text(new)),
@@ -810,7 +926,13 @@ impl Editor<'_> {
                 count += 1;
             }
         }
-        Ok(format!("Replaced \"{find}\" in {count} cells."))
+        let mut step = format!("Replaced \"{find}\" in {count} cells.");
+        for (reason, (count, first)) in skipped {
+            step.push_str(&format!(
+                " Skipped {count} with a date, time, or percentage, such as {first}: {reason}"
+            ));
+        }
+        Ok(step)
     }
 
     fn sort(
@@ -860,16 +982,6 @@ impl Editor<'_> {
         }
         let mut rows = Vec::new();
         for row in area.top..=area.bottom {
-            let mut cells = Vec::new();
-            for col in area.left..=area.right {
-                cells.push((
-                    self.content_of(sheet, row, col, false)?,
-                    self.xml(sheet)?
-                        .cell(row, col)
-                        .and_then(|e| e.index("s"))
-                        .unwrap_or(0) as u32,
-                ));
-            }
             let mut values = Vec::new();
             for (col, _) in &keys {
                 values.push(match self.content_of(sheet, row, *col, true)? {
@@ -877,7 +989,7 @@ impl Editor<'_> {
                     _ => Value::Empty,
                 });
             }
-            rows.push((row, values, cells));
+            rows.push((row, values));
         }
         rows.sort_by(|a, b| {
             for (i, (_, descending)) in keys.iter().enumerate() {
@@ -895,23 +1007,12 @@ impl Editor<'_> {
             }
             std::cmp::Ordering::Equal
         });
-        for (i, (from, _, cells)) in rows.into_iter().enumerate() {
-            let row = area.top + i as u32;
-            if row == from {
-                continue;
-            }
-            for (c, (content, style)) in cells.into_iter().enumerate() {
-                let col = area.left + c as u32;
-                let content = match content {
-                    Content::Formula(f) => {
-                        Content::Formula(copy_shift(&f, i64::from(row) - i64::from(from), 0))
-                    }
-                    other => other,
-                };
-                self.set_cell(sheet, row, col, content)?;
-                self.set_style(sheet, row, col, style)?;
-            }
-        }
+        let places = (area.top..).zip(rows).map(|(to, (from, _))| (from, to));
+        self.reorder_rows(
+            sheet,
+            area,
+            &places.filter(|(from, to)| from != to).collect(),
+        )?;
         Ok(format!("Sorted {}.", self.name_of(sheet, area)))
     }
 
@@ -1034,8 +1135,14 @@ fn check_content(content: Content) -> Result<Content, String> {
     Ok(content)
 }
 
-/// Reads a JSON value. Text that starts with an equals sign is a formula, and an ISO date is a date.
-pub fn read_content(value: &Json, as_typed: bool) -> Result<Content, String> {
+/// Reads a JSON value for a cell with a number format. Text that starts with an equals sign is a
+/// formula, and an ISO date is a date, unless the cell is for text.
+pub fn read_content(
+    value: &Json,
+    as_typed: bool,
+    format: &str,
+    date1904: bool,
+) -> Result<Content, String> {
     Ok(match value {
         Json::Null => Content::Empty,
         Json::Bool(v) => Content::Value(Value::Bool(*v)),
@@ -1046,7 +1153,7 @@ pub fn read_content(value: &Json, as_typed: bool) -> Result<Content, String> {
                 .ok_or("The number is too large.")?;
             Content::Value(Value::Number(v))
         }
-        Json::String(text) if as_typed => match parse_input(text) {
+        Json::String(text) if as_typed => match parse_typed(text, format, date1904) {
             Input::Empty => Content::Empty,
             Input::Formula(formula) => Content::Formula(formula),
             Input::Value(value, Some(format)) => Content::Formatted(value, format.to_string()),
@@ -1058,7 +1165,9 @@ pub fn read_content(value: &Json, as_typed: bool) -> Result<Content, String> {
                 Content::Formula(formula.trim().to_owned())
             } else if let Some(forced) = text.strip_prefix('\'') {
                 Content::Value(Value::text(forced))
-            } else if let Some((serial, format)) = iso_date(text) {
+            } else if NumberFormat::cached(format).is_text() && !text.is_empty() {
+                Content::Value(Value::text(text))
+            } else if let Some((serial, format)) = iso_date(text, date1904) {
                 Content::Formatted(Value::Number(serial), format.into())
             } else if text.is_empty() {
                 Content::Empty
@@ -1072,7 +1181,7 @@ pub fn read_content(value: &Json, as_typed: bool) -> Result<Content, String> {
     })
 }
 
-fn iso_date(text: &str) -> Option<(f64, &'static str)> {
+fn iso_date(text: &str, date1904: bool) -> Option<(f64, &'static str)> {
     let shape = |i: usize, c: u8| match i {
         4 | 7 => c == b'-',
         _ => c.is_ascii_digit(),
@@ -1082,9 +1191,9 @@ fn iso_date(text: &str) -> Option<(f64, &'static str)> {
         return None;
     }
     match text.as_bytes().get(10) {
-        None => Some((parse_date_time(text)?.0, "yyyy-mm-dd")),
+        None => Some((parse_date_time(text, date1904)?.0, "yyyy-mm-dd")),
         Some(b' ' | b'T') => Some((
-            parse_date_time(&text.replace('T', " "))?.0,
+            parse_date_time(&text.replace('T', " "), date1904)?.0,
             "yyyy-mm-dd hh:mm",
         )),
         _ => None,

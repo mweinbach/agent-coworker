@@ -10,6 +10,7 @@ use crate::sheets::formula::eval::{
 use crate::sheets::input::{MAX_CELL_CHARS, parse_date_time};
 use crate::sheets::model::{ErrorKind, Value};
 use crate::sheets::numfmt::format_value;
+use crate::sheets::package::{from_windows, to_windows};
 
 pub const FUNCTIONS: &[Function] = &[
     scalar("LEN", 1, 1, |_, v| {
@@ -127,7 +128,13 @@ pub const FUNCTIONS: &[Function] = &[
             return Ok(Value::text(text));
         }
         if v.len() < 4 || v[3].is_empty() {
-            return limited(text.replace(&old, &new));
+            // The length is known before the text is made, which could take gigabytes.
+            let chars = |text: &str| text.chars().count();
+            let count = text.matches(&old).count();
+            if chars(&text) - count * chars(&old) + count * chars(&new) > MAX_CELL_CHARS {
+                return Err(ErrorKind::Value.into());
+            }
+            return Ok(Value::text(text.replace(&old, &new)));
         }
         let nth = whole_at(v, 3, 1.0)?;
         if nth < 1 {
@@ -229,7 +236,7 @@ pub const FUNCTIONS: &[Function] = &[
     }),
     scalar("CODE", 1, 1, |_, v| {
         let c = to_text(&v[0])?.chars().next().ok_or(ErrorKind::Value)?;
-        let code = (1..=255u8).find(|&b| from_windows(b) == c);
+        let code = to_windows(c).filter(|&b| b > 0);
         Ok(number(f64::from(code.unwrap_or(b'?'))))
     }),
     scalar("UNICHAR", 1, 1, |_, v| {
@@ -304,12 +311,12 @@ pub const FUNCTIONS: &[Function] = &[
         )
     }),
     scalar("DATEVALUE", 1, 1, |env, v| {
-        let (serial, _) = parse_date_time(&to_text(&v[0])?).ok_or(ErrorKind::Value)?;
-        let shift = if env.book().date1904 { 1462.0 } else { 0.0 };
-        Ok(number(serial.floor() - shift))
+        let date1904 = env.book().date1904;
+        let found = parse_date_time(&to_text(&v[0])?, date1904);
+        Ok(number(found.ok_or(ErrorKind::Value)?.0.floor()))
     }),
     scalar("TIMEVALUE", 1, 1, |_, v| {
-        let (serial, _) = parse_date_time(&to_text(&v[0])?).ok_or(ErrorKind::Value)?;
+        let (serial, _) = parse_date_time(&to_text(&v[0])?, false).ok_or(ErrorKind::Value)?;
         Ok(number(serial.fract()))
     }),
 ];
@@ -379,19 +386,6 @@ fn fixed(v: &[Value], whole: &str, close: &str) -> Res<Value> {
     Ok(Value::text(
         format_value(&code, &Value::Number(value), false).text,
     ))
-}
-
-/// The Windows Latin code page, which CHAR and CODE use.
-fn from_windows(code: u8) -> char {
-    const HIGH: [char; 32] = [
-        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
-        '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
-        'ž', 'Ÿ',
-    ];
-    match code {
-        0x80..=0x9F => HIGH[usize::from(code - 0x80)],
-        _ => char::from(code),
-    }
 }
 
 /// Where the text of TEXTBEFORE and TEXTAFTER is cut.

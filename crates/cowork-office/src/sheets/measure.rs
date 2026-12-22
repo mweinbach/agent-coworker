@@ -9,6 +9,10 @@ use crate::render::text::{TextStyle, measure};
 
 /// The widest a column gets from its content alone, in characters.
 const MAX_FIT: f64 = 60.0;
+/// Seven pixels a character, and five around the text. One more character looks calmer.
+const fn fit_chars(points: f64) -> f64 {
+    (points / 0.75 + 5.0) / 7.0 + 1.0
+}
 const MAX_MEASURED: usize = 200_000;
 /// More than this is wider than any column gets, even in the narrowest letters.
 const MAX_LINE_CHARS: usize = 1_000;
@@ -26,6 +30,11 @@ pub fn text_style(font: &Font) -> TextStyle {
             .map_or(Color::BLACK, |[r, g, b]| Color::rgb(r, g, b)),
         ..TextStyle::default()
     }
+}
+
+fn line_start(line: &str) -> &str {
+    let end = line.char_indices().nth(MAX_LINE_CHARS).map(|c| c.0);
+    &line[..end.unwrap_or(line.len())]
 }
 
 /// The width in characters that shows all of each column's content.
@@ -49,6 +58,13 @@ pub fn fitting_widths(book: &Workbook, sheet: usize, area: Area) -> BTreeMap<u32
             if cell.value.is_empty() || style.align.wrap || sheet.merge_at(row, *col).is_some() {
                 continue;
             }
+            // Measuring is slow, and this column does not get any wider.
+            if widest
+                .get(col)
+                .is_some_and(|w| fit_chars(f64::from(*w)) >= MAX_FIT)
+            {
+                continue;
+            }
             count += 1;
             if count > MAX_MEASURED {
                 break;
@@ -57,10 +73,7 @@ pub fn fitting_widths(book: &Workbook, sheet: usize, area: Area) -> BTreeMap<u32
             let text = book.shown(cell).text;
             let mut width = text
                 .lines()
-                .map(|line| {
-                    let end = line.char_indices().nth(MAX_LINE_CHARS).map(|c| c.0);
-                    measure(fonts, &line[..end.unwrap_or(line.len())], &look)
-                })
+                .map(|line| measure(fonts, line_start(line), &look))
                 .fold(0.0, f32::max);
             if style.align.horizontal != HAlign::Center {
                 width += f32::from(style.align.indent) * 6.75;
@@ -90,7 +103,7 @@ pub fn fitting_widths(book: &Workbook, sheet: usize, area: Area) -> BTreeMap<u32
     let mut alone: BTreeMap<u32, f32> = BTreeMap::new();
     for (col, cell) in titles.into_iter().filter(|t| !widest.contains_key(&t.0)) {
         let look = text_style(&book.style(cell.style).font);
-        let width = measure(fonts, &book.shown(cell).text, &look);
+        let width = measure(fonts, line_start(&book.shown(cell).text), &look);
         let entry = alone.entry(col).or_default();
         *entry = entry.max(width);
     }
@@ -98,8 +111,7 @@ pub fn fitting_widths(book: &Workbook, sheet: usize, area: Area) -> BTreeMap<u32
     widest
         .into_iter()
         .map(|(col, points)| {
-            // Seven pixels a character, and five around the text. One more character looks calmer.
-            let chars = (f64::from(points) / 0.75 + 5.0) / 7.0 + 1.0;
+            let chars = fit_chars(f64::from(points));
             (col, (chars.clamp(3.0, MAX_FIT) * 100.0).round() / 100.0)
         })
         .collect()

@@ -677,6 +677,53 @@ fn work_is_bounded() {
 }
 
 #[test]
+fn work_that_reads_no_cells_is_bounded() {
+    for formula in [
+        "=LET(f,LAMBDA(g,n,IF(n=0,0,g(g,n-1)+g(g,n-1))),f(f,40))",
+        "=SUM(LEN(SEQUENCE(100000)&REPT(\"x\",32000)))",
+        "=LET(t,REPT(\"x\",32000),SUM(MAP(SEQUENCE(1000000),LAMBDA(i,LEN(t)))))",
+        "=LET(a,SEQUENCE(1000000),SUM(MAP(a,LAMBDA(i,SUM(a)))))",
+        "=LET(a,SEQUENCE(1000000),SUM(XMATCH(-a,a)))",
+        "=REDUCE(0,SEQUENCE(1000000),LAMBDA(a,b,ROWS(SEQUENCE(1000000))))",
+        "=SUM(LARGE(SEQUENCE(100000),SEQUENCE(100000)))",
+    ] {
+        let mut book = book(&[("S", &[("A1", formula)])]);
+        let start = std::time::Instant::now();
+        let outcome = recalculate(&mut book, Scope::All);
+        assert_eq!(outcome.kept.len(), 1, "{formula}");
+        assert_eq!(outcome.kept[0].reason, "It takes too long to calculate.");
+        // The count of work ends it, not the clock.
+        assert!(start.elapsed().as_secs() < 50, "{formula}");
+    }
+}
+
+#[test]
+fn large_formulas_that_people_use_are_calculated() {
+    let mut book = book(&[(
+        "S",
+        &[
+            (
+                "A1",
+                "=LET(a,SEQUENCE(20000),SUM(MAP(a,LAMBDA(i,INDEX(a,i)*2))))",
+            ),
+            ("A2", "=SUM(LEN(SEQUENCE(100000)&REPT(\"x\",100)))"),
+            ("A3", "=LEN(SUBSTITUTE(REPT(\"ab\",10000),\"b\",\"cd\"))"),
+            (
+                "A4",
+                "=SUBSTITUTE(REPT(\"a\",32000),\"a\",REPT(\"b\",32000))",
+            ),
+            ("A5", "=REDUCE(0,SEQUENCE(200000),LAMBDA(a,b,a+b))"),
+        ],
+    )]);
+    assert_eq!(recalculate(&mut book, Scope::All).kept, []);
+    let values: Vec<_> = (0..5)
+        .map(|row| show(&book.sheets[0].cell(row, 0).unwrap().value))
+        .collect();
+    let expected = ["400020000", "10488895", "30000", "#VALUE!", "20000100000"];
+    assert_eq!(values, expected);
+}
+
+#[test]
 fn arrays_grow_shrink_and_do_not_overwrite() {
     let mut book = book(&[(
         "S",

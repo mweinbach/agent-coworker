@@ -114,7 +114,7 @@ pub fn edit_file(
     }
     notes.push("Text files hold values as they are shown, without formulas and formatting.".into());
     Ok(Saved {
-        bytes: csv::write_csv(&book, chosen, output),
+        bytes: csv::write_csv(&book, chosen, output, false),
         report: edited.report,
         notes,
     })
@@ -139,7 +139,7 @@ fn edit_text(bytes: &[u8], source: &str, output: &str, ops: &[EditOp]) -> Result
             ));
         }
     }
-    let book = csv::read_csv(bytes, source);
+    let book = csv::read_values(bytes, source);
     if book.sheets[0].truncated {
         return Err("The file is too large to edit.".into());
     }
@@ -156,9 +156,9 @@ fn edit_text(bytes: &[u8], source: &str, output: &str, ops: &[EditOp]) -> Result
             .push("Text files hold values, so only the results of the formulas were saved.".into());
     }
     let bytes = if extension(source) == extension(output) {
-        csv::rewrite_csv(bytes, source, &result, sheet)
+        csv::rewrite_csv(bytes, source, &result, sheet, ops)
     } else {
-        csv::write_csv(&result, sheet, output)
+        csv::write_csv(&result, sheet, output, true)
     };
     Ok(Saved {
         bytes,
@@ -215,6 +215,56 @@ mod tests {
         assert_eq!(sheet.cell(1, 0).unwrap().value, Value::text("001"));
         assert_eq!(book.shown(sheet.cell(1, 2).unwrap()).text, "10.50");
         assert!(book.style(sheet.cell(0, 0).unwrap().style).font.bold);
+    }
+
+    #[test]
+    fn text_files_get_all_decimals_and_keep_blank_rows_at_the_end() {
+        let source = b"item,price\nTea,1.50\nRice,2.25\n,\n\n";
+        let after = |ops: serde_json::Value| {
+            let saved = save("a.csv", source, "a.csv", ops).unwrap();
+            String::from_utf8(saved.bytes).unwrap()
+        };
+        assert_eq!(
+            after(json!([
+                {"op": "set", "range": "a!B2", "value": 1.239},
+                {"op": "set", "range": "a!B3", "value": "=B2*2"}
+            ])),
+            "item,price\nTea,1.239\nRice,2.478\n,\n\n"
+        );
+        assert_eq!(
+            after(
+                json!([{"op": "set", "range": "a!A2", "values": [["Tea", 3], ["Rice", "5.125%"]], "as_typed": true}])
+            ),
+            "item,price\nTea,3.00\nRice,5.125%\n,\n\n"
+        );
+        // A row added at the end takes the place of a blank one, and moved rows do not use them up.
+        assert_eq!(
+            after(json!([{"op": "set", "range": "a!A4", "values": [["Salt", 1]]}])),
+            "item,price\nTea,1.50\nRice,2.25\nSalt,1\n\n"
+        );
+        assert_eq!(
+            after(json!([
+                {"op": "insert_rows", "sheet": "a", "at": 2, "count": 3},
+                {"op": "delete_rows", "sheet": "a", "at": 2, "count": 4}
+            ])),
+            "item,price\nRice,2.25\n,\n\n"
+        );
+        assert_eq!(
+            after(json!([{"op": "delete_rows", "sheet": "a", "at": 4, "count": 9}])),
+            "item,price\nTea,1.50\nRice,2.25\n"
+        );
+        let saved = save(
+            "a.csv",
+            source,
+            "a.tsv",
+            json!([{"op": "set", "range": "a!B2", "value": 1.239}]),
+        );
+        assert!(
+            saved
+                .unwrap()
+                .bytes
+                .starts_with(b"item\tprice\nTea\t1.239\n")
+        );
     }
 
     #[test]

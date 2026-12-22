@@ -38,6 +38,27 @@ pub fn utf16_units(bytes: &[u8]) -> Option<Vec<u16>> {
     Some(rest.as_chunks().0.iter().map(|c| read(*c)).collect())
 }
 
+/// A character of the Windows code page for Western Europe, 1252, which old text files and the
+/// functions CHAR and CODE use.
+pub fn from_windows(code: u8) -> char {
+    const HIGH: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
+        '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
+        'ž', 'Ÿ',
+    ];
+    match code {
+        0x80..=0x9F => HIGH[usize::from(code - 0x80)],
+        _ => char::from(code),
+    }
+}
+
+pub fn to_windows(c: char) -> Option<u8> {
+    match u8::try_from(c) {
+        Ok(code) if from_windows(code) == c => Some(code),
+        _ => (0x80..=0x9F).find(|&code| from_windows(code) == c),
+    }
+}
+
 pub struct Package<'a> {
     source: &'a [u8],
     archive: Option<BoundedZipArchive<'a>>,

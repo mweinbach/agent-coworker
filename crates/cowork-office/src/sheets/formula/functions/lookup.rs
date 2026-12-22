@@ -234,6 +234,7 @@ impl Table {
     fn new(env: &Env<'_>, operand: &Operand) -> Res<Self> {
         Ok(match operand {
             Operand::Area(place) => Self::Area(*place),
+            Operand::Array(array) => Self::Array(array.clone()),
             Operand::Value(Value::Error(e)) => return Err((*e).into()),
             other => Self::Array(env.array(other)?),
         })
@@ -256,7 +257,10 @@ impl Table {
     fn get(&self, env: &Env<'_>, row: u32, col: u32) -> Res<Value> {
         match self {
             Self::Area(p) => env.cell(p.sheet, p.area.top + row, p.area.left + col),
-            Self::Array(array) => Ok(array.get(row, col).clone()),
+            Self::Array(array) => {
+                env.spend(1)?;
+                Ok(array.get(row, col).clone())
+            }
         }
     }
 

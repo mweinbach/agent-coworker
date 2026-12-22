@@ -2,28 +2,32 @@
 //!
 //! Text flows through columns and pages one paragraph or table row at a time. Table cells, notes,
 //! headers, and text boxes are laid out first as a list of [`Strip`]s, which are lines or rows that
-//! stay whole, and then painted wherever there is room.
+//! stay whole. What goes on a page is written down as a list of [`Item`]s, and only the pages that
+//! someone looks at are painted.
 
 mod draw;
 mod flow;
+mod keep;
+mod pages;
 mod table;
 mod text;
 
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use crate::render::fonts::FontBook;
-use crate::render::image::ImageData;
 use crate::render::text::{Line, LineHeight, ParagraphLayout};
-use crate::render::{
-    Color, LaidOut, LaidOutPage, Op, Page, PageSelection, Path, Rect, Stroke, Transform,
-};
+use crate::render::{LaidOut, LaidOutPage, Op, Page, PageSelection, Path, Rect, Stroke, Transform};
 
-use self::table::LaidTable;
-pub use self::text::Cache;
+pub use self::keep::Cache;
+pub use self::pages::Pages;
+use self::table::{Carried, LaidTable, RowPart};
 use self::text::{Context, LaidLabel, OffsetMap};
 use super::content::{Block, Para, PieceKind};
-use super::document::{Docx, Section, Which};
+use super::document::{Docx, Notes, Section, Which};
 use super::numbering::format_number;
 use super::props::{Border, BorderStyle};
 
@@ -40,6 +44,35 @@ pub struct Options {
     /// Collects where every character is, for editing.
     pub places: bool,
 }
+
+/// When to stop before the end of a long document.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Limits<'a> {
+    /// Stops at this time, but not before `least` pages are done.
+    pub until: Option<Instant>,
+    pub least: usize,
+    /// Stops when it becomes true.
+    pub cancel: Option<&'a AtomicBool>,
+}
+
+impl Limits<'_> {
+    /// Whether to stop with this many pages done.
+    fn is_over(&self, done: usize) -> bool {
+        self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            || done >= self.least && self.until.is_some_and(|time| Instant::now() >= time)
+    }
+}
+
+/// Why the layout did not get to the end. The pages so far are good.
+#[derive(Debug)]
+enum Halt {
+    /// It ran into its [`Limits`].
+    Limit,
+    /// There are as many pages as there can be.
+    Full,
+}
+
+type Flow = Result<(), Halt>;
 
 impl Default for Options {
     fn default() -> Self {
@@ -97,10 +130,6 @@ pub struct Placed {
     pub pages: Vec<PlacedPage>,
     pub total: usize,
     pub notes: Vec<String>,
-    /// The page each paragraph starts on, counted from zero.
-    pub starts: HashMap<String, usize>,
-    /// Printed page numbers of all pages.
-    pub numbers: Vec<String>,
 }
 
 impl Placed {
@@ -158,7 +187,16 @@ struct LaidPara {
 
 impl LaidPara {
     fn height(&self) -> f32 {
-        self.top + self.bottom + self.lines.iter().map(|l| l.gap + l.height).sum::<f32>()
+        self.height_of(0..self.lines.len())
+    }
+
+    /// The height of some of its lines, with the borders above the first and below the last.
+    fn height_of(&self, lines: Range<usize>) -> f32 {
+        let top = if lines.start == 0 { self.top } else { 0.0 };
+        let last = lines.end == self.lines.len();
+        let bottom = if last { self.bottom } else { 0.0 };
+        let lines = self.lines[lines].iter();
+        top + bottom + lines.map(|l| l.gap + l.height).sum::<f32>()
     }
 }
 
@@ -199,17 +237,32 @@ struct Float {
     full: bool,
 }
 
-#[derive(Debug, Default)]
+/// Something that goes on a page.
+#[derive(Debug, Clone)]
+enum What {
+    Para(Arc<LaidPara>, Range<usize>),
+    /// Rows, and how far the text of merged cells got on earlier pages.
+    Rows(Arc<LaidTable>, Vec<RowPart>, Carried),
+    /// A picture or box that is placed on its own: its number in the pieces of the paragraph, its
+    /// size, and whether it is behind the text.
+    Object(Arc<Para>, usize, (f32, f32), bool),
+}
+
+#[derive(Debug, Clone)]
+struct Item {
+    what: What,
+    x: f32,
+    y: f32,
+    context: Context,
+}
+
+/// A page before it is painted.
+#[derive(Debug, Clone, Default)]
 struct Sheet {
     section: usize,
     number: i64,
     which: Option<Which>,
-    under: Vec<Op>,
-    behind: Vec<Op>,
-    main: Vec<Op>,
-    front: Vec<Op>,
-    lines: Vec<TextLine>,
-    boxes: Vec<PlacedBox>,
+    items: Vec<Item>,
     floats: Vec<Float>,
     notes: Vec<Strip>,
     notes_height: f32,
@@ -217,6 +270,17 @@ struct Sheet {
     used: f32,
     /// Lines between columns: x, top, and bottom.
     rules: Vec<(f32, f32, f32)>,
+}
+
+/// The page being painted.
+#[derive(Debug, Default)]
+struct Canvas {
+    under: Vec<Op>,
+    behind: Vec<Op>,
+    main: Vec<Op>,
+    front: Vec<Op>,
+    lines: Vec<TextLine>,
+    boxes: Vec<PlacedBox>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,49 +294,35 @@ enum Layer {
 struct Engine<'a> {
     docx: &'a Docx,
     book: &'a FontBook,
-    cache: &'a mut Cache,
+    cache: &'a Cache,
     options: Options,
-    sections: Vec<Section>,
+    limits: Limits<'a>,
+    sections: Arc<Vec<Section>>,
     sheets: Vec<Sheet>,
-    /// The page being drawn on.
+    /// The page being filled.
     on: usize,
+    canvas: Canvas,
     layer: Layer,
-    footnotes: HashMap<String, Vec<Block>>,
-    endnotes: HashMap<String, Vec<Block>>,
+    footnotes: Arc<Notes>,
+    endnotes: Arc<Notes>,
     laid_notes: HashMap<String, Arc<Strips>>,
-    /// Marks for footnotes (true) and endnotes (false) by id.
-    numbers: HashMap<(bool, String), String>,
-    images: HashMap<String, Option<Arc<ImageData>>>,
+    /// Marks of notes.
+    numbers: Arc<Marks>,
+    /// Heights of headers (true) and footers (false).
+    margins: HashMap<(usize, Which, bool), f32>,
+    /// First and last page of each block so far, and of the one being laid out.
+    spans: Vec<(u32, u32)>,
+    span: Option<(u32, u32)>,
     messages: BTreeSet<String>,
-    starts: HashMap<String, usize>,
     nesting: usize,
 }
 
-/// Lays out the document. `cache` makes repeated layouts of a document being edited fast.
-pub fn lay_out(docx: &Docx, options: Options, cache: &mut Cache) -> Result<Placed, String> {
-    cache.start_pass();
-    let blocks = docx.body_blocks();
-    let mut engine = Engine {
-        docx,
-        book: FontBook::shared(),
-        cache,
-        options,
-        sections: docx.sections(),
-        sheets: Vec::new(),
-        on: 0,
-        layer: Layer::Main,
-        footnotes: docx.notes("footnotes"),
-        endnotes: docx.notes("endnotes"),
-        laid_notes: HashMap::new(),
-        numbers: HashMap::new(),
-        images: HashMap::new(),
-        messages: BTreeSet::new(),
-        starts: HashMap::new(),
-        nesting: 0,
-    };
-    let endnotes = engine.number_notes(&blocks);
-    engine.flow(&blocks, &endnotes)?;
-    engine.finish()
+/// Marks for footnotes (true) and endnotes (false) by id.
+type Marks = HashMap<(bool, String), String>;
+
+/// Lays out the document and paints the pages asked for.
+pub fn lay_out(docx: &Docx, options: Options) -> Placed {
+    Pages::all(docx, options).paint(options.pages)
 }
 
 /// Every paragraph in reading order, including those in tables.
@@ -314,7 +364,7 @@ impl Engine<'_> {
     fn number_notes(&mut self, blocks: &[Block]) -> Vec<String> {
         let mut footnotes = 0;
         let mut endnotes = Vec::new();
-        let numbers = &mut self.numbers;
+        let mut numbers = Marks::new();
         each_para(blocks, &mut |p| {
             for piece in &p.pieces {
                 match &piece.kind {
@@ -331,6 +381,7 @@ impl Engine<'_> {
                 }
             }
         });
+        self.numbers = Arc::new(numbers);
         endnotes
     }
 
@@ -445,15 +496,17 @@ impl Engine<'_> {
         }
     }
 
+    /// Whether a paragraph shares its borders with the one before it.
+    fn joins(before: &Before, para: &Para) -> bool {
+        let has_box = |p: &Para| p.props.top.is_some() || p.props.left_border.is_some();
+        let before = before.para.as_ref();
+        before.is_some_and(|p| has_box(p) && same_borders(p, para))
+    }
+
     /// Joins the borders of paragraphs that share them. The space between them is then inside the
     /// box, so it moves from `gap` into the paragraph.
     fn join_borders(before: &Before, laid: &mut LaidPara, gap: &mut f32) {
-        let has_box = |p: &Para| p.props.top.is_some() || p.props.left_border.is_some();
-        if before
-            .para
-            .as_ref()
-            .is_some_and(|p| has_box(p) && same_borders(p, &laid.para))
-        {
+        if Self::joins(before, &laid.para) {
             laid.joined = true;
             laid.top = border_room(laid.para.props.between) + std::mem::take(gap);
         }
@@ -533,23 +586,12 @@ impl Engine<'_> {
 
     // --- Painting ---------------------------------------------------------------------------
 
-    fn wanted(&self, sheet: usize) -> bool {
-        self.options.pages.contains(sheet)
-    }
-
-    fn sheet(&mut self) -> &mut Sheet {
-        let on = self.on;
-        &mut self.sheets[on]
-    }
-
     fn ops(&mut self) -> &mut Vec<Op> {
-        let layer = self.layer;
-        let sheet = self.sheet();
-        match layer {
-            Layer::Under => &mut sheet.under,
-            Layer::Behind => &mut sheet.behind,
-            Layer::Main => &mut sheet.main,
-            Layer::Front => &mut sheet.front,
+        match self.layer {
+            Layer::Under => &mut self.canvas.under,
+            Layer::Behind => &mut self.canvas.behind,
+            Layer::Main => &mut self.canvas.main,
+            Layer::Front => &mut self.canvas.front,
         }
     }
 
@@ -600,32 +642,19 @@ impl Engine<'_> {
         }
     }
 
-    /// Paints some lines of a paragraph whose column starts at `x`. Returns the height used.
+    /// Paints some lines of a paragraph whose column starts at `x`.
     fn paint_para(
         &mut self,
         laid: &LaidPara,
-        lines: std::ops::Range<usize>,
+        lines: Range<usize>,
         x: f32,
         y: f32,
         context: &Context,
-    ) -> f32 {
+    ) {
         let first = lines.start == 0;
         let last = lines.end == laid.lines.len();
         let top = if first { laid.top } else { 0.0 };
-        let bottom = if last { laid.bottom } else { 0.0 };
-        let height = top
-            + bottom
-            + laid.lines[lines.clone()]
-                .iter()
-                .map(|l| l.gap + l.height)
-                .sum::<f32>();
-        if first {
-            let on = self.on;
-            self.starts.entry(laid.para.id.clone()).or_insert(on);
-        }
-        if !self.wanted(self.on) {
-            return height;
-        }
+        let height = laid.height_of(lines.clone());
         let props = &laid.para.props;
         let indents = text::indents(&laid.para);
         let left = x + indents.left + indents.first.min(0.0) - border_room(props.left_border);
@@ -688,7 +717,6 @@ impl Engine<'_> {
             }
             at += line.height;
         }
-        height
     }
 
     /// Records where a line's characters are.
@@ -729,7 +757,7 @@ impl Engine<'_> {
         let baseline = y + inner.baseline - inner.top - line.lead;
         let last = index + 1 == laid.lines.len();
         let block = laid.para.id.clone();
-        self.sheet().lines.push(TextLine {
+        self.canvas.lines.push(TextLine {
             block,
             start,
             end,
@@ -805,129 +833,6 @@ impl Engine<'_> {
             ..Context::default()
         };
         self.lay_blocks(&blocks, width, &context)
-    }
-
-    fn finish(mut self) -> Result<Placed, String> {
-        let total = self.sheets.len();
-        let numbers: Vec<String> = self
-            .sheets
-            .iter()
-            .map(|s| format_number(s.number, &self.sections[s.section].number_format))
-            .collect();
-        let mut pages = Vec::new();
-        for (index, number) in numbers.iter().enumerate() {
-            if !self.wanted(index) {
-                continue;
-            }
-            self.on = index;
-            let section_index = self.sheets[index].section;
-            let section = self.sections[section_index].clone();
-            let page = Some((number.clone(), total.to_string()));
-            if let Some(which) = self.sheets[index].which {
-                self.layer = Layer::Under;
-                let left = section.margins[1];
-                let context = Context {
-                    page: page.clone(),
-                    show_changes: self.options.show_changes,
-                    ..Context::default()
-                };
-                let header = self.margin_text(section_index, which, true, page.clone());
-                self.paint_strips(&header.list, left, section.header_distance, &context);
-                let footer = self.margin_text(section_index, which, false, page);
-                let top = section.height - section.footer_distance - footer.height;
-                self.paint_strips(&footer.list, left, top, &context);
-            }
-            self.layer = Layer::Main;
-            self.paint_notes(&section);
-            self.paint_page_frame(&section);
-            let sheet = std::mem::take(&mut self.sheets[index]);
-            let mut page = Page::new(section.width, section.height);
-            page.ops = sheet.under;
-            page.ops.extend(sheet.behind);
-            page.ops.extend(sheet.main);
-            page.ops.extend(sheet.front);
-            pages.push(PlacedPage {
-                index,
-                number: number.clone(),
-                page,
-                lines: sheet.lines,
-                boxes: sheet.boxes,
-            });
-        }
-        Ok(Placed {
-            pages,
-            total,
-            notes: self.messages.into_iter().collect(),
-            starts: self.starts,
-            numbers,
-        })
-    }
-
-    fn paint_notes(&mut self, section: &Section) {
-        let strips = std::mem::take(&mut self.sheet().notes);
-        if strips.is_empty() {
-            return;
-        }
-        let left = section.margins[1];
-        let top = section.height - section.margins[2] - self.sheet().notes_height;
-        let width = section.width - left - section.margins[3];
-        let rule = Op::line(
-            (left, top + flow::NOTE_RULE / 2.0),
-            (left + width.min(144.0), top + flow::NOTE_RULE / 2.0),
-            Stroke::solid(Color::BLACK, 0.5),
-        );
-        self.ops().extend(rule);
-        self.paint_strips(&strips, left, top + flow::NOTE_RULE, &Context::default());
-    }
-
-    fn paint_page_frame(&mut self, section: &Section) {
-        for (x, top, bottom) in std::mem::take(&mut self.sheet().rules) {
-            let line = Op::line((x, top), (x, bottom), Stroke::solid(Color::BLACK, 0.5));
-            self.ops().extend(line);
-        }
-        let [top, left, bottom, right] = section.borders;
-        let space = |b: Option<Border>| b.map_or(0.0, |b| b.space + b.width / 2.0);
-        let (x0, y0, x1, y1) = if section.borders_from_text {
-            (
-                section.margins[1] - space(left),
-                section.margins[0] - space(top),
-                section.width - section.margins[3] + space(right),
-                section.height - section.margins[2] + space(bottom),
-            )
-        } else {
-            (
-                space(left),
-                space(top),
-                section.width - space(right),
-                section.height - space(bottom),
-            )
-        };
-        self.paint_border(top, (x0, y0), (x1, y0));
-        self.paint_border(bottom, (x0, y1), (x1, y1));
-        self.paint_border(left, (x0, y0), (x0, y1));
-        self.paint_border(right, (x1, y0), (x1, y1));
-        if section.vertical_center && self.sheet().floats.is_empty() {
-            let used = self.sheet().used;
-            let room = section.height - section.margins[2] - used;
-            if room > 1.0 {
-                let shift = room / 2.0;
-                let sheet = self.sheet();
-                let ops = std::mem::take(&mut sheet.main);
-                sheet.main.push(Op::Group {
-                    transform: Transform::from_translate(0.0, shift),
-                    clip: None,
-                    opacity: 1.0,
-                    ops,
-                });
-                for line in &mut sheet.lines {
-                    line.rect.y += shift;
-                    line.baseline += shift;
-                }
-                for item in &mut sheet.boxes {
-                    item.rect.y += shift;
-                }
-            }
-        }
     }
 }
 

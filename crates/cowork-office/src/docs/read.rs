@@ -3,13 +3,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
-use crate::render::PageSelection;
 use crate::render::text::OBJECT_CHAR;
 
 use super::content::{Block, COLUMN_BREAK, PAGE_BREAK, Para, PieceKind, ShapeKind, Table};
 use super::document::{Docx, Which};
 use super::edit::{changes, comments};
-use super::layout::{self, Cache, Options, each_para};
+use super::layout::{Options, Pages, each_para};
 use super::props::{RunProps, VertAlign};
 use super::styles::StyleKind;
 
@@ -488,14 +487,8 @@ fn plural(count: usize, what: &str) -> String {
 /// What the document holds: headings with their ids, sections, headers, and counts.
 pub fn outline(docx: &Docx) -> Result<String, String> {
     let blocks = docx.body_blocks();
-    let placed = layout::lay_out(
-        docx,
-        Options {
-            pages: PageSelection { first: 0, count: 0 },
-            ..Options::default()
-        },
-        &mut Cache::default(),
-    )?;
+    let placed = Pages::all(docx, Options::default());
+    let starts = placed.starts();
     let tables = blocks
         .iter()
         .filter(|b| matches!(b, Block::Table(_)))
@@ -514,7 +507,7 @@ pub fn outline(docx: &Docx) -> Result<String, String> {
     });
     let mut out = format!(
         "{}, {}, {}, {}, {}, {}\n",
-        plural(placed.total, "page"),
+        plural(placed.len(), "page"),
         plural(blocks.len(), "block"),
         plural(words, "word"),
         plural(tables, "table"),
@@ -549,7 +542,7 @@ pub fn outline(docx: &Docx) -> Result<String, String> {
                 .as_ref()
                 .filter(|l| !l.bullet)
                 .map_or("", |l| l.text.as_str());
-            let page = placed.starts.get(&p.id).map_or(0, |s| s + 1);
+            let page = starts.get(&p.id).map_or(0, |s| s + 1);
             let _ = writeln!(
                 out,
                 "{}{} [{}] {number}{}{} (page {page})",
@@ -694,24 +687,18 @@ fn pick(docx: &Docx, blocks: &[Block], options: &ReadOptions) -> Result<(usize, 
         return Ok((index, end));
     }
     if let Some((first, last)) = options.pages {
-        let placed = layout::lay_out(
-            docx,
-            Options {
-                pages: PageSelection { first: 0, count: 0 },
-                ..Options::default()
-            },
-            &mut Cache::default(),
-        )?;
-        if first == 0 || first > last || first > placed.total {
+        let placed = Pages::all(docx, Options::default());
+        if first == 0 || first > last || first > placed.len() {
             return Err(format!(
                 "There is no page {first}: the document has {}.",
-                plural(placed.total, "page")
+                plural(placed.len(), "page")
             ));
         }
+        let starts = placed.starts();
         let page_of = |block: &Block| {
             let mut page = None;
             each_para(std::slice::from_ref(block), &mut |p| {
-                page = page.or_else(|| placed.starts.get(&p.id).copied());
+                page = page.or_else(|| starts.get(&p.id).copied());
             });
             page
         };

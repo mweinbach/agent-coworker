@@ -1,5 +1,6 @@
 //! Paragraph layout: shaping, font fallback, line breaking, tabs, alignment, and right-to-left text.
 
+use std::cell::OnceCell;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -431,20 +432,33 @@ fn shape_segment(
             _ => &style.family,
         };
         let symbols = symbols::is_symbol_family(&style.family);
-        let pick = |c: char| {
-            let main = book.face(family(c), style.bold, style.italic);
+        // Looking up a face for every character would take longer than shaping the text.
+        let mains = [OnceCell::new(), OnceCell::new()];
+        let main = |c: char| {
+            let family = family(c);
+            mains[usize::from(!std::ptr::eq(family, &style.family))]
+                .get_or_init(|| book.face(family, style.bold, style.italic))
+        };
+        // The face of the style, when it can draw the character.
+        let own = |c: char| {
+            let main = main(c);
             let c = if symbols {
-                drawn_symbol(&main, style, c)
+                drawn_symbol(main, style, c)
             } else {
                 c
             };
-            if main.has_char(c) || c.is_control() || c.is_whitespace() {
-                main
-            } else {
-                book.fallback(c, style.bold, style.italic).unwrap_or(main)
-            }
+            (main.has_char(c) || c.is_control() || c.is_whitespace()).then_some(main)
         };
-        let face = pick(first);
+        let other = |c: char| {
+            let c = if symbols {
+                drawn_symbol(main(c), style, c)
+            } else {
+                c
+            };
+            book.fallback(c, style.bold, style.italic)
+                .unwrap_or_else(|| main(c).clone())
+        };
+        let face = own(first).map_or_else(|| other(first), Arc::clone);
         let special = match first {
             '\t' => Some(Kind::Tab),
             OBJECT_CHAR if joined.runs[run].object.is_some() => Some(Kind::Object(run)),
@@ -478,7 +492,8 @@ fn shape_segment(
                 && bidi.levels[next] == level
                 && c != '\t'
                 && !(c == OBJECT_CHAR && joined.runs[run].object.is_some())
-                && (joins_previous(c) || pick(c).id == face.id);
+                && (joins_previous(c)
+                    || own(c).map_or_else(|| other(c).id, |main| main.id) == face.id);
             if !same {
                 break;
             }

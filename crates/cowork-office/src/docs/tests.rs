@@ -2,7 +2,7 @@
 
 use super::create::{NewDocument, create};
 use super::edit::{BandSpec, EditOptions};
-use super::layout::{self, Cache, Options, Placed};
+use super::layout::{self, Options, Placed};
 use super::{Docx, to_text};
 
 fn document(markdown: &str) -> Vec<u8> {
@@ -32,7 +32,7 @@ fn lay(bytes: &[u8]) -> Placed {
         places: true,
         ..Options::default()
     };
-    layout::lay_out(&docx, options, &mut Cache::default()).unwrap()
+    layout::lay_out(&docx, options)
 }
 
 fn words(count: usize) -> String {
@@ -51,10 +51,10 @@ fn a_heading_stays_with_the_text_after_it() {
         let mut text = "x\n\n".repeat(filler);
         text.push_str("# Head\n\nfirst\n\n# Other");
         let bytes = document(&text);
-        let placed = lay(&bytes);
         let docx = Docx::open(&bytes).unwrap();
         let blocks = docx.body_blocks();
-        let page = |i: usize| placed.starts[blocks[i].id()];
+        let starts = layout::Pages::all(&docx, Options::default()).starts();
+        let page = |i: usize| starts[blocks[i].id()];
         assert_eq!(page(filler), page(filler + 1), "with {filler} lines before");
     }
 }

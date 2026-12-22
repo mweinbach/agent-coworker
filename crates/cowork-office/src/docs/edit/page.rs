@@ -2,10 +2,9 @@
 
 use crate::docs::content::{Block, Para};
 use crate::docs::document::Which;
-use crate::docs::layout::{self, Cache, Options, each_para};
+use crate::docs::layout::{Options, Pages, each_para};
 use crate::docs::styles::StyleKind;
 use crate::docs::xml::{NodeId, Xml, escape};
-use crate::render::PageSelection;
 
 use super::blocks::paragraphs_in;
 use super::format::{self, SECTION, tw};
@@ -426,22 +425,13 @@ impl Editor {
             self.name_blocks(&main);
         }
         // The entries take the same room whatever the numbers are.
-        let placed = layout::lay_out(
-            &self.docx,
-            Options {
-                pages: PageSelection { first: 0, count: 0 },
-                ..Options::default()
-            },
-            &mut Cache::default(),
-        )?;
+        let pages = Pages::all(&self.docx, Options::default());
+        let starts = pages.starts();
         let xml = self.docx.xml_mut(&main);
         for (node, heading) in numbers {
-            let page = placed
-                .starts
-                .get(&heading)
-                .and_then(|p| placed.numbers.get(*p));
+            let page = starts.get(&heading).and_then(|p| pages.number(*p));
             if let Some(page) = page {
-                xml.set_text(node, page);
+                xml.set_text(node, &page);
             }
         }
         Ok(())

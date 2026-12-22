@@ -2,9 +2,11 @@
 //!
 //!     cargo run --release -p cowork-office --example long_documents -- make <folder> [pages]
 //!     cargo run --release -p cowork-office --example long_documents -- time <file>...
+//!     cargo run --release -p cowork-office --example long_documents -- sum <file>...
 //!
 //! `time` does what the app does with an open document: shows it, finds a word, types, and undoes.
-//! Run it with one file under `/usr/bin/time -l` to see the memory of the whole process.
+//! `sum` prints a checksum of all that is drawn, to compare two versions of the engine. Run `time`
+//! with one file under `/usr/bin/time -l` to see the memory of the whole process.
 //!
 //! macOS can make a .doc file from the .rtf file: `textutil -convert doc long-2000.rtf`.
 
@@ -15,8 +17,9 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::time::Instant;
 
-use cowork_office::docs::session::Session;
+use cowork_office::docs::session::{Session, Toggle, save};
 use cowork_office::docs::to_docx;
+use cowork_office::render::PageSelection;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
@@ -368,8 +371,15 @@ fn time(path: &str) -> Outcome {
     took("converted", start);
     let start = Instant::now();
     let mut session = Session::open(&bytes, "")?;
-    took("opened", start);
-    println!("  {} pages", session.placed().pages.len());
+    took(&format!("opened {} pages", session.pages().len()), start);
+    let settle = |session: &mut Session, start: Instant| {
+        if !session.pages().is_complete() {
+            session.finish_pages();
+            took("and all pages", start);
+        }
+    };
+    settle(&mut session, start);
+    println!("  {} pages", session.pages().len());
     let start = Instant::now();
     let found = session.matches("bold");
     took(&format!("found {} words", found.len()), start);
@@ -387,12 +397,43 @@ fn time(path: &str) -> Outcome {
             let start = Instant::now();
             session.insert(text)?;
             took(&format!("{what} at the {place}"), start);
+            settle(&mut session, start);
         }
         let start = Instant::now();
         session.undo()?;
         took("undid it", start);
+        settle(&mut session, start);
     }
-    println!("  {} pages", session.placed().pages.len());
+    // What an app asks for after every change.
+    let start = Instant::now();
+    drop((session.look(), session.comments(), session.caret()));
+    took("looked at the caret and comments", start);
+    let start = Instant::now();
+    drop(session.changes());
+    took("listed the changes", start);
+    session.select_all();
+    let start = Instant::now();
+    session.toggle(Toggle::Bold)?;
+    took("made all of it bold", start);
+    settle(&mut session, start);
+    let start = Instant::now();
+    session.undo()?;
+    took("undid it", start);
+    settle(&mut session, start);
+    let start = Instant::now();
+    let bytes = save(session.snapshot())?;
+    took(&format!("saved {} bytes", bytes.len()), start);
+    println!("  {} pages", session.pages().len());
+    Ok(())
+}
+
+fn sum(path: &str) -> Outcome {
+    let drawn = cowork_office::docs::layout(&fs::read(path)?, path, PageSelection::ALL)?;
+    let mut crc = crc32fast::Hasher::new();
+    for page in &drawn.pages {
+        crc.update(format!("{page:?}").as_bytes());
+    }
+    println!("{path}: {} pages, {:08x}", drawn.total, crc.finalize());
     Ok(())
 }
 
@@ -401,7 +442,8 @@ fn main() -> Outcome {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["make", folder] => make(Path::new(folder), 2000),
         ["make", folder, pages] => make(Path::new(folder), pages.parse()?),
+        ["sum", ref files @ ..] if !files.is_empty() => files.iter().try_for_each(|f| sum(f)),
         ["time", ref files @ ..] if !files.is_empty() => files.iter().try_for_each(|f| time(f)),
-        _ => Err("Say `make <folder> [pages]` or `time <file>...`.".into()),
+        _ => Err("Say `make <folder> [pages]`, `time <file>...`, or `sum <file>...`.".into()),
     }
 }

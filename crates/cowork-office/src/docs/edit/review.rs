@@ -186,7 +186,7 @@ pub fn changes(docx: &Docx) -> Vec<Tracked> {
                 },
                 author: attr("author"),
                 date: attr("date"),
-                block: para.and_then(|p| part.ids.get(&p).cloned()),
+                block: para.and_then(|p| part.ids.get(p)),
                 text,
                 joined,
             });
@@ -564,11 +564,7 @@ impl Editor {
     fn comment_key(&mut self, id: &str) -> Result<String, String> {
         let (part, node) = self.comment_node(id)?;
         let last = last_para(self.docx.xml(&part), node).ok_or("The comment is damaged.")?;
-        let key = self.docx.parts[&part]
-            .ids
-            .get(&last)
-            .cloned()
-            .unwrap_or_default();
+        let key = self.docx.parts[&part].ids.get(last).unwrap_or_default();
         self.docx.xml_mut(&part).set_attr(last, "w14:paraId", &key);
         Ok(key)
     }
@@ -616,21 +612,23 @@ impl Editor {
         let now = xml.descendants(new).into_iter().filter(|n| xml.is(*n, "p"));
         let pairs: Vec<(NodeId, String)> = now
             .zip(before)
-            .filter_map(|(now, before)| Some((now, source.ids.get(&before)?.clone())))
+            .filter_map(|(now, before)| Some((now, source.ids.get(before)?)))
             .filter(|(_, id)| self.docx.find_paragraph(id).is_none())
             .collect();
         if let Some(part) = self.docx.parts.get_mut(part) {
-            part.ids.extend(pairs);
+            for (node, id) in pairs {
+                part.ids.insert(node, &id);
+            }
         }
         self.docx.name_new_paragraphs(part, new);
-        let key = last_para(&source.xml, old).and_then(|p| source.ids.get(&p));
+        let key = last_para(&source.xml, old).and_then(|p| source.ids.get(p));
         let Some((extended, key)) = copied.related("commentsExtended").zip(key) else {
             return Ok(());
         };
         let xml = copied.xml(&extended);
         let entry = xml.elements(xml.root()).find(|n| {
             xml.attr(*n, "paraId")
-                .is_some_and(|p| p.eq_ignore_ascii_case(key))
+                .is_some_and(|p| p.eq_ignore_ascii_case(&key))
         });
         let Some(entry) = entry else {
             return Ok(());

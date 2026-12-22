@@ -73,6 +73,11 @@ impl Package {
         Ok(read_zip_bytes(&mut open_document_zip(&self.bytes)?, name)?.into())
     }
 
+    /// The bytes that a part is in: its own when it was changed, and otherwise the file.
+    pub fn holder(&self, name: &str) -> &Arc<[u8]> {
+        self.changed.get(name).unwrap_or(&self.bytes)
+    }
+
     pub fn read_xml(&self, name: &str) -> Result<Xml, String> {
         Xml::parse(decode_utf8(&self.read(name)?)?).map_err(|e| format!("{name}: {e}"))
     }

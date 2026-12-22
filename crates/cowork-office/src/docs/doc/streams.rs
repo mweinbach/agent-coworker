@@ -193,7 +193,11 @@ mod tests {
             put(&mut bytes, 76 + index * 4, DATA + index);
         }
         for sector in 0..TABLES * 128 {
-            let next = if sector + 1 < DATA { sector + 1 } else { 0xffff_fffe };
+            let next = if sector + 1 < DATA {
+                sector + 1
+            } else {
+                0xffff_fffe
+            };
             put(&mut bytes, (DATA + 1) * 512 + sector * 4, next);
             if sector < DATA {
                 put(&mut bytes, (sector + 1) * 512, sector);

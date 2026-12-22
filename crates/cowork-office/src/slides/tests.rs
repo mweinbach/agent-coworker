@@ -1,0 +1,674 @@
+use serde_json::{Value, json};
+
+use super::*;
+use crate::render::{RasterOptions, encode_png, rasterize};
+
+/// Draws every slide of `COWORK_SLIDES_IN` into the folder `COWORK_SLIDES_OUT` for checking by eye.
+/// A .json file holds a deck to create under "create", and operations for it, or for the file named
+/// by "open", under "edit".
+#[test]
+#[ignore = "writes pictures for manual review"]
+fn draws_a_file_for_review() {
+    let (Ok(input), Ok(output)) = (
+        std::env::var("COWORK_SLIDES_IN"),
+        std::env::var("COWORK_SLIDES_OUT"),
+    ) else {
+        return;
+    };
+    let mut bytes = std::fs::read(&input).unwrap();
+    if input.ends_with(".json") {
+        let spec: Value = serde_json::from_slice(&bytes).unwrap();
+        let files = picture_paths(&spec)
+            .into_iter()
+            .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+            .collect();
+        let mut deck = match spec["open"].as_str() {
+            Some(path) => Deck::open(&std::fs::read(path).unwrap()).unwrap(),
+            None => {
+                create(spec["create"].as_object().unwrap(), &files)
+                    .unwrap()
+                    .0
+            }
+        };
+        if let Some(operations) = spec["edit"].as_array() {
+            for done in deck.edit(operations, &files).unwrap() {
+                println!("{done}");
+            }
+        }
+        for issue in deck.issues(None).unwrap() {
+            println!("{issue}");
+        }
+        bytes = deck.save().unwrap();
+        std::fs::write(format!("{output}/deck.pptx"), &bytes).unwrap();
+    }
+    let laid_out = layout(&bytes, "deck.pptx", PageSelection::ALL).unwrap();
+    for note in &laid_out.notes {
+        println!("note: {note}");
+    }
+    for page in &laid_out.pages {
+        let options = RasterOptions {
+            scale: 100.0 / 72.0,
+            ..RasterOptions::default()
+        };
+        let png = encode_png(&rasterize(&page.page, options).unwrap()).unwrap();
+        std::fs::write(format!("{output}/{:03}.png", page.index + 1), png).unwrap();
+    }
+}
+
+fn files() -> Files {
+    let page = crate::render::Page::new(40.0, 20.0);
+    let png = encode_png(&rasterize(&page, RasterOptions::default()).unwrap()).unwrap();
+    Files::from([("photo.png".to_owned(), png)])
+}
+
+fn build(slides: Value) -> Deck {
+    let spec = json!({ "title": "Test", "slides": slides });
+    create(spec.as_object().unwrap(), &files()).unwrap().0
+}
+
+/// Applies operations, then goes through a file as a save and a later open would.
+fn edited(mut deck: Deck, operations: Value) -> (Deck, Vec<Value>) {
+    let done = deck.edit(operations.as_array().unwrap(), &files()).unwrap();
+    (Deck::open(&deck.save().unwrap()).unwrap(), done)
+}
+
+fn fails(deck: &mut Deck, operations: Value) -> String {
+    deck.edit(operations.as_array().unwrap(), &files())
+        .unwrap_err()
+}
+
+fn slide(deck: &Deck, position: usize) -> Value {
+    deck.read_slide(position - 1, ReadOptions::default())
+        .unwrap()
+}
+
+fn shape<'a>(slide: &'a Value, id: &str) -> &'a Value {
+    slide["shapes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == id)
+        .unwrap_or_else(|| panic!("no shape {id} in {slide}"))
+}
+
+fn titles(deck: &Deck) -> Vec<String> {
+    deck.outline(0, 100).unwrap()["slides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["title"].as_str().unwrap_or("-").to_owned())
+        .collect()
+}
+
+/// Every relationship must lead to a part, and every part must have a type and a link to it.
+fn assert_sound(deck: &Deck) {
+    let names = deck.package.part_names();
+    for name in &names {
+        if name.ends_with(".rels") || name == "[Content_Types].xml" {
+            continue;
+        }
+        assert!(deck.package.content_type(name).is_some(), "{name}: no type");
+        assert!(deck.package.is_linked(name), "{name}: nothing links to it");
+        for rel in deck.package.rels(name) {
+            assert!(
+                rel.external || deck.package.has(&rel.target),
+                "{name} links to missing {}",
+                rel.target
+            );
+        }
+    }
+}
+
+#[test]
+fn a_new_deck_has_every_layout_and_reads_back() {
+    let deck = build(json!([
+        { "layout": "title", "title": "Plan", "subtitle": "For the board" },
+        { "title": "Points", "body": ["One", { "text": "Two", "level": 2 }], "notes": "Say hello" },
+        { "layout": "two_columns", "title": "Both", "left": { "heading": "A", "body": ["x"] }, "right": { "heading": "B", "body": "y" } },
+        { "layout": "chart", "title": "Trend", "chart": { "type": "line", "categories": ["a", "b"], "series": [{ "name": "S", "values": [1, 2.5] }] } },
+        { "layout": "table", "title": "Costs", "table": [["Item", "Cost"], ["Rent", 10]] },
+        { "layout": "picture", "title": "Site", "picture": "photo.png" },
+        { "layout": "big_number", "title": "Growth", "number": "42%", "body": "since May" },
+        { "layout": "quote", "quote": "It works.", "source": "A user" },
+        { "layout": "closing", "title": "Thanks" },
+    ]));
+    let deck = Deck::open(&deck.save().unwrap()).unwrap();
+    assert_sound(&deck);
+    assert_eq!(deck.issues(None).unwrap(), Vec::<Value>::new());
+    assert_eq!(titles(&deck)[..3], ["Plan", "Points", "Both"]);
+    let points = slide(&deck, 2);
+    assert_eq!(points["notes"], "Say hello");
+    assert_eq!(
+        points["shapes"][1]["paragraphs"],
+        json!([{ "text": "One", "level": 1 }, { "text": "Two", "level": 2 }])
+    );
+    let chart = &slide(&deck, 4)["shapes"][1];
+    assert_eq!(chart["chart_type"], "line");
+    assert_eq!(chart["data"], json!([["", "S"], ["a", "1"], ["b", "2.5"]]));
+    assert_eq!(
+        slide(&deck, 5)["shapes"][1]["rows"],
+        json!([["Item", "Cost"], ["Rent", "10"]])
+    );
+    assert_eq!(slide(&deck, 6)["shapes"][1]["type"], "picture");
+}
+
+#[test]
+fn the_embedded_workbook_matches_the_chart() {
+    let deck = build(json!([{ "layout": "chart", "title": "T", "chart": {
+        "categories": ["Q1", "Q2"], "series": [{ "name": "Sales", "values": [3, null] }] } }]));
+    let (deck, done) = edited(
+        deck,
+        json!([{ "op": "set_chart_data", "slide": 1, "shape": "4", "categories": ["Q1", "Q2", "Q3"],
+            "series": [{ "name": "Sales", "values": [3, 4, 5] }, { "name": "Costs", "values": [1, 1, 2] }] }]),
+    );
+    assert_eq!(done[0]["series"], 2);
+    assert_sound(&deck);
+    let part = deck
+        .package
+        .part_names()
+        .into_iter()
+        .find(|n| n.ends_with(".xlsx"))
+        .unwrap();
+    let book = package::Package::open(&deck.package.bytes(&part).unwrap()).unwrap();
+    let sheet = book.xml("xl/worksheets/sheet1.xml").unwrap();
+    let mut cells = Vec::new();
+    sheet.root.walk(&mut |e| {
+        if e.is("c") {
+            cells.push((e.attr("r").unwrap().to_owned(), e.text()));
+        }
+    });
+    assert!(cells.contains(&("C1".into(), "Costs".into())));
+    assert!(cells.contains(&("A4".into(), "Q3".into())));
+    assert!(cells.contains(&("C4".into(), "2".into())));
+    assert_eq!(
+        slide(&deck, 1)["shapes"][1]["data"][3],
+        json!(["Q3", "5", "2"])
+    );
+}
+
+#[test]
+fn a_failed_batch_changes_nothing() {
+    let mut deck = build(json!([{ "title": "Keep", "body": "me" }]));
+    let before = deck.save().unwrap();
+    let error = fails(
+        &mut deck,
+        json!([
+            { "op": "set_text", "slide": 1, "shape": "2", "text": "Changed" },
+            { "op": "set_text", "slide": 1, "shape": "99", "text": "x" },
+        ]),
+    );
+    assert!(error.contains("Operation 2 (set_text)"), "{error}");
+    assert!(error.contains("Its shapes are: 2, 3"), "{error}");
+    assert_eq!(deck.save().unwrap(), before);
+    let error = fails(
+        &mut deck,
+        json!([{ "op": "set_text", "slide": 1, "shape": "2", "txt": "x" }]),
+    );
+    assert!(error.contains("'text' is required"), "{error}");
+    let error = fails(
+        &mut deck,
+        json!([{ "op": "set_text", "slide": 1, "shape": "2", "text": "x", "colour": "red" }]),
+    );
+    assert!(error.contains("Unknown field colour"), "{error}");
+    let error = fails(&mut deck, json!([{ "op": "delete_slide", "slide": 1 }]));
+    assert!(error.contains("at least one slide"), "{error}");
+}
+
+#[test]
+fn slides_can_be_copied_moved_and_deleted() {
+    let deck = build(json!([
+        { "title": "One", "notes": "n1" },
+        { "layout": "chart", "title": "Two", "chart": { "categories": ["a"], "series": [{ "values": [1] }] } },
+        { "title": "Three", "body": [{ "text": "to two", "link": "slide:2" }] },
+    ]));
+    let (deck, _) = edited(
+        deck,
+        json!([
+            { "op": "duplicate_slide", "slide": 2, "ref": "copy" },
+            { "op": "set_text", "slide": "copy", "shape": "2", "text": "Copy" },
+            { "op": "set_chart_data", "slide": "copy", "shape": "4", "series": [{ "values": [7] }] },
+            { "op": "move_slide", "slide": "copy", "position": 1 },
+            { "op": "duplicate_slide", "slide": "s256", "position": 5 },
+        ]),
+    );
+    assert_eq!(titles(&deck), ["Copy", "One", "Two", "Three", "One"]);
+    assert_eq!(slide(&deck, 1)["shapes"][1]["data"][1][1], "7");
+    assert_eq!(slide(&deck, 3)["shapes"][1]["data"][1][1], "1");
+    assert_eq!(slide(&deck, 5)["notes"], "n1");
+    assert_sound(&deck);
+
+    // The link to a deleted slide goes, but its words stay.
+    let (deck, _) = edited(
+        deck,
+        json!([{ "op": "delete_slide", "slides": ["s257", 1] }]),
+    );
+    assert_eq!(titles(&deck), ["One", "Three", "One"]);
+    assert_eq!(slide(&deck, 2)["shapes"][1]["text"], "to two");
+    assert!(
+        !deck
+            .package
+            .part_names()
+            .iter()
+            .any(|n| n.contains("chart") || n.contains("embeddings"))
+    );
+    assert_sound(&deck);
+}
+
+#[test]
+fn new_text_keeps_the_look_of_the_old() {
+    let deck = build(json!([{ "title": "T", "body": [
+        { "text": "Lead", "bold": true, "color": "#FF0000" }, { "text": "Sub", "level": 2, "italic": true } ] }]));
+    let (deck, _) = edited(
+        deck,
+        json!([{ "op": "set_text", "slide": 1, "shape": "3",
+            "text": ["New lead", { "text": "New sub", "level": 2 }, { "text": "Plain", "bold": false }] }]),
+    );
+    let formatting = ReadOptions { formatting: true };
+    let read = deck.read_slide(0, formatting).unwrap();
+    let paragraphs = &shape(&read, "3")["paragraphs"];
+    assert_eq!(paragraphs[0]["runs"][0]["bold"], true);
+    assert_eq!(paragraphs[0]["runs"][0]["color"], "#FF0000");
+    assert_eq!(paragraphs[1]["level"], 2);
+    assert_eq!(paragraphs[1]["runs"][0]["italic"], true);
+    assert_eq!(paragraphs[2]["level"], 1);
+    assert_eq!(paragraphs[2]["runs"][0]["bold"], false);
+}
+
+#[test]
+fn text_is_replaced_across_runs() {
+    let deck = build(json!([{ "title": "T", "body": [
+        { "runs": [{ "text": "Acme " }, { "text": "Corp", "bold": true }, { "text": " grew. acme corp" }] } ] }]));
+    let (deck, done) = edited(
+        deck,
+        json!([{ "op": "replace_text", "find": "ACME CORP", "replace": "Öl & Co", "match_case": false }]),
+    );
+    assert_eq!(done[0]["count"], 2);
+    assert_eq!(
+        shape(&slide(&deck, 1), "3")["text"],
+        "Öl & Co grew. Öl & Co"
+    );
+}
+
+#[test]
+fn long_text_shrinks_and_boxes_grow() {
+    let long = "A sentence that is long enough to need some room. ".repeat(40);
+    let deck = build(json!([{ "title": "T", "body": long }]));
+    let (deck, _) = edited(
+        deck,
+        json!([{ "op": "add_text_box", "slide": 1, "x": 10, "y": 10, "width": 200, "text": "one two three four five six seven eight nine ten eleven twelve" }]),
+    );
+    let read = slide(&deck, 1);
+    assert!(shape(&read, "3")["text_size"].as_f64().unwrap() < 19.0);
+    assert!(shape(&read, "4")["height"].as_f64().unwrap() > 60.0);
+    let kinds: Vec<&Value> = read["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| &i["kind"])
+        .collect();
+    assert!(!kinds.contains(&&json!("text_overflow")), "{kinds:?}");
+}
+
+#[test]
+fn problems_on_a_slide_are_found() {
+    let deck = build(json!([{ "layout": "title_only", "title": "T" }]));
+    let (deck, _) = edited(
+        deck,
+        json!([
+            { "op": "add_text_box", "slide": 1, "x": 100, "y": 200, "width": 100, "height": 20, "text": "far too much text for such a small box to hold", "ref": "a" },
+            { "op": "add_shape", "slide": 1, "x": 900, "y": 200, "width": 120, "height": 40, "text": "edge" },
+            { "op": "add_text_box", "slide": 1, "x": 400, "y": 300, "width": 200, "text": "pale", "color": "#EEEEEE" },
+            { "op": "add_shape", "slide": 1, "x": 400, "y": 380, "width": 100, "height": 60, "text": "under" },
+            { "op": "add_shape", "slide": 1, "x": 450, "y": 400, "width": 100, "height": 60, "text": "over" },
+            { "op": "add_shape", "slide": 1, "x": 100, "y": 380, "width": 200, "height": 100 },
+            { "op": "add_text_box", "slide": 1, "x": 110, "y": 390, "width": 150, "text": "on a card", "color": "background1" },
+        ]),
+    );
+    let found: Vec<(String, Value)> = deck
+        .issues(None)
+        .unwrap()
+        .into_iter()
+        .map(|i| (i["kind"].as_str().unwrap().to_owned(), i["shapes"].clone()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("text_overflow".to_owned(), json!(["3"])),
+            ("off_slide".to_owned(), json!(["4"])),
+            ("low_contrast".to_owned(), json!(["5"])),
+            ("overlap".to_owned(), json!(["6", "7"])),
+        ]
+    );
+}
+
+#[test]
+fn table_edits_keep_merged_cells_whole() {
+    let deck = build(json!([{ "layout": "table", "title": "T", "table":
+        [["a", "b", "c"], ["d", "e", "f"], ["g", "h", "i"]] }]));
+    let table = json!("4");
+    let (deck, _) = edited(
+        deck,
+        json!([
+            { "op": "merge_table_cells", "slide": 1, "shape": table, "row": 1, "column": 1, "rows": 2, "columns": 2 },
+            { "op": "insert_table_rows", "slide": 1, "shape": table, "position": 2 },
+            { "op": "insert_table_columns", "slide": 1, "shape": table, "position": 2, "values": [[null, null, null, "new"]] },
+            { "op": "delete_table_rows", "slide": 1, "shape": table, "position": 1 },
+        ]),
+    );
+    assert_eq!(
+        shape(&slide(&deck, 1), "4")["rows"],
+        json!([
+            ["a\nb\nd\ne", null, null, ""],
+            [null, null, null, "f"],
+            ["g", "new", "h", "i"],
+        ])
+    );
+}
+
+const GROUPED: &str = r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="20" name="Group"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="1270000" y="1270000"/><a:ext cx="2540000" cy="1270000"/><a:chOff x="0" y="0"/><a:chExt cx="1270000" cy="635000"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id="21" name="Inner"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="127000" y="127000"/><a:ext cx="254000" cy="254000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:sp></p:grpSp>"#;
+const TWO_VERSIONS: &str = r#"<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main" Requires="a14"><p:sp><p:nvSpPr><p:cNvPr id="21" name="New"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="127000" cy="127000"/></a:xfrm></p:spPr></p:sp></mc:Choice><mc:Fallback><p:sp><p:nvSpPr><p:cNvPr id="21" name="Old"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="127000" cy="127000"/></a:xfrm></p:spPr></p:sp></mc:Fallback></mc:AlternateContent>"#;
+const UNKNOWN: &str = r#"<x:odd xmlns:x="urn:x" note="a &amp; b">kept</x:odd>"#;
+
+/// A deck with a group, a shape in two versions, repeated ids, and something unknown.
+fn unusual() -> Deck {
+    let mut deck = build(json!([{ "title": "T", "body": "b" }]));
+    let part = deck.slides().unwrap()[0].part.clone();
+    let tree = deck
+        .package
+        .edit(&part)
+        .unwrap()
+        .root
+        .path_mut(&["cSld", "spTree"])
+        .unwrap();
+    for source in [GROUPED, TWO_VERSIONS, UNKNOWN] {
+        tree.push(xml::snippet(source).unwrap());
+    }
+    deck
+}
+
+#[test]
+fn edits_find_the_shape_that_reading_named() {
+    let deck = unusual();
+    let part = deck.slides().unwrap()[0].part.clone();
+    let drawn = deck.draw(&part, 1, DrawOptions::default()).unwrap();
+    let doc = deck.package.xml(&part).unwrap();
+    let mut read: Vec<&str> = drawn.shapes.iter().map(|s| s.id.as_str()).collect();
+    let paths = edit::shape_paths(&doc);
+    let mut found: Vec<&str> = paths.iter().map(|(id, _)| id.as_str()).collect();
+    assert!(found.contains(&"21#2"));
+    // Drawing reports a group after what is in it.
+    read.sort_unstable();
+    found.sort_unstable();
+    assert_eq!(read, found);
+}
+
+#[test]
+fn shapes_in_groups_move_in_slide_coordinates() {
+    let (deck, done) = edited(
+        unusual(),
+        json!([
+            { "op": "set_position", "slide": 1, "shape": "21", "x": 200, "y": 150, "width": 60 },
+            { "op": "set_position", "slide": 1, "shape": "21#2", "x": 30, "height": 40 },
+        ]),
+    );
+    assert_eq!(done[0]["x"], 200.0);
+    assert_eq!(done[0]["y"], 150.0);
+    assert_eq!(done[0]["width"], 60.0);
+    assert_eq!(done[0]["height"], 40.0);
+    // Both versions of the second shape moved, and what is unknown stayed.
+    let part = deck.slides().unwrap()[0].part.clone();
+    let xml = deck.package.xml(&part).unwrap().to_xml();
+    assert_eq!(xml.matches(r#"<a:off x="381000" y="0"/>"#).count(), 2);
+    assert!(xml.contains(UNKNOWN), "{xml}");
+}
+
+#[test]
+fn deleting_a_shape_removes_its_picture_and_animation() {
+    let deck = build(json!([{ "layout": "picture", "title": "T", "picture": "photo.png" }]));
+    let mut deck = Deck::open(&deck.save().unwrap()).unwrap();
+    let part = deck.slides().unwrap()[0].part.clone();
+    let id = slide(&deck, 1)["shapes"][1]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let timing = format!(
+        r#"<p:timing><p:tnLst><p:par><p:cTn id="1"><p:childTnLst><p:seq><p:cTn id="2" nodeType="mainSeq"><p:childTnLst><p:par><p:cTn id="3"><p:childTnLst><p:set><p:cBhvr><p:cTn id="4"/><p:tgtEl><p:spTgt spid="{id}"/></p:tgtEl></p:cBhvr></p:set></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"#
+    );
+    deck.package
+        .edit(&part)
+        .unwrap()
+        .root
+        .push(xml::snippet(&timing).unwrap());
+    let (deck, _) = edited(
+        deck,
+        json!([{ "op": "delete_shape", "slide": 1, "shape": id }]),
+    );
+    let xml = deck.package.xml(&part).unwrap().to_xml();
+    assert!(!xml.contains("spTgt"), "{xml}");
+    assert!(
+        !deck
+            .package
+            .part_names()
+            .iter()
+            .any(|n| n.contains("media"))
+    );
+    assert_sound(&deck);
+}
+
+#[test]
+fn a_new_layout_takes_over_the_text() {
+    let deck =
+        build(json!([{ "layout": "two_columns", "title": "T", "left": ["l"], "right": ["r"] }]));
+    let (deck, _) = edited(
+        deck,
+        json!([{ "op": "set_layout", "slide": 1, "layout": "Title and Content" }]),
+    );
+    let read = slide(&deck, 1);
+    assert_eq!(read["layout"], "Title and Content");
+    assert_eq!(shape(&read, "3")["width"], 852.0);
+    // The second column has no place in the new layout and stays where it was.
+    assert_eq!(shape(&read, "4")["text"], "r");
+    assert_eq!(shape(&read, "4")["x"], 492.0);
+}
+
+#[test]
+fn deck_settings_reach_every_slide() {
+    let deck = build(json!([{ "title": "T", "body": "b" }]));
+    let (deck, _) = edited(
+        deck,
+        json!([
+            { "op": "set_theme_colors", "colors": { "background1": "#101010", "text1": "#F0F0F0" } },
+            { "op": "set_theme_fonts", "heading": "Georgia" },
+            { "op": "set_slide_size", "size": "4:3" },
+            { "op": "set_footer", "slide_numbers": true, "footer": "Draft" },
+        ]),
+    );
+    let read = slide(&deck, 1);
+    assert_eq!(read["background"], "#101010");
+    assert_eq!(shape(&read, "2")["text_color"], "#F0F0F0");
+    assert_eq!(shape(&read, "2")["width"], 639.0);
+    let outline = deck.outline(0, 1).unwrap();
+    assert_eq!(outline["size"]["width"], 720.0);
+    assert_eq!(outline["theme"]["heading_font"], "Georgia");
+    assert!(
+        read["shapes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["text"] == "Draft")
+    );
+}
+
+#[test]
+fn hostile_decks_fail_without_a_panic() {
+    let bytes = build(json!([{ "title": "T", "body": "b" }]))
+        .save()
+        .unwrap();
+    assert!(layout(b"PK not a zip", "a.pptx", PageSelection::ALL).is_err());
+    assert!(layout(&bytes[..bytes.len() / 2], "a.pptx", PageSelection::ALL).is_err());
+    let mut deck = Deck::open(&bytes).unwrap();
+    let part = deck.slides().unwrap()[0].part.clone();
+    let deep = format!(
+        "{}{}",
+        "<p:grpSp><p:nvGrpSpPr/><p:grpSpPr/>".repeat(200),
+        "</p:grpSp>".repeat(200)
+    );
+    let tree = [
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="x"/></p:nvSpPr><p:spPr><a:xfrm rot="NaN"><a:off x="1e99" y="-9"/><a:ext cx="-5" cy="99999999999999999999"/></a:xfrm><a:prstGeom prst="nope"/></p:spPr><p:txBody><a:p><a:pPr lvl="77" marL="-9999999999"/><a:r><a:rPr sz="-3"/><a:t>x</a:t></a:r></a:p></p:txBody></p:sp>"#,
+        r#"<p:graphicFrame><p:xfrm><a:off x="0" y="0"/><a:ext cx="100" cy="100"/></p:xfrm><a:graphic><a:graphicData><a:tbl><a:tr h="1"><a:tc gridSpan="9999" rowSpan="0"/></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#,
+        r#"<p:pic><p:blipFill><a:blip r:embed="rId999"/></p:blipFill><p:spPr/></p:pic>"#,
+    ];
+    let source = format!(
+        r#"<p:sld xmlns:p="p" xmlns:a="a" xmlns:r="r"><p:cSld><p:spTree>{}{deep}</p:spTree></p:cSld></p:sld>"#,
+        tree.concat()
+    );
+    if let Ok(doc) = xml::XmlDoc::parse(&source) {
+        deck.package.put_xml(&part, doc);
+        let bytes = deck.save().unwrap();
+        let drawn = layout(&bytes, "a.pptx", PageSelection::ALL).unwrap();
+        assert_eq!(drawn.pages.len(), 1);
+        to_text(&bytes, "a.pptx").unwrap();
+    }
+}
+
+/// Types over the first difference between two texts, as an editor reports it.
+fn typed(deck: &mut Deck, slide: &str, of: &WordsOf, old: &str, new: &str) {
+    let same = |a: &mut dyn Iterator<Item = char>, b: &mut dyn Iterator<Item = char>| {
+        a.zip(b).take_while(|(a, b)| a == b).count()
+    };
+    let head = same(&mut old.chars(), &mut new.chars());
+    let (before, after) = (old.chars().count(), new.chars().count());
+    let tail = same(&mut old.chars().rev(), &mut new.chars().rev()).min(before.min(after) - head);
+    let sources: Vec<Source> = (0..after)
+        .map(|i| match i {
+            i if i < head => Source {
+                at: i,
+                is_old: true,
+            },
+            i if i >= after - tail => Source {
+                at: i + before - after,
+                is_old: true,
+            },
+            _ => Source {
+                at: head.saturating_sub(1),
+                is_old: false,
+            },
+        })
+        .collect();
+    deck.retype(slide, of, new, &sources).unwrap();
+}
+
+fn words(deck: &Deck, slide: usize, of: &WordsOf) -> Words {
+    let part = &deck.slides().unwrap()[slide - 1].part;
+    let options = DrawOptions {
+        words: Some(of.clone()),
+        ..DrawOptions::default()
+    };
+    deck.draw(part, 1, options).unwrap().words.unwrap()
+}
+
+#[test]
+fn typing_keeps_the_formatting_of_the_rest() {
+    let mut deck = build(json!([{ "layout": "blank" }]));
+    deck.edit(
+        json!([{
+            "op": "add_text_box", "slide": 1, "x": 40, "y": 40, "width": 400,
+            "text": [
+                { "runs": [{ "text": "One " }, { "text": "red", "color": "#FF0000", "bold": true }] },
+                { "text": "Two", "align": "right", "size": 30 },
+                { "text": "Three", "italic": true },
+            ],
+        }])
+        .as_array()
+        .unwrap(),
+        &files(),
+    )
+    .unwrap();
+    let of = WordsOf {
+        shape: slide(&deck, 1)["shapes"][0]["id"].as_str().unwrap().into(),
+        cell: None,
+        hide: false,
+    };
+    let red = crate::render::Color::rgb(255, 0, 0);
+    let old = words(&deck, 1, &of);
+    assert_eq!(old.text, "One red\nTwo\nThree");
+
+    // Into the middle of a run, then a new paragraph, then two paragraphs into one.
+    typed(&mut deck, "1", &of, &old.text, "One big red\nTwo\nThree");
+    typed(
+        &mut deck,
+        "1",
+        &of,
+        "One big red\nTwo\nThree",
+        "One big red\nTwo\nHalf\nThree",
+    );
+    let now = words(&deck, 1, &of);
+    assert_eq!(now.look_at(4..5).color, old.look_at(0..1).color);
+    assert_eq!(now.look_at(10..11).color, red);
+    assert!(now.look_at(10..11).bold && !now.look_at(0..1).bold);
+    assert_eq!(now.look_at(18..19).size, 30.0);
+    assert_eq!(now.paragraphs[2].align, crate::render::text::Align::Right);
+    assert!(now.look_at(now.paragraphs[3].range.clone()).italic);
+    typed(
+        &mut deck,
+        "1",
+        &of,
+        &now.text,
+        "One big redTwo\nHalf\nThree",
+    );
+    let now = words(&deck, 1, &of);
+    assert_eq!(now.paragraphs.len(), 3);
+    assert_eq!(now.paragraphs[0].align, old.paragraphs[0].align);
+    assert_eq!(now.look_at(12..13).size, 30.0);
+
+    // Formatting part of the text leaves the rest alone.
+    deck.format_words(
+        "1",
+        &of,
+        4..8,
+        &json!({ "underline": true, "align": "center" }),
+    )
+    .unwrap();
+    let now = words(&deck, 1, &of);
+    assert!(now.look_at(4..5).underline && !now.look_at(0..1).underline);
+    assert_eq!(now.paragraphs[0].align, crate::render::text::Align::Center);
+    assert_eq!(now.paragraphs[1].align, crate::render::text::Align::Right);
+
+    // Emptying a box keeps its look for what comes next.
+    deck.retype("1", &of, "", &[]).unwrap();
+    assert_eq!(words(&deck, 1, &of).text, "");
+    let wrong = deck.retype("1", &of, "ab", &[]).unwrap_err();
+    assert!(wrong.contains("do not match"));
+    assert_sound(&Deck::open(&deck.save().unwrap()).unwrap());
+}
+
+#[test]
+fn table_cells_can_be_typed_in() {
+    let mut deck = build(json!([{ "layout": "blank" }]));
+    let done = deck
+        .edit(
+            json!([{ "op": "add_table", "slide": 1, "rows": [["A", "B"], ["1", ""]], "x": 40, "y": 60, "width": 400 }])
+                .as_array()
+                .unwrap(),
+            &files(),
+        )
+        .unwrap();
+    let mut of = WordsOf {
+        shape: done[0]["shape"].as_str().unwrap().into(),
+        cell: Some((0, 1)),
+        hide: true,
+    };
+    let head = words(&deck, 1, &of);
+    assert_eq!(head.text, "B");
+    assert!(head.base.bold && head.area.x > 240.0 && head.area.y >= 60.0);
+    of.cell = Some((1, 1));
+    let new = |at| Source { at, is_old: false };
+    deck.retype("1", &of, "42", &[new(0), new(0)]).unwrap();
+    assert_eq!(words(&deck, 1, &of).text, "42");
+    of.cell = Some((5, 0));
+    assert!(
+        deck.retype("1", &of, "", &[])
+            .unwrap_err()
+            .contains("row 6")
+    );
+}

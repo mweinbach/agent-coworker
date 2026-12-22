@@ -177,6 +177,7 @@ fn saving_keeps_undo_and_redo_relative_to_the_new_revision() {
     blocks[0].text = e.text(0).to_owned();
     e.apply(
         OfficeSnapshot {
+            file: None,
             ok: true,
             path: e.path.clone(),
             version: e.version.clone().unwrap(),
@@ -214,6 +215,7 @@ fn saving_a_paragraph_break_restores_the_caret_in_the_new_paragraph() {
     });
     e.apply(
         OfficeSnapshot {
+            file: None,
             ok: true,
             path: e.path.clone(),
             version: e.version.clone().unwrap(),

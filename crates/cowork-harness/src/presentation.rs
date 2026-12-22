@@ -1,30 +1,19 @@
-//! Native Rust Presentation preview service (`src/server/presentationPreview.ts` parity)
-//! backing `cowork/workspace/presentation/preview`.
+//! Slide pictures for `cowork/workspace/presentation/preview`.
 //!
-//! Renders `.pptx` / `.ppt` slide previews via sandboxed `SofficeRunner` + `pdftoppm` when
-//! available, with deterministic text-only SVG fallback for `.pptx` when native runtime
-//! rendering is unavailable or fails.
+//! Slides are drawn by `cowork_office::slides`. When a deck cannot be drawn, each slide's text is
+//! shown instead.
 
-use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use cowork_config::canonicalize_sync;
-use cowork_env::{
-    PdftoppmJobRequest, SofficeConvertRequest, SofficeRunner, TrustedKeyRing,
-    verify_installed_runtime,
-};
-use cowork_sandbox::scratch_roots;
+use cowork_office::render::{PageSelection, RasterOptions, encode_png, rasterize};
+use cowork_office::slides::Slides;
 use cowork_storage::safe_open::{open_no_follow, restore_blocking_mode, same_file_identity};
 use cowork_storage::sha256_hex;
 use data_encoding::BASE64;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::ooxml::{
     FileChangeVersion, OUTSIDE_WORKSPACE_MESSAGE, PptxExtractOptions, PptxSlide,
@@ -37,6 +26,9 @@ pub const MAX_PRESENTATION_SLIDES: usize = 200;
 pub const MAX_SLIDE_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_TOTAL_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const PREVIEW_TIMEOUT_MS: u64 = 25_000;
+const PRESENTATION_EXTENSIONS: &[&str] =
+    &[".pptx", ".pptm", ".ppsx", ".ppsm", ".potx", ".potm", ".ppt"];
+const TIMED_OUT: &str = "Presentation preview timed out.";
 pub const TEXT_PREVIEW_WARNING: &str = "Text-only preview: images, charts, layout, and original styling are not shown. Long slide text may be shortened.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,9 +84,6 @@ impl PresentationPreviewResult {
 pub struct PresentationPreviewRequest<'a> {
     pub cwd: &'a Path,
     pub file_path: &'a str,
-    pub soffice_runner: Option<&'a SofficeRunner>,
-    pub env: &'a HashMap<String, String>,
-    pub trusted_keys: Option<&'a cowork_env::TrustedKeyRing>,
     pub timeout_ms: Option<u64>,
 }
 
@@ -126,10 +115,10 @@ pub async fn preview_presentation_file(
         .map(|s| format!(".{}", s.to_ascii_lowercase()))
         .unwrap_or_default();
 
-    if ext != ".pptx" && ext != ".ppt" {
+    if !PRESENTATION_EXTENSIONS.contains(&ext.as_str()) {
         return PresentationPreviewResult::err(
             "unsupported_format",
-            "Presentation preview supports exported PowerPoint decks (.pptx or .ppt). Export JavaScript slide sources first; opening a preview does not execute workspace code.",
+            "Presentation preview supports exported PowerPoint decks (.pptx, .pptm, .ppsx, .potx, or .ppt). Export JavaScript slide sources first; opening a preview does not execute workspace code.",
         );
     }
 
@@ -146,232 +135,195 @@ pub async fn preview_presentation_file(
         Err(e) => return PresentationPreviewResult::err("compile_error", e.to_string()),
     };
 
-    let packaged_slides: Option<Vec<PptxSlide>> = if ext == ".pptx" {
-        let bytes_clone = bytes.clone();
-        let parsed = tokio::task::spawn_blocking(move || {
-            extract_pptx_snapshot_with_options(
-                &bytes_clone,
-                &PptxExtractOptions {
-                    max_slides: Some(MAX_PRESENTATION_SLIDES),
-                    include_media: false,
-                },
-            )
-        })
-        .await;
-        match parsed {
-            Ok(Ok(snap)) => Some(snap.slides),
-            Ok(Err(msg)) => {
-                let kind = if msg.contains("does not contain any slides") {
-                    "no_slides"
-                } else {
-                    "compile_error"
-                };
-                return PresentationPreviewResult::err(kind, msg);
-            }
-            Err(e) => return PresentationPreviewResult::err("compile_error", e.to_string()),
-        }
-    } else {
-        None
-    };
-
-    if Instant::now() >= deadline {
-        return PresentationPreviewResult::err("compile_error", "Presentation preview timed out.");
-    }
-
     let resolved_str = resolved.to_string_lossy().into_owned();
-    let mut warning = "The verified native presentation renderer is unavailable.".to_owned();
+    let drawn = tokio::task::spawn_blocking(move || draw_or_describe(&bytes, deadline)).await;
+    match drawn {
+        Ok(Ok(preview)) => PresentationPreviewResult::Ok {
+            ok: true,
+            dependencies: vec![resolved_str.clone()],
+            path: resolved_str,
+            slides: preview.slides,
+            version,
+            rendering_mode: Some(preview.mode.to_owned()),
+            warnings: Some(preview.warnings),
+        },
+        Ok(Err(message)) => {
+            let kind = if message.contains("does not contain any slides") {
+                "no_slides"
+            } else {
+                "compile_error"
+            };
+            PresentationPreviewResult::err(kind, message)
+        }
+        Err(e) => PresentationPreviewResult::err("compile_error", e.to_string()),
+    }
+}
 
-    if let Some(runner) = req.soffice_runner {
-        match resolve_verified_native_runtime(req.env, req.trusted_keys) {
-            Ok(Some(verified_env)) => {
-                match render_native_slides(
-                    runner,
-                    &verified_env,
-                    &bytes,
-                    &ext,
-                    packaged_slides.as_deref(),
-                    deadline,
-                )
-                .await
-                {
-                    Ok(slides) => {
-                        return PresentationPreviewResult::Ok {
-                            ok: true,
-                            dependencies: vec![resolved_str.clone()],
-                            path: resolved_str,
-                            slides,
-                            version,
-                            rendering_mode: Some("rendered".to_owned()),
-                            warnings: Some(Vec::new()),
-                        };
-                    }
-                    Err(err) => {
-                        if Instant::now() >= deadline {
-                            return PresentationPreviewResult::err(
-                                "compile_error",
-                                "Presentation preview timed out.",
-                            );
-                        }
-                        warning = format!("Native rendering failed: {err}");
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(err) => {
-                warning = format!("Native rendering failed: {err}");
-            }
+struct Preview {
+    slides: Vec<PresentationSlide>,
+    mode: &'static str,
+    warnings: Vec<String>,
+}
+
+fn draw_or_describe(bytes: &[u8], deadline: Instant) -> Result<Preview, String> {
+    let error = match draw_slides(bytes, deadline) {
+        Ok(preview) => return Ok(preview),
+        Err(error) if Instant::now() >= deadline => return Err(error),
+        Err(error) => error,
+    };
+    // A deck that cannot be drawn may still hold readable text.
+    let options = PptxExtractOptions {
+        max_slides: Some(MAX_PRESENTATION_SLIDES),
+        include_media: false,
+    };
+    let snapshot =
+        extract_pptx_snapshot_with_options(bytes, &options).map_err(|_| error.clone())?;
+    Ok(Preview {
+        slides: snapshot.slides.iter().map(render_text_slide).collect(),
+        mode: "text",
+        warnings: vec![
+            format!("The slides could not be drawn: {error}"),
+            TEXT_PREVIEW_WARNING.to_owned(),
+        ],
+    })
+}
+
+fn draw_slides(bytes: &[u8], deadline: Instant) -> Result<Preview, String> {
+    let deck = Slides::open(bytes)?;
+    let count = deck.len();
+    if count == 0 {
+        return Err("The presentation does not contain any slides.".into());
+    }
+    if count > MAX_PRESENTATION_SLIDES {
+        return Err(format!(
+            "The presentation has {count} slides. Previews show at most {MAX_PRESENTATION_SLIDES}."
+        ));
+    }
+    let width = match count {
+        0..=12 => 1600.0,
+        13..=40 => 1280.0,
+        _ => 960.0,
+    };
+    let jobs: Vec<(usize, f32)> = (0..count).map(|index| (index, width)).collect();
+    let (mut pictures, mut warnings) = draw_pictures(&deck, &jobs, deadline)?;
+
+    // Photos can make PNG files large. Draw the largest ones smaller until everything fits.
+    for _ in 0..6 {
+        let total: usize = pictures.iter().map(|p| p.png.len()).sum();
+        if total <= MAX_TOTAL_IMAGE_BYTES
+            && pictures
+                .iter()
+                .all(|p| p.png.len() <= MAX_SLIDE_IMAGE_BYTES)
+        {
+            break;
+        }
+        let mut share = MAX_SLIDE_IMAGE_BYTES;
+        if total > MAX_TOTAL_IMAGE_BYTES {
+            share = share.min(MAX_TOTAL_IMAGE_BYTES / count);
+        }
+        let jobs: Vec<(usize, f32)> = pictures
+            .iter()
+            .enumerate()
+            .filter(|(_, picture)| picture.png.len() > share)
+            .map(|(index, picture)| {
+                let shrink = (share as f32 / picture.png.len() as f32).sqrt() * 0.95;
+                (index, (picture.width * shrink).max(120.0))
+            })
+            .collect();
+        let (smaller, _) = draw_pictures(&deck, &jobs, deadline)?;
+        for ((index, _), picture) in jobs.into_iter().zip(smaller) {
+            pictures[index] = picture;
         }
     }
+    let total: usize = pictures.iter().map(|p| p.png.len()).sum();
+    if total > MAX_TOTAL_IMAGE_BYTES {
+        return Err("The slide pictures are too large to preview.".into());
+    }
 
-    let Some(packaged) = packaged_slides else {
-        return PresentationPreviewResult::err(
-            "unsupported_format",
-            format!("{warning} Export this legacy .ppt deck to .pptx for a text-only preview."),
-        );
-    };
-
-    let slides: Vec<PresentationSlide> = packaged.iter().map(render_text_slide).collect();
-    PresentationPreviewResult::Ok {
-        ok: true,
-        dependencies: vec![resolved_str.clone()],
-        path: resolved_str,
+    warnings.sort();
+    warnings.dedup();
+    let slides = pictures
+        .into_iter()
+        .enumerate()
+        .map(|(index, picture)| PresentationSlide {
+            slide_index: index,
+            slide_id: Some(deck.id(index).trim_start_matches('s').to_owned()),
+            title: Some(
+                deck.title(index)
+                    .map(|title| truncate_chars(title.trim(), 200))
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or_else(|| format!("Slide {}", index + 1)),
+            ),
+            png_base64: format!("data:image/png;base64,{}", BASE64.encode(&picture.png)),
+        })
+        .collect();
+    Ok(Preview {
         slides,
-        version,
-        rendering_mode: Some("text".to_owned()),
-        warnings: Some(vec![warning, TEXT_PREVIEW_WARNING.to_owned()]),
-    }
+        mode: "rendered",
+        warnings,
+    })
 }
 
-fn find_runtime_root_from_binary_path(raw_path: &str) -> Option<PathBuf> {
-    let mut cur = Path::new(raw_path.trim()).parent();
-    while let Some(dir) = cur {
-        if dir.join("runtime.json").is_file() {
-            return Some(dir.to_path_buf());
-        }
-        cur = dir.parent();
-    }
-    None
+struct Picture {
+    png: Vec<u8>,
+    width: f32,
 }
 
-fn resolve_verified_native_runtime(
-    env: &HashMap<String, String>,
-    trusted_keys: Option<&TrustedKeyRing>,
-) -> Result<Option<HashMap<String, String>>, String> {
-    let clean = |k: &str| {
-        env.get(k)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
-    let raw_runtime_dir = clean("COWORK_RUNTIME_DIR");
-    let raw_soffice = clean("COWORK_RUNTIME_SOFFICE");
-    let raw_pdftoppm = clean("COWORK_RUNTIME_PDFTOPPM");
-    let raw_poppler_bin = clean("COWORK_RUNTIME_POPPLER_BIN");
-
-    if raw_runtime_dir.is_none()
-        && raw_soffice.is_none()
-        && raw_pdftoppm.is_none()
-        && raw_poppler_bin.is_none()
-    {
-        return Ok(None);
-    }
-
-    let candidate_root = if let Some(ref rt_dir) = raw_runtime_dir {
-        PathBuf::from(rt_dir)
-    } else if let Some(root) = raw_soffice
-        .as_deref()
-        .and_then(find_runtime_root_from_binary_path)
-        .or_else(|| {
-            raw_pdftoppm
-                .as_deref()
-                .and_then(find_runtime_root_from_binary_path)
-        })
-        .or_else(|| {
-            raw_poppler_bin
-                .as_deref()
-                .and_then(find_runtime_root_from_binary_path)
-        })
-    {
-        root
-    } else {
-        return Err(
-            "Managed Cowork runtime manifest (runtime.json) is missing; refusing to execute unverified presentation binaries."
-                .to_owned(),
-        );
-    };
-
-    let default_ring;
-    let ring = match trusted_keys {
-        Some(r) => r,
-        None => {
-            default_ring = TrustedKeyRing::with_official_defaults();
-            &default_ring
+/// Draws slides at the given widths on several threads. Pictures come back in job order.
+fn draw_pictures(
+    deck: &Slides,
+    jobs: &[(usize, f32)],
+    deadline: Instant,
+) -> Result<(Vec<Picture>, Vec<String>), String> {
+    let workers = std::thread::available_parallelism()
+        .map_or(2, usize::from)
+        .clamp(1, 6)
+        .min(jobs.len().max(1));
+    let draw = |deck: &Slides, (index, width): (usize, f32)| {
+        if Instant::now() >= deadline {
+            return Err(TIMED_OUT.to_owned());
         }
+        let laid_out = deck.layout(PageSelection {
+            first: index,
+            count: 1,
+        })?;
+        let page = &laid_out.pages.first().ok_or("A slide is missing.")?.page;
+        let options = RasterOptions {
+            scale: width / page.width.max(1.0),
+            ..RasterOptions::default()
+        };
+        let png = encode_png(&rasterize(page, options)?)?;
+        Ok((Picture { png, width }, laid_out.notes))
     };
-
-    let prepared = verify_installed_runtime(&candidate_root, ring, true)
-        .map_err(|e| format!("Managed runtime integrity verification failed: {e}"))?;
-
-    let Some(verified_soffice) = prepared.paths.soffice.clone() else {
-        return Ok(None);
-    };
-    let pdftoppm_exe = if cfg!(windows) {
-        "pdftoppm.exe"
-    } else {
-        "pdftoppm"
-    };
-    let verified_pdftoppm = prepared.paths.pdftoppm.clone().or_else(|| {
-        prepared
-            .paths
-            .poppler_bin
-            .as_ref()
-            .map(|dir| dir.join(pdftoppm_exe))
+    type Drawn = Result<(Picture, Vec<String>), String>;
+    let results: Vec<Vec<Drawn>> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..workers)
+            .map(|worker| {
+                let deck = deck.clone();
+                scope.spawn(move || {
+                    let own = jobs.iter().skip(worker).step_by(workers);
+                    own.map(|job| draw(&deck, *job)).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|t| {
+                t.join()
+                    .unwrap_or_else(|_| vec![Err("A slide could not be drawn.".to_owned())])
+            })
+            .collect()
     });
-    let Some(verified_pdftoppm) = verified_pdftoppm else {
-        return Ok(None);
-    };
-    if !verified_soffice.is_file() || !verified_pdftoppm.is_file() {
-        return Err(
-            "Verified runtime is missing required soffice or pdftoppm entrypoints.".to_owned(),
-        );
+    let mut pictures = Vec::with_capacity(jobs.len());
+    let mut notes = Vec::new();
+    let mut results: Vec<_> = results.into_iter().map(Vec::into_iter).collect();
+    for job in 0..jobs.len() {
+        let next = results[job % workers].next();
+        let (picture, own) = next.ok_or("A slide could not be drawn.")??;
+        pictures.push(picture);
+        notes.extend(own);
     }
-    if let Some(ref env_soffice) = raw_soffice
-        && canonicalize_sync(Path::new(env_soffice)) != canonicalize_sync(&verified_soffice)
-    {
-        return Err(
-            "COWORK_RUNTIME_SOFFICE does not match the verified runtime soffice entrypoint."
-                .to_owned(),
-        );
-    }
-    if let Some(ref env_pdftoppm) = raw_pdftoppm
-        && canonicalize_sync(Path::new(env_pdftoppm)) != canonicalize_sync(&verified_pdftoppm)
-    {
-        return Err(
-            "COWORK_RUNTIME_PDFTOPPM does not match the verified runtime pdftoppm entrypoint."
-                .to_owned(),
-        );
-    }
-
-    let mut verified_env = env.clone();
-    verified_env.insert(
-        "COWORK_RUNTIME_DIR".to_owned(),
-        prepared.root_dir.to_string_lossy().into_owned(),
-    );
-    verified_env.insert(
-        "COWORK_RUNTIME_SOFFICE".to_owned(),
-        verified_soffice.to_string_lossy().into_owned(),
-    );
-    verified_env.insert(
-        "COWORK_RUNTIME_PDFTOPPM".to_owned(),
-        verified_pdftoppm.to_string_lossy().into_owned(),
-    );
-    if let Some(ref poppler_bin) = prepared.paths.poppler_bin {
-        verified_env.insert(
-            "COWORK_RUNTIME_POPPLER_BIN".to_owned(),
-            poppler_bin.to_string_lossy().into_owned(),
-        );
-    }
-    Ok(Some(verified_env))
+    Ok((pictures, notes))
 }
 
 fn read_stable_presentation_bytes(path: &Path) -> Result<(Vec<u8>, FileChangeVersion), String> {
@@ -411,155 +363,6 @@ fn read_stable_presentation_bytes_with_limit(
         return Err("File changed or was replaced while the preview was being read.".to_owned());
     }
     Ok((bytes, file_change_version_from_metadata(&after)))
-}
-
-async fn render_native_slides(
-    runner: &SofficeRunner,
-    env: &HashMap<String, String>,
-    bytes: &[u8],
-    ext: &str,
-    packaged_slides: Option<&[PptxSlide]>,
-    deadline: Instant,
-) -> Result<Vec<PresentationSlide>, String> {
-    let base_scratch = scratch_roots(env.get("TMPDIR").map(String::as_str))
-        .into_iter()
-        .next()
-        .unwrap_or_else(std::env::temp_dir);
-    let raw_stage = base_scratch.join(format!("cowork-presentation-{}", Uuid::new_v4()));
-    fs::create_dir_all(&raw_stage).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    let _ = fs::set_permissions(&raw_stage, fs::Permissions::from_mode(0o700));
-    let stage = canonicalize_sync(&raw_stage);
-
-    struct StageCleanup(PathBuf);
-    impl Drop for StageCleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let _guard = StageCleanup(stage.clone());
-
-    let source_path = stage.join(format!("source{ext}"));
-    let scratch_dir = stage.join("scratch");
-    fs::create_dir_all(&scratch_dir).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    let _ = fs::set_permissions(&scratch_dir, fs::Permissions::from_mode(0o700));
-    fs::write(&source_path, bytes).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    let _ = fs::set_permissions(&source_path, fs::Permissions::from_mode(0o600));
-
-    let rem1 = deadline.saturating_duration_since(Instant::now());
-    if rem1.is_zero() {
-        return Err("Presentation preview timed out.".to_owned());
-    }
-
-    let conv = runner
-        .convert_document(SofficeConvertRequest {
-            input_path: source_path,
-            output_dir: scratch_dir.clone(),
-            convert_to: "pdf".to_owned(),
-            extra_args: Vec::new(),
-            cwd: scratch_dir.clone(),
-            env: env.clone(),
-            timeout: Some(rem1),
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let pdf_meta = fs::symlink_metadata(&conv.output_path).map_err(|e| e.to_string())?;
-    if pdf_meta.file_type().is_symlink()
-        || !pdf_meta.is_file()
-        || pdf_meta.len() == 0
-        || pdf_meta.len() > MAX_PRESENTATION_BYTES
-    {
-        return Err("Native renderer did not produce a bounded PDF.".to_owned());
-    }
-
-    let rem2 = deadline.saturating_duration_since(Instant::now());
-    if rem2.is_zero() {
-        return Err("Presentation preview timed out.".to_owned());
-    }
-
-    let _ = runner
-        .render_pdf_pages(PdftoppmJobRequest {
-            pdf_path: conv.output_path,
-            output_dir: scratch_dir.clone(),
-            first_page: Some(1),
-            last_page: Some((MAX_PRESENTATION_SLIDES + 1) as u32),
-            cwd: scratch_dir.clone(),
-            env: env.clone(),
-            timeout: Some(rem2),
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-
-    static PAGE_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let page_re = PAGE_RE.get_or_init(|| Regex::new(r"^(?:page|slide)-0*(\d+)\.png$").unwrap());
-    let mut numbered_images: Vec<(usize, PathBuf)> = Vec::new();
-    for entry in fs::read_dir(&scratch_dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(caps) = page_re.captures(&name)
-            && let Ok(num) = caps[1].parse::<usize>()
-        {
-            numbered_images.push((num, entry.path()));
-        }
-    }
-    numbered_images.sort_by_key(|(n, _)| *n);
-
-    if numbered_images.is_empty()
-        || numbered_images.len() > MAX_PRESENTATION_SLIDES
-        || numbered_images
-            .iter()
-            .enumerate()
-            .any(|(idx, (num, _))| *num != idx + 1)
-        || packaged_slides.is_some_and(|ps| ps.len() != numbered_images.len())
-    {
-        return Err(
-            "Native renderer did not produce every slide. No partial render was used.".to_owned(),
-        );
-    }
-
-    let mut total_bytes = 0usize;
-    let mut slides = Vec::with_capacity(numbered_images.len());
-    const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
-
-    for (index, (_, img_path)) in numbered_images.into_iter().enumerate() {
-        let img_meta = fs::symlink_metadata(&img_path).map_err(|e| e.to_string())?;
-        if img_meta.file_type().is_symlink()
-            || !img_meta.is_file()
-            || img_meta.len() as usize > MAX_SLIDE_IMAGE_BYTES
-        {
-            return Err("Rendered slide images exceed preview limits or are invalid.".to_owned());
-        }
-        let img_bytes = fs::read(&img_path).map_err(|e| e.to_string())?;
-        total_bytes = total_bytes.saturating_add(img_bytes.len());
-        if img_bytes.len() > MAX_SLIDE_IMAGE_BYTES
-            || total_bytes > MAX_TOTAL_IMAGE_BYTES
-            || !img_bytes.starts_with(&PNG_SIG)
-        {
-            return Err("Rendered slide images exceed preview limits or are invalid.".to_owned());
-        }
-        let packaged = packaged_slides.and_then(|ps| ps.get(index));
-        let title = packaged
-            .and_then(|s| s.shapes.iter().find(|sh| !sh.text.trim().is_empty()))
-            .map(|sh| truncate_chars(&sh.text, 200))
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| format!("Slide {}", index + 1));
-
-        slides.push(PresentationSlide {
-            slide_index: index,
-            slide_id: Some(
-                packaged
-                    .map(|s| s.id.clone())
-                    .unwrap_or_else(|| (index + 1).to_string()),
-            ),
-            title: Some(title),
-            png_base64: format!("data:image/png;base64,{}", BASE64.encode(&img_bytes)),
-        });
-    }
-
-    Ok(slides)
 }
 
 pub fn render_text_slide(slide: &PptxSlide) -> PresentationSlide {

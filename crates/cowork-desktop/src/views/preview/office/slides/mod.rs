@@ -1,0 +1,877 @@
+//! The slide editor. It holds the whole presentation, so every change, undo step, and picture
+//! comes from `cowork_office` in this process. The workspace only opens and saves the file.
+mod canvas;
+mod keys;
+mod show;
+#[cfg(test)]
+mod tests;
+mod view;
+mod worker;
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+
+use cowork_office::slides::{
+    Deck, Files, Look, ParagraphLook, ShapeBox, SlideRef, Source, Words, WordsOf,
+};
+use data_encoding::BASE64;
+use rune::{Cursor, Mark, MarkRange, TextEdit, Waker, edit::Block};
+use serde_json::{Value, json};
+
+use self::canvas::Gesture;
+use self::view::Menu;
+use self::worker::{Picture, Want, Worker};
+use super::OfficeEditor;
+use crate::state::AppState;
+
+pub(super) use keys::{escape, handle_key};
+pub(super) use show::show;
+pub(super) use view::{menus, render};
+
+const MAX_UNDO: usize = 100;
+/// The file travels as base64 in one WebSocket frame.
+const MAX_FILE_BYTES: usize = 28 * 1024 * 1024;
+const THUMB_PIXELS: u32 = 264;
+
+/// The presentation at one moment. Undo keeps these, and they share everything unchanged.
+#[derive(Clone)]
+struct State {
+    deck: Arc<Deck>,
+    slides: Arc<Vec<SlideRef>>,
+    /// Which version of each slide this is, for reusing pictures.
+    stamps: HashMap<String, u64>,
+    mark: u64,
+}
+
+struct Step {
+    state: State,
+    slide: String,
+    selected: Vec<String>,
+    tag: &'static str,
+}
+
+/// What a change can alter: the slide on screen, or how any slide looks.
+#[derive(Clone, Copy, PartialEq)]
+enum Reach {
+    Slide,
+    Deck,
+}
+
+/// Text being edited in place.
+struct Typing {
+    of: WordsOf,
+    words: Words,
+    edit: TextEdit,
+    before: String,
+    /// Where each character of `before` came from.
+    sources: Vec<Source>,
+    /// The text box goes away again when nothing is typed.
+    is_new: bool,
+}
+
+pub(super) struct DeckEditor {
+    now: State,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    saved: u64,
+    sent: Option<u64>,
+    last_stamp: u64,
+    slide: String,
+    selected: Vec<String>,
+    typing: Option<Typing>,
+    notes: TextEdit,
+    notes_before: String,
+    gesture: Option<Gesture>,
+    cursor: Cursor,
+    main: Option<Picture>,
+    ahead: Option<Picture>,
+    thumbs: HashMap<String, Picture>,
+    asked: Option<Want>,
+    asked_ahead: Option<Want>,
+    asked_thumbs: HashMap<String, (u64, usize)>,
+    worker: Worker,
+    view_width: f32,
+    show_width: f32,
+    scale: f32,
+    menu: Option<Menu>,
+    error: Option<String>,
+    is_showing: bool,
+}
+
+fn identity(text: &str) -> Vec<Source> {
+    (0..text.chars().count())
+        .map(|at| Source { at, is_old: true })
+        .collect()
+}
+
+/// Follows an edit from `before` to `after`. New characters look like the one before them.
+fn follow(before: &str, sources: &[Source], after: &str) -> Vec<Source> {
+    let old: Vec<char> = before.chars().collect();
+    let new: Vec<char> = after.chars().collect();
+    let shorter = old.len().min(new.len());
+    let head = (0..shorter).take_while(|&i| old[i] == new[i]).count();
+    let tail = (0..shorter - head)
+        .take_while(|&i| old[old.len() - 1 - i] == new[new.len() - 1 - i])
+        .count();
+    let near = head
+        .checked_sub(1)
+        .or((!sources.is_empty()).then_some(0))
+        .map_or(0, |i| sources[i].at);
+    let added = Source {
+        at: near,
+        is_old: false,
+    };
+    let mut out = sources[..head].to_vec();
+    out.resize(new.len() - tail, added);
+    out.extend_from_slice(&sources[old.len() - tail..]);
+    out
+}
+
+fn text_field(words: &Words) -> TextEdit {
+    let first = words.look_at(0..0);
+    let mut marks = Vec::new();
+    for (range, look) in &words.runs {
+        for (on, mark) in [
+            (look.bold, Mark::Bold),
+            (look.italic, Mark::Italic),
+            (look.underline, Mark::Underline),
+            (look.strike, Mark::Strike),
+        ] {
+            if on {
+                marks.push(MarkRange::new(range.clone(), mark));
+            }
+        }
+        if look.color != first.color {
+            let c = look.color;
+            let hex = format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b);
+            marks.push(MarkRange::new(range.clone(), Mark::Color(hex)));
+        }
+    }
+    // Lines after a break inside a paragraph have no bullet of their own.
+    let mut from = 0;
+    let blocks = words
+        .text
+        .split('\n')
+        .map(|line| {
+            let paragraph = words.paragraphs.iter().find(|p| p.range.start == from);
+            from += line.len() + 1;
+            match paragraph.filter(|p| p.has_bullet) {
+                Some(p) if p.is_numbered => Block::Numbered(p.level.min(5) as u8 - 1),
+                Some(p) => Block::Bullet(p.level.min(5) as u8 - 1),
+                None => Block::Paragraph,
+            }
+        })
+        .collect();
+    TextEdit::from_parts(&words.text, marks, blocks)
+        .allow_marks([Mark::Bold, Mark::Italic, Mark::Underline, Mark::Strike])
+        .allow_color(true)
+        .allow_blocks([Block::Bullet(0), Block::Numbered(0)])
+}
+
+/// The word around a caret, or everything when there is none.
+fn word_at(text: &str, caret: usize) -> Range<usize> {
+    let is_word = |c: &char| c.is_alphanumeric() || *c == '\'';
+    let from: usize = text[..caret]
+        .chars()
+        .rev()
+        .take_while(is_word)
+        .map(char::len_utf8)
+        .sum();
+    let to: usize = text[caret..]
+        .chars()
+        .take_while(is_word)
+        .map(char::len_utf8)
+        .sum();
+    if from + to == 0 {
+        0..text.len()
+    } else {
+        caret - from..caret + to
+    }
+}
+
+/// Error messages are written for tools, which send several operations at once.
+fn plain(message: String) -> String {
+    match message.split_once("): ") {
+        Some((head, rest)) if head.starts_with("Operation ") => rest.to_owned(),
+        _ => message,
+    }
+}
+
+impl DeckEditor {
+    pub fn open(bytes: &[u8], page: usize) -> Result<Self, String> {
+        let deck = Deck::open(bytes)?;
+        let slides = deck.slides()?;
+        let mut out = Self {
+            now: State {
+                stamps: slides.iter().map(|s| (s.id.clone(), 1)).collect(),
+                deck: Arc::new(deck),
+                slides: Arc::new(slides),
+                mark: 1,
+            },
+            undo: Vec::new(),
+            redo: Vec::new(),
+            saved: 1,
+            sent: None,
+            last_stamp: 1,
+            slide: String::new(),
+            selected: Vec::new(),
+            typing: None,
+            notes: TextEdit::default(),
+            notes_before: String::new(),
+            gesture: None,
+            cursor: Cursor::Default,
+            main: None,
+            ahead: None,
+            thumbs: HashMap::new(),
+            asked: None,
+            asked_ahead: None,
+            asked_thumbs: HashMap::new(),
+            worker: Worker::default(),
+            view_width: 640.0,
+            show_width: 1280.0,
+            scale: 2.0,
+            menu: None,
+            error: None,
+            is_showing: false,
+        };
+        let page = page.min(out.count().saturating_sub(1));
+        out.slide = out.id_at(page).unwrap_or_default();
+        out.read_notes();
+        Ok(out)
+    }
+
+    fn count(&self) -> usize {
+        self.now.slides.len()
+    }
+
+    fn id_at(&self, index: usize) -> Option<String> {
+        self.now.slides.get(index).map(|s| s.id.clone())
+    }
+
+    pub fn index(&self) -> usize {
+        self.position(&self.slide).unwrap_or(0)
+    }
+
+    fn position(&self, id: &str) -> Option<usize> {
+        self.now.slides.iter().position(|s| s.id == id)
+    }
+
+    fn part(&self) -> Option<&str> {
+        self.now
+            .slides
+            .iter()
+            .find(|s| s.id == self.slide)
+            .map(|s| s.part.as_str())
+    }
+
+    fn is_hidden(&self, index: usize) -> bool {
+        self.now
+            .slides
+            .get(index)
+            .is_some_and(|s| self.now.deck.is_hidden(&s.part))
+    }
+
+    /// The shapes on screen, in drawing order.
+    fn shapes(&self) -> &[ShapeBox] {
+        self.main
+            .as_ref()
+            .filter(|p| p.want.slide == self.slide)
+            .map_or(&[], |p| &p.shapes)
+    }
+
+    fn shape(&self, id: &str) -> Option<&ShapeBox> {
+        self.shapes().iter().find(|s| s.id == id)
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.now.mark != self.saved
+            || self.notes.text != self.notes_before
+            || self
+                .typing
+                .as_ref()
+                .is_some_and(|t| t.edit.text != t.words.text)
+    }
+
+    // Changes
+
+    fn keep_step(&mut self, tag: &'static str) {
+        self.redo.clear();
+        // Repeated nudges undo together.
+        let repeats = !tag.is_empty()
+            && self.undo.last().is_some_and(|last| {
+                last.tag == tag && last.slide == self.slide && last.selected == self.selected
+            });
+        if repeats {
+            return;
+        }
+        self.undo.push(Step {
+            state: self.now.clone(),
+            slide: self.slide.clone(),
+            selected: self.selected.clone(),
+            tag,
+        });
+        if self.undo.len() > MAX_UNDO {
+            self.undo.remove(0);
+        }
+    }
+
+    fn change<R>(
+        &mut self,
+        reach: Reach,
+        tag: &'static str,
+        work: impl FnOnce(&mut Deck) -> Result<R, String>,
+    ) -> Option<R> {
+        let mut deck = (*self.now.deck).clone();
+        let done = work(&mut deck).and_then(|out| Ok((out, deck.slides()?)));
+        let (out, slides) = match done {
+            Ok(done) => done,
+            Err(message) => {
+                self.error = Some(plain(message));
+                return None;
+            }
+        };
+        self.error = None;
+        self.keep_step(tag);
+        self.last_stamp += 1;
+        let place = self.index();
+        let stamps = slides
+            .iter()
+            .map(|s| {
+                let same = reach == Reach::Slide && s.id != self.slide;
+                let old = self.now.stamps.get(&s.id).filter(|_| same);
+                (s.id.clone(), old.copied().unwrap_or(self.last_stamp))
+            })
+            .collect();
+        self.now = State {
+            deck: Arc::new(deck),
+            slides: Arc::new(slides),
+            stamps,
+            mark: self.last_stamp,
+        };
+        if self.position(&self.slide).is_none() {
+            let place = place.min(self.count().saturating_sub(1));
+            self.show_slide(self.id_at(place).unwrap_or_default());
+        }
+        Some(out)
+    }
+
+    fn edit(&mut self, reach: Reach, operations: Vec<Value>) -> Option<Vec<Value>> {
+        self.edit_with(reach, "", operations, &Files::new())
+    }
+
+    fn edit_with(
+        &mut self,
+        reach: Reach,
+        tag: &'static str,
+        operations: Vec<Value>,
+        files: &Files,
+    ) -> Option<Vec<Value>> {
+        if operations.is_empty() {
+            return None;
+        }
+        self.change(reach, tag, |deck| deck.edit(&operations, files))
+    }
+
+    fn step(&mut self, back: bool) {
+        self.finish_editing();
+        let from = if back { &mut self.undo } else { &mut self.redo };
+        let Some(step) = from.pop() else { return };
+        let other = Step {
+            state: std::mem::replace(&mut self.now, step.state),
+            slide: step.slide.clone(),
+            selected: step.selected.clone(),
+            tag: "",
+        };
+        if back {
+            self.redo.push(other);
+        } else {
+            self.undo.push(other);
+        }
+        self.error = None;
+        self.slide = step.slide;
+        if self.position(&self.slide).is_none() {
+            self.slide = self.id_at(0).unwrap_or_default();
+        }
+        self.selected = step.selected;
+        self.read_notes();
+    }
+
+    // Slides
+
+    fn show_slide(&mut self, id: String) {
+        if id != self.slide {
+            self.selected.clear();
+            self.gesture = None;
+            self.slide = id;
+        }
+        self.read_notes();
+    }
+
+    fn go_to(&mut self, index: usize) {
+        let Some(id) = self.id_at(index).filter(|id| *id != self.slide) else {
+            return;
+        };
+        self.finish_editing();
+        self.show_slide(id);
+    }
+
+    fn add_slide(&mut self, layout: Option<String>) {
+        self.finish_editing();
+        let mut op = json!({ "op": "add_slide" });
+        if self.count() > 0 {
+            op["position"] = (self.index() + 2).into();
+        }
+        if let Some(layout) = layout {
+            op["layout"] = layout.into();
+        }
+        self.open_new_slide(op);
+    }
+
+    fn duplicate_slide(&mut self) {
+        self.finish_editing();
+        self.open_new_slide(json!({ "op": "duplicate_slide", "slide": self.slide }));
+    }
+
+    fn open_new_slide(&mut self, op: Value) {
+        if let Some(done) = self.edit(Reach::Slide, vec![op])
+            && let Some(id) = done[0]["slide"].as_str()
+        {
+            self.show_slide(id.to_owned());
+        }
+    }
+
+    fn delete_slide(&mut self) {
+        self.typing = None;
+        self.edit(
+            Reach::Slide,
+            vec![json!({ "op": "delete_slide", "slide": self.slide })],
+        );
+    }
+
+    fn move_slide(&mut self, offset: isize) {
+        self.finish_editing();
+        let to = self.index().checked_add_signed(offset);
+        if let Some(to) = to.filter(|to| *to < self.count()) {
+            self.edit(
+                Reach::Slide,
+                vec![json!({ "op": "move_slide", "slide": self.slide, "position": to + 1 })],
+            );
+        }
+    }
+
+    // Notes
+
+    fn read_notes(&mut self) {
+        let text = self
+            .part()
+            .map(|part| self.now.deck.speaker_notes(part))
+            .unwrap_or_default();
+        if text != self.notes.text {
+            self.notes = TextEdit::new(&text);
+        }
+        self.notes_before = text;
+    }
+
+    fn keep_notes(&mut self) {
+        if self.notes.text == self.notes_before || self.part().is_none() {
+            return;
+        }
+        let text = self.notes.text.clone();
+        let op = json!({ "op": "set_notes", "slide": self.slide, "text": text });
+        if self.edit(Reach::Slide, vec![op]).is_some() {
+            self.notes_before = text;
+        }
+    }
+
+    // Text
+
+    fn begin_typing(&mut self, shape: &str, cell: Option<(usize, usize)>, is_new: bool) -> bool {
+        self.finish_editing();
+        let of = WordsOf {
+            shape: shape.to_owned(),
+            cell,
+            hide: true,
+        };
+        self.selected = vec![of.shape.clone()];
+        let Some(mut want) = self.want() else {
+            return false;
+        };
+        want.words = Some(of.clone());
+        let picture = want.draw(&self.now.deck);
+        let Some(words) = picture.words.clone() else {
+            return false;
+        };
+        // Some text cannot be changed, such as text with equations. Say so before typing starts.
+        let sources = identity(&words.text);
+        let mut trial = (*self.now.deck).clone();
+        if let Err(message) = trial.retype(&self.slide, &of, &words.text, &sources) {
+            self.error = Some(message);
+            return false;
+        }
+        self.asked = Some(picture.want.clone());
+        self.main = Some(picture);
+        let mut edit = text_field(&words);
+        edit.set_caret(words.text.len());
+        edit.focused = true;
+        self.typing = Some(Typing {
+            of,
+            before: words.text.clone(),
+            words,
+            edit,
+            sources,
+            is_new,
+        });
+        true
+    }
+
+    fn typed(&mut self) {
+        let Some(t) = &mut self.typing else { return };
+        if t.edit.text == t.words.text {
+            t.sources = identity(&t.words.text);
+        } else if t.edit.text != t.before {
+            t.sources = follow(&t.before, &t.sources, &t.edit.text);
+        }
+        t.before.clone_from(&t.edit.text);
+    }
+
+    /// Writes typed text into the deck and returns to moving shapes.
+    fn finish_typing(&mut self) {
+        self.typed();
+        let Some(t) = self.typing.take() else { return };
+        if t.is_new && t.edit.text.trim().is_empty() {
+            self.step(true);
+            self.redo.clear();
+            self.selected.clear();
+        } else if t.edit.text != t.words.text {
+            let slide = self.slide.clone();
+            self.change(Reach::Slide, "", |deck| {
+                deck.retype(&slide, &t.of, &t.edit.text, &t.sources)
+            });
+        }
+        // Drawn at once, so that the words never blink out.
+        if let Some(want) = self.want() {
+            self.asked = Some(want.clone());
+            self.main = Some(want.draw(&self.now.deck));
+        }
+    }
+
+    fn finish_editing(&mut self) {
+        self.finish_typing();
+        self.keep_notes();
+    }
+
+    /// Finishes typing and picks it up again at the same place, so nothing is left out.
+    fn commit_typing(&mut self) {
+        let Some(t) = &self.typing else { return };
+        let (of, caret) = (t.of.clone(), (t.edit.anchor, t.edit.focus));
+        if t.edit.text == t.words.text {
+            return;
+        }
+        self.finish_typing();
+        self.resume_typing(&of, caret);
+    }
+
+    fn resume_typing(&mut self, of: &WordsOf, (anchor, focus): (usize, usize)) {
+        if self.begin_typing(&of.shape, of.cell, false)
+            && let Some(t) = &mut self.typing
+        {
+            let end = t.edit.text.len();
+            t.edit.set_selection(anchor.min(end), focus.min(end));
+        }
+    }
+
+    /// The text shapes among the selected ones, looking inside groups.
+    fn text_shapes(&self) -> Vec<String> {
+        self.shapes()
+            .iter()
+            .filter(|s| matches!(s.kind, "shape" | "text" | "table"))
+            .filter(|s| self.is_selected(s))
+            .map(|s| s.id.clone())
+            .collect()
+    }
+
+    fn is_selected(&self, shape: &ShapeBox) -> bool {
+        let mut at = Some(shape);
+        while let Some(own) = at {
+            if self.selected.contains(&own.id) {
+                return true;
+            }
+            at = own.parent.as_deref().and_then(|id| self.shape(id));
+        }
+        false
+    }
+
+    /// How the text that formatting would change looks now.
+    fn look(&self) -> Option<(&Look, Option<&ParagraphLook>)> {
+        let (words, range) = match &self.typing {
+            Some(t) => {
+                let (a, b) = (t.edit.anchor, t.edit.focus);
+                // While typing, the text can be longer than the one that was read.
+                let end = t.words.text.len();
+                (&t.words, a.min(b).min(end)..a.max(b).min(end))
+            }
+            None => {
+                let main = self.main.as_ref()?;
+                let of = main.want.words.as_ref()?;
+                if self.selected != [of.shape.as_str()] {
+                    return None;
+                }
+                (main.words.as_ref()?, 0..0)
+            }
+        };
+        let paragraph = words
+            .paragraphs
+            .iter()
+            .find(|p| range.start <= p.range.end)
+            .or(words.paragraphs.last());
+        Some((words.look_at(range), paragraph))
+    }
+
+    /// Applies fields of `format_text` to the selected characters or shapes.
+    fn format(&mut self, format: Value) {
+        self.commit_typing();
+        let Some(t) = &self.typing else {
+            let operations = self
+                .text_shapes()
+                .into_iter()
+                .map(|shape| {
+                    let mut op = format.clone();
+                    op["op"] = "format_text".into();
+                    op["slide"] = self.slide.clone().into();
+                    op["shape"] = shape.into();
+                    op
+                })
+                .collect();
+            self.edit(Reach::Slide, operations);
+            return;
+        };
+        let (of, caret) = (t.of.clone(), (t.edit.anchor, t.edit.focus));
+        let (from, to) = (caret.0.min(caret.1), caret.0.max(caret.1));
+        let range = if from == to {
+            word_at(&t.edit.text, from)
+        } else {
+            from..to
+        };
+        let slide = self.slide.clone();
+        let done = self.change(Reach::Slide, "", |deck| {
+            deck.format_words(&slide, &of, range, &format)
+        });
+        if done.is_some() {
+            self.typing = None;
+            self.resume_typing(&of, caret);
+        }
+    }
+
+    // Saving
+
+    /// The file with every change so far, as base64.
+    pub fn encode(&mut self) -> Result<String, String> {
+        self.commit_typing();
+        self.keep_notes();
+        let bytes = self.now.deck.save()?;
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err("This presentation is larger than 28 MB, which is too large to save here. Remove or shrink some pictures.".into());
+        }
+        self.sent = Some(self.now.mark);
+        Ok(BASE64.encode(&bytes))
+    }
+
+    pub fn accept_saved(&mut self) {
+        if let Some(mark) = self.sent.take() {
+            self.saved = mark;
+        }
+    }
+
+    // Pictures
+
+    fn number(&self, index: usize) -> usize {
+        self.now.deck.first_number() + index
+    }
+
+    fn want_of(&self, index: usize, width: u32) -> Option<Want> {
+        let slide = self.now.slides.get(index)?;
+        Some(Want {
+            slide: slide.id.clone(),
+            part: slide.part.clone(),
+            stamp: self.now.stamps.get(&slide.id).copied().unwrap_or(0),
+            number: self.number(index),
+            width,
+            prompts: false,
+            words: None,
+            moves: Vec::new(),
+        })
+    }
+
+    fn pixels(&self) -> u32 {
+        let width = if self.is_showing {
+            self.show_width
+        } else {
+            self.view_width
+        };
+        // Steps keep a window resize from redrawing at every point.
+        ((width * self.scale / 64.0).ceil() * 64.0).clamp(320.0, 2560.0) as u32
+    }
+
+    /// The picture of the current slide that belongs on screen now.
+    fn want(&self) -> Option<Want> {
+        let mut want = self.want_of(self.position(&self.slide)?, self.pixels())?;
+        if self.is_showing {
+            return Some(want);
+        }
+        want.prompts = true;
+        want.words = match (&self.typing, self.selected.as_slice()) {
+            (Some(t), _) => Some(t.of.clone()),
+            (None, [shape]) => Some(WordsOf {
+                shape: shape.clone(),
+                cell: None,
+                hide: false,
+            }),
+            _ => None,
+        };
+        if let Some(gesture) = &self.gesture {
+            want.moves = gesture.moves(&self.slide);
+            if !want.moves.is_empty() {
+                want.width = (want.width / 2).max(320);
+            }
+        }
+        Some(want)
+    }
+
+    /// Asks for the pictures that are missing. `now` draws them before returning.
+    fn refresh(&mut self, waker: Option<Waker>, now: bool) {
+        let deck = self.now.deck.clone();
+        if let Some(want) = self.want()
+            && self.asked.as_ref() != Some(&want)
+        {
+            self.asked = Some(want.clone());
+            let ready = self.ahead.take_if(|p| p.want == want);
+            if let Some(picture) = ready.or_else(|| now.then(|| want.clone().draw(&deck))) {
+                self.main = Some(picture);
+            } else {
+                self.worker.draw(want, &deck, waker.clone());
+            }
+        }
+        if self.is_showing
+            && let Some(want) = self
+                .next_shown(true)
+                .and_then(|i| self.want_of(i, self.pixels()))
+            && self.asked_ahead.as_ref() != Some(&want)
+        {
+            self.asked_ahead = Some(want.clone());
+            self.worker.draw_ahead(want, &deck, waker.clone());
+        }
+        let mut wants = Vec::new();
+        let mut is_new = false;
+        for index in 0..self.count() {
+            let Some(want) = self.want_of(index, THUMB_PIXELS) else {
+                continue;
+            };
+            let key = (want.stamp, want.number);
+            let has = self
+                .thumbs
+                .get(&want.slide)
+                .is_some_and(|p| (p.want.stamp, p.want.number) == key);
+            if !has {
+                is_new |= self.asked_thumbs.insert(want.slide.clone(), key) != Some(key);
+                wants.push(want);
+            }
+        }
+        if !is_new {
+            return;
+        }
+        if now {
+            for want in wants {
+                self.thumbs.insert(want.slide.clone(), want.draw(&deck));
+            }
+        } else {
+            let here = self.index();
+            wants.sort_by_key(|w| self.position(&w.slide).map(|i| i.abs_diff(here)));
+            self.worker.draw_thumbs(wants, &deck, waker);
+        }
+    }
+
+    /// Takes finished pictures. Returns whether anything on screen changed.
+    fn collect(&mut self) -> bool {
+        let done = self.worker.take();
+        let mut changed = !done.thumbs.is_empty() || !done.files.is_empty();
+        self.thumbs.extend(done.thumbs);
+        self.ahead = done.ahead.or(self.ahead.take());
+        for (path, bytes) in done.files {
+            self.place_picture(&path, bytes);
+        }
+        // An older picture would move shapes back for a moment.
+        if let Some(picture) = done.main.filter(|p| {
+            p.want.slide == self.slide && self.now.stamps.get(&p.want.slide) == Some(&p.want.stamp)
+        }) {
+            let is_hiding = |p: &Want| p.words.as_ref().is_some_and(|w| w.hide);
+            if self.asked.as_ref().is_some_and(is_hiding) == is_hiding(&picture.want) {
+                self.main = Some(picture);
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+fn waker_for(s: &AppState) -> Option<Waker> {
+    let services = &s.services;
+    services
+        .poll_waker
+        .as_ref()
+        .or(services.waker.as_ref())
+        .cloned()
+}
+
+fn editor(s: &mut AppState) -> Option<&mut OfficeEditor> {
+    s.preview_ui.office.as_deref_mut()
+}
+
+/// Runs `work` on the open deck, then asks for the pictures it changed.
+fn with<R>(s: &mut AppState, work: impl FnOnce(&mut DeckEditor) -> R) -> Option<R> {
+    let waker = waker_for(s);
+    let now = s.scene_mode;
+    let e = editor(s)?;
+    let deck = e.deck.as_deref_mut()?;
+    let out = work(deck);
+    deck.refresh(waker, now);
+    e.saved &= !deck.is_dirty();
+    e.page = deck.index();
+    Some(out)
+}
+
+pub(super) fn start(s: &mut AppState) {
+    with(s, |_| ());
+}
+
+/// Puts the editor in a state worth looking at, for scenes.
+pub(super) fn pose(s: &mut AppState, pose: &str) {
+    with(s, |e| {
+        let text = e
+            .shapes()
+            .iter()
+            .filter(|s| s.kind == "text" || s.placeholder.is_some())
+            .map(|s| s.id.clone())
+            .nth(1);
+        match pose {
+            "select" => e.selected.extend(text),
+            "type" => {
+                if let Some(id) = text {
+                    e.begin_typing(&id, None, false);
+                }
+            }
+            "insert" => e.menu = Some(Menu::Insert),
+            "layout" => e.menu = Some(Menu::Layout),
+            "fill" => {
+                e.add_shape("roundRect");
+                e.menu = Some(Menu::Fill);
+            }
+            "show" => e.is_showing = true,
+            _ => {}
+        }
+    });
+}
+
+pub(super) fn poll(s: &mut AppState) -> bool {
+    with(s, DeckEditor::collect).unwrap_or(false)
+}

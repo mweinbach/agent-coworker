@@ -33,6 +33,98 @@ fn examples(skill: &str) -> Vec<(String, Args)> {
         .collect()
 }
 
+/// Lines such as `{"op": "set_text"}` in a file next to a skill.
+fn entries(skill: &str, reference: &str) -> Vec<Value> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../skills")
+        .join(skill)
+        .join("references")
+        .join(reference);
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .filter(|line| line.starts_with('{'))
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{line}: {e}")))
+        .collect()
+}
+
+/// A plain picture, 40 by 20 pixels.
+fn picture() -> Vec<u8> {
+    use cowork_office::render::{Page, RasterOptions, encode_png, rasterize};
+    let page = Page::new(40.0, 20.0);
+    encode_png(&rasterize(&page, RasterOptions::default()).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn presentation_skill_examples_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let (home, ws) = (base.join("home"), base.join("ws"));
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    let ctx =
+        ToolExecutionContext::new_for_tests(home, ws.clone(), ProviderName::Openai, "gpt-5.4");
+    let tools = create_builtin_tools(&ctx);
+    for name in ["office.png", "team.png"] {
+        fs::write(ws.join(name), picture()).unwrap();
+    }
+    // Problems found in the result of an example are mistakes in the example.
+    let run = async |tool: &str, args: Value| {
+        let tool = tools
+            .get(tool)
+            .unwrap_or_else(|| panic!("there is no tool {tool}"));
+        let args = args.as_object().unwrap();
+        let args = normalize_and_validate_args(&tool.input_schema(), args)
+            .unwrap_or_else(|e| panic!("{} {args:?}: {e}", tool.name()));
+        let answer = tool.execute(args, &ctx).await;
+        let text = answer
+            .unwrap_or_else(|e| panic!("{}: {e}", tool.name()))
+            .as_text()
+            .unwrap_or_default();
+        let found = text.find("\"issues\":[{").map(|at| &text[at..]);
+        assert_eq!(found, None, "{}", tool.name());
+        text
+    };
+
+    let layouts = entries("presentations", "layouts.md");
+    run(
+        "slides_create",
+        json!({ "output": "layouts.pptx", "slides": layouts }),
+    )
+    .await;
+    run(
+        "slides_create",
+        json!({ "output": "review.pptx", "slides": [
+            { "layout": "title", "title": "Review", "subtitle": "2026" },
+            { "title": "First", "body": ["First point", "Second point"] },
+            { "title": "Second", "body": "Text" },
+            { "title": "Third", "body": "Text" },
+        ] }),
+    )
+    .await;
+    let operations = entries("presentations", "operations.md");
+    for name in cowork_office::slides::OPERATIONS {
+        assert!(
+            operations.iter().any(|o| o["op"] == *name),
+            "there is no example of {name}"
+        );
+    }
+    run(
+        "slides_edit",
+        json!({ "file": "review.pptx", "output": "edited.pptx", "operations": operations }),
+    )
+    .await;
+
+    let examples = examples("presentations");
+    assert!(examples.len() >= 7, "{}", examples.len());
+    for (tool, args) in examples {
+        run(&tool, Value::Object(args)).await;
+    }
+    let outline = run("slides_read", json!({ "file": "review-new.pptx" })).await;
+    assert!(outline.contains("Third quarter review"), "{outline}");
+    assert!(outline.contains("What comes next"), "{outline}");
+}
+
 #[tokio::test]
 async fn pdf_skill_examples_run() {
     let tmp = tempfile::tempdir().unwrap();

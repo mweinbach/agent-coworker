@@ -2259,13 +2259,14 @@ const officeRangesSchema = z.array(
     })
     .strict(),
 );
-const officeOpenSchema = z
+const officeFileSchema = z
   .object({
     cwd: optionalNonEmptyTrimmedStringSchema,
     path: nonEmptyTrimmedStringSchema,
   })
   .strict();
-const officeSaveSchema = officeOpenSchema.extend({
+const officeOpenSchema = officeFileSchema.extend({ includeFile: z.boolean().optional() });
+const officeSaveSchema = officeFileSchema.extend({
   expectedFileVersion: officeVersionSchema,
   changes: z
     .array(
@@ -2286,6 +2287,7 @@ const officeSaveSchema = officeOpenSchema.extend({
     .refine((order) => new Set(order).size === order.length)
     .optional(),
   saveAs: optionalNonEmptyTrimmedStringSchema,
+  file: nonEmptyTrimmedStringSchema.optional(),
 });
 
 const officeResultSchema = z.discriminatedUnion("ok", [
@@ -2320,6 +2322,7 @@ const officeResultSchema = z.discriminatedUnion("ok", [
           })
           .strict(),
       ),
+      file: nonEmptyTrimmedStringSchema.optional(),
     })
     .strict(),
   z

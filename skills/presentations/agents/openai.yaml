@@ -1,0 +1,5 @@
+interface:
+  display_name: "Presentations"
+  short_description: "Read, edit, and create PowerPoint decks"
+  brand_color: "#C2410C"
+  default_prompt: "Use $presentations to read, change, or create a PowerPoint deck and check how it looks."

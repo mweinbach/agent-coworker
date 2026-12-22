@@ -1449,7 +1449,9 @@ pub struct FilePreviewState {
 /// Returns `true` for PowerPoint deck paths backed by `cowork/workspace/presentation/preview`.
 pub fn is_presentation_preview_path(path: &str) -> bool {
     let lower = path.trim().to_ascii_lowercase();
-    lower.ends_with(".pptx") || lower.ends_with(".ppt")
+    [".pptx", ".pptm", ".ppsx", ".ppsm", ".potx", ".potm", ".ppt"]
+        .iter()
+        .any(|extension| lower.ends_with(extension))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

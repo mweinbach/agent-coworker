@@ -750,6 +750,8 @@ fn scene_chat_demo(state: &mut AppState) {
             cwd: Some("/tmp/cowork-demo".to_string()),
             reason: Some("Verify updated theme and reducer tests".to_string()),
             risk_code: Some("low".to_string()),
+            title: None,
+            detail: None,
             dangerous: false,
         });
     rt.agents.push(state::ThreadAgentSummary {

@@ -8,30 +8,33 @@ use super::super::fault::{Fault, Res};
 use super::super::machine::Machine;
 use super::super::objects::Object;
 use super::super::value::Value;
+use super::features::Feature;
+use super::filters::{FilterOf, FilterThing};
+use super::looks::indexed;
+use super::pivots::PivotThing;
+use super::protect::selection_key;
+use super::shapes::Drawn;
 use super::{By, Range, SheetKind, Thing, color_number, color_text, no_member, object};
-use crate::sheets::formula::rewrite::quote_sheet;
 use crate::sheets::model::{Area, MAX_COLS, MAX_ROWS, Visibility};
-
-const PROTECTION: &str = "Protection of sheets and workbooks was left as it is.";
-
-const NO_PIVOTS: &str = "Macros cannot make or change pivot tables here.";
+use crate::sheets::styles::{hex, tint, to_hex};
 
 impl Machine<'_> {
     pub(super) fn workbook_get(&mut self, name: &str, args: &Args) -> Res {
         match name {
             "" | "name" | "fullname" => Ok(self.excel.file_name.as_str().into()),
             "path" => Ok("".into()),
-            "codename" => Ok(self.excel.workbook_module.as_str().into()),
+            "codename" => Ok(self.module_name(&self.excel.workbook_module)),
             "sheets" => self.sheet_list(SheetKind::All, args),
             "worksheets" => self.sheet_list(SheetKind::Worksheets, args),
             "charts" => self.sheet_list(SheetKind::Charts, args),
             "activesheet" => object(Thing::Sheet(self.excel.active)),
-            "pivotcaches" => Err(Fault::with(438, NO_PIVOTS)),
+            "pivotcaches" => object(Thing::Pivot(PivotThing::Caches)),
+            "refreshall" => self.refresh_all(),
             "names" => {
                 if args.is_empty() {
-                    return object(Thing::Names);
+                    return object(Thing::Names(None));
                 }
-                self.names_get("item", args)
+                self.names_get(None, "item", args)
             }
             "windows" => {
                 args.all();
@@ -39,7 +42,24 @@ impl Machine<'_> {
             }
             "date1904" => Ok(Value::Bool(self.excel.book.model.date1904)),
             "hasvbproject" | "saved" => Ok(Value::Bool(true)),
-            "readonly" | "protectstructure" | "protectwindows" => Ok(Value::Bool(false)),
+            "readonly" | "protectwindows" | "haspassword" | "isaddin" | "multiuserediting" => {
+                Ok(Value::Bool(false))
+            }
+            "protectstructure" => Ok(self.excel.book.model.lock.structure.into()),
+            "fileformat" => Ok(Value::Long(52)),
+            "styles" if args.is_empty() => object(Thing::Feature(Feature::Styles)),
+            "styles" => self.styles_get("item", args),
+            "theme" => object(Thing::Feature(Feature::Theme)),
+            "colors" => {
+                let [index] = args.bind(["index"])?;
+                let color = indexed(self.long(&index, 1)?)?;
+                Ok(color_number(hex(&color).unwrap_or_default()))
+            }
+            "tablestyles" => {
+                let [index] = args.bind(["index"])?;
+                object(Thing::TableStyle(self.text(&index)?))
+            }
+            "customviews" => self.refuse("keep views of a workbook (Workbook.CustomViews)"),
             "parent" => Ok(Value::Object(self.excel.application())),
             "activate" => Ok(Value::Empty),
             "save" => {
@@ -47,11 +67,8 @@ impl Machine<'_> {
                     .note("The workbook is saved when the macro has finished.");
                 Ok(Value::Empty)
             }
-            "protect" | "unprotect" => {
-                args.all();
-                self.excel.note(PROTECTION);
-                Ok(Value::Empty)
-            }
+            "protect" => self.protect_workbook(args),
+            "unprotect" => self.unprotect_workbook(args),
             "close" => self.refuse("close workbooks (Workbook.Close)"),
             "saveas" | "savecopyas" | "exportasfixedformat" => {
                 self.refuse(&format!("write other files (Workbook.{name})"))
@@ -60,20 +77,38 @@ impl Machine<'_> {
             "sendmail" | "sendforreview" | "followhyperlink" => {
                 self.refuse(&format!("use the internet or mail (Workbook.{name})"))
             }
-            "refreshall" | "connections" | "queries" | "updatelink" | "linksources" => {
+            "connections" | "queries" | "updatelink" | "linksources" => {
                 self.refuse(&format!("load data from outside (Workbook.{name})"))
             }
             "vbproject" => self.refuse("change macros (Workbook.VBProject)"),
             "builtindocumentproperties" | "customdocumentproperties" => {
-                self.refuse("read who wrote the file (document properties)")
+                let is_custom = name.starts_with("custom");
+                match args.is_empty() {
+                    true => object(Thing::Feature(Feature::Properties(is_custom))),
+                    false => self.properties_get(is_custom, "item", args),
+                }
             }
+            "title" | "subject" | "keywords" | "comments" => self.property_get(false, name, ""),
             _ => no_member(),
         }
     }
 
-    pub(super) fn workbook_put(&mut self, name: &str, _: Value) -> Res<()> {
+    pub(super) fn workbook_put(&mut self, name: &str, value: Value) -> Res<()> {
         match name {
-            "saved" | "checkcompatibility" | "precisionasdisplayed" | "updatelinks" => Ok(()),
+            "saved"
+            | "checkcompatibility"
+            | "updatelinks"
+            | "forcefullcalculation"
+            | "savelinkvalues"
+            | "removepersonalinformation"
+            | "showpivottablefieldlist" => Ok(()),
+            "title" | "subject" | "keywords" | "comments" => {
+                self.property_put(false, name, "", value)
+            }
+            "colors" | "precisionasdisplayed" | "date1904" => Err(Fault::with(
+                438,
+                format!("Workbook.{name} cannot be changed here."),
+            )),
             _ => no_member(),
         }
     }
@@ -138,9 +173,27 @@ impl Machine<'_> {
                 };
                 object(Thing::Sheet(found))
             }
+            "add" | "add2" if *kind == SheetKind::Charts => {
+                let [before, after, _, _] = args.bind(["before", "after", "count", "newlayout"])?;
+                let position = self.position(&before, &after)?;
+                self.add_chart_sheet(position)
+            }
             "add" | "add2" => {
-                let [before, after, count, _] = args.bind(["before", "after", "count", "type"])?;
+                let [before, after, count, kind] =
+                    args.bind(["before", "after", "count", "type"])?;
                 let count = self.long(&count, 1)?;
+                match self.plain(kind)? {
+                    Value::Missing => {}
+                    Value::Text(_) => {
+                        return self.refuse("use other files (Sheets.Add with a template)");
+                    }
+                    kind if to_long(&kind)? == -4167 => {}
+                    _ => {
+                        return Err(Fault::excel(
+                            "Only sheets with cells can be added. Add a chart with Shapes.AddChart2.",
+                        ));
+                    }
+                }
                 if !(1..=255).contains(&count) {
                     return Err(Fault::new(5));
                 }
@@ -149,14 +202,28 @@ impl Machine<'_> {
                 for position in first..first + count as usize {
                     let name = self.free_name("Sheet");
                     let id = self.excel.book.add_sheet(&name, position)?;
-                    self.excel.active = id;
+                    self.show_sheet(id);
                     last = Object::excel(Thing::Sheet(id));
                 }
                 Ok(last)
             }
             "select" => match (kind, sheets.first()) {
-                (SheetKind::Listed(_), Some(first)) => self.sheet_get(*first, "activate", args),
+                (_, Some(first)) => {
+                    let first = *first;
+                    for id in &sheets {
+                        self.sheet_get(*id, "activate", args)?;
+                    }
+                    self.show_sheet(first);
+                    self.excel.chosen_sheets = sheets;
+                    Ok(Value::Empty)
+                }
                 _ => Ok(Value::Empty),
+            },
+            "fillacrosssheets" => self.fill_sheets(&sheets, args),
+            // The macro recorder writes page breaks this way.
+            "hpagebreaks" | "vpagebreaks" => match sheets.first() {
+                Some(first) => self.sheet_get(*first, name, args),
+                None => Err(Fault::new(9)),
             },
             "delete" | "move" | "copy" | "printout" | "printpreview" => {
                 // Each one goes right after the given sheet, so the last one has to go first.
@@ -196,7 +263,7 @@ impl Machine<'_> {
     }
 
     /// A name for a new sheet that no sheet has.
-    fn free_name(&self, base: &str) -> String {
+    pub(super) fn free_name(&self, base: &str) -> String {
         let model = &self.excel.book.model;
         let mut number = 1;
         loop {
@@ -213,13 +280,10 @@ impl Machine<'_> {
         let all = Area::new((0, 0), (MAX_ROWS - 1, MAX_COLS - 1));
         match name {
             "name" => Ok(self.excel.book.model.sheets[index].name.as_str().into()),
-            "codename" => Ok(self
-                .excel
-                .sheet_modules
-                .get(&id)
-                .cloned()
-                .unwrap_or_default()
-                .into()),
+            "codename" => {
+                let own = self.excel.sheet_modules.get(&id);
+                Ok(self.module_name(own.map_or("", String::as_str)))
+            }
             "index" => Ok((index + 1).into()),
             "type" => Ok(Value::Long(-4167)),
             "parent" => object(Thing::Workbook),
@@ -250,11 +314,30 @@ impl Machine<'_> {
                 Ok(self.excel.cells(id, used.unwrap_or(Area::cell(0, 0))))
             }
             "activate" | "select" => {
-                args.all();
+                let replaces = match name {
+                    "select" => {
+                        let [replace] = args.bind(["replace"])?;
+                        self.truth(&replace, true)?
+                    }
+                    _ => true,
+                };
                 if self.excel.book.model.sheets[index].visibility != Visibility::Visible {
                     return Err(Fault::excel("A hidden sheet cannot be selected."));
                 }
-                self.excel.active = id;
+                // Sheets that are selected together stay so when another of them comes to the front.
+                let stays = name == "activate" && self.excel.chosen_sheets.contains(&id);
+                if stays {
+                    self.excel.active = id;
+                    self.excel.shapes.chosen = None;
+                } else if replaces {
+                    self.show_sheet(id);
+                } else {
+                    for id in [self.excel.active, id] {
+                        if !self.excel.chosen_sheets.contains(&id) {
+                            self.excel.chosen_sheets.push(id);
+                        }
+                    }
+                }
                 Ok(Value::Empty)
             }
             "calculate" => {
@@ -262,6 +345,7 @@ impl Machine<'_> {
                 Ok(Value::Empty)
             }
             "delete" => {
+                self.before_delete(id)?;
                 self.excel.book.delete_sheet(id)?;
                 if self.excel.active == id {
                     let next = index.min(self.excel.book.model.sheets.len() - 1);
@@ -280,7 +364,7 @@ impl Machine<'_> {
                     position -= 1;
                 }
                 self.excel.book.move_sheet(id, position)?;
-                self.excel.active = id;
+                self.show_sheet(id);
                 Ok(Value::Empty)
             }
             "copy" => {
@@ -292,46 +376,78 @@ impl Machine<'_> {
                 self.copy_sheet(id, position)?;
                 Ok(Value::Empty)
             }
-            "protect" | "unprotect" => {
-                args.all();
-                self.excel.note(PROTECTION);
-                Ok(Value::Empty)
+            "protect" => self.protect_sheet(id, args),
+            "unprotect" => self.unprotect_sheet(id, args),
+            "protectcontents" | "protectdrawingobjects" | "protectscenarios" | "protectionmode" => {
+                self.protection_get(id, name)
             }
-            "protectcontents" | "protectdrawingobjects" | "protectscenarios" => {
-                Ok(Value::Bool(false))
+            "protection" => object(Thing::Feature(Feature::Protection(id))),
+            "enableselection" => {
+                let own = self.excel.settings.get(&selection_key(id)).cloned();
+                Ok(own.unwrap_or(Value::Long(0)))
             }
             "tab" => object(Thing::Tab(id)),
-            "names" => self.workbook_get(name, args),
+            "names" if args.is_empty() => object(Thing::Names(Some(id))),
+            "names" => self.names_get(Some(id), "item", args),
+            "hpagebreaks" | "vpagebreaks" => {
+                let is_row = name.starts_with('h');
+                match args.is_empty() {
+                    true => object(Thing::Feature(Feature::Breaks(id, is_row))),
+                    false => self.breaks_get(id, is_row, "item", args),
+                }
+            }
+            "resetallpagebreaks" => {
+                self.reset_breaks(id)?;
+                Ok(Value::Empty)
+            }
+            "displaypagebreaks" | "enableformatconditionscalculation" | "enablecalculation" => {
+                Ok(Value::Bool(name != "displaypagebreaks"))
+            }
+            "scrollarea" => {
+                let own = self
+                    .excel
+                    .settings
+                    .get(&format!("scrollarea {id}"))
+                    .cloned();
+                Ok(own.unwrap_or_else(|| "".into()))
+            }
+            "setbackgroundpicture" => {
+                self.refuse("use other files (Worksheet.SetBackgroundPicture)")
+            }
             "listobjects" if args.is_empty() => object(Thing::Tables(id)),
             "listobjects" => self.tables_get(id, "item", args),
             "chartobjects" if args.is_empty() => object(Thing::Drawings(id, true)),
             "chartobjects" => self.drawings_get(id, true, "item", args),
-            "pivottables" | "pivottablewizard" => Err(Fault::with(438, NO_PIVOTS)),
+            "pivottables" => object(Thing::Pivot(PivotThing::Tables(id))),
+            "pivottablewizard" => self.pivot_wizard(args),
             "shapes" if args.is_empty() => object(Thing::Drawings(id, false)),
-            "shapes" => self.drawings_get(id, false, "item", args),
-            "hyperlinks" => object(Thing::Links(id, None)),
+            "shapes" => self.shapes_get(id, "item", args),
+            "hyperlinks" if args.is_empty() => object(Thing::Links(id, None)),
+            "hyperlinks" => self.links_get(id, None, "item", args),
+            "outline" => object(Thing::Outline(id)),
             "sort" => object(Thing::Sort(id, None)),
             "pagesetup" => object(Thing::Page(id)),
             "autofilter" => Ok(match self.excel.book.model.sheets[index].auto_filter {
-                Some(_) => Object::excel(Thing::Filter(id)),
+                Some(_) => Object::excel(Thing::Filter(FilterThing::Whole(FilterOf {
+                    sheet: id,
+                    table: None,
+                }))),
                 None => Value::Nothing,
             }),
             "autofiltermode" => Ok(self.excel.book.model.sheets[index]
                 .auto_filter
                 .is_some()
                 .into()),
-            "filtermode" => Ok(self
-                .excel
-                .filters
-                .get(&id)
-                .is_some_and(super::order::Filtered::is_active)
-                .into()),
+            "filtermode" => Ok(self.is_filter_on(id)?.into()),
             "showalldata" => {
                 self.clear_filter(id)?;
                 Ok(Value::Empty)
             }
             "paste" => {
                 let [target, _] = args.bind(["destination", "link"])?;
+                if target.is_missing() && self.paste_shape(id)? {
+                    return Ok(Value::Empty);
+                }
                 let target = match &target {
                     Value::Object(o) => match o.as_excel() {
                         Some(Thing::Range(range)) => range.clone(),
@@ -365,14 +481,35 @@ impl Machine<'_> {
                 let width = self.excel.book.model.sheets[index].default_col_width;
                 Ok(width.unwrap_or(8.43).into())
             }
-            "comments" => self.refuse("list comments (Worksheet.Comments)"),
+            "standardheight" => {
+                let height = self.excel.book.model.sheets[index].default_row_height;
+                Ok(f64::from(height.unwrap_or(15.0)).into())
+            }
+            "comments" | "commentsthreaded" => {
+                let is_talks = name != "comments";
+                match (args.is_empty(), is_talks) {
+                    (true, true) => object(Thing::Feature(Feature::Talks(id))),
+                    (true, false) => object(Thing::Feature(Feature::Notes(id))),
+                    (false, true) => self.talks_get(id, "item", args),
+                    (false, false) => self.notes_get(id, "item", args),
+                }
+            }
             "oleobjects" => self.refuse("use controls and embedded files (Worksheet.OLEObjects)"),
             "saveas" | "exportasfixedformat" => {
                 self.refuse(&format!("write other files (Worksheet.{name})"))
             }
             "printout" | "printpreview" => self.refuse("print (Worksheet.PrintOut)"),
             "querytables" => self.refuse("load data from outside (Worksheet.QueryTables)"),
-            _ => no_member(),
+            "checkboxes" | "optionbuttons" | "dropdowns" | "listboxes" | "spinners"
+            | "scrollbars" | "groupboxes" | "labels" | "editboxes" => Err(Fault::with(
+                438,
+                "Of the form controls, macros can only use buttons here (Worksheet.Buttons).",
+            )),
+            _ => match Drawn::named(name) {
+                Some(kind) if args.is_empty() => object(Thing::Feature(Feature::Drawn(id, kind))),
+                Some(kind) => self.drawn_get(id, kind, "item", args),
+                None => no_member(),
+            },
         }
     }
 
@@ -390,13 +527,17 @@ impl Machine<'_> {
                     .apply(json!({"op": "rename_sheet", "sheet": sheet, "name": new}))
             }
             "visible" => {
-                let is_shown = match self.plain(value)? {
-                    Value::Bool(shown) => shown,
-                    value => to_long(&value)? == -1,
+                let state = match self.plain(value)? {
+                    Value::Bool(shown) => -i32::from(shown),
+                    value => to_long(&value)?,
                 };
-                self.excel
-                    .book
-                    .apply(json!({"op": "sheet_view", "sheet": sheet, "hidden": !is_shown}))?;
+                // Anything else is hidden so that only a macro can show it again.
+                let is_shown = state == -1;
+                let mut op = json!({"op": "sheet_view", "sheet": sheet, "hidden": !is_shown});
+                if state == 2 {
+                    op["very_hidden"] = true.into();
+                }
+                self.excel.book.apply(op)?;
                 if !is_shown && self.excel.active == id {
                     let sheets = self.excel.book.model.sheets.iter();
                     if let Some(next) = sheets
@@ -421,8 +562,26 @@ impl Machine<'_> {
                 }
                 Ok(())
             }
-            "displaypagebreaks" | "enableselection" | "enablecalculation" | "enableautofilter"
-            | "enableoutlining" | "scrollarea" => Ok(()),
+            "enableselection" => {
+                let value = self.plain(value)?;
+                self.excel.settings.insert(selection_key(id), value);
+                Ok(())
+            }
+            "scrollarea" => {
+                let value = self.plain(value)?;
+                self.excel
+                    .settings
+                    .insert(format!("scrollarea {id}"), value);
+                self.excel
+                    .note("A sheet can be scrolled everywhere, whatever its ScrollArea is.");
+                Ok(())
+            }
+            "displaypagebreaks"
+            | "enablecalculation"
+            | "enableautofilter"
+            | "enableoutlining"
+            | "enableformatconditionscalculation"
+            | "enablepivottable" => Ok(()),
             _ => no_member(),
         }
     }
@@ -431,6 +590,8 @@ impl Machine<'_> {
         let color = self.excel.book.sheet(id)?.tab_color;
         match name {
             "color" => Ok(color.map_or(Value::Bool(false), color_number)),
+            "colorindex" => Ok(super::looks::index_of(color, -4142)),
+            "tintandshade" => Ok(Value::Double(0.0)),
             _ => no_member(),
         }
     }
@@ -441,7 +602,15 @@ impl Machine<'_> {
         let color = match name {
             "color" if matches!(value, Value::Bool(false)) => "none".to_owned(),
             "color" => color_text(&value)?,
-            "colorindex" => super::looks::indexed(to_long(&value)?)?,
+            "colorindex" => indexed(to_long(&value)?)?,
+            "themecolor" => self.theme_color(&value)?,
+            "tintandshade" => {
+                let amount = to_double(&value)?;
+                match self.excel.book.sheet(id)?.tab_color {
+                    Some(color) if amount != 0.0 => to_hex(tint(color, amount)),
+                    _ => return Ok(()),
+                }
+            }
             _ => return no_member(),
         };
         self.excel
@@ -449,274 +618,56 @@ impl Machine<'_> {
             .apply(json!({"op": "sheet_view", "sheet": sheet, "tab_color": color}))
     }
 
-    /// Copies a sheet: its cells with their looks, the sizes of rows and columns, and what stays
-    /// in place when scrolling.
+    /// Copies a sheet with everything on it.
     fn copy_sheet(&mut self, id: u32, position: usize) -> Res<()> {
-        let source = self.excel.book.sheet(id)?.clone();
+        let source = self.excel.book.sheet(id)?.name.clone();
         let mut number = 2;
         let name = loop {
             let end = format!(" ({number})");
             let room = 31 - end.chars().count();
-            let name: String = source.name.chars().take(room).chain(end.chars()).collect();
+            let name: String = source.chars().take(room).chain(end.chars()).collect();
             if self.excel.book.model.sheet_index(&name).is_none() {
                 break name;
             }
             number += 1;
         };
-        let new = self.excel.book.add_sheet(&name, position)?;
-        if let Some(area) = source.stored_area() {
-            self.excel.book.copy((id, area), (new, area), "all")?;
-        }
-        for span in source
-            .columns
-            .iter()
-            .filter(|c| c.width.is_some() || c.hidden)
-        {
-            self.excel
-                .book
-                .columns(new, span.first, span.last, span.width, Some(span.hidden))?;
-        }
-        for (row, data) in source
-            .rows
-            .iter()
-            .filter(|r| r.1.custom_height || r.1.hidden)
-        {
-            let height = data.height.filter(|_| data.custom_height).map(f64::from);
-            self.excel
-                .book
-                .rows(new, row, row, height, Some(data.hidden))?;
-        }
-        if source.freeze != (0, 0) {
-            let (rows, columns) = source.freeze;
-            self.excel
-                .book
-                .apply(json!({"op": "freeze", "sheet": name, "rows": rows, "columns": columns}))?;
-        }
-        if source.hide_gridlines {
-            self.excel
-                .book
-                .apply(json!({"op": "sheet_view", "sheet": name, "gridlines": false}))?;
-        }
-        if !source.drawings.is_empty() || !source.tables.is_empty() {
-            self.excel
-                .note("A copied sheet has no charts, pictures, and tables of the original.");
-        }
-        self.excel.active = new;
+        let new = self.excel.book.copy_sheet(id, &name, position)?;
+        self.show_sheet(new);
         Ok(())
     }
 
-    pub(super) fn names_get(&mut self, name: &str, args: &Args) -> Res {
-        let shown = |n: &&crate::sheets::model::DefinedName| !n.name.starts_with("_xlnm");
-        match name {
-            "count" => Ok(self
-                .excel
-                .book
-                .model
-                .names
-                .iter()
-                .filter(shown)
-                .count()
-                .into()),
-            "" | "item" => {
-                let [index, _, _] = args.bind(["index", "indexlocal", "refersto"])?;
-                let index = self.plain(index)?;
-                let mut names = self.excel.book.model.names.iter().filter(shown);
-                let found = match &index {
-                    Value::Text(text) => names.find(|n| n.name.eq_ignore_ascii_case(text)),
-                    index => {
-                        let at = usize::try_from(to_long(index)? - 1).map_err(|_| Fault::new(9))?;
-                        names.nth(at)
-                    }
-                };
-                let found = found.ok_or_else(|| Fault::excel("There is no such name."))?;
-                object(Thing::Name(found.name.clone()))
-            }
-            "add" => {
-                let [name, refers, _, _, _, _, _, _, _, r1c1] = args.bind([
-                    "name",
-                    "refersto",
-                    "visible",
-                    "macrotype",
-                    "shortcutkey",
-                    "category",
-                    "namelocal",
-                    "referstolocal",
-                    "categorylocal",
-                    "referstor1c1",
-                ])?;
-                let name = self.text(&name)?;
-                let formula = if r1c1.is_missing() {
-                    self.name_formula(&refers)?
-                } else {
-                    let text = self.text(&r1c1)?;
-                    format!(
-                        "={}",
-                        super::super::r1c1::to_a1(text.trim_start_matches('='), 0, 0)
-                    )
-                };
-                self.define_name(&name, &formula)?;
-                object(Thing::Name(name))
-            }
-            _ => no_member(),
-        }
+    /// The name of a module as people see it, from the one in lower case.
+    fn module_name(&self, lower: &str) -> Value {
+        let known = self.modules.iter().find(|m| *m.name.lower == *lower);
+        known.map_or("", |m| &*m.name.shown).into()
     }
 
-    /// What a name stands for, as a formula.
-    fn name_formula(&mut self, value: &Value) -> Res<String> {
-        if let Value::Object(o) = value
-            && let Some(Thing::Range(range)) = o.as_excel()
-        {
-            let range = range.clone();
-            return self.full_address(&range).map(|a| format!("={a}"));
-        }
-        let text = self.text(value)?;
-        // Without an equals sign it is a text or a number.
-        if text.starts_with('=') {
-            return Ok(text);
-        }
-        Ok(match super::super::convert::parse_number(&text) {
-            Some(_) => format!("={text}"),
-            None => format!("=\"{}\"", text.replace('"', "\"\"")),
-        })
+    /// Makes a sheet the active one, and the only one that is selected.
+    pub(super) fn show_sheet(&mut self, id: u32) {
+        self.excel.active = id;
+        self.excel.shapes.chosen = None;
+        self.excel.active_chart = None;
+        self.excel.chosen_sheets = vec![id];
     }
 
-    pub(super) fn full_address(&mut self, range: &Range) -> Res<String> {
-        let sheet = quote_sheet(&self.excel.book.sheet(range.sheet)?.name);
-        let areas = range.all()?;
-        let parts = areas
-            .iter()
-            .map(|a| format!("{sheet}!{}", super::range::address(*a, true, true)));
-        Ok(parts.collect::<Vec<_>>().join(","))
-    }
-
-    pub(super) fn define_name(&mut self, name: &str, formula: &str) -> Res<()> {
-        if name.contains('!') {
-            return Err(Fault::excel(
-                "Names that belong to one sheet cannot be made here.",
-            ));
-        }
-        // A reference without a sheet is to the active one.
-        let text = formula.trim_start_matches('=');
-        let formula = match Area::parse(text) {
-            Some(area) => {
-                let range = self
-                    .excel
-                    .new_range(self.excel.active, vec![area], By::Cells);
-                format!("={}", self.full_address(&range)?)
-            }
-            None => formula.to_owned(),
+    /// Sheets.FillAcrossSheets: puts the cells of one sheet on the others as well.
+    fn fill_sheets(&mut self, sheets: &[u32], args: &Args) -> Res {
+        let [range, what] = args.bind(["range", "type"])?;
+        let range = self.range_argument(&range)?;
+        let what = match self.long(&what, -4104)? {
+            -4104 => "all",
+            2 => "contents",
+            -4122 => "formats",
+            _ => return Err(Fault::new(5)),
         };
-        self.excel
-            .book
-            .apply(json!({"op": "define_name", "name": name, "refers_to": formula}))
-    }
-
-    fn defined(&self, name: &str) -> Res<crate::sheets::model::DefinedName> {
-        let found = self
-            .excel
-            .book
-            .model
-            .names
-            .iter()
-            .find(|n| n.name.eq_ignore_ascii_case(name));
-        found
-            .cloned()
-            .ok_or_else(|| Fault::with(424, format!("The name \"{name}\" was deleted.")))
-    }
-
-    pub(super) fn name_get(&mut self, defined: &str, name: &str) -> Res {
-        let found = self.defined(defined)?;
-        match name {
-            "name" | "namelocal" => Ok(found.name.into()),
-            "" | "refersto" | "referstolocal" | "value" => Ok(format!("={}", found.formula).into()),
-            "referstor1c1" => {
-                Ok(format!("={}", super::super::r1c1::from_a1(&found.formula, 0, 0)).into())
-            }
-            "referstorange" => self.sheet_range(self.excel.active, &found.name),
-            "visible" => Ok(Value::Bool(!found.hidden)),
-            "parent" => object(Thing::Workbook),
-            "delete" => {
+        for id in sheets.iter().filter(|id| **id != range.sheet) {
+            for area in range.all()? {
                 self.excel
                     .book
-                    .apply(json!({"op": "delete_name", "name": found.name}))?;
-                Ok(Value::Empty)
+                    .copy((range.sheet, area), (*id, area), what)?;
             }
-            _ => no_member(),
         }
-    }
-
-    pub(super) fn name_put(&mut self, defined: &str, name: &str, value: Value) -> Res<()> {
-        match name {
-            "" | "refersto" | "value" | "referstolocal" => {
-                let formula = self.name_formula(&value)?;
-                self.define_name(defined, &formula)
-            }
-            "comment" => Ok(()),
-            _ => no_member(),
-        }
-    }
-
-    pub(super) fn links_get(
-        &mut self,
-        sheet: u32,
-        range: Option<&Range>,
-        name: &str,
-        args: &Args,
-    ) -> Res {
-        let areas = match range {
-            Some(range) => range.all()?,
-            None => vec![Area::new((0, 0), (MAX_ROWS - 1, MAX_COLS - 1))],
-        };
-        match name {
-            "count" => {
-                let links = &self.excel.book.sheet(sheet)?.links;
-                let count = links
-                    .iter()
-                    .filter(|l| areas.iter().any(|a| a.intersect(l.0).is_some()))
-                    .count();
-                Ok(count.into())
-            }
-            "add" => {
-                let [anchor, address, part, _, text] = args.bind([
-                    "anchor",
-                    "address",
-                    "subaddress",
-                    "screentip",
-                    "texttodisplay",
-                ])?;
-                let Value::Object(anchor) = &anchor else {
-                    return Err(Fault::new(13));
-                };
-                let Some(Thing::Range(anchor)) = anchor.as_excel() else {
-                    return Err(Fault::excel("Only cells can get a link here."));
-                };
-                let mut target = self.text(&address)?;
-                if !part.is_missing() {
-                    let part = self.text(&part)?;
-                    target = format!("{target}#{part}");
-                }
-                let range = self.excel.book.name(anchor.sheet, anchor.first()?)?;
-                let mut op = json!({"op": "link", "range": range, "address": target});
-                if !text.is_missing() {
-                    op["text"] = self.text(&text)?.into();
-                }
-                self.excel.book.apply(op)?;
-                Ok(Value::Empty)
-            }
-            "delete" => {
-                let used = self.excel.book.sheet(sheet)?.links.clone();
-                for (area, _) in used {
-                    if areas.iter().any(|a| a.intersect(area).is_some()) {
-                        let range = self.excel.book.name(sheet, area)?;
-                        self.excel
-                            .book
-                            .apply(json!({"op": "link", "range": range, "address": null}))?;
-                    }
-                }
-                Ok(Value::Empty)
-            }
-            _ => no_member(),
-        }
+        Ok(Value::Empty)
     }
 
     /// `Range("A1")`, `Range("A1", "B5")`, or `Range(Cells(1, 1), Cells(5, 2))`.

@@ -98,16 +98,15 @@ pub fn change_code(
 }
 
 /// The first mistake in the text of a module that keeps it from running here, with its line.
-pub fn check_code(kind: ModuleKind, code: &str) -> Option<(u32, String)> {
+/// `constants` are those of the [project](super::Project).
+pub fn check_code(kind: ModuleKind, code: &str, constants: &str) -> Option<(u32, String)> {
     let module = Module {
         name: "Module".into(),
         kind,
         source: code.to_owned(),
-        is_predeclared: false,
-        default_member: None,
-        enumerator: None,
+        ..Module::default()
     };
-    let problem = parser::parse(&module).err()?;
+    let problem = parser::parse(&module, constants).err()?;
     Some((problem.line, problem.text))
 }
 
@@ -363,6 +362,13 @@ impl Coder {
         let mut names = (1..).map(|n: u32| format!("{short}{n}"));
         names.find(|name| is_free(name)).unwrap_or(short)
     }
+}
+
+/// Whether a procedure or a variable cannot have this name. The VBA editor takes some words that it
+/// does not take for modules, and brackets make a name of any word.
+pub(super) fn is_keyword(word: &str) -> bool {
+    let is_word = |own: &&str| own.eq_ignore_ascii_case(word);
+    RESERVED.iter().any(is_word) && !["Any", "Date"].iter().any(is_word)
 }
 
 /// Words that cannot name a module.

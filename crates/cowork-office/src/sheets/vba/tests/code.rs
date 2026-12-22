@@ -316,3 +316,36 @@ fn damaged_projects_are_changed_or_refused_but_never_panic() {
     }
     assert!(done > 100 && failed > 100, "{done} {failed}");
 }
+
+#[test]
+fn words_of_vba_are_no_names_for_procedures_and_variables() {
+    let line = |code: &str| check_code(ModuleKind::Standard, code, "").map(|p| p.0);
+    for (code, at) in [
+        ("Dim a\n\nSub Double()\nEnd Sub", 3),
+        ("Function next() As Long\nEnd Function", 1),
+        ("Private Property Get Loop()\nEnd Property", 1),
+        ("Sub A()\n    Dim x, String As Long\nEnd Sub", 2),
+        ("Sub A(ByVal Integer As Long)\nEnd Sub", 1),
+        ("Public Const Stop = 1", 1),
+    ] {
+        assert_eq!(line(code), Some(at), "{code}");
+    }
+    // Everything that Excel takes stays right.
+    let good = "Private Type T
+    Double As Double
+    End As Long
+End Type
+Dim Name As String, Text$, Step, Object, Property, Date As Date, [Double] As Long
+Sub Doubled(Optional ByVal Value As Double = 1, Optional Index&)
+    Dim Item As New Collection, Error As Long, t As T
+    t.Double = 2
+    Doubled Value:=1, Index:=2
+    Worksheets(1).Select
+    Item.Add 1
+End Sub
+Sub Reset()
+End Sub
+Function Left(Text)
+End Function";
+    assert_eq!(check_code(ModuleKind::Standard, good, ""), None);
+}

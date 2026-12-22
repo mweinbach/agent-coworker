@@ -11,6 +11,7 @@ use super::ast::{
     Bounds, Constant, Declaration, Expr, Module, Parameter, Procedure, ProcedureKind, Statement,
     Step, TypeDeclaration,
 };
+use super::code::is_keyword;
 use super::lexer::{Kind, Name, SyntaxError, Token, error, tokens};
 use super::project;
 use super::value::{Type, Value};
@@ -26,6 +27,7 @@ struct Body {
     names: HashMap<Rc<str>, u32>,
     steps: Vec<Statement>,
     labels: HashMap<Rc<str>, usize>,
+    numbers: Vec<(usize, i32)>,
     /// Steps whose target is a label that may come later, with its place among several.
     jumps: Vec<(usize, usize, Name)>,
     blocks: Vec<Block>,
@@ -42,12 +44,25 @@ struct Parser {
     operators: u32,
 }
 
-pub fn parse(source: &project::Module) -> Parsed<Module> {
-    let name = |text: &Option<String>| text.as_deref().map(Name::new);
-    let mut parser = Parser {
-        tokens: tokens(&source.source)?,
-        at: 0,
-        module: Module {
+/// Reads a module. `constants` are those that the project sets for #If.
+pub fn parse(source: &project::Module, constants: &str) -> Parsed<Module> {
+    let mut parser = Parser::new(source, tokens(&source.source, constants)?);
+    parser.module()?;
+    Ok(parser.module)
+}
+
+/// Reads an expression on its own.
+pub fn parse_expression(words: Vec<Token>) -> Parsed<Expr> {
+    let mut parser = Parser::new(&project::Module::default(), words);
+    let expression = parser.expression()?;
+    parser.expect_end()?;
+    Ok(expression)
+}
+
+impl Parser {
+    fn new(source: &project::Module, tokens: Vec<Token>) -> Self {
+        let name = |text: &Option<String>| text.as_deref().map(Name::new);
+        let module = Module {
             name: Name::new(&source.name),
             kind: source.kind,
             is_predeclared: source.is_predeclared,
@@ -63,16 +78,18 @@ pub fn parse(source: &project::Module) -> Parsed<Module> {
             procedures: Vec::new(),
             default_member: name(&source.default_member),
             enumerator: name(&source.enumerator),
-        },
-        body: None,
-        depth: 0,
-        operators: 0,
-    };
-    parser.module()?;
-    Ok(parser.module)
-}
+            letters: Default::default(),
+        };
+        Self {
+            tokens,
+            at: 0,
+            module,
+            body: None,
+            depth: 0,
+            operators: 0,
+        }
+    }
 
-impl Parser {
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.at)
     }
@@ -186,6 +203,19 @@ impl Parser {
         Ok(found)
     }
 
+    /// The name of something that is declared here, which is no word of the language.
+    fn new_name(&mut self) -> Parsed<(Name, Option<Type>)> {
+        if let Some(Kind::Word(name, _)) = self.peek().map(|t| &t.kind)
+            && is_keyword(&name.lower)
+        {
+            return self.fail(format!(
+                "\"{}\" is a word of VBA and cannot be a name here. Choose another name.",
+                name.shown
+            ));
+        }
+        self.name()
+    }
+
     fn module(&mut self) -> Parsed<()> {
         while self.peek().is_some() {
             if self.is_end() {
@@ -271,9 +301,8 @@ impl Parser {
                 self.module.implements.push(name);
                 return self.expect_end();
             }
-            Some(word) if word.starts_with("def") && is_public.is_none() => {
-                return self
-                    .fail("Types for whole ranges of letters, such as DefInt, are not supported.");
+            Some(word) if is_public.is_none() && letter_type(word).is_some() => {
+                return self.letters(letter_type(word).unwrap_or_default());
             }
             _ if is_public.is_some() => {
                 let variables = self.variables(is_shared, false)?;
@@ -287,6 +316,37 @@ impl Parser {
             ProcedureKind::Sub | ProcedureKind::Function
         ));
         self.procedure(kind, is_open, is_static, line)
+    }
+
+    /// `DefInt A-C, X`: the type of names that start with these letters and have no type.
+    fn letters(&mut self, kind: Type) -> Parsed<()> {
+        self.at += 1;
+        loop {
+            let first = self.letter()?;
+            let last = if self.eat_sign("-") {
+                self.letter()?
+            } else {
+                first
+            };
+            let (first, last) = (first.min(last), first.max(last));
+            self.module.letters[first..=last].fill(kind.clone());
+            // All letters are also those that are not in the English alphabet.
+            if (first, last) == (0, 25) {
+                self.module.letters[26] = kind.clone();
+            }
+            if !self.eat_sign(",") {
+                return self.expect_end();
+            }
+        }
+    }
+
+    fn letter(&mut self) -> Parsed<usize> {
+        let found = match self.word().as_deref().map(str::as_bytes) {
+            Some([letter @ b'a'..=b'z']) => usize::from(letter - b'a'),
+            _ => return self.unexpected("A letter"),
+        };
+        self.at += 1;
+        Ok(found)
     }
 
     fn enumeration(&mut self, is_public: bool) -> Parsed<()> {
@@ -343,7 +403,10 @@ impl Parser {
                 });
                 return self.expect_end();
             }
-            fields.push(self.variable(true, false)?);
+            // A field can have any name.
+            let line = self.line();
+            let named = self.name()?;
+            fields.push(self.typed(named, line, false, true, false)?);
             self.expect_end()?;
         }
     }
@@ -364,6 +427,7 @@ impl Parser {
             names: RefCell::default(),
             body: Vec::new(),
             slots: 0,
+            numbers: Vec::new(),
             is_foreign: true,
         });
         Ok(())
@@ -373,7 +437,7 @@ impl Parser {
         let mut out = Vec::new();
         loop {
             let line = self.line();
-            let (name, suffix) = self.name()?;
+            let (name, suffix) = self.new_name()?;
             let kind = self.kind()?.map(|k| k.0).or(suffix);
             self.expect_sign("=")?;
             let constant = Some(self.expression()?);
@@ -408,7 +472,19 @@ impl Parser {
             self.at += 1;
             true
         };
-        let (name, suffix) = self.name()?;
+        let named = self.new_name()?;
+        self.typed(named, line, has_events, is_public, is_static)
+    }
+
+    /// What follows the name of a variable or field.
+    fn typed(
+        &mut self,
+        (name, suffix): (Name, Option<Type>),
+        line: u32,
+        has_events: bool,
+        is_public: bool,
+        is_static: bool,
+    ) -> Parsed<Declaration> {
         let bounds = if self.eat_sign("(") {
             Some(self.bounds()?)
         } else {
@@ -416,9 +492,12 @@ impl Parser {
         };
         let kind = self.kind()?;
         Ok(Declaration {
-            name,
             makes_object: kind.as_ref().is_some_and(|k| k.1),
-            kind: kind.map(|k| k.0).or(suffix).unwrap_or_default(),
+            kind: kind
+                .map(|k| k.0)
+                .or(suffix)
+                .unwrap_or_else(|| self.module.type_for(&name)),
+            name,
             bounds,
             is_public,
             is_static,
@@ -461,19 +540,24 @@ impl Parser {
         let mut kind = Type::named(&name);
         if kind == Type::String && self.eat_sign("*") {
             let count = match self.peek().map(|t| &t.kind) {
-                Some(Kind::Constant(Value::Integer(n))) => u32::try_from(*n).ok(),
+                Some(Kind::Constant(value)) => length(value),
                 Some(Kind::Word(name, _)) => {
-                    let mut constants = self.module.constants.iter();
-                    constants
-                        .find(|c| c.name.lower == name.lower)
-                        .and_then(|c| match c.value {
-                            Some(Expr::Constant(Value::Integer(n))) => u32::try_from(n).ok(),
-                            _ => None,
-                        })
+                    // A constant of the procedure is known by now. Others can come later.
+                    let locals = self.body.iter().flat_map(|b| &b.locals);
+                    let found = locals.rev().find(|l| l.name.lower == name.lower);
+                    match found.and_then(|l| l.constant.as_ref()) {
+                        Some(Expr::Constant(value)) => length(value),
+                        Some(_) => None,
+                        None => {
+                            let name = name.lower.clone();
+                            self.at += 1;
+                            return Ok(Some((Type::SizedString(name), is_new)));
+                        }
+                    }
                 }
                 _ => None,
             };
-            let Some(count) = count.filter(|n| *n > 0) else {
+            let Some(count) = count else {
                 return self.unexpected("The length of the text");
             };
             self.at += 1;
@@ -489,12 +573,13 @@ impl Parser {
         is_static: bool,
         line: u32,
     ) -> Parsed<()> {
-        let (name, suffix) = self.name()?;
+        let (name, suffix) = self.new_name()?;
         self.body = Some(Body {
             locals: Vec::new(),
             names: HashMap::new(),
             steps: Vec::new(),
             labels: HashMap::new(),
+            numbers: Vec::new(),
             jumps: Vec::new(),
             blocks: Vec::new(),
             slots: 0,
@@ -513,7 +598,14 @@ impl Parser {
             }
         }
         let has_result = matches!(kind, ProcedureKind::Function | ProcedureKind::Get);
-        let result = self.kind()?.map(|k| k.0).or(suffix).unwrap_or_default();
+        let result = self.kind()?.map(|k| k.0).or(suffix);
+        let result = result.unwrap_or_else(|| {
+            if has_result {
+                self.module.type_for(&name)
+            } else {
+                Type::Variant
+            }
+        });
         // `As Long()` gives an array back.
         let bounds = if self.eat_sign("(") {
             self.expect_sign(")")?;
@@ -572,6 +664,7 @@ impl Parser {
             names: RefCell::new(body.names),
             body: body.steps,
             slots: body.slots,
+            numbers: body.numbers,
             is_foreign: false,
         });
         Ok(())
@@ -582,7 +675,10 @@ impl Parser {
         let is_value = self.eat("byval");
         self.eat("byref");
         let is_list = self.eat("paramarray");
-        let variable = self.variable(false, false)?;
+        let mut variable = self.variable(false, false)?;
+        if is_list {
+            variable.kind = Type::Variant;
+        }
         let default = if self.eat_sign("=") {
             Some(self.expression()?)
         } else {
@@ -623,8 +719,39 @@ fn suffix_type(sign: char) -> Type {
         '!' => Type::Single,
         '#' => Type::Double,
         '@' => Type::Currency,
+        '^' => Type::LongLong,
         _ => Type::String,
     }
+}
+
+/// The type that a statement such as DefInt gives.
+fn letter_type(word: &str) -> Option<Type> {
+    Some(match word.strip_prefix("def")? {
+        "bool" => Type::Boolean,
+        "byte" => Type::Byte,
+        "int" => Type::Integer,
+        "lng" => Type::Long,
+        "lnglng" | "lngptr" => Type::LongLong,
+        "cur" => Type::Currency,
+        "sng" => Type::Single,
+        "dbl" => Type::Double,
+        "dec" => Type::Decimal,
+        "date" => Type::Date,
+        "str" => Type::String,
+        "obj" => Type::Object,
+        "var" => Type::Variant,
+        _ => return None,
+    })
+}
+
+/// The length of a text that is declared with one.
+fn length(value: &Value) -> Option<u32> {
+    let length = match value {
+        Value::Integer(n) => i32::from(*n),
+        Value::Long(n) => *n,
+        _ => return None,
+    };
+    u32::try_from(length).ok().filter(|n| *n > 0)
 }
 
 impl Step {

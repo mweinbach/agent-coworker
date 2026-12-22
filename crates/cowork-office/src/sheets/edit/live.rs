@@ -7,9 +7,10 @@ use super::cells::{read_edge, read_look};
 use super::ops::Look;
 use super::{Editor, parse_ops};
 use crate::sheets::formula::{Scope, recalculate};
-use crate::sheets::model::{Borders, CellFill, Edge, Style, Workbook};
+use crate::sheets::model::{Borders, Edge, Style, Workbook};
 use crate::sheets::styles::Change;
 use crate::sheets::xlsx::KnownParts;
+use crate::sheets::xml::Element;
 
 pub struct LiveEdit<'a>(Editor<'a>);
 
@@ -27,6 +28,12 @@ impl<'a> LiveEdit<'a> {
         Ok(())
     }
 
+    /// The part of the file with a chart, which says more about it than the workbook does.
+    pub fn chart(&mut self, sheet: usize, name: &str, nth: usize) -> Result<Element, String> {
+        let part = self.0.chart_part(sheet, name, Some(nth))?;
+        Ok(self.0.document(&part)?.root)
+    }
+
     /// The workbook as it is now, with the values that its formulas have.
     pub fn read(&mut self) -> Result<Workbook, String> {
         let mut book = self.0.file.read()?;
@@ -42,6 +49,7 @@ pub fn restyled(style: &Style, look: &Json, edges: [bool; 4]) -> Result<Style, S
     let look: Look = serde_json::from_value(look.clone()).map_err(|e| e.to_string())?;
     let patch = read_look(&look)?;
     let mut style = style.clone();
+    style.fill = patch.filled(style.fill.as_ref());
     let font = &mut style.font;
     font.bold = patch.bold.unwrap_or(font.bold);
     font.italic = patch.italic.unwrap_or(font.italic);
@@ -58,11 +66,9 @@ pub fn restyled(style: &Style, look: &Json, edges: [bool; 4]) -> Result<Style, S
         Change::Clear => font.color = None,
         Change::Set(color) => font.color = Some(color),
     }
-    match patch.fill {
-        Change::Keep => {}
-        Change::Clear => style.fill = None,
-        Change::Set(color) => style.fill = Some(CellFill::Solid(color)),
-    }
+    font.script = patch.script.unwrap_or(font.script);
+    style.unlocked = patch.locked.map_or(style.unlocked, |locked| !locked);
+    style.hides_formula = patch.hides_formula.unwrap_or(style.hides_formula);
     if let Some(format) = patch.number_format {
         style.number_format = format.into();
     }

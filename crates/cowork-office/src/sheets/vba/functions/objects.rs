@@ -89,17 +89,23 @@ pub fn get(m: &mut Machine<'_>, object: &Rc<Object>, name: &str, args: &Args) ->
         Content::Debug => match name {
             "assert" => {
                 let [test] = args.bind(["test"])?;
-                if to_bool(&m.plain(test)?)? {
-                    Ok(Value::Empty)
-                } else {
-                    Err(Fault::with(
-                        17,
-                        "Debug.Assert found a condition that is false.",
-                    ))
+                if !to_bool(&m.plain(test)?)? {
+                    super::pause(m, "Debug.Assert found a condition that is false.")?;
                 }
+                Ok(Value::Empty)
             }
             _ => Err(Fault::new(438)),
         },
+        Content::Library(library) => library.get(m, name, args),
+        Content::Instance {
+            form: Some(form), ..
+        } => m.form_get(form, name, args),
+        Content::Form(form, piece) => m.piece_get(form, piece, name, args),
+        Content::Returned(value) => match name {
+            "" | "value" => Ok(value.get()),
+            _ => Err(Fault::new(438)),
+        },
+        Content::Forms => m.forms_get(name, args),
         _ => Err(Fault::new(438)),
     }
 }
@@ -150,7 +156,21 @@ pub fn put(m: &mut Machine<'_>, object: &Object, name: &str, args: &Args, value:
             items.borrow_mut().ignores_case = long_or(&value, 0)? == 1;
             Ok(())
         }
-        (Content::Error, "number") => {
+        (Content::Library(library), name) => library.put(m, name, args, value),
+        (
+            Content::Instance {
+                form: Some(form), ..
+            },
+            name,
+        ) => m.form_put(form, name, value),
+        (Content::Form(form, piece), name) => m.piece_put(form, piece, name, args, value),
+        (Content::Returned(own), "" | "value") => {
+            let value = m.plain(value)?;
+            own.put(&value)
+        }
+        // There is no help to show.
+        (Content::Error, "helpfile" | "helpcontext") => Ok(()),
+        (Content::Error, "" | "number") => {
             m.error.number = to_long(&value)?;
             Ok(())
         }

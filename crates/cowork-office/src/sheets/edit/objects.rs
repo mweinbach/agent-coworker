@@ -6,6 +6,8 @@ use serde_json::Value as Json;
 use super::cells::{Content, read_color, read_content, read_look};
 use super::chart::{KINDS, NewChart, NewSeries};
 use super::drawings::new_anchor;
+use super::links::NewLink;
+use super::names::NameChange;
 use super::ops::{Action, BorderSpec, Look, Rule, SeriesSpec};
 use super::pivots::Chosen;
 use super::sheets::WORKBOOK_ORDER;
@@ -45,7 +47,7 @@ pub struct TableFile {
     pub area: Area,
     pub header_rows: u32,
     pub totals_rows: u32,
-    columns: Vec<String>,
+    pub columns: Vec<String>,
 }
 
 /// How an element below this one names a relationship, such as `r:id`.
@@ -62,7 +64,7 @@ pub fn relationship_attribute(root: &mut Element) -> String {
 }
 
 /// An area with dollar signs, as names and charts store it.
-fn absolute(area: Area) -> String {
+pub fn absolute(area: Area) -> String {
     let cell = |row: u32, col: u32| format!("${}${}", col_name(col), row + 1);
     if area.is_all_rows() {
         format!("${}:${}", col_name(area.left), col_name(area.right))
@@ -83,7 +85,7 @@ fn quote_text(text: &str) -> String {
     format!("\"{}\"", text.replace('"', "\"\""))
 }
 
-fn is_name(name: &str) -> bool {
+pub fn is_name(name: &str) -> bool {
     let first = name
         .chars()
         .next()
@@ -139,7 +141,11 @@ impl Editor<'_> {
                 range,
                 sheet,
                 remove,
-            } => self.auto_filter(range, sheet, *remove),
+                columns,
+            } => match columns {
+                Some(columns) if !*remove => self.filter_columns(range, sheet, columns),
+                _ => self.auto_filter(range, sheet, *remove),
+            },
             Action::AddTable {
                 range,
                 sheet,
@@ -147,6 +153,16 @@ impl Editor<'_> {
                 style,
             } => self.add_table(range, sheet, name, style),
             Action::ResizeTable { name, range } => self.resize_table(name, range),
+            Action::ChangeTable { .. } => self.change_table(action),
+            Action::AddTableColumn { name, at, header } => {
+                self.add_table_column(name, *at, header.as_deref())
+            }
+            Action::DeleteTableColumn { name, column } => self.delete_table_column(name, column),
+            Action::DeleteTable { name } => self.delete_table(name),
+            Action::Note { .. } => self.change_note(action),
+            Action::DocumentProperties { .. } => self.change_properties(action),
+            Action::AddShape { .. } => self.add_shape(action),
+            Action::ChangeShape { .. } => self.change_shape(action),
             Action::CreatePivot {
                 source,
                 at,
@@ -227,6 +243,7 @@ impl Editor<'_> {
             }
             Action::AddChart { .. } => self.add_chart(action),
             Action::ChangeChart { .. } => self.change_chart(action),
+            Action::FormatChart(change) => self.format_chart(change),
             Action::PlaceDrawing { .. } => self.place_drawing(action),
             Action::CopyDrawing {
                 sheet,
@@ -250,14 +267,29 @@ impl Editor<'_> {
                 let sheet = self.sheet(sheet)?;
                 self.delete_drawing(sheet, name, *nth)
             }
-            Action::DefineName { name, refers_to } => self.define_name(name, refers_to),
-            Action::DeleteName { name } => self.delete_name(name),
+            Action::DefineName {
+                name,
+                refers_to,
+                sheet,
+                hidden,
+                comment,
+            } => {
+                let change = NameChange {
+                    refers_to: refers_to.as_deref(),
+                    scope: sheet.as_deref(),
+                    hidden: *hidden,
+                    comment: comment.as_deref(),
+                };
+                self.define_name(name, &change)
+            }
+            Action::DeleteName { name, sheet } => self.delete_name(name, sheet.as_deref()),
             Action::Link {
                 range,
                 sheet,
                 address,
                 text,
-            } => self.link(range, sheet, address, text),
+                tip,
+            } => self.link(range, sheet, &NewLink { address, text, tip }),
             Action::PageSetup { .. } => self.page_setup(action),
             _ => Err("This operation is not supported.".into()),
         }
@@ -396,7 +428,7 @@ impl Editor<'_> {
         )
     }
 
-    fn auto_filter(
+    pub fn auto_filter(
         &mut self,
         range: &Option<String>,
         sheet: &Option<String>,
@@ -516,44 +548,6 @@ impl Editor<'_> {
             users.into_iter().for_each(|cell| self.touch(sheet, cell));
         }
         Ok(())
-    }
-
-    fn define_name(&mut self, name: &str, refers_to: &str) -> Result<String, String> {
-        if !is_name(name) {
-            return Err(format!(
-                "\"{name}\" cannot be a name. Start with a letter, use letters, digits, and _, and do not look like a cell address."
-            ));
-        }
-        let text = refers_to.trim().trim_start_matches('=');
-        let (prefix, address) = split_range(text)?;
-        let target = match (prefix, Area::parse(address)) {
-            (Some(sheet), Some(area)) => {
-                let sheet = self.find_sheet(&sheet)?;
-                format!("{}!{}", self.quoted_name(sheet), absolute(area))
-            }
-            (None, Some(_)) => {
-                return Err(format!(
-                    "Say which sheet {address} is on, as in \"Data!{address}\"."
-                ));
-            }
-            _ => {
-                parse(text)?;
-                to_file(text, None)
-            }
-        };
-        self.set_name(name, None, Some(&target))?;
-        self.touch_users(|f| uses_name(f, name))?;
-        Ok(format!("Defined the name \"{name}\" as {target}."))
-    }
-
-    fn delete_name(&mut self, name: &str) -> Result<String, String> {
-        if name.starts_with("_xlnm") || !self.set_name(name, None, None)? {
-            return Err(format!(
-                "There is no name \"{name}\" for the whole workbook."
-            ));
-        }
-        self.touch_users(|f| uses_name(f, name))?;
-        Ok(format!("Deleted the name \"{name}\"."))
     }
 
     fn add_table(
@@ -689,15 +683,7 @@ impl Editor<'_> {
 
     fn resize_table(&mut self, name: &str, range: &str) -> Result<String, String> {
         self.sync_tables()?;
-        let mut found = None;
-        for sheet in 0..self.file.sheets.len() {
-            let table = self
-                .tables(sheet)?
-                .into_iter()
-                .find(|t| same_name(&t.name, name));
-            found = found.or_else(|| table.map(|t| (sheet, t)));
-        }
-        let (sheet, table) = found.ok_or_else(|| format!("There is no table \"{name}\"."))?;
+        let (sheet, table) = self.find_table(name)?;
         let own = Some(self.sheet_name(sheet).to_owned());
         let (place, area) = self.place(range, &own)?;
         self.limited(area)?;
@@ -756,7 +742,7 @@ impl Editor<'_> {
     }
 
     /// Takes an area out of the rules of one kind, and drops rules that have nothing left.
-    fn clear_rules(&mut self, sheet: usize, kind: &str, area: Area) -> Result<(), String> {
+    pub fn clear_rules(&mut self, sheet: usize, kind: &str, area: Area) -> Result<(), String> {
         let cut = |list: &str| -> Option<String> {
             let left: Vec<String> = list
                 .split_whitespace()
@@ -1045,6 +1031,7 @@ impl Editor<'_> {
             value2,
             message,
             allow_other,
+            more,
         } = action
         else {
             return Err("This is not an input rule.".into());
@@ -1057,14 +1044,15 @@ impl Editor<'_> {
         let stored = match kind.as_str() {
             "list" | "whole" | "decimal" | "date" | "time" | "custom" => kind.as_str(),
             "text_length" => "textLength",
+            "any" => "none",
             other => {
                 return Err(format!(
-                    "\"{other}\" is not a type of input rule. Use list, whole, decimal, date, time, text_length, or custom."
+                    "\"{other}\" is not a type of input rule. Use list, whole, decimal, date, time, text_length, custom, or any."
                 ));
             }
         };
         item.set_attr("type", stored);
-        if stored != "list" && stored != "custom" {
+        if !matches!(stored, "list" | "custom" | "none") {
             let operator = comparison(operator.as_deref().unwrap_or("between"))?;
             if operator != "between" {
                 item.set_attr("operator", operator);
@@ -1078,8 +1066,10 @@ impl Editor<'_> {
         if !allow_other {
             item.set_attr("showErrorMessage", "1");
         }
+        more.apply(&mut item)?;
         item.set_attr("sqref", &area.to_string());
         match stored {
+            "none" => {}
             "list" => {
                 let source = match list {
                     Some(Json::Array(items)) => {
@@ -1158,7 +1148,7 @@ impl Editor<'_> {
     }
 
     /// A range as charts store it, with its sheet and dollar signs.
-    fn chart_range(&self, range: &str, sheet: usize) -> Result<(String, Area), String> {
+    pub fn chart_range(&self, range: &str, sheet: usize) -> Result<(String, Area), String> {
         let own = Some(self.sheet_name(sheet).to_owned());
         let (sheet, area) = self.place(range.trim().trim_start_matches('='), &own)?;
         Ok((
@@ -1285,6 +1275,7 @@ impl Editor<'_> {
     fn add_chart(&mut self, action: &Action) -> Result<String, String> {
         let Action::AddChart {
             sheet,
+            name,
             kind,
             range,
             series,
@@ -1293,6 +1284,8 @@ impl Editor<'_> {
             x_title,
             y_title,
             at,
+            dx,
+            dy,
             width,
             height,
             legend,
@@ -1316,7 +1309,16 @@ impl Editor<'_> {
         }
         let sheet = self.sheet(sheet)?;
         self.xml(sheet)?;
-        let data = self.chart_series(sheet, kind == "scatter", range, series, categories)?;
+        let is_empty = range.is_none() && series.as_ref().is_some_and(Vec::is_empty);
+        let data = if is_empty {
+            Some(ChartSource {
+                series: Vec::new(),
+                categories: None,
+                points: 0,
+            })
+        } else {
+            self.chart_series(sheet, kind == "scatter", range, series, categories)?
+        };
         let data = data.ok_or("A chart needs a \"range\", or \"series\" with \"values\".")?;
         if range.is_none() && matches!(kind.as_str(), "pie" | "doughnut") && data.series.len() > 1 {
             return Err("A round chart shows one series.".into());
@@ -1359,7 +1361,11 @@ impl Editor<'_> {
         const TYPE: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
         let part = self.file.package.free_name("xl/charts/chart", "xml");
         self.file.package.add_part(&part, TYPE, xml)?;
-        let name = self.place_chart(sheet, &part, from, size)?;
+        if ![dx, dy].iter().all(|d| (0.0..=10_000.0).contains(*d)) {
+            return Err("\"dx\" and \"dy\" are points from the corner of the cell.".into());
+        }
+        let offset = (*dx, *dy);
+        let name = self.place_chart(sheet, &part, from, offset, size, name.as_deref())?;
         Ok(format!(
             "Added {name} at {}.",
             self.name_of(sheet, Area::cell(from.0, from.1))
@@ -1404,7 +1410,9 @@ impl Editor<'_> {
         sheet: usize,
         part: &str,
         from: (u32, u32),
+        offset: (f64, f64),
         size: (f64, f64),
+        name: Option<&str>,
     ) -> Result<String, String> {
         let drawing = self.drawing_part(sheet)?;
         let id = self
@@ -1418,7 +1426,8 @@ impl Editor<'_> {
                 last = last.max(e.index("id").unwrap_or(0));
             }
         });
-        let name = format!("Chart {last}");
+        let name = name.map(str::trim).filter(|n| !n.is_empty());
+        let name = name.map_or_else(|| format!("Chart {last}"), str::to_owned);
         let e = |name: &str| element("xdr:", name);
         let frame = e("graphicFrame")
             .with("macro", "")
@@ -1444,228 +1453,10 @@ impl Editor<'_> {
                         ),
                 ),
             );
-        let anchor = new_anchor(frame, from, size);
+        let anchor = new_anchor(frame, from, offset, size);
         doc.root.push(anchor);
         self.file.package.set(&drawing, doc.to_xml());
         Ok(name)
-    }
-
-    fn link(
-        &mut self,
-        range: &str,
-        sheet: &Option<String>,
-        address: &Option<Option<String>>,
-        text: &Option<String>,
-    ) -> Result<String, String> {
-        let (sheet, area) = self.place(range, sheet)?;
-        let address = address
-            .as_ref()
-            .ok_or("Give the \"address\", or null to remove a link.")?;
-        let root = &mut self.xml_mut(sheet)?.doc.root;
-        if let Some(links) = root.child_mut("hyperlinks") {
-            links.retain_elements(|l| {
-                let own = l.attr("ref").and_then(|r| Area::parse(&r));
-                own.is_none_or(|a| a.intersect(area).is_none())
-            });
-            if links.elements().next().is_none() {
-                root.remove_all("hyperlinks");
-            }
-        }
-        let place = self.name_of(sheet, area);
-        let Some(address) = address else {
-            return Ok(format!("Removed the links of {place}."));
-        };
-        let prefix = self.xml(sheet)?.prefix().to_owned();
-        let mut item = element(&prefix, "hyperlink").with("ref", area);
-        if let Some(target) = address.strip_prefix('#') {
-            let (name, cells) = split_range(target)?;
-            if let Some(name) = name {
-                self.find_sheet(&name)?;
-            }
-            if Area::parse(cells).is_none() && !is_name(cells) {
-                return Err(format!(
-                    "\"{address}\" is not a place in the workbook. Write it like \"#Data!A1\"."
-                ));
-            }
-            item.set_attr("location", target);
-        } else {
-            let known = ["https://", "http://", "mailto:"]
-                .iter()
-                .any(|s| address.to_lowercase().starts_with(s));
-            if !known || address.contains(char::is_whitespace) {
-                return Err("A link starts with https://, http://, mailto:, or # for a place in the workbook.".into());
-            }
-            let owner = self.file.sheets[sheet].part.clone();
-            let id = self
-                .file
-                .package
-                .add_external_link(&owner, "hyperlink", address)?;
-            let attr = self.link_attribute(sheet)?;
-            item.set_attr(&attr, &id);
-        }
-        let root = &mut self.xml_mut(sheet)?.doc.root;
-        root.ensure_ordered("hyperlinks", ORDER).push(item);
-        if let Some(text) = text {
-            self.set_cell(
-                sheet,
-                area.top,
-                area.left,
-                Content::Value(Value::text(text)),
-            )?;
-        }
-        let look = Look {
-            underline: Some(true),
-            color: Some("#0563C1".into()),
-            ..Look::default()
-        };
-        self.format(&place, &None, &look)?;
-        Ok(format!("Linked {place} to {address}."))
-    }
-
-    fn page_setup(&mut self, action: &Action) -> Result<String, String> {
-        let Action::PageSetup {
-            sheet,
-            orientation,
-            paper,
-            fit_width,
-            fit_height,
-            scale,
-            print_area,
-            repeat_rows,
-            repeat_columns,
-            gridlines,
-            center,
-            header,
-            footer,
-        } = action
-        else {
-            return Err("This is not a page setup.".into());
-        };
-        let sheet = self.sheet(sheet)?;
-        let paper = match paper.as_deref() {
-            None => None,
-            Some("letter") => Some(1),
-            Some("legal") => Some(5),
-            Some("tabloid") => Some(3),
-            Some("a3") => Some(8),
-            Some("a4") => Some(9),
-            Some("a5") => Some(11),
-            Some(other) => {
-                return Err(format!(
-                    "\"{other}\" is not a paper. Use letter, legal, tabloid, a3, a4, or a5."
-                ));
-            }
-        };
-        if let Some(orientation) = orientation
-            && !["portrait", "landscape"].contains(&orientation.as_str())
-        {
-            return Err("\"orientation\" is portrait or landscape.".into());
-        }
-        if scale.is_some_and(|s| !(10..=400).contains(&s)) {
-            return Err("\"scale\" is a percentage between 10 and 400.".into());
-        }
-        let root = &mut self.xml_mut(sheet)?.doc.root;
-        let fits = fit_width.is_some() || fit_height.is_some();
-        if fits || scale.is_some() {
-            let properties = root.ensure_ordered("sheetPr", ORDER);
-            let page =
-                properties.ensure_ordered("pageSetUpPr", &["tabColor", "outlinePr", "pageSetUpPr"]);
-            if fits {
-                page.set_attr("fitToPage", "1");
-            } else {
-                page.remove_attr("fitToPage");
-            }
-        }
-        if fits || scale.is_some() || paper.is_some() || orientation.is_some() {
-            let page = root.ensure_ordered("pageSetup", ORDER);
-            // The settings of a printer driver would win over these.
-            page.attrs()
-                .map(|(name, _)| name.to_owned())
-                .filter(|name| name.contains(':'))
-                .collect::<Vec<_>>()
-                .iter()
-                .for_each(|name| page.remove_attr(name));
-            if let Some(paper) = paper {
-                page.set_attr("paperSize", &paper.to_string());
-            }
-            if let Some(orientation) = orientation {
-                page.set_attr("orientation", orientation);
-            }
-            if let Some(scale) = scale {
-                page.set_attr("scale", &scale.to_string());
-            }
-            if fits {
-                page.set_attr("fitToWidth", &fit_width.unwrap_or(1).to_string());
-                page.set_attr("fitToHeight", &fit_height.unwrap_or(0).to_string());
-            }
-        }
-        for (name, value) in [("gridLines", gridlines), ("horizontalCentered", center)] {
-            if let Some(value) = value {
-                let options = root.ensure_ordered("printOptions", ORDER);
-                options.set_attr(name, if *value { "1" } else { "0" });
-            }
-        }
-        for (name, text) in [("oddHeader", header), ("oddFooter", footer)] {
-            let Some(text) = text else { continue };
-            let list = root.ensure_ordered("headerFooter", ORDER);
-            list.remove_all(name);
-            if !text.is_empty() {
-                let text = if text.contains('&') {
-                    text.clone()
-                } else {
-                    format!("&C{text}")
-                };
-                let e = element(list.prefix(), name).with_text(&text);
-                list.insert_ordered(
-                    e,
-                    &[
-                        "oddHeader",
-                        "oddFooter",
-                        "evenHeader",
-                        "evenFooter",
-                        "firstHeader",
-                        "firstFooter",
-                    ],
-                );
-            }
-        }
-        if let Some(area) = print_area {
-            let target = if area == "none" {
-                None
-            } else {
-                Some(self.chart_range(area, sheet)?.0)
-            };
-            self.set_name("_xlnm.Print_Area", Some(sheet), target.as_deref())?;
-        }
-        if repeat_rows.is_some() || repeat_columns.is_some() {
-            let name = self.quoted_name(sheet);
-            let mut parts = Vec::new();
-            if let Some(columns) = repeat_columns {
-                let columns = if columns.contains(':') {
-                    columns.clone()
-                } else {
-                    format!("{columns}:{columns}")
-                };
-                let area = Area::parse(&columns).filter(|a| a.is_all_rows());
-                let area = area.ok_or("\"repeat_columns\" is written like \"A:B\".")?;
-                parts.push(format!("{name}!{}", absolute(area)));
-            }
-            if let Some(rows) = repeat_rows {
-                let rows = if rows.contains(':') {
-                    rows.clone()
-                } else {
-                    format!("{rows}:{rows}")
-                };
-                let area = Area::parse(&rows).filter(|a| a.is_all_cols());
-                let area = area.ok_or("\"repeat_rows\" is written like \"1:2\".")?;
-                parts.push(format!("{name}!{}", absolute(area)));
-            }
-            self.set_name("_xlnm.Print_Titles", Some(sheet), Some(&parts.join(",")))?;
-        }
-        Ok(format!(
-            "Changed the page setup of sheet \"{}\".",
-            self.sheet_name(sheet)
-        ))
     }
 
     /// Stores a formula that fills an area, and marks it as one that grows with its result.

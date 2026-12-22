@@ -661,7 +661,9 @@ The desktop JSON-RPC path now uses this namespace so one workspace connection ca
 - memories
 
 Server-initiated interactions use JSON-RPC requests: `item/tool/requestUserInput` for asks and
-`item/commandExecution/requestApproval` for approvals. Each request is independently identified by
+`item/commandExecution/requestApproval` for approvals. An approval of something that is no shell
+command, such as running the macro of a workbook, has a `title` that says what is asked and a
+`detail` that says what it means; clients show them as the heading and the text. Each request is independently identified by
 its thread and request ID. Pending interactions replay in their original arrival order after
 `thread/resume`, with the same request IDs; replay does not collapse or replace sibling requests.
 Clients should disable an interaction's response controls after the first send, but keep the item

@@ -3,8 +3,12 @@
 use std::path::PathBuf;
 
 use cowork_office::sheets::vba::{ModuleKind, read_project, sample::with_macros};
+use cowork_office::spreadsheet::{
+    SpreadsheetBatchPatchRequest, SpreadsheetEditResult, patch_spreadsheet_batch,
+};
 
 use super::macro_code::last_request;
+use super::macro_events::{output, rest, turn_on};
 use super::macros::{open_state, press, text, work};
 use super::*;
 use crate::views::preview::sheet::macros as sheet_macros;
@@ -174,6 +178,163 @@ fn macros_run_and_the_person_says_whether_the_new_file_has_them() {
         let bytes = BASE64.decode(content.as_bytes()).unwrap();
         assert_eq!(read_project(&bytes).unwrap().is_some(), keeps);
         assert_eq!(sheet(&rt).macros.is_some(), keeps);
+    }
+}
+
+/// Macros of an older file need the same yes as those of an .xlsm, and what they change goes only
+/// into the new file.
+#[test]
+fn macros_of_old_files_wait_for_a_yes_and_leave_the_old_file_alone() {
+    const XLS: &[u8] = include_bytes!("../../../../../../cowork-office/tests/fixtures/macros.xls");
+    const XLSB: &[u8] =
+        include_bytes!("../../../../../../cowork-office/tests/fixtures/macros.xlsb");
+    let folder = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(folder.path()).unwrap();
+    for (name, old, new) in [("a.xls", XLS, "a.xlsm"), ("b.xlsb", XLSB, "b.xlsm")] {
+        std::fs::write(root.join(name), old).unwrap();
+        let mut rt = open(name, old.to_vec());
+        let before = (input(&rt, "J1"), input(&rt, "J2"));
+        change_a1(&mut rt, "first");
+        rest(&mut rt);
+        assert_eq!((input(&rt, "J1"), input(&rt, "J2")), before, "{name}");
+        assert!(sheet(&rt).live.engine.is_none() && !sheet(&rt).live.is_on);
+
+        // A single macro asks each time, and a no runs nothing.
+        press(&mut rt, "sheet-macros");
+        press(&mut rt, "macro-run-0");
+        assert!(text(&rt).contains(&format!("Run Module1.Fill in {name}?")));
+        key(&mut rt, Key::Escape, NONE);
+        rest(&mut rt);
+        assert_eq!(input(&rt, "A1"), "first");
+        assert!(sheet(&rt).live.engine.is_none());
+
+        turn_on(&mut rt);
+        assert_eq!(input(&rt, "J1"), "opened", "{name}");
+        change_a1(&mut rt, "second");
+        rest(&mut rt);
+        assert_eq!(input(&rt, "J2"), "second", "{name}");
+        press(&mut rt, "sheet-macros");
+        press(&mut rt, "macro-run-0");
+        rest(&mut rt);
+        assert!(text(&rt).contains(name));
+        key(&mut rt, Key::Enter, NONE);
+        rest(&mut rt);
+        assert_eq!(input(&rt, "A1"), "42");
+        assert!(sent(&rt).is_empty());
+
+        press(&mut rt, "sheet-save");
+        rest(&mut rt);
+        press(&mut rt, "sheet-macros-keep");
+        assert_eq!(new_file(&rt).0, new);
+        let request = sent(&rt).pop().unwrap();
+        let result = patch_spreadsheet_batch(&SpreadsheetBatchPatchRequest {
+            cwd: root.clone(),
+            cowork_home: root.join("home"),
+            file_path: name.into(),
+            operations: serde_json::from_value(request["operations"].clone()).unwrap(),
+            expected_file_version: None,
+            save_as: Some(new.into()),
+        });
+        assert!(
+            matches!(result, SpreadsheetEditResult::Ok { .. }),
+            "{result:?}"
+        );
+        assert!(std::fs::read(root.join(name)).unwrap() == old, "{name}");
+        let bytes = std::fs::read(root.join(new)).unwrap();
+        assert_eq!(first(&sheets::read(&bytes, new).unwrap()), "42");
+        // The yes was for the open workbook only.
+        let rt = open(new, bytes);
+        assert!(sheet(&rt).macros.is_some() && !sheet(&rt).live.is_on);
+    }
+}
+
+const LISTENER: &str = r#"
+Private Sub Workbook_BeforeSave(ByVal SaveAsUI As Boolean, Cancel As Boolean)
+    Range("C1").Value = "before"
+    Debug.Print "saves " & ThisWorkbook.Name
+End Sub
+
+Private Sub Workbook_AfterSave(ByVal Success As Boolean)
+    Debug.Print "saved " & ThisWorkbook.Name
+End Sub
+
+Private Sub Workbook_SheetChange(ByVal Sh As Object, ByVal Target As Range)
+    If Target.Column = 1 Then Range("D1").Value = Target.Value
+End Sub
+
+Private Sub Workbook_BeforeClose(Cancel As Boolean)
+    Cancel = Range("D1").Value = "stay"
+End Sub
+"#;
+
+/// An older workbook whose macros are on, with a change.
+fn listening(typed: &str) -> Rt {
+    let blank = blank_xlsx(&["Data".to_owned()]).unwrap();
+    let code = [("ThisWorkbook", ModuleKind::Document, LISTENER)];
+    let mut rt = open("old.xls", with_macros(&blank, &code).unwrap());
+    turn_on(&mut rt);
+    change_a1(&mut rt, typed);
+    rest(&mut rt);
+    assert_eq!(input(&rt, "D1"), typed, "{}", text(&rt));
+    rt
+}
+
+#[test]
+fn code_hears_about_saving_an_old_workbook_before_and_after() {
+    let mut rt = listening("x");
+    key(&mut rt, Key::Command('s'), CMD);
+    rest(&mut rt);
+    assert_eq!(output(&rt), "saves old.xls");
+    press(&mut rt, "sheet-macros-keep");
+    let book = sheets::read(&new_file(&rt).1, "old.xlsm").unwrap();
+    let cell = book.sheets[0].cell(0, 2).unwrap();
+    assert_eq!(book.shown(cell).text, "before");
+    assert_eq!(output(&rt), "saves old.xls");
+    accept(&mut rt);
+    rest(&mut rt);
+    assert_eq!(output(&rt), "saves old.xls saved old.xlsm");
+    // The yes of the person goes on in the new file.
+    change_a1(&mut rt, "y");
+    rest(&mut rt);
+    assert_eq!(input(&rt, "D1"), "y");
+    assert_eq!(sent(&rt).pop().unwrap()["path"], "/ws/old.xlsm");
+
+    let mut rt = listening("x");
+    press(&mut rt, "sheet-save");
+    rest(&mut rt);
+    press(&mut rt, "sheet-macros-drop");
+    accept(&mut rt);
+    rest(&mut rt);
+    let v = sheet(&rt);
+    assert!(!v.live.is_on && v.macros.is_none());
+    assert_eq!(v.error, None);
+}
+
+#[test]
+fn code_is_asked_about_closing_before_the_person_is() {
+    let close = |rt: &mut Rt| {
+        rt.update(|s, _| s.dispatch(Action::Shell(ShellAction::CloseFilePreview)));
+        rest(rt);
+    };
+    let mut rt = listening("stay");
+    close(&mut rt);
+    assert!(text(&rt).contains("wants it to stay open"));
+    assert!(rt.presented("sheet-leave").is_none());
+
+    change_a1(&mut rt, "go");
+    rest(&mut rt);
+    close(&mut rt);
+    assert!(rt.presented("sheet-leave").is_some());
+    press(&mut rt, "sheet-save-leave");
+    rest(&mut rt);
+    press(&mut rt, "sheet-macros-keep");
+    accept(&mut rt);
+    settle(&mut rt);
+    let start = Instant::now();
+    while view(&rt.state).is_some() {
+        assert!(start.elapsed().as_secs() < 60);
+        std::thread::sleep(Duration::from_millis(1));
+        settle(&mut rt);
     }
 }
 

@@ -1932,6 +1932,14 @@ fn apply_ws_server_request_impl(
                         .get("riskCode")
                         .and_then(|v| v.as_str())
                         .map(str::to_string),
+                    title: params
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    detail: params
+                        .get("detail")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
                     dangerous: params
                         .get("dangerous")
                         .and_then(Value::as_bool)

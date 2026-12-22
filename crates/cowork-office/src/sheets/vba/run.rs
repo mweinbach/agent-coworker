@@ -1,18 +1,22 @@
 //! Lists the macros of a workbook and runs one.
 
+use std::collections::HashSet;
+use std::rc::Rc;
 use std::time::Duration;
 
 use serde_json::Value as Json;
 
 use super::ast;
 use super::book::Book;
+use super::designer::{Form, read_forms};
 use super::excel::Excel;
-use super::fault::{Fault, FaultKind, Place};
+use super::excel::events::heard;
+use super::fault::{Fault, FaultKind, Place, Res};
 use super::host::Host;
-use super::machine::{self, Machine, STACK};
+use super::machine::{self, Machine, Memory, STACK};
 use super::objects;
 use super::parser::parse;
-use super::project::{Module, ModuleKind, Project, read_project};
+use super::project::{Module, ModuleKind, Project, extract_project, parse_project};
 use crate::sheets::model::{Area, Workbook};
 use crate::sheets::older::modern;
 
@@ -77,6 +81,17 @@ pub fn macros(project: &Project) -> Vec<Macro> {
     modules.flat_map(macros_of).collect()
 }
 
+/// The names of the events that the code of a project listens to, for [`is_heard`].
+///
+/// [`is_heard`]: super::is_heard
+pub fn heard_events(project: &Project) -> HashSet<String> {
+    let modules = project.modules.iter();
+    let modules: Vec<_> = modules
+        .filter_map(|module| parse(module, &project.constants).ok())
+        .collect();
+    heard(&modules)
+}
+
 /// Looks only at the lines that start a Sub, so that a mistake elsewhere in the module does not
 /// hide its macros.
 fn macros_of(module: &Module) -> Vec<Macro> {
@@ -133,14 +148,14 @@ pub fn find_macro<'a>(macros: &'a [Macro], name: &str) -> Option<&'a Macro> {
     macros.iter().find(fits)
 }
 
-fn problem(text: impl Into<String>) -> Fault {
+pub fn problem(text: impl Into<String>) -> Fault {
     let mut fault = *Fault::with(0, text);
     fault.kind = FaultKind::Invalid;
     fault
 }
 
 /// Runs a macro on a copy of the workbook in memory. Nothing is stored: the changes come back as
-/// operations, and only when the macro reached its end.
+/// operations, and only when the macro reached its end. Events stay off.
 ///
 /// This takes as long as the macro does, so it must not be called on the UI thread.
 pub fn run_macro(
@@ -161,12 +176,12 @@ pub fn run_macro(
                 result
             })
             .map_err(|_| problem("There is not enough memory to run the macro."))?;
-        thread.join().unwrap_or_else(|_| {
-            Err(problem(
-                "The macro could not be run because of a mistake in this app.",
-            ))
-        })
+        thread.join().unwrap_or_else(|_| Err(broke()))
     })
+}
+
+pub fn broke() -> Fault {
+    problem("The macro could not be run because of a mistake in this app.")
 }
 
 fn run(
@@ -176,64 +191,168 @@ fn run(
     host: &mut (dyn Host + Send),
     limits: Limits,
 ) -> Result<Outcome, Fault> {
-    let project = read_project(bytes).map_err(problem)?;
-    let project = project.ok_or_else(|| problem("This file has no macros."))?;
     // A macro works on the converted workbook, and so does what it changes.
     let (bytes, _) = modern(bytes, file_name).map_err(problem)?;
-    let bytes = &*bytes;
-    let list = macros(&project);
-    let wanted =
-        find_macro(&list, name).ok_or_else(|| problem(format!("There is no macro \"{name}\".")))?;
-    let mut modules: Vec<ast::Module> = Vec::new();
-    let mut broken = Vec::new();
-    for module in &project.modules {
-        match parse(module) {
-            Ok(module) => modules.push(module),
-            Err(error) if module.name == wanted.module => {
-                let mut fault = problem(error.text);
-                fault.place = Some(Place {
+    let program = Program::read(&bytes, file_name)?;
+    let mut machine = program.start(&bytes, host, limits, Memory::default())?;
+    let result = program.run_macro(&mut machine, name);
+    // Forms that stay open get the answers that are left.
+    let result = result.and_then(|()| machine.let_forms_work());
+    outcome(&mut machine, result).map(|(outcome, _)| outcome)
+}
+
+/// A module whose text is wrong.
+struct Broken {
+    module: String,
+    line: u32,
+    text: String,
+}
+
+/// The code of a workbook, ready to run.
+pub struct Program {
+    pub file_name: String,
+    /// The project as the file has it.
+    content: Vec<u8>,
+    project: Project,
+    forms: Rc<Vec<Form>>,
+    pub modules: Rc<Vec<ast::Module>>,
+    broken: Vec<Broken>,
+    macros: Vec<Macro>,
+    /// The names of the modules of the workbook and of its sheets, in lower case.
+    documents: Vec<String>,
+}
+
+impl Program {
+    pub fn read(bytes: &[u8], file_name: &str) -> Result<Self, Fault> {
+        let none = || problem("This file has no macros.");
+        let content = extract_project(bytes).map_err(problem)?.ok_or_else(none)?;
+        let project = parse_project(&content).map_err(problem)?.ok_or_else(none)?;
+        let forms = read_forms(&content).map_err(problem)?;
+        let mut modules: Vec<ast::Module> = Vec::new();
+        let mut broken = Vec::new();
+        for module in &project.modules {
+            match parse(module, &project.constants) {
+                Ok(module) => modules.push(module),
+                Err(error) => broken.push(Broken {
                     module: module.name.clone(),
-                    procedure: wanted.name.clone(),
                     line: error.line,
-                });
-                return Err(fault);
+                    text: error.text,
+                }),
             }
-            Err(error) => broken.push(format!(
-                "{}, line {}: {}",
-                module.name, error.line, error.text
-            )),
         }
+        let documents = project.modules.iter();
+        let documents = documents.filter(|m| m.kind == ModuleKind::Document);
+        Ok(Self {
+            file_name: file_name.to_owned(),
+            forms: Rc::new(forms),
+            content: content.into_owned(),
+            modules: Rc::new(modules),
+            broken,
+            macros: macros(&project),
+            documents: documents.map(|m| m.name.to_lowercase()).collect(),
+            project,
+        })
     }
-    let book = Book::open(bytes).map_err(problem)?;
-    let documents = document_modules(&book.model, &project);
-    let excel = Excel::new(book, file_name, documents);
-    let mut machine = Machine::new(modules, broken, excel, host, limits.0);
-    machine.prepare().map_err(|f| *f)?;
-    match machine.start(&wanted.module.to_lowercase(), &wanted.name.to_lowercase()) {
-        Err(fault) if fault.kind != FaultKind::End => return Err(*fault),
-        _ => {}
+
+    /// Whether a later version of the file has the same macros.
+    pub fn is_in(&mut self, bytes: &[u8]) -> bool {
+        let Ok(Some(content)) = extract_project(bytes) else {
+            return false;
+        };
+        if *content == *self.content {
+            return true;
+        }
+        // Another program can write the same code in another way.
+        let is_same = matches!(parse_project(&content), Ok(Some(new)) if new == self.project)
+            && read_forms(&content).is_ok_and(|new| new == *self.forms);
+        if is_same {
+            self.content = content.into_owned();
+        }
+        is_same
     }
-    machine.finish_charts();
-    let Machine { excel, refused, .. } = machine;
-    let (sheet, selection) = excel.view();
-    let notes = excel.notes;
-    let ops = excel.book.finish().map_err(|f| *f)?;
-    Ok(Outcome {
-        ops,
+
+    /// Why code of some modules does not run.
+    pub fn broken(&self) -> impl Iterator<Item = String> {
+        let broken = self.broken.iter();
+        broken.map(|b| format!("{}, line {}: {}", b.module, b.line, b.text))
+    }
+
+    /// Opens the workbook for macros that go on with what they had in memory.
+    pub fn start<'a>(
+        &self,
+        bytes: &'a [u8],
+        host: &'a mut dyn Host,
+        limits: Limits,
+        mut memory: Memory,
+    ) -> Result<Machine<'a>, Fault> {
+        let mut kept = std::mem::take(&mut memory.excel);
+        let book = Book::open(bytes, std::mem::take(&mut kept.known)).map_err(problem)?;
+        let documents = document_modules(&book.model, self.documents.clone());
+        let mut excel = Excel::new(book, &self.file_name, documents);
+        excel.go_on(kept);
+        let modules = self.modules.clone();
+        memory.forms.designs = self.forms.clone();
+        let mut machine = Machine::new(
+            modules,
+            self.broken().collect(),
+            excel,
+            host,
+            limits.0,
+            memory,
+        );
+        machine.prepare().map_err(|f| *f)?;
+        Ok(machine)
+    }
+
+    /// Runs a macro by its name.
+    pub fn run_macro(&self, machine: &mut Machine<'_>, name: &str) -> Res<()> {
+        let wanted = find_macro(&self.macros, name)
+            .ok_or_else(|| Box::new(problem(format!("There is no macro \"{name}\"."))))?;
+        if let Some(broken) = self.broken.iter().find(|b| b.module == wanted.module) {
+            let mut fault = problem(broken.text.clone());
+            fault.place = Some(Place {
+                module: broken.module.clone(),
+                procedure: wanted.name.clone(),
+                line: broken.line,
+            });
+            return Err(Box::new(fault));
+        }
+        machine
+            .start(&wanted.module.to_lowercase(), &wanted.name.to_lowercase())
+            .map(|_| ())
+    }
+}
+
+/// What was done, with what the code answered, once it ended. An End statement is not an error.
+pub fn outcome<T: Default>(
+    machine: &mut Machine<'_>,
+    result: Res<T>,
+) -> Result<(Outcome, T), Fault> {
+    machine.finish_line();
+    let answer = match result {
+        Ok(answer) => answer,
+        Err(fault) if fault.kind == FaultKind::End => T::default(),
+        Err(mut fault) => {
+            if fault.kind == FaultKind::Unhandled {
+                fault.kind = FaultKind::Error;
+            }
+            return Err(*fault);
+        }
+    };
+    machine.settle_pivot().map_err(|f| *f)?;
+    let (sheet, selection) = machine.excel.view();
+    let outcome = Outcome {
+        ops: machine.excel.book.finish().map_err(|f| *f)?,
         sheet,
         selection,
-        notes,
-        refused,
-    })
+        notes: std::mem::take(&mut machine.excel.notes),
+        refused: std::mem::take(&mut machine.refused),
+    };
+    Ok((outcome, answer))
 }
 
 /// The names of the module of the workbook and of those of its sheets, in lower case.
-fn document_modules(book: &Workbook, project: &Project) -> (String, Vec<String>) {
-    let documents = project
-        .modules
-        .iter()
-        .filter(|m| m.kind == ModuleKind::Document);
-    let mut documents: Vec<String> = documents.map(|m| m.name.to_lowercase()).collect();
+fn document_modules(book: &Workbook, mut documents: Vec<String>) -> (String, Vec<String>) {
     let mut take = |name: &str| {
         documents
             .iter()

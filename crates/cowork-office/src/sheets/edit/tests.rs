@@ -10,6 +10,7 @@ mod clips;
 mod html;
 mod macros;
 mod moving;
+mod objects;
 mod pivot_files;
 mod pivot_filters;
 mod pivot_items;

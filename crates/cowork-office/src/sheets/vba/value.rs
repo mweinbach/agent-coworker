@@ -5,6 +5,8 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use super::byte_text::Bytes;
+use super::decimal::Decimal;
 use super::fault::{Fault, Res};
 use super::objects::Object;
 
@@ -135,7 +137,10 @@ pub enum Value {
     Currency(i64),
     /// Days since December 30, 1899.
     Date(f64),
+    Decimal(Rc<Decimal>),
     Text(Text),
+    /// Text whose bytes make no letters.
+    Bytes(Rc<Bytes>),
     /// An error value, as CVErr makes it.
     Error(i32),
     Nothing,
@@ -153,6 +158,31 @@ impl Value {
         matches!(self, Self::Missing)
     }
 
+    /// Whether both have the same type and content. Arrays and records must be the same one.
+    pub fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Empty | Self::Nothing, Self::Empty | Self::Nothing)
+            | (Self::Null, Self::Null)
+            | (Self::Missing, Self::Missing) => true,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Byte(a), Self::Byte(b)) => a == b,
+            (Self::Integer(a), Self::Integer(b)) => a == b,
+            (Self::Long(a), Self::Long(b)) | (Self::Error(a), Self::Error(b)) => a == b,
+            (Self::LongLong(a), Self::LongLong(b)) | (Self::Currency(a), Self::Currency(b)) => {
+                a == b
+            }
+            (Self::Single(a), Self::Single(b)) => a == b,
+            (Self::Double(a), Self::Double(b)) | (Self::Date(a), Self::Date(b)) => a == b,
+            (Self::Decimal(a), Self::Decimal(b)) => a == b,
+            (Self::Text(a), Self::Text(b)) => **a == **b,
+            (Self::Bytes(a), Self::Bytes(b)) => ***a == ***b,
+            (Self::Object(a), Self::Object(b)) => Rc::ptr_eq(a, b),
+            (Self::Array(a), Self::Array(b)) => Rc::ptr_eq(a, b),
+            (Self::Record(a), Self::Record(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     pub fn is_number(&self) -> bool {
         matches!(
             self,
@@ -165,7 +195,14 @@ impl Value {
                 | Self::Double(_)
                 | Self::Currency(_)
                 | Self::Date(_)
+                | Self::Decimal(_)
         )
+    }
+}
+
+impl From<Decimal> for Value {
+    fn from(v: Decimal) -> Self {
+        Self::Decimal(Rc::new(v))
     }
 }
 
@@ -224,10 +261,13 @@ pub enum Type {
     Single,
     Double,
     Currency,
+    Decimal,
     Date,
     String,
     /// Text that always has this length.
     FixedString(u32),
+    /// The same, with the name of the constant that gives the length.
+    SizedString(Rc<str>),
     Object,
     /// A class, a type, or an enumeration, by its name in lower case.
     Named(Rc<str>),
@@ -484,6 +524,10 @@ impl Record {
         fields
             .position(|f| &*f.0 == name)
             .ok_or_else(|| Fault::with(461, format!("The type has no field \"{name}\".")))
+    }
+
+    pub fn values(&self) -> &[Value] {
+        &self.values
     }
 
     pub fn get(&self, at: usize) -> &Value {

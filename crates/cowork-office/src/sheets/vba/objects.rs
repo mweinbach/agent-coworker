@@ -7,6 +7,8 @@ use std::rc::{Rc, Weak};
 use super::convert::{to_double, to_text};
 use super::excel::Thing;
 use super::fault::{Fault, Res};
+use super::forms::{FormState, Piece, Returned};
+use super::library::Library;
 use super::value::{Charge, Value, Variable, check_memory};
 
 /// The variables of a module or of one object of a class.
@@ -23,9 +25,18 @@ pub enum Content {
     Instance {
         module: u32,
         storage: Storage,
+        /// What an object of the module of a form shows.
+        form: Option<Rc<FormState>>,
     },
+    /// A control, or something else of a form.
+    Form(Rc<FormState>, Piece),
+    /// What an event gives, and what code can answer with it.
+    Returned(Returned),
+    /// The collection UserForms.
+    Forms,
     Collection(RefCell<Collection>),
     Dictionary(RefCell<Dictionary>),
+    Library(Library),
     /// The Err object.
     Error,
     Debug,
@@ -39,6 +50,8 @@ pub struct Object {
     pub content: Content,
     /// Whether the macro was told that the object ends.
     is_ending: bool,
+    /// How often the workbook had been opened when it was made.
+    born: u32,
     _charge: Charge,
 }
 
@@ -53,17 +66,27 @@ thread_local! {
     static ALIVE: RefCell<(Vec<Weak<Object>>, usize)> = const { RefCell::new((Vec::new(), 1024)) };
     /// Classes that want to know when their objects end.
     static WANTS_END: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+    static OPENED: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Says that the workbook was opened again, so that what older objects point to may be gone.
+pub fn opened_again() {
+    OPENED.set(OPENED.get().wrapping_add(1));
 }
 
 impl Object {
     pub fn new(content: Content) -> Rc<Self> {
         let is_kept = matches!(
             content,
-            Content::Instance { .. } | Content::Collection(_) | Content::Dictionary(_)
+            Content::Instance { .. }
+                | Content::Collection(_)
+                | Content::Dictionary(_)
+                | Content::Library(_)
         );
         let object = Rc::new(Self {
             content,
             is_ending: false,
+            born: OPENED.get(),
             _charge: Charge::new(size_of::<Self>() + 64),
         });
         if is_kept {
@@ -86,11 +109,17 @@ impl Object {
         Value::Object(Self::new(Content::Collection(RefCell::default())))
     }
 
+    /// What it is of Excel, unless that is gone.
     pub fn as_excel(&self) -> Option<&Thing> {
         match &self.content {
-            Content::Excel(thing) => Some(thing),
+            Content::Excel(thing) if self.born == OPENED.get() || thing.is_lasting() => Some(thing),
             _ => None,
         }
+    }
+
+    /// The same for an object that is one of Excel.
+    pub fn known(&self) -> Res<&Thing> {
+        self.as_excel().ok_or_else(|| Fault::new(424))
     }
 }
 
@@ -125,6 +154,7 @@ pub fn next_to_terminate() -> Option<Rc<Object>> {
     Some(Rc::new(Object {
         content,
         is_ending: true,
+        born: OPENED.get(),
         _charge: Charge::default(),
     }))
 }
@@ -152,6 +182,7 @@ pub fn clear() {
             }
             Content::Collection(items) => drop(items.take()),
             Content::Dictionary(items) => drop(items.take()),
+            Content::Library(library) => library.clear(),
             _ => {}
         }
     }

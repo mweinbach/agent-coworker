@@ -1,7 +1,7 @@
-//! Charts and pictures on a sheet.
+//! Charts on a sheet: the list of them, their place, their type, and the cells that they show.
 //!
-//! A chart that the macro makes is one operation, which is written again whenever the macro
-//! changes the chart. Charts of the file are changed with operations of their own.
+//! A chart that the macro makes is in the file at once, so new charts and those that were there
+//! before are changed in the same way. Their parts are in the modules next to this one.
 
 use serde_json::{Value as Json, json};
 
@@ -10,118 +10,115 @@ use super::super::eval::Args;
 use super::super::fault::{Fault, Res};
 use super::super::machine::Machine;
 use super::super::value::Value;
+use super::chart_parts::{Axis, Part, is_on, part};
 use super::range::row_height;
-use super::{By, Range, Thing, color_text, no_member, object};
-use crate::sheets::chart_data;
-use crate::sheets::charts::{Chart, PlotKind};
+use super::{By, Range, Thing, no_member, object};
+use crate::sheets::chart_data::{self, ChartData};
+use crate::sheets::edit::chart_plots::{self, series_count};
 use crate::sheets::edit::full_name;
 use crate::sheets::model::{Area, Drawing, DrawingKind, MAX_COLS, MAX_ROWS, Sheet};
+use crate::sheets::xml::Element;
 
-const LOOKS: &str = "Some looks of charts were left out.";
+pub(super) const LOOKS: &str = "Some looks of charts were left out.";
 const MAX_CHARTS: usize = 500;
-const PARTS: [&str; 16] = [
-    "chartarea",
-    "plotarea",
-    "format",
-    "font",
-    "ticklabels",
-    "majorgridlines",
-    "minorgridlines",
-    "border",
-    "interior",
-    "fill",
-    "line",
-    "datalabels",
-    "datatable",
-    "chartstyle",
-    "walls",
-    "characters",
-];
 
-/// The types of charts by their number in Excel, with whether the values are stacked.
-const TYPES: [(i32, &str, bool); 28] = [
-    (51, "column", false),
-    (52, "column", true),
-    (53, "column", true),
-    (54, "column", false),
-    (55, "column", true),
-    (-4100, "column", false),
-    (57, "bar", false),
-    (58, "bar", true),
-    (59, "bar", true),
-    (60, "bar", false),
-    (61, "bar", true),
-    (4, "line", false),
-    (65, "line", false),
-    (63, "line", true),
-    (66, "line", true),
-    (-4101, "line", false),
-    (5, "pie", false),
-    (69, "pie", false),
-    (-4102, "pie", false),
-    (-4120, "doughnut", false),
-    (80, "doughnut", false),
-    (1, "area", false),
-    (76, "area", true),
-    (77, "area", true),
-    (-4169, "scatter", false),
-    (74, "scatter", false),
-    (75, "scatter", false),
-    (72, "scatter", false),
-];
-
-#[derive(Debug, Clone)]
-enum Label {
-    Text(String),
-    Cell(Range),
+/// How a type of chart is made here: its name and stacking in the operations, and for lines and
+/// points whether they have marks, lines, and curves.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Kind {
+    pub name: &'static str,
+    pub stacking: &'static str,
+    pub marks: bool,
+    pub lines: bool,
+    pub smooth: bool,
 }
 
-#[derive(Debug, Clone, Default)]
-struct NewSeries {
-    name: Option<Label>,
-    values: Option<Range>,
-    color: Option<String>,
-}
+impl Kind {
+    fn is_round(self) -> bool {
+        matches!(self.name, "pie" | "doughnut")
+    }
 
-/// A chart that the macro made.
-#[derive(Debug, Clone)]
-pub struct NewChart {
-    sheet: u32,
-    name: String,
-    /// The number of its type in Excel.
-    kind: i32,
-    series: Vec<NewSeries>,
-    categories: Option<Range>,
-    title: Option<String>,
-    x_title: Option<String>,
-    y_title: Option<String>,
-    legend: Option<&'static str>,
-    has_labels: bool,
-    /// Left, top, width, and height in points.
-    place: [f64; 4],
-    /// Where its operation is.
-    at: Option<usize>,
-    is_deleted: bool,
-}
+    pub fn is_stackable(self) -> bool {
+        !matches!(self.name, "pie" | "doughnut" | "scatter")
+    }
 
-fn type_of(number: i32) -> Res<(&'static str, bool)> {
-    let found = TYPES.iter().find(|t| t.0 == number);
-    found
-        .map(|t| (t.1, t.2))
-        .ok_or_else(|| Fault::excel("This type of chart cannot be made here."))
-}
-
-fn legend_of(number: i32) -> &'static str {
-    match number {
-        -4107 => "bottom",
-        -4131 => "left",
-        -4160 => "top",
-        _ => "right",
+    /// The marks, lines, and curves as the "format_chart" operation takes them.
+    pub fn points(self) -> Option<Json> {
+        match self.name {
+            "line" => Some(json!({"markers": self.marks})),
+            "scatter" => {
+                Some(json!({"markers": self.marks, "lines": self.lines, "smooth": self.smooth}))
+            }
+            _ => None,
+        }
     }
 }
 
+/// The types of charts by their number in Excel. The first one with a name and a stacking is the
+/// number that a chart of that type tells.
+const TYPES: &[(i32, &str, &str)] = &[
+    (51, "column", "none"),
+    (52, "column", "stacked"),
+    (53, "column", "percent"),
+    (57, "bar", "none"),
+    (58, "bar", "stacked"),
+    (59, "bar", "percent"),
+    (4, "line", "none"),
+    (63, "line", "stacked"),
+    (64, "line", "percent"),
+    (65, "line", "none"),
+    (66, "line", "stacked"),
+    (67, "line", "percent"),
+    (5, "pie", "none"),
+    (-4120, "doughnut", "none"),
+    (1, "area", "none"),
+    (76, "area", "stacked"),
+    (77, "area", "percent"),
+    (-4169, "scatter", "none"),
+    (72, "scatter", "none"),
+    (73, "scatter", "none"),
+    (74, "scatter", "none"),
+    (75, "scatter", "none"),
+    // These are drawn flat, without a depth or another outline.
+    (54, "column", "none"),
+    (55, "column", "stacked"),
+    (56, "column", "percent"),
+    (-4100, "column", "none"),
+    (60, "bar", "none"),
+    (61, "bar", "stacked"),
+    (62, "bar", "percent"),
+    (-4101, "line", "none"),
+    (69, "pie", "none"),
+    (-4102, "pie", "none"),
+    (70, "pie", "none"),
+    (80, "doughnut", "none"),
+    (-4098, "area", "none"),
+    (78, "area", "stacked"),
+    (79, "area", "percent"),
+    (92, "column", "none"),
+    (93, "column", "stacked"),
+    (94, "column", "percent"),
+    (95, "bar", "none"),
+    (96, "bar", "stacked"),
+    (97, "bar", "percent"),
+    (98, "column", "none"),
+    (99, "column", "none"),
+    (100, "column", "stacked"),
+    (101, "column", "percent"),
+    (102, "bar", "none"),
+    (103, "bar", "stacked"),
+    (104, "bar", "percent"),
+    (105, "column", "none"),
+    (106, "column", "none"),
+    (107, "column", "stacked"),
+    (108, "column", "percent"),
+    (112, "column", "none"),
+];
+/// How many of them are drawn as they are in Excel.
+const EXACT: usize = 22;
+
 /// The cell at a distance from the corner of the sheet, and how far into it that is.
-fn cell_at(sheet: &Sheet, left: f64, top: f64) -> (u32, u32, f64, f64) {
+pub(super) fn cell_at(sheet: &Sheet, left: f64, top: f64) -> (u32, u32, f64, f64) {
     let (mut col, mut x) = (0, left);
     while col + 1 < MAX_COLS && x >= f64::from(sheet.column_points(col)) {
         x -= f64::from(sheet.column_points(col));
@@ -135,16 +132,16 @@ fn cell_at(sheet: &Sheet, left: f64, top: f64) -> (u32, u32, f64, f64) {
     (row, col, x, y)
 }
 
-fn left_of(sheet: &Sheet, col: u32) -> f64 {
+pub(super) fn left_of(sheet: &Sheet, col: u32) -> f64 {
     (0..col).map(|c| f64::from(sheet.column_points(c))).sum()
 }
 
-fn top_of(sheet: &Sheet, row: u32) -> f64 {
+pub(super) fn top_of(sheet: &Sheet, row: u32) -> f64 {
     (0..row).map(|r| row_height(sheet, r)).sum()
 }
 
 /// Left, top, width, and height of a drawing in points.
-fn place_of(sheet: &Sheet, drawing: &Drawing) -> [f64; 4] {
+pub(super) fn place_of(sheet: &Sheet, drawing: &Drawing) -> [f64; 4] {
     let from = drawing.anchor.from;
     let left = left_of(sheet, from.col) + f64::from(from.dx);
     let top = top_of(sheet, from.row) + f64::from(from.dy);
@@ -159,62 +156,113 @@ fn place_of(sheet: &Sheet, drawing: &Drawing) -> [f64; 4] {
     [left, top, width, height]
 }
 
-fn number_of(chart: &Chart) -> i32 {
-    let kind = chart.plots.first().map(|p| p.kind);
-    match kind {
-        Some(PlotKind::Column(s)) => [51, 52, 53][s as usize],
-        Some(PlotKind::Bar(s)) => [57, 58, 59][s as usize],
-        Some(PlotKind::Line(s)) => [4, 63, 64][s as usize],
-        Some(PlotKind::Area(s)) => [1, 76, 77][s as usize],
-        Some(PlotKind::Pie(hole)) => {
-            if hole > 0.0 {
-                -4120
-            } else {
-                5
-            }
-        }
-        Some(PlotKind::Scatter(joined)) => {
-            if joined {
-                74
-            } else {
-                -4169
-            }
-        }
-        None => 51,
+/// The plots and axes of a chart.
+pub(super) fn plots(root: &Element) -> Res<&Element> {
+    let area = root.path(&["chart", "plotArea"]);
+    area.ok_or_else(|| Fault::with(438, "This kind of chart cannot be used here."))
+}
+
+fn has_marks(ser: &Element) -> bool {
+    let symbol = ser.child("marker").and_then(|m| m.child_val("symbol"));
+    symbol.is_none_or(|s| s != "none")
+}
+
+fn is_joined(ser: &Element) -> bool {
+    let line = ser.path(&["spPr", "ln"]);
+    line.is_none_or(|l| l.child("noFill").is_none())
+}
+
+/// The number of a plot of points, by whether they are joined, smoothed, and marked.
+fn scatter_number(plot: &Element, series: &[&Element]) -> i32 {
+    let style = plot.child_val("scatterStyle").unwrap_or_default();
+    let (lines, smooth, marks) = match series {
+        [] => (
+            style != "marker",
+            style.starts_with("smooth"),
+            !style.ends_with("line") && !style.ends_with("smooth"),
+        ),
+        series => (
+            series.iter().any(|s| is_joined(s)),
+            series.iter().any(|s| is_on(s, "smooth")),
+            series.iter().any(|s| has_marks(s)),
+        ),
+    };
+    match (lines, smooth, marks) {
+        (false, ..) => -4169,
+        (true, true, true) => 72,
+        (true, true, false) => 73,
+        (true, false, true) => 74,
+        (true, false, false) => 75,
     }
 }
 
+/// The number of the type of a plot, seen at one of its series or at all of them.
+pub(super) fn type_number(plot: &Element, ser: Option<&Element>) -> i32 {
+    let stacking = match plot.child_val("grouping").as_deref() {
+        Some("stacked") => "stacked",
+        Some("percentStacked") => "percent",
+        _ => "none",
+    };
+    let series: Vec<&Element> = match ser {
+        Some(ser) => vec![ser],
+        None => plot.all("ser").collect(),
+    };
+    let name = match plot.local() {
+        "barChart" | "bar3DChart" if plot.child_val("barDir").as_deref() == Some("bar") => "bar",
+        "lineChart" | "line3DChart" => "line",
+        "areaChart" | "area3DChart" => "area",
+        "pieChart" | "pie3DChart" | "ofPieChart" => "pie",
+        "doughnutChart" => "doughnut",
+        "scatterChart" => return scatter_number(plot, &series),
+        "radarChart" => return -4151,
+        "bubbleChart" => return 15,
+        "surfaceChart" | "surface3DChart" => return 83,
+        "stockChart" => return 88,
+        _ => "column",
+    };
+    let marks = match series.as_slice() {
+        [] => is_on(plot, "marker"),
+        series => series.iter().any(|s| has_marks(s)),
+    };
+    // Lines with marks come second in the list.
+    let mut fits = TYPES
+        .iter()
+        .filter(|t| (t.1, t.2) == (name, stacking))
+        .skip(usize::from(name == "line" && marks));
+    fits.next().map_or(51, |t| t.0)
+}
+
 impl Machine<'_> {
-    fn old_drawings(&mut self, sheet: u32) -> Res<Vec<Drawing>> {
-        // Rows that were added or removed move drawings.
-        self.excel.book.refresh()?;
-        let count = self.excel.old_drawings.get(&sheet).copied().unwrap_or(0);
-        let drawings = &self.excel.book.sheet(sheet)?.drawings;
-        Ok(drawings.iter().take(count).cloned().collect())
+    /// How a type of chart is made here, by its number.
+    pub(super) fn kind_of(&mut self, number: i32) -> Res<Kind> {
+        let at = TYPES.iter().position(|t| t.0 == number);
+        let at = at.ok_or_else(|| {
+            Fault::excel(
+                "This type of chart cannot be made here. Use columns, bars, lines, areas, a pie, a doughnut, or points (xlXYScatter).",
+            )
+        })?;
+        if at >= EXACT {
+            self.excel
+                .note("Charts with a depth or special outlines were made flat.");
+        }
+        let (_, name, stacking) = TYPES[at];
+        Ok(Kind {
+            name,
+            stacking,
+            marks: matches!(number, 65..=67 | -4169 | 72 | 74),
+            lines: matches!(number, 72..=75),
+            smooth: matches!(number, 72 | 73),
+        })
     }
 
-    /// Everything on a sheet, or only its charts.
-    fn drawings_on(&mut self, sheet: u32, only_charts: bool) -> Res<Vec<(String, Thing)>> {
-        let mut seen = std::collections::HashMap::new();
-        let mut out = Vec::new();
-        for drawing in self.old_drawings(sheet)? {
-            let nth = seen.entry(drawing.name.clone()).or_insert(0);
-            *nth += 1;
-            if !only_charts || matches!(drawing.kind, DrawingKind::Chart(_)) {
-                out.push((
-                    drawing.name.clone(),
-                    Thing::Drawing(sheet, drawing.name, *nth),
-                ));
-            }
-        }
-        for (i, chart) in self.excel.charts.iter().enumerate() {
-            if chart.sheet == sheet && !chart.is_deleted {
-                out.push((chart.name.clone(), Thing::NewDrawing(i)));
-            }
-        }
-        Ok(out)
+    /// The charts of a sheet, or everything that is drawn on it, with their names.
+    pub(super) fn charts_on(&mut self, sheet: u32) -> Res<Vec<(String, Thing)>> {
+        let all = self.shapes_on(sheet)?.into_iter();
+        let charts = all.filter(|(_, thing, _)| matches!(thing, Thing::Drawing(_)));
+        Ok(charts.map(|(name, thing, _)| (name, thing)).collect())
     }
 
+    /// ChartObjects, and the members of Shapes that make charts.
     pub(super) fn drawings_get(
         &mut self,
         sheet: u32,
@@ -223,11 +271,11 @@ impl Machine<'_> {
         args: &Args,
     ) -> Res {
         match name {
-            "count" => Ok(self.drawings_on(sheet, only_charts)?.len().into()),
+            "count" => Ok(self.charts_on(sheet)?.len().into()),
             "" | "item" => {
                 let [index] = args.bind(["index"])?;
                 let index = self.plain(index)?;
-                let all = self.drawings_on(sheet, only_charts)?;
+                let all = self.charts_on(sheet)?;
                 let found = match &index {
                     Value::Text(text) => all.iter().find(|d| d.0.eq_ignore_ascii_case(text)),
                     index => usize::try_from(to_long(index)? - 1)
@@ -238,7 +286,7 @@ impl Machine<'_> {
                     let shown = to_text(&index)?;
                     return Err(Fault::with(
                         9,
-                        format!("There is no chart or picture \"{}\" on the sheet.", &*shown),
+                        format!("There is no chart \"{}\" on the sheet.", &*shown),
                     ));
                 };
                 object(found.1.clone())
@@ -246,7 +294,7 @@ impl Machine<'_> {
             "add" if only_charts => {
                 let place = args.bind(["left", "top", "width", "height"])?;
                 let at = self.add_chart(sheet, 51, &place)?;
-                object(Thing::NewDrawing(at))
+                object(Thing::Drawing(at))
             }
             "addchart2" => {
                 let [_, kind, left, top, width, height, _] = args.bind([
@@ -258,52 +306,57 @@ impl Machine<'_> {
                     "height",
                     "newlayout",
                 ])?;
-                let kind = self.long(&kind, 51)?;
+                let kind = self.chosen_kind(&kind)?;
                 let at = self.add_chart(sheet, kind, &[left, top, width, height])?;
-                object(Thing::NewDrawing(at))
+                object(Thing::Drawing(at))
             }
             "addchart" => {
                 let [kind, left, top, width, height] =
                     args.bind(["xlcharttype", "left", "top", "width", "height"])?;
-                let kind = self.long(&kind, 51)?;
+                let kind = self.chosen_kind(&kind)?;
                 let at = self.add_chart(sheet, kind, &[left, top, width, height])?;
-                object(Thing::NewDrawing(at))
+                object(Thing::Drawing(at))
             }
             "delete" if only_charts => {
-                for (_, drawing) in self.drawings_on(sheet, true)?.into_iter().rev() {
-                    self.excel_get(&drawing, "delete", &Args::default())?;
+                for (_, chart) in self.charts_on(sheet)?.into_iter().rev() {
+                    self.excel_get(&chart, "delete", &Args::default())?;
                 }
                 Ok(Value::Empty)
             }
-            "addpicture" | "addpicture2" | "addoleobject" | "addmediaobject2" => {
-                self.refuse("use other files (Shapes.AddPicture)")
-            }
-            "addshape" | "addtextbox" | "addline" | "addlabel" | "addconnector"
-            | "addformcontrol" => Err(Fault::with(
-                438,
-                "Macros can only add charts here, not shapes.",
-            )),
             "parent" => object(Thing::Sheet(sheet)),
             _ => no_member(),
         }
     }
 
-    fn add_chart(&mut self, sheet: u32, kind: i32, place: &[Value; 4]) -> Res<usize> {
-        type_of(kind)?;
-        if self.excel.charts.len() >= MAX_CHARTS {
-            return Err(Fault::excel("The macro makes too many charts."));
+    /// Without a type, or with -1, Excel takes the usual one.
+    fn chosen_kind(&mut self, kind: &Value) -> Res<i32> {
+        Ok(match self.long(kind, 51)? {
+            -1 => 51,
+            kind => kind,
+        })
+    }
+
+    /// Makes a chart of the chosen cells and gives its place among the known shapes.
+    pub(super) fn add_chart(&mut self, sheet: u32, number: i32, place: &[Value; 4]) -> Res<usize> {
+        let kind = self.kind_of(number)?;
+        self.excel.book.guard_part(sheet, "objects")?;
+        let all = self.shapes_on(sheet)?;
+        if all.len() >= MAX_CHARTS {
+            return Err(Fault::excel("The sheet has too many charts."));
         }
-        let mut points = [0.0; 4];
-        let selection = self.excel.selection();
-        let used = self.excel.book.sheet(sheet)?.stored_area();
+        let names = (all.len() + 1..).map(|n| format!("Chart {n}"));
+        let is_free = |n: &String| !all.iter().any(|s| s.0.eq_ignore_ascii_case(n));
+        let name = names.into_iter().find(is_free).unwrap_or_default();
         // Without a place, the chart goes next to the cells that are filled.
         let model = self.excel.book.sheet(sheet)?;
+        let used = model.stored_area();
         let usual = [
             used.map_or(50.0, |u| left_of(model, (u.right + 2).min(MAX_COLS - 1))),
             used.map_or(50.0, |u| top_of(model, u.top)),
             360.0,
             216.0,
         ];
+        let mut points = [0.0; 4];
         for ((point, value), usual) in points.iter_mut().zip(place).zip(usual) {
             *point = if value.is_missing() {
                 usual
@@ -311,745 +364,457 @@ impl Machine<'_> {
                 self.points(value)?
             };
         }
-        let count = self.drawings_on(sheet, false)?.len();
-        let mut chart = NewChart {
-            sheet,
-            name: format!("Chart {}", count + 1),
-            kind,
-            series: Vec::new(),
-            categories: None,
-            title: None,
-            x_title: None,
-            y_title: None,
-            legend: None,
-            has_labels: false,
-            place: points,
-            at: None,
-            is_deleted: false,
+        let [left, top, width, height] = points;
+        let source = match self.excel.selection() {
+            selection if selection.sheet == sheet => self.chosen_data(&selection, kind)?,
+            _ => None,
         };
-        // Chosen cells are what a new chart shows.
-        let chosen = selection.first()?;
-        if selection.sheet == sheet {
-            let model = self.excel.book.sheet(sheet)?;
-            let area = if chosen.cells() == 1 {
-                super::range::region(model, chosen)
-            } else {
-                chosen
-            };
-            if area.cells() > 1
-                && model
-                    .stored_area()
-                    .is_some_and(|u| u.intersect(area).is_some())
-                && let Ok((series, categories)) = self.series_of(sheet, &[area], kind)
-            {
-                (chart.series, chart.categories) = (series, categories);
-            }
+        self.place_new_chart(sheet, name, kind, [left, top, width, height], source)
+    }
+
+    fn place_new_chart(
+        &mut self,
+        sheet: u32,
+        name: String,
+        kind: Kind,
+        [left, top, width, height]: [f64; 4],
+        source: Option<String>,
+    ) -> Res<usize> {
+        let model = self.excel.book.sheet(sheet)?;
+        let (row, col, dx, dy) = cell_at(model, left, top);
+        let mut op = json!({
+            "op": "add_chart", "sheet": model.name, "name": name, "type": kind.name,
+            "at": full_name(&model.name, Area::cell(row, col)), "dx": dx, "dy": dy,
+            "width": width.clamp(50.0, 3000.0), "height": height.clamp(50.0, 3000.0),
+            "stacked": kind.stacking != "none",
+        });
+        match source {
+            Some(range) => op["range"] = range.into(),
+            None => op["series"] = json!([]),
         }
-        self.excel.charts.push(chart);
-        let at = self.excel.charts.len() - 1;
-        self.excel.active_chart = Some(Thing::NewChart(at));
-        self.store_chart(at)?;
+        self.excel.book.apply(op)?;
+        let at = self.know_shape(sheet, &name, 1)?;
+        let chart = Thing::Chart(at);
+        self.shape_type(&chart, kind)?;
+        self.excel.bare_charts.push((sheet, name));
+        self.excel.active_chart = Some(chart);
         Ok(at)
     }
 
-    /// The names, labels, and values in a block of cells.
-    fn series_of(
+    /// Chosen cells are what a new chart shows.
+    fn chosen_data(&mut self, selection: &Range, kind: Kind) -> Res<Option<String>> {
+        let sheet = selection.sheet;
+        let chosen = selection.first()?;
+        let model = self.excel.book.sheet(sheet)?;
+        let area = if chosen.cells() == 1 {
+            super::range::region(model, chosen)
+        } else {
+            chosen
+        };
+        let used = model.stored_area().and_then(|u| u.intersect(area));
+        if area.cells() == 1 || used.is_none() {
+            return Ok(None);
+        }
+        let is_usable = self.data_of(sheet, &[area], kind.name, None).is_ok();
+        Ok(match is_usable {
+            true => Some(self.excel.book.name(sheet, area)?),
+            false => None,
+        })
+    }
+
+    /// The names, labels, and values in blocks of cells.
+    pub(super) fn data_of(
         &mut self,
         sheet: u32,
         areas: &[Area],
-        kind: i32,
-    ) -> Res<(Vec<NewSeries>, Option<Range>)> {
-        let is_scatter = type_of(kind)?.0 == "scatter";
+        kind: &str,
+        in_columns: Option<bool>,
+    ) -> Res<ChartData> {
         self.excel.book.calculate();
         let index = self.excel.book.index(sheet)?;
         let used = self.excel.book.sheet(sheet)?.stored_area();
         let areas: Vec<Area> = areas.iter().filter_map(|a| a.intersect(used?)).collect();
-        let data = chart_data::read_block(&self.excel.book.model, index, &areas, is_scatter)
-            .map_err(Fault::excel)?;
-        let range = |m: &mut Self, area: Area| m.excel.new_range(sheet, vec![area], By::Cells);
-        let mut series = Vec::new();
-        for (name, values) in data.series.into_iter().take(50) {
-            series.push(NewSeries {
-                name: name.map(|n| Label::Cell(range(self, n))),
-                values: Some(range(self, values)),
-                color: None,
-            });
-        }
-        Ok((series, data.categories.map(|c| range(self, c))))
+        let model = &self.excel.book.model;
+        chart_data::read_block_by(model, index, &areas, kind == "scatter", in_columns)
+            .map_err(Fault::excel)
     }
 
-    /// Writes the operation that makes a chart again, after everything that was done before.
-    fn store_chart(&mut self, at: usize) -> Res<()> {
-        let chart = self.excel.charts[at].clone();
-        if let Some(old) = self.excel.charts[at].at.take() {
-            self.excel.book.revise(old, |op| *op = Json::Null)?;
+    /// Everything that the file says about a chart.
+    pub(super) fn chart_xml(&mut self, chart: &Thing) -> Res<Element> {
+        let known = self.known_shape(shape_of(chart)?)?;
+        // Long lists of values inside are read each time.
+        self.charge_steps(200)?;
+        self.excel.book.chart(known.sheet, &known.name, known.nth)
+    }
+
+    fn chart_op(&mut self, chart: &Thing, op: &str, mut keys: Json) -> Res<()> {
+        let known = self.known_shape(shape_of(chart)?)?;
+        let sheet = self.excel.book.sheet(known.sheet)?.name.as_str();
+        keys["op"] = op.into();
+        keys["sheet"] = sheet.into();
+        keys["name"] = known.name.into();
+        if known.nth > 1 {
+            keys["nth"] = known.nth.into();
         }
-        if chart.is_deleted {
+        self.excel.book.apply_behind(keys)
+    }
+
+    /// Changes the type, the data, or the title of a chart.
+    pub(super) fn change_chart(&mut self, chart: &Thing, keys: Json) -> Res<()> {
+        self.chart_op(chart, "change_chart", keys)
+    }
+
+    /// Changes a part of a chart.
+    pub(super) fn format_chart(&mut self, chart: &Thing, keys: Json) -> Res<()> {
+        self.chart_op(chart, "format_chart", keys)
+    }
+
+    /// The marks, lines, and stacking of a type, which come after the type itself.
+    fn shape_type(&mut self, chart: &Thing, kind: Kind) -> Res<()> {
+        let mut keys = kind.points().unwrap_or_else(|| json!({}));
+        if kind.stacking == "percent" {
+            keys["stacking"] = kind.stacking.into();
+        }
+        if keys.as_object().is_some_and(|k| k.is_empty()) {
             return Ok(());
         }
-        let mut series = Vec::new();
-        for item in &chart.series {
-            let Some(values) = &item.values else { continue };
-            let mut json = json!({"values": self.excel.book.name(values.sheet, values.first()?)?});
-            match &item.name {
-                Some(Label::Text(text)) => json["name"] = text.as_str().into(),
-                Some(Label::Cell(cell)) => {
-                    json["name"] = self.excel.book.name(cell.sheet, cell.first()?)?.into()
-                }
-                None => {}
-            }
-            if let Some(color) = &item.color {
-                json["color"] = color.as_str().into();
-            }
-            series.push(json);
-        }
-        // Without data there is nothing to draw yet.
-        if series.is_empty() {
+        keys["part"] = "group".into();
+        self.format_chart(chart, keys)
+    }
+
+    pub(super) fn set_chart_type(&mut self, chart: &Thing, number: i32) -> Res<()> {
+        let kind = self.kind_of(number)?;
+        let root = self.chart_xml(chart)?;
+        let area = plots(&root)?;
+        let mut all = area.elements().filter(|e| e.local().ends_with("Chart"));
+        let first = all.next().map(|p| type_number(p, None));
+        let is_one = all.next().is_none();
+        if is_one && first == Some(number) {
             return Ok(());
         }
-        let (kind, is_stacked) = type_of(chart.kind)?;
-        if matches!(kind, "pie" | "doughnut") {
-            series.truncate(1);
-        }
-        let sheet = self.excel.book.sheet(chart.sheet)?;
-        let (row, col, ..) = cell_at(sheet, chart.place[0], chart.place[1]);
-        let mut op = json!({
-            "op": "add_chart", "sheet": sheet.name, "type": kind, "series": series,
-            "at": full_name(&sheet.name, Area::cell(row, col)),
-            "width": chart.place[2].clamp(50.0, 3000.0), "height": chart.place[3].clamp(50.0, 3000.0),
-            "stacked": is_stacked, "labels": chart.has_labels,
-        });
-        if let Some(categories) = &chart.categories {
-            op["categories"] = self
-                .excel
-                .book
-                .name(categories.sheet, categories.first()?)?
-                .into();
-        }
-        for (key, text) in [
-            ("title", &chart.title),
-            ("x_title", &chart.x_title),
-            ("y_title", &chart.y_title),
-        ] {
-            if let Some(text) = text {
-                op[key] = text.as_str().into();
+        let old = match first {
+            Some(first) if is_one && TYPES.iter().any(|t| t.0 == first) => {
+                Some(self.kind_of(first)?.name)
             }
+            _ => None,
+        };
+        if old != Some(kind.name) {
+            self.change_chart(chart, json!({"type": kind.name}))?;
         }
-        if let Some(legend) = chart.legend {
-            op["legend"] = legend.into();
+        let mut keys = kind.points().unwrap_or_else(|| json!({}));
+        if kind.is_stackable() {
+            keys["stacking"] = kind.stacking.into();
         }
-        self.excel.charts[at].at = Some(self.excel.book.note(op));
+        if keys.as_object().is_some_and(|k| !k.is_empty()) {
+            keys["part"] = "group".into();
+            self.format_chart(chart, keys)?;
+        }
         Ok(())
     }
 
-    /// Tells about charts that never got any data.
-    pub fn finish_charts(&mut self) {
-        if self
-            .excel
-            .charts
-            .iter()
-            .any(|c| !c.is_deleted && c.at.is_none())
-        {
-            self.excel.note("A chart without any data was left out.");
-        }
-    }
-
-    fn change_new(&mut self, at: usize, change: impl FnOnce(&mut NewChart)) -> Res<()> {
-        if self.excel.charts[at].is_deleted {
-            return Err(Fault::with(424, "The chart was deleted."));
-        }
-        change(&mut self.excel.charts[at]);
-        self.store_chart(at)
-    }
-
-    fn old_drawing(&mut self, sheet: u32, name: &str, nth: usize) -> Res<Drawing> {
-        let drawings = self.old_drawings(sheet)?;
-        let found = drawings.into_iter().filter(|d| d.name == name).nth(nth - 1);
-        found.ok_or_else(|| Fault::with(424, "The chart or picture was deleted."))
-    }
-
-    pub(super) fn drawing_get(&mut self, sheet: u32, own: &str, nth: usize, name: &str) -> Res {
-        let drawing = self.old_drawing(sheet, own, nth)?;
-        let is_chart = matches!(drawing.kind, DrawingKind::Chart(_));
-        let place = ["left", "top", "width", "height"]
-            .iter()
-            .position(|p| *p == name);
-        if let Some(place) = place {
-            return Ok(Value::Double(
-                place_of(self.excel.book.sheet(sheet)?, &drawing)[place],
-            ));
-        }
-        match name {
-            "" | "name" => Ok(drawing.name.into()),
-            "haschart" => Ok(Value::Bool(is_chart)),
-            "chart" if is_chart => object(Thing::Chart(sheet, own.to_owned(), nth)),
-            "type" => Ok(Value::Long(match drawing.kind {
-                DrawingKind::Chart(_) => 3,
-                DrawingKind::Picture { .. } => 13,
-                _ => 1,
-            })),
-            "visible" => Ok(Value::Bool(true)),
-            "topleftcell" => {
-                let from = drawing.anchor.from;
-                Ok(self.excel.cells(sheet, Area::cell(from.row, from.col)))
-            }
-            "parent" => object(Thing::Sheet(sheet)),
-            "select" | "activate" => {
-                if is_chart {
-                    self.excel.active_chart = Some(Thing::Chart(sheet, own.to_owned(), nth));
-                }
-                Ok(Value::Bool(true))
-            }
-            "delete" => {
-                let on = self.excel.book.sheet(sheet)?.name.clone();
-                self.excel
-                    .book
-                    .apply(json!({"op": "delete_drawing", "sheet": on, "name": own, "nth": nth}))?;
-                if let Some(count) = self.excel.old_drawings.get_mut(&sheet) {
-                    *count -= 1;
-                }
-                Ok(Value::Bool(true))
-            }
-            "copy" | "cut" | "copypicture" => Err(Fault::with(
-                438,
-                "Macros cannot copy charts and pictures here.",
-            )),
-            _ => no_member(),
-        }
-    }
-
-    pub(super) fn drawing_put(
+    /// Shows other cells. "in_columns" says how the series run when the macro does.
+    pub(super) fn set_chart_data(
         &mut self,
-        sheet: u32,
-        own: &str,
-        nth: usize,
-        name: &str,
-        value: Value,
+        chart: &Thing,
+        source: &Range,
+        in_columns: Option<bool>,
     ) -> Res<()> {
-        let place = ["left", "top", "width", "height"]
-            .iter()
-            .position(|p| *p == name);
-        let Some(place) = place else {
-            return match name {
-                "name" | "placement" | "locked" | "lockaspectratio" | "printobject"
-                | "roundedcorners" => {
-                    self.excel
-                        .note("The names and settings of charts and pictures stay as they are.");
-                    Ok(())
-                }
-                "visible" => Err(Fault::with(
-                    438,
-                    "Macros cannot hide charts and pictures here.",
-                )),
-                "onaction" => self.refuse("assign macros (OnAction)"),
-                _ => no_member(),
-            };
-        };
-        let points = self.points(&value)?;
-        let drawing = self.old_drawing(sheet, own, nth)?;
-        let model = self.excel.book.sheet(sheet)?;
-        let mut now = place_of(model, &drawing);
-        now[place] = points;
-        let mut op = json!({"op": "place_drawing", "sheet": model.name, "name": own, "nth": nth});
-        if place < 2 {
-            let (row, col, dx, dy) = cell_at(model, now[0], now[1]);
-            op["at"] = full_name(&model.name, Area::cell(row, col)).into();
-            (op["dx"], op["dy"]) = (dx.into(), dy.into());
-        } else {
-            (op["width"], op["height"]) = (now[2].into(), now[3].into());
+        let root = self.chart_xml(chart)?;
+        let area = plots(&root)?;
+        let number = chart_plots::plot_with(area, 1).map_or(51, |p| type_number(p, None));
+        let was_empty = series_count(area) == 0;
+        let kind = self.kind_of(number)?;
+        let areas = source.all()?;
+        if areas.is_empty() {
+            return Err(Fault::new(5));
         }
-        self.excel.book.apply(op)
+        let data = self.data_of(source.sheet, &areas, kind.name, in_columns)?;
+        // A round chart shows one series.
+        let most = if kind.is_round() { 1 } else { 255 };
+        let mut series = Vec::new();
+        for (name, values) in data.series.iter().take(most) {
+            let mut item = json!({"values": self.excel.book.name(source.sheet, *values)?});
+            if let Some(name) = name {
+                item["name"] = self.excel.book.name(source.sheet, *name)?.into();
+            }
+            series.push(item);
+        }
+        let mut keys = json!({"series": series});
+        if let Some(categories) = data.categories {
+            keys["categories"] = self.excel.book.name(source.sheet, categories)?.into();
+        }
+        // A chart with several types has no type to add the series to.
+        let is_mixed = area
+            .elements()
+            .filter(|e| e.local().ends_with("Chart"))
+            .count()
+            > 1;
+        if is_mixed {
+            keys["type"] = kind.name.into();
+        }
+        self.change_chart(chart, keys)?;
+        if was_empty || is_mixed {
+            self.shape_type(chart, kind)?;
+        }
+        self.show_legend(chart)
     }
 
-    pub(super) fn new_drawing_get(&mut self, at: usize, name: &str) -> Res {
-        let chart = &self.excel.charts[at];
-        if chart.is_deleted {
-            return Err(Fault::with(424, "The chart was deleted."));
+    /// Gives a chart that got its data after it was made a legend, once it has several series.
+    pub(super) fn show_legend(&mut self, chart: &Thing) -> Res<()> {
+        let known = self.known_shape(shape_of(chart)?)?;
+        let own = (known.sheet, known.name);
+        if !self.excel.bare_charts.contains(&own) {
+            return Ok(());
         }
-        let (sheet, place) = (chart.sheet, chart.place);
+        let root = self.chart_xml(chart)?;
+        let area = plots(&root)?;
+        let is_round = area.child("pieChart").is_some() || area.child("doughnutChart").is_some();
+        // Excel gives every chart a legend, which only helps with several series.
+        let least = if is_round { 1 } else { 2 };
+        if series_count(area) < least {
+            return Ok(());
+        }
+        self.settle_legend(chart)?;
+        match root.path(&["chart", "legend"]) {
+            Some(_) => Ok(()),
+            None => self.change_chart(chart, json!({"legend": "bottom"})),
+        }
+    }
+
+    /// Leaves the legend to the macro from now on.
+    pub(super) fn settle_legend(&mut self, chart: &Thing) -> Res<()> {
+        let known = self.known_shape(shape_of(chart)?)?;
+        let own = (known.sheet, known.name);
+        self.excel.bare_charts.retain(|c| *c != own);
+        Ok(())
+    }
+
+    /// ChartObject, or the shape around a chart.
+    pub(super) fn drawing_get(&mut self, at: usize, name: &str, args: &Args) -> Res {
+        let chart = Thing::Chart(at);
         match name {
-            "" | "name" => Ok(chart.name.as_str().into()),
-            "left" => Ok(place[0].into()),
-            "top" => Ok(place[1].into()),
-            "width" => Ok(place[2].into()),
-            "height" => Ok(place[3].into()),
-            "haschart" | "visible" => Ok(Value::Bool(true)),
+            "haschart" => {
+                self.known_shape(at)?;
+                Ok(Value::Bool(true))
+            }
+            "chart" => {
+                self.known_shape(at)?;
+                object(chart)
+            }
             "type" => Ok(Value::Long(3)),
-            "chart" => object(Thing::NewChart(at)),
-            "parent" => object(Thing::Sheet(sheet)),
-            "topleftcell" => {
-                let (row, col, ..) = cell_at(self.excel.book.sheet(sheet)?, place[0], place[1]);
-                Ok(self.excel.cells(sheet, Area::cell(row, col)))
+            "index" => {
+                let sheet = self.known_shape(at)?.sheet;
+                let all = self.charts_on(sheet)?;
+                let own = Thing::Drawing(at);
+                let place = all.iter().position(|c| super::is_same(&c.1, &own));
+                Ok(place.map_or(0, |i| i + 1).into())
+            }
+            "drawingobject" | "oleformat" | "object" | "shaperange" => {
+                self.known_shape(at)?;
+                object(Thing::Drawing(at))
             }
             "select" | "activate" => {
-                self.excel.active_chart = Some(Thing::NewChart(at));
-                Ok(Value::Bool(true))
+                self.excel.active_chart = Some(chart);
+                let sheet = self.known_shape(at)?.sheet;
+                self.choose_shape(Thing::Drawing(at), sheet, args)
             }
             "delete" => {
-                self.change_new(at, |c| c.is_deleted = true)?;
-                self.excel.active_chart = None;
-                Ok(Value::Bool(true))
+                if self
+                    .excel
+                    .active_chart
+                    .as_ref()
+                    .is_some_and(|c| super::is_same(c, &chart))
+                {
+                    self.excel.active_chart = None;
+                }
+                self.shape_get(at, name, args)
             }
-            _ => no_member(),
+            "copypicture" => self.refuse("copy pictures (CopyPicture)"),
+            "format" | "interior" | "border" | "fill" | "line" | "font" => {
+                self.chart_part_get(&part(chart, Part::Area), name, args)
+            }
+            "roundedcorners" | "shadow" => Ok(Value::Bool(false)),
+            "textframe" | "textframe2" | "characters" | "textrange" | "flip" => no_member(),
+            _ => self.shape_get(at, name, args),
         }
     }
 
-    pub(super) fn new_drawing_put(&mut self, at: usize, name: &str, value: Value) -> Res<()> {
+    pub(super) fn drawing_put(&mut self, at: usize, name: &str, value: Value) -> Res<()> {
         match name {
-            "name" => {
-                let name = self.text(&value)?;
-                // The macro finds its chart by this name again.
-                self.excel
-                    .note("The names that macros give to charts are not kept in the file.");
-                self.excel.charts[at].name = name;
+            "roundedcorners" | "shadow" | "locked" | "printobject" | "enabled" => {
+                self.excel.note(LOOKS);
                 Ok(())
             }
-            "left" | "top" | "width" | "height" => {
-                let points = self.points(&value)?;
-                let place = ["left", "top", "width", "height"]
-                    .iter()
-                    .position(|p| *p == name)
-                    .unwrap_or(0);
-                self.change_new(at, |c| c.place[place] = points)
+            "name" => {
+                let known = self.known_shape(at)?;
+                self.shape_put(at, name, value)?;
+                let new = self.known_shape(at)?.name;
+                for bare in &mut self.excel.bare_charts {
+                    if (bare.0, &bare.1) == (known.sheet, &known.name) {
+                        bare.1 = new.clone();
+                    }
+                }
+                Ok(())
             }
-            "placement" | "locked" | "lockaspectratio" | "printobject" | "roundedcorners"
-            | "visible" => Ok(()),
-            "onaction" => self.refuse("assign macros (OnAction)"),
-            _ => no_member(),
-        }
-    }
-
-    fn change_old(&mut self, chart: &Thing, key: &str, value: Json) -> Res<()> {
-        let Thing::Chart(sheet, name, nth) = chart else {
-            return Err(Fault::new(51));
-        };
-        let on = self.excel.book.sheet(*sheet)?.name.clone();
-        let mut op = json!({"op": "change_chart", "sheet": on, "name": name, "nth": nth});
-        op[key] = value;
-        self.excel.book.apply(op)
-    }
-
-    fn old_chart(&mut self, chart: &Thing) -> Res<Chart> {
-        let Thing::Chart(sheet, name, nth) = chart else {
-            return Err(Fault::new(51));
-        };
-        match self.old_drawing(*sheet, name, *nth)?.kind {
-            DrawingKind::Chart(chart) => Ok(*chart),
-            _ => Err(Fault::new(438)),
+            _ => self.shape_put(at, name, value),
         }
     }
 
     pub(super) fn chart_get(&mut self, chart: &Thing, name: &str, args: &Args) -> Res {
-        let new = match chart {
-            Thing::NewChart(at) => Some(*at),
-            _ => None,
-        };
+        let own = |own: Part| object(Thing::ChartPart(Box::new(part(chart.clone(), own))));
+        let at = shape_of(chart)?;
         match name {
-            "charttype" => match new {
-                Some(at) => Ok(Value::Long(self.excel.charts[at].kind)),
-                None => Ok(Value::Long(number_of(&self.old_chart(chart)?))),
-            },
-            "hastitle" => match new {
-                Some(at) => Ok(self.excel.charts[at].title.is_some().into()),
-                None => Ok((!self.old_chart(chart)?.title.is_empty()).into()),
-            },
-            "haslegend" => match new {
-                Some(at) => Ok((self.excel.charts[at].legend != Some("none")).into()),
-                None => Ok(self.old_chart(chart)?.legend.is_some().into()),
-            },
-            "charttitle" => object(Thing::ChartTitle(Box::new(chart.clone()))),
-            "parent" => object(match chart {
-                Thing::Chart(sheet, name, nth) => Thing::Drawing(*sheet, name.clone(), *nth),
-                _ => Thing::NewDrawing(new.unwrap_or(0)),
-            }),
-            "name" => match chart {
-                Thing::Chart(_, name, _) => Ok(name.as_str().into()),
-                _ => Ok(self.excel.charts[new.unwrap_or(0)].name.as_str().into()),
-            },
+            "charttype" => {
+                let root = self.chart_xml(chart)?;
+                let plot = chart_plots::plot_with(plots(&root)?, 1);
+                Ok(Value::Long(plot.map_or(51, |p| type_number(p, None))))
+            }
+            "hastitle" => {
+                let root = self.chart_xml(chart)?;
+                Ok(root.path(&["chart", "title"]).is_some().into())
+            }
+            "haslegend" => {
+                let root = self.chart_xml(chart)?;
+                Ok(root.path(&["chart", "legend"]).is_some().into())
+            }
+            "charttitle" => own(Part::Title),
+            "legend" => own(Part::Legend),
+            "chartarea" => own(Part::Area),
+            "plotarea" => own(Part::Plot),
+            "format" | "border" | "interior" | "fill" | "line" => {
+                self.chart_part_get(&part(chart.clone(), Part::Area), name, args)
+            }
+            "axes" => {
+                if args.is_empty() {
+                    return own(Part::Axes);
+                }
+                let [kind, group] = args.bind(["type", "axisgroup"])?;
+                let axis = self.axis_argument(&kind, &group)?;
+                let root = self.chart_xml(chart)?;
+                if chart_plots::axis_of(plots(&root)?, axis.values, axis.second).is_none() {
+                    return Err(Fault::excel("The chart does not have this axis."));
+                }
+                own(Part::Axis(axis))
+            }
+            "hasaxis" => {
+                let [kind, group] = args.bind(["index1", "index2"])?;
+                let axis = self.axis_argument(&kind, &group)?;
+                let root = self.chart_xml(chart)?;
+                let axis = chart_plots::axis_of(plots(&root)?, axis.values, axis.second);
+                let is_shown =
+                    |a: &Element| !a.child("delete").is_some_and(|d| d.flag("val", true));
+                Ok(axis.is_some_and(is_shown).into())
+            }
+            "seriescollection" | "fullseriescollection" => {
+                let list = part(chart.clone(), Part::SeriesList);
+                match args.is_empty() {
+                    true => object(Thing::ChartPart(Box::new(list))),
+                    false => self.chart_part_get(&list, "item", args),
+                }
+            }
+            "chartgroups" | "columngroups" | "bargroups" | "linegroups" | "areagroups"
+            | "piegroups" | "doughnutgroups" => {
+                let list = part(chart.clone(), Part::Groups);
+                match args.is_empty() {
+                    true => object(Thing::ChartPart(Box::new(list))),
+                    false => self.chart_part_get(&list, "item", args),
+                }
+            }
+            "parent" => object(Thing::Drawing(at)),
+            "name" | "codename" => Ok(self.known_shape(at)?.name.into()),
+            "chartstyle" => {
+                let root = self.chart_xml(chart)?;
+                let style = root.child("style").and_then(|s| s.number("val"));
+                Ok(Value::Long(style.unwrap_or(2.0) as i32))
+            }
+            "plotby" => {
+                let root = self.chart_xml(chart)?;
+                let series = chart_plots::series_of(plots(&root)?, 1);
+                let values =
+                    series.and_then(|s| super::chart_series::reference(s, &["val", "yVal"]));
+                let address = values.as_deref().and_then(|v| v.rsplit('!').next());
+                let area = address.and_then(|a| Area::parse(&a.replace('$', "")));
+                Ok(Value::Long(if area.is_some_and(|a| a.cols() > 1) {
+                    1
+                } else {
+                    2
+                }))
+            }
+            "displayblanksas" => {
+                let root = self.chart_xml(chart)?;
+                let blanks = root
+                    .child("chart")
+                    .and_then(|c| c.child_val("dispBlanksAs"));
+                Ok(Value::Long(match blanks.as_deref() {
+                    Some("zero") => 2,
+                    Some("span") => 3,
+                    _ => 1,
+                }))
+            }
+            "plotvisibleonly" => {
+                let root = self.chart_xml(chart)?;
+                let shown = root.path(&["chart", "plotVisOnly"]);
+                Ok(shown.is_some_and(|s| s.flag("val", true)).into())
+            }
+            "hasdatatable"
+            | "protectcontents"
+            | "protectdata"
+            | "protectselection"
+            | "haspivotfields"
+            | "showallfieldbuttons" => Ok(Value::Bool(false)),
+            "visible" => Ok(Value::Long(-1)),
             "setsourcedata" => {
                 let [source, by] = args.bind(["source", "plotby"])?;
                 let source = self.range_argument(&source)?;
-                if !by.is_missing() {
-                    self.excel.note("Whether a chart shows rows or columns is chosen from the shape of its cells.");
-                }
-                let areas = source.all()?;
-                match new {
-                    Some(at) => {
-                        let kind = self.excel.charts[at].kind;
-                        let (series, categories) = self.series_of(source.sheet, &areas, kind)?;
-                        self.change_new(at, |c| (c.series, c.categories) = (series, categories))?;
-                    }
-                    None => {
-                        let names = areas.iter().map(|a| self.excel.book.name(source.sheet, *a));
-                        let range = names.collect::<Res<Vec<_>>>()?.join(",");
-                        self.change_old(chart, "range", range.into())?;
-                    }
-                }
+                let in_columns = match by.is_missing() {
+                    true => None,
+                    false => Some(self.long(&by, 2)? == 2),
+                };
+                self.set_chart_data(chart, &source, in_columns)?;
                 Ok(Value::Empty)
             }
-            "refresh" | "select" | "deselect" | "cleartomatchstyle" | "applylayout"
-            | "applycharttemplate" => {
-                args.all();
-                Ok(Value::Empty)
-            }
-            "activate" => {
-                self.excel.active_chart = Some(chart.clone());
-                Ok(Value::Empty)
-            }
-            "delete" => match chart {
-                Thing::Chart(sheet, name, nth) => self.drawing_get(*sheet, name, *nth, "delete"),
-                _ => self.new_drawing_get(new.unwrap_or(0), "delete"),
-            },
-            "export" | "exportasfixedformat" | "saveas" => {
-                self.refuse("write other files (Chart.Export)")
-            }
-            "location" => Err(Fault::with(
-                438,
-                "Charts stay on the sheet where they are made here.",
-            )),
-            _ if PARTS.contains(&name) => {
-                self.excel.note(LOOKS);
-                object(Thing::Decoration)
-            }
-            _ => match new {
-                Some(at) => self.new_chart_get(at, name, args),
-                None if matches!(
-                    name,
-                    "seriescollection" | "fullseriescollection" | "axes" | "legend" | "setelement"
-                ) =>
-                {
-                    Err(Fault::with(
-                        438,
-                        "Macros can change the data, type, and title of charts that are in the file, but not their parts.",
-                    ))
-                }
-                None => no_member(),
-            },
-        }
-    }
-
-    fn new_chart_get(&mut self, at: usize, name: &str, args: &Args) -> Res {
-        match name {
-            "legend" => object(Thing::ChartLegend(at)),
-            "seriescollection" | "fullseriescollection" => {
-                if args.is_empty() {
-                    return object(Thing::SeriesList(at));
-                }
-                self.series_list_get(at, "item", args)
-            }
-            "axes" => {
-                let [axis, _] = args.bind(["type", "axisgroup"])?;
-                let axis = self.long(&axis, 1)?;
-                object(Thing::ChartAxis(at, axis))
-            }
-            "applydatalabels" => {
-                args.all();
-                self.change_new(at, |c| c.has_labels = true)?;
-                Ok(Value::Empty)
-            }
+            "chartwizard" => self.chart_wizard(chart, args),
             "setelement" => {
                 let [element] = args.bind(["element"])?;
                 let element = self.long(&element, 0)?;
-                self.change_new(at, |c| match element {
-                    0 => c.title = None,
-                    1 | 2 => c.title = Some(c.title.take().unwrap_or_else(|| "Chart Title".into())),
-                    100 => c.legend = Some("none"),
-                    101 | 105 => c.legend = Some("right"),
-                    102 => c.legend = Some("top"),
-                    103 | 106 => c.legend = Some("left"),
-                    104 => c.legend = Some("bottom"),
-                    200 => c.has_labels = false,
-                    201..=211 => c.has_labels = true,
-                    300 => c.x_title = None,
-                    301 => {
-                        c.x_title = Some(c.x_title.take().unwrap_or_else(|| "Axis Title".into()))
-                    }
-                    306 => c.y_title = None,
-                    307..=310 => {
-                        c.y_title = Some(c.y_title.take().unwrap_or_else(|| "Axis Title".into()))
-                    }
-                    _ => {}
-                })?;
+                self.set_element(chart, element)?;
                 Ok(Value::Empty)
             }
-            _ => no_member(),
-        }
-    }
-
-    pub(super) fn chart_put(&mut self, chart: &Thing, name: &str, value: Value) -> Res<()> {
-        let new = match chart {
-            Thing::NewChart(at) => Some(*at),
-            _ => None,
-        };
-        match (name, new) {
-            ("charttype", new) => {
-                let kind = self.long(&value, 51)?;
-                let known = type_of(kind)?.0;
-                match new {
-                    Some(at) => self.change_new(at, |c| c.kind = kind),
-                    None => self.change_old(chart, "type", known.into()),
-                }
-            }
-            ("hastitle", new) => {
-                let has_title = self.truth(&value, false)?;
-                match new {
-                    Some(at) => self.change_new(at, |c| {
-                        c.title = has_title
-                            .then(|| c.title.take().unwrap_or_else(|| "Chart Title".into()));
-                    }),
-                    None if has_title => Ok(()),
-                    None => self.change_old(chart, "title", Json::Null),
-                }
-            }
-            ("haslegend", Some(at)) => {
-                let has_legend = self.truth(&value, false)?;
-                self.change_new(at, |c| {
-                    c.legend = Some(if has_legend { "right" } else { "none" })
-                })
-            }
-            ("haslegend", None) => Err(Fault::with(
-                438,
-                "Macros cannot change the legend of a chart in the file.",
-            )),
-            ("name", Some(at)) => self.new_drawing_put(at, name, value),
-            (
-                "chartstyle" | "chartcolor" | "displayblanksas" | "plotvisibleonly"
-                | "hasdatatable",
-                _,
-            ) => {
-                self.excel.note(LOOKS);
-                Ok(())
-            }
-            _ => no_member(),
-        }
-    }
-
-    pub(super) fn chart_title_get(&mut self, chart: &Thing, name: &str) -> Res {
-        match name {
-            "" | "text" | "caption" => match chart {
-                Thing::NewChart(at) => Ok(self.excel.charts[*at]
-                    .title
-                    .clone()
-                    .unwrap_or_default()
-                    .into()),
-                chart => Ok(self.old_chart(chart)?.title.into()),
-            },
-            "characters" => object(Thing::ChartTitle(Box::new(chart.clone()))),
-            _ if PARTS.contains(&name) => {
-                self.excel.note(LOOKS);
-                object(Thing::Decoration)
-            }
-            _ => no_member(),
-        }
-    }
-
-    pub(super) fn chart_title_put(&mut self, chart: &Thing, name: &str, value: Value) -> Res<()> {
-        match name {
-            "" | "text" | "caption" | "formula" => {
-                let text = self.text(&value)?;
-                match chart {
-                    Thing::NewChart(at) => self.change_new(*at, |c| c.title = Some(text)),
-                    chart => self.change_old(chart, "title", text.into()),
-                }
-            }
-            "position" | "left" | "top" | "includeinlayout" => {
-                self.excel.note(LOOKS);
-                Ok(())
-            }
-            _ => no_member(),
-        }
-    }
-
-    /// Asks a legend, an axis, or the title of an axis for a member.
-    pub(super) fn chart_part_get(&mut self, part: &Thing, name: &str) -> Res {
-        match (part, name) {
-            (Thing::ChartAxis(at, axis), "axistitle") => object(Thing::AxisTitle(*at, *axis)),
-            (Thing::AxisTitle(at, axis), "" | "text" | "caption") => {
-                let chart = &self.excel.charts[*at];
-                let title = if *axis == 2 {
-                    &chart.y_title
-                } else {
-                    &chart.x_title
-                };
-                Ok(title.clone().unwrap_or_default().into())
-            }
-            (Thing::AxisTitle(..), "characters") => object(part.clone()),
-            (Thing::ChartLegend(at), "delete") => {
-                self.change_new(*at, |c| c.legend = Some("none"))?;
-                Ok(Value::Empty)
-            }
-            (_, "select") => Ok(Value::Empty),
-            _ if PARTS.contains(&name) => {
-                self.excel.note(LOOKS);
-                object(Thing::Decoration)
-            }
-            _ => no_member(),
-        }
-    }
-
-    pub(super) fn chart_legend_put(&mut self, at: usize, name: &str, value: Value) -> Res<()> {
-        match name {
-            "position" => {
-                let place = legend_of(self.long(&value, -4152)?);
-                self.change_new(at, |c| c.legend = Some(place))
-            }
-            "includeinlayout" | "left" | "top" | "width" | "height" => {
-                self.excel.note(LOOKS);
-                Ok(())
-            }
-            _ => no_member(),
-        }
-    }
-
-    pub(super) fn chart_axis_put(
-        &mut self,
-        at: usize,
-        axis: i32,
-        name: &str,
-        value: Value,
-    ) -> Res<()> {
-        match name {
-            "hastitle" => {
-                let has_title = self.truth(&value, false)?;
-                self.change_new(at, |c| {
-                    let title = if axis == 2 {
-                        &mut c.y_title
-                    } else {
-                        &mut c.x_title
-                    };
-                    *title = has_title.then(|| title.take().unwrap_or_else(|| "Axis Title".into()));
-                })
-            }
-            "minimumscale" | "maximumscale" | "minimumscaleisauto" | "maximumscaleisauto"
-            | "majorunit" | "minorunit" | "hasmajorgridlines" | "hasminorgridlines"
-            | "ticklabelposition" | "majortickmark" | "minortickmark" | "reverseplotorder"
-            | "crosses" | "crossesat" | "categorytype" | "ticklabelspacing" | "scaletype" => {
-                self.excel
-                    .note("The scales and lines of axes were left as they are.");
-                Ok(())
-            }
-            _ => no_member(),
-        }
-    }
-
-    pub(super) fn axis_title_put(
-        &mut self,
-        at: usize,
-        axis: i32,
-        name: &str,
-        value: Value,
-    ) -> Res<()> {
-        match name {
-            "" | "text" | "caption" => {
-                let text = self.text(&value)?;
-                self.change_new(at, |c| {
-                    *(if axis == 2 {
-                        &mut c.y_title
-                    } else {
-                        &mut c.x_title
-                    }) = Some(text);
-                })
-            }
-            "orientation" | "position" => {
-                self.excel.note(LOOKS);
-                Ok(())
-            }
-            _ => no_member(),
-        }
-    }
-
-    pub(super) fn series_list_get(&mut self, at: usize, name: &str, args: &Args) -> Res {
-        match name {
-            "count" => Ok(self.excel.charts[at].series.len().into()),
-            "" | "item" => {
-                let [index] = args.bind(["index"])?;
-                let index = self.plain(index)?;
-                let count = self.excel.charts[at].series.len();
-                let found = match &index {
-                    Value::Text(text) => {
-                        let mut found = None;
-                        for nth in 0..count {
-                            let name = self.series_get(at, nth, "name")?;
-                            if to_text(&name)?.eq_ignore_ascii_case(text) {
-                                found = Some(nth);
-                                break;
-                            }
-                        }
-                        found
-                    }
-                    index => usize::try_from(to_long(index)? - 1)
-                        .ok()
-                        .filter(|i| *i < count),
-                };
-                object(Thing::Series(
-                    at,
-                    found.ok_or_else(|| Fault::with(9, "The chart has no such series."))?,
-                ))
-            }
-            "newseries" => {
-                let count = self.excel.charts[at].series.len();
-                if count >= 50 {
-                    return Err(Fault::excel("A chart can show 50 series."));
-                }
-                self.excel.charts[at].series.push(NewSeries::default());
-                object(Thing::Series(at, count))
-            }
-            "add" => {
-                let [source, ..] = args.bind([
-                    "source",
-                    "rowcol",
-                    "serieslabels",
-                    "categorylabels",
-                    "replace",
-                ])?;
-                let source = self.range_argument(&source)?;
-                let kind = self.excel.charts[at].kind;
-                let (series, _) = self.series_of(source.sheet, &source.all()?, kind)?;
-                self.change_new(at, |c| {
-                    c.series.extend(series);
-                    c.series.truncate(50);
-                })?;
-                Ok(Value::Empty)
-            }
-            _ => no_member(),
-        }
-    }
-
-    pub(super) fn series_get(&mut self, at: usize, nth: usize, name: &str) -> Res {
-        let series = self.excel.charts[at].series.get(nth).cloned();
-        let series = series.ok_or_else(|| Fault::with(424, "The series was deleted."))?;
-        match name {
-            "" | "name" => match &series.name {
-                Some(Label::Text(text)) => Ok(text.as_str().into()),
-                Some(Label::Cell(cell)) => {
-                    let area = cell.first()?;
-                    self.cell_value(cell.sheet, area.top, area.left, false)
-                }
-                None => Ok(format!("Series{}", nth + 1).into()),
-            },
-            "values" => match &series.values {
-                Some(range) => {
-                    self.excel_get(&Thing::Range(range.clone()), "value", &Args::default())
-                }
-                None => Ok(Value::Empty),
-            },
-            // The color of a series is reached through several of these.
-            "format" | "fill" | "line" | "forecolor" | "interior" | "border" => {
-                object(Thing::Series(at, nth))
-            }
-            "hasdatalabels" => Ok(self.excel.charts[at].has_labels.into()),
             "applydatalabels" => {
-                self.change_new(at, |c| c.has_labels = true)?;
+                let root = self.chart_xml(chart)?;
+                for nth in 1..=series_count(plots(&root)?) {
+                    let series = part(chart.clone(), Part::Series(nth));
+                    self.chart_part_get(&series, name, args)?;
+                }
                 Ok(Value::Empty)
             }
-            "delete" => {
-                self.change_new(at, |c| {
-                    c.series.remove(nth);
-                })?;
+            "refresh" | "deselect" | "cleartomatchstyle" => Ok(Value::Empty),
+            "applylayout" | "applycharttemplate" | "setdefaultchart" => {
+                args.all();
+                self.excel
+                    .note("Layouts of charts were left out. The parts that a macro names are set.");
                 Ok(Value::Empty)
             }
-            "select" | "solid" => Ok(Value::Empty),
-            _ if PARTS.contains(&name) => {
+            "activate" | "select" => {
+                self.excel.active_chart = Some(chart.clone());
+                let sheet = self.known_shape(at)?.sheet;
+                let area = Thing::ChartPart(Box::new(part(chart.clone(), Part::Area)));
+                self.choose_shape(area, sheet, &Args::default())
+            }
+            "delete" => self.drawing_get(at, "delete", args),
+            "export"
+            | "exportasfixedformat"
+            | "saveas"
+            | "savecharttemplate"
+            | "printout"
+            | "printpreview" => self.refuse(&format!("write other files or print (Chart.{name})")),
+            "copypicture" => self.refuse("copy pictures (CopyPicture)"),
+            "copy" | "move" | "paste" => Err(Fault::with(
+                438,
+                "A chart has no sheet of its own here. Copy its ChartObject and paste it with Worksheet.Paste.",
+            )),
+            "location" => self.move_chart(chart, args),
+            "walls" | "floor" | "datatable" | "chartcolor" | "backwall" | "sidewall" => {
                 self.excel.note(LOOKS);
                 object(Thing::Decoration)
             }
@@ -1057,75 +822,102 @@ impl Machine<'_> {
         }
     }
 
-    pub(super) fn series_put(
+    pub(super) fn chart_put(
         &mut self,
-        at: usize,
-        nth: usize,
+        chart: &Thing,
         name: &str,
+        args: &Args,
         value: Value,
     ) -> Res<()> {
-        if nth >= self.excel.charts[at].series.len() {
-            return Err(Fault::with(424, "The series was deleted."));
-        }
         match name {
-            "name" => {
-                let name = match self.source(&value)? {
-                    Some(cell) => Label::Cell(cell),
-                    None => Label::Text(self.text(&value)?),
-                };
-                self.change_new(at, |c| c.series[nth].name = Some(name))
-            }
-            "values" | "xvalues" => {
-                let source = self.source(&value)?;
-                let source = source.ok_or_else(|| {
-                    Fault::excel("A chart takes its values from cells here, not from a list.")
-                })?;
-                self.change_new(at, |c| {
-                    if name == "values" {
-                        c.series[nth].values = Some(source);
-                    } else {
-                        c.categories = Some(source);
-                    }
-                })
-            }
-            "color" | "rgb" => {
-                let color = color_text(&self.plain(value)?)?;
-                self.change_new(at, |c| c.series[nth].color = Some(color))
-            }
-            "hasdatalabels" => {
-                let has_labels = self.truth(&value, false)?;
-                self.change_new(at, |c| c.has_labels = has_labels)
-            }
             "charttype" => {
-                let kind = self.long(&value, 51)?;
-                let own = self.excel.charts[at].kind;
-                if self.excel.charts[at].series.len() == 1 || type_of(kind)?.0 == type_of(own)?.0 {
-                    return self.change_new(at, |c| c.kind = kind);
-                }
-                Err(Fault::with(
-                    438,
-                    "All series of a chart have the same type here.",
-                ))
+                let number = self.long(&value, 51)?;
+                self.set_chart_type(chart, number)
             }
-            "axisgroup" => {
-                if self.long(&value, 1)? == 1 {
+            "hastitle" => {
+                let is_on = self.truth(&value, false)?;
+                let root = self.chart_xml(chart)?;
+                match (is_on, root.path(&["chart", "title"]).is_some()) {
+                    (true, false) => self.change_chart(chart, json!({"title": "Chart Title"})),
+                    (false, _) => self.change_chart(chart, json!({"title": null})),
+                    _ => Ok(()),
+                }
+            }
+            "haslegend" => {
+                let is_on = self.truth(&value, false)?;
+                self.settle_legend(chart)?;
+                let root = self.chart_xml(chart)?;
+                match (is_on, root.path(&["chart", "legend"]).is_some()) {
+                    (true, false) => self.change_chart(chart, json!({"legend": "right"})),
+                    (false, true) => self.change_chart(chart, json!({"legend": "none"})),
+                    _ => Ok(()),
+                }
+            }
+            "hasaxis" => {
+                let [kind, group] = args.bind(["index1", "index2"])?;
+                let axis = self.axis_argument(&kind, &group)?;
+                let is_on = self.truth(&value, false)?;
+                let root = self.chart_xml(chart)?;
+                let has = chart_plots::axis_of(plots(&root)?, axis.values, axis.second).is_some();
+                if !has && !is_on {
                     return Ok(());
                 }
-                Err(Fault::with(438, "Charts have one axis for values here."))
+                if !has {
+                    return Err(Fault::excel(
+                        "Put a series on the second axis first, with Series.AxisGroup = xlSecondary.",
+                    ));
+                }
+                let mut keys = Part::Axis(axis).keys();
+                keys["hidden"] = (!is_on).into();
+                self.format_chart(chart, keys)
             }
-            "markerstyle"
-            | "markersize"
-            | "markerbackgroundcolor"
-            | "markerforegroundcolor"
-            | "smooth"
-            | "weight"
-            | "visible"
-            | "transparency"
-            | "explosion"
-            | "gapwidth"
-            | "overlap"
-            | "colorindex"
-            | "linestyle" => {
+            "chartstyle" => {
+                let style = self.long(&value, 2)?;
+                self.excel.note(
+                    "Styles of charts are kept in the file, but the chart keeps its colors here.",
+                );
+                match style {
+                    1..=48 => self.format_chart(chart, json!({"part": "chart", "style": style})),
+                    _ => Ok(()),
+                }
+            }
+            "plotby" => {
+                let in_columns = self.long(&value, 2)? == 2;
+                let source = self.chart_source(chart)?;
+                self.set_chart_data(chart, &source, Some(in_columns))
+            }
+            "displayblanksas" => {
+                let blanks = match self.long(&value, 1)? {
+                    2 => "zero",
+                    3 => "span",
+                    _ => "gap",
+                };
+                self.format_chart(chart, json!({"part": "chart", "blanks": blanks}))
+            }
+            "plotvisibleonly" => {
+                let is_on = self.truth(&value, true)?;
+                self.format_chart(chart, json!({"part": "chart", "hidden_cells": !is_on}))
+            }
+            "name" => self.drawing_put(shape_of(chart)?, name, value),
+            "visible" => self.drawing_put(shape_of(chart)?, name, value),
+            "hasdatatable"
+            | "chartcolor"
+            | "barshape"
+            | "rotation"
+            | "elevation"
+            | "perspective"
+            | "rightangleaxes"
+            | "autoscaling"
+            | "heightpercent"
+            | "depthpercent"
+            | "gapdepth"
+            | "showallfieldbuttons"
+            | "showaxisfieldbuttons"
+            | "showlegendfieldbuttons"
+            | "showvaluefieldbuttons"
+            | "showreportfilterfieldbuttons"
+            | "showexpandcollapseentirefieldbuttons"
+            | "showdatalabelsovermaximum" => {
                 self.excel.note(LOOKS);
                 Ok(())
             }
@@ -1133,18 +925,268 @@ impl Machine<'_> {
         }
     }
 
-    /// The cells that a value names: a range, or a text such as `=Data!$B$1:$B$5`.
-    fn source(&mut self, value: &Value) -> Res<Option<Range>> {
-        if matches!(value, Value::Object(_)) {
-            return self.range_argument(value).map(Some);
+    /// The block of cells that a chart shows now.
+    fn chart_source(&mut self, chart: &Thing) -> Res<Range> {
+        self.excel.book.refresh()?;
+        let at = shape_of(chart)?;
+        let DrawingKind::Chart(shown) = self.drawing_of(at)?.kind else {
+            return Err(Fault::new(438));
+        };
+        let blocks = chart_data::blocks_of(&self.excel.book.model, &shown);
+        let (sheet, areas) = blocks.ok_or_else(|| {
+            Fault::excel("The data of this chart is not in one block. Use Chart.SetSourceData.")
+        })?;
+        let sheet = self.excel.book.id(sheet);
+        Ok(self.excel.new_range(sheet, areas, By::Cells))
+    }
+
+    pub(super) fn axis_argument(&mut self, kind: &Value, group: &Value) -> Res<Axis> {
+        let kind = self.long(kind, 1)?;
+        let group = self.long(group, 1)?;
+        if !(1..=2).contains(&kind) {
+            return Err(Fault::excel("The chart does not have this axis."));
         }
-        let Value::Text(text) = value else {
-            return Ok(None);
+        Ok(Axis {
+            values: kind == 2,
+            second: group == 2,
+        })
+    }
+
+    /// A chart goes to another sheet as a copy, and the first one is deleted.
+    fn move_chart(&mut self, chart: &Thing, args: &Args) -> Res {
+        let [place, name] = args.bind(["where", "name"])?;
+        let at = shape_of(chart)?;
+        let source = self.known_shape(at)?.sheet;
+        let target = if self.long(&place, 2)? == 1 {
+            let position = self.excel.book.index(source)?;
+            let name = match name.is_missing() {
+                true => None,
+                false => Some(self.text(&name)?),
+            };
+            self.add_sheet_for_chart(name, position)?
+        } else {
+            let name = self.text(&name)?;
+            let index = self.excel.book.model.sheet_index(&name);
+            let index =
+                index.ok_or_else(|| Fault::with(9, format!("There is no sheet \"{name}\".")))?;
+            self.excel.book.id(index)
         };
-        let Some(address) = text.strip_prefix('=') else {
-            return Ok(None);
+        if source == target {
+            return object(chart.clone());
+        }
+        self.settle_legend(chart)?;
+        let [left, top, ..] = self.shape_place(at)?;
+        let (row, col, ..) = cell_at(self.excel.book.sheet(target)?, left, top);
+        let copy = self.copy_shape(at, Some((target, Area::cell(row, col))))?;
+        self.shape_get(at, "delete", &Args::default())?;
+        let Value::Object(copy) = &copy else {
+            return Err(Fault::new(51));
         };
-        let found = self.sheet_range(self.excel.active, address)?;
-        self.range_argument(&found).map(Some)
+        let Some(Thing::Drawing(copy)) = copy.as_excel() else {
+            return Err(Fault::new(51));
+        };
+        let chart = Thing::Chart(*copy);
+        self.show_sheet(target);
+        self.excel.active_chart = Some(chart.clone());
+        // A sheet that was only made for the chart goes with it.
+        let own = self.excel.chart_sheets.iter().position(|id| *id == source);
+        if let Some(own) = own {
+            let model = self.excel.book.sheet(source)?;
+            if model.stored_area().is_none() && model.drawings.is_empty() {
+                self.excel.book.delete_sheet(source)?;
+                self.excel.chart_sheets.remove(own);
+            }
+        }
+        object(chart)
+    }
+
+    /// A sheet with cells for a chart that would have a sheet of its own in Excel.
+    fn add_sheet_for_chart(&mut self, name: Option<String>, position: usize) -> Res<u32> {
+        let name = name.unwrap_or_else(|| self.free_name("Chart"));
+        let sheet = self.excel.book.add_sheet(&name, position)?;
+        self.excel.chart_sheets.push(sheet);
+        self.show_sheet(sheet);
+        self.excel.note(
+            "A chart cannot fill a whole sheet here, so it was put on a new sheet with cells.",
+        );
+        Ok(sheet)
+    }
+
+    /// Charts.Add, with a chart of the cells that were chosen before.
+    pub(super) fn add_chart_sheet(&mut self, position: usize) -> Res {
+        let kind = self.kind_of(51)?;
+        let selection = self.excel.selection();
+        let source = self.chosen_data(&selection, kind)?;
+        let sheet = self.add_sheet_for_chart(None, position)?;
+        let place = [20.0, 20.0, 640.0, 400.0];
+        let at = self.place_new_chart(sheet, "Chart 1".into(), kind, place, source)?;
+        object(Thing::Chart(at))
+    }
+
+    /// The way in which macros from before Excel 97 set up a chart.
+    fn chart_wizard(&mut self, chart: &Thing, args: &Args) -> Res {
+        let [
+            source,
+            gallery,
+            _,
+            by,
+            _,
+            _,
+            legend,
+            title,
+            x_title,
+            y_title,
+            _,
+        ] = args.bind([
+            "source",
+            "gallery",
+            "format",
+            "plotby",
+            "categorylabels",
+            "serieslabels",
+            "haslegend",
+            "title",
+            "categorytitle",
+            "valuetitle",
+            "extratitle",
+        ])?;
+        if !gallery.is_missing() {
+            let number = self.long(&gallery, 51)?;
+            // Columns and bars have other numbers here than as a type.
+            let number = match number {
+                3 => 51,
+                2 => 57,
+                number => number,
+            };
+            self.set_chart_type(chart, number)?;
+        }
+        if !source.is_missing() {
+            let source = self.range_argument(&source)?;
+            let in_columns = match by.is_missing() {
+                true => None,
+                false => Some(self.long(&by, 2)? == 2),
+            };
+            self.set_chart_data(chart, &source, in_columns)?;
+        }
+        if !legend.is_missing() {
+            self.chart_put(chart, "haslegend", &Args::default(), legend)?;
+        }
+        let mut keys = json!({});
+        for (key, text) in [("title", title), ("x_title", x_title), ("y_title", y_title)] {
+            if !text.is_missing() {
+                keys[key] = self.text(&text)?.into();
+            }
+        }
+        if keys.as_object().is_some_and(|k| !k.is_empty()) {
+            self.change_chart(chart, keys)?;
+        }
+        Ok(Value::Empty)
+    }
+
+    /// The buttons of the ribbon for the parts of a chart, by their number.
+    fn set_element(&mut self, chart: &Thing, element: i32) -> Res<()> {
+        let axis = |values, second| Axis { values, second };
+        match element {
+            0 => self.change_chart(chart, json!({"title": null})),
+            1 | 2 => {
+                self.chart_put(chart, "hastitle", &Args::default(), true.into())?;
+                self.format_chart(chart, json!({"part": "title", "overlay": element == 1}))
+            }
+            100..=106 => {
+                self.settle_legend(chart)?;
+                let place = match element {
+                    100 => "none",
+                    102 => "top",
+                    103 | 106 => "left",
+                    104 => "bottom",
+                    _ => "right",
+                };
+                let keys = json!({"part": "legend", "place": place});
+                self.format_chart(chart, keys)?;
+                match element {
+                    105 | 106 => {
+                        self.format_chart(chart, json!({"part": "legend", "overlay": true}))
+                    }
+                    _ => Ok(()),
+                }
+            }
+            200..=211 => self.label_all(chart, element),
+            300..=323 => {
+                let (group, way) = ((element - 300) / 6, (element - 300) % 6);
+                let axis = axis(group % 2 == 1, group >= 2);
+                let title = part(chart.clone(), Part::Axis(axis));
+                let has_title: Value = (way != 0).into();
+                self.chart_part_put(&title, "hastitle", has_title)?;
+                let rotation = match way {
+                    3 => 90,
+                    5 => 0,
+                    4 => {
+                        self.excel.note(LOOKS);
+                        90
+                    }
+                    _ => return Ok(()),
+                };
+                let mut keys = Part::AxisTitle(axis).keys();
+                keys["rotation"] = rotation.into();
+                self.format_chart(chart, keys)
+            }
+            328..=343 => {
+                let (group, way) = ((element - 328) / 4, (element - 328) % 4);
+                let axis = axis(group % 2 == 0, group >= 2);
+                let mut keys = Part::Axis(axis).keys();
+                keys["gridlines"] = (way >= 2).into();
+                keys["minor_gridlines"] = (way % 2 == 1).into();
+                self.format_chart(chart, keys)
+            }
+            348..=351 | 358..=361 => {
+                let axis = axis(false, element >= 358);
+                let mut keys = Part::Axis(axis).keys();
+                match (element - 348) % 10 {
+                    0 => keys["hidden"] = true.into(),
+                    1 => keys["hidden"] = false.into(),
+                    2 => keys["tick_labels"] = "none".into(),
+                    _ => keys["reversed"] = true.into(),
+                }
+                self.format_chart(chart, keys)
+            }
+            352..=357 | 362..=367 => {
+                let axis = axis(true, element >= 362);
+                let mut keys = Part::Axis(axis).keys();
+                match (element - 352) % 10 {
+                    0 => keys["hidden"] = true.into(),
+                    1 => keys["hidden"] = false.into(),
+                    // A format with commas behind it shows thousands and more.
+                    2 => keys["number_format"] = "#,##0,".into(),
+                    3 => keys["number_format"] = "#,##0,,".into(),
+                    4 => keys["number_format"] = "#,##0,,,".into(),
+                    _ => keys["log"] = 10.into(),
+                }
+                self.format_chart(chart, keys)
+            }
+            600..=604 => {
+                let root = self.chart_xml(chart)?;
+                for nth in 1..=series_count(plots(&root)?) {
+                    self.trend_element(chart, nth, element)?;
+                }
+                Ok(())
+            }
+            1000 | 1001 => {
+                let fill = if element == 1000 { "none" } else { "#F2F2F2" };
+                self.format_chart(chart, json!({"part": "plot_area", "fill": fill}))
+            }
+            500 | 700 | 800 | 900 | 1100 | 1200 => Ok(()),
+            _ => {
+                self.excel.note(LOOKS);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The place of a chart among the known shapes.
+pub(super) fn shape_of(chart: &Thing) -> Res<usize> {
+    match chart {
+        Thing::Chart(at) => Ok(*at),
+        _ => Err(Fault::new(51)),
     }
 }

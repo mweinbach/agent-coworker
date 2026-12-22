@@ -34,7 +34,7 @@ Open the file and choose **Edit**. Changes stay in the editor until you save the
 - Play a video or sound in the editor and pause it to set a bookmark there in the panel. An animation can start at a bookmark: choose it under **Start**. For a video, **Use this moment as the picture** makes that frame the picture that shows until it plays. **Add captions** takes a WebVTT file (`.vtt`), one for each language. In a slide show, press C to change the language of the captions or to turn them off.
 - Videos that are online do not play here. Cowork names the address and opens it in your browser only when you ask. Linked files play only from inside this workspace.
 - Chart data, theme colors and fonts, crops, and alternative text are changed through the agent. An animation that has no name here plays by the steps in the file and stays as it is.
-- Playing video and sound uses what the system has: AVFoundation on macOS, Media Foundation on Windows, and GStreamer on Linux. On Linux, the `.deb` brings the GStreamer packages it needs, and the AppImage has its own GStreamer for MP4 (H.264, H.265, and AAC), WebM, MP3, and WAV files. Windows N editions need the Media Feature Pack. When a player or a codec is missing, the slide keeps the picture that stands for the video, and a message says what to install.
+- Playing video and sound uses what the system has: AVFoundation on macOS, Media Foundation on Windows, and GStreamer on Linux. On Linux, the `.deb` brings the GStreamer packages it needs, and the AppImage uses what is installed. A release can put its own GStreamer into the AppImage, for MP4 (H.264, H.265, and AAC), WebM, MP3, and WAV files (see the [bundling guide](../bundling-guide.md)). Windows N editions need the Media Feature Pack. When a player or a codec is missing, the slide keeps the picture that stands for the video, and a message says what to install.
 - Files over 28 MB and digitally signed files can be viewed but not edited. Any change would break the signature, so remove it in Word or PowerPoint first.
 - Cowork keeps the other contents of the Office file as they were, including parts that it does not draw. An edit that it cannot make is refused with a reason. In Word documents, use the original application to move graphics or to change text boxes, protected controls, and dynamic fields.
 
@@ -72,7 +72,7 @@ There is no separate edit mode. Select cells and change them. Every change is sa
 - **Format:** The toolbar has number formats, decimals, bold, italic, underline, colors, alignment, wrapping, merging, borders, and a sum. These need an Excel file. With several cells selected, the sum goes into the first empty cell after the numbers.
 - **Rows, columns, and sheets:** Right-click cells or headings to insert, delete, hide, or sort, and to freeze rows and columns. Drag the edge of a heading to resize it, or double-click the edge to fit it. Right-click a sheet tab to rename or delete the sheet.
 - **Find and replace:** Cmd/Ctrl+F finds text in what the cells of the sheet show and in their formulas. Enter goes to the next match and Shift+Enter to the one before.
-- **Macros:** In a workbook with macros, **Macros** in the toolbar lists them, shows their code, and runs one. See [Run a macro](#run-a-macro).
+- **Macros:** In a workbook with macros, **Macros** in the toolbar lists them, shows their code, and runs one. See [Run a macro](#run-a-macro) and [Turn on macros](#turn-on-macros).
 - **Undo:** Undo and redo cover up to 100 changes since you opened the file, also after they are saved. For very large files it can be fewer, but always at least the last one.
 - **Ask agent** adds the sheet name, cell addresses, and values to your chat draft. Review the draft before sending. Large selections include a notice when the values are cut short.
 
@@ -92,13 +92,28 @@ Cowork opens `.xls` (also from Excel 5 and 95), `.xlsb`, and `.ods` files by con
 
 ### Run a macro
 
-Cowork runs VBA macros with its own interpreter, so Excel is not needed. A macro never starts by itself, also not when a file is opened, changed, or saved. Choose **Macros** in the toolbar and **Run**, or click a button on the sheet that has a macro. Cowork asks first and names the macro and the file.
+Cowork runs VBA macros with its own interpreter, so Excel is not needed. No macro starts by itself when you open, change, or save a file, unless you [turned macros on](#turn-on-macros) for that open workbook. Choose **Macros** in the toolbar and **Run**, or click a button on the sheet that has a macro. Cowork asks first and names the macro and the file.
 
 - Messages and questions of the macro are shown in the app, and so is what it prints with `Debug.Print`. **Stop** ends it.
+- A form of the macro opens as a window over the sheet, with its text boxes, lists, check boxes, tabs, and buttons. You can move it, and use it with the mouse or the keyboard as in Excel. When the macro does not wait for the form, you can use the sheet beside it. A control from another maker shows only a box with its name, and Cowork never loads the code for it.
 - The macro works on a copy. When it finishes, all its changes are saved as one change that a single undo takes back. When it fails or is stopped, nothing changes, and a message names the module, the line, and the reason.
 - A macro can use its own workbook only. Files, other workbooks, programs, the network, the registry, the environment, `Declare` calls, and every `CreateObject` class except `Scripting.Dictionary` are refused with an error that says so. Time, steps, memory, call depth, and output are limited.
-- The VBA language and the usual objects of Excel work: ranges, formats, sorting, filters, find and replace, names, tables, sheets, and charts. Forms, pivot tables, shapes, comments, and events do not. The error names what is missing.
-- Macros in `.xls`, `.xlsb`, and `.xla` files work the same way. What they change goes into the new file when you save.
+- The VBA language and the usual objects of Excel work: ranges, formats, sorting, filters, find and replace, subtotals, outlines, names, tables, sheets, charts, pivot tables, notes, shapes, validation, protection, links, and page setup. The error names what is missing. These do not work: radar, surface, bubble, and stock charts, error bars, pictures, slicers, and form controls that a macro adds, grouped shapes, `AddressOf`, and regular expressions with back-references.
+- A chart with depth is made flat, and shadows and gradients of charts are left out. A note says so.
+- Macros obey the protection of a sheet. Your own changes and those of the agent do not.
+- Macros in `.xls`, `.xlsb`, and `.xla` files work the same way, with the same questions first, and so do their forms and events. What they change goes into the new file when you save.
+
+### Turn on macros
+
+Some workbooks have code that runs when something happens, such as a change of a cell. It runs only after you choose **Macros**, **Turn on macros**, and say yes. The question lists when the code would run.
+
+- Your yes is for this workbook until you close it. Cowork does not remember it. It also ends when the code of the macros changes, whoever changed it.
+- While macros are on, the line below the grid says so, and **Turn off** ends them and closes their forms.
+- What the code changes joins your edit, so one undo takes back both. Undo and redo do not start code.
+- Code hears about changed cells, calculation, the selection, other sheets, charts in use, double-clicks, right-clicks, and links, and about saving with **Cmd+S** or **Ctrl+S** and closing. It cannot stop Cowork from saving your changes, and it is not asked when you quit the app. When code wants to keep the workbook open, turn macros off to close it.
+- With `OnKey` and `OnTime`, code can take over keys and start later while the workbook is open.
+- When the code fails, your edit stays, and you can look at the code or turn macros off. **Stop** ends code that takes too long.
+- Edits by the agent and by other programs do not start code.
 
 ### Edit macro code
 
@@ -133,7 +148,7 @@ Each Office format has four tools. `<format>_read` returns structure and text, `
 - An edit writes to a new `output`, or to the file itself with `in_place: true`. What an edit does not understand stays in the file as it was. An operation that is not supported fails with a reason and changes nothing.
 - The `doc_*` tools also open `.doc`, `.rtf`, and `.odt` files. `doc_edit` saves those as a new `.docx`, or as a `.docm` to keep the macros of a `.doc`. For old presentations, `slides_edit` does the same with `.pptx` and `.pptm`. For `.xls`, `.xlsb`, and `.ods` files, `sheet_edit`, `sheet_edit_macros`, and `sheet_run_macro` need an `output` that ends in `.xlsx`, or in `.xlsm` to keep macros. They refuse `in_place`.
 - One render call returns at most 8 pictures. The answer names anything that the drawing leaves out.
-- `sheet_macros` lists macros and reads their code. `sheet_edit_macros` changes the code as described in [Edit macro code](#edit-macro-code), and its question shows the new code. `sheet_edit` refuses such changes. `sheet_run_macro` runs one with the limits described in [Run a macro](#run-a-macro). Each run and each change of code needs the same approval as a risky command, and the question names the macro, the file, and where the result goes. The result is saved only when the file is still the one that was approved.
+- `sheet_macros` lists macros and reads their code. `sheet_edit_macros` changes the code as described in [Edit macro code](#edit-macro-code), and its question shows the new code. `sheet_edit` refuses such changes. `sheet_run_macro` runs one with the limits described in [Run a macro](#run-a-macro). The agent gives the answers to its questions and forms in advance. When one is missing, nothing is saved, and the answer lists the controls of the form. Code for events does not run. Each run and each change of code needs the same approval as a risky command, and the question names the macro, the file, and where the result goes. The result is saved only when the file is still the one that was approved.
 - `office_to_pdf` keeps text selectable and embeds the fonts. It never replaces an existing file.
 - The general tools know these formats too. `read` returns the text of an Office or PDF file, `grep` searches in it, and `webFetch` names the right tools for one that it downloads. `write` and `edit` refuse these formats and name the right tool.
 - `slides_read` lists the animations, transition, video, and sound of a slide. `slides_edit` can add and change all of them. `slides_render` draws slides without motion.
@@ -176,7 +191,7 @@ The [`cowork-office`](../../crates/cowork-office/) crate reads and writes the fo
 - **Fonts:** Installed fonts are used first, then metric-compatible or similar ones, then the bundled Noto Sans. A missing font can move line and page breaks compared with Office.
 - **Pictures:** PNG, JPEG, GIF, BMP, WebP, TIFF, SVG, EMF, WMF, and PICT. EMF+ records, and metafile text that is stored as glyph numbers, are left out.
 - **PDF:** Pictures are reduced to 220 dpi, and photos are stored as JPEG. Shadows become pictures. Links to web pages work, and so do links between slides when both are in the PDF. A font that cannot be embedded is drawn as shapes, so its text cannot be selected.
-- **Untrusted files:** Archive entries, picture sizes, nesting, and drawing steps are limited. Nothing in a file runs by itself. Only a macro can be run, after a person agrees, and it cannot reach anything outside its workbook. No external file or address is opened, except a file that a person or the agent names for a pivot table, and a video or sound in a presentation that links to a file inside the workspace.
+- **Untrusted files:** Archive entries, picture sizes, nesting, and drawing steps are limited. Nothing in a file runs by itself. Macros run only after a person agrees, to one run or to all code of the open workbook, and they cannot reach anything outside it. No external file or address is opened, except a file that a person or the agent names for a pivot table, and a video or sound in a presentation that links to a file inside the workspace.
 
 ## Implementation
 
@@ -188,7 +203,7 @@ The [`cowork-office`](../../crates/cowork-office/) crate reads and writes the fo
 - [Spreadsheet editor](../../crates/cowork-desktop/src/views/preview/sheet/) draws the visible part of a sheet and sends each change to the workspace server.
 - [Older workbooks](../../crates/cowork-office/src/sheets/older/) become an `.xlsx` in memory, with a reader for each format.
 - [Older Word formats](../../crates/cowork-office/src/docs/convert.rs) become a `.docx` in memory. After that, everything that works on a `.docx` works on them.
-- [Macros](../../crates/cowork-office/src/sheets/vba/) reads VBA projects and runs macros on a copy of the workbook. The result is a list of the same operations that other edits use.
+- [Macros](../../crates/cowork-office/src/sheets/vba/) reads VBA projects and runs macros, with their [forms](../../crates/cowork-office/src/sheets/vba/forms/) and events, on a copy of the workbook. The result is a list of the same operations that other edits use.
 - [Word layout](../../crates/cowork-office/src/docs/layout/) first decides what goes on each page and paints a page only when someone looks at it. It keeps every paragraph and table that it has laid out, so after an edit only the changed ones are done again. [Reading](../../crates/cowork-office/src/docs/reading.rs) does the same with the content of the file.
 - [Word editing](../../crates/cowork-office/src/docs/session/) holds the caret, the selection, undo, and every edit, without any user interface. The [desktop editor](../../crates/cowork-desktop/src/views/preview/office/word/) draws its pages and sends it keys and clicks. It gets the whole file from the workspace server, and sends the whole edited file back, which the server checks before it replaces the original.
 - [Slide editor](../../crates/cowork-desktop/src/views/preview/office/slides/) keeps the whole presentation in the app and saves it through the workspace server. [Animations and media](../../crates/cowork-office/src/slides/motion/) are read and timed in `cowork-office`. The editor only draws each moment and plays the files.

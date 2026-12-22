@@ -660,15 +660,17 @@ pub(super) fn footer(v: &SheetView, k: &Kit, t: &ThemeTokens) -> El {
             .shrink()
     };
     let state = status(v);
-    bar.children((!v.summary.is_empty()).then(|| {
-        note(v.summary.clone())
-            .key("spreadsheet-summary")
-            .selectable(true)
-    }))
-    .children(
-        (!state.is_empty()).then(|| note(state.into()).key("spreadsheet-status").role("status")),
-    )
-    .children(v.old.as_ref().map(|old| older::save_button(old, k)))
+    bar.children(super::macros::sign(v, k, t))
+        .children((!v.summary.is_empty()).then(|| {
+            note(v.summary.clone())
+                .key("spreadsheet-summary")
+                .selectable(true)
+        }))
+        .children(
+            (!state.is_empty())
+                .then(|| note(state.into()).key("spreadsheet-status").role("status")),
+        )
+        .children(v.old.as_ref().map(|old| older::save_button(old, k)))
 }
 
 fn tab(v: &SheetView, index: usize, k: &Kit, t: &ThemeTokens) -> El {

@@ -7,6 +7,7 @@
 
 mod docs;
 mod macro_code;
+mod macro_forms;
 mod macros;
 mod sheet_files;
 mod sheets;

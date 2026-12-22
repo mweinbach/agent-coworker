@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use serde_json::Value as Json;
 
-use super::ops::{Action, BorderSpec, Column, Look, SortKey, What};
+use super::ops::{Action, BorderSpec, Column, Gradient, Look, What};
+use super::sort::{Criterion, order};
 use super::{
     EditOp, Editor, FormulaArea, FormulaAreas, SharedCells, element, format_number, full_name,
 };
@@ -19,9 +20,11 @@ use crate::sheets::model::{
 use crate::sheets::numfmt::{NumberFormat, format_value};
 use crate::sheets::read_cells::{SharedText, unescape_text};
 use crate::sheets::sheet_xml::{Order, text_element};
-use crate::sheets::styles::{Change, StylePatch, hex};
+use crate::sheets::styles::{Change, PATTERNS, StylePatch, hex};
 use crate::sheets::xml::Element;
 
+/// Colors in one gradient.
+const MAX_STOPS: usize = 10;
 /// Why Replace leaves a date, time, or percentage alone.
 const NOT_AS_TYPED: &str = "the text is only in its stored number or its look, not in the value as it is typed, such as 2026-01-31 or 25%. Set such cells instead.";
 const NOT_A_DATE: &str = "the result would not be a date, time, or percentage.";
@@ -53,7 +56,15 @@ impl Editor<'_> {
                 values,
                 cells,
                 as_typed,
-            } => self.set(range, sheet, value, values, cells, *as_typed),
+                array,
+            } => {
+                if *array {
+                    let formula = value.as_ref().and_then(Option::as_ref);
+                    let (range, formula) = (range.as_deref(), formula.unwrap_or(&Json::Null));
+                    return self.set_array(range.unwrap_or_default(), sheet, formula);
+                }
+                self.set(range, sheet, value, values, cells, *as_typed)
+            }
             Action::Clear { range, sheet, what } => self.clear(range, sheet, *what),
             Action::Copy {
                 from,
@@ -75,8 +86,20 @@ impl Editor<'_> {
                 sheet,
                 by,
                 header,
-            } => self.sort(range, sheet, by, *header),
+                match_case,
+                across,
+            } => {
+                let criteria = Criterion::read(by, *match_case, *across)?;
+                self.sort(range, sheet, &criteria, *header, *across)
+            }
             Action::Format { range, sheet, look } => self.format(range, sheet, look),
+            Action::FormatText {
+                range,
+                sheet,
+                start,
+                length,
+                look,
+            } => self.format_text(range, sheet, (*start, *length), look),
             action => self.apply_other(action),
         }
     }
@@ -564,6 +587,9 @@ impl Editor<'_> {
 
     fn clear(&mut self, range: &str, sheet: &Option<String>, what: What) -> Result<String, String> {
         let (sheet, area) = self.place(range, sheet)?;
+        if what == What::Validation {
+            self.clear_rules(sheet, "dataValidation", area)?;
+        }
         let empties = matches!(what, What::All | What::Contents | What::Values);
         if empties {
             self.clear_pivots(sheet, area)?;
@@ -597,6 +623,7 @@ impl Editor<'_> {
             What::All => "Cleared",
             What::Contents | What::Values => "Cleared the content of",
             What::Formats => "Cleared the formats of",
+            What::Validation => "Cleared the input rules of",
         };
         Ok(format!("{label} {}.", self.name_of(sheet, area)))
     }
@@ -675,6 +702,9 @@ impl Editor<'_> {
             if all_cols {
                 source.right = filled.map_or(source.left, |f| f.right);
             }
+        }
+        if what == What::Validation {
+            return self.copy_checks((source_sheet, source), (target_sheet, target));
         }
         self.limited(source)?;
         let tiles = |target: u32, source: u32| {
@@ -971,8 +1001,9 @@ impl Editor<'_> {
         &mut self,
         range: &str,
         sheet: &Option<String>,
-        by: &[SortKey],
+        by: &[Criterion],
         header: bool,
+        across: bool,
     ) -> Result<String, String> {
         let (sheet, mut area) = self.place(range, sheet)?;
         if by.is_empty() {
@@ -984,10 +1015,15 @@ impl Editor<'_> {
             area = used.ok_or("The range is empty.")?;
         }
         self.limited(area)?;
-        if header {
+        if header && across {
+            area.left += 1;
+        } else if header {
             area.top += 1;
         }
-        if area.top >= area.bottom {
+        if across && area.left >= area.right {
+            return Err("The range has fewer than two columns to sort.".into());
+        }
+        if !across && area.top >= area.bottom {
             return Err("The range has fewer than two rows to sort.".into());
         }
         if self
@@ -1005,44 +1041,37 @@ impl Editor<'_> {
             return Err("The range has an array formula, which cannot be sorted.".into());
         }
         self.check_no_pivot(sheet, area)?;
-        let mut keys = Vec::new();
+        if across {
+            self.sort_columns(sheet, area, by)?;
+            return Ok(format!(
+                "Sorted the columns of {}.",
+                self.name_of(sheet, area)
+            ));
+        }
         for key in by {
-            let col = column_index(&key.column)?;
-            if !(area.left..=area.right).contains(&col) {
-                return Err(format!("Column {} is outside {area}.", col_name(col)));
+            if !(area.left..=area.right).contains(&key.line) {
+                return Err(format!("Column {} is outside {area}.", col_name(key.line)));
             }
-            keys.push((col, key.descending));
         }
         let current = match self.current_values(sheet, area)? {
             Some(book) => book,
             None => self.file.read()?,
         };
-        let mut values = Vec::with_capacity(keys.len());
-        for (col, _) in &keys {
+        let mut values = Vec::with_capacity(by.len());
+        for key in by {
+            let cell = |row| current.sheets[sheet].cell(row, key.line);
             let rows = area.top..=area.bottom;
-            let column: Vec<Value> = rows
-                .map(|row| value_in(&current, sheet, row, *col))
-                .collect();
+            let column: Vec<Value> = rows.map(|row| key.value(&current, cell(row))).collect();
             values.push(column);
         }
         drop(current);
         let mut rows: Vec<u32> = (area.top..=area.bottom).collect();
         rows.sort_by(|a, b| {
-            for (values, (_, descending)) in values.iter().zip(&keys) {
-                let value = |row: u32| &values[(row - area.top) as usize];
-                let (x, y) = (value(*a), value(*b));
-                let order = match (x.is_empty(), y.is_empty()) {
-                    (true, true) => std::cmp::Ordering::Equal,
-                    (true, false) => std::cmp::Ordering::Greater,
-                    (false, true) => std::cmp::Ordering::Less,
-                    _ if *descending => crate::sheets::formula::compare(y, x),
-                    _ => crate::sheets::formula::compare(x, y),
-                };
-                if order.is_ne() {
-                    return order;
-                }
-            }
-            std::cmp::Ordering::Equal
+            let value = |row: &u32| {
+                let at = (row - area.top) as usize;
+                values.iter().map(move |column| &column[at])
+            };
+            order(by, value(a), value(b))
         });
         drop(values);
         self.reorder_rows(sheet, area, &Order::new(area.top, &rows))?;
@@ -1306,8 +1335,58 @@ pub fn read_look(look: &Look) -> Result<StylePatch, String> {
         shrink: look.shrink,
         indent: look.indent.map(|i| i.min(250)),
         rotation: look.rotation,
+        script: look.script.as_deref().map(read_script).transpose()?,
+        locked: look.locked,
+        hides_formula: look.hide_formula,
+        pattern: read_pattern(look)?,
+        gradient: look.gradient.as_ref().map(read_gradient).transpose()?,
         ..StylePatch::default()
     })
+}
+
+/// The lines or dots over a fill, with their color.
+fn read_script(script: &str) -> Result<i8, String> {
+    match script {
+        "super" => Ok(1),
+        "sub" => Ok(-1),
+        "none" => Ok(0),
+        _ => Err("\"script\" is super, sub, or none.".into()),
+    }
+}
+
+fn read_pattern(look: &Look) -> Result<Option<(String, [u8; 3])>, String> {
+    let Some(pattern) = &look.pattern else {
+        return Ok(None);
+    };
+    if !PATTERNS.contains(&pattern.as_str()) {
+        return Err(format!(
+            "There is no pattern \"{pattern}\". Use one of: {}.",
+            PATTERNS.join(", ")
+        ));
+    }
+    let color = match look.pattern_color.as_deref().map(read_color).transpose()? {
+        Some(Change::Set(color)) => color,
+        _ => [0; 3],
+    };
+    Ok(Some((pattern.clone(), color)))
+}
+
+fn read_gradient(gradient: &Gradient) -> Result<(f64, Vec<[u8; 3]>), String> {
+    let colors: Vec<[u8; 3]> = gradient
+        .colors
+        .iter()
+        .take(MAX_STOPS + 1)
+        .filter_map(|c| hex(c))
+        .collect();
+    if colors.len() != gradient.colors.len() || !(2..=MAX_STOPS).contains(&colors.len()) {
+        return Err(format!(
+            "\"gradient\" needs 2 to {MAX_STOPS} \"colors\", such as \"#1F4E78\"."
+        ));
+    }
+    if !(-360.0..=360.0).contains(&gradient.angle) {
+        return Err("\"angle\" is a number of degrees up to 360.".into());
+    }
+    Ok((gradient.angle, colors))
 }
 
 /// Reads a border such as `thin`, `medium #1F4E78`, or `none`.

@@ -8,12 +8,12 @@ use super::super::eval::Args;
 use super::super::fault::{Fault, Res, message};
 use super::super::host::{Button, Message, MessageIcon, Question};
 use super::super::lexer::Name;
+use super::super::library;
 use super::super::machine::Machine;
 use super::super::objects::{Content, Object};
 use super::super::value::{Array, Type, Value};
 use super::{Function, function, long_or, text_or};
 
-const TITLE: &str = "Microsoft Excel";
 /// More text than fits in a message is not shown.
 const MAX_MESSAGE: usize = 1024;
 
@@ -179,8 +179,26 @@ pub(super) const TABLE: &[Function] = &[
     }),
     function("doevents", "", |m, _| {
         m.check()?;
+        m.let_forms_work()?;
         Ok(Value::Integer(0))
     }),
+    function("load", "object", |m, a| m.load_or_unload(&a[0], true)),
+    function("unload", "object", |m, a| m.load_or_unload(&a[0], false)),
+    function("userforms", "", |_, _| {
+        Ok(Value::Object(Object::new(Content::Forms)))
+    }),
+    function(
+        "loadpicture",
+        "filename?,size?,color?,desiredx?,desiredy?",
+        |m, a| {
+            // Without a file it gives no picture, which takes one away.
+            if text_or(&a[0], "")?.is_empty() {
+                Ok(Value::Nothing)
+            } else {
+                m.refuse("read files (LoadPicture)")
+            }
+        },
+    ),
     function("beep", "", |_, _| Ok(Value::Empty)),
     function("command", "", |_, _| Ok("".into())),
     function("err", "", |_, _| {
@@ -201,7 +219,7 @@ pub(super) const TABLE: &[Function] = &[
         |m, a| {
             let question = Question {
                 text: short(&to_text(&a[0])?),
-                title: short(&text_or(&a[1], TITLE)?),
+                title: short(&text_or(&a[1], &title(m))?),
                 default: short(&text_or(&a[2], "")?),
             };
             // Cancel gives an empty text.
@@ -213,6 +231,7 @@ pub(super) const TABLE: &[Function] = &[
         let class = to_text(&a[0])?.to_string();
         match &*class.to_lowercase() {
             "scripting.dictionary" => Ok(dictionary()),
+            name if let Some(object) = library::create(name) => Ok(object),
             _ => m.refuse(&format!("create objects of the class {}", short(&class))),
         }
     }),
@@ -224,6 +243,29 @@ use super::objects::dictionary;
 pub fn short(text: &str) -> String {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     text.chars().take(MAX_MESSAGE).collect()
+}
+
+/// The heading of a message that has none of its own.
+fn title(m: &Machine<'_>) -> String {
+    match &*m.excel.file_name {
+        "" => "Message".into(),
+        name => name.to_owned(),
+    }
+}
+
+/// Waits where the macro says that a person should look at it, as Stop and Debug.Assert do.
+pub fn pause(m: &mut Machine<'_>, why: &str) -> Res<()> {
+    let message = Message {
+        title: title(m),
+        text: format!("{why} The macro goes on after this message."),
+        icon: MessageIcon::Information,
+        buttons: vec![Button::Ok],
+        default: 0,
+    };
+    match m.wait(|host| host.show_message(message))? {
+        Some(_) => Ok(()),
+        None => Err(Fault::stopped()),
+    }
 }
 
 fn show(m: &mut Machine<'_>, a: &[Value]) -> Res {
@@ -245,7 +287,7 @@ fn show(m: &mut Machine<'_>, a: &[Value]) -> Res {
         _ => MessageIcon::None,
     };
     let message = Message {
-        title: short(&text_or(&a[2], TITLE)?),
+        title: short(&text_or(&a[2], &title(m))?),
         text: short(&to_text(&a[0])?),
         icon,
         buttons: buttons.to_vec(),
@@ -276,7 +318,8 @@ fn var_type(value: &Value) -> i16 {
         Value::Double(_) => 5,
         Value::Currency(_) => 6,
         Value::Date(_) => 7,
-        Value::Text(_) => 8,
+        Value::Text(_) | Value::Bytes(_) => 8,
+        Value::Decimal(_) => 14,
         Value::Nothing | Value::Object(_) => 9,
         Value::Error(_) | Value::Missing => 10,
         Value::Bool(_) => 11,
@@ -291,7 +334,8 @@ fn var_type(value: &Value) -> i16 {
                 Type::Double => 5,
                 Type::Currency => 6,
                 Type::Date => 7,
-                Type::String | Type::FixedString(_) => 8,
+                Type::Decimal => 14,
+                Type::String | Type::FixedString(_) | Type::SizedString(_) => 8,
                 Type::Object => 9,
                 Type::Boolean => 11,
                 Type::Byte => 17,
@@ -317,7 +361,8 @@ impl Machine<'_> {
             Value::Double(_) => "Double",
             Value::Currency(_) => "Currency",
             Value::Date(_) => "Date",
-            Value::Text(_) => "String",
+            Value::Text(_) | Value::Bytes(_) => "String",
+            Value::Decimal(_) => "Decimal",
             Value::Error(_) | Value::Missing => "Error",
             Value::Nothing => "Nothing",
             Value::Record(record) => return record.kind.name.to_string(),
@@ -331,7 +376,8 @@ impl Machine<'_> {
                 Type::Double => "Double()",
                 Type::Currency => "Currency()",
                 Type::Date => "Date()",
-                Type::String | Type::FixedString(_) => "String()",
+                Type::Decimal => "Decimal()",
+                Type::String | Type::FixedString(_) | Type::SizedString(_) => "String()",
                 Type::Object => "Object()",
                 Type::Variant | Type::Named(_) => "Variant()",
             },
@@ -341,6 +387,10 @@ impl Machine<'_> {
                 }
                 Content::Collection(_) => "Collection",
                 Content::Dictionary(_) => "Dictionary",
+                Content::Library(library) => library.type_name(),
+                Content::Form(form, piece) => return piece.type_name(form),
+                Content::Returned(value) => value.type_name(),
+                Content::Forms => "UserForms",
                 Content::Error => "ErrObject",
                 Content::Debug | Content::Gone => "Object",
                 Content::Excel(thing) => super::super::excel::type_name(thing),

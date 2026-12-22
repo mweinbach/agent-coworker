@@ -682,12 +682,16 @@ fn drawings_tables_notes_and_other_workbooks_come_along() {
     );
 }
 
-#[test]
-fn macros_run_and_go_into_the_new_file() {
+pub fn with_project(project: &[u8]) -> Vec<u8> {
     let file = whole_workbook(true);
     let mut package = Package::open(&file).unwrap();
-    package.set("xl/vbaProject.bin", project());
-    run_and_save(&package.save().unwrap(), "Old.xlsb");
+    package.set("xl/vbaProject.bin", project.to_vec());
+    package.save().unwrap()
+}
+
+#[test]
+fn macros_run_and_go_into_the_new_file() {
+    run_and_save(&with_project(&project()), "Old.xlsb");
 }
 
 #[test]

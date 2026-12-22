@@ -14,7 +14,7 @@ mod records;
 mod rules;
 mod sheet;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use std::collections::HashSet;
 

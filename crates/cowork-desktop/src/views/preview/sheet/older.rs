@@ -11,7 +11,7 @@ use rune_kit::{ControlSize, Kit};
 use serde_json::{Value, json};
 
 use super::work::{self, give_up, whole};
-use super::{PATCH, SheetView, commit, go_on, macros, settle_up, view_mut, waker};
+use super::{PATCH, SheetView, commit, macros, settle_up, view_mut, waker};
 use crate::actions::Action;
 use crate::state::{AppState, NotificationRecord, NotificationTone};
 use crate::theme::ThemeTokens;
@@ -95,16 +95,25 @@ fn name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-/// Saves the open copy as a new file. Does nothing for a file that saves its changes itself.
+/// Saves the open copy as a new file. Other files save each change by themselves, so there only
+/// the macros hear about it.
 pub(super) fn save(s: &mut AppState) {
-    if old(s).is_none() || !commit(s) {
+    if !commit(s) {
         return;
     }
-    macros::save_code(s);
-    if let Some(old) = old(s).filter(|old| !old.is_saving() && !old.is_asking) {
-        old.is_wanted = true;
-        go(s);
+    if old(s).is_some() {
+        macros::save_code(s);
     }
+    let Some(v) = view_mut(s) else { return };
+    if let Some(old) = &mut v.old {
+        if old.is_saving() || old.is_asking || old.is_wanted {
+            return;
+        }
+        old.is_wanted = true;
+    }
+    v.tell_save();
+    macros::go_on(s);
+    go(s);
 }
 
 /// Goes on with saving as far as possible.
@@ -213,7 +222,7 @@ fn fail(s: &mut AppState, message: &str) {
         old.saving = None;
         old.stop();
     }
-    go_on(s);
+    macros::go_on(s);
 }
 
 /// Takes the answer of the server, and goes on in the new file. False when the answer was about
@@ -264,8 +273,10 @@ pub(super) fn answer(
     v.is_read_only = false;
     v.missed = None;
     if !v.can_hold_macros() {
+        v.turn_off_macros();
         v.take_macros(None);
     }
+    v.tell_saved();
     v.own_versions.push_back(version.clone());
     v.version = Some(version);
     v.next = leave.or(v.next.take());
@@ -281,16 +292,18 @@ pub(super) fn answer(
         tone: NotificationTone::Success,
         ..Default::default()
     });
-    go_on(s);
+    macros::go_on(s);
     settle_up(s);
     true
 }
 
 /// Holds back an action that would lose changes to an older file, and asks about them. None when
-/// this is about another file. True when the action goes on by itself after saving.
+/// this is about another file. True when the action is tried again by itself, once nothing changes
+/// the copy or saves it.
 pub(super) fn hold(v: &mut SheetView, action: &Action) -> Option<bool> {
+    let is_settled = !v.is_changing() && !v.runs_macro();
     let old = v.old.as_deref_mut()?;
-    if old.is_saving() {
+    if !is_settled {
         v.next = Some(action.clone());
         return Some(true);
     }
@@ -457,8 +470,7 @@ fn macro_question(v: &SheetView, k: &Kit, t: &ThemeTokens) -> El {
                 .build(k)
                 .key("sheet-macros-cancel"),
         );
-    let words =
-        "This file has macros. Should the new file keep them? They run only when you start one.";
+    let words = "This file has macros. Should the new file keep them? They run only when you start one or turn them on.";
     question("sheet-macro-question", words, actions, t)
 }
 

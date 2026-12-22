@@ -34,13 +34,14 @@ fn drawing(d: &super::model::Drawing) -> String {
         }
         DrawingKind::Chart(_) => "chart".into(),
         DrawingKind::Picture { .. } => "picture".into(),
-        DrawingKind::Shape { text, .. } if !text.is_empty() => {
+        DrawingKind::Shape(shape) if !shape.text.is_empty() => {
             format!(
                 "shape \"{}\"",
-                one_line(text).chars().take(80).collect::<String>()
+                one_line(&shape.text).chars().take(80).collect::<String>()
             )
         }
-        DrawingKind::Shape { .. } => "shape".into(),
+        DrawingKind::Shape(shape) if shape.is_line => "line".into(),
+        DrawingKind::Shape(_) => "shape".into(),
         DrawingKind::Slicer(slicer) => one_line(&slicer.describe()),
         DrawingKind::Other(what) => what.clone(),
     };

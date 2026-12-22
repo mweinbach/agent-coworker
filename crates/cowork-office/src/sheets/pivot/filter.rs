@@ -108,6 +108,10 @@ impl Period {
         own.unwrap_or(&Self::NAMES[1])
     }
 
+    pub fn file_name(self) -> &'static str {
+        self.row().1
+    }
+
     pub fn op_name(self) -> &'static str {
         self.row().2
     }
@@ -117,7 +121,7 @@ impl Period {
     }
 
     /// The first day, and the day after the last one. None for parts of every year.
-    fn days(self, today: f64, date1904: bool) -> Option<(f64, f64)> {
+    pub fn days(self, today: f64, date1904: bool) -> Option<(f64, f64)> {
         let today = today.floor();
         let now = date_parts(today, date1904, 0)?;
         // Counts months from the year 0, so that neighbors are one apart.
@@ -153,7 +157,7 @@ impl Period {
         }
     }
 
-    fn contains(self, serial: f64, today: f64, date1904: bool) -> bool {
+    pub fn contains(self, serial: f64, today: f64, date1904: bool) -> bool {
         let part = |of: fn(u32) -> u32, wanted: u8| {
             let own = date_parts(serial, date1904, 0);
             own.is_some_and(|d| of(d.month) == u32::from(wanted))

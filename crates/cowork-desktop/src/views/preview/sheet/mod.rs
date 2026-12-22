@@ -15,6 +15,7 @@ mod grid;
 mod history;
 mod icons;
 mod keys;
+mod links;
 mod macros;
 mod menus;
 mod older;
@@ -22,6 +23,7 @@ mod pivots;
 mod raw;
 mod rich;
 mod sample;
+mod sample_form;
 mod select;
 mod slicers;
 mod slide_chart;
@@ -269,7 +271,18 @@ struct Typed {
     input: TextEdit,
 }
 
+/// Who makes a change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum By {
+    #[default]
+    Person,
+    /// Code that listens to what a person did. It joins the step of that person.
+    Event,
+    Macro,
+}
+
 struct Change {
+    by: By,
     what: What,
     /// The sheet to show afterwards, when it is not the current one.
     show: Option<String>,
@@ -292,6 +305,7 @@ struct Change {
 impl Change {
     fn of(what: What) -> Self {
         Self {
+            by: By::Person,
             what,
             show: None,
             choose: None,
@@ -382,6 +396,7 @@ pub(crate) struct SheetView {
     slicers: slicers::Slicers,
     macros: Option<Arc<Macros>>,
     shown_macros: Option<macros::Shown>,
+    live: macros::Live,
     /// The password that opened the code, for as long as the file is open.
     macro_password: Option<String>,
     /// The lines of a text file, while it is shown as text.
@@ -499,6 +514,7 @@ impl SheetView {
             slicers: slicers::Slicers::default(),
             macros: data.macros.clone(),
             shown_macros: None,
+            live: macros::Live::default(),
             macro_password: None,
             raw: None,
             new_raw: None,
@@ -832,6 +848,22 @@ fn waker(s: &AppState) -> Option<rune::Waker> {
 
 /// Makes a change, after any that are still being made. False when it cannot be made.
 fn change(s: &mut AppState, mut change: Change) -> bool {
+    if let Some(v) = view_mut(s)
+        && v.can_edit
+        && v.holds_changes()
+    {
+        // Code that is at work has the workbook as it was, so this comes after it.
+        change.from.get_or_insert_with(|| v.spot());
+        v.waiting.push_back(change);
+        return true;
+    }
+    let is_made = make_change(s, change);
+    macros::go_on(s);
+    is_made
+}
+
+/// The same for what code did, which nothing holds back.
+fn make_change(s: &mut AppState, mut change: Change) -> bool {
     let (home, wake) = (work::home(s), waker(s));
     let Some(v) = view_mut(s) else { return false };
     v.wake = wake;
@@ -924,9 +956,18 @@ fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
     };
     let mut choose = change.choose;
     match change.what {
-        What::Edit(_) => {
-            add_step(&mut v.undo, before);
-            v.redo.clear();
+        What::Edit(ops) => {
+            if change.by == By::Person {
+                v.tell_edit(&ops);
+            } else {
+                // Code knows what it chose itself.
+                v.forget_place();
+            }
+            let joins = change.by == By::Event && !v.undo.is_empty();
+            if !joins {
+                add_step(&mut v.undo, before);
+                v.redo.clear();
+            }
             if changed.whole.is_none() && v.old.is_none() {
                 let ops = std::mem::take(&mut changed.ops).into_iter();
                 v.unsent
@@ -934,6 +975,7 @@ fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
             }
         }
         What::Undo | What::Redo => {
+            v.forget_place();
             let (from, to) = if matches!(change.what, What::Undo) {
                 (&mut v.undo, &mut v.redo)
             } else {
@@ -954,9 +996,11 @@ fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
         old.is_dirty = true;
     }
     let picked = v.picked_name();
+    // What was said before is over, but not what this change has to say.
+    let said = v.error.take();
     v.accept(changed, has_moved);
-    if !v.is_refused && (!has_moved || v.is_ready()) {
-        v.error = None;
+    if v.is_refused || (has_moved && !v.is_ready()) {
+        v.error = v.error.take().or(said);
     }
     if let Some((anchor, head)) = choose.filter(|_| !has_moved) {
         v.choose(anchor, head);
@@ -986,16 +1030,6 @@ fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
     v.look_for_matches();
     send(s);
     true
-}
-
-/// Makes the changes that waited for another one, or for saving.
-fn go_on(s: &mut AppState) {
-    while let Some(next) = view_mut(s)
-        .filter(|v| !v.is_busy())
-        .and_then(|v| v.waiting.pop_front())
-    {
-        change(s, next);
-    }
 }
 
 /// Sends the next changes to the server, one request at a time.
@@ -1061,6 +1095,7 @@ fn reload(s: &mut AppState) {
     v.unused.clear();
     v.job = None;
     v.shown_macros = None;
+    v.turn_off_macros();
     v.next = None;
     v.is_refused = false;
     v.error = None;
@@ -1455,6 +1490,14 @@ fn settle_up(s: &mut AppState) -> bool {
     if v.runs_macro() {
         return false;
     }
+    if v.has_unsaved_copy()
+        && !v.is_changing()
+        && let Some(action) = v.next.take()
+    {
+        // This asks what happens to the changes.
+        s.dispatch(action);
+        return true;
+    }
     if v.has_unsaved_copy() && is_missed {
         // Saving makes a new file, so both versions stay.
         v.missed = None;
@@ -1507,8 +1550,8 @@ pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
             && let Some(job) = v.job.take()
         {
             is_changed = true;
+            // What waits for this is made by `macros::poll`.
             finish(s, job.change, outcome);
-            go_on(s);
         }
     }
     is_changed |= macros::poll(s, tx) | older::poll(s);
@@ -1540,6 +1583,10 @@ impl AppState {
         }
         macros::save_code(self);
         let Some(v) = view_mut(self) else { return true };
+        if v.asks_before_closing() {
+            macros::go_on(self);
+            return false;
+        }
         if v.is_refused && !v.unsent.is_empty() {
             v.error = Some(
                 "Your last changes are not saved. Try again, or load the file to give them up."
@@ -1661,6 +1708,7 @@ impl AppState {
         }
         let new = std::mem::replace(&mut fresh.macros, v.macros.take());
         fresh.take_macros(new);
+        fresh.keep_macros(&mut v.live);
         if let Some(index) = fresh.book.sheet_index(&name) {
             fresh.canvas = canvas_of(&fresh.file, index);
             fresh.go_to_place();

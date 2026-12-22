@@ -1,10 +1,10 @@
 //! Choosing which rows of a table are shown, by the values in one of its columns.
 
 use super::Editor;
+use crate::sheets::filter::{self, Rule};
 use crate::sheets::formula::token::same_name;
 use crate::sheets::model::Workbook;
 use crate::sheets::pivot::change::Label;
-use crate::sheets::table_filter::{self, ColumnRule};
 
 const BLANK: &str = "(blank)";
 /// Values that a message lists.
@@ -30,10 +30,9 @@ impl Editor<'_> {
         let Some(data) = table.data_area() else {
             return Err("The table has no rows.".into());
         };
-        let is_hard =
-            |f: &table_filter::ColumnFilter| f.column != at && f.rule == ColumnRule::Other;
-        if let Some(other) = table.filters.iter().find(|f| is_hard(f)) {
-            let name = table.columns.get(other.column).cloned();
+        let mut others = table.filter_rules.iter().filter(|r| r.0 as usize != at);
+        if let Some((other, _)) = others.find(|r| r.1 == Rule::Other) {
+            let name = table.columns.get(*other as usize).cloned();
             return Err(format!(
                 "The column \"{}\" has a filter that only Excel can work out. Remove that one in Excel first.",
                 name.unwrap_or_default()
@@ -49,7 +48,7 @@ impl Editor<'_> {
         let mut is_all = true;
         for row in data.top..=data.bottom {
             let cell = own.cell(row, col);
-            let text = table_filter::shown(book, cell);
+            let text = filter::shown(book, cell);
             if !seen.insert(text.to_lowercase()) {
                 continue;
             }
@@ -62,7 +61,7 @@ impl Editor<'_> {
             known.1 = true;
             if text.is_empty() {
                 blank = true;
-            } else if let Some(mut date) = table_filter::date_of(book, cell) {
+            } else if let Some(mut date) = filter::date_of(book, cell) {
                 if date[3..].iter().all(|part| *part == 0) {
                     date.truncate(3);
                 }
@@ -82,47 +81,11 @@ impl Editor<'_> {
                 known.join(", ")
             ));
         }
-        let mut doc = self.document(&table.part)?;
-        let prefix = doc.root.prefix().to_owned();
-        if doc.root.child("autoFilter").is_none() {
-            let mut area = table.area;
-            area.bottom -= table.totals_rows;
-            let filter = super::element(&prefix, "autoFilter").with("ref", area);
-            doc.root
-                .insert_ordered(filter, &["autoFilter", "sortState", "tableColumns"]);
-        }
-        if let Some(filter) = doc.root.child_mut("autoFilter") {
-            filter.retain_elements(|e| e.index("colId") != Some(at));
-            if !labels.is_empty() && !is_all {
-                let new = table_filter::write(&prefix, at, &texts, &dates, blank);
-                let mut columns: Vec<_> = filter.elements().cloned().collect();
-                let after =
-                    |e: &crate::sheets::xml::Element| e.index("colId").is_none_or(|c| c > at);
-                let place = columns.iter().position(after).unwrap_or(columns.len());
-                columns.insert(place, new);
-                filter.children.clear();
-                columns.into_iter().for_each(|e| filter.push(e));
-            }
-        }
-        let mut now = table.clone();
-        now.filters = table_filter::read(&doc.root, table.area);
-        self.file.package.set(&table.part, doc.to_xml());
-        self.tables.remove(&sheet);
-        let shown = table_filter::passing(book, own, &now, None);
-        for (row, is_shown) in (data.top..=data.bottom).zip(shown) {
-            let is_hidden = own.rows.get(row).is_some_and(|r| r.hidden);
-            if is_hidden != is_shown {
-                continue;
-            }
-            let row = &mut self.xml_mut(sheet)?.row_mut(row).element;
-            if is_shown {
-                row.remove_attr("hidden");
-            } else {
-                row.set_attr("hidden", "1");
-            }
-        }
-        // Totals leave out the rows a filter hides.
-        self.touch(sheet, table.area);
-        Ok(())
+        let rule = (!labels.is_empty() && !is_all).then_some(Rule::Values {
+            values: texts,
+            dates,
+            has_blanks: blank,
+        });
+        self.filter_table_column(book, sheet, table, at, rule)
     }
 }

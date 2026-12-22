@@ -9,6 +9,7 @@ use super::Editor;
 use super::relocate::{Cut, Fit};
 use super::structure::move_notes;
 use crate::sheets::model::{Area, cell_name};
+use crate::sheets::notes::cell_of;
 use crate::sheets::sheet_xml::ORDER;
 use crate::sheets::xml::{Document, Element};
 
@@ -17,10 +18,10 @@ const BLOCK: usize = 1024;
 const THREADS: &str = "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment";
 
 /// What the part with the texts consists of.
-const TEXT_PARTS: &[&str] = &["authors", "commentList"];
+pub const TEXT_PARTS: &[&str] = &["authors", "commentList"];
 
 /// One of the parts of a sheet that hold notes.
-struct Kind {
+pub struct Kind {
     /// The last word of the relationship.
     name: &'static str,
     /// The whole relationship when it is not one of the usual ones.
@@ -30,21 +31,21 @@ struct Kind {
     content_type: &'static str,
 }
 
-const TEXTS: Kind = Kind {
+pub const TEXTS: Kind = Kind {
     name: "comments",
     link: "comments",
     stem: "xl/comments",
     extension: "xml",
     content_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml",
 };
-const TALKS: Kind = Kind {
+pub const TALKS: Kind = Kind {
     name: "threadedComment",
     link: THREADS,
     stem: "xl/threadedComments/threadedComment",
     extension: "xml",
     content_type: "application/vnd.ms-excel.threadedcomments+xml",
 };
-const BOXES: Kind = Kind {
+pub const BOXES: Kind = Kind {
     name: "vmlDrawing",
     link: "vmlDrawing",
     stem: "xl/drawings/vmlDrawing",
@@ -54,13 +55,6 @@ const BOXES: Kind = Kind {
 
 fn place_of(item: &Element) -> Option<Area> {
     Area::parse(&item.attr("ref")?)
-}
-
-/// The cell that a box belongs to.
-fn cell_of(shape: &Element) -> Option<(u32, u32)> {
-    let data = shape.child("ClientData")?;
-    let read = |name: &str| data.child(name)?.text().trim().parse().ok();
-    Some((read("Row")?, read("Column")?))
 }
 
 /// Takes the entries out that `is_going` says yes to.
@@ -76,9 +70,22 @@ fn block_of(root: &Element) -> Option<usize> {
     map.attr("data")?.split(',').next()?.trim().parse().ok()
 }
 
+/// The first number that no box of a sheet has.
+pub fn free_shape(root: &Element) -> usize {
+    let mut last = block_of(root).unwrap_or(1).min(1 << 20) * BLOCK;
+    root.walk(&mut |e| {
+        let id = e.attr("id").unwrap_or_default();
+        let number = id
+            .strip_prefix("_x0000_s")
+            .and_then(|n| n.parse::<u32>().ok());
+        last = last.max(number.unwrap_or(0) as usize);
+    });
+    last + 1
+}
+
 impl Editor<'_> {
     /// The part of a sheet that holds notes of one kind.
-    fn notes_part(&mut self, sheet: usize, kind: &Kind) -> Result<Option<String>, String> {
+    pub fn notes_part(&mut self, sheet: usize, kind: &Kind) -> Result<Option<String>, String> {
         let owner = self.file.sheets[sheet].part.clone();
         let links = self.file.package.relationships(&owner)?;
         let mut links: Vec<_> = links
@@ -100,7 +107,7 @@ impl Editor<'_> {
     }
 
     /// Adds an empty part like the one of another sheet.
-    fn add_notes_part(
+    pub fn add_notes_part(
         &mut self,
         sheet: usize,
         kind: &Kind,
@@ -272,14 +279,7 @@ impl Editor<'_> {
         let mut new = self.document(&part)?;
         let fit = Fit::between(&doc.root, &new.root, false);
         let links = self.file.package.relationships(&source)?;
-        let mut next = block_of(&new.root).unwrap_or(1).min(1 << 20) * BLOCK;
-        new.root.walk(&mut |e| {
-            let id = e.attr("id").unwrap_or_default();
-            let number = id
-                .strip_prefix("_x0000_s")
-                .and_then(|n| n.parse::<u32>().ok());
-            next = next.max(number.unwrap_or(0) as usize);
-        });
+        let mut next = free_shape(&new.root);
         // The outlines that boxes are drawn with.
         let known: HashSet<Option<String>> = new
             .root
@@ -294,8 +294,8 @@ impl Editor<'_> {
             }
         }
         for mut item in going {
-            next += 1;
             item.set_attr("id", &format!("_x0000_s{next}"));
+            next += 1;
             // Boxes can be filled with a picture.
             let mut pictures = Vec::new();
             item.walk(&mut |e| pictures.extend(e.rel_id("relid")));
@@ -330,7 +330,7 @@ impl Editor<'_> {
     }
 
     /// A block of numbers that the boxes of no other sheet have.
-    fn free_block(&mut self) -> Result<usize, String> {
+    pub fn free_block(&mut self) -> Result<usize, String> {
         let mut last = 0;
         for part in self.file.package.part_names() {
             if part.ends_with(".vml") {

@@ -6,13 +6,14 @@ pub mod parse;
 mod places;
 mod recalc;
 pub mod rewrite;
+pub mod table_refs;
 #[cfg(test)]
 mod tests;
 pub mod token;
 
-pub use eval::compare;
+pub use eval::{compare, text_to_number};
 pub use functions::{Criteria, is_supported};
 pub use recalc::{
     Answer, ArrayNeed, BlockUses, Calculator, Kept, MAX_OLD, Outcome, Scope, array_need,
-    now_serial, on_large_stack, recalculate,
+    cells_used, now_serial, on_large_stack, recalculate,
 };

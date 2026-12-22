@@ -3,6 +3,7 @@
 use super::*;
 use crate::sheets::chart_data::range_of;
 use crate::sheets::charts::{Chart, LegendPlace, PlotKind};
+use crate::sheets::convert::edit_file;
 use crate::sheets::layout::{Metrics, drawing_rect};
 
 const PART: &str = "xl/charts/chart1.xml";
@@ -434,5 +435,107 @@ fn every_type_takes_colors_and_labels() {
             "{kind}"
         );
         assert!(first.percent_labels, "{kind}");
+    }
+}
+
+fn formatted(bytes: &[u8], changes: Json) -> Vec<u8> {
+    let ops = changes.as_array().unwrap().iter().map(|change| {
+        let mut op = json!({"op": "format_chart", "sheet": "Budget", "name": "Chart 1"});
+        op.as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        op
+    });
+    let bytes = edit(bytes, ops.collect()).bytes;
+    check_package(&bytes);
+    bytes
+}
+
+#[test]
+fn each_part_of_a_chart_takes_its_own_look() {
+    let bytes = formatted(
+        &with_chart(),
+        json!([
+            {"part": "y_axis", "min": 1, "max": 100, "log": 10, "tick_labels": "none", "crosses": "min"},
+            {"part": "x_axis", "reversed": true, "rotation": 45, "font": {"size": 8, "bold": true}},
+            {"part": "y_gridlines", "line": "#00B050", "line_width": 1.5, "dash": "dash"},
+            {"part": "series", "series": 2, "type": "line", "axis": "second", "smooth": true, "marker": "diamond"},
+            {"part": "series", "add": true, "text": "Goal", "values": [5, 6, 7]},
+            {"part": "labels", "series": 1, "show": ["value"], "position": "outside_end"},
+            {"part": "trendline", "series": 1, "add": true, "type": "moving_average", "period": 2},
+            {"part": "group", "series": 1, "gap": 40, "overlap": 10},
+            {"part": "chart", "style": 12, "blanks": "span", "hidden_cells": true},
+        ]),
+    );
+    let own = chart(&bytes);
+    let axis = &own.value_axis;
+    assert_eq!(
+        (axis.min, axis.max, axis.log),
+        (Some(1.0), Some(100.0), Some(10.0))
+    );
+    assert!(axis.bare && axis.gridlines && own.category_axis.reversed);
+    let shown: Vec<_> = own
+        .plots
+        .iter()
+        .map(|p| (p.series.len(), p.secondary))
+        .collect();
+    assert_eq!(shown, [(2, false), (1, true)]);
+    assert_eq!(
+        (own.plots[0].gap, own.plots[0].series[0].labels),
+        (40.0, true)
+    );
+    assert_eq!(own.plots[0].series[1].name, "Goal");
+    assert!(own.plots[1].series[0].smooth);
+    assert_eq!(own.missing, ["trendlines"]);
+    // Taken back, nothing of it is left.
+    let bytes = formatted(
+        &bytes,
+        json!([
+            {"part": "y_axis", "min": null, "max": null, "log": null, "gridlines": false},
+            {"part": "trendline", "series": 1, "delete": true},
+            {"part": "labels", "series": 1, "delete": true},
+            {"part": "series", "series": 3, "delete": true},
+        ]),
+    );
+    let own = chart(&bytes);
+    let axis = &own.value_axis;
+    assert_eq!(
+        (axis.min, axis.max, axis.log, axis.gridlines),
+        (None, None, None, false)
+    );
+    assert!(own.missing.is_empty() && !own.plots[0].series[0].labels);
+    assert_eq!(own.plots.iter().map(|p| p.series.len()).sum::<usize>(), 2);
+}
+
+#[test]
+fn settings_that_a_part_does_not_have_are_refused() {
+    for (change, message) in [
+        (
+            json!({"part": "title", "min": 3}),
+            "does not have all of these",
+        ),
+        (json!({"part": "roof"}), "has no part \"roof\""),
+        (json!({"part": "series", "series": 9}), "not a number 9"),
+        (
+            json!({"part": "second_y_axis", "min": 0}),
+            "does not have this axis",
+        ),
+        (
+            json!({"part": "labels", "series": 1, "position": "left"}),
+            "cannot be there",
+        ),
+        (
+            json!({"part": "chart", "blanks": "hole"}),
+            "gap, zero, or span",
+        ),
+    ] {
+        let mut op = json!({"op": "format_chart", "sheet": "Budget", "name": "Chart 1"});
+        op.as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        let ops = parse_ops(&json!([op])).unwrap();
+        let error = edit_file(&with_chart(), "a.xlsx", "a.xlsx", &ops, None);
+        let error = error.err().unwrap_or_default();
+        assert!(error.contains(message), "{change}: {error}");
     }
 }

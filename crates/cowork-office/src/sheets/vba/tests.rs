@@ -1,6 +1,16 @@
+mod cells;
+mod charts;
 mod code;
+mod events;
 mod excel;
+mod form_runs;
+mod forms;
 mod language;
+mod lists;
+mod macros;
+mod pivots;
+mod things;
+mod words;
 
 use std::time::Duration;
 
@@ -75,6 +85,7 @@ fn damaged_projects_give_an_error_and_never_panic() {
 struct TestHost {
     lines: Vec<String>,
     shown: Vec<String>,
+    titles: Vec<String>,
     buttons: Vec<Button>,
     answers: Vec<Option<String>>,
     /// Stops the macro after so many lines.
@@ -84,6 +95,7 @@ struct TestHost {
 impl Host for TestHost {
     fn show_message(&mut self, message: Message) -> Option<Button> {
         self.shown.push(message.text);
+        self.titles.push(message.title);
         Some(
             self.buttons
                 .pop()
@@ -93,6 +105,7 @@ impl Host for TestHost {
 
     fn ask(&mut self, question: Question) -> Option<String> {
         self.shown.push(question.text);
+        self.titles.push(question.title);
         self.answers.pop().unwrap_or(Some(question.default))
     }
 

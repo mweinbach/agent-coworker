@@ -2,7 +2,9 @@
 
 use std::cmp::Ordering;
 
+use super::byte_text;
 use super::dates;
+use super::decimal::Decimal;
 use super::fault::{Fault, Res};
 use super::value::{Text, Type, Value, check_memory};
 
@@ -57,10 +59,12 @@ pub fn to_double(value: &Value) -> Res<f64> {
         Value::Single(v) => f64::from(*v),
         Value::Double(v) | Value::Date(v) => *v,
         Value::Currency(v) => *v as f64 / 10_000.0,
+        Value::Decimal(v) => v.to_double(),
         Value::Text(text) => parse_number(text).ok_or_else(|| Fault::new(13))?,
         Value::Null => return Err(Fault::new(94)),
         Value::Nothing => return Err(Fault::new(91)),
         Value::Missing
+        | Value::Bytes(_)
         | Value::Error(_)
         | Value::Object(_)
         | Value::Array(_)
@@ -68,6 +72,27 @@ pub fn to_double(value: &Value) -> Res<f64> {
             return mismatch();
         }
     })
+}
+
+/// A number with all the digits that its type has.
+pub fn to_decimal(value: &Value) -> Res<Decimal> {
+    match value {
+        Value::Decimal(v) => Ok(**v),
+        Value::Currency(v) => Ok(Decimal::from_currency(*v)),
+        Value::LongLong(v) => Ok(Decimal::from(*v)),
+        Value::Single(v) => Decimal::from_double(f64::from(*v), 7),
+        Value::Text(text) => {
+            let v = to_double(value)?;
+            // Text can have more digits than another number.
+            let sign = |c: char| c == '$' || c == ',' || c.is_whitespace();
+            let plain: String = text.chars().filter(|c| !sign(*c)).collect();
+            match Decimal::parse(&plain)? {
+                Some(v) => Ok(v),
+                None => Decimal::from_double(v, 15),
+            }
+        }
+        _ => Decimal::from_double(to_double(value)?, 15),
+    }
 }
 
 /// A finite number, or an overflow.
@@ -86,6 +111,8 @@ pub fn to_whole(value: &Value) -> Res<i64> {
         Value::Integer(v) => Ok(i64::from(*v)),
         Value::Long(v) => Ok(i64::from(*v)),
         Value::LongLong(v) => Ok(*v),
+        Value::Decimal(v) => v.to_whole(),
+        Value::Text(text) if text.len() > 15 => to_decimal(value)?.to_whole(),
         _ => {
             let v = round_even(to_double(value)?);
             if v.abs() < 9.2e18 {
@@ -166,6 +193,11 @@ pub fn to_text(value: &Value) -> Res<Text> {
         Value::Double(v) => Text::new(digits(*v, 15)),
         Value::Currency(v) => Text::new(currency_text(*v)),
         Value::Date(v) => Text::new(dates::to_text(*v)),
+        Value::Decimal(v) => Text::new(v.to_string()),
+        Value::Bytes(bytes) => Text::new(byte_text::decode(bytes)),
+        Value::Array(array) if byte_text::is_byte_array(array) => {
+            Text::new(byte_text::decode(&byte_text::of_array(array)))
+        }
         Value::Error(code) => Text::new(format!("Error {code}")),
         Value::Null => return Err(Fault::new(94)),
         Value::Nothing => return Err(Fault::new(91)),
@@ -193,6 +225,9 @@ pub fn to_date(value: &Value) -> Res<f64> {
 pub fn to_currency(value: &Value) -> Res<i64> {
     if let Value::Currency(v) = value {
         return Ok(*v);
+    }
+    if let Value::Decimal(_) | Value::Text(_) | Value::LongLong(_) = value {
+        return to_decimal(value)?.to_currency();
     }
     let v = round_even(to_double(value)? * 10_000.0);
     if v.abs() < 9.2e18 {
@@ -224,6 +259,8 @@ pub fn coerce(value: Value, kind: &Type) -> Res {
         }
         (Type::Double, value) => Value::Double(to_double(&value)?),
         (Type::Currency, value) => Value::Currency(to_currency(&value)?),
+        (Type::Decimal, value @ Value::Decimal(_)) => value,
+        (Type::Decimal, value) => to_decimal(&value)?.into(),
         (Type::Date, value) => Value::Date(to_date(&value)?),
         (Type::String, value) => Value::Text(to_text(&value)?),
         (Type::FixedString(count), value) => {
@@ -234,6 +271,8 @@ pub fn coerce(value: Value, kind: &Type) -> Res {
             check_memory(missing)?;
             Value::text(format!("{part}{}", " ".repeat(missing)))
         }
+        // The length is looked up before anything is put into the variable.
+        (Type::SizedString(_), value) => Value::Text(to_text(&value)?),
         (Type::Object, value @ (Value::Object(_) | Value::Nothing)) => value,
         (Type::Object, _) => return Err(Fault::new(424)),
     })
@@ -278,6 +317,27 @@ fn rank(value: &Value) -> u8 {
     }
 }
 
+/// The same for a Decimal, which wins over all other numbers.
+fn decimal_arithmetic(op: Operator, a: &Value, b: &Value) -> Res {
+    let (x, y) = (to_decimal(a)?, to_decimal(b)?);
+    let v = match op {
+        Operator::Add => x.plus(y),
+        Operator::Subtract => x.minus(y),
+        Operator::Multiply => x.times(y),
+        _ => x.over(y),
+    };
+    Ok(v?.into())
+}
+
+fn is_decimal(a: &Value, b: &Value) -> bool {
+    matches!(a, Value::Decimal(_)) || matches!(b, Value::Decimal(_))
+}
+
+/// Whether a number next to a Single leaves the result one.
+fn is_single(first: u8, second: u8) -> bool {
+    first.max(second) == 5 && first.min(second) != 3 && first.min(second) != 4
+}
+
 fn arithmetic(op: Operator, a: &Value, b: &Value) -> Res {
     let (first, second) = (rank(a), rank(b));
     let rank = first.max(second);
@@ -296,6 +356,9 @@ fn arithmetic(op: Operator, a: &Value, b: &Value) -> Res {
             None => return arithmetic(op, &Value::Double(x as f64), &Value::Double(y as f64)),
         });
     }
+    if is_decimal(a, b) && (rank != 8 || op == Operator::Multiply) {
+        return decimal_arithmetic(op, a, b);
+    }
     let (x, y) = (to_double(a)?, to_double(b)?);
     let v = match op {
         Operator::Add => x + y,
@@ -306,7 +369,9 @@ fn arithmetic(op: Operator, a: &Value, b: &Value) -> Res {
         return Err(Fault::new(6));
     }
     Ok(match rank {
-        5 if (v as f32).is_finite() => Value::Single(v as f32),
+        5 if is_single(first, second) && (v as f32).is_finite() => Value::Single(v as f32),
+        // A price times a number with a fraction is no price any more.
+        7 if op == Operator::Multiply && matches!(first.min(second), 5 | 6) => Value::Double(v),
         7 => {
             let (x, y) = (i128::from(to_currency(a)?), i128::from(to_currency(b)?));
             let exact = match op {
@@ -328,6 +393,16 @@ fn arithmetic(op: Operator, a: &Value, b: &Value) -> Res {
 pub fn join(a: &Value, b: &Value) -> Res {
     if matches!((a, b), (Value::Null, Value::Null)) {
         return Ok(Value::Null);
+    }
+    if matches!(a, Value::Bytes(_)) || matches!(b, Value::Bytes(_)) {
+        // Two halves can make a letter.
+        let bytes = |v: &Value| match v {
+            Value::Null => Ok(Vec::new()),
+            v => byte_text::to_bytes(v),
+        };
+        let mut joined = bytes(a)?;
+        joined.extend(bytes(b)?);
+        return byte_text::from_bytes(joined);
     }
     let text = |v: &Value| match v {
         Value::Null => Ok(Text::new("")),
@@ -397,6 +472,7 @@ pub fn negate(value: &Value) -> Res {
         Value::Double(v) => Value::Double(-v),
         Value::Date(v) => Value::Date(-v),
         Value::Currency(v) => Value::Currency(v.checked_neg().ok_or_else(|| Fault::new(6))?),
+        Value::Decimal(v) => v.negated().into(),
         Value::Text(_) => Value::Double(-to_double(value)?),
         value => arithmetic(Operator::Subtract, &Value::Integer(0), value)?,
     })
@@ -434,7 +510,11 @@ pub fn compare(a: &Value, b: &Value, ignores_case: bool, mixed: Mixed) -> Res<Op
         (Value::LongLong(_), _) | (_, Value::LongLong(_)) if rank(a).max(rank(b)) <= 4 => {
             to_whole(a)?.cmp(&to_whole(b)?)
         }
+        (Value::Currency(a), Value::Currency(b)) => a.cmp(b),
         (Value::Error(a), Value::Error(b)) => a.cmp(b),
+        (Value::Bytes(_), _) | (_, Value::Bytes(_)) => {
+            byte_text::to_bytes(a)?.cmp(&byte_text::to_bytes(b)?)
+        }
         (Value::Text(_), n) | (n, Value::Text(_)) if n.is_number() => {
             let is_text_first = matches!(a, Value::Text(_));
             match mixed {
@@ -455,27 +535,98 @@ pub fn compare(a: &Value, b: &Value, ignores_case: bool, mixed: Mixed) -> Res<Op
                 }
             }
         }
+        // A number that is too large for a Decimal is compared with fewer digits.
+        _ if is_decimal(a, b)
+            && let (Ok(a), Ok(b)) = (to_decimal(a), to_decimal(b)) =>
+        {
+            a.cmp(&b)
+        }
         _ => number(to_double(a)?, to_double(b)?),
     }))
 }
 
+/// Calculates with the numbers that most loops use, before all other types are looked at.
+fn quick(op: Operator, a: &Value, b: &Value) -> Option<Value> {
+    let long = |v: &Value| match v {
+        Value::Integer(v) => Some(i32::from(*v)),
+        Value::Long(v) => Some(*v),
+        _ => None,
+    };
+    let order = match (a, b) {
+        // Two Integers can have a result that is an Integer.
+        (Value::Integer(_), Value::Integer(_)) => return None,
+        (Value::Integer(_) | Value::Long(_), Value::Integer(_) | Value::Long(_)) => {
+            let (x, y) = (long(a)?, long(b)?);
+            let result = match op {
+                Operator::Add => x.checked_add(y),
+                Operator::Subtract => x.checked_sub(y),
+                Operator::Multiply => x.checked_mul(y),
+                _ => None,
+            };
+            if result.is_some() {
+                return result.map(Value::Long);
+            }
+            x.cmp(&y)
+        }
+        (Value::Double(_), Value::Double(_) | Value::Integer(_) | Value::Long(_))
+        | (Value::Integer(_) | Value::Long(_), Value::Double(_)) => {
+            let double = |v: &Value| match v {
+                Value::Double(v) => Some(*v),
+                v => long(v).map(f64::from),
+            };
+            let (x, y) = (double(a)?, double(b)?);
+            let result = match op {
+                Operator::Add => Some(x + y),
+                Operator::Subtract => Some(x - y),
+                Operator::Multiply => Some(x * y),
+                _ => None,
+            };
+            if let Some(result) = result.filter(|v| v.is_finite()) {
+                return Some(Value::Double(result));
+            }
+            x.partial_cmp(&y)?
+        }
+        (Value::Currency(x), Value::Currency(y)) => {
+            let result = match op {
+                Operator::Add => x.checked_add(*y),
+                Operator::Subtract => x.checked_sub(*y),
+                _ => None,
+            };
+            if result.is_some() {
+                return result.map(Value::Currency);
+            }
+            x.cmp(y)
+        }
+        _ => return None,
+    };
+    ordered(op, order).map(Value::Bool)
+}
+
+/// The answer of a comparison, when the operator is one.
+fn ordered(op: Operator, order: Ordering) -> Option<bool> {
+    Some(match op {
+        Operator::Equal => order.is_eq(),
+        Operator::NotEqual => order.is_ne(),
+        Operator::Less => order.is_lt(),
+        Operator::LessOrEqual => order.is_le(),
+        Operator::Greater => order.is_gt(),
+        Operator::GreaterOrEqual => order.is_ge(),
+        _ => return None,
+    })
+}
+
 pub fn calculate(op: Operator, a: &Value, b: &Value, ignores_case: bool, mixed: Mixed) -> Res {
     use Operator as O;
+    if let Some(result) = quick(op, a, b) {
+        return Ok(result);
+    }
     match op {
         O::Join => return join(a, b),
         O::And | O::Or | O::Xor | O::Equivalent | O::Implies => return logic(op, a, b),
         O::Equal | O::NotEqual | O::Less | O::LessOrEqual | O::Greater | O::GreaterOrEqual => {
-            return Ok(match compare(a, b, ignores_case, mixed)? {
-                None => Value::Null,
-                Some(order) => Value::Bool(match op {
-                    O::Equal => order.is_eq(),
-                    O::NotEqual => order.is_ne(),
-                    O::Less => order.is_lt(),
-                    O::LessOrEqual => order.is_le(),
-                    O::Greater => order.is_gt(),
-                    _ => order.is_ge(),
-                }),
-            });
+            let order = compare(a, b, ignores_case, mixed)?;
+            let is_true = order.and_then(|order| ordered(op, order));
+            return Ok(is_true.map_or(Value::Null, Value::Bool));
         }
         _ => {}
     }
@@ -490,10 +641,14 @@ pub fn calculate(op: Operator, a: &Value, b: &Value, ignores_case: bool, mixed: 
         O::Add if matches!((a, b), (Value::Text(_), Value::Text(_) | Value::Empty)) => join(a, b),
         O::Add if matches!((a, b), (Value::Empty, Value::Text(_))) => join(a, b),
         O::Add | O::Subtract | O::Multiply => arithmetic(op, a, b),
+        O::Divide if is_decimal(a, b) => decimal_arithmetic(op, a, b),
         O::Divide => {
             let (x, y) = (to_double(a)?, to_double(b)?);
             if y == 0.0 {
                 return Err(Fault::new(if x == 0.0 { 6 } else { 11 }));
+            }
+            if is_single(rank(a), rank(b)) && ((x / y) as f32).is_finite() {
+                return Ok(Value::Single((x / y) as f32));
             }
             double(x / y)
         }

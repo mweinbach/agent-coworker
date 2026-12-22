@@ -1,4 +1,6 @@
 mod macro_code;
+mod macro_events;
+mod macro_forms;
 mod macros;
 mod older;
 mod pivot_forms;

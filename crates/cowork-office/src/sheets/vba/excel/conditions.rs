@@ -1,4 +1,4 @@
-//! Rules for what can be typed into cells, and looks that depend on their values.
+//! Looks that depend on the values of cells.
 
 use serde_json::{Map, Value as Json, json};
 
@@ -8,19 +8,8 @@ use super::super::fault::{Fault, Res};
 use super::super::machine::Machine;
 use super::super::value::Value;
 use super::{Range, Thing, color_text, no_member, object};
-use crate::sheets::model::Validation;
 
-const VALIDATIONS: [&str; 8] = [
-    "",
-    "whole",
-    "decimal",
-    "list",
-    "date",
-    "time",
-    "text_length",
-    "custom",
-];
-const OPERATORS: [(&str, &str); 8] = [
+pub(super) const OPERATORS: [(&str, &str); 8] = [
     ("between", "between"),
     ("not_between", "notBetween"),
     ("=", "equal"),
@@ -50,7 +39,7 @@ const ICON_SETS: [&str; 17] = [
     "5Quarters",
 ];
 
-fn operator(number: i32) -> Res<&'static str> {
+pub(super) fn operator(number: i32) -> Res<&'static str> {
     let found = usize::try_from(number - 1)
         .ok()
         .and_then(|i| OPERATORS.get(i));
@@ -59,7 +48,7 @@ fn operator(number: i32) -> Res<&'static str> {
 
 impl Machine<'_> {
     /// A limit of a rule: a formula, a number, or a text.
-    fn limit(&mut self, value: &Value) -> Res<Json> {
+    pub(super) fn limit(&mut self, value: &Value) -> Res<Json> {
         let value = self.plain(value.clone())?;
         Ok(match &value {
             Value::Text(text) if text.starts_with('=') => json!(&**text),
@@ -71,164 +60,10 @@ impl Machine<'_> {
         })
     }
 
-    fn validation_of(&mut self, range: &Range) -> Res<Validation> {
-        self.excel.book.refresh()?;
-        let area = range.first()?;
-        let rules = &self.excel.book.sheet(range.sheet)?.validations;
-        let rule = rules
-            .iter()
-            .find(|v| v.areas.iter().any(|a| a.contains(area.top, area.left)));
-        rule.cloned()
-            .ok_or_else(|| Fault::excel("The cells have no rule for what can be typed into them."))
-    }
-
-    pub(super) fn validation_get(&mut self, range: &Range, name: &str, args: &Args) -> Res {
-        match name {
-            "add" | "modify" => {
-                let [kind, alert, operator_number, first, second] =
-                    args.bind(["type", "alertstyle", "operator", "formula1", "formula2"])?;
-                let number = self.long(&kind, 0)?;
-                let kind = usize::try_from(number)
-                    .ok()
-                    .and_then(|i| VALIDATIONS.get(i));
-                let kind = *kind.ok_or_else(|| Fault::new(5))?;
-                let mut op = json!({"op": "validation", "type": kind});
-                // A warning lets people keep what they typed.
-                op["allow_other"] = (self.long(&alert, 1)? != 1).into();
-                match kind {
-                    // "Any value" is no rule at all.
-                    "" => return self.clear_validation(range),
-                    "list" => {
-                        let list = self.text(&first)?;
-                        op["list"] = match list.strip_prefix('=') {
-                            Some(source) => json!(format!("={source}")),
-                            None => list
-                                .split(',')
-                                .map(str::trim)
-                                .filter(|w| !w.is_empty())
-                                .collect(),
-                        };
-                    }
-                    "custom" => op["value"] = self.text(&first)?.into(),
-                    _ => {
-                        op["operator"] = operator(self.long(&operator_number, 1)?)?.into();
-                        op["value"] = self.limit(&first)?;
-                        if !second.is_missing() {
-                            op["value2"] = self.limit(&second)?;
-                        }
-                    }
-                }
-                for area in range.all()? {
-                    let own = self.excel.book.name(range.sheet, area)?;
-                    self.excel
-                        .book
-                        .note(json!({"op": "clear_validation", "range": own}));
-                    op["range"] = own.into();
-                    self.excel.book.note(op.clone());
-                }
-                // Rules that are not possible are found now, at the line that made them.
-                self.excel.book.refresh()?;
-                Ok(Value::Empty)
-            }
-            "delete" => self.clear_validation(range),
-            "type" => {
-                let rule = self.validation_of(range)?;
-                let kinds = [
-                    "none",
-                    "whole",
-                    "decimal",
-                    "list",
-                    "date",
-                    "time",
-                    "textLength",
-                    "custom",
-                ];
-                Ok(Value::Long(
-                    kinds.iter().position(|k| *k == rule.kind).unwrap_or(0) as i32,
-                ))
-            }
-            "operator" => {
-                let rule = self.validation_of(range)?;
-                Ok(Value::Long(
-                    OPERATORS
-                        .iter()
-                        .position(|o| o.1 == rule.operator)
-                        .unwrap_or(0) as i32
-                        + 1,
-                ))
-            }
-            "formula1" | "formula2" => {
-                let rule = self.validation_of(range)?;
-                let formula = if name == "formula1" {
-                    rule.formula1
-                } else {
-                    rule.formula2
-                };
-                let formula = formula.unwrap_or_default();
-                // Choices are written without the quotes of the file.
-                let choices = formula.strip_prefix('"').and_then(|f| f.strip_suffix('"'));
-                Ok(match choices {
-                    Some(choices) => choices.into(),
-                    None if parse_number(&formula).is_some() => formula.into(),
-                    None => format!("={formula}").into(),
-                })
-            }
-            _ => no_member(),
-        }
-    }
-
-    fn clear_validation(&mut self, range: &Range) -> Res {
-        for area in range.all()? {
-            let own = self.excel.book.name(range.sheet, area)?;
-            self.excel
-                .book
-                .note(json!({"op": "clear_validation", "range": own}));
-        }
-        Ok(Value::Empty)
-    }
-
-    pub(super) fn validation_put(&mut self, range: &Range, name: &str, value: Value) -> Res<()> {
-        match name {
-            "inputmessage" => {
-                let message = self.text(&value)?;
-                if message.is_empty() {
-                    return Ok(());
-                }
-                for area in range.all()? {
-                    let own = self.excel.book.name(range.sheet, area)?;
-                    let made = self
-                        .excel
-                        .book
-                        .find_logged(|op| op["op"] == "validation" && op["range"] == own.as_str());
-                    let at =
-                        made.ok_or_else(|| Fault::excel("Add the rule before its message."))?;
-                    self.excel
-                        .book
-                        .revise(at, |op| op["message"] = message.as_str().into())?;
-                }
-                Ok(())
-            }
-            "showerror" => {
-                if !self.truth(&value, true)? {
-                    self.excel
-                        .note("Rules for typed values always show their message.");
-                }
-                Ok(())
-            }
-            "errormessage" | "errortitle" | "inputtitle" => {
-                if !self.text(&value)?.is_empty() {
-                    self.excel.note(
-                        "The error messages and titles of rules for typed values were left out.",
-                    );
-                }
-                Ok(())
-            }
-            "ignoreblank" | "incelldropdown" | "showinput" | "imemode" => Ok(()),
-            _ => no_member(),
-        }
-    }
-
     pub(super) fn conditions_get(&mut self, range: &Range, name: &str, args: &Args) -> Res {
+        if name == "delete" || name.starts_with("add") {
+            self.excel.book.guard_part(range.sheet, "format_cells")?;
+        }
         let rule = match name {
             "delete" => {
                 for area in range.all()? {

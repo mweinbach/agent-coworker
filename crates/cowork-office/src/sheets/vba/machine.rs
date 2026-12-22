@@ -13,12 +13,13 @@ use super::convert::{coerce, to_long, to_whole, whole};
 use super::eval::Target;
 use super::excel::{self, Excel};
 use super::fault::{Fault, FaultKind, Place, Res};
+use super::forms::{self, Forms};
 use super::host::Host;
 use super::lexer::Name;
 use super::objects::{self, Content, Object, Storage};
 use super::project::ModuleKind;
 use super::value::{Array, Dimension, Record, RecordType, Type, Value, Variable, check_memory};
-use super::{constants, functions};
+use super::{constants, functions, library};
 
 /// The stack of the thread that a macro runs on, and the part of it that a macro may use.
 pub const STACK: usize = 256 << 20;
@@ -40,7 +41,8 @@ pub struct ErrorState {
     pub number: i32,
     pub text: String,
     pub source: String,
-    pub line: u32,
+    /// The number of the line, when the text of the macro has numbers.
+    pub line: i32,
 }
 
 /// What a loop or a block keeps while it runs.
@@ -88,6 +90,18 @@ pub enum Passed {
 /// Messages and questions that one macro may show.
 const MAX_QUESTIONS: usize = 1_000;
 
+/// What macros keep in memory between runs while their workbook stays open.
+#[derive(Default)]
+pub struct Memory {
+    storages: Vec<Rc<Storage>>,
+    constants: HashMap<(u32, u32), Option<Value>>,
+    predeclared: HashMap<u32, Rc<Object>>,
+    types: HashMap<(u32, u32), Rc<RecordType>>,
+    seed: Option<u32>,
+    pub forms: Forms,
+    pub excel: excel::Kept,
+}
+
 pub struct Machine<'a> {
     pub modules: Rc<Vec<Module>>,
     /// Modules that could not be read, and why.
@@ -114,9 +128,30 @@ pub struct Machine<'a> {
     steps: u64,
     started: Instant,
     waited: Duration,
+    /// Whether a class implements another one.
+    pub has_interfaces: bool,
     /// How many messages and questions there were.
     questions: usize,
     stack: usize,
+    /// How many procedures of events run inside each other.
+    pub event_depth: u32,
+    pub forms: Forms,
+}
+
+/// The procedure that runs when an object of a module ends.
+fn end_name(module: &Module) -> &'static str {
+    match module.kind {
+        ModuleKind::Form => "userform_terminate",
+        _ => "class_terminate",
+    }
+}
+
+/// Says which classes want to know when their objects end.
+fn want_ends(modules: &[Module]) {
+    let ends = modules
+        .iter()
+        .map(|m| m.procedure(end_name(m), &[ProcedureKind::Sub]).is_some());
+    objects::set_wants_end(ends.collect());
 }
 
 /// Where the stack is now.
@@ -127,32 +162,27 @@ fn stack_place() -> usize {
 
 impl<'a> Machine<'a> {
     pub fn new(
-        modules: Vec<Module>,
+        modules: Rc<Vec<Module>>,
         broken: Vec<String>,
         excel: Excel<'a>,
         host: &'a mut dyn Host,
         limits: Limits,
+        memory: Memory,
     ) -> Self {
-        let wants_end = modules
-            .iter()
-            .map(|m| {
-                m.procedure("class_terminate", &[ProcedureKind::Sub])
-                    .is_some()
-            })
-            .collect();
-        objects::set_wants_end(wants_end);
+        want_ends(&modules);
         Self {
-            modules: Rc::new(modules),
+            has_interfaces: modules.iter().any(|m| !m.implements.is_empty()),
+            modules,
             broken,
-            storages: Vec::new(),
-            constants: HashMap::new(),
-            predeclared: HashMap::new(),
-            types: HashMap::new(),
+            storages: memory.storages,
+            constants: memory.constants,
+            predeclared: memory.predeclared,
+            types: memory.types,
             error: ErrorState::default(),
             host,
             excel,
             current: 0,
-            seed: 0x0005_0000,
+            seed: memory.seed.unwrap_or(0x0005_0000),
             printed: String::new(),
             printed_bytes: 0,
             refused: Vec::new(),
@@ -162,11 +192,63 @@ impl<'a> Machine<'a> {
             waited: Duration::ZERO,
             questions: 0,
             stack: stack_place(),
+            event_depth: 0,
+            forms: memory.forms,
         }
     }
 
-    /// Makes the variables of all modules. Those of classes come with each object.
+    /// Gives what the next machine for the same workbook goes on with.
+    pub fn release(mut self) -> Memory {
+        Memory {
+            storages: self.storages,
+            constants: self.constants,
+            predeclared: self.predeclared,
+            types: self.types,
+            seed: Some(self.seed),
+            forms: self.forms.kept(),
+            excel: self.excel.keep(),
+        }
+    }
+
+    /// Starts to count time and steps anew, for what a person does next in a form.
+    pub fn rest(&mut self) {
+        if self.host.has_person() {
+            (self.steps, self.questions) = (0, 0);
+            (self.started, self.waited) = (Instant::now(), Duration::ZERO);
+        }
+    }
+
+    /// Leaves out time in which a person thought.
+    pub fn waited(&mut self, time: Duration) {
+        self.waited += time;
+    }
+
+    /// Starts to count everything anew, for the next task.
+    pub fn begin(&mut self) {
+        (self.steps, self.questions, self.printed_bytes) = (0, 0, 0);
+        (self.started, self.waited) = (Instant::now(), Duration::ZERO);
+        self.refused.clear();
+        self.excel.notes.clear();
+        self.error = ErrorState::default();
+    }
+
+    /// Empties all variables, as the End statement does. No object is told about it.
+    pub fn forget(&mut self) -> Res<()> {
+        self.forms.close_all();
+        self.publish_forms(true)?;
+        objects::clear();
+        want_ends(&self.modules);
+        self.storages.clear();
+        self.predeclared.clear();
+        self.prepare()
+    }
+
+    /// Makes the variables of all modules, unless they are there from before. Those of classes come
+    /// with each object.
     pub fn prepare(&mut self) -> Res<()> {
+        if !self.storages.is_empty() {
+            return Ok(());
+        }
         let modules = self.modules.clone();
         for (i, module) in modules.iter().enumerate() {
             let storage = if module.is_class() {
@@ -179,7 +261,7 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
-    fn storage(&mut self, at: u32, module: &Module) -> Res<Storage> {
+    pub fn storage(&mut self, at: u32, module: &Module) -> Res<Storage> {
         let variables = module.variables.iter().map(|v| self.variable(at, None, v));
         Ok(Storage {
             variables: variables.collect::<Res<_>>()?,
@@ -231,6 +313,8 @@ impl<'a> Machine<'a> {
         if self.questions > MAX_QUESTIONS {
             return Err(Fault::limit("The macro shows too many messages."));
         }
+        // The forms behind the message show what was done so far.
+        self.publish_forms(true)?;
         let start = Instant::now();
         let result = wait(self.host);
         self.waited += start.elapsed();
@@ -301,22 +385,25 @@ impl<'a> Machine<'a> {
         {
             return Ok(Binding::Own);
         }
+        if own.kind == ModuleKind::Form && forms::is_own(self.forms.design(&own.name.shown), name) {
+            return Ok(Binding::Own);
+        }
         if let Some(found) = self.look_up_outside(name) {
             return Ok(found);
         }
         if own.has_explicit {
             return self.invalid(format!("\"{}\" is not declared.", name.shown));
         }
-        self.add_local(procedure, name).map(Binding::Local)
+        self.add_local(own, procedure, name).map(Binding::Local)
     }
 
     /// Adds a variable that the procedure uses without declaring it.
-    pub fn add_local(&self, procedure: &Procedure, name: &Name) -> Res<u32> {
+    pub fn add_local(&self, module: &Module, procedure: &Procedure, name: &Name) -> Res<u32> {
         let mut locals = procedure.locals.borrow_mut();
         let at = locals.len() as u32;
         locals.push(Rc::new(Declaration {
             name: name.clone(),
-            kind: Type::Variant,
+            kind: module.type_for(name),
             bounds: None,
             makes_object: false,
             is_public: false,
@@ -366,7 +453,12 @@ impl<'a> Machine<'a> {
         }
         let is_enumeration =
             modules().any(|(_, m)| m.enumerations.iter().any(|e| e.lower == name.lower));
-        if is_enumeration || matches!(&*name.lower, "vba" | "excel" | "vbaproject" | "scripting") {
+        if is_enumeration
+            || matches!(
+                &*name.lower,
+                "vba" | "excel" | "vbaproject" | "scripting" | "msforms" | "stdole"
+            )
+        {
             return Some(Binding::Prefix);
         }
         if let Some(at) = functions::find(name) {
@@ -379,7 +471,9 @@ impl<'a> Machine<'a> {
             return Some(Binding::Global);
         }
         // Enumerations of Excel, as in XlDirection.xlUp.
-        let is_excel_name = ["xl", "vb", "mso"].iter().any(|p| name.starts_with(p));
+        let is_excel_name = ["xl", "vb", "mso", "fm"]
+            .iter()
+            .any(|p| name.starts_with(p));
         (is_excel_name && constants::is_enumeration(name)).then_some(Binding::Prefix)
     }
 
@@ -396,7 +490,10 @@ impl<'a> Machine<'a> {
             ModuleKind::Document => self.document(at).ok_or_else(|| {
                 Fault::with(424, format!("The sheet of \"{name}\" does not exist."))
             }),
-            ModuleKind::Form => self.refuse(&format!("show the form {name}")),
+            ModuleKind::Form => match self.predeclared.get(&at) {
+                Some(object) => Ok(object.clone()),
+                None => self.new_form(at, true),
+            },
             ModuleKind::Class if module.is_predeclared => {
                 if let Some(object) = self.predeclared.get(&at) {
                     return Ok(object.clone());
@@ -409,6 +506,17 @@ impl<'a> Machine<'a> {
                 424,
                 format!("\"{name}\" is a module and not an object."),
             )),
+        }
+    }
+
+    /// Makes a form the one that its name stands for.
+    pub fn keep_default(&mut self, module: u32, form: Rc<Object>) {
+        self.predeclared.insert(module, form);
+    }
+
+    pub fn forget_default(&mut self, module: u32, form: &Rc<Object>) {
+        if (self.predeclared.get(&module)).is_some_and(|known| Rc::ptr_eq(known, form)) {
+            self.predeclared.remove(&module);
         }
     }
 
@@ -627,6 +735,12 @@ impl<'a> Machine<'a> {
 
     /// A type with names of enumerations resolved. Names that are not known are an error.
     pub fn known_type(&mut self, module: u32, kind: &Type) -> Res<Type> {
+        if let Type::SizedString(name) = kind {
+            let name = Expr::Name(Name::new(name), Cell::new(Binding::Unknown));
+            let length = to_long(&self.constant_value(module, None, &name)?)?;
+            let length = u32::try_from(length).ok().filter(|n| *n > 0);
+            return length.map(Type::FixedString).ok_or_else(|| Fault::new(5));
+        }
         let Type::Named(name) = kind else {
             return Ok(kind.clone());
         };
@@ -641,7 +755,11 @@ impl<'a> Machine<'a> {
         {
             return Ok(Type::Long);
         }
-        if excel::is_class(name) || matches!(&**name, "collection" | "dictionary" | "errobject") {
+        if excel::is_class(name)
+            || library::is_class(name)
+            || forms::is_class(name)
+            || matches!(&**name, "collection" | "dictionary" | "errobject")
+        {
             return Ok(kind.clone());
         }
         if functions::is_refused_class(name) {
@@ -722,11 +840,15 @@ impl<'a> Machine<'a> {
         let modules = self.modules.clone();
         let declaration = &modules[module as usize];
         if declaration.kind == ModuleKind::Form {
-            return self.refuse(&format!("show the form {}", declaration.name.shown));
+            return self.new_form(module, false);
         }
         check_memory(256)?;
         let storage = self.storage(module, declaration)?;
-        let object = Object::new(Content::Instance { module, storage });
+        let object = Object::new(Content::Instance {
+            module,
+            storage,
+            form: None,
+        });
         if let Some(at) = declaration.procedure("class_initialize", &[ProcedureKind::Sub]) {
             self.invoke(module, at as u32, Some(object.clone()), Vec::new())?;
         }
@@ -736,12 +858,14 @@ impl<'a> Machine<'a> {
     /// Runs the Class_Terminate of objects that ended.
     pub fn terminate_objects(&mut self) -> Res<()> {
         while let Some(object) = objects::next_to_terminate() {
-            let Content::Instance { module, .. } = &object.content else {
+            let Content::Instance { module, form, .. } = &object.content else {
                 continue;
             };
-            let at = self
-                .module(*module)
-                .procedure("class_terminate", &[ProcedureKind::Sub]);
+            if let Some(form) = form {
+                form.set_owner(&object);
+            }
+            let declaration = self.module(*module);
+            let at = declaration.procedure(end_name(declaration), &[ProcedureKind::Sub]);
             if let Some(at) = at {
                 self.invoke(*module, at as u32, Some(object.clone()), Vec::new())?;
             }
@@ -767,6 +891,9 @@ impl<'a> Machine<'a> {
         let mut passed: Vec<Passed> = parameters.iter().map(|_| Passed::Missing).collect();
         let mut returned = Vec::new();
         let mut list = Vec::new();
+        // The variables that a list of arguments can change, with their places in it.
+        let mut listed = Vec::new();
+        let mut before = None;
         for (i, argument) in arguments.iter().enumerate() {
             let place = match &argument.name {
                 Some(name) => {
@@ -783,6 +910,15 @@ impl<'a> Machine<'a> {
             let last_is_list = parameters.last().is_some_and(|p| p.is_list);
             if last_is_list && place + 1 >= parameters.len() {
                 list.push(match &argument.value {
+                    Some(value @ (Expr::Name(..) | Expr::Call(..) | Expr::Member(..))) => {
+                        let target = self.reach(f, value)?;
+                        if let Target::Place { variable, .. } = &target
+                            && !variable.is_constant
+                        {
+                            listed.push((list.len(), target.clone()));
+                        }
+                        self.read(target)?
+                    }
                     Some(value) => self.eval(f, value)?,
                     None => Value::Missing,
                 });
@@ -811,9 +947,31 @@ impl<'a> Machine<'a> {
         }
         if parameters.last().is_some_and(|p| p.is_list) {
             let last = parameters.len() - 1;
-            passed[last] = Passed::Value(Value::Array(Rc::new(Array::list(0, list)?)));
+            let list = Rc::new(Array::list(0, list)?);
+            let variable = Rc::new(Variable {
+                value: RefCell::new(Value::Array(list.clone())),
+                kind: Type::Variant,
+                is_constant: false,
+                makes_object: false,
+                is_array: true,
+            });
+            passed[last] = Passed::Variable(variable.clone());
+            before = Some((variable, list));
         }
         let result = self.invoke(module, at, me, passed)?;
+        if let Some((variable, before)) = before
+            && let Value::Array(after) = variable.get()
+        {
+            for (place, target) in listed {
+                let Some(new) = after.values().get(place) else {
+                    continue;
+                };
+                if !new.is_same(before.get(place)) {
+                    let is_set = matches!(new, Value::Object(_) | Value::Nothing);
+                    self.write(f, target, new.clone(), is_set)?;
+                }
+            }
+        }
         for (variable, target) in returned {
             let value = variable.get();
             let is_set = matches!(value, Value::Object(_) | Value::Nothing);
@@ -867,13 +1025,15 @@ impl<'a> Machine<'a> {
             Some((module as u32, at as u32))
         });
         let (module, at) = found.ok_or_else(|| Fault::new(35))?;
-        let result = self.invoke(module, at, None, Vec::new());
-        // A line can end with a semicolon, and nothing comes after it.
+        self.invoke(module, at, None, Vec::new())
+    }
+
+    /// Prints a line that ended with a semicolon and that nothing came after.
+    pub fn finish_line(&mut self) {
         let line = std::mem::take(&mut self.printed);
         if !line.is_empty() {
             self.host.print(&line);
         }
-        result
     }
 
     /// Runs a procedure and gives its result.
@@ -950,7 +1110,10 @@ impl<'a> Machine<'a> {
             f.set_variable(place, Rc::new(variable));
         }
         let caller = std::mem::replace(&mut self.current, module);
+        // What its statements do is told to events, also when a member of Excel called it.
+        let was_inside = self.excel.set_inside(false);
         let result = self.run(&f);
+        self.excel.set_inside(was_inside);
         self.current = caller;
         result?;
         if procedure.has_result() {
@@ -994,14 +1157,19 @@ impl<'a> Machine<'a> {
     /// Whether an object is of a class, by the name of the class in lower case.
     pub fn is_a(&self, object: &Object, name: &str) -> bool {
         match &object.content {
-            Content::Instance { module, .. } => {
+            Content::Instance { module, form, .. } => {
                 let module = self.module(*module);
                 *module.name.lower == *name
                     || module.implements.iter().any(|i| *i.lower == *name)
                     || name == "object"
+                    || form.is_some() && name == "userform"
             }
+            Content::Form(form, piece) => piece.is_a(form, name),
+            Content::Returned(value) => value.type_name().eq_ignore_ascii_case(name),
+            Content::Forms => name == "object",
             Content::Collection(_) => matches!(name, "collection" | "object"),
             Content::Dictionary(_) => matches!(name, "dictionary" | "object"),
+            Content::Library(library) => library.is_a(name),
             Content::Error => matches!(name, "errobject" | "object"),
             Content::Excel(thing) => excel::is_a(thing, name),
             Content::Debug | Content::Gone => false,
@@ -1039,6 +1207,7 @@ impl<'a> Machine<'a> {
             if !fault.can_be_handled() || f.handling.get().is_some() {
                 return Err(fault);
             }
+            let line = procedure.line_number(at);
             match f.on_error.get() {
                 OnError::Next => at += 1,
                 OnError::GoTo(target) => {
@@ -1050,7 +1219,7 @@ impl<'a> Machine<'a> {
             self.error = ErrorState {
                 number: fault.number,
                 source: fault.source.clone().unwrap_or_else(|| "VBAProject".into()),
-                line: fault.place.as_ref().map_or(0, |p| p.line),
+                line,
                 text: fault.text,
             };
         }

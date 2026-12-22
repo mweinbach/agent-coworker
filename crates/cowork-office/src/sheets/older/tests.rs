@@ -3,8 +3,11 @@
 use crate::sheets::convert::edit_file;
 use crate::sheets::edit::parse_ops;
 use crate::sheets::package::Package;
-use crate::sheets::vba::sample::with_macros;
-use crate::sheets::vba::{Button, Host, Limits, Message, ModuleKind, Question, run_macro};
+use crate::sheets::vba::sample::{project_bytes_and_forms, with_macros};
+use crate::sheets::vba::{
+    Button, Form, Host, Limits, Message, ModuleKind, Question, extract_project, read_forms,
+    run_macro,
+};
 use crate::sheets::write::blank_xlsx;
 use crate::sheets::xml::Element;
 
@@ -70,11 +73,28 @@ pub fn noise(seed: u64) -> impl FnMut(usize) -> usize {
         (state % limit.max(1) as u64) as usize
     }
 }
+/// Code that runs when a person turned macros on, and only then.
+const EVENTS: &str = "Private Sub Workbook_Open()
+    Worksheets(1).Unprotect
+    Worksheets(1).Range(\"J1\").Value = \"opened\"
+End Sub
+
+Private Sub Workbook_SheetChange(ByVal Sh As Object, ByVal Target As Range)
+    If Target.Column = 1 Then Sh.Range(\"J2\").Value = Target.Value
+End Sub";
+
 /// A `vbaProject.bin` with a macro that writes into the first cell of the first sheet.
 pub fn project() -> Vec<u8> {
     let blank = blank_xlsx(&["A".to_owned()]).unwrap();
-    let code = "Sub Fill()\n    Worksheets(1).Range(\"A1\").Value = 41 + 1\n    MsgBox ThisWorkbook.Name\nEnd Sub";
-    let file = with_macros(&blank, &[("Module1", ModuleKind::Standard, code)]).unwrap();
+    let code = "Sub Fill()\n    Worksheets(1).Unprotect\n    Worksheets(1).Range(\"A1\").Value = 41 + 1\n    MsgBox ThisWorkbook.Name\nEnd Sub";
+    let file = with_macros(
+        &blank,
+        &[
+            ("ThisWorkbook", ModuleKind::Document, EVENTS),
+            ("Module1", ModuleKind::Standard, code),
+        ],
+    )
+    .unwrap();
     let mut package = Package::open(&file).unwrap();
     package.bytes("xl/vbaProject.bin").unwrap().unwrap()
 }
@@ -122,12 +142,31 @@ pub fn run_and_save(file: &[u8], name: &str) {
 }
 
 #[test]
-#[ignore = "writes tests/fixtures/macros.xls again"]
-fn writes_the_sample() {
+#[ignore = "writes tests/fixtures/macros.xls and macros.xlsb again"]
+fn writes_the_samples() {
     let plain = include_bytes!("../../../tests/fixtures/workbook.xls");
     let file = crate::vba::tests::add_project(plain, "/_VBA_PROJECT_CUR", &project());
     let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
     std::fs::write(format!("{folder}/macros.xls"), file).unwrap();
+    let file = super::xlsb::tests::with_project(&project());
+    std::fs::write(format!("{folder}/macros.xlsb"), file).unwrap();
+}
+
+#[test]
+fn forms_of_an_xls_go_into_the_new_file() {
+    let form = Form::new("Entry");
+    let code = [("Entry", ModuleKind::Form, "")];
+    let project = project_bytes_and_forms(&code, std::slice::from_ref(&form)).unwrap();
+    let plain = include_bytes!("../../../tests/fixtures/workbook.xls");
+    let old = crate::vba::tests::add_project(plain, "/_VBA_PROJECT_CUR", &project);
+    let (new, _) = super::modern(&old, "a.xls").unwrap();
+    let expected = read_forms(&project).unwrap();
+    assert_eq!(expected.len(), 1);
+    for file in [&old[..], &new] {
+        let project = extract_project(file).unwrap().unwrap();
+        let forms = read_forms(&project).unwrap();
+        assert_eq!(forms, expected);
+    }
 }
 
 #[test]

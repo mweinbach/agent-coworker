@@ -809,6 +809,11 @@ pub enum ChatInteraction {
         cwd: Option<String>,
         reason: Option<String>,
         risk_code: Option<String>,
+        /// What is asked and what it means, for something that is no command of a shell.
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        detail: Option<String>,
         #[serde(default)]
         dangerous: bool,
     },

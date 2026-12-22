@@ -7,13 +7,13 @@ use super::{
     Buttons, Choice, Face, Level, MAX_COLUMNS, MAX_SLICERS, PivotName, ROW_HEIGHT, Slicer, Targets,
     Timeline,
 };
+use crate::sheets::filter::{self, Rule};
 use crate::sheets::formula::token::same_name;
 use crate::sheets::model::{DrawingKind, Value, Workbook};
 use crate::sheets::package::Package;
 use crate::sheets::pivot::read::serial;
 use crate::sheets::pivot::{MAX_ITEMS, Pivot};
 use crate::sheets::read_cells::unescape_text;
-use crate::sheets::table_filter::{self, ColumnRule};
 use crate::sheets::xml::Element;
 
 const EMU_PER_POINT: f64 = 12_700.0;
@@ -157,17 +157,14 @@ fn table_choices(book: &Workbook, sheet: usize, table: usize, column: usize) -> 
     let Some(data) = table.data_area() else {
         return Vec::new();
     };
-    let has_data = table_filter::passing(book, sheet, table, Some(column));
-    let own = table.filters.iter().find(|f| f.column == column);
-    let mut only = table.clone();
-    only.filters = own.cloned().into_iter().collect();
-    let chosen = table_filter::passing(book, sheet, &only, None);
+    let has_data = filter::passing(book, sheet, table, |own| own as usize != column);
+    let chosen = filter::passing(book, sheet, table, |own| own as usize == column);
     let col = data.left + column as u32;
     let mut places: HashMap<String, usize> = HashMap::new();
     let mut entries: Vec<Entry> = Vec::new();
     for (at, row) in (data.top..=data.bottom).enumerate() {
         let cell = sheet.cell(row, col);
-        let text = table_filter::shown(book, cell);
+        let text = filter::shown(book, cell);
         let at_entry = *places.entry(text.to_lowercase()).or_insert_with(|| {
             entries.push(Entry {
                 choice: Choice {
@@ -245,10 +242,10 @@ fn slicer_cache(
         let table = &book.sheets[sheet].tables[table];
         entry.field = table.columns.get(column).cloned().unwrap_or(entry.field);
         entry.targets = Targets::Table(table.name.clone());
-        let mut others = table.filters.iter();
-        entry.obstacle = others.any(|f| f.rule == ColumnRule::Other).then(|| {
-            "The table has a filter by rank, color, or date that only Excel can work out.".into()
-        });
+        let mut rules = table.filter_rules.iter();
+        entry.obstacle = rules
+            .any(|r| r.1 == Rule::Other)
+            .then(|| "The table has a filter that only Excel can work out.".into());
         return entry;
     }
     let data = root.child("data");

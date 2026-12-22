@@ -1,6 +1,7 @@
 //! Splits the text of a module into words, and leaves out what #If leaves out.
 
-use std::collections::HashMap;
+mod conditions;
+
 use std::rc::Rc;
 
 use super::dates;
@@ -63,6 +64,8 @@ pub struct SyntaxError {
     pub text: String,
 }
 
+type Parsed<T> = Result<T, SyntaxError>;
+
 pub fn error<T>(line: u32, text: impl Into<String>) -> Result<T, SyntaxError> {
     Err(SyntaxError {
         line,
@@ -75,10 +78,10 @@ const SIGNS: [&str; 24] = [
     "\\", "^", "=", "<", ">", ";", "#",
 ];
 
-/// The words of a module.
-pub fn tokens(source: &str) -> Result<Vec<Token>, SyntaxError> {
+/// The words of a module. `constants` are those that the project sets for #If.
+pub fn tokens(source: &str, constants: &str) -> Parsed<Vec<Token>> {
     let mut out = Vec::new();
-    let mut lines = active_lines(source)?.into_iter();
+    let mut lines = conditions::active_lines(source, constants)?.into_iter();
     while let Some((number, line)) = lines.next() {
         let mut number = number;
         let mut line = line;
@@ -118,12 +121,7 @@ fn continued(line: &str) -> Option<&str> {
 }
 
 /// Adds the words of one line. Tells whether it ends in a comment.
-fn line_tokens(
-    text: &str,
-    line: u32,
-    is_first: bool,
-    out: &mut Vec<Token>,
-) -> Result<bool, SyntaxError> {
+fn line_tokens(text: &str, line: u32, is_first: bool, out: &mut Vec<Token>) -> Parsed<bool> {
     let mut rest = text;
     let mut starts_statement = is_first;
     loop {
@@ -182,6 +180,7 @@ fn line_tokens(
                 '%' | '$' | '#' | '@' => true,
                 '&' => !next.is_some_and(|n| n.is_alphanumeric() || n == '"' || n == '_'),
                 '!' => !next.is_some_and(|n| n.is_alphabetic() || n == '[' || n == '_'),
+                '^' => is_long_sign(&rest[1..]),
                 _ => false,
             });
             if suffix.is_some() {
@@ -218,7 +217,19 @@ fn line_tokens(
     }
 }
 
-fn number(text: &str, line: u32) -> Result<Option<(Value, &str)>, SyntaxError> {
+/// Whether a `^` is the sign of a LongLong. As an operator, it has something to work with after it.
+fn is_long_sign(after: &str) -> bool {
+    let next = after.trim_start().chars().next();
+    match next {
+        None | Some(',' | ')' | '=' | '\'' | ':' | ';') => true,
+        Some(_) => after
+            .trim_start()
+            .get(..3)
+            .is_some_and(|w| w.eq_ignore_ascii_case("as ")),
+    }
+}
+
+fn number(text: &str, line: u32) -> Parsed<Option<(Value, &str)>> {
     let too_large = || SyntaxError {
         line,
         text: "A number is too large.".into(),
@@ -234,7 +245,9 @@ fn number(text: &str, line: u32) -> Result<Option<(Value, &str)>, SyntaxError> {
         let end = digits
             .find(|c: char| !c.is_digit(radix))
             .unwrap_or(digits.len());
-        if end == 0 {
+        // In `"a" &hour`, the sign joins two values.
+        let is_name = digits[end..].starts_with(|c: char| c.is_alphanumeric() || c == '_');
+        if end == 0 || is_name {
             return Ok(None);
         }
         let v = u64::from_str_radix(&digits[..end], radix).map_err(|_| too_large())?;
@@ -243,7 +256,10 @@ fn number(text: &str, line: u32) -> Result<Option<(Value, &str)>, SyntaxError> {
             let v = u32::try_from(v).map_err(|_| too_large())?;
             return Ok(Some((Value::Long(v as i32), rest)));
         }
-        let rest = rest.strip_prefix(['%', '^']).unwrap_or(rest);
+        if let Some(rest) = rest.strip_prefix('^') {
+            return Ok(Some((Value::LongLong(v as i64), rest)));
+        }
+        let rest = rest.strip_prefix('%').unwrap_or(rest);
         // The highest bit is the sign, also for short numbers.
         let value = if let Ok(v) = u16::try_from(v) {
             Value::Integer(v as i16)
@@ -294,7 +310,9 @@ fn number(text: &str, line: u32) -> Result<Option<(Value, &str)>, SyntaxError> {
         (Some('!'), _) => Value::Single(v as f32),
         (Some('#'), _) => Value::Double(v),
         (Some('@'), _) if v.abs() < 9e14 => Value::Currency((v * 10_000.0).round() as i64),
-        (Some('^'), _) if rest.len() == 1 && whole.is_some() => Value::LongLong(whole.unwrap_or(0)),
+        (Some('^'), _) if whole.is_some() && is_long_sign(&rest[1..]) => {
+            Value::LongLong(whole.unwrap_or(0))
+        }
         (_, Some(v)) => {
             let value = i16::try_from(v).map_or(Value::Long(v), Value::Integer);
             return Ok(Some((value, rest)));
@@ -302,137 +320,4 @@ fn number(text: &str, line: u32) -> Result<Option<(Value, &str)>, SyntaxError> {
         _ => return Ok(Some((Value::Double(v), rest))),
     };
     Ok(Some((value, &rest[1..])))
-}
-
-/// The lines that #If keeps, counted from 1.
-fn active_lines(source: &str) -> Result<Vec<(u32, &str)>, SyntaxError> {
-    // A block is active, or was active before, or none of it was active yet.
-    #[derive(PartialEq)]
-    enum Part {
-        Active,
-        Done,
-        Waiting,
-        /// Inside a part that is left out.
-        Outside,
-    }
-    let mut constants: HashMap<String, f64> = [
-        ("vba6", -1.0),
-        ("vba7", -1.0),
-        ("win32", -1.0),
-        ("win64", -1.0),
-    ]
-    .map(|(name, v)| (name.to_owned(), v))
-    .into();
-    let mut blocks: Vec<Part> = Vec::new();
-    let mut out = Vec::new();
-    for (i, text) in source.lines().enumerate() {
-        let line = i as u32 + 1;
-        let is_active = blocks.last().is_none_or(|b| *b == Part::Active);
-        let lower = text.trim().to_lowercase();
-        let Some(directive) = lower.strip_prefix('#').map(str::trim_start) else {
-            if is_active {
-                out.push((line, text));
-            }
-            continue;
-        };
-        let condition = |text: &str| {
-            let text = text.split('\'').next().unwrap_or_default().trim();
-            let text = text.strip_suffix("then").unwrap_or(text);
-            condition(text, &constants).ok_or(SyntaxError {
-                line,
-                text: "This #If condition cannot be read.".into(),
-            })
-        };
-        if let Some(text) = directive.strip_prefix("if ") {
-            blocks.push(if !is_active {
-                Part::Outside
-            } else if condition(text)? != 0.0 {
-                Part::Active
-            } else {
-                Part::Waiting
-            });
-        } else if let Some(text) = directive.strip_prefix("elseif ") {
-            match blocks.last_mut() {
-                Some(b) if *b == Part::Active => *b = Part::Done,
-                Some(b) if *b == Part::Waiting && condition(text)? != 0.0 => *b = Part::Active,
-                Some(_) => {}
-                None => return error(line, "#ElseIf without #If."),
-            }
-        } else if directive.starts_with("else") {
-            match blocks.last_mut() {
-                Some(b) if *b == Part::Active => *b = Part::Done,
-                Some(b) if *b == Part::Waiting => *b = Part::Active,
-                Some(_) => {}
-                None => return error(line, "#Else without #If."),
-            }
-        } else if directive.starts_with("end if") {
-            if blocks.pop().is_none() {
-                return error(line, "#End If without #If.");
-            }
-        } else if let Some((name, value)) = directive
-            .strip_prefix("const ")
-            .and_then(|t| t.split_once('='))
-        {
-            if is_active {
-                let value = condition(value)?;
-                constants.insert(name.trim().to_owned(), value);
-            }
-        } else if is_active {
-            // Such as a line that goes on with a number for a file.
-            out.push((line, text));
-        }
-        if blocks.len() > 100 {
-            return error(line, "Too many #If blocks are inside each other.");
-        }
-    }
-    Ok(out)
-}
-
-/// The value of an #If condition: names and numbers with Not, And, Or, and comparisons.
-fn condition(text: &str, constants: &HashMap<String, f64>) -> Option<f64> {
-    fn parts<'a>(text: &'a str, word: &str) -> Option<(&'a str, &'a str)> {
-        text.rfind(word)
-            .map(|at| (&text[..at], &text[at + word.len()..]))
-    }
-    let text = text.trim();
-    if text.len() > 500 {
-        return None;
-    }
-    let truth = |v: bool| if v { -1.0 } else { 0.0 };
-    let value = |text: &str| condition(text, constants);
-    if let Some((a, b)) = parts(text, " or ") {
-        return Some(truth((value(a)? != 0.0) | (value(b)? != 0.0)));
-    }
-    if let Some((a, b)) = parts(text, " and ") {
-        return Some(truth((value(a)? != 0.0) & (value(b)? != 0.0)));
-    }
-    if let Some(a) = text.strip_prefix("not ") {
-        return Some(truth(value(a)? == 0.0));
-    }
-    for (sign, test) in [
-        (">=", (|a, b| a >= b) as fn(f64, f64) -> bool),
-        ("<=", |a, b| a <= b),
-        ("<>", |a, b| a != b),
-        ("=", |a, b| a == b),
-        (">", |a, b| a > b),
-        ("<", |a, b| a < b),
-    ] {
-        if let Some((a, b)) = text.split_once(sign) {
-            return Some(truth(test(value(a)?, value(b)?)));
-        }
-    }
-    let inner = text.strip_prefix('(').and_then(|t| t.strip_suffix(')'));
-    if let Some(inner) = inner {
-        return value(inner);
-    }
-    match text {
-        "true" => Some(-1.0),
-        "false" => Some(0.0),
-        _ if text.starts_with(|c: char| c.is_ascii_digit() || c == '-') => text.parse().ok(),
-        // A name that is not known counts as zero.
-        _ if text.chars().all(|c| c.is_alphanumeric() || c == '_') && !text.is_empty() => {
-            Some(constants.get(text).copied().unwrap_or(0.0))
-        }
-        _ => None,
-    }
 }

@@ -73,7 +73,7 @@ impl Block {
 }
 
 /// Statements that work with files. They are known, so that running one can say what it is.
-const FILE_STATEMENTS: [(&str, &str); 12] = [
+const FILE_STATEMENTS: [(&str, &str); 13] = [
     ("open", "open files"),
     ("close", "close files"),
     ("print", "write to files"),
@@ -86,6 +86,7 @@ const FILE_STATEMENTS: [(&str, &str); 12] = [
     ("lock", "lock files"),
     ("unlock", "unlock files"),
     ("name", "rename files"),
+    ("width", "write to files"),
 ];
 
 impl Parser {
@@ -163,8 +164,10 @@ impl Parser {
                 self.add(Step::Exit)?;
                 return self.expect_end();
             }
+            // A label can come after the number of its line.
+            let is_number = matches!(self.peek().map(|t| &t.kind), Some(Kind::Constant(_)));
             if starts_line && self.label()? {
-                starts_line = false;
+                starts_line = is_number;
                 continue;
             }
             self.statement(all_static)?;
@@ -178,13 +181,20 @@ impl Parser {
     fn label(&mut self) -> Parsed<bool> {
         let label = match self.peek().map(|t| &t.kind) {
             Some(Kind::Constant(value)) => match whole_number(value) {
-                Some(number) => Name::new(&number.to_string()),
+                Some(number) => {
+                    if let Some(body) = &mut self.body {
+                        let at = body.steps.len();
+                        body.numbers.push((at, i32::try_from(number).unwrap_or(0)));
+                    }
+                    Name::new(&number.to_string())
+                }
                 None => return Ok(false),
             },
             Some(Kind::Word(name, None))
                 if matches!(self.peek_at(1).map(|t| &t.kind), Some(Kind::End(true)))
                     && ![
                         "else", "loop", "wend", "next", "end", "do", "stop", "return", "resume",
+                        "beep", "close", "reset",
                     ]
                     .contains(&&*name.lower) =>
             {
@@ -254,7 +264,7 @@ impl Parser {
                 }
             }
             "if" => return self.condition(all_static),
-            "elseif" | "else" => return self.other_condition(&word),
+            "elseif" | "else" => return self.other_condition(&word, all_static),
             "for" => return self.count(),
             "next" => return self.next(),
             "do" => {
@@ -354,7 +364,7 @@ impl Parser {
             }
             "stop" => {
                 self.at += 1;
-                self.add(Step::Refused("stop for debugging (Stop)"))?;
+                self.add(Step::Pause)?;
             }
             "redim" => {
                 self.at += 1;
@@ -444,9 +454,10 @@ impl Parser {
                 return Ok(());
             }
             if let Expr::Call(callee, arguments) = target {
-                if matches!(&*callee, Expr::Name(name, _) if matches!(&*name.lower, "mid" | "midb"))
+                if let Expr::Name(name, _) = &*callee
+                    && let "mid" | "midb" = &*name.lower
                 {
-                    return self.set_mid(arguments, value);
+                    return self.set_mid(arguments, value, &*name.lower == "midb");
                 }
                 self.add(Step::Let(Expr::Call(callee, arguments), value))?;
                 return Ok(());
@@ -467,7 +478,12 @@ impl Parser {
         Ok(())
     }
 
-    fn set_mid(&mut self, arguments: Vec<super::super::ast::Argument>, value: Expr) -> Parsed<()> {
+    fn set_mid(
+        &mut self,
+        arguments: Vec<super::super::ast::Argument>,
+        value: Expr,
+        in_bytes: bool,
+    ) -> Parsed<()> {
         let mut values = arguments.into_iter().map(|a| a.value);
         match (values.next(), values.next(), values.next()) {
             (Some(Some(target)), Some(Some(start)), length) => {
@@ -477,6 +493,7 @@ impl Parser {
                     start,
                     length,
                     value,
+                    in_bytes,
                 })?;
                 Ok(())
             }
@@ -516,7 +533,10 @@ impl Parser {
         let test = self.expression()?;
         self.expect("then")?;
         let jump = self.add(Step::JumpUnless(test, LATER))?;
-        if self.is_end() {
+        // After a colon, the statements are in the same line.
+        let goes_on = matches!(self.peek().map(|t| &t.kind), Some(Kind::End(true)))
+            && !matches!(self.peek_at(1).map(|t| &t.kind), None | Some(Kind::End(_)));
+        if self.is_end() && !goes_on {
             return self.open(Block::If {
                 line,
                 test: Some(jump),
@@ -561,7 +581,7 @@ impl Parser {
         self.land(test.into_iter().chain(ends))
     }
 
-    fn other_condition(&mut self, word: &str) -> Parsed<()> {
+    fn other_condition(&mut self, word: &str, all_static: bool) -> Parsed<()> {
         let Some(Block::If {
             line,
             test: Some(jump),
@@ -584,7 +604,7 @@ impl Parser {
         if self.is_end() {
             Ok(())
         } else {
-            self.statement(false)
+            self.statement(all_static)
         }
     }
 

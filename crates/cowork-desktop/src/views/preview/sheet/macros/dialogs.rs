@@ -9,8 +9,9 @@ use rune::{El, ScrollSpec, TextEdit, Tx, col, icon, row, text};
 use rune_kit::{ControlSize, Dialog, Kit, TextInput};
 
 use super::code::{self, Then};
-use super::run::{Asked, Report, Run};
-use super::{Macros, Shown, close, code_view, confirm, first, run, show, show_code, unlock};
+use super::engine::Asked;
+use super::run::{Kind, Report, Run};
+use super::{Macros, Shown, close, code_view, confirm, first, live, run, show, show_code, unlock};
 use crate::state::AppState;
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{self, FilledInput};
@@ -42,36 +43,38 @@ pub(in crate::views::preview::sheet) fn no_stick() -> ScrollSpec {
 }
 
 /// Adds the dialog to the window's top layer while there is something to show.
-pub(in crate::views::preview::sheet) fn push_dialog(
-    s: &AppState,
-    k: &Kit,
-    t: &ThemeTokens,
-    layer: &mut Vec<El>,
-) {
+pub(super) fn push_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) {
     let Some(v) = view(s) else { return };
-    let Some(shown) = &v.shown_macros else {
+    let shown = v.shown_macros.as_ref();
+    let run = v.live.run.as_ref();
+    let run = run.filter(|r| r.asked.is_some() || r.is_shown());
+    if run.is_none() && shown.is_none() {
         return;
     };
     let macros = &v.macros();
     let mut width = WIDTH;
-    let (title, about, body) = match shown {
-        Shown::List => list(s, v, macros, k, t),
-        Shown::Code(coder) => {
-            width = CODE_WIDTH;
-            code_view::dialog(v, macros, coder, k, t)
-        }
-        Shown::Locked(locked) => unlock::dialog(v, macros, locked, k, t),
-        Shown::First(first) => first::dialog(v, first, k, t),
-        Shown::Confirm { name, back } => question(v, macros, name, back.is_some(), k, t),
-        Shown::Run(run) => match &run.asked {
+    let (title, about, body) = match (run, shown) {
+        (Some(run), _) => match &run.asked {
             Some(Asked::Message(message, _)) => says(v, run, message, k, t),
             Some(Asked::Question(question, edit, _)) => asks(v, run, question, edit, k, t),
             None => working(s, v, run, k, t),
         },
-        Shown::Report(shown) => report(s, macros, shown, k, t),
+        (None, None) => return,
+        (None, Some(Shown::List)) => list(s, v, macros, k, t),
+        (None, Some(Shown::Code(coder))) => {
+            width = CODE_WIDTH;
+            code_view::dialog(v, macros, coder, k, t)
+        }
+        (None, Some(Shown::Locked(locked))) => unlock::dialog(v, macros, locked, k, t),
+        (None, Some(Shown::First(first))) => first::dialog(v, first, k, t),
+        (None, Some(Shown::Confirm { name, back })) => {
+            question(v, macros, name, back.is_some(), k, t)
+        }
+        (None, Some(Shown::TurnOn)) => turn_on(v, macros, k, t),
+        (None, Some(Shown::Report(shown))) => report(s, v, macros, shown, k, t),
     };
     // In a low window the code gets less room. Everything else scrolls.
-    let is_code = matches!(shown, Shown::Code(_));
+    let is_code = run.is_none() && matches!(shown, Some(Shown::Code(_)));
     let mut content = padded_dialog_body(about.as_deref(), body, t);
     if is_code {
         content = content.shrink().min_h(0.0);
@@ -84,16 +87,16 @@ pub(in crate::views::preview::sheet) fn push_dialog(
         .child(content);
     // A running macro ends by itself, by an answer, or with Stop. Nothing else may hide it.
     let dialog = match shown {
-        Shown::Run(_) => dialog.click_outside(false).close_disabled(true),
+        _ if run.is_some() => dialog.click_outside(false).close_disabled(true),
         // A copy that is being saved is opened next.
-        Shown::First(first) if first.is_wanted() => {
+        Some(Shown::First(first)) if first.is_wanted() => {
             dialog.click_outside(false).close_disabled(true)
         }
         // A click beside the code is no reason to leave it.
-        Shown::Code(_) => dialog
+        Some(Shown::Code(_)) => dialog
             .click_outside(false)
             .on_close_tx(|s: &mut AppState, tx: &mut Tx| code::leave(s, Then::Close, tx)),
-        Shown::Confirm { back: Some(_), .. } => {
+        Some(Shown::Confirm { back: Some(_), .. }) => {
             dialog.click_outside(false).on_close_tx(back_to_code)
         }
         _ => dialog.click_outside(true).on_close_tx(close),
@@ -205,6 +208,26 @@ fn list(s: &AppState, v: &SheetView, macros: &Arc<Macros>, k: &Kit, t: &ThemeTok
                 .child(rows),
         );
     }
+    if !v.live.output.is_empty() {
+        parts.push(output(s, v.live.output.len(), false, t));
+    }
+    let events = (reason.is_none() && has_code).then(|| {
+        let (label, is_on) = if v.live.is_on {
+            ("Turn off macros", true)
+        } else {
+            ("Turn on macros", false)
+        };
+        base::secondary_button(label)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                if is_on {
+                    live::turn_off(s, tx);
+                } else {
+                    show(s, Shown::TurnOn, CANCEL, tx);
+                }
+            })
+            .build(k)
+            .key("macro-events")
+    });
     let can_change = v.can_edit && v.can_hold_macros();
     let more = if let Some(first) = macros.first() {
         let label = if can_change {
@@ -222,8 +245,14 @@ fn list(s: &AppState, v: &SheetView, macros: &Arc<Macros>, k: &Kit, t: &ThemeTok
     } else {
         None
     };
-    parts.push(dialog_footer(more.into_iter().chain([close_button(k)])));
-    let about = "Macros are small programs in this file. They run only when you start one.";
+    parts.push(dialog_footer(
+        events.into_iter().chain(more).chain([close_button(k)]),
+    ));
+    let about = if v.live.is_on {
+        "Macros are on. They also run when something happens in this workbook, until you close it."
+    } else {
+        "Macros are small programs in this file. They run only when you start one."
+    };
     (
         format!("Macros in {}", v.name),
         Some(about.into()),
@@ -348,6 +377,80 @@ fn question(
     )
 }
 
+/// What the events of a workbook are for a person.
+const EVENTS: [(&[&str], &str); 7] = [
+    (&["open", "auto_open"], "when macros are turned on"),
+    (&["change", "calculate"], "when cells change"),
+    (&["selectionchange"], "when you choose cells"),
+    (
+        &["activate", "deactivate"],
+        "when you go to another sheet or chart",
+    ),
+    (
+        &["beforedoubleclick", "beforerightclick", "followhyperlink"],
+        "when you click",
+    ),
+    (&["beforesave", "aftersave"], "when you save"),
+    (
+        &["beforeclose", "auto_close"],
+        "when you close the workbook",
+    ),
+];
+
+/// Asks whether all code of the workbook may run when something happens.
+fn turn_on(v: &SheetView, macros: &Macros, k: &Kit, t: &ThemeTokens) -> Parts {
+    let is_heard = |names: &[&str]| {
+        let mut names = names.iter();
+        names.any(|name| cowork_office::sheets::vba::is_heard(&macros.heard, name))
+    };
+    let found = EVENTS.iter().filter(|(names, _)| is_heard(names));
+    let found: Vec<&str> = found.map(|(_, words)| *words).collect();
+    let when = match &found[..] {
+        [] => "Its code can then run by itself, such as at a time that it sets.".to_owned(),
+        [only] => format!("Its code then runs by itself {only}."),
+        [first @ .., last] => {
+            format!(
+                "Its code then runs by itself {}, and {last}.",
+                first.join(", ")
+            )
+        }
+    };
+    let limits = "It can change anything in this workbook, and you can undo that. It cannot use other files, programs, or the internet. This ends when you close the workbook or turn macros off.";
+    let lines = [when, limits.to_owned()].into_iter().enumerate();
+    let lines = lines.map(|(at, words)| {
+        text(words)
+            .key(format!("macro-turn-on-{at}"))
+            .font(t.body)
+            .color(if at == 0 { t.text_base } else { t.text_muted })
+            .wrap()
+            .w_full()
+    });
+    let first = macros.first().map_or_else(String::new, |m| m.name.clone());
+    let look = base::secondary_button("View code")
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            show_code(s, &first, None, tx);
+        })
+        .build(k)
+        .key("macro-view");
+    let cancel = base::secondary_button("Cancel")
+        .on_press(close)
+        .build(k)
+        .default_button()
+        .key(CANCEL);
+    let yes = base::primary_button("Turn on macros")
+        .on_press(live::turn_on)
+        .build(k)
+        .key("macro-turn-on");
+    (
+        format!("Turn on macros in {}?", v.name),
+        Some(
+            "Macros are code that someone put in this file. Turn them on only if you trust them."
+                .into(),
+        ),
+        body(lines.chain([dialog_footer([look, cancel, yes])])),
+    )
+}
+
 fn stop_button(run: &Run, k: &Kit) -> El {
     let label = if run.is_stopping {
         "Stopping…"
@@ -359,7 +462,7 @@ fn stop_button(run: &Run, k: &Kit) -> El {
         .on_press(run::stop)
         .build(k)
         .key(STOP)
-        .help("Stops the macro. Nothing in the workbook is changed then.")
+        .help("Stops the code. What it did in the workbook is left out then.")
 }
 
 fn working(s: &AppState, v: &SheetView, run: &Run, k: &Kit, t: &ThemeTokens) -> Parts {
@@ -369,7 +472,7 @@ fn working(s: &AppState, v: &SheetView, run: &Run, k: &Kit, t: &ThemeTokens) -> 
     }
     parts.push(dialog_footer([stop_button(run, k)]));
     (
-        format!("Running {}", run.name),
+        format!("Running {}", run.kind.words()),
         Some(format!(
             "{} stays as it is until the macro is done.",
             v.name
@@ -380,7 +483,11 @@ fn working(s: &AppState, v: &SheetView, run: &Run, k: &Kit, t: &ThemeTokens) -> 
 
 /// Says who shows a message. Its words come from the macro, which could pretend to be the app.
 fn origin(v: &SheetView, run: &Run, t: &ThemeTokens) -> El {
-    text(format!("Shown by the macro {} in {}", run.name, v.name))
+    let who = match &run.kind {
+        Kind::Macro(name) => format!("the macro {name}"),
+        kind => kind.words(),
+    };
+    text(format!("Shown by {who} in {}", v.name))
         .key("macro-origin")
         .font(t.caption)
         .color(t.text_muted)
@@ -468,11 +575,8 @@ fn asks(
         .label("Answer")
         .on_edit(|s: &mut AppState| {
             let shown = s.preview_ui.sheet.as_deref_mut();
-            match shown.and_then(|v| v.shown_macros.as_mut()) {
-                Some(Shown::Run(Run {
-                    asked: Some(Asked::Question(_, edit, _)),
-                    ..
-                })) => edit,
+            match shown.and_then(|v| v.live.run.as_mut()?.asked.as_mut()) {
+                Some(Asked::Question(_, edit, _)) => edit,
                 _ => &mut s.preview_ui.retired_field,
             }
         })
@@ -506,10 +610,11 @@ fn asks(
 }
 
 fn printed(s: &AppState) -> &[String] {
-    match view(s).and_then(|v| v.shown_macros.as_ref()) {
-        Some(Shown::Run(run)) => &run.output,
-        Some(Shown::Report(report)) => &report.output,
-        _ => &[],
+    let Some(v) = view(s) else { return &[] };
+    match (&v.live.run, &v.shown_macros) {
+        (Some(run), _) => &run.output,
+        (None, Some(Shown::Report(report))) => &report.output,
+        _ => &v.live.output,
     }
 }
 
@@ -560,7 +665,14 @@ fn output(s: &AppState, count: usize, follows: bool, t: &ThemeTokens) -> El {
         )
 }
 
-fn report(s: &AppState, macros: &Macros, shown: &Report, k: &Kit, t: &ThemeTokens) -> Parts {
+fn report(
+    s: &AppState,
+    v: &SheetView,
+    macros: &Macros,
+    shown: &Report,
+    k: &Kit,
+    t: &ThemeTokens,
+) -> Parts {
     let mut parts = Vec::new();
     if let Some(trouble) = &shown.trouble {
         parts.push(note(trouble.clone(), base::Tone::Danger, k, t).key("macro-trouble"));
@@ -572,6 +684,12 @@ fn report(s: &AppState, macros: &Macros, shown: &Report, k: &Kit, t: &ThemeToken
     if !shown.output.is_empty() {
         parts.push(output(s, shown.output.len(), false, t));
     }
+    let off = (v.live.is_on && shown.trouble.is_some()).then(|| {
+        base::secondary_button("Turn off macros")
+            .on_press(live::turn_off)
+            .build(k)
+            .key("macro-turn-off")
+    });
     let place = shown.place.as_ref();
     let place = place.filter(|p| macros.module(&p.module).is_some());
     let look = place.map(|place| {
@@ -581,7 +699,9 @@ fn report(s: &AppState, macros: &Macros, shown: &Report, k: &Kit, t: &ThemeToken
             .build(k)
             .key("macro-view")
     });
-    parts.push(dialog_footer(look.into_iter().chain([close_button(k)])));
+    parts.push(dialog_footer(
+        off.into_iter().chain(look).chain([close_button(k)]),
+    ));
     let about = (!shown.text.is_empty()).then(|| shown.text.clone());
     (shown.title.clone(), about, body(parts))
 }

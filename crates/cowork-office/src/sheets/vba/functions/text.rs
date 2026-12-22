@@ -2,21 +2,21 @@
 
 use std::rc::Rc;
 
+use super::super::byte_text::from_bytes;
 use super::super::convert::{compare_text, to_double, to_long, to_text, to_whole};
 use super::super::fault::{Fault, Res};
-use super::super::format;
+use super::super::format::{self, Weeks};
 use super::super::machine::Machine;
-use super::super::value::{Array, Text, Value, check_memory};
+use super::super::value::{Array, Text, Type, Value, check_memory};
+use super::dates::first_day;
 use super::{Function, function, long_or, text_or};
 use crate::sheets::package::{from_windows, to_windows};
 
 pub(super) const TABLE: &[Function] = &[
     function("len", "expression", |_, a| match &a[0] {
         Value::Null => Ok(Value::Null),
+        Value::Bytes(bytes) => Ok((bytes.len() / 2).into()),
         value => Ok(to_text(value)?.count().into()),
-    }),
-    function("lenb", "expression", |_, a| {
-        Ok((to_text(&a[0])?.count() * 2).into())
     }),
     function("left", "string,length", |_, a| {
         part(&a[0], |_| Ok(0), &a[1])
@@ -80,18 +80,6 @@ pub(super) const TABLE: &[Function] = &[
         let order = compare_text(&to_text(&a[0])?, &to_text(&a[1])?, ignores_case);
         Ok(Value::Integer(order as i16))
     }),
-    function("strconv", "string,conversion,localeid?", |_, a| {
-        let text = to_text(&a[0])?;
-        match to_long(&a[1])? {
-            1 => Ok(text.to_uppercase().into()),
-            2 => Ok(text.to_lowercase().into()),
-            3 => Ok(proper(&text).into()),
-            _ => Err(Fault::with(
-                5,
-                "StrConv can only change capital and small letters here.",
-            )),
-        }
-    }),
     function("asc", "string", |_, a| code(&a[0], true)),
     function("ascw", "string", |_, a| code(&a[0], false)),
     function("chr", "charcode", |_, a| {
@@ -101,13 +89,23 @@ pub(super) const TABLE: &[Function] = &[
         let code = to_long(&a[0])?;
         // Large codes can be written as negative numbers.
         let code = if code < 0 { code + 0x1_0000 } else { code };
-        let letter = u32::try_from(code).ok().and_then(char::from_u32);
-        Ok(letter.unwrap_or('\u{fffd}').to_string().into())
+        let code = u16::try_from(code).map_err(|_| Fault::new(5))?;
+        // Half of a letter waits for its other half.
+        from_bytes(code.to_le_bytes().to_vec())
     }),
     function("str", "number", |_, a| {
-        let text = to_text(&Value::Double(to_double(&a[0])?))?;
-        let space = if text.starts_with('-') { "" } else { " " };
-        Ok(format!("{space}{}", &*text).into())
+        let text = match &a[0] {
+            Value::Bool(_) | Value::Date(_) => return to_text(&a[0]).map(Value::Text),
+            value if value.is_number() => to_text(value)?,
+            value => to_text(&Value::Double(to_double(value)?))?,
+        };
+        // Other than CStr, it leaves out the zero before the point.
+        let (sign, size) = match text.strip_prefix('-') {
+            Some(size) => ("-", size),
+            None => (" ", &*text),
+        };
+        let bare = size.strip_prefix('0').filter(|t| !t.is_empty());
+        Ok(format!("{sign}{}", bare.unwrap_or(size)).into())
     }),
     function("val", "string", |_, a| Ok(val(&to_text(&a[0])?).into())),
     function("hex", "number", |_, a| {
@@ -119,7 +117,13 @@ pub(super) const TABLE: &[Function] = &[
     function(
         "format",
         "expression,format?,firstdayofweek?,firstweekofyear?",
-        |_, a| Ok(format::format(&a[0], &text_or(&a[1], "")?)?.into()),
+        |_, a| {
+            let weeks = Weeks {
+                first_day: first_day(&a[2])?,
+                rule: long_or(&a[3], 1)?,
+            };
+            Ok(format::format(&a[0], &text_or(&a[1], "")?, weeks)?.into())
+        },
     ),
     function("formatnumber", DIGITS, |_, a| fixed(a, "", "")),
     function("formatcurrency", DIGITS, |_, a| fixed(a, "$", "")),
@@ -133,7 +137,7 @@ pub(super) const TABLE: &[Function] = &[
             4 => "Short Time",
             _ => return Err(Fault::new(5)),
         };
-        Ok(format::format(&a[0], name)?.into())
+        Ok(format::format(&a[0], name, Weeks::USUAL)?.into())
     }),
 ];
 
@@ -213,7 +217,7 @@ fn in_text(m: &mut Machine<'_>, a: &[Value]) -> Res {
     let text = to_text(&rest[0])?;
     let wanted = folded(&to_text(&rest[1])?, ignores_case);
     let start = start as usize - 1;
-    if start > text.count() {
+    if start >= text.count() {
         return Ok(Value::Long(0));
     }
     let found = find(&folded(&text, ignores_case), &wanted, start);
@@ -231,6 +235,9 @@ fn in_text_from_end(m: &mut Machine<'_>, a: &[Value]) -> Res {
     };
     if last > text.count() {
         return Ok(Value::Long(0));
+    }
+    if wanted.is_empty() {
+        return Ok(last.into());
     }
     let start = folded(&Text::new(text.part(0, last)), ignores_case);
     let found = start.rfind(&folded(&wanted, ignores_case));
@@ -306,7 +313,7 @@ fn split(m: &mut Machine<'_>, a: &[Value]) -> Res {
         }
     };
     let mut array = Array::list(0, parts)?;
-    array.element = super::super::value::Type::String;
+    array.element = Type::String;
     Ok(Value::Array(Rc::new(array)))
 }
 
@@ -344,36 +351,25 @@ fn filter(m: &mut Machine<'_>, a: &[Value]) -> Res {
     };
     let parts = texts(&a[0])?.into_iter();
     let kept = parts.filter(|p| folded(p, ignores_case).contains(&*wanted) == keeps);
-    Ok(Value::Array(Rc::new(Array::list(
-        0,
-        kept.map(Value::Text).collect(),
-    )?)))
-}
-
-fn proper(text: &str) -> String {
-    let mut is_start = true;
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if is_start {
-            out.extend(c.to_uppercase());
-        } else {
-            out.extend(c.to_lowercase());
-        }
-        is_start = c.is_whitespace();
-    }
-    out
+    let mut array = Array::list(0, kept.map(Value::Text).collect())?;
+    array.element = Type::String;
+    Ok(Value::Array(Rc::new(array)))
 }
 
 fn code(value: &Value, is_ansi: bool) -> Res {
     let text = to_text(value)?;
     let letter = text.chars().next().ok_or_else(|| Fault::new(5))?;
-    let code = u32::from(letter);
-    if is_ansi && code >= 128 {
+    if is_ansi {
         let code = to_windows(letter).unwrap_or(b'?');
         return Ok(Value::Integer(i16::from(code)));
     }
-    // Codes over 32767 are negative, as in VBA.
-    Ok(Value::Integer(code.min(0xFFFF) as u16 as i16))
+    if let Value::Bytes(bytes) = value
+        && let [low, high, ..] = ***bytes
+    {
+        return Ok(Value::Integer(i16::from_le_bytes([low, high])));
+    }
+    // Codes over 32767 are negative, as in VBA. A letter with a longer code has two of them.
+    Ok(Value::Integer(letter.encode_utf16(&mut [0; 2])[0] as i16))
 }
 
 /// The letter of a code of the code page of Windows.
@@ -451,5 +447,10 @@ fn fixed(a: &[Value], before: &str, after: &str) -> Res {
     } else {
         plain
     };
-    Ok(format::format(&Value::Double(to_double(&a[0])?), &code)?.into())
+    let number = match &a[0] {
+        // These have digits that another type has no room for.
+        Value::Decimal(_) | Value::Currency(_) | Value::LongLong(_) => a[0].clone(),
+        value => Value::Double(to_double(value)?),
+    };
+    Ok(format::format(&number, &code, Weeks::USUAL)?.into())
 }

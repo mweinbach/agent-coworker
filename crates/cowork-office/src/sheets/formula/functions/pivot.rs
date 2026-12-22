@@ -19,7 +19,7 @@ pub const FUNCTIONS: &[Function] = &[new(
             return Err(ErrorKind::Ref.into());
         }
         let mut items = Vec::new();
-        for pair in args[2..].chunks_exact(2) {
+        for pair in args[2..].as_chunks::<2>().0 {
             items.push((to_text(&env.single(&pair[0])?)?, env.single(&pair[1])?));
         }
         let pivots = &env.book().sheets[place.sheet].pivots;

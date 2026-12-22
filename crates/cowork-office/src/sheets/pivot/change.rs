@@ -387,6 +387,11 @@ fn place_data(pivot: &mut Pivot, values: &[ValueWish]) -> Result<(), String> {
                 let same =
                     |d: &&DataField| d.field == field && function.is_none_or(|f| f == d.function);
                 old.iter().find(same).filter(|_| full.name.is_none())
+            })
+            .or_else(|| {
+                // Another function in the same place keeps the look and the order.
+                let same = |d: &&DataField| d.field == field && full.name.is_none();
+                old.get(new.len()).filter(same)
             });
         let known = known.filter(|k| !new.iter().any(|n| n.name == k.name));
         let is_calculated = pivot.cache.fields[field].formula.is_some();
@@ -436,8 +441,9 @@ fn place_data(pivot: &mut Pivot, values: &[ValueWish]) -> Result<(), String> {
     }
     // What points to a value by its number follows it.
     let moved = |at: usize| {
-        let name = &old.get(at)?.name;
-        new.iter().position(|d| d.name == *name)
+        let was = old.get(at)?;
+        let by_name = new.iter().position(|d| d.name == was.name);
+        by_name.or_else(|| new.get(at).filter(|d| d.field == was.field).map(|_| at))
     };
     for field in &mut pivot.fields {
         field.order_by = field.order_by.and_then(moved);

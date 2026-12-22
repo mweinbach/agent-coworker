@@ -766,6 +766,11 @@ impl Pivot {
             .unwrap_or_default()
     }
 
+    /// The name an item has in lists and labels.
+    pub fn item_name(&self, field: usize, item: &PivotItem) -> String {
+        tree::item_name(self, field, item)
+    }
+
     /// Finds a field by the name in the data or the one shown here.
     pub fn field(&self, name: &str) -> Option<usize> {
         self.cache.field(name).or_else(|| {

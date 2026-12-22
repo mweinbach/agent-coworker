@@ -8,7 +8,7 @@ use serde_json::{Value as Json, json};
 
 use super::{
     Change, INPUT, Menu, SheetView, ask, bars, change, clear_contents, copy, drawings, format,
-    icons, paste, rgb, view, view_mut,
+    icons, paste, pivots, rgb, view, view_mut,
 };
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
@@ -97,7 +97,10 @@ fn close(s: &mut AppState) {
 }
 
 /// A row that closes the menu and then does something.
-fn item(label: impl Into<String>, act: impl Fn(&mut AppState, &mut Tx) + 'static) -> MenuRow {
+pub(super) fn item(
+    label: impl Into<String>,
+    act: impl Fn(&mut AppState, &mut Tx) + 'static,
+) -> MenuRow {
     MenuRow::new(label).on_click_tx(move |s, tx| {
         close(s);
         tx.focus(INPUT, false);
@@ -251,6 +254,10 @@ fn cell_rows(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Vec<El> {
         shortcut(row, keys).build(k, t)
     };
     let mut rows = Vec::new();
+    if v.can_edit && v.pivot().is_some() {
+        rows.extend(pivots::cell_rows(v, k, t));
+        rows.push(base::menu_separator(t));
+    }
     if v.can_edit {
         rows.push(copy_row("Cut", "cmd+x", true));
     }
@@ -453,9 +460,9 @@ pub(crate) fn push_menus(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec
             let rows = drawings::KINDS
                 .iter()
                 .map(|&(kind, name)| item(name, move |s, _| drawings::insert(s, kind)).build(k, t));
-            ("sheet-chart", rows.collect())
+            ("sheet-chart".to_owned(), rows.collect())
         }
-        Menu::ChartKind => (drawings::KIND, kind_rows(v, k, t)),
+        Menu::ChartKind => (drawings::KIND.to_owned(), kind_rows(v, k, t)),
         Menu::Numbers => {
             let own = &v.style().number_format;
             let rows = FORMATS.iter().map(|&(name, code, example)| {
@@ -464,10 +471,10 @@ pub(crate) fn push_menus(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec
                     .trailing(Trailing::Detail(example.into()))
                     .build(k, t)
             });
-            (bars::NUMBERS, rows.collect())
+            (bars::NUMBERS.to_owned(), rows.collect())
         }
-        Menu::TextColor => (bars::TEXT_COLOR, swatches("color", k, t)),
-        Menu::FillColor => (bars::FILL_COLOR, swatches("fill", k, t)),
+        Menu::TextColor => (bars::TEXT_COLOR.to_owned(), swatches("color", k, t)),
+        Menu::FillColor => (bars::FILL_COLOR.to_owned(), swatches("fill", k, t)),
         Menu::Borders => {
             let line =
                 |label: &str, borders: Json| look(label, json!({"borders": borders})).build(k, t);
@@ -481,7 +488,7 @@ pub(crate) fn push_menus(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec
                 base::menu_separator(t),
                 line("No borders", json!({"all": "none"})),
             ];
-            (bars::BORDERS, rows)
+            (bars::BORDERS.to_owned(), rows)
         }
         Menu::Align => {
             let align = |label: &str, glyph, name: &str, value: &str| {
@@ -502,8 +509,9 @@ pub(crate) fn push_menus(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec
                 plain("Middle", "center"),
                 plain("Bottom", "bottom"),
             ];
-            (bars::ALIGN, rows)
+            (bars::ALIGN.to_owned(), rows)
         }
+        Menu::Pivot(choice) => pivots::menu_rows(v, *choice, k, t),
     };
     let menu = base::anchored_menu(
         "sheet-menu",

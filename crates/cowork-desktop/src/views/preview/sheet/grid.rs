@@ -434,6 +434,7 @@ fn focus_input(tx: &mut Tx) {
 fn press(s: &mut AppState, d: &rune::Drag, tx: &mut Tx) {
     let Some(v) = view_mut(s) else { return };
     v.menu = None;
+    v.hold_panel();
     let hit = v.hit(d.x, d.y);
     if let Hit::Cell(row, col) = hit
         && v.can_point()
@@ -492,6 +493,7 @@ fn drag(s: &mut AppState, d: &mut rune::Drag, tx: &mut Tx) {
             if let Some(v) = view_mut(s) {
                 v.drag = None;
                 v.beyond = None;
+                v.release_panel();
             }
         }
     }
@@ -1004,7 +1006,12 @@ pub(super) fn grid(v: &SheetView, k: &Kit, t: &ThemeTokens) -> El {
         .fill(t.sidebar_bg)
         .on_layout_tx(|s: &mut AppState, [_, _, w, h], tx| {
             if let Some(v) = view_mut(s) {
+                let was_seen = v.corner(Area::cell(v.cursor.0, v.cursor.1)).is_some();
                 v.size = [w, h];
+                if was_seen && v.shows_panel() {
+                    // The panel takes room from the cells, but not the view of the chosen one.
+                    v.reveal(v.cursor);
+                }
                 tx.wake_after(Duration::ZERO);
             }
         })

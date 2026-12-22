@@ -11,7 +11,7 @@ use serde_json::json;
 use super::select::{self, Cell};
 use super::{
     Change, INPUT, Menu, Mode, SheetView, ask, change, commit, drawings, format, icons, keys,
-    menus, raw, redo, reload, retry, rgb, undo, view, view_mut,
+    menus, pivots, raw, redo, reload, retry, rgb, undo, view, view_mut,
 };
 use crate::state::AppState;
 use crate::theme::{ThemeTokens, layout};
@@ -283,6 +283,7 @@ fn looks(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Vec<El> {
             .build(k, t)
             .key("sheet-sum"),
         drawings::insert_button(v, k, t),
+        pivots::button(v, k, t),
     ]
 }
 
@@ -526,7 +527,16 @@ pub(super) fn notice(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Option<El> {
     };
     let small = |label: &str| base::secondary_button(label).control_size(ControlSize::Small);
     if let Some(error) = &v.error {
-        let bar = bar(error.clone(), base::Tone::Danger);
+        let mut bar = bar(pivots::plain(error), base::Tone::Danger);
+        if v.can_replace() {
+            bar = bar.child(
+                small("Replace")
+                    .on_press(then_cells(pivots::replace))
+                    .build(k)
+                    .key("sheet-replace")
+                    .help("Puts the pivot table over the cells that are in the way"),
+            );
+        }
         return Some(if v.is_refused {
             bar.child(
                 small("Try again")

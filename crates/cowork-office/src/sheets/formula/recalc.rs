@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use chrono::{Local, Timelike};
 
 use super::eval::{
-    Array, Env, Key, LookupCache, Place, Progress, Session, Stop, find_name, name_expr, table_place,
+    Array, Budget, Env, Key, LookupCache, Place, Progress, Session, Stop, find_name, name_expr,
+    table_place,
 };
 use super::functions::{Kind, find};
 use super::parse::{Expr, parse};
@@ -15,7 +16,7 @@ use crate::sheets::model::{
 };
 use crate::sheets::numfmt::DAYS_1904;
 
-/// Cells one calculation may read. A large real workbook needs a few million.
+/// Work one calculation may do, in cells that are read. A large real workbook needs a few million.
 const BUDGET: u64 = 300_000_000;
 /// Areas up to this size are indexed cell by cell.
 const SMALL_AREA: u64 = 64;
@@ -152,7 +153,7 @@ struct Calculation<'a> {
     kept: HashMap<usize, String>,
     changed: BTreeSet<Key>,
     calculated: usize,
-    budget: Shared<u64>,
+    budget: Budget,
     lookups: RefCell<LookupCache>,
     now: f64,
 }
@@ -196,7 +197,7 @@ impl<'a> Calculation<'a> {
             kept: HashMap::new(),
             changed: BTreeSet::new(),
             calculated: 0,
-            budget: Shared::new(BUDGET),
+            budget: Budget::new(BUDGET),
             lookups: RefCell::default(),
             now,
         }
@@ -625,7 +626,7 @@ impl Progress for Finished {
 /// Calculates single formulas, such as those of conditional formats, against finished values.
 pub struct Calculator<'a> {
     book: &'a Workbook,
-    budget: Shared<u64>,
+    budget: Budget,
     lookups: RefCell<LookupCache>,
     now: f64,
 }
@@ -634,7 +635,7 @@ impl<'a> Calculator<'a> {
     pub fn new(book: &'a Workbook, budget: u64) -> Self {
         Self {
             book,
-            budget: Shared::new(budget),
+            budget: Budget::new(budget),
             lookups: RefCell::default(),
             now: now_serial(book.date1904),
         }

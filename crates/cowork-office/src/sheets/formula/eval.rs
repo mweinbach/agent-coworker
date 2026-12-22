@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::functions::{Kind, find};
 use super::parse::{BinaryOp, Expr, parse};
@@ -16,6 +17,16 @@ use crate::sheets::numfmt::full_precision;
 
 /// Largest array a formula can build.
 pub const MAX_ARRAY_CELLS: u64 = 1_000_000;
+/// Work of a call to a LAMBDA, next to that of its parts.
+const CALL_WORK: u64 = 10;
+/// Bytes of text that count as one cell when a formula makes them, which also limits the memory
+/// they take, and when it reads them.
+const MADE_BYTES: usize = 2;
+const READ_BYTES: usize = 8;
+/// The clock is read each time this much work is done.
+const CLOCK_WORK: u64 = 1 << 16;
+/// Only stops what the count of work misses, so that results do not depend on the machine.
+const MAX_TIME: Duration = Duration::from_secs(60);
 const MAX_CALL_DEPTH: u32 = 1024;
 /// Deepest nesting of parts while a formula is calculated.
 const MAX_LEVEL: u32 = 4000;
@@ -167,12 +178,35 @@ pub trait Progress {
     fn pending_in(&self, place: Place) -> Option<Key>;
 }
 
+/// The work that is left before a calculation gives up, counted in cells that are read.
+pub struct Budget {
+    left: Shared<u64>,
+    end: Instant,
+}
+
+impl Budget {
+    pub fn new(cells: u64) -> Self {
+        Self {
+            left: Shared::new(cells),
+            end: Instant::now() + MAX_TIME,
+        }
+    }
+
+    fn spend(&self, cells: u64) -> Res<()> {
+        let left = self.left.get();
+        let rest = left
+            .checked_sub(cells)
+            .filter(|rest| rest / CLOCK_WORK == left / CLOCK_WORK || Instant::now() < self.end);
+        self.left.set(rest.unwrap_or(0));
+        rest.map(|_| ()).ok_or(Stop::TooMuchWork)
+    }
+}
+
 /// Everything formulas share while a workbook is calculated.
 pub struct Session<'a> {
     pub book: &'a Workbook,
     pub progress: &'a dyn Progress,
-    /// Cells that may still be read before the calculation gives up.
-    pub budget: &'a Shared<u64>,
+    pub budget: &'a Budget,
     pub lookups: &'a RefCell<LookupCache>,
     /// The current time as a serial of the workbook's date system.
     pub now: f64,
@@ -259,13 +293,25 @@ impl<'a> Env<'a> {
     }
 
     pub fn spend(&self, cells: u64) -> Res<()> {
-        let left = self.session.budget.get();
-        if left < cells {
-            self.session.budget.set(0);
-            return Err(Stop::TooMuchWork);
+        self.session.budget.spend(cells)
+    }
+
+    /// Counts text that was just made. Text that something else holds as well is only passed on.
+    fn spend_made(&self, value: &Value) -> Res<()> {
+        match value {
+            Value::Text(text) if Arc::strong_count(text) == 1 => {
+                self.spend((text.len() / MADE_BYTES) as u64)
+            }
+            _ => Ok(()),
         }
-        self.session.budget.set(left - cells);
-        Ok(())
+    }
+
+    fn spend_read(&self, values: &[Value]) -> Res<()> {
+        let bytes = values.iter().map(|value| match value {
+            Value::Text(text) => text.len(),
+            _ => 0,
+        });
+        self.spend((bytes.sum::<usize>() / READ_BYTES) as u64)
     }
 
     /// The value of a cell, once its formula is calculated.
@@ -346,7 +392,10 @@ impl<'a> Env<'a> {
     pub fn array(&self, operand: &Operand) -> Res<Rc<Array>> {
         Ok(match operand {
             Operand::Value(value) => Rc::new(Array::single(value.clone())),
-            Operand::Array(array) => array.clone(),
+            Operand::Array(array) => {
+                self.spend(array.data.len() as u64)?;
+                array.clone()
+            }
             Operand::Area(place) => Rc::new(self.load(*place)?),
             Operand::Missing => Rc::new(Array::single(Value::Empty)),
             Operand::Union(_) => return Err(ErrorKind::Value.into()),
@@ -395,13 +444,19 @@ impl<'a> Env<'a> {
         if level >= MAX_LEVEL {
             return Err(Stop::TooMuchWork);
         }
+        self.spend(1)?;
         self.session.level.set(level + 1);
         let result = self.try_evaluate(expr);
         self.session.level.set(level);
-        match result {
-            Err(Stop::Error(error)) => Ok(Value::Error(error).into()),
-            result => result,
+        match &result {
+            Err(Stop::Error(error)) => return Ok(Value::Error(*error).into()),
+            Ok(Operand::Value(value)) => self.spend_made(value)?,
+            Ok(Operand::Array(array)) if Rc::strong_count(array) == 1 => {
+                self.spend(array.data.len() as u64)?;
+            }
+            _ => {}
         }
+        result
     }
 
     fn try_evaluate(&self, expr: &Expr) -> Res {
@@ -584,7 +639,7 @@ impl<'a> Env<'a> {
         if args.len() > lambda.params.len() {
             return Err(ErrorKind::Value.into());
         }
-        self.spend(1)?;
+        self.spend(CALL_WORK)?;
         let mut env = Env {
             variables: lambda.variables.clone(),
             ..self.deeper()?
@@ -666,6 +721,7 @@ impl<'a> Env<'a> {
             for arg in args {
                 values.push(finish(self.single(arg))?);
             }
+            self.spend_read(&values)?;
             return Ok(finish(apply(&values))?.into());
         }
         let mut arrays = Vec::with_capacity(args.len());
@@ -690,7 +746,10 @@ impl<'a> Env<'a> {
                 for (value, array) in values.iter_mut().zip(&arrays) {
                     *value = array.stretched(r, c);
                 }
-                data.push(finish(apply(&values))?);
+                self.spend_read(&values)?;
+                let value = finish(apply(&values))?;
+                self.spend_made(&value)?;
+                data.push(value);
             }
         }
         Ok(Array::new(rows, cols, data).into())
@@ -898,8 +957,11 @@ pub fn compare(a: &Value, b: &Value) -> Ordering {
     };
     match (a, b) {
         (Value::Number(a), Value::Number(b)) => {
+            // Rounding is slow and only matters for numbers that are nearly equal.
             if a == b {
                 Ordering::Equal
+            } else if (a - b).abs() > a.abs().max(b.abs()) * 1e-13 {
+                a.total_cmp(b)
             } else {
                 rounded(*a).total_cmp(&rounded(*b))
             }

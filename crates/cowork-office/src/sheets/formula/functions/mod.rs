@@ -161,7 +161,10 @@ fn visit_values(
     match operand {
         Operand::Value(value) => visit(value, true),
         Operand::Missing => visit(&Value::Empty, true),
-        Operand::Array(array) => array.data.iter().try_for_each(|v| visit(v, false)),
+        Operand::Array(array) => {
+            env.spend(array.data.len() as u64)?;
+            array.data.iter().try_for_each(|v| visit(v, false))
+        }
         Operand::Area(_) | Operand::Union(_) => {
             for place in places(operand).unwrap_or_default() {
                 env.visit(*place, |_, _, value| visit(value, false))?;

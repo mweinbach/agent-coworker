@@ -128,7 +128,13 @@ pub const FUNCTIONS: &[Function] = &[
             return Ok(Value::text(text));
         }
         if v.len() < 4 || v[3].is_empty() {
-            return limited(text.replace(&old, &new));
+            // The length is known before the text is made, which could take gigabytes.
+            let chars = |text: &str| text.chars().count();
+            let count = text.matches(&old).count();
+            if chars(&text) - count * chars(&old) + count * chars(&new) > MAX_CELL_CHARS {
+                return Err(ErrorKind::Value.into());
+            }
+            return Ok(Value::text(text.replace(&old, &new)));
         }
         let nth = whole_at(v, 3, 1.0)?;
         if nth < 1 {

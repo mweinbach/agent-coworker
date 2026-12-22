@@ -10,6 +10,7 @@ description = "Native Word, Excel, and PowerPoint reading, editing, and page ren
 doctest = false
 
 [dependencies]
+cfb = "0.16"
 chrono.workspace = true
 cowork-config.workspace = true
 cowork-protocol.workspace = true

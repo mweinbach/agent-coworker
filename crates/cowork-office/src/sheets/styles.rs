@@ -307,7 +307,7 @@ impl StyleSheet {
         self.number_format(id.unwrap_or(0) as u32)
     }
 
-    fn number_format(&self, id: u32) -> Arc<str> {
+    pub fn number_format(&self, id: u32) -> Arc<str> {
         let own = self.doc.root.child("numFmts").and_then(|formats| {
             let id = id.to_string();
             formats
@@ -729,6 +729,24 @@ impl StyleSheet {
             return Err("The workbook has too many different cell formats.".into());
         }
         Ok(id as u32)
+    }
+
+    /// The number of the style that also shows the button of a pivot field, or no longer does.
+    pub fn with_pivot_button(&mut self, base: u32, has: bool) -> u32 {
+        let formats = self.doc.root.child("cellXfs");
+        let known = formats
+            .and_then(|f| f.elements().nth(base as usize))
+            .cloned();
+        let Some(mut xf) = known else { return base };
+        if xf.flag("pivotButton", false) == has {
+            return base;
+        }
+        if has {
+            xf.set_attr("pivotButton", "1");
+        } else {
+            xf.remove_attr("pivotButton");
+        }
+        self.add("cellXfs", xf) as u32
     }
 
     fn edit_alignment(&self, xf: &mut Element, patch: &StylePatch) {

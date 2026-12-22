@@ -8,6 +8,8 @@ use crate::sheets::write::blank_xlsx;
 mod charts;
 mod html;
 mod moving;
+mod pivot_files;
+mod pivots;
 
 fn new_book(sheets: &[&str]) -> Vec<u8> {
     let names: Vec<String> = sheets.iter().map(|s| (*s).to_owned()).collect();
@@ -676,6 +678,12 @@ fn the_example_of_every_operation_works() {
     let first = json!([
         {"op": "set", "range": "Budget!A1", "values": [["Item", "Cost", "Note", "Left", "State", "Month"]]},
         {"op": "set", "range": "Budget!A2:F41", "value": 2025},
+        {"op": "add_sheet", "name": "Data"},
+        {"op": "set", "range": "Data!A1", "values": [
+            ["Region", "Product", "Quarter", "Sales", "Costs", "Units"],
+            ["North", "Desk", "Q1", 10, 5, 1],
+            ["South", "Lamp", "Q2", 20, 5, 2]
+        ]},
     ]);
     let mut ops = parse_ops(&first).unwrap();
     ops.extend(parse_ops(&json!(examples)).unwrap());

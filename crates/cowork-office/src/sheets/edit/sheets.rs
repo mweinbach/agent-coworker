@@ -132,7 +132,7 @@ impl Editor<'_> {
         Ok(())
     }
 
-    fn add_sheet(&mut self, name: &str, position: Option<usize>) -> Result<String, String> {
+    pub fn add_sheet(&mut self, name: &str, position: Option<usize>) -> Result<String, String> {
         self.check_new_name(name, None)?;
         const XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dimension ref="A1"/><sheetViews><sheetView workbookViewId="0"/></sheetViews><sheetFormatPr defaultRowHeight="15"/><sheetData/><pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/></worksheet>"#;
@@ -170,7 +170,7 @@ impl Editor<'_> {
     }
 
     /// The name of the attribute that links to other parts, with the prefix the workbook uses.
-    fn relationship_attribute(&mut self) -> String {
+    pub fn relationship_attribute(&mut self) -> String {
         let root = &mut self.file.workbook.root;
         let known = root
             .attrs()
@@ -314,6 +314,7 @@ impl Editor<'_> {
         if !self.file.sheets.iter().enumerate().any(|s| others(&s)) {
             return Err("A workbook needs at least one visible sheet.".into());
         }
+        self.check_no_slicers(index)?;
         let name = self.sheet_name(index).to_owned();
         let order: Vec<String> = self.file.sheets.iter().map(|s| s.name.clone()).collect();
         self.touch_users(|f| delete_sheet(f, &name, &order) != f || runs_across(f, index, &order))?;
@@ -335,6 +336,7 @@ impl Editor<'_> {
             self.file.package.remove_relationship(&owner, &id)?;
         }
         self.remove_with_children(&gone.part)?;
+        self.drop_unused_caches()?;
         self.renumber(|old| match old.cmp(&index) {
             std::cmp::Ordering::Less => Some(old),
             std::cmp::Ordering::Equal => None,
@@ -563,6 +565,7 @@ impl Editor<'_> {
         if self.tables_at(sheet, area)?.next().is_some() {
             return Err("Cells in a table cannot be merged.".into());
         }
+        self.check_no_pivot(sheet, area)?;
         let existing = self.merges(sheet)?;
         if let Some(other) = existing
             .iter()
@@ -601,7 +604,7 @@ impl Editor<'_> {
         Ok(format!("Merged {}.", self.name_of(sheet, area)))
     }
 
-    fn remove_merges(&mut self, sheet: usize, area: Area) -> Result<usize, String> {
+    pub fn remove_merges(&mut self, sheet: usize, area: Area) -> Result<usize, String> {
         let before = self.merges(sheet)?.len();
         if before == 0 {
             return Ok(0);
@@ -991,6 +994,8 @@ impl Editor<'_> {
                 .and_then(|s| s.child_mut("worksheetSource"));
             if let Some(source) = source
                 && source.attr("sheet").is_some_and(|s| same_name(&s, sheet))
+                // With a link it is a sheet of another workbook.
+                && source.rel_id("id").is_none()
             {
                 change(source);
                 self.file.package.set(&part, doc.to_xml());

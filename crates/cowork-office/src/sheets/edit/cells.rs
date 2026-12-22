@@ -297,8 +297,8 @@ impl Editor<'_> {
             .is_none_or(|xf| xf.index("numFmtId").unwrap_or(0) == 0)
     }
 
-    /// Makes sure that a cell can change without breaking what it belongs to: merged cells, array
-    /// formulas, and shared formulas.
+    /// Makes sure that a cell can change without breaking what it belongs to: merged cells, pivot
+    /// tables, array formulas, and shared formulas.
     fn release_cell(
         &mut self,
         sheet: usize,
@@ -316,6 +316,7 @@ impl Editor<'_> {
                 cell_name(merge.top, merge.left)
             ));
         }
+        self.check_no_pivot(sheet, Area::cell(row, col))?;
         self.release_formula(sheet, row, col)
     }
 
@@ -478,7 +479,7 @@ impl Editor<'_> {
     }
 
     /// The number of a text in the workbook's list of texts.
-    fn string_index(&mut self, text: &str) -> usize {
+    pub fn string_index(&mut self, text: &str) -> usize {
         if self.strings.known.is_empty() {
             for (i, item) in self.file.strings.iter().enumerate() {
                 if item.runs.is_empty() {
@@ -561,8 +562,12 @@ impl Editor<'_> {
 
     fn clear(&mut self, range: &str, sheet: &Option<String>, what: What) -> Result<String, String> {
         let (sheet, area) = self.place(range, sheet)?;
+        let empties = matches!(what, What::All | What::Contents | What::Values);
+        if empties {
+            self.clear_pivots(sheet, area)?;
+        }
         let cells = self.stored_cells(sheet, area)?;
-        if matches!(what, What::All | What::Contents | What::Values) {
+        if empties {
             for (row, col) in &cells {
                 // Results inside the area go with their formula.
                 match self.formula_area_at(sheet, *row, *col)? {
@@ -908,7 +913,13 @@ impl Editor<'_> {
         // Cells left alone, by reason: how many, and the first one.
         let mut skipped: BTreeMap<&str, (usize, String)> = BTreeMap::new();
         for (sheet, area) in places {
+            let pivots = self.pivot_places(sheet)?;
             for (row, col) in self.stored_cells(sheet, area)? {
+                // Pivot tables take their text from their data.
+                let cell = Area::cell(row, col);
+                if pivots.iter().any(|p| p.frame.touches(cell)) {
+                    continue;
+                }
                 let content = self.content_of(sheet, row, col, false)?;
                 let code = self.format_at(sheet, row, col)?;
                 let mut typed = None;
@@ -1006,6 +1017,7 @@ impl Editor<'_> {
         {
             return Err("The range has an array formula, which cannot be sorted.".into());
         }
+        self.check_no_pivot(sheet, area)?;
         let mut keys = Vec::new();
         for key in by {
             let col = column_index(&key.column)?;

@@ -21,6 +21,7 @@ pub mod model;
 pub mod numfmt;
 mod ods;
 mod package;
+pub mod pivot;
 mod sheet_xml;
 pub mod styles;
 pub mod text;

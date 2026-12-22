@@ -79,9 +79,12 @@ impl BoundedZipArchive<'_> {
 }
 
 /// Largest size of a text part. The cells of a workbook are data more than markup, and a sheet
-/// with 100,000 rows is common.
+/// with 100,000 rows is common. The data of pivot tables is as large as the cells it came from.
 pub fn max_text_bytes(part: &str) -> usize {
-    if part.starts_with("xl/worksheets/sheet") || part == "xl/sharedStrings.xml" {
+    if part.starts_with("xl/worksheets/sheet")
+        || part.starts_with("xl/pivotCache/")
+        || part == "xl/sharedStrings.xml"
+    {
         MAX_OOXML_ENTRY_BYTES
     } else {
         MAX_OOXML_TEXT_CHARS

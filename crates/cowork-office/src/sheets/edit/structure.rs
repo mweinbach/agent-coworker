@@ -183,6 +183,7 @@ impl Editor<'_> {
         };
         self.sync_tables()?;
         self.check_shift(sheet, shift)?;
+        self.delete_pivots(sheet, |frame| shift.area(frame.whole()).is_none())?;
         self.shift_sheet(sheet, shift)?;
         let what = |n: u32| match (columns, n) {
             (false, 1) => format!("row {at}"),
@@ -253,9 +254,13 @@ impl Editor<'_> {
                 ));
             }
         }
-        for (_, place) in self.pivot_places(sheet)? {
+        for pivot in self.pivot_places(sheet)?.iter() {
+            let place = pivot.frame.whole();
             if self.splits(place, shift) {
-                return Err(format!("The pivot table in {place} cannot be split."));
+                return Err(format!(
+                    "The pivot table \"{}\" in {place} cannot be split. Change its fields instead, or delete all of it.",
+                    pivot.name
+                ));
             }
         }
         Ok(())
@@ -266,22 +271,6 @@ impl Editor<'_> {
         shift
             .area(area)
             .is_some_and(|a| (a.rows(), a.cols()) != (area.rows(), area.cols()))
-    }
-
-    pub fn pivot_places(&mut self, sheet: usize) -> Result<Vec<(String, Area)>, String> {
-        let part = self.file.sheets[sheet].part.clone();
-        let mut places = Vec::new();
-        for link in self.file.package.relationships(&part)? {
-            if link.kind != "pivotTable" || link.external {
-                continue;
-            }
-            let doc = self.document(&link.target)?;
-            let place = doc.root.child("location").and_then(|l| l.attr("ref"));
-            if let Some(area) = place.and_then(|r| Area::parse(&r)) {
-                places.push((link.target, area));
-            }
-        }
-        Ok(places)
     }
 
     /// Writes out the shared formulas on a sheet and those that name it. Followers of a shared
@@ -329,7 +318,10 @@ impl Editor<'_> {
         self.shift_frame(sheet, shift)?;
         self.shift_parts(sheet, shift)?;
         self.rewrite_pivots(&name, |source| {
-            move_attr(source, "ref", shift);
+            // Without its cells, a pivot table keeps the values it has.
+            if !move_attr(source, "ref", shift) {
+                source.remove_attr("ref");
+            }
         })?;
         self.forget();
         // Whatever reads below or right of the change can have another result.

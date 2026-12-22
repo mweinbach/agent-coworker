@@ -1256,6 +1256,8 @@ dependencies = [
 name = "cowork-office"
 version = "0.1.0"
 dependencies = [
+ "calamine",
+ "cfb",
  "chrono",
  "cowork-config",
  "cowork-protocol",

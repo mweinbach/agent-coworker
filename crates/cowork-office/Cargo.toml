@@ -10,6 +10,8 @@ description = "Native Word, Excel, and PowerPoint reading, editing, and page ren
 doctest = false
 
 [dependencies]
+calamine.workspace = true
+cfb.workspace = true
 chrono.workspace = true
 cowork-config.workspace = true
 cowork-protocol.workspace = true

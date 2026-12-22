@@ -192,6 +192,12 @@ impl Word {
         Box::new(Self::new(session, true))
     }
 
+    /// Shows what another program wrote over the file.
+    pub(super) fn renew(&mut self, session: Session) -> Result<(), String> {
+        self.came_with_changes |= !session.changes().is_empty();
+        self.session.renew(session)
+    }
+
     pub(super) fn session(&self) -> &Session {
         &self.session
     }
@@ -274,6 +280,14 @@ fn settle(s: &mut AppState, slot: Slot, reveal: bool, tx: &mut Tx) {
     tx.instant();
 }
 
+/// Draws the open document again after it was replaced.
+pub(super) fn refresh(s: &mut AppState, tx: &mut Tx) {
+    if let Some(word) = Slot::Editor.get_mut(s) {
+        word.composing = None;
+        settle(s, Slot::Editor, false, tx);
+    }
+}
+
 /// Applies a change to the document being edited. A refused one leaves it as it was and says why.
 fn edit(s: &mut AppState, tx: &mut Tx, change: impl FnOnce(&mut Session) -> Result<(), String>) {
     let Some(editor) = s.preview_ui.office.as_deref_mut() else {
@@ -288,7 +302,7 @@ fn edit(s: &mut AppState, tx: &mut Tx, change: impl FnOnce(&mut Session) -> Resu
         .set_date(chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
     word.problem = change(&mut word.session).err();
     if word.session.revision() != before {
-        editor.saved = false;
+        editor.outcome = "";
     }
     settle(s, Slot::Editor, true, tx);
 }

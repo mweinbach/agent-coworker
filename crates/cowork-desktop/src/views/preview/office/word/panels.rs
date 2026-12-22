@@ -54,10 +54,8 @@ pub(in crate::views::preview::office) fn editor(
         ("", t.text_muted)
     } else if e.dirty() {
         ("Unsaved changes", t.accent)
-    } else if e.saved {
-        ("Saved", t.text_muted)
     } else {
-        ("", t.text_muted)
+        (e.outcome, t.text_muted)
     };
     let mut foot = row()
         .w_full()

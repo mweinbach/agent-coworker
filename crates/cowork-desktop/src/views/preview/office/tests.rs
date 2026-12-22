@@ -31,7 +31,8 @@ fn root(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
 fn open_deck() -> Runtime<AppState> {
     let mut s = state("Deck.pptx");
-    let spec = json!({"slides": [{"layout": "title", "title": "Plan"}]});
+    let spec =
+        json!({"slides": [{"layout": "title", "title": "Plan", "subtitle": "For the board"}]});
     let files = Default::default();
     let (deck, _) = cowork_office::slides::create(spec.as_object().unwrap(), &files).unwrap();
     open_sample(&mut s, &deck.save().unwrap());
@@ -152,4 +153,28 @@ fn an_edited_deck_stays_open_whatever_takes_its_place() {
             e.dirty() && Some(&e.path) == s.active_file_preview.as_ref().map(|p| &p.path)
         })
     });
+}
+
+#[test]
+fn a_deck_changed_by_another_program_waits_for_the_text_box_being_edited() {
+    let mut rt = open_deck();
+    let spec = json!({"slides": [{"layout": "title", "title": "New plan"}, {"title": "Added"}]});
+    let (deck, _) =
+        cowork_office::slides::create(spec.as_object().unwrap(), &Default::default()).unwrap();
+    let reply = json!({"ok": true, "kind": "slides", "pageCount": 2, "path": "/demo/Deck.pptx",
+        "version": {"fingerprint": "two", "size": 1, "modifiedAtMs": 1, "changeTimeMs": 1},
+        "blocks": [], "file": BASE64.encode(&deck.save().unwrap())});
+    rt.update(|s, _| slides::pose(s, "type"));
+    let params = json!({"path": "/demo/Deck.pptx", "kind": "changed"});
+    rt.state.apply_workspace_file_changed("ws", &params);
+    let id = editor(&rt).looking.expect("a request for the newer file");
+    assert!(rt.state.handle_office_response("ws", id, OPEN, Ok(&reply)));
+    rt.update(|s, tx| assert!(!renew(s, tx)));
+    assert!(editor(&rt).newer.is_some());
+    rt.update(|s, _| escape(s));
+    rt.update(|s, tx| assert!(renew(s, tx)));
+    rt.frame(0.016);
+    let e = editor(&rt);
+    assert!(!e.dirty() && e.newer.is_none() && e.outcome == "Updated from disk");
+    assert_eq!(e.version.as_ref().unwrap().fingerprint, "two");
 }

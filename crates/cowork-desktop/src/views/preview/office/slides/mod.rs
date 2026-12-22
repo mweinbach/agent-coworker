@@ -717,6 +717,37 @@ impl DeckEditor {
         }
     }
 
+    /// Shows the presentation another program wrote over this file. Undo brings back what was here.
+    pub fn renew(&mut self, deck: Deck, slides: Vec<SlideRef>) {
+        let place = self.index();
+        self.typing = None;
+        self.gesture = None;
+        self.error = None;
+        self.sent = None;
+        self.keep_step("");
+        self.last_stamp += 1;
+        self.now = State {
+            stamps: slides
+                .iter()
+                .map(|s| (s.id.clone(), self.last_stamp))
+                .collect(),
+            deck: Arc::new(deck),
+            slides: Arc::new(slides),
+            mark: self.last_stamp,
+        };
+        self.saved = self.last_stamp;
+        if self.position(&self.slide).is_none() {
+            let place = place.min(self.count().saturating_sub(1));
+            self.show_slide(self.id_at(place).unwrap_or_default());
+        }
+        self.read_notes();
+    }
+
+    /// Whether the user is in the middle of something that a new version would interrupt.
+    pub fn is_in_use(&self) -> bool {
+        self.typing.is_some() || self.gesture.is_some()
+    }
+
     // Pictures
 
     fn number(&self, index: usize) -> usize {
@@ -860,7 +891,9 @@ fn with<R>(s: &mut AppState, work: impl FnOnce(&mut DeckEditor) -> R) -> Option<
     let deck = e.deck.as_deref_mut()?;
     let out = work(deck);
     deck.refresh(waker, now);
-    e.saved &= !deck.is_dirty();
+    if deck.is_dirty() {
+        e.outcome = "";
+    }
     e.page = deck.index();
     Some(out)
 }

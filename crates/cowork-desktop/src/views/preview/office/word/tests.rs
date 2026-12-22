@@ -368,7 +368,7 @@ fn typing_goes_on_during_a_save() {
     assert!(word(&rt).text().contains("abWords."));
     command(&mut rt, 's');
     answer(&mut rt, SAVE, &reply("three", None));
-    assert!(!editor(&rt).dirty() && editor(&rt).saved);
+    assert!(!editor(&rt).dirty() && editor(&rt).outcome == "Saved");
     click(&mut rt, "office-Undo");
     assert!(editor(&rt).dirty(), "the file still has what was undone");
     click(&mut rt, "office-Redo");
@@ -550,4 +550,66 @@ fn an_edited_document_stays_open_whatever_takes_its_place() {
             e.dirty() && Some(&e.path) == s.active_file_preview.as_ref().map(|p| &p.path)
         })
     });
+}
+
+/// Announces that the file changed, and answers the request that reads it again.
+fn change_on_disk(rt: &mut Runtime<AppState>, reply: &Value) {
+    let params = json!({"path": "/demo/Brief.docx", "kind": "changed"});
+    rt.state.apply_workspace_file_changed("ws", &params);
+    let id = editor(rt).looking.expect("a request for the newer file");
+    assert!(rt.state.handle_office_response("ws", id, OPEN, Ok(reply)));
+    settle(rt);
+}
+
+#[test]
+fn a_change_by_another_program_shows_at_once_and_can_be_undone() {
+    let mut rt = open("Words.");
+    // The app's own save is announced too, and changes nothing.
+    change_on_disk(&mut rt, &reply("one", Some(&docx("Never shown."))));
+    assert!(word(&rt).text().contains("Words.") && editor(&rt).outcome.is_empty());
+    change_on_disk(&mut rt, &reply("two", Some(&docx("By an agent."))));
+    assert!(word(&rt).text().contains("By an agent."));
+    let e = editor(&rt);
+    assert!(!e.dirty() && !e.stale && e.outcome == "Updated from disk");
+    assert_eq!(e.version.as_ref().unwrap().fingerprint, "two");
+    command(&mut rt, 'z');
+    assert!(word(&rt).text().contains("Words.") && editor(&rt).dirty());
+}
+
+#[test]
+fn a_change_by_another_program_never_replaces_edits() {
+    let mut rt = open("Words.");
+    write(&mut rt, "new ");
+    change_on_disk(&mut rt, &reply("two", Some(&docx("By an agent."))));
+    let e = editor(&rt);
+    assert!(e.dirty() && e.stale && e.newer.is_none());
+    assert_eq!(e.version.as_ref().unwrap().fingerprint, "one");
+    assert!(word(&rt).text().contains("new Words."));
+    assert!(rt.presented("office-save-copy").is_some());
+    // Without the edits there is nothing to keep.
+    for _ in 0..4 {
+        command(&mut rt, 'z');
+    }
+    assert!(!editor(&rt).dirty());
+    change_on_disk(&mut rt, &reply("two", Some(&docx("By an agent."))));
+    assert!(word(&rt).text().contains("By an agent."));
+    assert!(!editor(&rt).stale && editor(&rt).error.is_none());
+}
+
+#[test]
+fn a_change_during_a_save_is_looked_at_afterwards() {
+    let mut rt = open("Words.");
+    write(&mut rt, "new ");
+    command(&mut rt, 's');
+    let params = json!({"path": "/demo/Brief.docx", "kind": "changed"});
+    rt.state.apply_workspace_file_changed("ws", &params);
+    assert!(editor(&rt).looking.is_none());
+    settle(&mut rt);
+    answer(&mut rt, SAVE, &reply("two", None));
+    let id = editor(&rt).looking.expect("a look after the save");
+    let file = docx("By an agent.");
+    let newer = reply("three", Some(&file));
+    assert!(rt.state.handle_office_response("ws", id, OPEN, Ok(&newer)));
+    settle(&mut rt);
+    assert!(word(&rt).text().contains("By an agent."));
 }

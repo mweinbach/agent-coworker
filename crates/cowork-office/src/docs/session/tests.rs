@@ -777,3 +777,34 @@ fn blocks_go_where_the_caret_is() {
         text(&s)
     );
 }
+
+#[test]
+fn a_newer_file_takes_over_and_can_be_undone() {
+    let mut s = open("One\n\nTwo\n\nThree");
+    s.insert("x").unwrap();
+    s.mark_saved(s.revision());
+    let two = place(&s, 1, 2);
+    s.focus = two.clone();
+    s.anchor = two;
+    let seen = s.revision();
+    s.renew(open("New\n\nOne\n\nTwo\n\nThree!")).unwrap();
+    assert!(!s.dirty() && s.revision() != seen);
+    assert!(text(&s).contains("New") && text(&s).contains("Three!"));
+    s.insert("y").unwrap();
+    assert!(s.dirty());
+    s.undo().unwrap();
+    assert!(!s.dirty() && text(&s).contains("New"));
+    s.undo().unwrap();
+    assert!(s.dirty() && text(&s).starts_with("xOne") && !text(&s).contains("New"));
+    assert_eq!(s.paragraph(), "Two");
+    s.redo().unwrap();
+    assert!(!s.dirty() && text(&s).contains("New"));
+
+    // The caret stays in its paragraph when others are added above it.
+    let mut s = open("One\n\nTwo\n\nThree");
+    let two = place(&s, 1, 2);
+    s.focus = two.clone();
+    s.anchor = two;
+    s.renew(open("New\n\nOne\n\nTwo\n\nThree")).unwrap();
+    assert_eq!((s.paragraph(), s.focus.offset), ("Two", 2));
+}

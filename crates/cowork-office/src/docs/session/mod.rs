@@ -454,6 +454,53 @@ impl Session {
         Ok(true)
     }
 
+    /// Shows `new`, which another program wrote over the file of this document. Undo brings back
+    /// what was here before.
+    pub fn renew(&mut self, new: Self) -> Result<(), String> {
+        // Paragraphs can have other names in the new file, so the caret goes by what they say.
+        let old = self.index.get(&self.focus.block).copied().unwrap_or(0);
+        let text = self.paragraph().to_owned();
+        let below = self.paras.len().saturating_sub(old);
+        let mut blocks = Vec::new();
+        let docx = &new.editor.docx;
+        let part = if docx.parts.contains_key(&self.part) {
+            self.part.clone()
+        } else {
+            docx.main.clone()
+        };
+        let body = if part == docx.main {
+            docx.body_blocks()
+        } else {
+            docx.part_blocks(&part)
+        };
+        each_para(&body, &mut |p| blocks.push(p.clone()));
+        let says = |i: &usize| blocks.get(*i).is_some_and(|p| p.text == text);
+        let place = [Some(old), blocks.len().checked_sub(below)]
+            .into_iter()
+            .flatten()
+            .find(says)
+            .unwrap_or(old.min(blocks.len().saturating_sub(1)));
+        let focus = Spot {
+            block: blocks.get(place).map_or(String::new(), |p| p.id.clone()),
+            offset: self.focus.offset,
+        };
+        self.change(None, |s| {
+            let options = std::mem::take(&mut s.editor.options);
+            let track = s.editor.track;
+            s.editor = new.editor;
+            s.editor.options = options;
+            s.editor.track = track;
+            s.show_changes |= new.show_changes;
+            s.part = part;
+            s.anchor = focus.clone();
+            s.focus = focus;
+            Ok(())
+        })?;
+        self.saved = self.revision;
+        self.name = new.name;
+        Ok(())
+    }
+
     pub fn undo(&mut self) -> Result<bool, String> {
         self.step(true)
     }

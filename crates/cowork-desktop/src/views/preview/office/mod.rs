@@ -74,16 +74,31 @@ pub(crate) struct OfficeEditor {
     leave: Option<Leave>,
     stale: bool,
     needs_refresh: bool,
-    saved: bool,
+    /// The file changed on disk since it was last compared with the open document.
+    noticed: bool,
+    /// The request that reads the file again to compare it.
+    looking: Option<u64>,
+    /// The newer version of the file, while it is being opened.
+    newer: Option<(FileChangeVersion, Receiver<Result<Opened, String>>)>,
+    /// What happened last, such as "Saved", until the next edit.
+    outcome: &'static str,
 }
 
 impl OfficeEditor {
     pub(crate) fn preview_changed(&mut self) {
         // The watcher reports metadata while Office versions identify content.
-        // An own-write event can race the save reply, so compare on save.
+        // An own-write event can race the save reply, so [`look`] compares the content.
+        self.noticed = true;
         if !self.busy() {
             self.needs_refresh = true;
         }
+    }
+    /// Keeps the edits next to a file that is different now, and says so.
+    fn warn(&mut self) {
+        self.newer = None;
+        self.stale = true;
+        self.error =
+            Some("Another program changed this file. Your unsaved changes are still here.".into());
     }
     fn dirty(&self) -> bool {
         self.word.as_deref().is_some_and(|w| w.session().dirty())
@@ -257,6 +272,90 @@ fn send(s: &mut AppState, save_as: Option<String>, file: String) {
     }
 }
 
+/// Reads the open file again after another program may have changed it.
+pub(crate) fn look(s: &mut AppState) {
+    let Some(e) = s.preview_ui.office.as_deref_mut() else {
+        return;
+    };
+    let is_waiting = e.busy() || e.looking.is_some() || e.newer.is_some();
+    if !e.noticed || is_waiting || e.version.is_none() {
+        return;
+    }
+    e.noticed = false;
+    let (workspace, path) = (e.workspace.clone(), e.path.clone());
+    let Some(ws) = s.workspaces.iter().find(|w| w.id == workspace) else {
+        return;
+    };
+    let request = json!({"cwd": ws.path, "path": path, "includeFile": true});
+    let id = s.send_ws_request(&workspace, OPEN, request, false);
+    if let Some(e) = s.preview_ui.office.as_deref_mut() {
+        e.looking = Some(id);
+    }
+}
+
+/// Puts the newer version of the file in place of the open one, which had no unsaved edits.
+fn renew(s: &mut AppState, tx: &mut Tx) -> bool {
+    let Some(e) = s.preview_ui.office.as_deref_mut() else {
+        return false;
+    };
+    if e.newer.is_some() && e.dirty() {
+        e.warn();
+        return true;
+    }
+    if e.busy() || e.deck.as_deref().is_some_and(slides::DeckEditor::is_in_use) {
+        return false;
+    }
+    let Some((version, file)) = e.newer.take() else {
+        return false;
+    };
+    let mut job = Some(file);
+    let Some(opened) = finished(&mut job) else {
+        e.newer = job.map(|file| (version, file));
+        return false;
+    };
+    let opened = opened.unwrap_or_else(|()| Err("Could not open this document.".into()));
+    let shown = match (opened, e.word.as_deref_mut(), e.deck.as_deref_mut()) {
+        (Ok(Opened::Word(session)), Some(word), _) => word.renew(*session),
+        (Ok(Opened::Slides(deck, slides)), _, Some(open)) => {
+            open.renew(deck, slides);
+            Ok(())
+        }
+        (Ok(_), ..) => return false,
+        (Err(problem), ..) => Err(problem),
+    };
+    if let Err(problem) = shown {
+        e.stale = true;
+        e.error = Some(format!("Another program changed this file. {problem}"));
+        return true;
+    }
+    e.version = Some(version);
+    e.stale = false;
+    e.error = None;
+    e.outcome = "Updated from disk";
+    slides::start(s);
+    word::refresh(s, tx);
+    look(s);
+    true
+}
+
+/// Opens an Office file. Slow for a long one.
+fn open_file(file: &str, is_deck: bool) -> Result<Opened, String> {
+    let bytes = BASE64
+        .decode(file.as_bytes())
+        .map_err(|_| "Could not read this document from the workspace.")?;
+    if is_deck {
+        let deck = Deck::open(&bytes)?;
+        let slides = deck.slides()?;
+        return Ok(Opened::Slides(deck, slides));
+    }
+    // Comments and changes carry the name of whoever is signed in to this computer.
+    let author = ["USER", "USERNAME"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok())
+        .unwrap_or_else(|| "Cowork".into());
+    Session::open(&bytes, &author).map(|s| Opened::Word(Box::new(s)))
+}
+
 /// Shows a file that was opened in the background. Returns whether one was ready.
 fn finish_opening(s: &mut AppState) -> bool {
     let Some(e) = s.preview_ui.office.as_deref_mut() else {
@@ -281,7 +380,7 @@ fn finish_opening(s: &mut AppState) -> bool {
 
 /// Takes in work that finished in the background.
 pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
-    let mut changed = slides::poll(s) | word::poll(s, tx);
+    let mut changed = slides::poll(s) | word::poll(s, tx) | renew(s, tx);
     let has_opened = finish_opening(s);
     changed |= has_opened;
     let Some(e) = s.preview_ui.office.as_deref_mut() else {
@@ -299,6 +398,7 @@ pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
             Err(problem) => {
                 e.leave = None;
                 e.error = Some(problem);
+                look(s);
             }
         }
         changed = true;
@@ -458,6 +558,9 @@ impl AppState {
         if !matches!(method, OPEN | SAVE) {
             return false;
         }
+        if self.finish_looking(workspace, id, &result) {
+            return true;
+        }
         let (now, waker) = (self.scene_mode, waker_for(self));
         let Some(e) = self
             .preview_ui
@@ -487,6 +590,7 @@ impl AppState {
             Err(msg) => {
                 e.leave = None;
                 e.error = Some(msg.chars().take(400).collect());
+                look(self);
                 return true;
             }
         };
@@ -501,30 +605,18 @@ impl AppState {
             }
         }
         e.version = Some(snapshot.version);
+        // What was read before belongs to an older version, or to the file this is a copy of.
+        e.looking = None;
+        e.newer = None;
         e.stale = false;
         e.error = None;
         if !saved {
             let file = snapshot.file.unwrap_or_default();
             let is_deck = e.slides;
-            e.opening = Some(background(now, waker, move || {
-                let bytes = BASE64
-                    .decode(file.as_bytes())
-                    .map_err(|_| "Could not read this document from the workspace.")?;
-                if is_deck {
-                    let deck = Deck::open(&bytes)?;
-                    let slides = deck.slides()?;
-                    return Ok(Opened::Slides(deck, slides));
-                }
-                // Comments and changes carry the name of whoever is signed in to this computer.
-                let author = ["USER", "USERNAME"]
-                    .iter()
-                    .find_map(|name| std::env::var(name).ok())
-                    .unwrap_or_else(|| "Cowork".into());
-                Session::open(&bytes, &author).map(|s| Opened::Word(Box::new(s)))
-            }));
+            e.opening = Some(background(now, waker, move || open_file(&file, is_deck)));
             return true;
         }
-        e.saved = true;
+        e.outcome = "Saved";
         if let Some(word) = e.word.as_deref_mut() {
             word.session_mut().mark_saved(e.sent);
         }
@@ -546,6 +638,49 @@ impl AppState {
         if let Some(exit) = next {
             finish(self, exit);
         }
+        look(self);
+        true
+    }
+
+    /// Takes the answer to [`look`]. False when the answer is to another request.
+    fn finish_looking(&mut self, workspace: &str, id: u64, result: &Result<&Value, &str>) -> bool {
+        let (now, waker) = (self.scene_mode, waker_for(self));
+        let Some(e) = self
+            .preview_ui
+            .office
+            .as_deref_mut()
+            .filter(|e| e.looking == Some(id) && e.workspace == workspace)
+        else {
+            return false;
+        };
+        e.looking = None;
+        // A save under way changes the version to compare with.
+        if e.busy() {
+            e.noticed = true;
+            return true;
+        }
+        // A file that is gone or half written is reported by the next save, or changes again.
+        let snapshot = result
+            .ok()
+            .filter(|v| v["ok"] == true)
+            .and_then(|v| OfficeSnapshot::deserialize(v).ok())
+            .filter(|new| new.content.kind == if e.slides { "slides" } else { "word" });
+        let is_newer = snapshot.as_ref().is_some_and(|new| {
+            e.version
+                .as_ref()
+                .is_none_or(|v| v.fingerprint != new.version.fingerprint)
+        });
+        if let Some(new) = snapshot.filter(|_| is_newer) {
+            if e.dirty() {
+                e.warn();
+            } else {
+                let file = new.file.unwrap_or_default();
+                let is_deck = e.slides;
+                let work = move || open_file(&file, is_deck);
+                e.newer = Some((new.version, background(now, waker, work)));
+            }
+        }
+        look(self);
         true
     }
 }

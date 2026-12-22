@@ -1359,6 +1359,7 @@ fn apply_workspace_file_changed_impl(state: &mut AppState, workspace_id: &str, p
         // checks it on the server, even if this notification arrived late.
         if let Some(editor) = state.preview_ui.office.as_deref_mut() {
             editor.preview_changed();
+            crate::views::preview::office::look(state);
         } else if is_pdf {
             let incoming_version = params.get("version").and_then(|v| {
                 serde_json::from_value::<cowork_protocol::file_change::FileChangeVersion>(v.clone())

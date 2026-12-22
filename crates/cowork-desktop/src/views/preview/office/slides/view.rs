@@ -727,10 +727,8 @@ pub(in super::super) fn render(
         "Saving…"
     } else if e.is_dirty() {
         "Unsaved changes"
-    } else if office.saved {
-        "Saved"
     } else {
-        ""
+        office.outcome
     };
     let place = match e.selected.as_slice() {
         [id] => e.shape(id).map(|s| s.name.clone()).unwrap_or_default(),

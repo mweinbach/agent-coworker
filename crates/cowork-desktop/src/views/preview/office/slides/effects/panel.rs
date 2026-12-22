@@ -2,7 +2,7 @@
 
 use std::ops::RangeInclusive;
 
-use cowork_office::slides::{Class, Media, MediaFile, Row, Step, TRANSITIONS, Timeline};
+use cowork_office::slides::{Class, Media, MediaFile, Row, Step, Timeline, TransitionInfo};
 use rune::{Color, Cursor, El, Icon, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{ControlSize, Kit, NumberField, NumberFieldState, Slider, glyphs};
 use serde_json::{Value, json};
@@ -313,7 +313,7 @@ fn transition(e: &DeckEditor, k: &Kit, t: &ThemeTokens) -> El {
             t,
         ));
     }
-    if let Some(own) = own.filter(|own| own.kind.is_some() && own.name != "cut") {
+    if let Some(own) = own.filter(|own| own.duration > 0.0) {
         let number = Number::seconds(
             Field::Transition,
             "Duration",
@@ -351,7 +351,7 @@ fn transition(e: &DeckEditor, k: &Kit, t: &ThemeTokens) -> El {
         e.change_transition(op, false);
     }));
     // Another program's transition stays where it is, but it cannot be made again.
-    let is_known = own.is_none_or(|own| TRANSITIONS.iter().any(|(name, ..)| *name == own.name));
+    let is_known = own.is_none_or(|own| TransitionInfo::of(&own.name).is_some());
     out.child(
         row().child(
             secondary_button("Use for all slides")

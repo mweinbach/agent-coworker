@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use super::Deck;
 use super::draw::{DrawOptions, DrawnSlide, ShapeBox};
-use super::motion::{Media, Motion, Paint, Part, Timeline, Transition, colors_of};
+use super::motion::{Media, Motion, Paint, Part, Playing, Timeline, Transition, colors_of};
 use crate::render::{Color, Fill, Op, Page, Rect, Transform, bounds, overlap};
 
 /// Shapes that move by themselves. The others of a slide with more stay still.
@@ -69,7 +69,55 @@ pub struct Stage {
     pub media: Vec<Media>,
 }
 
+/// What a picture of a slide shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Whole,
+    /// The background with what the layout and master draw on it,
+    Background,
+    /// or all the rest. Both need a slide where every shape is drawn by itself.
+    Content,
+}
+
 impl Stage {
+    /// The slide as one picture, as it looks before its first animation.
+    pub fn opening(&self, view: View) -> Page {
+        let mut page = Page::new(self.width, self.height);
+        page.background = CLEAR;
+        let start = Playing::default();
+        let is_seen = |shape: &str, layer: &Layer| {
+            let part = layer.part.unwrap_or(Part::Whole);
+            let mut parts = [Part::Whole, part].into_iter();
+            parts.all(|part| {
+                let pose = start.pose(&self.timeline, (shape, part), layer.frame, 0.0);
+                pose.is_visible && pose.opacity > 0.0
+            })
+        };
+        for (i, piece) in self.pieces.iter().enumerate() {
+            let is_ground = i == 0;
+            if view == View::Background && !is_ground || view == View::Content && is_ground {
+                continue;
+            }
+            if let (Piece::Still(layer), true) = (piece, is_ground) {
+                page.background = layer.page.background;
+            }
+            let layers = match piece {
+                Piece::Still(layer) => vec![layer],
+                Piece::Moves(actor) => {
+                    let own = actor.layers.iter();
+                    own.filter(|l| is_seen(&actor.shape.id, l)).collect()
+                }
+            };
+            page.ops.extend(layers.into_iter().map(|layer| Op::Group {
+                transform: Transform::from_translate(layer.rect.x, layer.rect.y),
+                clip: None,
+                opacity: 1.0,
+                ops: layer.page.ops.clone(),
+            }));
+        }
+        page
+    }
+
     pub fn actors(&self) -> impl Iterator<Item = &Actor> {
         self.pieces.iter().filter_map(|piece| match piece {
             Piece::Moves(actor) => Some(actor),

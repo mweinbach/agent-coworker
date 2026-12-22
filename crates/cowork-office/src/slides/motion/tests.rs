@@ -314,7 +314,8 @@ fn unknown_effects_still_do_what_their_steps_say() {
 #[test]
 fn transitions_read_back_as_written() {
     use serde_json::{Map, Value, json};
-    for (name, _, directions) in TRANSITIONS {
+    for own in transitions() {
+        let (name, directions) = (&own.name, own.directions);
         let directions = if directions.is_empty() {
             &[""][..]
         } else {
@@ -348,20 +349,19 @@ fn transitions_read_back_as_written() {
     }
 }
 
-#[test]
-fn damaged_timing_never_breaks() {
-    let list = EFFECTS
-        .iter()
-        .map(|k| entry(&wish(k.name, None), Start::After, 0.0, Part::Whole));
-    let good = with(list.collect()).to_xml();
-    let mut seed = 7u64;
-    let mut random = |below: usize| {
+/// The same random numbers in every run, each below what is asked for.
+fn numbers(mut seed: u64) -> impl FnMut(usize) -> usize {
+    move |below| {
         seed = seed
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
         (seed >> 33) as usize % below
-    };
-    let words = [
+    }
+}
+
+/// XML with other values between some of its quotes, so that most of it stays readable.
+fn damaged(good: &str, most: usize, random: &mut impl FnMut(usize) -> usize) -> String {
+    const WORDS: [&str; 10] = [
         "-1",
         "indefinite",
         "1e99",
@@ -373,17 +373,67 @@ fn damaged_timing_never_breaks() {
         "M E",
         "-2147483648",
     ];
+    let mut parts: Vec<String> = good.split('"').map(str::to_owned).collect();
+    for _ in 0..random(most) {
+        let at = random(parts.len() / 2) * 2 + 1;
+        if at < parts.len() && !parts[at - 1].contains("xmlns") {
+            parts[at] = WORDS[random(WORDS.len())].to_owned();
+        }
+    }
+    parts.join("\"")
+}
+
+#[test]
+fn damaged_transitions_never_break() {
+    let mut random = numbers(3);
+    let all: Vec<_> = transitions().filter(|own| own.name != "none").collect();
+    for _ in 0..600 {
+        let own = all[random(all.len())];
+        let args = serde_json::json!({ "type": own.name, "advance_after_seconds": 2 });
+        let args = crate::slides::edit::Args::new(args.as_object().unwrap());
+        let mut good = slide("");
+        let new = transition::NewTransition::read(&args).unwrap();
+        new.write(&mut good).unwrap();
+        let Ok(slide) = snippet(&damaged(&good.to_xml(), 8, &mut random)) else {
+            continue;
+        };
+        let Some(found) = Transition::read(&slide) else {
+            continue;
+        };
+        assert!((0.0..=3600.0).contains(&found.duration), "{found:?}");
+        assert!(found.after.is_none_or(|s| (0.0..=3600.0).contains(&s)));
+        if let Some(TransitionKind::Shade(own)) = found.kind {
+            assert!(own.way.0.abs() <= 1 && own.way.1.abs() <= 1, "{own:?}");
+        }
+    }
+}
+
+#[test]
+fn a_random_transition_can_become_any_other() {
+    let mut names = std::collections::HashSet::new();
+    let mut random = numbers(5);
+    for _ in 0..4000 {
+        let kind = TransitionKind::Random.settled(random(1 << 30) as u64);
+        assert_ne!(kind, TransitionKind::Random);
+        names.insert(std::mem::discriminant(&kind));
+        if let TransitionKind::Shade(own) = kind {
+            assert!(ShadeKind::Airplane as usize <= own.kind as usize);
+        }
+    }
+    // All but the cut, the morph, and the random one itself.
+    assert_eq!(names.len(), 8);
+}
+
+#[test]
+fn damaged_timing_never_breaks() {
+    let list = EFFECTS
+        .iter()
+        .map(|k| entry(&wish(k.name, None), Start::After, 0.0, Part::Whole));
+    let good = with(list.collect()).to_xml();
+    let mut random = numbers(7);
     let mut parsed = 0;
     for _ in 0..400 {
-        // Values between quotes change, so that most of it stays readable.
-        let mut parts: Vec<String> = good.split('"').map(str::to_owned).collect();
-        for _ in 0..random(40) {
-            let at = random(parts.len() / 2) * 2 + 1;
-            if at < parts.len() && !parts[at - 1].contains("xmlns") {
-                parts[at] = words[random(words.len())].to_owned();
-            }
-        }
-        let Ok(slide) = snippet(&parts.join("\"")) else {
+        let Ok(slide) = snippet(&damaged(&good, 40, &mut random)) else {
             continue;
         };
         parsed += 1;

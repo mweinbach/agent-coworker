@@ -673,15 +673,14 @@ fn effects_by_kind() -> String {
 }
 
 fn transition_names() -> String {
-    let names: Vec<&str> = slides::TRANSITIONS.iter().map(|(name, ..)| *name).collect();
+    let names: Vec<&str> = slides::transitions().map(|own| own.name).collect();
     names.join(", ")
 }
 
 fn transition_directions() -> String {
-    slides::TRANSITIONS
-        .iter()
-        .filter(|(_, _, directions)| !directions.is_empty())
-        .map(|(name, _, directions)| format!("{name}: {}", directions.join(", ")))
+    slides::transitions()
+        .filter(|own| !own.directions.is_empty())
+        .map(|own| format!("{}: {}", own.name, own.directions.join(", ")))
         .collect::<Vec<_>>()
         .join("; ")
 }

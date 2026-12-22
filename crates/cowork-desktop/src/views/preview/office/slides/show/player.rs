@@ -65,9 +65,7 @@ impl Player {
     }
 
     fn change(&self, transition: Transition, from: Option<Act>, now: f64) -> Option<Change> {
-        let kind = transition
-            .kind
-            .filter(|kind| *kind != TransitionKind::Cut)?;
+        let kind = transition.kind.filter(|_| transition.duration > 0.0)?;
         let fade = TransitionKind::Fade {
             through_black: false,
         };

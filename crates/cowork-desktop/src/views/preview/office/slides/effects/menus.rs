@@ -1,7 +1,8 @@
 //! The menus of the panel.
 
 use cowork_office::slides::{
-    Class, EFFECTS, EffectKind, MediaStart, Row, Start, TRANSITIONS, Transition,
+    Class, EFFECTS, EffectKind, MediaStart, Row, Start, Transition, TransitionGroup,
+    TransitionInfo, transitions,
 };
 use rune::{El, text};
 use rune_kit::Kit;
@@ -126,17 +127,22 @@ pub(super) fn transition(own: Option<&Transition>) -> String {
     let Some(own) = own else {
         return "None".into();
     };
-    let known = TRANSITIONS.iter().find(|(name, ..)| *name == own.name);
-    known.map_or_else(
-        || title(&words(&own.name)),
-        |(_, label, _)| (*label).to_owned(),
-    )
+    let known = TransitionInfo::of(&own.name);
+    known.map_or_else(|| title(&words(&own.name)), |known| known.label.to_owned())
+}
+
+fn transition_group(group: TransitionGroup) -> &'static str {
+    match group {
+        TransitionGroup::Subtle => "Subtle",
+        TransitionGroup::Exciting => "Exciting",
+        TransitionGroup::Content => "Moves only the content",
+    }
 }
 
 /// The directions of the transition of the slide.
 pub(super) fn transition_directions(own: Option<&Transition>) -> &'static [&'static str] {
-    let known = own.and_then(|own| TRANSITIONS.iter().find(|(name, ..)| *name == own.name));
-    known.map_or(&[], |(.., directions)| directions)
+    let known = own.and_then(|own| TransitionInfo::of(&own.name));
+    known.map_or(&[], |known| known.directions)
 }
 
 /// The effects of a kind that need nothing drawn first.
@@ -180,12 +186,20 @@ pub(in super::super) fn rows(e: &DeckEditor, choice: Choice, k: &Kit, t: &ThemeT
     match choice {
         Choice::Transition => {
             let own = e.transition().map_or("none", |own| own.name.as_str());
-            let rows = TRANSITIONS.iter().map(|(name, label, _)| {
-                item(*label, *name == own, k, t, move |e| {
-                    e.change_transition(json!({ "type": name }), *name != "none");
-                })
-            });
-            rows.collect()
+            let mut out = Vec::new();
+            for group in TransitionGroup::ALL {
+                if !out.is_empty() {
+                    out.push(menu_separator(t));
+                }
+                out.push(heading(transition_group(group), t));
+                let rows = transitions().filter(|own| own.group == group);
+                out.extend(rows.map(|new| {
+                    item(new.label, new.name == own, k, t, move |e| {
+                        e.change_transition(json!({ "type": new.name }), new.name != "none");
+                    })
+                }));
+            }
+            out
         }
         Choice::TransitionDirection => {
             let own = e.transition();

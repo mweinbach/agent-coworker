@@ -13,6 +13,7 @@ mod pose;
 pub(super) mod presets;
 pub(super) mod probe;
 mod read;
+mod shade;
 #[cfg(test)]
 mod tests;
 pub(super) mod transition;
@@ -27,7 +28,10 @@ pub(super) use self::pose::colors_of;
 pub use self::pose::{Playing, Pose};
 pub use self::presets::{DIRECTIONS, EFFECTS, EffectKind};
 pub use self::probe::{Probe, probe};
-pub use self::transition::{TRANSITIONS, Transition, TransitionKind};
+pub use self::shade::{Shade, ShadeKind};
+pub use self::transition::{
+    MorphBy, Transition, TransitionGroup, TransitionInfo, TransitionKind, transitions,
+};
 
 use self::formula::Formula;
 use crate::render::Color;

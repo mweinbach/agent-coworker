@@ -1152,6 +1152,18 @@ pub(in super::super) fn menus(
                 .anchored_fit(menu.anchor(), Side::Bottom, Align::Start, 4.0)
                 .modal(true, close)
         } else {
+            // A long list scrolls, since a window can be low.
+            let rows = vec![
+                col()
+                    .key("slides-menu-rows")
+                    .w_full()
+                    .shrink()
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .children(rows),
+            ];
             anchored_menu(
                 "slides-menu",
                 menu.anchor(),

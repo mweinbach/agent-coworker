@@ -12,6 +12,7 @@ use super::player::{Act, Change, Player};
 use super::press_shape;
 use super::reel::Reel;
 use super::scene::{Actor, Drawn, Morph, Scene, Sprite};
+use super::shade;
 use crate::state::AppState;
 
 /// The soft end of a wipe, as a share of the way.
@@ -327,13 +328,23 @@ impl Frame<'_> {
 
     /// The whole slide.
     fn slide(&self) -> El {
+        self.pieces(0)
+    }
+
+    /// The slide without what is behind the pieces from `first` on.
+    fn pieces(&self, first: usize) -> El {
         let (w, h) = self.size();
-        let pieces = self.scene.pieces.iter();
+        let pieces = self.scene.pieces.iter().skip(first);
         el().absolute(0.0, 0.0)
             .size(w, h)
             .clip_soft(0.0)
             .children(pieces.filter_map(|piece| self.piece(piece)))
     }
+}
+
+/// A share of the size of a slide to the right and down.
+fn far((x, y): (i8, i8), share: f32, (w, h): (f32, f32)) -> (f32, f32) {
+    (f32::from(x) * share * w, f32::from(y) * share * h)
 }
 
 /// How far from its place something is that comes from an edge.
@@ -373,7 +384,11 @@ fn change(change: &Change, new: &Frame, now: f64) -> El {
     let step = smooth(share);
     let rest = 1.0 - step;
     match change.kind {
-        TransitionKind::Cut => new.slide(),
+        TransitionKind::Cut { .. } => {
+            // Nothing in between, or a moment of darkness.
+            let new = Some(new.slide()).filter(|_| share >= 0.5);
+            both(None, new.unwrap_or_else(el))
+        }
         TransitionKind::Fade {
             through_black: false,
         } => both(below(), new.slide().layer_opacity(share)),
@@ -398,22 +413,51 @@ fn change(change: &Change, new: &Frame, now: f64) -> El {
             let old = below().map(|old| moved(out, size, old));
             both(old, moved(away(edge, rest, size), size, new.slide()))
         }
-        TransitionKind::Cover(edge) => {
-            both(below(), moved(away(edge, rest, size), size, new.slide()))
+        TransitionKind::Cover(way) => {
+            both(below(), moved(far(way, -rest, size), size, new.slide()))
         }
-        TransitionKind::Uncover(edge) => {
-            let out = away(edge.opposite(), step, size);
-            let old = below().map(|old| moved(out, size, old));
+        TransitionKind::Uncover(way) => {
+            let old = below().map(|old| moved(far(way, step, size), size, old));
             both(Some(new.slide()), old.unwrap_or_else(el))
         }
-        TransitionKind::Reveal(edge) => {
-            let old = below().filter(|_| share < 0.5).map(|old| {
-                let out = away(edge.opposite(), share * DRIFT, size);
-                moved(out, size, old).layer_opacity(1.0 - share * 2.0)
+        TransitionKind::Reveal {
+            from,
+            through_black,
+        } => {
+            // Through black, one is gone before the other comes.
+            let (leaves, comes) = if through_black {
+                (1.0 - share * 2.0, share * 2.0 - 1.0)
+            } else {
+                (1.0, share)
+            };
+            let old = below().filter(|_| leaves > 0.0).map(|old| {
+                let out = away(from.opposite(), step * DRIFT, size);
+                moved(out, size, old).layer_opacity(leaves)
             });
-            let new = moved(away(edge, (1.0 - share) * DRIFT, size), size, new.slide());
-            both(old, new.layer_opacity(share * 2.0 - 1.0))
+            let new = moved(away(from, rest * DRIFT, size), size, new.slide());
+            both(old, new.layer_opacity(comes))
         }
+        TransitionKind::Shade(own) => {
+            // Until its program is ready, the slides fade.
+            let fade = both(below(), new.slide().layer_opacity(share));
+            let Some(shaded) = &new.scene.shaded else {
+                return fade;
+            };
+            let split = shaded.from.as_deref();
+            let leaving = old.as_ref().map(|act| match split {
+                Some(scene) => Frame { scene, ..*act }.pieces(1),
+                None => act.slide(),
+            });
+            let ground = el().absolute(0.0, 0.0).size(size.0, size.1).clip_soft(0.0);
+            // Before the first slide it is dark.
+            let ground = if leaving.is_none() && !own.kind.moves_content() {
+                ground.fill(Color::BLACK)
+            } else {
+                ground.children(leaving)
+            };
+            both(Some(fade), shade::draw(ground, own, shaded, share))
+        }
+        TransitionKind::Random => both(below(), new.slide().layer_opacity(share)),
         TransitionKind::Zoom { inward: true } => {
             let new = new.slide().scale_xy(step.max(0.01), step.max(0.01));
             both(below(), new.layer_opacity((share * 3.0).min(1.0)))
@@ -426,7 +470,7 @@ fn change(change: &Change, new: &Frame, now: f64) -> El {
             });
             both(Some(new.slide()), old.unwrap_or_else(el))
         }
-        TransitionKind::Morph => match (&new.scene.morph, &old) {
+        TransitionKind::Morph(_) => match (&new.scene.morph, &old) {
             (Some(Morph { from, pairs }), Some(act)) => {
                 let old = Frame {
                     scene: from,

@@ -185,6 +185,24 @@ fn a_transition_is_set_for_one_slide_or_for_all() {
 }
 
 #[test]
+fn every_transition_can_be_chosen() {
+    let mut rt = open_panel();
+    for own in cowork_office::slides::transitions() {
+        choose(
+            &mut rt,
+            "slides-motion-Transition",
+            &format!("choose-{}", own.label),
+        );
+        let e = deck(&rt);
+        let now = e.now.deck.motion(e.part().unwrap()).unwrap().transition;
+        let now = now.map_or("none".to_owned(), |now| now.name);
+        assert_eq!(now, own.name);
+        let shown = rt.presented("slides-motion-TransitionDirection").is_some();
+        assert_eq!(shown, own.directions.len() > 1, "{}", own.name);
+    }
+}
+
+#[test]
 fn the_slide_plays_in_the_editor_and_returns_to_what_it_was() {
     let mut rt = open_panel();
     add(&mut rt, "entrance", "fly");

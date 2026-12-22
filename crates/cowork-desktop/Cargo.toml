@@ -81,6 +81,7 @@ windows-sys.workspace = true
 [dev-dependencies]
 # Signs test manifests the way `cowork-release` does.
 rune-update = { workspace = true, features = ["manifest-sign"] }
+rune-wgsl.workspace = true
 tempfile.workspace = true
 
 [[bench]]

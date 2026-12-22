@@ -16,6 +16,8 @@ pub(in super::super) struct Rehearsal {
     wants: Vec<SceneWant>,
     ready: Vec<Arc<Scene>>,
     is_asked: bool,
+    /// The transition can be drawn at once.
+    is_warm: bool,
     player: Player,
     now: f64,
     ends: Option<f64>,
@@ -75,6 +77,7 @@ impl DeckEditor {
             wants,
             ready: Vec::new(),
             is_asked: false,
+            is_warm: false,
             player: Player::default(),
             now: 0.0,
             ends: None,
@@ -114,6 +117,9 @@ pub(in super::super) fn tick(s: &mut AppState, tx: &mut Tx) -> bool {
     let is_still = s.effective_reduce_motion();
     let goes_on = with(s, |e| {
         // The finished pictures wake the app.
+        if !std::mem::replace(&mut e.rehearsal.as_mut()?.is_warm, true) {
+            show::warm(e.transition(), tx);
+        }
         let own = e.rehearsal.as_mut()?;
         if own.ready.len() < own.wants.len() {
             return None;

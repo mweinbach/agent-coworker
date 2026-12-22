@@ -194,6 +194,23 @@ fn a_push_shows_both_slides_until_it_is_over() {
 }
 
 #[test]
+fn a_transition_that_bends_the_picture_ends_on_the_new_slide() {
+    for kind in ["vortex", "conveyor", "page_curl", "random"] {
+        let mut rt = present(json!([
+            { "op": "set_transition", "slide": 2, "type": kind, "duration": 1 },
+        ]));
+        press_key(&mut rt, Key::Right);
+        for _ in 0..4 {
+            wait(&mut rt, 0.2);
+            color_at(&mut rt, 200.0, 150.0);
+        }
+        wait(&mut rt, 0.3);
+        assert_eq!(color_at(&mut rt, 200.0, 150.0), WHITE, "{kind}");
+        assert_eq!(color_at(&mut rt, 700.0, 150.0), RED, "{kind}");
+    }
+}
+
+#[test]
 fn a_morph_moves_the_shape_that_both_slides_have() {
     let mut rt = present(json!([
         { "op": "set_transition", "slide": 2, "type": "morph", "duration": 2 },

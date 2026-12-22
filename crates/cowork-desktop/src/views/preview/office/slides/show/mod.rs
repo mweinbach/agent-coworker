@@ -1,17 +1,21 @@
 //! The slide show: the current slide over the whole window, with its animations.
 
+mod gallery;
 mod player;
 mod reel;
 mod scene;
+mod shade;
 mod view;
 
 use std::sync::Arc;
 
 use rune::{Color, El, Key, KeyEvent, Tx, Waker, el, row, text};
 
+pub(super) use self::gallery::Gallery;
 pub(super) use self::player::{Enter, Player};
 use self::reel::Reel;
 pub(super) use self::scene::{Moves, Scene, SceneWant};
+pub(super) use self::shade::warm;
 pub(super) use self::view::stage;
 use super::{DeckEditor, keys, with};
 use crate::state::AppState;
@@ -29,6 +33,8 @@ pub(super) struct Show {
     /// How the slide that is waited for comes.
     enter: Enter,
     now: f64,
+    /// Slides came whose transitions have yet to get ready.
+    is_cold: bool,
 }
 
 impl Show {
@@ -40,12 +46,14 @@ impl Show {
             asked: Vec::new(),
             enter: Enter::Forward,
             now: 0.0,
+            is_cold: false,
         }
     }
 
     pub fn take(&mut self, scene: Scene) {
         self.asked.retain(|want| *want != scene.want);
         self.ready.push(Arc::new(scene));
+        self.is_cold = true;
     }
 }
 
@@ -216,7 +224,13 @@ fn act(s: &mut AppState, tx: &mut Tx, work: impl FnOnce(&mut DeckEditor, f64)) -
 fn follow(s: &mut AppState, tx: &mut Tx) -> bool {
     let now = tx.clock();
     let show = with(s, |e| {
-        let Show { player, reel, .. } = e.show.as_deref_mut()?;
+        let own = e.show.as_deref_mut()?;
+        if std::mem::take(&mut own.is_cold) {
+            for scene in &own.ready {
+                warm(scene.transition.as_ref(), tx);
+            }
+        }
+        let Show { player, reel, .. } = own;
         reel.add(player.cues.drain(..));
         let changed = reel.tick(now);
         let next = if player.is_moving(now) {
@@ -335,6 +349,9 @@ fn notice(message: &str, t: &ThemeTokens) -> El {
 }
 
 pub(in super::super) fn show(e: &DeckEditor, t: &ThemeTokens) -> Option<El> {
+    if let Some(gallery) = &e.gallery {
+        return Some(gallery.view(e, t));
+    }
     let show = e.show.as_deref()?;
     let size = e.now.deck.size();
     let slide = el()

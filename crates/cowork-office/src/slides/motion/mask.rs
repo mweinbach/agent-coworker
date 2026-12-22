@@ -31,6 +31,8 @@ pub enum Filter {
         inward: bool,
     },
     Wheel(u8),
+    /// Against the clock.
+    WheelReverse(u8),
     Wedge,
     Blinds {
         upright: bool,
@@ -87,6 +89,19 @@ pub enum Region {
 }
 
 impl Region {
+    /// The same part with left and right swapped. Only slices of a pie need it.
+    fn mirrored(self) -> Self {
+        match self {
+            Self::Cut(r, cuts) => Self::Cut(
+                Rect::new(1.0 - r.x - r.w, r.y, r.w, r.h),
+                cuts.into_iter()
+                    .map(|(a, b, limit)| (-a, b, limit - a))
+                    .collect(),
+            ),
+            own => own,
+        }
+    }
+
     /// Whether a point can be seen. Soft edges count as seen from their middle.
     pub fn contains(&self, x: f32, y: f32) -> bool {
         let inside = |r: &Rect| x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h;
@@ -183,6 +198,7 @@ impl Filter {
             "diamond" => Self::Diamond { inward },
             "plus" => Self::Plus { inward },
             "wheel" => Self::Wheel(detail.parse().unwrap_or(1).clamp(1, 8)),
+            "wheelreverse" => Self::WheelReverse(detail.parse().unwrap_or(1).clamp(1, 8)),
             "wedge" => Self::Wedge,
             "blinds" => Self::Blinds { upright },
             "checkerboard" => Self::Checkerboard {
@@ -223,6 +239,7 @@ impl Filter {
             Self::Diamond { inward } => format!("diamond({})", way(inward)),
             Self::Plus { inward } => format!("plus({})", way(inward)),
             Self::Wheel(spokes) => format!("wheel({spokes})"),
+            Self::WheelReverse(spokes) => format!("wheelReverse({spokes})"),
             Self::Wedge => "wedge".into(),
             Self::Blinds { upright } => format!("blinds({})", lie(upright)),
             Self::Checkerboard { down } => {
@@ -276,6 +293,10 @@ impl Filter {
                     slices(each * (f32::from(n) + share), each * left, &mut out);
                 }
                 out
+            }
+            Self::WheelReverse(spokes) => {
+                let own = Self::Wheel(spokes).regions(share, false);
+                own.into_iter().map(Region::mirrored).collect()
             }
             Self::Wedge => {
                 let mut out = Vec::new();
@@ -354,6 +375,10 @@ impl Filter {
                 for n in 0..spokes {
                     slices(each * f32::from(n), each * share, &mut out);
                 }
+            }
+            Self::WheelReverse(spokes) => {
+                let own = Self::Wheel(spokes).shown(share);
+                out.extend(own.into_iter().map(Region::mirrored));
             }
             Self::Wedge => slices(1.0 - half, share, &mut out),
             Self::Blinds { upright } => {

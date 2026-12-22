@@ -112,6 +112,8 @@ pub(super) struct DeckEditor {
     menu: Option<Menu>,
     error: Option<String>,
     show: Option<Box<Show>>,
+    /// Every transition side by side, for a scene.
+    gallery: Option<Box<show::Gallery>>,
     /// Where files that the presentation links to are.
     place: Place,
     motion: Option<SlideMotion>,
@@ -257,6 +259,7 @@ impl DeckEditor {
             menu: None,
             error: None,
             show: None,
+            gallery: None,
             place: Place::default(),
             motion: None,
             finding: None,
@@ -1141,6 +1144,10 @@ pub(super) fn pose(s: &mut AppState, pose: &str) {
                 e.panel.is_open = true;
             }
             "show" => e.show = Some(Box::new(Show::new())),
+            "transitions" => {
+                let names = std::env::var("COWORK_SCENE_TRANSITIONS").unwrap_or_default();
+                e.gallery = Some(Box::new(show::Gallery::new(e, &names)));
+            }
             _ => {}
         }
     });

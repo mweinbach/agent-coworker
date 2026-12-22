@@ -32,11 +32,12 @@ pub use draw::{DrawOptions, DrawnSlide, ShapeBox, TextFit};
 pub use edit::{Clip, Files, OPERATIONS, Source, file_paths};
 pub use motion::{
     Class, Command, DIRECTIONS, EFFECTS, Edge, Effect, EffectKind, Filter, Media, MediaFile,
-    MediaSpot, MediaStart, Motion, Paint, Part, Playing, Pose, Probe, Region, Row, Start, Step,
-    TRANSITIONS, Timeline, Transition, TransitionKind, probe,
+    MediaSpot, MediaStart, MorphBy, Motion, Paint, Part, Playing, Pose, Probe, Region, Row, Shade,
+    ShadeKind, Start, Step, Timeline, Transition, TransitionGroup, TransitionInfo, TransitionKind,
+    probe, transitions,
 };
 pub use read::ReadOptions;
-pub use stage::{Actor, Layer, Piece, Stage};
+pub use stage::{Actor, Layer, Piece, Stage, View};
 pub use text::Anchor;
 pub use words::{Look, ParagraphLook, Words, WordsOf};
 

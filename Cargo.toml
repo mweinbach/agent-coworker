@@ -295,11 +295,12 @@ psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "48b57
 similar = "2"
 walkdir = "2"
 
-# Leave Rune's own audio decoders (`audio-decode`), speech, runtime WGSL compiler, and Linux `hunspell` off.
+# Leave Rune's own audio decoders (`audio-decode`), speech, and Linux `hunspell` off.
+# `wgsl-compiler` (`metal-wgsl-compiler` on Apple) translates the shaders of slide transitions.
 # `media` plays video and sound in presentations: with AVFoundation on macOS (`macos-media`), Media
 # Foundation on Windows (`windows-media`), and the installed GStreamer on Linux, loaded at run time.
 # `devtools` is enabled via `cowork-desktop`'s default feature and omitted in release packaging.
-rune = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea", default-features = false, features = ["accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "embedded-fonts", "gif", "icc", "ico", "icons", "jpeg", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "native-file-dialog", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "virtual-list", "webp", "windows-media", "x11"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea", default-features = false, features = ["accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "embedded-fonts", "gif", "icc", "ico", "icons", "jpeg", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "native-file-dialog", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "virtual-list", "webp", "wgsl-compiler", "windows-media", "x11"] }
 # Opt out of default `studio` bundle and enable only the `code-editor`, `markdown`, `mermaid`, and `syntax` features.
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea", default-features = false, features = ["code-editor", "markdown", "mermaid", "syntax"] }
 rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea" }
@@ -308,6 +309,8 @@ rune-notify = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35
 rune-update = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea", default-features = false }
 # Pure-Rust RFC 8878 Zstandard compression/decompression shared with `rune-update`.
 rune-zstd = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea" }
+# Only tests use this, to compile the shaders of slide transitions for every system.
+rune-wgsl = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea" }
 
 # Darkline's PDF crates (https://github.com/anomalyco/darkline): patched hayro with bounded decodes,
 # lazy page tree, xref repair, tiled CPU rendering, OCR, editing/annotations, and MCP tools.

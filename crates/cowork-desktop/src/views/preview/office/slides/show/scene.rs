@@ -1,8 +1,11 @@
 //! A slide drawn in pieces, ready to move. Drawing happens away from the UI thread.
 
+use std::hash::{BuildHasher as _, RandomState};
+
 use cowork_office::render::{Color, Page, RasterOptions, Rect, rasterize};
 use cowork_office::slides::{
     Deck, Layer, Media, Paint, Part, Piece, ShapeBox, Stage, Timeline, Transition, TransitionKind,
+    View,
 };
 use rune::Pixels;
 use rune::media::MediaSource;
@@ -73,6 +76,16 @@ pub(in super::super) enum Drawn {
     Moves(Actor),
 }
 
+/// What a transition needs that is drawn with a shader.
+pub(in super::super) struct Shaded {
+    /// The new slide before its first animation, or only what is on it.
+    pub new: Pixels,
+    /// The backgrounds of the new and the old slide, when only the content moves.
+    pub grounds: [Option<Pixels>; 2],
+    /// The slide before with every shape by itself, for the same reason.
+    pub from: Option<Box<Scene>>,
+}
+
 /// Where a morph starts.
 pub(in super::super) struct Morph {
     /// The slide before, with every shape by itself.
@@ -92,6 +105,7 @@ pub(in super::super) struct Scene {
     /// Video and sound with their files.
     pub media: Vec<(Media, Result<MediaSource, Problem>)>,
     pub morph: Option<Morph>,
+    pub shaded: Option<Shaded>,
 }
 
 impl Scene {
@@ -176,6 +190,7 @@ fn draw(stage: Stage, want: SceneWant) -> Scene {
         transition: stage.transition,
         media: Vec::new(),
         morph: None,
+        shaded: None,
     }
 }
 
@@ -191,14 +206,26 @@ impl SceneWant {
             transition: None,
             media: Vec::new(),
             morph: None,
+            shaded: None,
         })
     }
 
     fn try_draw(self, deck: &Deck) -> Result<Scene, String> {
-        let transition = deck.motion(&self.part)?.transition;
-        let morphs = transition.and_then(|t| t.kind) == Some(TransitionKind::Morph);
-        let before = self.before.clone().filter(|_| morphs);
-        let mut stage = deck.stage(&self.part, self.number, before.is_some())?;
+        // A random transition is another one for every show.
+        let seed = RandomState::new().hash_one(self.stamp);
+        let kind = deck.motion(&self.part)?.transition.and_then(|t| t.kind);
+        let kind = kind.map(|kind| kind.settled(seed));
+        let morphs = matches!(kind, Some(TransitionKind::Morph(_)));
+        let shade = match kind {
+            Some(TransitionKind::Shade(own)) => Some(own),
+            _ => None,
+        };
+        let moves_content = shade.is_some_and(|own| own.kind.moves_content());
+        let before = self.before.clone().filter(|_| morphs || moves_content);
+        let mut stage = deck.stage(&self.part, self.number, morphs && before.is_some())?;
+        if let Some(own) = &mut stage.transition {
+            own.kind = kind;
+        }
         match self.moves {
             Moves::All => {}
             Moves::Transition => stage.timeline = Timeline::default(),
@@ -214,14 +241,32 @@ impl SceneWant {
                 (media, source)
             })
             .collect();
+        let scale = self.width as f32 / stage.width.max(1.0);
+        let shade = shade.filter(|_| stage.transition.is_some());
+        let shaded = match shade {
+            None => None,
+            Some(_) if moves_content => {
+                let split = deck.stage(&self.part, self.number, true)?;
+                Some(Shaded {
+                    new: picture(&split.opening(View::Content), scale),
+                    grounds: [Some(picture(&split.opening(View::Background), scale)), None],
+                    from: None,
+                })
+            }
+            Some(_) => Some(Shaded {
+                new: picture(&stage.opening(View::Whole), scale),
+                grounds: [None, None],
+                from: None,
+            }),
+        };
         let Some((part, number, stamp)) = before else {
             return Ok(Scene {
                 media,
+                shaded,
                 ..draw(stage, self)
             });
         };
         let old = deck.stage(&part, number, true)?;
-        let pairs = old.pairs(&stage);
         let want = Self {
             part,
             number,
@@ -229,6 +274,16 @@ impl SceneWant {
             before: None,
             ..self.clone()
         };
+        if let Some(mut shaded) = shaded {
+            shaded.grounds[1] = Some(picture(&old.opening(View::Background), scale));
+            shaded.from = Some(Box::new(draw(old, want)));
+            return Ok(Scene {
+                media,
+                shaded: Some(shaded),
+                ..draw(stage, self)
+            });
+        }
+        let pairs = old.pairs(&stage);
         Ok(Scene {
             morph: Some(Morph {
                 from: Box::new(draw(old, want)),

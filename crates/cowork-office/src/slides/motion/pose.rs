@@ -19,7 +19,7 @@ pub struct Pose {
     pub turn: f32,
     /// The parts that can be seen, when it is not all of it.
     pub regions: Option<Vec<Region>>,
-    /// How far it leans to the right for the way up, and up for the way to the right.
+    /// How far it leans to the left for the way up, and down for the way to the right.
     pub lean: (f32, f32),
     /// Its colors and the form of its letters.
     pub dress: Dress,

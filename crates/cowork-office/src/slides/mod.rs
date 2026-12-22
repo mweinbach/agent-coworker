@@ -8,6 +8,7 @@ mod draw;
 mod edit;
 mod geometry;
 mod letters;
+mod morph;
 mod motion;
 mod number;
 mod package;
@@ -32,6 +33,7 @@ pub use deck::{Deck, SlideRef};
 pub use draw::{DrawOptions, DrawnSlide, ShapeBox, TextFit};
 pub use edit::{Clip, Files, OPERATIONS, Source, file_paths};
 pub use letters::Spot;
+pub use morph::{Pair, Passage, between};
 pub use motion::{
     Bookmark, Caption, CaptionTrack, Cause, Class, Command, DIRECTIONS, Dress, EFFECTS, Edge,
     Effect, EffectKind, Filter, Media, MediaFile, MediaSpot, MediaStart, MorphBy, Motion, Paint,

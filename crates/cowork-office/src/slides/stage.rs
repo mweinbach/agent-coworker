@@ -7,7 +7,8 @@ use std::ops::Range;
 use super::Deck;
 use super::draw::{DrawOptions, DrawnSlide, ShapeBox};
 use super::letters::{self, Spot, Spots};
-use super::motion::spread::spots;
+use super::morph::Source;
+use super::motion::spread::{spots, texts as all_texts};
 use super::motion::{
     Media, Motion, Paint, Part, Playing, Pose, Style, Timeline, Tint, Transition, Unit, Variant,
     variants_of,
@@ -23,7 +24,7 @@ const MAX_PARTS: usize = 100;
 const MAX_BITS: usize = 600;
 /// Forms of letters that one slide changes to.
 const MAX_STYLES: usize = 8;
-const CLEAR: Color = Color {
+pub(super) const CLEAR: Color = Color {
     r: 255,
     g: 255,
     b: 255,
@@ -91,6 +92,8 @@ pub struct Stage {
     pub own: Timeline,
     pub transition: Option<Transition>,
     pub media: Vec<Media>,
+    /// What draws each of the actors, when the slide is split for a morph.
+    pub(super) sources: Vec<Source>,
 }
 
 /// What a picture of a slide shows.
@@ -188,7 +191,7 @@ impl Stage {
 }
 
 /// A page with only the drawing steps in `rect`.
-fn cut(ops: &[Op], rect: Rect, background: Color) -> Page {
+pub(super) fn cut(ops: &[Op], rect: Rect, background: Color) -> Page {
     let mut page = Page::new(rect.w, rect.h);
     page.background = background;
     page.ops = vec![Op::Group {
@@ -240,7 +243,7 @@ fn outline(ops: &mut Vec<Op>) {
 
 /// The innermost drawing steps of a text. One group is for the shape's place, and the one in it for
 /// the direction of the text.
-fn lines_of(text: &Op) -> Option<&[Op]> {
+pub(super) fn lines_of(text: &Op) -> Option<&[Op]> {
     let Op::Group { ops, .. } = text else {
         return None;
     };
@@ -251,7 +254,7 @@ fn lines_of(text: &Op) -> Option<&[Op]> {
 }
 
 /// The text with other steps in its groups.
-fn with_lines(text: &Op, lines: Vec<Op>) -> Option<Op> {
+pub(super) fn with_lines(text: &Op, lines: Vec<Op>) -> Option<Op> {
     if lines.is_empty() {
         return None;
     }
@@ -608,6 +611,12 @@ impl Deck {
                 || timeline.triggers.iter().any(|t| t.cause.is_click_on(id))
                 || media.iter().any(|m| m.shape == id)
         };
+        let texts = if is_split {
+            all_texts(&self.chain(part)?.slide.root, |_| true)
+        } else {
+            HashMap::new()
+        };
+        let mut sources = Vec::new();
         let mut pieces = Vec::new();
         let mut actors = 0;
         let mut from = 0;
@@ -646,6 +655,16 @@ impl Deck {
                 pieces.is_empty(),
             ));
             pieces.push(Piece::Moves(cutter.actor(mark, shape, &restyled)));
+            if is_split {
+                let mut body = drawn.page.ops[mark.ops.clone()].to_vec();
+                let text = body.pop_if(|_| !mark.paragraphs.is_empty());
+                sources.push(Source {
+                    body,
+                    text,
+                    lines: mark.paragraphs.clone(),
+                    spots: texts.get(&mark.shape).cloned().unwrap_or_default(),
+                });
+            }
             from = mark.ops.end;
             actors += 1;
         }
@@ -659,6 +678,7 @@ impl Deck {
             own,
             transition,
             media,
+            sources,
         })
     }
 }

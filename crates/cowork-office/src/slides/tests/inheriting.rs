@@ -120,7 +120,7 @@ fn text_comes_in_as_the_layout_says_for_each_level() {
     // They move the shapes of the slide, not those with the same numbers in the layout.
     let shapes: Vec<&str> = seen.iter().map(|s| s[0].0).collect();
     let is_there = |id: &&str| stage.shapes.iter().any(|s| s.id == **id);
-    assert!(shapes.iter().all(|id| is_there(&id)), "{shapes:?}");
+    assert!(shapes.iter().all(is_there), "{shapes:?}");
 
     // People and agents are told, but can't change it here.
     let told = deck.read_slide(0, ReadOptions::default()).unwrap();

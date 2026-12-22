@@ -1,6 +1,7 @@
 //! The slide show: the current slide over the whole window, with its animations.
 
 mod gallery;
+mod morph;
 mod player;
 mod reel;
 mod scene;

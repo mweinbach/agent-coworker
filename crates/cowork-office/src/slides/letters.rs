@@ -57,7 +57,7 @@ impl Spots {
         let own = own.filter(|(n, _)| paragraphs.is_none_or(|(a, b)| (a..=b).contains(n)));
         let mut own = own.flat_map(|(_, p)| p).filter(|(c, _)| !c.is_whitespace());
         let first = own.next()?.1;
-        Some((first, own.last().map_or(first, |(_, spot)| *spot)))
+        Some((first, own.next_back().map_or(first, |(_, spot)| *spot)))
     }
 
     pub fn paragraph(&self, number: usize) -> &[(char, Spot)] {
@@ -75,6 +75,15 @@ pub struct Bit {
 }
 
 impl Bit {
+    /// The letters without what is drawn behind or below them.
+    pub fn text(&self) -> String {
+        let runs = self.ops.iter().filter_map(|op| match op {
+            Op::Glyphs(run) => Some(run.text.as_str()),
+            _ => None,
+        });
+        runs.collect()
+    }
+
     fn add(&mut self, other: Self) {
         self.spot.chars.1 = other.spot.chars.1;
         self.ops.extend(other.ops);

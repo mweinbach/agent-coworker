@@ -1,6 +1,6 @@
 //! Effects that move the words or letters of a text one after another.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{Effect, Part, Timeline};
 use crate::slides::deck::paragraph_text;
@@ -91,20 +91,24 @@ pub(crate) fn cuts(effect: &Effect) -> bool {
 
 /// The text of every shape whose text has to be cut.
 pub(crate) fn spots(slide: &Element, timeline: &Timeline) -> HashMap<String, Spots> {
-    let mut out: HashMap<String, Spots> = timeline
-        .effects()
-        .filter(|effect| cuts(effect))
-        .map(|effect| (effect.shape.clone(), Spots::default()))
-        .collect();
-    if out.is_empty() {
-        return out;
+    let effects = timeline.effects().filter(|effect| cuts(effect));
+    let wanted: HashSet<&str> = effects.map(|effect| effect.shape.as_str()).collect();
+    if wanted.is_empty() {
+        return HashMap::new();
     }
+    texts(slide, |id| wanted.contains(id))
+}
+
+/// The text of some shapes, by their ids.
+pub(crate) fn texts(slide: &Element, is_wanted: impl Fn(&str) -> bool) -> HashMap<String, Spots> {
+    let mut out = HashMap::new();
     slide.walk(&mut |e| {
         let id = e.path(&["nvSpPr", "cNvPr"]).and_then(|p| p.attr("id"));
-        if let Some(own) = id.and_then(|id| out.get_mut(id))
+        if let Some(id) = id.filter(|id| is_wanted(id))
             && let Some(body) = e.child("txBody")
         {
-            *own = Spots::of(body.named("p").map(paragraph_text));
+            let own = Spots::of(body.named("p").map(paragraph_text));
+            out.insert(id.to_owned(), own);
         }
     });
     out

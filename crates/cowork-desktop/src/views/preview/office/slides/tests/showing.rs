@@ -223,6 +223,26 @@ fn a_morph_moves_the_shape_that_both_slides_have() {
 }
 
 #[test]
+fn a_morph_changes_colors_and_sizes_on_the_way() {
+    let shape = |slide: usize, x: i32, size: i32, fill: &str| json!({ "op": "add_shape", "slide": slide, "name": "Card", "x": x, "y": 300, "width": size, "height": 200, "fill": fill, "line": "none" });
+    let mut rt = present(json!([
+        shape(1, 100, 100, "FF0000"),
+        shape(2, 500, 300, "0000FF"),
+        { "op": "set_transition", "slide": 2, "type": "morph", "direction": "by_word", "duration": 2 },
+    ]));
+    press_key(&mut rt, Key::Right);
+    wait(&mut rt, 1.0);
+    // Half way it is purple and goes from 300 to 500.
+    let own = color_at(&mut rt, 400.0, 400.0);
+    assert!(own[0].abs_diff(own[2]) < 24 && own[1] < 8, "{own:?}");
+    assert_eq!(color_at(&mut rt, 310.0, 400.0), own);
+    assert_eq!(color_at(&mut rt, 290.0, 400.0), WHITE);
+    assert_eq!(color_at(&mut rt, 510.0, 400.0), WHITE);
+    wait(&mut rt, 1.1);
+    assert_eq!(color_at(&mut rt, 510.0, 400.0)[..3], [0, 0, 255]);
+}
+
+#[test]
 fn nothing_travels_when_motion_is_reduced() {
     let mut rt = open_with(&deck_with(json!([
         { "op": "add_animation", "slide": 1, "shape": "box1", "effect": "fly", "duration": 5 },

@@ -4,8 +4,8 @@ use std::hash::{BuildHasher as _, RandomState};
 
 use cowork_office::render::{Page, RasterOptions, Rect, rasterize};
 use cowork_office::slides::{
-    Deck, Layer, Part, Piece, ShapeBox, Sound, Spot, Stage, Timeline, Transition, TransitionKind,
-    Variant, View,
+    Deck, Layer, MorphBy, Pair, Part, Passage, Piece, ShapeBox, Sound, Spot, Stage, Timeline,
+    Transition, TransitionKind, Variant, View,
 };
 use rune::Pixels;
 use rune::media::MediaSource;
@@ -93,8 +93,8 @@ pub(in super::super) struct Shaded {
 pub(in super::super) struct Morph {
     /// The slide before, with every shape by itself.
     pub from: Box<Scene>,
-    /// The numbers of shapes that both slides have, there and here.
-    pub pairs: Vec<(usize, usize)>,
+    /// The shapes that both slides have, and what they look like on the way.
+    pub pairs: Vec<Pair<Pixels>>,
 }
 
 pub(in super::super) struct Scene {
@@ -313,7 +313,26 @@ impl SceneWant {
                 ..draw(stage, self)
             });
         }
-        let pairs = old.pairs(&stage);
+        let by = match kind {
+            Some(TransitionKind::Morph(by)) => by,
+            _ => MorphBy::Object,
+        };
+        let pairs = old.morph(&stage, by);
+        let looks = pairs.iter().flat_map(|own| &own.passages);
+        let looks = looks.flat_map(Passage::looks);
+        let total: f32 = looks.map(|(r, _)| r.w * r.h).sum();
+        let most = stage.width * stage.height * MAX_AREA;
+        let scale = scale * (most / total.max(1.0)).sqrt().min(1.0);
+        let pairs = pairs.into_iter().map(|own| Pair {
+            from: own.from,
+            to: own.to,
+            passages: own
+                .passages
+                .into_iter()
+                .map(|own| own.map(|page| picture(&page, scale)))
+                .collect(),
+        });
+        let pairs = pairs.collect();
         Ok(Scene {
             morph: Some(Morph {
                 from: Box::new(draw(old, want)),

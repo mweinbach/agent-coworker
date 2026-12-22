@@ -156,12 +156,15 @@ pub(super) fn toolbar(s: &AppState, v: &SheetView, k: &Kit, t: &ThemeTokens) -> 
 
 /// The buttons that change how cells look.
 fn looks(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Vec<El> {
-    let style = v.style();
+    // They are for cells, not for a chart.
+    let is_off = v.picked.is_some();
+    let style = if is_off { &v.book.styles[0] } else { v.style() };
     let is_open = |menu: &Menu| v.menu.as_ref() == Some(menu);
     let toggle = |glyph, label: &str, keys: &str, name: &'static str, on: bool| {
         button(glyph, label)
             .shortcut(keys)
             .toggled(on)
+            .disabled(is_off)
             .on_click_tx(then_cells(move |s| format(s, json!({name: !on}))))
             .build(k, t)
             .key(format!("sheet-{name}"))
@@ -169,13 +172,14 @@ fn looks(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Vec<El> {
     let menu = |glyph, label: &str, menu: Menu| {
         button(glyph, label)
             .open(is_open(&menu))
+            .disabled(is_off)
             .on_click(move |s: &mut AppState| open(s, menu.clone()))
             .build(k, t)
     };
     let decimals = |glyph, label: &str, is_more: bool| {
         let code = with_decimals(&style.number_format, is_more);
         button(glyph, label)
-            .disabled(code.is_none())
+            .disabled(is_off || code.is_none())
             .on_click_tx(then_cells(move |s| {
                 if let Some(code) = &code {
                     format(s, json!({"number_format": code}));
@@ -205,13 +209,14 @@ fn looks(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Vec<El> {
         _ => &icons::ALIGN_LEFT,
     };
     let area = v.area();
-    let is_merged = v.sheet().merges.iter().any(|m| area.covers(*m));
+    let is_merged = !is_off && v.sheet().merges.iter().any(|m| area.covers(*m));
     let wraps = style.align.wrap;
     let numbers = menus::format_name(&style.number_format);
     vec![
         base::quiet_button(numbers)
             .control_size(ControlSize::Small)
             .expanded(is_open(&Menu::Numbers))
+            .disabled(is_off)
             .label_with(move |font, ink| {
                 row()
                     .center_y()
@@ -253,6 +258,7 @@ fn looks(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Vec<El> {
         menu(align, "Alignment", Menu::Align).key(ALIGN),
         button(&icons::WRAP, "Wrap text")
             .toggled(wraps)
+            .disabled(is_off)
             .on_click_tx(then_cells(move |s| format(s, json!({"wrap": !wraps}))))
             .build(k, t)
             .key("sheet-wrap"),
@@ -265,13 +271,14 @@ fn looks(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Vec<El> {
             },
         )
         .toggled(is_merged)
-        .disabled(area.cells() == 1)
+        .disabled(is_off || area.cells() == 1)
         .on_click_tx(then_cells(move |s| merge(s, !is_merged)))
         .build(k, t)
         .key("sheet-merge"),
         menu(&icons::BORDERS, "Borders", Menu::Borders).key(BORDERS),
         space(),
         button(&icons::SUM, "Sum")
+            .disabled(is_off)
             .on_click_tx(add_sum)
             .build(k, t)
             .key("sheet-sum"),
@@ -454,7 +461,11 @@ pub(super) fn add_sum(s: &mut AppState, tx: &mut Tx) {
 pub(super) fn formula_bar(v: &SheetView, k: &Kit, t: &ThemeTokens) -> El {
     let cell = Area::cell(v.cursor.0, v.cursor.1);
     let input = TextInput::new(&v.input)
-        .label(format!("Content of {cell}"))
+        .label(if v.picked.is_some() {
+            "No cell is chosen".to_owned()
+        } else {
+            format!("Content of {cell}")
+        })
         .read_only(!v.can_edit)
         .on_edit(|s: &mut AppState| match &mut s.preview_ui.sheet {
             Some(v) => &mut v.input,
@@ -471,7 +482,7 @@ pub(super) fn formula_bar(v: &SheetView, k: &Kit, t: &ThemeTokens) -> El {
         .gap(layout::SPACE_SM)
         .center_y()
         .child(
-            text(v.address())
+            text(v.picked_what().map_or_else(|| v.address(), str::to_owned))
                 .key("spreadsheet-address")
                 .font(t.code)
                 .color(t.text_muted)

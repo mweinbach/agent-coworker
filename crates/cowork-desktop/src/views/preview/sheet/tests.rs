@@ -610,6 +610,7 @@ fn charts_are_dragged_to_another_place_and_size() {
     assert!(sheet(&rt).picked.is_some());
     assert_eq!(sent(&rt).len(), count);
     assert_eq!(chosen(&rt), "A1");
+    assert_eq!(sheet(&rt).input.text, "");
 
     drag(&mut rt, from, (from.0 - 90.0, from.1 + 35.0));
     let after = seen(&rt, "sheet-drawing-0-0");
@@ -641,7 +642,12 @@ fn charts_are_dragged_to_another_place_and_size() {
     );
     assert!(sheet(&rt).picked.is_some());
 
-    // Other cells end the choice, and typing goes to the cell.
+    // Cells stay as they are until the choice ends.
+    write_text(&mut rt, "x");
+    key(&mut rt, Key::Command('b'), CMD);
+    rt.paste("y".to_owned());
+    assert_eq!(input(&rt, "A1"), "Month");
+    assert!(!sheet(&rt).style().font.bold && sheet(&rt).picked.is_some());
     key(&mut rt, Key::Escape, NONE);
     assert!(sheet(&rt).picked.is_none());
     write_text(&mut rt, "x");

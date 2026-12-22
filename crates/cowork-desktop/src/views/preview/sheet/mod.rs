@@ -495,9 +495,14 @@ impl SheetView {
         self.mode == Mode::Ready
     }
 
-    /// Puts the chosen cell's content into the field, ready to be typed over.
+    /// Puts the chosen cell's content into the field, ready to be typed over. With a chosen chart
+    /// the field is empty.
     fn show_value(&mut self) {
-        let content = self.content(self.cursor);
+        let content = if self.picked.is_some() {
+            String::new()
+        } else {
+            self.content(self.cursor)
+        };
         let mut input = TextEdit::new(&content);
         input.set_selection(0, content.len());
         input.focused = self.input.focused;

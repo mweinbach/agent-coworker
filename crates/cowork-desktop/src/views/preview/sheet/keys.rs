@@ -73,7 +73,7 @@ pub(super) fn handle(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if v.input.is_composing() || ev.mods.alt {
         return false;
     }
-    if let Some(is_used) = drawings::handle(s, ev) {
+    if let Some(is_used) = drawings::handle(s, ev, tx) {
         settle_up(s);
         tx.settle();
         return is_used;
@@ -233,6 +233,9 @@ pub(super) fn paste_values(tx: &mut Tx) {
 
 /// Handles text pasted into the field. False leaves it to the field.
 pub(super) fn handle_paste(s: &mut AppState, content: &ClipboardContent, tx: &mut Tx) -> bool {
+    if view(s).is_some_and(|v| v.picked.is_some()) {
+        return true;
+    }
     let is_ready = view(s).is_some_and(|v| v.is_ready() && v.can_edit);
     if !is_ready {
         return false;
@@ -244,7 +247,10 @@ pub(super) fn handle_paste(s: &mut AppState, content: &ClipboardContent, tx: &mu
 
 /// Follows what the field did with a key or other input.
 pub(super) fn typed(s: &mut AppState) {
-    if let Some(v) = view_mut(s) {
+    let Some(v) = view_mut(s) else { return };
+    if v.picked.is_some() {
+        v.show_value();
+    } else {
         // The field also reports a paste that went into the cells and not into the field.
         let is_same =
             v.input.range() == (0, v.input.text.len()) && v.input.text == v.content(v.cursor);

@@ -173,6 +173,16 @@ impl SheetView {
         self.sheet().drawings.get(self.picked.as_ref()?.index)
     }
 
+    /// What the chosen drawing is, for the place where the address of a cell stands.
+    pub(super) fn picked_what(&self) -> Option<&'static str> {
+        Some(match self.picked_drawing()?.kind {
+            DrawingKind::Chart(_) => "Chart",
+            DrawingKind::Picture { .. } => "Picture",
+            DrawingKind::Shape { .. } => "Shape",
+            DrawingKind::Other(_) => "Drawing",
+        })
+    }
+
     fn shown_range(&self, chart: &Chart) -> String {
         range_of(&self.book, &self.sheet().name, chart).unwrap_or_default()
     }
@@ -180,7 +190,7 @@ impl SheetView {
     pub(super) fn pick(&mut self, index: usize) {
         self.revision += 1;
         let Some(drawing) = self.sheet().drawings.get(index) else {
-            self.picked = None;
+            self.unpick();
             return;
         };
         let chart = chart_of(drawing);
@@ -189,6 +199,15 @@ impl SheetView {
             title: field(chart.map_or("", |c| &c.title)),
             range: field(&chart.map(|c| self.shown_range(c)).unwrap_or_default()),
         });
+        if self.is_ready() {
+            self.show_value();
+        }
+    }
+
+    pub(super) fn unpick(&mut self) {
+        if self.picked.take().is_some() && self.is_ready() {
+            self.show_value();
+        }
     }
 
     /// Keeps the drawing with this name chosen after a change to the file.
@@ -199,7 +218,7 @@ impl SheetView {
         });
         match same {
             Some((index, _)) => self.pick(index),
-            None => self.picked = None,
+            None => self.unpick(),
         }
     }
 
@@ -619,7 +638,7 @@ pub(super) fn delete(s: &mut AppState) {
     let op = view(s).and_then(|v| v.drawing_op("delete_drawing", v.picked.as_ref()?.index));
     if let Some(op) = op {
         if let Some(v) = view_mut(s) {
-            v.picked = None;
+            v.unpick();
         }
         change(s, Change::edit(vec![op]));
     }
@@ -669,8 +688,9 @@ pub(super) fn insert(s: &mut AppState, kind: &str) {
     change(s, insert);
 }
 
-/// Handles a key while a drawing is chosen. None leaves it to the cells.
-pub(super) fn handle(s: &mut AppState, ev: &KeyEvent) -> Option<bool> {
+/// Handles a key while a drawing is chosen. None leaves it to the cells. What would change them does
+/// nothing, because the drawing hides which ones they are.
+pub(super) fn handle(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
     let v = view_mut(s).filter(|v| v.is_ready() && v.can_edit)?;
     let index = v.picked.as_ref()?.index;
     let is_command = ev.mods.cmd || ev.mods.ctrl;
@@ -679,11 +699,15 @@ pub(super) fn handle(s: &mut AppState, ev: &KeyEvent) -> Option<bool> {
             v.error = Some("Charts and pictures cannot be copied here yet.".into());
             return Some(true);
         }
-        return None;
+        let changes_cells = ev.key == Key::Enter
+            || ['v', 'd', 'r', 'b', 'i', 'u']
+                .iter()
+                .any(|c| ev.is_command(*c));
+        return changes_cells.then_some(true);
     }
     let by = match ev.key {
         Key::Escape => {
-            v.picked = None;
+            v.unpick();
             return Some(true);
         }
         Key::Backspace | Key::Delete => {
@@ -702,11 +726,17 @@ pub(super) fn handle(s: &mut AppState, ev: &KeyEvent) -> Option<bool> {
         Key::Right => (STEP, 0.0),
         Key::Up => (0.0, -STEP),
         Key::Down => (0.0, STEP),
-        _ => {
-            // Typing goes to the cell in use, as without a chosen drawing.
-            v.picked = None;
+        Key::Enter => {
+            if has_picked_chart(v) {
+                tx.focus(TITLE, false);
+            }
+            return Some(true);
+        }
+        Key::PageUp | Key::PageDown | Key::Home => {
+            v.unpick();
             return None;
         }
+        _ => return Some(matches!(ev.key, Key::Text(_))),
     };
     let from = v.frame(index)?;
     let grip = if ev.mods.shift {

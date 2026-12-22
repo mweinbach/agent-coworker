@@ -2,8 +2,10 @@
 
 pub mod charts;
 mod drawings;
+pub mod edit;
 pub mod formula;
 pub mod input;
+mod measure;
 pub mod model;
 pub mod numfmt;
 mod package;

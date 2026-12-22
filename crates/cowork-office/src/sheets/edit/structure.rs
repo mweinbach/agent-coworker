@@ -1,0 +1,759 @@
+//! Inserting and deleting rows and columns, and everything that has to follow.
+
+use super::ops::Action;
+use super::{Editor, element};
+use crate::sheets::formula::rewrite::{Shift, rename_sheet, structure_shift};
+use crate::sheets::formula::token::same_name;
+use crate::sheets::model::{Area, MAX_COLS, MAX_ROWS, cell_name, col_name};
+use crate::sheets::xml::Element;
+
+/// Moves a list of areas such as `A1:B2 D4`, or returns none when nothing is left of it.
+fn move_list(list: &str, shift: Shift) -> Option<String> {
+    let moved: Vec<String> = list
+        .split_whitespace()
+        .filter_map(|text| match Area::parse(text) {
+            Some(area) => shift.area(area).map(|a| a.to_string()),
+            None => Some(text.to_owned()),
+        })
+        .collect();
+    (!moved.is_empty()).then(|| moved.join(" "))
+}
+
+/// Moves the attribute `name`, and says whether the element still stands for something.
+fn move_attr(e: &mut Element, name: &str, shift: Shift) -> bool {
+    let Some(old) = e.attr(name) else { return true };
+    match move_list(&old, shift) {
+        Some(new) => {
+            if new != old {
+                e.set_attr(name, &new);
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// Moves the elements in a list and drops those whose cells are gone.
+fn move_items(root: &mut Element, list: &str, attr: &str, shift: Shift) {
+    let Some(items) = root.child_mut(list) else {
+        return;
+    };
+    for item in items.elements_mut() {
+        if !move_attr(item, attr, shift) {
+            item.name.clear();
+        }
+    }
+    items.retain_elements(|e| !e.name.is_empty());
+    let count = items.elements().count();
+    if items.attr("count").is_some() {
+        items.set_attr("count", &count.to_string());
+    }
+    if count == 0 {
+        root.remove_all(list);
+    }
+}
+
+/// Moves a filter with its columns. Returns whether it still covers cells.
+fn move_filter(filter: &mut Element, shift: Shift) -> bool {
+    let old = filter.attr("ref").and_then(|r| Area::parse(&r));
+    if !move_attr(filter, "ref", shift) {
+        return false;
+    }
+    let new = filter.attr("ref").and_then(|r| Area::parse(&r));
+    if let (Some(old), Some(new), true) = (old, new, shift.columns) {
+        for column in filter
+            .elements_mut()
+            .filter(|e| e.local() == "filterColumn")
+        {
+            let place = column.index("colId").map(|id| old.left + id as u32);
+            match place.and_then(|p| shift.position(p)) {
+                Some(p) => column.set_attr("colId", &(p - new.left).to_string()),
+                None => column.name.clear(),
+            }
+        }
+        filter.retain_elements(|e| !e.name.is_empty());
+    }
+    if let Some(sort) = filter.child_mut("sortState")
+        && !move_sort(sort, shift)
+    {
+        filter.remove_all("sortState");
+    }
+    true
+}
+
+fn move_sort(sort: &mut Element, shift: Shift) -> bool {
+    if !move_attr(sort, "ref", shift) {
+        return false;
+    }
+    for condition in sort.elements_mut() {
+        if !move_attr(condition, "ref", shift) {
+            condition.name.clear();
+        }
+    }
+    sort.retain_elements(|e| !e.name.is_empty());
+    sort.elements().next().is_some()
+}
+
+impl Editor<'_> {
+    pub fn change_structure(&mut self, action: &Action) -> Result<String, String> {
+        let (sheet, at, count, columns, delete) = match action {
+            Action::InsertRows { sheet, at, count } => (sheet, *at, count, false, false),
+            Action::DeleteRows { sheet, at, count } => (sheet, *at, count, false, true),
+            Action::InsertColumns { sheet, at, count } => (
+                sheet,
+                super::cells::column_index(at)? + 1,
+                count,
+                true,
+                false,
+            ),
+            Action::DeleteColumns { sheet, at, count } => (
+                sheet,
+                super::cells::column_index(at)? + 1,
+                count,
+                true,
+                true,
+            ),
+            _ => return Err("This is not a change of rows or columns.".into()),
+        };
+        let sheet = self.sheet(sheet)?;
+        let count = count.unwrap_or(1);
+        let limit = if columns { MAX_COLS } else { MAX_ROWS };
+        if at == 0
+            || at > limit
+            || count == 0
+            || u64::from(at) + u64::from(count) - 1 > u64::from(limit)
+        {
+            return Err(
+                "\"at\" and \"count\" have to stay inside the sheet. Rows count from 1.".into(),
+            );
+        }
+        let shift = Shift {
+            columns,
+            at: at - 1,
+            count,
+            delete,
+        };
+        self.sync_tables()?;
+        self.check_shift(sheet, shift)?;
+        self.shift_sheet(sheet, shift)?;
+        let what = |n: u32| match (columns, n) {
+            (false, 1) => format!("row {at}"),
+            (false, _) => format!("rows {at} to {}", at + count - 1),
+            (true, 1) => format!("column {}", col_name(at - 1)),
+            (true, _) => format!(
+                "columns {} to {}",
+                col_name(at - 1),
+                col_name(at + count - 2)
+            ),
+        };
+        let verb = if delete { "Deleted" } else { "Inserted" };
+        Ok(format!(
+            "{verb} {} on sheet \"{}\".",
+            what(count),
+            self.sheet_name(sheet)
+        ))
+    }
+
+    /// Refuses changes that would tear something apart.
+    fn check_shift(&mut self, sheet: usize, shift: Shift) -> Result<(), String> {
+        let everywhere = Area::new((0, 0), (MAX_ROWS - 1, MAX_COLS - 1));
+        if !shift.delete {
+            let limit = if shift.columns { MAX_COLS } else { MAX_ROWS };
+            let xml = self.xml(sheet)?;
+            for (row, col) in self.stored_cells(sheet, everywhere)? {
+                let index = if shift.columns { col } else { row };
+                if index >= shift.at
+                    && index + shift.count >= limit
+                    && xml.cell(row, col).is_some_and(|c| !c.children.is_empty())
+                {
+                    return Err(format!(
+                        "{} would be pushed off the sheet.",
+                        cell_name(row, col)
+                    ));
+                }
+            }
+        }
+        for (area, (row, col)) in self.formula_areas(sheet)? {
+            if self.splits(area, shift) {
+                return Err(format!(
+                    "The formula in {} fills {area}, which cannot be split. Clear it first.",
+                    cell_name(row, col)
+                ));
+            }
+        }
+        for table in self.tables(sheet)? {
+            let area = table.area;
+            let end = shift.at + shift.count;
+            if shift.columns || !shift.delete || shift.area(area).is_none() {
+                continue;
+            }
+            if table.header_rows > 0 && shift.at <= area.top && end > area.top {
+                return Err(format!(
+                    "Row {} is the header of table \"{}\". Delete the whole table, or leave its header.",
+                    area.top + 1,
+                    table.name
+                ));
+            }
+            let data = (
+                area.top + table.header_rows,
+                area.bottom + 1 - table.totals_rows,
+            );
+            if shift.at <= data.0 && end >= data.1 {
+                return Err(format!(
+                    "Table \"{}\" needs at least one row of data.",
+                    table.name
+                ));
+            }
+        }
+        for (_, place) in self.pivot_places(sheet)? {
+            if self.splits(place, shift) {
+                return Err(format!("The pivot table in {place} cannot be split."));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether an area would change its size without going away.
+    fn splits(&self, area: Area, shift: Shift) -> bool {
+        shift
+            .area(area)
+            .is_some_and(|a| (a.rows(), a.cols()) != (area.rows(), area.cols()))
+    }
+
+    fn pivot_places(&mut self, sheet: usize) -> Result<Vec<(String, Area)>, String> {
+        let part = self.file.sheets[sheet].part.clone();
+        let mut places = Vec::new();
+        for link in self.file.package.relationships(&part)? {
+            if link.kind != "pivotTable" || link.external {
+                continue;
+            }
+            let doc = self.document(&link.target)?;
+            let place = doc.root.child("location").and_then(|l| l.attr("ref"));
+            if let Some(area) = place.and_then(|r| Area::parse(&r)) {
+                places.push((link.target, area));
+            }
+        }
+        Ok(places)
+    }
+
+    fn shift_sheet(&mut self, sheet: usize, shift: Shift) -> Result<(), String> {
+        let name = self.sheet_name(sheet).to_owned();
+        // Followers of a shared formula can cross the change while its first cell does not.
+        for i in 0..self.file.sheets.len() {
+            let Some(xml) = &self.file.sheets[i].xml else {
+                continue;
+            };
+            let mut wanted = std::collections::HashSet::new();
+            for (row, col) in xml.formula_cells() {
+                let Some(e) = xml.cell(row, col) else {
+                    continue;
+                };
+                let Some(f) = e
+                    .child("f")
+                    .filter(|f| f.attr("t").as_deref() == Some("shared"))
+                else {
+                    continue;
+                };
+                let text = f.text();
+                if i == sheet || rename_sheet(&text, &name, None) != text {
+                    wanted.insert(f.attr("si"));
+                }
+            }
+            if !wanted.is_empty() {
+                self.expand_shared(i, |id| wanted.contains(&id.map(str::to_owned)))?;
+            }
+        }
+        self.rewrite_formulas(
+            |own, f| structure_shift(f, &name, own == Some(sheet), shift),
+            true,
+        )?;
+        self.shift_touched(sheet, shift);
+        self.shift_cells(sheet, shift)?;
+        self.shift_frame(sheet, shift)?;
+        self.shift_parts(sheet, shift)?;
+        self.rewrite_pivots(&name, |source| {
+            move_attr(source, "ref", shift);
+        })?;
+        self.forget();
+        // Whatever reads below or right of the change can have another result.
+        let mut rest = Area::new((0, 0), (MAX_ROWS - 1, MAX_COLS - 1));
+        if shift.columns {
+            rest.left = shift.at;
+        } else {
+            rest.top = shift.at;
+        }
+        self.touch(sheet, rest);
+        Ok(())
+    }
+
+    fn shift_touched(&mut self, sheet: usize, shift: Shift) {
+        let place = |s: usize, area: Area| {
+            if s == sheet {
+                shift.area(area)
+            } else {
+                Some(area)
+            }
+        };
+        let touched = std::mem::take(&mut self.touched);
+        self.touched = touched
+            .into_iter()
+            .filter_map(|(s, a)| Some((s, place(s, a)?)))
+            .collect();
+        let fit = std::mem::take(&mut self.fit);
+        self.fit = fit
+            .into_iter()
+            .filter_map(|(s, a)| Some((s, place(s, a)?)))
+            .collect();
+        self.typed = self
+            .typed
+            .iter()
+            .filter_map(|&(s, row, col)| {
+                let area = place(s, Area::cell(row, col))?;
+                Some((s, area.top, area.left))
+            })
+            .collect();
+    }
+
+    fn shift_cells(&mut self, sheet: usize, shift: Shift) -> Result<(), String> {
+        // Areas inside array formulas and what-if tables are attributes of the formula.
+        for (_, (row, col)) in self.formula_areas(sheet)? {
+            let xml = self.xml_mut(sheet)?;
+            let Some(mut e) = xml.cell(row, col) else {
+                continue;
+            };
+            if let Some(f) = e.child_mut("f") {
+                for attr in ["ref", "r1", "r2"] {
+                    if !move_attr(f, attr, shift) {
+                        f.set_attr(attr, "#REF!");
+                    }
+                }
+            }
+            xml.set_cell(row, col, e);
+        }
+        let xml = self.xml_mut(sheet)?;
+        if shift.columns {
+            xml.move_columns(|c| shift.position(c));
+        } else {
+            xml.move_rows(|r| shift.position(r));
+        }
+        if shift.delete || shift.at == 0 {
+            return Ok(());
+        }
+        // New cells look like the ones before them.
+        let before = shift.at - 1;
+        let prefix = xml.prefix().to_owned();
+        let styled = |style: usize| element(&prefix, "c").with("s", style);
+        if shift.columns {
+            let rows: Vec<u32> = xml.rows.keys().copied().collect();
+            for row in rows {
+                let style = xml.cell(row, before).and_then(|c| c.index("s"));
+                if let Some(style) = style.filter(|s| *s > 0) {
+                    for col in shift.at..shift.at + shift.count.min(1_000) {
+                        xml.set_cell(row, col, styled(style));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let Some(model) = xml.rows.get(&before) else {
+            return Ok(());
+        };
+        let mut look = element(&prefix, "row");
+        for name in ["s", "customFormat", "ht", "customHeight"] {
+            if let Some(value) = model.element.attr(name) {
+                look.set_attr(name, &value);
+            }
+        }
+        let cols: Vec<u32> = model.cells.keys().copied().collect();
+        let styles: Vec<(u32, usize)> = cols
+            .into_iter()
+            .filter_map(|col| Some((col, xml.cell(before, col)?.index("s").filter(|s| *s > 0)?)))
+            .collect();
+        if styles.is_empty() && look.attrs().next().is_none() {
+            return Ok(());
+        }
+        for row in shift.at..shift.at + shift.count.min(10_000) {
+            xml.row_mut(row).element = look.clone();
+            for (col, style) in &styles {
+                xml.set_cell(row, *col, styled(*style));
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything in the sheet's part besides the cells.
+    fn shift_frame(&mut self, sheet: usize, shift: Shift) -> Result<(), String> {
+        let xml = self.xml_mut(sheet)?;
+        let root = &mut xml.doc.root;
+        if shift.columns
+            && let Some(cols) = root.child_mut("cols")
+        {
+            for col in cols.elements_mut() {
+                let (Some(min), Some(max)) = (col.index("min"), col.index("max")) else {
+                    continue;
+                };
+                let (first, last) = (
+                    min as u32 - u32::from(min > 0),
+                    max as u32 - u32::from(max > 0),
+                );
+                let mut span = shift.span(first, last);
+                // New columns look like the one before them.
+                if !shift.delete && shift.at == last + 1 {
+                    span = Some((first, (last + shift.count).min(MAX_COLS - 1)));
+                }
+                match span {
+                    Some((first, last)) => {
+                        col.set_attr("min", &(first + 1).to_string());
+                        col.set_attr("max", &(last + 1).to_string());
+                    }
+                    None => col.name.clear(),
+                }
+            }
+            cols.retain_elements(|c| !c.name.is_empty());
+            if cols.elements().next().is_none() {
+                root.remove_all("cols");
+            }
+        }
+        if let Some(views) = root.child_mut("sheetViews") {
+            for view in views.elements_mut() {
+                let split = if shift.columns { "xSplit" } else { "ySplit" };
+                if let Some(pane) = view.child_mut("pane")
+                    && pane.attr("state").is_some_and(|s| s.starts_with("frozen"))
+                    && let Some(frozen) = pane.index(split).map(|n| n as u32)
+                    && frozen > shift.at
+                {
+                    let gone = shift.count.min(frozen - shift.at);
+                    let new = if shift.delete {
+                        frozen - gone
+                    } else {
+                        frozen + shift.count
+                    };
+                    // A pane without any frozen rows or columns is not valid.
+                    pane.set_attr(split, &new.max(1).to_string());
+                }
+                for selection in view.elements_mut().filter(|e| e.local() == "selection") {
+                    if !move_attr(selection, "sqref", shift)
+                        || !move_attr(selection, "activeCell", shift)
+                    {
+                        selection.remove_attr("sqref");
+                        selection.remove_attr("activeCell");
+                    }
+                }
+            }
+        }
+        if let Some(merges) = root.child_mut("mergeCells") {
+            merges.retain_elements(|m| {
+                let area = m
+                    .attr("ref")
+                    .and_then(|r| Area::parse(&r))
+                    .and_then(|a| shift.area(a));
+                area.is_some_and(|a| a.cells() > 1)
+            });
+        }
+        for (list, attr) in [
+            ("mergeCells", "ref"),
+            ("dataValidations", "sqref"),
+            ("hyperlinks", "ref"),
+            ("ignoredErrors", "sqref"),
+            ("protectedRanges", "sqref"),
+            ("cellWatches", "r"),
+        ] {
+            move_items(root, list, attr, shift);
+        }
+        for name in ["autoFilter", "sortState"] {
+            let keeps = root.child_mut(name).is_none_or(|e| {
+                if name == "autoFilter" {
+                    move_filter(e, shift)
+                } else {
+                    move_sort(e, shift)
+                }
+            });
+            if !keeps {
+                root.remove_all(name);
+            }
+        }
+        for rules in root
+            .elements_mut()
+            .filter(|e| e.local() == "conditionalFormatting")
+        {
+            if !move_attr(rules, "sqref", shift) {
+                rules.name.clear();
+            }
+        }
+        root.retain_elements(|e| !e.name.is_empty());
+        let breaks = if shift.columns {
+            "colBreaks"
+        } else {
+            "rowBreaks"
+        };
+        if let Some(list) = root.child_mut(breaks) {
+            for item in list.elements_mut() {
+                match item.index("id").and_then(|id| shift.position(id as u32)) {
+                    Some(id) => item.set_attr("id", &id.to_string()),
+                    None => item.name.clear(),
+                }
+            }
+            list.retain_elements(|e| !e.name.is_empty());
+        }
+        // Newer rules, checks, and sparklines keep their areas as text.
+        if let Some(extensions) = root.child_mut("extLst") {
+            extensions.walk_mut(&mut |e| {
+                if e.local() == "sqref" {
+                    let old = e.text();
+                    let new = move_list(&old, shift);
+                    if new.as_deref() != Some(old.as_str()) {
+                        e.set_text(new.as_deref().unwrap_or("#REF!"));
+                    }
+                }
+            });
+            extensions.walk_mut(&mut |e| {
+                e.retain_elements(|c| c.child("sqref").is_none_or(|s| s.text() != "#REF!"));
+            });
+        }
+        Ok(())
+    }
+
+    /// The parts that belong to the sheet: tables, comments, drawings, and pivot tables.
+    fn shift_parts(&mut self, sheet: usize, shift: Shift) -> Result<(), String> {
+        let part = self.file.sheets[sheet].part.clone();
+        for link in self.file.package.relationships(&part)? {
+            if link.external || !self.file.package.contains(&link.target) {
+                continue;
+            }
+            match link.kind.as_str() {
+                "table" => self.shift_table(sheet, &link.id, &link.target, shift)?,
+                "comments" => self.shift_document(&link.target, |root| {
+                    move_items(root, "commentList", "ref", shift);
+                })?,
+                "threadedComment" => self.shift_document(&link.target, |root| {
+                    for comment in root.elements_mut() {
+                        if !move_attr(comment, "ref", shift) {
+                            comment.name.clear();
+                        }
+                    }
+                    root.retain_elements(|e| !e.name.is_empty());
+                })?,
+                "vmlDrawing" => {
+                    self.shift_document(&link.target, |root| shift_notes(root, shift))?
+                }
+                "drawing" => self.shift_document(&link.target, |root| {
+                    root.elements_mut()
+                        .for_each(|anchor| shift_anchor(anchor, shift));
+                })?,
+                "pivotTable" => self.shift_document(&link.target, |root| {
+                    if let Some(place) = root.child_mut("location") {
+                        move_attr(place, "ref", shift);
+                    }
+                })?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn shift_document(
+        &mut self,
+        part: &str,
+        change: impl FnOnce(&mut Element),
+    ) -> Result<(), String> {
+        let mut doc = self.document(part)?;
+        change(&mut doc.root);
+        self.file.package.set(part, doc.to_xml());
+        Ok(())
+    }
+
+    fn shift_table(
+        &mut self,
+        sheet: usize,
+        id: &str,
+        part: &str,
+        shift: Shift,
+    ) -> Result<(), String> {
+        let mut doc = self.document(part)?;
+        let root = &mut doc.root;
+        let old = root
+            .attr("ref")
+            .and_then(|r| Area::parse(&r))
+            .unwrap_or_default();
+        let Some(new) = shift.area(old) else {
+            let owner = self.file.sheets[sheet].part.clone();
+            self.file.package.remove(part);
+            self.file.package.remove_relationship(&owner, id)?;
+            let list = &mut self.xml_mut(sheet)?.doc.root;
+            if let Some(parts) = list.child_mut("tableParts") {
+                parts.retain_elements(|p| p.rel_id("id").as_deref() != Some(id));
+                let count = parts.elements().count();
+                parts.set_attr("count", &count.to_string());
+                if count == 0 {
+                    list.remove_all("tableParts");
+                }
+            }
+            return Ok(());
+        };
+        root.set_attr("ref", &new.to_string());
+        if root
+            .child_mut("autoFilter")
+            .is_some_and(|f| !move_filter(f, shift))
+        {
+            root.remove_all("autoFilter");
+        }
+        if root
+            .child_mut("sortState")
+            .is_some_and(|s| !move_sort(s, shift))
+        {
+            root.remove_all("sortState");
+        }
+        let mut headers = Vec::new();
+        if shift.columns && new.cols() != old.cols() {
+            headers = resize_columns(root, old, new, |c| shift.position(c))?;
+        }
+        let has_header = root.index("headerRowCount") != Some(0);
+        self.file.package.set(part, doc.to_xml());
+        self.tables.remove(&sheet);
+        if has_header {
+            for (col, name) in headers {
+                let text = crate::sheets::model::Value::text(name);
+                self.set_cell(sheet, new.top, col, super::cells::Content::Value(text))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Fits a table's list of columns to its new area and returns the columns that are new, with the
+/// names they got.
+pub fn resize_columns(
+    table: &mut Element,
+    old: Area,
+    new: Area,
+    place: impl Fn(u32) -> Option<u32>,
+) -> Result<Vec<(u32, String)>, String> {
+    let list = table
+        .child_mut("tableColumns")
+        .ok_or("A table has no list of columns.")?;
+    let prefix = list.prefix().to_owned();
+    let mut slots: Vec<Option<Element>> = vec![None; new.cols() as usize];
+    let mut next_id = 1;
+    for (i, column) in list.elements().enumerate() {
+        next_id = next_id.max(column.index("id").unwrap_or(0) + 1);
+        let at = place(old.left + i as u32).and_then(|c| c.checked_sub(new.left));
+        if let Some(slot) = at.and_then(|i| slots.get_mut(i as usize)) {
+            *slot = Some(column.clone());
+        }
+    }
+    let mut names: Vec<String> = slots
+        .iter()
+        .flatten()
+        .filter_map(|c| c.attr("name"))
+        .collect();
+    let mut added = Vec::new();
+    for (i, slot) in slots.iter_mut().enumerate() {
+        if slot.is_some() {
+            continue;
+        }
+        let name = (1..)
+            .map(|n| format!("Column{n}"))
+            .find(|n| !names.iter().any(|other| same_name(other, n)))
+            .unwrap_or_default();
+        *slot = Some(
+            element(&prefix, "tableColumn")
+                .with("id", next_id)
+                .with("name", &name),
+        );
+        next_id += 1;
+        names.push(name.clone());
+        added.push((new.left + i as u32, name));
+    }
+    list.children.clear();
+    slots.into_iter().flatten().for_each(|c| list.push(c));
+    list.set_attr("count", &new.cols().to_string());
+    Ok(added)
+}
+
+/// Moves a picture or chart with the cells it stands on.
+fn shift_anchor(anchor: &mut Element, shift: Shift) {
+    let fixed = anchor.attr("editAs").unwrap_or_default();
+    if fixed == "absolute" || !matches!(anchor.local(), "oneCellAnchor" | "twoCellAnchor") {
+        return;
+    }
+    let (index, offset) = if shift.columns {
+        ("col", "colOff")
+    } else {
+        ("row", "rowOff")
+    };
+    let read = |anchor: &Element, corner: &str| -> Option<u32> {
+        anchor.path(&[corner, index])?.text().trim().parse().ok()
+    };
+    // The end of a drawing can touch a cell without covering any of it.
+    let place = |old: u32| shift.position(old).ok_or(shift.at);
+    let (from, to) = (read(anchor, "from"), read(anchor, "to"));
+    let Some(from) = from else { return };
+    let new_from = place(from);
+    let new_to = match (to, fixed.as_str()) {
+        (Some(to), "oneCell") => {
+            let start = new_from.unwrap_or_else(|at| at);
+            Some(Ok(start + to.saturating_sub(from)))
+        }
+        (to, _) => to.map(place),
+    };
+    let mut write = |corner: &str, new: Result<u32, u32>| {
+        let Some(corner) = anchor.child_mut(corner) else {
+            return;
+        };
+        let (value, is_gone) = match new {
+            Ok(value) => (value, false),
+            Err(value) => (value, true),
+        };
+        if let Some(e) = corner.child_mut(index) {
+            e.set_text(&value.to_string());
+        }
+        if is_gone && let Some(e) = corner.child_mut(offset) {
+            e.set_text("0");
+        }
+    };
+    write("from", new_from);
+    if let Some(new_to) = new_to {
+        write("to", new_to);
+    }
+}
+
+/// Moves the boxes that show comments.
+fn shift_notes(root: &mut Element, shift: Shift) {
+    let own = if shift.columns { "Column" } else { "Row" };
+    // Left, top, right, and bottom, each followed by an offset.
+    let (first, last) = if shift.columns { (0, 4) } else { (2, 6) };
+    for shape in root.elements_mut() {
+        let Some(data) = shape.child_mut("ClientData") else {
+            continue;
+        };
+        let cell = data
+            .child(own)
+            .and_then(|e| e.text().trim().parse::<u32>().ok());
+        let Some(cell) = cell else { continue };
+        let Some(new) = shift.position(cell) else {
+            shape.name.clear();
+            continue;
+        };
+        let delta = i64::from(new) - i64::from(cell);
+        if delta == 0 {
+            continue;
+        }
+        if let Some(e) = data.child_mut(own) {
+            e.set_text(&new.to_string());
+        }
+        if let Some(e) = data.child_mut("Anchor") {
+            let mut numbers: Vec<i64> = e
+                .text()
+                .split(',')
+                .filter_map(|n| n.trim().parse().ok())
+                .collect();
+            if numbers.len() == 8 {
+                numbers[first] = (numbers[first] + delta).max(0);
+                numbers[last] = (numbers[last] + delta).max(0);
+                let numbers: Vec<String> = numbers.iter().map(i64::to_string).collect();
+                e.set_text(&numbers.join(", "));
+            }
+        }
+    }
+    root.retain_elements(|e| !e.name.is_empty());
+}

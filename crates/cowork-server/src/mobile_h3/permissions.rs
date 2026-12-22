@@ -190,9 +190,10 @@ pub fn get_required_h3_permissions(message: &JsonRpcLiteClientMessage) -> Vec<Mo
         return vec![MobilePermissionKey::WorkspaceSettings];
     }
 
-    // Routes that spawn a local process, render a document, or run a model job: starting the local LM Studio server,
-    // replacing the managed Codex app-server binary, listing/refreshing OpenAI native connectors
-    // (which spawns the Codex app-server), rendering presentation previews, generating memories from a thread's conversation, and running or restoring
+    // Routes that spawn a local process, render a document, or run a model job: starting the
+    // local LM Studio server, replacing the managed Codex app-server binary, listing/refreshing
+    // OpenAI native connectors (which spawns the Codex app-server), rendering presentation
+    // previews, generating memories from a thread's conversation, and running or restoring
     // skill-improvement jobs. They keep the `workspaceSettings` grant and also need `turns`; memory
     // generation reads the source thread's conversation, so it needs `conversations` too.
     if matches!(

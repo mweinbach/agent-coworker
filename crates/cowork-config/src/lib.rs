@@ -143,7 +143,7 @@ pub fn now_iso() -> String {
 /// Protocol version verified against `cowork-protocol` in unit tests so `cowork-config`
 /// stays free of a normal dependency on `cowork-protocol`.
 pub fn supported_protocol_version() -> &'static str {
-    "7.52"
+    "7.53"
 }
 
 #[cfg(test)]
@@ -157,7 +157,7 @@ mod tests {
         assert!(ConfigTier::Workspace < ConfigTier::Environment);
         assert_eq!(FEATURE_FLAG_NAMES.len(), 8);
         assert!(FEATURE_FLAG_NAMES.contains(&"remoteAccess"));
-        assert_eq!(supported_protocol_version(), "7.52");
+        assert_eq!(supported_protocol_version(), "7.53");
         assert_eq!(
             supported_protocol_version(),
             cowork_protocol::WEBSOCKET_PROTOCOL_VERSION

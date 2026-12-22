@@ -7,7 +7,7 @@ Cowork supports one live WebSocket protocol on `/ws`: JSON-RPC-lite. The canonic
 ## Connection
 
 - URL: `ws://127.0.0.1:{port}/ws`
-- Current protocol version: `7.52`
+- Current protocol version: `7.53`
 - WebSocket protocol mode: `jsonrpc`
 
 Loopback listeners (`127.0.0.1`, `localhost`, or `::1`) allow local non-browser clients to
@@ -1118,6 +1118,12 @@ The remainder of this document describes the JSON-RPC method and notification pa
 - [Session event payload shapes](#session-event-payload-shapes)
 
 ## Protocol v7 Notes
+
+Changes in `7.53`:
+
+- `cowork/workspace/office/open` accepts `includeFile` and returns the whole file in `file`. `cowork/workspace/office/save` accepts the edited file in `file`. For a presentation, `saveAs` can change between the PowerPoint types.
+- `cowork/workspace/spreadsheet/patch` accepts the operations `edit` and `restore`, and returns the `version` of the written file.
+- Removed the LibreOffice runtime check. Cowork draws and converts Office files itself.
 
 Changes in `7.52`:
 

@@ -7,11 +7,13 @@ mod deck;
 mod draw;
 mod edit;
 mod geometry;
+mod motion;
 mod number;
 mod package;
 mod paint;
 mod ppt;
 mod read;
+mod stage;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -28,7 +30,13 @@ pub use create::{THEMES, create};
 pub use deck::{Deck, SlideRef};
 pub use draw::{DrawOptions, DrawnSlide, ShapeBox, TextFit};
 pub use edit::{Clip, Files, OPERATIONS, Source, file_paths};
+pub use motion::{
+    Class, Command, DIRECTIONS, EFFECTS, Edge, Effect, EffectKind, Media, MediaFile, MediaStart,
+    Motion, Paint, Part, Playing, Pose, Probe, Region, Row, Start, Step, TRANSITIONS, Timeline,
+    Transition, TransitionKind, probe,
+};
 pub use read::ReadOptions;
+pub use stage::{Actor, Layer, Piece, Stage};
 pub use text::Anchor;
 pub use words::{Look, ParagraphLook, Words, WordsOf};
 

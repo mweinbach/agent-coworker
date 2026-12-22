@@ -1,10 +1,12 @@
 //! Draws a slide: background, inherited shapes, and the slide's own shapes.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use super::deck::{Chain, Deck, Placeholder, non_visual, shape_tree};
 use super::geometry::{Geometry, custom, preset, read_adjusts};
 use super::paint::{Ctx, Line, Paint, Shared, effects_below};
+use super::stage::Mark;
 use super::text::{BodyProps, Fields, Levels, TextLayout, layout_body};
 use super::words::{Words, WordsOf};
 use super::xml::Element;
@@ -121,6 +123,8 @@ pub struct DrawnSlide {
     pub shapes: Vec<ShapeBox>,
     pub background: Color,
     pub words: Option<Words>,
+    /// Which steps of the page draw each shape that is not in a group.
+    pub(super) marks: Vec<Mark>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -311,6 +315,9 @@ struct Painter<'a> {
     size: (f32, f32),
     count: usize,
     words: Option<Words>,
+    marks: Vec<Mark>,
+    /// The paragraphs of the text that was drawn last.
+    paragraphs: Vec<(usize, Range<usize>)>,
 }
 
 /// Draws one slide. `number` is the slide number shown in footers.
@@ -364,6 +371,8 @@ pub fn draw_slide(
         size: (width, height),
         count: 0,
         words: None,
+        marks: Vec::new(),
+        paragraphs: Vec::new(),
     };
     // A slide or layout can hide what is behind it.
     let shows_parents = |e: &Element| e.flag("showMasterSp").unwrap_or(true);
@@ -393,6 +402,7 @@ pub fn draw_slide(
         shapes: painter.shapes,
         background: color,
         words: painter.words,
+        marks: painter.marks,
     }
 }
 
@@ -487,10 +497,24 @@ impl Painter<'_> {
             grid: None,
             merged: Vec::new(),
         };
+        let mark = (self.record && space.depth == 0).then(|| (shape.id.clone(), out.len()));
+        self.paragraphs.clear();
         match e.local() {
             "grpSp" => self.group(ctx, e, space, shape, out),
             "graphicFrame" => self.frame(ctx, e, space, shape, out),
             _ => self.plain(ctx, e, space, shape, out),
+        }
+        if let Some((shape, from)) = mark {
+            let paragraphs = if e.is("sp") {
+                std::mem::take(&mut self.paragraphs)
+            } else {
+                Vec::new()
+            };
+            self.marks.push(Mark {
+                shape,
+                ops: from..out.len(),
+                paragraphs,
+            });
         }
     }
 
@@ -704,8 +728,9 @@ impl Painter<'_> {
         if let Some(body) = e.child("txBody") {
             let text = self.text(ctx, body, &layers, style, &geometry, &placed, None);
             shape.text = Some(fit_of(&text.0, placed.rect));
-            if !hides {
+            if !hides && !text.1.is_empty() {
                 text_ops = text.1;
+                self.paragraphs = text.0.paragraphs;
             }
         }
         if self.options.prompts

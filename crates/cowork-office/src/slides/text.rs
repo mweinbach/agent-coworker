@@ -466,6 +466,8 @@ pub struct TextLayout {
     pub width_room: f32,
     pub lines: usize,
     pub is_empty: bool,
+    /// Which of the innermost steps draw each paragraph. One in two columns is there twice.
+    pub paragraphs: Vec<(usize, std::ops::Range<usize>)>,
 }
 
 /// The settings for paragraph `p`.
@@ -569,10 +571,12 @@ pub fn layout_body(
             Anchor::Bottom => inner_h - height,
         };
     let mut ops = Vec::new();
+    let mut paragraphs = Vec::new();
     for (c, parts) in columns.into_iter().enumerate() {
         let x = left + shift + c as f32 * (column + gap);
         for (i, lines, at) in parts {
             let block = &blocks[i];
+            let first_op = ops.len();
             if lines.start == 0
                 && let Some((bullet, offset)) = &block.bullet
                 && let (Some(first), Some(mark)) =
@@ -582,6 +586,7 @@ pub fn layout_body(
                 bullet.draw(x + offset, y, &mut ops);
             }
             block.layout.draw_lines(lines, x, offset_y + at, &mut ops);
+            paragraphs.push((i, first_op..ops.len()));
         }
     }
     let transform = match turn as i32 {
@@ -606,6 +611,7 @@ pub fn layout_body(
         width_room: inner_w,
         lines: line_count,
         is_empty,
+        paragraphs,
     }
 }
 

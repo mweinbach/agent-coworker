@@ -578,7 +578,12 @@ impl Editor<'_> {
     }
 
     /// Adds a finished shape, then its text, name, and ref.
-    fn add_named(&mut self, part: &str, source: &str, args: &Args<'_>) -> Result<String, String> {
+    pub(super) fn add_named(
+        &mut self,
+        part: &str,
+        source: &str,
+        args: &Args<'_>,
+    ) -> Result<String, String> {
         let mut shape = snippet(source)?;
         if let Some(name) = args.text("name")? {
             properties_of(&mut shape)?.set("name", name);
@@ -952,6 +957,7 @@ impl Editor<'_> {
         // Lines connect the copies they were copied with, not the shapes left behind.
         reconnect(&mut copy, &ids);
         let new = self.add(&part, copy)?;
+        self.bring_motion(&self.deck.clone(), &part, &part, &ids)?;
         self.remember(args, Named::Shape(part.clone(), new.clone()))?;
         let x = args.number("x")?.unwrap_or(now.rect.x + 12.0);
         let y = args.number("y")?.unwrap_or(now.rect.y + 12.0);

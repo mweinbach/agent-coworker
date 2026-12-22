@@ -10,6 +10,8 @@ mod clip;
 mod inherit;
 mod lines;
 mod look;
+mod media;
+mod motion;
 mod pages;
 mod shapes;
 mod tables;
@@ -22,6 +24,7 @@ use serde_json::{Map, Value, json};
 
 pub(super) use self::args::{Args, color_element};
 pub use self::clip::Clip;
+pub(super) use self::motion::Repeat;
 pub(super) use self::pages::{THEME_TYPE, TREE_HEAD, XMLNS, part_with};
 pub(super) use self::shapes::to_emu;
 pub use self::typing::Source;
@@ -47,6 +50,10 @@ pub const OPERATIONS: &[&str] = &[
     "set_notes",
     "set_background",
     "set_transition",
+    "add_animation",
+    "change_animation",
+    "move_animation",
+    "remove_animation",
     "set_footer",
     "set_text",
     "format_text",
@@ -56,6 +63,8 @@ pub const OPERATIONS: &[&str] = &[
     "add_line",
     "add_picture",
     "replace_picture",
+    "add_media",
+    "set_media",
     "add_table",
     "set_table_cells",
     "insert_table_rows",
@@ -87,11 +96,13 @@ enum Named {
     Shape(String, String),
 }
 
-/// Pictures and decks an operation may use, by the path the operation names.
+/// Pictures, media, and decks an operation may use, by the path the operation names.
 pub type Files = HashMap<String, Vec<u8>>;
 
 pub(super) struct Editor<'a> {
     pub deck: Deck,
+    /// How it was before the first operation.
+    first: Deck,
     files: &'a Files,
     /// Decks from `files` that operations copied from.
     sources: HashMap<String, Deck>,
@@ -114,7 +125,12 @@ pub fn file_paths(value: &Value) -> Vec<String> {
             Value::Object(map) => {
                 for (key, value) in map {
                     match value.as_str() {
-                        Some(path) if matches!(key.as_str(), "path" | "picture" | "from_file") => {
+                        Some(path)
+                            if matches!(
+                                key.as_str(),
+                                "path" | "picture" | "poster" | "from_file"
+                            ) =>
+                        {
                             if !out.iter().any(|p| p == path) {
                                 out.push(path.to_owned());
                             }
@@ -303,6 +319,7 @@ fn declare(root: &mut Element) -> Result<(), String> {
 impl<'a> Editor<'a> {
     pub fn new(deck: Deck, files: &'a Files) -> Self {
         Self {
+            first: deck.clone(),
             deck,
             files,
             sources: HashMap::new(),
@@ -332,6 +349,10 @@ impl<'a> Editor<'a> {
             "set_notes" => self.set_notes(&args),
             "set_background" => self.set_background(&args),
             "set_transition" => self.set_transition(&args),
+            "add_animation" => self.add_animation(&args),
+            "change_animation" => self.change_animation(&args),
+            "move_animation" => self.move_animation(&args),
+            "remove_animation" => self.remove_animation(&args),
             "set_footer" => self.set_footer(&args),
             "set_text" => self.set_text(&args),
             "format_text" => self.format_text(&args),
@@ -341,6 +362,8 @@ impl<'a> Editor<'a> {
             "add_line" => self.add_line(&args),
             "add_picture" => self.add_picture(&args),
             "replace_picture" => self.replace_picture(&args),
+            "add_media" => self.add_media(&args),
+            "set_media" => self.set_media(&args),
             "add_table" => self.add_table(&args),
             "set_table_cells" => self.set_table_cells(&args),
             "insert_table_rows" => self.insert_table_rows(&args),
@@ -697,6 +720,7 @@ impl<'a> Editor<'a> {
             // Later operations may have removed the shape.
             if self.deck.package.has(&part) && self.path_of(&part, &id).is_ok() {
                 let _ = self.fit_one(&part, &id);
+                let _ = self.follow_text(&part, &id);
             }
         }
         let _ = self.follow();

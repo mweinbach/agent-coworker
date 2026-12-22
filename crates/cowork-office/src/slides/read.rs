@@ -378,6 +378,7 @@ impl Deck {
         }
         put(&mut out, "background", hex(drawn.background));
         put(&mut out, "shapes", shapes);
+        self.motion(&slide.part)?.write_json(&mut out);
         let notes = self.speaker_notes(&slide.part);
         if !notes.trim().is_empty() {
             put(&mut out, "notes", notes);

@@ -549,9 +549,13 @@ fn write_part(
         Change::Xml(doc) => doc.to_xml().into_bytes().into(),
         Change::Deleted => return Ok(()),
     };
-    let packed = [".png", ".jpg", ".jpeg", ".gif", ".xlsx"]
-        .iter()
-        .any(|x| name.ends_with(x));
+    // These are compressed already.
+    let packed = [
+        ".png", ".jpg", ".jpeg", ".gif", ".xlsx", ".mp4", ".m4v", ".mov", ".m4a", ".mp3", ".wmv",
+        ".webm", ".aac",
+    ]
+    .iter()
+    .any(|x| name.ends_with(x));
     let options = SimpleFileOptions::default().compression_method(if packed {
         CompressionMethod::Stored
     } else {

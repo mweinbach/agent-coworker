@@ -363,7 +363,7 @@ pub(super) fn notice(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Option<El> {
 fn banner(v: &SheetView, old: &Old, k: &Kit, t: &ThemeTokens) -> El {
     let has_macros = v.macros.is_some();
     let intro = format!(
-        "This file has an older format. Save puts your changes into a new file, {}. The old file stays as it is.{}",
+        "This file has an older format. Save puts your changes into a new file next to it, such as {}. The old file stays as it is.{}",
         name(&new_path(&v.path, 1, has_macros)),
         if has_macros {
             " When you save, you can choose to leave out its macros."

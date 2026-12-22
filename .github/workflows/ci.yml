@@ -239,6 +239,91 @@ jobs:
           test/rust-server.http-and-rpc.integration.test.ts
           test/rust-server.jsonrpc-turns-and-tools.integration.test.ts
 
+  # Puts the GStreamer and FFmpeg of the AppImage together as a release does, on the same Ubuntu.
+  linux-media:
+    name: Linux media bundle (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Linux media
+        uses: ./.github/actions/setup-linux-media
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-bun
+        with:
+          install-command: ""
+          save-cache: "false"
+
+      - name: Build and play with only the bundled files
+        run: |
+          set -euo pipefail
+          bun scripts/linux_media.ts stage "$RUNNER_TEMP/work"
+          bun scripts/linux_media.ts verify "$RUNNER_TEMP/work/media/cowork-media" "$RUNNER_TEMP/work/samples"
+          du -sh "$RUNNER_TEMP/work/media/cowork-media"
+          tar -C "$RUNNER_TEMP/work" -cf "$RUNNER_TEMP/linux-media.tar" media/cowork-media samples
+
+      - name: Upload media bundle
+        if: matrix.arch == 'x64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-media
+          path: ${{ runner.temp }}/linux-media.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  # Plays with Cowork's own player, on a newer Ubuntu that has no GStreamer.
+  linux-media-playback:
+    name: Linux media playback
+    needs: linux-media
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Linux desktop dependencies
+        uses: ./.github/actions/setup-linux-desktop
+
+      - name: Setup Rust cache
+        uses: ./.github/actions/setup-rust-cache
+        with:
+          cache-scope: linux-dev
+          save-cache: "false"
+
+      - name: Build the test
+        run: cargo test -p cowork-desktop --lib --no-run
+
+      - name: Download media bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-media
+          path: ${{ runner.temp }}
+
+      - name: Play with only the bundled files
+        run: |
+          set -euo pipefail
+          sudo apt-get purge --yes 'libgstreamer1.0-0*' 'gstreamer1.0-*' || true
+          if ldconfig -p | grep -q libgstreamer-1.0; then
+            echo "This machine still has a GStreamer of its own." >&2
+            exit 1
+          fi
+          tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/linux-media.tar"
+          export COWORK_TEST_MEDIA="$RUNNER_TEMP/media/cowork-media"
+          export COWORK_TEST_SAMPLES="$RUNNER_TEMP/samples"
+          cargo test -p cowork-desktop --lib -- --ignored --exact --nocapture \
+            native::bundled_media::tests::cowork_plays_with_only_the_bundled_files
+
   shell-differential:
     name: Native shell approval vs real shells
     runs-on: ubuntu-latest

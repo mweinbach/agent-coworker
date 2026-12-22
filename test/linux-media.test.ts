@@ -123,7 +123,9 @@ describe("media files of the AppImage", () => {
       path.join(repoRoot, ".github/workflows/desktop-rune-release.yml"),
       "utf8",
     );
-    expect(workflow).toContain("--bundle-media");
+    // Every release brings it. Nothing has to be turned on first.
+    expect(workflow).toMatch(/platform }}" == "linux" \]\]; then\n\s*args\+=\("--bundle-media"\)/);
     expect(workflow).toContain(`linux_media.ts verify "$unpacked/squashfs-root/${MEDIA_TARGET}"`);
+    expect(workflow).toContain("uses: ./.github/actions/setup-linux-media");
   });
 });

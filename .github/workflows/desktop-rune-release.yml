@@ -305,10 +305,6 @@ jobs:
             cache_scope: linux-release-arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
-    env:
-      # Off by default: with it, the AppImage ships GStreamer and an LGPL build of FFmpeg that
-      # decodes H.264, HEVC, and AAC. Check their licenses and patents before turning it on.
-      BUNDLE_LINUX_MEDIA: ${{ vars.COWORK_BUNDLE_LINUX_MEDIA }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -317,22 +313,6 @@ jobs:
         if: matrix.platform == 'linux'
         run: |
           set -euo pipefail
-          media_pkgs=()
-          if [[ "$BUNDLE_LINUX_MEDIA" == "true" ]]; then
-            # The AppImage gets an FFmpeg that is built from Ubuntu's source.
-            sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
-            media_pkgs=(
-              dpkg-dev
-              nasm
-              gstreamer1.0-tools
-              gstreamer1.0-plugins-base
-              gstreamer1.0-plugins-good
-              gstreamer1.0-plugins-bad
-              gstreamer1.0-libav
-              gstreamer1.0-alsa
-              gstreamer1.0-pulseaudio
-            )
-          fi
           sudo apt-get update
           fuse_pkg=""
           for candidate in libfuse2t64 libfuse2; do
@@ -352,8 +332,13 @@ jobs:
             desktop-file-utils \
             patchelf \
             file \
-            "${media_pkgs[@]}" \
             ${fuse_pkg:+"$fuse_pkg"}
+
+      # The AppImage ships GStreamer and an LGPL build of FFmpeg, since Linux has no player that
+      # every desktop has. macOS and Windows play with their own.
+      - name: Setup Linux media
+        if: matrix.platform == 'linux'
+        uses: ./.github/actions/setup-linux-media
 
       - name: Setup dependencies
         uses: ./.github/actions/setup-bun
@@ -449,7 +434,7 @@ jobs:
               args+=("--require-windows-sign")
             fi
           fi
-          if [[ "${{ matrix.platform }}" == "linux" && "$BUNDLE_LINUX_MEDIA" == "true" ]]; then
+          if [[ "${{ matrix.platform }}" == "linux" ]]; then
             args+=("--bundle-media")
           fi
           bun run desktop:rune:package -- "${args[@]}"
@@ -530,15 +515,13 @@ jobs:
 
           dpkg-deb -f "$deb_path" Depends | grep -q "gstreamer1.0-libav"
 
-          if [[ "$BUNDLE_LINUX_MEDIA" == "true" ]]; then
-            # The AppImage plays MP4, WebM, MP3, and WAV with only what is inside it.
-            unpacked="$(mktemp -d)"
-            appimage_file="$PWD/$appimage_path"
-            chmod +x "$appimage_file"
-            (cd "$unpacked" && "$appimage_file" --appimage-extract > /dev/null)
-            bun scripts/linux_media.ts verify "$unpacked/squashfs-root/usr/libexec/cowork-media"
-            rm -rf "$unpacked"
-          fi
+          # The AppImage plays MP4, WebM, MP3, and WAV with only what is inside it.
+          unpacked="$(mktemp -d)"
+          appimage_file="$PWD/$appimage_path"
+          chmod +x "$appimage_file"
+          (cd "$unpacked" && "$appimage_file" --appimage-extract > /dev/null)
+          bun scripts/linux_media.ts verify "$unpacked/squashfs-root/usr/libexec/cowork-media"
+          rm -rf "$unpacked"
 
           test -f "$fragment_path"
           grep -q "\"targetKey\": \"linux-${KEY_ARCH}-appimage\"" "$fragment_path"

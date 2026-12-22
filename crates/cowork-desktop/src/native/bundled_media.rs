@@ -59,11 +59,20 @@ pub fn use_bundled_media() {
     let Ok(program) = std::env::current_exe() else {
         return;
     };
-    let Some(folder) = folder(std::env::var_os("APPDIR"), &program) else {
-        return;
-    };
-    for (name, value) in settings(&folder, &cache()) {
+    if let Some(folder) = folder(std::env::var_os("APPDIR"), &program) {
         // SAFETY: `run` calls this first, while there is only the main thread.
+        unsafe { load(&folder, &cache()) };
+    }
+}
+
+/// Loads the libraries in `folder`, and tells them where the rest is.
+///
+/// # Safety
+/// No other thread may read or change the environment at the same time.
+#[cfg(target_os = "linux")]
+unsafe fn load(folder: &Path, cache: &Path) {
+    for (name, value) in settings(folder, cache) {
+        // SAFETY: the caller makes sure of it.
         unsafe { std::env::set_var(name, value) };
     }
     for library in LIBRARIES {
@@ -109,6 +118,71 @@ mod tests {
         let other = home.path().join("cowork-desktop");
         std::fs::write(&other, "").unwrap();
         assert_eq!(folder(own(), &other), None);
+    }
+
+    /// CI runs this alone, on a computer without GStreamer, with what `scripts/linux_media.ts` made.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs the media files of an AppImage"]
+    fn cowork_plays_with_only_the_bundled_files() {
+        use rune::media::{MediaSource, Player, PlayerState, video};
+        use rune::{Env, Runtime, SurfaceFit, el};
+        use std::time::{Duration, Instant};
+
+        let path = |name| PathBuf::from(std::env::var_os(name).unwrap());
+        let samples = path("COWORK_TEST_SAMPLES");
+        let cache = tempfile::tempdir().unwrap();
+        // SAFETY: this test runs alone.
+        unsafe { load(&path("COWORK_TEST_MEDIA"), cache.path()) };
+
+        for name in ["a.mp4", "b.webm"] {
+            let clip = Player::file(samples.join(name));
+            let view = |clip: &Player, _: &mut _| {
+                el().key("clip")
+                    .w(320.0)
+                    .h(180.0)
+                    .video(clip, SurfaceFit::Fit)
+            };
+            let mut rt = Runtime::new(clip.clone(), view, (320.0, 180.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            assert_eq!(
+                clip.natural_size(),
+                Some((320, 180)),
+                "{name}: {:?}",
+                clip.state()
+            );
+            assert_eq!(clip.has_sound(), Some(true), "{name}");
+            clip.play();
+            for _ in 0..10 {
+                rt.frame(0.05);
+            }
+            assert!(
+                clip.surface().latest().is_some(),
+                "{name}: {:?}",
+                clip.state()
+            );
+            assert!(clip.time() > 0.3, "{name}: {:?}", clip.state());
+        }
+
+        // Real playback. Without loudspeakers, GStreamer drops the sound at the right speed.
+        video::enable_playback();
+        for name in ["a.mp4", "b.webm", "c.mp3", "d.wav"] {
+            let clip = Player::audio(MediaSource::from(samples.join(name)));
+            clip.play();
+            let start = Instant::now();
+            while clip.time() < 0.3 {
+                let state = clip.state();
+                assert!(
+                    !matches!(state, PlayerState::Failed(_)),
+                    "{name}: {state:?}"
+                );
+                assert!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "{name}: {state:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
 
     #[test]

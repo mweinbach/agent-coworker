@@ -315,8 +315,11 @@ const CHECKED_ELEMENTS =
   "playbin3 appsink qtdemux matroskademux wavparse h264parse avdec_h264 avdec_aac vp8dec vp9dec " +
   "opusdec vorbisdec mpg123audiodec autoaudiosink alsasink";
 
-/** Plays small files of every common kind with nothing but the files in `mediaDir`. */
-async function verifyLinuxMedia(mediaDir: string): Promise<void> {
+/**
+ * Plays small files of every common kind with nothing but the files in `mediaDir`. Leaves these
+ * small files in `samplesDir`, if there is one.
+ */
+async function verifyLinuxMedia(mediaDir: string, samplesDir?: string): Promise<void> {
   const root = path.resolve(mediaDir);
   const scratch = await fs.mkdtemp(path.join(process.env.RUNNER_TEMP ?? "/tmp", "cowork-media-"));
   const own = {
@@ -358,6 +361,10 @@ async function verifyLinuxMedia(mediaDir: string): Promise<void> {
       const played = await output(["sh", "-c", `${play} 2>&1`], own);
       if (/missing|no decoder/i.test(played)) throw new Error(`${name} did not play:\n${played}`);
       console.log(`[media] ${name} plays.`);
+      if (samplesDir) {
+        await fs.mkdir(samplesDir, { recursive: true });
+        await fs.copyFile(file, path.join(samplesDir, name));
+      }
     }
   } finally {
     await rmrf(scratch);
@@ -365,10 +372,14 @@ async function verifyLinuxMedia(mediaDir: string): Promise<void> {
 }
 
 if (import.meta.main) {
-  const [command, folder] = process.argv.slice(2);
-  if (command !== "verify" || !folder) {
-    console.error("Usage: bun scripts/linux_media.ts verify <folder of the media files>");
+  const [command, folder, samples] = process.argv.slice(2);
+  if (command === "stage" && folder) {
+    console.log(await stageLinuxMedia({ arch: hostArch(), workDir: path.resolve(folder) }));
+  } else if (command === "verify" && folder) {
+    await verifyLinuxMedia(folder, samples);
+  } else {
+    console.error("Usage: bun scripts/linux_media.ts stage <work folder>");
+    console.error("       bun scripts/linux_media.ts verify <media folder> [folder for samples]");
     process.exit(1);
   }
-  await verifyLinuxMedia(folder);
 }

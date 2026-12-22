@@ -29,7 +29,7 @@ slides_render {"file": "review.pptx", "slides": "1-4", "dpi": 60}
 
 - The first form lists slide ids, titles, layouts, and the theme. The second lists each shape with its id, position, and text, and the slide's transition, animations, and media.
 - Slide ids such as `s257` stay the same when slides move. Positions do not.
-- Old files (`.ppt`, `.pps`, `.pot`) work like new ones, but `slides_edit` needs an `output` that ends in `.pptx` (`.ppsx` for a show, `.potx` for a template). The old file stays as it is. Tell the user what `left_out` names, and where the new file is.
+- Old files (`.ppt`, `.pps`, `.pot`) work like new ones, but `slides_edit` needs an `output` that ends in `.pptx` (`.ppsx` for a show, `.potx` for a template). When `slides_read` says that it has `macros`, `.pptm`, `.ppsm`, or `.potm` keeps them. Keep them unless the user wants a file without macros. The old file stays as it is. Tell the user what `left_out` names, and where the new file is.
 
 ## Create
 

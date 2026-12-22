@@ -1,4 +1,7 @@
+mod macro_code;
 mod macros;
+mod pivot_forms;
+mod pivot_outside;
 mod pivots;
 
 use std::path::Path;
@@ -20,6 +23,7 @@ mod chart_looks;
 pub(crate) mod clips;
 mod find;
 mod large;
+mod slicers;
 
 type Rt = Runtime<AppState>;
 

@@ -126,9 +126,7 @@ fn route(
 }
 
 async fn connect_ready_ws(ws_url: &str) -> WsStream {
-    let mut req = format!("{ws_url}?token={TOKEN}")
-        .into_client_request()
-        .unwrap();
+    let mut req = ws_url.into_client_request().unwrap();
     req.headers_mut().insert(
         "Sec-WebSocket-Protocol",
         WEBSOCKET_SUBPROTOCOL.parse().unwrap(),
@@ -217,7 +215,7 @@ fn workspace_json(id: &str, path: &Path) -> Value {
 async fn external_state_json_write_broadcasts_workspace_list_changed() {
     let env = Env::new();
     let server = start_server(env.server_options()).await.unwrap();
-    let mut ws = connect_ready_ws(server.ws_url()).await;
+    let mut ws = connect_ready_ws(&crate::client_url(&server)).await;
     // Drain anything emitted during the handshake.
     let _ = collect_list_changed(&mut ws, Duration::from_millis(150)).await;
 
@@ -256,7 +254,7 @@ async fn external_state_json_write_broadcasts_workspace_list_changed() {
 async fn post_desktop_state_broadcasts_workspace_list_changed_once() {
     let env = Env::new();
     let server = start_server(env.server_options()).await.unwrap();
-    let mut ws = connect_ready_ws(server.ws_url()).await;
+    let mut ws = connect_ready_ws(&crate::client_url(&server)).await;
     let _ = collect_list_changed(&mut ws, Duration::from_millis(150)).await;
 
     let state = json!({ "workspaces": [workspace_json("posted-ws", &env.workspace)] });

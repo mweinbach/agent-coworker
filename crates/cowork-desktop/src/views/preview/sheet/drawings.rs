@@ -9,6 +9,7 @@ use rune_kit::Kit;
 use serde_json::{Value, json};
 
 use super::grid::{Geometry, Pane};
+use super::slicers::slicer_of;
 use super::{
     Change, Drag, INPUT, Menu, SheetView, change, chart_card, clips, commit, icons, rgb, view,
     view_mut,
@@ -152,6 +153,7 @@ pub(super) fn title_of(drawing: &Drawing) -> String {
         DrawingKind::Chart(chart) => ("Chart", chart.title.as_str()),
         DrawingKind::Picture { .. } => ("Picture", drawing.name.as_str()),
         DrawingKind::Shape { text, .. } => ("Shape", text.as_str()),
+        DrawingKind::Slicer(own) => (own.kind_name(), own.caption.as_str()),
         DrawingKind::Other(_) => ("Drawing", drawing.name.as_str()),
     };
     if title.is_empty() {
@@ -181,10 +183,11 @@ impl SheetView {
 
     /// What the chosen drawing is, for the place where the address of a cell stands.
     pub(super) fn picked_what(&self) -> Option<&'static str> {
-        Some(match self.picked_drawing()?.kind {
+        Some(match &self.picked_drawing()?.kind {
             DrawingKind::Chart(_) => "Chart",
             DrawingKind::Picture { .. } => "Picture",
             DrawingKind::Shape { .. } => "Shape",
+            DrawingKind::Slicer(own) => own.kind_name(),
             DrawingKind::Other(_) => "Drawing",
         })
     }
@@ -203,7 +206,10 @@ impl SheetView {
         let axis = |of: fn(&Chart) -> &Axis| field(chart.map_or("", |c| &of(c).title));
         self.picked = Some(Picked {
             index,
-            title: field(chart.map_or("", |c| &c.title)),
+            title: field(match slicer_of(drawing) {
+                Some(slicer) => &slicer.caption,
+                None => chart.map_or("", |c| &c.title),
+            }),
             range: field(&chart.map(|c| self.shown_range(c)).unwrap_or_default()),
             x_title: axis(|c| &c.category_axis),
             y_title: axis(|c| &c.value_axis),
@@ -245,6 +251,12 @@ impl SheetView {
 
     fn typed_chart(&self) -> Option<Value> {
         let picked = self.picked.as_ref()?;
+        if let Some(slicer) = self.picked_slicer() {
+            let typed = picked.title.text.trim();
+            let is_new = typed != slicer.caption.trim();
+            return is_new
+                .then(|| json!({"op": "change_slicer", "slicer": slicer.name, "caption": typed}));
+        }
         let chart = chart_of(self.picked_drawing()?)?;
         let range = picked.range.text.trim();
         let has_range = !range.is_empty() && range != self.shown_range(chart);
@@ -353,6 +365,7 @@ impl SheetView {
                 continue;
             };
             let is_picked = self.picked.as_ref().is_some_and(|p| p.index == index);
+            let reason = self.slicer(index).and_then(|s| s.obstacle.clone());
             parts.push(
                 el().key(format!("sheet-drawing-{index}-{number}"))
                     .role("button")
@@ -366,7 +379,8 @@ impl SheetView {
                         Cursor::Default
                     })
                     .focusable(true)
-                    .on_key_preview(move |s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+                    // The buttons of a slicer take their keys first.
+                    .on_key(move |s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
                         let is_press = ev.key == Key::Enter || ev.key == Key::Text(" ".into());
                         if is_press {
                             press(s, index, tx);
@@ -383,7 +397,9 @@ impl SheetView {
                                 y: p.window_y,
                             });
                         }
-                    }),
+                    })
+                    .help(reason.unwrap_or_default())
+                    .children(self.slicer_parts(index, number, g.unit(), t)),
             );
         }
         let Some(index) = self.picked.as_ref().map(|p| p.index) else {

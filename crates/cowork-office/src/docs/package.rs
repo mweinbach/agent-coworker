@@ -7,7 +7,7 @@ use std::sync::Arc;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use super::xml::{Xml, escape};
+use super::xml::{NodeId, Xml, escape};
 use crate::zip_guard::{
     decode_utf8, open_document_zip, read_zip_bytes, relationship_part_path,
     resolve_relationship_target,
@@ -33,6 +33,7 @@ pub struct Package {
     bytes: Arc<[u8]>,
     names: BTreeSet<String>,
     changed: BTreeMap<String, Arc<[u8]>>,
+    removed: BTreeSet<String>,
     rels: HashMap<String, Vec<Relationship>>,
 }
 
@@ -49,6 +50,7 @@ impl Package {
             bytes: bytes.into(),
             names,
             changed: BTreeMap::new(),
+            removed: BTreeSet::new(),
             rels: HashMap::new(),
         })
     }
@@ -84,7 +86,74 @@ impl Package {
 
     pub fn put(&mut self, name: &str, bytes: impl Into<Arc<[u8]>>) {
         self.names.insert(name.to_owned());
+        self.removed.remove(name);
         self.changed.insert(name.to_owned(), bytes.into());
+    }
+
+    /// Takes a part out, with its own relationships and content type.
+    pub fn remove(&mut self, name: &str) -> Result<(), String> {
+        for name in [name, &relationship_part_path(name)] {
+            if self.names.remove(name) {
+                self.changed.remove(name);
+                self.removed.insert(name.to_owned());
+            }
+        }
+        self.rels.remove(name);
+        self.change_types(|types| {
+            for node in types.elements(types.root()).collect::<Vec<_>>() {
+                if is_type_of(types, node, name) {
+                    types.detach(node);
+                }
+            }
+        })
+    }
+
+    /// Takes the relationships of these kinds out of a part, and returns the parts that they led
+    /// to.
+    pub fn unrelate(&mut self, owner: &str, kinds: &[&str]) -> Result<Vec<String>, String> {
+        let old = self.rels(owner).iter();
+        let gone: Vec<Relationship> = old.filter(|r| kinds.contains(&&*r.kind)).cloned().collect();
+        if gone.is_empty() {
+            return Ok(Vec::new());
+        }
+        let part = relationship_part_path(owner);
+        let mut xml = self.read_xml(&part)?;
+        for node in xml.elements(xml.root()).collect::<Vec<_>>() {
+            let id = xml.attr(node, "Id");
+            if gone.iter().any(|r| id.as_deref() == Some(&r.id)) {
+                xml.detach(node);
+            }
+        }
+        self.put(&part, xml.write()?.into_bytes());
+        self.rels.remove(owner);
+        self.rels(owner);
+        let inside = gone.into_iter().filter(|r| !r.external);
+        Ok(inside.map(|r| r.target).collect())
+    }
+
+    /// Changes the content type of a part that has one of its own.
+    pub fn set_type(&mut self, name: &str, content_type: &str) -> Result<(), String> {
+        self.change_types(|types| {
+            for node in types.elements(types.root()).collect::<Vec<_>>() {
+                if is_type_of(types, node, name) {
+                    types.set_attr(node, "ContentType", content_type);
+                }
+            }
+        })
+    }
+
+    pub fn type_of(&self, name: &str) -> Option<String> {
+        let types = self.read_xml(TYPES).ok()?;
+        let mut all = types.elements(types.root());
+        let own = all.find(|n| is_type_of(&types, *n, name))?;
+        Some(types.attr(own, "ContentType")?.into_owned())
+    }
+
+    fn change_types(&mut self, change: impl FnOnce(&mut Xml)) -> Result<(), String> {
+        let mut types = self.read_xml(TYPES)?;
+        change(&mut types);
+        self.put(TYPES, types.write()?.into_bytes());
+        Ok(())
     }
 
     /// The relationships of a part. A damaged list reads as empty.
@@ -319,7 +388,7 @@ impl Package {
 
     /// Writes the package. Parts that did not change are copied without recompressing them.
     pub fn save(&self) -> Result<Vec<u8>, String> {
-        if self.changed.is_empty() {
+        if self.changed.is_empty() && self.removed.is_empty() {
             return Ok(self.bytes.to_vec());
         }
         let fail = |e: &dyn std::fmt::Display| format!("Could not write the document: {e}");
@@ -333,6 +402,9 @@ impl Package {
         for i in 0..archive.len() {
             let entry = archive.by_index_raw(i).map_err(|e| fail(&e))?;
             let name = entry.name().map_err(|e| fail(&e))?.into_owned();
+            if self.removed.contains(&name) {
+                continue;
+            }
             match left.remove(&name) {
                 Some(bytes) => {
                     writer.start_file(&name, options).map_err(|e| fail(&e))?;
@@ -362,6 +434,12 @@ pub fn build(parts: &[(&str, impl AsRef<[u8]>)]) -> Result<Vec<u8>, String> {
         writer.write_all(content.as_ref()).map_err(|e| fail(&e))?;
     }
     Ok(writer.finish().map_err(|e| fail(&e))?.into_inner())
+}
+
+/// Whether an entry of the content types is about this part.
+fn is_type_of(types: &Xml, entry: NodeId, name: &str) -> bool {
+    let part = types.attr(entry, "PartName");
+    part.is_some_and(|p| p.trim_start_matches('/').eq_ignore_ascii_case(name))
 }
 
 fn relationship_type(kind: &str) -> String {

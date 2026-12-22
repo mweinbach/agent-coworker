@@ -101,7 +101,7 @@ impl Deck {
         if self.package.content_type(&main).as_deref() == Some(kind) {
             return Ok(());
         }
-        let has_macros = self.package.has("ppt/vbaProject.bin");
+        let has_macros = self.has_macros();
         if has_macros != extension.ends_with('m') {
             return Err(if has_macros {
                 "This deck has macros. Use a name that ends in .pptm, .ppsm, or .potm.".into()

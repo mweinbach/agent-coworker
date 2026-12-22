@@ -684,7 +684,9 @@ pub(in super::super) fn render(
         .fill(t.panel_bg)
         .child(toolbar(e, k, t))
         .child(hairline(t));
-    if office.leave.is_some() || office.error.is_some() {
+    if let Some(question) = super::super::older::question(office, k, t) {
+        pane = pane.child(question);
+    } else if office.leave.is_some() || office.error.is_some() {
         pane = pane.child(notice(office, k, t));
     } else if let Some(old) = &office.old {
         pane = pane.children(super::super::older::banner(old, &office.path, k, t));

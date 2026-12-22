@@ -1039,6 +1039,26 @@ fn is_many(book: &Workbook, key: Key, expr: &Expr) -> bool {
     matches!(places.as_slice(), [place] if place.area.cells() > 1)
 }
 
+/// Whether a function that describes a cell gets more than one, and so answers for each.
+fn gives_one_each(book: &Workbook, key: Key, name: &str, args: &[Expr]) -> bool {
+    let count: fn(Area) -> u64 = match name {
+        "ROW" => |area| u64::from(area.rows()),
+        "COLUMN" => |area| u64::from(area.cols()),
+        "FORMULATEXT" | "ISFORMULA" => |area| area.cells(),
+        _ => return false,
+    };
+    match args.first() {
+        None | Some(Expr::Missing) => false,
+        Some(arg @ (Expr::Reference(..) | Expr::Name(..) | Expr::Table(..))) => {
+            let mut places = Vec::new();
+            places_in(book, key, arg, 0, &mut places);
+            places.iter().any(|place| count(place.area) > 1)
+        }
+        // The size of a computed reference is known only once it is calculated.
+        Some(_) => true,
+    }
+}
+
 /// `scalar` says that the place of the expression has room for one value.
 fn need_of(book: &Workbook, key: Key, expr: &Expr, scalar: bool) -> ArrayNeed {
     if scalar && is_many(book, key, expr) {
@@ -1074,6 +1094,7 @@ fn need_of(book: &Workbook, key: Key, expr: &Expr, scalar: bool) -> ArrayNeed {
             let own = match function.kind {
                 Kind::Arrays(_) if name != "SUMPRODUCT" => ArrayNeed::Yes,
                 _ if MANY.contains(&name.as_str()) => ArrayNeed::Yes,
+                _ if gives_one_each(book, key, name, args) => ArrayNeed::Yes,
                 _ if scalar && MAYBE.contains(&name.as_str()) => ArrayNeed::IfLarge,
                 _ => ArrayNeed::No,
             };

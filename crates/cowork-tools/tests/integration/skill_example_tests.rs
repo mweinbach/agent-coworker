@@ -250,7 +250,9 @@ async fn pdf_skill_examples_run() {
 /// A workbook with the macro that the examples run.
 fn orders() -> Vec<u8> {
     use cowork_office::sheets::vba::{ModuleKind, sample::with_macros};
-    let code = "Sub AddTotals()
+    let code = "Const Rate = 0.07
+
+Sub AddTotals()
     Dim title As String
     title = InputBox(\"Title of the total?\", , \"Total\")
     If MsgBox(\"Add \" & title & \"?\", vbYesNo) = vbNo Then Exit Sub
@@ -271,7 +273,7 @@ async fn spreadsheet_skill_examples_run() {
     fs::create_dir_all(&ws).unwrap();
     let mut ctx =
         ToolExecutionContext::new_for_tests(home, ws.clone(), ProviderName::Openai, "gpt-5.4");
-    // Running a macro needs an approval, and nobody can be asked here.
+    // Running or changing a macro needs an approval, and nobody can be asked here.
     ctx.yolo = true;
     let tools = create_builtin_tools(&ctx);
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");

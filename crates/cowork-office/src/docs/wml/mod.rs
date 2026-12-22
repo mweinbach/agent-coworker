@@ -17,7 +17,7 @@ mod tables;
 pub use self::drawing::{Anchor, Content, Drawing, Place, Position, Shape};
 pub use self::layers::{para_beyond, para_over, text_beyond, text_over, usual};
 pub use self::lists::{List, ListLevel, ListUse, number_format};
-pub use self::package::{Comment, Media, Note, Parts, Properties, Style, StyleKind};
+pub use self::package::{Comment, Macros, Media, Note, Parts, Properties, Style, StyleKind};
 pub use self::props::{
     Border, Chars, Edges, Fonts, Frame, Paint, Para, Shade, Tab, highlight_name, shade_name,
 };

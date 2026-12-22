@@ -195,7 +195,7 @@ bun run dev:rpc
 bun run dev:rpc -- --dir /path/to/project
 ```
 
-Then point a client at the printed `COWORK_RPC_URL` (default `http://127.0.0.1:7337/rpc`).
+Then point a client at the printed RPC address (default `http://127.0.0.1:7337/rpc`) and send the printed token as the `X-Cowork-Browser-Token` header.
 
 ## Everyday Features
 
@@ -277,7 +277,7 @@ bun run build:server-binary
 ./dist/cowork-server --host 0.0.0.0 --port 7337
 ```
 
-When listening on non-loopback hosts, the server requires an access token for `/ws` and `/cowork/*`. Use `--json` to read `browserAccessToken`, or set `COWORK_BROWSER_ACCESS_TOKEN`.
+The server creates an access token each time it starts and requires it from every client. Use `--json` to read `browserAccessToken`, or set `COWORK_BROWSER_ACCESS_TOKEN`. The desktop app and the CLI do this by themselves.
 
 ## Development
 

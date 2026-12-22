@@ -38,7 +38,9 @@ pub(in crate::views::preview::office) fn editor(
         .fill(t.panel_bg)
         .child(bar::toolbar(word, k, t))
         .child(hairline(t));
-    if e.leave.is_some() || e.error.is_some() {
+    if let Some(question) = older::question(e, k, t) {
+        pane = pane.child(question);
+    } else if e.leave.is_some() || e.error.is_some() {
         pane = pane.child(notice(e, k, t));
     } else if let Some(old) = &e.old {
         pane = pane.children(older::banner(old, &e.path, k, t));

@@ -4,19 +4,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cowork_config::{cowork_home, env_map_from_process};
-use cowork_office::sheets::edit::parse_ops;
+use cowork_office::sheets::edit::{CHANGE_MACROS, parse_ops};
 use cowork_office::sheets::layout::SheetCanvas;
 use cowork_office::sheets::session::OpenFile;
 use cowork_office::spreadsheet_staging::{discard, stage};
 use serde_json::{Value, json};
 
 use super::history::Stored;
-use super::{canvas_of, raw};
+use super::{Macros, canvas_of, raw};
 use crate::state::AppState;
 
 /// Larger files are not sent to the server. It takes them from a folder instead.
 const MAX_SENT_BYTES: usize = 1024 * 1024;
-const MAX_PICTURE_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 
 pub(super) enum Make {
     Edit(Vec<Value>),
@@ -35,6 +35,7 @@ pub(super) struct Work {
     pub near: Stored,
     /// Whether the file is shown as text.
     pub is_raw: bool,
+    pub macros: Option<Arc<Macros>>,
     pub home: PathBuf,
 }
 
@@ -44,6 +45,7 @@ pub(super) struct Changed {
     pub canvas: SheetCanvas,
     pub before: Stored,
     pub raw: Option<raw::Lines>,
+    pub macros: Option<Arc<Macros>>,
     /// The changes with the contents of the files that they name.
     pub ops: Vec<Value>,
     /// The operation that puts the whole file in place, when that is how it is saved.
@@ -57,7 +59,7 @@ impl Work {
         let before = Stored::new(self.file.bytes(), &self.near);
         let (file, ops) = match self.make {
             Make::Edit(mut ops) => {
-                load_pictures(&mut ops)?;
+                load_files(&mut ops)?;
                 let list = Value::Array(ops);
                 let file = self.file.edit(&parse_ops(&list)?)?.file;
                 let Value::Array(ops) = list else {
@@ -68,6 +70,14 @@ impl Work {
             Make::Restore(stored) => (OpenFile::read(stored.bytes(), &self.name)?, None),
         };
         let bytes = file.bytes();
+        // Undo can take back a change to the code.
+        let is_code_new =
+            (ops.as_ref()).is_none_or(|ops| ops.iter().any(|op| op["op"] == CHANGE_MACROS));
+        let macros = if is_code_new {
+            Macros::read(bytes)
+        } else {
+            self.macros
+        };
         let whole = if bytes.len() > MAX_SENT_BYTES || ops.as_ref().is_some_and(|o| is_large(o)) {
             let path = stage(&self.home, bytes)
                 .map_err(|e| format!("The change could not be saved. {e}"))?;
@@ -82,6 +92,7 @@ impl Work {
         Ok(Changed {
             canvas: canvas_of(&file, index),
             before,
+            macros,
             ops: ops.unwrap_or_default(),
             raw: self.is_raw.then(|| raw::Lines::of(bytes)),
             whole,
@@ -90,22 +101,27 @@ impl Work {
     }
 }
 
-/// Puts the pictures into the operations that name their files.
-fn load_pictures(ops: &mut [Value]) -> Result<(), String> {
-    for op in ops.iter_mut().filter(|op| op["op"] == "add_picture") {
+/// Puts the pictures and the data for pivot tables into the operations that name their files.
+fn load_files(ops: &mut [Value]) -> Result<(), String> {
+    for op in ops.iter_mut() {
+        let is_data = op["op"] == "refresh_pivot";
+        if !is_data && op["op"] != "add_picture" {
+            continue;
+        }
         let Some(path) = op["path"].as_str().map(PathBuf::from) else {
             continue;
         };
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let size = std::fs::metadata(&path).map_or(0, |m| m.len());
-        if size > MAX_PICTURE_BYTES {
-            return Err(format!(
-                "{name} is over 50 MB, which is too large to paste."
-            ));
+        if size > MAX_FILE_BYTES {
+            return Err(format!("{name} is over 50 MB, which is too large to use."));
         }
         let bytes = std::fs::read(&path).map_err(|e| format!("{name} could not be read. {e}"))?;
         op["data"] = json!(data_encoding::BASE64.encode(&bytes));
-        // The file is nobody else's business.
+        if is_data {
+            op["from_file"] = json!(name);
+        }
+        // Where the file is, is nobody else's business.
         op.as_object_mut().map(|op| op.remove("path"));
     }
     Ok(())

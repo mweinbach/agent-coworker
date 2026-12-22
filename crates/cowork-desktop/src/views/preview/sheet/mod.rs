@@ -22,6 +22,7 @@ mod raw;
 mod rich;
 mod sample;
 mod select;
+mod slicers;
 mod slide_chart;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -208,6 +209,8 @@ enum Menu {
     Borders,
     Align,
     Pivot(pivots::Choice),
+    /// A setting of the slicer at this place among the drawings.
+    Slicer(usize, slicers::Choice),
 }
 
 struct Copied {
@@ -353,8 +356,11 @@ pub(crate) struct SheetView {
     copied: Option<Copied>,
     picked: Option<drawings::Picked>,
     pivots: pivots::Panel,
+    slicers: slicers::Slicers,
     macros: Option<Arc<Macros>>,
     shown_macros: Option<macros::Shown>,
+    /// The password that opened the code, for as long as the file is open.
+    macro_password: Option<String>,
     /// The lines of a text file, while it is shown as text.
     raw: Option<raw::Lines>,
     /// The lines of a large text file, while they are looked for.
@@ -460,8 +466,10 @@ impl SheetView {
             copied: None,
             picked: None,
             pivots: pivots::Panel::default(),
+            slicers: slicers::Slicers::default(),
             macros: data.macros.clone(),
             shown_macros: None,
+            macro_password: None,
             raw: None,
             new_raw: None,
             summary: String::new(),
@@ -682,6 +690,7 @@ impl SheetView {
         if stays && self.index() != same.unwrap_or(index) {
             self.canvas = canvas_of(&self.file, same.unwrap_or(index));
         }
+        self.take_macros(changed.macros);
         self.tiles.mark_old();
         if self.raw.is_some() {
             self.new_raw = None;
@@ -733,7 +742,11 @@ impl SheetView {
     }
 
     fn has_edits(&self) -> bool {
-        !self.is_ready() || self.has_typed_chart() || self.saves() || self.runs_macro()
+        !self.is_ready()
+            || self.has_typed_chart()
+            || self.saves()
+            || self.runs_macro()
+            || self.has_new_code()
     }
 
     /// Whether someone else changed the file since it was read here.
@@ -816,6 +829,7 @@ fn change(s: &mut AppState, mut change: Change) -> bool {
         show: show.unwrap_or_else(|| v.sheet().name.clone()),
         near: near.map_or_else(Stored::default, |step| step.file.clone()),
         is_raw: v.raw.is_some(),
+        macros: v.macros.clone(),
         home,
     };
     let is_quick = v.is_small() && !change.has_files();
@@ -1380,10 +1394,12 @@ fn settle_up(s: &mut AppState) -> bool {
     if v.has_edits() {
         let is_new = is_missed && !v.saves() && v.error.is_none();
         if is_new {
-            v.error = Some(
+            let words = if v.has_new_code() {
+                "Someone else changed this file. Copy the code that you want to keep, and close it without saving to see the new version."
+            } else {
                 "Someone else changed this file. Press Escape to give up this value and see it."
-                    .into(),
-            );
+            };
+            v.error = Some(words.into());
             v.revision += 1;
         }
         return is_new;
@@ -1456,6 +1472,7 @@ impl AppState {
         if !commit(self) {
             return false;
         }
+        macros::save_code(self);
         let Some(v) = view_mut(self) else { return true };
         if v.is_refused && !v.unsent.is_empty() {
             v.error = Some(
@@ -1464,7 +1481,7 @@ impl AppState {
             );
         }
         // A request on its way finishes without the editor.
-        !v.is_changing() && !v.runs_macro() && v.unsent.is_empty()
+        !v.is_changing() && !v.runs_macro() && !v.has_new_code() && v.unsent.is_empty()
     }
 
     /// Goes on with an action once the open sheet is saved.
@@ -1516,7 +1533,12 @@ impl AppState {
             .as_deref_mut()
             .filter(|v| v.workspace == preview.workspace_id && v.path == preview.path);
         let Some(v) = known else {
-            self.preview_ui.sheet = Some(Box::new(SheetView::new(preview, data)));
+            let mut view = SheetView::new(preview, data);
+            let to_open = self.preview_ui.code_to_open.take();
+            if to_open.is_some_and(|path| path == view.path) {
+                macros::show_first_code(&mut view);
+            }
+            self.preview_ui.sheet = Some(Box::new(view));
             return;
         };
         if Arc::ptr_eq(&v.source, &data.book) {
@@ -1561,6 +1583,9 @@ impl AppState {
         fresh.input.focused = v.input.focused;
         // The report of a macro can be about this very change of the file.
         fresh.shown_macros = v.shown_macros.take();
+        fresh.macro_password = v.macro_password.take();
+        let new = std::mem::replace(&mut fresh.macros, v.macros.take());
+        fresh.take_macros(new);
         if let Some(index) = fresh.book.sheet_index(&name) {
             fresh.canvas = canvas_of(&fresh.file, index);
             fresh.go_to_place();
@@ -1578,6 +1603,9 @@ impl AppState {
     ) -> bool {
         if method != PATCH {
             return false;
+        }
+        if macros::answer_first(self, ws, id, &result) {
+            return true;
         }
         let home = work::home(self);
         let error = match result {

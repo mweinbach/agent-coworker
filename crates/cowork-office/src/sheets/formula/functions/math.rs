@@ -7,6 +7,7 @@ use super::{
 use crate::sheets::formula::eval::{
     Array, Env, Operand, Res, Stop, add, number, power, to_number, to_text,
 };
+use crate::sheets::formula::parse::parse;
 use crate::sheets::model::{ErrorKind, Value};
 
 type One = fn(f64) -> f64;
@@ -664,10 +665,7 @@ fn visible_values(
                     && sheet
                         .cell(row, col)
                         .and_then(|c| c.formula.as_deref())
-                        .is_some_and(|f| {
-                            let upper = f.to_ascii_uppercase();
-                            upper.contains("SUBTOTAL(") || upper.contains("AGGREGATE(")
-                        });
+                        .is_some_and(is_total_formula);
                 if !is_total {
                     values.push(value.clone());
                 }
@@ -676,6 +674,13 @@ fn visible_values(
         }
     }
     Ok(values)
+}
+
+/// Whether a formula has a total of its own. The words can also be in a text or a sheet name.
+fn is_total_formula(formula: &str) -> bool {
+    let upper = formula.to_ascii_uppercase();
+    (upper.contains("SUBTOTAL") || upper.contains("AGGREGATE"))
+        && parse(formula).is_ok_and(|expr| expr.calls(&["SUBTOTAL", "AGGREGATE"]))
 }
 
 fn subtotal(env: &Env<'_>, args: &[Operand]) -> Res {

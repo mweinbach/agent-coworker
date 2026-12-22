@@ -155,6 +155,14 @@ pub struct KnownParts {
     strings: Option<(String, Arc<Vec<SharedText>>)>,
 }
 
+/// The part with the workbook, or where it is usually when the file does not say.
+pub fn workbook_part(package: &mut Package<'_>) -> Result<String, String> {
+    let links = package.relationships("")?;
+    let named = find_kind(&links, "officeDocument").map(|r| r.target.clone());
+    let named = named.filter(|part| package.contains(part));
+    Ok(named.unwrap_or_else(|| "xl/workbook.xml".into()))
+}
+
 impl<'a> XlsxFile<'a> {
     pub fn open(bytes: &'a [u8]) -> Result<Self, String> {
         Self::open_with(bytes, &KnownParts::default())
@@ -164,11 +172,7 @@ impl<'a> XlsxFile<'a> {
     pub fn open_with(bytes: &'a [u8], known: &KnownParts) -> Result<Self, String> {
         let mut package = Package::open(bytes)?;
         package.expect_cells();
-        let root_links = package.relationships("")?;
-        let workbook_part = find_kind(&root_links, "officeDocument")
-            .map(|r| r.target.clone())
-            .filter(|part| package.contains(part))
-            .unwrap_or_else(|| "xl/workbook.xml".into());
+        let workbook_part = workbook_part(&mut package)?;
         let workbook = package
             .document(&workbook_part)?
             .ok_or("The file has no workbook in it.")?;
@@ -397,6 +401,7 @@ impl<'a> XlsxFile<'a> {
         let (package, styles) = (&mut self.package, &self.styles);
         let root = &self.workbook.root;
         super::pivot::read::read_all(package, root, &self.workbook_part, styles, &mut book)?;
+        super::slicers::read::read_all(package, root, &self.workbook_part, &mut book)?;
         if self.truncated {
             book.notes
                 .push(format!("Only the first {MAX_CELLS} cells were read."));
@@ -752,9 +757,10 @@ fn read_table(root: &Element, part: &str) -> Option<Table> {
     let style = root.child("tableStyleInfo");
     let flag = |name: &str| style.is_some_and(|s| s.flag(name, false));
     let columns = root.child("tableColumns")?;
+    let area = Area::parse(&root.attr("ref")?)?;
     Some(Table {
         name: root.attr("displayName").or_else(|| root.attr("name"))?,
-        area: Area::parse(&root.attr("ref")?)?,
+        area,
         columns: columns
             .all("tableColumn")
             .take(MAX_COLS as usize)
@@ -768,6 +774,13 @@ fn read_table(root: &Element, part: &str) -> Option<Table> {
         first_column: flag("showFirstColumn"),
         last_column: flag("showLastColumn"),
         part: part.to_owned(),
+        id: root.index("id").unwrap_or(0),
+        column_ids: columns
+            .all("tableColumn")
+            .take(MAX_COLS as usize)
+            .map(|c| c.index("id").unwrap_or(0))
+            .collect(),
+        filters: super::table_filter::read(root, area),
     })
 }
 

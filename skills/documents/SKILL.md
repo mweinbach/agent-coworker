@@ -27,7 +27,7 @@ doc_read {"file": "report.docx", "start": 1, "count": 5, "comments": true, "chan
 doc_render {"file": "report.docx", "pages": "1-2"}
 ```
 
-- `doc_read`, `doc_render`, and `office_to_pdf` also open .doc, .rtf, and .odt files. `doc_edit` changes them too, but always into a new file: pass `output` with a name that ends in .docx, and tell the user that the original is unchanged. Pass on the notes about what the new file leaves out.
+- `doc_read`, `doc_render`, and `office_to_pdf` also open .doc, .rtf, and .odt files. `doc_edit` changes them too, but always into a new file: pass `output` with a name that ends in .docx, and tell the user that the original is unchanged. Pass on the notes about what the new file leaves out. When `doc_read` says that a .doc has macros, an `output` that ends in .docm keeps them and .docx leaves them out. Keep them unless the user wants a file without macros.
 - Each line starts with the block's number and its id in brackets. Edits take the id, not the number. Ids stay the same after edits, so you do not have to read again to go on.
 - Table lines are `r1 | cell | cell`. The table's id starts with `t`. Rows and columns count from 1.
 - A picture is shown as `[picture 7E9A1C05#1, ...]`. That is its id.

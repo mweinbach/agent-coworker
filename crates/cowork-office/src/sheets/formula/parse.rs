@@ -49,6 +49,32 @@ pub enum Expr {
     Invoke(Box<Expr>, Vec<Expr>),
 }
 
+impl Expr {
+    /// Whether one of these functions is called anywhere in it.
+    pub fn calls(&self, names: &[&str]) -> bool {
+        let any = |list: &[Self]| list.iter().any(|e| e.calls(names));
+        match self {
+            Self::Value(_)
+            | Self::Missing
+            | Self::Array(_)
+            | Self::Reference(..)
+            | Self::Name(..)
+            | Self::Table(..) => false,
+            Self::Negate(a)
+            | Self::Plus(a)
+            | Self::Percent(a)
+            | Self::Spill(a)
+            | Self::Single(a) => a.calls(names),
+            Self::Binary(_, a, b) | Self::Range(a, b) | Self::Intersect(a, b) => {
+                a.calls(names) || b.calls(names)
+            }
+            Self::Union(list) => any(list),
+            Self::Call(name, args) => names.contains(&name.as_str()) || any(args),
+            Self::Invoke(function, args) => function.calls(names) || any(args),
+        }
+    }
+}
+
 struct Parser {
     tokens: Vec<Token>,
     at: usize,

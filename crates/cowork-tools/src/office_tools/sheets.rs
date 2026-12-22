@@ -932,6 +932,21 @@ mod tests {
             fs::read(bench.path("a.pdf")).is_ok_and(|b| b.starts_with(b"%PDF")),
             "{pdf}"
         );
+        let pdf = bench
+            .call(
+                "office_to_pdf",
+                json!({ "file": "a.csv", "output": "csv.pdf" }),
+            )
+            .await;
+        has(&pdf, &["1 page(s)"]);
+        fs::write(bench.path("old.rtf"), r"{\rtf1 Hello}").unwrap();
+        let refused = bench
+            .call(
+                "office_to_pdf",
+                json!({ "file": "old.rtf", "output": "old.pdf" }),
+            )
+            .await;
+        has(&refused, &["error", "doc_read", "doc_create"]);
     }
 
     #[tokio::test]

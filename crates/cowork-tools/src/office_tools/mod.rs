@@ -5,9 +5,6 @@
 //! through [`with_file_mutation_staged`] (sandbox policy, approvals, locks, and cancellation), and
 //! so that text and pictures taken from a file are always marked as untrusted.
 
-// Removed once every format uses the shared helpers.
-#![allow(dead_code)]
-
 mod docs;
 mod sheets;
 mod slides;

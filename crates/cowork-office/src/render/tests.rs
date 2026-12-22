@@ -391,7 +391,8 @@ fn an_emoji_leaves_no_wide_gap() {
     // Only fonts that draw emoji as pictures are adjusted.
     if let Some((_, place)) = emoji.face.bitmap(emoji.glyphs[0].id) {
         let gap = emoji.glyphs[0].advance / emoji.size - place.x - place.w;
-        assert!((0.0..0.15).contains(&gap), "{gap}");
+        // Some fonts give an emoji no more room than its picture has.
+        assert!((-0.01..0.15).contains(&gap), "{gap}");
     }
 }
 

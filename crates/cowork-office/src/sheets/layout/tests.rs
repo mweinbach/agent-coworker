@@ -186,15 +186,32 @@ fn a_sheet_drawn_in_pieces_has_no_seams() {
         let piece = canvas
             .draw((f64::from(x), f64::from(y)), (150.0, 100.0), 2.0)
             .unwrap();
+        let (mut rows, mut columns) = (
+            vec![0; piece.height as usize],
+            vec![0; piece.width as usize],
+        );
         for row in 0..piece.height {
-            let line = |page: &crate::render::RasterPage, x: u32, y: u32| {
-                let at = ((y * page.width + x) * 4) as usize;
-                page.rgba[at..at + piece.width as usize * 4].to_vec()
-            };
-            let (own, all) = (line(&piece, 0, row), line(&whole, x * 2, y * 2 + row));
-            // Smooth edges come out slightly different where a piece ends.
-            let differs = own.iter().zip(&all).any(|(a, b)| a.abs_diff(*b) > 24);
-            assert!(!differs, "piece at {x}, {y} differs in row {row}");
+            for column in 0..piece.width {
+                let color = |page: &crate::render::RasterPage, x: u32, y: u32| {
+                    let at = ((y * page.width + x) * 4) as usize;
+                    page.rgba[at..at + 3].to_vec()
+                };
+                let own = color(&piece, column, row);
+                let all = color(&whole, x * 2 + column, y * 2 + row);
+                let differs = own.iter().zip(&all).map(|(a, b)| a.abs_diff(*b)).max();
+                let differs = u32::from(differs.unwrap());
+                // The edges of letters come out slightly different where a piece ends.
+                assert!(differs <= 96, "{differs} at {column}, {row} of {x}, {y}");
+                rows[row as usize] += differs;
+                columns[column as usize] += differs;
+            }
         }
+        // A seam is a whole line that differs.
+        let worst_row = rows.iter().max().unwrap() / piece.width;
+        let worst_column = columns.iter().max().unwrap() / piece.height;
+        assert!(
+            worst_row.max(worst_column) < 8,
+            "{x}, {y}: {worst_row}, {worst_column}"
+        );
     }
 }

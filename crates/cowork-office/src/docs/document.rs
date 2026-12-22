@@ -11,7 +11,7 @@ use super::styles::{Formats, Settings, Styles};
 use super::theme::Theme;
 use super::xml::{NodeId, Xml};
 
-const MAX_PARAGRAPHS: usize = 200_000;
+const MAX_PARAGRAPHS: usize = 1_000_000;
 
 /// An XML part that is read as a tree.
 #[derive(Debug, Clone)]

@@ -14,7 +14,7 @@ use super::text::{runs_of, split_after, split_before};
 use super::{At, Editor, MAIN_NS};
 
 /// Entries in one table of contents.
-const MAX_ENTRIES: usize = 2000;
+const MAX_ENTRIES: usize = 20_000;
 
 impl Editor {
     /// The `w:sectPr` of a section, created for a document that has none.

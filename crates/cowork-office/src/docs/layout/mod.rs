@@ -28,7 +28,7 @@ use super::numbering::format_number;
 use super::props::{Border, BorderStyle};
 
 /// Longest document that is laid out.
-const MAX_PAGES: usize = 5000;
+const MAX_PAGES: usize = 20_000;
 /// "Auto" space around a paragraph from a web page.
 const AUTO_SPACE: f32 = 14.0;
 

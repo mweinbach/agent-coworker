@@ -12,12 +12,12 @@ use std::sync::Arc;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
-use crate::zip_guard::MAX_OOXML_TEXT_CHARS;
+use crate::zip_guard::MAX_DOCUMENT_TEXT;
 
-const MAX_NODES: usize = 2_000_000;
+const MAX_NODES: usize = 10_000_000;
 const MAX_DEPTH: usize = 400;
 /// Largest part this module parses or writes.
-const MAX_PART_BYTES: usize = MAX_OOXML_TEXT_CHARS * 4;
+const MAX_PART_BYTES: usize = 2 * MAX_DOCUMENT_TEXT;
 
 /// Namespaces with a fixed short name here. The second URI is the ISO "strict" one.
 const NAMESPACES: &[(&str, &str, &str)] = &[

@@ -3,7 +3,7 @@
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
-use crate::zip_guard::{MAX_OOXML_TEXT_CHARS, decode_general_ref, decode_xml_text};
+use crate::zip_guard::{MAX_DOCUMENT_TEXT, decode_general_ref, decode_xml_text};
 
 /// The text, when the file is one of these formats going by its contents.
 pub fn text(bytes: &[u8]) -> Option<Result<String, String>> {
@@ -11,7 +11,7 @@ pub fn text(bytes: &[u8]) -> Option<Result<String, String>> {
         return Some(super::doc::plain_text(bytes).map(|text| tidy(&text)));
     }
     if super::rtf::is_rtf(bytes) {
-        let text = super::rtf::plain_text(bytes, MAX_OOXML_TEXT_CHARS);
+        let text = super::rtf::plain_text(bytes, MAX_DOCUMENT_TEXT);
         return Some(Ok(tidy(&text)));
     }
     Some(super::odt::content(bytes)?.and_then(|xml| odt(&xml)))
@@ -112,7 +112,7 @@ fn odt(source: &str) -> Result<String, String> {
             Event::Eof => break,
             _ => {}
         }
-        if out.len() > MAX_OOXML_TEXT_CHARS {
+        if out.len() > MAX_DOCUMENT_TEXT {
             return Err("The document has too much text.".into());
         }
     }

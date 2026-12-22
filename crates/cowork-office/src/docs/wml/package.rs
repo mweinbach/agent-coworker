@@ -4,9 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use crate::zip_guard::MAX_OOXML_TEXT_CHARS;
-
-use super::super::convert::TOO_LONG;
+use super::super::convert::{MAX_BODY, TOO_LONG};
 use super::super::package::{self, REL};
 use super::super::xml::escape;
 use super::lists::{List, ListUse, numbering};
@@ -203,7 +201,7 @@ fn notes(tag: &str, notes: &[Note]) -> (String, BTreeSet<usize>) {
 impl Parts {
     /// The document as a .docx file.
     pub fn build(self) -> Result<Vec<u8>, String> {
-        if self.body.xml.len() > MAX_OOXML_TEXT_CHARS - 10_000 {
+        if self.body.xml.len() > MAX_BODY - 10_000 {
             return Err(TOO_LONG.into());
         }
         let mut files = Files::default();

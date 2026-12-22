@@ -9,7 +9,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use super::xml::{Xml, escape};
 use crate::zip_guard::{
-    decode_utf8, open_bounded_zip, read_zip_bytes, relationship_part_path,
+    decode_utf8, open_document_zip, read_zip_bytes, relationship_part_path,
     resolve_relationship_target,
 };
 
@@ -38,7 +38,7 @@ pub struct Package {
 
 impl Package {
     pub fn open(bytes: &[u8]) -> Result<Self, String> {
-        let archive = open_bounded_zip(bytes)?;
+        let archive = open_document_zip(bytes)?;
         let mut names = BTreeSet::new();
         for name in archive.part_names() {
             if !names.insert(name.clone()) {
@@ -70,7 +70,7 @@ impl Package {
         if let Some(bytes) = self.changed.get(name) {
             return Ok(bytes.clone());
         }
-        Ok(read_zip_bytes(&mut open_bounded_zip(&self.bytes)?, name)?.into())
+        Ok(read_zip_bytes(&mut open_document_zip(&self.bytes)?, name)?.into())
     }
 
     pub fn read_xml(&self, name: &str) -> Result<Xml, String> {
@@ -341,7 +341,7 @@ impl Package {
             writer.write_all(&bytes).map_err(|e| fail(&e))?;
         }
         let bytes = writer.finish().map_err(|e| fail(&e))?.into_inner();
-        open_bounded_zip(&bytes)?;
+        open_document_zip(&bytes)?;
         Ok(bytes)
     }
 }

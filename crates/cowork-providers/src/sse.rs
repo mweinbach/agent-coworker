@@ -431,7 +431,9 @@ fn http_error_from_body(
     body: &str,
 ) -> ProviderTransportError {
     let trimmed = body.trim();
-    let payload = serde_json::from_str::<Value>(trimmed).unwrap_or(Value::Null);
+    let answer = serde_json::from_str::<Value>(trimmed).unwrap_or(Value::Null);
+    // Google puts the error into a list.
+    let payload = answer.get(0).unwrap_or(&answer);
     let vendor_error = &payload["error"];
     let message = [&vendor_error["message"], vendor_error, &payload["message"]]
         .into_iter()
@@ -731,6 +733,20 @@ mod tests {
         let top_level =
             http_error_from_body(400, HashMap::new(), r#"{"code":"bad","message":"m"}"#);
         assert_eq!(top_level.code.as_deref(), Some("bad"));
+    }
+
+    #[test]
+    fn an_error_in_a_list_shows_only_its_message() {
+        let google = r#"[{"error":{"code":400,"message":"API key not valid.","status":"INVALID_ARGUMENT"}}]"#;
+        for (body, message) in [
+            (google, "HTTP 400: API key not valid."),
+            ("[]", "HTTP 400: []"),
+        ] {
+            assert_eq!(
+                http_error_from_body(400, HashMap::new(), body).message,
+                message
+            );
+        }
     }
 
     #[tokio::test]

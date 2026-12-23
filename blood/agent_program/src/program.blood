@@ -1,0 +1,157 @@
+/// A program that we talk to in lines: what we write goes to its input, and what it prints comes back.
+namespace agent_program
+
+pub struct Launch {
+    /// What to call it in errors.
+    pub name: str,
+    pub command: str,
+    pub args: Vec<str> = [],
+    /// Where it works.
+    pub cwd: str,
+    /// All it gets. Make it with [[child_env]].
+    pub env: std.sys.EnvMap,
+}
+
+pub linear struct Program {
+    priv name: str,
+    priv child: std.sys.IoChild,
+    /// Printed, but not a whole line yet. The first `seen` bytes have no end of line.
+    priv got: std.bytes.Bytes,
+    priv seen: u64,
+    priv errors: std.bytes.Bytes,
+    /// It has closed its output.
+    priv ended: bool,
+}
+
+/// How long [[Program.next]] waits for the program before it looks whether there is something else to do.
+pub const PAUSE_NS: u64 = 20_000_000
+
+/// The longest line we read.
+priv const MOST_LINE: u64 = 32 * 1024 * 1024
+
+/// How much of what it says about errors we keep.
+priv const MOST_ERRORS: u64 = 8 * 1024
+
+/// How long it has to end by itself once its input is closed, and then once it is asked to.
+priv const LEAVES_NS: u64 = 1_000_000_000
+priv const ASKED_NS: u64 = 500_000_000
+
+/// How long the last words of a program that ended may take to arrive.
+priv const LAST_WORDS_NS: u64 = 250_000_000
+
+/// Starts it. It leads a group of processes of its own, so that all it starts ends with it.
+pub fn Program.start(launch: Launch) -> Program needs { std.sys.Process } fails { inference.CallError } {
+    let env: Vec<str> = []
+    for e in launch.env.entries_bytes() { env.push("${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}") }
+    let command = std.sys.Command {
+        program: launch.command.clone(), args: launch.args.clone(), cwd: launch.cwd.clone(), env: .Some(env), stdout: .Capture, stderr: .Capture, timeout_ns: 0,
+    }
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, options) catch { e => fail protocol_error("Failed to start ${launch.name} (${launch.command}): ${std.text.show(e)}") }
+    Program { name: launch.name.clone(), child, got: std.bytes.Bytes.new(), seen: 0, errors: std.bytes.Bytes.new(), ended: false }
+}
+
+fn protocol_error(message: str) -> inference.CallError { inference.CallError { message: message.clone() } }
+
+/// Sends one line. It waits while the program doesn't read.
+pub fn Program.send(mut p: Program, line: str) fails { inference.CallError } {
+    let all = std.bytes.Bytes.with_capacity(line.len() + 1)
+    all.push_str(line)
+    all.push_byte('\n')
+    p.child.write_all(all) catch { e => fail p.failure(e) }
+}
+
+/// What [[Program.next]] found.
+pub enum Said { Line { text: str }, Nothing, End }
+
+/// The next line that isn't blank. [[Said.Nothing]] if none came for `wait_ns`.
+pub fn Program.next(mut p: Program, wait_ns: u64) -> Said fails { inference.CallError } {
+    loop {
+        if p.take_line()? is .Some(line) {
+            if line.trim() == "" { continue }
+            return .Line { text: line }
+        }
+        if p.ended { return .End }
+        let read = try p.child.read_stdout_within(mut p.got, wait_ns)
+        p.hear_errors(0)
+        match read {
+            // A last line may have no end.
+            .Ok(0) => {
+                p.ended = true
+                if !p.got.is_empty() { p.got.push_byte('\n') }
+            }
+            .Ok(_) => {}
+            .Err(e) => if e.kind is .TimedOut { return .Nothing } else { fail p.failure(e) }
+        }
+    }
+}
+
+priv fn Program.take_line(mut p: Program) -> Option<str> fails { inference.CallError } {
+    let bytes = p.got.view_of()
+    let at = p.seen
+    while at < bytes.len() && bytes[at] != '\n' { at += 1 }
+    if at > MOST_LINE { fail protocol_error("${p.name} sent a line of more than ${MOST_LINE} bytes.") }
+    if at == bytes.len() {
+        p.seen = at
+        return .None
+    }
+    let line = std.text.from_utf8_lossy(bytes[0..at])
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(bytes[at + 1..])
+    p.got = rest
+    p.seen = 0
+    .Some(line)
+}
+
+priv fn Program.hear_errors(mut p: Program, wait_ns: u64) {
+    let until: u64 = wait_ns
+    loop {
+        let n = p.child.read_stderr_within(mut p.errors, until) ?? 0
+        if p.errors.len() > MOST_ERRORS {
+            let kept = std.bytes.Bytes.new()
+            kept.push_bytes(p.errors.view_of()[p.errors.len() - MOST_ERRORS..])
+            p.errors = kept
+        }
+        if n == 0 { return }
+        until = 0
+    }
+}
+
+/// The last it said about errors, for a message to the user.
+pub fn Program.last_errors(mut p: Program) -> Option<str> {
+    p.hear_errors(if p.ended { LAST_WORDS_NS } else { 0 })
+    let said = std.text.from_utf8_lossy(p.errors).trim()
+    if said == "" { .None } else { .Some(said) }
+}
+
+/// The error for a program that ended too early.
+pub fn Program.ended_early(mut p: Program) -> inference.CallError {
+    let why = if p.last_errors() is .Some(said) { " It said: ${said}" } else { "" }
+    protocol_error("${p.name} ended before it was done.${why}")
+}
+
+priv fn Program.failure(mut p: Program, e: std.sys.IoError) -> inference.CallError {
+    if e.kind.is_interrupted() { return inference.CallError.aborted() }
+    if e.kind is .BrokenPipe {
+        p.ended = true
+        return p.ended_early()
+    }
+    protocol_error("Lost ${p.name}: ${std.text.show(e)}")
+}
+
+/// Closes its input, which tells it to save its work and end. If it doesn't, it is made to, together with
+/// everything it started.
+pub fn Program.close(move p: Program) needs { std.sys.Process } {
+    let Program { child, .. } = move p
+    child.close_stdin()
+    if !ends_within(mut child, LEAVES_NS) {
+        std.sys.Process.kill(child.pid().to_u64(), SIGTERM) ?? ()
+        let _ = ends_within(mut child, ASKED_NS)
+    }
+    child.abort()
+}
+
+priv const SIGTERM: i32 = 15
+
+/// It may have to write its last words before it can end, so we go on reading them.
+priv fn ends_within(mut child: std.sys.IoChild, ns: u64) -> bool { (try child.wait_within(ns)) is .Ok(.Some(_)) }

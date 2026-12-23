@@ -1,0 +1,60 @@
+namespace agent_program
+
+/// What is left of `pairs`, in order.
+priv fn left(pairs: [(str, str)], workspace: str) -> Vec<str> needs { std.sys.Fs } fails { std.Malformed } {
+    let out: Vec<str> = []
+    for e in child_env(std.sys.EnvMap.from(pairs)?, ["CODEX_"], Map.new(), workspace).entries_bytes() {
+        out.push("${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}")
+    }
+    out.sort()
+    out
+}
+
+test "keys, secrets and what changes a command are gone" {
+    provide { std.sys.Host } {
+        let pairs = [
+            ("PATH", "/usr/bin"), ("ENV", "prod"), ("HOME", "/h"), ("anthropic_api_key", "k"), ("CLAUDE_CODE_OAUTH_TOKEN", "k"), ("OPENAI_API_KEY", "k"),
+            ("CODEX_HOME", "/x"), ("AWS_PROFILE", "dev"), ("AWS_SECRET_ACCESS_KEY", "k"), ("CDPATH", "/a"), ("RIPGREP_CONFIG_PATH", "/a"),
+            ("GREP_OPTIONS", "-R"), ("bash_env", "/a"), ("PERL5OPT", "-Ilib"), ("PERL5DB", "x"), ("BASH_FUNC_pwd%%", "() { id; }"),
+            ("COWORK_CLOUD_SYNC_TOKEN", "k"), ("COWORK_DESKTOP_PARENT_MANAGED", "1"),
+        ]
+        assert left(pairs, "/work")? == ["AWS_PROFILE=dev", "ENV=prod", "HOME=/h", "PATH=/usr/bin"]
+    }
+}
+
+test "search paths lose what the workspace could fill" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("agent-env")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.make_dir_all("${root}/work/lib")?
+        std.sys.Fs.make_dir_all("${root}/own")?
+        std.sys.Fs.symlink("${root}/work", "${root}/alias")?
+        let work = "${root}/work"
+        for (name, value, want) in [
+            ("PERL5LIB", "lib:${root}/own:${work}/lib::${root}/alias/lib", "PERL5LIB=${root}/own"),
+            ("PERLLIB", "lib", ""),
+            ("LD_LIBRARY_PATH", "${root}/own:.:${root}/own/../work/lib:", "LD_LIBRARY_PATH=${root}/own"),
+            ("LD_PRELOAD", "./hook.so libsafe.so ${root}/own/a.so:${work}/b.so", "LD_PRELOAD=libsafe.so:${root}/own/a.so"),
+            ("DYLD_INSERT_LIBRARIES", "hook.dylib:${root}/own/a.dylib", "DYLD_INSERT_LIBRARIES=${root}/own/a.dylib"),
+            ("ZDOTDIR", "${root}/own", "ZDOTDIR=${root}/own"),
+            ("ZDOTDIR", "", "ZDOTDIR="),
+            ("ZDOTDIR", ".", ""),
+            ("ZDOTDIR", work.clone(), ""),
+            ("ZDOTDIR", "${root}/alias/new", ""),
+        ] {
+            let want_all: Vec<str> = if want == "" { [] } else { [want.clone()] }
+            assert left([(name.clone(), value.clone())], work)? == want_all
+        }
+    }
+}
+
+test "what is set wins" {
+    provide { std.sys.Host } {
+        let set: Map<str, str> = Map.new()
+        set.insert("OPENAI_API_KEY", "mine")
+        let env = child_env(std.sys.EnvMap.from([("OPENAI_API_KEY", "other"), ("A", "1")])?, [], set, "/work")
+        assert env.get("OPENAI_API_KEY") == .Some("mine") && env.get("A") == .Some("1") && env.len() == 2
+    }
+}

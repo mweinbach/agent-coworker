@@ -1,0 +1,42 @@
+/// What a program may ask Cowork for.
+namespace agent_program
+
+/// Cowork's side of a turn. Calls can take as long as the user takes to answer, and several can run at once.
+pub shareable service HostTools {
+    /// Runs one of Cowork's own tools. `args` is an object.
+    fn run(name: str, args: std.json.Value) -> ToolOutput;
+    /// Whether the program may do what it describes in `params`. `method` is what it calls the question.
+    fn approves(method: str, params: std.json.Value) -> bool;
+    /// Asks the user, and returns the answer in the form the program expects.
+    fn ask_user(method: str, params: std.json.Value) -> std.json.Value;
+}
+
+/// For a turn without tools. It allows nothing.
+pub layer NoHostTools: HostTools {
+    fn run(_name: str, _args: std.json.Value) -> ToolOutput { ToolOutput.failed("Cowork's tools aren't available in this turn.") }
+    fn approves(_method: str, _params: std.json.Value) -> bool { false }
+    fn ask_user(_method: str, _params: std.json.Value) -> std.json.Value { loose.object([("answers", loose.object([]))]) }
+}
+
+pub struct ToolOutput {
+    pub parts: Vec<inference.ToolResultPart>,
+    pub is_error: bool = false,
+}
+
+pub fn ToolOutput.text(text: str) -> ToolOutput { ToolOutput { parts: [.Text { text: text.clone() }] } }
+
+pub fn ToolOutput.failed(text: str) -> ToolOutput { ToolOutput { parts: [.Text { text: text.clone() }], is_error: true } }
+
+/// The parts as the program wants them. `image` gets the media type and the data in Base64. Text and such images are
+/// all we pass on: a link or a path would make the program open a file or fetch a page that nobody approved.
+pub fn ToolOutput.items(o: ToolOutput, text: |str| -> std.json.Value, image: |str, str| -> std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for part in o.parts {
+        match part {
+            .Text { text: t } => out.push(text(t))
+            .Media { kind: .Image, source: .Base64 { mime_type, data } } => out.push(image(mime_type, data))
+            .Media { kind, .. } => out.push(text("[Unsupported ${kind.text()} tool result]"))
+        }
+    }
+    out
+}

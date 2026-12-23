@@ -1,0 +1,99 @@
+/// The environment of the program.
+///
+/// The program runs shell commands that Cowork or the user approved by their words alone. So the words have to be
+/// all that decides what runs: no variable may add options to a command, name a file to run first, or make a shell
+/// or a loader look for code in the workspace, where the files come from a repository.
+namespace agent_program
+
+/// Variables that begin with one of these have the keys of providers. The program gets the one it needs from
+/// `set`.
+priv const KEYS: [str; 25] = [
+    "ANTHROPIC_", "CLAUDE_", "GEMINI_", "GOOGLE_API_KEY", "GOOGLE_GEMINI_", "GOOGLE_GENERATIVE_AI_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY",
+    "OPENROUTER_API_KEY", "TOGETHER_API_KEY", "FIREWORKS_API_KEY", "BASETEN_API_KEY", "NVIDIA_API_KEY", "MINIMAX_API_KEY", "OPENCODE_API_KEY",
+    "LMSTUDIO_API_KEY", "LM_STUDIO_API_KEY", "LM_STUDIO_API_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK", "AWS_CONTAINER_AUTHORIZATION_TOKEN", "LANGFUSE_SECRET_KEY", "LANGFUSE_PUBLIC_KEY",
+]
+
+/// - `COWORK_*`: secrets of Cowork itself, and a mark that only its own processes may have.
+/// - `CDPATH`: `cd dir` would look there before the working directory.
+/// - `RIPGREP_CONFIG_PATH`, `GREP_OPTIONS`: options that aren't on the command line. For `rg` that can be a program
+///   to run.
+/// - `BASH_ENV`: a file that Bash runs first. `ENV` stays, because no shell reads it for `-c` commands and projects
+///   use the name.
+/// - `PERL5OPT`, `PERL5DB`: options and code for Perl, which `shasum` is written in.
+priv const NEVER: [str; 10] = [
+    "COWORK_BROWSER_ACCESS_TOKEN", "COWORK_CLOUD_SYNC_TOKEN", "COWORK_UPDATER_SIGNING_KEY", "COWORK_DESKTOP_PARENT_MANAGED", "CDPATH", "RIPGREP_CONFIG_PATH",
+    "GREP_OPTIONS", "BASH_ENV", "PERL5OPT", "PERL5DB",
+]
+
+/// How Bash passes functions on. One named `pwd` would run in place of `pwd`.
+priv const FUNCTIONS: [str; 2] = ["BASH_FUNC_", "__BASH_FUNC<"]
+
+priv const PERL_PATHS: [str; 2] = ["PERL5LIB", "PERLLIB"]
+
+priv const LOADER_PATHS: [str; 7] = [
+    "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "DYLD_FALLBACK_FRAMEWORK_PATH", "DYLD_VERSIONED_LIBRARY_PATH",
+    "DYLD_VERSIONED_FRAMEWORK_PATH",
+]
+
+/// Libraries that go into every process. Linux looks for one without a slash in its library folders, and macOS in
+/// the working directory.
+priv const PRELOADS: [str; 2] = ["LD_PRELOAD", "LD_AUDIT"]
+priv const MAC_PRELOAD: str = "DYLD_INSERT_LIBRARIES"
+
+/// What a program that works in `workspace` gets of our own environment, with `set` on top. `strip` has the
+/// beginnings of further names to leave out, in capitals.
+pub fn child_env(ours: std.sys.EnvMap, strip: [str], set: Map<str, str>, workspace: str) -> std.sys.EnvMap needs { std.sys.Fs } {
+    let out = std.sys.EnvMap.empty()
+    for e in ours.entries_bytes() {
+        let name = std.text.from_utf8_lossy(e.key)
+        let value = std.text.from_utf8_lossy(e.value)
+        let upper = std.text.ascii_upper_str(name)
+        if begins_with_one(upper, strip) || begins_with_one(upper, KEYS) || begins_with_one(upper, FUNCTIONS) || config_core.one_of(upper, NEVER) { continue }
+        let .Some(kept) = safe_value(upper, value, workspace) else { continue }
+        out = if kept == value { put_bytes(move out, e.key, e.value) } else { put(move out, name, kept) }
+    }
+    set.for_each { name, value => out = put(std.mem.replace(mut out, std.sys.EnvMap.empty()), name, value) }
+    out
+}
+
+/// Leaves out what no environment can hold.
+priv fn put(move m: std.sys.EnvMap, name: str, value: str) -> std.sys.EnvMap { put_bytes(move m, name, value) }
+
+priv fn put_bytes(move m: std.sys.EnvMap, name: [u8], value: [u8]) -> std.sys.EnvMap {
+    let same = m.clone()
+    m.set_bytes(name, value) catch { std.Malformed { .. } => same }
+}
+
+priv fn begins_with_one(name: str, beginnings: [str]) -> bool {
+    for b in beginnings { if name.starts_with(b) { return true } }
+    false
+}
+
+/// The parts of `value` that have nothing to do with the workspace or the working directory, which are the same
+/// here. None if nothing is left. An absolute folder outside is the user's own choice.
+priv fn safe_value(name: str, value: str, workspace: str) -> Option<str> needs { std.sys.Fs } {
+    let windows = std.os.target() is .Windows
+    // Where zsh looks for `.zshenv`, which it reads even for `zsh -c`.
+    if name == "ZDOTDIR" { return if value == "" || is_outside(value, workspace) { .Some(value.clone()) } else { .None } }
+    let (entries, between) = if config_core.one_of(name, PERL_PATHS) {
+        (std.path.split_paths(value), if windows { ";" } else { ":" })
+    } else if windows {
+        // It has no such loader variables.
+        return .Some(value.clone())
+    } else if config_core.one_of(name, LOADER_PATHS) || name == MAC_PRELOAD {
+        (value.split(":"), ":")
+    } else if config_core.one_of(name, PRELOADS) {
+        // These can have spaces between the entries too.
+        (value.replace(" ", ":").replace("\t", ":").replace("\n", ":").split(":"), ":")
+    } else { return .Some(value.clone()) }
+    let named = config_core.one_of(name, PRELOADS)
+    let kept: Vec<str> = []
+    for e in entries { if is_outside(e, workspace) || (named && e != "" && !e.contains("/")) { kept.push(e.clone()) } }
+    if kept.is_empty() { .None } else { .Some(std.text.join(kept, between)) }
+}
+
+/// Links are followed, in the path itself and before its `..`.
+priv fn is_outside(path: str, workspace: str) -> bool needs { std.sys.Fs } {
+    std.path.is_abs_in(std.path.host_flavor(), path) && !config.is_inside(workspace, path) && !config.is_inside(workspace, config.canonicalize_physical(path))
+}

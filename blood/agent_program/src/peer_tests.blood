@@ -1,0 +1,188 @@
+/// Against small shell scripts that play the program.
+namespace agent_program
+
+/// Runs `script` with `sh`.
+priv fn sh(script: str) -> Launch needs { std.sys.Fs } fails { std.Malformed } {
+    let ours = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("OPENAI_API_KEY", "k")])?
+    Launch { name: "Test program", command: "/bin/sh", args: ["-c", script.clone()], cwd: "/", env: child_env(ours, [], Map.new(), "/work") }
+}
+
+priv const WAIT_NS: u64 = 5_000_000_000
+
+/// All that a script prints, until it ends.
+priv fn lines_of(script: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { inference.CallError, std.Malformed } {
+    let p = Program.start(sh(script)?)?
+    defer p.close()
+    let out: Vec<str> = []
+    loop {
+        match p.next(WAIT_NS)? {
+            .Line { text } => out.push(text)
+            .Nothing => {}
+            .End => return out
+        }
+    }
+}
+
+priv fn no_shell() -> bool { std.os.target() is .Windows }
+
+test "lines arrive whole" {
+    if no_shell() { return }
+    provide { std.sys.Host } {
+        assert lines_of("printf 'a'; sleep 0.1; printf 'b\\n\\n  \\nc\\r\\nd'")? == ["ab", "c\r", "d"]
+        assert lines_of("printf 'x\\377y\\n'")? == ["x\u{fffd}y"]
+        assert lines_of("echo \"$$OPENAI_API_KEY.\"")? == ["."]
+    }
+}
+
+test "a program that isn't there" {
+    provide { std.sys.Host } {
+        let launch = sh("")?
+        launch.command = "/nowhere/agent"
+        let started = try Program.start(launch)
+        match started {
+            .Ok(p) => {
+                p.close()
+                assert false
+            }
+            .Err(e) => { assert e.message.starts_with("Failed to start Test program (/nowhere/agent): ") }
+        }
+    }
+}
+
+test "more than fits in a pipe goes both ways" {
+    if no_shell() { return }
+    provide { std.sys.Host } {
+        let p = Program.start(sh("cat")?)?
+        defer p.close()
+        let long = "x"
+        for _ in 0..20 { long = "${long}${long}" }
+        p.send(long)?
+        p.send("y")?
+        let first = p.next(WAIT_NS)?
+        let second = p.next(WAIT_NS)?
+        assert first is .Line { text } && text.len() == 1 << 20
+        assert second is .Line { text } && text == "y"
+    }
+}
+
+test "what it says about errors is in the message" {
+    if no_shell() { return }
+    provide { std.sys.Host } {
+        let p = Peer.start(sh("read line; echo 'no licence' >&2; exit 3")?, true)?
+        defer p.close()
+        let got = try p.call("initialize", loose.object([]), 5_000)
+        let .Err(e) = got else { fail std.Malformed { at: 0 } }
+        assert e.message == "Test program ended before it was done. It said: no licence"
+    }
+}
+
+test "all that it started ends with it" {
+    if no_shell() { return }
+    provide { std.sys.Host } {
+        let p = Program.start(sh("trap '' TERM; sleep 60 & echo $$!; while true; do sleep 1; done")?)?
+        let pid: u64 = if (try p.next(WAIT_NS)) is .Ok(.Line { text }) { std.num.parse_u64(text) ?? 0 } else { 0 }
+        let before = std.sys.Clock.now()
+        p.close()
+        assert std.sys.Clock.now() - before < 4_000_000_000
+        assert pid > 0
+        // The system may need a moment to clear away the process it killed.
+        let gone = false
+        for _ in 0..100 {
+            if (try std.sys.Process.kill(pid, 0)) is .Err(_) {
+                gone = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert gone
+    }
+}
+
+test "calls, questions, news and noise" {
+    if no_shell() { return }
+    provide { std.sys.Host } {
+        let script = r#"
+read first; printf '%s\n' "$first" >&2
+echo 'warning: not JSON'
+echo '{"method":"started","params":{"n":1}}'
+echo '{"id":"q1","method":"item/tool/call","params":{"tool":"todo"}}'
+echo '{"id":99,"result":"nobody asked"}'
+echo '{"id":"1","result":{"ok":true}}'
+read reply; printf '%s\n' "$reply"
+echo '{"id":2,"error":{"code":-32000,"message":"busy","data":{"type":"overloaded"}}}'
+"#
+        let p = Peer.start(sh(script)?, false)?
+        defer p.close()
+        let outbox = Outbox.new(false)
+        defer outbox.close()
+        let answer = p.call("initialize", loose.object([("a", loose.text("b"))]), 5_000)?
+        assert answer.encode() == "{\"ok\":true}"
+        assert p.last_errors() == .Some("{\"id\":1,\"method\":\"initialize\",\"params\":{\"a\":\"b\"}}")
+
+        let news = p.next(outbox)?
+        assert news is .Some(.Notice { method, params }) && method == "started" && loose.count_at(params, "n") == .Some(1)
+        let question = p.next(outbox)?
+        let .Some(.Call { id, method, .. }) = question else { fail std.Malformed { at: 0 } }
+        assert method == "item/tool/call"
+        let asked = p.ask("turn/start", .Null)?
+        outbox.answer(id, loose.object([("success", loose.flag(true))]))
+        // `ask` got there first, so the script reads and returns that.
+        let echo: Option<Message> = .None
+        let failed = ""
+        for _ in 0..200 {
+            match p.next(outbox)? {
+                .Some(.Reply { id, result: .Err(e) }) => {
+                    assert id == asked && e.code == .Some("overloaded")
+                    failed = e.message.clone()
+                    break
+                }
+                .Some(m) => echo = .Some(m)
+                .None => {}
+            }
+        }
+        assert echo is .Some(.Call { method, .. }) && method == "turn/start"
+        assert failed == "busy (code=-32000, type=overloaded)"
+    }
+}
+
+test "a call that gets no answer" {
+    if no_shell() { return }
+    provide { std.sys.Host } {
+        let p = Peer.start(sh("cat >/dev/null")?, true)?
+        defer p.close()
+        let got = try p.call("ping", .Null, 100)
+        let .Err(e) = got else { fail std.Malformed { at: 0 } }
+        assert e.kind is .TimedOut && e.message == "Test program did not answer ping within 100 ms."
+    }
+}
+
+test "what others put into the outbox" {
+    if no_shell() { return }
+    provide { std.sys.Host } {
+        let p = Program.start(sh("cat")?)?
+        let peer = Peer { program: move p, versioned: true }
+        defer peer.close()
+        let outbox = Outbox.new(true)
+        defer outbox.close()
+        outbox.refuse(std.json.Value.from_u64(7), -32603, "no")
+        outbox.tell("session/cancel", loose.object([]))
+        // The script sends it back. An answer to nothing that we asked is dropped.
+        let heard: Option<Message> = .None
+        for _ in 0..200 {
+            heard = peer.next(outbox)?
+            if heard is .Some(_) { break }
+        }
+        assert heard is .Some(.Notice { method, .. }) && method == "session/cancel"
+    }
+}
+
+test "tool results for a program" {
+    let out = ToolOutput {
+        parts: [
+            .Text { text: "a" }, .Media { kind: .Image, source: .Base64 { mime_type: "image/png", data: "AA" } },
+            .Media { kind: .Image, source: .Url { url: "file:///etc/passwd", mime_type: .None } },
+        ],
+    }
+    let items = out.items({ t => loose.text(t) }, { mime, data => loose.text("${mime}:${data}") })
+    assert loose.list(items).encode() == "[\"a\",\"image/png:AA\",\"[Unsupported image tool result]\"]"
+}

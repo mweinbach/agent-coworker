@@ -1,0 +1,14 @@
+/// `agent_program`: starts another company's agent as a program and exchanges lines of JSON with it.
+///
+/// - [[child_env]] is the environment the program gets: no keys of other providers, and nothing that lets a file
+///   in the workspace run code.
+/// - [[Program]] is the running program, and [[Peer]] speaks JSON-RPC with it. One task owns both. Whoever else has
+///   something to send puts it into an [[Outbox]].
+/// - [[HostTools]] is what the program may ask Cowork for: to run a tool, to let it do something, or to ask the user.
+///
+/// Different from Rust on purpose:
+/// - No task only copies lines. The one that runs the turn reads and writes, and what others send leaves within
+///   [[PAUSE_NS]].
+/// - A line that isn't UTF-8 has its bad bytes replaced. In Rust it ends the turn.
+/// - Entries inside the workspace are taken out of search paths in the same go as the relative ones.
+namespace agent_program

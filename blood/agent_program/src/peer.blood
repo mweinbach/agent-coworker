@@ -1,0 +1,170 @@
+/// JSON-RPC with a program: both sides ask, answer and tell, one message a line.
+namespace agent_program
+
+/// A program that speaks JSON-RPC. One task owns it and calls [[Peer.next]] in a loop.
+pub linear struct Peer {
+    priv program: Program,
+    priv versioned: bool,
+    priv next_id: u64 = 1,
+    /// What we asked and has no answer yet.
+    priv open: Vec<u64> = [],
+    /// What came while [[Peer.call]] waited for its answer.
+    priv kept: Vec<Message> = [],
+}
+
+pub enum Message {
+    /// The program asks something. Answer it with [[Outbox.answer]] or [[Outbox.refuse]].
+    Call { id: std.json.Value, method: str, params: std.json.Value },
+    Notice { method: str, params: std.json.Value },
+    /// The answer to what [[Peer.ask]] sent under this number.
+    Reply { id: u64, result: Result<std.json.Value, inference.CallError> },
+}
+
+/// How long a program may take to answer, unless there is a reason to wait longer.
+pub const CALL_MS: u64 = 30_000
+
+/// `versioned` is whether messages say `"jsonrpc": "2.0"`. Codex leaves that out.
+pub fn Peer.start(launch: Launch, versioned: bool) -> Peer needs { std.sys.Process } fails { inference.CallError } {
+    Peer { program: Program.start(launch)?, versioned }
+}
+
+pub fn Peer.close(move p: Peer) needs { std.sys.Process } {
+    let Peer { program, .. } = move p
+    program.close()
+}
+
+/// Asks, and leaves the answer to [[Peer.next]]. Returns the number that it will have.
+pub fn Peer.ask(mut p: Peer, method: str, params: std.json.Value) -> u64 fails { inference.CallError } {
+    let id = p.next_id
+    p.next_id += 1
+    p.program.send(line_of(p.versioned, [("id", std.json.Value.from_u64(id)), ("method", loose.text(method)), ("params", params.clone())]))?
+    p.open.push(id)
+    id
+}
+
+pub fn Peer.tell(mut p: Peer, method: str, params: std.json.Value) fails { inference.CallError } {
+    p.program.send(line_of(p.versioned, [("method", loose.text(method)), ("params", params.clone())]))?
+}
+
+/// Asks and waits for the answer. Other messages that come first are kept for [[Peer.next]], so this isn't for a
+/// call that the program answers only after we have answered it.
+pub fn Peer.call(mut p: Peer, method: str, params: std.json.Value, timeout_ms: u64) -> std.json.Value
+    needs { std.sys.Clock } fails { inference.CallError } {
+    let id = p.ask(method, params)?
+    let until = std.sys.Clock.now() + timeout_ms * 1_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until {
+            p.forget(id)
+            fail inference.CallError.timed_out("${p.program.name} did not answer ${method} within ${timeout_ms} ms.")
+        }
+        match p.read(until - now)? {
+            .None => {}
+            .Some(.Reply { id: of, result }) => {
+                if of == id { return match result { .Ok(v) => v, .Err(e) => fail e } }
+                p.kept.push(.Reply { id: of, result })
+            }
+            .Some(m) => p.kept.push(m)
+        }
+    }
+}
+
+/// Sends what is in `outbox`, and then waits up to [[PAUSE_NS]] for a message. Fails once the program has ended.
+pub fn Peer.next(mut p: Peer, outbox: Outbox) -> Option<Message> fails { inference.CallError } {
+    p.flush(outbox)?
+    if !p.kept.is_empty() { return .Some(p.kept.remove(0) catch { NotFound {} => return .None }) }
+    p.read(PAUSE_NS)?
+}
+
+/// Sends what is in `outbox`.
+pub fn Peer.flush(mut p: Peer, outbox: Outbox) fails { inference.CallError } {
+    let lines: Vec<str> = []
+    outbox.lines.drain(mut lines)
+    for line in lines { p.program.send(line)? }
+}
+
+/// The last it said about errors, for a message to the user.
+pub fn Peer.last_errors(mut p: Peer) -> Option<str> { p.program.last_errors() }
+
+priv fn Peer.read(mut p: Peer, wait_ns: u64) -> Option<Message> fails { inference.CallError } {
+    loop {
+        match p.program.next(wait_ns)? {
+            .Nothing => return .None
+            .End => fail p.program.ended_early()
+            // Some print other text too, such as a warning. We skip that.
+            .Line { text } => if message_of(text) is .Some(m) {
+                let .Reply { id, .. } = m else { return .Some(m) }
+                if p.forget(id) { return .Some(m) }
+            }
+        }
+    }
+}
+
+/// Whether we were waiting for an answer with this number.
+priv fn Peer.forget(mut p: Peer, id: u64) -> bool {
+    let before = p.open.len()
+    p.open = p.open.filter { x => x != id }
+    p.open.len() < before
+}
+
+fn message_of(line: str) -> Option<Message> {
+    let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => return .None }
+    let params = loose.member(v, "params") ?? .Null
+    match (loose.member(v, "id"), loose.string_at(v, "method")) {
+        (.Some(id), .Some(method)) => .Some(.Call { id, method, params })
+        (.None, .Some(method)) => .Some(.Notice { method, params })
+        (.Some(id), .None) => {
+            // Ours are numbers, but some programs send them back as text.
+            let n = id.as_u64() ?? std.num.parse_u64(id.as_str() ?? "") ?? { return .None }
+            let result: Result<std.json.Value, inference.CallError> =
+                if loose.value_at(v, "error") is .Some(e) { .Err(rpc_error(e)) } else { .Ok(loose.member(v, "result") ?? .Null) }
+            .Some(.Reply { id: n, result })
+        }
+        (.None, .None) => .None
+    }
+}
+
+/// `message (code=…, type=…)`. The type is what tells errors apart, so it's the code of the error if there is one.
+priv fn rpc_error(e: std.json.Value) -> inference.CallError {
+    let code: Option<str> = if e.get_view("code") is .Some(c) { .Some(c.as_str() ?? c.encode()) } else { .None }
+    let kind: Option<str> = if e.get_view("data") is .Some(d) { loose.text_at(d, "type") } else { .None }
+    let about: Vec<str> = []
+    if code is .Some(c) { about.push("code=${c}") }
+    if kind is .Some(k) { about.push("type=${k}") }
+    let message = loose.string_at(e, "message") ?? "The program refused the request."
+    if !about.is_empty() { message.push(" (${std.text.join(about, ", ")})") }
+    inference.CallError { message, code: if kind is .Some(_) { kind } else { code } }
+}
+
+priv fn line_of(versioned: bool, members: [(str, std.json.Value)]) -> str {
+    let o = std.json.object()
+    if versioned { o.push("jsonrpc", loose.text("2.0")) }
+    for (key, value) in members { o.push(key, value) }
+    o.finish().encode()
+}
+
+/// What other tasks want to send to the program. They put it here, and the owner of the [[Peer]] sends it.
+pub linear struct Outbox {
+    priv lines: std.sync.Channel<str>,
+    priv versioned: bool,
+}
+
+/// `versioned` as for [[Peer.start]].
+pub fn Outbox.new(versioned: bool) -> Outbox { Outbox { lines: std.sync.Channel.unbounded(), versioned } }
+
+pub fn Outbox.close(move o: Outbox) {
+    let Outbox { lines, .. } = move o
+    std.sync.Channel.release(move lines)
+}
+
+/// Answers a [[Message.Call]].
+pub fn Outbox.answer(o: Outbox, id: std.json.Value, result: std.json.Value) { o.put([("id", id.clone()), ("result", result.clone())]) }
+
+/// Answers a [[Message.Call]] with an error.
+pub fn Outbox.refuse(o: Outbox, id: std.json.Value, code: i64, message: str) {
+    o.put([("id", id.clone()), ("error", loose.object([("code", std.json.Value.from_i64(code)), ("message", loose.text(message))]))])
+}
+
+pub fn Outbox.tell(o: Outbox, method: str, params: std.json.Value) { o.put([("method", loose.text(method)), ("params", params.clone())]) }
+
+priv fn Outbox.put(o: Outbox, members: [(str, std.json.Value)]) { let _ = o.lines.try_send(line_of(o.versioned, members)) }

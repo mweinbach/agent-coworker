@@ -17,6 +17,7 @@ Workspace {
         "anthropic_messages",
         "openai_responses",
         "model_http",
+        "agent_program",
         "providers",
         "live_turn",
         "windows_check",

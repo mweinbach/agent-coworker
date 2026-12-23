@@ -1,0 +1,17 @@
+/// `agent_program`: what Codex, Claude Code and Antigravity have in common. Each is a program of its own that
+/// we start for a turn and talk to in lines of JSON. Ported from `managed_runtime.rs`, `credential_proxy.rs`,
+/// `harness_mcp_bridge.rs` and `native_permission_coordinator.rs` in `crates/cowork-providers/src`.
+Package {
+    name: "agent_program"
+    src: "src"
+    caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "config_core" }
+        Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "loose" }
+        Dep { name: "protocol" }
+        Dep { name: "wire" }
+    ]
+    test_caps: [.Env]
+}

@@ -1,0 +1,5 @@
+/// `slide_older`: reads presentations from before 2007, and makes new ones of them.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace slide_older

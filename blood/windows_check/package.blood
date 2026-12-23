@@ -23,6 +23,8 @@ Package {
         Dep { name: "doc_files" }
         Dep { name: "slide_files" }
         Dep { name: "office_previews" }
+        Dep { name: "slide_motion" }
+        Dep { name: "slide_older" }
         Dep { name: "wire" }
         Dep { name: "protocol" }
         Dep { name: "protocol_schema", caps: [.Env, .Fs, .Stdio] }

@@ -16,4 +16,6 @@ priv fn check_office() {
     check_doc_files()
     check_slide_files()
     check_office_previews()
+    check_slide_motion()
+    check_slide_older()
 }

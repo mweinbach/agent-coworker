@@ -1,0 +1,5 @@
+/// `slide_motion`: effects, transitions, sounds and films of a presentation: what they do to a shape at any time, and how they are written.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace slide_motion

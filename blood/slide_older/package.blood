@@ -1,0 +1,20 @@
+/// `slide_older`: reads presentations from before 2007, and makes new ones of them.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "slide_older"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "code_pages" }
+        Dep { name: "drawing" }
+        Dep { name: "drawing_raster" }
+        Dep { name: "office_files" }
+        Dep { name: "slide_files" }
+        Dep { name: "vba_projects" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

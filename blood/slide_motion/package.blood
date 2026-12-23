@@ -1,0 +1,17 @@
+/// `slide_motion`: effects, transitions, sounds and films of a presentation: what they do to a shape at any time, and how they are written.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "slide_motion"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "drawing" }
+        Dep { name: "office_files" }
+        Dep { name: "slide_files" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

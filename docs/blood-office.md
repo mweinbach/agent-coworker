@@ -29,7 +29,8 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `office_previews` | `xlsx.rs`, `docx.rs`, `pptx.rs`, `office_edit.rs`, `office_edit/` | Done |
 | `sheet_edit`, `sheet_pivots`, `sheet_layout`, `sheet_older` | The folders of the same name in `sheets/` | 3 |
 | `doc_edit`, `doc_layout`, `doc_older`, `doc_rtf`, `doc_odt` | The folders `edit` and `session`, `layout`, `doc`, `rtf`, `odt` in `docs/`. `create` and `markdown` are in `doc_edit` | 3 |
-| `slide_edit`, `slide_layout`, `slide_motion`, `slide_older` | `slides/edit` and `create`; `draw`, `chart`, `paint`, `text`, `table`, `words` and `check`; `motion`, `morph`, `stage` and `letters`; `ppt` | 3 |
+| `slide_edit` (after `slide_layout` and `slide_motion`), `slide_layout`, `slide_motion`, `slide_older` | `slides/edit` and `create`; `draw`, `chart`, `paint`, `text`, `table`, `words` and `check`; `motion`; `ppt` | 3 |
+| `slide_shows` | `slides/stage`, `letters`, `morph`, and what `motion/describe` draws: a show as finished pictures that move | 4 |
 | `sheet_macros` | `sheets/vba/excel`, `forms`, `book`, `run`, `session`, `guard` | 4 |
 | `documents`, `presentations`, `workbooks` | What joins the packages of one kind of file, for all its formats: `mod`, `read`, `plain` and `convert` in `docs/`; `mod` and `read` in `slides/`; `mod` and `convert` in `sheets/` | 4 |
 | `spreadsheet_files` | `spreadsheet.rs`, `spreadsheet_staging.rs`: the files of the grid in the app, with versions and checks (`caps: [.Fs]`) | 4 |

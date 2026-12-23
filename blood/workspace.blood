@@ -69,6 +69,8 @@ Workspace {
         "doc_older",
         "doc_rtf",
         "doc_odt",
+        "sheet_files",
+        "sheet_layout",
         "windows_check",
         "vendor/psychoscript/blood/psychoscript",
         "pkg/*",

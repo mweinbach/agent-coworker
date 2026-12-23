@@ -26,11 +26,11 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `sheet_parts` | `sheets/`: `styles`, `charts`, `shapes`, `notes`, `protection`, `filter`, what `drawings` reads, `csv`, `text`, `describe`, `find`, and small helpers for all others (`format_number`, `split_range`, `escape_text`, `theme_xml`) | Done |
 | `sheet_pivots` | `sheets/pivot/` | 2 |
 | `sheet_older` | `sheets/older/*.rs` (what the older formats share, with a new `.xlsx` as the result) and `older/xlsb/` | 2 |
-| `sheet_files` (after `sheet_parts` and `sheet_pivots`) | `sheets/`: `xlsx`, `sheet_xml`, `read_cells`, `write`, `looks`, `chart_data`, `slicers/`, and `vba/buttons.rs` | 3 |
+| `sheet_files` (after `sheet_parts` and `sheet_pivots`) | `sheets/`: `xlsx`, `sheet_xml`, `read_cells`, `write`, `chart_data`, `slicers/`, and `vba/buttons.rs` | 3 |
 | `doc_files` | `docs/`: `wml`, `content`, `document`, `props`, `styles`, `numbering`, `theme`, `look`, `reading`, `shared`, `macros` | Done |
 | `slide_files` | `slides/`: `deck`, `theme`, `themes`, `geometry`, `number`, `macros`, and what `text`, `table`, `paint`, `words`, `chart` and `draw` read from a file before they draw it | Done |
 | `office_previews` | `xlsx.rs`, `docx.rs`, `pptx.rs`, `office_edit.rs`, `office_edit/` | Done |
-| `sheet_edit` (with `session` and `text_file`), `sheet_layout` (with `html`), `sheet_xls`, `sheet_ods` (both after `sheet_older`) | The folders of the same name in `sheets/`, and `older/xls/`, `older/ods/` | 3 |
+| `sheet_edit` (with `session` and `text_file`), `sheet_layout` (with `looks` and `html`), `sheet_xls`, `sheet_ods` (both after `sheet_older`) | The folders of the same name in `sheets/`, and `older/xls/`, `older/ods/` | 3 |
 | `markdown` | What `pulldown-cmark` does: CommonMark with tables, strikethrough and task lists, as events | Done |
 | `doc_edit`, `doc_layout`, `doc_older`, `doc_rtf`, `doc_odt` | The folders `edit`, `layout`, `doc`, `rtf`, `odt` in `docs/`. `create` and `markdown` are in `doc_edit` | 3 |
 | `doc_session` (after `doc_edit` and `doc_layout`) | The folder `session` in `docs/`: a document that is open in the app, with its caret, selection and undo | 4 |

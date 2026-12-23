@@ -30,4 +30,6 @@ priv fn check_office() {
     check_doc_older()
     check_doc_rtf()
     check_doc_odt()
+    check_sheet_files()
+    check_sheet_layout()
 }

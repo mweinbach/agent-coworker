@@ -1,0 +1,5 @@
+/// `sheet_layout`: draws sheets: cells with the looks that rules, tables and pivot tables give them, charts, shapes and slicers, as pictures and as HTML.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace sheet_layout

@@ -1,0 +1,24 @@
+/// `sheet_layout`: draws sheets: cells with the looks that rules, tables and pivot tables give them, charts, shapes and slicers, as pictures and as HTML.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "sheet_layout"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "drawing" }
+        Dep { name: "drawing_fonts" }
+        Dep { name: "drawing_text" }
+        Dep { name: "drawing_raster" }
+        Dep { name: "drawing_pictures" }
+        Dep { name: "slide_files" }
+        Dep { name: "sheet_model" }
+        Dep { name: "sheet_formulas" }
+        Dep { name: "sheet_parts" }
+        Dep { name: "sheet_pivots" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

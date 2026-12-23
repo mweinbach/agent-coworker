@@ -37,6 +37,8 @@ Package {
         Dep { name: "doc_older" }
         Dep { name: "doc_rtf" }
         Dep { name: "doc_odt" }
+        Dep { name: "sheet_files" }
+        Dep { name: "sheet_layout" }
         Dep { name: "wire" }
         Dep { name: "protocol" }
         Dep { name: "protocol_schema", caps: [.Env, .Fs, .Stdio] }

@@ -1,0 +1,5 @@
+/// `sheet_files`: reads workbooks from .xlsx files, keeps what it doesn't know, and writes the parts that changed.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace sheet_files

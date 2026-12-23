@@ -70,9 +70,6 @@ test "the broker puts the key in" {
         assert text_of(got[1]) == "200 /v1/messages?\nx-api-key=real\nhi"
         assert text_of(got[2]).starts_with("529 /v1/busy?")
 
-        let login = through(.ClaudeLogin { token: secret("real") }, [ask("BROKER/messages", [("authorization", "Bearer TOKEN")])])?
-        assert text_of(login[0]) == "200 /v1/messages?\nauthorization=Bearer real\nhi"
-
         let gemini = through(.Gemini { key: secret("real") }, [
             ask("BROKER/models/a:generate?alt=sse&key=TOKEN&x=1", []), ask("BROKER/models?k%65y=TOKEN", [("x-goog-api-key", "TOKEN")]),
         ])?

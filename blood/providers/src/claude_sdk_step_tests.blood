@@ -58,8 +58,8 @@ priv fn claude_request() -> inference.StepRequest {
     }
 }
 
-/// Runs `script` as Claude Code. Anthropic gives `answers`. The turn is stopped once the script writes `stop`.
-priv fn claude_run(script: str, asked: inference.StepRequest, login: Option<agent_runtimes.ClaudeLogin>, answers: Vec<str>) -> ClaudeRun
+/// Runs `script` as Claude Code. `profile` is `CLAUDE_CONFIG_DIR` in our own environment. Anthropic gives `answers`. The turn is stopped once the script writes `stop`.
+priv fn claude_run(script: str, asked: inference.StepRequest, profile: Option<str>, answers: Vec<str>) -> ClaudeRun
     needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks }
     fails { std.sys.IoError, wire.Invalid, std.json.Bad, std.Malformed } {
     let log = std.r#test.TempDir.with_prefix("claude-log")?
@@ -74,8 +74,10 @@ priv fn claude_run(script: str, asked: inference.StepRequest, login: Option<agen
     let request = asked.clone()
     if request.base_url.is_none() { request.base_url = .Some("http://127.0.0.1:${port}") }
     let how = ClaudeCode {
-        command: "/bin/sh", args: ["-c", "${BEGIN}${script}", log.path().clone()], cwd: log.path().clone(), home: home.path().clone(), login: login.clone(), version: "1",
-        env: std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("ANTHROPIC_API_KEY", "outer"), ("NO_PROXY", "corp.example")])?,
+        command: "/bin/sh", args: ["-c", "${BEGIN}${script}", log.path().clone()], cwd: log.path().clone(), home: home.path().clone(), version: "1",
+        env: std.sys.EnvMap.from([
+            ("PATH", "/usr/bin:/bin"), ("ANTHROPIC_API_KEY", "outer"), ("CLAUDE_CODE_OAUTH_TOKEN", "outer"), ("NO_PROXY", "corp.example"), ("CLAUDE_CONFIG_DIR", profile.clone() ?? ""),
+        ])?,
     }
     let sent = std.sync.Shared.new_mutex<Vec<str>>([])
     let stop = config.join(log.path(), "stop")
@@ -158,20 +160,24 @@ test "Claude Code reaches Anthropic with the key, which it doesn't have" {
     if no_shell() { return }
     provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
         let script = r#"
-if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then auth="Authorization: Bearer $CLAUDE_CODE_OAUTH_TOKEN"; else auth="x-api-key: $ANTHROPIC_API_KEY"; fi
-say m1 "$(curl -s -m 10 "$ANTHROPIC_BASE_URL/v1/messages?beta=true" -H "$auth" -d '{}')"
+say m1 "$(curl -s -m 10 "$ANTHROPIC_BASE_URL/v1/messages?beta=true" -H "x-api-key: $ANTHROPIC_API_KEY" -d '{}')"
 finish
 "#
         let t = claude_run(script, claude_request(), .None, [FROM_ANTHROPIC])?
         assert t.error() == "" && t.sent == ["text plenty", "all plenty"]
         assert t.requests.len() == 1 && t.requests[0].starts_with("POST /v1/messages?beta=true ")
         assert std.text.ascii_lower_str(t.requests[0]).contains("x-api-key: ${KEY}\r\n")
+    }
+}
 
+test "the token of a Claude subscription is refused before anything starts" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
         let request = claude_request()
         request.api_key = .Some(" sk-ant-oat01-real ")
-        let login = claude_run(script, request, .None, [FROM_ANTHROPIC])?
-        assert login.error() == "" && std.text.ascii_lower_str(login.requests[0]).contains("authorization: bearer sk-ant-oat01-real\r\n")
-        assert !login.file("args0").contains("--bare") && !login.file("env0").contains("oat01-real")
+        let t = claude_run("say m1 Hi; finish", request, .None, [])?
+        assert t.error().contains("run `claude` in a terminal and sign in there") && !t.error().contains("oat01")
+        assert t.files.is_empty() && t.requests.is_empty() && t.left.is_empty()
     }
 }
 
@@ -180,19 +186,40 @@ test "the user's own sign-in" {
     provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
         let request = claude_request()
         request.api_key = .None
-        let profiles: Vec<Option<str>> = [.None, .Some("/work/profile")]
+        let profiles: Vec<Option<str>> = [.None, .Some("/their/profile")]
         for profile in profiles {
-            let t = claude_run("say m1 Hi; finish", request, .Some(agent_runtimes.ClaudeLogin { profile: profile.clone() }), [])?
+            let t = claude_run("say m1 Hi; echo \"$$prompt\" > \"$$log/prompt\"; finish", request, profile, [])?
             assert t.error() == ""
             let env = t.file("env0")
-            assert !env.contains("ANTHROPIC_") && !env.contains("MANAGED_BY_HOST")
+            assert !env.contains("ANTHROPIC_") && !env.contains("MANAGED_BY_HOST") && !env.contains("OAUTH") && !env.contains("outer")
             assert if profile is .Some(p) { env.contains("CLAUDE_CONFIG_DIR=${p}\n") } else { !env.contains("CLAUDE_CONFIG_DIR") }
             assert t.file("args0").contains("--setting-sources\n\n") && !t.file("args0").contains("--bare")
             // Our own files don't go into the user's folder.
-            assert t.left.is_empty()
+            assert t.file("prompt").starts_with("${t.home}/") && t.left.is_empty()
         }
         request.api_key = .Some(KEY)
-        assert claude_run("say m1 Hi; finish", request, .Some(agent_runtimes.ClaudeLogin {}), [])?.file("env0").contains("ANTHROPIC_API_KEY=sk-ant-api03-cowork-proxy-")
+        let env = claude_run("say m1 Hi; finish", request, .Some("/their/profile"), [])?.file("env0")
+        assert env.contains("ANTHROPIC_API_KEY=sk-ant-api03-cowork-proxy-") && !env.contains("/their/profile")
+    }
+}
+
+test "nobody has signed in with Claude Code" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        // What Claude Code 2.1.330 says then.
+        let script = r#"
+put '{"type":"assistant","error":"authentication_failed","message":{"id":"m1","model":"<synthetic>","content":[{"type":"text","text":"Not logged in · Please run /login"}]}}'
+put '{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login"}'
+"#
+        let request = claude_request()
+        request.api_key = .None
+        let t = claude_run(script, request, .None, [])?
+        assert t.error().starts_with("Nobody has signed in with Claude Code. Run `claude` in a terminal and sign in there, or add an API key.")
+        assert t.error().contains("If there is no `claude`, run `/bin/sh`.") && t.error().ends_with("Not logged in · Please run /login")
+        assert t.sent.is_empty() && !t.files.contains("args1")
+        // With a key it's the key that is wrong.
+        let wrong = claude_run("put '{\"type\":\"result\",\"is_error\":true,\"result\":\"Invalid API key\",\"api_error_status\":401}'", claude_request(), .None, [])?
+        assert wrong.error() == "Invalid API key"
     }
 }
 

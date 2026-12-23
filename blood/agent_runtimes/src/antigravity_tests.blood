@@ -147,6 +147,7 @@ test "Antigravity isn't for musl, and an override needs nothing" {
 }
 
 test "Claude Code has to be the one release" {
+    provide { std.sys.Host } { if has_own("claude") { return } }
     provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
         provide { model_http.SystemTls, model_http.KeptConnections } {
             let t = std.r#test.TempDir.with_prefix("runtimes")?
@@ -156,25 +157,25 @@ test "Claude Code has to be the one release" {
             let path = "/${version}/${setup.target.claude_key()}/${setup.target.program_name("claude")}"
             let (got, seen) = with_server({ _b => [page(path, "another program")] }, { base =>
                 let env = std.sys.EnvMap.from([("COWORK_CLAUDE_RELEASE_BASE_URL", "${base}/")]) ?? std.sys.EnvMap.empty()
-                try ready_claude(setup, env)
+                try ready_claude(setup, env, [], mut KnownVersions.none())
             })?
             let .Err(e) = got else { fail std.Malformed { at: 0 } }
             assert seen == [path] && e.message.contains("Claude SDK failed SHA-256 checksum verification")
-            let none = claude_status(setup, std.sys.EnvMap.empty())
+            let none = claude_status(setup, std.sys.EnvMap.empty(), [], mut KnownVersions.none())
             assert !none.available && none.pin_matches_current == .Some(false) && none.pinned_version == .Some(version.clone())
             assert none.message == "Cowork-managed Claude SDK runtime ${version} has not been downloaded yet. Cowork will download and verify it before the first turn."
             // As Rust left it.
             let s = claude_store(setup)
             put_program(s.current_path(), "older")?
-            assert claude_status(setup, std.sys.EnvMap.empty()).message == "Using Cowork-managed Claude SDK runtime (unknown version)."
+            assert claude_status(setup, std.sys.EnvMap.empty(), [], mut KnownVersions.none()).message == "Using Cowork-managed Claude SDK runtime (unknown version)."
             config.write_text_atomic("${s.current_path()}.version", "2.0.0\n", .None)?
-            let older = claude_status(setup, std.sys.EnvMap.empty())
+            let older = claude_status(setup, std.sys.EnvMap.empty(), [], mut KnownVersions.none())
             assert older.version == .Some("2.0.0") && older.pin_matches_current == .Some(false)
             put_program(s.version_path(version), "whole")?
-            let r = ready_claude(setup, std.sys.EnvMap.empty())?
+            let r = ready_claude(setup, std.sys.EnvMap.empty(), [], mut KnownVersions.none())?
             assert text_of(r.command) == "whole" && r.version == .Some(version.clone())
             let own = std.sys.EnvMap.from([("COWORK_CLAUDE_SDK_COMMAND", " /x/claude ")])?
-            assert ready_claude(setup, own)?.command == "/x/claude" && update_claude(setup, own, true)?.message == "Using overridden Claude SDK binary at /x/claude."
+            assert ready_claude(setup, own, [], mut KnownVersions.none())?.command == "/x/claude" && update_claude(setup, own, [], mut KnownVersions.none(), true)?.message == "Using overridden Claude SDK binary at /x/claude."
         }
     }
 }

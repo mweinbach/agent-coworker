@@ -7,12 +7,6 @@ priv const CODEX_ARGS: [str; 3] = ["app-server", "--listen", "stdio://"]
 priv const CODEX_MISSING_WINDOWS: str = "System Codex CLI was not found. Install it with `powershell -ExecutionPolicy ByPass -c \"irm https://chatgpt.com/codex/install.ps1 | iex\"` or `npm install -g @openai/codex`, then ensure `codex` is on PATH (or set COWORK_CODEX_APP_SERVER_BIN)."
 priv const CODEX_MISSING: str = "System Codex CLI was not found. Install it with `curl -fsSL https://chatgpt.com/codex/install.sh | sh`, `npm install -g @openai/codex`, or `brew install --cask codex`, then ensure `codex` is on PATH (or set COWORK_CODEX_APP_SERVER_BIN)."
 
-/// Where installers put it below the user's home.
-priv const CODEX_HOME_DIRS: [str; 10] = [
-    ".local/bin", ".codex/packages/standalone/current/bin", ".bun/bin", ".npm-global/bin", ".volta/bin", ".cargo/bin", ".local/share/mise/shims", ".asdf/shims",
-    "Library/pnpm", ".local/share/pnpm",
-]
-
 priv const CODEX_APP: str = "Applications/Codex.app/Contents/Resources/codex"
 
 /// The Codex to run for a turn. `roots` are the workspaces.
@@ -46,18 +40,8 @@ priv fn find_codex(setup: Setup, env: std.sys.EnvMap, roots: [str], mut known: K
 
 /// Where Codex may be, the best places first.
 priv fn codex_places(target: agent_releases.Target, env: std.sys.EnvMap, off_limits: [str]) -> Vec<str> needs { std.sys.Fs } {
-    let dirs = path_dirs(env, off_limits)
-    if dir_in(env, "PNPM_HOME") is .Some(d) { dirs.push(d) }
-    let home = user_home(env)
-    if home is .Some(h) {
-        for d in CODEX_HOME_DIRS { dirs.push(config.join(h, d)) }
-        if target.is_windows() { dirs.push(config.join(h, "scoop/shims")) }
-        for d in nvm_dirs(h) { dirs.push(d.clone()) }
-    }
-    if target.is_windows() {
-        if dir_in(env, "APPDATA") is .Some(d) { dirs.push(config.join(d, "npm")) }
-        if dir_in(env, "LOCALAPPDATA") is .Some(d) { for sub in ["Programs/codex", "codex/bin", "pnpm"] { dirs.push(config.join(d, sub)) } }
-    } else { for d in SYSTEM_DIRS { dirs.push(d.clone()) } }
+    let dirs = program_dirs(target, env, off_limits, [".codex/packages/standalone/current/bin"])
+    if target.is_windows() { if dir_in(env, "LOCALAPPDATA") is .Some(d) { for sub in ["Programs/codex", "codex/bin"] { dirs.push(config.join(d, sub)) } } }
     let out: Vec<str> = []
     for d in dirs {
         if target.is_windows() {
@@ -67,22 +51,10 @@ priv fn codex_places(target: agent_releases.Target, env: std.sys.EnvMap, off_lim
     }
     if target.platform is .MacOs {
         out.push("/${CODEX_APP}")
-        if home is .Some(h) { out.push(config.join(h, CODEX_APP)) }
+        if user_home(env) is .Some(h) { out.push(config.join(h, CODEX_APP)) }
     }
     out
 }
-
-/// The programs of each Node that nvm installed, the newest first.
-priv fn nvm_dirs(home: str) -> Vec<str> needs { std.sys.Fs } {
-    let root = config.join(home, ".nvm/versions/node")
-    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return [] }
-    let names: Vec<str> = []
-    for e in entries { if e.kind is .Dir { names.push(e.name.clone()) } }
-    names.sort_by { a, b => agent_releases.compare_versions(without_v(b), without_v(a)) }
-    [config.join(root, "${n}/bin") for n in names]
-}
-
-priv fn without_v(name: str) -> str { if name.starts_with("v") { name[1..].clone() } else { name.clone() } }
 
 /// What npm puts on `PATH` is a script for Node, and an app that didn't start from a shell may not find Node. This is
 /// the program that the script would start.

@@ -64,13 +64,16 @@ pub fn is_older(installed: str, latest: str) -> bool {
 }
 
 /// The version that Codex printed. None if it isn't Codex that printed it.
-pub fn codex_version_in(printed: str) -> Option<str> {
-    if !std.text.ascii_lower_str(printed).contains("codex") { return .None }
-    for word in words_of(printed) { if codex_version(word) is .Some(v) { return .Some(v) } }
+pub fn codex_version_in(printed: str) -> Option<str> { version_from("codex", printed) }
+
+/// The first version in `printed`, if that has the program's `name` too.
+fn version_from(name: str, printed: str) -> Option<str> {
+    if !std.text.ascii_lower_str(printed).contains(name) { return .None }
+    for word in words_of(printed) { if whole_version(word) is .Some(v) { return .Some(v) } }
     .None
 }
 
-priv fn codex_version(word: str) -> Option<str> {
+priv fn whole_version(word: str) -> Option<str> {
     let v = without_start(without_start(word, "rust-v"), "v")
     let end = v.len()
     while end > 0 && !is_alphanumeric(v.byte(end - 1)) { end = v.floor_char_boundary(end - 1) }

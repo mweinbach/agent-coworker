@@ -6,8 +6,6 @@ namespace agent_program
 pub enum ProviderKey {
     /// For Anthropic, in `x-api-key`.
     Anthropic { key: std.Redacted<str> },
-    /// The token of a Claude account, in `Authorization`.
-    ClaudeLogin { token: std.Redacted<str> },
     /// For Google, in `x-goog-api-key`.
     Gemini { key: std.Redacted<str> },
 }
@@ -37,7 +35,6 @@ pub fn KeyBroker.open(base: str, key: ProviderKey, proxies: model_http.ProxySett
     // The programs check that a key looks like one.
     let token = match key {
         .Anthropic { .. } => "sk-ant-api03-cowork-proxy-${secret}"
-        .ClaudeLogin { .. } => "sk-ant-oat01-cowork-proxy-${secret}"
         .Gemini { .. } => "AIzaSyCoworkProxy${secret[0..48]}"
     }
     let server = model_http.Loopback.open()?
@@ -86,7 +83,7 @@ priv fn KeyBroker.handle(b: KeyBroker, mut c: model_http.Caller)
 /// Whether the program sent our token, in one of the places where the provider would look for the key.
 priv fn KeyBroker.knows(b: KeyBroker, asked: model_http.Asked) -> bool {
     match b.key {
-        .Anthropic { .. } | .ClaudeLogin { .. } => is_secret(asked.header("x-api-key"), b.token) || is_secret(asked.bearer(), b.token)
+        .Anthropic { .. } => is_secret(asked.header("x-api-key"), b.token) || is_secret(asked.bearer(), b.token)
         .Gemini { .. } => is_secret(asked.header("x-goog-api-key"), b.token) || is_secret((try std.url.query_param(asked.query ?? "", "key")).ok(), b.token)
     }
 }
@@ -106,7 +103,6 @@ priv fn KeyBroker.headers_for(b: KeyBroker, asked: model_http.Asked) -> Map<str,
     }
     match b.key {
         .Anthropic { key } => out.insert("x-api-key", key.expose().to_owned())
-        .ClaudeLogin { token } => out.insert("authorization", "Bearer ${token.expose()}")
         .Gemini { key } => out.insert("x-goog-api-key", key.expose().to_owned())
     }
     out

@@ -1,11 +1,12 @@
 /// `agent_runtimes`: downloads, installs and finds the agent programs.
 ///
-/// - Claude Code: Cowork installs one release, whose checksums are in `agent_releases`. See [[ready_claude]].
+/// - Claude Code: one that the user installed, or else the one release whose checksums are in `agent_releases`. See
+///   [[ready_claude]].
 /// - Antigravity: one that the user installed, or else the latest from Google. See [[ready_antigravity]].
 /// - Codex: only one that the user installed. See [[ready_codex]].
 ///
 /// `ready_*` gives what `agent_program.Launch` needs to start the program, and `*_env` gives the environment that
-/// keeps it away from the user's own login. `*_status` and `update_*` are for the settings. Everything a function
+/// keeps it away from the user's own login. Only Claude Code uses that login, if there is no API key. `*_status` and `update_*` are for the settings. Everything a function
 /// needs to know is in [[Setup]] or its other parameters. What a program said about its version is in
 /// [[KnownVersions]], which the caller keeps.
 ///
@@ -19,6 +20,11 @@
 /// Different from Rust on purpose:
 /// - One install at a time for each program, over all processes. Who waited finds the program there and doesn't
 ///   download it again. Rust only does that within one process.
+/// - Claude Code that the user installed is used if it's at least as new as the release that Cowork would install, for
+///   every turn. Rust only looks for it to use the user's sign-in, and takes any version.
+/// - Without an API key, Claude Code always gets the user's own profile. Rust first asks it whether anybody has signed
+///   in, and gives it Cowork's profile if not. A `CLAUDE_CONFIG_DIR` that is relative or in the workspace is an error.
+/// - Cowork's server has an API key behind it, never the token of a Claude subscription.
 /// - A download may have 1 GiB, not 512 MiB.
 /// - What an install that was killed left behind is removed by the next one.
 /// - A version of Antigravity that the user asks for is used even if a newer one is there, and without asking Google

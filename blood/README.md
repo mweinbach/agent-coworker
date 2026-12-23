@@ -50,7 +50,7 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `model_http/` | `model_http` | `crates/cowork-providers/src/sse.rs` | Done. Sends a request over HTTP or HTTPS, through a proxy if there is one, reads the events of the answer, and keeps the connection for the next request. Uses Apple's TLS on macOS, through the C code in `src/c/`, and Blood's elsewhere |
 | `agent_program/` | `agent_program` | `crates/cowork-providers/src/`: `managed_runtime.rs`, `harness_mcp_bridge.rs`, `credential_proxy.rs`, `native_permission_coordinator.rs` | Done. Starts another company's agent as a program, without our keys in its environment, and speaks JSON-RPC with it. Offers it Cowork's tools as an MCP server, and keeps the provider's key from it with a small proxy |
 | `agent_releases/` | `agent_releases` | `crates/cowork-providers/src/`: `managed_runtime.rs`, `claude_sdk/installer.rs`, `antigravity_acp/installer.rs`, `codex_app_server/isolation.rs` | Done (`caps: []`). Which releases of the agent programs Cowork runs, and what it checks before it does |
-| `agent_runtimes/` | `agent_runtimes` | The same files | Done. Downloads Claude Code and Antigravity, finds the Codex or Antigravity that the user installed, and keeps all of them away from the user's own logins |
+| `agent_runtimes/` | `agent_runtimes` | The same files | Done. Finds the Codex, Antigravity or Claude Code that the user installed, downloads the last two if they aren't there, and keeps them away from the user's own logins. Only Claude Code uses the user's, if there is no API key |
 | `antigravity_acp/` | `antigravity_acp` | `crates/cowork-providers/src/antigravity_acp/mod.rs` | Done (`caps: [.Clock, .Random]`). What we and Antigravity's `agy` say to each other: sessions, models, tool events and permissions. No network or processes |
 | `claude_sdk/` | `claude_sdk` | `crates/cowork-providers/src/claude_sdk/mod.rs` | Done. What we and Claude Code say to each other: arguments, events, permissions, sessions and usage. No network or processes |
 | `codex_app_server/` | `codex_app_server` | `crates/cowork-providers/src/codex_app_server/`, without `isolation.rs` | Done. What we and Codex's app server say to each other: threads, turns, the sandbox, approvals, tool activity and connectors. No network or processes |
@@ -114,7 +114,7 @@ blood run live_turn.main -- together moonshotai/Kimi-K2.5
 
 Add a question of your own as a third argument. Set `COWORK_LIVE_BASE_URL` to send it to another address, such as a model server on your own computer.
 
-Antigravity and Claude Code are programs. Give them an empty folder in `COWORK_LIVE_HOME`, where they are installed, keep their settings and work. `COWORK_CLAUDE_SDK_COMMAND` and `COWORK_ANTIGRAVITY_ACP_COMMAND` name a program that you have already:
+Antigravity and Claude Code are programs. Give them an empty folder in `COWORK_LIVE_HOME`, where they keep their settings and work. They are installed there too, unless you have them already. `COWORK_CLAUDE_SDK_COMMAND` and `COWORK_ANTIGRAVITY_ACP_COMMAND` name another program. Without `ANTHROPIC_API_KEY`, Claude Code uses your own sign-in and your subscription:
 
 ```sh
 COWORK_LIVE_HOME=$(mktemp -d) blood run live_turn.main -- claude-sdk claude-opus-4-8

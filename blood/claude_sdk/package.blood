@@ -10,7 +10,6 @@ Package {
     test_caps: [.Env, .Tty]
     deps: [
         Dep { name: "agent_program", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
-        Dep { name: "agent_releases" }
         Dep { name: "config_core" }
         Dep { name: "inference", caps: [.Clock, .Random] }
         Dep { name: "loose" }

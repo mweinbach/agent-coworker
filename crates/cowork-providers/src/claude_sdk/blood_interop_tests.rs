@@ -78,11 +78,12 @@ fn starts() -> Value {
         "minimal", "light", " Low ", "medium", "high", "XHIGH", "max", "none", "off", "dynamic",
         "odd", "",
     ] {
-        inputs.push(json!({"options": {"claude-sdk": {"reasoningEffort": effort}}}));
-        inputs.push(json!({"options": {"effort": effort}}));
+        inputs.push(json!({"own": true, "options": {"claude-sdk": {"reasoningEffort": effort}}}));
+        inputs.push(json!({"own": true, "options": {"effort": effort}}));
     }
-    inputs.push(json!({"options": {"claude-sdk": {"effort": "low"}, "effort": "high"}}));
-    inputs.push(json!({"options": {"claude-sdk": {"reasoningEffort": 3}}}));
+    inputs
+        .push(json!({"own": true, "options": {"claude-sdk": {"effort": "low"}, "effort": "high"}}));
+    inputs.push(json!({"own": true, "options": {"claude-sdk": {"reasoningEffort": 3}}}));
     for key in [
         json!("sk-ant-api03-x"),
         json!(" sk-ant-oat01-x "),
@@ -99,7 +100,7 @@ fn starts() -> Value {
     for allowed in allowlists() {
         for off in [false, true] {
             inputs.push(
-                json!({"allowed": allowed, "options": {TOOLS_OFF: off}, "servers": "/p/mcp.json"}),
+                json!({"own": true, "allowed": allowed, "options": {TOOLS_OFF: off}, "servers": "/p/mcp.json"}),
             );
         }
     }

@@ -8,7 +8,7 @@ fn anthropic_step(
     fails { inference.CallError } {
     let .Some(key) = key_for(spec, request, "x-api-key")? else { fail no_key(spec) }
     if anthropic_messages.is_subscription_token(key) {
-        fail inference.CallError { message: "This is the token of a Claude subscription, which Anthropic allows only in its own apps. Use an API key from the Claude Console." }
+        fail inference.CallError { message: "This is the token of a Claude subscription, which Anthropic allows only in its own apps. Use an API key from the Claude Console, or the provider Claude SDK, which uses your sign-in with Claude Code." }
     }
     let known: Option<config_core.ModelsDevModel> = if catalog.model(spec, request.model) is .Some(m) { .Some(m.to_owned()) } else { .None }
     let limits = anthropic_messages.Limits.of(request.model, known)

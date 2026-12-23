@@ -6,25 +6,17 @@ namespace agent_runtimes
 pub struct ProxyLogin {
     pub base_url: str,
     pub token: str,
-    /// Anthropic only: the real one is a login token and not an API key.
-    pub is_login_token: bool = false,
 }
 
-/// A login that the user made with Claude Code itself. Claude Code keeps it, and we never see it.
-pub struct ClaudeLogin {
-    /// The folder with its settings and login, if it isn't the usual `~/.claude`.
-    pub profile: Option<str> = .None,
-}
-
-/// What a turn with Claude Code needs. With neither login it has none.
+/// What a turn with Claude Code needs.
 pub struct ClaudeOptions {
+    /// If there is an API key. Without one, the user has signed in with Claude Code itself. It keeps that login, and we
+    /// never see it.
     pub proxy: Option<ProxyLogin> = .None,
-    /// Then it uses the user's folder, not ours.
-    pub own: Option<ClaudeLogin> = .None,
     pub never_thinks: bool = false,
 }
 
-/// Where Claude Code keeps its login and settings, in place of `~/.claude`.
+/// Where Claude Code keeps its settings and sessions if there is an API key, in place of `~/.claude`.
 pub fn claude_home(home: str) -> str { config.join(home, "auth/claude-sdk") }
 
 /// Where Codex keeps its login and settings, in place of `~/.codex`.
@@ -35,25 +27,26 @@ pub fn antigravity_home(home: str) -> str { config.join(home, "auth/antigravity-
 /// What `agy --gemini-dir` gets, in place of `~/.gemini`. No variable can name it.
 pub fn gemini_dir(home: str) -> str { config.join(antigravity_home(home), "gemini") }
 
-/// The environment for Claude Code, made from `ours`. `home` is `~/.cowork`.
+/// The environment for Claude Code, made from `ours`. `home` is `~/.cowork`. Without an API key, Claude Code uses the
+/// user's own folder: the usual one, or the one that `CLAUDE_CONFIG_DIR` names in `ours`. We never look into it.
 pub fn claude_env(home: str, ours: std.sys.EnvMap, options: ClaudeOptions, workspace: str) -> std.sys.EnvMap needs { std.sys.Fs } fails { inference.CallError } {
     let set: Map<str, str> = Map.new()
-    if options.own is .Some(o) {
-        if o.profile is .Some(dir) { set.insert("CLAUDE_CONFIG_DIR", dir.clone()) }
-    } else {
-        create_home(claude_home(home))?
-        set.insert("CLAUDE_CONFIG_DIR", claude_home(home))
-    }
     // A subagent in the background could go on after the turn, and nobody would hear from it.
     for name in ["DISABLE_AUTOUPDATER", "DISABLE_TELEMETRY", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] {
         set.insert(name.clone(), "1")
     }
     if options.never_thinks { set.insert("MAX_THINKING_TOKENS", "0") }
     if options.proxy is .Some(l) {
+        create_home(claude_home(home))?
+        set.insert("CLAUDE_CONFIG_DIR", claude_home(home))
         // Or the settings in a workspace could send the program to another server.
         set.insert("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1")
         set.insert("ANTHROPIC_BASE_URL", l.base_url.clone())
-        set.insert(if l.is_login_token { "CLAUDE_CODE_OAUTH_TOKEN" } else { "ANTHROPIC_API_KEY" }, l.token.clone())
+        set.insert("ANTHROPIC_API_KEY", l.token.clone())
+    } else if config_core.non_empty(ours.get("CLAUDE_CONFIG_DIR") ?? "") is .Some(own) {
+        // A repository could have its own, with the login of somebody else.
+        if dir_in(ours, "CLAUDE_CONFIG_DIR").is_none() || is_in_any(own, [workspace.clone()]) { fail failed("CLAUDE_CONFIG_DIR must be an absolute path outside of the workspace.") }
+        set.insert("CLAUDE_CONFIG_DIR", own)
     }
     // Cowork's tools are on this computer too.
     go_directly(mut set, ours)

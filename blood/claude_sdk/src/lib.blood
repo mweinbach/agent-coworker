@@ -8,7 +8,12 @@
 ///
 /// `--input-format stream-json` with `--permission-prompt-tool stdio` is what Anthropic's own Agent SDK uses.
 ///
+/// Without an API key, Claude Code uses the sign-in that the user made with it. We never see that one.
+///
 /// Different from Rust on purpose:
+/// - The token of a Claude subscription is no API key, and `providers` refuses it. Anthropic allows people to sign in
+///   with Claude Code itself, but no other product may take their tokens, see
+///   https://code.claude.com/docs/en/legal-and-compliance. Rust passes such a token on.
 /// - `AskUserQuestion` reaches the user, and Claude gets the answers. Rust approves the call without any, and Claude
 ///   reads that the user didn't answer.
 /// - Subagents don't run in the background. A turn ends with Claude Code's first result, and what a subagent says

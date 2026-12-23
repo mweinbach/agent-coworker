@@ -1,16 +1,15 @@
 /// A step with Claude Code, a program that runs a whole turn with its own tools and Cowork's.
 namespace providers
 
-/// What it takes to start Claude Code. [[Programs.ready]] makes one.
+/// What it takes to start Claude Code. [[Programs.ready]] makes one. Without an API key in the request, Claude Code uses
+/// the user's own sign-in.
 pub struct ClaudeCode {
     pub command: str,
     pub args: Vec<str> = [],
     /// Our environment. The program gets it without keys.
     pub env: std.sys.EnvMap,
-    /// `~/.cowork`, where its settings and sessions are when it doesn't use the user's own login.
+    /// `~/.cowork`. With a key, its settings and sessions are in there.
     pub home: str,
-    /// If the user has signed in with Claude Code itself. A key wins over it.
-    pub login: Option<agent_runtimes.ClaudeLogin> = .None,
     /// Cowork's version.
     pub version: str,
     /// Where it works, unless the options have a `cwd`.
@@ -25,7 +24,6 @@ priv struct ClaudeTurn {
     tools: Vec<inference.ToolDefinition>,
     cwd: str,
     key: Option<std.Redacted<str>>,
-    sign_in: claude_sdk.SignIn,
     proxies: model_http.ProxySettings,
 }
 
@@ -38,9 +36,12 @@ fn claude_sdk_step(spec: config_core.ProviderSpec, how: ClaudeCode, request: inf
     }
     fails { inference.CallError } {
     let key = key_for(spec, request, "x-api-key")?
+    if key is .Some(k) && anthropic_messages.is_subscription_token(k) {
+        fail inference.CallError { message: "This is the token of a Claude subscription, which Cowork may not use. Remove it, run `claude` in a terminal and sign in there. Then Claude Code uses your subscription." }
+    }
     let turn = ClaudeTurn {
         how: how.clone(), request: request.clone(), tools: claude_sdk.offered_tools(request), cwd: working_dir(request, how.cwd)?,
-        sign_in: claude_sdk.SignIn.of(key, how.login.is_some()), key: if key is .Some(k) { .Some(std.Redacted.new(k)) } else { .None }, proxies: proxies.clone(),
+        key: if key is .Some(k) { .Some(std.Redacted.new(k)) } else { .None }, proxies: proxies.clone(),
     }
     inference.run_step<inference.StepResult>(request.policy) { _, gate => try turn.attempt(mut gate) }?
 }
@@ -87,7 +88,7 @@ priv fn ClaudeTurn.run(t: ClaudeTurn, resume: Option<claude_sdk.Resume>, mut rea
 
     let session: Option<str> = if resume is .Some(r) { .Some(r.session.clone()) } else { .None }
     let args = t.how.args.clone()
-    for a in claude_sdk.arguments(t.request, t.sign_in, session, prompt_file, servers_file) { args.push(a.clone()) }
+    for a in claude_sdk.arguments(t.request, session, prompt_file, servers_file) { args.push(a.clone()) }
     let launch = agent_program.Launch { name: claude_sdk.PROGRAM.clone(), command: t.how.command.clone(), args, cwd: t.cwd.clone(), env: t.environment(broker)? }
 
     let talked = scope {
@@ -98,24 +99,28 @@ priv fn ClaudeTurn.run(t: ClaudeTurn, resume: Option<claude_sdk.Resume>, mut rea
         keys.cancel()
         talked
     }
-    talked?
+    if talked is .Err(e) { fail if t.key is .None && claude_sdk.needs_sign_in(e) { t.not_signed_in(e) } else { e } }
     finish_answer<claude_sdk.AnswerReader>(mut reader, mut gate)?
+}
+
+priv fn ClaudeTurn.not_signed_in(t: ClaudeTurn, e: inference.CallError) -> inference.CallError {
+    let out = e.clone()
+    out.message = "Nobody has signed in with Claude Code. Run `claude` in a terminal and sign in there, or add an API key. If there is no `claude`, run `${t.how.command}`. Claude Code said: ${e.message}"
+    out
 }
 
 /// Keeps the key from Claude Code. None if there is no key.
 priv fn ClaudeTurn.open_broker(t: ClaudeTurn) -> Option<agent_program.KeyBroker> needs { std.sys.Net, std.sys.Random } fails { inference.CallError } {
     let .Some(key) = t.key else { return .None }
     let base = (t.request.base_url ?? "").trim()
-    let secret: agent_program.ProviderKey = if t.sign_in is .Token { .ClaudeLogin { token: key.clone() } } else { .Anthropic { key: key.clone() } }
-    .Some(agent_program.KeyBroker.open(if base == "" { ANTHROPIC_URL } else { base }, secret, t.proxies)?)
+    .Some(agent_program.KeyBroker.open(if base == "" { ANTHROPIC_URL } else { base }, .Anthropic { key: key.clone() }, t.proxies)?)
 }
 
 priv fn ClaudeTurn.environment(t: ClaudeTurn, broker: Option<agent_program.KeyBroker>) -> std.sys.EnvMap needs { std.sys.Fs } fails { inference.CallError } {
     let login: Option<agent_runtimes.ProxyLogin> = if broker is .Some(b) {
-        .Some(agent_runtimes.ProxyLogin { base_url: b.url(), token: b.token.clone(), is_login_token: t.sign_in is .Token })
+        .Some(agent_runtimes.ProxyLogin { base_url: b.url(), token: b.token.clone() })
     } else { .None }
-    let own: Option<agent_runtimes.ClaudeLogin> = if t.sign_in is .Own { t.how.login.clone() } else { .None }
-    let options = agent_runtimes.ClaudeOptions { proxy: login, own, never_thinks: claude_sdk.thinks_never(t.request) }
+    let options = agent_runtimes.ClaudeOptions { proxy: login, never_thinks: claude_sdk.thinks_never(t.request) }
     agent_runtimes.claude_env(t.how.home, t.how.env, options, t.cwd)?
 }
 

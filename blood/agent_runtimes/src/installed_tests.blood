@@ -22,7 +22,7 @@ priv fn agy_in(p: Place) -> str needs { std.sys.Fs, std.sys.Process } {
     match find_antigravity(p.setup, p.env, p.roots, mut KnownVersions.none()) { .Some(f) => "${f.command.replace(p.dir, "")} ${f.version}", .None => "none" }
 }
 
-/// Whether this computer has a Codex or Antigravity where every user would find it. Then these tests can't say that
+/// Whether this computer has a Codex, Antigravity or Claude Code where every user would find it. Then these tests can't say that
 /// none is there.
 priv fn has_own(name: str) -> bool needs { std.sys.Fs } {
     for d in SYSTEM_DIRS { if is_there("${d}/${name}") { return true } }
@@ -35,17 +35,19 @@ test "nothing from the workspace is run" {
         let t = std.r#test.TempDir.with_prefix("runtimes")?
         defer std.r#test.TempDir.close_quiet(move t)
         let p = place(t.path())?
-        let trap = "#!/bin/sh\ntouch '${p.dir}/ran'\necho codex-cli 9.9.9\n"
-        for at in ["work/bin/codex", "work/bin/agy", "work/tools/codex", "work/tools/agy", "home/.cowork/codex/codex"] { put_program("${p.dir}/${at}", trap)? }
+        let trap = "#!/bin/sh\ntouch '${p.dir}/ran'\necho 'codex-cli 9.9.9 (Claude Code)'\n"
+        for at in ["work/bin/codex", "work/bin/agy", "work/tools/codex", "work/tools/agy", "home/.cowork/codex/codex", "work/bin/claude", "work/tools/claude", "home/.cowork/codex/claude"] { put_program("${p.dir}/${at}", trap)? }
         std.sys.Fs.make_dir_all("${p.dir}/bin")?
         std.sys.Fs.make_dir_all("${p.dir}/home/.local")?
         // Links that lead into the workspace, and one in it that leads out.
         std.sys.Fs.symlink("${p.dir}/work/tools/codex", "${p.dir}/bin/codex")?
         std.sys.Fs.symlink("${p.dir}/work/tools/agy", "${p.dir}/bin/agy")?
+        std.sys.Fs.symlink("${p.dir}/work/tools/claude", "${p.dir}/bin/claude")?
         std.sys.Fs.symlink("${p.dir}/work/tools", "${p.dir}/home/.local/bin")?
         std.sys.Fs.symlink("${p.dir}/home/.cowork/codex", "${p.dir}/home/.bun")?
         let (codex, agy) = (codex_in(p, mut KnownVersions.none()), agy_in(p))
-        assert !codex.contains("9.9.9") && !agy.contains("9.9.9") && !is_there("${p.dir}/ran")
+        let claude = claude_status(p.setup, p.env, p.roots, mut KnownVersions.none())
+        assert !codex.contains("9.9.9") && !agy.contains("9.9.9") && claude.version != .Some("9.9.9") && !is_there("${p.dir}/ran")
         if !has_own("codex") {
             assert codex == "none"
             let .Err(e) = try ready_codex(p.setup, p.env, p.roots, mut KnownVersions.none()) else { fail std.Malformed { at: 0 } }
@@ -171,6 +173,48 @@ test "an Antigravity that is new enough" {
             let .Err(e) = try ready_antigravity(p.setup, only, p.roots, mut KnownVersions.none()) else { fail std.Malformed { at: 0 } }
             assert e.message.starts_with("No compatible Antigravity CLI (agy >= 1.5.0) was found.")
             assert antigravity_status(p.setup, only, p.roots, mut KnownVersions.none()).message == e.message
+        }
+    }
+}
+
+test "the user's own Claude Code, if it's new enough" {
+    if no_shell() { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let t = std.r#test.TempDir.with_prefix("runtimes")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let p = place(t.path())?
+            let wanted = agent_releases.CLAUDE_VERSION
+            let known = KnownVersions.none()
+            // Cowork's own is there too, and an older one comes first on `PATH`.
+            let managed = claude_store(p.setup).version_path(wanted)
+            put_program(managed, script("not asked"))?
+            put_program("${p.dir}/bin/claude", script("2.0.99 (Claude Code)"))?
+            let own = "${p.dir}/home/.local/bin/claude"
+            for version in [wanted.clone(), "2.1.1000", "3.0.0"] {
+                put_program(own, script("${version} (Claude Code)"))?
+                let r = ready_claude(p.setup, p.env, p.roots, mut known)?
+                assert r.command == own && r.version == .Some(version.clone()) && r.args.is_empty() && r.warning.is_none()
+                let s = claude_status(p.setup, p.env, p.roots, mut known)
+                assert s.source is .System && s.message == "Using installed Claude Code ${version} at ${own}." && s.pin_matches_current == .Some(version == wanted)
+                assert update_claude(p.setup, p.env, p.roots, mut known, true)?.message == s.message
+            }
+            if has_own("claude") { return }
+
+            // Too old, or something else, or it doesn't work.
+            for (bad, older) in [
+                (script("2.1.329 (Claude Code)"), "2.0.99"), (script("9.9.9"), "2.0.99"), ("#!/bin/sh\necho '9.9.9 (Claude Code)'\nexit 1\n", "2.0.99"),
+            ] {
+                put_program(own, bad)?
+                let r = ready_claude(p.setup, p.env, p.roots, mut known)?
+                assert r.command == managed && r.version == .Some(wanted.clone())
+                assert r.warning == .Some("The installed Claude Code ${older} is older than ${wanted}, so Cowork uses its own. Run `claude update` to use yours.")
+                let s = claude_status(p.setup, p.env, p.roots, mut known)
+                assert s.source is .Managed && s.message.ends_with("Run `claude update` to use yours.")
+            }
+            std.sys.Fs.remove("${p.dir}/bin/claude")?
+            std.sys.Fs.remove(own)?
+            assert ready_claude(p.setup, p.env, p.roots, mut known)?.warning.is_none()
         }
     }
 }

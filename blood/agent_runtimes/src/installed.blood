@@ -36,6 +36,11 @@ priv const PASSED_ON: [str; 11] = ["HOME", "USERPROFILE", "SystemRoot", "SYSTEMR
 /// most of these.
 const SYSTEM_DIRS: [str; 4] = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/home/linuxbrew/.linuxbrew/bin"]
 
+/// Where package managers put programs below the user's home.
+priv const HOME_DIRS: [str; 8] = [
+    ".bun/bin", ".npm-global/bin", ".volta/bin", ".cargo/bin", ".local/share/mise/shims", ".asdf/shims", "Library/pnpm", ".local/share/pnpm",
+]
+
 /// Whether `path` is one of `roots` or in there, either as it's written or once links are followed.
 fn is_in_any(path: str, roots: [str]) -> bool needs { std.sys.Fs } {
     let flavor = std.path.host_flavor()
@@ -64,6 +69,37 @@ fn path_dirs(env: std.sys.EnvMap, roots: [str]) -> Vec<str> needs { std.sys.Fs }
     }
     out
 }
+
+/// Where a program may be that its own installer or a package manager put there, the best places first. `more` are
+/// further folders below the user's home.
+fn program_dirs(target: agent_releases.Target, env: std.sys.EnvMap, off_limits: [str], more: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let dirs = path_dirs(env, off_limits)
+    if dir_in(env, "PNPM_HOME") is .Some(d) { dirs.push(d) }
+    if user_home(env) is .Some(h) {
+        dirs.push(config.join(h, ".local/bin"))
+        for d in more { dirs.push(config.join(h, d)) }
+        for d in HOME_DIRS { dirs.push(config.join(h, d)) }
+        if target.is_windows() { dirs.push(config.join(h, "scoop/shims")) }
+        for d in nvm_dirs(h) { dirs.push(d.clone()) }
+    }
+    if target.is_windows() {
+        if dir_in(env, "APPDATA") is .Some(d) { dirs.push(config.join(d, "npm")) }
+        if dir_in(env, "LOCALAPPDATA") is .Some(d) { dirs.push(config.join(d, "pnpm")) }
+    } else { for d in SYSTEM_DIRS { dirs.push(d.clone()) } }
+    dirs
+}
+
+/// The programs of each Node that nvm installed, the newest first.
+priv fn nvm_dirs(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let root = config.join(home, ".nvm/versions/node")
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return [] }
+    let names: Vec<str> = []
+    for e in entries { if e.kind is .Dir { names.push(e.name.clone()) } }
+    names.sort_by { a, b => agent_releases.compare_versions(without_v(b), without_v(a)) }
+    [config.join(root, "${n}/bin") for n in names]
+}
+
+priv fn without_v(name: str) -> str { if name.starts_with("v") { name[1..].clone() } else { name.clone() } }
 
 /// Whether we may run it.
 fn may_run(path: str, roots: [str]) -> bool needs { std.sys.Fs } { is_program(path) && !is_in_any(path, roots) }

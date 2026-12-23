@@ -35,18 +35,19 @@ test "Claude Code starts the same way" {
     provide { std.sys.Host } {
         let home = std.r#test.TempDir.with_prefix("claude-sdk")?
         defer home.close_quiet()
+        let compared: u64 = 0
         for c in cases("starts")? {
             let input = interop.get(c, "input")
             let request = request_in(input)?
-            let sign_in = SignIn.of(request.api_key, interop.get(input, "own") == loose.flag(true))
-            let args = arguments(request, sign_in, loose.string_at(input, "session"), loose.string_at(input, "prompt"), loose.string_at(input, "servers"))
+            let key = (request.api_key ?? "").trim()
+            // Rust also passes on the token of a Claude subscription, and starts without any sign-in. We do neither.
+            if key.contains("sk-ant-oat") || (key == "" && interop.get(input, "own") != loose.flag(true)) { continue }
+            compared += 1
+            let args = arguments(request, loose.string_at(input, "session"), loose.string_at(input, "prompt"), loose.string_at(input, "servers"))
             assert groups(args) == groups(text_of(interop.get(c, "args")))
 
-            let login: Option<agent_runtimes.ProxyLogin> = if (request.api_key ?? "").trim() == "" { .None } else {
-                .Some(agent_runtimes.ProxyLogin { base_url: "http://127.0.0.1:1", token: "stand-in", is_login_token: sign_in is .Token })
-            }
-            let own: Option<agent_runtimes.ClaudeLogin> = if sign_in is .Own { .Some(agent_runtimes.ClaudeLogin {}) } else { .None }
-            let options = agent_runtimes.ClaudeOptions { proxy: login, own, never_thinks: thinks_never(request) }
+            let login: Option<agent_runtimes.ProxyLogin> = if key == "" { .None } else { .Some(agent_runtimes.ProxyLogin { base_url: "http://127.0.0.1:1", token: "stand-in" }) }
+            let options = agent_runtimes.ClaudeOptions { proxy: login, never_thinks: thinks_never(request) }
             let env: Map<str, str> = Map.new()
             for e in agent_runtimes.claude_env(home.path(), std.sys.EnvMap.empty(), options, "/w")?.entries_bytes() {
                 env.insert(std.text.from_utf8_lossy(e.key), std.text.from_utf8_lossy(e.value).replace(home.path(), "/c"))
@@ -54,11 +55,12 @@ test "Claude Code starts the same way" {
             for name in ["NO_PROXY", "no_proxy"] { let _ = env.remove(name) }
             assert env.remove("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS") == .Some("1")
             let rust = config_core.object_of(interop.get(c, "env")) ?? Map.new()
-            if sign_in is .Own { let _ = rust.remove("CLAUDE_CONFIG_DIR") }
+            if key == "" { let _ = rust.remove("CLAUDE_CONFIG_DIR") }
             let blood: Map<str, std.json.Value> = Map.new()
             env.for_each { k, v => blood.insert(k.clone(), loose.text(v)) }
             check_same(input.encode(), config_core.object_value(blood), config_core.object_value(rust))
         }
+        assert compared > 40
     }
 }
 

@@ -1,35 +1,19 @@
 /// How to start Claude Code for a turn.
 namespace claude_sdk
 
-/// Who pays.
-@derive(Copy, Eq)
-pub enum SignIn {
-    /// An API key of Anthropic's.
-    Key,
-    /// A token from `claude setup-token`.
-    Token,
-    /// The user has signed in with Claude Code, and it keeps the login. We never see it.
-    Own,
-}
-
-pub fn SignIn.of(key: Option<str>, is_signed_in: bool) -> SignIn {
-    let text = (key ?? "").trim()
-    if text == "" && is_signed_in { return .Own }
-    if agent_releases.is_claude_login(text) { .Token } else { .Key }
-}
-
 /// Nothing in a settings file may run a command or start a server that nobody approved.
 priv const SETTINGS: str = r#"{"disableAllHooks":true,"enableAllProjectMcpServers":false}"#
 
 /// What Claude Code gets after its own arguments. `prompt_file` has the system prompt and `servers_file` Cowork's
 /// tools, both in files, because everyone on the computer can see arguments.
-pub fn arguments(request: inference.StepRequest, sign_in: SignIn, session: Option<str>, prompt_file: Option<str>, servers_file: Option<str>) -> Vec<str> {
+pub fn arguments(request: inference.StepRequest, session: Option<str>, prompt_file: Option<str>, servers_file: Option<str>) -> Vec<str> {
     let out: Vec<str> = ["--print"]
-    // This leaves out everything that a folder or a profile can add. It also ignores every sign-in but a key, so the
-    // others need `--setting-sources`: without `project` and `local`, nothing in the workspace is read. With a key or
-    // a token, `user` is Cowork's own profile.
-    if sign_in is .Key { out.push("--bare") }
-    let from = if sign_in is .Own { "" } else { "user" }
+    // `--bare` leaves out everything that a folder or a profile can add. It also ignores every sign-in but a key, so
+    // without one `--setting-sources` has to be enough: it reads no settings, neither the user's nor the workspace's.
+    // With a key, `user` is Cowork's own profile.
+    let has_key = (request.api_key ?? "").trim() != ""
+    if has_key { out.push("--bare") }
+    let from = if has_key { "user" } else { "" }
     for a in [
         "--setting-sources", from, "--permission-mode", "default", "--settings", SETTINGS, "--strict-mcp-config", "--disable-slash-commands",
         "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio",
@@ -69,3 +53,6 @@ fn effort(request: inference.StepRequest) -> Option<str> {
 pub fn thinks_never(request: inference.StepRequest) -> bool { asked_effort(request) is "none" | "off" }
 
 priv fn asked_effort(request: inference.StepRequest) -> str { std.text.ascii_lower_str(request.word(.ClaudeSdk, ["reasoningEffort", "effort"]) ?? "") }
+
+/// Whether `e` says that nobody has signed in with Claude Code, or that the sign-in no longer counts.
+pub fn needs_sign_in(e: inference.CallError) -> bool { e.status == .Some(401) || std.text.ascii_lower_str(e.message).contains("/login") }

@@ -53,7 +53,7 @@ test "arguments are the same" {
             check_same(c, text_or_null(command), "command")
         }
         for c in managed("no_proxy")? { check_same(c, loose.text(no_proxy_with_loopback(interop.str_in(c, "raw"))), "merged") }
-        for c in managed("logins")? { check_same(c, loose.flag(is_claude_login(interop.str_in(c, "secret"))), "login") }
+        // Rust also has `logins`, which tell the token of a Claude subscription from a key. We take no such token.
     }
 }
 

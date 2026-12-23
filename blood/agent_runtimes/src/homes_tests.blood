@@ -18,16 +18,6 @@ test "each program gets a home and a login of its own" {
         assert claude.get("ANTHROPIC_BASE_URL") == .Some("http://127.0.0.1:9") && claude.get("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST") == .Some("1")
         assert claude.get("NO_PROXY") == .Some("a.example,127.0.0.1,localhost,::1") && claude.get("no_proxy") == claude.get("NO_PROXY")
         assert claude.get("DISABLE_AUTOUPDATER") == .Some("1") && claude.get("PATH") == .Some("/bin") && claude.get("CODEX_HOME") == .Some("/me/.codex")
-        let with_token = login()
-        with_token.is_login_token = true
-        let token = claude_env(home, ours, ClaudeOptions { proxy: .Some(with_token) }, "/work")?
-        assert token.get("CLAUDE_CODE_OAUTH_TOKEN") == .Some("placeholder") && token.get("ANTHROPIC_API_KEY").is_none()
-        let bare = claude_env(home, ours, ClaudeOptions {}, "/work")?
-        assert bare.get("ANTHROPIC_API_KEY").is_none() && bare.get("ANTHROPIC_BASE_URL").is_none() && bare.get("NO_PROXY") == claude.get("NO_PROXY")
-        let usual = claude_env(home, ours, ClaudeOptions { own: .Some(ClaudeLogin {}) }, "/work")?
-        assert usual.get("CLAUDE_CONFIG_DIR").is_none() && usual.get("ANTHROPIC_API_KEY").is_none()
-        let elsewhere = claude_env(home, ours, ClaudeOptions { own: .Some(ClaudeLogin { profile: .Some("/me/work") }), never_thinks: true }, "/work")?
-        assert elsewhere.get("CLAUDE_CONFIG_DIR") == .Some("/me/work") && elsewhere.get("MAX_THINKING_TOKENS") == .Some("0")
         let codex = codex_env(home, ours, "/work")?
         assert codex.get("CODEX_HOME") == .Some(codex_home(home)) && codex.get("ANTHROPIC_API_KEY").is_none()
         let agy = antigravity_env(home, ours, .Some(login()), "/work")?
@@ -38,6 +28,29 @@ test "each program gets a home and a login of its own" {
         assert cloud.get("NO_PROXY") == .Some("a.example,127.0.0.1,localhost,::1") && agy.get("NO_PROXY") == cloud.get("NO_PROXY")
         if no_shell() { return }
         for dir in [claude_home(home), codex_home(home), antigravity_home(home)] { assert mode_of(dir)? == 0o700 }
+    }
+}
+
+test "without a key Claude Code uses the user's own profile" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("runtimes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = std.sys.EnvMap.from([
+            ("PATH", "/bin"), ("ANTHROPIC_API_KEY", "secret"), ("ANTHROPIC_AUTH_TOKEN", "secret"), ("CLAUDE_CODE_OAUTH_TOKEN", "secret"), ("CLAUDE_CODE_USE_BEDROCK", "1"),
+        ])?
+        for own in ["", "/me/profile"] {
+            let env = claude_env(t.path(), ours.clone().set("CLAUDE_CONFIG_DIR", own)?, ClaudeOptions { never_thinks: true }, "/work")?
+            assert (env.get("CLAUDE_CONFIG_DIR") ?? "") == own && env.get("MAX_THINKING_TOKENS") == .Some("0")
+            for name in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"] {
+                assert env.get(name).is_none()
+            }
+        }
+        for bad in ["profile", "/work/profile", "/work"] {
+            let e = try claude_env(t.path(), ours.clone().set("CLAUDE_CONFIG_DIR", bad)?, ClaudeOptions {}, "/work")
+            assert e is .Err(e) && e.message.starts_with("CLAUDE_CONFIG_DIR must be")
+        }
+        // We make no folder for it.
+        assert names_in(t.path()).is_empty()
     }
 }
 

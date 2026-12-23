@@ -39,3 +39,9 @@ test "redirects are relative to where they come from" {
     assert checked_url("//evil.example/c", .Some(base.clone()), .GoogleReleases).is_none()
     assert checked_url("http://localhost/c", .Some(base.clone()), .Anywhere { or_here: false }).is_none()
 }
+
+test "the version that Claude Code prints" {
+    assert claude_version_in("2.1.330 (Claude Code)\n") == .Some("2.1.330")
+    // Another program can have the same name.
+    assert claude_version_in("claude 2.1.330").is_none() && claude_version_in("Claude Code").is_none()
+}

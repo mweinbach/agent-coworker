@@ -1,37 +1,75 @@
-/// Claude Code. Cowork runs one release of it, which it downloads itself.
+/// Claude Code. Cowork uses the one that the user installed, or else downloads one release of it. Neither is changed.
 namespace agent_runtimes
 
 priv const CLAUDE_LABEL: str = "Claude SDK"
 
-/// The Claude Code to run for a turn. The first time this downloads it.
-pub fn ready_claude(setup: Setup, env: std.sys.EnvMap) -> Ready
-    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { inference.CallError } {
+/// The Claude Code to run for a turn. `roots` are the workspaces. This may download it.
+pub fn ready_claude(setup: Setup, env: std.sys.EnvMap, roots: [str], mut known: KnownVersions) -> Ready
+    needs {
+        model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks
+    } fails { inference.CallError } {
     if agent_releases.claude_override(env) is .Some(o) { return Ready { command: o.command, args: o.args } }
-    claude_store(setup).ready(claude_artifact(setup, env)?, setup)?
+    let (found, older) = find_claude(setup, env, roots, mut known)
+    if found is .Some(f) { return Ready { command: f.command, version: .Some(f.version) } }
+    let ready = claude_store(setup).ready(claude_artifact(setup, env)?, setup)?
+    if older is .Some(v) { ready.warning = .Some(if ready.warning is .Some(w) { "${too_old(v)} ${w}" } else { too_old(v) }) }
+    ready
+}
+
+/// The `claude` that the user installed, if it's new enough. If there are only older ones, the version of one of them.
+priv fn find_claude(setup: Setup, env: std.sys.EnvMap, roots: [str], mut known: KnownVersions) -> (Option<Found>, Option<str>) needs { std.sys.Fs, std.sys.Process } {
+    let off_limits: Vec<str> = [r.clone() for r in roots]
+    off_limits.push(setup.home.clone())
+    let programs = [config.join(d, setup.target.program_name("claude")) for d in program_dirs(setup.target, env, off_limits, [])]
+    // It's large, and the first start after an update takes a while.
+    let ask = VersionQuestion { within_ms: 10_000, must_succeed: true, env: env.clone(), roots: off_limits }
+    let older: Option<str> = .None
+    let found = first_with_version(programs, ask, mut known, { printed => agent_releases.claude_version_in(printed) }, { v =>
+        let is_good = !agent_releases.is_older(v, agent_releases.CLAUDE_VERSION)
+        if !is_good && older.is_none() { older = .Some(v.clone()) }
+        is_good
+    })
+    (found, older)
+}
+
+priv fn too_old(version: str) -> str {
+    "The installed Claude Code ${version} is older than ${agent_releases.CLAUDE_VERSION}, so Cowork uses its own. Run `claude update` to use yours."
 }
 
 /// What the settings say about Claude Code.
-pub fn claude_status(setup: Setup, env: std.sys.EnvMap) -> protocol.CodexStatus needs { std.sys.Fs } {
+pub fn claude_status(setup: Setup, env: std.sys.EnvMap, roots: [str], mut known: KnownVersions) -> protocol.CodexStatus needs { std.sys.Fs, std.sys.Process } {
     let store = claude_store(setup)
     let wanted = agent_releases.CLAUDE_VERSION
-    let status = if agent_releases.claude_override(env) is .Some(o) { overridden(o, CLAUDE_LABEL) } else if store.installed(wanted) is .Some(i) {
-        let s = i.status(.Some(wanted.clone()), i.using(CLAUDE_LABEL))
-        s.pin_matches_current = .Some(i.version == .Some(wanted))
-        return s
-    } else {
-        let s = missing("Cowork-managed ${CLAUDE_LABEL} runtime ${wanted} has not been downloaded yet. Cowork will download and verify it before the first turn.")
-        s.pin_matches_current = .Some(false)
-        s
+    let status = if agent_releases.claude_override(env) is .Some(o) { overridden(o, CLAUDE_LABEL) } else {
+        let (found, older) = find_claude(setup, env, roots, mut known)
+        let note = if older is .Some(v) { " ${too_old(v)}" } else { "" }
+        if found is .Some(f) {
+            let s = present(.System, f.command, [], .Some(f.version.clone()), "Using installed Claude Code ${f.version} at ${f.command}.")
+            s.pin_matches_current = .Some(f.version == wanted)
+            s
+        } else if store.installed(wanted) is .Some(i) {
+            let s = i.status(.Some(wanted.clone()), "${i.using(CLAUDE_LABEL)}${note}")
+            s.pin_matches_current = .Some(i.version == .Some(wanted))
+            return s
+        } else {
+            let s = missing("Cowork-managed ${CLAUDE_LABEL} runtime ${wanted} has not been downloaded yet. Cowork will download and verify it before the first turn.${note}")
+            s.pin_matches_current = .Some(false)
+            s
+        }
     }
     status.pinned_version = .Some(wanted)
     status.managed_path = .Some(store.current_path())
     status
 }
 
-/// Installs the release that belongs to this Cowork. With `force` it's downloaded even if it's there.
-pub fn update_claude(setup: Setup, env: std.sys.EnvMap, force: bool) -> protocol.CodexStatus
-    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { inference.CallError } {
-    if agent_releases.claude_override(env).is_some() { return claude_status(setup, env) }
+/// Installs the release that belongs to this Cowork, unless the user has one that we use. With `force` it's downloaded
+/// even if it's there.
+pub fn update_claude(setup: Setup, env: std.sys.EnvMap, roots: [str], mut known: KnownVersions, force: bool) -> protocol.CodexStatus
+    needs {
+        model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks
+    } fails { inference.CallError } {
+    let now = claude_status(setup, env, roots, mut known)
+    if now.source is .Override | .System { return now }
     let i = claude_store(setup).install(claude_artifact(setup, env)?, force, setup)?
     i.status(.Some(agent_releases.CLAUDE_VERSION), "Installed Cowork-managed ${CLAUDE_LABEL} runtime ${agent_releases.CLAUDE_VERSION}.")
 }

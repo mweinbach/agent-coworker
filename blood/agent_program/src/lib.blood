@@ -20,5 +20,6 @@
 /// - The broker refuses a path that is encoded more often than it checks. Rust stops looking after four times and
 ///   lets it through.
 /// - The broker says why the provider couldn't be reached.
+/// - The broker only takes API keys. Rust also takes the token of a Claude subscription.
 /// - The programs open a connection for each request.
 namespace agent_program

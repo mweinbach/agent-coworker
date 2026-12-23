@@ -1,6 +1,6 @@
 namespace agent_releases
 
-/// The one release of Claude Code that Cowork installs. Its checksums are below, so that nobody who takes over the
+/// The one release of Claude Code that Cowork installs, and the oldest that it runs. Its checksums are below, so that nobody who takes over the
 /// server can change what we run.
 pub const CLAUDE_VERSION: str = "2.1.330"
 
@@ -30,5 +30,5 @@ pub fn claude_url(base: str, target: Target) -> str {
     "${config_core.without_end_slashes(base.trim())}/${CLAUDE_VERSION}/${target.claude_key()}/${target.program_name("claude")}"
 }
 
-/// Whether Anthropic takes the secret as a login token rather than an API key.
-pub fn is_claude_login(secret: str) -> bool { secret.trim().starts_with("sk-ant-oat") }
+/// The version that Claude Code printed. None if it isn't Claude Code that printed it.
+pub fn claude_version_in(printed: str) -> Option<str> { version_from("claude code", printed) }

@@ -3,9 +3,9 @@
 ///
 ///     blood run live_turn.main -- PROVIDER MODEL [QUESTION]
 ///
-/// The key comes from the provider's environment variable, or for Bedrock from anywhere AWS's tools look, and
-/// the proxy from the usual ones. `COWORK_LIVE_BASE_URL` replaces the provider's address. A provider that is a program
-/// needs a folder for its settings in `COWORK_LIVE_HOME`, and also works there.
+/// The key comes from the provider's environment variable, or for Bedrock from anywhere AWS's tools look. Claude Code
+/// uses its own sign-in. The proxy comes from the usual variables. `COWORK_LIVE_BASE_URL` replaces the provider's
+/// address. A provider that is a program needs a folder for its settings in `COWORK_LIVE_HOME`, and also works there.
 Package {
     name: "live_turn"
     src: "src"
@@ -14,6 +14,7 @@ Package {
     deps: [
         Dep { name: "agent_program", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "agent_runtimes", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "config_core" }
         Dep { name: "inference", caps: [.Clock, .Random] }
         Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }

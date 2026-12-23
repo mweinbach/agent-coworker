@@ -127,6 +127,7 @@ priv fn check_providers(specs: config_core.ProviderSpecs) needs { std.sys.Host, 
         NoStream, agent_program.NoHostTools, agent_program.NoRunningTurn, providers.KeptCodexServer, model_http.SystemTls, model_http.KeptConnections,
     } {
         let env = std.sys.Env.snapshot()
+        let _ = providers.Access.of(specs.of(.Google), config.ConnectionStore.empty(), Map.new(), env, true)
         reached(try providers.step(specs.of(.Lmstudio), request, catalog, model_http.ProxySettings.from_env(env), mut providers.AwsLogin.from_env("", env), providers.Programs {}))
         let codex = providers.Codex { command: "c", args: [], home: "h", env, version: "1", setup: codex_app_server.Setup { cwd: "." } }
         reached(try providers.read_connectors(codex, "s", false))

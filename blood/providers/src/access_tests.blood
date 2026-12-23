@@ -1,0 +1,54 @@
+namespace providers
+
+priv fn options_in(text: str) -> Map<str, std.json.Value> fails { std.json.Bad } { config_core.object_of(std.json.Value.parse(text)?) ?? Map.new() }
+
+priv fn no_keys() -> config.ConnectionStore fails { config.Error } {
+    config.parse_connections(r#"{"version":1,"updatedAt":"2026-01-01T00:00:00.000Z","services":{}}"#, "connections.json")?
+}
+
+priv fn with_key_for(id: protocol.ProviderId, key: str) -> config.ConnectionStore fails { config.Error } {
+    let s = no_keys()?
+    s.services.insert(id.text(), config.StoredConnection { service: id, mode: .ApiKey, api_key: .Some(key.clone()), updated_at: s.updated_at.clone() })
+    s
+}
+
+test "keys come from what was saved, and then from the environment" {
+    let specs = config_core.ProviderSpecs.bundled()?
+    let none = no_keys()?
+    let env = std.sys.EnvMap.from([("GEMINI_API_KEY", " env "), ("GOOGLE_API_KEY", "later"), ("ANTHROPIC_API_KEY", " "), ("ANTHROPIC_OAUTH_TOKEN", "sk-ant-oat01-x")])?
+    assert Access.of(specs.of(.Google), none, Map.new(), env, true).api_key == .Some("env")
+    assert Access.of(specs.of(.Google), with_key_for(.Google, "saved")?, Map.new(), env, true).api_key == .Some("saved")
+    assert Access.of(specs.of(.Openai), with_key_for(.Google, "saved")?, Map.new(), env, true).api_key.is_none()
+    // Cowork never takes the token of a Claude subscription from the environment.
+    assert Access.of(specs.of(.Anthropic), none, Map.new(), env, true).api_key.is_none()
+}
+
+test "Claude Code only gets a key that was saved for it" {
+    let specs = config_core.ProviderSpecs.bundled()?
+    let env = std.sys.EnvMap.from([("ANTHROPIC_API_KEY", "sk-ant-api03-x"), ("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-x")])?
+    let none = no_keys()?
+    assert Access.of(specs.of(.Anthropic), none, Map.new(), env, true).api_key == .Some("sk-ant-api03-x")
+    assert Access.of(specs.of(.ClaudeSdk), none, Map.new(), env, true).api_key.is_none()
+    assert Access.of(specs.of(.ClaudeSdk), with_key_for(.Anthropic, "k")?, Map.new(), env, true).api_key.is_none()
+    assert Access.of(specs.of(.ClaudeSdk), with_key_for(.ClaudeSdk, "k")?, Map.new(), env, true).api_key == .Some("k")
+}
+
+test "addresses come from the provider's options, the chat's, and the environment" {
+    let specs = config_core.ProviderSpecs.bundled()?
+    let none = no_keys()?
+    let env = std.sys.EnvMap.from([("OPENAI_BASE_URL", " https://env "), ("LM_STUDIO_BASE_URL", "http://box:1/v1/")])?
+    let openai = specs.of(.Openai)
+    let cases = [
+        (r#"{"openai":{"baseUrl":"https://own"},"baseUrl":"https://top"}"#, true, "https://own"),
+        (r#"{"base_url":"https://top"}"#, true, "https://top"),
+        (r#"{"base_url":"https://top"}"#, false, "https://env"),
+        (r#"{"openai":{"baseUrl":" "},"baseUrl":"https://top"}"#, true, "https://env"),
+        (r#"{"openai":{"baseUrl":7}}"#, true, "https://env"),
+    ]
+    for (options, is_main, url) in cases { assert Access.of(openai, none, options_in(options)?, env, is_main).base_url == .Some(url.clone()) }
+    assert Access.of(specs.of(.Google), none, Map.new(), env, true).base_url.is_none()
+    assert Access.of(specs.of(.Lmstudio), none, Map.new(), env, true).base_url == .Some("http://box:1/v1")
+    assert [base_url_variable(p) for p in [protocol.ProviderId.Google, .Bedrock, .Lmstudio, .Openai, .CodexCli]] == [
+        "GEMINI_BASE_URL", "AWS_BEDROCK_ENDPOINT_URL", "LM_STUDIO_BASE_URL", "OPENAI_BASE_URL", "CODEX_CLI_BASE_URL",
+    ]
+}

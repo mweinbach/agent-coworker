@@ -1,0 +1,55 @@
+/// Which key a provider gets, and where it is.
+namespace providers
+
+/// What it takes to reach a provider. It can't be shown or printed, so the key can't end up in a log.
+pub struct Access {
+    /// None for Bedrock, whose logins come from an [[AwsLogin]].
+    pub api_key: Option<str> = .None,
+    /// The address to use in place of the provider's own. LM Studio always has one.
+    pub base_url: Option<str> = .None,
+}
+
+/// Looks in the saved connections, the options and our environment.
+///
+/// `options` must be the trusted ones: a project's settings could send the key to an address of its own. `is_main` is
+/// whether they are for a chat with this provider. Only then does an address count that names no provider.
+pub fn Access.of(spec: config_core.ProviderSpec, saved: config.ConnectionStore, options: Map<str, std.json.Value>, env: std.sys.EnvMap, is_main: bool) -> Access {
+    if spec.id == .Lmstudio {
+        let e = config.lmstudio_endpoint(env, options, saved.api_key(.Lmstudio))
+        return Access { api_key: e.api_key.clone(), base_url: .Some("${e.base_url}/v1") }
+    }
+    Access { api_key: api_key_of(spec, saved, env), base_url: base_url_of(spec.id, options, env, is_main) }
+}
+
+/// The saved key, or else the one in our environment.
+priv fn api_key_of(spec: config_core.ProviderSpec, saved: config.ConnectionStore, env: std.sys.EnvMap) -> Option<str> {
+    if saved.api_key(spec.id) is .Some(key) { return .Some(key) }
+    // Claude Code uses the user's own sign-in. A key that is there for other programs would be billed in its place.
+    if spec.id == .ClaudeSdk { return .None }
+    for name in spec.api_key_env_vars {
+        let key = config_core.non_empty(env.get(name) ?? "") ?? { continue }
+        // The token of a Claude subscription only works with Claude Code.
+        if !anthropic_messages.is_subscription_token(key) { return .Some(key) }
+    }
+    .None
+}
+
+/// The variable with a provider's address.
+pub fn base_url_variable(id: protocol.ProviderId) -> str {
+    match id {
+        .Google => "GEMINI_BASE_URL"
+        .Bedrock => "AWS_BEDROCK_ENDPOINT_URL"
+        .Lmstudio => "LM_STUDIO_BASE_URL"
+        _ => "${std.text.ascii_upper_str(id.text()).replace("-", "_")}_BASE_URL"
+    }
+}
+
+priv fn base_url_of(id: protocol.ProviderId, options: Map<str, std.json.Value>, env: std.sys.EnvMap, is_main: bool) -> Option<str> {
+    let own = config_core.section(options, id.text()) ?? Map.new()
+    // An address that is there but blank hides the more general one.
+    let given: Option<str> = .None
+    for from in [own, if is_main { options.clone() } else { Map.new() }] {
+        for name in ["baseUrl", "base_url"] { if given is .None && from.contains(name) { given = .Some(config_core.text_at(from, name) ?? "") } }
+    }
+    config_core.either(config_core.non_empty(given ?? ""), config_core.non_empty(env.get(base_url_variable(id)) ?? ""))
+}

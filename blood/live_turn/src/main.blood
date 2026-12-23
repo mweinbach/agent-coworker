@@ -47,8 +47,8 @@ priv fn ask(provider: str, model: str, question: str) needs { std.sys.Host, std.
     let spec = specs.of(id)
     let catalog = config_core.ModelsDevSnapshot.bundled() catch { wire.Invalid { .. } => fail Problem { why: "bad models.dev data" }, std.json.Bad { .. } => fail Problem { why: "bad models.dev data" } }
     let env = std.sys.Env.snapshot()
-    let key: Option<str> = .None
-    for name in spec.api_key_env_vars { if key is .None { key = env.get(name) } }
+    // Nothing that the user saved in Cowork, so Claude Code runs with its own sign-in.
+    let access = providers.Access.of(spec, config.ConnectionStore.empty(), Map.new(), env, true)
     let messages: Vec<inference.Message> = [message("m0", .User, .Text { text: question.clone() })]
     // What the provider keeps, so that the next step only sends what is new.
     let continuation: Option<inference.Continuation> = .None
@@ -57,7 +57,7 @@ priv fn ask(provider: str, model: str, question: str) needs { std.sys.Host, std.
     for round in 1..MOST_ROUNDS + 1 {
         let began = std.sys.Clock.now()
         let request = inference.StepRequest {
-            model: model.clone(), turn_id: "live", api_key: key.clone(), base_url: env.get("COWORK_LIVE_BASE_URL"),
+            model: model.clone(), turn_id: "live", api_key: access.api_key.clone(), base_url: config_core.either(env.get("COWORK_LIVE_BASE_URL"), access.base_url.clone()),
             system_prompt: "You are a calculator.", messages: messages.clone(), tools: [adder()],
             policy: inference.RequestPolicy { max_attempts: 2 }, continuation: continuation.clone(),
         }

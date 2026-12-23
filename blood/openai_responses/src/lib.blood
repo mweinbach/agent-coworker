@@ -14,6 +14,8 @@
 /// - With `store: false` OpenAI keeps nothing, so there is no continuation. Rust tries it and is refused.
 /// - A server that can't go on from an earlier answer gets the whole conversation. In Rust the step fails.
 /// - Fast mode is left out in the EU for GPT-6 Sol too.
+/// - Hidden tools are in namespaces, one for each MCP server, which is what OpenAI's models know best. The functions keep
+///   their names. In Rust each is on its own, and the model sees all of their descriptions anyway.
 /// - An answer is over at `response.completed`. Rust reads on until the connection closes.
 /// - A field of the wrong type in a stream counts as missing. In Rust it ends the step.
 ///

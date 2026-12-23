@@ -19,12 +19,10 @@ pub fn Plan.ask(p: Plan, thread_id: str, turn_id: str, method: str, params: std.
     if !is_about(params, thread_id, loose.string_at(params, "turnId"), turn_id) { return .Refuse { code: -32602, message: "This turn isn't running." } }
     match method {
         "item/tool/call" => {
-            let name = loose.string_at(params, "tool") ?? "unknown"
-            if !p.tools.any({ t => loose.string_at(t, "name") == .Some(name.clone()) }) {
-                return .Answer { result: tool_answer([text_item("Tool '${our_name(name)}' is not authorized for this turn.")], true) }
-            }
+            let name = our_name(whole_name(params) ?? "unknown")
+            if !p.names.contains(name) { return .Answer { result: tool_answer([text_item("Tool '${name}' is not authorized for this turn.")], true) } }
             let args = at(params, "arguments")
-            .Run { name: our_name(name), args: if args.is_object() { args } else { loose.object([]) } }
+            .Run { name, args: if args.is_object() { args } else { loose.object([]) } }
         }
         "item/commandExecution/requestApproval" => if allows(p.allowed, SHELL_TOOLS) { .Approve } else { .Answer { result: decision(false) } }
         "item/fileChange/requestApproval" => if allows(p.allowed, FILE_TOOLS) { .Approve } else { .Answer { result: decision(false) } }

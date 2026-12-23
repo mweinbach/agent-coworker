@@ -9,6 +9,25 @@ priv fn cases(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std
 
 priv fn check_same(what: str, blood: std.json.Value, rust: std.json.Value) { assert interop.difference(what, blood, rust) == .None }
 
+/// OpenAI's own tools only have a type.
+priv fn tool_name(t: std.json.Value) -> str { loose.string_at(t, "name") ?? loose.string_at(t, "type") ?? "" }
+
+/// `body` with the tools of each namespace on their own, all in the order of their names. Rust has no namespaces.
+priv fn ungrouped(body: std.json.Value) -> std.json.Value {
+    let all = config_core.object_of(body) ?? Map.new()
+    let .Some(tools) = all.get_cloned("tools") else { return body.clone() }
+    let named: Map<str, std.json.Value> = Map.new()
+    for t in loose.items_of(tools) {
+        if loose.string_at(t, "type") == .Some("namespace") {
+            for one in loose.items_of(interop.get(t, "tools")) { named.insert(tool_name(one), one.clone()) }
+        } else { named.insert(tool_name(t), t.clone()) }
+    }
+    let names = [k.clone() for k in named.keys_view()]
+    names.sort()
+    all.insert("tools", loose.list([named.get_cloned(n) ?? .Null for n in names]))
+    config_core.object_value(all)
+}
+
 test "requests are the same" {
     provide { std.sys.Host } {
         let catalog = config_core.ModelsDevSnapshot.bundled()?
@@ -18,7 +37,7 @@ test "requests are the same" {
             let request = interop.request_in(interop.str_in(c, "model"), input)?
             let known: Option<config_core.ModelsDevModel> = if catalog.model(specs.of(.Openai), request.model) is .Some(m) { .Some(m.to_owned()) } else { .None }
             let kept: Option<Kept> = if interop.get(c, "known").as_u64() is .Some(n) { .Some(Kept { response_id: "resp_1", messages: n }) } else { .None }
-            check_same("${request.model} ${input.encode()}", body(request, Limits.of(request.model, known), kept), interop.get(c, "body"))
+            check_same("${request.model} ${input.encode()}", ungrouped(body(request, Limits.of(request.model, known), kept)), ungrouped(interop.get(c, "body")))
         }
     }
 }

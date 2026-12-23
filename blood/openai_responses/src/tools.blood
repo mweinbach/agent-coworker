@@ -10,21 +10,34 @@ fn tools_json(request: inference.StepRequest) -> Vec<std.json.Value> {
         _ => .None
     }
     let runs_code = native.code_calls == .Some(.OpenaiResponses)
+    // OpenRouter has no groups.
+    let groups = if native.search == .Some(.OpenaiResponses) { inference.hidden_groups(request.tools, native.deferred) } else { [] }
     let out: Vec<std.json.Value> = []
     for t in request.tools {
-        let o: Map<str, std.json.Value> = Map.new()
-        o.insert("type", loose.text("function"))
-        o.insert("name", loose.text(t.name))
-        o.insert("description", loose.text(t.description))
-        o.insert("parameters", t.parameters.clone())
-        o.insert("strict", loose.flag(false))
-        if search.is_some() && native.deferred.contains(t.name) { o.insert("defer_loading", loose.flag(true)) }
-        if runs_code && native.for_code.contains(t.name) { o.insert("allowed_callers", loose.list([loose.text("direct"), loose.text("programmatic")])) }
-        out.push(config_core.object_value(o))
+        let is_hidden = search.is_some() && native.deferred.contains(t.name)
+        if !is_hidden || groups.is_empty() { out.push(function(t, is_hidden, runs_code && native.for_code.contains(t.name))) }
+    }
+    for g in groups {
+        out.push(loose.object([
+            ("type", loose.text("namespace")), ("name", loose.text(g.name)), ("description", loose.text(g.description)),
+            ("tools", loose.list([function(t, true, runs_code && native.for_code.contains(t.name)) for t in g.tools])),
+        ]))
     }
     if search is .Some(kind) { out.push(loose.object([("type", loose.text(kind))])) }
     if runs_code { out.push(loose.object([("type", loose.text("programmatic_tool_calling"))])) }
     out
+}
+
+priv fn function(t: inference.ToolDefinition, is_hidden: bool, is_for_code: bool) -> std.json.Value {
+    let o: Map<str, std.json.Value> = Map.new()
+    o.insert("type", loose.text("function"))
+    o.insert("name", loose.text(t.name))
+    o.insert("description", loose.text(t.description))
+    o.insert("parameters", t.parameters.clone())
+    o.insert("strict", loose.flag(false))
+    if is_hidden { o.insert("defer_loading", loose.flag(true)) }
+    if is_for_code { o.insert("allowed_callers", loose.list([loose.text("direct"), loose.text("programmatic")])) }
+    config_core.object_value(o)
 }
 
 /// Which of the tools in `native` the server refused with `e`.
@@ -32,7 +45,7 @@ pub fn refused_tools(e: inference.CallError, native: inference.NativeTools) -> i
     let about_request = if e.status is .Some(s) { s is 400 | 404 | 422 } else { e.kind is .Refused }
     if !about_request { return inference.RefusedTools {} }
     let s = std.text.ascii_lower_str(e.message)
-    let search = s.contains("tool_search") || s.contains("defer_loading")
+    let search = s.contains("tool_search") || s.contains("defer_loading") || s.contains("namespace")
     let code = s.contains("programmatic_tool_calling") || s.contains("allowed_callers")
     if !search && !code && (s.contains("tools[") || s.contains("param: tools")) {
         for word in ["invalid", "unknown", "unsupported", "not supported", "unrecognized"] {

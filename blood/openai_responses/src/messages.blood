@@ -133,7 +133,10 @@ priv fn Input.add_answer(mut t: Input, m: inference.Message, model: str, at: u64
                 o.insert("call_id", loose.text(parts.call))
                 o.insert("name", loose.text(name))
                 o.insert("arguments", loose.text(config_core.object_value(arguments).encode()))
-                if own { if provider_meta.extra.get_cloned(CALLER_KEY) is .Some(c) { o.insert("caller", c) } }
+                if own {
+                    if provider_meta.extra.get_cloned(CALLER_KEY) is .Some(c) { o.insert("caller", c) }
+                    if provider_meta.extra.get_cloned(NAMESPACE_KEY) is .Some(n) { o.insert("namespace", n) }
+                }
                 t.calls.push(parts.call.clone())
                 t.out.push(config_core.object_value(o))
             }

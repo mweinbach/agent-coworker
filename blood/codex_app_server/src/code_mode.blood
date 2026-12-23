@@ -67,7 +67,7 @@ fn Scripts.takes_tool(mut s: Scripts, item: std.json.Value, is_done: bool) -> bo
         for i in 0..s.running.len() { if s.running[i].call == call { s.running[i].sources.append_cloned(found) } }
         return true
     }
-    let tool = loose.string_at(item, "tool") ?? ""
+    let tool = whole_name(item) ?? ""
     for i in 0..s.running.len() {
         if s.running[i].is_at is .Started { .. } && s.running[i].calls(tool) {
             s.running[i].hidden = true

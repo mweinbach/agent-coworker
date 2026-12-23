@@ -143,13 +143,13 @@ priv fn real_path(path: str) -> str {
 priv const CODEX_HAS: [str; 5] = ["bash", "write", "edit", "webFetch", "web_fetch"]
 priv const CODEX_READS: [str; 3] = ["read", "glob", "grep"]
 
-/// Our tools that go to Codex, under the names it gets.
+/// Our tools that go to Codex.
 fn tools_for(request: inference.StepRequest, scoped: bool) -> Vec<inference.ToolDefinition> {
     if has_no_tools(request) { return [] }
     let out: Vec<inference.ToolDefinition> = []
     for t in request.tools {
         if config_core.one_of(t.name, CODEX_HAS) || (!scoped && config_core.one_of(t.name, CODEX_READS)) || !allows(request.allowed_tools, [t.name.clone()]) { continue }
-        out.push(inference.ToolDefinition { name: codex_name(t.name), description: t.description.clone(), parameters: t.parameters.clone() })
+        out.push(t.clone())
     }
     out
 }
@@ -157,5 +157,22 @@ fn tools_for(request: inference.StepRequest, scoped: bool) -> Vec<inference.Tool
 /// Codex keeps names that begin with `mcp__` for its own MCP servers.
 fn codex_name(name: str) -> str { if name.starts_with("mcp__") { "cowork_${name}" } else { name.clone() } }
 
-/// The name we know the tool by.
-fn our_name(name: str) -> str { if name.starts_with("cowork_mcp__") { name["cowork_".len()..].clone() } else { name.clone() } }
+/// What Codex calls the tool `tool` of the group `group`. Together with the group it's the same as [[codex_name]] for a tool of an
+/// MCP server.
+fn name_in_group(group: str, tool: str) -> str {
+    if group != inference.OWN_GROUP { if inference.mcp_parts(tool) is .Some((_, own)) { return own } }
+    codex_name(tool)
+}
+
+/// The whole name of the tool that Codex means, as the model's scripts write it. `v` is a call or an item.
+fn whole_name(v: std.json.Value) -> Option<str> {
+    let .Some(tool) = loose.string_at(v, "tool") else { return .None }
+    .Some(if loose.text_at(v, "namespace") is .Some(group) { "${group}__${tool}" } else { tool })
+}
+
+/// The name we know the tool by. `name` is a [[whole_name]].
+fn our_name(name: str) -> str {
+    let own = "${inference.OWN_GROUP}__"
+    let rest = if name.starts_with(own) { name[own.len()..].clone() } else { name.clone() }
+    if rest.starts_with(inference.SERVER_GROUP) { rest["cowork_".len()..].clone() } else { rest }
+}

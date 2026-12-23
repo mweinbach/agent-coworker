@@ -7,6 +7,8 @@ pub struct Plan {
     priv sandbox: Sandbox,
     /// Our tools in Codex's form.
     priv tools: Vec<std.json.Value>,
+    /// Their names, as we know them.
+    priv names: Vec<str>,
     /// The tools this turn may use, or none for all.
     priv allowed: Option<Vec<str>>,
     priv instructions: str,
@@ -18,16 +20,31 @@ pub fn Plan.of(request: inference.StepRequest, setup: Setup) -> Plan {
     let rights = rights_for(request, setup.rights)
     let tools = tools_for(request, !rights.target_paths.is_empty())
     let sandbox = sandbox_of(rights, setup, !tools.is_empty())
+    let groups = inference.hidden_groups(tools, request.hidden_tools())
+    let wired: Vec<std.json.Value> = []
+    for t in tools { if !groups.any({ g => g.has(t.name) }) { wired.push(wire_tool(codex_name(t.name), t, false)) } }
+    for g in groups { wired.push(wire_group(g)) }
     Plan {
-        config: config_of(request, sandbox.web_search), instructions: instructions_of(request.system_prompt, tools, setup.runtime, tools_off),
-        allowed: if tools_off { .Some([]) } else { request.allowed_tools.clone() }, tools: [wire_tool(t) for t in tools], sandbox, request: request.clone(),
+        config: config_of(request, sandbox.web_search), instructions: instructions_of(request.system_prompt, tools, groups, setup.runtime, tools_off),
+        allowed: if tools_off { .Some([]) } else { request.allowed_tools.clone() }, tools: wired,
+        names: [t.name.clone() for t in tools], sandbox, request: request.clone(),
         setup: setup.clone(),
     }
 }
 
-priv fn wire_tool(t: inference.ToolDefinition) -> std.json.Value {
+priv fn wire_tool(name: str, t: inference.ToolDefinition, is_hidden: bool) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("type", loose.text("function")), ("name", loose.text(name)), ("description", loose.text(t.description)), ("inputSchema", t.parameters.clone()),
+    ]
+    if is_hidden { fields.push(("deferLoading", loose.flag(true))) }
+    loose.object(fields)
+}
+
+/// Codex only hides tools that are in a namespace. The thread doesn't start with others.
+priv fn wire_group(g: inference.ToolGroup) -> std.json.Value {
     loose.object([
-        ("type", loose.text("function")), ("name", loose.text(t.name)), ("description", loose.text(t.description)), ("inputSchema", t.parameters.clone()),
+        ("type", loose.text("namespace")), ("name", loose.text(g.name)), ("description", loose.text(g.description)),
+        ("tools", loose.list([wire_tool(name_in_group(g.name, t.name), t, true) for t in g.tools])),
     ])
 }
 

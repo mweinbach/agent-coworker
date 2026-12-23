@@ -28,6 +28,7 @@ pub struct ToolPlan {
 }
 
 /// Who gets the tools, and what they can do.
+@derive(Copy)
 pub struct ToolPlanFor {
     pub provider: protocol.ProviderId,
     /// From [[KnownEndpoints.tools]], so without what the user turned off or the server refused.

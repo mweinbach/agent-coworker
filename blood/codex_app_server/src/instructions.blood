@@ -3,8 +3,8 @@ namespace codex_app_server
 
 priv const RUNTIME_HEADING: str = "## Cowork Runtime"
 
-/// The system prompt with what is different under Codex in front. `tools` are ours, under the names Codex gets.
-fn instructions_of(system: str, tools: Vec<inference.ToolDefinition>, runtime: Option<Runtime>, tools_off: bool) -> str {
+/// The system prompt with what is different under Codex in front. `tools` are ours, and those in `groups` are hidden.
+fn instructions_of(system: str, tools: Vec<inference.ToolDefinition>, groups: Vec<inference.ToolGroup>, runtime: Option<Runtime>, tools_off: bool) -> str {
     // It's about our own shell tool.
     let rest = without_section(system, "## Shell Execution Policy")
     if tools_off {
@@ -18,13 +18,18 @@ fn instructions_of(system: str, tools: Vec<inference.ToolDefinition>, runtime: O
     if tools.is_empty() {
         lines.push("No Cowork dynamic tools are available for this turn.")
     } else {
-        let names = std.text.join(["`${t.name}`" for t in tools], ", ")
-        lines.push("Available Cowork dynamic tools for this turn: ${names}.")
+        let names: Vec<str> = []
+        for t in tools { if !groups.any({ g => g.has(t.name) }) { names.push("`${codex_name(t.name)}`") } }
+        if !names.is_empty() { lines.push("Available Cowork dynamic tools for this turn: ${std.text.join(names, ", ")}.") }
+        if !groups.is_empty() {
+            let hidden = std.text.join(["`${g.name}` (${g.tools.len()})" for g in groups], ", ")
+            lines.push("Cowork has more dynamic tools in these namespaces: ${hidden}. You only see them after you look for them, so do that before you say that something can't be done.")
+        }
         lines.push("Use only the listed Cowork dynamic tools for capabilities described in their tool definitions.")
     }
     if tools.any({ t => t.name == "AskUserQuestion" }) { lines.push("For user clarification, call Cowork's dynamic `AskUserQuestion` tool directly.") }
     lines.push("Never call the native `request_user_input` tool, which is unavailable on Cowork's Default-mode turns.")
-    if tools.any({ t => t.name.starts_with("cowork_mcp__") }) {
+    if tools.any({ t => codex_name(t.name).starts_with(inference.SERVER_GROUP) }) {
         lines.push("Cowork MCP tools are exposed with `cowork_mcp__{serverName}__{toolName}` names and routed back to the original `mcp__{serverName}__{toolName}` harness tools.")
     }
     let sections: Vec<str> = [std.text.join(lines, "\n")]

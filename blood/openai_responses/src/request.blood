@@ -4,6 +4,9 @@ namespace openai_responses
 /// Where a tool call keeps the program that made it, if the model didn't call the tool itself.
 const CALLER_KEY: str = "openaiCaller"
 
+/// The group that the called tool is in, if it was hidden.
+const NAMESPACE_KEY: str = "openaiNamespace"
+
 /// Where a call of one of OpenAI's own tools keeps the item it came in, which goes back unchanged.
 const RAW_ITEM_KEY: str = "openaiRawItem"
 

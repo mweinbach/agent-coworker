@@ -256,6 +256,7 @@ priv fn AnswerReader.end_item(mut r: AnswerReader, place: Option<u64>, item: std
             out.push(.ToolCallEnd { key: key.clone(), name: name.clone(), arguments: .Some(args.clone()) })
             meta.openai_call_id = .Some(call)
             if loose.value_at(item, "caller") is .Some(c) { if c.is_object() { meta.extra.insert(CALLER_KEY.clone(), c) } }
+            if loose.text_at(item, "namespace") is .Some(n) { meta.extra.insert(NAMESPACE_KEY.clone(), loose.text(n)) }
             .ToolCall { id: key, name, arguments: args, provider_meta: meta }
         }
         "tool_search_call" => {

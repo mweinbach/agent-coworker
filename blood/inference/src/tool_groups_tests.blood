@@ -1,0 +1,22 @@
+namespace inference
+
+test "hidden tools are in groups" {
+    let names: Vec<str> = ["read", "mcp__mail__send", "webSearch", "mcp__files__a__b", "mcp__mail__list", "mcp__odd", "mcp__${"s".repeat(60)}__t"]
+    let tools = [ToolDefinition { name: n.clone(), description: "", parameters: .Null } for n in names]
+    let groups = hidden_groups(tools, [n.clone() for n in names if n != "read"])
+    assert [g.name.clone() for g in groups] == ["cowork_mcp__mail", "cowork", "cowork_mcp__files"]
+    assert groups[0].description == "Tools of the MCP server mail: send, list"
+    assert [t.name.clone() for t in groups[0].tools] == ["mcp__mail__send", "mcp__mail__list"]
+    // Without a server, or with too long a name.
+    assert [t.name.clone() for t in groups[1].tools] == ["webSearch", "mcp__odd", "mcp__${"s".repeat(60)}__t"]
+    assert mcp_parts("mcp__files__a__b") == .Some(("files", "a__b"))
+    assert hidden_groups(tools, []).is_empty()
+}
+
+test "a description has room for some names" {
+    let tools = [ToolDefinition { name: "mcp__files__${"x".repeat(50)}${i}", description: "", parameters: .Null } for i in 0..40]
+    let names = [t.name.clone() for t in tools]
+    let groups = hidden_groups(tools, names)
+    let said = groups[0].description.clone()
+    assert said.len() <= 1024 && said.len() > 900 && said.ends_with(" more") && said.contains("x0, x")
+}

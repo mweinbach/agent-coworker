@@ -31,7 +31,7 @@ priv fn renamed(call: std.json.Value, name: str, input: std.json.Value) -> std.j
     let .Object { keys, values } = call else { return call.clone() }
     for i in 0..keys.len() { if !config_core.one_of(keys[i], ["toolName", "tool_name", "name", "kind", "args", "rawInput"]) { new.push(keys[i], values[i].clone()) } }
     new.push("name", loose.text(name))
-    new.push("rawInput", input.clone())
+    new.push("rawInput", input)
     new.finish()
 }
 

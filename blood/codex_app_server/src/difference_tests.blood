@@ -33,6 +33,30 @@ test "only tools of the turn run, and only for this turn" {
     assert plan.ask("thread", "turn", "execCommandApproval", call_of("", "turn")) is .Refuse { .. }
 }
 
+test "hidden tools are in namespaces" {
+    let request = asking(.None)
+    request.tools = [inference.ToolDefinition { name: n.clone(), description: "", parameters: .Null } for n in ["skill", "mcp__mail__send", "webSearch"]]
+    request.set_native_tools(inference.NativeTools { deferred: ["mcp__mail__send", "webSearch"] })
+    let plan = Plan.of(request, SETUP)
+    let sent = plan.new_thread()
+    let tools = loose.items_of(at(sent, "dynamicTools"))
+    assert [loose.string_at(t, "name") ?? "" for t in tools] == ["skill", "cowork_mcp__mail", "cowork"]
+    // In a script, that makes `tools.cowork_mcp__mail__send`, as for a tool that isn't hidden.
+    let mail = loose.items_of(at(tools[1], "tools"))[0].clone()
+    assert loose.string_at(mail, "name") == .Some("send") && at(mail, "deferLoading") == loose.flag(true) && at(tools[0], "deferLoading") == .Null
+    let said = loose.string_at(sent, "developerInstructions") ?? ""
+    assert said.contains("for this turn: `skill`.\n") && said.contains("`cowork_mcp__mail` (1), `cowork` (1)")
+    for (group, tool, name) in [("cowork_mcp__mail", "send", "mcp__mail__send"), ("cowork", "webSearch", "webSearch")] {
+        let call = config_core.object_of(call_of(tool, "turn")) ?? Map.new()
+        call.insert("namespace", loose.text(group))
+        assert plan.ask("thread", "turn", "item/tool/call", config_core.object_value(call)) is .Run { name: run, .. } && run == name
+        call.insert("type", loose.text("dynamicToolCall"))
+        assert name_of_tool(config_core.object_value(call)) == name
+    }
+    assert plan.ask("thread", "turn", "item/tool/call", call_of("send", "turn")) is .Answer { .. }
+    assert our_name("cowork__cowork_mcp__odd") == "mcp__odd"
+}
+
 test "a turn needs something to say" {
     let said = try Plan.of(asking(.None), SETUP).turn("thread", 0)
     assert said is .Err(_)

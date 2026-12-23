@@ -75,11 +75,11 @@ So today's Rust version runs `codeMode` with neither of the two programs unless 
 
 ## What to build
 
-Now, with the providers:
+Now, with the providers. The first three are done:
 
 1. `inference.ToolPlan` makes the decision above for a turn. It says which tools go into the request, which of Cowork's helpers come with them, and what the provider has to be told.
 2. `agent_program` marks the tools that have to be in the request for Claude Code and Antigravity, and Claude Code gets the longer limit for descriptions.
-3. `codex_app_server` puts hidden tools into namespaces, and `openai_responses` too.
+3. `codex_app_server` and `openai_responses` put hidden tools into namespaces: `cowork_mcp__<server>` for each MCP server, and `cowork` for our other tools. `inference.hidden_groups` makes them. With OpenAI the functions keep their full names, so that nothing else has to know about it.
 4. A pure package, `code_mode`: the description of `codeMode` with the tools as TypeScript signatures, and the ranking for `tools.search` and `toolSearch`. Both searches use the same one.
 
 With the tools and the harness (steps 7c and 8):
@@ -92,5 +92,5 @@ With the tools and the harness (steps 7c and 8):
 ## How we know it works
 
 - Tests go through every provider with both settings on and off, with few and many tools, and with each refusal. They check that there is never more than one search, and that every tool can still be reached.
-- The real Codex, Claude Code and Antigravity each run a turn against a made-up model that calls a hidden tool.
+- The real Codex, Claude Code and Antigravity each run a turn against a made-up model that calls a hidden tool. Done with Codex 0.180.0, Claude Code 2.1.357 and Antigravity 1.6.3. `COWORK_LIVE_MANY=1` gives `live_turn` enough tools for that.
 - With real keys: the same task with many tools, once for each row of the table, comparing tokens, time and result.

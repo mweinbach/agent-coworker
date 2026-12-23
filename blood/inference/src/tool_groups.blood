@@ -1,0 +1,70 @@
+/// Hidden tools in groups. OpenAI and Codex call these namespaces, and their models find a tool better in one.
+/// https://developers.openai.com/api/docs/guides/tools-tool-search.md
+namespace inference
+
+/// The model sees the name and the description until it has looked for one of the tools.
+pub struct ToolGroup {
+    pub name: str,
+    pub description: str,
+    /// With their usual names.
+    pub tools: Vec<ToolDefinition> = [],
+}
+
+pub fn ToolGroup.has(g: ToolGroup, tool: str) -> bool {
+    for t in g.tools { if t.name == tool { return true } }
+    false
+}
+
+/// The group for all that doesn't belong to an MCP server.
+pub const OWN_GROUP: str = "cowork"
+
+/// What the groups of MCP servers begin with. The rest is the server's name.
+pub const SERVER_GROUP: str = "cowork_mcp__"
+
+/// The most that OpenAI and Codex take.
+priv const MOST_NAME: u64 = 64
+priv const MOST_DESCRIPTION: u64 = 1024
+
+/// Those of `tools` that are in `hidden`: a group for each MCP server, and one for the others.
+pub fn hidden_groups(tools: [ToolDefinition], hidden: Vec<str>) -> Vec<ToolGroup> {
+    let out: Vec<ToolGroup> = []
+    for t in tools {
+        if !hidden.contains(t.name) { continue }
+        let name = group_of(t.name)
+        let place = out.len()
+        for i in 0..out.len() { if out[i].name == name { place = i } }
+        if place == out.len() { out.push(ToolGroup { name, description: "" }) }
+        out[place].tools.push(t.clone())
+    }
+    for g in mut out { g.description = description_of(g) }
+    out
+}
+
+priv fn group_of(tool: str) -> str {
+    let .Some((server, _)) = mcp_parts(tool) else { return OWN_GROUP.clone() }
+    let name = "${SERVER_GROUP}${server}"
+    if name.len() > MOST_NAME { OWN_GROUP.clone() } else { name }
+}
+
+/// The server and the tool in `mcp__server__tool`.
+pub fn mcp_parts(name: str) -> Option<(str, str)> {
+    if !name.starts_with("mcp__") { return .None }
+    let rest = name["mcp__".len()..].clone()
+    let at = rest.find("__") catch { NotFound {} => return .None }
+    let server = rest[0..at].clone()
+    let tool = rest[at + 2..].clone()
+    if server == "" || tool == "" { .None } else { .Some((server, tool)) }
+}
+
+/// Names what is in the group, as far as there is room.
+priv fn description_of(g: ToolGroup) -> str {
+    let is_own = g.name == OWN_GROUP
+    let out = if is_own { "More tools of Cowork: " } else { "Tools of the MCP server ${g.name[SERVER_GROUP.len()..]}: " }
+    for i in 0..g.tools.len() {
+        let name = if is_own { g.tools[i].name.clone() } else if mcp_parts(g.tools[i].name) is .Some((_, tool)) { tool } else { g.tools[i].name.clone() }
+        let more = " and ${g.tools.len() - i} more"
+        if out.len() + name.len() + 2 + more.len() > MOST_DESCRIPTION { return "$out$more" }
+        out.push(if i > 0 { ", $name" } else { name })
+    }
+    out
+}

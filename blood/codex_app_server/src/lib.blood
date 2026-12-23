@@ -22,6 +22,8 @@
 ///   tools.
 /// - Codex can only run tools of ours that the turn gave it. In Rust, without a list of allowed tools, it can run
 ///   any. A question about another turn is refused.
+/// - Hidden tools are in namespaces, one for each MCP server. Codex hides no others. Rust sends every tool at once, and adds
+///   a search of Cowork's own.
 /// - `execCommandApproval` and `applyPatchApproval` are refused. They come from an API that we don't use, and Codex
 ///   wouldn't understand Rust's answer.
 /// - If the folder to work in doesn't exist, the error says so.

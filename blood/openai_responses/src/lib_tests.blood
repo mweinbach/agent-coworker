@@ -78,6 +78,35 @@ test "an answer keeps its phase for its own model" {
     }
 }
 
+test "hidden tools are in namespaces" {
+    let r = inference.StepRequest { model: "gpt-5.6-sol", turn_id: "t", messages: [a_message(.User, "Hi")] }
+    r.tools = [inference.ToolDefinition { name: n.clone(), description: "", parameters: .Null } for n in ["mcp__mail__send", "read", "webSearch"]]
+    r.set_native_tools(inference.NativeTools { search: .Some(.OpenaiResponses), deferred: ["mcp__mail__send", "webSearch"], code_calls: .Some(.OpenaiResponses), for_code: ["read", "webSearch"] })
+    let sent = [t.clone() for t in loose.items_of(body(r, limits_of(r.model)?, .None).get("tools")?)]
+    assert [loose.string_at(t, "name") ?? loose.string_at(t, "type") ?? "" for t in sent] == ["read", "cowork_mcp__mail", "cowork", "tool_search", "programmatic_tool_calling"]
+    let mail = loose.items_of(sent[1].get("tools")?)[0].clone()
+    assert loose.string_at(mail, "name") == .Some("mcp__mail__send") && has(mail, "defer_loading") && !has(mail, "allowed_callers")
+    assert has(loose.items_of(sent[2].get("tools")?)[0], "allowed_callers") && !has(sent[0], "defer_loading")
+    // OpenRouter doesn't know them.
+    r.set_native_tools(inference.NativeTools { search: .Some(.OpenrouterResponses), deferred: ["mcp__mail__send", "webSearch"] })
+    assert [loose.string_at(t, "type") ?? "" for t in loose.items_of(body(r, limits_of(r.model)?, .None).get("tools")?)] == ["function", "function", "function", "openrouter:tool_search"]
+}
+
+test "a call goes back with the namespace it came with" {
+    let reader = AnswerReader.new("m")
+    let events: Vec<inference.StreamEvent> = []
+    assert !reader.add(r#"{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","call_id":"c1","namespace":"cowork_mcp__mail","name":"mcp__mail__send","arguments":"{}"}}"#, mut events)?
+    assert reader.add("{\"type\":\"response.completed\"}", mut events)?
+    let answer = reader.finish("id", "now", mut events)?.message
+    // Cowork finds the tool by its usual name.
+    assert events.any({ e => e is .ToolCallEnd { name, .. } && name == "mcp__mail__send" })
+    let next = inference.StepRequest { model: "m", turn_id: "t", messages: [a_message(.User, "Hi"), answer] }
+    assert body(next, limits_of("m")?, .None).encode().contains("\"namespace\":\"cowork_mcp__mail\"")
+    // Another model never saw the namespace.
+    next.model = "n"
+    assert !body(next, limits_of("n")?, .None).encode().contains("namespace")
+}
+
 test "nothing to go on from if OpenAI keeps nothing" {
     let request = inference.StepRequest { model: "m", turn_id: "t", messages: [a_message(.User, "Hi")] }
     let answer = a_message(.Assistant, "Hi")

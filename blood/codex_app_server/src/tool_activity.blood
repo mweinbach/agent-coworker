@@ -108,10 +108,9 @@ fn Tools.fail_open(mut t: Tools, message: str, mut out: Vec<inference.StreamEven
 }
 
 priv fn name_of_tool(item: std.json.Value) -> str {
-    let tool = loose.string_at(item, "tool")
     match loose.string_at(item, "type") ?? "" {
-        "mcpToolCall" => "${loose.string_at(item, "server") ?? "mcp"}.${tool ?? "tool"}"
-        "dynamicToolCall" => our_name(tool ?? "dynamicTool")
+        "mcpToolCall" => "${loose.string_at(item, "server") ?? "mcp"}.${loose.string_at(item, "tool") ?? "tool"}"
+        "dynamicToolCall" => our_name(whole_name(item) ?? "dynamicTool")
         kind => kind.clone()
     }
 }

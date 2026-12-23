@@ -13,6 +13,11 @@ pub enum Ask {
     Question,
 }
 
+/// Codex answers the model after a while even if its script goes on, by default after 30 seconds. The model then has to ask
+/// again and again how far it is. With `begins`, this method tells Codex that the user is being asked something in the thread, and
+/// Codex then waits until as many calls without it have come. It counts them itself for its own questions.
+pub fn holds_for_user(begins: bool) -> str { if begins { "thread/increment_elicitation" } else { "thread/decrement_elicitation" } }
+
 /// Reads a request. Whatever the turn may not use is refused here.
 pub fn Plan.ask(p: Plan, thread_id: str, turn_id: str, method: str, params: std.json.Value) -> Ask {
     // JSON-RPC's codes for bad parameters and unknown methods.

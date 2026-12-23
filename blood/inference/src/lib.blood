@@ -27,6 +27,7 @@
 /// - A [[ToolPlan]] gives each turn one way to find tools. Rust chooses code mode and tool search separately, and often
 ///   offers two or three. It also hides tools when there are only a few.
 /// - The model's code in a provider's sandbox doesn't call `bash`, `write` and `edit`, because these may wait for the user.
+///   It may show pages with `html_render`, and at OpenAI ask the user, because a program there stops until the answer comes.
 /// - The tools that ask the user, look for other tools or call them are never hidden.
 /// - If there are too many endpoints, only the oldest is forgotten, not all.
 /// - The incremental parser for tool arguments isn't here, because only its own tests used it.

@@ -46,6 +46,9 @@ test "what a plan says" {
     assert native.native.for_code.contains("read") && native.native.for_code.contains("webSearch") && !native.native.for_code.contains("mcpCall")
     // These may have to wait for the user's approval.
     assert !native.native.for_code.contains("bash") && !native.native.for_code.contains("edit")
+    // OpenAI's program can wait for an answer. Anthropic's gives up on it after a few minutes.
+    assert native.native.for_code.contains("askUserQuestion")
+    assert !plan_at(.Anthropic, "claude-opus-5-6", HOW, RefusedTools {}, true, tools)?.native.for_code.contains("askUserQuestion")
     // Without code, nothing may be out of reach: `mcpCall` only passes calls on, so it stays in the request.
     let ours = plan_at(.Google, "gemini-4-pro", HOW, RefusedTools {}, true, tools)?
     assert ours.native == (NativeTools {}) && ours.helpers() == ["codeMode", "codeModeWait"]

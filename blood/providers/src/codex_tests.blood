@@ -218,6 +218,37 @@ turn() {
     }
 }
 
+test "Codex waits while the user is asked something" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("codex")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        // An older Codex doesn't know the two methods. The user never answers the second question.
+        let codex = d.codex(r#"
+ask() { say "{\"id\":\"$1\",\"method\":\"item/tool/call\",\"params\":{\"threadId\":\"th\",\"turnId\":\"tu1\",\"tool\":\"$2\",\"arguments\":$3}}"; }
+other() { say "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"Invalid request: unknown variant\"}}"; }
+turn() {
+  begin
+  ask a add '{}'; hear
+  ask b AskUserQuestion '{"question":"Which?"}'; hear; hear; hear
+  ask c AskUserQuestion '{"wait":1}'; hear
+  text done; end completed null
+}"#)?
+        let request = asking([user("Hi")])
+        request.tools.push(inference.ToolDefinition { name: "AskUserQuestion", description: "Asks", parameters: loose.object([]) })
+        let t = provide { NoCodexServers } { turn_with(codex, request, [], 0) }
+        assert t.error() == "" && t.sent == ["text done", "all done"]
+        assert t.heard == ["run add {}", "run AskUserQuestion {\"question\":\"Which?\"}", "run AskUserQuestion {\"wait\":1}", "stopped"]
+        // The answer comes before Codex may go on, and the last question is over before the next turn.
+        let after = d.log().filter { line => line.ends_with("_elicitation") || line.starts_with("{") }
+        let answer = "{\"id\":\"X\",\"result\":{\"contentItems\":[{\"type\":\"inputText\",\"text\":\"sum\"}],\"success\":true}}"
+        let (begins, ends) = ("thread/increment_elicitation", "thread/decrement_elicitation")
+        assert after == [answer.replace("X", "a"), begins.clone(), answer.replace("X", "b"), ends.clone(), begins.clone(), ends.clone()]
+        for method in [begins, ends] { for p in d.asked(method) { assert p.encode() == "{\"threadId\":\"th\"}" } }
+    }
+}
+
 test "another try gets a new thread with everything" {
     if no_shell() { return }
     provide { std.sys.Host, std.tasks.PoolTasks } {

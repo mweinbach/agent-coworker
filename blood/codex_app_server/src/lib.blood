@@ -24,6 +24,8 @@
 ///   any. A question about another turn is refused.
 /// - Hidden tools are in namespaces, one for each MCP server. Codex hides no others. Rust sends every tool at once, and adds
 ///   a search of Cowork's own.
+/// - A script of Codex's may ask the user with our `AskUserQuestion` too, so the instructions don't say "directly". As long
+///   as the user thinks, [[holds_for_user]] keeps Codex from telling the model that the script is still running.
 /// - `execCommandApproval` and `applyPatchApproval` are refused. They come from an API that we don't use, and Codex
 ///   wouldn't understand Rust's answer.
 /// - If the folder to work in doesn't exist, the error says so.

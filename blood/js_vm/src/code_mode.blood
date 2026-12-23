@@ -23,6 +23,8 @@
 ///   a blocking catalog call or single native/GC stall cannot be preempted mid-call. `slice_ms`
 ///   is left `.None` while host calls are synchronous because `psychoscript` does not pause
 ///   `slice_ms` across `host_invoke_blood`.
+/// - `timeout_ms` leaves out how long calls wait for the user ([[CodeModeCatalog.waited_ns]]). In Rust it runs on, so an
+///   approval or an answer that takes longer than the limit comes too late.
 /// - Unsettled promises (`await new Promise(() => {})`) fail fast with `VmError.Execution`
 ///   ("The program stopped with an unresolved promise.") instead of Rust's "never settle" phrasing.
 /// - `host_ns_keys` returns `[]` for `HOST_BLOOD_NS_TAG` (`host.blood:376`), so the wrapper patches
@@ -204,6 +206,9 @@ pub service CodeModeCatalog {
     fn string_parameter(name: str) -> Option<str>
     /// Returns `true` when the caller has requested cancellation of the active run.
     fn is_cancelled() -> bool
+    /// How long this run's calls have waited for the user so far, for an answer or an approval. The run's
+    /// `timeout_ms` leaves that time out.
+    fn waited_ns() -> u64
 }
 
 /// Options controlling [[execute_code_mode]].
@@ -598,6 +603,8 @@ priv struct CmHostState {
     cancelled: bool,
     fatal: Option<str>,
     console: BoundedConsoleBuffer,
+    /// How long calls have waited for the user.
+    waited_ns: u64,
 }
 
 priv fn cm_program_error(message: str) -> ps.Return {
@@ -701,7 +708,8 @@ priv fn cm_dispatch(
         })
     }
 
-    let started_ns: u64 = if emit_events { std.sys.Clock.now() } else { 0 }
+    let waited_before = CodeModeCatalog.waited_ns()
+    let started_ns = std.sys.Clock.now()
     let result: Result<std.json.Value, str> = match op {
         .Search => CodeModeCatalog.search_with_options(payload)
         .Call => match payload.get_view("arguments") {
@@ -709,11 +717,14 @@ priv fn cm_dispatch(
             .None => CodeModeCatalog.call(tool_name, std.json.Value.Null)
         }
     }
-    let duration_ms: u64 = if emit_events {
-        let ended_ns = std.sys.Clock.now()
-        if ended_ns >= started_ns { (ended_ns - started_ns) / 1_000_000 } else { 0 }
-    } else {
-        0
+    let ended_ns = std.sys.Clock.now()
+    let took_ns: u64 = if ended_ns >= started_ns { ended_ns - started_ns } else { 0 }
+    let duration_ms = took_ns / 1_000_000
+    let waited_after = CodeModeCatalog.waited_ns()
+    if waited_after > waited_before {
+        // Never more than the call took, or the program's clock would run backwards.
+        let waited = std.num.min(waited_after - waited_before, took_ns)
+        std.sync.Shared.with_mutex<CmHostState, ()>(st, { mut s => s.waited_ns += waited })
     }
     let post_cancelled = CodeModeCatalog.is_cancelled()
     match result {
@@ -788,6 +799,16 @@ priv fn cm_dispatch(
 
 priv fn cm_release_state(move st: std.sync.Shared<std.sync.Mutex<CmHostState>>) {
     std.sync.Shared.release_mutex<CmHostState>(move st)
+}
+
+/// The clock for the program's time limit. It stands still while a call waits for the user.
+priv layer CmProgramClock(move st: std.sync.Shared<std.sync.Mutex<CmHostState>>): std.sys.Clock needs { std.sys.Clock } {
+    defer cm_release_state(move st)
+
+    fn now() -> u64 { std.sys.Clock.now() - std.sync.Shared.with_mutex<CmHostState, u64>(st, { mut s => s.waited_ns }) }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
 }
 
 priv layer CmHost(move st: std.sync.Shared<std.sync.Mutex<CmHostState>>): ps.Host needs { CodeModeCatalog, CodeModeCallEventSink, std.sys.Clock } {
@@ -1280,10 +1301,13 @@ pub fn execute_code_mode(
         cancelled: false,
         fatal: .None,
         console: BoundedConsoleBuffer.new(limits.max_console_logs, limits.max_console_line_chars),
+        waited_ns: 0,
     })
     let for_host = shared.share()
+    let for_clock = shared.share()
     let outcome = provide { CmHost(move for_host), ps.InternalSecrets } {
-        ps.run_pure(spec, script)
+        // Only the program gets this clock. The host measures with the real one.
+        provide { CmProgramClock(move for_clock) } { ps.run_pure(spec, script) }
     }
 
     let fatal: Option<str> = .None

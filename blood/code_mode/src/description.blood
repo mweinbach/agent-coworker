@@ -115,7 +115,7 @@ priv fn rules(tools: [inference.ToolDefinition], limits: js_vm.CodeModeLimits, h
         "\n- ${search}",
         "\n- Await every call. Start independent ones together with Promise.all or Promise.allSettled (check each status); up to ${limits.max_concurrency} run at once. Calls that change something run one after the other.",
         "\n- Loop, branch, filter and join here instead of passing results through yourself. `return` only the JSON you need to decide what's next. The console is only for finding mistakes.",
-        "\n- Each run is a new VM without files, network, timers, import or eval, for up to ${seconds(limits.timeout_ms)}s and ${limits.max_calls} calls.",
+        "\n- Each run is a new VM without files, network, timers, import or eval, for up to ${seconds(limits.timeout_ms)}s and ${limits.max_calls} calls. Waiting for the user doesn't count.",
     ]
     if has_servers { out.push("\n- Tools of MCP servers are `tools.mcp__<server>__<tool>(input)`. If one of them runs code, pass that as a string. It can't use the tools here.") }
     out

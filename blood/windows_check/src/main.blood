@@ -46,6 +46,7 @@ priv layer NoTools: js_vm.CodeModeCatalog {
     fn tool_names() -> Vec<str> { [] }
     fn string_parameter(_name: str) -> Option<str> { .None }
     fn is_cancelled() -> bool { false }
+    fn waited_ns() -> u64 { 0 }
 }
 
 priv layer NoBridge: js_vm.WorkflowVmBridge {

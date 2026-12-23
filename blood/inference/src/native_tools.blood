@@ -90,18 +90,29 @@ pub fn ToolDefinition.stays_in_request(t: ToolDefinition) -> bool {
     config_core.one_of(name, CORE_TOOLS) || config_core.one_of(name, ALWAYS_THERE)
 }
 
-/// Tools that ask the user, only pass a call on, or show the model something it has to see itself.
-priv const NOT_FOR_CODE: [str; 8] = ["askuserquestion", "toolsearch", "toolcall", "mcpcall", "codemode", "codemodewait", "html_render", "html_preview"]
+/// Tools that only pass a call on. Code calls the other tool itself.
+priv const PASS_ON: [str; 5] = ["toolsearch", "toolcall", "mcpcall", "codemode", "codemodewait"]
 
-/// Whether the model's code may call `t` in `codeMode`.
-pub fn ToolDefinition.suits_our_code(t: ToolDefinition) -> bool { !config_core.one_of(std.text.ascii_lower_str(t.name), NOT_FOR_CODE) }
+/// Whether the model's code may call `t` in `codeMode`. That includes tools that ask the user: the program waits for the
+/// answer, and its time stands still.
+pub fn ToolDefinition.suits_our_code(t: ToolDefinition) -> bool { !config_core.one_of(std.text.ascii_lower_str(t.name), PASS_ON) }
 
 /// Whether the model's code may call `t` from the provider's sandbox.
 pub fn ToolDefinition.suits_code(t: ToolDefinition, how: NativeCodeCalls) -> bool {
-    if !t.suits_our_code() { return false }
-    // Anthropic's code execution refuses schemas with references.
-    !(how is .AnthropicCodeExecution20260120 && has_reference(t.parameters))
+    // The answer of `html_preview` is a picture. Our own code can pass that on to the model. The
+    // providers don't say what theirs does with it.
+    if !t.suits_our_code() || std.text.ascii_lower_str(t.name) == "html_preview" { return false }
+    match how {
+        // A program there stops until the answer comes, and no limit is documented.
+        .OpenaiResponses | .CodexCodeMode => true
+        // A call there fails after about 4 minutes, which is too short for a question. It also refuses schemas with
+        // references.
+        .AnthropicCodeExecution20260120 => !asks_user(t.name) && !has_reference(t.parameters)
+    }
 }
+
+/// Whether the tool with this name asks the user something, so that its answer can take any time.
+pub fn asks_user(name: str) -> bool { config_core.one_of(std.text.ascii_lower_str(name), ["askuserquestion", "ask_user_question"]) }
 
 priv fn has_reference(v: std.json.Value) -> bool {
     match v {

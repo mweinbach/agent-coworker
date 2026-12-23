@@ -176,4 +176,8 @@ pub fn Outbox.refuse(o: Outbox, id: std.json.Value, code: i64, message: str) {
 
 pub fn Outbox.tell(o: Outbox, method: str, params: std.json.Value) { o.put([("method", loose.text(method)), ("params", params.clone())]) }
 
+/// Asks something of which the answer doesn't matter, not even whether the program knows `method`. [[Peer.next]] leaves the
+/// answer out. No other request may have the same `id`.
+pub fn Outbox.ask(o: Outbox, id: str, method: str, params: std.json.Value) { o.put([("id", loose.text("unheard-${id}")), ("method", loose.text(method)), ("params", params.clone())]) }
+
 priv fn Outbox.put(o: Outbox, members: [(str, std.json.Value)]) { let _ = o.lines.try_send(line_of(o.versioned, members)) }

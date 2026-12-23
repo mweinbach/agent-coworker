@@ -27,7 +27,7 @@ fn instructions_of(system: str, tools: Vec<inference.ToolDefinition>, groups: Ve
         }
         lines.push("Use only the listed Cowork dynamic tools for capabilities described in their tool definitions.")
     }
-    if tools.any({ t => t.name == "AskUserQuestion" }) { lines.push("For user clarification, call Cowork's dynamic `AskUserQuestion` tool directly.") }
+    if tools.any({ t => inference.asks_user(t.name) }) { lines.push("For user clarification, call Cowork's dynamic `AskUserQuestion` tool.") }
     lines.push("Never call the native `request_user_input` tool, which is unavailable on Cowork's Default-mode turns.")
     if tools.any({ t => codex_name(t.name).starts_with(inference.SERVER_GROUP) }) {
         lines.push("Cowork MCP tools are exposed with `cowork_mcp__{serverName}__{toolName}` names and routed back to the original `mcp__{serverName}__{toolName}` harness tools.")

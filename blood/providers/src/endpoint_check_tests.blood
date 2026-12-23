@@ -133,8 +133,11 @@ test "the same tools as in Rust" {
             // Rust can hide these three, although the model needs them to ask the user or to find what is hidden.
             let differs = config_core.one_of(t.name, ["askUserQuestion", "toolSearch", "toolCall"])
             assert interop.get(c, "stays").as_bool() == .Some(t.stays_in_request() != differs)
-            assert interop.get(c, "openai").as_bool() == .Some(t.suits_code(.OpenaiResponses))
-            assert interop.get(c, "anthropic").as_bool() == .Some(t.suits_code(.AnthropicCodeExecution20260120))
+            // In Rust, code in a provider's sandbox can neither ask the user nor show a page.
+            let shows = t.name == "html_render"
+            let refers = t.parameters.encode().contains("ref\":\"#")
+            assert interop.get(c, "openai").as_bool() == .Some(t.suits_code(.OpenaiResponses) != (shows || inference.asks_user(t.name)))
+            assert interop.get(c, "anthropic").as_bool() == .Some(t.suits_code(.AnthropicCodeExecution20260120) != (shows && !refers))
         }
     }
 }

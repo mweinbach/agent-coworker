@@ -47,6 +47,7 @@ priv fn as_rust(sent: std.json.Value) -> std.json.Value {
     let .Some(config) = config_core.section(all, "config") else { return sent.clone() }
     let features = config_core.section(config, "features") ?? Map.new()
     let _ = features.remove("image_generation")
+    if all.get_view("developerInstructions") is .Some(text) { all.insert("developerInstructions", loose.text((text.as_str() ?? "").replace("`AskUserQuestion` tool.", "`AskUserQuestion` tool directly."))) }
     config.insert("features", config_core.object_value(features))
     if config_core.section(config, "tools") is .Some(tools) {
         let _ = tools.remove("update_plan")

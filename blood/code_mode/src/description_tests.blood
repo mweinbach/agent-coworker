@@ -105,11 +105,14 @@ test "a plan's tools can go straight into the description and the search" {
     let who = inference.ToolPlanFor { provider: .Google, can: inference.EndpointTools {}, how: protocol.ToolCallingConfig { code_mode: true, deferred_tool_search: true, strategy: .Auto }, has_key: true }
     let plan = inference.ToolPlan.of(who, tools)
     assert plan.path is .OurCode && plan.behind.len() == 20
+    tools.push(described_tool("mcpCall", "Calls a tool.", ["a"]))
     let behind: Vec<inference.ToolDefinition> = [t.clone() for t in tools if plan.behind.contains(t.name)]
     let text = code_mode_description(plan.in_request(tools), behind, CodeModeSetup {})
+    for name in ["askUserQuestion", "html_render", "html_preview"] { assert text.contains(name) }
     let index = ToolIndex.for_code(tools)
     for t in tools {
-        let can_call = !(t.name is "askUserQuestion" | "html_render" | "html_preview")
+        // Code can ask the user and show pages too. It only doesn't need a tool that calls another one.
+        let can_call = t.name != "mcpCall"
         assert !text.contains(t.name) || can_call
         // The question is a name, so that tool comes first.
         let found = index.search_in_code(ToolQuery { text: t.name.clone() }, []).names
@@ -120,7 +123,7 @@ test "a plan's tools can go straight into the description and the search" {
 test "the limits are in the text" {
     let limits = js_vm.CodeModeLimits { timeout_ms: 1_500, max_calls: 9, max_concurrency: 3, max_source_bytes: 1_234 }
     let t = code_mode_tool([], [], CodeModeSetup { limits })
-    assert t.description.contains("up to 3 run at once") && t.description.contains("up to 2s and 9 calls")
+    assert t.description.contains("up to 3 run at once") && t.description.contains("up to 2s and 9 calls. Waiting for the user doesn't count.")
     assert t.parameters.encode().contains("\"maxLength\":1234")
 }
 

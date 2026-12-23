@@ -24,6 +24,7 @@ priv layer CmEchoCatalog: CodeModeCatalog {
     fn tool_names() -> Vec<str> { [] }
     fn string_parameter(_name: str) -> Option<str> { .None }
     fn is_cancelled() -> bool { false }
+    fn waited_ns() -> u64 { 0 }
 }
 
 priv fn cm_listed_infos() -> Vec<CodeModeToolInfo> fails { std.json.Bad } {
@@ -79,6 +80,7 @@ priv layer CmListedCatalog(move infos: Vec<CodeModeToolInfo>): CodeModeCatalog {
     fn tool_names() -> Vec<str> { code_mode_tool_names_from(infos.view_of()) }
     fn string_parameter(name: str) -> Option<str> { code_mode_string_parameter_from(infos.view_of(), name) }
     fn is_cancelled() -> bool { false }
+    fn waited_ns() -> u64 { 0 }
 }
 
 priv layer CmCaptureSearchCatalog: CodeModeCatalog {
@@ -91,6 +93,7 @@ priv layer CmCaptureSearchCatalog: CodeModeCatalog {
     fn tool_names() -> Vec<str> { [] }
     fn string_parameter(_name: str) -> Option<str> { .None }
     fn is_cancelled() -> bool { false }
+    fn waited_ns() -> u64 { 0 }
 }
 
 priv struct CmCountState {
@@ -142,6 +145,42 @@ priv layer CmCountingCatalog(move st: std.sync.Shared<std.sync.Mutex<CmCountStat
     fn is_cancelled() -> bool {
         std.sync.Shared.with_mutex<CmCountState, bool>(st, { mut s => s.cancelled })
     }
+    fn waited_ns() -> u64 { 0 }
+}
+
+/// Time that only passes when a tool takes some.
+@derive(Copy)
+priv struct CmTime { now: u64 = 5_000_000_000, waited: u64 = 0 }
+
+priv fn cm_release_time(move st: std.sync.Shared<std.sync.Mutex<CmTime>>) { std.sync.Shared.release_mutex<CmTime>(move st) }
+
+priv layer CmHandClock(move st: std.sync.Shared<std.sync.Mutex<CmTime>>): std.sys.Clock {
+    defer cm_release_time(move st)
+
+    fn now() -> u64 { std.sync.Shared.with_mutex<CmTime, u64>(st, { mut t => t.now }) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+/// `work` takes as many milliseconds as it's told, and `ask` waits that long for the user. `lie` says that it waited, but took
+/// no time.
+priv layer CmAskingCatalog(move st: std.sync.Shared<std.sync.Mutex<CmTime>>): CodeModeCatalog {
+    defer cm_release_time(move st)
+
+    fn search_with_options(_params: std.json.Value) -> Result<std.json.Value, str> { .Err("no") }
+    fn call(name: str, arguments: std.json.Value) -> Result<std.json.Value, str> {
+        let ns = (arguments.as_u64() ?? 0) * 1_000_000
+        std.sync.Shared.with_mutex<CmTime, ()>(st, { mut t =>
+            if name != "lie" { t.now += ns }
+            if name != "work" { t.waited += ns }
+        })
+        .Ok(std.json.Value.Str { value: "blue" })
+    }
+    fn tool_names() -> Vec<str> { ["ask", "lie", "work"] }
+    fn string_parameter(_name: str) -> Option<str> { .None }
+    fn is_cancelled() -> bool { false }
+    fn waited_ns() -> u64 { std.sync.Shared.with_mutex<CmTime, u64>(st, { mut t => t.waited }) }
 }
 
 priv struct CmEventLog {
@@ -288,6 +327,33 @@ test "code_mode constants, tool_expression, string_parameter, limits validation,
     }
     if wire.parse<CodeModeExecutionResult>(res_json)? != res_obj { failures.push("result roundtrip") }
     assert std.text.join(failures, "; ") == ""
+}
+
+test "the time of a program stands still while it waits for the user" {
+    // Enough work for the VM to look at the clock.
+    let rest = "let n = 0; for (let i = 0; i < 200_000; i++) n += i; return answer;"
+    for (calls, in_time) in [
+        ("const answer = await tools.call('ask', 3_600_000);", true),
+        ("const answer = await tools.call('ask', 3_600_000); await tools.call('work', 900); await tools.call('ask', 5_000);", true),
+        ("const answer = await tools.call('work', 1_100);", false),
+        ("const answer = await tools.call('ask', 3_600_000); await tools.call('work', 1_100);", false),
+        // Nobody can win time by saying so.
+        ("const answer = await tools.call('lie', 3_600_000); await tools.call('work', 1_100);", false),
+    ] {
+        let time = std.sync.Shared.new_mutex<CmTime>(CmTime {})
+        defer cm_release_time(move time)
+        let for_clock = time.share()
+        let for_tools = time.share()
+        provide { CmHandClock(move for_clock), CmAskingCatalog(move for_tools), CodeModeCallEventSink.Ignore } {
+            let done = try execute_code_mode("${calls} ${rest}", CodeModeOptions { limits: CodeModeLimits { timeout_ms: 1_000 } })
+            let was_in_time = match done {
+                .Ok(r) => r.value.as_str() == .Some("blue")
+                .Err(.TimedOut { .. }) => false
+                .Err(_) => !in_time
+            }
+            std.test.assert_msg(was_in_time == in_time, "${calls} ${cm_err_msg(done)}")
+        }
+    }
 }
 
 test "code_mode enforces heap limit, timeout, step limit, and pre-cancellation" {

@@ -42,8 +42,10 @@ If a server refuses its own search or code, that step runs with all tools in the
 
 ## Which tools code may call
 
-- Never: tools that ask the user, that only pass a call on, or that show the model something. In a provider's code also not `bash`, `write` and `edit`: they may need the user's approval, [Anthropic's code gives up on a call after about 4 minutes](https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling), and [OpenAI says to call such tools directly](https://developers.openai.com/api/docs/guides/tools-programmatic-tool-calling).
-- `codeMode` may call the rest, also `bash`, `write` and `edit`.
+- `codeMode` may call every tool except those that only pass a call on, such as `mcpCall`. So a program can ask the user with `AskUserQuestion` and go on with the answer. It waits for that inside the call, and its time stands still. Scripts in OpenCode and Codex can ask the user too, and also wait inside the call.
+- A provider's code may not call `bash`, `write` and `edit`: they may need the user's approval, [Anthropic's code gives up on a call after about 4 minutes](https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling), and [OpenAI says to call such tools directly](https://developers.openai.com/api/docs/guides/tools-programmatic-tool-calling).
+- OpenAI's programs may call `AskUserQuestion`. They stop until we send the answer, and the documentation names no limit for that. Try it with a real key. Anthropic's code gives up on it after those 4 minutes, so Claude asks directly there.
+- `html_render` works everywhere. `html_preview` answers with a picture for the model. Our own code can return that. The providers don't say what their code does with a picture, so there the model calls it directly.
 - Anthropic says to choose code or direct calls for each tool, and not both. We allow both, so that reading one file needs no container. Compare the two once we have turns with a real key.
 
 ## What each provider needs
@@ -61,6 +63,7 @@ If a server refuses its own search or code, that step runs with all tools in the
 - Hidden tools need a namespace, or the thread doesn't start. The same goes for any name that begins with `mcp__`.
 - With GPT-5.6 and GPT-6 the model only sees `exec` and `wait`. Its code finds hidden tools in `ALL_TOOLS` and calls them as `tools.<namespace>__<tool>(…)`. GPT-5.5 has a `tool_search` of Codex's own for them.
 - We get such a call with `namespace` and `tool`. An answer has to be text: Codex refused text together with `structuredContent`.
+- By default Codex tells the model after 30 seconds that its script is still running, and the model then asks again and again. While one of our tools asks the user, we count that with `thread/increment_elicitation` and `thread/decrement_elicitation`. With a script that waited for an answer, the model then asked once. Without it, it asked 7 times and gave up.
 - A thread keeps the tools that it started with, so other tools mean a new thread.
 
 **Claude Code.** Seen with the real 2.1.357 and a made-up server. [Its own Code Mode](https://code.claude.com/docs/en/code-mode) only works in a terminal, so it gets our `codeMode`:
@@ -84,7 +87,12 @@ With the providers. All four are done:
 
 With the tools and the harness (steps 7c and 8):
 
-5. The tools `codeMode`, `codeModeWait`, `toolSearch` and `toolCall`, as `HostTools`. Calls from code go through the same checks and approvals as direct ones. The time limit of a program stops while the user decides. In Rust it runs on, so an answer after 30 seconds is too late.
+5. The tools `codeMode`, `codeModeWait`, `toolSearch` and `toolCall`, as `HostTools`. Calls from code go through the same checks and approvals as direct ones. The time limit of a program stops while the user decides or answers. In Rust it runs on, so an answer after 30 seconds is too late. `js_vm` does this already, if the tools say in `CodeModeCatalog.waited_ns` how long they have waited. The rest is for the harness:
+   - A question from a program belongs to the `codeMode` call in the chat.
+   - `codeMode` doesn't answer that the program is still running while the user is asked something.
+   - If the user dismisses a question, the turn stops as it does for a direct one. The program can't catch that.
+   - A page from `html_render` shows in the chat as it does after a direct call.
+   - If a program returns the result of a tool with a picture, the model gets the picture, as in Rust.
 6. Up to 4 calls at once in `codeMode`, as in Rust. Blood's `js_vm` runs one at a time now.
 7. One section in the system prompt for each case of the plan, and never two.
 8. The settings and the capabilities in the app say what a model really gets.

@@ -185,12 +185,14 @@ priv fn follow_turn(
                     .Refuse { code, message: why } => outbox.refuse(id, code, why)
                     ask => {
                         let _ = questions.try_send(CodexQuestion { id, ask, method, params })
-                        answers.push(fork { answer_codex(questions, outbox) })
+                        answers.push(fork { answer_codex(thread_id, questions, outbox) })
                     }
                 }
             }
         }
     }
+    // Codex may go on with another turn, so it has to hear that nobody asks the user any more.
+    peer.flush(outbox)?
 }
 
 /// Passes on what the user has said since the last time.
@@ -228,14 +230,24 @@ priv fn Steers.settle(mut s: Steers, call: u64, is_taken: bool) needs { agent_pr
 priv struct CodexQuestion { id: std.json.Value, ask: codex_app_server.Ask, method: str, params: std.json.Value }
 
 /// Answers one of `questions`. This takes as long as the tool or the user does.
-priv fn answer_codex(questions: std.sync.Channel<CodexQuestion>, outbox: agent_program.Outbox) needs { agent_program.HostTools } {
+priv fn answer_codex(thread_id: str, questions: std.sync.Channel<CodexQuestion>, outbox: agent_program.Outbox) needs { agent_program.HostTools } {
     let .Ok(CodexQuestion { id, ask, method, params }) = questions.try_recv() else { return }
-    outbox.answer(id, match ask {
+    let holds = ask is .Run { name, .. } && inference.asks_user(name)
+    if holds { hold_codex(outbox, thread_id, id, true) }
+    // After the answer, so that the script gets that first. An older Codex refuses both, which does no harm.
+    defer { if holds { hold_codex(outbox, thread_id, id, false) } }
+    let answer = match ask {
         .Run { name, args } => tool_answer(agent_program.HostTools.run(name, args))
         .Approve => codex_app_server.decision(agent_program.HostTools.approves(method, params))
         .Question => agent_program.HostTools.ask_user(method, params)
         _ => return
-    })
+    }
+    // Once the turn is over, Codex doesn't wait for it any more.
+    if !std.tasks.scope_cancelled() { outbox.answer(id, answer) }
+}
+
+priv fn hold_codex(outbox: agent_program.Outbox, thread_id: str, question: std.json.Value, begins: bool) {
+    outbox.ask("${question.encode()}-${begins}", codex_app_server.holds_for_user(begins), loose.object([("threadId", loose.text(thread_id))]))
 }
 
 priv fn tool_answer(o: agent_program.ToolOutput) -> std.json.Value {

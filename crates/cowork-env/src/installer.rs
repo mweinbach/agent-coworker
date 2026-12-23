@@ -42,7 +42,7 @@ use crate::manifest::{
 use crate::shell::{ShellEnvOptions, build_canonical_shell_env, redact_secrets};
 
 pub const DEFAULT_BOOTSTRAP_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
-pub const DEFAULT_COWORK_RUNTIME_VERSION: &str = "2026-06-22";
+pub const DEFAULT_COWORK_RUNTIME_VERSION: &str = "2026-12-23";
 pub const DEFAULT_COWORK_RUNTIME_REPOSITORY: &str = "mweinbach/cowork-runtime";
 pub const DEFAULT_COWORK_RUNTIME_BASE_URL: &str = "https://github.com";
 

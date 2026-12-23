@@ -1,0 +1,5 @@
+/// `doc_odt`: reads OpenDocument text, and makes Word documents of it.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace doc_odt

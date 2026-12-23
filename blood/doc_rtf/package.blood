@@ -1,0 +1,18 @@
+/// `doc_rtf`: reads Rich Text Format, and makes Word documents of it.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "doc_rtf"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "drawing" }
+        Dep { name: "code_pages" }
+        Dep { name: "office_files" }
+        Dep { name: "doc_files" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

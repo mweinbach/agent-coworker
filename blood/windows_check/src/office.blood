@@ -27,4 +27,7 @@ priv fn check_office() {
     check_doc_edit()
     check_slide_layout()
     check_doc_layout()
+    check_doc_older()
+    check_doc_rtf()
+    check_doc_odt()
 }

@@ -1,0 +1,5 @@
+/// `doc_older`: reads .doc files of Word 6 to 2003, and makes Word documents of them.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace doc_older

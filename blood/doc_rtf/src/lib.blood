@@ -1,0 +1,5 @@
+/// `doc_rtf`: reads Rich Text Format, and makes Word documents of it.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace doc_rtf

@@ -81,3 +81,16 @@ test "many names that are the same get ids in time" {
     for _ in 0..60000 { last = ids.next("Same") }
     assert last == "Same60000"
 }
+
+test "what is left out is said in words" {
+    assert left_out(0, false).is_empty()
+    assert left_out(1, false)[0] == "1 picture is left out because it can't be read."
+    let both = left_out(3, true)
+    assert both.len() == 2 && both[0] == "3 pictures are left out because they can't be read." && both[1] == "Embedded objects show as pictures."
+}
+
+test "plain text is tidy" {
+    assert tidy("") == "\n"
+    assert tidy("\n\n \n") == "\n"
+    assert tidy("\n\none  \r\n\n\n\t\ntwo\u{a0}\nthree\n\n") == "one\n\ntwo\nthree\n"
+}

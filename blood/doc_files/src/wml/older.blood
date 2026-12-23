@@ -200,3 +200,54 @@ pub fn bitmap_file(bytes: [u8]) -> Option<Vec<u8>> {
     out.push_bytes(bytes)
     .Some(std.bytes.Bytes.into_vec(move out))
 }
+
+/// Says what a reader of a document made from an older file would miss.
+pub fn left_out(pictures: u64, has_objects: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if pictures == 1 {
+        out.push("1 picture is left out because it can't be read.")
+    } else if pictures > 1 {
+        out.push("$pictures pictures are left out because they can't be read.")
+    }
+    if has_objects { out.push("Embedded objects show as pictures.") }
+    out
+}
+
+/// The text of an older file without spaces at the ends of lines, and with at most one empty line between others.
+pub fn tidy(text: str) -> str {
+    let out = ""
+    // Empty lines are written when another line follows them.
+    let is_after_gap = false
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.find_from("\n", at) catch { NotFound => text.len() }
+        let last = trimmed_end(text, at, end)
+        if last == at {
+            is_after_gap = true
+        } else {
+            if is_after_gap && !out.is_empty() { out.push("\n") }
+            is_after_gap = false
+            out.push(text[at..last])
+            out.push("\n")
+        }
+        at = end + 1
+    }
+    if out.is_empty() { out.push("\n") }
+    out
+}
+
+/// Where the text of `text[from..end]` ends without the white space after it.
+fn trimmed_end(text: str, from: u64, end: u64) -> u64 {
+    let last = end
+    while last > from {
+        let start = text.floor_char_boundary(last - 1)
+        if !is_white(std.text.decode_char(text, start).c) { break }
+        last = start
+    }
+    last
+}
+
+fn is_white(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f ||
+        c == 0x3000
+}

@@ -3,8 +3,8 @@
 ///
 ///     blood run live_turn.main -- PROVIDER MODEL [QUESTION]
 ///
-/// The key comes from the provider's environment variable, and the proxy from the usual ones.
-/// `COWORK_LIVE_BASE_URL` replaces the provider's address.
+/// The key comes from the provider's environment variable, or for Bedrock from anywhere AWS's tools look, and
+/// the proxy from the usual ones. `COWORK_LIVE_BASE_URL` replaces the provider's address.
 Package {
     name: "live_turn"
     src: "src"

@@ -1,0 +1,226 @@
+/// Reads the stream that answers a request.
+namespace bedrock_converse
+
+@derive(Copy)
+priv enum BlockKind { Text, Thinking, Call }
+
+@derive(Copy)
+priv enum BlockState {
+    Open,
+    /// A tool call that ended with arguments that aren't quite JSON. The reason why the model stopped tells
+    /// whether they were cut off.
+    Doubtful,
+    Done,
+}
+
+/// One block of the answer, which the stream sends in pieces.
+priv struct Block {
+    index: u64,
+    kind: BlockKind,
+    state: BlockState = .Open,
+    /// The text, the thinking, or the arguments as JSON.
+    text: str = "",
+    /// What signs the thinking.
+    signature: Option<str> = .None,
+    /// The thinking, if Claude hides it.
+    hidden: Option<str> = .None,
+    id: str = "",
+    name: str = "",
+    /// What it became, once it's done.
+    content: Option<inference.ContentBlock> = .None,
+}
+
+/// Reads one answer. See `inference.AnswerReader`. Each event is what [[Frames.next]] gives.
+pub struct AnswerReader {
+    priv model: str,
+    priv turn_id: str,
+    priv blocks: Vec<Block> = [],
+    priv has_stopped: bool = false,
+    /// Why the model stopped, in Bedrock's words.
+    priv reason: Option<str> = .None,
+    /// The last `usage` of the stream.
+    priv usage: std.json.Value = std.json.Value.Null,
+}
+
+/// `turn_id` is in the names of the thinking.
+pub fn AnswerReader.new(model: str, turn_id: str) -> AnswerReader { AnswerReader { model: model.clone(), turn_id: turn_id.clone() } }
+
+pub impl inference.AnswerReader for AnswerReader {
+    fn add(mut r: AnswerReader, data: str, mut out: Vec<inference.StreamEvent>) -> bool fails { inference.CallError } {
+        let event = std.json.Value.parse(data) catch { bad => fail unreadable(bad.format()) }
+        let std.json.Value.Object { keys, values } = event else { fail unreadable("an event isn't an object") }
+        if keys.len() == 0 { return false }
+        let e = values[0]
+        let at = loose.count_at(e, "contentBlockIndex") ?? 0
+        match keys[0] {
+            "contentBlockStart" => {
+                let start = loose.value_at(e, "start") ?? std.json.Value.Null
+                if loose.value_at(start, "toolUse") is .Some(call) {
+                    let b = Block { index: at, kind: .Call, id: loose.string_at(call, "toolUseId") ?? "toolu_bedrock", name: loose.string_at(call, "name") ?? "unknown" }
+                    out.push(.ToolCallStart { key: b.id.clone(), name: b.name.clone() })
+                    r.put(b)
+                }
+            }
+            "contentBlockDelta" => r.add_piece(at, loose.value_at(e, "delta") ?? std.json.Value.Null, mut out)
+            "contentBlockStop" => r.end_block(at, mut out)
+            "messageStop" => {
+                r.has_stopped = true
+                r.reason = loose.string_at(e, "stopReason")
+            }
+            "metadata" => {
+                if loose.value_at(e, "usage") is .Some(u) { r.usage = u }
+                return r.has_stopped
+            }
+            // `messageStart`, and whatever comes later.
+            _ => {}
+        }
+        false
+    }
+
+    fn finish(mut r: AnswerReader, id: str, created_at: str, mut out: Vec<inference.StreamEvent>) -> inference.StepResult fails { inference.CallError } {
+        if !r.has_stopped { fail inference.CallError.network("Bedrock stream ended before messageStop.") }
+        for b in r.blocks { if b.state is .Open { fail inference.CallError.network("Bedrock stream ended before contentBlockStop.") } }
+        let stop = stop_reason(r.reason)?
+        // At the limit the arguments were cut off, and a tool must not run with half of them. Otherwise we take
+        // what can be read.
+        for i in 0..r.blocks.len() {
+            let b = r.blocks[i].clone()
+            if !(b.state is .Doubtful) { continue }
+            if stop is .Length { fail inference.CallError.network("Bedrock stream ended with incomplete tool call arguments.") }
+            r.blocks[i].content = .Some(finished_call(b, inference.partial_object(b.text), mut out))
+        }
+        r.blocks.sort_by { a, b => a.index.cmp(b.index) }
+        let content: Vec<inference.ContentBlock> = []
+        for b in r.blocks {
+            if b.content is .Some(c) { content.push(c.clone()) }
+            if b.kind is .Call { if !(stop is .Length) { stop = .ToolUse } }
+        }
+        inference.StepResult {
+            message: inference.Message {
+                id: id.clone(), role: .Assistant, content, provider: .Some("bedrock"), api: .Some(API.clone()), model: .Some(r.model.clone()),
+                stop_reason: .Some(stop), created_at: created_at.clone(),
+            },
+            usage: usage_in(r.usage),
+        }
+    }
+}
+
+/// `inputTokens` leaves out what the cache had or took.
+priv fn usage_in(u: std.json.Value) -> protocol.TurnUsage {
+    let cached = loose.count_at(u, "cacheReadInputTokens")
+    let cache_write = loose.count_at(u, "cacheWriteInputTokens")
+    let output = loose.count_at(u, "outputTokens") ?? 0
+    let prompt = (loose.count_at(u, "inputTokens") ?? 0).saturating_add(cached ?? 0).saturating_add(cache_write ?? 0)
+    protocol.TurnUsage {
+        prompt_tokens: prompt, completion_tokens: output, total_tokens: std.num.max(loose.count_at(u, "totalTokens") ?? 0, prompt.saturating_add(output)),
+        cached_prompt_tokens: cached, cache_write_prompt_tokens: cache_write,
+    }
+}
+
+priv fn stop_reason(reason: Option<str>) -> inference.StopReason fails { inference.CallError } {
+    let word = reason ?? "missing"
+    let why = match word {
+        "end_turn" | "stop_sequence" => return .Stop
+        // The limit, or no more room for the conversation.
+        "max_tokens" | "model_context_window_exceeded" => return .Length
+        "tool_use" => return .ToolUse
+        "guardrail_intervened" => "a Bedrock guardrail intervened and blocked the response (stopReason: guardrail_intervened)"
+        "content_filtered" => "the response was blocked by Bedrock content filtering (stopReason: content_filtered)"
+        _ => if reason is .None { "Bedrock messageStop carried no stopReason" } else { "Bedrock ended the response with stopReason \"${word}\"" }
+    }
+    fail inference.CallError { message: "An unknown error occurred: ${why}.", code: .Some("bedrock_stop_reason:${word}") }
+}
+
+priv fn AnswerReader.find(r: AnswerReader, index: u64) -> Option<u64> {
+    for i in 0..r.blocks.len() { if r.blocks[i].index == index { return .Some(i) } }
+    .None
+}
+
+priv fn AnswerReader.put(mut r: AnswerReader, b: Block) {
+    match r.find(b.index) {
+        .Some(i) => r.blocks[i] = b.clone()
+        .None => r.blocks.push(b.clone())
+    }
+}
+
+/// Only tool calls have a start. A text or thinking begins with its first piece.
+priv fn AnswerReader.add_piece(mut r: AnswerReader, index: u64, delta: std.json.Value, mut out: Vec<inference.StreamEvent>) {
+    let thinking = loose.value_at(delta, "reasoningContent")
+    let text = loose.string_at(delta, "text")
+    if r.find(index) is .None {
+        if thinking.is_some() {
+            out.push(.ThinkingStart { stream_id: r.stream_id(index), mode: .Reasoning })
+            r.put(Block { index, kind: .Thinking })
+        } else if text.is_some() {
+            out.push(.TextStart { block_index: index })
+            r.put(Block { index, kind: .Text })
+        }
+    }
+    let .Some(i) = r.find(index) else { return }
+    if !(r.blocks[i].state is .Open) { return }
+    match r.blocks[i].kind {
+        .Text => {
+            let more = text ?? ""
+            if more == "" { return }
+            r.blocks[i].text.push(more)
+            out.push(.TextDelta { block_index: index, delta: more })
+        }
+        .Thinking => {
+            let .Some(piece) = thinking else { return }
+            if loose.text_at(piece, "text") is .Some(more) {
+                r.blocks[i].text.push(more)
+                out.push(.ThinkingDelta { stream_id: r.stream_id(index), mode: .Reasoning, delta: more })
+            }
+            if loose.text_at(piece, "signature") is .Some(more) { r.blocks[i].signature = .Some("${r.blocks[i].signature ?? ""}${more}") }
+            if loose.text_at(piece, "redactedContent") is .Some(hidden) { r.blocks[i].hidden = .Some(hidden) }
+        }
+        .Call => {
+            let .Some(more) = loose.text_at(loose.value_at(delta, "toolUse") ?? std.json.Value.Null, "input") else { return }
+            r.blocks[i].text.push(more)
+            out.push(.ToolCallDelta { key: r.blocks[i].id.clone(), name: r.blocks[i].name.clone(), delta: more })
+        }
+    }
+}
+
+priv fn AnswerReader.stream_id(r: AnswerReader, index: u64) -> str { "${r.turn_id}:bdrk-think:${index}" }
+
+priv fn AnswerReader.end_block(mut r: AnswerReader, index: u64, mut out: Vec<inference.StreamEvent>) {
+    let .Some(i) = r.find(index) else { return }
+    let b = r.blocks[i].clone()
+    if !(b.state is .Open) { return }
+    let content: inference.ContentBlock = match b.kind {
+        .Text => {
+            out.push(.TextEnd { block_index: index, text: b.text.clone() })
+            .Text { text: b.text.clone() }
+        }
+        .Thinking => {
+            let redacted = b.hidden.is_some()
+            out.push(.ThinkingEnd { stream_id: r.stream_id(index), mode: .Reasoning, text: b.text.clone(), signature: b.signature.clone(), redacted })
+            .Thinking {
+                text: b.text.clone(), redacted, signature: b.signature.clone(),
+                provider_meta: inference.ProviderMeta { anthropic_thinking_signature: b.signature.clone(), anthropic_redacted_thinking: b.hidden.clone() },
+            }
+        }
+        .Call => {
+            let .Some(args) = whole_arguments(b.text) else {
+                r.blocks[i].state = .Doubtful
+                return
+            }
+            finished_call(b, args, mut out)
+        }
+    }
+    r.blocks[i].content = .Some(content)
+    r.blocks[i].state = .Done
+}
+
+/// The arguments of a call, or None if they aren't a JSON object.
+priv fn whole_arguments(text: str) -> Option<Map<str, std.json.Value>> {
+    if text.trim() == "" { return .Some(Map.new()) }
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    config_core.object_of(v)
+}
+
+priv fn finished_call(b: Block, args: Map<str, std.json.Value>, mut out: Vec<inference.StreamEvent>) -> inference.ContentBlock {
+    out.push(.ToolCallEnd { key: b.id.clone(), name: b.name.clone(), arguments: .Some(args.clone()) })
+    .ToolCall { id: b.id.clone(), name: b.name.clone(), arguments: args.clone(), partial_json: if b.text == "" { .None } else { .Some(b.text.clone()) } }
+}

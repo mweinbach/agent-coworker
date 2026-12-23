@@ -34,7 +34,7 @@ fn request(url: std.url.Url, method: http.Method, headers: Map<str, str>, body: 
     let all = http.ClientHeaders.new()
     all.set("Accept", "*/*") ?? ()
     headers.for_each { name, value =>
-        if http.is_valid_header(name, value) && !config_core.one_of(std.text.ascii_lower_str(name), OURS) { all.set(name, value) ?? () }
+        if is_sent(name, value) { all.set(name, value) ?? () }
     }
     let lines = ""
     for h in all.entries() { lines.push("${h.name}: ${std.text.from_utf8_lossy(h.value)}\r\n") }
@@ -46,6 +46,10 @@ fn request(url: std.url.Url, method: http.Method, headers: Map<str, str>, body: 
     out.push_bytes(body)
     out
 }
+
+/// Whether the header goes out with a request. Ones that HTTP doesn't allow are left out, and so are ours. A
+/// signature must not cover those.
+pub fn is_sent(name: str, value: str) -> bool { http.is_valid_header(name, value) && !config_core.one_of(std.text.ascii_lower_str(name), OURS) }
 
 /// Headers about the connection and the length of the body.
 const OURS: [str; 10] = [

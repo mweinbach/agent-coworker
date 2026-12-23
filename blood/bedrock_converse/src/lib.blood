@@ -1,0 +1,28 @@
+/// `bedrock_converse`: makes requests for Amazon Bedrock's ConverseStream and reads the streams that answer
+/// them. Requests, events and messages are the same as in the Rust build.
+///
+/// An answer comes in binary frames. [[Frames]] checks them and turns each one into JSON, and [[AnswerReader]]
+/// reads that.
+///
+/// Different from Rust on purpose:
+/// - Nothing here sends anything or looks in the environment. The caller passes in the environment, the new
+///   message's id and what models.dev knows about the model.
+/// - An answer is over at the `metadata` that follows `messageStop`. Rust reads on until the connection closes.
+/// - A Claude model that can't stop thinking gets the lowest setting it has when the user turns thinking off.
+///   Rust leaves it at its usual effort, which can be high.
+/// - Claude from Opus 4.7 on gets no `temperature`, because it refuses it.
+/// - Only models that can keep the cache for an hour are asked to. The others refuse that.
+/// - Amazon's Ergo 1.0 is asked to keep the prompt and the tools.
+/// - Texts with only space in them are left out, because Bedrock refuses them. So is an empty description of a
+///   tool.
+/// - A message with a document but no text gets a short one, because Bedrock refuses it otherwise.
+/// - Without tools in the request, the calls and results of earlier tools go in as text, because Bedrock refuses
+///   the real ones then.
+/// - The words `none` and `off` count in any case.
+/// - A signature that comes in pieces is put together. Rust keeps the last piece.
+/// - A field of the wrong type in a stream counts as missing, and whatever comes for a block that has ended is
+///   ignored.
+namespace bedrock_converse
+
+/// The `api` of messages that came through here.
+pub const API: str = "bedrock-converse-stream"

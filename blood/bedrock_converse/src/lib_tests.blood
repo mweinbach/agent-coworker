@@ -1,0 +1,176 @@
+/// What Blood does otherwise than Rust, and some known values.
+namespace bedrock_converse
+
+priv fn made(model: str, input: str) -> std.json.Value fails { std.json.Bad, wire.Invalid } {
+    let request = interop.request_in(model, std.json.Value.parse(input)?)?
+    let nothing: Option<config_core.ModelsDevModel> = .None
+    make_request(request, Limits.of(model, nothing, Map.new()), Map.new())
+}
+
+/// The part of a body at `path`, as JSON. A number is a place in a list.
+priv fn at(v: std.json.Value, path: [str]) -> str {
+    let out = v.clone()
+    for name in path {
+        let index: Option<u64> = try std.num.parse_u64(name)
+        out = if index is .Some(i) { loose.items_of(out).get_cloned(i) ?? std.json.Value.Null } else { interop.get(out, name) }
+    }
+    out.encode()
+}
+
+priv fn asks_for(model: str, options: str) -> str fails { std.json.Bad, wire.Invalid } { at(made(model, "{\"options\":${options}}")?, ["additionalModelRequestFields"]) }
+
+test "turning thinking off" {
+    let off = "{\"bedrock\":{\"reasoningEffort\":\"none\"}}"
+    let least = "{\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"output_config\":{\"effort\":\"low\"}}"
+    for m in ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5", "claude-mythos-5", "claude-opus-6"] { assert asks_for("us.anthropic.${m}", off)? == least }
+    assert asks_for("anthropic.claude-sonnet-5-5", off)? == "{\"thinking\":{\"type\":\"between_tools\"}}"
+    for m in ["claude-opus-5", "claude-sonnet-5", "claude-haiku-5-5"] { assert asks_for("anthropic.${m}", off)? == "{\"thinking\":{\"type\":\"disabled\"}}" }
+    for m in ["claude-opus-4-8", "claude-sonnet-4-6", "claude-sonnet-4-5"] { assert asks_for("anthropic.${m}", off)? == "null" }
+    // In any case.
+    assert asks_for("anthropic.claude-opus-5", "{\"effort\":\" OFF \"}")? == "{\"thinking\":{\"type\":\"disabled\"}}"
+    assert asks_for("anthropic.claude-sonnet-4-5", "{\"effort\":\"None\"}")? == "null"
+}
+
+test "a model that thinks between tools can't be made to call one" {
+    let v = made("anthropic.claude-sonnet-5-5", r#"{"options":{"bedrock":{"effort":"off","toolChoice":"any"}},"tools":[{"name":"read","description":"Reads","parameters":{}}]}"#)?
+    assert at(v, ["toolConfig", "toolChoice"]) == "{\"auto\":{}}"
+}
+
+test "only models that take a temperature get one" {
+    let o = "{\"options\":{\"temperature\":0.5}}"
+    for m in ["anthropic.claude-opus-4-7", "anthropic.claude-opus-4-8", "anthropic.claude-sonnet-5", "anthropic.claude-haiku-5-5"] { assert at(made(m, o)?, ["inferenceConfig"]) == "null" }
+    for m in ["anthropic.claude-opus-4-6-v1", "anthropic.claude-sonnet-4-5-20250929-v1:0", "amazon.nova-pro-v1:0"] { assert at(made(m, o)?, ["inferenceConfig", "temperature"]) == "0.5" }
+}
+
+test "only models that can keep the cache for an hour are asked to" {
+    let o = "{\"system\":\"Hi\",\"options\":{\"bedrock\":{\"cacheRetention\":\"long\"}}}"
+    let short = "{\"cachePoint\":{\"type\":\"default\"}}"
+    for m in ["anthropic.claude-sonnet-4-5-20250929-v1:0", "anthropic.claude-opus-4-8", "anthropic.claude-opus-5-6"] { assert at(made(m, o)?, ["system", "1"]) == "{\"cachePoint\":{\"type\":\"default\",\"ttl\":\"1h\"}}" }
+    for m in ["anthropic.claude-sonnet-4-20250514-v1:0", "anthropic.claude-opus-4-1-20250805-v1:0", "anthropic.claude-3-7-sonnet-20250219-v1:0", "amazon.nova-pro-v1:0", "amazon.ergo-1.0-v1:0"] { assert at(made(m, o)?, ["system", "1"]) == short }
+}
+
+test "the environment can ask for caching" {
+    let request = interop.request_in("custom", std.json.Value.parse("{\"system\":\"Hi\"}")?)?
+    let nothing: Option<config_core.ModelsDevModel> = .None
+    let env: Map<str, str> = Map.new()
+    env.insert("AWS_BEDROCK_FORCE_CACHE", "1")
+    env.insert("PI_CACHE_RETENTION", "long")
+    assert make_request(request, Limits.of("custom", nothing, env), env).encode() == "{\"system\":[{\"text\":\"Hi\"},{\"cachePoint\":{\"type\":\"default\",\"ttl\":\"1h\"}}],\"messages\":[]}"
+    assert make_request(request, Limits.of("custom", nothing, Map.new()), env).encode() == "{\"system\":[{\"text\":\"Hi\"}],\"messages\":[]}"
+}
+
+test "Ergo keeps the prompt and the tools" {
+    let v = made("amazon.ergo-1.0-v1:0", r#"{"system":"Hi","tools":[{"name":"read","description":"","parameters":{}}],"messages":[{"id":"m","role":"user","content":[{"type":"text","text":"Go"}],"createdAt":"2026-01-01T00:00:00Z"}]}"#)?
+    assert at(v, ["system"]) == "[{\"text\":\"Hi\"},{\"cachePoint\":{\"type\":\"default\"}}]"
+    assert at(v, ["messages", "0", "content"]) == "[{\"text\":\"Go\"}]"
+    // An empty description is left out.
+    assert at(v, ["toolConfig", "tools"]) == "[{\"toolSpec\":{\"name\":\"read\",\"inputSchema\":{\"json\":{}}}},{\"cachePoint\":{\"type\":\"default\"}}]"
+}
+
+/// A conversation in which a tool was called.
+priv const WITH_CALL: str = r#"[{"id":"1","role":"user","createdAt":"2026-01-01T00:00:00Z","content":[{"type":"text","text":" \n"},{"type":"text","text":"Go"}]},{"id":"2","role":"assistant","createdAt":"2026-01-01T00:00:00Z","content":[{"type":"text","text":" "},{"type":"toolCall","id":"a","name":"read","arguments":{"n":1}}]},{"id":"3","role":"tool","createdAt":"2026-01-01T00:00:00Z","content":[{"type":"toolResult","tool_call_id":"a","content":[{"type":"text","text":"42"}]}]}]"#
+
+test "without tools, earlier calls go in as text" {
+    let v = made("custom", "{\"messages\":${WITH_CALL}}")?
+    assert at(v, ["messages"]) == r#"[{"role":"user","content":[{"text":"Go"}]},{"role":"assistant","content":[{"text":"[Called the tool read with {\"n\":1}]"}]},{"role":"user","content":[{"text":"[The tool answered: 42]"}]}]"#
+    assert at(v, ["toolConfig"]) == "null"
+    // The same if the user turned them off.
+    let off = made("custom", "{\"options\":{\"bedrock\":{\"toolChoice\":\"none\"}},\"tools\":[{\"name\":\"read\",\"description\":\"\",\"parameters\":{}}],\"messages\":${WITH_CALL}}")?
+    assert off.encode() == v.encode()
+}
+
+test "a document gets a text" {
+    let v = made("custom", r#"{"messages":[{"id":"1","role":"user","createdAt":"2026-01-01T00:00:00Z","content":[{"type":"media","kind":"document","source":{"type":"base64","mime_type":"application/pdf","data":"aGk="}}]}]}"#)?
+    assert at(v, ["messages", "0", "content"]) == r#"[{"document":{"format":"pdf","name":"Document 1","source":{"bytes":"aGk="}}},{"text":"Here is the document."}]"#
+}
+
+test "versions of Claude" {
+    let nothing: Option<config_core.ModelsDevModel> = .None
+    for (id, kind) in [
+        ("us.anthropic.claude-haiku-4-5-20251001-v1:0", ThinkingKind.Budget), ("anthropic.claude-3-7-sonnet-20250219-v1:0", ThinkingKind.Budget), ("anthropic.claude-3-5-sonnet-20240620-v1:0", ThinkingKind.None),
+        ("anthropic.claude-sonnet-4-20250514-v1:0", ThinkingKind.Budget), ("arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-opus-4-6-v1:0", ThinkingKind.Adaptive), ("anthropic.claude-v2:1", ThinkingKind.None),
+        ("anthropic.claude-", ThinkingKind.None), ("anthropic.claude-instant-v1", ThinkingKind.None), ("claude-99999999999999999999-opus", ThinkingKind.None),
+    ] { assert Limits.of(id, nothing, Map.new()).thinking == kind }
+}
+
+priv fn read(events: [str]) -> (inference.StepResult, u64) fails { inference.CallError } {
+    let r = AnswerReader.new("m", "t")
+    let sent: Vec<inference.StreamEvent> = []
+    let at_end: u64 = 0
+    for e in events {
+        at_end += 1
+        if r.add(e, mut sent)? { break }
+    }
+    (r.finish("id", "2026-01-01T00:00:00Z", mut sent)?, at_end)
+}
+
+test "a signature in pieces, and what comes after the end" {
+    let (result, at_end) = read([
+        r#"{"contentBlockDelta":{"contentBlockIndex":0,"delta":{"reasoningContent":{"text":"Hm"}}}}"#,
+        r#"{"contentBlockDelta":{"contentBlockIndex":0,"delta":{"reasoningContent":{"signature":"ab"}}}}"#,
+        r#"{"contentBlockDelta":{"contentBlockIndex":0,"delta":{"reasoningContent":{"signature":"cd"}}}}"#,
+        r#"{"contentBlockStop":{"contentBlockIndex":0}}"#,
+        r#"{"contentBlockDelta":{"contentBlockIndex":0,"delta":{"text":"late"}}}"#,
+        r#"{"contentBlockDelta":{"contentBlockIndex":1,"delta":{"text":5}}}"#,
+        r#"{"messageStop":{"stopReason":"end_turn"}}"#, r#"{"metadata":{"usage":{"inputTokens":1}}}"#, r#"{"later":{}}"#,
+    ])?
+    assert at_end == 8
+    assert result.message.content.len() == 1
+    let .Thinking { text, signature, .. } = result.message.content[0] else { assert false; return }
+    assert text == "Hm"
+    assert signature == .Some("abcd")
+}
+
+test "a frame from the test vectors of AWS" {
+    // `one_int32_header` and the one with a JSON payload in aws-c-event-stream.
+    let f = Frames.new()
+    f.add(std.enc.hex_decode_vec("0000003d0000002007fd83960c636f6e74656e742d747970650700106170706c69636174696f6e2f6a736f6e7b27666f6f273a27626172277d8d9c08b1")?)
+    assert f.next()? == .Some("{\"\":{'foo':'bar'}}")
+    assert f.is_empty()
+    assert f.next()? == .None
+}
+
+test "a frame with headers of every type" {
+    let headers = std.bytes.Bytes.new()
+    let sizes: Vec<(u8, u64)> = [(0, 0), (1, 0), (2, 1), (3, 2), (4, 4), (5, 8), (8, 8), (9, 16)]
+    for (kind, size) in sizes {
+        headers.push_str("\u{1}x")
+        headers.push_byte(kind)
+        for _ in 0..size { headers.push_byte(1) }
+    }
+    headers.push_str("\u{1}x\u{6}\u{0}\u{2}ab\u{b}:event-type\u{7}\u{0}\u{4}stop")
+    let f = Frames.new()
+    f.add(frame_of(headers.view_of(), std.bytes.of_str("{}")))
+    assert f.next()? == .Some("{\"stop\":{}}")
+}
+
+test "damaged lengths are noticed before the rest of the frame comes" {
+    let whole = frame_of([], [])
+    whole[2] = 1
+    let f = Frames.new()
+    f.add(whole.slice(0, 12))
+    let failed: Result<Option<str>, inference.CallError> = try f.next()
+    let .Err(e) = failed else { assert false; return }
+    assert e.message == "Malformed Bedrock event stream: the lengths of a frame are damaged"
+}
+
+test "a frame that isn't text" {
+    let f = Frames.new()
+    // The payload is one byte that starts a longer character.
+    f.add(frame_of([], [0xc3]))
+    let failed: Result<Option<str>, inference.CallError> = try f.next()
+    let .Err(e) = failed else { assert false; return }
+    assert e.message == "Malformed Bedrock event stream: a text isn't UTF-8"
+    assert !e.can_retry()
+}
+
+priv fn frame_of(headers: [u8], payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be((16 + headers.len + payload.len).to_u32())
+    b.push_u32_be(headers.len.to_u32())
+    b.push_u32_be(std.hash.crc32(b.view_of()))
+    b.push_bytes(headers)
+    b.push_bytes(payload)
+    b.push_u32_be(std.hash.crc32(b.view_of()))
+    std.bytes.Bytes.into_vec(move b)
+}

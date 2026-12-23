@@ -1,0 +1,695 @@
+/// Whole steps with Bedrock, whose servers and programs are all on this computer. No test looks at the user's
+/// `.aws` or asks AWS.
+namespace providers
+
+/// What a step finds. `SERVER` stands for the address of the test's server, and `HOME` for the home folder.
+priv struct World {
+    config: str = "",
+    credentials: str = "",
+    /// Other files in the home folder.
+    files: Vec<(str, str)> = [],
+    env: Vec<(str, str)> = [],
+    saved: Vec<(str, str)> = [],
+    /// The user's `providerOptions`.
+    options: str = "{}",
+    key: Option<str> = .None,
+    model: str = "m",
+    /// What comes after the server's address in the user's `base_url`.
+    base_path: str = "",
+    /// How many steps to run one after the other.
+    steps: u64 = 1,
+    policy: inference.RequestPolicy = inference.RequestPolicy { base_delay_ms: 1, max_attempts: 2 },
+    /// Cancels the steps once this file is there.
+    cancel_at: str = "",
+    /// The server leaves the connection open after its answer, and the steps are cancelled once they sent
+    /// something.
+    hangs: bool = false,
+}
+
+/// A proxy that isn't there. Requests with TLS can't get past it, so a mistake never reaches AWS.
+priv fn no_internet() -> model_http.ProxySettings {
+    let env: Option<std.sys.EnvMap> = try std.sys.EnvMap.from_in(.Exact, [("HTTPS_PROXY", "http://127.0.0.1:1")])
+    assert env.is_some()
+    model_http.ProxySettings.from_env(env ?? std.sys.EnvMap.empty())
+}
+
+test "no test can reach AWS" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections } {
+        let got = try model_http.fetch(model_http.Ask { method: .Get, url: "https://aws.invalid/", headers_timeout_ms: 5_000, proxies: no_internet() }, 10)
+        let .Err(e) = got else { assert false; return }
+        assert e.message.contains("127.0.0.1:1") || e.message.contains("proxy")
+    }
+}
+
+priv struct Seen { results: Vec<Result<inference.StepResult, inference.CallError>>, sent: Vec<str>, requests: Vec<str>, server: str }
+
+/// The error of the last step, or an empty text.
+priv fn Seen.error(s: Seen) -> str { if s.results[s.results.len() - 1] is .Err(e) { e.message.clone() } else { "" } }
+
+/// Runs steps in `w`. The server gives `answers`, one for each request, and nothing to any other.
+priv fn run_in(w: World, home: str, answers: Vec<Vec<u8>>) -> Seen
+    needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks }
+    fails { std.sys.IoError, wire.Invalid, std.json.Bad } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let server = "http://127.0.0.1:${port}"
+
+    std.sys.Fs.make_dir_all("${home}/.aws/sso/cache")?
+    for (name, text) in [(".aws/config", w.config.clone()), (".aws/credentials", w.credentials.clone())] { if text != "" { std.sys.write_text("${home}/${name}", filled(text, server, home))? } }
+    for (name, text) in w.files { std.sys.write_text("${home}/${name}", filled(text, server, home))? }
+    let aws = AwsLogin { home_dir: home.clone() }
+    aws.env.insert("PATH", "/usr/bin:/bin")
+    for (name, value) in w.env { aws.env.insert(name.clone(), filled(value, server, home)) }
+    if w.saved.len() > 0 {
+        let saved = aws_auth.SavedBedrockConnection {}
+        for (name, value) in w.saved { if name == "methodId" { saved.method_id = .Some(value.clone()) } else { saved.values.insert(name.clone(), value.clone()) } }
+        aws.saved = .Some(saved)
+    }
+    let request = interop.request_in(w.model, std.json.Value.parse("{\"options\":${w.options},\"messages\":[{\"id\":\"1\",\"role\":\"user\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}]}")?)?
+    request.base_url = .Some("${server}${w.base_path}")
+    request.api_key = w.key.clone()
+    request.policy = w.policy
+    request.turn_id = "t"
+
+    let spec = config_core.ProviderSpecs.bundled()?.of(.Bedrock).clone()
+    let catalog = config_core.ModelsDevSnapshot.bundled()?
+    let sent = std.sync.Shared.new_mutex<Vec<str>>([])
+    let all: std.sync.Mutex<Vec<Result<inference.StepResult, inference.CallError>>> = std.sync.Mutex.new([])
+    let requests = scope {
+        let serving = fork { serve_all(listener, answers, w.hangs) }
+        scope {
+            let token = std.tasks.scope_token()
+            let steps = fork { run_steps(spec, request, catalog, aws, w.steps, all, sent.share()) }
+            if w.cancel_at != "" {
+                while !(std.sys.Fs.exists("${home}/${w.cancel_at}") ?? true) { std.tasks.sleep(std.time.millis(5)) ?? () }
+                token.cancel()
+            }
+            if w.hangs {
+                while sent.with_mutex({ mut all => all.len() }) == 0 { std.tasks.sleep(std.time.millis(5)) ?? () }
+                token.cancel()
+            }
+            steps.join_ok()
+        }
+        // A connection without a request tells the server to stop.
+        if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+        serving.join_ok()
+    }
+    let words = sent.with_mutex { mut s => std.mem.take(mut s) }
+    let_go(move sent)
+    Seen { results: std.sync.Mutex.into_inner(move all), sent: words, requests, server }
+}
+
+priv fn filled(text: str, server: str, home: str) -> str { text.replace("SERVER", server).replace("HOME", home) }
+
+priv fn run_steps(
+    spec: config_core.ProviderSpec, request: inference.StepRequest, catalog: config_core.ModelsDevSnapshot, aws: AwsLogin, count: u64,
+    all: std.sync.Mutex<Vec<Result<inference.StepResult, inference.CallError>>>, move sent: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+) needs {
+    std.os.Libc, model_http.AppleTlsSys, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+} {
+    let own = aws.clone()
+    provide { Kept(move sent), model_http.SystemTls, model_http.KeptConnections } {
+        for _ in 0..count {
+            let result = try step(spec, request, catalog, no_internet(), mut own)
+            all.with { mut a => a.push(result.clone()) }
+        }
+    }
+    own.wipe()
+}
+
+priv fn serve_all(listener: std.os.Fd, answers: Vec<Vec<u8>>, hangs: bool) -> Vec<str> needs { std.sys.Net } {
+    let requests: Vec<str> = []
+    loop {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return requests }
+        let request = read_all_of_request(fd)
+        if request == "" {
+            std.sys.Net.close_quiet(move fd)
+            return requests
+        }
+        let answer = answers.get_cloned(requests.len()) ?? answer_of("500 Unexpected", [])
+        requests.push(request)
+        std.sys.Net.send(fd, answer) ?? ()
+        // Until the other side closes it.
+        if hangs { std.sys.Net.recv_upto(fd, mut std.bytes.Bytes.new(), 1) ?? 0 }
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// The request up to its `Content-Length`.
+priv fn read_all_of_request(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(got.view_of())
+        let head = text.find("\r\n\r\n") ?? text.len()
+        if head < text.len() {
+            let length: Option<u64> = try std.num.parse_u64(header_in(text, "content-length"))
+            if got.len() >= head + 4 + (length ?? 0) { return text }
+        }
+        if (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) == 0 { return text }
+    }
+}
+
+priv fn header_in(request: str, name: str) -> str {
+    for line in request.split("\r\n") {
+        if line == "" { break }
+        let colon = line.find(":") ?? line.len()
+        if colon < line.len() && std.text.eq_ignore_ascii_case(line[0..colon].clone(), name) { return line[colon + 1..].trim().clone() }
+    }
+    ""
+}
+
+/// `GET /path` of each request.
+priv fn paths(s: Seen) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in s.requests { out.push(r[0..r.find(" HTTP/") ?? r.len()].clone()) }
+    out
+}
+
+priv fn answer_of(status: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${status}\r\nContent-Length: ${body.len}\r\n\r\n")
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn json_answer(text: str) -> Vec<u8> { answer_of("200 OK", std.bytes.of_str(text)) }
+
+/// One frame of a stream.
+priv fn frame(headers: Vec<(str, str)>, payload: str) -> Vec<u8> {
+    let h = std.bytes.Bytes.new()
+    for (name, value) in headers {
+        h.push_byte(name.len().to_u8())
+        h.push_str(name)
+        h.push_byte(7)
+        h.push_u16_be(value.len().to_u16())
+        h.push_str(value)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be((16 + h.len() + payload.len()).to_u32())
+    out.push_u32_be(h.len().to_u32())
+    out.push_u32_be(std.hash.crc32(out.view_of()))
+    out.push_bytes(h.view_of())
+    out.push_str(payload)
+    out.push_u32_be(std.hash.crc32(out.view_of()))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn event(name: str, payload: str) -> Vec<u8> { frame([(":message-type", "event"), (":event-type", name.clone()), (":content-type", "application/json")], payload) }
+
+priv fn joined(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+/// An answer without a length, which ends when the server closes the connection.
+priv fn stream_answer(frames: Vec<Vec<u8>>) -> Vec<u8> { joined([std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\n\r\n"), joined(frames)]) }
+
+priv fn text_piece(text: str) -> Vec<u8> { event("contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"text\":\"${text}\"}}") }
+
+priv fn says_hi() -> Vec<u8> {
+    stream_answer([
+        event("messageStart", r#"{"role":"assistant"}"#), text_piece("Hi"), event("contentBlockStop", r#"{"contentBlockIndex":0}"#),
+        event("contentBlockStart", r#"{"contentBlockIndex":1,"start":{"toolUse":{"toolUseId":"c1","name":"add"}}}"#),
+        event("contentBlockDelta", r#"{"contentBlockIndex":1,"delta":{"toolUse":{"input":"{\"a\":1}"}}}"#), event("contentBlockStop", r#"{"contentBlockIndex":1}"#),
+        event("messageStop", r#"{"stopReason":"tool_use"}"#), event("metadata", r#"{"usage":{"inputTokens":3,"outputTokens":2,"totalTokens":5}}"#),
+    ])
+}
+
+priv fn with_keys() -> World { World { saved: [("methodId", "aws_keys"), ("accessKeyId", "AKIDSAVED"), ("secretAccessKey", "made-up-secret")] } }
+
+/// Whether `request`, as it came over the wire, has the right signature for these keys.
+priv fn is_signed(s: Seen, request: str, id: str, secret: str, token: Option<str>, region_name: str) -> bool fails { aws_auth.AuthError, NotFound } {
+    let line = request[0..request.find(" HTTP/")?].clone()
+    let method = line[0..line.find(" ")?].clone()
+    let target = line[line.find(" ")? + 1..].clone()
+    let sent = header_in(request, "authorization")
+    let names = sent[sent.find("SignedHeaders=")? + 14..].clone()
+    let headers: Vec<aws_auth.HttpHeader> = []
+    for name in names[0..names.find(",")?].clone().split(";") {
+        if !(name is "host" | "x-amz-date" | "x-amz-content-sha256" | "x-amz-security-token") { headers.push(aws_auth.HttpHeader { name: name.clone(), value: header_in(request, name) }) }
+    }
+    let d = header_in(request, "x-amz-date")
+    let at = aws_auth.parse_rfc3339_ms("${d[0..4]}-${d[4..6]}-${d[6..8]}T${d[9..11]}:${d[11..13]}:${d[13..15]}Z")?
+    let auth = aws_auth.BedrockAuthConfig.sigv4("m", "s", region_name, aws_auth.AuthMetaFlags {}, aws_auth.Credentials.from_parts(id, secret, token, .None))
+    aws_auth.sign_bedrock_request(method, "${s.server}${target}", mut headers, std.bytes.of_str(request[request.find("\r\n\r\n")? + 4..].clone()), auth, at)?
+    for h in headers { if h.name == "authorization" { return h.value == sent } }
+    false
+}
+
+/// Whether the last request was for Bedrock with the keys of this id.
+priv fn used(s: Seen, id: str) -> bool {
+    let last = s.requests.get_cloned(s.requests.len().saturating_sub(1)) ?? ""
+    last.starts_with("POST /model/") && header_in(last, "authorization").contains("Credential=${id}/")
+}
+
+/// Runs `w` in a home folder of its own.
+priv fn run_alone(w: World, answers: Vec<Vec<u8>>) -> Seen
+    needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks }
+    fails { std.sys.IoError, wire.Invalid, std.json.Bad } {
+    let home = std.r#test.TempDir.with_prefix("bedrock")?
+    defer home.close_quiet()
+    run_in(w, home.path(), answers)?
+}
+
+test "a step with Bedrock" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let s = run_alone(with_keys(), [says_hi()])?
+        assert s.error() == ""
+        assert s.sent == ["text Hi", "all Hi", "call add", "with {\"a\":1}"]
+        let .Ok(r) = s.results[0] else { return }
+        assert r.message.stop_reason is .Some(.ToolUse)
+        assert r.message.id.starts_with("msg-") && r.message.id.len() == 40
+        assert r.message.api == .Some("bedrock-converse-stream")
+        assert r.usage.total_tokens == 5
+        assert s.requests.len() == 1
+        assert s.requests[0].ends_with("\r\n\r\n{\"messages\":[{\"role\":\"user\",\"content\":[{\"text\":\"Hi\"}]}]}")
+        assert header_in(s.requests[0], "accept") == "application/vnd.amazon.eventstream"
+        assert is_signed(s, s.requests[0], "AKIDSAVED", "made-up-secret", .None, "us-east-1")?
+    }
+}
+
+test "the server gets exactly what was signed" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        for (model, path) in [
+            ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", "us.anthropic.claude-sonnet-4-5-20250929-v1%3A0"),
+            ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.x-v1:0", "arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.x-v1%3A0"),
+            ("a b+é~%", "a%20b%2B%C3%A9~%25"),
+        ] {
+            let w = with_keys()
+            w.model = model.clone()
+            w.saved.push(("sessionToken", "made-up-token"))
+            w.options = "{\"region\":\"eu-west-3\"}"
+            let s = run_alone(w, [says_hi()])?
+            assert s.error() == ""
+            assert paths(s) == ["POST /model/${path}/converse-stream"]
+            assert header_in(s.requests[0], "x-amz-security-token") == "made-up-token"
+            assert is_signed(s, s.requests[0], "AKIDSAVED", "made-up-secret", .Some("made-up-token"), "eu-west-3")?
+            // The check itself notices another secret.
+            assert !is_signed(s, s.requests[0], "AKIDSAVED", "other", .Some("made-up-token"), "eu-west-3")?
+        }
+        // An address that has to be tidied up is signed the way it goes out.
+        let w = with_keys()
+        w.base_path = "/a/../my é//"
+        let s = run_alone(w, [says_hi()])?
+        assert s.error() == ""
+        assert paths(s) == ["POST /my%20%C3%A9/model/m/converse-stream"]
+        assert is_signed(s, s.requests[0], "AKIDSAVED", "made-up-secret", .None, "us-east-1")?
+        w.model = ".."
+        let up = run_alone(w, [says_hi()])?
+        assert paths(up) == ["POST /my%20%C3%A9/converse-stream"]
+        assert is_signed(up, up.requests[0], "AKIDSAVED", "made-up-secret", .None, "us-east-1")?
+    }
+}
+
+test "Bedrock is asked again until something was shown" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let throttled = frame([(":message-type", "exception"), (":exception-type", "throttlingException")], "{\"message\":\"Slow down\"}")
+        for first in [answer_of("503 Busy", []), answer_of("429 Slow", []), stream_answer([throttled.clone()]), stream_answer([event("messageStart", "{}")]), stream_answer([]), []] {
+            let s = run_alone(with_keys(), [first.clone(), says_hi()])?
+            assert s.error() == ""
+            assert s.requests.len() == 2
+            assert s.sent.len() == 4
+            // Both are signed, each for its own time.
+            assert is_signed(s, s.requests[1], "AKIDSAVED", "made-up-secret", .None, "us-east-1")?
+        }
+        let after = run_alone(with_keys(), [stream_answer([text_piece("Hi"), throttled]), says_hi()])?
+        assert after.error() == "Bedrock throttlingException: Slow down"
+        assert after.requests.len() == 1 && after.sent == ["text Hi"]
+        let refused = run_alone(with_keys(), [answer_of("400 Bad", std.bytes.of_str("{\"message\":\"The model is wrong\"}")), says_hi()])?
+        assert refused.error() == "HTTP 400: The model is wrong"
+        assert refused.requests.len() == 1
+    }
+}
+
+test "a stream that breaks off" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let piece = text_piece("there")
+        let half: Vec<u8> = piece.slice(0, 30)
+        let in_frame = run_alone(with_keys(), [stream_answer([text_piece("Hi"), half])])?
+        assert in_frame.error() == "Bedrock stream ended with an incomplete EventStream frame."
+        let between = run_alone(with_keys(), [stream_answer([text_piece("Hi")])])?
+        assert between.error() == "Bedrock stream ended before messageStop."
+        let bad = piece.clone()
+        bad[40] = bad[40] ^ 1
+        let damaged = run_alone(with_keys(), [stream_answer([text_piece("Hi"), bad])])?
+        assert damaged.error() == "Malformed Bedrock event stream: a frame is damaged"
+        assert in_frame.sent == ["text Hi"] && between.sent == ["text Hi"] && damaged.sent == ["text Hi"]
+    }
+}
+
+test "a Bedrock key goes to nobody else" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let from_env = World { env: [("AWS_BEARER_TOKEN_BEDROCK", "made-up-key")] }
+        for w in [World { key: .Some("made-up-key") }, from_env] {
+            let s = run_alone(w, [says_hi()])?
+            assert s.error().starts_with("Bedrock API-key authentication is only sent over HTTPS to amazonaws.com endpoints;")
+            assert s.requests.len() == 0
+        }
+    }
+}
+
+/// Where a request to `base_url` goes, and what is in its `authorization`.
+priv fn sent_to(base_url: str, auth: aws_auth.BedrockAuthConfig) -> (str, str) {
+    let own = auth.clone()
+    let request = inference.StepRequest { model: "a:b", turn_id: "t", base_url: .Some(base_url.clone()) }
+    for (name, value) in [("X-Mine", "1"), ("Accept", "text/plain"), ("Host", "elsewhere"), ("Authorization", "mine"), ("bad name", "x")] { request.headers.insert(name.clone(), value.clone()) }
+    let made = signed_request(request, "{}", mut own, 1_767_225_600_000) catch { e => return (e.message, "") }
+    assert made.headers.get_cloned("Host") is .None && made.headers.get_cloned("bad name") is .None
+    assert made.headers.get_cloned("Accept") == .Some("text/plain")
+    assert !made.follows && !made.plain_http
+    (made.url, made.headers.get_cloned("authorization") ?? "")
+}
+
+test "addresses and regions" {
+    let set = aws_auth.AuthMetaFlags { has_configured_region: true }
+    let key = aws_auth.BedrockAuthConfig.bearer("api_key", "request", "eu-west-1", set, "made-up-key")
+    let path = "/model/a%3Ab/converse-stream"
+    assert sent_to("", key) == ("https://bedrock-runtime.eu-west-1.amazonaws.com${path}", "Bearer made-up-key")
+    // The usual address of another region gives way to the configured one.
+    assert sent_to("https://bedrock-runtime.us-east-1.amazonaws.com", key).0 == "https://bedrock-runtime.eu-west-1.amazonaws.com${path}"
+    assert sent_to("https://bedrock-runtime-fips.us-east-1.amazonaws.com//", key).0 == "https://bedrock-runtime-fips.us-east-1.amazonaws.com${path}"
+    for bad in ["https://evil.example", "http://bedrock-runtime.eu-west-1.amazonaws.com", "https://amazonaws.com.evil.example"] { assert sent_to(bad, key).1 == "" }
+
+    let keys = aws_auth.BedrockAuthConfig.sigv4("aws_keys", "env", "us-east-1", aws_auth.AuthMetaFlags {}, aws_auth.Credentials.from_parts("AKID", "made-up", .None, .None))
+    let (url, sent) = sent_to("https://vpce-1-2.bedrock-runtime.ap-south-1.vpce.amazonaws.com", keys)
+    assert url == "https://vpce-1-2.bedrock-runtime.ap-south-1.vpce.amazonaws.com${path}"
+    assert sent.starts_with("AWS4-HMAC-SHA256 Credential=AKID/20260101/ap-south-1/bedrock/aws4_request, SignedHeaders=accept;content-type;host;x-amz-date;x-mine, Signature=")
+    // A mistake in the user's address doesn't send the conversation to AWS.
+    for wrong in ["http://", "my-server:8080/x", "gateway.example/bedrock", "https://a b.example"] { assert sent_to(wrong, keys) == ("Invalid provider endpoint URL", "") }
+    keys.aws_region = "evil.example/"
+    assert sent_to("", keys).1 == ""
+}
+
+priv fn texts(v: std.json.Value) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    (config_core.object_of(v) ?? Map.new()).for_each { name, x => out.insert(name.clone(), x.as_str() ?? "") }
+    out
+}
+
+/// What [[log_in]] finds, in the form of the shared cases.
+priv fn found_by(request: inference.StepRequest, aws: AwsLogin) -> std.json.Value
+    needs { std.sys.Host, model_http.Tls, model_http.Connections, std.tasks.Tasks } {
+    let auth = log_in(request, no_internet(), aws, mut aws_auth.CredentialCache.new()) catch { e => return loose.object([("error", loose.text(e.message))]) }
+    loose.object([
+        ("method", loose.text(auth.method_id)), ("source", loose.text(auth.source)), ("region", loose.text(auth.aws_region)),
+        ("hasRegion", loose.flag(auth.has_configured_region)), ("hasProfile", loose.flag(auth.has_configured_profile)),
+        ("id", if auth.kind is .BearerToken { std.json.Value.Null } else { loose.text(auth.credentials.access_key_id) }),
+    ])
+}
+
+test "logins are the same as in Rust" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections } {
+        for c in interop.cases("bedrock_converse", "logins")? {
+            let input = interop.get(c, "input")
+            let home = std.r#test.TempDir.with_prefix("bedrock")?
+            defer home.close_quiet()
+            std.sys.Fs.make_dir_all("${home.path()}/.aws")?
+            for name in ["config", "credentials"] { std.sys.write_text("${home.path()}/.aws/${name}", interop.str_in(c, name))? }
+            let aws = AwsLogin { home_dir: home.path(), env: texts(interop.get(input, "env")) }
+            if input.get_view("saved") is .Some(saved) {
+                aws.saved = .Some(aws_auth.SavedBedrockConnection { method_id: .Some(interop.str_in(saved, "methodId")), values: texts(interop.get(saved, "values")) })
+            }
+            let request = interop.request_in("m", input)?
+            if input.get_view("key") is .Some(k) { request.api_key = k.as_str() }
+            assert interop.difference(input.encode(), found_by(request, aws), interop.get(c, "found")) == .None
+        }
+    }
+}
+
+/// Keys from a `credential_process`, which last until `end`.
+priv fn printed_keys(id: str, end: str) -> str { "{\"Version\":1,\"AccessKeyId\":\"${id}\",\"SecretAccessKey\":\"made-up-secret\",\"SessionToken\":\"made-up-token\",\"Expiration\":\"${end}\"}" }
+
+priv const LATER: str = "2099-01-01T00:00:00Z"
+
+/// The time in `ms` from now, as AWS writes it.
+priv fn in_ms(ms: i64) -> str needs { std.sys.Clock } fails { aws_auth.AuthError } { aws_auth.format_rfc3339_ms(wall_ms() + ms)? }
+
+/// No error may have any of the secrets that these tests use.
+priv fn is_clean(error: str) -> bool { !error.contains("made-up") && !error.contains("LEAK") }
+
+test "a credential_process runs once until its keys run out" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let w = World {
+            // The shell gets the command as it is, and the environment that the caller chose.
+            config: "[profile work]\nregion = eu-west-1\ncredential_process = echo \"$$MINE\" >> \"HOME/ran\"; cat \"HOME/keys file\"\n",
+            files: [("keys file", printed_keys("ASIAPROC", LATER))], env: [("MINE", "x")], options: "{\"bedrock\":{\"profile\":\"work\"}}", steps: 2,
+        }
+        let home = std.r#test.TempDir.with_prefix("bedrock")?
+        defer home.close_quiet()
+        let kept = run_in(w, home.path(), [says_hi(), says_hi()])?
+        assert kept.error() == ""
+        assert used(kept, "ASIAPROC") && kept.requests.len() == 2
+        assert is_signed(kept, kept.requests[1], "ASIAPROC", "made-up-secret", .Some("made-up-token"), "eu-west-1")?
+        assert std.sys.Fs.read_text("${home.path()}/ran")? == "x\n"
+        // These run out in a minute, which is too soon to keep them.
+        w.files = [("keys file", printed_keys("ASIAPROC", in_ms(60_000)?))]
+        let again = run_in(w, home.path(), [says_hi(), says_hi()])?
+        assert again.error() == ""
+        assert std.sys.Fs.read_text("${home.path()}/ran")? == "x\nx\nx\n"
+    }
+}
+
+test "the tries of a step find new credentials when the old ones ran out" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let w = World {
+            config: "[profile work]\ncredential_process = if [ -e \"HOME/ran\" ]; then cat \"HOME/second\"; else touch \"HOME/ran\"; cat \"HOME/first\"; fi\n",
+            files: [("first", printed_keys("ASIAONE", in_ms(60_000)?)), ("second", printed_keys("ASIATWO", LATER))], options: "{\"profile\":\"work\"}",
+        }
+        let s = run_alone(w, [answer_of("503 Busy", []), says_hi()])?
+        assert s.error() == ""
+        assert header_in(s.requests[0], "authorization").contains("=ASIAONE/")
+        assert used(s, "ASIATWO")
+    }
+}
+
+test "a profile that the user picked never gives way to other credentials" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let default_keys = "[default]\naws_access_key_id = AKIDDEFAULT\naws_secret_access_key = made-up-secret\n"
+        // It works with the default profile.
+        assert used(run_alone(World { credentials: default_keys.clone() }, [says_hi()])?, "AKIDDEFAULT")
+        for (command, why) in [
+            ("echo LEAK; echo 'please log in' >&2; exit 3", "exited with status 3: please log in"), ("echo LEAK", "returned invalid JSON"),
+            ("echo '{\"Version\":1,\"AccessKeyId\":\"LEAK\"}'", "response is missing `SecretAccessKey`"), ("kill -9 $$$$", "exited with status 137"),
+            ("head -c 70000 /dev/zero", "the command printed too much"), ("yes >&2", "the command printed too much"),
+        ] {
+            let w = World { credentials: default_keys.clone(), config: "[profile work]\ncredential_process = ${command}\n", options: "{\"bedrock\":{\"profile\":\"work\"}}" }
+            let s = run_alone(w, [says_hi()])?
+            assert s.error().starts_with("Amazon Bedrock credentials are unavailable: ")
+            assert s.error().contains(why)
+            assert is_clean(s.error())
+            assert s.requests.len() == 0
+        }
+        let nobody = run_alone(World { credentials: default_keys.clone(), options: "{\"bedrock\":{\"profile\":\"nobody\"}}" }, [says_hi()])?
+        assert nobody.error().contains("'nobody'") && nobody.requests.len() == 0
+    }
+}
+
+test "AWS's files can be elsewhere" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let w = World {
+            files: [("my config", "[default]\nregion = eu-north-1\n"), ("my keys", "[default]\naws_access_key_id = AKIDELSEWHERE\naws_secret_access_key = made-up-secret\n")],
+            env: [("AWS_CONFIG_FILE", "~/my config"), ("AWS_SHARED_CREDENTIALS_FILE", "HOME/my keys")], credentials: "[default]\naws_access_key_id = AKIDUSUAL\naws_secret_access_key = x\n",
+        }
+        let s = run_alone(w, [says_hi()])?
+        assert s.error() == "" && used(s, "AKIDELSEWHERE")
+        assert is_signed(s, s.requests[0], "AKIDELSEWHERE", "made-up-secret", .None, "eu-north-1")?
+    }
+}
+
+priv const SSO: str = """
+[profile work]
+sso_session = corp
+sso_account_id = 123456789012
+sso_role_name = Dev
+endpoint_url = SERVER
+[sso-session corp]
+sso_start_url = https://corp.awsapps.com/start
+sso_region = us-east-1
+endpoint_url = SERVER
+
+"""
+
+test "AWS SSO refreshes the login and saves it" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let home = std.r#test.TempDir.with_prefix("bedrock")?
+        defer home.close_quiet()
+        let cached = ".aws/sso/cache/${aws_auth.sso_cache_filename("corp")}"
+        let old = "{\"startUrl\":\"https://corp.awsapps.com/start\",\"region\":\"us-east-1\",\"accessToken\":\"made-up-old\",\"expiresAt\":\"${in_ms(-1_000)?}\",\"clientId\":\"cid\",\"clientSecret\":\"made-up-client\",\"refreshToken\":\"made-up-refresh\",\"registrationExpiresAt\":\"${LATER}\"}"
+        let w = World { config: SSO.clone(), files: [(cached.clone(), old.clone())], options: "{\"profile\":\"work\"}", steps: 2 }
+        let role = "{\"roleCredentials\":{\"accessKeyId\":\"ASIASSO\",\"secretAccessKey\":\"made-up-secret\",\"sessionToken\":\"made-up-token\",\"expiration\":4070908800000}}"
+        let s = run_in(w, home.path(), [json_answer(r#"{"accessToken":"made-up-new","expiresIn":3600,"refreshToken":"made-up-next"}"#), json_answer(role), says_hi(), json_answer(role), says_hi()])?
+        assert s.error() == ""
+        assert paths(s).slice(0, 3) == ["POST /token", "GET /federation/credentials?role_name=Dev&account_id=123456789012", "POST /model/m/converse-stream"]
+        assert header_in(s.requests[1], "x-amz-sso_bearer_token") == "made-up-new"
+        assert used(s, "ASIASSO")
+        // The second step doesn't log in again.
+        assert !paths(s).slice(3, s.requests.len()).contains("POST /token")
+        let saved = std.sys.Fs.read_text("${home.path()}/${cached}")?
+        assert saved.contains("made-up-new") && saved.contains("made-up-next")
+        assert std.sys.Fs.lstat("${home.path()}/${cached}")?.mode % 512 == 384
+
+        // The login is over, and nobody else's credentials do instead.
+        w.steps = 1
+        w.files = [(cached.clone(), old.replace("made-up-refresh", ""))]
+        w.credentials = "[default]\naws_access_key_id = AKIDDEFAULT\naws_secret_access_key = made-up-secret\n"
+        let over = run_in(w, home.path(), [])?
+        assert over.error().contains("aws sso login --profile work")
+        assert is_clean(over.error()) && over.requests.len() == 0
+    }
+}
+
+priv fn sts_answer(action: str, id: str) -> Vec<u8> {
+    answer_of("200 OK", std.bytes.of_str("<${action}Response xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><${action}Result><Credentials><AccessKeyId>${id}</AccessKeyId><SecretAccessKey>made-up-secret</SecretAccessKey><SessionToken>made-up-token</SessionToken><Expiration>${LATER}</Expiration></Credentials></${action}Result></${action}Response>"))
+}
+
+test "roles from AWS's token service" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let assumed = World {
+            config: "[profile role]\nrole_arn = arn:aws:iam::123456789012:role/r\nsource_profile = base\n", credentials: "[base]\naws_access_key_id = AKIDBASE\naws_secret_access_key = made-up-secret\n",
+            env: [("AWS_PROFILE", "role"), ("AWS_ENDPOINT_URL_STS", "SERVER")], steps: 2,
+        }
+        let s = run_alone(assumed, [sts_answer("AssumeRole", "ASIAROLE"), says_hi(), says_hi()])?
+        assert s.error() == ""
+        assert paths(s) == ["POST /", "POST /model/m/converse-stream", "POST /model/m/converse-stream"]
+        assert header_in(s.requests[0], "authorization").contains("Credential=AKIDBASE/")
+        assert used(s, "ASIAROLE")
+
+        assumed.steps = 1
+        let denied = run_alone(assumed, [answer_of("403 No", std.bytes.of_str("<ErrorResponse><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>not you</Message></Error></ErrorResponse>"))])?
+        assert denied.error().contains("not you")
+
+        let web = World {
+            files: [("token", "made-up-jwt")],
+            env: [("AWS_WEB_IDENTITY_TOKEN_FILE", "HOME/token"), ("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/r"), ("AWS_ENDPOINT_URL_STS", "SERVER")],
+        }
+        let w = run_alone(web, [sts_answer("AssumeRoleWithWebIdentity", "ASIAWEB"), says_hi()])?
+        assert w.error() == ""
+        assert w.requests[0].contains("WebIdentityToken=made-up-jwt")
+        assert used(w, "ASIAWEB")
+        web.files = []
+        let missing = run_alone(web, [])?
+        assert missing.error().contains("could not read web identity token file")
+        // The service may not be reached without TLS on another computer.
+        web.files = [("token", "made-up-jwt")]
+        web.env[2] = ("AWS_ENDPOINT_URL_STS", "http://sts.example")
+        let plain = run_alone(web, [])?
+        assert plain.error().contains("Provider endpoint URL must use https://") && is_clean(plain.error())
+    }
+}
+
+priv fn role_keys(id: str) -> Vec<u8> { json_answer("{\"Code\":\"Success\",\"AccessKeyId\":\"${id}\",\"SecretAccessKey\":\"made-up-secret\",\"Token\":\"made-up-token\",\"Expiration\":\"${LATER}\"}") }
+
+priv fn sent_on(url: str) -> Vec<u8> { std.bytes.of_str("HTTP/1.1 302 Found\r\nLocation: ${url}\r\nContent-Length: 0\r\n\r\n") }
+
+test "credentials of a container and of a computer in EC2" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let container = World { files: [("token", "made-up-pod")], env: [("AWS_CONTAINER_CREDENTIALS_FULL_URI", "SERVER/creds"), ("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "HOME/token")] }
+        // The service is busy at first.
+        let c = run_alone(container, [answer_of("503 Busy", []), role_keys("ASIAPOD"), says_hi()])?
+        assert c.error() == ""
+        assert paths(c) == ["GET /creds", "GET /creds", "POST /model/m/converse-stream"]
+        assert header_in(c.requests[1], "authorization") == "made-up-pod"
+        assert used(c, "ASIAPOD")
+        // It may send us elsewhere, but not to another server.
+        let moved = run_alone(container, [sent_on("/other"), role_keys("ASIAPOD"), says_hi()])?
+        assert moved.error() == "" && paths(moved).slice(0, 2) == ["GET /creds", "GET /other"]
+        assert is_clean(run_alone(container, [sent_on("http://localhost:1/other")])?.error())
+        // Only a few addresses may get the token.
+        container.env[0] = ("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://evil.example/creds")
+        assert is_clean(run_alone(container, [])?.error())
+
+        let ec2 = World { env: [("AWS_EC2_METADATA_DISABLED", "false"), ("AWS_EC2_METADATA_SERVICE_ENDPOINT", "SERVER")] }
+        let e = run_alone(ec2, [answer_of("200 OK", std.bytes.of_str("made-up-session")), answer_of("200 OK", std.bytes.of_str("my-role\n")), role_keys("ASIAEC2"), says_hi()])?
+        assert e.error() == ""
+        assert paths(e) == ["PUT /latest/api/token", "GET /latest/meta-data/iam/security-credentials/", "GET /latest/meta-data/iam/security-credentials/my-role", "POST /model/m/converse-stream"]
+        assert header_in(e.requests[2], "x-aws-ec2-metadata-token") == "made-up-session"
+        assert used(e, "ASIAEC2")
+        // This one may not send us anywhere.
+        for r in run_alone(ec2, [answer_of("200 OK", std.bytes.of_str("made-up-session")), sent_on("/other"), sent_on("/other"), sent_on("/other")])?.requests { assert !r.contains(" /other ") }
+    }
+}
+
+test "only the services that give a computer its credentials may do without TLS" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections } {
+        // This is our own computer too, but not by one of the names that never need TLS. Nothing listens there.
+        for (no_proxy, is_refused) in [(false, true), (true, false)] {
+            let ask = aws_auth.HttpRequest { method: "GET", url: "http://0.0.0.0:1/", headers: [], body: [], no_proxy, timeout_ms: 1_000, max_body_bytes: 100 }
+            let got = try send_for_login(ask, model_http.ProxySettings.none(), 1_000)
+            let .Err(e) = got else { assert false; return }
+            assert e.message.contains("must use https://") == is_refused
+        }
+    }
+}
+
+/// Whether the program whose id is in the file still runs. It gets two seconds to end.
+priv fn still_runs(path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let id = std.sys.Fs.read_text(path)?.trim()
+    for _ in 0..100 {
+        let look = std.sys.command("/bin/sh")
+        look.args = ["-c", "kill -0 ${id} 2>/dev/null"]
+        let alive: Option<std.sys.Output> = try std.sys.Process.run(look)
+        if alive is .None { return false }
+        std.tasks.sleep(std.time.millis(20)) ?? ()
+    }
+    true
+}
+
+test "nothing goes on after a step was cancelled or ran out of time" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let home = std.r#test.TempDir.with_prefix("bedrock")?
+        defer home.close_quiet()
+        let w = World {
+            config: "[profile work]\ncredential_process = echo $$$$ > \"HOME/parent\"; sleep 60 & echo $$! > \"HOME/child\"; touch \"HOME/began\"; wait\n",
+            options: "{\"profile\":\"work\"}", cancel_at: "began",
+        }
+        let began = std.sys.Clock.now()
+        let stopped = run_in(w, home.path(), [says_hi()])?
+        assert stopped.error() == "Model turn aborted."
+        assert stopped.requests.len() == 0
+        assert !still_runs("${home.path()}/parent")? && !still_runs("${home.path()}/child")?
+
+        w.cancel_at = ""
+        w.policy.step_timeout_ms = .Some(500)
+        let late = run_in(w, home.path(), [says_hi()])?
+        assert late.error() == "Model step exceeded 500ms budget."
+        assert !still_runs("${home.path()}/parent")? && !still_runs("${home.path()}/child")?
+        assert std.sys.Clock.now() - began < 20_000_000_000
+    }
+}
+
+test "cancelling a stream closes its connection" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let w = with_keys()
+        w.hangs = true
+        // This only comes back because the server sees that the connection was closed.
+        let s = run_alone(w, [stream_answer([text_piece("Hi")])])?
+        assert s.error() == "Model turn aborted."
+        assert s.sent == ["text Hi"] && s.requests.len() == 1
+    }
+}
+
+test "a command that takes too long" {
+    provide { std.sys.Host } {
+        let began = std.sys.Clock.now()
+        let done = try run_command("echo LEAK; sleep 60", Map.new(), 200)
+        let .Err(e) = done else { assert false; return }
+        assert e.why == "the command took too long"
+        assert std.sys.Clock.now() - began < 5_000_000_000
+    }
+}
+
+test "a login can be wiped" {
+    let aws = AwsLogin { saved: .Some(aws_auth.SavedBedrockConnection {}) }
+    aws.env.insert("AWS_SECRET_ACCESS_KEY", "made-up-secret")
+    aws.wipe()
+    assert aws.env.len() == 0 && aws.saved.is_none() && aws.credentials.is_empty()
+}
+
+test "the environment as a login has it" {
+    let env = std.sys.EnvMap.from_in(.AsciiFold, [("Aws_Profile", "work")])?
+    let aws = AwsLogin.from_env("/home/u", env)
+    assert aws.env.get_cloned("AWS_PROFILE") == .Some("work") && aws.home_dir == "/home/u"
+    assert AwsLogin.from_env("", std.sys.EnvMap.from_in(.Exact, [("path", "x")])?).env.get_cloned("path") == .Some("x")
+}

@@ -16,6 +16,7 @@ Workspace {
         "chat_completions",
         "anthropic_messages",
         "openai_responses",
+        "bedrock_converse",
         "model_http",
         "agent_program",
         "providers",

@@ -166,7 +166,7 @@ priv fn try_until_done<T: std.Portable>(
 }
 
 /// Whether the scope this runs in was cancelled.
-priv fn is_cancelled() -> bool needs { std.tasks.Tasks } {
+pub fn is_cancelled() -> bool needs { std.tasks.Tasks } {
     scope { std.tasks.scope_token().is_cancelled() }
 }
 

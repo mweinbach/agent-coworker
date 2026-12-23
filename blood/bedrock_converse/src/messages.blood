@@ -1,0 +1,196 @@
+/// The conversation in a request.
+namespace bedrock_converse
+
+/// What one side said before the other went on. Bedrock wants them to take turns.
+priv struct Turn { is_user: bool, blocks: Vec<std.json.Value> }
+
+/// The turns so far, and the tool calls of the last answer.
+priv struct Turns {
+    model: str,
+    signs_thinking: bool,
+    /// Whether the request has tools. Without them, Bedrock refuses the calls and results of earlier ones.
+    has_tools: bool,
+    all: Vec<Turn> = [],
+    calls: Vec<str> = [],
+    /// The calls that have a result.
+    answered: Set<str> = Set.new(),
+    documents: u64 = 0,
+}
+
+/// The messages as Bedrock takes them. System messages are left out, because the prompt has its own place.
+fn messages_json(request: inference.StepRequest, limits: Limits, has_tools: bool, mark: Option<std.json.Value>) -> Vec<std.json.Value> {
+    let turns = Turns { model: request.model.clone(), signs_thinking: limits.signs_thinking, has_tools }
+    for m in request.messages {
+        match m.role {
+            .System | .Developer => {}
+            .User => {
+                turns.answer_missing()
+                turns.add(true, turns.user_blocks(m.content))
+            }
+            .Assistant => {
+                // An answer that failed may have half a tool call.
+                if m.stop_reason is .Some(.Error | .Aborted) { continue }
+                turns.answer_missing()
+                turns.add(false, turns.answer_blocks(m))
+            }
+            .Tool => turns.add_results(m.content)
+        }
+    }
+    turns.answer_missing()
+    let last = turns.all.len().saturating_sub(1)
+    [turns.all[i].json(limits.caching.messages && i == last, mark) for i in 0..turns.all.len()]
+}
+
+/// `is_last` marks the end of the user's turn, because the next request begins with all of this.
+priv fn Turn.json(t: Turn, is_last: bool, mark: Option<std.json.Value>) -> std.json.Value {
+    let blocks = t.blocks.clone()
+    if has_kind(blocks, "document") && !has_kind(blocks, "text") { blocks.push(text_block("Here is the document.")) }
+    loose.object([("role", loose.text(if t.is_user { "user" } else { "assistant" })), ("content", loose.list(marked(blocks, is_last && t.is_user, mark)))])
+}
+
+priv fn has_kind(blocks: [std.json.Value], kind: str) -> bool {
+    for b in blocks { if b.get_view(kind).is_some() { return true } }
+    false
+}
+
+/// Adds `blocks` to the turn of the same side, or as a new one.
+priv fn Turns.add(mut t: Turns, is_user: bool, blocks: Vec<std.json.Value>) {
+    if blocks.len() == 0 { return }
+    let last = t.all.len().saturating_sub(1)
+    if t.all.len() == 0 || t.all[last].is_user != is_user { t.all.push(Turn { is_user, blocks: blocks.clone() }) } else {
+        for b in blocks { t.all[last].blocks.push(b.clone()) }
+    }
+}
+
+/// Bedrock refuses a tool call without a result, for example after the user stopped the turn.
+priv fn Turns.answer_missing(mut t: Turns) {
+    let missing: Vec<std.json.Value> = []
+    for id in std.mem.take(mut t.calls) { if !t.answered.contains(id) { missing.push(result_block(id, [text_block("No result provided")], true)) } }
+    t.answered = Set.new()
+    t.add(true, missing)
+}
+
+priv fn result_block(id: str, content: Vec<std.json.Value>, is_error: bool) -> std.json.Value {
+    loose.object([("toolResult", loose.object([
+        ("toolUseId", loose.text(id)), ("content", loose.list(content)), ("status", loose.text(if is_error { "error" } else { "success" })),
+    ]))])
+}
+
+priv fn Turns.user_blocks(mut t: Turns, content: [inference.ContentBlock]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for b in content {
+        match b {
+            .Text { text, .. } => if text.trim() != "" { out.push(text_block(text)) }
+            .Media { kind, source, .. } => out.push(t.media_block(kind, source))
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A picture or a document, or a note that something else was there.
+priv fn Turns.media_block(mut t: Turns, kind: inference.MediaKind, source: inference.MediaSource) -> std.json.Value {
+    if source is .Base64 { mime_type, data } {
+        let from = ("source", loose.object([("bytes", loose.text(data))]))
+        if kind is .Image {
+            let format = match mime_type { "image/jpeg" | "image/jpg" => "jpeg", "image/gif" => "gif", "image/webp" => "webp", _ => "png" }
+            return loose.object([("image", loose.object([("format", loose.text(format)), from]))])
+        }
+        if kind is .Document { if document_format(mime_type) is .Some(format) {
+            // The model sees the name, and AWS advises against one that somebody else chose.
+            t.documents += 1
+            return loose.object([("document", loose.object([("format", loose.text(format)), ("name", loose.text("Document ${t.documents}")), from]))])
+        } }
+    }
+    text_block("[${kind.text()} attachment (${source.mime_type() ?? "unknown type"}) omitted: not supported by Amazon Bedrock Converse]")
+}
+
+priv fn document_format(mime_type: str) -> Option<str> {
+    match std.text.ascii_lower_str(mime_type.split(";")[0].trim()) {
+        "application/pdf" => .Some("pdf")
+        "text/csv" => .Some("csv")
+        "application/msword" => .Some("doc")
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => .Some("docx")
+        "application/vnd.ms-excel" => .Some("xls")
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => .Some("xlsx")
+        "text/html" => .Some("html")
+        "text/plain" => .Some("txt")
+        "text/markdown" | "text/x-markdown" => .Some("md")
+        _ => .None
+    }
+}
+
+/// The blocks of an answer. Its tool calls are noted, because each needs a result.
+priv fn Turns.answer_blocks(mut t: Turns, m: inference.Message) -> Vec<std.json.Value> {
+    let is_own = m.provider is .Some("bedrock" | "amazon-bedrock") && (m.api is .None || m.api == .Some(API.clone())) && m.model == .Some(t.model.clone())
+    let out: Vec<std.json.Value> = []
+    for b in m.content {
+        match b {
+            .Text { text, .. } => if text.trim() != "" { out.push(text_block(text)) }
+            .Thinking { text, redacted, signature, provider_meta, .. } => {
+                if thinking_block(text, redacted, signature, provider_meta, is_own, t.signs_thinking) is .Some(x) { out.push(x) }
+            }
+            .ToolCall { id, name, arguments, .. } => {
+                let input = config_core.object_value(arguments)
+                if !t.has_tools {
+                    out.push(text_block("[Called the tool ${name} with ${input.encode()}]"))
+                    continue
+                }
+                let call = plain_id(id)
+                t.calls.push(call.clone())
+                out.push(loose.object([("toolUse", loose.object([("toolUseId", loose.text(call)), ("name", loose.text(name)), ("input", input)]))]))
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A model only takes its own thinking back, and Claude only what it signed. The rest goes back as text, and
+/// what another model hid is left out.
+priv fn thinking_block(text: str, redacted: bool, signature: Option<str>, meta: inference.ProviderMeta, is_own: bool, signs: bool) -> Option<std.json.Value> {
+    if redacted {
+        let .Some(hidden) = meta.anthropic_redacted_thinking else { return .None }
+        return if is_own { .Some(reasoning_block("redactedContent", loose.text(hidden))) } else { .None }
+    }
+    if is_own && signs {
+        let signed = config_core.either(signature.clone(), meta.anthropic_thinking_signature.clone()) ?? ""
+        // The thinking may be empty, if the model didn't show it.
+        if signed.trim() != "" { return .Some(reasoning_block("reasoningText", loose.object([("text", loose.text(text)), ("signature", loose.text(signed))]))) }
+    }
+    if text.trim() == "" { return .None }
+    .Some(if is_own && !signs { reasoning_block("reasoningText", text_block(text)) } else { text_block(text) })
+}
+
+priv fn reasoning_block(kind: str, content: std.json.Value) -> std.json.Value { loose.object([("reasoningContent", loose.object([(kind.clone(), content.clone())]))]) }
+
+priv fn Turns.add_results(mut t: Turns, content: [inference.ContentBlock]) {
+    let out: Vec<std.json.Value> = []
+    for b in content {
+        let .ToolResult { tool_call_id, content: parts, is_error, .. } = b else { continue }
+        let texts: Vec<str> = []
+        let media: Vec<std.json.Value> = []
+        for part in parts {
+            match part {
+                .Text { text } => texts.push(text.clone())
+                .Media { kind, source } => media.push(t.media_block(kind, source))
+            }
+        }
+        let text = std.text.join(texts, "\n")
+        if text.trim() == "" { text = if media.len() == 0 { "(no output)" } else { "" } }
+        if !t.has_tools {
+            out.push(text_block("[The tool ${if is_error { "failed" } else { "answered" }}: ${text}]"))
+            for m in media { out.push(m.clone()) }
+            continue
+        }
+        let blocks: Vec<std.json.Value> = if text == "" { [] } else { [text_block(text)] }
+        for m in media { blocks.push(m.clone()) }
+        let id = plain_id(tool_call_id)
+        t.answered.insert(id.clone())
+        out.push(result_block(id, blocks, is_error))
+    }
+    t.add(true, out)
+}
+
+/// The id as Bedrock takes it.
+priv fn plain_id(id: str) -> str { inference.plain_id(inference.ToolCallId.parse(id).call, id, inference.IdRules { fallback: "tool" }) }

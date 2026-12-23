@@ -52,6 +52,7 @@ priv fn ask(provider: str, model: str, question: str) needs { std.sys.Host, std.
     let messages: Vec<inference.Message> = [message("m0", .User, .Text { text: question.clone() })]
     // What the provider keeps, so that the next step only sends what is new.
     let continuation: Option<inference.Continuation> = .None
+    let aws = providers.AwsLogin.from_env(env.get("HOME") ?? env.get("USERPROFILE") ?? "", env)
     for round in 1..MOST_ROUNDS + 1 {
         let began = std.sys.Clock.now()
         let request = inference.StepRequest {
@@ -60,7 +61,7 @@ priv fn ask(provider: str, model: str, question: str) needs { std.sys.Host, std.
             policy: inference.RequestPolicy { max_attempts: 2 }, continuation: continuation.clone(),
         }
         let result = provide { Printed(began) } {
-            providers.step(spec, request, catalog, model_http.ProxySettings.from_env(env)) catch { e => fail Problem { why: std.text.show(e) } }
+            providers.step(spec, request, catalog, model_http.ProxySettings.from_env(env), mut aws) catch { e => fail Problem { why: std.text.show(e) } }
         }
         say("${ms_since(began)} ms: step ${round} is done. ${wire.encode<protocol.TurnUsage>(result.usage)}")
         if result.message.for_replay() is .Some(m) { messages.push(m) }

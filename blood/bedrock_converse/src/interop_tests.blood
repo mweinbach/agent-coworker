@@ -1,0 +1,67 @@
+/// Rust and Blood must do the same with the same input. `fixtures/interop/bedrock_converse.json` in
+/// `crates/cowork-providers/tests` has the inputs and what Rust makes of them, see
+/// `src/bedrock/blood_interop_tests.rs` there.
+namespace bedrock_converse
+
+priv fn cases(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    interop.cases("bedrock_converse", name)?
+}
+
+priv fn check_same(what: str, blood: std.json.Value, rust: std.json.Value) { assert interop.difference(what, blood, rust) == .None }
+
+priv fn bytes(hex: str) -> Vec<u8> { std.enc.hex_decode_vec(hex) catch { std.Malformed { .. } => Vec.new() } }
+
+test "requests are the same" {
+    provide { std.sys.Host } {
+        let catalog = config_core.ModelsDevSnapshot.bundled()?
+        let spec = config_core.ProviderSpecs.bundled()?.of(.Bedrock)
+        for c in cases("requests")? {
+            let input = interop.get(c, "input")
+            let request = interop.request_in(interop.str_in(c, "model"), input)?
+            let known: Option<config_core.ModelsDevModel> = if catalog.model(spec, request.model) is .Some(m) { .Some(m.to_owned()) } else { .None }
+            let made = make_request(request, Limits.of(request.model, known, Map.new()), Map.new())
+            check_same("${request.model} ${input.encode()}", made, interop.get(c, "body"))
+        }
+    }
+}
+
+test "streams are the same" {
+    provide { std.sys.Host } {
+        for c in cases("streams")? {
+            let frames = interop.get(c, "frames")
+            let (events, end) = interop.read_stream(mut AnswerReader.new("m", "t1"), frames, "Malformed Bedrock event stream: ")
+            let sent = interop.get(c, "events")
+            check_same(frames.encode(), end, interop.get(c, "end"))
+            // Rust sends nothing if a step fails before there is anything to see.
+            if loose.items_of(sent).len() > 0 || end.get_view("error").is_none() { check_same(frames.encode(), events, sent) }
+        }
+    }
+}
+
+test "frames are the same" {
+    provide { std.sys.Host } {
+        for c in cases("frames")? {
+            let frames = Frames.new()
+            let events: Vec<std.json.Value> = []
+            let read: Result<(), inference.CallError> = try {
+                for p in loose.items_of(interop.get(c, "pieces")) {
+                    frames.add(bytes(p.as_str() ?? ""))
+                    loop {
+                        let .Some(event) = frames.next()? else { break }
+                        events.push(std.json.Value.parse(event) catch { bad => fail unreadable(bad.format()) })
+                    }
+                }
+            }
+            check_same(c.encode(), loose.list(events), interop.get(c, "events"))
+            let error = match read {
+                .Ok(_) => std.json.Value.Null
+                .Err(e) => loose.object([
+                    ("error", loose.text(if e.message.starts_with(unreadable("").message) { unreadable("").message } else { e.message })),
+                    ("code", if e.code is .Some(code) { loose.text(code) } else { std.json.Value.Null }), ("retry", loose.flag(e.can_retry())),
+                ])
+            }
+            check_same(c.encode(), error, interop.get(c, "error"))
+            if read is .Ok(_) { check_same(c.encode(), loose.flag(!frames.is_empty()), interop.get(c, "open")) }
+        }
+    }
+}

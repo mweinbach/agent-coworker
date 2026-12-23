@@ -2161,3 +2161,6 @@ mod request_body_tests {
         assert_eq!(user2_blocks[1]["text"], "interrupt");
     }
 }
+
+#[cfg(test)]
+mod blood_interop_tests;

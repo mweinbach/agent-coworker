@@ -1,0 +1,86 @@
+/// Makes the body of a request.
+namespace bedrock_converse
+
+/// The body for `request`. `PI_CACHE_RETENTION=long` in `env` makes Bedrock keep things longer, unless the
+/// options say something else.
+pub fn make_request(request: inference.StepRequest, limits: Limits, env: Map<str, str>) -> std.json.Value {
+    let choice = tool_choice(request)
+    let has_tools = request.tools.len() > 0 && !request.tools_are_off() && !(choice is .Some(ToolChoice.Nothing))
+    let mark = cache_mark(request, limits, env)
+    let thinking = thinking_for(request, limits)
+
+    let body: Map<str, std.json.Value> = Map.new()
+    let prompt = request.system_prompt.trim()
+    if prompt != "" { body.insert("system", loose.list(marked([text_block(prompt)], limits.caching.prompt, mark))) }
+    body.insert("messages", loose.list(messages_json(request, limits, has_tools, mark)))
+    if has_tools {
+        let config: Map<str, std.json.Value> = Map.new()
+        config.insert("tools", loose.list(marked([tool_json(t) for t in request.tools], limits.caching.tools, mark)))
+        // Claude can't be made to call a tool while it thinks.
+        if choice is .Some(c) { config.insert("toolChoice", (if thinking.is_on { ToolChoice.Auto } else { c }).json()) }
+        body.insert("toolConfig", config_core.object_value(config))
+    }
+
+    let settings: Map<str, std.json.Value> = Map.new()
+    if thinking.max_tokens is .Some(n) { settings.insert("maxTokens", std.json.Value.from_u64(n)) }
+    if !thinking.is_on && limits.takes_temperature { if request.option(.Bedrock, ["temperature"]) is .Some(x) { if x.is_number() { settings.insert("temperature", x) } } }
+    if settings.len() > 0 { body.insert("inferenceConfig", config_core.object_value(settings)) }
+    if thinking.fields.len() > 0 { body.insert("additionalModelRequestFields", config_core.object_value(thinking.fields)) }
+    config_core.object_value(body)
+}
+
+fn text_block(s: str) -> std.json.Value { loose.object([("text", loose.text(s))]) }
+
+/// What marks the end of a part that Bedrock should keep for the next request. None if the user turned that
+/// off.
+priv fn cache_mark(request: inference.StepRequest, limits: Limits, env: Map<str, str>) -> Option<std.json.Value> {
+    let kept = request.option(.Bedrock, ["cacheRetention", "cache_retention"]) ?? std.json.Value.Null
+    let is_long = match kept.as_str() ?? "" {
+        "none" => return .None
+        "short" => false
+        "long" => true
+        _ => env.get_cloned("PI_CACHE_RETENTION") == .Some("long")
+    }
+    let members: Vec<(str, std.json.Value)> = [("type", loose.text("default"))]
+    if is_long && limits.caching.an_hour { members.push(("ttl", loose.text("1h"))) }
+    .Some(loose.object([("cachePoint", loose.object(members))]))
+}
+
+/// `blocks` with the mark after them, if there is one and the model takes it `here`.
+fn marked(blocks: Vec<std.json.Value>, here: bool, mark: Option<std.json.Value>) -> Vec<std.json.Value> {
+    let out = blocks.clone()
+    if here && out.len() > 0 { if mark is .Some(m) { out.push(m.clone()) } }
+    out
+}
+
+priv enum ToolChoice { Auto, Any, Nothing, Tool { name: str } }
+
+/// The option counts only under `bedrock`, and only in Bedrock's own form.
+priv fn tool_choice(request: inference.StepRequest) -> Option<ToolChoice> {
+    let .Some(own) = request.options.get_view("bedrock") else { return .None }
+    let .Some(x) = own.get_view("toolChoice") else { return .None }
+    match x.as_str() ?? "" {
+        "auto" => return .Some(.Auto)
+        "any" => return .Some(.Any)
+        "none" => return .Some(.Nothing)
+        _ => {}
+    }
+    let name = loose.text_at(x, "name") ?? ""
+    if loose.text_at(x, "type") == .Some("tool") && name.trim() != "" { .Some(.Tool { name }) } else { .None }
+}
+
+priv fn ToolChoice.json(c: ToolChoice) -> std.json.Value {
+    match c {
+        .Auto | .Nothing => loose.object([("auto", loose.object([]))])
+        .Any => loose.object([("any", loose.object([]))])
+        .Tool { name } => loose.object([("tool", loose.object([("name", loose.text(name))]))])
+    }
+}
+
+priv fn tool_json(t: inference.ToolDefinition) -> std.json.Value {
+    let o: Map<str, std.json.Value> = Map.new()
+    o.insert("name", loose.text(t.name))
+    if t.description != "" { o.insert("description", loose.text(t.description)) }
+    o.insert("inputSchema", loose.object([("json", t.parameters.clone())]))
+    loose.object([("toolSpec", config_core.object_value(o))])
+}

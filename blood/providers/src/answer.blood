@@ -19,15 +19,23 @@ fn read_answer<R: inference.AnswerReader>(mut answer: R, post: model_http.Post, 
     defer stream.close()
     loop {
         let .Some(event) = stream.next()? else { break }
-        let found: Vec<inference.StreamEvent> = []
-        // What came before an error counts too.
-        let last = try R.add(mut answer, event.data, mut found)
-        for e in found { gate.send(e) }
-        match last {
-            .Ok(is_last) => if is_last { break }
-            .Err(e) => fail e
-        }
+        if take_event<R>(mut answer, event.data, mut gate)? { break }
     }
+    finish_answer<R>(mut answer, mut gate)?
+}
+
+/// Gives one event to `answer` and sends what it makes of it. True if the answer is over.
+fn take_event<R: inference.AnswerReader>(mut answer: R, data: str, mut gate: inference.Gate) -> bool needs { inference.StreamOutput } fails { inference.CallError } {
+    let found: Vec<inference.StreamEvent> = []
+    // What came before an error counts too.
+    let last = try R.add(mut answer, data, mut found)
+    for e in found { gate.send(e) }
+    last?
+}
+
+/// The message, once the answer is over.
+fn finish_answer<R: inference.AnswerReader>(mut answer: R, mut gate: inference.Gate) -> inference.StepResult
+    needs { inference.StreamOutput, std.sys.Clock, std.sys.Random } fails { inference.CallError } {
     let found: Vec<inference.StreamEvent> = []
     let id = std.Uuid.v4() catch { std.os.Errno { .. } => fail inference.CallError { message: "The system has no random numbers for a message id." } }
     let result = R.finish(mut answer, "msg-${id.text()}", config_core.iso_millis(std.sys.Clock.wall()), mut found)?

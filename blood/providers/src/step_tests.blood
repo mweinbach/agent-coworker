@@ -66,7 +66,7 @@ priv fn outcome_with(provider: protocol.ProviderId, asked: inference.StepRequest
     let sent = std.sync.Shared.new_mutex<Vec<str>>([])
     let (result, requests) = scope {
         let server = fork { serve(listener, answers) }
-        let result = provide { Kept(sent.share()), model_http.SystemTls, model_http.KeptConnections } { try step(specs.of(provider), request, catalog, model_http.ProxySettings.none()) }
+        let result = provide { Kept(sent.share()), model_http.SystemTls, model_http.KeptConnections } { try step(specs.of(provider), request, catalog, model_http.ProxySettings.none(), mut AwsLogin {}) }
         (result, server.join_ok())
     }
     let all = sent.with_mutex { mut all => std.mem.take(mut all) }

@@ -1,0 +1,107 @@
+/// Takes an AWS event stream apart, whose events come in binary frames: the lengths of the frame and of its
+/// headers, a checksum of both, the headers, the payload, and a checksum of everything before it. Numbers have
+/// their highest byte first. See "Amazon event stream encoding" in the docs of Amazon Transcribe.
+namespace bedrock_converse
+
+/// What AWS allows, and nothing we have to hold on to for a frame that never ends.
+priv const MOST_FRAME: u64 = 24 * 1024 * 1024
+priv const MOST_HEADERS: u64 = 128 * 1024
+
+/// The two lengths and their checksum.
+priv const PRELUDE: u64 = 12
+priv const CHECKSUM: u64 = 4
+
+pub struct Frames {
+    priv got: Vec<u8> = [],
+    /// Where the next frame starts in `got`.
+    priv at: u64 = 0,
+}
+
+pub fn Frames.new() -> Frames { Frames {} }
+
+/// Takes the next piece of the stream. It may end anywhere in a frame.
+pub fn Frames.add(mut f: Frames, piece: [u8]) {
+    if f.at > 0 {
+        let rest: Vec<u8> = []
+        rest.push_bytes(f.got.view_of()[f.at..])
+        f.got = rest
+        f.at = 0
+    }
+    f.got.push_bytes(piece)
+}
+
+/// Whether the stream may end here, because no frame has begun.
+pub fn Frames.is_empty(f: Frames) -> bool { f.at == f.got.len() }
+
+/// The next event as JSON, or None until more of it has come. It's an object whose only key is the event's name,
+/// such as `{"messageStop":{"stopReason":"end_turn"}}`. An error in the stream makes this fail.
+pub fn Frames.next(mut f: Frames) -> Option<str> fails { inference.CallError } {
+    let all = f.got.view_of()[f.at..]
+    if all.len < PRELUDE { return .None }
+    let size = std.bytes.load_u32_be(all, 0).to_u64()
+    let headers_size = std.bytes.load_u32_be(all, 4).to_u64()
+    if std.hash.crc32(all[0..8]) != std.bytes.load_u32_be(all, 8) { fail unreadable("the lengths of a frame are damaged") }
+    if size < PRELUDE + CHECKSUM || size > MOST_FRAME || headers_size > MOST_HEADERS || headers_size > size - PRELUDE - CHECKSUM { fail unreadable("a frame has impossible lengths") }
+    if all.len < size { return .None }
+    let end = size - CHECKSUM
+    if std.hash.crc32(all[0..end]) != std.bytes.load_u32_be(all, end) { fail unreadable("a frame is damaged") }
+    let headers = headers_in(all[PRELUDE..PRELUDE + headers_size])?
+    let payload = text_of(all[PRELUDE + headers_size..end])?
+    f.at += size
+
+    if headers.get_cloned(":message-type") is .Some("exception" | "error") {
+        let kind = config_core.either(headers.get_cloned(":exception-type"), headers.get_cloned(":error-code")) ?? "unknownException"
+        fail inference.CallError.in_stream(kind, "Bedrock ${kind}: ${error_message(payload) ?? headers.get_cloned(":error-message") ?? kind}")
+    }
+    .Some("{${loose.text(headers.get_cloned(":event-type") ?? "").encode()}:${if payload == "" { "null" } else { payload }}}")
+}
+
+fn unreadable(why: str) -> inference.CallError { inference.CallError { message: "Malformed Bedrock event stream: ${why}" } }
+
+priv fn text_of(bytes: [u8]) -> str fails { inference.CallError } {
+    std.bytes.to_str(bytes) catch { std.Malformed { .. } => fail unreadable("a text isn't UTF-8") }
+}
+
+priv fn error_message(payload: str) -> Option<str> {
+    if payload == "" { return .None }
+    let v = std.json.Value.parse(payload) catch { std.json.Bad { .. } => return .Some(payload.clone()) }
+    .Some(config_core.either(loose.string_at(v, "message"), loose.string_at(v, "Message")) ?? payload.clone())
+}
+
+/// The headers whose value is a text. The others are of no use to us.
+priv fn headers_in(bytes: [u8]) -> Map<str, str> fails { inference.CallError } {
+    let out: Map<str, str> = Map.new()
+    let at: u64 = 0
+    while at < bytes.len {
+        let name = text_of(part(bytes, at + 1, bytes[at].to_u64())?)?
+        at += 1 + name.len()
+        let kind = part(bytes, at, 1)?[0]
+        at += 1
+        let size: u64 = match kind {
+            // True and false.
+            0 | 1 => 0
+            2 => 1
+            3 => 2
+            4 => 4
+            // A long and a time.
+            5 | 8 => 8
+            // Bytes and a text, which have their length before them.
+            6 | 7 => {
+                at += 2
+                std.bytes.load_u16_be(part(bytes, at - 2, 2)?, 0).to_u64()
+            }
+            // A UUID.
+            9 => 16
+            _ => fail unreadable("a header has an unknown type")
+        }
+        let value = part(bytes, at, size)?
+        if kind == 7 { out.insert(name, text_of(value)?) }
+        at += size
+    }
+    out
+}
+
+priv fn part(bytes: [u8], at: u64, size: u64) -> [u8] from { bytes } fails { inference.CallError } {
+    if at + size > bytes.len { fail unreadable("a header ends too early") }
+    bytes[at..at + size]
+}

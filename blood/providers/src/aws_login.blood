@@ -1,0 +1,286 @@
+/// Finds the credentials for Amazon Bedrock. `aws_auth` decides what to look at, and this does it: it sends the
+/// requests, reads and writes the files and runs the commands.
+namespace providers
+
+/// What the credentials come from, and those found so far. The caller keeps it for as long as the program runs,
+/// so that a step only asks AWS again when they run out.
+pub struct AwsLogin {
+    /// The user's home folder, which has `.aws` in it. Empty if `.aws` shouldn't count.
+    pub home_dir: str = "",
+    /// The environment. A `credential_process` gets all of it.
+    pub env: Map<str, str> = Map.new(),
+    /// What the user saved in Cowork.
+    pub saved: Option<aws_auth.SavedBedrockConnection> = .None,
+    pub credentials: aws_auth.CredentialCache = aws_auth.CredentialCache.new(),
+}
+
+/// With the environment of this program or another one.
+pub fn AwsLogin.from_env(home_dir: str, env: std.sys.EnvMap) -> AwsLogin {
+    let all: Map<str, str> = Map.new()
+    for e in env.entries_bytes() {
+        let name: Option<str> = try e.key.to_str()
+        let value: Option<str> = try e.value.to_str()
+        if name is .Some(n) { if value is .Some(v) {
+            // Windows doesn't care about the case, but `aws_auth` does.
+            all.insert(if env.case_mode() is .AsciiFold { std.text.ascii_upper_str(n) } else { n }, v)
+        } }
+    }
+    AwsLogin { home_dir: home_dir.clone(), env: all }
+}
+
+/// Overwrites everything secret in it.
+pub fn AwsLogin.wipe(mut aws: AwsLogin) {
+    aws.credentials.wipe()
+    let saved = std.mem.replace(mut aws.saved, .None)
+    if saved is .Some(x) {
+        let own = move x
+        own.wipe()
+    }
+    for i in 0..aws.env.len() { aws.env.with_value_mut(i) { mut v => std.text.zeroize(mut v) } }
+    aws.env.clear()
+}
+
+/// The longest it may take to find credentials.
+priv const LOGIN_MS: u64 = aws_auth.PROFILE_RESOLUTION_TIMEOUT_MS
+
+/// The most we take of a file, and of what a command prints.
+priv const MOST_FILE: u64 = 1024 * 1024
+priv const MOST_OUTPUT: u64 = 64 * 1024
+
+/// Why something didn't work, without anything secret.
+priv struct Problem { why: str }
+
+/// The credentials and region for `request`. They come from its key, or else from `aws`. `found` has those of
+/// earlier steps.
+fn log_in(request: inference.StepRequest, proxies: model_http.ProxySettings, aws: AwsLogin, mut found: aws_auth.CredentialCache) -> aws_auth.BedrockAuthConfig
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { inference.CallError } {
+    let own_region = request.word(.Bedrock, ["region"])
+    let profile = request.word(.Bedrock, ["profile"])
+    let config: Option<str> = try read_text(config_path(aws, "AWS_CONFIG_FILE", "config"), MOST_FILE)
+    let credentials: Option<str> = try read_text(config_path(aws, "AWS_SHARED_CREDENTIALS_FILE", "credentials"), MOST_FILE)
+    let key = (request.api_key ?? "").trim()
+    if key != "" {
+        let auth = with_key(key, own_region, aws)
+        if profile is .Some(name) {
+            let profiles = aws_auth.parse_aws_config(config, credentials)
+            aws_auth.apply_configured_bedrock_profile(profiles, name, mut auth)
+            profiles.wipe()
+        }
+        wipe_text(mut config)
+        wipe_text(mut credentials)
+        return auth
+    }
+    let session = aws_auth.ResolveSession.new(aws_auth.ResolveInput {
+        home_dir: aws.home_dir.clone(), config_ini: config, credentials_ini: credentials, env: aws.env.clone(), saved: aws.saved.clone(),
+        configured_profile: profile, now_ms: wall_ms(), mono_ms: mono_ms(),
+    })
+    let done = try run_session(mut session, proxies, aws.env, mut found)
+    session.wipe()
+    let auth = done?
+    if own_region is .Some(r) {
+        auth.aws_region = r
+        auth.has_configured_region = true
+    }
+    auth
+}
+
+/// A key goes with the region from the options, the saved connection or the environment, in this order.
+priv fn with_key(key: str, own_region: Option<str>, aws: AwsLogin) -> aws_auth.BedrockAuthConfig {
+    let found = own_region.clone()
+    if found is .None { if aws.saved is .Some(saved) { found = not_blank(saved.values.get_cloned("region")) } }
+    if found is .None { found = not_blank(config_core.either(aws.env.get_cloned("AWS_REGION"), aws.env.get_cloned("AWS_DEFAULT_REGION"))) }
+    let flags = aws_auth.AuthMetaFlags { has_configured_region: found.is_some() }
+    aws_auth.BedrockAuthConfig.bearer("api_key", "request", found ?? aws_auth.DEFAULT_REGION.clone(), flags, key)
+}
+
+priv fn not_blank(s: Option<str>) -> Option<str> {
+    let t = (s ?? "").trim()
+    if t == "" { .None } else { .Some(t.clone()) }
+}
+
+/// Does what `session` asks for until it has credentials.
+priv fn run_session(mut session: aws_auth.ResolveSession, proxies: model_http.ProxySettings, env: Map<str, str>, mut found: aws_auth.CredentialCache) -> aws_auth.BedrockAuthConfig
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { inference.CallError } {
+    let until = mono_ms() + LOGIN_MS.to_i64()
+    let step = session.start(mut found)
+    loop {
+        if inference.is_cancelled() { fail inference.CallError.aborted() }
+        let left = std.num.max(until - mono_ms(), 0).to_u64()
+        match step {
+            .Resolved => return session.take_resolved() catch { e => fail unavailable(e.message) }
+            .Unconfigured => fail inference.CallError { message: "Amazon Bedrock credentials are not configured." }
+            .Failed => fail unavailable(session.error().message)
+            _ => if left == 0 { fail unavailable("it took more than ${LOGIN_MS / 1_000} seconds to find them") }
+        }
+        step = match step {
+            .NeedsHttp => {
+                let .Some(ask) = session.take_http() else { fail unavailable("a request is missing") }
+                let answer = try send_for_login(ask, proxies, left)
+                ask.wipe()
+                match answer {
+                    .Ok(a) => {
+                        let own = move a
+                        let next = session.resume_http(own, wall_ms(), mono_ms(), mut found)
+                        own.wipe()
+                        next
+                    }
+                    .Err(e) => session.resume_http_error(e.message, e.can_retry(), wall_ms(), mono_ms(), mut found)
+                }
+            }
+            .NeedsProcess => {
+                let .Some(ask) = session.take_process() else { fail unavailable("a command is missing") }
+                let output = try run_command(ask.command, env, std.num.min(ask.timeout_ms, left))
+                ask.wipe()
+                match output {
+                    .Ok(o) => {
+                        let own = move o
+                        let next = session.resume_process(own, wall_ms(), mono_ms(), mut found)
+                        own.wipe()
+                        next
+                    }
+                    .Err(e) => session.resume_process_error(e.why, wall_ms(), mono_ms(), mut found)
+                }
+            }
+            .NeedsReadFile => {
+                let .Some(ask) = session.take_read_file() else { fail unavailable("a file name is missing") }
+                match (try read_text(ask.path, ask.max_bytes)) {
+                    .Ok(text) => {
+                        let own = move text
+                        let next = session.resume_read_file(own, wall_ms(), mono_ms(), mut found)
+                        std.text.zeroize(mut own)
+                        next
+                    }
+                    .Err(e) => session.resume_read_file_error(e.why, wall_ms(), mono_ms(), mut found)
+                }
+            }
+            _ => {
+                let .Some(ask) = session.take_write_file() else { fail unavailable("a file is missing") }
+                let written = try write_text(ask.path, ask.content.expose(), ask.mode)
+                ask.wipe()
+                match written {
+                    .Ok(_) => session.resume_write_file_ok(wall_ms(), mono_ms(), mut found)
+                    .Err(e) => session.resume_write_file_error(e.why, wall_ms(), mono_ms(), mut found)
+                }
+            }
+        }
+    }
+}
+
+priv fn unavailable(why: str) -> inference.CallError { inference.CallError { message: "Amazon Bedrock credentials are unavailable: ${why}" } }
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn mono_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+priv fn wipe_text(mut s: Option<str>) {
+    let old = std.mem.replace(mut s, .None)
+    if old is .Some(x) {
+        let own = move x
+        std.text.zeroize(mut own)
+    }
+}
+
+/// `model_http` has copies of it for a moment, which it doesn't wipe.
+fn wipe_ask(mut ask: model_http.Ask) {
+    aws_auth.wipe_bytes(mut ask.body)
+    for i in 0..ask.headers.len() { ask.headers.with_value_mut(i) { mut v => std.text.zeroize(mut v) } }
+}
+
+fn send_for_login(ask: aws_auth.HttpRequest, proxies: model_http.ProxySettings, left_ms: u64) -> aws_auth.HttpResponse
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { inference.CallError } {
+    if ask.delay_ms > 0 { std.tasks.sleep(std.time.millis(ask.delay_ms.to_i64())) catch { std.tasks.Cancelled { .. } => fail inference.CallError.aborted() } }
+    let headers: Map<str, str> = Map.new()
+    for h in ask.headers { headers.insert(h.name.clone(), h.value.clone()) }
+    let sent = model_http.Ask {
+        method: match ask.method { "GET" => .Get, "PUT" => .Put, _ => .Post }, url: ask.url.clone(), headers, body: ask.body.clone(),
+        headers_timeout_ms: std.num.max(std.num.min(ask.timeout_ms, left_ms), 1),
+        // These are the services that give a computer in AWS its credentials. They have no TLS, and `aws_auth`
+        // has checked the address.
+        proxies: if ask.no_proxy { model_http.ProxySettings.none() } else { proxies.clone() }, plain_http: ask.no_proxy,
+        follows: ask.redirect is .SameOrigin,
+    }
+    let got = try model_http.fetch(sent, ask.max_body_bytes)
+    wipe_ask(mut sent)
+    let answer = got?
+    let named: Vec<aws_auth.HttpHeader> = []
+    answer.headers.for_each { name, value => named.push(aws_auth.HttpHeader { name: name.clone(), value: value.clone() }) }
+    aws_auth.HttpResponse { status: answer.status, headers: named, body: std.mem.take(mut answer.body) }
+}
+
+/// Where the user's `config` or `credentials` is. AWS's own tools look in the same places.
+priv fn config_path(aws: AwsLogin, variable: str, name: str) -> str {
+    let path = not_blank(aws.env.get_cloned(variable)) ?? ""
+    if path == "" { return if aws.home_dir == "" { "" } else { std.path.join(aws.home_dir, ".aws/${name}") } }
+    if path.starts_with("~/") && aws.home_dir != "" { std.path.join(aws.home_dir, path[2..].clone()) } else { path }
+}
+
+priv fn read_text(path: str, most: u64) -> str needs { std.sys.Fs } fails { Problem } {
+    if path == "" { fail Problem { why: "there is no such file" } }
+    let got = std.sys.Fs.read_regular_bounded(path, most) catch { std.sys.IoError { .. } => fail Problem { why: "it's missing, too big or can't be read" } }
+    defer got.zeroize()
+    got.to_str() catch { std.Malformed { .. } => fail Problem { why: "it isn't UTF-8" } }
+}
+
+priv fn write_text(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { Problem } {
+    let f = std.sys.AtomicFile.create(path, mode) catch { std.sys.IoError { .. } => fail Problem { why: "it can't be written" } }
+    if (try f.write_all(std.bytes.of_str(text))).is_err() {
+        std.sys.AtomicFile.abort(move f)
+        fail Problem { why: "it can't be written" }
+    }
+    std.sys.AtomicFile.commit(move f) catch { std.sys.IoError { .. } => fail Problem { why: "it can't be written" } }
+}
+
+/// Runs a `credential_process` with the system's shell. It and what it started end when its time is up, when it
+/// prints too much, or when the step is cancelled.
+priv fn run_command(command: str, env: Map<str, str>, ms: u64) -> aws_auth.ProcessOutput needs { std.sys.Process, std.sys.Clock } fails { Problem } {
+    let cmd = if std.os.target() is .Windows { std.sys.Command.win_shell(env.get_cloned("COMSPEC") ?? "cmd.exe", command) } else { std.sys.command("/bin/sh") }
+    if !(std.os.target() is .Windows) { cmd.args = ["-c", command.clone()] }
+    let entries: Vec<str> = []
+    env.for_each { name, value => if name != "" && !name.contains("=") { entries.push("${name}=${value}") } }
+    cmd.env = .Some(entries)
+    cmd.timeout_ns = ms * 1_000_000
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { .. } => fail Problem { why: "the command can't be started" } }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    defer out.zeroize()
+    defer err.zeroize()
+    let read = try read_both(mut child, mut out, mut err, std.sys.Clock.now() + cmd.timeout_ns)
+    if read is .Err(e) {
+        child.abort()
+        fail e
+    }
+    let exit = child.wait() catch { std.sys.IoError { .. } => fail Problem { why: TOOK_TOO_LONG.clone() } }
+    aws_auth.ProcessOutput {
+        exit_code: match exit { .Code { code } => code.to_i32(), .Signal { number } => 128 + number.to_i32(), .Unknown => -1 },
+        stdout: std.text.from_utf8_lossy(out.view_of()), stderr: std.text.from_utf8_lossy(err.view_of()),
+    }
+}
+
+priv const TOOK_TOO_LONG: str = "the command took too long"
+
+/// Reads both to their end, a moment at a time so that neither can fill up the memory while we wait for the
+/// other.
+priv fn read_both(mut child: std.sys.IoChild, mut out: std.bytes.Bytes, mut err: std.bytes.Bytes, until: u64) needs { std.sys.Clock } fails { Problem } {
+    let out_ended = false
+    let err_ended = false
+    while !out_ended || !err_ended {
+        if std.sys.Clock.now() >= until { fail Problem { why: TOOK_TOO_LONG.clone() } }
+        if !out_ended { out_ended = ended(try child.read_stdout_within(mut out, 20_000_000))? }
+        if !err_ended { err_ended = ended(try child.read_stderr_within(mut err, if out_ended { 20_000_000 } else { 0 }))? }
+        if out.len() > MOST_OUTPUT || err.len() > MOST_OUTPUT { fail Problem { why: "the command printed too much" } }
+    }
+}
+
+priv fn ended(read: Result<u64, std.sys.IoError>) -> bool fails { Problem } {
+    match read {
+        .Ok(n) => n == 0
+        .Err(e) => {
+            if !(e.kind is .TimedOut) { fail Problem { why: "the command was stopped" } }
+            false
+        }
+    }
+}

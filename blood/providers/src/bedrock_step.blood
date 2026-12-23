@@ -1,0 +1,100 @@
+/// A step with Amazon Bedrock's ConverseStream.
+namespace providers
+
+fn bedrock_step(
+    spec: config_core.ProviderSpec, request: inference.StepRequest, catalog: config_core.ModelsDevSnapshot, proxies: model_http.ProxySettings, mut aws: AwsLogin,
+) -> inference.StepResult
+    needs {
+        inference.StreamOutput, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+    }
+    fails { inference.CallError } {
+    let known: Option<config_core.ModelsDevModel> = if catalog.model(spec, request.model) is .Some(m) { .Some(m.to_owned()) } else { .None }
+    let body = bedrock_converse.make_request(request, bedrock_converse.Limits.of(request.model, known, aws.env), aws.env).encode()
+    // The tries find credentials for each other and for the next step.
+    let found = std.sync.Mutex.new(std.mem.replace(mut aws.credentials, aws_auth.CredentialCache.new()))
+    let answer = try inference.run_step<inference.StepResult>(request.policy) { _, gate => try ask_bedrock(request, body, proxies, aws, found, mut gate) }
+    aws.credentials = std.sync.Mutex.into_inner(move found)
+    answer?
+}
+
+/// One try.
+priv fn ask_bedrock(
+    request: inference.StepRequest, body: str, proxies: model_http.ProxySettings, aws: AwsLogin, found: std.sync.Mutex<aws_auth.CredentialCache>, mut gate: inference.Gate,
+) -> inference.StepResult
+    needs {
+        inference.StreamOutput, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+    }
+    fails { inference.CallError } {
+    let cache = found.with { mut c => std.mem.replace(mut c, aws_auth.CredentialCache.new()) }
+    let login = try log_in(request, proxies, aws, mut cache)
+    found.with { mut c => c = move cache }
+    let auth = login?
+    let made = try signed_request(request, body, mut auth, wall_ms())
+    auth.wipe()
+    let ask = made?
+    ask.headers_timeout_ms = std.num.max(request.policy.headers_timeout_ms, 1)
+    ask.proxies = proxies.clone()
+
+    let opened = try model_http.Reply.open(ask)
+    wipe_ask(mut ask)
+    let reply = opened?
+    defer reply.close()
+    if !reply.is_ok() { fail reply.failure() }
+    let answer = bedrock_converse.AnswerReader.new(request.model, request.turn_id)
+    let frames = bedrock_converse.Frames.new()
+    let is_over = false
+    while !is_over {
+        let .Some(piece) = reply.next(.None)? else { break }
+        frames.add(piece)
+        while !is_over {
+            let .Some(event) = frames.next()? else { break }
+            is_over = take_event<bedrock_converse.AnswerReader>(mut answer, event, mut gate)?
+        }
+    }
+    if !is_over && !frames.is_empty() { fail inference.CallError.network("Bedrock stream ended with an incomplete EventStream frame.") }
+    finish_answer<bedrock_converse.AnswerReader>(mut answer, mut gate)?
+}
+
+/// The request with its signature or key. The signature covers the address and the headers, so they have to be
+/// here as they go out. A key only goes to AWS: `aws_auth` refuses any other address for it.
+fn signed_request(request: inference.StepRequest, body: str, mut auth: aws_auth.BedrockAuthConfig, now_ms: i64) -> model_http.Ask fails { inference.CallError } {
+    let raw = "${endpoint_for(request, mut auth)?}/model/${aws_auth.percent_encode_bedrock_model_id(request.model)}/converse-stream"
+    let url = std.url.parse(raw) catch { std.Malformed { .. } => fail unusable_endpoint() }
+    let headers: Vec<aws_auth.HttpHeader> = [
+        aws_auth.HttpHeader { name: "content-type", value: "application/json" }, aws_auth.HttpHeader { name: "accept", value: "application/vnd.amazon.eventstream" },
+    ]
+    request.headers.for_each { name, value =>
+        if model_http.is_sent(name, value) { aws_auth.apply_headers(mut headers, [aws_auth.HttpHeader { name: name.clone(), value: value.clone() }]) }
+    }
+    aws_auth.sign_bedrock_request("POST", url.text, mut headers, std.bytes.of_str(body), auth, now_ms) catch { e => fail inference.CallError { message: e.message } }
+    let ask = model_http.Ask { method: .Post, url: url.text.clone(), body: std.bytes.of_str(body), headers_timeout_ms: 1, follows: false }
+    for h in headers { ask.headers.insert(h.name.clone(), h.value.clone()) }
+    aws_auth.wipe_headers(mut headers)
+    ask
+}
+
+priv fn unusable_endpoint() -> inference.CallError { inference.CallError { message: "Invalid provider endpoint URL" } }
+
+/// The user's address, or else the one of the region. An address without a configured region says itself which
+/// one to sign for.
+priv fn endpoint_for(request: inference.StepRequest, mut auth: aws_auth.BedrockAuthConfig) -> str fails { inference.CallError } {
+    let own = (request.base_url ?? "").trim()
+    let host = ""
+    if own != "" {
+        let url = std.url.parse(own) catch { std.Malformed { .. } => fail unusable_endpoint() }
+        own = url.text
+        host = url.host
+    }
+    let configured: Option<str> = if auth.has_configured_region { .Some(auth.aws_region.clone()) } else { .None }
+    if !aws_auth.should_use_explicit_bedrock_endpoint(own, configured, auth.has_configured_profile) {
+        // Whoever set another address must not end up at AWS because of a mistake in it.
+        if own != "" && !host.starts_with("bedrock-runtime.") { fail unusable_endpoint() }
+        let name = aws_auth.validate_aws_region(auth.aws_region) catch { e => fail inference.CallError { message: e.message } }
+        return "https://bedrock-runtime.${name}.amazonaws.com"
+    }
+    if configured is .None { if aws_auth.bedrock_region_from_endpoint(own) is .Some(name) { auth.aws_region = name } }
+    while own.ends_with("/") { own = own[0..own.len() - 1].clone() }
+    own.clone()
+}

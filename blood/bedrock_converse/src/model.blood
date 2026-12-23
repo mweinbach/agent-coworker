@@ -1,0 +1,144 @@
+/// What each model takes. Most of it is about Claude, whose versions differ. AWS lists the rest in
+/// "Prompt caching for faster model inference" and "Adaptive thinking".
+namespace bedrock_converse
+
+@derive(Copy, Eq)
+pub enum ThinkingKind {
+    /// It has no setting for it.
+    None,
+    /// It gets a number of tokens.
+    Budget,
+    /// It decides how much to think, and takes an effort.
+    Adaptive,
+}
+
+/// How to ask a model that thinks adaptively not to.
+@derive(Copy, Eq)
+pub enum OffSwitch {
+    /// It only thinks when it's told to.
+    Unasked,
+    Disabled,
+    /// It can only stop thinking before it answers.
+    BetweenTools,
+    /// It always thinks, so a low effort has to do.
+    LowEffort,
+}
+
+/// Which parts of a request Bedrock can keep for the next one.
+@derive(Copy, Eq)
+pub struct Caching {
+    pub prompt: bool = false,
+    pub messages: bool = false,
+    pub tools: bool = false,
+    /// Whether it can keep them for an hour and not only for 5 minutes.
+    pub an_hour: bool = false,
+}
+
+@derive(Copy, Eq)
+pub struct Limits {
+    /// The most tokens it can answer with. This only matters for [[ThinkingKind.Budget]].
+    pub max_tokens: u64,
+    pub thinking: ThinkingKind,
+    pub off: OffSwitch,
+    /// Whether it knows the effort `xhigh`. Others stop at `max`.
+    pub knows_xhigh: bool,
+    pub takes_temperature: bool,
+    /// Whether it signs its thinking and wants the signature back.
+    pub signs_thinking: bool,
+    pub caching: Caching,
+}
+
+/// The limits of `model`, which may also be an inference profile or an ARN. `known` is its entry in models.dev.
+/// `AWS_BEDROCK_FORCE_CACHE=1` in `env` says that a model can cache whose name doesn't tell.
+pub fn Limits.of(model: str, known: Option<config_core.ModelsDevModel>, env: Map<str, str>) -> Limits {
+    let id = std.text.ascii_lower_str(model)
+    let claude = claude_in(id)
+    let out = Limits {
+        max_tokens: usual_max_tokens(id), thinking: .None, off: .Unasked, knows_xhigh: false, takes_temperature: true,
+        signs_thinking: id.contains("anthropic.claude") || id.contains("anthropic/claude"),
+        caching: caching_of(id, claude, env.get_cloned("AWS_BEDROCK_FORCE_CACHE") == .Some("1")),
+    }
+    if known is .Some(m) {
+        if m.limit is .Some(limit) { out.max_tokens = limit.output ?? out.max_tokens }
+        if m.temperature == .Some(false) { out.takes_temperature = false }
+    }
+    let .Some(c) = claude else { return out }
+    if c.is_adaptive() { out.thinking = .Adaptive } else if c.major == 4 || c == (Claude { family: .Sonnet, major: 3, minor: 7 }) { out.thinking = .Budget }
+    if c.major >= 5 { out.off = c.off_switch() }
+    out.knows_xhigh = c.major >= 5 || (c.family is .Opus && c.is_at_least(4, 7))
+    if c.is_at_least(4, 7) { out.takes_temperature = false }
+    out
+}
+
+/// For models that models.dev doesn't have.
+priv fn usual_max_tokens(id: str) -> u64 {
+    if id.contains("claude-opus-4-1") { return 32_000 }
+    for name in ["claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5", "claude-sonnet-4-2025"] { if id.contains(name) { return 64_000 } }
+    8_192
+}
+
+priv fn caching_of(id: str, claude: Option<Claude>, forced: bool) -> Caching {
+    if claude is .Some(c) {
+        let is_old = c == (Claude { family: .Sonnet, major: 3, minor: 7 }) || c == (Claude { family: .Haiku, major: 3, minor: 5 })
+        if c.major >= 4 || is_old { return Caching { prompt: true, messages: true, tools: true, an_hour: c.is_at_least(4, 5) } }
+    }
+    for name in ["nova-pro-", "nova-lite-", "nova-micro-", "nova-2-lite-"] { if id.contains("amazon.${name}") { return Caching { prompt: true, messages: true } } }
+    if id.contains("amazon.ergo-1.0") { return Caching { prompt: true, tools: true } }
+    if forced { Caching { prompt: true, messages: true, tools: true, an_hour: true } } else { Caching {} }
+}
+
+@derive(Copy, Eq)
+priv enum Family { Opus, Sonnet, Haiku, Fable, Mythos }
+
+@derive(Copy, Eq)
+priv struct Claude { family: Family, major: u32, minor: u32 }
+
+priv fn Claude.is_at_least(c: Claude, major: u32, minor: u32) -> bool { c.major > major || (c.major == major && c.minor >= minor) }
+
+priv fn Claude.is_adaptive(c: Claude) -> bool { c.major >= 5 || (c.family is .Opus | .Sonnet && c.is_at_least(4, 6)) }
+
+/// From version 5 on, Claude thinks unless it's told not to, and only some can be told.
+priv fn Claude.off_switch(c: Claude) -> OffSwitch {
+    if c.major > 5 { return .LowEffort }
+    match (c.family, c.minor) {
+        (.Haiku, _) | (.Opus | .Sonnet, 0) => .Disabled
+        (.Sonnet, 5) => .BetweenTools
+        _ => .LowEffort
+    }
+}
+
+/// The version in ids such as `us.anthropic.claude-haiku-4-5-20251001-v1:0` and
+/// `anthropic.claude-3-7-sonnet-20250219-v1:0`. Dates don't count.
+priv fn claude_in(id: str) -> Option<Claude> {
+    let at = id.find("claude-") catch { NotFound { .. } => return .None }
+    let parts = id[at + 7..].clone().replace(":", "-").replace("/", "-").replace("@", "-").split("-")
+    let numbers: Vec<u32> = []
+    let family: Option<Family> = .None
+    for part in parts {
+        if small_number(part) is .Some(n) { numbers.push(n) } else if family is .None {
+            family = family_of(part)
+            if family is .None { return .None }
+        } else { break }
+        if family.is_some() && numbers.len() == 2 { break }
+    }
+    let .Some(f) = family else { return .None }
+    let .Some(major) = numbers.get_cloned(0) else { return .None }
+    .Some(Claude { family: f, major, minor: numbers.get_cloned(1) ?? 0 })
+}
+
+priv fn small_number(s: str) -> Option<u32> {
+    if s == "" || s.len() > 2 { return .None }
+    let n: Option<u64> = try std.num.parse_u64(s)
+    if n is .Some(x) { .Some(x.to_u32()) } else { .None }
+}
+
+priv fn family_of(s: str) -> Option<Family> {
+    match s {
+        "opus" => .Some(.Opus)
+        "sonnet" => .Some(.Sonnet)
+        "haiku" => .Some(.Haiku)
+        "fable" => .Some(.Fable)
+        "mythos" => .Some(.Mythos)
+        _ => .None
+    }
+}

@@ -9,6 +9,8 @@ Package {
     test_caps: [.Env, .Stdio, .Tty]
     deps: [
         Dep { name: "anthropic_messages", caps: [.Clock, .Random] }
+        Dep { name: "aws_auth" }
+        Dep { name: "bedrock_converse", caps: [.Clock, .Random] }
         Dep { name: "chat_completions", caps: [.Clock, .Random] }
         Dep { name: "config_core" }
         Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -18,6 +20,6 @@ Package {
         Dep { name: "protocol" }
         Dep { name: "wire" }
     ]
-    test_deps: [Dep { name: "loose" }]
+    test_deps: [Dep { name: "interop", caps: [.Clock, .Fs, .Random] }, Dep { name: "loose" }]
     ffi: Ffi {}
 }

@@ -1,0 +1,89 @@
+/// How much the model thinks before it answers.
+namespace bedrock_converse
+
+/// Claude takes no smaller number of tokens for thinking.
+priv const LEAST_THINKING: u64 = 1_024
+
+/// What stays for the answer when thinking would take up everything.
+priv const LEAST_ANSWER: u64 = 1_024
+
+struct Thinking {
+    /// What goes into `additionalModelRequestFields`.
+    fields: Map<str, std.json.Value> = Map.new(),
+    max_tokens: Option<u64>,
+    is_on: bool = false,
+}
+
+fn thinking_for(request: inference.StepRequest, limits: Limits) -> Thinking {
+    let effort = effort_of(request)
+    let is_off = effort is "none" | "off"
+    let max_tokens: Option<u64> = .None
+    if request.option(.Bedrock, ["maxTokens", "max_tokens", "maxOutputTokens"]) is .Some(n) { max_tokens = n.as_u64() }
+    let quiet = Thinking { max_tokens }
+    match limits.thinking {
+        .None => quiet
+        .Adaptive => {
+            if !is_off { return if effort == "" && limits.off is .Unasked { quiet } else { adaptive(adaptive_effort(effort, limits), max_tokens) } }
+            match limits.off {
+                .Unasked => quiet
+                .Disabled => {
+                    quiet.fields.insert("thinking", loose.object([("type", loose.text("disabled"))]))
+                    quiet
+                }
+                .BetweenTools => Thinking { fields: thinking_field([("type", loose.text("between_tools"))]), max_tokens, is_on: true }
+                .LowEffort => adaptive(.Some("low"), max_tokens)
+            }
+        }
+        .Budget => {
+            if effort == "" || is_off { return quiet }
+            let wanted = std.num.max(budget_for(request, effort), LEAST_THINKING)
+            // The user's limit is for the answer alone.
+            let all = std.num.min((max_tokens ?? limits.max_tokens).saturating_add(wanted), limits.max_tokens)
+            if all <= LEAST_THINKING { return quiet }
+            let budget = if all > wanted { wanted } else { std.num.min(std.num.max(all.saturating_sub(LEAST_ANSWER), LEAST_THINKING), all - 1) }
+            Thinking { fields: thinking_field([("type", loose.text("enabled")), ("budget_tokens", std.json.Value.from_u64(budget))]), max_tokens: .Some(all), is_on: true }
+        }
+    }
+}
+
+priv fn thinking_field(members: [(str, std.json.Value)]) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    out.insert("thinking", loose.object(members))
+    out
+}
+
+/// Claude 5 and later only show their thinking if they're asked to.
+priv fn adaptive(effort: Option<str>, max_tokens: Option<u64>) -> Thinking {
+    let fields = thinking_field([("type", loose.text("adaptive")), ("display", loose.text("summarized"))])
+    if effort is .Some(word) { fields.insert("output_config", loose.object([("effort", loose.text(word))])) }
+    Thinking { fields, max_tokens, is_on: true }
+}
+
+/// The user's effort in lower case, or an empty text. Any name of it under `bedrock` wins over all those at the
+/// top.
+priv fn effort_of(request: inference.StepRequest) -> str {
+    let own = config_core.object_of(request.options.get_cloned("bedrock") ?? std.json.Value.Null) ?? Map.new()
+    for options in [own, request.options.clone()] {
+        for name in ["reasoningEffort", "reasoning_effort", "effort", "reasoning"] {
+            if options.get_view(name) is .Some(x) { return std.text.ascii_lower_str((x.as_str() ?? "").trim()) }
+        }
+    }
+    ""
+}
+
+priv fn adaptive_effort(word: str, limits: Limits) -> Option<str> {
+    match word {
+        "minimal" | "light" | "low" => .Some("low")
+        "medium" | "high" | "max" => .Some(word.clone())
+        "xhigh" => .Some(if limits.knows_xhigh { "xhigh" } else { "max" })
+        _ => .None
+    }
+}
+
+/// The tokens for `effort`, which the option `thinkingBudgets` can change.
+priv fn budget_for(request: inference.StepRequest, effort: str) -> u64 {
+    let level = match effort { "light" => "low", "xhigh" | "max" => "high", _ => effort }
+    let own = request.option(.Bedrock, ["thinkingBudgets"]) ?? std.json.Value.Null
+    if loose.count_at(own, level) is .Some(n) { return n }
+    match level { "minimal" => 1_024, "low" => 2_048, "medium" => 8_192, _ => 16_384 }
+}

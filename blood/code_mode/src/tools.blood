@@ -1,0 +1,88 @@
+/// The definitions of the tools that lead to other tools. The harness adds what runs them.
+///
+/// A turn has either `codeMode` or `toolSearch` with `toolCall`, so the two never name each other.
+namespace code_mode
+
+/// How long the model can wait for a program before it hears from it. A provider forgets its cache after five minutes,
+/// and this leaves some time for the model.
+pub const MOST_WAIT_MS: u64 = 240_000
+
+/// `codeMode`, with the description that [[code_mode_description]] makes.
+pub fn code_mode_tool(direct: [inference.ToolDefinition], behind: [inference.ToolDefinition], setup: CodeModeSetup) -> inference.ToolDefinition {
+    let properties = std.json.object()
+    let code = "Async JavaScript or TypeScript function body, sent as plain code. Call tools as `await tools.<name>(input)` (the tools are in this tool's description), run independent calls with Promise.all, and `return` JSON data."
+    properties.push("code", loose.object([
+        ("type", loose.text("string")), ("minLength", count(1)), ("maxLength", count(setup.limits.max_source_bytes)), ("description", loose.text(code)),
+    ]))
+    if setup.can_wait {
+        let about = "Only for long work: the program may then run for ${js_vm.MAX_CODE_MODE_WALL_MS / 60_000} minutes, and you hear from it after this long at the latest. If its status is running, call codeModeWait with the cellId before any other tool. Leave it out for a normal run of up to ${seconds(setup.limits.timeout_ms)}s."
+        properties.push("yieldMs", whole_number(0, .Some(MOST_WAIT_MS), about))
+    }
+    inference.ToolDefinition { name: "codeMode", description: code_mode_description(direct, behind, setup), parameters: closed_object(properties.finish(), ["code"]) }
+}
+
+/// `codeModeWait`, for turns whose [[CodeModeSetup]] says `can_wait`.
+pub fn code_mode_wait_tool() -> inference.ToolDefinition {
+    let about = "Get the result of a codeMode program that is still running. It isn't started again. This waits up to ${MOST_WAIT_MS / 1_000}s unless yieldMs says less. Call it again only if the status is still running. terminate stops the program and drops its result, but what it has done already stays done."
+    let properties = loose.object([
+        ("cellId", loose.object([("type", loose.text("string")), ("minLength", count(1))])),
+        ("yieldMs", loose.object([("type", loose.text("integer")), ("minimum", count(1)), ("maximum", count(MOST_WAIT_MS))])),
+        ("terminate", loose.object([("type", loose.text("boolean"))])),
+    ])
+    inference.ToolDefinition { name: "codeModeWait", description: about, parameters: closed_object(move properties, ["cellId"]) }
+}
+
+/// `toolSearch`. [[ToolQuery.of]] reads its arguments and [[ToolIndex.search]] answers.
+pub fn tool_search_tool() -> inference.ToolDefinition {
+    let properties = loose.object([
+        ("query", short_text(1_000, "Keywords or a tool's name. Leave it out or use '*' to see all tools.")),
+        ("namespace", short_text(200, "Only tools of the MCP server with this name, such as 'github'.")),
+        ("limit", whole_number(1, .Some(MOST_MATCHES), "How many tools to return at most (default: ${USUAL_MATCHES}, max: ${MOST_MATCHES}).")),
+        ("offset", whole_number(0, .None, "How many tools to skip, for the next page (default: 0).")),
+        ("includeSchema", loose.object([
+            ("type", loose.text("boolean")), ("description", loose.text("Whether each tool comes with its whole inputSchema (default: true). Use false to look around.")),
+        ])),
+    ])
+    inference.ToolDefinition {
+        name: "toolSearch",
+        description: "Find tools that aren't in this list, by what they do, by name, or by MCP server (namespace), and see what input they take. Call what you find with toolCall.",
+        parameters: loose.object([("type", loose.text("object")), ("properties", properties)]),
+    }
+}
+
+/// `toolCall`, which comes with `toolSearch`.
+pub fn tool_call_tool() -> inference.ToolDefinition {
+    let properties = loose.object([
+        ("name", loose.object([("type", loose.text("string")), ("description", loose.text("The exact name of a tool that toolSearch found."))])),
+        ("arguments", loose.object([
+            ("type", loose.text("object")), ("additionalProperties", loose.flag(true)), ("description", loose.text("The tool's input, as its inputSchema describes it.")),
+        ])),
+    ])
+    inference.ToolDefinition {
+        name: "toolCall",
+        description: "Call a tool that toolSearch found, by its name and with its input.",
+        parameters: loose.object([("type", loose.text("object")), ("properties", properties), ("required", loose.list([loose.text("name")]))]),
+    }
+}
+
+priv fn count(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+
+priv fn closed_object(move properties: std.json.Value, required: [str]) -> std.json.Value {
+    loose.object([
+        ("type", loose.text("object")), ("additionalProperties", loose.flag(false)), ("properties", move properties),
+        ("required", loose.list([loose.text(name) for name in required])),
+    ])
+}
+
+priv fn short_text(most: u64, about: str) -> std.json.Value {
+    loose.object([("type", loose.text("string")), ("maxLength", count(most)), ("description", loose.text(about))])
+}
+
+priv fn whole_number(least: u64, most: Option<u64>, about: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", loose.text("integer"))
+    o.push("minimum", count(least))
+    if most is .Some(n) { o.push("maximum", count(n)) }
+    o.push("description", loose.text(about))
+    o.finish()
+}

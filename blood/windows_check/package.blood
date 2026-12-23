@@ -12,6 +12,7 @@ Package {
         Dep { name: "protocol_schema", caps: [.Env, .Fs, .Stdio] }
         Dep { name: "js_compile" }
         Dep { name: "js_vm", caps: [.Clock, .Fs] }
+        Dep { name: "code_mode", caps: [.Clock, .Fs, .Random] }
         Dep { name: "visualization" }
         Dep { name: "agent_runtimes", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "aws_auth" }

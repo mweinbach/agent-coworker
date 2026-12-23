@@ -1,0 +1,42 @@
+/// `code_mode`: what a model is told about `codeMode`, and how it finds tools that aren't in its request. Nothing here
+/// runs a program or a tool. The harness does that, with `js_vm`.
+///
+/// ```blood
+/// let tool = code_mode_tool(direct, behind, CodeModeSetup { most_chars: 4_096 })
+/// let index = ToolIndex.for_code(tools)
+/// let found = index.search_in_code(ToolQuery { text: "calendar events" }, [])
+/// ```
+///
+/// Types, signatures and what a search finds first are the same as in the Rust build, except for what is listed here.
+///
+/// Different from Rust on purpose, in types and signatures:
+/// - A `$ref` inside the schema is followed. Rust says `unknown`, and shows a tool whose whole input is one as taking
+///   nothing.
+/// - Properties stay if `anyOf` or `oneOf` is next to them. Rust then only shows `unknown` for each choice.
+/// - Several schemas in `allOf` count together. Rust reads the first.
+/// - Tuples, `nullable`, `patternProperties`, and other keys next to known properties are shown.
+/// - A type is in a union once, and a union with `unknown` is only `unknown`. So is the list of all types that Cowork
+///   writes for "anything".
+/// - A list of a union always has brackets. Rust writes `{ … } | string[]` if the first choice is an object.
+/// - If a signature is too long, a list shows its required properties and says how many optional ones there are.
+/// - The first line of a description that isn't blank follows the signature, not just the first line.
+///
+/// In the description of `codeMode`:
+/// - The whole text stays within a limit that the caller sets. In Rust only the list of tools has one.
+/// - The core tools are first and the rest goes by name, so the order in which tools come in doesn't change the text.
+/// - It says how many tools there are that aren't named, and how many each MCP server has even if nothing is hidden.
+/// - The tools that the model can also call directly are listed apart, and the rules are shorter.
+///
+/// In a search:
+/// - `issue`, `issues`, `created` and `creating` are found by their other forms, and `GitHub` as `github`.
+/// - Words such as `the` and `for` don't count, and a short word isn't looked for inside of others. In Rust `a` fits
+///   almost every tool.
+/// - The names of inputs and the values of an `enum` are searched too.
+/// - A word that few tools have counts more than one that many have, and what a description says first counts more
+///   than what it mentions later.
+/// - A name counts as one without its MCP server too, as `tools.name`, and next to other names.
+/// - A limit that is too high or zero is corrected, and only the first words of a long question count. Rust refuses
+///   both.
+///
+/// `yieldMs` is only in the definition of `codeMode` if a turn has `codeModeWait` too.
+namespace code_mode

@@ -1,0 +1,18 @@
+/// `code_mode`: what a model is told about `codeMode`, and how tools are searched. Ported from
+/// `code_mode_prompt.rs` and the search in `mcp_tools.rs` and `catalog.rs` in `crates/cowork-tools/src`.
+///
+/// Pure code. `js_vm` runs the programs, and the harness the tools. The `caps` are only there because other
+/// packages declare them. No function here needs any.
+Package {
+    name: "code_mode"
+    src: "src"
+    caps: [.Clock, .Fs, .Random]
+    deps: [
+        Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "js_vm", caps: [.Clock, .Fs] }
+        Dep { name: "loose" }
+        Dep { name: "wire" }
+    ]
+    test_deps: [Dep { name: "protocol" }]
+    test_caps: [.Fs]
+}

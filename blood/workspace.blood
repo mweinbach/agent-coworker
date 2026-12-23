@@ -19,6 +19,7 @@ Workspace {
         "bedrock_converse",
         "google_interactions",
         "model_catalog",
+        "code_mode",
         "model_http",
         "agent_program",
         "agent_releases",

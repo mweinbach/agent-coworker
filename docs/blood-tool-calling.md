@@ -75,12 +75,12 @@ So today's Rust version runs `codeMode` with neither of the two programs unless 
 
 ## What to build
 
-Now, with the providers. The first three are done:
+With the providers. All four are done:
 
 1. `inference.ToolPlan` makes the decision above for a turn. It says which tools go into the request, which of Cowork's helpers come with them, and what the provider has to be told.
 2. `agent_program` marks the tools that have to be in the request for Claude Code and Antigravity, and Claude Code gets the longer limit for descriptions.
 3. `codex_app_server` and `openai_responses` put hidden tools into namespaces: `cowork_mcp__<server>` for each MCP server, and `cowork` for our other tools. `inference.hidden_groups` makes them. With OpenAI the functions keep their full names, so that nothing else has to know about it.
-4. A pure package, `code_mode`: the description of `codeMode` with the tools as TypeScript signatures, and the ranking for `tools.search` and `toolSearch`. Both searches use the same one.
+4. `code_mode`, a pure package. `code_mode_tool` describes `codeMode` for a plan and never goes over the limit in `CodeModeSetup`. Core tools come first with their signatures, then MCP servers with how many tools they have, then the names of the rest. Give Claude Code the 24,000 characters that we ask it for. `ToolIndex` is the one search behind `tools.search` (`for_code`) and `toolSearch` (`of`). Keep it as long as the tools stay the same.
 
 With the tools and the harness (steps 7c and 8):
 

@@ -649,6 +649,9 @@ fn base64_image_part(mime_type: &str, data: &str) -> Option<ToolResultPart> {
 }
 
 #[cfg(test)]
+mod blood_interop_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

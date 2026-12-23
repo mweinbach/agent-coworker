@@ -1,0 +1,156 @@
+namespace code_mode
+
+priv fn described_tool(name: str, about: str, properties: [str]) -> inference.ToolDefinition {
+    let o = std.json.object()
+    for p in properties { o.push(p, loose.object([("type", loose.text("string"))])) }
+    inference.ToolDefinition { name: name.clone(), description: about.clone(), parameters: loose.object([("type", loose.text("object")), ("properties", o.finish()), ("required", loose.list([loose.text(p) for p in properties]))]) }
+}
+
+/// The core tools and `n` others, some of them from MCP servers and some with names that aren't ASCII.
+priv fn many_tools(n: u64) -> Vec<inference.ToolDefinition> {
+    let out: Vec<inference.ToolDefinition> = [described_tool(name, "Does ${name}. 😀 ${name}", ["path", "content"]) for name in inference.CORE_TOOLS]
+    for i in 0..n {
+        let name = match i % 4 {
+            0 => "mcp__server${i % 60}__do_thing_${i}"
+            1 => "werkzeug-größe-${i}"
+            2 => "thing${i}"
+            _ => "mcp__big__thing_${i}"
+        }
+        out.push(described_tool(name, "Handles number ${i} — 読む 😀", ["first", "second-${i}"]))
+    }
+    out
+}
+
+priv fn reversed(tools: [inference.ToolDefinition]) -> Vec<inference.ToolDefinition> { [tools[tools.len() - 1 - i].clone() for i in 0..tools.len()] }
+
+priv fn is_core_tool(t: inference.ToolDefinition) -> bool { !t.name.contains("mcp__") && !t.name.contains("thing") && !t.name.contains("werkzeug") }
+
+test "the description is never too long, and always the same" {
+    for n in [0u64, 1, 5, 40, 2_000] {
+        let all = many_tools(n)
+        let core: Vec<inference.ToolDefinition> = [t.clone() for t in all if is_core_tool(t)]
+        let others: Vec<inference.ToolDefinition> = [t.clone() for t in all if !is_core_tool(t)]
+        for most in [0u64, 1, 100, 300, 700, 1_300, 1_700, 2_048, 3_000, 4_096, 17_000] {
+            check(all, [], most)
+            check(core, others, most)
+            check([], all, most)
+            check([], [], most)
+        }
+    }
+}
+
+priv fn check(direct: [inference.ToolDefinition], behind: [inference.ToolDefinition], most: u64) needs { std.test.Asserts } {
+    let setup = CodeModeSetup { most_chars: most }
+    let text = code_mode_description(direct, behind, setup)
+    let n = chars_in(text)
+    if n > most { std.test.fail_msg("${n} characters for ${direct.len()} and ${behind.len()} tools in ${most}") }
+    assert text == code_mode_description(reversed(direct), reversed(behind), setup)
+}
+
+test "every length" {
+    let all = many_tools(30)
+    for i in 0..700 {
+        let most = i * 5
+        let n = chars_in(code_mode_description(all[0..9].to_vec(), all[9..all.len()].to_vec(), CodeModeSetup { most_chars: most }))
+        std.test.assert_msg(n <= most, "${n} characters in ${most}")
+    }
+}
+
+test "the core tools have their signatures in 4,096 characters" {
+    let all = many_tools(2_000)
+    let text = code_mode_description(all[0..7].to_vec(), all[7..all.len()].to_vec(), CodeModeSetup { most_chars: 4_096 })
+    for name in inference.CORE_TOOLS { assert text.contains("- tools.${name}({ path: string; content: string }) // Does ${name}.") }
+    assert text.contains("big (500 tools)") && text.contains("server4 (")
+    assert text.contains("thing10,") && text.contains(", and ") && text.contains(" more")
+    assert !text.contains("tools.thing10(") && !text.contains("tools.mcp__big__")
+    // The others can be found.
+    assert text.contains("tools.search({ query?")
+}
+
+test "a tool that takes much doesn't push out the other core tools" {
+    let fields: Vec<str> = ["a_rather_long_property_${i}" for i in 0..80]
+    let tools = [described_tool("bash", "Runs it.", fields), described_tool("read", "Reads it.", ["path"]), described_tool("other", "", ["a"])]
+    let text = code_mode_description(tools, [described_tool("hidden", "", [])], CodeModeSetup { most_chars: 4_096 })
+    assert text.contains("- tools.read({ path: string })")
+    assert text.contains("hidden")
+}
+
+test "without hidden tools all are described, as long as they fit" {
+    let all = many_tools(20)
+    let text = code_mode_description(all, [], CodeModeSetup {})
+    for t in all { assert text.contains(listing(t)) }
+    assert text.contains("tools[\"werkzeug-größe-1\"](") && !text.contains("More tools") && !text.contains("MCP servers, whose")
+    // The core tools are first, and then it goes by name.
+    assert text.find("tools.bash(")? < text.find("tools.skill(")? && text.find("tools.skill(")? < text.find("tools.mcp__big__thing_11(")?
+    let short = code_mode_description(all, [], CodeModeSetup { most_chars: 2_300 })
+    assert short.contains("tools.search(query)") && short.contains("directly: ")
+    // Some of this server's tools are described. The search lists all of them.
+    assert short.contains("tools.mcp__big__thing_11(") && !short.contains("tools.mcp__big__thing_7(") && short.contains("big (5 tools)")
+}
+
+test "a turn without tools" {
+    let text = code_mode_description([], [], CodeModeSetup {})
+    assert text.contains("There are no tools for programs") && !text.contains("MCP")
+}
+
+test "tools that only pass calls on aren't in the description" {
+    let text = code_mode_description([described_tool("toolSearch", "x", []), described_tool("a", "", [])], [described_tool("codeModeWait", "x", []), described_tool("a", "Another", ["b"])], CodeModeSetup {})
+    assert text.contains("- tools.a()") && !text.contains("toolSearch") && !text.contains("codeModeWait")
+}
+
+/// What the harness will do with a plan.
+test "a plan's tools can go straight into the description and the search" {
+    let tools = many_tools(20)
+    for name in ["askUserQuestion", "html_render", "html_preview"] { tools.push(described_tool(name, "Shows something.", ["a"])) }
+    let who = inference.ToolPlanFor { provider: .Google, can: inference.EndpointTools {}, how: protocol.ToolCallingConfig { code_mode: true, deferred_tool_search: true, strategy: .Auto }, has_key: true }
+    let plan = inference.ToolPlan.of(who, tools)
+    assert plan.path is .OurCode && plan.behind.len() == 20
+    let behind: Vec<inference.ToolDefinition> = [t.clone() for t in tools if plan.behind.contains(t.name)]
+    let text = code_mode_description(plan.in_request(tools), behind, CodeModeSetup {})
+    let index = ToolIndex.for_code(tools)
+    for t in tools {
+        let can_call = !(t.name is "askUserQuestion" | "html_render" | "html_preview")
+        assert !text.contains(t.name) || can_call
+        // The question is a name, so that tool comes first.
+        let found = index.search_in_code(ToolQuery { text: t.name.clone() }, []).names
+        assert (found.len() > 0 && found[0] == t.name) == can_call
+    }
+}
+
+test "the limits are in the text" {
+    let limits = js_vm.CodeModeLimits { timeout_ms: 1_500, max_calls: 9, max_concurrency: 3, max_source_bytes: 1_234 }
+    let t = code_mode_tool([], [], CodeModeSetup { limits })
+    assert t.description.contains("up to 3 run at once") && t.description.contains("up to 2s and 9 calls")
+    assert t.parameters.encode().contains("\"maxLength\":1234")
+}
+
+test "the two ways to reach hidden tools never name each other" {
+    let all = many_tools(10)
+    for can_wait in [false, true] {
+        for n in [0u64, all.len()] {
+            let t = code_mode_tool(all, all[0..n], CodeModeSetup { can_wait })
+            let s = "${t.name} ${t.description} ${t.parameters.encode()}"
+            assert !s.contains("toolSearch") && !s.contains("toolCall")
+            // `codeModeWait` is only named if it's there.
+            assert s.contains("codeModeWait") == can_wait && s.contains("yieldMs") == can_wait
+        }
+    }
+    let wait = code_mode_wait_tool()
+    assert !"${wait.description} ${wait.parameters.encode()}".contains("toolSearch")
+    for t in [tool_search_tool(), tool_call_tool()] {
+        let s = "${t.name} ${t.description} ${t.parameters.encode()}"
+        assert !s.contains("codeMode") && !s.contains("tools.search") && !s.contains("await") && !s.contains("program")
+    }
+}
+
+test "definitions" {
+    std.test.assert_eq("codeMode", signature_of(code_mode_tool([], [], CodeModeSetup { can_wait: true })), "{ code: string; yieldMs?: number }")
+    std.test.assert_eq("codeModeWait", signature_of(code_mode_wait_tool()), "{ cellId: string; yieldMs?: number; terminate?: boolean }")
+    std.test.assert_eq("toolSearch", signature_of(tool_search_tool()), "{ query?: string; namespace?: string; limit?: number; offset?: number; includeSchema?: boolean }")
+    std.test.assert_eq("toolCall", signature_of(tool_call_tool()), "{ name: string; arguments?: Record<string, unknown> }")
+    let names = [code_mode_tool([], [], CodeModeSetup {}).name, code_mode_wait_tool().name, tool_search_tool().name, tool_call_tool().name]
+    assert names == ["codeMode", "codeModeWait", "toolSearch", "toolCall"]
+    for name in names { assert js_vm.is_reserved_code_mode_tool(name) }
+}
+
+priv fn signature_of(t: inference.ToolDefinition) -> str { type_of(t.parameters) }

@@ -1,0 +1,93 @@
+/// Types that Rust gets wrong or only calls `unknown`. The others are in `interop_tests.blood`.
+namespace code_mode
+
+priv fn shown(json: str) -> str fails { std.json.Bad } { type_of(std.json.Value.parse(json)?) }
+
+priv fn input(json: str) -> inference.ToolDefinition fails { std.json.Bad } { inference.ToolDefinition { name: "t", description: "", parameters: std.json.Value.parse(json)? } }
+
+priv const REFS: str = r##"{"type":"object","properties":{"item":{"$ref":"#/$defs/Item"},"kind":{"$ref":"#/definitions/a~1b"},"gone":{"$ref":"#/$defs/None"},"far":{"$ref":"https://a.example/x.json"}},"required":["item"],"$defs":{"Item":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}},"definitions":{"a/b":{"enum":["x","y"]}}}"##
+
+test "references" {
+    std.test.assert_eq("refs", shown(REFS)?, r#"{ item: { id: number }; kind?: "x" | "y"; gone?: unknown; far?: unknown }"#)
+    std.test.assert_eq("a whole input", signature(input(r##"{"$ref":"#/$defs/In","$defs":{"In":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}}"##)?), "tools.t({ q: string })")
+    std.test.assert_eq("into a list", shown(r##"{"type":"object","properties":{"a":{"$ref":"#/$defs/X/anyOf/1"},"b":{"$ref":"#/$defs/X/anyOf/9"}},"$defs":{"X":{"anyOf":[{"type":"string"},{"type":"number"}]}}}"##)?, "{ a?: number; b?: unknown }")
+}
+
+test "references that never end" {
+    std.test.assert_eq("a tree", shown(r##"{"type":"object","properties":{"name":{"type":"string"},"children":{"type":"array","items":{"$ref":"#"}}}}"##)?, "{ name?: string; children?: { name?: string; children?: object[] }[] }")
+    std.test.assert_eq("itself", shown(r##"{"$ref":"#"}"##)?, "unknown")
+    // Each step has two more of itself.
+    let twice = shown(r##"{"anyOf":[{"$ref":"#"},{"$ref":"#"},{"type":"string"}],"items":{"$ref":"#"}}"##)?
+    assert twice.len() < 10_000
+    let wide = shown(r##"{"type":"object","properties":{"a":{"$ref":"#"},"b":{"$ref":"#"},"c":{"type":"array","items":{"$ref":"#"}}}}"##)?
+    assert wide.starts_with("{ a?: { a?: { a?: object; b?: object")
+}
+
+test "choices" {
+    std.test.assert_eq("each once", shown(r#"{"anyOf":[{"type":"string"},{"type":"null"},{"type":"string"}]}"#)?, "string | null")
+    std.test.assert_eq("a list of objects or others", shown(r#"{"type":"array","items":{"anyOf":[{"type":"object","properties":{"a":{"type":"string"}}},{"type":"string"}]}}"#)?, "({ a?: string } | string)[]")
+    std.test.assert_eq("a choice with anything", shown(r#"{"anyOf":[{"type":"string"},{}]}"#)?, "unknown")
+    std.test.assert_eq("never", shown(r#"{"anyOf":[{"type":"string"},false]}"#)?, "string")
+    // Which properties go together isn't shown, but the properties are. Rust says `unknown`.
+    std.test.assert_eq("required together", shown(r#"{"type":"object","properties":{"id":{"type":"string"},"url":{"type":"string"}},"anyOf":[{"required":["id"]},{"required":["url"]}]}"#)?, "{ id?: string; url?: string }")
+    std.test.assert_eq("properties and a choice", shown(r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"oneOf":[{"properties":{"a":{"type":"number"}}},{"properties":{"b":{"type":"number"}}}]}"#)?, "{ id: string } & ({ a?: number } | { b?: number })")
+    std.test.assert_eq("only formats", shown(r#"{"type":"string","anyOf":[{"format":"date"},{"pattern":"x"}]}"#)?, "string")
+    std.test.assert_eq("a format or a word", shown(r#"{"type":"string","anyOf":[{"const":"now"},{"format":"date"}]}"#)?, "\"now\" | string")
+}
+
+test "nullable" {
+    std.test.assert_eq("a type", shown(r#"{"type":"string","nullable":true}"#)?, "string | null")
+    std.test.assert_eq("a reference", shown(r##"{"nullable":true,"allOf":[{"$ref":"#/$defs/K"}],"$defs":{"K":{"enum":["a","b"]}}}"##)?, "\"a\" | \"b\" | null")
+    std.test.assert_eq("once", shown(r#"{"type":["string","null"],"nullable":true}"#)?, "string | null")
+    std.test.assert_eq("an enum with null", shown(r#"{"type":["string","null"],"enum":["a",null],"nullable":true}"#)?, "\"a\" | null")
+}
+
+test "all of several" {
+    std.test.assert_eq("objects", shown(r##"{"allOf":[{"$ref":"#/$defs/Base"},{"properties":{"b":{"type":"number"}},"required":["b"]}],"$defs":{"Base":{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}}}"##)?, "{ a: string; b: number }")
+    std.test.assert_eq("narrowed", shown(r#"{"allOf":[{"properties":{"a":{"type":"string"},"b":{"type":"string"}}}],"properties":{"a":{"const":"x"},"b":{"description":"More"}}}"#)?, "{ a?: \"x\"; b?: string }")
+    std.test.assert_eq("a type with a limit", shown(r#"{"allOf":[{"type":"string"},{"minLength":1}]}"#)?, "string")
+    std.test.assert_eq("choices", shown(r#"{"allOf":[{"anyOf":[{"type":"string"},{"type":"number"}]},{"enum":["a",1]}]}"#)?, "(string | number) & (\"a\" | 1)")
+}
+
+test "tuples" {
+    std.test.assert_eq("new", shown(r#"{"type":"array","prefixItems":[{"type":"number"},{"type":["string","null"]}],"items":false}"#)?, "[number, string | null]")
+    std.test.assert_eq("with a rest", shown(r#"{"type":"array","prefixItems":[{"type":"number"}],"items":{"type":["string","null"]}}"#)?, "[number, ...(string | null)[]]")
+    std.test.assert_eq("old", shown(r#"{"items":[{"type":"number"},{"type":"string"}],"additionalItems":{"type":"boolean"}}"#)?, "[number, string, ...boolean[]]")
+}
+
+test "other keys of an object" {
+    std.test.assert_eq("typed", shown(r#"{"properties":{"a":{"type":"string"}},"additionalProperties":{"type":"string"}}"#)?, "{ a?: string; [key: string]: string }")
+    std.test.assert_eq("any", shown(r#"{"properties":{"a":{"type":"string"}},"additionalProperties":true}"#)?, "{ a?: string; [key: string]: unknown }")
+    std.test.assert_eq("patterns", shown(r#"{"type":"object","patternProperties":{"^x":{"type":"number"}},"additionalProperties":false}"#)?, "Record<string, number>")
+    std.test.assert_eq("without a type", shown(r#"{"additionalProperties":{"type":"number"}}"#)?, "Record<string, number>")
+    std.test.assert_eq("a list of them", shown(r#"{"type":"array","items":{"type":"object"}}"#)?, "Record<string, unknown>[]")
+}
+
+test "how Cowork writes anything" {
+    std.test.assert_eq("all types", shown(r#"{"type":["string","number","boolean","object","array","null"]}"#)?, "unknown")
+}
+
+test "input that looks empty" {
+    std.test.assert_eq("nothing", signature(input("{}")?), "tools.t()")
+    std.test.assert_eq("a choice", signature(input(r#"{"type":"object","oneOf":[{"properties":{"a":{"type":"string"}}},{"properties":{"b":{"type":"string"}}}]}"#)?), "tools.t({ a?: string } | { b?: string })")
+    std.test.assert_eq("any keys", signature(input(r#"{"type":"object","additionalProperties":{"type":"string"}}"#)?), "tools.t(Record<string, string>)")
+}
+
+test "long signatures become short" {
+    let o = std.json.object()
+    for i in 0..60 { o.push("a_long_field_name_${i}", loose.object([("type", loose.text("string"))])) }
+    let values: Vec<std.json.Value> = [loose.text("value${i}") for i in 0..100]
+    o.push("kind", loose.object([("enum", loose.list(values))]))
+    let t = inference.ToolDefinition { name: "t", description: "\n  Does it.\n", parameters: loose.object([("properties", o.finish()), ("required", loose.list([loose.text("kind")]))]) }
+    assert signature(t).contains("a_long_field_name_59") && signature(t).contains("value99")
+    std.test.assert_eq("line", listing(t), r#"- tools.t({ kind: "value0" | "value1" | "value2" | "value3" | "value4" | "value5" | "value6" | "value7" /* 92 more */; /* 60 optional */ }) // Does it."#)
+}
+
+test "characters as JavaScript counts them" { assert chars_in("aé€😀") == 5 && chars_in("") == 0 }
+
+test "a signature exactly as long as allowed stays whole" {
+    let t = input(r#"{"type":"object","properties":{"a":{"type":"object","properties":{"b":{"type":"object","properties":{"c":{"type":"string"}}}}}}}"#)?
+    let n = chars_in(signature(t))
+    std.test.assert_eq("whole", listing_within(t, n), "- tools.t({ a?: { b?: { c?: string } } })")
+    std.test.assert_eq("one less", listing_within(t, n - 1), "- tools.t({ a?: { b?: object } })")
+}

@@ -77,13 +77,18 @@ pub fn StepRequest.without_refused(r: StepRequest, refused: RefusedTools) -> Ste
     out
 }
 
-/// The tools for almost every turn, and what Cowork adds itself. The model never has to look for them.
-priv const ALWAYS_THERE: [str; 14] = [
-    "bash", "read", "write", "edit", "glob", "grep", "skill", "askuserquestion", "html_render", "html_preview", "codemode", "codemodewait", "toolsearch", "toolcall",
-]
+/// The tools for files, the shell and skills, which almost every turn needs. The model never has to look for them, and
+/// `codeMode` describes them first.
+pub const CORE_TOOLS: [str; 7] = ["bash", "read", "write", "edit", "glob", "grep", "skill"]
+
+/// Other tools that the model never has to look for.
+priv const ALWAYS_THERE: [str; 7] = ["askuserquestion", "html_render", "html_preview", "codemode", "codemodewait", "toolsearch", "toolcall"]
 
 /// Whether the request always has all of `t`, even if the model looks for the other tools.
-pub fn ToolDefinition.stays_in_request(t: ToolDefinition) -> bool { config_core.one_of(std.text.ascii_lower_str(t.name), ALWAYS_THERE) }
+pub fn ToolDefinition.stays_in_request(t: ToolDefinition) -> bool {
+    let name = std.text.ascii_lower_str(t.name)
+    config_core.one_of(name, CORE_TOOLS) || config_core.one_of(name, ALWAYS_THERE)
+}
 
 /// Tools that ask the user, only pass a call on, or show the model something it has to see itself.
 priv const NOT_FOR_CODE: [str; 8] = ["askuserquestion", "toolsearch", "toolcall", "mcpcall", "codemode", "codemodewait", "html_render", "html_preview"]

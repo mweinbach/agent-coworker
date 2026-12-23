@@ -1,0 +1,75 @@
+/// Rust and Blood must do the same with the same input. `fixtures/interop/code_mode.json` in `crates/cowork-tools/tests`
+/// has the inputs and what Rust makes of them, see `src/code_mode_tool/blood_interop_tests.rs` there.
+namespace code_mode
+
+priv fn cases(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let here = "../crates/cowork-tools/tests/fixtures/interop/code_mode.json"
+    let path = if std.sys.Fs.exists(here)? { here } else { "../${here}" }
+    let out = loose.items_of(std.json.Value.parse(std.sys.Fs.read_text(path)?)?.get(name)?)
+    assert out.len() > 0
+    out
+}
+
+priv fn get(v: std.json.Value, key: str) -> std.json.Value { loose.member(v, key) ?? std.json.Value.Null }
+
+/// Fails with both values if they differ.
+priv fn check_same(what: str, blood: std.json.Value, rust: std.json.Value) needs { std.test.Asserts } {
+    if !loose.same(blood, rust) { std.test.fail_msg("${what}\nblood: ${blood.encode()}\nrust:  ${rust.encode()}") }
+}
+
+priv fn names_json(names: [str]) -> std.json.Value { loose.list([loose.text(name) for name in names]) }
+
+test "types are the same" {
+    provide { std.sys.Host } {
+        for c in cases("types")? { check_same(get(c, "schema").encode(), loose.text(type_of(get(c, "schema"))), get(c, "type")) }
+    }
+}
+
+test "signatures and their lines are the same" {
+    provide { std.sys.Host } {
+        for c in cases("signatures")? {
+            let t = wire.decode<inference.ToolDefinition>(get(c, "tool"))?
+            if get(c, "signature").is_str() { check_same(t.name, loose.text(signature(t)), get(c, "signature")) }
+            if get(c, "listing").is_str() { check_same(t.name, loose.text(listing(t)), get(c, "listing")) }
+        }
+        for c in cases("listings")? {
+            let t = wire.decode<inference.ToolDefinition>(get(c, "tool"))?
+            check_same(c.encode(), loose.text(listing(t)), get(c, "listing"))
+        }
+    }
+}
+
+test "searches find the same" {
+    provide { std.sys.Host } {
+        let indexes: Vec<ToolIndex> = []
+        for tools in cases("catalogs")? {
+            let all: Vec<inference.ToolDefinition> = [wire.decode<inference.ToolDefinition>(t)? for t in loose.items_of(tools)]
+            indexes.push(ToolIndex.of(all))
+        }
+        for c in cases("searches")? {
+            let args = get(c, "args")
+            let errors: Vec<ServerError> = [wire.decode<ServerError>(e)? for e in loose.items_of(get(c, "errors"))]
+            let what = "${get(c, "catalog").encode()} ${args.encode()}"
+            let .Ok(q) = ToolQuery.of(args) else {
+                check_same(what, get(c, "names"), .Null)
+                continue
+            }
+            let x = indexes[get(c, "catalog").as_u64() ?? 0].clone()
+            let found = x.search(q, errors)
+            match loose.string_at(c, "same") ?? "" {
+                "all" => {
+                    check_same(what, found.answer, get(c, "answer"))
+                    check_same(what, names_json(found.names), get(c, "names"))
+                    check_same(what, x.search_in_code(q, errors).answer, get(c, "inCode"))
+                }
+                "set" => {
+                    let rust: Vec<str> = [name.as_str() ?? "" for name in loose.items_of(get(c, "names"))]
+                    rust.sort()
+                    found.names.sort()
+                    check_same(what, names_json(found.names), names_json(rust))
+                }
+                _ => check_same(what, loose.text(found.names[0]), loose.items_of(get(c, "names"))[0])
+            }
+        }
+    }
+}

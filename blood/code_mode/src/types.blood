@@ -1,0 +1,297 @@
+/// JSON Schema as compact TypeScript.
+namespace code_mode
+
+/// How many objects inside each other are shown. A list counts too. Below that it only says `object`.
+const MOST_LEVELS: u64 = 3
+/// How many `$ref`s in a row are followed without going into a property or an item.
+priv const MOST_LINKS: u64 = 8
+/// How many schemas are read for one type. References can make a small schema endless.
+priv const MOST_SCHEMAS: u64 = 2_000
+/// How many values of an `enum` a brief type shows.
+priv const BRIEF_VALUES: u64 = 8
+
+/// How much of a schema to show.
+@derive(Copy)
+struct Detail {
+    levels: u64 = MOST_LEVELS,
+    /// Only what is required, and only some values of a long `enum`.
+    is_brief: bool = false,
+}
+
+@derive(Copy, Eq)
+priv enum Form { Single, AllOf, AnyOf }
+
+priv struct Type { text: str, form: Form = .Single }
+
+/// What a schema, everything it refers to and its `allOf` say together.
+priv struct Facts {
+    types: Vec<str> = [],
+    names: Vec<str> = [],
+    values: Vec<std.json.Value> = [],
+    required: std.BTreeMap<str, bool>,
+    /// What other keys of the object may hold.
+    extra: Option<std.json.Value> = .None,
+    /// The schema that says what is in a list.
+    list: Option<std.json.Value> = .None,
+    /// Constants, enums and choices.
+    parts: Vec<Type> = [],
+    is_nullable: bool = false,
+}
+
+priv fn Facts.new() -> Facts { Facts { required: std.BTreeMap.new<str, bool>() } }
+
+priv fn unknown() -> Type { Type { text: "unknown" } }
+
+/// A JSON Schema as a TypeScript type.
+pub fn type_of(schema: std.json.Value) -> str { type_with(schema, Detail {}) }
+
+fn type_with(schema: std.json.Value, d: Detail) -> str {
+    let left = MOST_SCHEMAS
+    read(schema, schema, d, 0, mut left).text
+}
+
+/// Whether a tool with this input takes nothing at all.
+fn takes_nothing(schema: std.json.Value) -> bool {
+    let f = Facts.new()
+    let left = MOST_SCHEMAS
+    gather(schema, schema, Detail {}, 0, mut left, mut f)
+    for t in f.types { if t != "object" { return false } }
+    if f.extra is .Some(x) { if x.is_object() { return false } }
+    f.names.is_empty() && f.parts.is_empty() && f.list.is_none()
+}
+
+priv fn read(schema: std.json.Value, root: std.json.Value, d: Detail, links: u64, mut left: u64) -> Type {
+    if schema is .Bool { value: false } { return Type { text: "never" } }
+    if !schema.is_object() || left == 0 { return unknown() }
+    left -= 1
+    let f = Facts.new()
+    gather(schema, root, d, links, mut left, mut f)
+    let pieces: Vec<Type> = []
+    // Next to a constant or a choice, `"type": "string"` says nothing new. Properties do.
+    if f.parts.is_empty() || f.names.len() > 0 { if own_type(f, root, d, links, mut left) is .Some(t) { pieces.push(t) } }
+    for p in f.parts { if !has(pieces, p.text) { pieces.push(p.clone()) } }
+    let t = if pieces.is_empty() { unknown() } else { all_of(pieces) }
+    if f.is_nullable { any_of([t, Type { text: "null" }]) } else { t }
+}
+
+/// Adds what `schema` says to `f`.
+priv fn gather(schema: std.json.Value, root: std.json.Value, d: Detail, links: u64, mut left: u64, mut f: Facts) {
+    if schema.get_view("$$ref") is .Some(link) {
+        if links < MOST_LINKS {
+            if target(root, link.as_str_view() ?? "") is .Some(there) { gather(there, root, d, links + 1, mut left, mut f) }
+        }
+    }
+    if schema.get_view("allOf") is .Some(.List { items }) {
+        for i in 0..items.len() { gather(items[i], root, d, links, mut left, mut f) }
+    }
+    let types = types_in(schema)
+    for t in types { if !f.types.contains(t) { f.types.push(t.clone()) } }
+    let has_null: bool = types.contains("null")
+    if schema.get_view("const") is .Some(v) {
+        f.parts.push(Type { text: v.encode() })
+        has_null = has_null || v.is_null()
+    } else if schema.get_view("enum") is .Some(.List { items }) {
+        f.parts.push(values_type(items, d))
+        for i in 0..items.len() { if items[i].is_null() { has_null = true } }
+    }
+    if schema.get_view("nullable") is .Some(.Bool { value: true }) { f.is_nullable = !has_null }
+    for key in ["anyOf", "oneOf"] {
+        if schema.get_view(key) is .Some(options) {
+            if choice(options, schema, root, d, links, mut left) is .Some(t) { f.parts.push(t) }
+        }
+    }
+    if schema.get_view("properties") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { add_property(keys[i], values[i], mut f) }
+    }
+    if schema.get_view("required") is .Some(.List { items }) {
+        for i in 0..items.len() { if items[i].as_str() is .Some(name) { f.required.insert(name, true) } }
+    }
+    if schema.get_view("additionalProperties") is .Some(x) { f.extra = .Some(x.to_owned()) }
+    if schema.get_view("patternProperties") is .Some(.Object { values, .. }) {
+        let says_more = if f.extra is .Some(x) { x.is_object() } else { false }
+        if values.len() > 0 && !says_more {
+            f.extra = .Some(if values.len() == 1 { values[0].clone() } else { loose.object([("anyOf", loose.list([values[i].clone() for i in 0..values.len()]))]) })
+        }
+    }
+    if schema.get_view("items").is_some() || schema.get_view("prefixItems").is_some() { f.list = .Some(schema.clone()) }
+}
+
+priv fn types_in(schema: std.json.Value) -> Vec<str> {
+    match schema.get_view("type") {
+        .Some(.Str { value }) => [value.clone()]
+        .Some(.List { items }) => [items[i].as_str() ?? "" for i in 0..items.len()]
+        _ => []
+    }
+}
+
+priv fn add_property(name: str, value: std.json.Value, mut f: Facts) {
+    for i in 0..f.names.len() {
+        if f.names[i] == name {
+            if says_something(value, false) { f.values[i] = value.clone() }
+            return
+        }
+    }
+    f.names.push(name.clone())
+    f.values.push(value.clone())
+}
+
+/// Whether a schema says what a value looks like, and not only what it's for or which properties it needs.
+/// `is_object` if it's known already that it's an object.
+priv fn says_something(schema: std.json.Value, is_object: bool) -> bool {
+    if schema.is_bool() { return true }
+    for key in ["$$ref", "const", "enum", "anyOf", "oneOf", "allOf", "properties", "items", "prefixItems"] { if schema.get_view(key).is_some() { return true } }
+    let .Some(t) = schema.get_view("type") else { return false }
+    !(is_object && t.as_str_view() is .Some("object"))
+}
+
+/// What `anyOf` or `oneOf` adds to the schema that they are in. Often it's only which properties go together, and
+/// that isn't shown.
+priv fn choice(options: std.json.Value, around: std.json.Value, root: std.json.Value, d: Detail, links: u64, mut left: u64) -> Option<Type> {
+    let std.json.Value.List { items } = options else { return .None }
+    let own = types_in(around)
+    let is_object = own.contains("object") || around.get_view("properties").is_some()
+    let members: Vec<Type> = []
+    let is_news = false
+    for i in 0..items.len() {
+        if says_something(items[i], is_object) {
+            is_news = true
+            members.push(read(items[i], root, d, links, mut left))
+        } else if own.is_empty() || is_object {
+            members.push(unknown())
+        } else {
+            for t in own { members.push(named_type(t, Facts.new(), root, d, links, mut left)) }
+        }
+    }
+    if is_news { .Some(any_of(members)) } else { .None }
+}
+
+/// What `type`, `properties` and `items` say.
+priv fn own_type(f: Facts, root: std.json.Value, d: Detail, links: u64, mut left: u64) -> Option<Type> {
+    let types = f.types.clone()
+    if types.is_empty() {
+        if f.names.len() > 0 || (f.extra ?? std.json.Value.Null).is_object() {
+            types.push("object")
+        } else if f.list.is_some() {
+            types.push("array")
+        } else {
+            return .None
+        }
+    }
+    // Cowork writes "anything" as a list of all types, because some providers want a type everywhere.
+    if types.len() >= 6 && f.names.is_empty() && f.list.is_none() { return .Some(unknown()) }
+    let members: Vec<Type> = []
+    for t in types { members.push(named_type(t, f, root, d, links, mut left)) }
+    .Some(any_of(members))
+}
+
+priv fn named_type(name: str, f: Facts, root: std.json.Value, d: Detail, links: u64, mut left: u64) -> Type {
+    match name {
+        "string" | "boolean" | "null" => Type { text: name.clone() }
+        "integer" | "number" => Type { text: "number" }
+        "array" => list_type(f.list ?? std.json.Value.Null, root, d, links, mut left)
+        "object" => Type { text: object_type(f, root, d, mut left) }
+        _ => unknown()
+    }
+}
+
+/// One level further in. `links` only starts again when that gets closer to an end.
+priv fn read_inside(schema: std.json.Value, root: std.json.Value, d: Detail, links: u64, mut left: u64) -> Type {
+    if d.levels == 0 { return read(schema, root, d, links, mut left) }
+    read(schema, root, Detail { levels: d.levels - 1, is_brief: d.is_brief }, 0, mut left)
+}
+
+priv fn list_type(schema: std.json.Value, root: std.json.Value, d: Detail, links: u64, mut left: u64) -> Type {
+    // The schema for each place in a tuple is in `prefixItems`, and in older versions in `items`.
+    let (places, rest_key) = if schema.get_view("prefixItems") is .Some(p) { (p.to_owned(), "items") } else { (loose.member(schema, "items") ?? std.json.Value.Null, "additionalItems") }
+    if places.is_array() {
+        let members: Vec<str> = []
+        for place in loose.items_of(places) { members.push("${read_inside(place, root, d, links, mut left).text}") }
+        if schema.get_view(rest_key) is .Some(rest) { if rest.is_object() { members.push("...${list_of(read_inside(rest, root, d, links, mut left))}") } }
+        return Type { text: "[${std.text.join(members, ", ")}]" }
+    }
+    Type { text: list_of(read_inside(places, root, d, links, mut left)) }
+}
+
+priv fn list_of(t: Type) -> str { if t.form == .Single { "${t.text}[]" } else { "(${t.text})[]" } }
+
+priv fn object_type(f: Facts, root: std.json.Value, d: Detail, mut left: u64) -> str {
+    if d.levels == 0 { return "object" }
+    let extra: Option<str> = match f.extra {
+        .Some(.Bool { value: true }) => .Some("unknown")
+        .Some(x) => if x.is_object() { .Some(read_inside(x, root, d, 0, mut left).text) } else { .None }
+        .None => .None
+    }
+    if f.names.is_empty() {
+        if f.extra is .Some(.Bool { value: false }) { return "{}" }
+        return "Record<string, ${extra ?? "unknown"}>"
+    }
+    let fields: Vec<str> = []
+    let hidden: u64 = 0
+    for i in 0..f.names.len() {
+        let is_required = f.required.contains(f.names[i])
+        if d.is_brief && !is_required {
+            hidden += 1
+            continue
+        }
+        fields.push("${key_of(f.names[i])}${if is_required { "" } else { "?" }}: ${read_inside(f.values[i], root, d, 0, mut left).text}")
+    }
+    if extra is .Some(t) { fields.push("[key: string]: ${t}") }
+    let shown = std.text.join(fields, "; ")
+    if hidden == 0 { return "{ ${shown} }" }
+    if shown == "" { "{ /* ${hidden} optional */ }" } else { "{ ${shown}; /* ${hidden} optional */ }" }
+}
+
+/// A property's name, in quotes if TypeScript needs them.
+priv fn key_of(name: str) -> str { if js_vm.code_mode_tool_expression(name).starts_with("tools.") { name.clone() } else { loose.text(name).encode() } }
+
+priv fn values_type(values: buf<std.json.Value>, d: Detail) -> Type {
+    let shown = if d.is_brief { std.num.min(values.len(), BRIEF_VALUES) } else { values.len() }
+    let members: Vec<Type> = [Type { text: values[i].encode() } for i in 0..shown]
+    let t = any_of(members)
+    if shown < values.len() { t.text.push(" /* ${values.len() - shown} more */") }
+    t
+}
+
+priv fn has(types: [Type], text: str) -> bool {
+    for t in types { if t.text == text { return true } }
+    false
+}
+
+priv fn any_of(members: [Type]) -> Type {
+    let kept: Vec<Type> = []
+    let seen = std.BTreeMap.new<str, bool>()
+    for m in members {
+        if m.text == "unknown" { return unknown() }
+        if m.text == "never" || seen.contains(m.text) { continue }
+        seen.insert(m.text.clone(), true)
+        kept.push(m.clone())
+    }
+    match kept.len() {
+        0 => Type { text: "never" }
+        1 => kept[0].clone()
+        _ => Type { text: std.text.join([m.text.clone() for m in kept], " | "), form: .AnyOf }
+    }
+}
+
+priv fn all_of(members: [Type]) -> Type {
+    if members.len() == 1 { return members[0].clone() }
+    Type { text: std.text.join([if m.form == .AnyOf { "(${m.text})" } else { m.text.clone() } for m in members], " & "), form: .AllOf }
+}
+
+/// What a `$ref` such as `#/$defs/Item` points to. Only links inside the schema itself are followed.
+priv fn target(root: std.json.Value, link: str) -> Option<view std.json.Value> {
+    if link == "#" { return .Some(root) }
+    if !link.starts_with("#/") { return .None }
+    follow(root, link.split("/"), 1)
+}
+
+priv fn follow(at: std.json.Value, steps: [str], i: u64) -> Option<view std.json.Value> {
+    if i == steps.len() { return .Some(at) }
+    let step = steps[i].replace("%24", "$").replace("%20", " ").replace("~1", "/").replace("~0", "~")
+    let next = match at {
+        .List { .. } => at.at_view(std.num.parse_u64(step) catch { std.Malformed { .. } | std.Overflow { .. } => return .None })
+        _ => at.get_view(step)
+    }
+    let .Some(inner) = next else { return .None }
+    follow(inner, steps, i + 1)
+}

@@ -10,6 +10,7 @@ pub fn main() -> u8 {
             let _ = protocol.WEBSOCKET_PROTOCOL_VERSION
             let _ = protocol_schema.run_cli(args.view_of())
             check_js()
+            check_code_mode()
             check_visualization()
             check_aws()
             let journal = try js_vm.WorkflowJournal.open(js_vm.WorkflowJournalOpenOptions { project_cowork_dir: "c", run_id: "wf_1" })
@@ -60,6 +61,17 @@ priv fn check_js() needs { std.sys.Clock } {
     provide { NoTools, js_vm.CodeModeCallEventSink.Ignore, NoBridge } {
         reached(try js_vm.execute_code_mode("return 1", js_vm.CodeModeOptions.default()))
         reached(try js_vm.execute_workflow_module(js_vm.WorkflowVmRunOptions { js: "" }))
+    }
+}
+
+priv fn check_code_mode() {
+    let tools = [code_mode.tool_search_tool(), code_mode.tool_call_tool(), code_mode.code_mode_wait_tool()]
+    let _ = code_mode.code_mode_tool(tools, tools, code_mode.CodeModeSetup {})
+    let _ = code_mode.listing(tools[0])
+    let index = code_mode.ToolIndex.of(tools)
+    if code_mode.ToolQuery.of(std.json.Value.Null) is .Ok(q) {
+        let _ = index.search(q, [])
+        let _ = index.search_in_code(q, [])
     }
 }
 

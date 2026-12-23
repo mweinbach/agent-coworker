@@ -5,6 +5,10 @@
 
 pub mod agent_tools;
 pub mod bash;
+#[cfg(test)]
+#[allow(dead_code)] // `cowork-providers` uses all of it.
+#[path = "../../cowork-providers/tests/integration/blood_interop/shared.rs"]
+mod blood_interop_shared;
 pub mod catalog;
 mod code_mode_cells;
 pub mod code_mode_prompt;

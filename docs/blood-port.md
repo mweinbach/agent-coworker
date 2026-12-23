@@ -261,7 +261,7 @@ Keep one `AwsLogin` for the whole program. `from` is a `providers.ModelSources`.
 
 After a login or logout, call `CodexServers.end_idle()` for every session, then `read_logins` with `since` set to now.
 
-Still to do: a live turn with each provider, and code mode and tool search for those that need ours.
+Still to do: a live turn with each provider.
 
 Done when recorded streams from every provider produce the same events in both versions, and each provider has completed a live turn.
 

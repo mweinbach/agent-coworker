@@ -1,0 +1,170 @@
+/// Whether ordinary questions find the obvious tool.
+namespace code_mode
+
+priv fn tool(name: str, description: str) -> inference.ToolDefinition { inference.ToolDefinition { name: name.clone(), description: description.clone(), parameters: loose.object([]) } }
+
+/// A tool whose input has properties with these names, and the values that `action` can have.
+priv fn tool_with(name: str, description: str, properties: [str], actions: [str]) -> inference.ToolDefinition {
+    let o = std.json.object()
+    for p in properties { o.push(p, loose.object([("type", loose.text("string"))])) }
+    if actions.len() > 0 { o.push("action", loose.object([("enum", names_json(actions))])) }
+    inference.ToolDefinition { name: name.clone(), description: description.clone(), parameters: loose.object([("type", loose.text("object")), ("properties", o.finish())]) }
+}
+
+/// Tools as well-known MCP servers have them.
+priv fn usual_tools() -> Vec<inference.ToolDefinition> {
+    [
+        tool("mcp__github__list_issues", "List issues in a GitHub repository."),
+        tool("mcp__github__create_issue", "Create a new issue in a GitHub repository."),
+        tool("mcp__github__create_pull_request", "Create a new pull request in a GitHub repository."),
+        tool("mcp__github__list_pull_requests", "List pull requests in a GitHub repository."),
+        tool("mcp__github__get_file_contents", "Get the contents of a file or directory from a GitHub repository."),
+        tool("mcp__github__search_code", "Search for code across GitHub repositories."),
+        tool("mcp__linear__save_issue", "Create or update a Linear issue."),
+        tool("mcp__linear__list_cycles", "Retrieve cycles for a specific Linear team."),
+        tool("mcp__gmail__sendEmail", "Sends a message from the user's account."),
+        tool("mcp__gmail__search_threads", "Lists email threads that match a Gmail query."),
+        tool("mcp__calendar__list_events", "Lists calendar events in a time range."),
+        tool("mcp__calendar__respond_to_event", "Accepts or declines an invitation."),
+        tool("mcp__stripe__create_refund", "Refund a payment, in part or completely."),
+        tool("mcp__stripe__list_invoices", "This tool fetches invoices of a customer."),
+        tool("mcp__stripe__create_customer", "Create a customer in Stripe."),
+        tool("mcp__slack__slack_send_message", "Sends a message to a Slack channel or user."),
+        tool("mcp__slack__slack_read_channel", "Reads messages from a Slack channel."),
+        tool("mcp__weather__get-forecast", "Get weather for a location."),
+        tool_with("mcp__home__control", "Controls a device.", ["deviceId", "brightnessLevel", "thermostat"], ["turn_on", "turn_off", "dim"]),
+        tool("mcp__db__run_sql", "Executes a query on the PostgreSQL database."),
+        tool("exportReport", "Writes a report as CSV."),
+        tool("open_port", "Opens a port in the firewall."),
+        tool("generateHTTPServerConfig", "Makes nginx settings."),
+        tool("read", "Read a file from the filesystem."),
+        tool("pdf_read", "Read the text of a PDF."),
+        tool("todoWrite", "Create or update the task checklist."),
+    ]
+}
+
+priv fn best(x: ToolIndex, text: str) -> str {
+    let found = x.search(ToolQuery { text: text.clone() }, []).names
+    if found.is_empty() { "nothing" } else { found[0].clone() }
+}
+
+test "ordinary questions find the obvious tool first" {
+    let x = ToolIndex.of(usual_tools())
+    let cases: Vec<(str, str)> = [
+        // Several words, in any order, and with words that say nothing.
+        ("create github issue", "mcp__github__create_issue"),
+        ("How do I list the issues in my GitHub repo?", "mcp__github__list_issues"),
+        ("open a pull request on GitHub", "mcp__github__create_pull_request"),
+        ("i want to send an email to someone", "mcp__gmail__sendEmail"),
+        ("send slack message", "mcp__slack__slack_send_message"),
+        ("weather in Paris", "mcp__weather__get-forecast"),
+        ("read pdf", "pdf_read"),
+        ("read file", "read"),
+        ("refund a customer", "mcp__stripe__create_refund"),
+        // Other forms of a word.
+        ("event", "mcp__calendar__list_events"),
+        ("listing invoices", "mcp__stripe__list_invoices"),
+        ("invoice", "mcp__stripe__list_invoices"),
+        ("declined invitations", "mcp__calendar__respond_to_event"),
+        ("searching repositories for code", "mcp__github__search_code"),
+        ("cycle", "mcp__linear__list_cycles"),
+        ("sending emails", "mcp__gmail__sendEmail"),
+        // However the name is written.
+        ("send_email", "mcp__gmail__sendEmail"),
+        ("sendEmail", "mcp__gmail__sendEmail"),
+        ("export report", "exportReport"),
+        ("http server", "generateHTTPServerConfig"),
+        ("get_forecast", "mcp__weather__get-forecast"),
+        // A name on its own, with or without its server, or as a program calls it.
+        ("read", "read"),
+        ("list_issues", "mcp__github__list_issues"),
+        ("MCP__GITHUB__LIST_ISSUES", "mcp__github__list_issues"),
+        ("tools.todoWrite", "todoWrite"),
+        // Words that are only in the description, or only in the input.
+        ("firewall", "open_port"),
+        ("csv", "exportReport"),
+        ("nginx", "generateHTTPServerConfig"),
+        ("postgres", "mcp__db__run_sql"),
+        ("thermostat", "mcp__home__control"),
+        ("brightness", "mcp__home__control"),
+        ("dim", "mcp__home__control"),
+        // `port` is also inside of `report`.
+        ("port", "open_port"),
+    ]
+    for (question, expected) in cases { std.test.assert_eq(question, best(x, question), expected) }
+}
+
+test "a search for several names finds each of them" {
+    let x = ToolIndex.of(usual_tools())
+    let found = x.search(ToolQuery { text: "tools.read, mcp__db__run_sql", limit: 2 }, []).names
+    found.sort()
+    assert found == ["mcp__db__run_sql", "read"]
+}
+
+test "a question of fillers only is still searched" {
+    let x = ToolIndex.of([tool("whoami", "Tells who you are."), tool("other", "Something else.")])
+    std.test.assert_eq("who", best(x, "who are you"), "whoami")
+    assert x.search(ToolQuery { text: "?!" }, []).names.is_empty()
+    assert ToolIndex.of([]).search(ToolQuery { text: "a" }, []).names.is_empty()
+}
+
+test "what a description says first counts more" {
+    let long = "Runs a report."
+    for _i in 0..50 { long.push(" more") }
+    std.test.assert_eq("invoice", best(ToolIndex.of([tool("a", "${long} Not for an invoice."), tool("b", "Prints invoices.")]), "invoice"), "b")
+}
+
+test "in a large catalog the rare word decides" {
+    let tools: Vec<inference.ToolDefinition> = []
+    for i in 0..300 { tools.push(tool("mcp__crm__create_thing${i}", "Create a thing of kind ${i} for a customer.")) }
+    tools.push(tool("mcp__shop__refund_payment", "Give the money back."))
+    std.test.assert_eq("refund", best(ToolIndex.of(tools), "create a refund for a customer"), "mcp__shop__refund_payment")
+}
+
+test "tools that pass calls on are never found" {
+    let names = ToolIndex.of([tool("codeMode", ""), tool("toolSearch", ""), tool("toolCall", ""), tool("codeModeWait", ""), tool("a", "First"), tool("a", "Second")]).search(ToolQuery {}, [])
+    assert names.names == ["a"]
+    assert names.answer.encode().contains("First")
+}
+
+priv fn query_of(json: str) -> Result<ToolQuery, str> fails { std.json.Bad } { ToolQuery.of(std.json.Value.parse(json)?) }
+
+test "the arguments of a search" {
+    assert query_of("{}")? == .Ok(ToolQuery {})
+    assert query_of("null")? == .Ok(ToolQuery {})
+    assert query_of("{\"query\": \" a b \", \"namespace\": \"crm\", \"limit\": 7, \"offset\": 2, \"includeSchema\": false}")? == .Ok(ToolQuery { text: "a b", server: "crm", limit: 7, offset: 2, include_schema: false })
+    // Models write null for what they leave out, and ask for more than there is.
+    assert query_of("{\"query\": null, \"limit\": null, \"namespace\": null}")? == .Ok(ToolQuery {})
+    assert query_of("{\"limit\": 500}")? == .Ok(ToolQuery { limit: MOST_MATCHES })
+    assert query_of("{\"limit\": 0}")? == .Ok(ToolQuery { limit: 1 })
+    for wrong in ["[]", "\"a\"", "{\"query\": 1}", "{\"limit\": 1.5}", "{\"offset\": -1}", "{\"includeSchema\": 1}", "{\"namespace\": {}}"] { assert query_of(wrong)?.is_err() }
+}
+
+test "pages of a search" {
+    let tools: Vec<inference.ToolDefinition> = [tool("a${i}", "") for i in 0..7]
+    let x = ToolIndex.of(tools)
+    let first = x.search(ToolQuery { limit: 5 }, [])
+    assert first.names.len() == 5 && first.answer.get_view("nextOffset") is .Some(std.json.Value.Number { .. })
+    let rest = x.search(ToolQuery { limit: 5, offset: 5 }, [])
+    assert rest.names == ["a5", "a6"] && rest.answer.get_view("nextOffset").is_none()
+    assert x.search(ToolQuery { offset: std.u64.MAX }, []).names.is_empty()
+}
+
+priv fn words_in(s: str) -> str { std.text.join([w.text.clone() for w in words_of(s)], " ") }
+
+test "words" {
+    std.test.assert_eq("camel", words_in("readFile, READ_file"), "read file readfile read file")
+    std.test.assert_eq("acronyms", words_in("HTTPServer PDFs listPRs iOS"), "http server httpserver pdfs list prs listprs i os ios")
+    std.test.assert_eq("digits", words_in("base64Encode mp3"), "base64 encode base64encode mp3")
+    std.test.assert_eq("other alphabets", words_in("Größe ÖlÄnderung 读取文件 «Привет»"), "größe öl änderung öländerung 读取文件 привет")
+    std.test.assert_eq("none", words_in(" -- ?! "), "")
+    std.test.assert_eq("places", std.text.join(["${w.at}" for w in words_of("a bC d")], " "), "0 1 2 1 3")
+}
+
+test "stems" {
+    for (a, b) in [
+        ("issues", "issue"), ("queries", "query"), ("movies", "movie"), ("boxes", "box"), ("searches", "search"), ("databases", "database"), ("classes", "class"),
+        ("creating", "create"), ("created", "creates"), ("running", "run"), ("billing", "bills"), ("replies", "replied"), ("settings", "setting"), ("files", "file"),
+    ] { std.test.assert_eq("${a} and ${b}", stem(a), stem(b)) }
+    for (a, b) in [("news", "new"), ("setting", "set"), ("string", "str"), ("status", "statu"), ("process", "proces"), ("analysis", "analysi")] { assert stem(a) != stem(b) }
+}

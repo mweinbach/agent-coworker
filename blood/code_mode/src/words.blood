@@ -1,0 +1,115 @@
+/// The words of names, descriptions and questions, for searching.
+namespace code_mode
+
+/// A word in lowercase.
+struct Word {
+    text: str,
+    /// Which word of the text it is.
+    at: u64,
+    /// Which run of letters and digits it's from. `readFile` is one run with two words.
+    run: u64,
+    /// Whether it's such a run as a whole.
+    is_run: bool = false,
+    /// Whether it says nothing about a tool. Only for the words of a question.
+    is_filler: bool = false,
+}
+
+/// The words of `text`. `readFile`, `read_file` and `read-file` are `read` and `file`, and `HTTPServer` is `http` and
+/// `server`. A run with several words is also one as a whole, so `GitHub` is found as `github` too.
+fn words_of(text: str) -> Vec<Word> {
+    let chars: Vec<std.text.Char> = []
+    for c in text.chars() { chars.push(c) }
+    let out: Vec<Word> = []
+    let i: u64 = 0
+    let at: u64 = 0
+    let run: u64 = 0
+    while i < chars.len() {
+        if !is_word_char(chars[i]) {
+            i += 1
+            continue
+        }
+        let (start, first_at) = (i, at)
+        let word_start = i
+        i += 1
+        while i < chars.len() && is_word_char(chars[i]) {
+            if starts_word(chars, i) {
+                out.push(Word { text: lowered(chars, word_start, i), at, run })
+                at += 1
+                word_start = i
+            }
+            i += 1
+        }
+        out.push(Word { text: lowered(chars, word_start, i), at, run })
+        at += 1
+        if word_start > start { out.push(Word { text: lowered(chars, start, i), at: first_at, run, is_run: true }) }
+        run += 1
+    }
+    out
+}
+
+priv fn is_word_char(c: std.text.Char) -> bool { std.text.is_alphabetic(c) || (c >= '0' && c <= '9') }
+
+/// Whether a new word starts in the middle of a run: at a capital after a small letter or a digit, and at the last
+/// capital of several if small letters follow. A single one doesn't count, as in `PDFs`.
+priv fn starts_word(chars: [std.text.Char], i: u64) -> bool {
+    if !is_capital(chars[i]) { return false }
+    if !is_capital(chars[i - 1]) { return true }
+    i + 2 < chars.len() && is_small(chars[i + 1]) && is_small(chars[i + 2])
+}
+
+priv fn is_small(c: std.text.Char) -> bool { std.text.is_alphabetic(c) && !is_capital(c) }
+
+priv fn is_capital(c: std.text.Char) -> bool {
+    if c < 0x80 { return c >= 'A' && c <= 'Z' }
+    // Above this, letters have no capitals, except for a few that nobody writes tools in.
+    if c >= 0x2000 { return false }
+    let s = std.text.from_scalar(c)
+    std.text.lower(s) != s
+}
+
+priv fn lowered(chars: [std.text.Char], from: u64, to: u64) -> str {
+    let s = ""
+    for i in from..to { s.push_char(chars[i]) }
+    std.text.lower(s)
+}
+
+/// What a word has in common with its other forms: `issues` and `issue`, `queries` and `query`, `creating`, `created`,
+/// `creates` and `create`. It's only for comparing, and it doesn't have to be a word.
+fn stem(word: str) -> str {
+    if word.len() < 4 || !is_plain(word) || is_kept_whole(word) { return word.clone() }
+    let s = without_ending(word)
+    let n = s.len()
+    if n >= 4 && s.ends_with("ie") { return "${s[0..n - 2]}i" }
+    if n >= 3 && s.ends_with("e") { return s[0..n - 1].clone() }
+    if n >= 3 && s.ends_with("y") { "${s[0..n - 1]}i" } else { s }
+}
+
+/// These end like another word's form.
+priv fn is_kept_whole(word: str) -> bool { word is "news" | "setting" | "string" | "thing" | "need" | "this" }
+
+priv fn is_plain(word: str) -> bool {
+    for i in 0..word.len() { if !std.text.is_ascii_lower(word.byte(i)) { return false } }
+    true
+}
+
+priv fn without_ending(word: str) -> str {
+    let n = word.len()
+    if word == "settings" { return "setting" }
+    if word.ends_with("s") && !word.ends_with("ss") && !word.ends_with("us") && !word.ends_with("is") { return without_ending_of_verb(word[0..n - 1].clone()) }
+    without_ending_of_verb(word)
+}
+
+priv fn without_ending_of_verb(word: str) -> str {
+    let n = word.len()
+    let cut: u64 = if word.ends_with("ing") && n >= 6 { 3 } else if word.ends_with("ed") && !word.ends_with("eed") && n >= 5 { 2 } else { 0 }
+    if cut == 0 || !has_vowel(word, n - cut) { return word.clone() }
+    let s = word[0..n - cut].clone()
+    // `running` is from `run`, but `billing` from `bill`.
+    let (last, before) = (s.byte(s.len() - 1), s.byte(s.len() - 2))
+    if last == before && !(last is 'l' | 's' | 'z') { s[0..s.len() - 1].clone() } else { s }
+}
+
+priv fn has_vowel(word: str, len: u64) -> bool {
+    for i in 0..len { if word.byte(i) is 'a' | 'e' | 'i' | 'o' | 'u' | 'y' { return true } }
+    false
+}

@@ -1,0 +1,217 @@
+/// The description of `codeMode`. It's all that a model knows about it.
+namespace code_mode
+
+/// How long the description may be if the caller has no other limit.
+pub const USUAL_DESCRIPTION_CHARS: u64 = 17_000
+
+/// What `codeMode` is like in a turn.
+@derive(Eq, Show)
+pub struct CodeModeSetup {
+    pub limits: js_vm.CodeModeLimits = js_vm.CodeModeLimits {},
+    /// How long the description may be, in characters as JavaScript counts them.
+    pub most_chars: u64 = USUAL_DESCRIPTION_CHARS,
+    /// Whether a program can go on running while the model waits for it with `codeModeWait`.
+    pub can_wait: bool = false,
+}
+
+/// The description of `codeMode` for a turn, never longer than the limit in `setup`.
+///
+/// `direct` are the tools in the request, and `behind` those that only code can reach, see `inference.ToolPlan`. Tools that
+/// code may not call are left out. If any are behind, only the `inference.CORE_TOOLS` are described and the others named, and of MCP servers it only says how
+/// many tools they have. Otherwise as many as there is room for are described.
+///
+/// The order of the tools doesn't matter, so that the same tools always give the same text. Otherwise a provider
+/// couldn't use what it has kept of the last request.
+pub fn code_mode_description(direct: [inference.ToolDefinition], behind: [inference.ToolDefinition], setup: CodeModeSetup) -> str {
+    let hidden = std.BTreeMap.new<str, bool>()
+    let all: Vec<inference.ToolDefinition> = [t.clone() for t in direct if t.suits_our_code()]
+    let is_direct = std.BTreeMap.new<str, bool>()
+    for t in all { is_direct.insert(t.name.clone(), true) }
+    for t in behind {
+        if is_direct.contains(t.name) || !t.suits_our_code() || js_vm.is_reserved_code_mode_tool(t.name) { continue }
+        hidden.insert(t.name.clone(), true)
+        all.push(t.clone())
+    }
+    let tools = in_listed_order(by_name(all))
+    let page = Page { most: setup.most_chars }
+    for line in rules(tools, setup.limits, hidden.len() > 0) { page.add(line) }
+    if tools.is_empty() {
+        page.add("\n\nThere are no tools for programs in this turn.")
+        return page.text
+    }
+
+    let candidates: Vec<inference.ToolDefinition> = []
+    let others: Vec<inference.ToolDefinition> = []
+    for t in tools { if hidden.is_empty() || is_core(t.name) { candidates.push(t.clone()) } else { others.push(t.clone()) } }
+    // The lists of what isn't described get up to a third of the room. What they hold is only known after a first try.
+    let room = page.room()
+    let servers = servers_of(tools)
+    let lines = described(candidates, room - std.num.min(room / 3, lists_size(others, hidden, servers)))
+    if lines.len() < candidates.len() {
+        let rest = [t.clone() for t in others]
+        for t in candidates { if !lines.contains(t.name) { rest.push(t.clone()) } }
+        lines = described(candidates, room - std.num.min(room / 3, lists_size(rest, hidden, servers)))
+        for t in candidates { if !lines.contains(t.name) { others.push(t.clone()) } }
+    }
+    let shown: Vec<str> = []
+    for t in candidates { if lines.get_cloned(t.name) is .Some(line) { shown.push(line) } }
+    if shown.len() > 0 { page.add("${SIGNATURES_TITLE}${std.text.join(shown, "\n")}") }
+    for list in lists(others, hidden, servers) { page.add_list(list) }
+    page.text
+}
+
+priv const SIGNATURES_TITLE: str = "\n\nTools:\n"
+
+/// Text that never gets longer than `most` characters.
+priv struct Page { text: str = "", used: u64 = 0, most: u64 }
+
+priv fn Page.room(p: Page) -> u64 { p.most - p.used }
+
+/// Adds `s` if there's room for all of it.
+priv fn Page.add(mut p: Page, s: str) {
+    let n = chars_in(s)
+    if n > p.room() { return }
+    p.text.push(s)
+    p.used += n
+}
+
+/// What isn't described, in one line.
+priv struct Names { title: str, items: Vec<str> }
+
+/// Adds as many items as there is room for, and says how many more there are.
+priv fn Page.add_list(mut p: Page, list: Names) {
+    let n = list.items.len()
+    let left = p.room()
+    let title = chars_in(list.title)
+    if n == 0 || title > left { return }
+    left -= title
+    let shown: Vec<str> = []
+    for i in 0..n {
+        let item = if i == 0 { list.items[i].clone() } else { ", ${list.items[i]}" }
+        let size = chars_in(item)
+        let after = if i + 1 == n { 0 } else { chars_in(more(n - i - 1)) }
+        if size + after > left { break }
+        left -= size
+        shown.push(item)
+    }
+    if shown.is_empty() { return }
+    p.add("${list.title}${std.text.join(shown, "")}${if shown.len() == n { "" } else { more(n - shown.len()) }}")
+}
+
+priv fn more(n: u64) -> str { ", and ${n} more" }
+
+/// How to write a program, what matters most first. Only `tools.search` may be named here as a way to find tools: a
+/// turn has just one.
+priv fn rules(tools: [inference.ToolDefinition], limits: js_vm.CodeModeLimits, has_hidden: bool) -> Vec<str> {
+    let has_servers = false
+    for t in tools { if server_of(t.name).is_some() { has_servers = true } }
+    let search = if has_hidden {
+        "Most tools aren't described here. Find them with `await tools.search({ query?, namespace?, limit?, offset?, includeSchema: false })`: each match has `call`, its signature. Leave out includeSchema for the whole inputSchema."
+    } else {
+        "`await tools.search(query)` finds every tool with its whole inputSchema, also where a signature here only says `object` or leaves something out, and tools that aren't listed."
+    }
+    let out = [
+        "Run one async JavaScript or TypeScript function body (no fences) that calls tools as `await tools.<name>(input)` or `tools[\"odd-name\"](input)`, with one object. A call gives JSON or text, and throws if it fails.",
+        "\n- ${search}",
+        "\n- Await every call. Start independent ones together with Promise.all or Promise.allSettled (check each status); up to ${limits.max_concurrency} run at once. Calls that change something run one after the other.",
+        "\n- Loop, branch, filter and join here instead of passing results through yourself. `return` only the JSON you need to decide what's next. The console is only for finding mistakes.",
+        "\n- Each run is a new VM without files, network, timers, import or eval, for up to ${seconds(limits.timeout_ms)}s and ${limits.max_calls} calls.",
+    ]
+    if has_servers { out.push("\n- Tools of MCP servers are `tools.mcp__<server>__<tool>(input)`. If one of them runs code, pass that as a string. It can't use the tools here.") }
+    out
+}
+
+priv fn seconds(ms: u64) -> u64 { ms / 1_000 + if ms % 1_000 == 0 { 0 } else { 1 } }
+
+priv fn is_core(name: str) -> bool {
+    for core in inference.CORE_TOOLS { if core == name { return true } }
+    false
+}
+
+/// The core tools first, and the others as they are.
+priv fn in_listed_order(tools: [inference.ToolDefinition]) -> Vec<inference.ToolDefinition> {
+    let out: Vec<inference.ToolDefinition> = []
+    for core in inference.CORE_TOOLS { for t in tools { if t.name == core { out.push(t.clone()) } } }
+    for t in tools { if !is_core(t.name) { out.push(t.clone()) } }
+    out
+}
+
+/// The lines of the tools that fit into `room`, by their names. The first tools get their room first, but a long one
+/// doesn't keep out shorter ones after it.
+priv fn described(tools: [inference.ToolDefinition], room: u64) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let title = chars_in(SIGNATURES_TITLE)
+    if room <= title { return out }
+    let left = room - title
+    let core: u64 = 0
+    for t in tools { if is_core(t.name) { core += 1 } }
+    // In a small room, all core tools in short are better than some of them in full.
+    let fair = std.num.min(MOST_SIGNATURE_CHARS, left / std.num.max(core, 1))
+    for t in tools {
+        // Less than this is only enough for a tool without input, and trying all would take long if there are many.
+        if left < 24 { break }
+        let line = listing_within(t, if is_core(t.name) { fair } else { MOST_SIGNATURE_CHARS })
+        let size = chars_in(line) + 1
+        if size > left { continue }
+        left -= size
+        out.insert(t.name.clone(), line)
+    }
+    out
+}
+
+/// How many tools each MCP server has.
+priv fn servers_of(tools: [inference.ToolDefinition]) -> std.BTreeMap<str, u64> {
+    let out = std.BTreeMap.new<str, u64>()
+    for t in tools {
+        let .Some(server) = server_of(t.name) else { continue }
+        let n = out.get_cloned(server) ?? 0
+        out.insert(server, n + 1)
+    }
+    out
+}
+
+/// What isn't described: the MCP servers of these tools, with how many tools they have in all, the hidden tools, and
+/// those that the model can call itself.
+priv fn lists(tools: [inference.ToolDefinition], hidden: std.BTreeMap<str, bool>, servers: std.BTreeMap<str, u64>) -> Vec<Names> {
+    let (behind, direct): (Vec<str>, Vec<str>) = ([], [])
+    let seen = std.BTreeMap.new<str, bool>()
+    let names: Vec<str> = []
+    for t in tools {
+        if server_of(t.name) is .Some(server) {
+            if seen.contains(server) { continue }
+            seen.insert(server.clone(), true)
+            names.push(server)
+        } else if hidden.contains(t.name) {
+            behind.push(short_name(t.name))
+        } else {
+            direct.push(short_name(t.name))
+        }
+    }
+    names.sort()
+    let counts: Vec<str> = []
+    for name in names {
+        let n = servers.get_cloned(name) ?? 0
+        counts.push("${name} (${n} ${if n == 1 { "tool" } else { "tools" }})")
+    }
+    [
+        Names { title: "\n\nMCP servers, whose tools `tools.search({ namespace: \"<server>\" })` lists: ", items: counts },
+        Names { title: "\n\nMore tools. Search for a name to see its input: ", items: behind },
+        Names { title: "\n\nThese take the same input here as when you call them directly: ", items: direct },
+    ]
+}
+
+/// The name, or the way to call the tool if the name alone doesn't show it.
+priv fn short_name(name: str) -> str {
+    let call = js_vm.code_mode_tool_expression(name)
+    if call.starts_with("tools.") { name.clone() } else { call }
+}
+
+priv fn lists_size(tools: [inference.ToolDefinition], hidden: std.BTreeMap<str, bool>, servers: std.BTreeMap<str, u64>) -> u64 {
+    let out: u64 = 0
+    for list in lists(tools, hidden, servers) {
+        if list.items.is_empty() { continue }
+        out += chars_in(list.title)
+        for item in list.items { out += chars_in(item) + 2 }
+    }
+    out
+}

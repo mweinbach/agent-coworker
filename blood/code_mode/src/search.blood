@@ -1,0 +1,415 @@
+/// Finds tools by what they are called, what they do and what they take.
+namespace code_mode
+
+/// How many tools a search returns if it doesn't say, and at most.
+pub const USUAL_MATCHES: u64 = 5
+pub const MOST_MATCHES: u64 = 50
+
+/// Of a longer question only the beginning counts.
+priv const MOST_QUERY_WORDS: u64 = 40
+
+/// What to search for, as `tools.search` in a program and the tool `toolSearch` take it.
+@derive(Eq, Show)
+pub struct ToolQuery {
+    /// Words or a tool's name. If it's empty or `*`, all tools match.
+    pub text: str = "",
+    /// Only tools of this MCP server.
+    pub server: str = "",
+    pub limit: u64 = USUAL_MATCHES,
+    pub offset: u64 = 0,
+    pub include_schema: bool = true,
+}
+
+/// Reads the arguments of a search. What the model gets to read if they are wrong is in `Err`.
+pub fn ToolQuery.of(args: std.json.Value) -> Result<ToolQuery, str> {
+    if !args.is_object() && !args.is_null() { return .Err("The arguments of a search have to be an object, such as { query: \"calendar events\" }.") }
+    let q = ToolQuery {}
+    if loose.value_at(args, "query") is .Some(v) {
+        let .Some(s) = v.as_str() else { return .Err("query has to be a string.") }
+        q.text = s.trim()
+    }
+    if loose.value_at(args, "namespace") is .Some(v) {
+        let .Some(s) = v.as_str() else { return .Err("namespace has to be a string, the name of an MCP server.") }
+        q.server = s.trim()
+    }
+    if loose.value_at(args, "limit") is .Some(v) {
+        let .Some(n) = v.as_u64() else { return .Err("limit has to be a whole number from 1 to ${MOST_MATCHES}.") }
+        q.limit = std.num.clamp(n, 1, MOST_MATCHES)
+    }
+    if loose.value_at(args, "offset") is .Some(v) {
+        let .Some(n) = v.as_u64() else { return .Err("offset has to be a whole number that isn't negative.") }
+        q.offset = n
+    }
+    if loose.value_at(args, "includeSchema") is .Some(v) {
+        let .Some(on) = v.as_bool() else { return .Err("includeSchema has to be true or false.") }
+        q.include_schema = on
+    }
+    .Ok(q)
+}
+
+/// Why the tools of an MCP server are missing.
+@derive(Eq, wire.Json)
+pub struct ServerError {
+    pub server: str,
+    pub error: str,
+}
+
+pub struct ToolMatches {
+    /// What the model or its program gets.
+    pub answer: std.json.Value,
+    /// The names of the tools in it, the best match first.
+    pub names: Vec<str>,
+}
+
+@derive(Copy, Eq)
+priv enum Part { Name, Description, Input }
+
+/// Where a word is. If it's in the same part of a tool twice, only the first counts.
+@derive(Copy)
+priv struct Place { tool: u64, part: Part, at: u64 }
+
+/// A word with its [[stem]].
+priv struct Known { text: str, stem: str }
+
+/// Tools prepared for searching. Making one costs more than a search, so keep it as long as the tools stay the same.
+pub struct ToolIndex {
+    /// In the order of their names.
+    tools: Vec<inference.ToolDefinition>,
+    /// Every word in them once, and where it is.
+    words: Vec<Known>,
+    places: Vec<Vec<Place>>,
+}
+
+/// An index of `tools`, without the ones that only pass a call on. Of tools with the same name the first counts.
+pub fn ToolIndex.of(tools: [inference.ToolDefinition]) -> ToolIndex {
+    let index = ToolIndex { tools: by_name(tools), words: [], places: [] }
+    let known = std.BTreeMap.new<str, u64>()
+    for i in 0..index.tools.len() {
+        let t = index.tools[i].clone()
+        index.add(words_of(t.name), i, .Name, mut known)
+        index.add(words_of(t.description), i, .Description, mut known)
+        let left = MOST_INPUT_WORDS
+        let inputs: Vec<Word> = []
+        add_input_words(t.parameters, 0, mut left, mut inputs)
+        index.add(inputs, i, .Input, mut known)
+    }
+    index
+}
+
+/// An index for `tools.search`, without the tools that code may not call.
+pub fn ToolIndex.for_code(tools: [inference.ToolDefinition]) -> ToolIndex {
+    let callable: Vec<inference.ToolDefinition> = [t.clone() for t in tools if t.suits_our_code()]
+    ToolIndex.of(callable)
+}
+
+/// The tools in the order of their names, each once.
+fn by_name(tools: [inference.ToolDefinition]) -> Vec<inference.ToolDefinition> {
+    let at = std.BTreeMap.new<str, u64>()
+    let names: Vec<str> = []
+    for i in 0..tools.len() {
+        let name = tools[i].name
+        if js_vm.is_reserved_code_mode_tool(name) || at.contains(name) { continue }
+        at.insert(name.clone(), i)
+        names.push(name.clone())
+    }
+    names.sort()
+    [tools[at.get_cloned(name) ?? 0].clone() for name in names]
+}
+
+priv fn ToolIndex.add(mut x: ToolIndex, words: [Word], tool: u64, part: Part, mut known: std.BTreeMap<str, u64>) {
+    for w in words {
+        let id = known.get_cloned(w.text) ?? x.words.len()
+        if id == x.words.len() {
+            known.insert(w.text.clone(), id)
+            x.words.push(Known { text: w.text.clone(), stem: stem(w.text) })
+            x.places.push([])
+        }
+        let n = x.places[id].len()
+        if n > 0 && x.places[id][n - 1].tool == tool && x.places[id][n - 1].part == part { continue }
+        x.places[id].push(Place { tool, part, at: w.at })
+    }
+}
+
+/// How much of a tool's input is searched.
+priv const MOST_INPUT_WORDS: u64 = 400
+priv const MOST_INPUT_DEPTH: u64 = 12
+
+/// The words in the names of properties and in the values of an `enum`, such as the actions of a tool that does several
+/// things.
+priv fn add_input_words(schema: std.json.Value, depth: u64, mut left: u64, mut out: Vec<Word>) {
+    if depth == MOST_INPUT_DEPTH || left == 0 { return }
+    match schema {
+        .List { items } => for i in 0..items.len() { add_input_words(items[i], depth + 1, mut left, mut out) }
+        .Object { keys, values } => for i in 0..keys.len() {
+            match keys[i] {
+                "properties" => if values[i] is .Object { keys: names, values: inner } {
+                    for j in 0..names.len() {
+                        add_words(names[j], mut left, mut out)
+                        add_input_words(inner[j], depth + 1, mut left, mut out)
+                    }
+                }
+                "enum" => if values[i] is .List { items } { for j in 0..items.len() { add_words(items[j].as_str() ?? "", mut left, mut out) } }
+                "const" => add_words(values[i].as_str() ?? "", mut left, mut out)
+                "default" | "examples" | "required" => {}
+                _ => add_input_words(values[i], depth + 1, mut left, mut out)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn add_words(text: str, mut left: u64, mut out: Vec<Word>) {
+    for w in words_of(text) {
+        if left == 0 { return }
+        left -= 1
+        out.push(w.clone())
+    }
+}
+
+/// How well a word fits. The points are for a tool's name, its description and its input.
+@derive(Copy)
+priv struct Fit { name: u64, description: u64, input: u64, is_whole: bool = false }
+
+/// How well `known`, a word of a tool, fits a word of a question. The first is best:
+/// the same word, another form of it, a word that has it inside, and a name that shortens it, as `doc_read` does.
+priv fn fit(wanted: Known, known: Known) -> Option<Fit> {
+    if known.text == wanted.text { return .Some(Fit { name: 20, description: 4, input: 3, is_whole: true }) }
+    if known.stem == wanted.stem { return .Some(Fit { name: 18, description: 3, input: 2, is_whole: true }) }
+    // Short words are inside of many others: `art` is in `start`.
+    let n = wanted.text.len()
+    if (n >= 3 && known.text.starts_with(wanted.text)) || (n >= 4 && known.text.contains(wanted.text)) { return .Some(Fit { name: 10, description: 1, input: 1 }) }
+    if known.text.len() >= 3 && wanted.text.starts_with(known.text) && !is_short_verb(known.text) { return .Some(Fit { name: 10, description: 0, input: 0 }) }
+    .None
+}
+
+/// Many tools begin with these, and longer words that begin the same have nothing to do with them: `address`, `listen`.
+priv fn is_short_verb(word: str) -> bool { word is "add" | "all" | "for" | "get" | "has" | "let" | "list" | "new" | "not" | "put" | "run" | "set" }
+
+/// Words of a question that say nothing about a tool, unless there are no others.
+priv fn is_filler(word: str) -> bool {
+    word is "a" | "about" | "an" | "and" | "any" | "are" | "as" | "at" | "be" | "by" | "can" | "could" | "do" | "does" | "for" | "from" | "has" | "have" | "help" | "how" | "i" | "if" | "in" | "into" | "is" | "it"
+        | "its" | "let" | "me" | "my" | "need" | "of" | "on" | "or" | "our" | "please" | "should" | "some" | "that" | "the" | "their" | "them" | "there" | "these" | "this" | "to" | "tool" | "tools" | "us" | "use" | "using" | "via" | "want" | "was" | "we" | "what" | "when" | "where" | "which" | "who" | "will" | "with" | "would" | "you"
+}
+
+/// What a tool gets for a question.
+@derive(Copy)
+struct Score {
+    tool: u64,
+    /// 2 if the question is its name, 1 if it's its name without the MCP server.
+    named: u64 = 0,
+    points: u64 = 0,
+    /// How far into the description the words are. A tool is about what comes first, and only mentions the rest.
+    at: u64 = 0,
+}
+
+/// The tools that fit `q`, the best first, as the tool `toolSearch` returns them.
+pub fn ToolIndex.search(x: ToolIndex, q: ToolQuery, errors: [ServerError]) -> ToolMatches { x.matches(q, errors, false) }
+
+/// [[ToolIndex.search]] for `tools.search` in a program. There each match also has its signature, as `call`.
+pub fn ToolIndex.search_in_code(x: ToolIndex, q: ToolQuery, errors: [ServerError]) -> ToolMatches { x.matches(q, errors, true) }
+
+priv fn ToolIndex.matches(x: ToolIndex, q: ToolQuery, errors: [ServerError], is_for_code: bool) -> ToolMatches {
+    let found = x.ranked(q)
+    let from = std.num.min(q.offset, found.len())
+    let to = std.num.min(from + q.limit, found.len())
+    let names: Vec<str> = []
+    let tools: Vec<std.json.Value> = []
+    for i in from..to {
+        let t = x.tools[found[i]].clone()
+        names.push(t.name.clone())
+        let o = std.json.object()
+        o.push("name", loose.text(t.name))
+        o.push("description", loose.text(t.description))
+        if q.include_schema { o.push("inputSchema", t.parameters) }
+        if is_for_code { o.push("call", loose.text(signature(t))) }
+        tools.push(o.finish())
+    }
+    let answer = std.json.object()
+    answer.push("tools", loose.list(tools))
+    answer.push("total", std.json.Value.from_u64(found.len()))
+    answer.push("offset", std.json.Value.from_u64(q.offset))
+    answer.push("limit", std.json.Value.from_u64(q.limit))
+    if to < found.len() { answer.push("nextOffset", std.json.Value.from_u64(q.offset + names.len())) }
+    if errors.len() > 0 { answer.push("errors", loose.list([loose.object([("server", loose.text(e.server)), ("error", loose.text(e.error))]) for e in errors])) }
+    ToolMatches { answer: answer.finish(), names }
+}
+
+/// The tools that fit, by their place in the index, the best first.
+fn ToolIndex.ranked(x: ToolIndex, q: ToolQuery) -> Vec<u64> {
+    let in_scope: Vec<bool> = [is_in_server(t.name, q.server) for t in x.tools]
+    let text = q.text.trim()
+    if text == "" || text == "*" { return [i for i in 0..x.tools.len() if in_scope[i]] }
+    let scores = x.scores(text, in_scope)
+    x.add_named(text, in_scope, mut scores)
+    let found: Vec<Score> = [s for s in scores if s.points > 0 || s.named > 0]
+    found.sort_by { a, b => better(a, b) }
+    [s.tool for s in found]
+}
+
+/// Which of two tools comes first.
+priv fn better(a: Score, b: Score) -> Ordering {
+    if a.named != b.named { return b.named.cmp(a.named) }
+    if a.points != b.points { return b.points.cmp(a.points) }
+    if a.at != b.at { a.at.cmp(b.at) } else { a.tool.cmp(b.tool) }
+}
+
+/// The points of every tool. A word that few tools have counts more, or in "create a refund" the hundred tools that
+/// create something would hide the one for refunds.
+fn ToolIndex.scores(x: ToolIndex, text: str, in_scope: [bool]) -> Vec<Score> {
+    let n = x.tools.len()
+    let out: Vec<Score> = [Score { tool: i } for i in 0..n]
+    let tools_in_scope: u64 = 0
+    for on in in_scope { if on { tools_in_scope += 1 } }
+    let words = query_words(text)
+    // How many runs of the question each tool has as whole words, and their weights together.
+    let (had, had_weight): (Vec<u64>, Vec<u64>) = ([0u64 for _i in 0..n], [0u64 for _i in 0..n])
+    let runs: u64 = 0
+    let i: u64 = 0
+    while i < words.len() {
+        if words[i].is_filler {
+            let fits = x.fits(words[i].text, in_scope)
+            for t in 0..n { if fits[t].name == 20 { out[t].points += 20 } }
+            i += 1
+            continue
+        }
+        let run = words[i].run
+        // A run such as `GitHub` is there as a whole or in all of its parts.
+        let (missing, has_run): (Vec<bool>, Vec<bool>) = ([false for _i in 0..n], [false for _i in 0..n])
+        let run_weight: u64 = 0
+        while i < words.len() && words[i].run == run {
+            let fits = x.fits(words[i].text, in_scope)
+            let matching: u64 = 0
+            for f in fits { if f.points > 0 { matching += 1 } }
+            let weight = if matching == 0 { 1 } else { bits(tools_in_scope / matching) }
+            run_weight = std.num.max(run_weight, weight)
+            for t in 0..n {
+                out[t].points += fits[t].points * weight
+                out[t].at += fits[t].at
+                if words[i].is_run { if fits[t].is_whole { has_run[t] = true } } else if !fits[t].is_whole { missing[t] = true }
+            }
+            i += 1
+        }
+        for t in 0..n {
+            if in_scope[t] && (!missing[t] || has_run[t]) {
+                had[t] += 1
+                had_weight[t] += run_weight
+            }
+        }
+        runs += 1
+    }
+    // A tool about all of it, or most, comes before one that only has a word in common.
+    for t in 0..n { if had[t] > 1 { out[t].points += had_weight[t] * if had[t] == runs { 8 } else { 4 } } }
+    out
+}
+
+/// How many bits `n` has.
+priv fn bits(n: u64) -> u64 { 64 - std.u64.leading_zeros(n) }
+
+/// The words of a description that say what the tool is about. What comes later counts half: a long description mentions
+/// almost everything.
+priv const LEAD_WORDS: u64 = 40
+
+/// What a tool gets for one word. `is_whole` if the word itself is in its name or early in its description.
+@derive(Copy)
+priv struct WordScore { name: u64 = 0, description: u64 = 0, input: u64 = 0, points: u64 = 0, at: u64 = 0, is_whole: bool = false }
+
+priv fn ToolIndex.fits(x: ToolIndex, word: str, in_scope: [bool]) -> Vec<WordScore> {
+    let out: Vec<WordScore> = [WordScore {} for _i in 0..x.tools.len()]
+    let wanted = Known { text: word.clone(), stem: stem(word) }
+    for i in 0..x.words.len() {
+        let .Some(f) = fit(wanted, x.words[i]) else { continue }
+        for p in x.places[i] {
+            if !in_scope[p.tool] { continue }
+            let s = out[p.tool]
+            match p.part {
+                .Name => {
+                    s.name = std.num.max(s.name, f.name)
+                    s.is_whole = s.is_whole || f.is_whole
+                }
+                .Description => {
+                    let is_lead = p.at < LEAD_WORDS
+                    let points = if is_lead { f.description } else { (f.description + 1) / 2 }
+                    if f.is_whole && points > s.description { s.at = p.at }
+                    s.description = std.num.max(s.description, points)
+                    s.is_whole = s.is_whole || (f.is_whole && is_lead)
+                }
+                .Input => s.input = std.num.max(s.input, f.input)
+            }
+            s.points = s.name + s.description + s.input
+            out[p.tool] = s
+        }
+    }
+    out
+}
+
+/// The words of a question that count, each once. A filler between two others stays, for names such as `office_to_pdf`.
+priv fn query_words(text: str) -> Vec<Word> {
+    let all: Vec<Word> = []
+    let seen = std.BTreeMap.new<str, bool>()
+    for w in words_of(text) {
+        if seen.contains(w.text) || all.len() == MOST_QUERY_WORDS { continue }
+        seen.insert(w.text.clone(), true)
+        all.push(w.clone())
+    }
+    let kept: Vec<Word> = []
+    for i in 0..all.len() {
+        let w = all[i].clone()
+        w.is_filler = is_filler(w.text)
+        if !w.is_filler || (i > 0 && i + 1 < all.len() && !is_filler(all[i - 1].text) && !is_filler(all[i + 1].text)) { kept.push(w) }
+    }
+    if kept.is_empty() { all } else { kept }
+}
+
+/// Marks the tools that the question names. It has to consist of names only: in "read pdf", `read` is just a word.
+priv fn ToolIndex.add_named(x: ToolIndex, text: str, in_scope: [bool], mut scores: Vec<Score>) {
+    let names: Vec<str> = []
+    for piece in std.text.lower(text).replace(",", " ").split(" ") {
+        let name = piece.trim()
+        if name.starts_with("tools.") { name = name[6..name.len()].clone() }
+        if name != "" { names.push(name) }
+    }
+    if names.len() > MOST_MATCHES { return }
+    let named: Vec<u64> = [0u64 for _i in 0..x.tools.len()]
+    let found: Vec<bool> = [false for _i in 0..names.len()]
+    for t in 0..x.tools.len() {
+        if !in_scope[t] { continue }
+        let full = std.text.lower(x.tools[t].name)
+        let bare = without_server(full)
+        for i in 0..names.len() {
+            let fits: u64 = if names[i] == full { 2 } else if names[i] == bare && words_of(bare).len() > 1 { 1 } else { continue }
+            named[t] = std.num.max(named[t], fits)
+            found[i] = true
+        }
+    }
+    for on in found { if !on { return } }
+    for t in 0..x.tools.len() { scores[t].named = named[t] }
+}
+
+/// The MCP server that a tool such as `mcp__github__list_issues` belongs to.
+fn server_of(name: str) -> Option<str> {
+    if inference.mcp_parts(name) is .Some((server, _)) { .Some(server) } else { .None }
+}
+
+priv fn without_server(name: str) -> str {
+    if inference.mcp_parts(name) is .Some((_, tool)) { tool } else { name.clone() }
+}
+
+/// Whether the tool belongs to the MCP server, whether it's called as in the settings or as in the names of its tools.
+priv fn is_in_server(name: str, server: str) -> bool {
+    let wanted = std.text.ascii_lower_str(server.trim())
+    if wanted == "" || wanted == "*" { return true }
+    let have = std.text.ascii_lower_str(name)
+    have == wanted || have.starts_with("mcp__${server_name(wanted)}__") || have.starts_with("mcp__${wanted}__") || have.starts_with("${wanted}__")
+        || have.starts_with("${wanted}:") || have.starts_with("${wanted}.")
+}
+
+/// An MCP server's name as it is in the names of its tools.
+priv fn server_name(raw: str) -> str {
+    let out = ""
+    for c in raw.chars() {
+        let is_kept = c < 0x80 && (std.text.is_ascii_alnum(c.to_u8()) || c == '-')
+        if is_kept { out.push_char(c) } else if !out.ends_with("_") { out.push("_") }
+    }
+    let s = std.text.trim_matches(out, "_")
+    if s == "" { "mcp" } else { s }
+}

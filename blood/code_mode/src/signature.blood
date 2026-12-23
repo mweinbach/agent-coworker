@@ -1,0 +1,67 @@
+/// How a program calls a tool.
+namespace code_mode
+
+/// The longest signature in a list, unless there's no room for that much.
+const MOST_SIGNATURE_CHARS: u64 = 700
+/// How much of a tool's description follows its signature.
+priv const MOST_SUMMARY_CHARS: u64 = 160
+
+/// How a program calls the tool: `tools.read({ filePath: string; limit?: number })`.
+pub fn signature(tool: inference.ToolDefinition) -> str { signature_with(tool, Detail {}) }
+
+priv fn signature_with(tool: inference.ToolDefinition, d: Detail) -> str {
+    let name = js_vm.code_mode_tool_expression(tool.name)
+    if takes_nothing(tool.parameters) { "${name}()" } else { "${name}(${type_with(tool.parameters, d)})" }
+}
+
+/// [[signature]] in at most `most` characters if leaving out details can do that. First inner objects go, then
+/// optional properties.
+priv fn short_signature(tool: inference.ToolDefinition, most: u64) -> str {
+    for i in 0..MOST_LEVELS {
+        let out = signature_with(tool, Detail { levels: MOST_LEVELS - i })
+        if chars_in(out) <= most { return out }
+    }
+    signature_with(tool, Detail { levels: 1, is_brief: true })
+}
+
+/// The tool's line in a list: its signature and the first line of its description.
+pub fn listing(tool: inference.ToolDefinition) -> str { listing_within(tool, MOST_SIGNATURE_CHARS) }
+
+/// [[listing]] with a signature of at most `most` characters if that can be done.
+fn listing_within(tool: inference.ToolDefinition, most: u64) -> str {
+    let line = "- ${short_signature(tool, most)}"
+    let about = summary(tool.description)
+    if about == "" { line } else { "${line} // ${about}" }
+}
+
+/// The first line with something in it.
+priv fn summary(description: str) -> str {
+    for line in description.lines() {
+        let s = line.trim()
+        if s != "" { return shortened(s, MOST_SUMMARY_CHARS) }
+    }
+    ""
+}
+
+/// `s` with at most `most` characters.
+priv fn shortened(s: str, most: u64) -> str {
+    let count: u64 = 0
+    let at: u64 = 0
+    let cut: u64 = 0
+    for c in s.chars() {
+        if count == most - 3 { cut = at }
+        if count == most { return "${s[0..cut]}..." }
+        count += 1
+        at += std.text.from_scalar(c).len()
+    }
+    s.clone()
+}
+
+/// How long JavaScript says `s` is. Claude Code cuts descriptions off by that.
+fn chars_in(s: str) -> u64 {
+    let out: u64 = 0
+    let bytes: [u8] = s
+    // Characters with four bytes count twice, and the bytes after the first not at all.
+    for b in bytes { if b >= 0xf0 { out += 2 } else if b < 0x80 || b >= 0xc0 { out += 1 } }
+    out
+}

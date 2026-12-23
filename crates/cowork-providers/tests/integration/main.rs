@@ -17,6 +17,7 @@ mod bedrock_tool_choice;
 mod bedrock_tool_result_images;
 #[cfg(unix)]
 mod bedrock_workspace_cowork_home;
+mod blood_interop;
 mod chat_completions_incomplete_stream;
 mod chat_completions_pi_parity;
 mod chat_completions_sse;

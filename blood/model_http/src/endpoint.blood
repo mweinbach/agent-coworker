@@ -1,0 +1,39 @@
+/// Which addresses may get requests, and with them keys.
+namespace model_http
+
+/// `raw` as a URL, if it's safe to send a key there. Without TLS that is only this computer.
+pub fn check_endpoint(raw: str) -> std.url.Url fails { inference.CallError } {
+    let text = raw.trim()
+    if text == "" { fail refused("Provider endpoint URL must not be empty") }
+    for c in text.chars() {
+        if c < 32 || (c >= 127 && c < 160) { fail refused("Provider endpoint URL must not contain control characters") }
+    }
+    let url = std.url.parse(text) catch { std.Malformed { .. } => fail refused("Invalid provider endpoint URL") }
+    if url.userinfo != "" { fail refused("Provider endpoint URL must not include embedded credentials") }
+    match url.scheme {
+        "https" => {}
+        "http" => if !is_loopback(url) {
+            fail refused("Provider endpoint URL must use https:// (or http:// on localhost, 127.0.0.1, or ::1)")
+        }
+        _ => fail refused("Provider endpoint URL must use https:// or http://")
+    }
+    url
+}
+
+fn is_loopback(url: std.url.Url) -> bool { url.host is "localhost" | "127.0.0.1" | "[::1]" }
+
+fn port_of(url: std.url.Url) -> u16 { url.port ?? if url.scheme == "https" { 443 } else { 80 } }
+
+/// Where a redirect to `location` leads, if that is the same server. Another one must not get the key or the
+/// request.
+fn redirect_target(from: std.url.Url, location: str) -> Option<std.url.Url> {
+    let to = from.resolve(location) catch { std.Malformed { .. } => return .None }
+    if to.scheme == from.scheme && to.host == from.host && port_of(to) == port_of(from) && to.userinfo == "" { .Some(to) } else { .None }
+}
+
+/// The host as the system's functions want it, without the brackets around an IPv6 address.
+fn bare_host(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+}
+
+fn refused(message: str) -> inference.CallError { inference.CallError { message: message.clone() } }

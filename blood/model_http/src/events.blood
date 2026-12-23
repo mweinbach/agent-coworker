@@ -1,0 +1,80 @@
+/// Takes a stream of server-sent events apart, by the rules of the HTML standard. Blood's `http.SseParser`
+/// won't do: it stops at lines over 1 MiB, which generated images exceed, and at text that isn't UTF-8.
+namespace model_http
+
+@derive(Eq, Show)
+pub struct Event {
+    /// `message` when the stream has no other name for it.
+    pub event: str,
+    /// The `data` lines, joined by newlines.
+    pub data: str,
+}
+
+priv const MOST_BYTES: u64 = 64 * 1024 * 1024
+
+struct EventParser {
+    priv started: bool = false,
+    /// The last piece ended in `\r`, so a `\n` at the start of the next one belongs to it.
+    priv after_cr: bool = false,
+    priv line: Vec<u8> = [],
+    priv event: str = "",
+    priv data: str = "",
+    priv ready: std.VecDeque<Event> = std.VecDeque.new(),
+}
+
+/// The next complete event, if there is one. An event the stream breaks off never comes.
+fn EventParser.pop(mut p: EventParser) -> Option<Event> { p.ready.pop_front() }
+
+fn EventParser.add(mut p: EventParser, piece: [u8]) fails { inference.CallError } {
+    let from: u64 = 0
+    for at in 0..piece.len {
+        let c = piece[at]
+        if c != '\n' && c != '\r' { continue }
+        if c == '\n' && at == 0 && p.after_cr {
+            from = 1
+            continue
+        }
+        if c == '\n' && at > 0 && piece[at - 1] == '\r' {
+            from = at + 1
+            continue
+        }
+        p.line.push_bytes(piece[from..at])
+        p.end_line()
+        from = at + 1
+    }
+    if piece.len > 0 { p.after_cr = piece[piece.len - 1] == '\r' }
+    p.line.push_bytes(piece[from..piece.len])
+    if p.line.len() + p.data.len() > MOST_BYTES { fail refused("The provider sent an event of more than 64 MiB.") }
+}
+
+priv fn EventParser.end_line(mut p: EventParser) {
+    // A line is decoded as a whole. A newline is never part of another character, so none is cut in two.
+    let line = std.text.from_utf8_lossy(p.line)
+    p.line.clear()
+    if !p.started {
+        p.started = true
+        if line.starts_with("\u{feff}") { line = line[3..].clone() }
+    }
+    if line == "" {
+        p.end_event()
+        return
+    }
+    let colon = line.find(":") ?? line.len()
+    let value = if colon < line.len() { line[colon + 1..] } else { "" }
+    if value.starts_with(" ") { value = value[1..] }
+    match line[0..colon] {
+        "event" => p.event = value.clone()
+        "data" => {
+            p.data.push(value)
+            p.data.push("\n")
+        }
+        _ => {}
+    }
+}
+
+priv fn EventParser.end_event(mut p: EventParser) {
+    let event = std.mem.take(mut p.event)
+    let data = std.mem.take(mut p.data)
+    if data == "" { return }
+    p.ready.push_back(Event { event: if event == "" { "message" } else { event }, data: data[0..data.len() - 1].clone() })
+}

@@ -908,3 +908,17 @@ test "code_mode guards cyclic objects, single .then reads, UTF-8 output limit, a
         assert std.text.join(failures, "; ") == ""
     }
 }
+
+test "dates in tool arguments survive next to promises" {
+    provide { CmEchoCatalog, CodeModeCallEventSink.Ignore, std.sys.Clock.Live } {
+        let r = try execute_code_mode(
+            "const r = await tools.call('echo', { d: new Date(0), p: Promise.resolve(1), q: Promise.resolve(new Date(0)) }); return JSON.stringify(r.arguments);",
+            CodeModeOptions.default(),
+        )
+        let got = match r {
+            .Ok(out) => out.value.as_str() ?? out.value.encode()
+            .Err(e) => e.message()
+        }
+        assert got == r#"{"d":"1970-01-01T00:00:00.000Z","p":1,"q":"1970-01-01T00:00:00.000Z"}"#
+    }
+}

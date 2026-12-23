@@ -1055,7 +1055,8 @@ test "track B runtime regressions: RunawayGuard bound, __clone __proto__ & depth
         let cases: Vec<(str, str)> = [
             ("(() => { const src = JSON.parse('{\"__proto__\":{\"polluted\":true},\"a\":1}'); const c = structuredClone(src); return [Object.prototype.hasOwnProperty.call(c, '__proto__'), Object.getPrototypeOf(c) === Object.prototype, ({}).polluted === undefined, c.a].join(','); })()", "true,true,true,1"),
             ("(() => { let o = {}; for (let i = 0; i < 140; i++) o = { n: o }; try { structuredClone(o); return 'ok'; } catch (e) { return 'err:' + e.message.includes('depth'); } })()", "err:true"),
-            ("(() => [Object.isFrozen(Object.getPrototypeOf(function(){})), Object.isFrozen(Map.prototype), Object.isFrozen(Set.prototype), Object.isFrozen(Promise.prototype), Object.isFrozen(Error.prototype)].join(','))()", "true,true,true,true,true"),
+            ("(() => [Object.isFrozen(Map.prototype), Object.isFrozen(Set.prototype), Object.isFrozen(Promise.prototype)].join(','))()", "true,true,true"),
+            ("(() => { class MyErr extends Error { constructor(m) { super(m); this.name = 'MyErr'; } } const f = () => 1; f.toString = () => 'f'; return [new MyErr('q').name, f.toString()].join(','); })()", "MyErr,f"),
         ]
         assert check_js_cases(cases) == ""
 

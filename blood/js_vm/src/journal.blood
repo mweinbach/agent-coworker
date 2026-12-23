@@ -44,9 +44,11 @@ pub const MAX_WORKFLOW_JOURNAL_BYTES: u64 = 64 * 1024 * 1024
 /// Maximum nesting/ref depth during JSON Schema compilation and validation.
 priv const MAX_SCHEMA_DEPTH: u64 = 64
 
-/// Maximum total subschema evaluations per [[validate_against_json_schema]] call,
-/// preventing exponential blowup on diamond `$ref` graphs.
-priv const MAX_SCHEMA_STEPS: u64 = 100_000
+/// Subschema evaluations each [[validate_against_json_schema]] call may use, plus
+/// [[SCHEMA_STEPS_PER_VALUE]] for every value in the instance. This stops exponential blowup on
+/// diamond `$ref` graphs without refusing large results.
+priv const BASE_SCHEMA_STEPS: u64 = 100_000
+priv const SCHEMA_STEPS_PER_VALUE: u64 = 16
 
 /// Maximum regex pattern length accepted in `pattern` / `patternProperties`.
 priv const MAX_SCHEMA_PATTERN_BYTES: u64 = 65_536
@@ -796,7 +798,7 @@ pub fn validate_against_json_schema(
         }
     }
     let issues: Vec<str> = []
-    let budget = SchemaBudget {}
+    let budget = SchemaBudget { limit: BASE_SCHEMA_STEPS + value_count(parsed) * SCHEMA_STEPS_PER_VALUE }
     validate_subschema(schema, schema, parsed, "", 0, mut budget, mut issues)
     if budget.exhausted {
         if issues.is_empty() {
@@ -1256,6 +1258,7 @@ priv fn is_multiple_of(n: f64, divisor: f64) -> bool {
 
 @derive(Copy)
 priv struct SchemaBudget {
+    limit: u64 = BASE_SCHEMA_STEPS,
     steps: u64 = 0,
     exhausted: bool = false,
 }
@@ -1291,7 +1294,7 @@ priv fn validate_subschema(
     if budget.exhausted {
         return
     }
-    if budget.steps >= MAX_SCHEMA_STEPS {
+    if budget.steps >= budget.limit {
         budget.exhausted = true
         issues.push("${fmt_path(path)}: validation exceeded maximum schema evaluation budget")
         return
@@ -1708,4 +1711,15 @@ priv fn validate_subschema(
             }
         }
     }
+}
+
+/// How many values `v` holds, itself included.
+priv fn value_count(v: std.json.Value) -> u64 {
+    let n: u64 = 1
+    match v {
+        std.json.Value.List { items } => for i in 0..items.len() { n += value_count(items[i]) }
+        std.json.Value.Object { values, .. } => for i in 0..values.len() { n += value_count(values[i]) }
+        _ => {}
+    }
+    n
 }

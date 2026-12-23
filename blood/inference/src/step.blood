@@ -1,0 +1,37 @@
+/// One answer from a model: what to ask, and what comes back.
+namespace inference
+
+/// The name of the option that turns every tool off, the provider's own ones too. The harness sets it.
+pub const TOOLS_OFF_OPTION: str = "__coworkToolsDisabled"
+
+pub struct StepRequest {
+    pub model: str,
+    /// Where to send it, if not to the provider's usual address.
+    pub base_url: Option<str> = .None,
+    /// The caller finds the key. Nothing here looks in the environment.
+    pub api_key: Option<str> = .None,
+    pub headers: Map<str, str> = Map.new(),
+    pub system_prompt: str = "",
+    pub messages: Vec<Message> = [],
+    pub tools: Vec<ToolDefinition> = [],
+    /// The tools the user allowed, if not all of them.
+    pub allowed_tools: Option<Vec<str>> = .None,
+    /// The user's `providerOptions`.
+    pub options: Map<str, std.json.Value> = Map.new(),
+    pub continuation: Option<Continuation> = .None,
+    pub policy: RequestPolicy = RequestPolicy {},
+    pub turn_id: str,
+}
+
+pub fn StepRequest.tools_are_off(r: StepRequest) -> bool {
+    r.options.get_view(TOOLS_OFF_OPTION) is .Some(std.json.Value.Bool { value: true })
+}
+
+/// What a step ended with. The message to store is [[Message.for_replay]] of `message`.
+pub struct StepResult {
+    pub message: Message,
+    pub usage: protocol.TurnUsage,
+    /// Who used how much, when more than one model ran. Empty if it was all the requested one.
+    pub shares: Vec<ModelShare> = [],
+    pub continuation: Option<Continuation> = .None,
+}

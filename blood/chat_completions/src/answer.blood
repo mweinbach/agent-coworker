@@ -1,0 +1,330 @@
+/// Reads the stream that answers a request.
+namespace chat_completions
+
+priv struct ToolCall {
+    id: str,
+    /// Whether the provider chose the id. We make one up until it does.
+    has_own_id: bool = false,
+    name: str = "",
+    arguments: str = "",
+    started: bool = false,
+    index: Option<u64> = .None,
+}
+
+/// A piece of the answer, in the order they came.
+@derive(Copy)
+priv enum Piece { Text { at: u64 }, Call { at: u64 } }
+
+/// Give it every event of the stream with [[AnswerReader.add]], and then call [[AnswerReader.finish]].
+pub struct AnswerReader {
+    priv provider: protocol.ProviderId,
+    priv model: str,
+    priv turn_id: str,
+    /// The schema of each tool's arguments.
+    priv schemas: Map<str, std.json.Value>,
+    /// Whether this provider's models may think in the text.
+    priv has_tags: bool,
+    priv tags: ThinkTags = ThinkTags.new(),
+    priv thinking: str = "",
+    /// Where the open stretch of `thinking` began. None if there is none.
+    priv thinking_from: Option<u64> = .None,
+    priv stretches: u64 = 0,
+    priv thinking_field: Option<str> = .None,
+    priv details: Vec<std.json.Value> = [],
+    priv texts: Vec<str> = [],
+    priv text_is_open: bool = false,
+    priv calls: Vec<ToolCall> = [],
+    priv pieces: Vec<Piece> = [],
+    priv finish_reason: str = "",
+    priv usage: protocol.TurnUsage = protocol.TurnUsage { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    priv response_id: Option<str> = .None,
+}
+
+pub fn AnswerReader.new(quirks: Quirks, request: inference.StepRequest) -> AnswerReader {
+    let schemas: Map<str, std.json.Value> = Map.new()
+    for t in request.tools { schemas.insert(t.name.clone(), t.parameters.clone()) }
+    AnswerReader {
+        provider: quirks.provider, model: request.model.clone(), turn_id: request.turn_id.clone(), schemas,
+        has_tags: quirks.thinks_in_text,
+    }
+}
+
+/// Takes the data of the next event and adds what it means to `out`. True if it was the last one.
+pub fn AnswerReader.add(mut r: AnswerReader, data: str, mut out: Vec<inference.StreamEvent>) -> bool fails { inference.CallError } {
+    let trimmed = data.trim()
+    if trimmed == "" { return false }
+    if trimmed == "[DONE]" { return true }
+    let chunk = std.json.Value.parse(trimmed) catch { bad => fail unreadable(bad.format()) }
+    if !chunk.is_object() { fail unreadable("it isn't an object") }
+    if value_at(chunk, "error") is .Some(e) { fail stream_error(e) }
+    if text_at(chunk, "id") is .Some(id) { r.response_id = .Some(id) }
+
+    let choices = items_of(value_at(chunk, "choices") ?? std.json.Value.Null)
+    // Moonshot has the usage inside the first choice.
+    if value_at(chunk, "usage") is .Some(u) { r.add_usage(u) }
+    else if choices.len() > 0 { if value_at(choices[0], "usage") is .Some(u) { r.add_usage(u) } }
+    for choice in choices {
+        if text_at(choice, "finish_reason") is .Some(reason) { r.finish_reason = reason }
+        if value_at(choice, "delta") is .Some(delta) { r.add_delta(delta, mut out) }
+    }
+    false
+}
+
+priv fn unreadable(why: str) -> inference.CallError {
+    inference.CallError { message: "Failed to decode Chat Completions SSE chunk: ${why}" }
+}
+
+priv fn stream_error(e: std.json.Value) -> inference.CallError {
+    let message = (value_at(e, "message") ?? std.json.Value.Null).as_str() ?? e.as_str() ?? e.encode()
+    let code = ""
+    for key in ["type", "code"] { if text_at(e, key) is .Some(s) { if s.trim() != "" { code = s } } }
+    inference.CallError.in_stream(code, "Provider stream error: ${message}")
+}
+
+/// A count of 0 never replaces a real one, because some streams end with an empty usage.
+priv fn AnswerReader.add_usage(mut r: AnswerReader, u: std.json.Value) {
+    let prompt = or_before(count_at(u, "prompt_tokens"), r.usage.prompt_tokens)
+    let completion = or_before(count_at(u, "completion_tokens"), r.usage.completion_tokens)
+    let sum = prompt.saturating_add(completion)
+    r.usage.total_tokens = or_before(count_at(u, "total_tokens"), std.num.max(r.usage.total_tokens, sum))
+    r.usage.prompt_tokens = prompt
+    r.usage.completion_tokens = completion
+
+    let prompt_details = value_at(u, "prompt_tokens_details") ?? std.json.Value.Null
+    let completion_details = value_at(u, "completion_tokens_details") ?? std.json.Value.Null
+    // OpenAI's name for it, DeepSeek's and Kimi's.
+    let cached = config_core.either(count_at(prompt_details, "cached_tokens"), config_core.either(count_at(u, "prompt_cache_hit_tokens"), count_at(u, "cached_tokens")))
+    r.usage.cached_prompt_tokens = newer(cached, r.usage.cached_prompt_tokens)
+    r.usage.cache_write_prompt_tokens = newer(count_at(prompt_details, "cache_write_tokens"), r.usage.cache_write_prompt_tokens)
+    r.usage.reasoning_output_tokens = newer(count_at(completion_details, "reasoning_tokens"), r.usage.reasoning_output_tokens)
+}
+
+priv fn or_before(now: Option<u64>, before: u64) -> u64 { if (now ?? 0) > 0 { now ?? 0 } else { before } }
+
+priv fn newer(now: Option<u64>, before: Option<u64>) -> Option<u64> {
+    if (now ?? 0) == 0 && before.is_some() { before } else { now }
+}
+
+priv fn AnswerReader.add_delta(mut r: AnswerReader, delta: std.json.Value, mut out: Vec<inference.StreamEvent>) {
+    let details = items_of(value_at(delta, "reasoning_details") ?? std.json.Value.Null)
+    let has_thinking = for field in REASONING_FIELDS {
+        let .Some(s) = text_at(delta, field) else { continue }
+        if r.thinking_field is .None { r.thinking_field = .Some(field.clone()) }
+        r.add_thinking(s, mut out)
+        break true
+    } else { false }
+    for d in details {
+        if !has_thinking && detail_field(d) is .Some(field) { if text_at(d, field) is .Some(s) { r.add_thinking(s, mut out) } }
+        r.keep_detail(d)
+    }
+    if text_at(delta, "content") is .Some(s) {
+        r.add_split(if r.has_tags { r.tags.add(s) } else { ThinkSplit { text: s } }, mut out)
+    }
+    for call in items_of(value_at(delta, "tool_calls") ?? std.json.Value.Null) { r.add_call(call, mut out) }
+}
+
+priv fn AnswerReader.add_split(mut r: AnswerReader, split: ThinkSplit, mut out: Vec<inference.StreamEvent>) {
+    r.add_thinking(split.thinking, mut out)
+    r.add_text(split.text, mut out)
+}
+
+/// The id of the current stretch of thinking.
+priv fn AnswerReader.stretch_id(r: AnswerReader) -> str {
+    if r.stretches <= 1 { "${r.turn_id}:think" } else { "${r.turn_id}:think:${r.stretches - 1}" }
+}
+
+priv fn AnswerReader.add_thinking(mut r: AnswerReader, s: str, mut out: Vec<inference.StreamEvent>) {
+    if s == "" { return }
+    if r.thinking_from is .None {
+        r.close_text(mut out)
+        r.thinking_from = .Some(r.thinking.len())
+        r.stretches += 1
+        out.push(.ThinkingStart { stream_id: r.stretch_id(), mode: .Reasoning })
+    }
+    r.thinking.push(s)
+    out.push(.ThinkingDelta { stream_id: r.stretch_id(), mode: .Reasoning, delta: s.clone() })
+}
+
+priv fn AnswerReader.close_thinking(mut r: AnswerReader, mut out: Vec<inference.StreamEvent>) {
+    let .Some(from) = r.thinking_from else { return }
+    r.thinking_from = .None
+    out.push(.ThinkingEnd { stream_id: r.stretch_id(), mode: .Reasoning, text: r.thinking[from..].clone() })
+}
+
+priv fn AnswerReader.add_text(mut r: AnswerReader, s: str, mut out: Vec<inference.StreamEvent>) {
+    if s == "" { return }
+    r.close_thinking(mut out)
+    if !r.text_is_open {
+        r.text_is_open = true
+        r.pieces.push(.Text { at: r.texts.len() })
+        out.push(.TextStart { block_index: r.texts.len() })
+        r.texts.push("")
+    }
+    let at = r.texts.len() - 1
+    r.texts[at].push(s)
+    out.push(.TextDelta { block_index: at, delta: s.clone() })
+}
+
+priv fn AnswerReader.close_text(mut r: AnswerReader, mut out: Vec<inference.StreamEvent>) {
+    if !r.text_is_open { return }
+    r.text_is_open = false
+    let at = r.texts.len() - 1
+    out.push(.TextEnd { block_index: at, text: r.texts[at].clone() })
+}
+
+/// The field with the text of an entry in `reasoning_details`, if it has any.
+priv fn detail_field(d: std.json.Value) -> Option<str> {
+    match text_at(d, "type") ?? "" { "reasoning.text" => .Some("text"), "reasoning.summary" => .Some("summary"), _ => .None }
+}
+
+/// Adds an entry of `reasoning_details` to what goes back on the next call. Text that comes in pieces
+/// becomes one entry.
+priv fn AnswerReader.keep_detail(mut r: AnswerReader, d: std.json.Value) {
+    let .Some(field) = detail_field(d) else {
+        let again = value_at(d, "id").is_some() && r.last_like(d, .Some("data")).is_some()
+        if !again { r.details.push(d.clone()) }
+        return
+    }
+    let at = r.last_like(d, .None)
+    // Without an index or an id, it can only go on with the last one.
+    if d.get_view("index") is .None && d.get_view("id") is .None && (at ?? 0) + 1 != r.details.len() { at = .None }
+    let .Some(i) = at else {
+        r.details.push(d.clone())
+        return
+    }
+    let all = config_core.object_of(r.details[i]) ?? Map.new()
+    for (key, value) in (config_core.object_of(d) ?? Map.new()).entries() {
+        if key == field { if value.as_str() is .Some(more) { all.insert(key.clone(), text("${config_core.text_at(all, key) ?? ""}${more}")) } }
+        else if !value.is_null() { all.insert(key.clone(), value.clone()) }
+    }
+    r.details[i] = config_core.object_value(all)
+}
+
+/// The last entry with the same type, index and id, and the same value under `also`.
+priv fn AnswerReader.last_like(r: AnswerReader, d: std.json.Value, also: Option<str>) -> Option<u64> {
+    let keys: Vec<str> = ["type", "index", "id"]
+    if also is .Some(key) { keys.push(key.clone()) }
+    for back in 0..r.details.len() {
+        let i = r.details.len() - 1 - back
+        if !r.details[i].is_object() { continue }
+        let alike = true
+        for key in keys { if !same_or_missing(member(r.details[i], key), member(d, key)) { alike = false } }
+        if alike { return .Some(i) }
+    }
+    .None
+}
+
+priv fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    .Some(x.to_owned())
+}
+
+/// Which call a piece belongs to: the one with its index or its id. If it has neither and no name either, it
+/// goes on with the last one.
+priv fn AnswerReader.call_for(mut r: AnswerReader, index: Option<u64>, id: Option<str>, has_name: bool) -> u64 {
+    let found: Option<u64> = .None
+    if index is .Some(_) { for i in 0..r.calls.len() { if r.calls[i].index == index { found = .Some(i) } } }
+    if found is .None && id is .Some(own) {
+        for i in 0..r.calls.len() { if r.calls[i].has_own_id && r.calls[i].id == own { found = .Some(i) } }
+    }
+    if found is .None && index is .None && id is .None && !has_name && r.calls.len() > 0 { found = .Some(r.calls.len() - 1) }
+    let at = found ?? r.calls.len()
+    if at == r.calls.len() {
+        r.calls.push(ToolCall { id: "call_${r.turn_id}_${at}" })
+        r.pieces.push(.Call { at })
+    }
+    if r.calls[at].index is .None { r.calls[at].index = index }
+    at
+}
+
+priv fn AnswerReader.add_call(mut r: AnswerReader, piece: std.json.Value, mut out: Vec<inference.StreamEvent>) {
+    r.close_thinking(mut out)
+    r.close_text(mut out)
+    let id = text_at(piece, "id")
+    let function = value_at(piece, "function") ?? std.json.Value.Null
+    let name = text_at(function, "name")
+    let at = r.call_for(count_at(piece, "index"), id, name.is_some())
+    let call = r.calls[at].clone()
+    // The app already knows a call that has started by its id.
+    if id is .Some(own) { if !call.has_own_id && !call.started {
+        call.id = own
+        call.has_own_id = true
+    } }
+    if call.name == "" { call.name = name ?? "" }
+    if !call.started && call.name != "" {
+        call.started = true
+        out.push(.ToolCallStart { key: call.id.clone(), name: call.name.clone() })
+    }
+    if text_at(function, "arguments") is .Some(more) {
+        call.arguments.push(more)
+        if call.started { out.push(.ToolCallDelta { key: call.id.clone(), name: call.name.clone(), delta: more }) }
+    }
+    r.calls[at] = call
+}
+
+/// The whole answer, now that the stream has ended. `id` and `created_at` are for the new message, and the
+/// last events are added to `out`.
+///
+/// It fails if the stream broke off, which it did if there is no reason why it ended. Tools must never run
+/// with half of their arguments.
+pub fn AnswerReader.finish(
+    mut r: AnswerReader, id: str, created_at: str, mut out: Vec<inference.StreamEvent>,
+) -> inference.StepResult fails { inference.CallError } {
+    if r.finish_reason == "" { fail inference.CallError.network("Chat Completions stream ended without a finish_reason.") }
+    let stop_reason: inference.StopReason = match r.finish_reason {
+        "stop" | "end" | "eos" => .Stop
+        "length" => .Length
+        "function_call" | "tool_calls" => .ToolUse
+        _ => fail inference.CallError { message: "Provider finish_reason: ${r.finish_reason}" }
+    }
+    let arguments: Vec<Map<str, std.json.Value>> = []
+    for call in r.calls {
+        let parsed = try std.json.Value.parse(call.arguments)
+        let whole: Option<Map<str, std.json.Value>> = match parsed { .Ok(v) => config_core.object_of(v), .Err(_) => .None }
+        // Some models write JSON that is almost right. But at the token limit, it was cut off.
+        if whole is .None && call.arguments.trim() != "" && stop_reason is .Length {
+            fail inference.CallError.network("Chat Completions stream ended with incomplete tool call arguments.")
+        }
+        let all = whole ?? inference.partial_object(call.arguments)
+        arguments.push(if r.schemas.get_view(call.name) is .Some(schema) { without_nulls(all, schema) } else { all })
+    }
+    r.add_split(r.tags.finish(), mut out)
+    r.close_thinking(mut out)
+    r.close_text(mut out)
+
+    let content: Vec<inference.ContentBlock> = []
+    if r.thinking != "" {
+        let meta = inference.ProviderMeta {}
+        if r.thinking_field is .Some(field) { meta.extra.insert(REASONING_FIELD_KEY.clone(), text(if r.provider is .OpencodeGo && field == "reasoning" { "reasoning_content" } else { field })) }
+        content.push(.Thinking { text: r.thinking.clone(), provider_meta: meta })
+    }
+    for i in 0..r.calls.len() {
+        let call = r.calls[i].clone()
+        if !call.started {
+            call.name = "unknown_tool"
+            out.push(.ToolCallStart { key: call.id.clone(), name: call.name.clone() })
+        }
+        out.push(.ToolCallEnd { key: call.id.clone(), name: call.name.clone(), arguments: .Some(arguments[i].clone()) })
+        r.calls[i] = call
+    }
+    for piece in r.pieces {
+        content.push(match piece {
+            .Text { at } => .Text { text: r.texts[at].clone() }
+            .Call { at } => .ToolCall {
+                id: r.calls[at].id.clone(), name: r.calls[at].name.clone(), arguments: arguments[at].clone(),
+                partial_json: if r.calls[at].arguments == "" { .None } else { .Some(r.calls[at].arguments.clone()) },
+            }
+        })
+    }
+    let meta = inference.ProviderMeta { openai_response_id: r.response_id.clone() }
+    if r.details.len() > 0 { meta.extra.insert(REASONING_DETAILS_KEY.clone(), list(r.details)) }
+    inference.StepResult {
+        message: inference.Message {
+            id: id.clone(), role: .Assistant, content, provider: .Some(r.provider.text()), api: .Some(API.clone()), model: .Some(r.model.clone()),
+            // Many say `stop` after calling tools.
+            stop_reason: .Some(if r.calls.len() > 0 && !(stop_reason is .Length) { .ToolUse } else { stop_reason }),
+            provider_meta: meta, created_at: created_at.clone(),
+        },
+        usage: r.usage.clone(),
+    }
+}

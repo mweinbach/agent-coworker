@@ -1,0 +1,66 @@
+namespace model_http
+
+/// The events in `bytes` when it comes in pieces of `size`.
+priv fn events_of(bytes: [u8], size: u64) -> Vec<Event> fails { inference.CallError } {
+    let p = EventParser {}
+    let out: Vec<Event> = []
+    let at: u64 = 0
+    while at < bytes.len {
+        let end = std.num.min(at + size, bytes.len)
+        p.add(bytes[at..end])?
+        while p.pop() is .Some(e) { out.push(e) }
+        at = end
+    }
+    out
+}
+
+priv fn says(data: str) -> Event { Event { event: "message", data: data.clone() } }
+
+/// Checks `text` in pieces of every size, because a network cuts anywhere.
+priv fn check_events(bytes: [u8], want: Vec<Event>) fails { inference.CallError } {
+    for size in 1..bytes.len + 1 {
+        let got = events_of(bytes, size)?
+        if got != want { dbg("in pieces of ${size}: ${std.text.show(got)}") }
+        assert got == want
+    }
+}
+
+test "every kind of line end, however the stream is cut" {
+    check_events("data: a\n\ndata: b\r\n\r\ndata: c\r\rdata: d\r\n\ndata: e\n\r\n", [says("a"), says("b"), says("c"), says("d"), says("e")])?
+}
+
+test "names, several data lines, comments and unknown fields" {
+    check_events(": hi\nevent: delta\nid: 1\ndata: one\ndata:two\ndata\nretry: 5\n\ndata:  x\n\n", [
+        Event { event: "delta", data: "one\ntwo\n" }, says(" x"),
+    ])?
+}
+
+test "an event without data, or that the stream breaks off, never comes" {
+    check_events("event: ping\n\ndata: a\n\ndata: lost\n", [says("a")])?
+}
+
+test "a byte order mark counts only at the very start" {
+    check_events("\u{feff}data: a\n\n\u{feff}data: b\n\ndata: \u{feff}c\n\n", [says("a"), says("\u{feff}c")])?
+}
+
+test "characters cut in two stay whole, and bytes that aren't text become U+FFFD" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("data: Grüße 🎉")
+    bytes.push_bytes([0xff, 0xf0, 0x9f])
+    bytes.push_str("\n\n")
+    check_events(bytes.view_of(), [says("Grüße 🎉\u{fffd}\u{fffd}")])?
+}
+
+test "a line may be longer than 1 MiB, but not endless" {
+    let piece: Vec<u8> = []
+    for _ in 0..1_048_576u64 { piece.push('x') }
+    let line = std.bytes.of_str("data: ")
+    for _ in 0..2 { line.push_bytes(piece) }
+    line.push_bytes("\n\n")
+    let got = events_of(line, 16 * 1024)?
+    assert got.len() == 1 && got[0].data.len() == 2 * piece.len()
+    let p = EventParser {}
+    for _ in 0..64 { p.add(piece)? }
+    let over = try p.add(piece)
+    assert over.is_err()
+}

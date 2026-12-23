@@ -1,0 +1,91 @@
+namespace live_turn
+
+/// Prints each event with the time it came in at.
+priv layer Printed(began: u64): inference.StreamOutput needs { std.sys.Stdio, std.sys.Clock } {
+    fn send(event: inference.StreamEvent) {
+        let what = match event {
+            .TextDelta { delta, .. } => "text ${wire.encode<str>(delta)}"
+            .TextEnd { text, .. } => "text ends, ${text.len()} bytes"
+            .ThinkingDelta { delta, .. } => "thinking ${wire.encode<str>(delta)}"
+            .ThinkingEnd { text, .. } => "thinking ends, ${text.len()} bytes"
+            .ToolCallStart { name, .. } => "calls ${name}"
+            .ToolCallDelta { delta, .. } => "arguments ${wire.encode<str>(delta)}"
+            .ToolCallEnd { name, arguments, .. } => "called ${name} with ${config_core.object_value(arguments ?? Map.new()).encode()}"
+            _ => return
+        }
+        say("${ms_since(began)} ms: ${what}")
+    }
+}
+
+priv fn ms_since(began: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - began) / 1_000_000 }
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("${line}\n") ?? () }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        say("Usage: blood run live_turn.main -- PROVIDER MODEL [QUESTION]")
+        return 2
+    }
+    let question = args.get_cloned(2) ?? "What is 17 + 25? Use the tool."
+    try {
+        provide { std.tasks.PoolTasks } { ask(args[0], args[1], question)? }
+        0
+    } catch {
+        Problem { why } => {
+            say("Failed: ${why}")
+            1
+        }
+    }
+}
+
+priv struct Problem { why: str }
+
+priv fn ask(provider: str, model: str, question: str) needs { std.sys.Host, std.tasks.Tasks } fails { Problem } {
+    let .Some(id) = protocol.ProviderId.parse(provider) else { fail Problem { why: "there is no provider ${provider}" } }
+    let specs = config_core.ProviderSpecs.bundled() catch { wire.Invalid { .. } => fail Problem { why: "bad provider specs" }, std.json.Bad { .. } => fail Problem { why: "bad provider specs" } }
+    let spec = specs.of(id)
+    let env = std.sys.Env.snapshot()
+    let key: Option<str> = .None
+    for name in spec.api_key_env_vars { if key is .None { key = env.get(name) } }
+    let messages: Vec<inference.Message> = [message("m0", .User, .Text { text: question.clone() })]
+    for round in 1..MOST_ROUNDS + 1 {
+        let began = std.sys.Clock.now()
+        let request = inference.StepRequest {
+            model: model.clone(), turn_id: "live", api_key: key.clone(), base_url: env.get("COWORK_LIVE_BASE_URL"),
+            system_prompt: "You are a calculator.", messages: messages.clone(), tools: [adder()],
+            policy: inference.RequestPolicy { max_attempts: 2 },
+        }
+        let result = provide { Printed(began) } {
+            providers.step(spec, request, model_http.ProxySettings.from_env(env)) catch { e => fail Problem { why: std.text.show(e) } }
+        }
+        say("${ms_since(began)} ms: step ${round} is done. ${wire.encode<protocol.TurnUsage>(result.usage)}")
+        messages.push(result.message.clone())
+        let calls: u64 = 0
+        for block in result.message.content {
+            let .ToolCall { id: call, name, arguments, .. } = block else { continue }
+            calls += 1
+            let sum = number(arguments, "a") + number(arguments, "b")
+            messages.push(message("r${round}-${calls}", .Tool, .ToolResult { tool_call_id: call.clone(), tool_name: .Some(name.clone()), content: [.Text { text: "${sum}" }] }))
+        }
+        if calls == 0 { return }
+    }
+    fail Problem { why: "the model never stopped calling tools" }
+}
+
+priv const MOST_ROUNDS: u64 = 4
+
+priv fn message(id: str, role: inference.Role, content: inference.ContentBlock) -> inference.Message needs { std.sys.Clock } {
+    inference.Message { id: id.clone(), role, content: [content.clone()], created_at: config_core.iso_millis(std.sys.Clock.wall()) }
+}
+
+priv fn number(arguments: Map<str, std.json.Value>, name: str) -> f64 {
+    let .Some(v) = arguments.get_view(name) else { return 0.0 }
+    v.as_f64() ?? 0.0
+}
+
+priv fn adder() -> inference.ToolDefinition {
+    let schema = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"number\"},\"b\":{\"type\":\"number\"}},\"required\":[\"a\",\"b\"]}"
+    let parameters = std.json.Value.parse(schema) catch { std.json.Bad { .. } => std.json.Value.Null }
+    inference.ToolDefinition { name: "add", description: "Adds two numbers.", parameters }
+}

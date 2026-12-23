@@ -1,0 +1,90 @@
+/// The HTTP proxy from the environment. It is only for HTTPS: without TLS we only talk to this computer, and
+/// that never goes through a proxy.
+namespace model_http
+
+pub struct ProxySettings {
+    priv proxy: Option<Proxy> = .None,
+    /// Hosts that are reached without the proxy.
+    priv direct: Vec<str> = [],
+}
+
+struct Proxy {
+    /// `http`, or something we can't use.
+    scheme: str,
+    host: str,
+    port: u16,
+    /// The value of the `Proxy-Authorization` header.
+    login: Option<std.Redacted<str>> = .None,
+}
+
+pub fn ProxySettings.none() -> ProxySettings { ProxySettings {} }
+
+/// `HTTPS_PROXY` or else `ALL_PROXY`, and `NO_PROXY`. All of them may be in lower case.
+pub fn ProxySettings.from_env(env: std.sys.EnvMap) -> ProxySettings {
+    let direct: Vec<str> = []
+    for part in first_of(env, "NO_PROXY").split(",") { if part.trim() != "" { direct.push(part.trim()) } }
+    let proxy = config_core.either(parse_proxy(first_of(env, "HTTPS_PROXY")), parse_proxy(first_of(env, "ALL_PROXY")))
+    ProxySettings { proxy, direct }
+}
+
+priv fn first_of(env: std.sys.EnvMap, name: str) -> str { env.get(name) ?? env.get(std.text.ascii_lower_str(name)) ?? "" }
+
+priv const SCHEMES: [str; 6] = ["http", "https", "socks4", "socks4a", "socks5", "socks5h"]
+
+/// None if it isn't the address of a proxy. The scheme may be missing.
+priv fn parse_proxy(raw: str) -> Option<Proxy> {
+    let text = raw.trim()
+    if text == "" { return .None }
+    let url = std.url.parse(if text.contains("://") { text } else { "http://${text}" }) catch { std.Malformed { .. } => return .None }
+    if url.host == "" || !config_core.one_of(url.scheme, SCHEMES) { return .None }
+    let port = url.port ?? if url.scheme == "https" { 443 } else if url.scheme == "http" { 80 } else { 1080 }
+    let login: Option<std.Redacted<str>> = if url.userinfo == "" { .None } else {
+        let pair = ""
+        std.enc.push_percent_decode_lossy(mut pair, url.username())
+        pair.push(":")
+        std.enc.push_percent_decode_lossy(mut pair, url.password())
+        .Some(std.Redacted.new("Basic ${std.enc.base64_str(pair, .Standard)}"))
+    }
+    .Some(Proxy { scheme: url.scheme, host: bare_host(url.host), port, login })
+}
+
+/// The proxy to reach `host` through, if any.
+fn ProxySettings.for_host(s: ProxySettings, host: str) -> Option<view Proxy> from { s } {
+    for rule in s.direct { if rule_covers(rule, bare_host(host)) { return .None } }
+    match s.proxy { .Some(p) => .Some(p), .None => .None }
+}
+
+/// Whether a part of `NO_PROXY` covers `host`: `*`, an address, a range like `10.0.0.0/8`, or a domain, which
+/// includes the names below it.
+priv fn rule_covers(rule: str, host: str) -> bool {
+    if rule == "*" { return true }
+    let address = try std.sys.IpAddr.parse(host)
+    if address is .Ok(ip) { return range_has(rule, ip) }
+    let below = if rule.starts_with(".") { rule[1..].clone() } else { rule.clone() }
+    let domain = std.text.ascii_lower_str(below)
+    let name = std.text.ascii_lower_str(host)
+    domain != "" && (name == domain || name.ends_with(".${domain}"))
+}
+
+priv fn range_has(rule: str, ip: std.sys.IpAddr) -> bool {
+    let slash = rule.find("/") ?? rule.len()
+    let start = std.sys.IpAddr.parse(rule[0..slash]) catch { std.Malformed { .. } => return false }
+    let (a, b) = (octets(start), octets(ip))
+    if a.len() != b.len() { return false }
+    let bits = a.len() * 8
+    if slash < rule.len() {
+        bits = std.num.parse_u64(rule[slash + 1..]) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+        if bits > a.len() * 8 { return false }
+    }
+    for i in 0..bits { if bit(a, i) != bit(b, i) { return false } }
+    true
+}
+
+priv fn bit(bytes: Vec<u8>, i: u64) -> bool { (bytes[i / 8] >> (7 - i % 8).to_u8()) & 1 == 1 }
+
+priv fn octets(ip: std.sys.IpAddr) -> Vec<u8> {
+    match ip {
+        .V4(v4) => { let o = v4.octets(); [o[i] for i in 0..4] }
+        .V6(v6) => { let o = v6.octets(); [o[i] for i in 0..16] }
+    }
+}

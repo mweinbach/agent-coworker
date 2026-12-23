@@ -1,0 +1,66 @@
+/// Small helpers for JSON whose shape isn't fixed.
+namespace chat_completions
+
+fn text(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+fn flag(on: bool) -> std.json.Value { std.json.Value.Bool { value: on } }
+
+fn list(items: Vec<std.json.Value>) -> std.json.Value { std.json.Value.List { items: items.clone().items } }
+
+/// An object with these members.
+fn object(members: [(str, std.json.Value)]) -> std.json.Value {
+    let o = std.json.object()
+    for (key, value) in members { o.push(key, value) }
+    o.finish()
+}
+
+fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let std.json.Value.List { items } = v else { return [] }
+    [items[i].clone() for i in 0..items.len()]
+}
+
+/// The string at `key`, unless it's empty.
+fn text_at(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    let .Some(s) = x.as_str() else { return .None }
+    if s == "" { .None } else { .Some(s) }
+}
+
+fn count_at(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_u64()
+}
+
+/// The value at `key`, unless it's null.
+fn value_at(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    if x.is_null() { .None } else { .Some(x.to_owned()) }
+}
+
+/// Whether two values are equal, whatever the order of their keys.
+fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.List { items: xs }, .List { items: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() { if !same(xs[i], ys[i]) { return false } }
+            true
+        }
+        (.Object { keys, values }, .Object { keys: others, .. }) => {
+            if keys.len() != others.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(y) = b.get_view(keys[i]) else { return false }
+                if !same(values[i], y) { return false }
+            }
+            true
+        }
+        _ => a == b
+    }
+}
+
+fn same_or_missing(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => same(x, y)
+        (.None, .None) => true
+        _ => false
+    }
+}

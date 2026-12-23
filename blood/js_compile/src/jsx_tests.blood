@@ -278,3 +278,16 @@ test "track B JSX regressions: line terminators, trailing //, TSX generics, comm
     let deep_err = try { let _ = compile_ui(deep, true)?; false } catch { CompileError { .. } => true }
     assert deep_err
 }
+
+test "a method called with is a key, a with statement is refused" {
+    let out = unwrap_ok(render_ui_json("const o = { with() { return 4 }, a: 1 };\nconst p = { a: 1, with(x) { return x } };\n<span>{o.with() + p.with(5)}</span>"))
+    assert out.contains("[9]")
+    let bad = try { let _ = compile_ui("if (true) { with (Math) { max(1) } }\n<Text />", true)?; false } catch { CompileError { .. } => true }
+    assert bad
+}
+
+test "only a trailing comment adds a line" {
+    assert wrap_jsx_expr_parens("'https://x'") == "('https://x')"
+    let commented = wrap_jsx_expr_parens("a // why")
+    assert !commented.contains("//") && commented.ends_with(")")
+}

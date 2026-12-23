@@ -11,8 +11,14 @@ Workspace {
         "config",
         "storage",
         "inference",
+        "chat_completions",
+        "model_http",
+        "providers",
+        "live_turn",
         "windows_check",
         "vendor/psychoscript/blood/psychoscript",
         "pkg/*",
+        "pkg/http/tls",
+        "pkg/tls/io",
     ]
 }

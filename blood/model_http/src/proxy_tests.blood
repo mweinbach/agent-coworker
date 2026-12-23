@@ -1,0 +1,37 @@
+namespace model_http
+
+/// The proxy for `host`, as text.
+priv fn proxy_for(pairs: [(str, str)], host: str) -> str fails { std.Malformed } {
+    let settings = ProxySettings.from_env(std.sys.EnvMap.from(pairs)?)
+    match settings.for_host(host) {
+        .Some(p) => {
+            let login = "-"
+            if p.login is .Some(l) { login = l.expose().to_owned() }
+            "${p.scheme} ${p.host} ${p.port} ${login}"
+        }
+        .None => ""
+    }
+}
+
+test "which variable has the proxy" {
+    assert proxy_for([], "a.com")? == ""
+    assert proxy_for([("HTTPS_PROXY", "http://p.com:8080")], "a.com")? == "http p.com 8080 -"
+    assert proxy_for([("https_proxy", "p.com:8080")], "a.com")? == "http p.com 8080 -"
+    assert proxy_for([("ALL_PROXY", "http://p.com")], "a.com")? == "http p.com 80 -"
+    assert proxy_for([("HTTPS_PROXY", "http://p.com"), ("ALL_PROXY", "http://q.com")], "a.com")? == "http p.com 80 -"
+    assert proxy_for([("HTTPS_PROXY", ""), ("all_proxy", "socks5://[::1]")], "a.com")? == "socks5 ::1 1080 -"
+    assert proxy_for([("HTTP_PROXY", "http://p.com")], "a.com")? == ""
+    assert proxy_for([("HTTPS_PROXY", "ftp://p.com")], "a.com")? == ""
+    assert proxy_for([("HTTPS_PROXY", "http://me:p%40ss@p.com:1")], "a.com")? == "http p.com 1 Basic bWU6cEBzcw=="
+}
+
+test "hosts that go without the proxy" {
+    let rules = "b.com, .c.com,10.1.0.0/16 ,192.168.1.7,fd00::/8"
+    for (host, direct) in [
+        ("b.com", true), ("x.b.com", true), ("xb.com", false), ("B.COM", true), ("c.com", true), ("x.c.com", true), ("a.com", false),
+        ("10.1.2.3", true), ("10.2.2.3", false), ("192.168.1.7", true), ("192.168.1.8", false), ("[fd12::1]", true), ("[fe80::1]", false),
+    ] {
+        assert (proxy_for([("HTTPS_PROXY", "http://p.com"), ("NO_PROXY", rules.clone())], host)? == "") == direct
+    }
+    assert proxy_for([("HTTPS_PROXY", "http://p.com"), ("no_proxy", "*")], "a.com")? == ""
+}

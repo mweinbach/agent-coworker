@@ -56,12 +56,14 @@ pub fn CredentialCache.contains_key(c: CredentialCache, key: str) -> bool {
     false
 }
 
-/// Returns a cloned copy of cached credentials if present and still before
-/// `refresh_at_mono_ms`.
-pub fn CredentialCache.get(c: CredentialCache, key: str, mono_ms: i64) -> Option<Credentials> {
+/// Returns a cloned copy of cached credentials if they're still good by both clocks. The monotonic
+/// one can stand still while the computer sleeps, and the wall clock can be set back.
+pub fn CredentialCache.get(c: CredentialCache, key: str, now_ms: i64, mono_ms: i64) -> Option<Credentials> {
     for i in 0..c.entries.len() {
         if c.entries[i].key == key {
-            if mono_ms < c.entries[i].refresh_at_mono_ms {
+            let expires_soon = c.entries[i].credentials.has_expiry
+                && sat_sub_i64(c.entries[i].credentials.expires_at_ms, now_ms) <= CREDENTIALS_REFRESH_MARGIN_MS
+            if mono_ms < c.entries[i].refresh_at_mono_ms && !expires_soon {
                 return .Some(c.entries[i].credentials.clone_creds())
             }
             return .None
@@ -1128,7 +1130,7 @@ priv fn handle_sso_cache_content(
 ) -> StepKind {
     if from_lazy_read {
         s.cache_key = session_profile_cache_key(s, s.profile_name, s.target_region, true, content)
-        if cache.get(s.cache_key, s.mono_ms) is .Some(hit) {
+        if cache.get(s.cache_key, s.now_ms, s.mono_ms) is .Some(hit) {
             let cfg = BedrockAuthConfig.sigv4(
                 s.target_method_id,
                 s.target_source,
@@ -1219,7 +1221,7 @@ priv fn start_profile_resolution(
         }
         .None => session_profile_cache_key(s, target.profile_name, target.aws_region, false, "")
     }
-    if cache.get(key, s.mono_ms) is .Some(hit) {
+    if cache.get(key, s.now_ms, s.mono_ms) is .Some(hit) {
         plan.wipe()
         let cfg = BedrockAuthConfig.sigv4(
             target.method_id,
@@ -1325,7 +1327,7 @@ priv fn start_ambient_role_resolution(
     let sources = ambient_role_sources(s.env)
     if sources.is_empty() { return .None }
     let key = ambient_role_cache_key(s.env, aws_region)
-    if cache.get(key, s.mono_ms) is .Some(hit) {
+    if cache.get(key, s.now_ms, s.mono_ms) is .Some(hit) {
         let cfg = BedrockAuthConfig.sigv4("aws_default", source, aws_region, AuthMetaFlags { has_configured_region: has_configured_region, has_configured_profile: false }, move hit)
         return .Some(finish_resolved(mut s, move cfg))
     }

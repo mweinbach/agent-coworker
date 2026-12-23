@@ -990,7 +990,14 @@ test "refreshed now_ms on resume, monotonic cache on backward wall-clock jump, a
     assert (try cache.cache_credentials("min", Credentials.from_parts("A", "s", .None, .Some(-100)), std.i64.MAX, BASE_MONO_MS)).is_err()
     let max_c = cache.cache_credentials("max", Credentials.from_parts("A", "s", .None, .Some(std.i64.MAX)), -100, BASE_MONO_MS)?
     assert max_c.access_key_id == "A"
-    assert cache.get("max", BASE_MONO_MS).is_some()
+    assert cache.get("max", BASE_NOW_MS, BASE_MONO_MS).is_some()
+}
+
+test "cached credentials expire by the wall clock when the monotonic one stood still" {
+    let cache = CredentialCache.new()
+    let _ = cache.cache_credentials("k", Credentials.from_parts("A", "s", .None, .Some(BASE_NOW_MS + 600_000)), BASE_NOW_MS, BASE_MONO_MS)?
+    assert cache.get("k", BASE_NOW_MS, BASE_MONO_MS).is_some()
+    assert cache.get("k", BASE_NOW_MS + 3_600_000, BASE_MONO_MS).is_none()
 }
 
 test "dead-on-arrival credentials do not insert or evict live cache entries" {

@@ -54,5 +54,5 @@ test "the LM Studio address comes from settings, then the environment, and its k
     // An address outside `lmstudio` counts only without an `lmstudio` section.
     assert lmstudio_endpoint(none, json_map(r#"{"baseUrl":"http://a:1"}"#)?, .None).base_url == "http://a:1"
     assert lmstudio_endpoint(none, json_map(r#"{"baseUrl":"http://a:1","lmstudio":{}}"#)?, .None).base_url
-        == DEFAULT_LM_STUDIO_URL
+        == config_core.DEFAULT_LM_STUDIO_URL
 }

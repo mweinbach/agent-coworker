@@ -1,0 +1,12 @@
+/// `chat_completions`: makes requests in OpenAI's Chat Completions format and reads the streams that answer
+/// them. Requests, events and messages are the same as in the Rust build.
+///
+/// Different from Rust on purpose:
+/// - Nothing here sends anything or knows the time. [[AnswerReader.finish]] is given the new message's id and
+///   date.
+/// - The API key comes from the caller. The environment is not looked at.
+/// - A field of the wrong type in a stream counts as missing, for example `"choices": null`. In Rust it
+///   ends the step.
+/// - Normalized tool schemas aren't cached.
+/// - The lists of OpenCode models are gone, because only their own tests used them.
+namespace chat_completions

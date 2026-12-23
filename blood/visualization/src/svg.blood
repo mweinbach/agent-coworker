@@ -1294,17 +1294,11 @@ priv fn parse_svg_number(s: str) -> Option<f64> {
     .Some(res.value)
 }
 
-priv fn skip_comma_wsp_strict(s: str, from: u64) -> Option<u64> {
+/// Skips spaces and at most one comma. A comma at the very end is fine, as in Rust: models often write
+/// `points='0,0 10,10,'`.
+priv fn skip_comma_wsp(s: str, from: u64) -> u64 {
     let i = skip_ascii_ws(s, from)
-    if i < s.len() && s.byte(i) == ',' {
-        let after = skip_ascii_ws(s, i + 1)
-        if after >= s.len() {
-            return .None
-        }
-        .Some(after)
-    } else {
-        .Some(i)
-    }
+    if i < s.len() && s.byte(i) == ',' { skip_ascii_ws(s, i + 1) } else { i }
 }
 
 priv fn read_list_number(s: str, from: u64) -> Option<NumScan> {
@@ -1315,10 +1309,7 @@ priv fn read_list_number(s: str, from: u64) -> Option<NumScan> {
     if !std.f64.is_finite(res.value) {
         return .None
     }
-    let .Some(next) = skip_comma_wsp_strict(s, res.next) else {
-        return .None
-    }
-    .Some(NumScan { value: res.value, next })
+    .Some(NumScan { value: res.value, next: skip_comma_wsp(s, res.next) })
 }
 
 priv fn read_path_flag(s: str, from: u64) -> Option<FlagScan> {
@@ -1330,9 +1321,7 @@ priv fn read_path_flag(s: str, from: u64) -> Option<FlagScan> {
     if b != '0' && b != '1' {
         return .None
     }
-    let .Some(next) = skip_comma_wsp_strict(s, i + 1) else {
-        return .None
-    }
+    let next = skip_comma_wsp(s, i + 1)
     .Some(FlagScan { next })
 }
 

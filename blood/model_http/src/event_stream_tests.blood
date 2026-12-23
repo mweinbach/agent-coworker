@@ -1,0 +1,281 @@
+/// Tests against a server on this computer, over real sockets.
+namespace model_http
+
+/// What the server does with one connection.
+@derive(Eq)
+priv struct Play {
+    /// What it sends, with a pause before each piece.
+    pieces: Vec<str> = [],
+    pause_ms: i64 = 0,
+    /// How long it waits before it closes.
+    hold_ms: i64 = 0,
+}
+
+priv fn once(answer: str) -> Vec<Play> { [Play { pieces: [answer.clone()] }] }
+
+priv const STREAM_HEAD: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\r\n"
+
+/// Answers one connection for each of `plays` and returns the requests.
+priv fn serve(listener: std.os.Fd, plays: Vec<Play>) -> Vec<str> needs { std.sys.Net, std.tasks.Tasks } {
+    let requests: Vec<str> = []
+    for play in plays {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return requests }
+        requests.push(read_request(fd))
+        for piece in play.pieces {
+            std.tasks.sleep(std.time.millis(play.pause_ms)) ?? ()
+            std.sys.Net.send(fd, piece) ?? ()
+        }
+        std.tasks.sleep(std.time.millis(play.hold_ms)) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+    requests
+}
+
+/// The request with its body.
+priv fn read_request(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(got.view_of())
+        let head = text.find("\r\n\r\n") ?? text.len()
+        if head < text.len() {
+            let length: u64 = 0
+            for line in text[0..head].lines() {
+                let lower = std.text.ascii_lower_str(line)
+                if lower.starts_with("content-length:") { length = std.num.parse_u64(lower[15..].trim()) ?? 0 }
+            }
+            if text.len() >= head + 4 + length { return text }
+        }
+        if (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) == 0 { return text }
+    }
+}
+
+/// What came of a request: the data of the events, and the error if there was one.
+priv struct Outcome { events: Vec<str>, error: Option<inference.CallError>, requests: Vec<str> }
+
+/// Sends `post` to a server that does what `plays` say. In its URL and proxy `PORT` is the server's port.
+priv fn outcome_of(
+    plays: Vec<Play>, url: str, headers_timeout_ms: u64, proxy: str, on: std.sys.SocketAddr,
+) -> Outcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let listener = std.sys.Net.listen(on, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let headers: Map<str, str> = Map.new()
+    for (name, value) in [("Authorization", "Bearer k"), ("X-Bad\n", "1"), ("X-Also-Bad", "a\r\nb: c"), ("x-extra", "1")] { headers.insert(name.clone(), value.clone()) }
+    let post = Post {
+        url: url.replace("PORT", "${port}"), body: "{\"a\":\"ä\"}", headers_timeout_ms,
+        headers,
+        proxies: ProxySettings.from_env(std.sys.EnvMap.from([("HTTPS_PROXY", proxy.replace("PORT", "${port}"))])?),
+    }
+    let events: Vec<str> = []
+    scope {
+        let server = fork { serve(listener, plays) }
+        let error: Option<inference.CallError> = .None
+        provide { http.TlsNone } {
+            match (try EventStream.open(post)) {
+                .Err(e) => error = .Some(e)
+                .Ok(stream) => {
+                    loop {
+                        match (try stream.next()) {
+                            .Ok(.Some(e)) => events.push(e.data)
+                            .Ok(.None) => break
+                            .Err(e) => { error = .Some(e); break }
+                        }
+                    }
+                    stream.close()
+                }
+            }
+        }
+        Outcome { events, error, requests: server.join_ok() }
+    }
+}
+
+priv fn local() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(0) }
+
+priv const URL: str = "http://127.0.0.1:PORT/v1/chat?x=1"
+
+priv fn message_of(o: Outcome) -> str { if o.error is .Some(e) { e.message.clone() } else { "" } }
+
+priv fn kind_of(o: Outcome) -> Option<inference.CallErrorKind> { if o.error is .Some(e) { .Some(e.kind) } else { .None } }
+
+priv fn can_retry(o: Outcome) -> bool { if o.error is .Some(e) { e.can_retry() } else { false } }
+
+test "sends the request and reads the events" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let play = Play { pieces: [STREAM_HEAD, "data: one\n\nda", "ta: two\r\n", "\r\ndata: [DONE]\n\n"], pause_ms: 20 }
+        let o = outcome_of([play], URL, 5_000, "", local())?
+        assert message_of(o) == ""
+        assert o.events == ["one", "two", "[DONE]"]
+        let request = o.requests[0]
+        assert request.starts_with("POST /v1/chat?x=1 HTTP/1.1\r\n") && request.ends_with("\r\n\r\n{\"a\":\"ä\"}")
+        let lower = std.text.ascii_lower_str(request)
+        for want in ["authorization: bearer k\r\n", "accept: text/event-stream\r\n", "content-type: application/json", "content-length: 10\r\n", "x-extra: 1\r\n"] {
+            assert lower.contains(want)
+        }
+        assert !lower.contains("x-bad") && !lower.contains("x-also-bad") && !lower.contains("b: c")
+    }
+}
+
+test "a stream in chunks, and one that doesn't say what it is" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let chunked = outcome_of(once("HTTP/1.1 200 OK\r\nContent-Type: Text/Event-Stream\r\nTransfer-Encoding: chunked\r\n\r\n6\r\ndata: \r\n3\r\na\n\n\r\n0\r\n\r\n"), URL, 5_000, "", local())?
+        assert chunked.events == ["a"] && message_of(chunked) == ""
+        let unnamed = outcome_of(once("HTTP/1.1 200 OK\r\n\r\ndata: a\n\n"), URL, 5_000, "", local())?
+        assert unnamed.events == ["a"] && message_of(unnamed) == ""
+    }
+}
+
+test "the errors of providers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (status, body, message, code) in [
+            ("429 Too Many", "{\"error\":{\"message\":\"Slow down\",\"code\":\"rate_limit\",\"type\":\"t\"}}", "HTTP 429: Slow down", "rate_limit"),
+            ("429 Too Many", "{\"error\":{\"message\":\"Limit\",\"code\":null,\"details\":{\"error_code\":\"enforced_spend_limit_reached\"}}}", "HTTP 429: Limit", "enforced_spend_limit_reached"),
+            ("400 Bad", "{\"error\":\"nope\",\"code\":\" c \"}", "HTTP 400: nope", "c"),
+            ("500 Oh", "{\"message\":\"broke\"}", "HTTP 500: broke", ""),
+            ("502 Bad", " <html> ", "HTTP 502: <html>", ""),
+            ("503 Busy", "", "Provider HTTP 503", ""),
+        ] {
+            let o = outcome_of(once("HTTP/1.1 ${status}\r\nRetry-After: 7\r\nContent-Length: ${body.len()}\r\n\r\n${body}"), URL, 5_000, "", local())?
+            let .Some(e) = o.error else { assert false; return }
+            assert e.message == message
+            assert (e.code ?? "") == code
+            assert e.status == .Some(std.num.parse_u64(status[0..3])?.to_u16())
+            assert e.headers.get("retry-after")? == "7"
+        }
+    }
+}
+
+test "an answer that isn't a stream" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = outcome_of(once("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<p>Log in</p>"), URL, 5_000, "", local())?
+        assert message_of(o) == "Expected a text/event-stream response but got \"text/html\": HTTP 200: <p>Log in</p>"
+    }
+}
+
+test "only the start of a long error is read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let long = ""
+        for _ in 0..20_000 { long.push("0123456789") }
+        let o = outcome_of(once("HTTP/1.1 500 Oh\r\n\r\n${long}"), URL, 5_000, "", local())?
+        assert message_of(o).len() == "HTTP 500: ".len() + 64 * 1024
+    }
+}
+
+test "the time until the answer begins is limited, the time after it isn't" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let silent = outcome_of([Play { hold_ms: 300 }], URL, 100, "", local())?
+        assert message_of(silent) == "Provider response headers timed out after 100ms"
+        assert kind_of(silent) == .Some(.TimedOut)
+        let slow = outcome_of([Play { pieces: [STREAM_HEAD, "data: a\n\n", "data: b\n\n"], pause_ms: 80 }], URL, 150, "", local())?
+        assert slow.events == ["a", "b"] && message_of(slow) == ""
+    }
+}
+
+test "a broken stream passes, and so does a server that isn't there" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cut = outcome_of(once("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100\r\n\r\ndata: a\n\n"), URL, 5_000, "", local())?
+        assert cut.events == ["a"]
+        assert message_of(cut).starts_with("SSE stream decode error: ") && kind_of(cut) == .Some(.Passing)
+        provide { http.TlsNone } {
+            // Nothing listens on port 1.
+            let e = (try EventStream.open(Post { url: "http://127.0.0.1:1/", body: "{}", headers_timeout_ms: 5_000 }))
+            match e {
+                .Ok(s) => { s.close(); assert false }
+                .Err(why) => assert why.kind is .Passing && why.message.starts_with("Could not connect to 127.0.0.1:1: ")
+            }
+        }
+    }
+}
+
+test "redirects that keep the request are followed on the same server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let moved = Play { pieces: ["HTTP/1.1 307 Moved\r\nLocation: /v2/chat\r\nContent-Length: 0\r\n\r\n"] }
+        let o = outcome_of([moved, Play { pieces: [STREAM_HEAD, "data: a\n\n"] }], URL, 5_000, "", local())?
+        assert o.events == ["a"] && o.requests[1].starts_with("POST /v2/chat HTTP/1.1\r\n") && o.requests[1].ends_with("{\"a\":\"ä\"}")
+        let away = outcome_of(once("HTTP/1.1 307 Moved\r\nLocation: http://127.0.0.1:1/x\r\nContent-Length: 0\r\n\r\n"), URL, 5_000, "", local())?
+        assert message_of(away) == "Provider HTTP 307" && away.requests.len() == 1
+        let get = outcome_of(once("HTTP/1.1 302 Moved\r\nLocation: /v2/chat\r\nContent-Length: 0\r\n\r\n"), URL, 5_000, "", local())?
+        assert message_of(get) == "Provider HTTP 302"
+    }
+}
+
+test "IPv6, and an address that doesn't answer" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Dns.Memory } {
+        let six = outcome_of(once("${STREAM_HEAD}data: a\n\n"), "http://[::1]:PORT/", 5_000, "", std.sys.SocketAddr.localhost_v6(0))?
+        assert six.events == ["a"] && message_of(six) == ""
+        std.sys.DnsTable.set("localhost", ["::1", "127.0.0.1"])
+        let second = outcome_of(once("${STREAM_HEAD}data: a\n\n"), "http://localhost:PORT/", 5_000, "", local())?
+        assert second.events == ["a"] && message_of(second) == ""
+    }
+}
+
+test "HTTPS goes through the proxy" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // There is no TLS in these tests, so getting that far means the tunnel is open.
+        let open = outcome_of(once("HTTP/1.1 200 Connection established\r\nVia: x\r\n\r\n"), "https://a.test/v1", 5_000, "http://me:pw@127.0.0.1:PORT", local())?
+        assert open.requests == ["CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\nProxy-Authorization: Basic bWU6cHc=\r\n\r\n"]
+        assert message_of(open).starts_with("TLS error: ")
+        let login = outcome_of(once("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"), "https://a.test/v1", 5_000, "http://127.0.0.1:PORT", local())?
+        assert message_of(login).starts_with("The HTTP proxy wants a user name") && !can_retry(login)
+        let failed = outcome_of(once("HTTP/1.1 502 Bad Gateway\r\n\r\n"), "https://a.test:8443/v1", 5_000, "http://127.0.0.1:PORT", local())?
+        assert message_of(failed) == "The HTTP proxy could not connect to a.test:8443: HTTP/1.1 502 Bad Gateway" && can_retry(failed)
+        let socks = outcome_of([], "https://a.test/", 5_000, "socks5://127.0.0.1:PORT", local())?
+        assert message_of(socks) == "Can't use the socks5:// proxy from the environment. Only http:// proxies work."
+        // Our own computer is never reached through it.
+        let direct = outcome_of(once("${STREAM_HEAD}data: a\n\n"), URL, 5_000, "socks5://127.0.0.1:1", local())?
+        assert direct.events == ["a"]
+    }
+}
+
+test "cancelling ends the wait for an answer and for the next event" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for answer in ["", "${STREAM_HEAD}data: a\n\n"] {
+            let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let began = std.sys.Clock.now()
+            scope {
+                let server = fork { serve(listener, [Play { pieces: [answer.clone()], hold_ms: 1_000 }]) }
+                let kind = cut_off("http://127.0.0.1:${port}/", 100)
+                let ms = (std.sys.Clock.now() - began) / 1_000_000
+                assert kind is .Aborted
+                assert ms < 700
+                server.join_ok()
+            }
+        }
+    }
+}
+
+/// [[read_all]], cancelled after `ms`.
+priv fn cut_off(url: str, ms: i64) -> inference.CallErrorKind needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } {
+    let end: std.sync.Mutex<inference.CallErrorKind> = std.sync.Mutex.new(inference.CallErrorKind.Refused)
+    scope {
+        let token = std.tasks.scope_token()
+        let call = fork { note_end(url, end) }
+        let stop = fork { cancel_after(token, ms) }
+        call.join_ok()
+        stop.join_ok()
+    }
+    std.sync.Mutex.into_inner(move end)
+}
+
+priv fn note_end(url: str, end: std.sync.Mutex<inference.CallErrorKind>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let kind = read_all(url)
+    end.with { mut e => e = kind }
+}
+
+priv fn cancel_after(token: std.tasks.CancelToken, ms: i64) needs { std.tasks.Tasks } {
+    std.tasks.sleep(std.time.millis(ms)) ?? ()
+    token.cancel()
+}
+
+/// How reading everything from `url` ends.
+priv fn read_all(url: str) -> inference.CallErrorKind needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    provide { http.TlsNone } {
+        let stream = EventStream.open(Post { url: url.clone(), body: "{}", headers_timeout_ms: 5_000 }) catch { e => return e.kind }
+        defer stream.close()
+        loop {
+            let next = stream.next() catch { e => return e.kind }
+            if next is .None { return .Refused }
+        }
+    }
+}

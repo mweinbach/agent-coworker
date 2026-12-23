@@ -1,0 +1,26 @@
+namespace model_http
+
+priv fn problem_with(url: str) -> str {
+    let _ = check_endpoint(url) catch { e => return e.message.clone() }
+    ""
+}
+
+test "addresses that may get a key" {
+    for url in ["https://api.example.com/v1", " https://api.example.com \n", "http://localhost:1234/v1", "http://LOCALHOST", "http://127.0.0.1:8080", "http://[::1]:8080/v1"] {
+        assert problem_with(url) == ""
+    }
+    assert problem_with("  ") == "Provider endpoint URL must not be empty"
+    assert problem_with("https://a.com/\u{7}b") == "Provider endpoint URL must not contain control characters"
+    assert problem_with("https://") == "Invalid provider endpoint URL"
+    assert problem_with("https://user:pw@a.com") == "Provider endpoint URL must not include embedded credentials"
+    for url in ["http://a.com", "http://localhost.evil.com", "http://127.0.0.2", "http://10.0.0.1", "http://[::2]"] {
+        assert problem_with(url) == "Provider endpoint URL must use https:// (or http:// on localhost, 127.0.0.1, or ::1)"
+    }
+    assert problem_with("ftp://a.com") == "Provider endpoint URL must use https:// or http://"
+}
+
+test "redirects stay on the same server" {
+    let from = check_endpoint("https://a.com/v1/chat")?
+    let to = [redirect_target(from, l) for l in ["/v2/chat", "https://a.com:443/x", "https://b.com/x", "http://a.com/x", "https://a.com:444/x", "https://me@a.com/x"]]
+    assert [if t is .Some(u) { u.text.clone() } else { "" } for t in to] == ["https://a.com/v2/chat", "https://a.com/x", "", "", "", ""]
+}

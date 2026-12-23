@@ -855,9 +855,10 @@ function __harden() {
       }
     }
   } catch (_) {}
+  // Not Function.prototype or Error.prototype: a frozen prototype makes `err.name = ...` and
+  // `fn.toString = ...` throw on every instance.
   for (const obj of [
     Object.prototype,
-    fnProto,
     Array.prototype,
     String.prototype,
     Number.prototype,
@@ -868,7 +869,6 @@ function __harden() {
     Map.prototype,
     Set.prototype,
     Promise.prototype,
-    Error.prototype,
     Math,
     JSON,
   ]) {

@@ -12,7 +12,7 @@ You need Clang 16 or newer. Then run this from the repository root, and again wh
 blood/update.sh
 ```
 
-It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `regex` and `verify` packages from the same Blood release in `pkg/`. It also runs `config_core/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
+It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `http`, `regex`, `schedule`, `tls` and `verify` packages from the same Blood release in `pkg/`. It also runs `config_core/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
 
 On Linux, `clang` and `lld` must be the same major version. Clang 20 with lld 18 fails at link time with `Invalid attribute group entry` (pass `BLOOD_CC=clang-20` if `/usr/bin/clang` is older).
 
@@ -43,6 +43,10 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `config/` | `config` | `crates/cowork-config` | Done. Paths, settings, model overlays, file locks, JSON stores, models.dev disk cache, and `.agent` → `.cowork` migration |
 | `storage/` | `storage` | `crates/cowork-storage` | Done, except for tasks. Chats, snapshots, sections and journals in `sessions.db`, and memories in `memory.sqlite` |
 | `inference/` | `inference` | `crates/cowork-inference` | Done (`caps: [.Clock, .Random]`). Messages, stream events, partial JSON, prices, session costs, turn projector, continuations and retries |
+| `chat_completions/` | `chat_completions` | `crates/cowork-providers/src/chat_completions/` | Done (`caps: [.Clock, .Random]`). OpenAI's Chat Completions format, with the differences between the nine providers that speak it. No network |
+| `model_http/` | `model_http` | `crates/cowork-providers/src/sse.rs` | Done, except for reusing connections. Sends a request over HTTP or HTTPS, through a proxy if there is one, and reads the events of the answer |
+| `providers/` | `providers` | `crates/cowork-providers` | Started. One step with Together, Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen or Baseten |
+| `live_turn/` | `live_turn` | New | A tool to try a provider, described below |
 | `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package for the Linux → Windows `--emit ir` CI check |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |
 
@@ -79,6 +83,24 @@ COWORK_WRITE_INTEROP_FIXTURE=1 blood test config/src/interop_tests.blood
 ```sh
 COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-inference blood_
 ```
+
+## Test the providers against Rust
+
+`crates/cowork-providers/tests/integration/blood_interop.rs` saves sample requests, sample answers and what Rust makes of them in `crates/cowork-providers/tests/fixtures/interop`. `chat_completions/src/interop_tests.blood` goes through the same file. After you change that format in Rust, write it again and make Blood match. From `blood/`:
+
+```sh
+COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-providers --test integration blood_
+```
+
+## Try a provider for real
+
+This asks a model a question, gives it a tool that adds two numbers, and prints each event with its time. It takes the key from the provider's usual environment variable, such as `TOGETHER_API_KEY`, and costs whatever the provider charges:
+
+```sh
+blood run live_turn.main -- together moonshotai/Kimi-K2.5
+```
+
+Add a question of your own as a third argument. Set `COWORK_LIVE_BASE_URL` to send it to another address, such as a model server on your own computer.
 
 ## Change the built-in settings, providers or models.dev catalog
 

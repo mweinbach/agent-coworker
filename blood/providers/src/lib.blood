@@ -1,0 +1,18 @@
+/// `providers`: [[step]] asks a model for one answer.
+///
+/// So far it has the providers that speak OpenAI's Chat Completions: Together, Fireworks, Firepass, NVIDIA,
+/// MiniMax, LM Studio, OpenCode Go, OpenCode Zen and Baseten.
+///
+/// Different from Rust on purpose: a key that can't be in a header fails with a message that doesn't come
+/// from a library.
+namespace providers
+
+/// Asks `spec`'s model for one answer. Its events go to `inference.StreamOutput` as they come in.
+///
+/// `request.api_key` has to be there already if the provider needs one.
+pub fn step(spec: config_core.ProviderSpec, request: inference.StepRequest, proxies: model_http.ProxySettings) -> inference.StepResult
+    needs { inference.StreamOutput, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { inference.CallError } {
+    if chat_completions.Quirks.of(spec.id) is .Some(quirks) { return chat_step(spec, quirks, request, proxies)? }
+    fail inference.CallError { message: "The Blood build has no ${spec.display_name} yet." }
+}

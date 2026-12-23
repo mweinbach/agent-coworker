@@ -722,17 +722,19 @@ priv fn rewrite_enum_expr_refs(
         let t = toks[i]
         let k = t.kind
         if k == TK_LBRACE || k == TK_LPAREN || k == TK_LBRACKET || k == TK_TMPL_HEAD {
-            delim.push(if k == TK_TMPL_HEAD { TK_LBRACE } else { k })
+            delim.push(k)
         } else if (k == TK_RBRACE || k == TK_RPAREN || k == TK_RBRACKET || k == TK_TMPL_TAIL) && delim.len() > 0 {
             let _ = delim.pop() catch { NotFound { .. } => 0u8 }
         } else if k == TK_IDENT {
             let after_dot = i > lo && (toks[i - 1].kind == TK_DOT || toks[i - 1].kind == TK_QDOT)
             let before_colon = i + 1 < hi && toks[i + 1].kind == TK_COLON
             let in_brace = delim.len() > 0 && delim[delim.len() - 1] == TK_LBRACE
-            let is_obj_key = before_colon && in_brace && i > lo && (toks[i - 1].kind == TK_LBRACE || toks[i - 1].kind == TK_COMMA)
+            let starts_member = in_brace && i > lo && (toks[i - 1].kind == TK_LBRACE || toks[i - 1].kind == TK_COMMA)
+            let is_shorthand = starts_member && i + 1 < hi && (toks[i + 1].kind == TK_COMMA || toks[i + 1].kind == TK_RBRACE)
             let word = tok_text(src, t).clone()
-            if !after_dot && !is_obj_key && env.contains(word) {
-                edits.push(Edit { start: t.start - base, end: t.end - base, text: "${enum_name}[${js_quote(word)}]" })
+            if !after_dot && !(starts_member && before_colon) && env.contains(word) {
+                let name = if is_shorthand { "${word}: " } else { "" }
+                edits.push(Edit { start: t.start - base, end: t.end - base, text: "${name}${enum_name}[${js_quote(word)}]" })
             }
         }
         i += 1

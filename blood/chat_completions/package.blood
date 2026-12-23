@@ -1,0 +1,17 @@
+/// `chat_completions`: OpenAI's Chat Completions format, which nine of our providers speak, ported from
+/// `crates/cowork-providers/src/chat_completions`.
+///
+/// Pure code. It makes the request and reads the answer, and `model_http` carries both. The `caps` are only
+/// there because `inference` declares them. No function here needs any.
+Package {
+    name: "chat_completions"
+    src: "src"
+    caps: [.Clock, .Random]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "config_core" }
+        Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "protocol" }
+        Dep { name: "wire" }
+    ]
+}

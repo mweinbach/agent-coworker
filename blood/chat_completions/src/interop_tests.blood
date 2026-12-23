@@ -1,0 +1,144 @@
+/// Rust and Blood must do the same with the same input. `fixtures/interop/chat_completions.json` in
+/// `crates/cowork-providers/tests` has the inputs and what Rust makes of them, see `blood_interop.rs` there.
+namespace chat_completions
+
+/// The cases under `name`. There must be some.
+priv fn cases(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let file = "../crates/cowork-providers/tests/fixtures/interop/chat_completions.json"
+    let path = if std.sys.Fs.exists(file)? { file } else { "../${file}" }
+    let out = items_of(std.json.Value.parse(std.sys.Fs.read_text(path)?)?.get(name)?)
+    assert out.len() > 0
+    out
+}
+
+priv fn get(v: std.json.Value, key: str) -> std.json.Value { member(v, key) ?? std.json.Value.Null }
+
+priv fn str_in(v: std.json.Value, key: str) -> str { get(v, key).as_str() ?? "" }
+
+priv fn json_of<T: wire.Json>(v: T) -> std.json.Value { std.json.Value.parse(wire.encode<T>(v)) catch { std.json.Bad { .. } => std.json.Value.Null } }
+
+/// The value with every number written the same way, so that `1` is `1.0`.
+priv fn plain(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => list([plain(items[i]) for i in 0..items.len()])
+        .Object { keys, values } => {
+            let o = std.json.object()
+            for i in 0..keys.len() { o.push(keys[i], plain(values[i])) }
+            o.finish()
+        }
+        _ => if v.as_f64() is .Some(n) { std.json.Value.from_f64(n) } else { v.clone() }
+    }
+}
+
+/// Fails with both values if they differ.
+priv fn check_same(what: str, blood: std.json.Value, rust: std.json.Value) {
+    let (b, r) = (plain(blood), plain(rust))
+    if !same(b, r) { dbg("${what}\nblood: ${b.encode()}\nrust:  ${r.encode()}") }
+    assert same(b, r)
+}
+
+priv fn quirks_in(v: std.json.Value) -> Quirks fails { NotFound } {
+    let provider = protocol.ProviderId.parse(str_in(v, "provider")) ?? { fail NotFound {} }
+    Quirks.of(provider) ?? { fail NotFound {} }
+}
+
+priv fn tools_in(v: std.json.Value) -> Vec<inference.ToolDefinition> fails { wire.Invalid } {
+    [wire.decode<inference.ToolDefinition>(t)? for t in items_of(get(v, "tools"))]
+}
+
+test "requests" {
+    provide { std.sys.Host } {
+        for c in cases("requests")? {
+            let input = get(c, "input")
+            let request = inference.StepRequest {
+                model: str_in(c, "model"), turn_id: "t1", system_prompt: str_in(input, "system"),
+                messages: [wire.decode<inference.Message>(m)? for m in items_of(get(input, "messages"))],
+                tools: tools_in(input)?, options: config_core.object_of(get(input, "options")) ?? Map.new(),
+            }
+            check_same("${str_in(c, "provider")} ${request.model} ${input.encode()}", body(quirks_in(c)?, request, str_in(c, "url")), get(c, "body"))
+        }
+    }
+}
+
+test "tool schemas" {
+    provide { std.sys.Host } {
+        for c in cases("tools")? {
+            let tools = tools_in(c)?
+            for name in ["together", "fireworks"] {
+                let quirks = quirks_in(object([("provider", text(name))]))?
+                let rust = items_of(get(c, name))
+                let blood = accepted_tools(quirks, tools)
+                assert blood.len() == rust.len()
+                for i in 0..rust.len() { check_same("${name} ${tools[i].parameters.encode()}", blood[i].parameters, rust[i]) }
+            }
+        }
+    }
+}
+
+test "arguments that are null" {
+    provide { std.sys.Host } {
+        for c in cases("nullArguments")? {
+            let kept = without_nulls(config_core.object_of(get(c, "arguments")) ?? Map.new(), get(c, "schema"))
+            check_same(get(c, "schema").encode(), config_core.object_value(kept), get(c, "kept"))
+        }
+    }
+}
+
+test "thinking inside the text" {
+    provide { std.sys.Host } {
+        for c in cases("thinkTags")? {
+            let tags = ThinkTags.new()
+            let splits = [tags.add(p.as_str() ?? "") for p in items_of(get(c, "pieces"))]
+            splits.push(tags.finish())
+            check_same(get(c, "pieces").encode(), list([list([text(s.thinking), text(s.text)]) for s in splits]), get(c, "splits"))
+        }
+    }
+}
+
+priv fn event_json(e: inference.StreamEvent) -> std.json.Value {
+    match e {
+        .TextStart { block_index, .. } => object([("type", text("text_start")), ("block_index", std.json.Value.from_u64(block_index))])
+        .TextDelta { block_index, delta, .. } => object([("type", text("text_delta")), ("block_index", std.json.Value.from_u64(block_index)), ("delta", text(delta))])
+        .TextEnd { block_index, text: all, .. } => object([("type", text("text_end")), ("block_index", std.json.Value.from_u64(block_index)), ("text", text(all))])
+        .ThinkingStart { stream_id, .. } => object([("type", text("thinking_start")), ("stream_id", text(stream_id)), ("mode", text("reasoning"))])
+        .ThinkingDelta { stream_id, delta, .. } => object([
+            ("type", text("thinking_delta")), ("stream_id", text(stream_id)), ("mode", text("reasoning")), ("delta", text(delta)),
+        ])
+        .ThinkingEnd { stream_id, text: all, .. } => object([
+            ("type", text("thinking_end")), ("stream_id", text(stream_id)), ("mode", text("reasoning")), ("text", text(all)),
+        ])
+        .ToolCallStart { key, name, .. } => object([("type", text("tool_call_start")), ("key", text(key)), ("name", text(name))])
+        .ToolCallDelta { key, name, delta } => object([("type", text("tool_call_delta")), ("key", text(key)), ("name", text(name)), ("delta", text(delta))])
+        .ToolCallEnd { key, name, arguments, .. } => object([
+            ("type", text("tool_call_end")), ("key", text(key)), ("name", text(name)), ("arguments", config_core.object_value(arguments.clone() ?? Map.new())),
+        ])
+        _ => std.json.Value.Null
+    }
+}
+
+test "streams" {
+    provide { std.sys.Host } {
+        for c in cases("streams")? {
+            let frames = items_of(get(c, "frames"))
+            let r = AnswerReader.new(quirks_in(c)?, inference.StepRequest { model: "m", turn_id: "t1", tools: tools_in(c)? })
+            let events: Vec<inference.StreamEvent> = []
+            let read: Result<inference.StepResult, inference.CallError> = try {
+                for f in frames { if r.add(f.as_str() ?? "", mut events)? { break } }
+                r.finish("msg-1", "2026-12-01T00:00:00Z", mut events)?
+            }
+            let end = match read {
+                .Ok(result) => object([("message", json_of<inference.Message>(result.message)), ("usage", json_of<protocol.TurnUsage>(result.usage))])
+                .Err(e) => {
+                    let unreadable = "Failed to decode Chat Completions SSE chunk: "
+                    object([
+                        ("error", text(if e.message.starts_with(unreadable) { unreadable } else { e.message })),
+                        ("code", if e.code is .Some(code) { text(code) } else { std.json.Value.Null }), ("retry", flag(e.can_retry())),
+                    ])
+                }
+            }
+            let what = "${str_in(c, "provider")} ${get(c, "frames").encode()}"
+            check_same(what, list([event_json(e) for e in events]), get(c, "events"))
+            check_same(what, end, get(c, "end"))
+        }
+    }
+}

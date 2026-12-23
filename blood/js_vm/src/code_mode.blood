@@ -948,6 +948,8 @@ priv const CM_BRIDGE_JS_BODY: str = r#"
       _fnCall.call(_setAdd, noThen, v);
     }
     if (typeof v === "function") return v;
+    // A Date has no keys of its own, so a copy would be `{}`. JSON.stringify asks its `toJSON`.
+    if (typeof v.toJSON === "function") return v;
     if (_fnCall.call(_mapHas, done, v)) return _fnCall.call(_mapGet, done, v);
     if (_isArray(v)) {
       const out = [];

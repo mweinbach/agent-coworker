@@ -519,7 +519,7 @@ priv fn observability_of(t: Tiers) -> Observability {
     let own = section(t.project, "observability") ?? Map.new()
     let trusted = section(t.inherited, "observability") ?? Map.new()
     let labels = [own.clone(), trusted.clone()]
-    let base_url = without_end_slashes(
+    let base_url = config_core.without_end_slashes(
         env_text(t.env, "LANGFUSE_BASE_URL") ?? text_at_full(trusted, "baseUrl") ?? "https://cloud.langfuse.com")
     let traces_url = "${base_url}/api/public/otel/v1/traces"
     if network_telemetry_disabled(t.env) {

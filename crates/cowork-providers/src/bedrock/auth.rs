@@ -190,8 +190,16 @@ struct CachedProfileCredentials {
     credentials: ProfileCredentials,
     /// Refresh after this instant (expiration minus a safety margin).
     refresh_at: Instant,
+    /// The same moment on the wall clock, because `Instant` can stand still while the computer sleeps.
+    refresh_at_wall: Option<SystemTime>,
     /// Insertion instant for oldest-first eviction when the cache reaches capacity.
     inserted_at: Instant,
+}
+
+impl CachedProfileCredentials {
+    fn is_fresh(&self, now: Instant, wall: SystemTime) -> bool {
+        now < self.refresh_at && self.refresh_at_wall.is_none_or(|at| wall < at)
+    }
 }
 
 /// Maximum entries retained in [`PROFILE_CREDENTIALS_CACHE`] so edited `~/.aws` files do not
@@ -335,7 +343,7 @@ fn resolve_profile_credentials(
         aws_profile_files_fingerprint(homedir)
     );
     if let Some(hit) = PROFILE_CREDENTIALS_CACHE.lock().get(&key)
-        && Instant::now() < hit.refresh_at
+        && hit.is_fresh(Instant::now(), SystemTime::now())
     {
         return Ok(hit.credentials.clone());
     }
@@ -377,6 +385,9 @@ fn cache_resolved_credentials(
         CachedProfileCredentials {
             credentials: resolved.clone(),
             refresh_at,
+            refresh_at_wall: credentials
+                .expiry()
+                .and_then(|at| at.checked_sub(PROFILE_CREDENTIALS_REFRESH_MARGIN)),
             inserted_at: now,
         },
         now,
@@ -962,7 +973,7 @@ fn resolve_ambient_role_credentials(
     }
     let cache_key = format!("\0ambient-role\0{sts_region}\0{:x}", hasher.finish());
     if let Some(hit) = PROFILE_CREDENTIALS_CACHE.lock().get(&cache_key)
-        && Instant::now() < hit.refresh_at
+        && hit.is_fresh(Instant::now(), SystemTime::now())
     {
         return Ok(Some(hit.credentials.clone()));
     }
@@ -1531,6 +1542,7 @@ mod tests {
             CachedProfileCredentials {
                 credentials: dummy_creds("expired"),
                 refresh_at: base - Duration::from_secs(1),
+                refresh_at_wall: None,
                 inserted_at: base - Duration::from_secs(60),
             },
         );
@@ -1543,6 +1555,7 @@ mod tests {
                 CachedProfileCredentials {
                     credentials: dummy_creds(&format!("k{i}")),
                     refresh_at: base + Duration::from_secs(600),
+                    refresh_at_wall: None,
                     inserted_at,
                 },
                 base,
@@ -1558,6 +1571,7 @@ mod tests {
             CachedProfileCredentials {
                 credentials: dummy_creds("overflow"),
                 refresh_at: base + Duration::from_secs(600),
+                refresh_at_wall: None,
                 inserted_at: base + Duration::from_secs(10),
             },
             base,
@@ -1566,6 +1580,26 @@ mod tests {
         assert!(!cache.contains_key("k0"));
         assert!(cache.contains_key("k1"));
         assert!(cache.contains_key("overflow"));
+    }
+
+    #[test]
+    fn cached_credentials_expire_on_either_clock() {
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let cached = CachedProfileCredentials {
+            credentials: dummy_creds("slept"),
+            refresh_at: now + Duration::from_secs(600),
+            refresh_at_wall: Some(wall + Duration::from_secs(600)),
+            inserted_at: now,
+        };
+        assert!(cached.is_fresh(now, wall));
+        // The computer slept for an hour, which `Instant` did not count.
+        assert!(!cached.is_fresh(now, wall + Duration::from_secs(3600)));
+        // The wall clock was set back, but the time still passed.
+        assert!(!cached.is_fresh(
+            now + Duration::from_secs(601),
+            wall - Duration::from_secs(3600)
+        ));
     }
 
     #[test]

@@ -1,4 +1,5 @@
-/// Umbrella entry keeping every first-party Blood package reachable for Windows IR emission.
+/// Umbrella entry keeping every first-party Blood package reachable for Windows IR emission. A build only
+/// compiles what `main` can reach, so each package's biggest entry points are called here.
 namespace windows_check
 
 pub fn main() -> u8 {
@@ -8,11 +9,11 @@ pub fn main() -> u8 {
             let _ = wire.Format.DateTime.describe()
             let _ = protocol.WEBSOCKET_PROTOCOL_VERSION
             let _ = protocol_schema.run_cli(args.view_of())
-            let _ = js_compile.sha256_hex("ok")
+            check_js()
+            check_visualization()
+            check_aws()
             let journal = try js_vm.WorkflowJournal.open(js_vm.WorkflowJournalOpenOptions { project_cowork_dir: "c", run_id: "wf_1" })
             if journal.is_err() { return 1 }
-            let _ = visualization.svg_markup_hash("<svg/>")
-            let _ = aws_auth.CredentialCache.new()
             let specs: Option<config_core.ProviderSpecs> = try config_core.ProviderSpecs.bundled()
             if specs.is_none() { return 1 }
             let wrote = try config.write_text_atomic("p", "t", .None)
@@ -24,8 +25,81 @@ pub fn main() -> u8 {
                 .Some(db) => storage.SessionDb.close(move db)
                 .None => return 1
             }
-            let _ = inference.format_cost(1.0)
+            provide { std.tasks.PoolTasks } {
+                check_inference()
+                if specs is .Some(all) { check_providers(all) }
+            }
         }
     }
     0
+}
+
+/// Only that the call compiles matters here, not what comes of it.
+priv fn reached<T, E>(_result: Result<T, E>) {}
+
+priv layer NoTools: js_vm.CodeModeCatalog {
+    fn search_with_options(_params: std.json.Value) -> Result<std.json.Value, str> { .Err("no") }
+    fn call(_name: str, _arguments: std.json.Value) -> Result<std.json.Value, str> { .Err("no") }
+    fn tool_names() -> Vec<str> { [] }
+    fn string_parameter(_name: str) -> Option<str> { .None }
+    fn is_cancelled() -> bool { false }
+}
+
+priv layer NoBridge: js_vm.WorkflowVmBridge {
+    fn on_meta(_meta: js_vm.WorkflowMeta) fails { js_vm.WorkflowBridgeError } {}
+    fn on_phase(_title: str) fails { js_vm.WorkflowBridgeError } {}
+    fn on_log(_message: str) {}
+    fn run_agent(_raw_payload: str) -> js_vm.WorkflowAgentBridgeReply { js_vm.WorkflowAgentBridgeReply { ok: false } }
+}
+
+priv fn check_js() needs { std.sys.Clock } {
+    let _ = js_compile.compile_workflow_source("export const meta = {}")
+    reached(try js_vm.inspect_workflow_source("export const meta = {}", 1_000))
+    provide { NoTools, js_vm.CodeModeCallEventSink.Ignore, NoBridge } {
+        reached(try js_vm.execute_code_mode("return 1", js_vm.CodeModeOptions.default()))
+        reached(try js_vm.execute_workflow_module(js_vm.WorkflowVmRunOptions { js: "" }))
+    }
+}
+
+priv fn check_visualization() needs { std.sys.Clock } {
+    reached(try visualization.validate_svg("<svg/>"))
+    let program = try js_compile.compile_ui("<Text />", true)
+    if program is .Ok(p) {
+        let cache: Map<str, visualization.RenderedSvg> = Map.new()
+        let guard = visualization.RunawayGuard.new()
+        provide { visualization.SvgRasterizer.Unavailable } {
+            reached(try visualization.evaluate_with_guard(
+                p, protocol.genui.UiStateSnapshot {}, protocol.genui.UiTheme.light_default(), 400.0, .None, mut cache, mut guard,
+            ))
+        }
+    }
+}
+
+priv fn check_aws() {
+    let cache = aws_auth.CredentialCache.new()
+    let session = aws_auth.ResolveSession.new(aws_auth.ResolveInput { now_ms: 1, mono_ms: 1 })
+    let _ = session.start(mut cache)
+    let _ = session.resume_http_error("no", false, 1, 1, mut cache)
+}
+
+priv fn check_inference() needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let _ = inference.format_cost(1.0)
+    let _ = inference.partial_json("{")
+    let projector = inference.TurnProjector.new("t", "u")
+    let _ = projector.add(inference.StreamEvent.TextDelta { block_index: 0, delta: "a" })
+    provide { NoStream } {
+        reached(try inference.run_step<str>(inference.RequestPolicy {}) { _n, _gate => .Err(inference.CallError.aborted()) })
+    }
+}
+
+/// Reaches `chat_completions` and `model_http` too.
+priv fn check_providers(specs: config_core.ProviderSpecs) needs { std.sys.Host, std.tasks.Tasks } {
+    let request = inference.StepRequest { model: "m", turn_id: "t" }
+    provide { NoStream } {
+        reached(try providers.step(specs.of(.Lmstudio), request, model_http.ProxySettings.from_env(std.sys.Env.snapshot())))
+    }
+}
+
+priv layer NoStream: inference.StreamOutput {
+    fn send(_event: inference.StreamEvent) {}
 }

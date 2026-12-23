@@ -1,0 +1,120 @@
+/// Takes thinking out of text that has it between `<think>` tags.
+namespace chat_completions
+
+/// The longest rest of a tag to wait for. A model may also just write about `<think`.
+priv const MAX_TAG_REST: u64 = 256
+
+pub struct ThinkTags {
+    priv inside: bool = false,
+    /// The start of what may become a tag.
+    priv pending: str = "",
+}
+
+@derive(Eq, Show)
+pub struct ThinkSplit {
+    pub thinking: str = "",
+    pub text: str = "",
+}
+
+pub fn ThinkTags.new() -> ThinkTags { ThinkTags {} }
+
+priv fn ThinkSplit.push(mut s: ThinkSplit, inside: bool, piece: str) {
+    if inside { s.thinking.push(piece) } else { s.text.push(piece) }
+}
+
+/// Splits the next piece. A tag that is still incomplete is held back.
+pub fn ThinkTags.add(mut t: ThinkTags, piece: str) -> ThinkSplit {
+    let out = ThinkSplit {}
+    let all = std.mem.take(mut t.pending)
+    all.push(piece)
+    let at: u64 = 0
+    while at < all.len() {
+        let lt = all.find_from("<", at) ?? all.len()
+        out.push(t.inside, all[at..lt])
+        at = lt
+        if at == all.len() { break }
+        match if t.inside { close_tag(all, at) } else { open_tag(all, at) } {
+            .Yes { end } => {
+                t.inside = !t.inside
+                at = end
+            }
+            .Maybe => {
+                t.pending = all[at..].clone()
+                break
+            }
+            .No => {
+                out.push(t.inside, "<")
+                at += 1
+            }
+        }
+    }
+    out
+}
+
+/// What was held back, now that nothing more comes.
+pub fn ThinkTags.finish(mut t: ThinkTags) -> ThinkSplit {
+    let out = ThinkSplit {}
+    out.push(t.inside, std.mem.take(mut t.pending))
+    out
+}
+
+@derive(Copy)
+priv enum Tag {
+    Yes { end: u64 },
+    /// It may still become one.
+    Maybe,
+    No,
+}
+
+/// Where `name` ends in `s` from `at`, in capitals or not.
+priv fn after_name(s: str, at: u64, name: str) -> Tag {
+    for i in 0..name.len() {
+        if at + i == s.len() { return .Maybe }
+        if std.text.ascii_lower(s.byte(at + i)) != name.byte(i) { return .No }
+    }
+    .Yes { end: at + name.len() }
+}
+
+priv fn close_tag(s: str, at: u64) -> Tag {
+    let name = after_name(s, at, "</think")
+    let .Yes { end } = name else { return name }
+    let next = std.text.skip_bytes(s, end) { c => is_space(c) }
+    if next - end > MAX_TAG_REST { return .No }
+    if next == s.len() { return .Maybe }
+    if s.byte(next) == '>' { .Yes { end: next + 1 } } else { .No }
+}
+
+@derive(Copy)
+priv enum TagPart { Space, Name, BeforeEquals, AfterEquals, Quoted { quote: u8 }, AfterQuote }
+
+/// A tag may have attributes with quoted values and nothing else, so `<think about it, a > b` isn't one, and
+/// neither is `<thinker>`.
+priv fn open_tag(s: str, at: u64) -> Tag {
+    let name = after_name(s, at, "<think")
+    let .Yes { end } = name else { return name }
+    if end == s.len() { return .Maybe }
+    if s.byte(end) == '>' { return .Yes { end: end + 1 } }
+    if !is_space(s.byte(end)) { return .No }
+    let part: TagPart = .Space
+    for i in end..s.len() {
+        if i - end >= MAX_TAG_REST { return .No }
+        let c = s.byte(i)
+        part = match part {
+            .Space | .AfterQuote if c == '>' => return .Yes { end: i + 1 }
+            .Space | .AfterQuote if is_space(c) => .Space
+            .Space if is_letter(c) || c == '_' || c == ':' => .Name
+            .Name if is_letter(c) || (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '.' || c == '-' => .Name
+            .Name | .BeforeEquals if is_space(c) => .BeforeEquals
+            .Name | .BeforeEquals if c == '=' => .AfterEquals
+            .AfterEquals if is_space(c) => .AfterEquals
+            .AfterEquals if c == '"' || c == '\'' => .Quoted { quote: c }
+            .Quoted { quote } => if c == quote { .AfterQuote } else { .Quoted { quote } }
+            _ => return .No
+        }
+    }
+    .Maybe
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 }
+
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }

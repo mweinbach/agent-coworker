@@ -1,0 +1,131 @@
+/// Whole steps against a server on this computer.
+namespace providers
+
+/// Keeps what was sent, a word for each event.
+priv layer Kept(move sent: std.sync.Shared<std.sync.Mutex<Vec<str>>>): inference.StreamOutput {
+    defer let_go(move sent)
+
+    fn send(event: inference.StreamEvent) {
+        let word = match event {
+            .TextDelta { delta, .. } => "text ${delta}"
+            .TextEnd { text, .. } => "all ${text}"
+            .ToolCallStart { name, .. } => "call ${name}"
+            .ToolCallEnd { arguments, .. } => "with ${config_core.object_value(arguments ?? Map.new()).encode()}"
+            _ => return
+        }
+        sent.with_mutex { mut all => all.push(word) }
+    }
+}
+
+priv fn let_go(move sent: std.sync.Shared<std.sync.Mutex<Vec<str>>>) { std.sync.Shared.release_mutex(move sent) }
+
+/// Answers one connection for each of `answers` and returns the requests.
+priv fn serve(listener: std.os.Fd, answers: Vec<str>) -> Vec<str> needs { std.sys.Net } {
+    let requests: Vec<str> = []
+    for answer in answers {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return requests }
+        requests.push(read_request(fd))
+        std.sys.Net.send(fd, answer) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+    requests
+}
+
+/// The request with its body, which is JSON.
+priv fn read_request(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(got.view_of())
+        let head = text.find("\r\n\r\n") ?? text.len()
+        if head < text.len() && (try std.json.Value.parse(text[head + 4..])).is_ok() { return text }
+        if (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) == 0 { return text }
+    }
+}
+
+priv struct Outcome { result: Result<inference.StepResult, inference.CallError>, sent: Vec<str>, requests: Vec<str> }
+
+/// Asks `provider`, whose server gives `answers`.
+priv fn outcome_of(provider: protocol.ProviderId, key: Option<str>, answers: Vec<str>) -> Outcome
+    needs { std.sys.Host, std.tasks.Tasks }
+    fails { std.sys.IoError, wire.Invalid, std.json.Bad } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let specs = config_core.ProviderSpecs.bundled()?
+    let request = inference.StepRequest {
+        model: "m", turn_id: "t", api_key: key.clone(), base_url: .Some("http://127.0.0.1:${port}/v1"),
+        policy: inference.RequestPolicy { base_delay_ms: 1, max_attempts: 2 },
+    }
+    let sent = std.sync.Shared.new_mutex<Vec<str>>([])
+    let (result, requests) = scope {
+        let server = fork { serve(listener, answers) }
+        let result = provide { Kept(sent.share()) } { try step(specs.of(provider), request, model_http.ProxySettings.none()) }
+        (result, server.join_ok())
+    }
+    let all = sent.with_mutex { mut all => std.mem.take(mut all) }
+    let_go(move sent)
+    Outcome { result, sent: all, requests }
+}
+
+priv const HEAD: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+
+/// A stream of `deltas`, which are JSON, up to `reason`.
+priv fn stream_of(deltas: Vec<str>, reason: str) -> str {
+    let all = HEAD.clone()
+    for d in deltas { all.push("data: {\"choices\":[{\"index\":0,\"delta\":${d}}]}\n\n") }
+    "${all}data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"${reason}\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\ndata: [DONE]\n\n"
+}
+
+priv const HI: str = "{\"content\":\"Hi\"}"
+
+priv const BUSY: str = "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n"
+
+priv fn error_of(o: Outcome) -> str { if o.result is .Err(e) { e.message.clone() } else { "" } }
+
+test "a step sends its events and returns the message" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let call = "{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"add\",\"arguments\":\"{\\\"a\\\":1}\"}}]}"
+        let o = outcome_of(.Together, .Some(" k "), [stream_of([HI, "{\"content\":\" you\"}", call], "tool_calls")])?
+        let .Ok(r) = o.result else { assert error_of(o) == ""; return }
+        assert o.sent == ["text Hi", "text  you", "all Hi you", "call add", "with {\"a\":1}"]
+        assert r.message.role is .Assistant
+        assert r.message.id.starts_with("msg-") && r.message.id.len() == 40
+        assert r.message.content.len() == 2
+        assert r.usage.total_tokens == 5
+        assert o.requests.len() == 1
+        assert o.requests[0].starts_with("POST /v1/chat/completions HTTP/1.1\r\n")
+        assert std.text.ascii_lower_str(o.requests[0]).contains("authorization: bearer k\r\n")
+    }
+}
+
+test "keys" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert error_of(outcome_of(.Together, .None, [])?) == "Missing API key for provider together."
+        assert error_of(outcome_of(.Together, .Some("  "), [])?) == "Missing API key for provider together."
+        // The key itself is in no message.
+        assert error_of(outcome_of(.Together, .Some("a\nb"), [])?) == "The API key for provider together has characters that no key can have."
+        let without = outcome_of(.Lmstudio, .None, [stream_of([HI], "stop")])?
+        assert error_of(without) == ""
+        assert !std.text.ascii_lower_str(without.requests[0]).contains("authorization:")
+        let baseten = outcome_of(.Baseten, .Some("k"), [stream_of([HI], "stop")])?
+        assert std.text.ascii_lower_str(baseten.requests[0]).contains("authorization: api-key k\r\n")
+    }
+}
+
+test "tries again until something was shown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let busy_once = outcome_of(.Lmstudio, .None, [BUSY, stream_of([HI], "stop")])?
+        assert error_of(busy_once) == "" && busy_once.requests.len() == 2
+        assert busy_once.sent == ["text Hi", "all Hi"]
+        // The stream breaks off after the user has seen some of it.
+        let cut = outcome_of(.Lmstudio, .None, ["${HEAD}data: {\"choices\":[{\"index\":0,\"delta\":${HI}}]}\n\ndata: {\"error\":{\"message\":\"broke\"}}\n\n"])?
+        assert error_of(cut).contains("broke")
+        assert cut.requests.len() == 1 && cut.sent == ["text Hi"]
+    }
+}
+
+test "a provider that isn't here yet" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert error_of(outcome_of(.Anthropic, .Some("k"), [])?) == "The Blood build has no Anthropic yet."
+    }
+}

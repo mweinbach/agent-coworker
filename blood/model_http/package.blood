@@ -1,0 +1,15 @@
+/// `model_http`: sends a request to a model provider and reads the events that come back, ported from
+/// `crates/cowork-providers/src/sse.rs`.
+///
+/// TLS goes only through the `http.Tls` service, so that we can replace Blood's own later. The `caps` are
+/// what `http` declares.
+Package {
+    name: "model_http"
+    src: "src"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "config_core" }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "inference", caps: [.Clock, .Random] }
+    ]
+}

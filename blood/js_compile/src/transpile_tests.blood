@@ -593,3 +593,11 @@ test "track B lexer, unicode escape, strip_typescript, syntax-check, and desugar
     let ns_err = try { let _ = desugar_ts(deep_ns)?; false } catch { CompileError { .. } => true }
     assert ns_err
 }
+
+test "an enum member named in object shorthand reads the enum" {
+    let js = match (try compile_code_mode_function("const get = (o) => o.A + 1; enum E { A = 3, B = get({ A }), C = get({ x: 1, A, y: 2 }) }\nreturn [E.A, E.B, E.C];")) {
+        .Ok(v) => v
+        .Err(CompileError { message }) => "ERR:${message}"
+    }
+    assert unwrap_ok(eval_async_js_json("${js}\nreturn await __cowork_main({});")) == "[3,4,4]"
+}

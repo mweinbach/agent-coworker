@@ -1,0 +1,168 @@
+/// Turns tool schemas into what these providers accept.
+namespace chat_completions
+
+/// The most bytes of JSON one tool's schema, and all of them together, may have on Fireworks.
+priv const MAX_SCHEMA_BYTES: u64 = 4_096
+priv const MAX_SCHEMAS_BYTES: u64 = 12_288
+
+/// The tools as `provider` accepts them.
+pub fn accepted_tools(quirks: Quirks, tools: [inference.ToolDefinition]) -> Vec<inference.ToolDefinition> {
+    if !quirks.small_schemas {
+        return [inference.ToolDefinition { parameters: plain_schema(t.parameters), ..t.clone() } for t in tools]
+    }
+    let any = any_object()
+    let any_len = any.encode().len()
+    let used: u64 = 0
+    let out: Vec<inference.ToolDefinition> = []
+    for i in 0..tools.len() {
+        // Every tool after this one gets at least room for the schema that allows anything.
+        let left = MAX_SCHEMAS_BYTES.saturating_sub(used + (tools.len() - i - 1) * any_len)
+        let most = std.num.min(MAX_SCHEMA_BYTES, left)
+        let schema = without_limits(plain_schema(tools[i].parameters))
+        if schema.encode().len() > most { schema = names_only(tools[i].parameters) }
+        if schema.encode().len() > most { schema = any.clone() }
+        used += schema.encode().len()
+        out.push(inference.ToolDefinition { parameters: schema, ..tools[i].clone() })
+    }
+    out
+}
+
+/// The schema without `$schema` and with one schema for all items of a list, because few providers know
+/// lists that have a schema for each position.
+fn plain_schema(schema: std.json.Value) -> std.json.Value {
+    if schema.is_array() { return list([plain_schema(x) for x in items_of(schema)]) }
+    let .Object { keys, values } = schema else { return schema.clone() }
+    let out: Map<str, std.json.Value> = Map.new()
+    for i in 0..keys.len() {
+        if !(keys[i] is r"$schema" | "additionalItems" | "prefixItems" | "items") { out.insert(keys[i].clone(), plain_schema(values[i])) }
+    }
+    let items = schema.get_view("items")
+    let by_position: Option<Vec<std.json.Value>> = .None
+    // Whether a list with more items than there are positions is wrong.
+    let closed = false
+    if schema.get_view("prefixItems") is .Some(prefix) {
+        if prefix.is_array() {
+            match items {
+                .None => {
+                    by_position = .Some(items_of(prefix))
+                    closed = true
+                }
+                .Some(.Bool { value }) => {
+                    by_position = .Some(items_of(prefix))
+                    closed = !value
+                }
+                .Some(_) => {}
+            }
+        }
+    }
+    if items is .Some(x) {
+        if x.is_array() && by_position is .None && !has_list(schema, "prefixItems") {
+            by_position = .Some(items_of(x))
+            closed = schema.get_view("additionalItems") is .Some(.Bool { value: false })
+        } else if !x.is_bool() {
+            out.insert("items", plain_schema(x))
+        }
+    }
+    if by_position is .Some(schemas) {
+        if one_schema([plain_schema(s) for s in schemas]) is .Some(s) { out.insert("items", s) }
+        if closed && schemas.len() > 0 && !out.contains("maxItems") { out.insert("maxItems", std.json.Value.from_u64(schemas.len())) }
+    }
+    config_core.object_value(out)
+}
+
+priv fn has_list(v: std.json.Value, key: str) -> bool {
+    let .Some(x) = v.get_view(key) else { return false }
+    x.is_array()
+}
+
+/// A schema for what any of `schemas` allows.
+priv fn one_schema(schemas: Vec<std.json.Value>) -> Option<std.json.Value> {
+    if schemas.len() == 0 { return .None }
+    for s in schemas { if !same(s, schemas[0]) { return .Some(object([("anyOf", list(schemas))])) } }
+    .Some(schemas[0].clone())
+}
+
+/// The schema without what Fireworks can't compile: limits on length, patterns, and `oneOf`, which becomes
+/// `anyOf`.
+fn without_limits(schema: std.json.Value) -> std.json.Value {
+    if schema.is_array() { return list([without_limits(x) for x in items_of(schema)]) }
+    let .Object { keys, values } = schema else { return schema.clone() }
+    let out: Map<str, std.json.Value> = Map.new()
+    let one_of: Option<Vec<std.json.Value>> = .None
+    for i in 0..keys.len() {
+        match keys[i] {
+            "maxItems" | "maxLength" | "minItems" | "minLength" | "pattern" => {}
+            "oneOf" => if values[i].is_array() { one_of = .Some([without_limits(x) for x in items_of(values[i])]) }
+            // Its keys are names of properties, and one may be called `pattern`.
+            "properties" if values[i].is_object() => {
+                let properties = config_core.object_of(values[i]) ?? Map.new()
+                let kept: Map<str, std.json.Value> = Map.new()
+                properties.for_each { name, x => kept.insert(name.clone(), without_limits(x)) }
+                out.insert("properties", config_core.object_value(kept))
+            }
+            _ => out.insert(keys[i].clone(), without_limits(values[i]))
+        }
+    }
+    if one_of is .Some(more) {
+        let any = items_of(out.get_cloned("anyOf") ?? std.json.Value.Null)
+        for x in more { any.push(x.clone()) }
+        out.insert("anyOf", list(any))
+    }
+    config_core.object_value(out)
+}
+
+/// An object with the same properties, which may be anything.
+priv fn names_only(schema: std.json.Value) -> std.json.Value {
+    let properties = std.json.object()
+    let names: Set<str> = Set.new()
+    if schema.get_view("properties") is .Some(.Object { keys, .. }) {
+        for i in 0..keys.len() { if names.insert(keys[i].clone()) { properties.push(keys[i], object([])) } }
+    }
+    let required: Vec<std.json.Value> = []
+    if schema.get_view("required") is .Some(r) {
+        for x in items_of(r) { if names.contains(x.as_str() ?? "") { required.push(x.clone()) } }
+    }
+    let out = std.json.object()
+    out.push("type", text("object"))
+    out.push("properties", properties.finish())
+    if required.len() > 0 { out.push("required", list(required)) }
+    out.push("additionalProperties", flag(true))
+    out.finish()
+}
+
+priv fn any_object() -> std.json.Value { object([("type", text("object")), ("properties", object([])), ("additionalProperties", flag(true))]) }
+
+/// Leaves out arguments that are null and have no reason to be: some models send `"limit": null` for an
+/// optional number, and then the tool wouldn't use its default.
+fn without_nulls(arguments: Map<str, std.json.Value>, schema: std.json.Value) -> Map<str, std.json.Value> {
+    let properties = value_at(schema, "properties") ?? std.json.Value.Null
+    let required = [x.as_str() ?? "" for x in items_of(value_at(schema, "required") ?? std.json.Value.Null)]
+    let out: Map<str, std.json.Value> = Map.new()
+    for (name, value) in arguments.entries() {
+        let own = value_at(properties, name)
+        if value.is_null() {
+            let allowed = if own is .Some(s) { allows_null(s) } else { false }
+            if allowed || required.contains(name) { out.insert(name.clone(), std.json.Value.Null) }
+            continue
+        }
+        if own is .Some(s) {
+            if config_core.object_of(value) is .Some(inner) {
+                out.insert(name.clone(), config_core.object_value(without_nulls(inner, s)))
+                continue
+            }
+        }
+        out.insert(name.clone(), value.clone())
+    }
+    out
+}
+
+priv fn allows_null(schema: std.json.Value) -> bool {
+    if schema.get_view("type") is .Some(t) {
+        if t.as_str() == .Some("null") { return true }
+        for x in items_of(t) { if x.as_str() == .Some("null") { return true } }
+    }
+    for key in ["anyOf", "oneOf"] {
+        for x in items_of(value_at(schema, key) ?? std.json.Value.Null) { if allows_null(x) { return true } }
+    }
+    false
+}

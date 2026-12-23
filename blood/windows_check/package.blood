@@ -5,7 +5,7 @@ Package {
     name: "windows_check"
     src: "src"
     entry: "windows_check.main"
-    caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
         Dep { name: "wire" }
         Dep { name: "protocol" }
@@ -18,5 +18,7 @@ Package {
         Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "storage", caps: [.Clock, .Fs, .Process, .Random, .Stdio] }
         Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "providers", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

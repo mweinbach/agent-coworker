@@ -883,15 +883,11 @@ test "unstroked lines are skipped by static paint budget while stroked lines are
     assert msg.contains("rendering work limit")
 }
 
-test "track B SVG regressions: filtered empty/text groups and trailing commas" {
+test "track B SVG regressions: filtered empty and text groups are refused" {
     let huge_def = "<defs><filter id='huge' filterUnits='userSpaceOnUse' x='0' y='0' width='4096' height='4096'><feGaussianBlur stdDeviation='4'/></filter></defs>"
     let bads: Vec<str> = [
         "<svg width='100' height='100'>${huge_def}<g filter='url(#huge)'><text>hi</text></g></svg>",
         "<svg width='100' height='100'>${huge_def}<g filter='url(#huge)'/></svg>",
-        "<svg viewBox='0 0 10 10,'/>",
-        "<svg width='10' height='10'><polyline points='0,0 10,10,'/></svg>",
-        "<svg width='10' height='10'><defs><filter id='f'><feGaussianBlur stdDeviation='2,'/></filter></defs></svg>",
-        "<svg width='10' height='10'><path d='M 0 0 L 10 10,'/></svg>",
     ]
     let failures: Vec<str> = []
     for i in 0..bads.len() {
@@ -899,5 +895,20 @@ test "track B SVG regressions: filtered empty/text groups and trailing commas" {
             failures.push("expected rejection for case ${i}")
         }
     }
+    assert_no_failures(failures)
+}
+
+test "a comma after the last number is fine" {
+    let failures: Vec<str> = []
+    let goods: Vec<str> = [
+        "<svg viewBox='0 0 10 10,'/>",
+        "<svg width='10' height='10'><polyline points='0,0 10,10,'/></svg>",
+        "<svg width='10' height='10'><defs><filter id='f'><feGaussianBlur stdDeviation='2,'/></filter></defs></svg>",
+        "<svg width='10' height='10'><path d='M 0 0 L 10 10,'/></svg>",
+    ]
+    for good in goods {
+        if validate_err(good) is .Some(why) { failures.push("${good}: ${why}") }
+    }
+    if validate_err("<svg viewBox='0 0 10,,10'/>") is .None { failures.push("two commas in a row") }
     assert_no_failures(failures)
 }

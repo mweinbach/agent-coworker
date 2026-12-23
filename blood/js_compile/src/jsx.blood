@@ -1411,7 +1411,12 @@ priv fn skip_ws_in_jsx(src: str, start: u64, limit: u64) -> u64 {
 
 priv fn wrap_jsx_expr_parens(expr: str) -> str {
     let trimmed = expr.trim()
-    if trimmed.contains("//") { "(${trimmed}\n)" } else { "(${trimmed})" }
+    if !trimmed.contains("//") { return "(${trimmed})" }
+    // Only a comment at the end could swallow the `)`. Leaving it out keeps the line count.
+    let toks = tokenize(trimmed)
+    if toks.len() < 2 { return "(${trimmed}\n)" }
+    let last = toks[toks.len() - 2].end
+    if trimmed[last..trimmed.len()].contains("//") { "(${trimmed[0..last]})" } else { "(${trimmed})" }
 }
 
 priv fn parse_jsx_element(src: str, start: u64, limit: u64, jsx_depth: u64) -> (u64, str) fails { CompileError } {
@@ -1971,6 +1976,18 @@ priv fn react_import_bindings(src: str, toks: Vec<Tok>, start: u64, end: u64) ->
     out
 }
 
+/// Whether the word at `i` names a member of an object: `with: 1` or `with() {}`. `{ with (x) {` could be
+/// a statement in a block, so there the parentheses must be empty.
+priv fn is_object_key(toks: Vec<Tok>, i: u64, end: u64) -> bool {
+    if i == 0 || i + 1 >= end { return false }
+    let after_comma = toks[i - 1].kind == TK_COMMA
+    if !after_comma && toks[i - 1].kind != TK_LBRACE { return false }
+    if toks[i + 1].kind == TK_COLON { return true }
+    if toks[i + 1].kind != TK_LPAREN { return false }
+    let after = skip_balanced_tok(toks, i + 1)
+    after < end && toks[after].kind == TK_LBRACE && (after_comma || after == i + 3)
+}
+
 priv fn transpile_wrapped_ui(wrapped: str) -> str fails { CompileError } {
     let toks = tokenize(wrapped)
     let end = if toks.len() > 0 { toks.len() - 1 } else { 0 }
@@ -1989,8 +2006,7 @@ priv fn transpile_wrapped_ui(wrapped: str) -> str fails { CompileError } {
         if !after_dot && tok_is(wrapped, t, "import") && i + 1 < end && toks[i + 1].kind != TK_DOT {
             fail CompileError { message: "UI blocks may not use imports" }
         }
-        let is_prop_key = i + 1 < end && toks[i + 1].kind == TK_COLON
-            && i > 0 && (toks[i - 1].kind == TK_LBRACE || toks[i - 1].kind == TK_COMMA)
+        let is_prop_key = is_object_key(toks, i, end)
         if !after_dot && !is_prop_key && tok_is(wrapped, t, "with") {
             fail CompileError { message: "UI blocks may not use `with`" }
         }

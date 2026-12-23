@@ -1,0 +1,126 @@
+/// One request and the events that answer it.
+namespace model_http
+
+pub struct Post {
+    pub url: str,
+    /// Ones that HTTP doesn't allow are left out.
+    pub headers: Map<str, str> = Map.new(),
+    /// JSON.
+    pub body: str,
+    /// How long everything may take until the answer begins. The events that follow have no limit of their
+    /// own. The step they belong to does.
+    pub headers_timeout_ms: u64,
+    pub proxies: ProxySettings = ProxySettings.none(),
+}
+
+pub linear struct EventStream {
+    priv answer: http.HttpStream,
+    priv parser: EventParser,
+    priv deadline: Deadline,
+}
+
+priv const MOST_REDIRECTS: u64 = 10
+
+/// The most we read of an answer that isn't a stream of events.
+priv const MOST_ERROR_BYTES: u64 = 64 * 1024
+
+/// Sends the request and waits until the answer begins. Fails if that is anything but a stream of events.
+pub fn EventStream.open(post: Post) -> EventStream from {}
+    needs { http.Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
+    let url = check_endpoint(post.url)?
+    let deadline = Deadline.after(post.headers_timeout_ms)
+    for _ in 0..MOST_REDIRECTS + 1 {
+        let answer = send(url, post, deadline)?
+        if answer.status() is 307 | 308 {
+            if redirect_target(url, answer.header("location") ?? "") is .Some(next) {
+                answer.close()
+                url = next
+                continue
+            }
+        }
+        let content_type = answer.header("content-type")
+        if answer.is_ok() && is_event_stream(content_type) {
+            return EventStream { answer, parser: EventParser {}, deadline }
+        }
+        let status = answer.status()
+        let headers = headers_of(answer)
+        let body = read_start(mut answer)
+        let ok = answer.is_ok()
+        answer.close()
+        let e = answer_failure(status, headers, body)
+        if ok { e.message = "Expected a text/event-stream response but got \"${content_type ?? ""}\": ${e.message}" }
+        fail e
+    }
+    fail refused("The provider redirected the request more than ${MOST_REDIRECTS} times.")
+}
+
+/// The next event, or None at the end of the stream.
+pub fn EventStream.next(mut s: EventStream) -> Option<Event> needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
+    loop {
+        if s.parser.pop() is .Some(event) { return .Some(event) }
+        let piece = s.answer.next_chunk() catch { e => {
+            let why = failure_of(e, s.deadline)
+            if why.kind is .Aborted { fail why }
+            fail inference.CallError.network("SSE stream decode error: ${why.message}")
+        } }
+        let .Some(bytes) = piece else { return .None }
+        s.parser.add(bytes)?
+    }
+}
+
+pub fn EventStream.close(move s: EventStream) needs { http.Tls, std.sys.Net, std.sys.Poll } {
+    let EventStream { answer, .. } = move s
+    answer.close()
+}
+
+priv fn send(url: std.url.Url, post: Post, deadline: Deadline) -> http.HttpStream from {}
+    needs { http.Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
+    let fd = dial(url, post.proxies, deadline)?
+    if url.scheme == "http" {
+        let ms = deadline.left_ms() catch { e => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        } }
+        // `check_endpoint` only lets this through for our own computer.
+        return http.HttpStream.open_fd(move fd, request(url, post, ms), http.StreamConfig { allow_http: true, allow_private_ips: true }) catch { e => fail failure_of(e, deadline) }
+    }
+    let stream = start_tls(move fd, url.host, deadline)?
+    let ms = deadline.left_ms() catch { e => {
+        http.Tls.close(move stream)
+        fail e
+    } }
+    http.HttpStream.open_tls(move stream, request(url, post, ms), http.StreamConfig {}) catch { e => fail failure_of(e, deadline) }
+}
+
+priv fn request(url: std.url.Url, post: Post, headers_ms: u64) -> http.ClientRequest {
+    // 0 is no limit.
+    let timeout = http.ClientTimeout { connect_ms: 0, headers_ms, total_ms: 0, idle_ms: 0 }
+    let r = http.ClientRequest.post(url.text).with_json_body(post.body).with_timeout(timeout)
+    r.headers.set("Accept", "text/event-stream") ?? ()
+    post.headers.for_each { name, value => if http.is_valid_header(name, value) { r.headers.set(name, value) ?? () } }
+    r
+}
+
+/// An answer that doesn't say what it is may well be a stream.
+priv fn is_event_stream(content_type: Option<str>) -> bool {
+    let .Some(kind) = content_type else { return true }
+    std.text.eq_ignore_ascii_case(kind.split(";")[0].trim(), "text/event-stream")
+}
+
+priv fn headers_of(answer: http.HttpStream) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let all = answer.headers()
+    for h in all.entries() { out.insert(h.name.clone(), std.text.from_utf8_lossy(h.value)) }
+    out
+}
+
+/// The start of the body, or as much of it as arrives.
+priv fn read_start(mut answer: http.HttpStream) -> str needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let got: Vec<u8> = []
+    while got.len() < MOST_ERROR_BYTES {
+        let piece = try answer.next_chunk()
+        let .Ok(.Some(bytes)) = piece else { break }
+        got.push_bytes(bytes)
+    }
+    std.text.from_utf8_lossy(got[0..std.num.min(got.len(), MOST_ERROR_BYTES)])
+}

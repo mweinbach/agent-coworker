@@ -156,7 +156,23 @@ We use Blood's own TLS for now. Its docs call it unaudited and say not to use it
 
 To make that swap easy, reach TLS only through the `http.Tls` service, which `http.HttpStream` uses. We then write a new layer for that service and nothing else changes. Blood's simpler client, `http.ClientFetch`, and its HTTP/2 socket call Blood's TLS directly, so avoid both.
 
-Blood's HTTP client also dials IPv4 only, which needs fixing for people on IPv6-only networks. Check HTTP proxy support before starting.
+Blood's HTTP client also dials IPv4 only and knows no proxies, so `blood/model_http` opens its own connections and gives them to `http.HttpStream`.
+
+Started. The nine providers that speak OpenAI's Chat Completions are ported: Together, Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen and Baseten.
+
+- `blood/chat_completions` makes the requests and reads the answers, without the network. It gives the same requests, events and messages as Rust for the sample inputs and answers in `crates/cowork-providers/tests/fixtures/interop`.
+- `blood/model_http` sends them. It dials IPv4 and IPv6, follows `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` through `http://` proxies, and says so when a proxy is of another kind.
+- `blood/providers` joins the two with the retries from step 5. [`live_turn`](../blood/README.md#try-a-provider-for-real) runs a turn with it.
+
+What we've seen work for real: whole turns with a tool call against a local `llama-server`, with the settings of LM Studio and of OpenCode Zen, and an answer of 5,600 pieces over 42 seconds. Over HTTPS, only an error from OpenCode Zen (HTTP 429). **None of the nine has completed a turn with its own service yet**, because that needs a key for each.
+
+Known gaps in `model_http`:
+
+- It opens a new connection for each request, so every step pays for a new TLS handshake. Fix this before the Blood server is the default.
+- Blood's TLS speaks TLS 1.3 only. A company proxy or a server of the user's own that stops at 1.2 won't work until we have system TLS.
+- Looking up a host name can't be cancelled.
+
+Still to do: the other providers (OpenAI, Anthropic, Google, Bedrock, Codex, the Claude SDK and Antigravity), model discovery, sign-in, and sending the requests of `aws_auth`.
 
 Port one provider and run it for real before the other fifteen.
 

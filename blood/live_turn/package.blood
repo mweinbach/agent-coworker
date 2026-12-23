@@ -1,0 +1,21 @@
+/// `live_turn`: asks a real provider a question, to see that everything between us and it works. The port's
+/// plan wants one such turn from each provider.
+///
+///     blood run live_turn.main -- PROVIDER MODEL [QUESTION]
+///
+/// The key comes from the provider's environment variable, and the proxy from the usual ones.
+/// `COWORK_LIVE_BASE_URL` replaces the provider's address.
+Package {
+    name: "live_turn"
+    src: "src"
+    entry: "live_turn.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "config_core" }
+        Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "protocol" }
+        Dep { name: "providers", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "wire" }
+    ]
+}

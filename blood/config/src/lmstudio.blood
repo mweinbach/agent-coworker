@@ -2,25 +2,11 @@
 /// lookup reads it, so both must work them out here.
 namespace config
 
-pub const DEFAULT_LM_STUDIO_URL: str = "http://localhost:1234"
-
 @derive(Eq)
 pub struct LmStudioEndpoint {
     pub base_url: str,
     pub api_key: Option<str>,
 }
-
-/// The server's root address, without `/v1` or `/api/v1`.
-pub fn normalize_lmstudio_url(raw: str) -> str {
-    let url = raw.trim()
-    if url.is_empty() { url = DEFAULT_LM_STUDIO_URL }
-    url = without_end_slashes(url)
-    if url.ends_with("/api/v1") { url = url[0..url.len() - 7].clone() }
-    else if url.ends_with("/v1") { url = url[0..url.len() - 3].clone() }
-    if url.is_empty() { DEFAULT_LM_STUDIO_URL } else { url }
-}
-
-fn without_end_slashes(s: str) -> str { s[0..std.text.rskip_bytes(s, s.len()) { c => c == '/' }].clone() }
 
 /// The name of the endpoint's cache, `JSON.stringify([baseUrl, apiKey])`.
 pub fn LmStudioEndpoint.cache_scope(e: LmStudioEndpoint) -> str {
@@ -43,7 +29,7 @@ pub fn lmstudio_endpoint(
     if saved_key is .Some(k) { key = non_empty(k) }
     if key is .None { key = env_text(env, "LM_STUDIO_API_KEY") }
     if key is .None { key = env_text(env, "LM_STUDIO_API_TOKEN") }
-    LmStudioEndpoint { base_url: normalize_lmstudio_url(url ?? ""), api_key: key }
+    LmStudioEndpoint { base_url: config_core.normalize_lmstudio_url(url ?? ""), api_key: key }
 }
 
 /// `second` counts only when `first` is missing, even if `first` is blank.

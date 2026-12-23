@@ -1,0 +1,48 @@
+/// What went wrong, as an `inference.CallError`. No message has the URL, because some providers take the key
+/// in it.
+namespace model_http
+
+fn failure_of(e: http.ClientError, deadline: Deadline) -> inference.CallError {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Cancelled => inference.CallError.aborted()
+            .Timeout { .. } => deadline.missed()
+            .Tls { kind: why, detail } => {
+                let message = "TLS error: ${detail}"
+                // Trying again would find the same certificate.
+                if why is .BadCert | .UnknownCa | .HostnameMismatch | .Expired | .Disabled { refused(message) } else { inference.CallError.network(message) }
+            }
+            .InvalidUrl { detail } => refused("Invalid provider endpoint URL: ${detail}")
+            .Transport { detail } | .BodyRead { detail } | .Connect { detail } => inference.CallError.network("HTTP transport error: ${detail}")
+            other => refused("HTTP request error: ${std.text.show(other)}")
+        }
+        .Response { kind, .. } => inference.CallError.network("HTTP transport error: ${std.text.show(kind)}")
+    }
+}
+
+/// The error for an answer that isn't a stream of events. Providers write them as JSON, in a few shapes.
+fn answer_failure(status: u16, headers: Map<str, str>, body: str) -> inference.CallError {
+    let text = body.trim()
+    let payload = std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let message = first_text(payload, [["error", "message"], ["error"], ["message"]]) ?? text.clone()
+    let e = inference.CallError.http(status, if message == "" { "Provider HTTP ${status}" } else { "HTTP ${status}: ${message}" }, headers)
+    // Anthropic's `error_code` says for example that a spending limit was reached.
+    let code = first_text(payload, [["error", "code"], ["error", "details", "error_code"], ["code"], ["error", "type"]])
+    if code is .Some(c) { e.code = .Some(c.trim()) }
+    e
+}
+
+/// The first of `paths` that leads to a text that isn't blank.
+priv fn first_text(v: std.json.Value, paths: Vec<Vec<str>>) -> Option<str> {
+    for path in paths { if text_at(v, path) is .Some(s) { if s.trim() != "" { return .Some(s) } } }
+    .None
+}
+
+priv fn text_at(v: std.json.Value, path: Vec<str>) -> Option<str> {
+    let here = v.clone()
+    for key in path {
+        let .Some(next) = here.get_view(key) else { return .None }
+        here = next.to_owned()
+    }
+    here.as_str()
+}

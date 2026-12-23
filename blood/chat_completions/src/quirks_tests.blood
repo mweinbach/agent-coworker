@@ -1,0 +1,20 @@
+namespace chat_completions
+
+test "where requests go" {
+    for (provider, own, want) in [
+        (protocol.ProviderId.Together, "", "https://usual/v1/chat/completions"),
+        (.Together, " https://own/v1// ", "https://own/v1/chat/completions"),
+        (.Together, "https://own/v1/chat/completions/", "https://own/v1/chat/completions"),
+        (.Lmstudio, "http://localhost:1234", "http://localhost:1234/v1/chat/completions"),
+        (.Lmstudio, "http://localhost:1234/v1/", "http://localhost:1234/v1/chat/completions"),
+    ] {
+        assert endpoint(provider, "https://usual/v1/", .Some(own.clone())) == want
+    }
+    assert endpoint(.Together, "https://usual/v1", .None) == "https://usual/v1/chat/completions"
+}
+
+test "only the providers with this format have quirks" {
+    let speak: Vec<protocol.ProviderId> = []
+    for id in protocol.ALL_PROVIDERS { if Quirks.of(id) is .Some(_) { speak.push(id) } }
+    assert speak.len() == 9
+}

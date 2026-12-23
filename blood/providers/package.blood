@@ -1,0 +1,20 @@
+/// `providers`: runs one step with a model, ported from `crates/cowork-providers`.
+///
+/// It joins each provider's format, such as `chat_completions`, with `model_http` and the retries of
+/// `inference`. The `caps` are what `http` declares.
+Package {
+    name: "providers"
+    src: "src"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Env, .Stdio, .Tty]
+    deps: [
+        Dep { name: "chat_completions", caps: [.Clock, .Random] }
+        Dep { name: "config_core" }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "protocol" }
+        Dep { name: "wire" }
+    ]
+}

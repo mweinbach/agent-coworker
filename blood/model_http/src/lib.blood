@@ -1,0 +1,16 @@
+/// `model_http`: the way to a model provider and back. [[EventStream.open]] posts a request and
+/// [[EventStream.next]] gives the events of the answer.
+///
+/// Different from Rust on purpose:
+/// - Proxies come in as a value, from [[ProxySettings.from_env]]. One that is itself reached over TLS or
+///   SOCKS fails with an error that says so.
+/// - Only redirects with status 307 and 308 are followed. The others would turn the request into a GET
+///   without its body, which no provider answers.
+/// - A certificate that isn't valid ends the step at once, and so does a proxy that wants a login. Rust tries
+///   again.
+/// - An address that doesn't answer within 5 seconds is passed over if the name has more.
+/// - An event can have at most 64 MiB.
+///
+/// Not here yet: every request makes a new connection. Looking up a name can't be cancelled or timed out,
+/// because the system's function for it can't.
+namespace model_http

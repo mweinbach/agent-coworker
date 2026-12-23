@@ -1,0 +1,67 @@
+/// How each provider differs from OpenAI. Its address and keys are in `config/providers.json`.
+namespace chat_completions
+
+/// The defaults are plain Chat Completions.
+@derive(Copy, Eq)
+pub struct Quirks {
+    pub provider: protocol.ProviderId,
+    /// Whether the limit is `max_completion_tokens`, not `max_tokens`.
+    pub limit_is_completion_tokens: bool = false,
+    pub takes_effort: bool = false,
+    /// Whether models may write their thinking into the text, between `<think>` tags.
+    pub thinks_in_text: bool = false,
+    /// Fireworks compiles tool schemas and refuses big ones.
+    pub small_schemas: bool = false,
+    pub is_nvidia: bool = false,
+    /// Whether it works without a key.
+    pub key_is_optional: bool = false,
+    /// Baseten wants `Api-Key` before the key, not `Bearer`.
+    pub key_is_api_key: bool = false,
+}
+
+/// None if the provider doesn't speak Chat Completions.
+pub fn Quirks.of(provider: protocol.ProviderId) -> Option<Quirks> {
+    let plain = Quirks { provider }
+    match provider {
+        .Together => .Some(Quirks { takes_effort: true, ..plain })
+        .Fireworks | .Firepass => .Some(Quirks { takes_effort: true, small_schemas: true, ..plain })
+        .Nvidia => .Some(Quirks { takes_effort: true, is_nvidia: true, ..plain })
+        .Minimax => .Some(Quirks { limit_is_completion_tokens: true, takes_effort: true, thinks_in_text: true, ..plain })
+        .Lmstudio => .Some(Quirks { takes_effort: true, thinks_in_text: true, key_is_optional: true, ..plain })
+        .OpencodeGo | .OpencodeZen => .Some(Quirks {
+            limit_is_completion_tokens: true, takes_effort: true, thinks_in_text: true, key_is_optional: true, ..plain
+        })
+        .Baseten => .Some(Quirks { key_is_api_key: true, ..plain })
+        _ => .None
+    }
+}
+
+/// The value of the `Authorization` header.
+pub fn Quirks.authorization(q: Quirks, key: str) -> str { "${if q.key_is_api_key { "Api-Key" } else { "Bearer" }} ${key}" }
+
+/// Where to send requests. `usual` is the provider's address in `config/providers.json`, and `own` the
+/// user's.
+pub fn endpoint(provider: protocol.ProviderId, usual: str, own: Option<str>) -> str {
+    let own_url = (own ?? "").trim()
+    let url = config_core.without_end_slashes(if own_url == "" { usual } else { own_url })
+    if url.ends_with("/chat/completions") { return url }
+    if provider is .Lmstudio && !url.ends_with("/v1") { return "${config_core.normalize_lmstudio_url(url)}/v1/chat/completions" }
+    "${url}/chat/completions"
+}
+
+/// Models that fail in a loop of tool calls if an earlier answer has no `reasoning_content`, not even an
+/// empty one.
+priv const KIMI_K3: [str; 2] = ["accounts/fireworks/models/kimi-k3", "accounts/fireworks/routers/kimi-k3-fast"]
+
+priv const DEEPSEEK_V4: [str; 4] = ["deepseek-v4-flash", "deepseek-v4-flash-vision-exp", "deepseek-v4-pro", "deepseek-v4.1-flash"]
+
+fn needs_reasoning_content(provider: protocol.ProviderId, model: str, url: str) -> bool {
+    if std.text.ascii_lower_str(url).contains("deepseek.com") { return true }
+    let id = model.trim()
+    match provider {
+        .OpencodeGo | .OpencodeZen => config_core.one_of(id, DEEPSEEK_V4)
+        .Fireworks | .Firepass => config_core.one_of(id, KIMI_K3)
+        .Nvidia => id == "deepseek-ai/deepseek-v4.1-flash"
+        _ => false
+    }
+}

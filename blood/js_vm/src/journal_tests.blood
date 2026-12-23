@@ -604,3 +604,13 @@ test "validate_against_json_schema checks malformed schemas, missing envelopes, 
 
     assert std.text.join(failures, "; ") == ""
 }
+
+test "large results are checked in full" {
+    let big = "["
+    for i in 0..150_000 { big.push(if i == 0 { "1" } else { ",1" }) }
+    big.push("]")
+    let good = validate_against_json_schema(parse_json(r#"{"type":"array","items":{"type":"number"}}"#)?, .Some(big))?
+    assert good.issues().is_empty()
+    let bad = validate_against_json_schema(parse_json(r#"{"type":"array","items":{"type":"string"}}"#)?, .Some("[1]"))?
+    assert !bad.issues().is_empty()
+}

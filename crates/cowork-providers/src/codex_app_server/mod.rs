@@ -1716,6 +1716,7 @@ fn codex_thread_config(
             json!({
                 "multi_agent": false,
                 "multi_agent_v2": false,
+                "goals": false,
                 "shell_tool": false,
                 "unified_exec": false,
                 "apply_patch_freeform": false,
@@ -1759,6 +1760,8 @@ fn codex_thread_config(
     let mut features = serde_json::Map::new();
     features.insert("multi_agent".into(), Value::Bool(false));
     features.insert("multi_agent_v2".into(), Value::Bool(false));
+    // With a goal Codex begins turns by itself, which nobody would see.
+    features.insert("goals".into(), Value::Bool(false));
     if !allow_shell {
         features.insert("shell_tool".into(), Value::Bool(false));
         features.insert("unified_exec".into(), Value::Bool(false));
@@ -2128,6 +2131,7 @@ mod turn_outcome_tests {
         // Empty allowlist disables all tools identically to tools_disabled == true.
         let empty_cfg = codex_thread_config(&opts, true, false, Some(&[]));
         assert_eq!(empty_cfg["web_search"], json!("disabled"));
+        assert_eq!(empty_cfg["features"]["goals"], json!(false));
         assert_eq!(empty_cfg["features"]["shell_tool"], json!(false));
         assert_eq!(empty_cfg["features"]["unified_exec"], json!(false));
         assert_eq!(empty_cfg["features"]["apply_patch_freeform"], json!(false));
@@ -2196,6 +2200,7 @@ mod turn_outcome_tests {
 
         // Unfiltered (`None`) leaves MCP/view_image/user-input unset.
         let unrestricted = codex_thread_config(&opts, true, false, None);
+        assert_eq!(unrestricted["features"]["goals"], json!(false));
         assert!(unrestricted["features"].get("apps").is_none());
         assert!(unrestricted["features"].get("view_image").is_none());
         assert!(!unrestricted.contains_key("mcp_servers"));

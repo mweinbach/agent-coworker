@@ -10,9 +10,7 @@ priv fn asking(allowed: Option<Vec<str>>) -> inference.StepRequest {
 /// The value of `features.name` in a new thread.
 priv fn feature(allowed: Option<Vec<str>>, name: str) -> std.json.Value { at(at(at(Plan.of(asking(allowed), SETUP).new_thread(), "config"), "features"), name) }
 
-test "goals are always off, and images as soon as there is a list" {
-    assert feature(.None, "goals") == loose.flag(false)
-    assert feature(.Some(["find"]), "goals") == loose.flag(false)
+test "images are off as soon as there is a list" {
     assert feature(.None, "image_generation") == .Null
     assert feature(.Some(["find"]), "image_generation") == loose.flag(false)
 }

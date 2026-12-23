@@ -549,7 +549,7 @@ async fn codex_forwards_web_search_mode_tool_config_and_disables_multi_agent() {
     assert_eq!(
         thread["config"],
         json!({
-            "features": { "multi_agent": false, "multi_agent_v2": false },
+            "features": { "multi_agent": false, "multi_agent_v2": false, "goals": false },
             "web_search": "live",
             "tools": { "web_search": {
                 "context_size": "high",
@@ -565,7 +565,7 @@ async fn codex_forwards_web_search_mode_tool_config_and_disables_multi_agent() {
     assert_eq!(
         fx.logged("offline", "thread/start")["config"],
         json!({
-            "features": { "multi_agent": false, "multi_agent_v2": false },
+            "features": { "multi_agent": false, "multi_agent_v2": false, "goals": false },
             "web_search": "disabled",
         })
     );

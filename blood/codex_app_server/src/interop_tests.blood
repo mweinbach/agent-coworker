@@ -46,7 +46,6 @@ priv fn as_rust(sent: std.json.Value) -> std.json.Value {
     let .Some(all) = config_core.object_of(sent) else { return sent.clone() }
     let .Some(config) = config_core.section(all, "config") else { return sent.clone() }
     let features = config_core.section(config, "features") ?? Map.new()
-    assert features.remove("goals") == .Some(loose.flag(false))
     let _ = features.remove("image_generation")
     config.insert("features", config_core.object_value(features))
     if config_core.section(config, "tools") is .Some(tools) {

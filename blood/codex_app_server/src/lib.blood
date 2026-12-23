@@ -18,8 +18,8 @@
 ///   which has the user's message already.
 /// - A turn that is cancelled closes the program's input, which makes Codex stop the turn, end its commands and save
 ///   the thread. Rust asks it to interrupt the turn first, and then does the same.
-/// - Goals are always off, because with them Codex begins turns by itself. Without tools, its plan is off too. Its
-///   tool that makes images is off whenever there is a list of allowed tools.
+/// - Without tools, Codex's plan is off too. Its tool that makes images is off whenever there is a list of allowed
+///   tools.
 /// - Codex can only run tools of ours that the turn gave it. In Rust, without a list of allowed tools, it can run
 ///   any. A question about another turn is refused.
 /// - `execCommandApproval` and `applyPatchApproval` are refused. They come from an API that we don't use, and Codex

@@ -1,0 +1,231 @@
+/// The tools of a server, and calls of them.
+namespace mcp
+
+/// One call that the model makes.
+pub struct Call {
+    /// The conversation. A question of the server's goes to it, and only the same one may resume its tasks.
+    pub session: str,
+    /// The name by which the model called it.
+    pub qualified: str,
+    pub tool: mcp_core.Tool,
+    pub arguments: std.json.Value,
+}
+
+/// How often a server may ask for more before it answers.
+priv const MOST_ROUNDS: u64 = 8
+priv const MOST_PAGES: u64 = 100
+/// How old the list may get if the server could have changed it without being able to tell us.
+priv const LIST_NS: u64 = 60_000_000_000
+
+// ---- The list ----
+
+/// Asks for the tools again if they may have changed.
+fn Connection.refresh_tools(c: Connection) needs { Host, Io } fails { Failure } {
+    let can_change = (loose.member(loose.member(c.capabilities(), "tools") ?? .Null, "listChanged") ?? .Null).as_bool() == .Some(true)
+    let is_web = c.web is .Some(_)
+    let now = std.sys.Clock.now()
+    // Over HTTP we only hear of a change on a stream of its own, and only a legacy server has one for us.
+    let is_old = c.hub.with { mut h => h.tools_ns == 0 || h.tools_changed || (can_change && is_web && !(h.stream is .Open) && now > h.tools_ns + LIST_NS) }
+    if is_old { c.list_tools()? }
+}
+
+fn Connection.list_tools(c: Connection) needs { Host, Io } fails { Failure } {
+    c.hub.with { mut h => h.tools_changed = false }
+    let all: Vec<mcp_core.Tool> = []
+    let notes: Vec<str> = []
+    let has_headers = c.era() is .Modern && c.web is .Some(_)
+    // One that doesn't say it has tools may refuse the question.
+    if loose.member(c.capabilities(), "tools") is .Some(_) {
+        c.each_page("tools/list", Who {}) { page =>
+            let read = mcp_core.read_tools(page, has_headers)
+            for w in read.warnings { notes.push(w.clone()) }
+            mcp_core.add_tools(mut all, read.tools.clone())
+            all.len() < mcp_core.MOST_TOOLS
+        }?
+    }
+    // The server's own tool comes first if the names are the same.
+    mcp_core.add_tools(mut all, mcp_core.our_tools(c.capabilities()))
+    let now = std.sys.Clock.now()
+    c.hub.with { mut h =>
+        h.tools = all.clone()
+        h.tool_notes = notes.clone()
+        h.tools_ns = now
+    }
+}
+
+/// Reads all pages of a list until `each` says false. False if there are too many.
+fn Connection.each_page(c: Connection, method: str, who: Who, each: (std.json.Value) -> bool) -> bool needs { Host, Io } fails { Failure } {
+    let seen: Set<str> = Set.new()
+    let params: std.json.Value = .Null
+    for _ in 0..MOST_PAGES {
+        let page = c.send(Request { method: method.clone(), params: params.clone(), who: who.clone() })?
+        if !each(page) { return false }
+        let .Some(next) = mcp_core.next_page(page) else { return true }
+        // Some give the same page forever.
+        if !seen.insert(next.clone()) { return true }
+        params = loose.object([("cursor", loose.text(next))])
+    }
+    false
+}
+
+pub fn Connection.tools(c: Connection) -> Vec<mcp_core.Tool> { c.hub.with { mut h => h.tools.clone() } }
+
+pub fn Connection.tool_notes(c: Connection) -> Vec<str> { c.hub.with { mut h => h.tool_notes.clone() } }
+
+// ---- A call ----
+
+/// Calls the tool. Fails with what the tool said if it failed.
+fn Connection.call(c: Connection, call: Call) -> std.json.Value needs { Host, Io } fails { Failure } {
+    if call.tool.is_ours { return c.call_ours(call)? }
+    let result = match (try c.call_once(call)) {
+        .Ok(v) => v
+        .Err(e) => {
+            if !(e is .Rpc { error } && error.code == mcp_core.HEADER_MISMATCH) { fail e }
+            // The tool now wants other arguments in the headers than when we asked for the list.
+            c.list_tools()?
+            let now: Option<mcp_core.Tool> = .None
+            for t in c.tools() { if t.name == call.tool.name { now = .Some(t.clone()) } }
+            let .Some(tool) = now else { fail e }
+            c.call_once(Call { tool, ..call.clone() })?
+        }
+    }
+    if mcp_core.failed_text(result) is .Some(why) { fail .Refused { why } }
+    result
+}
+
+priv fn Connection.call_once(c: Connection, call: Call) -> std.json.Value needs { Host, Io } fails { Failure } {
+    let arguments = if call.arguments.is_null() { loose.object([]) } else { call.arguments.clone() }
+    let is_task = c.era() is .Legacy && !(call.tool.task is .Never) && mcp_core.runs_tasks(c.capabilities())
+    let params = loose.object([("name", loose.text(call.tool.name)), ("arguments", arguments.clone())])
+    if is_task { params = mcp_core.with_member(params, "task", loose.object([])) }
+    let work: Option<Work> = if call.session == "" { .None } else {
+        .Some(Work { key: mcp_core.task_key(call.session, c.identity, call.tool.name, arguments), tool: call.tool.name.clone() })
+    }
+    c.run(Request { method: "tools/call", params, headers: mcp_core.param_values(call.tool.headers, arguments), who: Who { session: call.session.clone() } }, work)?
+}
+
+/// Runs a request that belongs to a session, with all that the server asks on the way. With `work`, a task of an earlier
+/// call goes on instead of starting again.
+fn Connection.run(c: Connection, r: Request, work: Option<Work>) -> std.json.Value needs { Host, Io } fails { Failure } {
+    c.enter(r.who.session)?
+    defer c.hub.with { mut h => h.leave(r.who.session) }
+    if work is .Some(w) { if c.resume(w, r.who)? is .Some(done) { return done } }
+    let params = r.params.clone()
+    for _ in 0..MOST_ROUNDS {
+        let result = match (try c.send(Request { params: params.clone(), ..r.clone() })) {
+            .Ok(v) => v
+            .Err(e) => {
+                if !(e is .Rpc { error } && error.code == mcp_core.NEEDS_URL) { fail e }
+                c.open_pages(e, r.who)?
+                continue
+            }
+        }
+        // A legacy server has no `resultType`.
+        let is_task = c.era() is .Legacy && (loose.member(result, "task") ?? .Null).is_object()
+        match mcp_core.outcome_of(result) {
+            .Done => if !is_task { return result }
+            .NeedsInput { requests, state } => {
+                params = mcp_core.with_member(r.params, "inputResponses", c.fulfil(requests, r.who)?)
+                if state is .Some(s) { params = mcp_core.with_member(params, "requestState", loose.text(s)) }
+                continue
+            }
+            .Task => {}
+            .Unknown { kind } => fail .Refused { why: "MCP server \"${c.server.name}\" returned an unsupported resultType \"$kind\"" }
+        }
+        let .Some(t) = mcp_core.Task.of(result) else { fail .Refused { why: "MCP server \"${c.server.name}\" returned a malformed task" } }
+        return c.follow_task(t, r.who, work)?
+    }
+    fail .Refused { why: "MCP server \"${c.server.name}\" kept asking for input after $MOST_ROUNDS rounds" }
+}
+
+/// Waits for the call's turn, see [[Hub.may_enter]].
+priv fn Connection.enter(c: Connection, session: str) needs { Io } fails { Failure } {
+    // The others say with each question which call it is for, or ask in the result.
+    if c.era() is .Modern || (c.web is .Some(_) && !c.is_sse()) {
+        c.hub.with { mut h => h.calls.push(session.clone()) }
+        return
+    }
+    let ticket = c.hub.with { mut h =>
+        let t = h.next_ticket
+        h.next_ticket += 1
+        h.queue.push((t, session.clone()))
+        t
+    }
+    loop {
+        if c.hub.with({ mut h => h.may_enter(ticket, session) }) { return }
+        if (try std.tasks.sleep(std.time.millis(10))) is .Err(_) {
+            c.hub.with { mut h => h.queue = [q.clone() for q in h.queue if q.0 != ticket] }
+            fail .Cancelled
+        }
+    }
+}
+
+/// Answers what a modern server asks in its result.
+fn Connection.fulfil(c: Connection, requests: Map<str, std.json.Value>, who: Who) -> std.json.Value needs { Host, Io } fails { Failure } {
+    if requests.len() > MOST_INPUTS { fail .Refused { why: "MCP server \"${c.server.name}\" asked for too much at once" } }
+    let out = std.json.object()
+    for (key, asked) in requests.entries() {
+        let method = loose.string_at(asked, "method") ?? ""
+        let made = answer(c.server.name, c.setup.dirs.working, method, loose.member(asked, "params") ?? .Null, who.session == "") catch {
+            No { why, .. } => fail .Refused { why: "Could not provide \"${mcp_core.clean_line(method, 80)}\" input to MCP server \"${c.server.name}\": $why" }
+        }
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        out.push(key, made)
+    }
+    out.finish()
+}
+
+priv const MOST_INPUTS: u64 = 32
+
+/// Shows the pages that a legacy server wants the user to visit before the call can run.
+priv fn Connection.open_pages(c: Connection, e: Failure, who: Who) needs { Host, Io } fails { Failure } {
+    let .Rpc { error } = e else { fail e.clone() }
+    let pages = loose.items_of(loose.member(error.data, "elicitations") ?? .Null)
+    if pages.is_empty() || pages.len() > MOST_INPUTS { fail e.clone() }
+    for p in pages {
+        let said: Option<std.json.Value> = try answer(c.server.name, c.setup.dirs.working, "elicitation/create", mcp_core.with_member(p, "mode", loose.text("url")), who.session == "")
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        if loose.string_at(said ?? .Null, "action") != .Some("accept") {
+            fail .Refused { why: "${error.message} (MCP server \"${c.server.name}\"; the required authorization was not completed)" }
+        }
+    }
+}
+
+// ---- Ours ----
+
+/// Runs one of [[mcp_core.our_tools]].
+priv fn Connection.call_ours(c: Connection, call: Call) -> std.json.Value needs { Host, Io } fails { Failure } {
+    let who = Who { session: call.session.clone() }
+    match call.tool.name {
+        "mcp_resources_list" => mcp_core.structured(c.list_for(call, "resources/list")?)
+        "mcp_resource_templates_list" => mcp_core.structured(c.list_for(call, "resources/templates/list")?)
+        "mcp_prompts_list" => mcp_core.structured(c.list_for(call, "prompts/list")?)
+        "mcp_resources_read" => {
+            let uri = call.need("uri")?
+            c.refuse_skill_file(uri, call)?
+            mcp_core.resource_result(c.read_resource(uri, who)?)
+        }
+        "mcp_prompts_get" => {
+            let params = loose.object([("name", loose.text(call.need("name")?))])
+            let given = loose.member(call.arguments, "arguments") ?? .Null
+            if given.is_object() { params = mcp_core.with_member(params, "arguments", given) }
+            mcp_core.structured(c.run(Request { method: "prompts/get", params, who }, .None)?)
+        }
+        "mcp_skills_list" => c.list_skills(call)?
+        "mcp_skill_load" => c.load_skill(call.need("uri")?, call)?
+        "mcp_skill_read_file" => c.read_skill_file(call.need("skill")?, call.need("path")?, call)?
+        other => fail .Refused { why: "Unknown reserved MCP tool \"$other\"" }
+    }
+}
+
+fn Call.need(c: Call, key: str) -> str fails { Failure } { loose.string_at(c.arguments, key) ?? { fail .Refused { why: "$key is required" } } }
+
+/// The page of a list that the model asks for.
+fn Connection.list_for(c: Connection, call: Call, method: str) -> std.json.Value needs { Host, Io } fails { Failure } {
+    let params = if loose.string_at(call.arguments, "cursor") is .Some(at) { loose.object([("cursor", loose.text(at))]) } else { std.json.Value.Null }
+    c.run(Request { method: method.clone(), params, who: Who { session: call.session.clone() } }, .None)?
+}
+
+fn Connection.read_resource(c: Connection, uri: str, who: Who) -> std.json.Value needs { Host, Io } fails { Failure } {
+    c.run(Request { method: "resources/read", params: loose.object([("uri", loose.text(uri))]), who: who.clone() }, .None)?
+}

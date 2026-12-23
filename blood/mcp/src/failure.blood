@@ -1,0 +1,50 @@
+/// Why a request to a server has no answer.
+namespace mcp
+
+enum Failure {
+    /// The server says no.
+    Rpc { error: mcp_core.RpcError },
+    /// The server answered in HTTP, but not in MCP.
+    Http { status: u16, why: str },
+    /// It wants a login, or a better one.
+    SignIn { why: str },
+    /// A legacy server has forgotten our session.
+    SessionOver,
+    /// It can't work, so there is no use in trying the same again.
+    Refused { why: str },
+    /// The connection is broken, or never was one.
+    Lost { why: str },
+    TimedOut { why: str },
+    Cancelled,
+}
+
+fn Failure.text(f: Failure, server: str) -> str {
+    match f {
+        .Rpc { error } => "${error.message} (MCP server \"$server\")"
+        .Http { why, .. } | .SignIn { why } | .Refused { why } | .Lost { why } | .TimedOut { why } => why.clone()
+        .SessionOver => "The session with MCP server \"$server\" has ended"
+        .Cancelled => "The call to MCP server \"$server\" was cancelled"
+    }
+}
+
+/// Whether the same could work in a moment.
+fn Failure.may_pass(f: Failure) -> bool {
+    match f {
+        .Lost { .. } | .TimedOut { .. } | .SessionOver => true
+        .Http { status, .. } => status == 429 || status >= 500
+        _ => false
+    }
+}
+
+fn Failure.to_error(f: Failure, server: str) -> mcp_core.Error { error(f.text(server)) }
+
+fn error(message: str) -> mcp_core.Error { mcp_core.Error { message: message.clone() } }
+
+/// `e` from `model_http` or `agent_program`, whose messages are about providers and may repeat what a server said.
+fn lost(e: inference.CallError, server: str) -> Failure {
+    match e.kind {
+        .Aborted => .Cancelled
+        .TimedOut => .TimedOut { why: "MCP server \"$server\" did not answer in time" }
+        _ => .Lost { why: "Lost MCP server \"$server\": ${mcp_core.clean(e.message.replace("Provider endpoint", "The server's"))}" }
+    }
+}

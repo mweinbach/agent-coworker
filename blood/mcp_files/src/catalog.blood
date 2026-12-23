@@ -1,0 +1,231 @@
+/// All servers from all files.
+namespace mcp_files
+
+/// A server with the key or login that is saved for it.
+pub struct Server {
+    pub entry: mcp_core.Entry,
+    pub saved: mcp_core.Credential,
+}
+
+pub struct Catalog {
+    pub merged: mcp_core.Merged,
+    pub files: Vec<protocol.McpServersFile>,
+}
+
+/// The file with the servers of the project, the user or Cowork itself.
+fn servers_place(dirs: config.ConfigDirs, source: protocol.McpServerSource) -> Place {
+    let folder = match source {
+        .Workspace => dirs.project_cowork.clone()
+        .User => dirs.user.config.clone()
+        _ => config.join(dirs.built_in, "config")
+    }
+    Place { path: config.join(folder, "mcp-servers.json"), scope: if source is .Workspace { .Workspace } else { .User } }
+}
+
+priv fn summary(source: protocol.McpServerSource, path: str) -> protocol.McpServersFile {
+    protocol.McpServersFile {
+        source, path: path.clone(), exists: true, editable: source is .Workspace | .User, legacy: false, parse_error: .None, server_count: 0, plugin_id: .None, plugin_name: .None,
+        plugin_display_name: .None, plugin_scope: .None,
+    }
+}
+
+/// Reads all files. What is wrong with one is in its `parse_error` and in `merged.warnings`.
+pub fn read_catalog(dirs: config.ConfigDirs) -> Catalog needs { std.sys.Fs } {
+    let files: Vec<protocol.McpServersFile> = []
+    let warnings: Vec<str> = []
+    let layers: Vec<mcp_core.Entry> = []
+    for source in [protocol.McpServerSource.System, .User, .Workspace] {
+        let place = servers_place(dirs, source)
+        let file = summary(source, place.path)
+        let read = try {
+            let text = place.read(dirs)?
+            file.exists = text.is_some()
+            mcp_core.read_servers(text ?? "{\"servers\":[]}", place.path)?
+        }
+        match move read {
+            .Ok(listed) => {
+                file.server_count = listed.servers.len()
+                for s in listed.servers { layers.push(mcp_core.Entry { server: s.clone(), source }) }
+                for w in listed.warnings { warnings.push(w.clone()) }
+            }
+            .Err(e) => {
+                warnings.push("[MCP] Ignoring the ${mcp_core.source_word(source)} config: ${e.message}")
+                file.parse_error = .Some(e.message.clone())
+            }
+        }
+        files.push(file)
+    }
+    // As the settings show them: the project's, the user's, ours.
+    files = [files[2 - i].clone() for i in 0..3]
+    // Both are read once, not for each plugin.
+    let (of_project, of_user) = (saved_overrides(dirs, .Workspace), saved_overrides(dirs, .User))
+    let plugins: Vec<mcp_core.Entry> = []
+    let found = find_plugins(dirs)
+    for w in found.warnings { warnings.push(w.clone()) }
+    for p in found.plugins {
+        // The servers of one that is switched off may not take a name from others.
+        if !p.enabled { continue }
+        let .Some(file) = read_plugin_file(p, if p.scope is .Workspace { of_project } else { of_user }, mut plugins, mut warnings) else { continue }
+        files.push(file)
+    }
+    let merged = mcp_core.merge(layers, plugins)
+    for w in merged.warnings { warnings.push(w.clone()) }
+    merged.warnings = warnings
+    Catalog { merged, files }
+}
+
+priv fn read_plugin_file(p: Plugin, overrides: mcp_core.Overrides, mut out: Vec<mcp_core.Entry>, mut warnings: Vec<str>) -> Option<protocol.McpServersFile> needs { std.sys.Fs } {
+    let of = mcp_core.PluginOf { id: p.id.clone(), name: p.name.clone(), display_name: p.display_name.clone(), scope: p.scope }
+    let file = protocol.McpServersFile {
+        plugin_id: .Some(p.id.clone()), plugin_name: .Some(p.name.clone()), plugin_display_name: .Some(p.display_name.clone()), plugin_scope: .Some(p.scope),
+        ..summary(.Plugin, config.join(p.root, p.mcp_file))
+    }
+    let read = try {
+        let path = inside(p.root, p.mcp_file) ?? { fail error("The plugin \"${p.name}\" names a file with servers outside its folder.") }
+        file.path = config.canonicalize(path)
+        let text = try { config.read_text_bounded(file.path, MOST_CONFIG)? } catch {
+            e => if e.kind is .NotFound { return .None } else { fail error("Failed to read ${file.path}: ${reason(e.kind)}") }
+        }
+        mcp_core.read_plugin_servers(text, file.path, p.name)?
+    }
+    match move read {
+        .Err(e) => {
+            warnings.push(e.message.clone())
+            file.parse_error = .Some(e.message.clone())
+        }
+        .Ok(listed) => {
+            for w in listed.warnings { warnings.push(w.clone()) }
+            for s in listed.servers {
+                match (try in_plugin(s, p.root)) {
+                    .Err(e) => warnings.push(e.message.clone())
+                    .Ok(server) => {
+                        server.enabled = .Some(overrides.mcp_servers.get_cloned(mcp_core.override_key(p.id, s.name)) ?? s.enabled ?? true)
+                        server.icon = config_core.either(s.icon.clone(), p.icon.clone())
+                        out.push(mcp_core.Entry { server, source: .Plugin, plugin: .Some(of.clone()) })
+                        file.server_count += 1
+                    }
+                }
+            }
+        }
+    }
+    .Some(file)
+}
+
+/// Whose path it is, and the plugin's folder.
+priv struct Of { server: str, root: str }
+
+/// `s` with the paths in the plugin's folder made whole. None may lead out of it.
+priv fn in_plugin(s: protocol.McpServerInput, root: str) -> protocol.McpServerInput needs { std.sys.Fs } fails { mcp_core.Error } {
+    let .Stdio { command, args, env, cwd } = s.transport else { return s.clone() }
+    let of = Of { server: s.name.clone(), root: root.clone() }
+    let all: Option<Vec<str>> = .None
+    if args is .Some(given) {
+        let made: Vec<str> = []
+        for a in given { made.push(of.word(a, "argument \"${mcp_core.clean_line(a, 100)}\"")?) }
+        all = .Some(made)
+    }
+    let folder: Option<str> = .None
+    if cwd is .Some(dir) { folder = .Some(of.folder(mcp_core.expand_plugin_root(dir, root) ?? dir, "cwd")?) }
+    protocol.McpServerInput { transport: .Stdio { command: of.word(command, "command")?, args: all, env: env.clone(), cwd: folder }, ..s.clone() }
+}
+
+priv fn Of.word(o: Of, value: str, what: str) -> str needs { std.sys.Fs } fails { mcp_core.Error } {
+    if mcp_core.expand_plugin_root(value, o.root) is .Some(full) { return o.folder(full, what)? }
+    match mcp_core.plugin_path(value) {
+        .Inside => o.folder(value, what)?
+        .MaybeInside => {
+            let path = inside(o.root, value) ?? ""
+            let st: Option<std.sys.Stat> = if path == "" { .None } else { try std.sys.Fs.stat(path) }
+            if st is .Some(_) { path } else { value.clone() }
+        }
+        .Other => value.clone()
+    }
+}
+
+priv fn Of.folder(o: Of, value: str, what: str) -> str needs { std.sys.Fs } fails { mcp_core.Error } {
+    inside(o.root, value) ?? { fail error("Plugin MCP server \"${o.server}\" resolves ${what} outside the plugin root.") }
+}
+
+// ---- For the settings ----
+
+/// What the settings show.
+pub fn servers_event(dirs: config.ConfigDirs) -> protocol.McpServersEvent needs { std.sys.Clock, std.sys.Fs } {
+    let c = read_catalog(dirs)
+    let keys = Keys.read(dirs, .User, mut c.merged.warnings)
+    let of_project = Keys.read(dirs, .Workspace, mut c.merged.warnings)
+    let now = now_ms()
+    let servers: Vec<protocol.McpServer> = []
+    for e in c.merged.winners {
+        let scope = e.credentials_scope()
+        let s = e.server.clone()
+        let state = mcp_core.auth_state(s, (if scope is .Workspace { of_project } else { keys }).all.of(s.name), now)
+        let p = e.plugin.clone()
+        servers.push(protocol.McpServer {
+            name: s.name, transport: s.transport, enabled: .Some(s.enabled ?? true), required: s.required, retries: s.retries, auth: s.auth, icon: s.icon, source: e.source,
+            inherited: !e.is_from_workspace(), auth_mode: state.mode, auth_scope: scope, auth_message: state.message,
+            plugin_id: if p is .Some(x) { .Some(x.id.clone()) } else { .None }, plugin_name: if p is .Some(x) { .Some(x.name.clone()) } else { .None },
+            plugin_display_name: if p is .Some(x) { .Some(x.display_name.clone()) } else { .None }, plugin_scope: if p is .Some(x) { .Some(x.scope) } else { .None },
+        })
+    }
+    protocol.McpServersEvent { session_id: .None, servers, files: c.files, warnings: if c.merged.warnings.is_empty() { .None } else { .Some(c.merged.warnings) } }
+}
+
+priv struct Keys { all: mcp_core.Credentials }
+
+/// To look something up. A file that can't be read has none.
+priv fn Keys.read(dirs: config.ConfigDirs, scope: protocol.InstallScope, mut warnings: Vec<str>) -> Keys needs { std.sys.Fs } {
+    match (try saved_credentials(dirs, scope)) {
+        .Ok(all) => Keys { all }
+        .Err(e) => {
+            warnings.push(e.message.clone())
+            Keys { all: mcp_core.Credentials.empty() }
+        }
+    }
+}
+
+// ---- For a turn ----
+
+pub struct ToStart {
+    pub servers: Vec<Server> = [],
+    /// For the log: servers that don't start and why, and what is wrong with the files.
+    pub notes: Vec<str> = [],
+}
+
+/// The servers that are switched on. Those of the project only if the user trusts it, because one is a program that the
+/// project chose.
+pub fn servers_to_start(dirs: config.ConfigDirs, trusts_workspace: bool) -> ToStart needs { std.sys.Fs } {
+    let c = read_catalog(dirs)
+    let out = ToStart { notes: c.merged.warnings.clone() }
+    let taken: Vec<mcp_core.Entry> = []
+    let needs_project = false
+    for e in c.merged.winners {
+        if !e.is_enabled() { continue }
+        if e.is_from_workspace() {
+            if !trusts_workspace {
+                out.notes.push("[MCP] Not auto-starting workspace ${kind_word(e.server.transport)} server \"${e.server.name}\" because trustWorkspaceMcp is false.")
+                continue
+            }
+            needs_project = true
+        }
+        taken.push(e.clone())
+    }
+    let of_user = Keys.read(dirs, .User, mut out.notes)
+    let of_project = if needs_project { Keys.read(dirs, .Workspace, mut out.notes) } else { Keys { all: mcp_core.Credentials.empty() } }
+    for e in taken { out.servers.push(Server { entry: e.clone(), saved: (if e.is_from_workspace() { of_project } else { of_user }).all.of(e.server.name) }) }
+    out
+}
+
+fn kind_word(t: protocol.McpServerTransport) -> str {
+    match t {
+        .Stdio { .. } => "stdio"
+        .Http { .. } => "http"
+        .Sse { .. } => "sse"
+    }
+}
+
+/// The server that a request of the user's means, also one that is switched off or not trusted.
+pub fn find_server(dirs: config.ConfigDirs, w: mcp_core.Wanted) -> Server needs { std.sys.Fs } fails { mcp_core.Error } {
+    let entry = read_catalog(dirs).merged.find(w)?
+    let saved = saved_credentials(dirs, entry.credentials_scope())?.of(entry.server.name)
+    Server { entry, saved }
+}

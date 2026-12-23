@@ -1,0 +1,330 @@
+/// Messages over HTTP.
+///
+/// Each of ours is a request of its own. The answer comes as JSON, or as a stream of events in which the server can also ask us
+/// something. Only the oldest kind of server (`sse`) sends everything on one stream that stays open.
+///
+/// A key or login goes to the address in the config and nowhere else: `model_http` follows a redirect only on the same server.
+namespace mcp
+
+struct Web {
+    /// From the config, and checked.
+    url: std.url.Url,
+    is_sse: bool,
+    proxies: model_http.ProxySettings,
+}
+
+struct Post {
+    /// The request, or 0 for a notice or an answer of ours.
+    id: u64 = 0,
+    method: str = "",
+    text: str,
+    headers: Vec<(str, str)> = [],
+    wait_ms: u64,
+}
+
+priv const MOST_ERROR: u64 = 64 * 1024
+/// How long the rest of an error may take, and how long the start of a stream.
+priv const ERROR_MS: u64 = 10_000
+priv const OPEN_MS: u64 = 10_000
+/// How long to wait before we ask again for a stream that broke, and how often.
+priv const AGAIN_MS: u64 = 500
+priv const MOST_TRIES: u64 = 5
+
+/// The headers that a modern server wants for a request, so that others on the way can read what it is.
+fn Connection.name_headers(c: Connection, method: str, params: std.json.Value, more: Vec<(str, str)>) -> Vec<(str, str)> {
+    if c.web is .None || c.era() is .Legacy { return [] }
+    let out: Vec<(str, str)> = [("Mcp-Method", method.clone())]
+    if mcp_core.header_name_of(method, params) is .Some(name) { out.push(("Mcp-Name", mcp_core.header_value(name))) }
+    for (name, value) in more { out.push((name.clone(), value.clone())) }
+    out
+}
+
+/// Sends a request, and leaves its answer in the hub.
+fn Connection.post_request(c: Connection, p: Post) needs { Io } {
+    if (try c.post(p)) is .Err(e) { c.hub.with { mut h => h.settle(p.id, .Err(e.clone())) } }
+}
+
+fn Connection.post_note(c: Connection, n: Note, wait_ms: u64) needs { Io } fails { Failure } { c.post(Post { text: n.text.clone(), headers: n.headers.clone(), wait_ms })? }
+
+priv fn Connection.post(c: Connection, p: Post) needs { Io } fails { Failure } {
+    let r = c.open_post(p)?
+    defer r.close()
+    if !r.is_ok() { fail c.refused(mut r) }
+    if p.method == "initialize" { c.keep_session(r.headers().get_cloned("mcp-session-id") ?? "") }
+    // The oldest servers answer on their stream.
+    if p.id == 0 || c.is_sse() { return }
+    match content_type(r) {
+        "text/event-stream" => c.follow(mut r, p)?
+        "application/json" => {
+            let text = c.read_text(mut r, mcp_core.MOST_MESSAGE, .None)?
+            c.take(text, p.id)?
+            if c.is_open(p.id) { fail c.lost("it answered with something else") }
+        }
+        kind => fail c.lost("it answered ${p.method} with \"${mcp_core.clean_line(kind, 60)}\", which isn't MCP")
+    }
+}
+
+fn Connection.is_sse(c: Connection) -> bool { if c.web is .Some(web) { web.is_sse } else { false } }
+
+fn Connection.lost(c: Connection, why: str) -> Failure { .Lost { why: "Lost MCP server \"${c.server.name}\": $why" } }
+
+priv fn Connection.is_open(c: Connection, id: u64) -> bool { c.hub.with { mut h => h.is_open(id) } }
+
+priv fn Connection.take(c: Connection, text: str, on: u64) needs { std.sys.Clock } fails { Failure } {
+    let messages = mcp_core.read_messages(text) catch { e => fail c.lost(e.message) }
+    let now = std.sys.Clock.now()
+    c.hub.with { mut h => for m in messages { h.take(m, on, false, now) } }
+}
+
+priv fn content_type(r: model_http.Reply) -> str {
+    let all = r.headers().get_cloned("content-type") ?? ""
+    let end = all.find(";") catch { NotFound { .. } => all.len() }
+    std.text.ascii_lower_str(all[0..end].trim().clone())
+}
+
+/// Only what can go into a header again.
+priv fn Connection.keep_session(c: Connection, id: str) {
+    let is_good = id.len() <= 1_024
+    for ch in id.chars() { if ch < 0x21 || ch > 0x7e { is_good = false } }
+    c.hub.with { mut h => h.session = if is_good { id.clone() } else { "" } }
+}
+
+// ---- One request ----
+
+/// Sends it with the key or login. If the server doesn't take the login, we renew it once.
+priv fn Connection.open_post(c: Connection, p: Post) -> model_http.Reply needs { Io } fails { Failure } {
+    let used = c.fresh_token()?
+    let r = c.open_once(p, .Post)?
+    if r.status() != 401 || !c.can_renew() { return r }
+    r.close()
+    c.renew(used)?
+    c.open_once(p, .Post)?
+}
+
+priv fn Connection.open_once(c: Connection, p: Post, method: http.Method) -> model_http.Reply needs { Io } fails { Failure } {
+    let .Some(web) = c.web else { fail c.lost("it has no address") }
+    let to = c.hub.with { mut h => h.post_to.clone() }
+    let is_get = method is .Get
+    let headers = c.headers(p, is_get)?
+    model_http.Reply.open(model_http.Ask {
+        method, url: if is_get || to == "" { web.url.text } else { to }, headers, body: std.bytes.of_str(p.text), headers_timeout_ms: p.wait_ms,
+        // A tool may only run once.
+        proxies: web.proxies.clone(), plain_http: true, resends: p.method != "tools/call",
+    }) catch { e => fail lost(e, c.server.name) }
+}
+
+priv fn Connection.headers(c: Connection, p: Post, is_get: bool) -> Map<str, str> fails { Failure } {
+    let (saved, greeting, session) = c.hub.with { mut h => (h.saved.clone(), h.greeting.clone(), h.session.clone()) }
+    let auth = mcp_core.auth_header(c.server, saved)
+    if auth is .Some(_) && c.web is .Some(web) { if !mcp_core.may_get_secret(web.url) {
+        fail .Refused { why: "The key or login for MCP server \"${c.server.name}\" isn't sent, because ${mcp_core.clean_line(web.url.origin(), 200)} has no TLS and everybody on the way could read it. Use https://." }
+    } }
+    let out = mcp_core.request_headers(c.server, auth)
+    put(mut out, "Accept", if is_get { "text/event-stream" } else { "application/json, text/event-stream" })
+    if !is_get { put(mut out, "Content-Type", "application/json") }
+    // This one begins a session.
+    if p.method != "initialize" {
+        if greeting.version != "" { put(mut out, "MCP-Protocol-Version", greeting.version) }
+        if session != "" { put(mut out, "Mcp-Session-Id", session) }
+    }
+    for (name, value) in p.headers { put(mut out, name, value) }
+    out
+}
+
+/// Sets a header in place of one from the config with the same name.
+priv fn put(mut m: Map<str, str>, name: str, value: str) {
+    for known in [k.clone() for k in m.keys_view() if std.text.eq_ignore_ascii_case(k, name)] { let _ = m.shift_remove(known) }
+    m.insert(name.clone(), value.clone())
+}
+
+/// What the server's refusal means.
+priv fn Connection.refused(c: Connection, mut r: model_http.Reply) -> Failure needs { Io } {
+    let status = r.status()
+    let name = c.server.name
+    let refusal = mcp_core.read_refusal(r.headers().get_cloned("www-authenticate") ?? "")
+    if status == 403 && refusal.error == .Some("insufficient_scope") {
+        c.want_scope(refusal.scope ?? "")
+        return .SignIn { why: "The login for MCP server \"$name\" doesn't allow this. Sign in to the server again to allow more." }
+    }
+    let session = c.hub.with { mut h => h.session.clone() }
+    if status == 404 && session != "" { return .SessionOver }
+    // The status alone says enough if this can't be read.
+    let read: Option<str> = try c.read_text(mut r, MOST_ERROR, .Some(ERROR_MS))
+    let body = read ?? ""
+    if status == 401 {
+        return if c.server.auth is .Some(.Oauth { .. }) { wants_login(name) } else { .SignIn { why: "MCP server \"$name\" refused the request (HTTP 401). Check its key." } }
+    }
+    let v = std.json.Value.parse(body) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let e = loose.member(v, "error") ?? .Null
+    if loose.string_at(v, "jsonrpc") is .Some(_) && e.is_object() { return .Rpc { error: mcp_core.RpcError.of(e) } }
+    let said = mcp_core.clean_line(mcp_core.hide(body, c.secrets()), 300)
+    .Http { status, why: "MCP server \"$name\" answered with HTTP $status${if said == "" { "" } else { ": $said" }}" }
+}
+
+/// What a server may not repeat to the user or the model.
+priv fn Connection.secrets(c: Connection) -> Vec<str> {
+    let saved = c.hub.with { mut h => h.saved.clone() }
+    let out: Vec<str> = []
+    if saved.api_key is .Some(k) { out.push(k.api_key.clone()) }
+    if saved.oauth is .Some(login) { if login.tokens is .Some(t) { out.push(t.access_token.clone()) } }
+    for (_, value) in mcp_core.request_headers(c.server, .None).entries() { out.push(value.clone()) }
+    out
+}
+
+/// The whole body, if it has at most `most` bytes. With `wait_ms`, it's as much as came in that time.
+priv fn Connection.read_text(c: Connection, mut r: model_http.Reply, most: u64, wait_ms: Option<u64>) -> str needs { Io } fails { Failure } {
+    let until: Option<u64> = if wait_ms is .Some(ms) { .Some(std.sys.Clock.now() + ms * 1_000_000) } else { .None }
+    let out: Vec<u8> = []
+    loop {
+        match (try r.next(until)) {
+            .Ok(.Some(piece)) => {
+                if out.len() + piece.len() > most {
+                    if until is .Some(_) { break }
+                    fail c.lost("it sent a message of more than ${most / 1024 / 1024} MB")
+                }
+                out.push_bytes(piece)
+            }
+            .Ok(.None) => break
+            .Err(e) => if until is .Some(_) { break } else { fail lost(e, c.server.name) }
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// ---- Streams ----
+
+/// Reads the stream that answers `p`. If it breaks, a legacy server can go on where it was.
+priv fn Connection.follow(c: Connection, mut r: model_http.Reply, p: Post) needs { Io } fails { Failure } {
+    let events = mcp_core.Events.new()
+    let broke = try c.read_events(mut r, mut events, p.id)
+    let tries: u64 = 0
+    loop {
+        if !c.is_open(p.id) { return }
+        if (broke is .Err(e) && e is .Cancelled) || std.tasks.scope_cancelled() { fail .Cancelled }
+        if c.era() is .Modern || events.last_id == "" || tries >= MOST_TRIES {
+            fail if broke is .Err(e) { e } else { c.lost("it ended the stream without an answer") }
+        }
+        tries += 1
+        std.tasks.sleep(std.time.millis((events.retry_ms ?? AGAIN_MS).to_i64())) catch { std.tasks.Cancelled { .. } => fail .Cancelled }
+        let before = events.last_id.clone()
+        broke = try c.read_again(mut events, p.id)
+        if events.last_id != before { tries = 0 }
+    }
+}
+
+priv fn Connection.read_again(c: Connection, mut events: mcp_core.Events, id: u64) needs { Io } fails { Failure } {
+    let r = c.open_stream_after(events.last_id)?
+    defer r.close()
+    if !r.is_ok() || content_type(r) != "text/event-stream" { fail c.lost("the connection broke, and it can't go on") }
+    events.restart()
+    c.read_events(mut r, mut events, id)?
+}
+
+/// Until the request has its answer, or the stream ends.
+priv fn Connection.read_events(c: Connection, mut r: model_http.Reply, mut events: mcp_core.Events, id: u64) needs { Io } fails { Failure } {
+    while c.is_open(id) {
+        let piece = r.next(.None) catch { e => fail lost(e, c.server.name) }
+        let .Some(bytes) = piece else { return }
+        let all = events.add(bytes) catch { e => fail c.lost(e.message) }
+        for e in all { if e.kind == "message" && e.data.trim() != "" { c.take(e.data, id)? } }
+    }
+}
+
+priv fn Connection.open_stream_after(c: Connection, after: str) -> model_http.Reply needs { Io } fails { Failure } {
+    c.open_once(Post { text: "", wait_ms: LONG_OPEN_MS, headers: if after == "" { [] } else { [("Last-Event-ID", after.clone())] } }, .Get)?
+}
+
+/// Some servers only answer once they have something to say.
+priv const LONG_OPEN_MS: u64 = LONGEST_MS
+
+/// Whether a request should also open the stream for what the server says by itself.
+fn Connection.wants_stream(c: Connection, method: str) -> bool {
+    if c.web is .None || c.is_sse() || method == "initialize" { return false }
+    c.hub.with { mut h => h.greeting.era is .Legacy && h.greeting.version != "" && h.stream is .Wanted }
+}
+
+/// Opens that stream. It stays open after the request.
+fn Connection.open_stream(c: Connection) needs { Io } {
+    let after: Option<str> = c.hub.with { mut h => if h.stream is .Wanted {
+        h.stream = .Opening
+        Option.Some(h.stream_after.clone())
+    } else { Option.None } }
+    let .Some(last) = after else { return }
+    let state: StreamState = match (try c.open_stream_after(last)) {
+        .Ok(r) => if r.is_ok() && content_type(r) == "text/event-stream" {
+            c.pipe.with { mut p => p.streams.push(Stream { reply: move r, events: mcp_core.Events.after(last) }) }
+            .Open
+        } else {
+            // Most servers have none, and say so with a 405.
+            r.close()
+            .Refused
+        }
+        .Err(_) => .Wanted
+    }
+    c.hub.with { mut h =>
+        h.stream_tries += if state is .Wanted && !std.tasks.scope_cancelled() { 1 } else { 0 }
+        h.stream = if h.stream_tries > MOST_TRIES { .Refused } else { state }
+    }
+}
+
+/// Opens the one stream of an old server, which first says where our messages go.
+fn Connection.open_sse(c: Connection) needs { Io } fails { Failure } {
+    let .Some(web) = c.web else { return }
+    let used = c.fresh_token()?
+    let r = c.open_sse_once()?
+    if r.status() == 401 && c.can_renew() {
+        r.close()
+        c.renew(used)?
+        r = c.open_sse_once()?
+    }
+    if !r.is_ok() {
+        let e = c.refused(mut r)
+        r.close()
+        fail e
+    }
+    let s = Stream { reply: r, events: mcp_core.Events.new() }
+    let to = try c.read_endpoint(mut s, web.url)
+    match to {
+        .Ok(url) => {
+            c.hub.with { mut h => h.post_to = url.clone() }
+            c.pipe.with { mut p => p.streams.push(move s) }
+        }
+        .Err(e) => {
+            s.close()
+            fail e
+        }
+    }
+}
+
+priv fn Connection.open_sse_once(c: Connection) -> model_http.Reply needs { Io } fails { Failure } { c.open_once(Post { text: "", wait_ms: OPEN_MS }, .Get)? }
+
+priv fn Connection.read_endpoint(c: Connection, mut s: Stream, from: std.url.Url) -> str needs { Io } fails { Failure } {
+    let until = std.sys.Clock.now() + OPEN_MS * 1_000_000
+    loop {
+        let heard = s.next(.Some(until)) catch {
+            mcp_core.Error { message } => fail c.lost(message)
+            e => fail lost(e, c.server.name)
+        }
+        match heard {
+            .Event { e } => if e.kind == "endpoint" {
+                // Our key goes there, so it has to be the same server.
+                let to: Option<std.url.Url> = try from.resolve(e.data.trim())
+                if to is .Some(u) { if u.origin() == from.origin() && u.userinfo == "" { return u.text.clone() } }
+                fail c.lost("it wants our messages at another server")
+            }
+            .Nothing => fail .TimedOut { why: "MCP server \"${c.server.name}\" did not say where to send messages within ${OPEN_MS / 1_000}s" }
+            .End => fail c.lost("it ended its stream at once")
+        }
+    }
+}
+
+/// Tells a legacy server that we don't need the session any more.
+fn Connection.end_session(c: Connection) needs { Io } {
+    if c.web is .None || c.is_sse() { return }
+    let session = c.hub.with { mut h =>
+        h.unsent = []
+        h.session.clone()
+    }
+    if session == "" { return }
+    if (try c.open_once(Post { text: "", wait_ms: 3_000 }, .Delete)) is .Ok(r) { r.close() }
+}

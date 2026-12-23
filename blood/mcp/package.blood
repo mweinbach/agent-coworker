@@ -1,0 +1,22 @@
+/// `mcp`: the client for MCP servers: connections to programs and over HTTP, calls of their tools, their skills, and the
+/// login. Ported from the parts of `crates/cowork-mcp` that talk to servers.
+Package {
+    name: "mcp"
+    src: "src"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "agent_program", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "config_core" }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "loose" }
+        Dep { name: "mcp_core" }
+        Dep { name: "mcp_files", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "protocol" }
+        Dep { name: "wire" }
+    ]
+    test_caps: [.Env, .Tty]
+    ffi: Ffi {}
+}

@@ -10,10 +10,13 @@ pub struct Launch {
     pub cwd: str,
     /// All it gets. Make it with [[child_env]].
     pub env: std.sys.EnvMap,
+    /// The longest line we read.
+    pub most_line: u64 = 33_554_432,
 }
 
 pub linear struct Program {
     priv name: str,
+    priv most_line: u64,
     priv child: std.sys.IoChild,
     /// Printed, but not a whole line yet. The first `seen` bytes have no end of line.
     priv got: std.bytes.Bytes,
@@ -25,9 +28,6 @@ pub linear struct Program {
 
 /// How long [[Program.next]] waits for the program before it looks whether there is something else to do.
 pub const PAUSE_NS: u64 = 20_000_000
-
-/// The longest line we read.
-priv const MOST_LINE: u64 = 32 * 1024 * 1024
 
 /// How much of what it says about errors we keep.
 priv const MOST_ERRORS: u64 = 8 * 1024
@@ -48,7 +48,7 @@ pub fn Program.start(launch: Launch) -> Program needs { std.sys.Process } fails 
     }
     let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(command, options) catch { e => fail protocol_error("Failed to start ${launch.name} (${launch.command}): ${std.text.show(e)}") }
-    Program { name: launch.name.clone(), child, got: std.bytes.Bytes.new(), seen: 0, errors: std.bytes.Bytes.new(), ended: false }
+    Program { name: launch.name.clone(), most_line: launch.most_line, child, got: std.bytes.Bytes.new(), seen: 0, errors: std.bytes.Bytes.new(), ended: false }
 }
 
 fn protocol_error(message: str) -> inference.CallError { inference.CallError { message: message.clone() } }
@@ -59,6 +59,13 @@ pub fn Program.send(mut p: Program, line: str) fails { inference.CallError } {
     all.push_str(line)
     all.push_byte('\n')
     p.child.write_all(all) catch { e => fail p.failure(e) }
+}
+
+/// Sends as much of `bytes` as the program takes right now, and returns how much that was. For a program that we may only
+/// wait for by reading, because it may be waiting for us to read.
+pub fn Program.write_some(mut p: Program, bytes: [u8]) -> u64 fails { inference.CallError } {
+    if bytes.len() == 0 { return 0 }
+    p.child.write_some(bytes) catch { e => if e.kind is .WouldBlock { 0 } else { fail p.failure(e) } }
 }
 
 /// Sends `lines` even if the scope is cancelled, but only as far as they fit in the pipe right now.
@@ -105,7 +112,7 @@ priv fn Program.take_line(mut p: Program) -> Option<str> fails { inference.CallE
     let bytes = p.got.view_of()
     let at = p.seen
     while at < bytes.len() && bytes[at] != '\n' { at += 1 }
-    if at > MOST_LINE { fail protocol_error("${p.name} sent a line of more than ${MOST_LINE} bytes.") }
+    if at > p.most_line { fail protocol_error("${p.name} sent a line of more than ${p.most_line} bytes.") }
     if at == bytes.len() {
         p.seen = at
         return .None

@@ -1,0 +1,304 @@
+/// The protocol's messages, in both of its generations.
+///
+/// A server of the modern one (`2026-07-28`) needs no handshake: every request says in `_meta` which version we speak and
+/// what we can do, and a server that needs something from the user says so in its result. A legacy one starts with
+/// `initialize`, and sends requests of its own.
+namespace mcp_core
+
+@derive(Copy, Eq, Show)
+pub enum Era { Modern, Legacy }
+
+pub const MODERN_VERSION: str = "2026-07-28"
+/// Newest first.
+pub const LEGACY_VERSIONS: [str; 5] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
+
+pub const META_VERSION: str = "io.modelcontextprotocol/protocolVersion"
+pub const META_CAPABILITIES: str = "io.modelcontextprotocol/clientCapabilities"
+pub const META_CLIENT: str = "io.modelcontextprotocol/clientInfo"
+pub const META_SERVER: str = "io.modelcontextprotocol/serverInfo"
+pub const META_SUBSCRIPTION: str = "io.modelcontextprotocol/subscriptionId"
+pub const TASKS: str = "io.modelcontextprotocol/tasks"
+pub const SKILLS: str = "io.modelcontextprotocol/skills"
+
+pub const METHOD_NOT_FOUND: i64 = -32601
+pub const INVALID_PARAMS: i64 = -32602
+pub const INTERNAL_ERROR: i64 = -32603
+pub const HEADER_MISMATCH: i64 = -32020
+pub const MISSING_CAPABILITY: i64 = -32021
+pub const UNSUPPORTED_VERSION: i64 = -32022
+/// Only in `2025-11-25`: the user has to open a page before the call can run.
+pub const NEEDS_URL: i64 = -32042
+
+/// The most bytes of one message.
+pub const MOST_MESSAGE: u64 = 10 * 1024 * 1024
+
+// ---- What we can do ----
+
+/// What the session that makes a call can do for a server.
+@derive(Copy, Eq, Show)
+pub struct Features {
+    pub roots: bool = true,
+    pub sampling: bool = false,
+    pub sampling_tools: bool = false,
+    pub elicit_form: bool = false,
+    pub elicit_url: bool = false,
+}
+
+pub fn Features.capabilities(f: Features, era: Era) -> std.json.Value {
+    let out = std.json.object()
+    if f.roots { out.push("roots", if era is .Legacy { loose.object([("listChanged", loose.flag(false))]) } else { nothing() }) }
+    if f.sampling { out.push("sampling", if f.sampling_tools { loose.object([("tools", nothing())]) } else { nothing() }) }
+    if f.elicit_form || f.elicit_url {
+        let ways = std.json.object()
+        if f.elicit_form { ways.push("form", nothing()) }
+        if f.elicit_url { ways.push("url", nothing()) }
+        out.push("elicitation", ways.finish())
+    }
+    if era is .Modern { out.push("extensions", loose.object([(TASKS, nothing())])) }
+    out.finish()
+}
+
+pub fn client_info(version: str) -> std.json.Value {
+    loose.object([("name", loose.text("cowork")), ("title", loose.text("Cowork")), ("version", loose.text(version))])
+}
+
+/// `params` with `members` added to its `_meta`.
+pub fn with_meta(params: std.json.Value, members: [(str, std.json.Value)]) -> std.json.Value {
+    let out = config_core.object_of(params) ?? Map.new()
+    let meta = config_core.section(out, "_meta") ?? Map.new()
+    for (key, value) in members { meta.insert(key.clone(), value.clone()) }
+    out.insert("_meta", config_core.object_value(meta))
+    config_core.object_value(out)
+}
+
+/// `v` with `key` set to `value`.
+pub fn with_member(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = config_core.object_of(v) ?? Map.new()
+    out.insert(key.clone(), value.clone())
+    config_core.object_value(out)
+}
+
+// ---- Writing ----
+
+pub fn request(id: u64, method: str, params: std.json.Value) -> str {
+    envelope([("id", std.json.Value.from_u64(id)), ("method", loose.text(method)), ("params", if params.is_null() { loose.object([]) } else { params.clone() })])
+}
+
+pub fn notice(method: str, params: std.json.Value) -> str {
+    if params.is_null() { envelope([("method", loose.text(method))]) } else { envelope([("method", loose.text(method)), ("params", params.clone())]) }
+}
+
+pub fn answer(id: std.json.Value, result: std.json.Value) -> str { envelope([("id", id.clone()), ("result", result.clone())]) }
+
+pub fn refusal(id: std.json.Value, code: i64, message: str) -> str {
+    envelope([("id", id.clone()), ("error", loose.object([("code", std.json.Value.from_i64(code)), ("message", loose.text(message))]))])
+}
+
+priv fn envelope(members: [(str, std.json.Value)]) -> str {
+    let out = std.json.object()
+    out.push("jsonrpc", loose.text("2.0"))
+    for (key, value) in members { out.push(key, value) }
+    out.finish().encode()
+}
+
+// ---- Reading ----
+
+/// An error that the server answered with.
+@derive(Eq)
+pub struct RpcError {
+    pub code: i64,
+    /// Ready for the user's screen.
+    pub message: str,
+    pub data: std.json.Value = .Null,
+}
+
+pub fn RpcError.of(v: std.json.Value) -> RpcError {
+    let said = clean(loose.text_at(v, "message") ?? "MCP request failed")
+    RpcError {
+        code: (loose.member(v, "code") ?? .Null).as_i64() ?? INTERNAL_ERROR,
+        message: if said.len() > MOST_SHOWN { "${said[0..said.floor_char_boundary(MOST_SHOWN)]}…" } else { said },
+        data: loose.member(v, "data") ?? .Null,
+    }
+}
+
+/// Only a modern server sends such an error.
+pub fn RpcError.is_modern(e: RpcError) -> bool { e.code == HEADER_MISMATCH || e.code == MISSING_CAPABILITY || e.code == UNSUPPORTED_VERSION }
+
+/// The versions that the server speaks, if the error is about ours.
+pub fn RpcError.versions(e: RpcError) -> Vec<str> { words_in(loose.member(e.data, "supported") ?? .Null) }
+
+fn words_in(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in loose.items_of(v) { if x.as_str() is .Some(s) { out.push(s) } }
+    out
+}
+
+/// A message from the server.
+pub enum Message {
+    Answer { id: u64, result: std.json.Value },
+    /// Without an id, the server couldn't read what we sent.
+    Failed { id: Option<u64>, error: RpcError },
+    /// A request of the server's.
+    Asked { id: std.json.Value, method: str, params: std.json.Value },
+    Told { method: str, params: std.json.Value },
+}
+
+/// The messages in one piece of JSON: one, or in the version of March 2025 a list. Skips what isn't a message.
+pub fn read_messages(text: str) -> Vec<Message> fails { Error } {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail error("The server sent something that isn't JSON.") }
+    let out: Vec<Message> = []
+    let all = loose.items_of(v)
+    if !v.is_array() { all.push(v) }
+    for one in all { if message_in(one) is .Some(m) { out.push(m) } }
+    out
+}
+
+priv fn message_in(v: std.json.Value) -> Option<Message> {
+    let id = loose.value_at(v, "id")
+    if loose.string_at(v, "method") is .Some(method) {
+        let params = loose.member(v, "params") ?? .Null
+        if id is .Some(i) { return if i.is_str() || i.is_number() { .Some(.Asked { id: i, method, params }) } else { .None } }
+        return .Some(.Told { method, params })
+    }
+    let ours = our_id(id ?? .Null)
+    if loose.value_at(v, "error") is .Some(e) { return .Some(.Failed { id: ours, error: RpcError.of(e) }) }
+    let .Some(at) = ours else { return .None }
+    if loose.member(v, "result") is .Some(result) { .Some(.Answer { id: at, result }) } else { .None }
+}
+
+/// Our ids are numbers, but some servers send them back as text.
+priv fn our_id(v: std.json.Value) -> Option<u64> {
+    if v.as_u64() is .Some(n) { return .Some(n) }
+    let .Some(s) = v.as_str() else { return .None }
+    try std.num.parse_u64(s)
+}
+
+// ---- Results ----
+
+/// How to read a result.
+pub enum Outcome {
+    Done,
+    /// The server needs these answers first. Then the same request goes out again, with the answers and with `state`.
+    NeedsInput { requests: Map<str, std.json.Value>, state: Option<str> },
+    /// The request goes on as a task.
+    Task,
+    Unknown { kind: str },
+}
+
+pub fn outcome_of(result: std.json.Value) -> Outcome {
+    let kind = loose.string_at(result, "resultType") ?? "complete"
+    match kind {
+        "complete" => .Done
+        "task" => .Task
+        "input_required" => .NeedsInput { requests: config_core.object_of(loose.member(result, "inputRequests") ?? .Null) ?? Map.new(), state: loose.string_at(result, "requestState") }
+        _ => .Unknown { kind: clean_line(kind, 80) }
+    }
+}
+
+/// The text of a tool's result that says it failed.
+pub fn failed_text(result: std.json.Value) -> Option<str> {
+    if (loose.member(result, "isError") ?? .Null).as_bool() != .Some(true) { return .None }
+    let texts: Vec<str> = []
+    for part in loose.items_of(loose.member(result, "content") ?? .Null) { if loose.string_at(part, "text") is .Some(t) { texts.push(t) } }
+    .Some(if texts.is_empty() { "MCP tool returned isError: true" } else { std.text.join(texts, "\n") })
+}
+
+// ---- The headers of a modern request ----
+
+/// What `Mcp-Name` says about a request.
+pub fn header_name_of(method: str, params: std.json.Value) -> Option<str> {
+    match method {
+        "tools/call" | "prompts/get" => loose.string_at(params, "name")
+        "resources/read" => loose.string_at(params, "uri")
+        _ => .None
+    }
+}
+
+/// `value` for a header. What isn't plain text becomes `=?base64?…?=`, and so does a text that looks like that.
+pub fn header_value(value: str) -> str {
+    let plain = value != "" && !value.starts_with(" ") && !value.starts_with("\t") && !value.ends_with(" ") && !value.ends_with("\t")
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        plain = plain && (c == '\t' || (c >= 0x20 && c <= 0x7e))
+    }
+    if plain && !(value.starts_with("=?base64?") && value.ends_with("?=")) { value.clone() } else { "=?base64?${std.enc.base64_str(std.bytes.of_str(value), .Standard)}?=" }
+}
+
+/// A parameter of a tool that also goes into a header, `Mcp-Param-` and this name.
+@derive(Eq, Show)
+pub struct ParamHeader { pub name: str, pub path: Vec<str> }
+
+/// The `x-mcp-header` marks in a tool's schema. A tool with one that isn't allowed can't be used over HTTP.
+pub fn param_headers(schema: std.json.Value) -> Vec<ParamHeader> fails { Error } {
+    let out: Vec<ParamHeader> = []
+    reachable(schema, [], mut out)?
+    if marks_in(schema) != out.len() { fail error("x-mcp-header is only allowed on a property that is reached through `properties`") }
+    for i in 0..out.len() { for j in 0..i { if std.text.eq_ignore_ascii_case(out[i].name, out[j].name) { fail error("two properties have the x-mcp-header \"${clean_line(out[i].name, 80)}\"") } } }
+    out
+}
+
+priv fn reachable(schema: std.json.Value, path: Vec<str>, mut out: Vec<ParamHeader>) fails { Error } {
+    for (key, property) in (config_core.object_of(loose.member(schema, "properties") ?? .Null) ?? Map.new()).entries() {
+        let here = path.clone()
+        here.push(key.clone())
+        if loose.member(property, "x-mcp-header") is .Some(mark) {
+            let name = mark.as_str() ?? ""
+            if !is_token(name) { fail error("x-mcp-header \"${clean_line(name, 80)}\" isn't a name for a header") }
+            if !((loose.string_at(property, "type") ?? "") is "string" | "integer" | "boolean") { fail error("x-mcp-header \"${name}\" is on a property that isn't a string, an integer or a boolean") }
+            out.push(ParamHeader { name, path: here.clone() })
+        }
+        reachable(property, here, mut out)?
+    }
+}
+
+/// How many marks there are, wherever a schema can be. Rust also counts a property that is called `x-mcp-header`.
+priv fn marks_in(v: std.json.Value) -> u64 {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = 0
+            for i in 0..keys.len() {
+                if keys[i] == "x-mcp-header" { n += 1 }
+                if config_core.one_of(keys[i], SCHEMA_MAPS) {
+                    if values[i] is .Object { values: parts, .. } { for j in 0..parts.len() { n += marks_in(parts[j]) } }
+                } else if !(keys[i] is "default" | "const" | "enum" | "examples") {
+                    n += marks_in(values[i])
+                }
+            }
+            n
+        }
+        .List { items } => {
+            let n: u64 = 0
+            for i in 0..items.len() { n += marks_in(items[i]) }
+            n
+        }
+        _ => 0
+    }
+}
+
+fn is_token(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !letter && !"!#$$%&'*+-.^_`|~".contains(std.text.from_utf8_lossy([c])) { return false }
+    }
+    s != ""
+}
+
+priv const MOST_SAFE: i64 = 9_007_199_254_740_991
+
+/// The headers for a call with these arguments. An argument that is missing has none.
+pub fn param_values(headers: Vec<ParamHeader>, arguments: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for h in headers {
+        let v: std.json.Value = arguments.clone()
+        for key in h.path { v = loose.member(v, key) ?? .Null }
+        let text: Option<str> = match v {
+            .Str { value } => .Some(value.clone())
+            .Bool { value } => .Some("${value}")
+            .Number { .. } => if v.as_i64() is .Some(n) { if n >= -MOST_SAFE && n <= MOST_SAFE { .Some("${n}") } else { .None } } else { .None }
+            _ => .None
+        }
+        if text is .Some(t) { out.push(("Mcp-Param-${h.name}", header_value(t))) }
+    }
+    out
+}

@@ -1,0 +1,257 @@
+/// The tools of a server.
+namespace mcp_core
+
+/// The most tools that one server may bring, and the most bytes of one tool's schema.
+pub const MOST_TOOLS: u64 = 1_000
+priv const MOST_SCHEMA: u64 = 512 * 1024
+priv const MOST_TOOL_NAME: u64 = 256
+
+/// What a tool says about itself. The server may say anything here, so nothing that matters for safety may rest on it.
+@derive(Eq, Show, wire.Json)
+@wire.Json(open)
+pub struct Annotations {
+    @wire.Json(optional) pub title: Option<str> = .None,
+    @wire.Json(optional) pub read_only_hint: Option<bool> = .None,
+    @wire.Json(optional) pub destructive_hint: Option<bool> = .None,
+    @wire.Json(optional) pub idempotent_hint: Option<bool> = .None,
+    @wire.Json(optional) pub open_world_hint: Option<bool> = .None,
+}
+
+/// Whether a legacy server runs a tool as a task.
+@derive(Copy, Eq, Show)
+pub enum TaskUse { Never, Maybe, Always }
+
+@derive(Eq)
+pub struct Tool {
+    /// As the server knows it.
+    pub name: str,
+    pub title: Option<str> = .None,
+    pub description: str = "",
+    /// Already through [[clean_schema]].
+    pub input: std.json.Value,
+    pub output: Option<std.json.Value> = .None,
+    pub annotations: Option<Annotations> = .None,
+    pub task: TaskUse = .Never,
+    pub headers: Vec<ParamHeader> = [],
+    /// One of ours for the server's resources, prompts and skills.
+    pub is_ours: bool = false,
+}
+
+pub struct ToolPage {
+    pub tools: Vec<Tool> = [],
+    /// Tools that we skip, and why.
+    pub warnings: Vec<str> = [],
+    pub next: Option<str> = .None,
+}
+
+/// Reads a page of `tools/list`. With `mirrors`, the server gets some arguments in headers too, and a tool that asks for
+/// that in a wrong way has to be left out.
+pub fn read_tools(page: std.json.Value, mirrors: bool) -> ToolPage {
+    let out = ToolPage { next: next_page(page) }
+    for item in loose.items_of(loose.member(page, "tools") ?? .Null) {
+        let .Some(name) = loose.string_at(item, "name") else { continue }
+        match (try read_tool(item, name, mirrors)) {
+            .Ok(t) => out.tools.push(t)
+            .Err(e) => out.warnings.push("Skipped the tool \"${clean_line(name, 80)}\": ${e.message}")
+        }
+    }
+    out
+}
+
+/// The cursor for the next page. A server may write an empty one for the last page.
+pub fn next_page(page: std.json.Value) -> Option<str> {
+    let .Some(next) = loose.string_at(page, "nextCursor") else { return .None }
+    if next.trim() == "" { .None } else { .Some(next) }
+}
+
+priv fn read_tool(v: std.json.Value, name: str, mirrors: bool) -> Tool fails { Error } {
+    if name == "" || name.len() > MOST_TOOL_NAME || has_control(name) { fail error("its name is empty, too long or has characters that can't be shown") }
+    // What these two give is never cut, because we check it against the skill's own list.
+    if slug(name) is "mcp_skill_load" | "mcp_skill_read_file" { fail error("only we may have a tool with that name") }
+    let input = loose.member(v, "inputSchema") ?? .Null
+    if input.encode().len() > MOST_SCHEMA { fail error("its schema is too long") }
+    let output = loose.member(v, "outputSchema") ?? .Null
+    let use = loose.string_at(loose.member(v, "execution") ?? .Null, "taskSupport") ?? ""
+    let annotations: Option<Annotations> = try wire.decode<Annotations>(loose.member(v, "annotations") ?? .Null)
+    Tool {
+        name: name.clone(),
+        title: shown(loose.string_at(v, "title")),
+        description: short_description(clean(loose.string_at(v, "description") ?? "")),
+        input: clean_schema(input),
+        output: if output.is_object() && output.encode().len() <= MOST_SCHEMA { .Some(output) } else { .None },
+        annotations: if annotations is .Some(a) { .Some(Annotations { title: shown(a.title), ..a }) } else { .None },
+        task: match use { "required" => .Always, "optional" => .Maybe, _ => .Never },
+        headers: if mirrors { param_headers(input)? } else { [] },
+    }
+}
+
+priv fn shown(s: Option<str>) -> Option<str> { config_core.non_empty(clean_line(s ?? "", 200)) }
+
+/// Adds the tools of a page. A second tool with the same name would never be called, so it's left out.
+pub fn add_tools(mut all: Vec<Tool>, move page: Vec<Tool>) {
+    let names: Set<str> = Set.new()
+    for t in all { let _ = names.insert(t.name.clone()) }
+    for t in move page { if all.len() < MOST_TOOLS && names.insert(t.name.clone()) { all.push(t) } }
+}
+
+/// A tool with the name that the model calls it by.
+pub struct NamedTool {
+    pub qualified: str,
+    pub server: str,
+    pub tool: Tool,
+}
+
+/// The most characters of a tool's name that all providers take. A single longer one would make every turn fail.
+priv const MOST_QUALIFIED: u64 = 64
+/// How much of that is for the server. It leaves enough for the longest of our own names, so those are never cut.
+priv const MOST_SERVER_PART: u64 = 24
+/// For the `_2` of a name that is taken.
+priv const FOR_NUMBER: u64 = 3
+
+/// Gives every tool of all servers a name of its own. If two servers would get the same, the second is `server_2`, so
+/// that the end of a tool's name always says what it is. A part that is too long ends in a checksum of all of it.
+pub fn name_tools(servers: [(str, Vec<Tool>)]) -> Vec<NamedTool> {
+    let slugs: Set<str> = Set.new()
+    let used: Set<str> = Set.new()
+    let out: Vec<NamedTool> = []
+    for (server, tools) in servers {
+        let part = unused(fitting(slug(server), MOST_SERVER_PART), mut slugs)
+        let room = MOST_QUALIFIED - "mcp____".len() - FOR_NUMBER - part.len()
+        for t in tools { out.push(NamedTool { qualified: unused("mcp__${part}__${fitting(slug(t.name), room)}", mut used), server: server.clone(), tool: t.clone() }) }
+    }
+    out
+}
+
+priv fn fitting(name: str, most: u64) -> str { if name.len() <= most { name.clone() } else { "${name[0..most - 7]}_${sha256_hex(name)[0..6]}" } }
+
+priv fn unused(base: str, mut used: Set<str>) -> str {
+    let out = base.clone()
+    let n: u64 = 2
+    while !used.insert(out.clone()) {
+        out = "${base}_${n}"
+        n += 1
+    }
+    out
+}
+
+// ---- Our own ----
+
+pub const RESOURCES_LIST: str = "mcp_resources_list"
+pub const TEMPLATES_LIST: str = "mcp_resource_templates_list"
+pub const RESOURCES_READ: str = "mcp_resources_read"
+pub const PROMPTS_LIST: str = "mcp_prompts_list"
+pub const PROMPTS_GET: str = "mcp_prompts_get"
+pub const SKILLS_LIST: str = "mcp_skills_list"
+pub const SKILL_LOAD: str = "mcp_skill_load"
+pub const SKILL_READ_FILE: str = "mcp_skill_read_file"
+
+/// The tools that give the model what else a server with these capabilities has.
+pub fn our_tools(capabilities: std.json.Value) -> Vec<Tool> {
+    let out: Vec<Tool> = []
+    if loose.member(capabilities, "resources") is .Some(_) {
+        out.push(ours(RESOURCES_LIST, "List the resources (files, records, documents) this MCP server exposes, with their URIs.", CURSOR))
+        out.push(ours(TEMPLATES_LIST, "List this MCP server's resource URI templates (parameterized resources).", CURSOR))
+        out.push(ours(RESOURCES_READ, "Read one resource from this MCP server by its URI.", READ))
+    }
+    if has_skills(capabilities) {
+        out.push(ours(
+            SKILLS_LIST, "List the Agent Skills (reusable workflow instructions) this MCP server offers. Load one with mcp_skill_load before following it.", CURSOR,
+        ))
+        out.push(ours(
+            SKILL_LOAD,
+            "Load one of this MCP server's Agent Skills by URI (from the skill list): returns its verified SKILL.md instructions and supporting file paths. The user approves each skill once.",
+            LOAD,
+        ))
+        out.push(ours(SKILL_READ_FILE, "Read a supporting file of a loaded MCP skill, by path relative to the skill (e.g. references/checklist.md).", READ_FILE))
+    }
+    if loose.member(capabilities, "prompts") is .Some(_) {
+        out.push(ours(PROMPTS_LIST, "List the prompt templates this MCP server offers, with their arguments.", CURSOR))
+        out.push(ours(PROMPTS_GET, "Get one of this MCP server's prompts, filled in with its arguments.", GET))
+    }
+    out
+}
+
+pub fn has_skills(capabilities: std.json.Value) -> bool { loose.member(loose.member(capabilities, "extensions") ?? .Null, SKILLS) is .Some(_) }
+
+/// Whether the tool gives a skill's instructions or files. Those must reach the model whole.
+pub fn is_skill_content(qualified: str) -> bool {
+    if !qualified.starts_with("mcp__") { return false }
+    let rest = qualified[5..qualified.len()]
+    let at = rest.find("__") catch { NotFound { .. } => return false }
+    at > 0 && rest[at + 2..rest.len()] is "mcp_skill_load" | "mcp_skill_read_file"
+}
+
+priv fn ours(name: str, description: str, input: str) -> Tool {
+    Tool { name: name.clone(), description: description.clone(), input: std.json.Value.parse(input) catch { std.json.Bad { .. } => .Null }, is_ours: true }
+}
+
+priv const CURSOR: str = """
+    {"type":"object","properties":{"cursor":{"type":"string","description":"Pagination cursor from a previous page's nextCursor."}}}
+    """
+priv const READ: str = """
+    {"type":"object","properties":{"uri":{"type":"string","description":"The resource URI, from the resource list or a template."}},"required":["uri"]}
+    """
+priv const LOAD: str = """
+    {"type":"object","properties":{"uri":{"type":"string","description":"The skill's SKILL.md URI, e.g. skill://code-review/SKILL.md."}},"required":["uri"]}
+    """
+priv const READ_FILE: str = """
+    {"type":"object","properties":{"skill":{"type":"string","description":"The loaded skill's SKILL.md URI."},"path":{"type":"string","description":"The file's path relative to the skill root, as the loaded skill lists it."}},"required":["skill","path"]}
+    """
+priv const GET: str = """
+    {"type":"object","properties":{"name":{"type":"string","description":"The prompt name, from the prompt list."},"arguments":{"type":"object","additionalProperties":{"type":"string"},"description":"Values for the prompt's arguments."}},"required":["name"]}
+    """
+
+/// What a resource says, as a tool's result.
+pub fn resource_result(result: std.json.Value) -> std.json.Value {
+    let parts: Vec<std.json.Value> = []
+    for item in loose.items_of(loose.member(result, "contents") ?? .Null) {
+        parts.push(
+            if loose.string_at(item, "text") is .Some(t) { text_part("${loose.string_at(item, "uri") ?? ""}:\n${t}") } else { loose.object([("type", loose.text("resource")), ("resource", item.clone())]) },
+        )
+    }
+    loose.object([("content", loose.list(parts))])
+}
+
+pub fn text_part(text: str) -> std.json.Value { loose.object([("type", loose.text("text")), ("text", loose.text(text))]) }
+
+/// A list or a prompt, as a tool's result.
+pub fn structured(result: std.json.Value) -> std.json.Value { loose.object([("content", loose.list([])), ("structuredContent", result.clone())]) }
+
+// ---- Icons ----
+
+priv const MOST_ICONS: u64 = 8
+priv const MOST_ICON: u64 = 256 * 1024
+
+@derive(Eq, Show, wire.Json)
+@wire.Json(open)
+pub struct Icon {
+    /// An `https:` URL, or a picture as a `data:` URL.
+    pub src: str,
+    @wire.Json(optional) pub mime_type: Option<str> = .None,
+    @wire.Json(optional) pub sizes: Option<Vec<str>> = .None,
+    /// `light` or `dark`, the background it's made for.
+    @wire.Json(optional) pub theme: Option<str> = .None,
+}
+
+/// The icons in a server's `serverInfo` that are safe to show.
+pub fn icons_of(server_info: std.json.Value) -> Vec<Icon> {
+    let out: Vec<Icon> = []
+    for v in loose.items_of(loose.member(server_info, "icons") ?? .Null) {
+        if out.len() == MOST_ICONS { break }
+        let icon: Option<Icon> = try wire.decode<Icon>(v)
+        if icon is .Some(i) { if is_safe_icon(i.src.trim()) { out.push(i) } }
+    }
+    out
+}
+
+pub fn is_icon_type(mime: str) -> bool { std.text.ascii_lower_str(mime.trim()) is "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml" }
+
+priv fn is_safe_icon(src: str) -> bool {
+    if src.len() > MOST_ICON || has_control(src) { return false }
+    if src.starts_with("data:") {
+        let at = src.find(";base64,") catch { NotFound { .. } => return false }
+        return is_icon_type(src[5..at])
+    }
+    let u = std.url.parse(src) catch { std.Malformed { .. } => return false }
+    u.scheme == "https" && u.userinfo == "" && u.host != ""
+}

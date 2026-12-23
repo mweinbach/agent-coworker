@@ -1,0 +1,249 @@
+/// A connection to one server. All sessions of a workspace share it, and many requests can run on it at once.
+namespace mcp
+
+/// Its locks make it linear. It isn't declared so, because tasks can't share a type that is.
+pub struct Connection {
+    pub server: protocol.McpServerInput,
+    setup: Setup,
+    /// Where its key or login is saved.
+    scope: protocol.InstallScope,
+    /// See [[mcp_core.identity_of]].
+    identity: str,
+    web: Option<Web>,
+    /// Lock this one first, if you need both.
+    pipe: std.sync.Mutex<Pipe>,
+    hub: std.sync.Mutex<Hub>,
+}
+
+/// What all connections of a workspace have in common.
+pub struct Setup {
+    /// `working` is the workspace.
+    pub dirs: config.ConfigDirs,
+    /// Our environment. A server gets little of it.
+    pub env: std.sys.EnvMap,
+    /// Cowork's version.
+    pub version: str,
+    /// Whether the user trusts the servers that the project brings. One of them is a program that the project chose.
+    pub trusts_workspace: bool = false,
+}
+
+/// A request, and how long to wait for its answer.
+struct Request {
+    method: str,
+    params: std.json.Value = .Null,
+    /// The arguments that also go into headers.
+    headers: Vec<(str, str)> = [],
+    who: Who = Who {},
+    /// How long nothing may happen, and how long it may take in all.
+    quiet_ms: u64 = QUIET_MS,
+    longest_ms: u64 = LONGEST_MS,
+    /// Leaves out what a modern request says about us. Only for the first ones of a legacy server.
+    is_bare: bool = false,
+}
+
+const QUIET_MS: u64 = 60_000
+const LONGEST_MS: u64 = 30 * 60_000
+
+/// How long one look into the pipe may take, and how long to wait if someone else is looking.
+priv const LOOK_NS: u64 = 20_000_000
+priv const NAP_NS: u64 = 4_000_000
+
+/// Sends the request, and waits for the answer. Meanwhile it answers what the server asks this session.
+fn Connection.ask(c: Connection, r: Request) -> std.json.Value needs { Host, Io } fails { Failure } {
+    c.send_unsent()
+    let begun = c.hub.with { mut h => if h.ended is .Some(why) { Result.Err(Failure.Lost { why: why.clone() }) } else { Result.Ok(h.begin(std.sys.Clock.now())) } }
+    let id = match begun {
+        .Ok(id) => id
+        .Err(e) => fail e
+    }
+    let params = c.framed(r, id)
+    let post = Post { id, method: r.method.clone(), text: mcp_core.request(id, r.method, params), headers: c.name_headers(r.method, params, r.headers), wait_ms: r.longest_ms }
+    let answered = std.sync.WaitFlag.new()
+    let questions: std.sync.Channel<(Asked, bool)> = std.sync.Channel.unbounded()
+    let out: Result<std.json.Value, Failure> = .Err(.Cancelled)
+    scope {
+        let hands = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if c.web is .Some(web) && !web.is_sse { hands.push(fork {
+            c.post_request(post)
+            answered.notify_all()
+        }) } else if c.web is .Some(_) { hands.push(fork { c.post_request(post) }) } else { c.hub.with { mut h => h.to_send.push(post.text.clone()) } }
+        if c.wants_stream(r.method) { hands.push(fork { c.open_stream() }) }
+        let started = std.sys.Clock.now()
+        loop {
+            let now = std.sys.Clock.now()
+            let state = c.hub.with { mut h => h.news(id) }
+            if state.progress is .Some(p) { if r.who.session != "" { Host.progress(c.server.name, p) } }
+            if state.answer is .Some(a) {
+                out = a
+                break
+            }
+            if std.tasks.scope_cancelled() { break }
+            if now > started + r.longest_ms * 1_000_000 {
+                out = .Err(.TimedOut { why: "MCP request \"${r.method}\" to \"${c.server.name}\" exceeded ${r.longest_ms / 60_000} minutes" })
+                break
+            }
+            // While the user thinks about a question, the server can't go on.
+            if !state.is_answering && now > state.moved_ns + r.quiet_ms * 1_000_000 {
+                out = .Err(.TimedOut { why: "MCP request \"${r.method}\" to \"${c.server.name}\" timed out (no response or progress for ${r.quiet_ms / 1_000}s)" })
+                break
+            }
+            loop {
+                let .Some(q) = c.hub.with { mut h => h.next_question(id, r.who.session) } else { break }
+                let _ = questions.try_send(q)
+                hands.push(fork { if questions.try_recv() is .Ok(one) { c.reply_to(one.0, one.1, id) } })
+            }
+            // Over HTTP the answer comes in a task of its own, which wakes us.
+            let is_direct = if c.web is .Some(web) { !web.is_sse } else { false }
+            let did_look = c.pump(if is_direct { 0 } else { LOOK_NS })
+            if is_direct {
+                let _ = answered.wait_cancel(.Some(LOOK_NS))
+            } else if !did_look {
+                std.sys.Clock.sleep(std.time.nanos(NAP_NS))
+            }
+        }
+        std.tasks.scope_token().cancel()
+        hands.drain_with { move t => t.join_ok() }
+    }
+    std.sync.WaitFlag.close(move answered)
+    std.sync.Channel.release(move questions)
+    c.hub.with { mut h => h.drop_request(id) }
+    match out {
+        .Ok(v) => v
+        .Err(e) => {
+            if e is .TimedOut { .. } | .Cancelled { c.give_up(id, r.method) }
+            fail e
+        }
+    }
+}
+
+/// What the waiting request `id` has to know.
+struct News {
+    answer: Option<Result<std.json.Value, Failure>> = .None,
+    progress: Option<Progress> = .None,
+    is_answering: bool = false,
+    moved_ns: u64 = 0,
+}
+
+fn Hub.news(mut h: Hub, id: u64) -> News {
+    let .Some(i) = h.at(id) else { return News { answer: .Some(.Err(.Cancelled)) } }
+    News {
+        answer: std.mem.replace(mut h.waiting[i].answer, .None), progress: std.mem.replace(mut h.waiting[i].progress, .None), is_answering: h.waiting[i].answering > 0,
+        moved_ns: h.waiting[i].moved_ns,
+    }
+}
+
+/// Looks into the pipe for up to `wait_ns`, and gives everybody their messages. False if another task is doing that.
+fn Connection.pump(c: Connection, wait_ns: u64) -> bool needs { Io } {
+    let did = c.pipe.try_with { mut p =>
+        if !p.is_empty() {
+            let lines = c.hub.with { mut h => std.mem.replace(mut h.to_send, []) }
+            for l in lines {
+                p.unsent.push_str(l)
+                p.unsent.push_byte('\n')
+            }
+            let is_program = p.programs.len() > 0
+            let look = p.look(c.server.name, wait_ns)
+            let now = std.sys.Clock.now()
+            let is_over = look.ended is .Some(_)
+            let after = if p.streams.len() > 0 { p.streams[0].events.last_id.clone() } else { "" }
+            c.hub.with { mut h =>
+                for m in look.messages { h.take(m, 0, is_program, now) }
+                if look.ended is .Some(why) {
+                    // Without its own stream, a server can still answer.
+                    if is_program || h.stream is .Refused { h.end(why) } else {
+                        h.stream = .Wanted
+                        h.stream_after = after.clone()
+                    }
+                }
+            }
+            if is_over { p.shut() }
+            true
+        } else { false }
+    }
+    did ?? false
+}
+
+/// Tells the server that nobody waits for the answer to `id` any more. This may run in a cancelled scope.
+priv fn Connection.give_up(c: Connection, id: u64, method: str) needs { Io } {
+    // This one may not be cancelled. And a modern server sees that the connection ends.
+    if method == "initialize" || (c.web is .Some(_) && c.era() is .Modern) { return }
+    c.say_last(Note { text: mcp_core.notice("notifications/cancelled", loose.object([("requestId", std.json.Value.from_u64(id)), ("reason", loose.text("The client abandoned the request"))])) })
+}
+
+/// Sends `n`, as far as that is possible without waiting. If not, it goes out with the next request.
+fn Connection.say_last(c: Connection, n: Note) needs { Io } {
+    if c.web is .None {
+        c.hub.with { mut h => h.to_send.push(n.text.clone()) }
+        let _ = c.pump(0)
+        return
+    }
+    let sent = try c.post_note(n, 2_000)
+    if sent is .Err(_) { c.hub.with { mut h => if h.unsent.len() < 32 { h.unsent.push(n.clone()) } } }
+}
+
+/// Sends the request without waiting for its answer. This may run in a cancelled scope.
+fn Connection.ask_last(c: Connection, method: str, params: std.json.Value) needs { Host, Io } {
+    let id = c.hub.with { mut h =>
+        h.next_id += 1
+        h.next_id - 1
+    }
+    let all = c.framed(Request { method: method.clone(), params: params.clone() }, id)
+    c.say_last(Note { text: mcp_core.request(id, method, all), headers: c.name_headers(method, all, []) })
+}
+
+priv fn Connection.send_unsent(c: Connection) needs { Io } {
+    let notes = c.hub.with { mut h => std.mem.replace(mut h.unsent, []) }
+    for n in notes { c.post_note(n, 2_000) ?? () }
+}
+
+/// Answers a question of the server's for request `id`.
+priv fn Connection.reply_to(c: Connection, a: Asked, is_alone: bool, id: u64) needs { Host, Io } {
+    let made = try answer(c.server.name, c.setup.dirs.working, a.method, a.params, is_alone)
+    c.hub.with { mut h => h.end_answer(id, std.sys.Clock.now()) }
+    // If the call has ended meanwhile, nobody wants the answer.
+    if std.tasks.scope_cancelled() { return }
+    let line = match made {
+        .Ok(v) => mcp_core.answer(a.id, v)
+        .Err(no) => mcp_core.refusal(a.id, no.code, no.why)
+    }
+    if c.web is .None { c.hub.with { mut h => h.to_send.push(line.clone()) } } else { c.post_note(Note { text: line }, QUIET_MS) ?? () }
+}
+
+/// The parameters as this server wants them.
+priv fn Connection.framed(c: Connection, r: Request, id: u64) -> std.json.Value needs { Host } {
+    let base = r.params.clone()
+    // So that the server can say how far it is.
+    if r.who.session != "" { base = mcp_core.with_meta(base, [("progressToken", loose.text(progress_token(id)))]) }
+    if r.is_bare || c.era() is .Legacy { return base }
+    let features = if r.who.session == "" { mcp_core.Features {} } else { Host.features() }
+    c.introduced(base, c.version(), features.capabilities(.Modern))
+}
+
+/// What a modern server wants to know about us with every request.
+fn Connection.introduced(c: Connection, params: std.json.Value, version: str, capabilities: std.json.Value) -> std.json.Value {
+    mcp_core.with_meta(params, [
+        (mcp_core.META_VERSION, loose.text(version)), (mcp_core.META_CAPABILITIES, capabilities.clone()), (mcp_core.META_CLIENT, mcp_core.client_info(c.setup.version)),
+    ])
+}
+
+pub fn Connection.greeting(c: Connection) -> Greeting { c.hub.with { mut h => h.greeting.clone() } }
+
+fn Connection.era(c: Connection) -> mcp_core.Era { c.hub.with { mut h => h.greeting.era } }
+
+fn Connection.version(c: Connection) -> str { c.hub.with { mut h => h.greeting.version.clone() } }
+
+fn Connection.capabilities(c: Connection) -> std.json.Value { c.hub.with { mut h => h.greeting.capabilities.clone() } }
+
+/// Whether it can still be used. Looks at what the server said since the last call.
+pub fn Connection.is_alive(c: Connection) -> bool needs { Io } {
+    let _ = c.pump(0)
+    c.hub.with { mut h => h.ended is .None }
+}
+
+/// Ends the connection, and with it the program and everything it started.
+pub fn Connection.close(move c: Connection) needs { Io } {
+    c.end_session()
+    let Connection { pipe, hub, .. } = move c
+    std.sync.Mutex.into_inner(move pipe).close()
+    let _ = std.sync.Mutex.into_inner(move hub)
+}

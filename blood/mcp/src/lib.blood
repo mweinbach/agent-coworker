@@ -1,0 +1,49 @@
+/// `mcp`: the client for MCP servers.
+///
+/// - [[KeptServers]] keeps the connections. The server provides one for as long as it runs.
+/// - [[load_tools]] connects to all servers for a turn and lists their tools, and [[call_tool]] calls one.
+/// - [[Host]] is the session's side: questions to the user, progress, skills to approve. Each session provides its own, or
+///   [[NoHost]].
+/// - [[check_server]] tries a server for the settings.
+/// - [[SignIn]] signs the user in to one, and [[finish_pasted]] ends that with a code that they paste.
+///
+/// Servers aren't trusted. `mcp_core` says what is checked of what they send, and `mcp_files` which files they come from.
+///
+/// Different from Rust on purpose, besides what `mcp_core` and `mcp_files` list:
+/// - A call goes to the server that listed the tool. Rust looks up the name again, and could then reach another server whose
+///   tool has the same name by now.
+/// - A change of the config counts from the next turn or call on. Rust waits up to two seconds. A call only waits for its own
+///   server, not for all the others.
+/// - A renewed login keeps the connection. Rust makes a new one.
+/// - A relative `cwd` starts in the workspace. Without `cwd`, a server of the project starts there, and any other in
+///   `~/.cowork/cache/mcp`. In the workspace, `npx` or `python -m` would run what the project has under that name, without a
+///   sandbox and even if the user doesn't trust the project. Rust takes the folder that Cowork itself runs in.
+/// - Connecting is only tried again when that can help, so not after a refused login or for a command that isn't there.
+///   After a failure, the next turn that comes within 30 seconds gets the same error at once.
+/// - A slow program has all the time of `initialize` to start. Rust gives up after 30 seconds, while it still waits for that.
+/// - There is no `subscriptions/listen` that stays open. If a modern HTTP server says that its tools can change, the list is
+///   read again when it's older than a minute. If it refuses a header of a call because the tool has changed, the list is
+///   read again and the call sent once more, as the specification says.
+/// - `tools/call` and everything that gives out a login are sent only once, even if a kept connection turns out to be closed.
+/// - A task that wants more from the user asks once, not again before the server has read the answer. One failed question
+///   about a task doesn't end it, but three in a row do.
+/// - A 401 renews the login and a 403 doesn't, because a new token can't do more than the old one. The next login then asks
+///   for what was missing.
+/// - Only a server with `auth: oauth` in the config can be signed in to.
+/// - Errors don't repeat keys or tokens, not even if the server puts them into its own.
+///
+/// What it can't do:
+/// - A program that prints a lot between two calls has to wait once the system's buffer is full, because nobody reads then.
+/// - If a login is renewed and that is cancelled before the answer is there, it can be lost. Rust has the same.
+/// - Servers run without a sandbox. If the user trusts those of a project, the model's commands can change such a program if
+///   it's in the project, or add one in `.agents/plugins`. They can't change `.cowork`.
+/// - On Windows nobody has tried it.
+namespace mcp
+
+/// What it takes to talk to servers.
+bundle Io = {
+    model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random, std.tasks.Tasks
+}
+
+/// The part of it for logins.
+bundle LoginIo = { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }

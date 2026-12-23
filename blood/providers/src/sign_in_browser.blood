@@ -11,16 +11,16 @@ priv const FOR_BROWSER: [str; 25] = [
 /// How long to wait for the program to say whether it worked.
 priv const OPENS_NS: u64 = 10_000_000_000
 
-/// Opens `url` if [[sign_in.may_open]] allows it. `COWORK_DISABLE_BROWSER_OPEN` in `env` turns this off, and
-/// `COWORK_BROWSER_OPENER_COMMAND` names another program for it.
-pub fn open_in_browser(url: str, env: std.sys.EnvMap) needs { std.sys.Process } fails { inference.CallError } { open_within(url, env, OPENS_NS)? }
+/// Opens `url` if [[sign_in.may_open]] allows it. `COWORK_DISABLE_BROWSER_OPEN` in `env` turns this off, and then it returns
+/// false. `COWORK_BROWSER_OPENER_COMMAND` names another program for it.
+pub fn open_in_browser(url: str, env: std.sys.EnvMap) -> bool needs { std.sys.Process } fails { inference.CallError } { open_within(url, env, OPENS_NS)? }
 
-fn open_within(url: str, env: std.sys.EnvMap, wait_ns: u64) needs { std.sys.Process } fails { inference.CallError } {
+fn open_within(url: str, env: std.sys.EnvMap, wait_ns: u64) -> bool needs { std.sys.Process } fails { inference.CallError } {
     if !sign_in.may_open(url) {
         fail not_opened("Refused to open an invalid authentication URL (must use https:// or loopback http:// without userinfo or control characters).")
     }
     let off = (env.get("COWORK_DISABLE_BROWSER_OPEN") ?? "").trim()
-    if off == "1" || std.text.eq_ignore_ascii_case(off, "true") { return }
+    if off == "1" || std.text.eq_ignore_ascii_case(off, "true") { return false }
     let entries: Vec<str> = []
     for e in env.entries_bytes() {
         let name = std.text.ascii_upper_str(std.text.from_utf8_lossy(e.key))
@@ -37,10 +37,11 @@ fn open_within(url: str, env: std.sys.EnvMap, wait_ns: u64) needs { std.sys.Proc
             .Ok(_) => {}
             .Err(std.sys.IoDetachError { child: kept, .. }) => kept.abort()
         }
-        return
+        return true
     }
     let _ = child.wait() ?? exit
     if !(exit is .Code { code: 0 }) { fail not_opened("Unable to open the ChatGPT login page in a browser. ${command.program} failed with ${std.text.show(exit)}.") }
+    true
 }
 
 priv fn not_opened(message: str) -> inference.CallError { inference.CallError { message: message.clone() } }

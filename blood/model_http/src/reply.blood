@@ -15,6 +15,9 @@ pub struct Ask {
     /// Lets the request go without TLS to a server that isn't on this computer. Only for a URL that no user or
     /// project can choose, such as the one where Amazon's servers keep their credentials.
     pub plain_http: bool = false,
+    /// Whether to send the request once more if a kept connection ends before the answer begins. Not for one that may only
+    /// run once, because the server could have read it.
+    pub resends: bool = true,
 }
 
 /// An answer of any status. The body comes with [[Reply.next]].
@@ -113,7 +116,7 @@ priv fn send(url: std.url.Url, ask: Ask, deadline: Deadline) -> Answer
             .Ok(answer) => return answer
             // The server most likely gave up on the connection while the request was on its way. We send it
             // once more, as the next try would.
-            .Err(Stop.Closed) => {}
+            .Err(Stop.Closed) => if !ask.resends { fail failure_of(.Closed, deadline) }
             .Err(e) => fail failure_of(e, deadline)
         }
     }

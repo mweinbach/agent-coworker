@@ -1,0 +1,77 @@
+/// `plugins.json`: which plugins, skills and servers of plugins the user has switched on or off.
+namespace mcp_core
+
+@derive(Eq, Show)
+pub struct Overrides {
+    pub updated_at: Option<str> = .None,
+    pub plugins: Map<str, bool> = Map.new(),
+    /// By [[override_key]], and so are the servers.
+    pub skills: Map<str, bool> = Map.new(),
+    pub mcp_servers: Map<str, bool> = Map.new(),
+    /// Plugins that come with Cowork and that the user has removed.
+    pub removed_defaults: Vec<str> = [],
+}
+
+/// The one plugin that comes with Cowork, and what it was before it was one.
+priv const DEFAULT_PLUGIN: str = "workspace-tools"
+priv const WAS_DEFAULT: [str; 4] = ["documents", "pdf", "presentations", "spreadsheets"]
+
+/// The plugin of ours that is gone once `id` is removed.
+pub fn default_plugin(id: str) -> Option<str> { if id.trim() == DEFAULT_PLUGIN || config_core.one_of(id.trim(), WAS_DEFAULT) { .Some(DEFAULT_PLUGIN) } else { .None } }
+
+/// The key for a skill or a server of a plugin.
+pub fn override_key(plugin: str, name: str) -> str { "${plugin.trim()}:${name.trim()}" }
+
+pub fn read_overrides(text: str, path: str) -> Overrides fails { Error } {
+    let v = std.json.Value.parse(text) catch { e => fail error("Invalid plugin overrides at ${path}: ${e.format()}. Fix or remove the file to continue.") }
+    let .Some(root) = config_core.object_of(v) else { fail error("Invalid plugin overrides at ${path}: expected a JSON object. Fix or remove the file to continue.") }
+    let out = Overrides { skills: switches(root, "skills"), mcp_servers: switches(root, "mcpServers") }
+    if config_core.text_at(root, "updatedAt") is .Some(at) { if at.trim() != "" { out.updated_at = .Some(at) } }
+    let version = (root.get_cloned("version") ?? .Null).as_u64() ?? 1
+    for (id, on) in switches(root, "plugins").entries() {
+        // Before version 2, switching ours off meant to remove it.
+        if version < 2 && !on && default_plugin(id) is .Some(ours) { out.removed_defaults.push(ours) } else { out.plugins.insert(id.clone(), on) }
+    }
+    let removed = root.get_cloned("removedDefaultPlugins") ?? .Null
+    for item in loose.items_of(removed) { if item.as_str() is .Some(id) { out.removed_defaults.push(id) } }
+    for (id, gone) in switches(root, "removedDefaultPlugins").entries() { if gone { out.removed_defaults.push(id.clone()) } }
+    out.removed_defaults = known_defaults(out.removed_defaults)
+    out
+}
+
+priv fn known_defaults(ids: Vec<str>) -> Vec<str> {
+    for id in ids { if default_plugin(id) is .Some(ours) { return [ours] } }
+    []
+}
+
+/// `{"id": true}`, or `{"id": {"enabled": true}}` as an early Rust version wrote it.
+priv fn switches(root: Map<str, std.json.Value>, key: str) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    for (name, v) in (config_core.section(root, key) ?? Map.new()).entries() {
+        let id = name.trim()
+        if id == "" { continue }
+        if config_core.either(v.as_bool(), (loose.member(v, "enabled") ?? .Null).as_bool()) is .Some(on) { out.insert(id.clone(), on) }
+    }
+    out
+}
+
+pub fn Overrides.text(o: Overrides) -> str {
+    let root = std.json.object()
+    root.push("version", std.json.Value.from_u64(2))
+    if o.updated_at is .Some(at) { root.push("updatedAt", loose.text(at)) }
+    root.push("plugins", sorted(o.plugins))
+    root.push("skills", sorted(o.skills))
+    root.push("mcpServers", sorted(o.mcp_servers))
+    let removed = std.json.object()
+    for id in known_defaults(o.removed_defaults) { removed.push(id, loose.flag(true)) }
+    root.push("removedDefaultPlugins", removed.finish())
+    "${config_core.pretty(root.finish())}\n"
+}
+
+priv fn sorted(m: Map<str, bool>) -> std.json.Value {
+    let keys = [k.clone() for k in m.keys_view()]
+    keys.sort()
+    let out = std.json.object()
+    for k in keys { if k.trim() != "" { out.push(k, loose.flag(m.get_cloned(k) ?? false)) } }
+    out.finish()
+}

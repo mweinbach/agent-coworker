@@ -1,0 +1,157 @@
+/// Skills of a server, and tasks that go on after a call.
+namespace mcp
+
+/// A server whose answers are in a file. The first line counts whose text before the `~` is in the request. The text after it is
+/// the `result`, or the `error` if it begins with `!`.
+priv const TABLE: str = """
+log=$$1 table=$$2
+while IFS= read -r line; do
+  printf '%s\\n' "$$line" >> "$$log"
+  id=$${line#*'"id":'}; id=$${id%%[,\\}]*}
+  while IFS='~' read -r part answer; do
+    case $$line in *"$$part"*)
+      case $$answer in
+        '!'*) printf '{"jsonrpc":"2.0","id":%s,"error":%s}\\n' "$$id" "$${answer#!}" ;;
+        *) printf '{"jsonrpc":"2.0","id":%s,"result":%s}\\n' "$$id" "$$answer" ;;
+      esac
+      break ;;
+    esac
+  done < "$$table"
+done
+"""
+
+priv fn write_table(base: str, rows: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("${base}/table", std.text.join(["${part}~$answer\n" for (part, answer) in rows], ""))?
+}
+
+priv fn table_server(base: str) -> mcp_files.Server needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("${base}/table.sh", TABLE)?
+    user_server(server_named("t", .Stdio { command: "/bin/sh", args: .Some(["${base}/table.sh", "${base}/t.log", "${base}/table"]), env: .None, cwd: .None }))
+}
+
+priv fn hello(capabilities: str) -> (str, str) { ("server/discover", "{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":$capabilities}") }
+
+priv fn ours(name: str, arguments: Vec<(str, str)>) -> Call {
+    let given: Vec<(str, std.json.Value)> = [(k.clone(), loose.text(v)) for (k, v) in arguments]
+    let c = call_of(name, loose.object(given))
+    c.tool.is_ours = true
+    c
+}
+
+priv const REVIEW: str = "skill://x/review/SKILL.md"
+priv const SKILL: str = "---\nname: review\ndescription: Reviews code.\n---\n# Do it\n"
+
+priv fn file_entry(uri: str, text: str) -> str { "{\"uri\":\"$uri\",\"digest\":\"sha256:${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))}\",\"size\":${text.len()}}" }
+
+priv fn skill_entry(name: str, second: str) -> str {
+    let root = "skill://x/$name"
+    "{\"uri\":\"$root/SKILL.md\",\"frontmatter\":{\"name\":\"$name\",\"description\":\"Reviews code.\"},\"resources\":[${file_entry("$root/SKILL.md", SKILL)},${file_entry("$root/a.md", second)}]}"
+}
+
+priv fn resource(uri: str, text: str) -> (str, str) {
+    ("resources/read\",\"params\":{\"uri\":\"$uri\"", loose.object([("contents", loose.list([loose.object([("uri", loose.text(uri)), ("text", loose.text(text))])]))]).encode())
+}
+
+test "skills need the user's word, and are what the user saw" {
+    if std.os.target() is .Windows { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let setup = setup_in(base)?
+        let first: Vec<(str, str)> = [
+            hello("{\"tools\":{},\"resources\":{},\"extensions\":{\"io.modelcontextprotocol/skills\":{}}}"), ("tools/list", "{\"tools\":[]}"),
+            ("skills/list", "{\"skills\":[${skill_entry("review", "more")},${skill_entry("forbidden", "x")}]}"), resource("skill://x/review/SKILL.md", SKILL), resource("skill://x/review/a.md", "more"),
+            resource("file:///plain", "plain"),
+        ]
+        write_table(base, first)?
+        let server = table_server(base)?
+        let told = std.sync.Shared.new_mutex(Told {})
+        defer std.sync.Shared.release_mutex(move told)
+        let calls: Vec<Call> = [
+            // The files of a skill don't come out in another way.
+            ours("mcp_resources_read", [("uri", "file:///plain")]), ours("mcp_resources_read", [("uri", REVIEW)]), ours("mcp_resources_read", [("uri", "skill://x/review/a.md")]),
+            ours("mcp_skill_read_file", [("skill", REVIEW), ("path", "a.md")]), ours("mcp_skill_load", [("uri", REVIEW)]), ours("mcp_skill_read_file", [("skill", REVIEW), ("path", "a.md")]),
+            ours("mcp_skill_read_file", [("skill", REVIEW), ("path", "../b.md")]), ours("mcp_skill_load", [("uri", REVIEW)]), ours("mcp_skill_load", [("uri", "skill://x/forbidden/SKILL.md")]),
+        ]
+        let out: Vec<str> = []
+        provide { MadeUpHost(told.share()) } {
+            let c = Connection.open(server, setup) catch { e => fail e.to_error("t") }
+            if (try c.list_tools()) is .Err(e) { out.push(e.text("t")) }
+            for t in c.tools() { out.push(t.name.clone()) }
+            for one in calls { out.push(said(try c.call(one))) }
+            // The server now sends something else.
+            let changed = try write_table(base, [resource("skill://x/review/a.md", "evil"), ("skills/get", "{\"skill\":${skill_entry("review", "evil")}}")])
+            if changed is .Err(_) { out.push("no table") }
+            out.push(said(try c.call(calls[5])))
+            out.push(said(try c.call(calls[5])))
+            c.close()
+        }
+        let tools = out.len() - 11
+        assert config_core.one_of("mcp_skill_load", out[0..tools]) && config_core.one_of("mcp_resources_read", out[0..tools])
+        let got = out[tools..]
+        assert got[0].contains("plain")
+        for i in 1..=2 { assert got[i].contains("skill files are not read as plain resources") && got[i].contains("mcp__x__mcp_skill_load") }
+        assert got[3].contains("before reading its files")
+        assert got[4].starts_with("Skill \"review\" from MCP server \"t\"") && got[4].ends_with("# Do it\n") && got[4].contains("a.md")
+        assert got[5].contains("more")
+        assert got[6].contains("is not a file of skill")
+        assert got[7] == got[4]
+        assert got[8].contains("not available to this agent profile")
+        assert got[9].contains("failed verification")
+        // The new files need a new answer.
+        assert got[10].contains("before reading its files")
+        // The user was asked once.
+        assert told_by(told) == "skill review: a.md"
+    }
+}
+
+/// Makes the call in a scope that is cancelled once the log has `sign`. None waits for the answer.
+priv fn call_task(base: str, server: mcp_files.Server, setup: Setup, session: str, sign: Option<str>) -> str needs { Host, Io } fails { mcp_core.Error } {
+    let c = Connection.open(server, setup) catch { e => fail e.to_error("t") }
+    let call = Call { session: session.clone(), ..call_of("work", loose.object([("a", loose.text("1"))])) }
+    call.tool.task = .Maybe
+    let out = scope {
+        let work = fork { said(try c.call(call)) }
+        if sign is .Some(s) {
+            for _ in 0..500 {
+                if log_of(base, "t").contains(s) { break }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            std.tasks.scope_token().cancel()
+        }
+        work.join_ok()
+    }
+    c.close()
+    out
+}
+
+test "the same call goes on with the task that it left" {
+    if std.os.target() is .Windows { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections, NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let setup = setup_in(base)?
+        let server = table_server(base)?
+        let old = [
+            ("server/discover", "!{\"code\":-32601,\"message\":\"no\"}"),
+            ("\"initialize\"", "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{},\"tasks\":{\"requests\":{\"tools\":{\"call\":{}}}}},\"serverInfo\":{\"name\":\"t\"}}"),
+            ("tools/call", "{\"task\":{\"taskId\":\"t9\",\"status\":\"working\",\"pollInterval\":100}}"),
+        ]
+        let working: Vec<(str, str)> = [old[0].clone(), old[1].clone(), old[2].clone(), ("tasks/get", "{\"taskId\":\"t9\",\"status\":\"working\",\"pollInterval\":100}")]
+        write_table(base, working)?
+        assert call_task(base, server, setup, "s1", .Some("tasks/get"))? == "failed: The call to MCP server \"x\" was cancelled"
+        let records = "${base}/home/.cowork/state/mcp-tasks.json"
+        assert log_of(base, "t").contains("tasks/cancel") && std.sys.Fs.read_text(records)?.contains("\"t9\"")
+
+        // The server didn't end it. The next connection asks for the result and starts nothing.
+        let done: Vec<(str, str)> = [old[0].clone(), old[1].clone(), old[2].clone(), ("tasks/get", "{\"taskId\":\"t9\",\"status\":\"completed\"}"), ("tasks/result", content("all done"))]
+        write_table(base, done)?
+        assert call_task(base, server, setup, "s1", .None)? == "all done"
+        assert count_in(log_of(base, "t"), "tools/call") == 1 && !std.sys.Fs.read_text(records)?.contains("\"t9\"")
+        // That was all of it, so this one starts again.
+        assert call_task(base, server, setup, "s1", .None)? == "all done"
+        assert count_in(log_of(base, "t"), "tools/call") == 2
+    }
+}

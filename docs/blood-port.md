@@ -31,7 +31,7 @@ The sizes include tests. We counted them on 23 December 2026.
 | 4 | AWS credentials and request signing. Done | 1,700 |
 | 5 | `cowork-config`, `cowork-storage`, `cowork-inference`. Done | 46,600 |
 | 6 | The rest of `cowork-providers` | 83,400 |
-| 7a | `cowork-sandbox` (done), `cowork-env` (done), `cowork-mcp` | 50,800 |
+| 7a | `cowork-sandbox`, `cowork-env`, `cowork-mcp`. Done | 50,800 |
 | 7b | `cowork-office`. Needs only step 5, so it can run alongside the rest | 258,800 |
 | 7c | `cowork-tools`. Needs 7a and 7b | 48,000 |
 | 8 | `cowork-harness`, `cowork-server` | 183,400 |
@@ -294,7 +294,18 @@ The managed runtime is ported, in `blood/runtime_core` and `blood/runtimes`:
 - The signatures and hashes are Blood's own code, which nobody has audited. Have that done before users get their runtimes this way.
 - Blood can't make links on Windows yet, so a runtime with links can't be installed there.
 
-Still to do in step 7a: `cowork-mcp`.
+The MCP client is ported, in `blood/mcp_core` (the rules), `blood/mcp_files` (config, credentials, plugins) and `blood/mcp` (connections). What each does differently from Rust is at the top of its `lib.blood`.
+
+- The server provides one `mcp.KeptServers` for as long as it runs. It holds the connections, and ends them with their programs when it closes. Call `mcp.close_session` when a session ends.
+- Each session provides its own `mcp.Host`. A server's questions, its progress and the approval of its skills come in there, from several tasks at once. Show which server asks, and show the whole address before you open a page for it.
+- For each turn, `mcp.load_tools` connects to the servers and returns the tools, the errors for the user and the notes for the log. Keep the `NamedTool`s and give one to `mcp.call_tool`. Whether a call needs approval depends on `NamedTool.tool.annotations`, which are only the server's word. Give `code_mode` the `qualified` name, description and schema.
+- To cancel a call, cancel its scope. The server hears of it, and a task that it runs is ended.
+- Set `Setup.trusts_workspace` only from the user's own config. A server in the project's `.cowork` is a program that whoever wrote the project chose. It runs without a sandbox, and the model's commands can change it if its code is in the project.
+- A server that isn't the project's starts in `~/.cowork/cache/mcp`, not in the workspace. One that needs the workspace gets it from `roots/list`, or has `"cwd": "."` in its config.
+- `mcp_files` answers the settings page, from `servers_event` to `set_api_key`. After a login, call `mcp.forget_server`. A change of the config or a key needs nothing.
+- To sign in, call `mcp.SignIn.start`, open its `page()` with `providers.open_in_browser`, send `event(…)` with what that returned, and wait in `finish`. The task that started it has to do all of this. If the browser can't reach us, `mcp.finish_pasted` takes what the user pastes, also after a restart.
+- `McpServersEvent` in `blood/protocol` has no icons and no state of the login, which Rust's own snapshot has. `mcp.known_icons` has the icons of the servers that are connected.
+- It works with real servers on macOS: Claude Code's (`claude mcp serve`), and the examples of the official TypeScript SDK 1.32.3 over HTTP and SSE, with a login in the browser, a question to the user and a task. Not tried: a real server of the 2026-07-28 generation, a login from a real provider, and `npx` on Windows.
 
 Done when the sandbox tests pass on macOS and Linux, the tool tests give the same output, and Office files come out of an edit the same in both versions.
 

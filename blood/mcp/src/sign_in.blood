@@ -1,0 +1,261 @@
+/// Signing in to a server in the user's browser.
+///
+/// 1. [[SignIn.start]] finds out who signs users in and makes the page.
+/// 2. Open [[SignIn.page]], for example with `providers.open_in_browser`, and send [[SignIn.event]] with whether it did.
+/// 3. [[SignIn.finish]] waits for the user. If the browser can't reach us, the user pastes the code or the address where it
+///    ended, and that goes to [[finish_pasted]]. All it needs is saved with the credentials.
+///
+/// After a login, call [[forget_server]], so that the next turn uses it.
+namespace mcp
+
+/// A login that has begun. Give it to [[SignIn.finish]] or [[SignIn.close]].
+pub struct SignIn {
+    account: Account,
+    pending: mcp_core.PendingLogin,
+    page: str,
+    mode: protocol.OauthMode,
+    /// Where the browser comes back to. None if the user pastes the code.
+    door: Option<model_http.Loopback>,
+}
+
+priv const CALLBACK: str = "/oauth/callback"
+/// How recent a login is that a question about it may mean.
+priv const JUST_NOW_MS: u64 = 60_000
+/// How long to wait for a login that the browser is just bringing.
+priv const ARRIVES_NS: u64 = 2_000_000_000
+
+priv fn account_of(setup: Setup, w: mcp_core.Wanted) -> (Account, mcp_core.Credential) needs { std.sys.Fs } fails { mcp_core.Error } {
+    let found = mcp_files.find_server(setup.dirs, w)?
+    let server = found.entry.server.clone()
+    // A project could send the user to any page.
+    if found.entry.is_from_workspace() && !setup.trusts_workspace { fail error(UNTRUSTED) }
+    let .Some(raw) = url_of(server) else { fail error("MCP server \"${server.name}\" does not use an HTTP/SSE transport.") }
+    if !(server.auth is .Some(.Oauth { .. })) { fail error("MCP server \"${server.name}\" is not configured for OAuth.") }
+    let url = std.url.parse(raw) catch { std.Malformed { .. } => fail error("The address of MCP server \"${server.name}\" isn't valid.") }
+    (Account { dirs: setup.dirs.clone(), scope: found.entry.credentials_scope(), server, url, proxies: model_http.ProxySettings.from_env(setup.env) }, found.saved.clone())
+}
+
+const UNTRUSTED: str = "Workspace MCP servers are untrusted (set trustWorkspaceMcp: true to enable)."
+
+/// Begins a login. An earlier one that still waits for the user ends.
+pub fn SignIn.start(setup: Setup, w: mcp_core.Wanted) -> SignIn needs { LoginIo } fails { mcp_core.Error } {
+    let (a, saved) = account_of(setup, w)?
+    let login = saved.oauth ?? mcp_core.Login {}
+    let found = a.discover() catch { e => fail e.to_error(a.server.name) }
+    let mode: protocol.OauthMode = if a.server.auth is .Some(.Oauth { oauth_mode: .Some(.Code), .. }) { .Code } else { .Auto }
+    let door: Option<model_http.Loopback> = if mode is .Code { .None } else { .Some(open_door(login)?) }
+    let redirect = if door is .Some(d) { "http://127.0.0.1:${d.port}$CALLBACK" } else { mcp_core.PASTE_REDIRECT }
+    let made = try a.begin(login, found, redirect)
+    match made {
+        .Ok(pending) => SignIn { account: a, page: pending.page(), pending, mode, door: move door }
+        .Err(e) => {
+            if move door is .Some(d) { d.close() }
+            fail e.to_error(a.server.name)
+        }
+    }
+}
+
+/// The same port as last time if it's free, because the authorization server may know us only with that one.
+priv fn open_door(login: mcp_core.Login) -> model_http.Loopback needs { std.sys.Net } fails { mcp_core.Error } {
+    let before: u16 = 0
+    if login.client_info is .Some(c) {
+        for r in c.redirect_uris ?? [] {
+            let u: Option<std.url.Url> = try std.url.parse(r)
+            if u is .Some(x) { if x.host == "127.0.0.1" && x.path == CALLBACK { before = x.port ?? 0 } }
+        }
+    }
+    let again: Option<model_http.Loopback> = if before == 0 { .None } else { try model_http.Loopback.open_at(before) }
+    if move again is .Some(d) { return move d }
+    model_http.Loopback.open() catch { e => fail error(e.message) }
+}
+
+priv fn Account.begin(a: Account, login: mcp_core.Login, found: Found, redirect: str) -> mcp_core.PendingLogin needs { LoginIo } fails { Failure } {
+    let (resource, scope) = a.wanted()
+    // If the last login wasn't finished, maybe the authorization server doesn't know us any more.
+    let known: Option<mcp_core.ClientInfo> = if login.pending is .None { mcp_core.known_client(login, found.issuer, redirect) } else { .None }
+    let client = known ?? { a.register(found.issuer, redirect)? }
+    let pending = mcp_core.new_login(found.issuer, client, mcp_core.LoginWanted {
+        redirect: redirect.clone(), resource: mcp_core.resource_of(a.url, resource, found.info),
+        scope: mcp_core.join_scopes(mcp_core.scope_for(scope, found.scope, found.info, found.issuer), login.wanted_scope ?? ""), verifier: random_text(48)?, state: random_text(24)?,
+    }, now_ms())
+    let _ = a.change() { mut l => l.pending = .Some(pending.clone()) } catch { e => fail .Lost { why: e.message.clone() } }
+    pending
+}
+
+priv fn random_text(n: u64) -> str needs { std.sys.Random } fails { Failure } {
+    mcp_core.base64_url(std.sys.Random.bytes(n) catch { _ => fail .Lost { why: "The system gives us no random numbers." } })
+}
+
+priv fn Account.register(a: Account, issuer: mcp_core.Issuer, redirect: str) -> mcp_core.ClientInfo needs { LoginIo } fails { Failure } {
+    let .Some(url) = issuer.registration else { return mcp_core.usual_client(redirect) }
+    let got = a.fetch(Question { what: "registration endpoint", url: url.clone(), headers: [("Content-Type", "application/json")], body: .Some(mcp_core.registration(redirect)) })?
+    // For an old server the address was only a guess.
+    if got.status is 404 | 405 { return mcp_core.usual_client(redirect) }
+    if !got.is_ok() { fail .Lost { why: "OAuth dynamic client registration failed: ${mcp_core.refusal_text(got.status, text_of(got))}" } }
+    mcp_core.read_client(text_of(got), redirect) catch { e => fail .Lost { why: e.message.clone() } }
+}
+
+/// The page for the user. It has TLS or is on this computer, and no user name in it.
+pub fn SignIn.page(s: SignIn) -> str { s.page.clone() }
+
+/// For `cowork/mcp/server/auth/authorize`. `is_open` is whether the page opened in the browser.
+pub fn SignIn.event(s: SignIn, session_id: Option<str>, is_open: bool) -> protocol.McpServerAuthorizeEvent {
+    let until = std.time.format_rfc3339(std.time.Timestamp { ns: s.pending.expires_at.to_i64() * 1_000_000 })
+    .McpServerAuthChallenge {
+        session_id: session_id.clone(), name: s.account.server.name.clone(), challenge: protocol.McpAuthChallenge {
+            method: s.mode, url: .Some(s.page.clone()), expires_at: .Some(until),
+            instructions: if s.mode is .Code {
+                "Open the OAuth URL in a browser and paste the OAuth code."
+            } else if is_open {
+                "Complete sign-in in your browser. If redirect fails, paste the OAuth code manually."
+            } else {
+                "Open the OAuth URL in a browser, then paste the OAuth code manually."
+            },
+        },
+    }
+}
+
+/// Stops waiting for the browser. The user can still paste the code.
+pub fn SignIn.close(move s: SignIn) needs { std.sys.Net } {
+    let SignIn { door, .. } = move s
+    if move door is .Some(d) { d.close() }
+}
+
+/// Waits until the browser comes back, and gets the login. None if there is nothing to wait for: the user pasted the code,
+/// began another login or took too long, or the scope was cancelled.
+pub fn SignIn.finish(move s: SignIn, session_id: Option<str>) -> Option<protocol.McpServerAuthResultEvent> needs { LoginIo } fails { mcp_core.Error } {
+    let SignIn { account, pending, door, .. } = move s
+    let .Some(d) = move door else { return .None }
+    let answer = wait_at(d, account, pending)
+    d.close()
+    let .Some(said) = answer else { return .None }
+    account.complete(pending, said) catch { e => fail e.to_error(account.server.name) }
+    .Some(signed_in(account.server.name, session_id))
+}
+
+priv fn wait_at(d: model_http.Loopback, a: Account, pending: mcp_core.PendingLogin) -> Option<mcp_core.SignedIn> needs { LoginIo } {
+    let answers: std.sync.Channel<mcp_core.SignedIn> = std.sync.Channel.unbounded()
+    let out: Option<mcp_core.SignedIn> = .None
+    scope {
+        let door = fork { d.serve() { mut c => if answer_browser(mut c, pending) is .Some(said) { let _ = answers.try_send(said) } } }
+        let looks: u64 = 0
+        loop {
+            if answers.try_recv() is .Ok(said) {
+                out = .Some(said)
+                break
+            }
+            if std.tasks.scope_cancelled() || now_ms() >= pending.expires_at { break }
+            // Another Cowork can end it too.
+            looks += 1
+            if looks % 10 == 0 && !a.is_waiting(pending) { break }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        std.tasks.scope_token().cancel()
+        door.join_ok()
+    }
+    std.sync.Channel.release(move answers)
+    out
+}
+
+/// Whether this login is still the one that waits. A file that can't be read just now says nothing.
+priv fn Account.is_waiting(a: Account, pending: mcp_core.PendingLogin) -> bool needs { std.sys.Fs } {
+    let .Ok(saved) = (try a.saved()) else { return true }
+    if (saved.oauth ?? mcp_core.Login {}).pending is .Some(p) { std.crypto.ct_eq(p.state, pending.state) } else { false }
+}
+
+priv fn answer_browser(mut c: model_http.Caller, pending: mcp_core.PendingLogin) -> Option<mcp_core.SignedIn> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let head = c.head() catch { model_http.BadRequest { status, why } => {
+        say(c, status, why)
+        return .None
+    } }
+    let .Some(asked) = head else { return .None }
+    if asked.path != CALLBACK || !(asked.method is .Get) {
+        say(c, 404, "Not found.")
+        return .None
+    }
+    let said = pending.read_answer(asked.query ?? "")
+    match said {
+        .Code { .. } => say(c, 200, "Authorization complete. You may close this tab and return to Cowork.")
+        .Refused { .. } => say(c, 400, "OAuth authorization failed. You may close this tab and return to Cowork.")
+        // Any page can send the browser here, so the login goes on.
+        .NotOurs { .. } => {
+            say(c, 400, "This isn't the answer to the login that Cowork waits for.")
+            return .None
+        }
+    }
+    .Some(said)
+}
+
+priv fn say(c: model_http.Caller, status: u16, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    c.answer(status, [("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store"), ("Referrer-Policy", "no-referrer"), ("X-Content-Type-Options", "nosniff")], std.bytes.of_str(text))
+}
+
+/// Ends a login with what the user pasted, for `cowork/mcp/server/auth/callback`. Without a code it only says whether the
+/// browser has brought one.
+pub fn finish_pasted(setup: Setup, w: mcp_core.Wanted, code: Option<str>, session_id: Option<str>) -> protocol.McpServerAuthResultEvent needs { LoginIo } fails { mcp_core.Error } {
+    let (a, _) = account_of(setup, w)?
+    let name = a.server.name
+    let text = (code ?? "").trim().clone()
+    let until = std.sys.Clock.now() + ARRIVES_NS
+    loop {
+        let login = (a.saved() catch { e => fail e.to_error(name) }).oauth ?? mcp_core.Login {}
+        let .Some(pending) = login.pending else {
+            if text == "" && login.is_new(now_ms()) { return signed_in(name, session_id) }
+            fail error("No pending OAuth challenge for \"$name\".")
+        }
+        if now_ms() > pending.expires_at { fail error("OAuth challenge for \"$name\" has expired.") }
+        if text != "" {
+            a.complete(pending, pending.read_pasted(text)) catch { e => fail e.to_error(name) }
+            return signed_in(name, session_id)
+        }
+        if std.sys.Clock.now() > until || std.tasks.scope_cancelled() { fail error("Authorization code has not been received yet; complete sign-in in your browser first.") }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+priv fn mcp_core.Login.is_new(l: mcp_core.Login, now: u64) -> bool { l.pending is .None && l.tokens is .Some(_) && now <= l.updated_at + JUST_NOW_MS }
+
+priv fn signed_in(name: str, session_id: Option<str>) -> protocol.McpServerAuthResultEvent {
+    protocol.McpServerAuthResultEvent { session_id: session_id.clone(), name: name.clone(), ok: true, mode: .Some(.Oauth), message: "OAuth authorization completed." }
+}
+
+/// Turns the answer into a login, and saves it.
+priv fn Account.complete(a: Account, pending: mcp_core.PendingLogin, said: mcp_core.SignedIn) needs { LoginIo } fails { Failure } {
+    let code = match said {
+        .Code { code } => code.clone()
+        .NotOurs { why } => fail .Lost { why: why.clone() }
+        .Refused { why } => {
+            a.drop_pending(pending.state)
+            fail .Lost { why: why.clone() }
+        }
+    }
+    // The browser and the user can both bring the code, and it works only once.
+    let lock = a.lock()?
+    defer config.FileLock.release(move lock)
+    let login = a.saved()?.oauth ?? mcp_core.Login {}
+    if !a.is_waiting(pending) { if login.is_new(now_ms()) { return } else { fail .Lost { why: "No pending OAuth challenge for \"${a.server.name}\"." } } }
+    let .Some(client) = config_core.either(pending.client.clone(), login.client_info.clone()) else { fail .Lost { why: "Missing OAuth client registration metadata." } }
+    let tokens = a.ask_tokens(pending.token_endpoint, pending.token_request(client, code), .None) catch {
+        NoTokens { why, .. } => {
+            a.drop_pending(pending.state)
+            fail .Lost { why: "OAuth token exchange failed: $why" }
+        }
+        e => fail e
+    }
+    // If it doesn't say, it's what we asked for.
+    tokens.scope = config_core.either(tokens.scope, pending.scope.clone())
+    let _ = a.change() { mut l =>
+        l.tokens = .Some(tokens.clone())
+        l.client_info = .Some(client.clone())
+        l.discovery_issuer = config_core.either(pending.issuer.clone(), l.discovery_issuer.clone())
+        l.resource = pending.resource.clone()
+        l.wanted_scope = .None
+        l.pending = .None
+        l.updated_at = now_ms()
+    } catch { e => fail .Lost { why: e.message.clone() } }
+}
+
+/// Another login may wait by now, and that one stays.
+priv fn Account.drop_pending(a: Account, state: str) needs { std.sys.Clock, std.sys.Fs } {
+    a.change_or_leave() { mut l => if l.pending is .Some(p) { if p.state == state { l.pending = .None } } }
+}

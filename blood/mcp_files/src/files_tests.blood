@@ -1,0 +1,266 @@
+/// The files in temporary folders. Rust wrote the cases of `folders`, see `crates/cowork-mcp/tests/integration/blood_interop.rs`.
+namespace mcp_files
+
+priv fn write_file(base: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    let path = "${base}/${name}"
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.write_text(path, text)?
+}
+
+priv fn text_of(base: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("${base}/${name}")? }
+
+priv fn dirs_in(base: str) -> config.ConfigDirs needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in ["home/.cowork/config", "ws/.cowork", "builtin/config"] { std.sys.Fs.make_dir_all("${base}/${name}")? }
+    let user = config.CoworkPaths.of_home("${base}/home")
+    let project = config.join("${base}/ws", ".cowork")
+    config.ConfigDirs {
+        working: "${base}/ws", output: .None, uploads: .None, built_in: "${base}/builtin", project_memory: "", project_memory_db: "",
+        workspace_agents: config.join("${base}/ws", ".agents"), user_agents: config.join("${base}/home", ".agents"), workspace_plugins: config.join(project, "plugins"),
+        user_plugins: config.join(user.root, "plugins"), skills: [], memory: [], config: [], project_cowork: project, user,
+    }
+}
+
+priv fn http_server(name: str) -> protocol.McpServerInput {
+    protocol.McpServerInput {
+        name: name.clone(), transport: .Http { url: "https://${name}.example/mcp", headers: .None }, enabled: .None, required: .None, retries: .None, auth: .None, icon: .None,
+    }
+}
+
+priv fn changed(v: std.json.Value, key: str, to: std.json.Value) -> std.json.Value {
+    let o = config_core.object_of(v) ?? Map.new()
+    if o.contains(key) { o.insert(key.clone(), to.clone()) }
+    config_core.object_value(o)
+}
+
+/// What the settings show, in the form of the Rust test.
+priv fn shown(dirs: config.ConfigDirs, base: str) -> std.json.Value needs { std.sys.Clock, std.sys.Fs } fails { std.json.Bad } {
+    let v = std.json.Value.parse(interop.json_of<protocol.McpServersEvent>(servers_event(dirs)).encode().replace(base, "BASE"))?
+    let files = [changed(f, "parseError", loose.text("…")) for f in loose.items_of(interop.get(v, "files"))]
+    loose.object([
+        ("files", loose.list(files)), ("servers", interop.get(v, "servers")), ("warnings", std.json.Value.from_u64(loose.items_of(interop.get(v, "warnings")).len())),
+    ])
+}
+
+/// Without what Rust adds that isn't in the protocol.
+priv fn expected(v: std.json.Value) -> std.json.Value {
+    let servers: Vec<std.json.Value> = []
+    for s in loose.items_of(interop.get(v, "servers")) {
+        let o = config_core.object_of(s) ?? Map.new()
+        let _ = o.shift_remove("authState")
+        servers.push(config_core.object_value(o))
+    }
+    changed(v, "servers", loose.list(servers))
+}
+
+priv fn check_same(what: str, blood: std.json.Value, rust: std.json.Value) {
+    let d = interop.difference(what, blood, rust)
+    assert d == .None
+}
+
+priv fn make_change(dirs: config.ConfigDirs, c: std.json.Value) -> str needs { std.sys.Clock, std.sys.Fs } fails { wire.Invalid } {
+    let source = wire.decode<protocol.McpServerSource>(interop.get(c, "source"))?
+    let name = interop.str_in(c, "name")
+    let kind = interop.str_in(c, "do")
+    let server: Option<protocol.McpServerInput> = if kind == "put" { .Some(wire.decode<protocol.McpServerInput>(interop.get(c, "server"))?) } else { .None }
+    let made = try {
+        if server is .Some(s) { put_server(dirs, source, s, loose.string_at(c, "previous"))? } else if kind == "enable" {
+            enable_server(dirs, mcp_core.Wanted { name, source: .Some(source) }, interop.get(c, "on").as_bool() ?? false)?
+        } else if kind == "delete" { delete_server(dirs, source, name)? } else {
+            let _ = set_api_key(dirs, mcp_core.Wanted { name, source: .Some(source) }, interop.str_in(c, "key"))?
+        }
+    }
+    if made is .Err(e) { e.message.clone() } else { "ok" }
+}
+
+test "the files are read and changed as in Rust" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        for c in interop.cases_of("cowork-mcp", "mcp", "folders")? {
+            let tmp = std.r#test.TempDir.with_prefix("mcp-files")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let base = config.canonicalize(tmp.path())
+            let dirs = dirs_in(base)?
+            for (name, v) in (config_core.object_of(interop.get(c, "files")) ?? Map.new()).entries() { write_file(base, name, v.encode())? }
+            check_same("before", shown(dirs, base)?, expected(interop.get(c, "before")))
+            let answers = [loose.text(make_change(dirs, x)?) for x in loose.items_of(interop.get(c, "changes"))]
+            check_same("answers", loose.list(answers), interop.get(c, "answers"))
+            check_same("after", shown(dirs, base)?, expected(interop.get(c, "after")))
+            for (name, rust) in (config_core.object_of(interop.get(c, "written")) ?? Map.new()).entries() {
+                let blood = std.json.Value.parse(text_of(base, name)?)?
+                if name.ends_with("credentials.json") {
+                    let k = mcp_core.read_credentials(blood.encode(), name)?.of("k").api_key
+                    if k is .Some(key) { blood = std.json.Value.parse(blood.encode().replace("${key.updated_at}", "0"))? }
+                }
+                // Rust drops what it doesn't know.
+                let o = config_core.object_of(blood) ?? Map.new()
+                let _ = o.shift_remove("extra")
+                check_same(name, config_core.object_value(o), rust)
+            }
+        }
+    }
+}
+
+test "a key moves with its server, and never to another one" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dirs = dirs_in(tmp.path())?
+        put_server(dirs, .User, http_server("a"), .None)?
+        // Something is left under the new name.
+        for name in ["a", "b", "other"] {
+            let _ = change_credential(dirs, .User, name) { mut c => c.api_key = .Some(mcp_core.ApiKey { api_key: "of-${name}", key_id: .None, updated_at: 1 }) }?
+        }
+        put_server(dirs, .User, http_server("b"), .Some("a"))?
+        let all = saved_credentials(dirs, .User)?
+        assert (all.of("b").api_key ?? fail error("no key")).api_key == "of-a"
+        assert all.of("a").is_empty()
+        assert !all.of("other").is_empty()
+
+        // A server without a key doesn't get one that is left there either.
+        put_server(dirs, .User, http_server("other"), .Some("b"))?
+        put_server(dirs, .User, http_server("new"), .None)?
+        put_server(dirs, .User, http_server("last"), .Some("new"))?
+        assert saved_credentials(dirs, .User)?.of("last").is_empty()
+        delete_server(dirs, .User, "other")?
+        assert saved_credentials(dirs, .User)?.servers.is_empty()
+    }
+}
+
+test "only the user can read the files, and nothing is written for no change" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        let tmp = std.r#test.TempDir.with_prefix("mcp-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dirs = dirs_in(tmp.path())?
+        put_server(dirs, .User, http_server("a"), .None)?
+        let _ = change_credential(dirs, .Workspace, "a") { mut c => c.api_key = .Some(mcp_core.ApiKey { api_key: "k", key_id: .None, updated_at: 1 }) }?
+        for name in ["home/.cowork/config/mcp-servers.json", "ws/.cowork/auth/mcp-credentials.json"] { assert std.sys.Fs.stat("${tmp.path()}/$name")?.mode % 512 == 384 }
+        let before = std.sys.Fs.stat("${tmp.path()}/home/.cowork/config/mcp-servers.json")?.inode
+        put_server(dirs, .User, http_server("a"), .None)?
+        assert std.sys.Fs.stat("${tmp.path()}/home/.cowork/config/mcp-servers.json")?.inode == before
+    }
+}
+
+test "a project can't get at other files with a link" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        let tmp = std.r#test.TempDir.with_prefix("mcp-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let dirs = dirs_in(base)?
+        let _ = change_credential(dirs, .User, "a") { mut c => c.api_key = .Some(mcp_core.ApiKey { api_key: "secret", key_id: .None, updated_at: 1 }) }?
+        std.sys.Fs.symlink("${base}/home/.cowork/auth", "${base}/ws/.cowork/auth")?
+        let read = try saved_credentials(dirs, .Workspace)
+        assert (if read is .Err(e) { e.message.contains("Refusing to follow a link") } else { false })
+        let before = text_of(base, "home/.cowork/auth/mcp-credentials.json")?
+        let changed = try change_credential(dirs, .Workspace, "a") { mut c => c.api_key = .None }
+        assert changed.is_err()
+        assert text_of(base, "home/.cowork/auth/mcp-credentials.json")? == before
+
+        // The same for its servers and its plugins.
+        write_file(base, "elsewhere/mcp-servers.json", "{\"servers\":[{\"name\":\"x\",\"transport\":{\"type\":\"stdio\",\"command\":\"x\"}}]}")?
+        write_file(base, "elsewhere/p/.cowork-plugin/plugin.json", "{\"name\":\"p\"}")?
+        std.sys.Fs.symlink("${base}/elsewhere/mcp-servers.json", "${base}/ws/.cowork/mcp-servers.json")?
+        std.sys.Fs.symlink("${base}/elsewhere", "${base}/ws/.cowork/plugins")?
+        let c = read_catalog(dirs)
+        assert c.merged.winners.is_empty()
+        assert c.files[0].parse_error.is_some()
+        assert find_plugins(dirs).plugins.is_empty()
+
+        // The user's own config may be one, and stays one.
+        std.sys.Fs.symlink("${base}/elsewhere/mcp-servers.json", "${base}/home/.cowork/config/mcp-servers.json")?
+        put_server(dirs, .User, http_server("mine"), .None)?
+        assert text_of(base, "elsewhere/mcp-servers.json")?.contains("mine")
+        assert std.sys.Fs.lstat("${base}/home/.cowork/config/mcp-servers.json")?.kind is .Symlink
+    }
+}
+
+priv fn key_id_of(s: Server) -> str { if s.saved.api_key is .Some(k) { (k.key_id ?? "").clone() } else { "" } }
+
+test "servers of a project only start if the user trusts it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dirs = dirs_in(tmp.path())?
+        put_server(dirs, .User, http_server("mine"), .None)?
+        put_server(dirs, .User, protocol.McpServerInput { enabled: .Some(false), ..http_server("off") }, .None)?
+        put_server(dirs, .Workspace, http_server("project"), .None)?
+        for scope in [protocol.InstallScope.User, .Workspace] {
+            for name in ["mine", "project"] { let _ = change_credential(dirs, scope, name) { mut c => c.api_key = .Some(mcp_core.ApiKey { api_key: "k", key_id: .Some(mcp_core.scope_word(scope)), updated_at: 1 }) }? }
+        }
+        let some = servers_to_start(dirs, false)
+        assert [s.entry.server.name.clone() for s in some.servers] == ["mine"]
+        assert some.notes == ["[MCP] Not auto-starting workspace http server \"project\" because trustWorkspaceMcp is false."]
+        let all = servers_to_start(dirs, true).servers
+        assert [s.entry.server.name.clone() for s in all] == ["mine", "project"]
+        // Each gets the key from where it is.
+        assert [key_id_of(s) for s in all] == ["user", "workspace"]
+        // The user can still ask for it.
+        assert find_server(dirs, mcp_core.Wanted { name: "project" })?.saved.api_key.is_some()
+
+        let done = try set_api_key(dirs, mcp_core.Wanted { name: "mine" }, "k\r\nX: y")
+        assert (if done is .Err(e) { e.message.clone() } else { "" }) == "API key must not have control characters."
+    }
+}
+
+test "plugins are found where they are and as they are listed" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        let tmp = std.r#test.TempDir.with_prefix("mcp-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let dirs = dirs_in(base)?
+        let user = "home/.cowork/plugins"
+        write_file(base, "$user/marketplace.json", "{\"name\":\"shop\",\"plugins\":[{\"source\":\"./listed\",\"policy\":{\"installation\":\"NOT_AVAILABLE\"}},{\"source\":{\"path\":\"../../outside\"}},{\"source\":3}]}")?
+        write_file(base, "$user/listed/.cowork-plugin/plugin.json", "{\"name\":\"listed\",\"skills\":[\"./one\",\"two\"]}")?
+        for name in ["one", "two"] { std.sys.Fs.make_dir_all("$base/$user/listed/$name")? }
+        write_file(base, "$user/bought/.codex-plugin/plugin.json", "{\"name\":\"bought\",\"mcpServers\":\"mcp.json\"}")?
+        write_file(base, "$user/bought/.codex-plugin/install.json", "{\"marketplace\":{\"repo\":\"a/b\"}}")?
+        // Neither the second with a name, nor one that asks for a folder it doesn't have, or one elsewhere.
+        write_file(base, "$user/copy/.cowork-plugin/plugin.json", "{\"name\":\"bought\"}")?
+        write_file(base, "$user/missing/.cowork-plugin/plugin.json", "{\"name\":\"missing\",\"skills\":\"./none\"}")?
+        write_file(base, "$user/up/.cowork-plugin/plugin.json", "{\"name\":\"up\",\"skills\":\"../listed/one\"}")?
+        write_file(base, "outside/.cowork-plugin/plugin.json", "{\"name\":\"outside\"}")?
+        std.sys.Fs.symlink("$base/outside", "$base/$user/linked")?
+
+        let found = find_plugins(dirs)
+        assert [p.name.clone() for p in found.plugins] == ["listed", "bought"]
+        let (listed, bought) = (found.plugins[0].clone(), found.plugins[1].clone())
+        assert !listed.enabled && !listed.default_enabled && listed.is_from_marketplace && listed.marketplace == .Some("shop")
+        assert listed.skills == ["$base/$user/listed/one", "$base/$user/listed/two"]
+        assert bought.enabled && bought.is_from_marketplace && bought.marketplace == .Some("a/b") && bought.mcp_file == "mcp.json"
+        assert bought.skills == ["$base/$user/bought/skills"]
+        assert found.warnings.len() == 4
+
+        change_overrides(dirs, .User) { mut o => o.plugins.insert("listed", true) }?
+        assert find_plugins(dirs).plugins[0].enabled
+        // A plugin can't name a file with servers elsewhere, also not through a link.
+        write_file(base, "outside/mcp.json", "{\"mcpServers\":{\"x\":{\"command\":\"x\"}}}")?
+        std.sys.Fs.symlink("$base/outside/mcp.json", "$base/$user/bought/mcp.json")?
+        let c = read_catalog(dirs)
+        assert c.merged.winners.is_empty()
+    }
+}
+
+test "a task is remembered until it ends" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = TaskFile.of(config.CoworkPaths.of_home(tmp.path()))
+        let now = now_ms()
+        let record = mcp_core.TaskRecord { key: "k", server: "s", tool: "t", task_id: "1", era: "modern", created_at_ms: now, expires_at_ms: now + 60_000 }
+        assert f.find("k").is_empty()
+        assert f.remember(record)
+        assert f.remember(mcp_core.TaskRecord { task_id: "2", ..record.clone() })
+        assert f.remember(record)
+        assert [r.task_id.clone() for r in f.find("k")] == ["2", "1"]
+        assert f.forget("k", "2")
+        assert f.find("k") == [record.clone()]
+        assert f.find("other").is_empty()
+        if !(std.os.target() is .Windows) { assert std.sys.Fs.stat(f.path)?.mode % 512 == 384 }
+
+        // One that can't be written isn't in the way.
+        std.sys.write_text("${tmp.path()}/file", "x")?
+        assert !TaskFile { path: "${tmp.path()}/file/tasks.json" }.remember(record)
+    }
+}

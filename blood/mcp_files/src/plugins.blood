@@ -1,0 +1,216 @@
+/// The installed plugins, and `plugins.json`, which says what the user switched off.
+namespace mcp_files
+
+@derive(Eq)
+pub struct Plugin {
+    /// The same as the name.
+    pub id: str,
+    pub name: str,
+    pub display_name: str,
+    /// As the plugin says it, for servers without one.
+    pub icon: Option<str>,
+    pub version: Option<str>,
+    pub description: str,
+    pub scope: protocol.InstallScope,
+    pub enabled: bool,
+    pub default_enabled: bool,
+    /// Its real path, as are the next two.
+    pub root: str,
+    pub manifest: str,
+    /// At least one. They are inside `root`, but only those that the plugin names are sure to exist.
+    pub skills: Vec<str>,
+    /// Relative to `root`, and not checked yet.
+    pub mcp_file: str,
+    pub is_from_marketplace: bool,
+    pub marketplace: Option<str>,
+}
+
+pub struct Plugins {
+    pub plugins: Vec<Plugin> = [],
+    pub warnings: Vec<str> = [],
+}
+
+priv fn overrides_place(dirs: config.ConfigDirs, scope: protocol.InstallScope) -> Place {
+    Place { path: config.join(if scope is .Workspace { dirs.project_cowork } else { dirs.user.config }, "plugins.json"), scope }
+}
+
+/// What the user switched on or off. A file that can't be read counts as empty.
+pub fn saved_overrides(dirs: config.ConfigDirs, scope: protocol.InstallScope) -> mcp_core.Overrides needs { std.sys.Fs } {
+    let place = overrides_place(dirs, scope)
+    try { mcp_core.read_overrides(place.read(dirs)? ?? "{}", place.path)? } catch { mcp_core.Error { .. } => mcp_core.Overrides {} }
+}
+
+pub fn change_overrides(dirs: config.ConfigDirs, scope: protocol.InstallScope, change: (mut mcp_core.Overrides) -> ()) needs { std.sys.Clock, std.sys.Fs } fails { mcp_core.Error } {
+    let place = overrides_place(dirs, scope)
+    let now = config.now_iso()
+    place.change<mcp_core.Error>(dirs) { old =>
+        let o = mcp_core.read_overrides(old ?? "{}", place.path)?
+        change(mut o)
+        o.updated_at = .Some(now.clone())
+        o.text()
+    }?
+}
+
+/// Finds the plugins of the project and then those of the user. In each, the first with an id counts.
+pub fn find_plugins(dirs: config.ConfigDirs) -> Plugins needs { std.sys.Fs } {
+    let out = Plugins {}
+    let mine = [(dirs.project_cowork.clone(), dirs.workspace_plugins.clone()), (dirs.workspace_agents.clone(), config.join(dirs.workspace_agents, "plugins"))]
+    let users = [("", dirs.user_plugins.clone()), ("", config.join(dirs.user_agents, "plugins"))]
+    for (scope, bases) in [(protocol.InstallScope.Workspace, mine), (.User, users)] {
+        let found = Search { scope, overrides: saved_overrides(dirs, scope) }
+        for (anchor, base) in bases {
+            if anchor != "" {
+                let linked = try check_unlinked(dirs, anchor, config.join(base, "marketplace.json"))
+                if linked is .Err(_) {
+                    found.warnings.push("Skipping the project's plugins in ${base}, because there is a link on the way")
+                    continue
+                }
+            }
+            found.look_in(base)
+        }
+        for p in found.plugins { out.plugins.push(p.clone()) }
+        for w in found.warnings { out.warnings.push(w.clone()) }
+    }
+    out
+}
+
+struct Search {
+    scope: protocol.InstallScope,
+    overrides: mcp_core.Overrides,
+    plugins: Vec<Plugin> = [],
+    warnings: Vec<str> = [],
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(config.canonicalize(path))
+    if st is .Some(s) { s.kind is .Dir } else { false }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(config.canonicalize(path))
+    if st is .Some(s) { s.kind is .File } else { false }
+}
+
+/// The JSON in a file that is really inside `root`.
+priv fn json_in(root: str, path: str) -> std.json.Value needs { std.sys.Fs } fails { mcp_core.Error } {
+    let real = config.canonicalize(path)
+    if !config.is_inside(root, real) { fail error("${path} is outside its folder") }
+    let text = config.read_text_bounded(real, MOST_CONFIG) catch { e => fail error("Failed to read ${path}: ${reason(e.kind)}") }
+    std.json.Value.parse(text) catch { e => fail error("Invalid JSON in ${path}: ${e.format()}") }
+}
+
+fn Search.look_in(mut s: Search, base: str) needs { std.sys.Fs } {
+    if !is_dir(base) { return }
+    let root = config.canonicalize(base)
+    let list = config.join(base, "marketplace.json")
+    if is_file(list) {
+        match (try json_in(root, list)) {
+            .Ok(v) => s.add_listed(root, v)
+            .Err(e) => s.warnings.push(e.message.clone())
+        }
+    }
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(base)
+    let names = [e.name.clone() for e in entries ?? [] if !e.name.starts_with(".")]
+    names.sort()
+    for name in names {
+        let path = config.join(base, name)
+        if !is_dir(path) { continue }
+        let real = config.canonicalize(path)
+        if config.is_inside(root, real) { s.add(real, true, false, .None) } else { s.warnings.push("Skipping the plugin ${path}, because it leads out of its folder") }
+    }
+}
+
+priv fn Search.add_listed(mut s: Search, root: str, v: std.json.Value) needs { std.sys.Fs } {
+    for entry in loose.items_of(loose.member(v, "plugins") ?? .Null) {
+        let source = loose.member(entry, "source") ?? .Null
+        let .Some(path) = config_core.either(source.as_str(), loose.string_at(source, "path")) else { continue }
+        let real = inside(root, path) ?? ""
+        if real == "" || !is_dir(real) {
+            s.warnings.push("Skipping a marketplace plugin that isn't in ${root}: ${mcp_core.clean_line(path, 200)}")
+            continue
+        }
+        let policy = loose.string_at(loose.member(entry, "policy") ?? .Null, "installation")
+        s.add(config.canonicalize(real), policy != .Some("NOT_AVAILABLE"), true, loose.string_at(v, "name"))
+    }
+}
+
+/// `path` from `root`, if that is where it really is. The file system isn't asked for one that is clearly elsewhere, because
+/// on Windows that alone can send the user's password to another computer.
+fn inside(root: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let full = config.resolve_lexically(root, path, flavor)
+    if !config.may_resolve(full, root) { return .None }
+    let out = std.path.normalize_in(flavor, full)
+    if config.is_inside(root, out) { .Some(out) } else { .None }
+}
+
+/// Adds the plugin in the folder `root`, a real path. If it isn't one, nothing happens.
+priv fn Search.add(mut s: Search, root: str, default_enabled: bool, is_listed: bool, marketplace: Option<str>) needs { std.sys.Fs } {
+    for p in s.plugins { if p.root == root { return } }
+    for folder in [".cowork-plugin", ".codex-plugin", ".claude-plugin"] {
+        let manifest = config.join(config.join(root, folder), "plugin.json")
+        if !is_file(manifest) { continue }
+        let made = try {
+            let m = json_in(root, manifest)?
+            if !m.is_object() { fail error("The plugin manifest ${manifest} must be a JSON object") }
+            read_plugin(root, manifest, m, s.scope)?
+        }
+        match move made {
+            .Err(e) => s.warnings.push(e.message.clone())
+            .Ok(p) => {
+                for known in s.plugins { if known.id == p.id { return } }
+                p.default_enabled = default_enabled
+                p.enabled = s.overrides.plugins.get_cloned(p.id) ?? default_enabled
+                let (installed, from) = installed_from(root)
+                p.is_from_marketplace = is_listed || installed
+                p.marketplace = config_core.either(marketplace.clone(), from)
+                s.plugins.push(p)
+            }
+        }
+        return
+    }
+}
+
+priv fn read_plugin(root: str, manifest: str, m: std.json.Value, scope: protocol.InstallScope) -> Plugin needs { std.sys.Fs } fails { mcp_core.Error } {
+    let folder: Option<str> = try std.path.file_name_in(std.path.host_flavor(), root)
+    let name = trimmed(m, "name") ?? folder ?? ""
+    if name == "" || mcp_core.clean_line(name, 200) != name { fail error("The plugin in ${root} has no name that can be shown") }
+    let look = loose.member(m, "interface") ?? .Null
+    Plugin {
+        id: name.clone(), name: name.clone(), display_name: trimmed(look, "displayName") ?? name, icon: config_core.either(trimmed(look, "composerIcon"), trimmed(look, "logo")),
+        version: trimmed(m, "version"), description: trimmed(m, "description") ?? "", scope, enabled: true, default_enabled: true, root: root.clone(), manifest: manifest.clone(),
+        skills: skill_folders(root, manifest, loose.member(m, "skills"))?, mcp_file: trimmed(m, "mcpServers") ?? "./.mcp.json", is_from_marketplace: false, marketplace: .None,
+    }
+}
+
+priv fn trimmed(v: std.json.Value, key: str) -> Option<str> { config_core.non_empty((loose.string_at(v, key) ?? "").trim()) }
+
+/// `skills` in the manifest is a path or a list of them. Without it, `skills/` is used if it's there.
+priv fn skill_folders(root: str, manifest: str, v: Option<std.json.Value>) -> Vec<str> needs { std.sys.Fs } fails { mcp_core.Error } {
+    let given = v ?? loose.list([])
+    let items = loose.items_of(given)
+    if !given.is_array() { items.push(given.clone()) }
+    let is_named = !items.is_empty()
+    if !is_named { items.push(loose.text("./skills/")) }
+    let out: Vec<str> = []
+    for item in items {
+        let path = (item.as_str() ?? "").trim().clone()
+        if path == "" { fail error("The plugin manifest ${manifest} has an invalid skills value: expected a path or a list of paths.") }
+        let dir = inside(root, path) ?? { fail error("The plugin manifest ${manifest} names a skills folder outside the plugin.") }
+        if is_named && !is_dir(dir) { fail error("The plugin manifest ${manifest} names the skills folder ${dir}, which doesn't exist.") }
+        if !out.contains(dir) { out.push(dir) }
+    }
+    out
+}
+
+/// Whether the plugin was installed from a marketplace, and from which one.
+priv fn installed_from(root: str) -> (bool, Option<str>) needs { std.sys.Fs } {
+    for folder in [".cowork-plugin", ".codex-plugin"] {
+        let v: Option<std.json.Value> = try json_in(root, config.join(config.join(root, folder), "install.json"))
+        let market = loose.member(v ?? .Null, "marketplace") ?? .Null
+        if !market.is_object() { continue }
+        for key in ["name", "id", "repo"] { if loose.value_at(market, key) is .Some(_) { return (true, trimmed(market, key)) } }
+        return (true, .None)
+    }
+    (false, .None)
+}

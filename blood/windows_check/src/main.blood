@@ -37,6 +37,9 @@ pub fn main() -> u8 {
                 if specs is .Some(all) { check_providers(all) }
                 check_agent_runtimes()
                 check_runtimes(env)
+                provide { model_http.SystemTls, model_http.KeptConnections } {
+                    provide { mcp.KeptServers, mcp.NoHost } { reached(try check_mcp(env)) }
+                }
             }
         }
     }
@@ -104,6 +107,28 @@ priv fn check_sandbox(env: std.sys.EnvMap) needs { sandbox.SandboxState, std.sys
         command, policy: scope.policy(), how: scope.strictness(), cwd: "w", env: env.clone(), hide: sandbox.credential_paths(env, "w", .None),
     }, false)
     sandbox.end_commands("a")
+}
+
+priv fn check_mcp(env: std.sys.EnvMap)
+    needs {
+        mcp.Servers, mcp.Host, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+    } fails { mcp_core.Error } {
+    let user = config.CoworkPaths.of_home("/nowhere")
+    let dirs = config.ConfigDirs {
+        working: "w", output: .None, uploads: .None, built_in: "b", user, project_cowork: "w/.cowork", project_memory: "", project_memory_db: "", workspace_agents: "w/.agents",
+        user_agents: "/nowhere/.agents", workspace_plugins: "w/.cowork/plugins", user_plugins: "/nowhere/.cowork/plugins", skills: [], memory: [], config: [],
+    }
+    let setup = mcp.Setup { dirs, env: env.clone(), version: "1" }
+    let wanted = mcp_core.Wanted { name: "a" }
+    let _ = mcp_files.servers_event(setup.dirs)
+    let _ = mcp_files.find_plugins(setup.dirs)
+    mcp_files.enable_server(setup.dirs, wanted, true)?
+    for t in mcp.load_tools(setup, "s")?.tools { let _ = mcp.call_tool(setup, "s", t, .Null)? }
+    let _ = mcp.check_server(setup, wanted, "s")?
+    let login = mcp.SignIn.start(setup, wanted)?
+    let _ = login.finish(.None)?
+    let _ = mcp.finish_pasted(setup, wanted, .Some("c"), .None)?
+    mcp.close_session("s", "w")
 }
 
 priv fn check_agent_programs() needs {

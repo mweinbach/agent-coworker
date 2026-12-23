@@ -1,0 +1,133 @@
+/// What stays open between turns.
+namespace mcp
+
+priv fn add_server(setup: Setup, s: protocol.McpServerInput) needs { std.sys.Clock, std.sys.Fs } fails { mcp_core.Error } { mcp_files.put_server(setup.dirs, .User, s, .None)? }
+
+priv fn names_in(l: Loaded) -> str { std.text.join([t.qualified.clone() for t in l.tools], " ") }
+
+priv fn answer_text(r: Result<std.json.Value, mcp_core.Error>) -> str { match r { .Ok(v) => said(.Ok(v.clone())), .Err(e) => "failed: ${e.message}" } }
+
+/// Calls `tool` as listed in `l`.
+priv fn call_listed(setup: Setup, l: Loaded, qualified: str) -> str needs { Host, Servers, Io } {
+    for t in l.tools { if t.qualified == qualified { return answer_text(try call_tool(setup, "s1", t, loose.object([]))) } }
+    "not listed"
+}
+
+test "sessions share servers, and changes need no restart" {
+    if std.os.target() is .Windows { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections, NoHost, KeptServers } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let setup = setup_in(base)?
+        add_server(setup, script_server(base, "one", "modern")?)?
+        add_server(setup, script_server(base, "two", "legacy")?)?
+        // Two sessions at the same time start each program once.
+        let (a, b) = scope {
+            let other = fork { load_tools(setup, "s2")? }
+            let mine = try load_tools(setup, "s1")
+            let theirs = other.join()
+            (mine?, theirs?)
+        }
+        assert names_in(a) == names_in(b) && a.errors.is_empty()
+        assert names_in(a) == "mcp__one__env mcp__one__ask mcp__one__slow mcp__two__env mcp__two__ask mcp__two__slow"
+        assert a.servers[0].title == .Some("new one") && a.servers[0].instructions == .Some("Be kind") && a.servers[1].title == .Some("Old One")
+        assert call_listed(setup, a, "mcp__one__env") == "yes  mcp" && call_listed(setup, a, "mcp__two__env") == "yes  mcp"
+        assert count_in(log_of(base, "one"), "start\n") == 1 && count_in(log_of(base, "two"), "start\n") == 1
+
+        // Only the server whose config changed starts again.
+        let changed = script_server(base, "two", "legacy")?
+        changed.required = .Some(false)
+        add_server(setup, changed)?
+        let _ = load_tools(setup, "s1")?
+        assert count_in(log_of(base, "one"), "start\n") == 1 && count_in(log_of(base, "two"), "start\n") == 2
+        mcp_files.delete_server(setup.dirs, .User, "two")?
+        assert call_listed(setup, a, "mcp__two__env") == "failed: MCP tool 'mcp__two__env' is no longer available."
+        assert names_in(load_tools(setup, "s1")?) == "mcp__one__env mcp__one__ask mcp__one__slow"
+
+        // The program ends with the last session.
+        close_session("s1", setup.dirs.working)
+        assert call_listed_as(setup, a, "s2") == "yes  mcp" && count_in(log_of(base, "one"), "start\n") == 1
+        close_session("s2", setup.dirs.working)
+        let _ = load_tools(setup, "s3")?
+        assert count_in(log_of(base, "one"), "start\n") == 2
+    }
+}
+
+priv fn call_listed_as(setup: Setup, l: Loaded, session: str) -> str needs { Host, Servers, Io } { answer_text(try call_tool(setup, session, l.tools[0], loose.object([]))) }
+
+test "a server that ended starts again for the next call" {
+    if std.os.target() is .Windows { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections, NoHost, KeptServers } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let setup = setup_in(base)?
+        add_server(setup, script_server(base, "one", "legacy")?)?
+        let l = load_tools(setup, "s1")?
+        let c = Servers.all_of(config.canonicalize(setup.dirs.working))
+        assert c.len() == 1
+        c.drain_with { move one =>
+            let gone = std.sync.Shared.with(one) { it => said(try it.call(call_of("exit", loose.object([])))) }
+            assert gone.starts_with("failed: MCP server \"one\" has ended.")
+            let_go(move one)
+        }
+        assert call_listed(setup, l, "mcp__one__env") == "yes  mcp"
+        assert count_in(log_of(base, "one"), "start\n") == 2
+        // A change that the server tells us of brings a new list.
+        Servers.all_of(config.canonicalize(setup.dirs.working)).drain_with { move one =>
+            assert std.sync.Shared.with(one) { it => said(try it.call(call_of("changed", loose.object([])))) } == "ok"
+            let_go(move one)
+        }
+        let _ = load_tools(setup, "s1")?
+        assert count_in(log_of(base, "one"), "tools/list") == 3
+    }
+}
+
+test "servers that don't work" {
+    if std.os.target() is .Windows { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections, NoHost, KeptServers } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let setup = setup_in(base)?
+        let broken = server_named("broken", .Stdio { command: "/bin/sh", args: .Some(["-c", "echo x >> ${base}/broken.log; echo why >&2; exit 1"]), env: .None, cwd: .None })
+        add_server(setup, script_server(base, "one", "legacy")?)?
+        add_server(setup, broken)?
+        let l = load_tools(setup, "s1")?
+        assert l.tools.len() == 3 && l.errors == [ServerError { server: "broken", error: "MCP server \"broken\" has ended. It said: why" }]
+        // It isn't tried again at once, unless something changed.
+        assert load_tools(setup, "s1")?.errors == l.errors && count_in(log_of(base, "broken"), "x") == 1
+        forget_server("broken")
+        assert load_tools(setup, "s1")?.errors.len() == 1 && count_in(log_of(base, "broken"), "x") == 2
+        broken.required = .Some(true)
+        add_server(setup, broken)?
+        let said = try load_tools(setup, "s1")
+        assert said is .Err(e) && e.message == "Required MCP server \"broken\" failed to initialize: MCP server \"broken\" has ended. It said: why"
+
+        // The project's servers only start if the user trusts them.
+        mcp_files.delete_server(setup.dirs, .User, "broken")?
+        mcp_files.put_server(setup.dirs, .Workspace, script_server(base, "theirs", "legacy")?, .None)?
+        assert load_tools(setup, "s1")?.tools.len() == 3 && log_of(base, "theirs") == ""
+        let checked = check_server(setup, mcp_core.Wanted { name: "theirs" }, "s1")?
+        assert !checked.ok && checked.message == UNTRUSTED && log_of(base, "theirs") == ""
+        assert load_tools(Setup { trusts_workspace: true, ..setup.clone() }, "s1")?.tools.len() == 6
+    }
+}
+
+test "the check in the settings" {
+    if std.os.target() is .Windows { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections, NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let setup = setup_in(base)?
+        add_server(setup, script_server(base, "one", "modern")?)?
+        add_server(setup, script_server(base, "mute", "mute")?)?
+        let good = check_server(setup, mcp_core.Wanted { name: "one" }, "s1")?
+        assert good.ok && good.message == "Connected (3 tool(s) discovered)." && good.tool_count == .Some(3) && good.mode is .Nothing
+        let slow = check_within(setup, mcp_core.Wanted { name: "mute" }, "s1", 1_000)?
+        assert !slow.ok && slow.message == "Timed out after 1s while validating MCP server." && slow.mode is .Error
+        assert (try check_server(setup, mcp_core.Wanted { name: "none" }, "s1")) is .Err(_)
+    }
+}

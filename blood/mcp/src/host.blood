@@ -1,0 +1,127 @@
+/// What a server may want from the session that calls it.
+namespace mcp
+
+/// The session's side of a call. Several calls can run at once, and each may take as long as the user does.
+///
+/// What a server says comes in here with [[mcp_core.clean]] applied where the user sees it. It's still the server's word: show
+/// which server asks, and never act on it without the user.
+pub shareable service Host {
+    /// What the session can do for a server. Nothing else is asked of it.
+    fn features() -> mcp_core.Features;
+    /// Folders besides the workspace, each with its `uri` and maybe a `name`.
+    fn roots() -> Vec<std.json.Value>;
+    /// Asks the user. `params` is as in `elicitation/create`, and so is the answer: `{"action": "accept", "content": …}`, or an
+    /// action of `decline` or `cancel`. With `"mode": "url"` it's a page to open. Show the whole address before.
+    fn elicit(server: str, params: std.json.Value) -> std.json.Value;
+    /// Lets the server use the session's model. Fails with the reason that the server gets.
+    fn sample(server: str, params: std.json.Value) -> Result<std.json.Value, str>;
+    fn progress(server: str, p: Progress);
+    /// Whether the user can be asked about skills at all, and what they say about this one.
+    fn can_approve_skills() -> bool;
+    fn approves_skill(q: SkillQuestion) -> bool;
+    /// Whether the agent's profile allows a skill with this name.
+    fn may_use_skill(name: str) -> bool;
+}
+
+pub struct Progress {
+    pub done: f64,
+    pub total: Option<f64>,
+    pub message: Option<str>,
+}
+
+/// A skill that a server wants to give the model.
+pub struct SkillQuestion {
+    pub server: str,
+    pub uri: str,
+    pub name: str,
+    pub description: str,
+    /// The other files, by their path in the skill.
+    pub files: Vec<str>,
+}
+
+/// For work without a session, such as reading the list of tools.
+pub layer NoHost: Host {
+    fn features() -> mcp_core.Features { mcp_core.Features {} }
+    fn roots() -> Vec<std.json.Value> { [] }
+    fn elicit(_server: str, _params: std.json.Value) -> std.json.Value { cancelled_question() }
+    fn sample(_server: str, _params: std.json.Value) -> Result<std.json.Value, str> { .Err(NO_SAMPLING) }
+    fn progress(_server: str, _p: Progress) {}
+    fn can_approve_skills() -> bool { false }
+    fn approves_skill(_q: SkillQuestion) -> bool { false }
+    fn may_use_skill(_name: str) -> bool { true }
+}
+
+const NO_SAMPLING: str = "Sampling is not available for this request"
+
+/// What a server gets if nobody can be asked: the user hasn't said no.
+fn cancelled_question() -> std.json.Value { loose.object([("action", loose.text("cancel"))]) }
+
+/// A refusal of something that a server asked.
+struct No { code: i64, why: str }
+
+priv const REJECTED: i64 = -1
+
+/// Whose a request is.
+struct Who {
+    /// Requests of the same session may share what a server asks. Empty for ours, which has nobody to ask.
+    session: str = "",
+}
+
+/// Answers what a server asks. With `is_alone` there is no session to ask.
+fn answer(server: str, workspace: str, method: str, params: std.json.Value, is_alone: bool) -> std.json.Value needs { Host } fails { No } {
+    match method {
+        "ping" => loose.object([])
+        "roots/list" => {
+            let roots: Vec<std.json.Value> = if is_alone { [] } else { Host.roots() }
+            let uri = file_uri(workspace)
+            let has_it = false
+            for r in roots { if loose.string_at(r, "uri") == .Some(uri.clone()) { has_it = true } }
+            if !has_it { roots.push(loose.object([("uri", loose.text(uri)), ("name", loose.text(last_part(workspace)))])) }
+            loose.object([("roots", loose.list(roots))])
+        }
+        "elicitation/create" => {
+            let is_page = loose.string_at(params, "mode") == .Some("url")
+            let can = if is_alone { mcp_core.Features {} } else { Host.features() }
+            if !(if is_page { can.elicit_url } else { can.elicit_form }) { return cancelled_question() }
+            Host.elicit(server, tidy_question(params, is_page)?)
+        }
+        "sampling/createMessage" => {
+            if is_alone || !Host.features().sampling { fail No { code: REJECTED, why: NO_SAMPLING } }
+            match Host.sample(server, params) {
+                .Ok(v) => v
+                .Err(why) => fail No { code: REJECTED, why }
+            }
+        }
+        _ => fail No { code: mcp_core.METHOD_NOT_FOUND, why: "Method not found: ${mcp_core.clean_line(method, 80)}" }
+    }
+}
+
+/// The question with a text that is safe to show, and only with a page that is safe to open.
+fn tidy_question(params: std.json.Value, is_page: bool) -> std.json.Value fails { No } {
+    let text = loose.string_at(params, "message") ?? ""
+    let out = mcp_core.with_member(params, "message", loose.text(mcp_core.clean(text[0..text.floor_char_boundary(std.num.min(text.len(), mcp_core.MOST_SHOWN))])))
+    if !is_page { return out }
+    let raw = loose.string_at(params, "url") ?? ""
+    let u: Option<std.url.Url> = try std.url.parse(raw)
+    let is_good = if u is .Some(x) { (x.scheme == "https" || (x.scheme == "http" && mcp_core.is_this_computer(x.host))) && x.host != "" && x.userinfo == "" } else { false }
+    if !is_good || raw.len() > 8_192 || mcp_core.has_control(raw) || raw.contains("\\") || raw.contains(" ") { fail No { code: mcp_core.INVALID_PARAMS, why: "The page can't be opened: it needs a plain https:// address." } }
+    out
+}
+
+priv const HEX: str = "0123456789ABCDEF"
+
+/// The folder as a `file:` URL.
+fn file_uri(path: str) -> str {
+    let out = if path.starts_with("/") { "file://" } else { "file:///" }
+    for b in std.bytes.of_str(if std.path.host_flavor() is .Windows { path.replace("\\", "/") } else { path.clone() }) {
+        let is_plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '-' || b == '.' || b == '_' || b == '~' || b == ':'
+        if is_plain { out.push(std.text.from_utf8_lossy([b])) } else { out.push("%${HEX[(b / 16).to_u64()..(b / 16).to_u64() + 1]}${HEX[(b % 16).to_u64()..(b % 16).to_u64() + 1]}") }
+    }
+    if !out.ends_with("/") { out.push("/") }
+    out
+}
+
+fn last_part(path: str) -> str {
+    let name: Option<str> = try std.path.file_name_in(std.path.host_flavor(), path)
+    name ?? path.clone()
+}

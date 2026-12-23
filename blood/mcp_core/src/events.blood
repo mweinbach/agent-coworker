@@ -1,0 +1,95 @@
+/// Reads a stream of server-sent events.
+///
+/// `model_http` and `inference` read the ones of providers, which have no ids. Here a stream that broke goes on after the
+/// last id we saw.
+namespace mcp_core
+
+pub struct Event {
+    /// `message` if the server doesn't say.
+    pub kind: str,
+    pub data: str,
+}
+
+pub struct Events {
+    priv line: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv data: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv has_data: bool = false,
+    priv kind: str = "",
+    priv after_cr: bool = false,
+    priv started: bool = false,
+    /// The id to go on after.
+    pub last_id: str = "",
+    /// How long the server wants us to wait before we connect again.
+    pub retry_ms: Option<u64> = .None,
+}
+
+pub fn Events.new() -> Events { Events {} }
+
+/// For a stream that goes on after the event `id`.
+pub fn Events.after(id: str) -> Events { Events { last_id: id.clone() } }
+
+/// Forgets the part of an event that came before the connection broke.
+pub fn Events.restart(mut e: Events) { e = Events { last_id: e.last_id.clone(), retry_ms: e.retry_ms } }
+
+/// Takes the next bytes and gives the events that are complete. An event that is too long is an error, as the server could
+/// fill our memory with it.
+pub fn Events.add(mut e: Events, bytes: [u8]) -> Vec<Event> fails { Error } {
+    let out: Vec<Event> = []
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c != '\n' && c != '\r' { continue }
+        // The second half of a line break that began in the bytes before.
+        if c == '\n' && i == from && e.after_cr {
+            e.after_cr = false
+            from = i + 1
+            continue
+        }
+        e.line.push_bytes(bytes[from..i])
+        e.after_cr = c == '\r'
+        from = i + 1
+        e.end_line(mut out)?
+    }
+    if from < bytes.len() {
+        e.line.push_bytes(bytes[from..bytes.len()])
+        e.after_cr = false
+    }
+    if e.line.len() + e.data.len() > MOST_MESSAGE { fail error("The server sent an event of more than 10 MB.") }
+    out
+}
+
+priv fn Events.end_line(mut e: Events, mut out: Vec<Event>) fails { Error } {
+    if e.line.len() + e.data.len() > MOST_MESSAGE { fail error("The server sent an event of more than 10 MB.") }
+    let line = std.text.from_utf8_lossy(e.line.view_of())
+    e.line.clear()
+    if !e.started {
+        e.started = true
+        if line.starts_with("\u{feff}") { line = line[3..line.len()].clone() }
+    }
+    if line == "" {
+        let kind = std.mem.replace(mut e.kind, "")
+        if e.has_data { out.push(Event { kind: if kind == "" { "message" } else { kind }, data: std.text.from_utf8_lossy(e.data.view_of()) }) }
+        e.data.clear()
+        e.has_data = false
+        return
+    }
+    let colon = line.find(":") catch { NotFound { .. } => line.len() }
+    let field = line[0..colon]
+    let value = if colon < line.len() { line[colon + 1..line.len()] } else { "" }
+    if value.starts_with(" ") { value = value[1..value.len()] }
+    match field {
+        "data" => {
+            if e.has_data { e.data.push_byte('\n') }
+            e.data.push_str(value)
+            e.has_data = true
+        }
+        "event" => e.kind = value.clone()
+        // It goes into a header later.
+        "id" => if !has_control(value) && value.len() <= 4096 { e.last_id = value.clone() }
+        "retry" => {
+            let ms: Option<u64> = try std.num.parse_u64(value)
+            if ms is .Some(n) { e.retry_ms = .Some(std.num.min(n, 60_000)) }
+        }
+        _ => {}
+    }
+}

@@ -12,7 +12,7 @@ You need Clang 16 or newer. Then run this from the repository root, and again wh
 blood/update.sh
 ```
 
-It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `http`, `regex`, `schedule`, `tar`, `tls` and `verify` packages from the same Blood release in `pkg/`. It also runs `config_core/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
+It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `http`, `regex`, `schedule`, `tar`, `tls`, `verify` and `yaml` packages from the same Blood release in `pkg/`. It also runs `config_core/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
 
 On Linux, `clang` and `lld` must be the same major version. Clang 20 with lld 18 fails at link time with `Invalid attribute group entry` (pass `BLOOD_CC=clang-20` if `/usr/bin/clang` is older).
 
@@ -66,6 +66,9 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `runtime_core/` | `runtime_core` | Pure parts of `crates/cowork-env` | Done (`caps: []`). Signatures and lists of the managed runtime, what may come out of its archive, ZIP files, and the environment of shells and of uv |
 | `runtimes/` | `runtimes` | `crates/cowork-env` | Done. Downloads, installs and checks the managed runtime (Node, Python, Git, uv), picks the shell for a command, and makes Python environments with uv. On Windows it can't install a runtime that has links |
 | `runtime_fixtures/` | `runtime_fixtures` | New | Makes small signed runtimes, packs and archives for tests. Only tests use it |
+| `mcp_core/` | `mcp_core` | Pure parts of `crates/cowork-mcp` | Done (`caps: []`). The config and credential files, how the layers and plugins merge, names and schemas of tools, the messages of the protocol, tasks, skills and OAuth. Also what is checked of all that servers send |
+| `mcp_files/` | `mcp_files` | `crates/cowork-mcp` (registry, credentials, plugins, tasks) | Done. Reads and changes the config, credentials and overrides, finds plugins, and remembers tasks that still run |
+| `mcp/` | `mcp` | `crates/cowork-mcp` | Done. Connects to MCP servers that are programs or on HTTP, keeps the connections between turns, calls their tools, and signs the user in |
 | `live_turn/` | `live_turn` | New | A tool to try a provider, described below |
 | `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package for the Linux → Windows `--emit ir` CI check |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |
@@ -129,6 +132,16 @@ The tests in `sandbox/src/live_tests.blood` run real commands that try to get ou
 ```sh
 COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-env --test integration blood_
 ```
+
+## Test the MCP client against Rust
+
+`crates/cowork-mcp/tests/integration/blood_interop.rs` saves what Rust makes of config files, credentials, plugins, tool names, schemas and skills in `crates/cowork-mcp/tests/fixtures/interop`, and `mcp_core/src/interop_tests.blood` goes through the same file. Where Blood differs on purpose, the test says so. After you change a rule in Rust, write it again and make Blood match. From `blood/`:
+
+```sh
+COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-mcp --test integration blood_
+```
+
+The tests in `mcp/` talk to made-up servers: small shell scripts, and HTTP servers on 127.0.0.1. They need no network, and never read your own servers or logins.
 
 ## Try a provider for real
 

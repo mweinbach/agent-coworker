@@ -2,7 +2,7 @@
 /// its provider through one.
 namespace model_http
 
-/// Listens on 127.0.0.1, on a port that was free. Its socket makes it linear. It isn't declared so, because tasks
+/// Listens on 127.0.0.1. Its socket makes it linear. It isn't declared so, because tasks
 /// can't share a type that is.
 pub struct Loopback {
     priv listener: std.os.Fd,
@@ -39,14 +39,17 @@ priv const WRITE_NS: u64 = 300_000_000_000
 /// Errors of the caller's: what to tell it.
 pub struct BadRequest { pub status: u16, pub why: str }
 
-pub fn Loopback.open() -> Loopback needs { std.sys.Net } fails { inference.CallError } {
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { e => fail cannot_listen(e) }
+pub fn Loopback.open() -> Loopback needs { std.sys.Net } fails { inference.CallError } { Loopback.open_at(0)? }
+
+/// Listens on `port`, or on a free one if that is 0.
+pub fn Loopback.open_at(port: u16) -> Loopback needs { std.sys.Net } fails { inference.CallError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {}) catch { e => fail cannot_listen(e) }
     let ready = try {
         std.sys.Net.set_nonblocking(listener, true)?
         std.sys.Net.local_port(listener)?
     }
     match ready {
-        .Ok(port) => Loopback { listener, port }
+        .Ok(at) => Loopback { listener, port: at }
         .Err(e) => {
             std.sys.Net.close_quiet(move listener)
             fail cannot_listen(e)

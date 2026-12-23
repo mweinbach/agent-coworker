@@ -123,14 +123,14 @@ test "opening the page to sign in" {
         let d = Desk { path: dir.path().clone() }
         let url = "https://a.example/?a=1&b=$$(id)"
         let env = with_opener(d, "echo \"$$# $$1 key=$$OPENAI_API_KEY lc=$$LC_ALL.\" > '${d.path}/opened'")?
-        open_in_browser(url, env)?
+        assert open_in_browser(url, env)?
         assert std.sys.Fs.read_text("${d.path}/opened")? == "1 ${url} key= lc=C.\n"
         // It isn't started for these.
         std.sys.Fs.remove("${d.path}/opened")?
         for bad in ["http://a.example/", "file:///etc/passwd", "--help", "https://a@b.example/"] { assert why(try open_in_browser(bad, env)).starts_with("Refused") }
         for off in ["1", " TRUE "] {
             env = env.set("COWORK_DISABLE_BROWSER_OPEN", off)?
-            open_in_browser(url, env)?
+            assert !open_in_browser(url, env)?
         }
         assert !is_there("${d.path}/opened")
 
@@ -140,7 +140,7 @@ test "opening the page to sign in" {
         assert why(try open_in_browser(url, failing)).starts_with("Unable to open the ChatGPT login page in a browser: ")
         // A browser that goes on is left alone.
         let slow = with_opener(d, "sleep 0.6; echo > '${d.path}/opened'")?
-        open_within(url, slow, 100_000_000)?
+        assert open_within(url, slow, 100_000_000)?
         assert !is_there("${d.path}/opened")
         std.sys.Clock.sleep(std.time.millis(1_500))
         assert is_there("${d.path}/opened")

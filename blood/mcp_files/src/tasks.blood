@@ -1,0 +1,43 @@
+/// The file with the tasks that still run at servers, so that a call made again after a restart finds its task.
+namespace mcp_files
+
+/// `~/.cowork/state/mcp-tasks.json`. If it can't be read or written, calls go on without it.
+pub struct TaskFile {
+    pub path: str,
+}
+
+pub fn TaskFile.of(user: config.CoworkPaths) -> TaskFile { TaskFile { path: config.join(config.join(user.root, "state"), "mcp-tasks.json") } }
+
+priv const MOST_TASKS: u64 = 4 * 1024 * 1024
+
+priv fn TaskFile.all(f: TaskFile, now: u64) -> Vec<mcp_core.TaskRecord> needs { std.sys.Fs } {
+    let text: Option<str> = try config.read_text_bounded(f.path, MOST_TASKS)
+    mcp_core.read_records(text ?? "", now)
+}
+
+/// The tasks of this call that haven't ended, as far as we know.
+pub fn TaskFile.find(f: TaskFile, key: str) -> Vec<mcp_core.TaskRecord> needs { std.sys.Clock, std.sys.Fs } { [r.clone() for r in f.all(now_ms()) if r.key == key] }
+
+/// Adds the record in place of an older one of the same task.
+pub fn TaskFile.remember(f: TaskFile, r: mcp_core.TaskRecord) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    f.change() { mut all =>
+        all = [x.clone() for x in all if !(x.key == r.key && x.task_id == r.task_id)]
+        all.push(r.clone())
+    }
+}
+
+pub fn TaskFile.forget(f: TaskFile, key: str, task_id: str) -> bool needs { std.sys.Clock, std.sys.Fs } { f.change() { mut all => all = [x.clone() for x in all if !(x.key == key && x.task_id == task_id)] } }
+
+priv fn TaskFile.change(f: TaskFile, change: (mut Vec<mcp_core.TaskRecord>) -> ()) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let folder = std.path.parent_in(std.path.host_flavor(), f.path) catch { NotFound { .. } => return false }
+    let done: Option<()> = try {
+        // The locks are next to the file, as in Rust.
+        let lock = config.FileLock.acquire(f.path, config.join(folder, "locks"), config.FileLockOptions { timeout_ms: 2_000 })?
+        defer config.FileLock.release(move lock)
+        let before = f.all(0)
+        let all = f.all(now_ms())
+        change(mut all)
+        if all != before { config.write_text_atomic(f.path, mcp_core.records_text(all), .Some(config.PRIVATE_FILE_MODE))? }
+    }
+    done.is_some()
+}

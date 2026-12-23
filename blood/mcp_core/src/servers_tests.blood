@@ -1,0 +1,76 @@
+namespace mcp_core
+
+priv fn http(name: str, url: str) -> protocol.McpServerInput fails { Error, std.json.Bad } {
+    parse_server(std.json.Value.parse("{\"name\":\"${name}\",\"transport\":{\"type\":\"http\",\"url\":\"${url}\"}}")?)?
+}
+
+priv fn is_taken(name: str, url: str) -> bool {
+    let made: Option<protocol.McpServerInput> = try http(name, url)
+    made is .Some(_)
+}
+
+priv fn entry(name: str, source: protocol.McpServerSource) -> Entry fails { Error, std.json.Bad } { Entry { server: http(name, "https://${source_word(source)}.example")?, source } }
+
+priv fn of_plugin(name: str, id: str, scope: protocol.InstallScope) -> Entry fails { Error, std.json.Bad } {
+    Entry { plugin: .Some(PluginOf { id: id.clone(), name: id.clone(), display_name: id.clone(), scope }), ..entry(name, .Plugin)? }
+}
+
+test "which server counts" {
+    let m = merge(
+        [entry("a", .System)?, entry("a", .User)?, entry("b", .User)?, entry("a", .Workspace)?], [of_plugin("b", "p", .User)?, of_plugin("c", "p", .Workspace)?, of_plugin("c", "q", .User)?],
+    )
+    let made: Vec<str> = [("${e.server.name} ${source_word(e.source)} ${scope_word(e.credentials_scope())} ${e.is_from_workspace()}") for e in m.winners]
+    assert made == ["a workspace workspace true", "b user user false", "c plugin workspace true"]
+    assert m.shadowed.len() == 4 && m.warnings.len() == 2
+    assert m.find(Wanted { name: " a " })?.source == .Workspace
+    assert m.find(Wanted { name: "a", source: .Some(.System) })?.source == .System
+    assert m.find(Wanted { name: "c", source: .Some(.Plugin), plugin_id: .Some("q") })?.is_from_workspace() == false
+    assert (try m.find(Wanted { name: "c", source: .Some(.Plugin), plugin_id: .Some("r") })) is .Err(_)
+    assert (try m.find(Wanted { name: "a", source: .Some(.User), plugin_id: .Some("p") })) is .Err(_)
+}
+
+test "a change to the file keeps what we don't understand" {
+    let f = ServersFile.read("{\"note\":1,\"servers\":[{\"name\":\"a\",\"transport\":{\"type\":\"http\",\"url\":\"https://a.example\"},\"mine\":2},{\"name\":\"broken\"}]}", "p")?
+    f.put(http("b", "https://b.example")?, .Some("a"), .User)?
+    f.enable("b", false, .User)?
+    let v = std.json.Value.parse(f.text())?
+    assert v.encode() == "{\"note\":1,\"servers\":[{\"name\":\"b\",\"transport\":{\"type\":\"http\",\"url\":\"https://b.example\"},\"mine\":2,\"enabled\":false},{\"name\":\"broken\"}]}"
+    f.remove("broken", .User)?
+    assert (try f.remove("broken", .User)) is .Err(_)
+}
+
+test "servers that we don't take" {
+    for bad in ["https://u:p@a.example", "https://u@a.example", "file:///a", "a.example", "", "https://"] { assert !is_taken("a", bad) }
+    for bad in ["", "  ", "a\\u001b[2Jb", "a\\nb", "a\\u202eb"] { assert !is_taken(bad, "https://a.example") }
+}
+
+test "servers of a plugin" {
+    let made = read_plugin_servers(
+        "{\"mcpServers\":{\"a\":{\"command\":\"x\",\"args\":[\"y\"]},\"b\":{\"type\":\"streamable-http\",\"url\":\"https://b.example\"},\"c\":{\"url\":\"https://c.example\",\"type\":\"sse\"},\"d\":5}}", "p", "q",
+    )?
+    let kinds: Vec<str> = [match s.transport { .Stdio { .. } => "${s.name} stdio", .Http { .. } => "${s.name} http", .Sse { .. } => "${s.name} sse" } for s in made.servers]
+    assert kinds == ["a stdio", "b http", "c sse"] && made.warnings.len() == 1
+    assert expand_plugin_root("$${CLAUDE_PLUGIN_ROOT}/a", "/r") == .Some("/r/a") && expand_plugin_root("a", "/r") is .None
+    for (value, is) in [
+        ("./a", PluginPath.Inside), ("..\\a", .Inside), ("a/../../b", .Inside), ("a/b", .MaybeInside), ("node", .Other), ("/bin/x", .Other), ("C:\\x", .Other), ("https://a", .Other), ("@a/b", .Other),
+    ] { assert plugin_path(value) == is }
+}
+
+test "the header with the key takes the place of one from the config" {
+    let s = parse_server(std.json.Value.parse("{\"name\":\"s\",\"transport\":{\"type\":\"http\",\"url\":\"https://s.example\",\"headers\":{\"authorization\":\"old\",\"X-A\":\"1\"}},\"auth\":{\"type\":\"api_key\"}}")?)?
+    let saved = Credential { api_key: .Some(ApiKey { api_key: "key" }) }
+    let headers = request_headers(s, auth_header(s, saved))
+    assert headers.len() == 2 && headers.get("Authorization")? == "Bearer key" && headers.get("X-A")? == "1"
+    assert auth_header(s, Credential {}) is .None
+    let own = protocol.McpServerInput { auth: .Some(.ApiKey { header_name: .Some("X-Key"), prefix: .None, key_id: .None }), ..s.clone() }
+    assert auth_header(own, saved) == .Some(("X-Key", "key"))
+}
+
+test "a file with secrets isn't quoted, and isn't lost" {
+    let why = match (try read_credentials("{\"version\":1,\"servers\":{\"s\":{\"apiKey\":{\"apiKey\":5,\"x\":\"secret\"}}}}", "p")) { .Ok(_) => "", .Err(e) => e.message.clone() }
+    assert why == "Invalid MCP credential store at p: the entry for \"s\" isn't valid. Fix or remove the file to continue."
+    let kept = "{\"version\":1,\"servers\":{\" s \":{\"apiKey\":{\"apiKey\":\"k\",\"updatedAt\":1}}}}"
+    assert read_credentials(kept, "p")?.of("s ").api_key is .Some(_)
+    assert hide("the key abcdefgh is wrong", ["abcdefgh", "", "is"]) == "the key [hidden] is wrong"
+    assert mask("12345678") == "****" && mask("123456789") == "1234...6789"
+}

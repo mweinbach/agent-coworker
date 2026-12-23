@@ -1,0 +1,259 @@
+/// Skills that a server offers.
+///
+/// A skill is instructions that the model follows, from a server that we don't trust. So the user approves each one, for
+/// exactly the files that its entry lists, and what the server then sends has to be those files.
+namespace mcp_core
+
+priv const MOST_FILES: u64 = 512
+priv const MOST_BYTES: u64 = 16 * 1024 * 1024
+
+@derive(Eq, Show)
+pub struct SkillFile {
+    pub uri: str,
+    /// Lower-case hex.
+    pub sha256: str,
+    pub size: u64,
+}
+
+@derive(Eq)
+pub struct Skill {
+    /// Of its `SKILL.md`. Together with the server, this is what identifies a skill. The name doesn't.
+    pub uri: str,
+    pub frontmatter: std.json.Value,
+    /// None if the server doesn't list them, or not in a way that we understand.
+    pub files: Option<Vec<SkillFile>>,
+}
+
+pub fn Skill.of(v: std.json.Value) -> Option<Skill> {
+    let .Some(uri) = loose.text_at(v, "uri") else { return .None }
+    let front = loose.member(v, "frontmatter") ?? .Null
+    if !front.is_object() || uri.len() > 4_096 || has_control(uri) { return .None }
+    .Some(Skill { uri, frontmatter: front, files: files_in(loose.member(v, "resources") ?? .Null) })
+}
+
+priv fn files_in(v: std.json.Value) -> Option<Vec<SkillFile>> {
+    if !v.is_array() { return .None }
+    let out: Vec<SkillFile> = []
+    for item in loose.items_of(v) {
+        let digest = std.text.ascii_lower_str(loose.text_at(item, "digest") ?? "")
+        let (uri, size) = (loose.text_at(item, "uri") ?? "", loose.count_at(item, "size"))
+        // Rust leaves such a file out of the list, and then the user approves less than there is.
+        if uri == "" || has_control(uri) || !digest.starts_with("sha256:") || digest.len() != 71 { return .None }
+        let .Some(n) = size else { return .None }
+        out.push(SkillFile { uri, sha256: digest[7..71].clone(), size: n })
+    }
+    .Some(out)
+}
+
+pub fn Skill.name(s: Skill) -> str { loose.string_at(s.frontmatter, "name") ?? "" }
+
+pub fn Skill.description(s: Skill) -> str { loose.string_at(s.frontmatter, "description") ?? "" }
+
+priv fn Skill.root(s: Skill) -> str { s.uri[0..last_slash(s.uri) ?? s.uri.len()].clone() }
+
+priv fn last_slash(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '/' { return .Some(i) }
+    }
+    .None
+}
+
+/// What the user's approval is for: the server, the skill and all of its files. If one of them changes, we ask again.
+pub fn Skill.fingerprint(s: Skill, identity: str) -> str {
+    let files = (s.files ?? []).clone()
+    files.sort_by { a, b => a.uri.cmp(b.uri) }
+    let all = "${identity}\0${s.uri}"
+    for f in files { all.push("\0${f.uri}\u{1}${f.sha256}") }
+    sha256_hex(all)
+}
+
+/// Why the skill can't be loaded.
+pub fn Skill.problem(s: Skill) -> Option<str> {
+    let .Some(files) = s.files else { return .Some("it serves dynamic content, which cannot be verified against a manifest") }
+    if s.file(s.uri) is .None { return .Some("its manifest does not list its SKILL.md") }
+    let room = MOST_BYTES
+    for f in files {
+        if f.size > room { return .Some("it exceeds 512 files or 16 MiB") }
+        room -= f.size
+    }
+    if files.len() > MOST_FILES { return .Some("it exceeds 512 files or 16 MiB") }
+    let root = s.root()
+    let folder = if last_slash(root) is .Some(at) { root[at + 1..root.len()].clone() } else { root.clone() }
+    if s.name() == "" || folder != s.name() { return .Some("its name \"${clean_line(s.name(), 80)}\" does not match its directory \"${clean_line(folder, 80)}\"") }
+    .None
+}
+
+pub fn Skill.file(s: Skill, uri: str) -> Option<SkillFile> {
+    for f in s.files ?? [] { if f.uri == uri { return .Some(f.clone()) } }
+    .None
+}
+
+/// The file at `path`, which is relative to the skill's folder or a whole URI. None if the skill doesn't list it.
+pub fn Skill.find(s: Skill, path: str) -> Option<SkillFile> {
+    let p = path.trim().clone()
+    if p.contains("://") { return s.file(p) }
+    while p.starts_with("./") { p = p[2..p.len()].clone() }
+    for part in p.split("/") { if part == "" || part == ".." { return .None } }
+    s.file("${s.root()}/${p}")
+}
+
+/// The skill's other files, relative to its folder.
+pub fn Skill.others(s: Skill) -> Vec<str> {
+    let start = "${s.root()}/"
+    [if f.uri.starts_with(start) { f.uri[start.len()..f.uri.len()].clone() } else { f.uri.clone() } for f in s.files ?? [] if f.uri != s.uri]
+}
+
+/// What the model sees of a page of skills.
+pub fn skill_list(skills: Vec<Skill>, next: Option<str>) -> std.json.Value {
+    let out = std.json.object()
+    let items: Vec<std.json.Value> = []
+    for s in skills {
+        let item = std.json.object()
+        for (key, value) in [("uri", s.uri.clone()), ("name", s.name()), ("description", s.description())] { item.push(key, loose.text(value)) }
+        if s.problem() is .Some(why) { item.push("unavailable", loose.text(why)) }
+        items.push(item.finish())
+    }
+    out.push("skills", loose.list(items))
+    if next is .Some(n) { out.push("nextCursor", loose.text(n)) }
+    out.finish()
+}
+
+/// The bytes and the type in an answer to `resources/read`.
+pub fn resource_bytes(result: std.json.Value, uri: str) -> Option<(Vec<u8>, Option<str>)> {
+    let contents = loose.items_of(loose.member(result, "contents") ?? .Null)
+    let found: Option<std.json.Value> = .None
+    for c in contents { if found is .None && loose.string_at(c, "uri") == .Some(uri.clone()) { found = .Some(c.clone()) } }
+    if found is .None && contents.len() > 0 { found = .Some(contents[0].clone()) }
+    let .Some(item) = found else { return .None }
+    let kind = loose.string_at(item, "mimeType")
+    if loose.string_at(item, "text") is .Some(t) { return .Some((std.bytes.of_str(t), kind)) }
+    let .Some(blob) = loose.string_at(item, "blob") else { return .None }
+    let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(blob, .Standard)
+    if bytes is .Some(b) { .Some((b.clone(), kind)) } else { .None }
+}
+
+/// Why `bytes` aren't the file that the skill lists.
+pub fn SkillFile.mismatch(f: SkillFile, bytes: [u8]) -> Option<str> {
+    if bytes.len() != f.size { return .Some("${f.uri} is ${bytes.len()} bytes, but the manifest says ${f.size}") }
+    if sha256_hex(bytes) != f.sha256 { .Some("${f.uri} does not match its manifest digest") } else { .None }
+}
+
+/// Checks that the head of a `SKILL.md` says the same as the skill's entry, and returns the instructions below it.
+pub fn Skill.instructions(s: Skill, text: str) -> str fails { Error } {
+    let from: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    let start = from + if text[from..text.len()].starts_with("---\r\n") { 5 } else { 4 }
+    if !text[from..text.len()].starts_with("---\n") && !text[from..text.len()].starts_with("---\r\n") { fail error("SKILL.md does not begin with YAML frontmatter") }
+    let i = start
+    while i < text.len() {
+        let end = text.find_from("\n", i) ?? text.len()
+        let line = text[i..end]
+        if line == "---" || line == "---\r" {
+            let head = yaml.parse_with(text[start..i], yaml.Options { max_depth: 32, max_nodes: 10_000, max_alias_expansions: 100, allow_duplicate_keys: false }) catch {
+                e => fail error("SKILL.md frontmatter is invalid: ${clean_line(e.msg, 200)} in line ${e.line}")
+            }
+            let left: u64 = 10_000
+            let said = if head.root_id() is .Some(root) { yaml_value(head, root, mut left) } else { std.json.Value.Null }
+            if !said.is_object() { fail error("SKILL.md frontmatter is not a mapping") }
+            if !is_same(said, s.frontmatter) { fail error("SKILL.md frontmatter does not match the skill entry") }
+            return text[std.num.min(end + 1, text.len())..text.len()].clone()
+        }
+        i = end + 1
+    }
+    fail error("SKILL.md does not begin with YAML frontmatter")
+}
+
+/// `left` is how many values it may still have, as an alias can stand for many.
+priv fn yaml_value(doc: yaml.Doc, at: yaml.NodeId, mut left: u64) -> std.json.Value {
+    if left == 0 { return .Null }
+    left -= 1
+    let .Some(id) = doc.resolve(at) else { return .Null }
+    match doc.kind(id) {
+        .Map => {
+            let out = std.json.object()
+            let key = doc.first_child(id)
+            while key is .Some(k) {
+                let .Some(value) = doc.next_child(id, k) else { break }
+                out.push(doc.as_str(k) ?? "", yaml_value(doc, value, mut left))
+                key = doc.next_child(id, value)
+            }
+            out.finish()
+        }
+        .Seq => {
+            let out: Vec<std.json.Value> = []
+            let item = doc.first_child(id)
+            while item is .Some(i) {
+                out.push(yaml_value(doc, i, mut left))
+                item = doc.next_child(id, i)
+            }
+            loose.list(out)
+        }
+        _ => {
+            if doc.is_null(id) { return .Null }
+            if doc.as_bool(id) is .Some(on) { return loose.flag(on) }
+            if doc.as_i64(id) is .Some(n) { return std.json.Value.from_i64(n) }
+            if doc.as_f64(id) is .Some(n) { return std.json.Value.from_f64(n) }
+            loose.text(doc.as_str(id) ?? "")
+        }
+    }
+}
+
+/// Like `loose.same`, but `1.0` and `1` are the same number.
+priv fn is_same(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.List { items: xs }, .List { items: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() { if !is_same(xs[i], ys[i]) { return false } }
+            true
+        }
+        (.Object { keys, values }, .Object { keys: others, .. }) => {
+            if keys.len() != others.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(y) = loose.member(b, keys[i]) else { return false }
+                if !is_same(values[i], y) { return false }
+            }
+            true
+        }
+        (.Number { .. }, .Number { .. }) => a == b || a.as_f64() == b.as_f64()
+        _ => a == b
+    }
+}
+
+// ---- What the model may read as a plain resource ----
+
+/// Whether reading `uri` as a plain resource would give a skill's file. Those only come through the tools for skills, or
+/// the model could read one that the user didn't approve. We can't know which addresses a server takes for the same, so
+/// this rather says yes once too often.
+pub fn is_skill_file(uri: str, known: Vec<Skill>) -> bool {
+    let target = folded(uri)
+    if target.starts_with("skill:") || target.ends_with("/skill.md") || target.ends_with(":skill.md") { return true }
+    for s in known {
+        let root = folded(s.root())
+        if target == root || target.starts_with(if root.ends_with(":") { root.clone() } else { "${root}/" }) || target == folded(s.uri) { return true }
+        for f in s.files ?? [] { if folded(f.uri) == target { return true } }
+    }
+    false
+}
+
+/// `uri` in one form for all that could mean the same.
+priv fn folded(uri: str) -> str {
+    let text = uri.clone()
+    for _ in 0..4 {
+        let next = ""
+        std.enc.push_percent_decode_lossy(mut next, text)
+        if next == text { break }
+        text = next
+    }
+    text = std.text.lower(text).replace("\\", "/")
+    let kept = ""
+    for c in text.chars() { if c > 0x20 && !(c >= 0x7f && c <= 0xa0) && !is_unseen(c) { kept.push_scalar(c) } }
+    for mark in ["?", "#"] { kept = kept[0..kept.find(mark) ?? kept.len()].clone() }
+    let colon = kept.find(":") ?? kept.len()
+    let (scheme, rest) = if colon < kept.len() { (kept[0..colon].clone(), kept[colon + 1..kept.len()].clone()) } else { ("", kept.clone()) }
+    let parts: Vec<str> = []
+    for part in rest.split("/") {
+        if part == ".." { let _ = parts.pop() ?? "" } else if part != "" && part != "." { parts.push(part.clone()) }
+    }
+    "${scheme}:${std.text.join(parts, "/")}"
+}

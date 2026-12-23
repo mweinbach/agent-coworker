@@ -1,0 +1,220 @@
+/// What all users of a connection share, and where each message goes.
+namespace mcp
+
+struct Hub {
+    next_id: u64 = 1,
+    greeting: Greeting = Greeting {},
+    /// Requests that have no answer yet, or one that nobody took.
+    waiting: Vec<Waiting> = [],
+    /// What the server asks us.
+    asked: Vec<Asked> = [],
+    /// Lines for the program.
+    to_send: Vec<str> = [],
+    /// Why the connection is of no more use.
+    ended: Option<str> = .None,
+    /// The server says that its tools have changed.
+    tools_changed: bool = false,
+    /// Whose calls run, and whose wait for their turn, see [[Hub.may_enter]].
+    calls: Vec<str> = [],
+    queue: Vec<(u64, str)> = [],
+    next_ticket: u64 = 1,
+    tools: Vec<mcp_core.Tool> = [],
+    /// When we asked for `tools`, or 0 for never.
+    tools_ns: u64 = 0,
+    /// The tools that we left out, and why.
+    tool_notes: Vec<str> = [],
+
+    // ---- Only over HTTP ----
+    /// Of a legacy server.
+    session: str = "",
+    /// Someone begins a new session.
+    is_beginning: bool = false,
+    /// Where messages go.
+    post_to: str = "",
+    saved: mcp_core.Credential = mcp_core.Credential {},
+    stream: StreamState = .Wanted,
+    /// The last event of the stream that we read.
+    stream_after: str = "",
+    stream_tries: u64 = 0,
+    /// What couldn't go out in a cancelled scope.
+    unsent: Vec<Note> = [],
+
+    // ---- Skills and tasks ----
+    skills: Vec<mcp_core.Skill> = [],
+    /// Whether `skills` had all of them once.
+    has_skills: bool = false,
+    /// Skills that a session's user allowed, as `session\0fingerprint`.
+    approved: Vec<str> = [],
+    /// Tasks that a call follows now.
+    followed: Vec<str> = [],
+}
+
+/// A message over HTTP to which nobody reads an answer.
+struct Note { text: str, headers: Vec<(str, str)> = [] }
+
+/// What a server said about itself.
+@derive(Eq)
+pub struct Greeting {
+    pub era: mcp_core.Era = .Legacy,
+    pub version: str = "",
+    pub capabilities: std.json.Value = .Null,
+    pub server_info: std.json.Value = .Null,
+    /// How to use the server, for the model. In the server's own words.
+    pub instructions: Option<str> = .None,
+}
+
+/// The stream on which a legacy HTTP server can say something by itself. Many have none.
+@derive(Copy, Eq)
+enum StreamState { Wanted, Opening, Open, Refused }
+
+struct Waiting {
+    id: u64,
+    answer: Option<Result<std.json.Value, Failure>> = .None,
+    /// When we last heard of it.
+    moved_ns: u64,
+    /// The newest progress that nobody has seen.
+    progress: Option<Progress> = .None,
+    /// How many questions of the server's it is answering now.
+    answering: u64 = 0,
+}
+
+struct Asked {
+    id: std.json.Value,
+    method: str,
+    params: std.json.Value,
+    /// The request whose stream it came in on, or 0 if we can't tell.
+    on: u64,
+}
+
+/// The most questions of a server that wait, and that we answer at once.
+const MOST_ASKED: u64 = 128
+priv const MOST_ANSWERING: u64 = 32
+
+fn Hub.begin(mut h: Hub, now: u64) -> u64 {
+    let id = h.next_id
+    h.next_id += 1
+    h.waiting.push(Waiting { id, moved_ns: now })
+    id
+}
+
+fn Hub.drop_request(mut h: Hub, id: u64) { if h.at(id) is .Some(i) { let _ = h.waiting.try_remove(i) } }
+
+fn Hub.at(h: Hub, id: u64) -> Option<u64> {
+    for i in 0..h.waiting.len() { if h.waiting[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Whether the request still has no answer.
+fn Hub.is_open(h: Hub, id: u64) -> bool { if h.at(id) is .Some(i) { h.waiting[i].answer is .None } else { false } }
+
+/// Only the first answer counts.
+fn Hub.settle(mut h: Hub, id: u64, move answer: Result<std.json.Value, Failure>) {
+    if h.at(id) is .Some(i) { if h.waiting[i].answer is .None { h.waiting[i].answer = .Some(answer) } }
+}
+
+fn progress_token(id: u64) -> str { "cowork-$id" }
+
+/// Takes in a message. `on` is the request whose stream it came in on, or 0. `is_piped` is whether answers go through the
+/// pipe, so that a `ping` can be answered at once.
+fn Hub.take(mut h: Hub, m: mcp_core.Message, on: u64, is_piped: bool, now: u64) {
+    match m {
+        .Answer { id, result } => h.settle(id, .Ok(result.clone()))
+        .Failed { id, error } => {
+            // One without an id is about the only request there is, if there is only one.
+            let of = id ?? if on > 0 { on } else if h.waiting.len() == 1 { h.waiting[0].id } else { 0 }
+            h.settle(of, .Err(.Rpc { error: error.clone() }))
+        }
+        .Asked { id, method, params } => {
+            if method == "ping" && is_piped { h.to_send.push(mcp_core.answer(id, loose.object([]))) } else if h.asked.len() < MOST_ASKED {
+                h.asked.push(Asked { id: id.clone(), method: method.clone(), params: params.clone(), on })
+            }
+        }
+        .Told { method, params } => match method {
+            "notifications/tools/list_changed" => h.tools_changed = true
+            // The server no longer wants the answer. One that we are working on already goes out anyway.
+            "notifications/cancelled" => {
+                let id = loose.member(params, "requestId") ?? .Null
+                for i in 0..h.asked.len() {
+                    if loose.same(h.asked[i].id, id) {
+                        let _ = h.asked.try_remove(i)
+                        return
+                    }
+                }
+            }
+            "notifications/progress" => {
+                let token = loose.string_at(params, "progressToken") ?? ""
+                for i in 0..h.waiting.len() {
+                    if progress_token(h.waiting[i].id) != token { continue }
+                    h.waiting[i].moved_ns = now
+                    let .Some(done) = (loose.member(params, "progress") ?? .Null).as_f64() else { continue }
+                    let said = mcp_core.clean_line(loose.string_at(params, "message") ?? "", 500)
+                    h.waiting[i].progress = .Some(Progress { done, total: (loose.member(params, "total") ?? .Null).as_f64(), message: config_core.non_empty(said) })
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Ends all requests.
+fn Hub.end(mut h: Hub, why: str) {
+    if h.ended is .None { h.ended = .Some(why.clone()) }
+    for i in 0..h.waiting.len() { if h.waiting[i].answer is .None { h.waiting[i].answer = .Some(.Err(.Lost { why: why.clone() })) } }
+}
+
+// ---- Whose question it is ----
+
+/// Whether the call may start. What a program asks doesn't say for which call it is, so the calls of only one session run at
+/// once. They go in the order in which they came.
+fn Hub.may_enter(mut h: Hub, ticket: u64, session: str) -> bool {
+    if h.queue.is_empty() || h.queue[0].0 != ticket { return false }
+    for s in h.calls { if s != session { return false } }
+    let _ = h.queue.try_remove(0)
+    h.calls.push(session.clone())
+    true
+}
+
+fn Hub.leave(mut h: Hub, session: str) {
+    for i in 0..h.calls.len() {
+        if h.calls[i] == session {
+            let _ = h.calls.try_remove(i)
+            return
+        }
+    }
+}
+
+/// The session whose calls run, if it's only one.
+priv fn Hub.only_session(h: Hub) -> str {
+    for s in h.calls { if s != h.calls[0] { return "" } }
+    if h.calls.is_empty() { "" } else { h.calls[0].clone() }
+}
+
+/// Whether request `id` of `session` should answer the question, and if so, whether for nobody.
+priv fn Hub.is_for(h: Hub, a: Asked, id: u64, session: str) -> Option<bool> {
+    if a.on > 0 { return if a.on == id { .Some(session == "") } else { .None } }
+    let only = h.only_session()
+    if only == "" || only == session { .Some(only == "") } else { .None }
+}
+
+/// The next question that request `id` should answer, and whether there is nobody to ask. Say when it's done with
+/// [[Hub.end_answer]].
+fn Hub.next_question(mut h: Hub, id: u64, session: str) -> Option<(Asked, bool)> {
+    let .Some(at) = h.at(id) else { return .None }
+    if h.waiting[at].answering >= MOST_ANSWERING { return .None }
+    for i in 0..h.asked.len() {
+        if h.is_for(h.asked[i], id, session) is .Some(is_alone) {
+            let .Some(a) = h.asked.try_remove(i) else { return .None }
+            h.waiting[at].answering += 1
+            return .Some((a, is_alone))
+        }
+    }
+    .None
+}
+
+/// One of the answers of request `id` is done. The time that it took doesn't count.
+fn Hub.end_answer(mut h: Hub, id: u64, now: u64) {
+    if h.at(id) is .Some(i) {
+        if h.waiting[i].answering > 0 { h.waiting[i].answering -= 1 }
+        h.waiting[i].moved_ns = now
+    }
+}

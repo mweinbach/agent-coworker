@@ -1,0 +1,152 @@
+/// What the tests share: folders, a session that says yes, and a server that is a shell script.
+namespace mcp
+
+struct Told { lines: Vec<str> = [] }
+
+/// A session that agrees to everything, and writes down what it was asked.
+layer MadeUpHost(move told: std.sync.Shared<std.sync.Mutex<Told>>): Host {
+    defer drop_told(move told)
+
+    fn features() -> mcp_core.Features { mcp_core.Features { roots: true, sampling: true, elicit_form: true, elicit_url: true } }
+    fn roots() -> Vec<std.json.Value> { [] }
+    fn elicit(server: str, params: std.json.Value) -> std.json.Value {
+        std.sync.Shared.with_mutex(told) { mut t => t.lines.push("$server asks: ${loose.string_at(params, "message") ?? ""}") }
+        loose.object([("action", loose.text("accept")), ("content", loose.object([("name", loose.text("Kim"))]))])
+    }
+    fn sample(server: str, _params: std.json.Value) -> Result<std.json.Value, str> {
+        std.sync.Shared.with_mutex(told) { mut t => t.lines.push("$server samples") }
+        .Ok(loose.object([("role", loose.text("assistant")), ("model", loose.text("m")), ("content", mcp_core.text_part("hi"))]))
+    }
+    fn progress(_server: str, p: Progress) { std.sync.Shared.with_mutex(told) { mut t => t.lines.push("${p.done} ${p.message ?? ""}") } }
+    fn can_approve_skills() -> bool { true }
+    fn approves_skill(q: SkillQuestion) -> bool {
+        std.sync.Shared.with_mutex(told) { mut t => t.lines.push("skill ${q.name}: ${std.text.join(q.files, ",")}") }
+        true
+    }
+    fn may_use_skill(name: str) -> bool { name != "forbidden" }
+}
+
+priv fn drop_told(move told: std.sync.Shared<std.sync.Mutex<Told>>) { std.sync.Shared.release_mutex(move told) }
+
+fn told_by(told: std.sync.Shared<std.sync.Mutex<Told>>) -> str { std.sync.Shared.with_mutex(told) { mut t => std.text.join(t.lines, "|") } }
+
+/// Folders of a user and a project in `base`, with an environment that knows no other.
+fn setup_in(base: str) -> Setup needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in ["home/.cowork/config", "home/.cowork/auth", "ws/.cowork", "builtin/config"] { std.sys.Fs.make_dir_all("${base}/${name}")? }
+    let user = config.CoworkPaths.of_home("${base}/home")
+    let project = config.join("${base}/ws", ".cowork")
+    let env = std.sys.EnvMap.empty()
+    for (name, value) in [("HOME", "${base}/home"), ("PATH", "/usr/bin:/bin"), ("COWORK_SECRET", "ours")] {
+        let same = env.clone()
+        env = env.set_bytes(std.bytes.of_str(name), std.bytes.of_str(value)) catch { std.Malformed { .. } => same }
+    }
+    Setup {
+        dirs: config.ConfigDirs {
+            working: "${base}/ws", output: .None, uploads: .None, built_in: "${base}/builtin", project_memory: "", project_memory_db: "",
+            workspace_agents: config.join("${base}/ws", ".agents"), user_agents: config.join("${base}/home", ".agents"), workspace_plugins: config.join(project, "plugins"),
+            user_plugins: config.join(user.root, "plugins"), skills: [], memory: [], config: [], project_cowork: project, user,
+        },
+        env, version: "1.2.3",
+    }
+}
+
+fn server_named(name: str, transport: protocol.McpServerTransport) -> protocol.McpServerInput {
+    protocol.McpServerInput { name: name.clone(), transport: transport.clone(), enabled: .None, required: .None, retries: .Some(0), auth: .None, icon: .None }
+}
+
+fn user_server(s: protocol.McpServerInput) -> mcp_files.Server { mcp_files.Server { entry: mcp_core.Entry { server: s.clone(), source: .User }, saved: mcp_core.Credential {} } }
+
+/// The script [[SCRIPT]] as a server. `kind` is `modern`, `legacy`, `deaf` or `mute`.
+fn script_server(base: str, name: str, kind: str) -> protocol.McpServerInput needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${base}/server.sh"
+    if !std.sys.Fs.exists(path)? { std.sys.write_text(path, SCRIPT)? }
+    let own: Map<str, str> = Map.new()
+    own.insert("GIVEN", "yes")
+    server_named(name, .Stdio { command: "/bin/sh", args: .Some([path, kind.clone(), "${base}/${name}.log"]), env: .Some(own), cwd: .None })
+}
+
+fn log_of(base: str, name: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text("${base}/${name}.log")
+    text ?? ""
+}
+
+fn count_in(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+/// Waits until `path` has text.
+fn text_soon(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..500 {
+        let text: Option<str> = try std.sys.Fs.read_text(path)
+        if text is .Some(t) { if t.trim() != "" { return t } }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    ""
+}
+
+/// Whether the process is there, or was until `ms` have gone by.
+fn lives_after(pid: str, ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let id = std.num.parse_u64(pid.trim()) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+    for _ in 0..(ms / 10 + 1) {
+        if (try std.sys.Process.kill(id, 0)) is .Err(_) { return false }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    true
+}
+
+fn call_of(tool: str, arguments: std.json.Value) -> Call {
+    Call { session: "s1", qualified: "mcp__x__$tool", tool: mcp_core.Tool { name: tool.clone(), input: loose.object([]) }, arguments: arguments.clone() }
+}
+
+/// The text of a tool's answer, or `failed: ` and why.
+fn said(r: Result<std.json.Value, Failure>) -> str {
+    match r {
+        .Ok(v) => {
+            let parts = loose.items_of(loose.member(v, "content") ?? .Null)
+            if parts.is_empty() { v.encode() } else { loose.string_at(parts[0], "text") ?? v.encode() }
+        }
+        .Err(e) => "failed: ${e.text("x")}"
+    }
+}
+
+priv const SCRIPT: str = """
+kind=$$1 log=$$2
+say() { printf '%s\\n' "$$1"; }
+text() { say "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":$$id,\\"result\\":{\\"content\\":[{\\"type\\":\\"text\\",\\"text\\":\\"$$1\\"}]}}"; }
+echo "start" >> "$$log"
+echo "Hello, this is not JSON"
+[ "$$kind" = mute ] && exec sleep 100
+while IFS= read -r line; do
+  printf '%s\\n' "$$line" >> "$$log"
+  id=$${line#*'"id":'}; id=$${id%%[,\\}]*}
+  case $$line in
+    *'"method":"server/discover"'*)
+      case $$kind in
+        modern) say "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":$$id,\\"result\\":{\\"resultType\\":\\"complete\\",\\"supportedVersions\\":[\\"2026-07-28\\"],\\"capabilities\\":{\\"tools\\":{\\"listChanged\\":true}},\\"instructions\\":\\"Be kind\\",\\"_meta\\":{\\"io.modelcontextprotocol/serverInfo\\":{\\"name\\":\\"new one\\",\\"version\\":\\"1\\"}}}}" ;;
+        legacy) say "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":$$id,\\"error\\":{\\"code\\":-32601,\\"message\\":\\"no such method\\"}}" ;;
+      esac ;;
+    *'"method":"initialize"'*)
+      if [ "$$kind" = modern ]; then say "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":$$id,\\"error\\":{\\"code\\":-32601,\\"message\\":\\"no\\"}}"
+      else say "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":$$id,\\"result\\":{\\"protocolVersion\\":\\"2025-11-25\\",\\"capabilities\\":{\\"tools\\":{},\\"tasks\\":{\\"requests\\":{\\"tools\\":{\\"call\\":{}}}}},\\"serverInfo\\":{\\"name\\":\\"old one\\",\\"title\\":\\"Old One\\",\\"version\\":\\"1\\"}}}"; fi ;;
+    *'"method":"tools/list"'*)
+      say "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":$$id,\\"result\\":{\\"tools\\":[{\\"name\\":\\"env\\",\\"inputSchema\\":{\\"type\\":\\"object\\"}},{\\"name\\":\\"ask\\"},{\\"name\\":\\"slow\\"}]}}" ;;
+    *'"name":"env"'*) text "$$GIVEN $$COWORK_SECRET $$(basename "$$PWD")" ;;
+    *'"name":"fail"'*) say "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":$$id,\\"result\\":{\\"isError\\":true,\\"content\\":[{\\"type\\":\\"text\\",\\"text\\":\\"it broke\\"}]}}" ;;
+    *'"name":"changed"'*) say '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}'; text "ok" ;;
+    *'"name":"exit"'*) echo "going now" >&2; exit 3 ;;
+    *'"name":"progress"'*)
+      say "{\\"jsonrpc\\":\\"2.0\\",\\"method\\":\\"notifications/progress\\",\\"params\\":{\\"progressToken\\":\\"cowork-$$id\\",\\"progress\\":0.5,\\"message\\":\\"half\\"}}"
+      sleep 0.2; text "done" ;;
+    *'"name":"ask"'*)
+      if [ "$$kind" = modern ]; then
+        case $$line in
+          *'"requestState":"st"'*'"Kim"'*|*'"Kim"'*'"requestState":"st"'*) text "thanks" ;;
+          *) say "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":$$id,\\"result\\":{\\"resultType\\":\\"input_required\\",\\"requestState\\":\\"st\\",\\"inputRequests\\":{\\"who\\":{\\"method\\":\\"elicitation/create\\",\\"params\\":{\\"message\\":\\"Your name?\\",\\"requestedSchema\\":{}}}}}}" ;;
+        esac
+      else
+        say '{"jsonrpc":"2.0","id":"q1","method":"elicitation/create","params":{"message":"Your name?","requestedSchema":{}}}'
+        IFS= read -r answer; printf '%s\\n' "$$answer" >> "$$log"
+        case $$answer in *'"id":"q1"'*'"Kim"'*) text "thanks" ;; *) text "what?" ;; esac
+      fi ;;
+    *'"name":"slow"'*) sleep 300 & echo $$! > "$$log.pid"; wait ;;
+  esac
+done
+"""

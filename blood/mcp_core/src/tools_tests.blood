@@ -1,0 +1,79 @@
+namespace mcp_core
+
+test "a server's tools" {
+    let page = read_tools(json("""
+        {"tools":[
+          {"name":"a","title":"A\\u001b[2J","description":"Reads\\u0007","annotations":{"readOnlyHint":true},"execution":{"taskSupport":"optional"},"inputSchema":{"type":"object","properties":{"x":{}}}},
+          {"name":"b","inputSchema":{"properties":{"x":{"type":"object","x-mcp-header":"X"}}}},
+          {"name":"mcp_skill_load"},{"name":"mcp skill/read_file"},{"name":""},{"name":"a\\nb"},{"nope":1},{"name":"a","description":"second"}
+        ],"nextCursor":""}
+        """), true)
+    assert page.next is .None && page.warnings.len() == 5
+    let all: Vec<Tool> = []
+    add_tools(mut all, page.tools.clone())
+    add_tools(mut all, page.tools.clone())
+    assert all.len() == 1 && all[0].description == "Reads" && all[0].title == .Some("A[2J") && all[0].task is .Maybe
+    // Without the headers, `b` is all right.
+    assert read_tools(json("{\"tools\":[{\"name\":\"b\",\"inputSchema\":{\"properties\":{\"x\":{\"type\":\"object\",\"x-mcp-header\":\"X\"}}}}]}"), false).tools.len() == 1
+}
+
+test "a server can't bring more tools than we take" {
+    let all: Vec<Tool> = []
+    add_tools(mut all, [Tool { name: "t${i}", input: nothing() } for i in 0..MOST_TOOLS + 5])
+    assert all.len() == MOST_TOOLS
+}
+
+test "every tool has a name of its own" {
+    let two: Vec<Tool> = [Tool { name: "read file", input: nothing() }, Tool { name: "read_file", input: nothing() }]
+    let names: Vec<str> = [t.qualified.clone() for t in name_tools([("my server", two.clone()), ("my-server", two.clone()), ("my_server", two.clone())])]
+    assert names == [
+        "mcp__my_server__read_file", "mcp__my_server__read_file_2", "mcp__my-server__read_file", "mcp__my-server__read_file_2", "mcp__my_server_2__read_file", "mcp__my_server_2__read_file_2",
+    ]
+}
+
+test "no name is too long for a provider" {
+    let long = "a server with a name that hardly ends"
+    let tools: Vec<Tool> = our_tools(json("{\"resources\":{},\"prompts\":{},\"extensions\":{\"${SKILLS}\":{}}}"))
+    for end in ["one", "two", "two!"] { tools.push(Tool { name: "a_tool_that_says_in_its_name_all_that_it_can_do_for_you_${end}", input: nothing() }) }
+    let all = name_tools([(long.clone(), tools.clone()), (long.clone(), tools.clone()), ("x", tools.clone())])
+    let seen: Set<str> = Set.new()
+    for t in all {
+        assert t.qualified.len() <= 64 && seen.insert(t.qualified.clone())
+        if t.tool.is_ours { assert t.qualified.ends_with("__${t.tool.name}") }
+    }
+    assert all[0].qualified.starts_with("mcp__a_server_with_a_n_") && all[11].qualified.contains("_2__")
+    // A name that fits stays as it is.
+    assert all[22].qualified == "mcp__x__mcp_resources_list"
+}
+
+test "our own tools" {
+    let all = [t.name.clone() for t in our_tools(json("{\"resources\":{},\"prompts\":{},\"extensions\":{\"${SKILLS}\":{}}}"))]
+    assert all.len() == 8
+    assert our_tools(json("{\"tools\":{}}")).len() == 0
+    for t in our_tools(json("{\"resources\":{},\"prompts\":{},\"extensions\":{\"${SKILLS}\":{}}}")) { assert t.is_ours && t.input.is_object() }
+}
+
+test "tasks" {
+    let .Some(t) = Task.of(json("{\"task\":{\"taskId\":\"1\",\"status\":\"working\",\"pollInterval\":5,\"ttl\":7,\"statusMessage\":\"a\\nb\"}}")) else { fail error("no task") }
+    assert t.id == "1" && t.status is .Working && t.poll_ms == .Some(5) && t.ttl_ms == .Some(7) && t.message == .Some("a b")
+    assert Task.of(json("{\"taskId\":\"1\",\"status\":\"odd\"}")) is .None && Task.of(json("{\"status\":\"working\"}")) is .None
+    assert runs_tasks(json("{\"tasks\":{\"requests\":{\"tools\":{\"call\":{}}}}}")) && !runs_tasks(json("{\"tasks\":{}}"))
+}
+
+test "records of tasks" {
+    let all: Vec<TaskRecord> = [TaskRecord { key: "k", server: "s", tool: "t", task_id: "${i}", era: "modern", created_at_ms: i, expires_at_ms: 1000 + i } for i in 0..300]
+    let back = read_records(records_text(all), 1200)
+    assert back.len() == 99 && back[0].task_id == "201"
+    assert read_records(records_text(all), 0).len() == 256
+    assert read_records("nonsense", 0).is_empty()
+    assert task_key("a", "s", "t", json("{\"x\":1,\"y\":[{\"b\":1,\"a\":2}]}")) == task_key("a", "s", "t", json("{\"y\":[{\"a\":2,\"b\":1}],\"x\":1}"))
+    assert task_key("a", "s", "t", json("{}")) != task_key("b", "s", "t", json("{}"))
+    assert record_end(5, .Some(std.u64.MAX)) == 5 + 24 * 60 * 60 * 1000
+}
+
+test "a new key doesn't make another server" {
+    let s = parse_server(json("{\"name\":\"s\",\"transport\":{\"type\":\"http\",\"url\":\"https://s.example\",\"headers\":{\"X-A\":\"1\"}},\"auth\":{\"type\":\"api_key\",\"headerName\":\"X-Key\"}}"))?
+    let with = parse_server(json("{\"name\":\"s\",\"transport\":{\"type\":\"http\",\"url\":\"https://s.example\",\"headers\":{\"x-key\":\"secret\",\"X-A\":\"1\"}},\"auth\":{\"type\":\"api_key\",\"headerName\":\"X-Key\"}}"))?
+    let other = parse_server(json("{\"name\":\"s\",\"transport\":{\"type\":\"http\",\"url\":\"https://s.example\",\"headers\":{\"X-A\":\"2\"}},\"auth\":{\"type\":\"api_key\",\"headerName\":\"X-Key\"}}"))?
+    assert identity_of(s) == identity_of(with) && identity_of(s) != identity_of(other)
+}

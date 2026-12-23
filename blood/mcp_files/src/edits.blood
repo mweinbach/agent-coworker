@@ -1,0 +1,123 @@
+/// Changes that the user makes in the settings, and saved keys and logins.
+namespace mcp_files
+
+fn credentials_place(dirs: config.ConfigDirs, scope: protocol.InstallScope) -> Place {
+    let folder = if scope is .Workspace { config.join(dirs.project_cowork, "auth") } else { dirs.user.auth.clone() }
+    Place { path: config.join(folder, "mcp-credentials.json"), scope, is_secret: true }
+}
+
+/// The file with the keys and logins of the project or the user.
+pub fn credentials_path(dirs: config.ConfigDirs, scope: protocol.InstallScope) -> str { credentials_place(dirs, scope).path }
+
+/// All keys and logins of the project or the user.
+pub fn saved_credentials(dirs: config.ConfigDirs, scope: protocol.InstallScope) -> mcp_core.Credentials needs { std.sys.Fs } fails { mcp_core.Error } {
+    let place = credentials_place(dirs, scope)
+    let .Some(text) = place.read(dirs)? else { return mcp_core.Credentials.empty() }
+    mcp_core.read_credentials(text, place.path)?
+}
+
+/// Changes what is saved for one server, and gives back what is saved now. `change` sees the newest state, as another
+/// Cowork may have renewed a login in the meantime.
+pub fn change_credential(dirs: config.ConfigDirs, scope: protocol.InstallScope, server: str, change: (mut mcp_core.Credential) -> ()) -> mcp_core.Credential needs {
+    std.sys.Clock, std.sys.Fs
+} fails { mcp_core.Error } {
+    let out = mcp_core.Credential {}
+    change_all(dirs, scope) { mut all =>
+        out = all.of(server)
+        change(mut out)
+        all.servers.insert(server.trim().clone(), out.clone())
+    }?
+    out
+}
+
+priv fn change_all(dirs: config.ConfigDirs, scope: protocol.InstallScope, change: (mut mcp_core.Credentials) -> ()) needs { std.sys.Clock, std.sys.Fs } fails { mcp_core.Error } {
+    let place = credentials_place(dirs, scope)
+    place.change<mcp_core.Error>(dirs) { old =>
+        let all = if old is .Some(text) { mcp_core.read_credentials(text, place.path)? } else { mcp_core.Credentials.empty() }
+        change(mut all)
+        // An empty entry says nothing.
+        for name in [n.clone() for n in all.servers.keys_view()] { if all.of(name).is_empty() { let _ = all.servers.shift_remove(name) } }
+        all.text()
+    }?
+}
+
+/// Changes the servers of the project or the user.
+priv fn change_servers<E>(dirs: config.ConfigDirs, source: protocol.McpServerSource, change: (mut mcp_core.ServersFile) -> () fails E) needs {
+    std.sys.Clock, std.sys.Fs
+} fails { mcp_core.Error, E } {
+    if !(source is .Workspace | .User) { fail error("MCP layer \"${mcp_core.source_word(source)}\" is read-only; only workspace and user configs can be modified.") }
+    let place = servers_place(dirs, source)
+    place.change<mcp_core.Error>(dirs) { old =>
+        let f = mcp_core.ServersFile.read(old ?? "{\"servers\":[]}", place.path)?
+        change(mut f)?
+        f.text()
+    }?
+}
+
+priv fn scope_of(source: protocol.McpServerSource) -> protocol.InstallScope { if source is .Workspace { .Workspace } else { .User } }
+
+/// Adds a server, or replaces the one with its name. With `previous`, the server of that name gets a new one, and keeps its
+/// key and login.
+pub fn put_server(dirs: config.ConfigDirs, source: protocol.McpServerSource, server: protocol.McpServerInput, previous: Option<str>) needs { std.sys.Clock, std.sys.Fs } fails {
+    mcp_core.Error
+} {
+    let made = mcp_core.tidy_server(server)?
+    let before = (previous ?? "").trim().clone()
+    change_servers<mcp_core.Error>(dirs, source) { mut f => f.put(made, config_core.non_empty(before), source)? }?
+    if before == "" || before == made.name { return }
+    move_credential(dirs, scope_of(source), before, .Some(made.name.clone()))?
+}
+
+/// Deletes a server with its key and login.
+pub fn delete_server(dirs: config.ConfigDirs, source: protocol.McpServerSource, name: str) needs { std.sys.Clock, std.sys.Fs } fails { mcp_core.Error } {
+    let target = name.trim().clone()
+    change_servers<mcp_core.Error>(dirs, source) { mut f => f.remove(target, source)? }?
+    move_credential(dirs, scope_of(source), target, .None)?
+}
+
+priv fn move_credential(dirs: config.ConfigDirs, scope: protocol.InstallScope, from: str, to: Option<str>) needs { std.sys.Clock, std.sys.Fs } fails { mcp_core.Error } {
+    let done = try {
+        let all = saved_credentials(dirs, scope)?
+        if !all.servers.contains(from) && !(if to is .Some(name) { all.servers.contains(name) } else { false }) { return }
+        change_all(dirs, scope) { mut all =>
+            let moved = all.servers.shift_remove(from)
+            if to is .Some(name) {
+                let _ = all.servers.shift_remove(name)
+                if moved is .Some(c) { all.servers.insert(name.clone(), c.clone()) }
+            }
+        }?
+    }
+    if done is .Err(e) { fail error("The server is changed, but its saved key or login isn't: ${e.message}") }
+}
+
+/// Switches a server on or off. One of a plugin needs both parts of `plugin`.
+pub fn enable_server(dirs: config.ConfigDirs, w: mcp_core.Wanted, on: bool) needs { std.sys.Clock, std.sys.Fs } fails { mcp_core.Error } {
+    let source = w.source ?? { fail error("The request doesn't say which config the server is in.") }
+    let name = w.name.trim().clone()
+    if !(source is .Plugin) {
+        change_servers<mcp_core.Error>(dirs, source) { mut f => f.enable(name, on, source)? }?
+        return
+    }
+    let id = config_core.non_empty((w.plugin_id ?? "").trim()) ?? { fail error("pluginId is required when toggling a plugin MCP server.") }
+    let scope = w.plugin_scope ?? { fail error("pluginScope ('workspace' or 'user') is required when toggling a plugin MCP server.") }
+    change_overrides(dirs, scope) { mut o => o.mcp_servers.insert(mcp_core.override_key(id, name), on) }?
+}
+
+/// Saves a key for a server that takes one.
+pub fn set_api_key(dirs: config.ConfigDirs, w: mcp_core.Wanted, key: str) -> protocol.McpServerAuthResultEvent needs { std.sys.Clock, std.sys.Fs } fails { mcp_core.Error } {
+    let plain = key.trim().clone()
+    if plain == "" { fail error("API key must not be empty.") }
+    // It goes into a header.
+    if mcp_core.has_control(plain) { fail error("API key must not have control characters.") }
+    let entry = read_catalog(dirs).merged.find(w)?
+    let name = entry.server.name.clone()
+    let .Some(.ApiKey { key_id, .. }) = entry.server.auth else {
+        return protocol.McpServerAuthResultEvent { session_id: .None, name, ok: false, mode: .Some(.Missing), message: "MCP server \"${entry.server.name}\" is not configured for API key auth." }
+    }
+    let scope = entry.credentials_scope()
+    let saved = mcp_core.ApiKey { api_key: plain.clone(), key_id: key_id.clone(), updated_at: now_ms() }
+    let _ = change_credential(dirs, scope, name) { mut c => c.api_key = .Some(saved.clone()) }?
+    protocol.McpServerAuthResultEvent {
+        session_id: .None, name, ok: true, mode: .Some(.ApiKey), message: "Stored API key (${mcp_core.mask(plain)}) in ${mcp_core.scope_word(scope)} credentials.",
+    }
+}

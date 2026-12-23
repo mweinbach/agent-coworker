@@ -1,0 +1,140 @@
+/// Names, descriptions and schemas of tools in a form that every provider takes.
+namespace mcp_core
+
+/// The most characters of a description that the model gets.
+pub const MOST_DESCRIPTION: u64 = 4_000
+priv const CUT: str = "… [description truncated]"
+
+pub fn short_description(text: str) -> str {
+    let count: u64 = 0
+    let at: u64 = 0
+    for c in text.chars() {
+        if count == MOST_DESCRIPTION { return "${text[0..at]}${CUT}" }
+        count += 1
+        at += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    text.clone()
+}
+
+/// `raw` as a part of a tool's name: letters, digits, `-` and `_`.
+pub fn slug(raw: str) -> str {
+    let out = ""
+    let gap = false
+    for c in raw.chars() {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
+        if !plain {
+            gap = true
+            continue
+        }
+        if gap && out != "" { out.push("_") }
+        gap = false
+        out.push_scalar(c)
+    }
+    if out == "" { "mcp" } else { out }
+}
+
+/// The name that the model calls a tool by.
+pub fn tool_name(server: str, tool: str) -> str { "mcp__${slug(server)}__${slug(tool)}" }
+
+priv const SCHEMA_MAPS: [str; 5] = ["$$defs", "definitions", "dependentSchemas", "patternProperties", "properties"]
+priv const SCHEMA_KEYS: [str; 9] = [
+    "additionalProperties", "contains", "else", "if", "not", "propertyNames", "then", "unevaluatedItems", "unevaluatedProperties",
+]
+
+fn anything() -> std.json.Value { loose.object([("type", loose.list([loose.text(t) for t in ["string", "number", "boolean", "object", "array", "null"]]))]) }
+
+fn nothing() -> std.json.Value { std.json.object().finish() }
+
+/// A tool's schema in the strict form that OpenAI and Anthropic take: every part has a type, every array says what is in
+/// it, and a tuple is a list with a choice of items.
+pub fn clean_schema(schema: std.json.Value) -> std.json.Value {
+    if schema.is_object() { node(schema, true) } else { loose.object([("type", loose.text("object")), ("properties", nothing())]) }
+}
+
+priv fn node(v: std.json.Value, root: bool) -> std.json.Value {
+    // `true` allows all and `false` nothing. A type would turn `false` into its opposite.
+    if v.is_bool() { return v.clone() }
+    let .Object { keys, values } = v else { return anything() }
+    let out: Map<str, std.json.Value> = Map.new()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key is "$$schema" | "prefixItems" | "additionalItems" | "items" { continue }
+        out.insert(key.clone(), part(key, values[i]))
+    }
+    put_items(v, mut out)
+    if out.get_view("type") is .Some(t) { if is_array_type(t) && !out.contains("items") { out.insert("items", anything()) } }
+    let typed = false
+    for key in ["type", "anyOf", "oneOf", "allOf", "$$ref", "enum", "const"] { typed = typed || out.contains(key) }
+    if !typed {
+        if !root && !out.contains("properties") && !out.contains("required") {
+            out.insert("type", loose.member(anything(), "type") ?? .Null)
+            return config_core.object_value(out)
+        }
+        out.insert("type", loose.text("object"))
+        if !out.contains("properties") { out.insert("properties", nothing()) }
+    }
+    if root && !out.contains("properties") {
+        if out.get_view("type") is .Some(t) { if t.as_str() == .Some("object") { out.insert("properties", nothing()) } }
+    }
+    config_core.object_value(out)
+}
+
+priv fn part(key: str, v: std.json.Value) -> std.json.Value {
+    match v {
+        .Str { value } => if key == "description" { return loose.text(short_description(value)) }
+        .Object { keys, values } => {
+            if config_core.one_of(key, SCHEMA_MAPS) {
+                let out = std.json.object()
+                for i in 0..keys.len() { out.push(keys[i], node(values[i], false)) }
+                return out.finish()
+            }
+            if config_core.one_of(key, SCHEMA_KEYS) { return node(v, false) }
+        }
+        .List { .. } => if key is "anyOf" | "oneOf" | "allOf" { return loose.list([node(x, false) for x in loose.items_of(v)]) }
+        _ => {}
+    }
+    v.clone()
+}
+
+/// Sets `items`. A tuple is `items` with a list in older schemas, and `prefixItems` in newer ones.
+priv fn put_items(v: std.json.Value, mut out: Map<str, std.json.Value>) {
+    let items = loose.member(v, "items")
+    let old = if items is .Some(i) { i.is_array() } else { false }
+    let tuple = if old { items } else { loose.member(v, "prefixItems") }
+    let rest = if old { loose.member(v, "additionalItems") } else { items }
+    if tuple is .Some(.List { .. }) {
+        let parts = loose.items_of(tuple ?? .Null)
+        let count = parts.len()
+        let choice = [node(p, false) for p in parts]
+        // A newer tuple that doesn't say what follows would be open, but those who write one hardly ever mean that.
+        let closed = !old
+        if rest is .Some(r) {
+            closed = r.as_bool() == .Some(false)
+            if r.is_object() { choice.push(node(r, false)) }
+            if r.as_bool() == .Some(true) { choice.push(anything()) }
+        }
+        if closed && !out.contains("maxItems") { out.insert("maxItems", std.json.Value.from_u64(count)) }
+        out.insert("items", one_of(choice))
+        if !out.contains("type") { out.insert("type", loose.text("array")) }
+        return
+    }
+    let .Some(one) = items else { return }
+    if one.is_object() { out.insert("items", node(one, false)) }
+    if one.as_bool() == .Some(false) { out.insert("maxItems", std.json.Value.from_u64(0)) }
+}
+
+priv fn one_of(choice: Vec<std.json.Value>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for c in choice {
+        let known = false
+        for o in out { known = known || loose.same(o, c) }
+        if !known { out.push(c.clone()) }
+    }
+    if out.is_empty() { return anything() }
+    if out.len() == 1 { out[0].clone() } else { loose.object([("anyOf", loose.list(out))]) }
+}
+
+priv fn is_array_type(t: std.json.Value) -> bool {
+    for x in loose.items_of(t) { if x.as_str() == .Some("array") { return true } }
+    t.as_str() == .Some("array")
+}

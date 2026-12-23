@@ -1,0 +1,5 @@
+/// `office_previews`: short summaries of Office files for the app, and small edits of their text.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace office_previews

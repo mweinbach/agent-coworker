@@ -1,0 +1,5 @@
+/// `doc_files`: Word documents as they are in a file: their content, styles, lists and themes, and what writes a new one.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace doc_files

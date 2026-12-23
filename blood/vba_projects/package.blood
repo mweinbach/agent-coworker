@@ -1,0 +1,16 @@
+/// `vba_projects`: the container of macros in Office files: its modules, its forms, and changes to their code.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "vba_projects"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "code_pages" }
+        Dep { name: "office_files" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

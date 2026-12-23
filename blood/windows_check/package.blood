@@ -19,6 +19,10 @@ Package {
         Dep { name: "sheet_formulas" }
         Dep { name: "vba" }
         Dep { name: "drawing" }
+        Dep { name: "vba_projects" }
+        Dep { name: "doc_files" }
+        Dep { name: "slide_files" }
+        Dep { name: "office_previews" }
         Dep { name: "wire" }
         Dep { name: "protocol" }
         Dep { name: "protocol_schema", caps: [.Env, .Fs, .Stdio] }

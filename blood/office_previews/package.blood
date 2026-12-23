@@ -1,0 +1,16 @@
+/// `office_previews`: short summaries of Office files for the app, and small edits of their text.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "office_previews"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "office_files" }
+        Dep { name: "regex" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

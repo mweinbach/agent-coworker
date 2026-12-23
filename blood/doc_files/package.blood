@@ -1,0 +1,17 @@
+/// `doc_files`: Word documents as they are in a file: their content, styles, lists and themes, and what writes a new one.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "doc_files"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "code_pages" }
+        Dep { name: "drawing" }
+        Dep { name: "office_files" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

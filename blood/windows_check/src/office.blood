@@ -12,4 +12,8 @@ priv fn check_office() {
     check_sheet_model()
     check_sheet_formulas()
     check_vba()
+    check_vba_projects()
+    check_doc_files()
+    check_slide_files()
+    check_office_previews()
 }

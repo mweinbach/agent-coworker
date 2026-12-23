@@ -1,0 +1,5 @@
+/// `vba_projects`: the container of macros in Office files: its modules, its forms, and changes to their code.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace vba_projects

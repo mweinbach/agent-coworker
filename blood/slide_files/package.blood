@@ -1,0 +1,16 @@
+/// `slide_files`: presentations as they are in a file: slides, layouts, themes, shapes and text, before anything is drawn.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "slide_files"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "drawing" }
+        Dep { name: "office_files" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

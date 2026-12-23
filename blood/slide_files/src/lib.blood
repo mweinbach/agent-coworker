@@ -1,0 +1,5 @@
+/// `slide_files`: presentations as they are in a file: slides, layouts, themes, shapes and text, before anything is drawn.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace slide_files

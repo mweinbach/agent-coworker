@@ -176,13 +176,17 @@ A `.doc` or `.ppt` file can have macros. The new file keeps them only when its t
 
 ### Skills that the built-in ones replace
 
-Cowork used to install the `workspace-tools` plugin, whose skills need LibreOffice and Python. New installs no longer get it. In an existing install, the built-in skills take the place of its `documents`, `pdf`, `presentations`, and `spreadsheets` skills:
+Cowork used to install the `workspace-tools` plugin, whose scripts need LibreOffice and Python. New installs no longer get it. The marketplace keeps it for Cowork 1.4.0 and older, but this version does not offer it: **Browse** under **Settings > Tool Access** marks it as built into Cowork. In an existing install, the built-in skills take the place of its `documents`, `pdf`, `presentations`, and `spreadsheets` skills:
 
-- The files stay. The skill catalog marks the old skills as shadowed by the built-in ones.
+- The files stay. The skill catalog marks the old skills as shadowed by the built-in ones, and the list of plugins says **Built into Cowork** and offers no updates. The plugin can be removed.
 - To use an old skill again, set it to `true` under `skills` in `~/.cowork/config/plugins.json`, for example `"workspace-tools:pdf": true`. The app has no switch for a single skill of a plugin.
 - A saved name such as `workspace-tools:pdf` in an agent profile or a message leads to the built-in skill.
 - Other skills in the plugin, skills that you wrote, and plugins from other sources are not affected.
 - When built-in skills are turned off, the old skills are used as before.
+
+### Keep both generations of skills in step
+
+The plugin has a copy of the built-in skills in `native/`, for an install where somebody turned an old skill on. After you change one of the four skills here, copy it to [`mweinbach/cowork-skills-plugins`](https://github.com/mweinbach/cowork-skills-plugins/tree/main/plugins/workspace-tools). Its README has the commands.
 
 ## How pages are drawn
 

@@ -14,11 +14,13 @@ use cowork_config::{
     harden_private_file_sync, with_file_lock_sync_string, write_text_file_atomic,
 };
 use cowork_mcp::plugin_overrides::{
-    PluginEnableOverride, PluginScope, discover_installed_plugin_roots, mutate_plugin_overrides,
-    plugin_skill_override_key, read_plugin_overrides,
+    DiscoveredPluginRoot, PluginEnableOverride, PluginScope, discover_installed_plugin_roots,
+    mutate_plugin_overrides, plugin_skill_override_key, read_plugin_overrides,
 };
 use cowork_storage::safe_open::{open_no_follow, restore_blocking_mode};
-use cowork_tools::replaced_skills::{global_skill_replacement, plugin_skill_replacement};
+use cowork_tools::replaced_skills::{
+    global_skill_replacement, marketplace_plugin_is_built_in, plugin_skill_replacement,
+};
 use cowork_tools::{
     DiscoveredSkill, SkillScope, discover_skills_for_config, parse_and_validate_skill_md,
     read_confined_text_file, read_skill_md_confined, resolve_scoped_skill_dir,
@@ -1609,8 +1611,13 @@ impl ExtensionManager {
                     && let (Some(rem), Some(cur)) =
                         (&avail.marketplace.source_hash, &p.installed_source_hash)
                 {
+                    let unused = p.mcp_servers.is_empty()
+                        && !p.skills.is_empty()
+                        && p.skills.iter().all(|skill| skill.replaced_by.is_some());
                     p.latest_source_hash = Some(rem.clone());
-                    p.update_available = Some(rem != cur);
+                    p.update_available = Some(rem != cur && !unused);
+                    p.update_check_reason =
+                        unused.then(|| "Cowork has these skills built in.".to_owned());
                 }
             }
         }
@@ -1618,7 +1625,7 @@ impl ExtensionManager {
         let installed_names: BTreeSet<String> = plugins.iter().map(|p| p.name.clone()).collect();
         let filtered_available: Vec<MarketplacePluginCatalogEntry> = available_plugins
             .into_iter()
-            .filter(|a| !installed_names.contains(&a.name))
+            .filter(|a| !a.built_in && !installed_names.contains(&a.name))
             .collect();
 
         Ok((
@@ -1692,14 +1699,7 @@ impl ExtensionManager {
                 .cloned()
                 .unwrap_or_else(|| root.root_dir.join("skills"));
             let mcp_file = root.root_dir.join(&root.mcp_rel_path);
-            let skills_summaries = build_plugin_skill_summaries(
-                root.scope,
-                &root.skills_dirs,
-                &root.id,
-                &root.name,
-                root.enabled,
-                overrides,
-            );
+            let skills_summaries = build_plugin_skill_summaries(cfg, &root, overrides);
             let mcp_names = list_plugin_mcp_names(&mcp_file);
 
             let author_name = match manifest_json.get("author") {
@@ -2217,7 +2217,7 @@ impl ExtensionManager {
             .into_iter()
             .find(|m| m.id == wanted)
             .ok_or_else(|| format!("Marketplace '{id}' not found."))?;
-        let (entry, plugins, skills) = self.fetch_single_marketplace(rec).await;
+        let (entry, plugins, skills) = self.fetch_single_marketplace(cfg, rec).await;
         if let Some(ref err) = entry.fetch_error {
             return Err(err.clone());
         }
@@ -2255,6 +2255,7 @@ impl ExtensionManager {
                     }));
                 }
                 MarketplaceDetailPluginEntry {
+                    built_in: p.built_in.then_some(true),
                     name: p.name,
                     display_name: p.display_name,
                     category: p.marketplace.category,
@@ -2358,7 +2359,7 @@ impl ExtensionManager {
             added_at: Some(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
         };
 
-        let (entry, _, _) = self.fetch_single_marketplace(record.clone()).await;
+        let (entry, _, _) = self.fetch_single_marketplace(cfg, record.clone()).await;
         if let Some(err) = entry.fetch_error {
             return Err(format!(
                 "Failed to validate marketplace '{}': {err}",
@@ -2421,7 +2422,7 @@ impl ExtensionManager {
         let mut partial = false;
 
         for rec in records {
-            let (entry, plugs, sks) = self.fetch_single_marketplace(rec).await;
+            let (entry, plugs, sks) = self.fetch_single_marketplace(cfg, rec).await;
             if let Some(ref err) = entry.fetch_error {
                 partial = true;
                 warnings.push(format!("Marketplace '{}': {err}", entry.id));
@@ -2436,6 +2437,7 @@ impl ExtensionManager {
 
     async fn fetch_single_marketplace(
         &self,
+        cfg: &AgentConfig,
         rec: StoredMarketplaceRecord,
     ) -> (
         MarketplaceCatalogEntry,
@@ -2531,6 +2533,7 @@ impl ExtensionManager {
             );
             let display_name = p.display_name.clone().unwrap_or_else(|| p.name.clone());
             plugins.push(MarketplacePluginCatalogEntry {
+                built_in: marketplace_plugin_is_built_in(cfg, &rec.repo, &p.name),
                 id: format!("{}@{}", p.name, mp_name),
                 name: p.name,
                 display_name,
@@ -3130,17 +3133,14 @@ fn skill_scope_from_wire(scope: &str) -> SkillScope {
 }
 
 fn build_plugin_skill_summaries(
-    plugin_scope: PluginScope,
-    skills_dirs: &[PathBuf],
-    plugin_id: &str,
-    plugin_name: &str,
-    plugin_enabled: bool,
+    cfg: &AgentConfig,
+    plugin: &DiscoveredPluginRoot,
     overrides: &cowork_mcp::plugin_overrides::PluginOverridesFile,
 ) -> Vec<PluginSkillSummaryWire> {
     let mut out = Vec::new();
-    for dir in list_plugin_skill_dirs(skills_dirs) {
+    for dir in list_plugin_skill_dirs(&plugin.skills_dirs) {
         let md = dir.join("SKILL.md");
-        let skill_scope = match plugin_scope {
+        let skill_scope = match plugin.scope {
             PluginScope::Workspace => SkillScope::Project,
             PluginScope::User => SkillScope::User,
         };
@@ -3151,9 +3151,9 @@ fn build_plugin_skill_summaries(
         else {
             continue;
         };
-        let qualified = format!("{plugin_name}:{}", parsed.name);
-        let ov_key = plugin_skill_override_key(plugin_id, &parsed.name);
-        let enabled = plugin_enabled
+        let qualified = format!("{}:{}", plugin.name, parsed.name);
+        let ov_key = plugin_skill_override_key(&plugin.id, &parsed.name);
+        let enabled = plugin.enabled
             && overrides
                 .skills
                 .get(&ov_key)
@@ -3161,6 +3161,8 @@ fn build_plugin_skill_summaries(
                 .map(|o| o.enabled)
                 .unwrap_or(true);
         out.push(PluginSkillSummaryWire {
+            replaced_by: plugin_skill_replacement(cfg, plugin, overrides, &parsed.name)
+                .map(str::to_owned),
             name: qualified,
             raw_name: parsed.name,
             description: parsed.description,

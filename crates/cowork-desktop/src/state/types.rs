@@ -1628,6 +1628,9 @@ pub struct PluginSummary {
     pub error: Option<String>,
     #[serde(default)]
     pub skill_count: usize,
+    /// How many of its skills Cowork replaces with built-in ones.
+    #[serde(default)]
+    pub built_in_skill_count: usize,
     #[serde(default)]
     pub mcp_count: usize,
     #[serde(default)]
@@ -1635,6 +1638,14 @@ pub struct PluginSummary {
 }
 
 impl PluginSummary {
+    /// Cowork has everything in this plugin built in and does not use it.
+    pub fn is_built_in(&self) -> bool {
+        self.skill_count > 0
+            && self.built_in_skill_count == self.skill_count
+            && self.mcp_count == 0
+            && self.subagent_count == 0
+    }
+
     pub fn display_label(&self) -> &str {
         self.display_name
             .as_deref()

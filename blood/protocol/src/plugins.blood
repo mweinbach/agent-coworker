@@ -136,6 +136,8 @@ pub struct PluginSkill {
     pub skill_path: str,
     pub triggers: Vec<str>,
     @wire.Json(name: "interface", optional) pub interface_value: Option<SkillInterface>,
+    /// The built-in skill that Cowork uses instead of this one.
+    @wire.Json(optional) pub replaced_by: Option<str>,
 }
 
 @derive(wire.Json)
@@ -358,6 +360,8 @@ pub struct MarketplacePlugin {
     @wire.Json(optional) pub install_source: Option<str>,
     pub skills: Vec<str>,
     pub mcp_servers: Vec<str>,
+    /// Set when the built-in skills cover this plugin.
+    @wire.Json(optional) pub built_in: Option<bool>,
 }
 
 @derive(wire.Json)

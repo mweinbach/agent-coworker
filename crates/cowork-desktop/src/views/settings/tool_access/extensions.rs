@@ -666,6 +666,8 @@ fn market_dialog(q: &Request, k: &Kit, t: &ThemeTokens, overlays: &mut Vec<El>) 
                         },
                         Tone::Neutral,
                     ));
+                } else if item["builtIn"] == true {
+                    line = line.child(status_badge(k, t, "Built into Cowork", Tone::Neutral));
                 } else if let Some(kind) = kind
                     && !field(item, "installSource").is_empty()
                 {
@@ -1026,6 +1028,50 @@ mod tests {
             sent(&rt.state, "cowork/plugins/install").unwrap(),
             &json!({"cwd":"/project","sourceInput":"owner/plugin","targetScope":"user"})
         );
+    }
+
+    #[test]
+    fn a_plugin_with_only_built_in_skills_says_so_and_offers_no_update() {
+        let skill = |name: &str, replaced: bool| {
+            let mut skill = json!({"name":name});
+            if replaced {
+                skill["replacedBy"] = json!(name);
+            }
+            skill
+        };
+        for (skills, built_in) in [
+            ([skill("documents", true), skill("pdf", true)], true),
+            ([skill("documents", true), skill("charts", false)], false),
+        ] {
+            let mut s = fixture();
+            s.settings_ui.tool_access_tab = ToolAccessTab::Plugins;
+            s.settings_ui.selected_plugin_id = Some("workspace-tools".into());
+            s.apply_store_event(StoreEvent::WsResponse {
+                workspace_id: WS.to_string(),
+                request_id: 1,
+                method: "cowork/plugins/catalog/read".into(),
+                result: Ok(json!({"event":{"type":"plugins_catalog","catalog":{
+                    "plugins":[{
+                        "id":"workspace-tools", "name":"workspace-tools", "scope":"user",
+                        "enabled":true, "updateAvailable":false, "skills":skills, "mcpServers":[]
+                    }],
+                    "availablePlugins":[], "warnings":[]
+                }}})),
+            });
+            let mut rt = Runtime::new(s, render, (1100., 820.), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let shows = |part: &str| {
+                rt.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref().is_some_and(|text| text.contains(part)))
+            };
+            assert_eq!(shows("Built into Cowork"), built_in);
+            assert_eq!(shows("You can remove this plugin"), built_in);
+            assert_eq!(shows("instead of 1 of the 2"), !built_in);
+            assert_eq!(rt.find("extension-check-update").is_none(), built_in);
+        }
     }
 
     #[test]

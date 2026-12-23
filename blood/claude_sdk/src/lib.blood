@@ -9,8 +9,6 @@
 /// `--input-format stream-json` with `--permission-prompt-tool stdio` is what Anthropic's own Agent SDK uses.
 ///
 /// Different from Rust on purpose:
-/// - When a turn may use only some tools, Claude Code gets a list of those. Rust names the ones it may not use, and
-///   newer tools that Rust doesn't know, such as `Workflow` and `CronCreate`, stay.
 /// - `AskUserQuestion` reaches the user, and Claude gets the answers. Rust approves the call without any, and Claude
 ///   reads that the user didn't answer.
 /// - Subagents don't run in the background. A turn ends with Claude Code's first result, and what a subagent says

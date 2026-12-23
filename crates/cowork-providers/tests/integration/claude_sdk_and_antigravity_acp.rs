@@ -1213,7 +1213,7 @@ async fn claude_sdk_enforces_authorized_tool_allowlist_and_preserves_history_ima
 import json, sys
 
 args = sys.argv[1:]
-disallowed = args[args.index("--disallowedTools") + 1] if "--disallowedTools" in args else ""
+tools = args[args.index("--tools") + 1] if "--tools" in args else "all"
 
 def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -1249,7 +1249,7 @@ for line in sys.stdin:
             "request": {"subtype": "can_use_tool", "tool_name": "Read", "input": {"file_path": "README.md"}}
         })
         read_perm = json.loads(sys.stdin.readline().strip())["response"]["response"]["behavior"]
-        reply = f"bash={bash_perm};read={read_perm};images={','.join(image_datas)};has_disallowed_bash={'Bash' in disallowed.split(',')}"
+        reply = f"bash={bash_perm};read={read_perm};images={','.join(image_datas)};tools={tools}"
         emit({"type": "stream_event", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "text"}}})
         emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": reply}}})
         emit({"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}})
@@ -1318,7 +1318,7 @@ for line in sys.stdin:
         .unwrap();
     assert_eq!(
         text,
-        "bash=deny;read=allow;images=IMG_TURN_1_BASE64;has_disallowed_bash=True"
+        "bash=deny;read=allow;images=IMG_TURN_1_BASE64;tools=Read,NotebookRead,LS"
     );
 }
 

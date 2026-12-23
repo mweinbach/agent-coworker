@@ -224,8 +224,8 @@ fn claude_native_tool_canonical_name(tool_name: &str) -> Option<&'static str> {
     }
 }
 
-/// Known native Claude Code tools checked against `--disallowedTools` for defense-in-depth
-/// alongside the authoritative runtime `can_use_tool` allowlist gate.
+/// Native Claude Code tools that an allowlist can turn on through `--tools`, for defense-in-depth
+/// alongside the authoritative runtime `can_use_tool` allowlist gate. `WebFetch` is never allowed.
 const CLAUDE_NATIVE_TOOLS: &[&str] = &[
     "Bash",
     "Read",
@@ -237,7 +237,6 @@ const CLAUDE_NATIVE_TOOLS: &[&str] = &[
     "Glob",
     "Grep",
     "LS",
-    "WebFetch",
     "WebSearch",
     "TodoWrite",
     "Task",
@@ -252,20 +251,15 @@ fn allowlist_contains_tool(allowlist: &[String], candidate: &str) -> bool {
         .any(|allowed| allowed.trim().eq_ignore_ascii_case(candidate))
 }
 
-fn claude_disallowed_native_tools(authorized_tool_names: &[String]) -> Vec<&'static str> {
+/// The native tools that a turn with this allowlist gets.
+fn claude_allowed_native_tools(authorized_tool_names: &[String]) -> Vec<&'static str> {
     CLAUDE_NATIVE_TOOLS
         .iter()
         .copied()
-        .filter(|&native| {
-            if native == "WebFetch" {
-                // Provider-native WebFetch resolves DNS outside Cowork's pinned HTTP client;
-                // always disable it so URL fetches route through Cowork's bridged `webFetch` tool.
-                return true;
-            }
-            let canonical_allowed = claude_native_tool_canonical_name(native)
-                .is_some_and(|canon| allowlist_contains_tool(authorized_tool_names, canon));
-            let direct_allowed = allowlist_contains_tool(authorized_tool_names, native);
-            !(canonical_allowed || direct_allowed)
+        .filter(|native| {
+            allowlist_contains_tool(authorized_tool_names, native)
+                || claude_native_tool_canonical_name(native)
+                    .is_some_and(|canon| allowlist_contains_tool(authorized_tool_names, canon))
         })
         .collect()
 }
@@ -1102,19 +1096,23 @@ fn build_claude_sdk_args(
         args.push("--append-system-prompt-file".to_owned());
         args.push(prompt_path.to_string_lossy().into_owned());
     }
-    if tools_disabled || request.authorized_tool_names.as_deref() == Some(&[]) {
-        args.push("--tools".to_owned());
-        args.push(String::new());
+    let native_tools = if tools_disabled {
+        Some(Vec::new())
     } else {
-        let disallowed = match request.authorized_tool_names.as_deref() {
-            Some(allowlist) => claude_disallowed_native_tools(allowlist),
-            None => vec!["WebFetch"],
-        };
-        if !disallowed.is_empty() {
-            args.push("--disallowedTools".to_owned());
-            args.push(disallowed.join(","));
-        }
+        request
+            .authorized_tool_names
+            .as_deref()
+            .map(claude_allowed_native_tools)
+    };
+    if let Some(native_tools) = native_tools {
+        // Naming the allowed tools also keeps out the ones that a newer Claude Code adds.
+        args.push("--tools".to_owned());
+        args.push(native_tools.join(","));
     }
+    // Provider-native WebFetch resolves DNS outside Cowork's pinned HTTP client; always disable it
+    // so URL fetches route through Cowork's bridged `webFetch` tool.
+    args.push("--disallowedTools".to_owned());
+    args.push("WebFetch".to_owned());
     args
 }
 

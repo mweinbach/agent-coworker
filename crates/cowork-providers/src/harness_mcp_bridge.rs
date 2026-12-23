@@ -203,6 +203,10 @@ struct BridgeState {
     permission_coordinator: Option<Arc<NativePermissionCoordinator>>,
 }
 
+/// How long Claude Code waits for a tool: a day. By default it gives up after a minute, and a tool
+/// may take longer or have to ask the user.
+const CLAUDE_TOOL_TIMEOUT_MS: u64 = 86_400_000;
+
 /// Active loopback Streamable HTTP MCP bridge bound strictly to `127.0.0.1:<port>/mcp`.
 /// Shuts down immediately and deletes any temporary MCP config files when dropped.
 pub(crate) struct HarnessMcpBridge {
@@ -289,7 +293,8 @@ impl HarnessMcpBridge {
                     "url": self.endpoint_url,
                     "headers": {
                         "Authorization": format!("Bearer {}", self.bearer_token),
-                    }
+                    },
+                    "timeout": CLAUDE_TOOL_TIMEOUT_MS,
                 }
             }
         })
@@ -640,7 +645,10 @@ async fn handle_mcp_request(
 
 #[cfg(test)]
 mod tests {
+    use async_trait::async_trait;
+
     use super::*;
+    use crate::codex_app_server::DynamicToolCallOutput;
 
     #[test]
     fn negotiate_protocol_version_selects_supported_or_defaults_to_latest() {
@@ -671,6 +679,31 @@ mod tests {
         assert_eq!(
             negotiate_mcp_protocol_version(None),
             DEFAULT_MCP_PROTOCOL_VERSION
+        );
+    }
+
+    struct NoTools;
+
+    #[async_trait]
+    impl DynamicToolHandler for NoTools {
+        async fn call_tool(
+            &self,
+            _name: &str,
+            _arguments: Map<String, Value>,
+        ) -> DynamicToolCallOutput {
+            unreachable!("the test calls no tool")
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_code_waits_a_day_for_a_tool() {
+        let bridge = HarnessMcpBridge::start(Vec::new(), Arc::new(NoTools), None)
+            .await
+            .unwrap();
+        let config = bridge.claude_mcp_config_json();
+        assert_eq!(
+            config["mcpServers"][HARNESS_MCP_SERVER_NAME]["timeout"],
+            json!(86_400_000)
         );
     }
 }

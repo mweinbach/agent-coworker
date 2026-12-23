@@ -19,17 +19,16 @@ priv fn request_in(input: std.json.Value) -> inference.StepRequest fails { wire.
     r
 }
 
-/// The arguments in groups of a name and its value, in no order, without those about tools.
-priv fn groups(args: Vec<str>) -> (Vec<str>, Map<str, str>) {
+/// The arguments in groups of a name and its value, in no order.
+priv fn groups(args: Vec<str>) -> Vec<str> {
     let all: Vec<str> = []
-    let tools: Map<str, str> = Map.new()
     for i in 0..args.len() {
         if !args[i].starts_with("--") { continue }
         let value: Option<str> = if i + 1 < args.len() && !args[i + 1].starts_with("--") { .Some(args[i + 1].clone()) } else { .None }
-        if args[i] is "--tools" | "--disallowedTools" { tools.insert(args[i].clone(), value ?? "?") } else { all.push("${args[i]} ${value ?? "-"}") }
+        all.push("${args[i]} ${value ?? "-"}")
     }
     all.sort()
-    (all, tools)
+    all
 }
 
 test "Claude Code starts the same way" {
@@ -41,18 +40,7 @@ test "Claude Code starts the same way" {
             let request = request_in(input)?
             let sign_in = SignIn.of(request.api_key, interop.get(input, "own") == loose.flag(true))
             let args = arguments(request, sign_in, loose.string_at(input, "session"), loose.string_at(input, "prompt"), loose.string_at(input, "servers"))
-            let (ours, tools) = groups(args)
-            let (theirs, their_tools) = groups(text_of(interop.get(c, "args")))
-            assert ours == theirs
-
-            // Rust names the tools that are refused, and we the others.
-            assert tools.lookup("--disallowedTools") == .Some("WebFetch")
-            let refused = (their_tools.lookup("--disallowedTools") ?? "").split(",")
-            for t in NATIVE_TOOLS {
-                let may = if tools.lookup("--tools") is .Some(some) { some.split(",").contains(t) } else { true }
-                let rust_may = !refused.contains(t) && their_tools.lookup("--tools") is .None
-                assert may == rust_may
-            }
+            assert groups(args) == groups(text_of(interop.get(c, "args")))
 
             let login: Option<agent_runtimes.ProxyLogin> = if (request.api_key ?? "").trim() == "" { .None } else {
                 .Some(agent_runtimes.ProxyLogin { base_url: "http://127.0.0.1:1", token: "stand-in", is_login_token: sign_in is .Token })

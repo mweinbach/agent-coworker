@@ -21,5 +21,4 @@
 ///   lets it through.
 /// - The broker says why the provider couldn't be reached.
 /// - The programs open a connection for each request.
-/// - Claude Code waits a day for a tool of ours. In Rust it gives up after a minute, even while the user is asked.
 namespace agent_program

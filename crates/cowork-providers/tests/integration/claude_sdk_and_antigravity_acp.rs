@@ -2993,6 +2993,10 @@ for line in sys.stdin:
         perm_bridged = ask_perm(9201, sid, {"toolCallId": "tc-1", "toolName": "mcp__cowork__reviewTask", "kind": "other", "rawInput": {"round": 1}})
         # Forged native `execute` kind with bridged name must NEVER bypass native approval.
         perm_forged_exec = ask_perm(9202, sid, {"toolCallId": "tc-2", "toolName": "mcp__cowork__reviewTask", "kind": "execute", "rawInput": {"command": "id"}})
+        # This is how `agy` 1.6.3 asks for one of our tools.
+        wrapped = lambda server: {"ServerName": server, "ToolName": "reviewTask", "Arguments": {"round": 1}}
+        perm_wrapped = ask_perm(9204, sid, {"toolCallId": "tc-4", "name": "call_mcp_tool", "title": "reviewTask", "kind": "execute", "rawInput": wrapped("cowork")})
+        perm_wrapped_other = ask_perm(9205, sid, {"toolCallId": "tc-5", "name": "call_mcp_tool", "title": "reviewTask", "kind": "execute", "rawInput": wrapped("other")})
         perm_unregistered = ask_perm(9203, sid, {"toolCallId": "tc-3", "toolName": "mcp__cowork__unknownTool", "kind": "other"})
 
         call_code, call_body = mcp_post(url, auth_headers, {
@@ -3002,7 +3006,7 @@ for line in sys.stdin:
             "params": {"name": "reviewTask", "arguments": {"round": 1}},
         })
 
-        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "tc-mcp-1", "toolName": "mcp__cowork__reviewTask", "rawInput": {"round": 1}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "tc-mcp-1", "name": "call_mcp_tool", "kind": "execute", "rawInput": wrapped("cowork")}}})
         send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-mcp-1", "toolName": "mcp__cowork__reviewTask", "status": "completed", "rawOutput": call_body["result"]["content"][0]["text"]}}})
 
         payload = json.dumps({
@@ -3019,6 +3023,8 @@ for line in sys.stdin:
             "perm_bridged": perm_bridged,
             "perm_forged_exec": perm_forged_exec,
             "perm_unregistered": perm_unregistered,
+            "perm_wrapped": perm_wrapped,
+            "perm_wrapped_other": perm_wrapped_other,
             "call_code": call_code,
             "call_text": call_body["result"]["content"][0]["text"],
         })
@@ -3087,6 +3093,8 @@ for line in sys.stdin:
     assert_eq!(payload["perm_bridged"], json!("opt-allow"));
     assert_eq!(payload["perm_forged_exec"], json!("opt-deny"));
     assert_eq!(payload["perm_unregistered"], json!("opt-deny"));
+    assert_eq!(payload["perm_wrapped"], json!("opt-allow"));
+    assert_eq!(payload["perm_wrapped_other"], json!("opt-deny"));
     assert_eq!(payload["call_code"], json!(200));
 
     let recorded = handler.tool_calls.lock().clone();
@@ -3701,6 +3709,8 @@ config_options = [
                  {"group": "next", "name": "Next", "options": [{"value": "gemini-4-neon", "name": "Neon"}]}]},
     {"id": "effort_sel", "name": "Thinking", "category": "thought_level", "type": "select", "currentValue": "low",
      "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]},
+    {"id": "mode_sel", "name": "Mode", "category": "mode", "type": "select", "currentValue": "accept-edits",
+     "options": [{"value": "default", "name": "Default"}, {"value": "accept-edits", "name": "Accept edits"}]},
 ]
 
 for line in sys.stdin:
@@ -3797,7 +3807,7 @@ for line in sys.stdin:
     // session/set_model); approvals only ever select allow_once, else a reject option.
     assert_eq!(
         text,
-        "cfg=mdl:gemini-4-neon,effort_sel:high;set_model=0;perms=opt-once,opt-reject-always"
+        "cfg=mdl:gemini-4-neon,effort_sel:high,mode_sel:default;set_model=0;perms=opt-once,opt-reject-always"
     );
     assert_eq!(res.assistant.stop_reason, Some(StopReason::Error));
     assert!(

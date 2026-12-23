@@ -330,7 +330,7 @@ async fn permissions() -> Value {
         Value::Null,
     ];
     let mut dice = Dice(13);
-    let mut out = Vec::new();
+    let mut asked = Vec::new();
     for _ in 0..700 {
         let mut call = Map::new();
         let mut params = Map::new();
@@ -374,9 +374,42 @@ async fn permissions() -> Value {
         let allowed: Option<Vec<String>> =
             serde_json::from_value(dice.pick(&lists).clone()).unwrap();
         let off = dice.roll(12) == 0;
+        asked.push((params, allowed, off));
+    }
+    // The tools of all servers come through one of Antigravity's own.
+    for wrapped in [
+        json!({"ServerName": "cowork", "ToolName": "todoWrite", "Arguments": {"a": 1}}),
+        json!({"ServerName": "cowork", "ToolName": "todoWrite"}),
+        json!({"ServerName": "cowork", "ToolName": "todoWrite", "Arguments": "text"}),
+        json!({"ServerName": "cowork", "ToolName": "nothing", "Arguments": {}}),
+        json!({"ServerName": "other", "ToolName": "todoWrite", "Arguments": {}}),
+        json!({"ServerName": " ", "ToolName": "todoWrite", "Arguments": {}}),
+        json!({"ToolName": "todoWrite"}),
+        json!("text"),
+    ] {
+        for allowed in [
+            None,
+            Some(vec!["bash".to_owned()]),
+            Some(vec!["mcpCall".to_owned()]),
+        ] {
+            for key in ["name", "toolName", "tool_name"] {
+                let call = json!({key: "call_mcp_tool", "kind": "execute", "title": "todoWrite", "toolCallId": "c1", "rawInput": wrapped});
+                asked.push((
+                    json!({"sessionId": "s1", "toolCall": call}),
+                    allowed.clone(),
+                    false,
+                ));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (sent, allowed, off) in asked {
+        let mut message = json!({"params": sent});
+        unwrap_acp_mcp_tool_call(&mut message);
+        let params = message["params"].take();
         let ours = acp_bridged_tool_if_authorized(&params, false, None, Some(&lookup));
         out.push(json!({
-            "params": params, "allowed": allowed, "off": off, "ours": ours, "open": acp_permission_is_authorized(&params, off, allowed.as_deref()),
+            "params": sent, "allowed": allowed, "off": off, "ours": ours, "open": acp_permission_is_authorized(&params, off, allowed.as_deref()),
             "like": acp_permission_canonical_tools(&params), "call": acp_permission_tool_call_id(&params), "yes": select_permission_option(&params, true),
             "no": select_permission_option(&params, false),
         }));
@@ -578,6 +611,25 @@ async fn setups() -> Value {
         "pro",
         "none",
     ));
+    let modes = json!([{"value": "default"}, {"value": "accept-edits"}]);
+    for (now, old_now) in [
+        ("accept-edits", Value::Null),
+        ("default", json!("accept-edits")),
+        ("", json!("accept-edits")),
+        ("", json!("default")),
+    ] {
+        let options = if now.is_empty() {
+            json!([])
+        } else {
+            json!([option("m", json!("mode"), now, modes.clone())])
+        };
+        let old = json!({"currentModeId": old_now, "availableModes": [{"id": "default"}, {"id": "accept-edits"}]});
+        cases.push((
+            json!({"sessionId": "s1", "configOptions": options, "modes": old}),
+            "pro",
+            "none",
+        ));
+    }
     let cases = cases.into_iter().map(|(session, model, effort)| async move {
         let tools = if effort == "high" { json!([tool("todoWrite")]) } else { json!([]) };
         let input = json!({

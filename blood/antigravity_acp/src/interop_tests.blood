@@ -109,6 +109,7 @@ test "a session is set up the same way" {
             let out: Vec<std.json.Value> = [asked("initialize", hello("1.0")), asked("session/new", session_params(.None, "/work", if r.tools.is_empty() || r.tools_are_off() { loose.list([]) } else { loose.list([loose.text("ours")]) }))]
             if choices.choose_model("s1", choices.model_for(r.model)) is .Some(x) { out.push(asked(x.method, x.params)) }
             if choices.choose_effort("s1", effort(r.options) ?? "") is .Some(x) { out.push(asked(x.method, x.params)) }
+            if choices.choose_mode("s1")? is .Some(x) { out.push(asked(x.method, x.params)) }
             if r.tools_are_off() { out.push(asked(no_tools("s1").method, no_tools("s1").params)) }
             if r.system_prompt != "" { out.push(asked("session/prompt", prompt_params("s1", whole_prompt(r.system_prompt, r.messages, true)))) }
             check_same(c.encode(), loose.list(out), interop.get(c, "heard"))

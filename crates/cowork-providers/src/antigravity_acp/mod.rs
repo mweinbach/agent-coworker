@@ -752,6 +752,39 @@ impl AcpStdioClient {
     }
 }
 
+/// `agy` calls every MCP tool through its own `call_mcp_tool`, of kind `execute`. Rewrites such a tool
+/// call in an update or permission request into the call that is meant, or it counts as a shell
+/// command and Cowork's own tools are refused.
+fn unwrap_acp_mcp_tool_call(message: &mut Value) {
+    for pointer in ["/params/toolCall", "/params/update"] {
+        let Some(call) = message.pointer_mut(pointer).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let name = ["toolName", "tool_name", "name"]
+            .iter()
+            .find_map(|key| acp_non_blank_str(call.get(*key)));
+        if name != Some("call_mcp_tool") {
+            continue;
+        }
+        let input = call.get("rawInput");
+        let word = |key: &str| acp_non_blank_str(input.and_then(|i| i.get(key)));
+        let (Some(server), Some(tool)) = (word("ServerName"), word("ToolName")) else {
+            continue;
+        };
+        let name = format!("mcp__{server}__{tool}");
+        let arguments = input
+            .and_then(|i| i.get("Arguments"))
+            .filter(|a| !a.is_null())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        for key in ["toolName", "tool_name", "kind"] {
+            call.remove(key);
+        }
+        call.insert("name".to_owned(), json!(name));
+        call.insert("rawInput".to_owned(), arguments);
+    }
+}
+
 fn acp_permission_tool_call_id(params: &Value) -> Option<&str> {
     params
         .get("toolCall")
@@ -904,6 +937,57 @@ fn acp_config_option<'a>(options: &'a [Value], category: &str) -> Option<&'a Val
                 .filter(has_id)
                 .find(|o| o.get("id").and_then(Value::as_str) == Some(category))
         })
+}
+
+/// The request that puts a session into the mode in which `agy` asks before it changes something, or
+/// `None` if it's in that mode or has no modes. In `accept-edits`, which the user may have set for
+/// `agy` itself, it changes files without Cowork ever hearing of it.
+fn acp_asking_mode_request(
+    config_options: &[Value],
+    session: &Value,
+    session_id: &str,
+) -> Result<Option<(&'static str, Value)>, ProviderTransportError> {
+    const ASKS: &str = "default";
+    let never_asks = |mode: Option<&str>| {
+        ProviderTransportError::protocol(format!(
+            "Antigravity is in its mode '{}' and has none in which it asks Cowork for permission.",
+            mode.unwrap_or("unknown")
+        ))
+    };
+    if let Some(option) = acp_config_option(config_options, "mode") {
+        let current = option.get("currentValue").and_then(Value::as_str);
+        if current == Some(ASKS) {
+            return Ok(None);
+        }
+        if !acp_config_option_values(option).iter().any(|v| v == ASKS) {
+            return Err(never_asks(current));
+        }
+        return Ok(Some((
+            "session/set_config_option",
+            json!({ "sessionId": session_id, "configId": option.get("id"), "value": ASKS }),
+        )));
+    }
+    let current = session
+        .pointer("/modes/currentModeId")
+        .and_then(Value::as_str);
+    if current.is_none() || current == Some(ASKS) {
+        return Ok(None);
+    }
+    let has_mode = session
+        .pointer("/modes/availableModes")
+        .and_then(Value::as_array)
+        .is_some_and(|modes| {
+            modes
+                .iter()
+                .any(|m| m.get("id").and_then(Value::as_str) == Some(ASKS))
+        });
+    if !has_mode {
+        return Err(never_asks(current));
+    }
+    Ok(Some((
+        "session/set_mode",
+        json!({ "sessionId": session_id, "modeId": ASKS }),
+    )))
 }
 
 #[derive(Debug, Clone)]
@@ -1868,9 +1952,10 @@ impl ProviderTransport for AntigravityAcpTransport {
                 if trimmed.is_empty() {
                     continue;
                 }
-                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                let Ok(mut msg) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
                 };
+                unwrap_acp_mcp_tool_call(&mut msg);
                 let Some(obj) = msg.as_object() else {
                     continue;
                 };
@@ -2248,6 +2333,19 @@ impl ProviderTransport for AntigravityAcpTransport {
                             .await;
                     }
                 }
+            }
+            if let Some((method, params)) =
+                acp_asking_mode_request(&config_options, &session_info, &session_id)?
+            {
+                client
+                    .request(method, params, Some(ACP_RPC_TIMEOUT))
+                    .await
+                    .map_err(|err| {
+                        ProviderTransportError::protocol(format!(
+                            "Antigravity can't be made to ask for permission: {}",
+                            err.message
+                        ))
+                    })?;
             }
             if tools_disabled {
                 client
@@ -3160,6 +3258,84 @@ mod tests {
             false,
             Some(&read_only)
         ));
+    }
+
+    #[test]
+    fn mcp_calls_are_named_after_the_tool_they_mean() {
+        let call = |server: &str, extra: Value| {
+            let mut call = json!({
+                "toolCallId": "c1", "name": "call_mcp_tool", "kind": "execute", "title": "codeMode",
+                "rawInput": { "ServerName": server, "ToolName": "codeMode", "Arguments": { "a": 1 } }
+            });
+            call.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            call
+        };
+        let meant = |server: &str| {
+            json!({
+                "toolCallId": "c1", "name": format!("mcp__{server}__codeMode"), "title": "codeMode", "rawInput": { "a": 1 }
+            })
+        };
+        let mut asks = json!({ "id": 1, "method": "session/request_permission", "params": { "toolCall": call("cowork", json!({})) } });
+        unwrap_acp_mcp_tool_call(&mut asks);
+        assert_eq!(asks["params"]["toolCall"], meant("cowork"));
+        let mut update =
+            json!({ "method": "session/update", "params": { "update": call("other", json!({})) } });
+        unwrap_acp_mcp_tool_call(&mut update);
+        assert_eq!(update["params"]["update"], meant("other"));
+        assert_eq!(
+            acp_permission_canonical_tools(
+                &json!({ "toolCall": update["params"]["update"].clone() })
+            ),
+            ["mcpCall"]
+        );
+        // Another tool, or one that doesn't say what it calls, stays what it is.
+        for unclear in [
+            json!({ "name": "run_command" }),
+            json!({ "rawInput": { "ToolName": "codeMode" } }),
+            json!({ "rawInput": "cowork" }),
+        ] {
+            let before = json!({ "params": { "toolCall": call("cowork", unclear) } });
+            let mut after = before.clone();
+            unwrap_acp_mcp_tool_call(&mut after);
+            assert_eq!(after, before);
+        }
+    }
+
+    #[test]
+    fn a_session_is_put_into_the_mode_that_asks() {
+        let option = |now: &str, values: &[&str]| {
+            let values: Vec<Value> = values.iter().map(|v| json!({ "value": v })).collect();
+            vec![json!({ "id": "m", "category": "mode", "currentValue": now, "options": values })]
+        };
+        let ask = |options: &[Value], session: Value| {
+            acp_asking_mode_request(options, &session, "s1").map_err(|e| e.message)
+        };
+        let both = ["default", "accept-edits"];
+        assert_eq!(ask(&option("default", &both), json!({})), Ok(None));
+        assert_eq!(
+            ask(&option("accept-edits", &both), json!({})),
+            Ok(Some((
+                "session/set_config_option",
+                json!({ "sessionId": "s1", "configId": "m", "value": "default" })
+            )))
+        );
+        assert!(ask(&option("accept-edits", &["accept-edits"]), json!({})).is_err());
+        let modes = |now: &str, ids: &[&str]| {
+            let ids: Vec<Value> = ids.iter().map(|id| json!({ "id": id })).collect();
+            json!({ "modes": { "currentModeId": now, "availableModes": ids } })
+        };
+        assert_eq!(ask(&[], json!({})), Ok(None));
+        assert_eq!(ask(&[], modes("default", &both)), Ok(None));
+        assert_eq!(
+            ask(&[], modes("accept-edits", &both)),
+            Ok(Some((
+                "session/set_mode",
+                json!({ "sessionId": "s1", "modeId": "default" })
+            )))
+        );
+        assert!(ask(&[], modes("accept-edits", &["accept-edits"])).is_err());
     }
 
     #[tokio::test]

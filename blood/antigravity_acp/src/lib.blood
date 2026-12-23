@@ -11,10 +11,6 @@
 /// - A program with another version of the protocol is refused.
 /// - We only use what the program says it can do: going on with a session, tools over HTTP, and pictures. Without the
 ///   last, the prompt says that a picture is missing.
-/// - The session is put into the mode that asks before it changes something. In another one, Antigravity approves edits
-///   itself and Cowork never hears of them.
-/// - A Cowork tool that Antigravity calls through its `call_mcp_tool` is recognised, in permission requests and in
-///   events. Rust takes it for a shell command and refuses it.
 /// - A permission request that names only the call gets the rest from what was said about the call before.
 /// - A model that isn't offered is replaced by the one the session has, and the message and the costs name that one.
 ///   Rust takes the first in the alphabet, and names the one that was asked for.

@@ -1,0 +1,636 @@
+// Applying lookups: which glyphs a lookup sees, the sequences around a glyph, and lookups inside of lookups.
+
+namespace drawing_shaping
+
+/// How deep lookups can be inside of others, and how many glyphs a sequence can have.
+priv const MAX_NESTING: u64 = 64
+priv const MAX_CONTEXT: u64 = 64
+priv const NOWHERE: u64 = 0xffffffffffffffff
+priv const RANDOM_VALUE: u32 = 255
+
+/// Which glyphs a search passes over.
+@derive(Copy)
+priv struct Matcher {
+    flags: u32 = 0
+    mask: u32 = 0
+    pass_zwnj: bool = false
+    pass_zwj: bool = false
+    pass_hidden: bool = false
+    syllable: u8 = 0
+}
+
+/// What goes on while a lookup is applied.
+priv struct Apply {
+    gpos: bool
+    mask: u32 = 1
+    flags: u32 = 0
+    auto_zwnj: bool = true
+    auto_zwj: bool = true
+    random: bool = false
+    per_syllable: bool = false
+    seed: u32 = 1
+    depth: u64 = 0
+    /// Matches the glyphs of a lookup itself, and those around them.
+    input: Matcher = Matcher {}
+    around: Matcher = Matcher {}
+    /// Where the glyphs of the sequence are. Every lookup inside of another has its own part, from `base`.
+    places: Vec<u64> = []
+    base: u64 = 0
+    /// The last glyph that a mark can hang on, and how far that was looked for.
+    last_base: u64 = NOWHERE
+    last_base_until: u64 = 0
+    /// The glyph after the one at `second_of`, for the pairs of all subtables.
+    second_of: u64 = NOWHERE
+    second: u64 = NOWHERE
+    /// How many glyphs were looked at since that was last counted.
+    walked: u64 = 0
+}
+
+/// The values that a sequence of glyphs has to have.
+@derive(Copy)
+priv struct Pattern {
+    how: PatternKind
+    /// Where the values are, and how many.
+    at: u64
+    count: u64
+    /// The class definition, or what the coverages are counted from.
+    base: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum PatternKind {
+    Glyphs
+    Classes
+    Coverages
+    /// Every glyph that the lookup sees.
+    Any
+    /// The same, but not one that could be left out.
+    Plain
+}
+
+@inline
+priv fn fits_pattern(data: [u8], p: Pattern, i: u64, glyph: u32) -> bool {
+    match p.how {
+        .Glyphs => u16_at(data, p.at + i * 2) == glyph
+        .Classes => class_of(data, p.base, glyph) == u16_at(data, p.at + i * 2)
+        .Coverages => covers(data, offset16(data, p.base, p.at + i * 2), glyph)
+        .Any => true
+        .Plain => false
+    }
+}
+
+priv fn set_matchers(mut c: Apply) {
+    c.input = Matcher {
+        flags: c.flags,
+        mask: c.mask,
+        pass_zwnj: c.gpos,
+        pass_zwj: c.auto_zwj,
+        pass_hidden: c.gpos,
+    }
+    c.around = Matcher {
+        flags: c.flags,
+        mask: 0xffffffff,
+        pass_zwnj: c.gpos || c.auto_zwnj,
+        pass_zwj: true,
+        pass_hidden: c.gpos,
+    }
+}
+
+/// The matcher for the glyph that a lookup is at now.
+@inline
+priv fn matcher_at(c: Apply, b: Buffer, around: bool) -> Matcher {
+    let m = if around { c.around } else { c.input }
+    if c.per_syllable && !c.gpos { m.syllable = b.info[b.at].syllable }
+    m
+}
+
+@derive(Copy, Eq)
+priv enum Fit {
+    Fits
+    Fails
+    Passed
+}
+
+/// Whether a glyph could be left out of a sequence although the lookup sees it.
+@inline
+priv fn may_pass(m: Matcher, g: GlyphInfo) -> bool {
+    is_ignorable(g) && (m.pass_zwnj || !is_zwnj(g)) && (m.pass_zwj || !is_zwj(g))
+        && (m.pass_hidden || g.unicode & UNICODE_HIDDEN == 0)
+}
+
+@inline
+priv fn fit(data: [u8], d: Gdef, m: Matcher, g: GlyphInfo, p: Pattern, i: u64) -> Fit {
+    if !sees_glyph(d, g, m.flags) { return .Passed }
+    let passes = may_pass(m, g)
+    if g.mask & m.mask != 0 && (m.syllable == 0 || m.syllable == g.syllable) {
+        if fits_pattern(data, p, i, g.glyph) { return .Fits }
+        if p.how == .Plain && !passes { return .Fits }
+    }
+    if passes { .Passed } else { .Fails }
+}
+
+/// The next glyph after `at` that a sequence sees, if it fits, or `NOWHERE`.
+@inline
+priv fn next_fit(data: [u8], d: Gdef, mut c: Apply, m: Matcher, b: Buffer, at: u64, p: Pattern, i: u64) -> u64 {
+    let j = at + 1
+    let found = NOWHERE
+    while j < b.len {
+        match fit(data, d, m, b.info[j], p, i) {
+            .Fits => {
+                found = j
+                break
+            }
+            .Fails => break
+            .Passed => {}
+        }
+        j += 1
+    }
+    c.walked += j - at
+    found
+}
+
+/// The same backwards from `at` in what was written already.
+@inline
+priv fn previous_fit(data: [u8], d: Gdef, mut c: Apply, m: Matcher, b: Buffer, at: u64, p: Pattern, i: u64) -> u64 {
+    let j = at
+    let found = NOWHERE
+    while j > 0 {
+        j -= 1
+        match fit(data, d, m, out_info(b, j), p, i) {
+            .Fits => {
+                found = j
+                break
+            }
+            .Fails => break
+            .Passed => {}
+        }
+    }
+    c.walked += at - j
+    found
+}
+
+priv fn set_place(mut c: Apply, i: u64, place: u64) {
+    let at = c.base + i
+    for _ in c.places.len()..std.num.max(c.places.len(), at + 1) { c.places.push(0) }
+    c.places[at] = place
+}
+
+/// Matches the glyphs after the one that a lookup is at. Gives where they end, or `NOWHERE`, and how many components the
+/// ligature of them has.
+priv fn match_input(data: [u8], d: Gdef, mut c: Apply, b: Buffer, p: Pattern) -> (u64, u32) {
+    let first = b.info[b.at]
+    set_place(mut c, 0, b.at)
+    let comps = lig_comps(first)
+    if p.count == 0 { return (b.at + 1, comps) }
+    if p.count >= MAX_CONTEXT { return (NOWHERE, 0) }
+    let m = matcher_at(c, b, false)
+    let first_id = lig_id(first)
+    let first_comp = lig_comp(first)
+    let at = b.at
+    // Whether the ligature that the first glyph hangs on is one that the lookup passes over, once that's known.
+    let base_known = false
+    let base_passed = false
+    for i in 0..p.count {
+        at = next_fit(data, d, mut c, m, b, at, p, i)
+        if at == NOWHERE { return (NOWHERE, 0) }
+        set_place(mut c, i + 1, at)
+        let g = b.info[at]
+        let id = lig_id(g)
+        let comp = lig_comp(g)
+        if first_id != 0 && first_comp != 0 {
+            // Marks of different components don't form a ligature, unless the lookup doesn't see what they hang on.
+            if first_id != id || first_comp != comp {
+                if !base_known {
+                    base_known = true
+                    base_passed = hangs_on_passed(d, b, m, first_id)
+                }
+                if !base_passed { return (NOWHERE, 0) }
+            }
+        } else if id != 0 && comp != 0 && id != first_id {
+            // A mark of another ligature.
+            return (NOWHERE, 0)
+        }
+        comps += lig_comps_in_ligation(g)
+    }
+    (at + 1, comps)
+}
+
+priv fn hangs_on_passed(d: Gdef, b: Buffer, m: Matcher, id: u8) -> bool {
+    // Outside of a lookup that writes, there's no output to look at.
+    let j = b.out_len
+    while j > 0 {
+        let g = out_info(b, j - 1)
+        if lig_id(g) != id { return false }
+        if lig_comp(g) == 0 { return !sees_glyph(d, g, m.flags) }
+        j -= 1
+    }
+    false
+}
+
+/// Where the glyphs before start that fit, or `NOWHERE`.
+priv fn match_before(data: [u8], d: Gdef, mut c: Apply, b: Buffer, p: Pattern) -> u64 {
+    let at = backtrack_len(b)
+    if p.count == 0 { return at }
+    let m = matcher_at(c, b, true)
+    for i in 0..p.count {
+        at = previous_fit(data, d, mut c, m, b, at, p, i)
+        if at == NOWHERE { return NOWHERE }
+    }
+    at
+}
+
+/// Where the glyphs from `start` end that fit, or `NOWHERE`.
+priv fn match_after(data: [u8], d: Gdef, mut c: Apply, b: Buffer, p: Pattern, start: u64) -> u64 {
+    if p.count == 0 { return start }
+    let m = matcher_at(c, b, true)
+    let at = start - 1
+    for i in 0..p.count {
+        at = next_fit(data, d, mut c, m, b, at, p, i)
+        if at == NOWHERE { return NOWHERE }
+    }
+    at + 1
+}
+
+// --- Lookups on a whole text ---
+
+priv fn apply_lookup(l: Layout, d: Gdef, mut c: Apply, mut b: Buffer, lookup: Lookup) {
+    if b.len == 0 || c.mask == 0 || !charge(mut b, 1) || !digests_meet(lookup.digest, b.digest) { return }
+    let _ = charge(mut b, b.len / 16)
+    c.flags = lookup.flags
+    c.last_base = NOWHERE
+    c.last_base_until = 0
+    c.base = 0
+    set_matchers(mut c)
+    if lookup.backwards {
+        b.at = b.len
+        while b.at > 0 && b.work >= 0 {
+            b.at -= 1
+            let g = b.info[b.at]
+            if is_candidate(d, lookup, c, g) { let _ = apply_subtables(l, d, mut c, mut b, lookup) }
+        }
+        return
+    }
+    if !c.gpos { clear_output(mut b) }
+    b.at = 0
+    while b.ok {
+        let j = b.at
+        while j < b.len {
+            if is_candidate(d, lookup, c, b.info[j]) { break }
+            j += 1
+        }
+        if j > b.at { next_glyphs(mut b, j - b.at) }
+        if b.at >= b.len { break }
+        if !apply_subtables(l, d, mut c, mut b, lookup) { next_glyph(mut b) }
+    }
+    if !c.gpos { sync(mut b) }
+}
+
+@inline
+priv fn is_candidate(d: Gdef, lookup: Lookup, c: Apply, g: GlyphInfo) -> bool {
+    digest_has(lookup.digest, g.glyph) && g.mask & c.mask != 0 && sees_glyph(d, g, c.flags)
+}
+
+/// Applies the first subtable that does something to the glyph that the lookup is at.
+priv fn apply_subtables(l: Layout, d: Gdef, mut c: Apply, mut b: Buffer, lookup: Lookup) -> bool {
+    if b.at >= b.len { return false }
+    let glyph = b.info[b.at].glyph
+    c.second_of = NOWHERE
+    if !charge(mut b, lookup.end - lookup.first) { return false }
+    for i in lookup.first..lookup.end {
+        if !digest_has(l.subtables[i].digest, glyph) { continue }
+        let s = l.subtables[i]
+        let index = coverage_of(l.data, s.coverage, glyph)
+        if index == NOT_COVERED { continue }
+        let applied = apply_subtable(l, d, mut c, mut b, s, index)
+        let more = charge_walk(mut c, mut b)
+        if applied || !more { return applied }
+    }
+    false
+}
+
+/// Counts the glyphs that were looked at.
+@inline
+priv fn charge_walk(mut c: Apply, mut b: Buffer) -> bool {
+    let walked = c.walked
+    c.walked = 0
+    charge(mut b, walked)
+}
+
+priv fn apply_subtable(l: Layout, d: Gdef, mut c: Apply, mut b: Buffer, s: Subtable, index: u64) -> bool {
+    match s.kind {
+        .SingleDelta => {
+            replace_one(d, mut b, (b.info[b.at].glyph + u16_at(l.data, s.at + 4)) & 0xffff)
+            true
+        }
+        .SingleList => {
+            if index >= u16_at(l.data, s.at + 4).to_u64() { return false }
+            replace_one(d, mut b, u16_at(l.data, s.at + 6 + index * 2))
+            true
+        }
+        .Multiple => apply_multiple(l, d, mut b, s, index)
+        .Alternate => apply_alternate(l, d, mut c, mut b, s, index)
+        .Ligature => apply_ligatures(l, d, mut c, mut b, s, index)
+        .ReverseChain => apply_reverse(l, d, mut c, mut b, s, index)
+        .GlyphRules => apply_rules(l, d, mut c, mut b, s, index)
+        .ClassRules => {
+            let class = class_of(l.data, offset16(l.data, s.at, s.at + if s.a == 0 { 4 } else { 6 }), b.info[b.at].glyph)
+            apply_rules(l, d, mut c, mut b, s, class.to_u64())
+        }
+        .CoverageRule => apply_coverage_rule(l, d, mut c, mut b, s)
+        .SingleValue => {
+            let _ = add_value(d, l.data, mut b, b.at, s.at, s.at + 6, u16_at(l.data, s.at + 4))
+            b.at += 1
+            true
+        }
+        .SingleValues => {
+            if index >= u16_at(l.data, s.at + 6).to_u64() { return false }
+            let format = u16_at(l.data, s.at + 4)
+            let _ = add_value(d, l.data, mut b, b.at, s.at, s.at + 8 + index * value_size(format), format)
+            b.at += 1
+            true
+        }
+        .GlyphPairs => apply_glyph_pairs(l, d, mut c, mut b, s, index)
+        .ClassPairs => apply_class_pairs(l, d, mut c, mut b, s)
+        .Cursive => apply_cursive(l, d, mut c, mut b, s, index)
+        .MarkToBase => apply_mark_to_base(l, d, mut c, mut b, s, index)
+        .MarkToLigature => apply_mark_to_ligature(l, d, mut c, mut b, s, index)
+        .MarkToMark => apply_mark_to_mark(l, d, mut c, mut b, s, index)
+    }
+}
+
+// --- Sequences of glyphs that start other lookups ---
+
+/// Tries the rules of a glyph or a class one after the other.
+priv fn apply_rules(l: Layout, d: Gdef, mut c: Apply, mut b: Buffer, s: Subtable, index: u64) -> bool {
+    let chained = s.a != 0
+    let by_class = s.kind == .ClassRules
+    let sets = s.at + if !by_class { 4 } else if chained { 10 } else { 6 }
+    if index >= u16_at(l.data, sets).to_u64() { return false }
+    let set = offset16(l.data, s.at, sets + 2 + index * 2)
+    if set == 0 { return false }
+    let how: PatternKind = if by_class { .Classes } else { .Glyphs }
+    let (before, input, after) = if !by_class {
+        (0u64, 0u64, 0u64)
+    } else if chained {
+        (offset16(l.data, s.at, s.at + 4), offset16(l.data, s.at, s.at + 6), offset16(l.data, s.at, s.at + 8))
+    } else {
+        (0u64, offset16(l.data, s.at, s.at + 4), 0u64)
+    }
+    // Most rules fail at the glyph after this one, so look at that once.
+    let any = Pattern { how: .Any, at: 0, count: 1 }
+    let around = matcher_at(c, b, true)
+    let second = next_fit(l.data, d, mut c, around, b, b.at, any, 0)
+    let second_glyph: u32 = 0
+    let is_sure = false
+    if second != NOWHERE && !may_pass(around, b.info[second]) {
+        is_sure = true
+        second_glyph = b.info[second].glyph
+    }
+    let count = u16_at(l.data, set).to_u64()
+    if !charge(mut b, count) { return false }
+    for i in 0..count {
+        let rule = offset16(l.data, set, set + 2 + i * 2)
+        if rule == 0 { continue }
+        let r = if chained {
+            read_chained_rule(l.data, rule, how, before, input, after)
+        } else {
+            read_rule(l.data, rule, how, input)
+        }
+        if is_sure {
+            if r.input.count > 0 {
+                if !fits_pattern(l.data, r.input, 0, second_glyph) { continue }
+            } else if r.after.count > 0 && !fits_pattern(l.data, r.after, 0, second_glyph) {
+                continue
+            }
+        }
+        if apply_rule(l, d, mut c, mut b, r) { return true }
+        if !charge_walk(mut c, mut b) || !b.ok { return false }
+    }
+    false
+}
+
+priv struct Rule {
+    before: Pattern
+    input: Pattern
+    after: Pattern
+    records: u64
+    record_count: u64
+    chained: bool
+}
+
+/// A rule that doesn't fit into the table fits everything, and does nothing.
+priv fn empty_rule(chained: bool) -> Rule {
+    let p = Pattern { how: .Glyphs, at: 0, count: 0 }
+    Rule { before: p, input: p, after: p, records: 0, record_count: 0, chained }
+}
+
+priv fn read_rule(data: [u8], at: u64, how: PatternKind, base: u64) -> Rule {
+    let r = empty_rule(false)
+    let glyphs = u16_at(data, at).to_u64()
+    let count = if glyphs == 0 { 0 } else { glyphs - 1 }
+    let records = at + 4 + count * 2
+    let record_count = u16_at(data, at + 2).to_u64()
+    if records + record_count * 4 > data.len() { return r }
+    r.input = Pattern { how, at: at + 4, count, base }
+    r.records = records
+    r.record_count = record_count
+    r
+}
+
+priv fn read_chained_rule(data: [u8], at: u64, how: PatternKind, before: u64, input: u64, after: u64) -> Rule {
+    let r = empty_rule(true)
+    let before_count = u16_at(data, at).to_u64()
+    let input_at = at + 2 + before_count * 2
+    let glyphs = u16_at(data, input_at).to_u64()
+    let count = if glyphs == 0 { 0 } else { glyphs - 1 }
+    let after_at = input_at + 2 + count * 2
+    let after_count = u16_at(data, after_at).to_u64()
+    let records = after_at + 2 + after_count * 2
+    let record_count = u16_at(data, records).to_u64()
+    if records + 2 + record_count * 4 > data.len() { return r }
+    r.before = Pattern { how, at: at + 2, count: before_count, base: before }
+    r.input = Pattern { how, at: input_at + 2, count, base: input }
+    r.after = Pattern { how, at: after_at + 2, count: after_count, base: after }
+    r.records = records + 2
+    r.record_count = record_count
+    r
+}
+
+priv fn coverage_rule(data: [u8], s: Subtable) -> Rule {
+    let chained = s.a != 0
+    let r = empty_rule(chained)
+    if !chained {
+        let count = u16_at(data, s.at + 2).to_u64()
+        let records = s.at + 6 + count * 2
+        let record_count = u16_at(data, s.at + 4).to_u64()
+        if count == 0 || records + record_count * 4 > data.len() { return r }
+        r.input = Pattern { how: .Coverages, at: s.at + 8, count: count - 1, base: s.at }
+        r.records = records
+        r.record_count = record_count
+        return r
+    }
+    let before_count = u16_at(data, s.at + 2).to_u64()
+    let input_at = s.at + 4 + before_count * 2
+    let count = u16_at(data, input_at).to_u64()
+    let after_at = input_at + 2 + count * 2
+    let after_count = u16_at(data, after_at).to_u64()
+    let records = after_at + 2 + after_count * 2
+    let record_count = u16_at(data, records).to_u64()
+    if count == 0 || records + 2 + record_count * 4 > data.len() { return r }
+    r.before = Pattern { how: .Coverages, at: s.at + 4, count: before_count, base: s.at }
+    r.input = Pattern { how: .Coverages, at: input_at + 4, count: count - 1, base: s.at }
+    r.after = Pattern { how: .Coverages, at: after_at + 2, count: after_count, base: s.at }
+    r.records = records + 2
+    r.record_count = record_count
+    r
+}
+
+priv fn apply_coverage_rule(l: Layout, d: Gdef, mut c: Apply, mut b: Buffer, s: Subtable) -> bool {
+    apply_rule(l, d, mut c, mut b, coverage_rule(l.data, s))
+}
+
+priv fn apply_rule(l: Layout, d: Gdef, mut c: Apply, mut b: Buffer, r: Rule) -> bool {
+    let end = match_input(l.data, d, mut c, b, r.input).0
+    if end == NOWHERE { return false }
+    if r.chained {
+        let after = match_after(l.data, d, mut c, b, r.after, end)
+        if after == NOWHERE { return false }
+        let start = match_before(l.data, d, mut c, b, r.before)
+        if start == NOWHERE { return false }
+        unsafe_to_break_out(mut b, start, after)
+    } else {
+        unsafe_to_break(mut b, b.at, end)
+    }
+    apply_records(l, d, mut c, mut b, r, end)
+    true
+}
+
+/// Applies the lookups of a rule to the glyphs that it matched, and goes to their end.
+priv fn apply_records(l: Layout, d: Gdef, mut c: Apply, mut b: Buffer, r: Rule, match_end: u64) {
+    let count = r.input.count + 1
+    // From here on, places are counted from the start of the output.
+    let written = backtrack_len(b)
+    let base = c.base
+    for j in 0..count { c.places[base + j] = c.places[base + j] + written - b.at }
+    let end = (written + match_end - b.at).to_i64()
+    for i in 0..r.record_count {
+        if !b.ok { break }
+        let record = r.records + i * 4
+        let place = u16_at(l.data, record).to_u64()
+        if place >= count { continue }
+        let len_before = backtrack_len(b) + lookahead_len(b)
+        let target = c.places[base + place]
+        if target >= len_before { continue }
+        if !move_to(mut b, target) || b.ops <= 0 { break }
+        c.base = base + count
+        let applied = apply_nested(l, d, mut c, mut b, u16_at(l.data, record + 2))
+        c.base = base
+        if !applied { continue }
+        let delta = (backtrack_len(b) + lookahead_len(b)).to_i64() - len_before.to_i64()
+        if delta == 0 { continue }
+        // The lookup changed how many glyphs there are. New ones are taken to be right after its place, and missing ones
+        // to be those that came next.
+        end += delta
+        let least = c.places[base + place].to_i64()
+        if end < least {
+            delta += least - end
+            end = least
+        }
+        let next = place + 1
+        if delta > 0 {
+            if delta.to_u64() + count > MAX_CONTEXT { break }
+            set_place(mut c, count + delta.to_u64(), 0)
+        } else {
+            delta = std.num.max(delta, next.to_i64() - count.to_i64())
+            next += (0 - delta).to_u64()
+        }
+        // Moves the places from `next` on by `delta`.
+        let moved = (next.to_i64() + delta).to_u64()
+        if delta > 0 {
+            let j = count
+            while j > next {
+                j -= 1
+                c.places[base + moved + j - next] = c.places[base + j]
+            }
+        } else {
+            for j in next..count { c.places[base + moved + j - next] = c.places[base + j] }
+        }
+        count = (count.to_i64() + delta).to_u64()
+        for j in place + 1..moved { c.places[base + j] = c.places[base + j - 1] + 1 }
+        for j in moved..count {
+            c.places[base + j] = std.num.max(c.places[base + j].to_i64() + delta, 0).to_u64()
+        }
+    }
+    if end >= 0 { let _ = move_to(mut b, end.to_u64()) }
+}
+
+priv fn apply_nested(l: Layout, d: Gdef, mut c: Apply, mut b: Buffer, index: u32) -> bool {
+    if c.depth >= MAX_NESTING || !spend(mut b, 1) {
+        b.ok = false
+        return false
+    }
+    if index.to_u64() >= l.lookups.len() { return false }
+    let flags = c.flags
+    let lookup = l.lookups[index.to_u64()]
+    c.depth += 1
+    c.flags = lookup.flags
+    set_matchers(mut c)
+    let applied = apply_subtables(l, d, mut c, mut b, lookup)
+    c.depth -= 1
+    c.flags = flags
+    set_matchers(mut c)
+    applied
+}
+
+// --- Whether a lookup would do something ---
+
+/// Whether a substitution would change exactly these glyphs. With `alone`, rules that look around don't count.
+priv fn would_apply(l: Layout, lookup: Lookup, glyphs: [u32], alone: bool) -> bool {
+    if glyphs.len() == 0 || !digest_has(lookup.digest, glyphs[0]) { return false }
+    for i in lookup.first..lookup.end {
+        let s = l.subtables[i]
+        if !digest_has(s.digest, glyphs[0]) { continue }
+        // As in HarfBuzz, rules by class and by coverage don't ask whether the first glyph is covered.
+        let index = coverage_of(l.data, s.coverage, glyphs[0])
+        if index == NOT_COVERED && s.kind != .ClassRules && s.kind != .CoverageRule { continue }
+        let applies = match s.kind {
+            .Ligature => ligature_would_apply(l.data, s, index, glyphs)
+            .GlyphRules => rules_would_apply(l.data, s, index, glyphs, alone)
+            .ClassRules => {
+                let input = offset16(l.data, s.at, s.at + if s.a == 0 { 4 } else { 6 })
+                rules_would_apply(l.data, s, class_of(l.data, input, glyphs[0]).to_u64(), glyphs, alone)
+            }
+            .CoverageRule => rule_would_apply(l.data, coverage_rule(l.data, s), glyphs, alone)
+            _ => glyphs.len() == 1
+        }
+        if applies { return true }
+    }
+    false
+}
+
+priv fn rule_would_apply(data: [u8], r: Rule, glyphs: [u32], alone: bool) -> bool {
+    if alone && (r.before.count > 0 || r.after.count > 0) { return false }
+    if glyphs.len() != r.input.count + 1 { return false }
+    for i in 0..r.input.count {
+        if !fits_pattern(data, r.input, i, glyphs[i + 1]) { return false }
+    }
+    true
+}
+
+priv fn rules_would_apply(data: [u8], s: Subtable, index: u64, glyphs: [u32], alone: bool) -> bool {
+    let chained = s.a != 0
+    let by_class = s.kind == .ClassRules
+    let sets = s.at + if !by_class { 4 } else if chained { 10 } else { 6 }
+    if index >= u16_at(data, sets).to_u64() { return false }
+    let set = offset16(data, s.at, sets + 2 + index * 2)
+    if set == 0 { return false }
+    let how: PatternKind = if by_class { .Classes } else { .Glyphs }
+    let input = if !by_class { 0 } else { offset16(data, s.at, s.at + if chained { 6 } else { 4 }) }
+    for i in 0..u16_at(data, set).to_u64() {
+        let rule = offset16(data, set, set + 2 + i * 2)
+        if rule == 0 { continue }
+        let r = if chained { read_chained_rule(data, rule, how, 0, input, 0) } else { read_rule(data, rule, how, input) }
+        if r.records != 0 && rule_would_apply(data, r, glyphs, alone) { return true }
+    }
+    false
+}

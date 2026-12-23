@@ -1,0 +1,211 @@
+/// Shaping with fonts of this computer, for which Rust wrote what `harfrust` makes of many texts. Nothing is compared where
+/// that wasn't done: see `crates/cowork-office/src/blood_interop/shaping.rs`.
+namespace drawing_shaping
+
+/// A font as Rust took it apart.
+priv struct TestFont {
+    cmap: Vec<u32> = []
+    variants: Vec<u32> = []
+    wide: Vec<u32> = []
+    size: Vec<u32> = []
+}
+
+pub impl Glyphs for TestFont {
+    fn glyph(f: TestFont, c: u32) -> u32 {
+        let (low, high) = (0u64, f.cmap.len() / 2)
+        while low < high {
+            let middle = (low + high) / 2
+            let found = f.cmap[middle * 2]
+            if found == c { return f.cmap[middle * 2 + 1] }
+            if found < c { low = middle + 1 } else { high = middle }
+        }
+        0
+    }
+
+    fn variant(f: TestFont, c: u32, selector: u32) -> u32 {
+        for i in 0..f.variants.len() / 3 {
+            if f.variants[i * 3] == c && f.variants[i * 3 + 1] == selector { return f.variants[i * 3 + 2] }
+        }
+        0
+    }
+
+    fn advance(f: TestFont, glyph: u32) -> i32 {
+        if glyph.to_u64() < f.wide.len() { signed32(f.wide[glyph.to_u64()]) } else { 0 }
+    }
+
+    fn extents(f: TestFont, glyph: u32) -> Option<Extents> {
+        let at = glyph.to_u64() * 5
+        if at + 5 > f.size.len() || f.size[at] == 0 { return .None }
+        .Some(Extents {
+            x_bearing: signed32(f.size[at + 1]),
+            y_bearing: signed32(f.size[at + 2]),
+            width: signed32(f.size[at + 3]),
+            height: signed32(f.size[at + 4]),
+        })
+    }
+}
+
+priv fn numbers_of(data: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(data.len() / 4)
+    for i in 0..data.len() / 4 { out.push(u32_at(data, i * 4)) }
+    out
+}
+
+priv fn read_test_font(data: [u8]) -> (Tables, TestFont) {
+    let (t, f) = (Tables {}, TestFont {})
+    let at: u64 = 0
+    while at + 8 <= data.len() {
+        let tag = u32_at(data, at)
+        let part = data[at + 8..at + 8 + u32_at(data, at + 4).to_u64()]
+        at += 8 + part.len()
+        if tag == tag_of("GSUB") { t.gsub = part.to_vec() }
+        if tag == tag_of("GPOS") { t.gpos = part.to_vec() }
+        if tag == tag_of("GDEF") { t.gdef = part.to_vec() }
+        if tag == tag_of("kern") { t.kern = part.to_vec() }
+        if tag == tag_of("morx") { t.morx = part.to_vec() }
+        if tag == tag_of("kerx") { t.kerx = part.to_vec() }
+        if tag == tag_of("ankr") { t.ankr = part.to_vec() }
+        if tag == tag_of("feat") { t.feat = part.to_vec() }
+        if tag == tag_of("trak") { t.trak = part.to_vec() }
+        if tag == tag_of("STAT") { t.has_stat = true }
+        if tag == tag_of("unit") { t.units_per_em = u32_at(part, 0) }
+        if tag == tag_of("axis") {
+            for n in numbers_of(part) { t.coords.push(signed32(n)) }
+        }
+        if tag == tag_of("cmap") { f.cmap = numbers_of(part) }
+        if tag == tag_of("vari") { f.variants = numbers_of(part) }
+        if tag == tag_of("wide") { f.wide = numbers_of(part) }
+        if tag == tag_of("size") { f.size = numbers_of(part) }
+    }
+    (t, f)
+}
+
+priv fn shaped_text(shaped: Shaped) -> str {
+    let out = std.bytes.Bytes.new()
+    if !shaped.ok { out.push_byte('!') }
+    for i in 0..shaped.glyphs.len() {
+        let g = shaped.glyphs[i]
+        if i > 0 { out.push_byte(' ') }
+        out.push_u64(g.glyph.to_u64())
+        if g.unsafe_to_break { out.push_byte('*') }
+        out.push_byte(':')
+        out.push_u64(g.cluster.to_u64())
+        for n in [g.x_advance, g.x_offset, g.y_offset] {
+            out.push_byte(':')
+            out.push_i64(n.to_i64())
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "not a text" }
+}
+
+/// Shapes the text of a line of the cases. Gives nothing if that comes out as in Rust.
+priv fn wrong_shape(mut face: Face, font: TestFont, line: str) -> str {
+    let parts = line.split("\t")
+    let how = parts[0]
+    let options = ShapeOptions {}
+    if how.contains("l") { options.features.push(feature("liga", 0)) }
+    if how.contains("k") { options.features.push(feature("kern", 0)) }
+    let made = shaped_text(shape_text(mut face, font, text_of(parts[1]), how.starts_with("r"), options))
+    if made == parts[2] { "" } else { "\n$how ${parts[1]}\n  made   $made\n  wanted ${parts[2]}" }
+}
+
+/// Shapes the text of every line of the cases, and gives the first few that differ.
+priv fn wrong_shapes(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let (tables, font) = read_test_font(std.sys.Fs.read("$MORE$name.font")?)
+    let face = read_face(move tables)
+    let shown = ""
+    let (count, wrong) = (0u64, 0u64)
+    for line in std.sys.Fs.read_text("$MORE$name.txt")?.split("\n") {
+        if line.is_empty() { continue }
+        count += 1
+        let one = wrong_shape(mut face, font, line)
+        if one.is_empty() { continue }
+        wrong += 1
+        if wrong < 4 { shown.push(one) }
+    }
+    if wrong == 0 { "" } else { "\n$name: $wrong of $count differ$shown" }
+}
+
+/// The same for fonts that are in the text with their cases, each on a line of its own.
+priv fn wrong_made_fonts(cases: str) -> str {
+    let (face, font) = (read_face(Tables {}), TestFont {})
+    let (name, shown) = ("", "")
+    let (count, wrong) = (0u64, 0u64)
+    for line in cases.split("\n") {
+        if line.is_empty() { continue }
+        if line.starts_with("font\t") {
+            let parts = line.split("\t")
+            name = parts[1].clone()
+            let (tables, next) = read_test_font(bytes_of(parts[2]))
+            font = move next
+            face = read_face(move tables)
+            continue
+        }
+        count += 1
+        let one = wrong_shape(mut face, font, line)
+        if one.is_empty() { continue }
+        wrong += 1
+        if wrong < 6 { shown.push("\n$name$one") }
+    }
+    if wrong == 0 { "" } else { "\n$wrong of $count differ$shown" }
+}
+
+priv fn bytes_of(digits: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(digits.len() / 2)
+    for i in 0..digits.len() / 2 { out.push(digit_of(digits.byte(i * 2)) * 16 + digit_of(digits.byte(i * 2 + 1))) }
+    out
+}
+
+priv fn digit_of(c: u8) -> u8 { if c <= '9' { c - '0' } else { c - 'a' + 10 } }
+
+test "texts are shaped as in Rust with fonts made for that" {
+    provide { std.sys.Host } { assert wrong_made_fonts(office_fixtures.text("interop/shaping/fonts.txt")?) == "" }
+}
+
+priv fn wrong_wide_fonts(part: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = "${MORE}made-$part.txt"
+    if std.sys.Fs.exists(path)? { wrong_made_fonts(std.sys.Fs.read_text(path)?) } else { "" }
+}
+
+test "texts are shaped as in Rust with far more made fonts" {
+    provide { std.sys.Host } { assert wrong_wide_fonts(0)? == "" }
+}
+
+test "texts are shaped as in Rust with far more made fonts, second part" {
+    provide { std.sys.Host } { assert wrong_wide_fonts(1)? == "" }
+}
+
+test "texts are shaped as in Rust with far more made fonts, third part" {
+    provide { std.sys.Host } { assert wrong_wide_fonts(2)? == "" }
+}
+
+test "texts are shaped as in Rust with far more made fonts, fourth part" {
+    provide { std.sys.Host } { assert wrong_wide_fonts(3)? == "" }
+}
+
+priv fn wrong_fonts(part: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists("${MORE}fonts.txt")? { return "" }
+    let out = ""
+    let i: u64 = 0
+    for name in std.sys.Fs.read_text("${MORE}fonts.txt")?.split("\n") {
+        i += 1
+        if !name.is_empty() && i % 4 == part { out.push(wrong_shapes(name)?) }
+    }
+    out
+}
+
+test "texts are shaped as in Rust with fonts of this computer" {
+    provide { std.sys.Host } { assert wrong_fonts(0)? == "" }
+}
+
+test "texts are shaped as in Rust with fonts of this computer, second part" {
+    provide { std.sys.Host } { assert wrong_fonts(1)? == "" }
+}
+
+test "texts are shaped as in Rust with fonts of this computer, third part" {
+    provide { std.sys.Host } { assert wrong_fonts(2)? == "" }
+}
+
+test "texts are shaped as in Rust with fonts of this computer, fourth part" {
+    provide { std.sys.Host } { assert wrong_fonts(3)? == "" }
+}

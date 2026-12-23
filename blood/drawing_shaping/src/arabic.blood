@@ -1,0 +1,473 @@
+// Arabic, Syriac and the other scripts whose letters join: every letter gets the form for its place in the word.
+
+namespace drawing_shaping
+
+// What a letter becomes, in `GlyphInfo.extra`. The first seven are the features of `ARABIC_FEATURES`.
+priv const FORM_ISOL: u8 = 0
+priv const FORM_FINA: u8 = 1
+priv const FORM_FIN2: u8 = 2
+priv const FORM_FIN3: u8 = 3
+priv const FORM_MEDI: u8 = 4
+priv const FORM_MED2: u8 = 5
+priv const FORM_INIT: u8 = 6
+priv const FORM_NONE: u8 = 7
+/// A piece of a mark that is stretched over a word, and one that is repeated for that.
+priv const STRETCH_FIXED: u8 = 8
+priv const STRETCH_REPEATED: u8 = 9
+
+priv const ARABIC_FEATURES: [str; 7] = ["isol", "fina", "fin2", "fin3", "medi", "med2", "init"]
+
+/// By state and kind of letter: the form of the letter before, the form of this one, and the next state.
+priv const JOINING_STATES: [[(u8, u8, u8); 6]; 7] = [
+    // After something that doesn't join.
+    [(7, 7, 0), (7, 0, 2), (7, 0, 1), (7, 0, 2), (7, 0, 1), (7, 0, 6)],
+    // After a letter that only joins the one before it.
+    [(7, 7, 0), (7, 0, 2), (7, 0, 1), (7, 0, 2), (7, 2, 5), (7, 0, 6)],
+    // After a letter that stands alone so far, and one at the end of what it joined.
+    [(7, 7, 0), (7, 0, 2), (6, 1, 1), (6, 1, 3), (6, 1, 4), (6, 1, 6)],
+    [(7, 7, 0), (7, 0, 2), (4, 1, 1), (4, 1, 3), (4, 1, 4), (4, 1, 6)],
+    // After alaph.
+    [(7, 7, 0), (7, 0, 2), (5, 0, 1), (5, 0, 2), (5, 2, 5), (5, 0, 6)],
+    [(7, 7, 0), (7, 0, 2), (0, 0, 1), (0, 0, 2), (0, 2, 5), (0, 0, 6)],
+    // After dalath or rish.
+    [(7, 7, 0), (7, 0, 2), (7, 0, 1), (7, 0, 2), (7, 3, 5), (7, 0, 6)],
+]
+
+priv struct ArabicPlan {
+    /// The masks of the features, and 0 for no form.
+    masks: Vec<u32> = []
+    has_stretch: bool = false
+    /// Forms and ligatures by their characters, for fonts that have no features for them.
+    has_fallback: bool = false
+    fallback: Layout = Layout {}
+    fallback_masks: Vec<u32> = []
+}
+
+/// Whether a feature is only for Syriac.
+priv fn is_syriac_form(name: str) -> bool { name.ends_with("2") || name.ends_with("3") }
+
+priv fn arabic_features(f: Face, mut p: Planner) {
+    let arabic = p.script == SCRIPT_ARABIC
+    enable_feature(mut p, tag_of("stch"), 0)
+    add_pause(mut p, .ArabicStretch)
+    enable_feature(mut p, tag_of("ccmp"), F_MANUAL_ZWJ)
+    enable_feature(mut p, tag_of("locl"), F_MANUAL_ZWJ)
+    add_pause(mut p, .Nothing)
+    for name in ARABIC_FEATURES {
+        let flags = if arabic && !is_syriac_form(name) { F_HAS_FALLBACK } else { 0 }
+        add_feature(mut p, tag_of(name), F_MANUAL_ZWJ | flags, 1)
+        add_pause(mut p, .Nothing)
+    }
+    add_pause(mut p, .Nothing)
+    // Here, a joiner also keeps letters from becoming a ligature.
+    enable_feature(mut p, tag_of("rlig"), F_MANUAL_ZWJ | F_HAS_FALLBACK)
+    if arabic { add_pause(mut p, .ArabicFallback) }
+    enable_feature(mut p, tag_of("calt"), F_MANUAL_ZWJ)
+    let rclt = tag_of("rclt")
+    if find_feature(f.gsub, p.gsub, rclt) == NONE16 && find_feature(f.gpos, p.gpos, rclt) == NONE16 { add_pause(mut p, .Nothing) }
+    for name in ["liga", "clig", "mset"] { enable_feature(mut p, tag_of(name), F_MANUAL_ZWJ) }
+}
+
+priv fn prepare_joining(mut p: Plan) {
+    for name in ARABIC_FEATURES { p.arabic.masks.push(one_mask(p, tag_of(name))) }
+    p.arabic.masks.push(0)
+    p.arabic.has_stretch = one_mask(p, tag_of("stch")) != 0
+}
+
+priv fn prepare_arabic<G: Glyphs>(g: G, mut p: Plan) {
+    prepare_joining(mut p)
+    if p.script != SCRIPT_ARABIC { return }
+    for name in ARABIC_FEATURES {
+        if !is_syriac_form(name) && !needs_fallback(p, tag_of(name)) { return }
+    }
+    p.arabic.has_fallback = true
+    build_fallback(g, mut p)
+}
+
+// --- Joining ---
+
+@inline
+priv fn joining_of(g: GlyphInfo) -> u8 {
+    let kind = joining_type(g.glyph)
+    if kind != 7 { return kind }
+    let category = category_of(g)
+    if category == GC_NONSPACING_MARK || category == GC_ENCLOSING_MARK || category == GC_FORMAT { 6 } else { 0 }
+}
+
+priv fn join_letters(mut b: Buffer) {
+    let before = NOWHERE
+    let state: u8 = 0
+    for i in 0..b.len {
+        let kind = joining_of(b.info[i])
+        if kind == 6 {
+            b.info[i].extra = FORM_NONE
+            continue
+        }
+        let (form_before, form, next) = JOINING_STATES[state.to_u64()][kind.to_u64()]
+        if form_before != FORM_NONE && before != NOWHERE {
+            b.info[before].extra = form_before
+            unsafe_to_break(mut b, before, i + 1)
+        }
+        b.info[i].extra = form
+        before = i
+        state = next
+    }
+}
+
+/// Gives the letters of a script that joins the masks of their forms.
+priv fn mask_joined(p: Plan, mut b: Buffer) {
+    join_letters(mut b)
+    if p.script == SCRIPT_MONGOLIAN {
+        // A variation selector goes along with its letter.
+        for i in 1..std.num.max(b.len, 1) {
+            let c = b.info[i].glyph
+            if (c >= 0x180b && c <= 0x180d) || c == 0x180f { b.info[i].extra = b.info[i - 1].extra }
+        }
+    }
+    for i in 0..b.len { b.info[i].mask |= p.arabic.masks[b.info[i].extra.to_u64()] }
+}
+
+// --- Marks ---
+
+/// Marks that belong closer to the letter than others of their class (UTR #53).
+priv fn is_modifier_mark(c: u32) -> bool {
+    c is 0x654 | 0x655 | 0x658 | 0x6dc | 0x6e3 | 0x6e7 | 0x6e8 | 0x8ca | 0x8cb | 0x8cd | 0x8ce | 0x8cf | 0x8d3 | 0x8f3
+}
+
+priv fn order_arabic_marks(mut b: Buffer, from: u64, end: u64) {
+    let start = from
+    let i = from
+    for class in [CLASS_BELOW, CLASS_ABOVE] {
+        while i < end && combining_class(b.info[i]) < class { i += 1 }
+        if i == end { return }
+        if combining_class(b.info[i]) > class { continue }
+        let j = i
+        while j < end && combining_class(b.info[j]) == class && is_modifier_mark(b.info[j].glyph) { j += 1 }
+        if i == j { continue }
+        merge_clusters(mut b, start, j)
+        for k in i..j {
+            let to = start + k - i
+            let g = b.info[k]
+            let at = k
+            while at > to {
+                b.info[at] = b.info[at - 1]
+                at -= 1
+            }
+            // Smaller than the other classes, so that the marks are still in order.
+            set_combining_class(mut g, if class == CLASS_BELOW { 25 } else { 26 })
+            b.info[to] = g
+        }
+        start += j - i
+        i = j
+    }
+}
+
+// --- Marks that stretch ---
+
+/// Notes the pieces that a mark was taken apart into.
+priv fn note_stretch(p: Plan, mut b: Buffer) {
+    if !p.arabic.has_stretch { return }
+    for i in 0..b.len {
+        let g = b.info[i]
+        if !is_multiplied(g) { continue }
+        b.info[i].extra = if lig_comp(g) % 2 != 0 { STRETCH_REPEATED } else { STRETCH_FIXED }
+        b.seen |= SEEN_BY_SHAPER
+    }
+}
+
+@inline
+priv fn is_stretched(g: GlyphInfo) -> bool { g.extra >= STRETCH_FIXED }
+
+/// Whether a glyph belongs to the word that a mark is stretched over.
+priv fn is_in_word(g: GlyphInfo) -> bool {
+    let category = category_of(g)
+    is_ignorable(g) || category is 2 | 3 | 6 | 7 | 10 | 11 | 12 | 13 | 14 | 15 | 23 | 24 | 25 | 26
+}
+
+/// How the pieces of one mark fill the word before it.
+@derive(Copy)
+priv struct Stretch {
+    /// Where the word, and the pieces after it, begin and end.
+    word: u64
+    start: u64
+    end: u64
+    copies: u64
+    repeated: u64
+    overlap: i32
+    left: i32
+}
+
+priv fn measure_stretch<G: Glyphs>(g: G, b: Buffer, end: u64) -> Stretch {
+    let fixed: i32 = 0
+    let repeating: i32 = 0
+    let total: i32 = 0
+    let s = Stretch { word: 0, start: end, end, copies: 0, repeated: 0, overlap: 0, left: 0 }
+    while s.start > 0 && is_stretched(b.info[s.start - 1]) {
+        s.start -= 1
+        let piece = b.info[s.start]
+        let width = g.advance(piece.glyph)
+        if piece.extra == STRETCH_FIXED {
+            fixed = add32(fixed, width)
+        } else {
+            repeating = add32(repeating, width)
+            s.repeated += 1
+        }
+    }
+    s.word = s.start
+    while s.word > 0 && !is_stretched(b.info[s.word - 1]) && is_in_word(b.info[s.word - 1]) {
+        s.word -= 1
+        total = add32(total, b.pos[s.word].x_advance)
+    }
+    s.left = sub32(total, fixed)
+    if s.left > repeating && repeating > 0 { s.copies = (s.left / repeating - 1).to_u64() }
+    let missing = s.left.to_i64() - repeating.to_i64() * (s.copies.to_i64() + 1)
+    if missing > 0 && s.repeated > 0 {
+        // One more, and all a bit closer together.
+        s.copies += 1
+        let excess = (s.copies.to_i64() + 1) * repeating.to_i64() - s.left.to_i64()
+        if excess > 0 {
+            s.overlap = clamp32(excess / (s.copies.to_i64() * s.repeated.to_i64()))
+            s.left = 0
+        }
+    }
+    s
+}
+
+priv fn stretch_marks<G: Glyphs>(g: G, mut b: Buffer) {
+    if b.seen & SEEN_BY_SHAPER == 0 { return }
+    let rtl = b.rtl
+    if !rtl {
+        let all = b.len
+        reverse_infos(mut b, 0, all)
+    }
+    let extra: u64 = 0
+    let i = b.len
+    while i > 0 {
+        if !is_stretched(b.info[i - 1]) {
+            i -= 1
+            continue
+        }
+        let s = measure_stretch(g, b, i)
+        extra += s.copies * s.repeated
+        i = s.start
+    }
+    let count = b.len + extra
+    if fits(mut b, count) { copy_pieces(g, mut b, extra, rtl) }
+    if !rtl {
+        let all = b.len
+        reverse_infos(mut b, 0, all)
+    }
+}
+
+priv fn copy_pieces<G: Glyphs>(g: G, mut b: Buffer, extra: u64, rtl: bool) {
+    let len = b.len
+    for _ in b.info.len()..std.num.max(b.info.len(), len + extra) { b.info.push(GlyphInfo {}) }
+    for _ in b.pos.len()..std.num.max(b.pos.len(), len + extra) { b.pos.push(GlyphPosition {}) }
+    let i = len
+    let j = len + extra
+    while i > 0 {
+        if !is_stretched(b.info[i - 1]) {
+            i -= 1
+            j -= 1
+            b.info[j] = b.info[i]
+            b.pos[j] = b.pos[i]
+            continue
+        }
+        let s = measure_stretch(g, b, i)
+        unsafe_to_break(mut b, s.word, s.end)
+        let x = s.left / 2
+        let k = s.end
+        while k > s.start {
+            k -= 1
+            let piece = b.info[k]
+            let place = b.pos[k]
+            let width = g.advance(piece.glyph)
+            let times = if piece.extra == STRETCH_REPEATED { s.copies + 1 } else { 1 }
+            place.x_advance = 0
+            for n in 0..times {
+                let closer: i32 = if n > 0 { s.overlap } else { 0 }
+                if rtl { x = add32(sub32(x, width), closer) }
+                place.x_offset = x
+                j -= 1
+                b.info[j] = piece
+                b.pos[j] = place
+                if !rtl { x = sub32(add32(x, width), closer) }
+            }
+        }
+        i = s.start
+    }
+    b.len = len + extra
+}
+
+// --- Fonts without features ---
+
+priv fn put16(mut data: Vec<u8>, value: u64) {
+    data.push(((value >> 8) & 0xff).to_u8())
+    data.push((value & 0xff).to_u8())
+}
+
+priv fn set16(mut data: Vec<u8>, at: u64, value: u64) {
+    data[at] = ((value >> 8) & 0xff).to_u8()
+    data[at + 1] = (value & 0xff).to_u8()
+}
+
+/// Glyphs that become another one.
+@derive(Copy)
+priv struct Joined {
+    first: u32
+    second: u32 = 0
+    third: u32 = 0
+    made: u32
+}
+
+/// Writes the lookups of a font that has the forms and ligatures as characters, or the glyphs of Windows-1256.
+priv fn build_fallback<G: Glyphs>(g: G, mut p: Plan) {
+    let lookups: Vec<Vec<u8>> = []
+    let masks: Vec<u32> = []
+    for (name, form) in [("init", 1u64), ("medi", 2u64), ("fina", 3u64), ("isol", 4u64)] {
+        let found: Vec<Joined> = []
+        for row in ARABIC_FORMS {
+            let one = small_glyph(g, row[0])
+            let made = small_glyph(g, row[form])
+            if one != 0 && made != 0 && one != made { found.push(Joined { first: one, made }) }
+        }
+        add_fallback(mut lookups, mut masks, mut found, one_mask(p, tag_of(name)), 8)
+    }
+    let rlig = one_mask(p, tag_of("rlig"))
+    let three = joined_glyphs(g, ARABIC_THREE)
+    add_fallback(mut lookups, mut masks, mut three, rlig, 8)
+    let two = joined_glyphs(g, ARABIC_TWO)
+    add_fallback(mut lookups, mut masks, mut two, rlig, 8)
+    let marks = joined_glyphs(g, ARABIC_MARKS)
+    add_fallback(mut lookups, mut masks, mut marks, rlig, 0)
+    if lookups.len() == 0 && has_windows_glyphs(g) {
+        let alef = joined_pairs(WIN1256_LAM_ALEF)
+        add_fallback(mut lookups, mut masks, mut alef, rlig, 8)
+        let init = changed_glyphs(WIN1256_INIT)
+        add_fallback(mut lookups, mut masks, mut init, one_mask(p, tag_of("init")), 8)
+        let medi = changed_glyphs(WIN1256_MEDI)
+        add_fallback(mut lookups, mut masks, mut medi, one_mask(p, tag_of("medi")), 8)
+        let fina = changed_glyphs(WIN1256_FINA)
+        add_fallback(mut lookups, mut masks, mut fina, one_mask(p, tag_of("fina")), 8)
+        let shadda = joined_pairs(WIN1256_SHADDA)
+        add_fallback(mut lookups, mut masks, mut shadda, rlig, 0)
+    }
+    if lookups.len() == 0 { return }
+    // A table with these lookups and nothing else.
+    let data: Vec<u8> = [0, 1, 0, 0, 0, 0, 0, 0, 0, 10]
+    put16(mut data, lookups.len())
+    let place = 2 + lookups.len() * 2
+    for lookup in lookups {
+        put16(mut data, place)
+        place += lookup.len()
+    }
+    for lookup in lookups {
+        for byte in lookup { data.push(byte) }
+    }
+    p.arabic.fallback = read_layout(data, false, [])
+    p.arabic.fallback_masks = masks
+}
+
+priv fn small_glyph<G: Glyphs>(g: G, c: u16) -> u32 {
+    let glyph = if c == 0 { 0 } else { g.glyph(c.to_u32()) }
+    if glyph > 0xffff { 0 } else { glyph }
+}
+
+priv fn joined_glyphs<G: Glyphs>(g: G, rows: [[u16; 4]]) -> Vec<Joined> {
+    let found: Vec<Joined> = []
+    for row in rows {
+        let j = Joined {
+            first: small_glyph(g, row[0]),
+            second: small_glyph(g, row[1]),
+            third: small_glyph(g, row[2]),
+            made: small_glyph(g, row[3]),
+        }
+        if j.first != 0 && j.second != 0 && j.made != 0 && (row[2] == 0 || j.third != 0) { found.push(j) }
+    }
+    found
+}
+
+priv fn has_windows_glyphs<G: Glyphs>(g: G) -> bool {
+    g.glyph(0x627) == 199 && g.glyph(0x644) == 225 && g.glyph(0x649) == 236 && g.glyph(0x64a) == 237 && g.glyph(0x652) == 250
+}
+
+priv fn joined_pairs(rows: [[u16; 3]]) -> Vec<Joined> {
+    let found: Vec<Joined> = []
+    for row in rows { found.push(Joined { first: row[0].to_u32(), second: row[1].to_u32(), made: row[2].to_u32() }) }
+    found
+}
+
+priv fn changed_glyphs(rows: [[u16; 2]]) -> Vec<Joined> {
+    let found: Vec<Joined> = []
+    for row in rows { found.push(Joined { first: row[0].to_u32(), made: row[1].to_u32() }) }
+    found
+}
+
+/// Writes one lookup as GSUB has it.
+priv fn add_fallback(mut lookups: Vec<Vec<u8>>, mut masks: Vec<u32>, mut found: Vec<Joined>, mask: u32, flags: u64) {
+    if mask == 0 || found.len() == 0 { return }
+    // Keeps the order of those that start with the same glyph.
+    for i in 1..found.len() {
+        let j = i
+        while j > 0 && found[j - 1].first > found[j].first {
+            let kept = found[j]
+            found[j] = found[j - 1]
+            found[j - 1] = kept
+            j -= 1
+        }
+    }
+    let single = found[0].second == 0
+    let data: Vec<u8> = []
+    for value in [if single { 1u64 } else { 4u64 }, flags, 1u64, 8u64] { put16(mut data, value) }
+    if single {
+        for value in [2u64, 6 + found.len() * 2, found.len()] { put16(mut data, value) }
+        for j in found { put16(mut data, j.made.to_u64()) }
+        put16(mut data, 1)
+        put16(mut data, found.len())
+        for j in found { put16(mut data, j.first.to_u64()) }
+    } else {
+        write_ligatures(mut data, found)
+    }
+    lookups.push(data)
+    masks.push(mask)
+}
+
+priv fn write_ligatures(mut data: Vec<u8>, found: [Joined]) {
+    let firsts: Vec<u32> = []
+    for j in found {
+        if firsts.len() == 0 || firsts[firsts.len() - 1] != j.first { firsts.push(j.first) }
+    }
+    let base = data.len()
+    for value in [1u64, 6 + firsts.len() * 2, firsts.len()] { put16(mut data, value) }
+    let sets = data.len()
+    for _ in 0..firsts.len() { put16(mut data, 0) }
+    put16(mut data, 1)
+    put16(mut data, firsts.len())
+    for first in firsts { put16(mut data, first.to_u64()) }
+    for i in 0..firsts.len() {
+        let set = data.len()
+        set16(mut data, sets + i * 2, set - base)
+        let count: u64 = 0
+        for j in found { if j.first == firsts[i] { count += 1 } }
+        put16(mut data, count)
+        for _ in 0..count { put16(mut data, 0) }
+        let k: u64 = 0
+        for j in found {
+            if j.first != firsts[i] { continue }
+            set16(mut data, set + 2 + k * 2, data.len() - set)
+            k += 1
+            put16(mut data, j.made.to_u64())
+            put16(mut data, if j.third != 0 { 3 } else { 2 })
+            put16(mut data, j.second.to_u64())
+            if j.third != 0 { put16(mut data, j.third.to_u64()) }
+        }
+    }
+}
+
+priv fn apply_fallback(d: Gdef, p: Plan, mut b: Buffer) {
+    let c = Apply { gpos: false }
+    for i in 0..p.arabic.fallback.lookups.len() {
+        c.mask = p.arabic.fallback_masks[i]
+        apply_lookup(p.arabic.fallback, d, mut c, mut b, p.arabic.fallback.lookups[i])
+    }
+}

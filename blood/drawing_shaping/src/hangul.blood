@@ -1,0 +1,161 @@
+// Hangul: whole syllables where the font has them, or else their letters with the forms for their places.
+
+namespace drawing_shaping
+
+priv fn hangul_features(mut p: Planner) {
+    for name in ["ljmo", "vjmo", "tjmo"] { add_feature(mut p, tag_of(name), 0, 1) }
+}
+
+/// The masks for a letter in the first, second and third place, and the one for `calt`.
+priv fn prepare_hangul(mut p: Plan) {
+    p.masks = [0]
+    for name in ["ljmo", "vjmo", "tjmo", "calt"] { p.masks.push(one_mask(p, tag_of(name))) }
+}
+
+@inline
+priv fn is_hangul_l(c: u32) -> bool { (c >= 0x1100 && c <= 0x115f) || (c >= 0xa960 && c <= 0xa97c) }
+
+@inline
+priv fn is_hangul_v(c: u32) -> bool { (c >= 0x1160 && c <= 0x11a7) || (c >= 0xd7b0 && c <= 0xd7c6) }
+
+@inline
+priv fn is_hangul_t(c: u32) -> bool { (c >= 0x11a8 && c <= 0x11ff) || (c >= 0xd7cb && c <= 0xd7fb) }
+
+/// A last letter that whole syllables can have.
+@inline
+priv fn is_joining_t(c: u32) -> bool { c > HANGUL_T && c < HANGUL_T + 28 }
+
+priv fn has_no_width<G: Glyphs>(g: G, c: u32) -> bool {
+    let glyph = g.glyph(c)
+    glyph != 0 && g.advance(glyph) == 0
+}
+
+/// Passes the next letter and notes its place in the syllable.
+priv fn pass_jamo(mut b: Buffer, place: u8) {
+    b.info[b.at].extra = place
+    next_glyph(mut b)
+}
+
+priv fn prepare_hangul_text<G: Glyphs>(g: G, mut b: Buffer) {
+    clear_output(mut b)
+    // The syllable that was just written, if there is one.
+    let (start, end) = (0u64, 0u64)
+    while b.at < b.len && b.ok {
+        let c = b.info[b.at].glyph
+        if c == 0x302e || c == 0x302f {
+            place_hangul_tone(g, mut b, start, end)
+            start = b.out_len
+            end = b.out_len
+            continue
+        }
+        start = b.out_len
+        let left = b.len - b.at
+        if is_hangul_l(c) && left > 1 && is_hangul_v(b.info[b.at + 1].glyph) {
+            end = start + pass_letters(g, mut b, c, start)
+            continue
+        }
+        if c >= HANGUL_S && c < HANGUL_S + 11172 {
+            let length = pass_syllable(g, mut b, c, start)
+            if length > 0 {
+                end = start + length
+                continue
+            }
+        }
+        next_glyph(mut b)
+    }
+    sync(mut b)
+}
+
+/// A tone mark goes before its syllable, unless it has no width.
+priv fn place_hangul_tone<G: Glyphs>(g: G, mut b: Buffer, start: u64, end: u64) {
+    let c = b.info[b.at].glyph
+    let flat = has_no_width(g, c)
+    if start < end && end == b.out_len {
+        let at = b.at
+        unsafe_to_break_out(mut b, start, at)
+        next_glyph(mut b)
+        if !flat && b.ok {
+            merge_out_clusters(mut b, start, end + 1)
+            rotate_out(mut b, start, end)
+        }
+        return
+    }
+    if g.glyph(0x25cc) == 0 {
+        next_glyph(mut b)
+    } else if flat {
+        replace_glyphs(mut b, 1, [0x25cc, c])
+    } else {
+        replace_glyphs(mut b, 1, [c, 0x25cc])
+    }
+}
+
+/// Two or three letters. Gives how many glyphs they became.
+priv fn pass_letters<G: Glyphs>(g: G, mut b: Buffer, c: u32, start: u64) -> u64 {
+    let v = b.info[b.at + 1].glyph
+    let t: u32 = 0
+    if b.at + 2 < b.len && is_hangul_t(b.info[b.at + 2].glyph) { t = b.info[b.at + 2].glyph }
+    let count: u64 = if t != 0 { 3 } else { 2 }
+    let at = b.at
+    unsafe_to_break(mut b, at, at + count)
+    let joins = c < HANGUL_L + 19 && v >= HANGUL_V && v < HANGUL_V + 21 && (t == 0 || is_joining_t(t))
+    if joins {
+        let whole = HANGUL_S + ((c - HANGUL_L) * 21 + v - HANGUL_V) * 28 + if t != 0 { t - HANGUL_T } else { 0 }
+        if g.glyph(whole) != 0 {
+            replace_glyphs(mut b, count, [whole])
+            return 1
+        }
+    }
+    pass_jamo(mut b, 1)
+    pass_jamo(mut b, 2)
+    if t != 0 { pass_jamo(mut b, 3) }
+    if b.ok { merge_out_clusters(mut b, start, start + count) }
+    count
+}
+
+/// A whole syllable, and a last letter after it. Gives how many glyphs they became, or 0 if nothing was done.
+priv fn pass_syllable<G: Glyphs>(g: G, mut b: Buffer, c: u32, start: u64) -> u64 {
+    let has_glyph = g.glyph(c) != 0
+    let index = c - HANGUL_S
+    let last = index % 28
+    let next = if b.at + 1 < b.len { b.info[b.at + 1].glyph } else { 0 }
+    if last == 0 && is_joining_t(next) {
+        let whole = c + next - HANGUL_T
+        if g.glyph(whole) != 0 {
+            replace_glyphs(mut b, 2, [whole])
+            return 1
+        }
+        let at = b.at
+        unsafe_to_break(mut b, at, at + 2)
+    }
+    if !has_glyph || (last == 0 && is_hangul_t(next)) {
+        let letters: [u32; 3] = [HANGUL_L + index / 588, HANGUL_V + index % 588 / 28, HANGUL_T + last]
+        if g.glyph(letters[0]) != 0 && g.glyph(letters[1]) != 0 && (last == 0 || g.glyph(letters[2]) != 0) {
+            let count: u64 = if last != 0 { 3 } else { 2 }
+            replace_glyphs(mut b, 1, letters[0..count])
+            if has_glyph && last == 0 {
+                next_glyph(mut b)
+                count += 1
+            }
+            if !b.ok { return count }
+            for i in 0..count {
+                let letter = out_info(b, start + i)
+                letter.extra = (i + 1).to_u8()
+                put_out(mut b, start + i, letter)
+            }
+            merge_out_clusters(mut b, start, start + count)
+            return count
+        }
+    }
+    if !has_glyph { return 0 }
+    next_glyph(mut b)
+    1
+}
+
+priv fn mask_hangul(p: Plan, mut b: Buffer) {
+    for i in 0..b.len {
+        let c = b.info[i].glyph
+        b.info[i].mask |= p.masks[b.info[i].extra.to_u64()]
+        // Some fonts have rules for single letters there that aren't meant for this.
+        if is_hangul_l(c) || is_hangul_v(c) || is_hangul_t(c) { b.info[i].mask = b.info[i].mask & ~p.masks[4] }
+    }
+}

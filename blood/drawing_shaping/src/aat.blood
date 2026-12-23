@@ -1,0 +1,1020 @@
+// The tables of Apple's fonts: `morx` for glyphs, and `kerx`, `kern`, `ankr` and `trak` for their places.
+//
+// Most subtables are state machines. A machine goes from glyph to glyph; the class of a glyph and the state choose an entry,
+// which says what to do there and what the next state is.
+
+namespace drawing_shaping
+
+priv const DELETED_GLYPH: u32 = 0xffff
+priv const CLASS_END: u32 = 0
+priv const CLASS_OUTSIDE: u32 = 1
+priv const CLASS_DELETED: u32 = 2
+priv const NO_VALUE: u32 = 0xffffffff
+priv const MACHINE_STACK: u64 = 8
+
+priv struct Aat {
+    has_morx: bool = false
+    has_kerx: bool = false
+    has_trak: bool = false
+    morx: Vec<u8> = []
+    chains: Vec<Chain> = []
+    morphs: Vec<AatTable> = []
+    kerx: Vec<u8> = []
+    kerns: Vec<AatTable> = []
+    ankr: Vec<u8> = []
+    feat: Vec<u8> = []
+    /// What `trak` adds to every glyph.
+    track: i32 = 0
+}
+
+@derive(Copy)
+priv struct Chain {
+    flags: u32
+    features: u64
+    count: u64
+    /// Where the subtables of the next chain begin.
+    end: u64
+}
+
+@derive(Copy, Eq)
+priv enum Does {
+    Nothing
+    Rearrange
+    Context
+    Ligate
+    Replace
+    Insert
+    /// Machines of `kern`, and two kinds of `kerx`.
+    KernOld
+    KernList
+    KernAttach
+    /// The formats of `kerx` for pairs.
+    Pairs
+    PairClasses
+    PairIndices
+}
+
+@derive(Copy)
+priv struct Machine {
+    does: Does = .Nothing
+    /// The machines of `kern` have smaller tables than the newer ones.
+    old: bool = false
+    start: u64 = 0
+    end: u64 = 0
+    classes: u64 = 0
+    class_table: u64 = 0
+    states: u64 = 0
+    entries: u64 = 0
+    entry_size: u64 = 4
+}
+
+priv struct AatTable {
+    machine: Machine
+    coverage: u32
+    flags: u32
+    tuples: u32 = 0
+    a: u64 = 0
+    b: u64 = 0
+    c: u64 = 0
+    digest: Digest = Digest {}
+}
+
+@derive(Copy)
+priv struct Step {
+    found: bool = false
+    next: i64 = 0
+    flags: u32 = 0
+    a: u32 = 0
+    b: u32 = 0
+}
+
+// --- Lookup tables ---
+
+/// A value of 2 or 4 bytes, or `NO_VALUE` behind the end.
+@inline
+priv fn sized_at(data: [u8], at: u64, size: u64, end: u64) -> u32 {
+    if at + size > end { return NO_VALUE }
+    if size == 2 { u16_at(data, at) } else if size == 1 { data[at].to_u32() } else { u32_at(data, at) }
+}
+
+/// The last of the segments that begin at or before a glyph, for a list sorted by the number at `key`.
+priv fn segment_of(data: [u8], first: u64, count: u64, size: u64, key: u64, glyph: u32) -> u64 {
+    let (low, high) = (0u64, count)
+    while low < high {
+        let middle = (low + high) / 2
+        if u16_at(data, first + middle * size + key) <= glyph { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { NOWHERE } else { first + (low - 1) * size }
+}
+
+/// What a lookup table has for a glyph, or `NO_VALUE`.
+priv fn lookup_value(data: [u8], table: u64, end: u64, glyph: u32, size: u64) -> u32 {
+    if glyph > 0xffff || table >= end || table + 6 > end { return NO_VALUE }
+    let index = glyph.to_u64()
+    match u16_at(data, table) {
+        0 => sized_at(data, table + 2 + index * size, size, end)
+        2 => {
+            let count = u16_at(data, table + 4).to_u64()
+            if table + 12 + count * (4 + size) > end { return NO_VALUE }
+            let at = segment_of(data, table + 12, count, 4 + size, 2, glyph)
+            if at == NOWHERE || glyph > u16_at(data, at) { NO_VALUE } else { sized_at(data, at + 4, size, end) }
+        }
+        4 => {
+            let count = u16_at(data, table + 4).to_u64()
+            if table + 12 + count * 6 > end { return NO_VALUE }
+            let at = segment_of(data, table + 12, count, 6, 2, glyph)
+            if at == NOWHERE || glyph > u16_at(data, at) { return NO_VALUE }
+            let first = u16_at(data, at + 2)
+            sized_at(data, table + u16_at(data, at + 4).to_u64() + (glyph - first).to_u64() * size, size, end)
+        }
+        6 => {
+            let count = u16_at(data, table + 4).to_u64()
+            if table + 12 + count * (2 + size) > end { return NO_VALUE }
+            let at = segment_of(data, table + 12, count, 2 + size, 0, glyph)
+            if at == NOWHERE || glyph != u16_at(data, at) { NO_VALUE } else { sized_at(data, at + 2, size, end) }
+        }
+        8 => {
+            let first = u16_at(data, table + 2)
+            if glyph < first || glyph - first >= u16_at(data, table + 4) { return NO_VALUE }
+            sized_at(data, table + 6 + (glyph - first).to_u64() * 2, 2, end)
+        }
+        10 => {
+            let unit = u16_at(data, table + 2).to_u64()
+            let first = u16_at(data, table + 4)
+            if glyph < first || glyph - first >= u16_at(data, table + 6) || !(unit is 1 | 2 | 4) { return NO_VALUE }
+            let value = sized_at(data, table + 8 + (glyph - first).to_u64() * unit, unit, end)
+            if size == 2 && value != NO_VALUE { value & 0xffff } else { value }
+        }
+        _ => NO_VALUE
+    }
+}
+
+// --- Machines ---
+
+/// The class of a glyph, or `NO_VALUE` if the font doesn't say.
+@inline
+priv fn known_class(data: [u8], m: Machine, glyph: u32) -> u32 {
+    if glyph == DELETED_GLYPH { return CLASS_DELETED }
+    if !m.old { return lookup_value(data, m.class_table, m.end, glyph, 2) }
+    let first = u16_at(data, m.class_table)
+    if glyph < first || glyph - first >= u16_at(data, m.class_table + 2) { return NO_VALUE }
+    sized_at(data, m.class_table + 4 + (glyph - first).to_u64(), 1, m.end)
+}
+
+@inline
+priv fn machine_class(data: [u8], m: Machine, glyph: u32) -> u32 {
+    let class = known_class(data, m, glyph)
+    if class == NO_VALUE { CLASS_OUTSIDE } else { class }
+}
+
+priv fn step_of(data: [u8], m: Machine, state: i64, class: u32) -> Step {
+    let column = if class.to_u64() >= m.classes { CLASS_OUTSIDE.to_i64() } else { class.to_i64() }
+    let cell = state * m.classes.to_i64() + column
+    let entry: u64 = 0
+    if m.old {
+        let at = m.states.to_i64() + cell
+        if at < m.start.to_i64() || at >= m.end.to_i64() { return Step {} }
+        entry = m.entries + data[at.to_u64()].to_u64() * m.entry_size
+    } else {
+        if cell < 0 { return Step {} }
+        let at = m.states + cell.to_u64() * 2
+        if at + 2 > m.end { return Step {} }
+        entry = m.entries + u16_at(data, at).to_u64() * m.entry_size
+    }
+    if entry + m.entry_size > m.end { return Step {} }
+    let next = u16_at(data, entry).to_i64()
+    // The older machines have the place of the row instead of its number.
+    if m.old {
+        next = (next - (m.states - m.start).to_i64()) / m.classes.to_i64()
+        if next < 0 { return Step {} }
+    }
+    Step {
+        found: true,
+        next,
+        flags: u16_at(data, entry + 2),
+        a: if m.entry_size > 4 { u16_at(data, entry + 4) } else { 0 },
+        b: if m.entry_size > 6 { u16_at(data, entry + 6) } else { 0 },
+    }
+}
+
+@inline
+priv fn advances(s: Step) -> bool { s.flags & 0x4000 == 0 }
+
+/// Whether an entry changes anything.
+@inline
+priv fn acts(m: Machine, s: Step) -> bool {
+    match m.does {
+        .Rearrange => s.flags & 0x0f != 0
+        .Context => s.a != 0xffff || s.b != 0xffff
+        .Ligate => s.flags & 0x2000 != 0
+        .Insert => s.flags & 0x03ff != 0 && (s.a != 0xffff || s.b != 0xffff)
+        .KernOld => s.flags & 0x3fff != 0
+        .KernList => s.a != 0xffff
+        .KernAttach => s.a != 0xffff
+        _ => false
+    }
+}
+
+/// Whether a machine does anything at a glyph of this class if nothing came before.
+priv fn starts(data: [u8], m: Machine, class: u32) -> bool {
+    if class.to_u64() >= m.classes { return false }
+    let s = step_of(data, m, 0, class)
+    s.found && (s.next != 0 || s.flags & 0x8000 != 0 || acts(m, s))
+}
+
+priv fn read_machine(data: [u8], start: u64, end: u64, does: Does) -> Machine {
+    if start + 16 > end { return Machine {} }
+    let m = Machine { does, start, end, classes: u32_at(data, start).to_u64() }
+    m.class_table = start + u32_at(data, start + 4).to_u64()
+    m.states = start + u32_at(data, start + 8).to_u64()
+    m.entries = start + u32_at(data, start + 12).to_u64()
+    m.entry_size = match does {
+        .Rearrange => 4
+        .Context => 8
+        .Insert => 8
+        _ => 6
+    }
+    if m.class_table >= end || m.states > end || m.entries > end { Machine {} } else { m }
+}
+
+priv fn read_kern_machine(data: [u8], start: u64, end: u64) -> Machine {
+    if start + 10 > end { return Machine {} }
+    let m = Machine { does: .KernOld, old: true, start, end, classes: u16_at(data, start).to_u64() }
+    m.class_table = start + u16_at(data, start + 2).to_u64()
+    m.states = start + u16_at(data, start + 4).to_u64()
+    m.entries = start + u16_at(data, start + 6).to_u64()
+    if m.classes == 0 || m.class_table + 4 > end || m.states > end || m.entries > end { Machine {} } else { m }
+}
+
+/// The glyphs where a machine can begin to do something, or that a table replaces.
+priv fn table_digest(data: [u8], m: Machine) -> Digest {
+    let d = Digest {}
+    if m.does == .Nothing || m.class_table >= m.end { return d }
+    let classed = m.does != .Replace
+    let table = m.class_table
+    // Ranges can share what they point to, so the size of the table doesn't limit the work.
+    let budget = (m.end - table).to_i64() * 2
+    if classed && starts(data, m, CLASS_DELETED) { digest_add(mut d, DELETED_GLYPH) }
+    let (first, last) = (0u32, 0xffffu32)
+    if m.old {
+        first = u16_at(data, table)
+        last = first + u16_at(data, table + 2)
+    } else {
+        let format = u16_at(data, table)
+        if format is 2 | 4 | 6 {
+            let size: u64 = if format == 6 { 4 } else { 6 }
+            for i in 0..u16_at(data, table + 4).to_u64() {
+                let at = table + 12 + i * size
+                if at + size > m.end { break }
+                let (from, to) = (u16_at(data, at), u16_at(data, at))
+                if format != 6 { from = u16_at(data, at + 2) }
+                if from == DELETED_GLYPH || to < from { continue }
+                if format != 4 || !classed {
+                    let class = u16_at(data, at + size - 2)
+                    if !classed || starts(data, m, class) { digest_add_range(mut d, from, to) }
+                    continue
+                }
+                budget -= (to - from).to_i64() + 1
+                if budget < 0 { return full_digest() }
+                for glyph in from..to + 1 {
+                    let class = known_class(data, m, glyph)
+                    if class != NO_VALUE && starts(data, m, class) { digest_add(mut d, glyph) }
+                }
+            }
+            return d
+        }
+        if format == 0 { last = std.num.min((m.end - table) / 2, 0xffff).to_u32() }
+        if format == 8 {
+            first = u16_at(data, table + 2)
+            last = first + u16_at(data, table + 4)
+        }
+        if format == 10 {
+            first = u16_at(data, table + 4)
+            last = first + u16_at(data, table + 6)
+        }
+    }
+    // Every glyph has at least a byte.
+    let room = std.num.min(m.end - table, 0xffff).to_u32()
+    for glyph in first..std.num.max(first, std.num.min(std.num.min(last, first + room), 0xffff)) {
+        let class = known_class(data, m, glyph)
+        if class != NO_VALUE && (!classed || starts(data, m, class)) { digest_add(mut d, glyph) }
+    }
+    d
+}
+
+priv fn full_digest() -> Digest { Digest { a: std.u64.MAX, b: std.u64.MAX, c: std.u64.MAX } }
+
+/// Whether any glyph of a text sets a machine in motion.
+priv fn meets(data: [u8], m: Machine, digest: Digest, b: Buffer) -> bool {
+    if !digests_meet(digest, b.digest) { return false }
+    for i in 0..b.len {
+        let glyph = b.info[i].glyph
+        if !digest_has(digest, glyph) { continue }
+        let class = known_class(data, m, glyph)
+        if class != NO_VALUE && (m.does == .Replace || starts(data, m, class)) { return true }
+    }
+    for glyph in b.gone {
+        if !digest_has(digest, glyph) { continue }
+        let class = known_class(data, m, glyph)
+        if class != NO_VALUE && (m.does == .Replace || starts(data, m, class)) { return true }
+    }
+    false
+}
+
+/// What a machine remembers on its way.
+priv struct Memory {
+    turned: bool
+    mark: u64 = 0
+    marked: bool = false
+    end: u64 = 0
+    depth: u64 = 0
+    stack: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    places: Vec<u64> = []
+}
+
+priv fn run_machine(f: Face, p: Plan, data: [u8], t: AatTable, cross: bool, turned: bool, mut b: Buffer) {
+    let m = t.machine
+    if !charge(mut b, b.len) { return }
+    let writes = m.does == .Ligate || m.does == .Insert
+    let kerns = m.does is .KernOld | .KernList | .KernAttach
+    let memory = Memory { turned }
+    if m.does == .Ligate { memory.places = Vec.with_capacity(16) }
+    if writes { clear_output(mut b) }
+    b.at = 0
+    let state: i64 = 0
+    let last = step_of(data, m, 0, CLASS_END)
+    let start_ends_safely = !last.found || !acts(m, last)
+    loop {
+        let class = if b.at < b.len { machine_class(data, m, b.info[b.at].glyph) } else { CLASS_END }
+        let s = step_of(data, m, state, class)
+        if !s.found { break }
+        let idle = state == 0 && start_ends_safely && !acts(m, s)
+        if b.at < b.len && backtrack_len(b) > 0 && !idle {
+            if !is_safe_before(data, m, state, class, s) {
+                let (from, to) = (backtrack_len(b) - 1, b.at + 1)
+                unsafe_to_break_out(mut b, from, to)
+            }
+        }
+        match m.does {
+            .Rearrange => rearrange(mut memory, s, mut b)
+            .Context => replace_in_context(f, data, t, mut memory, s, mut b)
+            .Ligate => ligate_apple(f, data, t, mut memory, s, mut b)
+            .Insert => insert_glyphs(f, data, t, mut memory, s, mut b)
+            .KernAttach => attach_by_kern(f, data, t, mut memory, s, mut b)
+            _ => kern_by_list(p, data, t, mut memory, s, cross, mut b)
+        }
+        state = s.next
+        // Kerning goes on after a limit was hit, as in Rust.
+        if b.at >= b.len || (!b.ok && !kerns) { break }
+        if advances(s) {
+            next_glyph(mut b)
+            if kerns { b.ops -= 1 }
+            // Nothing began, so there's nothing to end either.
+            if idle && s.next == 0 && b.at >= b.len { break }
+        } else {
+            // The old table counts first and asks then. What a machine that goes round in circles leaves depends on it.
+            let limit: i64 = if m.does == .KernOld { 1 } else { 0 }
+            if b.ops <= limit { next_glyph(mut b) }
+            b.ops -= 1
+        }
+    }
+    if writes { sync(mut b) }
+}
+
+/// Whether the text comes out the same if it's taken apart before this glyph.
+priv fn is_safe_before(data: [u8], m: Machine, state: i64, class: u32, s: Step) -> bool {
+    if acts(m, s) { return false }
+    if state != 0 && !(!advances(s) && s.next == 0) {
+        let fresh = step_of(data, m, 0, class)
+        if !fresh.found || acts(m, fresh) || fresh.next != s.next || advances(fresh) != advances(s) { return false }
+    }
+    let end = step_of(data, m, state, CLASS_END)
+    if end.found { !acts(m, end) } else { state < 64 }
+}
+
+// --- morx ---
+
+priv fn note_deleted(mut b: Buffer, mut g: GlyphInfo) {
+    set_category(mut g, GC_FORMAT)
+    g.unicode |= UNICODE_DELETED | UNICODE_HIDDEN
+    b.seen |= SEEN_BY_SHAPER
+}
+
+/// Gives a glyph of the text its new number and what goes with that.
+priv fn renamed(f: Face, mut b: Buffer, before: GlyphInfo, glyph: u32) -> GlyphInfo {
+    let g = before
+    if b.keeps_gone { b.gone.push(g.glyph) }
+    g.glyph = glyph
+    digest_add(mut b.digest, glyph)
+    if glyph == DELETED_GLYPH { note_deleted(mut b, mut g) }
+    if f.gdef.has_classes { g.props = glyph_props(f.gdef, glyph) }
+    g
+}
+
+priv fn rename(f: Face, mut b: Buffer, i: u64, glyph: u32) {
+    let g = renamed(f, mut b, b.info[i], glyph)
+    b.info[i] = g
+}
+
+/// The number of glyphs at the front that go to the back, and the other way. A 3 means two that also change places.
+priv const REARRANGED: [(u64, u64); 16] = [
+    (0, 0), (1, 0), (0, 1), (1, 1), (2, 0), (3, 0), (0, 2), (0, 3), (1, 2), (1, 3), (2, 1), (3, 1), (2, 2), (3, 2), (2, 3), (3, 3),
+]
+
+priv fn rearrange(mut m: Memory, s: Step, mut b: Buffer) {
+    if s.flags & 0x8000 != 0 { m.mark = b.at }
+    if s.flags & 0x2000 != 0 { m.end = std.num.min(b.at + 1, b.len) }
+    let verb = s.flags & 0x0f
+    if verb == 0 || m.mark >= m.end { return }
+    let (front, back) = REARRANGED[verb.to_u64()]
+    let left = std.num.min(front, 2)
+    let right = std.num.min(back, 2)
+    let count = m.end - m.mark
+    if count < left + right || count > MAX_CONTEXT { return }
+    merge_clusters(mut b, m.mark, std.num.min(b.at + 1, b.len))
+    merge_clusters(mut b, m.mark, m.end)
+    let old: Vec<GlyphInfo> = []
+    for i in m.mark..m.end { old.push(b.info[i]) }
+    for i in 0..count {
+        let from = if i < right {
+            count - right + (if back == 3 { 1 - i } else { i })
+        } else if i < count - left {
+            left + i - right
+        } else {
+            let k = i - (count - left)
+            if front == 3 { 1 - k } else { k }
+        }
+        b.info[m.mark + i] = old[from]
+    }
+}
+
+/// The glyph that a table of a contextual machine gives, or `NO_VALUE`.
+priv fn contextual_glyph(data: [u8], t: AatTable, index: u32, glyph: u32) -> u32 {
+    let at = t.a + index.to_u64() * 4
+    if index == 0xffff || at + 4 > t.machine.end { return NO_VALUE }
+    let offset = u32_at(data, at).to_u64()
+    if offset == 0 { NO_VALUE } else { lookup_value(data, t.a + offset, t.machine.end, glyph, 2) }
+}
+
+priv fn replace_in_context(f: Face, data: [u8], t: AatTable, mut m: Memory, s: Step, mut b: Buffer) {
+    if b.len == 0 || (b.at == b.len && !m.marked) { return }
+    if m.mark < b.len {
+        let made = contextual_glyph(data, t, s.a, b.info[m.mark].glyph)
+        if made != NO_VALUE {
+            let to = std.num.min(b.at + 1, b.len)
+            unsafe_to_break(mut b, m.mark, to)
+            rename(f, mut b, m.mark, made)
+        }
+    }
+    let i = std.num.min(b.at, b.len - 1)
+    let made = contextual_glyph(data, t, s.b, b.info[i].glyph)
+    if made != NO_VALUE { rename(f, mut b, i, made) }
+    if s.flags & 0x8000 != 0 {
+        m.marked = true
+        m.mark = b.at
+    }
+}
+
+priv fn replace_all(f: Face, data: [u8], t: AatTable, mut b: Buffer) {
+    for i in 0..b.len {
+        let made = lookup_value(data, t.machine.class_table, t.machine.end, b.info[i].glyph, 2)
+        if made != NO_VALUE { rename(f, mut b, i, made) }
+    }
+}
+
+/// Puts new glyphs before the one at the place. Says whether the font has them all.
+priv fn put_inserted(f: Face, data: [u8], t: AatTable, mut b: Buffer, first: u32, count: u64) -> bool {
+    for i in 0..count {
+        let at = t.a + (first.to_u64() + i) * 2
+        if at + 2 > t.machine.end { return false }
+        let glyph = u16_at(data, at)
+        if b.at < b.len {
+            // The glyph that is read next gets the class of the new one too, as in Rust.
+            let g = renamed(f, mut b, b.info[b.at], glyph)
+            g.glyph = b.info[b.at].glyph
+            b.info[b.at] = g
+            output_glyph(mut b, glyph)
+        } else if b.out_len > 0 {
+            let g = renamed(f, mut b, out_info(b, b.out_len - 1), glyph)
+            output_info(mut b, g)
+        }
+    }
+    true
+}
+
+priv fn insert_here(f: Face, data: [u8], t: AatTable, mut b: Buffer, first: u32, count: u64, before: bool) -> bool {
+    let after = b.at < b.len && !before
+    if after {
+        let g = b.info[b.at]
+        output_info(mut b, g)
+    }
+    if !put_inserted(f, data, t, mut b, first, count) { return false }
+    if after { b.at += 1 }
+    true
+}
+
+priv fn insert_glyphs(f: Face, data: [u8], t: AatTable, mut m: Memory, s: Step, mut b: Buffer) {
+    let here = b.out_len
+    if s.b != 0xffff {
+        let count = (s.flags & 0x1f).to_u64()
+        b.ops -= count.to_i64()
+        if b.ops <= 0 { return }
+        let end = b.out_len
+        if !move_to(mut b, m.mark) { return }
+        if !insert_here(f, data, t, mut b, s.b, count, s.flags & 0x0400 != 0) { return }
+        if !move_to(mut b, end + count) { return }
+        let to = std.num.min(b.at + 1, b.len)
+        unsafe_to_break_out(mut b, m.mark, to)
+    }
+    if s.flags & 0x8000 != 0 { m.mark = here }
+    if s.a == 0xffff { return }
+    let count = ((s.flags & 0x03e0) >> 5).to_u64()
+    b.ops -= count.to_i64()
+    if b.ops < 0 { return }
+    let end = b.out_len
+    if !insert_here(f, data, t, mut b, s.a, count, s.flags & 0x0800 != 0) { return }
+    // Without an advance, the new glyphs are read as well.
+    let _ = move_to(mut b, if advances(s) { end + count } else { end })
+}
+
+priv fn place_at(m: Memory, i: u64) -> u64 { m.places[i % MAX_CONTEXT] }
+
+priv fn ligate_apple(f: Face, data: [u8], t: AatTable, mut m: Memory, s: Step, mut b: Buffer) {
+    let end = t.machine.end
+    if s.flags & 0x8000 != 0 {
+        // Never the same glyph twice.
+        if m.depth != 0 && place_at(m, m.depth - 1) == b.out_len { m.depth -= 1 }
+        let slot = m.depth % MAX_CONTEXT
+        if slot < m.places.len() { m.places[slot] = b.out_len } else { m.places.push(b.out_len) }
+        m.depth += 1
+    }
+    if s.flags & 0x2000 == 0 || m.depth == 0 || b.at >= b.len { return }
+    let back = b.out_len
+    let action_at = t.a + s.a.to_u64() * 4
+    let cursor = m.depth
+    let ligature: u64 = 0
+    loop {
+        if cursor == 0 {
+            m.depth = 0
+            break
+        }
+        cursor -= 1
+        if !move_to(mut b, place_at(m, cursor)) { return }
+        if action_at + 4 > end || b.at >= b.len { break }
+        let action = u32_at(data, action_at)
+        action_at += 4
+        // The low 30 bits are a number with a sign.
+        let offset = (action & 0x3fffffff).to_i64()
+        if offset >= 0x20000000 { offset -= 0x40000000 }
+        let component = b.info[b.at].glyph.to_i64() + offset
+        if component < 0 { break }
+        let component_at = t.b + component.to_u64() * 2
+        if component_at + 2 > end { break }
+        ligature += u16_at(data, component_at).to_u64()
+        if action & 0xc0000000 != 0 {
+            let made_at = t.c + ligature * 2
+            if made_at + 2 > end { break }
+            rename_next(f, mut b, u16_at(data, made_at))
+            let after = place_at(m, m.depth - 1) + 1
+            while m.depth - 1 > cursor {
+                m.depth -= 1
+                if !move_to(mut b, place_at(m, m.depth)) { return }
+                if b.at < b.len { rename_next(f, mut b, DELETED_GLYPH) }
+            }
+            if !move_to(mut b, after) { return }
+            let to = b.out_len
+            merge_out_clusters(mut b, place_at(m, cursor), to)
+        }
+        if action & 0x80000000 != 0 { break }
+    }
+    let _ = move_to(mut b, back)
+}
+
+/// Writes the next glyph under another number.
+priv fn rename_next(f: Face, mut b: Buffer, glyph: u32) {
+    let g = renamed(f, mut b, b.info[b.at], glyph)
+    // A deleted glyph keeps its class.
+    if glyph == DELETED_GLYPH { g.props = b.info[b.at].props }
+    g.glyph = b.info[b.at].glyph
+    b.info[b.at] = g
+    replace_glyph(mut b, glyph)
+}
+
+priv fn read_morx(mut a: Aat, move data: Vec<u8>) {
+    if data.len() < 8 { return }
+    let at: u64 = 8
+    for _ in 0..u32_at(data, 4) {
+        if at + 16 > data.len() { break }
+        let length = u32_at(data, at + 4).to_u64()
+        let end = std.num.min(at + length, data.len())
+        let count = u32_at(data, at + 8).to_u64()
+        let place = at + 16 + count * 12
+        if length < 16 || place > end { break }
+        for _ in 0..u32_at(data, at + 12) {
+            if place + 12 > end { break }
+            let size = u32_at(data, place).to_u64()
+            if size < 12 { break }
+            a.morphs.push(read_morph(data, place, std.num.min(place + size, end)))
+            place += size
+        }
+        a.chains.push(Chain { flags: u32_at(data, at), features: at + 16, count, end: a.morphs.len() })
+        at += length
+    }
+    a.has_morx = true
+    a.morx = data
+}
+
+priv fn read_morph(data: [u8], at: u64, end: u64) -> AatTable {
+    let coverage = u32_at(data, at + 4)
+    let start = at + 12
+    let t = AatTable { machine: Machine {}, coverage, flags: u32_at(data, at + 8) }
+    match coverage & 0xff {
+        0 => t.machine = read_machine(data, start, end, .Rearrange)
+        1 => t.machine = read_machine(data, start, end, .Context)
+        2 => t.machine = read_machine(data, start, end, .Ligate)
+        4 => t.machine = Machine { does: .Replace, start, end, class_table: start }
+        5 => t.machine = read_machine(data, start, end, .Insert)
+        _ => {}
+    }
+    t.a = start + u32_at(data, start + 16).to_u64()
+    t.b = start + u32_at(data, start + 20).to_u64()
+    t.c = start + u32_at(data, start + 24).to_u64()
+    t.digest = table_digest(data, t.machine)
+    t
+}
+
+/// The settings that the wanted features stand for, as pairs of a type and a setting.
+priv fn chosen_settings(a: Aat, wanted: [Feature]) -> Vec<(u32, u32)> {
+    let chosen: Vec<(u32, u32, bool)> = []
+    for feature in wanted {
+        if feature.tag == tag_of("aalt") {
+            let known = feature_flags(a, 17)
+            if known != NO_VALUE { add_setting(mut chosen, 17, feature.value & 0xffff, true) }
+            continue
+        }
+        for row in AAT_FEATURES {
+            if row[0] != feature.tag { continue }
+            let known = feature_flags(a, row[1])
+            // Small capitals may be there under their old name.
+            if known == NO_VALUE && row[1] == 37 && row[2] == 1 { known = feature_flags(a, 3) }
+            if known != NO_VALUE { add_setting(mut chosen, row[1], if feature.value != 0 { row[2] } else { row[3] }, known & 0x8000 != 0) }
+        }
+    }
+    let settings: Vec<(u32, u32)> = []
+    for one in chosen { settings.push((one.0, one.1)) }
+    settings
+}
+
+/// Only the first setting counts of those that can't be on at the same time.
+priv fn add_setting(mut chosen: Vec<(u32, u32, bool)>, kind: u32, setting: u32, exclusive: bool) {
+    for other in chosen {
+        if other.0 == kind && (exclusive || other.1 >> 1 == setting >> 1) { return }
+    }
+    chosen.push((kind, setting, exclusive))
+}
+
+/// The flags that `feat` has for a type of feature with settings, or `NO_VALUE`.
+priv fn feature_flags(a: Aat, kind: u32) -> u32 {
+    if a.feat.len() < 12 { return NO_VALUE }
+    for i in 0..u16_at(a.feat, 4).to_u64() {
+        let at = 12 + i * 12
+        if at + 12 > a.feat.len() { break }
+        if u16_at(a.feat, at) == kind && u16_at(a.feat, at + 2) != 0 { return u16_at(a.feat, at + 8) }
+    }
+    NO_VALUE
+}
+
+/// The flags of every chain for the features of a plan.
+priv fn chain_flags(a: Aat, wanted: [Feature]) -> Vec<u32> {
+    let made: Vec<u32> = []
+    let settings = chosen_settings(a, wanted)
+    for chain in a.chains {
+        let flags = chain.flags
+        for i in 0..chain.count {
+            let at = chain.features + i * 12
+            let kind = u16_at(a.morx, at)
+            let setting = u16_at(a.morx, at + 2)
+            let on = false
+            for s in settings {
+                if s.0 == kind && s.1 == setting { on = true }
+                if kind == 3 && setting == 3 && s.0 == 37 && s.1 == 1 { on = true }
+            }
+            if on { flags = (flags & u32_at(a.morx, at + 8)) | u32_at(a.morx, at + 4) }
+        }
+        made.push(flags)
+    }
+    made
+}
+
+priv fn turn_buffer(mut b: Buffer, mut turned: bool) {
+    let all = b.len
+    reverse_infos(mut b, 0, all)
+    turned = !turned
+}
+
+priv fn apply_morx(f: Face, p: Plan, mut b: Buffer) {
+    update_digest(mut b)
+    // Rust remembers replaced glyphs only in longer texts. It shows in where text may be broken.
+    b.keeps_gone = b.len >= 4
+    b.gone.clear()
+    let turned = false
+    let first: u64 = 0
+    for i in 0..f.aat.chains.len() {
+        if turned { turn_buffer(mut b, mut turned) }
+        let end = f.aat.chains[i].end
+        for j in first..end {
+            let t = f.aat.morphs[j]
+            if t.flags & p.chain_flags[i] == 0 { continue }
+            if !charge(mut b, b.len) { break }
+            // Only for lines that run down.
+            if t.coverage & 0x20000000 == 0 && t.coverage & 0x80000000 != 0 { continue }
+            if t.machine.does == .Nothing || !meets(f.aat.morx, t.machine, t.digest, b) { continue }
+            let backwards = t.coverage & 0x40000000 != 0
+            let reverse = if t.coverage & 0x10000000 != 0 { backwards } else { backwards != b.rtl }
+            if reverse != turned { turn_buffer(mut b, mut turned) }
+            if t.machine.does == .Replace {
+                replace_all(f, f.aat.morx, t, mut b)
+            } else {
+                run_machine(f, p, f.aat.morx, t, false, turned, mut b)
+            }
+        }
+        first = end
+    }
+    if turned { turn_buffer(mut b, mut turned) }
+}
+
+// --- kerx ---
+
+priv fn read_kerx(mut a: Aat, move data: Vec<u8>) {
+    if data.len() < 8 { return }
+    let at: u64 = 8
+    for _ in 0..u32_at(data, 4) {
+        if at + 12 > data.len() { break }
+        let length = u32_at(data, at).to_u64()
+        if length < 12 { break }
+        let end = std.num.min(at + length, data.len())
+        let coverage = u32_at(data, at + 4)
+        let start = at + 12
+        let t = AatTable { machine: Machine {}, coverage, flags: 0, tuples: u32_at(data, at + 8) }
+        match coverage & 0xff {
+            0 => t.machine = Machine { does: .Pairs, start, end }
+            1 => t.machine = read_machine(data, start, end, .KernList)
+            2 => t.machine = Machine { does: .PairClasses, start, end }
+            4 => t.machine = read_machine(data, start, end, .KernAttach)
+            6 => t.machine = Machine { does: .PairIndices, start, end }
+            _ => {}
+        }
+        if t.machine.does == .KernList { t.a = start + u32_at(data, start + 16).to_u64() }
+        if t.machine.does is .KernList | .KernAttach { t.digest = table_digest(data, t.machine) } else { t.digest = full_digest() }
+        a.kerns.push(t)
+        at += length
+    }
+    a.has_kerx = true
+    a.kerx = data
+}
+
+/// A table that a `kerx` subtable points to. The offsets count from its header.
+priv fn kerx_table(data: [u8], t: AatTable, at: u64) -> u64 {
+    let offset = u32_at(data, t.machine.start + at).to_u64()
+    if offset < 12 { NOWHERE } else { std.num.min(t.machine.start + offset - 12, t.machine.end) }
+}
+
+priv fn first_pair(data: [u8], t: AatTable, key: u32) -> u64 {
+    let start = t.machine.start
+    let (low, high) = (0u64, std.num.min(u32_at(data, start).to_u64(), (t.machine.end - start) / 6))
+    while low < high {
+        let middle = (low + high) / 2
+        if u32_at(data, start + 16 + middle * 6) < key { low = middle + 1 } else { high = middle }
+    }
+    start + 16 + low * 6
+}
+
+/// Whether a table of pairs has the glyph on the left.
+priv fn has_left(data: [u8], t: AatTable, glyph: u32) -> bool {
+    let end = t.machine.end
+    if glyph > 0xffff || t.machine.start + 20 > end { return false }
+    match t.machine.does {
+        .Pairs => {
+            let at = first_pair(data, t, glyph << 16)
+            at + 6 <= end && u16_at(data, at) == glyph
+        }
+        .PairClasses => lookup_value(data, kerx_table(data, t, 4), end, glyph, 2) != NO_VALUE
+        .PairIndices => {
+            let size: u64 = if u32_at(data, t.machine.start) & 1 != 0 { 4 } else { 2 }
+            lookup_value(data, kerx_table(data, t, 8), end, glyph, size) != NO_VALUE
+        }
+        _ => false
+    }
+}
+
+priv fn kerx_of(data: [u8], t: AatTable, left: u32, right: u32) -> i32 {
+    let (start, end) = (t.machine.start, t.machine.end)
+    if left > 0xffff || right > 0xffff || start + 20 > end { return 0 }
+    let value: i32 = 0
+    match t.machine.does {
+        .Pairs => {
+            let at = first_pair(data, t, (left << 16) | right)
+            if at + 6 > end || u32_at(data, at) != (left << 16) | right { return 0 }
+            value = i16_at(data, at + 4)
+        }
+        .PairClasses => {
+            let first = lookup_value(data, kerx_table(data, t, 4), end, left, 2)
+            let second = lookup_value(data, kerx_table(data, t, 8), end, right, 2)
+            if first == NO_VALUE || second == NO_VALUE { return 0 }
+            let at = kerx_table(data, t, 12)
+            if at == NOWHERE { return 0 }
+            at += (first + second).to_u64() / 2 * 2
+            if at + 2 > end { return 0 }
+            value = i16_at(data, at)
+        }
+        _ => return kerx_by_index(data, t, left, right)
+    }
+    if t.tuples == 0 { return value }
+    // The first of the values for a font with variations.
+    if value < 0 || start + value.to_u64() + 2 > end { 0 } else { i16_at(data, start + value.to_u64()) }
+}
+
+priv fn kerx_by_index(data: [u8], t: AatTable, left: u32, right: u32) -> i32 {
+    let (start, end) = (t.machine.start, t.machine.end)
+    let size: u64 = if u32_at(data, start) & 1 != 0 { 4 } else { 2 }
+    let first = lookup_value(data, kerx_table(data, t, 8), end, left, size)
+    let second = lookup_value(data, kerx_table(data, t, 12), end, right, size)
+    let at = kerx_table(data, t, 16)
+    if first == NO_VALUE || second == NO_VALUE || at == NOWHERE { return 0 }
+    at += (first.to_u64() + second.to_u64()) * size
+    if at + size > end { return 0 }
+    let value = if size == 2 { i16_at(data, at) } else { signed32(u32_at(data, at)) }
+    if t.tuples == 0 { return value }
+    let vector = kerx_table(data, t, 20)
+    if value < 0 || vector == NOWHERE { return 0 }
+    vector += value.to_u64() / 2 * 2
+    if vector + 2 > end { 0 } else { i16_at(data, vector) }
+}
+
+/// Whether a subtable for horizontal text has anything for these glyphs.
+priv fn kerx_meets(data: [u8], t: AatTable, b: Buffer) -> bool {
+    if t.coverage & 0x80000000 != 0 || t.machine.does == .Nothing { return false }
+    if t.machine.does is .KernList | .KernAttach { return meets(data, t.machine, t.digest, b) }
+    for i in 0..b.len {
+        if has_left(data, t, b.info[i].glyph) { return true }
+    }
+    false
+}
+
+priv fn apply_kerx(f: Face, p: Plan, mut b: Buffer) {
+    update_digest(mut b)
+    let (turned, chained) = (false, false)
+    for i in 0..f.aat.kerns.len() {
+        if !charge(mut b, b.len) { break }
+        if !kerx_meets(f.aat.kerx, f.aat.kerns[i], b) { continue }
+        let machine = f.aat.kerns[i].machine.does is .KernList | .KernAttach
+        let cross = f.aat.kerns[i].coverage & 0x40000000 != 0
+        if cross && !chained {
+            chained = true
+            chain_all(mut b)
+        }
+        if b.rtl != turned { turn_buffer(mut b, mut turned) }
+        if machine {
+            run_machine(f, p, f.aat.kerx, f.aat.kerns[i], cross, turned, mut b)
+        } else if p.kern != 0 {
+            kern_pairs(f, p, mut b, cross, i, true)
+        }
+    }
+    if turned { turn_buffer(mut b, mut turned) }
+}
+
+/// Moves the glyphs on the stack by a list of values.
+priv fn kern_by_list(p: Plan, data: [u8], t: AatTable, mut m: Memory, s: Step, cross: bool, mut b: Buffer) {
+    let old = t.machine.old
+    if !old && s.flags & 0x2000 != 0 { m.depth = 0 }
+    if s.flags & 0x8000 != 0 {
+        if m.depth < MACHINE_STACK {
+            m.stack[m.depth] = b.at
+            m.depth += 1
+        } else {
+            m.depth = 0
+        }
+    }
+    if m.depth == 0 || !acts(t.machine, s) { return }
+    let at = if old { t.machine.start + (s.flags & 0x3fff).to_u64() } else { t.a + s.a.to_u64() * 2 }
+    let size = std.num.max(t.tuples.to_u64(), 1) * 2
+    let last = false
+    while !last && m.depth != 0 {
+        m.depth -= 1
+        let i = m.stack[m.depth]
+        let v: i32 = 0
+        if at + 2 <= t.machine.end { v = i16_at(data, at) } else if !old { return }
+        at += size
+        if i >= b.len { continue }
+        last = v & 1 != 0
+        v = v & ~1
+        let pos = b.pos[i]
+        if cross {
+            if v == -0x8000 {
+                pos.attach = 0
+                pos.chain = 0
+                pos.y_offset = 0
+            } else if pos.attach != 0 {
+                pos.y_offset = add32(pos.y_offset, v)
+                b.seen |= SEEN_ATTACHMENTS
+            }
+        } else if b.info[i].mask & p.kern != 0 {
+            pos.x_advance = add32(pos.x_advance, v)
+            pos.x_offset = add32(pos.x_offset, v)
+        }
+        b.pos[i] = pos
+    }
+}
+
+/// A point of a glyph from `ankr`.
+priv fn anchor_point(a: Aat, glyph: u32, index: u64) -> (i32, i32) {
+    let data = a.ankr.view_of()
+    if data.len() < 12 { return (0, 0) }
+    let offset = lookup_value(data, u32_at(data, 4).to_u64(), data.len(), glyph, 2)
+    if offset == NO_VALUE { return (0, 0) }
+    let table = u32_at(data, 8).to_u64() + offset.to_u64()
+    if table + 4 > data.len() || index >= u32_at(data, table).to_u64() { return (0, 0) }
+    let at = table + 4 + index * 4
+    (i16_at(data, at), i16_at(data, at + 2))
+}
+
+/// Hangs a glyph on the one that was marked.
+priv fn attach_by_kern(f: Face, data: [u8], t: AatTable, mut m: Memory, s: Step, mut b: Buffer) {
+    if m.marked && s.a != 0xffff && b.at < b.len {
+        let start = t.machine.start
+        let how = u32_at(data, start + 16)
+        let list = start + (how & 0xffffff).to_u64()
+        let pos = b.pos[b.at]
+        if how >> 30 == 1 && f.aat.ankr.len() > 0 {
+            let at = list + s.a.to_u64() * 4
+            if at + 4 > t.machine.end { return }
+            let mark = if m.mark < b.len { b.info[m.mark].glyph } else { NO_VALUE }
+            let to = anchor_point(f.aat, mark, u16_at(data, at).to_u64())
+            let from = anchor_point(f.aat, b.info[b.at].glyph, u16_at(data, at + 2).to_u64())
+            pos.x_offset = to.0 - from.0
+            pos.y_offset = to.1 - from.1
+        } else if how >> 30 == 2 {
+            let at = list + s.a.to_u64() * 8
+            if at + 8 > t.machine.end { return }
+            pos.x_offset = i16_at(data, at) - i16_at(data, at + 4)
+            pos.y_offset = i16_at(data, at + 2) - i16_at(data, at + 6)
+        }
+        pos.attach = ATTACH_MARK
+        let chain = (m.mark.to_i64() - b.at.to_i64()).to_i32()
+        pos.chain = if m.turned { 0 - chain } else { chain }
+        b.pos[b.at] = pos
+        b.seen |= SEEN_ATTACHMENTS
+    }
+    if s.flags & 0x8000 != 0 {
+        m.marked = true
+        m.mark = b.at
+    }
+}
+
+// --- trak ---
+
+/// What the table adds to a glyph of a text of 12 points, as nobody says how big the text will be.
+priv fn track_of(data: [u8]) -> i32 {
+    if data.len() < 12 { return 0 }
+    let table = u16_at(data, 6).to_u64()
+    if table == 0 || table + 8 > data.len() { return 0 }
+    let count = u16_at(data, table).to_u64()
+    let sizes = u16_at(data, table + 2).to_u64()
+    let size_at = u32_at(data, table + 4).to_u64()
+    if count == 0 || sizes == 0 || size_at + sizes * 4 > data.len() || table + 8 + count * 8 > data.len() { return 0 }
+    let (low, high) = (0u64, count - 1)
+    while low + 1 < count && signed32(u32_at(data, table + 8 + (low + 1) * 8)) <= 0 { low += 1 }
+    while high > 0 && signed32(u32_at(data, table + 8 + (high - 1) * 8)) >= 0 { high -= 1 }
+    let first = tracked(data, table + 8 + low * 8, size_at, sizes)
+    if low == high || count == 1 { return rounded(first) }
+    let from = fixed(data, table + 8 + low * 8)
+    let to = fixed(data, table + 8 + high * 8)
+    let part: f32 = if to == from { 0.0 } else { (0.0 - from) / (to - from) }
+    rounded(first + part * (tracked(data, table + 8 + high * 8, size_at, sizes) - first))
+}
+
+priv fn fixed(data: [u8], at: u64) -> f32 { signed32(u32_at(data, at)).to_f32() / 65536.0 }
+
+/// The value of one track for 12 points.
+priv fn tracked(data: [u8], entry: u64, sizes: u64, count: u64) -> f32 {
+    let values = u16_at(data, entry + 6).to_u64()
+    if values + count * 2 > data.len() { return 0.0 }
+    for i in 0..count {
+        let size = fixed(data, sizes + i * 4)
+        if size < 12.0 { continue }
+        let value = i16_at(data, values + i * 2).to_f32()
+        if i == 0 { return value }
+        let before = fixed(data, sizes + i * 4 - 4)
+        let last = i16_at(data, values + i * 2 - 2).to_f32()
+        return if size == before { (last + value) / 2.0 } else { last + (12.0 - before) / (size - before) * (value - last) }
+    }
+    i16_at(data, values + count * 2 - 2).to_f32()
+}
+
+priv fn apply_track(f: Face, mut b: Buffer) {
+    let start: u64 = 0
+    while start < b.len {
+        b.pos[start].x_advance = add32(b.pos[start].x_advance, f.aat.track)
+        start = grapheme_end(b, start)
+    }
+}

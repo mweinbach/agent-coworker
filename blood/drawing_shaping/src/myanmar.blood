@@ -1,0 +1,90 @@
+// Myanmar.
+
+namespace drawing_shaping
+
+priv fn myanmar_features(mut p: Planner) {
+    add_pause(mut p, .MyanmarSyllables)
+    for name in ["locl", "ccmp"] { enable_feature(mut p, tag_of(name), F_PER_SYLLABLE) }
+    add_pause(mut p, .MyanmarOrder)
+    for name in ["rphf", "pref", "blwf", "pstf"] {
+        enable_feature(mut p, tag_of(name), F_MANUAL_ZWJ | F_PER_SYLLABLE)
+        add_pause(mut p, .Nothing)
+    }
+    add_pause(mut p, .ClearSyllables)
+    for name in ["pres", "abvs", "blws", "psts"] { enable_feature(mut p, tag_of(name), F_MANUAL_ZWJ) }
+}
+
+priv fn order_myanmar<G: Glyphs>(g: G, mut b: Buffer) -> bool {
+    let added = add_circles(g, mut b, MYANMAR_MACHINE.broken, KIND_CIRCLE, NO_KIND, 0)
+    let start: u64 = 0
+    while start < b.len {
+        let end = syllable_end(b, start)
+        if syllable_kind(b, start) is 0 | 2 { order_myanmar_syllable(mut b, start, end) }
+        start = end
+    }
+    added
+}
+
+priv fn order_myanmar_syllable(mut b: Buffer, start: u64, end: u64) {
+    let first = start
+    if start + 3 <= end && b.info[start].category == KIND_RA && b.info[start + 1].category == KIND_ASAT
+        && b.info[start + 2].category == KIND_HALANT {
+        // A reph goes after the base.
+        first = start + 3
+    }
+    let base = for i in first..end {
+        if is_kind(b.info[i], CONSONANTS) { break i }
+    } else { start }
+    for i in start..end { b.info[i].extra = if i < first { AFTER_MAIN } else { BEFORE_BASE } }
+    let next = std.num.max(base, first)
+    if next < end {
+        b.info[next].extra = AT_BASE
+        next += 1
+    }
+    let place = AFTER_MAIN
+    for i in next..std.num.max(end, next) {
+        let kind = b.info[i].category
+        let own = place
+        if kind == KIND_MEDIAL_RA {
+            own = BEFORE_BASE
+        } else if kind == KIND_VOWEL_BEFORE {
+            own = VOWEL_BEFORE
+        } else if kind == KIND_SELECTOR {
+            own = b.info[i - 1].extra
+        } else if place == AFTER_MAIN && kind == KIND_VOWEL_BELOW {
+            place = BELOW_BASE
+            own = place
+        } else if place == BELOW_BASE && kind == KIND_VEDIC {
+            own = BEFORE_BELOW
+        } else if place == BELOW_BASE && kind != KIND_VOWEL_BELOW {
+            place = AFTER_BELOW
+            own = place
+        }
+        b.info[i].extra = own
+    }
+    for i in start + 1..end {
+        let own = b.info[i].extra
+        let j = i
+        while j > start && b.info[j - 1].extra > own { j -= 1 }
+        move_back(mut b, i, j)
+    }
+    turn_vowels(mut b, start, end, flag64(KIND_VOWEL_BEFORE))
+}
+
+/// Vowels before the letter come in the opposite order. What belongs to one of them stays behind it.
+priv fn turn_vowels(mut b: Buffer, start: u64, end: u64, vowels: u64) {
+    let (first, last) = (end, end)
+    for i in start..end {
+        if b.info[i].extra != VOWEL_BEFORE { continue }
+        if first == end { first = i }
+        last = i
+    }
+    if first >= last { return }
+    reverse_infos(mut b, first, last + 1)
+    let i = first
+    for j in first..last + 1 {
+        if flag64(b.info[j].category) & vowels == 0 { continue }
+        reverse_infos(mut b, i, j + 1)
+        i = j + 1
+    }
+}

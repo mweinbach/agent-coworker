@@ -1,0 +1,496 @@
+// From characters to glyphs and their places: what the package gives to others for shaping, and the order of the steps.
+
+namespace drawing_shaping
+
+/// The tables of a font that shaping needs, as they are in the file. What a font doesn't have stays empty.
+pub struct Tables {
+    pub gsub: Vec<u8> = []
+    pub gpos: Vec<u8> = []
+    pub gdef: Vec<u8> = []
+    pub kern: Vec<u8> = []
+    pub morx: Vec<u8> = []
+    pub kerx: Vec<u8> = []
+    pub ankr: Vec<u8> = []
+    pub feat: Vec<u8> = []
+    pub trak: Vec<u8> = []
+    /// Whether the font has a `STAT` table. Only then `trak` counts.
+    pub has_stat: bool = false
+    pub units_per_em: u32 = 1000
+    /// The place in the design space of a font with variations, one number for each axis with 14 bits after the point.
+    pub coords: Vec<i32> = []
+}
+
+/// What a font has for characters and glyphs, in units of the font.
+pub trait Glyphs {
+    /// The glyph of a character, or 0.
+    fn glyph(f: Self, c: u32) -> u32
+    /// The glyph of a character with a variation selector, or 0 if it has none of its own.
+    fn variant(f: Self, c: u32, selector: u32) -> u32
+    fn advance(f: Self, glyph: u32) -> i32
+    fn extents(f: Self, glyph: u32) -> Option<Extents>
+}
+
+/// The box around the outline of a glyph. The height goes down from the top, so it's negative.
+@derive(Copy)
+pub struct Extents {
+    pub x_bearing: i32
+    pub y_bearing: i32
+    pub width: i32
+    pub height: i32
+}
+
+/// A feature of OpenType for the whole text, such as `liga` with 0 for no ligatures.
+@derive(Copy, Eq)
+pub struct Feature {
+    pub tag: u32
+    pub value: u32
+}
+
+/// A feature by its four letters.
+pub fn feature(name: str, value: u32) -> Feature { Feature { tag: tag_of(name), value } }
+
+/// A font that is ready for shaping. Read it once and keep it, as it remembers how each kind of text is shaped.
+pub struct Face {
+    priv gsub: Layout
+    priv gpos: Layout
+    priv gdef: Gdef
+    priv kern: Kern
+    priv aat: Aat
+    priv units_per_em: u32
+    priv plans: Vec<Plan>
+}
+
+@derive(Copy)
+pub struct TextChar {
+    pub c: u32
+    /// The place of the character in the text, which is the cluster of its glyphs.
+    pub at: u32
+}
+
+pub struct ShapeOptions {
+    /// The script as a tag of ISO 15924, such as `Latn`, or 0 for that of the first character that has one.
+    pub script: u32 = 0
+    /// The language as a tag of OpenType, such as `TRK `, or 0.
+    pub language: u32 = 0
+    pub features: Vec<Feature> = []
+}
+
+@derive(Copy)
+pub struct ShapedGlyph {
+    pub glyph: u32
+    /// The place of the first character that the glyph belongs to.
+    pub cluster: u32
+    pub x_advance: i32
+    pub x_offset: i32
+    /// Up is positive.
+    pub y_offset: i32
+    /// Whether the text has to be shaped again if a line ends before this cluster.
+    pub unsafe_to_break: bool
+}
+
+pub struct Shaped {
+    /// From left to right.
+    pub glyphs: Vec<ShapedGlyph>
+    /// False if the font wanted too many steps or glyphs. The glyphs are then what there was at that time.
+    pub ok: bool
+}
+
+priv const MAX_PLANS: u64 = 64
+
+pub fn read_face(move t: Tables) -> Face {
+    let wrong_gdef = false
+    for row in WRONG_GDEF {
+        if t.gdef.len() == row[0].to_u64() && t.gsub.len() == row[1].to_u64() && t.gpos.len() == row[2].to_u64() { wrong_gdef = true }
+    }
+    if wrong_gdef { t.gdef = [] }
+    let aat = Aat { ankr: std.mem.take(mut t.ankr), feat: std.mem.take(mut t.feat) }
+    // A version of a font whose `morx` is known to be wrong.
+    let wrong_morx = t.morx.len() == 19892 && t.gsub.len() == 2794 && t.gdef.len() == 340
+    if !wrong_morx { read_morx(mut aat, std.mem.take(mut t.morx)) }
+    read_kerx(mut aat, std.mem.take(mut t.kerx))
+    if t.has_stat && t.trak.len() >= 12 {
+        aat.has_trak = true
+        aat.track = track_of(t.trak)
+    }
+    Face {
+        gsub: read_layout(t.gsub, false, t.coords),
+        gpos: read_layout(t.gpos, true, t.coords),
+        gdef: read_gdef(t.gdef, t.coords),
+        kern: read_kern(t.kern),
+        aat,
+        units_per_em: t.units_per_em,
+        plans: [],
+    }
+}
+
+/// The script that a text is shaped as: that of its first character that isn't used with every script.
+pub fn text_script(chars: [TextChar]) -> u32 {
+    for char in chars {
+        let script = script_of(char.c)
+        if script != SCRIPT_COMMON && script != SCRIPT_INHERITED && script != SCRIPT_UNKNOWN { return script }
+    }
+    0
+}
+
+pub fn shape_text<G: Glyphs>(mut face: Face, g: G, text: str, rtl: bool, options: ShapeOptions) -> Shaped {
+    let chars: Vec<TextChar> = Vec.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() && at < 0xffffffff {
+        let d = std.text.decode_char(text, at)
+        chars.push(TextChar { c: d.c, at: at.to_u32() })
+        at += d.len
+    }
+    shape(mut face, g, chars, rtl, options)
+}
+
+/// Shapes a text that has one direction and one script.
+pub fn shape<G: Glyphs>(mut face: Face, g: G, chars: [TextChar], rtl: bool, options: ShapeOptions) -> Shaped {
+    if chars.len() == 0 { return Shaped { glyphs: [], ok: true } }
+    let script = if options.script != 0 { options.script } else { text_script(chars) }
+    let index = plan_for(mut face, g, script, rtl, options)
+    let b = new_buffer(chars.len())
+    b.rtl = rtl
+    b.script = script
+    for char in chars { push_char_info(mut b, char.c, char.at) }
+    run_plan(face, face.plans[index], g, mut b)
+    let glyphs: Vec<ShapedGlyph> = Vec.with_capacity(b.len)
+    for i in 0..b.len {
+        let (info, pos) = (b.info[i], b.pos[i])
+        glyphs.push(ShapedGlyph {
+            glyph: info.glyph,
+            cluster: info.cluster,
+            x_advance: pos.x_advance,
+            x_offset: pos.x_offset,
+            y_offset: pos.y_offset,
+            unsafe_to_break: info.mask & FLAG_UNSAFE_TO_BREAK != 0,
+        })
+    }
+    Shaped { glyphs, ok: b.ok }
+}
+
+priv fn plan_for<G: Glyphs>(mut face: Face, g: G, script: u32, rtl: bool, options: ShapeOptions) -> u64 {
+    for i in 0..face.plans.len() {
+        if is_plan_for(face.plans[i], script, rtl, options) { return i }
+    }
+    let plan = make_plan(face, g, script, rtl, options.language, options.features)
+    if face.plans.len() >= MAX_PLANS { face.plans.clear() }
+    face.plans.push(plan)
+    face.plans.len() - 1
+}
+
+priv fn is_plan_for(p: Plan, script: u32, rtl: bool, options: ShapeOptions) -> bool {
+    if p.script != script || p.rtl != rtl || p.language != options.language || p.wanted.len() != options.features.len() { return false }
+    for i in 0..p.wanted.len() {
+        if p.wanted[i] != options.features[i] { return false }
+    }
+    true
+}
+
+// --- The steps ---
+
+priv fn run_plan<G: Glyphs>(f: Face, p: Plan, g: G, mut b: Buffer) {
+    note_characters(p.global, mut b)
+    if b.seen & SEEN_CONTINUATIONS != 0 {
+        let start: u64 = 0
+        while start < b.len {
+            let end = grapheme_end(b, start)
+            merge_clusters(mut b, start, end)
+            start = end
+        }
+    }
+    turn_to_script(p, mut b)
+    match p.engine {
+        .Thai => prepare_thai_text(p, g, mut b)
+        .Hangul => prepare_hangul_text(g, mut b)
+        .Indic => part_vowels(p.script, mut b)
+        .Universal => part_vowels(p.script, mut b)
+        _ => ()
+    }
+    if p.rtl { mirror(p, g, mut b) }
+    normalize(p, g, mut b)
+    set_masks(p, mut b)
+    if p.place_marks { place_classes(mut b) }
+    for i in 0..b.len {
+        let info = b.info[i]
+        info.glyph = info.found
+        info.props = first_props(f, p, info)
+        info.lig = 0
+        b.info[i] = info
+    }
+    if p.use_morx {
+        apply_morx(f, p, mut b)
+        if p.use_gpos {
+            update_digest(mut b)
+            drop_deleted(mut b)
+        }
+    } else {
+        update_digest(mut b)
+        substitute(f, p, g, mut b)
+    }
+    position(f, p, g, mut b)
+    if b.rtl {
+        let all = b.len
+        reverse_infos(mut b, 0, all)
+    }
+    if p.use_morx && !p.use_gpos { drop_deleted(mut b) }
+    if b.seen & SEEN_IGNORABLES != 0 { hide_ignorables(g, mut b) }
+    if p.engine == .Arabic { stretch_marks(g, mut b) }
+    spread_flags(mut b)
+}
+
+@inline
+priv fn is_regional(c: u32) -> bool { c >= 0x1f1e6 && c <= 0x1f1ff }
+
+priv fn is_pictographic(c: u32) -> bool {
+    let (low, high) = (0u64, PICTOGRAPHIC_FROM.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if PICTOGRAPHIC_FROM[middle] <= c { low = middle + 1 } else { high = middle }
+    }
+    low > 0 && c <= PICTOGRAPHIC_TO[low - 1]
+}
+
+priv const SEEN_FRACTION: u32 = 0x01
+
+/// Looks up what Unicode knows about the characters, and which ones belong to the one before them.
+priv fn note_characters(global: u32, mut b: Buffer) {
+    let i: u64 = 0
+    while i < b.len {
+        let g = b.info[i]
+        g.mask = global
+        set_unicode(mut b, mut g)
+        let c = g.glyph
+        let category = category_of(g)
+        let plain = c < 0x80 || category is GC_LOWERCASE | GC_UPPERCASE | GC_TITLECASE | GC_OTHER_LETTER | GC_SPACE
+        if !plain {
+            if c >= 0x1f3fb && c <= 0x1f3ff {
+                set_continuation(mut b, mut g)
+            } else if i > 0 && is_regional(c) {
+                let before = b.info[i - 1]
+                if is_regional(before.glyph) && !is_continuation(before) { set_continuation(mut b, mut g) }
+            } else if is_zwj(g) {
+                set_continuation(mut b, mut g)
+                if i + 1 < b.len && is_pictographic(b.info[i + 1].glyph) {
+                    b.info[i] = g
+                    i += 1
+                    g = b.info[i]
+                    g.mask = global
+                    set_unicode(mut b, mut g)
+                    set_continuation(mut b, mut g)
+                }
+            } else if c is 0xff9e | 0xff9f || (c >= 0xe0020 && c <= 0xe007f) {
+                set_continuation(mut b, mut g)
+            } else if c == 0x2044 {
+                b.seen |= SEEN_FRACTION
+            }
+        }
+        b.info[i] = g
+        i += 1
+    }
+}
+
+/// Fonts are made for the direction that a script has by itself, so the text is turned to that.
+priv fn turn_to_script(p: Plan, mut b: Buffer) {
+    let native: Option<bool> = if p.script == 0 { .Some(false) } else { script_is_rtl(p.script) }
+    let .Some(rtl) = native else { return }
+    if rtl && !b.rtl {
+        // Numbers in Arabic run to the right.
+        let (number, letter) = (false, false)
+        for i in 0..b.len {
+            let category = category_of(b.info[i])
+            if category >= GC_LOWERCASE && category <= GC_UPPERCASE {
+                letter = true
+                break
+            }
+            if category == GC_DECIMAL || is_regional(b.info[i].glyph) { number = true }
+        }
+        if number && !letter { rtl = false }
+    }
+    if rtl != b.rtl {
+        reverse_graphemes(mut b)
+        b.rtl = !b.rtl
+    }
+}
+
+/// The character that is the mirror image of one, or 0.
+priv fn mirrored(c: u32) -> u32 {
+    let (low, high) = (0u64, MIRROR_FROM.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if MIRROR_FROM[middle] == c { return MIRROR_TO[middle] }
+        if MIRROR_FROM[middle] < c { low = middle + 1 } else { high = middle }
+    }
+    0
+}
+
+priv fn mirror<G: Glyphs>(p: Plan, g: G, mut b: Buffer) {
+    for i in 0..b.len {
+        let c = mirrored(b.info[i].glyph)
+        if c != 0 && g.glyph(c) != 0 { b.info[i].glyph = c } else { b.info[i].mask |= p.rtlm }
+    }
+}
+
+priv fn set_masks(p: Plan, mut b: Buffer) {
+    if b.seen & SEEN_FRACTION != 0 && p.has_frac { mask_fractions(p, mut b) }
+    match p.engine {
+        .Arabic => mask_joined(p, mut b)
+        .Hangul => mask_hangul(p, mut b)
+        .Indic => note_places(mut b)
+        .Khmer => note_categories(mut b)
+        .Myanmar => note_categories(mut b)
+        .Universal => mask_universal(p, mut b)
+        _ => ()
+    }
+}
+
+priv fn mask_fractions(p: Plan, mut b: Buffer) {
+    let before = p.frac | (if b.rtl { p.dnom } else { p.numr })
+    let after = p.frac | (if b.rtl { p.numr } else { p.dnom })
+    let i: u64 = 0
+    while i < b.len {
+        if b.info[i].glyph != 0x2044 {
+            i += 1
+            continue
+        }
+        let (start, end) = (i, i + 1)
+        while start > 0 && category_of(b.info[start - 1]) == GC_DECIMAL { start -= 1 }
+        while end < b.len && category_of(b.info[end]) == GC_DECIMAL { end += 1 }
+        if start == i || end == i + 1 {
+            i += 1
+            continue
+        }
+        unsafe_to_break(mut b, start, end)
+        for j in start..i { b.info[j].mask |= before }
+        b.info[i].mask |= p.frac
+        for j in i + 1..end { b.info[j].mask |= after }
+        i = end
+    }
+}
+
+@inline
+priv fn first_props(f: Face, p: Plan, g: GlyphInfo) -> u16 {
+    if !p.guess_classes { return glyph_props(f.gdef, g.glyph) }
+    // Only a guess: what can be left out is not a mark, as lookups may skip those.
+    if category_of(g) == GC_NONSPACING_MARK && !(g.unicode & UNICODE_IGNORABLE != 0) { GLYPH_MARK } else { GLYPH_BASE }
+}
+
+priv fn substitute<G: Glyphs>(f: Face, p: Plan, g: G, mut b: Buffer) {
+    let c = Apply { gpos: false }
+    let first: u64 = 0
+    for stage in p.stages {
+        for i in first..stage.end { apply_mapped(f.gsub, f.gdef, mut c, mut b, p.substitutions[i]) }
+        if pause_after(f, p, g, mut b, stage.pause) { update_digest(mut b) }
+        first = stage.end
+    }
+}
+
+priv fn apply_mapped(l: Layout, d: Gdef, mut c: Apply, mut b: Buffer, m: LookupMap) {
+    // After a limit was hit, only lookups that go backwards still do something, as in Rust.
+    if m.index.to_u64() >= l.lookups.len() { return }
+    c.mask = m.mask
+    c.auto_zwnj = m.auto_zwnj
+    c.auto_zwj = m.auto_zwj
+    c.random = m.random
+    c.per_syllable = m.per_syllable
+    apply_lookup(l, d, mut c, mut b, l.lookups[m.index.to_u64()])
+}
+
+/// Does what the script needs between two stages, and says whether that changed glyphs.
+priv fn pause_after<G: Glyphs>(f: Face, p: Plan, g: G, mut b: Buffer, pause: Pause) -> bool {
+    match pause {
+        .ArabicStretch => {
+            note_stretch(p, mut b)
+            false
+        }
+        .ArabicFallback => {
+            if p.arabic.has_fallback { apply_fallback(f.gdef, p, mut b) }
+            p.arabic.has_fallback
+        }
+        .IndicFirst => order_indic_first(f, p, g, mut b)
+        .KhmerOrder => order_khmer(p, g, mut b)
+        .MyanmarOrder => order_myanmar(g, mut b)
+        .UniversalOrder => order_universal(g, mut b)
+        _ => {
+            note_after(p, mut b, pause)
+            false
+        }
+    }
+}
+
+/// The same for what doesn't add glyphs.
+priv fn note_after(p: Plan, mut b: Buffer, pause: Pause) {
+    match pause {
+        .ClearSyllables => clear_syllables(mut b)
+        .ForgetSubstituted => forget_substituted(mut b)
+        .IndicSyllables => find_all_syllables(mut b, INDIC_MACHINE)
+        .KhmerSyllables => find_all_syllables(mut b, KHMER_MACHINE)
+        .MyanmarSyllables => find_all_syllables(mut b, MYANMAR_MACHINE)
+        .UniversalSyllables => find_universal(p, mut b)
+        .IndicLast => order_indic_last(p, mut b)
+        .UniversalRepha => if p.universal.rphf != 0 { note_substituted(mut b, p.universal.rphf, USE_REPHA) }
+        .UniversalPrebase => note_substituted(mut b, 0, USE_VOWEL_BEFORE)
+        _ => ()
+    }
+}
+
+priv fn position<G: Glyphs>(f: Face, p: Plan, g: G, mut b: Buffer) {
+    b.pos = Vec.with_capacity(b.len)
+    for i in 0..b.len { b.pos.push(GlyphPosition { x_advance: g.advance(b.info[i].glyph) }) }
+    if b.seen & SEEN_SPACES != 0 { size_spaces(f, g, mut b) }
+    let adjust = p.adjust_marks && !b.rtl
+    let zero: ZeroMarks = if p.zero_marks { zero_marks_of(p.engine) } else { .Never }
+    if zero == .Early { zero_marks(mut b, adjust) }
+    if p.use_gpos {
+        let c = Apply { gpos: true }
+        for m in p.positions { apply_mapped(f.gpos, f.gdef, mut c, mut b, m) }
+    } else if p.use_kerx {
+        apply_kerx(f, p, mut b)
+    }
+    if p.use_kern { apply_kern(f, p, mut b) }
+    if p.use_trak { apply_track(f, mut b) }
+    if zero == .Late { zero_marks(mut b, adjust) }
+    if b.seen & SEEN_IGNORABLES != 0 {
+        for i in 0..b.len {
+            if !is_ignorable(b.info[i]) { continue }
+            b.pos[i].x_advance = 0
+            b.pos[i].y_advance = 0
+            b.pos[i].x_offset = 0
+        }
+    }
+    finish_offsets(mut b)
+    if p.place_marks { place_marks(f, p, g, mut b) }
+}
+
+priv fn zero_marks(mut b: Buffer, adjust: bool) {
+    for i in 0..b.len {
+        if is_mark(b.info[i]) { zero_advance(mut b, i, adjust) }
+    }
+}
+
+priv fn drop_deleted(mut b: Buffer) {
+    if b.seen & SEEN_BY_SHAPER != 0 { delete_in_place(mut b, .AatDeleted) }
+}
+
+/// Shows an empty glyph for characters that aren't seen, or leaves them out.
+priv fn hide_ignorables<G: Glyphs>(g: G, mut b: Buffer) {
+    let space = g.glyph(0x20)
+    if space == 0 {
+        delete_in_place(mut b, .Ignorables)
+        return
+    }
+    for i in 0..b.len {
+        if is_ignorable(b.info[i]) { b.info[i].glyph = space }
+    }
+}
+
+/// Gives all glyphs of a cluster the flags of any of them.
+priv fn spread_flags(mut b: Buffer) {
+    let start: u64 = 0
+    while start < b.len {
+        let end = cluster_end(b, start)
+        let mask: u32 = 0
+        for i in start..end { mask |= b.info[i].mask }
+        for i in start..end { b.info[i].mask = mask & FLAG_UNSAFE_TO_BREAK }
+        start = end
+    }
+}

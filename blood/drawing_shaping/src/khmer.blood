@@ -1,0 +1,71 @@
+// Khmer.
+
+namespace drawing_shaping
+
+/// The masks of the features that are for some glyphs only.
+@derive(Copy)
+priv struct KhmerPlan {
+    pref: u32 = 0
+    below: u32 = 0
+    cfar: u32 = 0
+}
+
+priv fn khmer_features(mut p: Planner) {
+    add_pause(mut p, .KhmerSyllables)
+    add_pause(mut p, .KhmerOrder)
+    for name in ["locl", "ccmp"] { enable_feature(mut p, tag_of(name), F_PER_SYLLABLE) }
+    for name in ["pref", "blwf", "abvf", "pstf", "cfar"] {
+        add_feature(mut p, tag_of(name), F_MANUAL_JOINERS | F_PER_SYLLABLE, 1)
+    }
+    add_pause(mut p, .ClearSyllables)
+    for name in ["pres", "abvs", "blws", "psts"] { enable_feature(mut p, tag_of(name), F_MANUAL_JOINERS) }
+}
+
+priv fn prepare_khmer(mut p: Plan) {
+    p.khmer = KhmerPlan {
+        pref: one_mask(p, tag_of("pref")),
+        below: one_mask(p, tag_of("blwf")) | one_mask(p, tag_of("abvf")) | one_mask(p, tag_of("pstf")),
+        cfar: one_mask(p, tag_of("cfar")),
+    }
+}
+
+/// Vowels with a part before the letter, which Unicode doesn't take apart.
+priv fn khmer_decomposed(c: u32) -> Option<(u32, u32)> {
+    if c is 0x17be | 0x17bf | 0x17c0 | 0x17c4 | 0x17c5 { .Some((0x17c1, c)) } else { decomposed(c) }
+}
+
+priv fn note_categories(mut b: Buffer) {
+    for i in 0..b.len { b.info[i].category = (indic_kind(b.info[i].glyph) & 0xff).to_u8() }
+}
+
+priv fn order_khmer<G: Glyphs>(p: Plan, g: G, mut b: Buffer) -> bool {
+    let added = add_circles(g, mut b, KHMER_MACHINE.broken, KIND_CIRCLE, KIND_REPHA, 0)
+    let start: u64 = 0
+    while start < b.len {
+        let end = syllable_end(b, start)
+        if syllable_kind(b, start) < 2 { order_khmer_syllable(p.khmer, mut b, start, end) }
+        start = end
+    }
+    added
+}
+
+priv fn order_khmer_syllable(p: KhmerPlan, mut b: Buffer, start: u64, end: u64) {
+    for i in start + 1..end { b.info[i].mask |= p.below }
+    let signs: u64 = 0
+    for i in start + 1..end {
+        let kind = b.info[i].category
+        if kind == KIND_HALANT && signs <= 2 && i + 1 < end {
+            // The sign that puts the next letter below. Ro goes before the base instead.
+            signs += 1
+            if b.info[i + 1].category != KIND_RA { continue }
+            b.info[i].mask |= p.pref
+            b.info[i + 1].mask |= p.pref
+            move_back(mut b, i + 1, start)
+            move_back(mut b, i + 1, start)
+            for j in i + 2..std.num.max(end, i + 2) { b.info[j].mask |= p.cfar }
+            signs = 2
+        } else if kind == KIND_VOWEL_BEFORE {
+            move_back(mut b, i, start)
+        }
+    }
+}

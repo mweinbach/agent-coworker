@@ -14,7 +14,7 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `office_html` | `html.rs`, `html/` | Done |
 | `drawing_fonts` | `render/fonts.rs`, and what `skrifa` and `fontdb` do | Done |
 | `system_fonts` | The font folders of each system | Done |
-| `drawing_shaping` | What `harfrust`, `unicode-bidi`, `unicode-linebreak` and `unicode-segmentation` do | 1 |
+| `drawing_shaping` | What `harfrust`, `unicode-bidi`, `unicode-linebreak` and `unicode-segmentation` do | Done |
 | `drawing_raster` | `render/raster.rs`, `image.rs`, `pattern.rs`, `symbols.rs`, `bounds.rs`, and what `tiny-skia` does | Done |
 | `drawing_pdf` | `render/pdf.rs`, and what `krilla` does | Done |
 | `sheet_model` | `sheets/`: `model.rs`, `numfmt.rs`, `input.rs`, `measure.rs`, and the types that `model.rs` uses from `pivot`, `slicers`, `charts`, `filter`, `protection` and `properties` | 1 |

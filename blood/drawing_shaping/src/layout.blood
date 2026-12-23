@@ -1,0 +1,651 @@
+// The tables that GSUB, GPOS and GDEF share: coverages, classes, scripts, features and variations.
+//
+// A font comes from strangers. Every read outside of a table gives 0, which is an empty list or a missing table.
+
+namespace drawing_shaping
+
+/// What a lookup of a coverage gives for a glyph that isn't in it.
+priv const NOT_COVERED: u64 = 0xffffffff
+/// A missing feature, language or lookup.
+priv const NONE16: u32 = 0xffff
+
+@inline
+priv fn u16_at(data: [u8], at: u64) -> u32 {
+    if at + 2 > data.len() { 0 } else { (data[at].to_u32() << 8) | data[at + 1].to_u32() }
+}
+
+@inline
+priv fn i16_at(data: [u8], at: u64) -> i32 { signed16(u16_at(data, at)) }
+
+@inline
+priv fn signed16(value: u32) -> i32 { if value >= 0x8000 { value.to_i32() - 0x10000 } else { value.to_i32() } }
+
+@inline
+priv fn u32_at(data: [u8], at: u64) -> u32 { (u16_at(data, at) << 16) | u16_at(data, at + 2) }
+
+/// The place that a 16-bit offset at `at` points to, counted from `base`, or 0.
+@inline
+priv fn offset16(data: [u8], base: u64, at: u64) -> u64 {
+    let offset = u16_at(data, at)
+    if offset == 0 { 0 } else { base + offset.to_u64() }
+}
+
+@inline
+priv fn offset32(data: [u8], base: u64, at: u64) -> u64 {
+    let offset = u32_at(data, at)
+    if offset == 0 { 0 } else { base + offset.to_u64() }
+}
+
+// --- Coverages and classes ---
+
+/// The number of a glyph in a coverage table.
+priv fn coverage_of(data: [u8], table: u64, glyph: u32) -> u64 {
+    if table == 0 || glyph > 0xffff { return NOT_COVERED }
+    let format = u16_at(data, table)
+    let low: u64 = 0
+    let high = u16_at(data, table + 2).to_u64()
+    if format == 1 {
+        while low < high {
+            let middle = (low + high) / 2
+            let found = u16_at(data, table + 4 + middle * 2)
+            if found == glyph { return middle }
+            if found < glyph { low = middle + 1 } else { high = middle }
+        }
+    } else if format == 2 {
+        while low < high {
+            let middle = (low + high) / 2
+            let range = table + 4 + middle * 6
+            let first = u16_at(data, range)
+            if glyph < first {
+                high = middle
+            } else if glyph > u16_at(data, range + 2) {
+                low = middle + 1
+            } else {
+                return (u16_at(data, range + 4) + glyph - first).to_u64()
+            }
+        }
+    }
+    NOT_COVERED
+}
+
+@inline
+priv fn covers(data: [u8], table: u64, glyph: u32) -> bool { coverage_of(data, table, glyph) != NOT_COVERED }
+
+/// Whether there's a coverage that can be read.
+priv fn is_coverage(data: [u8], table: u64) -> bool {
+    if table == 0 { return false }
+    let format = u16_at(data, table)
+    let size: u64 = if format == 1 { 2 } else if format == 2 { 6 } else { return false }
+    table + 4 + u16_at(data, table + 2).to_u64() * size <= data.len()
+}
+
+priv fn coverage_digest(data: [u8], table: u64) -> Digest {
+    let d = Digest {}
+    let count = u16_at(data, table + 2).to_u64()
+    if u16_at(data, table) == 1 {
+        for i in 0..count { digest_add(mut d, u16_at(data, table + 4 + i * 2)) }
+    } else {
+        for i in 0..count {
+            let first = u16_at(data, table + 4 + i * 6)
+            let last = u16_at(data, table + 6 + i * 6)
+            if first <= last { digest_add_range(mut d, first, last) }
+        }
+    }
+    d
+}
+
+priv fn class_of(data: [u8], table: u64, glyph: u32) -> u32 {
+    if table == 0 || glyph > 0xffff { return 0 }
+    let format = u16_at(data, table)
+    if format == 1 {
+        let first = u16_at(data, table + 2)
+        if glyph < first || glyph - first >= u16_at(data, table + 4) { return 0 }
+        return u16_at(data, table + 6 + (glyph - first).to_u64() * 2)
+    }
+    if format != 2 { return 0 }
+    let low: u64 = 0
+    let high = u16_at(data, table + 2).to_u64()
+    while low < high {
+        let middle = (low + high) / 2
+        let range = table + 4 + middle * 6
+        if glyph < u16_at(data, range) {
+            high = middle
+        } else if glyph > u16_at(data, range + 2) {
+            low = middle + 1
+        } else {
+            return u16_at(data, range + 4)
+        }
+    }
+    0
+}
+
+// --- GDEF ---
+
+priv struct Gdef {
+    data: Vec<u8> = []
+    has_classes: bool = false
+    /// The class of each glyph as `GlyphInfo.props` has it, up to the last glyph that has one.
+    props: Vec<u16> = []
+    /// The coverages of the sets that marks can be filtered by.
+    sets: Vec<u64> = []
+    /// Where the deltas are of a font with variations, and how much each region counts, in 16.16.
+    store: u64 = 0
+    regions: Vec<i64> = []
+}
+
+priv fn read_gdef(data: [u8], coords: [i32]) -> Gdef {
+    let g = Gdef {}
+    if data.len() < 12 || u16_at(data, 0) != 1 { return g }
+    g.data = data.to_vec()
+    let minor = u16_at(data, 2)
+    let classes = offset16(data, 0, 4)
+    let format = u16_at(data, classes)
+    if classes != 0 && (format == 1 || format == 2) {
+        g.has_classes = true
+        read_classes(mut g, classes, format, offset16(data, 0, 10))
+    }
+    if minor >= 2 {
+        let sets = offset16(data, 0, 12)
+        if sets != 0 && u16_at(data, sets) == 1 {
+            let count = u16_at(data, sets + 2).to_u64()
+            for i in 0..count { g.sets.push(offset32(data, sets, sets + 4 + i * 4)) }
+        }
+    }
+    if minor >= 3 && coords.len() > 0 {
+        g.store = offset32(data, 0, 14)
+        g.regions = region_scalars(data, g.store, coords)
+    }
+    g
+}
+
+priv fn read_classes(mut g: Gdef, table: u64, format: u32, marks: u64) {
+    if format == 1 {
+        let first = u16_at(g.data, table + 2)
+        for i in 0..u16_at(g.data, table + 4) {
+            let class = u16_at(g.data, table + 6 + i.to_u64() * 2)
+            put_class(mut g, first + i, class, marks)
+        }
+        return
+    }
+    // The ranges of a real font don't overlap, so there can't be more glyphs than this.
+    let left: u32 = 0x10000
+    for i in 0..u16_at(g.data, table + 2).to_u64() {
+        let range = table + 4 + i * 6
+        let first = u16_at(g.data, range)
+        let last = u16_at(g.data, range + 2)
+        let class = u16_at(g.data, range + 4)
+        if first > last || class == 0 || class > 3 { continue }
+        if last - first >= left { return }
+        left -= last - first + 1
+        for glyph in first..last + 1 { put_class(mut g, glyph, class, marks) }
+    }
+}
+
+priv fn put_class(mut g: Gdef, glyph: u32, class: u32, marks: u64) {
+    if glyph > 0xffff { return }
+    let props: u16 = match class {
+        1 => GLYPH_BASE
+        2 => GLYPH_LIGATURE
+        3 => GLYPH_MARK | ((class_of(g.data, marks, glyph) & 0xff) << 8).to_u16()
+        _ => return
+    }
+    let at = glyph.to_u64()
+    for _ in g.props.len()..std.num.max(g.props.len(), at + 1) { g.props.push(0) }
+    g.props[at] = props
+}
+
+@inline
+priv fn glyph_props(g: Gdef, glyph: u32) -> u16 {
+    let at = glyph.to_u64()
+    if at < g.props.len() { g.props[at] } else { 0 }
+}
+
+/// Whether a lookup with these flags sees the glyph.
+@inline
+priv fn sees_glyph(g: Gdef, info: GlyphInfo, flags: u32) -> bool {
+    let props = info.props.to_u32()
+    if props & flags & 0x0e != 0 { return false }
+    if props & 0x08 == 0 || flags & 0xff10 == 0 { return true }
+    if flags & 0x10 != 0 {
+        let set = (flags >> 16).to_u64()
+        return set < g.sets.len() && covers(g.data, g.sets[set], info.glyph)
+    }
+    flags & 0xff00 == props & 0xff00
+}
+
+// --- Variations ---
+
+priv const ONE: i64 = 0x10000
+
+priv fn region_scalars(data: [u8], store: u64, coords: [i32]) -> Vec<i64> {
+    let scalars: Vec<i64> = []
+    if store == 0 || u16_at(data, store) != 1 { return scalars }
+    let list = offset32(data, store, store + 2)
+    if list == 0 { return scalars }
+    let axes = u16_at(data, list).to_u64()
+    let count = u16_at(data, list + 2).to_u64()
+    if axes == 0 || list + 4 + count * axes * 6 > data.len() { return scalars }
+    for r in 0..count {
+        let scalar = ONE
+        for a in 0..axes {
+            let at = list + 4 + (r * axes + a) * 6
+            let peak = i16_at(data, at + 2)
+            let coord = if a < coords.len() { coords[a] } else { 0 }
+            if peak == 0 || peak == coord { continue }
+            let start = i16_at(data, at)
+            let end = i16_at(data, at + 4)
+            if start > peak || peak > end || (start < 0 && end > 0) { continue }
+            if coord < start || coord > end {
+                scalar = 0
+                break
+            }
+            scalar = if coord < peak {
+                scaled(scalar, coord - start, peak - start)
+            } else {
+                scaled(scalar, end - coord, end - peak)
+            }
+        }
+        scalars.push(scalar)
+    }
+    scalars
+}
+
+/// `value * a / b`, rounded to the nearest. Nothing of it is negative.
+priv fn scaled(value: i64, a: i32, b: i32) -> i64 {
+    let divisor = b.to_i64()
+    if divisor == 0 { 0x7fffffff } else { (value * a.to_i64() + divisor / 2) / divisor }
+}
+
+/// How much a value changes in this instance of the font.
+priv fn delta_of(g: Gdef, outer: u32, inner: u32) -> f32 {
+    let none: f32 = 0.0
+    if g.store == 0 || (outer == 0xffff && inner == 0xffff) { return none }
+    if outer >= u16_at(g.data, g.store + 6) { return none }
+    let table = offset32(g.data, g.store, g.store + 8 + outer.to_u64() * 4)
+    if table == 0 || inner >= u16_at(g.data, table) { return none }
+    let words = u16_at(g.data, table + 2)
+    let regions = u16_at(g.data, table + 4).to_u64()
+    let long = words & 0x8000 != 0
+    let wide = (words & 0x7fff).to_u64()
+    let small: u64 = if long { 2 } else { 1 }
+    let wides = std.num.min(wide, regions)
+    let row = wides * small * 2 + (regions - wides) * small
+    let at = table + 6 + regions * 2 + row * inner.to_u64()
+    if at + row > g.data.len() { return none }
+    let sum: i64 = 0
+    for i in 0..regions {
+        let size = if i < wide { small * 2 } else { small }
+        let value: i32 = if size == 4 {
+            signed32(u32_at(g.data, at))
+        } else if size == 2 {
+            i16_at(g.data, at)
+        } else {
+            signed8(g.data[at])
+        }
+        at += size
+        let area = u16_at(g.data, table + 6 + i * 2).to_u64()
+        if area >= g.regions.len() { return none }
+        sum += g.regions[area] * value.to_i64()
+    }
+    (sum.to_f64() / 65536.0).to_f32()
+}
+
+priv fn signed8(value: u8) -> i32 { if value >= 0x80 { value.to_i32() - 0x100 } else { value.to_i32() } }
+
+priv fn signed32(value: u32) -> i32 {
+    if value >= 0x80000000 { (value.to_i64() - 0x100000000).to_i32() } else { value.to_i32() }
+}
+
+/// The delta that a device table of a value or an anchor stands for. Those for the pixels of a screen give 0.
+priv fn device_delta(g: Gdef, data: [u8], device: u64) -> f32 {
+    if device == 0 || u16_at(data, device + 4) != 0x8000 { return 0.0 }
+    delta_of(g, u16_at(data, device), u16_at(data, device + 2))
+}
+
+@inline
+priv fn add32(a: i32, b: i32) -> i32 {
+    let sum = a.to_i64() + b.to_i64()
+    if sum > 0x7fffffff { 0x7fffffff } else if sum < -0x80000000 { std.i32.MIN } else { sum.to_i32() }
+}
+
+@inline
+priv fn neg32(value: i32) -> i32 { if value == std.i32.MIN { std.i32.MAX } else { 0 - value } }
+
+priv fn rounded(value: f32) -> i32 { std.f32.round(std.num.clamp(value, -1000000000.0, 1000000000.0)).to_i32() }
+
+// --- Scripts, languages and features ---
+
+/// One of GSUB and GPOS.
+priv struct Layout {
+    data: Vec<u8> = []
+    gpos: bool = false
+    scripts: u64 = 0
+    features: u64 = 0
+    lookups: Vec<Lookup> = []
+    subtables: Vec<Subtable> = []
+    /// Which features this instance of the font replaces, or 0.
+    substitution: u64 = 0
+}
+
+/// The script and the language of a text in a table.
+@derive(Copy)
+priv struct ScriptChoice {
+    /// False if the font doesn't have the script, so that another one is used.
+    found: bool = false
+    tag: u32 = 0
+    script: u64 = 0
+    /// The features of the language, or 0.
+    language: u64 = 0
+}
+
+priv const TAG_DFLT: u32 = 0x44464c54
+priv const TAG_dflt: u32 = 0x64666c74
+priv const TAG_latn: u32 = 0x6c61746e
+
+/// Looks for a tag in sorted records of a tag and an offset. Gives where the offset points to, or 0.
+priv fn tagged(data: [u8], base: u64, records: u64, count: u64, tag: u32) -> u64 {
+    let (low, high) = (0u64, count)
+    while low < high {
+        let middle = (low + high) / 2
+        let at = records + middle * 6
+        let found = u32_at(data, at)
+        if found == tag { return offset16(data, base, at + 4) }
+        if found < tag { low = middle + 1 } else { high = middle }
+    }
+    0
+}
+
+priv fn choose_script(l: Layout, scripts: [u32], language: u32) -> ScriptChoice {
+    let none = ScriptChoice {}
+    if l.scripts == 0 { return none }
+    let count = u16_at(l.data, l.scripts).to_u64()
+    for i in 0..scripts.len() + 3 {
+        let tag = if i < scripts.len() {
+            scripts[i]
+        } else if i == scripts.len() {
+            TAG_DFLT
+        } else if i == scripts.len() + 1 {
+            TAG_dflt
+        } else {
+            TAG_latn
+        }
+        let script = tagged(l.data, l.scripts, l.scripts + 2, count, tag)
+        if script == 0 { continue }
+        let languages = u16_at(l.data, script + 2).to_u64()
+        let chosen: u64 = 0
+        if language != 0 { chosen = tagged(l.data, script, script + 4, languages, language) }
+        if chosen == 0 { chosen = tagged(l.data, script, script + 4, languages, TAG_dflt) }
+        if chosen == 0 { chosen = offset16(l.data, script, script) }
+        return ScriptChoice { found: i < scripts.len(), tag, script, language: chosen }
+    }
+    none
+}
+
+priv fn feature_tag(l: Layout, feature: u32) -> u32 {
+    if l.features == 0 || feature >= u16_at(l.data, l.features) { return 0 }
+    u32_at(l.data, l.features + 2 + feature.to_u64() * 6)
+}
+
+/// The feature that a language always has, or `NONE16`.
+priv fn required_feature(l: Layout, choice: ScriptChoice) -> u32 {
+    if choice.language == 0 { return NONE16 }
+    let feature = u16_at(l.data, choice.language + 2)
+    if feature_tag(l, feature) == 0 { NONE16 } else { feature }
+}
+
+/// The number of the feature that a language has under a tag, or `NONE16`.
+priv fn find_feature(l: Layout, choice: ScriptChoice, tag: u32) -> u32 {
+    if choice.language == 0 { return NONE16 }
+    let count = u16_at(l.data, choice.language + 4).to_u64()
+    for i in 0..count {
+        let feature = u16_at(l.data, choice.language + 6 + i * 2)
+        if feature_tag(l, feature) == tag { return feature }
+    }
+    NONE16
+}
+
+/// The lookups of a feature in this instance of the font.
+priv fn feature_lookups(l: Layout, feature: u32) -> Vec<u32> {
+    let lookups: Vec<u32> = []
+    if feature_tag(l, feature) == 0 { return lookups }
+    let table = offset16(l.data, l.features, l.features + 6 + feature.to_u64() * 6)
+    if l.substitution != 0 {
+        let count = u16_at(l.data, l.substitution + 4).to_u64()
+        for i in 0..count {
+            let at = l.substitution + 6 + i * 6
+            if u16_at(l.data, at) == feature {
+                let other = offset32(l.data, l.substitution, at + 2)
+                if other != 0 { table = other }
+                break
+            }
+        }
+    }
+    if table == 0 { return lookups }
+    for i in 0..u16_at(l.data, table + 2).to_u64() {
+        let lookup = u16_at(l.data, table + 4 + i * 2)
+        if lookup.to_u64() < l.lookups.len() { lookups.push(lookup) }
+    }
+    lookups
+}
+
+/// The feature replacements whose conditions hold for the instance, or 0.
+priv fn choose_variation(data: [u8], coords: [i32]) -> u64 {
+    if u16_at(data, 2) == 0 { return 0 }
+    let table = offset32(data, 0, 10)
+    if table == 0 || u16_at(data, table) != 1 { return 0 }
+    let count = u32_at(data, table + 4).to_u64()
+    for i in 0..count {
+        let record = table + 8 + i * 8
+        if record + 8 > data.len() { break }
+        if conditions_hold(data, offset32(data, table, record), coords) { return offset32(data, table, record + 4) }
+    }
+    0
+}
+
+priv fn conditions_hold(data: [u8], set: u64, coords: [i32]) -> bool {
+    if set == 0 { return true }
+    for i in 0..u16_at(data, set).to_u64() {
+        let condition = offset32(data, set, set + 2 + i * 4)
+        if condition == 0 { continue }
+        if u16_at(data, condition) != 1 { return false }
+        let axis = u16_at(data, condition + 2).to_u64()
+        let coord = if axis < coords.len() { coords[axis] } else { 0 }
+        if coord < i16_at(data, condition + 4) || coord > i16_at(data, condition + 6) { return false }
+    }
+    true
+}
+
+// --- Lookups ---
+
+@derive(Copy)
+priv struct Lookup {
+    /// The flags of the lookup, and the set of marks that it sees in the high half.
+    flags: u32 = 0
+    backwards: bool = false
+    first: u64 = 0
+    end: u64 = 0
+    digest: Digest = Digest {}
+}
+
+@derive(Copy)
+priv struct Subtable {
+    kind: Kind
+    at: u64
+    coverage: u64
+    digest: Digest = Digest {}
+    a: u64 = 0
+    b: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum Kind {
+    SingleDelta
+    SingleList
+    Multiple
+    Alternate
+    Ligature
+    ReverseChain
+    GlyphRules
+    ClassRules
+    CoverageRule
+    SingleValue
+    SingleValues
+    GlyphPairs
+    ClassPairs
+    Cursive
+    MarkToBase
+    MarkToLigature
+    MarkToMark
+}
+
+/// How much of a table is read. No real font needs that much.
+@derive(Copy)
+priv struct ReadBudget {
+    subtables: u64
+    glyphs: u64
+}
+
+priv fn read_layout(data: [u8], gpos: bool, coords: [i32]) -> Layout {
+    let l = Layout { gpos }
+    if data.len() < 10 || u16_at(data, 0) != 1 { return l }
+    l.data = data.to_vec()
+    l.scripts = offset16(data, 0, 4)
+    l.features = offset16(data, 0, 6)
+    l.substitution = choose_variation(data, coords)
+    let list = offset16(data, 0, 8)
+    if list == 0 { return l }
+    // Lookups can share their subtables, so the table's size doesn't limit the work.
+    let budget = ReadBudget { subtables: 4096 + data.len() / 4, glyphs: 1000000 + data.len() * 4 }
+    let count = u16_at(data, list).to_u64()
+    for i in 0..count {
+        let at = offset16(data, list, list + 2 + i * 2)
+        let first = l.subtables.len()
+        let lookup = Lookup { first, end: first }
+        if at != 0 && at + 6 <= data.len() { read_lookup(mut l, mut lookup, data, at, mut budget) }
+        l.lookups.push(lookup)
+    }
+    l
+}
+
+priv fn read_lookup(mut l: Layout, mut lookup: Lookup, data: [u8], at: u64, mut budget: ReadBudget) {
+    let kind = u16_at(data, at)
+    let count = u16_at(data, at + 4).to_u64()
+    lookup.flags = u16_at(data, at + 2)
+    if lookup.flags & 0x10 != 0 { lookup.flags |= u16_at(data, at + 6 + count * 2) << 16 }
+    let extension: u32 = if l.gpos { 9 } else { 7 }
+    for i in 0..count {
+        if budget.subtables == 0 { break }
+        budget.subtables -= 1
+        let place = offset16(data, at, at + 6 + i * 2)
+        if place == 0 { continue }
+        let real = kind
+        if kind == extension {
+            real = u16_at(data, place + 2)
+            place = offset32(data, place, place + 4)
+            if real == extension || place == 0 { continue }
+        }
+        if i == 0 && !l.gpos && real == 8 { lookup.backwards = true }
+        let made = if l.gpos { read_position(data, place, real) } else { read_substitution(data, place, real) }
+        let .Some(subtable) = made else { continue }
+        let size = u16_at(data, subtable.coverage + 2).to_u64()
+        if size <= budget.glyphs {
+            budget.glyphs -= size
+            subtable.digest = coverage_digest(data, subtable.coverage)
+        } else {
+            subtable.digest = full_digest()
+        }
+        digest_join(mut lookup.digest, subtable.digest)
+        l.subtables.push(subtable)
+    }
+    lookup.end = l.subtables.len()
+}
+
+priv fn subtable_of(data: [u8], kind: Kind, at: u64, coverage: u64) -> Option<Subtable> {
+    if is_coverage(data, coverage) { .Some(Subtable { kind, at, coverage }) } else { .None }
+}
+
+/// A subtable whose list of `count` things of `size` bytes has to fit.
+priv fn list_subtable(data: [u8], kind: Kind, at: u64, list: u64, count: u64, size: u64) -> Option<Subtable> {
+    if list + count * size > data.len() { return .None }
+    subtable_of(data, kind, at, offset16(data, at, at + 2))
+}
+
+priv fn read_substitution(data: [u8], at: u64, kind: u32) -> Option<Subtable> {
+    let format = u16_at(data, at)
+    let count = u16_at(data, at + 4).to_u64()
+    if kind == 5 || kind == 6 { return read_context(data, at, kind == 6) }
+    if kind == 1 && format == 2 { return list_subtable(data, .SingleList, at, at + 6, count, 2) }
+    if format != 1 { return .None }
+    match kind {
+        1 => subtable_of(data, .SingleDelta, at, offset16(data, at, at + 2))
+        2 => list_subtable(data, .Multiple, at, at + 6, count, 2)
+        3 => list_subtable(data, .Alternate, at, at + 6, count, 2)
+        4 => list_subtable(data, .Ligature, at, at + 6, count, 2)
+        8 => {
+            let ahead = at + 6 + count * 2
+            let list = ahead + 2 + u16_at(data, ahead).to_u64() * 2
+            let glyphs = u16_at(data, list).to_u64()
+            let .Some(made) = list_subtable(data, .ReverseChain, at, list + 2, glyphs, 2) else { return .None }
+            made.a = ahead
+            made.b = list
+            .Some(made)
+        }
+        _ => .None
+    }
+}
+
+priv fn read_context(data: [u8], at: u64, chained: bool) -> Option<Subtable> {
+    let format = u16_at(data, at)
+    let coverage = offset16(data, at, at + 2)
+    let made: Option<Subtable> = .None
+    if format == 1 {
+        made = subtable_of(data, .GlyphRules, at, coverage)
+    } else if format == 2 {
+        made = subtable_of(data, .ClassRules, at, coverage)
+    } else if format == 3 {
+        // The coverages of the glyphs before, of those that are matched, and of those after.
+        let input = at + 2
+        if chained { input = at + 4 + u16_at(data, at + 2).to_u64() * 2 }
+        let first = if chained { input + 2 } else { at + 6 }
+        if u16_at(data, input) == 0 { return .None }
+        made = subtable_of(data, .CoverageRule, at, offset16(data, at, first))
+    }
+    let .Some(subtable) = made else { return .None }
+    subtable.a = if chained { 1 } else { 0 }
+    .Some(subtable)
+}
+
+@inline
+priv fn value_size(format: u32) -> u64 {
+    let bits = format
+    let size: u64 = 0
+    while bits != 0 {
+        size += 2
+        bits &= bits - 1
+    }
+    size
+}
+
+priv fn read_position(data: [u8], at: u64, kind: u32) -> Option<Subtable> {
+    let format = u16_at(data, at)
+    if kind == 7 || kind == 8 { return read_context(data, at, kind == 8) }
+    if kind == 1 && format == 2 {
+        let count = u16_at(data, at + 6).to_u64()
+        return list_subtable(data, .SingleValues, at, at + 8, count, value_size(u16_at(data, at + 4)))
+    }
+    if kind == 2 && format == 2 {
+        let size = value_size(u16_at(data, at + 4)) + value_size(u16_at(data, at + 6))
+        let count = u16_at(data, at + 12).to_u64() * u16_at(data, at + 14).to_u64()
+        return list_subtable(data, .ClassPairs, at, at + 16, count, size)
+    }
+    if format != 1 { return .None }
+    match kind {
+        1 => subtable_of(data, .SingleValue, at, offset16(data, at, at + 2))
+        2 => list_subtable(data, .GlyphPairs, at, at + 10, u16_at(data, at + 8).to_u64(), 2)
+        3 => list_subtable(data, .Cursive, at, at + 6, u16_at(data, at + 4).to_u64(), 4)
+        4 => subtable_of(data, .MarkToBase, at, offset16(data, at, at + 2))
+        5 => subtable_of(data, .MarkToLigature, at, offset16(data, at, at + 2))
+        6 => subtable_of(data, .MarkToMark, at, offset16(data, at, at + 2))
+        _ => .None
+    }
+}

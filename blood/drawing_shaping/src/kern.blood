@@ -1,0 +1,237 @@
+// The old table of kerning pairs, in the version of OpenType and in that of Apple.
+
+namespace drawing_shaping
+
+priv struct Kern {
+    data: Vec<u8> = []
+    subtables: Vec<KernTable> = []
+    has_machine: bool = false
+    has_cross: bool = false
+}
+
+priv struct KernTable {
+    format: u32
+    /// Where the subtable begins, how long its header is, and where it ends.
+    start: u64
+    header: u64
+    end: u64
+    vertical: bool = false
+    /// Moves glyphs up and down instead of along the line.
+    cross: bool = false
+    /// Only for fonts with variations.
+    varies: bool = false
+    machine: Machine = Machine {}
+    digest: Digest = Digest {}
+}
+
+priv fn read_kern(data: [u8]) -> Kern {
+    let k = Kern {}
+    if data.len() < 4 { return k }
+    k.data = data.to_vec()
+    let apple = u16_at(data, 0) != 0
+    let count = if apple { u32_at(data, 4) } else { u16_at(data, 2) }
+    let at: u64 = if apple { 8 } else { 4 }
+    for i in 0..count {
+        let header: u64 = if apple { 8 } else { 6 }
+        if at + header > data.len() { break }
+        let length = if apple { u32_at(data, at).to_u64() } else { u16_at(data, at + 2).to_u64() }
+        if length == 0 { break }
+        let end = std.num.min(at + length, data.len())
+        // Tables that are too long for their length field are always the last ones.
+        if !apple && i + 1 == count { end = data.len() }
+        if end < at + header { break }
+        let coverage = u16_at(data, at + 4)
+        let t = KernTable { format: if apple { coverage & 0xff } else { coverage >> 8 }, start: at, header, end }
+        if apple {
+            t.vertical = coverage & 0x8000 != 0
+            t.cross = coverage & 0x4000 != 0
+            t.varies = coverage & 0x2000 != 0
+        } else {
+            t.vertical = coverage & 1 == 0
+            t.cross = coverage & 4 != 0
+        }
+        k.has_cross = k.has_cross || t.cross
+        if t.format == 1 {
+            k.has_machine = true
+            t.machine = read_kern_machine(data, at + header, end)
+            t.digest = table_digest(data, t.machine)
+        }
+        k.subtables.push(t)
+        at = at + length
+    }
+    k
+}
+
+/// Where the first pair is that isn't before a key.
+priv fn first_kern_pair(data: [u8], t: KernTable, key: u32) -> u64 {
+    let pairs = t.start + t.header + 8
+    let count = u16_at(data, pairs - 8).to_u64()
+    if pairs + count * 6 > t.end { return pairs + count * 6 }
+    let (low, high) = (0u64, count)
+    while low < high {
+        let middle = (low + high) / 2
+        if u32_at(data, pairs + middle * 6) < key { low = middle + 1 } else { high = middle }
+    }
+    pairs + low * 6
+}
+
+/// How much closer two glyphs are.
+priv fn kern_of(data: [u8], t: KernTable, left: u32, right: u32) -> i32 {
+    if left > 0xffff || right > 0xffff { return 0 }
+    let at = t.start + t.header
+    match t.format {
+        0 => {
+            let key = (left << 16) | right
+            let pair = first_kern_pair(data, t, key)
+            if pair + 6 <= at + 8 + u16_at(data, at).to_u64() * 6 && u32_at(data, pair) == key { i16_at(data, pair + 4) } else { 0 }
+        }
+        2 => {
+            let first = kern_class(data, t, u16_at(data, at + 2), left)
+            let second = kern_class(data, t, u16_at(data, at + 4), right)
+            if first == NO_VALUE || second == NO_VALUE { return 0 }
+            // The class of the left glyph is where its row is.
+            if first < u16_at(data, at + 6) { return 0 }
+            let place = t.start + (first + second).to_u64()
+            if place + 2 > t.end { 0 } else { i16_at(data, place) }
+        }
+        3 => {
+            let glyphs = u16_at(data, at)
+            if left >= glyphs || right >= glyphs || at + 6 > t.end { return 0 }
+            let values = data[at + 2].to_u64()
+            let lefts = data[at + 3].to_u64()
+            let rights = data[at + 4].to_u64()
+            let classes = at + 6 + values * 2
+            let indices = classes + glyphs.to_u64() * 2
+            if indices + lefts * rights > t.end { return 0 }
+            let first = data[classes + left.to_u64()].to_u64()
+            let second = data[classes + glyphs.to_u64() + right.to_u64()].to_u64()
+            if first >= lefts || second >= rights { return 0 }
+            let index = data[indices + first * rights + second].to_u64()
+            if index >= values { 0 } else { i16_at(data, at + 6 + index * 2) }
+        }
+        _ => 0
+    }
+}
+
+priv fn kern_class(data: [u8], t: KernTable, offset: u32, glyph: u32) -> u32 {
+    let table = t.start + offset.to_u64()
+    let first = u16_at(data, table)
+    if glyph < first || glyph - first >= u16_at(data, table + 2) { return NO_VALUE }
+    let at = table + 4 + (glyph - first).to_u64() * 2
+    if at + 2 > t.end { NO_VALUE } else { u16_at(data, at) }
+}
+
+/// Hangs every glyph on the one before it, so that moving one up or down moves the rest of the line too.
+priv fn chain_all(mut b: Buffer) {
+    for i in 0..b.len {
+        b.pos[i].attach = ATTACH_CURSIVE
+        b.pos[i].chain = if b.rtl { 1 } else { -1 }
+    }
+}
+
+priv fn apply_kern(f: Face, p: Plan, mut b: Buffer) {
+    update_digest(mut b)
+    let turned = false
+    let chained = false
+    for i in 0..f.kern.subtables.len() {
+        if !charge(mut b, b.len) { break }
+        if !kern_meets(f.kern.data, f.kern.subtables[i], b) { continue }
+        let cross = f.kern.subtables[i].cross
+        if cross && !chained {
+            chained = true
+            chain_all(mut b)
+        }
+        if b.rtl != turned {
+            let all = b.len
+            reverse_infos(mut b, 0, all)
+            turned = !turned
+        }
+        if f.kern.subtables[i].format == 1 {
+            let t = AatTable { machine: f.kern.subtables[i].machine, coverage: 0, flags: 0 }
+            run_machine(f, p, f.kern.data, t, cross, turned, mut b)
+        } else if p.kern != 0 {
+            kern_pairs(f, p, mut b, cross, i, false)
+        }
+    }
+    if turned {
+        let all = b.len
+        reverse_infos(mut b, 0, all)
+    }
+}
+
+/// Whether a subtable has anything for the glyphs of a text.
+priv fn kern_meets(data: [u8], t: KernTable, b: Buffer) -> bool {
+    if t.varies || t.vertical { return false }
+    if t.format == 1 { return meets(data, t.machine, t.digest, b) }
+    for i in 0..b.len {
+        if kern_has_left(data, t, b.info[i].glyph) { return true }
+    }
+    false
+}
+
+priv fn kern_has_left(data: [u8], t: KernTable, glyph: u32) -> bool {
+    let at = t.start + t.header
+    match t.format {
+        0 => {
+            let pair = first_kern_pair(data, t, glyph << 16)
+            pair < at + 8 + u16_at(data, at).to_u64() * 6 && u16_at(data, pair) == glyph
+        }
+        2 => kern_class(data, t, u16_at(data, at + 2), glyph) != NO_VALUE
+        3 => glyph < u16_at(data, at)
+        _ => false
+    }
+}
+
+/// Moves each pair of glyphs that aren't marks, by a subtable of `kern` or of `kerx`.
+priv fn kern_pairs(f: Face, p: Plan, mut b: Buffer, cross: bool, index: u64, newer: bool) {
+    let c = Apply { gpos: true, mask: p.kern, flags: 8 }
+    set_matchers(mut c)
+    let i: u64 = 0
+    while i < b.len && b.work >= 0 {
+        if b.info[i].mask & p.kern == 0 {
+            i += 1
+            continue
+        }
+        let j = next_seen(f.gdef, c.input, b, i)
+        let _ = charge(mut b, j.1 - i)
+        if j.0 == NOWHERE {
+            i = if newer { i + 1 } else { j.1 }
+            continue
+        }
+        let (left, right) = (b.info[i].glyph, b.info[j.0].glyph)
+        let kern = if newer {
+            kerx_of(f.aat.kerx, f.aat.kerns[index], left, right)
+        } else {
+            kern_of(f.kern.data, f.kern.subtables[index], left, right)
+        }
+        if kern != 0 { move_pair(mut b, i, j.0, kern, cross) }
+        i = j.0
+    }
+}
+
+/// The next glyph that a lookup sees, and where to go on if there's none.
+priv fn next_seen(d: Gdef, m: Matcher, b: Buffer, at: u64) -> (u64, u64) {
+    let plain = Pattern { how: .Plain, at: 0, count: 1 }
+    for j in at + 1..b.len {
+        match fit([], d, m, b.info[j], plain, 0) {
+            .Fits => return (j, j)
+            .Fails => return (NOWHERE, j + 1)
+            .Passed => {}
+        }
+    }
+    (NOWHERE, b.len)
+}
+
+priv fn move_pair(mut b: Buffer, i: u64, j: u64, kern: i32, cross: bool) {
+    if cross {
+        b.pos[j].y_offset = kern
+        b.seen |= SEEN_ATTACHMENTS
+    } else {
+        let half = kern >> 1
+        let rest = kern - half
+        b.pos[i].x_advance = add32(b.pos[i].x_advance, half)
+        b.pos[j].x_advance = add32(b.pos[j].x_advance, rest)
+        b.pos[j].x_offset = add32(b.pos[j].x_offset, rest)
+    }
+    unsafe_to_break(mut b, i, j + 1)
+}

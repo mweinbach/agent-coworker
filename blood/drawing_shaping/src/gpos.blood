@@ -1,0 +1,415 @@
+// Lookups that move glyphs. Only text that runs horizontally is placed.
+
+namespace drawing_shaping
+
+/// Adds a value record to the position of a glyph. Gives whether it had anything to add.
+priv fn add_value(d: Gdef, data: [u8], mut b: Buffer, i: u64, base: u64, at: u64, format: u32) -> bool {
+    if i >= b.pos.len() { return false }
+    if format == 4 {
+        // Most kerning.
+        let value = i16_at(data, at)
+        b.pos[i].x_advance = add32(b.pos[i].x_advance, value)
+        return value != 0
+    }
+    let p = b.pos[i]
+    let worked = false
+    let place = at
+    for bit in 0u32..8 {
+        if (format >> bit) & 1 == 0 { continue }
+        let raw = u16_at(data, place)
+        place += 2
+        // The advance of vertical text, in units and as a device table.
+        if bit == 3 || bit == 7 { continue }
+        let value = signed16(raw)
+        if bit >= 4 {
+            if d.store == 0 || raw == 0 { continue }
+            let delta = device_delta(d, data, base + raw.to_u64())
+            if delta != 0.0 { worked = true }
+            value = rounded(delta)
+        } else if value != 0 {
+            worked = true
+        }
+        match bit & 3 {
+            0 => { p.x_offset = add32(p.x_offset, value) }
+            1 => { p.y_offset = add32(p.y_offset, value) }
+            _ => { p.x_advance = add32(p.x_advance, value) }
+        }
+    }
+    b.pos[i] = p
+    worked
+}
+
+// --- Pairs ---
+
+/// The glyph that is paired with the one that the lookup is at, or `NOWHERE`.
+priv fn second_glyph(l: Layout, d: Gdef, mut c: Apply, b: Buffer) -> u64 {
+    if c.second_of != b.at {
+        c.second_of = b.at
+        let m = matcher_at(c, b, false)
+        c.second = next_fit(l.data, d, mut c, m, b, b.at, Pattern { how: .Plain, at: 0, count: 1 }, 0)
+    }
+    c.second
+}
+
+priv fn apply_glyph_pairs(l: Layout, d: Gdef, mut c: Apply, mut b: Buffer, s: Subtable, index: u64) -> bool {
+    let second = second_glyph(l, d, mut c, b)
+    if second == NOWHERE || index >= u16_at(l.data, s.at + 8).to_u64() { return false }
+    let set = offset16(l.data, s.at, s.at + 10 + index * 2)
+    if set == 0 { return false }
+    let glyph = b.info[second].glyph
+    let format1 = u16_at(l.data, s.at + 4)
+    let format2 = u16_at(l.data, s.at + 6)
+    let size = 2 + value_size(format1) + value_size(format2)
+    let low: u64 = 0
+    let high = u16_at(l.data, set).to_u64()
+    while low < high {
+        let middle = (low + high) / 2
+        let record = set + 2 + middle * size
+        if record + 2 > l.data.len() { return false }
+        let found = u16_at(l.data, record)
+        if found == glyph {
+            add_pair(d, l.data, mut b, second, set, record + 2, format1, format2)
+            return true
+        }
+        if found < glyph { low = middle + 1 } else { high = middle }
+    }
+    false
+}
+
+priv fn apply_class_pairs(l: Layout, d: Gdef, mut c: Apply, mut b: Buffer, s: Subtable) -> bool {
+    let second = second_glyph(l, d, mut c, b)
+    if second == NOWHERE { return false }
+    let count1 = u16_at(l.data, s.at + 12)
+    let count2 = u16_at(l.data, s.at + 14)
+    let class1 = class_of(l.data, offset16(l.data, s.at, s.at + 8), b.info[b.at].glyph)
+    let class2 = class_of(l.data, offset16(l.data, s.at, s.at + 10), b.info[second].glyph)
+    if class1 >= count1 || class2 >= count2 { return false }
+    let format1 = u16_at(l.data, s.at + 4)
+    let format2 = u16_at(l.data, s.at + 6)
+    let size = value_size(format1) + value_size(format2)
+    let record = s.at + 16 + (class1.to_u64() * count2.to_u64() + class2.to_u64()) * size
+    add_pair(d, l.data, mut b, second, s.at, record, format1, format2)
+    true
+}
+
+priv fn add_pair(d: Gdef, data: [u8], mut b: Buffer, second: u64, base: u64, at: u64, format1: u32, format2: u32) {
+    let first_worked = format1 != 0 && add_value(d, data, mut b, b.at, base, at, format1)
+    let second_worked = format2 != 0 && add_value(d, data, mut b, second, base, at + value_size(format1), format2)
+    if first_worked || second_worked { unsafe_to_break(mut b, b.at, second + 1) }
+    let next = second
+    if format2 != 0 {
+        next += 1
+        unsafe_to_break(mut b, b.at, next + 1)
+    }
+    b.at = next
+}
+
+// --- Anchors ---
+
+priv fn anchor(d: Gdef, data: [u8], at: u64) -> (f32, f32) {
+    let x = i16_at(data, at + 2).to_f32()
+    let y = i16_at(data, at + 4).to_f32()
+    if d.store != 0 && u16_at(data, at) == 3 {
+        x += device_delta(d, data, offset16(data, at, at + 6))
+        y += device_delta(d, data, offset16(data, at, at + 8))
+    }
+    (x, y)
+}
+
+@inline
+priv fn is_anchor(data: [u8], at: u64) -> bool {
+    if at == 0 || at + 6 > data.len() { return false }
+    let format = u16_at(data, at)
+    format >= 1 && format <= 3
+}
+
+/// Joins the exit of the glyph before to the entry of this one.
+priv fn apply_cursive(l: Layout, d: Gdef, mut c: Apply, mut b: Buffer, s: Subtable, index: u64) -> bool {
+    let count = u16_at(l.data, s.at + 4).to_u64()
+    if index >= count { return false }
+    let entry_at = offset16(l.data, s.at, s.at + 6 + index * 4)
+    if !is_anchor(l.data, entry_at) { return false }
+    let m = matcher_at(c, b, false)
+    let i = previous_fit(l.data, d, mut c, m, b, b.at, Pattern { how: .Plain, at: 0, count: 1 }, 0)
+    if i == NOWHERE { return false }
+    let before = coverage_of(l.data, s.coverage, b.info[i].glyph)
+    if before == NOT_COVERED || before >= count { return false }
+    let exit_at = offset16(l.data, s.at, s.at + 8 + before * 4)
+    if !is_anchor(l.data, exit_at) { return false }
+    let (exit_xf, exit_yf) = anchor(d, l.data, exit_at)
+    let (entry_xf, entry_yf) = anchor(d, l.data, entry_at)
+    let (exit_x, exit_y) = (rounded(exit_xf), rounded(exit_yf))
+    let (entry_x, entry_y) = (rounded(entry_xf), rounded(entry_yf))
+    let j = b.at
+    unsafe_to_break(mut b, i, j + 1)
+    if b.rtl {
+        let delta = add32(exit_x, b.pos[i].x_offset)
+        b.pos[i].x_advance = add32(b.pos[i].x_advance, neg32(delta))
+        b.pos[i].x_offset = add32(b.pos[i].x_offset, neg32(delta))
+        b.pos[j].x_advance = add32(entry_x, b.pos[j].x_offset)
+    } else {
+        b.pos[i].x_advance = add32(exit_x, b.pos[i].x_offset)
+        let delta = add32(entry_x, b.pos[j].x_offset)
+        b.pos[j].x_advance = add32(b.pos[j].x_advance, neg32(delta))
+        b.pos[j].x_offset = add32(b.pos[j].x_offset, neg32(delta))
+    }
+    // One of the two stays on the line, and the other one is moved up or down with it.
+    let (child, parent) = (i, j)
+    let y_offset = add32(entry_y, neg32(exit_y))
+    if c.flags & 1 == 0 {
+        child = j
+        parent = i
+        y_offset = neg32(y_offset)
+    }
+    reverse_chain(mut b.pos, child, parent)
+    b.pos[child].attach = ATTACH_CURSIVE
+    b.pos[child].chain = chain_to(child, parent)
+    b.pos[child].y_offset = y_offset
+    b.seen |= SEEN_ATTACHMENTS
+    if b.pos[parent].chain == 0 - b.pos[child].chain {
+        b.pos[parent].chain = 0
+        b.pos[parent].y_offset = 0
+    }
+    b.at += 1
+    true
+}
+
+/// The distance from a glyph to the one that it hangs on, or 0 if it's too far.
+priv fn chain_to(from: u64, to: u64) -> i32 {
+    let distance = to.to_i64() - from.to_i64()
+    if distance < -32768 || distance > 32767 { 0 } else { distance.to_i32() }
+}
+
+/// The glyph that another one hangs on, or `NOWHERE`.
+@inline
+priv fn parent_of(pos: Vec<GlyphPosition>, i: u64) -> u64 {
+    let at = i.to_i64() + pos[i].chain.to_i64()
+    if at < 0 || at.to_u64() >= pos.len() { NOWHERE } else { at.to_u64() }
+}
+
+/// If a glyph hung on another one already, turns that chain around so that all of it hangs on the new one.
+priv fn reverse_chain(mut pos: Vec<GlyphPosition>, start: u64, new_parent: u64) {
+    // The glyphs of the chain up to where it ends or gets to one that it had already.
+    let chain: Vec<u64> = []
+    let steps: Vec<i32> = []
+    let kinds: Vec<u8> = []
+    let i = start
+    loop {
+        let p = pos[i]
+        if p.chain == 0 || p.attach & ATTACH_CURSIVE == 0 { break }
+        let next = parent_of(pos, i)
+        pos[i].chain = 0
+        if next == NOWHERE || next == new_parent { break }
+        chain.push(i)
+        steps.push(p.chain)
+        kinds.push(p.attach)
+        i = next
+    }
+    let k = chain.len()
+    while k > 0 {
+        k -= 1
+        let from = chain[k]
+        let to = (from.to_i64() + steps[k].to_i64()).to_u64()
+        pos[to].y_offset = neg32(pos[from].y_offset)
+        pos[to].chain = 0 - steps[k]
+        pos[to].attach = kinds[k]
+    }
+}
+
+// --- Marks ---
+
+/// The place of a mark's anchor and the class of the mark, or `NOWHERE`.
+priv fn mark_anchor(data: [u8], marks: u64, index: u64) -> (u64, u64) {
+    if marks == 0 || index >= u16_at(data, marks).to_u64() { return (NOWHERE, 0) }
+    let record = marks + 2 + index * 4
+    let at = marks + u16_at(data, record + 2).to_u64()
+    if !is_anchor(data, at) { return (NOWHERE, 0) }
+    (at, u16_at(data, record).to_u64())
+}
+
+/// The anchor in a table with a row for each glyph or component and a column for each class.
+priv fn base_anchor(data: [u8], rows: u64, row: u64, classes: u64, class: u64) -> u64 {
+    if rows == 0 || row >= u16_at(data, rows).to_u64() || class >= classes { return NOWHERE }
+    let at = offset16(data, rows, rows + 2 + (row * classes + class) * 2)
+    if is_anchor(data, at) { at } else { NOWHERE }
+}
+
+priv fn attach_mark(l: Layout, d: Gdef, mut b: Buffer, base: u64, base_at: u64, mark_at: u64) {
+    let (base_x, base_y) = anchor(d, l.data, base_at)
+    let (mark_x, mark_y) = anchor(d, l.data, mark_at)
+    let i = b.at
+    unsafe_to_break(mut b, base, i + 1)
+    b.at += 1
+    // Before the mark hangs on something else, as the base can hang on the mark until now.
+    let (raised, steps) = raised_by(b.pos, base)
+    let _ = charge(mut b, steps)
+    let chain = chain_to(i, base)
+    b.pos[i].chain = chain
+    if chain == 0 { return }
+    b.pos[i].x_offset = rounded(base_x - mark_x)
+    b.pos[i].y_offset = add32(rounded(base_y - mark_y), raised)
+    b.pos[i].attach = ATTACH_MARK
+    b.seen |= SEEN_ATTACHMENTS
+}
+
+/// How far up a glyph is moved by those that it's joined to, and how many there are.
+priv fn raised_by(pos: Vec<GlyphPosition>, start: u64) -> (i32, u64) {
+    let i = start
+    let offset = pos[i].y_offset
+    let steps: u64 = 0
+    // A chain can't be longer than the text, unless it goes in circles.
+    while steps < pos.len() {
+        if pos[i].attach & ATTACH_CURSIVE == 0 || pos[i].chain == 0 { break }
+        let next = parent_of(pos, i)
+        if next == NOWHERE { break }
+        i = next
+        offset = add32(offset, pos[i].y_offset)
+        steps += 1
+    }
+    (offset, steps)
+}
+
+/// Looks back for the glyph that a mark hangs on, or gives `NOWHERE`.
+priv fn find_base(l: Layout, d: Gdef, mut c: Apply, b: Buffer, coverage: u64, of_ligature: bool) -> u64 {
+    if c.last_base_until > b.at {
+        c.last_base_until = 0
+        c.last_base = NOWHERE
+    }
+    let m = matcher_at(c, b, false)
+    m.flags = GLYPH_MARK.to_u32()
+    let plain = Pattern { how: .Plain, at: 0, count: 1 }
+    let j = b.at
+    while j > c.last_base_until {
+        j -= 1
+        if fit(l.data, d, m, b.info[j], plain, 0) != .Fits { continue }
+        let takes_marks = if of_ligature {
+            !is_multiplied(b.info[j]) || lig_comp(b.info[j]) == 0
+        } else {
+            is_first_piece(b, j)
+        }
+        if takes_marks || covers(l.data, coverage, b.info[j].glyph) {
+            c.last_base = j
+            break
+        }
+    }
+    c.walked += b.at - j
+    c.last_base_until = b.at
+    c.last_base
+}
+
+/// Marks hang on the first of the glyphs that one glyph was split into.
+priv fn is_first_piece(b: Buffer, i: u64) -> bool {
+    let g = b.info[i]
+    if !is_multiplied(g) || lig_comp(g) == 0 || i == 0 { return true }
+    let before = b.info[i - 1]
+    is_mark(before) || !is_multiplied(before) || lig_id(g) != lig_id(before) || lig_comp(g) != lig_comp(before) + 1
+}
+
+priv fn apply_mark_to_base(l: Layout, d: Gdef, mut c: Apply, mut b: Buffer, s: Subtable, index: u64) -> bool {
+    let coverage = offset16(l.data, s.at, s.at + 4)
+    if !is_coverage(l.data, coverage) { return false }
+    let base = find_base(l, d, mut c, b, coverage, false)
+    if base == NOWHERE { return false }
+    let row = coverage_of(l.data, coverage, b.info[base].glyph)
+    if row == NOT_COVERED { return false }
+    let (mark_at, class) = mark_anchor(l.data, offset16(l.data, s.at, s.at + 8), index)
+    if mark_at == NOWHERE { return false }
+    let rows = offset16(l.data, s.at, s.at + 10)
+    let base_at = base_anchor(l.data, rows, row, u16_at(l.data, s.at + 6).to_u64(), class)
+    if base_at == NOWHERE { return false }
+    attach_mark(l, d, mut b, base, base_at, mark_at)
+    true
+}
+
+priv fn apply_mark_to_ligature(l: Layout, d: Gdef, mut c: Apply, mut b: Buffer, s: Subtable, index: u64) -> bool {
+    let coverage = offset16(l.data, s.at, s.at + 4)
+    if !is_coverage(l.data, coverage) { return false }
+    let base = find_base(l, d, mut c, b, coverage, true)
+    if base == NOWHERE { return false }
+    let g = b.info[base]
+    let number = coverage_of(l.data, coverage, g.glyph)
+    let ligatures = offset16(l.data, s.at, s.at + 10)
+    if number == NOT_COVERED || ligatures == 0 || number >= u16_at(l.data, ligatures).to_u64() { return false }
+    let rows = offset16(l.data, ligatures, ligatures + 2 + number * 2)
+    let comps = u16_at(l.data, rows)
+    if rows == 0 || comps == 0 { return false }
+    // A mark of the ligature goes to its component, and every other one to the last.
+    let mark = b.info[b.at]
+    let row = comps
+    if lig_id(g) != 0 && lig_id(g) == lig_id(mark) && lig_comp(mark) > 0 { row = std.num.min(lig_comp(mark), comps) }
+    let (mark_at, class) = mark_anchor(l.data, offset16(l.data, s.at, s.at + 8), index)
+    if mark_at == NOWHERE { return false }
+    let base_at = base_anchor(l.data, rows, (row - 1).to_u64(), u16_at(l.data, s.at + 6).to_u64(), class)
+    if base_at == NOWHERE { return false }
+    attach_mark(l, d, mut b, base, base_at, mark_at)
+    true
+}
+
+priv fn apply_mark_to_mark(l: Layout, d: Gdef, mut c: Apply, mut b: Buffer, s: Subtable, index: u64) -> bool {
+    let m = matcher_at(c, b, false)
+    m.flags &= ~0x0e
+    let j = previous_fit(l.data, d, mut c, m, b, b.at, Pattern { how: .Plain, at: 0, count: 1 }, 0)
+    if j == NOWHERE || !is_mark(b.info[j]) { return false }
+    let (one, two) = (b.info[b.at], b.info[j])
+    let (id1, id2) = (lig_id(one), lig_id(two))
+    let (comp1, comp2) = (lig_comp(one), lig_comp(two))
+    let belong = if id1 == id2 {
+        // Both on the same letter, or on the same part of a ligature.
+        id1 == 0 || comp1 == comp2
+    } else {
+        // One of them can be a ligature itself.
+        (id1 > 0 && comp1 == 0) || (id2 > 0 && comp2 == 0)
+    }
+    if !belong { return false }
+    let row = coverage_of(l.data, offset16(l.data, s.at, s.at + 4), two.glyph)
+    if row == NOT_COVERED { return false }
+    let (mark_at, class) = mark_anchor(l.data, offset16(l.data, s.at, s.at + 8), index)
+    if mark_at == NOWHERE { return false }
+    let rows = offset16(l.data, s.at, s.at + 10)
+    let base_at = base_anchor(l.data, rows, row, u16_at(l.data, s.at + 6).to_u64(), class)
+    if base_at == NOWHERE { return false }
+    attach_mark(l, d, mut b, j, base_at, mark_at)
+    true
+}
+
+// --- After all lookups ---
+
+/// Adds to each glyph how the one that it hangs on was moved.
+priv fn finish_offsets(mut b: Buffer) {
+    if b.seen & SEEN_ATTACHMENTS == 0 { return }
+    for k in 0..b.len {
+        let i = if b.rtl { b.len - 1 - k } else { k }
+        if b.pos[i].chain != 0 { add_parent_offset(mut b, i, MAX_NESTING) }
+    }
+}
+
+priv fn add_parent_offset(mut b: Buffer, i: u64, depth: u64) {
+    let p = b.pos[i]
+    let j = parent_of(b.pos, i)
+    b.pos[i].chain = 0
+    if j == NOWHERE || j >= b.len || depth == 0 { return }
+    if b.pos[j].chain != 0 { add_parent_offset(mut b, j, depth - 1) }
+    let parent = b.pos[j]
+    if p.attach == ATTACH_CURSIVE {
+        b.pos[i].y_offset = add32(b.pos[i].y_offset, parent.y_offset)
+        return
+    }
+    if p.attach != ATTACH_MARK { return }
+    let x = add32(b.pos[i].x_offset, parent.x_offset)
+    let y = b.pos[i].y_offset
+    let (first, end) = if j < i { (j, i) } else { (i, j) }
+    // The advances between the two. Text from right to left has them on the other side of the glyphs.
+    if b.rtl {
+        first += 1
+        end += 1
+    }
+    let back = (j < i) != b.rtl
+    if !charge(mut b, end - first) { return }
+    for k in first..end {
+        let q = b.pos[k]
+        x = add32(x, if back { neg32(q.x_advance) } else { q.x_advance })
+        y = add32(y, if back { neg32(q.y_advance) } else { q.y_advance })
+    }
+    b.pos[i].x_offset = x
+    b.pos[i].y_offset = y
+}

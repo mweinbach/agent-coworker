@@ -1,0 +1,217 @@
+/// Rust wrote the cases, see `crates/cowork-office/src/blood_interop/shaping.rs`.
+namespace drawing_shaping
+
+// Far more cases, which are only there after `COWORK_WRITE_SHAPING_CASES=1 cargo test -p cowork-office shaping`.
+const MORE: str = "../target/shaping/"
+
+/// The text of a row of code points in hexadecimal.
+priv fn text_of(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for part in raw.split(" ") {
+        if part.is_empty() { continue }
+        push_char(mut out, hexadecimal(part))
+    }
+    out.to_str() catch { std.Malformed { .. } => "not a text" }
+}
+
+priv fn push_char(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        out.push_byte((0xc0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 0x3f)).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xe0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (c & 0x3f)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (c & 0x3f)).to_u8())
+    }
+}
+
+priv fn numbers_text(items: Vec<u64>) -> str {
+    let out = ""
+    for item in items {
+        if !out.is_empty() { out.push(" ") }
+        std.text.push_u64(mut out, item)
+    }
+    out
+}
+
+priv fn levels_text(text: str, base: Option<u8>) -> str {
+    let b = bidi(text, base)
+    let out = ""
+    for p in b.paragraphs {
+        if p.start > 0 { out.push("/") }
+        let line = b.line_levels(p.start, p.end, p.level)
+        out.push("${p.level}:")
+        push_char_levels(mut out, text, p, b.levels[p.start..p.end])
+        out.push(":")
+        push_char_levels(mut out, text, p, line)
+    }
+    out
+}
+
+priv fn push_char_levels(mut out: str, text: str, p: BidiParagraph, levels: [u8]) {
+    for i in p.start..p.end {
+        if !text.is_char_boundary(i) { continue }
+        if i > p.start { out.push(" ") }
+        std.text.push_u64(mut out, levels[i - p.start].to_u64())
+    }
+}
+
+priv fn breaks_text(text: str) -> str {
+    let out = ""
+    for b in line_breaks(text) {
+        if !out.is_empty() { out.push(" ") }
+        std.text.push_u64(mut out, b.at)
+        if b.mandatory { out.push("!") }
+    }
+    out
+}
+
+/// Compares every line of a file, and gives the first few that differ.
+priv fn wrong_texts(cases: str) -> str {
+    let wrong = ""
+    let count: u64 = 0
+    for line in cases.split("\n") {
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        let text = text_of(parts[0])
+        let made: Vec<str> = [
+            levels_text(text, .None),
+            levels_text(text, .Some(LEVEL_LTR)),
+            levels_text(text, .Some(LEVEL_RTL)),
+            breaks_text(text),
+            numbers_text(graphemes(text)),
+            numbers_text(words(text)),
+        ]
+        for i in 0..made.len() {
+            if made[i] == parts[i + 1] { continue }
+            count += 1
+            if count < 6 { wrong.push("\n${parts[0]}\n  $i made   ${made[i]}\n  $i wanted ${parts[i + 1]}") }
+        }
+        // Backwards, the clusters are the same.
+        let starts = graphemes(text)
+        let end = text.len()
+        for i in 0..starts.len() {
+            let start = previous_grapheme(text, end)
+            if start != starts[starts.len() - 1 - i] {
+                count += 1
+                if count < 6 { wrong.push("\n${parts[0]}\n  cluster before $end made $start") }
+                break
+            }
+            end = start
+        }
+    }
+    if count == 0 { "" } else { "$count differ:$wrong" }
+}
+
+test "direction, line breaks, graphemes and words are as in Rust" {
+    provide { std.sys.Host } {
+        assert wrong_texts(office_fixtures.text("interop/shaping/texts.txt")?) == ""
+    }
+}
+
+test "direction, line breaks, graphemes and words are as in Rust for far more texts" {
+    provide { std.sys.Host } {
+        if std.sys.Fs.exists("${MORE}texts.txt")? { assert wrong_texts(std.sys.Fs.read_text("${MORE}texts.txt")?) == "" }
+    }
+}
+
+/// Each place where one of the three starts something, with places after the character counted from its end.
+priv fn places_text(places: Vec<u64>, end: u64) -> str {
+    let out = ""
+    for at in places {
+        if !out.is_empty() { out.push(" ") }
+        if at >= end { out.push("+") }
+        std.text.push_u64(mut out, if at >= end { at - end } else { at })
+    }
+    out
+}
+
+const AROUND: [(str, str); 14] = [
+    ("", ""),
+    ("", "\u{301}"),
+    ("a", "a"),
+    ("1", "1"),
+    ("\n", "\n"),
+    ("\u{915}\u{94d}", "\u{915}"),
+    ("\u{915}", "\u{94d}\u{915}"),
+    ("\u{1f600}\u{200d}", "\u{200d}\u{1f600}"),
+    ("\u{ac00}", "\u{ac01}"),
+    ("\u{1100}", "\u{11a8}"),
+    ("\u{30a2}", "\u{30a2}"),
+    ("\u{5d0}", "\u{5d0}"),
+    ("\u{1f1e9}", "\u{1f1e9}\u{1f1e9}"),
+    ("_ ", " _"),
+]
+
+const CLASS_NAMES: str = "AL AN B BN CS EN ES ET FSI L LRE LRI LRO NSM ON PDF PDI R RLE RLI RLO S WS"
+
+/// Compares the rows of the file that `half` picks, so that two tests can run at the same time.
+priv fn wrong_characters(cases: str, half: u64) -> str fails { std.Malformed } {
+    let names = CLASS_NAMES.split(" ")
+    let wrong: u64 = 0
+    let shown = ""
+    let row: u64 = 0
+    for line in cases.split("\n") {
+        row += 1
+        if line.is_empty() || row % 2 != half { continue }
+        let parts = line.split("\t")
+        let range = parts[0].split(" ")
+        let (first, last) = (hexadecimal(range[0]), hexadecimal(range[1]))
+        // The middle of a long row is looked at in part.
+        let c = first
+        while c <= last {
+            if c < 0xd800 || c > 0xdfff {
+                let made = names[bidi_class(c).to_u64()].clone()
+                for i in 0..AROUND.len() {
+                    let bytes = std.bytes.Bytes.new()
+                    bytes.push_str(AROUND[i].0)
+                    push_char(mut bytes, c)
+                    let end = bytes.len()
+                    bytes.push_str(AROUND[i].1)
+                    let text = bytes.to_str()?
+                    let breaks: Vec<u64> = []
+                    for b in line_breaks(text) { if !b.mandatory { breaks.push(b.at) } }
+                    made.push("|${places_text(breaks, end)},${places_text(graphemes(text), end)},${places_text(words(text), end)}")
+                }
+                if made != parts[1] {
+                    wrong += 1
+                    if wrong < 6 { shown.push("\n$c\n  $made\n  ${parts[1]}") }
+                }
+            }
+            c += if c - first > 40 && last - c > 40 { 211 } else { 1 }
+        }
+    }
+    shown
+}
+
+test "every character does the same as in Rust next to others" {
+    provide { std.sys.Host } {
+        if std.sys.Fs.exists("${MORE}characters.txt")? {
+            assert wrong_characters(std.sys.Fs.read_text("${MORE}characters.txt")?, 0)? == ""
+        }
+    }
+}
+
+test "every character does the same as in Rust next to others, the other half" {
+    provide { std.sys.Host } {
+        if std.sys.Fs.exists("${MORE}characters.txt")? {
+            assert wrong_characters(std.sys.Fs.read_text("${MORE}characters.txt")?, 1)? == ""
+        }
+    }
+}
+
+priv fn hexadecimal(raw: str) -> u32 {
+    let c: u32 = 0
+    for i in 0..raw.len() {
+        let digit = raw.byte(i)
+        c = c * 16 + (if digit <= '9' { digit - '0' } else { digit - 'a' + 10 }).to_u32()
+    }
+    c
+}

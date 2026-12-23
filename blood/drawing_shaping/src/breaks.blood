@@ -1,0 +1,356 @@
+// Where a line may break (UAX #14), and graphemes and words (UAX #29).
+
+namespace drawing_shaping
+
+/// A place where a line may or has to end.
+@derive(Copy, Eq, Show)
+pub struct LineBreak {
+    /// The byte that the next line starts with.
+    pub at: u64
+    pub mandatory: bool
+}
+
+/// The breaks of `text` in order. The end of the text is always one, and a mandatory one.
+pub fn line_breaks(text: str) -> Vec<LineBreak> {
+    let out: Vec<LineBreak> = []
+    let state = LB_SOT
+    let joiner = false
+    let at: u64 = 0
+    loop {
+        let class = LB_EOT
+        let size: u64 = 0
+        if at < text.len() {
+            let char = std.text.decode_char(text, at)
+            class = line_class(char.c)
+            size = char.len
+        }
+        let action = LINE_PAIRS[state.to_u64()][class.to_u64()]
+        let mandatory = action & 0x40 != 0
+        // A joiner forbids a break after it, which isn't in the table.
+        if action & 0x80 != 0 && (!joiner || mandatory) { out.push(LineBreak { at, mandatory }) }
+        if at >= text.len() { return out }
+        state = action & 0x3f
+        joiner = class == LB_ZWJ
+        at += size
+    }
+}
+
+// --- Graphemes ---
+
+/// Where the grapheme cluster ends that starts at byte `start`, or `start` at the end of the text.
+pub fn next_grapheme(text: str, start: u64) -> u64 {
+    let size = text.len()
+    if start >= size { return size }
+    let first = std.text.decode_char(text, start)
+    let at = start + first.len
+    let last = grapheme_class(first.c)
+    let flags: u64 = if last & 15 == GC_REGIONAL_INDICATOR { 1 } else { 0 }
+    let picture = last & 15 == GC_EXTENDED_PICTOGRAPHIC
+    // 1 after a consonant, 2 when a linker came after it.
+    let conjunct: u8 = if last & 15 == GC_INCB_CONSONANT { 1 } else { 0 }
+    while at < size {
+        let char = std.text.decode_char(text, at)
+        let now = grapheme_class(char.c)
+        let (a, b) = (last & 15, now & 15)
+        let joined = match pair_rule(a, b) {
+            .Break => false
+            .Join => true
+            .Flags => flags % 2 == 1
+            .Picture => picture
+            .Conjunct => conjunct == 2
+        }
+        if !joined { return at }
+        if b == GC_REGIONAL_INDICATOR { flags += 1 }
+        if b == GC_EXTENDED_PICTOGRAPHIC {
+            picture = true
+        } else if (b != GC_EXTEND && b != GC_ZWJ) || a == GC_ZWJ {
+            picture = false
+        }
+        if b == GC_INCB_CONSONANT {
+            conjunct = 1
+        } else if now & GC_INCB_LINKER != 0 {
+            if conjunct == 1 { conjunct = 2 }
+        } else if now & GC_INCB_EXTEND == 0 {
+            conjunct = 0
+        }
+        last = now
+        at += char.len
+    }
+    size
+}
+
+/// Where the grapheme cluster starts that ends at byte `end`, or 0 at the start of the text.
+pub fn previous_grapheme(text: str, end: u64) -> u64 {
+    let at = std.num.min(end, text.len())
+    if at == 0 { return 0 }
+    let after = char_before(text, at)
+    at = after.1
+    let next = grapheme_class(after.0)
+    while at > 0 {
+        let before = char_before(text, at)
+        let class = grapheme_class(before.0)
+        if grapheme_starts(text, at, class, next) { return at }
+        at = before.1
+        next = class
+    }
+    0
+}
+
+/// The byte that each grapheme cluster starts with.
+pub fn graphemes(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    while at < text.len() {
+        out.push(at)
+        at = next_grapheme(text, at)
+    }
+    out
+}
+
+/// Whether a cluster starts at `at`, between characters of these classes.
+priv fn grapheme_starts(text: str, at: u64, before: u8, after: u8) -> bool {
+    match pair_rule(before & 15, after & 15) {
+        .Break => true
+        .Join => false
+        .Flags => {
+            let count: u64 = 0
+            let i = at
+            while i > 0 {
+                let char = char_before(text, i)
+                if grapheme_class(char.0) & 15 != GC_REGIONAL_INDICATOR { break }
+                count += 1
+                i = char.1
+            }
+            count % 2 == 0
+        }
+        .Picture => {
+            // The joiner itself, then marks, then the first picture.
+            let i = char_before(text, at).1
+            while i > 0 {
+                let char = char_before(text, i)
+                let class = grapheme_class(char.0) & 15
+                if class == GC_EXTENDED_PICTOGRAPHIC { return false }
+                if class != GC_EXTEND { return true }
+                i = char.1
+            }
+            true
+        }
+        .Conjunct => {
+            let linked = false
+            let i = at
+            while i > 0 {
+                let char = char_before(text, i)
+                let class = grapheme_class(char.0)
+                if class & GC_INCB_LINKER != 0 {
+                    linked = true
+                } else if class & GC_INCB_EXTEND == 0 {
+                    return !(linked && class & 15 == GC_INCB_CONSONANT)
+                }
+                i = char.1
+            }
+            true
+        }
+    }
+}
+
+@derive(Copy)
+enum PairRule {
+    Break
+    Join
+    /// After an even number of regional indicators there is a break.
+    Flags
+    /// After a joiner, if a picture came before it.
+    Picture
+    /// A consonant, joined if linkers tie it to one before.
+    Conjunct
+}
+
+priv fn pair_rule(a: u8, b: u8) -> PairRule {
+    if a == GC_CR && b == GC_LF { return .Join }
+    if a == GC_CONTROL || a == GC_CR || a == GC_LF || b == GC_CONTROL || b == GC_CR || b == GC_LF { return .Break }
+    if a == GC_L && (b == GC_L || b == GC_V || b == GC_LV || b == GC_LVT) { return .Join }
+    if (a == GC_LV || a == GC_V) && (b == GC_V || b == GC_T) { return .Join }
+    if (a == GC_LVT || a == GC_T) && b == GC_T { return .Join }
+    if b == GC_EXTEND || b == GC_ZWJ || b == GC_SPACINGMARK || a == GC_PREPEND { return .Join }
+    if b == GC_INCB_CONSONANT { return .Conjunct }
+    if a == GC_ZWJ && b == GC_EXTENDED_PICTOGRAPHIC { return .Picture }
+    if a == GC_REGIONAL_INDICATOR && b == GC_REGIONAL_INDICATOR { return .Flags }
+    .Break
+}
+
+/// The character that ends at `end`, and where it starts.
+priv fn char_before(text: str, end: u64) -> (u32, u64) {
+    let at = end - 1
+    while at > 0 && text.byte(at) & 0xc0 == 0x80 { at -= 1 }
+    let c: u32 = std.text.decode_char(text, at).c
+    (c, at)
+}
+
+// --- Words ---
+
+/// Where the word ends that starts at byte `start`. What is between words counts as one too: a row of spaces, or a single
+/// other character.
+pub fn next_word(text: str, start: u64) -> u64 {
+    let size = text.len()
+    if start >= size { return size }
+    let state = WordState.Start
+    let class = WC_ANY
+    let skipped = false
+    // Where a sign inside a word started, which belongs to the word only if it goes on after it.
+    let sign = start
+    let at = start
+    while at < size {
+        let char = std.text.decode_char(text, at)
+        let whole = word_class(char.c)
+        let end = at + char.len
+        let joined = class == WC_ZWJ
+        class = whole & 0x1f
+        if state != .Start && (class == WC_EXTEND || class == WC_FORMAT || class == WC_ZWJ) {
+            skipped = true
+            at = end
+            continue
+        }
+        if joined && whole & WC_EMOJI != 0 {
+            state = .Emoji
+            at = end
+            continue
+        }
+        match state {
+            .Start => {
+                if class == WC_CR {
+                    if end < size && text.byte(end) == '\n' { return end + 1 }
+                    return end
+                }
+                if class == WC_LF || class == WC_NEWLINE { return end }
+                let next = word_start(class)
+                if next == .Other {
+                    if end >= size { return end }
+                    let after = word_class(std.text.decode_char(text, end).c) & 0x1f
+                    if after != WC_FORMAT && after != WC_EXTEND && after != WC_ZWJ { return end }
+                }
+                state = next
+            }
+            .Space => {
+                if class != WC_WSEGSPACE || skipped { return at }
+            }
+            .Joiner => return at
+            .Emoji => return at
+            .Other => return at
+            .Flags => return at
+            .Letter => {
+                if class == WC_MIDLETTER || class == WC_MIDNUMLET || class == WC_SINGLE_QUOTE {
+                    sign = at
+                    state = .NeedsLetter
+                } else {
+                    let next = word_start(class)
+                    if next != .Letter && next != .Hebrew && next != .Number && next != .Underscore { return at }
+                    state = next
+                }
+            }
+            .Hebrew => {
+                if class == WC_DOUBLE_QUOTE {
+                    sign = at
+                    state = .NeedsHebrew
+                } else if class == WC_SINGLE_QUOTE {
+                    state = .MayHaveLetter
+                } else if class == WC_MIDLETTER || class == WC_MIDNUMLET {
+                    sign = at
+                    state = .NeedsLetter
+                } else {
+                    let next = word_start(class)
+                    if next != .Letter && next != .Hebrew && next != .Number && next != .Underscore { return at }
+                    state = next
+                }
+            }
+            .Number => {
+                if class == WC_MIDNUM || class == WC_MIDNUMLET || class == WC_SINGLE_QUOTE {
+                    sign = at
+                    state = .NeedsNumber
+                } else {
+                    let next = word_start(class)
+                    if next != .Letter && next != .Hebrew && next != .Number && next != .Underscore { return at }
+                    state = next
+                }
+            }
+            .Katakana => {
+                let next = word_start(class)
+                if next != .Katakana && next != .Underscore { return at }
+                state = next
+            }
+            .Underscore => {
+                let next = word_start(class)
+                if next != .Letter && next != .Hebrew && next != .Number && next != .Underscore && next != .Katakana { return at }
+                state = next
+            }
+            .Flag => {
+                if class != WC_REGIONAL_INDICATOR { return at }
+                state = .Flags
+            }
+            .NeedsLetter => {
+                let next = word_start(class)
+                if next != .Letter && next != .Hebrew { return sign }
+                state = next
+            }
+            .NeedsHebrew => {
+                if class != WC_HEBREW_LETTER { return sign }
+                state = .Hebrew
+            }
+            .NeedsNumber => {
+                if class != WC_NUMERIC { return sign }
+                state = .Number
+            }
+            .MayHaveLetter => {
+                let next = word_start(class)
+                if next != .Letter && next != .Hebrew { return at }
+                state = next
+            }
+        }
+        at = end
+    }
+    if state == .NeedsLetter || state == .NeedsHebrew || state == .NeedsNumber { return sign }
+    size
+}
+
+/// The byte that each word starts with, with what is between them.
+pub fn words(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    while at < text.len() {
+        out.push(at)
+        at = next_word(text, at)
+    }
+    out
+}
+
+@derive(Copy, Eq)
+enum WordState {
+    Start
+    Letter
+    Hebrew
+    Number
+    Katakana
+    Underscore
+    Flag
+    Flags
+    Joiner
+    Emoji
+    Space
+    /// Any other character, with the marks after it.
+    Other
+    NeedsLetter
+    NeedsHebrew
+    NeedsNumber
+    MayHaveLetter
+}
+
+priv fn word_start(class: u8) -> WordState {
+    if class == WC_ALETTER { return .Letter }
+    if class == WC_WSEGSPACE { return .Space }
+    if class == WC_NUMERIC { return .Number }
+    if class == WC_HEBREW_LETTER { return .Hebrew }
+    if class == WC_KATAKANA { return .Katakana }
+    if class == WC_EXTENDNUMLET { return .Underscore }
+    if class == WC_REGIONAL_INDICATOR { return .Flag }
+    if class == WC_ZWJ { return .Joiner }
+    .Other
+}

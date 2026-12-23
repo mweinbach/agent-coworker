@@ -1,0 +1,576 @@
+// Which lookups a text goes through, and in which order. That depends on the font, the script, the language, the direction and
+// the features, so it's worked out once and used for every text that has the same.
+
+namespace drawing_shaping
+
+/// The feature is on for the whole text, so it needs no bit of its own.
+priv const F_GLOBAL: u32 = 0x01
+/// Something else does the job if the font doesn't have the feature.
+priv const F_HAS_FALLBACK: u32 = 0x02
+/// The joiners aren't passed over.
+priv const F_MANUAL_ZWNJ: u32 = 0x04
+priv const F_MANUAL_ZWJ: u32 = 0x08
+priv const F_MANUAL_JOINERS: u32 = 0x0c
+priv const F_RANDOM: u32 = 0x20
+priv const F_PER_SYLLABLE: u32 = 0x40
+
+priv const GLOBAL_BIT: u32 = 31
+priv const GLOBAL_MASK: u32 = 0x80000000
+priv const MAX_FEATURE_BITS: u32 = 8
+
+/// Who prepares the text for the lookups.
+@derive(Copy, Eq)
+priv enum Engine {
+    Default
+    /// Does nothing by itself, for fonts that bring state machines with them.
+    Dumb
+    Arabic
+    Hebrew
+    Thai
+    Hangul
+    Indic
+    Khmer
+    Myanmar
+    Zawgyi
+    Universal
+}
+
+/// What happens after the lookups of a stage.
+@derive(Copy, Eq)
+priv enum Pause {
+    Nothing
+    ClearSyllables
+    /// What a lookup made before doesn't count as such any more.
+    ForgetSubstituted
+    ArabicStretch
+    ArabicFallback
+    IndicSyllables
+    IndicFirst
+    IndicLast
+    KhmerSyllables
+    KhmerOrder
+    MyanmarSyllables
+    MyanmarOrder
+    UniversalSyllables
+    UniversalRepha
+    UniversalPrebase
+    UniversalOrder
+}
+
+@derive(Copy, Eq)
+priv enum ZeroMarks {
+    Never
+    Early
+    Late
+}
+
+@derive(Copy, Eq)
+priv enum Normalization {
+    Off
+    Composed
+    /// Decomposes everything first, even what the font has.
+    ComposedFully
+}
+
+@derive(Copy)
+priv struct FeatureInfo {
+    tag: u32
+    seq: u64
+    max: u32
+    flags: u32
+    value: u32
+    stage: u64
+}
+
+@derive(Copy)
+priv struct FeatureMap {
+    tag: u32
+    gsub: u32
+    gpos: u32
+    stage: u64
+    shift: u32
+    mask: u32
+    /// The mask for a value of 1.
+    one: u32
+    missing: bool
+    flags: u32
+}
+
+@derive(Copy)
+priv struct LookupMap {
+    index: u32
+    mask: u32
+    auto_zwnj: bool = true
+    auto_zwj: bool = true
+    random: bool = false
+    per_syllable: bool = false
+}
+
+@derive(Copy)
+priv struct Stage {
+    /// Where the lookups of the next stage begin.
+    end: u64
+    pause: Pause
+}
+
+/// Collects features and pauses for a plan.
+priv struct Planner {
+    script: u32
+    rtl: bool
+    gsub: ScriptChoice
+    gpos: ScriptChoice
+    infos: Vec<FeatureInfo> = []
+    pauses: Vec<Pause> = []
+}
+
+priv struct Plan {
+    script: u32 = 0
+    rtl: bool = false
+    language: u32 = 0
+    wanted: Vec<Feature> = []
+    engine: Engine = .Default
+    gsub: ScriptChoice = ScriptChoice {}
+    gpos: ScriptChoice = ScriptChoice {}
+    global: u32 = GLOBAL_MASK
+    features: Vec<FeatureMap> = []
+    substitutions: Vec<LookupMap> = []
+    stages: Vec<Stage> = []
+    positions: Vec<LookupMap> = []
+    frac: u32 = 0
+    numr: u32 = 0
+    dnom: u32 = 0
+    has_frac: bool = false
+    rtlm: u32 = 0
+    kern: u32 = 0
+    has_gpos_mark: bool = false
+    zero_marks: bool = false
+    guess_classes: bool = false
+    place_marks: bool = false
+    adjust_marks: bool = false
+    use_morx: bool = false
+    use_gpos: bool = false
+    use_kerx: bool = false
+    use_kern: bool = false
+    use_trak: bool = false
+    /// The masks of the features that the engine turns on for some glyphs only.
+    masks: Vec<u32> = []
+    /// What the features mean for every chain of `morx`.
+    chain_flags: Vec<u32> = []
+    arabic: ArabicPlan = ArabicPlan {}
+    indic: IndicPlan = IndicPlan {}
+    khmer: KhmerPlan = KhmerPlan {}
+    universal: UniversalPlan = UniversalPlan {}
+}
+
+// --- Collecting ---
+
+priv fn add_feature(mut p: Planner, tag: u32, flags: u32, value: u32) {
+    p.infos.push(FeatureInfo {
+        tag,
+        seq: p.infos.len(),
+        max: value,
+        flags,
+        value: if flags & F_GLOBAL != 0 { value } else { 0 },
+        stage: p.pauses.len(),
+    })
+}
+
+priv fn enable_feature(mut p: Planner, tag: u32, flags: u32) { add_feature(mut p, tag, flags | F_GLOBAL, 1) }
+
+priv fn add_pause(mut p: Planner, pause: Pause) { p.pauses.push(pause) }
+
+/// Four letters as a number, as OpenType does it.
+priv fn tag_of(name: str) -> u32 {
+    let tag: u32 = 0
+    for i in 0u64..4 { tag = (tag << 8) | (if i < name.len() { name.byte(i).to_u32() } else { 32 }) }
+    tag
+}
+
+priv const TAG_kern: u32 = 0x6b65726e
+priv const TAG_mark: u32 = 0x6d61726b
+priv const TAG_hebr: u32 = 0x68656272
+
+priv fn engine_of(script: u32, found: ScriptChoice) -> Engine {
+    let plain = found.tag == TAG_DFLT || found.tag == TAG_latn
+    if script == SCRIPT_ARABIC { return .Arabic }
+    if script == SCRIPT_SYRIAC { return if found.tag == TAG_DFLT { .Default } else { .Arabic } }
+    if script == SCRIPT_THAI || script == SCRIPT_LAO { return .Thai }
+    if script == SCRIPT_HANGUL { return .Hangul }
+    if script == SCRIPT_HEBREW { return .Hebrew }
+    if script == SCRIPT_KHMER { return .Khmer }
+    if script == SCRIPT_MYANMAR { return if plain || found.tag == tag_of("mymr") { .Default } else { .Myanmar } }
+    if script == SCRIPT_MYANMAR_ZAWGYI { return .Zawgyi }
+    if new_script_tag(script) != 0 {
+        // The third version of the Indic tags is for the universal engine.
+        return if plain { .Default } else if found.tag & 0xff == 0x33 { .Universal } else { .Indic }
+    }
+    for other in UNIVERSAL_SCRIPTS {
+        if other == script { return if plain { .Default } else { .Universal } }
+    }
+    .Default
+}
+
+priv const UNIVERSAL_SCRIPTS: [u32; 91] = [
+    SCRIPT_TIBETAN, SCRIPT_MONGOLIAN, SCRIPT_SINHALA, SCRIPT_BUHID, SCRIPT_HANUNOO, SCRIPT_TAGALOG, SCRIPT_TAGBANWA,
+    SCRIPT_LIMBU, SCRIPT_TAI_LE, SCRIPT_BUGINESE, SCRIPT_KHAROSHTHI, SCRIPT_SYLOTI_NAGRI, SCRIPT_TIFINAGH, SCRIPT_BALINESE,
+    SCRIPT_NKO, SCRIPT_PHAGS_PA, SCRIPT_CHAM, SCRIPT_KAYAH_LI, SCRIPT_LEPCHA, SCRIPT_REJANG, SCRIPT_SAURASHTRA,
+    SCRIPT_SUNDANESE, SCRIPT_EGYPTIAN_HIEROGLYPHS, SCRIPT_JAVANESE, SCRIPT_KAITHI, SCRIPT_MEETEI_MAYEK, SCRIPT_TAI_THAM,
+    SCRIPT_TAI_VIET, SCRIPT_BATAK, SCRIPT_BRAHMI, SCRIPT_MANDAIC, SCRIPT_CHAKMA, SCRIPT_MIAO, SCRIPT_SHARADA, SCRIPT_TAKRI,
+    SCRIPT_DUPLOYAN, SCRIPT_GRANTHA, SCRIPT_KHOJKI, SCRIPT_KHUDAWADI, SCRIPT_MAHAJANI, SCRIPT_MANICHAEAN, SCRIPT_MODI,
+    SCRIPT_PAHAWH_HMONG, SCRIPT_PSALTER_PAHLAVI, SCRIPT_SIDDHAM, SCRIPT_TIRHUTA, SCRIPT_AHOM, SCRIPT_MULTANI, SCRIPT_ADLAM,
+    SCRIPT_BHAIKSUKI, SCRIPT_MARCHEN, SCRIPT_NEWA, SCRIPT_MASARAM_GONDI, SCRIPT_SOYOMBO, SCRIPT_ZANABAZAR_SQUARE,
+    SCRIPT_DOGRA, SCRIPT_GUNJALA_GONDI, SCRIPT_HANIFI_ROHINGYA, SCRIPT_MAKASAR, SCRIPT_MEDEFAIDRIN, SCRIPT_OLD_SOGDIAN,
+    SCRIPT_SOGDIAN, SCRIPT_ELYMAIC, SCRIPT_NANDINAGARI, SCRIPT_NYIAKENG_PUACHUE_HMONG, SCRIPT_WANCHO, SCRIPT_CHORASMIAN,
+    SCRIPT_DIVES_AKURU, SCRIPT_KHITAN_SMALL_SCRIPT, SCRIPT_YEZIDI, SCRIPT_CYPRO_MINOAN, SCRIPT_OLD_UYGHUR, SCRIPT_TANGSA,
+    SCRIPT_TOTO, SCRIPT_VITHKUQI, SCRIPT_KAWI, SCRIPT_NAG_MUNDARI, SCRIPT_GARAY, SCRIPT_GURUNG_KHEMA, SCRIPT_KIRAT_RAI,
+    SCRIPT_OL_ONAL, SCRIPT_SUNUWAR, SCRIPT_TODHRI, SCRIPT_TULU_TIGALARI, SCRIPT_BERIA_ERFE, SCRIPT_SIDETIC, SCRIPT_TAI_YO,
+    SCRIPT_TOLONG_SIKI, SCRIPT_JURCHEN, SCRIPT_PROTO_CUNEIFORM, SCRIPT_SEAL,
+]
+
+/// The second version of the tag of an Indic script or of Myanmar, or 0.
+priv fn new_script_tag(script: u32) -> u32 {
+    if script == SCRIPT_BENGALI { return tag_of("bng2") }
+    if script == SCRIPT_DEVANAGARI { return tag_of("dev2") }
+    if script == SCRIPT_GUJARATI { return tag_of("gjr2") }
+    if script == SCRIPT_GURMUKHI { return tag_of("gur2") }
+    if script == SCRIPT_KANNADA { return tag_of("knd2") }
+    if script == SCRIPT_MALAYALAM { return tag_of("mlm2") }
+    if script == SCRIPT_ORIYA { return tag_of("ory2") }
+    if script == SCRIPT_TAMIL { return tag_of("tml2") }
+    if script == SCRIPT_TELUGU { return tag_of("tel2") }
+    if script == SCRIPT_MYANMAR { return tag_of("mym2") }
+    0
+}
+
+/// The tags that a font can have a script under, the best one first.
+priv fn script_tags(script: u32) -> Vec<u32> {
+    let tags: Vec<u32> = []
+    if script == 0 { return tags }
+    let newer = new_script_tag(script)
+    if newer != 0 {
+        if script != SCRIPT_MYANMAR { tags.push((newer & 0xffffff00) | 0x33) }
+        tags.push(newer)
+    }
+    let old = if script == SCRIPT_MATH {
+        tag_of("math")
+    } else if script == SCRIPT_HIRAGANA {
+        tag_of("kana")
+    } else if script == SCRIPT_LAO {
+        tag_of("lao ")
+    } else if script == SCRIPT_YI {
+        tag_of("yi  ")
+    } else if script == SCRIPT_NKO {
+        tag_of("nko ")
+    } else if script == SCRIPT_VAI {
+        tag_of("vai ")
+    } else {
+        script | 0x20000000
+    }
+    tags.push(old)
+    tags
+}
+
+/// Which way a script runs, `.None` for the ones that run both ways.
+priv fn script_is_rtl(script: u32) -> Option<bool> {
+    for other in RTL_SCRIPTS {
+        if other == script { return .Some(true) }
+    }
+    if script == SCRIPT_OLD_HUNGARIAN || script == SCRIPT_OLD_ITALIC || script == SCRIPT_RUNIC || script == SCRIPT_TIFINAGH {
+        return .None
+    }
+    .Some(false)
+}
+
+priv const RTL_SCRIPTS: [u32; 36] = [
+    SCRIPT_ARABIC, SCRIPT_HEBREW, SCRIPT_SYRIAC, SCRIPT_THAANA, SCRIPT_CYPRIOT, SCRIPT_KHAROSHTHI, SCRIPT_PHOENICIAN,
+    SCRIPT_NKO, SCRIPT_LYDIAN, SCRIPT_AVESTAN, SCRIPT_IMPERIAL_ARAMAIC, SCRIPT_INSCRIPTIONAL_PAHLAVI,
+    SCRIPT_INSCRIPTIONAL_PARTHIAN, SCRIPT_OLD_SOUTH_ARABIAN, SCRIPT_OLD_TURKIC, SCRIPT_SAMARITAN, SCRIPT_MANDAIC,
+    SCRIPT_MEROITIC_CURSIVE, SCRIPT_MEROITIC_HIEROGLYPHS, SCRIPT_MANICHAEAN, SCRIPT_MENDE_KIKAKUI, SCRIPT_NABATAEAN,
+    SCRIPT_OLD_NORTH_ARABIAN, SCRIPT_PALMYRENE, SCRIPT_PSALTER_PAHLAVI, SCRIPT_HATRAN, SCRIPT_ADLAM, SCRIPT_HANIFI_ROHINGYA,
+    SCRIPT_OLD_SOGDIAN, SCRIPT_SOGDIAN, SCRIPT_ELYMAIC, SCRIPT_CHORASMIAN, SCRIPT_YEZIDI, SCRIPT_OLD_UYGHUR, SCRIPT_GARAY,
+    SCRIPT_SIDETIC,
+]
+
+priv fn zero_marks_of(engine: Engine) -> ZeroMarks {
+    match engine {
+        .Default => .Late
+        .Arabic => .Late
+        .Hebrew => .Late
+        .Thai => .Late
+        .Myanmar => .Early
+        .Universal => .Early
+        _ => .Never
+    }
+}
+
+/// Whether marks are put in place by their shape if the font doesn't say where they go.
+priv fn places_marks(engine: Engine) -> bool { engine is .Default | .Arabic | .Hebrew | .Hangul }
+
+priv fn normalization_of(engine: Engine) -> Normalization {
+    match engine {
+        .Hangul => .Off
+        .Zawgyi => .Off
+        .Indic => .ComposedFully
+        .Khmer => .ComposedFully
+        .Myanmar => .ComposedFully
+        .Universal => .ComposedFully
+        _ => .Composed
+    }
+}
+
+priv fn collect_features(f: Face, mut p: Planner, engine: Engine, wanted: [Feature]) {
+    enable_feature(mut p, tag_of("rvrn"), 0)
+    add_pause(mut p, .Nothing)
+    if p.rtl {
+        enable_feature(mut p, tag_of("rtla"), 0)
+        add_feature(mut p, tag_of("rtlm"), 0, 1)
+    } else {
+        enable_feature(mut p, tag_of("ltra"), 0)
+        enable_feature(mut p, tag_of("ltrm"), 0)
+    }
+    for name in ["frac", "numr", "dnom"] { add_feature(mut p, tag_of(name), 0, 1) }
+    add_feature(mut p, tag_of("rand"), F_RANDOM | F_GLOBAL, RANDOM_VALUE)
+    enable_feature(mut p, tag_of("trak"), F_HAS_FALLBACK)
+    enable_feature(mut p, tag_of("Harf"), 0)
+    enable_feature(mut p, tag_of("HARF"), 0)
+    match engine {
+        .Arabic => arabic_features(f, mut p)
+        .Hangul => hangul_features(mut p)
+        .Indic => indic_features(mut p)
+        .Khmer => khmer_features(mut p)
+        .Myanmar => myanmar_features(mut p)
+        .Universal => universal_features(mut p)
+        _ => ()
+    }
+    enable_feature(mut p, tag_of("Buzz"), 0)
+    enable_feature(mut p, tag_of("BUZZ"), 0)
+    for name in ["abvm", "blwm", "ccmp", "locl"] { enable_feature(mut p, tag_of(name), 0) }
+    for name in ["mark", "mkmk"] { enable_feature(mut p, tag_of(name), F_MANUAL_JOINERS) }
+    enable_feature(mut p, tag_of("rlig"), 0)
+    for name in ["calt", "clig", "curs", "dist"] { enable_feature(mut p, tag_of(name), 0) }
+    enable_feature(mut p, TAG_kern, F_HAS_FALLBACK)
+    for name in ["liga", "rclt"] { enable_feature(mut p, tag_of(name), 0) }
+    for feature in wanted { add_feature(mut p, feature.tag, F_GLOBAL, feature.value) }
+    match engine {
+        .Hangul => add_feature(mut p, tag_of("calt"), 0, 1)
+        .Indic => {
+            add_feature(mut p, tag_of("liga"), F_GLOBAL, 0)
+            add_pause(mut p, .ClearSyllables)
+        }
+        .Khmer => {
+            enable_feature(mut p, tag_of("clig"), 0)
+            add_feature(mut p, tag_of("liga"), F_GLOBAL, 0)
+        }
+        _ => ()
+    }
+}
+
+// --- Compiling ---
+
+priv fn make_plan<G: Glyphs>(f: Face, g: G, script: u32, rtl: bool, language: u32, wanted: [Feature]) -> Plan {
+    let tags = script_tags(script)
+    let p = Planner {
+        script,
+        rtl,
+        gsub: choose_script(f.gsub, tags, language),
+        gpos: choose_script(f.gpos, tags, language),
+    }
+    let engine: Engine = if script == 0 { .Default } else { engine_of(script, p.gsub) }
+    let zero = zero_marks_of(engine) != .Never
+    let place = places_marks(engine)
+    let morx = f.aat.has_morx
+    // `harfrust` means to keep the default engine here, but doesn't recognize it when the text has a script.
+    if morx && script != 0 { engine = .Dumb }
+    collect_features(f, mut p, engine, wanted)
+    let made = Plan { script, rtl, language, wanted: wanted.to_vec(), engine, gsub: p.gsub, gpos: p.gpos, use_morx: morx }
+    compile_features(f, mut made, mut p)
+    made.frac = one_mask(made, tag_of("frac"))
+    made.numr = one_mask(made, tag_of("numr"))
+    made.dnom = one_mask(made, tag_of("dnom"))
+    made.has_frac = made.frac != 0 || (made.numr != 0 && made.dnom != 0)
+    made.rtlm = one_mask(made, tag_of("rtlm"))
+    made.kern = feature_mask(made, TAG_kern)
+    made.has_gpos_mark = one_mask(made, TAG_mark) != 0
+    decide_positions(f, mut made, zero, place)
+    if morx { made.chain_flags = chain_flags(f.aat, wanted) }
+    match engine {
+        .Arabic => prepare_arabic(g, mut made)
+        .Hangul => prepare_hangul(mut made)
+        .Indic => prepare_indic(g, mut made)
+        .Khmer => prepare_khmer(mut made)
+        .Universal => prepare_universal(mut made)
+        _ => ()
+    }
+    made
+}
+
+/// GPOS, kerx, kern, or what can be done without them.
+priv fn decide_positions(f: Face, mut p: Plan, zero: bool, place: bool) {
+    p.guess_classes = !f.gdef.has_classes
+    let has_gsub = !p.use_morx && f.gsub.lookups.len() + f.gsub.data.len() > 0
+    let has_gpos = f.gpos.data.len() > 0 && (p.engine != .Hebrew || p.gpos.tag == TAG_hebr)
+    let has_kerx = f.aat.has_kerx
+    if has_kerx && !(has_gsub && has_gpos) {
+        p.use_kerx = true
+    } else if has_gpos {
+        p.use_gpos = true
+    }
+    let gpos_kern = feature_at(p, TAG_kern) is .Some(kern) && kern.gpos != NONE16
+    if !p.use_kerx && (!gpos_kern || !p.use_gpos) {
+        if has_kerx { p.use_kerx = true } else if f.kern.subtables.len() > 0 { p.use_kern = place }
+    }
+    p.zero_marks = zero && !p.use_kerx && (!p.use_kern || !f.kern.has_machine)
+    p.adjust_marks = !p.use_gpos && !p.use_kerx && (!p.use_kern || !f.kern.has_cross)
+    p.place_marks = p.adjust_marks && place
+    if p.use_morx { p.adjust_marks = false }
+    p.use_trak = f.aat.has_trak
+}
+
+priv fn feature_at(p: Plan, tag: u32) -> Option<FeatureMap> {
+    let (low, high) = (0u64, p.features.len())
+    while low < high {
+        let middle = (low + high) / 2
+        let found = p.features[middle].tag
+        if found == tag { return .Some(p.features[middle]) }
+        if found < tag { low = middle + 1 } else { high = middle }
+    }
+    .None
+}
+
+priv fn one_mask(p: Plan, tag: u32) -> u32 { if feature_at(p, tag) is .Some(found) { found.one } else { 0 } }
+
+priv fn feature_mask(p: Plan, tag: u32) -> u32 { if feature_at(p, tag) is .Some(found) { found.mask } else { 0 } }
+
+/// Whether the font has nothing for a feature that somebody else can do.
+priv fn needs_fallback(p: Plan, tag: u32) -> bool { feature_at(p, tag) is .Some(found) && found.missing }
+
+/// Puts the infos in the order of their tags, with one for each.
+priv fn merged_infos(mut infos: Vec<FeatureInfo>) -> Vec<FeatureInfo> {
+    infos.sort_by { a, b => if a.tag == b.tag { a.seq.cmp(b.seq) } else { a.tag.cmp(b.tag) } }
+    let merged: Vec<FeatureInfo> = []
+    for info in infos {
+        let last = merged.len()
+        if last == 0 || merged[last - 1].tag != info.tag {
+            merged.push(info)
+            continue
+        }
+        let first = merged[last - 1]
+        if info.flags & F_GLOBAL != 0 {
+            first.flags |= F_GLOBAL
+            first.max = info.max
+            first.value = info.value
+        } else {
+            first.flags = first.flags & ~F_GLOBAL
+            first.max = std.num.max(first.max, info.max)
+        }
+        first.flags |= info.flags & F_HAS_FALLBACK
+        first.stage = std.num.min(first.stage, info.stage)
+        merged[last - 1] = first
+    }
+    merged
+}
+
+priv fn bits_of(value: u32) -> u32 {
+    let bits: u32 = 0
+    while bits < MAX_FEATURE_BITS && value >> bits != 0 { bits += 1 }
+    bits
+}
+
+priv fn compile_features(f: Face, mut plan: Plan, mut p: Planner) {
+    let required_gsub = required_feature(f.gsub, p.gsub)
+    let required_gpos = required_feature(f.gpos, p.gpos)
+    let required_tag = feature_tag(f.gsub, required_gsub)
+    let required_stage: u64 = 0
+    // The low bits are for the flags of the glyphs.
+    let bit: u32 = 4
+    for info in merged_infos(mut p.infos) {
+        let shared = info.flags & F_GLOBAL != 0 && info.max == 1
+        let bits = if shared { 0 } else { bits_of(info.max) }
+        if info.max == 0 || bit + bits >= GLOBAL_BIT { continue }
+        if required_gsub != NONE16 && required_tag == info.tag { required_stage = info.stage }
+        let gsub = find_feature(f.gsub, p.gsub, info.tag)
+        let gpos = find_feature(f.gpos, p.gpos, info.tag)
+        let missing = gsub == NONE16 && gpos == NONE16
+        if missing && info.flags & F_HAS_FALLBACK == 0 { continue }
+        let (shift, mask) = (GLOBAL_BIT, GLOBAL_MASK)
+        if !shared {
+            shift = bit
+            mask = (1u32 << (bit + bits)) - (1u32 << bit)
+            bit += bits
+            plan.global |= (info.value << shift) & mask
+        }
+        plan.features.push(FeatureMap {
+            tag: info.tag,
+            gsub,
+            gpos,
+            stage: info.stage,
+            shift,
+            mask,
+            one: (1u32 << shift) & mask,
+            missing,
+            flags: info.flags,
+        })
+    }
+    p.pauses.push(.Nothing)
+    for stage in 0..p.pauses.len() {
+        let lookups: Vec<LookupMap> = []
+        if required_gsub != NONE16 && required_stage == stage {
+            for index in feature_lookups(f.gsub, required_gsub) { lookups.push(LookupMap { index, mask: GLOBAL_MASK }) }
+        }
+        for feature in plan.features {
+            if feature.stage == stage && feature.gsub != NONE16 {
+                add_lookups(mut lookups, feature_lookups(f.gsub, feature.gsub), feature)
+            }
+        }
+        for lookup in merged_lookups(mut lookups) { plan.substitutions.push(lookup) }
+        plan.stages.push(Stage { end: plan.substitutions.len(), pause: p.pauses[stage] })
+    }
+    let lookups: Vec<LookupMap> = []
+    if required_gpos != NONE16 {
+        for index in feature_lookups(f.gpos, required_gpos) { lookups.push(LookupMap { index, mask: GLOBAL_MASK }) }
+    }
+    for feature in plan.features {
+        if feature.gpos != NONE16 { add_lookups(mut lookups, feature_lookups(f.gpos, feature.gpos), feature) }
+    }
+    plan.positions = merged_lookups(mut lookups)
+}
+
+priv fn add_lookups(mut lookups: Vec<LookupMap>, indices: Vec<u32>, feature: FeatureMap) {
+    for index in indices {
+        lookups.push(LookupMap {
+            index,
+            mask: feature.mask,
+            auto_zwnj: feature.flags & F_MANUAL_ZWNJ == 0,
+            auto_zwj: feature.flags & F_MANUAL_ZWJ == 0,
+            random: feature.flags & F_RANDOM != 0,
+            per_syllable: feature.flags & F_PER_SYLLABLE != 0,
+        })
+    }
+}
+
+/// Where a lookup of a feature goes. The first one with the same index says whether it stays inside of syllables, so the
+/// rest of the order has to be that of Rust too.
+priv fn lookup_order(l: LookupMap) -> u64 {
+    (l.index.to_u64() << 36) | (flag_bit(l.auto_zwnj) << 35) | (flag_bit(l.auto_zwj) << 34) | (flag_bit(l.random) << 33)
+        | (l.mask.to_u64() << 1) | flag_bit(l.per_syllable)
+}
+
+priv fn flag_bit(on: bool) -> u64 { if on { 1 } else { 0 } }
+
+priv fn merged_lookups(mut lookups: Vec<LookupMap>) -> Vec<LookupMap> {
+    lookups.sort_by { a, b => lookup_order(a).cmp(lookup_order(b)) }
+    let merged: Vec<LookupMap> = []
+    for lookup in lookups {
+        let last = merged.len()
+        if last == 0 || merged[last - 1].index != lookup.index {
+            merged.push(lookup)
+            continue
+        }
+        let first = merged[last - 1]
+        first.mask |= lookup.mask
+        first.auto_zwnj = first.auto_zwnj && lookup.auto_zwnj
+        first.auto_zwj = first.auto_zwj && lookup.auto_zwj
+        merged[last - 1] = first
+    }
+    merged
+}

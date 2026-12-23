@@ -1,0 +1,167 @@
+// What the engines share that shape a text by syllables: the machine that finds them, the circle that broken ones get, and
+// the circle between vowels that would look like another vowel.
+
+namespace drawing_shaping
+
+/// Where a machine is in the tables.
+@derive(Copy)
+priv struct SyllableMachine {
+    classes: u64
+    table: u64
+    width: u64
+    /// The kind of syllable that lacks a letter to stand on.
+    broken: u8
+}
+
+// What a step of a machine does.
+priv const END_AFTER: u16 = 1
+priv const FOUND_AFTER: u16 = 2
+priv const FOUND_BEFORE: u16 = 3
+priv const FOUND_LAST: u16 = 4
+priv const END_AFTER_AS: u16 = 5
+priv const FOUND_AS: u16 = 6
+
+/// The class for the end of the text.
+priv const MACHINE_END: u64 = 58
+priv const NO_KIND: u8 = 255
+
+@inline
+priv fn flag64(kind: u8) -> u64 { 1u64 << (kind & 63).to_u32() }
+
+/// Whether a glyph is of one of these kinds. A ligature is of none.
+@inline
+priv fn is_kind(g: GlyphInfo, kinds: u64) -> bool { !is_ligated(g) && flag64(g.category) & kinds != 0 }
+
+/// Finds the syllables by the category of each glyph. If not `all`, only the glyphs at `places` are looked at.
+priv fn find_syllables(mut b: Buffer, m: SyllableMachine, all: bool, places: [u32]) {
+    let count = if all { b.len } else { places.len() }
+    let (at, start, end, state) = (0u64, 0u64, 0u64, 0u64)
+    let (later, serial) = (0u8, 1u8)
+    while at <= count {
+        if state == 0 { start = at }
+        let kind = MACHINE_END
+        if at < count { kind = b.info[if all { at } else { places[at].to_u64() }].category.to_u64() }
+        let class = MACHINE_CLASSES[m.classes + kind].to_u64()
+        let step = MACHINE_STEPS[MACHINE_TABLE[m.table + state * m.width + class].to_u64()]
+        state = (step & 0xff).to_u64()
+        let found = (step >> 11).to_u8()
+        let what = (step >> 8) & 7
+        at += 1
+        if what == 0 { continue }
+        if what == END_AFTER || what == END_AFTER_AS {
+            end = at
+            if what == END_AFTER_AS { later = found }
+            continue
+        }
+        if what == FOUND_AFTER {
+            end = at
+        } else {
+            // Goes back to what comes after the syllable.
+            if what == FOUND_BEFORE { end = at - 1 }
+            if what == FOUND_AS { found = later }
+            at = end
+        }
+        if found == m.broken { b.seen |= SEEN_BROKEN }
+        let from = if all { start } else { places[start].to_u64() }
+        let to = if all { end } else if end < count { places[end].to_u64() } else { b.len }
+        for i in from..std.num.max(from, to) { b.info[i].syllable = (serial << 4) | found }
+        serial = if serial == 15 { 1 } else { serial + 1 }
+    }
+}
+
+priv fn find_all_syllables(mut b: Buffer, m: SyllableMachine) {
+    find_syllables(mut b, m, true, [])
+    keep_syllables(mut b)
+}
+
+/// A syllable has to be shaped as one.
+priv fn keep_syllables(mut b: Buffer) {
+    let start: u64 = 0
+    while start < b.len {
+        let end = syllable_end(b, start)
+        unsafe_to_break(mut b, start, end)
+        start = end
+    }
+}
+
+priv fn clear_syllables(mut b: Buffer) {
+    for i in 0..b.len { b.info[i].syllable = 0 }
+}
+
+@inline
+priv fn syllable_kind(b: Buffer, start: u64) -> u8 { b.info[start].syllable & 0x0f }
+
+/// Gives the syllables that lack a letter a circle to stand on, after a glyph of the kind `repha`. Says whether it did.
+priv fn add_circles<G: Glyphs>(g: G, mut b: Buffer, broken: u8, category: u8, repha: u8, place: u8) -> bool {
+    if b.seen & SEEN_BROKEN == 0 { return false }
+    let glyph = g.glyph(0x25cc)
+    if glyph == 0 { return false }
+    clear_output(mut b)
+    let last: u8 = 0
+    while b.at < b.len && b.ok {
+        let info = b.info[b.at]
+        if info.syllable == last || info.syllable & 0x0f != broken {
+            next_glyph(mut b)
+            continue
+        }
+        last = info.syllable
+        while b.ok && b.at < b.len && b.info[b.at].syllable == last && b.info[b.at].category == repha { next_glyph(mut b) }
+        output_info(mut b, GlyphInfo {
+            glyph,
+            mask: info.mask,
+            cluster: info.cluster,
+            syllable: last,
+            category,
+            extra: place,
+        })
+    }
+    sync(mut b)
+    true
+}
+
+/// Moves the glyph at `from` on to `to`.
+priv fn move_on(mut b: Buffer, from: u64, to: u64) {
+    let g = b.info[from]
+    for i in from..to { b.info[i] = b.info[i + 1] }
+    b.info[to] = g
+}
+
+/// Vowels that were taken apart stay that way.
+priv fn syllabic_composed(a: u32, b: u32) -> u32 {
+    if is_mark_category((unicode_props(a) & UNICODE_CATEGORY).to_u8()) { 0 } else { composed(a, b) }
+}
+
+// --- Vowels that look like others ---
+
+priv fn output_circle(mut b: Buffer) {
+    output_glyph(mut b, 0x25cc)
+    if !b.ok || b.out_len == 0 { return }
+    let g = out_info(b, b.out_len - 1)
+    g.unicode = g.unicode & ~UNICODE_CONTINUATION
+    put_out(mut b, b.out_len - 1, g)
+}
+
+/// Puts a circle between two characters that together would look like another vowel.
+priv fn part_vowels(script: u32, mut b: Buffer) {
+    let (first, end) = (0u64, VOWEL_PAIRS.len())
+    while first < end && VOWEL_PAIRS[first][0] != script { first += 1 }
+    while end > first && VOWEL_PAIRS[end - 1][0] != script { end -= 1 }
+    if first == end { return }
+    clear_output(mut b)
+    while b.ok && b.at + 1 < b.len {
+        let (one, two) = (b.info[b.at].glyph, b.info[b.at + 1].glyph)
+        let alike = for i in first..end {
+            if VOWEL_PAIRS[i][1] == one && VOWEL_PAIRS[i][2] == two { break true }
+        } else { false }
+        if script == SCRIPT_DEVANAGARI && one == 0x930 && two == 0x94d && b.at + 2 < b.len && b.info[b.at + 2].glyph == 0x907 {
+            next_glyphs(mut b, 2)
+            output_circle(mut b)
+        }
+        next_glyph(mut b)
+        if alike && b.ok {
+            output_circle(mut b)
+            next_glyph(mut b)
+        }
+    }
+    sync(mut b)
+}

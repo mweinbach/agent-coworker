@@ -1,0 +1,677 @@
+// The glyphs while they are shaped, as `Buffer` of `harfrust` (and of HarfBuzz) keeps them.
+//
+// A lookup reads `info` from `at`, and writes what it makes to an output. That is `info` itself as long as the output is
+// not longer than what was read, and `out` after that.
+
+namespace drawing_shaping
+
+// The flags of a glyph for its reader, in the low bits of the mask.
+priv const FLAG_UNSAFE_TO_BREAK: u32 = 1
+priv const FLAG_UNSAFE_TO_CONCAT: u32 = 2
+priv const FLAGS_ALL: u32 = 7
+
+// Classes and history of a glyph, in `props`. The first three are the bits of a lookup's flag that skip them.
+priv const GLYPH_BASE: u16 = 0x02
+priv const GLYPH_LIGATURE: u16 = 0x04
+priv const GLYPH_MARK: u16 = 0x08
+priv const GLYPH_SUBSTITUTED: u16 = 0x10
+priv const GLYPH_LIGATED: u16 = 0x20
+priv const GLYPH_MULTIPLIED: u16 = 0x40
+priv const GLYPH_PRESERVED: u16 = 0x70
+
+// What a glyph keeps of its character, in `unicode`. The low five bits are the general category, and the high byte is the
+// combining class of a mark, the kind of a space, or one of the last three for a format character.
+priv const UNICODE_CATEGORY: u16 = 0x1f
+priv const UNICODE_IGNORABLE: u16 = 0x20
+priv const UNICODE_HIDDEN: u16 = 0x40
+priv const UNICODE_CONTINUATION: u16 = 0x80
+priv const UNICODE_ZWJ: u16 = 0x100
+priv const UNICODE_ZWNJ: u16 = 0x200
+priv const UNICODE_DELETED: u16 = 0x800
+
+// General categories, as `harfrust` numbers them.
+priv const GC_FORMAT: u8 = 1
+priv const GC_UNASSIGNED: u8 = 2
+priv const GC_LOWERCASE: u8 = 5
+priv const GC_MODIFIER: u8 = 6
+priv const GC_OTHER_LETTER: u8 = 7
+priv const GC_TITLECASE: u8 = 8
+priv const GC_UPPERCASE: u8 = 9
+priv const GC_SPACING_MARK: u8 = 10
+priv const GC_ENCLOSING_MARK: u8 = 11
+priv const GC_NONSPACING_MARK: u8 = 12
+priv const GC_DECIMAL: u8 = 13
+priv const GC_SPACE: u8 = 29
+
+// What was seen in the text, so that later steps can be left out.
+priv const SEEN_IGNORABLES: u32 = 0x02
+priv const SEEN_SPACES: u32 = 0x04
+priv const SEEN_ATTACHMENTS: u32 = 0x08
+priv const SEEN_CGJ: u32 = 0x10
+priv const SEEN_BROKEN: u32 = 0x20
+priv const SEEN_CONTINUATIONS: u32 = 0x80
+priv const SEEN_BY_SHAPER: u32 = 0x100
+
+priv const MAX_SYLLABLE: u64 = 64
+priv const NO_CLUSTER: u32 = 0xffffffff
+
+@derive(Copy)
+priv struct GlyphInfo {
+    /// A character before the glyphs are looked up, and a glyph after that.
+    glyph: u32 = 0
+    mask: u32 = 0
+    cluster: u32 = 0
+    props: u16 = 0
+    unicode: u16 = 0
+    /// The id of a ligature in the high three bits, 0x10 for the ligature itself, and its number of components or the
+    /// component that a mark belongs to.
+    lig: u8 = 0
+    syllable: u8 = 0
+    /// Two for the shaper of the script.
+    category: u8 = 0
+    extra: u8 = 0
+    /// The glyph of a character while the text is normalized.
+    found: u32 = 0
+}
+
+@derive(Copy)
+priv struct GlyphPosition {
+    x_advance: i32 = 0
+    y_advance: i32 = 0
+    x_offset: i32 = 0
+    y_offset: i32 = 0
+    /// How far away the glyph is that this one hangs on, or 0.
+    chain: i32 = 0
+    attach: u8 = 0
+}
+
+priv const ATTACH_MARK: u8 = 1
+priv const ATTACH_CURSIVE: u8 = 2
+
+priv struct Buffer {
+    info: Vec<GlyphInfo> = []
+    out: Vec<GlyphInfo> = []
+    pos: Vec<GlyphPosition> = []
+    /// How much of `info` is in use.
+    len: u64 = 0
+    at: u64 = 0
+    out_len: u64 = 0
+    /// Whether a lookup writes to an output, and whether that's `out`.
+    writing: bool = false
+    apart: bool = false
+    rtl: bool = false
+    script: u32 = 0
+    serial: u8 = 0
+    seen: u32 = 0
+    /// False after a limit was hit. The text is then not shaped any further.
+    ok: bool = true
+    max_len: u64 = 0
+    ops: i64 = 0
+    /// How many more things may be tried. Rust has no such limit, and no real font comes near it.
+    work: i64 = 0
+    digest: Digest = Digest {}
+    /// The glyphs that `morx` has replaced so far, if they still count.
+    gone: Vec<u32> = []
+    keeps_gone: bool = false
+}
+
+priv const WORK_PER_CHAR: i64 = 100000
+
+priv fn new_buffer(size: u64) -> Buffer {
+    let count = size.to_i64()
+    Buffer {
+        info: Vec.with_capacity(size),
+        max_len: std.num.max(size * 256, 65536),
+        ops: std.num.max(count * 4096, 65536),
+        work: 1000000 + count * WORK_PER_CHAR,
+    }
+}
+
+priv fn push_char_info(mut b: Buffer, c: u32, cluster: u32) {
+    b.info.push(GlyphInfo { glyph: c, cluster })
+    b.len += 1
+}
+
+// --- What a glyph is ---
+
+@inline
+priv fn category_of(g: GlyphInfo) -> u8 { (g.unicode & UNICODE_CATEGORY).to_u8() }
+
+@inline
+priv fn is_mark_category(category: u8) -> bool { category >= GC_SPACING_MARK && category <= GC_NONSPACING_MARK }
+
+@inline
+priv fn is_unicode_mark(g: GlyphInfo) -> bool { is_mark_category(category_of(g)) }
+
+@inline
+priv fn combining_class(g: GlyphInfo) -> u8 { if is_unicode_mark(g) { (g.unicode >> 8).to_u8() } else { 0 } }
+
+priv fn set_combining_class(mut g: GlyphInfo, class: u8) {
+    if is_unicode_mark(g) { g.unicode = (class.to_u16() << 8) | (g.unicode & 0xff) }
+}
+
+/// Also forgets the high byte.
+priv fn set_category(mut g: GlyphInfo, category: u8) { g.unicode = category.to_u16() | (g.unicode & 0xe0) }
+
+@inline
+priv fn is_continuation(g: GlyphInfo) -> bool { g.unicode & UNICODE_CONTINUATION != 0 }
+
+@inline
+priv fn is_format(g: GlyphInfo) -> bool { category_of(g) == GC_FORMAT }
+
+@inline
+priv fn is_zwnj(g: GlyphInfo) -> bool { g.unicode & UNICODE_ZWNJ != 0 && is_format(g) }
+
+@inline
+priv fn is_zwj(g: GlyphInfo) -> bool { g.unicode & UNICODE_ZWJ != 0 && is_format(g) }
+
+@inline
+priv fn is_ignorable(g: GlyphInfo) -> bool { g.unicode & UNICODE_IGNORABLE != 0 && g.props & GLYPH_SUBSTITUTED == 0 }
+
+@inline
+priv fn is_mark(g: GlyphInfo) -> bool { g.props & GLYPH_MARK != 0 }
+
+@inline
+priv fn is_ligated(g: GlyphInfo) -> bool { g.props & GLYPH_LIGATED != 0 }
+
+@inline
+priv fn is_multiplied(g: GlyphInfo) -> bool { g.props & GLYPH_MULTIPLIED != 0 }
+
+@inline
+priv fn lig_id(g: GlyphInfo) -> u8 { g.lig >> 5 }
+
+/// The component of a ligature that a mark belongs to, or 0.
+@inline
+priv fn lig_comp(g: GlyphInfo) -> u32 { if g.lig & 0x10 != 0 { 0 } else { (g.lig & 0x0f).to_u32() } }
+
+@inline
+priv fn lig_comps(g: GlyphInfo) -> u32 {
+    if g.props & GLYPH_LIGATURE != 0 && g.lig & 0x10 != 0 { (g.lig & 0x0f).to_u32() } else { 1 }
+}
+
+/// The pieces of one glyph count once when they become part of a ligature.
+priv fn lig_comps_in_ligation(g: GlyphInfo) -> u32 { if is_multiplied(g) && lig_comp(g) != 0 { 0 } else { lig_comps(g) } }
+
+priv fn ligature_lig(id: u8, comps: u32) -> u8 { (id << 5) | 0x10 | (comps & 0x0f).to_u8() }
+
+priv fn mark_lig(id: u8, comp: u32) -> u8 { (id << 5) | (comp & 0x0f).to_u8() }
+
+// --- The output ---
+
+priv fn clear_output(mut b: Buffer) {
+    b.writing = true
+    b.apart = false
+    b.at = 0
+    b.out_len = 0
+}
+
+@inline
+priv fn out_info(b: Buffer, i: u64) -> GlyphInfo { if b.apart { b.out[i] } else { b.info[i] } }
+
+@inline
+priv fn put_out(mut b: Buffer, i: u64, g: GlyphInfo) {
+    if b.apart {
+        if i < b.out.len() { b.out[i] = g } else { b.out.push(g) }
+    } else {
+        b.info[i] = g
+    }
+}
+
+/// Ends a lookup: what it wrote is what the next one reads.
+priv fn sync(mut b: Buffer) {
+    if b.ok {
+        next_glyphs(mut b, b.len - b.at)
+        // The limit can also be hit by the rest.
+        if b.ok {
+            if b.apart { std.mem.swap(mut b.info, mut b.out) }
+            b.len = b.out_len
+        }
+    }
+    b.writing = false
+    b.apart = false
+    b.out_len = 0
+    b.at = 0
+}
+
+@inline
+priv fn next_glyph(mut b: Buffer) {
+    if b.writing {
+        if b.apart || b.out_len != b.at {
+            if !fits(mut b, b.out_len + 1) { return }
+            put_out(mut b, b.out_len, b.info[b.at])
+        }
+        b.out_len += 1
+    }
+    b.at += 1
+}
+
+priv fn next_glyphs(mut b: Buffer, count: u64) {
+    if b.writing {
+        if b.apart || b.out_len != b.at {
+            if !fits(mut b, b.out_len + count) { return }
+            for i in 0..count { put_out(mut b, b.out_len + i, b.info[b.at + i]) }
+        }
+        b.out_len += count
+    }
+    b.at += count
+}
+
+/// The first glyph takes the place of `b.at`.
+priv fn replace_glyph(mut b: Buffer, glyph: u32) {
+    if b.apart || b.out_len != b.at {
+        if !make_room(mut b, 1, 1) { return }
+        put_out(mut b, b.out_len, b.info[b.at])
+    }
+    let g = out_info(b, b.out_len)
+    g.glyph = glyph
+    put_out(mut b, b.out_len, g)
+    b.at += 1
+    b.out_len += 1
+}
+
+/// Takes `taken` glyphs, and gives those of `glyphs`.
+priv fn replace_glyphs(mut b: Buffer, taken: u64, glyphs: [u32]) {
+    if !make_room(mut b, taken, glyphs.len()) { return }
+    merge_clusters(mut b, b.at, b.at + taken)
+    let g = b.info[b.at]
+    for glyph in glyphs {
+        g.glyph = glyph
+        put_out(mut b, b.out_len, g)
+        b.out_len += 1
+    }
+    b.at += taken
+}
+
+/// Adds a glyph that is otherwise like the next one.
+priv fn output_glyph(mut b: Buffer, glyph: u32) {
+    if !make_room(mut b, 0, 1) || (b.at == b.len && b.out_len == 0) { return }
+    let g = if b.at < b.len { b.info[b.at] } else { out_info(b, b.out_len - 1) }
+    g.glyph = glyph
+    put_out(mut b, b.out_len, g)
+    b.out_len += 1
+}
+
+priv fn output_info(mut b: Buffer, g: GlyphInfo) {
+    if !make_room(mut b, 0, 1) { return }
+    put_out(mut b, b.out_len, g)
+    b.out_len += 1
+}
+
+/// Whether there may be that many glyphs. An earlier limit doesn't count, as in Rust.
+priv fn fits(mut b: Buffer, size: u64) -> bool {
+    if size <= b.max_len { return true }
+    b.ok = false
+    false
+}
+
+priv fn spend(mut b: Buffer, count: u64) -> bool {
+    b.ops -= count.to_i64()
+    if b.ops < 0 { b.ok = false }
+    b.ok
+}
+
+/// Counts what was tried. Says whether there may be more.
+@inline
+priv fn charge(mut b: Buffer, count: u64) -> bool {
+    b.work -= count.to_i64()
+    if b.work < 0 { b.ok = false }
+    b.work >= 0
+}
+
+/// Moves the output away from `info` when it gets longer than what was read.
+priv fn make_room(mut b: Buffer, taken: u64, given: u64) -> bool {
+    if !fits(mut b, b.out_len + given) { return false }
+    if !b.apart && b.out_len + given > b.at + taken {
+        b.out.clear()
+        for i in 0..b.out_len { b.out.push(b.info[i]) }
+        b.apart = true
+    }
+    true
+}
+
+/// Goes to a place that is counted from the start of the output.
+priv fn move_to(mut b: Buffer, place: u64) -> bool {
+    if !b.writing {
+        b.at = place
+        return true
+    }
+    if !b.ok { return false }
+    if b.out_len < place {
+        let count = std.num.min(place - b.out_len, b.len - b.at)
+        if !make_room(mut b, count, count) || !spend(mut b, count) { return false }
+        for i in 0..count { put_out(mut b, b.out_len + i, b.info[b.at + i]) }
+        b.at += count
+        b.out_len += count
+    } else if b.out_len > place {
+        let count = b.out_len - place
+        if b.at < count && !shift_forward(mut b, count - b.at) { return false }
+        if !spend(mut b, count) { return false }
+        b.at -= count
+        b.out_len -= count
+        let i = count
+        while i > 0 {
+            i -= 1
+            b.info[b.at + i] = out_info(b, b.out_len + i)
+        }
+    }
+    true
+}
+
+priv fn shift_forward(mut b: Buffer, count: u64) -> bool {
+    if !fits(mut b, b.len + count) || !spend(mut b, b.len - b.at) { return false }
+    for _ in b.info.len()..std.num.max(b.info.len(), b.len + count) { b.info.push(GlyphInfo {}) }
+    let i = b.len
+    while i > b.at {
+        i -= 1
+        b.info[i + count] = b.info[i]
+    }
+    b.len += count
+    b.at += count
+    true
+}
+
+/// How many glyphs are before the place, and how many from it.
+@inline
+priv fn backtrack_len(b: Buffer) -> u64 { if b.writing { b.out_len } else { b.at } }
+
+@inline
+priv fn lookahead_len(b: Buffer) -> u64 { b.len - b.at }
+
+// --- Clusters ---
+
+@inline
+priv fn with_cluster(g: GlyphInfo, cluster: u32, mask: u32) -> GlyphInfo {
+    let made = g
+    if made.cluster != cluster { made.mask = (made.mask & ~FLAGS_ALL) | (mask & FLAGS_ALL) }
+    made.cluster = cluster
+    made
+}
+
+/// Makes one cluster of `from..to`, and of what belongs to it around there.
+priv fn merge_clusters(mut b: Buffer, from: u64, to: u64) {
+    if to < from + 2 { return }
+    let _ = spend(mut b, to - from)
+    let (start, end) = (from, to)
+    let cluster = b.info[start].cluster
+    for i in start + 1..end { cluster = std.num.min(cluster, b.info[i].cluster) }
+    if cluster != b.info[end - 1].cluster {
+        while end < b.len && b.info[end - 1].cluster == b.info[end].cluster { end += 1 }
+    }
+    if cluster != b.info[start].cluster {
+        while b.at < start && b.info[start - 1].cluster == b.info[start].cluster { start -= 1 }
+    }
+    // At the start of what is left to read, go on in the output.
+    let first = b.info[start].cluster
+    if b.at == start && first != cluster {
+        let i = b.out_len
+        while i > 0 {
+            let g = out_info(b, i - 1)
+            if g.cluster != first { break }
+            put_out(mut b, i - 1, with_cluster(g, cluster, 0))
+            i -= 1
+        }
+    }
+    for i in start..end { b.info[i] = with_cluster(b.info[i], cluster, 0) }
+}
+
+/// The same for a part of the output.
+priv fn merge_out_clusters(mut b: Buffer, from: u64, to: u64) {
+    if to < from + 2 { return }
+    let _ = spend(mut b, to - from)
+    let (start, end) = (from, to)
+    let cluster = out_info(b, start).cluster
+    for i in start + 1..end { cluster = std.num.min(cluster, out_info(b, i).cluster) }
+    while start > 0 && out_info(b, start - 1).cluster == out_info(b, start).cluster { start -= 1 }
+    while end < b.out_len && out_info(b, end - 1).cluster == out_info(b, end).cluster { end += 1 }
+    if end == b.out_len {
+        let last = out_info(b, end - 1).cluster
+        let i = b.at
+        while i < b.len && b.info[i].cluster == last {
+            b.info[i] = with_cluster(b.info[i], cluster, 0)
+            i += 1
+        }
+    }
+    for i in start..end { put_out(mut b, i, with_cluster(out_info(b, i), cluster, 0)) }
+}
+
+/// Leaves out the next glyph.
+priv fn delete_glyph(mut b: Buffer) {
+    let g = b.info[b.at]
+    let last = b.at + 1 >= b.len
+    let survives = !last && b.info[b.at + 1].cluster == g.cluster
+    if b.out_len > 0 {
+        let before = out_info(b, b.out_len - 1).cluster
+        if !survives && g.cluster < before {
+            let i = b.out_len
+            while i > 0 {
+                let other = out_info(b, i - 1)
+                if other.cluster != before { break }
+                put_out(mut b, i - 1, with_cluster(other, g.cluster, g.mask))
+                i -= 1
+            }
+        }
+    } else if !survives && !last {
+        merge_clusters(mut b, b.at, b.at + 2)
+    }
+    b.at += 1
+}
+
+@derive(Copy, Eq)
+priv enum DeleteWhat {
+    Ignorables
+    AatDeleted
+}
+
+priv fn is_deleted(g: GlyphInfo, what: DeleteWhat) -> bool {
+    match what {
+        .Ignorables => is_ignorable(g)
+        .AatDeleted => is_format(g) && g.unicode & UNICODE_DELETED != 0
+    }
+}
+
+/// Takes glyphs out that have positions already.
+priv fn delete_in_place(mut b: Buffer, what: DeleteWhat) {
+    let kept: u64 = 0
+    for i in 0..b.len {
+        let g = b.info[i]
+        if !is_deleted(g, what) {
+            if kept != i {
+                b.info[kept] = g
+                if i < b.pos.len() { b.pos[kept] = b.pos[i] }
+            }
+            kept += 1
+            continue
+        }
+        if i + 1 < b.len && b.info[i + 1].cluster == g.cluster { continue }
+        if kept > 0 {
+            let before = b.info[kept - 1].cluster
+            if g.cluster < before {
+                let j = kept
+                while j > 0 && b.info[j - 1].cluster == before {
+                    j -= 1
+                    b.info[j] = with_cluster(b.info[j], g.cluster, g.mask)
+                }
+            }
+        } else if i + 1 < b.len {
+            merge_clusters(mut b, i, i + 2)
+        }
+    }
+    b.len = kept
+}
+
+// --- Where a line may not break ---
+
+/// Marks `start..end` as something that has to be shaped again if a line breaks inside.
+priv fn unsafe_to_break(mut b: Buffer, start: u64, end: u64) {
+    let last = std.num.min(end, b.len)
+    if end < start || end - start > 255 || last < start + 2 { return }
+    let cluster = std.num.min(b.info[start].cluster, b.info[last - 1].cluster)
+    flag_infos(mut b.info, start, last, cluster)
+}
+
+/// The same with a start in the output.
+priv fn unsafe_to_break_out(mut b: Buffer, start: u64, end: u64) {
+    if !b.writing {
+        unsafe_to_break(mut b, start, end)
+        return
+    }
+    let last = std.num.min(end, b.len)
+    if end < start || end - start > 255 || start > b.out_len || last < b.at { return }
+    let cluster = NO_CLUSTER
+    if b.at < last { cluster = std.num.min(b.info[b.at].cluster, b.info[last - 1].cluster) }
+    if start < b.out_len {
+        cluster = std.num.min(cluster, std.num.min(out_info(b, start).cluster, out_info(b, b.out_len - 1).cluster))
+        if b.apart {
+            flag_infos(mut b.out, start, b.out_len, cluster)
+        } else {
+            flag_infos(mut b.info, start, b.out_len, cluster)
+        }
+    }
+    if b.at < last { flag_infos(mut b.info, b.at, last, cluster) }
+}
+
+/// Flags every glyph that isn't in the first cluster.
+priv fn flag_infos(mut infos: Vec<GlyphInfo>, start: u64, end: u64, cluster: u32) {
+    let mask = FLAG_UNSAFE_TO_BREAK | FLAG_UNSAFE_TO_CONCAT
+    let first = infos[start].cluster
+    let last = infos[end - 1].cluster
+    if cluster != first && cluster != last {
+        for i in start..end {
+            if infos[i].cluster != cluster { infos[i].mask |= mask }
+        }
+    } else if cluster == first {
+        let i = end
+        while start < i && infos[i - 1].cluster != first {
+            i -= 1
+            infos[i].mask |= mask
+        }
+    } else {
+        let i = start
+        while i < end && infos[i].cluster != last {
+            infos[i].mask |= mask
+            i += 1
+        }
+    }
+}
+
+// --- Order and groups ---
+
+priv fn reverse_infos(mut b: Buffer, start: u64, end: u64) {
+    if end < start + 2 { return }
+    let (i, j) = (start, end - 1)
+    let positions = b.pos.len() >= end
+    while i < j {
+        let kept = b.info[i]
+        b.info[i] = b.info[j]
+        b.info[j] = kept
+        if positions {
+            let place = b.pos[i]
+            b.pos[i] = b.pos[j]
+            b.pos[j] = place
+        }
+        i += 1
+        j -= 1
+    }
+}
+
+/// Turns the text around, but not the order inside a grapheme.
+priv fn reverse_graphemes(mut b: Buffer) {
+    let start: u64 = 0
+    while start < b.len {
+        let end = grapheme_end(b, start)
+        reverse_infos(mut b, start, end)
+        start = end
+    }
+    reverse_infos(mut b, 0, b.len)
+}
+
+priv fn grapheme_end(b: Buffer, start: u64) -> u64 {
+    let end = start + 1
+    while end < b.len && is_continuation(b.info[end]) { end += 1 }
+    end
+}
+
+priv fn cluster_end(b: Buffer, start: u64) -> u64 {
+    let end = start + 1
+    while end < b.len && b.info[end].cluster == b.info[start].cluster { end += 1 }
+    end
+}
+
+priv fn syllable_end(b: Buffer, start: u64) -> u64 {
+    if start >= b.len { return start }
+    let last = start + std.num.min(b.len - start, MAX_SYLLABLE)
+    let end = start + 1
+    while end < last && b.info[end].syllable == b.info[start].syllable { end += 1 }
+    end
+}
+
+/// Moves the glyph at `from` back to `to`, and makes one cluster of what is between.
+priv fn move_back(mut b: Buffer, from: u64, to: u64) {
+    if from == to { return }
+    merge_clusters(mut b, to, from + 1)
+    let g = b.info[from]
+    let i = from
+    while i > to {
+        b.info[i] = b.info[i - 1]
+        i -= 1
+    }
+    b.info[to] = g
+}
+
+@overflow(wrap)
+priv fn new_lig_id(mut b: Buffer) -> u8 {
+    loop {
+        b.serial += 1
+        if b.serial & 7 != 0 { return b.serial & 7 }
+    }
+}
+
+priv fn update_digest(mut b: Buffer) {
+    let d = Digest {}
+    for i in 0..b.len { digest_add(mut d, b.info[i].glyph) }
+    b.digest = d
+}
+
+// --- A quick look whether a set may have a glyph ---
+
+@derive(Copy)
+priv struct Digest {
+    a: u64 = 0
+    b: u64 = 0
+    c: u64 = 0
+}
+
+@inline
+priv fn digest_add(mut d: Digest, glyph: u32) {
+    let one: u64 = 1
+    d.a |= one << ((glyph >> 4) & 63)
+    d.b |= one << (glyph & 63)
+    d.c |= one << ((glyph >> 6) & 63)
+}
+
+priv fn digest_add_range(mut d: Digest, first: u32, last: u32) {
+    d.a |= digest_bits(first >> 4, last >> 4)
+    d.b |= digest_bits(first, last)
+    d.c |= digest_bits(first >> 6, last >> 6)
+}
+
+priv fn digest_bits(first: u32, last: u32) -> u64 {
+    if last - first >= 63 { return std.u64.MAX }
+    let bits: u64 = 0
+    for i in first..last + 1 { bits |= 1u64 << (i & 63) }
+    bits
+}
+
+@inline
+priv fn digest_has(d: Digest, glyph: u32) -> bool {
+    (d.a >> ((glyph >> 4) & 63)) & (d.b >> (glyph & 63)) & (d.c >> ((glyph >> 6) & 63)) & 1 == 1
+}
+
+@inline
+priv fn digests_meet(a: Digest, b: Digest) -> bool { a.a & b.a != 0 && a.b & b.b != 0 && a.c & b.c != 0 }
+
+priv fn digest_join(mut d: Digest, other: Digest) {
+    d.a |= other.a
+    d.b |= other.b
+    d.c |= other.c
+}

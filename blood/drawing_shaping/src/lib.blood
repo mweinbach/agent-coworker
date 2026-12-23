@@ -1,5 +1,22 @@
 /// `drawing_shaping`: turns text into glyphs, and finds where lines may break and which way text runs.
 ///
+/// - [[bidi]] gives the direction of every part of a text (UAX #9).
+/// - [[line_breaks]], [[graphemes]] and [[words]] say where text can be taken apart (UAX #14 and #29).
+/// - [[read_face]] reads the tables of a font once, and [[shape]] and [[shape_text]] use it for one run after the other. Whoever
+///   has the font implements [[Glyphs]] for it.
+///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - Only text that runs horizontally is shaped, and a feature is on or off for the whole text.
+/// - A language is a tag of OpenType, not one of BCP 47. `ltag` isn't read.
+/// - Cursive attachments that go in circles end after as many steps as there are glyphs. `harfrust` 0.15
+///   never comes back from such a font.
+/// - Shaping stops when a font makes it try far more than any real one, and says so in `Shaped.ok`. `harfrust` only limits
+///   what is changed, not what is tried.
+/// - `kerx` tables with classes are read with the offsets in bytes that Apple's fonts have. `read-fonts` 0.46 takes them for
+///   numbers, and gets other distances with Tamil MN, Malayalam MN, Malayalam Sangam MN and Gujarati Sangam MN.
+/// - Characters that aren't shown and come before the first syllable belong to no syllable. Rust leaves them the number of
+///   something else, which only matters if a font replaces them.
+/// - Tables for more than 65,536 glyphs, the conditions 2 to 5 of feature variations, and `mort` aren't read. None of the
+///   fonts of macOS that were compared needs them.
+/// - A broken table can give other glyphs than in Rust.
 namespace drawing_shaping

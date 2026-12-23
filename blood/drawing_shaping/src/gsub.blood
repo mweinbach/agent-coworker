@@ -1,0 +1,204 @@
+// Lookups that replace glyphs.
+
+namespace drawing_shaping
+
+/// Keeps track of what became of a glyph, before `glyph` takes its place.
+priv fn set_glyph_class(d: Gdef, mut b: Buffer, glyph: u32, guess: u16, ligature: bool, component: bool) {
+    digest_add(mut b.digest, glyph)
+    if b.at >= b.len { return }
+    let props = b.info[b.at].props | GLYPH_SUBSTITUTED
+    if ligature { props = (props | GLYPH_LIGATED) & ~GLYPH_MULTIPLIED }
+    if component { props |= GLYPH_MULTIPLIED }
+    if d.has_classes {
+        props = (props & GLYPH_PRESERVED) | glyph_props(d, glyph)
+    } else if guess != 0 {
+        props = (props & GLYPH_PRESERVED) | guess
+    }
+    b.info[b.at].props = props
+}
+
+priv fn replace_one(d: Gdef, mut b: Buffer, glyph: u32) {
+    set_glyph_class(d, mut b, glyph, 0, false, false)
+    replace_glyph(mut b, glyph)
+}
+
+priv fn apply_multiple(l: Layout, d: Gdef, mut b: Buffer, s: Subtable, index: u64) -> bool {
+    if index >= u16_at(l.data, s.at + 4).to_u64() { return false }
+    let sequence = offset16(l.data, s.at, s.at + 6 + index * 2)
+    let count = u16_at(l.data, sequence).to_u64()
+    if sequence == 0 || sequence + 2 + count * 2 > l.data.len() { return false }
+    if count == 0 {
+        delete_glyph(mut b)
+        return true
+    }
+    if count == 1 {
+        replace_one(d, mut b, u16_at(l.data, sequence + 2))
+        return true
+    }
+    let first = b.info[b.at]
+    let guess: u16 = if first.props & GLYPH_LIGATURE != 0 { GLYPH_BASE } else { 0 }
+    let id = lig_id(first)
+    for i in 0..count {
+        let glyph = u16_at(l.data, sequence + 2 + i * 2)
+        // What hangs on a ligature stays as it is.
+        if id == 0 { b.info[b.at].lig = mark_lig(0, (i & 0x0f).to_u32()) }
+        set_glyph_class(d, mut b, glyph, guess, false, true)
+        output_glyph(mut b, glyph)
+        if !b.ok { return true }
+    }
+    b.at += 1
+    true
+}
+
+priv fn apply_alternate(l: Layout, d: Gdef, mut c: Apply, mut b: Buffer, s: Subtable, index: u64) -> bool {
+    if index >= u16_at(l.data, s.at + 4).to_u64() { return false }
+    let set = offset16(l.data, s.at, s.at + 6 + index * 2)
+    let count = u16_at(l.data, set)
+    if set == 0 || count == 0 || set + 2 + count.to_u64() * 2 > l.data.len() { return false }
+    let choice = (c.mask & b.info[b.at].mask) >> trailing_zeros(c.mask)
+    if choice == RANDOM_VALUE && c.random {
+        // Another break would give other random numbers.
+        unsafe_to_break(mut b, 0, b.len)
+        c.seed = ((c.seed.to_u64() * 48271 & 0xffffffff) % 0x7fffffff).to_u32()
+        choice = c.seed % count + 1
+    }
+    if choice == 0 || choice > count { return false }
+    replace_one(d, mut b, u16_at(l.data, set + choice.to_u64() * 2))
+    true
+}
+
+priv fn trailing_zeros(mask: u32) -> u32 {
+    if mask == 0 { return 0 }
+    let zeros: u32 = 0
+    while (mask >> zeros) & 1 == 0 { zeros += 1 }
+    zeros
+}
+
+priv fn apply_ligatures(l: Layout, d: Gdef, mut c: Apply, mut b: Buffer, s: Subtable, index: u64) -> bool {
+    if index >= u16_at(l.data, s.at + 4).to_u64() { return false }
+    let set = offset16(l.data, s.at, s.at + 6 + index * 2)
+    if set == 0 { return false }
+    let count = u16_at(l.data, set).to_u64()
+    if !charge(mut b, count) { return false }
+    // The glyph after this one, to pass over most ligatures quickly.
+    let is_sure = false
+    let second: u32 = 0
+    if count > 1 {
+        let m = matcher_at(c, b, true)
+        let j = next_fit(l.data, d, mut c, m, b, b.at, Pattern { how: .Any, at: 0, count: 1 }, 0)
+        if j != NOWHERE && !may_pass(m, b.info[j]) {
+            is_sure = true
+            second = b.info[j].glyph
+        }
+    }
+    for i in 0..count {
+        let ligature = offset16(l.data, set, set + 2 + i * 2)
+        if ligature == 0 { continue }
+        let comps = u16_at(l.data, ligature + 2).to_u64()
+        if comps > 0 { comps -= 1 }
+        if is_sure && comps > 0 && u16_at(l.data, ligature + 4) != second { continue }
+        if ligature + 4 + comps * 2 > l.data.len() { continue }
+        let glyph = u16_at(l.data, ligature)
+        if comps == 0 {
+            replace_one(d, mut b, glyph)
+            return true
+        }
+        let (end, total) = match_input(l.data, d, mut c, b, Pattern { how: .Glyphs, at: ligature + 4, count: comps })
+        if end == NOWHERE {
+            if !charge_walk(mut c, mut b) { return false }
+            continue
+        }
+        ligate(d, c, mut b, comps + 1, end, total, glyph)
+        return true
+    }
+    false
+}
+
+priv fn ligature_would_apply(data: [u8], s: Subtable, index: u64, glyphs: [u32]) -> bool {
+    if index >= u16_at(data, s.at + 4).to_u64() { return false }
+    let set = offset16(data, s.at, s.at + 6 + index * 2)
+    if set == 0 { return false }
+    for i in 0..u16_at(data, set).to_u64() {
+        let ligature = offset16(data, set, set + 2 + i * 2)
+        if ligature == 0 { continue }
+        let comps = std.num.max(u16_at(data, ligature + 2).to_u64(), 1)
+        if comps != glyphs.len() { continue }
+        let same = for j in 1..comps {
+            if u16_at(data, ligature + 2 + j * 2) != glyphs[j] { break false }
+        } else {
+            true
+        }
+        if same { return true }
+    }
+    false
+}
+
+/// Makes one glyph of the `count` glyphs that were matched, and gives the marks between them their new component.
+///
+/// - Marks that form a ligature keep the ligature and the component that they belong to.
+/// - A letter with its marks stays a letter, so that more marks can hang on it.
+/// - The marks of a component that was a ligature itself belong to that part of the new one, also those after the last
+///   component.
+priv fn ligate(d: Gdef, c: Apply, mut b: Buffer, count: u64, end: u64, total: u32, glyph: u32) {
+    let first = b.info[c.places[c.base]]
+    let is_base = first.props & GLYPH_BASE != 0
+    let of_marks = is_mark(first)
+    for i in 1..count {
+        if !is_mark(b.info[c.places[c.base + i]]) {
+            is_base = false
+            of_marks = false
+        }
+    }
+    merge_clusters(mut b, b.at, end)
+    let is_ligature = !is_base && !of_marks
+    let id: u8 = if is_ligature { new_lig_id(mut b) } else { 0 }
+    let last_id = lig_id(first)
+    let last_comps = lig_comps(first)
+    let so_far = last_comps
+    if is_ligature {
+        b.info[b.at].lig = ligature_lig(id, total)
+        if category_of(first) == GC_NONSPACING_MARK { set_category(mut b.info[b.at], GC_OTHER_LETTER) }
+    }
+    set_glyph_class(d, mut b, glyph, if is_ligature { GLYPH_LIGATURE } else { 0 }, true, false)
+    replace_glyph(mut b, glyph)
+    for i in 1..count {
+        while b.at < c.places[c.base + i] && b.ok {
+            if is_ligature { b.info[b.at].lig = mark_lig(id, new_component(b.info[b.at], so_far, last_comps)) }
+            next_glyph(mut b)
+        }
+        if b.at >= b.len { return }
+        let g = b.info[b.at]
+        last_id = lig_id(g)
+        last_comps = lig_comps_in_ligation(g)
+        so_far += last_comps
+        b.at += 1
+    }
+    if of_marks || last_id == 0 { return }
+    for i in b.at..b.len {
+        let g = b.info[i]
+        if lig_id(g) != last_id || lig_comp(g) == 0 { return }
+        b.info[i].lig = mark_lig(id, new_component(g, so_far, last_comps))
+    }
+}
+
+priv fn new_component(g: GlyphInfo, so_far: u32, last_comps: u32) -> u32 {
+    let comp = lig_comp(g)
+    if comp == 0 { comp = last_comps }
+    so_far - last_comps + std.num.min(comp, last_comps)
+}
+
+/// Replaces a glyph by what is around it. The text is gone through backwards, in place.
+priv fn apply_reverse(l: Layout, d: Gdef, mut c: Apply, mut b: Buffer, s: Subtable, index: u64) -> bool {
+    if c.depth != 0 || index >= u16_at(l.data, s.b).to_u64() { return false }
+    let before = Pattern { how: .Coverages, at: s.at + 6, count: u16_at(l.data, s.at + 4).to_u64(), base: s.at }
+    let after = Pattern { how: .Coverages, at: s.a + 2, count: u16_at(l.data, s.a).to_u64(), base: s.at }
+    let start = match_before(l.data, d, mut c, b, before)
+    if start == NOWHERE { return false }
+    let end = match_after(l.data, d, mut c, b, after, b.at + 1)
+    if end == NOWHERE { return false }
+    unsafe_to_break_out(mut b, start, end)
+    let glyph = u16_at(l.data, s.b + 2 + index * 2)
+    set_glyph_class(d, mut b, glyph, 0, false, false)
+    b.info[b.at].glyph = glyph
+    true
+}

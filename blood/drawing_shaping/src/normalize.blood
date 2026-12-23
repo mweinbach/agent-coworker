@@ -1,0 +1,327 @@
+// Brings characters into the form that a font can show best: whole ones if it has them, or a letter and its marks.
+
+namespace drawing_shaping
+
+/// How many marks in a row are put in order.
+priv const MAX_MARKS: u64 = 32
+
+// Kinds of spaces, for fonts that don't have them. The first ones are parts of an em.
+priv const SPACE_EM: u32 = 1
+priv const SPACE_EM_2: u32 = 2
+priv const SPACE_EM_3: u32 = 3
+priv const SPACE_EM_4: u32 = 4
+priv const SPACE_EM_5: u32 = 5
+priv const SPACE_EM_6: u32 = 6
+priv const SPACE_EM_16: u32 = 16
+priv const SPACE_4_EM_18: u32 = 17
+priv const SPACE_PLAIN: u32 = 18
+priv const SPACE_FIGURE: u32 = 19
+priv const SPACE_PUNCTUATION: u32 = 20
+priv const SPACE_NARROW: u32 = 21
+
+priv fn space_kind(c: u32) -> u32 {
+    match c {
+        0x20 => SPACE_PLAIN
+        0xa0 => SPACE_PLAIN
+        0x2000 => SPACE_EM_2
+        0x2001 => SPACE_EM
+        0x2002 => SPACE_EM_2
+        0x2003 => SPACE_EM
+        0x2004 => SPACE_EM_3
+        0x2005 => SPACE_EM_4
+        0x2006 => SPACE_EM_6
+        0x2007 => SPACE_FIGURE
+        0x2008 => SPACE_PUNCTUATION
+        0x2009 => SPACE_EM_5
+        0x200a => SPACE_EM_16
+        0x202f => SPACE_NARROW
+        0x205f => SPACE_4_EM_18
+        0x3000 => SPACE_EM
+        _ => 0
+    }
+}
+
+@inline
+priv fn is_selector(c: u32) -> bool { (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0xe0100 && c <= 0xe01ef) }
+
+/// The bits of `GlyphInfo.unicode` for a character, and a note in `b.seen` of what it is.
+priv fn set_unicode(mut b: Buffer, mut g: GlyphInfo) {
+    let c = g.glyph
+    let props = unicode_props(c)
+    if c >= 0x80 {
+        if props & UNICODE_IGNORABLE != 0 {
+            b.seen |= SEEN_IGNORABLES
+            if c == 0x34f { b.seen |= SEEN_CGJ }
+        }
+        if props & UNICODE_CONTINUATION != 0 { b.seen |= SEEN_CONTINUATIONS }
+    }
+    g.unicode = props
+}
+
+priv fn set_continuation(mut b: Buffer, mut g: GlyphInfo) {
+    g.unicode |= UNICODE_CONTINUATION
+    b.seen |= SEEN_CONTINUATIONS
+}
+
+// --- Taking characters apart and putting them together ---
+
+priv const HANGUL_L: u32 = 0x1100
+priv const HANGUL_V: u32 = 0x1161
+priv const HANGUL_T: u32 = 0x11a7
+priv const HANGUL_S: u32 = 0xac00
+
+/// The two characters that one is made of. The second one is 0 if it's just another way to write the first.
+priv fn decomposed(c: u32) -> Option<(u32, u32)> {
+    if c < 0xc0 { return .None }
+    if c >= HANGUL_S && c < HANGUL_S + 11172 {
+        let index = c - HANGUL_S
+        if index % 28 != 0 { return .Some((c - index % 28, HANGUL_T + index % 28)) }
+        return .Some((HANGUL_L + index / 588, HANGUL_V + index % 588 / 28))
+    }
+    let (low, high) = (0u64, DECOMPOSE_FROM.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if DECOMPOSE_FROM[middle] == c { return .Some((DECOMPOSE_FIRST[middle], DECOMPOSE_SECOND[middle])) }
+        if DECOMPOSE_FROM[middle] < c { low = middle + 1 } else { high = middle }
+    }
+    .None
+}
+
+/// The character that two make, or 0.
+priv fn composed(a: u32, b: u32) -> u32 {
+    if a >= HANGUL_L && a < HANGUL_L + 19 && b >= HANGUL_V && b < HANGUL_V + 21 {
+        return HANGUL_S + ((a - HANGUL_L) * 21 + b - HANGUL_V) * 28
+    }
+    if a >= HANGUL_S && a < HANGUL_S + 11172 && (a - HANGUL_S) % 28 == 0 && b > HANGUL_T && b < HANGUL_T + 28 {
+        return a + b - HANGUL_T
+    }
+    let pair = (a.to_u64() << 21) | b.to_u64()
+    let (low, high) = (0u64, COMPOSE_PAIR.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if COMPOSE_PAIR[middle] == pair { return COMPOSE_TO[middle] }
+        if COMPOSE_PAIR[middle] < pair { low = middle + 1 } else { high = middle }
+    }
+    0
+}
+
+/// The same as the engine of the script wants it.
+priv fn engine_decomposed(engine: Engine, c: u32) -> Option<(u32, u32)> {
+    match engine {
+        .Indic => indic_decomposed(c)
+        .Khmer => khmer_decomposed(c)
+        _ => decomposed(c)
+    }
+}
+
+priv fn engine_composed(p: Plan, a: u32, b: u32) -> u32 {
+    match p.engine {
+        .Hebrew => hebrew_composed(p, a, b)
+        .Indic => indic_composed(a, b)
+        .Khmer => syllabic_composed(a, b)
+        .Universal => syllabic_composed(a, b)
+        _ => composed(a, b)
+    }
+}
+
+// --- Taking a text apart ---
+
+priv fn put_char(mut b: Buffer, c: u32, glyph: u32) {
+    if b.at < b.len { b.info[b.at].found = glyph }
+    output_glyph(mut b, c)
+    if b.out_len == 0 { return }
+    let g = out_info(b, b.out_len - 1)
+    set_unicode(mut b, mut g)
+    put_out(mut b, b.out_len - 1, g)
+}
+
+@inline
+priv fn pass_char(mut b: Buffer, glyph: u32) {
+    b.info[b.at].found = glyph
+    next_glyph(mut b)
+}
+
+/// Gives the parts of a character if the font has them, and how many. With `shortest` as few as possible.
+priv fn put_parts<G: Glyphs>(p: Plan, g: G, mut b: Buffer, shortest: bool, c: u32) -> u64 {
+    let .Some(parts) = engine_decomposed(p.engine, c) else { return 0 }
+    let (first, second) = parts
+    let first_glyph = g.glyph(first)
+    let second_glyph: u32 = 0
+    if second != 0 {
+        second_glyph = g.glyph(second)
+        if second_glyph == 0 { return 0 }
+    }
+    let count: u64 = 0
+    if !shortest || first_glyph == 0 {
+        // A character is never made of itself, except for some vowels that an engine splits.
+        if first != c { count = put_parts(p, g, mut b, shortest, first) }
+    }
+    if count == 0 {
+        if first_glyph == 0 { return 0 }
+        put_char(mut b, first, first_glyph)
+        count = 1
+    }
+    if second_glyph == 0 { return count }
+    put_char(mut b, second, second_glyph)
+    count + 1
+}
+
+priv fn decompose_next<G: Glyphs>(p: Plan, g: G, mut b: Buffer, shortest: bool) {
+    let c = b.info[b.at].glyph
+    let glyph = g.glyph(c)
+    if glyph != 0 && shortest {
+        pass_char(mut b, glyph)
+        return
+    }
+    if put_parts(p, g, mut b, shortest, c) > 0 {
+        b.at += 1
+        return
+    }
+    if glyph != 0 {
+        pass_char(mut b, glyph)
+        return
+    }
+    if category_of(b.info[b.at]) == GC_SPACE {
+        let kind = space_kind(c)
+        let space = g.glyph(0x20)
+        if kind != 0 && space != 0 {
+            b.info[b.at].unicode = (kind.to_u16() << 8) | (b.info[b.at].unicode & 0xff)
+            pass_char(mut b, space)
+            b.seen |= SEEN_SPACES
+            return
+        }
+    }
+    // The hyphen that doesn't break is the only other character that has a plain twin.
+    let other = if c == 0x2011 { g.glyph(0x2010) } else { 0 }
+    pass_char(mut b, other)
+}
+
+/// A letter and its marks where one is a variation selector. They aren't taken apart.
+priv fn select_variants<G: Glyphs>(g: G, mut b: Buffer, end: u64) {
+    while b.at + 1 < end && b.ok {
+        let c = b.info[b.at].glyph
+        let selector = b.info[b.at + 1].glyph
+        if !is_selector(selector) {
+            pass_char(mut b, g.glyph(c))
+            continue
+        }
+        let glyph = g.variant(c, selector)
+        if glyph != 0 {
+            b.info[b.at].found = glyph
+            replace_glyphs(mut b, 2, [c])
+        } else {
+            pass_char(mut b, g.glyph(c))
+            if b.at < end {
+                // It isn't sorted with the marks then, and what comes after it doesn't get to the letter.
+                let info = b.info[b.at]
+                set_category(mut info, GC_FORMAT)
+                b.info[b.at] = info
+                pass_char(mut b, g.glyph(selector))
+            }
+        }
+        while b.at < end && b.ok && is_selector(b.info[b.at].glyph) { pass_char(mut b, g.glyph(b.info[b.at].glyph)) }
+    }
+    if b.at < end && b.ok { pass_char(mut b, g.glyph(b.info[b.at].glyph)) }
+}
+
+priv fn normalize<G: Glyphs>(p: Plan, g: G, mut b: Buffer) {
+    let mode = normalization_of(p.engine)
+    let always = mode == .Off
+    let shortest = mode != .ComposedFully
+    let simple = true
+    let count = b.len
+    clear_output(mut b)
+    while b.at < count && b.ok {
+        // Up to the next letter that has marks.
+        let end = b.at + 1
+        while end < count && !is_unicode_mark(b.info[end]) { end += 1 }
+        if end < count { end -= 1 }
+        while b.at < end && b.ok { decompose_next(p, g, mut b, shortest) }
+        if b.at >= count || !b.ok { break }
+        simple = false
+        end = b.at + 1
+        while end < count && is_unicode_mark(b.info[end]) { end += 1 }
+        let selected = for i in b.at..end {
+            if is_selector(b.info[i].glyph) { break true }
+        } else {
+            false
+        }
+        if selected {
+            select_variants(g, mut b, end)
+        } else {
+            while b.at < end && b.ok { decompose_next(p, g, mut b, always) }
+        }
+    }
+    sync(mut b)
+    if !simple { order_marks(p, mut b) }
+    if b.seen & SEEN_CGJ != 0 { show_joiners(mut b) }
+    if !simple && b.ok && mode != .Off { compose_marks(p, g, mut b) }
+}
+
+/// Sorts marks by where they go around the letter.
+priv fn order_marks(p: Plan, mut b: Buffer) {
+    let i: u64 = 0
+    while i < b.len {
+        if combining_class(b.info[i]) == 0 {
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < b.len && combining_class(b.info[end]) != 0 { end += 1 }
+        if end - i <= MAX_MARKS {
+            for j in i + 1..end {
+                let class = combining_class(b.info[j])
+                let to = j
+                while to > i && combining_class(b.info[to - 1]) > class { to -= 1 }
+                move_back(mut b, j, to)
+            }
+            match p.engine {
+                .Arabic => order_arabic_marks(mut b, i, end)
+                .Hebrew => order_hebrew_marks(mut b, i, end)
+                _ => ()
+            }
+        }
+        i = end + 1
+    }
+}
+
+/// A grapheme joiner that didn't keep any marks apart can be passed over.
+priv fn show_joiners(mut b: Buffer) {
+    if b.len < 3 { return }
+    for i in 1..b.len - 1 {
+        if b.info[i].glyph != 0x34f { continue }
+        let next = combining_class(b.info[i + 1])
+        if next == 0 || combining_class(b.info[i - 1]) <= next { b.info[i].unicode = b.info[i].unicode & ~UNICODE_HIDDEN }
+    }
+}
+
+priv fn compose_marks<G: Glyphs>(p: Plan, g: G, mut b: Buffer) {
+    if b.len == 0 { return }
+    let count = b.len
+    let starter: u64 = 0
+    clear_output(mut b)
+    next_glyph(mut b)
+    while b.at < count && b.ok {
+        let info = b.info[b.at]
+        let free = starter + 1 == b.out_len || combining_class(out_info(b, b.out_len - 1)) < combining_class(info)
+        if is_unicode_mark(info) && free {
+            let made = engine_composed(p, out_info(b, starter).glyph, info.glyph)
+            let glyph = if made != 0 { g.glyph(made) } else { 0 }
+            if glyph != 0 {
+                next_glyph(mut b)
+                if !b.ok { break }
+                merge_out_clusters(mut b, starter, b.out_len)
+                b.out_len -= 1
+                let first = out_info(b, starter)
+                first.glyph = made
+                first.found = glyph
+                set_unicode(mut b, mut first)
+                put_out(mut b, starter, first)
+                continue
+            }
+        }
+        next_glyph(mut b)
+        if b.ok && combining_class(out_info(b, b.out_len - 1)) == 0 { starter = b.out_len - 1 }
+    }
+    sync(mut b)
+}

@@ -1,0 +1,700 @@
+// The direction of text: the bidirectional algorithm of UAX #9, as `unicode-bidi` runs it.
+
+namespace drawing_shaping
+
+/// Text from left to right has an even level, and text from right to left an odd one.
+pub const LEVEL_LTR: u8 = 0
+pub const LEVEL_RTL: u8 = 1
+
+const MAX_DEPTH: u8 = 125
+const MAX_OPEN_BRACKETS: u64 = 63
+
+/// The levels of a text.
+pub struct Bidi {
+    /// The level of each byte. All bytes of a character have the same.
+    pub levels: Vec<u8> = []
+    pub paragraphs: Vec<BidiParagraph> = []
+    /// The class of each byte, for [[Bidi.line_levels]].
+    priv classes: Vec<u8> = []
+}
+
+/// A paragraph, with the separator that ends it.
+@derive(Copy, Eq, Show)
+pub struct BidiParagraph {
+    pub start: u64
+    pub end: u64
+    pub level: u8
+}
+
+/// A stretch of text in one direction.
+@derive(Copy, Eq, Show)
+pub struct BidiRun {
+    pub start: u64
+    pub end: u64
+    pub level: u8
+}
+
+/// Resolves the levels of `text`. Without `base`, each paragraph takes the direction of its first strong character.
+pub fn bidi(text: str, base: Option<u8>) -> Bidi {
+    let size = text.len()
+    let out = Bidi { levels: Vec.with_capacity(size), classes: Vec.with_capacity(size) }
+    let isolates: Vec<u64> = []
+    let start: u64 = 0
+    let level = base
+    let plain = true
+    let isolated = false
+    let at: u64 = 0
+    while at < size {
+        let char = std.text.decode_char(text, at)
+        let class = bidi_class(char.c)
+        for _ in 0..char.len { out.classes.push(class) }
+        if class == BC_B {
+            let end = at + char.len
+            out.add_paragraph(text, start, end, level ?? LEVEL_LTR, plain, isolated)
+            start = end
+            level = base
+            plain = true
+            isolated = false
+            isolates.clear()
+        } else if class == BC_L || class == BC_R || class == BC_AL {
+            if class != BC_L { plain = false }
+            if isolates.len() > 0 {
+                // A first strong isolate takes the direction of what it holds.
+                let opened = isolates[isolates.len() - 1]
+                if out.classes[opened] == BC_FSI {
+                    let real = if class == BC_L { BC_LRI } else { BC_RLI }
+                    for i in opened..opened + 3 { out.classes[i] = real }
+                }
+            } else if level.is_none() {
+                level = .Some(if class == BC_L { LEVEL_LTR } else { LEVEL_RTL })
+            }
+        } else if class == BC_AN || class == BC_LRE || class == BC_RLE || class == BC_LRO || class == BC_RLO {
+            plain = false
+        } else if is_isolate(class) {
+            plain = false
+            isolated = true
+            isolates.push(at)
+        } else if class == BC_PDI && isolates.len() > 0 {
+            isolates.truncate(isolates.len() - 1)
+        }
+        at += char.len
+    }
+    if start < size { out.add_paragraph(text, start, size, level ?? LEVEL_LTR, plain, isolated) }
+    out
+}
+
+/// Whether some of it goes from right to left.
+pub fn Bidi.has_rtl(b: Bidi) -> bool {
+    for level in b.levels {
+        if level & 1 == 1 { return true }
+    }
+    false
+}
+
+/// The levels of the bytes `start..end`, a line of a paragraph with the level `paragraph`: separators, and the space at the
+/// end of the line and before separators, take the level of the paragraph (rule L1).
+pub fn Bidi.line_levels(b: Bidi, start: u64, end: u64, paragraph: u8) -> Vec<u8> {
+    let last = std.num.min(end, b.levels.len())
+    if start >= last { return [] }
+    let out = b.levels.slice(start, last)
+    let from: Option<u64> = .Some(0)
+    let before = paragraph
+    for i in 0..out.len() {
+        let class = b.classes[start + i]
+        if class == BC_B || class == BC_S {
+            for j in (from ?? i)..i + 1 { out[j] = paragraph }
+            // The other bytes of a separator are separators too.
+            from = .None
+        } else if class == BC_WS || class == BC_PDI || is_isolate(class) {
+            if from.is_none() { from = .Some(i) }
+        } else if is_removed(class) {
+            if from.is_none() { from = .Some(i) }
+            out[i] = before
+        } else {
+            from = .None
+        }
+        before = out[i]
+    }
+    if from is .Some(first) {
+        for j in first..out.len() { out[j] = paragraph }
+    }
+    out
+}
+
+/// The order in which things with these levels are shown from left to right (rule L2): `out[0]` is the leftmost.
+pub fn reorder_visual(levels: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(levels.len())
+    let low: u8 = 255
+    let high: u8 = 0
+    for i in 0..levels.len() {
+        out.push(i)
+        low = std.num.min(low, levels[i])
+        high = std.num.max(high, levels[i])
+    }
+    if high == 0 || (low == high && low & 1 == 0) { return out }
+    low |= 1
+    while high >= low {
+        let i: u64 = 0
+        while i < levels.len() {
+            if levels[i] < high {
+                i += 1
+                continue
+            }
+            let end = i + 1
+            while end < levels.len() && levels[end] >= high { end += 1 }
+            reverse_range(mut out, i, end)
+            i = end
+        }
+        high -= 1
+    }
+    out
+}
+
+/// The runs of a line in the order in which they are shown. `levels` are those of [[Bidi.line_levels]] or of a whole text,
+/// and the runs count from their start.
+pub fn visual_runs(levels: [u8]) -> Vec<BidiRun> {
+    let runs: Vec<BidiRun> = []
+    let run_levels: Vec<u8> = []
+    let start: u64 = 0
+    for i in 1..levels.len() + 1 {
+        if i < levels.len() && levels[i] == levels[start] { continue }
+        if start < levels.len() {
+            runs.push(BidiRun { start, end: i, level: levels[start] })
+            run_levels.push(levels[start])
+        }
+        start = i
+    }
+    let out: Vec<BidiRun> = Vec.with_capacity(runs.len())
+    for at in reorder_visual(run_levels) { out.push(runs[at]) }
+    out
+}
+
+/// The level of the first strong character outside isolates, up to the end of the first paragraph.
+pub fn base_level(text: str) -> Option<u8> {
+    let depth: u64 = 0
+    for c in text.chars() {
+        let class = bidi_class(c)
+        if is_isolate(class) {
+            depth += 1
+        } else if class == BC_PDI {
+            if depth > 0 { depth -= 1 }
+        } else if class == BC_B {
+            return .None
+        } else if depth == 0 {
+            if class == BC_L { return .Some(LEVEL_LTR) }
+            if class == BC_R || class == BC_AL { return .Some(LEVEL_RTL) }
+        }
+    }
+    .None
+}
+
+priv fn reverse_range(mut items: Vec<u64>, start: u64, end: u64) {
+    let (a, b) = (start, end)
+    while a + 1 < b {
+        b -= 1
+        let kept = items[a]
+        items[a] = items[b]
+        items[b] = kept
+        a += 1
+    }
+}
+
+@inline
+priv fn is_isolate(class: u8) -> bool { class == BC_RLI || class == BC_LRI || class == BC_FSI }
+
+/// Whether rule X9 takes the character out.
+@inline
+priv fn is_removed(class: u8) -> bool {
+    class == BC_BN || class == BC_PDF || class == BC_RLE || class == BC_LRE || class == BC_RLO || class == BC_LRO
+}
+
+/// Characters that rules N1 and N2 give a direction.
+@inline
+priv fn is_neutral(class: u8) -> bool {
+    class == BC_ON || class == BC_WS || class == BC_B || class == BC_S || class == BC_PDI || class == BC_BN || is_isolate(class)
+}
+
+@inline
+priv fn level_class(level: u8) -> u8 { if level & 1 == 1 { BC_R } else { BC_L } }
+
+// A paragraph while it is worked on, by character.
+struct BidiWork {
+    level: u8
+    chars: Vec<u32> = []
+    /// Where each character starts.
+    at: Vec<u64> = []
+    original: Vec<u8> = []
+    classes: Vec<u8> = []
+    levels: Vec<u8> = []
+}
+
+// A stretch of characters of one level, without looking at what rule X9 removes.
+@derive(Copy)
+struct LevelRun {
+    start: u64
+    end: u64
+}
+
+@derive(Copy)
+struct BidiStatus {
+    level: u8
+    /// `L` or `R` for an override.
+    forced: u8 = BC_ON
+    isolate: bool = false
+}
+
+// Runs that belong together around isolates, as places in the paragraph.
+struct BidiSequence {
+    places: Vec<u64> = []
+    /// Where in `places` each of its runs ends.
+    ends: Vec<u64> = []
+    before: u8 = BC_L
+    after: u8 = BC_L
+}
+
+@derive(Copy)
+struct BracketPair {
+    /// Places in the sequence.
+    open: u64
+    close: u64
+}
+
+priv fn Bidi.add_paragraph(mut b: Bidi, text: str, start: u64, end: u64, level: u8, plain: bool, isolated: bool) {
+    b.paragraphs.push(BidiParagraph { start, end, level })
+    if plain && level == LEVEL_LTR {
+        for _ in start..end { b.levels.push(level) }
+        return
+    }
+    let size = end - start
+    let w = BidiWork {
+        level,
+        chars: Vec.with_capacity(size),
+        at: Vec.with_capacity(size),
+        original: Vec.with_capacity(size),
+        classes: Vec.with_capacity(size),
+        levels: Vec.with_capacity(size),
+    }
+    let at = start
+    while at < end {
+        let char = std.text.decode_char(text, at)
+        let c: u32 = char.c
+        w.chars.push(c)
+        w.at.push(at)
+        w.original.push(b.classes[at])
+        w.classes.push(b.classes[at])
+        w.levels.push(level)
+        at += char.len
+    }
+    let runs = explicit_levels(mut w)
+    if isolated {
+        isolated_sequences(mut w, runs)
+    } else {
+        for run in runs { plain_sequence(mut w, run) }
+    }
+    resolve_levels(mut w)
+    for i in 0..w.levels.len() {
+        let next = if i + 1 < w.at.len() { w.at[i + 1] } else { end }
+        for _ in w.at[i]..next { b.levels.push(w.levels[i]) }
+    }
+}
+
+// Rules X1 to X8, and the runs of rule X10.
+priv fn explicit_levels(mut w: BidiWork) -> Vec<LevelRun> {
+    let stack: Vec<BidiStatus> = [BidiStatus { level: w.level }]
+    let lost_isolates: u64 = 0
+    let lost_embeddings: u64 = 0
+    let isolates: u64 = 0
+    let runs: Vec<LevelRun> = []
+    let run_level: u8 = 0
+    let run_start: u64 = 0
+    for i in 0..w.original.len() {
+        let class = w.original[i]
+        let last = stack[stack.len() - 1]
+        let isolate = is_isolate(class)
+        if isolate || class == BC_RLE || class == BC_LRE || class == BC_RLO || class == BC_LRO {
+            w.levels[i] = last.level
+            if isolate {
+                if last.forced != BC_ON { w.classes[i] = last.forced }
+            } else {
+                w.classes[i] = BC_BN
+            }
+            let rtl = class == BC_RLE || class == BC_RLO || class == BC_RLI
+            let next: u8 = if rtl { (last.level + 1) | 1 } else { (last.level + 2) & 0xfe }
+            if next <= MAX_DEPTH && lost_isolates == 0 && lost_embeddings == 0 {
+                let forced = if class == BC_RLO { BC_R } else if class == BC_LRO { BC_L } else { BC_ON }
+                stack.push(BidiStatus { level: next, forced, isolate })
+                if isolate { isolates += 1 } else { w.levels[i] = next }
+            } else if isolate {
+                lost_isolates += 1
+            } else if lost_isolates == 0 {
+                lost_embeddings += 1
+            }
+        } else if class == BC_PDI {
+            if lost_isolates > 0 {
+                lost_isolates -= 1
+            } else if isolates > 0 {
+                lost_embeddings = 0
+                while stack.len() > 1 {
+                    let closed = stack[stack.len() - 1].isolate
+                    stack.truncate(stack.len() - 1)
+                    if closed { break }
+                }
+                isolates -= 1
+            }
+            let now = stack[stack.len() - 1]
+            w.levels[i] = now.level
+            if now.forced != BC_ON { w.classes[i] = now.forced }
+        } else if class == BC_PDF {
+            if lost_isolates == 0 {
+                if lost_embeddings > 0 {
+                    lost_embeddings -= 1
+                } else if !last.isolate && stack.len() >= 2 {
+                    stack.truncate(stack.len() - 1)
+                }
+            }
+            w.levels[i] = stack[stack.len() - 1].level
+            w.classes[i] = BC_BN
+        } else if class != BC_B {
+            w.levels[i] = last.level
+            if class != BC_BN && last.forced != BC_ON { w.classes[i] = last.forced }
+        }
+        if i == 0 {
+            run_level = w.levels[i]
+        } else if !is_removed(class) && w.levels[i] != run_level {
+            runs.push(LevelRun { start: run_start, end: i })
+            run_level = w.levels[i]
+            run_start = i
+        }
+    }
+    if run_start < w.levels.len() { runs.push(LevelRun { start: run_start, end: w.levels.len() }) }
+    runs
+}
+
+// Without isolates, every run is a sequence of its own.
+priv fn plain_sequence(mut w: BidiWork, run: LevelRun) {
+    let s = BidiSequence { places: Vec.with_capacity(run.end - run.start) }
+    s.add_run(run)
+    let (first, last) = s.kept_ends(w)
+    let before = kept_before(w, run.start)
+    let after = kept_after(w, run.end)
+    let level_before = if before is .Some(i) { w.levels[i] } else { w.level }
+    let level_after = if after is .Some(i) { w.levels[i] } else { w.level }
+    s.before = level_class(std.num.max(w.levels[first], level_before))
+    s.after = level_class(std.num.max(w.levels[last], level_after))
+    resolve_sequence(mut w, s)
+}
+
+// Rule X10 with isolates.
+priv fn isolated_sequences(mut w: BidiWork, runs: Vec<LevelRun>) {
+    let open: Vec<BidiSequence> = []
+    let done: Vec<BidiSequence> = []
+    for run in runs {
+        let end_class = w.original[run.start]
+        for i in run.start..run.end {
+            if !is_removed(w.original[i]) { end_class = w.original[i] }
+        }
+        let s = BidiSequence {}
+        if w.original[run.start] == BC_PDI && open.len() > 0 { s = open.pop() ?? BidiSequence {} }
+        s.add_run(run)
+        if is_isolate(end_class) { open.push(move s) } else { done.push(move s) }
+    }
+    while open.len() > 0 { done.push(open.pop() ?? BidiSequence {}) }
+    for s in mut done {
+        if s.places.is_empty() { continue }
+        let (first, last) = s.kept_ends(w)
+        let start = s.places[0]
+        let end = s.places[s.places.len() - 1] + 1
+        let level_before = if kept_before(w, start) is .Some(i) { w.levels[i] } else { w.level }
+        // An isolate that nothing closes ends at the end of the paragraph.
+        let final_class = if kept_before(w, end) is .Some(i) { w.original[i] } else { BC_BN }
+        let level_after = w.level
+        if !is_isolate(final_class) {
+            if kept_after(w, end) is .Some(i) { level_after = w.levels[i] }
+        }
+        s.before = level_class(std.num.max(w.levels[first], level_before))
+        s.after = level_class(std.num.max(w.levels[last], level_after))
+        resolve_sequence(mut w, s)
+    }
+}
+
+priv fn BidiSequence.add_run(mut s: BidiSequence, run: LevelRun) {
+    for i in run.start..run.end { s.places.push(i) }
+    s.ends.push(s.places.len())
+}
+
+/// The first and the last place that rule X9 leaves in, or the ends of the sequence.
+priv fn BidiSequence.kept_ends(s: BidiSequence, w: BidiWork) -> (u64, u64) {
+    let size = s.places.len()
+    let first: u64 = 0
+    let last = size - 1
+    while first < size && is_removed(w.original[s.places[first]]) { first += 1 }
+    if first == size { return (s.places[0], s.places[size - 1]) }
+    while is_removed(w.original[s.places[last]]) { last -= 1 }
+    (s.places[first], s.places[last])
+}
+
+priv fn kept_before(w: BidiWork, end: u64) -> Option<u64> {
+    let i = end
+    while i > 0 {
+        i -= 1
+        if !is_removed(w.original[i]) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn kept_after(w: BidiWork, start: u64) -> Option<u64> {
+    for i in start..w.original.len() {
+        if !is_removed(w.original[i]) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn resolve_sequence(mut w: BidiWork, s: BidiSequence) {
+    resolve_weak(mut w, s)
+    resolve_brackets(mut w, s)
+    resolve_neutral(mut w, s)
+}
+
+// Rules W1 to W7.
+priv fn resolve_weak(mut w: BidiWork, s: BidiSequence) {
+    let places: [u64] = s.places
+    let size = places.len()
+    let before_w1 = s.before
+    let before_w4 = s.before
+    let before_w5 = s.before
+    let arabic = false
+    // Where the row of terminators starts that a number after it would take in, and the row of removed characters.
+    let terminators: Option<u64> = .None
+    let removed: Option<u64> = .None
+    for n in 0..size {
+        let i = places[n]
+        if w.classes[i] == BC_BN {
+            if removed.is_none() { removed = .Some(n) }
+            continue
+        }
+        let class = w.classes[i]
+        if class == BC_NSM {
+            class = if before_w1 == BC_PDI || is_isolate(before_w1) { BC_ON } else { before_w1 }
+        }
+        before_w1 = class
+        if class == BC_L || class == BC_R {
+            arabic = false
+        } else if class == BC_AL {
+            arabic = true
+            class = BC_R
+        } else if class == BC_EN && arabic {
+            class = BC_AN
+        }
+        let kept = class
+        if class == BC_EN {
+            if terminators is .Some(first) {
+                set_terminators(mut w, places, first, n, BC_EN)
+                terminators = .None
+            }
+        } else if class == BC_ES || class == BC_CS {
+            let m = n + 1
+            while m < size && is_removed(w.classes[places[m]]) { m += 1 }
+            let next = if m < size { w.classes[places[m]] } else { s.after }
+            if next == BC_EN && arabic { next = BC_AN }
+            if before_w4 == BC_EN && next == BC_EN {
+                class = BC_EN
+            } else if before_w4 == BC_AN && class == BC_CS && next == BC_AN {
+                class = BC_AN
+            } else {
+                class = BC_ON
+                let back = n
+                while back > 0 && w.classes[places[back - 1]] == BC_BN {
+                    back -= 1
+                    w.classes[places[back]] = BC_ON
+                }
+                let ahead = n + 1
+                while ahead < size && w.classes[places[ahead]] == BC_BN {
+                    w.classes[places[ahead]] = BC_ON
+                    ahead += 1
+                }
+            }
+        } else if class == BC_ET {
+            if before_w5 == BC_EN {
+                class = BC_EN
+            } else if terminators.is_none() {
+                terminators = .Some(removed ?? n)
+            }
+        }
+        w.classes[i] = class
+        removed = .None
+        before_w5 = class
+        if class != BC_ET {
+            if terminators is .Some(first) {
+                set_terminators(mut w, places, first, n, BC_ON)
+                terminators = .None
+            }
+        }
+        before_w4 = kept
+    }
+    if terminators is .Some(first) { set_terminators(mut w, places, first, size, BC_ON) }
+    let latin = s.before == BC_L
+    for i in places {
+        let class = w.classes[i]
+        if class == BC_EN {
+            if latin { w.classes[i] = BC_L }
+        } else if class == BC_L {
+            latin = true
+        } else if class == BC_R || class == BC_AL {
+            latin = false
+        }
+    }
+}
+
+// Rules W5 and W6: a row of terminators, with the removed characters before each of them.
+priv fn set_terminators(mut w: BidiWork, places: [u64], first: u64, end: u64, class: u8) {
+    let last = end
+    while last > first && w.classes[places[last - 1]] != BC_ET { last -= 1 }
+    for m in first..last { w.classes[places[m]] = class }
+}
+
+// Rule N0.
+priv fn resolve_brackets(mut w: BidiWork, s: BidiSequence) {
+    let places: [u64] = s.places
+    let pairs = bracket_pairs(w, s)
+    if pairs.is_empty() { return }
+    let along = level_class(w.levels[places[0]])
+    let against = if along == BC_L { BC_R } else { BC_L }
+    for pair in pairs {
+        let (found_along, found_against) = (false, false)
+        for m in pair.open + 1..pair.close {
+            let class = w.classes[places[m]]
+            // Numbers count as right to left.
+            if class == BC_EN || class == BC_AN { class = BC_R }
+            if class == along {
+                found_along = true
+                break
+            }
+            if class == against { found_against = true }
+        }
+        let class = along
+        if !found_along {
+            if !found_against { continue }
+            class = s.before
+            let back = pair.open
+            while back > 0 {
+                back -= 1
+                let seen = w.classes[places[back]]
+                if seen == BC_L || seen == BC_R || seen == BC_EN || seen == BC_AN {
+                    class = if seen == BC_L { BC_L } else { BC_R }
+                    break
+                }
+            }
+        }
+        w.classes[places[pair.open]] = class
+        w.classes[places[pair.close]] = class
+        let back = pair.open
+        while back > 0 && w.classes[places[back - 1]] == BC_BN {
+            back -= 1
+            w.classes[places[back]] = class
+        }
+        follow_bracket(mut w, places, pair.open + 1, class)
+        follow_bracket(mut w, places, pair.close + 1, class)
+    }
+}
+
+// Marks on a bracket go with it.
+priv fn follow_bracket(mut w: BidiWork, places: [u64], start: u64, class: u8) {
+    for m in start..places.len() {
+        let i = places[m]
+        if w.original[i] != BC_NSM && w.classes[i] != BC_BN { return }
+        w.classes[i] = class
+    }
+}
+
+priv fn bracket_pairs(w: BidiWork, s: BidiSequence) -> Vec<BracketPair> {
+    // The opening bracket that stands for each pair, and its place.
+    let open: Vec<(u32, u64)> = []
+    let pairs: Vec<BracketPair> = []
+    let start: u64 = 0
+    for end in s.ends {
+        for m in start..end {
+            let i = s.places[m]
+            if w.classes[i] != BC_ON { continue }
+            let .Some(bracket) = find_bracket(w.chars[i]) else { continue }
+            if bracket.2 == 1 {
+                // `unicode-bidi` stops here only for this run.
+                if open.len() >= MAX_OPEN_BRACKETS { break }
+                open.push((bracket.1, m))
+                continue
+            }
+            let at = open.len()
+            while at > 0 {
+                at -= 1
+                if open[at].0 == bracket.1 {
+                    pairs.push(BracketPair { open: open[at].1, close: m })
+                    open.truncate(at)
+                    break
+                }
+            }
+        }
+        start = end
+    }
+    pairs.sort_by { a, b => a.open.cmp(b.open) }
+    pairs
+}
+
+priv fn find_bracket(c: u32) -> Option<(u32, u32, u8)> {
+    let low: u64 = 0
+    let high: u64 = BRACKETS.len()
+    while low < high {
+        let middle = (low + high) / 2
+        let entry = BRACKETS[middle]
+        if entry.0 == c { return .Some(entry) }
+        if entry.0 < c { low = middle + 1 } else { high = middle }
+    }
+    .None
+}
+
+// Rules N1 and N2.
+priv fn resolve_neutral(mut w: BidiWork, s: BidiSequence) {
+    let places: [u64] = s.places
+    let along = level_class(w.levels[places[0]])
+    let before = s.before
+    let n: u64 = 0
+    while n < places.len() {
+        let class = w.classes[places[n]]
+        if !is_neutral(class) {
+            before = class
+            n += 1
+            continue
+        }
+        let end = n + 1
+        while end < places.len() && is_neutral(w.classes[places[end]]) { end += 1 }
+        let after = if end < places.len() { w.classes[places[end]] } else { s.after }
+        let class = along
+        if before == BC_L && after == BC_L {
+            class = BC_L
+        } else if is_right(before) && is_right(after) {
+            class = BC_R
+        }
+        for m in n..end { w.classes[places[m]] = class }
+        // As in Rust, what comes after is the one before the next.
+        before = after
+        n = end
+    }
+}
+
+@inline
+priv fn is_right(class: u8) -> bool { class == BC_R || class == BC_AN || class == BC_EN }
+
+// Rules I1 and I2, and the levels of what rule X9 took out.
+priv fn resolve_levels(mut w: BidiWork) {
+    for i in 0..w.levels.len() {
+        let class = w.classes[i]
+        let level = w.levels[i]
+        if level & 1 == 0 {
+            if class == BC_AN || class == BC_EN { level += 2 } else if class == BC_R { level += 1 }
+        } else if class == BC_L || class == BC_EN || class == BC_AN {
+            level += 1
+        }
+        w.levels[i] = level
+    }
+    for i in 0..w.levels.len() {
+        if is_removed(w.original[i]) { w.levels[i] = if i > 0 { w.levels[i - 1] } else { w.level } }
+    }
+}

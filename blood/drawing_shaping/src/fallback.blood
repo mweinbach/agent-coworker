@@ -1,0 +1,250 @@
+// What is done for a text if its font leaves it out: marks by the shape of their letter, and spaces by their name.
+
+namespace drawing_shaping
+
+// Combining classes that say where a mark goes.
+priv const CLASS_ATTACHED_BELOW_LEFT: u8 = 200
+priv const CLASS_ATTACHED_BELOW: u8 = 202
+priv const CLASS_ATTACHED_ABOVE: u8 = 214
+priv const CLASS_ATTACHED_ABOVE_RIGHT: u8 = 216
+priv const CLASS_BELOW_LEFT: u8 = 218
+priv const CLASS_BELOW: u8 = 220
+priv const CLASS_BELOW_RIGHT: u8 = 222
+priv const CLASS_ABOVE_LEFT: u8 = 228
+priv const CLASS_ABOVE: u8 = 230
+priv const CLASS_ABOVE_RIGHT: u8 = 232
+priv const CLASS_DOUBLE_BELOW: u8 = 233
+priv const CLASS_DOUBLE_ABOVE: u8 = 234
+
+/// Classes that only mean one mark of a script are turned into the place of that mark.
+priv fn place_class(c: u32, class: u8) -> u8 {
+    if class >= 200 { return class }
+    if c & ~0xff == 0xe00 {
+        if class == 0 {
+            if c == 0xe31 || (c >= 0xe34 && c <= 0xe37) || c == 0xe47 || (c >= 0xe4c && c <= 0xe4e) { return CLASS_ABOVE_RIGHT }
+            if c == 0xeb1 || (c >= 0xeb4 && c <= 0xeb7) || c == 0xebb || c == 0xecc || c == 0xecd { return CLASS_ABOVE }
+            return if c == 0xebc { CLASS_BELOW } else { 0 }
+        }
+        if c == 0xe3a { return CLASS_BELOW_RIGHT }
+    }
+    match class {
+        // Hebrew
+        10 => CLASS_ABOVE_RIGHT
+        11 => CLASS_ABOVE_LEFT
+        13 => CLASS_ATTACHED_ABOVE
+        14 => CLASS_ABOVE_LEFT
+        15 => CLASS_BELOW
+        16 => CLASS_BELOW
+        17 => CLASS_BELOW
+        18 => CLASS_BELOW
+        19 => CLASS_BELOW
+        20 => CLASS_BELOW
+        21 => CLASS_BELOW
+        22 => CLASS_BELOW
+        23 => CLASS_BELOW
+        24 => CLASS_BELOW
+        25 => CLASS_BELOW
+        26 => CLASS_ABOVE
+        // Arabic and Syriac
+        27 => CLASS_ABOVE
+        28 => CLASS_ABOVE
+        29 => CLASS_ABOVE
+        30 => CLASS_BELOW
+        31 => CLASS_ABOVE
+        32 => CLASS_ABOVE
+        33 => CLASS_BELOW
+        34 => CLASS_ABOVE
+        35 => CLASS_ABOVE
+        36 => CLASS_ABOVE
+        // Thai
+        3 => CLASS_BELOW_RIGHT
+        107 => CLASS_ABOVE_RIGHT
+        // Lao
+        118 => CLASS_BELOW
+        122 => CLASS_ABOVE
+        // Tibetan
+        129 => CLASS_BELOW
+        132 => CLASS_ABOVE
+        131 => CLASS_BELOW
+        _ => class
+    }
+}
+
+priv fn place_classes(mut b: Buffer) {
+    for i in 0..b.len {
+        let g = b.info[i]
+        if category_of(g) == GC_NONSPACING_MARK {
+            set_combining_class(mut g, place_class(g.glyph, combining_class(g)))
+            b.info[i] = g
+        }
+    }
+}
+
+priv fn half(value: i32) -> i32 { value / 2 }
+
+/// Puts a mark on or under a letter, and makes the letter higher by that for the next mark.
+priv fn place_mark<G: Glyphs>(g: G, gap: i32, rtl: bool, glyph: u32, mut pos: GlyphPosition, mut base: Extents, class: u8) {
+    let .Some(mark) = g.extents(glyph) else { return }
+    if class is CLASS_DOUBLE_BELOW | CLASS_DOUBLE_ABOVE {
+        let edge = if rtl { base.x_bearing } else { add32(base.x_bearing, base.width) }
+        pos.x_offset = sub32(sub32(edge, half(mark.width)), mark.x_bearing)
+    } else if class is CLASS_ATTACHED_BELOW_LEFT | CLASS_BELOW_LEFT | CLASS_ABOVE_LEFT {
+        pos.x_offset = sub32(base.x_bearing, mark.x_bearing)
+    } else if class is CLASS_ATTACHED_ABOVE_RIGHT | CLASS_BELOW_RIGHT | CLASS_ABOVE_RIGHT {
+        pos.x_offset = sub32(sub32(add32(base.x_bearing, base.width), mark.width), mark.x_bearing)
+    } else {
+        pos.x_offset = sub32(add32(base.x_bearing, half(sub32(base.width, mark.width))), mark.x_bearing)
+    }
+    let attached = class is CLASS_ATTACHED_BELOW_LEFT | CLASS_ATTACHED_BELOW | CLASS_ATTACHED_ABOVE | CLASS_ATTACHED_ABOVE_RIGHT
+    pos.y_offset = 0
+    if class is CLASS_DOUBLE_BELOW | CLASS_BELOW_LEFT | CLASS_BELOW | CLASS_BELOW_RIGHT | CLASS_ATTACHED_BELOW_LEFT | CLASS_ATTACHED_BELOW {
+        if !attached { base.height = sub32(base.height, gap) }
+        pos.y_offset = sub32(add32(base.y_bearing, base.height), mark.y_bearing)
+        // Never up.
+        if (gap > 0) == (pos.y_offset > 0) {
+            base.height = sub32(base.height, pos.y_offset)
+            pos.y_offset = 0
+        }
+        base.height = add32(base.height, mark.height)
+    } else if class is CLASS_DOUBLE_ABOVE | CLASS_ABOVE_LEFT | CLASS_ABOVE | CLASS_ABOVE_RIGHT | CLASS_ATTACHED_ABOVE | CLASS_ATTACHED_ABOVE_RIGHT {
+        if !attached {
+            base.y_bearing = add32(base.y_bearing, gap)
+            base.height = sub32(base.height, gap)
+        }
+        pos.y_offset = sub32(base.y_bearing, add32(mark.y_bearing, mark.height))
+        // Not too far down.
+        if (gap > 0) != (pos.y_offset > 0) {
+            let up = 0 - half(pos.y_offset)
+            base.y_bearing = add32(base.y_bearing, up)
+            base.height = sub32(base.height, up)
+            pos.y_offset = add32(pos.y_offset, up)
+        }
+        base.y_bearing = sub32(base.y_bearing, mark.height)
+        base.height = add32(base.height, mark.height)
+    }
+}
+
+@inline
+priv fn sub32(a: i32, b: i32) -> i32 { add32(a, neg32(b)) }
+
+priv fn place_marks_around<G: Glyphs>(f: Face, p: Plan, g: G, mut b: Buffer, base: u64, end: u64) {
+    unsafe_to_break(mut b, base, end)
+    let info = b.info[base]
+    let .Some(extents) = g.extents(info.glyph) else {
+        for i in base + 1..end {
+            if category_of(b.info[i]) == GC_NONSPACING_MARK { zero_advance(mut b, i, p.adjust_marks && !b.rtl) }
+        }
+        return
+    }
+    let gap = (f.units_per_em / 16).to_i32()
+    extents.y_bearing = add32(extents.y_bearing, b.pos[base].y_offset)
+    extents.x_bearing = 0
+    extents.width = g.advance(info.glyph)
+    let id = lig_id(info)
+    let comps = lig_comps(info).to_i32()
+    let x_offset: i32 = if b.rtl { 0 } else { neg32(b.pos[base].x_advance) }
+    let y_offset: i32 = if b.rtl { 0 } else { neg32(b.pos[base].y_advance) }
+    let last_comp: i32 = -1
+    let last_class: u8 = 255
+    let part = extents
+    let cluster = extents
+    for i in base + 1..end {
+        let mark = b.info[i]
+        let class = combining_class(mark)
+        let pos = b.pos[i]
+        if class == 0 {
+            if b.rtl {
+                x_offset = add32(x_offset, pos.x_advance)
+                y_offset = add32(y_offset, pos.y_advance)
+            } else {
+                x_offset = sub32(x_offset, pos.x_advance)
+                y_offset = sub32(y_offset, pos.y_advance)
+            }
+            continue
+        }
+        if comps > 1 {
+            let comp = lig_comp(mark).to_i32() - 1
+            if id == 0 || id != lig_id(mark) || comp >= comps { comp = comps - 1 }
+            if last_comp != comp {
+                last_comp = comp
+                last_class = 255
+                part = extents
+                let place = if p.rtl { comps - 1 - comp } else { comp }
+                part.x_bearing = clamp32(part.x_bearing.to_i64() + place.to_i64() * part.width.to_i64() / comps.to_i64())
+                part.width = part.width / comps
+            }
+        }
+        if last_class != class {
+            last_class = class
+            cluster = part
+        }
+        place_mark(g, gap, b.rtl, mark.glyph, mut pos, mut cluster, class)
+        pos.x_advance = 0
+        pos.y_advance = 0
+        pos.x_offset = add32(pos.x_offset, x_offset)
+        pos.y_offset = add32(pos.y_offset, y_offset)
+        b.pos[i] = pos
+    }
+}
+
+priv fn clamp32(value: i64) -> i32 { std.num.clamp(value, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32() }
+
+priv fn hangs(g: GlyphInfo) -> bool { is_unicode_mark(g) || is_ignorable(g) || g.unicode & UNICODE_HIDDEN != 0 }
+
+priv fn place_marks<G: Glyphs>(f: Face, p: Plan, g: G, mut b: Buffer) {
+    let start: u64 = 0
+    while start < b.len {
+        let end = start + 1
+        while end < b.len && hangs(b.info[end]) { end += 1 }
+        let i = start
+        while i < end && end - start > 1 {
+            if is_unicode_mark(b.info[i]) {
+                i += 1
+                continue
+            }
+            place_marks_around(f, p, g, mut b, i, end)
+            i = end
+        }
+        start = end
+    }
+}
+
+priv fn zero_advance(mut b: Buffer, i: u64, adjust: bool) {
+    let pos = b.pos[i]
+    if adjust {
+        pos.x_offset = sub32(pos.x_offset, pos.x_advance)
+        pos.y_offset = sub32(pos.y_offset, pos.y_advance)
+    }
+    pos.x_advance = 0
+    pos.y_advance = 0
+    b.pos[i] = pos
+}
+
+/// Gives spaces that are shown as another one the width of their own.
+priv fn size_spaces<G: Glyphs>(f: Face, g: G, mut b: Buffer) {
+    let em = f.units_per_em.to_i32()
+    for i in 0..b.len {
+        let info = b.info[i]
+        if category_of(info) != GC_SPACE || is_ligated(info) { continue }
+        let kind = (info.unicode >> 8).to_u32()
+        if kind >= SPACE_EM && kind <= SPACE_EM_16 {
+            b.pos[i].x_advance = (em + kind.to_i32() / 2) / kind.to_i32()
+        } else if kind == SPACE_4_EM_18 {
+            b.pos[i].x_advance = em * 4 / 18
+        } else if kind == SPACE_FIGURE {
+            for c in 0x30u32..0x3a {
+                let digit = g.glyph(c)
+                if digit != 0 {
+                    b.pos[i].x_advance = g.advance(digit)
+                    break
+                }
+            }
+        } else if kind == SPACE_PUNCTUATION {
+            let point = g.glyph(0x2e)
+            if point == 0 { point = g.glyph(0x2c) }
+            if point != 0 { b.pos[i].x_advance = g.advance(point) }
+        } else if kind == SPACE_NARROW {
+            b.pos[i].x_advance = b.pos[i].x_advance / 2
+        }
+    }
+}

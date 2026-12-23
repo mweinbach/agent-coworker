@@ -1,0 +1,566 @@
+// Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada and Malayalam, for fonts with the first or second
+// version of their script tags. A syllable is put in the order in which the font expects it, shaped, and then put in the
+// order in which it's shown.
+
+namespace drawing_shaping
+
+// What a character is, in the Indic scripts, Khmer and Myanmar.
+priv const KIND_CONSONANT: u8 = 1
+priv const KIND_VOWEL: u8 = 2
+priv const KIND_NUKTA: u8 = 3
+priv const KIND_HALANT: u8 = 4
+priv const KIND_ZWNJ: u8 = 5
+priv const KIND_ZWJ: u8 = 6
+priv const KIND_MATRA: u8 = 7
+priv const KIND_MODIFIER: u8 = 8
+priv const KIND_VEDIC: u8 = 9
+priv const KIND_PLACEHOLDER: u8 = 10
+priv const KIND_CIRCLE: u8 = 11
+priv const KIND_REGISTER: u8 = 12
+priv const KIND_MATRA_AFTER: u8 = 13
+priv const KIND_REPHA: u8 = 14
+priv const KIND_RA: u8 = 15
+priv const KIND_MEDIAL: u8 = 16
+priv const KIND_STACKED: u8 = 18
+priv const KIND_VOWEL_BELOW: u8 = 21
+priv const KIND_VOWEL_BEFORE: u8 = 22
+priv const KIND_ASAT: u8 = 32
+priv const KIND_MEDIAL_RA: u8 = 36
+priv const KIND_SELECTOR: u8 = 40
+
+// Where a glyph goes, in the order of a syllable.
+priv const TO_BE_REPH: u8 = 1
+priv const VOWEL_BEFORE: u8 = 2
+priv const BEFORE_BASE: u8 = 3
+priv const AT_BASE: u8 = 4
+priv const AFTER_MAIN: u8 = 5
+priv const BEFORE_BELOW: u8 = 7
+priv const BELOW_BASE: u8 = 8
+priv const AFTER_BELOW: u8 = 9
+priv const BEFORE_POST: u8 = 10
+priv const POST_BASE: u8 = 11
+priv const AFTER_POST: u8 = 12
+priv const AT_SIGNS: u8 = 13
+priv const AT_THE_END: u8 = 14
+
+// Sets of kinds. Vowels and placeholders are shaped as if they were consonants.
+priv const CONSONANTS: u64 = 0x58c06
+priv const JOINERS: u64 = 0x60
+priv const MATRAS: u64 = 0x2080
+priv const HALANTS: u64 = 0x10
+/// What goes along with the glyph before it: joiners, nuktas, register shifters, medials and halants.
+priv const FOLLOWERS: u64 = 0x11078
+
+/// A part of the lookups of a plan.
+@derive(Copy)
+priv struct Span {
+    first: u64 = 0
+    end: u64 = 0
+}
+
+priv struct IndicPlan {
+    /// The glyph of the halant, or 0.
+    halant: u32 = 0
+    reph_place: u8 = BEFORE_POST
+    /// Whether a reph has to be asked for with a joiner.
+    explicit: bool = false
+    /// Whether a reph is a character of its own.
+    logical: bool = false
+    /// Whether forms below the base are only for what comes after the base.
+    post_only: bool = false
+    /// Whether the font follows the first version of the rules, with the halant after the letter.
+    old: bool = false
+    /// Whether rules that look around don't count.
+    alone: bool = false
+    rphf: u32 = 0
+    pref: u32 = 0
+    blwf: u32 = 0
+    abvf: u32 = 0
+    half: u32 = 0
+    pstf: u32 = 0
+    initial: u32 = 0
+    rphf_span: Span = Span {}
+    pref_span: Span = Span {}
+    blwf_span: Span = Span {}
+    pstf_span: Span = Span {}
+    vatu_span: Span = Span {}
+}
+
+priv fn indic_features(mut p: Planner) {
+    let flags = F_MANUAL_JOINERS | F_PER_SYLLABLE
+    add_pause(mut p, .IndicSyllables)
+    for name in ["locl", "ccmp"] { enable_feature(mut p, tag_of(name), F_PER_SYLLABLE) }
+    add_pause(mut p, .IndicFirst)
+    for name in ["nukt", "akhn", "rphf", "rkrf", "pref", "blwf", "abvf", "half", "pstf", "vatu", "cjct"] {
+        let some = name is "rphf" | "pref" | "blwf" | "abvf" | "half" | "pstf"
+        add_feature(mut p, tag_of(name), if some { flags } else { flags | F_GLOBAL }, 1)
+        add_pause(mut p, .Nothing)
+    }
+    add_pause(mut p, .IndicLast)
+    add_feature(mut p, tag_of("init"), flags, 1)
+    for name in ["pres", "abvs", "blws", "psts", "haln"] { enable_feature(mut p, tag_of(name), flags) }
+}
+
+/// The halant of a script, and where its reph goes.
+priv fn indic_script(script: u32) -> (u32, u8) {
+    if script == SCRIPT_DEVANAGARI { return (0x94d, BEFORE_POST) }
+    if script == SCRIPT_BENGALI { return (0x9cd, AFTER_BELOW) }
+    if script == SCRIPT_GURMUKHI { return (0xa4d, BEFORE_BELOW) }
+    if script == SCRIPT_GUJARATI { return (0xacd, BEFORE_POST) }
+    if script == SCRIPT_ORIYA { return (0xb4d, AFTER_MAIN) }
+    if script == SCRIPT_TAMIL { return (0xbcd, AFTER_POST) }
+    if script == SCRIPT_TELUGU { return (0xc4d, AFTER_POST) }
+    if script == SCRIPT_KANNADA { return (0xccd, AFTER_POST) }
+    if script == SCRIPT_MALAYALAM { return (0xd4d, AFTER_MAIN) }
+    (0, BEFORE_POST)
+}
+
+priv fn prepare_indic<G: Glyphs>(g: G, mut p: Plan) {
+    let (halant, reph_place) = indic_script(p.script)
+    let old = halant != 0 && p.gsub.tag & 0xff != 0x32
+    p.indic = IndicPlan {
+        halant: if halant != 0 { g.glyph(halant) } else { 0 },
+        reph_place,
+        explicit: p.script == SCRIPT_TELUGU,
+        logical: p.script == SCRIPT_MALAYALAM,
+        post_only: p.script == SCRIPT_TELUGU || p.script == SCRIPT_KANNADA,
+        old,
+        alone: old && p.script != SCRIPT_MALAYALAM,
+        rphf: one_mask(p, tag_of("rphf")),
+        pref: one_mask(p, tag_of("pref")),
+        blwf: one_mask(p, tag_of("blwf")),
+        abvf: one_mask(p, tag_of("abvf")),
+        half: one_mask(p, tag_of("half")),
+        pstf: one_mask(p, tag_of("pstf")),
+        initial: one_mask(p, tag_of("init")),
+        rphf_span: stage_span(p, tag_of("rphf")),
+        pref_span: stage_span(p, tag_of("pref")),
+        blwf_span: stage_span(p, tag_of("blwf")),
+        pstf_span: stage_span(p, tag_of("pstf")),
+        vatu_span: stage_span(p, tag_of("vatu")),
+    }
+}
+
+/// The lookups that run together with a feature.
+priv fn stage_span(p: Plan, tag: u32) -> Span {
+    let .Some(found) = feature_at(p, tag) else { return Span {} }
+    Span { first: if found.stage == 0 { 0 } else { p.stages[found.stage - 1].end }, end: p.stages[found.stage].end }
+}
+
+/// Whether any of the lookups would change exactly these glyphs.
+priv fn would_change(f: Face, p: Plan, span: Span, glyphs: [u32]) -> bool {
+    for i in span.first..span.end {
+        let index = p.substitutions[i].index.to_u64()
+        if index < f.gsub.lookups.len() && would_apply(f.gsub, f.gsub.lookups[index], glyphs, p.indic.alone) { return true }
+    }
+    false
+}
+
+/// Characters that stay whole though Unicode takes them apart.
+priv fn indic_decomposed(c: u32) -> Option<(u32, u32)> {
+    if c is 0x931 | 0x9dc | 0x9dd | 0xb94 { .None } else { decomposed(c) }
+}
+
+priv fn indic_composed(a: u32, b: u32) -> u32 { if a == 0x9af && b == 0x9bc { 0x9df } else { syllabic_composed(a, b) } }
+
+priv fn note_places(mut b: Buffer) {
+    for i in 0..b.len {
+        let kind = indic_kind(b.info[i].glyph)
+        b.info[i].category = (kind & 0xff).to_u8()
+        b.info[i].extra = (kind >> 8).to_u8()
+    }
+}
+
+@inline
+priv fn is_halant(g: GlyphInfo) -> bool { is_kind(g, HALANTS) }
+
+@inline
+priv fn is_ligature(g: GlyphInfo) -> bool { is_ligated(g) && !is_multiplied(g) }
+
+// --- Before the font's basic forms ---
+
+priv fn order_indic_first<G: Glyphs>(f: Face, p: Plan, g: G, mut b: Buffer) -> bool {
+    if p.indic.halant != 0 {
+        for i in 0..b.len {
+            if b.info[i].extra == AT_BASE { b.info[i].extra = consonant_place(f, p, b.info[i].glyph) }
+        }
+    }
+    let added = add_circles(g, mut b, INDIC_MACHINE.broken, KIND_CIRCLE, KIND_REPHA, AT_THE_END)
+    let start: u64 = 0
+    while start < b.len {
+        let end = syllable_end(b, start)
+        if syllable_kind(b, start) is 0 | 1 | 2 | 4 { order_indic_syllable(f, p, mut b, start, end) }
+        start = end
+    }
+    added
+}
+
+/// Where a consonant goes after another one, by the forms that the font has for it.
+priv fn consonant_place(f: Face, p: Plan, glyph: u32) -> u8 {
+    // Fonts of either version have the halant in either place.
+    let (after, before) = ([p.indic.halant, glyph], [glyph, p.indic.halant])
+    for span in [p.indic.blwf_span, p.indic.vatu_span] {
+        if would_change(f, p, span, after) || would_change(f, p, span, before) { return BELOW_BASE }
+    }
+    for span in [p.indic.pstf_span, p.indic.pref_span] {
+        if would_change(f, p, span, after) || would_change(f, p, span, before) { return POST_BASE }
+    }
+    AT_BASE
+}
+
+/// Whether a syllable starts with a reph, and where the search for its base ends.
+priv fn starts_with_reph(f: Face, p: Plan, b: Buffer, start: u64, end: u64) -> (bool, u64) {
+    let limit = start
+    if p.indic.rphf != 0 && !p.indic.logical && start + 3 <= end
+        && (if p.indic.explicit { b.info[start + 2].category == KIND_ZWJ } else { !is_kind(b.info[start + 2], JOINERS) }) {
+        let (one, two, three) = (b.info[start].glyph, b.info[start + 1].glyph, b.info[start + 2].glyph)
+        let forms = would_change(f, p, p.indic.rphf_span, [one, two])
+            || (p.indic.explicit && would_change(f, p, p.indic.rphf_span, [one, two, three]))
+        if !forms { return (false, start) }
+        limit += 2
+    } else if p.indic.logical && b.info[start].category == KIND_REPHA {
+        limit += 1
+    } else {
+        return (false, start)
+    }
+    while limit < end && is_kind(b.info[limit], JOINERS) { limit += 1 }
+    (true, limit)
+}
+
+/// The consonant that the others are placed around, counted from the end.
+priv fn indic_base(b: Buffer, start: u64, end: u64, limit: u64, otherwise: u64) -> u64 {
+    let base = otherwise
+    let below = false
+    let i = end
+    loop {
+        i -= 1
+        let g = b.info[i]
+        if is_kind(g, CONSONANTS) {
+            base = i
+            if g.extra != BELOW_BASE && (g.extra != POST_BASE || below) { return base }
+            if g.extra == BELOW_BASE { below = true }
+        } else if start < i && g.category == KIND_ZWJ && b.info[i - 1].category == KIND_HALANT {
+            // This asks for a half form.
+            return base
+        }
+        if i <= limit { return base }
+    }
+}
+
+priv fn order_indic_syllable(f: Face, p: Plan, mut b: Buffer, start: u64, end: u64) {
+    if p.script == SCRIPT_KANNADA && start + 3 <= end && is_kind(b.info[start], flag64(KIND_RA)) && is_halant(b.info[start + 1])
+        && is_kind(b.info[start + 2], flag64(KIND_ZWJ)) {
+        // The old way to write what is now Ra, ZWJ, halant.
+        merge_clusters(mut b, start + 1, start + 3)
+        move_on(mut b, start + 1, start + 2)
+    }
+    let (reph, limit) = starts_with_reph(f, p, b, start, end)
+    let base = indic_base(b, start, end, limit, if reph { start } else { end })
+    // Without another consonant, Ra is the base.
+    if reph && base == start && limit - base <= 2 { reph = false }
+    for i in start..base { b.info[i].extra = std.num.min(BEFORE_BASE, b.info[i].extra) }
+    if base < end { b.info[base].extra = AT_BASE }
+    if reph { b.info[start].extra = TO_BE_REPH }
+    if p.indic.old { move_old_halant(p, mut b, base, end) }
+    place_followers(mut b, start, end)
+    // Consonants after the base take along what is before them.
+    let last = base
+    for i in base + 1..std.num.max(end, base + 1) {
+        let g = b.info[i]
+        if is_kind(g, CONSONANTS) {
+            for j in last + 1..i {
+                if b.info[j].extra < AT_SIGNS { b.info[j].extra = g.extra }
+            }
+            last = i
+        } else if flag64(g.category) & MATRAS != 0 {
+            last = i
+        }
+    }
+    base = sort_syllable(p, mut b, start, end)
+    mask_indic(f, p, mut b, start, base, end)
+}
+
+/// In old fonts, the first halant after the base goes after the last consonant.
+priv fn move_old_halant(p: Plan, mut b: Buffer, base: u64, end: u64) {
+    for i in base + 1..std.num.max(end, base + 1) {
+        if b.info[i].category != KIND_HALANT { continue }
+        let j = end - 1
+        while j > i {
+            if is_kind(b.info[j], CONSONANTS) { break }
+            if p.script == SCRIPT_KANNADA && b.info[j].category == KIND_HALANT { break }
+            j -= 1
+        }
+        if j > i && b.info[j].category != KIND_HALANT { move_on(mut b, i, j) }
+        return
+    }
+}
+
+/// Signs go where the glyph before them goes.
+priv fn place_followers(mut b: Buffer, start: u64, end: u64) {
+    let last: u8 = 0
+    for i in start..end {
+        let g = b.info[i]
+        if flag64(g.category) & FOLLOWERS != 0 {
+            let place = last
+            if g.category == KIND_HALANT && place == VOWEL_BEFORE {
+                // A halant doesn't go along with a vowel.
+                let j = i
+                while j > start && b.info[j - 1].extra == VOWEL_BEFORE { j -= 1 }
+                if j > start { place = b.info[j - 1].extra }
+            }
+            b.info[i].extra = place
+        } else if g.extra != AT_SIGNS {
+            if g.category == KIND_MATRA_AFTER && i > start && b.info[i - 1].category == KIND_MODIFIER {
+                b.info[i - 1].extra = g.extra
+            }
+            last = g.extra
+        }
+    }
+}
+
+/// Puts the glyphs in the order of their places, and gives the place of the base.
+priv fn sort_syllable(p: Plan, mut b: Buffer, start: u64, end: u64) -> u64 {
+    // The byte for the syllable keeps where a glyph was. A syllable is never longer than 64.
+    let syllable = b.info[start].syllable
+    for i in start..end { b.info[i].syllable = (i - start).to_u8() }
+    for i in start + 1..end {
+        let g = b.info[i]
+        let j = i
+        while j > start && b.info[j - 1].extra > g.extra {
+            b.info[j] = b.info[j - 1]
+            j -= 1
+        }
+        b.info[j] = g
+    }
+    turn_vowels(mut b, start, end, MATRAS)
+    let base = for i in start..end {
+        if b.info[i].extra == AT_BASE { break i }
+    } else { end }
+    // What comes before the base is looked after when that is put in its last order.
+    if p.indic.old {
+        merge_clusters(mut b, base, end)
+    } else {
+        for i in base..end {
+            let j = start + b.info[i].syllable.to_u64()
+            if b.info[i].syllable == 255 { continue }
+            let (low, high) = (i, i)
+            while j != i {
+                low = std.num.min(low, j)
+                high = std.num.max(high, j)
+                let next = start + b.info[j].syllable.to_u64()
+                b.info[j].syllable = 255
+                j = next
+            }
+            merge_clusters(mut b, std.num.max(base, low), high + 1)
+        }
+    }
+    for i in start..end { b.info[i].syllable = syllable }
+    base
+}
+
+/// Turns on the features that are for some places only.
+priv fn mask_indic(f: Face, p: Plan, mut b: Buffer, start: u64, base: u64, end: u64) {
+    for i in start..end {
+        if b.info[i].extra != TO_BE_REPH { break }
+        b.info[i].mask |= p.indic.rphf
+    }
+    let before = p.indic.half | (if !p.indic.old && !p.indic.post_only { p.indic.blwf } else { 0 })
+    for i in start..base { b.info[i].mask |= before }
+    let after = p.indic.blwf | p.indic.abvf | p.indic.pstf
+    for i in base + 1..std.num.max(end, base + 1) { b.info[i].mask |= after }
+    if p.indic.old && p.script == SCRIPT_DEVANAGARI {
+        // Ra is also written below half forms, unless it's asked for as an eyelash.
+        for i in start..std.num.max(start, base - std.num.min(base, 1)) {
+            if b.info[i].category != KIND_RA || b.info[i + 1].category != KIND_HALANT { continue }
+            if i + 2 != base && b.info[i + 2].category == KIND_ZWJ { continue }
+            b.info[i].mask |= p.indic.blwf
+            b.info[i + 1].mask |= p.indic.blwf
+        }
+    }
+    if p.indic.pref != 0 && base + 2 < end {
+        for i in base + 1..end - 1 {
+            if !would_change(f, p, p.indic.pref_span, [b.info[i].glyph, b.info[i + 1].glyph]) { continue }
+            b.info[i].mask |= p.indic.pref
+            b.info[i + 1].mask |= p.indic.pref
+            break
+        }
+    }
+    // After a consonant that is kept apart, there is no half form.
+    for i in start + 1..end {
+        if !is_kind(b.info[i], flag64(KIND_ZWNJ)) { continue }
+        let j = i
+        while j > start {
+            j -= 1
+            b.info[j].mask = b.info[j].mask & ~p.indic.half
+            if is_kind(b.info[j], CONSONANTS) { break }
+        }
+    }
+}
+
+// --- After the basic forms ---
+
+priv fn order_indic_last(p: Plan, mut b: Buffer) {
+    let start: u64 = 0
+    while start < b.len {
+        let end = syllable_end(b, start)
+        finish_indic_syllable(p, mut b, start, end)
+        start = end
+    }
+}
+
+priv fn finish_indic_syllable(p: Plan, mut b: Buffer, start: u64, end: u64) {
+    if p.indic.halant != 0 {
+        for i in start..end {
+            let g = b.info[i]
+            if g.glyph != p.indic.halant || !is_ligated(g) || !is_multiplied(g) { continue }
+            // Joined and taken apart again, so it's still a halant.
+            b.info[i].category = KIND_HALANT
+            b.info[i].props = g.props & ~(GLYPH_LIGATED | GLYPH_MULTIPLIED)
+        }
+    }
+    let (base, try_pref) = last_base(p, mut b, start, end)
+    base = move_vowels(p, mut b, start, base, end)
+    let first = b.info[start]
+    if start + 1 < end && first.extra == TO_BE_REPH && (first.category == KIND_REPHA) != is_ligature(first) {
+        let to = reph_end(p, b, start, base, end)
+        merge_clusters(mut b, start, to + 1)
+        move_on(mut b, start, to)
+        if start < base && base <= to { base -= 1 }
+    }
+    if try_pref { move_pref(p, mut b, start, base, end) }
+    // A vowel at the start of a word has a form of its own.
+    if b.info[start].extra != VOWEL_BEFORE { return }
+    if start > 0 {
+        let before = category_of(b.info[start - 1])
+        if before >= GC_FORMAT && before <= GC_NONSPACING_MARK {
+            unsafe_to_break(mut b, start - 1, start + 1)
+            return
+        }
+    }
+    b.info[start].mask |= p.indic.initial
+}
+
+/// The base after the basic forms, and whether there can still be a Ra that goes before it.
+priv fn last_base(p: Plan, mut b: Buffer, start: u64, end: u64) -> (u64, bool) {
+    let try_pref = p.indic.pref != 0
+    let base = start
+    while base < end && b.info[base].extra < AT_BASE { base += 1 }
+    if base < end {
+        if try_pref {
+            for i in base + 1..end {
+                let g = b.info[i]
+                if g.mask & p.indic.pref == 0 { continue }
+                if g.props & GLYPH_SUBSTITUTED == 0 || !is_ligature(g) {
+                    // The font has no form for it, so the base is around here.
+                    base = i
+                    while base < end && is_halant(b.info[base]) { base += 1 }
+                    if base < end { b.info[base].extra = AT_BASE }
+                    try_pref = false
+                }
+                break
+            }
+        }
+        if p.script == SCRIPT_MALAYALAM {
+            // Passes over forms below the base that the font doesn't have.
+            let i = base + 1
+            while i < end {
+                while i < end && is_kind(b.info[i], JOINERS) { i += 1 }
+                if i == end || !is_halant(b.info[i]) { break }
+                i += 1
+                while i < end && is_kind(b.info[i], JOINERS) { i += 1 }
+                if i < end && is_kind(b.info[i], CONSONANTS) && b.info[i].extra == BELOW_BASE {
+                    base = i
+                    b.info[i].extra = AT_BASE
+                }
+                i += 1
+            }
+        }
+        if start < base && base < b.len && b.info[base].extra > AT_BASE { base -= 1 }
+    }
+    if base == end && start < base && is_kind(b.info[base - 1], flag64(KIND_ZWJ)) { base -= 1 }
+    if base < end {
+        while start < base && is_kind(b.info[base], flag64(KIND_NUKTA) | HALANTS) { base -= 1 }
+    }
+    (base, try_pref)
+}
+
+/// Moves vowels closer to the base, after the last halant that is shown. Gives the new place of the base.
+priv fn move_vowels(p: Plan, mut b: Buffer, start: u64, from: u64, end: u64) -> u64 {
+    let base = from
+    if start + 1 >= end || start >= base { return base }
+    let to = if base == end { base - 2 } else { base - 1 }
+    // Malayalam and Tamil have no half forms. What looks like one is a chillu or a ligature with a halant.
+    if p.script != SCRIPT_MALAYALAM && p.script != SCRIPT_TAMIL {
+        loop {
+            while to > start && !is_kind(b.info[to], MATRAS | HALANTS) { to -= 1 }
+            // The halant may belong to the vowel.
+            if !is_halant(b.info[to]) || b.info[to].extra == VOWEL_BEFORE {
+                to = start
+                break
+            }
+            if to + 1 >= end || b.info[to + 1].category != KIND_ZWJ || to == start { break }
+            to -= 1
+        }
+    }
+    if start < to && b.info[to].extra != VOWEL_BEFORE {
+        let i = to
+        while i > start {
+            i -= 1
+            if b.info[i].extra != VOWEL_BEFORE { continue }
+            if i < base && base <= to { base -= 1 }
+            move_on(mut b, i, to)
+            merge_clusters(mut b, to, std.num.min(end, base + 1))
+            to -= 1
+        }
+        return base
+    }
+    for i in start..base {
+        if b.info[i].extra != VOWEL_BEFORE { continue }
+        merge_clusters(mut b, i, std.num.min(end, base + 1))
+        break
+    }
+    base
+}
+
+/// Where the reph goes.
+priv fn reph_end(p: Plan, b: Buffer, start: u64, base: u64, end: u64) -> u64 {
+    // After the first halant that is shown.
+    let to = start + 1
+    while to < base && !is_halant(b.info[to]) { to += 1 }
+    if to < base { return if to + 1 < base && is_kind(b.info[to + 1], JOINERS) { to + 1 } else { to } }
+    if p.indic.reph_place == AFTER_MAIN && base < end {
+        to = base
+        while to + 1 < end && b.info[to + 1].extra <= AFTER_MAIN { to += 1 }
+        return to
+    }
+    if p.indic.reph_place == AFTER_BELOW && base < end {
+        to = base
+        while to + 1 < end && !(b.info[to + 1].extra is POST_BASE | AFTER_POST | AT_SIGNS) { to += 1 }
+        return to
+    }
+    // The end of the syllable, but before signs, and before a halant after a vowel.
+    to = end - 1
+    while to > start && b.info[to].extra == AT_SIGNS { to -= 1 }
+    if is_halant(b.info[to]) {
+        let last = to
+        for i in base + 1..std.num.max(last, base + 1) {
+            if flag64(b.info[i].category) & MATRAS != 0 { to -= 1 }
+        }
+    }
+    to
+}
+
+/// Moves a Ra that the font has a form for before the base.
+priv fn move_pref(p: Plan, mut b: Buffer, start: u64, base: u64, end: u64) {
+    for i in base + 1..std.num.max(end, base + 1) {
+        if b.info[i].mask & p.indic.pref == 0 { continue }
+        if !is_ligature(b.info[i]) { return }
+        let to = base
+        if p.script != SCRIPT_MALAYALAM && p.script != SCRIPT_TAMIL {
+            while to > start && !is_kind(b.info[to - 1], MATRAS | HALANTS) { to -= 1 }
+        }
+        if to > start && is_halant(b.info[to - 1]) && to < end && is_kind(b.info[to], JOINERS) { to += 1 }
+        move_back(mut b, i, to)
+        return
+    }
+}

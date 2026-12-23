@@ -32,3 +32,6 @@
 *.db binary
 *.db-wal binary
 *.sqlite binary
+
+# Test data whose lines may end in a tab, for an empty last field.
+crates/cowork-office/tests/fixtures/interop/**/*.txt -whitespace

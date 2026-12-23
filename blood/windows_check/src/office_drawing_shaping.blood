@@ -1,4 +1,27 @@
 namespace windows_check
 
+/// A font in which every character is the glyph with its number.
+@derive(Copy)
+priv struct PlainGlyphs {}
+
+pub impl drawing_shaping.Glyphs for PlainGlyphs {
+    fn glyph(f: PlainGlyphs, c: u32) -> u32 { c & 0xffff }
+
+    fn variant(f: PlainGlyphs, c: u32, selector: u32) -> u32 { 0 }
+
+    fn advance(f: PlainGlyphs, glyph: u32) -> i32 { 500 }
+
+    fn extents(f: PlainGlyphs, glyph: u32) -> Option<drawing_shaping.Extents> { .None }
+}
+
 /// The biggest entry points of `drawing_shaping`, so that they are compiled.
-fn check_drawing_shaping() {}
+fn check_drawing_shaping() {
+    let text = "One, two"
+    let direction = drawing_shaping.bidi(text, .None)
+    let _ = drawing_shaping.visual_runs(direction.line_levels(0, text.len(), 0))
+    let _ = drawing_shaping.line_breaks(text)
+    let _ = drawing_shaping.graphemes(text)
+    let _ = drawing_shaping.words(text)
+    let face = drawing_shaping.read_face(drawing_shaping.Tables {})
+    let _ = drawing_shaping.shape_text(mut face, PlainGlyphs {}, text, false, drawing_shaping.ShapeOptions {})
+}

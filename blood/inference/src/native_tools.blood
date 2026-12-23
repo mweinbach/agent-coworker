@@ -1,0 +1,70 @@
+/// What a provider does with our tools on its own servers. The harness decides on it and puts it in a step's
+/// options.
+namespace inference
+
+pub const NATIVE_TOOLS_OPTION: str = "__coworkNativeToolCalling"
+
+/// How the provider lets the model look for a tool, so that not all of them are in every request.
+@derive(Copy, Eq, wire.Json)
+pub enum NativeToolSearch {
+    @wire.Json(name: "openAiResponses") OpenaiResponses,
+    @wire.Json(name: "openRouterResponses") OpenrouterResponses,
+    AnthropicBm25,
+    AnthropicRegex,
+}
+
+/// How the model's code calls our tools from the provider's own sandbox.
+@derive(Copy, Eq, wire.Json)
+pub enum NativeCodeCalls {
+    @wire.Json(name: "openAiResponses") OpenaiResponses,
+    AnthropicCodeExecution20260120,
+    CodexCodeMode,
+}
+
+@derive(Eq, wire.Json)
+@wire.Json(lenient)
+pub struct NativeTools {
+    @wire.Json(name: "toolSearch", optional) pub search: Option<NativeToolSearch> = .None,
+    @wire.Json(name: "programmaticToolCalling", optional) pub code_calls: Option<NativeCodeCalls> = .None,
+    /// The tools the model has to look for.
+    @wire.Json(name: "deferredToolNames", default_json: "[]", skip_default) pub deferred: Vec<str> = [],
+    /// The tools its code may call.
+    @wire.Json(name: "programmaticToolNames", default_json: "[]", skip_default) pub for_code: Vec<str> = [],
+    @wire.Json(optional) pub codex_code_mode: Option<bool> = .None,
+}
+
+/// None if the harness chose nothing, or something this version doesn't know.
+pub fn StepRequest.native_tools(r: StepRequest) -> Option<NativeTools> {
+    let .Some(raw) = r.options.get_view(NATIVE_TOOLS_OPTION) else { return .None }
+    let plan = try wire.decode<NativeTools>(raw)
+    plan.ok()
+}
+
+pub fn StepRequest.set_native_tools(mut r: StepRequest, native: NativeTools) {
+    let v = try std.json.Value.parse(wire.encode<NativeTools>(native))
+    if v is .Ok(raw) { r.options.insert(NATIVE_TOOLS_OPTION.clone(), raw) }
+}
+
+/// Tools that ask the user, only pass a call on, or show the model something it has to see itself.
+priv const NOT_FOR_CODE: [str; 7] = ["askuserquestion", "toolsearch", "toolcall", "mcpcall", "codemode", "html_render", "html_preview"]
+
+/// Whether the model's code may call `t` from the provider's sandbox.
+pub fn ToolDefinition.suits_code(t: ToolDefinition, how: NativeCodeCalls) -> bool {
+    if config_core.one_of(std.text.ascii_lower_str(t.name), NOT_FOR_CODE) { return false }
+    // Anthropic's code execution refuses schemas with references.
+    !(how is .AnthropicCodeExecution20260120 && has_reference(t.parameters))
+}
+
+priv fn has_reference(v: std.json.Value) -> bool {
+    match v {
+        std.json.Value.List { items } => {
+            for i in 0..items.len() { if has_reference(items[i]) { return true } }
+            false
+        }
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() { if keys[i] == r"$ref" || has_reference(values[i]) { return true } }
+            false
+        }
+        _ => false
+    }
+}

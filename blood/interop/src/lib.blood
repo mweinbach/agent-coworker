@@ -1,0 +1,138 @@
+/// `interop`: reads cases that Rust saved, and compares.
+namespace interop
+
+/// The cases under `name` in a provider format's `file`. There must be some.
+pub fn cases(file: str, name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let here = "../crates/cowork-providers/tests/fixtures/interop/${file}.json"
+    let path = if std.sys.Fs.exists(here)? { here } else { "../${here}" }
+    let out = loose.items_of(std.json.Value.parse(std.sys.Fs.read_text(path)?)?.get(name)?)
+    assert out.len() > 0
+    out
+}
+
+/// The value at `key`, or null.
+pub fn get(v: std.json.Value, key: str) -> std.json.Value { loose.member(v, key) ?? std.json.Value.Null }
+
+/// The text at `key`, or an empty one.
+pub fn str_in(v: std.json.Value, key: str) -> str { get(v, key).as_str() ?? "" }
+
+pub fn json_of<T: wire.Json>(v: T) -> std.json.Value { std.json.Value.parse(wire.encode<T>(v)) catch { std.json.Bad { .. } => std.json.Value.Null } }
+
+/// The value with every number written the same way, so that `1` is `1.0`.
+priv fn plain(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => loose.list([plain(items[i]) for i in 0..items.len()])
+        .Object { keys, values } => {
+            let o = std.json.object()
+            for i in 0..keys.len() { o.push(keys[i], plain(values[i])) }
+            o.finish()
+        }
+        _ => if v.as_f64() is .Some(n) { std.json.Value.from_f64(n) } else { v.clone() }
+    }
+}
+
+/// What differs, or None if both are the same.
+pub fn difference(what: str, blood: std.json.Value, rust: std.json.Value) -> Option<str> {
+    let (b, r) = (plain(blood), plain(rust))
+    if loose.same(b, r) { .None } else { .Some("${what}\nblood: ${b.encode()}\nrust:  ${r.encode()}") }
+}
+
+pub fn tools_in(v: std.json.Value) -> Vec<inference.ToolDefinition> fails { wire.Invalid } {
+    [wire.decode<inference.ToolDefinition>(t)? for t in loose.items_of(get(v, "tools"))]
+}
+
+/// The request for `model` that `input` describes.
+pub fn request_in(model: str, input: std.json.Value) -> inference.StepRequest fails { wire.Invalid } {
+    inference.StepRequest {
+        model: model.clone(), turn_id: "t1", system_prompt: str_in(input, "system"),
+        messages: [wire.decode<inference.Message>(m)? for m in loose.items_of(get(input, "messages"))],
+        tools: tools_in(input)?, options: config_core.object_of(get(input, "options")) ?? Map.new(),
+    }
+}
+
+/// What reading `frames` with `reader` gives, in the same form as the Rust test: the events, and how it ended.
+/// Of messages that begin with `unreadable` only that part counts, because each parser has its own words.
+pub fn read_stream<R: inference.AnswerReader>(mut reader: R, frames: std.json.Value, unreadable: str) -> (std.json.Value, std.json.Value) {
+    let events: Vec<inference.StreamEvent> = []
+    let read: Result<inference.StepResult, inference.CallError> = try {
+        for f in loose.items_of(frames) { if R.add(mut reader, f.as_str() ?? "", mut events)? { break } }
+        R.finish(mut reader, "msg-1", "2026-12-01T00:00:00Z", mut events)?
+    }
+    let end = match read {
+        .Ok(result) => loose.object([("message", json_of<inference.Message>(result.message)), ("usage", json_of<protocol.TurnUsage>(result.usage))])
+        .Err(e) => loose.object([
+            ("error", loose.text(if e.message.starts_with(unreadable) { unreadable } else { e.message })),
+            ("code", if e.code is .Some(code) { loose.text(code) } else { std.json.Value.Null }), ("retry", loose.flag(e.can_retry())),
+        ])
+    }
+    (loose.list([event_json(e) for e in events]), end)
+}
+
+/// The event as Rust writes it, without what is empty.
+priv fn event_json(e: inference.StreamEvent) -> std.json.Value {
+    let o: Map<str, std.json.Value> = Map.new()
+    let kind = match e {
+        .TextStart { block_index, .. } => {
+            o.insert("block_index", std.json.Value.from_u64(block_index))
+            "text_start"
+        }
+        .TextDelta { block_index, delta, .. } => {
+            o.insert("block_index", std.json.Value.from_u64(block_index))
+            o.insert("delta", loose.text(delta))
+            "text_delta"
+        }
+        .TextEnd { block_index, text, citations, .. } => {
+            o.insert("block_index", std.json.Value.from_u64(block_index))
+            o.insert("text", loose.text(text))
+            if citations.len() > 0 { o.insert("citations", loose.list([json_of<inference.Citation>(c) for c in citations])) }
+            "text_end"
+        }
+        .ThinkingStart { stream_id, mode } => {
+            o.insert("stream_id", loose.text(stream_id))
+            o.insert("mode", json_of<protocol.TurnItemReasoningMode>(mode))
+            "thinking_start"
+        }
+        .ThinkingDelta { stream_id, mode, delta } => {
+            o.insert("stream_id", loose.text(stream_id))
+            o.insert("mode", json_of<protocol.TurnItemReasoningMode>(mode))
+            o.insert("delta", loose.text(delta))
+            "thinking_delta"
+        }
+        .ThinkingEnd { stream_id, mode, text, signature, redacted } => {
+            o.insert("stream_id", loose.text(stream_id))
+            o.insert("mode", json_of<protocol.TurnItemReasoningMode>(mode))
+            o.insert("text", loose.text(text))
+            if signature is .Some(s) { o.insert("signature", loose.text(s)) }
+            if redacted { o.insert("redacted", loose.flag(true)) }
+            "thinking_end"
+        }
+        .ToolCallStart { key, name, initial_args } => {
+            o.insert("key", loose.text(key))
+            o.insert("name", loose.text(name))
+            if initial_args is .Some(args) { o.insert("initial_args", config_core.object_value(args)) }
+            "tool_call_start"
+        }
+        .ToolCallDelta { key, name, delta } => {
+            o.insert("key", loose.text(key))
+            o.insert("name", loose.text(name))
+            o.insert("delta", loose.text(delta))
+            "tool_call_delta"
+        }
+        .ToolCallEnd { key, name, arguments, .. } => {
+            o.insert("key", loose.text(key))
+            o.insert("name", loose.text(name))
+            if arguments is .Some(args) { o.insert("arguments", config_core.object_value(args)) }
+            "tool_call_end"
+        }
+        .ToolResult { key, name, result, is_error, .. } => {
+            o.insert("key", loose.text(key))
+            o.insert("name", loose.text(name))
+            o.insert("result", result.clone())
+            if is_error { o.insert("is_error", loose.flag(true)) }
+            "tool_result"
+        }
+        _ => "other"
+    }
+    o.insert("type", loose.text(kind))
+    config_core.object_value(o)
+}

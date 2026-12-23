@@ -1,0 +1,360 @@
+/// Reads the stream that answers a request.
+namespace anthropic_messages
+
+@derive(Copy)
+priv enum BlockKind { Text, Thinking, Redacted, Call, ServerCall, ServerResult }
+
+@derive(Copy, Eq)
+priv enum BlockState {
+    Open,
+    /// A tool call that ended with arguments that aren't quite JSON. The reason why the model stopped tells
+    /// whether they were cut off.
+    Doubtful,
+    Done,
+}
+
+/// One block of the answer, which the stream sends in pieces.
+priv struct Block {
+    index: u64,
+    kind: BlockKind,
+    state: BlockState = .Open,
+    /// The text, the thinking, or the arguments as JSON.
+    text: str = "",
+    /// What signs the thinking, or the hidden thinking itself.
+    signature: str = "",
+    citations: Vec<inference.Citation> = [],
+    id: str = "",
+    name: str = "",
+    /// The block as it came, for those that go back unchanged.
+    raw: std.json.Value = std.json.Value.Null,
+    /// What it became, once it's done.
+    content: Option<inference.ContentBlock> = .None,
+}
+
+/// Reads one answer. See `inference.AnswerReader`.
+pub struct AnswerReader {
+    priv model: str,
+    priv effort: Option<str>,
+    priv blocks: Vec<Block> = [],
+    /// The names of the calls to Anthropic's own tools, by id.
+    priv server_calls: Map<str, str> = Map.new(),
+    priv message_id: Option<str> = .None,
+    priv container: Option<std.json.Value> = .None,
+    priv input: u64 = 0,
+    priv cache_read: u64 = 0,
+    priv cache_write: u64 = 0,
+    priv output: u64 = 0,
+    priv thinking: Option<u64> = .None,
+    /// Why the model stopped. None until it says so.
+    priv stop: Option<inference.StopReason> = .None,
+    /// What to tell the user if it stopped because it won't answer.
+    priv refusal: Option<str> = .None,
+    /// Whether it wants to go on with another request.
+    priv is_paused: bool = false,
+    priv is_whole: bool = false,
+}
+
+/// `effort` is what [[make_request]] chose. It's kept with the message.
+pub fn AnswerReader.new(model: str, effort: Option<str>) -> AnswerReader { AnswerReader { model: model.clone(), effort: effort.clone() } }
+
+pub impl inference.AnswerReader for AnswerReader {
+    fn add(mut r: AnswerReader, data: str, mut out: Vec<inference.StreamEvent>) -> bool fails { inference.CallError } {
+        let trimmed = data.trim()
+        if trimmed == "" || trimmed == "[DONE]" { return false }
+        let event = std.json.Value.parse(trimmed) catch { bad => fail unreadable(bad.format()) }
+        let .Some(kind) = loose.text_at(event, "type") else { fail unreadable("it has no type") }
+        let at = loose.count_at(event, "index") ?? 0
+        match kind {
+            "message_start" => {
+                let m = loose.value_at(event, "message") ?? std.json.Value.Null
+                if loose.text_at(m, "id") is .Some(id) { r.message_id = .Some(id) }
+                if loose.value_at(m, "container") is .Some(c) { r.container = .Some(c) }
+                r.add_usage(m)
+            }
+            "content_block_start" => r.start_block(at, loose.value_at(event, "content_block") ?? std.json.Value.Null, mut out)
+            "content_block_delta" => r.add_piece(at, loose.value_at(event, "delta") ?? std.json.Value.Null, mut out)
+            "content_block_stop" => r.end_block(at, mut out)?
+            "message_delta" => {
+                let delta = loose.value_at(event, "delta") ?? std.json.Value.Null
+                r.add_usage(event)
+                if config_core.either(loose.value_at(event, "container"), loose.value_at(delta, "container")) is .Some(c) { r.container = .Some(c) }
+                if loose.text_at(delta, "stop_reason") is .Some(reason) {
+                    r.stop = .Some(r.read_stop(reason, delta))
+                    r.settle_doubtful(mut out)?
+                }
+            }
+            "message_stop" => {
+                if r.stop is .None { r.stop = .Some(.Stop) }
+                r.settle_doubtful(mut out)?
+                r.is_whole = true
+                return true
+            }
+            "error" => {
+                let e = loose.value_at(event, "error") ?? std.json.Value.Null
+                fail inference.CallError.in_stream(loose.text_at(e, "type") ?? "", loose.text_at(e, "message") ?? "Anthropic stream error")
+            }
+            // `ping`, and whatever comes later.
+            _ => {}
+        }
+        false
+    }
+
+    fn finish(mut r: AnswerReader, id: str, created_at: str, mut _out: Vec<inference.StreamEvent>) -> inference.StepResult fails { inference.CallError } {
+        if !r.is_whole { fail inference.CallError.network("Anthropic stream ended before message_stop.") }
+        for b in r.blocks { if b.state is .Open { fail inference.CallError.network("Anthropic stream ended with unfinished content.") } }
+        if r.refusal is .Some(why) { fail inference.CallError { message: why.clone() } }
+
+        r.blocks.sort_by { a, b => a.index.cmp(b.index) }
+        let content: Vec<inference.ContentBlock> = []
+        for b in r.blocks { if b.content is .Some(c) { content.push(c.clone()) } }
+        let meta = inference.ProviderMeta { anthropic_effort: r.effort.clone() }
+        if r.container is .Some(c) { meta.extra.insert(CONTAINER_KEY.clone(), c.clone()) }
+        if r.is_paused { meta.extra.insert("requiresContinuationStep", loose.flag(true)) }
+        // `input` leaves out what the cache had or took.
+        let prompt = r.input.saturating_add(r.cache_read).saturating_add(r.cache_write)
+        inference.StepResult {
+            message: inference.Message {
+                id: r.message_id.clone() ?? id.clone(), role: .Assistant, content, provider: .Some("anthropic"), api: .Some(API.clone()),
+                model: .Some(r.model.clone()), stop_reason: r.stop, provider_meta: meta, created_at: created_at.clone(),
+            },
+            usage: protocol.TurnUsage {
+                prompt_tokens: prompt, completion_tokens: r.output, total_tokens: prompt.saturating_add(r.output),
+                cached_prompt_tokens: if r.cache_read > 0 { .Some(r.cache_read) } else { .None },
+                cache_write_prompt_tokens: if r.cache_write > 0 { .Some(r.cache_write) } else { .None },
+                reasoning_output_tokens: r.thinking,
+            },
+        }
+    }
+}
+
+priv fn unreadable(why: str) -> inference.CallError { inference.CallError { message: "Malformed Anthropic SSE event: ${why}" } }
+
+/// Takes the `usage` in `from`. Each count is the whole so far.
+priv fn AnswerReader.add_usage(mut r: AnswerReader, from: std.json.Value) {
+    let .Some(u) = loose.value_at(from, "usage") else { return }
+    r.input = loose.count_at(u, "input_tokens") ?? r.input
+    r.cache_read = loose.count_at(u, "cache_read_input_tokens") ?? r.cache_read
+    r.cache_write = loose.count_at(u, "cache_creation_input_tokens") ?? r.cache_write
+    r.output = loose.count_at(u, "output_tokens") ?? r.output
+    let details = loose.value_at(u, "output_tokens_details") ?? std.json.Value.Null
+    r.thinking = config_core.either(loose.count_at(details, "thinking_tokens"), r.thinking)
+}
+
+priv fn AnswerReader.read_stop(mut r: AnswerReader, reason: str, delta: std.json.Value) -> inference.StopReason {
+    match reason {
+        "tool_use" => .ToolUse
+        // The limit, or no more room for the conversation.
+        "max_tokens" | "model_context_window_exceeded" => .Length
+        "pause_turn" => {
+            r.is_paused = true
+            .Stop
+        }
+        "refusal" => {
+            let details = loose.value_at(delta, "stop_details") ?? std.json.Value.Null
+            r.refusal = .Some(loose.text_at(details, "explanation") ?? "The model refused to complete the request")
+            .Error
+        }
+        "sensitive" => {
+            r.refusal = .Some("Provider stopped with: sensitive")
+            .Error
+        }
+        _ => .Stop
+    }
+}
+
+priv fn AnswerReader.find(r: AnswerReader, index: u64) -> Option<u64> {
+    for i in 0..r.blocks.len() { if r.blocks[i].index == index { return .Some(i) } }
+    .None
+}
+
+priv fn AnswerReader.start_block(mut r: AnswerReader, index: u64, raw: std.json.Value, mut out: Vec<inference.StreamEvent>) {
+    let block = match loose.text_at(raw, "type") ?? "" {
+        "text" => {
+            let text = loose.text_at(raw, "text") ?? ""
+            out.push(.TextStart { block_index: index })
+            if text != "" { out.push(.TextDelta { block_index: index, delta: text.clone() }) }
+            Block { index, kind: .Text, text }
+        }
+        "thinking" => {
+            out.push(.ThinkingStart { stream_id: "thinking_${index}", mode: .Reasoning })
+            Block { index, kind: .Thinking, text: loose.text_at(raw, "thinking") ?? "", signature: loose.text_at(raw, "signature") ?? "" }
+        }
+        "redacted_thinking" => {
+            out.push(.ThinkingStart { stream_id: "redacted_${index}", mode: .Summary })
+            Block { index, kind: .Redacted, signature: loose.text_at(raw, "data") ?? "" }
+        }
+        "tool_use" => started_call(Block { index, kind: .Call, id: loose.text_at(raw, "id") ?? "toolu_0", name: loose.text_at(raw, "name") ?? "tool", raw: raw.clone() }, mut out)
+        "server_tool_use" => {
+            let b = Block { index, kind: .ServerCall, id: loose.text_at(raw, "id") ?? "srvtoolu_0", name: loose.text_at(raw, "name") ?? "server_tool", raw: raw.clone() }
+            r.server_calls.insert(b.id.clone(), b.name.clone())
+            started_call(b, mut out)
+        }
+        kind => {
+            let .Some(usual) = tool_of_result(kind) else { return }
+            let id = loose.text_at(raw, "tool_use_id") ?? "srvtoolu_0"
+            Block { index, kind: .ServerResult, name: r.server_calls.get_cloned(id) ?? usual, id, raw: raw.clone() }
+        }
+    }
+    match r.find(index) {
+        .Some(i) => r.blocks[i] = block
+        .None => r.blocks.push(block)
+    }
+}
+
+priv fn started_call(b: Block, mut out: Vec<inference.StreamEvent>) -> Block {
+    let args = arguments_in(b.raw)
+    out.push(.ToolCallStart { key: b.id.clone(), name: b.name.clone(), initial_args: if args.len() > 0 { .Some(args) } else { .None } })
+    b.clone()
+}
+
+/// The arguments that came with the start of a call. Most calls have none there.
+priv fn arguments_in(raw: std.json.Value) -> Map<str, std.json.Value> { config_core.object_of(loose.value_at(raw, "input") ?? std.json.Value.Null) ?? Map.new() }
+
+/// The name of the tool whose results have this type. None if the type isn't one of results.
+priv fn tool_of_result(kind: str) -> Option<str> {
+    match kind {
+        "tool_search_tool_result" => .Some("tool_search_tool_bm25")
+        "code_execution_tool_result" => .Some("code_execution")
+        "bash_code_execution_tool_result" => .Some("bash_code_execution")
+        "text_editor_code_execution_tool_result" => .Some("text_editor_code_execution")
+        "web_search_tool_result" => .Some("web_search")
+        "web_fetch_tool_result" => .Some("web_fetch")
+        _ => .None
+    }
+}
+
+priv fn AnswerReader.add_piece(mut r: AnswerReader, index: u64, delta: std.json.Value, mut out: Vec<inference.StreamEvent>) {
+    let .Some(i) = r.find(index) else { return }
+    if !(r.blocks[i].state is .Open) { return }
+    let kind = loose.text_at(delta, "type") ?? ""
+    match r.blocks[i].kind {
+        .Text => {
+            if kind == "text_delta" { if piece_at(delta, "text") is .Some(more) {
+                r.blocks[i].text.push(more)
+                out.push(.TextDelta { block_index: index, delta: more })
+            } }
+            if kind == "citations_delta" { if loose.value_at(delta, "citation") is .Some(c) { for found in inference.citations_in(c) { r.blocks[i].citations.push(found.clone()) } } }
+        }
+        .Thinking => {
+            if kind == "thinking_delta" { if piece_at(delta, "thinking") is .Some(more) {
+                r.blocks[i].text.push(more)
+                out.push(.ThinkingDelta { stream_id: "thinking_${index}", mode: .Reasoning, delta: more })
+            } }
+            if kind == "signature_delta" { if piece_at(delta, "signature") is .Some(more) { r.blocks[i].signature.push(more) } }
+        }
+        .Call | .ServerCall => {
+            if kind == "input_json_delta" { if piece_at(delta, "partial_json") is .Some(more) {
+                r.blocks[i].text.push(more)
+                out.push(.ToolCallDelta { key: r.blocks[i].id.clone(), name: r.blocks[i].name.clone(), delta: more })
+            } }
+        }
+        .Redacted | .ServerResult => {}
+    }
+}
+
+/// The string at `key`, even if it's empty.
+priv fn piece_at(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_str()
+}
+
+priv fn AnswerReader.end_block(mut r: AnswerReader, index: u64, mut out: Vec<inference.StreamEvent>) fails { inference.CallError } {
+    let .Some(i) = r.find(index) else { return }
+    let b = r.blocks[i].clone()
+    if !(b.state is .Open) { return }
+    let content: inference.ContentBlock = match b.kind {
+        .Text => {
+            out.push(.TextEnd { block_index: index, text: b.text.clone(), citations: b.citations.clone() })
+            .Text { text: b.text.clone(), citations: b.citations.clone() }
+        }
+        .Thinking => {
+            let signature: Option<str> = if b.signature == "" { .None } else { .Some(b.signature.clone()) }
+            out.push(.ThinkingEnd { stream_id: "thinking_${index}", mode: .Reasoning, text: b.text.clone(), signature: signature.clone() })
+            .Thinking { text: b.text.clone(), signature: signature.clone(), provider_meta: inference.ProviderMeta { anthropic_thinking_signature: signature } }
+        }
+        .Redacted => {
+            out.push(.ThinkingEnd { stream_id: "redacted_${index}", mode: .Summary, text: "", signature: .Some(b.signature.clone()), redacted: true })
+            .Thinking {
+                text: "", redacted: true, signature: .Some(b.signature.clone()),
+                provider_meta: inference.ProviderMeta { anthropic_redacted_thinking: .Some(b.signature.clone()) },
+            }
+        }
+        .Call => {
+            let .Some(args) = whole_arguments(b) else {
+                r.blocks[i].state = .Doubtful
+                if r.stop.is_some() { r.settle_doubtful(mut out)? }
+                return
+            }
+            finished_call(b, args, mut out)
+        }
+        .ServerCall => {
+            let args = whole_arguments(b) ?? inference.partial_object(b.text)
+            let raw = config_core.object_of(b.raw) ?? Map.new()
+            raw.insert("input", config_core.object_value(args))
+            out.push(.ToolCallEnd { key: b.id.clone(), name: b.name.clone(), arguments: .Some(args.clone()) })
+            .ProviderNativeTool { id: b.id.clone(), name: b.name.clone(), role: .Call, arguments: args, provider_meta: noted(RAW_BLOCK_KEY, config_core.object_value(raw)) }
+        }
+        .ServerResult => {
+            let result = loose.value_at(b.raw, "content") ?? std.json.Value.Null
+            let (summary, is_error) = summary_of(loose.text_at(b.raw, "type") ?? "", result)
+            out.push(.ToolResult { key: b.id.clone(), name: b.name.clone(), result: loose.object([("summary", loose.text(summary)), ("content", result.clone())]), is_error })
+            .ProviderNativeTool { id: b.id.clone(), name: b.name.clone(), role: .Result, result: .Some(result), is_error, provider_meta: noted(RAW_BLOCK_KEY, b.raw) }
+        }
+    }
+    r.blocks[i].content = .Some(content)
+    r.blocks[i].state = .Done
+}
+
+priv fn noted(key: str, value: std.json.Value) -> inference.ProviderMeta {
+    let meta = inference.ProviderMeta {}
+    meta.extra.insert(key.clone(), value.clone())
+    meta
+}
+
+/// The arguments of a call, or None if they aren't a JSON object.
+priv fn whole_arguments(b: Block) -> Option<Map<str, std.json.Value>> {
+    if b.text.trim() == "" { return .Some(arguments_in(b.raw)) }
+    let v = std.json.Value.parse(b.text) catch { std.json.Bad { .. } => return .None }
+    config_core.object_of(v)
+}
+
+priv fn finished_call(b: Block, args: Map<str, std.json.Value>, mut out: Vec<inference.StreamEvent>) -> inference.ContentBlock {
+    out.push(.ToolCallEnd { key: b.id.clone(), name: b.name.clone(), arguments: .Some(args.clone()) })
+    let caller = loose.value_at(b.raw, "caller")
+    let meta = if caller is .Some(c) { noted(CALLER_KEY, c) } else { inference.ProviderMeta {} }
+    .ToolCall { id: b.id.clone(), name: b.name.clone(), arguments: args.clone(), provider_meta: meta }
+}
+
+/// Decides about calls whose arguments aren't quite JSON, now that we know why the model stopped. At the limit
+/// they were cut off, and a tool must not run with half of them. Otherwise we take what can be read.
+priv fn AnswerReader.settle_doubtful(mut r: AnswerReader, mut out: Vec<inference.StreamEvent>) fails { inference.CallError } {
+    // An answer that was refused fails at the end.
+    if r.refusal.is_some() { return }
+    r.blocks.sort_by { a, b => a.index.cmp(b.index) }
+    for i in 0..r.blocks.len() {
+        let b = r.blocks[i].clone()
+        if !(b.state is .Doubtful) { continue }
+        if r.stop == .Some(.Length) { fail inference.CallError.network("Anthropic stream ended with incomplete tool call arguments.") }
+        r.blocks[i].content = .Some(finished_call(b, inference.partial_object(b.text), mut out))
+        r.blocks[i].state = .Done
+    }
+}
+
+/// The result of one of Anthropic's own tools in words, and whether it's an error.
+priv fn summary_of(kind: str, result: std.json.Value) -> (str, bool) {
+    let inner = loose.text_at(result, "type") ?? ""
+    if inner.ends_with("_error") { return ("${kind} error: ${loose.text_at(result, "error_code") ?? "server_tool_error"}", true) }
+    if inner == "tool_search_tool_search_result" { if loose.value_at(result, "tool_references") is .Some(found) { if found.is_array() {
+        let names: Vec<str> = []
+        for f in loose.items_of(found) { if piece_at(f, "tool_name") is .Some(name) { names.push(name) } }
+        return (if names.len() == 0 { "No matching tools found." } else { "Matched tools: ${std.text.join(names, ", ")}" }, false)
+    } } }
+    if inner is "code_execution_result" | "bash_code_execution_result" | "encrypted_code_execution_result" {
+        let code: i64 = 0
+        if result.get_view("return_code") is .Some(n) { code = n.as_i64() ?? 0 }
+        let parts: Vec<str> = []
+        for key in ["stdout", "stderr"] { if loose.text_at(result, key) is .Some(s) { parts.push(s) } }
+        return (if parts.len() == 0 { "exit code ${code}" } else { std.text.join(parts, "\n") }, code != 0)
+    }
+    (result.encode(), false)
+}

@@ -13,9 +13,10 @@ Package {
     deps: [
         Dep { name: "config_core" }
         Dep { name: "inference", caps: [.Clock, .Random] }
-        Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "protocol" }
-        Dep { name: "providers", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "providers", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "wire" }
     ]
+    ffi: Ffi {}
 }

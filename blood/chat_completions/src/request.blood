@@ -17,41 +17,39 @@ const REASONING_FIELDS: [str; 3] = ["reasoning_content", "reasoning", "reasoning
 /// The body for `request`, which goes to `url`.
 pub fn body(quirks: Quirks, request: inference.StepRequest, url: str) -> std.json.Value {
     let body: Map<str, std.json.Value> = Map.new()
-    body.insert("model", text(request.model))
-    body.insert("stream", flag(true))
-    body.insert("stream_options", object([("include_usage", flag(true))]))
-    body.insert("messages", list(messages_json(quirks, request, url)))
+    body.insert("model", loose.text(request.model))
+    body.insert("stream", loose.flag(true))
+    body.insert("stream_options", loose.object([("include_usage", loose.flag(true))]))
+    body.insert("messages", loose.list(messages_json(quirks, request, url)))
 
-    let options = Options { all: request.options.clone(), provider: quirks.provider.text() }
+    let id = quirks.provider
     if !request.tools_are_off() && request.tools.len() > 0 {
-        body.insert("tools", list([tool_json(t) for t in accepted_tools(quirks, request.tools)]))
-        if options.first(["toolChoice", "tool_choice"]) is .Some(choice) {
-            if trimmed(choice) is .Some(word) { body.insert("tool_choice", text(word)) }
+        body.insert("tools", loose.list([tool_json(t) for t in accepted_tools(quirks, request.tools)]))
+        if request.option(id, ["toolChoice", "tool_choice"]) is .Some(choice) {
+            if request.word(id, ["toolChoice", "tool_choice"]) is .Some(word) { body.insert("tool_choice", loose.text(word)) }
             else if choice.is_object() { body.insert("tool_choice", choice) }
         }
-        if options.first(["parallelToolCalls", "parallel_tool_calls"]) is .Some(x) { if x.is_bool() { body.insert("parallel_tool_calls", x) } }
+        if request.option(id, ["parallelToolCalls", "parallel_tool_calls"]) is .Some(x) { if x.is_bool() { body.insert("parallel_tool_calls", x) } }
     }
-    if options.first(["temperature"]) is .Some(x) { if x.is_number() { body.insert("temperature", x) } }
-    if options.first(["topP", "top_p"]) is .Some(x) { if x.is_number() { body.insert("top_p", x) } }
-    if options.first(["stop"]) is .Some(x) {
+    if request.option(id, ["temperature"]) is .Some(x) { if x.is_number() { body.insert("temperature", x) } }
+    if request.option(id, ["topP", "top_p"]) is .Some(x) { if x.is_number() { body.insert("top_p", x) } }
+    if request.option(id, ["stop"]) is .Some(x) {
         if x.is_str() { if x.as_str() != .Some("") { body.insert("stop", x) } }
         else {
-            let words = items_of(x).filter { w => w.is_str() && w.as_str() != .Some("") }
-            if words.len() > 0 { body.insert("stop", list(words)) }
+            let words = loose.items_of(x).filter { w => w.is_str() && w.as_str() != .Some("") }
+            if words.len() > 0 { body.insert("stop", loose.list(words)) }
         }
     }
-    if options.first(["seed"]) is .Some(x) { if x.as_i64() is .Some(n) { body.insert("seed", std.json.Value.from_i64(n)) } }
-    if options.first(["responseFormat", "response_format"]) is .Some(x) { if x.is_object() { body.insert("response_format", x) } }
-    if options.first(["promptCacheKey", "prompt_cache_key"]) is .Some(x) { if trimmed(x) is .Some(key) { body.insert("prompt_cache_key", text(key)) } }
+    if request.option(id, ["seed"]) is .Some(x) { if x.as_i64() is .Some(n) { body.insert("seed", std.json.Value.from_i64(n)) } }
+    if request.option(id, ["responseFormat", "response_format"]) is .Some(x) { if x.is_object() { body.insert("response_format", x) } }
+    if request.word(id, ["promptCacheKey", "prompt_cache_key"]) is .Some(key) { body.insert("prompt_cache_key", loose.text(key)) }
     let limit: Option<u64> = .None
-    if options.first(["maxTokens", "max_tokens", "maxOutputTokens"]) is .Some(x) { limit = x.as_u64() }
+    if request.option(id, ["maxTokens", "max_tokens", "maxOutputTokens"]) is .Some(x) { limit = x.as_u64() }
     if quirks.is_nvidia && limit is .Some(n) { limit = .Some(nvidia_limit(request.model, n)) }
     if limit is .Some(n) { body.insert(if quirks.limit_is_completion_tokens { "max_completion_tokens" } else { "max_tokens" }, std.json.Value.from_u64(n)) }
 
     let effort: Option<str> = .None
-    if options.first(["reasoningEffort", "reasoning_effort", "effort"]) is .Some(x) {
-        if trimmed(x) is .Some(word) { effort = .Some(std.text.ascii_lower_str(word)) }
-    }
+    if request.word(id, ["reasoningEffort", "reasoning_effort", "effort"]) is .Some(word) { effort = .Some(std.text.ascii_lower_str(word)) }
     push_effort(mut body, quirks, request.model, effort)
     config_core.object_value(body)
 }
@@ -63,23 +61,23 @@ priv fn push_effort(mut body: Map<str, std.json.Value>, quirks: Quirks, model: s
     let id = std.text.ascii_lower_str(model.trim())
     match quirks.provider {
         // It doesn't know `reasoning_effort`, and thinks unless told otherwise.
-        .Nvidia => body.insert("chat_template_kwargs", object([("enable_thinking", flag(!off))]))
+        .Nvidia => body.insert("chat_template_kwargs", loose.object([("enable_thinking", loose.flag(!off))]))
         .Minimax => {
             // Without this, the thinking comes inside the text and can't be sent back.
-            body.insert("reasoning_split", flag(true))
-            if word != "" && !off { body.insert("reasoning_effort", text(word)) }
+            body.insert("reasoning_split", loose.flag(true))
+            if word != "" && !off { body.insert("reasoning_effort", loose.text(word)) }
             // It also thinks unless told otherwise. This one always does, and refuses to be told.
-            if !off { body.insert("thinking", object([("type", text("adaptive"))])) }
-            else if !id.starts_with("minimax-m3.1-flash") { body.insert("thinking", object([("type", text("disabled"))])) }
+            if !off { body.insert("thinking", loose.object([("type", loose.text("adaptive"))])) }
+            else if !id.starts_with("minimax-m3.1-flash") { body.insert("thinking", loose.object([("type", loose.text("disabled"))])) }
         }
-        .Together if off => body.insert("reasoning", object([("enabled", flag(false))]))
-        .Together if word != "" => body.insert("reasoning_effort", text(match word {
+        .Together if off => body.insert("reasoning", loose.object([("enabled", loose.flag(false))]))
+        .Together if word != "" => body.insert("reasoning_effort", loose.text(match word {
             "minimal" | "light" => "low"
             "xhigh" | "max" => "high"
             _ => word
         }))
-        .Fireworks | .Firepass if off => if !id.contains("gpt-oss") { body.insert("reasoning_effort", text("none")) }
-        _ => if quirks.takes_effort && word != "" && !off { body.insert("reasoning_effort", text(word)) }
+        .Fireworks | .Firepass if off => if !id.contains("gpt-oss") { body.insert("reasoning_effort", loose.text("none")) }
+        _ => if quirks.takes_effort && word != "" && !off { body.insert("reasoning_effort", loose.text(word)) }
     }
 }
 
@@ -89,36 +87,17 @@ priv fn nvidia_limit(model: str, n: u64) -> u64 {
     std.num.max(std.num.min(n, most), 1)
 }
 
-/// The user's options. Those under the provider's name win over those at the top.
-priv struct Options { all: Map<str, std.json.Value>, provider: str }
-
-/// The value of the first of `names` that is set, even if it's null.
-priv fn Options.first(o: Options, names: [str]) -> Option<std.json.Value> {
-    let own = o.all.get_view(o.provider)
-    for name in names {
-        if own is .Some(section) { if section.get_view(name) is .Some(x) { return .Some(x.to_owned()) } }
-        if o.all.get_view(name) is .Some(x) { return .Some(x.to_owned()) }
-    }
-    .None
-}
-
-/// The text without the space around it, if there is any.
-priv fn trimmed(v: std.json.Value) -> Option<str> {
-    let s = (v.as_str() ?? "").trim()
-    if s == "" { .None } else { .Some(s) }
-}
-
 priv fn tool_json(t: inference.ToolDefinition) -> std.json.Value {
-    object([
-        ("type", text("function")),
-        ("function", object([("name", text(t.name)), ("description", text(t.description)), ("parameters", t.parameters.clone())])),
+    loose.object([
+        ("type", loose.text("function")),
+        ("function", loose.object([("name", loose.text(t.name)), ("description", loose.text(t.description)), ("parameters", t.parameters.clone())])),
     ])
 }
 
 priv fn messages_json(quirks: Quirks, request: inference.StepRequest, url: str) -> Vec<std.json.Value> {
     let out: Vec<std.json.Value> = []
     let prompt = request.system_prompt.trim()
-    if prompt != "" { out.push(said("system", text(prompt))) }
+    if prompt != "" { out.push(said("system", loose.text(prompt))) }
     let needs_reasoning = needs_reasoning_content(quirks.provider, request.model, url)
     // A `tool` message can't have pictures. They follow in a message of the user, after all the results,
     // because nothing may come between a call and its result.
@@ -128,7 +107,7 @@ priv fn messages_json(quirks: Quirks, request: inference.StepRequest, url: str) 
         match m.role {
             .System | .Developer => {
                 let all = joined_text(m.content)
-                if all.trim() != "" { out.push(said("system", text(all))) }
+                if all.trim() != "" { out.push(said("system", loose.text(all))) }
             }
             .User => out.push(said("user", user_content(m.content)))
             .Assistant => out.push(assistant_json(quirks, request.model, m, needs_reasoning))
@@ -141,7 +120,7 @@ priv fn messages_json(quirks: Quirks, request: inference.StepRequest, url: str) 
     out
 }
 
-priv fn said(role: str, content: std.json.Value) -> std.json.Value { object([("role", text(role)), ("content", content.clone())]) }
+priv fn said(role: str, content: std.json.Value) -> std.json.Value { loose.object([("role", loose.text(role)), ("content", content.clone())]) }
 
 /// The texts in `content`, one per line.
 priv fn joined_text(content: [inference.ContentBlock]) -> str {
@@ -164,10 +143,10 @@ priv fn user_content(content: [inference.ContentBlock]) -> std.json.Value {
             _ => {}
         }
     }
-    if has_pictures { list(parts) } else { text(joined_text(content)) }
+    if has_pictures { loose.list(parts) } else { loose.text(joined_text(content)) }
 }
 
-priv fn text_part(words: str) -> std.json.Value { object([("type", text("text")), ("text", text(words))]) }
+priv fn text_part(words: str) -> std.json.Value { loose.object([("type", loose.text("text")), ("text", loose.text(words))]) }
 
 /// None for a file on this machine, which the provider can't open.
 priv fn picture(source: inference.MediaSource) -> Option<std.json.Value> {
@@ -176,14 +155,14 @@ priv fn picture(source: inference.MediaSource) -> Option<std.json.Value> {
         .Url { url, .. } => url.clone()
         .FileRef { .. } => return .None
     }
-    .Some(object([("type", text("image_url")), ("image_url", object([("url", text(url))]))]))
+    .Some(loose.object([("type", loose.text("image_url")), ("image_url", loose.object([("url", loose.text(url))]))]))
 }
 
 priv fn push_pictures(mut out: Vec<std.json.Value>, mut pictures: Vec<std.json.Value>) {
     if pictures.len() == 0 { return }
     let parts: Vec<std.json.Value> = [text_part("Attached image(s) from tool result:")]
     for p in std.mem.take(mut pictures) { parts.push(p.clone()) }
-    out.push(said("user", list(parts)))
+    out.push(said("user", loose.list(parts)))
 }
 
 priv fn result_json(id: str, content: [inference.ToolResultPart], mut pictures: Vec<std.json.Value>) -> std.json.Value {
@@ -200,7 +179,7 @@ priv fn result_json(id: str, content: [inference.ToolResultPart], mut pictures: 
         }
     }
     let all = if texts.len() == 0 && has_pictures { "(see attached image)" } else { std.text.join(texts, "\n") }
-    object([("role", text("tool")), ("tool_call_id", text(inference.ToolCallId.parse(id).call)), ("content", text(all))])
+    loose.object([("role", loose.text("tool")), ("tool_call_id", loose.text(inference.ToolCallId.parse(id).call)), ("content", loose.text(all))])
 }
 
 priv fn assistant_json(quirks: Quirks, model: str, m: inference.Message, needs_reasoning: bool) -> std.json.Value {
@@ -217,26 +196,26 @@ priv fn assistant_json(quirks: Quirks, model: str, m: inference.Message, needs_r
                 if thoughts.len() == 0 { field = reasoning_field(signature, provider_meta) }
                 thoughts.push(text.clone())
             }
-            .ToolCall { id, name, arguments, .. } => calls.push(object([
-                ("id", text(inference.ToolCallId.parse(id).call)),
-                ("type", text("function")),
-                ("function", object([("name", text(name)), ("arguments", text(config_core.object_value(arguments).encode()))])),
+            .ToolCall { id, name, arguments, .. } => calls.push(loose.object([
+                ("id", loose.text(inference.ToolCallId.parse(id).call)),
+                ("type", loose.text("function")),
+                ("function", loose.object([("name", loose.text(name)), ("arguments", loose.text(config_core.object_value(arguments).encode()))])),
             ]))
             _ => {}
         }
     }
     let out: Map<str, std.json.Value> = Map.new()
-    out.insert("role", text("assistant"))
-    out.insert("content", if words == "" && calls.len() > 0 { std.json.Value.Null } else { text(words) })
+    out.insert("role", loose.text("assistant"))
+    out.insert("content", if words == "" && calls.len() > 0 { std.json.Value.Null } else { loose.text(words) })
     // Thinking that came inside the text has no field, and isn't sent back.
     if field is .Some(name) {
         // OpenCode Go sends `reasoning` and wants `reasoning_content`.
         let to = if quirks.provider is .OpencodeGo && name == "reasoning" { "reasoning_content" } else { name }
-        out.insert(to, text(std.text.join(thoughts, "\n")))
+        out.insert(to, loose.text(std.text.join(thoughts, "\n")))
     }
-    if needs_reasoning && !out.contains("reasoning_content") { out.insert("reasoning_content", text("")) }
+    if needs_reasoning && !out.contains("reasoning_content") { out.insert("reasoning_content", loose.text("")) }
     if is_own { if m.provider_meta.extra.get_view(REASONING_DETAILS_KEY) is .Some(d) { if d.is_array() && d.len() > 0 { out.insert("reasoning_details", d.to_owned()) } } }
-    if calls.len() > 0 { out.insert("tool_calls", list(calls)) }
+    if calls.len() > 0 { out.insert("tool_calls", loose.list(calls)) }
     config_core.object_value(out)
 }
 

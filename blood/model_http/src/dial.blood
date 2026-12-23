@@ -4,7 +4,7 @@ namespace model_http
 
 /// When the answer has to begin.
 @derive(Copy)
-struct Deadline {
+pub struct Deadline {
     /// On the clock of `std.sys.Clock.now`.
     at_ns: u64,
     /// How long that was at first, for the message.
@@ -30,9 +30,7 @@ priv const MOST_PROXY_BYTES: u64 = 16 * 1024
 fn dial(url: std.url.Url, proxies: ProxySettings, deadline: Deadline) -> std.os.Fd
     needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
     let .Some(proxy) = proxy_on_way(url, proxies) else { return dial_host(bare_host(url.host), port_of(url), deadline)? }
-    if proxy.scheme != "http" {
-        fail refused("Can't use the ${proxy.scheme}:// proxy from the environment. Only http:// proxies work.")
-    }
+    proxy.check()?
     let fd = dial_host(proxy.host, proxy.port, deadline)?
     errdefer std.sys.Net.close_quiet(move fd)
     open_tunnel(fd, "${url.host}:${port_of(url)}", proxy.login, deadline)?
@@ -88,12 +86,14 @@ priv fn connect(to: std.sys.SocketAddr, until: u64) -> std.os.Fd needs { std.sys
     }
 }
 
+const WANTS_LOGIN: str = "The HTTP proxy wants a user name and password, or doesn't accept the ones in the environment."
+
 /// Asks the proxy at the other end of `fd` to connect us to `target`, a host and port.
 priv fn open_tunnel(fd: std.os.Fd, target: str, login: Option<std.Redacted<str>>, deadline: Deadline)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
     let ask = std.bytes.Bytes.new()
     ask.push_str("CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n")
-    if login is .Some(secret) { ask.push_str("Proxy-Authorization: ${secret.expose()}\r\n") }
+    if login is .Some(secret) { ask.push_str("Proxy-Authorization: Basic ${std.enc.base64_str(secret.expose().to_owned(), .Standard)}\r\n") }
     ask.push_str("\r\n")
     let head = exchange(fd, ask, deadline.at_ns) catch {
         Stop.TimedOut => fail deadline.missed()
@@ -104,7 +104,7 @@ priv fn open_tunnel(fd: std.os.Fd, target: str, login: Option<std.Redacted<str>>
     let words = head.split(" ")
     let status = if words.len() > 1 && words[0].starts_with("HTTP/1.") { words[1].clone() } else { "" }
     if status.len() == 3 && status.starts_with("2") { return }
-    if status == "407" { fail refused("The HTTP proxy wants a user name and password, or doesn't accept the ones in the environment.") }
+    if status == "407" { fail refused(WANTS_LOGIN) }
     fail inference.CallError.network("The HTTP proxy could not connect to ${target}: ${std.text.lines(head)[0]}")
 }
 

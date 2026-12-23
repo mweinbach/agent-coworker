@@ -18,7 +18,8 @@ Package {
         Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "storage", caps: [.Clock, .Fs, .Process, .Random, .Stdio] }
         Dep { name: "inference", caps: [.Clock, .Random] }
-        Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "providers", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "providers", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
     ]
+    ffi: Ffi {}
 }

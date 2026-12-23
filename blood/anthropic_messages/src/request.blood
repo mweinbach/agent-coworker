@@ -1,0 +1,119 @@
+/// Makes the body of a request.
+namespace anthropic_messages
+
+pub struct Made {
+    pub body: std.json.Value,
+    /// The betas the body uses, for [[headers]].
+    pub betas: Vec<str>,
+    /// How hard the model was told to think, for [[AnswerReader.new]].
+    pub effort: Option<str>,
+}
+
+/// Where a message keeps the sandbox its code ran in.
+const CONTAINER_KEY: str = "anthropicContainer"
+
+/// Where a tool call keeps who made it: the model itself, or its code.
+const CALLER_KEY: str = "anthropicCaller"
+
+/// Where a call of one of Anthropic's own tools keeps the block it came in, which goes back unchanged.
+const RAW_BLOCK_KEY: str = "anthropicRawBlock"
+
+/// The body for `request`. `now` tells whether the last sandbox is still there.
+pub fn make_request(request: inference.StepRequest, limits: Limits, now: std.time.Timestamp) -> Made {
+    let tools: Vec<inference.ToolDefinition> = if request.tools_are_off() { [] } else { request.tools.clone() }
+    let native = if tools.len() == 0 { inference.NativeTools {} } else { request.native_tools() ?? inference.NativeTools {} }
+    let runs_code = native.code_calls == .Some(.AnthropicCodeExecution20260120)
+    let cache = cache_mark(request)
+    let thinking = thinking_for(request, limits)
+
+    let body: Map<str, std.json.Value> = Map.new()
+    body.insert("model", loose.text(request.model))
+    body.insert("max_tokens", std.json.Value.from_u64(thinking.max_tokens))
+    body.insert("stream", loose.flag(true))
+    body.insert("messages", loose.list(messages_json(request.messages, cache)))
+    if runs_code {
+        let own = request.word(.Anthropic, ["container"])
+        if (if own.is_some() { own } else { last_container(request.messages, now) }) is .Some(id) { body.insert("container", loose.text(id)) }
+    }
+    if request.system_prompt.trim() != "" { body.insert("system", loose.list([marked(text_block(request.system_prompt), cache)])) }
+
+    // A model that thinks refuses these.
+    if thinking.config is .None && limits.takes_sampling {
+        if request.option(.Anthropic, ["temperature"]) is .Some(x) { if x.is_number() { body.insert("temperature", x) } }
+        if request.option(.Anthropic, ["topP", "top_p"]) is .Some(x) { if x.is_number() { body.insert("top_p", x) } }
+        if request.option(.Anthropic, ["topK", "top_k"]) is .Some(x) { if x.as_u64() is .Some(n) { body.insert("top_k", std.json.Value.from_u64(n)) } }
+    }
+    if request.option(.Anthropic, ["stopSequences", "stop_sequences"]) is .Some(x) {
+        let words = loose.items_of(x).filter { w => w.is_str() && w.as_str() != .Some("") }
+        if words.len() > 0 { body.insert("stop_sequences", loose.list(words)) }
+    }
+    if request.word(.Anthropic, ["serviceTier", "service_tier"]) is .Some(tier) { body.insert("service_tier", loose.text(tier)) }
+    if thinking.config is .Some(config) { body.insert("thinking", config) }
+    let output: Map<str, std.json.Value> = Map.new()
+    if thinking.effort is .Some(word) { output.insert("effort", loose.text(word)) }
+    if request.option(.Anthropic, ["responseFormat", "response_format"]) is .Some(x) {
+        if answer_format(x) is .Some(format) { output.insert("format", format) }
+    }
+    if output.len() > 0 { body.insert("output_config", config_core.object_value(output)) }
+
+    if tools.len() > 0 {
+        body.insert("tools", loose.list(tools_json(request, tools, native, runs_code, cache)))
+        // Anthropic refuses this when the model's code may call tools.
+        let one_by_one = request.option(.Anthropic, ["disableParallelToolUse"]) == .Some(loose.flag(true))
+        if one_by_one && !runs_code { body.insert("tool_choice", loose.object([("type", loose.text("auto")), ("disable_parallel_tool_use", loose.flag(true))])) }
+    }
+
+    let betas: Vec<str> = []
+    if tools.len() > 0 { betas.push("fine-grained-tool-streaming-2025-05-14") }
+    if thinking.is_interleaved { betas.push("interleaved-thinking-2025-05-14") }
+    Made { body: config_core.object_value(body), betas, effort: thinking.effort }
+}
+
+/// What marks the end of a part that Anthropic should keep for the next request. None if the user turned that
+/// off.
+priv fn cache_mark(request: inference.StepRequest) -> Option<std.json.Value> {
+    let kept = request.option(.Anthropic, ["cacheRetention", "cache_retention"]) ?? std.json.Value.Null
+    match kept.as_str() ?? "" {
+        "none" => .None
+        "long" => .Some(loose.object([("type", loose.text("ephemeral")), ("ttl", loose.text("1h"))]))
+        _ => .Some(loose.object([("type", loose.text("ephemeral"))]))
+    }
+}
+
+/// `block` with the mark on it, if there is one.
+fn marked(block: std.json.Value, cache: Option<std.json.Value>) -> std.json.Value {
+    let .Some(mark) = cache else { return block.clone() }
+    let all = config_core.object_of(block) ?? { return block.clone() }
+    all.insert("cache_control", mark.clone())
+    config_core.object_value(all)
+}
+
+fn text_block(s: str) -> std.json.Value { loose.object([("type", loose.text("text")), ("text", loose.text(s))]) }
+
+/// The user's schema for the answer, in Anthropic's form. It may be just the schema, or in OpenAI's form.
+priv fn answer_format(x: std.json.Value) -> Option<std.json.Value> {
+    if !x.is_object() || x.len() == 0 { return .None }
+    let schema = x.clone()
+    if loose.text_at(x, "type") == .Some("json_schema") {
+        let inner = loose.value_at(x, "schema") ?? std.json.Value.Null
+        if !inner.is_object() { inner = loose.value_at(loose.value_at(x, "json_schema") ?? std.json.Value.Null, "schema") ?? std.json.Value.Null }
+        if !inner.is_object() { return .Some(x.clone()) }
+        schema = inner
+    }
+    .Some(loose.object([("type", loose.text("json_schema")), ("schema", schema)]))
+}
+
+/// The sandbox of the last answer that had one, unless it's gone by `now`.
+priv fn last_container(messages: [inference.Message], now: std.time.Timestamp) -> Option<str> {
+    for back in 0..messages.len() {
+        let m = messages[messages.len() - 1 - back]
+        if !(m.role is .Assistant) { continue }
+        let .Some(c) = m.provider_meta.extra.get_view(CONTAINER_KEY) else { continue }
+        let id = (c.as_str() ?? loose.text_at(c, "id") ?? "").trim()
+        if id == "" { continue }
+        let ends = try std.time.parse_rfc3339(loose.text_at(c, "expires_at") ?? "")
+        if ends is .Ok(at) { if at.ns <= now.ns { return .None } }
+        return .Some(id)
+    }
+    .None
+}

@@ -13,7 +13,7 @@ struct Proxy {
     scheme: str,
     host: str,
     port: u16,
-    /// The value of the `Proxy-Authorization` header.
+    /// The user's name, a colon and the password.
     login: Option<std.Redacted<str>> = .None,
 }
 
@@ -43,9 +43,14 @@ priv fn parse_proxy(raw: str) -> Option<Proxy> {
         std.enc.push_percent_decode_lossy(mut pair, url.username())
         pair.push(":")
         std.enc.push_percent_decode_lossy(mut pair, url.password())
-        .Some(std.Redacted.new("Basic ${std.enc.base64_str(pair, .Standard)}"))
+        .Some(std.Redacted.new(pair))
     }
     .Some(Proxy { scheme: url.scheme, host: bare_host(url.host), port, login })
+}
+
+/// Fails if we don't know how to talk to it.
+fn Proxy.check(p: Proxy) fails { inference.CallError } {
+    if p.scheme != "http" { fail refused("Can't use the ${p.scheme}:// proxy from the environment. Only http:// proxies work.") }
 }
 
 /// The proxy to reach `host` through, if any.

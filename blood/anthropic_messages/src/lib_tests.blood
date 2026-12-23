@@ -1,0 +1,6 @@
+namespace anthropic_messages
+
+test "tokens of a subscription" {
+    assert is_subscription_token("sk-ant-oat01-abc")
+    assert !is_subscription_token("sk-ant-api03-abc")
+}

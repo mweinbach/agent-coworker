@@ -1,0 +1,16 @@
+/// `interop`: for tests that compare Blood with Rust. A Rust test saves inputs and what Rust makes of them, see
+/// `crates/cowork-providers/tests/integration/blood_interop`.
+///
+/// Only `test_deps` should name it. The `caps` are for reading the file and what `inference` declares.
+Package {
+    name: "interop"
+    src: "src"
+    caps: [.Clock, .Fs, .Random]
+    deps: [
+        Dep { name: "config_core" }
+        Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "loose" }
+        Dep { name: "protocol" }
+        Dep { name: "wire" }
+    ]
+}

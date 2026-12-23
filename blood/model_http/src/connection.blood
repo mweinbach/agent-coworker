@@ -21,16 +21,9 @@ fn place_of(url: std.url.Url, proxies: ProxySettings) -> str {
 fn Connection.open(url: std.url.Url, proxies: ProxySettings, deadline: Deadline) -> Connection
     needs { Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
     let place = place_of(url, proxies)
-    let fd = dial(url, proxies, deadline)?
     // `check_endpoint` only lets this through for our own computer.
-    if url.scheme == "http" { return Connection { way: .Plain { fd }, place } }
-    let link = Tls.start(move fd, url.host, deadline.at_ns) catch {
-        Stop.Closed => fail inference.CallError.network("TLS error: the server closed the connection")
-        Stop.Refused { why } => fail refused("TLS error: ${why}")
-        Stop.Broken { why } => fail inference.CallError.network("TLS error: ${why}")
-        other => fail failure_of(other, deadline)
-    }
-    Connection { way: .Secure { link }, place }
+    if url.scheme == "http" { return Connection { way: .Plain { fd: dial(url, proxies, deadline)? }, place } }
+    Connection { way: .Secure { link: Tls.open(url, proxies, deadline)? }, place }
 }
 
 /// Adds what arrives to `into`. False at the end.

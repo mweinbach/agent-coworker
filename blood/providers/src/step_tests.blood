@@ -46,20 +46,27 @@ priv struct Outcome { result: Result<inference.StepResult, inference.CallError>,
 
 /// Asks `provider`, whose server gives `answers`.
 priv fn outcome_of(provider: protocol.ProviderId, key: Option<str>, answers: Vec<str>) -> Outcome
-    needs { std.sys.Host, std.tasks.Tasks }
+    needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks }
+    fails { std.sys.IoError, wire.Invalid, std.json.Bad } {
+    outcome_with(provider, inference.StepRequest { model: "m", turn_id: "t", api_key: key.clone() }, answers)?
+}
+
+/// Sends `asked` to `provider`, whose server gives `answers`.
+priv fn outcome_with(provider: protocol.ProviderId, asked: inference.StepRequest, answers: Vec<str>) -> Outcome
+    needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks }
     fails { std.sys.IoError, wire.Invalid, std.json.Bad } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
     let specs = config_core.ProviderSpecs.bundled()?
-    let request = inference.StepRequest {
-        model: "m", turn_id: "t", api_key: key.clone(), base_url: .Some("http://127.0.0.1:${port}/v1"),
-        policy: inference.RequestPolicy { base_delay_ms: 1, max_attempts: 2 },
-    }
+    let catalog = config_core.ModelsDevSnapshot.bundled()?
+    let request = asked.clone()
+    request.base_url = .Some("http://127.0.0.1:${port}/v1")
+    request.policy = inference.RequestPolicy { base_delay_ms: 1, max_attempts: 2 }
     let sent = std.sync.Shared.new_mutex<Vec<str>>([])
     let (result, requests) = scope {
         let server = fork { serve(listener, answers) }
-        let result = provide { Kept(sent.share()), model_http.BloodTls, model_http.KeptConnections } { try step(specs.of(provider), request, model_http.ProxySettings.none()) }
+        let result = provide { Kept(sent.share()), model_http.SystemTls, model_http.KeptConnections } { try step(specs.of(provider), request, catalog, model_http.ProxySettings.none()) }
         (result, server.join_ok())
     }
     let all = sent.with_mutex { mut all => std.mem.take(mut all) }
@@ -83,7 +90,7 @@ priv const BUSY: str = "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n"
 priv fn error_of(o: Outcome) -> str { if o.result is .Err(e) { e.message.clone() } else { "" } }
 
 test "a step sends its events and returns the message" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
         let call = "{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"add\",\"arguments\":\"{\\\"a\\\":1}\"}}]}"
         let o = outcome_of(.Together, .Some(" k "), [stream_of([HI, "{\"content\":\" you\"}", call], "tool_calls")])?
         let .Ok(r) = o.result else { assert error_of(o) == ""; return }
@@ -99,7 +106,7 @@ test "a step sends its events and returns the message" {
 }
 
 test "keys" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
         assert error_of(outcome_of(.Together, .None, [])?) == "Missing API key for provider together."
         assert error_of(outcome_of(.Together, .Some("  "), [])?) == "Missing API key for provider together."
         // The key itself is in no message.
@@ -113,7 +120,7 @@ test "keys" {
 }
 
 test "tries again until something was shown" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
         let busy_once = outcome_of(.Lmstudio, .None, [BUSY, stream_of([HI], "stop")])?
         assert error_of(busy_once) == "" && busy_once.requests.len() == 2
         assert busy_once.sent == ["text Hi", "all Hi"]
@@ -125,7 +132,75 @@ test "tries again until something was shown" {
 }
 
 test "a provider that isn't here yet" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        assert error_of(outcome_of(.Anthropic, .Some("k"), [])?) == "The Blood build has no Anthropic yet."
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        assert error_of(outcome_of(.Google, .Some("k"), [])?) == "The Blood build has no Google yet."
+    }
+}
+
+/// An answer in Anthropic's format that says "Hi" and calls a tool.
+priv fn anthropic_answer() -> str {
+    let all = HEAD.clone()
+    for data in [
+        "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}",
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}",
+        "{\"type\":\"content_block_stop\",\"index\":0}",
+        "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"add\",\"input\":{}}}",
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"a\\\":1}\"}}",
+        "{\"type\":\"content_block_stop\",\"index\":1}",
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":2}}",
+        "{\"type\":\"message_stop\"}",
+    ] { all.push("data: ${data}\n\n") }
+    all
+}
+
+/// A server's refusal, with Anthropic's JSON around `message`.
+priv fn refusal(message: str) -> str {
+    let body = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"${message}\"}}"
+    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+}
+
+test "a step with Anthropic" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let o = outcome_of(.Anthropic, .Some(" k "), [BUSY, anthropic_answer()])?
+        let .Ok(r) = o.result else { assert error_of(o) == ""; return }
+        assert o.sent == ["text Hi", "all Hi", "call add", "with {\"a\":1}"]
+        assert r.message.content.len() == 2
+        assert r.usage.total_tokens == 5
+        assert o.requests.len() == 2
+        let head = std.text.ascii_lower_str(o.requests[1])
+        assert head.starts_with("post /v1/messages http/1.1\r\n")
+        assert head.contains("x-api-key: k\r\n") && head.contains("anthropic-version: 2023-06-01\r\n")
+        assert !head.contains("authorization:")
+    }
+}
+
+test "keys for Anthropic" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        assert error_of(outcome_of(.Anthropic, .None, [])?) == "Missing API key for provider anthropic."
+        assert error_of(outcome_of(.Anthropic, .Some("a\nb"), [])?) == "The API key for provider anthropic has characters that no key can have."
+        assert error_of(outcome_of(.Anthropic, .Some("sk-ant-oat01-secret"), [])?).starts_with("This is the token of a Claude subscription")
+    }
+}
+
+test "asks again without the native tools that Anthropic's server refused" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let schema = std.json.Value.parse("{\"type\":\"object\",\"properties\":{}}")?
+        let request = inference.StepRequest {
+            model: "claude-opus-4-8", turn_id: "t", api_key: .Some("k"),
+            tools: [inference.ToolDefinition { name: "add", description: "Adds.", parameters: schema.clone() }, inference.ToolDefinition { name: "take", description: "Takes.", parameters: schema }],
+        }
+        request.set_native_tools(inference.NativeTools { search: .Some(.AnthropicBm25), deferred: ["add"] })
+        let refused = refusal("tools.0: tool_search_tool_bm25 is unknown")
+        let o = outcome_with(.Anthropic, request, [refused.clone(), anthropic_answer()])?
+        assert error_of(o) == ""
+        assert o.requests.len() == 2 && o.sent.len() == 4
+        assert o.requests[0].contains("tool_search_tool") && o.requests[0].contains("defer_loading")
+        assert !o.requests[1].contains("tool_search_tool") && !o.requests[1].contains("defer_loading")
+        assert o.requests[1].contains("\"add\"")
+        // Only once, and not for a refusal that is about something else.
+        assert outcome_with(.Anthropic, request, [refused.clone(), refused.clone()])?.requests.len() == 2
+        let other = outcome_with(.Anthropic, request, [refusal("messages.0: bad role")])?
+        assert other.requests.len() == 1 && error_of(other).contains("bad role")
     }
 }

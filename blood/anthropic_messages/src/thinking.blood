@@ -1,0 +1,77 @@
+/// How much the model thinks before it answers.
+namespace anthropic_messages
+
+/// Anthropic takes no smaller number of tokens for thinking.
+priv const LEAST_THINKING: u64 = 1_024
+
+/// What stays for the answer when thinking would take up everything.
+priv const LEAST_ANSWER: u64 = 1_024
+
+priv const USUAL_THINKING: u64 = 32_000
+
+struct Thinking {
+    /// The body's `thinking`. None if the model doesn't think.
+    config: Option<std.json.Value>,
+    /// The body's `output_config.effort`.
+    effort: Option<str> = .None,
+    max_tokens: u64,
+    /// Whether it's a number of tokens and may go on between tool calls.
+    is_interleaved: bool = false,
+}
+
+/// It thinks if the `thinking` option says `adaptive` or `enabled`, or if there is no such option and an effort
+/// is set. The efforts `none` and `off` always switch it off.
+fn thinking_for(request: inference.StepRequest, limits: Limits) -> Thinking {
+    let option = request.option(.Anthropic, ["thinking"]) ?? std.json.Value.Null
+    let kind = option_text(option, "type")
+    let effort = std.text.ascii_lower_str(request.word(.Anthropic, ["effort", "reasoningEffort", "reasoning_effort"]) ?? "")
+    let max_tokens = limits.max_tokens
+    if request.option(.Anthropic, ["maxTokens", "max_tokens", "maxOutputTokens"]) is .Some(n) { max_tokens = n.as_u64() ?? max_tokens }
+
+    let off = Thinking { config: .None, max_tokens }
+    if !limits.can_think || effort is "none" | "off" { return off }
+    match kind {
+        .Some("adaptive") | .Some("enabled") => {}
+        .Some(_) => return off
+        .None => if effort == "" { return off }
+    }
+    let shown = ("display", loose.text("summarized"))
+    if limits.thinks_adaptively {
+        return Thinking { config: .Some(loose.object([("type", loose.text("adaptive")), shown])), effort: adaptive_effort(effort, limits), max_tokens }
+    }
+
+    let own: u64 = 0
+    if kind == .Some("enabled") { own = loose.count_at(option, if option.get_view("budgetTokens").is_some() { "budgetTokens" } else { "budget_tokens" }) ?? 0 }
+    let budget: u64 = match effort {
+        "minimal" | "light" => 2_048
+        "low" => 4_096
+        "medium" => 16_384
+        "high" | "xhigh" | "max" => if own > 0 { own } else { USUAL_THINKING }
+        _ => own
+    }
+    budget = std.num.max(budget, LEAST_THINKING)
+    // It has to be less than the whole limit.
+    if budget >= max_tokens {
+        budget = std.num.max(max_tokens.saturating_sub(LEAST_ANSWER), LEAST_THINKING)
+        if budget >= max_tokens { max_tokens = budget + LEAST_ANSWER }
+    }
+    let between = request.option(.Anthropic, ["interleavedThinking"]) ?? std.json.Value.Null
+    Thinking {
+        config: .Some(loose.object([("type", loose.text("enabled")), ("budget_tokens", std.json.Value.from_u64(budget)), shown])),
+        max_tokens, is_interleaved: between.as_bool() ?? true,
+    }
+}
+
+priv fn option_text(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_str()
+}
+
+priv fn adaptive_effort(word: str, limits: Limits) -> Option<str> {
+    match word {
+        "minimal" | "light" | "low" => .Some("low")
+        "medium" | "high" | "max" => .Some(word.clone())
+        "xhigh" => .Some(if limits.knows_xhigh { "xhigh" } else { "max" })
+        _ => .None
+    }
+}

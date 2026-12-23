@@ -1,6 +1,8 @@
 Workspace {
     members: [
         "wire",
+        "loose",
+        "interop",
         "protocol",
         "protocol_schema",
         "js_compile",
@@ -12,6 +14,7 @@ Workspace {
         "storage",
         "inference",
         "chat_completions",
+        "anthropic_messages",
         "model_http",
         "providers",
         "live_turn",

@@ -1,0 +1,7 @@
+/// `loose`: reads and makes JSON whose shape isn't fixed, such as what providers send. Where the shape is
+/// fixed, use `wire`.
+Package {
+    name: "loose"
+    src: "src"
+    caps: []
+}

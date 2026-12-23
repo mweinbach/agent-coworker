@@ -7,43 +7,14 @@ fn chat_step(
     needs { inference.StreamOutput, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { inference.CallError } {
     let headers: Map<str, str> = Map.new()
-    let key = (request.api_key ?? "").trim()
-    if key != "" {
-        let value = quirks.authorization(key)
-        if !http.is_valid_header("Authorization", value) { fail inference.CallError { message: "The API key for provider ${spec.id.text()} has characters that no key can have." } }
-        headers.insert("Authorization", value)
-    } else if !quirks.key_is_optional {
-        fail inference.CallError { message: "Missing API key for provider ${spec.id.text()}." }
-    }
+    if key_for(spec, request, "authorization")? is .Some(key) { headers.insert("Authorization", quirks.authorization(key)) } else if !quirks.key_is_optional { fail no_key(spec) }
     request.headers.for_each { name, value => headers.insert(name.clone(), value.clone()) }
     let url = chat_completions.endpoint(spec.id, spec.inference_base_url ?? "", request.base_url)
     let post = model_http.Post {
         url, headers, body: chat_completions.body(quirks, request, url).encode(),
         headers_timeout_ms: std.num.max(request.policy.headers_timeout_ms, 1), proxies: proxies.clone(),
     }
-    inference.run_step<inference.StepResult>(request.policy) { _, gate => try read_answer(quirks, request, post, mut gate) }?
-}
-
-priv fn read_answer(quirks: chat_completions.Quirks, request: inference.StepRequest, post: model_http.Post, mut gate: inference.Gate) -> inference.StepResult
-    needs { inference.StreamOutput, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { inference.CallError } {
-    let stream = model_http.EventStream.open(post)?
-    defer stream.close()
-    let answer = chat_completions.AnswerReader.new(quirks, request)
-    loop {
-        let .Some(event) = stream.next()? else { break }
-        let found: Vec<inference.StreamEvent> = []
-        // What came before an error counts too.
-        let last = try answer.add(event.data, mut found)
-        for e in found { gate.send(e) }
-        match last {
-            .Ok(is_last) => if is_last { break }
-            .Err(e) => fail e
-        }
-    }
-    let found: Vec<inference.StreamEvent> = []
-    let id = std.Uuid.v4() catch { std.os.Errno { .. } => fail inference.CallError { message: "The system has no random numbers for a message id." } }
-    let result = answer.finish("msg-${id.text()}", config_core.iso_millis(std.sys.Clock.wall()), mut found)?
-    for e in found { gate.send(e) }
-    result
+    inference.run_step<inference.StepResult>(request.policy) { _, gate =>
+        try read_answer<chat_completions.AnswerReader>(mut chat_completions.AnswerReader.new(quirks, request), post, mut gate)
+    }?
 }

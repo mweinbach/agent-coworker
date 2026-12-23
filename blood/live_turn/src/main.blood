@@ -29,7 +29,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
     let question = args.get_cloned(2) ?? "What is 17 + 25? Use the tool."
     try {
-        provide { std.tasks.PoolTasks, model_http.BloodTls, model_http.KeptConnections } { ask(args[0], args[1], question)? }
+        provide { std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, model_http.SystemTls, model_http.KeptConnections } { ask(args[0], args[1], question)? }
         0
     } catch {
         Problem { why } => {
@@ -45,6 +45,7 @@ priv fn ask(provider: str, model: str, question: str) needs { std.sys.Host, std.
     let .Some(id) = protocol.ProviderId.parse(provider) else { fail Problem { why: "there is no provider ${provider}" } }
     let specs = config_core.ProviderSpecs.bundled() catch { wire.Invalid { .. } => fail Problem { why: "bad provider specs" }, std.json.Bad { .. } => fail Problem { why: "bad provider specs" } }
     let spec = specs.of(id)
+    let catalog = config_core.ModelsDevSnapshot.bundled() catch { wire.Invalid { .. } => fail Problem { why: "bad models.dev data" }, std.json.Bad { .. } => fail Problem { why: "bad models.dev data" } }
     let env = std.sys.Env.snapshot()
     let key: Option<str> = .None
     for name in spec.api_key_env_vars { if key is .None { key = env.get(name) } }
@@ -57,7 +58,7 @@ priv fn ask(provider: str, model: str, question: str) needs { std.sys.Host, std.
             policy: inference.RequestPolicy { max_attempts: 2 },
         }
         let result = provide { Printed(began) } {
-            providers.step(spec, request, model_http.ProxySettings.from_env(env)) catch { e => fail Problem { why: std.text.show(e) } }
+            providers.step(spec, request, catalog, model_http.ProxySettings.from_env(env)) catch { e => fail Problem { why: std.text.show(e) } }
         }
         say("${ms_since(began)} ms: step ${round} is done. ${wire.encode<protocol.TurnUsage>(result.usage)}")
         messages.push(result.message.clone())

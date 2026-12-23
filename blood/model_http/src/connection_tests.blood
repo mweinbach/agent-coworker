@@ -2,15 +2,17 @@
 namespace model_http
 
 /// What the server does with one connection: it gives an answer to each request, and then closes it.
-priv struct Line {
+struct Line {
     answers: Vec<str>,
     /// It closes it only once all the others are over.
     stays: bool = false,
+    /// TLS only: it closes it without saying that this is the end.
+    cut: bool = false,
 }
 
-priv const SHORT: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 9\r\n\r\ndata: a\n\n"
+const SHORT: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 9\r\n\r\ndata: a\n\n"
 
-priv fn chunks(body: str) -> str { "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n${body}" }
+fn chunks(body: str) -> str { "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n${body}" }
 
 /// Takes a connection for each of `lines`, one after the other. The number of requests on each.
 priv fn serve_lines(listener: std.os.Fd, lines: Vec<Line>) -> Vec<u64> needs { std.sys.Net } {
@@ -32,8 +34,10 @@ priv fn serve_lines(listener: std.os.Fd, lines: Vec<Line>) -> Vec<u64> needs { s
 }
 
 /// The events' data, or the error.
-priv fn ask(url: str) -> str needs { Tls, Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let stream = EventStream.open(Post { url: url.clone(), body: "{}", headers_timeout_ms: 5_000 }) catch { e => return e.message.clone() }
+fn ask(url: str) -> str needs { Tls, Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } { ask_with(Post { url: url.clone(), body: "{}", headers_timeout_ms: 5_000 }) }
+
+fn ask_with(post: Post) -> str needs { Tls, Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let stream = EventStream.open(post) catch { e => return e.message.clone() }
     defer stream.close()
     let all = ""
     loop {
@@ -47,7 +51,7 @@ priv fn ask(url: str) -> str needs { Tls, Connections, std.sys.Dns, std.sys.Net,
 
 /// Asks `times` times, a little apart. The answers, and the number of requests on each connection.
 priv fn ask_lines(lines: Vec<Line>, times: u64) -> (Vec<str>, Vec<u64>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError } {
+    needs { AppleTlsSys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
@@ -65,7 +69,7 @@ priv fn ask_lines(lines: Vec<Line>, times: u64) -> (Vec<str>, Vec<u64>)
 }
 
 test "requests to the same server share a connection" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
         let whole = chunks("9\r\ndata: b\n\n\r\n0\r\n\r\n")
         let (answers, counts) = ask_lines([Line { answers: [SHORT, whole, SHORT] }], 3)?
         assert answers == ["a", "b", "a"]
@@ -74,7 +78,7 @@ test "requests to the same server share a connection" {
 }
 
 test "errors and redirects leave the connection usable" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
         let busy = "HTTP/1.1 503 Busy\r\nContent-Length: 4\r\n\r\nbusy"
         let moved = "HTTP/1.1 307 Moved\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n"
         let hint = "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n"
@@ -85,7 +89,7 @@ test "errors and redirects leave the connection usable" {
 }
 
 test "answers after which the connection can't be used again" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
         for (answer, says) in [
             (SHORT.replace("OK\r\n", "OK\r\nConnection: Keep-Alive, Close\r\n"), "a"),
             (SHORT.replace("HTTP/1.1", "HTTP/1.0"), "a"),
@@ -111,7 +115,7 @@ priv fn leave_early(url: str) -> bool needs { Tls, Connections, std.sys.Dns, std
 }
 
 test "a stream that is left early" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
         // Nobody reads on after the last event, but the end that follows it still counts.
         let once_more: Vec<u64> = [2]
         let anew: Vec<u64> = [1, 1]
@@ -134,7 +138,7 @@ test "a stream that is left early" {
 }
 
 test "a connection that the server has closed" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
         // We notice before we send anything.
         let (answers, counts) = ask_lines([Line { answers: [SHORT] }, Line { answers: [SHORT] }], 2)?
         assert answers == ["a", "a"] && counts == [1, 1]
@@ -169,7 +173,7 @@ test "how long a connection is kept" {
 }
 
 test "an old connection isn't used" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.tasks.PoolTasks } {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.tasks.PoolTasks } {
         let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
@@ -188,7 +192,7 @@ test "an old connection isn't used" {
 }
 
 test "many tasks at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
         let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         std.sys.Net.set_nonblocking(listener, true)?
@@ -264,7 +268,7 @@ priv fn serve_tls(listener: std.os.Fd, lines: Vec<Line>) -> Vec<u64> needs { std
 }
 
 /// The socket blocks, so nothing here has to wait.
-priv fn serve_tls_line(server: tls.TlsServer, move fd: std.os.Fd, line: Line) -> u64 needs { std.sys.Net } {
+fn serve_tls_line(server: tls.TlsServer, move fd: std.os.Fd, line: Line) -> u64 needs { std.sys.Net } {
     let hands = tls.io.Handshake.server_manual(server, move fd, [7; 32])
     let stream = loop {
         let step = hands.advance() ?? { return 0 }
@@ -276,7 +280,7 @@ priv fn serve_tls_line(server: tls.TlsServer, move fd: std.os.Fd, line: Line) ->
     let n: u64 = 0
     for answer in line.answers {
         let got = std.bytes.Bytes.new()
-        while !std.text.from_utf8_lossy(got.view_of()).ends_with("\r\n\r\n{}") {
+        while !is_whole_request(std.text.from_utf8_lossy(got.view_of())) {
             let (after, flow) = stream.read(mut got)
             stream = after
             if flow is .Ended | .Failed { .. } {
@@ -288,7 +292,7 @@ priv fn serve_tls_line(server: tls.TlsServer, move fd: std.os.Fd, line: Line) ->
         let (after, _) = stream.write(std.bytes.of_str(answer))
         stream = after
     }
-    let _ = stream.shutdown_write().close()
+    if line.cut { stream.close() } else { let _ = stream.shutdown_write().close() }
     n
 }
 
@@ -308,7 +312,7 @@ priv fn let_go(move reads: std.sync.Shared<std.sync.Mutex<u64>>) { std.sync.Shar
 priv fn total(reads: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 { reads.with_mutex { mut n => n } }
 
 test "TLS connections are used again" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Memory, std.tasks.PoolTasks } {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Memory, std.tasks.PoolTasks } {
         std.sys.DnsTable.set("example.test", ["127.0.0.1"])
         let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
@@ -326,8 +330,30 @@ test "TLS connections are used again" {
     }
 }
 
+/// An answer that is over when the connection is.
+const ENDLESS: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: a\n\n"
+
+test "a TLS connection that is cut off isn't the end of the answer" {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Memory, std.tasks.PoolTasks } {
+        std.sys.DnsTable.set("example.test", ["127.0.0.1"])
+        let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "https://example.test:${std.sys.Net.local_port(listener)?}/"
+        let reads = std.sync.Shared.new_mutex<u64>(0)
+        defer let_go(move reads)
+        scope {
+            let server = fork { try serve_tls(listener, [Line { answers: [ENDLESS] }, Line { answers: [ENDLESS], cut: true }]) }
+            provide { CountedRoots(ROOT, reads.share()), BloodTls, KeptConnections } {
+                assert ask(url) == "a"
+                assert ask(url) == "SSE stream decode error: HTTP transport error: the server closed the connection"
+            }
+            assert server.join_ok()? == [1, 1]
+        }
+    }
+}
+
 test "a certificate that isn't valid ends the step" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Memory, std.tasks.PoolTasks } {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Memory, std.tasks.PoolTasks } {
         std.sys.DnsTable.set("example.test", ["127.0.0.1"])
         std.sys.DnsTable.set("other.test", ["127.0.0.1"])
         for (host, root, why) in [("other.test", ROOT, "it is for another name"), ("example.test", "", "this computer doesn't trust its issuer")] {

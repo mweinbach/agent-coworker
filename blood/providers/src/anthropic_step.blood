@@ -1,0 +1,48 @@
+/// A step in Anthropic's Messages format.
+namespace providers
+
+fn anthropic_step(
+    spec: config_core.ProviderSpec, request: inference.StepRequest, catalog: config_core.ModelsDevSnapshot, proxies: model_http.ProxySettings,
+) -> inference.StepResult
+    needs { inference.StreamOutput, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { inference.CallError } {
+    let .Some(key) = key_for(spec, request, "x-api-key")? else { fail no_key(spec) }
+    if anthropic_messages.is_subscription_token(key) {
+        fail inference.CallError { message: "This is the token of a Claude subscription, which Anthropic allows only in its own apps. Use an API key from the Claude Console." }
+    }
+    let known: Option<config_core.ModelsDevModel> = if catalog.model(spec, request.model) is .Some(m) { .Some(m.to_owned()) } else { .None }
+    let limits = anthropic_messages.Limits.of(request.model, known)
+    inference.run_step<inference.StepResult>(request.policy) { _, gate => try ask_anthropic(spec, key, request, limits, proxies, mut gate) }?
+}
+
+/// One try. If the server refuses its own tool search or code execution, this asks once more without them.
+priv fn ask_anthropic(
+    spec: config_core.ProviderSpec, key: str, request: inference.StepRequest, limits: anthropic_messages.Limits, proxies: model_http.ProxySettings, mut gate: inference.Gate,
+) -> inference.StepResult
+    needs { inference.StreamOutput, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { inference.CallError } {
+    let first = try send_to_anthropic(spec, key, request, limits, proxies, mut gate)
+    let e = match first {
+        .Ok(result) => return result
+        .Err(e) => e
+    }
+    let .Some(native) = request.native_tools() else { fail e }
+    let refused = anthropic_messages.refused_tools(e, native)
+    if gate.is_open() || !refused.any() { fail e }
+    gate.forget()
+    send_to_anthropic(spec, key, anthropic_messages.without_refused(request, refused), limits, proxies, mut gate)?
+}
+
+priv fn send_to_anthropic(
+    spec: config_core.ProviderSpec, key: str, request: inference.StepRequest, limits: anthropic_messages.Limits, proxies: model_http.ProxySettings, mut gate: inference.Gate,
+) -> inference.StepResult
+    needs { inference.StreamOutput, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { inference.CallError } {
+    let made = anthropic_messages.make_request(request, limits, std.sys.Clock.wall())
+    let post = model_http.Post {
+        url: anthropic_messages.endpoint(spec.inference_base_url ?? "", request.base_url),
+        headers: anthropic_messages.headers(key, made.betas, request.headers), body: made.body.encode(),
+        headers_timeout_ms: std.num.max(request.policy.headers_timeout_ms, 1), proxies: proxies.clone(),
+    }
+    read_answer<anthropic_messages.AnswerReader>(mut anthropic_messages.AnswerReader.new(request.model, made.effort), post, mut gate)?
+}

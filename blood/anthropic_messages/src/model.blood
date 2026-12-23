@@ -1,0 +1,64 @@
+/// What each Claude model takes.
+namespace anthropic_messages
+
+@derive(Copy, Eq)
+pub struct Limits {
+    /// The most tokens it can answer with. This goes into every request, because Anthropic wants a limit.
+    pub max_tokens: u64,
+    pub can_think: bool,
+    /// Whether the model decides how much to think. Others get a number of tokens.
+    pub thinks_adaptively: bool,
+    /// Whether it knows the effort `xhigh`. Others that take an effort stop at `max`.
+    pub knows_xhigh: bool,
+    /// Whether it takes `temperature`, `top_p` and `top_k`. Newer ones refuse them.
+    pub takes_sampling: bool,
+}
+
+/// Models that think with a number of tokens and answer with up to 64,000.
+priv const BUDGET_MODELS: [str; 6] = [
+    "claude-haiku-4-5", "claude-haiku-4-5-20251001", "claude-opus-4-5", "claude-opus-4-5-20251101", "claude-sonnet-4-5", "claude-sonnet-4-5-20250929",
+]
+
+/// The limits of `model`. `known` is its entry in models.dev, which says more about most of them. From version
+/// 4.6 on every model thinks adaptively, which models.dev doesn't tell.
+pub fn Limits.of(model: str, known: Option<config_core.ModelsDevModel>) -> Limits {
+    let id = model.trim()
+    let version = version_of(id)
+    let new = is_at_least(version, 4, 7)
+    let adaptive = id == "claude-mythos-preview" || is_at_least(version, 4, 6)
+    let budget = config_core.one_of(id, BUDGET_MODELS)
+    let out = Limits {
+        max_tokens: if adaptive { 128_000 } else if budget { 64_000 } else { 8_192 },
+        can_think: std.text.ascii_lower_str(id).contains("claude"),
+        thinks_adaptively: adaptive, knows_xhigh: new, takes_sampling: !new,
+    }
+    let .Some(m) = known else { return out }
+    if m.limit is .Some(limit) { out.max_tokens = limit.output ?? out.max_tokens }
+    out.can_think = m.can_reason()
+    if m.listed_efforts().contains("xhigh") { out.knows_xhigh = true }
+    if m.temperature == .Some(false) { out.takes_sampling = false }
+    out
+}
+
+/// The version in ids such as `claude-opus-4-7`, `claude-3-5-sonnet-20241022` and `anthropic/claude-opus-4.7`.
+/// Dates don't count.
+priv fn version_of(id: str) -> Option<(u32, u32)> {
+    let lower = std.text.ascii_lower_str(id)
+    let at = lower.find("claude-") catch { NotFound { .. } => return .None }
+    let parts = plain_dashes(lower[at + 7..].clone())
+    let numbers: Vec<u32> = []
+    for part in parts.split("-") {
+        if part == "" || part.len() > 2 { continue }
+        let n: Option<u64> = try std.num.parse_u64(part)
+        if n is .Some(x) { numbers.push(x.to_u32()) }
+    }
+    if numbers.len() == 0 { .None } else { .Some((numbers[0], numbers.get_cloned(1) ?? 0)) }
+}
+
+/// `s` with a dash for everything that can stand between the parts of an id.
+priv fn plain_dashes(s: str) -> str { s.replace(".", "-").replace("@", "-").replace("[", "-").replace(":", "-") }
+
+priv fn is_at_least(version: Option<(u32, u32)>, major: u32, minor: u32) -> bool {
+    let .Some((a, b)) = version else { return false }
+    a > major || (a == major && b >= minor)
+}

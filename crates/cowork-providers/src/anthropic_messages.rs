@@ -2331,6 +2331,9 @@ fn summarize_anthropic_server_tool_result(block_type: &str, content: &Value) -> 
 }
 
 #[cfg(test)]
+mod blood_interop_tests;
+
+#[cfg(test)]
 mod container_reuse_tests {
     use super::*;
 

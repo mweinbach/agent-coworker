@@ -1,44 +1,53 @@
-/// Small helpers for JSON whose shape isn't fixed.
-namespace chat_completions
+/// Small helpers for JSON whose shape isn't fixed. A value of the wrong type counts as missing.
+namespace loose
 
-fn text(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+/// A JSON string.
+pub fn text(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
 
-fn flag(on: bool) -> std.json.Value { std.json.Value.Bool { value: on } }
+pub fn flag(on: bool) -> std.json.Value { std.json.Value.Bool { value: on } }
 
-fn list(items: Vec<std.json.Value>) -> std.json.Value { std.json.Value.List { items: items.clone().items } }
+pub fn list(items: Vec<std.json.Value>) -> std.json.Value { std.json.Value.List { items: items.clone().items } }
 
 /// An object with these members.
-fn object(members: [(str, std.json.Value)]) -> std.json.Value {
+pub fn object(members: [(str, std.json.Value)]) -> std.json.Value {
     let o = std.json.object()
     for (key, value) in members { o.push(key, value) }
     o.finish()
 }
 
-fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
+/// The items of a list. Anything else has none.
+pub fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
     let std.json.Value.List { items } = v else { return [] }
     [items[i].clone() for i in 0..items.len()]
 }
 
 /// The string at `key`, unless it's empty.
-fn text_at(v: std.json.Value, key: str) -> Option<str> {
+pub fn text_at(v: std.json.Value, key: str) -> Option<str> {
     let .Some(x) = v.get_view(key) else { return .None }
     let .Some(s) = x.as_str() else { return .None }
     if s == "" { .None } else { .Some(s) }
 }
 
-fn count_at(v: std.json.Value, key: str) -> Option<u64> {
+/// The number at `key` if it's whole and not negative.
+pub fn count_at(v: std.json.Value, key: str) -> Option<u64> {
     let .Some(x) = v.get_view(key) else { return .None }
     x.as_u64()
 }
 
+/// The value at `key`, even if it's null.
+pub fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    .Some(x.to_owned())
+}
+
 /// The value at `key`, unless it's null.
-fn value_at(v: std.json.Value, key: str) -> Option<std.json.Value> {
+pub fn value_at(v: std.json.Value, key: str) -> Option<std.json.Value> {
     let .Some(x) = v.get_view(key) else { return .None }
     if x.is_null() { .None } else { .Some(x.to_owned()) }
 }
 
 /// Whether two values are equal, whatever the order of their keys.
-fn same(a: std.json.Value, b: std.json.Value) -> bool {
+pub fn same(a: std.json.Value, b: std.json.Value) -> bool {
     match (a, b) {
         (.List { items: xs }, .List { items: ys }) => {
             if xs.len() != ys.len() { return false }
@@ -57,7 +66,8 @@ fn same(a: std.json.Value, b: std.json.Value) -> bool {
     }
 }
 
-fn same_or_missing(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+/// [[same]], or both are missing.
+pub fn same_or_missing(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
     match (a, b) {
         (.Some(x), .Some(y)) => same(x, y)
         (.None, .None) => true

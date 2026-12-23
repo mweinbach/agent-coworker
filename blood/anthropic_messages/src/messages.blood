@@ -1,0 +1,186 @@
+/// The conversation in a request.
+namespace anthropic_messages
+
+/// What one side said before the other went on. Anthropic wants them to take turns.
+priv struct Turn { is_user: bool, blocks: Vec<std.json.Value> }
+
+/// The turns so far, and the tool calls of the last answer.
+priv struct Turns {
+    all: Vec<Turn> = [],
+    calls: Vec<str> = [],
+    /// The calls that have a result.
+    answered: Set<str> = Set.new(),
+}
+
+/// The messages as Anthropic takes them. System messages are left out, because the prompt has its own place.
+fn messages_json(messages: [inference.Message], cache: Option<std.json.Value>) -> Vec<std.json.Value> {
+    let turns = Turns {}
+    for m in messages {
+        match m.role {
+            .System | .Developer => {}
+            .User => {
+                turns.answer_missing()
+                turns.add(true, user_blocks(m.content))
+            }
+            .Assistant => {
+                turns.answer_missing()
+                turns.add(false, turns.answer_blocks(m))
+            }
+            .Tool => turns.add_results(m.content)
+        }
+    }
+    turns.answer_missing()
+    // The next request begins with all of this, so Anthropic should keep it.
+    if turns.all.len() > 0 {
+        let last = turns.all.len() - 1
+        let end = turns.all[last].blocks.len() - 1
+        if turns.all[last].is_user { turns.all[last].blocks[end] = marked(turns.all[last].blocks[end], cache) }
+    }
+    [loose.object([("role", loose.text(if t.is_user { "user" } else { "assistant" })), ("content", loose.list(t.blocks))]) for t in turns.all]
+}
+
+/// Adds `blocks` to the turn of the same side, or as a new one. In a turn of the user, the results of tools
+/// have to come first.
+priv fn Turns.add(mut t: Turns, is_user: bool, blocks: Vec<std.json.Value>) {
+    if blocks.len() == 0 { return }
+    let last = t.all.len().saturating_sub(1)
+    if t.all.len() == 0 || t.all[last].is_user != is_user {
+        t.all.push(Turn { is_user, blocks: blocks.clone() })
+        return
+    }
+    let all = std.mem.take(mut t.all[last].blocks)
+    for b in blocks { all.push(b.clone()) }
+    if is_user {
+        let sorted = all.filter { b => is_result(b) }
+        for b in all { if !is_result(b) { sorted.push(b.clone()) } }
+        all = sorted
+    }
+    t.all[last].blocks = all
+}
+
+priv fn is_result(b: std.json.Value) -> bool { loose.text_at(b, "type") == .Some("tool_result") }
+
+/// Anthropic refuses a tool call without a result, for example after the user stopped the turn.
+priv fn Turns.answer_missing(mut t: Turns) {
+    let missing: Vec<std.json.Value> = []
+    for id in std.mem.take(mut t.calls) {
+        if t.answered.contains(id) { continue }
+        missing.push(loose.object([
+            ("type", loose.text("tool_result")), ("tool_use_id", loose.text(id)), ("content", loose.text("No result provided")), ("is_error", loose.flag(true)),
+        ]))
+    }
+    t.answered = Set.new()
+    t.add(true, missing)
+}
+
+priv fn user_blocks(content: [inference.ContentBlock]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for b in content {
+        match b {
+            .Text { text, .. } => if text.trim() != "" { out.push(text_block(text)) }
+            .Media { kind, source, .. } => if media_block(kind, source) is .Some(m) { out.push(m) }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A picture or a PDF. None for anything else, and for a file on this machine.
+priv fn media_block(kind: inference.MediaKind, source: inference.MediaSource) -> Option<std.json.Value> {
+    let name = match kind { .Image => "image", .Document => "document", _ => return .None }
+    let from = match source {
+        .Base64 { mime_type, data } => loose.object([("type", loose.text("base64")), ("media_type", loose.text(mime_type)), ("data", loose.text(data))])
+        .Url { url, mime_type } => {
+            if kind is .Document && !std.text.eq_ignore_ascii_case(mime_type ?? "application/pdf", "application/pdf") { return .None }
+            loose.object([("type", loose.text("url")), ("url", loose.text(url))])
+        }
+        .FileRef { .. } => return .None
+    }
+    .Some(loose.object([("type", loose.text(name)), ("source", from)]))
+}
+
+/// The blocks of an answer. Its tool calls are noted, because each needs a result.
+priv fn Turns.answer_blocks(mut t: Turns, m: inference.Message) -> Vec<std.json.Value> {
+    // Messages from before we noted the provider may be from Anthropic.
+    let may_be_own = m.provider is .None || m.provider == .Some("anthropic")
+    let out: Vec<std.json.Value> = []
+    for b in m.content {
+        match b {
+            .Text { text, .. } => if text.trim() != "" { out.push(text_block(text)) }
+            .Thinking { text, redacted, signature, provider_meta, .. } => {
+                let marks = provider_meta.anthropic_thinking_signature.is_some() || provider_meta.anthropic_redacted_thinking.is_some()
+                let is_own = may_be_own && (m.provider.is_some() || marks)
+                if thinking_block(text, redacted, signature, provider_meta, is_own) is .Some(x) { out.push(x) }
+            }
+            .ToolCall { id, name, arguments, provider_meta, .. } => {
+                let call = plain_id(id)
+                t.calls.push(call.clone())
+                let o: Map<str, std.json.Value> = Map.new()
+                o.insert("type", loose.text("tool_use"))
+                o.insert("id", loose.text(call))
+                o.insert("name", loose.text(name))
+                o.insert("input", config_core.object_value(arguments))
+                if may_be_own { if provider_meta.extra.get_view(CALLER_KEY) is .Some(c) { if !c.is_null() { o.insert("caller", c.to_owned()) } } }
+                out.push(config_core.object_value(o))
+            }
+            .ProviderNativeTool { provider_meta, .. } => {
+                if may_be_own { if provider_meta.extra.get_view(RAW_BLOCK_KEY) is .Some(raw) { out.push(raw.to_owned()) } }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Anthropic only takes thinking back that it signed. The rest goes back as text, and what another provider
+/// hid is left out.
+priv fn thinking_block(text: str, redacted: bool, signature: Option<str>, meta: inference.ProviderMeta, is_own: bool) -> Option<std.json.Value> {
+    if is_own {
+        if redacted || meta.anthropic_redacted_thinking.is_some() {
+            let data = config_core.either(meta.anthropic_redacted_thinking.clone(), signature.clone()) ?? ""
+            return .Some(loose.object([("type", loose.text("redacted_thinking")), ("data", loose.text(data))]))
+        }
+        let signed = (config_core.either(meta.anthropic_thinking_signature.clone(), signature.clone()) ?? "").trim()
+        if signed != "" { return .Some(loose.object([("type", loose.text("thinking")), ("thinking", loose.text(text)), ("signature", loose.text(signed))])) }
+    }
+    if redacted || text.trim() == "" { .None } else { .Some(text_block(text)) }
+}
+
+priv fn Turns.add_results(mut t: Turns, content: [inference.ContentBlock]) {
+    let out: Vec<std.json.Value> = []
+    for b in content {
+        let .ToolResult { tool_call_id, content: parts, is_error, provider_meta, .. } = b else { continue }
+        let id = plain_id(tool_call_id)
+        t.answered.insert(id.clone())
+        let o: Map<str, std.json.Value> = Map.new()
+        o.insert("type", loose.text("tool_result"))
+        o.insert("tool_use_id", loose.text(id))
+        o.insert("is_error", loose.flag(is_error))
+        let caller = provider_meta.extra.get_cloned(CALLER_KEY) ?? std.json.Value.Null
+        let is_for_code = if caller.get_view("type") is .Some(kind) { kind.is_str() && kind.as_str() != .Some("direct") } else { false }
+        let blocks = result_blocks(parts, is_for_code)
+        // Anthropic refuses empty texts.
+        if blocks.len() > 0 { o.insert("content", loose.list(blocks)) }
+        out.push(config_core.object_value(o))
+    }
+    t.add(true, out)
+}
+
+/// Code in Anthropic's sandbox can only get text, so a note stands for each picture.
+priv fn result_blocks(parts: [inference.ToolResultPart], is_for_code: bool) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for part in parts {
+        match part {
+            .Text { text } => if text.trim() != "" { out.push(text_block(text)) }
+            .Media { kind, source } => {
+                let .Some(block) = media_block(kind, source) else { continue }
+                let from = match source { .Url { url, .. } => url.clone(), .Base64 { mime_type, .. } => mime_type.clone(), .FileRef { .. } => "" }
+                out.push(if is_for_code { text_block("[${kind.text()} attachment (${from}) omitted from programmatic tool result]") } else { block })
+            }
+        }
+    }
+    out
+}
+
+/// The id as Anthropic takes it.
+priv fn plain_id(id: str) -> str { inference.plain_id(inference.ToolCallId.parse(id).call, id, inference.IdRules { fallback: "tool" }) }

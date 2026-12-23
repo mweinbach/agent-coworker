@@ -1,0 +1,56 @@
+/// `anthropic_messages`: makes requests in Anthropic's Messages format and reads the streams that answer them.
+/// Requests, events and messages are the same as in the Rust build.
+///
+/// Different from Rust on purpose:
+/// - It takes API keys only. Rust also takes the token of a Claude subscription, and then says it is Claude
+///   Code. Anthropic allows those tokens only in its own apps.
+/// - Nothing here sends anything or knows the time. The caller passes in the time, the new message's id and
+///   what models.dev knows about the model.
+/// - An answer is over at `message_stop`. Rust reads on until the connection closes.
+/// - A field of the wrong type in a stream counts as missing. In Rust it ends the step.
+///
+/// Not here yet: Rust remembers that a server refused Anthropic's own tool search or code execution, and
+/// doesn't offer them to it again. That belongs to the code that chooses them, which comes with the harness.
+namespace anthropic_messages
+
+/// The `api` of messages that came through here.
+pub const API: str = "anthropic-messages"
+
+priv const VERSION: str = "2023-06-01"
+
+/// What every token of a Claude subscription has in it.
+priv const SUBSCRIPTION_MARK: str = "sk-ant-oat"
+
+/// Whether `key` is the token of a Claude subscription and not an API key.
+pub fn is_subscription_token(key: str) -> bool { key.contains(SUBSCRIPTION_MARK) }
+
+/// Where to send requests. `usual` is the address in `config/providers.json`, and `own` the user's.
+pub fn endpoint(usual: str, own: Option<str>) -> str {
+    let own_url = (own ?? "").trim()
+    let url = config_core.without_end_slashes(if own_url == "" { usual } else { own_url })
+    if url.ends_with("/messages") { return url }
+    if url.ends_with("/v1") { "${url}/messages" } else { "${url}/v1/messages" }
+}
+
+/// The headers of a request that uses these `betas`. Betas among `extra`, the user's own headers, come on top
+/// of ours. Any other extra header replaces ours.
+pub fn headers(key: str, betas: [str], extra: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    out.insert("anthropic-version", VERSION.clone())
+    out.insert("x-api-key", key.clone())
+    let all: Vec<str> = []
+    for b in betas { add_beta(mut all, b) }
+    for (name, value) in extra.entries() {
+        let lower = std.text.ascii_lower_str(name)
+        if lower == "anthropic-beta" { for b in value.split(",") { add_beta(mut all, b) } } else { out.insert(lower, value.clone()) }
+    }
+    if all.len() > 0 { out.insert("anthropic-beta", std.text.join(all, ",")) }
+    out
+}
+
+priv fn add_beta(mut all: Vec<str>, beta: str) {
+    let b = beta.trim()
+    if b == "" { return }
+    for have in all { if std.text.eq_ignore_ascii_case(have, b) { return } }
+    all.push(b)
+}

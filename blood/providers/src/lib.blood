@@ -1,19 +1,25 @@
 /// `providers`: [[step]] asks a model for one answer.
 ///
-/// So far it has the providers that speak OpenAI's Chat Completions: Together, Fireworks, Firepass, NVIDIA,
-/// MiniMax, LM Studio, OpenCode Go, OpenCode Zen and Baseten.
+/// So far it has Anthropic, and the providers that speak OpenAI's Chat Completions: Together, Fireworks,
+/// Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen and Baseten.
 ///
-/// Different from Rust on purpose: a key that can't be in a header fails with a message that doesn't come
-/// from a library.
+/// Different from Rust on purpose:
+/// - A key that can't be in a header fails with a message that doesn't come from a library.
+/// - Anthropic needs an API key. The token of a Claude subscription fails with a message that says so.
+/// - Keys come only from the request. Rust's Anthropic also looks in the environment.
 namespace providers
 
 /// Asks `spec`'s model for one answer. Its events go to `inference.StreamOutput` as they come in.
 ///
-/// `request.api_key` has to be there already if the provider needs one. Provide `model_http.KeptConnections` and
+/// `request.api_key` has to be there already if the provider needs one. `catalog` says what the models can do.
+/// Provide `model_http.KeptConnections` and
 /// `model_http.BloodTls` once for the whole program, so that all steps share their connections.
-pub fn step(spec: config_core.ProviderSpec, request: inference.StepRequest, proxies: model_http.ProxySettings) -> inference.StepResult
+pub fn step(
+    spec: config_core.ProviderSpec, request: inference.StepRequest, catalog: config_core.ModelsDevSnapshot, proxies: model_http.ProxySettings,
+) -> inference.StepResult
     needs { inference.StreamOutput, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { inference.CallError } {
     if chat_completions.Quirks.of(spec.id) is .Some(quirks) { return chat_step(spec, quirks, request, proxies)? }
+    if spec.id == .Anthropic { return anthropic_step(spec, request, catalog, proxies)? }
     fail inference.CallError { message: "The Blood build has no ${spec.display_name} yet." }
 }

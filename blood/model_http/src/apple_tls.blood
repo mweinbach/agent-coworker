@@ -1,0 +1,174 @@
+/// Apple's TLS, through the Network framework and `c/apple_tls.c`. The framework opens the connection itself,
+/// with keepalive and through the proxy we name, and it checks the certificate as Safari does.
+///
+/// It doesn't say whether the server announced the end of a connection. For an answer that comes in chunks or
+/// with a length, `Answer.next` notices that it was cut off. For any other the format has to, by its last event.
+namespace model_http
+
+/// The functions of `c/apple_tls.c`. A program provides it before [[SystemTls]], because Blood lets only programs do that.
+pub shareable extern service AppleTlsSys {
+    @target(os: "macos")
+    priv fn open(host: [u8], port: u16, proxy: [u8], proxy_port: u16, login: [u8], root: [u8], root_time: i64) -> u64 = "cowork_tls_open";
+    @target(os: "macos")
+    priv fn signal(handle: u64) -> i32 = "cowork_tls_signal";
+    @target(os: "macos")
+    priv fn state(handle: u64) -> i32 = "cowork_tls_state";
+    @target(os: "macos")
+    priv fn read(handle: u64, mut into: [u8]) -> i64 = "cowork_tls_read";
+    @target(os: "macos")
+    priv fn write(handle: u64, data: [u8]) -> i64 = "cowork_tls_write";
+    @target(os: "macos")
+    priv fn error(handle: u64, mut domain: i32, mut code: i32, mut into: [u8]) -> u64 = "cowork_tls_error";
+    @target(os: "macos")
+    priv fn close(handle: u64) = "cowork_tls_close";
+}
+
+/// The numbers of `c/apple_tls.h`.
+priv const OPEN: i32 = 1
+priv const FAILED: i32 = 2
+priv const WAIT: i64 = -1
+priv const FROM_POSIX: i32 = 1
+priv const FROM_DNS: i32 = 2
+priv const FROM_CERTIFICATE: i32 = 4
+
+priv const MAC_ONLY: str = "Apple's TLS is only on macOS"
+
+/// Only macOS has one. The first line of each function that calls C says so to the compiler, which refuses such
+/// a call on other systems.
+linear struct AppleLink { priv handle: u64 }
+
+/// For tests: a certificate that is trusted in place of the system's, at a time in seconds since 1970.
+struct TestRoot { der: Vec<u8>, at: i64 }
+
+fn AppleLink.open(url: std.url.Url, proxies: ProxySettings, deadline: Deadline, test_root: Option<TestRoot>) -> AppleLink
+    needs { AppleTlsSys, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
+    if !(std.os.target() is .MacOs) { fail refused(MAC_ONLY) }
+    let host = bare_host(url.host)
+    let port = port_of(url)
+    let (proxy_host, proxy_port, login) = ("", 0u16, "")
+    if proxy_on_way(url, proxies) is .Some(proxy) {
+        proxy.check()?
+        proxy_host = proxy.host.clone()
+        proxy_port = proxy.port
+        login = apple_login(proxy)?
+    }
+    let root = test_root ?? TestRoot { der: [], at: 0 }
+    let handle = AppleTlsSys.open(host, port, proxy_host, proxy_port, login, root.der, root.at)
+    if handle == 0 { fail inference.CallError.network("Could not connect to ${host}:${port}: the system has no room for another connection") }
+    let link = AppleLink { handle }
+    errdefer link.close()
+    loop {
+        match AppleTlsSys.state(handle) {
+            OPEN => return link
+            FAILED => fail link.no_connection(host, port, proxy_host)
+            _ => {}
+        }
+        link.wait(.Some(deadline.at_ns)) catch { e => fail failure_of(e, deadline) }
+    }
+}
+
+/// The framework sends a login only if the proxy asks for one. If it has none then, or one with an empty part,
+/// it waits until the time is up. So without a login we give it one that is sure to be wrong.
+fn apple_login(proxy: Proxy) -> str fails { inference.CallError } {
+    let .Some(secret) = proxy.login else { return "none:none" }
+    let login = secret.expose().to_owned()
+    if login.starts_with(":") || login.ends_with(":") { fail refused("The HTTP proxy in the environment has a login without a user name or without a password. That doesn't work on macOS.") }
+    login
+}
+
+/// Waits until there may be news.
+priv fn AppleLink.wait(link: AppleLink, until: Option<u64>) needs { AppleTlsSys, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    if !(std.os.target() is .MacOs) { fail .Broken { why: MAC_ONLY.clone() } }
+    // The descriptor stays the connection's.
+    let signal = std.os.from_raw(AppleTlsSys.signal(link.handle))
+    defer { let _ = std.os.into_raw(move signal) }
+    wait_for(signal.borrow(), READABLE, until)?
+}
+
+fn AppleLink.read(mut link: AppleLink, mut into: std.bytes.Bytes, until: Option<u64>) -> bool needs { AppleTlsSys, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    if !(std.os.target() is .MacOs) { fail .Broken { why: MAC_ONLY.clone() } }
+    let piece: [u8; 32_768] = [0; 32_768]
+    loop {
+        let n = AppleTlsSys.read(link.handle, mut piece)
+        if n > 0 {
+            into.push_bytes(piece[0..n.to_u64()])
+            return true
+        }
+        if n == 0 { return false }
+        if n != WAIT { fail link.stop() }
+        link.wait(until)?
+    }
+}
+
+fn AppleLink.write(mut link: AppleLink, data: [u8], until: u64) needs { AppleTlsSys, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    if !(std.os.target() is .MacOs) { fail .Broken { why: MAC_ONLY.clone() } }
+    let sent: u64 = 0
+    while sent < data.len {
+        let n = AppleTlsSys.write(link.handle, data[sent..])
+        if n > 0 {
+            sent += n.to_u64()
+            continue
+        }
+        if n != WAIT { fail link.stop() }
+        link.wait(.Some(until))?
+    }
+}
+
+fn AppleLink.close(move link: AppleLink) needs { AppleTlsSys } {
+    let AppleLink { handle } = move link
+    if !(std.os.target() is .MacOs) { return }
+    AppleTlsSys.close(handle)
+}
+
+priv struct Fault { domain: i32, code: i32, text: str }
+
+priv fn AppleLink.fault(link: AppleLink) -> Fault needs { AppleTlsSys } {
+    if !(std.os.target() is .MacOs) { return Fault { domain: 0, code: 0, text: MAC_ONLY.clone() } }
+    let (domain, code): (i32, i32) = (0, 0)
+    let text: [u8; 256] = [0; 256]
+    let n = AppleTlsSys.error(link.handle, mut domain, mut code, mut text)
+    Fault { domain, code, text: std.text.from_utf8_lossy(text[0..n]) }
+}
+
+/// Why an open connection broke.
+priv fn AppleLink.stop(link: AppleLink) -> Stop needs { AppleTlsSys } {
+    let f = link.fault()
+    if f.domain == FROM_POSIX && (f.code == std.os.ECONNRESET || f.code == std.os.EPIPE || f.code == ENOTCONN) { return .Closed }
+    .Broken { why: f.text }
+}
+
+priv const ENOTCONN: i32 = 57
+priv const EAUTH: i32 = 80
+
+/// Why there is no connection.
+priv fn AppleLink.no_connection(link: AppleLink, host: str, port: u16, proxy: str) -> inference.CallError needs { AppleTlsSys } {
+    let f = link.fault()
+    if proxy != "" && f.domain == FROM_POSIX {
+        if f.code == EAUTH { return refused(WANTS_LOGIN) }
+        // What we get for every other refusal of a proxy.
+        if f.code == ENOTCONN { return inference.CallError.network("The HTTP proxy could not connect to ${host}:${port}") }
+    }
+    let to = if proxy == "" { "${host}:${port}" } else { "the HTTP proxy ${proxy}" }
+    match f.domain {
+        FROM_CERTIFICATE => {
+            let .Refused { why } = bad_certificate(certificate_problem(f)) else { return refused(f.text) }
+            refused("TLS error: ${why}")
+        }
+        FROM_DNS => inference.CallError.network("Could not look up ${if proxy == "" { host } else { proxy }}: ${f.text}")
+        FROM_POSIX => inference.CallError.network("Could not connect to ${to}: ${f.text}")
+        _ => inference.CallError.network("TLS error: ${f.text}")
+    }
+}
+
+/// In the same words as for Blood's TLS where they mean the same.
+priv fn certificate_problem(f: Fault) -> str {
+    match f.code {
+        // Apple says "expired" for both.
+        -67_818 | -67_819 => "it has expired or isn't valid yet"
+        -67_602 => "it is for another name"
+        // The second one is for an issuer that it doesn't even know.
+        -67_843 | -25_318 => "this computer doesn't trust its issuer"
+        -67_820 => "it was revoked"
+        _ => f.text.clone()
+    }
+}

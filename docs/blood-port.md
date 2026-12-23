@@ -152,27 +152,35 @@ Blood 0.0.19 can't compile `with_timeout` where the type of the result is generi
 
 ### 6. Providers
 
-We use Blood's own TLS for now. Its docs call it unaudited and say not to use it in production, so treat it as a stand-in. Later we replace it with each system's TLS, through a small shim per platform: Apple's on macOS, Schannel on Windows and OpenSSL on Linux.
+Requests go through the system's own TLS, with a small shim per platform. macOS has one: `blood/model_http/src/c/apple_tls.c`, on Apple's Network framework. Windows (Schannel) and Linux (OpenSSL) still need theirs and use Blood's TLS until then. Blood's docs call it unaudited and say not to use it in production, so treat it as a stand-in.
 
-To make that swap easy, reach TLS only through the `Tls` service of `blood/model_http`. We then write a new layer for that service, and nothing outside its file changes. Blood has a service for this too, `http.Tls`, but tasks can't share it, so they couldn't share connections either.
+Reach TLS only through the `Tls` service of `blood/model_http`. Its layer `SystemTls` picks the system's TLS where we have it, so a new shim changes nothing outside that package. Blood has a service for this too, `http.Tls`, but tasks can't share it, so they couldn't share connections either.
 
 Don't use Blood's HTTP clients for requests to providers. `http.HttpStream` closes the connection after each answer, `http.ClientFetch` and the HTTP/2 socket call Blood's TLS directly, and none of them knows IPv6 or proxies. `blood/model_http` uses only their parts that read and write HTTP.
 
-Started. The nine providers that speak OpenAI's Chat Completions are ported: Together, Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen and Baseten.
+Started. Anthropic with an API key is ported, and so are the nine providers that speak OpenAI's Chat Completions: Together, Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen and Baseten.
 
-- `blood/chat_completions` makes the requests and reads the answers, without the network. It gives the same requests, events and messages as Rust for the sample inputs and answers in `crates/cowork-providers/tests/fixtures/interop`.
-- `blood/model_http` sends them. It dials IPv4 and IPv6, follows `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` through `http://` proxies, and says so when a proxy is of another kind. All steps share their connections, which stay open for 90 seconds as in Rust. A program provides `BloodTls` and `KeptConnections` once, in `main`.
-- `blood/providers` joins the two with the retries from step 5. [`live_turn`](../blood/README.md#try-a-provider-for-real) runs a turn with it.
+- `blood/chat_completions` and `blood/anthropic_messages` make the requests and read the answers, without the network. They give the same requests, events and messages as Rust for the sample inputs and answers in `crates/cowork-providers/tests/fixtures/interop`.
+- `blood/model_http` sends them. It dials IPv4 and IPv6, follows `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` through `http://` proxies, and says so when a proxy is of another kind. All steps share their connections, which stay open for 90 seconds as in Rust. A program provides `std.os.Libc`, `AppleTlsSys`, `SystemTls` and `KeptConnections` once, in `main`.
+- `blood/providers` joins them with the retries from step 5. [`live_turn`](../blood/README.md#try-a-provider-for-real) runs a turn with it.
 
-What we've seen work for real: whole turns with a tool call against a local `llama-server`, with the settings of LM Studio and of OpenCode Zen, and an answer of 5,600 pieces over 42 seconds. Over HTTPS, only errors: from OpenCode Zen (HTTP 429), and from Together, Fireworks and NVIDIA for requests without a key. Those three answered the first request after 46 to 174 ms and the next ones, on the same connection, after 11 to 26 ms. **None of the nine has completed a turn with its own service yet**, because that needs a key for each.
+Blood doesn't take a Claude subscription's token (`sk-ant-oat…`), and Rust does. Rust makes such a request look like it comes from Claude Code, and [Anthropic allows these tokens only in its own apps](https://code.claude.com/docs/en/legal-and-compliance). Blood ends the step with an error that asks for an API key.
+
+What we've seen work for real:
+
+- Whole turns with a tool call against a local `llama-server`, in both formats. The second request of each turn went over the connection of the first, and its answer was streamed.
+- An answer of 5,600 pieces over 42 seconds, from the same server.
+- Over HTTPS, only errors: from Anthropic, Together, Fireworks, NVIDIA and OpenCode Zen, for requests with a wrong key or none.
+
+**No provider has completed a turn with its own service yet**, because that needs a key for each.
 
 Known gaps in `model_http`:
 
-- It has no TCP keepalive, because `std.sys.Net` can't turn it on. If the way to the server breaks and the computer neither slept nor changed networks, a request waits for its whole time limit. Rust notices earlier.
-- Blood's TLS speaks TLS 1.3 only. A company proxy or a server of the user's own that stops at 1.2 won't work until we have system TLS.
-- Looking up a host name can't be cancelled.
+- Windows and Linux have no system TLS. Blood's speaks TLS 1.3 only, so a company proxy or a server of the user's own that stops at 1.2 won't work there.
+- Looking up a host name can't be cancelled, except by Apple's TLS.
+- Nobody has run the keepalive settings on Windows or Linux. They compile, and the tests check them on macOS.
 
-Still to do: the other providers (OpenAI, Anthropic, Google, Bedrock, Codex, the Claude SDK and Antigravity), model discovery, sign-in, and sending the requests of `aws_auth`.
+Still to do: the other providers (OpenAI, Google, Bedrock, Codex, the Claude SDK and Antigravity), model discovery, sign-in, and sending the requests of `aws_auth`.
 
 Port one provider and run it for real before the other fifteen.
 
@@ -192,7 +200,7 @@ We already have tests for this. `COWORK_TEST_SERVER_BINARY` points our TypeScrip
 
 Done when those tests pass on the Blood server, the Rust desktop app and the mobile app both work with it, and it has run as an opt-in for at least one release. Then it becomes the default, with the Rust server kept as a fallback for one more release.
 
-Open question: does system TLS have to land before the Blood server becomes the default? From then on, everyone's API keys go through it.
+Open question: does system TLS have to land on Windows and Linux before the Blood server becomes the default? From then on, everyone's API keys go through it.
 
 ### 9. CLI and release tools
 
@@ -233,7 +241,7 @@ Done when every screen in the Rust app has a Blood version, it's at least as fas
 | AWS SDK crates | Our own |
 | serde, schemars | Our own `wire` package, which derives the JSON code, the checks and the schema from one type |
 | reqwest, axum, tokio-tungstenite | Blood's `http` |
-| rustls, aws-lc-rs | Blood's `tls` and `std.crypto` for now. System TLS later |
+| rustls, aws-lc-rs | System TLS: Apple's on macOS. Blood's `tls` elsewhere for now |
 | rusqlite | Blood's `bsqlite` |
 | Rune | Blood's `ui`, plus the missing pieces listed in step 10 |
 | serde-saphyr, zip, quick-xml, regex, notify | Blood's `yaml`, `zip`, `xml`, `regex` and `watch` |

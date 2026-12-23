@@ -27,6 +27,24 @@ pub fn StepRequest.tools_are_off(r: StepRequest) -> bool {
     r.options.get_view(TOOLS_OFF_OPTION) is .Some(std.json.Value.Bool { value: true })
 }
 
+/// The value of the first of `names` that the options have, even if it's null. Those under the provider's
+/// name win over those at the top.
+pub fn StepRequest.option(r: StepRequest, provider: protocol.ProviderId, names: [str]) -> Option<std.json.Value> {
+    let own = r.options.get_view(provider.text())
+    for name in names {
+        if own is .Some(section) { if section.get_view(name) is .Some(x) { return .Some(x.to_owned()) } }
+        if r.options.get_view(name) is .Some(x) { return .Some(x.to_owned()) }
+    }
+    .None
+}
+
+/// [[StepRequest.option]] if it's text, without the space around it and unless it's blank.
+pub fn StepRequest.word(r: StepRequest, provider: protocol.ProviderId, names: [str]) -> Option<str> {
+    let .Some(x) = r.option(provider, names) else { return .None }
+    let s = (x.as_str() ?? "").trim()
+    if s == "" { .None } else { .Some(s) }
+}
+
 /// What a step ended with. The message to store is [[Message.for_replay]] of `message`.
 pub struct StepResult {
     pub message: Message,
@@ -34,4 +52,15 @@ pub struct StepResult {
     /// Who used how much, when more than one model ran. Empty if it was all the requested one.
     pub shares: Vec<ModelShare> = [],
     pub continuation: Option<Continuation> = .None,
+}
+
+/// Reads the stream that answers a request, in a provider's own format.
+pub trait AnswerReader {
+    /// Takes the data of the next event and adds what it means to `out`. True if it was the last one.
+    fn add(mut r: Self, data: str, mut out: Vec<StreamEvent>) -> bool fails { CallError }
+    /// The whole answer, now that the stream has ended. `id` and `created_at` are for the new message, and the
+    /// last events are added to `out`.
+    ///
+    /// It fails if the stream broke off. Tools must never run with half of their arguments.
+    fn finish(mut r: Self, id: str, created_at: str, mut out: Vec<StreamEvent>) -> StepResult fails { CallError }
 }

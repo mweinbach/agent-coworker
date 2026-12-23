@@ -1,0 +1,38 @@
+/// Notices when a server is gone without a word. Only Blood's TLS needs this: without TLS we only talk to this
+/// computer, and Apple's has its own setting, in `c/apple_tls.c`.
+namespace model_http
+
+/// How long nothing has to arrive before the system asks whether the other side is still there, how often it
+/// asks, and how many answers may be missing. Without them we notice a broken way only when the time is up.
+/// Rust has the same ones.
+const ALIVE_AFTER_S: i32 = 30
+const ALIVE_EVERY_S: i32 = 15
+const ALIVE_MISSES: i32 = 3
+
+/// What the systems call these options.
+@derive(Copy)
+struct AliveNames { on: i32, after: i32, every: i32, misses: i32 }
+
+const ALIVE_NAMES: AliveNames = match std.os.target() {
+    .Linux => AliveNames { on: 9, after: 4, every: 5, misses: 6 }
+    .MacOs => AliveNames { on: 8, after: 16, every: 257, misses: 258 }
+    .Windows | .Wasm => AliveNames { on: 8, after: 3, every: 17, misses: 16 }
+}
+
+/// Linux only: how long what we sent may stay without an answer. It doesn't ask while it is sending again.
+const UNANSWERED_OPTION: i32 = 18
+const UNANSWERED_MS: i32 = 30_000
+
+/// Whether it worked. A connection without this can be used too.
+fn keep_alive(fd: std.os.Fd) -> bool needs { std.os.Libc, std.sys.Net } {
+    // Only a test has other sockets.
+    if std.sys.Net.native_fd(fd) is .None { return false }
+    try {
+        std.os.set_option(fd, std.os.SOL_SOCKET, ALIVE_NAMES.on, 1)?
+        std.os.set_option(fd, std.os.IPPROTO_TCP, ALIVE_NAMES.after, ALIVE_AFTER_S)?
+        std.os.set_option(fd, std.os.IPPROTO_TCP, ALIVE_NAMES.every, ALIVE_EVERY_S)?
+        std.os.set_option(fd, std.os.IPPROTO_TCP, ALIVE_NAMES.misses, ALIVE_MISSES)?
+        if std.os.target() is .Linux { std.os.set_option(fd, std.os.IPPROTO_TCP, UNANSWERED_OPTION, UNANSWERED_MS)? }
+        true
+    } catch { std.os.Errno { .. } => false }
+}

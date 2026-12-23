@@ -1,0 +1,123 @@
+/// Blood's own TLS, on a socket from [[dial]].
+namespace model_http
+
+/// The system's root certificates, and when we read them.
+struct Roots { store: Option<tls.TrustStore> = .None, read_at: u64 = 0 }
+
+/// Reading them takes about 100 ms on a Mac, so we don't do that for each connection.
+priv const ROOTS_LAST_NS: u64 = 600_000_000_000
+
+fn blood_open(url: std.url.Url, proxies: ProxySettings, deadline: Deadline, roots: std.sync.Mutex<Roots>) -> TlsLink
+    needs { std.os.Libc, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { inference.CallError } {
+    let fd = dial(url, proxies, deadline)?
+    let _ = keep_alive(fd)
+    let stream = shake_hands(move fd, url.host, roots, deadline.at_ns) catch { e => fail tls_failure(e, deadline) }
+    TlsLink { side: .Blood { stream } }
+}
+
+fn blood_read(mut stream: tls.io.Stream, mut into: std.bytes.Bytes, until: Option<u64>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    loop {
+        let (after, flow) = stream.read(mut into)
+        stream = after
+        match flow {
+            .Moved { .. } => return true
+            .Ended => return false
+            .Failed { error } => fail tls_stop(error)
+            .Blocked => {}
+        }
+        wait_for(stream.borrow_fd(), if stream.wants_write() { BOTH_WAYS } else { READABLE }, until)?
+    }
+}
+
+fn blood_write(mut stream: tls.io.Stream, data: [u8], until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    let sent: u64 = 0
+    while sent < data.len || stream.wants_write() {
+        let (after, flow) = stream.write(data[sent..])
+        stream = after
+        match flow {
+            .Moved { n } => sent += n
+            .Ended => fail .Closed
+            .Failed { error } => fail tls_stop(error)
+            .Blocked => {}
+        }
+        if stream.wants_write() { wait_for(stream.borrow_fd(), WRITABLE, .Some(until))? }
+    }
+}
+
+fn forget_roots(move roots: std.sync.Mutex<Roots>) { let _ = std.sync.Mutex.into_inner(move roots) }
+
+priv fn shake_hands(move fd: std.os.Fd, host: str, roots: std.sync.Mutex<Roots>, until: u64) -> tls.io.Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Stop } {
+    let ready = try client_setup(host, roots)
+    let (config, seed) = match ready {
+        .Ok(r) => r
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let hands = tls.io.Handshake.client_manual(config, move fd, seed, std.sys.Clock.wall())
+    loop {
+        // This closes the connection when it fails.
+        let step = hands.advance() catch { e => {
+            // The certificates here may be out of date.
+            if e is .Cert { .. } { roots.with { mut r => r.store = .None } }
+            fail tls_stop(e)
+        } }
+        match move step {
+            .Open { stream } => return stream
+            .Waiting { hs } => {
+                hands = hs
+                wait_for(hands.borrow_fd(), if hands.wants_write() { WRITABLE } else { READABLE }, .Some(until)) catch { e => {
+                    hands.close()
+                    fail e
+                } }
+            }
+        }
+    }
+}
+
+priv fn client_setup(host: str, roots: std.sync.Mutex<Roots>) -> (tls.ClientConfig, [u8; 32])
+    needs { std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Stop } {
+    let server_name = tls.ServerName.parse(host) catch { tls.BadServerName { .. } => fail .Refused { why: "${host} is not a name that a certificate can have" } }
+    let random = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail .Broken { why: "the system has no random numbers" } }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = random[i] }
+    std.crypto.Wipe.wipe_in_place(mut random)
+    (tls.ClientConfig { server_name, roots: roots_now(roots)?, alpn: ["http/1.1"] }, seed)
+}
+
+/// One task reads them while the others wait, because they all need them.
+priv fn roots_now(roots: std.sync.Mutex<Roots>) -> tls.TrustStore needs { std.sys.Clock, std.sys.TlsRoots } fails { Stop } {
+    let found: Result<Option<tls.TrustStore>, tls.Error> = roots.with { mut r => try refreshed(mut r) }
+    match found {
+        .Ok(store) => store ?? tls.TrustStore.new()
+        .Err(e) => fail tls_stop(e)
+    }
+}
+
+priv fn refreshed(mut r: Roots) -> Option<tls.TrustStore> needs { std.sys.Clock, std.sys.TlsRoots } fails { tls.Error } {
+    let now = std.sys.Clock.now()
+    if r.store is .None || now - r.read_at > ROOTS_LAST_NS { r = Roots { store: .Some(tls.TrustStore.system()?), read_at: now } }
+    r.store.clone()
+}
+
+priv fn tls_stop(e: tls.Error) -> Stop {
+    match e {
+        // Trying again would find the same certificate.
+        .Cert { fault, .. } => bad_certificate(cert_problem(fault))
+        .Truncated { .. } => .Closed
+        .Io { fault } => stop_of(fault)
+        other => .Broken { why: std.text.show(other) }
+    }
+}
+
+priv fn cert_problem(e: tls.CertError) -> str {
+    match e {
+        .Expired => "it has expired"
+        .NotYetValid => "it isn't valid yet"
+        .NameMismatch => "it is for another name"
+        .UnknownIssuer => "this computer doesn't trust its issuer"
+        other => std.text.show(other)
+    }
+}

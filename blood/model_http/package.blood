@@ -1,8 +1,8 @@
 /// `model_http`: sends a request to a model provider and reads the events that come back, ported from
 /// `crates/cowork-providers/src/sse.rs`.
 ///
-/// TLS goes only through this package's `Tls` service, so that we can replace Blood's own later. The `caps`
-/// are what `http` declares.
+/// TLS goes only through this package's `Tls` service. On macOS that is Apple's, through `apple_tls.c`. The
+/// `caps` are what `http` declares.
 Package {
     name: "model_http"
     src: "src"
@@ -14,4 +14,12 @@ Package {
         Dep { name: "tls", caps: [.Fs] }
         Dep { name: "tls.io", caps: [.Fs, .Net] }
     ]
+    ffi: Ffi {
+        symbols: ["cowork_tls_*"]
+        macos: Link {
+            c_sources: ["src/c/apple_tls.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            frameworks: ["CoreFoundation", "Network", "Security"]
+        }
+    }
 }

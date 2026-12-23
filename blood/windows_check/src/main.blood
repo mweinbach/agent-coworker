@@ -25,7 +25,7 @@ pub fn main() -> u8 {
                 .Some(db) => storage.SessionDb.close(move db)
                 .None => return 1
             }
-            provide { std.tasks.PoolTasks } {
+            provide { std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
                 check_inference()
                 if specs is .Some(all) { check_providers(all) }
             }
@@ -92,11 +92,12 @@ priv fn check_inference() needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks
     }
 }
 
-/// Reaches `chat_completions` and `model_http` too.
-priv fn check_providers(specs: config_core.ProviderSpecs) needs { std.sys.Host, std.tasks.Tasks } {
+/// Reaches `anthropic_messages`, `chat_completions` and `model_http` too.
+priv fn check_providers(specs: config_core.ProviderSpecs) needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks } {
+    let catalog = config_core.ModelsDevSnapshot.bundled() catch { wire.Invalid { .. } => return, std.json.Bad { .. } => return }
     let request = inference.StepRequest { model: "m", turn_id: "t" }
-    provide { NoStream, model_http.BloodTls, model_http.KeptConnections } {
-        reached(try providers.step(specs.of(.Lmstudio), request, model_http.ProxySettings.from_env(std.sys.Env.snapshot())))
+    provide { NoStream, model_http.SystemTls, model_http.KeptConnections } {
+        reached(try providers.step(specs.of(.Lmstudio), request, catalog, model_http.ProxySettings.from_env(std.sys.Env.snapshot())))
     }
 }
 

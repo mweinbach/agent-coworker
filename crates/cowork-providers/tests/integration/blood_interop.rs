@@ -1,10 +1,9 @@
 //! The Blood port (`blood/chat_completions`) must do the same as this crate with the same input.
 //!
 //! `fixtures/interop/chat_completions.json` holds inputs and what Rust makes of them, and
-//! `blood/chat_completions/src/interop_tests.blood` goes through it. Set
-//! `COWORK_WRITE_INTEROP_FIXTURE=1` to write it again.
+//! `blood/chat_completions/src/interop_tests.blood` goes through it. `shared.rs` says how to write it again.
 
-use std::path::Path;
+mod shared;
 
 use cowork_config::ProviderName;
 use cowork_inference::{CanonicalMessage, StreamEvent};
@@ -16,8 +15,7 @@ use cowork_providers::chat_completions::{
     normalize_null_tool_arguments, sanitize_tools_for_provider, split_think_tagged_text_chunk,
 };
 use serde_json::{Map, Value, json};
-
-const TIME: &str = "2026-12-01T00:00:00Z";
+use shared::{Dice, TIME, check_fixture, end_json, event_json, object};
 
 const PROVIDERS: [ProviderName; 9] = [
     ProviderName::Together,
@@ -33,59 +31,16 @@ const PROVIDERS: [ProviderName; 9] = [
 
 #[test]
 fn blood_chat_completions_cases_are_up_to_date() {
-    let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/interop/chat_completions.json");
-    // One case per line, so a change shows which ones it is about.
-    let lists = [
-        ("requests", requests()),
-        ("tools", tools()),
-        ("nullArguments", null_arguments()),
-        ("thinkTags", think_tags()),
-        ("streams", streams()),
-    ]
-    .map(|(name, cases)| {
-        let lines: Vec<String> = cases
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(Value::to_string)
-            .collect();
-        format!("\"{name}\": [\n{}\n]", lines.join(",\n"))
-    });
-    let text = format!("{{\n{}\n}}\n", lists.join(",\n"));
-    if std::env::var_os("COWORK_WRITE_INTEROP_FIXTURE").is_some() {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, &text).unwrap();
-    }
-    // Reading a number back can change its last digit, so both sides are read back.
-    let cases: Value = serde_json::from_str(&text).unwrap();
-    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert!(
-        saved == cases,
-        "Rust no longer does what {} says. If that is right, write it again and run the Blood tests.",
-        path.display()
+    check_fixture(
+        "chat_completions",
+        &[
+            ("requests", requests()),
+            ("tools", tools()),
+            ("nullArguments", null_arguments()),
+            ("thinkTags", think_tags()),
+            ("streams", streams()),
+        ],
     );
-}
-
-/// The same numbers on every run, for cases nobody would think of.
-struct Dice(u64);
-
-impl Dice {
-    fn roll(&mut self, sides: usize) -> usize {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1);
-        ((self.0 >> 33) as usize) % sides
-    }
-
-    fn pick<'a, T>(&mut self, from: &'a [T]) -> &'a T {
-        &from[self.roll(from.len())]
-    }
-}
-
-fn object(v: &Value) -> Map<String, Value> {
-    v.as_object().cloned().unwrap_or_default()
 }
 
 fn definitions(v: &Value) -> Vec<ToolDefinition> {
@@ -473,16 +428,6 @@ fn think_tags() -> Value {
         .collect()
 }
 
-/// Leaves out what the Blood events don't have, and whatever is empty.
-fn event_json(event: &StreamEvent) -> Value {
-    let mut fields = object(&serde_json::to_value(event).unwrap());
-    fields.remove("turn_id");
-    fields.retain(|key, v| {
-        key == "arguments" || !(v.is_null() || *v == json!(false) || *v == json!([]))
-    });
-    Value::Object(fields)
-}
-
 fn stream(provider: ProviderName, frames: &[String]) -> Value {
     let quirks = ProviderQuirks::for_provider(provider).unwrap();
     let tools = json!([{"name": "read", "description": "", "parameters": {
@@ -505,24 +450,11 @@ fn stream(provider: ProviderName, frames: &[String]) -> Value {
         }
         acc.finalize(&mut emit)
     };
-    let end = match read() {
-        Ok(result) => {
-            let mut message = serde_json::to_value(&result.assistant).unwrap();
-            message["id"] = json!("msg-1");
-            message["createdAt"] = json!(TIME);
-            json!({"message": message, "usage": result.usage})
-        }
-        Err(e) => {
-            // The parser's own words differ.
-            let unreadable = "Failed to decode Chat Completions SSE chunk: ";
-            let message = if e.message.starts_with(unreadable) {
-                unreadable
-            } else {
-                &e.message
-            };
-            json!({"error": message, "code": e.code, "retry": e.is_retryable()})
-        }
-    };
+    let read = read().map(|mut r| {
+        r.assistant.id = "msg-1".into();
+        (r.assistant, r.usage)
+    });
+    let end = end_json(read, "Failed to decode Chat Completions SSE chunk: ");
     json!({"provider": provider.as_str(), "tools": tools, "frames": frames, "events": events, "end": end})
 }
 

@@ -79,6 +79,12 @@ pub fn Gate.send(mut g: Gate, event: StreamEvent) needs { StreamOutput } {
     StreamOutput.send(event)
 }
 
+/// Whether the user has seen something of this try.
+pub fn Gate.is_open(g: Gate) -> bool { g.open }
+
+/// Drops the events held back so far, because their request is sent again in another form.
+pub fn Gate.forget(mut g: Gate) { g.held.clear() }
+
 priv fn Gate.release(mut g: Gate) needs { StreamOutput } {
     g.open = true
     for event in std.mem.take(mut g.held) { StreamOutput.send(event) }

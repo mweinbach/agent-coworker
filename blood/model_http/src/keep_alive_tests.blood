@@ -1,0 +1,16 @@
+namespace model_http
+
+test "the system asks whether the other side is still there" {
+    provide { std.os.Libc, std.sys.Host } {
+        let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        assert std.os.get_option(fd, std.os.SOL_SOCKET, ALIVE_NAMES.on)? == 0
+        assert keep_alive(fd)
+        assert std.os.get_option(fd, std.os.SOL_SOCKET, ALIVE_NAMES.on)? != 0
+        assert std.os.get_option(fd, std.os.IPPROTO_TCP, ALIVE_NAMES.after)? == ALIVE_AFTER_S
+        assert std.os.get_option(fd, std.os.IPPROTO_TCP, ALIVE_NAMES.every)? == ALIVE_EVERY_S
+        assert std.os.get_option(fd, std.os.IPPROTO_TCP, ALIVE_NAMES.misses)? == ALIVE_MISSES
+    }
+}

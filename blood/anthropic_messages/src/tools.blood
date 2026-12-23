@@ -1,0 +1,93 @@
+/// The tools in a request.
+namespace anthropic_messages
+
+/// The user's tools, and Anthropic's own for finding them and for calling them from code.
+fn tools_json(
+    request: inference.StepRequest, tools: [inference.ToolDefinition], native: inference.NativeTools, runs_code: bool, cache: Option<std.json.Value>,
+) -> Vec<std.json.Value> {
+    let deferred: Vec<str> = if native.search.is_some() { native.deferred.clone() } else { [] }
+    // The mark goes on the last tool that is always there, because Anthropic refuses it on the others.
+    let last: Option<u64> = .None
+    for i in 0..tools.len() { if !deferred.contains(tools[i].name) { last = .Some(i) } }
+    let out: Vec<std.json.Value> = []
+    for i in 0..tools.len() {
+        let t = tools[i]
+        let o: Map<str, std.json.Value> = Map.new()
+        o.insert("name", loose.text(t.name))
+        o.insert("description", loose.text(t.description))
+        o.insert("input_schema", input_schema(t.parameters))
+        if deferred.contains(t.name) { o.insert("defer_loading", loose.flag(true)) }
+        if runs_code && native.for_code.contains(t.name) && t.suits_code(.AnthropicCodeExecution20260120) {
+            o.insert("allowed_callers", loose.list([loose.text("direct"), loose.text("code_execution_20260120")]))
+        }
+        let tool = config_core.object_value(o)
+        out.push(if last == .Some(i) { marked(tool, cache) } else { tool })
+    }
+    if native.search is .Some(how) {
+        let variant = request.option(.Anthropic, ["toolSearchVariant"]) ?? std.json.Value.Null
+        let kind = if how is .AnthropicRegex || std.text.eq_ignore_ascii_case(variant.as_str() ?? "", "regex") { "regex" } else { "bm25" }
+        let tool = server_tool("tool_search_tool_${kind}_20251119", "tool_search_tool_${kind}")
+        out.push(if last is .None && !runs_code { marked(tool, cache) } else { tool })
+    }
+    if runs_code {
+        let tool = server_tool("code_execution_20260120", "code_execution")
+        out.push(if last is .None { marked(tool, cache) } else { tool })
+    }
+    out
+}
+
+priv fn server_tool(kind: str, name: str) -> std.json.Value { loose.object([("type", loose.text(kind)), ("name", loose.text(name))]) }
+
+/// The schema as Anthropic takes it: an object, without choices at the top. The rest stays as it is, because
+/// parts of it may refer to each other.
+priv fn input_schema(parameters: std.json.Value) -> std.json.Value {
+    let out: Map<str, std.json.Value> = Map.new()
+    for (key, value) in (config_core.object_of(parameters) ?? Map.new()).entries() {
+        if !(key is "oneOf" | "allOf" | "anyOf") { out.insert(key.clone(), value.clone()) }
+    }
+    out.insert("type", loose.text("object"))
+    let has_properties = if out.get_view("properties") is .Some(p) { p.is_object() } else { false }
+    if !has_properties { out.insert("properties", loose.object([])) }
+    config_core.object_value(out)
+}
+
+/// Anthropic's own tools that a server refused.
+@derive(Copy, Eq)
+pub struct RefusedTools { pub search: bool = false, pub code: bool = false }
+
+pub fn RefusedTools.any(r: RefusedTools) -> bool { r.search || r.code }
+
+/// Which of the tools in `native` the server refused with `e`: its search, and calls from code. Older servers
+/// and other companies' copies of the API don't have them.
+pub fn refused_tools(e: inference.CallError, native: inference.NativeTools) -> RefusedTools {
+    let about_request = if e.status is .Some(s) { s is 400 | 404 | 422 } else { e.kind is .Refused }
+    if !about_request { return RefusedTools {} }
+    let s = std.text.ascii_lower_str(e.message)
+    let search = s.contains("tool_search_tool") || s.contains("defer_loading")
+    let code = s.contains("code_execution") || s.contains("allowed_callers") || s.contains("container")
+    if !search && !code && (s.contains("tools.") || s.contains("tools[")) {
+        for word in ["invalid", "unknown", "unsupported", "not supported", "extra inputs are not permitted"] {
+            if s.contains(word) {
+                search = true
+                code = true
+            }
+        }
+    }
+    RefusedTools { search: search && native.search.is_some(), code: code && native.code_calls.is_some() }
+}
+
+/// `request` without the native tools that were refused.
+pub fn without_refused(request: inference.StepRequest, refused: RefusedTools) -> inference.StepRequest {
+    let native = request.native_tools() ?? inference.NativeTools {}
+    if refused.search {
+        native.search = .None
+        native.deferred = []
+    }
+    if refused.code {
+        native.code_calls = .None
+        native.for_code = []
+    }
+    let out = request.clone()
+    out.set_native_tools(native)
+    out
+}

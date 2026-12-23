@@ -22,7 +22,7 @@ test "which variable has the proxy" {
     assert proxy_for([("HTTPS_PROXY", ""), ("all_proxy", "socks5://[::1]")], "a.com")? == "socks5 ::1 1080 -"
     assert proxy_for([("HTTP_PROXY", "http://p.com")], "a.com")? == ""
     assert proxy_for([("HTTPS_PROXY", "ftp://p.com")], "a.com")? == ""
-    assert proxy_for([("HTTPS_PROXY", "http://me:p%40ss@p.com:1")], "a.com")? == "http p.com 1 Basic bWU6cEBzcw=="
+    assert proxy_for([("HTTPS_PROXY", "http://me:p%40ss@p.com:1")], "a.com")? == "http p.com 1 me:p@ss"
 }
 
 test "hosts that go without the proxy" {

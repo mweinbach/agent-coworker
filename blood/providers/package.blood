@@ -8,12 +8,14 @@ Package {
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Env, .Stdio, .Tty]
     deps: [
+        Dep { name: "anthropic_messages", caps: [.Clock, .Random] }
         Dep { name: "chat_completions", caps: [.Clock, .Random] }
         Dep { name: "config_core" }
         Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "inference", caps: [.Clock, .Random] }
-        Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "protocol" }
         Dep { name: "wire" }
     ]
+    ffi: Ffi {}
 }

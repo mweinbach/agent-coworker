@@ -1,0 +1,36 @@
+/// What the steps of all formats have in common.
+namespace providers
+
+/// The key of `request` if it can go into the header `name`. None if there is none.
+fn key_for(spec: config_core.ProviderSpec, request: inference.StepRequest, name: str) -> Option<str> fails { inference.CallError } {
+    let key = (request.api_key ?? "").trim()
+    if key == "" { return .None }
+    if !http.is_valid_header(name, key) { fail inference.CallError { message: "The API key for provider ${spec.id.text()} has characters that no key can have." } }
+    .Some(key.clone())
+}
+
+fn no_key(spec: config_core.ProviderSpec) -> inference.CallError { inference.CallError { message: "Missing API key for provider ${spec.id.text()}." } }
+
+/// Sends `post` and reads its answer with `answer`.
+fn read_answer<R: inference.AnswerReader>(mut answer: R, post: model_http.Post, mut gate: inference.Gate) -> inference.StepResult
+    needs { inference.StreamOutput, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { inference.CallError } {
+    let stream = model_http.EventStream.open(post)?
+    defer stream.close()
+    loop {
+        let .Some(event) = stream.next()? else { break }
+        let found: Vec<inference.StreamEvent> = []
+        // What came before an error counts too.
+        let last = try R.add(mut answer, event.data, mut found)
+        for e in found { gate.send(e) }
+        match last {
+            .Ok(is_last) => if is_last { break }
+            .Err(e) => fail e
+        }
+    }
+    let found: Vec<inference.StreamEvent> = []
+    let id = std.Uuid.v4() catch { std.os.Errno { .. } => fail inference.CallError { message: "The system has no random numbers for a message id." } }
+    let result = R.finish(mut answer, "msg-${id.text()}", config_core.iso_millis(std.sys.Clock.wall()), mut found)?
+    for e in found { gate.send(e) }
+    result
+}

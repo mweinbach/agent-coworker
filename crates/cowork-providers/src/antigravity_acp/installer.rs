@@ -32,13 +32,13 @@ use uuid::Uuid;
 
 use crate::credential_proxy::merge_loopback_no_proxy;
 use crate::managed_runtime::{
-    ChecksumAlgorithm, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_METADATA_BYTES,
-    DEFAULT_METADATA_TIMEOUT, InstalledManagedBinary, ManagedRuntimeInstallStatus,
-    ManagedRuntimeTarget, atomic_promote_managed_runtime, build_install_http_client_with_redirect,
+    ChecksumAlgorithm, DEFAULT_MAX_METADATA_BYTES, DEFAULT_METADATA_TIMEOUT, DOWNLOAD_IDLE_TIMEOUT,
+    InstalledManagedBinary, ManagedRuntimeInstallStatus, ManagedRuntimeTarget,
+    atomic_promote_managed_runtime, build_install_http_client_with_redirect,
     build_isolated_runtime_env, download_and_verify, extract_executable_from_tar_gz,
-    fetch_bounded_bytes, in_flight_install_lock, managed_current_path, managed_executable_path,
-    managed_runtime_root, promote_existing_managed_runtime, resolve_installed_managed_command,
-    resolve_managed_runtime_status, validate_download_limits,
+    fetch_bounded_bytes, in_flight_install_lock, install_client_builder, managed_current_path,
+    managed_executable_path, managed_runtime_root, promote_existing_managed_runtime,
+    resolve_installed_managed_command, resolve_managed_runtime_status, validate_download_limits,
 };
 
 /// Minimum Antigravity CLI release that ships the "agy acp" server (1.5.0 changelog).
@@ -189,8 +189,7 @@ fn build_custom_antigravity_http_client(
         }
         attempt.follow()
     });
-    reqwest::Client::builder()
-        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+    install_client_builder(DOWNLOAD_IDLE_TIMEOUT)
         .redirect(policy)
         .no_proxy()
         .build()

@@ -38,7 +38,10 @@ use uuid::Uuid;
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
-pub const DEFAULT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// How long a server may send nothing during a download.
+pub(crate) const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// All of a download. Claude Code has 380 MB, which take a while on a slow line.
+pub const DEFAULT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const MANAGED_VERSIONS_TO_KEEP: usize = 3;
 
@@ -390,11 +393,17 @@ where
             Err(msg) => attempt.error(msg),
         }
     });
-    reqwest::Client::builder()
-        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+    install_client_builder(DOWNLOAD_IDLE_TIMEOUT)
         .redirect(policy)
         .build()
         .map_err(|e| format!("Failed to build HTTP client for {label} install: {e}"))
+}
+
+/// `idle` is how long a server may send nothing.
+pub(crate) fn install_client_builder(idle: Duration) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .read_timeout(idle)
 }
 
 pub fn in_flight_install_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -720,7 +729,7 @@ pub async fn atomic_promote_managed_runtime(
     })
     .await?;
 
-    prune_managed_versions(cowork_home, runtime_dir);
+    prune_managed_versions(cowork_home, runtime_dir, version);
     Ok(InstalledManagedBinary {
         command: if is_windows {
             executable_path
@@ -792,7 +801,8 @@ fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     Ordering::Equal
 }
 
-fn prune_managed_versions(cowork_home: &Path, runtime_dir: &str) {
+/// Removes the oldest versions, but never `used`.
+fn prune_managed_versions(cowork_home: &Path, runtime_dir: &str, used: &str) {
     let versions_dir = managed_runtime_root(cowork_home, runtime_dir).join("versions");
     let Ok(entries) = std::fs::read_dir(&versions_dir) else {
         return;
@@ -801,12 +811,10 @@ fn prune_managed_versions(cowork_home: &Path, runtime_dir: &str) {
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+        .filter(|version| version != used)
         .collect();
-    if versions.len() <= MANAGED_VERSIONS_TO_KEEP {
-        return;
-    }
     versions.sort_by(|a, b| compare_versions(a, b));
-    let prune_count = versions.len() - MANAGED_VERSIONS_TO_KEEP;
+    let prune_count = (versions.len() + 1).saturating_sub(MANAGED_VERSIONS_TO_KEEP);
     for version in versions.into_iter().take(prune_count) {
         let _ = std::fs::remove_dir_all(versions_dir.join(version));
     }
@@ -1980,6 +1988,63 @@ mod install_redirect_tests {
             ),
             Err("refused redirect to disallowed URL")
         );
+    }
+
+    #[test]
+    fn pruning_keeps_the_version_in_use_even_if_it_is_the_oldest() {
+        let home = tempfile::tempdir().unwrap();
+        let versions = managed_runtime_root(home.path(), "x").join("versions");
+        for version in ["1.0.0", "2.0.0", "3.0.0", "4.0.0"] {
+            std::fs::create_dir_all(versions.join(version)).unwrap();
+        }
+        prune_managed_versions(home.path(), "x", "1.0.0");
+        let there = |version: &str| versions.join(version).exists();
+        assert_eq!(
+            ["1.0.0", "2.0.0", "3.0.0", "4.0.0"].map(there),
+            [true, false, true, true]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_download_that_stalls_ends_long_before_its_time_is_up() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/program", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = socket.read(&mut request).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nbegin")
+                .await
+                .unwrap();
+            // Until the client hangs up.
+            let _ = socket.read(&mut request).await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("program");
+        let client = install_client_builder(Duration::from_millis(100))
+            .no_proxy()
+            .build()
+            .unwrap();
+        let download = download_and_verify(
+            &client,
+            &url,
+            "test",
+            "Program",
+            &program,
+            ChecksumAlgorithm::Sha256,
+            "",
+            DEFAULT_DOWNLOAD_TIMEOUT,
+            DEFAULT_MAX_DOWNLOAD_BYTES,
+        );
+        let error = tokio::time::timeout(Duration::from_secs(20), download)
+            .await
+            .expect("the idle timeout ends it")
+            .unwrap_err();
+        assert!(error.starts_with("Failed to download Program"), "{error}");
+        assert!(!program.exists());
+        server.await.unwrap();
     }
 
     #[tokio::test]

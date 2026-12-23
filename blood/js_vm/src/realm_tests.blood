@@ -1,0 +1,501 @@
+/// Unit and integration tests for `js_vm` isolated `psychoscript` 0.10.3 realm.
+namespace js_vm
+
+priv fn expect_eval_json(source: str, options: VmEvalOptions) -> str needs { std.sys.Clock } {
+    match (try eval_isolated_module(source, options)) {
+        .Ok(res) => "OK:${canonicalize_json(res.value)}",
+        .Err(e) => "ERR:${e.message()}",
+    }
+}
+
+test "vm resource limits are positive and bounded" {
+    assert DEFAULT_ISOLATE_HEAP_LIMIT_BYTES == 64 * 1024 * 1024
+    assert DEFAULT_ISOLATE_MAX_STACK_BYTES == 1024 * 1024
+    assert DEFAULT_WALL_CLOCK_TIMEOUT_MS == 30_000
+    assert DEFAULT_MAX_CONSOLE_LOGS == 200
+    assert DEFAULT_MAX_CONSOLE_LINE_CHARS == 2_000
+}
+
+test "compute_limits clamps zero and filters slice_ms" {
+    let failures: Vec<str> = []
+    let zero_lim = IsolateLimits {
+        max_memory_bytes: 0,
+        wall_clock_timeout_ms: 0,
+        max_steps: .Some(0),
+    }
+    let c0 = compute_limits(zero_lim, .Some(5_000), 10)
+    if c0.timeout_ms != 1 || c0.ps_limits.timeout_ms != .Some(1) { failures.push("timeout not clamped") }
+    if c0.slice_ms is .Some(_) || c0.ps_limits.slice_ms is .Some(_) { failures.push("slice >= timeout must drop") }
+    if c0.ps_limits.max_heap_bytes is .Some(_) { failures.push("zero max_memory_bytes must disable heap limit") }
+    if c0.max_steps != .Some(1) || c0.ps_limits.max_steps != .Some(1) { failures.push("max_steps 0 not clamped") }
+    if c0.ps_limits.max_source_bytes != .Some(DEFAULT_MAX_SOURCE_BYTES) { failures.push("default max_source_bytes wrong") }
+
+    let long_lim = IsolateLimits {
+        max_memory_bytes: 8 * 1024 * 1024,
+        wall_clock_timeout_ms: 60_000,
+        max_steps: .Some(50_000),
+    }
+    let c1 = compute_limits(long_lim, .Some(DEFAULT_WALL_CLOCK_TIMEOUT_MS), 300_000)
+    if c1.timeout_ms != 60_000 { failures.push("long timeout mismatch") }
+    if c1.slice_ms != .Some(DEFAULT_WALL_CLOCK_TIMEOUT_MS) { failures.push("slice mismatch") }
+    if c1.ps_limits.max_heap_bytes != .Some(8 * 1024 * 1024) { failures.push("heap mismatch") }
+    if c1.ps_limits.max_source_bytes != .Some(300_000) { failures.push("source_len mismatch") }
+    if c1.ps_limits.max_value_depth != .Some(MAX_VALUE_DEPTH_LIMIT) { failures.push("depth mismatch") }
+    if c1.max_steps != .Some(50_000) { failures.push("max_steps mismatch") }
+    assert std.text.join(failures, "; ") == ""
+}
+
+test "xorshift64_star is deterministic, handles zero seed, and matches Rust formula" {
+    let failures: Vec<str> = []
+    let a = Xorshift64Star.new(0)
+    let b = Xorshift64Star.new(0x9E37_79B9_7F4A_7C15)
+    for i in 0..4 {
+        let va = a.next_f64()
+        let vb = b.next_f64()
+        if va.to_bits() != vb.to_bits() {
+            failures.push("step ${i} bit mismatch")
+        }
+        if va < 0.0 || va >= 1.0 {
+            failures.push("step ${i} out of [0, 1): ${va}")
+        }
+    }
+    let s42_a = Xorshift64Star.new(42)
+    let s42_b = Xorshift64Star.new(42)
+    let w1 = s42_a.next_u64()
+    let w2 = s42_b.next_u64()
+    if w1 != w2 || w1 == 0 { failures.push("seed 42 mismatch") }
+    assert std.text.join(failures, "; ") == ""
+}
+
+test "BoundedConsoleBuffer truncates lines and Unicode scalars" {
+    let failures: Vec<str> = []
+    let buf = BoundedConsoleBuffer.new(2, 4)
+    buf.push("log", "aéb🚀xyz")
+    buf.push("warn", "123456")
+    buf.push("error", "dropped")
+    if !buf.truncated { failures.push("expected truncated=true") }
+    if buf.lines.len() != 2 { failures.push("expected 2 lines, got ${buf.lines.len()}") }
+    if buf.lines[0] != "aéb🚀" { failures.push("unicode clip wrong: ${buf.lines[0]}") }
+    if buf.lines[1] != "[warn] 1234" { failures.push("warn prefix/clip wrong: ${buf.lines[1]}") }
+
+    let zero = BoundedConsoleBuffer.new(0, 10)
+    zero.push("log", "x")
+    if !zero.truncated || !zero.lines.is_empty() { failures.push("zero buffer failed") }
+    assert std.text.join(failures, "; ") == ""
+}
+
+priv fn mk_run_err(kind: str) -> ps.RunError {
+    ps.RunError { kind: kind.clone(), message: "detail", line: 0, column: 0, located: false, suggestions: [] }
+}
+
+test "map_run_error maps timeout, slice, memory, step, and execution kinds" {
+    let failures: Vec<str> = []
+    let slice_err = map_run_error(mk_run_err("SliceExceeded"), 5000, .Some(250), 1024, .None)
+    if slice_err != (VmError.TimedOut { timeout_ms: 250 }) { failures.push("slice err wrong") }
+    let to_err = map_run_error(mk_run_err("TimeoutExceeded"), 5000, .Some(250), 1024, .None)
+    if to_err != (VmError.TimedOut { timeout_ms: 5000 }) { failures.push("timeout err wrong") }
+    let oom_err = map_run_error(mk_run_err("MemoryLimitExceeded"), 5000, .None, 1024, .None)
+    if !(oom_err is VmError.OutOfMemory { limit_bytes: 1024, .. }) { failures.push("oom err wrong") }
+    let step_err = map_run_error(mk_run_err("StepExceeded"), 5000, .None, 1024, .Some(99))
+    if !(step_err is VmError.StepLimitExceeded { max_steps: 99, .. }) { failures.push("step err wrong") }
+    let ex_err = map_run_error(mk_run_err("ExecutionFailure"), 5000, .None, 1024, .None)
+    if !(ex_err is VmError.Execution { .. }) { failures.push("exec err wrong") }
+    assert std.text.join(failures, "; ") == ""
+}
+
+test "eval_isolated_module evaluates default exports, TS enums, param props, and namespaces" {
+    provide { std.sys.Clock.Fixed() } {
+        let failures: Vec<str> = []
+        let opts = VmEvalOptions.default()
+
+        let g1 = expect_eval_json("export default 42;", opts)
+        if g1 != "OK:42" { failures.push("value export: ${g1}") }
+
+        let g2 = expect_eval_json("export default async function() { return { ok: true, n: await Promise.resolve(7) }; }", opts)
+        if g2 != r#"OK:{"n":7,"ok":true}"# { failures.push("async fn export: ${g2}") }
+
+        let g3 = expect_eval_json("export default () => undefined;", opts)
+        if g3 != "OK:null" { failures.push("undefined export: ${g3}") }
+
+        let g4 = expect_eval_json("export default () => () => 1;", opts)
+        if !g4.starts_with("ERR:") || !g4.contains("JSON data") { failures.push("non-JSON export: ${g4}") }
+
+        let cancelled = try eval_isolated_module("export default 1;", VmEvalOptions { cancelled: true })
+        if !(cancelled is .Err(VmError.Cancelled)) { failures.push("cancelled option must fail Cancelled") }
+
+        let imp = expect_eval_json(r#"import fs from "node:fs"; export default fs;"#, opts)
+        if !imp.starts_with("ERR:") || !imp.contains("imports are not available") { failures.push("import: ${imp}") }
+
+        let ts_src = r#"
+            interface Pair<T> { a: T; b: T }
+            enum Priority { Low = 1, High }
+            const enum Tag { Ok = "ok" }
+            namespace MathExtra {
+                export const scale = 3;
+                export function combine(p: Pair<number>): number {
+                    return (p.a + p.b) * scale;
+                }
+            }
+            class Box {
+                constructor(public readonly value: number, private label: string) {}
+                summary(): string { return this.label + ":" + String(this.value); }
+            }
+            export default async function main() {
+                const b = new Box(MathExtra.combine({ a: Priority.Low, b: Priority.High }), Tag.Ok);
+                return { sum: b.value, text: b.summary(), rev: Priority[2] };
+            }
+        "#
+        let g5 = expect_eval_json(ts_src, opts)
+        if g5 != r#"OK:{"rev":"High","sum":9,"text":"ok:9"}"# {
+            failures.push("TS desugar eval: ${g5}")
+        }
+        assert std.text.join(failures, "; ") == ""
+    }
+}
+
+test "eval_isolated_module supports shadowed Object and unicode-escaped identifiers" {
+    provide { std.sys.Clock.Fixed() } {
+        let failures: Vec<str> = []
+        let opts = VmEvalOptions.default()
+
+        let g1 = expect_eval_json("const Object = null; export default 1;", opts)
+        if g1 != "OK:1" { failures.push("shadowed Object: ${g1}") }
+
+        let g2 = expect_eval_json(r#"const \u005f_cowork_ns = 41; export default \u005f_cowork_ns + 1;"#, opts)
+        if g2 != "OK:42" { failures.push("escaped __cowork_ns: ${g2}") }
+
+        let g3 = expect_eval_json(r#"export default [typeof __cw_log, typeof \u005f_cw_log, typeof __cw_rand, typeof __cw_gt];"#, opts)
+        if g3 != r#"OK:["undefined","undefined","undefined","undefined"]"# {
+            failures.push("internal wrappers leaked: ${g3}")
+        }
+        assert std.text.join(failures, "; ") == ""
+    }
+}
+
+test "eval_isolated_module supports Reflect in psychoscript 0.10.3 and accepted TS forms" {
+    provide { std.sys.Clock.Fixed() } {
+        let failures: Vec<str> = []
+        let opts = VmEvalOptions.default()
+
+        let reflect_src = r#"
+            class Box { constructor(public x: number) {} }
+            export default () => ({
+                keys: Reflect.ownKeys({ a: 1, b: 2 }),
+                got: Reflect.get({ a: 9 }, "a"),
+                has: Reflect.has({ a: 9 }, "a"),
+                applied: Reflect.apply((x, y) => x + y, null, [4, 5]),
+                built: Reflect.construct(Box, [11]).x,
+                inGlobal: globalThis.Reflect === Reflect,
+            });
+        "#
+        let gr = expect_eval_json(reflect_src, opts)
+        if gr != r#"OK:{"applied":9,"built":11,"got":9,"has":true,"inGlobal":true,"keys":["a","b"]}"# {
+            failures.push("Reflect failed: ${gr}")
+        }
+
+        let accepted: Vec<str> = [
+            "const Symbol = (x) => x; return Symbol(1);",
+            "return ((Proxy, Reflect) => Proxy + Reflect.a)(0, { a: 1 });",
+            "return [...{ *[Symbol.iterator]() { yield 1; } }][0];",
+            "class P { x = 1; static y = 2; } return new P().x;",
+            "const P = class { x = 1; }; return new P().x;",
+            "function make() { return class { x = 1; }; } const P = make(); return new P().x;",
+            "let P: any = function () {}; P = class { x = 1; }; return new P().x;",
+            "function f() { return 9; } { class f { x = 1; } return new f().x; }",
+            "class P { private x = 1; get() { return this.x; } } return new P().get();",
+            "type T = Reflect; let t: Proxy | undefined; return 1;",
+            "return { using: 1 }.using;",
+        ]
+        for body in accepted {
+            let mod_src = "export default async function run() {\n${body}\n}"
+            let got = expect_eval_json(mod_src, opts)
+            if got != "OK:1" {
+                failures.push("accepted [${body}] -> ${got}")
+            }
+        }
+        assert std.text.join(failures, "; ") == ""
+    }
+}
+
+test "eval_isolated_module supports WorkflowTraps and Seeded determinism" {
+    provide { std.sys.Clock.Fixed() } {
+        let failures: Vec<str> = []
+        let trap_script = r#"
+            export default async function main() {
+              const errors = [];
+              for (const fn of [
+                () => Date.now(),
+                () => new Date().getTime(),
+                () => Date(),
+                () => {
+                  const d = new Date(0);
+                  const Ctor = d.constructor;
+                  return new Ctor().getTime();
+                },
+                () => Math.random(),
+              ]) {
+                try { fn(); errors.push("ok"); }
+                catch (e) { errors.push(String(e.message)); }
+              }
+              return {
+                errors,
+                epochIso: new Date(0).toISOString(),
+                maxVal: Math.max(2, 9, 4),
+              };
+            }
+        "#
+        let trap_res = eval_isolated_module(trap_script, VmEvalOptions {
+            determinism: DeterminismMode.WorkflowTraps,
+        })?
+        let errs = trap_res.value.get("errors")?
+        if !(errs.at(0)?.as_str() ?? "").contains("Date.now()") { failures.push("Date.now not trapped") }
+        if !(errs.at(1)?.as_str() ?? "").contains("new Date()") { failures.push("new Date not trapped") }
+        if !(errs.at(2)?.as_str() ?? "").contains("Date()") { failures.push("Date() not trapped") }
+        if !(errs.at(3)?.as_str() ?? "").contains("new Date()") { failures.push("d.constructor() not trapped") }
+        if !(errs.at(4)?.as_str() ?? "").contains("Math.random()") { failures.push("Math.random not trapped") }
+        if (trap_res.value.get("epochIso")?.as_str() ?? "") != "1970-01-01T00:00:00.000Z" {
+            failures.push("new Date(0) failed")
+        }
+        if trap_res.value.get("maxVal")?.as_i64() != .Some(9) {
+            failures.push("Math.max failed")
+        }
+
+        let seeded_script = r#"
+            export default async function main() {
+              return {
+                now: Date.now(),
+                iso: new Date().toISOString(),
+                r1: Math.random(),
+                r2: Math.random(),
+                r3: Math.random(),
+              };
+            }
+        "#
+        let seeded_opts = VmEvalOptions {
+            determinism: DeterminismMode.Seeded { epoch_ms: 1_700_000_000_000, rng_seed: 42 },
+        }
+        let r1 = eval_isolated_module(seeded_script, seeded_opts)?
+        let r2 = eval_isolated_module(seeded_script, seeded_opts)?
+        if canonicalize_json(r1.value) != canonicalize_json(r2.value) {
+            failures.push("seeded runs diverged")
+        }
+        if r1.value.get("now")?.as_i64() != .Some(1_700_000_000_000) {
+            failures.push("seeded Date.now mismatch: ${r1.value.encode()}")
+        }
+        let js_r1 = r1.value.get("r1")?.as_f64() ?? -1.0
+        let js_r2 = r1.value.get("r2")?.as_f64() ?? -1.0
+        if js_r1 == js_r2 { failures.push("seeded RNG repeated") }
+        let ref_rng = Xorshift64Star.new(42)
+        let ref_r1 = ref_rng.next_f64()
+        let ref_r2 = ref_rng.next_f64()
+        if (js_r1 - ref_r1).abs() > 1e-15 || (js_r2 - ref_r2).abs() > 1e-15 {
+            failures.push("seeded RNG mismatch vs Xorshift64Star: ${js_r1} vs ${ref_r1}")
+        }
+
+        // Extreme epoch_ms clamps without trapping.
+        let clamped = try eval_isolated_module("export default () => typeof Date.now();", VmEvalOptions {
+            determinism: DeterminismMode.Seeded { epoch_ms: std.i64.MAX, rng_seed: 0 },
+        })
+        if clamped.is_err() { failures.push("extreme epoch_ms trapped/failed") }
+        assert std.text.join(failures, "; ") == ""
+    }
+}
+
+test "eval_isolated_module captures, formats, and truncates console output" {
+    provide { std.sys.Clock.Fixed() } {
+        let failures: Vec<str> = []
+        let fmt_script = r#"
+            export default () => {
+              console.log("n", 1, 2.5, true, null, undefined, { a: [1, "b"] }, () => 1);
+              console.info("hi");
+              console.warn("careful");
+              console.error(new TypeError("bad"));
+              console.debug("dbg");
+              let cycRejected = false;
+              try { const cyc: any = {}; cyc.self = cyc; } catch { cycRejected = true; }
+              const unserializable = { toJSON() { throw new Error("boom"); } };
+              console.log(unserializable, "after", cycRejected, Promise.resolve(1), BigInt(12), Symbol.iterator, NaN, Infinity, -0);
+              return "ok";
+            };
+        "#
+        let want: Vec<str> = [
+            r#"n 1 2.5 true null undefined {"a":[1,"b"]} undefined"#,
+            "[info] hi",
+            "[warn] careful",
+            "[error] TypeError: bad",
+            "[debug] dbg",
+            "undefined after true undefined undefined undefined null null 0",
+        ]
+        let fmt_res = try eval_isolated_module(fmt_script, VmEvalOptions.default())
+        match fmt_res {
+            .Err(e) => failures.push("fmt_script failed: ${e.message()}"),
+            .Ok(res) => {
+                if res.logs_truncated { failures.push("should not truncate 6 lines") }
+                if res.logs.len() != want.len() {
+                    failures.push("log count ${res.logs.len()} != ${want.len()}")
+                } else {
+                    for i in 0..want.len() {
+                        if res.logs[i] != want[i] {
+                            failures.push("log[${i}]: got `${res.logs[i]}`, want `${want[i]}`")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Line-count and Unicode char truncation (plus huge string beyond copy-out budget).
+        let trunc_script = r#"
+            export default () => {
+              console.log("é🚀abcd");
+              console.warn("z".repeat(20000));
+              console.log("third");
+              return 1;
+            };
+        "#
+        let trunc_res = try eval_isolated_module(trunc_script, VmEvalOptions {
+            limits: IsolateLimits {
+                max_console_logs: 2,
+                max_console_line_chars: 3,
+            },
+        })
+        match trunc_res {
+            .Err(e) => failures.push("trunc_script failed: ${e.message()}"),
+            .Ok(tres) => {
+                if !tres.logs_truncated { failures.push("expected logs_truncated=true") }
+                if tres.logs.len() != 2 { failures.push("expected 2 truncated logs") }
+                if tres.logs.len() >= 1 && tres.logs[0] != "é🚀a" { failures.push("unicode line clip wrong: ${tres.logs[0]}") }
+                if tres.logs.len() >= 2 && tres.logs[1] != "[warn] zzz" { failures.push("huge line clip wrong: ${tres.logs[1]}") }
+            }
+        }
+        assert std.text.join(failures, "; ") == ""
+    }
+}
+
+test "eval_isolated_module seals globals and freezes intrinsics without cross-run leaks" {
+    provide { std.sys.Clock.Fixed() } {
+        let failures: Vec<str> = []
+        let probe_script = r#"
+            export default () => {
+              let fnBlocked = false;
+              try { (Function as any)("return 1")(); } catch { fnBlocked = true; }
+              let arrowCtorBlocked = false;
+              try { (() => {}).constructor("return 1")(); } catch { arrowCtorBlocked = true; }
+              let protoFrozen = false;
+              try { (Object.prototype as any).polluted = 1; } catch { protoFrozen = true; }
+              let mathFrozen = false;
+              try { (Math as any).random = () => 0; } catch { mathFrozen = true; }
+              let reflectFrozen = false;
+              try { (Reflect as any).get = () => 0; } catch { reflectFrozen = true; }
+              let consoleFrozen = false;
+              try { (console as any).log = () => {}; } catch { consoleFrozen = true; }
+              return {
+                fnBlocked,
+                arrowCtorBlocked,
+                protoFrozen,
+                mathFrozen,
+                reflectFrozen,
+                consoleFrozen,
+                nullProto: Object.getPrototypeOf(globalThis) === null,
+                selfRef: globalThis.globalThis === globalThis,
+                stripped: [
+                  typeof require,
+                  typeof __ps_module,
+                  typeof URL,
+                  typeof Buffer,
+                  typeof crypto,
+                  typeof structuredClone,
+                  typeof fetch,
+                  typeof process,
+                  typeof eval,
+                  typeof Proxy,
+                  typeof setTimeout,
+                  typeof (globalThis as any).require,
+                ],
+              };
+            };
+        "#
+        let res = eval_isolated_module(probe_script, VmEvalOptions.default())?
+        let got = canonicalize_json(res.value)
+        let want = r#"{"arrowCtorBlocked":true,"consoleFrozen":true,"fnBlocked":true,"mathFrozen":true,"nullProto":true,"protoFrozen":true,"reflectFrozen":true,"selfRef":true,"stripped":["undefined","undefined","undefined","undefined","undefined","undefined","undefined","undefined","undefined","undefined","undefined","undefined"]}"#
+        if got != want { failures.push("seal mismatch:\ngot:  ${got}\nwant: ${want}") }
+
+        // Unfrozen run can mutate Object.prototype, but fresh VM does not inherit it.
+        let unfrozen = VmEvalOptions { limits: IsolateLimits { freeze_intrinsics: false } }
+        let p1 = expect_eval_json(r#"export default () => { (Object.prototype as any).x = 99; return ({} as any).x; };"#, unfrozen)
+        let p2 = expect_eval_json(r#"export default () => typeof ({} as any).x;"#, unfrozen)
+        if p1 != "OK:99" { failures.push("unfrozen mutation: ${p1}") }
+        if p2 != r#"OK:"undefined""# { failures.push("cross-run leak: ${p2}") }
+        assert std.text.join(failures, "; ") == ""
+    }
+}
+
+test "eval_isolated_module enforces heap, step, and wall-clock limits and reports unsettled promises" {
+    provide { std.sys.Clock.Live } {
+        let failures: Vec<str> = []
+
+        // Heap limit (2 MiB)
+        let oom_src = r#"
+            export default () => {
+              const chunks: string[] = [];
+              while (true) {
+                chunks.push("x".repeat(256 * 1024) + chunks.length);
+              }
+            };
+        "#
+        let oom_res = try eval_isolated_module(oom_src, VmEvalOptions {
+            limits: IsolateLimits { max_memory_bytes: 2 * 1024 * 1024, wall_clock_timeout_ms: 5_000 },
+        })
+        if !(oom_res is .Err(VmError.OutOfMemory { .. })) {
+            failures.push("expected OutOfMemory")
+        }
+        // Subsequent isolate runs cleanly.
+        let after = expect_eval_json("export default () => [1, 2, 3].reduce((a, b) => a + b, 0);", VmEvalOptions.default())
+        if after != "OK:6" { failures.push("post-OOM run failed: ${after}") }
+
+        // Deterministic instruction step limit (also works under Fixed clock).
+        let step_res = try eval_isolated_module("export default () => { while (true) {} };", VmEvalOptions {
+            limits: IsolateLimits { max_steps: .Some(5_000), wall_clock_timeout_ms: 30_000 },
+        })
+        if !(step_res is .Err(VmError.StepLimitExceeded { max_steps: 5_000, .. })) {
+            failures.push("expected StepLimitExceeded")
+        }
+
+        // Wall-clock timeout against live monotonic clock.
+        let to_res = try eval_isolated_module("export default () => { while (true) {} };", VmEvalOptions {
+            limits: IsolateLimits { wall_clock_timeout_ms: 50 },
+        })
+        if !(to_res is .Err(VmError.TimedOut { timeout_ms: 50 })) {
+            failures.push("expected TimedOut(50)")
+        }
+
+        // Unsettled promise fails fast under sync psychoscript 0.10.3 ps.run_pure.
+        let hang = expect_eval_json("await new Promise(() => {}); export default 1;", VmEvalOptions {
+            limits: IsolateLimits { wall_clock_timeout_ms: 5_000 },
+        })
+        if !hang.starts_with("ERR:") || !hang.contains("unresolved promise") {
+            failures.push("expected unresolved promise fail-fast, got: ${hang}")
+        }
+        assert std.text.join(failures, "; ") == ""
+    }
+}
+
+test "format_ps_console_arg and ps_value_to_json_str handle all ps.Value variants" {
+    let failures: Vec<str> = []
+    if format_ps_console_arg(ps.str("raw")) != "raw" { failures.push("str") }
+    if format_ps_console_arg(ps.Value.Error { name: "TypeError", message: "bad", stack: "" }) != "TypeError: bad" { failures.push("err") }
+    if format_ps_console_arg(ps.Value.Error { name: "", message: "", stack: "" }) != "Error" { failures.push("empty err") }
+    if format_ps_console_arg(ps.Value.Undefined) != "undefined" { failures.push("undef") }
+    if format_ps_console_arg(ps.Value.Function) != "undefined" { failures.push("fn") }
+    if ps_value_to_json_str(ps.Value.Undefined) is .Some(_) { failures.push("undef json") }
+    let obj = ps.Value.Object {
+        keys: ["a", "skip", "arr"],
+        values: [
+            ps.num(2.0),
+            ps.Value.Undefined,
+            ps.Value.Array { items: [ps.Value.Bool { value: true }, ps.Value.Hole, ps.num(-0.0)] },
+        ],
+    }
+    let got = ps_value_to_json_str(obj) ?? ""
+    if got != r#"{"a":2,"arr":[true,null,0]}"# { failures.push("obj json: ${got}") }
+    assert std.text.join(failures, "; ") == ""
+}

@@ -1,0 +1,436 @@
+namespace protocol.html_render
+
+priv const SAMPLE_ID: str = "hr-0123456789abcdef0123456789abcdef-html"
+
+test "validates attachment ids" {
+    assert is_valid_attachment_id(SAMPLE_ID)
+    assert !is_valid_attachment_id("../escape-html")
+    assert !is_valid_attachment_id("short-html")
+    assert !is_valid_attachment_id("hr-0123456789abcdef0123456789abcdef.png")
+    assert !is_valid_attachment_id("hr-0123456789abcdef0123456789abcdef-html/x")
+    // Boundary lengths: 15 rejected, 16 accepted, 128 accepted, 129 rejected.
+    assert !is_valid_attachment_id(std.text.repeat("a", 10).concat("-html"))
+    assert is_valid_attachment_id(std.text.repeat("a", 11).concat("-html"))
+    assert is_valid_attachment_id(std.text.repeat("a", 123).concat("-html"))
+    assert !is_valid_attachment_id(std.text.repeat("a", 124).concat("-html"))
+}
+
+test "recognizes direct and bridged tool names" {
+    assert is_html_render_tool_name("html_render")
+    assert is_html_render_tool_name("  HTML_RENDER  ")
+    assert is_html_render_tool_name("mcp__cowork__html_render")
+    assert is_html_render_tool_name("cowork_html_render")
+    assert is_html_render_tool_name("bridge__cowork_html_render")
+    assert !is_html_render_tool_name("html_preview")
+    assert !is_html_render_tool_name("other_tool")
+
+    assert is_html_preview_tool_name("html_preview")
+    assert is_html_preview_tool_name("mcp__cowork__html_preview")
+    assert is_html_preview_tool_name("cowork_html_preview")
+    assert !is_html_preview_tool_name("html_render")
+}
+
+test "extracts ref from direct string and mcp parts" {
+    let raw = r#"{"htmlRender":{"attachmentId":""#
+        .concat(SAMPLE_ID)
+        .concat(r#"","title":"Revenue","height":420,"heights":[[728,420],[360,610]]},"message":"Shown"}"#)
+    let payload = std.json.Value.parse(raw)?
+    let .Some(r1) = extract_html_render_ref("html_render", .Some(payload.clone())) else {
+        assert false
+        return
+    }
+    assert r1.attachment_id == SAMPLE_ID
+    assert r1.title == "Revenue"
+    assert r1.height == 420
+    assert r1.heights == .Some([
+        MeasuredHeight { width: 360, height: 610 },
+        MeasuredHeight { width: 728, height: 420 },
+    ])
+
+    let encoded = payload.encode()
+    let .Some(r2) = extract_html_render_ref(
+        "mcp__cowork__html_render",
+        .Some(std.json.Value.Str { value: encoded.clone() }),
+    ) else {
+        assert false
+        return
+    }
+    assert r2 == r1
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.key("type")
+    w.str("text")
+    w.key("text")
+    w.str(encoded)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    let wrapped = std.json.Value.parse(w.finish())?
+    let .Some(r3) = extract_html_render_ref("cowork__html_render", .Some(wrapped)) else {
+        assert false
+        return
+    }
+    assert r3 == r1
+
+    assert extract_html_render_ref("other_tool", .Some(payload)) is .None
+    assert extract_html_render_ref("html_render", .None) is .None
+}
+
+test "extract validates wrappers, depth, clamping, and height dedup" {
+    let inner = r#"{"structuredContent":{"htmlRender":{"attachmentId":""#
+        .concat(SAMPLE_ID)
+        .concat(r#"","title":"  Hi café  ","height":9999.4,"heights":[[0,100],[500,300],[500,999],[300,600],[10001,100],[400,20001],[400,12.5]]}}}"#)
+    let .Some(r) = extract_html_render_ref("html_render", .Some(std.json.Value.parse(inner)?)) else {
+        assert false
+        return
+    }
+    assert r.title == "Hi café"
+    assert r.height == HTML_RENDER_MAX_HEIGHT
+    // Stable sort keeps the first entry for duplicate width 500; invalid entries are dropped.
+    assert r.heights == .Some([
+        MeasuredHeight { width: 300, height: 600 },
+        MeasuredHeight { width: 500, height: 300 },
+    ])
+
+    let leaf = r#"{"htmlRender":{"attachmentId":""#.concat(SAMPLE_ID).concat(r#"","title":"T","height":10}}"#)
+    // Depth 3 succeeds; depth 4 is rejected.
+    let d3 = r#"{"result":{"output":{"result":"#.concat(leaf).concat("}}}")
+    let .Some(rd3) = extract_html_render_ref("html_render", .Some(std.json.Value.parse(d3)?)) else {
+        assert false
+        return
+    }
+    assert rd3.height == HTML_RENDER_MIN_HEIGHT
+    let d4 = r#"{"result":{"output":{"result":{"output":"#.concat(leaf).concat("}}}}")
+    assert extract_html_render_ref("html_render", .Some(std.json.Value.parse(d4)?)) is .None
+
+    // Title character count checks Unicode scalars (200 accepted, 201 rejected).
+    let ok_title = std.text.repeat("é", 200)
+    let ok_json = r#"{"htmlRender":{"attachmentId":""#.concat(SAMPLE_ID).concat(r#"","title":""#).concat(ok_title).concat(r#"","height":200}}"#)
+    assert extract_html_render_ref("html_render", .Some(std.json.Value.parse(ok_json)?)) is .Some(_)
+    let long_title = std.text.repeat("é", 201)
+    let bad_json = r#"{"htmlRender":{"attachmentId":""#.concat(SAMPLE_ID).concat(r#"","title":""#).concat(long_title).concat(r#"","height":200}}"#)
+    assert extract_html_render_ref("html_render", .Some(std.json.Value.parse(bad_json)?)) is .None
+}
+
+test "wire json roundtrips HtmlRenderRef and matches camelCase schema" {
+    let r = HtmlRenderRef {
+        attachment_id: SAMPLE_ID,
+        title: "Revenue",
+        height: 420,
+        heights: .Some([MeasuredHeight { width: 360, height: 610 }]),
+    }
+    let encoded = wire.encode<HtmlRenderRef>(r)
+    assert encoded == r#"{"attachmentId":"hr-0123456789abcdef0123456789abcdef-html","title":"Revenue","height":420,"heights":[[360,610]]}"#
+    assert wire.parse<HtmlRenderRef>(encoded)? == r
+
+    let minimal = HtmlRenderRef { attachment_id: SAMPLE_ID, title: "T", height: 200 }
+    let min_encoded = wire.encode<HtmlRenderRef>(minimal)
+    assert !min_encoded.contains("heights")
+    assert wire.parse<HtmlRenderRef>(min_encoded)? == minimal
+
+    let null_heights = r#"{"attachmentId":""#.concat(SAMPLE_ID).concat(r#"","title":"T","height":200,"heights":null}"#)
+    assert wire.parse<HtmlRenderRef>(null_heights)? == minimal
+
+    let unknown = try {
+        let _ = wire.parse<HtmlRenderRef>(r#"{"attachmentId":"x","title":"T","height":200,"extra":1}"#)?
+        ""
+    } catch {
+        wire.Invalid { path, .. } => path
+        std.json.Bad { .. } => "bad"
+    }
+    assert unknown == ".extra"
+}
+
+test "height follower locks on oscillation and ignores non-finite values" {
+    let f = HeightFollower.new()
+    assert f.record(300.0, 0.0) == 300.0
+    assert f.record(std.f32.NAN, 0.05) == 300.0
+    assert f.record(std.f32.INFINITY, 0.06) == 300.0
+    assert f.record(400.0, 0.1) == 400.0
+    assert f.record(300.0, 0.2) == 300.0
+    assert f.record(400.0, 0.3) == 400.0
+    assert f.record(300.0, 0.4) == 300.0
+    assert f.record(400.0, 0.5) == 400.0
+    assert f.record(250.0, 2.0) == 400.0
+    assert f.record(std.f32.NAN, 3.0) == 400.0
+}
+
+test "rejects viewport height units but ignores comments and urls" {
+    assert find_viewport_height_unit("<style>body { min-height: 100vh; }</style>") == .Some("100vh")
+    assert find_viewport_height_unit(r#"<div style="height: 50dvh"></div>"#) == .Some("50dvh")
+    assert find_viewport_height_unit(r#"<div style="height: 50&#x76;h"></div>"#) == .Some("50vh")
+    assert find_viewport_height_unit("<script>el.style.height = '80svh';</script>") == .Some("80svh")
+    assert find_viewport_height_unit("<!-- 100vh --><p>100vh text</p>") is .None
+    assert find_viewport_height_unit(
+        "<style>/* 100vh */ .a { content: '100vh'; background: url(https://x/100vh.png); height: 320px; }</style>"
+    ) is .None
+    assert find_viewport_height_unit(
+        "<script>// 100vh\nconst u = 'https://cdn.example/100vh.js';</script>"
+    ) is .None
+    // Leading '+' is not a valid HTML5 numeric character reference.
+    assert find_viewport_height_unit(r#"<div style="height: 50&#+118;h"></div>"#) is .None
+}
+
+test "injects bootstrap inside real head not comment or attribute" {
+    let html = "<!doctype html><!-- <head> --><html><head><title>Hi</title></head><body>ok</body></html>"
+    let out = inject_bootstrap(html)
+    let comment_pos = out.find("<!-- <head> -->")?
+    let real_head = out.find("<html><head>")?
+    let theme_pos = out.find(r#"id="cowork-theme""#)?
+    assert theme_pos > real_head && real_head > comment_pos
+    assert out.contains(r#"meta charset="utf-8""#)
+    assert out.contains(r#"name="viewport""#)
+    assert !BOOTSTRAP_JS.contains("</script>")
+    assert escape_script_tag() == "<script>${HTML_RENDER_ESCAPE_JS}</script>"
+
+    // Quoted attributes containing tag-like text must not hijack injection or blanking.
+    let attr_html = r#"<!doctype html><html data-x="<head>"><body><div title="<script>"></div></body></html>"#
+    let attr_out = inject_bootstrap(attr_html)
+    let html_end = attr_out.find(r#"data-x="<head>">"#)? + 16
+    assert attr_out[html_end..].starts_with("<head>")
+}
+
+test "injects bootstrap fallback locations and respects existing meta tags" {
+    let with_meta = r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"></head></html>"#
+    let out = inject_bootstrap(with_meta)
+    assert out.count("charset") == 1
+    assert out.count("viewport") == 1
+
+    let doctype_only = "<!DOCTYPE html><p>hi</p>"
+    assert inject_bootstrap(doctype_only).starts_with("<!DOCTYPE html><head>")
+
+    let bare = "<p>hi</p>"
+    assert inject_bootstrap(bare).starts_with("<!doctype html><head>")
+}
+
+test "frame height picks taller neighbor and clamps" {
+    let r = HtmlRenderRef {
+        attachment_id: SAMPLE_ID,
+        title: "T",
+        height: 300,
+        heights: .Some([
+            MeasuredHeight { width: 360, height: 600 },
+            MeasuredHeight { width: 728, height: 350 },
+            MeasuredHeight { width: 1000, height: 300 },
+        ]),
+    }
+    assert frame_height(r, 728.0, .None) == 350.0
+    assert frame_height(r, 500.0, .None) == 600.0
+    assert frame_height(r, 200.0, .None) == 600.0
+    assert frame_height(r, 1200.0, .None) == 300.0
+    assert frame_height(r, 500.0, .Some(2500.0)) == 2500.0
+    assert frame_height(r, 500.0, .Some(10.0)) == 80.0
+    assert frame_height(r, 500.0, .Some(std.f32.NAN)) == 600.0
+}
+
+test "starts with html document checks doctype or html" {
+    assert starts_with_html_document("<!DOCTYPE html><html></html>")
+    assert starts_with_html_document("\u{feff}  <!doctype html >")
+    assert starts_with_html_document(r#"  <html lang="en"></html>"#)
+    assert starts_with_html_document("\u{00a0}<html>")
+    assert !starts_with_html_document("<div>fragment</div>")
+    assert !starts_with_html_document("<htmlx>")
+}
+
+test "handles multibyte utf8 at charset boundary and unclosed quotes" {
+    let prefix = r#"<html><p data-x=""#
+    let pad = std.text.repeat("a", 4095 - prefix.len())
+    let html = "${prefix}${pad}é\"></p></html>"
+    assert !html.is_char_boundary(4096)
+    let out = inject_bootstrap(html)
+    assert out.contains(r#"meta charset="utf-8""#)
+
+    assert find_viewport_height_unit("<script>const s = \"café</script>") is .None
+    assert find_viewport_height_unit("<script>const s = \"100vh café</script>") == .Some("100vh")
+    assert find_viewport_height_unit("<script>const s = \"café\\\"</script>") is .None
+    assert find_viewport_height_unit("<script>const s = \"\\</script>") is .None
+}
+
+test "rejects css escaped viewport height units and handles utf8" {
+    assert find_viewport_height_unit(r"<style>body { height: 100\76 h; }</style>") == .Some("100vh")
+    assert find_viewport_height_unit(r#"<div style="min-height: 100\76 h"></div>"#) == .Some("100vh")
+    assert find_viewport_height_unit(r#"<div style="min-height: 100&#x5c;76 h"></div>"#) == .Some("100vh")
+    assert find_viewport_height_unit("<style>body { height: 100\\76\r\nh; }</style>") == .Some("100vh")
+    assert find_viewport_height_unit(r"<style>body { height: 100\000076h; }</style>") == .Some("100vh")
+    assert find_viewport_height_unit(r"<style>body { height: 100\vh; }</style>") == .Some("100vh")
+    assert find_viewport_height_unit("<style>.\\\"x { height: 100\\76 h; }</style>") == .Some("100vh")
+    assert find_viewport_height_unit(
+        "<style>/* 100\\76 h */ .café { content: \"100\\76 h\"; background: url(data:image/svg+xml,100\\76 h); }</style>"
+    ) is .None
+    assert find_viewport_height_unit(
+        r"<style>body { height: 100\0 h; width: 100\d800 h; max-width: 100\110000 h; }</style>"
+    ) is .None
+    assert find_viewport_height_unit("<style>body { height: 100/*x*/vh; }</style>") is .None
+    assert find_viewport_height_unit("<style>.café\\é { content: \"\\é\"; } \\</style>") is .None
+    assert decode_css_escapes(r"\0 \d800 \110000 ") == "\u{FFFD}\u{FFFD}\u{FFFD}"
+    assert decode_css_escapes("a\\\nb\\\r\nc") == "abc"
+    assert decode_css_escapes(r"100\76  h") == "100v h"
+    assert decode_css_escapes("café\\é\\") == "caféé"
+}
+
+test "extract covers parts wrapper, fallthrough, rounding, and heights cap" {
+    let inner = r#"{"htmlRender":{"attachmentId":""#.concat(SAMPLE_ID).concat(r#"","title":"T","height":419.5}}"#)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("htmlRender")
+    w.str("not-an-object")
+    w.key("parts")
+    w.begin_array()
+    w.begin_object()
+    w.key("text")
+    w.str("plain prose")
+    w.end_object()
+    w.begin_object()
+    w.key("text")
+    w.str(inner)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    let .Some(r) = extract_html_render_ref("html_render", .Some(std.json.Value.parse(w.finish())?)) else {
+        assert false
+        return
+    }
+    assert r.height == 420 && r.heights is .None
+
+    // Unicode whitespace-only title is rejected; huge finite heights clamp to 2000; negative clamps to 80.
+    let ws_title = "{\"htmlRender\":{\"attachmentId\":\"${SAMPLE_ID}\",\"title\":\"\\u2003\",\"height\":200}}"
+    assert extract_html_render_ref("html_render", .Some(std.json.Value.parse(ws_title)?)) is .None
+    let huge = "{\"htmlRender\":{\"attachmentId\":\"${SAMPLE_ID}\",\"title\":\"T\",\"height\":1e30}}"
+    let .Some(rh) = extract_html_render_ref("html_render", .Some(std.json.Value.parse(huge)?)) else {
+        assert false
+        return
+    }
+    assert rh.height == HTML_RENDER_MAX_HEIGHT
+    let neg = "{\"htmlRender\":{\"attachmentId\":\"${SAMPLE_ID}\",\"title\":\"T\",\"height\":-100}}"
+    let .Some(rn) = extract_html_render_ref("html_render", .Some(std.json.Value.parse(neg)?)) else {
+        assert false
+        return
+    }
+    assert rn.height == HTML_RENDER_MIN_HEIGHT
+    let all_bad = "{\"htmlRender\":{\"attachmentId\":\"${SAMPLE_ID}\",\"title\":\"T\",\"height\":200,\"heights\":[[0,0],[-1,100],[100]]}}"
+    let .Some(rb) = extract_html_render_ref("html_render", .Some(std.json.Value.parse(all_bad)?)) else {
+        assert false
+        return
+    }
+    assert rb.heights is .None
+
+    // First 24 raw entries are scanned before filtering (matches Rust take(HTML_RENDER_MAX_HEIGHTS)).
+    let hw = std.json.Writer.new()
+    hw.begin_object()
+    hw.key("htmlRender")
+    hw.begin_object()
+    hw.key("attachmentId")
+    hw.str(SAMPLE_ID)
+    hw.key("title")
+    hw.str("T")
+    hw.key("height")
+    hw.u64(200)
+    hw.key("heights")
+    hw.begin_array()
+    for _ in 0..24 {
+        hw.null()
+    }
+    hw.begin_array()
+    hw.u64(500)
+    hw.u64(300)
+    hw.end_array()
+    hw.end_array()
+    hw.end_object()
+    hw.end_object()
+    let .Some(rcap) = extract_html_render_ref("html_render", .Some(std.json.Value.parse(hw.finish())?)) else {
+        assert false
+        return
+    }
+    assert rcap.heights is .None
+}
+
+priv fn bad_ref_path(raw: str) -> str {
+    try {
+        let _ = wire.parse<HtmlRenderRef>(raw)?
+        ""
+    } catch {
+        wire.Invalid { path, .. } => path
+        std.json.Bad { .. } => "bad"
+    }
+}
+
+test "wire json validates HtmlRenderRef bounds, schema, and hashing" {
+    assert bad_ref_path(r#"{"attachmentId":"x","title":"T","height":4294967296}"#) == ".height"
+    assert bad_ref_path(r#"{"attachmentId":"x","title":"T","height":-1}"#) == ".height"
+    assert bad_ref_path(r#"{"attachmentId":"x","title":"T","height":12.5}"#) == ".height"
+    assert bad_ref_path(r#"{"attachmentId":"x","title":"T","height":100,"heights":"bad"}"#) == ".heights"
+    assert bad_ref_path(r#"{"attachmentId":"x","title":"T","height":100,"heights":[[100]]}"#) == ".heights[0]"
+    assert bad_ref_path(r#"{"attachmentId":"x","title":"T","height":100,"heights":[[100,4294967296]]}"#) == ".heights[0][1]"
+
+    let empty = wire.parse<HtmlRenderRef>(r#"{"attachmentId":"x","title":"T","height":100,"heights":[]}"#)?
+    assert empty.heights == .Some([])
+
+    let schema = wire.schema<HtmlRenderRef>()
+    assert schema.get("type")?.as_str() == .Some("object")
+    assert schema.get("additionalProperties")?.as_bool() == .Some(false)
+
+    let seen: Set<HtmlRenderRef> = Set.new<HtmlRenderRef>()
+    assert seen.insert(empty.clone())
+    assert !seen.insert(empty)
+}
+
+test "height follower ignores small jitter, stale flips, and initial non-finite" {
+    let f = HeightFollower.new()
+    assert f.record(std.f32.NAN, 0.0) == 80.0
+    assert f.record(std.f32.NEG_INFINITY, 0.0) == 80.0
+    assert f.record(199.1, 1.0) == 200.0
+    assert f.record(300.0, 2.0) == 300.0
+    // Spread more than 1s apart so the oscillation counter never hits 4.
+    assert f.record(200.0, 3.5) == 200.0
+    assert f.record(300.0, 5.0) == 300.0
+    assert f.record(200.0, 6.5) == 200.0
+    assert f.record(300.0, 8.0) == 300.0
+    assert f.record(150.0, 9.5) == 150.0
+    assert f.record(99999.0, 10.0) == 20000.0
+}
+
+test "scans all viewport height units, boundaries, entities, and raw tags" {
+    let units: [str; 12] = ["vh", "vb", "svh", "lvh", "dvh", "svb", "lvb", "dvb", "vmax", "svmax", "lvmax", "dvmax"]
+    for u in units {
+        assert find_viewport_height_unit("<style>a{h:12${u}}</style>") == .Some("12${u}")
+    }
+    assert find_viewport_height_unit("<style>a{h:.5VH;m:-10px}</style>") == .Some(".5VH")
+    assert find_viewport_height_unit("<style>a{m:-100vh}</style>") == .Some("100vh")
+    assert find_viewport_height_unit("<style>a{c:var(--x100vh);n:100vh-foo;x:#100vh}</style>") is .None
+    assert find_viewport_height_unit("<div data-x=\">\" style=height:75vh></div>") == .Some("75vh")
+    assert find_viewport_height_unit("<!--> <style>a{h:10vh}</style>") == .Some("10vh")
+    assert find_viewport_height_unit("<!---> <style>a{h:10vh}</style>") == .Some("10vh")
+    assert find_viewport_height_unit("<!-- a --!><style>a{h:10vh}</style>") == .Some("10vh")
+    assert find_viewport_height_unit("<script>const x = `50vh`;</script>") == .Some("50vh")
+    assert find_viewport_height_unit("<script>const x = '/100vh ?100vh &100vh =100vh +100vh url(100vh)';</script>") is .None
+    assert find_viewport_height_unit("<script>const x = 'data:text/plain,100vh';</script>") is .None
+    assert decode_basic_entities("&amp;&lt;&gt;&quot;&apos;&nbsp;&#118;&#X68;&#xd800;&#x110000;&unknown;&&&") == "&<>\"' vh&#xd800;&#x110000;&unknown;&&&"
+}
+
+test "inject bootstrap handles bom, head attributes, meta in attributes, and raw elements" {
+    let bom = "\u{feff}<!doctype html><p>x</p>"
+    assert inject_bootstrap(bom).starts_with("\u{feff}<!doctype html><head>")
+
+    let head_attr = r#"<head data-x=">"><title><script></title></head>"#
+    let out = inject_bootstrap(head_attr)
+    assert out.starts_with(r#"<head data-x=">"><meta charset="utf-8">"#)
+
+    let fake_meta = r#"<html><head><div title='<meta charset="utf-8"><meta name="viewport">'></div></head></html>"#
+    let fake_out = inject_bootstrap(fake_meta)
+    assert fake_out.starts_with(r#"<html><head><meta charset="utf-8"><meta name="viewport""#)
+
+    let http_equiv = r#"<head><META HTTP-EQUIV="Content-Type" CONTENT="text/html; CHARSET=utf-8"><meta name=viewport content="width=device-width"></head>"#
+    let he_out = inject_bootstrap(http_equiv)
+    assert !he_out.contains(r#"<meta charset="utf-8">"#)
+    assert he_out.count("viewport") == 1
+
+    let pt = "<plaintext><head></head>"
+    assert inject_bootstrap(pt).starts_with("<!doctype html><head>")
+
+    assert HTML_RENDER_MEASURE_WIDTHS.len() == 9
+    assert HTML_RENDER_MEASURE_WIDTHS[0] == 320 && HTML_RENDER_MEASURE_WIDTHS[8] == 1144
+}

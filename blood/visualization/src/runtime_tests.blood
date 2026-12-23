@@ -1,0 +1,1034 @@
+/// Unit and integration tests for `visualization` GenUI sandboxed runtime.
+///
+/// Ported from `crates/cowork-visualization/src/runtime.rs` (12 tests) and the runtime-level
+/// tests in `crates/cowork-visualization/src/lib.rs` (9 tests), plus additional Blood contract
+/// tests (width clamping, `has_visible_content`, `RunawayGuard`, FIFO SVG cache eviction,
+/// `SvgRasterizer.Unavailable`, and `MAX_GENUI_*` limits).
+///
+/// Pixel-level SVG rendering assertions remain behind the [[SvgRasterizer]] service boundary;
+/// `SvgRasterizer.RuntimeTestStub` returns zeroed `width * height * 4` RGBA buffers matching the
+/// validated viewport dimensions produced by the full `validate_svg` sanitizer.
+/// Deterministic functional tests provide `std.sys.Clock.Fixed()` so unoptimized `-O0`
+/// parallel test runs do not flake against the 100 ms `TIME_LIMIT_MS` budget under CPU load;
+/// timeout and live-clock smoke tests (`harden`, `bake sale`, `sandbox`, `replaceAll`,
+/// `has_visible_content`) provide `std.sys.Clock.Live`.
+namespace visualization
+
+priv layer SvgRasterizer.RuntimeTestStub: SvgRasterizer {
+    fn rasterize_validated(doc: ValidatedSvg) -> RenderedSvg fails { SvgError } {
+        let byte_len = doc.width.to_u64() * doc.height.to_u64() * 4
+        let rgba = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(byte_len))
+        RenderedSvg { width: doc.width, height: doc.height, rgba }
+    }
+
+    fn rasterize_with_fonts(svg_source: str, faces: [EmbeddedFontFace]) -> Option<RenderedSvg> {
+        let _ = svg_source.len()
+        let _ = faces.len()
+        .None
+    }
+}
+
+fn find_element(node: protocol.genui.UiNode, target_tag: str) -> Option<protocol.genui.UiNode> {
+    match node {
+        .Element { tag, children, .. } => {
+            if tag == target_tag {
+                return .Some(node.clone())
+            }
+            for i in 0..children.len() {
+                if find_element(children[i], target_tag) is .Some(hit) {
+                    return .Some(hit)
+                }
+            }
+            .None
+        }
+        .Fragment { children } => {
+            for i in 0..children.len() {
+                if find_element(children[i], target_tag) is .Some(hit) {
+                    return .Some(hit)
+                }
+            }
+            .None
+        }
+        .Text { .. } => .None
+    }
+}
+
+fn collect_plain_text(node: protocol.genui.UiNode, mut out: std.text.Builder) {
+    match node {
+        .Text { text } => out.push_str(text)
+        .Fragment { children } | .Element { children, .. } => {
+            for i in 0..children.len() {
+                collect_plain_text(children[i], mut out)
+            }
+        }
+    }
+}
+
+fn text_of(node: protocol.genui.UiNode) -> str {
+    let out = std.text.Builder.new()
+    collect_plain_text(node, mut out)
+    out.finish()
+}
+
+fn collect_joined_text(node: protocol.genui.UiNode, mut out: Vec<str>) {
+    match node {
+        .Text { text } => out.push(text.clone())
+        .Element { props, children, .. } => {
+            if props.get_view("value") is .Some(v) {
+                if v.as_str() is .Some(s) {
+                    out.push("val:${s}")
+                }
+            }
+            if props.get_view("label") is .Some(v) {
+                if v.as_str() is .Some(s) {
+                    out.push("lbl:${s}")
+                }
+            }
+            for i in 0..children.len() {
+                collect_joined_text(children[i], mut out)
+            }
+        }
+        .Fragment { children } => {
+            for i in 0..children.len() {
+                collect_joined_text(children[i], mut out)
+            }
+        }
+    }
+}
+
+fn joined_text(node: protocol.genui.UiNode) -> str {
+    let parts: Vec<str> = []
+    collect_joined_text(node, mut parts)
+    std.text.join(parts, " ")
+}
+
+fn find_handlers(node: protocol.genui.UiNode, tag_match: str, event_name: str, mut out: Vec<str>) {
+    match node {
+        .Element { tag, handlers, children, .. } => {
+            if protocol.genui.canonical_tag(tag) == tag_match {
+                if handlers.get_cloned(event_name) is .Some(id) {
+                    out.push(id)
+                }
+            }
+            for i in 0..children.len() {
+                find_handlers(children[i], tag_match, event_name, mut out)
+            }
+        }
+        .Fragment { children } => {
+            for i in 0..children.len() {
+                find_handlers(children[i], tag_match, event_name, mut out)
+            }
+        }
+        .Text { .. } => {}
+    }
+}
+
+fn eval_event(src: str, event: Option<protocol.genui.UiEvent>) -> protocol.genui.UiNode needs { std.sys.Clock, SvgRasterizer } fails { js_compile.CompileError, RuntimeError } {
+    let program = js_compile.compile_ui(src, true)?
+    let res = evaluate(
+        program,
+        protocol.genui.UiStateSnapshot.new(),
+        protocol.genui.UiTheme.light_default(),
+        480.0,
+        event,
+    )?
+    res.tree
+}
+
+fn check_js_cases(cases: Vec<(str, str)>) -> str needs { std.sys.Clock, SvgRasterizer } {
+    let failures: Vec<str> = []
+    for i in 0..cases.len() {
+        let (expr, want) = cases[i]
+        let src = "<Text>{${expr}}</Text>"
+        let got = try { text_of(eval_event(src, .None)?) } catch {
+            js_compile.CompileError { message } => "<compile err: ${message}>"
+            RuntimeError { message } => "<runtime err: ${message}>"
+        }
+        if got != want {
+            failures.push("${expr}: got ${got}, want ${want}")
+        }
+    }
+    std.text.join(failures, "; ")
+}
+
+fn prop_json(node: protocol.genui.UiNode, key: str) -> str {
+    match node {
+        .Element { props, .. } => match props.get_view(key) {
+            .Some(v) => v.encode()
+            .None => "<missing>"
+        }
+        _ => "<not-element>"
+    }
+}
+
+fn json_val(raw: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(raw)?
+}
+
+// ---------------------------------------------------------------------------
+// Tests ported from crates/cowork-visualization/src/runtime.rs
+// ---------------------------------------------------------------------------
+
+test "harden neutralizes async generator function constructor" {
+    provide { std.sys.Clock.Live, SvgRasterizer.RuntimeTestStub } {
+        let src = "const t1 = typeof Object.getPrototypeOf(async function*(){}).constructor;\nconst t2 = typeof (async function*(){}).constructor;\n<Text>{t1}:{t2}</Text>"
+        let tree = eval_event(src, .None)?
+        assert text_of(tree) == "undefined:undefined"
+    }
+}
+
+test "table composite cycles sort and forwards row onClick" {
+    provide { std.sys.Clock.Fixed(), SvgRasterizer.RuntimeTestStub } {
+        let src = r#"const [picked, setPicked] = useState('none')
+const rows = [
+  { name: 'Beta', score: 20, onClick: (r) => setPicked('row:' + r.name) },
+  { name: 'Alpha', score: 10, onClick: (r) => setPicked('row:' + r.name) },
+]
+<Stack>
+  <Table columns={['name', 'score']} rows={rows} sortable />
+  <Text>{picked}</Text>
+</Stack>
+"#
+        let program = js_compile.compile_ui(src, true)?
+        let theme = protocol.genui.UiTheme.light_default()
+        let first = evaluate(program, protocol.genui.UiStateSnapshot.new(), theme, 720.0, .None)?
+        let .Some(table0) = find_element(first.tree, "Table") else { assert false; return }
+        let protocol.genui.UiNode.Element { handlers, .. } = table0 else { assert false; return }
+        let on_sort = handlers.get_cloned("onSort") ?? ""
+        let on_row_click = handlers.get_cloned("onRowClick") ?? ""
+        assert on_sort != "" && on_row_click != ""
+
+        let asc = evaluate(
+            program,
+            first.state,
+            theme,
+            720.0,
+            .Some(protocol.genui.UiEvent { handler: on_sort.clone(), payload: std.json.Value.Str { value: "score" } }),
+        )?
+        let .Some(t_asc) = find_element(asc.tree, "Table") else { assert false; return }
+        assert prop_json(t_asc, "sortKey") == r#""score""#
+        assert prop_json(t_asc, "sortDir") == r#""asc""#
+
+        let desc = evaluate(
+            program,
+            asc.state,
+            theme,
+            720.0,
+            .Some(protocol.genui.UiEvent { handler: on_sort.clone(), payload: std.json.Value.Str { value: "score" } }),
+        )?
+        let .Some(t_desc) = find_element(desc.tree, "Table") else { assert false; return }
+        assert prop_json(t_desc, "sortDir") == r#""desc""#
+
+        let cleared = evaluate(
+            program,
+            desc.state,
+            theme,
+            720.0,
+            .Some(protocol.genui.UiEvent { handler: on_sort, payload: std.json.Value.Str { value: "score" } }),
+        )?
+        let .Some(t_clr) = find_element(cleared.tree, "Table") else { assert false; return }
+        assert prop_json(t_clr, "sortKey") == "null"
+
+        let clicked = evaluate(
+            program,
+            cleared.state,
+            theme,
+            720.0,
+            .Some(protocol.genui.UiEvent { handler: on_row_click, payload: std.json.Value.from_u64(1) }),
+        )?
+        assert text_of(clicked.tree).contains("row:Alpha")
+    }
+}
+
+test "tabs collect inactive images and hide default label" {
+    provide { std.sys.Clock.Fixed(), SvgRasterizer.RuntimeTestStub } {
+        let src = r#"<Tabs defaultValue="a">
+  <Tab label="A" value="a"><Image src="a.png" /></Tab>
+  <Tab label="B" value="b"><Image src="b.png" /><Image src="c.png" /></Tab>
+</Tabs>
+"#
+        let tree = eval_event(src, .None)?
+        let .Some(stack) = find_element(tree, "Stack") else { assert false; return }
+        assert prop_json(stack, "preloadImages") == r#"["b.png","c.png"]"#
+        let .Some(seg) = find_element(tree, "Segmented") else { assert false; return }
+        assert prop_json(seg, "hideLabel") == "true"
+    }
+}
+
+test "select and chips composites support uncontrolled state" {
+    provide { std.sys.Clock.Fixed(), SvgRasterizer.RuntimeTestStub } {
+        let src = r#"<Stack>
+  <Select options={['one', 'two']} defaultValue="one" />
+  <Chips options={['a', 'b', 'c']} defaultValue={['a']} />
+  <Chips options={['x', 'y']} defaultValue="x" />
+</Stack>
+"#
+        let program = js_compile.compile_ui(src, true)?
+        let theme = protocol.genui.UiTheme.light_default()
+        let eval0 = evaluate(program, protocol.genui.UiStateSnapshot.new(), theme, 720.0, .None)?
+        let protocol.genui.UiNode.Element { children, .. } = eval0.tree else { assert false; return }
+        let protocol.genui.UiNode.Element { handlers: h0, .. } = children[0] else { assert false; return }
+        let protocol.genui.UiNode.Element { props: p1, handlers: h1, .. } = children[1] else { assert false; return }
+        assert p1.get_view("multiple") == .Some(std.json.Value.Bool { value: true })
+        assert prop_json(children[2], "multiple") == "false"
+        let sel_h = h0.get_cloned("onChange") ?? ""
+        let chips_h = h1.get_cloned("onChange") ?? ""
+
+        let after_sel = evaluate(
+            program,
+            eval0.state,
+            theme,
+            720.0,
+            .Some(protocol.genui.UiEvent { handler: sel_h, payload: std.json.Value.Str { value: "two" } }),
+        )?
+        let after_chips = evaluate(
+            program,
+            after_sel.state,
+            theme,
+            720.0,
+            .Some(protocol.genui.UiEvent { handler: chips_h, payload: json_val(r#"["a","c"]"#)? }),
+        )?
+        let .Some(sel_el) = find_element(after_chips.tree, "Select") else { assert false; return }
+        assert prop_json(sel_el, "value") == r#""two""#
+        let .Some(chips_el) = find_element(after_chips.tree, "Chips") else { assert false; return }
+        assert prop_json(chips_el, "value") == r#"["a","c"]"#
+    }
+}
+
+test "extended composites work and JS Math is not shadowed" {
+    provide { std.sys.Clock.Fixed(), SvgRasterizer.RuntimeTestStub } {
+        let src = r#"const m = Math.round(3.7)
+<Stack>
+  <Text>{'math:' + m}</Text>
+  <Formula code="E = mc^2" />
+  <Card title="Foldable" collapsible defaultOpen={false}><Text>Hidden</Text></Card>
+  <RadioGroup options={['a', 'b']} defaultValue="a" />
+  <RangeSlider min={0} max={100} defaultValue={[10, 80]} />
+  <Rating defaultValue={3} />
+  <DatePicker defaultValue="2026-12-20" />
+  <Calendar defaultValue="2026-12-20" />
+  <Steps items={['One', 'Two', 'Three']} defaultCurrent={1} />
+  <Accordion items={[{ id: 's1', title: 'S1', content: 'Body 1', defaultOpen: true }, { id: 's2', title: 'S2', content: 'Body 2' }]} />
+  <Tree items={[{ id: 'root', label: 'src', children: [{ id: 'f1', label: 'main.rs' }] }]} />
+  <Table columns={['name']} rows={[{ name: 'A' }, { name: 'B' }]} searchable pageSize={1} />
+</Stack>
+"#
+        let tree = eval_event(src, .None)?
+        assert text_of(tree).contains("math:4")
+        assert find_element(tree, "Math") is .Some(_)
+        let .Some(card) = find_element(tree, "Card") else { assert false; return }
+        assert prop_json(card, "open") == "false"
+        assert prop_json(card, "collapsible") == "true"
+        let .Some(cal) = find_element(tree, "Calendar") else { assert false; return }
+        assert prop_json(cal, "inline") == "true"
+        let .Some(dp) = find_element(tree, "DatePicker") else { assert false; return }
+        assert prop_json(dp, "inline") == "false"
+        assert prop_json(dp, "viewMonth") == r#""2026-12""#
+        let .Some(tbl) = find_element(tree, "Table") else { assert false; return }
+        let protocol.genui.UiNode.Element { handlers, .. } = tbl else { assert false; return }
+        assert handlers.contains("onSearch") && handlers.contains("onPage")
+    }
+}
+
+test "stripped globals are undefined and Reflect is frozen" {
+    provide { std.sys.Clock.Fixed(), SvgRasterizer.RuntimeTestStub } {
+        let src = r#"<Text>{[
+  typeof crypto,
+  typeof TextEncoder,
+  typeof TextDecoder,
+  typeof require,
+  typeof __ps_module,
+  typeof URL,
+  typeof URLSearchParams,
+  typeof Headers,
+  typeof Buffer,
+  typeof atob,
+  typeof btoa,
+  typeof globalThis,
+].join(",")}</Text>"#
+        let expected_list: Vec<str> = []
+        for _ in 0..12 { expected_list.push("undefined") }
+        assert text_of(eval_event(src, .None)?) == std.text.join(expected_list, ",")
+
+        let reflect_src = r#"<Text>{typeof Reflect === "undefined" ? "absent" : String(Object.isFrozen(Reflect))}</Text>"#
+        assert text_of(eval_event(reflect_src, .None)?) == "true"
+    }
+}
+
+test "numbers format like a browser" {
+    provide { std.sys.Clock.Fixed(), SvgRasterizer.RuntimeTestStub } {
+        let cases: Vec<(str, str)> = [
+            ("(1234567.891).toLocaleString()", "1,234,567.891"),
+            ("(0).toLocaleString()", "0"),
+            ("(-1234.5).toLocaleString('en-US')", "-1,234.5"),
+            ("(1234.5).toLocaleString('en-US', { style: 'currency', currency: 'USD' })", r"$1,234.50"),
+            ("(-1234.5).toLocaleString(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 0 })", r"-$1,235"),
+            ("(1234.5).toLocaleString('de-DE', { style: 'currency', currency: 'EUR' })", "1.234,50 €"),
+            ("(5000).toLocaleString('ja-JP', { style: 'currency', currency: 'JPY' })", "¥5,000"),
+            ("(0.256).toLocaleString('en-US', { style: 'percent' })", "26%"),
+            ("(0.256).toLocaleString('en-US', { style: 'percent', minimumFractionDigits: 1 })", "25.6%"),
+            ("(3).toLocaleString('en-US', { minimumFractionDigits: 2 })", "3.00"),
+            ("(1234.5678).toLocaleString('en-US', { maximumFractionDigits: 1 })", "1,234.6"),
+            ("(1234567).toLocaleString('en-US', { notation: 'compact' })", "1.2M"),
+            ("(999950).toLocaleString('en-US', { notation: 'compact' })", "1M"),
+            ("(15300).toLocaleString('en-US', { notation: 'compact' })", "15K"),
+            ("(950).toLocaleString('en-US', { notation: 'compact' })", "950"),
+            ("new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', notation: 'compact' }).format(2500000)", r"$2.5M"),
+            ("new Intl.NumberFormat('en-US', { signDisplay: 'always' }).format(5)", "+5"),
+            ("new Intl.NumberFormat('en-US', { style: 'unit', unit: 'kilometer' }).format(12)", "12 km"),
+            ("[1,2,3,11,22].map((n) => new Intl.PluralRules('en', { type: 'ordinal' }).select(n)).join()", "one,two,few,other,two"),
+            ("new Intl.RelativeTimeFormat('en', { numeric: 'auto' }).format(-1, 'day')", "yesterday"),
+            ("new Intl.ListFormat('en').format(['a', 'b', 'c'])", "a, b, and c"),
+        ]
+        assert check_js_cases(cases) == ""
+    }
+}
+
+test "dates format like a browser" {
+    provide { std.sys.Clock.Fixed(), SvgRasterizer.RuntimeTestStub } {
+        let at = "new Date(2026, 11, 5, 15, 4, 9)"
+        let calls: Vec<(str, str)> = [
+            ("toLocaleDateString()", "12/5/2026"),
+            ("toLocaleTimeString()", "3:04:09 PM"),
+            ("toLocaleString()", "12/5/2026, 3:04:09 PM"),
+            ("toLocaleDateString('en-US', { month: 'short', day: 'numeric' })", "Dec 5"),
+            ("toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })", "Saturday, December 5, 2026"),
+            ("toLocaleDateString('en-US', { month: 'long', year: 'numeric' })", "December 2026"),
+            ("toLocaleDateString('en-US', { dateStyle: 'medium' })", "Dec 5, 2026"),
+            ("toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })", "3:04 PM"),
+            ("toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })", "15:04"),
+        ]
+        let cases: Vec<(str, str)> = []
+        for i in 0..calls.len() {
+            let (call, want) = calls[i]
+            cases.push(("${at}.${call}", want.clone()))
+        }
+        cases.push(("new Date('2026-12-05T23:30:00Z').toLocaleDateString('en-US', { timeZone: 'UTC', weekday: 'short' })", "Sat"))
+        cases.push(("new Date('nope').toLocaleDateString()", "Invalid Date"))
+        cases.push(("new Intl.DateTimeFormat('en-US', { month: 'short' }).format(new Date(2026, 0, 2))", "Jan"))
+        assert check_js_cases(cases) == ""
+    }
+}
+
+test "handlers may read the value or a DOM-style event" {
+    provide { std.sys.Clock.Fixed(), SvgRasterizer.RuntimeTestStub } {
+        let cases: Vec<(str, str, std.json.Value, str)> = [
+            ("Input", "(v) => set(v)", std.json.Value.Str { value: "hi" }, "hi"),
+            ("Input", "(e) => { e.preventDefault(); set(e.target.value) }", std.json.Value.Str { value: "hi" }, "hi"),
+            ("Slider", "(e) => set(Number(e.target.value) + 1)", std.json.Value.from_u64(7), "8"),
+            ("Checkbox", "(e) => set(String(e.target.checked))", std.json.Value.Bool { value: true }, "true"),
+            ("Checkbox", "(e) => set(String(e.currentTarget.checked))", std.json.Value.Bool { value: false }, "false"),
+        ]
+        let failures: Vec<str> = []
+        for i in 0..cases.len() {
+            let (tag, handler, payload, want) = cases[i]
+            let src = "const [x, set] = useState('')\n<Stack><${tag} onChange={${handler}} /><Text>{x}</Text></Stack>"
+            let got = text_of(eval_event(src, .Some(protocol.genui.UiEvent { handler: "0.c.0:onChange", payload: payload.clone() }))?)
+            if got != want {
+                failures.push("${tag}: got ${got}, want ${want}")
+            }
+        }
+        assert std.text.join(failures, "; ") == ""
+
+        let click = "const [n, set] = useState(0)\n<Button onClick={(e) => { e.stopPropagation(); set(n + 1) }}>{n}</Button>"
+        assert text_of(eval_event(click, .Some(protocol.genui.UiEvent { handler: "0.c:onClick", payload: std.json.Value.Null }))?) == "1"
+    }
+}
+
+test "plain HTML becomes native components" {
+    provide { std.sys.Clock.Fixed(), SvgRasterizer.RuntimeTestStub } {
+        let t_node = eval_event(
+            r#"<table><thead><tr><th>Name</th><th align="right">Qty</th></tr></thead><tbody><tr><td><strong>A</strong> x</td><td>{2}</td></tr><tr><td>B</td><td><Badge tone="success">ok</Badge></td></tr></tbody></table>"#,
+            .None,
+        )?
+        let protocol.genui.UiNode.Element { tag, .. } = t_node else { assert false; return }
+        assert tag == "Table"
+        assert prop_json(t_node, "columns").contains(r#"{"key":"1","label":"Qty","align":"right"}"#)
+        assert prop_json(t_node, "rows") == r#"[["A x","2"],["B",{"text":"ok","tone":"success","badge":true}]]"#
+
+        // A cell with a control falls back to stacked layout instead of Table.
+        let ctrl_tbl = eval_event("<table><tr><td>A</td><td><Button>Go</Button></td></tr></table>", .None)?
+        let protocol.genui.UiNode.Element { tag: ctag, children: ckids, .. } = ctrl_tbl else { assert false; return }
+        assert ctag == "Stack" && ckids.len() == 1
+
+        let sel = eval_event(
+            r#"<select><option value="">Pick one</option><option value="a">Alpha</option><option selected>Beta</option></select>"#,
+            .None,
+        )?
+        let protocol.genui.UiNode.Element { tag: stag, .. } = sel else { assert false; return }
+        assert stag == "Select"
+        assert prop_json(sel, "placeholder") == r#""Pick one""#
+        assert prop_json(sel, "value") == r#""Beta""#
+        assert prop_json(sel, "options").contains(r#"{"label":"Alpha","value":"a","disabled":false}"#)
+
+        let pre = eval_event(r#"<pre><code className="language-js">{`let a = 1`}</code></pre>"#, .None)?
+        let protocol.genui.UiNode.Element { tag: ptag, .. } = pre else { assert false; return }
+        assert ptag == "CodeBlock"
+        assert prop_json(pre, "code") == r#""let a = 1""#
+        assert prop_json(pre, "language") == r#""js""#
+
+        let det = eval_event("<details><summary>More</summary><p>Text</p></details>", .None)?
+        let protocol.genui.UiNode.Element { tag: dtag, .. } = det else { assert false; return }
+        assert dtag == "Disclosure"
+        assert prop_json(det, "title") == r#""More""#
+        assert prop_json(det, "open") == "false"
+    }
+}
+
+test "structuredClone copies deeply" {
+    provide { std.sys.Clock.Fixed(), SvgRasterizer.RuntimeTestStub } {
+        let cases: Vec<(str, str)> = [
+            ("(() => { const a = { n: [1, { b: 2 }] }; const c = structuredClone(a); c.n[1].b = 3; return a.n[1].b + ',' + c.n[1].b })()", "2,3"),
+        ]
+        assert check_js_cases(cases) == ""
+    }
+}
+
+test "overrunning replaceAll is stopped and recorded in RunawayGuard on timeout" {
+    provide { std.sys.Clock.Live, SvgRasterizer.RuntimeTestStub } {
+        let src = "const s = 'a'.repeat(1e5).replaceAll('a', 'b'.repeat(4000))\n<Text>{s.length}</Text>"
+        let program = js_compile.compile_ui(src, true)?
+        let theme = protocol.genui.UiTheme.light_default()
+        let cache: Map<str, RenderedSvg> = Map.new()
+        let guard = RunawayGuard.new()
+        let err_msg = try {
+            let _ = evaluate_with_guard(program, protocol.genui.UiStateSnapshot.new(), theme, 480.0, .None, mut cache, mut guard)?
+            ""
+        } catch {
+            RuntimeError { message } => message
+        }
+        assert err_msg != ""
+        assert err_msg.contains("time limit") || err_msg.contains("emory") || err_msg.contains("string") || err_msg.contains("limit")
+        if err_msg.contains("time limit") {
+            assert guard.is_blocked(program.source_hash)
+            let t0 = std.sys.Clock.now()
+            let second_err = try {
+                let _ = evaluate_with_guard(program, protocol.genui.UiStateSnapshot.new(), theme, 480.0, .None, mut cache, mut guard)?
+                ""
+            } catch {
+                RuntimeError { message } => message
+            }
+            let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+            assert second_err.contains("time limit") && elapsed_ms < TIME_LIMIT_MS
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime-level tests ported from crates/cowork-visualization/src/lib.rs
+// ---------------------------------------------------------------------------
+
+test "bake sale without semicolons renders and updates on click" {
+    provide { std.sys.Clock.Live, SvgRasterizer.RuntimeTestStub } {
+        let src = r#"
+const [n, setN] = useState(10)
+<Card title="Bake sale">
+  <Row justify="between" align="center">
+    <Stat label="Raised" value={`$${n * 2}`} />
+    <Button variant="primary" onClick={() => setN(n + 1)}>Sell a cookie</Button>
+  </Row>
+</Card>
+"#
+        let program = js_compile.compile_ui(src, true)?
+        let theme = protocol.genui.UiTheme.light_default()
+        let first = evaluate(program, protocol.genui.UiStateSnapshot.new(), theme, 720.0, .None)?
+        assert joined_text(first.tree).contains(r"val:$20")
+        let clicks: Vec<str> = []
+        find_handlers(first.tree, "Button", "onClick", mut clicks)
+        assert clicks.len() == 1
+        let next = evaluate(
+            program,
+            first.state,
+            theme,
+            720.0,
+            .Some(protocol.genui.UiEvent { handler: clicks[0].clone(), payload: std.json.Value.Null }),
+        )?
+        assert joined_text(next.tree).contains(r"val:$22")
+    }
+}
+
+test "streaming interleaved checklist preserves user toggle across deltas" {
+    provide { std.sys.Clock.Fixed(), SvgRasterizer.RuntimeTestStub } {
+        let theme = protocol.genui.UiTheme.light_default()
+        let part1 = r#"const [a, setA] = useState(false)
+<Checkbox checked={a} onChange={setA} label="QA pass" />
+"#
+        let p1 = js_compile.compile_ui(part1, false)?
+        let r1 = evaluate(p1, protocol.genui.UiStateSnapshot.new(), theme, 720.0, .None)?
+        assert joined_text(r1.tree).contains("lbl:QA pass")
+        let toggles: Vec<str> = []
+        find_handlers(r1.tree, "Checkbox", "onChange", mut toggles)
+        assert toggles.len() == 1
+        let toggled = evaluate(
+            p1,
+            r1.state,
+            theme,
+            720.0,
+            .Some(protocol.genui.UiEvent { handler: toggles[0].clone(), payload: std.json.Value.Bool { value: true } }),
+        )?
+
+        let part2 = r#"const [a, setA] = useState(false)
+<Checkbox checked={a} onChange={setA} label="QA pass" />
+const [b, setB] = useState(false)
+<Checkbox checked={b} onCha"#
+        let p2 = js_compile.compile_ui(part2, false)?
+        let r2 = evaluate(p2, toggled.state, theme, 720.0, .None)?
+        assert joined_text(r2.tree).contains("lbl:QA pass")
+
+        let full = r#"const [a, setA] = useState(false)
+<Checkbox checked={a} onChange={setA} label="QA pass" />
+const [b, setB] = useState(false)
+<Checkbox checked={b} onChange={setB} label="Draft notes" />
+<Text>{(a ? 1 : 0) + (b ? 1 : 0)}/2 done</Text>"#
+        let p_full = js_compile.compile_ui(full, true)?
+        let r_full = evaluate(p_full, r2.state, theme, 720.0, .None)?
+        let txt = joined_text(r_full.tree)
+        assert txt.contains("lbl:QA pass") && txt.contains("lbl:Draft notes")
+        assert txt.contains("1 /2 done") || txt.contains("1/2 done")
+    }
+}
+
+test "streaming auto-closes unclosed tags, apostrophes, and default export" {
+    provide { std.sys.Clock.Fixed(), SvgRasterizer.RuntimeTestStub } {
+        let theme = protocol.genui.UiTheme.light_default()
+        let partials: Vec<str> = [
+            r#"<Card title="Note"><Stack><Text>Don't forget"#,
+            r#"<Card title="Note"><Text>Hello</Text><Button onClick={() => setN("#,
+            r#"<Card title="Note"><Text>Value: {1 + "#,
+            r#"<Card title="Note"><Text>Hi</Te"#,
+            r#"export default function App() {
+  const [n, setN] = useState<number>(7)
+  return (
+    <Card title="Bagels">
+      <Stat label="Flour" value={`${n * 75} g`} />
+      <Stepper val"#,
+        ]
+        for i in 0..partials.len() {
+            let program = js_compile.compile_ui(partials[i], false)?
+            let res = evaluate(program, protocol.genui.UiStateSnapshot.new(), theme, 720.0, .None)?
+            assert has_visible_content(res.tree)
+        }
+    }
+}
+
+test "inline SVG JSX serializes and rasterizes with theme and caches" {
+    provide { std.sys.Clock.Fixed(), SvgRasterizer.RuntimeTestStub } {
+        let src = r#"
+const [x, setX] = useState(40)
+<Stack>
+  <svg viewBox="0 0 200 80" width={200} height={80} alt="Dot">
+    <line x1="10" y1="40" x2="190" y2="40" stroke={theme.border} strokeWidth={2} />
+    <circle cx={x} cy={40} r={12} fill={theme.accent} />
+  </svg>
+  <Slider value={x} min={20} max={180} onChange={setX} />
+</Stack>
+"#
+        let program = js_compile.compile_ui(src, true)?
+        let light = protocol.genui.UiTheme.light_default()
+        let cache: Map<str, RenderedSvg> = Map.new()
+        let r1 = evaluate_with_svg_cache(program, protocol.genui.UiStateSnapshot.new(), light, 720.0, .None, mut cache)?
+        assert r1.svgs.len() == 1
+        let k1 = r1.svgs.keys_view()[0]
+        let .Some(Result.Ok(bmp)) = r1.svgs.get_view(k1) else { assert false; return }
+        // 200x80 oversampled 2x -> 400x160
+        assert bmp.width == 400 && bmp.height == 160
+        assert bmp.rgba.len() == 400 * 160 * 4
+        assert cache.len() == 1
+
+        // Re-evaluating unchanged state hits the cache without adding an entry.
+        let r1_again = evaluate_with_svg_cache(program, r1.state, light, 720.0, .None, mut cache)?
+        assert r1_again.svgs.len() == 1 && cache.len() == 1
+
+        // Moving the slider updates state and rasterizes a new SVG.
+        let sliders: Vec<str> = []
+        find_handlers(r1.tree, "Slider", "onChange", mut sliders)
+        let r2 = evaluate_with_svg_cache(
+            program,
+            r1.state,
+            light,
+            720.0,
+            .Some(protocol.genui.UiEvent { handler: sliders[0].clone(), payload: std.json.Value.from_u64(120) }),
+            mut cache,
+        )?
+        assert cache.len() == 2
+
+        // Switching to dark mode preserves slider state (120) and re-renders with dark theme.
+        let dark = protocol.genui.UiTheme.dark_default()
+        let r3 = evaluate_with_svg_cache(program, r2.state, dark, 720.0, .None, mut cache)?
+        let vals = r3.state.values_view()
+        let found_120 = false
+        for i in 0..vals.len() {
+            if vals[i].as_u64() == .Some(120) { found_120 = true }
+        }
+        assert found_120
+        assert cache.len() == 3
+    }
+}
+
+test "tabs and disclosure work uncontrolled and comparisons are preserved" {
+    provide { std.sys.Clock.Fixed(), SvgRasterizer.RuntimeTestStub } {
+        let src = r#"
+const ok = 1 < 2 && 3 > 1
+<Stack>
+  <Text>{ok ? "yes" : "no"}</Text>
+  <Tabs defaultValue="b">
+    <Tab value="a" label="First"><Text>Alpha</Text></Tab>
+    <Tab value="b" label="Second"><Text>Beta</Text></Tab>
+  </Tabs>
+  <Disclosure title="More"><Text>Hidden details</Text></Disclosure>
+</Stack>
+"#
+        let program = js_compile.compile_ui(src, true)?
+        let theme = protocol.genui.UiTheme.light_default()
+        let r1 = evaluate(program, protocol.genui.UiStateSnapshot.new(), theme, 720.0, .None)?
+        let t1 = joined_text(r1.tree)
+        assert t1.contains("yes") && t1.contains("Beta") && !t1.contains("Alpha")
+        let seg: Vec<str> = []
+        find_handlers(r1.tree, "Segmented", "onChange", mut seg)
+        let r2 = evaluate(
+            program,
+            r1.state,
+            theme,
+            720.0,
+            .Some(protocol.genui.UiEvent { handler: seg[0].clone(), payload: std.json.Value.Str { value: "a" } }),
+        )?
+        assert joined_text(r2.tree).contains("Alpha")
+    }
+}
+
+test "sandbox blocks imports, eval, globals, prototype pollution, and bad SVG" {
+    provide { std.sys.Clock.Live, SvgRasterizer.RuntimeTestStub } {
+        let theme = protocol.genui.UiTheme.light_default()
+        let bad_compiles: Vec<str> = [
+            "import fs from 'fs'\n<Text>x</Text>",
+            "export * from 'fs'",
+            "const m = import('fs')\n<Text>x</Text>",
+            "debugger\n<Text>x</Text>",
+        ]
+        for i in 0..bad_compiles.len() {
+            let failed = try { let _ = js_compile.compile_ui(bad_compiles[i], true)?; false } catch {
+                js_compile.CompileError { .. } => true
+            }
+            assert failed
+        }
+
+        let ambient = r#"
+const leaked = [
+  typeof fetch, typeof WebSocket, typeof XMLHttpRequest,
+  typeof document, typeof window, typeof process,
+  typeof require, typeof __ps_module, typeof tools, typeof std, typeof os,
+  typeof eval, typeof Function, typeof globalThis,
+].filter(t => t !== "undefined")
+<Text>{leaked.length === 0 ? "clean" : leaked.join(",")}</Text>
+"#
+        let p = js_compile.compile_ui(ambient, true)?
+        let r = evaluate(p, protocol.genui.UiStateSnapshot.new(), theme, 720.0, .None)?
+        assert joined_text(r.tree) == "clean"
+
+        let bad_runs: Vec<str> = [
+            "while (true) {} <Text>x</Text>",
+            "Object.prototype.polluted = 1; <Text>x</Text>",
+            "const [s] = useState('z'.repeat(20000)); <Text>{s}</Text>",
+            "const ctor = (() => {}).constructor; ctor('return 1')(); <Text>x</Text>",
+            "const a = 'z'.repeat(32000000); <Text>{a.length}</Text>",
+        ]
+        let failures: Vec<str> = []
+        for i in 0..bad_runs.len() {
+            let compiled: Option<protocol.genui.CompiledUiProgram> = try { .Some(js_compile.compile_ui(bad_runs[i], true)?) } catch {
+                js_compile.CompileError { .. } => .None
+            }
+            if compiled is .Some(prog) {
+                let err_hit = try {
+                    let _ = evaluate(prog, protocol.genui.UiStateSnapshot.new(), theme, 720.0, .None)?
+                    false
+                } catch {
+                    RuntimeError { .. } => true
+                }
+                if !err_hit {
+                    failures.push("expected runtime err: ${bad_runs[i]}")
+                }
+            }
+        }
+        assert std.text.join(failures, "; ") == ""
+
+        // Unsafe SVG fails locally inside `svgs` map without discarding the sibling heading.
+        let bad_svg = r#"<Card><Heading>Still here</Heading><Svg markup="<svg width='10' height='10'><script>alert(1)</script></svg>" /></Card>"#
+        let p_svg = js_compile.compile_ui(bad_svg, true)?
+        let r_svg = evaluate(p_svg, protocol.genui.UiStateSnapshot.new(), theme, 720.0, .None)?
+        assert joined_text(r_svg.tree).contains("Still here")
+        assert r_svg.svgs.len() == 1
+        let sk = r_svg.svgs.keys_view()[0]
+        assert r_svg.svgs.get_view(sk) is .Some(Result.Err(_))
+    }
+}
+
+test "streaming does not lock in truncated useState initializers" {
+    provide { std.sys.Clock.Fixed(), SvgRasterizer.RuntimeTestStub } {
+        let theme = protocol.genui.UiTheme.light_default()
+        let full = "const tiers = { '18-Core': { badge: 'Entry' }, '20-Core Laptop': { badge: 'Sweet Spot' } }\nconst [tier, setTier] = useState('20-Core Laptop')\nconst [count, setCount] = useState(120)\nconst t = tiers[tier]\n<Card title={t.badge}><Text>{count}</Text></Card>\n"
+
+        let state = protocol.genui.UiStateSnapshot.new()
+        let failures: Vec<str> = []
+        for end in 1..=full.len() {
+            if !full.is_char_boundary(end) { continue }
+            let prefix = full[0..end].clone()
+            let prog_opt: Option<protocol.genui.CompiledUiProgram> = try { .Some(js_compile.compile_ui(prefix, false)?) } catch {
+                js_compile.CompileError { .. } => .None
+            }
+            if prog_opt is .Some(prog) {
+                let res_opt: Option<EvaluatedUi> = try { .Some(evaluate(prog, state, theme, 720.0, .None)?) } catch {
+                    RuntimeError { .. } => .None
+                }
+                if res_opt is .Some(res) {
+                    if !res.state.is_empty() {
+                        failures.push("leaked state at byte ${end}")
+                    }
+                    state = res.state
+                }
+            }
+        }
+        assert std.text.join(failures, "; ") == ""
+
+        let settled = js_compile.compile_ui(full, true)?
+        let res = evaluate(settled, state, theme, 720.0, .None)?
+        assert joined_text(res.tree).contains("120")
+        assert res.state.get_view("0#0") == .Some(std.json.Value.Str { value: "20-Core Laptop" })
+        assert res.state.get_view("0#1") == .Some(std.json.Value.from_u64(120))
+
+        // A user-toggled slot stays persisted while a subsequent streaming slot stays unpinned.
+        let partial = "const [ok, setOk] = useState(false)\n<Checkbox label=\"Ready\" checked={ok} onChange={setOk} />\nconst [n, setN] = useState(1"
+        let p_partial = js_compile.compile_ui(partial, false)?
+        let r_partial = evaluate(p_partial, protocol.genui.UiStateSnapshot.new(), theme, 720.0, .None)?
+        let checks: Vec<str> = []
+        find_handlers(r_partial.tree, "Checkbox", "onChange", mut checks)
+        let r_toggled = evaluate(
+            p_partial,
+            r_partial.state,
+            theme,
+            720.0,
+            .Some(protocol.genui.UiEvent { handler: checks[0].clone(), payload: std.json.Value.Bool { value: true } }),
+        )?
+        assert r_toggled.state.get_view("0#0") == .Some(std.json.Value.Bool { value: true })
+        assert !r_toggled.state.contains("0#1")
+
+        let completed = "const [ok, setOk] = useState(false)\n<Checkbox label=\"Ready\" checked={ok} onChange={setOk} />\nconst [n, setN] = useState(100)\n<Text>{ok ? 'yes' : 'no'}:{n}</Text>\n"
+        let p_done = js_compile.compile_ui(completed, true)?
+        let r_done = evaluate(p_done, r_toggled.state, theme, 720.0, .None)?
+        let txt = joined_text(r_done.tree)
+        assert txt.contains("yes") && txt.contains("100")
+
+        // Settled programs persist lazy initializers across subsequent renders.
+        let lazy = js_compile.compile_ui("const [v, setV] = useState(() => Math.random())\n<Text>{v}</Text>", true)?
+        let first = evaluate(lazy, protocol.genui.UiStateSnapshot.new(), theme, 720.0, .None)?
+        let second = evaluate(lazy, first.state, theme, 720.0, .None)?
+        assert first.state == second.state
+        let v1 = std.num.parse_f64(joined_text(first.tree))?
+        let v2 = std.num.parse_f64(joined_text(second.tree))?
+        assert std.f64.abs(v1 - v2) < 1e-12
+    }
+}
+
+test "inline SVG strips benign root layout styles and rejects unsafe ones" {
+    provide { std.sys.Clock.Fixed(), SvgRasterizer.RuntimeTestStub } {
+        let theme = protocol.genui.UiTheme.light_default()
+        let good_cases: Vec<str> = [
+            r#"<svg viewBox="0 0 680 318" width={680} height={318} style={{ width: '100%', height: 'auto', display: 'block', maxWidth: 680, overflow: 'visible' }}><rect x="0" y="0" width="680" height="318" fill={theme.surface} /></svg>"#,
+            r#"<svg viewBox="0 0 680 318" style="width: 100%; height: auto; display: block; opacity: 0.9"><rect x="0" y="0" width="680" height="318" fill={theme.surface} /></svg>"#,
+            r#"<svg viewBox="0 0 680 318" width={680} height={318} style={{ width: '100%', fontFamily: 'sans-serif' }}><text x="10" y="20" fill={theme.text}>ok</text></svg>"#,
+        ]
+        for i in 0..good_cases.len() {
+            let prog = js_compile.compile_ui(good_cases[i], true)?
+            let res = evaluate(prog, protocol.genui.UiStateSnapshot.new(), theme, 720.0, .None)?
+            let k = res.svgs.keys_view()[0]
+            let .Some(Result.Ok(bmp)) = res.svgs.get_view(k) else { assert false; return }
+            assert bmp.width == 1360 && bmp.height == 636
+        }
+
+        let bad_cases: Vec<str> = [
+            r#"<svg viewBox="0 0 20 20" style={{ width: 'expression(alert(1))' }} />"#,
+            r#"<svg viewBox="0 0 20 20" style={{ width: 'url(https://example.org/x)' }} />"#,
+            r#"<svg viewBox="0 0 20 20" style={{ width: '100%; fill: url(https://example.org/x)' }} />"#,
+            r#"<svg viewBox="0 0 20 20" style={{ width: '100%', background: 'url(https://example.org/x)' }} />"#,
+            r#"<svg viewBox="0 0 20 20" style="/* url(https://example.org/x) */ width: 100%" />"#,
+            r#"<svg viewBox="0 0 20 20"><rect style={{ width: '100%' }} /></svg>"#,
+        ]
+        let failures: Vec<str> = []
+        for i in 0..bad_cases.len() {
+            let prog = js_compile.compile_ui(bad_cases[i], true)?
+            let res = evaluate(prog, protocol.genui.UiStateSnapshot.new(), theme, 720.0, .None)?
+            let k = res.svgs.keys_view()[0]
+            if !(res.svgs.get_view(k) is .Some(Result.Err(_))) {
+                failures.push("expected SVG error for case ${i}")
+            }
+        }
+        assert std.text.join(failures, "; ") == ""
+    }
+}
+
+test "Flow compiles to escaped Mermaid with groups, tones, and reserved IDs" {
+    provide { std.sys.Clock.Fixed(), SvgRasterizer.RuntimeTestStub } {
+        let src = r##"
+<Flow
+  direction="LR"
+  caption="Package overview"
+  groups={[
+    { id: "end", label: 'N1X [TSMC 3 nm] & "Co-dev"' },
+    { id: "empty", label: "Unused" },
+  ]}
+  nodes={[
+    { id: "class", group: "end", title: "Grace CPU (20-core)", subtitle: "10× X925; 10× A725", tone: "accent", active: true },
+    { id: "graph", group: "end", title: "Blackwell GPU", shape: "rounded", dimmed: true },
+    { id: "mem", title: "LPDDR5X #9400", shape: "cylinder", tone: "warning" },
+  ]}
+  edges={[
+    { from: "class", to: "graph", label: "NVLink | C2C", bidirectional: true, tone: "accent" },
+    { from: "end", to: "mem", label: "300 GB/s", dashed: true, dimmed: true },
+    { from: "mem", to: "io", arrow: false },
+  ]}
+/>
+"##
+        let prog = js_compile.compile_ui(src, true)?
+        let theme = protocol.genui.UiTheme.light_default()
+        let res = evaluate(prog, protocol.genui.UiStateSnapshot.new(), theme, 720.0, .None)?
+        let protocol.genui.UiNode.Element { tag, props, .. } = res.tree else { assert false; return }
+        assert tag == "Mermaid"
+        assert prop_json(res.tree, "caption") == r#""Package overview""#
+        let .Some(std.json.Value.Str { value: code }) = props.get_view("code") else { assert false; return }
+        assert code.starts_with("flowchart LR\n")
+        assert code.contains(r##"subgraph g0 ["N1X [TSMC 3 nm] &amp; #quot;Co-dev#quot;"]"##)
+        assert !code.contains("Unused")
+        assert code.contains(r##"n0["Grace CPU (20-core)<br/>10× X925#59; 10× A725"]:::f_accent_a"##)
+        assert code.contains(r#"n1("Blackwell GPU"):::f_dim"#)
+        assert code.contains(r##"n2[("LPDDR5X #35;9400")]:::f_warning"##)
+        assert code.contains(r#"n0 <-->|"NVLink | C2C"| n1"#)
+        assert code.contains(r#"g0 -.->|"300 GB/s"| n2"#)
+        assert code.contains(r#"n3["io"]"#)
+        assert code.contains("n2 --- n3")
+        assert code.contains("classDef f_accent_a fill:${theme.accent},stroke:${theme.accent},stroke-width:2px")
+        assert code.contains("linkStyle 0 stroke:${theme.accent},stroke-width:2px")
+        assert code.contains("linkStyle 1 stroke:${theme.border},stroke-width:1px")
+
+        let empty = js_compile.compile_ui("<Flow nodes={[]} edges={[]} />", true)?
+        let empty_res = evaluate(empty, protocol.genui.UiStateSnapshot.new(), theme, 720.0, .None)?
+        let protocol.genui.UiNode.Element { tag: etag, props: eprops, .. } = empty_res.tree else { assert false; return }
+        assert etag == "Mermaid"
+        assert eprops.get_view("code") == .Some(std.json.Value.Str { value: "" })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Additional Blood contract tests
+// ---------------------------------------------------------------------------
+
+test "has_visible_content, width clamping, theme props, state validation, and guards" {
+    assert !has_visible_content(protocol.genui.UiNode.Text { text: " \t\r\n " })
+    assert has_visible_content(protocol.genui.UiNode.Text { text: "hi" })
+    assert has_visible_content(protocol.genui.UiNode.Element { tag: "Spacer" })
+    assert !has_visible_content(protocol.genui.UiNode.Fragment {
+        children: [protocol.genui.UiNode.Text { text: "" }, protocol.genui.UiNode.Fragment {}],
+    })
+    assert has_visible_content(protocol.genui.UiNode.Fragment {
+        children: [protocol.genui.UiNode.Text { text: "  " }, protocol.genui.UiNode.Text { text: "x" }],
+    })
+
+    provide { std.sys.Clock.Live, SvgRasterizer.RuntimeTestStub } {
+        let prog = js_compile.compile_ui("<Text>{width}:{String(dark)}:{theme.accentSoft}</Text>", true)?
+        let dark = protocol.genui.UiTheme.dark_default()
+        let r_lo = evaluate(prog, protocol.genui.UiStateSnapshot.new(), dark, 10.0, .None)?
+        assert text_of(r_lo.tree) == "160:true:${dark.accent_soft}"
+        let r_hi = evaluate(prog, protocol.genui.UiStateSnapshot.new(), dark, 9999.0, .None)?
+        assert text_of(r_hi.tree) == "2400:true:${dark.accent_soft}"
+        let r_nan = evaluate(prog, protocol.genui.UiStateSnapshot.new(), dark, std.f32.NAN, .None)?
+        assert text_of(r_nan.tree) == "720:true:${dark.accent_soft}"
+        let r_inf = evaluate(prog, protocol.genui.UiStateSnapshot.new(), dark, std.f32.INFINITY, .None)?
+        assert text_of(r_inf.tree) == "720:true:${dark.accent_soft}"
+
+        // Invalid input state is rejected before running the VM.
+        let bad_state = protocol.genui.UiStateSnapshot.new()
+        bad_state.insert("", std.json.Value.from_u64(1))
+        let state_msg = try {
+            let _ = evaluate(prog, bad_state, dark, 720.0, .None)?
+            ""
+        } catch {
+            RuntimeError { message } => message
+        }
+        assert state_msg.contains("slot key")
+
+        // RunawayGuard immediately blocks recorded hashes without re-evaluating.
+        let guard = RunawayGuard.new()
+        assert guard.is_empty() && guard.len() == 0
+        guard.record(prog.source_hash)
+        assert guard.is_blocked(prog.source_hash) && guard.len() == 1 && !guard.is_empty()
+        let cache: Map<str, RenderedSvg> = Map.new()
+        let blocked_msg = try {
+            let _ = evaluate_with_guard(prog, protocol.genui.UiStateSnapshot.new(), dark, 720.0, .None, mut cache, mut guard)?
+            ""
+        } catch {
+            RuntimeError { message } => message
+        }
+        assert blocked_msg == "UI block exceeded its 100 ms JavaScript time limit"
+
+        // MAX_GENUI_NODES and MAX_GENUI_OUTPUT_BYTES limits are enforced.
+        let too_many_nodes = js_compile.compile_ui("const xs = Array.from({ length: 600 }, (_, i) => i)\n<Stack>{xs.map((i) => <Text key={i}>{i}</Text>)}</Stack>", true)?
+        let node_err = try {
+            let _ = evaluate(too_many_nodes, protocol.genui.UiStateSnapshot.new(), dark, 720.0, .None)?
+            ""
+        } catch {
+            RuntimeError { message } => message
+        }
+        assert node_err != ""
+
+        let huge_out = js_compile.compile_ui("const s = 'x'.repeat(15000)\nconst xs = Array.from({ length: 20 }, (_, i) => i)\n<Stack>{xs.map((i) => <Text key={i}>{s}</Text>)}</Stack>", true)?
+        let out_err = try {
+            let _ = evaluate(huge_out, protocol.genui.UiStateSnapshot.new(), dark, 720.0, .None)?
+            ""
+        } catch {
+            RuntimeError { message } => message
+        }
+        assert out_err.contains("196608")
+
+        // MAX_GENUI_DEPTH is enforced and thrown errors strip stack frames past 256 chars.
+        let deep_src = "function nest(n) { return n === 0 ? <Text>x</Text> : <Stack>{nest(n - 1)}</Stack> }\nnest(30)"
+        let deep_prog = js_compile.compile_ui(deep_src, true)?
+        let deep_err = try {
+            let _ = evaluate(deep_prog, protocol.genui.UiStateSnapshot.new(), dark, 720.0, .None)?
+            ""
+        } catch {
+            RuntimeError { message } => message
+        }
+        assert deep_err.contains("depth") || deep_err.contains("24")
+
+        let throw_prog = js_compile.compile_ui("throw new Error('boom:' + 'q'.repeat(400)); <Text>x</Text>", true)?
+        let throw_err = try {
+            let _ = evaluate(throw_prog, protocol.genui.UiStateSnapshot.new(), dark, 720.0, .None)?
+            ""
+        } catch {
+            RuntimeError { message } => message
+        }
+        assert throw_err.starts_with("UI runtime error: ") && !throw_err.contains("\n    at ") && throw_err.len() <= 18 + 256
+    }
+}
+
+test "SvgRasterizer.Unavailable records per-SVG error and cache evicts FIFO" {
+    provide { std.sys.Clock.Fixed(), SvgRasterizer.Unavailable } {
+        let prog = js_compile.compile_ui(r#"<Card><Text>hi</Text><Svg markup="<svg width='10' height='10'/>" /></Card>"#, true)?
+        let res = evaluate(prog, protocol.genui.UiStateSnapshot.new(), protocol.genui.UiTheme.light_default(), 720.0, .None)?
+        assert text_of(res.tree) == "hi"
+        assert res.svgs.len() == 1
+        let k = res.svgs.keys_view()[0]
+        assert res.svgs.get_view(k) is .Some(Result.Err(_))
+    }
+
+    provide { std.sys.Clock.Fixed(), SvgRasterizer.RuntimeTestStub } {
+        let cache: Map<str, RenderedSvg> = Map.new()
+        for i in 0..MAX_SVG_CACHE_ENTRIES {
+            let h = "h${i}"
+            cache.insert(h, RenderedSvg { width: 1, height: 1, rgba: [0, 0, 0, 0] })
+        }
+        assert cache.len() == MAX_SVG_CACHE_ENTRIES && cache.contains("h0")
+        let prog = js_compile.compile_ui(r#"<Svg markup="<svg width='2' height='2'/>" />"#, true)?
+        let _ = evaluate_with_svg_cache(prog, protocol.genui.UiStateSnapshot.new(), protocol.genui.UiTheme.light_default(), 720.0, .None, mut cache)?
+        assert cache.len() == MAX_SVG_CACHE_ENTRIES
+        assert !cache.contains("h0") && cache.contains("h1")
+    }
+}

@@ -1,0 +1,1102 @@
+/// Sandboxed workflow metadata inspection and execution on `psychoscript` 0.10.3, ported from
+/// `crates/cowork-js-vm/src/workflow_vm.rs`.
+///
+/// Reuses `js_compile` (`compile_workflow_source`, `prepare_workflow_module_js`) and `js_vm`'s
+/// `realm` helpers (`run_psychoscript_pure`, `realm_seal_js`, `compute_limits`, `parse_json_envelope`,
+/// `STRIPPED_GLOBALS`, `WORKFLOW_CLOCK_DENY_MESSAGE`, `WORKFLOW_RANDOM_DENY_MESSAGE`).
+///
+/// Known `psychoscript` 0.10.3 (Blood) vs `0.4.0` (Rust) differences (matching `realm.blood`):
+/// - Runs synchronously via `ps.run_pure` with `HOST_FLAG_SYNC` host callbacks (staying within
+///   `js_vm`'s `caps: [.Fs, .Clock]` with no `.Scheduler` / async task runtime or detached-thread
+///   abort). `Promise.all`, `parallel`, `pipeline`, and `judge` therefore invoke
+///   [[WorkflowVmBridge.run_agent]] sequentially in call order rather than concurrently, and a
+///   single blocking `run_agent` call cannot be preempted mid-call. (`psychoscript` 0.10.3 also
+///   exposes `ps.rt_eval_resumable_batch` / `ps.rt_resume_call` over `ps.OsAbi` for when Step 7/8
+///   wires concurrent execution with `.Scheduler`.)
+/// - Unsettled promises with no host call (e.g. `await new Promise(() => {})`) fail fast with
+///   `VmError.Execution` ("The program stopped with an unresolved promise.") instead of waiting
+///   behind an async keepalive future until `timeout_ms` or cancellation.
+/// - Cooperative cancellation (`WorkflowVmRunOptions.cancelled` and
+///   `WorkflowVmBridge.is_cancelled`) and the wall-clock `run_timeout_ms` deadline are checked
+///   before start and around every `meta` / `agent` bridge call; any terminal failure invokes
+///   `WorkflowVmBridge.on_cancel` at most once. Bytecode loops are still interrupted by
+///   `ps.Limits.timeout_ms`, `slice_ms`, and optional `max_steps` at VM fuel checks.
+/// - Because `ps.Value.Function` cannot carry a host-function closure inside an object, the four
+///   bridge functions (`meta`, `phase`, `log`, `agent`) are registered as globals, captured into
+///   `__cw_raw`, overwritten/deleted on the real `globalThis`, and shadowed to `undefined` inside
+///   the isolated module wrapper (instead of a one-shot `__cowork_wf_bootstrap()` returning an
+///   object of `HostFunction`s). `meta` also enforces a single-call guard in the host layer.
+namespace js_vm
+
+/// Default wall-clock timeout in milliseconds for [[inspect_workflow_source]].
+pub const DEFAULT_INSPECTION_TIMEOUT_MS: u64 = 2_000
+
+/// Maximum number of `host.agent(...)` calls permitted during a single workflow run.
+pub const WORKFLOW_MAX_AGENTS_PER_RUN: u64 = 1_000
+
+priv const WF_MAX_LOG_CHARS: u64 = 2_000
+priv const WF_MAX_LOG_BYTES: u64 = 8 * 1024
+priv const WF_MAX_PHASE_CHARS: u64 = 200
+priv const WF_MAX_PHASE_BYTES: u64 = 1024
+priv const WF_MAX_LOG_EVENTS: u64 = 500
+priv const WF_MAX_PHASE_EVENTS: u64 = 500
+priv const WF_MAX_EVENT_TOTAL_BYTES: u64 = 1024 * 1024
+priv const WF_MIN_HEAP_BYTES: u64 = 4 * 1024 * 1024
+priv const WF_NS_PER_MS: u64 = 1_000_000
+
+priv const WF_HOST_CONSOLE_FN: str = "__cw_log"
+priv const WF_HOST_META_FN: str = "__cowork_wf_meta"
+priv const WF_HOST_PHASE_FN: str = "__cowork_wf_phase"
+priv const WF_HOST_LOG_FN: str = "__cowork_wf_log"
+priv const WF_HOST_AGENT_FN: str = "__cowork_wf_agent"
+
+/// Error returned by [[WorkflowVmBridge.on_meta]] or [[WorkflowVmBridge.on_phase]].
+@derive(Eq, Show)
+pub struct WorkflowBridgeError {
+    pub message: str,
+}
+
+/// Validated `export const meta` contract declared by a workflow script.
+@derive(Eq, Show, wire.Json)
+pub struct WorkflowMeta {
+    pub name: str,
+    pub description: str,
+    pub phases: Vec<str>,
+}
+
+/// Compiled workflow JS, canonical SHA-256 source hash, and validated metadata returned by
+/// [[inspect_workflow_source]].
+@derive(Eq, Show)
+pub struct InspectedWorkflow {
+    pub js: str,
+    pub source_hash: str,
+    pub meta: WorkflowMeta,
+}
+
+/// Reply returned from [[WorkflowVmBridge.run_agent]] back into the workflow isolate.
+/// Keeps `spent_usd` in `snake_case` on the wire to match Rust `serde` and the JS harness.
+@derive(Eq, wire.Json)
+pub struct WorkflowAgentBridgeReply {
+    pub ok: bool,
+    pub value: Option<std.json.Value> = .None,
+    pub message: Option<str> = .None,
+    @wire.Json(name: "spent_usd") pub spent_usd: f64 = 0.0,
+    pub fatal: bool = false,
+}
+
+/// Host bridge callbacks consumed by [[execute_workflow_module]].
+///
+/// Mirrors Rust's `WorkflowVmBridge` trait synchronously to match `ps.run_pure`'s
+/// `HOST_FLAG_SYNC` host-call model. Override `is_cancelled` for cooperative mid-run cancellation
+/// and `on_cancel` to observe terminal failures / timeouts (called at most once per run).
+pub service WorkflowVmBridge {
+    fn on_meta(meta: WorkflowMeta) fails { WorkflowBridgeError }
+    fn on_phase(title: str) fails { WorkflowBridgeError }
+    fn on_log(message: str)
+    fn run_agent(raw_payload: str) -> WorkflowAgentBridgeReply
+    fn is_cancelled() -> bool { false }
+    fn on_cancel() {}
+}
+
+/// Options controlling [[execute_workflow_module]].
+@derive(Eq, Show)
+pub struct WorkflowVmRunOptions {
+    pub js: str,
+    pub args_json: str = "{}",
+    pub budget_total: Option<f64> = .None,
+    pub run_timeout_ms: u64 = DEFAULT_WALL_CLOCK_TIMEOUT_MS,
+    pub max_memory_bytes: u64 = DEFAULT_ISOLATE_HEAP_LIMIT_BYTES,
+    /// Optional bytecode instruction budget (clamped to `>= 1` when set).
+    pub max_steps: Option<u64> = .None,
+    /// When `true`, [[execute_workflow_module]] returns [[VmError.Cancelled]] before executing.
+    pub cancelled: bool = false,
+}
+
+/// Validates a raw JSON value against the workflow `export const meta` schema, collecting all
+/// issues into [[js_compile.CompileIssues]].
+pub fn validate_workflow_meta_value(raw: std.json.Value) -> WorkflowMeta fails { js_compile.CompileIssues } {
+    let std.json.Value.Object { keys, .. } = raw else {
+        fail js_compile.CompileIssues {
+            issues: [js_compile.CompileIssue {
+                path: "exports.meta",
+                message: "expected meta to be an object",
+            }],
+        }
+    }
+
+    let issues: Vec<js_compile.CompileIssue> = []
+    let seen_unknown: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key != "name" && key != "description" && key != "phases" {
+            if !seen_unknown.contains(key) {
+                seen_unknown.insert(key.clone(), true)
+                issues.push(js_compile.CompileIssue {
+                    path: "exports.meta.${key}",
+                    message: "unrecognized key \"${key}\" in meta",
+                })
+            }
+        }
+    }
+
+    let name = wf_validate_meta_text(raw, "name", 80, mut issues)
+    let description = wf_validate_meta_text(raw, "description", 500, mut issues)
+
+    let phases: Vec<str> = []
+    if raw.get_view("phases") is .Some(arr) && arr.is_array() {
+        let n = arr.len()
+        if n == 0 {
+            issues.push(js_compile.CompileIssue {
+                path: "exports.meta.phases",
+                message: "meta.phases must contain at least 1 phase",
+            })
+        } else if n > 32 {
+            issues.push(js_compile.CompileIssue {
+                path: "exports.meta.phases",
+                message: "meta.phases must contain at most 32 phases",
+            })
+        } else {
+            for idx in 0..n {
+                let valid = if arr.at_view(idx) is .Some(item) {
+                    if item.as_str_view() is .Some(s) {
+                        let trimmed: view str = wf_trim_unicode_view(s)
+                        if !trimmed.is_empty() {
+                            phases.push(trimmed.to_owned())
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+                if !valid {
+                    issues.push(js_compile.CompileIssue {
+                        path: "exports.meta.phases.${idx}",
+                        message: "each phase must be a non-empty string",
+                    })
+                }
+            }
+        }
+    } else {
+        issues.push(js_compile.CompileIssue {
+            path: "exports.meta.phases",
+            message: "meta.phases is required and must be an array of strings",
+        })
+    }
+
+    if issues.is_empty() {
+        WorkflowMeta { name, description, phases }
+    } else {
+        fail js_compile.CompileIssues { issues }
+    }
+}
+
+priv fn wf_validate_meta_text(
+    raw: std.json.Value,
+    field: str,
+    max_chars: u64,
+    mut issues: Vec<js_compile.CompileIssue>,
+) -> str {
+    let .Some(val) = raw.get_view(field) else {
+        issues.push(js_compile.CompileIssue {
+            path: "exports.meta.${field}",
+            message: "meta.${field} is required and must be a string",
+        })
+        return ""
+    }
+    let .Some(s) = val.as_str_view() else {
+        issues.push(js_compile.CompileIssue {
+            path: "exports.meta.${field}",
+            message: "meta.${field} is required and must be a string",
+        })
+        return ""
+    }
+    let trimmed: view str = wf_trim_unicode_view(s)
+    if trimmed.is_empty() {
+        issues.push(js_compile.CompileIssue {
+            path: "exports.meta.${field}",
+            message: "meta.${field} must not be empty",
+        })
+        return ""
+    }
+    if std.text.char_count(trimmed) > max_chars {
+        issues.push(js_compile.CompileIssue {
+            path: "exports.meta.${field}",
+            message: "meta.${field} must be at most ${max_chars} characters",
+        })
+        return ""
+    }
+    trimmed.to_owned()
+}
+
+priv const WF_INSPECT_PREFIX: str = r#"
+const __cw_stringify = JSON.stringify;
+const __cw_parse = JSON.parse;
+const __cw_load = ((globalThis) => {
+  const __cowork_keepalive = undefined;
+  const __cw_keep = undefined;
+  const __cw_log = undefined;
+  const __cw_rand = undefined;
+  const __cw_con = undefined;
+  const __cw_gt = undefined;
+  const __cw_stringify = undefined;
+  const __cw_parse = undefined;
+  const __cw_load = undefined;
+  const __cw_ns = undefined;
+  const __cw_meta = undefined;
+"#
+
+priv const WF_INSPECT_SUFFIX: str = r#";
+})(__cw_gt);
+const __cw_ns = await __cw_load();
+const __cw_meta = __cw_ns.meta === undefined ? null : __cw_ns.meta;
+return __cw_stringify({
+  meta: __cw_parse(__cw_stringify(__cw_meta)),
+  hasDefault: typeof __cw_ns.default === "function",
+});
+"#
+
+/// Compiles and evaluates top-level `meta` + `default` export inside a sandboxed `psychoscript`
+/// isolate with `DeterminismMode.WorkflowTraps`, frozen intrinsics, and zero host capabilities.
+pub fn inspect_workflow_source(
+    source: str,
+    timeout_ms: u64,
+) -> InspectedWorkflow needs { std.sys.Clock } fails { js_compile.CompileIssues } {
+    let (js, source_hash) = match js_compile.compile_workflow_source(source) {
+        js_compile.WorkflowCompileResult.Ok { js, source_hash } => (js, source_hash),
+        js_compile.WorkflowCompileResult.Err { issues } => fail js_compile.CompileIssues { issues },
+    }
+
+    let effective_timeout: u64 = if timeout_ms == 0 { 1 } else { timeout_ms }
+    let limits = IsolateLimits {
+        max_memory_bytes: DEFAULT_ISOLATE_HEAP_LIMIT_BYTES,
+        max_stack_bytes: DEFAULT_ISOLATE_MAX_STACK_BYTES,
+        wall_clock_timeout_ms: effective_timeout,
+        freeze_intrinsics: true,
+    }
+    let seal = realm_seal_js(RealmSealOptions {
+        freeze_intrinsics: true,
+        seed_random: false,
+        max_console_line_chars: DEFAULT_MAX_CONSOLE_LINE_CHARS,
+    })
+
+    let out = std.text.Builder.with_capacity(
+        seal.len() + WF_INSPECT_PREFIX.len() + js.len() + WF_INSPECT_SUFFIX.len() + 64
+    )
+    out.push_str("\"use strict\";\n")
+    out.push_str(seal)
+    out.push_str(WF_INSPECT_PREFIX)
+    out.push_str(js)
+    out.push_str("\n  return ")
+    out.push_str(js_compile.MODULE_ENTRY_FUNCTION)
+    out.push_str(WF_INSPECT_SUFFIX)
+    let program = out.finish()
+
+    let max_memory_bytes = limits.max_memory_bytes
+    let parsed = try {
+        let output = run_psychoscript_pure(
+            "workflow-inspect.js",
+            program,
+            RealmRunConfig {
+                limits,
+                slice_timeout_ms: .None,
+                determinism: DeterminismMode.WorkflowTraps,
+                cancelled: false,
+            },
+        )?
+        parse_json_envelope(
+            output.outcome,
+            effective_timeout,
+            .None,
+            max_memory_bytes,
+            output.max_steps,
+            "invalid metadata payload",
+        )?
+    } catch {
+        VmError.TimedOut { .. } => fail js_compile.CompileIssues {
+            issues: [js_compile.CompileIssue {
+                path: "script",
+                message: "workflow metadata inspection exceeded ${effective_timeout}ms",
+            }],
+        }
+        other => fail js_compile.CompileIssues {
+            issues: [js_compile.CompileIssue {
+                path: "script",
+                message: other.message(),
+            }],
+        }
+    }
+
+    let has_default = match parsed.get_view("hasDefault") {
+        .Some(v) => v.as_bool() == .Some(true),
+        .None => false,
+    }
+    if !has_default {
+        fail js_compile.CompileIssues {
+            issues: [js_compile.CompileIssue {
+                path: "exports.default",
+                message: "the default export must be a function",
+            }],
+        }
+    }
+
+    let meta = match parsed.get_view("meta") {
+        .Some(m) => validate_workflow_meta_value(m)?,
+        .None => validate_workflow_meta_value(std.json.Value.Null)?,
+    }
+    InspectedWorkflow { js, source_hash, meta }
+}
+
+priv const WF_BOOTSTRAP_CAPTURE_JS: str = r#"const __cw_raw = Object.freeze({
+  meta: __cowork_wf_meta,
+  phase: __cowork_wf_phase,
+  log: __cowork_wf_log,
+  agent: __cowork_wf_agent,
+});
+(() => {
+  for (const k of ["__cowork_wf_meta", "__cowork_wf_phase", "__cowork_wf_log", "__cowork_wf_agent", "__cw_log"]) {
+    try { globalThis[k] = undefined; } catch {}
+    try { delete globalThis[k]; } catch {}
+  }
+})();
+"#
+
+priv const WF_RUN_PREFIX: str = r#"
+let parallel;
+let pipeline;
+let compact;
+let judge;
+const __cw_load = ((globalThis) => {
+  const __cowork_keepalive = undefined;
+  const __cowork_wf_bootstrap = undefined;
+  const __cowork_wf_meta = undefined;
+  const __cowork_wf_phase = undefined;
+  const __cowork_wf_log = undefined;
+  const __cowork_wf_agent = undefined;
+  const __cw_log = undefined;
+  const __cw_rand = undefined;
+  const __cw_con = undefined;
+  const __cw_keep = undefined;
+  const __cw_gt = undefined;
+  const __cw_raw = undefined;
+  const __cw_load = undefined;
+"#
+
+priv const WF_RUN_MID_1: str = r#";
+})(__cw_gt);
+return await (async () => {
+  const rawMeta = __cw_raw.meta;
+  const rawPhase = __cw_raw.phase;
+  const rawLog = __cw_raw.log;
+  const rawAgent = __cw_raw.agent;
+  const gt = __cw_gt;
+
+  const stringify = JSON.stringify;
+  const parse = JSON.parse;
+  const freeze = Object.freeze;
+  const defineProperty = Object.defineProperty;
+  const sliceString = Function.prototype.call.bind(String.prototype.slice);
+  const RealmError = Error;
+  const then = Function.prototype.call.bind(Promise.prototype.then);
+  const activeRpcs = new Set();
+
+  const drainRpcs = async () => {
+    for (;;) {
+      await Promise.resolve();
+      const active = Array.from(activeRpcs);
+      if (active.length === 0) {
+        await Promise.resolve();
+        if (activeRpcs.size === 0) return;
+        continue;
+      }
+      await Promise.allSettled(active);
+    }
+  };
+
+  const budgetTotal = "#
+
+priv const WF_RUN_MID_2: str = r#";
+  const budgetState = { spent: 0 };
+
+  const wfAgent = async (prompt, opts) => {
+    const call = (async () => {
+      const raw = await rawAgent(stringify({ prompt, opts: opts || {} }));
+      const parsed = parse(raw);
+      if (typeof parsed.spent_usd === "number" && parsed.spent_usd > budgetState.spent) {
+        budgetState.spent = parsed.spent_usd;
+      }
+      if (!parsed.ok) {
+        const err = new RealmError(parsed.message || "workflow agent failed");
+        throw err;
+      }
+      return parsed.value;
+    })();
+    activeRpcs.add(call);
+    then(call, () => activeRpcs.delete(call), () => activeRpcs.delete(call));
+    return await call;
+  };
+
+  const wfParallel = async (thunks) => {
+    const settled = await Promise.allSettled(Array.from(thunks, (t) => t()));
+    const out = [];
+    for (const r of settled) out.push(r.status === "fulfilled" ? r.value : null);
+    return out;
+  };
+
+  const wfPipeline = async (items, ...stages) => {
+    const runItem = async (item, index) => {
+      let acc = item;
+      for (const stage of stages) {
+        if (acc === null || acc === undefined) return null;
+        acc = await stage(acc, item, index);
+      }
+      return acc;
+    };
+    const settled = await Promise.allSettled(Array.from(items, runItem));
+    const out = [];
+    for (const r of settled) out.push(r.status === "fulfilled" ? r.value : null);
+    return out;
+  };
+
+  const wfCompact = (items) => Array.from(items).filter((v) => v !== null && v !== undefined);
+
+  const wfJudge = async (candidate, opts) => {
+    const n = Math.max(1, Math.min(9, (opts && opts.n) || 3));
+    const rubric = (opts && opts.rubric) || "Is this correct?";
+    const aggregate = (opts && opts.aggregate) || "majority";
+    const agentOpts = Object.assign({}, (opts && opts.agent) || {});
+    const schema = {
+      type: "object",
+      properties: {
+        pass: { type: "boolean" },
+        score: { type: "number" },
+        reason: { type: "string" },
+      },
+      required: ["pass", "score", "reason"],
+      additionalProperties: false,
+    };
+    const votes = wfCompact(
+      await wfParallel(
+        Array.from({ length: n }, (_unused, i) => () =>
+          wfAgent(
+            rubric +
+              "\n\nCandidate:\n" +
+              (typeof candidate === "string" ? candidate : stringify(candidate, null, 1)) +
+              "\n\nJudge independently. You are judge " + (i + 1) + " of " + n + ".",
+            Object.assign({}, agentOpts, {
+              schema,
+              label: (agentOpts.label || "judge") + ":" + (i + 1),
+              onError: "null",
+            })
+          )
+        )
+      )
+    );
+    if (votes.length === 0) return { verdict: "fail", score: 0, votes: [] };
+    const passes = votes.filter((v) => v && v.pass === true).length;
+    const scores = votes.map((v) => (v && typeof v.score === "number" ? v.score : 0));
+    const mean = scores.reduce((a, b) => a + b, 0) / scores.length;
+    let verdict;
+    if (aggregate === "unanimous") verdict = passes === votes.length ? "pass" : "fail";
+    else if (aggregate === "worst") verdict = passes === votes.length ? "pass" : "fail";
+    else if (aggregate === "meanScore") verdict = mean >= 0.5 ? "pass" : "fail";
+    else verdict = passes * 2 > votes.length ? "pass" : "fail";
+    const score = aggregate === "worst" ? Math.min.apply(null, scores) : mean;
+    return { verdict, score, votes };
+  };
+
+  let declaredPhases = [];
+
+  const invokePhase = (label) => {
+    const title = String(label);
+    rawPhase(title.length > 200 ? sliceString(title, 0, 200) : title);
+    if (!declaredPhases.includes(title)) {
+      const decl = declaredPhases.length ? declaredPhases.join(", ") : "(none)";
+      throw new RealmError('unknown phase "' + title + '"; meta.phases declares: ' + decl);
+    }
+  };
+
+  const wfWorkflow = async (label, fn) => {
+    invokePhase(label);
+    return await fn();
+  };
+
+  // Phase 1: evaluate the module BEFORE installing parallel/pipeline/compact/judge so top-level
+  // `meta` cannot access any host or workflow primitives.
+  const ns = await __cw_load();
+
+  // Validate meta and notify the host bridge.
+  const metaVal = ns.meta === undefined ? null : ns.meta;
+  const metaCopy = parse(stringify(metaVal));
+  const ackRaw = await rawMeta(stringify(metaCopy));
+  const ack = parse(ackRaw);
+  if (!ack.ok) throw new RealmError(ack.message || "invalid workflow meta");
+  if (metaCopy && Array.isArray(metaCopy.phases)) {
+    declaredPhases = metaCopy.phases.map((p) => String(p));
+  }
+  if (typeof ns.default !== "function") {
+    throw new RealmError("the default export must be a function");
+  }
+
+  // Phase 2: expose workflow helpers (both bare and on the sealed globalThis) and invoke default.
+  parallel = wfParallel;
+  pipeline = wfPipeline;
+  compact = wfCompact;
+  judge = wfJudge;
+  defineProperty(gt, "parallel", { value: wfParallel, configurable: false, writable: false });
+  defineProperty(gt, "pipeline", { value: wfPipeline, configurable: false, writable: false });
+  defineProperty(gt, "compact", { value: wfCompact, configurable: false, writable: false });
+  defineProperty(gt, "judge", { value: wfJudge, configurable: false, writable: false });
+
+  const host = freeze({
+    agent: wfAgent,
+    parallel: wfParallel,
+    pipeline: wfPipeline,
+    compact: wfCompact,
+    judge: wfJudge,
+    workflow: wfWorkflow,
+    phase: (title) => invokePhase(title),
+    log: (message) => {
+      const text = String(message);
+      rawLog(text.length > 2000 ? sliceString(text, 0, 2000) : text);
+    },
+    args: freeze(parse("#
+
+priv const WF_RUN_SUFFIX: str = r#")),
+    budget: freeze({
+      total: budgetTotal,
+      spent: () => budgetState.spent,
+      remaining: () =>
+        budgetTotal === null ? Infinity : Math.max(0, budgetTotal - budgetState.spent),
+    }),
+  });
+  const result = await ns.default(host);
+  await drainRpcs();
+  const serialized = stringify(result === undefined ? null : result);
+  if (typeof serialized !== "string") {
+    throw new RealmError("workflow return value must be JSON data");
+  }
+  return serialized;
+})();
+"#
+
+priv fn wf_build_workflow_program(
+    module_fn_js: str,
+    budget_total: Option<f64>,
+    args_json: str,
+) -> str {
+    let seal = realm_seal_js(RealmSealOptions {
+        freeze_intrinsics: true,
+        seed_random: false,
+        max_console_line_chars: DEFAULT_MAX_CONSOLE_LINE_CHARS,
+    })
+    let budget_total_js = if budget_total is .Some(v) && std.f64.is_finite(v) {
+        let s = ""
+        std.text.push_f64_shortest_compact(mut s, v)
+        s
+    } else {
+        "null"
+    }
+    let w = std.json.Writer.new()
+    w.str(args_json)
+    let args_json_escaped = w.finish()
+
+    let out = std.text.Builder.with_capacity(
+        seal.len()
+            + WF_BOOTSTRAP_CAPTURE_JS.len()
+            + WF_RUN_PREFIX.len()
+            + module_fn_js.len()
+            + WF_RUN_MID_1.len()
+            + budget_total_js.len()
+            + WF_RUN_MID_2.len()
+            + args_json_escaped.len()
+            + WF_RUN_SUFFIX.len()
+            + 96
+    )
+    out.push_str("\"use strict\";\n")
+    out.push_str(seal)
+    out.push_str(WF_BOOTSTRAP_CAPTURE_JS)
+    out.push_str(WF_RUN_PREFIX)
+    out.push_str(module_fn_js)
+    out.push_str("\n  return ")
+    out.push_str(js_compile.MODULE_ENTRY_FUNCTION)
+    out.push_str(WF_RUN_MID_1)
+    out.push_str(budget_total_js)
+    out.push_str(WF_RUN_MID_2)
+    out.push_str(args_json_escaped)
+    out.push_str(WF_RUN_SUFFIX)
+    out.finish()
+}
+
+priv struct WfHostState {
+    deadline_ns: u64,
+    meta_called: bool = false,
+    phase_count: u64 = 0,
+    log_count: u64 = 0,
+    event_total_bytes: u64 = 0,
+    agent_count: u64 = 0,
+    agent_ceiling_error: Option<str> = .None,
+    fatal_host_error: Option<str> = .None,
+    timed_out: bool = false,
+    cancelled: bool = false,
+    cancel_notified: bool = false,
+}
+
+priv struct WfHostSummary {
+    agent_ceiling_error: Option<str>,
+    fatal_host_error: Option<str>,
+    timed_out: bool,
+    cancelled: bool,
+    cancel_notified: bool,
+}
+
+priv fn wf_release_host_state(move st: std.sync.Shared<std.sync.Mutex<WfHostState>>) {
+    std.sync.Shared.release_mutex<WfHostState>(move st)
+}
+
+priv fn wf_notify_cancel_once(st: std.sync.Shared<std.sync.Mutex<WfHostState>>) needs { WorkflowVmBridge } {
+    let should_notify = std.sync.Shared.with_mutex<WfHostState, bool>(st, { mut s =>
+        if s.cancel_notified {
+            false
+        } else {
+            s.cancel_notified = true
+            true
+        }
+    })
+    if should_notify {
+        WorkflowVmBridge.on_cancel()
+    }
+}
+
+priv fn wf_check_stop(st: std.sync.Shared<std.sync.Mutex<WfHostState>>) -> bool needs { WorkflowVmBridge, std.sys.Clock } {
+    let ext_cancelled = WorkflowVmBridge.is_cancelled()
+    let now = std.sys.Clock.now()
+    let stopped = std.sync.Shared.with_mutex<WfHostState, bool>(st, { mut s =>
+        if s.cancelled {
+            true
+        } else if ext_cancelled {
+            s.cancelled = true
+            true
+        } else if now >= s.deadline_ns {
+            s.timed_out = true
+            s.cancelled = true
+            true
+        } else {
+            false
+        }
+    })
+    if stopped {
+        wf_notify_cancel_once(st)
+    }
+    stopped
+}
+
+@derive(Copy, Eq)
+priv enum WfEventKind {
+    Phase,
+    Log,
+}
+
+priv fn wf_reserve_event(
+    st: std.sync.Shared<std.sync.Mutex<WfHostState>>,
+    kind: WfEventKind,
+    byte_cost: u64,
+) -> bool {
+    std.sync.Shared.with_mutex<WfHostState, bool>(st, { mut s =>
+        if s.cancelled {
+            return false
+        }
+        let within_count = match kind {
+            .Phase => s.phase_count < WF_MAX_PHASE_EVENTS,
+            .Log => s.log_count < WF_MAX_LOG_EVENTS,
+        }
+        if !within_count {
+            return false
+        }
+        if byte_cost > WF_MAX_EVENT_TOTAL_BYTES || s.event_total_bytes > WF_MAX_EVENT_TOTAL_BYTES - byte_cost {
+            return false
+        }
+        match kind {
+            .Phase => s.phase_count += 1,
+            .Log => s.log_count += 1,
+        }
+        s.event_total_bytes += byte_cost
+        true
+    })
+}
+
+priv fn wf_meta_err_json(message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("message", message)
+    w.end_object()
+    w.finish()
+}
+
+priv fn wf_serialize_reply(reply: WorkflowAgentBridgeReply) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", reply.ok)
+    w.key("value")
+    match reply.value {
+        .Some(v) => w.value<std.json.Value>(v),
+        .None => w.null(),
+    }
+    w.key("message")
+    match reply.message {
+        .Some(m) => w.str(m),
+        .None => w.null(),
+    }
+    let spent = if std.f64.is_finite(reply.spent_usd) { reply.spent_usd } else { 0.0 }
+    w.field_f64("spent_usd", spent)
+    w.field_bool("fatal", reply.fatal)
+    w.end_object()
+    w.finish()
+}
+
+priv fn wf_handle_meta(
+    st: std.sync.Shared<std.sync.Mutex<WfHostState>>,
+    args: Vec<ps.Value>,
+) -> ps.Return needs { WorkflowVmBridge, std.sys.Clock } {
+    if wf_check_stop(st) {
+        return ps.Return.Interrupt
+    }
+    let first = std.sync.Shared.with_mutex<WfHostState, bool>(st, { mut s =>
+        if s.meta_called {
+            false
+        } else {
+            s.meta_called = true
+            true
+        }
+    })
+    if !first {
+        return ps.Return.Value { value: ps.str(wf_meta_err_json("workflow meta already initialized")) }
+    }
+    let meta_json = wf_arg_string(args, 0)
+    let val = try { std.json.Value.parse(meta_json)? } catch {
+        e => return ps.Return.Value { value: ps.str(wf_meta_err_json("meta is invalid: ${e.format()}")) }
+    }
+    let meta = try { validate_workflow_meta_value(val)? } catch {
+        js_compile.CompileIssues { issues } => {
+            let parts: Vec<str> = []
+            for issue in issues {
+                parts.push("${issue.path}: ${issue.message}")
+            }
+            return ps.Return.Value {
+                value: ps.str(wf_meta_err_json("meta is invalid: ${std.text.join(parts, "; ")}")),
+            }
+        }
+    }
+    let ack = try {
+        WorkflowVmBridge.on_meta(meta)?
+        "{\"ok\":true}"
+    } catch {
+        WorkflowBridgeError { message } => wf_meta_err_json(message)
+    }
+    if wf_check_stop(st) {
+        return ps.Return.Interrupt
+    }
+    ps.Return.Value { value: ps.str(ack) }
+}
+
+priv fn wf_handle_phase(
+    st: std.sync.Shared<std.sync.Mutex<WfHostState>>,
+    args: Vec<ps.Value>,
+) -> ps.Return needs { WorkflowVmBridge } {
+    let title = wf_arg_string(args, 0)
+    let clipped = wf_clip_event_string(title, WF_MAX_PHASE_CHARS, WF_MAX_PHASE_BYTES)
+    let byte_cost: u64 = if clipped.is_empty() { 1 } else { clipped.len() }
+    if !wf_reserve_event(st, WfEventKind.Phase, byte_cost) {
+        return ps.Return.Value { value: ps.Value.Undefined }
+    }
+    let err_msg: Option<str> = try {
+        WorkflowVmBridge.on_phase(clipped)?
+        .None
+    } catch {
+        WorkflowBridgeError { message } => .Some(message)
+    }
+    if err_msg is .Some(msg) {
+        std.sync.Shared.with_mutex<WfHostState, ()>(st, { mut s =>
+            s.fatal_host_error = .Some(msg.clone())
+            s.cancelled = true
+        })
+        wf_notify_cancel_once(st)
+        return ps.Return.Interrupt
+    }
+    ps.Return.Value { value: ps.Value.Undefined }
+}
+
+priv fn wf_handle_log(
+    st: std.sync.Shared<std.sync.Mutex<WfHostState>>,
+    args: Vec<ps.Value>,
+) -> ps.Return needs { WorkflowVmBridge } {
+    let message = wf_arg_string(args, 0)
+    let clipped = wf_clip_event_string(message, WF_MAX_LOG_CHARS, WF_MAX_LOG_BYTES)
+    let byte_cost: u64 = if clipped.is_empty() { 1 } else { clipped.len() }
+    if !wf_reserve_event(st, WfEventKind.Log, byte_cost) {
+        return ps.Return.Value { value: ps.Value.Undefined }
+    }
+    WorkflowVmBridge.on_log(clipped)
+    ps.Return.Value { value: ps.Value.Undefined }
+}
+
+priv fn wf_handle_agent(
+    st: std.sync.Shared<std.sync.Mutex<WfHostState>>,
+    args: Vec<ps.Value>,
+) -> ps.Return needs { WorkflowVmBridge, std.sys.Clock } {
+    if wf_check_stop(st) {
+        return ps.Return.Interrupt
+    }
+    let within_ceiling = std.sync.Shared.with_mutex<WfHostState, bool>(st, { mut s =>
+        if s.agent_count >= WORKFLOW_MAX_AGENTS_PER_RUN {
+            s.agent_ceiling_error = .Some("workflow exceeded the ${WORKFLOW_MAX_AGENTS_PER_RUN}-agent ceiling")
+            s.cancelled = true
+            false
+        } else {
+            s.agent_count += 1
+            true
+        }
+    })
+    if !within_ceiling {
+        wf_notify_cancel_once(st)
+        return ps.Return.Interrupt
+    }
+    let payload = wf_arg_string(args, 0)
+    let reply = WorkflowVmBridge.run_agent(payload)
+    if reply.fatal {
+        let msg = reply.message.clone() ?? "workflow fatal error"
+        std.sync.Shared.with_mutex<WfHostState, ()>(st, { mut s =>
+            s.fatal_host_error = .Some(msg.clone())
+            s.cancelled = true
+        })
+        wf_notify_cancel_once(st)
+        return ps.Return.Interrupt
+    }
+    if wf_check_stop(st) {
+        return ps.Return.Interrupt
+    }
+    ps.Return.Value { value: ps.str(wf_serialize_reply(reply)) }
+}
+
+priv layer WfHost(move st: std.sync.Shared<std.sync.Mutex<WfHostState>>): ps.Host needs { WorkflowVmBridge, std.sys.Clock } {
+    defer wf_release_host_state(move st)
+
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        if name == WF_HOST_CONSOLE_FN {
+            return ps.Return.Value { value: ps.Value.Undefined }
+        }
+        if name == WF_HOST_META_FN {
+            return wf_handle_meta(st, args)
+        }
+        if name == WF_HOST_PHASE_FN {
+            return wf_handle_phase(st, args)
+        }
+        if name == WF_HOST_LOG_FN {
+            return wf_handle_log(st, args)
+        }
+        if name == WF_HOST_AGENT_FN {
+            return wf_handle_agent(st, args)
+        }
+        ps.Return.Fail { failure: ps.failure("HostFailure", "unknown host function '${name}'") }
+    }
+
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn resolve(ns: str, _path: Vec<str>) -> ps.Resolved {
+        ps.Resolved.Missing { failure: ps.failure("NotFound", "no resolver registered for namespace '${ns}'") }
+    }
+    fn module(name: str) -> ps.ModuleSource {
+        ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "module '${name}' not found") }
+    }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+}
+
+/// Executes a pre-compiled workflow module inside an isolated `psychoscript` 0.10.3 runtime with
+/// `DeterminismMode.WorkflowTraps`, frozen intrinsics, the `1_000`-agent ceiling, bounded
+/// `phase`/`log` events, and synchronous [[WorkflowVmBridge]] callbacks.
+pub fn execute_workflow_module(
+    opts: WorkflowVmRunOptions,
+) -> std.json.Value needs { WorkflowVmBridge, std.sys.Clock } fails { VmError } {
+    if opts.cancelled || WorkflowVmBridge.is_cancelled() {
+        WorkflowVmBridge.on_cancel()
+        fail VmError.Cancelled
+    }
+
+    let module_fn_js = try { js_compile.prepare_workflow_module_js(opts.js)? } catch {
+        js_compile.CompileError { message } => fail VmError.Execution { message }
+    }
+
+    let timeout_ms: u64 = if opts.run_timeout_ms == 0 { 1 } else { opts.run_timeout_ms }
+    let slice_timeout_ms: u64 = if timeout_ms < DEFAULT_WALL_CLOCK_TIMEOUT_MS {
+        timeout_ms
+    } else {
+        DEFAULT_WALL_CLOCK_TIMEOUT_MS
+    }
+    let max_memory_bytes: u64 = if opts.max_memory_bytes < WF_MIN_HEAP_BYTES {
+        WF_MIN_HEAP_BYTES
+    } else {
+        opts.max_memory_bytes
+    }
+    let program = wf_build_workflow_program(module_fn_js, opts.budget_total, opts.args_json)
+    let computed = compute_limits(
+        IsolateLimits {
+            max_memory_bytes,
+            max_stack_bytes: DEFAULT_ISOLATE_MAX_STACK_BYTES,
+            wall_clock_timeout_ms: timeout_ms,
+            max_steps: opts.max_steps,
+            freeze_intrinsics: true,
+        },
+        .Some(slice_timeout_ms),
+        program.len(),
+    )
+
+    let globals: Vec<ps.Global> = Vec.with_capacity<ps.Global>(STRIPPED_GLOBALS.len() + 6)
+    for name in STRIPPED_GLOBALS {
+        globals.push(ps.Global.Value { name: name.clone(), value: ps.Value.Undefined })
+    }
+    globals.push(ps.Global.Value { name: "console", value: ps.Value.Undefined })
+    globals.push(ps.Global.HostFn { name: WF_HOST_CONSOLE_FN })
+    globals.push(ps.Global.HostFn { name: WF_HOST_META_FN })
+    globals.push(ps.Global.HostFn { name: WF_HOST_PHASE_FN })
+    globals.push(ps.Global.HostFn { name: WF_HOST_LOG_FN })
+    globals.push(ps.Global.HostFn { name: WF_HOST_AGENT_FN })
+
+    let spec = ps.RunSpec {
+        purpose: ps.Purpose.Program,
+        mode: ps.Mode.Plan {
+            no_clock: WORKFLOW_CLOCK_DENY_MESSAGE,
+            no_random: WORKFLOW_RANDOM_DENY_MESSAGE,
+        },
+        labels: false,
+        derive_prefixes: [],
+        globals: move globals,
+        bindings: [],
+        limits: computed.ps_limits,
+        std: .None,
+        typescript: false,
+    }
+    let script = ps.Script { name: "workflow.js", code: move program }
+
+    let deadline_ns = wf_deadline_ns(std.sys.Clock.now(), timeout_ms)
+    let shared = std.sync.Shared.new_mutex<WfHostState>(WfHostState { deadline_ns })
+    let for_host = shared.share()
+    let outcome = provide { WfHost(move for_host), ps.InternalSecrets } {
+        ps.run_pure(spec, script)
+    }
+
+    let summary = std.sync.Shared.with_mutex<WfHostState, WfHostSummary>(shared, { mut s =>
+        WfHostSummary {
+            agent_ceiling_error: std.mem.take(mut s.agent_ceiling_error),
+            fatal_host_error: std.mem.take(mut s.fatal_host_error),
+            timed_out: s.timed_out,
+            cancelled: s.cancelled,
+            cancel_notified: s.cancel_notified,
+        }
+    })
+    std.sync.Shared.release_mutex<WfHostState>(move shared)
+
+    if summary.agent_ceiling_error is .Some(msg) {
+        if !summary.cancel_notified { WorkflowVmBridge.on_cancel() }
+        fail VmError.Execution { message: msg }
+    }
+    if summary.fatal_host_error is .Some(msg) {
+        if !summary.cancel_notified { WorkflowVmBridge.on_cancel() }
+        fail VmError.Execution { message: msg }
+    }
+    if summary.timed_out {
+        if !summary.cancel_notified { WorkflowVmBridge.on_cancel() }
+        fail VmError.TimedOut { timeout_ms }
+    }
+    if summary.cancelled {
+        if !summary.cancel_notified { WorkflowVmBridge.on_cancel() }
+        fail VmError.Cancelled
+    }
+
+    try {
+        parse_json_envelope(
+            outcome,
+            timeout_ms,
+            .Some(slice_timeout_ms),
+            max_memory_bytes,
+            computed.max_steps,
+            "workflow returned invalid JSON",
+        )?
+    } catch {
+        err => {
+            if !summary.cancel_notified { WorkflowVmBridge.on_cancel() }
+            fail err
+        }
+    }
+}
+
+priv fn wf_deadline_ns(now_ns: u64, timeout_ms: u64) -> u64 {
+    if timeout_ms > (std.u64.MAX - now_ns) / WF_NS_PER_MS {
+        std.u64.MAX
+    } else {
+        now_ns + timeout_ms * WF_NS_PER_MS
+    }
+}
+
+priv fn wf_arg_string(args: Vec<ps.Value>, index: u64) -> str {
+    match args.get_view(index) {
+        .Some(v) => v.text() ?? "",
+        .None => "",
+    }
+}
+
+priv fn wf_clip_event_string(raw: str, max_chars: u64, max_bytes: u64) -> str {
+    let n = raw.len()
+    let pos: u64 = 0
+    let chars: u64 = 0
+    while pos < n && chars < max_chars {
+        let dec = std.text.decode_char(raw, pos)
+        if pos + dec.len > max_bytes {
+            break
+        }
+        pos += dec.len
+        chars += 1
+    }
+    if pos >= n {
+        raw.clone()
+    } else {
+        raw[0..pos].clone()
+    }
+}
+
+priv fn wf_is_ascii_unicode_space(b: u8) -> bool {
+    b == ' ' || (b >= '\t' && b <= '\r')
+}
+
+priv fn wf_trim_unicode_view(s: str) -> view str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n {
+        let b = s.byte(start)
+        if b < 128 {
+            if !wf_is_ascii_unicode_space(b) { break }
+            start += 1
+        } else {
+            let dec = std.text.decode_char(s, start)
+            if !std.text.is_whitespace(dec.c) { break }
+            start += dec.len
+        }
+    }
+    let end = n
+    while end > start {
+        let b = s.byte(end - 1)
+        if b < 128 {
+            if !wf_is_ascii_unicode_space(b) { break }
+            end -= 1
+        } else {
+            let prev = std.text.char_start_before(s, end)
+            let dec = std.text.decode_char(s, prev)
+            if !std.text.is_whitespace(dec.c) { break }
+            end = prev
+        }
+    }
+    s[start..end]
+}

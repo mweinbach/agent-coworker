@@ -1,0 +1,966 @@
+/// Wire-protocol request builders and response parsers for:
+/// - Area (3): STS `AssumeRole` and `AssumeRoleWithWebIdentity` (Query/XML)
+/// - Area (4): Container credentials (ECS / EKS Pod Identity) and EC2 IMDSv2
+/// - Area (5): AWS SSO (legacy + `sso_session`, OIDC `CreateToken` refresh,
+///   and portal `GetRoleCredentials`)
+namespace aws_auth
+
+// ---------------------------------------------------------------------------
+// Minimal strict XML element extractor for AWS STS responses
+// ---------------------------------------------------------------------------
+
+priv fn xml_local_name(name: str) -> view str {
+    let colon = std.text.find_byte_in(name, 0, name.len(), ':')
+    if colon < name.len() { name[colon + 1..name.len()] } else { name[0..name.len()] }
+}
+
+priv fn xml_unescape(raw: str) -> str fails { AuthError } {
+    if !raw.contains("&") { return raw.clone() }
+    let out = std.text.Builder.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == '&' {
+            let semi = std.text.find_byte_in(raw, i + 1, n, ';')
+            if semi >= n { fail auth_err("unterminated XML entity reference") }
+            let ent: view str = raw[i + 1..semi]
+            if ent == "amp" { out.push_byte('&') }
+            else if ent == "lt" { out.push_byte('<') }
+            else if ent == "gt" { out.push_byte('>') }
+            else if ent == "quot" { out.push_byte('"') }
+            else if ent == "apos" { out.push_byte('\'') }
+            else if ent.starts_with("#x") || ent.starts_with("#X") {
+                let hex_part: view str = ent[2..ent.len()]
+                if hex_part.is_empty() || hex_part.len() > 6 {
+                    fail auth_err("invalid XML hex character reference")
+                }
+                let cp: u32 = 0
+                for k in 0..hex_part.len() {
+                    let .Some(d) = hex_val(hex_part.byte(k)) else {
+                        fail auth_err("invalid XML hex character reference")
+                    }
+                    cp = cp * 16 + d.to_u32()
+                }
+                if cp == 0 || cp >= 1_114_112 || (cp >= 55_296 && cp <= 57_343) {
+                    fail auth_err("XML character reference out of Unicode scalar range")
+                }
+                let _ = out.push_scalar(cp)
+            } else if ent.starts_with("#") {
+                let dec_part: view str = ent[1..ent.len()]
+                let cp_u = try { std.num.parse_u64(dec_part)? } catch {
+                    std.Malformed { .. } => fail auth_err("invalid XML numeric character reference")
+                    std.Overflow { .. } => fail auth_err("XML numeric character reference overflow")
+                }
+                if cp_u == 0 || cp_u >= 1_114_112 || (cp_u >= 55_296 && cp_u <= 57_343) {
+                    fail auth_err("XML character reference out of Unicode scalar range")
+                }
+                let _ = out.push_scalar(cp_u.to_u32())
+            } else {
+                fail auth_err("unsupported XML entity reference")
+            }
+            i = semi + 1
+        } else if b < 128 {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let d = std.text.decode_char(raw, i)
+            let step = d.len
+            out.push_str(raw[i..i + step])
+            i += step
+        }
+    }
+    out.finish()
+}
+
+/// Finds the inner text of the first XML element matching local-name path
+/// `path` (e.g. `["AssumeRoleResponse", "AssumeRoleResult", "Credentials", "AccessKeyId"]`).
+/// Handles namespace prefixes, attributes, comments, processing instructions,
+/// and CDATA sections.
+pub fn xml_find_text(xml: str, path: [str]) -> Option<str> fails { AuthError } {
+    if path.len == 0 { return .None }
+    let stack: Vec<str> = []
+    let capturing = false
+    let capture_depth: u64 = 0
+    let buf = std.text.Builder.new()
+    let n = xml.len()
+    let i: u64 = 0
+
+    while i < n {
+        let lt = std.text.find_byte_in(xml, i, n, '<')
+        if lt > i && capturing && stack.len() == capture_depth {
+            let seg_v: view str = xml[i..lt]
+            let seg = seg_v.to_owned()
+            let unesc = xml_unescape(seg)?
+            buf.push_str(unesc)
+        }
+        if lt >= n { break }
+
+        // Comment <!-- ... -->
+        if std.text.matches_at(xml, lt, "<!--") {
+            let .Some(end) = std.text.find_sub_in(xml, lt + 4, n, "-->") else {
+                fail auth_err("unterminated XML comment")
+            }
+            i = end + 3
+            continue
+        }
+        // CDATA <![CDATA[ ... ]]>
+        if std.text.matches_at(xml, lt, "<![CDATA[") {
+            let .Some(end) = std.text.find_sub_in(xml, lt + 9, n, "]]>") else {
+                fail auth_err("unterminated XML CDATA section")
+            }
+            if capturing && stack.len() == capture_depth {
+                buf.push_str(xml[lt + 9..end])
+            }
+            i = end + 3
+            continue
+        }
+        // Processing instruction <? ... ?>
+        if std.text.matches_at(xml, lt, "<?") {
+            let .Some(end) = std.text.find_sub_in(xml, lt + 2, n, "?>") else {
+                fail auth_err("unterminated XML processing instruction")
+            }
+            i = end + 2
+            continue
+        }
+        // Reject all remaining XML markup declarations (<!DOCTYPE, <!ENTITY, <!ELEMENT, <!ATTLIST, etc.)
+        if std.text.matches_at(xml, lt, "<!") {
+            fail auth_err("XML markup declarations are not permitted")
+        }
+
+        // Scan to closing `>`, respecting quoted attribute values
+        let gt = lt + 1
+        let quote: u8 = 0
+        while gt < n {
+            let c = xml.byte(gt)
+            if quote != 0 {
+                if c == quote { quote = 0 }
+            } else if c == '"' || c == '\'' {
+                quote = c
+            } else if c == '>' {
+                break
+            }
+            gt += 1
+        }
+        if gt >= n { fail auth_err("unterminated XML tag") }
+        let inner: view str = xml[lt + 1..gt].trim_view()
+        if inner.is_empty() { fail auth_err("empty XML tag") }
+
+        if inner.byte(0) == '/' {
+            let close_raw: view str = inner[1..inner.len()].trim_view()
+            let close_local: view str = xml_local_name(close_raw)
+            if stack.is_empty() { fail auth_err("unexpected XML closing tag") }
+            let top_idx = stack.len() - 1
+            if stack[top_idx] != close_local {
+                fail auth_err("mismatched XML closing tag")
+            }
+            if capturing && stack.len() == capture_depth {
+                return .Some(buf.finish())
+            }
+            stack.truncate(top_idx)
+        } else {
+            let self_closing = inner.byte(inner.len() - 1) == '/'
+            let body_end = if self_closing { inner.len() - 1 } else { inner.len() }
+            let name_end: u64 = 0
+            while name_end < body_end && !std.text.is_ascii_space(inner.byte(name_end)) {
+                name_end += 1
+            }
+            if name_end == 0 { fail auth_err("XML tag missing name") }
+            let local: view str = xml_local_name(inner[0..name_end])
+            if stack.len() >= 64 { fail auth_err("XML nesting depth exceeded") }
+            stack.push(local.to_owned())
+            let matched = !capturing && stack.len() == path.len
+            if matched {
+                let all_eq = for k in 0..path.len {
+                    if stack[k] != path[k] { break false }
+                } else {
+                    true
+                }
+                if all_eq {
+                    if self_closing { return .Some("") }
+                    capturing = true
+                    capture_depth = stack.len()
+                }
+            }
+            if self_closing {
+                stack.truncate(stack.len() - 1)
+            }
+        }
+        i = gt + 1
+    }
+    if capturing || !stack.is_empty() {
+        fail auth_err("unclosed XML element")
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Area (3): STS AssumeRole & AssumeRoleWithWebIdentity
+// ---------------------------------------------------------------------------
+
+priv fn validate_http_endpoint_url(raw: str, label: str) -> str fails { AuthError } {
+    let trimmed: view str = raw.trim_view()
+    let parsed = try { parse_url(trimmed)? } catch {
+        AuthError { message } => fail auth_err("invalid ${label}: ${message}")
+    }
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        fail auth_err("invalid ${label}: scheme must be http or https")
+    }
+    if parsed.has_userinfo || parsed.has_fragment {
+        fail auth_err("invalid ${label}: userinfo and fragments are not permitted")
+    }
+    trimmed.to_owned()
+}
+
+priv fn resolve_sts_endpoint(
+    sts_region: str,
+    step_override: Option<str>,
+    env: Map<str, str>,
+) -> str fails { AuthError } {
+    if trim_opt(step_override) is .Some(ov) {
+        return validate_http_endpoint_url(ov, "STS endpoint_url")?
+    }
+    if env_trimmed(env, "AWS_ENDPOINT_URL_STS") is .Some(ov) {
+        return validate_http_endpoint_url(ov, "AWS_ENDPOINT_URL_STS")?
+    }
+    if env_trimmed(env, "AWS_ENDPOINT_URL") is .Some(ov) {
+        return validate_http_endpoint_url(ov, "AWS_ENDPOINT_URL")?
+    }
+    let reg = validate_aws_region(sts_region)?
+    let suffix = aws_dns_suffix(reg)
+    "https://sts.${reg}.${suffix}/"
+}
+
+priv fn default_session_name(prefix: str, now_ms: i64) -> str {
+    let ms = if now_ms < 0 { 0 } else { now_ms }
+    let s = "${prefix}-"
+    std.text.push_i64(mut s, ms)
+    s
+}
+
+/// Builds a SigV4-signed STS `AssumeRole` HTTP request.
+pub fn build_assume_role_request(
+    base_creds: Credentials,
+    step: AssumeRoleStep,
+    sts_region: str,
+    env: Map<str, str>,
+    now_ms: i64,
+) -> HttpRequest fails { AuthError } {
+    let url = resolve_sts_endpoint(sts_region, step.endpoint_url, env)?
+    let session_name = match trim_opt(step.role_session_name) {
+        .Some(sn) => move sn
+        .None => default_session_name("assume-role-from-profile", now_ms)
+    }
+    let body_b = std.text.Builder.new()
+    body_b.push_str("Action=AssumeRole&Version=2011-06-15&RoleArn=")
+    body_b.push_str(uri_encode(step.role_arn, true))
+    body_b.push_str("&RoleSessionName=")
+    body_b.push_str(uri_encode(session_name, true))
+    if trim_opt(step.external_id) is .Some(ext) {
+        body_b.push_str("&ExternalId=")
+        body_b.push_str(uri_encode(ext, true))
+    }
+    if step.duration_seconds is .Some(dur) {
+        body_b.push_str("&DurationSeconds=")
+        body_b.push_u64(dur)
+    }
+    let body_str = body_b.finish()
+    let body_bytes = std.bytes.of_str(body_str)
+
+    let headers: Vec<HttpHeader> = [
+        HttpHeader { name: "content-type", value: "application/x-www-form-urlencoded; charset=utf-8" },
+    ]
+    let sign_params = SigV4Params {
+        method: "POST",
+        url: url.clone(),
+        headers: [HttpHeader { name: "content-type", value: "application/x-www-form-urlencoded; charset=utf-8" }],
+        aws_region: sts_region.clone(),
+        service: "sts",
+        timestamp_ms: now_ms,
+        settings: SigningSettings.default_settings(),
+    }
+    let bv = body_bytes.view_of()
+    let signed = sign_v4(sign_params, bv, base_creds)?
+    apply_headers(mut headers, signed.headers)
+
+    HttpRequest {
+        method: "POST",
+        url: move url,
+        headers: move headers,
+        body: move body_bytes,
+        body_sensitive: false,
+        no_proxy: false,
+        redirect: .SameOrigin,
+        connect_timeout_ms: 5_000,
+        timeout_ms: PROFILE_RESOLUTION_TIMEOUT_MS,
+        max_body_bytes: CONTAINER_MAX_BODY_BYTES,
+    }
+}
+
+/// Builds an unsigned STS `AssumeRoleWithWebIdentity` HTTP request.
+/// Marks `body_sensitive = true` because the body carries `WebIdentityToken`.
+pub fn build_web_identity_request(
+    role_arn: str,
+    web_identity_token: str,
+    session_name: Option<str>,
+    sts_region: str,
+    endpoint_override: Option<str>,
+    env: Map<str, str>,
+    now_ms: i64,
+) -> HttpRequest fails { AuthError } {
+    let tok: view str = web_identity_token.trim_view()
+    if tok.is_empty() {
+        fail auth_err("web identity token file is empty")
+    }
+    let url = resolve_sts_endpoint(sts_region, endpoint_override, env)?
+    let sn = match trim_opt(session_name) {
+        .Some(v) => move v
+        .None => default_session_name("cowork-bedrock", now_ms)
+    }
+    let body_b = std.text.Builder.new()
+    body_b.push_str("Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=")
+    body_b.push_str(uri_encode(role_arn, true))
+    body_b.push_str("&RoleSessionName=")
+    body_b.push_str(uri_encode(sn, true))
+    body_b.push_str("&WebIdentityToken=")
+    body_b.push_str(uri_encode(tok, true))
+    let body_bytes = std.bytes.of_str(body_b.finish())
+
+    HttpRequest {
+        method: "POST",
+        url: move url,
+        headers: [
+            HttpHeader { name: "content-type", value: "application/x-www-form-urlencoded; charset=utf-8" },
+        ],
+        body: move body_bytes,
+        body_sensitive: true,
+        no_proxy: false,
+        redirect: .SameOrigin,
+        connect_timeout_ms: 5_000,
+        timeout_ms: PROFILE_RESOLUTION_TIMEOUT_MS,
+        max_body_bytes: CONTAINER_MAX_BODY_BYTES,
+    }
+}
+
+/// Parses an STS `AssumeRoleResponse` or `AssumeRoleWithWebIdentityResponse`
+/// (pass `response_tag = "AssumeRoleResponse"` and `result_tag = "AssumeRoleResult"`).
+/// Never echoes raw response bodies in error messages.
+pub fn parse_sts_response(
+    resp: HttpResponse,
+    response_tag: str,
+    result_tag: str,
+) -> Credentials fails { AuthError } {
+    let body_str = try { std.bytes.to_str(resp.body.view_of())? } catch {
+        std.Malformed { .. } => fail auth_err("STS returned invalid UTF-8")
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        let code_p: Vec<str> = ["ErrorResponse", "Error", "Code"]
+        let msg_p: Vec<str> = ["ErrorResponse", "Error", "Message"]
+        let code = (try xml_find_text(body_str, code_p.view_of())).ok()
+        let msg = (try xml_find_text(body_str, msg_p.view_of())).ok()
+        let st_s = ""
+        std.text.push_u64(mut st_s, resp.status.to_u64())
+        let c_txt = match code {
+            .Some(inner) => match inner {
+                .Some(v) => v.trim()
+                .None => ""
+            }
+            .None => ""
+        }
+        let m_txt = match msg {
+            .Some(inner) => match inner {
+                .Some(v) => safe_snippet(v, MAX_ERROR_SNIPPET_CHARS)
+                .None => ""
+            }
+            .None => ""
+        }
+        if !c_txt.is_empty() && !m_txt.is_empty() {
+            fail auth_err("STS returned HTTP ${st_s} (${c_txt}): ${m_txt}")
+        } else if !c_txt.is_empty() {
+            fail auth_err("STS returned HTTP ${st_s} (${c_txt})")
+        } else if !m_txt.is_empty() {
+            fail auth_err("STS returned HTTP ${st_s}: ${m_txt}")
+        }
+        fail auth_err("STS returned HTTP ${st_s}")
+    }
+
+    let ak_p: Vec<str> = [response_tag.clone(), result_tag.clone(), "Credentials", "AccessKeyId"]
+    let sk_p: Vec<str> = [response_tag.clone(), result_tag.clone(), "Credentials", "SecretAccessKey"]
+    let st_p: Vec<str> = [response_tag.clone(), result_tag.clone(), "Credentials", "SessionToken"]
+    let ex_p: Vec<str> = [response_tag.clone(), result_tag.clone(), "Credentials", "Expiration"]
+
+    let .Some(ak_raw) = xml_find_text(body_str, ak_p.view_of())? else {
+        fail auth_err("STS response is missing AccessKeyId")
+    }
+    let .Some(sk_raw) = xml_find_text(body_str, sk_p.view_of())? else {
+        fail auth_err("STS response is missing SecretAccessKey")
+    }
+    let ak = ak_raw.trim()
+    let sk = sk_raw.trim()
+    if ak.is_empty() { fail auth_err("STS response AccessKeyId is empty") }
+    if sk.is_empty() { fail auth_err("STS response SecretAccessKey is empty") }
+    let st: Option<str> = match xml_find_text(body_str, st_p.view_of())? {
+        .Some(v) => {
+            let t = v.trim()
+            if t.is_empty() { .None } else { .Some(move t) }
+        }
+        .None => .None
+    }
+    let exp_ms: Option<i64> = match xml_find_text(body_str, ex_p.view_of())? {
+        .Some(v) => {
+            let t = v.trim()
+            if t.is_empty() {
+                .None
+            } else {
+                let ms = try { parse_rfc3339_ms(t)? } catch {
+                    AuthError { message } => fail auth_err("STS response returned invalid Expiration: ${message}")
+                }
+                .Some(ms)
+            }
+        }
+        .None => .None
+    }
+    Credentials.from_parts(ak, sk, st, exp_ms)
+}
+
+// ---------------------------------------------------------------------------
+// Area (4): Container credentials (ECS / EKS Pod Identity) & EC2 IMDSv2
+// ---------------------------------------------------------------------------
+
+priv fn is_allowed_container_ipv4(oct: [u8; 4]) -> bool {
+    oct[0] == 127
+        || (oct[0] == 169 && oct[1] == 254 && oct[2] == 170 && oct[3] == 2)
+        || (oct[0] == 169 && oct[1] == 254 && oct[2] == 170 && oct[3] == 23)
+}
+
+priv fn is_allowed_container_ipv6(b: [u8; 16]) -> bool {
+    let is_loopback = b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0
+        && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0
+        && b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0
+        && b[12] == 0 && b[13] == 0 && b[14] == 0 && b[15] == 1
+    let is_eks_pod_id = b[0] == 253 && b[1] == 0 && b[2] == 14 && b[3] == 194
+        && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0
+        && b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0
+        && b[12] == 0 && b[13] == 0 && b[14] == 0 && b[15] == 35
+    is_loopback || is_eks_pod_id
+}
+
+/// Validates `AWS_CONTAINER_CREDENTIALS_FULL_URI`: must use `https`, or `http`
+/// targeting loopback (`127.0.0.0/8`, `::1`, `localhost`), ECS
+/// (`169.254.170.2`), or EKS Pod Identity (`169.254.170.23`, `fd00:ec2::23`).
+pub fn validate_container_full_uri(full: str) fails { AuthError } {
+    let parsed = try { parse_url(full)? } catch {
+        AuthError { message } => fail auth_err("AWS_CONTAINER_CREDENTIALS_FULL_URI '${full}' is not a valid URL: ${message}")
+    }
+    if parsed.has_fragment {
+        fail auth_err("AWS_CONTAINER_CREDENTIALS_FULL_URI '${full}' must not contain a fragment")
+    }
+    if parsed.scheme == "https" {
+        return
+    }
+    let allowed = if parsed.scheme == "http" {
+        if parsed.host_is_ipv6_literal {
+            match (try std.sys.Ipv6Addr.parse(parsed.host)) {
+                .Ok(ip6) => is_allowed_container_ipv6(ip6.octets())
+                .Err(_) => false
+            }
+        } else {
+            match (try std.sys.Ipv4Addr.parse(parsed.host)) {
+                .Ok(ip4) => is_allowed_container_ipv4(ip4.octets())
+                .Err(_) => std.text.eq_ignore_ascii_case(parsed.host, "localhost")
+            }
+        }
+    } else {
+        false
+    }
+    if !allowed {
+        fail auth_err("AWS_CONTAINER_CREDENTIALS_FULL_URI '${full}' must use https, or http with a loopback, ECS (169.254.170.2) or EKS Pod Identity (169.254.170.23 / fd00:ec2::23) address")
+    }
+}
+
+priv fn resolve_container_uri(env: Map<str, str>) -> str fails { AuthError } {
+    if env_trimmed(env, "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") is .Some(rel) {
+        let sep = if rel.starts_with("/") { "" } else { "/" }
+        let full = "${ECS_CONTAINER_CREDENTIALS_HOST}${sep}${rel}"
+        let _ = parse_url(full)?
+        return full
+    }
+    if env_trimmed(env, "AWS_CONTAINER_CREDENTIALS_FULL_URI") is .Some(full) {
+        validate_container_full_uri(full)?
+        return full
+    }
+    fail auth_err("no container credentials URI is set")
+}
+
+/// Builds a container credentials GET request (ECS / EKS Pod Identity).
+pub fn build_container_request(
+    uri: str,
+    auth_token: Option<str>,
+    attempt: u64,
+) -> HttpRequest fails { AuthError } {
+    let headers: Vec<HttpHeader> = [
+        HttpHeader { name: "accept", value: "application/json" },
+    ]
+    if trim_opt(auth_token) is .Some(tok) {
+        if !is_valid_header_value(tok) {
+            fail auth_err("container authorization token contains invalid HTTP header characters")
+        }
+        headers.push(HttpHeader { name: "authorization", value: move tok, sensitive: true })
+    }
+    let delay: u64 = if attempt > 0 { 100 * attempt } else { 0 }
+    HttpRequest {
+        method: "GET",
+        url: uri.clone(),
+        headers: move headers,
+        body: [],
+        body_sensitive: false,
+        no_proxy: true,
+        redirect: .SameOrigin,
+        connect_timeout_ms: CONTAINER_CONNECT_TIMEOUT_MS,
+        timeout_ms: CONTAINER_REQUEST_TIMEOUT_MS,
+        max_body_bytes: CONTAINER_MAX_BODY_BYTES,
+        delay_ms: delay,
+    }
+}
+
+/// Parses container credentials / IMDS IAM role JSON (`AccessKeyId`,
+/// `SecretAccessKey`, optional `Token`, optional `Expiration`, optional `Code`/`Message`).
+/// Never echoes raw JSON body in errors so secrets cannot leak.
+pub fn parse_container_credentials(body: str) -> Credentials fails { AuthError } {
+    let val = try { std.json.Value.parse(body)? } catch {
+        std.json.Bad { .. } => fail auth_err("credentials endpoint returned invalid JSON")
+    }
+    if !val.is_object() {
+        fail auth_err("credentials endpoint response must be a JSON object")
+    }
+    if json_trimmed_str(val, "Code") is .Some(code) {
+        if !std.text.eq_ignore_ascii_case(code, "Success") {
+            let msg = match json_trimmed_str(val, "Message") {
+                .Some(m) => safe_snippet(m, MAX_ERROR_SNIPPET_CHARS)
+                .None => "no message"
+            }
+            fail auth_err("credentials endpoint returned ${code}: ${msg}")
+        }
+    }
+    let .Some(ak) = json_trimmed_str(val, "AccessKeyId") else {
+        fail auth_err("credentials endpoint response is missing AccessKeyId")
+    }
+    let .Some(sk) = json_trimmed_str(val, "SecretAccessKey") else {
+        fail auth_err("credentials endpoint response is missing SecretAccessKey")
+    }
+    let tok = json_trimmed_str(val, "Token")
+    let exp_ms: Option<i64> = if json_trimmed_str(val, "Expiration") is .Some(raw_exp) {
+        let ms = try { parse_rfc3339_ms(raw_exp)? } catch {
+            AuthError { message } => fail auth_err("credentials endpoint returned an invalid Expiration: ${message}")
+        }
+        .Some(ms)
+    } else {
+        .None
+    }
+    Credentials.from_parts(ak, sk, tok, exp_ms)
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn resolve_imds_endpoint(env: Map<str, str>) -> str fails { AuthError } {
+    if env_trimmed(env, "AWS_EC2_METADATA_SERVICE_ENDPOINT") is .Some(raw) {
+        let valid = validate_http_endpoint_url(raw, "AWS_EC2_METADATA_SERVICE_ENDPOINT")?
+        return trim_trailing_slash(valid)
+    }
+    if env_trimmed(env, "AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE") is .Some(mode) {
+        if std.text.eq_ignore_ascii_case(mode, "IPv6") {
+            return IMDS_DEFAULT_ENDPOINT_IPV6.clone()
+        } else if !std.text.eq_ignore_ascii_case(mode, "IPv4") {
+            fail auth_err("invalid AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE '${mode}' (expected IPv4 or IPv6)")
+        }
+    }
+    IMDS_DEFAULT_ENDPOINT_IPV4.clone()
+}
+
+/// Builds the IMDSv2 session token `PUT /latest/api/token` request.
+pub fn build_imds_token_request(endpoint: str, attempt: u64) -> HttpRequest {
+    let ttl = ""
+    std.text.push_u64(mut ttl, IMDS_TOKEN_TTL_SECS)
+    let delay: u64 = if attempt > 0 { 100 * attempt } else { 0 }
+    HttpRequest {
+        method: "PUT",
+        url: "${endpoint}/latest/api/token",
+        headers: [
+            HttpHeader { name: "x-aws-ec2-metadata-token-ttl-seconds", value: move ttl },
+        ],
+        body: [],
+        body_sensitive: false,
+        no_proxy: true,
+        redirect: .None,
+        connect_timeout_ms: 1_000,
+        timeout_ms: 1_000,
+        max_body_bytes: 16 * 1_024,
+        delay_ms: delay,
+    }
+}
+
+/// Builds an IMDSv2 metadata `GET` request authenticated with `token`.
+pub fn build_imds_get_request(endpoint: str, path: str, token: str, attempt: u64) -> HttpRequest {
+    let delay: u64 = if attempt > 0 { 100 * attempt } else { 0 }
+    HttpRequest {
+        method: "GET",
+        url: "${endpoint}${path}",
+        headers: [
+            HttpHeader { name: "x-aws-ec2-metadata-token", value: token.clone(), sensitive: true },
+        ],
+        body: [],
+        body_sensitive: false,
+        no_proxy: true,
+        redirect: .None,
+        connect_timeout_ms: 1_000,
+        timeout_ms: 1_000,
+        max_body_bytes: CONTAINER_MAX_BODY_BYTES,
+        delay_ms: delay,
+    }
+}
+
+priv fn parse_imds_role_name(body: str) -> str fails { AuthError } {
+    let lines = std.text.lines(body)
+    for i in 0..lines.len() {
+        let t: view str = lines[i].trim_view()
+        if !t.is_empty() {
+            if t == "." || t == ".." || t.contains("/") || t.contains("\\") || t.contains("?") || t.contains("#") {
+                fail auth_err("IMDS returned an invalid IAM role profile name")
+            }
+            return t.to_owned()
+        }
+    }
+    fail auth_err("IMDS returned no IAM instance profile role")
+}
+
+// ---------------------------------------------------------------------------
+// Area (5): AWS SSO (legacy + sso_session + OIDC refresh)
+// ---------------------------------------------------------------------------
+
+/// Computes the AWS SSO cache file name `<sha1(identifier)>.json`.
+/// `identifier` is `sso_session` name for token-provider profiles, or
+/// `sso_start_url` for legacy SSO profiles.
+pub fn sso_cache_filename(identifier: str) -> str {
+    let digest = sha1_hex_str(identifier)
+    "${digest}.json"
+}
+
+/// Computes the full SSO cache file path under `<home_dir>/.aws/sso/cache/`.
+pub fn sso_cache_path(home_dir: str, identifier: str) -> str {
+    let fname = sso_cache_filename(identifier)
+    join_home_path(home_dir, ".aws/sso/cache/${fname}")
+}
+
+/// Parsed `~/.aws/sso/cache/<sha1>.json` entry. Secrets are redacted in `Show`.
+pub struct CachedSsoToken {
+    pub access_token: std.Redacted<str>,
+    pub expires_at_ms: i64,
+    pub client_id: str,
+    pub has_client_id: bool,
+    pub client_secret: std.Redacted<str>,
+    pub has_client_secret: bool,
+    pub refresh_token: std.Redacted<str>,
+    pub has_refresh_token: bool,
+    pub aws_region: str,
+    pub has_region: bool,
+    pub registration_expires_at_ms: i64,
+    pub has_registration_expires_at: bool,
+    pub start_url: str,
+    pub has_start_url: bool,
+}
+
+pub impl std.Show for CachedSsoToken {
+    fn show(t: CachedSsoToken, mut s: str) {
+        s.push("CachedSsoToken { access_token: \"<redacted>\", expires_at_ms: ")
+        std.text.push_i64(mut s, t.expires_at_ms)
+        s.push(", has_refresh_token: ")
+        std.text.push_bool(mut s, t.has_refresh_token)
+        s.push(", aws_region: ")
+        if t.has_region { s.push(t.aws_region) } else { s.push("none") }
+        s.push(" }")
+    }
+}
+
+pub fn CachedSsoToken.empty() -> CachedSsoToken {
+    CachedSsoToken {
+        access_token: std.Redacted.new(""),
+        expires_at_ms: 0,
+        client_id: "",
+        has_client_id: false,
+        client_secret: std.Redacted.new(""),
+        has_client_secret: false,
+        refresh_token: std.Redacted.new(""),
+        has_refresh_token: false,
+        aws_region: "",
+        has_region: false,
+        registration_expires_at_ms: 0,
+        has_registration_expires_at: false,
+        start_url: "",
+        has_start_url: false,
+    }
+}
+
+pub fn CachedSsoToken.wipe(mut t: CachedSsoToken) {
+    wipe_redacted(mut t.access_token)
+    wipe_redacted(mut t.client_secret)
+    wipe_redacted(mut t.refresh_token)
+    t.client_id = ""
+    t.has_client_id = false
+    t.has_client_secret = false
+    t.has_refresh_token = false
+}
+
+pub fn CachedSsoToken.can_refresh(t: CachedSsoToken, now_ms: i64) -> bool {
+    t.has_client_id
+        && t.has_client_secret
+        && t.has_refresh_token
+        && t.has_registration_expires_at
+        && t.registration_expires_at_ms > now_ms
+}
+
+/// Parses an AWS SSO cache JSON document (case-insensitive keys, matching
+/// `aws-config/src/sso/cache.rs`). Never echoes secrets or raw JSON in errors.
+pub fn parse_sso_cached_token(raw: str) -> CachedSsoToken fails { AuthError } {
+    let val = try { std.json.Value.parse(raw)? } catch {
+        std.json.Bad { .. } => fail auth_err("invalid JSON in cached SSO token file")
+    }
+    if !val.is_object() {
+        fail auth_err("cached SSO token file must be a JSON object")
+    }
+    let .Some(at) = json_trimmed_str_ci(val, "accessToken") else {
+        fail auth_err("missing field `accessToken` in cached SSO token file")
+    }
+    let .Some(exp_s) = json_trimmed_str_ci(val, "expiresAt") else {
+        fail auth_err("missing field `expiresAt` in cached SSO token file")
+    }
+    let expires_at_ms = try { parse_rfc3339_ms(exp_s)? } catch {
+        AuthError { .. } => fail auth_err("invalid value for `expiresAt` in cached SSO token file")
+    }
+    let tok = CachedSsoToken.empty()
+    tok.access_token = std.Redacted.new(move at)
+    tok.expires_at_ms = expires_at_ms
+    if json_trimmed_str_ci(val, "clientId") is .Some(cid) {
+        tok.client_id = move cid
+        tok.has_client_id = true
+    }
+    if json_trimmed_str_ci(val, "clientSecret") is .Some(cs) {
+        tok.client_secret = std.Redacted.new(move cs)
+        tok.has_client_secret = true
+    }
+    if json_trimmed_str_ci(val, "refreshToken") is .Some(rt) {
+        tok.refresh_token = std.Redacted.new(move rt)
+        tok.has_refresh_token = true
+    }
+    if json_trimmed_str_ci(val, "region") is .Some(rg) {
+        tok.aws_region = move rg
+        tok.has_region = true
+    }
+    if json_trimmed_str_ci(val, "registrationExpiresAt") is .Some(re) {
+        let ms = try { parse_rfc3339_ms(re)? } catch {
+            AuthError { .. } => fail auth_err("invalid value for `registrationExpiresAt` in cached SSO token file")
+        }
+        tok.registration_expires_at_ms = ms
+        tok.has_registration_expires_at = true
+    }
+    if json_trimmed_str_ci(val, "startUrl") is .Some(su) {
+        tok.start_url = move su
+        tok.has_start_url = true
+    }
+    tok
+}
+
+/// Encodes a [[CachedSsoToken]] back to AWS CLI / `aws-config` JSON format.
+pub fn encode_sso_cached_token(tok: CachedSsoToken) -> str fails { AuthError } {
+    let exp_s = format_rfc3339_ms(tok.expires_at_ms)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if tok.has_start_url { w.field_str("startUrl", tok.start_url) }
+    if tok.has_region { w.field_str("region", tok.aws_region) }
+    w.field_str("accessToken", tok.access_token.expose())
+    w.field_str("expiresAt", exp_s)
+    if tok.has_client_id { w.field_str("clientId", tok.client_id) }
+    if tok.has_client_secret { w.field_str("clientSecret", tok.client_secret.expose()) }
+    if tok.has_registration_expires_at {
+        let re_s = format_rfc3339_ms(tok.registration_expires_at_ms)?
+        w.field_str("registrationExpiresAt", re_s)
+    }
+    if tok.has_refresh_token { w.field_str("refreshToken", tok.refresh_token.expose()) }
+    w.end_object()
+    w.finish()
+}
+
+/// Builds an AWS SSO OIDC `POST /token` refresh request (`grantType = "refresh_token"`).
+/// Marks `body_sensitive = true` because it carries `clientSecret` and `refreshToken`.
+pub fn build_sso_oidc_refresh_request(
+    sso_region: str,
+    oidc_endpoint_override: Option<str>,
+    tok: CachedSsoToken,
+) -> HttpRequest fails { AuthError } {
+    let base = match trim_opt(oidc_endpoint_override) {
+        .Some(ov) => trim_trailing_slash(validate_http_endpoint_url(ov, "SSO OIDC endpoint_url")?)
+        .None => {
+            let reg = validate_aws_region(sso_region)?
+            let suffix = aws_dns_suffix(reg)
+            "https://oidc.${reg}.${suffix}"
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("clientId", tok.client_id)
+    w.field_str("clientSecret", tok.client_secret.expose())
+    w.field_str("grantType", "refresh_token")
+    w.field_str("refreshToken", tok.refresh_token.expose())
+    w.end_object()
+    let body_bytes = w.finish_bytes().into_vec()
+
+    HttpRequest {
+        method: "POST",
+        url: "${base}/token",
+        headers: [
+            HttpHeader { name: "content-type", value: "application/json" },
+        ],
+        body: move body_bytes,
+        body_sensitive: true,
+        no_proxy: false,
+        redirect: .None,
+        connect_timeout_ms: 5_000,
+        timeout_ms: PROFILE_RESOLUTION_TIMEOUT_MS,
+        max_body_bytes: CONTAINER_MAX_BODY_BYTES,
+    }
+}
+
+priv fn parse_sso_oidc_refresh_response(
+    resp: HttpResponse,
+    previous: CachedSsoToken,
+    sso_region: str,
+    sso_start_url: str,
+    now_ms: i64,
+) -> CachedSsoToken fails { AuthError } {
+    let body_str = try { std.bytes.to_str(resp.body.view_of())? } catch {
+        std.Malformed { .. } => fail auth_err("SSO OIDC returned invalid UTF-8")
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        let st_s = ""
+        std.text.push_u64(mut st_s, resp.status.to_u64())
+        if (try std.json.Value.parse(body_str)).ok() is .Some(v) {
+            if json_trimmed_str_ci(v, "error") is .Some(err_code) {
+                let desc = match json_trimmed_str_ci(v, "error_description") {
+                    .Some(d) => ": ${safe_snippet(d, MAX_ERROR_SNIPPET_CHARS)}"
+                    .None => ""
+                }
+                fail auth_err("SSO OIDC returned HTTP ${st_s} (${err_code})${desc}")
+            }
+        }
+        fail auth_err("SSO OIDC returned HTTP ${st_s}")
+    }
+    let val = try { std.json.Value.parse(body_str)? } catch {
+        std.json.Bad { .. } => fail auth_err("SSO OIDC returned invalid JSON")
+    }
+    let .Some(new_at) = json_trimmed_str_ci(val, "accessToken") else {
+        fail auth_err("SSO OIDC response is missing `accessToken`")
+    }
+    let .Some(exp_in) = json_i64_ci(val, "expiresIn") else {
+        fail auth_err("SSO OIDC response is missing `expiresIn`")
+    }
+    if exp_in < 0 || exp_in > 315_360_000 {
+        fail auth_err("SSO OIDC response has invalid `expiresIn`")
+    }
+    let updated = CachedSsoToken.empty()
+    updated.access_token = std.Redacted.new(move new_at)
+    updated.expires_at_ms = now_ms + exp_in * 1_000
+    updated.client_id = previous.client_id.clone()
+    updated.has_client_id = previous.has_client_id
+    updated.client_secret = clone_redacted(previous.client_secret)
+    updated.has_client_secret = previous.has_client_secret
+    if json_trimmed_str_ci(val, "refreshToken") is .Some(new_rt) {
+        updated.refresh_token = std.Redacted.new(move new_rt)
+        updated.has_refresh_token = true
+    } else {
+        updated.refresh_token = clone_redacted(previous.refresh_token)
+        updated.has_refresh_token = previous.has_refresh_token
+    }
+    updated.aws_region = sso_region.clone()
+    updated.has_region = true
+    updated.registration_expires_at_ms = previous.registration_expires_at_ms
+    updated.has_registration_expires_at = previous.has_registration_expires_at
+    updated.start_url = sso_start_url.clone()
+    updated.has_start_url = true
+    updated
+}
+
+/// Builds an AWS SSO portal `GET /federation/credentials` request.
+pub fn build_sso_role_credentials_request(
+    sso_region: str,
+    endpoint_override: Option<str>,
+    account_id: str,
+    role_name: str,
+    access_token: std.Redacted<str>,
+) -> HttpRequest fails { AuthError } {
+    let tok: view str = access_token.expose()
+    if tok.is_empty() || !is_valid_header_value(tok) {
+        fail auth_err("SSO access token contains invalid HTTP header characters")
+    }
+    let base = match trim_opt(endpoint_override) {
+        .Some(ov) => trim_trailing_slash(validate_http_endpoint_url(ov, "SSO endpoint_url")?)
+        .None => {
+            let reg = validate_aws_region(sso_region)?
+            let suffix = aws_dns_suffix(reg)
+            "https://portal.sso.${reg}.${suffix}"
+        }
+    }
+    let q_role = uri_encode(role_name, true)
+    let q_acct = uri_encode(account_id, true)
+    HttpRequest {
+        method: "GET",
+        url: "${base}/federation/credentials?role_name=${q_role}&account_id=${q_acct}",
+        headers: [
+            HttpHeader { name: "x-amz-sso_bearer_token", value: tok.to_owned(), sensitive: true },
+        ],
+        body: [],
+        body_sensitive: false,
+        no_proxy: false,
+        redirect: .None,
+        connect_timeout_ms: 5_000,
+        timeout_ms: PROFILE_RESOLUTION_TIMEOUT_MS,
+        max_body_bytes: CONTAINER_MAX_BODY_BYTES,
+    }
+}
+
+/// Parses an AWS SSO `GetRoleCredentials` JSON response.
+/// Never echoes raw response bodies in errors.
+pub fn parse_sso_role_credentials_response(resp: HttpResponse) -> Credentials fails { AuthError } {
+    let body_str = try { std.bytes.to_str(resp.body.view_of())? } catch {
+        std.Malformed { .. } => fail auth_err("SSO returned invalid UTF-8")
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        let st_s = ""
+        std.text.push_u64(mut st_s, resp.status.to_u64())
+        if (try std.json.Value.parse(body_str)).ok() is .Some(v) {
+            if json_trimmed_str_ci(v, "message") is .Some(m) {
+                fail auth_err("SSO GetRoleCredentials returned HTTP ${st_s}: ${safe_snippet(m, MAX_ERROR_SNIPPET_CHARS)}")
+            }
+        }
+        fail auth_err("SSO GetRoleCredentials returned HTTP ${st_s}")
+    }
+    let val = try { std.json.Value.parse(body_str)? } catch {
+        std.json.Bad { .. } => fail auth_err("SSO GetRoleCredentials returned invalid JSON")
+    }
+    let .Some(rc_v) = val.get_view("roleCredentials") else {
+        fail auth_err("SSO GetRoleCredentials response is missing `roleCredentials`")
+    }
+    let .Some(ak) = json_trimmed_str(rc_v, "accessKeyId") else {
+        fail auth_err("SSO GetRoleCredentials response is missing `accessKeyId`")
+    }
+    let .Some(sk) = json_trimmed_str(rc_v, "secretAccessKey") else {
+        fail auth_err("SSO GetRoleCredentials response is missing `secretAccessKey`")
+    }
+    let st = json_trimmed_str(rc_v, "sessionToken")
+    let exp_ms = json_i64_ci(rc_v, "expiration")
+    Credentials.from_parts(ak, sk, st, exp_ms)
+}

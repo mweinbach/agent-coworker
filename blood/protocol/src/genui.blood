@@ -1,0 +1,892 @@
+/// Shared intermediate representation, safety bounds, and streaming JSON repair helpers for
+/// Cowork's inline Generative UI (`ui`) system.
+///
+/// Kept in `protocol` with zero extra dependencies so `js_compile`, `visualization`, server,
+/// desktop, and future clients share one contract.
+namespace protocol.genui
+
+/// Maximum UTF-8 byte length of a single `ui` source block.
+pub const MAX_GENUI_SOURCE_BYTES: u64 = 32_768
+/// Maximum serialized UTF-8 byte length of persisted per-block hook state.
+pub const MAX_GENUI_STATE_BYTES: u64 = 16_384
+/// Maximum serialized UTF-8 byte length returned from a single sandbox evaluation.
+pub const MAX_GENUI_OUTPUT_BYTES: u64 = 196_608
+/// Maximum total nodes in a rendered UI tree.
+pub const MAX_GENUI_NODES: u64 = 512
+/// Maximum nesting depth of a rendered UI tree.
+pub const MAX_GENUI_DEPTH: u64 = 24
+/// Maximum number of registered interactive event handlers per rendered tree.
+pub const MAX_GENUI_HANDLERS: u64 = 256
+/// Maximum number of React-style hook slots per block instance.
+pub const MAX_GENUI_HOOKS: u64 = 128
+/// Maximum UTF-8 byte length of a single text leaf or prop string.
+pub const MAX_GENUI_TEXT_BYTES: u64 = 16_384
+/// Maximum number of inline sanitized SVG elements rasterized per rendered tree.
+pub const MAX_GENUI_SVGS: u64 = 16
+
+priv const MAX_TAG_BYTES: u64 = 64
+priv const MAX_KEY_BYTES: u64 = 256
+priv const MAX_EVENT_NAME_BYTES: u64 = 48
+priv const MAX_HANDLER_ID_BYTES: u64 = 256
+priv const MAX_PROPS_PER_ELEMENT: u64 = 64
+priv const MAX_PROP_NAME_BYTES: u64 = 64
+priv const MAX_SVG_MARKUP_BYTES: u64 = 65_536
+priv const MAX_STATE_KEY_BYTES: u64 = 256
+priv const MAX_DECODE_DEPTH: u64 = 128
+
+/// Semantic theme snapshot injected into GenUI blocks as `theme` (and `dark`).
+/// Values are sRGB hex strings derived from the active client theme tokens.
+@derive(Eq, Hash, Show, wire.Json)
+pub struct UiTheme {
+    pub dark: bool,
+    pub bg: str,
+    pub surface: str,
+    pub well: str,
+    pub border: str,
+    pub text: str,
+    pub muted: str,
+    pub faint: str,
+    pub accent: str,
+    pub accent_soft: str,
+    pub success: str,
+    pub warning: str,
+    pub danger: str,
+    pub info: str,
+    @wire.Json(min_items: 6, max_items: 6) pub chart: Vec<str>,
+}
+
+pub impl std.Default for UiTheme {
+    fn default() -> UiTheme {
+        UiTheme.light_default()
+    }
+}
+
+/// Default light palette used by tests and headless harnesses when no host theme is supplied.
+pub fn UiTheme.light_default() -> UiTheme {
+    UiTheme {
+        dark: false,
+        bg: "#ffffff",
+        surface: "#fafafa",
+        well: "#f4f4f5",
+        border: "#e4e4e7",
+        text: "#18181b",
+        muted: "#52525b",
+        faint: "#71717a",
+        accent: "#c25e2a",
+        accent_soft: "#f7e7dd",
+        success: "#047857",
+        warning: "#b45309",
+        danger: "#dc2626",
+        info: "#1d4ed8",
+        chart: ["#2563eb", "#0d9488", "#d97706", "#9333ea", "#e11d48", "#64748b"],
+    }
+}
+
+/// Default dark palette used by tests and headless harnesses when no host theme is supplied.
+pub fn UiTheme.dark_default() -> UiTheme {
+    UiTheme {
+        dark: true,
+        bg: "#161618",
+        surface: "#1d1d21",
+        well: "#232327",
+        border: "#2f2f36",
+        text: "#ececef",
+        muted: "#a1a1aa",
+        faint: "#71717a",
+        accent: "#e07a47",
+        accent_soft: "#33221a",
+        success: "#34d399",
+        warning: "#fbbf24",
+        danger: "#f87171",
+        info: "#60a5fa",
+        chart: ["#60a5fa", "#2dd4bf", "#fbbf24", "#c084fc", "#fb7185", "#94a3b8"],
+    }
+}
+
+/// Platform-neutral virtual UI node emitted by the sandboxed GenUI runtime.
+/// Event handler IDs are stored in a dedicated map so untrusted data props cannot spoof handlers.
+@derive(Eq)
+pub enum UiNode {
+    Text {
+        text: str,
+    },
+    Element {
+        tag: str,
+        key: str = "",
+        props: Map<str, std.json.Value> = Map.new(),
+        handlers: Map<str, str> = Map.new(),
+        children: Vec<UiNode> = [],
+    },
+    Fragment {
+        children: Vec<UiNode> = [],
+    },
+}
+
+pub impl wire.Json for UiNode {
+    fn schema(rules: wire.Rules) -> std.json.Value {
+        node_schema()
+    }
+    fn decode(v: std.json.Value, rules: wire.Rules) -> UiNode fails { wire.Invalid } {
+        decode_node(v, 0)?
+    }
+    fn encode(x: UiNode, mut w: std.json.Writer) {
+        encode_node(x, mut w)
+    }
+}
+
+/// Validates this node tree against [[MAX_GENUI_DEPTH]], [[MAX_GENUI_NODES]],
+/// [[MAX_GENUI_HANDLERS]], [[MAX_GENUI_SVGS]], [[MAX_GENUI_TEXT_BYTES]], and identifier syntax.
+pub fn UiNode.validate(root: UiNode) fails { wire.Invalid } {
+    validate_tree(root)?
+}
+
+/// An interaction dispatched from a native renderer back into the sandboxed GenUI runtime.
+@derive(Eq, wire.Json)
+pub struct UiEvent {
+    pub handler: str,
+    @wire.Json(default_json: "null") pub payload: std.json.Value = std.json.Value.Null,
+}
+
+/// Hook-slot state persisted in memory across streaming deltas, events, and theme switches.
+/// Keys are deterministic `(component_path, hook_index)` identifiers produced by the runtime.
+/// Serializes transparently as a flat JSON object with lexicographically sorted keys.
+@derive(Eq)
+pub struct UiStateSnapshot {
+    pub slots: Map<str, std.json.Value> = Map.new(),
+}
+
+pub impl std.Default for UiStateSnapshot {
+    fn default() -> UiStateSnapshot {
+        UiStateSnapshot.new()
+    }
+}
+
+pub impl wire.Json for UiStateSnapshot {
+    fn schema(rules: wire.Rules) -> std.json.Value {
+        wire.schema<Map<str, std.json.Value>>()
+    }
+    fn decode(v: std.json.Value, rules: wire.Rules) -> UiStateSnapshot fails { wire.Invalid } {
+        UiStateSnapshot { slots: wire.decode<Map<str, std.json.Value>>(v)? }
+    }
+    fn encode(x: UiStateSnapshot, mut w: std.json.Writer) {
+        encode_sorted_value_map(x.slots, mut w)
+    }
+}
+
+pub fn UiStateSnapshot.new() -> UiStateSnapshot {
+    UiStateSnapshot { slots: Map.new() }
+}
+
+pub fn UiStateSnapshot.from_map(move slots: Map<str, std.json.Value>) -> UiStateSnapshot {
+    UiStateSnapshot { slots }
+}
+
+pub fn UiStateSnapshot.len(s: UiStateSnapshot) -> u64 {
+    s.slots.len()
+}
+
+pub fn UiStateSnapshot.is_empty(s: UiStateSnapshot) -> bool {
+    s.slots.is_empty()
+}
+
+pub fn UiStateSnapshot.contains(s: UiStateSnapshot, key: str) -> bool {
+    s.slots.contains(key)
+}
+
+pub fn UiStateSnapshot.get_view(s: UiStateSnapshot, key: str) -> Option<view std.json.Value> {
+    s.slots.get_view(key)
+}
+
+pub fn UiStateSnapshot.get_cloned(s: UiStateSnapshot, key: str) -> Option<std.json.Value> {
+    s.slots.get_cloned(key)
+}
+
+pub fn UiStateSnapshot.insert(mut s: UiStateSnapshot, move key: str, move value: std.json.Value) {
+    s.slots.insert(move key, move value)
+}
+
+pub fn UiStateSnapshot.remove(mut s: UiStateSnapshot, key: str) -> Option<std.json.Value> {
+    s.slots.shift_remove(key)
+}
+
+pub fn UiStateSnapshot.clear(mut s: UiStateSnapshot) {
+    s.slots.clear()
+}
+
+pub fn UiStateSnapshot.keys_view(s: UiStateSnapshot) -> [str] {
+    s.slots.keys_view()
+}
+
+pub fn UiStateSnapshot.values_view(s: UiStateSnapshot) -> [std.json.Value] {
+    s.slots.values_view()
+}
+
+/// Validates hook-slot count, key syntax, and serialized byte budget.
+pub fn UiStateSnapshot.validate(s: UiStateSnapshot) fails { wire.Invalid } {
+    validate_state(s)?
+}
+
+/// Output produced by evaluating a compiled GenUI program against a state snapshot.
+@derive(Eq, wire.Json)
+pub struct UiEvalResult {
+    pub tree: UiNode,
+    @wire.Json(default_json: "{}") pub state: UiStateSnapshot = UiStateSnapshot.new(),
+}
+
+/// Compiled JavaScript program ready to execute inside the sandboxed runtime.
+@derive(Eq, Show, wire.Json)
+pub struct CompiledUiProgram {
+    pub code: str,
+    pub source_hash: str,
+    pub complete: bool,
+}
+
+/// Normalizes primitive aliases and familiar HTML tag names to canonical GenUI primitive names.
+pub fn canonical_tag(raw: str) -> str {
+    match raw {
+        "Stack" | "VStack" | "Box" | "div" | "section" | "main" | "article" | "header"
+        | "footer" | "aside" | "nav" | "form" => "Stack"
+        "Row" | "HStack" => "Row"
+        "Grid" => "Grid"
+        "Card" => "Card"
+        "Well" | "Surface" | "Panel" => "Well"
+        "Divider" | "hr" => "Divider"
+        "Connector" | "Arrow" => "Connector"
+        "Spacer" => "Spacer"
+        "Heading" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => "Heading"
+        "SectionHeader" | "SectionTitle" => "SectionHeader"
+        "Text" | "p" | "span" | "label" | "small" | "strong" | "b" | "em" | "i" | "code" => "Text"
+        "Markdown" => "Markdown"
+        "Math" | "Formula" | "Equation" | "Latex" | "MathBlock" => "Math"
+        "Badge" | "Tag" | "Pill" => "Badge"
+        "StatusDot" | "Status" => "StatusDot"
+        "Icon" => "Icon"
+        "Kbd" | "Shortcut" | "Keybind" | "kbd" => "Kbd"
+        "Avatar" => "Avatar"
+        "AvatarGroup" => "AvatarGroup"
+        "Stat" | "Metric" => "Stat"
+        "Callout" | "Alert" | "Banner" => "Callout"
+        "EmptyState" | "Empty" => "EmptyState"
+        "KeyValue" | "KV" => "KeyValue"
+        "Progress" | "progress" | "Meter" => "Progress"
+        "Gauge" | "Ring" | "ProgressRing" | "RadialProgress" => "Gauge"
+        "Donut" | "Pie" => "Donut"
+        "Sparkline" | "MiniChart" => "Sparkline"
+        "Diff" => "Diff"
+        "Table" | "DataTable" => "Table"
+        "CodeBlock" | "Code" | "Pre" => "CodeBlock"
+        "Terminal" | "Command" | "Shell" => "Terminal"
+        "Timeline" => "Timeline"
+        "Steps" | "StepIndicator" | "Wizard" => "Steps"
+        "Tree" | "FileTree" | "TreeView" => "Tree"
+        "Chart" => "Chart"
+        "Mermaid" | "Diagram" => "Mermaid"
+        "Svg" | "svg" => "Svg"
+        "Image" | "img" => "Image"
+        "QrCode" | "QR" => "QrCode"
+        "Link" | "a" | "ExternalLink" => "Link"
+        "Spinner" | "Loader" => "Spinner"
+        "Skeleton" => "Skeleton"
+        "Button" | "button" => "Button"
+        "Checkbox" => "Checkbox"
+        "Switch" | "Toggle" => "Switch"
+        "Slider" => "Slider"
+        "RangeSlider" | "Range" => "RangeSlider"
+        "Segmented" => "Segmented"
+        "RadioGroup" | "Radio" | "Radios" => "RadioGroup"
+        "Select" | "Dropdown" => "Select"
+        "Chips" | "ChipGroup" | "FilterChips" | "TagGroup" => "Chips"
+        "Rating" | "Stars" => "Rating"
+        "DatePicker" | "DateInput" | "DateField" => "DatePicker"
+        "Calendar" => "Calendar"
+        "Stepper" => "Stepper"
+        "Input" | "TextInput" | "input" => "Input"
+        "TextArea" | "Textarea" | "textarea" | "MultilineInput" => "TextArea"
+        "Disclosure" | "Details" => "Disclosure"
+        "Accordion" => "Accordion"
+        "FileRow" => "FileRow"
+        "Handoff" => "Handoff"
+        _ => raw.clone()
+    }
+}
+
+@derive(Copy)
+priv struct TreeCounts {
+    nodes: u64 = 0,
+    handlers: u64 = 0,
+    svgs: u64 = 0,
+}
+
+/// Validates node count, nesting depth, handler count, SVG count, identifier syntax, and string
+/// byte lengths. Reports the failing node or field path via [[wire.Invalid]].
+pub fn validate_tree(root: UiNode) fails { wire.Invalid } {
+    let counts = TreeCounts {}
+    walk_tree(root, 0, "", mut counts)?
+}
+
+priv fn walk_tree(node: UiNode, depth: u64, path: str, mut counts: TreeCounts) fails { wire.Invalid } {
+    if depth > MAX_GENUI_DEPTH {
+        fail wire.Invalid {
+            path: path.clone(),
+            expected: "nested at most ${MAX_GENUI_DEPTH} levels deep",
+        }
+    }
+    counts.nodes += 1
+    if counts.nodes > MAX_GENUI_NODES {
+        fail wire.Invalid {
+            path: path.clone(),
+            expected: "at most ${MAX_GENUI_NODES} nodes",
+        }
+    }
+    match node {
+        .Text { text } => {
+            if text.len() > MAX_GENUI_TEXT_BYTES {
+                fail wire.Invalid {
+                    path: "${path}.text",
+                    expected: "at most ${MAX_GENUI_TEXT_BYTES} UTF-8 bytes",
+                }
+            }
+        }
+        .Fragment { children } => {
+            for i in 0..children.len() {
+                walk_tree(children[i], depth + 1, "${path}.children[${i}]", mut counts)?
+            }
+        }
+        .Element { tag, key, props, handlers, children } => {
+            if !is_valid_tag(tag) {
+                fail wire.Invalid {
+                    path: "${path}.tag",
+                    expected: "1-${MAX_TAG_BYTES} ASCII letters, digits, '_', '-', or '.'",
+                }
+            }
+            if key.len() > MAX_KEY_BYTES || has_control(key) {
+                fail wire.Invalid {
+                    path: "${path}.key",
+                    expected: "at most ${MAX_KEY_BYTES} bytes without control characters",
+                }
+            }
+            if handlers.len() > MAX_GENUI_HANDLERS - counts.handlers {
+                fail wire.Invalid {
+                    path: "${path}.handlers",
+                    expected: "at most ${MAX_GENUI_HANDLERS} handlers across the tree",
+                }
+            }
+            counts.handlers += handlers.len()
+            let h_keys = handlers.keys_view()
+            for i in 0..h_keys.len() {
+                let event_name = h_keys[i]
+                if event_name.is_empty() || event_name.len() > MAX_EVENT_NAME_BYTES || has_control(event_name) {
+                    fail wire.Invalid {
+                        path: "${path}.handlers.${event_name}",
+                        expected: "a non-empty event name of at most ${MAX_EVENT_NAME_BYTES} bytes without control characters",
+                    }
+                }
+                if handlers.get_view(event_name) is .Some(handler_id) {
+                    if handler_id.is_empty() || handler_id.len() > MAX_HANDLER_ID_BYTES || has_control(handler_id) {
+                        fail wire.Invalid {
+                            path: "${path}.handlers.${event_name}",
+                            expected: "a non-empty handler ID of at most ${MAX_HANDLER_ID_BYTES} bytes without control characters",
+                        }
+                    }
+                }
+            }
+            let is_svg = canonical_tag(tag) == "Svg"
+            if is_svg {
+                counts.svgs += 1
+                if counts.svgs > MAX_GENUI_SVGS {
+                    fail wire.Invalid {
+                        path: path.clone(),
+                        expected: "at most ${MAX_GENUI_SVGS} SVG elements",
+                    }
+                }
+            }
+            if props.len() > MAX_PROPS_PER_ELEMENT {
+                fail wire.Invalid {
+                    path: "${path}.props",
+                    expected: "at most ${MAX_PROPS_PER_ELEMENT} props",
+                }
+            }
+            let p_keys = props.keys_view()
+            for i in 0..p_keys.len() {
+                let k = p_keys[i]
+                if k.len() > MAX_PROP_NAME_BYTES || has_control(k) {
+                    fail wire.Invalid {
+                        path: "${path}.props.${k}",
+                        expected: "a prop name of at most ${MAX_PROP_NAME_BYTES} bytes without control characters",
+                    }
+                }
+                // Allow SVG markup up to 64 KiB (enforced again by the SVG sanitizer).
+                let limit = if is_svg && k == "markup" { MAX_SVG_MARKUP_BYTES } else { MAX_GENUI_TEXT_BYTES }
+                if props.get_view(k) is .Some(std.json.Value.Str { value }) {
+                    if value.len() > limit {
+                        fail wire.Invalid {
+                            path: "${path}.props.${k}",
+                            expected: "at most ${limit} UTF-8 bytes",
+                        }
+                    }
+                }
+            }
+            for i in 0..children.len() {
+                walk_tree(children[i], depth + 1, "${path}.children[${i}]", mut counts)?
+            }
+        }
+    }
+}
+
+/// Validates hook-slot count, key syntax, and serialized UTF-8 state byte budget.
+pub fn validate_state(state: UiStateSnapshot) fails { wire.Invalid } {
+    if state.len() > MAX_GENUI_HOOKS {
+        fail wire.Invalid {
+            expected: "at most ${MAX_GENUI_HOOKS} hook slots",
+        }
+    }
+    let keys = state.keys_view()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key.is_empty() || key.len() > MAX_STATE_KEY_BYTES || has_control(key) {
+            fail wire.Invalid {
+                path: ".${key}",
+                expected: "a non-empty slot key of at most ${MAX_STATE_KEY_BYTES} bytes without control characters",
+            }
+        }
+    }
+    let encoded = wire.encode<UiStateSnapshot>(state)
+    if encoded.len() > MAX_GENUI_STATE_BYTES {
+        fail wire.Invalid {
+            expected: "at most ${MAX_GENUI_STATE_BYTES} serialized UTF-8 bytes",
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum JsonFrame {
+    Obj,
+    Arr,
+}
+
+/// Best-effort completion for an incomplete streaming JSON `ui` object so declarative
+/// blocks can render progressively before their closing fence arrives.
+pub fn repair_partial_json(src: str) -> Option<std.json.Value> {
+    let trimmed = std.text.trim_start_view(src)
+    if !trimmed.starts_with("{") || trimmed.len() > MAX_GENUI_SOURCE_BYTES {
+        return .None
+    }
+    if parse_json_object(trimmed) is .Some(v) {
+        return .Some(v)
+    }
+
+    let stack: Vec<JsonFrame> = []
+    let in_string = false
+    let escape = false
+    let root_closed = false
+    let string_start: u64 = 0
+    let n = trimmed.len()
+    for i in 0..n {
+        let b = trimmed.byte(i)
+        if in_string {
+            if escape {
+                escape = false
+            } else if b == '\\' {
+                escape = true
+            } else if b == '"' {
+                in_string = false
+            }
+        } else if root_closed {
+            if !std.json.is_ws(b) { return .None }
+        } else if b == '"' {
+            in_string = true
+            string_start = i
+        } else if b == '{' {
+            stack.push(JsonFrame.Obj)
+        } else if b == '[' {
+            stack.push(JsonFrame.Arr)
+        } else if b == '}' {
+            let popped = stack.pop() catch { NotFound { .. } => return .None }
+            if popped != JsonFrame.Obj { return .None }
+            if stack.is_empty() { root_closed = true }
+        } else if b == ']' {
+            let popped = stack.pop() catch { NotFound { .. } => return .None }
+            if popped != JsonFrame.Arr { return .None }
+        }
+    }
+
+    // If the root object already closed and full parsing failed, the input is malformed or carries
+    // trailing junk rather than a truncated JSON prefix.
+    if stack.is_empty() && !in_string {
+        return .None
+    }
+
+    // Build a candidate by cleanly closing an active string without keeping a partial escape.
+    let body_end = n
+    if in_string {
+        if escape {
+            body_end -= 1
+        } else {
+            // Strip an incomplete `\u`..`\uXXX` escape at EOF, checking backslash parity so an
+            // escaped backslash before literal `u` (e.g. `\\u0`) is preserved.
+            let hex_start = body_end
+            while hex_start > string_start + 1 && body_end - hex_start < 4 && std.text.is_ascii_hexdigit(trimmed.byte(hex_start - 1)) {
+                hex_start -= 1
+            }
+            if body_end - hex_start < 4
+                && hex_start >= string_start + 3
+                && trimmed.byte(hex_start - 1) == 'u'
+                && trimmed.byte(hex_start - 2) == '\\'
+                && count_preceding_backslashes(trimmed, hex_start - 2) % 2 == 0
+            {
+                body_end = hex_start - 2
+            }
+        }
+        // Drop a trailing lone high surrogate (`\uD800`..`\uDBFF`) so a split surrogate pair keeps
+        // the string prefix instead of discarding the entire enclosing field.
+        if body_end >= string_start + 7
+            && trimmed.byte(body_end - 6) == '\\'
+            && trimmed.byte(body_end - 5) == 'u'
+            && count_preceding_backslashes(trimmed, body_end - 6) % 2 == 0
+        {
+            if std.json.decode_hex4(trimmed, body_end - 4) is .Some(unit) {
+                if unit >= 0xd800 && unit <= 0xdbff {
+                    body_end -= 6
+                }
+            }
+        }
+    }
+
+    let body = trimmed[0..body_end].clone()
+    if in_string {
+        body.push("\"")
+    }
+
+    // Try closing directly, and if that fails (e.g. dangling key, colon, comma, or partial
+    // literal like `tr` or `12.`), step back across the previous `,`, `{`, or `[` boundary.
+    if close_json_prefix(body, body.len()) is .Some(v) {
+        return .Some(v)
+    }
+
+    let cut = body.len()
+    for _ in 0..4 {
+        let .Some(pos) = last_unquoted_delimiter(body, cut) else { break }
+        let next_end = if body.byte(pos) == ',' { pos } else { pos + 1 }
+        if next_end == 0 { break }
+        if close_json_prefix(body, next_end) is .Some(v) {
+            return .Some(v)
+        }
+        cut = pos
+    }
+    .None
+}
+
+priv fn parse_json_object(text: str) -> Option<std.json.Value> {
+    let v = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    if v.is_object() { .Some(v) } else { .None }
+}
+
+priv fn close_json_prefix(src: str, initial_end: u64) -> Option<std.json.Value> {
+    let end = trim_trailing_ws_and_commas(src, initial_end)
+    // If we ended on `"key":` with no value, remove the incomplete key pair.
+    if end > 0 && src.byte(end - 1) == ':' {
+        end -= 1
+        let before_colon = trim_trailing_json_ws(src, end)
+        if before_colon > 0 && src.byte(before_colon - 1) == '"' {
+            end = before_colon
+            if find_opening_quote(src, before_colon) is .Some(open_q) {
+                end = open_q
+            }
+        }
+        end = trim_trailing_ws_and_commas(src, end)
+    }
+
+    // Recompute unclosed delimiters for the trimmed prefix.
+    let open: Vec<u8> = []
+    let str_mode = false
+    let esc = false
+    for i in 0..end {
+        let b = src.byte(i)
+        if str_mode {
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                str_mode = false
+            }
+        } else if b == '"' {
+            str_mode = true
+        } else if b == '{' {
+            open.push('}')
+        } else if b == '[' {
+            open.push(']')
+        } else if b == '}' || b == ']' {
+            let expected = open.pop() catch { NotFound { .. } => return .None }
+            if expected != b { return .None }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(end + open.len() + 1)
+    out.push_str(src[0..end])
+    if str_mode {
+        out.push_byte('"')
+    }
+    let j = open.len()
+    while j > 0 {
+        j -= 1
+        out.push_byte(open[j])
+    }
+    let candidate = out.to_str() catch { std.Malformed { .. } => return .None }
+    parse_json_object(candidate)
+}
+
+priv fn trim_trailing_json_ws(s: str, initial_end: u64) -> u64 {
+    let end = initial_end
+    while end > 0 && std.json.is_ws(s.byte(end - 1)) {
+        end -= 1
+    }
+    end
+}
+
+priv fn trim_trailing_ws_and_commas(s: str, initial_end: u64) -> u64 {
+    let end = initial_end
+    while end > 0 && (std.json.is_ws(s.byte(end - 1)) || s.byte(end - 1) == ',') {
+        end -= 1
+    }
+    end
+}
+
+priv fn count_preceding_backslashes(s: str, pos: u64) -> u64 {
+    let slashes: u64 = 0
+    let j = pos
+    while j > 0 && s.byte(j - 1) == '\\' {
+        slashes += 1
+        j -= 1
+    }
+    slashes
+}
+
+priv fn find_opening_quote(s: str, end: u64) -> Option<u64> {
+    if end < 2 || s.byte(end - 1) != '"' {
+        return .None
+    }
+    let i = end - 2
+    loop {
+        if s.byte(i) == '"' && count_preceding_backslashes(s, i) % 2 == 0 {
+            return .Some(i)
+        }
+        if i == 0 {
+            return .None
+        }
+        i -= 1
+    }
+}
+
+priv fn last_unquoted_delimiter(s: str, end: u64) -> Option<u64> {
+    let in_string = false
+    let escape = false
+    let last: Option<u64> = .None
+    for i in 0..end {
+        let b = s.byte(i)
+        if in_string {
+            if escape {
+                escape = false
+            } else if b == '\\' {
+                escape = true
+            } else if b == '"' {
+                in_string = false
+            }
+        } else if b == '"' {
+            in_string = true
+        } else if b == ',' || b == '{' || b == '[' {
+            last = .Some(i)
+        }
+    }
+    last
+}
+
+priv fn is_valid_tag(tag: str) -> bool {
+    let n = tag.len()
+    if n == 0 || n > MAX_TAG_BYTES {
+        return false
+    }
+    for i in 0..n {
+        let b = tag.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' && b != '.' {
+            return false
+        }
+    }
+    true
+}
+
+/// Matches Unicode general category `Cc` (C0 and C1 control characters), matching Rust `char::is_control`.
+priv fn has_control(s: str) -> bool {
+    for c in s.chars() {
+        if c <= 0x1f || (c >= 0x7f && c <= 0x9f) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn node_schema() -> std.json.Value {
+    let self_ref = std.json.object()
+    self_ref.push(r"$ref", std.json.Value.Str { value: "#" })
+    let children_obj = std.json.object()
+    children_obj.push("type", std.json.Value.Str { value: "array" })
+    children_obj.push("items", self_ref.finish())
+    let children_schema = children_obj.finish()
+
+    let text_shape = wire.shape(false)
+    let text_shape = wire.field(move text_shape, "kind", move wire.constant("\"text\""), true, "")
+    let text_shape = wire.field(move text_shape, "text", move wire.schema<str>(), true, "")
+
+    let elem_shape = wire.shape(false)
+    let elem_shape = wire.field(move elem_shape, "kind", move wire.constant("\"element\""), true, "")
+    let elem_shape = wire.field(move elem_shape, "tag", move wire.schema<str>(), true, "")
+    let elem_shape = wire.field(move elem_shape, "key", move wire.schema<str>(), false, "\"\"")
+    let elem_shape = wire.field(move elem_shape, "props", move wire.schema<Map<str, std.json.Value>>(), false, "{}")
+    let elem_shape = wire.field(move elem_shape, "handlers", move wire.schema<Map<str, str>>(), false, "{}")
+    let elem_shape = wire.field(move elem_shape, "children", move children_schema.clone(), false, "[]")
+
+    let frag_shape = wire.shape(false)
+    let frag_shape = wire.field(move frag_shape, "kind", move wire.constant("\"fragment\""), true, "")
+    let frag_shape = wire.field(move frag_shape, "children", move children_schema, false, "[]")
+
+    let variants = wire.union([
+        wire.finish(move text_shape),
+        wire.finish(move elem_shape),
+        wire.finish(move frag_shape),
+    ])
+    let out = std.json.object()
+    out.push(r"$id", std.json.Value.Str { value: "urn:cowork:genui:UiNode" })
+    if variants is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            out.push(keys[i], values[i])
+        }
+    }
+    out.finish()
+}
+
+priv fn decode_node(v: std.json.Value, depth: u64) -> UiNode fails { wire.Invalid } {
+    if depth > MAX_DECODE_DEPTH {
+        fail wire.Invalid { expected: "a UI node nested at most ${MAX_DECODE_DEPTH} levels deep" }
+    }
+    let none = wire.Rules.none()
+    let which = wire.tag_of(v, "kind", ["\"text\"", "\"element\"", "\"fragment\""])?
+    if which == 0 {
+        wire.check_keys(v, false, ["kind", "text"])?
+        let text = wire.required<str>(v, "text", none)?
+        return UiNode.Text { text }
+    }
+    if which == 1 {
+        wire.check_keys(v, false, ["kind", "tag", "key", "props", "handlers", "children"])?
+        let tag = wire.required<str>(v, "tag", none)?
+        let key = wire.optional<str>(v, "key", none)? ?? ""
+        let props = wire.optional<Map<str, std.json.Value>>(v, "props", none)? ?? Map.new()
+        let handlers = wire.optional<Map<str, str>>(v, "handlers", none)? ?? Map.new()
+        let children = decode_children(v, depth)?
+        return UiNode.Element { tag, key, props, handlers, children }
+    }
+    wire.check_keys(v, false, ["kind", "children"])?
+    let children = decode_children(v, depth)?
+    UiNode.Fragment { children }
+}
+
+priv fn decode_children(v: std.json.Value, depth: u64) -> Vec<UiNode> fails { wire.Invalid } {
+    let .Some(raw) = v.get_view("children") else { return [] }
+    if !raw.is_array() {
+        fail wire.Invalid { path: ".children", expected: "a list" }
+    }
+    let n = raw.len()
+    let out: Vec<UiNode> = Vec.with_capacity<UiNode>(n)
+    for i in 0..n {
+        let .Some(item) = raw.at_view(i) else { break }
+        let child = try { decode_node(item, depth + 1)? } catch {
+            wire.Invalid { path, expected } => {
+                fail wire.Invalid { path: ".children[${i}]${path}", expected }
+            }
+        }
+        out.push(child)
+    }
+    out
+}
+
+priv fn encode_node(x: UiNode, mut w: std.json.Writer) {
+    match x {
+        .Text { text } => {
+            w.begin_object()
+            w.key("kind")
+            w.str("text")
+            w.key("text")
+            w.str(text)
+            w.end_object()
+        }
+        .Element { tag, key, props, handlers, children } => {
+            w.begin_object()
+            w.key("kind")
+            w.str("element")
+            w.key("tag")
+            w.str(tag)
+            w.key("key")
+            w.str(key)
+            w.key("props")
+            encode_value_map(props, mut w)
+            w.key("handlers")
+            encode_sorted_str_map(handlers, mut w)
+            w.key("children")
+            w.begin_array()
+            for child in children {
+                encode_node(child, mut w)
+            }
+            w.end_array()
+            w.end_object()
+        }
+        .Fragment { children } => {
+            w.begin_object()
+            w.key("kind")
+            w.str("fragment")
+            w.key("children")
+            w.begin_array()
+            for child in children {
+                encode_node(child, mut w)
+            }
+            w.end_array()
+            w.end_object()
+        }
+    }
+}
+
+priv fn encode_value_map(m: Map<str, std.json.Value>, mut w: std.json.Writer) {
+    w.begin_object()
+    let keys = m.keys_view()
+    for i in 0..keys.len() {
+        if m.get_view(keys[i]) is .Some(value) {
+            w.key(keys[i])
+            w.value<std.json.Value>(value)
+        }
+    }
+    w.end_object()
+}
+
+priv fn encode_sorted_str_map(m: Map<str, str>, mut w: std.json.Writer) {
+    let keys = m.keys()
+    keys.sort()
+    w.begin_object()
+    for i in 0..keys.len() {
+        if m.get_view(keys[i]) is .Some(value) {
+            w.key(keys[i])
+            w.str(value)
+        }
+    }
+    w.end_object()
+}
+
+priv fn encode_sorted_value_map(m: Map<str, std.json.Value>, mut w: std.json.Writer) {
+    let keys = m.keys()
+    keys.sort()
+    w.begin_object()
+    for i in 0..keys.len() {
+        if m.get_view(keys[i]) is .Some(value) {
+            w.key(keys[i])
+            w.value<std.json.Value>(value)
+        }
+    }
+    w.end_object()
+}

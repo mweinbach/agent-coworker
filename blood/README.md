@@ -23,8 +23,8 @@ Run these from `blood/`:
 
 ```sh
 blood check --all-errors
-blood lint wire/ protocol/ protocol_schema/ js_compile/
-blood test wire/ protocol/ protocol_schema/ js_compile/
+blood lint wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/
+blood test wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/
 ```
 
 `lint` and `test` are scoped to our packages so upstream advice and test suites in `vendor/` and `pkg/` stay out of our run. CI runs the same three (with `--all-reaching` on `blood test`) on macOS and Linux.
@@ -36,9 +36,12 @@ blood test wire/ protocol/ protocol_schema/ js_compile/
 | Folder | Package | Ported from | State |
 | --- | --- | --- | --- |
 | `wire/` | `wire` | New. Does the job of serde and schemars | Done |
-| `protocol/` | `protocol` | `crates/cowork-protocol` | Types, schema, envelope, turns, chart, office, file change, CSV. [What's left](../docs/blood-port.md#2-protocol) |
+| `protocol/` | `protocol` | `crates/cowork-protocol` | Done; deprecated `task/*` stays out |
 | `protocol_schema/` | `protocol_schema` | New | Done |
-| `js_compile/` | `js_compile` | `crates/cowork-js-vm/src/transpile.rs`, `crates/cowork-visualization/src/compiler.rs` | Replaces oxc (TS strip, enums/param props/namespaces, checks, JSX, streaming repair) |
+| `js_compile/` | `js_compile` | `crates/cowork-js-vm/src/transpile.rs`, `crates/cowork-visualization/src/compiler.rs` | Done. Replaces oxc (TS strip, enums/param props/namespaces, checks, JSX, streaming repair); reuses `protocol.genui.CompiledUiProgram` and `MAX_GENUI_SOURCE_BYTES` |
+| `js_vm/` | `js_vm` | `crates/cowork-js-vm` runtime | Done (`journal`, `realm`, `code_mode`, `workflow_vm`; `caps: [.Fs, .Clock]`) |
+| `visualization/` | `visualization` | `crates/cowork-visualization` (SVG sanitizer + GenUI runtime) | Done (`caps: []`; rasterization behind `SvgRasterizer`) |
+| `aws_auth/` | `aws_auth` | `crates/cowork-providers/src/bedrock/auth.rs` | Done (pure SigV4 + credential state machine; `caps: []`) |
 | `vendor/psychoscript/` | `psychoscript` | External git submodule (`dev` branch, `0.10.3`) | Pinned unmodified at `02a95454` |
 
 To add one, create a folder with a `package.blood`, list it in `workspace.blood`, and add a row here. Set `caps` to the least the package needs. Pure code gets `caps: []`, which stops it from touching files, the network or the clock.

@@ -26,7 +26,7 @@ test "insert_jsx_semicolons handles escaped multibyte UTF-8" {
     assert normalized.contains("\"C:\\資料\"")
     assert normalized.contains("'\\é'")
     assert normalized.contains("`\\é`;")
-    let p1 = compile_ui(src, true)?
+    let p1: protocol.genui.CompiledUiProgram = compile_ui(src, true)?
     assert p1.complete && p1.source_hash.len() == 64
     let p2 = compile_ui(src, false)?
     assert !p2.complete
@@ -214,7 +214,7 @@ test "JSX compiler rejects invalid syntax, namespaces, disallowed statements, an
     }
 
     let huge = ""
-    for _ in 0..32769 { huge.push("a") }
+    for _ in 0..protocol.genui.MAX_GENUI_SOURCE_BYTES + 1 { huge.push("a") }
     let too_big = try { let _ = compile_ui(huge, true)?; false } catch { CompileError { .. } => true }
     assert too_big
 

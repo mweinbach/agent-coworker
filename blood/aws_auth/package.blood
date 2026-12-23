@@ -1,0 +1,12 @@
+/// `aws_auth`: AWS credential resolution and SigV4 request signing, ported from
+/// `crates/cowork-providers/src/bedrock/auth.rs`.
+///
+/// Pure code with no runtime capabilities or FFI. Callers supply configuration,
+/// environment, and file snapshots together with HTTP responses or subprocess
+/// output, and receive either credentials or the next request/command to run.
+Package {
+    name: "aws_auth"
+    src: "src"
+    caps: []
+    deps: []
+}

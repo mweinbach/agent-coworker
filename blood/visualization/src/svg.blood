@@ -1,0 +1,3505 @@
+/// Static SVG dialect, not a browser: XML SVG shapes/text, local gradients, and
+/// local filters, optionally wrapped in a `<figure>` or simple HTML document.
+///
+/// Validates the entire document in pure Blood (`caps: []`) before crossing the
+/// [[SvgRasterizer]] service boundary. Ported from `crates/cowork-visualization/src/svg.rs`.
+namespace visualization
+
+/// Maximum allowed pixel extent on either side of a sanitized SVG canvas.
+pub const VISUALIZATION_MAX_SIDE: u32 = 1600
+/// Maximum allowed total pixel count (`width * height`) of a sanitized SVG canvas.
+pub const VISUALIZATION_MAX_PIXELS: u32 = 1_200_000
+/// Maximum allowed encoded PNG size in bytes (700 KiB).
+pub const VISUALIZATION_MAX_PNG_BYTES: u64 = 716_800
+/// Canonical default SVG XML namespace URI.
+pub const SVG_NAMESPACE: str = "http://www.w3.org/2000/svg"
+/// Default bundled font family expected for sanitized SVG text rendering.
+pub const DEFAULT_FONT_FAMILY: str = "Noto Sans"
+/// Total abstract rasterization work budget matching `svg.rs::paint_budget`.
+pub const PAINT_BUDGET_LIMIT: f64 = 16_000_000.0
+
+priv const GEOMETRY: f64 = 4096.0
+priv const MAX_XML_NODES: u64 = 1536
+priv const MAX_ELEMENT_DEPTH: u64 = 16
+priv const MAX_TEXT_BYTES: u64 = 4096
+priv const MAX_ARIA_LABEL_BYTES: u64 = 512
+priv const MAX_IDENT_BYTES: u64 = 64
+priv const MAX_PROPERTY_BYTES: u64 = 192
+priv const MAX_DECLS_PER_BLOCK: u64 = 32
+priv const MAX_CSS_WORK: u64 = 256
+priv const MAX_GRADIENT_STOPS: u64 = 32
+priv const MAX_FILTERS: u64 = 16
+priv const MAX_FILTER_PRIMITIVES: u64 = 16
+priv const MAX_MERGE_NODES: u64 = 8
+priv const MAX_PATH_SEGMENTS_PER_PATH: u64 = 256
+priv const MAX_POINTS_NUMBERS: u64 = 1024
+priv const MAX_TOTAL_SEGMENTS: u64 = 2048
+priv const MAX_TRANSFORM_OPS: u64 = 8
+priv const MAX_DASHARRAY_ITEMS: u64 = 16
+priv const MAX_LAYER_SIDE: f64 = 8192.0
+
+priv const ERR_DOCTYPE: str = "Document types are not supported; pass pure <svg> markup without <!DOCTYPE>."
+priv const ERR_PI: str = "XML processing instructions are not supported"
+priv const ERR_INVALID_STYLESHEET: str = "Invalid stylesheet: use simple tag, .class or #id rules and SVG paint/text properties"
+priv const ERR_PAINT_BUDGET: str = "SVG exceeds the rendering work limit; simplify its shapes, filters, or layers"
+priv const ERR_BAD_URL_CSS: str = "External or non-local url() references are not supported in SVG stylesheets."
+
+/// Parsed SVG `viewBox` rectangle.
+@derive(Copy, Show)
+pub struct ViewBox {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Validated integer SVG viewport dimensions and optional `viewBox`.
+@derive(Copy, Show)
+pub struct SvgDimensions {
+    pub width: u32,
+    pub height: u32,
+    pub view_box: Option<ViewBox>,
+}
+
+/// Result of [[validate_svg]]: the isolated, default-namespaced `<svg>` subtree,
+/// validated integer viewport dimensions, optional `viewBox`, and optional
+/// validated outer stylesheet (extracted from `<figure><style>` or HTML wrapper `<style>`).
+@derive(Show)
+pub struct ValidatedSvg {
+    pub source: str,
+    pub width: u32,
+    pub height: u32,
+    pub view_box: Option<ViewBox>,
+    pub style_sheet: Option<str>,
+}
+
+/// Explicit font face metadata for [[FontSvgRasterizer]], used when bundled font files
+/// (such as KaTeX's) have OS/2 style flags that cannot be read directly by a font database.
+///
+/// Mirrors `cowork_visualization::EmbeddedFontFace` with owned `Vec<u8>` data.
+@derive(Eq)
+pub struct EmbeddedFontFace {
+    pub family: str,
+    pub post_script_name: str,
+    pub data: Vec<u8>,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+/// Service boundary separating pure SVG/HTML sanitization from pixel rasterization
+/// (to be backed by Blood's `pkg/svg` and font rendering in the desktop app).
+///
+/// There is intentionally no default layer so callers explicitly supply either a real
+/// backend, [[SvgRasterizer.Unavailable]], or a test stub.
+pub service SvgRasterizer {
+    /// Rasterizes a pre-validated SVG document into straight-alpha sRGB RGBA pixels.
+    ///
+    /// Implementations must:
+    /// - disable external resource, image href, and `data:` URI resolution,
+    /// - use `doc.style_sheet` as the extra stylesheet and [[DEFAULT_FONT_FAMILY]] as fallback font,
+    /// - verify the parsed SVG viewport equals `(doc.width, doc.height)`,
+    /// - enforce the full layout-time [[PAINT_BUDGET_LIMIT]] (including flattened `<text>`
+    ///   glyph outlines, stroke-width/linecap/miter expansion, blur-kernel filter expansion,
+    ///   and rotated/cubic/arc bounds, with no bbox side exceeding 8192), and
+    /// - return straight-alpha sRGB RGBA (`width * height * 4` bytes; see [[demultiply_rgba]]).
+    fn rasterize_validated(doc: ValidatedSvg) -> RenderedSvg fails { SvgError };
+
+    /// Rasterizes trusted locally generated SVG markup (such as KaTeX output) using only
+    /// the supplied explicit font faces (with external image/resource loading disabled),
+    /// returning `.None` if parsing fails or the resulting canvas is empty.
+    fn rasterize_with_fonts(svg_source: str, faces: [EmbeddedFontFace]) -> Option<RenderedSvg>;
+}
+
+/// Fail-closed [[SvgRasterizer]] layer for environments without a rasterizer backend.
+pub layer SvgRasterizer.Unavailable: SvgRasterizer {
+    fn rasterize_validated(doc: ValidatedSvg) -> RenderedSvg fails { SvgError } {
+        let _ = doc.width
+        fail svg_err("SVG rasterizer backend is not configured")
+    }
+
+    fn rasterize_with_fonts(svg_source: str, faces: [EmbeddedFontFace]) -> Option<RenderedSvg> {
+        let _ = svg_source.len()
+        let _ = faces.len()
+        .None
+    }
+}
+
+/// Font-configured rasterizer handle for trusted locally generated SVG markup
+/// (such as KaTeX output), matching `cowork_visualization::FontSvgRasterizer`.
+///
+/// Unlike Rust's `Arc<usvg::fontdb::Database>`, this Wave 1 handle stores the raw
+/// [[EmbeddedFontFace]] metadata and forwards it across [[SvgRasterizer.rasterize_with_fonts]];
+/// a `pkg/svg` backend layer can cache decoded fonts internally.
+@derive(Eq)
+pub struct FontSvgRasterizer {
+    pub faces: Vec<EmbeddedFontFace>,
+}
+
+/// Constructs a [[FontSvgRasterizer]] holding the given explicit embedded font faces.
+pub fn FontSvgRasterizer.new(move faces: Vec<EmbeddedFontFace>) -> FontSvgRasterizer {
+    FontSvgRasterizer { faces }
+}
+
+/// Rasterizes trusted `svg_source` into straight-alpha sRGB RGBA pixels using `r.faces`,
+/// returning `.None` if parsing fails, the canvas is empty, or the backend buffer size mismatches.
+pub fn FontSvgRasterizer.rasterize_rgba(r: FontSvgRasterizer, svg_source: str) -> Option<RenderedSvg> needs { SvgRasterizer } {
+    let .Some(bmp) = SvgRasterizer.rasterize_with_fonts(svg_source, r.faces.view_of()) else {
+        return .None
+    }
+    if bmp.width == 0 || bmp.height == 0 {
+        return .None
+    }
+    let pixels = bmp.width.to_u64() * bmp.height.to_u64()
+    if bmp.rgba.len() % 4 != 0 || bmp.rgba.len() / 4 != pixels {
+        return .None
+    }
+    .Some(bmp)
+}
+
+/// Converts premultiplied sRGB RGBA pixels into straight-alpha sRGB RGBA in place
+/// using the exact rounded formula from `svg.rs::demultiply_pixmap`.
+pub fn demultiply_rgba_in_place(mut pixels: [u8]) {
+    let n = pixels.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let a = pixels[i + 3].to_u64()
+        if a != 0 && a != 255 {
+            for c in 0..3 {
+                let v = (pixels[i + c].to_u64() * 255 + a / 2) / a
+                pixels[i + c] = if v > 255 { 255 } else { v.to_u8() }
+            }
+        }
+        i += 4
+    }
+}
+
+/// Converts premultiplied sRGB RGBA pixels into a straight-alpha [[RenderedSvg]].
+pub fn demultiply_rgba(width: u32, height: u32, move pixels: Vec<u8>) -> RenderedSvg {
+    let out = pixels
+    let count = out.len()
+    if count >= 4 {
+        demultiply_rgba_in_place(mut out.slice_mut(0, count))
+    }
+    RenderedSvg { width, height, rgba: out }
+}
+
+/// Validates and rasterizes untrusted SVG, `<figure>`, or simple HTML wrapper markup
+/// into straight-alpha sRGB RGBA pixels via [[SvgRasterizer]].
+///
+/// Always runs [[validate_svg]] before invoking the service and verifies that the
+/// returned bitmap matches the declared viewport dimensions.
+pub fn rasterize_rgba(html: str) -> RenderedSvg needs { SvgRasterizer } fails { SvgError } {
+    let doc = validate_svg(html)?
+    let expected_w = doc.width
+    let expected_h = doc.height
+    let bmp = SvgRasterizer.rasterize_validated(doc)?
+    let expected_len = expected_w.to_u64() * expected_h.to_u64() * 4
+    if bmp.width != expected_w || bmp.height != expected_h {
+        fail svg_err("SVG viewport differs from its declared dimensions")
+    }
+    if bmp.rgba.len() != expected_len {
+        fail svg_err("SVG rasterizer returned an unexpected pixel buffer length")
+    }
+    bmp
+}
+
+/// Validates and unwraps untrusted SVG, `<figure>`, or simple HTML wrapper markup
+/// in pure Blood, returning the isolated, default-namespaced `<svg>` subtree,
+/// validated viewport dimensions, and optional filtered outer stylesheet.
+pub fn validate_svg(html: str) -> ValidatedSvg fails { SvgError } {
+    if html.len() > MAX_HTML_BYTES {
+        fail svg_err("Visualization markup exceeds 64 KiB")
+    }
+    let budget = budget_new()
+    let css_rules: Vec<CssRule> = []
+    let outer_css_buf = std.text.Builder.new()
+    let markup: str = ""
+    let unwrapped = unwrap_html_document(html, mut budget, mut css_rules)?
+    match unwrapped {
+        .Some(u) => {
+            if !u.css.is_empty() {
+                outer_css_buf.push_str(u.css)
+            }
+            markup = u.svg
+        }
+        .None => {
+            if contains_ascii_ci(html, "<!doctype") {
+                fail svg_err(ERR_DOCTYPE)
+            }
+            markup = html.clone()
+        }
+    }
+
+    let sip_key = derive_sip_key(markup)
+    let doc = parse_xml(markup, sip_key)?
+    let root_idx = doc.root_elem
+    let root = doc.nodes[root_idx]
+    let svg_idx: u64 = 0
+    if root.local == "figure" {
+        if !root.prefix.is_empty() {
+            fail svg_err("Only the default SVG namespace is supported")
+        }
+        let found: Option<u64> = .None
+        let count: u64 = 0
+        for ci in 0..root.children.len() {
+            let child_idx = root.children[ci]
+            let child = doc.nodes[child_idx]
+            if child.kind == NODE_ELEM && child.local == "svg" {
+                count += 1
+                if found is .None {
+                    found = .Some(child_idx)
+                }
+            }
+        }
+        let .Some(idx) = found else {
+            fail svg_err("A figure must contain one SVG")
+        }
+        if count > 1 {
+            fail svg_err("A figure must contain exactly one SVG")
+        }
+        svg_idx = idx
+    } else if root.local == "svg" {
+        svg_idx = root_idx
+    } else {
+        fail svg_err("Expected an <svg> element (or a <figure> / HTML document containing one <svg>)")
+    }
+
+    let dims = node_dimensions(doc.nodes[svg_idx])?
+    let ids: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    let filter_metas: Vec<FilterMeta> = []
+
+    // Walk every node in document pre-order (index 0 is the synthetic Document node).
+    for ni in 1..doc.nodes.len() {
+        let node = doc.nodes[ni]
+        let has_parent_elem = node.parent_elem > 0
+        let parent_tag: str = if has_parent_elem { doc.nodes[node.parent_elem].local.clone() } else { "" }
+
+        if node.kind == NODE_PI {
+            fail svg_err(ERR_PI)
+        }
+        if node.kind == NODE_TEXT {
+            if has_parent_elem && (parent_tag == "text" || parent_tag == "tspan" || parent_tag == "title" || parent_tag == "desc") {
+                budget.text += node.text.len()
+                if budget.text > MAX_TEXT_BYTES {
+                    fail svg_err("SVG text labels exceed 4096 bytes")
+                }
+            } else if has_parent_elem && parent_tag == "style" {
+                // Validated when inspecting the enclosing `<style>` element.
+            } else if is_ascii_blank(node.text) {
+                // Ignore whitespace-only text nodes between elements.
+            } else {
+                fail svg_err("Put visible content in SVG <text> elements")
+            }
+            continue
+        }
+        if node.kind != NODE_ELEM {
+            continue
+        }
+
+        let tag = node.local.clone()
+        if node.depth > MAX_ELEMENT_DEPTH {
+            fail svg_err("SVG elements are too deeply nested")
+        }
+        if node.has_prefixed_ns
+            || (node.has_default_ns && node.default_ns_uri != SVG_NAMESPACE)
+            || !node.prefix.is_empty()
+            || (ni == root_idx && tag == "figure" && node.has_default_ns)
+        {
+            fail svg_err("Only the default SVG namespace is supported")
+        }
+        if !allowed_element(tag, has_parent_elem, parent_tag) {
+            let placement = if has_parent_elem { "parent: <${parent_tag}>" } else { "at document root" }
+            fail svg_err_owned("Unsupported SVG element or placement: <${tag}> (${placement}). Allowed inside <svg>/<g>: shapes, <path>, <text>/<tspan>, <g>; inside <defs>: gradients, <style>, and <filter> with <feDropShadow>, <feGaussianBlur>, <feOffset>, <feMerge>/<feMergeNode>, <feFlood>, <feComposite>, <feColorMatrix>, or <feBlend>.")
+        }
+
+        if node_attr(node, "id") is .Some(raw_id) {
+            let trimmed_id = trim_view(raw_id)
+            if ids.contains_str(trimmed_id) {
+                fail svg_err("SVG IDs must be unique")
+            }
+            ids.insert(trimmed_id.to_owned(), tag == "filter")
+        }
+
+        for ai in 0..node.attrs.len() {
+            let a = node.attrs[ai]
+            if !a.prefix.is_empty() || !validate_attribute(tag, a.local, a.value, mut budget) {
+                fail svg_err_owned("Unsupported ${tag} attribute or value: ${a.local}")
+            }
+        }
+
+        if tag == "style" {
+            // Exactly one text child: no comments or elements interleaved with CSS tokens.
+            let valid_style_child = node.children.len() == 1 && doc.nodes[node.children[0]].kind == NODE_TEXT
+            if !valid_style_child {
+                fail svg_err(ERR_INVALID_STYLESHEET)
+            }
+            let css = doc.nodes[node.children[0]].text
+            if !validate_stylesheet(css, mut budget, true, mut css_rules) {
+                fail svg_err(ERR_INVALID_STYLESHEET)
+            }
+            if has_parent_elem && parent_tag == "figure" {
+                outer_css_buf.push_str(css)
+                outer_css_buf.push_str("\n")
+            }
+        }
+
+        if (tag == "linearGradient" || tag == "radialGradient") && count_elem_children(doc, node) > MAX_GRADIENT_STOPS {
+            fail svg_err("A gradient can have at most 32 stops")
+        }
+        if tag == "filter" {
+            budget.filters += 1
+            if budget.filters > MAX_FILTERS {
+                fail svg_err("At most 16 <filter> elements are allowed")
+            }
+            let prims = count_elem_children(doc, node)
+            if prims > MAX_FILTER_PRIMITIVES {
+                fail svg_err("A <filter> can have at most 16 primitives")
+            }
+            if node_attr(node, "id") is .Some(raw_fid) {
+                let fid = trim_view(raw_fid).to_owned()
+                filter_metas.push(build_filter_meta(move fid, node, prims))
+            }
+        }
+        if tag == "feMerge" && count_elem_children(doc, node) > MAX_MERGE_NODES {
+            fail svg_err("An <feMerge> can have at most 8 <feMergeNode> children")
+        }
+        if tag == "feColorMatrix" && !valid_color_matrix(node) {
+            fail svg_err("Invalid <feColorMatrix> type or values; use matrix (20 values), saturate (1 value in 0..=10), hueRotate (1 value in -360..=360), or luminanceToAlpha (no values)")
+        }
+    }
+
+    for fi in 0..budget.filter_refs.len() {
+        let ref_id = budget.filter_refs[fi]
+        let is_filter = match ids.get_cloned_str(ref_id) {
+            .Some(flag) => flag,
+            .None => false,
+        }
+        if !is_filter {
+            fail svg_err_owned("Filter reference url(#${ref_id}) does not match any <filter id=\"${ref_id}\"> element")
+        }
+    }
+
+    // Conservative static paint-budget pre-check (rejects huge overlays, dashed zigzags,
+    // and oversized filter regions before crossing the rasterizer boundary).
+    check_static_paint_budget(doc, svg_idx, dims, css_rules, filter_metas)?
+
+    // Only the validated `<svg>` subtree (never `<figure>` or outer HTML) crosses the boundary.
+    let svg_node = doc.nodes[svg_idx]
+    let raw: view str = markup[svg_node.start_byte..svg_node.end_byte]
+    let source: str = if !svg_node.has_default_ns {
+        if !raw.starts_with("<svg") {
+            fail svg_err("Expected unprefixed <svg>")
+        }
+        let rest: view str = raw[4..]
+        let sb = std.text.Builder.with_capacity(raw.len() + SVG_NAMESPACE.len() + 9)
+        sb.push_str("<svg xmlns=\"")
+        sb.push_str(SVG_NAMESPACE)
+        sb.push_str("\"")
+        sb.push_str(rest)
+        sb.finish()
+    } else {
+        raw.to_owned()
+    }
+
+    let outer_css = outer_css_buf.finish()
+    let style_sheet: Option<str> = if outer_css.is_empty() { .None } else { .Some(outer_css) }
+    ValidatedSvg {
+        source,
+        width: dims.width,
+        height: dims.height,
+        view_box: dims.view_box,
+        style_sheet,
+    }
+}
+
+/// Parses an SVG `viewBox` attribute into four finite coordinates.
+pub fn parse_view_box(value: str) -> ViewBox fails { SvgError } {
+    let pos = skip_ascii_ws(value, 0)
+    let .Some(x_res) = read_list_number(value, pos) else {
+        fail svg_err("Invalid viewBox")
+    }
+    let .Some(y_res) = read_list_number(value, x_res.next) else {
+        fail svg_err("Invalid viewBox")
+    }
+    let .Some(w_res) = read_list_number(value, y_res.next) else {
+        fail svg_err("Invalid viewBox")
+    }
+    let .Some(h_res) = read_list_number(value, w_res.next) else {
+        fail svg_err("Invalid viewBox")
+    }
+    if skip_ascii_ws(value, h_res.next) < value.len() {
+        fail svg_err("Expected four viewBox coordinates")
+    }
+    ViewBox { x: x_res.value, y: y_res.value, width: w_res.value, height: h_res.value }
+}
+
+/// Parses and validates SVG `width`, `height`, and optional `viewBox` attributes
+/// against [[VISUALIZATION_MAX_SIDE]], [[VISUALIZATION_MAX_PIXELS]], and magnification bounds.
+pub fn parse_dimensions(width: Option<str>, height: Option<str>, view_box: Option<str>) -> SvgDimensions fails { SvgError } {
+    let view: Option<ViewBox> = match view_box {
+        .Some(vb) => .Some(parse_view_box(vb)?),
+        .None => .None,
+    }
+    let w: f64 = 0.0
+    let h: f64 = 0.0
+    match width {
+        .Some(ws) => {
+            let .Some(hs) = height else {
+                fail svg_err("Specify both width and height, or just viewBox")
+            }
+            let .Some(wv) = parse_svg_number(strip_px(trim_view(ws))) else {
+                fail svg_err("Expected SVG dimensions in pixels")
+            }
+            let .Some(hv) = parse_svg_number(strip_px(trim_view(hs))) else {
+                fail svg_err("Expected SVG dimensions in pixels")
+            }
+            w = wv
+            h = hv
+        }
+        .None => {
+            if height is .Some(_) {
+                fail svg_err("Specify both width and height, or just viewBox")
+            }
+            let .Some(v) = view else {
+                fail svg_err("Specify both width and height, or just viewBox")
+            }
+            w = v.width
+            h = v.height
+        }
+    }
+    let max_side = VISUALIZATION_MAX_SIDE.to_f64()
+    let max_pixels = VISUALIZATION_MAX_PIXELS.to_f64()
+    if !std.f64.is_finite(w)
+        || !std.f64.is_finite(h)
+        || w < 1.0
+        || w > max_side
+        || h < 1.0
+        || h > max_side
+        || std.f64.fract(w) != 0.0
+        || std.f64.fract(h) != 0.0
+        || w * h > max_pixels
+    {
+        fail svg_err("Use integer SVG dimensions up to 1600 per side and 1200000 total pixels")
+    }
+    if view is .Some(v) {
+        if !coord_ok(v.x)
+            || !coord_ok(v.y)
+            || !coord_ok(v.width)
+            || !coord_ok(v.height)
+            || v.width < w / 8.0
+            || v.height < h / 8.0
+        {
+            fail svg_err("viewBox exceeds the coordinate or magnification limit")
+        }
+    }
+    SvgDimensions { width: w.to_u32(), height: h.to_u32(), view_box: view }
+}
+
+// ---------------------------------------------------------------------------
+// Internal validation budget & CSS rule summary
+// ---------------------------------------------------------------------------
+
+priv struct Budget {
+    segments: u64,
+    css_work: u64,
+    text: u64,
+    filters: u64,
+    filter_refs: Vec<str>,
+}
+
+priv fn budget_new() -> Budget {
+    Budget { segments: 0, css_work: 0, text: 0, filters: 0, filter_refs: [] }
+}
+
+priv struct CssRule {
+    selector: str,
+    // Tri-state flags: -1 = unset, 0 = none, 1 = set.
+    fill_state: i8,
+    stroke_state: i8,
+    dasharray_state: i8,
+    opacity_lt_one: i8,
+    filter_set: bool,
+    filter_id: str,
+}
+
+priv struct DeclSummary {
+    count: u64,
+    fill_state: i8,
+    stroke_state: i8,
+    dasharray_state: i8,
+    opacity_lt_one: i8,
+    filter_set: bool,
+    filter_id: str,
+}
+
+priv struct FilterMeta {
+    id: str,
+    user_space: bool,
+    has_w: bool,
+    w: f64,
+    w_pct: bool,
+    has_h: bool,
+    h: f64,
+    h_pct: bool,
+    prim_count: u64,
+}
+
+priv struct UnwrappedHtml {
+    svg: str,
+    css: str,
+}
+
+priv fn derive_sip_key(markup: str) -> std.crypto.SipKey {
+    let input = std.bytes.Bytes.with_capacity(15 + markup.len())
+    input.push_str("cowork-svg-ids:")
+    input.push_str(markup)
+    let digest = std.crypto.sha256(input.view_of())
+    let key_bytes: [u8; 16] = [
+        digest[0], digest[1], digest[2], digest[3],
+        digest[4], digest[5], digest[6], digest[7],
+        digest[8], digest[9], digest[10], digest[11],
+        digest[12], digest[13], digest[14], digest[15],
+    ]
+    std.crypto.SipKey.from_bytes(key_bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Element, attribute, CSS, and color allowlists
+// ---------------------------------------------------------------------------
+
+priv fn allowed_element(tag: str, has_parent: bool, parent: str) -> bool {
+    match tag {
+        "figure" => !has_parent,
+        "svg" => !has_parent || parent == "figure",
+        "style" => has_parent && (parent == "figure" || parent == "svg" || parent == "defs"),
+        "title" | "desc" | "defs" => has_parent && parent == "svg",
+        "linearGradient" | "radialGradient" | "filter" => has_parent && parent == "defs",
+        "stop" => has_parent && (parent == "linearGradient" || parent == "radialGradient"),
+        "feDropShadow" | "feGaussianBlur" | "feOffset" | "feMerge" | "feFlood" | "feComposite" | "feColorMatrix" | "feBlend" => {
+            has_parent && parent == "filter"
+        }
+        "feMergeNode" => has_parent && parent == "feMerge",
+        "tspan" => has_parent && (parent == "text" || parent == "tspan"),
+        "g" | "text" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "path" => {
+            has_parent && (parent == "svg" || parent == "g")
+        }
+        _ => false,
+    }
+}
+
+priv fn is_filter_primitive(tag: str) -> bool {
+    match tag {
+        "feDropShadow" | "feGaussianBlur" | "feOffset" | "feMerge" | "feFlood" | "feComposite" | "feColorMatrix" | "feBlend" => true,
+        _ => false,
+    }
+}
+
+priv fn is_transformable_tag(tag: str) -> bool {
+    match tag {
+        "g" | "text" | "rect" | "circle" | "ellipse" | "line" | "path" | "polyline" | "polygon" => true,
+        _ => false,
+    }
+}
+
+priv fn is_ident(value: str) -> bool {
+    let n = value.len()
+    if n == 0 || n > MAX_IDENT_BYTES {
+        return false
+    }
+    if !is_ascii_alpha(value.byte(0)) {
+        return false
+    }
+    for i in 1..n {
+        let b = value.byte(i)
+        if !(is_ascii_alnum(b) || b == '-' || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn local_url(value: str) -> Option<view str> {
+    if !value.starts_with("url(#") || !value.ends_with(")") || value.len() <= 6 {
+        return .None
+    }
+    let id: view str = value[5..value.len() - 1]
+    if is_ident(id) { .Some(id) } else { .None }
+}
+
+priv fn is_filter_input(value: str) -> bool {
+    match value {
+        "BackgroundImage" | "BackgroundAlpha" | "FillPaint" | "StrokePaint" => false,
+        _ => is_ident(value),
+    }
+}
+
+priv fn is_filter_coord(value: str, min_pct: f64, max_pct: f64, min_abs: f64, max_abs: f64) -> bool {
+    if value.ends_with("%") {
+        let p: view str = value[0..value.len() - 1]
+        is_number_in(p, min_pct, max_pct)
+    } else {
+        is_number_in(value, min_abs, max_abs)
+    }
+}
+
+priv fn is_std_deviation(value: str) -> bool {
+    let pos = skip_ascii_ws(value, 0)
+    let count: u64 = 0
+    while pos < value.len() {
+        let .Some(res) = read_list_number(value, pos) else {
+            return false
+        }
+        count += 1
+        if count > 2 || !std.f64.is_finite(res.value) || res.value < 0.0 || res.value > 64.0 {
+            return false
+        }
+        pos = res.next
+    }
+    count >= 1
+}
+
+priv fn count_numbers_in_range(raw: str, min_v: f64, max_v: f64, max_count: u64) -> Option<u64> {
+    let pos = skip_ascii_ws(raw, 0)
+    let count: u64 = 0
+    while pos < raw.len() {
+        let .Some(res) = read_list_number(raw, pos) else {
+            return .None
+        }
+        count += 1
+        if count > max_count || !std.f64.is_finite(res.value) || res.value < min_v || res.value > max_v {
+            return .None
+        }
+        pos = res.next
+    }
+    .Some(count)
+}
+
+priv fn valid_color_matrix(node: XmlNode) -> bool {
+    let kind_opt = node_attr(node, "type")
+    let vals_opt = node_attr(node, "values")
+    let kind: str = match kind_opt {
+        .Some(k) => trim_view(k).to_owned(),
+        .None => "matrix",
+    }
+    match kind {
+        "matrix" => {
+            let .Some(raw) = vals_opt else { return false }
+            match count_numbers_in_range(trim_view(raw), -100.0, 100.0, 20) {
+                .Some(c) => c == 20,
+                .None => false,
+            }
+        }
+        "saturate" => {
+            let .Some(raw) = vals_opt else { return true }
+            match count_numbers_in_range(trim_view(raw), 0.0, 10.0, 20) {
+                .Some(c) => c == 1,
+                .None => false,
+            }
+        }
+        "hueRotate" => {
+            let .Some(raw) = vals_opt else { return true }
+            match count_numbers_in_range(trim_view(raw), -360.0, 360.0, 20) {
+                .Some(c) => c == 1,
+                .None => false,
+            }
+        }
+        "luminanceToAlpha" => {
+            let .Some(raw) = vals_opt else { return true }
+            trim_view(raw).is_empty()
+        }
+        _ => false,
+    }
+}
+
+priv fn coord_ok(v: f64) -> bool {
+    std.f64.is_finite(v) && std.f64.abs(v) <= GEOMETRY
+}
+
+priv fn is_number_in(value: str, min_v: f64, max_v: f64) -> bool {
+    let .Some(n) = parse_svg_number(value) else {
+        return false
+    }
+    std.f64.is_finite(n) && n >= min_v && n <= max_v
+}
+
+priv fn strip_px(value: str) -> view str {
+    if value.ends_with("px") {
+        value[0..value.len() - 2]
+    } else {
+        value[0..value.len()]
+    }
+}
+
+priv fn validate_class_list(val: str) -> bool {
+    let n = val.len()
+    let i = skip_ascii_ws(val, 0)
+    if i >= n {
+        return false
+    }
+    while i < n {
+        let start = i
+        while i < n && !is_ascii_ws(val.byte(i)) {
+            i += 1
+        }
+        let tok: view str = val[start..i]
+        if !is_ident(tok) {
+            return false
+        }
+        i = skip_ascii_ws(val, i)
+    }
+    true
+}
+
+priv fn validate_points(val: str, mut budget: Budget) -> bool {
+    let pos = skip_ascii_ws(val, 0)
+    let count: u64 = 0
+    while pos < val.len() {
+        let .Some(res) = read_list_number(val, pos) else {
+            return false
+        }
+        count += 1
+        if count > MAX_POINTS_NUMBERS || !coord_ok(res.value) {
+            return false
+        }
+        pos = res.next
+    }
+    budget.segments += count / 2
+    count >= 4 && count % 2 == 0 && budget.segments <= MAX_TOTAL_SEGMENTS
+}
+
+priv fn validate_attribute(tag: str, name: str, raw_val: str, mut budget: Budget) -> bool {
+    let val = trim_view(raw_val)
+    if tag == "figure" {
+        return false
+    }
+    if tag == "style" {
+        return name == "type" && val == "text/css"
+    }
+    if tag == "svg" {
+        if name == "viewBox" || name == "height" || name == "width" {
+            return true
+        }
+        if name == "role" {
+            return val == "img"
+        }
+        if name == "aria-label" {
+            return val.len() <= MAX_ARIA_LABEL_BYTES
+        }
+    }
+    if name == "id" {
+        return is_ident(val)
+    }
+    if name == "class" {
+        return validate_class_list(val)
+    }
+    if name == "style" {
+        return parse_declarations(val, true, mut budget) is .Some(_)
+    }
+    if tag == "path" && name == "d" {
+        return validate_path(val, mut budget)
+    }
+    if (tag == "polyline" || tag == "polygon") && name == "points" {
+        return validate_points(val, mut budget)
+    }
+    if name == "transform" && is_transformable_tag(tag) {
+        return validate_transform_list(val)
+    }
+    if ((tag == "linearGradient" || tag == "radialGradient") && name == "gradientUnits")
+        || (tag == "filter" && (name == "filterUnits" || name == "primitiveUnits"))
+    {
+        return val == "userSpaceOnUse" || val == "objectBoundingBox"
+    }
+    if (tag == "linearGradient" && (name == "x1" || name == "y1" || name == "x2" || name == "y2"))
+        || (tag == "radialGradient" && (name == "cx" || name == "cy" || name == "r" || name == "fx" || name == "fy"))
+    {
+        if val.ends_with("%") {
+            let p: view str = val[0..val.len() - 1]
+            return is_number_in(p, 0.0, 100.0)
+        }
+        return is_number_in(val, -GEOMETRY, GEOMETRY)
+    }
+    if tag == "filter" || is_filter_primitive(tag) {
+        if name == "x" || name == "y" {
+            return is_filter_coord(val, -200.0, 200.0, -GEOMETRY, GEOMETRY)
+        }
+        if name == "width" || name == "height" {
+            return is_filter_coord(val, 0.0, 400.0, 0.0, GEOMETRY)
+        }
+    }
+    if is_filter_primitive(tag) && name == "result" {
+        return is_ident(val)
+    }
+    if name == "in" && (tag == "feDropShadow" || tag == "feGaussianBlur" || tag == "feOffset" || tag == "feComposite" || tag == "feColorMatrix" || tag == "feBlend" || tag == "feMergeNode") {
+        return is_filter_input(val)
+    }
+    if name == "in2" && (tag == "feComposite" || tag == "feBlend") {
+        return is_filter_input(val)
+    }
+    if (tag == "feDropShadow" || tag == "feGaussianBlur") && name == "stdDeviation" {
+        return is_std_deviation(val)
+    }
+    if (tag == "feDropShadow" || tag == "feOffset") && (name == "dx" || name == "dy") {
+        return is_number_in(val, -GEOMETRY, GEOMETRY)
+    }
+    if tag == "feComposite" && name == "operator" {
+        return match val {
+            "over" | "in" | "out" | "atop" | "xor" | "arithmetic" => true,
+            _ => false,
+        }
+    }
+    if tag == "feComposite" && (name == "k1" || name == "k2" || name == "k3" || name == "k4") {
+        return is_number_in(val, -100.0, 100.0)
+    }
+    if tag == "feColorMatrix" && name == "type" {
+        return match val {
+            "matrix" | "saturate" | "hueRotate" | "luminanceToAlpha" => true,
+            _ => false,
+        }
+    }
+    if tag == "feColorMatrix" && name == "values" {
+        // Per-type ranges (`matrix`: -100..=100, `saturate`: 0..=10, `hueRotate`: -360..=360,
+        // `luminanceToAlpha`: empty) are enforced strictly by `valid_color_matrix`.
+        return count_numbers_in_range(val, -360.0, 360.0, 20) is .Some(_)
+    }
+    if tag == "feBlend" && name == "mode" {
+        return match val {
+            "normal" | "multiply" | "screen" | "overlay" | "darken" | "lighten"
+                | "color-dodge" | "color-burn" | "hard-light" | "soft-light"
+                | "difference" | "exclusion" | "hue" | "saturation" | "color" | "luminosity" => true,
+            _ => false,
+        }
+    }
+    if tag == "stop" && name == "offset" {
+        if val.ends_with("%") {
+            let p: view str = val[0..val.len() - 1]
+            return is_number_in(p, 0.0, 100.0)
+        }
+        return is_number_in(val, 0.0, 1.0)
+    }
+    if (tag == "rect" && (name == "width" || name == "height" || name == "rx" || name == "ry"))
+        || (tag == "circle" && name == "r")
+        || (tag == "ellipse" && (name == "rx" || name == "ry"))
+    {
+        return is_number_in(strip_px(val), 0.0, GEOMETRY)
+    }
+    if ((tag == "rect" || tag == "text" || tag == "tspan") && (name == "x" || name == "y"))
+        || ((tag == "text" || tag == "tspan") && (name == "dx" || name == "dy"))
+        || (tag == "line" && (name == "x1" || name == "y1" || name == "x2" || name == "y2"))
+        || ((tag == "circle" || tag == "ellipse") && (name == "cx" || name == "cy"))
+    {
+        return is_number_in(strip_px(val), -GEOMETRY, GEOMETRY)
+    }
+    if name == "filter" {
+        if local_url(val) is .Some(id) {
+            budget.filter_refs.push(id.to_owned())
+            return true
+        }
+    }
+    is_valid_property(name, val)
+}
+
+priv fn is_valid_dasharray(val: str) -> bool {
+    if val == "none" {
+        return true
+    }
+    let pos = skip_ascii_ws(val, 0)
+    let count: u64 = 0
+    while pos < val.len() {
+        let .Some(res) = read_list_number(val, pos) else {
+            return false
+        }
+        count += 1
+        if count > MAX_DASHARRAY_ITEMS || !std.f64.is_finite(res.value) || res.value < 1.0 || res.value > GEOMETRY {
+            return false
+        }
+        pos = res.next
+    }
+    count >= 1
+}
+
+priv fn is_valid_font_family(val: str) -> bool {
+    let n = val.len()
+    let start: u64 = 0
+    loop {
+        let end = find_byte_at(val, start, ',') ?? n
+        let part = trim_view(val[start..end])
+        let family: view str = if part.len() >= 2 && part.byte(0) == '\'' && part.byte(part.len() - 1) == '\'' {
+            part[1..part.len() - 1]
+        } else if part.len() >= 2 && part.byte(0) == '"' && part.byte(part.len() - 1) == '"' {
+            part[1..part.len() - 1]
+        } else {
+            part
+        }
+        if family.is_empty() {
+            return false
+        }
+        for i in 0..family.len() {
+            let b = family.byte(i)
+            if !(is_ascii_alnum(b) || b == ' ' || b == '-') {
+                return false
+            }
+        }
+        if end >= n {
+            break
+        }
+        start = end + 1
+    }
+    true
+}
+
+priv fn is_valid_property(name: str, val: str) -> bool {
+    if val.len() > MAX_PROPERTY_BYTES {
+        return false
+    }
+    match name {
+        "fill" | "stroke" => val == "none" || val == "currentColor" || is_valid_color(val) || local_url(val) is .Some(_),
+        "filter" => val == "none" || local_url(val) is .Some(_),
+        "color" | "stop-color" | "flood-color" => is_valid_color(val),
+        "opacity" | "fill-opacity" | "stroke-opacity" | "stop-opacity" | "flood-opacity" => is_number_in(val, 0.0, 1.0),
+        "color-interpolation-filters" => val == "sRGB" || val == "linearRGB",
+        "stroke-width" => is_number_in(strip_px(val), 0.0, 64.0),
+        "stroke-dasharray" => is_valid_dasharray(val),
+        "stroke-linecap" => val == "round" || val == "square" || val == "butt",
+        "stroke-linejoin" => val == "round" || val == "miter" || val == "bevel",
+        "fill-rule" => val == "evenodd" || val == "nonzero",
+        "font-size" => is_number_in(strip_px(val), 1.0, 160.0),
+        "font-family" => is_valid_font_family(val),
+        "font-weight" => match val {
+            "normal" | "bold" | "100" | "200" | "300" | "400" | "500" | "600" | "700" | "800" | "900" => true,
+            _ => false,
+        },
+        "text-anchor" => val == "start" || val == "middle" || val == "end",
+        "dominant-baseline" => val == "auto" || val == "alphabetic" || val == "middle" || val == "central" || val == "hanging",
+        "letter-spacing" => is_number_in(strip_px(val), -8.0, 32.0),
+        _ => false,
+    }
+}
+
+priv fn parse_declarations(css: str, record_budget: bool, mut budget: Budget) -> Option<DeclSummary> {
+    let n = css.len()
+    let start: u64 = 0
+    let count: u64 = 0
+    let fill_state: i8 = -1
+    let stroke_state: i8 = -1
+    let dasharray_state: i8 = -1
+    let opacity_lt_one: i8 = -1
+    let filter_set = false
+    let filter_id: str = ""
+    loop {
+        let end = find_byte_at(css, start, ';') ?? n
+        let decl = trim_view(css[start..end])
+        if !decl.is_empty() {
+            let .Some(colon) = find_byte_at(decl, 0, ':') else {
+                return .None
+            }
+            let name = trim_view(decl[0..colon])
+            let val = trim_view(decl[colon + 1..decl.len()])
+            if count >= MAX_DECLS_PER_BLOCK || !is_valid_property(name, val) {
+                return .None
+            }
+            if name == "fill" {
+                fill_state = if val == "none" { 0 } else { 1 }
+            } else if name == "stroke" {
+                stroke_state = if val == "none" { 0 } else { 1 }
+            } else if name == "stroke-dasharray" {
+                dasharray_state = if val == "none" { 0 } else { 1 }
+            } else if name == "opacity" {
+                if parse_svg_number(val) is .Some(ov) {
+                    opacity_lt_one = if ov < 1.0 { 1 } else { 0 }
+                }
+            } else if name == "filter" {
+                filter_set = true
+                if local_url(val) is .Some(id) {
+                    if record_budget {
+                        budget.filter_refs.push(id.to_owned())
+                    }
+                    filter_id = id.to_owned()
+                } else {
+                    filter_id = ""
+                }
+            }
+            count += 1
+        }
+        if end >= n {
+            break
+        }
+        start = end + 1
+    }
+    .Some(DeclSummary { count, fill_state, stroke_state, dasharray_state, opacity_lt_one, filter_set, filter_id })
+}
+
+priv fn validate_stylesheet(css: str, mut budget: Budget, collect_rules: bool, mut rules: Vec<CssRule>) -> bool {
+    let n = css.len()
+    let pos: u64 = 0
+    while pos < n {
+        let rem: view str = css[pos..n]
+        if is_ascii_blank(rem) {
+            break
+        }
+        let .Some(open_brace) = find_byte_at(css, pos, '{') else {
+            return false
+        }
+        let .Some(close_brace) = find_byte_at(css, open_brace + 1, '}') else {
+            return false
+        }
+        let body: view str = css[open_brace + 1..close_brace]
+        let .Some(summary) = parse_declarations(body, true, mut budget) else {
+            return false
+        }
+        let work_per_sel = if summary.count > 1 { summary.count } else { 1 }
+        let s_start = pos
+        loop {
+            let comma = find_byte_at_range(css, s_start, open_brace, ',') ?? open_brace
+            let sel = trim_view(css[s_start..comma])
+            let stripped: view str = if !sel.is_empty() && (sel.byte(0) == '.' || sel.byte(0) == '#') {
+                sel[1..sel.len()]
+            } else {
+                sel
+            }
+            budget.css_work += work_per_sel
+            if budget.css_work > MAX_CSS_WORK || !is_ident(stripped) {
+                return false
+            }
+            if collect_rules {
+                rules.push(CssRule {
+                    selector: sel.to_owned(),
+                    fill_state: summary.fill_state,
+                    stroke_state: summary.stroke_state,
+                    dasharray_state: summary.dasharray_state,
+                    opacity_lt_one: summary.opacity_lt_one,
+                    filter_set: summary.filter_set,
+                    filter_id: summary.filter_id.clone(),
+                })
+            }
+            if comma >= open_brace {
+                break
+            }
+            s_start = comma + 1
+        }
+        pos = close_brace + 1
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Color validation (CSS Color 3/4 / svgtypes 0.16 subset)
+// ---------------------------------------------------------------------------
+
+priv fn is_valid_color(val: str) -> bool {
+    let n = val.len()
+    if n == 0 {
+        return false
+    }
+    if val.byte(0) == '#' {
+        let hex_len = n - 1
+        if hex_len != 3 && hex_len != 4 && hex_len != 6 && hex_len != 8 {
+            return false
+        }
+        for i in 1..n {
+            if !std.text.is_ascii_hexdigit(val.byte(i)) {
+                return false
+            }
+        }
+        return true
+    }
+    if val.ends_with(")") {
+        if starts_with_ascii_ci(val, 0, "rgb(") {
+            return is_valid_rgb_args(val[4..n - 1], false)
+        }
+        if starts_with_ascii_ci(val, 0, "rgba(") {
+            return is_valid_rgb_args(val[5..n - 1], true)
+        }
+    }
+    let lower = std.text.ascii_lower_str(val)
+    is_named_color(lower)
+}
+
+priv fn is_valid_rgb_args(args: str, has_alpha: bool) -> bool {
+    let n = args.len()
+    let start: u64 = 0
+    let idx: u64 = 0
+    let want_pct = false
+    let expected: u64 = if has_alpha { 4 } else { 3 }
+    loop {
+        let end = find_byte_at(args, start, ',') ?? n
+        if idx >= expected {
+            return false
+        }
+        let tok = trim_view(args[start..end])
+        if tok.is_empty() {
+            return false
+        }
+        let is_pct = tok.ends_with("%")
+        let num_part: view str = if is_pct { tok[0..tok.len() - 1] } else { tok }
+        let .Some(num) = parse_svg_number(num_part) else {
+            return false
+        }
+        if !std.f64.is_finite(num) {
+            return false
+        }
+        if idx == 0 {
+            want_pct = is_pct
+        } else if idx < 3 && is_pct != want_pct {
+            // Do not mix percentage and numeric RGB channels.
+            return false
+        }
+        idx += 1
+        if end >= n {
+            break
+        }
+        start = end + 1
+    }
+    idx == expected
+}
+
+priv fn is_named_color(lower: str) -> bool {
+    match lower {
+        "aliceblue" | "antiquewhite" | "aqua" | "aquamarine" | "azure"
+            | "beige" | "bisque" | "black" | "blanchedalmond" | "blue"
+            | "blueviolet" | "brown" | "burlywood" | "cadetblue" | "chartreuse"
+            | "chocolate" | "coral" | "cornflowerblue" | "cornsilk" | "crimson"
+            | "cyan" | "darkblue" | "darkcyan" | "darkgoldenrod" | "darkgray"
+            | "darkgreen" | "darkgrey" | "darkkhaki" | "darkmagenta" | "darkolivegreen"
+            | "darkorange" | "darkorchid" | "darkred" | "darksalmon" | "darkseagreen"
+            | "darkslateblue" | "darkslategray" | "darkslategrey" | "darkturquoise" | "darkviolet"
+            | "deeppink" | "deepskyblue" | "dimgray" | "dimgrey" | "dodgerblue"
+            | "firebrick" | "floralwhite" | "forestgreen" | "fuchsia" | "gainsboro"
+            | "ghostwhite" | "gold" | "goldenrod" | "gray" | "green"
+            | "greenyellow" | "grey" | "honeydew" | "hotpink" | "indianred"
+            | "indigo" | "ivory" | "khaki" | "lavender" | "lavenderblush"
+            | "lawngreen" | "lemonchiffon" | "lightblue" | "lightcoral" | "lightcyan"
+            | "lightgoldenrodyellow" | "lightgray" | "lightgreen" | "lightgrey" | "lightpink"
+            | "lightsalmon" | "lightseagreen" | "lightskyblue" | "lightslategray" | "lightslategrey"
+            | "lightsteelblue" | "lightyellow" | "lime" | "limegreen" | "linen"
+            | "magenta" | "maroon" | "mediumaquamarine" | "mediumblue" | "mediumorchid"
+            | "mediumpurple" | "mediumseagreen" | "mediumslateblue" | "mediumspringgreen" | "mediumturquoise"
+            | "mediumvioletred" | "midnightblue" | "mintcream" | "mistyrose" | "moccasin"
+            | "navajowhite" | "navy" | "oldlace" | "olive" | "olivedrab"
+            | "orange" | "orangered" | "orchid" | "palegoldenrod" | "palegreen"
+            | "paleturquoise" | "palevioletred" | "papayawhip" | "peachpuff" | "peru"
+            | "pink" | "plum" | "powderblue" | "purple" | "rebeccapurple"
+            | "red" | "rosybrown" | "royalblue" | "saddlebrown" | "salmon"
+            | "sandybrown" | "seagreen" | "seashell" | "sienna" | "silver"
+            | "skyblue" | "slateblue" | "slategray" | "slategrey" | "snow"
+            | "springgreen" | "steelblue" | "tan" | "teal" | "thistle"
+            | "tomato" | "transparent" | "turquoise" | "violet" | "wheat"
+            | "white" | "whitesmoke" | "yellow" | "yellowgreen" => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SVG number, number-list, transform-list, and path-data scanners
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct NumScan {
+    value: f64,
+    next: u64,
+}
+
+@derive(Copy)
+priv struct FlagScan {
+    next: u64,
+}
+
+priv fn scan_svg_number(s: str, start: u64) -> Option<NumScan> {
+    let n = s.len()
+    let i = start
+    if i >= n {
+        return .None
+    }
+    let sign_b: u8 = 0
+    if s.byte(i) == '+' || s.byte(i) == '-' {
+        sign_b = s.byte(i)
+        i += 1
+    }
+    let int_start = i
+    while i < n && std.text.is_ascii_digit(s.byte(i)) {
+        i += 1
+    }
+    let int_len = i - int_start
+    let has_dot = false
+    let frac_start = i
+    let frac_len: u64 = 0
+    if i < n && s.byte(i) == '.' {
+        has_dot = true
+        i += 1
+        frac_start = i
+        while i < n && std.text.is_ascii_digit(s.byte(i)) {
+            i += 1
+        }
+        frac_len = i - frac_start
+    }
+    if int_len == 0 && frac_len == 0 {
+        return .None
+    }
+    let exp_start = i
+    let has_exp = false
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        has_exp = true
+        i += 1
+        if i < n && (s.byte(i) == '+' || s.byte(i) == '-') {
+            i += 1
+        }
+        let ed_start = i
+        while i < n && std.text.is_ascii_digit(s.byte(i)) {
+            i += 1
+        }
+        if i == ed_start {
+            return .None
+        }
+    }
+    // Normalize `.5` -> `0.5`, `5.` -> `5.0`, and strip leading `+` for `std.num.parse_f64`.
+    let needs_norm = (sign_b == '+') || (int_len == 0) || (has_dot && frac_len == 0)
+    let parsed_str: str = if !needs_norm {
+        s[start..i].clone()
+    } else {
+        let b = std.text.Builder.with_capacity(i - start + 2)
+        if sign_b == '-' {
+            b.push_str("-")
+        }
+        if int_len == 0 {
+            b.push_str("0")
+        } else {
+            let ip: view str = s[int_start..int_start + int_len]
+            b.push_str(ip)
+        }
+        if has_dot {
+            b.push_str(".")
+            if frac_len == 0 {
+                b.push_str("0")
+            } else {
+                let fp: view str = s[frac_start..frac_start + frac_len]
+                b.push_str(fp)
+            }
+        }
+        if has_exp {
+            let ep: view str = s[exp_start..i]
+            b.push_str(ep)
+        }
+        b.finish()
+    }
+    let val = try { std.num.parse_f64(parsed_str)? } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(NumScan { value: val, next: i })
+}
+
+priv fn parse_svg_number(s: str) -> Option<f64> {
+    let .Some(res) = scan_svg_number(s, 0) else {
+        return .None
+    }
+    if res.next != s.len() || !std.f64.is_finite(res.value) {
+        return .None
+    }
+    .Some(res.value)
+}
+
+priv fn skip_comma_wsp(s: str, from: u64) -> u64 {
+    let i = skip_ascii_ws(s, from)
+    if i < s.len() && s.byte(i) == ',' {
+        skip_ascii_ws(s, i + 1)
+    } else {
+        i
+    }
+}
+
+priv fn read_list_number(s: str, from: u64) -> Option<NumScan> {
+    let i = skip_ascii_ws(s, from)
+    let .Some(res) = scan_svg_number(s, i) else {
+        return .None
+    }
+    if !std.f64.is_finite(res.value) {
+        return .None
+    }
+    .Some(NumScan { value: res.value, next: skip_comma_wsp(s, res.next) })
+}
+
+priv fn read_path_flag(s: str, from: u64) -> Option<FlagScan> {
+    let i = skip_ascii_ws(s, from)
+    if i >= s.len() {
+        return .None
+    }
+    let b = s.byte(i)
+    if b != '0' && b != '1' {
+        return .None
+    }
+    .Some(FlagScan { next: skip_comma_wsp(s, i + 1) })
+}
+
+// Reads up to `max_args` SVG numbers inside `(...)`, returning the count read
+// and the values in a fixed-size `[f64; 3]` plus the index right after `)`.
+@derive(Copy)
+priv struct FnArgs3 {
+    count: u64,
+    a0: f64,
+    a1: f64,
+    a2: f64,
+    next: u64,
+}
+
+priv fn read_transform_args(s: str, from: u64) -> Option<FnArgs3> {
+    let n = s.len()
+    let i = skip_ascii_ws(s, from)
+    if i >= n || s.byte(i) != '(' {
+        return .None
+    }
+    i = skip_ascii_ws(s, i + 1)
+    let a0: f64 = 0.0
+    let a1: f64 = 0.0
+    let a2: f64 = 0.0
+    let count: u64 = 0
+    while i < n && s.byte(i) != ')' {
+        if count >= 3 {
+            return .None
+        }
+        let .Some(res) = scan_svg_number(s, i) else {
+            return .None
+        }
+        if !std.f64.is_finite(res.value) {
+            return .None
+        }
+        if count == 0 {
+            a0 = res.value
+        } else if count == 1 {
+            a1 = res.value
+        } else {
+            a2 = res.value
+        }
+        count += 1
+        let after = skip_ascii_ws(s, res.next)
+        if after < n && s.byte(after) == ',' {
+            i = skip_ascii_ws(s, after + 1)
+            // Reject trailing comma before `)`.
+            if i < n && s.byte(i) == ')' {
+                return .None
+            }
+        } else {
+            i = after
+        }
+    }
+    if i >= n || s.byte(i) != ')' {
+        return .None
+    }
+    .Some(FnArgs3 { count, a0, a1, a2, next: i + 1 })
+}
+
+// Matches `svgtypes::TransformListParser` as filtered by `svg.rs:594-602`:
+// only `translate(tx[, ty])` and `rotate(angle[, cx, cy])` (which `svgtypes`
+// expands into `Translate(cx, cy), Rotate(angle), Translate(-cx, -cy)`,
+// counting as 3 of the 8 permitted ops).
+priv fn validate_transform_list(val: str) -> bool {
+    let n = val.len()
+    let i = skip_ascii_ws(val, 0)
+    if i >= n {
+        return false
+    }
+    let ops: u64 = 0
+    while i < n {
+        let name_start = i
+        while i < n && is_ascii_alpha(val.byte(i)) {
+            i += 1
+        }
+        if i == name_start {
+            return false
+        }
+        let name: view str = val[name_start..i]
+        let .Some(args) = read_transform_args(val, i) else {
+            return false
+        }
+        if name == "translate" {
+            if args.count != 1 && args.count != 2 {
+                return false
+            }
+            ops += 1
+            if ops > MAX_TRANSFORM_OPS || !coord_ok(args.a0) || !coord_ok(args.a1) {
+                return false
+            }
+        } else if name == "rotate" {
+            if args.count == 1 {
+                ops += 1
+                if ops > MAX_TRANSFORM_OPS || std.f64.abs(args.a0) > 360.0 {
+                    return false
+                }
+            } else if args.count == 3 {
+                ops += 3
+                if ops > MAX_TRANSFORM_OPS
+                    || !coord_ok(args.a1)
+                    || !coord_ok(args.a2)
+                    || std.f64.abs(args.a0) > 360.0
+                {
+                    return false
+                }
+            } else {
+                return false
+            }
+        } else {
+            return false
+        }
+        let after = skip_ascii_ws(val, args.next)
+        if after < n && val.byte(after) == ',' {
+            i = skip_ascii_ws(val, after + 1)
+            if i >= n {
+                return false
+            }
+        } else {
+            i = after
+        }
+    }
+    ops > 0
+}
+
+priv fn validate_path(data: str, mut budget: Budget) -> bool {
+    let n = data.len()
+    let i = skip_ascii_ws(data, 0)
+    let travel: f64 = 0.0
+    let count: u64 = 0
+    let prev_cmd: u8 = 0
+    while i < n {
+        let b = data.byte(i)
+        let cmd: u8 = 0
+        if is_ascii_alpha(b) {
+            cmd = b
+            i = skip_ascii_ws(data, i + 1)
+            // First segment of a non-empty SVG path must be MoveTo (`M` or `m`).
+            if count == 0 && cmd != 'M' && cmd != 'm' {
+                return false
+            }
+        } else if prev_cmd != 0 {
+            cmd = if prev_cmd == 'M' { 'L' } else if prev_cmd == 'm' { 'l' } else { prev_cmd }
+        } else {
+            return false
+        }
+
+        count += 1
+        budget.segments += 1
+        if count > MAX_PATH_SEGMENTS_PER_PATH || budget.segments > MAX_TOTAL_SEGMENTS {
+            return false
+        }
+
+        let is_abs = cmd >= 'A' && cmd <= 'Z'
+        let upper = if is_abs { cmd } else { cmd - 32 }
+        if upper == 'Z' {
+            prev_cmd = 0
+            i = skip_ascii_ws(data, i)
+            continue
+        }
+
+        let delta: f64 = 0.0
+        let valid = false
+        if upper == 'M' || upper == 'L' || upper == 'T' {
+            let .Some(rx) = read_list_number(data, i) else { return false }
+            let .Some(ry) = read_list_number(data, rx.next) else { return false }
+            delta = std.f64.max(std.f64.abs(rx.value), std.f64.abs(ry.value))
+            valid = coord_ok(rx.value) && coord_ok(ry.value)
+            i = ry.next
+        } else if upper == 'H' || upper == 'V' {
+            let .Some(rv) = read_list_number(data, i) else { return false }
+            delta = std.f64.abs(rv.value)
+            valid = coord_ok(rv.value)
+            i = rv.next
+        } else if upper == 'C' {
+            let .Some(r1) = read_list_number(data, i) else { return false }
+            let .Some(r2) = read_list_number(data, r1.next) else { return false }
+            let .Some(r3) = read_list_number(data, r2.next) else { return false }
+            let .Some(r4) = read_list_number(data, r3.next) else { return false }
+            let .Some(r5) = read_list_number(data, r4.next) else { return false }
+            let .Some(r6) = read_list_number(data, r5.next) else { return false }
+            delta = std.f64.max(std.f64.abs(r5.value), std.f64.abs(r6.value))
+            valid = coord_ok(r1.value) && coord_ok(r2.value) && coord_ok(r3.value)
+                && coord_ok(r4.value) && coord_ok(r5.value) && coord_ok(r6.value)
+            i = r6.next
+        } else if upper == 'Q' || upper == 'S' {
+            let .Some(r1) = read_list_number(data, i) else { return false }
+            let .Some(r2) = read_list_number(data, r1.next) else { return false }
+            let .Some(r3) = read_list_number(data, r2.next) else { return false }
+            let .Some(r4) = read_list_number(data, r3.next) else { return false }
+            delta = std.f64.max(std.f64.abs(r3.value), std.f64.abs(r4.value))
+            valid = coord_ok(r1.value) && coord_ok(r2.value) && coord_ok(r3.value) && coord_ok(r4.value)
+            i = r4.next
+        } else if upper == 'A' {
+            let .Some(rrx) = read_list_number(data, i) else { return false }
+            let .Some(rry) = read_list_number(data, rrx.next) else { return false }
+            let .Some(rrot) = read_list_number(data, rry.next) else { return false }
+            let .Some(fla) = read_path_flag(data, rrot.next) else { return false }
+            let .Some(fsw) = read_path_flag(data, fla.next) else { return false }
+            let .Some(rx) = read_list_number(data, fsw.next) else { return false }
+            let .Some(ry) = read_list_number(data, rx.next) else { return false }
+            let arc_rx = rrx.value
+            let arc_ry = rry.value
+            let min_r = std.f64.min(arc_rx, arc_ry)
+            let max_r = std.f64.max(arc_rx, arc_ry)
+            let radii_ok = arc_rx == 0.0 || arc_ry == 0.0 || (min_r >= 0.01 && max_r <= min_r * 32.0)
+            delta = std.f64.max(std.f64.abs(rx.value), std.f64.abs(ry.value))
+            valid = coord_ok(arc_rx) && coord_ok(arc_ry) && coord_ok(rrot.value)
+                && coord_ok(rx.value) && coord_ok(ry.value) && radii_ok
+            i = ry.next
+        } else {
+            return false
+        }
+
+        if !is_abs {
+            travel += delta
+        }
+        if !valid || !std.f64.is_finite(travel) || travel > GEOMETRY * 2.0 {
+            return false
+        }
+        prev_cmd = cmd
+    }
+    count > 0
+}
+
+// ---------------------------------------------------------------------------
+// Conservative static paint-budget pre-check
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct BBox2 {
+    valid: bool,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+}
+
+priv fn bbox_empty() -> BBox2 {
+    BBox2 { valid: false, min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 }
+}
+
+priv fn bbox_include(b: BBox2, x: f64, y: f64) -> BBox2 {
+    if !b.valid {
+        BBox2 { valid: true, min_x: x, min_y: y, max_x: x, max_y: y }
+    } else {
+        BBox2 {
+            valid: true,
+            min_x: std.f64.min(b.min_x, x),
+            min_y: std.f64.min(b.min_y, y),
+            max_x: std.f64.max(b.max_x, x),
+            max_y: std.f64.max(b.max_y, y),
+        }
+    }
+}
+
+priv fn bbox_union(a: BBox2, b: BBox2) -> BBox2 {
+    if !b.valid {
+        return a
+    }
+    if !a.valid {
+        return b
+    }
+    BBox2 {
+        valid: true,
+        min_x: std.f64.min(a.min_x, b.min_x),
+        min_y: std.f64.min(a.min_y, b.min_y),
+        max_x: std.f64.max(a.max_x, b.max_x),
+        max_y: std.f64.max(a.max_y, b.max_y),
+    }
+}
+
+@derive(Copy)
+priv struct PathMetrics {
+    bbox: BBox2,
+    control_len: f64,
+}
+
+// Measures endpoint bbox (strict lower bound on curve bbox) and control-polygon
+// length of an already-validated SVG path.
+priv fn measure_path(data: str) -> PathMetrics {
+    let n = data.len()
+    let i = skip_ascii_ws(data, 0)
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let poly_len: f64 = 0.0
+    let bbox = bbox_empty()
+    let prev_cmd: u8 = 0
+    while i < n {
+        let b = data.byte(i)
+        let cmd: u8 = 0
+        if is_ascii_alpha(b) {
+            cmd = b
+            i = skip_ascii_ws(data, i + 1)
+        } else if prev_cmd != 0 {
+            cmd = if prev_cmd == 'M' { 'L' } else if prev_cmd == 'm' { 'l' } else { prev_cmd }
+        } else {
+            break
+        }
+        let is_abs = cmd >= 'A' && cmd <= 'Z'
+        let upper = if is_abs { cmd } else { cmd - 32 }
+        if upper == 'Z' {
+            poly_len += std.f64.hypot(sx - cx, sy - cy)
+            cx = sx
+            cy = sy
+            prev_cmd = 0
+            i = skip_ascii_ws(data, i)
+            continue
+        }
+        if upper == 'M' {
+            let .Some(rx) = read_list_number(data, i) else { break }
+            let .Some(ry) = read_list_number(data, rx.next) else { break }
+            let nx = if is_abs { rx.value } else { cx + rx.value }
+            let ny = if is_abs { ry.value } else { cy + ry.value }
+            cx = nx
+            cy = ny
+            sx = nx
+            sy = ny
+            bbox = bbox_include(bbox, nx, ny)
+            i = ry.next
+        } else if upper == 'L' || upper == 'T' {
+            let .Some(rx) = read_list_number(data, i) else { break }
+            let .Some(ry) = read_list_number(data, rx.next) else { break }
+            let nx = if is_abs { rx.value } else { cx + rx.value }
+            let ny = if is_abs { ry.value } else { cy + ry.value }
+            poly_len += std.f64.hypot(nx - cx, ny - cy)
+            cx = nx
+            cy = ny
+            bbox = bbox_include(bbox, nx, ny)
+            i = ry.next
+        } else if upper == 'H' {
+            let .Some(rx) = read_list_number(data, i) else { break }
+            let nx = if is_abs { rx.value } else { cx + rx.value }
+            poly_len += std.f64.abs(nx - cx)
+            cx = nx
+            bbox = bbox_include(bbox, cx, cy)
+            i = rx.next
+        } else if upper == 'V' {
+            let .Some(ry) = read_list_number(data, i) else { break }
+            let ny = if is_abs { ry.value } else { cy + ry.value }
+            poly_len += std.f64.abs(ny - cy)
+            cy = ny
+            bbox = bbox_include(bbox, cx, cy)
+            i = ry.next
+        } else if upper == 'C' {
+            let .Some(r1) = read_list_number(data, i) else { break }
+            let .Some(r2) = read_list_number(data, r1.next) else { break }
+            let .Some(r3) = read_list_number(data, r2.next) else { break }
+            let .Some(r4) = read_list_number(data, r3.next) else { break }
+            let .Some(r5) = read_list_number(data, r4.next) else { break }
+            let .Some(r6) = read_list_number(data, r5.next) else { break }
+            let c1x = if is_abs { r1.value } else { cx + r1.value }
+            let c1y = if is_abs { r2.value } else { cy + r2.value }
+            let c2x = if is_abs { r3.value } else { cx + r3.value }
+            let c2y = if is_abs { r4.value } else { cy + r4.value }
+            let nx = if is_abs { r5.value } else { cx + r5.value }
+            let ny = if is_abs { r6.value } else { cy + r6.value }
+            poly_len += std.f64.hypot(c1x - cx, c1y - cy)
+                + std.f64.hypot(c2x - c1x, c2y - c1y)
+                + std.f64.hypot(nx - c2x, ny - c2y)
+            cx = nx
+            cy = ny
+            bbox = bbox_include(bbox, nx, ny)
+            i = r6.next
+        } else if upper == 'Q' || upper == 'S' {
+            let .Some(r1) = read_list_number(data, i) else { break }
+            let .Some(r2) = read_list_number(data, r1.next) else { break }
+            let .Some(r3) = read_list_number(data, r2.next) else { break }
+            let .Some(r4) = read_list_number(data, r3.next) else { break }
+            let nx = if is_abs { r3.value } else { cx + r3.value }
+            let ny = if is_abs { r4.value } else { cy + r4.value }
+            poly_len += std.f64.hypot(nx - cx, ny - cy)
+            cx = nx
+            cy = ny
+            bbox = bbox_include(bbox, nx, ny)
+            i = r4.next
+        } else if upper == 'A' {
+            let .Some(rrx) = read_list_number(data, i) else { break }
+            let .Some(rry) = read_list_number(data, rrx.next) else { break }
+            let .Some(rrot) = read_list_number(data, rry.next) else { break }
+            let .Some(fla) = read_path_flag(data, rrot.next) else { break }
+            let .Some(fsw) = read_path_flag(data, fla.next) else { break }
+            let .Some(rx) = read_list_number(data, fsw.next) else { break }
+            let .Some(ry) = read_list_number(data, rx.next) else { break }
+            let nx = if is_abs { rx.value } else { cx + rx.value }
+            let ny = if is_abs { ry.value } else { cy + ry.value }
+            poly_len += std.f64.hypot(nx - cx, ny - cy)
+            cx = nx
+            cy = ny
+            bbox = bbox_include(bbox, nx, ny)
+            i = ry.next
+        } else {
+            break
+        }
+        prev_cmd = cmd
+    }
+    PathMetrics { bbox, control_len: poly_len }
+}
+
+priv struct PaintStyle {
+    has_fill: bool,
+    has_stroke: bool,
+    has_dasharray: bool,
+    opacity_lt_one: bool,
+    filter_id: str,
+}
+
+@derive(Copy)
+priv struct PaintCtx {
+    vb_scale: f64,
+    vb_w: f64,
+    vb_h: f64,
+    remaining: f64,
+}
+
+priv fn charge_area(mut ctx: PaintCtx, bw: f64, bh: f64, multiplier: f64) fails { SvgError } {
+    let cost = (std.f64.ceil(bw) + 4.0) * (std.f64.ceil(bh) + 4.0) * multiplier
+    ctx.remaining -= cost
+    if !std.f64.is_finite(ctx.remaining) || ctx.remaining < 0.0 || bw > MAX_LAYER_SIDE || bh > MAX_LAYER_SIDE {
+        fail svg_err(ERR_PAINT_BUDGET)
+    }
+}
+
+priv fn charge_dash_length(mut ctx: PaintCtx, length: f64) fails { SvgError } {
+    ctx.remaining -= 2.0 * length * 128.0
+    if !std.f64.is_finite(ctx.remaining) || ctx.remaining < 0.0 {
+        fail svg_err(ERR_PAINT_BUDGET)
+    }
+}
+
+priv fn parse_filter_dim(node: XmlNode, attr: str) -> (bool, f64, bool) {
+    let .Some(raw) = node_attr(node, attr) else {
+        return (false, 0.0, false)
+    }
+    let val = trim_view(raw)
+    if val.ends_with("%") {
+        let p: view str = val[0..val.len() - 1]
+        if parse_svg_number(p) is .Some(v) {
+            return (true, v, true)
+        }
+    } else if parse_svg_number(val) is .Some(v) {
+        return (true, v, false)
+    }
+    (false, 0.0, false)
+}
+
+priv fn build_filter_meta(move id: str, node: XmlNode, prim_count: u64) -> FilterMeta {
+    let user_space = match node_attr(node, "filterUnits") {
+        .Some(u) => trim_view(u) == "userSpaceOnUse",
+        .None => false,
+    }
+    let (has_w, w, w_pct) = parse_filter_dim(node, "width")
+    let (has_h, h, h_pct) = parse_filter_dim(node, "height")
+    FilterMeta { id, user_space, has_w, w, w_pct, has_h, h, h_pct, prim_count }
+}
+
+priv fn class_list_contains(list: str, target: str) -> bool {
+    let n = list.len()
+    let i = skip_ascii_ws(list, 0)
+    while i < n {
+        let start = i
+        while i < n && !is_ascii_ws(list.byte(i)) {
+            i += 1
+        }
+        let tok: view str = list[start..i]
+        if tok == target {
+            return true
+        }
+        i = skip_ascii_ws(list, i)
+    }
+    false
+}
+
+priv fn rule_matches(rule: CssRule, tag: str, id_val: str, class_val: str, tier: u8) -> bool {
+    let sel = rule.selector
+    if sel.is_empty() {
+        return false
+    }
+    if tier == 0 {
+        sel.byte(0) != '.' && sel.byte(0) != '#' && sel == tag
+    } else if tier == 1 {
+        sel.byte(0) == '.' && !class_val.is_empty() && class_list_contains(class_val, sel[1..sel.len()])
+    } else {
+        sel.byte(0) == '#' && !id_val.is_empty() && sel[1..sel.len()] == id_val
+    }
+}
+
+priv fn resolve_paint_style(node: XmlNode, parent: PaintStyle, rules: Vec<CssRule>) -> PaintStyle {
+    let has_fill = parent.has_fill
+    let has_stroke = parent.has_stroke
+    let has_dasharray = parent.has_dasharray
+    let opacity_lt_one = false
+    let filter_id: str = ""
+
+    // Presentation attributes (lowest author specificity).
+    if node_attr(node, "fill") is .Some(v) {
+        has_fill = trim_view(v) != "none"
+    }
+    if node_attr(node, "stroke") is .Some(v) {
+        has_stroke = trim_view(v) != "none"
+    }
+    if node_attr(node, "stroke-dasharray") is .Some(v) {
+        has_dasharray = trim_view(v) != "none"
+    }
+    if node_attr(node, "opacity") is .Some(v) {
+        if parse_svg_number(trim_view(v)) is .Some(ov) {
+            opacity_lt_one = ov < 1.0
+        }
+    }
+    if node_attr(node, "filter") is .Some(v) {
+        let tv = trim_view(v)
+        filter_id = match local_url(tv) {
+            .Some(id) => id.to_owned(),
+            .None => "",
+        }
+    }
+
+    // Matching stylesheet rules by specificity: tag (0), .class (1), #id (2).
+    let id_val: str = match node_attr(node, "id") {
+        .Some(v) => trim_view(v).to_owned(),
+        .None => "",
+    }
+    let class_val: str = match node_attr(node, "class") {
+        .Some(v) => trim_view(v).to_owned(),
+        .None => "",
+    }
+    for tier_u in 0..3 {
+        let tier = tier_u.to_u8()
+        for ri in 0..rules.len() {
+            let r = rules[ri]
+            if rule_matches(r, node.local, id_val, class_val, tier) {
+                if r.fill_state == 0 { has_fill = false } else if r.fill_state == 1 { has_fill = true }
+                if r.stroke_state == 0 { has_stroke = false } else if r.stroke_state == 1 { has_stroke = true }
+                if r.dasharray_state == 0 { has_dasharray = false } else if r.dasharray_state == 1 { has_dasharray = true }
+                if r.opacity_lt_one == 0 { opacity_lt_one = false } else if r.opacity_lt_one == 1 { opacity_lt_one = true }
+                if r.filter_set { filter_id = r.filter_id.clone() }
+            }
+        }
+    }
+
+    // Inline `style` attribute overrides presentation attributes and stylesheet rules.
+    if node_attr(node, "style") is .Some(v) {
+        let scratch = budget_new()
+        if parse_declarations(trim_view(v), false, mut scratch) is .Some(s) {
+            if s.fill_state == 0 { has_fill = false } else if s.fill_state == 1 { has_fill = true }
+            if s.stroke_state == 0 { has_stroke = false } else if s.stroke_state == 1 { has_stroke = true }
+            if s.dasharray_state == 0 { has_dasharray = false } else if s.dasharray_state == 1 { has_dasharray = true }
+            if s.opacity_lt_one == 0 { opacity_lt_one = false } else if s.opacity_lt_one == 1 { opacity_lt_one = true }
+            if s.filter_set { filter_id = s.filter_id }
+        }
+    }
+
+    PaintStyle { has_fill, has_stroke, has_dasharray, opacity_lt_one, filter_id }
+}
+
+priv fn attr_px_f64(node: XmlNode, name: str) -> f64 {
+    let .Some(raw) = node_attr(node, name) else { return 0.0 }
+    parse_svg_number(strip_px(trim_view(raw))) ?? 0.0
+}
+
+priv fn charge_filter_layer(mut ctx: PaintCtx, filter_id: str, sbw: f64, sbh: f64, has_obj_bbox: bool, filters: Vec<FilterMeta>) fails { SvgError } {
+    for i in 0..filters.len() {
+        let f = filters[i]
+        if f.id == filter_id {
+            let multiplier = 1.0 + (f.prim_count * 2 + 2).to_f64()
+            if f.user_space {
+                let raw_w = if !f.has_w { 1.2 * ctx.vb_w } else if f.w_pct { f.w / 100.0 * ctx.vb_w } else { f.w }
+                let raw_h = if !f.has_h { 1.2 * ctx.vb_h } else if f.h_pct { f.h / 100.0 * ctx.vb_h } else { f.h }
+                charge_area(mut ctx, raw_w * ctx.vb_scale, raw_h * ctx.vb_scale, multiplier)?
+            } else if has_obj_bbox {
+                let raw_w = sbw * (if !f.has_w { 1.2 } else if f.w_pct { f.w / 100.0 } else { f.w })
+                let raw_h = sbh * (if !f.has_h { 1.2 } else if f.h_pct { f.h / 100.0 } else { f.h })
+                charge_area(mut ctx, raw_w, raw_h, multiplier)?
+            }
+            return
+        }
+    }
+}
+
+priv fn check_static_paint_budget(
+    doc: XmlDoc,
+    svg_idx: u64,
+    dims: SvgDimensions,
+    rules: Vec<CssRule>,
+    filters: Vec<FilterMeta>,
+) fails { SvgError } {
+    let dw = dims.width.to_f64()
+    let dh = dims.height.to_f64()
+    let vb_w = dw
+    let vb_h = dh
+    let vb_scale = 1.0
+    if dims.view_box is .Some(vb) {
+        if vb.width > 0.0 && vb.height > 0.0 {
+            vb_w = vb.width
+            vb_h = vb.height
+            vb_scale = std.f64.min(dw / vb.width, dh / vb.height)
+        }
+    }
+    let ctx = PaintCtx { vb_scale, vb_w, vb_h, remaining: PAINT_BUDGET_LIMIT }
+    let root_style = PaintStyle {
+        has_fill: true,
+        has_stroke: false,
+        has_dasharray: false,
+        opacity_lt_one: false,
+        filter_id: "",
+    }
+    let _ = walk_paint_node(doc, svg_idx, root_style, rules, filters, mut ctx)?
+}
+
+// Element depth is already bounded to `MAX_ELEMENT_DEPTH` (16), so recursion stays tiny.
+priv fn walk_paint_node(
+    doc: XmlDoc,
+    idx: u64,
+    parent_style: PaintStyle,
+    rules: Vec<CssRule>,
+    filters: Vec<FilterMeta>,
+    mut ctx: PaintCtx,
+) -> BBox2 fails { SvgError } {
+    let node = doc.nodes[idx]
+    if node.kind != NODE_ELEM {
+        return bbox_empty()
+    }
+    let tag = node.local
+    if tag == "defs" || tag == "style" || tag == "title" || tag == "desc" {
+        return bbox_empty()
+    }
+    let style = resolve_paint_style(node, parent_style, rules)
+    if tag == "svg" || tag == "g" {
+        let group_box = bbox_empty()
+        for ci in 0..node.children.len() {
+            let child_style = PaintStyle {
+                has_fill: style.has_fill,
+                has_stroke: style.has_stroke,
+                has_dasharray: style.has_dasharray,
+                opacity_lt_one: false,
+                filter_id: "",
+            }
+            let cb = walk_paint_node(doc, node.children[ci], child_style, rules, filters, mut ctx)?
+            group_box = bbox_union(group_box, cb)
+        }
+        if group_box.valid {
+            let sbw = (group_box.max_x - group_box.min_x) * ctx.vb_scale
+            let sbh = (group_box.max_y - group_box.min_y) * ctx.vb_scale
+            if !style.filter_id.is_empty() {
+                charge_filter_layer(mut ctx, style.filter_id, sbw, sbh, true, filters)?
+            } else if style.opacity_lt_one {
+                charge_area(mut ctx, sbw, sbh, 1.0)?
+            }
+        }
+        return group_box
+    }
+
+    if tag == "text" {
+        // Text glyph outlines require font metrics; full text bounds are checked by `SvgRasterizer`.
+        if !style.filter_id.is_empty() {
+            charge_filter_layer(mut ctx, style.filter_id, 0.0, 0.0, false, filters)?
+        }
+        return bbox_empty()
+    }
+
+    if !style.has_fill && !style.has_stroke {
+        return bbox_empty()
+    }
+    if tag == "line" && !style.has_stroke {
+        // `<line>` is never filled in SVG (dropped by `usvg` when unstroked).
+        return bbox_empty()
+    }
+
+    let box2 = bbox_empty()
+    let dash_len: f64 = 0.0
+    if tag == "rect" {
+        let x = attr_px_f64(node, "x")
+        let y = attr_px_f64(node, "y")
+        let w = attr_px_f64(node, "width")
+        let h = attr_px_f64(node, "height")
+        if w > 0.0 && h > 0.0 {
+            box2 = BBox2 { valid: true, min_x: x, min_y: y, max_x: x + w, max_y: y + h }
+            dash_len = 2.0 * (w + h)
+        }
+    } else if tag == "circle" {
+        let cx = attr_px_f64(node, "cx")
+        let cy = attr_px_f64(node, "cy")
+        let r = attr_px_f64(node, "r")
+        if r > 0.0 {
+            box2 = BBox2 { valid: true, min_x: cx - r, min_y: cy - r, max_x: cx + r, max_y: cy + r }
+            dash_len = 2.0 * std.f64.PI * r
+        }
+    } else if tag == "ellipse" {
+        let cx = attr_px_f64(node, "cx")
+        let cy = attr_px_f64(node, "cy")
+        let rx = attr_px_f64(node, "rx")
+        let ry = attr_px_f64(node, "ry")
+        if rx > 0.0 && ry > 0.0 {
+            box2 = BBox2 { valid: true, min_x: cx - rx, min_y: cy - ry, max_x: cx + rx, max_y: cy + ry }
+            dash_len = 4.0 * std.f64.max(rx, ry)
+        }
+    } else if tag == "line" {
+        let x1 = attr_px_f64(node, "x1")
+        let y1 = attr_px_f64(node, "y1")
+        let x2 = attr_px_f64(node, "x2")
+        let y2 = attr_px_f64(node, "y2")
+        box2 = bbox_include(bbox_include(box2, x1, y1), x2, y2)
+        dash_len = std.f64.hypot(x2 - x1, y2 - y1)
+    } else if tag == "polyline" || tag == "polygon" {
+        if node_attr(node, "points") is .Some(raw_pts) {
+            let pts = trim_view(raw_pts)
+            let pos = skip_ascii_ws(pts, 0)
+            let first = true
+            let fx: f64 = 0.0
+            let fy: f64 = 0.0
+            let px: f64 = 0.0
+            let py: f64 = 0.0
+            while pos < pts.len() {
+                let .Some(rx) = read_list_number(pts, pos) else { break }
+                let .Some(ry) = read_list_number(pts, rx.next) else { break }
+                box2 = bbox_include(box2, rx.value, ry.value)
+                if first {
+                    fx = rx.value
+                    fy = ry.value
+                    first = false
+                } else {
+                    dash_len += std.f64.hypot(rx.value - px, ry.value - py)
+                }
+                px = rx.value
+                py = ry.value
+                pos = ry.next
+            }
+            if tag == "polygon" && !first {
+                dash_len += std.f64.hypot(fx - px, fy - py)
+            }
+        }
+    } else if tag == "path" {
+        if node_attr(node, "d") is .Some(raw_d) {
+            let m = measure_path(trim_view(raw_d))
+            box2 = m.bbox
+            dash_len = m.control_len
+        }
+    }
+
+    if style.has_stroke && style.has_dasharray && dash_len > 0.0 {
+        charge_dash_length(mut ctx, dash_len)?
+    }
+    if box2.valid {
+        let sbw = (box2.max_x - box2.min_x) * ctx.vb_scale
+        let sbh = (box2.max_y - box2.min_y) * ctx.vb_scale
+        charge_area(mut ctx, sbw, sbh, 1.0)?
+        if !style.filter_id.is_empty() {
+            charge_filter_layer(mut ctx, style.filter_id, sbw, sbh, true, filters)?
+        }
+    }
+    box2
+}
+
+// ---------------------------------------------------------------------------
+// HTML wrapper unwrapper (matches `svg.rs:800-1360`)
+// ---------------------------------------------------------------------------
+
+priv fn unwrap_html_document(input: str, mut budget: Budget, mut css_rules: Vec<CssRule>) -> Option<UnwrappedHtml> fails { SvgError } {
+    let n = input.len()
+    let pos = skip_ascii_ws(input, 0)
+    let saw_doctype_html = false
+    if starts_with_ascii_ci(input, pos, "<!doctype") {
+        let after_kw = pos + 9
+        let ws_end = skip_ascii_ws(input, after_kw)
+        if ws_end == after_kw || !starts_with_ascii_ci(input, ws_end, "html") {
+            fail svg_err(ERR_DOCTYPE)
+        }
+        let close = skip_ascii_ws(input, ws_end + 4)
+        if close >= n || input.byte(close) != '>' {
+            fail svg_err(ERR_DOCTYPE)
+        }
+        saw_doctype_html = true
+        pos = skip_ws_and_html_comments(input, close + 1)?
+    }
+    if !starts_with_tag_ci(input, pos, "html") {
+        if saw_doctype_html {
+            fail svg_err(ERR_DOCTYPE)
+        }
+        return .None
+    }
+
+    let has_svg = false
+    let svg_start: u64 = 0
+    let svg_end: u64 = 0
+    let collected_css = std.text.Builder.new()
+    let i = pos
+    while i < n {
+        let .Some(lt) = find_byte_at(input, i, '<') else {
+            break
+        }
+        if starts_with_ascii_ci(input, lt, "<!--") {
+            let .Some(end) = find_ascii_ci(input, lt + 4, "-->") else {
+                fail svg_err("Unclosed HTML comment")
+            }
+            i = end + 3
+            continue
+        }
+        if lt + 1 < n && input.byte(lt + 1) == '?' {
+            fail svg_err(ERR_PI)
+        }
+        if lt + 1 < n && input.byte(lt + 1) == '!' {
+            fail svg_err(ERR_DOCTYPE)
+        }
+        if lt + 1 < n && input.byte(lt + 1) == '/' {
+            let .Some(te) = find_tag_end(input, lt + 2) else {
+                fail svg_err("Unclosed HTML closing tag")
+            }
+            i = te.after
+            continue
+        }
+        let name_start = lt + 1
+        let name_end = read_html_tag_name_end(input, name_start)
+        if name_end == name_start {
+            i = lt + 1
+            continue
+        }
+        let raw_tag: view str = input[name_start..name_end]
+        let tag = std.text.ascii_lower_str(raw_tag.to_owned())
+        let .Some(te) = find_tag_end(input, name_end) else {
+            fail svg_err_owned("Unclosed <${tag}> tag in HTML document")
+        }
+
+        if tag == "svg" {
+            if raw_tag != "svg" {
+                fail svg_err("SVG tags must be lowercase <svg>")
+            }
+            if has_svg {
+                fail svg_err("The HTML document must contain exactly one <svg> element.")
+            }
+            let end_idx = if te.self_closing { te.after } else { find_svg_end(input, te.after)? }
+            has_svg = true
+            svg_start = lt
+            svg_end = end_idx
+            i = end_idx
+            continue
+        }
+        if tag == "script" {
+            fail svg_err("HTML <script> elements are not supported in inline SVG markup. Pass pure <svg> without scripts.")
+        }
+        if is_blocked_html_tag(tag) {
+            fail svg_err_owned("HTML <${tag}> elements are not supported in inline SVG markup; external resources, active elements, and arbitrary HTML pages are blocked. Pass pure <svg> markup instead.")
+        }
+        if !is_allowed_html_wrapper_tag(tag) {
+            fail svg_err_owned("Unsupported HTML element <${tag}> in inline SVG markup. Pass pure <svg> markup (or a wrapper containing only layout tags, optional <style>, and a single <svg>).")
+        }
+
+        let attr_slice: view str = input[name_end..te.attr_end]
+        validate_outer_html_attrs(tag, attr_slice)?
+
+        if tag == "style" {
+            if te.self_closing {
+                i = te.after
+                continue
+            }
+            let .Some(rc) = find_raw_close_tag(input, te.after, "style") else {
+                fail svg_err("Unclosed <style> element in HTML document")
+            }
+            let style_body: view str = input[te.after..rc.content_end]
+            collected_css.push_str(style_body)
+            collected_css.push_str("\n")
+            i = rc.after_close
+            continue
+        }
+        if tag == "title" {
+            if te.self_closing {
+                i = te.after
+                continue
+            }
+            let .Some(rc) = find_raw_close_tag(input, te.after, "title") else {
+                fail svg_err("Unclosed <title> element in HTML document")
+            }
+            i = rc.after_close
+            continue
+        }
+        i = te.after
+    }
+
+    if !has_svg {
+        fail svg_err("The document does not contain an <svg> element. Pass a single <svg> element (or use <Chart> for line/bar charts).")
+    }
+    let raw_css = collected_css.finish()
+    let filtered_css: str = if is_ascii_blank(raw_css) {
+        ""
+    } else {
+        let css = filter_outer_html_css(raw_css)?
+        if !css.is_empty() && !validate_stylesheet(css, mut budget, true, mut css_rules) {
+            fail svg_err(ERR_INVALID_STYLESHEET)
+        }
+        css
+    }
+    .Some(UnwrappedHtml { svg: input[svg_start..svg_end].clone(), css: filtered_css })
+}
+
+priv fn is_blocked_html_tag(tag: str) -> bool {
+    match tag {
+        "iframe" | "object" | "embed" | "applet" | "link" | "img" | "video" | "audio"
+            | "source" | "track" | "canvas" | "form" | "input" | "button" | "select"
+            | "textarea" | "base" | "noscript" | "template" | "foreignobject" => true,
+        _ => false,
+    }
+}
+
+priv fn is_allowed_html_wrapper_tag(tag: str) -> bool {
+    match tag {
+        "html" | "head" | "title" | "meta" | "style" | "body" | "main" | "section"
+            | "article" | "header" | "footer" | "div" | "figure" | "figcaption"
+            | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "span" => true,
+        _ => false,
+    }
+}
+
+priv fn validate_outer_html_attrs(tag: str, raw: str) fails { SvgError } {
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        i = skip_ascii_ws(raw, i)
+        if i >= n {
+            break
+        }
+        let name_start = i
+        while i < n && !is_ascii_ws(raw.byte(i)) && raw.byte(i) != '=' && raw.byte(i) != '/' {
+            i += 1
+        }
+        if i == name_start {
+            i += 1
+            continue
+        }
+        let name_slice: view str = raw[name_start..i]
+        let name = std.text.ascii_lower_str(name_slice.to_owned())
+        i = skip_ascii_ws(raw, i)
+        let val_start = i
+        let val_end = i
+        if i < n && raw.byte(i) == '=' {
+            i = skip_ascii_ws(raw, i + 1)
+            if i < n && (raw.byte(i) == '"' || raw.byte(i) == '\'') {
+                let quote = raw.byte(i)
+                let start = i + 1
+                let .Some(end) = find_byte_at(raw, start, quote) else {
+                    fail svg_err_owned("Unclosed attribute value on HTML <${tag}>: ${name}")
+                }
+                val_start = start
+                val_end = end
+                i = end + 1
+            } else if i < n {
+                val_start = i
+                while i < n && !is_ascii_ws(raw.byte(i)) {
+                    i += 1
+                }
+                val_end = i
+            }
+        }
+        let val_slice: view str = raw[val_start..val_end]
+        let lower_val = std.text.ascii_lower_str(val_slice.to_owned())
+        let trimmed_lower = trim_view(lower_val)
+        let allowed_name = if tag == "style" {
+            name == "type" && trimmed_lower == "text/css"
+        } else if tag == "meta" {
+            if name == "charset" || name == "content" {
+                true
+            } else if name == "name" {
+                trimmed_lower == "viewport" || trimmed_lower == "description" || trimmed_lower == "color-scheme"
+            } else {
+                false
+            }
+        } else {
+            match name {
+                "lang" | "dir" | "id" | "class" | "style" | "role" | "aria-label" => true,
+                _ => false,
+            }
+        }
+        if !allowed_name || has_forbidden_html_value(lower_val) || contains_ascii_control(lower_val) {
+            fail svg_err_owned("Unsupported attribute or value on HTML <${tag}>: ${name}")
+        }
+    }
+}
+
+priv fn contains_ascii_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 && b != '\t' && b != '\n' && b != '\r' && b != 0x0c {
+            return true
+        }
+        if b == 0x7f {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_forbidden_html_value(lower_val: str) -> bool {
+    lower_val.contains("http://")
+        || lower_val.contains("https://")
+        || lower_val.contains("file://")
+        || lower_val.contains("data:")
+        || lower_val.contains("javascript:")
+        || lower_val.contains("vbscript:")
+        || lower_val.contains("expression(")
+        || lower_val.contains("url(")
+}
+
+priv fn is_kept_svg_selector(sel: str) -> bool {
+    match sel {
+        "svg" | "g" | "text" | "tspan" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "path" => true,
+        _ => {
+            if !sel.is_empty() && (sel.byte(0) == '.' || sel.byte(0) == '#') {
+                is_ident(sel[1..sel.len()])
+            } else {
+                false
+            }
+        }
+    }
+}
+
+priv fn filter_outer_html_css(raw: str) -> str fails { SvgError } {
+    let stripped = strip_css_comments(raw)?
+    if stripped.contains("\\") {
+        fail svg_err("CSS escape sequences are not supported in SVG stylesheets.")
+    }
+    if stripped.contains("@") {
+        fail svg_err("CSS at-rules such as @import and @font-face are not supported in SVG stylesheets.")
+    }
+    let lower = std.text.ascii_lower_str(stripped)
+    if lower.contains("expression(")
+        || lower.contains("javascript:")
+        || lower.contains("vbscript:")
+        || lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("file://")
+        || lower.contains("data:")
+    {
+        fail svg_err("External URLs or active expressions are not supported in SVG stylesheets.")
+    }
+    let scan_pos: u64 = 0
+    while scan_pos < stripped.len() {
+        let .Some(upos) = find_ascii_ci(stripped, scan_pos, "url(") else {
+            break
+        }
+        let .Some(close) = find_byte_at(stripped, upos + 4, ')') else {
+            fail svg_err(ERR_BAD_URL_CSS)
+        }
+        let inner: view str = stripped[upos + 3..close + 1]
+        let cand = std.text.Builder.with_capacity(3 + inner.len())
+        cand.push_str("url")
+        cand.push_str(inner)
+        if local_url(cand.finish()) is .None {
+            fail svg_err(ERR_BAD_URL_CSS)
+        }
+        scan_pos = close + 1
+    }
+
+    let out = std.text.Builder.new()
+    let n = stripped.len()
+    let pos: u64 = 0
+    while pos < n {
+        let rem: view str = stripped[pos..n]
+        if is_ascii_blank(rem) {
+            break
+        }
+        let .Some(open_brace) = find_byte_at(stripped, pos, '{') else {
+            fail svg_err(ERR_INVALID_STYLESHEET)
+        }
+        let .Some(close_brace) = find_byte_at(stripped, open_brace + 1, '}') else {
+            fail svg_err(ERR_INVALID_STYLESHEET)
+        }
+        let kept_sels: Vec<str> = []
+        let s_start = pos
+        loop {
+            let comma = find_byte_at_range(stripped, s_start, open_brace, ',') ?? open_brace
+            let sel = trim_view(stripped[s_start..comma])
+            if is_kept_svg_selector(sel) {
+                kept_sels.push(sel.to_owned())
+            }
+            if comma >= open_brace {
+                break
+            }
+            s_start = comma + 1
+        }
+        if !kept_sels.is_empty() {
+            let kept_decls: Vec<str> = []
+            let d_start = open_brace + 1
+            loop {
+                let semi = find_byte_at_range(stripped, d_start, close_brace, ';') ?? close_brace
+                let decl = trim_view(stripped[d_start..semi])
+                if !decl.is_empty() {
+                    if find_byte_at(decl, 0, ':') is .Some(colon) {
+                        let dname = trim_view(decl[0..colon])
+                        let dval = trim_view(decl[colon + 1..decl.len()])
+                        if is_valid_property(dname, dval) {
+                            kept_decls.push(decl.to_owned())
+                        }
+                    }
+                }
+                if semi >= close_brace {
+                    break
+                }
+                d_start = semi + 1
+            }
+            if !kept_decls.is_empty() {
+                for si in 0..kept_sels.len() {
+                    if si > 0 { out.push_str(", ") }
+                    out.push_str(kept_sels[si])
+                }
+                out.push_str(" { ")
+                for di in 0..kept_decls.len() {
+                    if di > 0 { out.push_str("; ") }
+                    out.push_str(kept_decls[di])
+                }
+                out.push_str(" }\n")
+            }
+        }
+        pos = close_brace + 1
+    }
+    out.finish()
+}
+
+priv fn strip_css_comments(input: str) -> str fails { SvgError } {
+    let n = input.len()
+    let out = std.text.Builder.with_capacity(n)
+    let pos: u64 = 0
+    while pos < n {
+        let .Some(start) = find_substr_at(input, pos, "/*") else {
+            let tail: view str = input[pos..n]
+            out.push_str(tail)
+            break
+        }
+        let chunk: view str = input[pos..start]
+        out.push_str(chunk)
+        let .Some(end) = find_substr_at(input, start + 2, "*/") else {
+            fail svg_err("Unclosed CSS comment in <style>")
+        }
+        out.push_str(" ")
+        pos = end + 2
+    }
+    out.finish()
+}
+
+@derive(Copy)
+priv struct TagEnd {
+    after: u64,
+    attr_end: u64,
+    self_closing: bool,
+}
+
+@derive(Copy)
+priv struct RawClose {
+    content_end: u64,
+    after_close: u64,
+}
+
+priv fn skip_ws_and_html_comments(s: str, from: u64) -> u64 fails { SvgError } {
+    let i = from
+    loop {
+        i = skip_ascii_ws(s, i)
+        if starts_with_ascii_ci(s, i, "<!--") {
+            let .Some(end) = find_ascii_ci(s, i + 4, "-->") else {
+                fail svg_err("Unclosed HTML comment")
+            }
+            i = end + 3
+        } else {
+            return i
+        }
+    }
+}
+
+priv fn starts_with_tag_ci(s: str, at: u64, tag: str) -> bool {
+    if at >= s.len() || s.byte(at) != '<' {
+        return false
+    }
+    if !starts_with_ascii_ci(s, at + 1, tag) {
+        return false
+    }
+    let after = at + 1 + tag.len()
+    if after >= s.len() {
+        return false
+    }
+    let b = s.byte(after)
+    is_ascii_ws(b) || b == '>' || b == '/'
+}
+
+priv fn read_html_tag_name_end(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n {
+        let b = s.byte(i)
+        if is_ascii_alnum(b) || b == '-' || b == '_' || b == ':' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn find_tag_end(s: str, start: u64) -> Option<TagEnd> {
+    let n = s.len()
+    let i = start
+    let quote: u8 = 0
+    while i < n {
+        let b = s.byte(i)
+        if quote != 0 {
+            if b == quote {
+                quote = 0
+            }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '>' {
+            let prev = i
+            while prev > start && is_ascii_ws(s.byte(prev - 1)) {
+                prev -= 1
+            }
+            if prev > start && s.byte(prev - 1) == '/' {
+                return .Some(TagEnd { after: i + 1, attr_end: prev - 1, self_closing: true })
+            }
+            return .Some(TagEnd { after: i + 1, attr_end: i, self_closing: false })
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_raw_close_tag(s: str, start: u64, tag: str) -> Option<RawClose> {
+    let n = s.len()
+    let i = start
+    while i < n {
+        let .Some(lt) = find_byte_at(s, i, '<') else {
+            return .None
+        }
+        if lt + 1 < n && s.byte(lt + 1) == '/' && starts_with_ascii_ci(s, lt + 2, tag) {
+            let close = skip_ascii_ws(s, lt + 2 + tag.len())
+            if close < n && s.byte(close) == '>' {
+                return .Some(RawClose { content_end: lt, after_close: close + 1 })
+            }
+        }
+        i = lt + 1
+    }
+    .None
+}
+
+priv fn find_svg_end(s: str, start: u64) -> u64 fails { SvgError } {
+    let n = s.len()
+    let depth: u64 = 1
+    let i = start
+    while i < n {
+        let .Some(lt) = find_byte_at(s, i, '<') else {
+            break
+        }
+        if starts_with_ascii_ci(s, lt, "<!--") {
+            let .Some(end) = find_ascii_ci(s, lt + 4, "-->") else {
+                fail svg_err("Unclosed comment in <svg> element")
+            }
+            i = end + 3
+            continue
+        }
+        if starts_with_ascii_ci(s, lt, "<![CDATA[") {
+            let .Some(end) = find_ascii_ci(s, lt + 9, "]]>") else {
+                fail svg_err("Unclosed CDATA section in <svg> element")
+            }
+            i = end + 3
+            continue
+        }
+        if lt + 1 < n && s.byte(lt + 1) == '/' && starts_with_ascii_ci(s, lt + 2, "svg") {
+            let close = skip_ascii_ws(s, lt + 5)
+            if close < n && s.byte(close) == '>' {
+                depth -= 1
+                if depth == 0 {
+                    return close + 1
+                }
+                i = close + 1
+                continue
+            }
+        }
+        if starts_with_tag_ci(s, lt, "svg") {
+            let .Some(te) = find_tag_end(s, lt + 4) else {
+                fail svg_err("Unclosed <svg> tag in HTML document")
+            }
+            if !te.self_closing {
+                depth += 1
+            }
+            i = te.after
+            continue
+        }
+        if lt + 1 < n && is_ascii_alpha(s.byte(lt + 1)) {
+            if find_tag_end(s, lt + 1) is .Some(te) {
+                i = te.after
+                continue
+            }
+        }
+        i = lt + 1
+    }
+    fail svg_err("Unclosed <svg> element in HTML document")
+}
+
+// ---------------------------------------------------------------------------
+// Strict iterative XML 1.0 parser (no DTD, nodes_limit = 1536, XML Namespaces)
+// ---------------------------------------------------------------------------
+
+priv const NODE_DOC: u8 = 0
+priv const NODE_ELEM: u8 = 1
+priv const NODE_TEXT: u8 = 2
+priv const NODE_COMMENT: u8 = 3
+priv const NODE_PI: u8 = 4
+
+priv struct XmlAttr {
+    prefix: str,
+    local: str,
+    value: str,
+}
+
+priv struct XmlNode {
+    kind: u8,
+    parent_elem: u64,
+    depth: u64,
+    prefix: str,
+    local: str,
+    has_default_ns: bool,
+    default_ns_uri: str,
+    has_prefixed_ns: bool,
+    attrs: Vec<XmlAttr>,
+    text: str,
+    children: Vec<u64>,
+    start_byte: u64,
+    end_byte: u64,
+}
+
+priv struct XmlDoc {
+    nodes: Vec<XmlNode>,
+    root_elem: u64,
+}
+
+priv struct XmlStackFrame {
+    node_idx: u64,
+    raw_name: str,
+    ns_prefix_mark: u64,
+}
+
+priv fn xml_err(detail: str) -> SvgError {
+    svg_err_owned("Expected well-formed SVG or figure: ${detail}")
+}
+
+priv fn node_attr(node: XmlNode, local: str) -> Option<view str> {
+    for i in 0..node.attrs.len() {
+        let a = node.attrs[i]
+        if a.prefix.is_empty() && a.local == local {
+            return .Some(a.value[0..a.value.len()])
+        }
+    }
+    .None
+}
+
+priv fn node_dimensions(svg_node: XmlNode) -> SvgDimensions fails { SvgError } {
+    let w: Option<str> = match node_attr(svg_node, "width") {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+    let h: Option<str> = match node_attr(svg_node, "height") {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+    let vb: Option<str> = match node_attr(svg_node, "viewBox") {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+    parse_dimensions(w, h, vb)?
+}
+
+priv fn count_elem_children(doc: XmlDoc, node: XmlNode) -> u64 {
+    let count: u64 = 0
+    for i in 0..node.children.len() {
+        if doc.nodes[node.children[i]].kind == NODE_ELEM {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn empty_node(kind: u8, parent_elem: u64, depth: u64, start_byte: u64, end_byte: u64) -> XmlNode {
+    XmlNode {
+        kind,
+        parent_elem,
+        depth,
+        prefix: "",
+        local: "",
+        has_default_ns: false,
+        default_ns_uri: "",
+        has_prefixed_ns: false,
+        attrs: [],
+        text: "",
+        children: [],
+        start_byte,
+        end_byte,
+    }
+}
+
+priv fn is_xml_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn skip_xml_ws(s: str, from: u64) -> u64 {
+    let n = s.len()
+    let i = from
+    while i < n && is_xml_ws(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn is_xml_char(cp: u32) -> bool {
+    cp == 0x09 || cp == 0x0A || cp == 0x0D
+        || (cp >= 0x20 && cp <= 0xD7FF)
+        || (cp >= 0xE000 && cp <= 0xFFFD)
+        || (cp >= 0x10000 && cp <= 0x10FFFF)
+}
+
+priv fn is_xml_ncname_start(cp: u32) -> bool {
+    (cp >= 'A' && cp <= 'Z')
+        || (cp >= 'a' && cp <= 'z')
+        || cp == '_'
+        || (cp >= 0xC0 && cp <= 0xD6)
+        || (cp >= 0xD8 && cp <= 0xF6)
+        || (cp >= 0xF8 && cp <= 0x2FF)
+        || (cp >= 0x370 && cp <= 0x37D)
+        || (cp >= 0x37F && cp <= 0x1FFF)
+        || (cp >= 0x200C && cp <= 0x200D)
+        || (cp >= 0x2070 && cp <= 0x218F)
+        || (cp >= 0x2C00 && cp <= 0x2FEF)
+        || (cp >= 0x3001 && cp <= 0xD7FF)
+        || (cp >= 0xF900 && cp <= 0xFDCF)
+        || (cp >= 0xFDF0 && cp <= 0xFFFD)
+        || (cp >= 0x10000 && cp <= 0xEFFFF)
+}
+
+priv fn is_xml_ncname_char(cp: u32) -> bool {
+    is_xml_ncname_start(cp)
+        || (cp >= '0' && cp <= '9')
+        || cp == '-'
+        || cp == '.'
+        || cp == 0xB7
+        || (cp >= 0x0300 && cp <= 0x036F)
+        || (cp >= 0x203F && cp <= 0x2040)
+}
+
+priv fn validate_xml_chars(s: str) fails { SvgError } {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b < 0x80 {
+            if !is_xml_char(b.to_u32()) {
+                fail xml_err("disallowed XML character")
+            }
+            i += 1
+        } else {
+            let d = std.text.decode_char(s, i)
+            let cp: u32 = d.c
+            if !is_xml_char(cp) {
+                fail xml_err("disallowed XML character")
+            }
+            i += d.len
+        }
+    }
+}
+
+priv fn read_xml_ncname_end(s: str, start: u64) -> Option<u64> {
+    let n = s.len()
+    if start >= n {
+        return .None
+    }
+    let i = start
+    let first = true
+    while i < n {
+        let b = s.byte(i)
+        let cp: u32 = 0
+        let step: u64 = 1
+        if b < 0x80 {
+            cp = b.to_u32()
+        } else {
+            let d = std.text.decode_char(s, i)
+            let decoded_cp: u32 = d.c
+            cp = decoded_cp
+            step = d.len
+        }
+        let ok = if first { is_xml_ncname_start(cp) } else { is_xml_ncname_char(cp) }
+        if !ok {
+            break
+        }
+        first = false
+        i += step
+    }
+    if first { .None } else { .Some(i) }
+}
+
+@derive(Copy)
+priv struct QNameSpan {
+    has_prefix: bool,
+    prefix_end: u64,
+    local_start: u64,
+    end: u64,
+}
+
+priv fn read_xml_qname(s: str, start: u64) -> Option<QNameSpan> {
+    let .Some(first_end) = read_xml_ncname_end(s, start) else {
+        return .None
+    }
+    if first_end < s.len() && s.byte(first_end) == ':' {
+        let .Some(second_end) = read_xml_ncname_end(s, first_end + 1) else {
+            return .None
+        }
+        // Reject a second colon in a QName.
+        if second_end < s.len() && s.byte(second_end) == ':' {
+            return .None
+        }
+        return .Some(QNameSpan { has_prefix: true, prefix_end: first_end, local_start: first_end + 1, end: second_end })
+    }
+    .Some(QNameSpan { has_prefix: false, prefix_end: start, local_start: start, end: first_end })
+}
+
+priv fn decode_xml_entity(s: str, amp: u64, mut out: std.text.Builder) -> u64 fails { SvgError } {
+    let .Some(semi) = find_byte_at(s, amp + 1, ';') else {
+        fail xml_err("unterminated entity reference")
+    }
+    let body: view str = s[amp + 1..semi]
+    if body == "amp" {
+        out.push_str("&")
+        return semi + 1
+    }
+    if body == "lt" {
+        out.push_str("<")
+        return semi + 1
+    }
+    if body == "gt" {
+        out.push_str(">")
+        return semi + 1
+    }
+    if body == "quot" {
+        out.push_str("\"")
+        return semi + 1
+    }
+    if body == "apos" {
+        out.push_str("'")
+        return semi + 1
+    }
+    if body.len() >= 2 && body.byte(0) == '#' {
+        let is_hex = body.byte(1) == 'x'
+        let d_start: u64 = if is_hex { 2 } else { 1 }
+        if d_start >= body.len() {
+            fail xml_err("empty character reference")
+        }
+        let acc: u32 = 0
+        for j in d_start..body.len() {
+            let b = body.byte(j)
+            let digit: u32 = 0
+            if b >= '0' && b <= '9' {
+                digit = (b - '0').to_u32()
+            } else if is_hex && b >= 'a' && b <= 'f' {
+                digit = (b - 'a' + 10).to_u32()
+            } else if is_hex && b >= 'A' && b <= 'F' {
+                digit = (b - 'A' + 10).to_u32()
+            } else {
+                fail xml_err("invalid character reference")
+            }
+            let base: u32 = if is_hex { 16 } else { 10 }
+            if acc > 0x10FFFF {
+                fail xml_err("character reference out of range")
+            }
+            acc = acc * base + digit
+        }
+        if !is_xml_char(acc) {
+            fail xml_err("character reference is not a valid XML 1.0 character")
+        }
+        let _ = out.push_scalar(acc)
+        return semi + 1
+    }
+    fail xml_err("unsupported entity reference")
+}
+
+priv fn parse_xml_attr_value(s: str, start: u64) -> (str, u64) fails { SvgError } {
+    let n = s.len()
+    if start >= n {
+        fail xml_err("expected quoted attribute value")
+    }
+    let quote = s.byte(start)
+    if quote != '"' && quote != '\'' {
+        fail xml_err("attribute value must be quoted")
+    }
+    let out = std.text.Builder.new()
+    let i = start + 1
+    let run_start = i
+    while i < n {
+        let b = s.byte(i)
+        if b == quote {
+            if i > run_start {
+                let chunk: view str = s[run_start..i]
+                out.push_str(chunk)
+            }
+            return (out.finish(), i + 1)
+        }
+        if b == '<' {
+            fail xml_err("unescaped '<' in attribute value")
+        }
+        if b == '&' {
+            if i > run_start {
+                let chunk: view str = s[run_start..i]
+                out.push_str(chunk)
+            }
+            i = decode_xml_entity(s, i, mut out)?
+            run_start = i
+            continue
+        }
+        // XML 1.0 §3.3.3 attribute-value whitespace normalization.
+        if b == '\r' || b == '\n' || b == '\t' {
+            if i > run_start {
+                let chunk: view str = s[run_start..i]
+                out.push_str(chunk)
+            }
+            out.push_str(" ")
+            if b == '\r' && i + 1 < n && s.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+            run_start = i
+            continue
+        }
+        i += 1
+    }
+    fail xml_err("unterminated attribute value")
+}
+
+priv fn read_xml_decl_quoted(s: str, start: u64) -> (view str, u64) fails { SvgError } {
+    let n = s.len()
+    if start >= n {
+        fail xml_err("invalid XML declaration")
+    }
+    let quote = s.byte(start)
+    if quote != '"' && quote != '\'' {
+        fail xml_err("invalid XML declaration")
+    }
+    let .Some(end) = find_byte_at(s, start + 1, quote) else {
+        fail xml_err("unterminated XML declaration")
+    }
+    (s[start + 1..end], end + 1)
+}
+
+priv fn parse_xml_decl(s: str) -> u64 fails { SvgError } {
+    // Caller already verified `s` starts with `<?xml` followed by XML whitespace.
+    let n = s.len()
+    let i = skip_xml_ws(s, 5)
+    // Required `version="1.x"`.
+    if !starts_with_exact(s, i, "version") {
+        fail xml_err("invalid XML declaration")
+    }
+    i = skip_xml_ws(s, i + 7)
+    if i >= n || s.byte(i) != '=' {
+        fail xml_err("invalid XML declaration")
+    }
+    let (ver, after_ver) = read_xml_decl_quoted(s, skip_xml_ws(s, i + 1))?
+    if ver.len() < 3 || !ver.starts_with("1.") {
+        fail xml_err("unsupported XML version")
+    }
+    for vi in 2..ver.len() {
+        if !std.text.is_ascii_digit(ver.byte(vi)) {
+            fail xml_err("unsupported XML version")
+        }
+    }
+    i = after_ver
+    let ws1 = skip_xml_ws(s, i)
+    if ws1 > i && starts_with_exact(s, ws1, "encoding") {
+        let j = skip_xml_ws(s, ws1 + 8)
+        if j >= n || s.byte(j) != '=' {
+            fail xml_err("invalid XML declaration")
+        }
+        let (enc, after_enc) = read_xml_decl_quoted(s, skip_xml_ws(s, j + 1))?
+        if !std.text.eq_ignore_ascii_case(enc, "utf-8") {
+            fail xml_err("only UTF-8 XML encoding is supported")
+        }
+        i = after_enc
+    }
+    let ws2 = skip_xml_ws(s, i)
+    if ws2 > i && starts_with_exact(s, ws2, "standalone") {
+        let j = skip_xml_ws(s, ws2 + 10)
+        if j >= n || s.byte(j) != '=' {
+            fail xml_err("invalid XML declaration")
+        }
+        let (sa, after_sa) = read_xml_decl_quoted(s, skip_xml_ws(s, j + 1))?
+        if sa != "yes" && sa != "no" {
+            fail xml_err("invalid XML standalone value")
+        }
+        i = after_sa
+    }
+    i = skip_xml_ws(s, i)
+    if !starts_with_exact(s, i, "?>") {
+        fail xml_err("unterminated XML declaration")
+    }
+    i + 2
+}
+
+priv fn push_node(mut nodes: Vec<XmlNode>, move node: XmlNode) -> u64 fails { SvgError } {
+    if nodes.len() >= MAX_XML_NODES {
+        fail xml_err("nodes limit reached")
+    }
+    let idx = nodes.len()
+    nodes.push(move node)
+    idx
+}
+
+priv fn prefix_in_scope(prefixes: Vec<str>, target: str) -> bool {
+    if target == "xml" {
+        return true
+    }
+    for i in 0..prefixes.len() {
+        if prefixes[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_xml(s: str, sip_key: std.crypto.SipKey) -> XmlDoc fails { SvgError } {
+    validate_xml_chars(s)?
+    let n = s.len()
+    let i: u64 = 0
+    if starts_with_exact(s, 0, "<?xml") && n > 5 && is_xml_ws(s.byte(5)) {
+        i = parse_xml_decl(s)?
+    }
+
+    let nodes: Vec<XmlNode> = []
+    let _ = push_node(mut nodes, empty_node(NODE_DOC, 0, 0, 0, n))?
+    let stack: Vec<XmlStackFrame> = []
+    let ns_prefixes: Vec<str> = []
+    let seen_attrs: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    let root_elem: u64 = 0
+
+    while i < n {
+        if s.byte(i) == '<' {
+            if starts_with_exact(s, i, "<!--") {
+                let .Some(end) = find_substr_at(s, i + 4, "--") else {
+                    fail xml_err("unterminated comment")
+                }
+                if end + 2 >= n || s.byte(end + 2) != '>' {
+                    fail xml_err("'--' is not allowed inside XML comments")
+                }
+                let parent = if stack.is_empty() { 0 } else { stack[stack.len() - 1].node_idx }
+                let depth = stack.len()
+                let cidx = push_node(mut nodes, empty_node(NODE_COMMENT, parent, depth, i, end + 3))?
+                if parent > 0 {
+                    nodes[parent].children.push(cidx)
+                }
+                i = end + 3
+                continue
+            }
+            if starts_with_exact(s, i, "<![CDATA[") {
+                if stack.is_empty() {
+                    fail xml_err("CDATA section is not allowed outside the root element")
+                }
+                let .Some(end) = find_substr_at(s, i + 9, "]]>") else {
+                    fail xml_err("unterminated CDATA section")
+                }
+                let raw_cd: view str = s[i + 9..end]
+                let normalized = normalize_xml_newlines(raw_cd)
+                append_xml_text(mut nodes, stack[stack.len() - 1].node_idx, stack.len(), normalized, i, end + 3)?
+                i = end + 3
+                continue
+            }
+            if starts_with_exact(s, i, "<!") {
+                fail xml_err("DTD declarations are not allowed")
+            }
+            if starts_with_exact(s, i, "<?") {
+                let .Some(t_end) = read_xml_ncname_end(s, i + 2) else {
+                    fail xml_err("invalid processing instruction target")
+                }
+                let target: view str = s[i + 2..t_end]
+                if std.text.eq_ignore_ascii_case(target, "xml") {
+                    fail xml_err("reserved 'xml' processing instruction target")
+                }
+                if t_end < n && !is_xml_ws(s.byte(t_end)) && !starts_with_exact(s, t_end, "?>") {
+                    fail xml_err("invalid processing instruction")
+                }
+                let .Some(end) = find_substr_at(s, t_end, "?>") else {
+                    fail xml_err("unterminated processing instruction")
+                }
+                let parent = if stack.is_empty() { 0 } else { stack[stack.len() - 1].node_idx }
+                let pidx = push_node(mut nodes, empty_node(NODE_PI, parent, stack.len(), i, end + 2))?
+                if parent > 0 {
+                    nodes[parent].children.push(pidx)
+                }
+                i = end + 2
+                continue
+            }
+            if i + 1 < n && s.byte(i + 1) == '/' {
+                if stack.is_empty() {
+                    fail xml_err("unexpected closing tag")
+                }
+                let .Some(qn) = read_xml_qname(s, i + 2) else {
+                    fail xml_err("invalid closing tag name")
+                }
+                let close_name: view str = s[i + 2..qn.end]
+                let j = skip_xml_ws(s, qn.end)
+                if j >= n || s.byte(j) != '>' {
+                    fail xml_err("expected '>' to close tag")
+                }
+                let top_idx = stack.len() - 1
+                let expected_name = stack[top_idx].raw_name
+                let elem_idx = stack[top_idx].node_idx
+                let ns_mark = stack[top_idx].ns_prefix_mark
+                if close_name != expected_name {
+                    fail xml_err("mismatched closing tag")
+                }
+                nodes[elem_idx].end_byte = j + 1
+                stack.truncate(top_idx)
+                ns_prefixes.truncate(ns_mark)
+                i = j + 1
+                continue
+            }
+
+            // Opening (or self-closing) element tag.
+            let .Some(qn) = read_xml_qname(s, i + 1) else {
+                fail xml_err("invalid element name")
+            }
+            if stack.is_empty() && root_elem != 0 {
+                fail xml_err("multiple root elements")
+            }
+            let elem_depth = stack.len() + 1
+            if elem_depth > MAX_ELEMENT_DEPTH + 2 {
+                // Report nesting overflow immediately without allocating unbounded stack.
+                fail svg_err("SVG elements are too deeply nested")
+            }
+            let raw_name = s[i + 1..qn.end].clone()
+            let elem_prefix: str = if qn.has_prefix { s[i + 1..qn.prefix_end].clone() } else { "" }
+            let elem_local = s[qn.local_start..qn.end].clone()
+            if elem_prefix == "xmlns" || (!qn.has_prefix && elem_local == "xmlns") {
+                fail xml_err("reserved 'xmlns' element name")
+            }
+
+            let ns_mark = ns_prefixes.len()
+            seen_attrs.clear()
+            let has_default_ns = false
+            let default_ns_uri: str = ""
+            let has_prefixed_ns = false
+            let attrs: Vec<XmlAttr> = []
+            let j = qn.end
+            let self_closing = false
+            loop {
+                let ws_end = skip_xml_ws(s, j)
+                if ws_end >= n {
+                    fail xml_err("unterminated start tag")
+                }
+                let cb = s.byte(ws_end)
+                if cb == '>' {
+                    j = ws_end + 1
+                    break
+                }
+                if cb == '/' {
+                    if ws_end + 1 >= n || s.byte(ws_end + 1) != '>' {
+                        fail xml_err("expected '>' after '/' in empty-element tag")
+                    }
+                    self_closing = true
+                    j = ws_end + 2
+                    break
+                }
+                if ws_end == j {
+                    fail xml_err("expected whitespace before attribute")
+                }
+                let .Some(aqn) = read_xml_qname(s, ws_end) else {
+                    fail xml_err("invalid attribute name")
+                }
+                let raw_aname: view str = s[ws_end..aqn.end]
+                if seen_attrs.contains_str(raw_aname) {
+                    fail xml_err("duplicate attribute")
+                }
+                seen_attrs.insert(raw_aname.to_owned(), true)
+                let eq_pos = skip_xml_ws(s, aqn.end)
+                if eq_pos >= n || s.byte(eq_pos) != '=' {
+                    fail xml_err("expected '=' after attribute name")
+                }
+                let (aval, after_val) = parse_xml_attr_value(s, skip_xml_ws(s, eq_pos + 1))?
+                if !aqn.has_prefix && raw_aname == "xmlns" {
+                    has_default_ns = true
+                    default_ns_uri = aval
+                } else if aqn.has_prefix && s[ws_end..aqn.prefix_end] == "xmlns" {
+                    let bound: view str = s[aqn.local_start..aqn.end]
+                    if bound == "xmlns" || aval.is_empty() {
+                        fail xml_err("invalid namespace declaration")
+                    }
+                    has_prefixed_ns = true
+                    ns_prefixes.push(bound.to_owned())
+                } else {
+                    let ap: str = if aqn.has_prefix { s[ws_end..aqn.prefix_end].clone() } else { "" }
+                    let al = s[aqn.local_start..aqn.end].clone()
+                    attrs.push(XmlAttr { prefix: ap, local: al, value: aval })
+                }
+                j = after_val
+            }
+
+            // Verify all prefixes used on this element or its attributes are in scope
+            // (prefixed namespace declarations themselves are still rejected by `validate_svg`).
+            if !elem_prefix.is_empty() && !prefix_in_scope(ns_prefixes, elem_prefix) {
+                fail xml_err("unknown namespace prefix")
+            }
+            for ai in 0..attrs.len() {
+                if !attrs[ai].prefix.is_empty() && !prefix_in_scope(ns_prefixes, attrs[ai].prefix) {
+                    fail xml_err("unknown namespace prefix")
+                }
+            }
+
+            let parent = if stack.is_empty() { 0 } else { stack[stack.len() - 1].node_idx }
+            let enode = XmlNode {
+                kind: NODE_ELEM,
+                parent_elem: parent,
+                depth: elem_depth,
+                prefix: elem_prefix,
+                local: elem_local,
+                has_default_ns,
+                default_ns_uri,
+                has_prefixed_ns,
+                attrs,
+                text: "",
+                children: [],
+                start_byte: i,
+                end_byte: j,
+            }
+            let eidx = push_node(mut nodes, move enode)?
+            if parent == 0 {
+                root_elem = eidx
+            } else {
+                nodes[parent].children.push(eidx)
+            }
+            if self_closing {
+                ns_prefixes.truncate(ns_mark)
+            } else {
+                stack.push(XmlStackFrame { node_idx: eidx, raw_name, ns_prefix_mark: ns_mark })
+            }
+            i = j
+            continue
+        }
+
+        // Character data between markup tokens.
+        if stack.is_empty() {
+            let ws_end = skip_xml_ws(s, i)
+            if ws_end == i {
+                fail xml_err("unexpected text outside root element")
+            }
+            i = ws_end
+            continue
+        }
+        let next_lt = find_byte_at(s, i, '<') ?? n
+        let text_out = std.text.Builder.new()
+        let t_pos = i
+        let run_start = i
+        while t_pos < next_lt {
+            let b = s.byte(t_pos)
+            if b == ']' && t_pos + 2 < next_lt && s.byte(t_pos + 1) == ']' && s.byte(t_pos + 2) == '>' {
+                fail xml_err("']]>' is not allowed in element character data")
+            }
+            if b == '&' {
+                if t_pos > run_start {
+                    let chunk: view str = s[run_start..t_pos]
+                    text_out.push_str(chunk)
+                }
+                t_pos = decode_xml_entity(s, t_pos, mut text_out)?
+                run_start = t_pos
+                continue
+            }
+            if b == '\r' {
+                if t_pos > run_start {
+                    let chunk: view str = s[run_start..t_pos]
+                    text_out.push_str(chunk)
+                }
+                text_out.push_str("\n")
+                if t_pos + 1 < next_lt && s.byte(t_pos + 1) == '\n' {
+                    t_pos += 2
+                } else {
+                    t_pos += 1
+                }
+                run_start = t_pos
+                continue
+            }
+            t_pos += 1
+        }
+        if t_pos > run_start {
+            let chunk: view str = s[run_start..t_pos]
+            text_out.push_str(chunk)
+        }
+        let decoded = text_out.finish()
+        append_xml_text(mut nodes, stack[stack.len() - 1].node_idx, stack.len(), decoded, i, next_lt)?
+        i = next_lt
+    }
+
+    if !stack.is_empty() {
+        fail xml_err("unclosed element")
+    }
+    if root_elem == 0 {
+        fail xml_err("document has no root element")
+    }
+    XmlDoc { nodes, root_elem }
+}
+
+priv fn append_xml_text(
+    mut nodes: Vec<XmlNode>,
+    parent: u64,
+    depth: u64,
+    text: str,
+    start_byte: u64,
+    end_byte: u64,
+) fails { SvgError } {
+    if text.is_empty() {
+        return
+    }
+    let child_len = nodes[parent].children.len()
+    if child_len > 0 {
+        let last_idx = nodes[parent].children[child_len - 1]
+        if nodes[last_idx].kind == NODE_TEXT {
+            nodes[last_idx].text.push(text)
+            nodes[last_idx].end_byte = end_byte
+            return
+        }
+    }
+    let tnode = XmlNode {
+        kind: NODE_TEXT,
+        parent_elem: parent,
+        depth,
+        prefix: "",
+        local: "",
+        has_default_ns: false,
+        default_ns_uri: "",
+        has_prefixed_ns: false,
+        attrs: [],
+        text: text.clone(),
+        children: [],
+        start_byte,
+        end_byte,
+    }
+    let tidx = push_node(mut nodes, move tnode)?
+    nodes[parent].children.push(tidx)
+}
+
+priv fn normalize_xml_newlines(s: str) -> str {
+    let n = s.len()
+    let out = std.text.Builder.with_capacity(n)
+    let i: u64 = 0
+    let run_start: u64 = 0
+    while i < n {
+        if s.byte(i) == '\r' {
+            if i > run_start {
+                let chunk: view str = s[run_start..i]
+                out.push_str(chunk)
+            }
+            out.push_str("\n")
+            if i + 1 < n && s.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+            run_start = i
+        } else {
+            i += 1
+        }
+    }
+    if n > run_start {
+        let tail: view str = s[run_start..n]
+        out.push_str(tail)
+    }
+    out.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Low-level ASCII / byte scanning helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0c
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= '0' && b <= '9')
+}
+
+priv fn skip_ascii_ws(s: str, from: u64) -> u64 {
+    let n = s.len()
+    let i = from
+    while i < n && is_ascii_ws(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+// ASCII-only trim (`std.text.trim_view`), matching XML 1.0/CSS whitespace.
+priv fn trim_view(s: str) -> view str {
+    s.trim_view()
+}
+
+priv fn is_ascii_blank(s: str) -> bool {
+    s.trim_view().is_empty()
+}
+
+priv fn find_byte_at(s: str, from: u64, needle: u8) -> Option<u64> {
+    find_byte_at_range(s, from, s.len(), needle)
+}
+
+priv fn find_byte_at_range(s: str, from: u64, end: u64, needle: u8) -> Option<u64> {
+    let i = from
+    while i < end {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn starts_with_exact(s: str, at: u64, needle: str) -> bool {
+    let nl = needle.len()
+    if at + nl > s.len() {
+        return false
+    }
+    for i in 0..nl {
+        if s.byte(at + i) != needle.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn starts_with_ascii_ci(s: str, at: u64, needle: str) -> bool {
+    let nl = needle.len()
+    if at + nl > s.len() {
+        return false
+    }
+    for i in 0..nl {
+        if std.text.ascii_lower(s.byte(at + i)) != std.text.ascii_lower(needle.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_substr_at(s: str, from: u64, needle: str) -> Option<u64> {
+    let nl = needle.len()
+    if nl == 0 || from + nl > s.len() {
+        return .None
+    }
+    let limit = s.len() - nl + 1
+    let first = needle.byte(0)
+    let i = from
+    while i < limit {
+        if s.byte(i) == first && starts_with_exact(s, i, needle) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_ascii_ci(s: str, from: u64, needle: str) -> Option<u64> {
+    let nl = needle.len()
+    if nl == 0 || from + nl > s.len() {
+        return .None
+    }
+    let limit = s.len() - nl + 1
+    let first = std.text.ascii_lower(needle.byte(0))
+    let i = from
+    while i < limit {
+        if std.text.ascii_lower(s.byte(i)) == first && starts_with_ascii_ci(s, i, needle) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn contains_ascii_ci(s: str, needle: str) -> bool {
+    find_ascii_ci(s, 0, needle) is .Some(_)
+}

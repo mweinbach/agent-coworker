@@ -1,0 +1,1125 @@
+/// Shared identifiers and best-effort static script call extraction for harness `codeMode`.
+///
+/// Ported from `crates/cowork-protocol/src/code_mode.rs` without the redundant `code_mode_` /
+/// `CodeMode` prefix under `namespace protocol.code_mode` (matching `protocol.chart` and
+/// `protocol.csv`).
+///
+/// Nested tool calls executed inside `codeMode` are projected as regular `toolCall` items using a
+/// deterministic child call key (`<parentKey>:codeMode:<childCallId>`) so the strict JSON-RPC
+/// `toolCall` wire schema stays unchanged while clients can link nested calls back to their parent
+/// `codeMode` wrapper. For historical transcripts recorded before runtime emission (and while a
+/// `codeMode` call's arguments are still streaming), [[extract_calls]] recovers `tools.<name>(...)`
+/// invocations and their statically literal inputs.
+namespace protocol.code_mode
+
+/// Delimiter separating a parent `codeMode` call key/item ID from a nested execution call ID.
+pub const CHILD_KEY_MARKER: str = ":codeMode:"
+
+/// Matches `CodeModeLimits::default().max_calls` so static parsing stays strictly bounded.
+priv const MAX_PARSED_CALLS: u64 = 64
+/// Maximum nesting depth for template literals and literal objects/arrays.
+priv const MAX_PARSE_DEPTH: u64 = 64
+
+/// One `tools.*(...)` invocation statically extracted from a `codeMode` JavaScript/TypeScript body.
+///
+/// Note: `std.json.Value` equality is order- and raw-number-text-sensitive.
+@derive(Eq)
+pub struct ParsedCall {
+    pub tool_name: str,
+    pub input: std.json.Value,
+}
+
+priv struct TextSpan {
+    text: str,
+    next: u64,
+}
+
+priv struct ValueSpan {
+    value: std.json.Value,
+    next: u64,
+}
+
+@derive(Copy, Eq)
+priv struct HexSpan {
+    value: u32,
+    next: u64,
+}
+
+/// Returns `true` for harness `codeMode` tool names (`codeMode` / `code_mode`).
+pub fn is_tool_name(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "codemode") || std.text.eq_ignore_ascii_case(name, "code_mode")
+}
+
+/// Returns `true` for long-running cell polling tool names (`codeModeWait` / `code_mode_wait`).
+pub fn is_wait_tool_name(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "codemodewait") || std.text.eq_ignore_ascii_case(name, "code_mode_wait")
+}
+
+/// Builds the `StreamEvent` tool key for a nested call executed inside `parent_key`.
+pub fn child_call_key(parent_key: str, child_call_id: str) -> str {
+    "${parent_key}${CHILD_KEY_MARKER}${child_call_id}"
+}
+
+/// Returns the parent `codeMode` projected item ID when `item_id` was emitted from inside one.
+pub fn parent_item_id(item_id: str) -> Option<str> {
+    let at = item_id.rfind(CHILD_KEY_MARKER) catch { NotFound { .. } => return .None }
+    if at == 0 || at + CHILD_KEY_MARKER.len() >= item_id.len() {
+        return .None
+    }
+    .Some(item_id[0..at].clone())
+}
+
+/// Returns the parent `codeMode` item ID when `item_id` is a nested child, else `item_id` itself.
+pub fn root_item_id(item_id: str) -> str {
+    parent_item_id(item_id) ?? item_id.clone()
+}
+
+/// Extracts `tools.<name>(...)`, `tools["<name>"](...)`, `tools.call(...)`, and
+/// `tools.search(...)` invocations from a `codeMode` script body, in source order.
+///
+/// Comments, strings, regex literals, template literal text, and property accesses such as
+/// `foo.tools.bar()` are skipped. Template literal interpolations (including unclosed trailing
+/// interpolations during streaming) and nested calls inside arguments are scanned recursively.
+/// Dynamic/non-literal argument fields are omitted rather than guessed.
+pub fn extract_calls(source: str) -> Vec<ParsedCall> {
+    if !source.contains("tools") {
+        return []
+    }
+    let out: Vec<ParsedCall> = []
+    scan_calls(source, 0, source.len(), 0, mut out)
+    out
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32 || (b >= 9 && b <= 13)
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_' || b == '$'
+}
+
+priv fn is_ident_part(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '$'
+}
+
+priv fn is_unicode_scalar(cp: u32) -> bool {
+    cp <= 0x10_FFFF && (cp < 0xD800 || cp > 0xDFFF)
+}
+
+priv fn hex_value(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn is_object_prototype_method(name: str) -> bool {
+    match name {
+        "toString"
+        | "toLocaleString"
+        | "valueOf"
+        | "hasOwnProperty"
+        | "isPrototypeOf"
+        | "propertyIsEnumerable"
+        | "constructor" => true
+        _ => false
+    }
+}
+
+priv fn keyword_allows_regex(ident: str) -> bool {
+    match ident {
+        "return"
+        | "typeof"
+        | "void"
+        | "delete"
+        | "throw"
+        | "new"
+        | "in"
+        | "instanceof"
+        | "case"
+        | "await"
+        | "yield"
+        | "of"
+        | "else"
+        | "do" => true
+        _ => false
+    }
+}
+
+priv fn single_string_parameter(tool_name: str) -> str {
+    let lower = std.text.ascii_lower_str(tool_name)
+    match lower {
+        "bash" | "exec_command" | "shell_command" => "command"
+        "read" | "read_file" | "readfile" => "filePath"
+        "websearch" | "web_search" | "toolsearch" | "tool_search" => "query"
+        "webfetch" | "web_fetch" => "url"
+        "glob" | "grep" | "find" => "pattern"
+        "skill" => "skillName"
+        "ask" | "askuserquestion" | "ask_user_question" => "question"
+        "spawnagent" | "spawn_agent" => "message"
+        "closeagent"
+        | "close_agent"
+        | "inspectagent"
+        | "inspect_agent"
+        | "resumeagent"
+        | "resume_agent"
+        | "waitforagent"
+        | "wait_for_agent" => "agentId"
+        _ => "input"
+    }
+}
+
+priv fn empty_object() -> std.json.Value {
+    std.json.Value.Object {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+}
+
+priv fn single_string_object(key: str, move text: str) -> std.json.Value {
+    std.json.Value.Object {
+        keys: std.buf.one<str>(key.clone()),
+        values: std.buf.one<std.json.Value>(std.json.Value.Str { value: move text }),
+    }
+}
+
+priv fn skip_escaped_char(s: str, backslash: u64, limit: u64) -> u64 {
+    let next = backslash + 1
+    if next >= limit { return limit }
+    if s.byte(next) < 128 {
+        next + 1
+    } else {
+        next + std.text.decode_char(s, next).len
+    }
+}
+
+priv fn skip_line_comment(s: str, start: u64, limit: u64) -> u64 {
+    let i = start + 2
+    while i < limit && s.byte(i) != '\n' {
+        i += 1
+    }
+    if i < limit { i + 1 } else { i }
+}
+
+priv fn skip_block_comment(s: str, start: u64, limit: u64) -> u64 {
+    let i = start + 2
+    while i + 1 < limit {
+        if s.byte(i) == '*' && s.byte(i + 1) == '/' {
+            return i + 2
+        }
+        i += 1
+    }
+    limit
+}
+
+priv fn skip_trivia(s: str, start: u64, limit: u64) -> u64 {
+    let i = start
+    while i < limit {
+        let b = s.byte(i)
+        if b < 128 {
+            if is_ascii_ws(b) {
+                i += 1
+            } else if b == '/' && i + 1 < limit && s.byte(i + 1) == '/' {
+                i = skip_line_comment(s, i, limit)
+            } else if b == '/' && i + 1 < limit && s.byte(i + 1) == '*' {
+                i = skip_block_comment(s, i, limit)
+            } else {
+                break
+            }
+        } else {
+            let dec = std.text.decode_char(s, i)
+            if std.text.is_whitespace(dec.c) {
+                i += dec.len
+            } else {
+                break
+            }
+        }
+    }
+    i
+}
+
+priv fn skip_regex_literal(s: str, start: u64, limit: u64) -> u64 {
+    let i = start + 1
+    let in_class = false
+    while i < limit {
+        let b = s.byte(i)
+        if b == '\\' {
+            i = skip_escaped_char(s, i, limit)
+            continue
+        }
+        if b == '\n' || b == '\r' {
+            return i
+        }
+        if b == '[' {
+            in_class = true
+        } else if b == ']' {
+            in_class = false
+        } else if b == '/' && !in_class {
+            i += 1
+            while i < limit && std.text.is_ascii_alpha(s.byte(i)) {
+                i += 1
+            }
+            return i
+        }
+        i += 1
+    }
+    limit
+}
+
+priv fn parse_hex_digits(s: str, start: u64, limit: u64, count: u64) -> Option<HexSpan> {
+    if count > limit - start { return .None }
+    let val: u32 = 0
+    for offset in 0..count {
+        let .Some(d) = hex_value(s.byte(start + offset)) else { return .None }
+        val = (val << 4) | d
+    }
+    .Some(HexSpan { value: val, next: start + count })
+}
+
+priv fn parse_unicode_braced(s: str, backslash: u64, limit: u64, mut out: std.text.Builder) -> u64 {
+    let i = backslash + 3
+    let val: u32 = 0
+    let saw_digit = false
+    let ok = true
+    while i < limit && s.byte(i) != '}' {
+        if hex_value(s.byte(i)) is .Some(d) {
+            saw_digit = true
+            if val > 0x10_FFFF {
+                ok = false
+                break
+            }
+            val = (val << 4) | d
+        } else {
+            ok = false
+            break
+        }
+        i += 1
+    }
+    if ok && saw_digit && i < limit && s.byte(i) == '}' && is_unicode_scalar(val) {
+        let _ = out.push_scalar(val)
+        return i + 1
+    }
+    out.push_byte('u')
+    backslash + 2
+}
+
+priv fn parse_unicode_fixed(s: str, backslash: u64, limit: u64, mut out: std.text.Builder) -> u64 {
+    let .Some(first) = parse_hex_digits(s, backslash + 2, limit, 4) else {
+        out.push_byte('u')
+        return backslash + 2
+    }
+    let code = first.value
+    let next = first.next
+    if code >= 0xD800 && code <= 0xDBFF && next + 1 < limit && s.byte(next) == '\\' && s.byte(next + 1) == 'u' {
+        if parse_hex_digits(s, next + 2, limit, 4) is .Some(second) {
+            if second.value >= 0xDC00 && second.value <= 0xDFFF {
+                let combined = 0x10000 + ((code - 0xD800) << 10) + (second.value - 0xDC00)
+                if is_unicode_scalar(combined) {
+                    let _ = out.push_scalar(combined)
+                    return second.next
+                }
+            }
+        }
+    }
+    if is_unicode_scalar(code) {
+        let _ = out.push_scalar(code)
+    }
+    next
+}
+
+priv fn parse_escape(s: str, backslash: u64, limit: u64, mut out: std.text.Builder) -> u64 {
+    let after = backslash + 1
+    if after >= limit { return limit }
+    let esc = s.byte(after)
+    if esc >= 128 {
+        let dec = std.text.decode_char(s, after)
+        out.push_str(s[after..after + dec.len])
+        return after + dec.len
+    }
+    if esc == 'n' { out.push_byte('\n'); return backslash + 2 }
+    if esc == 'r' { out.push_byte('\r'); return backslash + 2 }
+    if esc == 't' { out.push_byte('\t'); return backslash + 2 }
+    if esc == 'b' { out.push_byte(0x08u8); return backslash + 2 }
+    if esc == 'f' { out.push_byte(0x0Cu8); return backslash + 2 }
+    if esc == 'v' { out.push_byte(0x0Bu8); return backslash + 2 }
+    if esc == '0' { out.push_byte(0x00u8); return backslash + 2 }
+    if esc == '\n' { return backslash + 2 }
+    if esc == '\r' {
+        if backslash + 2 < limit && s.byte(backslash + 2) == '\n' {
+            return backslash + 3
+        }
+        return backslash + 2
+    }
+    if esc == 'x' {
+        if parse_hex_digits(s, backslash + 2, limit, 2) is .Some(hex) {
+            if is_unicode_scalar(hex.value) {
+                let _ = out.push_scalar(hex.value)
+                return hex.next
+            }
+        }
+        out.push_byte('x')
+        return backslash + 2
+    }
+    if esc == 'u' {
+        if backslash + 2 < limit && s.byte(backslash + 2) == '{' {
+            return parse_unicode_braced(s, backslash, limit, mut out)
+        }
+        return parse_unicode_fixed(s, backslash, limit, mut out)
+    }
+    out.push_byte(esc)
+    backslash + 2
+}
+
+priv fn finish_escaped_text(
+    s: str,
+    first_backslash: u64,
+    limit: u64,
+    delim: u8,
+    stop_on_interp: bool,
+    move out: std.text.Builder,
+) -> Option<TextSpan> {
+    let i = parse_escape(s, first_backslash, limit, mut out)
+    let run = i
+    while i < limit {
+        let b = s.byte(i)
+        if b == delim {
+            if i > run { out.push_str(s[run..i]) }
+            return .Some(TextSpan { text: out.finish(), next: i + 1 })
+        }
+        if stop_on_interp && b == '$' && i + 1 < limit && s.byte(i + 1) == '{' {
+            return .None
+        }
+        if b == '\\' {
+            if i > run { out.push_str(s[run..i]) }
+            i = parse_escape(s, i, limit, mut out)
+            run = i
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Parses a complete `'...'` or `"..."` literal, returning unescaped text and next byte offset.
+priv fn read_quoted_string(s: str, start: u64, limit: u64) -> Option<TextSpan> {
+    if start >= limit { return .None }
+    let quote = s.byte(start)
+    if quote != '"' && quote != '\'' { return .None }
+    let i = start + 1
+    while i < limit {
+        let b = s.byte(i)
+        if b == quote {
+            return .Some(TextSpan { text: s[start + 1..i].clone(), next: i + 1 })
+        }
+        if b == '\\' {
+            let out = std.text.Builder.new()
+            out.push_str(s[start + 1..i])
+            return finish_escaped_text(s, i, limit, quote, false, move out)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn skip_quoted(s: str, start: u64, limit: u64, quote: u8) -> u64 {
+    let i = start + 1
+    while i < limit {
+        let b = s.byte(i)
+        if b == '\\' {
+            i = skip_escaped_char(s, i, limit)
+            continue
+        }
+        if b == quote {
+            return i + 1
+        }
+        i += 1
+    }
+    limit
+}
+
+/// Parses a complete interpolation-free template literal `` `...` ``.
+priv fn read_static_template(s: str, start: u64, limit: u64) -> Option<TextSpan> {
+    if start >= limit || s.byte(start) != '`' { return .None }
+    let i = start + 1
+    while i < limit {
+        let b = s.byte(i)
+        if b == '`' {
+            return .Some(TextSpan { text: s[start + 1..i].clone(), next: i + 1 })
+        }
+        if b == '$' && i + 1 < limit && s.byte(i + 1) == '{' {
+            return .None
+        }
+        if b == '\\' {
+            let out = std.text.Builder.new()
+            out.push_str(s[start + 1..i])
+            return finish_escaped_text(s, i, limit, '`', true, move out)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn read_string_like(s: str, start: u64, limit: u64) -> Option<TextSpan> {
+    if start >= limit { return .None }
+    let b = s.byte(start)
+    if b == '"' || b == '\'' {
+        read_quoted_string(s, start, limit)
+    } else if b == '`' {
+        read_static_template(s, start, limit)
+    } else {
+        .None
+    }
+}
+
+priv fn scan_ident_end(s: str, start: u64, limit: u64) -> u64 {
+    if start >= limit || !is_ident_start(s.byte(start)) { return start }
+    let end = start + 1
+    while end < limit && is_ident_part(s.byte(end)) {
+        end += 1
+    }
+    end
+}
+
+priv fn find_template_interpolation_end(s: str, start: u64, limit: u64, depth: u64) -> Option<u64> {
+    if depth >= MAX_PARSE_DEPTH { return .None }
+    let i = start
+    let brace_depth: u64 = 1
+    let can_start_regex = true
+    while i < limit {
+        let c = s.byte(i)
+        if c >= 128 {
+            let dec = std.text.decode_char(s, i)
+            i += dec.len
+            if !std.text.is_whitespace(dec.c) {
+                can_start_regex = true
+            }
+            continue
+        }
+        if is_ascii_ws(c) {
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            i = skip_quoted(s, i, limit, c)
+            can_start_regex = false
+            continue
+        }
+        if c == '`' {
+            i = skip_template_literal(s, i, limit, depth + 1)
+            can_start_regex = false
+            continue
+        }
+        if c == '/' && i + 1 < limit && s.byte(i + 1) == '/' {
+            i = skip_line_comment(s, i, limit)
+            continue
+        }
+        if c == '/' && i + 1 < limit && s.byte(i + 1) == '*' {
+            i = skip_block_comment(s, i, limit)
+            continue
+        }
+        if c == '/' && can_start_regex {
+            i = skip_regex_literal(s, i, limit)
+            can_start_regex = false
+            continue
+        }
+        if is_ident_start(c) {
+            let end = scan_ident_end(s, i, limit)
+            let ident: view str = s[i..end]
+            can_start_regex = keyword_allows_regex(ident)
+            i = end
+            continue
+        }
+        if c == '{' {
+            brace_depth += 1
+            can_start_regex = true
+        } else if c == '}' {
+            brace_depth -= 1
+            if brace_depth == 0 {
+                return .Some(i)
+            }
+            can_start_regex = true
+        } else {
+            can_start_regex = !(std.text.is_ascii_digit(c) || c == ')' || c == ']')
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn skip_template_literal(s: str, start: u64, limit: u64, depth: u64) -> u64 {
+    if depth >= MAX_PARSE_DEPTH { return limit }
+    let i = start + 1
+    while i < limit {
+        let b = s.byte(i)
+        if b == '\\' {
+            i = skip_escaped_char(s, i, limit)
+            continue
+        }
+        if b == '`' {
+            return i + 1
+        }
+        if b == '$' && i + 1 < limit && s.byte(i + 1) == '{' {
+            let .Some(expr_end) = find_template_interpolation_end(s, i + 2, limit, depth + 1) else {
+                return limit
+            }
+            i = expr_end + 1
+            continue
+        }
+        i += 1
+    }
+    limit
+}
+
+priv fn scan_template_literal(s: str, start: u64, limit: u64, depth: u64, mut out: Vec<ParsedCall>) -> u64 {
+    if depth + 1 >= MAX_PARSE_DEPTH { return limit }
+    let i = start + 1
+    while i < limit && out.len() < MAX_PARSED_CALLS {
+        let b = s.byte(i)
+        if b == '\\' {
+            i = skip_escaped_char(s, i, limit)
+            continue
+        }
+        if b == '`' {
+            return i + 1
+        }
+        if b == '$' && i + 1 < limit && s.byte(i + 1) == '{' {
+            let expr_start = i + 2
+            match find_template_interpolation_end(s, expr_start, limit, depth + 1) {
+                .Some(expr_end) => {
+                    scan_calls(s, expr_start, expr_end, depth + 1, mut out)
+                    i = expr_end + 1
+                }
+                .None => {
+                    // Recover calls inside an unclosed trailing interpolation while streaming.
+                    scan_calls(s, expr_start, limit, depth + 1, mut out)
+                    return limit
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    limit
+}
+
+priv fn read_bracket_property(s: str, start: u64, limit: u64) -> Option<TextSpan> {
+    let i = skip_trivia(s, start + 1, limit)
+    let span = match move read_string_like(s, i, limit) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let after_str = span.next
+    let close = skip_trivia(s, after_str, limit)
+    if close < limit && s.byte(close) == ']' {
+        .Some(TextSpan { text: span.text, next: close + 1 })
+    } else {
+        .None
+    }
+}
+
+priv fn skip_number(s: str, start: u64, limit: u64) -> u64 {
+    let i = start
+    while i < limit {
+        let b = s.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '_' || (b == '.' && i + 1 < limit && std.text.is_ascii_digit(s.byte(i + 1))) {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Parses a static JSON number literal (with optional leading `-`), returning `.None` for hex,
+/// numeric separators, non-finite overflow, or trailing identifier chars.
+priv fn read_number(s: str, start: u64, limit: u64) -> Option<ValueSpan> {
+    let i = start
+    if i < limit && s.byte(i) == '-' {
+        i += 1
+    }
+    if i >= limit || !std.text.is_ascii_digit(s.byte(i)) {
+        return .None
+    }
+    while i < limit && std.text.is_ascii_digit(s.byte(i)) {
+        i += 1
+    }
+    if i + 1 < limit && s.byte(i) == '.' && std.text.is_ascii_digit(s.byte(i + 1)) {
+        i += 1
+        while i < limit && std.text.is_ascii_digit(s.byte(i)) {
+            i += 1
+        }
+    }
+    if i < limit && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        let exp_start = i
+        i += 1
+        if i < limit && (s.byte(i) == '+' || s.byte(i) == '-') {
+            i += 1
+        }
+        let digit_start = i
+        while i < limit && std.text.is_ascii_digit(s.byte(i)) {
+            i += 1
+        }
+        if i == digit_start {
+            i = exp_start
+        }
+    }
+    if i < limit && (is_ident_part(s.byte(i)) || s.byte(i) == '.') {
+        return .None
+    }
+    let raw: view str = s[start..i]
+    let val = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .None }
+    if val.as_f64() is .None {
+        return .None
+    }
+    .Some(ValueSpan { value: move val, next: i })
+}
+
+priv fn is_value_boundary(s: str, i: u64, limit: u64, closing: u8) -> bool {
+    let next = skip_trivia(s, i, limit)
+    if next >= limit { return true }
+    let b = s.byte(next)
+    b == ',' || b == closing
+}
+
+/// Advances to the next top-level `,` or `closing` delimiter (or `limit`), respecting strings,
+/// comments, regexes, template literals, and nested `()`, `[]`, `{}`.
+priv fn skip_expression_until(s: str, start: u64, limit: u64, closing: u8, depth: u64) -> u64 {
+    if depth >= MAX_PARSE_DEPTH { return limit }
+    let i = start
+    let parens: u64 = 0
+    let brackets: u64 = 0
+    let braces: u64 = 0
+    let can_start_regex = true
+    while i < limit {
+        let c = s.byte(i)
+        if c >= 128 {
+            let dec = std.text.decode_char(s, i)
+            i += dec.len
+            if !std.text.is_whitespace(dec.c) {
+                can_start_regex = true
+            }
+            continue
+        }
+        if is_ascii_ws(c) {
+            i += 1
+            continue
+        }
+        if parens == 0 && brackets == 0 && braces == 0 && (c == ',' || c == closing) {
+            return i
+        }
+        if c == '"' || c == '\'' {
+            i = skip_quoted(s, i, limit, c)
+            can_start_regex = false
+            continue
+        }
+        if c == '`' {
+            i = skip_template_literal(s, i, limit, depth + 1)
+            can_start_regex = false
+            continue
+        }
+        if c == '/' && i + 1 < limit && s.byte(i + 1) == '/' {
+            i = skip_line_comment(s, i, limit)
+            continue
+        }
+        if c == '/' && i + 1 < limit && s.byte(i + 1) == '*' {
+            i = skip_block_comment(s, i, limit)
+            continue
+        }
+        if c == '/' && can_start_regex {
+            i = skip_regex_literal(s, i, limit)
+            can_start_regex = false
+            continue
+        }
+        if is_ident_start(c) {
+            let end = scan_ident_end(s, i, limit)
+            let ident: view str = s[i..end]
+            can_start_regex = keyword_allows_regex(ident)
+            i = end
+            continue
+        }
+        if c == '(' {
+            parens += 1
+            can_start_regex = true
+        } else if c == ')' {
+            if parens > 0 { parens -= 1 }
+            can_start_regex = false
+        } else if c == '[' {
+            brackets += 1
+            can_start_regex = true
+        } else if c == ']' {
+            if brackets > 0 { brackets -= 1 }
+            can_start_regex = false
+        } else if c == '{' {
+            braces += 1
+            can_start_regex = true
+        } else if c == '}' {
+            if braces > 0 { braces -= 1 }
+            can_start_regex = true
+        } else {
+            can_start_regex = !std.text.is_ascii_digit(c)
+        }
+        i += 1
+    }
+    limit
+}
+
+priv fn read_object_key(s: str, start: u64, limit: u64) -> Option<TextSpan> {
+    let b = s.byte(start)
+    if b == '"' || b == '\'' {
+        read_quoted_string(s, start, limit)
+    } else if b == '`' {
+        read_static_template(s, start, limit)
+    } else if is_ident_start(b) {
+        let end = scan_ident_end(s, start, limit)
+        .Some(TextSpan { text: s[start..end].clone(), next: end })
+    } else {
+        .None
+    }
+}
+
+priv fn read_object_literal(s: str, start: u64, limit: u64, depth: u64) -> Option<ValueSpan> {
+    if depth >= MAX_PARSE_DEPTH || start >= limit || s.byte(start) != '{' {
+        return .None
+    }
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    // Track seen keys in a deterministic BTreeMap so duplicate keys overwrite in place in
+    // O(n log n) worst case (no HashDoS and no Random capability needed).
+    let seen: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    let i = skip_trivia(s, start + 1, limit)
+    while i < limit {
+        let b = s.byte(i)
+        if b == '}' {
+            return .Some(ValueSpan {
+                value: std.json.Value.Object { keys: move keys, values: move values },
+                next: i + 1,
+            })
+        }
+        if b == ',' {
+            i = skip_trivia(s, i + 1, limit)
+            continue
+        }
+        let handled = false
+        match move read_object_key(s, i, limit) {
+            .Some(key_span) => {
+                let colon = skip_trivia(s, key_span.next, limit)
+                if colon < limit && s.byte(colon) == ':' {
+                    handled = true
+                    let val_start = skip_trivia(s, colon + 1, limit)
+                    match move read_static_value(s, val_start, limit, depth + 1, '}') {
+                        .Some(val_span) => {
+                            let after_val = val_span.next
+                            if seen.get_cloned(key_span.text) is .Some(pos) {
+                                std.buf.set(mut values, pos, val_span.value)
+                            } else {
+                                let pos = keys.len()
+                                seen.insert(key_span.text.clone(), pos)
+                                keys.push(key_span.text)
+                                values.push(val_span.value)
+                            }
+                            i = skip_trivia(s, after_val, limit)
+                            if i < limit && s.byte(i) == ',' {
+                                i = skip_trivia(s, i + 1, limit)
+                            }
+                        }
+                        .None => {
+                            i = skip_expression_until(s, val_start, limit, '}', depth + 1)
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+        if !handled {
+            i = skip_expression_until(s, i, limit, '}', depth + 1)
+        }
+    }
+    // Truncated mid-stream object literal: keep whatever complete entries were already parsed.
+    .Some(ValueSpan {
+        value: std.json.Value.Object { keys: move keys, values: move values },
+        next: limit,
+    })
+}
+
+priv fn read_array_literal(s: str, start: u64, limit: u64, depth: u64) -> Option<ValueSpan> {
+    if depth >= MAX_PARSE_DEPTH || start >= limit || s.byte(start) != '[' {
+        return .None
+    }
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = skip_trivia(s, start + 1, limit)
+    while i < limit {
+        let b = s.byte(i)
+        if b == ']' {
+            return .Some(ValueSpan {
+                value: std.json.Value.List { items: move items },
+                next: i + 1,
+            })
+        }
+        if b == ',' {
+            i = skip_trivia(s, i + 1, limit)
+            continue
+        }
+        let val_span = match move read_static_value(s, i, limit, depth + 1, ']') {
+            .Some(v) => v
+            .None => return .None
+        }
+        let after_val = val_span.next
+        items.push(val_span.value)
+        i = skip_trivia(s, after_val, limit)
+        if i < limit && s.byte(i) == ',' {
+            i = skip_trivia(s, i + 1, limit)
+        }
+    }
+    .None
+}
+
+priv fn read_static_value(s: str, start: u64, limit: u64, depth: u64, closing: u8) -> Option<ValueSpan> {
+    if depth >= MAX_PARSE_DEPTH { return .None }
+    let i = skip_trivia(s, start, limit)
+    if i >= limit { return .None }
+    let ch = s.byte(i)
+    let span: ValueSpan = if ch == '"' || ch == '\'' || ch == '`' {
+        let ts = match move read_string_like(s, i, limit) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let next = ts.next
+        ValueSpan { value: std.json.Value.Str { value: ts.text }, next }
+    } else if ch == '{' {
+        match move read_object_literal(s, i, limit, depth + 1) {
+            .Some(v) => v
+            .None => return .None
+        }
+    } else if ch == '[' {
+        match move read_array_literal(s, i, limit, depth + 1) {
+            .Some(v) => v
+            .None => return .None
+        }
+    } else if ch == '-' || std.text.is_ascii_digit(ch) {
+        let ns = match move read_number(s, i, limit) {
+            .Some(v) => v
+            .None => return .None
+        }
+        // Avoid emitting an incomplete trailing digit sequence when a chunk ends mid-number.
+        if ns.next == limit { return .None }
+        ns
+    } else if is_ident_start(ch) {
+        let end = scan_ident_end(s, i, limit)
+        let ident: view str = s[i..end]
+        let val = match ident {
+            "true" => std.json.Value.Bool { value: true }
+            "false" => std.json.Value.Bool { value: false }
+            "null" => std.json.Value.Null
+            _ => return .None
+        }
+        ValueSpan { value: move val, next: end }
+    } else {
+        return .None
+    }
+    if is_value_boundary(s, span.next, limit, closing) {
+        .Some(move span)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_call_input(tool_name: str, s: str, arg_start: u64, limit: u64) -> std.json.Value {
+    let i = skip_trivia(s, arg_start, limit)
+    if i >= limit || s.byte(i) == ')' {
+        return empty_object()
+    }
+    if s.byte(i) == '{' {
+        match move read_object_literal(s, i, limit, 0) {
+            .Some(span) => {
+                if is_value_boundary(s, span.next, limit, ')') {
+                    return span.value
+                }
+            }
+            .None => {}
+        }
+        return empty_object()
+    }
+    match move read_string_like(s, i, limit) {
+        .Some(span) => {
+            if is_value_boundary(s, span.next, limit, ')') {
+                return single_string_object(single_string_parameter(tool_name), span.text)
+            }
+        }
+        .None => {}
+    }
+    empty_object()
+}
+
+priv fn parse_tools_invocation(member: str, s: str, after_paren: u64, limit: u64) -> Option<ParsedCall> {
+    if is_object_prototype_method(member) {
+        return .None
+    }
+    if member == "call" {
+        let i = skip_trivia(s, after_paren, limit)
+        let name_span = match move read_string_like(s, i, limit) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let after_name = name_span.next
+        if name_span.text.trim_view().is_empty() || is_tool_name(name_span.text) {
+            return .None
+        }
+        let sep = skip_trivia(s, after_name, limit)
+        // Reject dynamic expressions such as `tools.call("read" + suffix, ...)` while still
+        // accepting truncated streaming `tools.call("read"` at EOF.
+        if sep < limit && s.byte(sep) != ',' && s.byte(sep) != ')' {
+            return .None
+        }
+        let input = if sep < limit && s.byte(sep) == ',' {
+            parse_call_input(name_span.text, s, sep + 1, limit)
+        } else {
+            empty_object()
+        }
+        return .Some(ParsedCall { tool_name: name_span.text, input: move input })
+    }
+    if member == "search" {
+        return .Some(ParsedCall {
+            tool_name: "toolSearch",
+            input: parse_call_input("toolSearch", s, after_paren, limit),
+        })
+    }
+    if is_tool_name(member) {
+        return .None
+    }
+    .Some(ParsedCall {
+        tool_name: member.clone(),
+        input: parse_call_input(member, s, after_paren, limit),
+    })
+}
+
+priv fn scan_calls(s: str, start: u64, limit: u64, depth: u64, mut out: Vec<ParsedCall>) {
+    if depth >= MAX_PARSE_DEPTH || out.len() >= MAX_PARSED_CALLS {
+        return
+    }
+    let i = start
+    let can_start_regex = true
+    let prev_was_dot = false
+    while i < limit && out.len() < MAX_PARSED_CALLS {
+        let c = s.byte(i)
+        if c >= 128 {
+            let dec = std.text.decode_char(s, i)
+            i += dec.len
+            if !std.text.is_whitespace(dec.c) {
+                prev_was_dot = false
+                can_start_regex = true
+            }
+            continue
+        }
+        if is_ascii_ws(c) {
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            i = skip_quoted(s, i, limit, c)
+            can_start_regex = false
+            prev_was_dot = false
+            continue
+        }
+        if c == '`' {
+            i = scan_template_literal(s, i, limit, depth, mut out)
+            can_start_regex = false
+            prev_was_dot = false
+            continue
+        }
+        if c == '/' && i + 1 < limit && s.byte(i + 1) == '/' {
+            i = skip_line_comment(s, i, limit)
+            continue
+        }
+        if c == '/' && i + 1 < limit && s.byte(i + 1) == '*' {
+            i = skip_block_comment(s, i, limit)
+            continue
+        }
+        if c == '/' && can_start_regex {
+            i = skip_regex_literal(s, i, limit)
+            can_start_regex = false
+            prev_was_dot = false
+            continue
+        }
+        if std.text.is_ascii_digit(c) {
+            i = skip_number(s, i, limit)
+            can_start_regex = false
+            prev_was_dot = false
+            continue
+        }
+        if is_ident_start(c) {
+            let end = scan_ident_end(s, i, limit)
+            let ident: view str = s[i..end]
+            let is_root_tools = ident == "tools" && !prev_was_dot
+            can_start_regex = keyword_allows_regex(ident)
+            prev_was_dot = false
+            i = end
+            if !is_root_tools {
+                continue
+            }
+            let cursor = skip_trivia(s, i, limit)
+            if cursor + 1 < limit && s.byte(cursor) == '?' && s.byte(cursor + 1) == '.' {
+                cursor += 2
+            } else if cursor < limit && s.byte(cursor) == '.' {
+                cursor += 1
+            } else if cursor >= limit || s.byte(cursor) != '[' {
+                continue
+            }
+            let prop_opt: Option<TextSpan> = if cursor < limit && s.byte(cursor) == '[' {
+                read_bracket_property(s, cursor, limit)
+            } else {
+                let id_start = skip_trivia(s, cursor, limit)
+                let id_end = scan_ident_end(s, id_start, limit)
+                if id_end > id_start {
+                    .Some(TextSpan { text: s[id_start..id_end].clone(), next: id_end })
+                } else {
+                    .None
+                }
+            }
+            let prop = match move prop_opt {
+                .Some(v) => v
+                .None => continue
+            }
+            if prop.text.is_empty() {
+                continue
+            }
+            let paren = skip_trivia(s, prop.next, limit)
+            if paren >= limit || s.byte(paren) != '(' {
+                continue
+            }
+            match move parse_tools_invocation(prop.text, s, paren + 1, limit) {
+                .Some(call) => out.push(move call)
+                .None => {}
+            }
+            // Continue inside the argument list so nested `tools.*` calls are also discovered.
+            i = paren + 1
+            can_start_regex = true
+            prev_was_dot = false
+            continue
+        }
+        if c == '.' {
+            if i + 2 < limit && s.byte(i + 1) == '.' && s.byte(i + 2) == '.' {
+                // Spread operator (`...tools.foo()`) is not property access.
+                i += 3
+                prev_was_dot = false
+                can_start_regex = true
+                continue
+            }
+            prev_was_dot = true
+            can_start_regex = false
+        } else if c == '?' && i + 1 < limit && s.byte(i + 1) == '.' {
+            i += 2
+            prev_was_dot = true
+            can_start_regex = false
+            continue
+        } else {
+            prev_was_dot = false
+            can_start_regex = c != ')' && c != ']'
+        }
+        i += 1
+    }
+}

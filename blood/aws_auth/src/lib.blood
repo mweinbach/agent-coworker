@@ -1,0 +1,1237 @@
+/// AWS credential resolution and SigV4 request signing, ported from
+/// `crates/cowork-providers/src/bedrock/auth.rs`.
+///
+/// Pure Blood (`caps: []`, no network, filesystem, process, or clock access).
+/// Secrets are kept in flat non-`Copy` structs wrapped in `std.Redacted<str>`
+/// so neither `Show` nor `match` enum-payload copies expose them, and callers
+/// can wipe secret buffers explicitly with `.wipe()`.
+namespace aws_auth
+
+/// Default AWS signing region when none is configured.
+pub const DEFAULT_REGION: str = "us-east-1"
+
+/// Default upper bound (in milliseconds) for one credential resolution call.
+pub const PROFILE_RESOLUTION_TIMEOUT_MS: u64 = 60_000
+
+/// Refresh expiring credentials when fewer than this many milliseconds remain.
+pub const CREDENTIALS_REFRESH_MARGIN_MS: i64 = 5 * 60 * 1_000
+
+/// Re-resolve non-expiring profile/ambient credentials after this interval (ms).
+pub const CREDENTIALS_NON_EXPIRING_TTL_MS: i64 = 15 * 60 * 1_000
+
+/// Maximum entries retained in [[CredentialCache]].
+pub const CREDENTIAL_CACHE_MAX_ENTRIES: u64 = 32
+
+/// ECS task-role credentials host for `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`.
+pub const ECS_CONTAINER_CREDENTIALS_HOST: str = "http://169.254.170.2"
+
+/// Default IMDSv2 IPv4 endpoint.
+pub const IMDS_DEFAULT_ENDPOINT_IPV4: str = "http://169.254.169.254"
+
+/// Default IMDSv2 IPv6 endpoint.
+pub const IMDS_DEFAULT_ENDPOINT_IPV6: str = "http://[fd00:ec2::254]"
+
+/// Default IMDSv2 session token TTL (seconds, 6 hours).
+pub const IMDS_TOKEN_TTL_SECS: u64 = 21_600
+
+/// AWS SDK defaults for the container credentials endpoint.
+pub const CONTAINER_CONNECT_TIMEOUT_MS: u64 = 2_000
+pub const CONTAINER_REQUEST_TIMEOUT_MS: u64 = 5_000
+pub const CONTAINER_MAX_ATTEMPTS: u64 = 3
+pub const CONTAINER_MAX_BODY_BYTES: u64 = 256 * 1_024
+
+/// Maximum HTTP/error snippet length (in Unicode scalars) attached to errors.
+pub const MAX_ERROR_SNIPPET_CHARS: u64 = 200
+
+/// Maximum STS `source_profile` chain depth.
+pub const MAX_ASSUME_ROLE_CHAIN_DEPTH: u64 = 16
+
+/// Refresh SSO session tokens when fewer than this many milliseconds remain.
+pub const SSO_TOKEN_REFRESH_BUFFER_MS: i64 = 5 * 60 * 1_000
+
+/// Non-secret error returned by signing, parsing, validation, and resolution.
+/// Callers and internal helpers must never interpolate raw secret values or
+/// raw credential response bodies into `message`.
+@derive(Eq, Show)
+pub struct AuthError {
+    pub message: str,
+}
+
+pub fn auth_err(message: str) -> AuthError {
+    AuthError { message: message.clone() }
+}
+
+/// Discriminant for [[BedrockAuthConfig]]. Kept payload-free so matching never
+/// copies secret fields.
+@derive(Copy, Eq, Show)
+pub enum AuthKind {
+    BearerToken,
+    SigV4,
+}
+
+/// AWS SigV4 credentials in a flat non-`Copy` struct.
+/// Secret fields are wrapped in `std.Redacted<str>` and redacted by `Show`.
+pub struct Credentials {
+    pub access_key_id: str,
+    pub secret_access_key: std.Redacted<str>,
+    pub session_token: std.Redacted<str>,
+    pub has_session_token: bool,
+    pub expires_at_ms: i64,
+    pub has_expiry: bool,
+}
+
+pub impl std.Show for Credentials {
+    fn show(c: Credentials, mut s: str) {
+        s.push("Credentials { access_key_id: ")
+        s.push(c.access_key_id)
+        s.push(", secret_access_key: \"<redacted>\", session_token: ")
+        if c.has_session_token {
+            s.push("\"<redacted>\"")
+        } else {
+            s.push("none")
+        }
+        s.push(", expires_at_ms: ")
+        if c.has_expiry {
+            std.text.push_i64(mut s, c.expires_at_ms)
+        } else {
+            s.push("none")
+        }
+        s.push(" }")
+    }
+}
+
+pub fn Credentials.empty() -> Credentials {
+    Credentials {
+        access_key_id: "",
+        secret_access_key: std.Redacted.new(""),
+        session_token: std.Redacted.new(""),
+        has_session_token: false,
+        expires_at_ms: 0,
+        has_expiry: false,
+    }
+}
+
+pub fn Credentials.from_parts(
+    access_key_id: str,
+    secret_access_key: str,
+    session_token: Option<str>,
+    expires_at_ms: Option<i64>,
+) -> Credentials {
+    let has_tok = session_token.is_some()
+    let tok_str = match session_token {
+        .Some(t) => t.clone()
+        .None => ""
+    }
+    let has_exp = expires_at_ms.is_some()
+    let exp_val: i64 = match expires_at_ms {
+        .Some(ms) => ms
+        .None => 0
+    }
+    Credentials {
+        access_key_id: access_key_id.clone(),
+        secret_access_key: std.Redacted.new(secret_access_key.clone()),
+        session_token: std.Redacted.new(move tok_str),
+        has_session_token: has_tok,
+        expires_at_ms: exp_val,
+        has_expiry: has_exp,
+    }
+}
+
+pub fn Credentials.clone_creds(c: Credentials) -> Credentials {
+    Credentials {
+        access_key_id: c.access_key_id.clone(),
+        secret_access_key: clone_redacted(c.secret_access_key),
+        session_token: clone_redacted(c.session_token),
+        has_session_token: c.has_session_token,
+        expires_at_ms: c.expires_at_ms,
+        has_expiry: c.has_expiry,
+    }
+}
+
+pub fn Credentials.wipe(mut c: Credentials) {
+    c.access_key_id = ""
+    wipe_redacted(mut c.secret_access_key)
+    wipe_redacted(mut c.session_token)
+    c.has_session_token = false
+    c.expires_at_ms = 0
+    c.has_expiry = false
+}
+
+/// Resolved Bedrock authentication configuration.
+/// `aws_region` maps to Rust's `region` field (`region` is reserved in Blood).
+/// Secrets live directly in flat non-`Copy` fields so matching [[AuthKind]]
+/// never copies secret payloads.
+pub struct BedrockAuthConfig {
+    pub kind: AuthKind,
+    pub method_id: str,
+    pub source: str,
+    pub aws_region: str,
+    pub has_configured_region: bool,
+    pub has_configured_profile: bool,
+    pub bearer_token: std.Redacted<str>,
+    pub credentials: Credentials,
+}
+
+pub impl std.Show for BedrockAuthConfig {
+    fn show(cfg: BedrockAuthConfig, mut s: str) {
+        s.push("BedrockAuthConfig { kind: ")
+        match cfg.kind {
+            .BearerToken => s.push("BearerToken")
+            .SigV4 => s.push("SigV4")
+        }
+        s.push(", method_id: ")
+        s.push(cfg.method_id)
+        s.push(", source: ")
+        s.push(cfg.source)
+        s.push(", aws_region: ")
+        s.push(cfg.aws_region)
+        s.push(", has_configured_region: ")
+        std.text.push_bool(mut s, cfg.has_configured_region)
+        s.push(", has_configured_profile: ")
+        std.text.push_bool(mut s, cfg.has_configured_profile)
+        s.push(", auth: \"<redacted>\" }")
+    }
+}
+
+pub fn BedrockAuthConfig.empty() -> BedrockAuthConfig {
+    BedrockAuthConfig {
+        kind: .SigV4,
+        method_id: "",
+        source: "",
+        aws_region: DEFAULT_REGION.clone(),
+        has_configured_region: false,
+        has_configured_profile: false,
+        bearer_token: std.Redacted.new(""),
+        credentials: Credentials.empty(),
+    }
+}
+
+/// Flags describing whether region/profile were explicitly configured.
+@derive(Copy, Eq, Show)
+pub struct AuthMetaFlags {
+    pub has_configured_region: bool = false,
+    pub has_configured_profile: bool = false,
+}
+
+pub fn BedrockAuthConfig.bearer(
+    method_id: str,
+    source: str,
+    aws_region: str,
+    flags: AuthMetaFlags,
+    token: str,
+) -> BedrockAuthConfig {
+    BedrockAuthConfig {
+        kind: .BearerToken,
+        method_id: method_id.clone(),
+        source: source.clone(),
+        aws_region: aws_region.clone(),
+        has_configured_region: flags.has_configured_region,
+        has_configured_profile: flags.has_configured_profile,
+        bearer_token: std.Redacted.new(token.clone()),
+        credentials: Credentials.empty(),
+    }
+}
+
+pub fn BedrockAuthConfig.sigv4(
+    method_id: str,
+    source: str,
+    aws_region: str,
+    flags: AuthMetaFlags,
+    move credentials: Credentials,
+) -> BedrockAuthConfig {
+    BedrockAuthConfig {
+        kind: .SigV4,
+        method_id: method_id.clone(),
+        source: source.clone(),
+        aws_region: aws_region.clone(),
+        has_configured_region: flags.has_configured_region,
+        has_configured_profile: flags.has_configured_profile,
+        bearer_token: std.Redacted.new(""),
+        credentials: move credentials,
+    }
+}
+
+pub fn BedrockAuthConfig.wipe(mut cfg: BedrockAuthConfig) {
+    wipe_redacted(mut cfg.bearer_token)
+    cfg.credentials.wipe()
+}
+
+/// Snapshot of a saved Bedrock connection from Cowork's connection store.
+pub struct SavedBedrockConnection {
+    pub is_api_key_mode: bool = false,
+    pub method_id: Option<str> = .None,
+    pub api_key: Option<std.Redacted<str>> = .None,
+    pub values: Map<str, str> = Map.new(),
+}
+
+pub impl std.Show for SavedBedrockConnection {
+    fn show(conn: SavedBedrockConnection, mut s: str) {
+        s.push("SavedBedrockConnection { is_api_key_mode: ")
+        std.text.push_bool(mut s, conn.is_api_key_mode)
+        s.push(", method_id: ")
+        match conn.method_id {
+            .Some(m) => s.push(m)
+            .None => s.push("none")
+        }
+        s.push(", api_key: ")
+        if conn.api_key.is_some() { s.push("\"<redacted>\"") } else { s.push("none") }
+        s.push(", values: \"<redacted>\" }")
+    }
+}
+
+/// True when an HTTP header name carries credentials or session material.
+pub fn is_sensitive_header_name(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "authorization")
+        || std.text.eq_ignore_ascii_case(name, "proxy-authorization")
+        || std.text.eq_ignore_ascii_case(name, "x-amz-security-token")
+        || std.text.eq_ignore_ascii_case(name, "x-aws-ec2-metadata-token")
+        || std.text.eq_ignore_ascii_case(name, "x-amz-sso_bearer_token")
+        || std.text.eq_ignore_ascii_case(name, "cookie")
+        || std.text.eq_ignore_ascii_case(name, "set-cookie")
+        || std.text.eq_ignore_ascii_case(name, "x-amz-server-side-encryption-customer-key")
+        || std.text.eq_ignore_ascii_case(name, "x-amz-server-side-encryption-customer-key-md5")
+        || std.text.eq_ignore_ascii_case(name, "x-amz-copy-source-server-side-encryption-customer-key")
+        || std.text.eq_ignore_ascii_case(name, "x-amz-copy-source-server-side-encryption-customer-key-md5")
+}
+
+/// One HTTP header with an explicit sensitivity flag so `Show` redacts secrets.
+pub struct HttpHeader {
+    pub name: str,
+    pub value: str,
+    pub sensitive: bool = false,
+}
+
+pub impl std.Show for HttpHeader {
+    fn show(h: HttpHeader, mut s: str) {
+        s.push(h.name)
+        s.push(": ")
+        if h.sensitive || is_sensitive_header_name(h.name) {
+            s.push("<redacted>")
+        } else {
+            s.push(h.value)
+        }
+    }
+}
+
+/// One query parameter returned for presigned SigV4 requests.
+pub struct QueryParam {
+    pub name: str,
+    pub value: str,
+    pub sensitive: bool = false,
+}
+
+pub impl std.Show for QueryParam {
+    fn show(q: QueryParam, mut s: str) {
+        s.push(q.name)
+        s.push("=")
+        if q.sensitive || std.text.eq_ignore_ascii_case(q.name, "x-amz-security-token") {
+            s.push("<redacted>")
+        } else {
+            s.push(q.value)
+        }
+    }
+}
+
+/// Redirect policy advisory for the host HTTP client executing [[HttpRequest]].
+@derive(Copy, Eq, Show)
+pub enum RedirectPolicy {
+    None,
+    SameOrigin,
+}
+
+/// Pure HTTP request description emitted by [[ResolveSession]].
+pub struct HttpRequest {
+    pub method: str,
+    pub url: str,
+    pub headers: Vec<HttpHeader>,
+    pub body: Vec<u8>,
+    pub body_sensitive: bool = false,
+    pub no_proxy: bool = false,
+    pub redirect: RedirectPolicy = .SameOrigin,
+    pub connect_timeout_ms: u64 = 5_000,
+    pub timeout_ms: u64 = 60_000,
+    pub max_body_bytes: u64 = CONTAINER_MAX_BODY_BYTES,
+    pub delay_ms: u64 = 0,
+}
+
+pub impl std.Show for HttpRequest {
+    fn show(r: HttpRequest, mut s: str) {
+        s.push("HttpRequest { method: ")
+        s.push(r.method)
+        s.push(", url: ")
+        s.push(r.url)
+        s.push(", headers: [")
+        for i in 0..r.headers.len() {
+            if i > 0 { s.push(", ") }
+            std.Show.show(r.headers[i], mut s)
+        }
+        s.push("], body_len: ")
+        std.text.push_u64(mut s, r.body.len())
+        if r.body_sensitive { s.push(" (redacted)") }
+        s.push(" }")
+    }
+}
+
+pub fn HttpRequest.empty() -> HttpRequest {
+    HttpRequest {
+        method: "",
+        url: "",
+        headers: [],
+        body: [],
+    }
+}
+
+/// HTTP response fed back into [[ResolveSession]].
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<HttpHeader> = [],
+    pub body: Vec<u8>,
+}
+
+pub impl std.Show for HttpResponse {
+    fn show(r: HttpResponse, mut s: str) {
+        s.push("HttpResponse { status: ")
+        std.text.push_u64(mut s, r.status.to_u64())
+        s.push(", body_len: ")
+        std.text.push_u64(mut s, r.body.len())
+        s.push(" }")
+    }
+}
+
+/// Subprocess execution request for `credential_process`.
+/// `command` is passed verbatim to the platform shell (`sh -c` on Unix,
+/// `cmd /C` on Windows) matching AWS SDK behavior.
+pub struct ProcessRequest {
+    pub command: str,
+    pub timeout_ms: u64 = PROFILE_RESOLUTION_TIMEOUT_MS,
+}
+
+pub impl std.Show for ProcessRequest {
+    fn show(p: ProcessRequest, mut s: str) {
+        s.push("ProcessRequest { command: \"<redacted>\", timeout_ms: ")
+        std.text.push_u64(mut s, p.timeout_ms)
+        s.push(" }")
+    }
+}
+
+pub fn ProcessRequest.empty() -> ProcessRequest {
+    ProcessRequest { command: "" }
+}
+
+/// Subprocess output fed back into [[ResolveSession]].
+pub struct ProcessOutput {
+    pub exit_code: i32,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+pub impl std.Show for ProcessOutput {
+    fn show(o: ProcessOutput, mut s: str) {
+        s.push("ProcessOutput { exit_code: ")
+        std.text.push_i64(mut s, o.exit_code.to_i64())
+        s.push(", stdout: \"<redacted>\", stderr_len: ")
+        std.text.push_u64(mut s, o.stderr.len())
+        s.push(" }")
+    }
+}
+
+/// Request to read a UTF-8 file (e.g. web identity token, container auth token,
+/// or `~/.aws/sso/cache/<sha1>.json`) when absent from the caller's snapshot.
+@derive(Eq, Show)
+pub struct FileReadRequest {
+    pub path: str,
+    pub sensitive: bool = true,
+}
+
+pub fn FileReadRequest.empty() -> FileReadRequest {
+    FileReadRequest { path: "" }
+}
+
+/// Request to persist a refreshed SSO token cache file. Callers should write it
+/// atomically with owner-only permissions (`mode` = `0o600` on Unix).
+pub struct FileWriteRequest {
+    pub path: str,
+    pub content: std.Redacted<str>,
+    pub mode: u32 = 384,
+}
+
+pub impl std.Show for FileWriteRequest {
+    fn show(w: FileWriteRequest, mut s: str) {
+        s.push("FileWriteRequest { path: ")
+        s.push(w.path)
+        s.push(", content: \"<redacted>\" }")
+    }
+}
+
+pub fn FileWriteRequest.empty() -> FileWriteRequest {
+    FileWriteRequest {
+        path: "",
+        content: std.Redacted.new(""),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal secret, string, and hashing helpers
+// ---------------------------------------------------------------------------
+
+priv fn clone_redacted(r: std.Redacted<str>) -> std.Redacted<str> {
+    let raw: view str = r.expose()
+    std.Redacted.new(raw.to_owned())
+}
+
+priv fn wipe_redacted(mut r: std.Redacted<str>) {
+    let raw = std.mem.replace(mut r, std.Redacted.new("")).into_inner()
+    std.text.zeroize(mut raw)
+}
+
+priv fn wipe_bytes(mut b: Vec<u8>) {
+    if !b.is_empty() {
+        std.Vec.zeroize(mut b)
+    }
+}
+
+priv fn wipe_headers(mut hs: Vec<HttpHeader>) {
+    for i in 0..hs.len() {
+        if hs[i].sensitive || is_sensitive_header_name(hs[i].name) {
+            let v = std.mem.replace(mut hs[i].value, "")
+            std.text.zeroize(mut v)
+        }
+    }
+    hs = []
+}
+
+priv fn sha256_hex_bytes(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    std.enc.hex_32(digest)
+}
+
+priv fn sha256_hex_str(text: str) -> str {
+    let bs = std.bytes.of_str(text)
+    sha256_hex_bytes(bs)
+}
+
+priv fn sha1_hex_str(text: str) -> str {
+    let bs = std.bytes.of_str(text)
+    let h = std.crypto.Sha1.new()
+    h.update(bs)
+    let digest = h.finish()
+    std.enc.hex_str(digest)
+}
+
+/// Joins `base` and `/`- or `\`-separated `rel` without POSIX-only assumptions:
+/// uses `\` when `base` looks like a Windows path (contains `\` and no `/`),
+/// preserves a root-only `base` (`"/"` or `"\\"`), and copies non-ASCII UTF-8
+/// chunks intact between ASCII separators.
+pub fn join_home_path(base: str, rel: str) -> str {
+    if base.is_empty() { return rel.clone() }
+    let use_backslash = base.contains("\\") && !base.contains("/")
+    let sep = if use_backslash { "\\" } else { "/" }
+    let end = base.len()
+    while end > 0 && (base.byte(end - 1) == '/' || base.byte(end - 1) == '\\') {
+        end -= 1
+    }
+    let out = std.text.Builder.with_capacity(end + 1 + rel.len())
+    if end == 0 {
+        // `base` was non-empty and consisted solely of separators (e.g. "/" or "\\").
+        out.push_str(sep)
+    } else {
+        out.push_str(base[0..end])
+        if !rel.is_empty() { out.push_str(sep) }
+    }
+    if !rel.is_empty() {
+        let run: u64 = 0
+        // Skip leading separators on `rel` when `base` is root-only so "/" + "/a" -> "/a".
+        while end == 0 && run < rel.len() && (rel.byte(run) == '/' || rel.byte(run) == '\\') {
+            run += 1
+        }
+        let i = run
+        while i < rel.len() {
+            let c = rel.byte(i)
+            if c == '/' || c == '\\' {
+                if i > run { out.push_str(rel[run..i]) }
+                out.push_str(sep)
+                i += 1
+                run = i
+            } else {
+                i += 1
+            }
+        }
+        if rel.len() > run { out.push_str(rel[run..rel.len()]) }
+    }
+    out.finish()
+}
+
+priv fn env_trimmed(env: Map<str, str>, key: str) -> Option<str> {
+    let .Some(v) = env.get_view(key) else { return .None }
+    let t: view str = v.trim_view()
+    if t.is_empty() { .None } else { .Some(t.to_owned()) }
+}
+
+priv fn trim_opt(opt: Option<str>) -> Option<str> {
+    let .Some(v) = opt else { return .None }
+    let t: view str = v.trim_view()
+    if t.is_empty() { .None } else { .Some(t.to_owned()) }
+}
+
+priv fn map_trimmed(m: Map<str, str>, key: str) -> Option<str> {
+    let .Some(v) = m.get_view(key) else { return .None }
+    let t: view str = v.trim_view()
+    if t.is_empty() { .None } else { .Some(t.to_owned()) }
+}
+
+priv fn is_valid_header_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = std.text.is_ascii_alnum(b)
+            || b == '!' || b == '#' || b == '$' || b == '%' || b == '&'
+            || b == '\'' || b == '*' || b == '+' || b == '-' || b == '.'
+            || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_valid_header_value(val: str) -> bool {
+    for i in 0..val.len() {
+        let b = val.byte(i)
+        if b == '\r' || b == '\n' || b == 0 || (b < 32 && b != '\t') || b == 127 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn truncate_chars(s: str, max_chars: u64) -> str {
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos < s.len() && count < max_chars {
+        let d = std.text.decode_char(s, pos)
+        pos += d.len
+        count += 1
+    }
+    if pos >= s.len() { s.clone() } else { s[0..pos].clone() }
+}
+
+priv fn safe_snippet(s: str, max_chars: u64) -> str {
+    let t = s.trim()
+    truncate_chars(t, max_chars)
+}
+
+/// Replaces any non-empty secret found in `text` with `"<redacted>"`.
+priv fn scrub_secret(text: str, secret: str) -> str {
+    if secret.len() < 4 || !text.contains(secret) {
+        text.clone()
+    } else {
+        text.replace(secret, "<redacted>")
+    }
+}
+
+priv fn push_hex_byte_upper(mut out: std.text.Builder, b: u8) {
+    let hex = "0123456789ABCDEF"
+    let hi = (b >> 4).to_u64()
+    let lo = (b & 15).to_u64()
+    out.push_byte('%')
+    out.push_byte(hex.byte(hi))
+    out.push_byte(hex.byte(lo))
+}
+
+priv fn is_rfc3986_unreserved(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~'
+}
+
+/// Percent-encodes raw bytes using RFC 3986 unreserved characters and uppercase
+/// hex, matching `aws-smithy-http` `BASE_SET` (and `GREEDY` when `!encode_slash`).
+pub fn uri_encode_bytes(bytes: [u8], encode_slash: bool) -> str {
+    let out = std.text.Builder.with_capacity(bytes.len() + 16)
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if is_rfc3986_unreserved(b) || (!encode_slash && b == '/') {
+            if b < 128 { out.push_byte(b) }
+        } else {
+            push_hex_byte_upper(mut out, b)
+        }
+    }
+    out.finish()
+}
+
+pub fn uri_encode(text: str, encode_slash: bool) -> str {
+    let bs = std.bytes.of_str(text)
+    uri_encode_bytes(bs, encode_slash)
+}
+
+/// Percent-encodes a Bedrock `modelId` (including inference-profile or
+/// custom-deployment ARNs containing `:` and `/`) as a single URI path segment.
+pub fn percent_encode_bedrock_model_id(model_id: str) -> str {
+    uri_encode(model_id, true)
+}
+
+// ---------------------------------------------------------------------------
+// Date / time helpers (epoch milliseconds, supporting years up to 9999)
+// ---------------------------------------------------------------------------
+// Note: `std.time.Timestamp` stores nanoseconds in `i64`, which overflows in
+// year 2262 (breaking tests using `2999-01-01T00:00:00Z`). Using `i64` epoch
+// milliseconds covers ±292 million years while matching SSO's millisecond epoch.
+
+priv fn parse_ascii_digits(s: str, at: u64, n: u64) -> Option<u64> {
+    if at > s.len() || n > s.len() - at { return .None }
+    let out: u64 = 0
+    for i in at..at + n {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        out = out * 10 + (b - '0').to_u64()
+    }
+    .Some(out)
+}
+
+priv fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+priv fn days_in_month_i64(year: i64, month: u64) -> u64 {
+    match month {
+        2 => if is_leap_year(year) { 29 } else { 28 }
+        4 | 6 | 9 | 11 => 30
+        _ => 31
+    }
+}
+
+/// Parses an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`) into
+/// UTC Unix epoch milliseconds.
+pub fn parse_rfc3339_ms(raw: str) -> i64 fails { AuthError } {
+    let s: view str = raw.trim_view()
+    let n = s.len()
+    if n < 20 { fail auth_err("invalid RFC 3339 timestamp") }
+    let .Some(year_u) = parse_ascii_digits(s, 0, 4) else { fail auth_err("invalid RFC 3339 year") }
+    let .Some(month_u) = parse_ascii_digits(s, 5, 2) else { fail auth_err("invalid RFC 3339 month") }
+    let .Some(day_u) = parse_ascii_digits(s, 8, 2) else { fail auth_err("invalid RFC 3339 day") }
+    let .Some(hour_u) = parse_ascii_digits(s, 11, 2) else { fail auth_err("invalid RFC 3339 hour") }
+    let .Some(min_u) = parse_ascii_digits(s, 14, 2) else { fail auth_err("invalid RFC 3339 minute") }
+    let .Some(sec_u) = parse_ascii_digits(s, 17, 2) else { fail auth_err("invalid RFC 3339 second") }
+    let sep_t = s.byte(10)
+    if s.byte(4) != '-' || s.byte(7) != '-' || (sep_t != 'T' && sep_t != 't') || s.byte(13) != ':' || s.byte(16) != ':' {
+        fail auth_err("invalid RFC 3339 timestamp separators")
+    }
+    let year = year_u.to_i64()
+    if month_u < 1 || month_u > 12 { fail auth_err("RFC 3339 month out of range") }
+    if day_u < 1 || day_u > days_in_month_i64(year, month_u) { fail auth_err("RFC 3339 day out of range") }
+    if hour_u > 23 || min_u > 59 || sec_u > 59 { fail auth_err("RFC 3339 time out of range") }
+
+    let at: u64 = 19
+    let millis: u64 = 0
+    if at < n && s.byte(at) == '.' {
+        at += 1
+        let start = at
+        let scale: u64 = 100
+        while at < n && std.text.is_ascii_digit(s.byte(at)) {
+            let d = (s.byte(at) - '0').to_u64()
+            if scale > 0 {
+                millis += d * scale
+                scale /= 10
+            }
+            at += 1
+        }
+        if at == start { fail auth_err("RFC 3339 fractional seconds missing digits") }
+    }
+
+    if at >= n { fail auth_err("RFC 3339 timestamp missing timezone offset") }
+    let tz = s.byte(at)
+    let offset_secs: i64 = 0
+    if tz == 'Z' || tz == 'z' {
+        if at + 1 != n { fail auth_err("RFC 3339 trailing characters after Z") }
+    } else if tz == '+' || tz == '-' {
+        if at + 6 != n || s.byte(at + 3) != ':' {
+            fail auth_err("invalid RFC 3339 timezone offset")
+        }
+        let .Some(oh) = parse_ascii_digits(s, at + 1, 2) else { fail auth_err("invalid RFC 3339 offset hour") }
+        let .Some(om) = parse_ascii_digits(s, at + 4, 2) else { fail auth_err("invalid RFC 3339 offset minute") }
+        if oh > 23 || om > 59 { fail auth_err("RFC 3339 offset out of range") }
+        let mag = (oh * 3_600 + om * 60).to_i64()
+        offset_secs = if tz == '+' { mag } else { -mag }
+    } else {
+        fail auth_err("invalid RFC 3339 timezone marker")
+    }
+
+    let mo = month_u.to_u8()
+    let dy = day_u.to_u8()
+    if mo < 1 || mo > 12 || dy < 1 || dy > 31 { fail auth_err("invalid calendar date") }
+    let date = try { std.time.date(year_u.to_i32(), mo, dy)? } catch {
+        std.Malformed { .. } => fail auth_err("invalid calendar date")
+    }
+    let days = std.time.days_from_civil(date)
+    let secs = days * 86_400 + hour_u.to_i64() * 3_600 + min_u.to_i64() * 60 + sec_u.to_i64() - offset_secs
+    secs * 1_000 + millis.to_i64()
+}
+
+priv fn floor_div_mod(a: i64, b: i64) -> (i64, i64) {
+    let q = a / b
+    let r = a % b
+    if r < 0 { (q - 1, r + b) } else { (q, r) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct UtcParts {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+}
+
+pub fn utc_parts_from_ms(epoch_ms: i64) -> UtcParts fails { AuthError } {
+    let (total_secs, _) = floor_div_mod(epoch_ms, 1_000)
+    let (days, sod) = floor_div_mod(total_secs, 86_400)
+    if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY {
+        fail auth_err("timestamp out of supported calendar range")
+    }
+    let d = std.time.civil_from_days(days)
+    let hour = (sod / 3_600).to_u8()
+    let rem = sod % 3_600
+    let minute = (rem / 60).to_u8()
+    let second = (rem % 60).to_u8()
+    UtcParts {
+        year: d.year,
+        month: d.month,
+        day: d.day,
+        hour: hour,
+        minute: minute,
+        second: second,
+    }
+}
+
+priv fn push_2digits(mut out: std.text.Builder, v: u8) {
+    let hi = '0' + (v / 10)
+    let lo = '0' + (v % 10)
+    if hi < 128 { out.push_byte(hi) }
+    if lo < 128 { out.push_byte(lo) }
+}
+
+priv fn push_4digits(mut out: std.text.Builder, v: i32) fails { AuthError } {
+    if v < 0 || v > 9999 { fail auth_err("year outside 0000..=9999") }
+    let d0 = '0' + ((v / 1000) % 10).to_u8()
+    let d1 = '0' + ((v / 100) % 10).to_u8()
+    let d2 = '0' + ((v / 10) % 10).to_u8()
+    let d3 = '0' + (v % 10).to_u8()
+    if d0 < 128 { out.push_byte(d0) }
+    if d1 < 128 { out.push_byte(d1) }
+    if d2 < 128 { out.push_byte(d2) }
+    if d3 < 128 { out.push_byte(d3) }
+}
+
+/// Formats UTC epoch milliseconds as `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn format_rfc3339_ms(epoch_ms: i64) -> str fails { AuthError } {
+    let p = utc_parts_from_ms(epoch_ms)?
+    let out = std.text.Builder.with_capacity(20)
+    push_4digits(mut out, p.year)?
+    out.push_byte('-')
+    push_2digits(mut out, p.month)
+    out.push_byte('-')
+    push_2digits(mut out, p.day)
+    out.push_byte('T')
+    push_2digits(mut out, p.hour)
+    out.push_byte(':')
+    push_2digits(mut out, p.minute)
+    out.push_byte(':')
+    push_2digits(mut out, p.second)
+    out.push_byte('Z')
+    out.finish()
+}
+
+/// Formats UTC epoch milliseconds as SigV4 date `YYYYMMDD` and timestamp
+/// `YYYYMMDDTHHMMSSZ`.
+pub fn format_amz_datetime(epoch_ms: i64) -> (str, str) fails { AuthError } {
+    let p = utc_parts_from_ms(epoch_ms)?
+    let date_b = std.text.Builder.with_capacity(8)
+    push_4digits(mut date_b, p.year)?
+    push_2digits(mut date_b, p.month)
+    push_2digits(mut date_b, p.day)
+    let date_str = date_b.finish()
+
+    let dt_b = std.text.Builder.with_capacity(16)
+    dt_b.push_str(date_str)
+    dt_b.push_byte('T')
+    push_2digits(mut dt_b, p.hour)
+    push_2digits(mut dt_b, p.minute)
+    push_2digits(mut dt_b, p.second)
+    dt_b.push_byte('Z')
+    (move date_str, dt_b.finish())
+}
+
+// ---------------------------------------------------------------------------
+// Minimal RFC 3986 HTTP(S) URL parser (pure, no allocation beyond owned fields)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct ParsedUrl {
+    pub scheme: str,
+    pub has_userinfo: bool,
+    pub host: str,
+    pub host_is_ipv6_literal: bool,
+    pub port: Option<u16>,
+    pub port_raw: str,
+    pub authority_hostport: str,
+    pub path: str,
+    pub has_query: bool,
+    pub query: str,
+    pub has_fragment: bool,
+}
+
+/// Parses an absolute URL of the form `scheme://authority[path][?query][#frag]`.
+pub fn parse_url(raw: str) -> ParsedUrl fails { AuthError } {
+    let n = raw.len()
+    if n == 0 { fail auth_err("URL is empty") }
+    for i in 0..n {
+        let b = raw.byte(i)
+        if b <= 32 || b == 127 { fail auth_err("URL contains whitespace or control characters") }
+    }
+    let scheme_end = try { raw.find("://")? } catch {
+        NotFound { .. } => fail auth_err("URL is missing '://' scheme separator")
+    }
+    if scheme_end == 0 { fail auth_err("URL scheme is empty") }
+    for i in 0..scheme_end {
+        let b = raw.byte(i)
+        let ok = if i == 0 {
+            std.text.is_ascii_alpha(b)
+        } else {
+            std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.'
+        }
+        if !ok { fail auth_err("URL scheme contains invalid character") }
+    }
+    let scheme_v: view str = raw[0..scheme_end]
+    let scheme_raw = scheme_v.to_owned()
+    let scheme = std.text.ascii_lower_str(scheme_raw)
+    let rest_start = scheme_end + 3
+
+    // Split fragment
+    let frag_pos = std.text.find_byte_in(raw, rest_start, n, '#')
+    let has_fragment = frag_pos < n
+    let before_frag = frag_pos
+
+    // Find end of authority (`/`, `?`, or end)
+    let auth_end = rest_start
+    while auth_end < before_frag && raw.byte(auth_end) != '/' && raw.byte(auth_end) != '?' {
+        auth_end += 1
+    }
+    if auth_end == rest_start { fail auth_err("URL host is empty") }
+    let authority: view str = raw[rest_start..auth_end]
+    let at_pos = std.text.find_byte_in(authority, 0, authority.len(), '@')
+    let has_userinfo = at_pos < authority.len()
+    let hostport_start = if has_userinfo { at_pos + 1 } else { 0 }
+    if hostport_start >= authority.len() { fail auth_err("URL host is empty") }
+    let hostport: view str = authority[hostport_start..authority.len()]
+
+    let host = ""
+    let host_is_ipv6 = false
+    let port_raw = ""
+    let port: Option<u16> = .None
+
+    if hostport.byte(0) == '[' {
+        let close = std.text.find_byte_in(hostport, 1, hostport.len(), ']')
+        if close >= hostport.len() { fail auth_err("URL has unclosed IPv6 bracket") }
+        let inner: view str = hostport[1..close]
+        if inner.is_empty() { fail auth_err("URL has empty IPv6 host") }
+        host = inner.to_owned()
+        host_is_ipv6 = true
+        if close + 1 < hostport.len() {
+            if hostport.byte(close + 1) != ':' {
+                fail auth_err("URL has unexpected character after IPv6 host")
+            }
+            let pr: view str = hostport[close + 2..hostport.len()]
+            if !pr.is_empty() {
+                let p = parse_port(pr)?
+                port = .Some(p)
+                port_raw = pr.to_owned()
+            }
+        }
+    } else {
+        let colon = std.text.find_byte_in(hostport, 0, hostport.len(), ':')
+        if colon < hostport.len() {
+            let h: view str = hostport[0..colon]
+            if h.is_empty() { fail auth_err("URL host is empty") }
+            host = h.to_owned()
+            let pr: view str = hostport[colon + 1..hostport.len()]
+            if !pr.is_empty() {
+                let p = parse_port(pr)?
+                port = .Some(p)
+                port_raw = pr.to_owned()
+            }
+        } else {
+            host = hostport.to_owned()
+        }
+    }
+
+    // Build canonical host[:port] without userinfo
+    let ahp = std.text.Builder.new()
+    if host_is_ipv6 {
+        ahp.push_byte('[')
+        ahp.push_str(host)
+        ahp.push_byte(']')
+    } else {
+        ahp.push_str(host)
+    }
+    if !port_raw.is_empty() {
+        ahp.push_byte(':')
+        ahp.push_str(port_raw)
+    }
+
+    // Path and query
+    let q_pos = std.text.find_byte_in(raw, auth_end, before_frag, '?')
+    let path = if auth_end < q_pos { raw[auth_end..q_pos].clone() } else { "" }
+    let has_query = q_pos < before_frag
+    let query = if has_query { raw[q_pos + 1..before_frag].clone() } else { "" }
+
+    ParsedUrl {
+        scheme: move scheme,
+        has_userinfo: has_userinfo,
+        host: move host,
+        host_is_ipv6_literal: host_is_ipv6,
+        port: port,
+        port_raw: move port_raw,
+        authority_hostport: ahp.finish(),
+        path: move path,
+        has_query: has_query,
+        query: move query,
+        has_fragment: has_fragment,
+    }
+}
+
+priv fn parse_port(s: str) -> u16 fails { AuthError } {
+    let v = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => fail auth_err("URL port is not a valid integer")
+        std.Overflow { .. } => fail auth_err("URL port is out of range")
+    }
+    if v > 65_535 { fail auth_err("URL port is out of range") }
+    v.to_u16()
+}
+
+// ---------------------------------------------------------------------------
+// Bedrock region, endpoint, and masking helpers (from auth.rs & bedrock/mod.rs)
+// ---------------------------------------------------------------------------
+
+/// Validates an AWS region name before interpolating it into a hostname
+/// (`us-east-1`, `us-gov-west-1`, `cn-north-1`, ...). Matches
+/// `cowork_providers::bedrock::bedrock_host_region`.
+pub fn validate_aws_region(aws_region: str) -> str fails { AuthError } {
+    let n = aws_region.len()
+    let valid = n > 0
+        && n <= 32
+        && std.text.is_ascii_lower(aws_region.byte(0))
+        && aws_region.byte(n - 1) != '-'
+        && !aws_region.contains("--")
+    if valid {
+        for i in 0..n {
+            let b = aws_region.byte(i)
+            if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != '-' {
+                fail auth_err("Invalid Amazon Bedrock region \"${aws_region}\": expected an AWS region name such as \"us-east-1\".")
+            }
+        }
+        return aws_region.clone()
+    }
+    fail auth_err("Invalid Amazon Bedrock region \"${aws_region}\": expected an AWS region name such as \"us-east-1\".")
+}
+
+/// Returns the AWS partition DNS suffix for `aws_region`.
+pub fn aws_dns_suffix(aws_region: str) -> str {
+    if aws_region.starts_with("cn-") { "amazonaws.com.cn" }
+    else if aws_region.starts_with("us-iso-") { "c2s.ic.gov" }
+    else if aws_region.starts_with("us-isob-") { "sc2s.sgov.gov" }
+    else if aws_region.starts_with("eu-isoe-") { "cloud.adc-e.uk" }
+    else if aws_region.starts_with("us-isof-") { "csp.hci.ic.gov" }
+    else if aws_region.starts_with("eusc-de-") { "amazonaws.eu" }
+    else { "amazonaws.com" }
+}
+
+priv fn is_region_label(label: str) -> bool {
+    let n = label.len()
+    if n == 0 || !label.contains("-") || !std.text.is_ascii_digit(label.byte(n - 1)) {
+        return false
+    }
+    (try validate_aws_region(label)).is_ok()
+}
+
+/// True for AWS-owned API hosts (standard and China partitions).
+pub fn is_aws_owned_endpoint_host(host: str) -> bool {
+    let t = host.trim()
+    let lower = std.text.ascii_lower_str(t)
+    lower.ends_with(".amazonaws.com") || lower.ends_with(".amazonaws.com.cn")
+}
+
+/// The signing region of an AWS-owned Bedrock runtime endpoint:
+/// `bedrock-runtime[-fips].<region>.amazonaws.com[.cn]` or a VPC endpoint such
+/// as `vpce-0abc-xyz.bedrock-runtime.<region>.vpce.amazonaws.com`.
+pub fn bedrock_region_from_endpoint(base_url: str) -> Option<str> {
+    let .Ok(parsed) = try parse_url(base_url.trim_view()) else { return .None }
+    if parsed.host_is_ipv6_literal { return .None }
+    let host = std.text.ascii_lower_str(parsed.host)
+    if !is_aws_owned_endpoint_host(host) { return .None }
+    let labels = host.split(".")
+    let idx: u64 = labels.len()
+    for i in 0..labels.len() {
+        let l: view str = labels[i]
+        if l == "bedrock-runtime" || l == "bedrock-runtime-fips" {
+            idx = i
+            break
+        }
+    }
+    if idx + 1 >= labels.len() { return .None }
+    let candidate: view str = labels[idx + 1]
+    if is_region_label(candidate) { .Some(candidate.to_owned()) } else { .None }
+}
+
+pub fn should_use_explicit_bedrock_endpoint(
+    base_url: str,
+    configured_region: Option<str>,
+    has_configured_profile: bool,
+) -> bool {
+    let trimmed: view str = base_url.trim_view()
+    if trimmed.is_empty() { return false }
+    let .Ok(parsed) = try parse_url(trimmed) else { return false }
+    let lower_host = std.text.ascii_lower_str(parsed.host)
+
+    let rest_opt = (try std.text.strip_prefix(lower_host, "bedrock-runtime.")).ok()
+    if rest_opt is .Some(rest) {
+        let reg_opt = (try std.text.strip_suffix(rest, ".amazonaws.com")).ok()
+        let url_reg_opt: Option<str> = match reg_opt {
+            .Some(r) => .Some(move r)
+            .None => (try std.text.strip_suffix(rest, ".amazonaws.com.cn")).ok()
+        }
+        if url_reg_opt is .Some(url_region) {
+            if configured_region is .Some(cr) {
+                let cfg_reg: view str = cr.trim_view()
+                if !cfg_reg.is_empty() && !std.text.eq_ignore_ascii_case(url_region, cfg_reg) {
+                    return false
+                }
+            } else if has_configured_profile {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn is_bedrock_service_label(label: str) -> bool {
+    label == "bedrock"
+        || label == "bedrock-fips"
+        || label == "bedrock-runtime"
+        || label == "bedrock-runtime-fips"
+}
+
+priv fn is_valid_vpce_label(label: str) -> bool {
+    let n = label.len()
+    if n == 0 || n > 63 || label.byte(0) == '-' || label.byte(n - 1) == '-' {
+        return false
+    }
+    for i in 0..n {
+        let b = label.byte(i)
+        if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+/// True for Amazon Bedrock service endpoints (standard, FIPS, China partition,
+/// and PrivateLink VPC endpoints). Rejects customer-controlled AWS hosts.
+pub fn is_bedrock_service_endpoint_host(host: str) -> bool {
+    let t = host.trim()
+    let lower = std.text.ascii_lower_str(t)
+    let p_cn = (try std.text.strip_suffix(lower, ".amazonaws.com.cn")).ok()
+    let prefix = match p_cn {
+        .Some(p) => move p
+        .None => {
+            let .Ok(p) = try std.text.strip_suffix(lower, ".amazonaws.com") else { return false }
+            move p
+        }
+    }
+    if prefix.is_empty() { return false }
+    let labels = prefix.split(".")
+    let n = labels.len()
+    for i in 0..n {
+        if labels[i].is_empty() { return false }
+    }
+    if n == 2 {
+        return is_bedrock_service_label(labels[0]) && is_region_label(labels[1])
+    }
+    if n >= 4 && labels[n - 1] == "vpce" {
+        for i in 0..n - 3 {
+            if !is_valid_vpce_label(labels[i]) { return false }
+        }
+        return is_bedrock_service_label(labels[n - 3]) && is_region_label(labels[n - 2])
+    }
+    false
+}
+
+priv fn is_valid_bedrock_bearer_request_url(raw_url: str, allow_query: bool) -> bool {
+    let .Ok(parsed) = try parse_url(raw_url.trim_view()) else { return false }
+    if parsed.scheme != "https" || parsed.has_userinfo || parsed.has_fragment || parsed.host_is_ipv6_literal {
+        return false
+    }
+    if !allow_query && parsed.has_query { return false }
+    is_bedrock_service_endpoint_host(parsed.host)
+}
+
+/// Returns `true` only when `raw_url` uses HTTPS, has no embedded userinfo,
+/// query string, or fragment, and targets a strict Amazon Bedrock service or
+/// PrivateLink VPC endpoint host.
+pub fn is_valid_bedrock_bearer_endpoint_url(raw_url: str) -> bool {
+    is_valid_bedrock_bearer_request_url(raw_url, false)
+}
+
+priv fn collect_scalars(s: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    let pos: u64 = 0
+    while pos < s.len() {
+        let d = std.text.decode_char(s, pos)
+        out.push(d.c)
+        pos += d.len
+    }
+    out
+}
+
+priv fn scalars_slice_to_str(chars: [std.text.Char], from: u64, to: u64) -> str {
+    let out = std.text.Builder.new()
+    for i in from..to {
+        out.push_char(chars[i])
+    }
+    out.finish()
+}
+
+priv fn first_last_four(chars: [std.text.Char]) -> str {
+    let n = chars.len
+    let head = scalars_slice_to_str(chars, 0, 4)
+    let tail = scalars_slice_to_str(chars, n - 4, n)
+    "${head}...${tail}"
+}
+
+/// Masks Bedrock credential field values for display, matching `auth.rs`:
+/// - `region`, `profile`: unchanged (trimmed)
+/// - `accessKeyId`: unchanged if <= 8 chars, else `first4...last4`
+/// - everything else: >= 20 -> `first4...last4`, 12..=19 -> `••••...last2`, < 12 -> `••••••••`
+pub fn mask_bedrock_field_values(values: Map<str, str>) -> Map<str, str> {
+    let masked: Map<str, str> = Map.new()
+    let keys = values.keys_view()
+    for i in 0..keys.len {
+        let k: view str = keys[i]
+        let .Some(v) = values.get_view(k) else { continue }
+        let trimmed: view str = v.trim_view()
+        let out: str = if k == "region" || k == "profile" {
+            trimmed.to_owned()
+        } else {
+            let chars = collect_scalars(trimmed)
+            let cv = chars.view_of()
+            if k == "accessKeyId" {
+                if cv.len <= 8 { trimmed.to_owned() } else { first_last_four(cv) }
+            } else if cv.len >= 20 {
+                first_last_four(cv)
+            } else if cv.len >= 12 {
+                let tail = scalars_slice_to_str(cv, cv.len - 2, cv.len)
+                "••••...${tail}"
+            } else {
+                "••••••••"
+            }
+        }
+        masked.insert(k.to_owned(), move out)
+    }
+    masked
+}

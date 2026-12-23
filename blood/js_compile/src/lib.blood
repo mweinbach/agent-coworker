@@ -39,14 +39,6 @@ pub fn WorkflowCompileResult.is_ok(r: WorkflowCompileResult) -> bool {
     r is WorkflowCompileResult.Ok { .. }
 }
 
-/// Result of [[compile_ui]], matching `cowork_protocol::genui::CompiledUiProgram`.
-@derive(Eq, Show, wire.Json)
-pub struct CompiledUiProgram {
-    pub code: str,
-    pub source_hash: str,
-    pub complete: bool,
-}
-
 pub fn err_msg(message: str) -> CompileError {
     CompileError { message: message.clone() }
 }

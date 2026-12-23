@@ -1,0 +1,18 @@
+/// `visualization`: sandboxed GenUI `psychoscript` runtime, sanitized static SVG/HTML
+/// validation, content hashing, and rasterizer service boundary, ported from
+/// `crates/cowork-visualization`.
+///
+/// Pure library package (`caps: []`, zero FFI): callers supply [[SvgRasterizer]] and
+/// `std.sys.Clock` via `provide`.
+Package {
+    name: "visualization"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "wire" }
+        Dep { name: "protocol" }
+        Dep { name: "js_compile" }
+        Dep { name: "psychoscript", caps: [] }
+    ]
+    test_caps: [.Clock]
+}

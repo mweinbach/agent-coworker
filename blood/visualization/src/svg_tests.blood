@@ -1,0 +1,884 @@
+/// Unit tests for `visualization` SVG/HTML sanitization, parsing, hashing,
+/// and the `SvgRasterizer` / `FontSvgRasterizer` boundary.
+///
+/// Ported from `crates/cowork-visualization/src/svg.rs` and SVG-focused cases
+/// from `lib.rs`, plus additional XML/entity/bounds/service tests.
+/// Pixel-level rendering assertions (PNG encoding, Noto Sans glyph ink, gradient
+/// interpolation, dash rasterization, drop-shadow alpha) are deferred until the
+/// `pkg/svg` rasterizer layer is wired in the desktop app.
+namespace visualization
+
+// Deterministic transparent-bitmap rasterizer stub for tests.
+// Never intended for production; `SvgRasterizer` has no default layer.
+priv layer SvgRasterizer.TestStub: SvgRasterizer {
+    fn rasterize_validated(doc: ValidatedSvg) -> RenderedSvg fails { SvgError } {
+        let byte_len = doc.width.to_u64() * doc.height.to_u64() * 4
+        let rgba = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(byte_len))
+        RenderedSvg { width: doc.width, height: doc.height, rgba }
+    }
+
+    fn rasterize_with_fonts(svg_source: str, faces: [EmbeddedFontFace]) -> Option<RenderedSvg> {
+        let trimmed = svg_source.trim_view()
+        if trimmed.is_empty() || !trimmed.starts_with("<svg") || faces.is_empty() {
+            return .None
+        }
+        // Encode a deterministic tiny 2x1 canvas reflecting the first face's style flags
+        // and face count so tests can verify metadata propagation without a font engine.
+        let count_byte = if faces.len() > 255 { 255u8 } else { faces.len().to_u8() }
+        let bold_byte: u8 = if faces[0].bold { 1 } else { 0 }
+        let italic_byte: u8 = if faces[0].italic { 1 } else { 0 }
+        let rgba: Vec<u8> = [count_byte, bold_byte, italic_byte, 255, 0, 0, 0, 255]
+        .Some(RenderedSvg { width: 2, height: 1, rgba })
+    }
+}
+
+priv layer SvgRasterizer.WrongSize: SvgRasterizer {
+    fn rasterize_validated(doc: ValidatedSvg) -> RenderedSvg fails { SvgError } {
+        let _ = doc.height
+        let w = doc.width + 1
+        let rgba = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(w.to_u64() * 4))
+        RenderedSvg { width: w, height: 1, rgba }
+    }
+
+    fn rasterize_with_fonts(svg_source: str, faces: [EmbeddedFontFace]) -> Option<RenderedSvg> {
+        let _ = svg_source.len()
+        let _ = faces.len()
+        // Truncated buffer must be rejected as `.None` by `FontSvgRasterizer.rasterize_rgba`.
+        .Some(RenderedSvg { width: 2, height: 2, rgba: [0, 0, 0, 255] })
+    }
+}
+
+priv layer SvgRasterizer.OverflowSize: SvgRasterizer {
+    fn rasterize_validated(doc: ValidatedSvg) -> RenderedSvg fails { SvgError } {
+        let _ = doc.width
+        fail svg_err("unused")
+    }
+
+    fn rasterize_with_fonts(svg_source: str, faces: [EmbeddedFontFace]) -> Option<RenderedSvg> {
+        let _ = faces.len()
+        if svg_source == "max" {
+            .Some(RenderedSvg { width: 0xFFFF_FFFF, height: 0xFFFF_FFFF, rgba: [] })
+        } else if svg_source == "zero" {
+            .Some(RenderedSvg { width: 0, height: 1, rgba: [] })
+        } else if svg_source == "unaligned" {
+            .Some(RenderedSvg { width: 1, height: 1, rgba: [0, 0, 0, 255, 0] })
+        } else {
+            // `(2^31)^2 * 4 == 2^64`, which would trap if `* 4` were unchecked.
+            .Some(RenderedSvg { width: 0x8000_0000, height: 0x8000_0000, rgba: [] })
+        }
+    }
+}
+
+priv fn validate_err(html: str) -> Option<str> {
+    try {
+        let _ = validate_svg(html)?
+        .None
+    } catch {
+        SvgError { message } => .Some(message)
+    }
+}
+
+priv fn assert_no_failures(failures: Vec<str>) {
+    let joined = std.text.join(failures, "\n")
+    assert joined == ""
+}
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    let b = std.text.Builder.with_capacity(s.len() * count)
+    for _ in 0..count {
+        b.push_str(s)
+    }
+    b.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Ported from `crates/cowork-visualization/src/svg.rs`
+// ---------------------------------------------------------------------------
+
+test "figure css and embedded text validate and isolate svg subtree" {
+    let html = """
+        <figure><style>.bar { fill: #1267ab; }</style><svg width="120" height="48">
+          <style>.caption { font-size: 17px; font-weight: bold; }</style>
+          <rect width="120" height="48" fill="white"/><rect class="bar" width="35" height="48"/>
+          <text x="40" y="27" class="caption" style="fill:#000">Revenue</text></svg></figure>
+        """
+    let doc = validate_svg(html)?
+    assert doc.width == 120
+    assert doc.height == 48
+    assert doc.view_box is .None
+    assert doc.source.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"48\">")
+    assert !doc.source.contains("<figure")
+    assert doc.source.contains("Revenue")
+    let .Some(css) = doc.style_sheet else {
+        assert false
+        return
+    }
+    assert css.contains(".bar { fill: #1267ab; }")
+    // Determinism check (replacing Rust's PNG byte-equality assertion until `pkg/svg` is wired).
+    let doc2 = validate_svg(html)?
+    assert doc.source == doc2.source
+    assert doc.style_sheet == doc2.style_sheet
+
+    // Verify `rasterize_rgba` passes through the service boundary and validates dimensions.
+    provide { SvgRasterizer.TestStub } {
+        let bmp = rasterize_rgba(html)?
+        assert bmp.width == 120 && bmp.height == 48
+        assert bmp.rgba.len() == 120 * 48 * 4
+    }
+}
+
+test "dashed budget lines validate from css and attributes and reject invalid or zigzag" {
+    let html = """
+        <svg width="60" height="24">
+            <style>.budget { stroke: teal; stroke-width: 2; stroke-dasharray: 6 4; }</style>
+            <line class="budget" x1="0" y1="6" x2="60" y2="6"/>
+            <path d="M0 18H60" stroke="red" stroke-width="2" stroke-dasharray="6,4"/>
+        </svg>
+        """
+    let doc = validate_svg(html)?
+    assert doc.width == 60 && doc.height == 24
+
+    let invalids: Vec<str> = [
+        "",
+        "0 0",
+        "1 -1",
+        "0.001 2",
+        "2px 4%",
+        "999999",
+        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17",
+    ]
+    let failures: Vec<str> = []
+    for i in 0..invalids.len() {
+        let inv = invalids[i]
+        let candidate = html.replace("6 4;", "${inv};")
+        if validate_err(candidate) is .None {
+            failures.push("expected err for stroke-dasharray: '${inv}'")
+        }
+    }
+    let zigzag = repeat_str("H4000H0", 12)
+    let zig_svg = html.replace("M0 18H60", "M0 18${zigzag}")
+    match validate_err(zig_svg) {
+        .Some(msg) => {
+            if !msg.contains("rendering work limit") {
+                failures.push("unexpected zigzag err: ${msg}")
+            }
+        }
+        .None => failures.push("expected err for dashed zigzag path"),
+    }
+    assert_no_failures(failures)
+}
+
+test "viewbox and local gradient preserve existing svg namespace" {
+    let html = """
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 24"><defs>
+          <linearGradient id="fade"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient></defs>
+          <path fill="url(#fade)" d="M0 0H48V24H0Z"/></svg>
+        """
+    let doc = validate_svg(html)?
+    assert doc.width == 48 && doc.height == 24
+    // Must not inject a duplicate `xmlns` attribute.
+    assert doc.source.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=")
+    assert std.text.count(doc.source, "xmlns=") == 1
+    assert doc.style_sheet is .None
+    let .Some(vb) = doc.view_box else {
+        assert false
+        return
+    }
+    assert vb.x == 0.0 && vb.y == 0.0 && vb.width == 48.0 && vb.height == 24.0
+}
+
+test "rejects implicit invalid and excessive viewports" {
+    let attrs: Vec<str> = [
+        "",
+        "width='4'",
+        "height='4'",
+        "width='0' height='8'",
+        "width='4.5' height='8'",
+        "width='20%' height='8'",
+        "viewBox='0 0 -2 9'",
+        "viewBox='0 0 2000 1'",
+        "width='1500' height='1500'",
+        "width='100' height='100' viewBox='0 0 0.001 0.001'",
+        "viewBox='0 0 10'",
+        "viewBox='0 0 10 20 30'",
+        "viewBox='0 0 10 abc'",
+        "viewBox='-5000 0 10 10'",
+    ]
+    let failures: Vec<str> = []
+    for i in 0..attrs.len() {
+        let attr = attrs[i]
+        if validate_err("<svg ${attr}/> ") is .None {
+            failures.push("expected viewport err for: ${attr}")
+        }
+    }
+    assert_no_failures(failures)
+}
+
+test "rejects active content unsupported css and excessive geometry" {
+    let inners: Vec<str> = [
+        "<script/>",
+        "<image href='file:///secret'/>",
+        "<foreignObject/>",
+        "<use href='#shape'/>",
+        "<rect onload='doIt()'/>",
+        "<g xmlns:x='urn:x' x:href='p'/>",
+        "<path style='fill:url(https://example.org)'/>",
+        "<style>@import 'x';</style>",
+        "<style>.bar {fill:red;filter:url(#bad)}</style>",
+        "<style>@font-face {src:url(data:font/ttf;base64,x)}</style>",
+        "<rect transform='scale(1e40)'/>",
+        "<path d='M1 1A1e250 1 0 0 1 10 10'/>",
+        "<path d='M1 1A0.000001 4000 0 0 1 120 120'/>",
+    ]
+    let failures: Vec<str> = []
+    for i in 0..inners.len() {
+        let inner = inners[i]
+        if validate_err("<svg width='20' height='20'>${inner}</svg>") is .None {
+            failures.push("expected err for inner: ${inner}")
+        }
+    }
+    let docs: Vec<str> = [
+        "<!DOCTYPE svg><svg width='1' height='1'/>",
+        "<!DOCTYPE html><svg width='1' height='1'/>",
+        "<!DOCTYPE html [<!ENTITY xxe SYSTEM 'file:///etc/passwd'>]><html><body><svg width='1' height='1'/></body></html>",
+        "<!DOCTYPE html SYSTEM 'https://example.org/a.dtd'><html><body><svg width='1' height='1'/></body></html>",
+        "<?xml-stylesheet href='file:///secret'?><svg width='1' height='1'/>",
+        "<figure><svg width='1' height='1'/><script/></figure>",
+    ]
+    for i in 0..docs.len() {
+        let d = docs[i]
+        if validate_err(d) is .None {
+            failures.push("expected err for doc: ${d}")
+        }
+    }
+    // Check specific namespace error wording on `<g xmlns:x='urn:x' x:href='p'/>`.
+    match validate_err("<svg width='20' height='20'><g xmlns:x='urn:x' x:href='p'/></svg>") {
+        .Some(msg) => {
+            if msg != "Only the default SVG namespace is supported" {
+                failures.push("unexpected ns err: ${msg}")
+            }
+        }
+        .None => failures.push("expected ns err"),
+    }
+    // Check specific PI error wording.
+    match validate_err("<?xml-stylesheet href='file:///secret'?><svg width='1' height='1'/>") {
+        .Some(msg) => {
+            if msg != "XML processing instructions are not supported" {
+                failures.push("unexpected pi err: ${msg}")
+            }
+        }
+        .None => failures.push("expected pi err"),
+    }
+    // 32 overlapping 1000x1000 rects exceed the 16M paint budget.
+    let overlays = repeat_str("<rect width='1000' height='1000' fill='red'/>", 32)
+    match validate_err("<svg width='1000' height='1000'>${overlays}</svg>") {
+        .Some(msg) => {
+            if !msg.contains("rendering work limit") {
+                failures.push("unexpected overlays err: ${msg}")
+            }
+        }
+        .None => failures.push("expected overlays paint-budget err"),
+    }
+    assert_no_failures(failures)
+}
+
+test "unwraps html document with svg and safe styles" {
+    let html = """
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+          <meta charset="UTF-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1.0">
+          <title>Architecture Diagram</title>
+          <style>
+            /* Layout styles ignored safely */
+            body { margin: 0; background: #f8fafc; display: flex; }
+            .card { fill: #1267ab; box-shadow: 0 2px 4px #000; }
+            .label { font-size: 16px; font-weight: bold; fill: #ffffff; }
+          </style>
+        </head>
+        <body>
+          <div class="wrapper" style="padding: 16px; text-align: center;">
+            <svg width="120" height="48" viewBox="0 0 120 48">
+              <rect class="card" x="0" y="0" width="120" height="48"/>
+              <text class="label" x="12" y="30">Hello</text>
+            </svg>
+          </div>
+        </body>
+        </html>
+        """
+    let doc = validate_svg(html)?
+    assert doc.width == 120 && doc.height == 48
+    assert !doc.source.contains("<html")
+    assert !doc.source.contains("<div")
+    assert doc.source.contains("Hello")
+    let .Some(css) = doc.style_sheet else {
+        assert false
+        return
+    }
+    assert !css.contains("body")
+    assert !css.contains("box-shadow")
+    assert !css.contains("/*")
+    assert css.contains(".card { fill: #1267ab }")
+    assert css.contains(".label { font-size: 16px; font-weight: bold; fill: #ffffff }")
+
+    // Without `<!DOCTYPE html>`.
+    let no_doctype = "<html><body><svg width=\"40\" height=\"20\"><rect width=\"40\" height=\"20\" fill=\"#0d9488\"/></svg></body></html>"
+    let doc2 = validate_svg(no_doctype)?
+    assert doc2.width == 40 && doc2.height == 20
+    assert doc2.style_sheet is .None
+}
+
+test "rejects html documents without svg or with unsafe content" {
+    let .Some(missing_svg) = validate_err("<!DOCTYPE html><html><body><div>Hello world</div></body></html>") else {
+        assert false
+        return
+    }
+    assert missing_svg.contains("<svg>")
+    assert missing_svg.contains("does not contain")
+    assert missing_svg.contains("<Chart>")
+
+    let .Some(script_err) = validate_err("<!DOCTYPE html><html><body><svg width='20' height='20'/><script>alert(1)</script></body></html>") else {
+        assert false
+        return
+    }
+    assert script_err.contains("<script>")
+
+    let bads: Vec<str> = [
+        "<!DOCTYPE html><html><body><!-- <svg width='10' height='10'/> --></body></html>",
+        "<!DOCTYPE html><html><body><svg width='10' height='10'/><svg width='10' height='10'/></body></html>",
+        "<!DOCTYPE html><html><head><script>alert(1)</script></head><body><svg width='10' height='10'/></body></html>",
+        "<!DOCTYPE html><html><head><link rel='stylesheet' href='https://example.org/a.css'></head><body><svg width='10' height='10'/></body></html>",
+        "<!DOCTYPE html><html><head><meta http-equiv='refresh' content='0;url=https://example.org'></head><body><svg width='10' height='10'/></body></html>",
+        "<!DOCTYPE html><html><body onload='alert(1)'><svg width='10' height='10'/></body></html>",
+        "<!DOCTYPE html><html><body><div style='background:url(https://example.org/bg.png)'><svg width='10' height='10'/></div></body></html>",
+        "<!DOCTYPE html><html><body><iframe src='https://example.org'></iframe><svg width='10' height='10'/></body></html>",
+        "<!DOCTYPE html><html><body><img src='https://example.org/x.png'><svg width='10' height='10'/></body></html>",
+        "<!DOCTYPE html><html><body><object data='x'></object><svg width='10' height='10'/></body></html>",
+        "<!DOCTYPE html><html><body><embed src='x'><svg width='10' height='10'/></body></html>",
+        "<!DOCTYPE html><html><head><style>@import 'https://example.org/a.css';</style></head><body><svg width='10' height='10'/></body></html>",
+        "<!DOCTYPE html><html><head><style>@font-face { src: url(data:font/ttf;base64,x); }</style></head><body><svg width='10' height='10'/></body></html>",
+        "<!DOCTYPE html><html><head><style>body { background: url(https://example.org/x.png); }</style></head><body><svg width='10' height='10'/></body></html>",
+        "<!DOCTYPE html><html><head><style>.a { fill: url(https://example.org/x); }</style></head><body><svg width='10' height='10'/></body></html>",
+        "<!DOCTYPE html><html><head><style>.a { \\66 ill: red; }</style></head><body><svg width='10' height='10'/></body></html>",
+        "<!DOCTYPE html><html><head><style>.a { filter: url(#missing); }</style></head><body><svg width='10' height='10'><rect class='a' width='10' height='10'/></svg></body></html>",
+        "<!DOCTYPE html><html><body><?xml-stylesheet href='file:///secret'?><svg width='10' height='10'/></body></html>",
+        "<!DOCTYPE html><html><body><svg width='10' height='10'><script/></svg></body></html>",
+        "<!DOCTYPE html><html><body><svg width='10' height='10' onload='alert(1)'/></body></html>",
+        "<!DOCTYPE html><html><head><style>/* unclosed</style></head><body><svg width='10' height='10'/></body></html>",
+        "<!DOCTYPE html><html><body><!-- unclosed",
+        "<!DOCTYPE html><html><body><SVG width='10' height='10'/></body></html>",
+    ]
+    let failures: Vec<str> = []
+    for i in 0..bads.len() {
+        let b = bads[i]
+        if validate_err(b) is .None {
+            failures.push("expected err for html: ${b}")
+        }
+    }
+    assert_no_failures(failures)
+}
+
+test "accepts safe local filters including drop shadow and forward css ref" {
+    let shadow_svg = """
+        <svg width="100" height="80" viewBox="0 0 100 80">
+          <defs>
+            <filter id="shadow" x="-20%" y="-20%" width="150%" height="150%">
+              <feDropShadow dx="6" dy="6" stdDeviation="2" flood-color="#000000" flood-opacity="0.6"/>
+            </filter>
+          </defs>
+          <rect width="100" height="80" fill="#ffffff"/>
+          <rect x="20" y="20" width="40" height="30" rx="4" fill="#2563eb" filter="url(#shadow)"/>
+        </svg>
+        """
+    let d1 = validate_svg(shadow_svg)?
+    assert d1.width == 100 && d1.height == 80
+
+    let primitives_svg = """
+        <svg width="120" height="80">
+          <style>.filtered { filter: url(#combo); }</style>
+          <rect class="filtered" x="20" y="15" width="40" height="30" fill="#dc2626"/>
+          <defs>
+            <filter id="combo" x="-30%" y="-30%" width="180%" height="180%" color-interpolation-filters="sRGB">
+              <feGaussianBlur in="SourceAlpha" stdDeviation="2 2" result="blur"/>
+              <feOffset in="blur" dx="4" dy="4" result="shifted"/>
+              <feFlood flood-color="#0f172a" flood-opacity="0.5" result="tint"/>
+              <feComposite in="tint" in2="shifted" operator="in" result="shadow"/>
+              <feColorMatrix in="SourceGraphic" type="saturate" values="0.8" result="muted"/>
+              <feBlend in="muted" in2="SourceGraphic" mode="normal" result="blended"/>
+              <feMerge>
+                <feMergeNode in="shadow"/>
+                <feMergeNode in="blended"/>
+              </feMerge>
+            </filter>
+          </defs>
+        </svg>
+        """
+    let d2 = validate_svg(primitives_svg)?
+    assert d2.width == 120 && d2.height == 80
+}
+
+test "rejects unsafe invalid and expensive filters" {
+    let many_filters_b = std.text.Builder.new()
+    for i in 0..17 {
+        many_filters_b.push_str("<filter id='f")
+        many_filters_b.push_u64(i)
+        many_filters_b.push_str("'><feGaussianBlur stdDeviation='1'/></filter>")
+    }
+    let many_filters = many_filters_b.finish()
+    let many_primitives = repeat_str("<feOffset dx='1' dy='1'/>", 17)
+    let many_merge_nodes = repeat_str("<feMergeNode in='SourceGraphic'/>", 9)
+
+    let cases: Vec<str> = [
+        "<svg width='40' height='40'><defs><filter id='f'><feDropShadow stdDeviation='500'/></filter></defs><rect width='10' height='10' filter='url(#f)'/></svg>",
+        "<svg width='40' height='40'><defs><filter id='f'><feGaussianBlur stdDeviation='-1'/></filter></defs></svg>",
+        "<svg width='40' height='40'><defs><filter id='f'><feImage href='#x'/></filter></defs></svg>",
+        "<svg width='40' height='40'><defs><filter id='f'><feTurbulence baseFrequency='0.05'/></filter></defs></svg>",
+        "<svg width='40' height='40'><defs><filter id='f'><feDisplacementMap scale='10'/></filter></defs></svg>",
+        "<svg width='40' height='40'><defs><filter id='f'><feConvolveMatrix kernelMatrix='1 0 0 0 1 0 0 0 1'/></filter></defs></svg>",
+        "<svg width='40' height='40'><defs><filter id='f'><feMorphology operator='dilate' radius='2'/></filter></defs></svg>",
+        "<svg width='40' height='40'><defs><filter id='a'><feOffset dx='1'/></filter><filter id='b' href='#a'/></defs></svg>",
+        "<svg width='40' height='40'><filter id='f'><feOffset dx='1'/></filter></svg>",
+        "<svg width='40' height='40'><rect width='10' height='10' filter='url(#missing)'/></svg>",
+        "<svg width='40' height='40'><defs><linearGradient id='g'><stop offset='0' stop-color='red'/></linearGradient></defs><rect width='10' height='10' filter='url(#g)'/></svg>",
+        "<svg width='40' height='40'><defs><filter id='f'><feColorMatrix type='matrix' values='1 2 3'/></filter></defs></svg>",
+        "<svg width='40' height='40'><defs><filter id='f'><feColorMatrix type='matrix' values='1000 0 0 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 1 0'/></filter></defs></svg>",
+        "<svg width='40' height='40'><defs><filter id='f'><feColorMatrix type='luminanceToAlpha' values='1'/></filter></defs></svg>",
+        "<svg width='40' height='40'><defs><filter id='f'><feComposite operator='arithmetic' k1='500'/></filter></defs></svg>",
+        "<svg width='40' height='40'><defs><filter id='f'><feGaussianBlur in='BackgroundImage' stdDeviation='1'/></filter></defs></svg>",
+        "<svg width='40' height='40'><defs>${many_filters}</defs></svg>",
+        "<svg width='40' height='40'><defs><filter id='f'>${many_primitives}</filter></defs></svg>",
+        "<svg width='40' height='40'><defs><filter id='f'><feMerge>${many_merge_nodes}</feMerge></filter></defs></svg>",
+        "<svg width='100' height='100'><defs><filter id='f' filterUnits='userSpaceOnUse' x='0' y='0' width='4096' height='4096'><feGaussianBlur stdDeviation='4'/></filter></defs><rect x='10' y='10' width='20' height='20' filter='url(#f)'/></svg>",
+    ]
+    let failures: Vec<str> = []
+    for i in 0..cases.len() {
+        let c = cases[i]
+        if validate_err(c) is .None {
+            failures.push("expected filter err for case ${i}")
+        }
+    }
+    assert_no_failures(failures)
+}
+
+test "error wording refers to svg and lists allowed elements" {
+    let .Some(err) = validate_err("<svg width='20' height='20'><foreignObject/></svg>") else {
+        assert false
+        return
+    }
+    assert err.starts_with("Unsupported SVG element or placement: <foreignObject>")
+    assert err.contains("<feDropShadow>")
+    assert !err.contains("Unsupported chart element")
+}
+
+// ---------------------------------------------------------------------------
+// Additional security, XML, scanner, boundary, and service tests
+// ---------------------------------------------------------------------------
+
+test "rejects entity obfuscation, xxe, comment interleaving, and malformed xml" {
+    let bads: Vec<str> = [
+        // Entity-encoded url() / javascript: inside style or paint attributes.
+        "<svg width='20' height='20'><rect style='fill:&#117;rl(https://example.org)'/></svg>",
+        "<svg width='20' height='20'><rect style='fill:&#x75;rl(javascript:alert(1))'/></svg>",
+        "<svg width='20' height='20'><rect fill='&#117;rl(https://example.org)'/></svg>",
+        "<svg width='20' height='20'><style>.a { &#102;ilter: url(#missing); }</style></svg>",
+        // Disallowed/unknown entities and invalid char refs.
+        "<svg width='20' height='20'><text>&xxe;</text></svg>",
+        "<svg width='20' height='20'><text>&nbsp;</text></svg>",
+        "<svg width='20' height='20'><text>&#0;</text></svg>",
+        "<svg width='20' height='20'><text>&#x0;</text></svg>",
+        "<svg width='20' height='20'><text>&#55296;</text></svg>",
+        "<svg width='20' height='20'><text>&#999999999;</text></svg>",
+        "<svg width='20' height='20'><text>a & b</text></svg>",
+        "<svg width='20' height='20'><text>&#X41;</text></svg>",
+        // Comment / element interleaving inside `<style>` and CSS comments inside SVG `<style>`.
+        "<svg width='20' height='20'><style></style></svg>",
+        "<svg width='20' height='20'><style>.a { fill: <!-- c --> red; }</style></svg>",
+        "<svg width='20' height='20'><style>/* comment */ .a { fill: red; }</style></svg>",
+        // Unsafe inline styles from `lib.rs` (when not stripped by runtime).
+        "<svg viewBox='0 0 20 20' style='width: expression(alert(1))'/>",
+        "<svg viewBox='0 0 20 20' style='width: url(https://example.org/x)'/>",
+        "<svg viewBox='0 0 20 20' style='/* url(https://example.org/x) */ width: 100%'/>",
+        "<svg viewBox='0 0 20 20'><rect style='width: 100%'/></svg>",
+        "<svg viewBox='0 0 20 20' style='background: url(https://example.org/x)'/>",
+        // XML syntax / namespace tricks.
+        "<svg width='20' height='20'><!-- bad -- comment --></svg>",
+        "<svg width='20' height='20'><text>bad ]]> text</text></svg>",
+        "<svg width='20' height='20' width='20'/>",
+        "<svg width='20'height='20'/>",
+        "<svg width=20 height=20/>",
+        "<svg width='20' height='20' aria-label='a<b'/>",
+        "<svg width='20' height='20'><g></svg>",
+        "<svg width='20' height='20'/><svg width='20' height='20'/>",
+        "<figure xmlns='http://www.w3.org/2000/svg'><svg width='10' height='10'/></figure>",
+        "<svg xmlns='http://www.w3.org/1999/xhtml' width='10' height='10'/>",
+        "<svg xmlns='' width='10' height='10'/>",
+        "<svg width='10' height='10' xml:space='preserve'/>",
+        "<svg width='10' height='10'><x:rect/></svg>",
+        "<svg width='10' height='10'>bare text</svg>",
+        " <?xml version='1.0'?><svg width='10' height='10'/>",
+        "<svg width='10' height='10'><?pi target?></svg>",
+        "<figure></figure>",
+        "<figure><svg width='1' height='1'/><svg width='1' height='1'/></figure>",
+        "<figure id='f'><svg width='1' height='1'/></figure>",
+    ]
+    let failures: Vec<str> = []
+    for i in 0..bads.len() {
+        let b = bads[i]
+        if validate_err(b) is .None {
+            failures.push("expected err for: ${b}")
+        }
+    }
+    assert_no_failures(failures)
+}
+
+test "enforces size, depth, text, duplicate id, and node limits" {
+    let failures: Vec<str> = []
+    // Exceeds MAX_HTML_BYTES (65536).
+    let pad = repeat_str(" ", 65540)
+    match validate_err("<svg width='1' height='1'/>${pad}") {
+        .Some(msg) => {
+            if msg != "Visualization markup exceeds 64 KiB" {
+                failures.push("unexpected size err: ${msg}")
+            }
+        }
+        .None => failures.push("expected size limit err"),
+    }
+    // Nesting depth: 16 elements (svg + 15 g) succeeds; 17 (svg + 16 g) fails.
+    let ok_depth = "<svg width='1' height='1'>${repeat_str("<g>", 15)}${repeat_str("</g>", 15)}</svg>"
+    if validate_err(ok_depth) is .Some(msg) {
+        failures.push("expected depth 16 ok, got: ${msg}")
+    }
+    let bad_depth = "<svg width='1' height='1'>${repeat_str("<g>", 16)}${repeat_str("</g>", 16)}</svg>"
+    match validate_err(bad_depth) {
+        .Some(msg) => {
+            if msg != "SVG elements are too deeply nested" {
+                failures.push("unexpected depth err: ${msg}")
+            }
+        }
+        .None => failures.push("expected depth 17 err"),
+    }
+    // Text byte limit: 4096 ok, 4097 fails.
+    let ok_text = "<svg width='10' height='10'><text>${repeat_str("a", 4096)}</text></svg>"
+    if validate_err(ok_text) is .Some(msg) {
+        failures.push("expected 4096 text ok, got: ${msg}")
+    }
+    let bad_text = "<svg width='10' height='10'><text>${repeat_str("a", 4097)}</text></svg>"
+    if validate_err(bad_text) is .None {
+        failures.push("expected 4097 text err")
+    }
+    // Duplicate IDs (including trimmed whitespace collision).
+    if validate_err("<svg width='10' height='10'><rect id='a'/><rect id='a'/></svg>") is .None {
+        failures.push("expected duplicate id err")
+    }
+    if validate_err("<svg width='10' height='10'><rect id='a'/><rect id=' a '/></svg>") is .None {
+        failures.push("expected trimmed duplicate id err")
+    }
+    // Nodes limit (1536): doc (1) + svg (1) + 1534 rects = 1536 ok; 1535 rects = 1537 fails.
+    let many_rects = repeat_str("<g/>", 1535)
+    if validate_err("<svg width='10' height='10'>${many_rects}</svg>") is .None {
+        failures.push("expected nodes limit err")
+    }
+    // Gradient stops limit: 32 ok, 33 fails.
+    let stops32 = repeat_str("<stop offset='0' stop-color='red'/>", 32)
+    let stops33 = repeat_str("<stop offset='0' stop-color='red'/>", 33)
+    if validate_err("<svg width='10' height='10'><defs><linearGradient id='g'>${stops32}</linearGradient></defs></svg>") is .Some(msg) {
+        failures.push("expected 32 stops ok, got: ${msg}")
+    }
+    if validate_err("<svg width='10' height='10'><defs><linearGradient id='g'>${stops33}</linearGradient></defs></svg>") is .None {
+        failures.push("expected 33 stops err")
+    }
+    assert_no_failures(failures)
+}
+
+test "validates colors, transforms, paths, and xml declarations" {
+    let ok = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <svg width="200px" height="100px" viewBox="0, 0 200 100" role="img" aria-label="Chart &amp; Graph">
+          <g transform="translate(10, 20) rotate(45, 50, 50)">
+            <rect x="0" y="0" width="10" height="10" fill="rgba(15, 23, 42, 0.5)" stroke="#abcdef80"/>
+            <circle cx="5" cy="5" r="3" fill="rgb(100%, 50%, 0%)" stroke="rebeccapurple"/>
+            <ellipse cx="5" cy="5" rx="2" ry="1" fill="transparent" stroke="currentColor"/>
+            <polyline points="0,0 10-5 .5.5 20 20" fill="none" stroke="darkslategray"/>
+            <path d="M0 0 10 10 m1-2 a10,10 0 0112,12 C1 2 3 4 5 6 Q1 2 3 4 S1 2 3 4 T5 6 Z"/>
+          </g>
+        </svg>
+        """
+    let doc = validate_svg(ok)?
+    assert doc.width == 200 && doc.height == 100
+    assert doc.source.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\"")
+    assert !doc.source.contains("<?xml")
+
+    let bads: Vec<str> = [
+        // 3 `rotate(a, cx, cy)` expand to 9 ops > 8.
+        "<svg width='10' height='10'><g transform='rotate(1,2,3) rotate(1,2,3) rotate(1,2,3)'/></svg>",
+        "<svg width='10' height='10'><g transform='rotate(361)'/></svg>",
+        "<svg width='10' height='10'><g transform='rotate(45, 5000, 0)'/></svg>",
+        "<svg width='10' height='10'><g transform='rotate(45, 10)'/></svg>",
+        "<svg width='10' height='10'><g transform='matrix(1 0 0 1 0 0)'/></svg>",
+        "<svg width='10' height='10'><g transform=''/></svg>",
+        // Path edge cases: must start with M/m, bad arc flag, negative arc radius, empty d, relative travel > 8192.
+        "<svg width='10' height='10'><path d=''/></svg>",
+        "<svg width='10' height='10'><path d='L10 10'/></svg>",
+        "<svg width='10' height='10'><path d='M0 0 A10 10 0 2 0 10 10'/></svg>",
+        "<svg width='10' height='10'><path d='M0 0 A-5 5 0 0 1 10 10'/></svg>",
+        "<svg width='10' height='10'><path d='M0 0 l4000 0 l4000 0 l200 0'/></svg>",
+        // Colors: bad hex length, mixed rgb units, hsl unsupported, expression.
+        "<svg width='10' height='10'><rect fill='#12345'/></svg>",
+        "<svg width='10' height='10'><rect fill='rgb(100%, 50, 0)'/></svg>",
+        "<svg width='10' height='10'><rect fill='rgb(1, 2)'/></svg>",
+        "<svg width='10' height='10'><rect fill='rgba(1, 2, 3)'/></svg>",
+        "<svg width='10' height='10'><rect fill='hsl(120, 100%, 50%)'/></svg>",
+        "<svg width='10' height='10'><rect color='currentColor'/></svg>",
+        // Odd points count / too few points.
+        "<svg width='10' height='10'><polygon points='0,0 10'/></svg>",
+        "<svg width='10' height='10'><polygon points='0,0'/></svg>",
+    ]
+    let failures: Vec<str> = []
+    for i in 0..bads.len() {
+        let b = bads[i]
+        if validate_err(b) is .None {
+            failures.push("expected err for: ${b}")
+        }
+    }
+    assert_no_failures(failures)
+}
+
+test "svg_markup_hash matches lowercase sha256 test vectors" {
+    assert svg_markup_hash("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert svg_markup_hash("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let h = svg_markup_hash("<svg width=\"1\" height=\"1\"/>")
+    assert h.len() == 64
+    assert h == svg_markup_hash("<svg width=\"1\" height=\"1\"/>")
+    assert h != svg_markup_hash("<svg width=\"2\" height=\"1\"/>")
+}
+
+test "demultiply_rgba converts premultiplied pixels to straight alpha" {
+    // (1) half-alpha: premul (64, 128, 32, 128) -> ((64*255+64)/128 = 128, (128*255+64)/128 = 255, (32*255+64)/128 = 64)
+    // (2) transparent (0, 0, 0, 0) stays 0
+    // (3) opaque (12, 34, 56, 255) unchanged
+    // (4) out-of-range premul (200, 10, 0, 10) clamps to 255
+    let input: Vec<u8> = [
+        64, 128, 32, 128,
+        0, 0, 0, 0,
+        12, 34, 56, 255,
+        200, 10, 0, 10,
+    ]
+    let out = demultiply_rgba(2, 2, move input)
+    assert out.width == 2 && out.height == 2
+    assert out.rgba[0] == 128 && out.rgba[1] == 255 && out.rgba[2] == 64 && out.rgba[3] == 128
+    assert out.rgba[4] == 0 && out.rgba[5] == 0 && out.rgba[6] == 0 && out.rgba[7] == 0
+    assert out.rgba[8] == 12 && out.rgba[9] == 34 && out.rgba[10] == 56 && out.rgba[11] == 255
+    assert out.rgba[12] == 255 && out.rgba[13] == 255 && out.rgba[14] == 0 && out.rgba[15] == 10
+}
+
+test "parse_view_box and parse_dimensions standalone helpers" {
+    let vb = parse_view_box("-10 20 300 150")?
+    assert vb.x == -10.0 && vb.y == 20.0 && vb.width == 300.0 && vb.height == 150.0
+    let d1 = parse_dimensions(.None, .None, .Some("0 0 160 90"))?
+    assert d1.width == 160 && d1.height == 90
+    let d2 = parse_dimensions(.Some("320px"), .Some("180px"), .Some("0 0 40 22.5"))?
+    assert d2.width == 320 && d2.height == 180
+}
+
+test "rasterizer service boundary handles stub, unavailable, mismatch, and FontSvgRasterizer" {
+    let valid_svg = "<svg width='4' height='3'><rect width='4' height='3' fill='red'/></svg>"
+
+    provide { SvgRasterizer.Unavailable } {
+        let got = try {
+            let _ = rasterize_rgba(valid_svg)?
+            "unexpected-ok"
+        } catch {
+            SvgError { message } => message
+        }
+        assert got.contains("not configured")
+    }
+
+    provide { SvgRasterizer.WrongSize } {
+        let got = try {
+            let _ = rasterize_rgba(valid_svg)?
+            "unexpected-ok"
+        } catch {
+            SvgError { message } => message
+        }
+        assert got == "SVG viewport differs from its declared dimensions"
+
+        let r = FontSvgRasterizer.new([])
+        assert r.rasterize_rgba(valid_svg) is .None
+    }
+
+    provide { SvgRasterizer.OverflowSize } {
+        let r = FontSvgRasterizer.new([])
+        assert r.rasterize_rgba("half") is .None
+        assert r.rasterize_rgba("max") is .None
+        assert r.rasterize_rgba("zero") is .None
+        assert r.rasterize_rgba("unaligned") is .None
+    }
+
+    provide { SvgRasterizer.TestStub } {
+        let face = EmbeddedFontFace {
+            family: "KaTeX_Main",
+            post_script_name: "KaTeX_Main-Bold",
+            data: [0, 1, 0, 0],
+            bold: true,
+            italic: false,
+        }
+        let r = FontSvgRasterizer.new([face])
+        let .Some(bmp) = r.rasterize_rgba("<svg viewBox='0 0 10 10'/>") else {
+            assert false
+            return
+        }
+        assert bmp.width == 2 && bmp.height == 1
+        assert bmp.rgba[0] == 1 && bmp.rgba[1] == 1 && bmp.rgba[2] == 0 && bmp.rgba[3] == 255
+        assert r.rasterize_rgba("") is .None
+    }
+}
+
+test "feColorMatrix supports all modes including hueRotate above 100" {
+    let ok_cases: Vec<str> = [
+        "<svg width='20' height='20'><defs><filter id='f'><feColorMatrix type='hueRotate' values='180'/></filter></defs></svg>",
+        "<svg width='20' height='20'><defs><filter id='f'><feColorMatrix type='hueRotate' values='-360'/></filter></defs></svg>",
+        "<svg width='20' height='20'><defs><filter id='f'><feColorMatrix type='hueRotate'/></filter></defs></svg>",
+        "<svg width='20' height='20'><defs><filter id='f'><feColorMatrix type='saturate' values='10'/></filter></defs></svg>",
+        "<svg width='20' height='20'><defs><filter id='f'><feColorMatrix type='saturate'/></filter></defs></svg>",
+        "<svg width='20' height='20'><defs><filter id='f'><feColorMatrix type='luminanceToAlpha'/></filter></defs></svg>",
+        "<svg width='20' height='20'><defs><filter id='f'><feColorMatrix type='matrix' values='1 0 0 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 1 0'/></filter></defs></svg>",
+    ]
+    let bad_cases: Vec<str> = [
+        "<svg width='20' height='20'><defs><filter id='f'><feColorMatrix type='hueRotate' values='361'/></filter></defs></svg>",
+        "<svg width='20' height='20'><defs><filter id='f'><feColorMatrix type='matrix' values='180 0 0 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 1 0'/></filter></defs></svg>",
+        "<svg width='20' height='20'><defs><filter id='f'><feColorMatrix type='saturate' values='10.1'/></filter></defs></svg>",
+        "<svg width='20' height='20'><defs><filter id='f'><feColorMatrix type='bogus'/></filter></defs></svg>",
+        "<svg width='20' height='20'><defs><filter id='f'><feColorMatrix/></filter></defs></svg>",
+    ]
+    let failures: Vec<str> = []
+    for i in 0..ok_cases.len() {
+        if validate_err(ok_cases[i]) is .Some(msg) {
+            failures.push("expected ok for case ${i}: ${msg}")
+        }
+    }
+    for i in 0..bad_cases.len() {
+        if validate_err(bad_cases[i]) is .None {
+            failures.push("expected err for bad case ${i}")
+        }
+    }
+    assert_no_failures(failures)
+}
+
+test "number parsing handles decimals, exponents, and rejects non-finite or malformed" {
+    let ok_cases: Vec<str> = [
+        "<svg width='1e2' height='1e+1'><rect x='.5' y='5.' width='+10' height='1e-2'/></svg>",
+        "<svg width='10' height='10'><rect opacity='1e-500'/></svg>",
+        "<svg width='10' height='10'><path d='M0 0A0 0 0 0 0 5 5'/></svg>",
+    ]
+    let bad_cases: Vec<str> = [
+        "<svg width='1e500' height='10'/>",
+        "<svg width='NaN' height='10'/>",
+        "<svg width='Infinity' height='10'/>",
+        "<svg width='-Infinity' height='10'/>",
+        "<svg width='10' height='10'><rect x='.'/></svg>",
+        "<svg width='10' height='10'><rect x='+'/></svg>",
+        "<svg width='10' height='10'><rect x='1e'/></svg>",
+        "<svg width='10' height='10'><rect x='1e+'/></svg>",
+        "<svg width='10' height='10'><rect x='1_0'/></svg>",
+        "<svg width='10 px' height='10'/>",
+    ]
+    let failures: Vec<str> = []
+    for i in 0..ok_cases.len() {
+        if validate_err(ok_cases[i]) is .Some(msg) {
+            failures.push("expected ok for num case ${i}: ${msg}")
+        }
+    }
+    for i in 0..bad_cases.len() {
+        if validate_err(bad_cases[i]) is .None {
+            failures.push("expected err for bad num case ${i}")
+        }
+    }
+    assert_no_failures(failures)
+}
+
+test "css work budget, html comment/cdata boundaries, xml decl, and static paint budget" {
+    let failures: Vec<str> = []
+    // CSS work limit: 128 selectors * 2 decls = 256 ok; 129 * 2 = 258 fails.
+    let sel_ok_b = std.text.Builder.new()
+    for i in 0..128 {
+        if i > 0 { sel_ok_b.push_str(", ") }
+        sel_ok_b.push_str(".c")
+        sel_ok_b.push_u64(i)
+    }
+    let sel_ok = sel_ok_b.finish()
+    let sel_bad = "${sel_ok}, .c128"
+    if validate_err("<svg width='10' height='10'><style>${sel_ok} { fill: red; opacity: 0.5; }</style></svg>") is .Some(msg) {
+        failures.push("expected css work 256 ok: ${msg}")
+    }
+    if validate_err("<svg width='10' height='10'><style>${sel_bad} { fill: red; opacity: 0.5; }</style></svg>") is .None {
+        failures.push("expected css work 258 err")
+    }
+    // HTML wrapper with comment after doctype and literal `</svg>` inside SVG comment & CDATA `<text>`.
+    let html_ok = "<!DOCTYPE html><!-- banner --><html><body><svg width='10' height='10'><!-- </svg> --><text><![CDATA[</svg>]]></text></svg></body></html>"
+    if validate_err(html_ok) is .Some(msg) {
+        failures.push("expected html wrapper with comment/cdata ok: ${msg}")
+    }
+    // XML decl standalone and strict rejections.
+    if validate_err("<?xml version='1.0' encoding='utf-8' standalone='no'?><svg width='10' height='10'/>") is .Some(msg) {
+        failures.push("expected xml decl ok: ${msg}")
+    }
+    if validate_err("<?xml version='1.&#48;'?><svg width='10' height='10'/>") is .None {
+        failures.push("expected entity in xml decl rejected")
+    }
+    if validate_err("<?xml version='1.0' encoding='ISO-8859-1'?><svg width='10' height='10'/>") is .None {
+        failures.push("expected non-utf8 xml decl rejected")
+    }
+    // NUL byte rejected in both XML and outer HTML attribute values.
+    let nul = std.text.from_scalar(0)
+    if validate_err("<svg width='10' height='10'><text>${nul}</text></svg>") is .None {
+        failures.push("expected NUL in XML rejected")
+    }
+    if validate_err("<html><body><div aria-label='a${nul}b'><svg width='10' height='10'/></div></body></html>") is .None {
+        failures.push("expected NUL in outer HTML attr rejected")
+    }
+    // Scaled-down viewBox does not false-positive on 32 rects of 1000x1000 (each is 100x100 in canvas).
+    let overlays = repeat_str("<rect width='1000' height='1000' fill='red'/>", 32)
+    if validate_err("<svg width='100' height='100' viewBox='0 0 1000 1000'>${overlays}</svg>") is .Some(msg) {
+        failures.push("expected viewBox-scaled overlays ok: ${msg}")
+    }
+    // Dashed cubic bezier with extreme control-polygon length is rejected.
+    let cubics = repeat_str("C4000 4000 -4000 -4000 0 0", 4)
+    if validate_err("<svg width='100' height='100'><path d='M0 0${cubics}' stroke='red' stroke-dasharray='2 2'/></svg>") is .None {
+        failures.push("expected dashed huge cubic rejected")
+    }
+    // `rasterize_rgba` rejects unsafe SVG before touching the service layer.
+    provide { SvgRasterizer.TestStub } {
+        let got = try {
+            let _ = rasterize_rgba("<svg width='10' height='10'><script>alert(1)</script></svg>")?
+            "unexpected-ok"
+        } catch {
+            SvgError { message } => message
+        }
+        if !got.contains("<script>") {
+            failures.push("expected script rejection from rasterize_rgba: ${got}")
+        }
+    }
+    // SMIL / XSS elements rejected.
+    let xss_tags: Vec<str> = ["animate", "animateTransform", "set", "a", "handler", "clipPath", "mask", "pattern", "symbol"]
+    for i in 0..xss_tags.len() {
+        let t = xss_tags[i]
+        if validate_err("<svg width='10' height='10'><${t}/></svg>") is .None {
+            failures.push("expected rejection for <${t}>")
+        }
+    }
+    assert_no_failures(failures)
+}
+
+test "unstroked lines are skipped by static paint budget while stroked lines are charged" {
+    let unstroked = repeat_str("<line x1='0' y1='0' x2='4000' y2='4000'/>", 4)
+    let ok = validate_svg("<svg width='100' height='100'>${unstroked}</svg>")?
+    assert ok.width == 100 && ok.height == 100
+
+    let stroked = repeat_str("<line x1='0' y1='0' x2='4000' y2='4000' stroke='red'/>", 4)
+    let .Some(msg) = validate_err("<svg width='100' height='100'>${stroked}</svg>") else {
+        assert false
+        return
+    }
+    assert msg.contains("rendering work limit")
+}

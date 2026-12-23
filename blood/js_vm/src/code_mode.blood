@@ -1,0 +1,1278 @@
+/// `codeMode` execution on `psychoscript` 0.10.3, ported from `crates/cowork-js-vm/src/code_mode.rs`.
+///
+/// Runs a TypeScript/JavaScript async body (compiled via [[js_compile.compile_code_mode_function]])
+/// inside a fresh, confined `psychoscript` VM with zero ambient OS/network/FS globals. The program
+/// reaches the host only through `tools` (direct `tools.<name>(input)` plus `tools.call` and
+/// `tools.search`) and the bounded `console.{log,info,warn,error,debug}` bridge from `realm.blood`.
+///
+/// Reuses `protocol.code_mode` for nested child call keys and matches `realm.blood`'s synchronous
+/// `ps.run_pure` / `HOST_FLAG_SYNC` execution model using Blood `service` boundaries
+/// ([[CodeModeCatalog]] and [[CodeModeCallEventSink]]) instead of Rust `Arc<dyn ...>` trait objects
+/// and Tokio tasks.
+///
+/// Known `psychoscript` 0.10.3 (Blood) vs `0.4.0` (Rust) differences:
+/// - `ps.run_pure` runs synchronously on the caller's thread with `HOST_FLAG_SYNC | HOST_FLAG_BLOOD`
+///   host calls (`api.blood:914,933`), and `ps.rt_register_namespace` is `priv` (`runtime.blood:156`),
+///   so `tools` uses `ps.Global.Namespace` and tool calls execute synchronously (effective concurrency
+///   is 1, always `<= limits.max_concurrency`; `max_concurrency` is still validated in `1..=32`).
+///   `Promise.all` executes every call and preserves order.
+/// - No Tokio runtime, detached VM thread abort, `ComputeWatchdog`, or mid-call preemption:
+///   `CodeModeOptions.cancelled` is checked before execution and `CodeModeCatalog.is_cancelled()` is
+///   checked before and after each tool call (interrupting via `ps.Return.Interrupt` between calls).
+///   `timeout_ms`, `slice_ms`, and optional `max_steps` stop bytecode loops at VM fuel checks, while
+///   a blocking catalog call or single native/GC stall cannot be preempted mid-call. Also, `slice_ms`
+///   is not paused during synchronous `ps.Host.call`.
+/// - Unsettled promises (`await new Promise(() => {})`) fail fast with `VmError.Execution`
+///   ("The program stopped with an unresolved promise.") instead of Rust's "never settle" phrasing.
+/// - `host_ns_keys` returns `[]` for `HOST_BLOOD_NS_TAG` (`host.blood:376`), so the wrapper patches
+///   `Object.keys` on the root `tools` namespace to return a fresh copy of `["call", "search", ...]`
+///   sorted lexicographically (with `"call"` and `"search"` deduplicated).
+/// - `ps.RunSpec` has no `translate` hook (`diag_translate_default()` refuses functions/promises), so
+///   the internal JS bridge awaits nested thenables and drops functions/undefined via `JSON.stringify`
+///   (using intrinsics captured before user code runs) before crossing `ps.Host.call`.
+/// - `psychoscript` 0.10.3 caps VM-to-host `api_slot_to_value` copy-out at `LBL_COPY_BYTES`
+///   (`8_388_608` bytes including a 24-byte root slot, so the final JSON string caps at `8_388_584`
+///   bytes; oversized outputs and arguments are pre-checked in JS against UTF-16 length before
+///   crossing so `maxOutputBytes` / `maxArgumentBytes` errors fire instead of `InvalidDataValue`).
+/// - `psychoscript` 0.10.3 implements `Reflect` (including `Reflect.setPrototypeOf`), while
+///   `Object.setPrototypeOf` is absent (so `Object.setPrototypeOf({}, null)` throws, matching Rust).
+///   `CodeModeLimits.freeze_intrinsics` stays `true` by default for config parity and is not
+///   applied to `Object.prototype` (matching Rust `code_mode.rs:152-154`).
+/// - `CodeModeCallEvent` serializes struct-variant fields in `camelCase` (`executionId`, `callId`,
+///   `durationMs`) via `@derive(wire.Json)` for consistency with `wire.Json` across `blood/` (Rust's
+///   `#[serde(tag = "phase", rename_all = "camelCase")]` lacked `rename_all_fields`).
+/// - `js_vm` has no `.Random` capability, so when `CodeModeOptions.execution_id` is empty it is
+///   derived via SHA-256 from `Clock.now()`, `Clock.wall()`, and source length, and `call_id` uses
+///   per-run sequential `"call-<n>"` (never containing `protocol.code_mode.CHILD_KEY_MARKER`).
+namespace js_vm
+
+/// Tool names reserved by the `codeMode` host bridge and wrapper protocol.
+pub const RESERVED_CODE_MODE_TOOL_NAMES: [str; 5] = [
+    "toolSearch",
+    "toolCall",
+    "codeMode",
+    "codeModeWait",
+    "prototype",
+]
+
+/// Upper bound for [[CodeModeLimits.timeout_ms]] (10 minutes).
+pub const MAX_CODE_MODE_WALL_MS: u64 = 600_000
+
+priv const CM_TOOLS_GLOBAL: str = "tools"
+priv const CM_BRIDGE_GLOBAL: str = "__cw_bridge"
+priv const CM_HOST_LOG_FN: str = "__cw_log"
+priv const CM_HOST_CALL_FN: str = "__cw_tool_call"
+priv const CM_HOST_SEARCH_FN: str = "__cw_tool_search"
+priv const CM_HOST_DIRECT_FN: str = "__cw_tool_direct"
+
+priv const CM_MAX_SOURCE_BYTES_CAP: u64 = 256 * 1024
+priv const CM_MAX_ARGUMENT_BYTES_CAP: u64 = 256 * 1024
+priv const CM_MAX_OUTPUT_BYTES_CAP: u64 = 8 * 1024 * 1024
+priv const CM_MAX_MEMORY_BYTES_CAP: u64 = 1024 * 1024 * 1024
+priv const CM_MAX_TRANSPORT_BYTES_CAP: u64 = 64 * 1024 * 1024
+priv const CM_MAX_CALLS_CAP: u64 = 1_024
+priv const CM_MAX_CONCURRENCY_CAP: u64 = 32
+
+/// Bytes of `{"ok":true,"value":}` around a tool result, counted toward `maxTransportBytes`.
+priv const CM_RESULT_ENVELOPE_BYTES: u64 = 20
+/// Longest tool error message handed back to the program (Unicode scalar values).
+priv const CM_MAX_TOOL_ERROR_CHARS: u64 = 4_000
+
+/// A tool a program can call directly as `tools.<name>(input)` (or `tools["odd-name"](input)`).
+@derive(Eq, wire.Json)
+pub struct CodeModeToolInfo {
+    pub name: str,
+    pub description: str,
+    pub input_schema: std.json.Value,
+}
+
+/// Resource and budget limits for a `codeMode` execution.
+///
+/// Omits `@derive(Copy)` because its size exceeds Blood's 64-byte `large_copy_struct` threshold.
+@derive(Eq, Show, wire.Json)
+pub struct CodeModeLimits {
+    pub timeout_ms: u64 = DEFAULT_WALL_CLOCK_TIMEOUT_MS,
+    pub max_source_bytes: u64 = 65_536,
+    pub max_argument_bytes: u64 = 65_536,
+    /// Final JSON returned to the model. Intermediate results share the transport and heap caps.
+    pub max_output_bytes: u64 = 1_048_576,
+    /// Reachable-heap cap for the `psychoscript` run (`max_heap_bytes`).
+    pub max_memory_bytes: u64 = DEFAULT_ISOLATE_HEAP_LIMIT_BYTES,
+    /// Kept for configuration compatibility; `psychoscript` enforces its own call-stack guard.
+    pub max_stack_bytes: u64 = DEFAULT_ISOLATE_MAX_STACK_BYTES,
+    pub max_transport_bytes: u64 = 16_777_216,
+    pub max_calls: u64 = 64,
+    pub max_concurrency: u64 = 4,
+    pub max_console_logs: u64 = DEFAULT_MAX_CONSOLE_LOGS,
+    pub max_console_line_chars: u64 = DEFAULT_MAX_CONSOLE_LINE_CHARS,
+    /// Kept for configuration compatibility; each run gets a fresh VM and does not freeze `Object.prototype`.
+    pub freeze_intrinsics: bool = true,
+}
+
+/// Returns [[CodeModeLimits]] populated with defaults matching Rust `CodeModeLimits::default()`.
+pub fn CodeModeLimits.default() -> CodeModeLimits {
+    CodeModeLimits {}
+}
+
+/// Validates all numeric bounds of [[CodeModeLimits]], failing with [[VmError.Execution]].
+pub fn CodeModeLimits.validate(l: CodeModeLimits) fails { VmError } {
+    if l.timeout_ms == 0 || l.timeout_ms > MAX_CODE_MODE_WALL_MS {
+        fail VmError.Execution { message: "code mode timeoutMs must be between 1 and ${MAX_CODE_MODE_WALL_MS}" }
+    }
+    if l.max_source_bytes == 0 || l.max_source_bytes > CM_MAX_SOURCE_BYTES_CAP {
+        fail VmError.Execution { message: "code mode maxSourceBytes must be between 1 and ${CM_MAX_SOURCE_BYTES_CAP}" }
+    }
+    if l.max_argument_bytes == 0 || l.max_argument_bytes > CM_MAX_ARGUMENT_BYTES_CAP {
+        fail VmError.Execution { message: "code mode maxArgumentBytes must be between 1 and ${CM_MAX_ARGUMENT_BYTES_CAP}" }
+    }
+    if l.max_output_bytes == 0 || l.max_output_bytes > CM_MAX_OUTPUT_BYTES_CAP {
+        fail VmError.Execution { message: "code mode maxOutputBytes must be between 1 and ${CM_MAX_OUTPUT_BYTES_CAP}" }
+    }
+    if l.max_memory_bytes == 0 || l.max_memory_bytes > CM_MAX_MEMORY_BYTES_CAP {
+        fail VmError.Execution { message: "code mode maxMemoryBytes must be between 1 and ${CM_MAX_MEMORY_BYTES_CAP}" }
+    }
+    if l.max_transport_bytes == 0 || l.max_transport_bytes > CM_MAX_TRANSPORT_BYTES_CAP {
+        fail VmError.Execution { message: "code mode maxTransportBytes must be between 1 and ${CM_MAX_TRANSPORT_BYTES_CAP}" }
+    }
+    if l.max_calls == 0 || l.max_calls > CM_MAX_CALLS_CAP {
+        fail VmError.Execution { message: "code mode maxCalls must be between 1 and ${CM_MAX_CALLS_CAP}" }
+    }
+    if l.max_concurrency == 0 || l.max_concurrency > CM_MAX_CONCURRENCY_CAP {
+        fail VmError.Execution { message: "code mode maxConcurrency must be between 1 and ${CM_MAX_CONCURRENCY_CAP}" }
+    }
+}
+
+/// Lifecycle event emitted around each catalog search/call when `CodeModeOptions.emit_events` is true.
+@derive(Eq, wire.Json)
+@wire.Json(tag: "phase")
+pub enum CodeModeCallEvent {
+    Start {
+        execution_id: str,
+        call_id: str,
+        operation: str,
+        name: str,
+        input: std.json.Value,
+    },
+    End {
+        execution_id: str,
+        call_id: str,
+        operation: str,
+        name: str,
+        status: str,
+        duration_ms: u64,
+        @wire.Json(default_json: "null") output: Option<std.json.Value> = .None,
+        @wire.Json(default_json: "null") error: Option<str> = .None,
+    },
+}
+
+/// Returns the deterministic child call key for this event under `parent_key`, delegating to
+/// [[protocol.code_mode.child_call_key]].
+pub fn CodeModeCallEvent.child_call_key(event: CodeModeCallEvent, parent_key: str) -> str {
+    let cid: str = match event {
+        .Start { call_id, .. } => call_id.clone()
+        .End { call_id, .. } => call_id.clone()
+    }
+    protocol.code_mode.child_call_key(parent_key, cid)
+}
+
+/// Observer service receiving [[CodeModeCallEvent]] notifications when `emit_events` is enabled.
+/// Replaces Rust's `Arc<dyn Fn(CodeModeCallEvent) + Send + Sync>`.
+pub service CodeModeCallEventSink {
+    fn emit(event: CodeModeCallEvent)
+}
+
+/// No-op [[CodeModeCallEventSink]] layer that ignores all events.
+pub layer CodeModeCallEventSink.Ignore: CodeModeCallEventSink {
+    fn emit(_event: CodeModeCallEvent) {}
+}
+
+/// Host tool catalog service backing `tools.search`, `tools.call`, and direct `tools.<name>(...)`.
+/// Replaces Rust's `Arc<dyn CodeModeCatalog>` and mid-run `CancellationToken` checks.
+pub service CodeModeCatalog {
+    /// Structured search accepting `{ query, namespace?, limit?, offset?, includeSchema? }`.
+    /// Simple implementations can read the query via [[code_mode_search_query]].
+    fn search_with_options(params: std.json.Value) -> Result<std.json.Value, str>
+    /// Invokes a tool with its JSON arguments.
+    fn call(name: str, arguments: std.json.Value) -> Result<std.json.Value, str>
+    /// Permitted direct tool names. When empty, any `tools.<name>(input)` is forwarded to `call`.
+    /// When non-empty, unknown names fail with a "did you mean" suggestion.
+    fn tool_names() -> Vec<str>
+    /// Returns the sole required string property name for `name` when string shorthand is allowed.
+    fn string_parameter(name: str) -> Option<str>
+    /// Returns `true` when the caller has requested cancellation of the active run.
+    fn is_cancelled() -> bool
+}
+
+/// Options controlling [[execute_code_mode]].
+@derive(Eq, Show)
+pub struct CodeModeOptions {
+    pub limits: CodeModeLimits = CodeModeLimits {},
+    /// When `true`, [[execute_code_mode]] returns [[VmError.Cancelled]] before executing.
+    pub cancelled: bool = false,
+    /// When `true`, emits `Start`/`End` events through [[CodeModeCallEventSink]].
+    pub emit_events: bool = false,
+    /// Optional execution identifier embedded in emitted events (synthesized when empty).
+    pub execution_id: str = "",
+    /// Optional bytecode instruction budget exposed by `psychoscript` 0.10.3.
+    pub max_steps: Option<u64> = .None,
+}
+
+/// Returns [[CodeModeOptions]] populated with defaults.
+pub fn CodeModeOptions.default() -> CodeModeOptions {
+    CodeModeOptions {}
+}
+
+/// Result of a successful [[execute_code_mode]] invocation.
+@derive(Eq, wire.Json)
+pub struct CodeModeExecutionResult {
+    pub value: std.json.Value,
+    pub logs: Vec<str>,
+    pub logs_truncated: bool,
+    pub call_count: u64,
+}
+
+/// Extracts the `"query"` string field from structured search parameters (defaulting to `""`).
+pub fn code_mode_search_query(params: std.json.Value) -> str {
+    match params.get_view("query") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+/// Extracts tool names from a list of [[CodeModeToolInfo]] descriptors.
+pub fn code_mode_tool_names_from(tools: [CodeModeToolInfo]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(tools.len())
+    for tool in tools {
+        out.push(tool.name.clone())
+    }
+    out
+}
+
+/// Looks up `name` in `tools` and returns [[code_mode_string_parameter]] for its `input_schema`.
+pub fn code_mode_string_parameter_from(tools: [CodeModeToolInfo], name: str) -> Option<str> {
+    for tool in tools {
+        if tool.name == name {
+            return code_mode_string_parameter(tool.input_schema)
+        }
+    }
+    .None
+}
+
+/// Returns `true` when `name` appears in [[RESERVED_CODE_MODE_TOOL_NAMES]].
+pub fn is_reserved_code_mode_tool(name: str) -> bool {
+    for reserved in RESERVED_CODE_MODE_TOOL_NAMES {
+        if reserved == name {
+            return true
+        }
+    }
+    false
+}
+
+/// The call expression for a tool: `tools.read`, or `tools["mcp-server.tool"]` when the name is
+/// not a plain ASCII JavaScript identifier.
+pub fn code_mode_tool_expression(name: str) -> str {
+    if cm_is_js_identifier(name) {
+        return "${CM_TOOLS_GLOBAL}.${name}"
+    }
+    let out = std.bytes.Bytes.with_capacity(CM_TOOLS_GLOBAL.len() + name.len() + 4)
+    out.push_str(CM_TOOLS_GLOBAL)
+    out.push_byte('[')
+    std.json.push_str(mut out, name)
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+/// The one required string property of a tool's input schema, when that is its sole required input;
+/// such a tool also accepts that string directly as `tools.<name>("...")`.
+pub fn code_mode_string_parameter(input_schema: std.json.Value) -> Option<str> {
+    let .Some(required) = input_schema.get_view("required") else { return .None }
+    if !required.is_array() || required.len() != 1 {
+        return .None
+    }
+    let .Some(only) = required.at_view(0) else { return .None }
+    let .Some(name) = only.as_str_view() else { return .None }
+    let .Some(props) = input_schema.get_view("properties") else { return .None }
+    let .Some(prop) = props.get_view(name) else { return .None }
+    let .Some(ty) = prop.get_view("type") else { return .None }
+    if ty.as_str_view() is .Some(t) && t == "string" {
+        .Some(name.to_owned())
+    } else {
+        .None
+    }
+}
+
+priv fn cm_is_js_identifier(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let first = name.byte(0)
+    if !(std.text.is_ascii_alpha(first) || first == '_' || first == '$') {
+        return false
+    }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '$') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cm_is_blank_unicode(s: str) -> bool {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let dec = std.text.decode_char(s, i)
+        if !std.text.is_whitespace(dec.c) {
+            return false
+        }
+        i += dec.len
+    }
+    true
+}
+
+priv fn cm_clip_chars(s: str, max_chars: u64) -> str {
+    if max_chars == 0 || s.is_empty() {
+        return ""
+    }
+    let count: u64 = 0
+    let pos: u64 = 0
+    let n = s.len()
+    while pos < n && count < max_chars {
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        count += 1
+    }
+    if pos >= n { s.clone() } else { s[0..pos].clone() }
+}
+
+priv fn cm_squash_alnum_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alnum(b) {
+            out.push_byte(std.text.ascii_lower(b))
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn cm_scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let dec = std.text.decode_char(s, i)
+        let cp: u32 = dec.c
+        out.push(cp)
+        i += dec.len
+    }
+    out
+}
+
+/// Levenshtein edit distance over lowercased Unicode scalars, matching Rust `edit_distance`.
+priv fn cm_edit_distance(a: str, b: str) -> u64 {
+    let al = std.text.lower(a)
+    let bl = std.text.lower(b)
+    let av: Vec<u32> = cm_scalars(al)
+    let bv: Vec<u32> = cm_scalars(bl)
+    let m = av.len()
+    let n = bv.len()
+    let prev: Vec<u64> = Vec.with_capacity<u64>(n + 1)
+    for j in 0..=n { prev.push(j) }
+    let curr: Vec<u64> = Vec.with_capacity<u64>(n + 1)
+    for i in 0..m {
+        curr.clear()
+        curr.push(i + 1)
+        let ca = av[i]
+        for j in 0..n {
+            let cost: u64 = if ca == bv[j] { 0 } else { 1 }
+            let sub = prev[j] + cost
+            let del = prev[j + 1] + 1
+            let ins = curr[j] + 1
+            let best = if sub < del { sub } else { del }
+            curr.push(if ins < best { ins } else { best })
+        }
+        std.mem.swap(mut prev, mut curr)
+    }
+    prev[n]
+}
+
+/// Returns the known tool closest to `name` (exact squashed match, substring, or edit distance).
+priv fn cm_closest_tool(name: str, known: [str]) -> Option<str> {
+    let wanted = cm_squash_alnum_lower(name)
+    let max_dist: u64 = if name.len() / 3 > 3 { name.len() / 3 } else { 3 }
+    let best_idx: Option<u64> = .None
+    let best_score: u64 = std.u64.MAX
+    let best_len: u64 = std.u64.MAX
+    for i in 0..known.len() {
+        let candidate = known[i]
+        let have = cm_squash_alnum_lower(candidate)
+        let score: u64 = if have == wanted {
+            0
+        } else if !wanted.is_empty() && (have.contains(wanted) || wanted.contains(have)) {
+            1
+        } else {
+            let dist = cm_edit_distance(name, candidate)
+            if dist > max_dist {
+                continue
+            }
+            1 + dist
+        }
+        if score < best_score || (score == best_score && candidate.len() < best_len) {
+            best_score = score
+            best_len = candidate.len()
+            best_idx = .Some(i)
+        }
+    }
+    match best_idx {
+        .Some(i) => .Some(known[i].clone())
+        .None => .None
+    }
+}
+
+priv fn cm_unknown_tool_failure(name: str, known: [str]) -> ps.Failure {
+    let msg = match cm_closest_tool(name, known) {
+        .Some(closest) => "Unknown tool '${name}'. Did you mean ${code_mode_tool_expression(closest)}?"
+        .None => "Unknown tool '${name}'."
+    }
+    ps.Failure {
+        kind: "UnknownTool",
+        message: move msg,
+        suggestions: ["Use tools.search(query) to find available tools and their inputs."],
+    }
+}
+
+priv fn cm_empty_object() -> std.json.Value {
+    std.json.Value.Object {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+}
+
+priv fn cm_make_call_envelope(name: str, move arguments: std.json.Value) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push("name")
+    values.push(std.json.Value.Str { value: name.clone() })
+    keys.push("arguments")
+    values.push(move arguments)
+    std.json.Value.Object { keys: move keys, values: move values }
+}
+
+priv fn cm_single_string_object(key: str, text: str) -> std.json.Value {
+    std.json.Value.Object {
+        keys: std.buf.one<str>(key.clone()),
+        values: std.buf.one<std.json.Value>(std.json.Value.Str { value: text.clone() }),
+    }
+}
+
+priv fn cm_arg_str(args: Vec<ps.Value>, idx: u64) -> Option<str> {
+    match args.get_view(idx) {
+        .Some(ps.Value.Str { value, .. }) => .Some(value.clone())
+        .Some(ps.Value.Labeled { value, .. }) => ps.Value.text(value)
+        _ => .None
+    }
+}
+
+priv fn cm_is_search_option_key(key: str) -> bool {
+    match key {
+        "query" | "namespace" | "limit" | "offset" | "includeSchema" => true
+        _ => false
+    }
+}
+
+/// Validates and filters `tools.search` payload tagged as `("s", query)` or `("o", json)`.
+priv fn cm_search_payload(args: Vec<ps.Value>) -> Result<std.json.Value, str> {
+    let kind = cm_arg_str(args, 0) ?? ""
+    if kind == "s" {
+        let .Some(query) = cm_arg_str(args, 1) else {
+            return .Err("tools.search requires a string query")
+        }
+        return .Ok(cm_single_string_object("query", query))
+    }
+    if kind != "o" {
+        return .Err("tools.search requires a string query or an options object with query/namespace")
+    }
+    let .Some(raw) = cm_arg_str(args, 1) else {
+        return .Err("tools.search options must be JSON-serializable")
+    }
+    let parsed = try { std.json.Value.parse(raw)? } catch {
+        std.json.Bad { .. } => return .Err("tools.search options must be JSON-serializable")
+    }
+    let std.json.Value.Object { keys: in_keys, values: in_vals } = parsed else {
+        return .Err("tools.search requires a string query or options object")
+    }
+    let out_keys: buf<str> = std.buf.new<str>()
+    let out_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let seen: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    let n = std.num.min<u64>(in_keys.len(), in_vals.len())
+    for i in 0..n {
+        let k = in_keys[i]
+        if !cm_is_search_option_key(k) { continue }
+        let v = in_vals[i].clone()
+        if seen.get_cloned(k) is .Some(pos) {
+            std.buf.set(mut out_vals, pos, move v)
+        } else {
+            let pos = out_keys.len()
+            seen.insert(k.clone(), pos)
+            out_keys.push(k.clone())
+            out_vals.push(move v)
+        }
+    }
+    let has_query = match seen.get_cloned("query") {
+        .Some(pos) => out_vals[pos].is_str()
+        .None => false
+    }
+    let has_namespace = match seen.get_cloned("namespace") {
+        .Some(pos) => match out_vals[pos].as_str_view() {
+            .Some(ns) => !cm_is_blank_unicode(ns)
+            .None => false
+        }
+        .None => false
+    }
+    if !has_query && !has_namespace {
+        return .Err("tools.search requires a string query or an options object with query/namespace")
+    }
+    if seen.get_cloned("query") is .None {
+        out_keys.push("query")
+        out_vals.push(std.json.Value.Str { value: "*" })
+    }
+    .Ok(std.json.Value.Object { keys: move out_keys, values: move out_vals })
+}
+
+priv fn cm_call_payload(args: Vec<ps.Value>) -> Result<std.json.Value, str> {
+    let .Some(name) = cm_arg_str(args, 0) else {
+        return .Err("tools.call requires a string tool name as its first argument")
+    }
+    let arguments: std.json.Value = match cm_arg_str(args, 1) {
+        .Some(raw) => try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+        .None => std.json.Value.Null
+    }
+    .Ok(cm_make_call_envelope(name, move arguments))
+}
+
+priv fn cm_direct_payload(args: Vec<ps.Value>) -> Result<std.json.Value, str> needs { CodeModeCatalog } {
+    let .Some(name) = cm_arg_str(args, 0) else {
+        return .Err("direct tool call missing tool name")
+    }
+    let kind = cm_arg_str(args, 1) ?? "x"
+    let expression = code_mode_tool_expression(name)
+    if kind == "m" {
+        let count_s = cm_arg_str(args, 2) ?? "0"
+        return .Err("${expression} takes a single input object, e.g. ${expression}({ ... }); got ${count_s} arguments")
+    }
+    if kind == "n" {
+        return .Ok(cm_make_call_envelope(name, cm_empty_object()))
+    }
+    if kind == "s" {
+        let text = cm_arg_str(args, 2) ?? ""
+        match CodeModeCatalog.string_parameter(name) {
+            .Some(param) => return .Ok(cm_make_call_envelope(name, cm_single_string_object(param, text)))
+            .None => return .Err("${expression} takes an input object, e.g. ${expression}({ ... }), not a string")
+        }
+    }
+    if kind == "o" {
+        if cm_arg_str(args, 2) is .Some(raw) {
+            let parsed = try { std.json.Value.parse(raw)? } catch {
+                std.json.Bad { .. } => return .Err("${expression} takes an input object, e.g. ${expression}({ ... })")
+            }
+            if parsed.is_object() {
+                return .Ok(cm_make_call_envelope(name, move parsed))
+            }
+        }
+    }
+    .Err("${expression} takes an input object, e.g. ${expression}({ ... })")
+}
+
+@derive(Copy, Eq)
+priv enum CmOperation {
+    Search,
+    Call,
+}
+
+priv fn cm_op_name(op: CmOperation) -> str {
+    match op {
+        .Search => "search"
+        .Call => "call"
+    }
+}
+
+priv struct CmHostState {
+    direct_tools: Vec<str>,
+    direct_tool_set: std.BTreeMap<str, ()>,
+    limits: CodeModeLimits,
+    execution_id: str,
+    emit_events: bool,
+    call_count: u64,
+    event_seq: u64,
+    transport_bytes: u64,
+    cancelled: bool,
+    fatal: Option<str>,
+    console: BoundedConsoleBuffer,
+}
+
+priv fn cm_program_error(message: str) -> ps.Return {
+    ps.Return.Throw {
+        value: ps.Value.Error { name: "Error", message: message.clone(), stack: "" },
+    }
+}
+
+priv fn cm_set_fatal(st: std.sync.Shared<std.sync.Mutex<CmHostState>>, message: str) -> ps.Return {
+    std.sync.Shared.with_mutex<CmHostState, ()>(st, { mut s =>
+        if s.fatal is .None {
+            s.fatal = .Some(message.clone())
+        }
+        s.cancelled = true
+    })
+    ps.Return.Interrupt
+}
+
+priv fn cm_set_cancelled(st: std.sync.Shared<std.sync.Mutex<CmHostState>>) -> ps.Return {
+    std.sync.Shared.with_mutex<CmHostState, ()>(st, { mut s =>
+        s.cancelled = true
+    })
+    ps.Return.Interrupt
+}
+
+priv enum CmReserve {
+    Proceed { call_id: str, execution_id: str, emit_events: bool, max_transport: u64 },
+    Cancelled,
+    Fatal { message: str },
+}
+
+priv fn cm_dispatch(
+    st: std.sync.Shared<std.sync.Mutex<CmHostState>>,
+    op: CmOperation,
+    payload_res: Result<std.json.Value, str>,
+) -> ps.Return needs { CodeModeCatalog, CodeModeCallEventSink, std.sys.Clock } {
+    let pre_cancelled: bool = std.sync.Shared.with_mutex<CmHostState, bool>(st, { mut s => s.cancelled })
+    if pre_cancelled || CodeModeCatalog.is_cancelled() {
+        return cm_set_cancelled(st)
+    }
+    let payload: std.json.Value = match payload_res {
+        .Ok(v) => v.clone()
+        .Err(msg) => return cm_program_error(msg)
+    }
+    let payload_len = payload.encode().len()
+    let max_arg: u64 = std.sync.Shared.with_mutex<CmHostState, u64>(st, { mut s => s.limits.max_argument_bytes })
+    if payload_len > max_arg {
+        return cm_program_error("code mode tool input exceeds maxArgumentBytes")
+    }
+    let reserved: CmReserve = std.sync.Shared.with_mutex<CmHostState, CmReserve>(st, { mut s =>
+        if s.cancelled {
+            return CmReserve.Cancelled
+        }
+        if s.call_count >= s.limits.max_calls {
+            return CmReserve.Fatal { message: "code mode exceeded maxCalls (${s.limits.max_calls})" }
+        }
+        s.call_count += 1
+        if payload_len > s.limits.max_transport_bytes - s.transport_bytes {
+            return CmReserve.Fatal { message: "code mode exceeded maxTransportBytes" }
+        }
+        s.transport_bytes += payload_len
+        let cid: str = if s.emit_events {
+            s.event_seq += 1
+            "call-${s.event_seq}"
+        } else {
+            ""
+        }
+        CmReserve.Proceed {
+            call_id: move cid,
+            execution_id: s.execution_id.clone(),
+            emit_events: s.emit_events,
+            max_transport: s.limits.max_transport_bytes,
+        }
+    })
+    let (call_id, execution_id, emit_events, max_transport) = match reserved {
+        .Cancelled => return cm_set_cancelled(st)
+        .Fatal { message } => return cm_set_fatal(st, message)
+        .Proceed { call_id, execution_id, emit_events, max_transport } => (
+            call_id.clone(),
+            execution_id.clone(),
+            emit_events,
+            max_transport,
+        )
+    }
+
+    let op_str = cm_op_name(op)
+    let tool_name: str = match op {
+        .Search => "toolSearch"
+        .Call => match payload.get_view("name") {
+            .Some(v) => v.as_str() ?? "unknown"
+            .None => "unknown"
+        }
+    }
+    if emit_events {
+        CodeModeCallEventSink.emit(CodeModeCallEvent.Start {
+            execution_id: execution_id.clone(),
+            call_id: call_id.clone(),
+            operation: op_str.clone(),
+            name: tool_name.clone(),
+            input: payload.clone(),
+        })
+    }
+
+    let started_ns: u64 = if emit_events { std.sys.Clock.now() } else { 0 }
+    let result: Result<std.json.Value, str> = match op {
+        .Search => CodeModeCatalog.search_with_options(payload)
+        .Call => match payload.get_view("arguments") {
+            .Some(v) => CodeModeCatalog.call(tool_name, v)
+            .None => CodeModeCatalog.call(tool_name, std.json.Value.Null)
+        }
+    }
+    let duration_ms: u64 = if emit_events {
+        let ended_ns = std.sys.Clock.now()
+        if ended_ns >= started_ns { (ended_ns - started_ns) / 1_000_000 } else { 0 }
+    } else {
+        0
+    }
+    let post_cancelled = CodeModeCatalog.is_cancelled()
+    match result {
+        .Ok(val) => {
+            let encoded = val.encode()
+            let val_len = encoded.len()
+            let over_transport: bool = std.sync.Shared.with_mutex<CmHostState, bool>(st, { mut s =>
+                if val_len > std.u64.MAX - CM_RESULT_ENVELOPE_BYTES {
+                    return true
+                }
+                let env_len = val_len + CM_RESULT_ENVELOPE_BYTES
+                if env_len > max_transport - s.transport_bytes {
+                    return true
+                }
+                s.transport_bytes += env_len
+                false
+            })
+            if over_transport {
+                let msg = "code mode exceeded maxTransportBytes"
+                if emit_events {
+                    CodeModeCallEventSink.emit(CodeModeCallEvent.End {
+                        execution_id: move execution_id,
+                        call_id: move call_id,
+                        operation: move op_str,
+                        name: move tool_name,
+                        status: "failed",
+                        duration_ms,
+                        output: .None,
+                        error: .Some(msg.clone()),
+                    })
+                }
+                return cm_set_fatal(st, msg)
+            }
+            if emit_events {
+                CodeModeCallEventSink.emit(CodeModeCallEvent.End {
+                    execution_id: move execution_id,
+                    call_id: move call_id,
+                    operation: move op_str,
+                    name: move tool_name,
+                    status: if post_cancelled { "cancelled" } else { "succeeded" },
+                    duration_ms,
+                    output: .Some(val.clone()),
+                    error: .None,
+                })
+            }
+            if post_cancelled {
+                return cm_set_cancelled(st)
+            }
+            ps.Return.Value { value: ps.str(encoded) }
+        }
+        .Err(message) => {
+            let clipped = cm_clip_chars(message, CM_MAX_TOOL_ERROR_CHARS)
+            if emit_events {
+                CodeModeCallEventSink.emit(CodeModeCallEvent.End {
+                    execution_id: move execution_id,
+                    call_id: move call_id,
+                    operation: move op_str,
+                    name: move tool_name,
+                    status: if post_cancelled { "cancelled" } else { "failed" },
+                    duration_ms,
+                    output: .None,
+                    error: .Some(clipped.clone()),
+                })
+            }
+            if post_cancelled {
+                return cm_set_cancelled(st)
+            }
+            cm_program_error(clipped)
+        }
+    }
+}
+
+priv fn cm_release_state(move st: std.sync.Shared<std.sync.Mutex<CmHostState>>) {
+    std.sync.Shared.release_mutex<CmHostState>(move st)
+}
+
+priv layer CmHost(move st: std.sync.Shared<std.sync.Mutex<CmHostState>>): ps.Host needs { CodeModeCatalog, CodeModeCallEventSink, std.sys.Clock } {
+    defer cm_release_state(move st)
+
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        if name == CM_HOST_LOG_FN {
+            let level = cm_arg_str(args, 0) ?? "log"
+            let line: str = match args.get_view(1) {
+                .Some(single) => format_ps_console_arg(single)
+                .None => ""
+            }
+            std.sync.Shared.with_mutex<CmHostState, ()>(st, { mut s =>
+                s.console.push(level, line)
+            })
+            return ps.Return.Value { value: ps.Value.Undefined }
+        }
+        if name == CM_HOST_CALL_FN {
+            return cm_dispatch(st, CmOperation.Call, cm_call_payload(args))
+        }
+        if name == CM_HOST_SEARCH_FN {
+            return cm_dispatch(st, CmOperation.Search, cm_search_payload(args))
+        }
+        if name == CM_HOST_DIRECT_FN {
+            return cm_dispatch(st, CmOperation.Call, cm_direct_payload(args))
+        }
+        ps.Return.Fail { failure: ps.failure("HostFailure", "unknown host function '${name}'") }
+    }
+
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+
+    fn resolve(ns: str, path: Vec<str>) -> ps.Resolved {
+        if ns != CM_TOOLS_GLOBAL {
+            return ps.Resolved.Missing { failure: ps.failure("NotFound", "no resolver registered for namespace '${ns}'") }
+        }
+        if path.len() != 1 {
+            let shown = std.text.join(path, ".")
+            return ps.Resolved.Missing {
+                failure: ps.Failure {
+                    kind: "UnknownTool",
+                    message: "tools.${shown} is not a tool: tools are called as tools.<name>(input).",
+                    suggestions: ["Use tools.search(query) to find available tools and their inputs."],
+                },
+            }
+        }
+        let member = path[0]
+        if member == "call" {
+            return ps.Resolved.Bind { global: CM_BRIDGE_GLOBAL, member: "call", leading: [] }
+        }
+        if member == "search" {
+            return ps.Resolved.Bind { global: CM_BRIDGE_GLOBAL, member: "search", leading: [] }
+        }
+        let missing: Option<ps.Failure> = std.sync.Shared.with_mutex<CmHostState, Option<ps.Failure>>(st, { mut s =>
+            if !s.direct_tools.is_empty() && !s.direct_tool_set.contains(member) {
+                .Some(cm_unknown_tool_failure(member, s.direct_tools.view_of()))
+            } else {
+                .None
+            }
+        })
+        if missing is .Some(failure) {
+            return ps.Resolved.Missing { failure: failure.clone() }
+        }
+        ps.Resolved.Bind {
+            global: CM_BRIDGE_GLOBAL,
+            member: "direct",
+            leading: [ps.str(member)],
+        }
+    }
+
+    fn module(name: str) -> ps.ModuleSource {
+        ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "module '${name}' not found") }
+    }
+
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+}
+
+priv fn cm_tool_keys_json(direct_tools: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str(r#"["call","search""#)
+    for name in direct_tools {
+        if name == "call" || name == "search" { continue }
+        out.push_byte(',')
+        std.json.push_str(mut out, name)
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv const CM_BRIDGE_JS_HEAD: str = r#"(() => {
+  const _stringify = JSON.stringify;
+  const _parse = JSON.parse;
+  const _Error = Error;
+  const _Promise = Promise;
+  const _String = String;
+  const _isArray = Array.isArray;
+  const _create = Object.create;
+  const _defineProperty = Object.defineProperty;
+  const _freeze = Object.freeze;
+  const _origKeys = Object.keys;
+  const _arrSlice = Array.prototype.slice;
+  const _fnCall = Function.prototype.call;
+  const _toolsRef = tools;
+  const _toolCall = __cw_tool_call;
+  const _toolSearch = __cw_tool_search;
+  const _toolDirect = __cw_tool_direct;
+  const _maxDepth = 256;
+"#
+
+priv const CM_BRIDGE_JS_BODY: str = r#"
+  const _isObj = (v) => v !== null && typeof v === "object";
+  const _isThenable = (v) => (v !== null && (typeof v === "object" || typeof v === "function") && typeof v.then === "function");
+  const _hasThenable = (v, depth) => {
+    if (depth > _maxDepth || v === null || (typeof v !== "object" && typeof v !== "function")) return false;
+    if (typeof v.then === "function") return true;
+    if (_isArray(v)) {
+      for (let i = 0; i < v.length; i++) {
+        if (_hasThenable(v[i], depth + 1)) return true;
+      }
+      return false;
+    }
+    const ks = _origKeys(v);
+    for (let i = 0; i < ks.length; i++) {
+      if (_hasThenable(v[ks[i]], depth + 1)) return true;
+    }
+    return false;
+  };
+  const _awaitDeep = async (v, depth) => {
+    if (depth > _maxDepth) throw new _Error("Value exceeds maximum depth.");
+    if (v === null || (typeof v !== "object" && typeof v !== "function")) return v;
+    if (_isThenable(v)) return await _awaitDeep(await v, depth + 1);
+    if (typeof v === "function") return v;
+    if (_isArray(v)) {
+      const out = [];
+      for (let i = 0; i < v.length; i++) {
+        const item = v[i];
+        out[i] = _hasThenable(item, depth + 1) ? await _awaitDeep(item, depth + 1) : item;
+      }
+      return out;
+    }
+    const ks = _origKeys(v);
+    const out = _create(null);
+    for (let i = 0; i < ks.length; i++) {
+      const k = ks[i];
+      const val = v[k];
+      _defineProperty(out, k, {
+        value: _hasThenable(val, depth + 1) ? await _awaitDeep(val, depth + 1) : val,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    return out;
+  };
+  const _safeStringify = (v) => {
+    try {
+      const s = _stringify(v);
+      return typeof s === "string" ? s : null;
+    } catch {
+      return null;
+    }
+  };
+  const _checkArgLen = (s) => {
+    if (s.length > _maxArgBytes) {
+      throw new _Error("code mode tool input exceeds maxArgumentBytes");
+    }
+    return s;
+  };
+  const _callFn = async function call(...args) {
+    let rawName = args.length > 0 ? args[0] : undefined;
+    if (_hasThenable(rawName, 0)) rawName = await _awaitDeep(rawName, 0);
+    if (typeof rawName !== "string") {
+      throw new _Error("tools.call requires a string tool name as its first argument");
+    }
+    let argsJson = "null";
+    if (args.length > 1) {
+      let rawArgs = args[1];
+      if (_hasThenable(rawArgs, 0)) rawArgs = await _awaitDeep(rawArgs, 0);
+      const s = _safeStringify(rawArgs);
+      if (s !== null) argsJson = _checkArgLen(s);
+    }
+    return _parse(_toolCall(_checkArgLen(rawName), argsJson));
+  };
+  const _searchFn = async function search(...args) {
+    if (args.length === 0) {
+      return _parse(_toolSearch("x", ""));
+    }
+    let first = args[0];
+    if (_hasThenable(first, 0)) first = await _awaitDeep(first, 0);
+    if (typeof first === "string") {
+      return _parse(_toolSearch("s", _checkArgLen(first)));
+    }
+    if (_isObj(first) && !_isArray(first)) {
+      const s = _safeStringify(first);
+      if (s === null) {
+        throw new _Error("tools.search options must be JSON-serializable");
+      }
+      return _parse(_toolSearch("o", _checkArgLen(s)));
+    }
+    return _parse(_toolSearch("x", ""));
+  };
+  const _directFn = async function direct(name, ...args) {
+    if (args.length > 1) {
+      return _parse(_toolDirect(name, "m", _String(args.length)));
+    }
+    if (args.length === 0) {
+      return _parse(_toolDirect(name, "n", ""));
+    }
+    let first = args[0];
+    if (_hasThenable(first, 0)) first = await _awaitDeep(first, 0);
+    if (first === undefined || first === null) {
+      return _parse(_toolDirect(name, "n", ""));
+    }
+    if (typeof first === "string") {
+      return _parse(_toolDirect(name, "s", _checkArgLen(first)));
+    }
+    if (_isObj(first) && !_isArray(first)) {
+      const s = _safeStringify(first);
+      if (s !== null) {
+        return _parse(_toolDirect(name, "o", _checkArgLen(s)));
+      }
+    }
+    return _parse(_toolDirect(name, "x", ""));
+  };
+  const _encodeResult = (v) => {
+    const s = _stringify(v === undefined ? null : v);
+    if (typeof s !== "string") {
+      throw new _Error("return value must be JSON data");
+    }
+    if (s.length > _maxOutBytes) {
+      throw new _Error("code mode output exceeds maxOutputBytes");
+    }
+    return s;
+  };
+  const _tick = () => _Promise.resolve();
+  const _wrappedKeys = function keys(o) {
+    return o === _toolsRef ? _fnCall.call(_arrSlice, _toolKeys, 0) : _origKeys(o);
+  };
+  _defineProperty(Object, "keys", { value: _wrappedKeys });
+  _defineProperty(__cw_gt, "tools", {
+    value: _toolsRef,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  const _br = __cw_bridge;
+  const _ro = (value) => ({ value, writable: false, enumerable: false, configurable: false });
+  _defineProperty(_br, "call", _ro(_callFn));
+  _defineProperty(_br, "search", _ro(_searchFn));
+  _defineProperty(_br, "direct", _ro(_directFn));
+  _defineProperty(_br, "encodeResult", _ro(_encodeResult));
+  _defineProperty(_br, "tick", _ro(_tick));
+  _freeze(_br);
+  for (const _h of ["__cw_log", "__cw_tool_call", "__cw_tool_search", "__cw_tool_direct"]) {
+    try { globalThis[_h] = undefined; delete globalThis[_h]; } catch {}
+  }
+})();
+const __cw_run = ((globalThis, console, tools) => {
+  const __cowork_keepalive = undefined;
+  const __cw_log = undefined;
+  const __cw_rand = undefined;
+  const __cw_con = undefined;
+  const __cw_gt = undefined;
+  const __cw_bridge = undefined;
+  const __cw_tool_call = undefined;
+  const __cw_tool_search = undefined;
+  const __cw_tool_direct = undefined;
+  const __cw_run = undefined;
+  const __cw_val = undefined;
+  const __cowork_drain = undefined;
+"#
+
+priv const CM_BRIDGE_JS_TAIL: str = r#"
+  return __cowork_main;
+})(__cw_gt, __cw_con, tools);
+const __cw_val = await __cw_run(tools);
+await __cw_bridge.tick();
+return __cw_bridge.encodeResult(__cw_val);
+"#
+
+priv fn cm_build_program(entry_js: str, direct_tools: [str], limits: CodeModeLimits) -> str {
+    let seal = realm_seal_js(RealmSealOptions {
+        freeze_intrinsics: false,
+        seed_random: false,
+        max_console_line_chars: limits.max_console_line_chars,
+    })
+    let keys_json = cm_tool_keys_json(direct_tools)
+    let out = std.bytes.Bytes.with_capacity(
+        seal.len() + CM_BRIDGE_JS_HEAD.len() + keys_json.len() + CM_BRIDGE_JS_BODY.len() + entry_js.len() + CM_BRIDGE_JS_TAIL.len() + 128,
+    )
+    out.push_str("\"use strict\";\n")
+    out.push_str(seal)
+    out.push_str(CM_BRIDGE_JS_HEAD)
+    out.push_str("  const _toolKeys = ")
+    out.push_str(keys_json)
+    out.push_str(";\n  const _maxArgBytes = ")
+    out.push_u64(limits.max_argument_bytes)
+    out.push_str(";\n  const _maxOutBytes = ")
+    out.push_u64(limits.max_output_bytes)
+    out.push_str(";")
+    out.push_str(CM_BRIDGE_JS_BODY)
+    out.push_str(entry_js)
+    out.push_str(CM_BRIDGE_JS_TAIL)
+    out.into_str_lossy()
+}
+
+priv fn cm_map_error(
+    err: ps.RunError,
+    timeout_ms: u64,
+    slice_ms: Option<u64>,
+    max_memory_bytes: u64,
+    max_steps: Option<u64>,
+) -> VmError {
+    if err.kind == "ParseError" {
+        return VmError.Execution { message: "code mode syntax error: ${err.message}" }
+    }
+    if err.kind == "UnsupportedSyntax" {
+        return VmError.Execution { message: "code mode unsupported syntax: ${err.message}" }
+    }
+    map_run_error(err, timeout_ms, slice_ms, max_memory_bytes, max_steps)
+}
+
+priv fn cm_execution_id(provided: str, code_len: u64) -> str needs { std.sys.Clock } {
+    if !provided.is_empty() {
+        return provided.clone()
+    }
+    let now_ns = std.sys.Clock.now()
+    let wall_ns = std.sys.Clock.wall().ns
+    let digest = js_compile.sha256_hex("cowork-code-mode:${now_ns}:${wall_ns}:${code_len}")
+    digest[0..32].clone()
+}
+
+/// Compiles `code` as a `codeMode` async body via `js_compile.compile_code_mode_function` and runs
+/// it inside a fresh confined `psychoscript` 0.10.3 VM with heap, time, depth, and host-call caps.
+pub fn execute_code_mode(
+    code: str,
+    options: CodeModeOptions,
+) -> CodeModeExecutionResult needs { CodeModeCatalog, CodeModeCallEventSink, std.sys.Clock } fails { VmError } {
+    execute_code_mode_with_compute_limit(code, options, DEFAULT_WALL_CLOCK_TIMEOUT_MS)?
+}
+
+priv fn execute_code_mode_with_compute_limit(
+    code: str,
+    options: CodeModeOptions,
+    compute_limit_ms: u64,
+) -> CodeModeExecutionResult needs { CodeModeCatalog, CodeModeCallEventSink, std.sys.Clock } fails { VmError } {
+    let limits = options.limits.clone()
+    limits.validate()?
+    if code.is_empty() {
+        fail VmError.Execution { message: "code must not be empty" }
+    }
+    if code.len() > limits.max_source_bytes {
+        fail VmError.Execution { message: "code mode source exceeds maxSourceBytes" }
+    }
+    if options.cancelled || CodeModeCatalog.is_cancelled() {
+        fail VmError.Cancelled
+    }
+
+    let entry_js = try { js_compile.compile_code_mode_function(code)? } catch {
+        js_compile.CompileError { message } => fail VmError.Execution { message }
+    }
+
+    // Deduplicate and sort direct tool names deterministically (HashDoS-safe BTreeMap).
+    let raw_names = CodeModeCatalog.tool_names()
+    let name_set: std.BTreeMap<str, ()> = std.BTreeMap.new<str, ()>()
+    for n in raw_names {
+        name_set.insert(n.clone(), ())
+    }
+    let direct_tools = name_set.keys_cloned()
+    let program = cm_build_program(entry_js, direct_tools.view_of(), limits)
+
+    let slice_opt: Option<u64> = if limits.timeout_ms > compute_limit_ms {
+        .Some(compute_limit_ms)
+    } else {
+        .None
+    }
+    let computed = compute_limits(
+        IsolateLimits {
+            max_memory_bytes: limits.max_memory_bytes,
+            max_stack_bytes: limits.max_stack_bytes,
+            wall_clock_timeout_ms: limits.timeout_ms,
+            max_steps: options.max_steps,
+            max_console_logs: limits.max_console_logs,
+            max_console_line_chars: limits.max_console_line_chars,
+            freeze_intrinsics: false,
+        },
+        slice_opt,
+        program.len(),
+    )
+
+    let globals: Vec<ps.Global> = Vec.with_capacity<ps.Global>(STRIPPED_GLOBALS.len() + 7)
+    for name in STRIPPED_GLOBALS {
+        globals.push(ps.Global.Value { name: name.clone(), value: ps.Value.Undefined })
+    }
+    globals.push(ps.Global.Value { name: "console", value: ps.Value.Undefined })
+    globals.push(ps.Global.Value {
+        name: CM_BRIDGE_GLOBAL,
+        value: ps.Value.Object { keys: [], values: [] },
+    })
+    globals.push(ps.Global.HostFn { name: CM_HOST_LOG_FN })
+    globals.push(ps.Global.HostFn { name: CM_HOST_CALL_FN })
+    globals.push(ps.Global.HostFn { name: CM_HOST_SEARCH_FN })
+    globals.push(ps.Global.HostFn { name: CM_HOST_DIRECT_FN })
+    globals.push(ps.Global.Namespace { name: CM_TOOLS_GLOBAL })
+
+    let spec = ps.RunSpec {
+        purpose: ps.Purpose.Program,
+        mode: ps.Mode.World,
+        labels: false,
+        derive_prefixes: [],
+        globals: move globals,
+        bindings: [],
+        limits: computed.ps_limits,
+        std: .None,
+        typescript: false,
+    }
+    let script = ps.Script { name: "code_mode.js", code: move program }
+    let exec_id = cm_execution_id(options.execution_id, code.len())
+    let shared = std.sync.Shared.new_mutex<CmHostState>(CmHostState {
+        direct_tools: move direct_tools,
+        direct_tool_set: move name_set,
+        limits: limits.clone(),
+        execution_id: move exec_id,
+        emit_events: options.emit_events,
+        call_count: 0,
+        event_seq: 0,
+        transport_bytes: 0,
+        cancelled: false,
+        fatal: .None,
+        console: BoundedConsoleBuffer.new(limits.max_console_logs, limits.max_console_line_chars),
+    })
+    let for_host = shared.share()
+    let outcome = provide { CmHost(move for_host), ps.InternalSecrets } {
+        ps.run_pure(spec, script)
+    }
+
+    let fatal: Option<str> = .None
+    let cancelled = false
+    let logs: Vec<str> = []
+    let logs_truncated = false
+    let call_count: u64 = 0
+    std.sync.Shared.with_mutex<CmHostState, ()>(shared, { mut s =>
+        fatal = std.mem.take(mut s.fatal)
+        cancelled = s.cancelled
+        logs = std.mem.take(mut s.console.lines)
+        logs_truncated = s.console.truncated
+        call_count = s.call_count
+    })
+    std.sync.Shared.release_mutex<CmHostState>(move shared)
+
+    if fatal is .Some(msg) {
+        fail VmError.Execution { message: msg.clone() }
+    }
+    if cancelled {
+        fail VmError.Cancelled
+    }
+    let payload: str = match outcome.result {
+        ps.RunResult.Done { value: ps.Value.Str { value, .. } } => value.clone()
+        ps.RunResult.Done { .. } => fail VmError.Execution { message: "invalid JSON return value: expected JSON string" }
+        ps.RunResult.Failed { error } => {
+            fail cm_map_error(error, computed.timeout_ms, computed.slice_ms, limits.max_memory_bytes, computed.max_steps)
+        }
+    }
+    if payload.len() > limits.max_output_bytes {
+        fail VmError.Execution { message: "code mode output exceeds maxOutputBytes" }
+    }
+    let value = try { std.json.Value.parse(payload)? } catch {
+        e => fail VmError.Execution { message: "invalid JSON return value: ${e.format()}" }
+    }
+    CodeModeExecutionResult {
+        value: move value,
+        logs: move logs,
+        logs_truncated,
+        call_count,
+    }
+}

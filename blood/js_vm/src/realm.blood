@@ -1,0 +1,902 @@
+/// Isolated `psychoscript` 0.10.3 evaluation realm, ported from
+/// `crates/cowork-js-vm/src/realm.rs`.
+///
+/// Runs transpiled ES modules synchronously in-process via `ps.run_pure` with
+/// zero OS capabilities (`ps.NoOs`, `ps.NoCodeStore`, `ps.InternalSecrets`),
+/// allowlisted null-prototype `globalThis`, optional intrinsic freezing,
+/// bounded console capture, and `Live` / `WorkflowTraps` / `Seeded` determinism.
+///
+/// Known `psychoscript` 0.10.3 (Blood) vs `0.4.0` (Rust) differences:
+/// - `ps.run_pure` executes synchronously on the caller's thread with no
+///   `execute_async`, detached-thread abort, `ComputeWatchdog`, or mid-run
+///   `CancellationToken` preemption; `VmEvalOptions.cancelled` is checked
+///   before execution begins, while `timeout_ms` and `max_steps` stop bytecode
+///   loops at VM fuel-check boundaries (and a single blocking native built-in
+///   or GC stall cannot be preempted mid-call).
+/// - Unsettled promises (e.g. `await new Promise(() => {})`) fail fast with
+///   `VmError.Execution` ("The program stopped with an unresolved promise.")
+///   because `ps.Host.call` is synchronous (`HOST_FLAG_SYNC`) and cannot hold
+///   an async keepalive future without blocking the VM thread.
+/// - `ps.RunSpec` has no `compile_stack_bytes` or `translate` field;
+///   `IsolateLimits.max_stack_bytes` is retained for API parity and runtime
+///   recursion relies on `psychoscript`'s own call-frame and native-depth guards.
+/// - `ps.RunSpec` has no `clock` or `random` provider hook; `WorkflowTraps` uses
+///   `ps.Mode.Plan`, while `Seeded` wraps `std.sys.Clock` (`wall()` fixed to
+///   `epoch_ms`, `zone_offset()` = 0, `now()` forwarded to the outer monotonic
+///   clock so `timeout_ms` still works) and patches `Math.random` before
+///   freezing to a host-backed `Xorshift64Star` PRNG matching Rust bit-for-bit
+///   (since `psychoscript` 0.10.3's internal `vm_next_rand_u64` is seeded from
+///   `Clock.now()` and uses plain xorshift64 with shifts 13/7/17). Because
+///   `std.time.Timestamp.ns` is `i64` nanoseconds, `epoch_ms` is clamped to
+///   `[-9_223_372_036_854, 9_223_372_036_854]` (roughly years 1677..2262).
+/// - `psychoscript` 0.10.3 adds `Reflect` (including `Reflect.setPrototypeOf`;
+///   `Object.setPrototypeOf` is not registered on `Object`), so `Reflect` is
+///   included in the allowlist and frozen when `freeze_intrinsics` is true.
+///   Optional globals such as `Iterator` and `Float16Array` are added only when
+///   present at runtime.
+/// - `psychoscript` 0.10.3 exposes `ps.Limits.max_steps` (instruction budget),
+///   surfaced as `IsolateLimits.max_steps` and `VmError.StepLimitExceeded`.
+namespace js_vm
+
+/// Default wall-clock interrupt timeout in milliseconds (`30s`).
+pub const DEFAULT_WALL_CLOCK_TIMEOUT_MS: u64 = 30_000
+
+/// Default maximum console lines captured per isolate run.
+pub const DEFAULT_MAX_CONSOLE_LOGS: u64 = 200
+
+/// Default maximum Unicode scalar values per captured console line.
+pub const DEFAULT_MAX_CONSOLE_LINE_CHARS: u64 = 2_000
+
+/// Default maximum source bytes passed to `psychoscript` (`256 KiB`), matching
+/// `ps.diag_limits_default().max_source_bytes`.
+pub const DEFAULT_MAX_SOURCE_BYTES: u64 = 262_144
+
+/// Maximum host/VM value nesting depth accepted by `psychoscript` 0.10.3.
+pub const MAX_VALUE_DEPTH_LIMIT: u64 = 256
+
+/// Defense-in-depth cap on `psychoscript`'s own internal `vm.logs` byte counter.
+priv const DEFAULT_PS_MAX_OUTPUT_BYTES: u64 = 1024 * 1024
+
+/// Maximum `epoch_ms` magnitude that converts to `i64` nanoseconds without overflow.
+priv const MAX_EPOCH_MS_FOR_NS: i64 = 9_223_372_036_854
+
+/// `i64::MAX as f64` (`2^63`), used to match Rust's `f.abs() < (i64::MAX as f64)`.
+priv const I64_MAX_AS_F64: f64 = 9_223_372_036_854_775_808.0
+
+/// Reserved name matching Rust's keepalive global (unused by sync `ps.run_pure`,
+/// shadowed to `undefined` inside isolated wrappers for parity).
+pub const KEEPALIVE_GLOBAL: str = "__cowork_keepalive"
+
+/// Error message thrown on `Date()`, `new Date()`, and `Date.now()` in `WorkflowTraps` mode.
+pub const WORKFLOW_CLOCK_DENY_MESSAGE: str = "Date(), new Date(), and Date.now() are not available in workflow scripts: it would break journal resume. Derive the value from args or the call index instead."
+
+/// Error message thrown on `Math.random()` in `WorkflowTraps` mode.
+pub const WORKFLOW_RANDOM_DENY_MESSAGE: str = "Math.random() is not available in workflow scripts: it would break journal resume. Derive the value from args or the call index instead."
+
+/// Built-in globals exposed by `psychoscript` 0.10.3 that are outside the isolate allowlist.
+pub const STRIPPED_GLOBALS: [str; 12] = [
+    "require",
+    "__ps_module",
+    "URL",
+    "URLSearchParams",
+    "Headers",
+    "Buffer",
+    "TextEncoder",
+    "TextDecoder",
+    "atob",
+    "btoa",
+    "crypto",
+    "structuredClone",
+]
+
+priv const HOST_LOG_FN: str = "__cw_log"
+priv const HOST_RAND_FN: str = "__cw_rand"
+
+/// Failure returned by [[eval_isolated_module]] and VM limit checks.
+@derive(Eq, Show)
+pub enum VmError {
+    OutOfMemory { limit_bytes: u64, detail: str },
+    TimedOut { timeout_ms: u64 },
+    StepLimitExceeded { max_steps: u64, detail: str },
+    Cancelled,
+    Execution { message: str },
+}
+
+/// Human-readable error message matching Rust `VmError`'s `Display` formatting.
+pub fn VmError.message(e: VmError) -> str {
+    match e {
+        .OutOfMemory { limit_bytes, detail } => "isolate out of memory (exceeded ${limit_bytes} byte heap limit): ${detail}",
+        .TimedOut { timeout_ms } => "isolate execution timed out after ${timeout_ms}ms",
+        .StepLimitExceeded { max_steps, detail } => "isolate exceeded ${max_steps} instruction step limit: ${detail}",
+        .Cancelled => "isolate execution cancelled",
+        .Execution { message } => message.clone(),
+    }
+}
+
+/// Clock and RNG policy for an isolated evaluation.
+@derive(Copy, Eq, Show)
+pub enum DeterminismMode {
+    /// Standard monotonic/wall clock and `psychoscript`'s default RNG.
+    Live,
+    /// Workflow determinism traps (`Date()`, `new Date()`, `Date.now()`, `Math.random()` throw).
+    WorkflowTraps,
+    /// Fixed UTC wall clock and deterministic `Xorshift64Star` PRNG for `Math.random()`.
+    Seeded { epoch_ms: i64, rng_seed: u64 },
+}
+
+/// Resource limits applied to a single isolate run.
+@derive(Copy, Eq, Show)
+pub struct IsolateLimits {
+    /// Per-isolate heap cap in bytes (`0` disables `max_heap_bytes`).
+    pub max_memory_bytes: u64 = DEFAULT_ISOLATE_HEAP_LIMIT_BYTES,
+    /// Retained for API parity with Rust; `psychoscript` 0.10.3 has no separate
+    /// compile-stack knob on `ps.RunSpec`.
+    pub max_stack_bytes: u64 = DEFAULT_ISOLATE_MAX_STACK_BYTES,
+    /// Wall-clock timeout in milliseconds (clamped to `>= 1`).
+    pub wall_clock_timeout_ms: u64 = DEFAULT_WALL_CLOCK_TIMEOUT_MS,
+    /// Optional bytecode instruction budget (clamped to `>= 1` when set).
+    pub max_steps: Option<u64> = .None,
+    /// Maximum number of console lines retained.
+    pub max_console_logs: u64 = DEFAULT_MAX_CONSOLE_LOGS,
+    /// Maximum Unicode scalar values kept per console line (excluding `[level] `).
+    pub max_console_line_chars: u64 = DEFAULT_MAX_CONSOLE_LINE_CHARS,
+    /// Whether to `Object.freeze` standard intrinsics and `console` before running user code.
+    pub freeze_intrinsics: bool = true,
+}
+
+/// Returns [[IsolateLimits]] populated with defaults.
+pub fn IsolateLimits.default() -> IsolateLimits {
+    IsolateLimits {}
+}
+
+/// Options controlling [[eval_isolated_module]].
+@derive(Eq, Show)
+pub struct VmEvalOptions {
+    pub limits: IsolateLimits = IsolateLimits {},
+    pub determinism: DeterminismMode = DeterminismMode.Live,
+    /// When `true`, [[eval_isolated_module]] returns [[VmError.Cancelled]] before executing.
+    pub cancelled: bool = false,
+}
+
+/// Returns [[VmEvalOptions]] populated with defaults.
+pub fn VmEvalOptions.default() -> VmEvalOptions {
+    VmEvalOptions {}
+}
+
+/// Result of a successful [[eval_isolated_module]] call.
+pub struct VmEvalResult {
+    pub value: std.json.Value,
+    pub logs: Vec<str>,
+    pub logs_truncated: bool,
+}
+
+/// Bounded line/character buffer for captured `console.*` output.
+@derive(Eq, Show)
+pub struct BoundedConsoleBuffer {
+    pub lines: Vec<str>,
+    pub truncated: bool,
+    pub max_lines: u64,
+    pub max_line_chars: u64,
+}
+
+/// Creates an empty [[BoundedConsoleBuffer]].
+pub fn BoundedConsoleBuffer.new(max_lines: u64, max_line_chars: u64) -> BoundedConsoleBuffer {
+    BoundedConsoleBuffer {
+        lines: [],
+        truncated: false,
+        max_lines,
+        max_line_chars,
+    }
+}
+
+/// Appends one formatted console message, truncating to `max_line_chars` Unicode scalars
+/// and setting `truncated = true` once `max_lines` entries have been stored.
+pub fn BoundedConsoleBuffer.push(mut buf: BoundedConsoleBuffer, level: str, message: str) {
+    if buf.lines.len() >= buf.max_lines {
+        buf.truncated = true
+        return
+    }
+    let clipped = take_chars(message, buf.max_line_chars)
+    if level == "log" {
+        buf.lines.push(move clipped)
+    } else {
+        buf.lines.push("[${level}] ${clipped}")
+    }
+}
+
+/// Returns the prefix of `s` containing at most `max_chars` Unicode scalar values.
+priv fn take_chars(s: str, max_chars: u64) -> str {
+    if max_chars == 0 || s.is_empty() {
+        return ""
+    }
+    let count: u64 = 0
+    let pos: u64 = 0
+    let n = s.len()
+    while pos < n && count < max_chars {
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        count += 1
+    }
+    if pos >= n {
+        s.clone()
+    } else {
+        s[0..pos].clone()
+    }
+}
+
+/// Deterministic `xorshift64*` PRNG matching Rust `cowork_js_vm::realm::Xorshift64Star` bit-for-bit.
+@derive(Copy, Eq, Show)
+pub struct Xorshift64Star {
+    priv state: u64,
+}
+
+/// Seeds a [[Xorshift64Star]] generator, mapping `0` to `0x9E37_79B9_7F4A_7C15`.
+pub fn Xorshift64Star.new(seed: u64) -> Xorshift64Star {
+    let safe_seed: u64 = if seed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { seed }
+    Xorshift64Star { state: safe_seed }
+}
+
+/// Advances the generator and returns the next 64-bit output word.
+@overflow(wrap)
+pub fn Xorshift64Star.next_u64(mut rng: Xorshift64Star) -> u64 {
+    let x: u64 = rng.state
+    x ^= x >> 12u64
+    x ^= x << 25u64
+    x ^= x >> 27u64
+    rng.state = x
+    x * 2_685_821_657_736_338_717u64
+}
+
+/// Advances the generator and returns a uniform `f64` in `[0.0, 1.0)` using the top 53 bits.
+pub fn Xorshift64Star.next_f64(mut rng: Xorshift64Star) -> f64 {
+    let top53: u64 = rng.next_u64() >> 11u64
+    top53.to_f64() / 9_007_199_254_740_992.0
+}
+
+/// Normalized `psychoscript` limits paired with the effective clamped values.
+pub struct ComputedLimits {
+    pub ps_limits: ps.Limits,
+    pub timeout_ms: u64,
+    pub slice_ms: Option<u64>,
+    pub max_steps: Option<u64>,
+}
+
+/// Converts [[IsolateLimits]] into validated [[ps.Limits]], clamping zero timeouts/steps
+/// and dropping `slice_timeout_ms` unless it is strictly less than `timeout_ms`.
+pub fn compute_limits(
+    limits: IsolateLimits,
+    slice_timeout_ms: Option<u64>,
+    source_len: u64,
+) -> ComputedLimits {
+    let timeout_ms: u64 = if limits.wall_clock_timeout_ms == 0 { 1 } else { limits.wall_clock_timeout_ms }
+    let slice_ms: Option<u64> = match slice_timeout_ms {
+        .Some(ms) => {
+            let clamped: u64 = if ms == 0 { 1 } else { ms }
+            if clamped < timeout_ms { .Some(clamped) } else { .None }
+        }
+        .None => .None,
+    }
+    let max_heap_bytes: Option<u64> = if limits.max_memory_bytes > 0 {
+        .Some(limits.max_memory_bytes)
+    } else {
+        .None
+    }
+    let max_steps: Option<u64> = match limits.max_steps {
+        .Some(steps) => .Some(if steps == 0 { 1 } else { steps }),
+        .None => .None,
+    }
+    let min_src: u64 = if source_len > DEFAULT_MAX_SOURCE_BYTES {
+        source_len
+    } else {
+        DEFAULT_MAX_SOURCE_BYTES
+    }
+    let ps_limits = ps.Limits {
+        timeout_ms: .Some(timeout_ms),
+        slice_ms,
+        max_array_length: .None,
+        max_source_bytes: .Some(if min_src == 0 { 1 } else { min_src }),
+        max_value_depth: .Some(MAX_VALUE_DEPTH_LIMIT),
+        max_heap_bytes,
+        max_output_bytes: .Some(DEFAULT_PS_MAX_OUTPUT_BYTES),
+        max_steps,
+    }
+    ComputedLimits { ps_limits, timeout_ms, slice_ms, max_steps }
+}
+
+/// Maps a `psychoscript` [[ps.RunError]] into [[VmError]].
+pub fn map_run_error(
+    err: ps.RunError,
+    timeout_ms: u64,
+    slice_timeout_ms: Option<u64>,
+    max_memory_bytes: u64,
+    max_steps: Option<u64>,
+) -> VmError {
+    if err.kind == "SliceExceeded" {
+        return VmError.TimedOut { timeout_ms: slice_timeout_ms ?? timeout_ms }
+    }
+    if err.kind == "TimeoutExceeded" {
+        return VmError.TimedOut { timeout_ms }
+    }
+    if err.kind == "MemoryLimitExceeded" {
+        return VmError.OutOfMemory { limit_bytes: max_memory_bytes, detail: err.message.clone() }
+    }
+    if err.kind == "StepExceeded" {
+        return VmError.StepLimitExceeded { max_steps: max_steps ?? 0, detail: err.message.clone() }
+    }
+    VmError.Execution { message: err.message.clone() }
+}
+
+/// Formats a finite `f64` matching Rust's integer-collapsing JSON convention.
+priv fn push_f64_json(x: f64, mut out: std.bytes.Bytes) {
+    if !std.f64.is_finite(x) {
+        out.push_str("null")
+        return
+    }
+    if x == 0.0 {
+        out.push_byte('0')
+        return
+    }
+    if x.fract() == 0.0 && x.abs() < I64_MAX_AS_F64 {
+        out.push_i64(x.to_i64())
+        return
+    }
+    out.push_str(std.text.show(x))
+}
+
+priv fn ps_value_is_omitted_in_json(value: ps.Value) -> bool {
+    match value {
+        ps.Value.Undefined | ps.Value.Hole | ps.Value.Function => true,
+        ps.Value.Labeled { value: inner, .. } => ps_value_is_omitted_in_json(inner),
+        _ => false,
+    }
+}
+
+priv fn ps_value_to_json_into(value: ps.Value, mut out: std.bytes.Bytes) -> bool {
+    match value {
+        ps.Value.Undefined | ps.Value.Hole | ps.Value.Function => false,
+        ps.Value.Null => {
+            out.push_str("null")
+            true
+        }
+        ps.Value.Bool { value: b } => {
+            out.push_str(if b { "true" } else { "false" })
+            true
+        }
+        ps.Value.Number { value: n } => {
+            push_f64_json(n, mut out)
+            true
+        }
+        ps.Value.Str { value: s, .. } => {
+            std.json.push_str(mut out, s)
+            true
+        }
+        ps.Value.Labeled { value: inner, .. } => ps_value_to_json_into(inner, mut out),
+        ps.Value.Error { .. } | ps.Value.Map { .. } | ps.Value.Set { .. } => {
+            out.push_str("{}")
+            true
+        }
+        ps.Value.Bytes { data } => {
+            out.push_byte('{')
+            for i in 0..data.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_byte('"')
+                out.push_u64(i)
+                out.push_str("\":")
+                out.push_u64(data[i].to_u64())
+            }
+            out.push_byte('}')
+            true
+        }
+        ps.Value.Array { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                if !ps_value_to_json_into(items[i], mut out) {
+                    out.push_str("null")
+                }
+            }
+            out.push_byte(']')
+            true
+        }
+        ps.Value.Object { keys, values } => {
+            out.push_byte('{')
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let wrote = false
+            for i in 0..n {
+                if ps_value_is_omitted_in_json(values[i]) { continue }
+                if wrote { out.push_byte(',') }
+                std.json.push_str(mut out, keys[i])
+                out.push_byte(':')
+                let _ = ps_value_to_json_into(values[i], mut out)
+                wrote = true
+            }
+            out.push_byte('}')
+            true
+        }
+    }
+}
+
+/// Encodes a [[ps.Value]] as compact JSON, returning `.None` for `undefined`, holes, and functions.
+pub fn ps_value_to_json_str(value: ps.Value) -> Option<str> {
+    if ps_value_is_omitted_in_json(value) {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    if !ps_value_to_json_into(value, mut out) {
+        return .None
+    }
+    try { .Some(out.into_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Formats one `console.*` argument matching Rust `realm::format_console_arg`:
+/// strings verbatim, errors as `Name: message` (or `Name`), other values as JSON or `"undefined"`.
+pub fn format_ps_console_arg(value: ps.Value) -> str {
+    match value {
+        ps.Value.Str { value: text, .. } => text.clone(),
+        ps.Value.Error { name, message, .. } => {
+            let label: str = if name.is_empty() { "Error" } else { name.clone() }
+            if message.is_empty() { label } else { "${label}: ${message}" }
+        }
+        ps.Value.Labeled { value: inner, .. } => format_ps_console_arg(inner),
+        other => ps_value_to_json_str(other) ?? "undefined",
+    }
+}
+
+/// Options controlling the JS realm sealing preamble emitted by [[realm_seal_js]].
+@derive(Copy, Eq, Show)
+pub struct RealmSealOptions {
+    pub freeze_intrinsics: bool = true,
+    pub seed_random: bool = false,
+    pub max_console_line_chars: u64 = DEFAULT_MAX_CONSOLE_LINE_CHARS,
+}
+
+/// Returns JS defining the sealed console wrapper (`const __cw_con`) and null-prototype
+/// allowlisted `globalThis` (`const __cw_gt`), optionally patching `Math.random` to call
+/// `__cw_rand` and optionally freezing JS intrinsics.
+pub fn realm_seal_js(opts: RealmSealOptions) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let js_arg_cap: u64 = if opts.max_console_line_chars > 524_288 {
+        1_048_580
+    } else {
+        opts.max_console_line_chars * 2 + 4
+    }
+    out.push_str("const __cw_con = (() => {\n  const _log = ")
+    out.push_str(HOST_LOG_FN)
+    out.push_str(";\n  const _cap = ")
+    out.push_u64(js_arg_cap)
+    out.push_str(r#";
+  const _slice = String.prototype.slice;
+  const _String = String;
+  const _isFinite = Number.isFinite;
+  const _stringify = JSON.stringify;
+  const _Error = Error;
+  const _errToStr = Error.prototype.toString;
+  const _call = Function.prototype.call;
+  const _clip = (s) => (s.length > _cap ? _call.call(_slice, s, 0, _cap) : s);
+  const _format = (v) => {
+    const t = typeof v;
+    if (t === "string") return _clip(v);
+    if (v === undefined || t === "function" || t === "symbol") return "undefined";
+    if (v === null || t === "boolean") return _String(v);
+    if (t === "number") return _isFinite(v) ? (v === 0 ? "0" : _String(v)) : "null";
+    if (t === "bigint") return "undefined";
+    if (v instanceof _Error) {
+      try {
+        return _clip(_call.call(_errToStr, v));
+      } catch {
+        return "Error";
+      }
+    }
+    try {
+      const s = _stringify(v);
+      return typeof s === "string" ? _clip(s) : "undefined";
+    } catch {
+      return "undefined";
+    }
+  };
+  const _emit = (level, args) => {
+    let line = "";
+    for (let i = 0; i < args.length; i++) {
+      if (i > 0) line += " ";
+      line += _format(args[i]);
+      if (line.length > _cap) {
+        line = _call.call(_slice, line, 0, _cap);
+        break;
+      }
+    }
+    try {
+      _log(level, line);
+    } catch {}
+  };
+  return {
+    log(...a) { _emit("log", a); },
+    info(...a) { _emit("info", a); },
+    warn(...a) { _emit("warn", a); },
+    error(...a) { _emit("error", a); },
+    debug(...a) { _emit("debug", a); },
+  };
+})();
+"#)
+    if opts.seed_random {
+        out.push_str("(() => {\n  const _rng = ")
+        out.push_str(HOST_RAND_FN)
+        out.push_str(";\n  Object.defineProperty(Math, \"random\", {\n    value() { return _rng(); },\n    writable: true,\n    enumerable: false,\n    configurable: true,\n  });\n})();\n")
+    }
+    out.push_str(REALM_SEAL_BODY_JS)
+    if opts.freeze_intrinsics {
+        out.push_str(REALM_SEAL_FREEZE_JS)
+    }
+    out.push_str("})();\n")
+    out.into_str_lossy()
+}
+
+priv const REALM_SEAL_BODY_JS: str = r#"const __cw_gt = Object.create(null);
+(() => {
+  const define = Object.defineProperty;
+  const add = (name, value, writable, configurable) => {
+    define(__cw_gt, name, { value, writable, enumerable: false, configurable });
+  };
+  define(__cw_gt, "globalThis", {
+    get() { return __cw_gt; },
+    enumerable: false,
+    configurable: true,
+  });
+  add("undefined", undefined, false, false);
+  add("NaN", NaN, false, false);
+  add("Infinity", Infinity, false, false);
+  const builtins = {
+    isNaN, isFinite, parseInt, parseFloat,
+    decodeURI, decodeURIComponent, encodeURI, encodeURIComponent,
+    Object, Function, Array, String, Boolean, Number, Math, Date, RegExp,
+    Error, EvalError, RangeError, SyntaxError, ReferenceError, TypeError,
+    URIError, AggregateError, JSON, Promise, Map, Set, WeakMap, WeakSet,
+    Symbol, BigInt, ArrayBuffer, DataView,
+    Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
+    Int32Array, Uint32Array, Float32Array, Float64Array,
+    BigInt64Array, BigUint64Array,
+  };
+  if (typeof Reflect !== "undefined") { builtins.Reflect = Reflect; }
+  if (typeof Iterator !== "undefined") { builtins.Iterator = Iterator; }
+  if (typeof Float16Array !== "undefined") { builtins.Float16Array = Float16Array; }
+  builtins.console = __cw_con;
+  for (const name of Object.keys(builtins)) {
+    add(name, builtins[name], true, true);
+  }
+"#
+
+priv const REALM_SEAL_FREEZE_JS: str = r#"  const freeze = Object.freeze;
+  const targets = [
+    Object, Object.prototype,
+    Function, Function.prototype,
+    Array, Array.prototype,
+    String, String.prototype,
+    Number, Number.prototype,
+    Boolean, Boolean.prototype,
+    RegExp, RegExp.prototype,
+    Date, Date.prototype,
+    Promise, Promise.prototype,
+    Map, Map.prototype,
+    Set, Set.prototype,
+    WeakMap, WeakMap.prototype,
+    WeakSet, WeakSet.prototype,
+    Error, Error.prototype,
+    TypeError, TypeError.prototype,
+    RangeError, RangeError.prototype,
+    SyntaxError, SyntaxError.prototype,
+    ReferenceError, ReferenceError.prototype,
+    URIError, URIError.prototype,
+    EvalError, EvalError.prototype,
+    AggregateError, AggregateError.prototype,
+    ArrayBuffer, ArrayBuffer.prototype,
+    DataView, DataView.prototype,
+    JSON,
+    Math,
+    __cw_con,
+  ];
+  if (typeof Reflect !== "undefined") { targets[targets.length] = Reflect; }
+  for (const item of targets) {
+    if (item && (typeof item === "object" || typeof item === "function")) {
+      try { freeze(item); } catch {}
+    }
+  }
+"#
+
+priv const ISOLATED_EVAL_PREFIX: str = r#"const __cw_stringify = JSON.stringify;
+const __cw_Error = Error;
+const __cw_load = ((globalThis, console) => {
+  const __cowork_keepalive = undefined;
+  const __cw_keep = undefined;
+  const __cw_log = undefined;
+  const __cw_fmt = undefined;
+  const __cw_rand = undefined;
+  const __cw_con = undefined;
+  const __cw_gt = undefined;
+  const __cw_stringify = undefined;
+  const __cw_Error = undefined;
+  const __cw_load = undefined;
+  const __cw_ns = undefined;
+  const __cw_def = undefined;
+  const __cw_out = undefined;
+  const __cw_serialized = undefined;
+"#
+
+priv const ISOLATED_EVAL_SUFFIX: str = r#";
+})(__cw_gt, __cw_con);
+const __cw_ns = await __cw_load();
+const __cw_def = __cw_ns.default;
+const __cw_out = typeof __cw_def === "function" ? await __cw_def() : __cw_def;
+const __cw_serialized = __cw_stringify(__cw_out === undefined ? null : __cw_out);
+if (typeof __cw_serialized !== "string") {
+  throw new __cw_Error("return value must be JSON data");
+}
+return __cw_serialized;
+"#
+
+priv struct RealmHostState {
+    console: BoundedConsoleBuffer,
+    rng: Xorshift64Star,
+    rng_enabled: bool,
+}
+
+priv fn release_realm_state(move st: std.sync.Shared<std.sync.Mutex<RealmHostState>>) {
+    std.sync.Shared.release_mutex<RealmHostState>(move st)
+}
+
+priv layer RealmHost(move st: std.sync.Shared<std.sync.Mutex<RealmHostState>>): ps.Host {
+    defer release_realm_state(move st)
+
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        if name == HOST_LOG_FN {
+            let level: str = match args.get_view(0) {
+                .Some(ps.Value.Str { value, .. }) => value.clone(),
+                _ => "log",
+            }
+            let line: str = match args.get_view(1) {
+                .Some(single) => format_ps_console_arg(single),
+                .None => "",
+            }
+            std.sync.Shared.with_mutex<RealmHostState, ()>(st, { mut s =>
+                s.console.push(level, line)
+            })
+            return ps.Return.Value { value: ps.Value.Undefined }
+        }
+        if name == HOST_RAND_FN {
+            let next: Option<f64> = std.sync.Shared.with_mutex<RealmHostState, Option<f64>>(st, { mut s =>
+                if s.rng_enabled {
+                    .Some(s.rng.next_f64())
+                } else {
+                    .None
+                }
+            })
+            return match next {
+                .Some(v) => ps.Return.Value { value: ps.num(v) },
+                .None => ps.Return.Fail { failure: ps.failure("TypeError", "random generator is not enabled") },
+            }
+        }
+        ps.Return.Fail { failure: ps.failure("HostFailure", "unknown host function '${name}'") }
+    }
+
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn resolve(ns: str, _path: Vec<str>) -> ps.Resolved {
+        ps.Resolved.Missing { failure: ps.failure("NotFound", "no resolver registered for namespace '${ns}'") }
+    }
+    fn module(name: str) -> ps.ModuleSource {
+        ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "module '${name}' not found") }
+    }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+}
+
+/// Wrapping clock layer used by [[DeterminismMode.Seeded]]: pins `wall()` to a fixed UTC
+/// timestamp while forwarding monotonic `now()` and `sleep()` to the outer clock so VM
+/// `timeout_ms` enforcement stays accurate.
+priv layer SeededClock(wall_ns: i64): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: wall_ns } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+priv fn epoch_ms_to_wall_ns(epoch_ms: i64) -> i64 {
+    if epoch_ms > MAX_EPOCH_MS_FOR_NS {
+        return std.i64.MAX
+    }
+    if epoch_ms < -MAX_EPOCH_MS_FOR_NS {
+        return std.i64.MIN
+    }
+    epoch_ms * 1_000_000
+}
+
+/// Configuration for [[run_psychoscript_pure]].
+@derive(Eq, Show)
+pub struct RealmRunConfig {
+    pub limits: IsolateLimits = IsolateLimits {},
+    pub slice_timeout_ms: Option<u64> = .None,
+    pub determinism: DeterminismMode = DeterminismMode.Live,
+    pub cancelled: bool = false,
+}
+
+/// Raw outcome and captured console buffer from [[run_psychoscript_pure]].
+pub struct RealmRunOutput {
+    pub outcome: ps.Outcome,
+    pub logs: Vec<str>,
+    pub logs_truncated: bool,
+    pub timeout_ms: u64,
+    pub slice_ms: Option<u64>,
+    pub max_steps: Option<u64>,
+}
+
+/// Executes a pre-wrapped JavaScript program in a fresh pure `psychoscript` 0.10.3 VM with
+/// stripped globals, bounded console hooks, and configured determinism/limits.
+pub fn run_psychoscript_pure(
+    script_name: str,
+    program: str,
+    config: RealmRunConfig,
+) -> RealmRunOutput needs { std.sys.Clock } fails { VmError } {
+    if config.cancelled {
+        fail VmError.Cancelled
+    }
+    let computed = compute_limits(config.limits, config.slice_timeout_ms, program.len())
+    let globals: Vec<ps.Global> = Vec.with_capacity<ps.Global>(STRIPPED_GLOBALS.len() + 4)
+    for name in STRIPPED_GLOBALS {
+        globals.push(ps.Global.Value { name: name.clone(), value: ps.Value.Undefined })
+    }
+    globals.push(ps.Global.Value { name: "console", value: ps.Value.Undefined })
+    globals.push(ps.Global.HostFn { name: HOST_LOG_FN })
+
+    let mode: ps.Mode = ps.Mode.World
+    let rng_enabled = false
+    let rng_seed: u64 = 0
+    let seeded_wall_ns: Option<i64> = .None
+    match config.determinism {
+        .Live => {}
+        .WorkflowTraps => {
+            mode = ps.Mode.Plan {
+                no_clock: WORKFLOW_CLOCK_DENY_MESSAGE,
+                no_random: WORKFLOW_RANDOM_DENY_MESSAGE,
+            }
+        }
+        .Seeded { epoch_ms, rng_seed: seed } => {
+            rng_enabled = true
+            rng_seed = seed
+            seeded_wall_ns = .Some(epoch_ms_to_wall_ns(epoch_ms))
+            globals.push(ps.Global.HostFn { name: HOST_RAND_FN })
+        }
+    }
+
+    let spec = ps.RunSpec {
+        purpose: ps.Purpose.Program,
+        mode,
+        labels: false,
+        derive_prefixes: [],
+        globals: move globals,
+        bindings: [],
+        limits: computed.ps_limits,
+        std: .None,
+        typescript: false,
+    }
+    let script = ps.Script { name: script_name.clone(), code: program.clone() }
+    let shared = std.sync.Shared.new_mutex<RealmHostState>(RealmHostState {
+        console: BoundedConsoleBuffer.new(
+            config.limits.max_console_logs,
+            config.limits.max_console_line_chars,
+        ),
+        rng: Xorshift64Star.new(rng_seed),
+        rng_enabled,
+    })
+    let for_host = shared.share()
+    let outcome = match seeded_wall_ns {
+        .Some(wall_ns) => provide { RealmHost(move for_host), ps.InternalSecrets, SeededClock(wall_ns) } {
+            ps.run_pure(spec, script)
+        }
+        .None => provide { RealmHost(move for_host), ps.InternalSecrets } {
+            ps.run_pure(spec, script)
+        }
+    }
+    let logs: Vec<str> = []
+    let logs_truncated = false
+    std.sync.Shared.with_mutex<RealmHostState, ()>(shared, { mut s =>
+        logs = std.mem.take(mut s.console.lines)
+        logs_truncated = s.console.truncated
+    })
+    std.sync.Shared.release_mutex<RealmHostState>(move shared)
+    RealmRunOutput {
+        outcome,
+        logs,
+        logs_truncated,
+        timeout_ms: computed.timeout_ms,
+        slice_ms: computed.slice_ms,
+        max_steps: computed.max_steps,
+    }
+}
+
+/// Evaluates an isolated TypeScript/JavaScript ES module exporting `default` (function or value)
+/// inside a fresh `psychoscript` 0.10.3 VM.
+pub fn eval_isolated_module(
+    source: str,
+    options: VmEvalOptions,
+) -> VmEvalResult needs { std.sys.Clock } fails { VmError } {
+    if options.cancelled {
+        fail VmError.Cancelled
+    }
+    let transpiled = try { js_compile.strip_typescript(source, "isolated.ts")? } catch {
+        js_compile.CompileIssues { issues } => {
+            let parts: Vec<str> = []
+            for issue in issues {
+                parts.push("${issue.path}: ${issue.message}")
+            }
+            fail VmError.Execution { message: std.text.join(parts, "; ") }
+        }
+    }
+    let module_fn_js = try {
+        js_compile.lower_es_module_to_function(transpiled, js_compile.ISOLATED_IMPORT_DENY_MESSAGE)?
+    } catch {
+        js_compile.CompileError { message } => fail VmError.Execution { message }
+    }
+
+    let seed_random = options.determinism is DeterminismMode.Seeded { .. }
+    let seal = realm_seal_js(RealmSealOptions {
+        freeze_intrinsics: options.limits.freeze_intrinsics,
+        seed_random,
+        max_console_line_chars: options.limits.max_console_line_chars,
+    })
+    let buf = std.bytes.Bytes.with_capacity(
+        seal.len() + ISOLATED_EVAL_PREFIX.len() + module_fn_js.len() + ISOLATED_EVAL_SUFFIX.len() + 64,
+    )
+    buf.push_str("\"use strict\";\n")
+    buf.push_str(seal)
+    buf.push_str(ISOLATED_EVAL_PREFIX)
+    buf.push_str(module_fn_js)
+    buf.push_str("\n  return ")
+    buf.push_str(js_compile.MODULE_ENTRY_FUNCTION)
+    buf.push_str(ISOLATED_EVAL_SUFFIX)
+    let program = try { buf.into_str()? } catch {
+        std.Malformed { .. } => fail VmError.Execution { message: "generated isolated module was not valid UTF-8" }
+    }
+
+    let output = run_psychoscript_pure(
+        "isolated.ts",
+        program,
+        RealmRunConfig {
+            limits: options.limits,
+            slice_timeout_ms: .None,
+            determinism: options.determinism,
+            cancelled: options.cancelled,
+        },
+    )?
+
+    let value = parse_json_envelope(
+        output.outcome,
+        output.timeout_ms,
+        output.slice_ms,
+        options.limits.max_memory_bytes,
+        output.max_steps,
+        "invalid JSON return value",
+    )?
+    VmEvalResult {
+        value,
+        logs: output.logs,
+        logs_truncated: output.logs_truncated,
+    }
+}
+
+/// Extracts and parses the JSON-string envelope returned by a sealed wrapper script.
+pub fn parse_json_envelope(
+    outcome: ps.Outcome,
+    timeout_ms: u64,
+    slice_timeout_ms: Option<u64>,
+    max_memory_bytes: u64,
+    max_steps: Option<u64>,
+    error_prefix: str,
+) -> std.json.Value fails { VmError } {
+    let payload: str = match outcome.result {
+        ps.RunResult.Done { value: ps.Value.Str { value, .. } } => value.clone(),
+        ps.RunResult.Done { .. } => fail VmError.Execution { message: "${error_prefix}: expected JSON string" },
+        ps.RunResult.Failed { error } => {
+            fail map_run_error(error, timeout_ms, slice_timeout_ms, max_memory_bytes, max_steps)
+        }
+    }
+    try { std.json.Value.parse(payload)? } catch {
+        e => fail VmError.Execution { message: "${error_prefix}: ${e.format()}" }
+    }
+}

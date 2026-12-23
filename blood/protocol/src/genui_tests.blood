@@ -1,0 +1,443 @@
+namespace protocol.genui
+
+fn repaired_json(src: str) -> str {
+    match repair_partial_json(src) {
+        .Some(v) => v.encode()
+        .None => "<none>"
+    }
+}
+
+fn tree_err(node: UiNode) -> str {
+    try { validate_tree(node)?; "" } catch {
+        wire.Invalid { path, expected } => "${path}: ${expected}"
+    }
+}
+
+fn state_err(state: UiStateSnapshot) -> str {
+    try { validate_state(state)?; "" } catch {
+        wire.Invalid { path, expected } => "${path}: ${expected}"
+    }
+}
+
+fn parse_err<T: wire.Json>(raw: str) -> str {
+    try { let _ = wire.parse<T>(raw)?; "" } catch {
+        wire.Invalid { path, expected } => "${path}: ${expected}"
+        std.json.Bad { .. } => "bad json"
+    }
+}
+
+test "repair_partial_json streams objects and drops incomplete tail entries" {
+    assert repaired_json("{") == "{}"
+    assert repaired_json(r#"{"ty"#) == "{}"
+    assert repaired_json(r#"{"type":"card","title":"Hel"#) == r#"{"type":"card","title":"Hel"}"#
+    assert repaired_json(r#"{"type":"card","title":"Hi","bo"#) == r#"{"type":"card","title":"Hi"}"#
+    assert repaired_json(r#"{"type":"card","title":"Hi","body":"#) == r#"{"type":"card","title":"Hi"}"#
+    assert repaired_json(r#"{"type":"stats","items":[{"label":"P95","value":182},{"lab"#)
+        == r#"{"type":"stats","items":[{"label":"P95","value":182},{}]}"#
+    assert repaired_json("{\"type\":\"card\",\"title\":\"escaped \\")
+        == r#"{"type":"card","title":"escaped "}"#
+    assert repaired_json(r#"{"type":"card","title":"uni \u00"#)
+        == r#"{"type":"card","title":"uni "}"#
+    assert repaired_json(r#"{"type":"card","ok":tr"#) == r#"{"type":"card"}"#
+    assert repaired_json("<Card />") == "<none>"
+}
+
+test "repair_partial_json handles escapes, surrogates, closed errors, and size limit" {
+    // Leading whitespace and already-complete objects (including trailing whitespace).
+    assert repaired_json("  \n\t{\"a\":1}\n ") == r#"{"a":1}"#
+    assert repaired_json("   ") == "<none>"
+    assert repaired_json("[1,2]") == "<none>"
+
+    // Escaped trailing backslash and escaped backslash before literal `u0` stay intact.
+    assert repaired_json("{\"a\":\"\\\\") == r#"{"a":"\\"}"#
+    assert repaired_json(r#"{"a":"path\\u0"#) == r#"{"a":"path\\u0"}"#
+    assert repaired_json(r#"{"a":"path\\\u0"#) == r#"{"a":"path\\"}"#
+    assert repaired_json(r#"{"a":"uni \u"#) == r#"{"a":"uni "}"#
+    assert repaired_json(r#"{"a":"ok \u0041"#) == r#"{"a":"ok A"}"#
+
+    // Split UTF-16 surrogate pairs keep the prefix instead of dropping the whole field.
+    assert repaired_json(r#"{"a":"hi \uD83D"#) == r#"{"a":"hi "}"#
+    assert repaired_json(r#"{"a":"hi \uD83D\"#) == r#"{"a":"hi "}"#
+    assert repaired_json(r#"{"a":"hi \uD83D\uDE"#) == r#"{"a":"hi "}"#
+    assert repaired_json(r#"{"a":"\\uD83D"#) == r#"{"a":"\\uD83D"}"#
+    let full_emoji = repair_partial_json(r#"{"a":"hi \uD83D\uDE00"#)
+    assert full_emoji is .Some(v) && v.get_view("a") == .Some(std.json.Value.Str { value: "hi 😀" })
+
+    // Multi-byte UTF-8, trailing comma, whitespace before colon, escaped key quote, partials, nested.
+    assert repaired_json(r#"{"a":"café","b":"日本語"#) == r#"{"a":"café","b":"日本語"}"#
+    assert repaired_json(r#"{"items":[1,2,"#) == r#"{"items":[1,2]}"#
+    assert repaired_json(r#"{"items":[true, fals"#) == r#"{"items":[true]}"#
+    assert repaired_json(r#"{"items":[fals"#) == r#"{"items":[]}"#
+    assert repaired_json(r#"{"a":1,"k\"1" :"#) == r#"{"a":1}"#
+    assert repaired_json(r#"{"a":1,"n":12."#) == r#"{"a":1}"#
+    assert repaired_json(r#"{"a":1,"n":1e+"#) == r#"{"a":1}"#
+    assert repaired_json(r#"{"nested":{"a":"#) == r#"{"nested":{}}"#
+    assert repaired_json(r#"{"a":"1,2"#) == r#"{"a":"1,2"}"#
+
+    // Mismatched delimiters and already-closed invalid or trailing-token objects are rejected.
+    assert repaired_json(r#"{"a":[1}"#) == "<none>"
+    assert repaired_json(r#"{"a":1}]"#) == "<none>"
+    assert repaired_json(r#"{} garbage"#) == "<none>"
+    assert repaired_json(r#"{} , {"b":2"#) == "<none>"
+    assert repaired_json("{a: 1}") == "<none>"
+
+    // Source byte cap (exact MAX_GENUI_SOURCE_BYTES passes; +1 fails).
+    let exact_inner = std.text.repeat("x", MAX_GENUI_SOURCE_BYTES - 6)
+    let exact = "{\"a\":\"${exact_inner}"
+    assert exact.len() == MAX_GENUI_SOURCE_BYTES
+    assert repair_partial_json(exact) is .Some(_)
+    let over = "{\"a\":\"${exact_inner}x"
+    assert over.len() == MAX_GENUI_SOURCE_BYTES + 1
+    assert repair_partial_json(over) is .None
+}
+
+test "validate_tree enforces depth, nodes, tags, handlers, svgs, and prop limits" {
+    let ok = UiNode.Element {
+        tag: "Card",
+        key: "0",
+        children: [UiNode.Text { text: "hi" }],
+    }
+    assert tree_err(ok) == ""
+
+    let bad_tag = UiNode.Element { tag: "<script>" }
+    assert tree_err(bad_tag).starts_with(".tag: ")
+
+    let empty_tag = UiNode.Element { tag: "" }
+    assert tree_err(empty_tag).starts_with(".tag: ")
+
+    let long_tag = UiNode.Element { tag: std.text.repeat("a", 65) }
+    assert tree_err(long_tag).starts_with(".tag: ")
+
+    let dotted_tag = UiNode.Element { tag: "My_Widget-2.Item" }
+    assert tree_err(dotted_tag) == ""
+
+    // Depth 24 succeeds; depth 25 fails.
+    let at_limit = UiNode.Text { text: "leaf" }
+    for _ in 0..MAX_GENUI_DEPTH {
+        at_limit = UiNode.Element { tag: "Stack", children: [at_limit] }
+    }
+    assert tree_err(at_limit) == ""
+
+    let too_deep = UiNode.Element { tag: "Stack", children: [at_limit] }
+    assert tree_err(too_deep).contains("24 levels")
+
+    // Node count 512 succeeds; 513 fails.
+    let kids: Vec<UiNode> = []
+    for _ in 0..(MAX_GENUI_NODES - 1) {
+        kids.push(UiNode.Text { text: "" })
+    }
+    assert tree_err(UiNode.Fragment { children: kids.clone() }) == ""
+    kids.push(UiNode.Text { text: "" })
+    assert tree_err(UiNode.Fragment { children: kids }).starts_with(".children[511]: ")
+
+    // Text leaf byte cap.
+    assert tree_err(UiNode.Text { text: std.text.repeat("a", MAX_GENUI_TEXT_BYTES) }) == ""
+    assert tree_err(UiNode.Text { text: std.text.repeat("a", MAX_GENUI_TEXT_BYTES + 1) }).starts_with(".text: ")
+
+    // Key bounds and C0/C1 control characters.
+    assert tree_err(UiNode.Element { tag: "Box", key: std.text.repeat("k", 256) }) == ""
+    assert tree_err(UiNode.Element { tag: "Box", key: std.text.repeat("k", 257) }).starts_with(".key: ")
+    assert tree_err(UiNode.Element { tag: "Box", key: "ok\nbad" }).starts_with(".key: ")
+    let c1_key = "ok"
+    std.text.push_scalar(mut c1_key, 0x85)
+    assert tree_err(UiNode.Element { tag: "Box", key: c1_key }).starts_with(".key: ")
+
+    // Handler validation (including empty/control event names and total handler count).
+    let bad_ev_empty: Map<str, str> = Map.new()
+    bad_ev_empty.insert("", "0:onClick")
+    assert tree_err(UiNode.Element { tag: "Button", handlers: bad_ev_empty }).starts_with(".handlers.: ")
+
+    let bad_ev_ctrl: Map<str, str> = Map.new()
+    bad_ev_ctrl.insert("on\tClick", "0:onClick")
+    assert tree_err(UiNode.Element { tag: "Button", handlers: bad_ev_ctrl }).contains("event name")
+
+    let bad_hid: Map<str, str> = Map.new()
+    bad_hid.insert("onClick", "")
+    assert tree_err(UiNode.Element { tag: "Button", handlers: bad_hid }).starts_with(".handlers.onClick: ")
+
+    let many_handlers: Map<str, str> = Map.new()
+    for i in 0..MAX_GENUI_HANDLERS {
+        many_handlers.insert("e${i}", "h${i}")
+    }
+    assert tree_err(UiNode.Element { tag: "Button", handlers: many_handlers.clone() }) == ""
+    let extra_h: Map<str, str> = Map.new()
+    extra_h.insert("over", "h_over")
+    let over_handlers = UiNode.Fragment {
+        children: [
+            UiNode.Element { tag: "Button", handlers: many_handlers },
+            UiNode.Element { tag: "Button", handlers: extra_h },
+        ],
+    }
+    assert tree_err(over_handlers).starts_with(".children[1].handlers: ")
+
+    // SVG count and 64 KiB markup allowance (for both `Svg` and lowercase `svg`).
+    let svg_props: Map<str, std.json.Value> = Map.new()
+    svg_props.insert("markup", std.json.Value.Str { value: std.text.repeat("s", 65_536) })
+    assert tree_err(UiNode.Element { tag: "svg", props: svg_props.clone() }) == ""
+    assert tree_err(UiNode.Element { tag: "Card", props: svg_props }).starts_with(".props.markup: ")
+
+    let big_svg_props: Map<str, std.json.Value> = Map.new()
+    big_svg_props.insert("markup", std.json.Value.Str { value: std.text.repeat("s", 65_537) })
+    assert tree_err(UiNode.Element { tag: "Svg", props: big_svg_props }).starts_with(".props.markup: ")
+
+    let svgs: Vec<UiNode> = []
+    for _ in 0..MAX_GENUI_SVGS {
+        svgs.push(UiNode.Element { tag: "svg" })
+    }
+    assert tree_err(UiNode.Fragment { children: svgs.clone() }) == ""
+    svgs.push(UiNode.Element { tag: "Svg" })
+    assert tree_err(UiNode.Fragment { children: svgs }).starts_with(".children[16]: ")
+
+    // Prop count and key bounds.
+    let many_props: Map<str, std.json.Value> = Map.new()
+    for i in 0..64 {
+        many_props.insert("p${i}", std.json.Value.Null)
+    }
+    assert tree_err(UiNode.Element { tag: "Card", props: many_props.clone() }) == ""
+    many_props.insert("p64", std.json.Value.Null)
+    assert tree_err(UiNode.Element { tag: "Card", props: many_props }).starts_with(".props: ")
+}
+
+test "validate_state enforces hook count, slot keys, and serialized byte budget" {
+    assert state_err(UiStateSnapshot.new()) == ""
+
+    let empty_key = UiStateSnapshot.new()
+    empty_key.insert("", std.json.Value.from_u64(1))
+    assert state_err(empty_key).starts_with(".: ")
+
+    let ctrl_key = UiStateSnapshot.new()
+    ctrl_key.insert("0\n0", std.json.Value.from_u64(1))
+    assert state_err(ctrl_key).contains("slot key")
+
+    let full = UiStateSnapshot.new()
+    for i in 0..MAX_GENUI_HOOKS {
+        full.insert("k${i}", std.json.Value.from_u64(i))
+    }
+    assert state_err(full) == ""
+    full.insert("over", std.json.Value.from_u64(0))
+    assert state_err(full).contains("128 hook slots")
+
+    let big = UiStateSnapshot.new()
+    // `{"a":"` (6) + payload + `"}` (2) = 8 + payload.
+    big.insert("a", std.json.Value.Str { value: std.text.repeat("z", MAX_GENUI_STATE_BYTES - 8) })
+    assert state_err(big) == ""
+    big.insert("a", std.json.Value.Str { value: std.text.repeat("z", MAX_GENUI_STATE_BYTES - 7) })
+    assert state_err(big).contains("16384")
+}
+
+test "canonical_tag normalizes aliases and leaves unknown tags intact" {
+    let pairs: Vec<(str, str)> = [
+        ("VStack", "Stack"),
+        ("div", "Stack"),
+        ("form", "Stack"),
+        ("HStack", "Row"),
+        ("Panel", "Well"),
+        ("hr", "Divider"),
+        ("Arrow", "Connector"),
+        ("h3", "Heading"),
+        ("SectionTitle", "SectionHeader"),
+        ("code", "Text"),
+        ("Formula", "Math"),
+        ("Math", "Math"),
+        ("Pill", "Badge"),
+        ("Status", "StatusDot"),
+        ("Shortcut", "Kbd"),
+        ("Metric", "Stat"),
+        ("Banner", "Callout"),
+        ("Empty", "EmptyState"),
+        ("KV", "KeyValue"),
+        ("Meter", "Progress"),
+        ("RadialProgress", "Gauge"),
+        ("Pie", "Donut"),
+        ("MiniChart", "Sparkline"),
+        ("DataTable", "Table"),
+        ("Pre", "CodeBlock"),
+        ("Shell", "Terminal"),
+        ("Wizard", "Steps"),
+        ("FileTree", "Tree"),
+        ("Diagram", "Mermaid"),
+        ("svg", "Svg"),
+        ("img", "Image"),
+        ("QR", "QrCode"),
+        ("a", "Link"),
+        ("Loader", "Spinner"),
+        ("button", "Button"),
+        ("Toggle", "Switch"),
+        ("Range", "RangeSlider"),
+        ("Radios", "RadioGroup"),
+        ("Dropdown", "Select"),
+        ("FilterChips", "Chips"),
+        ("Stars", "Rating"),
+        ("DateField", "DatePicker"),
+        ("TextInput", "Input"),
+        ("MultilineInput", "TextArea"),
+        ("Details", "Disclosure"),
+        ("CustomWidget", "CustomWidget"),
+    ]
+    let failures: Vec<str> = []
+    for i in 0..pairs.len() {
+        let (raw, want) = pairs[i]
+        let got = canonical_tag(raw)
+        if got != want {
+            failures.push("${raw}: got ${got}, want ${want}")
+        }
+    }
+    assert std.text.join(failures, "; ") == ""
+}
+
+test "wire.Json round-trips UiTheme, UiEvent, CompiledUiProgram, UiNode, and UiEvalResult" {
+    let light = UiTheme.light_default()
+    assert light == std.Default.default()
+    assert !light.dark
+    assert light.accent_soft == "#f7e7dd"
+    assert light.chart.len() == 6
+    let light_json = wire.encode<UiTheme>(light)
+    assert light_json.contains(r##""accentSoft":"#f7e7dd""##)
+    assert wire.parse<UiTheme>(light_json)? == light
+
+    let dark = UiTheme.dark_default()
+    assert dark.dark
+    assert wire.parse<UiTheme>(wire.encode<UiTheme>(dark))? == dark
+
+    let short_chart = light_json.replace(",\"#64748b\"]", "]")
+    assert short_chart != light_json
+    assert parse_err<UiTheme>(short_chart) == ".chart: a list of at least 6 items"
+    let long_chart = light_json.replace(",\"#64748b\"]", ",\"#64748b\",\"#000000\"]")
+    assert parse_err<UiTheme>(long_chart) == ".chart: a list of at most 6 items"
+
+    // CompiledUiProgram matches js_compile wire contract (camelCase `sourceHash`).
+    let prog = CompiledUiProgram { code: "function __CoworkGenUi() {}", source_hash: "abc", complete: true }
+    let prog_json = wire.encode<CompiledUiProgram>(prog)
+    assert prog_json == r#"{"code":"function __CoworkGenUi() {}","sourceHash":"abc","complete":true}"#
+    assert wire.parse<CompiledUiProgram>(prog_json)? == prog
+    assert parse_err<CompiledUiProgram>(r#"{"code":"","sourceHash":"","complete":false,"extra":1}"#).starts_with(".extra: ")
+
+    // UiEvent defaults omitted payload to null.
+    let ev_default = wire.parse<UiEvent>(r#"{"handler":"0:onClick"}"#)?
+    assert ev_default == UiEvent { handler: "0:onClick", payload: std.json.Value.Null }
+    assert wire.encode<UiEvent>(ev_default) == r#"{"handler":"0:onClick","payload":null}"#
+    let ev_val = wire.parse<UiEvent>(r#"{"handler":"0:onChange","payload":"hi"}"#)?
+    assert wire.encode<UiEvent>(ev_val) == r#"{"handler":"0:onChange","payload":"hi"}"#
+
+    // UiNode defaults omitted key, props, handlers, and children; encodes handlers sorted.
+    let min_elem = wire.parse<UiNode>(r#"{"kind":"element","tag":"Card"}"#)?
+    assert min_elem == UiNode.Element { tag: "Card" }
+    let min_frag = wire.parse<UiNode>(r#"{"kind":"fragment"}"#)?
+    assert min_frag == UiNode.Fragment {}
+    let handlers: Map<str, str> = Map.new()
+    handlers.insert("onSubmit", "0:onSubmit")
+    handlers.insert("onClick", "0:onClick")
+    let props: Map<str, std.json.Value> = Map.new()
+    props.insert("title", std.json.Value.Str { value: "Hi" })
+    let elem = UiNode.Element {
+        tag: "Card",
+        key: "0",
+        props,
+        handlers,
+        children: [UiNode.Text { text: "body" }],
+    }
+    let elem_json = wire.encode<UiNode>(elem)
+    assert elem_json == r#"{"kind":"element","tag":"Card","key":"0","props":{"title":"Hi"},"handlers":{"onClick":"0:onClick","onSubmit":"0:onSubmit"},"children":[{"kind":"text","text":"body"}]}"#
+    assert wire.parse<UiNode>(elem_json)? == elem
+    assert parse_err<UiNode>(r#"{"kind":"element","tag":"Card","children":null}"#).starts_with(".children: ")
+    assert parse_err<UiNode>(r#"{"kind":"bogus"}"#).starts_with(".kind: ")
+    assert parse_err<UiNode>(r#"{"kind":"text","text":"hi","extra":1}"#).starts_with(".extra: ")
+
+    // Recursive schemas terminate without stack overflow and use self-contained `$id`/`$ref`.
+    let node_schema_json = wire.schema<UiNode>().encode()
+    assert node_schema_json.contains(r#""$id":"urn:cowork:genui:UiNode""#)
+    assert node_schema_json.contains(r##""$ref":"#""##)
+    let eval_schema_json = wire.schema<UiEvalResult>().encode()
+    assert eval_schema_json.contains(r#""tree":{"$id":"urn:cowork:genui:UiNode""#)
+
+    // UiEvalResult and UiStateSnapshot serialize state flat with sorted keys and default `{}`.
+    let res_min = wire.parse<UiEvalResult>(r#"{"tree":{"kind":"fragment"}}"#)?
+    assert res_min.state.is_empty()
+    let s1 = UiStateSnapshot.new()
+    s1.insert("b", std.json.Value.from_u64(2))
+    s1.insert("a", std.json.Value.from_u64(1))
+    let s2 = UiStateSnapshot.new()
+    s2.insert("a", std.json.Value.from_u64(1))
+    s2.insert("b", std.json.Value.from_u64(2))
+    assert s1 == s2
+    assert wire.encode<UiStateSnapshot>(s1) == r#"{"a":1,"b":2}"#
+    let eval = UiEvalResult { tree: UiNode.Text { text: "ok" }, state: s1 }
+    assert wire.encode<UiEvalResult>(eval) == r#"{"tree":{"kind":"text","text":"ok"},"state":{"a":1,"b":2}}"#
+    assert wire.parse<UiEvalResult>(wire.encode<UiEvalResult>(eval))? == eval
+}
+
+test "constants, snapshot helpers, validation bounds, and decode guards match contract" {
+    assert MAX_GENUI_SOURCE_BYTES == 32_768
+    assert MAX_GENUI_STATE_BYTES == 16_384
+    assert MAX_GENUI_OUTPUT_BYTES == 196_608
+    assert MAX_GENUI_NODES == 512
+    assert MAX_GENUI_DEPTH == 24
+    assert MAX_GENUI_HANDLERS == 256
+    assert MAX_GENUI_HOOKS == 128
+    assert MAX_GENUI_TEXT_BYTES == 16_384
+    assert MAX_GENUI_SVGS == 16
+
+    // UiStateSnapshot helper methods and order-preserving remove.
+    let raw: Map<str, std.json.Value> = Map.new()
+    raw.insert("first", std.json.Value.from_u64(1))
+    raw.insert("second", std.json.Value.from_u64(2))
+    raw.insert("third", std.json.Value.from_u64(3))
+    let snap = UiStateSnapshot.from_map(move raw)
+    assert snap.len() == 3 && !snap.is_empty()
+    assert snap.contains("second") && !snap.contains("missing")
+    assert snap.get_view("first") == .Some(std.json.Value.from_u64(1))
+    assert snap.get_cloned("second") == .Some(std.json.Value.from_u64(2))
+    assert snap.values_view().len() == 3
+    assert snap.remove("first") == .Some(std.json.Value.from_u64(1))
+    assert snap.keys_view().len() == 2 && snap.keys_view()[0] == "second" && snap.keys_view()[1] == "third"
+    snap.validate()?
+    snap.clear()
+    assert snap == std.Default.default()
+
+    // UiNode.validate method and remaining length/control bounds.
+    UiNode.Text { text: "ok" }.validate()?
+    let long_ev: Map<str, str> = Map.new()
+    long_ev.insert(std.text.repeat("e", 49), "h")
+    assert tree_err(UiNode.Element { tag: "Button", handlers: long_ev }).contains("event name")
+    let long_hid: Map<str, str> = Map.new()
+    long_hid.insert("onClick", std.text.repeat("h", 257))
+    assert tree_err(UiNode.Element { tag: "Button", handlers: long_hid }).contains("handler ID")
+    let ctrl_hid: Map<str, str> = Map.new()
+    ctrl_hid.insert("onClick", "0\r0")
+    assert tree_err(UiNode.Element { tag: "Button", handlers: ctrl_hid }).contains("handler ID")
+    let long_prop: Map<str, std.json.Value> = Map.new()
+    long_prop.insert(std.text.repeat("p", 65), std.json.Value.Null)
+    assert tree_err(UiNode.Element { tag: "Card", props: long_prop }).contains("prop name")
+    let ctrl_prop: Map<str, std.json.Value> = Map.new()
+    ctrl_prop.insert("bad\nprop", std.json.Value.Null)
+    assert tree_err(UiNode.Element { tag: "Card", props: ctrl_prop }).contains("prop name")
+    let state_key_256 = UiStateSnapshot.new()
+    state_key_256.insert(std.text.repeat("k", 256), std.json.Value.Null)
+    assert state_err(state_key_256) == ""
+    let state_key_257 = UiStateSnapshot.new()
+    state_key_257.insert(std.text.repeat("k", 257), std.json.Value.Null)
+    assert state_err(state_key_257).contains("slot key")
+
+    // Defaulted fields reject null and nested decode paths stay accurate.
+    assert parse_err<UiNode>(r#"{"kind":"element","tag":"Card","key":null}"#).starts_with(".key: ")
+    assert parse_err<UiNode>(r#"{"kind":"element","tag":"Card","props":null}"#).starts_with(".props: ")
+    assert parse_err<UiNode>(r#"{"kind":"element","tag":"Card","handlers":null}"#).starts_with(".handlers: ")
+    assert parse_err<UiNode>(r#"{"kind":"element","tag":"Button","handlers":{"onClick":1}}"#).starts_with(".handlers.onClick: ")
+    assert parse_err<UiNode>(r#"{"kind":"fragment","children":[{"kind":"element"}]}"#).starts_with(".children[0].tag: ")
+    assert parse_err<UiEvalResult>(r#"{"tree":{"kind":"fragment"},"state":null}"#).starts_with(".state: ")
+
+    // Hand-built deeply nested std.json.Value hits MAX_DECODE_DEPTH instead of overflowing.
+    let deep_val = std.json.Value.parse(r#"{"kind":"text","text":"x"}"#)?
+    for _ in 0..129 {
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        items.push(deep_val)
+        let o = std.json.object()
+        o.push("kind", std.json.Value.Str { value: "fragment" })
+        o.push("children", std.json.Value.List { items })
+        deep_val = o.finish()
+    }
+    let depth_err = try { let _ = wire.decode<UiNode>(deep_val)?; "" } catch {
+        wire.Invalid { expected, .. } => expected
+    }
+    assert depth_err.contains("128 levels")
+}

@@ -4,6 +4,9 @@ Workspace {
         "protocol",
         "protocol_schema",
         "js_compile",
+        "js_vm",
+        "visualization",
+        "aws_auth",
         "vendor/psychoscript/blood/psychoscript",
         "pkg/*",
     ]

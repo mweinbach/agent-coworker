@@ -1,0 +1,916 @@
+/// Tests for INI config parsing, profile chains, credential_process, STS
+/// AssumeRole / WebIdentity, container credentials, IMDSv2, SSO (+ refresh),
+/// credential caching, Bedrock auth precedence, endpoint helpers, and secret
+/// redaction. Mirrors the Rust tests in `crates/cowork-providers/`.
+namespace aws_auth
+
+priv const BASE_NOW_MS: i64 = 1_798_000_000_000
+priv const TEST_CREDS_INI: str = "[default]\naws_access_key_id = AKIADEFAULTACCOUNT\naws_secret_access_key = DEFAULTSECRET\n\n[sandbox]\naws_access_key_id = AKIASANDBOXACCOUNT\naws_secret_access_key = SANDBOXSECRET\n\n[dev]\naws_access_key_id = AKIADEVACCOUNT\naws_secret_access_key = DEVSECRET\n"
+priv const TEST_CONFIG_INI: str = "[default]\nregion = us-east-1\n\n[profile sandbox]\nregion = eu-west-1\n"
+
+priv fn env_with(pairs: Vec<(str, str)>) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for i in 0..pairs.len() {
+        m.insert(pairs[i].0.clone(), pairs[i].1.clone())
+    }
+    m
+}
+
+priv fn saved_conn(method_id: str, pairs: Vec<(str, str)>) -> SavedBedrockConnection {
+    SavedBedrockConnection {
+        is_api_key_mode: method_id == "api_key",
+        method_id: .Some(method_id.clone()),
+        api_key: .None,
+        values: env_with(pairs),
+    }
+}
+
+priv fn ok_json(body: str) -> HttpResponse {
+    HttpResponse { status: 200, headers: [], body: std.bytes.of_str(body) }
+}
+
+priv fn http_resp(status: u16, body: str) -> HttpResponse {
+    HttpResponse { status: status, headers: [], body: std.bytes.of_str(body) }
+}
+
+priv fn sts_ok_xml(ak: str, sk: str, st: str, exp: str) -> str {
+    "<AssumeRoleResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><AssumeRoleResult><Credentials><AccessKeyId>${ak}</AccessKeyId><SecretAccessKey>${sk}</SecretAccessKey><SessionToken>${st}</SessionToken><Expiration>${exp}</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>"
+}
+
+priv fn sts_denied_xml(msg: str) -> str {
+    "<ErrorResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>${msg}</Message></Error><RequestId>req-2</RequestId></ErrorResponse>"
+}
+
+test "percent_encode_bedrock_model_id matches Rust tests" {
+    assert percent_encode_bedrock_model_id("anthropic.claude-sonnet-4-6-v1:0") == "anthropic.claude-sonnet-4-6-v1%3A0"
+    assert percent_encode_bedrock_model_id("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-6") == "arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.anthropic.claude-sonnet-4-6"
+    assert percent_encode_bedrock_model_id("A-Z_0.9~test") == "A-Z_0.9~test"
+    assert percent_encode_bedrock_model_id("model with spaces/é") == "model%20with%20spaces%2F%C3%A9"
+}
+
+test "RFC 3339 parsing supports offsets, fractions, and year 2999" {
+    let ms = parse_rfc3339_ms("2026-12-23T01:02:03.456Z")?
+    assert format_rfc3339_ms(ms)? == "2026-12-23T01:02:03Z"
+    let ms_off = parse_rfc3339_ms("2026-12-23T03:02:03+02:00")?
+    assert ms_off + 456 == ms
+    let ms_2999 = parse_rfc3339_ms("2999-01-01T00:00:00Z")?
+    assert ms_2999 > BASE_NOW_MS
+    assert format_rfc3339_ms(ms_2999)? == "2999-01-01T00:00:00Z"
+    assert (try parse_rfc3339_ms("2026-02-29T00:00:00Z")).is_err()
+    assert (try parse_rfc3339_ms("not-a-date")).is_err()
+}
+
+test "validate_aws_region accepts valid regions and rejects host injection" {
+    let good: Vec<str> = ["us-east-1", "us-gov-west-1", "cn-north-1", "ap-southeast-4", "eu-central-2", "us-iso-east-1", "il-central-1"]
+    for i in 0..good.len() {
+        assert validate_aws_region(good[i])? == good[i]
+    }
+    let bad: Vec<str> = ["", "evil.example/x?", "us-east-1.evil.example", "us-east-1@evil", "US-EAST-1", "us-east-1/", "-us-east-1", "us-east-1-", "us--east-1", "us east 1", "us-east-1\nHost: evil"]
+    for i in 0..bad.len() {
+        assert (try validate_aws_region(bad[i])).is_err()
+    }
+}
+
+test "bedrock endpoint URL validation, region extraction, and explicit endpoint check" {
+    let good: Vec<str> = [
+        "https://bedrock-runtime.us-east-1.amazonaws.com",
+        "https://bedrock.us-west-2.amazonaws.com",
+        "https://bedrock-fips.us-gov-west-1.amazonaws.com",
+        "https://bedrock-runtime-fips.us-gov-west-1.amazonaws.com",
+        "https://bedrock-runtime.cn-north-1.amazonaws.com.cn",
+        "https://vpce-0abc123-xyz.bedrock-runtime.eu-central-1.vpce.amazonaws.com",
+        "https://vpce-0abc123.bedrock.cn-north-1.vpce.amazonaws.com.cn",
+        "https://vpce-0abc123.bedrock-runtime-fips.us-gov-west-1.vpce.amazonaws.com",
+    ]
+    for i in 0..good.len() {
+        assert is_valid_bedrock_bearer_endpoint_url(good[i])
+    }
+    let bad: Vec<str> = [
+        "http://bedrock-runtime.us-east-1.amazonaws.com",
+        "https://proxy.example.com",
+        "https://user:pass@bedrock-runtime.us-east-1.amazonaws.com",
+        "https://abc123.execute-api.us-east-1.amazonaws.com",
+        "https://my-alb-123.us-east-1.elb.amazonaws.com",
+        "https://bucket.s3.us-east-1.amazonaws.com",
+        "https://ec2-1-2-3-4.compute-1.amazonaws.com",
+        "https://evil.bedrock-runtime.us-east-1.amazonaws.com",
+        "https://bedrock-runtime.amazonaws.com",
+        "https://bedrock-runtime.invalid.amazonaws.com",
+        "https://bedrock-runtime.us--east-1.amazonaws.com",
+        "https://.bedrock.us-east-1.amazonaws.com",
+        "https://vpce..bedrock.us-east-1.vpce.amazonaws.com",
+        "https://.vpce-123.bedrock.us-east-1.vpce.amazonaws.com",
+        "https://bedrock.us-east-1.vpce.amazonaws.com",
+        "https://bedrock-runtime.us-east-1.amazonaws.com?foo=bar",
+        "https://bedrock-runtime.us-east-1.amazonaws.com#frag",
+    ]
+    for i in 0..bad.len() {
+        assert !is_valid_bedrock_bearer_endpoint_url(bad[i])
+    }
+
+    assert bedrock_region_from_endpoint("https://bedrock-runtime-fips.us-gov-west-1.amazonaws.com/") == .Some("us-gov-west-1")
+    assert bedrock_region_from_endpoint("https://vpce-0abc123-xyz.bedrock-runtime.eu-central-1.vpce.amazonaws.com") == .Some("eu-central-1")
+    assert bedrock_region_from_endpoint("https://bedrock-runtime.cn-north-1.amazonaws.com.cn") == .Some("cn-north-1")
+    assert bedrock_region_from_endpoint("https://bedrock-runtime.amazonaws.com").is_none()
+    assert bedrock_region_from_endpoint("https://bedrock-runtime.us-west-2.example.com").is_none()
+    assert bedrock_region_from_endpoint("http://127.0.0.1:8080").is_none()
+
+    assert !should_use_explicit_bedrock_endpoint("https://bedrock-runtime.us-west-2.amazonaws.com", .Some("us-east-1"), false)
+    assert !should_use_explicit_bedrock_endpoint("https://bedrock-runtime.us-west-2.amazonaws.com", .None, true)
+    assert should_use_explicit_bedrock_endpoint("https://bedrock-runtime.us-west-2.amazonaws.com", .Some("us-west-2"), true)
+    assert should_use_explicit_bedrock_endpoint("http://127.0.0.1:9999", .Some("us-east-1"), true)
+    assert is_aws_owned_endpoint_host("bedrock-runtime.us-east-1.amazonaws.com")
+    assert is_aws_owned_endpoint_host("bedrock.cn-north-1.amazonaws.com.cn")
+    assert !is_aws_owned_endpoint_host("example.com")
+}
+
+test "mask_bedrock_field_values matches Rust redaction floor" {
+    let raw = env_with([
+        ("region", " us-east-1 "),
+        ("profile", "dev"),
+        ("accessKeyId", "AKIAIOSFODNN7EXAMPLE"),
+        ("secretAccessKey", "abcdefghi"),
+        ("apiKey", "123456789012"),
+        ("sessionToken", "0123456789abcdefghij"),
+    ])
+    let masked = mask_bedrock_field_values(raw)
+    assert masked.get_cloned("region") == .Some("us-east-1")
+    assert masked.get_cloned("profile") == .Some("dev")
+    assert masked.get_cloned("accessKeyId") == .Some("AKIA...MPLE")
+    assert masked.get_cloned("secretAccessKey") == .Some("••••••••")
+    assert masked.get_cloned("apiKey") == .Some("••••...12")
+    assert masked.get_cloned("sessionToken") == .Some("0123...ghij")
+}
+
+test "CredentialCache evicts expired entries and caps at 32 oldest-first" {
+    let cache = CredentialCache.new()
+    cache.insert_raw("expired", Credentials.from_parts("EXP", "s", .None, .None), BASE_NOW_MS - 1_000, BASE_NOW_MS - 60_000, BASE_NOW_MS)
+    for i in 0..CREDENTIAL_CACHE_MAX_ENTRIES {
+        let k = "k"
+        std.text.push_u64(mut k, i)
+        cache.insert_raw(k, Credentials.from_parts("A", "s", .None, .None), BASE_NOW_MS + 600_000, BASE_NOW_MS + i.to_i64(), BASE_NOW_MS)
+    }
+    assert !cache.contains_key("expired")
+    assert cache.len() == CREDENTIAL_CACHE_MAX_ENTRIES
+    cache.insert_raw("overflow", Credentials.from_parts("O", "s", .None, .None), BASE_NOW_MS + 600_000, BASE_NOW_MS + 10_000, BASE_NOW_MS)
+    assert cache.len() == CREDENTIAL_CACHE_MAX_ENTRIES
+    assert !cache.contains_key("k0")
+    assert cache.contains_key("k1")
+    assert cache.contains_key("overflow")
+    // Already-expired credential is rejected
+    let exp_err = (try cache.cache_credentials("bad", Credentials.from_parts("A", "s", .None, .Some(BASE_NOW_MS)), BASE_NOW_MS)).is_err()
+    assert exp_err
+    cache.wipe()
+    assert cache.is_empty()
+}
+
+test "INI parser handles CRLF, comments, quotes, sub-properties, sso-session, and overrides" {
+    let cfg = "# comment\r\n; semi\r\n[default]\r\nregion = 'us-west-2'\r\ns3 =\r\n  region = ignored-sub\r\n\r\n[profile   proc]\r\ncredential_process = \"/path with space/bin\" --flag\r\nregion = eu-west-1\r\n\r\n[sso-session corp]\r\nsso_start_url = https://corp.awsapps.com/start\r\nsso_region = us-east-1\r\n\r\n[services custom]\r\nregion = nope\r\n"
+    let creds = "[default]\naws_access_key_id = AKIADEF\naws_secret_access_key = SECRETDEF\n"
+    let ps = parse_aws_config(.Some(cfg), .Some(creds))
+    assert ps.profile_region("default") == .Some("us-west-2")
+    assert ps.profile_field("default", "aws_access_key_id") == .Some("AKIADEF")
+    assert ps.profile_field("proc", "credential_process") == .Some("\"/path with space/bin\" --flag")
+    assert ps.profile_region("proc") == .Some("eu-west-1")
+    assert !ps.has_profile("sso-session corp")
+    assert !ps.has_profile("services custom")
+    assert ps.has_sso_session("corp")
+    assert ps.sso_session_field("corp", "sso_start_url") == .Some("https://corp.awsapps.com/start")
+    assert !std.text.show(ps).contains("SECRETDEF")
+
+    assert join_home_path("/home/alice", ".aws/sso/cache/x.json") == "/home/alice/.aws/sso/cache/x.json"
+    assert join_home_path("C:\\Users\\alice\\", ".aws/sso/cache/x.json") == "C:\\Users\\alice\\.aws\\sso\\cache\\x.json"
+}
+
+test "credential_process resolves, caches, reports stderr on failure, and never leaks stdout" {
+    let cache = CredentialCache.new()
+    let cfg_ini = "[profile proc]\ncredential_process = \"/opt/creds.sh\" --profile proc\nregion = eu-west-1\n"
+    let input = ResolveInput {
+        home_dir: "/home/u",
+        config_ini: .Some(cfg_ini.clone()),
+        credentials_ini: .Some(TEST_CREDS_INI.clone()),
+        saved: .Some(saved_conn("aws_profile", [("profile", "proc")])),
+        now_ms: BASE_NOW_MS,
+    }
+    let s = ResolveSession.new(move input)
+    assert s.start(mut cache) is .NeedsProcess
+    let preq = s.take_process()?
+    assert preq.command == "\"/opt/creds.sh\" --profile proc"
+    assert !std.text.show(preq).contains("creds.sh")
+    let stdout = r#"{"Version":1,"AccessKeyId":"AKIAPROCESS","SecretAccessKey":"PROCSECRET","SessionToken":"PROCTOKEN","Expiration":"2999-01-01T00:00:00Z"}"#
+    assert s.resume_process(ProcessOutput { exit_code: 0, stdout: stdout, stderr: "" }, mut cache) is .Resolved
+    let res = s.take_resolved()?
+    assert res.method_id == "aws_profile" && res.aws_region == "eu-west-1"
+    assert res.credentials.access_key_id == "AKIAPROCESS"
+    assert res.credentials.secret_access_key.eq_str("PROCSECRET")
+    assert res.credentials.session_token.eq_str("PROCTOKEN")
+
+    // Second resolution hits cache with zero subprocess request
+    let s2 = ResolveSession.new(ResolveInput {
+        home_dir: "/home/u",
+        config_ini: .Some(cfg_ini),
+        credentials_ini: .Some(TEST_CREDS_INI.clone()),
+        saved: .Some(saved_conn("aws_profile", [("profile", "proc")])),
+        now_ms: BASE_NOW_MS + 1_000,
+    })
+    assert s2.start(mut cache) is .Resolved
+    assert s2.take_resolved()?.credentials.access_key_id == "AKIAPROCESS"
+
+    // Non-zero exit reports credential_process failed + stderr without falling back to [default]
+    let s3 = ResolveSession.new(ResolveInput {
+        home_dir: "/home/u",
+        config_ini: .Some("[profile broken]\ncredential_process = sh -c 'echo nope >&2; exit 3'\n"),
+        credentials_ini: .Some(TEST_CREDS_INI.clone()),
+        saved: .Some(saved_conn("aws_profile", [("profile", "broken")])),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s3.start(mut cache) is .NeedsProcess
+    assert s3.resume_process(ProcessOutput { exit_code: 3, stdout: "LEAKY_STDOUT_SECRET", stderr: "nope\n" }, mut cache) is .Failed
+    let err3 = s3.error().message
+    assert err3.contains("credential_process failed") && err3.contains("nope")
+    assert !err3.contains("LEAKY_STDOUT_SECRET")
+
+    // Malformed JSON must not leak secret in stdout
+    let bad_err = match (try parse_credential_process_output(ProcessOutput { exit_code: 0, stdout: r#"{"SecretAccessKey":"TOPSECRET_BROKEN"#, stderr: "" })) {
+        .Err(e) => e.message
+        .Ok(_) => ""
+    }
+    assert !bad_err.is_empty() && !bad_err.contains("TOPSECRET_BROKEN")
+    // Wrong version rejected
+    assert (try parse_credential_process_output(ProcessOutput { exit_code: 0, stdout: r#"{"Version":2,"AccessKeyId":"A","SecretAccessKey":"B"}"#, stderr: "" })).is_err()
+}
+
+test "STS AssumeRole chains through source_profile, external_id, caching, and denial without fallback" {
+    let cache = CredentialCache.new()
+    let cfg_ini = "[profile mid]\nrole_arn = arn:aws:iam::111111111111:role/Mid\nsource_profile = base\nexternal_id = ext-42\nendpoint_url = http://127.0.0.1:9001\n\n[profile admin]\nrole_arn = arn:aws:iam::123456789012:role/Admin\nsource_profile = mid\nrole_session_name = cowork\nduration_seconds = 1800\nregion = eu-central-1\nendpoint_url = http://127.0.0.1:9002\n"
+    let creds_ini = "${TEST_CREDS_INI}[base]\naws_access_key_id = AKIABASESOURCE\naws_secret_access_key = BASESECRET\n"
+    let s = ResolveSession.new(ResolveInput {
+        home_dir: "/home/u",
+        config_ini: .Some(cfg_ini.clone()),
+        credentials_ini: .Some(creds_ini.clone()),
+        saved: .Some(saved_conn("aws_profile", [("profile", "admin")])),
+        now_ms: BASE_NOW_MS,
+    })
+    // Hop 1: base -> mid
+    assert s.start(mut cache) is .NeedsHttp
+    let r1 = s.take_http()?
+    assert r1.url == "http://127.0.0.1:9001"
+    let b1 = std.bytes.to_str(r1.body.view_of())?
+    assert b1.contains("Action=AssumeRole") && b1.contains("role%2FMid") && b1.contains("ExternalId=ext-42")
+    let .Some(a1) = find_header(r1.headers, "authorization") else { assert false; return }
+    assert a1.contains("Credential=AKIABASESOURCE/")
+    assert s.resume_http(ok_json(sts_ok_xml("ASIAMID", "MIDSECRET&amp;1", "MIDTOKEN", "2999-01-01T00:00:00Z")), mut cache) is .NeedsHttp
+
+    // Hop 2: mid -> admin (signed with mid creds + session token)
+    let r2 = s.take_http()?
+    assert r2.url == "http://127.0.0.1:9002"
+    let b2 = std.bytes.to_str(r2.body.view_of())?
+    assert b2.contains("RoleSessionName=cowork") && b2.contains("DurationSeconds=1800") && b2.contains("role%2FAdmin")
+    let .Some(a2) = find_header(r2.headers, "authorization") else { assert false; return }
+    assert a2.contains("Credential=ASIAMID/")
+    assert find_header(r2.headers, "x-amz-security-token") == .Some("MIDTOKEN")
+    assert s.resume_http(ok_json(sts_ok_xml("ASIAASSUMED", "ASSUMEDSECRET", "ASSUMEDTOKEN", "2999-01-01T00:00:00Z")), mut cache) is .Resolved
+    let res = s.take_resolved()?
+    assert res.credentials.access_key_id == "ASIAASSUMED"
+    assert res.credentials.secret_access_key.eq_str("ASSUMEDSECRET")
+    assert res.credentials.session_token.eq_str("ASSUMEDTOKEN")
+    assert res.aws_region == "eu-central-1"
+
+    // Cached on second resolution
+    let s2 = ResolveSession.new(ResolveInput {
+        home_dir: "/home/u",
+        config_ini: .Some(cfg_ini),
+        credentials_ini: .Some(creds_ini),
+        saved: .Some(saved_conn("aws_profile", [("profile", "admin")])),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s2.start(mut cache) is .Resolved
+
+    // STS denial errors without falling back to env/default keys
+    let s3 = ResolveSession.new(ResolveInput {
+        home_dir: "/home/u",
+        config_ini: .Some("[profile denied]\nrole_arn = arn:aws:iam::123456789012:role/Nope\nsource_profile = default\nendpoint_url = http://127.0.0.1:9003\n"),
+        credentials_ini: .Some(TEST_CREDS_INI.clone()),
+        env: env_with([("AWS_ACCESS_KEY_ID", "AKIAENVUNRELATED"), ("AWS_SECRET_ACCESS_KEY", "ENVSECRET")]),
+        saved: .Some(saved_conn("aws_profile", [("profile", "denied")])),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s3.start(mut cache) is .NeedsHttp
+    let _ = s3.take_http()?
+    assert s3.resume_http(http_resp(403, sts_denied_xml("mock sts denied this role")), mut cache) is .Failed
+    let err3 = s3.error().message
+    assert err3.contains("AWS profile 'denied'") && err3.contains("mock sts denied this role")
+}
+
+test "STS profile chain validates cycles, missing source, ambiguity, and self-reference + XML safety" {
+    let ps_cycle = parse_aws_config(.Some("[profile a]\nrole_arn = arn:aws:iam::1:role/A\nsource_profile = b\n[profile b]\nrole_arn = arn:aws:iam::1:role/B\nsource_profile = a\n"), .None)
+    let ec = match (try build_profile_plan(ps_cycle, "a")) {
+        .Err(e) => e.message
+        .Ok(_) => ""
+    }
+    assert ec.contains("cycle")
+
+    let ps_both = parse_aws_config(.Some("[profile a]\nrole_arn = arn:aws:iam::1:role/A\nsource_profile = b\ncredential_source = Environment\n"), .None)
+    assert (try build_profile_plan(ps_both, "a")).is_err()
+
+    let ps_missing = parse_aws_config(.Some("[profile a]\nrole_arn = arn:aws:iam::1:role/A\nsource_profile = ghost\n"), .None)
+    assert (try build_profile_plan(ps_missing, "a")).is_err()
+
+    // Self-referential source_profile uses its own static keys as base
+    let ps_self = parse_aws_config(.Some("[profile a]\nrole_arn = arn:aws:iam::1:role/A\nsource_profile = a\naws_access_key_id = AK\naws_secret_access_key = SK\n"), .None)
+    let plan = build_profile_plan(ps_self, "a")?
+    assert plan.base_kind is .StaticKeys && plan.chain.len() == 1
+
+    // XML XXE DOCTYPE rejected, namespaced CDATA & entities decoded
+    let p_path: Vec<str> = ["R", "V"]
+    assert (try xml_find_text("<!DOCTYPE x><R><V>1</V></R>", p_path.view_of())).is_err()
+    assert xml_find_text("<?xml version=\"1.0\"?><!-- c --><ns:R xmlns:ns=\"x\"><ns:V><![CDATA[a<b]]>&amp;&#65;</ns:V></ns:R>", p_path.view_of())? == .Some("a<b&A")
+}
+
+test "STS AssumeRoleWithWebIdentity via env (lazy file read) and missing AWS_ROLE_ARN" {
+    let cache = CredentialCache.new()
+    // Missing AWS_ROLE_ARN fails naming AWS_ROLE_ARN
+    let s0 = ResolveSession.new(ResolveInput {
+        env: env_with([("AWS_WEB_IDENTITY_TOKEN_FILE", "/var/run/secrets/eks/token")]),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s0.start(mut cache) is .Failed
+    assert s0.error().message.contains("AWS_ROLE_ARN")
+
+    // Happy path with lazy file read
+    let s1 = ResolveSession.new(ResolveInput {
+        env: env_with([
+            ("AWS_REGION", "us-west-2"),
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", "/var/run/secrets/eks/token"),
+            ("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/eks"),
+            ("AWS_ROLE_SESSION_NAME", "pod-1"),
+        ]),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s1.start(mut cache) is .NeedsReadFile
+    let fr = s1.take_read_file()?
+    assert fr.path == "/var/run/secrets/eks/token"
+    assert s1.resume_read_file("jwt-secret-token-value\n", mut cache) is .NeedsHttp
+    let req = s1.take_http()?
+    assert req.url == "https://sts.us-west-2.amazonaws.com/"
+    assert req.body_sensitive && !std.text.show(req).contains("jwt-secret-token-value")
+    let body = std.bytes.to_str(req.body.view_of())?
+    assert body.contains("Action=AssumeRoleWithWebIdentity") && body.contains("WebIdentityToken=jwt-secret-token-value") && body.contains("RoleSessionName=pod-1")
+    let xml = "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>ASIAEKS</AccessKeyId><SecretAccessKey>EKSSK</SecretAccessKey><SessionToken>EKSTOK</SessionToken><Expiration>2999-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>"
+    assert s1.resume_http(ok_json(xml), mut cache) is .Resolved
+    assert s1.take_resolved()?.credentials.access_key_id == "ASIAEKS"
+}
+
+test "container credentials validate URI, prefer token file, retry 5xx/429, fail 307, refresh near expiry" {
+    assert (try validate_container_full_uri("https://creds.example.com/v1")).is_ok()
+    assert (try validate_container_full_uri("http://127.0.0.1:8080/v1")).is_ok()
+    assert (try validate_container_full_uri("http://169.254.170.2/v2/creds")).is_ok()
+    assert (try validate_container_full_uri("http://169.254.170.23/v1/creds")).is_ok()
+    assert (try validate_container_full_uri("http://[::1]:8080/v1")).is_ok()
+    assert (try validate_container_full_uri("http://[fd00:ec2::23]/v1")).is_ok()
+    assert (try validate_container_full_uri("http://localhost:9000/v1")).is_ok()
+    let bad_u = match (try validate_container_full_uri("http://198.51.100.7/credentials")) {
+        .Err(e) => e.message
+        .Ok(_) => ""
+    }
+    assert bad_u.contains("AWS_CONTAINER_CREDENTIALS_FULL_URI") && bad_u.contains("must use https")
+    assert (try validate_container_full_uri("http://[fe80::1]/v1")).is_err()
+
+    // Relative URI + retry on 503 then 200
+    let cache = CredentialCache.new()
+    let s = ResolveSession.new(ResolveInput {
+        env: env_with([
+            ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/credentials/task-1"),
+            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://198.51.100.7/ignored"),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "/run/tok"),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN", "ignored-inline"),
+        ]),
+        files: env_with([("/run/tok", "pod-identity-token\n")]),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s.start(mut cache) is .NeedsHttp
+    let r1 = s.take_http()?
+    assert r1.url == "http://169.254.170.2/v2/credentials/task-1"
+    assert find_header(r1.headers, "authorization") == .Some("pod-identity-token")
+    assert !std.text.show(r1).contains("pod-identity-token")
+    assert r1.delay_ms == 0
+    assert s.resume_http(http_resp(503, "busy"), mut cache) is .NeedsHttp
+    let r2 = s.take_http()?
+    assert r2.delay_ms == 100
+    let soon_exp = format_rfc3339_ms(BASE_NOW_MS + 120_000)?
+    let resp_body = "{\"AccessKeyId\":\"ASIAECS1\",\"SecretAccessKey\":\"ecs-sk\",\"Token\":\"ecs-tok\",\"Expiration\":\"${soon_exp}\"}"
+    assert s.resume_http(ok_json(resp_body), mut cache) is .Resolved
+    assert s.take_resolved()?.credentials.access_key_id == "ASIAECS1"
+
+    // Within 5-minute refresh margin -> next resolution re-fetches immediately instead of hitting cache
+    let s2 = ResolveSession.new(ResolveInput {
+        env: env_with([
+            ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/credentials/task-1"),
+            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://198.51.100.7/ignored"),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "/run/tok"),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN", "ignored-inline"),
+        ]),
+        files: env_with([("/run/tok", "pod-identity-token\n")]),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s2.start(mut cache) is .NeedsHttp
+    let _ = s2.take_http()?
+    // 307 redirect fails without retry and scrubs auth token if echoed
+    assert s2.resume_http(http_resp(307, "redirect pod-identity-token"), mut cache) is .Failed
+    let e2 = s2.error().message
+    assert e2.contains("307") && !e2.contains("pod-identity-token")
+}
+
+test "IMDSv2 requires EC2 hint, fetches token/role/creds, retries 401 once, respects disabled" {
+    let cache = CredentialCache.new()
+    // Without EC2 hint, unconfigured
+    let s0 = ResolveSession.new(ResolveInput {
+        env: env_with([("AWS_EC2_METADATA_SERVICE_ENDPOINT", "http://127.0.0.1:9999")]),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s0.start(mut cache) is .Unconfigured
+
+    // AWS_EC2_METADATA_DISABLED=true overrides AWS_EXECUTION_ENV
+    let s_dis = ResolveSession.new(ResolveInput {
+        env: env_with([("AWS_EXECUTION_ENV", "AWS_ECS_EC2"), ("AWS_EC2_METADATA_DISABLED", "true")]),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s_dis.start(mut cache) is .Unconfigured
+
+    // Happy path with 401 token refresh
+    let s = ResolveSession.new(ResolveInput {
+        env: env_with([
+            ("AWS_REGION", "ap-southeast-2"),
+            ("AWS_EXECUTION_ENV", "AWS_ECS_EC2"),
+            ("AWS_EC2_METADATA_SERVICE_ENDPOINT", "http://127.0.0.1:9123/"),
+        ]),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s.start(mut cache) is .NeedsHttp
+    let rt = s.take_http()?
+    assert rt.method == "PUT" && rt.url == "http://127.0.0.1:9123/latest/api/token"
+    assert find_header(rt.headers, "x-aws-ec2-metadata-token-ttl-seconds") == .Some("21600")
+    assert s.resume_http(ok_json("imds-tok-1"), mut cache) is .NeedsHttp
+    let rr = s.take_http()?
+    assert rr.method == "GET" && rr.url == "http://127.0.0.1:9123/latest/meta-data/iam/security-credentials/"
+    assert find_header(rr.headers, "x-aws-ec2-metadata-token") == .Some("imds-tok-1")
+    assert !std.text.show(rr).contains("imds-tok-1")
+    // Simulate 401 -> refreshes token once
+    assert s.resume_http(http_resp(401, ""), mut cache) is .NeedsHttp
+    assert s.take_http()?.method == "PUT"
+    assert s.resume_http(ok_json("imds-tok-2"), mut cache) is .NeedsHttp
+    let _ = s.take_http()?
+    assert s.resume_http(ok_json("ec2-role\n"), mut cache) is .NeedsHttp
+    let rc = s.take_http()?
+    assert rc.url == "http://127.0.0.1:9123/latest/meta-data/iam/security-credentials/ec2-role"
+    let exp = format_rfc3339_ms(BASE_NOW_MS + 3_600_000)?
+    assert s.resume_http(ok_json("{\"Code\":\"Success\",\"AccessKeyId\":\"ASIAEC2\",\"SecretAccessKey\":\"ec2sk\",\"Token\":\"ec2tok\",\"Expiration\":\"${exp}\"}"), mut cache) is .Resolved
+    let res = s.take_resolved()?
+    assert res.credentials.access_key_id == "ASIAEC2" && res.aws_region == "ap-southeast-2"
+}
+
+test "SSO legacy and sso_session cache keys, missing login hint, OIDC refresh, and failure fallback" {
+    assert sso_cache_filename("corp") == "ee0bfd2552fbd840c02cc48b6e823320543c450f.json"
+    assert sso_cache_filename("https://corp.awsapps.com/start") == "a51746d4aa793ae07b25e90c3a5db96fc7832bd7.json"
+
+    let cache = CredentialCache.new()
+    // Missing [sso-session] -> actionable error with aws sso login hint, no fallback
+    let s_miss = ResolveSession.new(ResolveInput {
+        home_dir: "/home/u",
+        config_ini: .Some("[profile work]\nsso_session = corp\nsso_account_id = 123456789012\nsso_role_name = Dev\nregion = us-west-2\n"),
+        credentials_ini: .Some(TEST_CREDS_INI.clone()),
+        env: env_with([("AWS_ACCESS_KEY_ID", "AKIAENVUNRELATED"), ("AWS_SECRET_ACCESS_KEY", "ENVSECRET")]),
+        saved: .Some(saved_conn("aws_profile", [("profile", "work")])),
+        files_complete: true,
+        now_ms: BASE_NOW_MS,
+    })
+    assert s_miss.start(mut cache) is .Failed
+    let em = s_miss.error().message
+    assert em.contains("AWS profile 'work'") && em.contains("aws sso login --profile work") && !em.contains("export-credentials")
+
+    // sso_session token near expiry refreshes via OIDC, writes cache, fetches role creds
+    let cfg_ini = "[profile work]\nsso_session = corp\nsso_account_id = 123456789012\nsso_role_name = Dev\nregion = us-west-2\n[sso-session corp]\nsso_start_url = https://corp.awsapps.com/start\nsso_region = us-east-1\n"
+    let cache_path = sso_cache_path("/home/u", "corp")
+    let exp_soon = format_rfc3339_ms(BASE_NOW_MS + 60_000)?
+    let reg_exp = format_rfc3339_ms(BASE_NOW_MS + 86_400_000)?
+    let cached_json = "{\"startUrl\":\"https://corp.awsapps.com/start\",\"region\":\"us-east-1\",\"accessToken\":\"old-at\",\"expiresAt\":\"${exp_soon}\",\"clientId\":\"cid-1\",\"clientSecret\":\"csec-1\",\"refreshToken\":\"rt-old\",\"registrationExpiresAt\":\"${reg_exp}\"}"
+    let s = ResolveSession.new(ResolveInput {
+        home_dir: "/home/u",
+        config_ini: .Some(cfg_ini.clone()),
+        saved: .Some(saved_conn("aws_profile", [("profile", "work")])),
+        files: env_with([(cache_path.clone(), cached_json.clone())]),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s.start(mut cache) is .NeedsHttp
+    let roidc = s.take_http()?
+    assert roidc.method == "POST" && roidc.url == "https://oidc.us-east-1.amazonaws.com/token"
+    assert roidc.body_sensitive && !std.text.show(roidc).contains("csec-1") && !std.text.show(roidc).contains("rt-old")
+    let oidc_body = std.bytes.to_str(roidc.body.view_of())?
+    assert oidc_body.contains("refresh_token") && oidc_body.contains("cid-1")
+    assert s.resume_http(ok_json(r#"{"accessToken":"new-at","expiresIn":3600,"refreshToken":"rt-new"}"#), mut cache) is .NeedsWriteFile
+    let wf = s.take_write_file()?
+    assert wf.path == cache_path && !std.text.show(wf).contains("new-at")
+    let written = wf.content.expose().to_owned()
+    assert written.contains("new-at") && written.contains("rt-new")
+    assert s.resume_write_file_ok(mut cache) is .NeedsHttp
+    let rrc = s.take_http()?
+    assert rrc.url == "https://portal.sso.us-east-1.amazonaws.com/federation/credentials?role_name=Dev&account_id=123456789012"
+    assert find_header(rrc.headers, "x-amz-sso_bearer_token") == .Some("new-at")
+    let role_exp = BASE_NOW_MS + 3_600_000
+    let role_exp_s = ""
+    std.text.push_i64(mut role_exp_s, role_exp)
+    assert s.resume_http(ok_json("{\"roleCredentials\":{\"accessKeyId\":\"ASIASSO\",\"secretAccessKey\":\"ssosk\",\"sessionToken\":\"ssotok\",\"expiration\":${role_exp_s}}}"), mut cache) is .Resolved
+    assert s.take_resolved()?.credentials.access_key_id == "ASIASSO"
+
+    // Proactive refresh failure when old token is still valid falls back to old token
+    let cache2 = CredentialCache.new()
+    let s2 = ResolveSession.new(ResolveInput {
+        home_dir: "/home/u",
+        config_ini: .Some(cfg_ini.clone()),
+        saved: .Some(saved_conn("aws_profile", [("profile", "work")])),
+        files: env_with([(cache_path.clone(), cached_json)]),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s2.start(mut cache2) is .NeedsHttp
+    let _ = s2.take_http()?
+    assert s2.resume_http(http_resp(500, "{}"), mut cache2) is .NeedsHttp
+    let rrc2 = s2.take_http()?
+    assert find_header(rrc2.headers, "x-amz-sso_bearer_token") == .Some("old-at")
+
+    // Expired legacy SSO token fails (cannot refresh) with login hint
+    let leg_cfg = "[profile leg]\nsso_start_url = https://corp.awsapps.com/start\nsso_region = us-east-1\nsso_account_id = 123456789012\nsso_role_name = Dev\n"
+    let leg_path = sso_cache_path("/home/u", "https://corp.awsapps.com/start")
+    let past = format_rfc3339_ms(BASE_NOW_MS - 1_000)?
+    let s3 = ResolveSession.new(ResolveInput {
+        home_dir: "/home/u",
+        config_ini: .Some(leg_cfg),
+        env: env_with([("AWS_PROFILE", "leg")]),
+        files: env_with([(leg_path, "{\"accessToken\":\"exp-at\",\"expiresAt\":\"${past}\"}")]),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s3.start(mut cache2) is .Failed
+    assert s3.error().message.contains("expired") && s3.error().message.contains("aws sso login --profile leg")
+}
+
+test "Bedrock auth precedence and no-fallback rules match bedrock_configured_profile_tests" {
+    let cache = CredentialCache.new()
+    // AWS_PROFILE overrides configured_profile
+    let s1 = ResolveSession.new(ResolveInput {
+        home_dir: "/h",
+        config_ini: .Some(TEST_CONFIG_INI.clone()),
+        credentials_ini: .Some(TEST_CREDS_INI.clone()),
+        env: env_with([("AWS_PROFILE", "dev")]),
+        configured_profile: .Some("sandbox"),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s1.start(mut cache) is .Resolved
+    assert s1.take_resolved()?.credentials.access_key_id == "AKIADEVACCOUNT"
+
+    // Env access keys beat configured_profile, but inherit configured_profile's region when unconfigured
+    let s2 = ResolveSession.new(ResolveInput {
+        home_dir: "/h",
+        config_ini: .Some(TEST_CONFIG_INI.clone()),
+        credentials_ini: .Some(TEST_CREDS_INI.clone()),
+        env: env_with([("AWS_ACCESS_KEY_ID", "AKIAENVKEYS"), ("AWS_SECRET_ACCESS_KEY", "ENVSECRET")]),
+        configured_profile: .Some("sandbox"),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s2.start(mut cache) is .Resolved
+    let r2 = s2.take_resolved()?
+    assert r2.credentials.access_key_id == "AKIAENVKEYS" && r2.has_configured_profile && r2.aws_region == "eu-west-1"
+
+    // Saved aws_default with configured_profile skips env keys; saved region wins over profile region
+    let s3 = ResolveSession.new(ResolveInput {
+        home_dir: "/h",
+        config_ini: .Some(TEST_CONFIG_INI.clone()),
+        credentials_ini: .Some(TEST_CREDS_INI.clone()),
+        env: env_with([("AWS_ACCESS_KEY_ID", "AKIAENVKEYS"), ("AWS_SECRET_ACCESS_KEY", "ENVSECRET")]),
+        saved: .Some(saved_conn("aws_default", [("region", "ap-south-1")])),
+        configured_profile: .Some("sandbox"),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s3.start(mut cache) is .Resolved
+    let r3 = s3.take_resolved()?
+    assert r3.credentials.access_key_id == "AKIASANDBOXACCOUNT" && r3.aws_region == "ap-south-1" && r3.source == "saved"
+
+    // Env bearer token beats configured_profile; ambient region wins
+    let s4 = ResolveSession.new(ResolveInput {
+        home_dir: "/h",
+        config_ini: .Some(TEST_CONFIG_INI.clone()),
+        credentials_ini: .Some(TEST_CREDS_INI.clone()),
+        env: env_with([("AWS_BEARER_TOKEN_BEDROCK", "ABSK-env"), ("AWS_REGION", "us-west-2")]),
+        configured_profile: .Some("sandbox"),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s4.start(mut cache) is .Resolved
+    let r4 = s4.take_resolved()?
+    assert r4.kind is .BearerToken && r4.aws_region == "us-west-2" && r4.has_configured_profile
+
+    // Saved aws_default honours AWS_PROFILE before [default], and errors on missing AWS_PROFILE
+    let s5 = ResolveSession.new(ResolveInput {
+        home_dir: "/h",
+        config_ini: .Some(TEST_CONFIG_INI.clone()),
+        credentials_ini: .Some(TEST_CREDS_INI.clone()),
+        env: env_with([("AWS_PROFILE", "sandbox")]),
+        saved: .Some(saved_conn("aws_default", [])),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s5.start(mut cache) is .Resolved
+    let r5 = s5.take_resolved()?
+    assert r5.credentials.access_key_id == "AKIASANDBOXACCOUNT" && r5.aws_region == "eu-west-1" && r5.source == "saved"
+
+    let s6 = ResolveSession.new(ResolveInput {
+        home_dir: "/h",
+        config_ini: .Some(TEST_CONFIG_INI.clone()),
+        credentials_ini: .Some(TEST_CREDS_INI.clone()),
+        env: env_with([("AWS_PROFILE", "missing")]),
+        saved: .Some(saved_conn("aws_default", [])),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s6.start(mut cache) is .Failed
+    assert s6.error().message.contains("AWS_PROFILE is set to 'missing'")
+
+    // Missing configured_profile never falls back to [default]
+    let s7 = ResolveSession.new(ResolveInput {
+        home_dir: "/h",
+        config_ini: .Some(TEST_CONFIG_INI.clone()),
+        credentials_ini: .Some(TEST_CREDS_INI.clone()),
+        saved: .Some(saved_conn("aws_default", [])),
+        configured_profile: .Some("missing"),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s7.start(mut cache) is .Failed
+    assert s7.error().message.contains("AWS profile 'missing'")
+
+    // [default] with only region (no credential source) falls through to Unconfigured
+    let s8 = ResolveSession.new(ResolveInput {
+        home_dir: "/h",
+        config_ini: .Some("[default]\nregion = us-west-2\n"),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s8.start(mut cache) is .Unconfigured
+}
+
+test "Show implementations never leak secrets across all exported types" {
+    let creds = Credentials.from_parts("AKIA123", "SECRET_KEY_VAL", .Some("SESS_TOK_VAL"), .Some(123))
+    let cs = std.text.show(creds)
+    assert !cs.contains("SECRET_KEY_VAL") && !cs.contains("SESS_TOK_VAL")
+
+    let cfg = BedrockAuthConfig.bearer("api_key", "saved", "us-east-1", AuthMetaFlags { has_configured_region: true, has_configured_profile: false }, "BEARER_SECRET_VAL")
+    assert !std.text.show(cfg).contains("BEARER_SECRET_VAL")
+
+    let po = ProcessOutput { exit_code: 0, stdout: "STDOUT_SECRET_VAL", stderr: "ok" }
+    assert !std.text.show(po).contains("STDOUT_SECRET_VAL")
+
+    let sc = SavedBedrockConnection {
+        is_api_key_mode: true,
+        method_id: .Some("api_key"),
+        api_key: .Some(std.Redacted.new("CONN_KEY_VAL")),
+        values: env_with([("secretAccessKey", "CONN_SK_VAL")]),
+    }
+    let scs = std.text.show(sc)
+    assert !scs.contains("CONN_KEY_VAL") && !scs.contains("CONN_SK_VAL")
+
+    let tok = parse_sso_cached_token(r#"{"accessToken":"SSO_AT_VAL","expiresAt":"2030-01-01T00:00:00Z","clientId":"cid","clientSecret":"SSO_CS_VAL","refreshToken":"SSO_RT_VAL"}"#)?
+    let ts = std.text.show(tok)
+    assert !ts.contains("SSO_AT_VAL") && !ts.contains("SSO_CS_VAL") && !ts.contains("SSO_RT_VAL")
+
+    creds.wipe()
+    assert creds.secret_access_key.eq_str("") && !creds.has_session_token
+}
+
+test "credential_source Environment and EcsContainer chain into STS AssumeRole" {
+    let cache = CredentialCache.new()
+    let cfg_env = "[profile envrole]\nrole_arn = arn:aws:iam::123456789012:role/R\ncredential_source = Environment\nendpoint_url = http://127.0.0.1:9100\n"
+    let s1 = ResolveSession.new(ResolveInput {
+        config_ini: .Some(cfg_env),
+        env: env_with([("AWS_ACCESS_KEY_ID", "AKIAFROMENV"), ("AWS_SECRET_ACCESS_KEY", "SKFROMENV")]),
+        saved: .Some(saved_conn("aws_profile", [("profile", "envrole")])),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s1.start(mut cache) is .NeedsHttp
+    let r1 = s1.take_http()?
+    let .Some(a1) = find_header(r1.headers, "authorization") else {
+        assert false
+        return
+    }
+    assert a1.contains("Credential=AKIAFROMENV/")
+    assert s1.resume_http(ok_json(sts_ok_xml("ASIAENVR", "sk", "st", "2999-01-01T00:00:00Z")), mut cache) is .Resolved
+    assert s1.take_resolved()?.credentials.access_key_id == "ASIAENVR"
+
+    let cfg_ecs = "[profile ecsrole]\nrole_arn = arn:aws:iam::123456789012:role/R2\ncredential_source = EcsContainer\nendpoint_url = http://127.0.0.1:9101\n"
+    let s2 = ResolveSession.new(ResolveInput {
+        config_ini: .Some(cfg_ecs),
+        env: env_with([("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://127.0.0.1:9200/creds")]),
+        saved: .Some(saved_conn("aws_profile", [("profile", "ecsrole")])),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s2.start(mut cache) is .NeedsHttp
+    assert s2.take_http()?.url == "http://127.0.0.1:9200/creds"
+    assert s2.resume_http(ok_json(r#"{"AccessKeyId":"ASIAECSBASE","SecretAccessKey":"ecssk","Token":"ecstok","Expiration":"2999-01-01T00:00:00Z"}"#), mut cache) is .NeedsHttp
+    let r2 = s2.take_http()?
+    assert r2.url == "http://127.0.0.1:9101"
+    let .Some(a2) = find_header(r2.headers, "authorization") else {
+        assert false
+        return
+    }
+    assert a2.contains("Credential=ASIAECSBASE/")
+    assert s2.resume_http(ok_json(sts_ok_xml("ASIAECSR2", "sk2", "st2", "2999-01-01T00:00:00Z")), mut cache) is .Resolved
+    assert s2.take_resolved()?.credentials.access_key_id == "ASIAECSR2"
+}
+
+test "ambient role chain falls through between advertised sources and joins all failures" {
+    let cache = CredentialCache.new()
+    // WebIdentity missing AWS_ROLE_ARN -> falls through to Container and succeeds
+    let s1 = ResolveSession.new(ResolveInput {
+        env: env_with([
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", "/run/wi"),
+            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://127.0.0.1:9300/c"),
+        ]),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s1.start(mut cache) is .NeedsHttp
+    assert s1.take_http()?.url == "http://127.0.0.1:9300/c"
+    assert s1.resume_http(ok_json(r#"{"AccessKeyId":"ASIAFALL","SecretAccessKey":"sk","Expiration":"2999-01-01T00:00:00Z"}"#), mut cache) is .Resolved
+    assert s1.take_resolved()?.credentials.access_key_id == "ASIAFALL"
+
+    // Both fail -> joined error mentions both sources
+    let cache2 = CredentialCache.new()
+    let s2 = ResolveSession.new(ResolveInput {
+        env: env_with([
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", "/run/wi"),
+            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://198.51.100.7/bad"),
+        ]),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s2.start(mut cache2) is .Failed
+    let msg = s2.error().message
+    assert msg.contains("AWS_WEB_IDENTITY_TOKEN_FILE") && msg.contains("AWS_CONTAINER_CREDENTIALS_*_URI")
+}
+
+test "SSO rejects duplicate start_url, refreshes expired session token, rejects expired registration" {
+    let cache = CredentialCache.new()
+    let dup_cfg = "[profile w]\nsso_session = c\nsso_start_url = https://dup\nsso_account_id = 1\nsso_role_name = R\n[sso-session c]\nsso_start_url = https://dup\nsso_region = us-east-1\n"
+    let s_dup = ResolveSession.new(ResolveInput {
+        config_ini: .Some(dup_cfg),
+        env: env_with([("AWS_PROFILE", "w")]),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s_dup.start(mut cache) is .Failed
+    assert s_dup.error().message.contains("sso_start_url")
+
+    let cfg = "[profile w]\nsso_session = c\nsso_account_id = 123456789012\nsso_role_name = Dev\n[sso-session c]\nsso_start_url = https://c.awsapps.com/start\nsso_region = cn-north-1\n"
+    let cp = sso_cache_path("/h", "c")
+    let past = format_rfc3339_ms(BASE_NOW_MS - 5_000)?
+    let future = format_rfc3339_ms(BASE_NOW_MS + 3_600_000)?
+
+    // Expired accessToken + expired registration -> cannot refresh
+    let s_reg = ResolveSession.new(ResolveInput {
+        home_dir: "/h",
+        config_ini: .Some(cfg.clone()),
+        env: env_with([("AWS_PROFILE", "w")]),
+        files: env_with([(cp.clone(), "{\"accessToken\":\"old\",\"expiresAt\":\"${past}\",\"clientId\":\"id\",\"clientSecret\":\"sec\",\"refreshToken\":\"rt\",\"registrationExpiresAt\":\"${past}\"}")]),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s_reg.start(mut cache) is .Failed
+    assert s_reg.error().message.contains("expired") && s_reg.error().message.contains("aws sso login --profile w")
+
+    // Expired accessToken + valid registration -> lazy ReadFile + refresh against cn-north-1 suffix; if refresh fails -> error
+    let s_exp = ResolveSession.new(ResolveInput {
+        home_dir: "/h",
+        config_ini: .Some(cfg),
+        env: env_with([("AWS_PROFILE", "w")]),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s_exp.start(mut cache) is .NeedsReadFile
+    assert s_exp.take_read_file()?.path == cp
+    assert s_exp.resume_read_file("{\"accessToken\":\"old\",\"expiresAt\":\"${past}\",\"clientId\":\"id\",\"clientSecret\":\"sec\",\"refreshToken\":\"rt\",\"registrationExpiresAt\":\"${future}\"}", mut cache) is .NeedsHttp
+    let req = s_exp.take_http()?
+    assert req.url == "https://oidc.cn-north-1.amazonaws.com.cn/token"
+    assert s_exp.resume_http(http_resp(400, r#"{"error":"invalid_grant","error_description":"revoked"}"#), mut cache) is .Failed
+    assert s_exp.error().message.contains("invalid_grant") && s_exp.error().message.contains("revoked")
+}
+
+test "IMDSv2 supports IPv6 mode, disabled=false hint, rejects traversal role names, retries transport errors" {
+    let cache = CredentialCache.new()
+    let s = ResolveSession.new(ResolveInput {
+        env: env_with([
+            ("AWS_EC2_METADATA_DISABLED", "false"),
+            ("AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE", "IPv6"),
+        ]),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s.start(mut cache) is .NeedsHttp
+    let r1 = s.take_http()?
+    assert r1.url == "http://[fd00:ec2::254]/latest/api/token"
+    assert s.resume_http_error("timeout", true, mut cache) is .NeedsHttp
+    assert s.take_http()?.delay_ms == 100
+    assert s.resume_http(ok_json("tok"), mut cache) is .NeedsHttp
+    let _ = s.take_http()?
+    // Path traversal role name rejected
+    assert s.resume_http(ok_json("../secrets"), mut cache) is .Failed
+    assert s.error().message.contains("invalid IAM role")
+}
+
+test "for_configured_profile, saved api_key fallback mode, aws_keys, and aws_profile region precedence" {
+    let cache = CredentialCache.new()
+    let s1 = ResolveSession.for_configured_profile(
+        ResolveInput {
+            home_dir: "/h",
+            config_ini: .Some(TEST_CONFIG_INI.clone()),
+            credentials_ini: .Some(TEST_CREDS_INI.clone()),
+            now_ms: BASE_NOW_MS,
+        },
+        "sandbox",
+        .Some("us-west-2"),
+        "config",
+    )
+    assert s1.start(mut cache) is .Resolved
+    let r1 = s1.take_resolved()?
+    assert r1.method_id == "aws_profile" && r1.source == "config" && r1.aws_region == "us-west-2" && r1.has_configured_profile
+
+    // Saved connection with is_api_key_mode=true and method_id=.None
+    let s2 = ResolveSession.new(ResolveInput {
+        saved: .Some(SavedBedrockConnection {
+            is_api_key_mode: true,
+            method_id: .None,
+            api_key: .Some(std.Redacted.new("  ABSK-raw  ")),
+            values: Map.new(),
+        }),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s2.start(mut cache) is .Resolved
+    let r2 = s2.take_resolved()?
+    assert r2.kind is .BearerToken && r2.method_id == "api_key" && r2.bearer_token.eq_str("ABSK-raw")
+
+    // Saved aws_profile: ini.region beats ambient AWS_REGION, explicit saved region beats ini.region
+    let s3 = ResolveSession.new(ResolveInput {
+        config_ini: .Some(TEST_CONFIG_INI.clone()),
+        credentials_ini: .Some(TEST_CREDS_INI.clone()),
+        env: env_with([("AWS_REGION", "ap-northeast-1")]),
+        saved: .Some(saved_conn("aws_profile", [("profile", "sandbox")])),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s3.start(mut cache) is .Resolved
+    assert s3.take_resolved()?.aws_region == "eu-west-1"
+
+    let s4 = ResolveSession.new(ResolveInput {
+        config_ini: .Some(TEST_CONFIG_INI.clone()),
+        credentials_ini: .Some(TEST_CREDS_INI.clone()),
+        env: env_with([("AWS_REGION", "ap-northeast-1")]),
+        saved: .Some(saved_conn("aws_profile", [("profile", "sandbox"), ("region", "ca-central-1")])),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s4.start(mut cache) is .Resolved
+    assert s4.take_resolved()?.aws_region == "ca-central-1"
+
+    // Saved aws_keys beats env bearer token
+    let s5 = ResolveSession.new(ResolveInput {
+        env: env_with([("AWS_BEARER_TOKEN_BEDROCK", "ABSK-env")]),
+        saved: .Some(saved_conn("aws_keys", [("accessKeyId", "AKIASAVED"), ("secretAccessKey", "SKSAVED")])),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s5.start(mut cache) is .Resolved
+    let r5 = s5.take_resolved()?
+    assert r5.method_id == "aws_keys" && r5.credentials.access_key_id == "AKIASAVED"
+    // apply_configured_bedrock_profile updates region when unconfigured
+    let ps = parse_aws_config(.Some(TEST_CONFIG_INI.clone()), .None)
+    apply_configured_bedrock_profile(ps, "sandbox", mut r5)
+    assert r5.has_configured_profile && r5.has_configured_region && r5.aws_region == "eu-west-1"
+}
+
+test "join_home_path preserves root base and non-ASCII UTF-8 segments" {
+    assert join_home_path("/", ".aws/config") == "/.aws/config"
+    assert join_home_path("/", "/.aws/config") == "/.aws/config"
+    assert join_home_path("/", "") == "/"
+    assert join_home_path("///", ".aws/config") == "/.aws/config"
+    assert join_home_path("\\", ".aws/config") == "\\.aws\\config"
+    assert join_home_path("/home/alice", ".aws/café/日本語/tok.json") == "/home/alice/.aws/café/日本語/tok.json"
+    assert join_home_path("C:\\Users\\alice\\", ".aws/café/日本語/tok.json") == "C:\\Users\\alice\\.aws\\café\\日本語\\tok.json"
+    assert join_home_path("", ".aws/café") == ".aws/café"
+}
+
+test "xml_find_text rejects all markup declarations and WebIdentity scrubs echoed token on error" {
+    let p_path: Vec<str> = ["R", "V"]
+    assert (try xml_find_text("<!doctype x><R><V>1</V></R>", p_path.view_of())).is_err()
+    assert (try xml_find_text("<!ELEMENT R ANY><R><V>1</V></R>", p_path.view_of())).is_err()
+    assert (try xml_find_text("<!ATTLIST R id ID #IMPLIED><R><V>1</V></R>", p_path.view_of())).is_err()
+
+    // Ambient role chain: STS error echoing WebIdentityToken must be scrubbed before storing in ambient_failures
+    let cache = CredentialCache.new()
+    let s = ResolveSession.new(ResolveInput {
+        env: env_with([
+            ("AWS_REGION", "us-east-1"),
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", "/run/wi"),
+            ("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/eks"),
+            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://198.51.100.7/bad"),
+        ]),
+        files: env_with([("/run/wi", "super-secret-jwt-987654")]),
+        now_ms: BASE_NOW_MS,
+    })
+    assert s.start(mut cache) is .NeedsHttp
+    let _ = s.take_http()?
+    assert s.resume_http(http_resp(403, sts_denied_xml("bad token super-secret-jwt-987654")), mut cache) is .Failed
+    let msg = s.error().message
+    assert msg.contains("AccessDenied") && msg.contains("<redacted>") && !msg.contains("super-secret-jwt-987654")
+}

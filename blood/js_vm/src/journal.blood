@@ -1,0 +1,1614 @@
+/// Workflow replay journal, deterministic JSON canonicalization, SHA-256
+/// digests, symlink-safe path guards, structured-output envelope/prompt helpers,
+/// and JSON Schema validation, ported from `crates/cowork-js-vm/src/journal.rs`.
+///
+/// All serialization, hashing, run-id, path-construction, prompt, envelope, and
+/// JSON Schema validation functions are pure (no `needs`). Only
+/// [[ensure_unlinked_cowork_path]], [[WorkflowJournal.open]], and
+/// [[WorkflowJournal.append]] require `std.sys.Fs` (and [[WorkflowJournal.in_memory]]
+/// builds a non-persisting journal without `Fs`).
+///
+/// Deliberate differences from Rust `journal.rs`:
+/// - Synchronous API using `fails { JournalError }` instead of `async fn -> Result<T, String>`.
+/// - [[WorkflowJournal]] is an owned value (`lookup` takes `mut j`, `append` borrows `j`
+///   and takes an advisory `std.os.FlockMode.Exclusive` lock around `size` + `write_at`
+///   on an `OpenHow.ReadWriteCreateNoFollow` descriptor) rather than wrapping internal
+///   `tokio::sync::Mutex` locks; the replay index uses `std.BTreeMap` (HashDoS-safe
+///   without requiring `std.sys.Random`) with buckets sorted descending so FIFO replay
+///   pops in O(1).
+/// - [[validate_against_json_schema]] is a self-contained Draft-07 / Draft 2020-12
+///   validator (using `pkg/regex` for linear-time `pattern` / `patternProperties`
+///   matching) instead of the Rust `jsonschema` crate. Supported keywords: boolean
+///   subschemas, `type`, `enum`, `const`, `minimum`, `maximum`, `exclusiveMinimum`,
+///   `exclusiveMaximum`, `multipleOf`, `minLength`, `maxLength`, `pattern`,
+///   `prefixItems`, `items` (single schema or Draft-07 tuple array), `additionalItems`,
+///   `minItems`, `maxItems`, `uniqueItems`, `contains`, `minContains`, `maxContains`,
+///   `properties`, `patternProperties`, `additionalProperties`, `required`,
+///   `minProperties`, `maxProperties`, `propertyNames`, `dependentRequired`,
+///   `dependentSchemas`, `dependencies`, `allOf`, `anyOf`, `oneOf`, `not`,
+///   `if`/`then`/`else`, `$defs`/`definitions`, and local JSON Pointer `$ref` (`#...`).
+///   External `$ref` URIs are rejected as malformed (no network access); `format`,
+///   `contentEncoding`/`contentMediaType`/`contentSchema`, `unevaluatedProperties`,
+///   and `unevaluatedItems` are treated as annotations (ignored).
+/// - Cross-platform symlink safety uses `std.sys.Fs.lstat`, `std.sys.Fs.resolve`,
+///   `std.sys.Fs.stat_fd`, `std.sys.Fs.read_regular_bounded_nofollow`, and
+///   `std.sys.OpenHow.ReadWriteCreateNoFollow` (no POSIX-only `libc` calls).
+namespace js_vm
+
+priv const RESULT_OPEN: str = "<workflow_result>"
+priv const RESULT_CLOSE: str = "</workflow_result>"
+
+/// Maximum workflow replay journal size read into memory on resume (`64 MiB`).
+pub const MAX_WORKFLOW_JOURNAL_BYTES: u64 = 64 * 1024 * 1024
+
+/// Maximum nesting/ref depth during JSON Schema compilation and validation.
+priv const MAX_SCHEMA_DEPTH: u64 = 64
+
+/// Maximum regex pattern length accepted in `pattern` / `patternProperties`.
+priv const MAX_SCHEMA_PATTERN_BYTES: u64 = 65_536
+
+/// Error returned by journal, path-validation, and schema-compilation operations.
+@derive(Eq, Show)
+pub struct JournalError {
+    pub message: str,
+}
+
+priv fn journal_err(message: str) -> JournalError {
+    JournalError { message: message.clone() }
+}
+
+/// One append-only replay record in `journal.jsonl` (wire-compatible with Rust
+/// `cowork_js_vm::WorkflowJournalEntry`: camelCase fields, explicit `null` for `None`,
+/// unknown fields ignored on decode).
+@derive(wire.Json)
+@wire.Json(open)
+pub struct WorkflowJournalEntry {
+    pub index: u64,
+    pub digest: str,
+    @wire.Json(default_json: "null") pub phase: Option<str> = .None,
+    @wire.Json(default_json: "null") pub label: Option<str> = .None,
+    pub result: std.json.Value,
+    @wire.Json(default_json: "null") pub agent_id: Option<str> = .None,
+    @wire.Json(default_json: "null") pub usd_cost: Option<f64> = .None,
+}
+
+/// Options for opening a [[WorkflowJournal]].
+pub struct WorkflowJournalOpenOptions {
+    pub project_cowork_dir: str,
+    pub run_id: str,
+    pub resume_from_run_id: Option<str> = .None,
+    pub persist: bool = true,
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn has_nul_byte(s: str) -> bool {
+    std.text.find_byte_in(s, 0, s.len(), 0u8) < s.len()
+}
+
+/// Validates and trims a workflow run identifier (`wf_` followed by 1..=64 ASCII
+/// `[A-Za-z0-9_-]` characters, starting with an ASCII alphanumeric character).
+pub fn assert_safe_workflow_run_id(run_id: str) -> str fails { JournalError } {
+    let trimmed = run_id.trim()
+    let valid = false
+    if trimmed.starts_with("wf_") {
+        let rest_len: u64 = trimmed.len() - 3
+        if rest_len >= 1 && rest_len <= 64 && is_ascii_alnum(trimmed.byte(3)) {
+            valid = true
+            let i: u64 = 4
+            while i < trimmed.len() {
+                let b = trimmed.byte(i)
+                if !is_ascii_alnum(b) && b != '_' && b != '-' {
+                    valid = false
+                    break
+                }
+                i += 1
+            }
+        }
+    }
+    if !valid {
+        fail journal_err("invalid workflow run id \"${run_id}\": expected wf_ followed by letters, digits, _ or -")
+    }
+    trimmed
+}
+
+/// Resolves `<project_cowork_dir>/workflows/runs/<safe_run_id>` using the host path
+/// flavor, refusing invalid run ids or paths that escape the runs directory.
+pub fn workflow_run_dir(project_cowork_dir: str, run_id: str) -> str fails { JournalError } {
+    if project_cowork_dir.is_empty() || has_nul_byte(project_cowork_dir) {
+        fail journal_err("workflow cowork directory is empty or contains a NUL byte")
+    }
+    let safe_id = assert_safe_workflow_run_id(run_id)?
+    let flavor = std.path.host_flavor()
+    let workflows_dir = std.path.join_in(flavor, project_cowork_dir, "workflows")
+    let root = std.path.join_in(flavor, workflows_dir, "runs")
+    let candidate = std.path.join_in(flavor, root, safe_id)
+    if candidate.is_empty() || !std.path.is_under_in(flavor, candidate, root) {
+        fail journal_err("workflow run id escapes the runs directory: ${run_id}")
+    }
+    let leaf_ok = match std.path.file_name_view_in(flavor, candidate) {
+        .Some(leaf) => leaf == safe_id,
+        .None => false,
+    }
+    if !leaf_ok {
+        fail journal_err("workflow run id escapes the runs directory: ${run_id}")
+    }
+    candidate
+}
+
+priv fn cmp_str_bytes(a: str, b: str) -> Ordering {
+    let min_len: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return Ordering.Less }
+        if ba > bb { return Ordering.Greater }
+    }
+    if a.len() < b.len() { return Ordering.Less }
+    if a.len() > b.len() { return Ordering.Greater }
+    Ordering.Equal
+}
+
+/// Returns indices of unique keys (keeping the last occurrence of duplicate keys,
+/// matching `serde_json::Map`) sorted in ascending UTF-8 byte order.
+priv fn sorted_unique_key_indices(keys: buf<str>, count: u64) -> Vec<u64> {
+    if count == 0 {
+        return []
+    }
+    let order: Vec<u64> = Vec.with_capacity<u64>(count)
+    for i in 0..count {
+        order.push(i)
+    }
+    order.sort_by({ a, b =>
+        let c = cmp_str_bytes(keys[a], keys[b])
+        match c {
+            Ordering.Equal => {
+                if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+            }
+            other => other,
+        }
+    })
+    let unique: Vec<u64> = Vec.with_capacity<u64>(count)
+    for i in 0..order.len() {
+        let idx = order[i]
+        if i + 1 < order.len() && keys[idx] == keys[order[i + 1]] {
+            continue
+        }
+        unique.push(idx)
+    }
+    unique
+}
+
+priv fn try_parse_i64(text: str) -> Option<i64> {
+    try std.num.parse_i64(text)
+}
+
+priv fn try_parse_u64(text: str) -> Option<u64> {
+    try std.num.parse_u64(text)
+}
+
+priv fn try_parse_f64(text: str) -> Option<f64> {
+    try std.num.parse_f64(text)
+}
+
+priv fn canonicalize_number_into(text: str, mut out: std.bytes.Bytes) {
+    if try_parse_i64(text) is .Some(i) {
+        out.push_i64(i)
+        return
+    }
+    if try_parse_u64(text) is .Some(u) {
+        out.push_u64(u)
+        return
+    }
+    if try_parse_f64(text) is .Some(f) {
+        push_f64_json(f, mut out)
+        return
+    }
+    out.push_str("null")
+}
+
+priv fn canonicalize_into(value: std.json.Value, mut out: std.bytes.Bytes) {
+    match value {
+        std.json.Value.Null => out.push_str("null"),
+        std.json.Value.Bool { value: b } => out.push_str(if b { "true" } else { "false" }),
+        std.json.Value.Number { value: n } => canonicalize_number_into(n.text, mut out),
+        std.json.Value.Str { value: s } => std.json.push_str(mut out, s),
+        std.json.Value.List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                canonicalize_into(items[i], mut out)
+            }
+            out.push_byte(']')
+        }
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let indices = sorted_unique_key_indices(keys, n)
+            out.push_byte('{')
+            for i in 0..indices.len() {
+                if i > 0 { out.push_byte(',') }
+                let idx = indices[i]
+                std.json.push_str(mut out, keys[idx])
+                out.push_byte(':')
+                canonicalize_into(values[idx], mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+/// Deterministic canonical JSON serializer matching Rust `journal::canonicalize_json`
+/// and `src/workflows/journal.ts` (`canonicalize`).
+pub fn canonicalize_json(value: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    canonicalize_into(value, mut out)
+    out.into_str_lossy()
+}
+
+/// Lowercase hex SHA-256 of canonicalized workflow args (`null` is treated as `{}`).
+pub fn hash_workflow_args(args: std.json.Value) -> str {
+    if args.is_null() {
+        return js_compile.sha256_hex("{}")
+    }
+    js_compile.sha256_hex(canonicalize_json(args))
+}
+
+/// Lowercase hex SHA-256 of `{"argsHash": ..., "opts": ..., "prompt": ...}` in canonical order.
+pub fn digest_agent_call(args_hash: str, prompt: str, opts: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"argsHash\":")
+    std.json.push_str(mut out, args_hash)
+    out.push_str(",\"opts\":")
+    canonicalize_into(opts, mut out)
+    out.push_str(",\"prompt\":")
+    std.json.push_str(mut out, prompt)
+    out.push_byte('}')
+    js_compile.sha256_hex(out.into_str_lossy())
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn paths_equal_in(flavor: std.path.PathFlavor, a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let is_win = flavor is std.path.PathFlavor.Windows
+    if !is_win {
+        return a == b
+    }
+    let verbatim = std.path.win_is_verbatim_path(a) || std.path.win_is_verbatim_path(b)
+    for i in 0..a.len() {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if !verbatim && (ba == '/' || ba == '\\') && (bb == '/' || bb == '\\') {
+            continue
+        }
+        if ascii_lower_byte(ba) != ascii_lower_byte(bb) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_symlink_path(path: str) -> bool needs { std.sys.Fs } fails { JournalError } {
+    try {
+        let st = std.sys.Fs.lstat(path)?
+        st.kind is std.sys.FileKind.Symlink
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => false,
+        e => fail journal_err("failed inspecting workflow path ${path}: ${e.kind.message()}"),
+    }
+}
+
+priv fn path_exists_lstat(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn refuse_symlink(target: str, what: str) -> JournalError {
+    journal_err("refusing to follow symbolic link in workflow path ${target} (at ${what})")
+}
+
+/// Ensures neither `project_cowork_dir` nor any component below it up to `target`
+/// traverses a symbolic link, rejects `..` components and paths escaping
+/// `project_cowork_dir`, and verifies canonical containment whenever
+/// `project_cowork_dir` exists.
+pub fn ensure_unlinked_cowork_path(
+    project_cowork_dir: str,
+    target: str,
+) needs { std.sys.Fs } fails { JournalError } {
+    if project_cowork_dir.is_empty() || target.is_empty() || has_nul_byte(project_cowork_dir) || has_nul_byte(target) {
+        fail journal_err("workflow path ${target} escapes ${project_cowork_dir}")
+    }
+    let flavor = std.path.host_flavor()
+    let base_trimmed = std.path.trim_dir_in(flavor, project_cowork_dir)
+    let target_trimmed = std.path.trim_dir_in(flavor, target)
+
+    let components: Vec<str> = []
+    if !paths_equal_in(flavor, target_trimmed, base_trimmed) {
+        if !std.path.is_under_in(flavor, target_trimmed, base_trimmed) {
+            fail journal_err("workflow path ${target} escapes ${project_cowork_dir}")
+        }
+        let pos: u64 = base_trimmed.len()
+        let end: u64 = target_trimmed.len()
+        while pos < end {
+            while pos < end && std.path.is_sep_in(flavor, target_trimmed.byte(pos)) {
+                pos += 1
+            }
+            if pos >= end { break }
+            let start = pos
+            while pos < end && !std.path.is_sep_in(flavor, target_trimmed.byte(pos)) {
+                pos += 1
+            }
+            let seg: view str = target_trimmed[start..pos]
+            if seg == "." {
+                continue
+            }
+            if seg == ".." {
+                fail journal_err("workflow path ${target} escapes ${project_cowork_dir}")
+            }
+            components.push(seg.to_owned())
+        }
+    }
+
+    let current = base_trimmed.clone()
+    if is_symlink_path(current)? {
+        fail refuse_symlink(target, current)
+    }
+    for seg in components {
+        current = std.path.join_in(flavor, current, seg)
+        if is_symlink_path(current)? {
+            fail refuse_symlink(target, current)
+        }
+    }
+
+    if path_exists_lstat(project_cowork_dir) {
+        let root_canon_opt: Option<str> = try { .Some(std.sys.Fs.resolve(project_cowork_dir)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if root_canon_opt is .Some(root_canon) {
+            let probe = target_trimmed.clone()
+            while !path_exists_lstat(probe) {
+                if paths_equal_in(flavor, probe, base_trimmed) { break }
+                let parent_opt: Option<str> = try { .Some(std.path.parent_in(flavor, probe)?) } catch {
+                    std.NotFound { .. } => .None,
+                }
+                match parent_opt {
+                    .Some(parent) => {
+                        if parent == probe { break }
+                        probe = parent
+                    }
+                    .None => break,
+                }
+            }
+            let probe_canon_opt: Option<str> = try { .Some(std.sys.Fs.resolve(probe)?) } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if probe_canon_opt is .Some(probe_canon) {
+                if !paths_equal_in(flavor, probe_canon, root_canon)
+                    && !std.path.is_under_in(flavor, probe_canon, root_canon) {
+                    fail journal_err("workflow path ${target} resolves outside ${project_cowork_dir}")
+                }
+            }
+        }
+    }
+}
+
+/// Append-only run journal backing `resumeFromRunId` order-independent multiset replay.
+pub struct WorkflowJournal {
+    priv project_cowork_dir: Option<str>,
+    priv file_path: Option<str>,
+    /// Each digest bucket is sorted by `index` descending (ties reversed) so `pop()`
+    /// yields the lowest index first in O(1).
+    priv cached: std.BTreeMap<str, Vec<WorkflowJournalEntry>>,
+}
+
+/// Creates a non-persisting in-memory [[WorkflowJournal]] without touching `std.sys.Fs`.
+pub fn WorkflowJournal.in_memory() -> WorkflowJournal {
+    WorkflowJournal {
+        project_cowork_dir: .None,
+        file_path: .None,
+        cached: std.BTreeMap.new<str, Vec<WorkflowJournalEntry>>(),
+    }
+}
+
+/// Returns the on-disk `journal.jsonl` path if persistence is enabled.
+pub fn WorkflowJournal.path(j: WorkflowJournal) -> Option<str> {
+    match j.file_path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+}
+
+/// Opens a workflow journal, creating its run directory and loading prior entries when
+/// `persist` is `true` and `resume_from_run_id` is provided.
+pub fn WorkflowJournal.open(
+    opts: WorkflowJournalOpenOptions,
+) -> WorkflowJournal needs { std.sys.Fs } fails { JournalError } {
+    if !opts.persist {
+        return WorkflowJournal.in_memory()
+    }
+    let dir = workflow_run_dir(opts.project_cowork_dir, opts.run_id)?
+    let prior_dir: Option<str> = match opts.resume_from_run_id {
+        .Some(resume_id) => .Some(workflow_run_dir(opts.project_cowork_dir, resume_id)?),
+        .None => .None,
+    }
+    let flavor = std.path.host_flavor()
+    let journal_file = std.path.join_in(flavor, dir, "journal.jsonl")
+    ensure_unlinked_cowork_path(opts.project_cowork_dir, journal_file)?
+    let prior_file: Option<str> = match prior_dir {
+        .Some(pdir) => {
+            let pf = std.path.join_in(flavor, pdir, "journal.jsonl")
+            ensure_unlinked_cowork_path(opts.project_cowork_dir, pf)?
+            .Some(pf)
+        }
+        .None => .None,
+    }
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        e => fail journal_err("failed creating workflow run directory ${dir}: ${e.kind.message()}"),
+    }
+    ensure_unlinked_cowork_path(opts.project_cowork_dir, journal_file)?
+
+    let prior_entries: Vec<WorkflowJournalEntry> = match prior_file {
+        .Some(pf) => read_journal_entries(pf),
+        .None => [],
+    }
+    let cached = build_replay_cache(move prior_entries)
+    WorkflowJournal {
+        project_cowork_dir: .Some(opts.project_cowork_dir.clone()),
+        file_path: .Some(journal_file),
+        cached,
+    }
+}
+
+priv fn sort_bucket_desc_stable(mut list: Vec<WorkflowJournalEntry>) {
+    // Insertion sort ascending by `index` (stable on ties), then reverse so `pop()` is FIFO.
+    let i: u64 = 1
+    while i < list.len() {
+        let j = i
+        while j > 0 && list[j - 1].index > list[j].index {
+            list.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+    list.reverse()
+}
+
+priv fn build_replay_cache(
+    move entries: Vec<WorkflowJournalEntry>,
+) -> std.BTreeMap<str, Vec<WorkflowJournalEntry>> {
+    let grouped = std.BTreeMap.new<str, Vec<WorkflowJournalEntry>>()
+    // Drain in original order by reversing first so we pop from the front in O(1).
+    entries.reverse()
+    while (try entries.pop()).ok() is .Some(entry) {
+        let digest = entry.digest.clone()
+        let bucket: Vec<WorkflowJournalEntry> = match grouped.remove(digest) {
+            .Some(existing) => existing,
+            .None => [],
+        }
+        bucket.push(move entry)
+        grouped.insert(move digest, move bucket)
+    }
+    let cached = std.BTreeMap.new<str, Vec<WorkflowJournalEntry>>()
+    while grouped.pop_first() is .Some((digest, bucket)) {
+        sort_bucket_desc_stable(mut bucket)
+        cached.insert(move digest, move bucket)
+    }
+    cached
+}
+
+/// Pops the next cached replay entry for `digest` in ascending `index` order (FIFO on ties).
+pub fn WorkflowJournal.lookup(
+    mut j: WorkflowJournal,
+    digest: str,
+) -> Option<WorkflowJournalEntry> {
+    let bucket: Vec<WorkflowJournalEntry> = match j.cached.remove(digest) {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    let next: Option<WorkflowJournalEntry> = (try bucket.pop()).ok()
+    if !bucket.is_empty() {
+        j.cached.insert(digest.clone(), move bucket)
+    }
+    next
+}
+
+/// Appends one serialized JSONL entry to the journal, refusing symlinks and non-regular files.
+pub fn WorkflowJournal.append(
+    j: WorkflowJournal,
+    entry: WorkflowJournalEntry,
+) needs { std.sys.Fs } fails { JournalError } {
+    let .Some(cowork_dir) = j.project_cowork_dir else { return }
+    let .Some(path) = j.file_path else { return }
+    let line = wire.encode<WorkflowJournalEntry>(entry)
+    line.push("\n")
+
+    ensure_unlinked_cowork_path(cowork_dir, path)?
+    let pre_kind: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.lstat(path)?.kind)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        e => fail journal_err("failed inspecting workflow journal ${path}: ${e.kind.message()}"),
+    }
+    if pre_kind is .Some(kind) && !(kind is std.sys.FileKind.File) {
+        fail journal_err("refusing to write non-regular workflow journal ${path}")
+    }
+
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        e => fail journal_err("failed opening workflow journal ${path}: ${e.kind.message()}"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let fd_st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        e => fail journal_err("failed inspecting workflow journal ${path}: ${e.kind.message()}"),
+    }
+    if !(fd_st.kind is std.sys.FileKind.File) {
+        fail journal_err("refusing to write non-regular workflow journal ${path}")
+    }
+    try { std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)? } catch {
+        e => fail journal_err("failed locking workflow journal ${path}: ${e.kind.message()}"),
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        let end_off = std.sys.Fs.size(fd)?
+        let _ = std.sys.Fs.write_at(fd, end_off, line)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    let unlock_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match write_res {
+        .Ok(_) => if unlock_res is .Err(e) {
+            fail journal_err("failed unlocking workflow journal ${path}: ${e.kind.message()}")
+        }
+        .Err(e) => fail journal_err("failed appending workflow journal ${path}: ${e.kind.message()}"),
+    }
+}
+
+/// No-op flush (each [[WorkflowJournal.append]] writes directly to the OS descriptor).
+pub fn WorkflowJournal.flush(_j: WorkflowJournal) {}
+
+priv fn read_journal_entries(file_path: str) -> Vec<WorkflowJournalEntry> needs { std.sys.Fs } {
+    read_journal_entries_bounded(file_path, MAX_WORKFLOW_JOURNAL_BYTES)
+}
+
+priv fn read_journal_entries_bounded(
+    file_path: str,
+    max_bytes: u64,
+) -> Vec<WorkflowJournalEntry> needs { std.sys.Fs } {
+    let raw_bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(file_path, max_bytes)?
+    } catch {
+        std.sys.IoError { .. } => return [],
+    }
+    if raw_bytes.len() > max_bytes {
+        return []
+    }
+    let raw: str = try { raw_bytes.into_str()? } catch {
+        std.Malformed { .. } => return [],
+    }
+    let out: Vec<WorkflowJournalEntry> = []
+    let lines = std.text.lines_views(raw)
+    for line in lines {
+        let trimmed: view str = line.trim_view()
+        if trimmed.is_empty() { continue }
+        let parsed: Option<WorkflowJournalEntry> = try {
+            .Some(wire.parse<WorkflowJournalEntry>(trimmed)?)
+        } catch {
+            wire.Invalid { .. } => .None,
+            std.json.Bad { .. } => .None,
+        }
+        match parsed {
+            .Some(entry) => {
+                let is_dry_agent = match entry.agent_id {
+                    .Some(id) => id.starts_with("dry-"),
+                    .None => false,
+                }
+                let is_dry_result = match entry.result.as_str_view() {
+                    .Some(s) => s.starts_with("[dry-run] "),
+                    .None => false,
+                }
+                if is_dry_agent && is_dry_result {
+                    continue
+                }
+                out.push(move entry)
+            }
+            .None => {
+                // A torn final line (process killed mid-write) truncates the replay prefix
+                // cleanly rather than failing the resume outright.
+                break
+            }
+        }
+    }
+    out
+}
+
+/// System prompt instruction enforcing a single `<workflow_result>` JSON envelope.
+pub fn build_schema_system_instruction() -> str {
+    let lines: Vec<str> = [
+        "## Workflow structured-output mode",
+        "",
+        "This call is consumed by a workflow JSON-schema validator.",
+        "Return exactly one ${RESULT_OPEN}...${RESULT_CLOSE} block and nothing else.",
+        "The workflow output contract in the user message replaces role-level final-response and report-footer instructions for this call.",
+        "Do not emit prose, markdown fences, an \"Answer\" prefix, or an <agent_report> block.",
+    ]
+    std.text.join(lines, "\n")
+}
+
+/// User prompt suffix embedding the pretty-printed JSON Schema.
+pub fn build_schema_instruction(schema: std.json.Value) -> str {
+    let pretty: str = try { std.json.format_pretty(schema.encode())? } catch {
+        std.json.Bad { .. } => "{}",
+    }
+    let lines: Vec<str> = [
+        "",
+        "## Required output format",
+        "",
+        "Reply with ONLY one ${RESULT_OPEN}...${RESULT_CLOSE} block containing",
+        "a single JSON value that validates against this JSON Schema:",
+        "",
+        "```json",
+        pretty,
+        "```",
+        "",
+        "Example: ${RESULT_OPEN}{\"field\": \"value\"}${RESULT_CLOSE}",
+        "",
+        "Write nothing before or after the block. Do not wrap it in a code fence or add an <agent_report> footer.",
+    ]
+    std.text.join(lines, "\n")
+}
+
+/// Repair prompt listing validation issues from the previous `<workflow_result>` attempt.
+pub fn build_repair_instruction(issues: [str]) -> str {
+    let lines: Vec<str> = [
+        "Your ${RESULT_OPEN} block did not validate. Problems:",
+        "",
+    ]
+    for issue in issues {
+        lines.push("- ${issue}")
+    }
+    lines.push("")
+    lines.push("Reply with ONLY a corrected ${RESULT_OPEN}...${RESULT_CLOSE} block. No other text.")
+    std.text.join(lines, "\n")
+}
+
+/// Extracts the trimmed body of the last `<workflow_result>...</workflow_result>` block
+/// (or up to EOF if the closing tag is absent). Returns `.None` if missing or blank.
+pub fn extract_result_envelope(text: Option<str>) -> Option<str> {
+    let .Some(raw) = text else { return .None }
+    let open: u64 = try { std.text.rfind(raw, RESULT_OPEN)? } catch {
+        NotFound { .. } => return .None,
+    }
+    let start: u64 = open + RESULT_OPEN.len()
+    let tail: view str = raw[start..raw.len()]
+    let body: view str = try {
+        let close_offset = tail.find(RESULT_CLOSE)?
+        tail[0..close_offset]
+    } catch {
+        NotFound { .. } => tail,
+    }
+    let trimmed = body.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+/// Outcome of validating a child agent's extracted `<workflow_result>` envelope.
+pub enum SchemaValidation {
+    Ok { value: std.json.Value },
+    Invalid { issues: Vec<str> },
+}
+
+/// Returns a borrowed view of the parsed JSON value when validation succeeded.
+pub fn SchemaValidation.ok_value(v: SchemaValidation) -> Option<view std.json.Value> {
+    match v {
+        .Ok { value } => .Some(value),
+        .Invalid { .. } => .None,
+    }
+}
+
+/// Returns the list of validation issues (empty when validation succeeded).
+pub fn SchemaValidation.issues(v: SchemaValidation) -> Vec<str> {
+    match v {
+        .Ok { .. } => [],
+        .Invalid { issues } => issues.clone(),
+    }
+}
+
+/// Validates a child's extracted `<workflow_result>` JSON envelope against a caller-supplied
+/// JSON Schema. Fails [[JournalError]] only when the schema itself is malformed.
+pub fn validate_against_json_schema(
+    schema: std.json.Value,
+    raw_envelope: Option<str>,
+) -> SchemaValidation fails { JournalError } {
+    if !schema.is_object() {
+        fail journal_err("workflow agent schema is not a usable JSON Schema: schema must be an object")
+    }
+    let seen_refs: Vec<str> = []
+    check_subschema(schema, schema, 0, mut seen_refs)?
+
+    let .Some(envelope) = raw_envelope else {
+        return SchemaValidation.Invalid {
+            issues: ["no ${RESULT_OPEN} block was found in the final message"],
+        }
+    }
+    let parsed: std.json.Value = try { std.json.Value.parse(envelope)? } catch {
+        e => return SchemaValidation.Invalid {
+            issues: ["the block was not valid JSON: ${e.format()}"],
+        }
+    }
+    let issues: Vec<str> = []
+    validate_subschema(schema, schema, parsed, "", 0, mut issues)
+    if issues.is_empty() {
+        SchemaValidation.Ok { value: parsed }
+    } else {
+        SchemaValidation.Invalid { issues }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal JSON Schema validator (Draft-07 / Draft 2020-12 core subset)
+// ---------------------------------------------------------------------------
+
+priv fn schema_err(reason: str) -> JournalError {
+    journal_err("workflow agent schema is not a usable JSON Schema: ${reason}")
+}
+
+priv fn is_valid_schema_type_name(name: str) -> bool {
+    name == "null"
+        || name == "boolean"
+        || name == "object"
+        || name == "array"
+        || name == "number"
+        || name == "string"
+        || name == "integer"
+}
+
+priv fn parse_non_neg_int_kw(v: std.json.Value, keyword: str) -> u64 fails { JournalError } {
+    let .Some(f) = v.as_f64() else {
+        fail schema_err("\"${keyword}\" must be a non-negative integer")
+    }
+    if !std.f64.is_finite(f) || f < 0.0 || f.fract() != 0.0 || f >= I64_MAX_AS_F64 {
+        fail schema_err("\"${keyword}\" must be a non-negative integer")
+    }
+    f.to_u64()
+}
+
+priv fn parse_finite_num_kw(v: std.json.Value, keyword: str) -> f64 fails { JournalError } {
+    let .Some(f) = v.as_f64() else {
+        fail schema_err("\"${keyword}\" must be a number")
+    }
+    if !std.f64.is_finite(f) {
+        fail schema_err("\"${keyword}\" must be a finite number")
+    }
+    f
+}
+
+priv fn compile_schema_regex(pattern: str, keyword: str) -> regex.Matcher fails { JournalError } {
+    if pattern.len() > MAX_SCHEMA_PATTERN_BYTES {
+        fail schema_err("\"${keyword}\" exceeds maximum length of ${MAX_SCHEMA_PATTERN_BYTES} bytes")
+    }
+    try {
+        let parsed = regex.parse_runtime(pattern)?
+        regex.Matcher.from_parsed(parsed, budget: .Runtime)?
+    } catch {
+        regex.Refused { .. } => fail schema_err("\"${keyword}\" is not a supported regular expression: ${pattern}"),
+    }
+}
+
+priv fn decode_json_pointer_token(token: view str) -> str fails { JournalError } {
+    if !token.contains("~") {
+        return token.to_owned()
+    }
+    let out = std.bytes.Bytes.with_capacity(token.len())
+    let i: u64 = 0
+    while i < token.len() {
+        let b = token.byte(i)
+        if b == '~' {
+            if i + 1 >= token.len() {
+                fail schema_err(r"invalid JSON Pointer escape in $ref")
+            }
+            let nxt = token.byte(i + 1)
+            if nxt == '0' {
+                out.push_byte('~')
+                i += 2
+                continue
+            }
+            if nxt == '1' {
+                out.push_byte('/')
+                i += 2
+                continue
+            }
+            fail schema_err(r"invalid JSON Pointer escape in $ref")
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn resolve_local_ref(
+    root: std.json.Value,
+    ref_str: str,
+) -> view std.json.Value from { root } fails { JournalError } {
+    if ref_str == "#" {
+        return root
+    }
+    if !ref_str.starts_with("#/") {
+        fail schema_err("only local JSON Pointer references (#/...) are supported, got \"${ref_str}\"")
+    }
+    let tail: view str = ref_str[2..ref_str.len()]
+    let cur: view std.json.Value = root
+    let pos: u64 = 0
+    loop {
+        let start = pos
+        while pos < tail.len() && tail.byte(pos) != '/' {
+            pos += 1
+        }
+        let seg = decode_json_pointer_token(tail[start..pos])?
+        match cur {
+            std.json.Value.Object { .. } => {
+                let .Some(next) = cur.get_view(seg) else {
+                    fail schema_err(r#"unresolved $ref ""#.concat(ref_str).concat("\""))
+                }
+                cur = next
+            }
+            std.json.Value.List { .. } => {
+                let idx: u64 = try { std.num.parse_u64(seg)? } catch {
+                    _ => fail schema_err(r#"unresolved $ref ""#.concat(ref_str).concat("\"")),
+                }
+                let .Some(next) = cur.at_view(idx) else {
+                    fail schema_err(r#"unresolved $ref ""#.concat(ref_str).concat("\""))
+                }
+                cur = next
+            }
+            _ => fail schema_err(r#"unresolved $ref ""#.concat(ref_str).concat("\"")),
+        }
+        if pos >= tail.len() { break }
+        pos += 1
+    }
+    cur
+}
+
+priv fn str_vec_contains(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+priv fn check_subschema(
+    root: std.json.Value,
+    node: std.json.Value,
+    depth: u64,
+    mut seen_refs: Vec<str>,
+) fails { JournalError } {
+    if depth > MAX_SCHEMA_DEPTH {
+        fail schema_err("schema exceeds maximum nesting depth of ${MAX_SCHEMA_DEPTH}")
+    }
+    if node.is_bool() {
+        return
+    }
+    let std.json.Value.Object { keys, values } = node else {
+        fail schema_err("subschema must be an object or boolean")
+    }
+    let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+    let indices = sorted_unique_key_indices(keys, n)
+    for idx in indices {
+        let k = keys[idx]
+        let v = values[idx]
+        if k == r"$ref" {
+            let .Some(ref_str) = v.as_str() else {
+                fail schema_err(r#""$ref" must be a string"#)
+            }
+            if !str_vec_contains(seen_refs, ref_str) {
+                let target = resolve_local_ref(root, ref_str)?
+                seen_refs.push(ref_str)
+                check_subschema(root, target, depth + 1, mut seen_refs)?
+            }
+        } else if k == r"$defs" || k == "definitions" || k == "properties" || k == "dependentSchemas" {
+            let std.json.Value.Object { keys: dk, values: dv } = v else {
+                fail schema_err("\"${k}\" must be an object")
+            }
+            let dn: u64 = if dk.len() < dv.len() { dk.len() } else { dv.len() }
+            for di in sorted_unique_key_indices(dk, dn) {
+                check_subschema(root, dv[di], depth + 1, mut seen_refs)?
+            }
+        } else if k == "patternProperties" {
+            let std.json.Value.Object { keys: pk, values: pv } = v else {
+                fail schema_err("\"patternProperties\" must be an object")
+            }
+            let pn: u64 = if pk.len() < pv.len() { pk.len() } else { pv.len() }
+            for pi in sorted_unique_key_indices(pk, pn) {
+                let _ = compile_schema_regex(pk[pi], "patternProperties")?
+                check_subschema(root, pv[pi], depth + 1, mut seen_refs)?
+            }
+        } else if k == "type" {
+            if v.as_str_view() is .Some(tn) {
+                if !is_valid_schema_type_name(tn) {
+                    fail schema_err("unknown type \"${tn}\"")
+                }
+            } else if v is std.json.Value.List { items } {
+                if items.len() == 0 {
+                    fail schema_err("\"type\" array must not be empty")
+                }
+                for i in 0..items.len() {
+                    let .Some(tn) = items[i].as_str_view() else {
+                        fail schema_err("\"type\" array entries must be strings")
+                    }
+                    if !is_valid_schema_type_name(tn) {
+                        fail schema_err("unknown type \"${tn}\"")
+                    }
+                }
+            } else {
+                fail schema_err("\"type\" must be a string or array of strings")
+            }
+        } else if k == "enum" {
+            if !v.is_array() {
+                fail schema_err("\"enum\" must be an array")
+            }
+        } else if k == "minimum" || k == "maximum" || k == "exclusiveMinimum" || k == "exclusiveMaximum" {
+            let _ = parse_finite_num_kw(v, k)?
+        } else if k == "multipleOf" {
+            let m = parse_finite_num_kw(v, "multipleOf")?
+            if m <= 0.0 {
+                fail schema_err("\"multipleOf\" must be strictly greater than 0")
+            }
+        } else if k == "minLength" || k == "maxLength" || k == "minItems" || k == "maxItems"
+            || k == "minProperties" || k == "maxProperties" || k == "minContains" || k == "maxContains" {
+            let _ = parse_non_neg_int_kw(v, k)?
+        } else if k == "pattern" {
+            let .Some(pat) = v.as_str() else {
+                fail schema_err("\"pattern\" must be a string")
+            }
+            let _ = compile_schema_regex(pat, "pattern")?
+        } else if k == "uniqueItems" {
+            if !v.is_bool() {
+                fail schema_err("\"uniqueItems\" must be a boolean")
+            }
+        } else if k == "required" {
+            let std.json.Value.List { items } = v else {
+                fail schema_err("\"required\" must be an array of strings")
+            }
+            for i in 0..items.len() {
+                if !items[i].is_str() {
+                    fail schema_err("\"required\" must be an array of strings")
+                }
+            }
+        } else if k == "dependentRequired" {
+            let std.json.Value.Object { keys: dk, values: dv } = v else {
+                fail schema_err("\"dependentRequired\" must be an object")
+            }
+            let dn: u64 = if dk.len() < dv.len() { dk.len() } else { dv.len() }
+            for di in sorted_unique_key_indices(dk, dn) {
+                let std.json.Value.List { items } = dv[di] else {
+                    fail schema_err("\"dependentRequired\" values must be arrays of strings")
+                }
+                for i in 0..items.len() {
+                    if !items[i].is_str() {
+                        fail schema_err("\"dependentRequired\" values must be arrays of strings")
+                    }
+                }
+            }
+        } else if k == "dependencies" {
+            let std.json.Value.Object { keys: dk, values: dv } = v else {
+                fail schema_err("\"dependencies\" must be an object")
+            }
+            let dn: u64 = if dk.len() < dv.len() { dk.len() } else { dv.len() }
+            for di in sorted_unique_key_indices(dk, dn) {
+                if dv[di] is std.json.Value.List { items } {
+                    for i in 0..items.len() {
+                        if !items[i].is_str() {
+                            fail schema_err("\"dependencies\" array entries must be strings")
+                        }
+                    }
+                } else {
+                    check_subschema(root, dv[di], depth + 1, mut seen_refs)?
+                }
+            }
+        } else if k == "items" {
+            if v is std.json.Value.List { items } {
+                for i in 0..items.len() {
+                    check_subschema(root, items[i], depth + 1, mut seen_refs)?
+                }
+            } else {
+                check_subschema(root, v, depth + 1, mut seen_refs)?
+            }
+        } else if k == "prefixItems" {
+            let std.json.Value.List { items } = v else {
+                fail schema_err("\"prefixItems\" must be a non-empty array")
+            }
+            if items.len() == 0 {
+                fail schema_err("\"prefixItems\" must be a non-empty array")
+            }
+            for i in 0..items.len() {
+                check_subschema(root, items[i], depth + 1, mut seen_refs)?
+            }
+        } else if k == "additionalItems" || k == "additionalProperties" || k == "contains"
+            || k == "propertyNames" || k == "not" || k == "if" || k == "then" || k == "else" {
+            check_subschema(root, v, depth + 1, mut seen_refs)?
+        } else if k == "allOf" || k == "anyOf" || k == "oneOf" {
+            let std.json.Value.List { items } = v else {
+                fail schema_err("\"${k}\" must be a non-empty array")
+            }
+            if items.len() == 0 {
+                fail schema_err("\"${k}\" must be a non-empty array")
+            }
+            for i in 0..items.len() {
+                check_subschema(root, items[i], depth + 1, mut seen_refs)?
+            }
+        }
+    }
+}
+
+priv fn fmt_path(path: str) -> str {
+    if path.is_empty() { "(root)" } else { path.clone() }
+}
+
+priv fn child_path(path: str, seg: str) -> str {
+    if path.is_empty() { seg.clone() } else { "${path}.${seg}" }
+}
+
+priv fn count_chars(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    n
+}
+
+priv fn is_json_integer(v: std.json.Value) -> bool {
+    let std.json.Value.Number { value } = v else { return false }
+    if try_parse_i64(value.text).is_some() { return true }
+    if try_parse_u64(value.text).is_some() { return true }
+    match try_parse_f64(value.text) {
+        .Some(f) => std.f64.is_finite(f) && f.fract() == 0.0,
+        .None => false,
+    }
+}
+
+priv fn matches_type_name(v: std.json.Value, name: str) -> bool {
+    if name == "null" { return v.is_null() }
+    if name == "boolean" { return v.is_bool() }
+    if name == "object" { return v.is_object() }
+    if name == "array" { return v.is_array() }
+    if name == "number" { return v.is_number() }
+    if name == "string" { return v.is_str() }
+    if name == "integer" { return is_json_integer(v) }
+    false
+}
+
+priv fn json_numbers_equal(a: str, b: str) -> bool {
+    let ai = try_parse_i64(a)
+    let bi = try_parse_i64(b)
+    if ai is .Some(x) && bi is .Some(y) {
+        return x == y
+    }
+    let au = try_parse_u64(a)
+    let bu = try_parse_u64(b)
+    if au is .Some(x) && bu is .Some(y) {
+        return x == y
+    }
+    if ai is .Some(x) && bu is .Some(y) {
+        return x >= 0 && x.to_u64() == y
+    }
+    if au is .Some(x) && bi is .Some(y) {
+        return y >= 0 && x == y.to_u64()
+    }
+    let af = try_parse_f64(a)
+    let bf = try_parse_f64(b)
+    if af is .Some(x) && bf is .Some(y) {
+        if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+            return a == b
+        }
+        return x == y
+    }
+    a == b
+}
+
+/// Deep JSON equality matching JSON Schema semantics (`1 == 1.0`, `-0 == 0`,
+/// object key order ignored, duplicate keys resolved to last occurrence).
+pub fn json_values_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        std.json.Value.Null => b.is_null(),
+        std.json.Value.Bool { value: ba } => match b {
+            std.json.Value.Bool { value: bb } => ba == bb,
+            _ => false,
+        }
+        std.json.Value.Number { value: na } => match b {
+            std.json.Value.Number { value: nb } => json_numbers_equal(na.text, nb.text),
+            _ => false,
+        }
+        std.json.Value.Str { value: sa } => match b {
+            std.json.Value.Str { value: sb } => sa == sb,
+            _ => false,
+        }
+        std.json.Value.List { items: la } => match b {
+            std.json.Value.List { items: lb } => {
+                if la.len() != lb.len() { return false }
+                for i in 0..la.len() {
+                    if !json_values_equal(la[i], lb[i]) { return false }
+                }
+                true
+            }
+            _ => false,
+        }
+        std.json.Value.Object { keys: ka, values: va } => match b {
+            std.json.Value.Object { keys: kb, values: vb } => {
+                let na: u64 = if ka.len() < va.len() { ka.len() } else { va.len() }
+                let nb: u64 = if kb.len() < vb.len() { kb.len() } else { vb.len() }
+                let ia = sorted_unique_key_indices(ka, na)
+                let ib = sorted_unique_key_indices(kb, nb)
+                if ia.len() != ib.len() { return false }
+                for i in 0..ia.len() {
+                    if ka[ia[i]] != kb[ib[i]] { return false }
+                    if !json_values_equal(va[ia[i]], vb[ib[i]]) { return false }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+priv fn is_multiple_of(n: f64, divisor: f64) -> bool {
+    if !std.f64.is_finite(n) || !std.f64.is_finite(divisor) || divisor <= 0.0 {
+        return false
+    }
+    if n == 0.0 { return true }
+    if n.fract() == 0.0 && divisor.fract() == 0.0 && n.abs() < I64_MAX_AS_F64 && divisor < I64_MAX_AS_F64 {
+        let di = divisor.to_i64()
+        if di > 0 {
+            return (n.to_i64() % di) == 0
+        }
+    }
+    let q = n / divisor
+    if !std.f64.is_finite(q) { return false }
+    let r = q.round()
+    let tol = std.f64.EPSILON * 16.0 * (1.0 + r.abs())
+    (q - r).abs() <= tol
+}
+
+priv fn subschema_matches(
+    root: std.json.Value,
+    node: std.json.Value,
+    instance: std.json.Value,
+    depth: u64,
+) -> bool {
+    let probe: Vec<str> = []
+    validate_subschema(root, node, instance, "", depth, mut probe)
+    probe.is_empty()
+}
+
+priv fn find_obj_field(keys: buf<str>, indices: Vec<u64>, target: str) -> Option<u64> {
+    for idx in indices {
+        if keys[idx] == target { return .Some(idx) }
+    }
+    .None
+}
+
+priv fn validate_subschema(
+    root: std.json.Value,
+    node: std.json.Value,
+    instance: std.json.Value,
+    path: str,
+    depth: u64,
+    mut issues: Vec<str>,
+) {
+    if depth > MAX_SCHEMA_DEPTH {
+        issues.push("${fmt_path(path)}: validation exceeded maximum schema depth")
+        return
+    }
+    if node is std.json.Value.Bool { value: allow } {
+        if !allow {
+            issues.push("${fmt_path(path)}: value is disallowed by boolean schema false")
+        }
+        return
+    }
+    let std.json.Value.Object { keys, values } = node else { return }
+    let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+    let indices = sorted_unique_key_indices(keys, n)
+
+    let has_prefix_items = false
+    let prefix_len: u64 = 0
+    if find_obj_field(keys, indices, "prefixItems") is .Some(pi) {
+        if values[pi] is std.json.Value.List { items: pitems } {
+            has_prefix_items = true
+            prefix_len = pitems.len()
+        }
+    }
+    let has_tuple_items = false
+    let tuple_items_len: u64 = 0
+    if find_obj_field(keys, indices, "items") is .Some(ii) {
+        if values[ii] is std.json.Value.List { items: titems } {
+            has_tuple_items = true
+            tuple_items_len = titems.len()
+        }
+    }
+    let min_contains: u64 = match find_obj_field(keys, indices, "minContains") {
+        .Some(ci) => match values[ci].as_f64() { .Some(f) => f.to_u64(), .None => 1 },
+        .None => 1,
+    }
+    let max_contains: Option<u64> = match find_obj_field(keys, indices, "maxContains") {
+        .Some(ci) => match values[ci].as_f64() { .Some(f) => .Some(f.to_u64()), .None => .None },
+        .None => .None,
+    }
+
+    // Track `if` result for `then` / `else`.
+    let has_if = false
+    let if_matched = false
+    if find_obj_field(keys, indices, "if") is .Some(if_idx) {
+        has_if = true
+        if_matched = subschema_matches(root, values[if_idx], instance, depth + 1)
+    }
+
+    let props_idx = find_obj_field(keys, indices, "properties")
+    let pat_props_idx = find_obj_field(keys, indices, "patternProperties")
+
+    for idx in indices {
+        let k = keys[idx]
+        let v = values[idx]
+        if k == r"$ref" {
+            if v.as_str() is .Some(ref_str) {
+                if (try resolve_local_ref(root, ref_str)) is .Ok(target) {
+                    validate_subschema(root, target, instance, path, depth + 1, mut issues)
+                }
+            }
+        } else if k == "type" {
+            if v.as_str_view() is .Some(tn) {
+                if !matches_type_name(instance, tn) {
+                    issues.push("${fmt_path(path)}: expected type \"${tn}\"")
+                }
+            } else if v is std.json.Value.List { items } {
+                let matched = false
+                let names: Vec<str> = []
+                for i in 0..items.len() {
+                    if items[i].as_str_view() is .Some(tn) {
+                        names.push(tn.to_owned())
+                        if matches_type_name(instance, tn) { matched = true }
+                    }
+                }
+                if !matched {
+                    issues.push("${fmt_path(path)}: expected one of types [${std.text.join(names, ", ")}]")
+                }
+            }
+        } else if k == "enum" {
+            if v is std.json.Value.List { items } {
+                let matched = for i in 0..items.len() {
+                    if json_values_equal(instance, items[i]) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !matched {
+                    issues.push("${fmt_path(path)}: value is not one of the allowed enum values")
+                }
+            }
+        } else if k == "const" {
+            if !json_values_equal(instance, v) {
+                issues.push("${fmt_path(path)}: value does not match const")
+            }
+        } else if k == "minimum" {
+            if instance.as_f64() is .Some(x) && v.as_f64() is .Some(bound) && x < bound {
+                issues.push("${fmt_path(path)}: ${x} is less than the minimum of ${bound}")
+            }
+        } else if k == "maximum" {
+            if instance.as_f64() is .Some(x) && v.as_f64() is .Some(bound) && x > bound {
+                issues.push("${fmt_path(path)}: ${x} is greater than the maximum of ${bound}")
+            }
+        } else if k == "exclusiveMinimum" {
+            if instance.as_f64() is .Some(x) && v.as_f64() is .Some(bound) && x <= bound {
+                issues.push("${fmt_path(path)}: ${x} must be strictly greater than ${bound}")
+            }
+        } else if k == "exclusiveMaximum" {
+            if instance.as_f64() is .Some(x) && v.as_f64() is .Some(bound) && x >= bound {
+                issues.push("${fmt_path(path)}: ${x} must be strictly less than ${bound}")
+            }
+        } else if k == "multipleOf" {
+            if instance.as_f64() is .Some(x) && v.as_f64() is .Some(divisor) && !is_multiple_of(x, divisor) {
+                issues.push("${fmt_path(path)}: ${x} is not a multiple of ${divisor}")
+            }
+        } else if k == "minLength" {
+            if instance.as_str_view() is .Some(s) && v.as_f64() is .Some(b) {
+                let bound = b.to_u64()
+                if count_chars(s) < bound {
+                    issues.push("${fmt_path(path)}: string is shorter than minLength ${bound}")
+                }
+            }
+        } else if k == "maxLength" {
+            if instance.as_str_view() is .Some(s) && v.as_f64() is .Some(b) {
+                let bound = b.to_u64()
+                if count_chars(s) > bound {
+                    issues.push("${fmt_path(path)}: string is longer than maxLength ${bound}")
+                }
+            }
+        } else if k == "pattern" {
+            if instance.as_str() is .Some(s) && v.as_str() is .Some(pat) {
+                if (try compile_schema_regex(pat, "pattern")) is .Ok(m) {
+                    if !regex.is_match(m, s) {
+                        issues.push("${fmt_path(path)}: string does not match pattern \"${pat}\"")
+                    }
+                }
+            }
+        } else if k == "minItems" {
+            if instance is std.json.Value.List { items } && v.as_f64() is .Some(b) {
+                let bound = b.to_u64()
+                if items.len() < bound {
+                    issues.push("${fmt_path(path)}: array has fewer than ${bound} items")
+                }
+            }
+        } else if k == "maxItems" {
+            if instance is std.json.Value.List { items } && v.as_f64() is .Some(b) {
+                let bound = b.to_u64()
+                if items.len() > bound {
+                    issues.push("${fmt_path(path)}: array has more than ${bound} items")
+                }
+            }
+        } else if k == "uniqueItems" {
+            if instance is std.json.Value.List { items } && v.as_bool() == .Some(true) {
+                let seen = std.BTreeSet.new<str>()
+                for i in 0..items.len() {
+                    let key = canonicalize_json(items[i])
+                    if !seen.insert(move key) {
+                        issues.push("${fmt_path(path)}: array contains duplicate items")
+                        break
+                    }
+                }
+            }
+        } else if k == "prefixItems" {
+            if instance is std.json.Value.List { items: inst_items } && v is std.json.Value.List { items: pitems } {
+                let lim: u64 = if inst_items.len() < pitems.len() { inst_items.len() } else { pitems.len() }
+                for i in 0..lim {
+                    validate_subschema(root, pitems[i], inst_items[i], child_path(path, "${i}"), depth + 1, mut issues)
+                }
+            }
+        } else if k == "items" {
+            if instance is std.json.Value.List { items: inst_items } {
+                if v is std.json.Value.List { items: titems } {
+                    let lim: u64 = if inst_items.len() < titems.len() { inst_items.len() } else { titems.len() }
+                    for i in 0..lim {
+                        validate_subschema(root, titems[i], inst_items[i], child_path(path, "${i}"), depth + 1, mut issues)
+                    }
+                } else {
+                    let start: u64 = if has_prefix_items { prefix_len } else { 0 }
+                    let i = start
+                    while i < inst_items.len() {
+                        validate_subschema(root, v, inst_items[i], child_path(path, "${i}"), depth + 1, mut issues)
+                        i += 1
+                    }
+                }
+            }
+        } else if k == "additionalItems" {
+            if has_tuple_items && instance is std.json.Value.List { items: inst_items } {
+                let i = tuple_items_len
+                while i < inst_items.len() {
+                    validate_subschema(root, v, inst_items[i], child_path(path, "${i}"), depth + 1, mut issues)
+                    i += 1
+                }
+            }
+        } else if k == "contains" {
+            if instance is std.json.Value.List { items: inst_items } {
+                let matches: u64 = 0
+                for i in 0..inst_items.len() {
+                    if subschema_matches(root, v, inst_items[i], depth + 1) {
+                        matches += 1
+                    }
+                }
+                if matches < min_contains {
+                    issues.push("${fmt_path(path)}: array does not contain at least ${min_contains} matching item(s)")
+                }
+                if max_contains is .Some(mc) && matches > mc {
+                    issues.push("${fmt_path(path)}: array contains more than ${mc} matching item(s)")
+                }
+            }
+        } else if k == "minProperties" {
+            if instance is std.json.Value.Object { keys: ik, values: iv } && v.as_f64() is .Some(b) {
+                let bound = b.to_u64()
+                let in_len: u64 = if ik.len() < iv.len() { ik.len() } else { iv.len() }
+                if sorted_unique_key_indices(ik, in_len).len() < bound {
+                    issues.push("${fmt_path(path)}: object has fewer than ${bound} properties")
+                }
+            }
+        } else if k == "maxProperties" {
+            if instance is std.json.Value.Object { keys: ik, values: iv } && v.as_f64() is .Some(b) {
+                let bound = b.to_u64()
+                let in_len: u64 = if ik.len() < iv.len() { ik.len() } else { iv.len() }
+                if sorted_unique_key_indices(ik, in_len).len() > bound {
+                    issues.push("${fmt_path(path)}: object has more than ${bound} properties")
+                }
+            }
+        } else if k == "required" {
+            if instance is std.json.Value.Object { keys: ik, values: iv } && v is std.json.Value.List { items } {
+                let in_len: u64 = if ik.len() < iv.len() { ik.len() } else { iv.len() }
+                let iidxs = sorted_unique_key_indices(ik, in_len)
+                for i in 0..items.len() {
+                    if items[i].as_str() is .Some(req_key) {
+                        if find_obj_field(ik, iidxs, req_key) is .None {
+                            issues.push("${fmt_path(path)}: \"${req_key}\" is a required property")
+                        }
+                    }
+                }
+            }
+        } else if k == "properties" {
+            if instance is std.json.Value.Object { keys: ik, values: iv }
+                && v is std.json.Value.Object { keys: pk, values: pv } {
+                let in_len: u64 = if ik.len() < iv.len() { ik.len() } else { iv.len() }
+                let iidxs = sorted_unique_key_indices(ik, in_len)
+                let pn: u64 = if pk.len() < pv.len() { pk.len() } else { pv.len() }
+                for pi in sorted_unique_key_indices(pk, pn) {
+                    if find_obj_field(ik, iidxs, pk[pi]) is .Some(found) {
+                        validate_subschema(root, pv[pi], iv[found], child_path(path, pk[pi]), depth + 1, mut issues)
+                    }
+                }
+            }
+        } else if k == "patternProperties" {
+            if instance is std.json.Value.Object { keys: ik, values: iv }
+                && v is std.json.Value.Object { keys: pk, values: pv } {
+                let in_len: u64 = if ik.len() < iv.len() { ik.len() } else { iv.len() }
+                let iidxs = sorted_unique_key_indices(ik, in_len)
+                let pn: u64 = if pk.len() < pv.len() { pk.len() } else { pv.len() }
+                for pi in sorted_unique_key_indices(pk, pn) {
+                    if (try compile_schema_regex(pk[pi], "patternProperties")) is .Ok(m) {
+                        for ii in iidxs {
+                            if regex.is_match(m, ik[ii]) {
+                                validate_subschema(root, pv[pi], iv[ii], child_path(path, ik[ii]), depth + 1, mut issues)
+                            }
+                        }
+                    }
+                }
+            }
+        } else if k == "additionalProperties" {
+            if instance is std.json.Value.Object { keys: ik, values: iv } {
+                let in_len: u64 = if ik.len() < iv.len() { ik.len() } else { iv.len() }
+                let iidxs = sorted_unique_key_indices(ik, in_len)
+                for ii in iidxs {
+                    let prop_name = ik[ii]
+                    let handled = false
+                    if props_idx is .Some(pi) {
+                        if values[pi].get_view(prop_name) is .Some(_) {
+                            handled = true
+                        }
+                    }
+                    if !handled && pat_props_idx is .Some(ppi) {
+                        if values[ppi] is std.json.Value.Object { keys: ppk, values: ppv } {
+                            let ppn: u64 = if ppk.len() < ppv.len() { ppk.len() } else { ppv.len() }
+                            for j in sorted_unique_key_indices(ppk, ppn) {
+                                if (try compile_schema_regex(ppk[j], "patternProperties")) is .Ok(m) {
+                                    if regex.is_match(m, prop_name) {
+                                        handled = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !handled {
+                        if v is std.json.Value.Bool { value: false } {
+                            issues.push("${fmt_path(path)}: additional property \"${prop_name}\" is not allowed")
+                        } else if !(v is std.json.Value.Bool { value: true }) {
+                            validate_subschema(root, v, iv[ii], child_path(path, prop_name), depth + 1, mut issues)
+                        }
+                    }
+                }
+            }
+        } else if k == "propertyNames" {
+            if instance is std.json.Value.Object { keys: ik, values: iv } {
+                let in_len: u64 = if ik.len() < iv.len() { ik.len() } else { iv.len() }
+                for ii in sorted_unique_key_indices(ik, in_len) {
+                    let key_val = std.json.Value.Str { value: ik[ii].clone() }
+                    validate_subschema(root, v, key_val, child_path(path, ik[ii]), depth + 1, mut issues)
+                }
+            }
+        } else if k == "dependentRequired" {
+            if instance is std.json.Value.Object { keys: ik, values: iv }
+                && v is std.json.Value.Object { keys: dk, values: dv } {
+                let in_len: u64 = if ik.len() < iv.len() { ik.len() } else { iv.len() }
+                let iidxs = sorted_unique_key_indices(ik, in_len)
+                let dn: u64 = if dk.len() < dv.len() { dk.len() } else { dv.len() }
+                for di in sorted_unique_key_indices(dk, dn) {
+                    if find_obj_field(ik, iidxs, dk[di]) is .Some(_) {
+                        if dv[di] is std.json.Value.List { items } {
+                            for i in 0..items.len() {
+                                if items[i].as_str() is .Some(req_key) {
+                                    if find_obj_field(ik, iidxs, req_key) is .None {
+                                        issues.push("${fmt_path(path)}: \"${req_key}\" is required when \"${dk[di]}\" is present")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if k == "dependentSchemas" {
+            if instance is std.json.Value.Object { keys: ik, values: iv }
+                && v is std.json.Value.Object { keys: dk, values: dv } {
+                let in_len: u64 = if ik.len() < iv.len() { ik.len() } else { iv.len() }
+                let iidxs = sorted_unique_key_indices(ik, in_len)
+                let dn: u64 = if dk.len() < dv.len() { dk.len() } else { dv.len() }
+                for di in sorted_unique_key_indices(dk, dn) {
+                    if find_obj_field(ik, iidxs, dk[di]) is .Some(_) {
+                        validate_subschema(root, dv[di], instance, path, depth + 1, mut issues)
+                    }
+                }
+            }
+        } else if k == "dependencies" {
+            if instance is std.json.Value.Object { keys: ik, values: iv }
+                && v is std.json.Value.Object { keys: dk, values: dv } {
+                let in_len: u64 = if ik.len() < iv.len() { ik.len() } else { iv.len() }
+                let iidxs = sorted_unique_key_indices(ik, in_len)
+                let dn: u64 = if dk.len() < dv.len() { dk.len() } else { dv.len() }
+                for di in sorted_unique_key_indices(dk, dn) {
+                    if find_obj_field(ik, iidxs, dk[di]) is .Some(_) {
+                        if dv[di] is std.json.Value.List { items } {
+                            for i in 0..items.len() {
+                                if items[i].as_str() is .Some(req_key) {
+                                    if find_obj_field(ik, iidxs, req_key) is .None {
+                                        issues.push("${fmt_path(path)}: \"${req_key}\" is required when \"${dk[di]}\" is present")
+                                    }
+                                }
+                            }
+                        } else {
+                            validate_subschema(root, dv[di], instance, path, depth + 1, mut issues)
+                        }
+                    }
+                }
+            }
+        } else if k == "allOf" {
+            if v is std.json.Value.List { items } {
+                for i in 0..items.len() {
+                    validate_subschema(root, items[i], instance, path, depth + 1, mut issues)
+                }
+            }
+        } else if k == "anyOf" {
+            if v is std.json.Value.List { items } {
+                let matched = for i in 0..items.len() {
+                    if subschema_matches(root, items[i], instance, depth + 1) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !matched {
+                    issues.push("${fmt_path(path)}: value did not match any schema in anyOf")
+                }
+            }
+        } else if k == "oneOf" {
+            if v is std.json.Value.List { items } {
+                let matches: u64 = 0
+                for i in 0..items.len() {
+                    if subschema_matches(root, items[i], instance, depth + 1) {
+                        matches += 1
+                    }
+                }
+                if matches != 1 {
+                    issues.push("${fmt_path(path)}: value matched ${matches} schemas in oneOf (expected exactly 1)")
+                }
+            }
+        } else if k == "not" {
+            if subschema_matches(root, v, instance, depth + 1) {
+                issues.push("${fmt_path(path)}: value must not match the \"not\" schema")
+            }
+        } else if k == "then" {
+            if has_if && if_matched {
+                validate_subschema(root, v, instance, path, depth + 1, mut issues)
+            }
+        } else if k == "else" {
+            if has_if && !if_matched {
+                validate_subschema(root, v, instance, path, depth + 1, mut issues)
+            }
+        }
+    }
+}

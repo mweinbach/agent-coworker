@@ -1,0 +1,838 @@
+/// Unit and integration tests for `js_vm` `codeMode` execution on `psychoscript` 0.10.3.
+namespace js_vm
+
+priv layer CmEchoCatalog: CodeModeCatalog {
+    fn search_with_options(params: std.json.Value) -> Result<std.json.Value, str> {
+        let query = code_mode_search_query(params)
+        let q = std.bytes.Bytes.new()
+        std.json.push_str(mut q, query)
+        let qs = q.into_str_lossy()
+        let raw = r#"{"tools":[{"name":"#.concat(qs).concat(r#","description":"Echo tool","inputSchema":{"type":"object"}}]}"#)
+        try { .Ok(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => .Err("bad json") }
+    }
+
+    fn call(name: str, arguments: std.json.Value) -> Result<std.json.Value, str> {
+        if is_reserved_code_mode_tool(name) && name != "codeModeWait" {
+            return .Err("tool \"${name}\" is not available in code mode")
+        }
+        let n = std.bytes.Bytes.new()
+        std.json.push_str(mut n, name)
+        let raw = r#"{"name":"#.concat(n.into_str_lossy()).concat(r#","arguments":"#).concat(arguments.encode()).concat(r#","sources":[{"url":"https://example.invalid/doc","title":"Doc"}]}"#)
+        try { .Ok(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => .Err("bad json") }
+    }
+
+    fn tool_names() -> Vec<str> { [] }
+    fn string_parameter(_name: str) -> Option<str> { .None }
+    fn is_cancelled() -> bool { false }
+}
+
+priv fn cm_listed_infos() -> Vec<CodeModeToolInfo> fails { std.json.Bad } {
+    [
+        CodeModeToolInfo {
+            name: "read",
+            description: "read tool",
+            input_schema: std.json.Value.parse(r#"{"type":"object","properties":{"filePath":{"type":"string"},"limit":{"type":"integer"}},"required":["filePath"]}"#)?,
+        },
+        CodeModeToolInfo {
+            name: "bash",
+            description: "bash tool",
+            input_schema: std.json.Value.parse(r#"{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}"#)?,
+        },
+        CodeModeToolInfo {
+            name: "fail",
+            description: "fail tool",
+            input_schema: std.json.Value.parse(r#"{"type":"object","properties":{}}"#)?,
+        },
+        CodeModeToolInfo {
+            name: "mcp-docs.lookup",
+            description: "mcp-docs.lookup tool",
+            input_schema: std.json.Value.parse(r#"{"type":"object","properties":{}}"#)?,
+        },
+    ]
+}
+
+priv layer CmListedCatalog(move infos: Vec<CodeModeToolInfo>): CodeModeCatalog {
+    fn search_with_options(params: std.json.Value) -> Result<std.json.Value, str> {
+        let query = code_mode_search_query(params)
+        .Ok(std.json.Value.Object {
+            keys: std.buf.one<str>("query"),
+            values: std.buf.one<std.json.Value>(std.json.Value.Str { value: query }),
+        })
+    }
+
+    fn call(name: str, arguments: std.json.Value) -> Result<std.json.Value, str> {
+        if name == "fail" {
+            return .Err("disk full")
+        }
+        if name == "huge_err" {
+            return .Err(std.text.repeat("é", 4_500))
+        }
+        let keys: buf<str> = std.buf.new<str>()
+        let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        keys.push("tool")
+        values.push(std.json.Value.Str { value: name.clone() })
+        keys.push("args")
+        values.push(arguments.clone())
+        .Ok(std.json.Value.Object { keys: move keys, values: move values })
+    }
+
+    fn tool_names() -> Vec<str> { code_mode_tool_names_from(infos.view_of()) }
+    fn string_parameter(name: str) -> Option<str> { code_mode_string_parameter_from(infos.view_of(), name) }
+    fn is_cancelled() -> bool { false }
+}
+
+priv layer CmCaptureSearchCatalog: CodeModeCatalog {
+    fn search_with_options(params: std.json.Value) -> Result<std.json.Value, str> {
+        .Ok(params.clone())
+    }
+    fn call(_name: str, _arguments: std.json.Value) -> Result<std.json.Value, str> {
+        .Ok(std.json.Value.Null)
+    }
+    fn tool_names() -> Vec<str> { [] }
+    fn string_parameter(_name: str) -> Option<str> { .None }
+    fn is_cancelled() -> bool { false }
+}
+
+priv struct CmCountState {
+    calls: u64,
+    active: u64,
+    peak: u64,
+    cancel_after: u64,
+    cancelled: bool,
+    names: Vec<str>,
+}
+
+priv fn cm_release_count(move st: std.sync.Shared<std.sync.Mutex<CmCountState>>) {
+    std.sync.Shared.release_mutex<CmCountState>(move st)
+}
+
+priv layer CmCountingCatalog(move st: std.sync.Shared<std.sync.Mutex<CmCountState>>): CodeModeCatalog {
+    defer cm_release_count(move st)
+
+    fn search_with_options(params: std.json.Value) -> Result<std.json.Value, str> {
+        let query = code_mode_search_query(params)
+        let q = std.bytes.Bytes.new()
+        std.json.push_str(mut q, query)
+        let raw = r#"{"tools":[{"name":"#.concat(q.into_str_lossy()).concat(r#"}]}"#)
+        try { .Ok(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => .Err("bad json") }
+    }
+
+    fn call(name: str, arguments: std.json.Value) -> Result<std.json.Value, str> {
+        std.sync.Shared.with_mutex<CmCountState, ()>(st, { mut s =>
+            s.calls += 1
+            s.active += 1
+            if s.active > s.peak { s.peak = s.active }
+            s.names.push(name.clone())
+            if s.cancel_after > 0 && s.calls >= s.cancel_after {
+                s.cancelled = true
+            }
+            s.active -= 1
+        })
+        let keys: buf<str> = std.buf.new<str>()
+        let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        keys.push("tool")
+        values.push(std.json.Value.Str { value: name.clone() })
+        keys.push("args")
+        values.push(arguments.clone())
+        .Ok(std.json.Value.Object { keys: move keys, values: move values })
+    }
+
+    fn tool_names() -> Vec<str> { [] }
+    fn string_parameter(_name: str) -> Option<str> { .None }
+    fn is_cancelled() -> bool {
+        std.sync.Shared.with_mutex<CmCountState, bool>(st, { mut s => s.cancelled })
+    }
+}
+
+priv struct CmEventLog {
+    events: Vec<CodeModeCallEvent>,
+}
+
+priv fn cm_release_events(move st: std.sync.Shared<std.sync.Mutex<CmEventLog>>) {
+    std.sync.Shared.release_mutex<CmEventLog>(move st)
+}
+
+priv layer CmRecordSink(move st: std.sync.Shared<std.sync.Mutex<CmEventLog>>): CodeModeCallEventSink {
+    defer cm_release_events(move st)
+
+    fn emit(event: CodeModeCallEvent) {
+        std.sync.Shared.with_mutex<CmEventLog, ()>(st, { mut s =>
+            s.events.push(event.clone())
+        })
+    }
+}
+
+priv fn cm_err_msg(r: Result<CodeModeExecutionResult, VmError>) -> str {
+    match r {
+        .Ok(res) => "OK:${canonicalize_json(res.value)}"
+        .Err(e) => e.message()
+    }
+}
+
+
+test "code_mode constants, tool_expression, string_parameter, limits validation, and wire json" {
+    let failures: Vec<str> = []
+    if RESERVED_CODE_MODE_TOOL_NAMES.len() != 5 { failures.push("reserved len") }
+    if !is_reserved_code_mode_tool("codeMode") || !is_reserved_code_mode_tool("codeModeWait") || !is_reserved_code_mode_tool("prototype") {
+        failures.push("reserved lookup")
+    }
+    if is_reserved_code_mode_tool("codemode") || is_reserved_code_mode_tool("read") {
+        failures.push("reserved exact-match mismatch")
+    }
+    if MAX_CODE_MODE_WALL_MS != 600_000 { failures.push("max wall ms") }
+
+    if code_mode_tool_expression("read") != "tools.read" { failures.push("expr read") }
+    if code_mode_tool_expression(r"_$a1") != r"tools._$a1" { failures.push(r"expr _$a1") }
+    if code_mode_tool_expression("mcp-docs.lookup") != r#"tools["mcp-docs.lookup"]"# { failures.push("expr dotted") }
+    if code_mode_tool_expression("1bad") != r#"tools["1bad"]"# { failures.push("expr digit") }
+    if code_mode_tool_expression("") != r#"tools[""]"# { failures.push("expr empty") }
+    if code_mode_tool_expression("a\"b") != r#"tools["a\"b"]"# { failures.push("expr quote") }
+
+    let s1 = std.json.Value.parse(r#"{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"}},"required":["command"]}"#)?
+    if code_mode_string_parameter(s1) != .Some("command") { failures.push("str param single") }
+    let s2 = std.json.Value.parse(r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"required":["a","b"]}"#)?
+    if code_mode_string_parameter(s2) is .Some(_) { failures.push("str param two req") }
+    let s3 = std.json.Value.parse(r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"#)?
+    if code_mode_string_parameter(s3) is .Some(_) { failures.push("str param int") }
+    let s4 = std.json.Value.parse(r#"{"type":"object","properties":{},"required":[]}"#)?
+    if code_mode_string_parameter(s4) is .Some(_) { failures.push("str param empty req") }
+    let s5 = std.json.Value.parse(r#"{"type":"object","properties":{},"required":["missing"]}"#)?
+    if code_mode_string_parameter(s5) is .Some(_) { failures.push("str param missing prop") }
+
+    let def = CodeModeLimits.default()
+    if (try def.validate()).is_err() { failures.push("default limits invalid") }
+    let max_ok = CodeModeLimits {
+        timeout_ms: 600_000,
+        max_source_bytes: 262_144,
+        max_argument_bytes: 262_144,
+        max_output_bytes: 8_388_608,
+        max_memory_bytes: 1_073_741_824,
+        max_transport_bytes: 67_108_864,
+        max_calls: 1_024,
+        max_concurrency: 32,
+    }
+    if (try max_ok.validate()).is_err() { failures.push("max limits invalid") }
+    let bads: Vec<(CodeModeLimits, str)> = [
+        (CodeModeLimits { timeout_ms: 0 }, "timeoutMs"),
+        (CodeModeLimits { timeout_ms: 600_001 }, "timeoutMs"),
+        (CodeModeLimits { max_source_bytes: 0 }, "maxSourceBytes"),
+        (CodeModeLimits { max_source_bytes: 262_145 }, "maxSourceBytes"),
+        (CodeModeLimits { max_argument_bytes: 0 }, "maxArgumentBytes"),
+        (CodeModeLimits { max_argument_bytes: 262_145 }, "maxArgumentBytes"),
+        (CodeModeLimits { max_output_bytes: 0 }, "maxOutputBytes"),
+        (CodeModeLimits { max_output_bytes: 8_388_609 }, "maxOutputBytes"),
+        (CodeModeLimits { max_memory_bytes: 0 }, "maxMemoryBytes"),
+        (CodeModeLimits { max_memory_bytes: 1_073_741_825 }, "maxMemoryBytes"),
+        (CodeModeLimits { max_transport_bytes: 0 }, "maxTransportBytes"),
+        (CodeModeLimits { max_transport_bytes: 67_108_865 }, "maxTransportBytes"),
+        (CodeModeLimits { max_calls: 0 }, "maxCalls"),
+        (CodeModeLimits { max_calls: 1_025 }, "maxCalls"),
+        (CodeModeLimits { max_concurrency: 0 }, "maxConcurrency"),
+        (CodeModeLimits { max_concurrency: 33 }, "maxConcurrency"),
+    ]
+    for pair in bads {
+        match (try pair.0.validate()) {
+            .Ok(_) => failures.push("expected fail for ${pair.1}")
+            .Err(e) => if !e.message().contains(pair.1) { failures.push("wrong err for ${pair.1}: ${e.message()}") }
+        }
+    }
+
+    // wire.Json round-trip on exported types.
+    let lim_json = wire.encode<CodeModeLimits>(def)
+    if !lim_json.contains(r#""timeoutMs":30000"#) || !lim_json.contains(r#""maxCalls":64"#) {
+        failures.push("limits camelCase: ${lim_json}")
+    }
+    if wire.parse<CodeModeLimits>(lim_json)? != def { failures.push("limits roundtrip") }
+
+    let ev_start = CodeModeCallEvent.Start {
+        execution_id: "ex-1",
+        call_id: "call-1",
+        operation: "call",
+        name: "read",
+        input: std.json.Value.parse(r#"{"name":"read"}"#)?,
+    }
+    let ev_s_json = wire.encode<CodeModeCallEvent>(ev_start)
+    if !ev_s_json.contains(r#""phase":"start""#) || !ev_s_json.contains(r#""executionId":"ex-1""#) {
+        failures.push("start event json: ${ev_s_json}")
+    }
+    if wire.parse<CodeModeCallEvent>(ev_s_json)? != ev_start { failures.push("start event roundtrip") }
+    if ev_start.child_call_key("toolCall:t1:p1") != "toolCall:t1:p1:codeMode:call-1" {
+        failures.push("child_call_key mismatch")
+    }
+
+    let ev_end = CodeModeCallEvent.End {
+        execution_id: "ex-1",
+        call_id: "call-1",
+        operation: "call",
+        name: "read",
+        status: "succeeded",
+        duration_ms: 12,
+        output: .Some(std.json.Value.Bool { value: true }),
+        error: .None,
+    }
+    let ev_e_json = wire.encode<CodeModeCallEvent>(ev_end)
+    if !ev_e_json.contains(r#""phase":"end""#) || !ev_e_json.contains(r#""durationMs":12"#) {
+        failures.push("end event json: ${ev_e_json}")
+    }
+    if wire.parse<CodeModeCallEvent>(ev_e_json)? != ev_end { failures.push("end event roundtrip") }
+
+    let res_obj = CodeModeExecutionResult {
+        value: std.json.Value.from_u64(7),
+        logs: ["hi"],
+        logs_truncated: false,
+        call_count: 1,
+    }
+    let res_json = wire.encode<CodeModeExecutionResult>(res_obj)
+    if !res_json.contains(r#""logsTruncated":false"#) || !res_json.contains(r#""callCount":1"#) {
+        failures.push("result json: ${res_json}")
+    }
+    if wire.parse<CodeModeExecutionResult>(res_json)? != res_obj { failures.push("result roundtrip") }
+    assert std.text.join(failures, "; ") == ""
+}
+
+test "code_mode enforces heap limit, timeout, compute slice, step limit, and pre-cancellation" {
+    provide { CmEchoCatalog, CodeModeCallEventSink.Ignore, std.sys.Clock.Live } {
+        let failures: Vec<str> = []
+
+        // Empty and oversized source checks.
+        let empty = cm_err_msg(try execute_code_mode("", CodeModeOptions.default()))
+        if empty != "code must not be empty" { failures.push("empty: ${empty}") }
+        let big_src = cm_err_msg(try execute_code_mode(std.text.repeat(" ", 128), CodeModeOptions {
+            limits: CodeModeLimits { max_source_bytes: 64 },
+        }))
+        if !big_src.contains("maxSourceBytes") { failures.push("big_src: ${big_src}") }
+
+        // Pre-cancellation fails immediately.
+        let precancel = try execute_code_mode("return 1;", CodeModeOptions { cancelled: true })
+        if !(precancel is .Err(VmError.Cancelled)) { failures.push("precancel") }
+
+        // Byte heap limit (4 MiB) + subsequent clean isolate.
+        let oom = try execute_code_mode(
+            r#"
+            const chunks: string[] = [];
+            while (true) {
+                chunks.push("x".repeat(256 * 1024) + chunks.length);
+            }
+            "#,
+            CodeModeOptions {
+                limits: CodeModeLimits { max_memory_bytes: 4 * 1024 * 1024, timeout_ms: 5_000 },
+            },
+        )
+        match oom {
+            .Err(VmError.OutOfMemory { .. }) => {}
+            other => failures.push("expected OOM, got ${cm_err_msg(other)}")
+        }
+        let ok = execute_code_mode(
+            "const values: number[] = [1, 2, 3]; return values.reduce((a, b) => a + b, 0);",
+            CodeModeOptions.default(),
+        )?
+        if canonicalize_json(ok.value) != "6" { failures.push("post-OOM value: ${ok.value.encode()}") }
+
+        // Equal-string heap stall terminates promptly with TimedOut or OutOfMemory.
+        let stall = try execute_code_mode(
+            r#"const chunks: string[] = []; while (true) { chunks.push("x".repeat(256 * 1024)); }"#,
+            CodeModeOptions {
+                limits: CodeModeLimits { timeout_ms: 500, max_memory_bytes: 4 * 1024 * 1024 },
+            },
+        )
+        match stall {
+            .Err(VmError.TimedOut { .. }) | .Err(VmError.OutOfMemory { .. }) => {}
+            other => failures.push("expected TimedOut/OOM on stall, got ${cm_err_msg(other)}")
+        }
+
+        // Infinite loop timeout.
+        let started = std.sys.Clock.now()
+        let to = try execute_code_mode(
+            "while (true) {}",
+            CodeModeOptions { limits: CodeModeLimits { timeout_ms: 80 } },
+        )
+        let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000
+        if !(to is .Err(VmError.TimedOut { timeout_ms: 80 })) { failures.push("expected TimedOut(80), got ${cm_err_msg(to)}") }
+        if elapsed_ms >= 3_000 { failures.push("timeout took too long: ${elapsed_ms}ms") }
+
+        // Compute slice limit when timeout_ms > compute_limit_ms.
+        let sl = try execute_code_mode_with_compute_limit(
+            "while (true) {}",
+            CodeModeOptions { limits: CodeModeLimits { timeout_ms: 10_000 } },
+            60,
+        )
+        if !(sl is .Err(VmError.TimedOut { timeout_ms: 60 })) { failures.push("expected slice TimedOut(60), got ${cm_err_msg(sl)}") }
+
+        // Deterministic instruction step limit.
+        let st = try execute_code_mode("while (true) {}", CodeModeOptions { max_steps: .Some(5_000) })
+        if !(st is .Err(VmError.StepLimitExceeded { max_steps: 5_000, .. })) { failures.push("expected StepLimitExceeded") }
+
+        // Never-settling promise fails fast under sync ps.run_pure.
+        let hang = cm_err_msg(try execute_code_mode("await new Promise(() => {}); return 1;", CodeModeOptions.default()))
+        if !hang.contains("unresolved promise") { failures.push("hang: ${hang}") }
+
+        assert std.text.join(failures, "; ") == ""
+    }
+}
+
+test "code_mode blocks dynamic code, ambient globals, imports, and cross-run state" {
+    provide { CmEchoCatalog, CodeModeCallEventSink.Ignore, std.sys.Clock.Fixed() } {
+        let failures: Vec<str> = []
+        let probe_res = execute_code_mode(
+            r#"
+            const body = "return [typeof process, typeof Bun, typeof fetch]";
+            const attempt = (probe: () => unknown) => {
+              try {
+                const out = probe();
+                return Array.isArray(out) ? out : "returned";
+              } catch {
+                return "blocked";
+              }
+            };
+            const probes = [
+              () => (Function as any)(body)(),
+              () => (() => {}).constructor(body)(),
+              () => (async () => {}).constructor(body)(),
+              () => (function* () {}).constructor(body)(),
+              () => Object.getPrototypeOf(tools).constructor.constructor(body)(),
+              () => (tools as any).__proto__.constructor.constructor(body)(),
+              () => (0, (Function as any)("return eval")())(body),
+              () => new Error("x").constructor.constructor(body)(),
+              () => (tools.call as any).constructor(body)(),
+            ].map(attempt);
+            return {
+              probes,
+              reflectType: typeof Reflect,
+              hasGlobalTools: (globalThis as any).tools === tools,
+              internals: [
+                typeof (__cw_bridge as any),
+                typeof (__cw_log as any),
+                typeof (__cw_tool_call as any),
+                typeof (__cw_tool_search as any),
+                typeof (__cw_tool_direct as any),
+                typeof (__cw_gt as any),
+              ],
+              ambient: [
+                typeof fetch,
+                typeof process,
+                typeof Bun,
+                typeof Intl,
+                typeof WebAssembly,
+                typeof SharedArrayBuffer,
+                typeof WeakRef,
+                typeof Proxy,
+                typeof setTimeout,
+                typeof eval,
+                typeof require,
+                typeof __ps_module,
+                typeof URL,
+                typeof Buffer,
+                typeof crypto,
+                typeof structuredClone,
+              ],
+            };
+            "#,
+            CodeModeOptions.default(),
+        )?
+        let probes = probe_res.value.get("probes")?
+        for i in 0..probes.len() {
+            if probes.at(i)?.as_str() != .Some("blocked") {
+                failures.push("probe ${i} not blocked: ${probes.at(i)?.encode()}")
+            }
+        }
+        if probe_res.value.get("reflectType")?.as_str() != .Some("object") {
+            failures.push("expected Reflect in psychoscript 0.10.3")
+        }
+        if probe_res.value.get("hasGlobalTools")?.as_bool() != .Some(true) {
+            failures.push("globalThis.tools mismatch")
+        }
+        let internals = probe_res.value.get("internals")?
+        for i in 0..internals.len() {
+            if internals.at(i)?.as_str() != .Some("undefined") {
+                failures.push("internal ${i} leaked")
+            }
+        }
+        let ambient = probe_res.value.get("ambient")?
+        for i in 0..ambient.len() {
+            if ambient.at(i)?.as_str() != .Some("undefined") {
+                failures.push("ambient ${i} exposed: ${ambient.at(i)?.encode()}")
+            }
+        }
+
+        // Static/dynamic imports, import.meta, and require fail.
+        let bad_imports: Vec<str> = [
+            r#"import fs from "node:fs"; return 1;"#,
+            r#"const fs = await import("node:fs"); return typeof fs;"#,
+            r#"return Object.keys(import.meta);"#,
+            r#"return typeof require("node:fs");"#,
+            r#"} return 1; {"#,
+        ]
+        for src in bad_imports {
+            if (try execute_code_mode(src, CodeModeOptions.default())).is_ok() {
+                failures.push("expected import/breakout fail for: ${src}")
+            }
+        }
+
+        // Prototype pollution works inside one run, never breaks the bridge, and never leaks.
+        let polluted = execute_code_mode(
+            r#"
+            (Object.prototype as any).polluted = "bad";
+            const echoed = await tools.call("echo", { ok: true });
+            const keys = Object.keys(tools);
+            keys.push("tampered");
+            return { p: ({} as any).polluted, echoed: echoed.arguments, keys: Object.keys(tools) };
+            "#,
+            CodeModeOptions.default(),
+        )?
+        if canonicalize_json(polluted.value) != r#"{"echoed":{"ok":true},"keys":["call","search"],"p":"bad"}"# {
+            failures.push("polluted: ${canonicalize_json(polluted.value)}")
+        }
+        let clean = execute_code_mode(r#"return typeof ({} as any).polluted;"#, CodeModeOptions.default())?
+        if clean.value.as_str() != .Some("undefined") { failures.push("prototype leaked") }
+
+        assert std.text.join(failures, "; ") == ""
+    }
+}
+
+test "code_mode bridges Promise.all, unawaited chains, console formatting, and budgets" {
+    provide { std.sys.Clock.Fixed() } {
+        let failures: Vec<str> = []
+        let cst = std.sync.Shared.new_mutex<CmCountState>(CmCountState {
+            calls: 0, active: 0, peak: 0, cancel_after: 0, cancelled: false, names: [],
+        })
+        defer cm_release_count(move cst)
+        let c_for = cst.share()
+        let batch_res = provide { CmCountingCatalog(move c_for), CodeModeCallEventSink.Ignore } {
+            try execute_code_mode(
+                r#"
+                interface LookupOut { tool: string; args: { idx: number } }
+                console.log("starting batch", { count: 5 });
+                const found = await tools.search("lookup");
+                const out: LookupOut[] = await Promise.all(
+                    [0, 1, 2, 3, 4].map((idx: number) => tools.call("lookup", { idx }) as Promise<LookupOut>)
+                );
+                console.warn("finished batch");
+                return { found, count: out.length, last: out[4] };
+                "#,
+                CodeModeOptions { limits: CodeModeLimits { max_concurrency: 2 } },
+            )
+        }
+        match batch_res {
+            .Err(e) => failures.push("batch err: ${e.message()}")
+            .Ok(res) => {
+                if res.value.get("count")?.as_i64() != .Some(5) { failures.push("batch count") }
+                if canonicalize_json(res.value.get("last")?) != r#"{"args":{"idx":4},"tool":"lookup"}"# {
+                    failures.push("batch last: ${res.value.get("last")?.encode()}")
+                }
+                if res.call_count != 6 { failures.push("batch call_count: ${res.call_count}") }
+                if res.logs.len() != 2 || !res.logs[0].contains("starting batch") || res.logs[1] != "[warn] finished batch" {
+                    failures.push("batch logs mismatch")
+                }
+            }
+        }
+        std.sync.Shared.with_mutex<CmCountState, ()>(cst, { mut s =>
+            if s.calls != 5 { failures.push("catalog calls=${s.calls}") }
+            if s.peak > 2 { failures.push("peak=${s.peak} > 2") }
+            s.calls = 0
+            s.names.clear()
+        })
+
+        // Unawaited tool calls, chained .then(), and JSON-like console formatting.
+        let c_for2 = cst.share()
+        let faf_res = provide { CmCountingCatalog(move c_for2), CodeModeCallEventSink.Ignore } {
+            try execute_code_mode(
+                r#"
+                tools.call("write", { n: 1 });
+                tools.call("write", { n: 2 }).then(() => tools.call("write", { n: 3 }));
+                console.log("n", 1, 2.5, true, null, undefined, { a: [1, "b"] }, () => 1);
+                console.error(new TypeError("bad"));
+                return "started";
+                "#,
+                CodeModeOptions.default(),
+            )
+        }
+        match faf_res {
+            .Err(e) => failures.push("faf err: ${e.message()}")
+            .Ok(res) => {
+                if res.value.as_str() != .Some("started") { failures.push("faf val") }
+                if res.call_count != 3 { failures.push("faf call_count=${res.call_count}") }
+                if res.logs.len() != 2
+                    || res.logs[0] != r#"n 1 2.5 true null undefined {"a":[1,"b"]} undefined"#
+                    || res.logs[1] != "[error] TypeError: bad" {
+                    failures.push("faf logs: ${std.text.join(res.logs, " | ")}")
+                }
+            }
+        }
+
+
+        // Budgets with EchoCatalog.
+        provide { CmEchoCatalog, CodeModeCallEventSink.Ignore } {
+            // maxCalls is fatal even when wrapped in try/catch.
+            let mc = cm_err_msg(try execute_code_mode(
+                r#"
+                try {
+                  await tools.search("a");
+                  await tools.search("b");
+                  await tools.search("c");
+                } catch { return "caught"; }
+                return "unreachable";
+                "#,
+                CodeModeOptions { limits: CodeModeLimits { max_calls: 2 } },
+            ))
+            if !mc.contains("maxCalls") { failures.push("maxCalls: ${mc}") }
+
+            // maxArgumentBytes is a catchable program error.
+            let ma = execute_code_mode(
+                r#"try { await tools.call("echo", { big: "a".repeat(2048) }); return "ok"; } catch (e) { return String(e.message); }"#,
+                CodeModeOptions { limits: CodeModeLimits { max_argument_bytes: 512 } },
+            )?
+            if !(ma.value.as_str() ?? "").contains("maxArgumentBytes") {
+                failures.push("maxArgumentBytes: ${ma.value.encode()}")
+            }
+
+            // Multi-byte UTF-8 argument exceeds byte cap even when UTF-16 length is smaller.
+            let ma_utf8 = cm_err_msg(try execute_code_mode(
+                r#"return await tools.call("echo", { big: "é".repeat(300) });"#,
+                CodeModeOptions { limits: CodeModeLimits { max_argument_bytes: 512 } },
+            ))
+            if !ma_utf8.contains("maxArgumentBytes") { failures.push("maxArg utf8: ${ma_utf8}") }
+
+            // Intermediate payload may exceed maxOutputBytes if within maxTransportBytes.
+            let reduce = r#"
+                const result = await tools.call("echo", { big: "a".repeat(4096) + "tail" });
+                return result.arguments.big.slice(-4);
+            "#
+            let mt_fail = cm_err_msg(try execute_code_mode(reduce, CodeModeOptions {
+                limits: CodeModeLimits { max_output_bytes: 512, max_transport_bytes: 2048 },
+            }))
+            if !mt_fail.contains("maxTransportBytes") { failures.push("maxTransport fail: ${mt_fail}") }
+            let mt_ok = execute_code_mode(reduce, CodeModeOptions {
+                limits: CodeModeLimits { max_output_bytes: 512, max_transport_bytes: 16384 },
+            })?
+            if mt_ok.value.as_str() != .Some("tail") { failures.push("maxTransport ok: ${mt_ok.value.encode()}") }
+
+            // maxOutputBytes (ASCII and multi-byte UTF-8).
+            let mo = cm_err_msg(try execute_code_mode(
+                r#"return { big: "z".repeat(4096) };"#,
+                CodeModeOptions { limits: CodeModeLimits { max_output_bytes: 512 } },
+            ))
+            if !mo.contains("maxOutputBytes") { failures.push("maxOutput: ${mo}") }
+            let mo_utf8 = cm_err_msg(try execute_code_mode(
+                r#"return "é".repeat(300);"#,
+                CodeModeOptions { limits: CodeModeLimits { max_output_bytes: 512 } },
+            ))
+            if !mo_utf8.contains("maxOutputBytes") { failures.push("maxOutput utf8: ${mo_utf8}") }
+
+            // TranslateFunctions::Drop & TranslatePromises::Await parity + undefined return.
+            let tr = execute_code_mode(
+                r#"
+                const r = await tools.call("echo", { a: Promise.resolve(3), fn: () => 1, u: undefined, nested: [Promise.resolve("x")] });
+                return r.arguments;
+                "#,
+                CodeModeOptions.default(),
+            )?
+            if canonicalize_json(tr.value) != r#"{"a":3,"nested":["x"]}"# {
+                failures.push("translate: ${canonicalize_json(tr.value)}")
+            }
+            let undef = execute_code_mode("const x = 1;", CodeModeOptions.default())?
+            if !undef.value.is_null() { failures.push("undefined return not null") }
+        }
+        assert std.text.join(failures, "; ") == ""
+    }
+}
+
+test "code_mode direct listed tools, suggestions, string shorthand, and error clipping" {
+    let infos = cm_listed_infos()?
+    provide { CmListedCatalog(move infos), CodeModeCallEventSink.Ignore, std.sys.Clock.Fixed() } {
+        let failures: Vec<str> = []
+        let res = execute_code_mode(
+            r#"
+            const [a, b, c, d] = await Promise.allSettled([
+              tools.read({ filePath: "a.txt", limit: 2 }),
+              tools.bash("ls -la"),
+              tools.fail(),
+              tools["mcp-docs.lookup"]({}),
+            ]);
+            let unknown = "";
+            try { await tools.readFile({ filePath: "x" }); } catch (e) { unknown = String(e.message); }
+            let farUnknown = "";
+            try { await tools.zzzzzzzzz({}); } catch (e) { farUnknown = String(e.message); }
+            let badArgs = "";
+            try { await tools.read("a.txt", { limit: 1 }); } catch (e) { badArgs = String(e.message); }
+            let noShort = "";
+            try { await tools.fail("nope"); } catch (e) { noShort = String(e.message); }
+            let badType = "";
+            try { await tools.bash([1, 2]); } catch (e) { badType = String(e.message); }
+            let nested = "";
+            try { await tools.fs.read({}); } catch (e) { nested = String(e.message); }
+            const detached = tools.call;
+            const legacy = await detached("read", { filePath: "legacy.txt" });
+            return {
+              a: (a as any).value,
+              b: (b as any).value,
+              c: [c.status, String((c as any).reason.message)],
+              d: (d as any).value,
+              unknown,
+              farUnknown,
+              badArgs,
+              noShort,
+              badType,
+              nested,
+              legacy,
+              keys: Object.keys(tools),
+            };
+            "#,
+            CodeModeOptions.default(),
+        )?
+        let v = res.value
+        if canonicalize_json(v.get("a")?) != r#"{"args":{"filePath":"a.txt","limit":2},"tool":"read"}"# { failures.push("a") }
+        if canonicalize_json(v.get("b")?) != r#"{"args":{"command":"ls -la"},"tool":"bash"}"# { failures.push("b") }
+        if canonicalize_json(v.get("c")?) != r#"["rejected","disk full"]"# { failures.push("c") }
+        if canonicalize_json(v.get("d")?) != r#"{"args":{},"tool":"mcp-docs.lookup"}"# { failures.push("d") }
+        let unknown = v.get("unknown")?.as_str() ?? ""
+        if !unknown.contains("Unknown tool 'readFile'") || !unknown.contains("tools.read") {
+            failures.push("unknown: ${unknown}")
+        }
+        let far = v.get("farUnknown")?.as_str() ?? ""
+        if !far.contains("Unknown tool 'zzzzzzzzz'") || far.contains("Did you mean") {
+            failures.push("far: ${far}")
+        }
+        if !(v.get("badArgs")?.as_str() ?? "").contains("single input object") { failures.push("badArgs") }
+        if !(v.get("noShort")?.as_str() ?? "").contains("not a string") { failures.push("noShort") }
+        if !(v.get("badType")?.as_str() ?? "").contains("takes an input object") { failures.push("badType") }
+        if !(v.get("nested")?.as_str() ?? "").contains("not a tool") { failures.push("nested") }
+        if canonicalize_json(v.get("legacy")?.get("args")?) != r#"{"filePath":"legacy.txt"}"# { failures.push("legacy") }
+        if v.get("keys")?.encode() != r#"["call","search","bash","fail","mcp-docs.lookup","read"]"# {
+            failures.push("keys: ${v.get("keys")?.encode()}")
+        }
+        if res.call_count != 5 { failures.push("call_count=${res.call_count}") }
+
+        // Tool error messages are clipped to 4000 Unicode scalars.
+        let clipped = execute_code_mode(
+            r#"try { await tools.call("huge_err", {}); return 0; } catch (e) { return String(e.message).length; }"#,
+            CodeModeOptions.default(),
+        )?
+        if clipped.value.as_i64() != .Some(4_000) { failures.push("clip len=${clipped.value.encode()}") }
+        assert std.text.join(failures, "; ") == ""
+    }
+}
+
+test "code_mode search forwards structured options, filters unknown keys, and validates input" {
+    provide { CmCaptureSearchCatalog, CodeModeCallEventSink.Ignore, std.sys.Clock.Fixed() } {
+        let failures: Vec<str> = []
+        let res = execute_code_mode(
+            r#"
+            const byStr = await tools.search("gmail");
+            const byNs = await tools.search({ namespace: "executor", limit: 25, offset: 5, includeSchema: false, extra: "drop" });
+            const bads: string[] = [];
+            for (const fn of [
+              () => tools.search(),
+              () => tools.search({}),
+              () => tools.search({ namespace: "   " }),
+              () => tools.search({ namespace: "\u00a0" }),
+              () => tools.search(123 as any),
+            ]) {
+              try { await fn(); bads.push("ok"); } catch (e) { bads.push(String(e.message)); }
+            }
+            return { byStr, byNs, bads };
+            "#,
+            CodeModeOptions.default(),
+        )?
+        if canonicalize_json(res.value.get("byStr")?) != r#"{"query":"gmail"}"# { failures.push("byStr") }
+        let want_ns = r#"{"includeSchema":false,"limit":25,"namespace":"executor","offset":5,"query":"*"}"#
+        if canonicalize_json(res.value.get("byNs")?) != want_ns {
+            failures.push("byNs: ${canonicalize_json(res.value.get("byNs")?)}")
+        }
+        let bads = res.value.get("bads")?
+        for i in 0..bads.len() {
+            if !(bads.at(i)?.as_str() ?? "").contains("tools.search requires") {
+                failures.push("bad ${i}: ${bads.at(i)?.encode()}")
+            }
+        }
+        assert std.text.join(failures, "; ") == ""
+    }
+}
+
+test "code_mode emits lifecycle events, handles mid-run cancellation, and links with protocol.code_mode" {
+    provide { std.sys.Clock.Fixed() } {
+        let failures: Vec<str> = []
+        let ev_st = std.sync.Shared.new_mutex<CmEventLog>(CmEventLog { events: [] })
+        defer cm_release_events(move ev_st)
+        let ev_for = ev_st.share()
+        let script = r#"
+            await tools.search("docs");
+            await tools.call("echo", { x: 1 });
+            return "done";
+        "#
+        let static_calls = protocol.code_mode.extract_calls(script)
+        if static_calls.len() != 2 || static_calls[0].tool_name != "toolSearch" || static_calls[1].tool_name != "echo" {
+            failures.push("protocol.code_mode.extract_calls mismatch")
+        }
+        let _ = provide { CmEchoCatalog, CmRecordSink(move ev_for) } {
+            execute_code_mode(script, CodeModeOptions { emit_events: true, execution_id: "exec-42" })?
+        }
+        std.sync.Shared.with_mutex<CmEventLog, ()>(ev_st, { mut s =>
+            if s.events.len() != 4 {
+                failures.push("expected 4 events, got ${s.events.len()}")
+            } else {
+                let k0 = s.events[0].child_call_key("toolCall:t1:root")
+                if protocol.code_mode.parent_item_id(k0) != .Some("toolCall:t1:root") {
+                    failures.push("parent_item_id failed on ${k0}")
+                }
+                match s.events[0] {
+                    CodeModeCallEvent.Start { execution_id, operation, name, .. } => {
+                        if execution_id != "exec-42" || operation != "search" || name != "toolSearch" {
+                            failures.push("ev0 wrong")
+                        }
+                    }
+                    _ => failures.push("ev0 not start")
+                }
+                match s.events[3] {
+                    CodeModeCallEvent.End { status, name, output, error, .. } => {
+                        if status != "succeeded" || name != "echo" || output is .None || error is .Some(_) {
+                            failures.push("ev3 wrong")
+                        }
+                    }
+                    _ => failures.push("ev3 not end")
+                }
+            }
+            s.events.clear()
+        })
+
+        // emit_events: false skips emitting events.
+        let ev_for2 = ev_st.share()
+        let _ = provide { CmEchoCatalog, CmRecordSink(move ev_for2) } {
+            execute_code_mode(script, CodeModeOptions.default())?
+        }
+        std.sync.Shared.with_mutex<CmEventLog, ()>(ev_st, { mut s =>
+            if !s.events.is_empty() { failures.push("expected 0 events when emit_events=false") }
+        })
+
+        // Mid-run cancellation after first call marks its End event cancelled and aborts second call.
+        let cst = std.sync.Shared.new_mutex<CmCountState>(CmCountState {
+            calls: 0, active: 0, peak: 0, cancel_after: 1, cancelled: false, names: [],
+        })
+        let c_for = cst.share()
+        let ev_for3 = ev_st.share()
+        let cancel_res = provide { CmCountingCatalog(move c_for), CmRecordSink(move ev_for3) } {
+            try execute_code_mode(
+                r#"await tools.call("a", {}); await tools.call("b", {}); return "nope";"#,
+                CodeModeOptions { emit_events: true },
+            )
+        }
+        if !(cancel_res is .Err(VmError.Cancelled)) {
+            failures.push("expected Cancelled mid-run, got ${cm_err_msg(cancel_res)}")
+        }
+        std.sync.Shared.with_mutex<CmCountState, ()>(cst, { mut s =>
+            if s.calls != 1 { failures.push("expected 1 call before cancel, got ${s.calls}") }
+        })
+        std.sync.Shared.with_mutex<CmEventLog, ()>(ev_st, { mut s =>
+            if s.events.len() != 2 {
+                failures.push("expected 2 cancel events, got ${s.events.len()}")
+            } else {
+                match s.events[1] {
+                    CodeModeCallEvent.End { status, .. } => if status != "cancelled" { failures.push("cancel status=${status}") }
+                    _ => failures.push("ev1 not end")
+                }
+            }
+        })
+        std.sync.Shared.release_mutex<CmCountState>(move cst)
+
+        assert std.text.join(failures, "; ") == ""
+    }
+}

@@ -1,0 +1,794 @@
+/// AWS Signature Version 4 (SigV4) request signing, matching `aws-sigv4` 1.6.6
+/// and AWS's published SigV4 specification/test suite.
+namespace aws_auth
+
+pub const AWS4_HMAC_SHA256: str = "AWS4-HMAC-SHA256"
+pub const EMPTY_PAYLOAD_SHA256: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+/// Whether to double-encode the canonical URI path (default: `Double`, matching
+/// `aws-sigv4` `SigningSettings::default()`).
+@derive(Copy, Eq, Show)
+pub enum PercentEncodingMode {
+    Double,
+    Single,
+}
+
+/// Whether to normalize dot segments and duplicate slashes in the URI path.
+@derive(Copy, Eq, Show)
+pub enum UriPathNormalizationMode {
+    Enabled,
+    Disabled,
+}
+
+/// Whether to attach `x-amz-content-sha256` to the signed headers.
+@derive(Copy, Eq, Show)
+pub enum PayloadChecksumKind {
+    NoHeader,
+    XAmzSha256,
+}
+
+/// Whether to include `x-amz-security-token` inside the canonical request
+/// before signing, or only attach it after computing the signature.
+@derive(Copy, Eq, Show)
+pub enum SessionTokenMode {
+    Include,
+    Exclude,
+}
+
+/// Where to emit the computed SigV4 signature parameters.
+@derive(Copy, Eq, Show)
+pub enum SignatureLocation {
+    Headers,
+    QueryParams,
+}
+
+/// How the canonical payload hash is supplied.
+@derive(Copy, Eq, Show)
+pub enum PayloadHashMode {
+    /// Compute SHA-256 of the supplied body bytes.
+    BodyBytes,
+    /// Use `precomputed_payload_sha256` as-is.
+    Precomputed,
+    /// Use `UNSIGNED-PAYLOAD`.
+    UnsignedPayload,
+    /// Use `STREAMING-UNSIGNED-PAYLOAD-TRAILER`.
+    StreamingUnsignedPayloadTrailer,
+    /// Use `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`.
+    StreamingSignedPayloadTrailer,
+}
+
+/// SigV4 signing settings. Defaults match `aws-sigv4` 1.6.6 `SigningSettings::default()`.
+@derive(Eq, Show)
+pub struct SigningSettings {
+    pub percent_encoding_mode: PercentEncodingMode = .Double,
+    pub payload_checksum_kind: PayloadChecksumKind = .NoHeader,
+    pub signature_location: SignatureLocation = .Headers,
+    pub expires_in_secs: u64 = 0,
+    pub excluded_headers: Vec<str> = ["authorization", "user-agent", "x-amzn-trace-id", "transfer-encoding"],
+    pub uri_path_normalization_mode: UriPathNormalizationMode = .Enabled,
+    pub session_token_mode: SessionTokenMode = .Include,
+    pub session_token_name_override: str = "",
+}
+
+pub fn SigningSettings.default_settings() -> SigningSettings {
+    SigningSettings {}
+}
+
+/// Input parameters for [[sign_v4]].
+pub struct SigV4Params {
+    pub method: str,
+    pub url: str,
+    pub headers: Vec<HttpHeader> = [],
+    pub aws_region: str,
+    pub service: str,
+    pub timestamp_ms: i64,
+    pub settings: SigningSettings = SigningSettings.default_settings(),
+    pub payload_mode: PayloadHashMode = .BodyBytes,
+    pub precomputed_payload_sha256: str = "",
+}
+
+/// Output of [[sign_v4]]. Sensitive header/query values are redacted by `Show`.
+pub struct SigV4Output {
+    pub signature: str,
+    pub canonical_request_redacted: str,
+    pub string_to_sign: str,
+    pub signed_headers: str,
+    pub amz_date: str,
+    pub credential_scope: str,
+    pub headers: Vec<HttpHeader>,
+    pub query_params: Vec<QueryParam>,
+}
+
+pub impl std.Show for SigV4Output {
+    fn show(o: SigV4Output, mut s: str) {
+        s.push("SigV4Output { amz_date: ")
+        s.push(o.amz_date)
+        s.push(", credential_scope: ")
+        s.push(o.credential_scope)
+        s.push(", signed_headers: ")
+        s.push(o.signed_headers)
+        s.push(", signature: ")
+        s.push(o.signature)
+        s.push(", headers: [")
+        for i in 0..o.headers.len() {
+            if i > 0 { s.push(", ") }
+            std.Show.show(o.headers[i], mut s)
+        }
+        s.push("] }")
+    }
+}
+
+priv struct CanonicalParts {
+    raw: str,
+    redacted: str,
+    signed_headers: str,
+    payload_hash: str,
+    date_stamp: str,
+    amz_date: str,
+    credential_scope: str,
+    credential: str,
+}
+
+priv struct EncodedPair {
+    key: str,
+    value: str,
+    sensitive: bool,
+}
+
+priv struct RawPair {
+    key: Vec<u8>,
+    value: Vec<u8>,
+    sensitive: bool = false,
+}
+
+priv struct HeaderGroup {
+    name: str,
+    values: Vec<str>,
+    sensitive: bool,
+}
+
+/// Normalizes a URI path according to RFC 3986 §5.2.4 plus collapsing `//`,
+/// matching `aws-sigv4`'s `normalize_uri_path`.
+pub fn normalize_uri_path(uri_path: str) -> str {
+    if uri_path.is_empty() { return "/" }
+    let rooted = if uri_path.starts_with("/") {
+        uri_path.clone()
+    } else {
+        "/${uri_path}"
+    }
+    if !rooted.contains(".") && !rooted.contains("//") {
+        return rooted
+    }
+    let parts = rooted.split("/")
+    let stack: Vec<str> = []
+    for i in 0..parts.len() {
+        let seg: view str = parts[i]
+        if seg.is_empty() || seg == "." {
+            // drop
+        } else if seg == ".." {
+            if !stack.is_empty() {
+                stack.truncate(stack.len() - 1)
+            }
+        } else {
+            stack.push(seg.to_owned())
+        }
+    }
+    let out = std.text.Builder.new()
+    out.push_byte('/')
+    for i in 0..stack.len() {
+        if i > 0 { out.push_byte('/') }
+        out.push_str(stack[i])
+    }
+    let res = out.finish()
+    let trailing = rooted.ends_with("/")
+        || rooted.ends_with("/.")
+        || rooted.ends_with("/./")
+        || rooted.ends_with("/..")
+        || rooted.ends_with("/../")
+    if trailing && !res.ends_with("/") {
+        "${res}/"
+    } else {
+        res
+    }
+}
+
+/// Trims leading/trailing ASCII space (`0x20`) only and collapses consecutive
+/// ASCII spaces into a single space, matching `aws-sigv4`'s `trim_all`.
+priv fn trim_all_spaces(value: str) -> str {
+    let n = value.len()
+    let lo: u64 = 0
+    while lo < n && value.byte(lo) == ' ' { lo += 1 }
+    let hi = n
+    while hi > lo && value.byte(hi - 1) == ' ' { hi -= 1 }
+    if lo == hi { return "" }
+    let out = std.text.Builder.with_capacity(hi - lo)
+    let prev_space = false
+    let i = lo
+    while i < hi {
+        let b = value.byte(i)
+        if b == ' ' {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+            i += 1
+        } else if b < 128 {
+            out.push_byte(b)
+            prev_space = false
+            i += 1
+        } else {
+            let d = std.text.decode_char(value, i)
+            let step = d.len
+            out.push_str(value[i..i + step])
+            prev_space = false
+            i += step
+        }
+    }
+    out.finish()
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
+    else { .None }
+}
+
+/// Decodes a `application/x-www-form-urlencoded` token (`+` -> space, `%XX` -> byte),
+/// matching `form_urlencoded::parse` used by `aws-sigv4`.
+priv fn form_decode_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '+' {
+            out.push(' ')
+            i += 1
+        } else if b == '%' && i + 2 < n {
+            if hex_val(s.byte(i + 1)) is .Some(hi) {
+                if hex_val(s.byte(i + 2)) is .Some(lo) {
+                    out.push((hi << 4) | lo)
+                    i += 3
+                    continue
+                }
+            }
+            out.push('%')
+            i += 1
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn is_default_port(scheme: str, port: Option<u16>) -> bool {
+    let .Some(p) = port else { return false }
+    (scheme == "http" && p == 80) || (scheme == "https" && p == 443)
+}
+
+priv fn find_header_group(groups: Vec<HeaderGroup>, lower_name: str) -> Option<u64> {
+    for i in 0..groups.len() {
+        if groups[i].name == lower_name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn set_header_group(mut groups: Vec<HeaderGroup>, lower_name: str, value: str, sensitive: bool) {
+    if find_header_group(groups, lower_name) is .Some(idx) {
+        if groups[idx].sensitive {
+            for v in mut groups[idx].values {
+                std.text.zeroize(mut v)
+            }
+        }
+        groups[idx].values = [value.clone()]
+        groups[idx].sensitive = sensitive
+    } else {
+        groups.push(HeaderGroup { name: lower_name.clone(), values: [value.clone()], sensitive: sensitive })
+    }
+}
+
+priv fn append_header_group(mut groups: Vec<HeaderGroup>, lower_name: str, value: str, sensitive: bool) {
+    if find_header_group(groups, lower_name) is .Some(idx) {
+        groups[idx].values.push(value.clone())
+        if sensitive { groups[idx].sensitive = true }
+    } else {
+        groups.push(HeaderGroup { name: lower_name.clone(), values: [value.clone()], sensitive: sensitive })
+    }
+}
+
+priv fn is_excluded_header(settings: SigningSettings, lower_name: str, token_header_lower: str) -> bool {
+    for i in 0..settings.excluded_headers.len() {
+        if std.text.eq_ignore_ascii_case(settings.excluded_headers[i], lower_name) {
+            return true
+        }
+    }
+    if settings.session_token_mode is .Exclude && lower_name == token_header_lower {
+        return true
+    }
+    if settings.signature_location is .QueryParams {
+        if lower_name == "x-amz-user-agent" || lower_name == "x-amz-checksum-mode" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_payload_hash(params: SigV4Params, body: [u8]) -> str {
+    match params.payload_mode {
+        .BodyBytes => if body.len == 0 { EMPTY_PAYLOAD_SHA256.clone() } else { sha256_hex_bytes(body) }
+        .Precomputed => params.precomputed_payload_sha256.clone()
+        .UnsignedPayload => "UNSIGNED-PAYLOAD"
+        .StreamingUnsignedPayloadTrailer => "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
+        .StreamingSignedPayloadTrailer => "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"
+    }
+}
+
+priv fn build_canonical_request(
+    params: SigV4Params,
+    body: [u8],
+    creds: Credentials,
+) -> CanonicalParts fails { AuthError } {
+    if params.method.is_empty() || !is_valid_header_name(params.method) {
+        fail auth_err("SigV4 request has invalid HTTP method")
+    }
+    if params.aws_region.is_empty() {
+        fail auth_err("SigV4 signing region must not be empty")
+    }
+    if params.service.is_empty() {
+        fail auth_err("SigV4 signing service must not be empty")
+    }
+    let parsed = parse_url(params.url)?
+    let (date_stamp, amz_date) = format_amz_datetime(params.timestamp_ms)?
+    let credential_scope = "${date_stamp}/${params.aws_region}/${params.service}/aws4_request"
+    let credential = "${creds.access_key_id}/${credential_scope}"
+
+    // Canonical URI
+    let raw_path = if parsed.path.is_empty() { "/" } else { parsed.path.clone() }
+    let norm_path = match params.settings.uri_path_normalization_mode {
+        .Enabled => normalize_uri_path(raw_path)
+        .Disabled => move raw_path
+    }
+    let canonical_uri = match params.settings.percent_encoding_mode {
+        .Double => uri_encode(norm_path, false)
+        .Single => move norm_path
+    }
+
+    let payload_hash = resolve_payload_hash(params, body)
+
+    let token_header_name = if params.settings.session_token_name_override.is_empty() {
+        "x-amz-security-token"
+    } else {
+        params.settings.session_token_name_override.clone()
+    }
+    let token_header_lower = std.text.ascii_lower_str(token_header_name)
+
+    // Canonical headers
+    let groups: Vec<HeaderGroup> = []
+    for i in 0..params.headers.len() {
+        let h_name: view str = params.headers[i].name
+        let h_val: view str = params.headers[i].value
+        if !is_valid_header_name(h_name) {
+            fail auth_err("SigV4 request contains invalid header name")
+        }
+        if !is_valid_header_value(h_val) {
+            fail auth_err("SigV4 request header '${h_name}' contains invalid control characters")
+        }
+        let lower = std.text.ascii_lower_str(h_name.to_owned())
+        let norm_val = trim_all_spaces(h_val.to_owned())
+        append_header_group(mut groups, lower, norm_val, params.headers[i].sensitive)
+    }
+
+    // Host header: keep caller-supplied host, else derive from URL (stripping default port).
+    if find_header_group(groups, "host").is_none() {
+        let host_val = if is_default_port(parsed.scheme, parsed.port) {
+            if parsed.host_is_ipv6_literal { "[${parsed.host}]" } else { parsed.host.clone() }
+        } else {
+            parsed.authority_hostport.clone()
+        }
+        if !is_valid_header_value(host_val) {
+            fail auth_err("SigV4 request host is not a valid header value")
+        }
+        set_header_group(mut groups, "host", host_val, false)
+    }
+
+    if params.settings.signature_location is .Headers {
+        set_header_group(mut groups, "x-amz-date", amz_date, false)
+        if creds.has_session_token {
+            let tok: view str = creds.session_token.expose()
+            if !is_valid_header_value(tok) {
+                fail auth_err("AWS session token contains invalid HTTP header characters")
+            }
+            let tok_owned = tok.to_owned()
+            set_header_group(mut groups, token_header_lower, tok_owned, true)
+            std.text.zeroize(mut tok_owned)
+        }
+        if params.settings.payload_checksum_kind is .XAmzSha256 {
+            set_header_group(mut groups, "x-amz-content-sha256", payload_hash, false)
+        }
+    }
+
+    let signed_names: Vec<str> = []
+    for i in 0..groups.len() {
+        let name: view str = groups[i].name
+        if !is_excluded_header(params.settings, name, token_header_lower) {
+            signed_names.push(name.to_owned())
+        }
+    }
+    signed_names.sort()
+
+    let sh_b = std.text.Builder.new()
+    for i in 0..signed_names.len() {
+        if i > 0 { sh_b.push_byte(';') }
+        sh_b.push_str(signed_names[i])
+    }
+    let signed_headers = sh_b.finish()
+
+    // Canonical query string
+    let raw_pairs: Vec<RawPair> = []
+    if !parsed.query.is_empty() {
+        let segs = parsed.query.split("&")
+        for i in 0..segs.len() {
+            let seg: view str = segs[i]
+            if seg.is_empty() { continue }
+            let eq = std.text.find_byte_in(seg, 0, seg.len(), '=')
+            if eq < seg.len() {
+                let k = form_decode_bytes(seg[0..eq])
+                let v = form_decode_bytes(seg[eq + 1..seg.len()])
+                raw_pairs.push(RawPair { key: move k, value: move v })
+            } else {
+                let k = form_decode_bytes(seg)
+                raw_pairs.push(RawPair { key: move k, value: [] })
+            }
+        }
+    }
+
+    let qp_tok_name = if params.settings.session_token_name_override.is_empty() {
+        "X-Amz-Security-Token"
+    } else {
+        params.settings.session_token_name_override.clone()
+    }
+    let enc_qp_tok_name = uri_encode(qp_tok_name, true)
+
+    if params.settings.signature_location is .QueryParams {
+        let exp_s = ""
+        std.text.push_u64(mut exp_s, params.settings.expires_in_secs)
+        raw_pairs.push(RawPair { key: std.bytes.of_str("X-Amz-Date"), value: std.bytes.of_str(amz_date) })
+        raw_pairs.push(RawPair { key: std.bytes.of_str("X-Amz-Expires"), value: std.bytes.of_str(exp_s) })
+        raw_pairs.push(RawPair { key: std.bytes.of_str("X-Amz-Algorithm"), value: std.bytes.of_str(AWS4_HMAC_SHA256) })
+        raw_pairs.push(RawPair { key: std.bytes.of_str("X-Amz-Credential"), value: std.bytes.of_str(credential) })
+        raw_pairs.push(RawPair { key: std.bytes.of_str("X-Amz-SignedHeaders"), value: std.bytes.of_str(signed_headers) })
+        if creds.has_session_token && params.settings.session_token_mode is .Include {
+            let tok: view str = creds.session_token.expose()
+            raw_pairs.push(RawPair { key: std.bytes.of_str(qp_tok_name), value: std.bytes.of_str(tok), sensitive: true })
+        }
+    }
+
+    let enc_pairs: Vec<EncodedPair> = []
+    for i in 0..raw_pairs.len() {
+        let kv = raw_pairs[i].key.view_of()
+        let vv = raw_pairs[i].value.view_of()
+        enc_pairs.push(EncodedPair {
+            key: uri_encode_bytes(kv, true),
+            value: uri_encode_bytes(vv, true),
+            sensitive: raw_pairs[i].sensitive,
+        })
+    }
+    for rp in mut raw_pairs {
+        if rp.sensitive && !rp.value.is_empty() {
+            std.Vec.zeroize(mut rp.value)
+        }
+    }
+    enc_pairs.sort_by { a, b =>
+        let c = std.text.cmp(a.key, b.key)
+        c.then_with { => std.text.cmp(a.value, b.value) }
+    }
+
+    let cq_raw = std.text.Builder.new()
+    let cq_red = std.text.Builder.new()
+    for i in 0..enc_pairs.len() {
+        if i > 0 {
+            cq_raw.push_byte('&')
+            cq_red.push_byte('&')
+        }
+        let ek: view str = enc_pairs[i].key
+        let ev: view str = enc_pairs[i].value
+        cq_raw.push_str(ek)
+        cq_raw.push_byte('=')
+        cq_raw.push_str(ev)
+
+        cq_red.push_str(ek)
+        cq_red.push_byte('=')
+        let qp_sens = enc_pairs[i].sensitive
+            || std.text.eq_ignore_ascii_case(ek, "X-Amz-Security-Token")
+            || std.text.eq_ignore_ascii_case(ek, enc_qp_tok_name)
+        if qp_sens {
+            cq_red.push_str("<redacted>")
+        } else {
+            cq_red.push_str(ev)
+        }
+    }
+    for ep in mut enc_pairs {
+        if ep.sensitive {
+            std.text.zeroize(mut ep.value)
+        }
+    }
+    let canonical_query = cq_raw.finish()
+    let canonical_query_red = cq_red.finish()
+
+    let raw_b = std.text.Builder.new()
+    let red_b = std.text.Builder.new()
+    raw_b.push_str(params.method)
+    raw_b.push_byte('\n')
+    raw_b.push_str(canonical_uri)
+    raw_b.push_byte('\n')
+    raw_b.push_str(canonical_query)
+    raw_b.push_byte('\n')
+
+    red_b.push_str(params.method)
+    red_b.push_byte('\n')
+    red_b.push_str(canonical_uri)
+    red_b.push_byte('\n')
+    red_b.push_str(canonical_query_red)
+    red_b.push_byte('\n')
+
+    for i in 0..signed_names.len() {
+        let name: view str = signed_names[i]
+        let .Some(g_idx) = find_header_group(groups, name) else { continue }
+        raw_b.push_str(name)
+        raw_b.push_byte(':')
+        red_b.push_str(name)
+        red_b.push_byte(':')
+        let sensitive = groups[g_idx].sensitive || is_sensitive_header_name(name) || name == token_header_lower
+        let total_len: u64 = 0
+        for j in 0..groups[g_idx].values.len() {
+            let v: view str = groups[g_idx].values[j]
+            if j > 0 { raw_b.push_byte(',') }
+            raw_b.push_str(v)
+            total_len += v.len()
+        }
+        if sensitive {
+            red_b.push_str("<redacted len=")
+            red_b.push_u64(total_len)
+            red_b.push_byte('>')
+        } else {
+            for j in 0..groups[g_idx].values.len() {
+                if j > 0 { red_b.push_byte(',') }
+                red_b.push_str(groups[g_idx].values[j])
+            }
+        }
+        raw_b.push_byte('\n')
+        red_b.push_byte('\n')
+    }
+    raw_b.push_byte('\n')
+    raw_b.push_str(signed_headers)
+    raw_b.push_byte('\n')
+    raw_b.push_str(payload_hash)
+
+    red_b.push_byte('\n')
+    red_b.push_str(signed_headers)
+    red_b.push_byte('\n')
+    red_b.push_str(payload_hash)
+
+    std.text.zeroize(mut canonical_query)
+    for g in mut groups {
+        if g.sensitive || is_sensitive_header_name(g.name) || g.name == token_header_lower {
+            for v in mut g.values {
+                std.text.zeroize(mut v)
+            }
+        }
+    }
+
+    CanonicalParts {
+        raw: raw_b.finish(),
+        redacted: red_b.finish(),
+        signed_headers: move signed_headers,
+        payload_hash: move payload_hash,
+        date_stamp: move date_stamp,
+        amz_date: move amz_date,
+        credential_scope: move credential_scope,
+        credential: move credential,
+    }
+}
+
+priv struct SigningScopeParts {
+    date_stamp: str,
+    aws_region: str,
+    service: str,
+}
+
+priv fn derive_and_sign_v4(
+    secret_access_key: std.Redacted<str>,
+    scope: SigningScopeParts,
+    string_to_sign: str,
+) -> str {
+    let raw_secret: view str = secret_access_key.expose()
+    let k_init = std.bytes.Bytes.with_capacity(4 + raw_secret.len())
+    k_init.push_str("AWS4")
+    k_init.push_str(raw_secret)
+    let k_init_sec = std.crypto.Secret.from_mut(mut k_init)
+
+    let date_bs = std.bytes.of_str(scope.date_stamp)
+    let k_date_arr = std.crypto.hmac_sha256(k_init_sec.expose_bytes(), date_bs)
+    k_init_sec.wipe()
+    let k_date = std.crypto.Secret.from_mut(mut k_date_arr)
+
+    let reg_bs = std.bytes.of_str(scope.aws_region)
+    let k_region_arr = std.crypto.hmac_sha256(k_date.expose_bytes(), reg_bs)
+    k_date.wipe()
+    let k_region = std.crypto.Secret.from_mut(mut k_region_arr)
+
+    let svc_bs = std.bytes.of_str(scope.service)
+    let k_service_arr = std.crypto.hmac_sha256(k_region.expose_bytes(), svc_bs)
+    k_region.wipe()
+    let k_service = std.crypto.Secret.from_mut(mut k_service_arr)
+
+    let term_bs = std.bytes.of_str("aws4_request")
+    let k_signing_arr = std.crypto.hmac_sha256(k_service.expose_bytes(), term_bs)
+    k_service.wipe()
+    let k_signing = std.crypto.Secret.from_mut(mut k_signing_arr)
+
+    let sts_bs = std.bytes.of_str(string_to_sign)
+    let sig_arr = std.crypto.hmac_sha256(k_signing.expose_bytes(), sts_bs)
+    k_signing.wipe()
+
+    std.enc.hex_32(sig_arr)
+}
+
+/// Signs an HTTP request using AWS SigV4. Derived HMAC keys are held in
+/// `std.crypto.Secret` and explicitly wiped before returning.
+pub fn sign_v4(params: SigV4Params, body: [u8], creds: Credentials) -> SigV4Output fails { AuthError } {
+    let parts = build_canonical_request(params, body, creds)?
+    let hashed_creq = sha256_hex_str(parts.raw)
+    let raw_creq = parts.raw
+    std.text.zeroize(mut raw_creq)
+
+    let string_to_sign = "${AWS4_HMAC_SHA256}\n${parts.amz_date}\n${parts.credential_scope}\n${hashed_creq}"
+    let scope = SigningScopeParts {
+        date_stamp: parts.date_stamp,
+        aws_region: params.aws_region.clone(),
+        service: params.service.clone(),
+    }
+    let signature = derive_and_sign_v4(creds.secret_access_key, scope, string_to_sign)
+
+    let out_headers: Vec<HttpHeader> = []
+    let out_query: Vec<QueryParam> = []
+
+    match params.settings.signature_location {
+        .Headers => {
+            out_headers.push(HttpHeader { name: "x-amz-date", value: parts.amz_date.clone(), sensitive: false })
+            let auth_val = "${AWS4_HMAC_SHA256} Credential=${parts.credential}, SignedHeaders=${parts.signed_headers}, Signature=${signature}"
+            out_headers.push(HttpHeader { name: "authorization", value: move auth_val, sensitive: false })
+            if params.settings.payload_checksum_kind is .XAmzSha256 {
+                out_headers.push(HttpHeader { name: "x-amz-content-sha256", value: parts.payload_hash.clone(), sensitive: false })
+            }
+            if creds.has_session_token {
+                let tok_name = if params.settings.session_token_name_override.is_empty() {
+                    "x-amz-security-token"
+                } else {
+                    params.settings.session_token_name_override.clone()
+                }
+                let tok_val: view str = creds.session_token.expose()
+                if !is_valid_header_value(tok_val) {
+                    fail auth_err("AWS session token contains invalid HTTP header characters")
+                }
+                out_headers.push(HttpHeader { name: move tok_name, value: tok_val.to_owned(), sensitive: true })
+            }
+        }
+        .QueryParams => {
+            let exp_s = ""
+            std.text.push_u64(mut exp_s, params.settings.expires_in_secs)
+            out_query.push(QueryParam { name: "X-Amz-Algorithm", value: AWS4_HMAC_SHA256.clone() })
+            out_query.push(QueryParam { name: "X-Amz-Credential", value: parts.credential.clone() })
+            out_query.push(QueryParam { name: "X-Amz-Date", value: parts.amz_date.clone() })
+            out_query.push(QueryParam { name: "X-Amz-Expires", value: move exp_s })
+            out_query.push(QueryParam { name: "X-Amz-SignedHeaders", value: parts.signed_headers.clone() })
+            out_query.push(QueryParam { name: "X-Amz-Signature", value: signature.clone() })
+            if creds.has_session_token {
+                let tok_name = if params.settings.session_token_name_override.is_empty() {
+                    "X-Amz-Security-Token"
+                } else {
+                    params.settings.session_token_name_override.clone()
+                }
+                let tok_val: view str = creds.session_token.expose()
+                out_query.push(QueryParam { name: move tok_name, value: tok_val.to_owned(), sensitive: true })
+            }
+        }
+    }
+
+    SigV4Output {
+        signature: move signature,
+        canonical_request_redacted: parts.redacted,
+        string_to_sign: move string_to_sign,
+        signed_headers: parts.signed_headers,
+        amz_date: parts.amz_date,
+        credential_scope: parts.credential_scope,
+        headers: move out_headers,
+        query_params: move out_query,
+    }
+}
+
+/// Inserts or replaces headers in `target` (matching ASCII case-insensitively).
+pub fn apply_headers(mut target: Vec<HttpHeader>, additions: Vec<HttpHeader>) {
+    for i in 0..additions.len() {
+        let name: view str = additions[i].name
+        let val: view str = additions[i].value
+        let sens = additions[i].sensitive
+        let replaced = false
+        let write_idx: u64 = 0
+        for read_idx in 0..target.len() {
+            if std.text.eq_ignore_ascii_case(target[read_idx].name, name) {
+                if !replaced {
+                    target[write_idx] = HttpHeader { name: name.to_owned(), value: val.to_owned(), sensitive: sens }
+                    write_idx += 1
+                    replaced = true
+                }
+            } else {
+                if write_idx != read_idx {
+                    let moved = std.mem.replace(mut target[read_idx], HttpHeader { name: "", value: "" })
+                    target[write_idx] = move moved
+                }
+                write_idx += 1
+            }
+        }
+        target.truncate(write_idx)
+        if !replaced {
+            target.push(HttpHeader { name: name.to_owned(), value: val.to_owned(), sensitive: sens })
+        }
+    }
+}
+
+/// Signs an Amazon Bedrock request using either a strict-host-checked Bearer
+/// token or SigV4 (`service = "bedrock"`, `uri_path_normalization_mode = Disabled`),
+/// matching `cowork_providers::bedrock::auth::sign_bedrock_request`.
+pub fn sign_bedrock_request(
+    method: str,
+    url: str,
+    mut headers: Vec<HttpHeader>,
+    body: [u8],
+    auth_cfg: BedrockAuthConfig,
+    timestamp_ms: i64,
+) fails { AuthError } {
+    match auth_cfg.kind {
+        .BearerToken => {
+            if !is_valid_bedrock_bearer_request_url(url, true) {
+                fail auth_err("Bedrock API-key authentication is only sent over HTTPS to amazonaws.com endpoints; configure AWS SigV4 credentials to use a custom Bedrock endpoint.")
+            }
+            let raw_tok: view str = auth_cfg.bearer_token.expose()
+            let trimmed: view str = raw_tok.trim_view()
+            if trimmed.is_empty() || !is_valid_header_value(trimmed) {
+                fail auth_err("Invalid Bedrock bearer token: contains disallowed header characters or is empty")
+            }
+            let additions: Vec<HttpHeader> = [HttpHeader {
+                name: "authorization",
+                value: "Bearer ${trimmed}",
+                sensitive: true,
+            }]
+            apply_headers(mut headers, additions)
+        }
+        .SigV4 => {
+            let settings = SigningSettings.default_settings()
+            settings.uri_path_normalization_mode = .Disabled
+            let existing: Vec<HttpHeader> = []
+            for i in 0..headers.len() {
+                existing.push(HttpHeader {
+                    name: headers[i].name.clone(),
+                    value: headers[i].value.clone(),
+                    sensitive: headers[i].sensitive,
+                })
+            }
+            let params = SigV4Params {
+                method: method.clone(),
+                url: url.clone(),
+                headers: move existing,
+                aws_region: auth_cfg.aws_region.clone(),
+                service: "bedrock",
+                timestamp_ms: timestamp_ms,
+                settings: move settings,
+            }
+            let signed = sign_v4(params, body, auth_cfg.credentials)?
+            apply_headers(mut headers, signed.headers)
+        }
+    }
+}

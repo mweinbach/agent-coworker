@@ -1,0 +1,294 @@
+namespace protocol.code_mode
+
+priv fn mk_call(name: str, json: str) -> ParsedCall fails { std.json.Bad } {
+    ParsedCall {
+        tool_name: name.clone(),
+        input: std.json.Value.parse(json)?,
+    }
+}
+
+priv fn fmt_calls(calls: Vec<ParsedCall>) -> str {
+    let out = std.text.Builder.new()
+    out.push_byte('[')
+    for i in 0..calls.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(calls[i].tool_name)
+        out.push_byte('(')
+        out.push_str(calls[i].input.encode())
+        out.push_byte(')')
+    }
+    out.push_byte(']')
+    out.finish()
+}
+
+priv fn check_calls(src: str, expected: Vec<ParsedCall>) {
+    let got = extract_calls(src)
+    let got_s = fmt_calls(got)
+    let exp_s = fmt_calls(expected)
+    assert got_s == exp_s
+    assert got == expected
+}
+
+test "child key, parent ID, and tool name helpers round trip" {
+    let key = child_call_key("call_1", "u-1")
+    assert key == "call_1:codeMode:u-1"
+    let item_id = "toolCall:t1:${key}"
+    assert parent_item_id(item_id) == .Some("toolCall:t1:call_1")
+    assert root_item_id(item_id) == "toolCall:t1:call_1"
+    assert parent_item_id("toolCall:t1:call_1") is .None
+    assert root_item_id("toolCall:t1:call_1") == "toolCall:t1:call_1"
+    assert parent_item_id(":codeMode:u-1") is .None
+    assert parent_item_id("toolCall:t1:call_1:codeMode:") is .None
+    assert parent_item_id("") is .None
+    // Nested markers strip only the final segment, matching Rust `rsplit_once`.
+    assert parent_item_id("a:codeMode:b:codeMode:c") == .Some("a:codeMode:b")
+    assert root_item_id("a:codeMode:b:codeMode:c") == "a:codeMode:b"
+    assert parent_item_id("café:codeMode:u-1") == .Some("café")
+
+    assert is_tool_name("codeMode")
+    assert is_tool_name("code_mode")
+    assert is_tool_name("CODEMODE")
+    assert is_tool_name("Code_Mode")
+    assert !is_tool_name("codeModeWait")
+    assert !is_tool_name("read")
+
+    assert is_wait_tool_name("codeModeWait")
+    assert is_wait_tool_name("code_mode_wait")
+    assert is_wait_tool_name("CODEMODEWAIT")
+    assert is_wait_tool_name("Code_Mode_Wait")
+    assert !is_wait_tool_name("codeMode")
+    assert !is_wait_tool_name("wait")
+}
+
+test "extracts windows read call with regex and comments" {
+    let src = r#"
+const raw = await tools.read({ filePath: "C:\\Users\\maxw6\\Documents\\Reports\\.cowork\\.cowork-scratchpad\\codeMode-call_17396528638166435099.json", offset: 1, limit: 1000 });
+// Strip read tool's line prefix: tools.bash("ignored")
+const cleaned = String(raw).split("\n").map(l => l.replace(/^\d+:\s?'/, "")).join("\n");
+/* tools.webFetch("ignored") */
+const note = "tools.write('ignored')";
+const other = obj.tools.edit({ filePath: "ignored" });
+return JSON.parse(cleaned);
+"#
+    check_calls(src, [
+        mk_call("read", r#"{"filePath":"C:\\Users\\maxw6\\Documents\\Reports\\.cowork\\.cowork-scratchpad\\codeMode-call_17396528638166435099.json","offset":1,"limit":1000}"#)?,
+    ])
+}
+
+test "extracts direct, bracket, shorthand, call, and search forms" {
+    let src = r#"
+const s = await tools.search("perplexity");
+const s2 = await tools.search({ namespace: "github", query: "issue", limit: 5 });
+const r = await tools.call("read", { filePath: "README.md" });
+const b = await tools.bash("git status --short");
+const m = await tools["mcp__github__search_code"]({ query: "foo" });
+const [w1, w2] = await Promise.all([
+  tools.webSearch({ query: "lutnick nvidia", maxResults: 3 }),
+  tools?.webFetch({ url: `https://example.com/${await tools.glob("*.md")}`, raw: true }),
+]);
+"#
+    check_calls(src, [
+        mk_call("toolSearch", r#"{"query":"perplexity"}"#)?,
+        mk_call("toolSearch", r#"{"namespace":"github","query":"issue","limit":5}"#)?,
+        mk_call("read", r#"{"filePath":"README.md"}"#)?,
+        mk_call("bash", r#"{"command":"git status --short"}"#)?,
+        mk_call("mcp__github__search_code", r#"{"query":"foo"}"#)?,
+        mk_call("webSearch", r#"{"query":"lutnick nvidia","maxResults":3}"#)?,
+        mk_call("webFetch", r#"{"raw":true}"#)?,
+        mk_call("glob", r#"{"pattern":"*.md"}"#)?,
+    ])
+}
+
+test "skips dynamic expressions and handles partial streaming input" {
+    let dynamic = r#"await tools.read({ filePath: dir + "/a.rs", offset: 10, limit });"#
+    check_calls(dynamic, [mk_call("read", r#"{"offset":10}"#)?])
+
+    let partial = r#"const r = await tools.read({ filePath: "notes.md", offset: 12"#
+    check_calls(partial, [mk_call("read", r#"{"filePath":"notes.md"}"#)?])
+
+    let partial_ws = r#"const r = await tools.read({ offset: 12 "#
+    check_calls(partial_ws, [mk_call("read", r#"{"offset":12}"#)?])
+
+    let partial_nested_obj = r#"tools.read({ a: { b: "ok", c: 9"#
+    check_calls(partial_nested_obj, [mk_call("read", r#"{"a":{"b":"ok"}}"#)?])
+
+    let partial_array = r#"tools.read({ items: [1, 2"#
+    check_calls(partial_array, [mk_call("read", "{}")?])
+}
+
+test "ignores pure js, object prototype methods, and recursive codeMode calls" {
+    check_calls("const answer = 42;\nreturn answer;", [])
+    check_calls("return tools.toString();", [])
+    check_calls("tools.toLocaleString(); tools.valueOf(); tools.hasOwnProperty('x'); tools.isPrototypeOf({}); tools.propertyIsEnumerable('x'); tools.constructor();", [])
+    check_calls("await tools.call(dynamicName, {});", [])
+    check_calls(r#"tools.call("   ", {}); tools.call("codeMode", {}); tools.code_mode({ code: "1" }); tools.CodeMode("1"); tools[""]();"#, [])
+    check_calls(r#"obj?.tools.read("a"); obj/*c*/./*c*/tools.read("b");"#, [])
+    // `codeModeWait` is allowed (only `is_tool_name` is excluded).
+    check_calls(r#"tools.codeModeWait({ id: "c1" });"#, [mk_call("codeModeWait", r#"{"id":"c1"}"#)?])
+}
+
+test "rewrite fixes: dynamic tools.call name, spread operator, unclosed template, and leading-zero unicode" {
+    // Dynamic concatenation in `tools.call`'s first argument is rejected; nested calls still scan.
+    check_calls(r#"tools.call("read" + suffix, { filePath: "x" });"#, [])
+    check_calls(r#"tools.call("read".trim());"#, [])
+    check_calls(r#"tools.call("read" + tools.bash("ls"));"#, [mk_call("bash", r#"{"command":"ls"}"#)?])
+    // Complete and truncated streaming `tools.call` stay accepted.
+    check_calls(r#"tools.call("read"/*c*/, "a.md"); tools.call("ping"); tools.call("tail""#, [
+        mk_call("read", r#"{"filePath":"a.md"}"#)?,
+        mk_call("ping", "{}")?,
+        mk_call("tail", "{}")?,
+    ])
+
+    // Spread operator before `tools` is not property access.
+    check_calls(r#"const xs = [...tools.glob("*.rs")];"#, [mk_call("glob", r#"{"pattern":"*.rs"}"#)?])
+
+    // Unclosed streaming template interpolation still extracts inner calls.
+    check_calls(r#"const s = `prefix ${await tools.read("stream.md")"#, [mk_call("read", r#"{"filePath":"stream.md"}"#)?])
+
+    // `\u{...}` allows leading zeros past 6 hex digits when <= 0x10FFFF.
+    check_calls(r#"tools.read({ a: "\u{0000041}", b: "\u{1F600}" });"#, [mk_call("read", r#"{"a":"A","b":"😀"}"#)?])
+}
+
+test "parses string escapes, templates, and utf-8 boundaries safely" {
+    let src = r#"tools.read({ esc: "a\nb\rc\td\\e\"f\'g\`h\$i\x41\u0042\uD83D\uDE00\uD800z", cont: "x\
+y", bad: "\xZZ\uZZZZ\u{}\u{D800}\u{110000}\u{9999999999999999}\q", tmpl: `line1
+line2` });"#
+    check_calls(src, [
+        mk_call("read", r#"{"esc":"a\nb\rc\td\\e\"f'g`h$iAB😀z","cont":"xy","bad":"xZZuZZZZu{}u{D800}u{110000}u{9999999999999999}q","tmpl":"line1\nline2"}"#)?,
+    ])
+
+    // Control escapes and CRLF line continuation.
+    let ctrl = "tools.read({ c: \"\\b\\f\\v\\0\", cr: \"a\\\r\nb\\\rc\" });"
+    check_calls(ctrl, [
+        mk_call("read", r#"{"c":"\b\f\u000b\u0000","cr":"abc"}"#)?,
+    ])
+
+    // Escaped multi-byte UTF-8 chars stay on valid scalar boundaries in strings, skips, regexes, and templates.
+    let utf8 = "const skip = \"\\é\"; const rx = /\\é/; const tp = `\\é`; const emoji = 🚀;\u{00A0}tools.read({ k: \"\\é\", v: 'café' });"
+    check_calls(utf8, [
+        mk_call("read", r#"{"k":"é","v":"café"}"#)?,
+    ])
+}
+
+test "parses json numbers and rejects non-json or overflowing numbers" {
+    let valid = r#"tools.read({ z: 0, nz: -0, p: 42, n: -7, f: 1.5, e1: 1e5, e2: 1E-3, e3: 2.5e+2, big: 18446744073709551615, min: -9223372036854775808 });"#
+    check_calls(valid, [
+        mk_call("read", r#"{"z":0,"nz":-0,"p":42,"n":-7,"f":1.5,"e1":1e5,"e2":1E-3,"e3":2.5e+2,"big":18446744073709551615,"min":-9223372036854775808}"#)?,
+    ])
+
+    let invalid = r#"tools.read({ lz: 01, nlz: -01, hex: 0x10, sep: 1_000, bi: 10n, dot: 1., dots: 1.2.3, e0: 1e, ep: 1e+, ovf: 1e309, novf: -1e309, ok: 7 });"#
+    check_calls(invalid, [mk_call("read", r#"{"ok":7}"#)?])
+}
+
+test "handles literals, nested values, duplicate keys, and object boundaries" {
+    let src = r#"tools.read({ "a": true, 'b': false, `c`: null, arr: [1, "x", { d: [true] },], a: 99, ...rest, 0: "skip", dyn: [1, x], expr: a ? 1 : 2, keep: "end" });"#
+    check_calls(src, [
+        mk_call("read", r#"{"a":99,"b":false,"c":null,"arr":[1,"x",{"d":[true]}],"keep":"end"}"#)?,
+    ])
+
+    // Trailing operator invalidates an object or string argument.
+    check_calls(r#"tools.read({ a: 1 } + x); tools.read("a" + "b"); tools.read({ a: 1 }, extra);"#, [
+        mk_call("read", "{}")?,
+        mk_call("read", "{}")?,
+        mk_call("read", r#"{"a":1}"#)?,
+    ])
+
+    // Optional chaining and bracket with template/comments.
+    check_calls(r#"tools?.["read"]("a.md"); tools[/*c*/ `bash` /*c*/](`echo hi`); tools[`dyn_${x}`]("no");"#, [
+        mk_call("read", r#"{"filePath":"a.md"}"#)?,
+        mk_call("bash", r#"{"command":"echo hi"}"#)?,
+    ])
+}
+
+test "disambiguates regex literals from division and scans template interpolations" {
+    let src = r#"
+const q = a / b / tools.read("div");
+function f() { return /tools.read("ret-rx")/gi; }
+const cls = /[/]tools.read("cls-rx")/;
+const unterm = /foo
+tools.read("after-nl");
+const esc_t = `\${tools.read("no")} \\${tools.read("yes")} ${`${tools.read("nested")}`}`;
+const rx_t = `${/}/.test(x) && { a: tools.read("in-obj") }}`;
+"#
+    check_calls(src, [
+        mk_call("read", r#"{"filePath":"div"}"#)?,
+        mk_call("read", r#"{"filePath":"after-nl"}"#)?,
+        mk_call("read", r#"{"filePath":"yes"}"#)?,
+        mk_call("read", r#"{"filePath":"nested"}"#)?,
+        mk_call("read", r#"{"filePath":"in-obj"}"#)?,
+    ])
+}
+
+test "maps single-string shorthand parameter names" {
+    let src = r#"
+tools.bash("a"); tools.exec_command("a"); tools.SHELL_COMMAND("a");
+tools.read("a"); tools.read_file("a"); tools.readFile("a");
+tools.webSearch("a"); tools.web_search("a"); tools.toolSearch("a"); tools.tool_search("a");
+tools.webFetch("a"); tools.web_fetch("a");
+tools.glob("a"); tools.grep("a"); tools.find("a");
+tools.skill("a");
+tools.ask("a"); tools.askUserQuestion("a"); tools.ask_user_question("a");
+tools.spawnAgent("a"); tools.spawn_agent("a");
+tools.closeAgent("a"); tools.close_agent("a");
+tools.inspectAgent("a"); tools.inspect_agent("a");
+tools.resumeAgent("a"); tools.resume_agent("a");
+tools.waitForAgent("a"); tools.wait_for_agent("a");
+tools.customTool("a");
+"#
+    let got = extract_calls(src)
+    let want_keys: Vec<str> = [
+        "command", "command", "command",
+        "filePath", "filePath", "filePath",
+        "query", "query", "query", "query",
+        "url", "url",
+        "pattern", "pattern", "pattern",
+        "skillName",
+        "question", "question", "question",
+        "message", "message",
+        "agentId", "agentId", "agentId", "agentId", "agentId", "agentId", "agentId", "agentId",
+        "input",
+    ]
+    assert got.len() == want_keys.len()
+    let mismatches = std.text.Builder.new()
+    for i in 0..want_keys.len() {
+        let exp = std.json.Value.parse("{\"${want_keys[i]}\":\"a\"}")?
+        if got[i].input != exp {
+            mismatches.push_str("${got[i].tool_name}: got ${got[i].input.encode()} want ${exp.encode()}; ")
+        }
+    }
+    assert mismatches.finish() == ""
+}
+
+test "enforces call count and nesting depth bounds" {
+    let many = std.text.Builder.new()
+    for i in 0..100u64 {
+        many.push_str("tools.read({ n: ${i} });\n")
+    }
+    let got = extract_calls(many.finish())
+    assert got.len() == 64
+    assert got[0].input == std.json.Value.parse(r#"{"n":0}"#)?
+    assert got[63].input == std.json.Value.parse(r#"{"n":63}"#)?
+
+    // Deeply nested objects/arrays/templates past MAX_PARSE_DEPTH terminate cleanly.
+    let deep_obj = std.text.Builder.new()
+    deep_obj.push_str("tools.read(")
+    for _ in 0..100u64 { deep_obj.push_str("{ a: ") }
+    deep_obj.push_str("1")
+    for _ in 0..100u64 { deep_obj.push_str(" }") }
+    deep_obj.push_str(");")
+    let deep_calls = extract_calls(deep_obj.finish())
+    assert deep_calls.len() == 1
+
+    let deep_tmpl = std.text.Builder.new()
+    for _ in 0..100u64 { deep_tmpl.push_str(r"`${") }
+    deep_tmpl.push_str(r#"tools.read("deep")"#)
+    for _ in 0..100u64 { deep_tmpl.push_str("}`") }
+    let deep_t = extract_calls(deep_tmpl.finish())
+    assert deep_t.len() == 0
+
+    let deep_unclosed = std.text.Builder.new()
+    for _ in 0..100u64 { deep_unclosed.push_str(r"`${") }
+    deep_unclosed.push_str(r#"tools.read("deep")"#)
+    let deep_u = extract_calls(deep_unclosed.finish())
+    assert deep_u.len() == 0
+}

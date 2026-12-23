@@ -1,0 +1,21 @@
+/// `js_vm`: isolated JavaScript/TypeScript runtime and workflow replay journal,
+/// ported from `crates/cowork-js-vm`.
+///
+/// Uses `psychoscript` with zero capabilities (`caps: []`) and `js_compile` for
+/// TypeScript/ESM lowering. Runtime filesystem access is restricted to
+/// `WorkflowJournal` persistence and symlink/path-containment checks via
+/// `std.sys.Fs`; clock access is required by `psychoscript` execution (and may
+/// be injected with a fixed clock by callers).
+Package {
+    name: "js_vm"
+    src: "src"
+    caps: [.Fs, .Clock]
+    deps: [
+        Dep { name: "psychoscript", caps: [] }
+        Dep { name: "js_compile" }
+        Dep { name: "protocol" }
+        Dep { name: "wire" }
+        Dep { name: "regex", caps: [] }
+    ]
+    test_caps: [.Fs, .Clock, .Env]
+}

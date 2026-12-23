@@ -6,14 +6,12 @@
 /// erasable TypeScript through `psychoscript`.
 namespace js_compile
 
-/// Matches `cowork_protocol::genui::MAX_GENUI_SOURCE_BYTES`.
-pub const MAX_GENUI_SOURCE_BYTES: u64 = 32768
-
 /// Compiles a GenUI JSX/TSX block into a plain JavaScript module declaring `__CoworkGenUi`.
 /// When `complete` is `false`, attempts to repair/auto-close the streaming prefix first.
-pub fn compile_ui(source: str, complete: bool) -> CompiledUiProgram fails { CompileError } {
-    if source.len() > MAX_GENUI_SOURCE_BYTES {
-        fail CompileError { message: "UI block exceeds ${MAX_GENUI_SOURCE_BYTES} UTF-8 bytes" }
+pub fn compile_ui(source: str, complete: bool) -> protocol.genui.CompiledUiProgram fails { CompileError } {
+    let max_bytes = protocol.genui.MAX_GENUI_SOURCE_BYTES
+    if source.len() > max_bytes {
+        fail CompileError { message: "UI block exceeds ${max_bytes} UTF-8 bytes" }
     }
     let trimmed = source.trim()
     if trimmed == "" {
@@ -22,7 +20,7 @@ pub fn compile_ui(source: str, complete: bool) -> CompiledUiProgram fails { Comp
     let source_hash = sha256_hex(source)
     if complete {
         let code = compile_candidate(trimmed)?
-        return CompiledUiProgram { code, source_hash, complete: true }
+        return protocol.genui.CompiledUiProgram { code, source_hash, complete: true }
     }
     let last_err = "Incomplete UI block"
     let candidates = repair_streaming_source(source)
@@ -35,7 +33,7 @@ pub fn compile_ui(source: str, complete: bool) -> CompiledUiProgram fails { Comp
                 continue
             }
         }
-        return CompiledUiProgram { code: res, source_hash, complete: false }
+        return protocol.genui.CompiledUiProgram { code: res, source_hash, complete: false }
     }
     fail CompileError { message: last_err }
 }

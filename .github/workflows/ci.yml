@@ -649,10 +649,10 @@ jobs:
         run: blood check --all-errors
 
       - name: Lint
-        run: blood lint wire/ protocol/ protocol_schema/ js_compile/
+        run: blood lint wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/
 
       - name: Test
-        run: blood test --all-reaching wire/ protocol/ protocol_schema/ js_compile/
+        run: blood test --all-reaching wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/
 
       - name: Protocol schema is up to date
         run: |

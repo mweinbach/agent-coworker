@@ -1,0 +1,605 @@
+/// Unit and integration tests for `js_vm` workflow inspection and execution.
+namespace js_vm
+
+priv const WF_PENDING_TOP_LEVEL_AWAIT: str = r#"
+    await new Promise(() => {});
+    export const meta = { name: "stuck", description: "never finishes module init", phases: ["one"] };
+    export default async function run() {
+        return "unreachable";
+    }
+"#
+
+priv struct WfMockState {
+    meta: Option<WorkflowMeta> = .None,
+    meta_error: Option<str> = .None,
+    phases: Vec<str> = [],
+    fail_phase: Option<str> = .None,
+    logs: Vec<str> = [],
+    prompts: Vec<str> = [],
+    agent_mode: str = "echo",
+    spent_step: f64 = 0.0,
+    spent_total: f64 = 0.0,
+    cancel_after_agents: Option<u64> = .None,
+    cancelled: bool = false,
+    cancel_count: u64 = 0,
+    agent_sleep_ms: u64 = 0,
+}
+
+priv fn wf_release_mock(move st: std.sync.Shared<std.sync.Mutex<WfMockState>>) {
+    std.sync.Shared.release_mutex<WfMockState>(move st)
+}
+
+priv fn wf_mock_prompt(raw_payload: str) -> str {
+    let val = std.json.Value.parse(raw_payload) catch { std.json.Bad { .. } => return "" }
+    match val.get_view("prompt") {
+        .Some(p) => p.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv layer WfMockBridge(move st: std.sync.Shared<std.sync.Mutex<WfMockState>>): WorkflowVmBridge needs { std.sys.Clock } {
+    defer wf_release_mock(move st)
+
+    fn on_meta(meta: WorkflowMeta) fails { WorkflowBridgeError } {
+        let err: Option<str> = std.sync.Shared.with_mutex<WfMockState, Option<str>>(st, { mut s =>
+            s.meta = .Some(meta.clone())
+            s.meta_error.clone()
+        })
+        if err is .Some(message) {
+            fail WorkflowBridgeError { message }
+        }
+    }
+
+    fn on_phase(title: str) fails { WorkflowBridgeError } {
+        let fail_target: Option<str> = std.sync.Shared.with_mutex<WfMockState, Option<str>>(st, { mut s =>
+            s.phases.push(title.clone())
+            s.fail_phase.clone()
+        })
+        if fail_target is .Some(bad) && bad == title {
+            fail WorkflowBridgeError { message: "fatal phase: ${title}" }
+        }
+    }
+
+    fn on_log(message: str) {
+        std.sync.Shared.with_mutex<WfMockState, ()>(st, { mut s =>
+            s.logs.push(message.clone())
+        })
+    }
+
+    fn run_agent(raw_payload: str) -> WorkflowAgentBridgeReply {
+        let prompt = wf_mock_prompt(raw_payload)
+        let (mode, sleep_ms, spent, idx) = std.sync.Shared.with_mutex<WfMockState, (str, u64, f64, u64)>(st, { mut s =>
+            let i = s.prompts.len()
+            s.prompts.push(prompt.clone())
+            s.spent_total = s.spent_total + s.spent_step
+            if s.cancel_after_agents is .Some(limit) && s.prompts.len() >= limit {
+                s.cancelled = true
+            }
+            (s.agent_mode.clone(), s.agent_sleep_ms, s.spent_total, i)
+        })
+        if sleep_ms > 0 {
+            std.sys.Clock.sleep(std.time.Duration { ns: (sleep_ms * 1_000_000).to_i64() })
+        }
+        if mode == "fail_nonfatal" && prompt == "fail" {
+            return WorkflowAgentBridgeReply {
+                ok: false,
+                value: .None,
+                message: .Some("boom from failing agent"),
+                spent_usd: spent,
+                fatal: false,
+            }
+        }
+        if mode == "fail_fatal" && prompt == "fatal" {
+            return WorkflowAgentBridgeReply {
+                ok: false,
+                value: .None,
+                message: .Some("budget hard stop"),
+                spent_usd: spent,
+                fatal: true,
+            }
+        }
+        if mode == "judge" {
+            let pass = idx != 1
+            let score: f64 = if pass { 0.8 } else { 0.2 }
+            let raw = "{\"pass\":${if pass { "true" } else { "false" }},\"score\":${score},\"reason\":\"j${idx}\"}"
+            let val = std.json.Value.parse(raw) catch { std.json.Bad { .. } => std.json.Value.Null }
+            return WorkflowAgentBridgeReply { ok: true, value: .Some(val), spent_usd: spent }
+        }
+        if mode == "nan_spent" {
+            return WorkflowAgentBridgeReply {
+                ok: true,
+                value: .Some(std.json.Value.Str { value: prompt }),
+                spent_usd: std.f64.NAN,
+            }
+        }
+        WorkflowAgentBridgeReply {
+            ok: true,
+            value: .Some(std.json.Value.Str { value: "reply:${prompt}" }),
+            spent_usd: spent,
+        }
+    }
+
+    fn is_cancelled() -> bool {
+        std.sync.Shared.with_mutex<WfMockState, bool>(st, { s => s.cancelled })
+    }
+
+    fn on_cancel() {
+        std.sync.Shared.with_mutex<WfMockState, ()>(st, { mut s =>
+            s.cancelled = true
+            s.cancel_count += 1
+        })
+    }
+}
+
+priv fn wf_compile_ok(source: str) -> str {
+    match js_compile.compile_workflow_source(source) {
+        js_compile.WorkflowCompileResult.Ok { js, .. } => js,
+        js_compile.WorkflowCompileResult.Err { issues } => {
+            let parts: Vec<str> = []
+            for issue in issues { parts.push("${issue.path}: ${issue.message}") }
+            assert std.text.join(parts, "; ") == ""
+            ""
+        }
+    }
+}
+
+test "workflow constants and wire json roundtrip" {
+    assert DEFAULT_INSPECTION_TIMEOUT_MS == 2_000
+    assert WORKFLOW_MAX_AGENTS_PER_RUN == 1_000
+
+    let meta = WorkflowMeta { name: "demo", description: "desc", phases: ["a", "b"] }
+    let encoded_meta = wire.encode<WorkflowMeta>(meta)
+    assert wire.parse<WorkflowMeta>(encoded_meta)? == meta
+
+    let reply = WorkflowAgentBridgeReply {
+        ok: true,
+        value: .Some(std.json.Value.Str { value: "ok" }),
+        message: .None,
+        spent_usd: 1.25,
+        fatal: false,
+    }
+    let encoded_reply = wire.encode<WorkflowAgentBridgeReply>(reply)
+    assert encoded_reply.contains("\"spent_usd\":1.25")
+    assert !encoded_reply.contains("spentUsd")
+    assert wire.parse<WorkflowAgentBridgeReply>(encoded_reply)? == reply
+}
+
+test "validate_workflow_meta_value checks schema, unicode lengths, and dedups unknown keys" {
+    let valid_raw = std.json.Value.parse("{\"name\":\"  demo \",\"description\":\"\\u2003ok\\u2003\",\"phases\":[\" plan \",\"run\"]}")?
+    let meta = validate_workflow_meta_value(valid_raw)?
+    assert meta == WorkflowMeta { name: "demo", description: "ok", phases: ["plan", "run"] }
+
+    let non_obj = try { let _ = validate_workflow_meta_value(std.json.Value.Null)?; "" } catch {
+        js_compile.CompileIssues { issues } => issues[0].path.clone()
+    }
+    assert non_obj == "exports.meta"
+
+    let dup_unknown = std.json.Value.parse(r#"{"extra":1,"extra":2,"name":"","description":5,"phases":[]}"#)?
+    let paths = try { let _ = validate_workflow_meta_value(dup_unknown)?; "" } catch {
+        js_compile.CompileIssues { issues } => {
+            let ps: Vec<str> = []
+            for issue in issues { ps.push(issue.path.clone()) }
+            std.text.join(ps, ",")
+        }
+    }
+    assert paths == "exports.meta.extra,exports.meta.name,exports.meta.description,exports.meta.phases"
+
+    // 80-char Unicode name accepted; 81-char rejected.
+    let ok80 = "{\"name\":\"${std.text.repeat("é", 80)}\",\"description\":\"d\",\"phases\":[\"p\"]}"
+    assert (try validate_workflow_meta_value(std.json.Value.parse(ok80)?)).is_ok()
+    let bad81 = "{\"name\":\"${std.text.repeat("é", 81)}\",\"description\":\"d\",\"phases\":[\"p\"]}"
+    assert (try validate_workflow_meta_value(std.json.Value.parse(bad81)?)).is_err()
+
+    // Phase count upper bound 32 and non-empty check.
+    let many: Vec<str> = []
+    for i in 0..33 { many.push("\"p${i}\"") }
+    let too_many = "{\"name\":\"n\",\"description\":\"d\",\"phases\":[${std.text.join(many, ",")}]}"
+    assert (try validate_workflow_meta_value(std.json.Value.parse(too_many)?)).is_err()
+
+    let bad_phase = std.json.Value.parse(r#"{"name":"n","description":"d","phases":["ok","   ",42]}"#)?
+    let bad_phase_paths = try { let _ = validate_workflow_meta_value(bad_phase)?; "" } catch {
+        js_compile.CompileIssues { issues } => {
+            let ps: Vec<str> = []
+            for issue in issues { ps.push(issue.path.clone()) }
+            std.text.join(ps, ",")
+        }
+    }
+    assert bad_phase_paths == "exports.meta.phases.1,exports.meta.phases.2"
+}
+
+test "inspect_workflow_source inspects bundled deep-research.ts" {
+    provide { std.sys.Host } {
+        let deep_research = std.sys.Fs.read_text("../workflows/deep-research.ts")?
+        let inspected = inspect_workflow_source(deep_research, DEFAULT_INSPECTION_TIMEOUT_MS)?
+        assert !inspected.js.is_empty()
+        assert inspected.source_hash.len() == 64
+        assert inspected.meta.name == "deep-research"
+        assert inspected.meta.phases == ["plan", "research", "verify", "synthesize"]
+    }
+}
+
+test "inspect_workflow_source rejects infinite loop, non-function default, and pending await" {
+    provide { std.sys.Clock.Live } {
+        let spin = r#"
+            const spin = (() => { while (true) {} })();
+            export const meta = { name: "hang", description: String(spin), phases: ["main"] };
+            export default async function run() { return null; }
+        "#
+        let spin_msg = try { let _ = inspect_workflow_source(spin, 150)?; "" } catch {
+            js_compile.CompileIssues { issues } => "${issues[0].path}:${issues[0].message}"
+        }
+        assert spin_msg == "script:workflow metadata inspection exceeded 150ms"
+
+        let bad_default = r#"
+            export const meta = { name: "bad", description: "not fn", phases: ["one"] };
+            export default 42;
+        "#
+        let def_path = try { let _ = inspect_workflow_source(bad_default, 1_000)?; "" } catch {
+            js_compile.CompileIssues { issues } => issues[0].path.clone()
+        }
+        assert def_path == "exports.default"
+
+        // Under sync ps.run_pure (no async keepalive), unsettled top-level await fails fast.
+        let pending_err = try { let _ = inspect_workflow_source(WF_PENDING_TOP_LEVEL_AWAIT, 300)?; "" } catch {
+            js_compile.CompileIssues { issues } => "${issues[0].path}:${issues[0].message}"
+        }
+        assert pending_err.starts_with("script:") && pending_err.contains("unresolved promise")
+    }
+}
+
+test "execute_workflow_module runs helpers, budget, phases, args, and isolates bridge globals" {
+    let source = r#"
+        const leakInMeta = [
+            typeof __cowork_wf_meta,
+            typeof __cowork_wf_agent,
+            typeof __cw_log,
+            typeof __cowork_wf_bootstrap,
+            typeof parallel,
+            typeof process,
+        ];
+        export const meta = {
+            name: "full",
+            description: "exercises workflow host primitives",
+            phases: ["plan", "judge", "done"],
+        };
+        export default async function run(host) {
+            host.phase("plan");
+            host.log("hello " + host.args.topic);
+            let clockDenied = false;
+            try { Date.now(); } catch { clockDenied = true; }
+            let randDenied = false;
+            try { Math.random(); } catch { randDenied = true; }
+            const par = await parallel([
+                () => host.agent("a"),
+                async () => { throw new Error("skip"); },
+                () => host.agent("b"),
+            ]);
+            const compacted = compact(par);
+            const piped = await host.workflow("judge", async () => {
+                return await pipeline([1, 2, 3], async (x) => (x === 2 ? null : x * 10), async (x) => x + 1);
+            });
+            host.phase("done");
+            const unawaited = host.agent("tail");
+            return {
+                leakInMeta,
+                clockDenied,
+                randDenied,
+                compacted,
+                piped,
+                spent: host.budget.spent(),
+                remaining: host.budget.remaining(),
+                total: host.budget.total,
+                argsFrozen: Object.isFrozen(host.args),
+                hasGlobalParallel: typeof globalThis.parallel === "function",
+                tailIsPromise: typeof unawaited.then === "function",
+            };
+        }
+    "#
+    provide { std.sys.Clock.Live } {
+        let js = wf_compile_ok(source)
+        let st = std.sync.Shared.new_mutex<WfMockState>(WfMockState { spent_step: 0.5 })
+        defer wf_release_mock(move st)
+        let for_bridge = st.share()
+        let out = provide { WfMockBridge(move for_bridge) } {
+            execute_workflow_module(WorkflowVmRunOptions {
+                js,
+                args_json: r#"{"topic":"blood"}"#,
+                budget_total: .Some(5.0),
+                run_timeout_ms: 10_000,
+                max_memory_bytes: 32 * 1024 * 1024,
+            })?
+        }
+        assert out.get("clockDenied")?.as_bool() == .Some(true)
+        assert out.get("randDenied")?.as_bool() == .Some(true)
+        assert out.get("argsFrozen")?.as_bool() == .Some(true)
+        assert out.get("hasGlobalParallel")?.as_bool() == .Some(true)
+        assert out.get("tailIsPromise")?.as_bool() == .Some(true)
+        assert canonicalize_json(out.get("leakInMeta")?) == r#"["undefined","undefined","undefined","undefined","undefined","undefined"]"#
+        assert canonicalize_json(out.get("compacted")?) == r#"["reply:a","reply:b"]"#
+        assert canonicalize_json(out.get("piped")?) == "[11,null,31]"
+        assert out.get("spent")?.as_f64() == .Some(1.0)
+        assert out.get("remaining")?.as_f64() == .Some(4.0)
+
+        let (phases, logs, prompts, cancels) = std.sync.Shared.with_mutex<WfMockState, (Vec<str>, Vec<str>, Vec<str>, u64)>(st, { s =>
+            (s.phases.clone(), s.logs.clone(), s.prompts.clone(), s.cancel_count)
+        })
+        assert phases == ["plan", "judge", "done"]
+        assert logs == ["hello blood"]
+        assert prompts == ["a", "b", "tail"]
+        assert cancels == 0
+    }
+}
+
+test "execute_workflow_module judge aggregates votes and sanitizes non-finite spent_usd" {
+    let source = r#"
+        export const meta = { name: "judge-test", description: "votes", phases: ["one"] };
+        export default async function run(host) {
+            return await judge("draft", { n: 3, aggregate: "majority" });
+        }
+    "#
+    provide { std.sys.Clock.Live } {
+        let js = wf_compile_ok(source)
+        let st = std.sync.Shared.new_mutex<WfMockState>(WfMockState { agent_mode: "judge" })
+        defer wf_release_mock(move st)
+        let for_bridge = st.share()
+        let out = provide { WfMockBridge(move for_bridge) } {
+            execute_workflow_module(WorkflowVmRunOptions { js })?
+        }
+        assert out.get("verdict")?.as_str() == .Some("pass")
+        assert out.get("votes")?.len() == 3
+
+        let nan_src = r#"
+            export const meta = { name: "nan-spent", description: "nan", phases: ["one"] };
+            export default async function run(host) {
+                const v = await host.agent("hi");
+                return { v, spent: host.budget.spent() };
+            }
+        "#
+        let st2 = std.sync.Shared.new_mutex<WfMockState>(WfMockState { agent_mode: "nan_spent" })
+        defer wf_release_mock(move st2)
+        let for_b2 = st2.share()
+        let out2 = provide { WfMockBridge(move for_b2) } {
+            execute_workflow_module(WorkflowVmRunOptions { js: wf_compile_ok(nan_src) })?
+        }
+        assert out2.get("v")?.as_str() == .Some("hi")
+        assert out2.get("spent")?.as_f64() == .Some(0.0)
+    }
+}
+
+test "log and phase flood is bounded synchronously" {
+    let source = r#"
+        export const meta = {
+            name: "log-flood",
+            description: "Bounds huge synchronous log floods",
+            phases: ["p"],
+        };
+        export default async function ({ log, phase }) {
+            const big = "a".repeat(256 * 1024);
+            for (let i = 0; i < 1500; i++) {
+                log(big);
+            }
+            for (let i = 0; i < 700; i++) {
+                phase("p");
+            }
+            return { ok: true };
+        }
+    "#
+    provide { std.sys.Clock.Live } {
+        let js = wf_compile_ok(source)
+        let st = std.sync.Shared.new_mutex<WfMockState>(WfMockState {})
+        defer wf_release_mock(move st)
+        let for_bridge = st.share()
+        let out = provide { WfMockBridge(move for_bridge) } {
+            execute_workflow_module(WorkflowVmRunOptions {
+                js,
+                run_timeout_ms: 10_000,
+                max_memory_bytes: 32 * 1024 * 1024,
+            })?
+        }
+        assert canonicalize_json(out) == "{\"ok\":true}"
+        let (log_count, max_log_len, total_log_bytes, phase_count) = std.sync.Shared.with_mutex<WfMockState, (u64, u64, u64, u64)>(st, { s =>
+            let max_l: u64 = 0
+            let total: u64 = 0
+            for l in s.logs {
+                if l.len() > max_l { max_l = l.len() }
+                total += l.len()
+            }
+            (s.logs.len(), max_l, total, s.phases.len())
+        })
+        assert log_count <= 500
+        assert max_log_len <= 2_000
+        assert total_log_bytes <= 1024 * 1024
+        assert phase_count <= 500
+    }
+}
+
+test "execute_workflow_module enforces agent ceiling, fatal errors, cancellation, and timeout" {
+    provide { std.sys.Clock.Live } {
+        // 1. Pre-cancelled run.
+        let simple_js = wf_compile_ok(r#"
+            export const meta = { name: "s", description: "d", phases: ["p"] };
+            export default async function (host) { return await host.agent("x"); }
+        "#)
+        let st_pre = std.sync.Shared.new_mutex<WfMockState>(WfMockState {})
+        let fb_pre = st_pre.share()
+        let res_pre = provide { WfMockBridge(move fb_pre) } {
+            try execute_workflow_module(WorkflowVmRunOptions { js: simple_js.clone(), cancelled: true })
+        }
+        let (pre_prompts, pre_cancels) = std.sync.Shared.with_mutex<WfMockState, (u64, u64)>(st_pre, { s => (s.prompts.len(), s.cancel_count) })
+        std.sync.Shared.release_mutex<WfMockState>(move st_pre)
+        assert res_pre is .Err(VmError.Cancelled) && pre_prompts == 0 && pre_cancels == 1
+
+        // 2. Cooperative cancellation between agent calls (stops before calling second agent).
+        let two_js = wf_compile_ok(r#"
+            export const meta = { name: "two", description: "d", phases: ["p"] };
+            export default async function (host) {
+                await host.agent("first");
+                await host.agent("second");
+                return "done";
+            }
+        "#)
+        let st_mid = std.sync.Shared.new_mutex<WfMockState>(WfMockState { cancel_after_agents: .Some(1) })
+        let fb_mid = st_mid.share()
+        let res_mid = provide { WfMockBridge(move fb_mid) } {
+            try execute_workflow_module(WorkflowVmRunOptions { js: two_js.clone() })
+        }
+        let (mid_prompts, mid_cancels) = std.sync.Shared.with_mutex<WfMockState, (u64, u64)>(st_mid, { s => (s.prompts.len(), s.cancel_count) })
+        std.sync.Shared.release_mutex<WfMockState>(move st_mid)
+        assert res_mid is .Err(VmError.Cancelled) && mid_prompts == 1 && mid_cancels == 1
+
+        // 3. Fatal phase error interrupts the run and propagates message (not swallowed by JS).
+        let phase_js = wf_compile_ok(r#"
+            export const meta = { name: "ph", description: "d", phases: ["bad"] };
+            export default async function (host) {
+                try { host.phase("bad"); } catch {}
+                return await host.agent("after");
+            }
+        "#)
+        let st_ph = std.sync.Shared.new_mutex<WfMockState>(WfMockState { fail_phase: .Some("bad") })
+        let fb_ph = st_ph.share()
+        let res_ph = provide { WfMockBridge(move fb_ph) } {
+            try execute_workflow_module(WorkflowVmRunOptions { js: phase_js })
+        }
+        let ph_prompts = std.sync.Shared.with_mutex<WfMockState, u64>(st_ph, { s => s.prompts.len() })
+        std.sync.Shared.release_mutex<WfMockState>(move st_ph)
+        assert res_ph is .Err(VmError.Execution { .. }) && ph_prompts == 0
+        if res_ph is .Err(VmError.Execution { message }) {
+            assert message == "fatal phase: bad"
+        }
+
+        // 4. Fatal agent reply interrupts immediately; non-fatal error still notifies on_cancel on exit.
+        let fatal_js = wf_compile_ok(r#"
+            export const meta = { name: "f", description: "d", phases: ["p"] };
+            export default async function (host) {
+                try { await host.agent("fatal"); } catch {}
+                return "survived";
+            }
+        "#)
+        let st_f = std.sync.Shared.new_mutex<WfMockState>(WfMockState { agent_mode: "fail_fatal" })
+        let fb_f = st_f.share()
+        let res_f = provide { WfMockBridge(move fb_f) } {
+            try execute_workflow_module(WorkflowVmRunOptions { js: fatal_js })
+        }
+        std.sync.Shared.release_mutex<WfMockState>(move st_f)
+        assert res_f == .Err(VmError.Execution { message: "budget hard stop" })
+
+        let nonfatal_js = wf_compile_ok(r#"
+            export const meta = { name: "nf", description: "d", phases: ["p"] };
+            export default async function (host) {
+                await host.agent("fail");
+                return "unreachable";
+            }
+        "#)
+        let st_nf = std.sync.Shared.new_mutex<WfMockState>(WfMockState { agent_mode: "fail_nonfatal" })
+        let fb_nf = st_nf.share()
+        let res_nf = provide { WfMockBridge(move fb_nf) } {
+            try execute_workflow_module(WorkflowVmRunOptions { js: nonfatal_js })
+        }
+        let nf_cancels = std.sync.Shared.with_mutex<WfMockState, u64>(st_nf, { s => s.cancel_count })
+        std.sync.Shared.release_mutex<WfMockState>(move st_nf)
+        assert res_nf is .Err(VmError.Execution { .. }) && nf_cancels == 1
+        if res_nf is .Err(VmError.Execution { message }) {
+            assert message.contains("boom from failing agent")
+        }
+
+        // 5. Wall-clock timeout detected when a slow agent exceeds run_timeout_ms.
+        let st_to = std.sync.Shared.new_mutex<WfMockState>(WfMockState { agent_sleep_ms: 80 })
+        let fb_to = st_to.share()
+        let res_to = provide { WfMockBridge(move fb_to) } {
+            try execute_workflow_module(WorkflowVmRunOptions {
+                js: two_js,
+                run_timeout_ms: 30,
+            })
+        }
+        let (to_prompts, to_cancels) = std.sync.Shared.with_mutex<WfMockState, (u64, u64)>(st_to, { s => (s.prompts.len(), s.cancel_count) })
+        std.sync.Shared.release_mutex<WfMockState>(move st_to)
+        assert res_to == .Err(VmError.TimedOut { timeout_ms: 30 }) && to_prompts == 1 && to_cancels == 1
+
+        // 6. 1_000-agent ceiling stops the 1_001st call.
+        let ceil_js = wf_compile_ok(r#"
+            export const meta = { name: "ceil", description: "d", phases: ["p"] };
+            export default async function (host) {
+                for (let i = 0; i < 1005; i++) {
+                    await host.agent("k" + i);
+                }
+                return "done";
+            }
+        "#)
+        let st_c = std.sync.Shared.new_mutex<WfMockState>(WfMockState {})
+        let fb_c = st_c.share()
+        let res_c = provide { WfMockBridge(move fb_c) } {
+            try execute_workflow_module(WorkflowVmRunOptions { js: ceil_js, run_timeout_ms: 15_000 })
+        }
+        let c_prompts = std.sync.Shared.with_mutex<WfMockState, u64>(st_c, { s => s.prompts.len() })
+        std.sync.Shared.release_mutex<WfMockState>(move st_c)
+        assert res_c == .Err(VmError.Execution { message: "workflow exceeded the 1000-agent ceiling" })
+        assert c_prompts == WORKFLOW_MAX_AGENTS_PER_RUN
+    }
+}
+
+test "execute_workflow_module handles unknown phase, rejected meta, non-JSON return, and pending await" {
+    provide { std.sys.Clock.Live } {
+        let unk_js = wf_compile_ok(r#"
+            export const meta = { name: "u", description: "d", phases: ["one"] };
+            export default async function (host) { host.phase("two"); return null; }
+        "#)
+        let st1 = std.sync.Shared.new_mutex<WfMockState>(WfMockState {})
+        let fb1 = st1.share()
+        let r1 = provide { WfMockBridge(move fb1) } {
+            try execute_workflow_module(WorkflowVmRunOptions { js: unk_js })
+        }
+        std.sync.Shared.release_mutex<WfMockState>(move st1)
+        assert r1 is .Err(VmError.Execution { .. })
+        if r1 is .Err(VmError.Execution { message }) {
+            assert message.contains("unknown phase")
+        }
+
+        let st2 = std.sync.Shared.new_mutex<WfMockState>(WfMockState { meta_error: .Some("meta refused") })
+        let fb2 = st2.share()
+        let r2 = provide { WfMockBridge(move fb2) } {
+            try execute_workflow_module(WorkflowVmRunOptions {
+                js: wf_compile_ok(r#"
+                    export const meta = { name: "m", description: "d", phases: ["one"] };
+                    export default async function () { return 1; }
+                "#),
+            })
+        }
+        std.sync.Shared.release_mutex<WfMockState>(move st2)
+        assert r2 is .Err(VmError.Execution { .. })
+        if r2 is .Err(VmError.Execution { message }) {
+            assert message.contains("meta refused")
+        }
+
+        let st3 = std.sync.Shared.new_mutex<WfMockState>(WfMockState {})
+        let fb3 = st3.share()
+        let r3 = provide { WfMockBridge(move fb3) } {
+            try execute_workflow_module(WorkflowVmRunOptions {
+                js: wf_compile_ok(r#"
+                    export const meta = { name: "fn", description: "d", phases: ["one"] };
+                    export default async function () { return () => 1; }
+                "#),
+            })
+        }
+        std.sync.Shared.release_mutex<WfMockState>(move st3)
+        assert r3 is .Err(VmError.Execution { .. })
+        if r3 is .Err(VmError.Execution { message }) {
+            assert message.contains("workflow return value must be JSON data")
+        }
+
+        // Unsettled top-level await fails fast under sync ps.run_pure (matching realm.blood).
+        let st4 = std.sync.Shared.new_mutex<WfMockState>(WfMockState {})
+        let fb4 = st4.share()
+        let r4 = provide { WfMockBridge(move fb4) } {
+            try execute_workflow_module(WorkflowVmRunOptions {
+                js: wf_compile_ok(WF_PENDING_TOP_LEVEL_AWAIT),
+                run_timeout_ms: 300,
+            })
+        }
+        let c4 = std.sync.Shared.with_mutex<WfMockState, u64>(st4, { s => s.cancel_count })
+        std.sync.Shared.release_mutex<WfMockState>(move st4)
+        assert r4 is .Err(VmError.Execution { .. }) && c4 == 1
+        if r4 is .Err(VmError.Execution { message }) {
+            assert message.contains("unresolved promise")
+        }
+    }
+}

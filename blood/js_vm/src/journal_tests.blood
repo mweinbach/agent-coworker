@@ -1,0 +1,535 @@
+/// Unit and integration tests for `js_vm` workflow replay journal, canonical JSON,
+/// symlink/path guards, envelope extraction, and JSON Schema validation.
+namespace js_vm
+
+priv fn parse_json(text: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(text)?
+}
+
+priv fn make_sample_entry(index: u64, digest: str, label: str, result_json: str, agent_id: str, cost: f64) -> WorkflowJournalEntry {
+    let result = parse_json(result_json) ?? std.json.Value.Null
+    WorkflowJournalEntry {
+        index,
+        digest: digest.clone(),
+        phase: .Some("plan"),
+        label: .Some(label.clone()),
+        result,
+        agent_id: .Some(agent_id.clone()),
+        usd_cost: .Some(cost),
+    }
+}
+
+priv fn check_run_id_err(id: str, mut failures: Vec<str>) {
+    let r = try assert_safe_workflow_run_id(id)
+    if r.is_ok() {
+        failures.push("expected invalid run id: ${id}")
+    }
+}
+
+test "assert_safe_workflow_run_id validates length, prefix, and characters" {
+    let failures: Vec<str> = []
+    match (try assert_safe_workflow_run_id("wf_abc123_def-9")) {
+        .Ok(s) => if s != "wf_abc123_def-9" { failures.push("bad trimmed: ${s}") },
+        .Err(e) => failures.push("unexpected err: ${e.message}"),
+    }
+    match (try assert_safe_workflow_run_id("  wf_A  ")) {
+        .Ok(s) => if s != "wf_A" { failures.push("trim failed: ${s}") },
+        .Err(e) => failures.push("unexpected trim err: ${e.message}"),
+    }
+    let max_rest = ""
+    for _ in 0..64 { max_rest.push("a") }
+    let max_id = "wf_${max_rest}"
+    if (try assert_safe_workflow_run_id(max_id)).is_err() {
+        failures.push("64-char suffix should succeed")
+    }
+    let too_long = "${max_id}b"
+    check_run_id_err(too_long, mut failures)
+    check_run_id_err("", mut failures)
+    check_run_id_err("   ", mut failures)
+    check_run_id_err("wf_", mut failures)
+    check_run_id_err("wf__bad", mut failures)
+    check_run_id_err("wf_-bad", mut failures)
+    check_run_id_err("../escape", mut failures)
+    check_run_id_err("not_wf_prefix", mut failures)
+    check_run_id_err("WF_abc", mut failures)
+    check_run_id_err("wf_a/b", mut failures)
+    check_run_id_err("wf_a\\b", mut failures)
+    check_run_id_err("wf_a.b", mut failures)
+    check_run_id_err("wf_a b", mut failures)
+    let nul_bytes = std.bytes.Bytes.new()
+    nul_bytes.push_str("wf_a")
+    nul_bytes.push_byte(0u8)
+    nul_bytes.push_byte('b')
+    let nul_id = nul_bytes.into_str_lossy()
+    check_run_id_err(nul_id, mut failures)
+    assert std.text.join(failures, "; ") == ""
+}
+
+test "workflow_run_dir joins safe run id and rejects invalid inputs" {
+    let failures: Vec<str> = []
+    match (try workflow_run_dir("/tmp/project/.cowork", "  wf_run_1 ")) {
+        .Ok(dir) => {
+            let expected = std.path.join_in(
+                std.path.host_flavor(),
+                std.path.join_in(
+                    std.path.host_flavor(),
+                    std.path.join_in(std.path.host_flavor(), "/tmp/project/.cowork", "workflows"),
+                    "runs",
+                ),
+                "wf_run_1",
+            )
+            if dir != expected { failures.push("got ${dir}, want ${expected}") }
+        }
+        .Err(e) => failures.push("unexpected err: ${e.message}"),
+    }
+    if (try workflow_run_dir("", "wf_run_1")).is_ok() {
+        failures.push("empty cowork dir must fail")
+    }
+    if (try workflow_run_dir("/tmp/.cowork", "../bad")).is_ok() {
+        failures.push("bad run id must fail")
+    }
+    assert std.text.join(failures, "; ") == ""
+}
+
+test "canonicalize_json sorts keys, collapses integral floats, and keeps last duplicate" {
+    let failures: Vec<str> = []
+    let cases: Vec<(str, str)> = [
+        ("null", "null"),
+        ("true", "true"),
+        ("false", "false"),
+        ("0", "0"),
+        ("-0", "0"),
+        ("-0.0", "0"),
+        ("1.0", "1"),
+        ("1e5", "100000"),
+        ("2.5", "2.5"),
+        ("-42", "-42"),
+        ("18446744073709551615", "18446744073709551615"),
+        ("[3, 1, 2]", "[3,1,2]"),
+        (r#"{"b": 1, "a": 2}"#, r#"{"a":2,"b":1}"#),
+        (r#"{"z": {"b": 1.0, "a": true}, "a": [null, "hi\n\"x\\"]}"#, r#"{"a":[null,"hi\n\"x\\"],"z":{"a":true,"b":1}}"#),
+        (r#"{"a": 1, "b": 2, "a": 3}"#, r#"{"a":3,"b":2}"#),
+    ]
+    for (input, want) in cases {
+        match (try parse_json(input)) {
+            .Ok(v) => {
+                let got = canonicalize_json(v)
+                if got != want { failures.push("${input}: got ${got}, want ${want}") }
+            }
+            .Err(e) => failures.push("parse ${input}: ${e.format()}"),
+        }
+    }
+    let nan_val = std.json.Value.from_f64(std.f64.NAN)
+    if canonicalize_json(nan_val) != "null" {
+        failures.push("NaN should canonicalize to null, got ${canonicalize_json(nan_val)}")
+    }
+    let inf_val = std.json.Value.from_f64(std.f64.INFINITY)
+    if canonicalize_json(inf_val) != "null" {
+        failures.push("Infinity should canonicalize to null, got ${canonicalize_json(inf_val)}")
+    }
+    assert std.text.join(failures, "; ") == ""
+}
+
+test "hash_workflow_args and digest_agent_call are deterministic and Rust-compatible" {
+    let failures: Vec<str> = []
+    let empty_obj_sha = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    let h_null = hash_workflow_args(std.json.Value.Null)
+    let h_empty = hash_workflow_args(parse_json("{}")?)
+    if h_null != empty_obj_sha { failures.push("null hash ${h_null} != ${empty_obj_sha}") }
+    if h_empty != empty_obj_sha { failures.push("empty hash ${h_empty} != ${empty_obj_sha}") }
+
+    let a1 = hash_workflow_args(parse_json(r#"{"b": 2.0, "a": "x"}"#)?)
+    let a2 = hash_workflow_args(parse_json(r#"{"a": "x", "b": 2}"#)?)
+    if a1 != a2 { failures.push("key order / float mismatch: ${a1} vs ${a2}") }
+    if a1.len() != 64 { failures.push("expected 64-hex hash, got ${a1.len()}") }
+
+    let d1 = digest_agent_call(a1, "step one", parse_json(r#"{"z": 1, "phase": "plan"}"#)?)
+    let d1_reordered = digest_agent_call(a1, "step one", parse_json(r#"{"phase": "plan", "z": 1.0}"#)?)
+    let d2 = digest_agent_call(a1, "step two", parse_json(r#"{"phase": "research"}"#)?)
+    if d1 != d1_reordered { failures.push("digest not key-order invariant") }
+    if d1 == d2 { failures.push("distinct calls collided") }
+
+    let manual = js_compile.sha256_hex("{\"argsHash\":\"${a1}\",\"opts\":{\"phase\":\"plan\",\"z\":1},\"prompt\":\"step one\"}")
+    if d1 != manual { failures.push("digest envelope mismatch: ${d1} != ${manual}") }
+    assert std.text.join(failures, "; ") == ""
+}
+
+test "WorkflowJournalEntry matches Rust serde camelCase wire format" {
+    let failures: Vec<str> = []
+    let entry = WorkflowJournalEntry {
+        index: 0,
+        digest: "abc",
+        phase: .None,
+        label: .Some("step"),
+        result: parse_json(r#"{"ok":true}"#)?,
+        agent_id: .Some("agent-1"),
+        usd_cost: .Some(0.01),
+    }
+    let encoded = wire.encode<WorkflowJournalEntry>(entry)
+    if !encoded.contains("\"index\":0") { failures.push("missing index: ${encoded}") }
+    if !encoded.contains("\"phase\":null") { failures.push("missing explicit phase null: ${encoded}") }
+    if !encoded.contains("\"agentId\":\"agent-1\"") { failures.push("missing camelCase agentId: ${encoded}") }
+    if !encoded.contains("\"usdCost\":0.01") { failures.push("missing camelCase usdCost: ${encoded}") }
+
+    let round = wire.parse<WorkflowJournalEntry>(encoded)?
+    if round.index != 0 || round.digest != "abc" || round.phase is .Some(_) || round.label != .Some("step") {
+        failures.push("roundtrip field mismatch")
+    }
+    if round.agent_id != .Some("agent-1") || !json_values_equal(round.result, parse_json(r#"{"ok":true}"#)?) {
+        failures.push("roundtrip agentId/result mismatch")
+    }
+    // Missing nullable fields and unknown extra fields remain accepted (matches serde).
+    let minimal = wire.parse<WorkflowJournalEntry>(r#"{"index":4,"digest":"d","result":null,"futureField":99}"#)?
+    if minimal.index != 4 || minimal.phase is .Some(_) || minimal.label is .Some(_) || minimal.agent_id is .Some(_) || minimal.usd_cost is .Some(_) {
+        failures.push("minimal decode mismatch")
+    }
+    assert std.text.join(failures, "; ") == ""
+}
+
+test "WorkflowJournal replays out-of-order occurrences, filters dry-runs, and stops at torn lines" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("js-vm-journal-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let failures: Vec<str> = []
+        let flavor = std.path.host_flavor()
+        let cowork_dir = std.path.join_in(flavor, tmp.path(), ".cowork")
+
+        // In-memory / persist: false does not touch disk.
+        let mem = WorkflowJournal.in_memory()
+        if mem.lookup("missing") is .Some(_) { failures.push("in_memory should be empty") }
+        let non_persist = WorkflowJournal.open(WorkflowJournalOpenOptions {
+            project_cowork_dir: cowork_dir.clone(),
+            run_id: "wf_nopersist",
+            resume_from_run_id: .None,
+            persist: false,
+        })?
+        non_persist.append(make_sample_entry(0, "d1", "l", "1", "a", 0.0))?
+        if std.sys.Fs.exists(cowork_dir)? { failures.push("persist: false created directory") }
+
+        let args_hash = hash_workflow_args(parse_json(r#"{"query":"rust quickjs"}"#)?)
+        let d1 = digest_agent_call(args_hash, "step one", parse_json(r#"{"phase":"plan"}"#)?)
+        let d2 = digest_agent_call(args_hash, "step two", parse_json(r#"{"phase":"research"}"#)?)
+
+        let j1 = WorkflowJournal.open(WorkflowJournalOpenOptions {
+            project_cowork_dir: cowork_dir.clone(),
+            run_id: "wf_run000000001",
+            resume_from_run_id: .None,
+            persist: true,
+        })?
+        j1.append(make_sample_entry(2, d1, "third", "\"third\"", "agent-3", 0.03))?
+        j1.append(make_sample_entry(0, d1, "first-a", "\"first-a\"", "agent-1a", 0.01))?
+        j1.append(make_sample_entry(0, d1, "first-b", "\"first-b\"", "agent-1b", 0.01))?
+        // Dry-run entry should be ignored on resume.
+        j1.append(make_sample_entry(1, d2, "dry", "\"[dry-run] skipped\"", "dry-1", 0.0))?
+        // Non-dry result with dry- agent id is kept (matches Rust).
+        j1.append(make_sample_entry(3, d2, "real", "\"kept\"", "dry-1", 0.0))?
+        j1.flush()
+
+        // Append a torn final line plus a line after it; replay must truncate at the torn line.
+        let j1_path = j1.path() ?? ""
+        let existing = std.sys.Fs.read_text(j1_path)?
+        let after_torn = wire.encode<WorkflowJournalEntry>(make_sample_entry(9, d2, "late", "\"after-torn\"", "a", 0.0))
+        std.sys.write_text(j1_path, "${existing}\n\n{\"index\":5,\"broken\":\n${after_torn}\n")?
+
+        let resumed = WorkflowJournal.open(WorkflowJournalOpenOptions {
+            project_cowork_dir: cowork_dir.clone(),
+            run_id: "wf_run000000002",
+            resume_from_run_id: .Some("wf_run000000001"),
+            persist: true,
+        })?
+        let r0 = resumed.lookup(d1)
+        let r1 = resumed.lookup(d1)
+        let r2 = resumed.lookup(d1)
+        let r3 = resumed.lookup(d1)
+        if r0 is .Some(e) {
+            if !json_values_equal(e.result, parse_json("\"first-a\"")?) { failures.push("r0 wrong: ${e.result.encode()}") }
+        } else { failures.push("r0 missing") }
+        if r1 is .Some(e) {
+            if !json_values_equal(e.result, parse_json("\"first-b\"")?) { failures.push("r1 wrong: ${e.result.encode()}") }
+        } else { failures.push("r1 missing") }
+        if r2 is .Some(e) {
+            if !json_values_equal(e.result, parse_json("\"third\"")?) { failures.push("r2 wrong: ${e.result.encode()}") }
+        } else { failures.push("r2 missing") }
+        if r3 is .Some(_) { failures.push("r3 should be None") }
+
+        match resumed.lookup(d2) {
+            .Some(e) => if !json_values_equal(e.result, parse_json("\"kept\"")?) { failures.push("d2 wrong: ${e.result.encode()}") },
+            .None => failures.push("d2 missing kept entry"),
+        }
+        if resumed.lookup(d2) is .Some(_) { failures.push("entry after torn line must be ignored") }
+        assert std.text.join(failures, "; ") == ""
+    }
+}
+
+test "journal read and append enforce size bounds, regular files, and symlink refusal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("js-vm-jsec-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let failures: Vec<str> = []
+        let flavor = std.path.host_flavor()
+        let entry = make_sample_entry(0, "abc", "step", r#"{"ok":true}"#, "agent-1", 0.01)
+        let line = "${wire.encode<WorkflowJournalEntry>(entry)}\n"
+        let file = std.path.join_in(flavor, tmp.path(), "journal.jsonl")
+        std.sys.write_text(file, line)?
+
+        let exact = read_journal_entries_bounded(file, line.len())
+        if exact.len() != 1 || exact[0].digest != "abc" { failures.push("exact bound failed: len=${exact.len()}") }
+        let short = read_journal_entries_bounded(file, line.len() - 1)
+        if !short.is_empty() { failures.push("over-bound read should be empty") }
+
+        let dir_path = std.path.join_in(flavor, tmp.path(), "dir.jsonl")
+        std.sys.Fs.make_dir_all(dir_path)?
+        if !read_journal_entries_bounded(dir_path, MAX_WORKFLOW_JOURNAL_BYTES).is_empty() {
+            failures.push("dir read should be empty")
+        }
+
+        let bad_utf8 = std.path.join_in(flavor, tmp.path(), "bad.jsonl")
+        std.sys.Fs.write(bad_utf8, [0xffu8, 0xfeu8, 0x0au8])?
+        if !read_journal_entries_bounded(bad_utf8, MAX_WORKFLOW_JOURNAL_BYTES).is_empty() {
+            failures.push("invalid UTF-8 read should be empty")
+        }
+
+        let link = std.path.join_in(flavor, tmp.path(), "link.jsonl")
+        std.sys.Fs.symlink(file, link)?
+        if !read_journal_entries_bounded(link, MAX_WORKFLOW_JOURNAL_BYTES).is_empty() {
+            failures.push("symlink read should be empty")
+        }
+
+        // Refuse symlink swapped in after open.
+        let cowork_dir = std.path.join_in(flavor, tmp.path(), ".cowork")
+        let j = WorkflowJournal.open(WorkflowJournalOpenOptions {
+            project_cowork_dir: cowork_dir.clone(),
+            run_id: "wf_append_symlink",
+            resume_from_run_id: .None,
+            persist: true,
+        })?
+        let outside = std.path.join_in(flavor, tmp.path(), "outside.jsonl")
+        std.sys.write_text(outside, "")?
+        let target = std.path.join_in(flavor, workflow_run_dir(cowork_dir, "wf_append_symlink")?, "journal.jsonl")
+        std.sys.Fs.symlink(outside, target)?
+        if (try j.append(entry)).is_ok() {
+            failures.push("append must refuse symlink target")
+        }
+        if !std.sys.Fs.read_text(outside)?.is_empty() {
+            failures.push("outside file must remain untouched")
+        }
+
+        // Refuse symlinked .cowork directory without creating outside/workflows.
+        let ws = std.path.join_in(flavor, tmp.path(), "ws")
+        let outside_dir = std.path.join_in(flavor, tmp.path(), "outside_dir")
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.make_dir_all(outside_dir)?
+        let cowork_link = std.path.join_in(flavor, ws, ".cowork")
+        std.sys.Fs.symlink(outside_dir, cowork_link)?
+        let sym_open = try WorkflowJournal.open(WorkflowJournalOpenOptions {
+            project_cowork_dir: cowork_link,
+            run_id: "wf_symlink_test",
+            resume_from_run_id: .None,
+            persist: true,
+        })
+        match sym_open {
+            .Ok(_) => failures.push("open must refuse symlinked .cowork"),
+            .Err(e) => if !e.message.contains("symbolic link") {
+                failures.push("expected symbolic link message, got: ${e.message}")
+            }
+        }
+        if std.sys.Fs.exists(std.path.join_in(flavor, outside_dir, "workflows"))? {
+            failures.push("must not create workflows inside symlink target")
+        }
+
+        // Refuse symlinked intermediate workflows dir and `..` escapes.
+        let ws2 = std.path.join_in(flavor, tmp.path(), "ws2")
+        let cw2 = std.path.join_in(flavor, ws2, ".cowork")
+        std.sys.Fs.make_dir_all(cw2)?
+        std.sys.Fs.symlink(outside_dir, std.path.join_in(flavor, cw2, "workflows"))?
+        if (try ensure_unlinked_cowork_path(cw2, std.path.join_in(flavor, cw2, "workflows/runs/wf_x/journal.jsonl"))).is_ok() {
+            failures.push("must refuse symlinked intermediate dir")
+        }
+        if (try ensure_unlinked_cowork_path(cw2, "${cw2}/../escape")).is_ok() {
+            failures.push("must refuse parent traversal")
+        }
+        if (try ensure_unlinked_cowork_path(cw2, outside_dir)).is_ok() {
+            failures.push("must refuse path outside cowork dir")
+        }
+        if (try ensure_unlinked_cowork_path(cowork_dir, cowork_dir)).is_err() {
+            failures.push("must accept cowork_dir itself")
+        }
+        assert std.text.join(failures, "; ") == ""
+    }
+}
+
+test "prompt helpers and extract_result_envelope match Rust behavior" {
+    let failures: Vec<str> = []
+    let sys_inst = build_schema_system_instruction()
+    if !sys_inst.contains("<workflow_result>...</workflow_result>") || !sys_inst.contains("<agent_report>") {
+        failures.push("unexpected system instruction: ${sys_inst}")
+    }
+    let user_inst = build_schema_instruction(parse_json(r#"{"type":"object"}"#)?)
+    if !user_inst.contains("```json") || !user_inst.contains("\"type\": \"object\"") {
+        failures.push("unexpected user instruction: ${user_inst}")
+    }
+    let repair = build_repair_instruction(["a: bad", "b: missing"])
+    if !repair.contains("- a: bad\n- b: missing") {
+        failures.push("unexpected repair instruction: ${repair}")
+    }
+
+    if extract_result_envelope(.None) is .Some(_) { failures.push("None should yield None") }
+    if extract_result_envelope(.Some("no tags here")) is .Some(_) { failures.push("missing tag should yield None") }
+    if extract_result_envelope(.Some("<workflow_result>   </workflow_result>")) is .Some(_) {
+        failures.push("blank envelope should yield None")
+    }
+    if extract_result_envelope(.Some("thinking...\n<workflow_result>{\"count\": 3}</workflow_result>")) != .Some("{\"count\": 3}") {
+        failures.push("basic extraction failed")
+    }
+    // Uses the LAST open tag and FIRST close tag after it.
+    let multi = "<workflow_result>old</workflow_result> mid <workflow_result> {\"ok\":true} </workflow_result> tail </workflow_result>"
+    if extract_result_envelope(.Some(multi)) != .Some("{\"ok\":true}") {
+        failures.push("multi-block extraction failed")
+    }
+    // Unclosed tag reads to EOF.
+    if extract_result_envelope(.Some("x<workflow_result>  42  ")) != .Some("42") {
+        failures.push("unclosed extraction failed")
+    }
+    assert std.text.join(failures, "; ") == ""
+}
+
+priv fn check_schema_malformed(schema_json: str, mut failures: Vec<str>) {
+    let schema = parse_json(schema_json) ?? std.json.Value.Null
+    // Even with `.None` envelope, malformed schemas must fail `JournalError`.
+    if (try validate_against_json_schema(schema, .None)).is_ok() {
+        failures.push("expected malformed schema error for: ${schema_json}")
+    }
+}
+
+priv fn check_schema_valid(schema_json: str, env: str, mut failures: Vec<str>) {
+    let schema = parse_json(schema_json) ?? std.json.Value.Null
+    match (try validate_against_json_schema(schema, .Some(env.clone()))) {
+        .Ok(SchemaValidation.Ok { .. }) => {}
+        .Ok(SchemaValidation.Invalid { issues }) => failures.push("expected valid ${env} against ${schema_json}, got: ${std.text.join(issues, ", ")}"),
+        .Err(e) => failures.push("unexpected schema err for ${schema_json}: ${e.message}"),
+    }
+}
+
+priv fn check_schema_invalid(schema_json: str, env: str, mut failures: Vec<str>) {
+    let schema = parse_json(schema_json) ?? std.json.Value.Null
+    match (try validate_against_json_schema(schema, .Some(env.clone()))) {
+        .Ok(SchemaValidation.Invalid { issues }) => if issues.is_empty() { failures.push("invalid with no issues") },
+        .Ok(SchemaValidation.Ok { .. }) => failures.push("expected invalid ${env} against ${schema_json}"),
+        .Err(e) => failures.push("unexpected schema err for ${schema_json}: ${e.message}"),
+    }
+}
+
+test "validate_against_json_schema checks malformed schemas, missing envelopes, and core keywords" {
+    let failures: Vec<str> = []
+
+    // Malformed schemas
+    check_schema_malformed("true", mut failures)
+    check_schema_malformed("[]", mut failures)
+    check_schema_malformed(r#"{"type":"bogus"}"#, mut failures)
+    check_schema_malformed(r#"{"type":123}"#, mut failures)
+    check_schema_malformed(r#"{"type":[]}"#, mut failures)
+    check_schema_malformed(r#"{"minimum":"x"}"#, mut failures)
+    check_schema_malformed(r#"{"multipleOf":0}"#, mut failures)
+    check_schema_malformed(r#"{"multipleOf":-2}"#, mut failures)
+    check_schema_malformed(r#"{"minLength":-1}"#, mut failures)
+    check_schema_malformed(r#"{"minLength":1.5}"#, mut failures)
+    check_schema_malformed(r#"{"required":"a"}"#, mut failures)
+    check_schema_malformed(r#"{"required":[1]}"#, mut failures)
+    check_schema_malformed(r#"{"pattern":"[unclosed"}"#, mut failures)
+    check_schema_malformed(r#"{"uniqueItems":"yes"}"#, mut failures)
+    check_schema_malformed(r#"{"allOf":[]}"#, mut failures)
+    check_schema_malformed(r#"{"anyOf":1}"#, mut failures)
+    check_schema_malformed(r#"{"oneOf":[]}"#, mut failures)
+    check_schema_malformed(r#"{"prefixItems":[]}"#, mut failures)
+    check_schema_malformed(r#"{"$ref":"https://example.invalid/s.json"}"#, mut failures)
+    check_schema_malformed(r##"{"$ref":"#/$defs/missing"}"##, mut failures)
+    check_schema_malformed(r##"{"$ref":"#/bad~2esc"}"##, mut failures)
+
+    // Missing / invalid JSON envelopes
+    let obj_schema = r#"{"type":"object","properties":{"count":{"type":"integer","minimum":1}},"required":["count"],"additionalProperties":false}"#
+    match validate_against_json_schema(parse_json(obj_schema)?, .None)? {
+        SchemaValidation.Invalid { issues } => {
+            if issues.len() != 1 || !issues[0].contains("<workflow_result>") {
+                failures.push("bad missing-envelope issue")
+            }
+        }
+        SchemaValidation.Ok { .. } => failures.push("missing envelope must be invalid"),
+    }
+    match validate_against_json_schema(parse_json(obj_schema)?, .Some("{not json"))? {
+        SchemaValidation.Invalid { issues } => {
+            if issues.len() != 1 || !issues[0].contains("not valid JSON") {
+                failures.push("bad invalid-json issue")
+            }
+        }
+        SchemaValidation.Ok { .. } => failures.push("bad json must be invalid"),
+    }
+
+    // Core object validation + `ok_value` / `issues`
+    let ok = validate_against_json_schema(parse_json(obj_schema)?, .Some(r#"{"count": 3}"#))?
+    if ok.ok_value() is .Some(v) {
+        if !json_values_equal(v, parse_json(r#"{"count":3}"#)?) { failures.push("ok_value mismatch") }
+    } else { failures.push("expected ok_value") }
+    if ok.issues().len() != 0 { failures.push("expected empty issues") }
+    check_schema_valid(obj_schema, r#"{"count": 3.0}"#, mut failures)
+    check_schema_invalid(obj_schema, r#"{"count": 3.5}"#, mut failures)
+    check_schema_invalid(obj_schema, r#"{"count": 0}"#, mut failures)
+    check_schema_invalid(obj_schema, r#"{}"#, mut failures)
+    check_schema_invalid(obj_schema, r#"{"count": 1, "extra": true}"#, mut failures)
+
+    // Numbers, enum, const, union type
+    check_schema_valid(r#"{"type":["string","null"]}"#, "null", mut failures)
+    check_schema_valid(r#"{"type":["string","null"]}"#, "\"ok\"", mut failures)
+    check_schema_invalid(r#"{"type":["string","null"]}"#, "5", mut failures)
+    check_schema_valid(r#"{"enum":[1,{"a":2,"b":3}]}"#, "1.0", mut failures)
+    check_schema_valid(r#"{"enum":[1,{"a":2,"b":3}]}"#, r#"{"b":3,"a":2}"#, mut failures)
+    check_schema_invalid(r#"{"enum":["a","b"]}"#, "\"c\"", mut failures)
+    check_schema_valid(r#"{"const":0}"#, "-0.0", mut failures)
+    check_schema_valid(r#"{"exclusiveMinimum":0,"exclusiveMaximum":10}"#, "5", mut failures)
+    check_schema_invalid(r#"{"exclusiveMinimum":0}"#, "0", mut failures)
+    check_schema_invalid(r#"{"exclusiveMaximum":10}"#, "10", mut failures)
+    check_schema_valid(r#"{"multipleOf":0.1}"#, "0.3", mut failures)
+    check_schema_invalid(r#"{"multipleOf":3}"#, "10", mut failures)
+
+    // Strings: Unicode scalar count + unanchored regex pattern
+    check_schema_valid(r#"{"type":"string","minLength":2,"maxLength":2}"#, "\"é🚀\"", mut failures)
+    check_schema_invalid(r#"{"type":"string","maxLength":1}"#, "\"é🚀\"", mut failures)
+    check_schema_valid(r#"{"pattern":"[0-9]{3}"}"#, "\"abc123xyz\"", mut failures)
+    check_schema_invalid(r#"{"pattern":"^[0-9]{3}$"}"#, "\"abc123xyz\"", mut failures)
+
+    // Arrays: prefixItems, items, tuple items + additionalItems, uniqueItems, contains
+    let prefix_schema = r#"{"prefixItems":[{"type":"string"},{"type":"integer"}],"items":{"type":"boolean"}}"#
+    check_schema_valid(prefix_schema, r#"["a",1,true,false]"#, mut failures)
+    check_schema_invalid(prefix_schema, r#"["a",1,"nope"]"#, mut failures)
+    let tuple_schema = r#"{"items":[{"type":"string"}],"additionalItems":false}"#
+    check_schema_valid(tuple_schema, r#"["only"]"#, mut failures)
+    check_schema_invalid(tuple_schema, r#"["only",2]"#, mut failures)
+    check_schema_valid(r#"{"uniqueItems":true}"#, r#"[{"a":1,"b":2},{"a":1,"b":3}]"#, mut failures)
+    check_schema_invalid(r#"{"uniqueItems":true}"#, r#"[{"a":1,"b":2},{"b":2,"a":1}]"#, mut failures)
+    let contains_schema = r#"{"contains":{"type":"integer"},"minContains":2,"maxContains":2}"#
+    check_schema_valid(contains_schema, r#"["x",1,"y",2]"#, mut failures)
+    check_schema_invalid(contains_schema, r#"["x",1]"#, mut failures)
+    check_schema_invalid(contains_schema, r#"[1,2,3]"#, mut failures)
+
+    // Objects: patternProperties, propertyNames, dependentRequired, min/maxProperties
+    let pat_schema = r#"{"patternProperties":{"^S_":{"type":"string"}},"additionalProperties":false}"#
+    check_schema_valid(pat_schema, r#"{"S_a":"hi"}"#, mut failures)
+    check_schema_invalid(pat_schema, r#"{"S_a":1}"#, mut failures)
+    check_schema_invalid(pat_schema, r#"{"other":"hi"}"#, mut failures)
+    check_schema_invalid(r#"{"propertyNames":{"pattern":"^[a-z]+$"}}"#, r#"{"Bad":1}"#, mut failures)
+    check_schema_invalid(r#"{"dependentRequired":{"card":["billing"]}}"#, r#"{"card":"1234"}"#, mut failures)
+    check_schema_valid(r#"{"dependentRequired":{"card":["billing"]}}"#, r#"{"card":"1234","billing":"addr"}"#, mut failures)
+
+    // Combinators & if/then/else & recursive local $ref with ~0/~1 escaping
+    check_schema_valid(r#"{"oneOf":[{"type":"integer","minimum":5},{"type":"integer","maximum":2}]}"#, "1", mut failures)
+    check_schema_invalid(r#"{"oneOf":[{"type":"number"},{"type":"integer"}]}"#, "1", mut failures)
+    check_schema_invalid(r#"{"not":{"type":"string"}}"#, "\"no\"", mut failures)
+    let cond = r#"{"if":{"properties":{"kind":{"const":"a"}}},"then":{"required":["x"]},"else":{"required":["y"]}}"#
+    check_schema_valid(cond, r#"{"kind":"a","x":1}"#, mut failures)
+    check_schema_invalid(cond, r#"{"kind":"a","y":1}"#, mut failures)
+    check_schema_valid(cond, r#"{"kind":"b","y":1}"#, mut failures)
+    let rec = r##"{"$defs":{"node~1":{"type":"object","properties":{"v":{"type":"integer"},"next":{"$ref":"#/$defs/node~01"}},"required":["v"]}},"$ref":"#/$defs/node~01"}"##
+    check_schema_valid(rec, r#"{"v":1,"next":{"v":2}}"#, mut failures)
+    check_schema_invalid(rec, r#"{"v":1,"next":{"v":"bad"}}"#, mut failures)
+
+    assert std.text.join(failures, "; ") == ""
+}

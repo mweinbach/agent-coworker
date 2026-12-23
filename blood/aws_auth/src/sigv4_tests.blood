@@ -1,0 +1,407 @@
+/// AWS SigV4 signing tests checked against AWS's official SigV4 test suite
+/// (from `aws-sigv4` 1.6.6 `aws-signing-test-suite/v4/`) and `aws-sigv4` /
+/// `sign_bedrock_request` behavior.
+namespace aws_auth
+
+priv const SUITE_AK: str = "AKIDEXAMPLE"
+priv const SUITE_SK: str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+priv const SUITE_TIME: str = "2015-08-30T12:36:00Z"
+priv const STS_SAMPLE_TOKEN: str = "AQoDYXdzEPT//////////wEXAMPLEtc764bNrC9SAPBSM22wDOk4x4HIZ8j4FZTwdQWLWsKWHGBuFqwAeMicRXmxfpSPfIeoIYRqTflfKD8YUuwthAx7mSEI/qkPpKPi/kMcGdQrmGdeehM4IC1NtBmUpp2wUE8phUZampKsburEDy0KPkyQDYwT7WZ0wq5VSXDvp75YU9HFvlRd8Tx6q6fE8YQcHNVXAkiY9q6d+xo0rKwT38xVqr7ZD0u0iPPkUL64lIZbqBAz+scqKmlzm8FDrypNC9Yjc8fPOLn9FX9KSYvKTr4rvx3iSIlTJabIQwj2ICCR/oLxBA=="
+
+priv fn suite_creds(tok: Option<str>) -> Credentials {
+    Credentials.from_parts(SUITE_AK, SUITE_SK, tok, .None)
+}
+
+priv fn find_header(headers: Vec<HttpHeader>, name: str) -> Option<str> {
+    for i in 0..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].name, name) {
+            return .Some(headers[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn check_suite_header(
+    method: str,
+    target: str,
+    headers: Vec<HttpHeader>,
+    body: str,
+    normalize: bool,
+    sign_body: bool,
+    token: Option<str>,
+    omit_session_token: bool,
+    want_sig: str,
+) fails { AuthError } {
+    let ts = parse_rfc3339_ms(SUITE_TIME)?
+    let settings = SigningSettings.default_settings()
+    settings.uri_path_normalization_mode = if normalize { .Enabled } else { .Disabled }
+    settings.payload_checksum_kind = if sign_body { .XAmzSha256 } else { .NoHeader }
+    settings.session_token_mode = if omit_session_token { .Exclude } else { .Include }
+    let params = SigV4Params {
+        method: method.clone(),
+        url: "http://example.amazonaws.com${target}",
+        headers: headers.clone(),
+        aws_region: "us-east-1",
+        service: "service",
+        timestamp_ms: ts,
+        settings: move settings,
+    }
+    let body_bs = std.bytes.of_str(body)
+    let creds = suite_creds(token)
+    let out = sign_v4(params, body_bs.view_of(), creds)?
+    assert out.signature == want_sig
+}
+
+priv fn check_suite_query(
+    method: str,
+    target: str,
+    headers: Vec<HttpHeader>,
+    body: str,
+    normalize: bool,
+    sign_body: bool,
+    token: Option<str>,
+    omit_session_token: bool,
+    want_sig: str,
+) fails { AuthError } {
+    let ts = parse_rfc3339_ms(SUITE_TIME)?
+    let settings = SigningSettings.default_settings()
+    settings.signature_location = .QueryParams
+    settings.expires_in_secs = 3_600
+    settings.uri_path_normalization_mode = if normalize { .Enabled } else { .Disabled }
+    settings.payload_checksum_kind = if sign_body { .XAmzSha256 } else { .NoHeader }
+    settings.session_token_mode = if omit_session_token { .Exclude } else { .Include }
+    let params = SigV4Params {
+        method: method.clone(),
+        url: "http://example.amazonaws.com${target}",
+        headers: headers.clone(),
+        aws_region: "us-east-1",
+        service: "service",
+        timestamp_ms: ts,
+        settings: move settings,
+    }
+    let body_bs = std.bytes.of_str(body)
+    let creds = suite_creds(token)
+    let out = sign_v4(params, body_bs.view_of(), creds)?
+    assert out.signature == want_sig
+}
+
+test "sigv4 official suite GET vanilla and query ordering (headers and query)" {
+    let h_host: Vec<HttpHeader> = [HttpHeader { name: "Host", value: "example.amazonaws.com" }]
+    // get-vanilla (also test without explicit Host header, derived from URL)
+    check_suite_header("GET", "/", [], "", true, false, .None, false, "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31")?
+    check_suite_query("GET", "/", [HttpHeader { name: "Host", value: "example.amazonaws.com" }], "", true, false, .None, false, "e93c787ed7f371d5c6b165c1b38ede9550f4dce4144713e844b25b7192d3865d")?
+    // get-vanilla-empty-query-key
+    check_suite_header("GET", "/?Param1=value1", [HttpHeader { name: "Host", value: "example.amazonaws.com" }], "", true, false, .None, false, "a67d582fa61cc504c4bae71f336f98b97f1ea3c7a6bfe1b6e45aec72011b9aeb")?
+    check_suite_query("GET", "/?Param1=value1", [HttpHeader { name: "Host", value: "example.amazonaws.com" }], "", true, false, .None, false, "49096700cbbaa5753443850f40df10f904fc2fdb544dc9512203cc77c471a9de")?
+    // get-vanilla-query-order-encoded
+    check_suite_header("GET", "/?Param-3=Value3&Param=Value2&%E1%88%B4=Value1", [HttpHeader { name: "Host", value: "example.amazonaws.com" }], "", true, false, .None, false, "371d3713e185cc334048618a97f809c9ffe339c62934c032af5a0e595648fcac")?
+    check_suite_query("GET", "/?Param-3=Value3&Param=Value2&%E1%88%B4=Value1", [HttpHeader { name: "Host", value: "example.amazonaws.com" }], "", true, false, .None, false, "c5f1848ceec943ac2ca68ee720460c23aaae30a2300586597ada94c4a65e4787")?
+    // get-vanilla-query-order-key-case
+    check_suite_header("GET", "/?Param2=value2&Param1=value1", [HttpHeader { name: "Host", value: "example.amazonaws.com" }], "", true, false, .None, false, "b97d918cfa904a5beff61c982a1b6f458b799221646efd99d3219ec94cdf2500")?
+    check_suite_query("GET", "/?Param2=value2&Param1=value1", [HttpHeader { name: "Host", value: "example.amazonaws.com" }], "", true, false, .None, false, "86012e2c9ad4d77369f5d81c11f75158aae4f895a085212cc6d3f923d300bed5")?
+    // get-vanilla-query-unreserved
+    let unres = "-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    check_suite_header("GET", "/?${unres}=${unres}", [HttpHeader { name: "Host", value: "example.amazonaws.com" }], "", true, false, .None, false, "9c3e54bfcdf0b19771a7f523ee5669cdf59bc7cc0884027167c21bb143a40197")?
+    check_suite_query("GET", "/?${unres}=${unres}", [HttpHeader { name: "Host", value: "example.amazonaws.com" }], "", true, false, .None, false, "8e76a88a7433637b12778d5592799b29ad21ecd6cf6325051c21d86f0acda2bf")?
+    // get-unreserved path
+    check_suite_header("GET", "/${unres}", h_host, "", true, false, .None, false, "07ef7494c76fa4850883e2b006601f940f8a34d404d0cfa977f52a65bbf5f24f")?
+    check_suite_query("GET", "/${unres}", [HttpHeader { name: "Host", value: "example.amazonaws.com" }], "", true, false, .None, false, "95968482db1b9e0fadef6efc1bd24689f77c77d9ef56919c96a28cc92e0d6005")?
+}
+
+test "sigv4 official suite header normalization, duplicates, and ordering" {
+    // get-header-key-duplicate
+    check_suite_header(
+        "GET",
+        "/",
+        [
+            HttpHeader { name: "Host", value: "example.amazonaws.com" },
+            HttpHeader { name: "My-Header1", value: "value2" },
+            HttpHeader { name: "My-Header1", value: "value2" },
+            HttpHeader { name: "My-Header1", value: "value1" },
+        ],
+        "",
+        true,
+        false,
+        .None,
+        false,
+        "c9d5ea9f3f72853aea855b47ea873832890dbdd183b4468f858259531a5138ea",
+    )?
+    // get-header-value-order
+    check_suite_header(
+        "GET",
+        "/",
+        [
+            HttpHeader { name: "Host", value: "example.amazonaws.com" },
+            HttpHeader { name: "My-Header1", value: "value4" },
+            HttpHeader { name: "My-Header1", value: "value1" },
+            HttpHeader { name: "My-Header1", value: "value3" },
+            HttpHeader { name: "My-Header1", value: "value2" },
+        ],
+        "",
+        true,
+        false,
+        .None,
+        false,
+        "08c7e5a9acfcfeb3ab6b2185e75ce8b1deb5e634ec47601a50643f830c755c01",
+    )?
+    // get-header-value-trim
+    check_suite_header(
+        "GET",
+        "/",
+        [
+            HttpHeader { name: "Host", value: "example.amazonaws.com" },
+            HttpHeader { name: "My-Header1", value: " value1" },
+            HttpHeader { name: "My-Header2", value: "\"a   b   c\"" },
+        ],
+        "",
+        true,
+        false,
+        .None,
+        false,
+        "acc3ed3afb60bb290fc8d2dd0098b9911fcaa05412b367055dee359757a9c736",
+    )?
+    // get-header-value-multiline (after obs-fold unfolding, matching aws-sigv4)
+    check_suite_header(
+        "GET",
+        "/",
+        [
+            HttpHeader { name: "Host", value: "example.amazonaws.com" },
+            HttpHeader { name: "My-Header1", value: "value1   value2      value3" },
+        ],
+        "",
+        true,
+        false,
+        .None,
+        false,
+        "cfd34249e4b1c8d6b91ef74165d41a32e5fab3306300901bb65a51a73575eefd",
+    )?
+}
+
+test "sigv4 official suite URI path normalization (normalized vs unnormalized)" {
+    let vanilla = "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+    check_suite_header("GET", "/example/..", [], "", true, false, .None, false, vanilla)?
+    check_suite_header("GET", "/example/..", [], "", false, false, .None, false, "eca7ead57bb5aa5c8e28007acd4ff04e1ff9a0ff3b237ec1554a184887ff9282")?
+    check_suite_header("GET", "/example1/example2/../..", [], "", true, false, .None, false, vanilla)?
+    check_suite_header("GET", "/example1/example2/../..", [], "", false, false, .None, false, "dc33e0856fd4baca4d7aa2146c38958283844764f38c74252a333df5e613003b")?
+    check_suite_header("GET", "/./", [], "", true, false, .None, false, vanilla)?
+    check_suite_header("GET", "/./", [], "", false, false, .None, false, "68714168e6557f8f2de0ef956fc24dc2593a4bd2961f8df51898d8a134695145")?
+    check_suite_header("GET", "//", [], "", true, false, .None, false, vanilla)?
+    check_suite_header("GET", "//", [], "", false, false, .None, false, "c88bcd3d312d75078c0cd961d6deae3f4c754924b01669efcfcb439fd5e5b76e")?
+    check_suite_header("GET", "/./example", [], "", true, false, .None, false, "ef75d96142cf21edca26f06005da7988e4f8dc83a165a80865db7089db637ec5")?
+    check_suite_header("GET", "/./example", [], "", false, false, .None, false, "beb03f223f7deae4146464f06e29eebbee9c8afbe15c290cf07aa8b119e14cff")?
+    check_suite_header("GET", "//example//", [], "", true, false, .None, false, "9a624bd73a37c9a373b5312afbebe7a714a789de108f0bdfe846570885f57e84")?
+    check_suite_header("GET", "//example//", [], "", false, false, .None, false, "87cca117541a147f6df867677d98a7d80dff226d2bfca9e4ffa899665623c7e5")?
+    // RFC 3986 edge cases
+    assert normalize_uri_path("") == "/"
+    assert normalize_uri_path("/a/b/c/./../../g") == "/a/g"
+    assert normalize_uri_path("/foo/bar/.") == "/foo/bar/"
+    assert normalize_uri_path("/foo/bar/..") == "/foo/"
+    assert normalize_uri_path("/foo%2F.%2Fbar") == "/foo%2F.%2Fbar"
+}
+
+test "sigv4 official suite POST, x-amz-content-sha256, and session tokens" {
+    check_suite_header("POST", "/", [], "", true, false, .None, false, "5da7c1a2acd57cee7505fc6676e4e544621c30862966e37dddb68e92efbe5d6b")?
+    check_suite_header("POST", "/?Param1=value1", [], "", true, false, .None, false, "28038455d6de14eafc1f9222cf5aa6f1a96197d7deb8263271d420d138af7f11")?
+    check_suite_header("POST", "/", [HttpHeader { name: "My-Header1", value: "value1" }], "", true, false, .None, false, "c5410059b04c1ee005303aed430f6e6645f61f4dc9e1461ec8f8916fdf18852c")?
+    check_suite_header("POST", "/", [HttpHeader { name: "My-Header1", value: "VALUE1" }], "", true, false, .None, false, "cdbc9802e29d2942e5e10b5bccfdd67c5f22c7c4e8ae67b53629efa58b974b7d")?
+    // get-vanilla-with-session-token
+    let short_tok = "6e86291e8372ff2a2260956d9b8aae1d763fbf315fa00fa31553b73ebf194267"
+    check_suite_header("GET", "/", [], "", true, false, .Some(short_tok.clone()), false, "07ec1639c89043aa0e3e2de82b96708f198cceab042d4a97044c66dd9f74e7f8")?
+    check_suite_query("GET", "/", [], "", true, false, .Some(short_tok.clone()), false, "7ff2b50b376cb4d151970630573d6291dc128cc5c2a12ffb237f73cc53f67b6c")?
+    // post-sts-header-before (SessionTokenMode.Include)
+    check_suite_header("POST", "/", [], "", true, false, .Some(STS_SAMPLE_TOKEN.clone()), false, "85d96828115b5dc0cfc3bd16ad9e210dd772bbebba041836c64533a82be05ead")?
+    check_suite_query("POST", "/", [], "", true, false, .Some(STS_SAMPLE_TOKEN.clone()), false, "46c2e3c63c1dbe7d39f8ada16fe7f001c1f56c5791441565323677f96308871c")?
+    // post-sts-header-after (SessionTokenMode.Exclude — still emits header after signing)
+    check_suite_header("POST", "/", [], "", true, false, .Some(STS_SAMPLE_TOKEN.clone()), true, "5da7c1a2acd57cee7505fc6676e4e544621c30862966e37dddb68e92efbe5d6b")?
+    check_suite_query("POST", "/", [], "", true, false, .Some(STS_SAMPLE_TOKEN.clone()), true, "2ce6e6d2e0cf2f9d1b55fafec88cd20574c31dc2e7631979f71ba2310083e95b")?
+    // post-x-www-form-urlencoded (sign_body = true -> x-amz-content-sha256)
+    check_suite_header(
+        "POST",
+        "/",
+        [
+            HttpHeader { name: "Content-Type", value: "application/x-www-form-urlencoded" },
+            HttpHeader { name: "Content-Length", value: "13" },
+        ],
+        "Param1=value1",
+        true,
+        true,
+        .None,
+        false,
+        "d3875051da38690788ef43de4db0d8f280229d82040bfac253562e56c3f20e0b",
+    )?
+    // post-x-www-form-urlencoded-parameters
+    check_suite_header(
+        "POST",
+        "/",
+        [
+            HttpHeader { name: "Content-Type", value: "application/x-www-form-urlencoded; charset=utf-8" },
+            HttpHeader { name: "Content-Length", value: "13" },
+        ],
+        "Param1=value1",
+        true,
+        true,
+        .None,
+        false,
+        "328d1b9eaadca9f5818ef05e8392801e091653bafec24fcab71e7344e7f51422",
+    )?
+}
+
+test "sigv4 double-encode path and AWS Lambda ARN vector match aws-sigv4" {
+    let ts = parse_rfc3339_ms("2021-05-11T15:40:45Z")?
+    // double-encode-path canonical request
+    let p1 = SigV4Params {
+        method: "POST",
+        url: "https://tj9n5r0m12.execute-api.us-east-1.amazonaws.com:443/test/@connections/JBDvjfGEIAMCERw%3D",
+        aws_region: "us-east-1",
+        service: "execute-api",
+        timestamp_ms: ts,
+    }
+    let out1 = sign_v4(p1, [], suite_creds(.None))?
+    let want_creq1 = "POST\n/test/%40connections/JBDvjfGEIAMCERw%253D\n\nhost:tj9n5r0m12.execute-api.us-east-1.amazonaws.com\nx-amz-date:20210511T154045Z\n\nhost;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert out1.canonical_request_redacted == want_creq1
+
+    // double-url-encode canonical request + string-to-sign + signature
+    let p2 = SigV4Params {
+        method: "POST",
+        url: "https://lambda.us-east-2.amazonaws.com/2015-03-31/functions/arn%3Aaws%3Alambda%3Aus-west-2%3A892717189312%3Afunction%3Amy-rusty-fun/invocations",
+        aws_region: "us-east-2",
+        service: "lambda",
+        timestamp_ms: ts,
+    }
+    let out2 = sign_v4(p2, [], suite_creds(.None))?
+    let want_creq2 = "POST\n/2015-03-31/functions/arn%253Aaws%253Alambda%253Aus-west-2%253A892717189312%253Afunction%253Amy-rusty-fun/invocations\n\nhost:lambda.us-east-2.amazonaws.com\nx-amz-date:20210511T154045Z\n\nhost;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let want_sts2 = "AWS4-HMAC-SHA256\n20210511T154045Z\n20210511/us-east-2/lambda/aws4_request\n684dbb3c92a8b6b1e452e23e523c1ea941c713a4c13500bb9f3bdad1e19afaf7"
+    assert out2.canonical_request_redacted == want_creq2
+    assert out2.string_to_sign == want_sts2
+    assert out2.signature == "4b93abbcc68be32bd64c18e2c71150660ab4c29bbd6c32a383a7517a88fc1804"
+}
+
+test "sigv4 excludes default proxy headers, keeps non-default port, and preserves session token header" {
+    let ts = parse_rfc3339_ms(SUITE_TIME)?
+    let p = SigV4Params {
+        method: "GET",
+        url: "http://example.amazonaws.com:8080/",
+        headers: [
+            HttpHeader { name: "Authorization", value: "stale" },
+            HttpHeader { name: "User-Agent", value: "cowork/1.0" },
+            HttpHeader { name: "X-Amzn-Trace-Id", value: "Root=1" },
+            HttpHeader { name: "Transfer-Encoding", value: "chunked" },
+        ],
+        aws_region: "us-east-1",
+        service: "service",
+        timestamp_ms: ts,
+    }
+    let out = sign_v4(p, [], suite_creds(.Some("sess-secret-xyz")))?
+    assert out.signed_headers == "host;x-amz-date;x-amz-security-token"
+    assert out.canonical_request_redacted.contains("host:example.amazonaws.com:8080")
+    // Session token MUST be redacted in canonical_request_redacted and Show
+    assert !out.canonical_request_redacted.contains("sess-secret-xyz")
+    assert !std.text.show(out).contains("sess-secret-xyz")
+    assert !std.text.show(out).contains(SUITE_SK)
+    // Output header includes x-amz-security-token marked sensitive and x-amz-date
+    assert find_header(out.headers, "x-amz-date") == .Some("20150830T123600Z")
+    assert find_header(out.headers, "x-amz-security-token") == .Some("sess-secret-xyz")
+    assert find_header(out.headers, "x-amz-content-sha256").is_none()
+}
+
+test "sign_bedrock_request signs ARN endpoint matching Python reference and omits x-amz-content-sha256" {
+    let ts = parse_rfc3339_ms("2026-12-23T01:00:00Z")?
+    let arn = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-6"
+    let encoded = percent_encode_bedrock_model_id(arn)
+    let url = "https://bedrock-runtime.us-east-1.amazonaws.com/model/${encoded}/converse-stream"
+    let body = std.bytes.of_str(r#"{"messages":[{"role":"user","content":[{"text":"hi"}]}]}"#)
+    let cfg = BedrockAuthConfig.sigv4("aws_keys", "test", "us-east-1", AuthMetaFlags { has_configured_region: true, has_configured_profile: false }, suite_creds(.Some("tok-123")))
+    let headers: Vec<HttpHeader> = [HttpHeader { name: "Content-Type", value: "application/json" }]
+    sign_bedrock_request("POST", url, mut headers, body.view_of(), cfg, ts)?
+
+    assert find_header(headers, "x-amz-date") == .Some("20261223T010000Z")
+    assert find_header(headers, "x-amz-security-token") == .Some("tok-123")
+    assert find_header(headers, "x-amz-content-sha256").is_none()
+    let .Some(auth) = find_header(headers, "authorization") else {
+        assert false
+        return
+    }
+    let want = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261223/us-east-1/bedrock/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token, Signature=c241becbc382c2bbba0da7a77f8e7b719cd421c8dcabad8bbe906333377c9c0d"
+    assert auth == want
+}
+
+test "sign_bedrock_request bearer checks strict host, allows query string, rejects header injection" {
+    let ts = parse_rfc3339_ms("2026-12-23T01:00:00Z")?
+    let bearer = BedrockAuthConfig.bearer("api_key", "test", "us-east-1", AuthMetaFlags { has_configured_region: true, has_configured_profile: false }, "  ABSK-secret-tok  ")
+    let headers: Vec<HttpHeader> = []
+    assert (try sign_bedrock_request("GET", "http://bedrock.us-east-1.amazonaws.com/foundation-models", mut headers, [], bearer, ts)).is_err()
+    assert (try sign_bedrock_request("GET", "https://abc123.execute-api.us-east-1.amazonaws.com/prod", mut headers, [], bearer, ts)).is_err()
+    assert (try sign_bedrock_request("GET", "https://bedrock.us-east-1.amazonaws.com/foundation-models#frag", mut headers, [], bearer, ts)).is_err()
+    assert find_header(headers, "authorization").is_none()
+
+    sign_bedrock_request("GET", "https://bedrock.us-east-1.amazonaws.com/inference-profiles?maxResults=1000", mut headers, [], bearer, ts)?
+    assert find_header(headers, "authorization") == .Some("Bearer ABSK-secret-tok")
+    assert !std.text.show(headers[0]).contains("ABSK-secret-tok")
+
+    // CRLF header injection refused in bearer token and session token without leaking token
+    let bad_bearer = BedrockAuthConfig.bearer("api_key", "test", "us-east-1", AuthMetaFlags { has_configured_region: true, has_configured_profile: false }, "tok\r\nEvil: 1")
+    let h2: Vec<HttpHeader> = []
+    let err_b = match (try sign_bedrock_request("GET", "https://bedrock.us-east-1.amazonaws.com/x", mut h2, [], bad_bearer, ts)) {
+        .Err(e) => e.message
+        .Ok(_) => ""
+    }
+    assert !err_b.is_empty() && !err_b.contains("Evil")
+
+    let bad_creds = BedrockAuthConfig.sigv4("aws_keys", "test", "us-east-1", AuthMetaFlags { has_configured_region: true, has_configured_profile: false }, suite_creds(.Some("bad\ntok")))
+    let err_s = match (try sign_bedrock_request("GET", "https://bedrock.us-east-1.amazonaws.com/x", mut h2, [], bad_creds, ts)) {
+        .Err(e) => e.message
+        .Ok(_) => ""
+    }
+    assert !err_s.is_empty() && !err_s.contains("bad\ntok")
+}
+
+test "sigv4 redacts custom session_token_name_override in QueryParams and caller-marked sensitive headers" {
+    let ts = parse_rfc3339_ms(SUITE_TIME)?
+    // QueryParams with custom session_token_name_override
+    let settings = SigningSettings.default_settings()
+    settings.signature_location = .QueryParams
+    settings.expires_in_secs = 600
+    settings.session_token_name_override = "X-Custom-Token"
+    let p_qp = SigV4Params {
+        method: "GET",
+        url: "https://example.amazonaws.com/item?X-Custom-Token=preexisting-tok&foo=bar",
+        aws_region: "us-east-1",
+        service: "service",
+        timestamp_ms: ts,
+        settings: move settings,
+    }
+    let out_qp = sign_v4(p_qp, [], suite_creds(.Some("override-secret-tok")))?
+    assert !out_qp.canonical_request_redacted.contains("override-secret-tok")
+    assert !out_qp.canonical_request_redacted.contains("preexisting-tok")
+    assert out_qp.canonical_request_redacted.contains("X-Custom-Token=<redacted>")
+    assert out_qp.canonical_request_redacted.contains("foo=bar")
+    assert !std.text.show(out_qp).contains("override-secret-tok")
+    // Verify QueryParam.show also redacts the overridden session token param
+    let saw_override = false
+    for i in 0..out_qp.query_params.len() {
+        if out_qp.query_params[i].name == "X-Custom-Token" {
+            assert out_qp.query_params[i].sensitive
+            assert !std.text.show(out_qp.query_params[i]).contains("override-secret-tok")
+            saw_override = true
+        }
+    }
+    assert saw_override
+
+    // Caller-marked sensitive header outside is_sensitive_header_name (including duplicate header values)
+    let p_hdr = SigV4Params {
+        method: "GET",
+        url: "https://example.amazonaws.com/",
+        headers: [
+            HttpHeader { name: "X-Custom-Api-Key", value: "public-prefix", sensitive: false },
+            HttpHeader { name: "x-custom-api-key", value: "custom-hdr-secret-99", sensitive: true },
+            HttpHeader { name: "X-Plain", value: "visible-ok", sensitive: false },
+        ],
+        aws_region: "us-east-1",
+        service: "service",
+        timestamp_ms: ts,
+    }
+    let out_hdr = sign_v4(p_hdr, [], suite_creds(.None))?
+    assert !out_hdr.canonical_request_redacted.contains("custom-hdr-secret-99")
+    assert out_hdr.canonical_request_redacted.contains("x-custom-api-key:<redacted len=")
+    assert out_hdr.canonical_request_redacted.contains("x-plain:visible-ok")
+}

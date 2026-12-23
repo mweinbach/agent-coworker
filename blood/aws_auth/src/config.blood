@@ -1,0 +1,658 @@
+/// Parsing for `~/.aws/config`, `~/.aws/credentials`, profile credential-chain
+/// planning (`source_profile`, `credential_source`, SSO, web identity,
+/// `credential_process`, static keys), and `credential_process` output.
+namespace aws_auth
+
+/// Strip one pair of matching surrounding quotes, but only when the quote
+/// character does not also appear inside the value (so a quoted executable in
+/// `credential_process = "/path with space/bin" --flag` survives intact).
+pub fn strip_enclosing_quotes(value: str) -> str {
+    let n = value.len()
+    if n < 2 { return value.clone() }
+    let first = value.byte(0)
+    let last = value.byte(n - 1)
+    if (first == '"' || first == '\'') && first == last {
+        let inner: view str = value[1..n - 1]
+        let q = if first == '"' { "\"" } else { "'" }
+        if !inner.contains(q) {
+            return inner.to_owned()
+        }
+    }
+    value.clone()
+}
+
+/// Parsed `~/.aws/config` and `~/.aws/credentials` profiles and `[sso-session]`
+/// blocks. `credentials` keys take precedence over `config` keys for the same
+/// profile. `Show` emits only section names, never values (which may contain
+/// secret keys).
+pub struct AwsProfileSet {
+    priv profiles: Map<str, Map<str, str>>,
+    priv sso_sessions: Map<str, Map<str, str>>,
+}
+
+pub impl std.Show for AwsProfileSet {
+    fn show(ps: AwsProfileSet, mut s: str) {
+        s.push("AwsProfileSet { profiles: [")
+        let pkeys = ps.profiles.keys_view()
+        for i in 0..pkeys.len {
+            if i > 0 { s.push(", ") }
+            s.push(pkeys[i])
+        }
+        s.push("], sso_sessions: [")
+        let skeys = ps.sso_sessions.keys_view()
+        for i in 0..skeys.len {
+            if i > 0 { s.push(", ") }
+            s.push(skeys[i])
+        }
+        s.push("] }")
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum SectionKind {
+    None,
+    Profile,
+    SsoSession,
+    Ignored,
+}
+
+priv fn split_keyword_prefix(name: str, keyword: str) -> Option<str> {
+    if !name.starts_with(keyword) { return .None }
+    let klen = keyword.len()
+    if name.len() <= klen { return .None }
+    let sep = name.byte(klen)
+    if sep != ' ' && sep != '\t' { return .None }
+    let rest: view str = name[klen + 1..name.len()].trim_view()
+    if rest.is_empty() { .None } else { .Some(rest.to_owned()) }
+}
+
+priv fn insert_section_kv(
+    mut table: Map<str, Map<str, str>>,
+    section: str,
+    key: str,
+    val: str,
+) {
+    if !table.contains(section) {
+        let inner: Map<str, str> = Map.new()
+        inner.insert(key.clone(), val.clone())
+        table.insert(section.clone(), move inner)
+        return
+    }
+    let existing = table.remove(section)
+    let inner = match existing {
+        .Some(m) => move m
+        .None => Map.new()
+    }
+    inner.insert(key.clone(), val.clone())
+    table.insert(section.clone(), move inner)
+}
+
+priv fn ensure_section(mut table: Map<str, Map<str, str>>, section: str) {
+    if !table.contains(section) {
+        table.insert(section.clone(), Map.new())
+    }
+}
+
+priv fn parse_ini_into(
+    raw: str,
+    is_config_file: bool,
+    mut profiles: Map<str, Map<str, str>>,
+    mut sso_sessions: Map<str, Map<str, str>>,
+) {
+    let kind = SectionKind.None
+    let current = ""
+    let in_sub_property = false
+    let lines = std.text.lines(raw)
+
+    for i in 0..lines.len() {
+        let line: view str = lines[i]
+        // Strip trailing CR if present
+        let line_end = if !line.is_empty() && line.byte(line.len() - 1) == '\r' {
+            line.len() - 1
+        } else {
+            line.len()
+        }
+        let clean: view str = line[0..line_end]
+        let trimmed: view str = clean.trim_view()
+        if trimmed.is_empty() || trimmed.byte(0) == '#' || trimmed.byte(0) == ';' {
+            continue
+        }
+        let indented = clean.byte(0) == ' ' || clean.byte(0) == '\t'
+        if trimmed.byte(0) == '[' && trimmed.byte(trimmed.len() - 1) == ']' {
+            in_sub_property = false
+            let header: view str = trimmed[1..trimmed.len() - 1].trim_view()
+            if header.is_empty() {
+                kind = .Ignored
+                current = ""
+            } else if is_config_file {
+                if header == "default" {
+                    kind = .Profile
+                    current = "default"
+                    ensure_section(mut profiles, current)
+                } else if split_keyword_prefix(header, "profile") is .Some(pname) {
+                    kind = .Profile
+                    current = move pname
+                    ensure_section(mut profiles, current)
+                } else if split_keyword_prefix(header, "sso-session") is .Some(sname) {
+                    kind = .SsoSession
+                    current = move sname
+                    ensure_section(mut sso_sessions, current)
+                } else {
+                    kind = .Ignored
+                    current = ""
+                }
+            } else {
+                kind = .Profile
+                current = header.to_owned()
+                ensure_section(mut profiles, current)
+            }
+            continue
+        }
+        if indented && in_sub_property {
+            continue
+        }
+        if indented {
+            // Indented line outside a nested block is ignored (matches AWS INI sub-properties).
+            continue
+        }
+        in_sub_property = false
+        let eq = std.text.find_byte_in(trimmed, 0, trimmed.len(), '=')
+        if eq >= trimmed.len() { continue }
+        let k_raw: view str = trimmed[0..eq].trim_view()
+        let v_raw: view str = trimmed[eq + 1..trimmed.len()].trim_view()
+        let k_owned = k_raw.to_owned()
+        let key = std.text.ascii_lower_str(k_owned)
+        if key.is_empty() { continue }
+        if v_raw.is_empty() {
+            in_sub_property = true
+            continue
+        }
+        let v_owned = v_raw.to_owned()
+        let val = strip_enclosing_quotes(v_owned)
+        if val.is_empty() { continue }
+        match kind {
+            .Profile => insert_section_kv(mut profiles, current, key, val)
+            .SsoSession => insert_section_kv(mut sso_sessions, current, key, val)
+            .None | .Ignored => {}
+        }
+    }
+}
+
+/// Parses optional `~/.aws/config` and `~/.aws/credentials` text snapshots.
+pub fn parse_aws_config(config_ini: Option<str>, credentials_ini: Option<str>) -> AwsProfileSet {
+    let profiles: Map<str, Map<str, str>> = Map.new()
+    let sso_sessions: Map<str, Map<str, str>> = Map.new()
+    if config_ini is .Some(cfg) {
+        parse_ini_into(cfg, true, mut profiles, mut sso_sessions)
+    }
+    if credentials_ini is .Some(creds) {
+        parse_ini_into(creds, false, mut profiles, mut sso_sessions)
+    }
+    AwsProfileSet {
+        profiles: move profiles,
+        sso_sessions: move sso_sessions,
+    }
+}
+
+pub fn AwsProfileSet.empty() -> AwsProfileSet {
+    AwsProfileSet {
+        profiles: Map.new(),
+        sso_sessions: Map.new(),
+    }
+}
+
+pub fn AwsProfileSet.has_profile(ps: AwsProfileSet, name: str) -> bool {
+    ps.profiles.contains(name)
+}
+
+pub fn AwsProfileSet.profile_field(ps: AwsProfileSet, profile: str, key: str) -> Option<str> {
+    let .Some(m) = ps.profiles.get_view(profile) else { return .None }
+    let .Some(v) = m.get_view(key) else { return .None }
+    if v.is_empty() { .None } else { .Some(v.to_owned()) }
+}
+
+pub fn AwsProfileSet.sso_session_field(ps: AwsProfileSet, session: str, key: str) -> Option<str> {
+    let .Some(m) = ps.sso_sessions.get_view(session) else { return .None }
+    let .Some(v) = m.get_view(key) else { return .None }
+    if v.is_empty() { .None } else { .Some(v.to_owned()) }
+}
+
+pub fn AwsProfileSet.has_sso_session(ps: AwsProfileSet, session: str) -> bool {
+    ps.sso_sessions.contains(session)
+}
+
+pub fn AwsProfileSet.profile_region(ps: AwsProfileSet, name: str) -> Option<str> {
+    let .Some(r) = ps.profile_field(name, "region") else { return .None }
+    let t: view str = r.trim_view()
+    if t.is_empty() { .None } else { .Some(t.to_owned()) }
+}
+
+/// Non-secret summary of a profile's declared credential source(s).
+@derive(Copy, Eq, Show)
+pub struct ProfileMeta {
+    pub has_static_keys: bool,
+    pub has_credential_process: bool,
+    pub is_sso: bool,
+    pub has_delegated_source: bool,
+    pub has_any_source: bool,
+}
+
+priv fn profile_has(ps: AwsProfileSet, name: str, key: str) -> bool {
+    ps.profile_field(name, key).is_some()
+}
+
+pub fn AwsProfileSet.profile_meta(ps: AwsProfileSet, name: str) -> ProfileMeta {
+    let has_static = profile_has(ps, name, "aws_access_key_id")
+        && profile_has(ps, name, "aws_secret_access_key")
+    let has_proc = profile_has(ps, name, "credential_process")
+    let is_sso = profile_has(ps, name, "sso_session")
+        || profile_has(ps, name, "sso_start_url")
+        || profile_has(ps, name, "sso_account_id")
+        || profile_has(ps, name, "sso_role_name")
+    let has_delegated = is_sso
+        || profile_has(ps, name, "role_arn")
+        || profile_has(ps, name, "source_profile")
+        || profile_has(ps, name, "credential_source")
+        || profile_has(ps, name, "web_identity_token_file")
+    ProfileMeta {
+        has_static_keys: has_static,
+        has_credential_process: has_proc,
+        is_sso: is_sso,
+        has_delegated_source: has_delegated,
+        has_any_source: has_delegated || has_proc || has_static,
+    }
+}
+
+/// Named base credential source referenced by `credential_source = ...`.
+@derive(Copy, Eq, Show)
+pub enum NamedCredentialSource {
+    Environment,
+    EcsContainer,
+    Ec2InstanceMetadata,
+}
+
+/// Discriminant of a profile's base credential provider.
+@derive(Copy, Eq, Show)
+pub enum BaseProviderKind {
+    StaticKeys,
+    CredentialProcess,
+    NamedSource,
+    WebIdentity,
+    Sso,
+}
+
+/// One STS `AssumeRole` hop in a resolved profile chain.
+@derive(Eq, Show)
+pub struct AssumeRoleStep {
+    pub profile_name: str,
+    pub role_arn: str,
+    pub external_id: Option<str> = .None,
+    pub role_session_name: Option<str> = .None,
+    pub duration_seconds: Option<u64> = .None,
+    pub endpoint_url: Option<str> = .None,
+    pub aws_region: Option<str> = .None,
+}
+
+/// Flat non-`Copy` base provider plan (secrets stay inside `Credentials`).
+pub struct ProfilePlan {
+    pub base_kind: BaseProviderKind,
+    pub static_creds: Credentials,
+    pub process_command: str,
+    pub named_source: NamedCredentialSource,
+    pub web_identity_role_arn: str,
+    pub web_identity_token_file: str,
+    pub web_identity_session_name: Option<str>,
+    pub web_identity_endpoint_url: Option<str>,
+    pub sso_account_id: str,
+    pub sso_role_name: str,
+    pub sso_start_url: str,
+    pub sso_region: str,
+    pub sso_session_name: Option<str>,
+    pub sso_endpoint_url: Option<str>,
+    pub sso_oidc_endpoint_url: Option<str>,
+    /// Ordered base-to-target list of `AssumeRole` hops to execute after the base provider.
+    pub chain: Vec<AssumeRoleStep>,
+}
+
+pub fn ProfilePlan.empty() -> ProfilePlan {
+    ProfilePlan {
+        base_kind: .StaticKeys,
+        static_creds: Credentials.empty(),
+        process_command: "",
+        named_source: .Environment,
+        web_identity_role_arn: "",
+        web_identity_token_file: "",
+        web_identity_session_name: .None,
+        web_identity_endpoint_url: .None,
+        sso_account_id: "",
+        sso_role_name: "",
+        sso_start_url: "",
+        sso_region: "",
+        sso_session_name: .None,
+        sso_endpoint_url: .None,
+        sso_oidc_endpoint_url: .None,
+        chain: [],
+    }
+}
+
+priv fn parse_named_source(raw: str) -> NamedCredentialSource fails { AuthError } {
+    if raw == "Environment" { .Environment }
+    else if raw == "EcsContainer" { .EcsContainer }
+    else if raw == "Ec2InstanceMetadata" { .Ec2InstanceMetadata }
+    else { fail auth_err("unknown credential_source '${raw}' (expected Environment, EcsContainer, or Ec2InstanceMetadata)") }
+}
+
+priv fn try_static_creds(ps: AwsProfileSet, name: str) -> Option<Credentials> {
+    let .Some(ak) = ps.profile_field(name, "aws_access_key_id") else { return .None }
+    let .Some(sk) = ps.profile_field(name, "aws_secret_access_key") else { return .None }
+    let st = ps.profile_field(name, "aws_session_token")
+    .Some(Credentials.from_parts(ak, sk, st, .None))
+}
+
+priv fn plan_base_provider(ps: AwsProfileSet, name: str) -> ProfilePlan fails { AuthError } {
+    let plan = ProfilePlan.empty()
+
+    // 1. credential_source
+    if ps.profile_field(name, "credential_source") is .Some(cs) {
+        plan.base_kind = .NamedSource
+        plan.named_source = parse_named_source(cs)?
+        return plan
+    }
+
+    // 2. web_identity_token_file
+    if ps.profile_field(name, "web_identity_token_file") is .Some(token_file) {
+        let .Some(role_arn) = ps.profile_field(name, "role_arn") else {
+            fail auth_err("`web_identity_token_file` was specified but `role_arn` was missing")
+        }
+        plan.base_kind = .WebIdentity
+        plan.web_identity_role_arn = move role_arn
+        plan.web_identity_token_file = move token_file
+        plan.web_identity_session_name = ps.profile_field(name, "role_session_name")
+        plan.web_identity_endpoint_url = ps.profile_field(name, "endpoint_url")
+        return plan
+    }
+
+    // 3. SSO (sso_session or legacy)
+    let sso_session = ps.profile_field(name, "sso_session")
+    let sso_account = ps.profile_field(name, "sso_account_id")
+    let sso_role = ps.profile_field(name, "sso_role_name")
+    let sso_start = ps.profile_field(name, "sso_start_url")
+    let sso_reg = ps.profile_field(name, "sso_region")
+    if sso_session.is_some() || sso_account.is_some() || sso_role.is_some() || sso_start.is_some() || sso_reg.is_some() {
+        let start_url = sso_start
+        let sso_region = sso_reg
+        let oidc_ep: Option<str> = .None
+        if sso_session is .Some(sess_name) {
+            if start_url.is_some() {
+                fail auth_err("`sso_start_url` can only be specified in `[sso-session ${sess_name}]` when `sso_session` is set")
+            }
+            if sso_region.is_some() {
+                fail auth_err("`sso_region` can only be specified in `[sso-session ${sess_name}]` when `sso_session` is set")
+            }
+            if !ps.has_sso_session(sess_name) {
+                fail auth_err("missing `[sso-session ${sess_name}]` section referenced by profile '${name}'")
+            }
+            start_url = ps.sso_session_field(sess_name, "sso_start_url")
+            sso_region = ps.sso_session_field(sess_name, "sso_region")
+            oidc_ep = ps.sso_session_field(sess_name, "endpoint_url")
+        }
+        let has_acc = sso_account.is_some()
+        let has_role = sso_role.is_some()
+        if has_acc && !has_role {
+            fail auth_err("if `sso_account_id` is set, then `sso_role_name` must also be set")
+        }
+        if !has_acc && has_role {
+            fail auth_err("if `sso_role_name` is set, then `sso_account_id` must also be set")
+        }
+        let .Some(acc) = sso_account else {
+            fail auth_err("profile '${name}' is missing `sso_account_id` and `sso_role_name`")
+        }
+        let .Some(role) = sso_role else {
+            fail auth_err("profile '${name}' is missing `sso_role_name`")
+        }
+        let .Some(su) = start_url else {
+            fail auth_err("profile '${name}' is missing `sso_start_url`")
+        }
+        let .Some(sr) = sso_region else {
+            fail auth_err("profile '${name}' is missing `sso_region`")
+        }
+        let _ = validate_aws_region(sr)?
+        plan.base_kind = .Sso
+        plan.sso_account_id = move acc
+        plan.sso_role_name = move role
+        plan.sso_start_url = move su
+        plan.sso_region = move sr
+        plan.sso_session_name = move sso_session
+        plan.sso_endpoint_url = ps.profile_field(name, "endpoint_url")
+        plan.sso_oidc_endpoint_url = move oidc_ep
+        return plan
+    }
+
+    // 4. credential_process
+    if ps.profile_field(name, "credential_process") is .Some(cmd) {
+        plan.base_kind = .CredentialProcess
+        plan.process_command = move cmd
+        return plan
+    }
+
+    // 5. Static keys
+    let ak_opt = ps.profile_field(name, "aws_access_key_id")
+    let sk_opt = ps.profile_field(name, "aws_secret_access_key")
+    if ak_opt.is_some() && sk_opt.is_none() {
+        fail auth_err("profile '${name}' is missing `aws_secret_access_key`")
+    }
+    if ak_opt.is_none() && sk_opt.is_some() {
+        fail auth_err("profile '${name}' is missing `aws_access_key_id`")
+    }
+    if try_static_creds(ps, name) is .Some(creds) {
+        plan.base_kind = .StaticKeys
+        plan.static_creds = move creds
+        return plan
+    }
+
+    fail auth_err("profile '${name}' did not contain credentials")
+}
+
+priv fn parse_optional_duration_seconds(ps: AwsProfileSet, name: str) -> Option<u64> fails { AuthError } {
+    let .Some(raw) = ps.profile_field(name, "duration_seconds") else { return .None }
+    let v = try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => fail auth_err("profile '${name}' has invalid `duration_seconds` '${raw}'")
+        std.Overflow { .. } => fail auth_err("profile '${name}' has out-of-range `duration_seconds`")
+    }
+    if v < 900 || v > 43_200 {
+        fail auth_err("profile '${name}' `duration_seconds` must be between 900 and 43200")
+    }
+    .Some(v)
+}
+
+/// Plans resolution for `profile_name`, matching `aws-config/src/profile/credentials/repr.rs`:
+/// resolves `role_arn` + `source_profile` / `credential_source` chains (with
+/// cycle detection and self-reference support) down to a concrete base provider.
+pub fn build_profile_plan(ps: AwsProfileSet, profile_name: str) -> ProfilePlan fails { AuthError } {
+    if !ps.has_profile(profile_name) {
+        fail auth_err("profile '${profile_name}' was not found in ~/.aws/config or ~/.aws/credentials")
+    }
+    let visited: Vec<str> = []
+    let chain: Vec<AssumeRoleStep> = []
+    let current = profile_name.clone()
+    let plan = ProfilePlan.empty()
+
+    loop {
+        if !ps.has_profile(current) {
+            let from = if visited.is_empty() { profile_name.clone() } else { visited[visited.len() - 1].clone() }
+            fail auth_err("could not find source_profile '${current}' referenced from '${from}'")
+        }
+        if visited.contains(current) {
+            let path_s = std.text.join(visited, " -> ")
+            fail auth_err("profile assume-role cycle detected: ${path_s} -> ${current}")
+        }
+        if visited.len() >= MAX_ASSUME_ROLE_CHAIN_DEPTH {
+            fail auth_err("profile assume-role chain exceeded maximum depth of 16")
+        }
+        visited.push(current.clone())
+
+        // After the first item in the chain, prioritize static keys (matches aws-config repr.rs).
+        if visited.len() > 1 {
+            if try_static_creds(ps, current) is .Some(creds) {
+                plan.base_kind = .StaticKeys
+                plan.static_creds = move creds
+                break
+            }
+        }
+
+        let has_web_id = ps.profile_field(current, "web_identity_token_file").is_some()
+        let role_arn_opt: Option<str> = if has_web_id { .None } else { ps.profile_field(current, "role_arn") }
+        if role_arn_opt is .Some(role_arn) {
+            let src_prof = ps.profile_field(current, "source_profile")
+            let cred_src = ps.profile_field(current, "credential_source")
+            if src_prof.is_some() && cred_src.is_some() {
+                fail auth_err("profile '${current}' contained both `source_profile` and `credential_source`; only one may be specified")
+            }
+            if src_prof.is_none() && cred_src.is_none() {
+                fail auth_err("profile '${current}' must contain `source_profile` or `credential_source` when `role_arn` is set")
+            }
+            let dur = parse_optional_duration_seconds(ps, current)?
+            chain.push(AssumeRoleStep {
+                profile_name: current.clone(),
+                role_arn: move role_arn,
+                external_id: ps.profile_field(current, "external_id"),
+                role_session_name: ps.profile_field(current, "role_session_name"),
+                duration_seconds: dur,
+                endpoint_url: ps.profile_field(current, "endpoint_url"),
+                aws_region: ps.profile_region(current),
+            })
+            if src_prof is .Some(next_name) {
+                if next_name == current {
+                    // Self-referential source_profile: load base provider of this same profile.
+                    plan = plan_base_provider(ps, current)?
+                    break
+                }
+                current = move next_name
+            } else {
+                // credential_source on this same profile.
+                plan = plan_base_provider(ps, current)?
+                break
+            }
+        } else {
+            plan = try { plan_base_provider(ps, current)? } catch {
+                AuthError { message } => {
+                    if visited.len() == 1 {
+                        fail auth_err(message)
+                    } else {
+                        fail auth_err("could not load source_profile '${current}': ${message}")
+                    }
+                }
+            }
+            break
+        }
+    }
+
+    // Reverse chain so base is assumed first, ending with the requested profile.
+    chain.reverse()
+    plan.chain = move chain
+    plan
+}
+
+/// Parses stdout/stderr/exit_code of an AWS `credential_process` invocation.
+/// Never echoes raw `stdout` in errors so secret keys cannot leak on malformed JSON.
+pub fn parse_credential_process_output(output: ProcessOutput) -> Credentials fails { AuthError } {
+    if output.exit_code != 0 {
+        let code_s = ""
+        std.text.push_i64(mut code_s, output.exit_code.to_i64())
+        let detail = safe_snippet(output.stderr, MAX_ERROR_SNIPPET_CHARS)
+        if detail.is_empty() {
+            fail auth_err("exited with status ${code_s}")
+        }
+        fail auth_err("exited with status ${code_s}: ${detail}")
+    }
+    let val = try { std.json.Value.parse(output.stdout)? } catch {
+        std.json.Bad { .. } => fail auth_err("returned invalid JSON")
+    }
+    if !val.is_object() {
+        fail auth_err("expected a JSON object")
+    }
+    let .Some(ver_v) = val.get_view("Version") else {
+        fail auth_err("response is missing `Version`")
+    }
+    let .Some(ver) = ver_v.as_i64() else {
+        fail auth_err("response `Version` must be integer 1")
+    }
+    if ver != 1 {
+        let vs = ""
+        std.text.push_i64(mut vs, ver)
+        fail auth_err("unsupported credential_process Version ${vs} (expected 1)")
+    }
+    let .Some(ak) = json_trimmed_str(val, "AccessKeyId") else {
+        fail auth_err("response is missing `AccessKeyId`")
+    }
+    let .Some(sk) = json_trimmed_str(val, "SecretAccessKey") else {
+        fail auth_err("response is missing `SecretAccessKey`")
+    }
+    let st = json_trimmed_str(val, "SessionToken")
+    let exp_ms: Option<i64> = if json_trimmed_str(val, "Expiration") is .Some(raw_exp) {
+        let ms = try { parse_rfc3339_ms(raw_exp)? } catch {
+            AuthError { message } => fail auth_err("response returned invalid `Expiration`: ${message}")
+        }
+        .Some(ms)
+    } else {
+        .None
+    }
+    Credentials.from_parts(ak, sk, st, exp_ms)
+}
+
+priv fn json_trimmed_str(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    let .Some(s) = v.as_str() else { return .None }
+    let t: view str = s.trim_view()
+    if t.is_empty() { .None } else { .Some(t.to_owned()) }
+}
+
+priv fn json_trimmed_str_ci(obj: std.json.Value, key: str) -> Option<str> {
+    match obj {
+        std.json.Value.Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if std.text.eq_ignore_ascii_case(keys.get(i), key) {
+                    let v = values.get(i)
+                    if v.as_str() is .Some(s) {
+                        let t: view str = s.trim_view()
+                        if !t.is_empty() { return .Some(t.to_owned()) }
+                    }
+                    return .None
+                }
+                i += 1
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn json_i64_ci(obj: std.json.Value, key: str) -> Option<i64> {
+    match obj {
+        std.json.Value.Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if std.text.eq_ignore_ascii_case(keys.get(i), key) {
+                    return values.get(i).as_i64()
+                }
+                i += 1
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn format_profile_error(profile_name: str, meta: ProfileMeta, detail: str) -> AuthError {
+    let source = if meta.has_credential_process && !meta.has_delegated_source {
+        "credential_process failed"
+    } else {
+        "could not resolve credentials"
+    }
+    let msg = "AWS profile '${profile_name}': ${source}: ${detail}"
+    if meta.is_sso {
+        msg.push("\n\nIf the SSO session has expired, run `aws sso login --profile ${profile_name}` and retry.")
+    }
+    auth_err(msg)
+}

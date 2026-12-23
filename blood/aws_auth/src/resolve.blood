@@ -1,0 +1,1619 @@
+/// Pure, deterministic AWS/Bedrock credential cache and resolution state machine.
+///
+/// Mirrors `crates/cowork-providers/src/bedrock/auth.rs` precedence and rules:
+/// - Saved connection (`api_key`, `aws_keys`, `aws_profile`, `aws_default`)
+/// - Ambient env + `~/.aws` (`AWS_BEARER_TOKEN_BEDROCK`, env keys, `AWS_PROFILE`,
+///   `configured_profile`, `[default]`)
+/// - Ambient role chain (EKS web identity -> container credentials -> EC2 IMDSv2)
+/// - An explicitly chosen profile (saved `aws_profile`, `AWS_PROFILE`, or
+///   `configured_profile`) NEVER falls back to other credentials on failure.
+///
+/// Uses flat structs and a payload-free [[StepKind]] discriminant so secret
+/// payloads are never copied by enum `match`.
+namespace aws_auth
+
+// ---------------------------------------------------------------------------
+// Explicit pure credential cache (no global mutable state)
+// ---------------------------------------------------------------------------
+
+priv struct CacheEntry {
+    key: str,
+    credentials: Credentials,
+    refresh_at_ms: i64,
+    inserted_at_ms: i64,
+}
+
+/// Bounded in-memory credential cache keyed by profile/file fingerprint or
+/// ambient-role environment fingerprint. `Show` only prints entry count.
+pub struct CredentialCache {
+    priv entries: Vec<CacheEntry>,
+}
+
+pub impl std.Show for CredentialCache {
+    fn show(c: CredentialCache, mut s: str) {
+        s.push("CredentialCache { len: ")
+        std.text.push_u64(mut s, c.entries.len())
+        s.push(" }")
+    }
+}
+
+pub fn CredentialCache.new() -> CredentialCache {
+    CredentialCache { entries: [] }
+}
+
+pub fn CredentialCache.len(c: CredentialCache) -> u64 {
+    c.entries.len()
+}
+
+pub fn CredentialCache.is_empty(c: CredentialCache) -> bool {
+    c.entries.is_empty()
+}
+
+pub fn CredentialCache.contains_key(c: CredentialCache, key: str) -> bool {
+    for i in 0..c.entries.len() {
+        if c.entries[i].key == key { return true }
+    }
+    false
+}
+
+/// Returns a cloned copy of cached credentials if present and still before
+/// `refresh_at_ms`.
+pub fn CredentialCache.get(c: CredentialCache, key: str, now_ms: i64) -> Option<Credentials> {
+    for i in 0..c.entries.len() {
+        if c.entries[i].key == key {
+            if now_ms < c.entries[i].refresh_at_ms {
+                return .Some(c.entries[i].credentials.clone_creds())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Purges expired entries (`now_ms >= refresh_at_ms`), evicts the oldest entry
+/// by `(inserted_at_ms, refresh_at_ms)` if at [[CREDENTIAL_CACHE_MAX_ENTRIES]],
+/// wipes evicted secrets, and inserts or replaces `key`.
+pub fn CredentialCache.insert_raw(
+    mut c: CredentialCache,
+    key: str,
+    move credentials: Credentials,
+    refresh_at_ms: i64,
+    inserted_at_ms: i64,
+    now_ms: i64,
+) {
+    // Purge expired entries while wiping their secrets.
+    let i: u64 = 0
+    while i < c.entries.len() {
+        if now_ms >= c.entries[i].refresh_at_ms {
+            c.entries[i].credentials.wipe()
+            let last = c.entries.len() - 1
+            if i != last {
+                let tail = std.mem.replace(mut c.entries[last], CacheEntry { key: "", credentials: Credentials.empty(), refresh_at_ms: 0, inserted_at_ms: 0 })
+                c.entries[i] = move tail
+            }
+            c.entries.truncate(last)
+        } else {
+            i += 1
+        }
+    }
+    // Replace in place if already present.
+    for j in 0..c.entries.len() {
+        if c.entries[j].key == key {
+            c.entries[j].credentials.wipe()
+            c.entries[j] = CacheEntry {
+                key: key.clone(),
+                credentials: move credentials,
+                refresh_at_ms: refresh_at_ms,
+                inserted_at_ms: inserted_at_ms,
+            }
+            return
+        }
+    }
+    // Evict oldest by (inserted_at_ms, refresh_at_ms) while at capacity.
+    while c.entries.len() >= CREDENTIAL_CACHE_MAX_ENTRIES {
+        let oldest: u64 = 0
+        for j in 1..c.entries.len() {
+            let a_ins = c.entries[j].inserted_at_ms
+            let b_ins = c.entries[oldest].inserted_at_ms
+            if a_ins < b_ins || (a_ins == b_ins && c.entries[j].refresh_at_ms < c.entries[oldest].refresh_at_ms) {
+                oldest = j
+            }
+        }
+        c.entries[oldest].credentials.wipe()
+        let last = c.entries.len() - 1
+        if oldest != last {
+            let tail = std.mem.replace(mut c.entries[last], CacheEntry { key: "", credentials: Credentials.empty(), refresh_at_ms: 0, inserted_at_ms: 0 })
+            c.entries[oldest] = move tail
+        }
+        c.entries.truncate(last)
+    }
+    c.entries.push(CacheEntry {
+        key: key.clone(),
+        credentials: move credentials,
+        refresh_at_ms: refresh_at_ms,
+        inserted_at_ms: inserted_at_ms,
+    })
+}
+
+/// Validates that `credentials` are not already expired, computes their
+/// `refresh_at_ms` (expiry minus 5-minute safety margin, or `now_ms + 15m`
+/// when non-expiring), stores a copy in `c`, and returns `credentials`.
+pub fn CredentialCache.cache_credentials(
+    mut c: CredentialCache,
+    key: str,
+    move credentials: Credentials,
+    now_ms: i64,
+) -> Credentials fails { AuthError } {
+    let refresh_at_ms: i64 = if credentials.has_expiry {
+        let remaining = credentials.expires_at_ms - now_ms
+        if remaining <= 0 {
+            credentials.wipe()
+            fail auth_err("the credential source returned already-expired credentials")
+        }
+        if remaining > CREDENTIALS_REFRESH_MARGIN_MS {
+            now_ms + (remaining - CREDENTIALS_REFRESH_MARGIN_MS)
+        } else {
+            now_ms
+        }
+    } else {
+        now_ms + CREDENTIALS_NON_EXPIRING_TTL_MS
+    }
+    let copy = credentials.clone_creds()
+    c.insert_raw(key, move copy, refresh_at_ms, now_ms, now_ms)
+    credentials
+}
+
+pub fn CredentialCache.wipe(mut c: CredentialCache) {
+    for entry in mut c.entries {
+        entry.credentials.wipe()
+    }
+    c.entries = []
+}
+
+priv fn push_len_prefixed(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+priv fn push_opt_len_prefixed(mut b: std.bytes.Bytes, opt: Option<str>) {
+    match opt {
+        .Some(s) => {
+            b.push_byte(1)
+            push_len_prefixed(mut b, s)
+        }
+        .None => b.push_byte(0)
+    }
+}
+
+/// Deterministic SHA-256 cache key covering `home_dir`, `profile_name`,
+/// `sts_region`, and the exact `~/.aws/config` and `~/.aws/credentials` contents.
+pub fn profile_cache_key(
+    home_dir: str,
+    profile_name: str,
+    sts_region: str,
+    config_ini: Option<str>,
+    credentials_ini: Option<str>,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("profile:")
+    push_len_prefixed(mut b, home_dir)
+    push_len_prefixed(mut b, profile_name)
+    push_len_prefixed(mut b, sts_region)
+    push_opt_len_prefixed(mut b, config_ini)
+    push_opt_len_prefixed(mut b, credentials_ini)
+    let out = sha256_hex_bytes(b.view_of())
+    b.zeroize()
+    out
+}
+
+/// Deterministic SHA-256 cache key covering all ambient role env vars and `sts_region`.
+pub fn ambient_role_cache_key(env: Map<str, str>, sts_region: str) -> str {
+    let keys: Vec<str> = [
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_ROLE_ARN",
+        "AWS_ROLE_SESSION_NAME",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+        "AWS_EC2_METADATA_DISABLED",
+        "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+        "AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE",
+        "AWS_EXECUTION_ENV",
+        "AWS_ENDPOINT_URL_STS",
+        "AWS_ENDPOINT_URL",
+    ]
+    let b = std.bytes.Bytes.new()
+    b.push_str("ambient:")
+    push_len_prefixed(mut b, sts_region)
+    for i in 0..keys.len() {
+        push_opt_len_prefixed(mut b, env_trimmed(env, keys[i]))
+    }
+    let out = sha256_hex_bytes(b.view_of())
+    b.zeroize()
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Ambient role source discovery
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum AmbientRoleSource {
+    WebIdentity,
+    Container,
+    Imds,
+}
+
+priv fn ambient_source_label(src: AmbientRoleSource) -> str {
+    match src {
+        .WebIdentity => "web identity (AWS_WEB_IDENTITY_TOKEN_FILE)"
+        .Container => "container credentials (AWS_CONTAINER_CREDENTIALS_*_URI)"
+        .Imds => "EC2 instance metadata (IMDS)"
+    }
+}
+
+/// Returns the ambient role-credential sources advertised by `env` in AWS
+/// default-chain order. IMDS is only probed behind an EC2 hint
+/// (`AWS_EC2_METADATA_DISABLED=false` or `AWS_EXECUTION_ENV` containing `ec2`)
+/// and is skipped when `AWS_EC2_METADATA_DISABLED=true`.
+pub fn ambient_role_sources(env: Map<str, str>) -> Vec<AmbientRoleSource> {
+    let sources: Vec<AmbientRoleSource> = []
+    if env_trimmed(env, "AWS_WEB_IDENTITY_TOKEN_FILE").is_some() {
+        sources.push(.WebIdentity)
+    }
+    if env_trimmed(env, "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI").is_some()
+        || env_trimmed(env, "AWS_CONTAINER_CREDENTIALS_FULL_URI").is_some()
+    {
+        sources.push(.Container)
+    }
+    let md_disabled = env_trimmed(env, "AWS_EC2_METADATA_DISABLED")
+    let is_false = match md_disabled {
+        .Some(v) => std.text.eq_ignore_ascii_case(v, "false")
+        .None => false
+    }
+    let is_true = match md_disabled {
+        .Some(v) => std.text.eq_ignore_ascii_case(v, "true")
+        .None => false
+    }
+    let exec_ec2 = match env_trimmed(env, "AWS_EXECUTION_ENV") {
+        .Some(v) => std.text.ascii_lower_str(v).contains("ec2")
+        .None => false
+    }
+    if (is_false || exec_ec2) && !is_true {
+        sources.push(.Imds)
+    }
+    sources
+}
+
+/// Marks `cfg` as having a configured profile and, when no region was
+/// configured and `cfg.method_id != "aws_profile"`, adopts the configured
+/// profile's `region` (matching `auth.rs::apply_configured_bedrock_profile`).
+pub fn apply_configured_bedrock_profile(
+    profiles: AwsProfileSet,
+    configured_profile: str,
+    mut cfg: BedrockAuthConfig,
+) {
+    cfg.has_configured_profile = true
+    if cfg.has_configured_region || cfg.method_id == "aws_profile" {
+        return
+    }
+    if profiles.profile_region(configured_profile) is .Some(reg) {
+        cfg.aws_region = move reg
+        cfg.has_configured_region = true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State machine input & step types
+// ---------------------------------------------------------------------------
+
+/// All non-I/O inputs needed to resolve Bedrock credentials.
+pub struct ResolveInput {
+    pub home_dir: str = "",
+    pub config_ini: Option<str> = .None,
+    pub credentials_ini: Option<str> = .None,
+    pub env: Map<str, str> = Map.new(),
+    pub saved: Option<SavedBedrockConnection> = .None,
+    pub configured_profile: Option<str> = .None,
+    /// Optional preloaded extra files (e.g. web identity token file, container
+    /// authorization token file, `~/.aws/sso/cache/<sha1>.json`).
+    pub files: Map<str, str> = Map.new(),
+    /// When `true`, any file absent from `files` is treated as missing without
+    /// emitting [[StepKind.NeedsReadFile]]. When `false` (default), absent
+    /// files yield `NeedsReadFile` so the host can read them lazily.
+    pub files_complete: bool = false,
+    /// Current UTC time in Unix epoch milliseconds.
+    pub now_ms: i64 = 0,
+}
+
+/// Payload-free result of advancing [[ResolveSession]].
+@derive(Copy, Eq, Show)
+pub enum StepKind {
+    Resolved,
+    Unconfigured,
+    NeedsHttp,
+    NeedsProcess,
+    NeedsReadFile,
+    NeedsWriteFile,
+    Failed,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ResolveMode {
+    None,
+    Profile,
+    AmbientRole,
+}
+
+@derive(Copy, Eq, Show)
+priv enum WaitKind {
+    Idle,
+    Done,
+    Process,
+    WebIdentityTokenFile,
+    WebIdentityHttp,
+    ContainerTokenFile,
+    ContainerHttp,
+    ImdsToken,
+    ImdsRoleName,
+    ImdsRoleCreds,
+    SsoCacheFile,
+    SsoOidcRefresh,
+    SsoCacheWrite,
+    SsoRoleCreds,
+    StsAssumeRole,
+}
+
+/// Pure credential resolution state machine. Drive it by calling `start` and
+/// looping on the returned [[StepKind]], calling `take_*` for the requested I/O
+/// and feeding the result back with `resume_*`.
+pub struct ResolveSession {
+    priv home_dir: str,
+    priv config_ini: Option<str>,
+    priv credentials_ini: Option<str>,
+    priv profiles: AwsProfileSet,
+    priv env: Map<str, str>,
+    priv saved: Option<SavedBedrockConnection>,
+    priv configured_profile: Option<str>,
+    priv files: Map<str, str>,
+    priv files_complete: bool,
+    priv now_ms: i64,
+
+    // Target mode override for `for_configured_profile`
+    priv direct_profile_only: bool,
+    priv direct_saved_region: Option<str>,
+    priv direct_source: str,
+
+    // Active resolution context
+    priv mode: ResolveMode,
+    priv wait: WaitKind,
+    priv step: StepKind,
+    priv target_method_id: str,
+    priv target_source: str,
+    priv target_region: str,
+    priv target_has_region: bool,
+    priv target_has_profile: bool,
+    priv cache_key: str,
+    priv profile_name: str,
+    priv profile_meta: ProfileMeta,
+    priv plan: ProfilePlan,
+    priv chain_idx: u64,
+    priv current_creds: Credentials,
+
+    // Ambient role iteration
+    priv ambient_sources: Vec<AmbientRoleSource>,
+    priv ambient_idx: u64,
+    priv ambient_failures: Vec<str>,
+
+    // Per-provider transient state (secrets wrapped in std.Redacted<str>)
+    priv wi_role_arn: str,
+    priv wi_session_name: Option<str>,
+    priv wi_endpoint_override: Option<str>,
+    priv wi_token: std.Redacted<str>,
+    priv container_uri: str,
+    priv container_token: std.Redacted<str>,
+    priv container_has_token: bool,
+    priv imds_endpoint: str,
+    priv imds_token: std.Redacted<str>,
+    priv imds_role_name: str,
+    priv imds_refreshed_401: bool,
+    priv attempt: u64,
+    priv sso_path: str,
+    priv sso_token: CachedSsoToken,
+    priv sso_token_was_expired: bool,
+
+    // Outbox / terminal state
+    priv pending_http: HttpRequest,
+    priv pending_process: ProcessRequest,
+    priv pending_read: FileReadRequest,
+    priv pending_write: FileWriteRequest,
+    priv resolved: BedrockAuthConfig,
+    priv has_resolved: bool,
+    priv error_msg: str,
+}
+
+pub impl std.Show for ResolveSession {
+    fn show(s: ResolveSession, mut out: str) {
+        out.push("ResolveSession { step: ")
+        std.Show.show(s.step, mut out)
+        out.push(", mode: ")
+        std.Show.show(s.mode, mut out)
+        out.push(", wait: ")
+        std.Show.show(s.wait, mut out)
+        out.push(" }")
+    }
+}
+
+priv fn empty_profile_meta() -> ProfileMeta {
+    ProfileMeta {
+        has_static_keys: false,
+        has_credential_process: false,
+        is_sso: false,
+        has_delegated_source: false,
+        has_any_source: false,
+    }
+}
+
+pub fn ResolveSession.new(move input: ResolveInput) -> ResolveSession {
+    let profiles = parse_aws_config(input.config_ini, input.credentials_ini)
+    let cfg_prof = trim_opt(input.configured_profile)
+    ResolveSession {
+        home_dir: input.home_dir,
+        config_ini: input.config_ini,
+        credentials_ini: input.credentials_ini,
+        profiles: move profiles,
+        env: input.env,
+        saved: input.saved,
+        configured_profile: move cfg_prof,
+        files: input.files,
+        files_complete: input.files_complete,
+        now_ms: input.now_ms,
+        direct_profile_only: false,
+        direct_saved_region: .None,
+        direct_source: "",
+        mode: .None,
+        wait: .Idle,
+        step: .Unconfigured,
+        target_method_id: "",
+        target_source: "",
+        target_region: DEFAULT_REGION.clone(),
+        target_has_region: false,
+        target_has_profile: false,
+        cache_key: "",
+        profile_name: "",
+        profile_meta: empty_profile_meta(),
+        plan: ProfilePlan.empty(),
+        chain_idx: 0,
+        current_creds: Credentials.empty(),
+        ambient_sources: [],
+        ambient_idx: 0,
+        ambient_failures: [],
+        wi_role_arn: "",
+        wi_session_name: .None,
+        wi_endpoint_override: .None,
+        wi_token: std.Redacted.new(""),
+        container_uri: "",
+        container_token: std.Redacted.new(""),
+        container_has_token: false,
+        imds_endpoint: "",
+        imds_token: std.Redacted.new(""),
+        imds_role_name: "",
+        imds_refreshed_401: false,
+        attempt: 0,
+        sso_path: "",
+        sso_token: CachedSsoToken.empty(),
+        sso_token_was_expired: false,
+        pending_http: HttpRequest.empty(),
+        pending_process: ProcessRequest.empty(),
+        pending_read: FileReadRequest.empty(),
+        pending_write: FileWriteRequest.empty(),
+        resolved: BedrockAuthConfig.empty(),
+        has_resolved: false,
+        error_msg: "",
+    }
+}
+
+/// Creates a session dedicated to resolving a single workspace-configured
+/// profile (`providerOptions.bedrock.profile`), matching
+/// `auth.rs::resolve_configured_profile_auth`.
+pub fn ResolveSession.for_configured_profile(
+    move input: ResolveInput,
+    profile_name: str,
+    saved_region: Option<str>,
+    source: str,
+) -> ResolveSession {
+    let s = ResolveSession.new(move input)
+    s.direct_profile_only = true
+    s.configured_profile = trim_opt(.Some(profile_name.clone()))
+    s.direct_saved_region = trim_opt(saved_region)
+    s.direct_source = source.clone()
+    s
+}
+
+/// Zeroes all transient and pending secret buffers held by `s`.
+pub fn ResolveSession.wipe(mut s: ResolveSession) {
+    s.plan.static_creds.wipe()
+    s.current_creds.wipe()
+    wipe_redacted(mut s.wi_token)
+    wipe_redacted(mut s.container_token)
+    s.container_has_token = false
+    wipe_redacted(mut s.imds_token)
+    s.sso_token.wipe()
+    wipe_headers(mut s.pending_http.headers)
+    wipe_bytes(mut s.pending_http.body)
+    s.pending_process.command = ""
+    wipe_redacted(mut s.pending_write.content)
+    s.resolved.wipe()
+    s.has_resolved = false
+}
+
+priv fn wipe_transient(mut s: ResolveSession) {
+    s.plan.static_creds.wipe()
+    s.current_creds.wipe()
+    wipe_redacted(mut s.wi_token)
+    wipe_redacted(mut s.container_token)
+    s.container_has_token = false
+    wipe_redacted(mut s.imds_token)
+    s.sso_token.wipe()
+    wipe_headers(mut s.pending_http.headers)
+    wipe_bytes(mut s.pending_http.body)
+    s.pending_process.command = ""
+    wipe_redacted(mut s.pending_write.content)
+}
+
+pub fn ResolveSession.take_resolved(mut s: ResolveSession) -> BedrockAuthConfig fails { AuthError } {
+    if !s.has_resolved || !(s.step is .Resolved) {
+        fail auth_err("ResolveSession does not hold resolved credentials")
+    }
+    s.has_resolved = false
+    std.mem.replace(mut s.resolved, BedrockAuthConfig.empty())
+}
+
+pub fn ResolveSession.take_http(mut s: ResolveSession) -> HttpRequest fails { AuthError } {
+    if !(s.step is .NeedsHttp) {
+        fail auth_err("ResolveSession is not waiting on an HTTP request")
+    }
+    std.mem.replace(mut s.pending_http, HttpRequest.empty())
+}
+
+pub fn ResolveSession.take_process(mut s: ResolveSession) -> ProcessRequest fails { AuthError } {
+    if !(s.step is .NeedsProcess) {
+        fail auth_err("ResolveSession is not waiting on a subprocess")
+    }
+    std.mem.replace(mut s.pending_process, ProcessRequest.empty())
+}
+
+pub fn ResolveSession.take_read_file(mut s: ResolveSession) -> FileReadRequest fails { AuthError } {
+    if !(s.step is .NeedsReadFile) {
+        fail auth_err("ResolveSession is not waiting on a file read")
+    }
+    std.mem.replace(mut s.pending_read, FileReadRequest.empty())
+}
+
+pub fn ResolveSession.take_write_file(mut s: ResolveSession) -> FileWriteRequest fails { AuthError } {
+    if !(s.step is .NeedsWriteFile) {
+        fail auth_err("ResolveSession is not waiting on a file write")
+    }
+    std.mem.replace(mut s.pending_write, FileWriteRequest.empty())
+}
+
+pub fn ResolveSession.error(s: ResolveSession) -> AuthError {
+    auth_err(s.error_msg)
+}
+
+pub fn ResolveSession.step_kind(s: ResolveSession) -> StepKind {
+    s.step
+}
+
+// ---------------------------------------------------------------------------
+// Internal transitions
+// ---------------------------------------------------------------------------
+
+priv fn finish_resolved(mut s: ResolveSession, move cfg: BedrockAuthConfig) -> StepKind {
+    if !s.direct_profile_only {
+        if s.configured_profile is .Some(prof) {
+            apply_configured_bedrock_profile(s.profiles, prof, mut cfg)
+        }
+    }
+    wipe_transient(mut s)
+    s.resolved = move cfg
+    s.has_resolved = true
+    s.wait = .Done
+    s.step = .Resolved
+    .Resolved
+}
+
+priv fn finish_unconfigured(mut s: ResolveSession) -> StepKind {
+    wipe_transient(mut s)
+    s.wait = .Done
+    s.step = .Unconfigured
+    .Unconfigured
+}
+
+priv fn finish_failed(mut s: ResolveSession, msg: str) -> StepKind {
+    // Scrub any active transient secrets as defense-in-depth before wiping.
+    let safe = msg.clone()
+    if s.container_has_token {
+        safe = scrub_secret(safe, s.container_token.expose())
+    }
+    let imds_t: view str = s.imds_token.expose()
+    if !imds_t.is_empty() {
+        safe = scrub_secret(safe, imds_t)
+    }
+    let wi_t: view str = s.wi_token.expose()
+    if !wi_t.is_empty() {
+        safe = scrub_secret(safe, wi_t)
+    }
+    let sso_at: view str = s.sso_token.access_token.expose()
+    if !sso_at.is_empty() {
+        safe = scrub_secret(safe, sso_at)
+    }
+    if s.sso_token.has_client_secret {
+        safe = scrub_secret(safe, s.sso_token.client_secret.expose())
+    }
+    if s.sso_token.has_refresh_token {
+        safe = scrub_secret(safe, s.sso_token.refresh_token.expose())
+    }
+    let cur_sk: view str = s.current_creds.secret_access_key.expose()
+    if !cur_sk.is_empty() {
+        safe = scrub_secret(safe, cur_sk)
+    }
+    if s.current_creds.has_session_token {
+        safe = scrub_secret(safe, s.current_creds.session_token.expose())
+    }
+    wipe_transient(mut s)
+    s.error_msg = move safe
+    s.wait = .Done
+    s.step = .Failed
+    .Failed
+}
+
+priv fn emit_http(mut s: ResolveSession, wait: WaitKind, move req: HttpRequest) -> StepKind {
+    s.wait = wait
+    s.pending_http = move req
+    s.step = .NeedsHttp
+    .NeedsHttp
+}
+
+priv fn emit_process(mut s: ResolveSession, move req: ProcessRequest) -> StepKind {
+    s.wait = .Process
+    s.pending_process = move req
+    s.step = .NeedsProcess
+    .NeedsProcess
+}
+
+priv fn emit_read_file(mut s: ResolveSession, wait: WaitKind, path: str) -> StepKind {
+    s.wait = wait
+    s.pending_read = FileReadRequest { path: path.clone(), sensitive: true }
+    s.step = .NeedsReadFile
+    .NeedsReadFile
+}
+
+priv fn emit_write_file(mut s: ResolveSession, path: str, content: str) -> StepKind {
+    s.wait = .SsoCacheWrite
+    s.pending_write = FileWriteRequest {
+        path: path.clone(),
+        content: std.Redacted.new(content.clone()),
+        mode: 384,
+    }
+    s.step = .NeedsWriteFile
+    .NeedsWriteFile
+}
+
+priv fn is_retryable_status(status: u16) -> bool {
+    status >= 500 || status == 429
+}
+
+priv fn http_status_error(prefix: str, resp: HttpResponse, scrub: str) -> str {
+    let st_s = ""
+    std.text.push_u64(mut st_s, resp.status.to_u64())
+    let snippet = match (try std.bytes.to_str(resp.body.view_of())) {
+        .Ok(txt) => safe_snippet(scrub_secret(txt, scrub), MAX_ERROR_SNIPPET_CHARS)
+        .Err(_) => ""
+    }
+    if snippet.is_empty() {
+        "${prefix}HTTP ${st_s}"
+    } else {
+        "${prefix}HTTP ${st_s}: ${snippet}"
+    }
+}
+
+/// Handles a provider-level failure: for a profile, fails immediately (no
+/// fallback!); for the ambient role chain, records the error and advances to
+/// the next advertised ambient source.
+priv fn fail_current(mut s: ResolveSession, detail: str, mut cache: CredentialCache) -> StepKind {
+    match s.mode {
+        .Profile | .None => {
+            let err = format_profile_error(s.profile_name, s.profile_meta, detail)
+            finish_failed(mut s, err.message)
+        }
+        .AmbientRole => {
+            let label = if s.ambient_idx < s.ambient_sources.len() {
+                ambient_source_label(s.ambient_sources[s.ambient_idx])
+            } else {
+                "ambient role"
+            }
+            s.ambient_failures.push("${label}: ${detail}")
+            s.ambient_idx += 1
+            start_next_ambient(mut s, mut cache)
+        }
+    }
+}
+
+priv fn start_next_ambient(mut s: ResolveSession, mut cache: CredentialCache) -> StepKind {
+    loop {
+        if s.ambient_idx >= s.ambient_sources.len() {
+            let joined = std.text.join(s.ambient_failures, "; ")
+            return finish_failed(
+                mut s,
+                "the AWS default credential chain could not resolve role credentials: ${joined}",
+            )
+        }
+        let src = s.ambient_sources[s.ambient_idx]
+        let res = match src {
+            .WebIdentity => begin_env_web_identity(mut s)
+            .Container => begin_container(mut s)
+            .Imds => begin_imds(mut s)
+        }
+        match res {
+            .Ok(step) => return step
+            .Err(err) => {
+                s.ambient_failures.push("${ambient_source_label(src)}: ${err.message}")
+                s.ambient_idx += 1
+            }
+        }
+    }
+}
+
+priv fn on_base_credentials_ready(
+    mut s: ResolveSession,
+    move creds: Credentials,
+    mut cache: CredentialCache,
+) -> StepKind {
+    if creds.has_expiry && creds.expires_at_ms <= s.now_ms {
+        creds.wipe()
+        return fail_current(mut s, "the credential source returned already-expired credentials", mut cache)
+    }
+    s.current_creds.wipe()
+    s.current_creds = move creds
+    if s.mode is .Profile && s.chain_idx < s.plan.chain.len() {
+        return advance_assume_role(mut s, mut cache)
+    }
+    finalize_credentials(mut s, mut cache)
+}
+
+priv fn advance_assume_role(mut s: ResolveSession, mut cache: CredentialCache) -> StepKind {
+    let step_idx = s.chain_idx
+    let sts_region = match s.plan.chain[step_idx].aws_region {
+        .Some(r) => r.clone()
+        .None => s.target_region.clone()
+    }
+    let req_res = try build_assume_role_request(
+        s.current_creds,
+        s.plan.chain[step_idx],
+        sts_region,
+        s.env,
+        s.now_ms,
+    )
+    match req_res {
+        .Ok(req) => emit_http(mut s, .StsAssumeRole, move req)
+        .Err(err) => fail_current(mut s, err.message, mut cache)
+    }
+}
+
+priv fn finalize_credentials(mut s: ResolveSession, mut cache: CredentialCache) -> StepKind {
+    let creds = std.mem.replace(mut s.current_creds, Credentials.empty())
+    let cached_res = try cache.cache_credentials(s.cache_key, move creds, s.now_ms)
+    let final_creds = match cached_res {
+        .Ok(c) => move c
+        .Err(err) => return fail_current(mut s, err.message, mut cache)
+    }
+    let cfg = BedrockAuthConfig.sigv4(
+        s.target_method_id,
+        s.target_source,
+        s.target_region,
+        AuthMetaFlags { has_configured_region: s.target_has_region, has_configured_profile: s.target_has_profile },
+        move final_creds,
+    )
+    finish_resolved(mut s, move cfg)
+}
+
+// ---------------------------------------------------------------------------
+// Provider entry points (returning Result<StepKind, AuthError> for ambient loop)
+// ---------------------------------------------------------------------------
+
+priv fn snapshot_file(s: ResolveSession, path: str) -> Option<str> {
+    let .Some(v) = s.files.get_view(path) else { return .None }
+    .Some(v.to_owned())
+}
+
+priv fn begin_env_web_identity(mut s: ResolveSession) -> Result<StepKind, AuthError> {
+    let .Some(token_file) = env_trimmed(s.env, "AWS_WEB_IDENTITY_TOKEN_FILE") else {
+        return .Err(auth_err("AWS_WEB_IDENTITY_TOKEN_FILE is not set"))
+    }
+    let .Some(role_arn) = env_trimmed(s.env, "AWS_ROLE_ARN") else {
+        return .Err(auth_err("AWS_WEB_IDENTITY_TOKEN_FILE is set but AWS_ROLE_ARN is not"))
+    }
+    let session_name = env_trimmed(s.env, "AWS_ROLE_SESSION_NAME")
+    begin_web_identity(mut s, role_arn, token_file, session_name, .None)
+}
+
+priv fn begin_web_identity(
+    mut s: ResolveSession,
+    role_arn: str,
+    token_file: str,
+    session_name: Option<str>,
+    endpoint_override: Option<str>,
+) -> Result<StepKind, AuthError> {
+    s.wi_role_arn = role_arn.clone()
+    s.wi_session_name = session_name.clone()
+    s.wi_endpoint_override = endpoint_override.clone()
+    if snapshot_file(s, token_file) is .Some(content) {
+        return begin_web_identity_with_token(mut s, content)
+    }
+    if s.files_complete {
+        return .Err(auth_err("could not read web identity token file '${token_file}': not found"))
+    }
+    .Ok(emit_read_file(mut s, .WebIdentityTokenFile, token_file))
+}
+
+priv fn begin_web_identity_with_token(mut s: ResolveSession, token_content: str) -> Result<StepKind, AuthError> {
+    let trimmed = token_content.trim()
+    wipe_redacted(mut s.wi_token)
+    s.wi_token = std.Redacted.new(trimmed.clone())
+    let req = try {
+        build_web_identity_request(
+            s.wi_role_arn,
+            trimmed,
+            s.wi_session_name,
+            s.target_region,
+            s.wi_endpoint_override,
+            s.env,
+            s.now_ms,
+        )?
+    } catch { AuthError { message } => return .Err(auth_err(message)) }
+    .Ok(emit_http(mut s, .WebIdentityHttp, move req))
+}
+
+priv fn begin_container(mut s: ResolveSession) -> Result<StepKind, AuthError> {
+    let uri = try { resolve_container_uri(s.env)? } catch {
+        AuthError { message } => return .Err(auth_err(message))
+    }
+    s.container_uri = move uri
+    wipe_redacted(mut s.container_token)
+    s.container_has_token = false
+    s.attempt = 0
+
+    if env_trimmed(s.env, "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE") is .Some(path) {
+        if snapshot_file(s, path) is .Some(content) {
+            return begin_container_with_token(mut s, .Some(content))
+        }
+        if s.files_complete {
+            return .Err(auth_err("could not read AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE '${path}': not found"))
+        }
+        return .Ok(emit_read_file(mut s, .ContainerTokenFile, path))
+    }
+    let inline_tok = env_trimmed(s.env, "AWS_CONTAINER_AUTHORIZATION_TOKEN")
+    begin_container_with_token(mut s, inline_tok)
+}
+
+priv fn begin_container_with_token(mut s: ResolveSession, token: Option<str>) -> Result<StepKind, AuthError> {
+    wipe_redacted(mut s.container_token)
+    s.container_has_token = false
+    if trim_opt(token) is .Some(t) {
+        s.container_token = std.Redacted.new(move t)
+        s.container_has_token = true
+    }
+    let tok_opt: Option<str> = if s.container_has_token {
+        .Some(s.container_token.expose().to_owned())
+    } else {
+        .None
+    }
+    let req = try { build_container_request(s.container_uri, tok_opt, s.attempt)? } catch {
+        AuthError { message } => return .Err(auth_err(message))
+    }
+    .Ok(emit_http(mut s, .ContainerHttp, move req))
+}
+
+priv fn begin_imds(mut s: ResolveSession) -> Result<StepKind, AuthError> {
+    let ep = try { resolve_imds_endpoint(s.env)? } catch {
+        AuthError { message } => return .Err(auth_err(message))
+    }
+    s.imds_endpoint = move ep
+    wipe_redacted(mut s.imds_token)
+    s.imds_role_name = ""
+    s.imds_refreshed_401 = false
+    s.attempt = 0
+    let req = build_imds_token_request(s.imds_endpoint, 0)
+    .Ok(emit_http(mut s, .ImdsToken, move req))
+}
+
+priv fn begin_sso(mut s: ResolveSession, mut cache: CredentialCache) -> StepKind {
+    let identifier = match s.plan.sso_session_name {
+        .Some(sn) => sn.clone()
+        .None => s.plan.sso_start_url.clone()
+    }
+    let path = sso_cache_path(s.home_dir, identifier)
+    s.sso_path = path.clone()
+    s.sso_token.wipe()
+    s.sso_token_was_expired = false
+    if snapshot_file(s, path) is .Some(content) {
+        return handle_sso_cache_content(mut s, content, mut cache)
+    }
+    if s.files_complete {
+        return fail_current(mut s, "cached SSO token not found at '${path}'", mut cache)
+    }
+    emit_read_file(mut s, .SsoCacheFile, path)
+}
+
+priv fn handle_sso_cache_content(mut s: ResolveSession, content: str, mut cache: CredentialCache) -> StepKind {
+    let tok = match (try parse_sso_cached_token(content)) {
+        .Ok(t) => move t
+        .Err(err) => return fail_current(mut s, err.message, mut cache)
+    }
+    let is_session = s.plan.sso_session_name.is_some()
+    let expired = tok.expires_at_ms <= s.now_ms
+    let expires_soon = tok.expires_at_ms - SSO_TOKEN_REFRESH_BUFFER_MS <= s.now_ms
+    let refreshable = is_session && tok.can_refresh(s.now_ms)
+    s.sso_token.wipe()
+    s.sso_token = move tok
+    s.sso_token_was_expired = expired
+
+    if expired && !refreshable {
+        return fail_current(mut s, "cached SSO token is expired and cannot be refreshed", mut cache)
+    }
+    if expires_soon && refreshable {
+        let req_res = try build_sso_oidc_refresh_request(
+            s.plan.sso_region,
+            s.plan.sso_oidc_endpoint_url,
+            s.sso_token,
+        )
+        return match req_res {
+            .Ok(req) => emit_http(mut s, .SsoOidcRefresh, move req)
+            .Err(err) => fail_current(mut s, err.message, mut cache)
+        }
+    }
+    send_sso_get_role_credentials(mut s, mut cache)
+}
+
+priv fn send_sso_get_role_credentials(mut s: ResolveSession, mut cache: CredentialCache) -> StepKind {
+    let req_res = try build_sso_role_credentials_request(
+        s.plan.sso_region,
+        s.plan.sso_endpoint_url,
+        s.plan.sso_account_id,
+        s.plan.sso_role_name,
+        s.sso_token.access_token,
+    )
+    match req_res {
+        .Ok(req) => emit_http(mut s, .SsoRoleCreds, move req)
+        .Err(err) => fail_current(mut s, err.message, mut cache)
+    }
+}
+
+priv struct ProfileTarget {
+    profile_name: str,
+    method_id: str,
+    source: str,
+    aws_region: str,
+    flags: AuthMetaFlags,
+}
+
+priv fn start_profile_resolution(
+    mut s: ResolveSession,
+    target: ProfileTarget,
+    mut cache: CredentialCache,
+) -> StepKind {
+    let meta = s.profiles.profile_meta(target.profile_name)
+    let key = profile_cache_key(
+        s.home_dir,
+        target.profile_name,
+        target.aws_region,
+        s.config_ini,
+        s.credentials_ini,
+    )
+    if cache.get(key, s.now_ms) is .Some(hit) {
+        let cfg = BedrockAuthConfig.sigv4(
+            target.method_id,
+            target.source,
+            target.aws_region,
+            target.flags,
+            move hit,
+        )
+        return finish_resolved(mut s, move cfg)
+    }
+    let plan = match (try build_profile_plan(s.profiles, target.profile_name)) {
+        .Ok(p) => move p
+        .Err(err) => {
+            let formatted = format_profile_error(target.profile_name, meta, err.message)
+            return finish_failed(mut s, formatted.message)
+        }
+    }
+    s.mode = .Profile
+    s.target_method_id = target.method_id.clone()
+    s.target_source = target.source.clone()
+    s.target_region = target.aws_region.clone()
+    s.target_has_region = target.flags.has_configured_region
+    s.target_has_profile = target.flags.has_configured_profile
+    s.cache_key = move key
+    s.profile_name = target.profile_name.clone()
+    s.profile_meta = meta
+    s.plan = move plan
+    s.chain_idx = 0
+
+    match s.plan.base_kind {
+        .StaticKeys => {
+            let creds = std.mem.replace(mut s.plan.static_creds, Credentials.empty())
+            on_base_credentials_ready(mut s, move creds, mut cache)
+        }
+        .CredentialProcess => {
+            let cmd = s.plan.process_command.clone()
+            emit_process(mut s, ProcessRequest { command: move cmd, timeout_ms: PROFILE_RESOLUTION_TIMEOUT_MS })
+        }
+        .NamedSource => {
+            match s.plan.named_source {
+                .Environment => {
+                    let ak = env_trimmed(s.env, "AWS_ACCESS_KEY_ID")
+                    let sk = env_trimmed(s.env, "AWS_SECRET_ACCESS_KEY")
+                    let st = env_trimmed(s.env, "AWS_SESSION_TOKEN")
+                    if ak is .Some(ak_v) {
+                        if sk is .Some(sk_v) {
+                            return on_base_credentials_ready(mut s, Credentials.from_parts(ak_v, sk_v, st, .None), mut cache)
+                        }
+                    }
+                    fail_current(mut s, "credential_source=Environment requires AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY", mut cache)
+                }
+                .EcsContainer => {
+                    match begin_container(mut s) {
+                        .Ok(st) => st
+                        .Err(err) => fail_current(mut s, err.message, mut cache)
+                    }
+                }
+                .Ec2InstanceMetadata => {
+                    match begin_imds(mut s) {
+                        .Ok(st) => st
+                        .Err(err) => fail_current(mut s, err.message, mut cache)
+                    }
+                }
+            }
+        }
+        .WebIdentity => {
+            let role_arn = s.plan.web_identity_role_arn.clone()
+            let token_file = s.plan.web_identity_token_file.clone()
+            let sn = s.plan.web_identity_session_name.clone()
+            let ep = s.plan.web_identity_endpoint_url.clone()
+            match begin_web_identity(mut s, role_arn, token_file, sn, ep) {
+                .Ok(st) => st
+                .Err(err) => fail_current(mut s, err.message, mut cache)
+            }
+        }
+        .Sso => begin_sso(mut s, mut cache)
+    }
+}
+
+priv fn start_configured_profile(
+    mut s: ResolveSession,
+    profile_name: str,
+    saved_region: Option<str>,
+    source: str,
+    mut cache: CredentialCache,
+) -> StepKind {
+    if !s.profiles.has_profile(profile_name) {
+        return finish_failed(
+            mut s,
+            "AWS profile '${profile_name}' (providerOptions.bedrock.profile) was not found in ~/.aws/config or ~/.aws/credentials.",
+        )
+    }
+    let ambient_region = resolve_ambient_region(s.env)
+    let ini_region = s.profiles.profile_region(profile_name)
+    let has_reg = saved_region.is_some() || ambient_region.is_some() || ini_region.is_some()
+    let reg = first_region(saved_region, ambient_region, ini_region)
+    start_profile_resolution(mut s, ProfileTarget { profile_name: profile_name.clone(), method_id: "aws_profile", source: source.clone(), aws_region: reg, flags: AuthMetaFlags { has_configured_region: has_reg, has_configured_profile: true } }, mut cache)
+}
+
+priv fn start_ambient_role_resolution(
+    mut s: ResolveSession,
+    source: str,
+    aws_region: str,
+    has_configured_region: bool,
+    mut cache: CredentialCache,
+) -> Option<StepKind> {
+    let sources = ambient_role_sources(s.env)
+    if sources.is_empty() { return .None }
+    let key = ambient_role_cache_key(s.env, aws_region)
+    if cache.get(key, s.now_ms) is .Some(hit) {
+        let cfg = BedrockAuthConfig.sigv4("aws_default", source, aws_region, AuthMetaFlags { has_configured_region: has_configured_region, has_configured_profile: false }, move hit)
+        return .Some(finish_resolved(mut s, move cfg))
+    }
+    s.mode = .AmbientRole
+    s.target_method_id = "aws_default"
+    s.target_source = source.clone()
+    s.target_region = aws_region.clone()
+    s.target_has_region = has_configured_region
+    s.target_has_profile = false
+    s.cache_key = move key
+    s.ambient_sources = move sources
+    s.ambient_idx = 0
+    s.ambient_failures = []
+    .Some(start_next_ambient(mut s, mut cache))
+}
+
+priv fn resolve_ambient_region(env: Map<str, str>) -> Option<str> {
+    if env_trimmed(env, "AWS_REGION") is .Some(r) { return .Some(move r) }
+    env_trimmed(env, "AWS_DEFAULT_REGION")
+}
+
+priv fn first_region(a: Option<str>, b: Option<str>, c: Option<str>) -> str {
+    if a is .Some(v) { return v.clone() }
+    if b is .Some(v) { return v.clone() }
+    if c is .Some(v) { return v.clone() }
+    DEFAULT_REGION.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Public state machine driver API
+// ---------------------------------------------------------------------------
+
+/// Starts credential resolution against `cache`.
+pub fn ResolveSession.start(mut s: ResolveSession, mut cache: CredentialCache) -> StepKind {
+    if s.direct_profile_only {
+        let .Some(prof) = s.configured_profile.clone() else {
+            return finish_failed(mut s, "configured AWS profile name is empty")
+        }
+        return start_configured_profile(mut s, prof, s.direct_saved_region.clone(), s.direct_source.clone(), mut cache)
+    }
+
+    let ambient_region = resolve_ambient_region(s.env)
+
+    // 1. Saved connection store takes precedence.
+    if s.saved is .Some(conn) {
+        let method_opt: Option<str> = match trim_opt(conn.method_id) {
+            .Some(m) => .Some(move m)
+            .None => if conn.is_api_key_mode { .Some("api_key") } else { .None }
+        }
+        if method_opt is .Some(method_id) {
+            let explicit_region = map_trimmed(conn.values, "region")
+            let has_reg = explicit_region.is_some() || ambient_region.is_some()
+            if method_id == "api_key" {
+                let tok_opt: Option<str> = match map_trimmed(conn.values, "apiKey") {
+                    .Some(t) => .Some(move t)
+                    .None => match conn.api_key {
+                        .Some(rk) => {
+                            let tv: view str = rk.expose().trim_view()
+                            if tv.is_empty() { .None } else { .Some(tv.to_owned()) }
+                        }
+                        .None => .None
+                    }
+                }
+                if tok_opt is .Some(token) {
+                    let reg = first_region(explicit_region, ambient_region, .None)
+                    return finish_resolved(mut s, BedrockAuthConfig.bearer("api_key", "saved", reg, AuthMetaFlags { has_configured_region: has_reg, has_configured_profile: false }, token))
+                }
+            } else if method_id == "aws_keys" {
+                if map_trimmed(conn.values, "accessKeyId") is .Some(ak) {
+                    if map_trimmed(conn.values, "secretAccessKey") is .Some(sk) {
+                        let st = map_trimmed(conn.values, "sessionToken")
+                        let reg = first_region(explicit_region, ambient_region, .None)
+                        return finish_resolved(
+                            mut s,
+                            BedrockAuthConfig.sigv4("aws_keys", "saved", reg, AuthMetaFlags { has_configured_region: has_reg, has_configured_profile: false }, Credentials.from_parts(ak, sk, st, .None)),
+                        )
+                    }
+                }
+            } else if method_id == "aws_profile" {
+                if map_trimmed(conn.values, "profile") is .Some(prof_name) {
+                    if !s.profiles.has_profile(prof_name) {
+                        return finish_failed(
+                            mut s,
+                            "AWS profile '${prof_name}' was not found in ~/.aws/config or ~/.aws/credentials.",
+                        )
+                    }
+                    let ini_reg = s.profiles.profile_region(prof_name)
+                    let reg = first_region(explicit_region, ini_reg, ambient_region)
+                    let has_r = explicit_region.is_some() || ini_reg.is_some() || ambient_region.is_some()
+                    return start_profile_resolution(mut s, ProfileTarget { profile_name: prof_name, method_id: "aws_profile", source: "saved", aws_region: reg, flags: AuthMetaFlags { has_configured_region: has_r, has_configured_profile: true } }, mut cache)
+                }
+            } else if method_id == "aws_default" {
+                if s.configured_profile.clone() is .Some(prof_name) {
+                    return start_configured_profile(mut s, prof_name, explicit_region, "saved", mut cache)
+                }
+                if env_trimmed(s.env, "AWS_ACCESS_KEY_ID") is .Some(ak) {
+                    if env_trimmed(s.env, "AWS_SECRET_ACCESS_KEY") is .Some(sk) {
+                        let st = env_trimmed(s.env, "AWS_SESSION_TOKEN")
+                        let reg = first_region(explicit_region, ambient_region, .None)
+                        return finish_resolved(
+                            mut s,
+                            BedrockAuthConfig.sigv4("aws_default", "saved", reg, AuthMetaFlags { has_configured_region: has_reg, has_configured_profile: false }, Credentials.from_parts(ak, sk, st, .None)),
+                        )
+                    }
+                }
+                if env_trimmed(s.env, "AWS_PROFILE") is .Some(prof_name) {
+                    if !s.profiles.has_profile(prof_name) {
+                        return finish_failed(
+                            mut s,
+                            "AWS_PROFILE is set to '${prof_name}', but that profile was not found in ~/.aws/config or ~/.aws/credentials.",
+                        )
+                    }
+                    let ini_reg = s.profiles.profile_region(prof_name)
+                    let reg = first_region(explicit_region, ambient_region, ini_reg)
+                    return start_profile_resolution(mut s, ProfileTarget { profile_name: prof_name, method_id: "aws_default", source: "saved", aws_region: reg, flags: AuthMetaFlags { has_configured_region: has_reg || ini_reg.is_some(), has_configured_profile: true } }, mut cache)
+                }
+                if s.profiles.has_profile("default") && s.profiles.profile_meta("default").has_any_source {
+                    let ini_reg = s.profiles.profile_region("default")
+                    let reg = first_region(explicit_region, ambient_region, ini_reg)
+                    let has_r = explicit_region.is_some() || ambient_region.is_some() || ini_reg.is_some()
+                    return start_profile_resolution(mut s, ProfileTarget { profile_name: "default", method_id: "aws_default", source: "saved", aws_region: reg, flags: AuthMetaFlags { has_configured_region: has_r, has_configured_profile: false } }, mut cache)
+                }
+                let reg = first_region(explicit_region, ambient_region, .None)
+                if start_ambient_role_resolution(mut s, "saved", reg, has_reg, mut cache) is .Some(st) {
+                    return st
+                }
+            }
+        }
+    }
+
+    // 2. Ambient environment + ~/.aws.
+    if env_trimmed(s.env, "AWS_BEARER_TOKEN_BEDROCK") is .Some(bearer) {
+        let reg = first_region(ambient_region, .None, .None)
+        return finish_resolved(mut s, BedrockAuthConfig.bearer("api_key", "env", reg, AuthMetaFlags { has_configured_region: ambient_region.is_some(), has_configured_profile: false }, bearer))
+    }
+
+    if env_trimmed(s.env, "AWS_ACCESS_KEY_ID") is .Some(ak) {
+        if env_trimmed(s.env, "AWS_SECRET_ACCESS_KEY") is .Some(sk) {
+            let st = env_trimmed(s.env, "AWS_SESSION_TOKEN")
+            let reg = first_region(ambient_region, .None, .None)
+            return finish_resolved(
+                mut s,
+                BedrockAuthConfig.sigv4("aws_keys", "env", reg, AuthMetaFlags { has_configured_region: ambient_region.is_some(), has_configured_profile: false }, Credentials.from_parts(ak, sk, st, .None)),
+            )
+        }
+    }
+
+    if env_trimmed(s.env, "AWS_PROFILE") is .Some(prof_name) {
+        if !s.profiles.has_profile(prof_name) {
+            return finish_failed(
+                mut s,
+                "AWS_PROFILE is set to '${prof_name}', but that profile was not found in ~/.aws/config or ~/.aws/credentials.",
+            )
+        }
+        let ini_reg = s.profiles.profile_region(prof_name)
+        let has_r = ambient_region.is_some() || ini_reg.is_some()
+        let reg = first_region(ambient_region, ini_reg, .None)
+        return start_profile_resolution(mut s, ProfileTarget { profile_name: prof_name, method_id: "aws_profile", source: "env", aws_region: reg, flags: AuthMetaFlags { has_configured_region: has_r, has_configured_profile: true } }, mut cache)
+    }
+
+    if s.configured_profile.clone() is .Some(prof_name) {
+        return start_configured_profile(mut s, prof_name, .None, "config", mut cache)
+    }
+
+    if s.profiles.has_profile("default") && s.profiles.profile_meta("default").has_any_source {
+        let ini_reg = s.profiles.profile_region("default")
+        let has_r = ambient_region.is_some() || ini_reg.is_some()
+        let reg = first_region(ambient_region, ini_reg, .None)
+        return start_profile_resolution(mut s, ProfileTarget { profile_name: "default", method_id: "aws_default", source: "env", aws_region: reg, flags: AuthMetaFlags { has_configured_region: has_r, has_configured_profile: false } }, mut cache)
+    }
+
+    // 3. Ambient role credentials (web identity, container, IMDS).
+    let has_r = ambient_region.is_some()
+    let reg = first_region(ambient_region, .None, .None)
+    if start_ambient_role_resolution(mut s, "env", reg, has_r, mut cache) is .Some(st) {
+        return st
+    }
+
+    finish_unconfigured(mut s)
+}
+
+/// Resumes resolution with an HTTP response after [[StepKind.NeedsHttp]].
+pub fn ResolveSession.resume_http(mut s: ResolveSession, resp: HttpResponse, mut cache: CredentialCache) -> StepKind {
+    match s.wait {
+        .WebIdentityHttp => {
+            let parsed = try parse_sts_response(resp, "AssumeRoleWithWebIdentityResponse", "AssumeRoleWithWebIdentityResult")
+            match parsed {
+                .Ok(creds) => {
+                    wipe_redacted(mut s.wi_token)
+                    on_base_credentials_ready(mut s, move creds, mut cache)
+                }
+                .Err(err) => {
+                    let tok_copy = s.wi_token.expose().to_owned()
+                    let scrubbed = scrub_secret(err.message, tok_copy)
+                    std.text.zeroize(mut tok_copy)
+                    wipe_redacted(mut s.wi_token)
+                    fail_current(mut s, scrubbed, mut cache)
+                }
+            }
+        }
+        .ContainerHttp => {
+            let tok_scrub: view str = s.container_token.expose()
+            if resp.status < 200 || resp.status >= 300 {
+                let msg = http_status_error("", resp, tok_scrub)
+                if is_retryable_status(resp.status) && s.attempt + 1 < CONTAINER_MAX_ATTEMPTS {
+                    s.attempt += 1
+                    let tok_opt: Option<str> = if s.container_has_token { .Some(tok_scrub.to_owned()) } else { .None }
+                    return match (try build_container_request(s.container_uri, tok_opt, s.attempt)) {
+                        .Ok(req) => emit_http(mut s, .ContainerHttp, move req)
+                        .Err(err) => fail_current(mut s, err.message, mut cache)
+                    }
+                }
+                return fail_current(mut s, msg, mut cache)
+            }
+            let body_str = match (try std.bytes.to_str(resp.body.view_of())) {
+                .Ok(t) => move t
+                .Err(_) => return fail_current(mut s, "credentials endpoint returned invalid UTF-8", mut cache)
+            }
+            match (try parse_container_credentials(body_str)) {
+                .Ok(creds) => on_base_credentials_ready(mut s, move creds, mut cache)
+                .Err(err) => fail_current(mut s, err.message, mut cache)
+            }
+        }
+        .ImdsToken => {
+            if resp.status < 200 || resp.status >= 300 {
+                let msg = http_status_error("IMDSv2 token request failed: ", resp, "")
+                if is_retryable_status(resp.status) && s.attempt + 1 < CONTAINER_MAX_ATTEMPTS {
+                    s.attempt += 1
+                    let req = build_imds_token_request(s.imds_endpoint, s.attempt)
+                    return emit_http(mut s, .ImdsToken, move req)
+                }
+                return fail_current(mut s, msg, mut cache)
+            }
+            let raw_tok = match (try std.bytes.to_str(resp.body.view_of())) {
+                .Ok(t) => move t
+                .Err(_) => return fail_current(mut s, "IMDSv2 token response was not valid UTF-8", mut cache)
+            }
+            let tok = raw_tok.trim()
+            if tok.is_empty() || !is_valid_header_value(tok) {
+                return fail_current(mut s, "IMDSv2 returned an empty or invalid session token", mut cache)
+            }
+            wipe_redacted(mut s.imds_token)
+            s.imds_token = std.Redacted.new(tok.clone())
+            s.attempt = 0
+            let req = build_imds_get_request(s.imds_endpoint, "/latest/meta-data/iam/security-credentials/", tok, 0)
+            emit_http(mut s, .ImdsRoleName, move req)
+        }
+        .ImdsRoleName => {
+            let tok_s = s.imds_token.expose().to_owned()
+            if resp.status == 401 && !s.imds_refreshed_401 {
+                s.imds_refreshed_401 = true
+                s.attempt = 0
+                return emit_http(mut s, .ImdsToken, build_imds_token_request(s.imds_endpoint, 0))
+            }
+            if resp.status < 200 || resp.status >= 300 {
+                let msg = http_status_error("IMDS role lookup failed: ", resp, tok_s)
+                if is_retryable_status(resp.status) && s.attempt + 1 < CONTAINER_MAX_ATTEMPTS {
+                    s.attempt += 1
+                    let req = build_imds_get_request(s.imds_endpoint, "/latest/meta-data/iam/security-credentials/", tok_s, s.attempt)
+                    return emit_http(mut s, .ImdsRoleName, move req)
+                }
+                return fail_current(mut s, msg, mut cache)
+            }
+            let body_str = match (try std.bytes.to_str(resp.body.view_of())) {
+                .Ok(t) => move t
+                .Err(_) => return fail_current(mut s, "IMDS role lookup returned invalid UTF-8", mut cache)
+            }
+            let role = match (try parse_imds_role_name(body_str)) {
+                .Ok(r) => move r
+                .Err(err) => return fail_current(mut s, err.message, mut cache)
+            }
+            s.imds_role_name = role.clone()
+            s.attempt = 0
+            let enc_role = uri_encode(role, true)
+            let req = build_imds_get_request(s.imds_endpoint, "/latest/meta-data/iam/security-credentials/${enc_role}", tok_s, 0)
+            emit_http(mut s, .ImdsRoleCreds, move req)
+        }
+        .ImdsRoleCreds => {
+            let tok_s = s.imds_token.expose().to_owned()
+            if resp.status == 401 && !s.imds_refreshed_401 {
+                s.imds_refreshed_401 = true
+                s.attempt = 0
+                return emit_http(mut s, .ImdsToken, build_imds_token_request(s.imds_endpoint, 0))
+            }
+            if resp.status < 200 || resp.status >= 300 {
+                let msg = http_status_error("IMDS credentials fetch failed: ", resp, tok_s)
+                if is_retryable_status(resp.status) && s.attempt + 1 < CONTAINER_MAX_ATTEMPTS {
+                    s.attempt += 1
+                    let enc_role = uri_encode(s.imds_role_name, true)
+                    let req = build_imds_get_request(s.imds_endpoint, "/latest/meta-data/iam/security-credentials/${enc_role}", tok_s, s.attempt)
+                    return emit_http(mut s, .ImdsRoleCreds, move req)
+                }
+                return fail_current(mut s, msg, mut cache)
+            }
+            let body_str = match (try std.bytes.to_str(resp.body.view_of())) {
+                .Ok(t) => move t
+                .Err(_) => return fail_current(mut s, "IMDS credentials response was not valid UTF-8", mut cache)
+            }
+            match (try parse_container_credentials(body_str)) {
+                .Ok(creds) => on_base_credentials_ready(mut s, move creds, mut cache)
+                .Err(err) => fail_current(mut s, err.message, mut cache)
+            }
+        }
+        .SsoOidcRefresh => {
+            let parsed = try parse_sso_oidc_refresh_response(
+                resp,
+                s.sso_token,
+                s.plan.sso_region,
+                s.plan.sso_start_url,
+                s.now_ms,
+            )
+            match parsed {
+                .Ok(updated) => {
+                    let encoded = match (try encode_sso_cached_token(updated)) {
+                        .Ok(txt) => move txt
+                        .Err(err) => return fail_current(mut s, err.message, mut cache)
+                    }
+                    s.sso_token.wipe()
+                    s.sso_token = move updated
+                    emit_write_file(mut s, s.sso_path.clone(), encoded)
+                }
+                .Err(err) => {
+                    if !s.sso_token_was_expired {
+                        // Matches aws-config: keep the still-valid cached token when proactive refresh fails.
+                        send_sso_get_role_credentials(mut s, mut cache)
+                    } else {
+                        fail_current(mut s, "SSO token refresh failed: ${err.message}", mut cache)
+                    }
+                }
+            }
+        }
+        .SsoRoleCreds => {
+            match (try parse_sso_role_credentials_response(resp)) {
+                .Ok(creds) => on_base_credentials_ready(mut s, move creds, mut cache)
+                .Err(err) => fail_current(mut s, err.message, mut cache)
+            }
+        }
+        .StsAssumeRole => {
+            match (try parse_sts_response(resp, "AssumeRoleResponse", "AssumeRoleResult")) {
+                .Ok(creds) => {
+                    if creds.has_expiry && creds.expires_at_ms <= s.now_ms {
+                        creds.wipe()
+                        return fail_current(mut s, "the credential source returned already-expired credentials", mut cache)
+                    }
+                    s.current_creds.wipe()
+                    s.current_creds = move creds
+                    s.chain_idx += 1
+                    if s.chain_idx < s.plan.chain.len() {
+                        advance_assume_role(mut s, mut cache)
+                    } else {
+                        finalize_credentials(mut s, mut cache)
+                    }
+                }
+                .Err(err) => fail_current(mut s, err.message, mut cache)
+            }
+        }
+        _ => finish_failed(mut s, "unexpected HTTP response for current ResolveSession state")
+    }
+}
+
+/// Resumes resolution when an HTTP transport error occurred (timeout, DNS, TLS,
+/// connection refused). `retryable` controls retry for container/IMDS endpoints.
+pub fn ResolveSession.resume_http_error(
+    mut s: ResolveSession,
+    message: str,
+    retryable: bool,
+    mut cache: CredentialCache,
+) -> StepKind {
+    match s.wait {
+        .ContainerHttp => {
+            if retryable && s.attempt + 1 < CONTAINER_MAX_ATTEMPTS {
+                s.attempt += 1
+                let tok_opt: Option<str> = if s.container_has_token { .Some(s.container_token.expose().to_owned()) } else { .None }
+                return match (try build_container_request(s.container_uri, tok_opt, s.attempt)) {
+                    .Ok(req) => emit_http(mut s, .ContainerHttp, move req)
+                    .Err(err) => fail_current(mut s, err.message, mut cache)
+                }
+            }
+            fail_current(mut s, message, mut cache)
+        }
+        .ImdsToken => {
+            if retryable && s.attempt + 1 < CONTAINER_MAX_ATTEMPTS {
+                s.attempt += 1
+                return emit_http(mut s, .ImdsToken, build_imds_token_request(s.imds_endpoint, s.attempt))
+            }
+            fail_current(mut s, "IMDSv2 token request failed: ${message}", mut cache)
+        }
+        .ImdsRoleName => {
+            if retryable && s.attempt + 1 < CONTAINER_MAX_ATTEMPTS {
+                s.attempt += 1
+                let tok_s = s.imds_token.expose().to_owned()
+                return emit_http(mut s, .ImdsRoleName, build_imds_get_request(s.imds_endpoint, "/latest/meta-data/iam/security-credentials/", tok_s, s.attempt))
+            }
+            fail_current(mut s, "IMDS role lookup failed: ${message}", mut cache)
+        }
+        .ImdsRoleCreds => {
+            if retryable && s.attempt + 1 < CONTAINER_MAX_ATTEMPTS {
+                s.attempt += 1
+                let tok_s = s.imds_token.expose().to_owned()
+                let enc_role = uri_encode(s.imds_role_name, true)
+                return emit_http(mut s, .ImdsRoleCreds, build_imds_get_request(s.imds_endpoint, "/latest/meta-data/iam/security-credentials/${enc_role}", tok_s, s.attempt))
+            }
+            fail_current(mut s, "IMDS credentials fetch failed: ${message}", mut cache)
+        }
+        .SsoOidcRefresh => {
+            if !s.sso_token_was_expired {
+                send_sso_get_role_credentials(mut s, mut cache)
+            } else {
+                fail_current(mut s, "SSO token refresh failed: ${message}", mut cache)
+            }
+        }
+        .WebIdentityHttp => {
+            let tok_copy = s.wi_token.expose().to_owned()
+            let scrubbed = scrub_secret(message, tok_copy)
+            std.text.zeroize(mut tok_copy)
+            wipe_redacted(mut s.wi_token)
+            fail_current(mut s, scrubbed, mut cache)
+        }
+        .SsoRoleCreds | .StsAssumeRole => fail_current(mut s, message, mut cache)
+        _ => finish_failed(mut s, "unexpected HTTP error for current ResolveSession state")
+    }
+}
+
+/// Resumes resolution with subprocess output after [[StepKind.NeedsProcess]].
+pub fn ResolveSession.resume_process(mut s: ResolveSession, output: ProcessOutput, mut cache: CredentialCache) -> StepKind {
+    if !(s.wait is .Process) {
+        return finish_failed(mut s, "unexpected process output for current ResolveSession state")
+    }
+    match (try parse_credential_process_output(output)) {
+        .Ok(creds) => on_base_credentials_ready(mut s, move creds, mut cache)
+        .Err(err) => fail_current(mut s, err.message, mut cache)
+    }
+}
+
+/// Resumes resolution when spawning or waiting on `credential_process` failed.
+pub fn ResolveSession.resume_process_error(mut s: ResolveSession, message: str, mut cache: CredentialCache) -> StepKind {
+    if !(s.wait is .Process) {
+        return finish_failed(mut s, "unexpected process error for current ResolveSession state")
+    }
+    fail_current(mut s, message, mut cache)
+}
+
+/// Resumes resolution with UTF-8 file contents after [[StepKind.NeedsReadFile]].
+pub fn ResolveSession.resume_read_file(mut s: ResolveSession, content: str, mut cache: CredentialCache) -> StepKind {
+    match s.wait {
+        .WebIdentityTokenFile => {
+            match begin_web_identity_with_token(mut s, content) {
+                .Ok(st) => st
+                .Err(err) => fail_current(mut s, err.message, mut cache)
+            }
+        }
+        .ContainerTokenFile => {
+            match begin_container_with_token(mut s, .Some(content.clone())) {
+                .Ok(st) => st
+                .Err(err) => fail_current(mut s, err.message, mut cache)
+            }
+        }
+        .SsoCacheFile => handle_sso_cache_content(mut s, content, mut cache)
+        _ => finish_failed(mut s, "unexpected file read result for current ResolveSession state")
+    }
+}
+
+/// Resumes resolution when the requested file could not be read or was absent.
+pub fn ResolveSession.resume_read_file_error(
+    mut s: ResolveSession,
+    message: str,
+    mut cache: CredentialCache,
+) -> StepKind {
+    match s.wait {
+        .WebIdentityTokenFile => fail_current(mut s, "could not read web identity token file: ${message}", mut cache)
+        .ContainerTokenFile => fail_current(mut s, "could not read AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE: ${message}", mut cache)
+        .SsoCacheFile => fail_current(mut s, "could not read cached SSO token '${s.sso_path}': ${message}", mut cache)
+        _ => finish_failed(mut s, "unexpected file read error for current ResolveSession state")
+    }
+}
+
+/// Resumes resolution after persisting the refreshed SSO cache file.
+pub fn ResolveSession.resume_write_file_ok(mut s: ResolveSession, mut cache: CredentialCache) -> StepKind {
+    if !(s.wait is .SsoCacheWrite) {
+        return finish_failed(mut s, "unexpected file write confirmation for current ResolveSession state")
+    }
+    send_sso_get_role_credentials(mut s, mut cache)
+}
+
+/// Resumes resolution when persisting the refreshed SSO cache file failed.
+pub fn ResolveSession.resume_write_file_error(
+    mut s: ResolveSession,
+    message: str,
+    mut cache: CredentialCache,
+) -> StepKind {
+    if !(s.wait is .SsoCacheWrite) {
+        return finish_failed(mut s, "unexpected file write error for current ResolveSession state")
+    }
+    fail_current(mut s, "failed to save refreshed SSO token '${s.sso_path}': ${message}", mut cache)
+}

@@ -1,0 +1,5 @@
+/// `markdown`: Markdown as events: headings, lists, quotes, code, tables, links and the marks inside of text.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace markdown

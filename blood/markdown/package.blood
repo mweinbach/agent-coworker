@@ -1,0 +1,13 @@
+/// `markdown`: Markdown as events: headings, lists, quotes, code, tables, links and the marks inside of text.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "markdown"
+    src: "src"
+    caps: []
+    deps: []
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

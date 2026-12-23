@@ -23,4 +23,6 @@ priv fn check_office() {
     check_sheet_parts()
     check_sheet_pivots()
     check_sheet_older()
+    check_markdown()
+    check_doc_edit()
 }

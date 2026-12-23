@@ -1,0 +1,5 @@
+/// `doc_edit`: changes to a Word document by operations, all or nothing, and new documents from blocks or Markdown.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace doc_edit

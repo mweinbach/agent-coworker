@@ -62,6 +62,8 @@ Workspace {
         "sheet_parts",
         "sheet_pivots",
         "sheet_older",
+        "markdown",
+        "doc_edit",
         "windows_check",
         "vendor/psychoscript/blood/psychoscript",
         "pkg/*",

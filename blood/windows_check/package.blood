@@ -30,6 +30,8 @@ Package {
         Dep { name: "sheet_parts" }
         Dep { name: "sheet_pivots" }
         Dep { name: "sheet_older" }
+        Dep { name: "markdown" }
+        Dep { name: "doc_edit" }
         Dep { name: "wire" }
         Dep { name: "protocol" }
         Dep { name: "protocol_schema", caps: [.Env, .Fs, .Stdio] }

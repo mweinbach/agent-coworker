@@ -1,0 +1,21 @@
+/// `doc_edit`: changes to a Word document by operations, all or nothing, and new documents from blocks or Markdown.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "doc_edit"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "drawing" }
+        Dep { name: "office_files" }
+        Dep { name: "doc_files" }
+        Dep { name: "office_html" }
+        Dep { name: "markdown" }
+        Dep { name: "regex", caps: [] }
+        Dep { name: "wire" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,413 @@
+/// What a workbook has in it, in words, for a model that decides what to read or change.
+namespace sheet_parts
+
+const PREVIEW_ROWS: u32 = 8
+const PREVIEW_COLS: u32 = 26
+const PREVIEW_BYTES: u64 = 1_500
+/// Entries of one kind that are named.
+const MAX_LISTED: u64 = 40
+/// Cells looked at to describe formats.
+const MAX_FORMAT_CELLS: u64 = 200_000
+const MAX_LOOKS: u64 = 100
+const MAX_SHEETS: u64 = 200
+/// Sheets whose first rows are shown.
+const MAX_PREVIEWS: u64 = 12
+
+/// Entries with `; ` between them, of which only the first ones are named.
+struct Listing { text: str = "", count: u64 = 0 }
+
+/// Whether the next entry is one to name. Its text comes after this.
+fn Listing.next(mut l: Listing) -> bool {
+    l.count += 1
+    if l.count > MAX_LISTED { return false }
+    if l.count > 1 { l.text.push("; ") }
+    true
+}
+
+fn Listing.add(mut l: Listing, text: str) {
+    if l.next() { l.text.push(text) }
+}
+
+fn Listing.finish(move l: Listing) -> str {
+    let more = l.count.saturating_sub(MAX_LISTED)
+    if more == 0 { return move l.text }
+    "${l.text}; and $more more"
+}
+
+/// Adds a line such as `  Merged: A1:B2` unless there is nothing to say.
+fn push_line(mut out: str, name: str, text: str) {
+    if !text.is_empty() { out.push("  $name: $text\n") }
+}
+
+/// The first five areas of a rule.
+fn first_areas(areas: Vec<sheet_model.Area>) -> str {
+    let out = ""
+    for i in 0..std.num.min(areas.len(), 5) {
+        if i > 0 { out.push(" ") }
+        out.push("${areas[i]}")
+    }
+    out
+}
+
+fn drawing_words(d: sheet_model.Drawing) -> str {
+    let place = sheet_model.cell_name(d.anchor.start.row, d.anchor.start.col)
+    let what = match d.kind {
+        .Chart(chart) => if chart.view().title.is_empty() { "chart" } else { "chart titled \"${one_line(chart.view().title)}\"" }
+        .Picture { .. } => "picture"
+        .Shape(shape) => if !shape.view().text.is_empty() {
+            "shape \"${first_chars(one_line(shape.view().text), 80)}\""
+        } else if shape.view().is_line {
+            "line"
+        } else {
+            "shape"
+        }
+        .Slicer(slicer) => one_line(slicer.view().describe())
+        .Other(what) => what.clone()
+    }
+    "\"${one_line(d.name)}\" at $place, $what"
+}
+
+fn rule_words(kind: sheet_model.CondKind) -> str {
+    match kind {
+        .CellIs { operator, formulas } => "cell $operator ${std.text.join(formulas, " and ")}"
+        .Expression(formula) => "formula =$formula"
+        .ColorScale(_) => "color scale"
+        .DataBar { .. } => "data bars"
+        .IconSet { name, .. } => "icons $name"
+        .Top { rank, percent, bottom } => "${if bottom { "bottom" } else { "top" }} $rank${if percent { "%" } else { "" }}"
+        .AboveAverage { above, .. } => if above { "above average" } else { "below average" }
+        .Duplicates { unique } => if unique { "unique values" } else { "duplicates" }
+        .Text { operator, text } => "text $operator \"$text\""
+        .Blanks(is_blank) => if is_blank { "blank cells" } else { "cells with content" }
+        .Errors(is_error) => if is_error { "errors" } else { "no errors" }
+        .Other(name) => name.clone()
+    }
+}
+
+fn push_sheet(
+    mut out: str, book: sheet_model.Workbook, sheet: sheet_model.Sheet, preview: bool, pivot_words: |sheet_model.Pivot| -> str,
+) {
+    let used = sheet.used_area()
+    out.push("\nSheet \"${one_line(sheet.name)}\": ")
+    if used is .Some(a) { out.push("$a, ${a.rows()} rows x ${a.cols()} columns") } else { out.push("empty") }
+    if sheet.visibility != .Visible { out.push(", hidden") }
+    if sheet.frozen_rows != 0 || sheet.frozen_cols != 0 {
+        out.push(", frozen: ${sheet.frozen_rows} rows and ${sheet.frozen_cols} columns")
+    }
+    out.push("\n")
+    let tables = Listing {}
+    for t in sheet.tables {
+        if !tables.next() { continue }
+        tables.text.push("${one_line(t.name)} ${t.area} (")
+        for i in 0..std.num.min(t.columns.len(), MAX_LISTED) {
+            if i > 0 { tables.text.push(", ") }
+            push_one_line(mut tables.text, t.columns[i])
+        }
+        tables.text.push(")")
+    }
+    push_line(mut out, "Tables", tables.finish())
+    for i in 0..std.num.min(sheet.pivots.len(), MAX_LISTED) { push_line(mut out, "Pivot table", pivot_words(sheet.pivots[i])) }
+    let drawings = Listing {}
+    for d in sheet.drawings {
+        if drawings.next() { drawings.text.push(drawing_words(d)) }
+    }
+    push_line(mut out, "Drawings", drawings.finish())
+    if sheet.auto_filter is .Some(area) { push_line(mut out, "Filter", "$area") }
+    let merges = Listing {}
+    for area in sheet.merges { merges.add("$area") }
+    push_line(mut out, "Merged", merges.finish())
+    let rules = Listing {}
+    for r in sheet.conditional {
+        if rules.next() { rules.text.push("${first_areas(r.areas)} ${rule_words(r.kind)}") }
+    }
+    push_line(mut out, "Conditional formats", rules.finish())
+    let validations = Listing {}
+    for v in sheet.validations {
+        if validations.next() { validations.text.push("${first_areas(v.areas)} ${v.kind} ${one_line(v.formula1 ?? "")}") }
+    }
+    push_line(mut out, "Validation", validations.finish())
+    let comments = Listing {}
+    for c in sheet.comments {
+        if !comments.next() { continue }
+        sheet_model.push_cell_name(mut comments.text, c.row, c.col)
+        comments.text.push(" \"${first_chars(one_line(c.text), 200)}\"")
+    }
+    push_line(mut out, "Comments", comments.finish())
+    let formulas = sheet.rows.formula_count()
+    if formulas > 0 { push_line(mut out, "Formulas", "$formulas") }
+    push_line(mut out, "Errors", errors_of(sheet))
+    if used is .Some(area) {
+        if !preview { return }
+        let top = sheet_model.Area.new(
+            area.top, area.left, std.num.min(area.bottom, area.top + PREVIEW_ROWS - 1),
+            std.num.min(area.right, area.left + PREVIEW_COLS - 1),
+        )
+        let rows = grid(book, sheet, top, .Values, PREVIEW_BYTES)
+        out.push("First rows of ${sheet_formulas.quote_sheet(sheet.name)}:\n${sheet_model.trim_end(rows.text)}\n")
+    }
+}
+
+fn errors_of(sheet: sheet_model.Sheet) -> str {
+    let found = Listing {}
+    for block in sheet.rows.blocks() {
+        if block.error_count() == 0 { continue }
+        if found.count >= MAX_LISTED {
+            found.count += block.error_count()
+            continue
+        }
+        for i in 0..block.len() {
+            for cell in block.row(i).cells {
+                let kind = cell.error() ?? continue
+                if !found.next() { continue }
+                sheet_model.push_cell_name(mut found.text, block.number(i), cell.column())
+                found.text.push(" ${kind.name()}")
+            }
+        }
+    }
+    found.finish()
+}
+
+/// Every sheet with its size, tables, charts, rules, errors, and first rows. `pivot_words` describes a pivot table on one line.
+pub fn overview(book: sheet_model.Workbook, pivot_words: |sheet_model.Pivot| -> str) -> str {
+    let out = "${book.kind.label()} workbook with ${book.sheets.len()} sheet(s).\n"
+    let names = Listing {}
+    for n in book.names {
+        if n.hidden || n.name.starts_with("_xlnm.") { continue }
+        if names.next() { names.text.push("${n.name} = ${one_line(n.formula)}") }
+    }
+    if names.count > 0 { out.push("Defined names: ${names.finish()}\n") }
+    for i in 0..std.num.min(book.sheets.len(), MAX_SHEETS) {
+        push_sheet(mut out, book, book.sheets[i], i < MAX_PREVIEWS) { pivot => pivot_words(pivot) }
+    }
+    for note in book.notes { out.push("Note: $note\n") }
+    out
+}
+
+fn halign_name(align: sheet_model.HAlign) -> str {
+    match align {
+        .General => "general"
+        .Left => "left"
+        .Center => "center"
+        .Right => "right"
+        .Fill => "fill"
+        .Justify => "justify"
+        .CenterAcross => "centeracross"
+    }
+}
+
+fn valign_name(align: sheet_model.VAlign) -> str {
+    match align {
+        .Top => "top"
+        .Center => "center"
+        .Bottom => "bottom"
+    }
+}
+
+/// A text between quotes, with a backslash before quotes and backslashes in it.
+fn quoted(text: str) -> str {
+    let out = "\""
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let mark = match text.byte(i) {
+            '"' => "\\\""
+            '\\' => "\\\\"
+            '\n' => "\\n"
+            '\r' => "\\r"
+            '\t' => "\\t"
+            _ => continue
+        }
+        out.push(text[from..i])
+        out.push(mark)
+        from = i + 1
+    }
+    out.push(text[from..text.len()])
+    out.push("\"")
+    out
+}
+
+/// Adds a part of a look, with a comma before it unless it is the first one.
+fn push_part(mut out: str, text: str) {
+    if !out.is_empty() { out.push(", ") }
+    out.push(text)
+}
+
+/// The parts of a style that differ from a plain cell, in the words the format operation uses.
+fn look_words(style: sheet_model.Style, normal: sheet_model.Style) -> str {
+    let out = ""
+    if style.number_format != "General" { push_part(mut out, "number_format ${quoted(style.number_format)}") }
+    if style.font.name != normal.font.name { push_part(mut out, "font ${style.font.name}") }
+    if style.font.size != normal.font.size { push_part(mut out, "size ${sheet_model.full_precision(style.font.size)}") }
+    if style.font.bold { push_part(mut out, "bold") }
+    if style.font.italic { push_part(mut out, "italic") }
+    if style.font.underline { push_part(mut out, "underline") }
+    if style.font.strike { push_part(mut out, "strike") }
+    if style.font.color is .Some(color) {
+        if style.font.color != normal.font.color { push_part(mut out, "color ${to_hex(color)}") }
+    }
+    if style.fill is .Some(fill) {
+        if fill.color() is .Some(color) { push_part(mut out, "fill ${to_hex(color)}") }
+    }
+    let align = style.align
+    if align.horizontal != .General { push_part(mut out, "align ${halign_name(align.horizontal)}") }
+    if align.vertical != .Bottom { push_part(mut out, "valign ${valign_name(align.vertical)}") }
+    if align.wrap { push_part(mut out, "wrap") }
+    if align.indent > 0 { push_part(mut out, "indent ${align.indent}") }
+    if align.rotation != 0 { push_part(mut out, "rotation ${align.rotation}") }
+    let sides = ""
+    push_side(mut sides, "top", style.borders.top)
+    push_side(mut sides, "bottom", style.borders.bottom)
+    push_side(mut sides, "left", style.borders.left)
+    push_side(mut sides, "right", style.borders.right)
+    if !sides.is_empty() { push_part(mut out, "borders$sides") }
+    out
+}
+
+fn push_side(mut out: str, name: str, edge: Option<sheet_model.Edge>) {
+    let .Some(own) = edge else { return }
+    // The words of the format operation begin with a capital here.
+    let style = own.style.name()
+    out.push(" $name ")
+    out.push_scalar(std.text.ascii_upper(style.byte(0)).to_u32())
+    out.push(style[1..style.len()])
+    out.push(" ${to_hex(own.color)}")
+}
+
+/// Cells beside each other with the same style, and those below that go on with it.
+@derive(Copy)
+struct StyleRun { area: sheet_model.Area, style: u32 }
+
+/// A look and where it is.
+struct Look { words: str, areas: Listing }
+
+fn Look.line(move l: Look) -> str {
+    let words = move l.words
+    "  ${l.areas.finish()}: $words\n"
+}
+
+/// How the cells of an area are formatted, with neighbors that look the same as one range, and the widths of its columns.
+pub fn formats(book: sheet_model.Workbook, sheet: sheet_model.Sheet, area: sheet_model.Area) -> str {
+    let runs: Vec<StyleRun> = []
+    // The places of the runs in the row above, and in this one, from left to right.
+    let above: Vec<u64> = []
+    let left = MAX_FORMAT_CELLS
+    let end: Option<u32> = .None
+    for place in sheet.rows.range(area.top, area.bottom) {
+        if left == 0 {
+            end = .Some(place.number)
+            break
+        }
+        let row = place.number
+        let now: Vec<StyleRun> = []
+        for cell in sheet.rows.row(place).cells_in(area.left, area.right) {
+            left = left.saturating_sub(1)
+            let n = now.len()
+            if n > 0 && now[n - 1].style == cell.style && now[n - 1].area.right + 1 == cell.column() {
+                now[n - 1].area.right = cell.column()
+            } else {
+                now.push(StyleRun { area: sheet_model.Area.cell(row, cell.column()), style: cell.style })
+            }
+        }
+        let places: Vec<u64> = []
+        let at: u64 = 0
+        for run in now {
+            while at < above.len() && runs[above[at]].area.left < run.area.left { at += 1 }
+            let next = runs.len()
+            if at < above.len() {
+                let known = runs[above[at]]
+                let is_same = known.style == run.style && known.area.left == run.area.left && known.area.right == run.area.right
+                if is_same && known.area.bottom + 1 == row { next = above[at] }
+            }
+            if next == runs.len() { runs.push(run) } else { runs[next].area.bottom = row }
+            places.push(next)
+        }
+        above = places
+    }
+    let looks: Vec<Look> = []
+    let by_words: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    // The place of the look of each style, or none for one that looks like a plain cell.
+    let by_style: std.BTreeMap<u32, Option<u64>> = std.BTreeMap.new()
+    for run in runs {
+        let known = by_style.get_cloned(run.style)
+        if known.is_none() {
+            let words = look_words(book.style(run.style), book.styles[0])
+            let found: Option<u64> = .None
+            if !words.is_empty() {
+                found = by_words.get_cloned(words)
+                if found.is_none() {
+                    found = .Some(looks.len())
+                    by_words.insert(words.clone(), looks.len())
+                    looks.push(Look { words, areas: Listing {} })
+                }
+            }
+            by_style.insert(run.style, found)
+            known = .Some(found)
+        }
+        if known is .Some(.Some(at)) {
+            if looks[at].areas.next() { looks[at].areas.text.push("${run.area}") }
+        }
+    }
+    let out = "Formats:\n"
+    if looks.is_empty() { out.push("  All cells have the default format.\n") }
+    let total = looks.len()
+    let shown: u64 = 0
+    for look in move looks {
+        if shown == MAX_LOOKS { break }
+        shown += 1
+        out.push(look.line())
+    }
+    if total > MAX_LOOKS { out.push("  and ${total - MAX_LOOKS} more. Read a smaller range to see them.\n") }
+    if end is .Some(row) { out.push("  The rows from ${row + 1} on were not looked at. Read a smaller range to see them.\n") }
+    let last = area.left
+    if sheet.used_area() is .Some(used) { last = std.num.max(area.left, std.num.min(used.right, area.right)) }
+    out.push("Column widths: ")
+    for col in area.left..std.num.min(last, area.left + 59) + 1 {
+        if col > area.left { out.push(", ") }
+        let span = sheet.column(col)
+        let width = sheet.default_col_width ?? sheet_model.DEFAULT_COLUMN_CHARS
+        let is_hidden = false
+        if span is .Some(own) {
+            width = own.width ?? width
+            is_hidden = own.hidden
+        }
+        sheet_model.push_col_name(mut out, col)
+        out.push(" ${std.text.fmt_f64_fixed_ties_even(width, 1)}${if is_hidden { " hidden" } else { "" }}")
+    }
+    out.push("\n")
+    out
+}
+
+/// Which cells [[find_text]] looks at.
+@derive(Copy, Eq, Show)
+pub struct Within { pub sheet: u32, pub area: sheet_model.Area }
+
+/// The cells whose text or formula contains `query`, ignoring case, one on each line. At most `limit` are named.
+pub fn find_text(book: sheet_model.Workbook, query: str, only: Option<Within>, limit: u64) -> str {
+    let finder = Finder.new(query)
+    let out = ""
+    let total: u64 = 0
+    for index in 0..book.sheets.len() {
+        let area = sheet_model.Area.whole_sheet()
+        if only is .Some(within) {
+            if within.sheet.to_u64() != index { continue }
+            area = within.area
+        }
+        let sheet = book.sheets[index]
+        finder.start(sheet)
+        for place in sheet.rows.range(area.top, area.bottom) {
+            for cell in sheet.rows.row(place).cells_in(area.left, area.right) {
+                if !cell.has_content() || !finder.fits(book, sheet, cell) { continue }
+                total += 1
+                if total > limit { continue }
+                out.push(sheet_formulas.quote_sheet(sheet.name))
+                out.push("!")
+                sheet_model.push_cell_name(mut out, place.number, cell.column())
+                out.push(": ")
+                out.push(first_chars(one_line(book.shown(sheet, cell, mut finder.formats).text), 300))
+                push_formula(mut out, sheet, cell)
+                out.push("\n")
+            }
+        }
+    }
+    if total > limit { out.push("${total - limit} more cells match. Narrow the range or the text.\n") }
+    "$total cell(s) match.\n$out"
+}

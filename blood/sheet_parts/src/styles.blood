@@ -1,0 +1,335 @@
+/// Fonts, fills, borders and number formats of a workbook, as `styles.xml` has them.
+namespace sheet_parts
+
+/// Cell styles with a name that are read.
+const MAX_NAMED: u64 = 4000
+const MAX_STOPS: u64 = 16
+
+/// Knows the styles part of a workbook, and adds styles to it.
+///
+/// The tree of the part belongs to the package and goes into every call. So the package can write it, and undo can take it
+/// back to an older state, without a copy of it here. The lists in the tree are for this struct alone: new entries come at the
+/// end, so those that cells use keep their numbers.
+///
+///     let styles = StyleSheet.new(package.trees[at], move theme)
+///     let bold = styles.patched(mut package.trees[at], 0, StylePatch { bold: .Some(true) })?
+pub struct StyleSheet {
+    pub palette: Palette
+    priv fonts: ItemList
+    priv fills: ItemList
+    priv borders: ItemList
+    priv formats: ItemList
+    priv looks: ItemList
+    priv numbers: FormatList
+}
+
+pub fn StyleSheet.new(x: office_files.Xml, move theme: sheet_model.Theme) -> StyleSheet {
+    let palette = Palette.new(move theme)
+    if x.path(x.root(), ["colors", "indexedColors"]) is .Some(colors) {
+        let at = x.first_element(colors)
+        while at is .Some(e) {
+            if palette.own.len() == MAX_INDEXED { break }
+            if x.is(e, "rgbColor") { palette.own.push(hex(x.attr(e, "rgb") ?? "") ?? drawing.BLACK) }
+            at = x.next_element(e)
+        }
+    }
+    StyleSheet {
+        palette
+        fonts: ItemList.new("fonts", "font")
+        fills: ItemList.new("fills", "fill")
+        borders: ItemList.new("borders", "border")
+        formats: ItemList.new("cellXfs", "xf")
+        looks: ItemList.new("dxfs", "dxf")
+        numbers: FormatList {}
+    }
+}
+
+/// The part `styles.xml` of a workbook that has none.
+pub fn blank_styles(theme: sheet_model.Theme) -> str {
+    let font = office_files.escape_attribute(theme.minor_font, .Sheet)
+    let out = "${office_files.XML_START}<styleSheet xmlns=\"$MAIN_SPACE\">"
+    out.push("<fonts count=\"1\"><font><sz val=\"11\"/><color theme=\"1\"/><name val=\"$font\"/><family val=\"2\"/><scheme val=\"minor\"/></font></fonts>")
+    out.push("<fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills>")
+    out.push("<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>")
+    out.push("<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>")
+    out.push("<cellXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/></cellXfs>")
+    out.push("<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles><dxfs count=\"0\"/></styleSheet>")
+    out
+}
+
+const MAIN_SPACE: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+
+/// The number format of a cell style.
+pub fn StyleSheet.format_of(mut s: StyleSheet, x: office_files.Xml, style: u64) -> str {
+    let number: u64 = 0
+    if s.formats.at(x, style) is .Some(xf) { number = x.whole(xf, "numFmtId") ?? 0 }
+    s.number_format(x, number)
+}
+
+/// The code of the number format with a number. One that is nowhere is the usual one.
+pub fn StyleSheet.number_format(mut s: StyleSheet, x: office_files.Xml, number: u64) -> str {
+    s.numbers.refresh(x)
+    s.numbers.code(number)
+}
+
+/// The font in an element such as `font` or `rPr`, which can stand in any part.
+pub fn StyleSheet.read_font(s: StyleSheet, x: office_files.Xml, id: office_files.NodeId) -> sheet_model.Font {
+    // A theme font follows the theme, not the name stored next to it.
+    let name = match (x.val(id, "scheme") ?? "") {
+        "minor" => s.palette.theme.minor_font.clone()
+        "major" => s.palette.theme.major_font.clone()
+        _ => short_name(x.val(id, "name") ?? x.val(id, "rFont") ?? "Calibri")
+    }
+    let size = 11.0
+    if x.child(id, "sz") is .Some(e) { size = x.number(e, "val") ?? 11.0 }
+    sheet_model.Font {
+        name
+        size: std.f64.clamp(size, 1.0, 409.0)
+        bold: has_on(x, id, "b")
+        italic: has_on(x, id, "i")
+        underline: is_underlined(x, id) ?? false
+        strike: has_on(x, id, "strike")
+        script: match (x.val(id, "vertAlign") ?? "") { "superscript" => 1, "subscript" => -1, _ => 0 }
+        color: s.palette.color_in(x, id, "color")
+    }
+}
+
+/// Whether a font has a line below, when it says anything about it.
+fn is_underlined(x: office_files.Xml, id: office_files.NodeId) -> Option<bool> { .Some(!x.attr_is(x.child(id, "u")?, "val", "none")) }
+
+/// What the fill of a cell and the one of a conditional format do in different ways.
+@derive(Copy, Eq)
+enum FillPlace {
+    Cell
+    /// These name a solid color as the one in the back.
+    Look
+}
+
+fn Palette.read_fill(p: Palette, x: office_files.Xml, id: office_files.NodeId, place: FillPlace) -> Option<sheet_model.CellFill> {
+    if x.child(id, "gradientFill") is .Some(gradient) { return p.read_gradient(x, gradient) }
+    let pattern = x.child(id, "patternFill")?
+    let kind = x.attr(pattern, "patternType") ?? ""
+    let front = p.color_in(x, pattern, "fgColor")
+    let back = p.color_in(x, pattern, "bgColor")
+    if place == .Look && (kind == "" || kind == "solid") { return .Some(.Solid(if back.is_some() { back? } else { front? })) }
+    if kind == "" || kind == "none" { return .None }
+    .Some(.Solid(if kind == "solid" { front? } else { mixed(share_of(kind), front, back) }))
+}
+
+fn Palette.read_gradient(p: Palette, x: office_files.Xml, id: office_files.NodeId) -> Option<sheet_model.CellFill> {
+    let stops: Vec<sheet_model.GradientStop> = []
+    let seen: u64 = 0
+    let at = x.first_element(id)
+    while at is .Some(stop) && seen < MAX_STOPS {
+        at = x.next_element(stop)
+        if !x.is(stop, "stop") { continue }
+        seen += 1
+        let .Some(color) = p.color_in(x, stop, "color") else { continue }
+        let .Some(place) = x.number(stop, "position") else { continue }
+        stops.push(sheet_model.GradientStop { at: std.f64.clamp(place, 0.0, 1.0), color })
+    }
+    if stops.is_empty() { return .None }
+    .Some(.Gradient { degrees: x.number(id, "degree") ?? 0.0, stops })
+}
+
+fn Palette.read_borders(p: Palette, x: office_files.Xml, id: office_files.NodeId) -> sheet_model.Borders {
+    let diagonal = p.read_edge(x, x.child(id, "diagonal"))
+    let left = x.child(id, "left")
+    let right = x.child(id, "right")
+    sheet_model.Borders {
+        left: p.read_edge(x, if left.is_some() { left } else { x.child(id, "start") })
+        right: p.read_edge(x, if right.is_some() { right } else { x.child(id, "end") })
+        top: p.read_edge(x, x.child(id, "top"))
+        bottom: p.read_edge(x, x.child(id, "bottom"))
+        diagonal_up: if is_on(x, id, "diagonalUp", false) { diagonal } else { .None }
+        diagonal_down: if is_on(x, id, "diagonalDown", false) { diagonal } else { .None }
+    }
+}
+
+fn Palette.read_edge(p: Palette, x: office_files.Xml, side: Option<office_files.NodeId>) -> Option<sheet_model.Edge> {
+    let id = side?
+    let style = sheet_model.LineStyle.parse(x.attr(id, "style")?)?
+    .Some(sheet_model.Edge { style, color: p.color_in(x, id, "color") ?? drawing.BLACK })
+}
+
+fn read_alignment(x: office_files.Xml, id: office_files.NodeId) -> sheet_model.Alignment {
+    let rotation = x.whole(id, "textRotation") ?? 0
+    sheet_model.Alignment {
+        horizontal: match (x.attr(id, "horizontal") ?? "") {
+            "left" => .Left
+            "center" => .Center
+            "right" => .Right
+            "fill" => .Fill
+            "justify" | "distributed" => .Justify
+            "centerContinuous" => .CenterAcross
+            _ => .General
+        }
+        vertical: match (x.attr(id, "vertical") ?? "") {
+            "top" => .Top
+            "center" | "justify" | "distributed" => .Center
+            _ => .Bottom
+        }
+        wrap: is_on(x, id, "wrapText", false)
+        shrink: is_on(x, id, "shrinkToFit", false)
+        indent: std.num.min(x.whole(id, "indent") ?? 0, 250).to_u8()
+        // Numbers past 90 turn the text the other way.
+        rotation: if rotation <= 90 || rotation == 255 { rotation.to_i16() } else if rotation <= 180 { 90 - rotation.to_i16() } else { 0 }
+    }
+}
+
+/// Keeps the fonts and so on that many formats share.
+struct FormatReader {
+    /// Names of cell styles by the number of their format.
+    names: std.BTreeMap<u64, str>
+    read_fonts: std.BTreeMap<u64, sheet_model.Font>
+    read_fills: std.BTreeMap<u64, Option<sheet_model.CellFill>>
+    read_borders: std.BTreeMap<u64, sheet_model.Borders>
+}
+
+fn FormatReader.new(move names: std.BTreeMap<u64, str>) -> FormatReader {
+    FormatReader { names, read_fonts: std.BTreeMap.new(), read_fills: std.BTreeMap.new(), read_borders: std.BTreeMap.new() }
+}
+
+/// The names of cell styles by the number of their format. The usual style needs none.
+fn style_names(x: office_files.Xml) -> std.BTreeMap<u64, str> {
+    let names: std.BTreeMap<u64, str> = std.BTreeMap.new()
+    let seen: u64 = 0
+    for id in entries(x, "cellStyles", "cellStyle") {
+        if seen == MAX_NAMED { break }
+        seen += 1
+        let .Some(at) = x.whole(id, "xfId") else { continue }
+        let .Some(name) = x.attr(id, "name") else { continue }
+        if name != "Normal" && !names.contains(at) { names.insert(at, short_name(move name)) }
+    }
+    names
+}
+
+/// Has to come before [[StyleSheet.read_format]].
+fn StyleSheet.refresh(mut s: StyleSheet, x: office_files.Xml) {
+    s.fonts.refresh(x)
+    s.fills.refresh(x)
+    s.borders.refresh(x)
+    s.numbers.refresh(x)
+}
+
+/// The format in an `xf` element, with everything that it refers to. Numbers that point nowhere mean the usual look.
+fn StyleSheet.read_format(s: StyleSheet, mut r: FormatReader, x: office_files.Xml, xf: office_files.NodeId) -> sheet_model.Style {
+    let style = sheet_model.Style { number_format: s.numbers.code(x.whole(xf, "numFmtId") ?? 0) }
+    let font = x.whole(xf, "fontId") ?? 0
+    if font < s.fonts.ids.len() {
+        if !r.read_fonts.contains(font) { r.read_fonts.insert(font, s.read_font(x, s.fonts.ids[font])) }
+        if r.read_fonts.get_view(font) is .Some(known) { style.font = known.to_owned() }
+    }
+    let fill = x.whole(xf, "fillId") ?? 0
+    if fill < s.fills.ids.len() {
+        if !r.read_fills.contains(fill) { r.read_fills.insert(fill, s.palette.read_fill(x, s.fills.ids[fill], .Cell)) }
+        if r.read_fills.get_view(fill) is .Some(known) { style.fill = known.to_owned() }
+    }
+    let border = x.whole(xf, "borderId") ?? 0
+    if border < s.borders.ids.len() {
+        if !r.read_borders.contains(border) { r.read_borders.insert(border, s.palette.read_borders(x, s.borders.ids[border])) }
+        style.borders = r.read_borders.get_cloned(border) ?? sheet_model.Borders {}
+    }
+    if x.child(xf, "alignment") is .Some(e) { style.align = read_alignment(x, e) }
+    if x.child(xf, "protection") is .Some(e) {
+        style.unlocked = !is_on(x, e, "locked", true)
+        style.hides_formula = is_on(x, e, "hidden", false)
+    }
+    if x.whole(xf, "xfId") is .Some(at) { style.cell_style = r.names.get_cloned(at) }
+    style
+}
+
+fn StyleSheet.read_formats(mut s: StyleSheet, x: office_files.Xml, list: str) -> Vec<sheet_model.Style> {
+    s.refresh(x)
+    let reader = FormatReader.new(style_names(x))
+    let out: Vec<sheet_model.Style> = []
+    for xf in entries(x, list, "xf") {
+        if out.len() == MAX_FORMATS { break }
+        out.push(s.read_format(mut reader, x, xf))
+    }
+    out
+}
+
+/// The styles that cells refer to by number. There is at least one.
+pub fn StyleSheet.cell_styles(mut s: StyleSheet, x: office_files.Xml) -> Vec<sheet_model.Style> {
+    let styles = s.read_formats(x, "cellXfs")
+    if styles.is_empty() { styles.push(sheet_model.Style {}) }
+    styles
+}
+
+/// One of the styles that cells refer to, such as one that was just added.
+pub fn StyleSheet.cell_style(mut s: StyleSheet, x: office_files.Xml, style: u64) -> sheet_model.Style {
+    let .Some(xf) = s.formats.at(x, style) else { return sheet_model.Style {} }
+    s.refresh(x)
+    let reader = FormatReader.new(style_names(x))
+    s.read_format(mut reader, x, xf)
+}
+
+/// The cell styles that people choose by their name.
+pub fn StyleSheet.named_styles(mut s: StyleSheet, x: office_files.Xml) -> Vec<sheet_model.NamedStyle> {
+    let out: Vec<sheet_model.NamedStyle> = []
+    let names = entries(x, "cellStyles", "cellStyle")
+    if names.is_empty() { return out }
+    let styles = s.read_formats(x, "cellStyleXfs")
+    let formats = entries(x, "cellStyleXfs", "xf")
+    for i in 0..std.num.min(names.len(), MAX_NAMED) {
+        let .Some(at) = x.whole(names[i], "xfId") else { continue }
+        let .Some(name) = x.attr(names[i], "name") else { continue }
+        if at >= styles.len() { continue }
+        let xf = formats[at]
+        let has = sheet_model.StyleParts {
+            number: is_on(x, xf, "applyNumberFormat", true)
+            font: is_on(x, xf, "applyFont", true)
+            fill: is_on(x, xf, "applyFill", true)
+            border: is_on(x, xf, "applyBorder", true)
+            alignment: is_on(x, xf, "applyAlignment", true)
+        }
+        out.push(sheet_model.NamedStyle { name: short_name(move name), style: styles[at].clone(), has })
+    }
+    out
+}
+
+fn StyleSheet.read_change(s: StyleSheet, x: office_files.Xml, id: office_files.NodeId) -> sheet_model.StyleChange {
+    let change = sheet_model.StyleChange {}
+    if x.child(id, "font") is .Some(font) {
+        change.bold = said(x, font, "b")
+        change.italic = said(x, font, "i")
+        change.underline = is_underlined(x, font)
+        change.strike = said(x, font, "strike")
+        change.color = s.palette.color_in(x, font, "color")
+    }
+    if x.child(id, "fill") is .Some(fill) { change.fill = s.palette.read_fill(x, fill, .Look) }
+    if x.child(id, "border") is .Some(border) { change.borders = s.palette.read_borders(x, border) }
+    if x.child(id, "numFmt") is .Some(format) && x.attr(format, "formatCode") is .Some(code) { change.number_format = .Some(short_name(move code)) }
+    change
+}
+
+/// Whether a child turns something on or off, when it is there.
+fn said(x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<bool> { .Some(is_on(x, x.child(id, name)?, "val", true)) }
+
+/// The looks of conditional formats and tables, by number.
+pub fn StyleSheet.changes(mut s: StyleSheet, x: office_files.Xml) -> Vec<sheet_model.StyleChange> {
+    s.looks.refresh(x)
+    let out: Vec<sheet_model.StyleChange> = []
+    for i in 0..std.num.min(s.looks.ids.len(), MAX_FORMATS) { out.push(s.read_change(x, s.looks.ids[i])) }
+    out
+}
+
+/// One of the looks of conditional formats, such as one that was just added.
+pub fn StyleSheet.change(mut s: StyleSheet, x: office_files.Xml, look: u64) -> Option<sheet_model.StyleChange> {
+    .Some(s.read_change(x, s.looks.at(x, look)?))
+}
+
+/// Which color of a cell a filter looks at.
+@derive(Copy, Eq, Show)
+pub enum ColorPlace { Fill, Font }
+
+/// The color that a filter looks for, by the number of the look that has it.
+pub fn StyleSheet.filter_color(mut s: StyleSheet, x: office_files.Xml, look: u64, place: ColorPlace) -> Option<drawing.Color> {
+    let id = s.looks.at(x, look)?
+    if place == .Font { return s.palette.color_in(x, x.child(id, "font")?, "color") }
+    let pattern = x.path(id, ["fill", "patternFill"])?
+    // The color of the cells is in front here, unlike in conditional formats.
+    let front = s.palette.color_in(x, pattern, "fgColor")
+    if front.is_some() { front } else { s.palette.color_in(x, pattern, "bgColor") }
+}

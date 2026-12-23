@@ -23,7 +23,7 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `drawing_text` | `render/text.rs`, and glyphs in `drawing_raster` and `drawing_pdf` | Done |
 | `drawing_pictures` | `render/metafile.rs`, `pict.rs`, `svg.rs`, and what `resvg` does | 2 |
 | `vba_projects` | `vba/` (the folder beside `sheets/`), and `code`, `project`, `designer` in `sheets/vba/` | Done |
-| `sheet_parts` | `sheets/`: `styles`, `charts`, `shapes`, `notes`, `protection`, `filter`, what `drawings` reads, `csv`, `text`, `describe`, `find`, and small helpers for all others (`format_number`, `split_range`, `escape_text`, `theme_xml`) | 2 |
+| `sheet_parts` | `sheets/`: `styles`, `charts`, `shapes`, `notes`, `protection`, `filter`, what `drawings` reads, `csv`, `text`, `describe`, `find`, and small helpers for all others (`format_number`, `split_range`, `escape_text`, `theme_xml`) | Done |
 | `sheet_pivots` | `sheets/pivot/` | 2 |
 | `sheet_older` | `sheets/older/*.rs` (what the older formats share, with a new `.xlsx` as the result) and `older/xlsb/` | 2 |
 | `sheet_files` (after `sheet_parts` and `sheet_pivots`) | `sheets/`: `xlsx`, `sheet_xml`, `read_cells`, `write`, `looks`, `chart_data`, `slicers/`, and `vba/buttons.rs` | 3 |

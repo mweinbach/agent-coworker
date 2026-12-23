@@ -1,0 +1,159 @@
+/// Writing text files with a table in them.
+namespace sheet_parts
+
+/// The longest text file that is written. A few cells far away from each other take that many separators.
+const MAX_CSV_BYTES: u64 = 1 << 30
+
+/// Adds a field, with quotes when it needs them.
+fn push_field(mut out: str, field: str, separator: str) {
+    if !needs_quotes(field, separator) {
+        out.push(field)
+        return
+    }
+    out.push("\"")
+    let from: u64 = 0
+    loop {
+        let at = std.bytes.find_byte(field, from, field.len(), '"')
+        out.push(field[from..at])
+        if at == field.len() { break }
+        out.push("\"\"")
+        from = at + 1
+    }
+    out.push("\"")
+}
+
+fn needs_quotes(field: str, separator: str) -> bool {
+    let b: [u8] = field
+    if b.is_empty() { return false }
+    if b[0] == ' ' || b[b.len() - 1] == ' ' { return true }
+    let first = separator.byte(0)
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '"' || c == '\n' || c == '\r' { return true }
+        if c == first && is_text_at(b, i, separator) { return true }
+    }
+    false
+}
+
+/// Rows as they are written in a file, found by what their fields say. A row that is only moved keeps its quotes and its empty
+/// fields that way.
+@derive(Default)
+pub struct KnownRows { rows: std.BTreeMap<str, str> = std.BTreeMap.new() }
+
+/// Remembers a row. The first one with the same fields counts.
+pub fn KnownRows.add(mut k: KnownRows, line: str, delimiter: u32) {
+    let separator = ""
+    separator.push_scalar(delimiter)
+    let key = ""
+    let end: u64 = 0
+    let is_first = true
+    for field in row_fields(line, delimiter) {
+        if !is_first { key.push(separator) }
+        is_first = false
+        push_field(mut key, field, separator)
+        if !field.is_empty() { end = key.len() }
+    }
+    if !k.rows.contains(key[0..end]) { k.rows.insert(key[0..end].clone(), line.clone()) }
+}
+
+/// What a file gets for the numbers of a sheet.
+@derive(Copy, Eq, Show)
+pub enum NumberText {
+    /// What the sheet shows.
+    Shown
+    /// All of the value when the look leaves out a part of it, as 0.00 does for 1.239.
+    Exact
+}
+
+/// Writes the rows of one sheet.
+pub struct CsvWriter {
+    separator: str
+    /// Fields in each row.
+    columns: u64
+    numbers: NumberText
+    formats: sheet_model.FormatCache = sheet_model.FormatCache.new()
+    field: str = ""
+    line: str = ""
+}
+
+pub fn CsvWriter.new(delimiter: u32, columns: u64, numbers: NumberText) -> CsvWriter {
+    let separator = ""
+    separator.push_scalar(delimiter)
+    CsvWriter { separator, columns, numbers }
+}
+
+/// Adds a row without a line break. A row in `known` is written as it is there.
+pub fn CsvWriter.push_row(
+    mut w: CsvWriter, book: sheet_model.Workbook, sheet: sheet_model.Sheet, row: u32, known: KnownRows, mut out: str,
+) {
+    let written: u64 = 0
+    // Without the empty fields at the end.
+    let end: u64 = 0
+    let line = std.mem.take(mut w.line)
+    line.clear()
+    if sheet.rows.get(row) is .Some(data) {
+        let field = std.mem.take(mut w.field)
+        for cell in data.cells {
+            if !cell.has_content() { continue }
+            let col = cell.column().to_u64()
+            // The first field has no separator before it.
+            let missing = if written == 0 { col } else { col + 1 - written }
+            for _ in 0..missing { line.push(w.separator) }
+            written = col + 1
+            field.clear()
+            w.push_text(book, sheet, cell, mut field)
+            push_field(mut line, field, w.separator)
+            if !field.is_empty() { end = line.len() }
+        }
+        w.field = field
+    }
+    if known.rows.get_view(line[0..end]) is .Some(own) {
+        out.push(own)
+    } else {
+        out.push(line)
+        for _ in std.num.max(written, 1)..std.num.max(w.columns, 1) { out.push(w.separator) }
+    }
+    w.line = line
+}
+
+fn CsvWriter.push_text(
+    mut w: CsvWriter, book: sheet_model.Workbook, sheet: sheet_model.Sheet, cell: sheet_model.Cell, mut out: str,
+) {
+    if cell.number() is .Some(value) {
+        let at = w.formats.place(book.style(cell.style).number_format)
+        let format = w.formats.at(at)
+        if format.is_general() {
+            sheet_model.push_full_precision(mut out, value)
+            return
+        }
+        push_shown(book, sheet, cell, mut w.formats, mut out)
+        if w.numbers == .Shown { return }
+        let exact = sheet_model.full_precision(value)
+        if sheet_model.parse_input(out, book.date1904) is .Value { value: .Number(says), .. } {
+            if sheet_model.full_precision(says) == exact { return }
+        }
+        out.clear()
+        out.push(sheet_model.formatted_input(value, w.formats.at(at), book.date1904) ?? exact)
+        return
+    }
+    push_shown(book, sheet, cell, mut w.formats, mut out)
+}
+
+fn too_large() -> Error { Error { message: "This sheet is too large for a text file." } }
+
+/// A sheet as a new text file, with tabs when the name of the file ends with `.tsv` and with commas otherwise.
+pub fn write_csv(book: sheet_model.Workbook, sheet: sheet_model.Sheet, file_name: str, numbers: NumberText) -> Vec<u8> fails { Error } {
+    let out = ""
+    if sheet.used_area() is .Some(used) {
+        // Each cell has at least what separates it from the next one.
+        if used.right.to_u64() * used.bottom.to_u64() > MAX_CSV_BYTES { fail too_large() }
+        let writer = CsvWriter.new(if is_tabbed(file_name) { '\t' } else { ',' }, used.right.to_u64() + 1, numbers)
+        let known = KnownRows {}
+        for row in 0..used.bottom + 1 {
+            writer.push_row(book, sheet, row, known, mut out)
+            out.push("\n")
+            if out.len() > MAX_CSV_BYTES { fail too_large() }
+        }
+    }
+    std.bytes.of_str(out)
+}

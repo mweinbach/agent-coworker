@@ -1,0 +1,107 @@
+/// Finds the cells that show some text.
+namespace sheet_parts
+
+/// More matches than anyone goes through.
+pub const MAX_FOUND: u64 = 100_000
+
+@derive(Copy, Eq, Show)
+pub struct FoundCell { pub row: u32, pub col: u32 }
+
+/// Cells from the top down, each row from left to right.
+@derive(Eq, Show)
+pub struct Found {
+    pub cells: Vec<FoundCell> = []
+    /// Whether there are more than [[MAX_FOUND]].
+    pub is_cut: bool = false
+}
+
+/// Whether a text of the sheet has what is searched, once it is known.
+@derive(Copy, Eq)
+enum Known { Unknown, Yes, No }
+
+/// A text to look for. Upper and lower case are the same.
+struct Finder {
+    lower: str
+    is_ascii: bool
+    /// The first byte in both cases.
+    first: u8
+    first_upper: u8
+    /// What is known of each text of the sheet. The same text can be in very many cells.
+    known: Vec<Known> = []
+    shown: str = ""
+    formats: sheet_model.FormatCache = sheet_model.FormatCache.new()
+}
+
+fn Finder.new(text: str) -> Finder {
+    let lower = std.text.lower(text)
+    let first: u8 = if lower.is_empty() { 0 } else { lower.byte(0) }
+    Finder { is_ascii: std.bytes.is_ascii(lower), first, first_upper: std.text.ascii_upper(first), lower }
+}
+
+/// Starts with another sheet, whose texts have other numbers.
+fn Finder.start(mut f: Finder, sheet: sheet_model.Sheet) {
+    f.known = Vec.filled(sheet.rows.texts.len(), Known.Unknown)
+}
+
+fn Finder.is_in(f: Finder, text: str) -> bool {
+    let n = f.lower.len()
+    if n == 0 { return true }
+    // Letters outside of ASCII can have another length, or become ASCII, in lower case.
+    if !std.bytes.is_ascii(text) { return std.text.lower(text).contains(f.lower) }
+    if !f.is_ascii || text.len() < n { return false }
+    let end = text.len() - n + 1
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find_byte2(text, at, end, f.first, f.first_upper)
+        if at == end { return false }
+        if std.bytes.eq_ignore_ascii_case(text, at, at + n, f.lower) { return true }
+        at += 1
+    }
+}
+
+fn Finder.has_text(mut f: Finder, sheet: sheet_model.Sheet, id: u32) -> bool {
+    let at = id.to_u64()
+    if f.known[at] == .Unknown { f.known[at] = if f.is_in(sheet.rows.texts.get(id)) { .Yes } else { .No } }
+    f.known[at] == .Yes
+}
+
+fn Finder.fits(mut f: Finder, book: sheet_model.Workbook, sheet: sheet_model.Sheet, cell: sheet_model.Cell) -> bool {
+    if cell.has_formula() && f.has_text(sheet, cell.formula_id) { return true }
+    if cell.kind is .Empty { return false }
+    if cell.kind is .Text {
+        if f.has_text(sheet, cell.text_id()) { return true }
+        if cell.extra_id == 0 {
+            let at = f.formats.place(book.style(cell.style).number_format)
+            if !f.formats.at(at).changes_text() { return false }
+        }
+    }
+    f.shown.clear()
+    push_shown(book, sheet, cell, mut f.formats, mut f.shown)
+    f.is_in(f.shown)
+}
+
+/// The cells of a sheet with this text in what they show or in their formula. Upper and lower case are the same. A stopped
+/// search finds nothing.
+pub fn find(book: sheet_model.Workbook, sheet: u32, text: str, progress: office_files.Progress) -> Found {
+    let at = sheet.to_u64()
+    if at >= book.sheets.len() || text.is_empty() { return Found {} }
+    let own = book.sheets[at]
+    let finder = Finder.new(text)
+    finder.start(own)
+    let found = Found {}
+    for block in own.rows.blocks() {
+        if progress.is_stopped() { return Found {} }
+        for i in 0..block.len() {
+            let row = block.number(i)
+            for cell in block.row(i).cells {
+                if !finder.fits(book, own, cell) { continue }
+                if found.cells.len() == MAX_FOUND {
+                    found.is_cut = true
+                    return found
+                }
+                found.cells.push(FoundCell { row, col: cell.column() })
+            }
+        }
+    }
+    found
+}

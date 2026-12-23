@@ -1,0 +1,185 @@
+/// A workbook as text, for models and for search.
+namespace sheet_parts
+
+const MAX_TEXT_BYTES: u64 = 8 << 20
+
+/// Adds what a cell shows, without making a text for it when it can be helped.
+fn push_shown(
+    book: sheet_model.Workbook, sheet: sheet_model.Sheet, cell: sheet_model.Cell, mut formats: sheet_model.FormatCache,
+    mut out: str,
+) {
+    if cell.kind is .Text && cell.extra_id == 0 {
+        let at = formats.place(book.style(cell.style).number_format)
+        if !formats.at(at).changes_text() {
+            out.push(sheet.rows.text(cell))
+            return
+        }
+    }
+    out.push(book.shown(sheet, cell, mut formats).text)
+}
+
+/// Adds a text on one line. Line breaks are written as `\n`, and tabs as spaces.
+fn push_one_line(mut out: str, text: str) {
+    let from: u64 = 0
+    loop {
+        let at = std.bytes.find_byte3(text, from, text.len(), '\n', '\r', '\t')
+        out.push(text[from..at])
+        if at == text.len() { return }
+        out.push(if text.byte(at) == '\t' { " " } else { "\\n" })
+        from = if text.byte(at) == '\r' { line_end(text, at) } else { at + 1 }
+    }
+}
+
+/// Text on one line. Line breaks inside it are written as `\n`, and tabs as spaces.
+pub fn one_line(text: str) -> str {
+    let out = ""
+    push_one_line(mut out, text)
+    out
+}
+
+/// Adds a formula in the form ` {=A1+1}`, if the cell has one.
+fn push_formula(mut out: str, sheet: sheet_model.Sheet, cell: sheet_model.Cell) {
+    if sheet.rows.formula(cell) is .Some(formula) {
+        out.push(" {=")
+        push_one_line(mut out, formula)
+        out.push("}")
+    }
+}
+
+/// Every cell with content, one line for each row, such as `A2: Desk | D2: 201 {=B2*C2}`. What comes after 8 MiB is left out, and
+/// the text says so.
+pub fn workbook_text(book: sheet_model.Workbook) -> str {
+    let out = ""
+    let formats = sheet_model.FormatCache.new()
+    let shown = ""
+    let is_cut = false
+    for sheet in book.sheets {
+        if !out.is_empty() { out.push("\n") }
+        out.push("Sheet \"")
+        push_one_line(mut out, sheet.name)
+        out.push("\" (")
+        if sheet.used_area() is .Some(area) { out.push("$area") } else { out.push("empty") }
+        out.push(if sheet.visibility == .Visible { ")\n" } else { ", hidden)\n" })
+        for place in sheet.rows.iter() {
+            let is_first = true
+            for cell in sheet.rows.row(place).cells {
+                if !cell.has_content() { continue }
+                // One row can have more text than all that is wanted.
+                if out.len() > MAX_TEXT_BYTES {
+                    is_cut = true
+                    break
+                }
+                if !is_first { out.push(" | ") }
+                is_first = false
+                sheet_model.push_cell_name(mut out, place.number, cell.column())
+                out.push(": ")
+                shown.clear()
+                push_shown(book, sheet, cell, mut formats, mut shown)
+                push_one_line(mut out, shown)
+                push_formula(mut out, sheet, cell)
+            }
+            if !is_first { out.push("\n") }
+            if out.len() > MAX_TEXT_BYTES { is_cut = true }
+            if is_cut { break }
+        }
+        for comment in sheet.comments {
+            if out.len() > MAX_TEXT_BYTES { is_cut = true }
+            if is_cut { break }
+            out.push("Comment on ")
+            sheet_model.push_cell_name(mut out, comment.row, comment.col)
+            out.push(": ")
+            push_one_line(mut out, comment.text)
+            out.push("\n")
+        }
+        if is_cut {
+            out.push("The rest of the workbook is left out because it is too long.\n")
+            return out
+        }
+    }
+    for note in book.notes { out.push("Note: $note\n") }
+    out
+}
+
+/// What a grid shows in its cells.
+@derive(Copy, Eq, Show)
+pub enum GridText {
+    /// The text the sheet shows.
+    Values
+    /// Formulas where there are any, and otherwise the text.
+    Formulas
+    /// The stored values, without number formats.
+    Raw
+}
+
+@derive(Eq, Show)
+pub struct Grid {
+    pub text: str = ""
+    /// What fit into the text, or none when the area has no content.
+    pub shown: Option<sheet_model.Area> = .None
+    pub complete: bool = true
+}
+
+/// An area as a table with column letters and row numbers, tabs between cells, and rows without content left out. Stops at the
+/// first row that would make the text longer than `max_bytes`. The top row is there even if it alone is longer, up to 8 MiB.
+pub fn grid(book: sheet_model.Workbook, sheet: sheet_model.Sheet, area: sheet_model.Area, show: GridText, max_bytes: u64) -> Grid {
+    let all = sheet.used_area() ?? return Grid {}
+    let used = all.intersect(area) ?? return Grid {}
+    let out = ""
+    for col in used.left..used.right + 1 {
+        out.push("\t")
+        sheet_model.push_col_name(mut out, col)
+    }
+    out.push("\n")
+    let formats = sheet_model.FormatCache.new()
+    let line = ""
+    let shown = ""
+    let last = used.top
+    for place in sheet.rows.range(used.top, used.bottom) {
+        line.clear()
+        std.text.push_u64(mut line, place.number.to_u64() + 1)
+        let next = used.left
+        let is_empty = true
+        for cell in sheet.rows.row(place).cells_in(used.left, used.right) {
+            if !cell.has_content() { continue }
+            for _ in next..cell.column() + 1 { line.push("\t") }
+            next = cell.column() + 1
+            is_empty = false
+            shown.clear()
+            push_grid_text(book, sheet, cell, show, mut formats, mut shown)
+            push_one_line(mut line, shown)
+            if line.len() > MAX_TEXT_BYTES { break }
+        }
+        if is_empty { continue }
+        if out.len() + line.len() > max_bytes && place.number > used.top || line.len() > MAX_TEXT_BYTES {
+            return Grid { text: out, shown: .Some(sheet_model.Area.new(used.top, used.left, last, used.right)), complete: false }
+        }
+        out.push(line)
+        out.push("\n")
+        last = place.number
+    }
+    Grid { text: out, shown: .Some(used), complete: true }
+}
+
+fn push_grid_text(
+    book: sheet_model.Workbook, sheet: sheet_model.Sheet, cell: sheet_model.Cell, show: GridText,
+    mut formats: sheet_model.FormatCache, mut out: str,
+) {
+    if show == .Formulas {
+        if sheet.rows.formula(cell) is .Some(formula) {
+            out.push("=")
+            out.push(formula)
+            return
+        }
+    }
+    if show == .Raw {
+        if cell.number() is .Some(value) {
+            sheet_model.push_full_precision(mut out, value)
+            return
+        }
+        if cell.kind is .Text {
+            out.push(sheet.rows.text(cell))
+            return
+        }
+    }
+    push_shown(book, sheet, cell, mut formats, mut out)
+}

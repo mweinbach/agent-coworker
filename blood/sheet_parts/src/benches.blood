@@ -1,0 +1,68 @@
+/// How quick text files, search and the text of a big sheet are. `blood bench -k sheet_parts`.
+namespace sheet_parts
+
+/// A file with 1,000,000 rows, 8 columns and about 76 MB.
+fn bench_csv() -> str {
+    let out = "id,customer,region,amount,quantity,date,note,ratio\n"
+    let regions: [str; 4] = ["North", "South", "East", "West"]
+    for i in 0..1_000_000u64 {
+        let k = i * 7919 % 1_000_003
+        out.push("${i + 1},Customer ${k % 5_000},${regions[k % 4]},${k % 9_000}.")
+        sheet_model.push_padded(mut out, k % 100, 2)
+        out.push(",${k % 50},2024-0${k % 9 + 1}-1${k % 10},\"order $k, paid\",0.${k % 1_000 + 1_001}\n")
+    }
+    out
+}
+
+fn bench_book() -> sheet_model.Workbook {
+    let bytes = std.bytes.of_str(bench_csv())
+    try { read_values(bytes, "sales.csv", office_files.Progress.new())? } catch { Error { .. } => sheet_model.Workbook.new(.Csv) }
+}
+
+/// Reads 1,000,000 rows.
+pub fn bench_read_csv(mut b: std.perf.Bencher) -> u64 {
+    let bytes = std.bytes.of_str(bench_csv())
+    let acc: u64 = 0
+    while b.step() {
+        let read = try { read_values(bytes, "sales.csv", office_files.Progress.new())?.sheets[0].rows.cell_count() } catch { Error { .. } => 0 }
+        acc = acc.wrapping_add(read)
+    }
+    acc
+}
+
+/// Writes 1,000,000 rows.
+pub fn bench_write_csv(mut b: std.perf.Bencher) -> u64 {
+    let book = bench_book()
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(try { write_csv(book, book.sheets[0], "a.csv", .Shown)?.len() } catch { Error { .. } => 0 })
+    }
+    acc
+}
+
+/// Writes 1,000,000 rows without rounding.
+pub fn bench_write_csv_exact(mut b: std.perf.Bencher) -> u64 {
+    let book = bench_book()
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(try { write_csv(book, book.sheets[0], "a.csv", .Exact)?.len() } catch { Error { .. } => 0 })
+    }
+    acc
+}
+
+/// Looks through 8,000,000 cells for a text that few of them have.
+pub fn bench_find(mut b: std.perf.Bencher) -> u64 {
+    let book = bench_book()
+    let progress = office_files.Progress.new()
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(find(book, 0, "ORDER 77777", progress).cells.len()) }
+    acc
+}
+
+/// The first 8 MiB of the text of a big sheet.
+pub fn bench_workbook_text(mut b: std.perf.Bencher) -> u64 {
+    let book = bench_book()
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(workbook_text(book).len()) }
+    acc
+}

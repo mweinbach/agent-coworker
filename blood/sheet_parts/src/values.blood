@@ -1,0 +1,57 @@
+/// Small things that reading parts needs everywhere.
+namespace sheet_parts
+
+/// Bytes of the longest name of a font, a style or a number format that is kept. Excel allows 255 characters.
+const MAX_NAME: u64 = 1024
+
+/// A name that thousands of cells may repeat, so it can't be endless.
+fn short_name(move name: str) -> str {
+    if name.len() <= MAX_NAME { name } else { name[..name.floor_char_boundary(MAX_NAME)].clone() }
+}
+
+/// The start of a text of at most so many bytes, cut between characters.
+fn start_of(text: str, most: u64) -> view str { if text.len() <= most { text[..] } else { text[..text.floor_char_boundary(most)] } }
+
+/// An attribute that is true or false. `missing` is for one that isn't there, and what makes no sense is false.
+fn is_on(x: office_files.Xml, id: office_files.NodeId, name: str, missing: bool) -> bool {
+    match x.attr(id, name) { .Some(value) => office_files.flag_of(value) ?? false, .None => missing }
+}
+
+/// Whether there is a child, and it doesn't say that it is off.
+fn has_on(x: office_files.Xml, id: office_files.NodeId, name: str) -> bool {
+    match x.child(id, name) { .Some(child) => is_on(x, child, "val", true), .None => false }
+}
+
+/// The start of a text with at most so many characters.
+fn first_chars(text: str, most: u64) -> view str {
+    let at: u64 = 0
+    let left = most
+    while at < text.len() && left > 0 {
+        at += std.text.decode_char(text, at).len
+        left -= 1
+    }
+    text[..at]
+}
+
+/// Areas of one list that are read.
+const MAX_AREAS: u64 = 100000
+
+/// The areas in a list with spaces between them, such as `A1 B2:C3`. What is no area is left out.
+pub fn read_areas(text: str) -> Vec<sheet_model.Area> {
+    let out: Vec<sheet_model.Area> = []
+    let seen: u64 = 0
+    let from: u64 = 0
+    for i in 0..=text.len() {
+        if i < text.len() && text.byte(i) > ' ' { continue }
+        if i > from {
+            if seen == MAX_AREAS { break }
+            seen += 1
+            if sheet_model.Area.parse(text[from..i]) is .Some(area) { out.push(area) }
+        }
+        from = i + 1
+    }
+    out
+}
+
+/// Adds an attribute to a tag that isn't closed yet.
+fn push_attr(mut out: str, name: str, value: str) { out.push(" $name=\"${office_files.escape_attribute(value, .Sheet)}\"") }

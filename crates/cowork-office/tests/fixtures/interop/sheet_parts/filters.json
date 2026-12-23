@@ -1,0 +1,21 @@
+[
+["Values { values: [\"north\", \"12.5\", \"TRUE\", \"#N/A\"], dates: [], has_blanks: true }","<filterColumn colId=\"0\"><filters blank=\"1\"><filter val=\"north\"/><filter val=\"12.5\"/><filter val=\"TRUE\"/><filter val=\"#N/A\"/></filters>","00011001010001000000110110111101000100001000011010110011011"],
+["Values { values: [], dates: [[2023], [2024, 2], [2024, 3, 1]], has_blanks: false }","<filterColumn colId=\"0\"><filters><dateGroupItem year=\"2023\" dateTimeGrouping=\"year\"/><dateGroupItem year=\"2024\" month=\"2\" dateTimeGrouping=\"month\"/><dateGroupItem year=\"2024\" month=\"3\" day=\"1\" dateTimeGrouping=\"day\"/></filters>","00000000000000000000000000000010000000000001000000000000000"],
+["Values { values: [], dates: [], has_blanks: true }","<filterColumn colId=\"0\"><filters blank=\"1\"/>","00001000010000000000110000000001000100000000000000110001000"],
+["Conditions([\">=100\", \"<45100\"], false)","<filterColumn colId=\"0\"><customFilters and=\"1\"><customFilter operator=\"greaterThanOrEqual\" val=\"100\"/><customFilter operator=\"lessThan\" val=\"45100\"/></customFilters>","00100010000000001100000000000000100000010001000000000000100"],
+["Conditions([\"=n*\", \"<>North\"], true)","<filterColumn colId=\"0\"><customFilters><customFilter val=\"n*\"/><customFilter operator=\"notEqual\" val=\"North\"/></customFilters>","11111111111111111111111111111111111111111111111111111111111"],
+["Conditions([\"<>\"], false)","<filterColumn colId=\"0\"><customFilters and=\"1\"><customFilter operator=\"notEqual\" val=\" \"/></customFilters>","11110111101111111111001111111110111011111111111111001110111"],
+["Conditions([\"=é~*\"], false)","<filterColumn colId=\"0\"><customFilters and=\"1\"><customFilter val=\"é~*\"/></customFilters>","00000000000000000000001000000000000000000100000000000100000"],
+["Conditions([\"<=2023-06-30\"], false)","<filterColumn colId=\"0\"><customFilters and=\"1\"><customFilter operator=\"lessThanOrEqual\" val=\"2023-06-30\"/></customFilters>","00100110100100001111000001000000110001110011000100000000100"],
+["Conditions([\">north\"], false)","<filterColumn colId=\"0\"><customFilters and=\"1\"><customFilter operator=\"greaterThan\" val=\"north\"/></customFilters>","00000000000010100000001000000000001000000100000001001100000"],
+["Top { count: 5, is_top: true, is_percent: false }","<filterColumn colId=\"0\"><top10 val=\"5\"/>","00000000000000001000000000000010100000000001000000000000100"],
+["Top { count: 30, is_top: false, is_percent: true }","<filterColumn colId=\"0\"><top10 top=\"0\" percent=\"1\" val=\"30\"/>","00000100100100000001000000000000000001100000000000000000000"],
+["Fill(Some([255, 0, 0]))","<filterColumn colId=\"0\"><colorFilter dxfId=\"0\"/>","00010001100101000011000011011100010001101000000110000010011"],
+["Fill(None)","<filterColumn colId=\"0\"><colorFilter dxfId=\"0\"/>","11101110011010111100111100100011101110010111111001111101100"],
+["FontColor(Some([0, 0, 255]))","<filterColumn colId=\"0\"><colorFilter dxfId=\"0\" cellColor=\"0\"/>","00000000000000000000000100000000000000000000000000000000000"],
+["FontColor(Some([0, 0, 0]))","<filterColumn colId=\"0\"><colorFilter dxfId=\"0\" cellColor=\"0\"/>","11111111111111111111111011111111111111111111111111111111111"],
+["Average { is_above: true }","<filterColumn colId=\"0\"><dynamicFilter type=\"aboveAverage\"/>","00000000000000000000000000000010000000000001000000000000000"],
+["Average { is_above: false }","<filterColumn colId=\"0\"><dynamicFilter type=\"belowAverage\"/>","00100110100100001111000001000000110001110010000100000000100"],
+["Period(Month(3))","<filterColumn colId=\"0\"><dynamicFilter type=\"M3\"/>","00000000000000000000000000000000000000000000000000000000000"],
+["Period(Quarter(4))","<filterColumn colId=\"0\"><dynamicFilter type=\"Q4\"/>","00000000000000000000000000000000100000000000000000000000000"]
+]

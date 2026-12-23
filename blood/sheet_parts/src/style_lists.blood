@@ -1,0 +1,171 @@
+/// The numbered lists of `styles.xml`, with a quick way to an entry that is there already.
+namespace sheet_parts
+
+/// Excel refuses files with more cell formats than this.
+const MAX_FORMATS: u64 = 65000
+/// The first number that a file can give to a number format of its own.
+const FIRST_OWN_FORMAT: u64 = 164
+/// Numbers of number formats up to this are given out one after the other.
+const LAST_OWN_FORMAT: u64 = 65535
+
+/// The lists in the order of the file.
+const STYLE_ORDER: [str; 11] = [
+    "numFmts", "fonts", "fills", "borders", "cellStyleXfs", "cellXfs", "cellStyles", "dxfs", "tableStyles", "colors", "extLst",
+]
+
+/// Stands for an element with everything in it. Elements that say the same have the same one.
+@derive(Copy, Eq, Ord)
+struct ItemKey { high: u64, low: u64 }
+
+/// The entries of a list, such as the `font` elements in `fonts`.
+///
+/// The tree can go back to an older state while this stays. So [[ItemList.refresh]] looks whether the last entry is still
+/// the same one.
+struct ItemList {
+    list: str
+    item: str
+    parent: Option<office_files.NodeId> = .None
+    last: Option<office_files.NodeId> = .None
+    ids: Vec<office_files.NodeId> = []
+    /// The first entry that says something. Made when the first entry is added.
+    places: std.BTreeMap<ItemKey, u32> = std.BTreeMap.new()
+    has_places: bool = false
+}
+
+fn ItemList.new(list: str, item: str) -> ItemList { ItemList { list: list.clone(), item: item.clone() } }
+
+/// The entries of a list, in a row.
+fn entries(x: office_files.Xml, list: str, item: str) -> Vec<office_files.NodeId> {
+    match x.child(x.root(), list) { .Some(parent) => x.all(parent, item), .None => [] }
+}
+
+fn last_node(x: office_files.Xml, parent: Option<office_files.NodeId>) -> Option<office_files.NodeId> { x.last_child(parent?) }
+
+/// Reads the list again when somebody changed it.
+fn ItemList.refresh(mut l: ItemList, x: office_files.Xml) {
+    let parent = x.child(x.root(), l.list)
+    let last = last_node(x, parent)
+    if parent == l.parent && last == l.last { return }
+    l.parent = parent
+    l.last = last
+    l.ids = entries(x, l.list, l.item)
+    l.places = std.BTreeMap.new()
+    l.has_places = false
+}
+
+/// The entry with a number.
+fn ItemList.at(mut l: ItemList, x: office_files.Xml, index: u64) -> Option<office_files.NodeId> {
+    l.refresh(x)
+    l.ids.get_cloned(index)
+}
+
+/// The number of the entry that says the same as `made`.
+fn ItemList.find(mut l: ItemList, x: office_files.Xml, made: ItemKey) -> Option<u64> {
+    l.refresh(x)
+    if !l.has_places {
+        l.has_places = true
+        for i in 0..l.ids.len() {
+            let key = key_of(x, l.ids[i])
+            if !l.places.contains(key) { l.places.insert(key, i.to_u32()) }
+        }
+    }
+    .Some((l.places.get_cloned(made)?).to_u64())
+}
+
+/// Adds the root of `made` to the list, or finds the entry that says the same.
+fn ItemList.add(mut l: ItemList, mut x: office_files.Xml, made: office_files.Xml) -> u64 fails { Error } {
+    let key = key_of(made, made.root())
+    if l.find(x, key) is .Some(at) { return at }
+    if l.ids.len() >= std.u32.MAX.to_u64() { fail Error { message: "The workbook has too many different styles." } }
+    let item = x.fragment(made.outer(made.root())) catch { office_files.Error { message } => fail Error { message } }
+    let parent = x.ensure(x.root(), l.list, STYLE_ORDER)
+    x.append(parent, item)
+    let at = l.ids.len()
+    x.set_attr(parent, "count", "${at + 1}")
+    l.parent = .Some(parent)
+    l.last = .Some(item)
+    l.ids.push(item)
+    l.places.insert(key, at.to_u32())
+    at
+}
+
+/// What an element says: names, attributes with their values, texts, and all of the elements in it.
+fn key_of(x: office_files.Xml, id: office_files.NodeId) -> ItemKey {
+    let b = std.bytes.Bytes.with_capacity(256)
+    push_node(x, id, mut b)
+    let hash = std.crypto.sha256(b)
+    ItemKey { high: std.bytes.load_u64_le(hash, 0), low: std.bytes.load_u64_le(hash, 8) }
+}
+
+/// Lengths in front of every text keep different elements apart. Depth is limited by the reader of the tree.
+fn push_node(x: office_files.Xml, id: office_files.NodeId, mut out: std.bytes.Bytes) {
+    if !x.is_element(id) {
+        push_piece(mut out, 't', x.raw(id))
+        return
+    }
+    push_piece(mut out, 'e', x.full_name(id))
+    for a in x.attrs(id) {
+        push_piece(mut out, 'n', a.name)
+        push_piece(mut out, 'v', a.value)
+    }
+    let at = x.first_child(id)
+    while at is .Some(child) {
+        push_node(x, child, mut out)
+        at = x.next(child)
+    }
+    out.push_byte('/')
+}
+
+fn push_piece(mut out: std.bytes.Bytes, kind: u8, text: str) {
+    out.push_byte(kind)
+    out.push_u64_le(text.len())
+    out.push_str(text)
+}
+
+/// The number formats of a file by their numbers and codes.
+struct FormatList {
+    parent: Option<office_files.NodeId> = .None
+    last: Option<office_files.NodeId> = .None
+    codes: std.BTreeMap<u64, str> = std.BTreeMap.new()
+    ids: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    highest: u64 = 0
+    count: u64 = 0
+}
+
+fn FormatList.refresh(mut l: FormatList, x: office_files.Xml) {
+    let parent = x.child(x.root(), "numFmts")
+    let last = last_node(x, parent)
+    if parent == l.parent && last == l.last { return }
+    l = FormatList { parent, last }
+    for id in entries(x, "numFmts", "numFmt") {
+        l.count += 1
+        let .Some(number) = x.whole(id, "numFmtId") else { continue }
+        // A number of 32 bits is all that any program uses.
+        if number > std.u32.MAX.to_u64() { continue }
+        let .Some(code) = x.attr(id, "formatCode") else { continue }
+        l.note(number, short_name(move code))
+    }
+}
+
+/// The first of two formats with the same number or code counts.
+fn FormatList.note(mut l: FormatList, number: u64, move code: str) {
+    l.highest = std.num.max(l.highest, number)
+    if !l.ids.contains(code) { l.ids.insert(code.clone(), number) }
+    if !l.codes.contains(number) { l.codes.insert(number, move code) }
+}
+
+/// The code of a number format. Numbers that nothing explains mean the usual one.
+fn FormatList.code(l: FormatList, number: u64) -> str {
+    if l.codes.get_view(number) is .Some(code) { return code.to_owned() }
+    if number > LAST_OWN_FORMAT { return "General" }
+    sheet_model.builtin_format(number.to_u32()) ?? "General"
+}
+
+/// A number that no format has.
+fn FormatList.free(l: FormatList) -> u64 {
+    let next = std.num.max(l.highest + 1, FIRST_OWN_FORMAT)
+    if next <= LAST_OWN_FORMAT { return next }
+    next = FIRST_OWN_FORMAT
+    while l.codes.contains(next) { next += 1 }
+    next
+}

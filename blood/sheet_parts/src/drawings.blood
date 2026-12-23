@@ -1,0 +1,153 @@
+/// Pictures, charts and shapes on a sheet.
+namespace sheet_parts
+
+const MAX_DRAWINGS: u64 = 2000
+/// Bytes of the charts of one sheet that are read. The same part can be there again and again.
+const MAX_CHART_BYTES: u64 = 268435456
+
+/// A length in points. Nothing on a sheet is further away than the limit.
+fn emu(value: Option<f64>) -> f64 { std.f64.clamp((value ?? 0.0) / EMU_PER_POINT, -1000000.0, 1000000.0) }
+
+/// The number in the text of a child.
+fn number_in(x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<f64> { office_files.number_of(x.all_text(x.child(id, name)?)) }
+
+fn read_point(x: office_files.Xml, id: office_files.NodeId) -> sheet_model.AnchorPoint {
+    sheet_model.AnchorPoint {
+        row: std.f64.clamp(number_in(x, id, "row") ?? 0.0, 0.0, (sheet_model.MAX_ROWS - 1).to_f64()).to_u32()
+        col: std.f64.clamp(number_in(x, id, "col") ?? 0.0, 0.0, (sheet_model.MAX_COLS - 1).to_f64()).to_u32()
+        dx: emu(number_in(x, id, "colOff"))
+        dy: emu(number_in(x, id, "rowOff"))
+    }
+}
+
+/// Where an entry of a drawing sits.
+pub fn read_anchor(x: office_files.Xml, id: office_files.NodeId) -> sheet_model.Anchor {
+    let anchor = sheet_model.Anchor {}
+    if x.child(id, "pos") is .Some(pos) {
+        // A fixed place on the sheet counts from its first cell.
+        anchor.start = sheet_model.AnchorPoint { dx: emu(x.number(pos, "x")), dy: emu(x.number(pos, "y")) }
+    } else if x.child(id, "from") is .Some(from) {
+        anchor.start = read_point(x, from)
+    }
+    if x.child(id, "to") is .Some(to) { anchor.end = .Some(read_point(x, to)) }
+    if x.child(id, "ext") is .Some(size) { anchor.size = .Some(sheet_model.Size { width: emu(x.number(size, "cx")), height: emu(x.number(size, "cy")) }) }
+    anchor
+}
+
+fn is_hidden(x: office_files.Xml, content: office_files.NodeId) -> bool {
+    match properties_of(x, content) { .Some(own) => is_on(x, own, "hidden", false), .None => false }
+}
+
+/// The name of a picture, chart or shape. Content for newer programs comes first and has it, while what stands in for it can
+/// be without one.
+pub fn name_of(x: office_files.Xml, anchor: office_files.NodeId) -> str {
+    let at: Option<office_files.NodeId> = .Some(anchor)
+    while at is .Some(e) {
+        if x.is_element(e) && x.is(e, "cNvPr") {
+            if x.attr(e, "name") is .Some(name) { return short_name(move name) }
+        }
+        at = x.next_inside(anchor, e)
+    }
+    ""
+}
+
+/// Whether an entry of a drawing is one that [[read_drawings]] lists among those that can be seen.
+pub fn is_shown(x: office_files.Xml, anchor: office_files.NodeId) -> bool {
+    if !x.tag(anchor).ends_with("Anchor") { return false }
+    match content_of(x, anchor) { .Some(content) => !is_hidden(x, content), .None => false }
+}
+
+/// The slicer or timeline that an entry of a drawing stands for.
+pub fn slicer_name(x: office_files.Xml, anchor: office_files.NodeId) -> Option<str> {
+    let frame = x.path(anchor, ["AlternateContent", "Choice", "graphicFrame"])
+    if frame.is_none() { frame = x.child(anchor, "graphicFrame") }
+    let data = x.path(frame?, ["graphic", "graphicData"])?
+    let own = x.child(data, "slicer")
+    if own.is_none() { own = x.child(data, "timeslicer") }
+    .Some(short_name(unescape_text(x.attr(own?, "name")?)))
+}
+
+/// Newer kinds of content come with a picture of themselves for older programs.
+fn content_of(x: office_files.Xml, anchor: office_files.NodeId) -> Option<office_files.NodeId> {
+    let at = x.first_element(anchor)
+    while at is .Some(e) {
+        match x.tag(e) {
+            "pic" | "graphicFrame" | "sp" | "grpSp" | "cxnSp" => return at
+            "AlternateContent" => {
+                for name in ["Fallback", "Choice"] {
+                    if x.child(e, name) is .Some(own) {
+                        let found = x.first_element(own)
+                        if found.is_some() { return found }
+                    }
+                }
+            }
+            _ => {}
+        }
+        at = x.next_element(e)
+    }
+    .None
+}
+
+/// Reads the drawings in a part, for [[sheet_model.Sheet.drawings]] and [[sheet_model.Sheet.hidden_drawings]]. A part that
+/// isn't there has none.
+///
+/// Slicers get only their name: the parts with the rest are read later. The buttons with macros in the same part are for the
+/// package that knows macros.
+pub fn read_drawings(p: office_files.Package, part: str, palette: Palette, mut sheet: sheet_model.Sheet) fails { Error } {
+    if !p.has(part) { return }
+    let x = part_xml(p, part)?
+    let links = Links.new(p.relations(part) catch { office_files.Error { message } => fail Error { message } })
+    let gaps = Gaps {}
+    let room = MAX_CHART_BYTES
+    for anchor in x.elements(x.root()) {
+        if sheet.drawings.len() + sheet.hidden_drawings.len() >= MAX_DRAWINGS { return }
+        if !x.tag(anchor).ends_with("Anchor") { continue }
+        let .Some(content) = content_of(x, anchor) else { continue }
+        let kind: sheet_model.DrawingKind = if slicer_name(x, anchor) is .Some(name) {
+            .Slicer(std.Box.new(sheet_model.Slicer.named(name)))
+        } else {
+            match x.tag(content) {
+                "pic" => read_picture(x, content, links)
+                "graphicFrame" => read_frame(p, x, content, links, palette, mut gaps, mut room)?
+                "sp" | "cxnSp" => .Shape(std.Box.new(read_shape(x, content, palette)))
+                _ => .Other("a group of shapes")
+            }
+        }
+        let made = sheet_model.Drawing { name: name_of(x, anchor), anchor: read_anchor(x, anchor), kind, setup: read_setup(x, anchor, content, links) }
+        if is_hidden(x, content) { sheet.hidden_drawings.push(move made) } else { sheet.drawings.push(move made) }
+    }
+}
+
+fn part_xml(p: office_files.Package, part: str) -> office_files.Xml fails { Error } {
+    p.read_xml(part) catch { office_files.Error { message } => fail Error { message } }
+}
+
+fn read_frame(
+    p: office_files.Package, x: office_files.Xml, content: office_files.NodeId, links: Links, palette: Palette, mut gaps: Gaps, mut room: u64,
+) -> sheet_model.DrawingKind fails { Error } {
+    let id: Option<str> = .None
+    if x.path(content, ["graphic", "graphicData", "chart"]) is .Some(chart) { id = x.rel_id(chart, "id") }
+    let .Some(part) = links.part(id) else { return .Other("a diagram") }
+    if !p.has(part) { return .Other("a chart whose data is missing") }
+    let own = part_xml(p, part)?
+    // About as many as the bytes that it was read from.
+    let size = own.node_count() * 16
+    if size > room { return .Other("a chart that is too large") }
+    room -= size
+    .Chart(std.Box.new(read_chart_within(own, own.root(), part, palette, mut gaps)))
+}
+
+fn read_picture(x: office_files.Xml, id: office_files.NodeId, links: Links) -> sheet_model.DrawingKind {
+    let .Some(fill) = x.child(id, "blipFill") else { return .Other("a picture") }
+    let embed: Option<str> = .None
+    if x.child(fill, "blip") is .Some(blip) { embed = x.rel_id(blip, "embed") }
+    let .Some(part) = links.part(embed) else { return .Other("a picture stored outside the file") }
+    let crop: Option<sheet_model.Crop> = .None
+    if x.child(fill, "srcRect") is .Some(r) {
+        let own = sheet_model.Crop { left: cut_part(x, r, "l"), top: cut_part(x, r, "t"), right: cut_part(x, r, "r"), bottom: cut_part(x, r, "b") }
+        if own.left > 0.0 || own.top > 0.0 || own.right > 0.0 || own.bottom > 0.0 { crop = .Some(own) }
+    }
+    .Picture { part, crop }
+}
+
+fn cut_part(x: office_files.Xml, id: office_files.NodeId, side: str) -> f64 { std.f64.clamp((x.number(id, side) ?? 0.0) / 100000.0, 0.0, 0.99) }

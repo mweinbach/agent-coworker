@@ -1,0 +1,189 @@
+/// Reads shapes, text boxes and lines, and what every drawing can have.
+namespace sheet_parts
+
+/// Units of a degree.
+const TURN: f64 = 60000.0
+const MAX_HANDLES: u64 = 64
+/// Characters of the longest text that Excel allows in a shape.
+const MAX_SHAPE_TEXT: u64 = 32767
+
+fn fill_of(x: office_files.Xml, id: office_files.NodeId, palette: Palette) -> Option<drawing.Color> {
+    palette.drawing_color(x, x.child(id, "solidFill")?)
+}
+
+/// A color that the style of a shape names.
+fn style_color(x: office_files.Xml, id: office_files.NodeId, name: str, palette: Palette) -> Option<drawing.Color> {
+    palette.drawing_color(x, x.child(x.child(id, "style")?, name)?)
+}
+
+/// The type of an end of a line, when it has one.
+fn has_arrow(x: office_files.Xml, line: office_files.NodeId, name: str) -> bool {
+    let .Some(end) = x.child(line, name) else { return false }
+    (x.attr(end, "type") ?? "none") != "none"
+}
+
+/// How much of a solid fill can be seen through.
+fn transparency_of(x: office_files.Xml, properties: office_files.NodeId) -> Option<f64> {
+    let color = x.first_element(x.child(properties, "solidFill")?)?
+    .Some(std.f64.clamp(1.0 - x.number(x.child(color, "alpha")?, "val")? / 100000.0, 0.0, 1.0))
+}
+
+/// A shape, or a line that connects others.
+pub fn read_shape(x: office_files.Xml, id: office_files.NodeId, palette: Palette) -> sheet_model.Shape {
+    let shape = sheet_model.Shape { is_line: x.is(id, "cxnSp"), weight: 1.0 }
+    if x.path(id, ["nvSpPr", "cNvSpPr"]) is .Some(own) { shape.is_text_box = is_on(x, own, "txBox", false) }
+    shape.line = style_color(x, id, "lnRef", palette)
+    if x.child(id, "spPr") is .Some(properties) {
+        if x.child(properties, "prstGeom") is .Some(geometry) {
+            shape.outline = short_name(x.attr(geometry, "prst") ?? "")
+            shape.is_line = shape.is_line || shape.outline == "line"
+            if x.child(geometry, "avLst") is .Some(list) { shape.handles = read_handles(x, list) }
+        }
+        if !shape.is_line && x.child(properties, "noFill").is_none() {
+            shape.fill = fill_of(x, properties, palette)
+            if shape.fill.is_none() { shape.fill = style_color(x, id, "fillRef", palette) }
+        }
+        shape.transparency = transparency_of(x, properties) ?? 0.0
+        if x.child(properties, "ln") is .Some(line) {
+            if x.child(line, "noFill").is_some() { shape.line = .None } else if fill_of(x, line, palette) is .Some(color) { shape.line = .Some(color) }
+            if x.number(line, "w") is .Some(width) { shape.weight = std.f64.clamp(width / EMU_PER_POINT, 0.0, 200.0) }
+            if x.val(line, "prstDash") is .Some(dash) && dash != "solid" { shape.dash = .Some(short_name(move dash)) }
+            shape.arrow_at_start = has_arrow(x, line, "headEnd")
+            shape.arrow_at_end = has_arrow(x, line, "tailEnd")
+        }
+    }
+    if x.child(id, "txBody") is .Some(body) { read_shape_text(x, body, palette, mut shape) }
+    if shape.color.is_none() { shape.color = style_color(x, id, "fontRef", palette) }
+    shape
+}
+
+fn read_handles(x: office_files.Xml, list: office_files.NodeId) -> Vec<sheet_model.ShapeHandle> {
+    let out: Vec<sheet_model.ShapeHandle> = []
+    let guides = x.all(list, "gd")
+    for i in 0..std.num.min(guides.len(), MAX_HANDLES) {
+        let .Some(name) = x.attr(guides[i], "name") else { continue }
+        let formula = x.attr(guides[i], "fmla") ?? ""
+        if !formula.starts_with("val ") { continue }
+        if office_files.number_of(formula[4..]) is .Some(value) { out.push(sheet_model.ShapeHandle { name: short_name(move name), value }) }
+    }
+    out
+}
+
+fn read_shape_text(x: office_files.Xml, body: office_files.NodeId, palette: Palette, mut shape: sheet_model.Shape) {
+    if x.child(body, "bodyPr") is .Some(own) {
+        let anchor = x.attr(own, "anchor") ?? ""
+        shape.is_centered = anchor == "ctr"
+        shape.is_at_bottom = anchor == "b"
+    }
+    let paragraphs = x.all(body, "p")
+    let is_first = true
+    for i in 0..paragraphs.len() {
+        if i > 0 { shape.text.push("\n") } else {
+            let align = if x.child(paragraphs[i], "pPr") is .Some(own) { x.attr(own, "algn") ?? "" } else { "" }
+            shape.align = match align { "ctr" => .Center, "r" => .Right, "just" => .Justify, _ => .Left }
+        }
+        let at = x.first_element(paragraphs[i])
+        while at is .Some(run) {
+            at = x.next_element(run)
+            if x.is(run, "br") { shape.text.push("\n") }
+            if !x.is(run, "r") && !x.is(run, "fld") { continue }
+            if x.child(run, "t") is .Some(t) { shape.text.push(x.all_text(t)) }
+            // The first letters stand for the looks of all.
+            if is_first && x.child(run, "rPr") is .Some(look) { read_letters(x, look, palette, mut shape) }
+            is_first = false
+        }
+        if shape.text.len() > MAX_SHAPE_TEXT { break }
+    }
+    // One character has at most four bytes, so shorter texts need no counting.
+    if shape.text.len() > MAX_SHAPE_TEXT { shape.text = first_chars(shape.text, MAX_SHAPE_TEXT).to_owned() }
+}
+
+fn read_letters(x: office_files.Xml, look: office_files.NodeId, palette: Palette, mut shape: sheet_model.Shape) {
+    shape.bold = is_on(x, look, "b", false)
+    shape.italic = is_on(x, look, "i", false)
+    shape.underline = (x.attr(look, "u") ?? "none") != "none"
+    if x.number(look, "sz") is .Some(size) { shape.size = .Some(std.f64.clamp(size / 100.0, 1.0, 400.0)) }
+    shape.color = fill_of(x, look, palette)
+    if x.child(look, "latin") is .Some(latin) && x.attr(latin, "typeface") is .Some(font) && !font.starts_with("+") {
+        shape.font = .Some(short_name(move font))
+    }
+}
+
+/// The relations of a part, with a quick way to one of them.
+pub struct Links { priv list: Vec<office_files.Relation>, priv places: std.BTreeMap<str, u64> }
+
+pub fn Links.new(move list: Vec<office_files.Relation>) -> Links {
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..list.len() { if !places.contains(list[i].id) { places.insert(list[i].id.clone(), i) } }
+    Links { list, places }
+}
+
+/// The part that an id leads to. None for what is outside of the file.
+pub fn Links.part(l: Links, id: Option<str>) -> Option<str> {
+    let at = l.places.get_cloned(id?)?
+    if l.list[at].is_external || l.list[at].path == "" { .None } else { .Some(l.list[at].path.clone()) }
+}
+
+/// Where a click on something leads: an address, or a place in the workbook that starts with `#`.
+fn Links.target(l: Links, id: str) -> Option<str> {
+    let at = l.places.get_cloned(id)?
+    if l.list[at].is_external { return .Some(l.list[at].target.clone()) }
+    let target: view str = l.list[at].target
+    let place = std.bytes.find_byte(target, 0, target.len(), '#')
+    if place == target.len() { .None } else { .Some(target[place..].clone()) }
+}
+
+/// The element with the name, the description and the link of a drawing.
+fn properties_of(x: office_files.Xml, content: office_files.NodeId) -> Option<office_files.NodeId> {
+    let at = x.first_element(content)
+    while at is .Some(e) {
+        let found = x.child(e, "cNvPr")
+        if found.is_some() { return found }
+        at = x.next_element(e)
+    }
+    .None
+}
+
+/// Whether one of the locks on a drawing keeps its proportions.
+fn keeps_ratio(x: office_files.Xml, content: office_files.NodeId) -> bool {
+    for outer in x.elements(content) {
+        for own in x.elements(outer) {
+            let at = x.first_element(own)
+            while at is .Some(e) {
+                if x.tag(e).ends_with("Locks") {
+                    if is_on(x, e, "noChangeAspect", false) { return true }
+                    break
+                }
+                at = x.next_element(e)
+            }
+        }
+    }
+    false
+}
+
+/// What a drawing has besides its content. `anchor` is its entry, and `content` the picture, shape or frame in it.
+pub fn read_setup(x: office_files.Xml, anchor: office_files.NodeId, content: office_files.NodeId, links: Links) -> sheet_model.DrawingSetup {
+    let edit_as = x.attr(anchor, "editAs") ?? ""
+    let setup = sheet_model.DrawingSetup {
+        placement: if x.is(anchor, "absoluteAnchor") || edit_as == "absolute" { .Free } else if x.is(anchor, "oneCellAnchor") || edit_as == "oneCell" { .Move } else { .MoveAndSize }
+        keeps_ratio: keeps_ratio(x, content)
+    }
+    let own = x.child(content, "spPr")
+    if own.is_none() { own = x.child(content, "grpSpPr") }
+    if own is .Some(shape) && x.child(shape, "xfrm") is .Some(frame) {
+        if x.number(frame, "rot") is .Some(turn) { setup.rotation = std.f64.rem_euclid(turn / TURN, 360.0) }
+        setup.flip_across = is_on(x, frame, "flipH", false)
+        setup.flip_down = is_on(x, frame, "flipV", false)
+    }
+    if x.attr(content, "macro") is .Some(name) && sheet_model.trim(name) != "" { setup.macro_name = .Some(name) }
+    if properties_of(x, content) is .Some(properties) {
+        setup.alt_text = x.attr(properties, "descr") ?? ""
+        setup.link = read_link(x, properties, links)
+    }
+    setup
+}
+
+fn read_link(x: office_files.Xml, properties: office_files.NodeId, links: Links) -> Option<sheet_model.DrawingLink> {
+    let click = x.child(properties, "hlinkClick")?
+    .Some(sheet_model.DrawingLink { target: links.target(x.rel_id(click, "id")?)?, tip: x.attr(click, "tooltip") ?? "" })
+}

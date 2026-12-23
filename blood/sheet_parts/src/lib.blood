@@ -1,12 +1,59 @@
 /// `sheet_parts`: the parts of a workbook beside its cells, and workbooks as text.
 ///
-/// - Styles, colors, charts, shapes, notes, filters and protection, as files write them.
-/// - Workbooks as text for models, and as CSV.
-/// - Small things that everybody who reads or writes a workbook needs: [[format_number]], [[escape_text]], [[split_range]],
-///   [[tint]] and [[theme_xml]].
+/// ## Parts
 ///
-/// Different from Rust on purpose:
-/// - A color with a character that is no digit has no value. Rust reads `+1` as a digit pair.
+/// Trees come from `office_files` and belong to its package, so each call gets the tree with the element to read.
+///
+/// - [[StyleSheet]] knows `styles.xml`: [[StyleSheet.cell_styles]], [[StyleSheet.named_styles]] and [[StyleSheet.changes]]
+///   read it, and [[StyleSheet.patched]] finds or adds the style that is another one with a [[StylePatch]]. What it doesn't
+///   know stays where it is. [[StyleSheet.run_font]] writes the look of a stretch of text. [[read_theme]] and [[Palette]] are
+///   for colors.
+/// - [[read_drawings]] puts pictures, charts, shapes and names of slicers on a sheet, with [[read_chart]] and [[read_shape]].
+/// - [[read_comments]], then [[read_boxes]], then [[read_talks]] with [[read_people]] read notes and conversations.
+/// - [[read_protection]], [[read_edit_ranges]] and [[read_lock]] with what writes them, [[new_password]] and
+///   [[fits_password]].
+/// - [[read_columns]] and [[write_rule]] for the rules of filters, [[passing]] for the rows that they show.
+///
+/// ## Text
+///
+/// - [[read_csv]] and [[write_csv]] for whole files. [[CsvReader]] and [[CsvWriter]] do a stretch of a file, for those who
+///   change one. A field is a part of the file until it is known to be a number or goes into the texts of the rows.
+/// - [[workbook_text]], [[grid]], [[overview]], [[formats]] and [[find_text]] describe a workbook for models, and [[find]] is
+///   the search of the app.
+///
+/// Small things for everybody who reads or writes a workbook: [[format_number]], [[escape_text]], [[split_range]], [[tint]]
+/// and [[theme_xml]].
+///
+/// Nothing here looks at the clock or makes random numbers: the time and the salt of a password come from the caller.
+///
+/// ## Different from Rust on purpose
+///
+/// Colors and styles:
+/// - A color with a character that is no digit has no value. Rust reads `+1` as a pair of digits.
+/// - A style counts only the elements of its list that are of the right kind.
+/// - A rotation other than 0 to 180 and 255 is none. Colors of a scheme are `accent1` to `accent6`, and not `accent9`.
+/// - Names and number formats are cut at 1,024 bytes, and 65,000 looks of rules are read.
+/// - A number format gets a free number from 164 to 65,535. Rust counts on from the highest one, past what Excel opens.
+/// - A change that would pass the limit of styles fails before it adds something.
+/// - A rule that takes an underline away says so with `<u val="none"/>`. Rust writes nothing, so the underline stays.
+/// - A left or right border that is set replaces one that the file calls `start` or `end`. Rust leaves both.
+/// - The look of a text has the prefix of the part it goes into.
+///
+/// Drawings, filters and passwords:
+/// - The charts of a sheet have at most 4,000,000 points without a value and 256 MiB of parts. The text of a shape ends at
+///   32,767 bytes. Rust has a limit for each chart only, and checks a text after each paragraph.
+/// - A filter for a column past the last one is left out. In [[passing]], a rule outside of the sheet hides nothing.
+///
+/// Text:
+/// - `sep=` before a quote or a line break is content. Rust takes that character as the separator.
+/// - The name of a sheet from a file has at most 31 UTF-16 units, as Excel counts, and no apostrophe or space at its ends.
+/// - A reading that was stopped fails. Rust gives the rows it had.
+/// - [[write_csv]] fails above 1 GiB. One cell in the last corner would make a file of 17 GB.
+/// - [[workbook_text]] also stops inside a row and in comments. [[grid]] shows no row of more than 8 MiB.
+/// - Names of sheets, tables and drawings can't start a new line in a text for models.
+/// - [[formats]] says from which row on it didn't look.
+/// - [[find_text]] also finds the stored text of a cell that its format shows in another way.
+/// - What a pivot table says comes from `sheet_pivots`, through a closure.
 namespace sheet_parts
 
 /// What went wrong, in words for the person who uses the app.

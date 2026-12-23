@@ -1,0 +1,354 @@
+/// What the columns of a filter show: in files, and for the cells of a sheet.
+namespace sheet_parts
+
+/// The parts of a date in the order in which a filter names them.
+const DATE_PARTS: [str; 6] = ["year", "month", "day", "hour", "minute", "second"]
+
+@derive(Eq)
+struct Operator { sign: str, name: str }
+
+/// Longer signs come before those that they start with.
+const OPERATORS: [Operator; 6] = [
+    Operator { sign: "<>", name: "notEqual" }
+    Operator { sign: ">=", name: "greaterThanOrEqual" }
+    Operator { sign: "<=", name: "lessThanOrEqual" }
+    Operator { sign: ">", name: "greaterThan" }
+    Operator { sign: "<", name: "lessThan" }
+    Operator { sign: "=", name: "equal" }
+]
+
+/// What a cell shows when it is one of many choices.
+pub fn shown(book: sheet_model.Workbook, sheet: sheet_model.Sheet, cell: Option<sheet_model.Cell>, mut formats: sheet_model.FormatCache) -> str {
+    let .Some(own) = cell else { return "" }
+    let text = book.shown(sheet, own, mut formats).text
+    let kept = sheet_model.trim(text)
+    if kept.len() == text.len() { return text }
+    kept.to_owned()
+}
+
+/// The date in a cell, as its parts from the year on. None for a cell that shows no date.
+pub fn date_of(book: sheet_model.Workbook, cell: Option<sheet_model.Cell>, mut formats: sheet_model.FormatCache) -> Option<[u32; 6]> {
+    let own = cell?
+    let serial = own.number()?
+    let place = formats.place(book.style(own.style).number_format)
+    if !formats.at(place).is_date() { return .None }
+    let d = sheet_model.date_parts(serial, book.date1904, 0)?
+    if d.year < 0 || d.year > 9999 { return .None }
+    .Some([d.year.to_u32(), d.month, d.day, d.hour, d.minute, d.second])
+}
+
+/// The first `count` parts of a date as one key.
+fn date_key(parts: [u32], count: u64) -> ItemKey {
+    let key = ItemKey { high: count, low: 0 }
+    for i in 0..6 {
+        let part = if i < count { std.num.min(parts[i], 16383).to_u64() } else { 0 }
+        if i < 3 { key.high = key.high << 14 | part } else { key.low = key.low << 14 | part }
+    }
+    key
+}
+
+/// Reads what a file says about a column.
+fn read_rule(x: office_files.Xml, id: office_files.NodeId, mut styles: StyleSheet, styles_xml: office_files.Xml) -> sheet_model.Rule {
+    match x.tag(id) {
+        "filters" => read_values_rule(x, id)
+        "customFilters" => {
+            let conditions: Vec<str> = []
+            let list = x.all(id, "customFilter")
+            for i in 0..std.num.min(list.len(), 2) {
+                let kind = x.attr(list[i], "operator") ?? "equal"
+                // The file writes a space for cells without content.
+                let value = unescape_text(x.attr(list[i], "val") ?? "")
+                if value == " " { value = "" }
+                for o in OPERATORS { if o.name == kind { conditions.push("${o.sign}$value") } }
+            }
+            .Conditions { conditions, is_any: !is_on(x, id, "and", false) }
+        }
+        "top10" => .Top {
+            count: std.f64.clamp(x.number(id, "val") ?? 10.0, 1.0, 1000000.0).to_u32()
+            is_top: is_on(x, id, "top", true)
+            is_percent: is_on(x, id, "percent", false)
+        }
+        "colorFilter" => {
+            let place: ColorPlace = if is_on(x, id, "cellColor", true) { .Fill } else { .Font }
+            let color: Option<drawing.Color> = .None
+            if x.whole(id, "dxfId") is .Some(look) { color = styles.filter_color(styles_xml, look, place) }
+            if place == .Fill { .Fill(color) } else { .FontColor(color) }
+        }
+        "dynamicFilter" => {
+            let kind = x.attr(id, "type") ?? ""
+            if kind == "aboveAverage" || kind == "belowAverage" { return .Average { is_above: kind == "aboveAverage" } }
+            match sheet_model.Period.from_file(kind) { .Some(period) => .Period(period), .None => .Other }
+        }
+        _ => .Other
+    }
+}
+
+fn read_values_rule(x: office_files.Xml, id: office_files.NodeId) -> sheet_model.Rule {
+    let values: Vec<str> = []
+    let dates: Vec<Vec<u32>> = []
+    // As many as a column has cells.
+    let most = sheet_model.MAX_ROWS.to_u64()
+    let seen_values: u64 = 0
+    let seen_dates: u64 = 0
+    let at = x.first_element(id)
+    while at is .Some(item) {
+        at = x.next_element(item)
+        if x.is(item, "filter") && seen_values < most {
+            seen_values += 1
+            if x.attr(item, "val") is .Some(value) { values.push(unescape_text(value)) }
+        } else if x.is(item, "dateGroupItem") && seen_dates < most {
+            seen_dates += 1
+            let parts: Vec<u32> = []
+            for name in DATE_PARTS {
+                let .Some(part) = x.whole(item, name) else { break }
+                parts.push(std.num.min(part, 9999).to_u32())
+            }
+            if !parts.is_empty() { dates.push(parts) }
+        }
+    }
+    .Values { values, dates, has_blanks: is_on(x, id, "blank", false) }
+}
+
+/// The columns of an `autoFilter` element that have a rule, counted from its first column. Colors come from the styles.
+pub fn read_columns(x: office_files.Xml, filter: office_files.NodeId, mut styles: StyleSheet, styles_xml: office_files.Xml) -> Vec<sheet_model.FilterColumn> {
+    let out: Vec<sheet_model.FilterColumn> = []
+    let list = x.all(filter, "filterColumn")
+    for i in 0..std.num.min(list.len(), sheet_model.MAX_COLS.to_u64()) {
+        // A column can be listed only because its button is hidden.
+        let .Some(own) = x.first_element(list[i]) else { continue }
+        let .Some(col) = x.whole(list[i], "colId") else { continue }
+        if col >= sheet_model.MAX_COLS.to_u64() { continue }
+        out.push(sheet_model.FilterColumn { col: col.to_u32(), rule: read_rule(x, own, mut styles, styles_xml) })
+    }
+    out
+}
+
+/// What writing a rule needs to know about the workbook.
+@derive(Copy)
+pub struct RuleSetting {
+    /// The local time as a serial number, see [[sheet_formulas.now_serial]].
+    pub now: f64
+    pub date1904: bool
+}
+
+/// The element that a file has for a rule, to go into its `filterColumn`. None for a rule that only the file knows. `prefix` is
+/// that of the part, with its colon: mostly nothing. Colors go into the styles.
+pub fn write_rule(rule: sheet_model.Rule, prefix: str, mut styles: StyleSheet, mut styles_xml: office_files.Xml, setting: RuleSetting) -> Option<str> fails { Error } {
+    match rule {
+        .Values { values, dates, has_blanks } => .Some(write_values(prefix, values, dates, has_blanks))
+        .Conditions { conditions, is_any } => {
+            let out = "<${prefix}customFilters${if is_any { "" } else { " and=\"1\"" }}>"
+            for condition in conditions {
+                let sign: u64 = 0
+                let name = "equal"
+                for o in OPERATORS {
+                    if !condition.starts_with(o.sign) { continue }
+                    sign = o.sign.len()
+                    name = o.name.clone()
+                    break
+                }
+                out.push("<${prefix}customFilter")
+                if name != "equal" { push_attr(mut out, "operator", name) }
+                push_attr(mut out, "val", if sign == condition.len() { " " } else { escape_text(condition[sign..]) })
+                out.push("/>")
+            }
+            out.push("</${prefix}customFilters>")
+            .Some(out)
+        }
+        .Top { count, is_top, is_percent } => {
+            .Some("<${prefix}top10${if is_top { "" } else { " top=\"0\"" }}${if is_percent { " percent=\"1\"" } else { "" }} val=\"$count\"/>")
+        }
+        .Fill(color) => .Some("<${prefix}colorFilter dxfId=\"${styles.add_filter_color(mut styles_xml, color, .Fill)?}\"/>")
+        .FontColor(color) => .Some("<${prefix}colorFilter dxfId=\"${styles.add_filter_color(mut styles_xml, color, .Font)?}\" cellColor=\"0\"/>")
+        .Period(period) => {
+            let out = "<${prefix}dynamicFilter type=\"${period.file_name()}\""
+            if period.days(setting.now, setting.date1904) is .Some((first, end)) {
+                push_attr(mut out, "val", format_number(first))
+                push_attr(mut out, "maxVal", format_number(end))
+            }
+            out.push("/>")
+            .Some(out)
+        }
+        .Average { is_above } => .Some("<${prefix}dynamicFilter type=\"${if is_above { "aboveAverage" } else { "belowAverage" }}\"/>")
+        .Other => .None
+    }
+}
+
+fn write_values(prefix: str, values: Vec<str>, dates: Vec<Vec<u32>>, has_blanks: bool) -> str {
+    let out = "<${prefix}filters${if has_blanks { " blank=\"1\"" } else { "" }}"
+    if values.is_empty() && dates.is_empty() { return "$out/>" }
+    out.push(">")
+    for value in values {
+        out.push("<${prefix}filter")
+        push_attr(mut out, "val", escape_text(value))
+        out.push("/>")
+    }
+    for date in dates {
+        out.push("<${prefix}dateGroupItem")
+        let count = std.num.min(date.len(), 6)
+        for i in 0..count { push_attr(mut out, DATE_PARTS[i], "${date[i]}") }
+        push_attr(mut out, "dateTimeGrouping", DATE_PARTS[std.num.max(count, 1) - 1])
+        out.push("/>")
+    }
+    out.push("</${prefix}filters>")
+    out
+}
+
+/// A condition of a filter, and whether it is only for cells with content.
+struct Condition { criteria: sheet_formulas.Criteria, needs_content: bool }
+
+@derive(Copy)
+enum TestKind {
+    All
+    None
+    Values
+    Conditions
+    /// Numbers in a range, both ends included or both not.
+    Between
+    Inside
+    Fill(Option<drawing.Color>)
+    FontColor(Option<drawing.Color>)
+    Period(sheet_model.Period)
+}
+
+/// A rule that is ready to look at cells.
+pub struct FilterTest {
+    priv kind: TestKind
+    priv values: std.BTreeSet<str> = std.BTreeSet.new()
+    priv dates: std.BTreeSet<ItemKey> = std.BTreeSet.new()
+    priv has_blanks: bool = false
+    priv conditions: Vec<Condition> = []
+    priv is_any: bool = false
+    priv low: f64 = 0.0
+    priv high: f64 = 0.0
+    priv now: f64 = 0.0
+}
+
+/// Prepares a rule. `numbers` are those in the cells of the column, which only some rules need: see [[needs_numbers]]. `now` is
+/// the local time as a serial number.
+pub fn FilterTest.new(rule: sheet_model.Rule, move numbers: Vec<f64>, now: f64) -> FilterTest {
+    let made = FilterTest { kind: .All, now }
+    match rule {
+        .Values { values, dates, has_blanks } => {
+            made.kind = .Values
+            made.has_blanks = has_blanks
+            for value in values { made.values.insert(std.text.lower(value)) }
+            for date in dates { if date.len() <= 6 { made.dates.insert(date_key(date, date.len())) } }
+        }
+        .Conditions { conditions, is_any } => {
+            made.kind = .Conditions
+            made.is_any = is_any
+            for own in conditions {
+                made.conditions.push(Condition { criteria: sheet_formulas.Criteria.new(.Text(own.clone())), needs_content: own == "<>" })
+            }
+        }
+        .Top { count, is_top, is_percent } => {
+            made.kind = .None
+            let most = count.to_u64()
+            if is_percent { most = std.num.max(numbers.len() * most / 100, 1) }
+            most = std.num.min(most, numbers.len())
+            if most == 0 { return made }
+            sort_numbers(mut numbers)
+            made.kind = .Between
+            made.low = if is_top { numbers[numbers.len() - most] } else { std.f64.MIN }
+            made.high = if is_top { std.f64.MAX } else { numbers[most - 1] }
+        }
+        .Average { is_above } => {
+            made.kind = .None
+            if numbers.is_empty() { return made }
+            let sum = 0.0
+            for n in numbers { sum += n }
+            let average = sum / numbers.len().to_f64()
+            made.kind = .Inside
+            made.low = if is_above { average } else { std.f64.NEG_INFINITY }
+            made.high = if is_above { std.f64.INFINITY } else { average }
+        }
+        .Fill(color) => made.kind = .Fill(color)
+        .FontColor(color) => made.kind = .FontColor(color)
+        .Period(period) => made.kind = .Period(period)
+        .Other => {}
+    }
+    made
+}
+
+fn sort_numbers(mut numbers: Vec<f64>) {
+    numbers.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+}
+
+/// Whether [[FilterTest.new]] looks at the numbers of the column.
+pub fn needs_numbers(rule: sheet_model.Rule) -> bool { match rule { .Top { .. } | .Average { .. } => true, _ => false } }
+
+/// Whether the filter shows a cell. None is for a cell that isn't there.
+pub fn FilterTest.accepts(
+    t: FilterTest, book: sheet_model.Workbook, sheet: sheet_model.Sheet, cell: Option<sheet_model.Cell>, mut formats: sheet_model.FormatCache,
+) -> bool {
+    match t.kind {
+        .All => true
+        .None => false
+        .Values => t.has_value(book, sheet, cell, mut formats)
+        .Conditions => {
+            let value: sheet_model.Value = match cell { .Some(own) => sheet.rows.value(own), .None => .Empty }
+            for own in t.conditions {
+                let passes = own.criteria.matches(value) && !(own.needs_content && is_blank_text(value))
+                if passes == t.is_any { return t.is_any }
+            }
+            !t.is_any
+        }
+        .Between => match number_of(cell) { .Some(n) => n >= t.low && n <= t.high, .None => false }
+        .Inside => match number_of(cell) { .Some(n) => n > t.low && n < t.high, .None => false }
+        .Fill(color) => {
+            let own: Option<drawing.Color> = match cell { .Some(c) => fill_color(book.style(c.style).fill), .None => .None }
+            own == color
+        }
+        .FontColor(color) => {
+            let own: Option<drawing.Color> = match cell { .Some(c) => book.style(c.style).font.color, .None => .None }
+            (own ?? drawing.BLACK) == (color ?? drawing.BLACK)
+        }
+        .Period(period) => match number_of(cell) { .Some(n) => period.contains(n, t.now, book.date1904), .None => false }
+    }
+}
+
+fn number_of(cell: Option<sheet_model.Cell>) -> Option<f64> { (cell?).number() }
+
+fn is_blank_text(value: sheet_model.Value) -> bool { match value { .Text(text) => text == "", _ => false } }
+
+fn FilterTest.has_value(
+    t: FilterTest, book: sheet_model.Workbook, sheet: sheet_model.Sheet, cell: Option<sheet_model.Cell>, mut formats: sheet_model.FormatCache,
+) -> bool {
+    let text = shown(book, sheet, cell, mut formats)
+    if text == "" { return t.has_blanks }
+    if t.values.contains(std.text.lower(text)) { return true }
+    if t.dates.is_empty() { return false }
+    let .Some(date) = date_of(book, cell, mut formats) else { return false }
+    for count in 1..=6 { if t.dates.contains(date_key(date, count)) { return true } }
+    false
+}
+
+/// Whether each row between the header and the totals of a table passes the filters of the columns that count.
+pub fn passing(book: sheet_model.Workbook, sheet: sheet_model.Sheet, table: sheet_model.Table, now: f64, counts: |u32| -> bool) -> Vec<bool> {
+    let .Some(data) = table.data_area() else { return [] }
+    let passes: Vec<bool> = Vec.filled((data.bottom - data.top).to_u64() + 1, true)
+    let formats = sheet_model.FormatCache.new()
+    for own in table.filter_rules {
+        if !counts(own.col) || own.col >= sheet_model.MAX_COLS - data.left { continue }
+        let col = data.left + own.col
+        let numbers: Vec<f64> = []
+        if needs_numbers(own.rule) {
+            for place in sheet.rows.range(data.top, data.bottom) {
+                if number_of(sheet.rows.row(place).cell(col)) is .Some(n) { numbers.push(n) }
+            }
+        }
+        let made = FilterTest.new(own.rule, move numbers, now)
+        // Rows without anything are not in the list.
+        let passes_blank = made.accepts(book, sheet, .None, mut formats)
+        let next: u64 = 0
+        for place in sheet.rows.range(data.top, data.bottom) {
+            let at = (place.number - data.top).to_u64()
+            if !passes_blank { for i in next..at { passes[i] = false } }
+            next = at + 1
+            if passes[at] { passes[at] = made.accepts(book, sheet, sheet.rows.row(place).cell(col), mut formats) }
+        }
+        if !passes_blank { for i in next..passes.len() { passes[i] = false } }
+    }
+    passes
+}

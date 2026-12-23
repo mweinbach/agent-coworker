@@ -1,4 +1,40 @@
 namespace windows_check
 
 /// The biggest entry points of `sheet_parts`, so that they are compiled.
-fn check_sheet_parts() {}
+fn check_sheet_parts() {
+    check_workbook_parts() catch { sheet_parts.Error { .. } | office_files.Error { .. } => return }
+    check_workbook_text() catch { sheet_parts.Error { .. } => return }
+}
+
+fn check_workbook_parts() fails { sheet_parts.Error, office_files.Error } {
+    let theme = sheet_model.Theme.usual()
+    let files = office_files.Package.empty(.Sheet)
+    let sheet = sheet_model.Sheet.named("Data")
+    let x = office_files.Xml.parse(sheet_parts.blank_styles(theme), .Sheet)?
+    let styles = sheet_parts.StyleSheet.new(x, theme.clone())
+    let _ = styles.patched(mut x, 0, sheet_parts.StylePatch { bold: .Some(true) })?
+    let _ = styles.add_change(mut x, sheet_parts.StylePatch { bold: .Some(true) })?
+    let _ = styles.run_font(x, 0, "", sheet_parts.StylePatch {}, "")?
+    let _ = styles.cell_styles(x).len() + styles.named_styles(x).len() + styles.changes(x).len()
+    sheet_parts.read_drawings(files, "xl/drawings/drawing1.xml", styles.palette, mut sheet)?
+    sheet_parts.read_comments(x, x.root(), mut sheet)
+    sheet_parts.read_boxes(x, x.root(), mut sheet)
+    sheet_parts.read_talks(x, x.root(), sheet_parts.read_people(files, "xl/workbook.xml")?, mut sheet)
+    let _ = sheet_parts.read_columns(x, x.root(), mut styles, x)
+    let _ = sheet_parts.write_rule(.Average { is_above: true }, "", mut styles, mut x, sheet_parts.RuleSetting { now: 45000.0, date1904: false })?
+    let own = sheet_parts.new_password("a", [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])?
+    let _ = sheet_parts.fits_password(own, "a")?
+    let _ = sheet_parts.read_protection(x, x.root())
+}
+
+fn check_workbook_text() fails { sheet_parts.Error } {
+    let sheet = sheet_model.Sheet.named("Data")
+    let progress = office_files.Progress.new()
+    let book = sheet_parts.read_csv(std.bytes.of_str("a,1.50\n"), "a.csv", progress) { text, _ => text.len().to_f64() }?
+    let _ = sheet_parts.write_csv(book, sheet, "a.csv", .Shown)?
+    let _ = sheet_parts.passing(book, sheet, sheet_model.Table {}, 45000.0) { _ => true }
+    let area = sheet_model.Area.cell(0, 0)
+    let _ = sheet_parts.workbook_text(book).len() + sheet_parts.overview(book) { _ => "" }.len()
+    let _ = sheet_parts.formats(book, sheet, area).len() + sheet_parts.grid(book, sheet, area, .Values, 1000).text.len()
+    let _ = sheet_parts.find_text(book, "a", .None, 10).len() + sheet_parts.find(book, 0, "a", progress).cells.len()
+}

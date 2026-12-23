@@ -1,0 +1,166 @@
+namespace sheet_parts
+
+fn sheet_xml(text: str) -> office_files.Xml fails { Error } { item_from(text.clone())? }
+
+fn blank_sheet() -> (office_files.Xml, StyleSheet) fails { Error } {
+    let x = sheet_xml(blank_styles(sheet_model.Theme.usual()))?
+    let s = StyleSheet.new(x, sheet_model.Theme.usual())
+    (x, s)
+}
+
+test "colors are read with and without their opacity" {
+    assert hex(" #1F497D ") == .Some(drawing.Color.rgb(0x1f, 0x49, 0x7d))
+    assert hex("FF1f497d") == .Some(drawing.Color.rgb(0x1f, 0x49, 0x7d))
+    for bad in ["", "#", "12345", "héé", "+10203", "12 456", "1234567", "éééé"] { assert hex(bad).is_none() }
+}
+
+test "new formats go to the end and are shared" {
+    let (x, s) = blank_sheet()?
+    let patch = StylePatch {
+        bold: .Some(true)
+        fill: .Set(drawing.Color.rgb(1, 2, 3))
+        number_format: .Some("0.000")
+        horizontal: .Some(.Center)
+        bottom: .Set(sheet_model.Edge { style: .Double, color: drawing.Color.rgb(9, 9, 9) })
+    }
+    assert s.patched(mut x, 0, patch)? == 1
+    let size = (x.write()?).len()
+    assert s.patched(mut x, 0, patch)? == 1
+    assert (x.write()?).len() == size
+    let undo = StylePatch {
+        bold: .Some(false), fill: .Clear, number_format: .Some("General"), horizontal: .Some(.General), bottom: .Clear
+    }
+    let back = s.patched(mut x, 1, undo)?
+    let again = sheet_xml(x.write()?)?
+    let reader = StyleSheet.new(again, sheet_model.Theme.usual())
+    let styles = reader.cell_styles(again)
+    assert styles[back] == styles[0]
+    assert styles[1].font.bold
+    assert styles[1].fill == .Some(.Solid(drawing.Color.rgb(1, 2, 3)))
+    assert styles[1].number_format == "0.000"
+    assert styles[1].borders.bottom == .Some(sheet_model.Edge { style: .Double, color: drawing.Color.rgb(9, 9, 9) })
+    assert styles[1].align.horizontal == .Center
+    for i in 0..styles.len() { assert s.cell_style(x, i) == styles[i] }
+}
+
+test "cell styles are read with their names" {
+    let x = sheet_xml("<styleSheet><fonts><font><sz val=\"11\"/></font><font><b/><sz val=\"20\"/></font></fonts><cellStyleXfs><xf fontId=\"0\"/><xf fontId=\"1\" applyFill=\"0\"/></cellStyleXfs><cellXfs><xf fontId=\"0\" xfId=\"0\"/><xf fontId=\"1\" xfId=\"1\"/><xf fontId=\"1\" xfId=\"9\"/></cellXfs><cellStyles><cellStyle name=\"Normal\" xfId=\"0\"/><cellStyle name=\"Key\" xfId=\"1\"/><cellStyle name=\"Lost\" xfId=\"7\"/></cellStyles></styleSheet>")?
+    let s = StyleSheet.new(x, sheet_model.Theme.usual())
+    let named = s.named_styles(x)
+    assert named.len() == 2
+    assert named[0].name == "Normal" && named[1].name == "Key"
+    assert named[1].style.font.bold && named[1].has.font && !named[1].has.fill
+    let cells = s.cell_styles(x)
+    assert cells.len() == 3
+    assert cells[0].cell_style == .None && cells[1].cell_style == .Some("Key") && cells[2].cell_style == .None
+}
+
+test "undo in the tree is noticed" {
+    let (x, s) = blank_sheet()?
+    let before = x.version()
+    assert s.patched(mut x, 0, StylePatch { bold: .Some(true) })? == 1
+    let after = x.version()
+    assert x.restore(before)
+    assert s.cell_styles(x).len() == 1
+    // The same number is free again for another style.
+    let made = x
+    assert s.patched(mut made, 0, StylePatch { italic: .Some(true) })? == 1
+    assert s.cell_style(made, 1).font.italic && !s.cell_style(made, 1).font.bold
+    let _ = after
+}
+
+test "an unknown part of a style stays, and an unchanged file too" {
+    let text = "<?xml version='1.0'?>\n<x:styleSheet xmlns:x='http://schemas.openxmlformats.org/spreadsheetml/2006/main' xmlns:q='urn:q'>\n <x:fonts count='1' q:k='1'><x:font ><x:sz val='11' /><q:odd a='&lt;'/></x:font></x:fonts><x:cellXfs count='1'><x:xf fontId='0' q:mine='7'><x:extLst><x:ext uri='1'/></x:extLst></x:xf></x:cellXfs></x:styleSheet>\n<!-- end -->"
+    let x = sheet_xml(text)?
+    let s = StyleSheet.new(x, sheet_model.Theme.usual())
+    assert s.cell_styles(x).len() == 1
+    assert x.is_unchanged() && x.write()? == text
+    assert s.patched(mut x, 0, StylePatch {})? == 0
+    assert x.write()? == text
+    assert s.patched(mut x, 0, StylePatch { bold: .Some(true), wrap: .Some(true) })? == 1
+    let out = x.write()?
+    assert out.contains("<x:font ><x:b/><x:sz val='11' /><q:odd a='&lt;'/></x:font></x:fonts>")
+    assert out.contains("<x:xf fontId=\"1\" q:mine='7' applyFont=\"1\" applyAlignment=\"1\"><x:alignment wrapText=\"1\"/><x:extLst>")
+    assert out.starts_with("<?xml version='1.0'?>\n<x:styleSheet") && out.ends_with("\n<!-- end -->")
+}
+
+test "number formats get free numbers" {
+    let x = sheet_xml("<styleSheet><numFmts><numFmt numFmtId=\"4294967295\" formatCode=\"0.0\"/><numFmt numFmtId=\"164\" formatCode=\"0.00000\"/></numFmts></styleSheet>")?
+    let s = StyleSheet.new(x, sheet_model.Theme.usual())
+    assert s.format_id(mut x, "0.0") == 4294967295
+    assert s.format_id(mut x, "0.0000") == 165
+    assert s.format_id(mut x, "0.0000") == 165
+    assert s.format_id(mut x, "0.00") == 2
+    assert s.number_format(x, 165) == "0.0000"
+    assert s.number_format(x, 99999999999) == "General"
+    assert (x.write()?).contains("<numFmts count=\"3\">")
+}
+
+test "the look of text starts as that of its cell" {
+    let (x, s) = blank_sheet()?
+    let made = s.run_font(x, 0, "", StylePatch { bold: .Some(true), font: .Some("A&B") }, "")?
+    assert made == "<rPr><b/><sz val=\"11\"/><color theme=\"1\"/><rFont val=\"A&amp;B\"/></rPr>"
+    let next = s.run_font(x, 0, made, StylePatch { bold: .Some(false), script: .Some(1), color: .Clear }, "x:")?
+    assert next == "<x:rPr><x:vertAlign val=\"superscript\"/><x:sz val=\"11\"/><x:rFont val=\"A&amp;B\"/></x:rPr>"
+}
+
+test "looks of filters and rules" {
+    let (x, s) = blank_sheet()?
+    let red = drawing.Color.rgb(255, 0, 0)
+    assert s.add_filter_color(mut x, .Some(red), .Fill)? == 0
+    assert s.add_filter_color(mut x, .Some(red), .Font)? == 1
+    assert s.add_filter_color(mut x, .Some(red), .Fill)? == 0
+    assert s.filter_color(x, 0, .Fill) == .Some(red) && s.filter_color(x, 1, .Font) == .Some(red)
+    assert s.filter_color(x, 2, .Fill).is_none()
+    let look = s.add_change(mut x, StylePatch { bold: .Some(false), underline: .Some(false), fill: .Set(red), number_format: .Some("0.0") })?
+    let change = s.change(x, look) ?? sheet_model.StyleChange {}
+    assert change.bold == .Some(false) && change.underline == .Some(false) && change.italic == .None
+    assert change.fill == .Some(.Solid(red)) && change.number_format == .Some("0.0")
+    assert s.changes(x).len() == 3
+}
+
+test "patterns and gradients" {
+    let (x, s) = blank_sheet()?
+    let red = drawing.Color.rgb(255, 0, 0)
+    let at = s.patched(mut x, 0, StylePatch { pattern: .Some(Pattern { name: "gray125", color: red }) })?
+    assert s.cell_style(x, at).fill == .Some(.Solid(drawing.Color.rgb(255, 223, 223)))
+    let gradient = GradientFill { degrees: 90.0, colors: [red, drawing.BLACK] }
+    let next = s.patched(mut x, at, StylePatch { gradient: .Some(gradient) })?
+    let stops: Vec<sheet_model.GradientStop> = [sheet_model.GradientStop { at: 0.0, color: red }, sheet_model.GradientStop { at: 1.0, color: drawing.BLACK }]
+    assert s.cell_style(x, next).fill == .Some(.Gradient { degrees: 90.0, stops })
+}
+
+test "many styles are added quickly" {
+    let (x, s) = blank_sheet()?
+    for i in 0..3000 {
+        let n = (i + 1).to_f64() / 4.0
+        assert s.patched(mut x, 0, StylePatch { size: .Some(n), number_format: .Some("0.0\"$i\"") })? == i + 1
+    }
+    for i in 0..3000 {
+        let n = (i + 1).to_f64() / 4.0
+        assert s.patched(mut x, 0, StylePatch { size: .Some(n), number_format: .Some("0.0\"$i\"") })? == i + 1
+    }
+}
+
+test "odd styles are read as the usual ones" {
+    let x = sheet_xml("<styleSheet><fonts><font><sz val=\"1e9\"/><color rgb=\"zz\"/><u val=\"none\"/></font></fonts><fills><fill><gradientFill><stop position=\"7\"><color indexed=\"2\"/></stop><stop/></gradientFill></fill></fills><borders><border diagonalUp=\"1\"><start style=\"thin\"/><left style=\"odd\"/><diagonal style=\"hair\"/></border></borders><cellXfs><xf fontId=\"99999999999999999999\" fillId=\"-1\" borderId=\"4\" numFmtId=\"x\"><alignment textRotation=\"99999\" indent=\"9999\"/></xf><xf/></cellXfs></styleSheet>")?
+    let s = StyleSheet.new(x, sheet_model.Theme.usual())
+    let styles = s.cell_styles(x)
+    assert styles.len() == 2
+    assert styles[1].font.size == 409.0 && styles[1].font.color.is_none() && !styles[1].font.underline
+    assert styles[1].fill == .Some(.Gradient { degrees: 0.0, stops: [sheet_model.GradientStop { at: 1.0, color: drawing.Color.rgb(255, 0, 0) }] })
+    assert styles[1].borders.left.is_none() && styles[1].borders.diagonal_up.is_some() && styles[1].borders.diagonal_down.is_none()
+    assert styles[0].align.rotation == 0 && styles[0].align.indent == 250
+    assert s.patched(mut x, 888, StylePatch { bold: .Some(true) })? == 2
+}
+
+test "theme colors" {
+    let made = theme_xml(new_theme())
+    assert read_theme(sheet_xml(made)?) == new_theme()
+    let p = Palette.new(new_theme())
+    let x = sheet_xml("<a><solidFill><schemeClr val=\"accent99999999999999999999\"/><schemeClr val=\"accent1\"><lumMod val=\"40000\"/><lumOff val=\"60000\"/><shade val=\"-5\"/><tint val=\"1e300\"/></schemeClr></solidFill><b theme=\"12\"/><b indexed=\"64\"/><b theme=\"4\" tint=\"0.5\"/></a>")?
+    let root = x.root()
+    assert p.drawing_color(x, x.child(root, "solidFill") ?? root).is_some()
+    let all = x.all(root, "b")
+    assert p.color(x, all[0]).is_none() && p.color(x, all[1]).is_none() && p.color(x, all[2]).is_some()
+}

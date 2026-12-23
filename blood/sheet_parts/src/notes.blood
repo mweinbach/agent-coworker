@@ -1,0 +1,136 @@
+/// Notes and comments: their texts, the boxes that show them, and conversations.
+namespace sheet_parts
+
+const MAX_NOTES: u64 = 100000
+const MAX_PEOPLE: u64 = 10000
+/// Replies to one comment.
+const MAX_REPLIES: u64 = 1000
+
+/// The place of a cell as one number.
+fn cell_key(row: u32, col: u32) -> u64 { row.to_u64() << 32 | col.to_u64() }
+
+/// Adds the notes of a part such as `comments1.xml` to a sheet.
+pub fn read_comments(x: office_files.Xml, root: office_files.NodeId, mut sheet: sheet_model.Sheet) {
+    let authors: Vec<office_files.NodeId> = match x.child(root, "authors") { .Some(list) => x.all(list, "author"), .None => [] }
+    let .Some(list) = x.child(root, "commentList") else { return }
+    let seen: u64 = 0
+    let at = x.first_element(list)
+    while at is .Some(comment) && seen < MAX_NOTES {
+        at = x.next_element(comment)
+        if !x.is(comment, "comment") { continue }
+        seen += 1
+        let .Some(area) = sheet_model.Area.parse(x.attr(comment, "ref") ?? "") else { continue }
+        let author = ""
+        if x.whole(comment, "authorId") is .Some(own) && own < authors.len() { author = short_name(x.all_text(authors[own])) }
+        // Threaded comments keep a note for older programs under a made-up author.
+        if author.starts_with("tc={") { author = "" }
+        sheet.comments.push(sheet_model.Comment { row: area.top, col: area.left, author, text: note_text(x, comment) })
+    }
+}
+
+fn note_text(x: office_files.Xml, comment: office_files.NodeId) -> str {
+    let out = ""
+    let .Some(body) = x.child(comment, "text") else { return out }
+    let at = x.first_element(body)
+    while at is .Some(part) {
+        let run = if x.is(part, "r") { x.child(part, "t") } else { at }
+        if run is .Some(t) && x.is(t, "t") { out.push(x.all_text(t)) }
+        at = x.next_element(part)
+    }
+    unescape_text(out)
+}
+
+/// The row and column that a box in the drawing of the notes belongs to.
+pub fn cell_of(x: office_files.Xml, shape: office_files.NodeId) -> Option<(u32, u32)> {
+    let data = x.child(shape, "ClientData")?
+    .Some((place_in_box(x, data, "Row")?, place_in_box(x, data, "Column")?))
+}
+
+fn place_in_box(x: office_files.Xml, data: office_files.NodeId, name: str) -> Option<u32> {
+    let place = sheet_model.parse_count(sheet_model.trim(x.all_text(x.child(data, name)?)))?
+    if place > std.u32.MAX.to_u64() { .None } else { .Some(place.to_u32()) }
+}
+
+/// One setting in the style of a box, such as its width.
+pub fn style_of(x: office_files.Xml, shape: office_files.NodeId, name: str) -> Option<str> {
+    let style = x.attr(shape, "style")?
+    let from: u64 = 0
+    while from < style.len() {
+        let to = std.bytes.find_byte(style, from, style.len(), ';')
+        let colon = std.bytes.find_byte(style, from, to, ':')
+        if colon < to && sheet_model.trim(style[from..colon]) == name { return .Some(sheet_model.trim(style[colon + 1..to]).to_owned()) }
+        from = to + 1
+    }
+    .None
+}
+
+fn points_of(x: office_files.Xml, shape: office_files.NodeId, name: str) -> Option<f64> {
+    let value = style_of(x, shape, name)?
+    if !value.ends_with("pt") { return .None }
+    .Some(std.f64.clamp(office_files.number_of(value[..value.len() - 2])?, 0.0, 100000.0))
+}
+
+/// Reads which boxes stay open and how large they are, from the old drawing with the boxes of notes.
+pub fn read_boxes(x: office_files.Xml, root: office_files.NodeId, mut sheet: sheet_model.Sheet) {
+    let boxes: std.BTreeMap<u64, office_files.NodeId> = std.BTreeMap.new()
+    let shapes = x.all(root, "shape")
+    for i in 0..std.num.min(shapes.len(), MAX_NOTES) {
+        if cell_of(x, shapes[i]) is .Some((row, col)) { boxes.insert(cell_key(row, col), shapes[i]) }
+    }
+    for comment in mut sheet.comments {
+        let .Some(shape) = boxes.get_cloned(cell_key(comment.row, comment.col)) else { continue }
+        comment.is_shown = (style_of(x, shape, "visibility") ?? "") != "hidden"
+        comment.size = box_size(x, shape)
+    }
+}
+
+fn box_size(x: office_files.Xml, shape: office_files.NodeId) -> Option<sheet_model.Size> {
+    .Some(sheet_model.Size { width: points_of(x, shape, "width")?, height: points_of(x, shape, "height")? })
+}
+
+/// A comment with the replies to it, and its cell.
+struct Talk { cell: u64, remarks: Vec<sheet_model.Remark> }
+
+/// Puts the conversations in a part such as `threadedComment1.xml` to the notes in their cells. `people` are from
+/// [[read_people]].
+pub fn read_talks(x: office_files.Xml, root: office_files.NodeId, people: std.BTreeMap<str, str>, mut sheet: sheet_model.Sheet) {
+    let talks: Vec<Talk> = []
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let items = x.all(root, "threadedComment")
+    for i in 0..std.num.min(items.len(), MAX_NOTES) {
+        let item = items[i]
+        let remark = sheet_model.Remark {
+            author: people.get_cloned(x.attr(item, "personId") ?? "") ?? ""
+            text: match x.child(item, "text") { .Some(text) => x.all_text(text), .None => "" }
+            date: x.attr(item, "dT") ?? ""
+            is_done: is_on(x, item, "done", false)
+        }
+        if x.attr(item, "parentId") is .Some(parent) {
+            if places.get_cloned(parent) is .Some(at) && talks[at].remarks.len() <= MAX_REPLIES { talks[at].remarks.push(move remark) }
+            continue
+        }
+        let .Some(area) = sheet_model.Area.parse(x.attr(item, "ref") ?? "") else { continue }
+        places.insert(x.attr(item, "id") ?? "", talks.len())
+        talks.push(Talk { cell: cell_key(area.top, area.left), remarks: [move remark] })
+    }
+    // The last conversation of a cell counts, and only its first note has it.
+    let known: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    for i in 0..talks.len() { known.insert(talks[i].cell, i) }
+    for comment in mut sheet.comments {
+        if known.remove(cell_key(comment.row, comment.col)) is .Some(at) { comment.talk = std.mem.take(mut talks[at].remarks) }
+    }
+}
+
+/// The names of the people of a workbook who comment, by their ids.
+pub fn read_people(p: office_files.Package, workbook: str) -> std.BTreeMap<str, str> fails { Error } {
+    let people: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for part in p.all_related(workbook, "person") catch { office_files.Error { message } => fail Error { message } } {
+        let x = part_xml(p, part)?
+        let list = x.all(x.root(), "person")
+        for i in 0..std.num.min(list.len(), MAX_PEOPLE) {
+            let .Some(id) = x.attr(list[i], "id") else { continue }
+            if !people.contains(id) { people.insert(id, short_name(x.attr(list[i], "displayName") ?? "")) }
+        }
+    }
+    people
+}

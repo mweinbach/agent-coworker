@@ -1,0 +1,318 @@
+/// Reads charts from their parts.
+namespace sheet_parts
+
+/// Points of one series that are read.
+const MAX_POINTS: u64 = 100000
+/// Series of one plot. Excel allows as many.
+const MAX_SERIES: u64 = 255
+/// Points of a series with a color of their own.
+const MAX_POINT_COLORS: u64 = 1000
+/// Points without a value, in all of the charts of a sheet. A short file can ask for very many.
+const MAX_GAPS: u64 = 4000000
+const EMU_PER_POINT: f64 = 12700.0
+
+/// Points without a value that may still be made.
+@derive(Copy)
+struct Gaps { left: u64 = MAX_GAPS }
+
+/// The values that a file keeps for one part of a series.
+struct Stored {
+    formula: Option<str> = .None
+    points: Vec<Option<str>> = []
+    format: str = ""
+}
+
+/// Adds empty points until there are `count`, as far as the room allows.
+fn grow(mut points: Vec<Option<str>>, count: u64, mut gaps: Gaps) {
+    let more = std.num.min(count - points.len(), gaps.left)
+    gaps.left -= more
+    for _ in 0..more { points.push(.None) }
+}
+
+fn read_cache(x: office_files.Xml, cache: office_files.NodeId, mut points: Vec<Option<str>>, mut gaps: Gaps) {
+    let seen: u64 = 0
+    let at = x.first_element(cache)
+    while at is .Some(point) && seen < MAX_POINTS {
+        at = x.next_element(point)
+        if !x.is(point, "pt") { continue }
+        seen += 1
+        let index = x.whole(point, "idx") ?? points.len()
+        if index >= MAX_POINTS { continue }
+        let text: Option<str> = match x.child(point, "v") { .Some(v) => .Some(x.all_text(v)), .None => .None }
+        if index > points.len() { grow(mut points, index, mut gaps) }
+        if index < points.len() { points[index] = text } else if index == points.len() { points.push(text) }
+    }
+    let .Some(holder) = x.child(cache, "ptCount") else { return }
+    let count = std.num.min(x.whole(holder, "val") ?? 0, MAX_POINTS)
+    if count > points.len() { grow(mut points, count, mut gaps) }
+}
+
+/// The formula and stored values behind one property of a series.
+fn read_stored(x: office_files.Xml, id: Option<office_files.NodeId>, mut gaps: Gaps) -> Stored {
+    let stored = Stored {}
+    let .Some(e) = id else { return stored }
+    let source = x.first_element(e) ?? e
+    if x.child(source, "f") is .Some(f) { stored.formula = .Some(x.all_text(f)) }
+    let format = x.child(source, "formatCode")
+    let at = x.first_element(source)
+    while at is .Some(child) {
+        if x.child(child, "formatCode") is .Some(code) {
+            format = .Some(code)
+            break
+        }
+        at = x.next_element(child)
+    }
+    if format is .Some(code) { stored.format = short_name(x.all_text(code)) }
+    let holder = if x.tag(source).ends_with("Lit") { e } else { source }
+    for name in ["strCache", "numCache", "strLit", "numLit"] {
+        if x.child(holder, name) is .Some(cache) { read_cache(x, cache, mut stored.points, mut gaps) }
+    }
+    // Labels in several levels are shown by their innermost one, which comes first.
+    if x.path(holder, ["multiLvlStrCache", "lvl"]) is .Some(level) { read_cache(x, level, mut stored.points, mut gaps) }
+    stored
+}
+
+fn Stored.numbers(s: Stored) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = Vec.with_capacity(s.points.len())
+    for i in 0..s.points.len() { out.push(match s.points[i] { .Some(text) => office_files.number_of(text), .None => .None }) }
+    out
+}
+
+/// The texts of all points with a space between them.
+fn Stored.joined(s: Stored) -> str {
+    let out = std.bytes.Bytes.new()
+    let is_first = true
+    for i in 0..s.points.len() {
+        let .Some(text) = s.points[i] else { continue }
+        if !is_first { out.push_byte(' ') }
+        is_first = false
+        out.push_str(text)
+    }
+    out.to_str() ?? ""
+}
+
+/// The texts as they are shown. Numbers get the format that the file stores with them.
+fn Stored.labels(s: Stored) -> Vec<str> {
+    let format: Option<sheet_model.NumberFormat> = .None
+    if s.format != "" && s.format != "General" { format = .Some(sheet_model.NumberFormat.parse(s.format)) }
+    let out: Vec<str> = Vec.with_capacity(s.points.len())
+    for i in 0..s.points.len() {
+        let .Some(text) = s.points[i] else {
+            out.push("")
+            continue
+        }
+        if format is .Some(own) && sheet_model.parse_float(text) is .Some(number) {
+            let shown = own.format_number(number, false)
+            out.push(move shown.text)
+        } else {
+            out.push(text.clone())
+        }
+    }
+    out
+}
+
+fn rich_text(x: office_files.Xml, id: office_files.NodeId) -> str {
+    let out = ""
+    let is_first = true
+    for p in x.all(id, "p") {
+        if !is_first { out.push("\n") }
+        is_first = false
+        for run in x.elements(p) {
+            if !x.is(run, "r") && !x.is(run, "fld") { continue }
+            if x.child(run, "t") is .Some(t) { out.push(x.all_text(t)) }
+        }
+    }
+    out
+}
+
+fn read_title(x: office_files.Xml, title: Option<office_files.NodeId>, mut gaps: Gaps) -> Option<str> {
+    let tx = x.child(title?, "tx")?
+    if x.child(tx, "rich") is .Some(rich) { return .Some(rich_text(x, rich)) }
+    .Some(read_stored(x, .Some(tx), mut gaps).joined())
+}
+
+/// What the color of a series is that of.
+@derive(Copy, Eq)
+enum Inked { Line, Area }
+
+fn series_color(x: office_files.Xml, id: office_files.NodeId, palette: Palette, inked: Inked) -> Option<drawing.Color> {
+    let shape = x.child(id, "spPr")?
+    if inked == .Area && x.child(shape, "solidFill") is .Some(fill) { return palette.drawing_color(x, fill) }
+    palette.drawing_color(x, x.path(shape, ["ln", "solidFill"])?)
+}
+
+/// Whether one of the labels of a series or plot is on.
+fn shows_label(x: office_files.Xml, id: office_files.NodeId, name: str) -> bool {
+    match x.child(id, "dLbls") { .Some(labels) => has_on(x, labels, name), .None => false }
+}
+
+fn read_series(x: office_files.Xml, id: office_files.NodeId, palette: Palette, inked: Inked, mut gaps: Gaps) -> sheet_model.Series {
+    let series = sheet_model.Series {}
+    if x.child(id, "tx") is .Some(tx) {
+        if x.child(tx, "v") is .Some(name) { series.name = x.all_text(name) } else {
+            let stored = read_stored(x, .Some(tx), mut gaps)
+            series.name = stored.joined()
+            series.name_ref = stored.formula.clone()
+        }
+    }
+    let cat = x.child(id, "cat")
+    let categories = read_stored(x, if cat.is_some() { cat } else { x.child(id, "xVal") }, mut gaps)
+    series.categories_ref = categories.formula.clone()
+    series.xs = categories.numbers()
+    series.categories = categories.labels()
+    let val = x.child(id, "val")
+    let values = read_stored(x, if val.is_some() { val } else { x.child(id, "yVal") }, mut gaps)
+    series.values = values.numbers()
+    series.values_ref = values.formula.clone()
+    series.format = values.format.clone()
+    series.color = series_color(x, id, palette, inked)
+    if series.color.is_none() && inked == .Line && x.path(id, ["marker", "spPr", "solidFill"]) is .Some(mark) {
+        // Points without a line between them have only the color of their marks.
+        series.color = palette.drawing_color(x, mark)
+    }
+    let points = x.all(id, "dPt")
+    for i in 0..std.num.min(points.len(), MAX_POINT_COLORS) {
+        let .Some(holder) = x.child(points[i], "idx") else { continue }
+        let .Some(at) = x.whole(holder, "val") else { continue }
+        if series_color(x, points[i], palette, inked) is .Some(color) { series.point_colors.push(sheet_model.PointColor { at, color }) }
+    }
+    series.markers = true
+    if x.child(id, "marker") is .Some(marker) { series.markers = (x.val(marker, "symbol") ?? "") != "none" }
+    series.smooth = has_on(x, id, "smooth")
+    if x.path(id, ["spPr", "ln"]) is .Some(line) && x.number(line, "w") is .Some(width) {
+        series.width = .Some(std.f64.clamp(width / EMU_PER_POINT, 0.25, 100.0))
+    }
+    series.percent_labels = shows_label(x, id, "showPercent")
+    series.labels = series.percent_labels || shows_label(x, id, "showVal")
+    series
+}
+
+/// The number in a child of an element.
+fn child_number(x: office_files.Xml, id: Option<office_files.NodeId>, name: str) -> Option<f64> { x.number(x.child(id?, name)?, "val") }
+
+fn read_axis(x: office_files.Xml, id: office_files.NodeId, mut gaps: Gaps) -> sheet_model.ChartAxis {
+    let scale = x.child(id, "scaling")
+    let log = child_number(x, scale, "logBase") ?? 0.0
+    let step = child_number(x, .Some(id), "majorUnit") ?? 0.0
+    let format = ""
+    if x.child(id, "numFmt") is .Some(e) && !is_on(x, e, "sourceLinked", false) { format = short_name(x.attr(e, "formatCode") ?? "") }
+    sheet_model.ChartAxis {
+        title: read_title(x, x.child(id, "title"), mut gaps) ?? ""
+        min: child_number(x, scale, "min")
+        max: child_number(x, scale, "max")
+        step: if step > 0.0 { .Some(step) } else { .None }
+        log: if log >= 2.0 && log <= 1000.0 { .Some(log) } else { .None }
+        format
+        hidden: has_on(x, id, "delete")
+        bare: x.val(id, "tickLblPos") == .Some("none")
+        gridlines: x.child(id, "majorGridlines").is_some()
+        reversed: match scale { .Some(s) => x.val(s, "orientation") == .Some("maxMin"), .None => false }
+    }
+}
+
+/// How a plot is drawn, or why it isn't in plain words.
+fn plot_kind(x: office_files.Xml, id: office_files.NodeId, mut missing: Vec<str>) -> Option<sheet_model.PlotKind> {
+    let stacking: sheet_model.Stacking = match (x.val(id, "grouping") ?? "") { "stacked" => .Stacked, "percentStacked" => .Percent, _ => .None }
+    .Some(match x.tag(id) {
+        "barChart" | "bar3DChart" => if x.val(id, "barDir") == .Some("bar") { .Bar(stacking) } else { .Column(stacking) }
+        "lineChart" | "line3DChart" | "stockChart" => .Line(stacking)
+        "areaChart" | "area3DChart" => .Area(stacking)
+        "pieChart" | "pie3DChart" | "ofPieChart" => .Pie(0.0)
+        "doughnutChart" => .Pie(std.f64.clamp((child_number(x, .Some(id), "holeSize") ?? 50.0) / 100.0, 0.0, 0.9))
+        "scatterChart" => .Scatter(x.val(id, "scatterStyle") != .Some("marker") && has_joined(x, id))
+        "bubbleChart" => .Scatter(false)
+        "radarChart" => {
+            missing.push("a radar chart")
+            return .None
+        }
+        "surfaceChart" | "surface3DChart" => {
+            missing.push("a surface chart")
+            return .None
+        }
+        _ => {
+            missing.push("a chart of an unknown kind")
+            return .None
+        }
+    })
+}
+
+/// Whether the points of any series have a line between them.
+fn has_joined(x: office_files.Xml, id: office_files.NodeId) -> bool {
+    for e in x.all(id, "ser") { if x.path(e, ["spPr", "ln", "noFill"]).is_none() { return true } }
+    false
+}
+
+fn has_trendline(x: office_files.Xml, id: office_files.NodeId) -> bool {
+    for e in x.all(id, "ser") { if x.child(e, "trendline").is_some() { return true } }
+    false
+}
+
+/// Reads the chart in a part. `root` is its `chartSpace`.
+pub fn read_chart(x: office_files.Xml, root: office_files.NodeId, part: str, palette: Palette) -> sheet_model.Chart {
+    let gaps = Gaps {}
+    read_chart_within(x, root, part, palette, mut gaps)
+}
+
+fn read_chart_within(x: office_files.Xml, root: office_files.NodeId, part: str, palette: Palette, mut gaps: Gaps) -> sheet_model.Chart {
+    let chart = sheet_model.Chart { part: part.clone() }
+    let .Some(body) = x.child(root, "chart") else { return chart }
+    let .Some(area) = x.child(body, "plotArea") else { return chart }
+    // The axes of the first plot. Those of others are on the other side.
+    let first_axes: Option<Vec<str>> = .None
+    let is_scatter = false
+    for e in x.elements(area) {
+        if !x.tag(e).ends_with("Chart") { continue }
+        let .Some(kind) = plot_kind(x, e, mut chart.missing) else { continue }
+        if has_trendline(x, e) { chart.missing.push("trendlines") }
+        if kind is .Scatter(_) { is_scatter = true }
+        let inked: Inked = match kind { .Line(_) | .Scatter(_) => .Line, _ => .Area }
+        let plot = sheet_model.Plot { kind, gap: std.f64.clamp(child_number(x, .Some(e), "gapWidth") ?? 150.0, 0.0, 500.0) }
+        let all_percent = shows_label(x, e, "showPercent")
+        let all_labels = all_percent || shows_label(x, e, "showVal")
+        let list = x.all(e, "ser")
+        for i in 0..std.num.min(list.len(), MAX_SERIES) {
+            let series = read_series(x, list[i], palette, inked, mut gaps)
+            if all_labels { series.labels = true }
+            if all_percent { series.percent_labels = true }
+            plot.series.push(move series)
+        }
+        let axes: Vec<str> = []
+        for a in x.all(e, "axId") { if x.attr(a, "val") is .Some(own) { axes.push(own) } }
+        if first_axes is .Some(first) { plot.secondary = !axes.is_empty() && axes != first } else { first_axes = .Some(axes) }
+        chart.plots.push(move plot)
+    }
+    let first = first_axes ?? []
+    let has_category = false
+    for e in x.elements(area) {
+        if !x.tag(e).ends_with("Ax") { continue }
+        let position = x.val(e, "axPos") ?? ""
+        let is_category = !x.is(e, "valAx") || is_scatter && !has_category && (position == "b" || position == "t")
+        if !first.contains(x.val(e, "axId") ?? "") {
+            if !is_category { chart.second_axis = read_axis(x, e, mut gaps) }
+        } else if is_category {
+            has_category = true
+            chart.category_axis = read_axis(x, e, mut gaps)
+        } else {
+            chart.value_axis = read_axis(x, e, mut gaps)
+        }
+    }
+    if read_title(x, x.child(body, "title"), mut gaps) is .Some(title) { chart.title = title } else if !has_on(x, body, "autoTitleDeleted") {
+        chart.title = only_name(chart)
+    }
+    if x.child(body, "legend") is .Some(legend) {
+        chart.legend = .Some(match (x.val(legend, "legendPos") ?? "") { "t" => .Top, "b" => .Bottom, "l" => .Left, _ => .Right })
+    }
+    chart
+}
+
+/// The name of the only series, which stands for the title of a chart without one.
+fn only_name(chart: sheet_model.Chart) -> str {
+    let found: Option<str> = .None
+    for i in 0..chart.plots.len() {
+        for j in 0..chart.plots[i].series.len() {
+            if found.is_some() { return "" }
+            found = .Some(chart.plots[i].series[j].name.clone())
+        }
+    }
+    found ?? ""
+}

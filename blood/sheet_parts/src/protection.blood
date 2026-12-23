@@ -1,0 +1,230 @@
+/// Protection of sheets and workbooks: what stays allowed, and how their passwords are kept.
+///
+/// Protection guards against mistakes. It hides nothing, since the file itself can be read.
+namespace sheet_parts
+
+/// How often a new password is hashed, as Excel does it.
+const SPINS: u32 = 100000
+/// Files may ask for more than this, which would take minutes.
+const MAX_SPINS: u32 = 2000000
+const MAX_RANGES: u64 = 1000
+/// Bytes of salt that a new password needs.
+pub const SALT_SIZE: u64 = 16
+
+/// The attributes of a password: its algorithm, hash, salt and spins, and the short checksum.
+const SHEET_NAMES: [str; 5] = ["algorithmName", "hashValue", "saltValue", "spinCount", "password"]
+const WORKBOOK_NAMES: [str; 5] = [
+    "workbookAlgorithmName", "workbookHashValue", "workbookSaltValue", "workbookSpinCount", "workbookPassword",
+]
+
+/// The characters of a password as Excel hashes them, or none when there are too many.
+fn password_bytes(text: str) -> Option<Vec<u8>> {
+    // A character of one unit has at most three bytes.
+    if text.len() > sheet_model.MAX_PASSWORD * 3 { return .None }
+    let units = std.utf16.utf8_to_utf16(text)
+    if units.len() > sheet_model.MAX_PASSWORD { return .None }
+    let out: Vec<u8> = Vec.with_capacity(units.len() * 2)
+    for unit in units {
+        out.push((unit & 0xff).to_u8())
+        out.push((unit >> 8).to_u8())
+    }
+    .Some(out)
+}
+
+fn round_bytes(round: u32) -> [u8; 4] {
+    [(round & 0xff).to_u8(), (round >> 8 & 0xff).to_u8(), (round >> 16 & 0xff).to_u8(), (round >> 24).to_u8()]
+}
+
+fn spin_512(password: [u8], salt: [u8], spins: u32) -> Vec<u8> {
+    let h = std.crypto.Sha512.new()
+    h.update(salt)
+    h.update(password)
+    let hash = h.finish()
+    for round in 0..spins {
+        h.reset()
+        h.update(hash)
+        h.update(round_bytes(round))
+        h.finish_into(mut hash)
+    }
+    hash.to_vec()
+}
+
+fn spin_384(password: [u8], salt: [u8], spins: u32) -> Vec<u8> {
+    let h = std.crypto.Sha384.new()
+    h.update(salt)
+    h.update(password)
+    let hash = h.finish()
+    for round in 0..spins {
+        h.reset()
+        h.update(hash)
+        h.update(round_bytes(round))
+        h.finish_into(mut hash)
+    }
+    hash.to_vec()
+}
+
+fn spin_256(password: [u8], salt: [u8], spins: u32) -> Vec<u8> {
+    let h = std.crypto.Sha256.new()
+    h.update(salt)
+    h.update(password)
+    let hash = h.finish()
+    for round in 0..spins {
+        h.reset()
+        h.update(hash)
+        h.update(round_bytes(round))
+        h.finish_into(mut hash)
+    }
+    hash.to_vec()
+}
+
+/// The checksum of older programs.
+fn short_hash(password: str) -> u16 {
+    let bytes: Vec<u16> = []
+    for c in password.chars() {
+        let scalar: u32 = c
+        bytes.push((scalar & 0xff).to_u16())
+    }
+    let hash: u16 = 0
+    let left = bytes.len()
+    while left > 0 {
+        left -= 1
+        hash = hash ^ bytes[left]
+        hash = hash >> 14 & 1 | (hash & 0x3fff) << 1
+    }
+    hash ^ (bytes.len() & 0xffff).to_u16() ^ 0xce4b
+}
+
+/// Hashes a new password. `salt` is [[SALT_SIZE]] random bytes from the caller.
+pub fn new_password(text: str, salt: [u8]) -> sheet_model.Password fails { Error } {
+    let .Some(own) = password_bytes(text) else { fail Error { message: "A password has at most ${sheet_model.MAX_PASSWORD} characters." } }
+    .Salted { algorithm: "SHA-512", hash: spin_512(own, salt, SPINS), salt: salt.to_vec(), spins: SPINS }
+}
+
+/// Whether a text is this password. It fails when nobody can tell, or when that would take too long.
+pub fn fits_password(password: sheet_model.Password, text: str) -> bool fails { Error } {
+    match password {
+        .Short(hash) => short_hash(text) == hash
+        .Salted { algorithm, hash, salt, spins } => {
+            if algorithm != "SHA-512" && algorithm != "SHA-384" && algorithm != "SHA-256" {
+                fail Error { message: "The password is kept in a way that cannot be checked here. Remove the protection in Excel." }
+            }
+            if spins > MAX_SPINS { fail Error { message: "Checking the password would take too long. Remove the protection in Excel." } }
+            let .Some(own) = password_bytes(text) else { return false }
+            let made = if algorithm == "SHA-512" { spin_512(own, salt, spins) } else if algorithm == "SHA-384" { spin_384(own, salt, spins) } else { spin_256(own, salt, spins) }
+            made == hash
+        }
+    }
+}
+
+fn read_base64(x: office_files.Xml, id: office_files.NodeId, name: str) -> Vec<u8> {
+    std.enc.base64_decode_vec((x.attr(id, name) ?? "").trim(), .Standard) catch { std.Malformed { .. } => [] }
+}
+
+/// A number of 16 bits in digits from 0 to F.
+fn read_short(text: str) -> Option<u16> {
+    if text.len() == 0 { return .None }
+    let value: u32 = 0
+    for i in 0..text.len() {
+        value = value << 4 | (std.enc.hex_nibble(text.byte(i))?).to_u32()
+        if value > 0xffff { return .None }
+    }
+    .Some(value.to_u16())
+}
+
+/// Reads a password from its attributes, which have longer names in the workbook.
+fn read_password(x: office_files.Xml, id: office_files.NodeId, names: [str; 5]) -> Option<sheet_model.Password> {
+    if x.attr(id, names[0]) is .Some(algorithm) {
+        let spins = std.num.min(x.whole(id, names[3]) ?? 0, std.u32.MAX.to_u64()).to_u32()
+        return .Some(.Salted { algorithm: short_name(move algorithm), hash: read_base64(x, id, names[1]), salt: read_base64(x, id, names[2]), spins })
+    }
+    let text = x.attr(id, names[4])?
+    let own = sheet_model.trim(text)
+    if own == "" { return .None }
+    // Something that is no number is still a password, which nothing fits. Zero means that there is none.
+    let short = read_short(own) ?? 0xffff
+    if short == 0 { .None } else { .Some(.Short(short)) }
+}
+
+fn push_password(mut out: str, password: Option<sheet_model.Password>, names: [str; 5]) {
+    for (name, value) in password_attrs(password, names) { push_attr(mut out, name, value) }
+}
+
+/// The attributes that keep a password.
+fn password_attrs(password: Option<sheet_model.Password>, names: [str; 5]) -> Vec<(str, str)> {
+    match password {
+        .None => []
+        .Some(.Short(short)) => {
+            let digits = ""
+            for shift in [12u16, 8, 4, 0] { digits.push_scalar(std.enc.hex_digit_upper((short >> shift & 15).to_u64()).to_u32()) }
+            [(names[4].clone(), digits)]
+        }
+        .Some(.Salted { algorithm, hash, salt, spins }) => [
+            (names[0].clone(), algorithm.clone())
+            (names[1].clone(), std.enc.base64_str(hash, .Standard))
+            (names[2].clone(), std.enc.base64_str(salt, .Standard))
+            (names[3].clone(), "$spins")
+        ]
+    }
+}
+
+/// The protection of a sheet, from the root of its part.
+pub fn read_protection(x: office_files.Xml, root: office_files.NodeId) -> Option<sheet_model.Protection> {
+    let id = x.child(root, "sheetProtection")?
+    if !is_on(x, id, "sheet", false) { return .None }
+    let own = sheet_model.Protection { password: read_password(x, id, SHEET_NAMES) }
+    for i in 0..sheet_model.PROTECTION_PARTS.len() {
+        own.allowed[i] = !is_on(x, id, sheet_model.PROTECTION_PARTS[i].file_name, sheet_model.PROTECTION_PARTS[i].is_forbidden)
+    }
+    .Some(own)
+}
+
+/// The element that protects a sheet. `prefix` is that of the part, with its colon: mostly nothing.
+pub fn write_protection(protection: sheet_model.Protection, prefix: str) -> str {
+    let out = "<${prefix}sheetProtection"
+    push_password(mut out, protection.password, SHEET_NAMES)
+    out.push(" sheet=\"1\"")
+    for i in 0..sheet_model.PROTECTION_PARTS.len() {
+        let is_forbidden = sheet_model.PROTECTION_PARTS[i].is_forbidden
+        if protection.allowed[i] == is_forbidden { push_attr(mut out, sheet_model.PROTECTION_PARTS[i].file_name, if is_forbidden { "0" } else { "1" }) }
+    }
+    out.push("/>")
+    out
+}
+
+/// The cells of a protected sheet that can be changed, from the root of its part.
+pub fn read_edit_ranges(x: office_files.Xml, root: office_files.NodeId) -> Vec<sheet_model.EditRange> {
+    let out: Vec<sheet_model.EditRange> = []
+    let .Some(holder) = x.child(root, "protectedRanges") else { return out }
+    let list = x.all(holder, "protectedRange")
+    for i in 0..std.num.min(list.len(), MAX_RANGES) {
+        out.push(sheet_model.EditRange {
+            name: x.attr(list[i], "name") ?? ""
+            areas: read_areas(x.attr(list[i], "sqref") ?? "")
+            has_password: read_password(x, list[i], SHEET_NAMES).is_some() || x.has_attr(list[i], "securityDescriptor")
+        })
+    }
+    out
+}
+
+/// The entry of cells that can be changed on a protected sheet.
+pub fn write_edit_range(name: str, area: sheet_model.Area, password: Option<sheet_model.Password>, prefix: str) -> str {
+    let out = "<${prefix}protectedRange"
+    push_password(mut out, password, SHEET_NAMES)
+    push_attr(mut out, "sqref", "$area")
+    push_attr(mut out, "name", name)
+    out.push("/>")
+    out
+}
+
+/// The lock of a workbook, from the root of its main part.
+pub fn read_lock(x: office_files.Xml, root: office_files.NodeId) -> sheet_model.WorkbookLock {
+    let .Some(id) = x.child(root, "workbookProtection") else { return sheet_model.WorkbookLock {} }
+    sheet_model.WorkbookLock { structure: is_on(x, id, "lockStructure", false), password: read_password(x, id, WORKBOOK_NAMES) }
+}
+
+/// Puts a lock into the `workbookProtection` of a workbook, which can also hold other settings.
+pub fn write_lock(mut x: office_files.Xml, id: office_files.NodeId, lock: sheet_model.WorkbookLock) {
+    for name in WORKBOOK_NAMES { x.remove_attr(id, name) }
+    for (name, value) in password_attrs(lock.password, WORKBOOK_NAMES) { x.set_attr(id, name, value) }
+    if lock.structure { x.set_attr(id, "lockStructure", "1") } else { x.remove_attr(id, "lockStructure") }
+}

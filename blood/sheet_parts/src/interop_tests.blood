@@ -1,0 +1,821 @@
+/// Rust wrote the cases, see `crates/cowork-office/src/blood_interop/sheet_parts.rs`.
+namespace sheet_parts
+
+const CASES: str = "interop/sheet_parts"
+
+/// The random numbers that the Rust side uses.
+@derive(Copy)
+struct Random { state: u64 }
+
+@overflow(wrap)
+fn Random.next(mut r: Random) -> u64 {
+    r.state = r.state ^ (r.state << 13)
+    r.state = r.state ^ (r.state >> 7)
+    r.state = r.state ^ (r.state << 17)
+    r.state
+}
+
+fn Random.below(mut r: Random, count: u64) -> u64 { r.next() % count }
+
+/// Yes once in so many times.
+fn Random.one_in(mut r: Random, count: u64) -> bool { r.below(count) == 0 }
+
+fn Random.color(mut r: Random) -> drawing.Color {
+    let bits = r.next()
+    drawing.Color.rgb((bits & 255).to_u8(), (bits >> 8 & 255).to_u8(), (bits >> 16 & 255).to_u8())
+}
+
+/// FNV-1a.
+@overflow(wrap)
+fn hash_of(text: str) -> str {
+    let state: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..text.len() { state = (state ^ text.byte(i).to_u64()) * 0x100_0000_01b3 }
+    std.text.fmt_hex_u64(state, 16)
+}
+
+/// Notes where the results differ, as far as they are of use.
+struct Differences { count: u64 = 0, first: str = "" }
+
+/// Compares with a text, or with the hash of one.
+fn Differences.check(mut d: Differences, what: str, made: str, wanted: str) {
+    if made == wanted || (wanted.len() == 16 && hash_of(made) == wanted) { return }
+    d.count += 1
+    if d.count <= 8 { d.first.push("\n$what: ${office_fixtures.difference(made, wanted)}") }
+}
+
+fn Differences.report(d: Differences) -> str { if d.count == 0 { "" } else { "${d.count} differ:${d.first}" } }
+
+const VALUES: [str; 26] = [
+    "", "0", "1", "true", "x", "-1", "2", "5400000", "FF00FF", "accent2", "90", "150", "none", "b", "9999", "0.5", "val 30000", "t", "solid",
+    "dash", "ctr", "stacked", "A1:B2", "7", "rId2", "é",
+]
+
+fn places_of(text: str, what: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    loop {
+        let next = text.find_from(what, at) catch { std.NotFound => break }
+        out.push(next)
+        at = next + what.len()
+    }
+    out
+}
+
+/// Changes one attribute, text, or empty element of an XML text.
+fn changed(source: str, mut random: Random) -> str {
+    let pieces = source.split("<")
+    let at = 1 + random.below(pieces.len() - 1)
+    let value = VALUES[random.below(26)]
+    let kind = random.below(6)
+    let piece = pieces[at].clone()
+    let ends = places_of(piece, ">")
+    if kind == 0 && piece.ends_with("/>") {
+        let _ = pieces.remove(at) ?? ""
+    } else if kind == 1 && piece.ends_with("/>") {
+        pieces[at] = "$piece<$piece"
+    } else if kind == 2 && ends.len() > 0 && !piece.ends_with(">") {
+        pieces[at] = "${piece[0..ends[0]]}>$value"
+    } else if !piece.contains("xmlns") && piece.contains("=\"") {
+        let starts = places_of(piece, "=\"")
+        let start = starts[random.below(starts.len())] + 2
+        let end = start
+        while piece.byte(end) != '"' { end += 1 }
+        pieces[at] = "${piece[0..start]}$value${piece[end..piece.len()]}"
+    }
+    std.text.join(pieces, "<")
+}
+
+fn small(v: f64) -> str { std.text.fmt_f64_fixed_ties_even(v.to_f32().to_f64(), 3) }
+
+fn say_color(c: Option<drawing.Color>) -> str { if c is .Some(color) { to_hex(color) } else { "-" } }
+
+fn say_text(text: Option<str>) -> str { if text is .Some(own) { own.clone() } else { "-" } }
+
+fn bits(all: [bool]) -> str {
+    let out = ""
+    for own in all { out.push(if own { "1" } else { "0" }) }
+    out
+}
+
+fn say_font(f: sheet_model.Font) -> str {
+    "${f.name} ${small(f.size)} ${bits([f.bold, f.italic, f.underline, f.strike])} ${f.script} ${say_color(f.color)}"
+}
+
+fn say_fill(fill: Option<sheet_model.CellFill>) -> str {
+    let .Some(own) = fill else { return "-" }
+    match own {
+        .Solid(c) => to_hex(c)
+        .Gradient { degrees, stops } => {
+            let all: Vec<str> = []
+            for s in stops { all.push("${small(s.at)}${to_hex(s.color)}") }
+            "${small(degrees)}:${std.text.join(all, ",")}"
+        }
+    }
+}
+
+fn say_borders(b: sheet_model.Borders) -> str {
+    let all: Vec<str> = []
+    for side in [b.left, b.right, b.top, b.bottom, b.diagonal_up, b.diagonal_down] {
+        all.push(if side is .Some(e) { "${e.style.name()}${to_hex(e.color)}" } else { "-" })
+    }
+    std.text.join(all, ",")
+}
+
+fn side_name(a: sheet_model.HAlign) -> str {
+    match a {
+        .General => "general"
+        .Left => "left"
+        .Center => "center"
+        .Right => "right"
+        .Fill => "fill"
+        .Justify => "justify"
+        .CenterAcross => "centeracross"
+    }
+}
+
+fn say_align(a: sheet_model.Alignment) -> str {
+    let vertical = match a.vertical {
+        .Top => "top"
+        .Center => "center"
+        .Bottom => "bottom"
+    }
+    "${side_name(a.horizontal)} $vertical ${bits([a.wrap, a.shrink])} ${a.indent} ${a.rotation}"
+}
+
+fn say_style(s: sheet_model.Style) -> str {
+    let flags = bits([s.unlocked, s.hides_formula])
+    "${say_font(s.font)} | ${say_fill(s.fill)} | ${say_borders(s.borders)} | ${say_align(s.align)} | ${s.number_format} | $flags | ${say_text(s.cell_style)}"
+}
+
+fn say_change(c: sheet_model.StyleChange) -> str {
+    let flags = ""
+    for f in [c.bold, c.italic, c.underline, c.strike] { flags.push(if f is .Some(own) { bits([own]) } else { "-" }) }
+    "$flags ${say_color(c.color)} | ${say_fill(c.fill)} | ${say_borders(c.borders)} | ${say_text(c.number_format)}"
+}
+
+/// Everything that is read from `styles.xml`.
+fn style_lines(x: office_files.Xml, mut s: StyleSheet) -> Vec<str> {
+    let out: Vec<str> = []
+    for own in s.cell_styles(x) { out.push(say_style(own)) }
+    for n in s.named_styles(x) {
+        out.push("${n.name}: ${bits([n.has.number, n.has.font, n.has.fill, n.has.border, n.has.alignment])} ${say_style(n.style)}")
+    }
+    for c in s.changes(x) { out.push(say_change(c)) }
+    for i in 0..4u64 {
+        out.push("${say_color(s.filter_color(x, i, .Fill))} ${say_color(s.filter_color(x, i, .Font))} ${s.format_of(x, i)}")
+    }
+    out
+}
+
+fn theme_from(text: str) -> sheet_model.Theme fails { Error } { read_theme(sheet_xml(text)?) }
+
+test "styles are read as in Rust" {
+    provide { std.sys.Host } {
+        let source = office_fixtures.text("$CASES/styles.xml")?
+        let theme = theme_from(office_fixtures.text("$CASES/theme.xml")?)?
+        let all = office_fixtures.json("$CASES/styles.json")?
+        let d = Differences {}
+        let x = sheet_xml(source)?
+        let s = StyleSheet.new(x, theme.clone())
+        let made = style_lines(x, mut s)
+        let first = all.at(0)?
+        assert first.len() == made.len() && all.len() == 61
+        for i in 0..made.len() { d.check("line $i", made[i], first.at(i)?.as_str() ?? "?") }
+        let random = Random { state: 0x9e37_79b9_7f4a_7c15 }
+        for round in 1..all.len() {
+            let said = ""
+            for _ in 0..10 {
+                let own = sheet_xml(changed(source, mut random))?
+                let own_styles = StyleSheet.new(own, theme.clone())
+                said.push(std.text.join(style_lines(own, mut own_styles), "\n"))
+            }
+            d.check("round $round", said, all.at(round)?.as_str() ?? "?")
+        }
+        assert d.report() == ""
+    }
+}
+
+const LINE_NAMES: [str; 13] = [
+    "hair", "dotted", "dashed", "dashDot", "dashDotDot", "thin", "medium", "mediumDashed", "mediumDashDot", "mediumDashDotDot", "slantDashDot",
+    "double", "thick",
+]
+const TEST_FORMATS: [str; 6] = ["General", "0.00", "0.000", "0 \"<kr>\"", "yyyy-mm-dd", "[Red]0"]
+const TEST_FONTS: [str; 3] = ["Arial", "A & B", "Calibri"]
+const HALIGNS: [sheet_model.HAlign; 7] = [.General, .Left, .Center, .Right, .Fill, .Justify, .CenterAcross]
+const VALIGNS: [sheet_model.VAlign; 3] = [.Top, .Center, .Bottom]
+
+fn random_line(mut r: Random) -> sheet_model.Edge {
+    let style = sheet_model.LineStyle.parse(LINE_NAMES[r.below(13)]) ?? .Thin
+    sheet_model.Edge { style, color: r.color() }
+}
+
+fn random_edge(mut r: Random) -> Change<sheet_model.Edge> {
+    match r.below(6) {
+        0 => .Clear
+        1 => .Set(random_line(mut r))
+        _ => .Keep
+    }
+}
+
+fn random_paint(mut r: Random) -> Change<drawing.Color> {
+    match r.below(5) {
+        0 => .Clear
+        1 => .Set(r.color())
+        _ => .Keep
+    }
+}
+
+fn random_flag(mut r: Random) -> Option<bool> { if r.one_in(5) { .Some(r.one_in(2)) } else { .None } }
+
+/// A number below `count`, or mostly none.
+fn random_choice(mut r: Random, count: u64) -> Option<u64> { if r.one_in(5) { .Some(r.below(count)) } else { .None } }
+
+fn random_patch(mut r: Random) -> StylePatch {
+    let p = StylePatch {}
+    p.bold = random_flag(mut r)
+    p.italic = random_flag(mut r)
+    p.underline = random_flag(mut r)
+    p.strike = random_flag(mut r)
+    if random_choice(mut r, 3) is .Some(i) { p.font = .Some(TEST_FONTS[i].clone()) }
+    if random_choice(mut r, 40) is .Some(i) { p.size = .Some(i.to_f64() / 2.0 + 1.0) }
+    p.color = random_paint(mut r)
+    p.fill = random_paint(mut r)
+    if random_choice(mut r, 6) is .Some(i) { p.number_format = .Some(TEST_FORMATS[i].clone()) }
+    if random_choice(mut r, 7) is .Some(i) { p.horizontal = .Some(HALIGNS[i]) }
+    if random_choice(mut r, 3) is .Some(i) { p.vertical = .Some(VALIGNS[i]) }
+    p.wrap = random_flag(mut r)
+    p.shrink = random_flag(mut r)
+    if random_choice(mut r, 4) is .Some(i) { p.indent = .Some(i.to_u8()) }
+    if random_choice(mut r, 181) is .Some(i) { p.rotation = .Some(i.to_i16() - 90) }
+    if random_choice(mut r, 3) is .Some(i) { p.script = .Some(i.to_i8() - 1) }
+    p.locked = random_flag(mut r)
+    p.hides_formula = random_flag(mut r)
+    if r.one_in(12) {
+        let name = PATTERNS[r.below(17)].clone()
+        p.pattern = .Some(Pattern { name, color: r.color() })
+    }
+    if r.one_in(12) {
+        let colors: Vec<drawing.Color> = []
+        for _ in 0..3 { colors.push(r.color()) }
+        p.gradient = .Some(GradientFill { degrees: 45.0, colors })
+    }
+    p.left = random_edge(mut r)
+    p.right = random_edge(mut r)
+    p.top = random_edge(mut r)
+    p.bottom = random_edge(mut r)
+    p
+}
+
+/// Rust writes nothing for an underline that a conditional format takes away.
+fn without_no_line(xml: str) -> str { xml.replace("<u val=\"none\"/>", "").replace("<font></font>", "") }
+
+test "styles are changed as in Rust" {
+    provide { std.sys.Host } {
+        // Where a file names its sides in the newer way, Rust adds a second one to them.
+        let source = office_fixtures.text("$CASES/styles.xml")?.replace("start", "left").replace("<end", "<right")
+        let x = sheet_xml(source)?
+        let s = StyleSheet.new(x, theme_from(office_fixtures.text("$CASES/theme.xml")?)?)
+        let all = office_fixtures.json("$CASES/style_changes.json")?
+        let random = Random { state: 42 }
+        let d = Differences {}
+        assert all.len() == 121
+        for round in 0..all.len() - 1 {
+            let patch = random_patch(mut random)
+            let base = random.below(s.cell_styles(x).len() + 1)
+            let id = match round % 6 {
+                4 => s.add_change(mut x, patch)?
+                5 => s.with_pivot_button(mut x, base, if random.one_in(2) { .Shown } else { .Hidden })?
+                _ => s.patched(mut x, base, patch)?
+            }
+            let wanted = all.at(round)?
+            d.check("id in round $round", "$id", (wanted.at(0)?).encode())
+            d.check("font in round $round", s.run_font(x, base, "", patch, "")?, wanted.at(1)?.as_str() ?? "?")
+            d.check("file in round $round", without_no_line(x.write()?), wanted.at(2)?.as_str() ?? "?")
+        }
+        d.check("the file", without_no_line(x.write()?), all.at(120)?.as_str() ?? "?")
+        assert d.report() == ""
+    }
+}
+
+fn say_axis(a: sheet_model.ChartAxis) -> str {
+    let numbers: Vec<str> = []
+    for n in [a.min, a.max, a.step, a.log] { numbers.push(if n is .Some(v) { sheet_model.full_precision(v) } else { "-" }) }
+    "${a.title} ${std.text.join(numbers, ",")} ${a.format} ${bits([a.hidden, a.bare, a.gridlines, a.reversed])}"
+}
+
+fn say_numbers(all: Vec<Option<f64>>) -> str {
+    let out = "${all.len()}["
+    for i in 0..all.len() { if all[i] is .Some(v) { out.push("$i=${sheet_model.full_precision(v)};") } }
+    out.push("]")
+    out
+}
+
+fn stacking_name(s: sheet_model.Stacking) -> str {
+    match s {
+        .None => "None"
+        .Stacked => "Stacked"
+        .Percent => "Percent"
+    }
+}
+
+fn say_plot_kind(kind: sheet_model.PlotKind) -> str {
+    match kind {
+        .Column(s) => "Column(${stacking_name(s)})"
+        .Bar(s) => "Bar(${stacking_name(s)})"
+        .Line(s) => "Line(${stacking_name(s)})"
+        .Area(s) => "Area(${stacking_name(s)})"
+        .Pie(hole) => "Pie(${small(hole)})"
+        .Scatter(joined) => "Scatter($joined)"
+    }
+}
+
+fn say_chart(c: sheet_model.Chart) -> str {
+    let legend = "None"
+    if c.legend is .Some(place) {
+        legend = match place {
+            .Top => "Some(Top)"
+            .Bottom => "Some(Bottom)"
+            .Left => "Some(Left)"
+            .Right => "Some(Right)"
+        }
+    }
+    let out = "${c.part} | ${c.title} | $legend\n"
+    out.push("axis ${say_axis(c.category_axis)}\naxis ${say_axis(c.value_axis)}\naxis ${say_axis(c.second_axis)}\n")
+    for plot in c.plots {
+        out.push("${say_plot_kind(plot.kind)} ${plot.secondary} ${small(plot.gap)}\n")
+        for s in plot.series {
+            out.push("${s.name} ${say_text(s.name_ref)} ${s.categories.len()}[")
+            for i in 0..s.categories.len() { if !s.categories[i].is_empty() { out.push("$i=${s.categories[i]};") } }
+            out.push("] ${say_text(s.categories_ref)} ${say_numbers(s.xs)} ${say_numbers(s.values)} ${say_text(s.values_ref)} ${s.format} ${say_color(s.color)} ")
+            out.push("${s.point_colors.len()}[")
+            for i in 0..s.point_colors.len() { out.push("$i=${s.point_colors[i].at}${to_hex(s.point_colors[i].color)};") }
+            out.push("] ${bits([s.markers, s.smooth, s.labels, s.percent_labels])} ")
+            out.push(if s.width is .Some(w) { small(w) } else { "-" })
+            out.push("\n")
+        }
+    }
+    out.push(std.text.join(c.missing, ","))
+    out
+}
+
+fn say_shape(s: sheet_model.Shape) -> str {
+    let out = "${s.outline} ${s.handles.len()}["
+    for i in 0..s.handles.len() { out.push("$i=${s.handles[i].name}:${sheet_model.full_precision(s.handles[i].value)};") }
+    let size = if s.size is .Some(v) { small(v) } else { "-" }
+    out.push("] ${bits([s.is_text_box, s.is_line, s.bold, s.italic, s.underline])} ${s.text} ${say_text(s.font)} $size ${say_color(s.color)} ")
+    out.push("${side_name(s.align)} ${bits([s.is_centered, s.is_at_bottom, s.arrow_at_start, s.arrow_at_end])} ")
+    out.push("${say_color(s.fill)} ${small(s.transparency)} ${say_color(s.line)} ${small(s.weight)} ${say_text(s.dash)}")
+    out
+}
+
+fn say_point(p: sheet_model.AnchorPoint) -> str { "${p.row},${p.col}+${small(p.dx)},${small(p.dy)}" }
+
+fn say_size(size: Option<sheet_model.Size>) -> str {
+    let .Some(s) = size else { return "-" }
+    "${small(s.width)}x${small(s.height)}"
+}
+
+fn say_drawing(d: sheet_model.Drawing) -> str {
+    let what = match d.kind {
+        .Picture { part, crop } => {
+            let own = "-"
+            if crop is .Some(c) { own = "${small(c.left)},${small(c.top)},${small(c.right)},${small(c.bottom)}" }
+            "picture $part $own"
+        }
+        .Chart(c) => "chart ${say_chart(c.view())}"
+        .Shape(s) => "shape ${say_shape(s.view())}"
+        .Slicer(s) => "slicer ${s.view().name}"
+        .Other(text) => "other $text"
+    }
+    let s = d.setup
+    let placement = match s.placement {
+        .MoveAndSize => "MoveAndSize"
+        .Move => "Move"
+        .Free => "Free"
+    }
+    let link = "-"
+    if s.link is .Some(l) { link = "${l.target}>${l.tip}" }
+    let end = "-"
+    if d.anchor.end is .Some(p) { end = say_point(p) }
+    let flags = bits([s.flip_across, s.flip_down, s.keeps_ratio])
+    "${d.name} at ${say_point(d.anchor.start)} $end ${say_size(d.anchor.size)}: ${small(s.rotation)} $flags ${s.alt_text} $placement ${say_text(s.macro_name)} $link $what"
+}
+
+fn say_password(p: Option<sheet_model.Password>) -> str {
+    let .Some(own) = p else { return "-" }
+    match own {
+        .Short(check) => "$check"
+        .Salted { algorithm, hash, salt, spins } => "$algorithm ${hash.len()} ${salt.len()} $spins"
+    }
+}
+
+fn say_comment(c: sheet_model.Comment) -> str {
+    let talk: Vec<str> = []
+    for t in c.talk { talk.push("${t.author} ${t.text} ${t.date} ${t.is_done}") }
+    "${c.row},${c.col} ${c.author} ${c.text} ${c.is_shown} ${say_size(c.size)} [${std.text.join(talk, ";")}]"
+}
+
+fn say_rule_color(c: Option<drawing.Color>) -> str {
+    let .Some(own) = c else { return "None" }
+    "Some([${own.r}, ${own.g}, ${own.b}])"
+}
+
+fn quoted_list(all: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for text in all { out.push("\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\"") }
+    "[${std.text.join(out, ", ")}]"
+}
+
+/// A rule as Rust shows it for debugging.
+fn say_rule(rule: sheet_model.Rule) -> str {
+    match rule {
+        .Values { values, dates, has_blanks } => {
+            let all: Vec<str> = []
+            for date in dates {
+                let parts: Vec<str> = []
+                for part in date { parts.push("$part") }
+                all.push("[${std.text.join(parts, ", ")}]")
+            }
+            "Values { values: ${quoted_list(values)}, dates: [${std.text.join(all, ", ")}], has_blanks: $has_blanks }"
+        }
+        .Conditions { conditions, is_any } => "Conditions(${quoted_list(conditions)}, $is_any)"
+        .Top { count, is_top, is_percent } => "Top { count: $count, is_top: $is_top, is_percent: $is_percent }"
+        .Fill(c) => "Fill(${say_rule_color(c)})"
+        .FontColor(c) => "FontColor(${say_rule_color(c)})"
+        .Period(p) => {
+            let name = p.file_name()
+            let first = ""
+            first.push_scalar((name.byte(0) - 32).to_u32())
+            match p {
+                .Quarter(n) => "Period(Quarter($n))"
+                .Month(n) => "Period(Month($n))"
+                _ => "Period($first${name[1..name.len()]})"
+            }
+        }
+        .Average { is_above } => "Average { is_above: $is_above }"
+        .Other => "Other"
+    }
+}
+
+/// What a sheet has beside its cells, read in the order in which Rust does it.
+fn sheet_lines(p: office_files.Package) -> Vec<str> fails { Error, office_files.Error } {
+    let main = "xl/workbook.xml"
+    let workbook = p.read_xml(main)?
+    let theme = read_theme(p.read_xml("xl/theme/theme1.xml")?)
+    let styles_xml = p.read_xml("xl/styles.xml")?
+    let styles = StyleSheet.new(styles_xml, move theme)
+    let entry = workbook.path(workbook.root(), ["sheets", "sheet"]) ?? fail Error { message: "no sheet" }
+    let part = Links.new(p.relations(main)?).part(workbook.rel_id(entry, "id")) ?? "xl/worksheets/sheet1.xml"
+    let sheet = sheet_model.Sheet.named("Data")
+    let x = p.read_xml(part)?
+    let (boxes, talks): (Vec<str>, Vec<str>) = ([], [])
+    for link in p.relations(part)? {
+        if link.is("drawing") { read_drawings(p, link.path, styles.palette, mut sheet)? }
+        if link.is("vmlDrawing") { boxes.push(link.path.clone()) }
+        if link.is("threadedComment") { talks.push(link.path.clone()) }
+        if link.is("comments") {
+            let notes = p.read_xml(link.path)?
+            read_comments(notes, notes.root(), mut sheet)
+        }
+    }
+    for own in boxes {
+        let tree = p.read_xml(own)?
+        read_boxes(tree, tree.root(), mut sheet)
+    }
+    let people = read_people(p, main)?
+    for own in talks {
+        let tree = p.read_xml(own)?
+        read_talks(tree, tree.root(), people, mut sheet)
+    }
+    let out: Vec<str> = []
+    for d in sheet.drawings { out.push(say_drawing(d)) }
+    for d in sheet.hidden_drawings { out.push("hidden ${say_drawing(d)}") }
+    for c in sheet.comments { out.push(say_comment(c)) }
+    let protection = "-"
+    if read_protection(x, x.root()) is .Some(own) {
+        let allowed: Vec<str> = []
+        for i in 0..15u64 { if own.allowed[i] { allowed.push(sheet_model.PROTECTION_PARTS[i].name.clone()) } }
+        protection = "${say_password(own.password)} ${std.text.join(allowed, ",")}"
+    }
+    out.push(protection)
+    for r in read_edit_ranges(x, x.root()) {
+        let areas: Vec<str> = []
+        for a in r.areas { areas.push("$a") }
+        out.push("${r.name} ${std.text.join(areas, " ")} ${r.has_password}")
+    }
+    let lock = read_lock(workbook, workbook.root())
+    out.push("${lock.structure} ${say_password(lock.password)}")
+    if x.child(x.root(), "autoFilter") is .Some(filter) {
+        for r in read_columns(x, filter, mut styles, styles_xml) { out.push("${r.col} ${say_rule(r.rule)}") }
+    }
+    out
+}
+
+test "the parts of a sheet are read as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("$CASES/parts.json")?
+        let d = Differences {}
+        let parts: Vec<(str, str)> = []
+        let list = all.at(0)?
+        for i in 0..list.len() { parts.push(((list.at(i)?).at(0)?.as_str() ?? "", (list.at(i)?).at(1)?.as_str() ?? "")) }
+        let made = sheet_lines(office_files.Package.open(office_files.build_package(parts)?, .Sheet)?)?
+        let first = all.at(1)?
+        assert first.len() == made.len() && all.len() == 11
+        for i in 0..made.len() { d.check("line $i", made[i], first.at(i)?.as_str() ?? "?") }
+        let random = Random { state: 7 }
+        for at in 0..9u64 {
+            let rounds = all.at(at + 2)?
+            assert rounds.len() == 12
+            for round in 0..rounds.len() {
+                let said = ""
+                for _ in 0..10 {
+                    let kept = parts[at].clone()
+                    parts[at] = (kept.0.clone(), changed(kept.1, mut random))
+                    let refused: Vec<str> = ["refused"]
+                    let own = sheet_lines(office_files.Package.open(office_files.build_package(parts)?, .Sheet)?) catch {
+                        Error { .. } => refused
+                        office_files.Error { .. } => refused
+                    }
+                    said.push(std.text.join(own, "\n"))
+                    parts[at] = kept
+                }
+                d.check("${parts[at].0} in round $round", said, rounds.at(round)?.as_str() ?? "?")
+            }
+        }
+        assert d.report() == ""
+    }
+}
+
+/// A table with numbers, texts, dates, blanks, and truths.
+fn filter_book() -> sheet_model.Workbook {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    book.styles.push(sheet_model.Style { number_format: "yyyy-mm-dd" })
+    book.styles.push(sheet_model.Style { number_format: "0.0", fill: .Some(.Solid(drawing.Color.rgb(255, 0, 0))) })
+    book.styles.push(sheet_model.Style { font: sheet_model.Font { color: .Some(drawing.Color.rgb(0, 0, 255)) } })
+    let sheet = sheet_model.Sheet.named("Data")
+    sheet.rows.set_value(0, 0, .Text("Head"))
+    let random = Random { state: 5 }
+    let words: [str; 4] = ["North", "south ", "NORTH-WEST", "é*"]
+    for row in 1..60u32 {
+        let kind = random.below(8)
+        let number = random.below(400)
+        let (value, style): (sheet_model.Value, u32) = match kind {
+            0 => (.Number(number.to_f64()), 0)
+            1 => (.Number(45_000.0 + number.to_f64()), 1)
+            2 => (.Number(number.to_f64() / 8.0), 2)
+            3 => (.Text(words[number % 4].clone()), 0)
+            4 => (.Text("North"), 3)
+            5 => (.Bool(number % 2 == 0), 0)
+            6 => (.Error(.Na), 2)
+            _ => continue
+        }
+        sheet.rows.set_value(row, 0, value)
+        sheet.rows.set_style(row, 0, style)
+    }
+    book.sheets.push(move sheet)
+    book
+}
+
+test "filters choose the rows of Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("$CASES/filters.json")?
+        let book = filter_book()
+        let rules: Vec<sheet_model.Rule> = [
+            .Values { values: ["north", "12.5", "TRUE", "#N/A"], dates: [], has_blanks: true }
+            .Values { values: [], dates: [[2023], [2024, 2], [2024, 3, 1]], has_blanks: false }
+            .Values { values: [], dates: [], has_blanks: true }
+            .Conditions { conditions: [">=100", "<45100"], is_any: false }
+            .Conditions { conditions: ["=n*", "<>North"], is_any: true }
+            .Conditions { conditions: ["<>"], is_any: false }
+            .Conditions { conditions: ["=é~*"], is_any: false }
+            .Conditions { conditions: ["<=2023-06-30"], is_any: false }
+            .Conditions { conditions: [">north"], is_any: false }
+            .Top { count: 5, is_top: true, is_percent: false }
+            .Top { count: 30, is_top: false, is_percent: true }
+            .Fill(.Some(drawing.Color.rgb(255, 0, 0)))
+            .Fill(.None)
+            .FontColor(.Some(drawing.Color.rgb(0, 0, 255)))
+            .FontColor(.None)
+            .Average { is_above: true }
+            .Average { is_above: false }
+            .Period(.Month(3))
+            .Period(.Quarter(4))
+        ]
+        let d = Differences {}
+        assert all.len() == rules.len()
+        for i in 0..rules.len() {
+            let wanted = all.at(i)?
+            let (styles_xml, styles) = blank_sheet()?
+            let made = write_rule(rules[i], "", mut styles, mut styles_xml, RuleSetting { now: 45000.0, date1904: false })? ?? ""
+            let text = "<filterColumn colId=\"0\">$made"
+            d.check("rule $i as written", text, wanted.at(1)?.as_str() ?? "?")
+            let x = sheet_xml("<autoFilter>$text</filterColumn></autoFilter>")?
+            let read = read_columns(x, x.root(), mut styles, styles_xml)
+            assert read.len() == 1
+            d.check("rule $i as read", say_rule(read[0].rule), wanted.at(0)?.as_str() ?? "?")
+            let shows = passing_text(book, book.sheets[0], 60, rules[i])
+            d.check("rows of rule $i", shows[1..shows.len()].clone(), wanted.at(2)?.as_str() ?? "?")
+        }
+        assert d.report() == ""
+    }
+}
+
+const PIECES: [str; 28] = [
+    ",", ",", ",", ";", "\t", "|", "\n", "\n", "\r\n", "\r", "\"", "\"", "\"\"", " ", "a", "Tea", "1.50", "-0.5", "007", "12", ".", "é", "😀",
+    "1e3", "2024-05-17", "=1+1", "\u{feff}", "sep=;\n",
+]
+
+fn show_csv(source: str, file_name: str) -> str fails { Error, std.Malformed } {
+    let book = read_values(std.bytes.of_str(source), file_name, office_files.Progress.new())?
+    let sheet = book.sheets[0]
+    let codes: Vec<str> = []
+    for s in book.styles { codes.push(s.number_format.clone()) }
+    let shown = std.bytes.to_str(write_csv(book, sheet, "b.csv", .Shown)?)?
+    let exact = std.bytes.to_str(write_csv(book, sheet, "b.tsv", .Exact)?)?
+    let out = "${workbook_text(book)}\n${std.text.join(codes, " ")}\n$shown\n$exact\n"
+    for word in ["a", "É", "5", "t"] {
+        let cells: Vec<str> = []
+        for c in find(book, 0, word, office_files.Progress.new()).cells { cells.push("(${c.row}, ${c.col})") }
+        out.push("[${std.text.join(cells, ", ")}]\n")
+    }
+    out
+}
+
+test "text files are read and written as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("$CASES/text_files.json")?
+        let random = Random { state: 99 }
+        let d = Differences {}
+        let (sources, rounds) = (0u64, 0u64)
+        for i in 0..all.len() - 1 {
+            let wanted = all.at(i)?
+            if wanted.as_str() is .Some(hash) {
+                rounds += 1
+                let said = ""
+                for _ in 0..20 {
+                    let source = ""
+                    for _ in 0..random.below(40) { source.push(PIECES[random.below(28)]) }
+                    said.push(show_csv(source, if random.one_in(4) { "a.TSV" } else { "a.csv" })?)
+                }
+                d.check("round $i", said, hash)
+                continue
+            }
+            sources += 1
+            let source = wanted.at(0)?.as_str() ?? "?"
+            let found = dialect(source, "a.csv")
+            d.check("delimiter of $source", "${found.delimiter} ${found.start}", "${(wanted.at(1)?).encode()} ${(wanted.at(2)?).encode()}")
+            d.check(source, show_csv(source, "a.csv")?, wanted.at(3)?.as_str() ?? "?")
+        }
+        let every: Vec<u8> = []
+        for b in 0..256u32 { every.push(b.to_u8()) }
+        d.check("every byte", decode(every), all.at(all.len() - 1)?.as_str() ?? "?")
+        assert sources == 10 && rounds == 150
+        assert d.report() == ""
+    }
+}
+
+fn random_book_style(code: str, mut r: Random) -> sheet_model.Style {
+    let own = sheet_model.Style { number_format: code.clone() }
+    own.font.bold = r.one_in(2)
+    own.font.strike = r.one_in(3)
+    own.font.size = r.below(20).to_f64() / 2.0 + 6.0
+    if r.one_in(2) { own.font.color = .Some(r.color()) }
+    if r.one_in(2) { own.fill = .Some(.Solid(r.color())) }
+    own.align.horizontal = HALIGNS[r.below(7)]
+    own.align.vertical = VALIGNS[r.below(3)]
+    own.align.indent = r.below(3).to_u8()
+    own.align.rotation = r.below(3).to_i16() * 45 - 45
+    if r.one_in(2) { own.borders.top = .Some(random_line(mut r)) }
+    own
+}
+
+/// A workbook with all that the descriptions name.
+fn big_book(mut random: Random) -> sheet_model.Workbook {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    for code in ["0.00", "yyyy-mm-dd", "0%", "\"no \"@", "#,##0 \"\\kr\"", "General"] { book.styles.push(random_book_style(code, mut random)) }
+    for name in ["Data", "It's 2"] {
+        let sheet = sheet_model.Sheet.named(name)
+        for _ in 0..random.below(60) {
+            let row = random.below(14).to_u32()
+            let col = random.below(9).to_u32()
+            let number = random.below(100_000).to_f64() / 64.0
+            let kind = random.below(6)
+            let style = random.below(8).to_u32()
+            sheet.rows.set_style(row, col, if style > 6 { 0 } else { style })
+            match kind {
+                0 => sheet.rows.set_value(row, col, .Text("Tea\r\nand\tMilk"))
+                1 => sheet.rows.set_value(row, col, .Text("É ${sheet_model.full_precision(number)}"))
+                2 => sheet.rows.set_value(row, col, .Bool(number > 700.0))
+                3 => sheet.rows.set_value(row, col, .Error(.Div0))
+                4 => {}
+                _ => sheet.rows.set_value(row, col, .Number(number))
+            }
+            let whole = number.to_u64()
+            if whole % 5 == 0 { sheet.rows.set_formula(row, col, "A1*$whole") }
+        }
+        sheet.frozen_rows = random.below(2).to_u32()
+        for i in 0..random.below(50) { sheet.merges.push(sheet_model.Area.cell(i.to_u32(), 3)) }
+        sheet.comments.push(sheet_model.Comment { row: 2, col: 1, text: "One\ntwo" })
+        sheet.tables.push(sheet_model.Table { name: "T", area: sheet_model.Area.new(0, 0, 4, 2), columns: ["x\ny", "z"] })
+        sheet.validations.push(sheet_model.Validation {
+            areas: [sheet_model.Area.cell(1, 1), sheet_model.Area.cell(3, 3)], kind: "list", formula1: .Some("\"a,b\"")
+        })
+        let kinds: Vec<sheet_model.CondKind> = [
+            .CellIs { operator: "between", formulas: ["1", "2"] }
+            .Expression("A1>2")
+            .ColorScale([])
+            .Top { rank: 10, percent: true, bottom: false }
+            .AboveAverage { above: false, or_equal: false, deviations: 0 }
+            .Duplicates { unique: false }
+            .Text { operator: "contains", text: "x" }
+            .Blanks(true)
+            .Errors(false)
+            .Other("timePeriod")
+        ]
+        for kind in kinds {
+            sheet.conditional.push(sheet_model.CondRule { areas: [sheet_model.Area.new(0, 0, 9, 1)], kind: kind.clone(), priority: 1 })
+        }
+        if random.one_in(2) { sheet.auto_filter = .Some(sheet_model.Area.new(0, 0, 9, 3)) }
+        book.sheets.push(move sheet)
+    }
+    book.notes.push("Something was not read.")
+    book
+}
+
+test "workbooks become the text of Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("$CASES/texts.json")?
+        let random = Random { state: 1234 }
+        let d = Differences {}
+        assert all.len() == 60
+        for round in 0..all.len() {
+            let book = big_book(mut random)
+            let sheet = book.sheets[0]
+            let area = sheet_model.Area.new(1, 1, 11, 7)
+            let most = 40 + random.below(600)
+            let said: Vec<str> = [
+                workbook_text(book)
+                overview(book) { _ => "" }
+                formats(book, sheet, area)
+                find_text(book, "TEA", .None, 5)
+                find_text(book, "1", .Some(Within { sheet: 1, area }), 5)
+            ]
+            for show in [GridText.Values, GridText.Formulas, GridText.Raw] {
+                let g = grid(book, sheet, area, show, most)
+                let shown = if g.shown is .Some(a) { "$a" } else { "-" }
+                said.push("${g.text}$shown ${g.complete}")
+            }
+            for own in book.sheets {
+                said.push(std.bytes.to_str(write_csv(book, own, "a.csv", .Shown)?)?)
+                said.push(std.bytes.to_str(write_csv(book, own, "a.csv", .Exact)?)?)
+            }
+            let wanted = all.at(round)?
+            assert wanted.len() == said.len()
+            for i in 0..said.len() { d.check("text $i of round $round", said[i], wanted.at(i)?.as_str() ?? "?") }
+        }
+        assert d.report() == ""
+    }
+}
+
+test "passwords and protection are written as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("$CASES/protection.json")?
+        let d = Differences {}
+        assert all.len() == 65
+        for i in 0..5u64 {
+            let wanted = all.at(i)?
+            let text = wanted.at(0)?.as_str() ?? "?"
+            d.check("checksum of $text", "${short_hash(text)}", (wanted.at(1)?).encode())
+            for k in 0..3u64 {
+                let own = (wanted.at(2)?).at(k)?
+                let hash = std.enc.hex_decode_vec(own.at(2)?.as_str() ?? "")?
+                let spins = (own.at(1)?.as_u64() ?? 0).to_u32()
+                let password: sheet_model.Password = .Salted { algorithm: own.at(0)?.as_str() ?? "", hash, salt: SALT.to_vec(), spins }
+                assert fits_password(password, text)? && !fits_password(password, "${text}b")?
+                if k == 0 { assert new_password(text, SALT)? == password }
+            }
+        }
+        let random = Random { state: 31 }
+        for i in 5..all.len() {
+            let password: Option<sheet_model.Password> = .None
+            let kind = random.below(3)
+            if kind == 1 { password = .Some(.Short(random.below(65_536).to_u16())) }
+            if kind == 2 {
+                let hash: Vec<u8> = []
+                for b in 0..random.below(9) { hash.push((b * 31).to_u8()) }
+                password = .Some(.Salted { algorithm: "SHA-512", hash, salt: SALT.to_vec(), spins: random.below(4_000_000_000).to_u32() })
+            }
+            let own = sheet_model.Protection { password: password.clone() }
+            for k in 0..15u64 { own.allowed[k] = random.one_in(2) }
+            let area = sheet_model.Area.new(1, 2, random.below(9).to_u32(), 5)
+            let x = sheet_xml("<workbookProtection lockWindows=\"1\"/>")?
+            let range = write_edit_range("A & \"b\"", area, password, "")
+            write_lock(mut x, x.root(), sheet_model.WorkbookLock { structure: random.one_in(2), password })
+            let wanted = all.at(i)?
+            d.check("protection $i", write_protection(own, "x:"), wanted.at(0)?.as_str() ?? "?")
+            d.check("range $i", range, wanted.at(1)?.as_str() ?? "?")
+            d.check("lock $i", x.write()?, wanted.at(2)?.as_str() ?? "?")
+        }
+        assert d.report() == ""
+    }
+}

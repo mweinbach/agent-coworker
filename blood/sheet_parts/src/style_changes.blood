@@ -1,0 +1,428 @@
+/// Adding styles to `styles.xml`.
+namespace sheet_parts
+
+/// Values that are set, removed, or left alone.
+@derive(Copy, Eq, Show)
+pub enum Change<T> {
+    Keep
+    Clear
+    Set(T)
+}
+
+/// Lines or dots over a fill.
+@derive(Eq, Show)
+pub struct Pattern {
+    /// One of the [[PATTERNS]].
+    pub name: str
+    pub color: drawing.Color
+}
+
+/// A fill that goes from one color to the next. The colors have the same distance from each other.
+@derive(Eq, Show)
+pub struct GradientFill { pub degrees: f64, pub colors: Vec<drawing.Color> }
+
+/// What to change about a style. What isn't set stays.
+@derive(Eq, Show)
+pub struct StylePatch {
+    pub bold: Option<bool> = .None
+    pub italic: Option<bool> = .None
+    pub underline: Option<bool> = .None
+    pub strike: Option<bool> = .None
+    pub font: Option<str> = .None
+    pub size: Option<f64> = .None
+    pub color: Change<drawing.Color> = .Keep
+    pub fill: Change<drawing.Color> = .Keep
+    pub number_format: Option<str> = .None
+    pub horizontal: Option<sheet_model.HAlign> = .None
+    pub vertical: Option<sheet_model.VAlign> = .None
+    pub wrap: Option<bool> = .None
+    pub shrink: Option<bool> = .None
+    pub indent: Option<u8> = .None
+    pub rotation: Option<i16> = .None
+    /// Above zero for letters above the line, below for those under it.
+    pub script: Option<i8> = .None
+    pub locked: Option<bool> = .None
+    pub hides_formula: Option<bool> = .None
+    pub pattern: Option<Pattern> = .None
+    pub gradient: Option<GradientFill> = .None
+    pub left: Change<sheet_model.Edge> = .Keep
+    pub right: Change<sheet_model.Edge> = .Keep
+    pub top: Change<sheet_model.Edge> = .Keep
+    pub bottom: Change<sheet_model.Edge> = .Keep
+}
+
+/// Lines and dots that can lie over a fill, by their names in the file.
+pub const PATTERNS: [str; 17] = [
+    "gray0625", "gray125", "lightGray", "mediumGray", "darkGray", "lightHorizontal", "lightVertical", "lightDown", "lightUp",
+    "lightGrid", "lightTrellis", "darkHorizontal", "darkVertical", "darkDown", "darkUp", "darkGrid", "darkTrellis",
+]
+
+const FONT_ORDER: [str; 15] = [
+    "b", "i", "strike", "condense", "extend", "outline", "shadow", "u", "vertAlign", "sz", "color", "name", "family", "charset", "scheme",
+]
+const FORMAT_ORDER: [str; 3] = ["alignment", "protection", "extLst"]
+const SIDE_ORDER: [str; 9] = ["start", "left", "end", "right", "top", "bottom", "diagonal", "vertical", "horizontal"]
+
+/// The fill of a cell that had another one.
+pub fn StylePatch.filled(patch: StylePatch, old: Option<sheet_model.CellFill>) -> Option<sheet_model.CellFill> {
+    if patch.gradient is .Some(g) {
+        let last = if g.colors.len() < 2 { 1.0 } else { (g.colors.len() - 1).to_f64() }
+        let stops: Vec<sheet_model.GradientStop> = []
+        for i in 0..g.colors.len() { stops.push(sheet_model.GradientStop { at: i.to_f64() / last, color: g.colors[i] }) }
+        return .Some(.Gradient { degrees: g.degrees, stops })
+    }
+    let plain: Option<sheet_model.CellFill> = match patch.fill { .Keep => old.clone(), .Clear => .None, .Set(color) => .Some(.Solid(color)) }
+    if patch.pattern is .Some(p) { return .Some(.Solid(mixed(share_of(p.name), .Some(p.color), fill_color(plain)))) }
+    plain
+}
+
+fn fill_color(fill: Option<sheet_model.CellFill>) -> Option<drawing.Color> { match fill { .Some(f) => f.color(), .None => .None } }
+
+fn StylePatch.edits_font(p: StylePatch) -> bool {
+    p.bold.is_some() || p.italic.is_some() || p.underline.is_some() || p.strike.is_some() || p.font.is_some() || p.size.is_some()
+        || p.script.is_some() || p.color != .Keep
+}
+
+fn StylePatch.edits_border(p: StylePatch) -> bool { p.left != .Keep || p.right != .Keep || p.top != .Keep || p.bottom != .Keep }
+
+/// A tree with one element, to change it before it is looked up. `prefix` is that of the file, with its colon.
+fn new_item(prefix: str, name: str) -> office_files.Xml fails { Error } { item_from("<$prefix$name/>")? }
+
+fn item_from(move text: str) -> office_files.Xml fails { Error } {
+    office_files.Xml.parse(move text, .Sheet) catch { office_files.Error { message } => fail Error { message } }
+}
+
+/// A copy of an entry in a tree of its own, or a new one.
+fn copied(x: office_files.Xml, id: Option<office_files.NodeId>, name: str) -> office_files.Xml fails { Error } {
+    match id { .Some(own) => item_from(x.outer(own))?, .None => new_item(prefix_in(x), name)? }
+}
+
+/// The prefix of the names in the styles part, with its colon.
+fn prefix_in(x: office_files.Xml) -> view str {
+    let root = x.root()
+    x.full_name(root)[..x.full_name(root).len() - x.local(root).len()]
+}
+
+/// Adds a child at the end, with the prefix of its parent.
+fn add_child(mut x: office_files.Xml, parent: office_files.NodeId, name: str) -> office_files.NodeId {
+    let child = x.element_like(parent, name)
+    x.append(parent, child)
+    child
+}
+
+fn add_color(mut x: office_files.Xml, parent: office_files.NodeId, name: str, color: drawing.Color) {
+    let child = add_child(mut x, parent, name)
+    x.set_attr(child, "rgb", file_hex(color))
+}
+
+fn switch_child(mut x: office_files.Xml, id: office_files.NodeId, name: str, value: Option<bool>) {
+    match value {
+        .Some(true) => x.remove_attr(x.ensure(id, name, FONT_ORDER), "val")
+        .Some(false) => x.remove_all(id, [name.clone()])
+        .None => {}
+    }
+}
+
+fn set_child(mut x: office_files.Xml, id: office_files.NodeId, name: str, value: str) {
+    let child = x.ensure(id, name, FONT_ORDER)
+    x.set_attr(child, "val", value)
+}
+
+fn edit_font(mut x: office_files.Xml, id: office_files.NodeId, patch: StylePatch) {
+    switch_child(mut x, id, "b", patch.bold)
+    switch_child(mut x, id, "i", patch.italic)
+    switch_child(mut x, id, "u", patch.underline)
+    switch_child(mut x, id, "strike", patch.strike)
+    if patch.size is .Some(size) { set_child(mut x, id, "sz", format_number(size)) }
+    if patch.font is .Some(name) {
+        set_child(mut x, id, "name", name)
+        // These describe the old font.
+        x.remove_all(id, ["scheme", "family", "charset"])
+    }
+    if patch.script is .Some(script) {
+        if script == 0 {
+            x.remove_all(id, ["vertAlign"])
+        } else {
+            set_child(mut x, id, "vertAlign", if script > 0 { "superscript" } else { "subscript" })
+        }
+    }
+    if patch.color == .Keep { return }
+    x.remove_all(id, ["color"])
+    if patch.color is .Set(color) {
+        let e = x.element_like(id, "color")
+        x.set_attr(e, "rgb", file_hex(color))
+        x.insert_ordered(id, e, FONT_ORDER)
+    }
+}
+
+fn edit_border(mut x: office_files.Xml, id: office_files.NodeId, patch: StylePatch) {
+    edit_side(mut x, id, "left", patch.left)
+    edit_side(mut x, id, "right", patch.right)
+    edit_side(mut x, id, "top", patch.top)
+    edit_side(mut x, id, "bottom", patch.bottom)
+}
+
+fn edit_side(mut x: office_files.Xml, id: office_files.NodeId, name: str, change: Change<sheet_model.Edge>) {
+    if change == .Keep { return }
+    x.remove_all(id, [name.clone()])
+    // The same side by the name that it has where text goes the other way.
+    if name == "left" { x.remove_all(id, ["start"]) }
+    if name == "right" { x.remove_all(id, ["end"]) }
+    let side = x.element_like(id, name)
+    if change is .Set(edge) {
+        x.set_attr(side, "style", edge.style.name())
+        add_color(mut x, side, "color", edge.color)
+    }
+    x.insert_ordered(id, side, SIDE_ORDER)
+}
+
+/// The number of a number format, which is added when the file doesn't have it.
+pub fn StyleSheet.format_id(mut s: StyleSheet, mut x: office_files.Xml, code: str) -> u64 {
+    if sheet_model.builtin_id(code) is .Some(id) { return id.to_u64() }
+    s.numbers.refresh(x)
+    let kept = start_of(code, MAX_NAME)
+    if s.numbers.ids.get_cloned(kept) is .Some(id) { return id }
+    let id = s.numbers.free()
+    let list = x.ensure(x.root(), "numFmts", STYLE_ORDER)
+    let item = add_child(mut x, list, "numFmt")
+    x.set_attr(item, "numFmtId", "$id")
+    x.set_attr(item, "formatCode", kept)
+    s.numbers.count += 1
+    x.set_attr(list, "count", "${s.numbers.count}")
+    s.numbers.parent = .Some(list)
+    s.numbers.last = .Some(item)
+    s.numbers.note(id, kept.to_owned())
+    id
+}
+
+/// The look of a stretch of text, as a new `rPr` element. `own` is the `rPr` that it has, or nothing for text that looks like
+/// its cell. `prefix` is that of the part it goes into, with its colon: mostly nothing.
+pub fn StyleSheet.run_font(mut s: StyleSheet, x: office_files.Xml, style: u64, own: str, patch: StylePatch, prefix: str) -> str fails { Error } {
+    let made = if own != "" { item_from(own.clone())? } else {
+        let font: Option<office_files.NodeId> = .None
+        if s.formats.at(x, style) is .Some(xf) { font = s.fonts.at(x, x.whole(xf, "fontId") ?? 0) }
+        copied(x, font, "font")?
+    }
+    // Runs have another word for the name of the font.
+    rename_children(mut made, "rFont", "name")
+    edit_font(mut made, made.root(), patch)
+    rename_children(mut made, "name", "rFont")
+    let out = "<${prefix}rPr"
+    if made.has_children(made.root()) {
+        out.push(">")
+        let at = made.first_element(made.root())
+        while at is .Some(e) {
+            push_plain(made, e, prefix, mut out)
+            at = made.next_element(e)
+        }
+        out.push("</${prefix}rPr>")
+    } else {
+        out.push("/>")
+    }
+    out
+}
+
+fn rename_children(mut x: office_files.Xml, from: str, to: str) { for e in x.all(x.root(), from) { x.rename(e, to) } }
+
+/// Writes a setting of a font with another prefix. They hold nothing but attributes.
+fn push_plain(x: office_files.Xml, id: office_files.NodeId, prefix: str, mut out: str) {
+    out.push("<$prefix${x.local(id)}")
+    for a in x.attrs(id) { if !a.name.starts_with("xmlns") { out.push(" ${a.name}=\"${office_files.escape_attribute(a.value, .Sheet)}\"") } }
+    out.push("/>")
+}
+
+fn solid_fill(prefix: str, color: drawing.Color) -> office_files.Xml fails { Error } {
+    let made = new_item(prefix, "fill")?
+    let pattern = add_child(mut made, made.root(), "patternFill")
+    made.set_attr(pattern, "patternType", "solid")
+    add_color(mut made, pattern, "fgColor", color)
+    let back = add_child(mut made, pattern, "bgColor")
+    made.set_attr(back, "indexed", "64")
+    made
+}
+
+/// The element of a gradient or a pattern, when the changes ask for one.
+fn special_fill(prefix: str, patch: StylePatch, old: Option<sheet_model.CellFill>) -> Option<office_files.Xml> fails { Error } {
+    if patch.gradient.is_some() {
+        let .Some(.Gradient { degrees, stops }) = patch.filled(.None) else { return .None }
+        let made = new_item(prefix, "fill")?
+        let gradient = add_child(mut made, made.root(), "gradientFill")
+        made.set_attr(gradient, "degree", format_number(degrees))
+        for stop in stops {
+            let e = add_child(mut made, gradient, "stop")
+            made.set_attr(e, "position", format_number(stop.at))
+            add_color(mut made, e, "color", stop.color)
+        }
+        return .Some(made)
+    }
+    let .Some(p) = patch.pattern else { return .None }
+    let made = new_item(prefix, "fill")?
+    let pattern = add_child(mut made, made.root(), "patternFill")
+    made.set_attr(pattern, "patternType", p.name)
+    add_color(mut made, pattern, "fgColor", p.color)
+    let back: Option<drawing.Color> = match patch.fill { .Keep => fill_color(old), .Clear => .None, .Set(color) => .Some(color) }
+    if back is .Some(color) { add_color(mut made, pattern, "bgColor", color) }
+    .Some(made)
+}
+
+/// The first two fills are fixed: none and a gray pattern.
+fn StyleSheet.add_fill(mut s: StyleSheet, mut x: office_files.Xml, made: office_files.Xml) -> u64 fails { Error } {
+    if x.child(x.root(), "fills").is_none() {
+        for kind in ["none", "gray125"] {
+            let fixed = new_item(prefix_in(x), "fill")?
+            let pattern = add_child(mut fixed, fixed.root(), "patternFill")
+            fixed.set_attr(pattern, "patternType", kind)
+            let _ = s.fills.add(mut x, fixed)?
+        }
+    }
+    s.fills.add(mut x, made)?
+}
+
+/// Points a format at an entry of a list, and says that it counts.
+fn point_at(mut xf: office_files.Xml, name: str, id: u64, applies: str) {
+    let root = xf.root()
+    xf.set_attr(root, name, "$id")
+    xf.set_attr(root, applies, "1")
+}
+
+/// The number of the style that is `base` with the changes. The same changes give the same number again.
+pub fn StyleSheet.patched(mut s: StyleSheet, mut x: office_files.Xml, base: u64, patch: StylePatch) -> u64 fails { Error } {
+    let prefix = prefix_in(x).to_owned()
+    let own = s.formats.at(x, base)
+    let made = copied(x, own, "xf")?
+    let root = made.root()
+    if own.is_none() { for name in ["numFmtId", "fontId", "fillId", "borderId", "xfId"] { made.set_attr(root, name, "0") } }
+    if patch.edits_font() {
+        let font = copied(x, s.fonts.at(x, made.whole(root, "fontId") ?? 0), "font")?
+        edit_font(mut font, font.root(), patch)
+        point_at(mut made, "fontId", s.fonts.add(mut x, font)?, "applyFont")
+    }
+    let old: Option<sheet_model.CellFill> = .None
+    if s.fills.at(x, made.whole(root, "fillId") ?? 0) is .Some(fill) { old = s.palette.read_fill(x, fill, .Cell) }
+    if special_fill(prefix, patch, old)? is .Some(fill) {
+        point_at(mut made, "fillId", s.add_fill(mut x, fill)?, "applyFill")
+    } else if patch.fill is .Set(color) {
+        point_at(mut made, "fillId", s.add_fill(mut x, solid_fill(prefix, color)?)?, "applyFill")
+    } else if patch.fill == .Clear {
+        point_at(mut made, "fillId", 0, "applyFill")
+    }
+    if patch.edits_border() {
+        let border = copied(x, s.borders.at(x, made.whole(root, "borderId") ?? 0), "border")?
+        edit_border(mut border, border.root(), patch)
+        point_at(mut made, "borderId", s.borders.add(mut x, border)?, "applyBorder")
+    }
+    if patch.number_format is .Some(code) { point_at(mut made, "numFmtId", s.format_id(mut x, code), "applyNumberFormat") }
+    edit_alignment(mut made, patch)
+    edit_protection(mut made, patch)
+    s.add_format(mut x, made)?
+}
+
+fn StyleSheet.add_format(mut s: StyleSheet, mut x: office_files.Xml, made: office_files.Xml) -> u64 fails { Error } {
+    if s.formats.find(x, key_of(made, made.root())) is .Some(known) { return known }
+    if s.formats.ids.len() >= MAX_FORMATS { fail Error { message: "The workbook has too many different cell formats." } }
+    s.formats.add(mut x, made)?
+}
+
+/// Whether a cell shows the button of a pivot field.
+@derive(Copy, Eq, Show)
+pub enum PivotButton { Shown, Hidden }
+
+/// The number of the style that also shows the button of a pivot field, or no longer does.
+pub fn StyleSheet.with_pivot_button(mut s: StyleSheet, mut x: office_files.Xml, base: u64, button: PivotButton) -> u64 fails { Error } {
+    let .Some(own) = s.formats.at(x, base) else { return base }
+    if is_on(x, own, "pivotButton", false) == (button == .Shown) { return base }
+    let made = copied(x, .Some(own), "xf")?
+    if button == .Shown { made.set_attr(made.root(), "pivotButton", "1") } else { made.remove_attr(made.root(), "pivotButton") }
+    s.add_format(mut x, made)?
+}
+
+/// Sets an attribute to a value that isn't the usual one, or takes it out.
+fn put_attr(mut x: office_files.Xml, id: office_files.NodeId, name: str, value: str) {
+    if value == "" { x.remove_attr(id, name) } else { x.set_attr(id, name, value) }
+}
+
+fn edit_protection(mut xf: office_files.Xml, patch: StylePatch) {
+    if patch.locked.is_none() && patch.hides_formula.is_none() { return }
+    let root = xf.root()
+    let own = xf.ensure(root, "protection", FORMAT_ORDER)
+    if patch.locked is .Some(locked) { put_attr(mut xf, own, "locked", if locked { "" } else { "0" }) }
+    if patch.hides_formula is .Some(hides) { put_attr(mut xf, own, "hidden", if hides { "1" } else { "" }) }
+    if xf.attrs(own).is_empty() { xf.remove_all(root, ["protection"]) }
+    xf.set_attr(root, "applyProtection", "1")
+}
+
+fn edit_alignment(mut xf: office_files.Xml, patch: StylePatch) {
+    if patch.horizontal.is_none() && patch.vertical.is_none() && patch.wrap.is_none() && patch.shrink.is_none()
+        && patch.indent.is_none() && patch.rotation.is_none() { return }
+    let root = xf.root()
+    let own = xf.ensure(root, "alignment", FORMAT_ORDER)
+    if patch.horizontal is .Some(horizontal) {
+        put_attr(mut xf, own, "horizontal", match horizontal {
+            .General => ""
+            .Left => "left"
+            .Center => "center"
+            .Right => "right"
+            .Fill => "fill"
+            .Justify => "justify"
+            .CenterAcross => "centerContinuous"
+        })
+    }
+    if patch.vertical is .Some(vertical) { put_attr(mut xf, own, "vertical", match vertical { .Top => "top", .Center => "center", .Bottom => "" }) }
+    if patch.wrap is .Some(wrap) { put_attr(mut xf, own, "wrapText", if wrap { "1" } else { "" }) }
+    if patch.shrink is .Some(shrink) { put_attr(mut xf, own, "shrinkToFit", if shrink { "1" } else { "" }) }
+    if patch.indent is .Some(indent) { put_attr(mut xf, own, "indent", if indent > 0 { "$indent" } else { "" }) }
+    if patch.rotation is .Some(rotation) {
+        let stored = if rotation >= -90 && rotation < 0 { 90 - rotation } else { rotation }
+        put_attr(mut xf, own, "textRotation", if stored != 0 { "$stored" } else { "" })
+    }
+    if xf.attrs(own).is_empty() { xf.remove_all(root, ["alignment"]) }
+    xf.set_attr(root, "applyAlignment", "1")
+}
+
+/// Adds the color that a filter looks for, and gives the number of its look. No color means cells without one.
+pub fn StyleSheet.add_filter_color(mut s: StyleSheet, mut x: office_files.Xml, color: Option<drawing.Color>, place: ColorPlace) -> u64 fails { Error } {
+    let made = new_item(prefix_in(x), "dxf")?
+    let root = made.root()
+    if place == .Font {
+        let font = add_child(mut made, root, "font")
+        add_color(mut made, font, "color", color ?? drawing.BLACK)
+    } else {
+        let fill = add_child(mut made, root, "fill")
+        let pattern = add_child(mut made, fill, "patternFill")
+        made.set_attr(pattern, "patternType", if color.is_some() { "solid" } else { "none" })
+        if color is .Some(own) {
+            add_color(mut made, pattern, "fgColor", own)
+            add_color(mut made, pattern, "bgColor", own)
+        }
+    }
+    s.looks.add(mut x, made)?
+}
+
+/// Adds the look of a conditional format, and gives its number.
+pub fn StyleSheet.add_change(mut s: StyleSheet, mut x: office_files.Xml, patch: StylePatch) -> u64 fails { Error } {
+    let made = new_item(prefix_in(x), "dxf")?
+    let root = made.root()
+    let font = made.element_like(root, "font")
+    edit_font(mut made, font, patch)
+    // Turning something off has to be said, or the cell's own setting stays.
+    if patch.bold == .Some(false) { set_child(mut made, font, "b", "0") }
+    if patch.italic == .Some(false) { set_child(mut made, font, "i", "0") }
+    if patch.strike == .Some(false) { set_child(mut made, font, "strike", "0") }
+    if patch.underline == .Some(false) { set_child(mut made, font, "u", "none") }
+    if made.has_children(font) { made.append(root, font) }
+    if patch.number_format is .Some(code) {
+        let id = s.format_id(mut x, code)
+        let e = add_child(mut made, root, "numFmt")
+        made.set_attr(e, "numFmtId", "$id")
+        made.set_attr(e, "formatCode", code)
+    }
+    if patch.fill is .Set(color) {
+        let fill = add_child(mut made, root, "fill")
+        let pattern = add_child(mut made, fill, "patternFill")
+        add_color(mut made, pattern, "bgColor", color)
+    }
+    let border = made.element_like(root, "border")
+    edit_border(mut made, border, patch)
+    if made.has_children(border) { made.append(root, border) }
+    s.looks.add(mut x, made)?
+}

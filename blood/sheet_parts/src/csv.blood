@@ -1,0 +1,454 @@
+/// Text files with a table in them: values between commas, tabs, semicolons or bars.
+namespace sheet_parts
+
+/// Rows that are read before the number of cells is looked at, and that are counted as progress together.
+const PIECE_ROWS: u64 = 512
+/// Cells that are read from one file, as from the other kinds of workbooks.
+const MAX_TEXT_CELLS: u64 = 20_000_000
+/// Rows that decide how wide the columns are.
+const ROWS_TO_FIT: u32 = 500
+/// The most digits that a double always keeps.
+const MAX_DIGITS: u64 = 15
+
+const TENS: [f64; 16] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15]
+
+/// Text of a file. The usual encodings are told apart by their first bytes, and what is not Unicode is read as Windows text from
+/// Western Europe. A byte order mark stays.
+pub fn decode(bytes: [u8]) -> str {
+    if code_pages.utf16_units(bytes) is .Some(units) { return std.utf16.utf16_to_utf8_lossy(units) }
+    std.bytes.to_str(bytes) catch { std.Malformed { .. } => code_pages.decode_page(bytes, code_pages.WESTERN) }
+}
+
+/// How the fields of a file are told apart.
+@derive(Copy, Eq, Show)
+pub struct Dialect {
+    /// The character between two fields.
+    pub delimiter: u32
+    /// Where the rows start: after the byte order mark, and after a first line that names the delimiter, such as `sep=;`.
+    pub start: u64
+    /// Whether there is such a line.
+    pub is_named: bool
+}
+
+/// Finds out what is between the fields, from the first 1,024 characters.
+pub fn dialect(text: str, file_name: str) -> Dialect {
+    let start: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    if text[start..text.len()].starts_with("sep=") && text.len() > start + 4 {
+        let named = std.text.decode_char(text, start + 4)
+        let end = start + 4 + named.len
+        let next = if end < text.len() { line_end(text, end) } else { end }
+        if next > end && named.c != '"' && named.c != '\n' && named.c != '\r' {
+            return Dialect { delimiter: named.c, start: next, is_named: true }
+        }
+    }
+    if is_tabbed(file_name) { return Dialect { delimiter: '\t', start, is_named: false } }
+    let candidates: [u32; 4] = [',', '\t', ';', '|']
+    let counts: [u64; 4] = [0, 0, 0, 0]
+    let is_quoted = false
+    let seen: u64 = 0
+    let at = start
+    while at < text.len() && seen < 1_024 {
+        let char = std.text.decode_char(text, at)
+        at += char.len
+        seen += 1
+        if char.c == '"' { is_quoted = !is_quoted }
+        if is_quoted { continue }
+        for i in 0..4 {
+            if char.c == candidates[i] { counts[i] += 1 }
+        }
+    }
+    let best: u64 = 0
+    for i in 1..4 {
+        if counts[i] > counts[best] { best = i }
+    }
+    Dialect { delimiter: candidates[best], start, is_named: false }
+}
+
+fn is_tabbed(file_name: str) -> bool {
+    let n = file_name.len()
+    n >= 4 && std.bytes.eq_ignore_ascii_case(file_name, n - 4, n, ".tsv")
+}
+
+/// The place after the line break at `at`, or `at` when there is none.
+@inline
+fn line_end(b: [u8], at: u64) -> u64 {
+    if b[at] == '\n' { return at + 1 }
+    if b[at] != '\r' { return at }
+    if at + 1 < b.len() && b[at + 1] == '\n' { at + 2 } else { at + 1 }
+}
+
+/// Whether this text is at a place.
+fn is_text_at(b: [u8], at: u64, text: str) -> bool {
+    if at + text.len() > b.len() { return false }
+    for i in 0..text.len() {
+        if b[at + i] != text.byte(i) { return false }
+    }
+    true
+}
+
+/// A row as it is written in the file.
+@derive(Copy, Eq, Show)
+pub struct RawRow {
+    pub start: u64
+    /// Before its line break.
+    pub end: u64
+    /// Where the next row starts.
+    pub next: u64
+}
+
+/// The row that starts at `start`, which is a place before the end of the text. A line break between quotes does not end it.
+pub fn raw_row(text: str, start: u64) -> RawRow {
+    let b: [u8] = text
+    let at = start
+    loop {
+        at = std.bytes.find_byte3(b, at, b.len(), '"', '\n', '\r')
+        if at == b.len() { return RawRow { start, end: at, next: at } }
+        if b[at] != '"' { return RawRow { start, end: at, next: line_end(b, at) } }
+        at = after_quotes(b, at + 1)
+    }
+}
+
+/// The place after the quote that ends what is quoted from `at` on. Two quotes in a row stand for one.
+@inline
+fn after_quotes(b: [u8], start: u64) -> u64 {
+    let at = start
+    loop {
+        at = std.bytes.find_byte(b, at, b.len(), '"')
+        if at == b.len() { return at }
+        if at + 1 >= b.len() || b[at + 1] != '"' { return at + 1 }
+        at += 2
+    }
+}
+
+/// Finds the ends of fields.
+struct FieldScanner {
+    delimiter: str
+    /// The bytes that a field can end with, and the quote.
+    stops: [bool; 256]
+}
+
+/// A field as it is written, with its quotes.
+@derive(Copy)
+struct RawField { end: u64, has_quotes: bool, ends_row: bool, next: u64 }
+
+fn FieldScanner.new(delimiter: u32) -> FieldScanner {
+    let text = ""
+    text.push_scalar(delimiter)
+    let stops: [bool; 256] = [false; 256]
+    stops['"'] = true
+    stops['\n'] = true
+    stops['\r'] = true
+    stops[text.byte(0).to_u64()] = true
+    FieldScanner { delimiter: text, stops }
+}
+
+@inline
+fn FieldScanner.field(s: FieldScanner, b: [u8], start: u64) -> RawField {
+    let at = start
+    let has_quotes = false
+    loop {
+        while at < b.len() && !s.stops[b[at].to_u64()] { at += 1 }
+        if at == b.len() { return RawField { end: at, has_quotes, ends_row: true, next: at } }
+        let byte = b[at]
+        if byte == '"' {
+            has_quotes = true
+            at = after_quotes(b, at + 1)
+        } else if byte == '\n' || byte == '\r' {
+            return RawField { end: at, has_quotes, ends_row: true, next: line_end(b, at) }
+        } else if s.delimiter.len() == 1 {
+            return RawField { end: at, has_quotes, ends_row: false, next: at + 1 }
+        } else if is_text_at(b, at, s.delimiter) {
+            return RawField { end: at, has_quotes, ends_row: false, next: at + s.delimiter.len() }
+        } else {
+            at += 1
+        }
+    }
+}
+
+/// Adds what a field with quotes says.
+fn push_unquoted(mut out: str, field: str) {
+    let b: [u8] = field
+    let at: u64 = 0
+    let is_quoted = false
+    while at < b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), '"')
+        out.push(field[at..end])
+        if end == b.len() { return }
+        at = end + 1
+        if is_quoted && at < b.len() && b[at] == '"' {
+            out.push("\"")
+            at += 1
+        } else {
+            is_quoted = !is_quoted
+        }
+    }
+}
+
+/// The fields of the first row in a text.
+pub fn row_fields(line: str, delimiter: u32) -> Vec<str> {
+    let found: Vec<str> = []
+    if line.is_empty() { return found }
+    let scanner = FieldScanner.new(delimiter)
+    let at: u64 = 0
+    loop {
+        let field = scanner.field(line, at)
+        if field.has_quotes {
+            let own = ""
+            push_unquoted(mut own, line[at..field.end])
+            found.push(own)
+        } else {
+            found.push(line[at..field.end].clone())
+        }
+        if field.ends_row { return found }
+        at = field.next
+    }
+}
+
+@derive(Copy)
+struct PlainNumber {
+    value: f64
+    /// The digits after the point when the usual number format would not show the number as it is written.
+    decimals: u64
+}
+
+/// The number that a field is. Only plain ones count, so that codes such as `007` and `1-2` stay text, and so do numbers with
+/// more digits than would be shown.
+fn plain_number(b: [u8], from: u64, to: u64) -> Option<PlainNumber> {
+    let start = from
+    let is_negative = start < to && b[start] == '-'
+    if is_negative { start += 1 }
+    // A sign and a point beside the digits.
+    if start >= to || to - start > MAX_DIGITS + 1 { return .None }
+    let digits: u64 = 0
+    let at = start
+    while at < to && b[at] >= '0' && b[at] <= '9' {
+        digits = digits * 10 + (b[at] - '0').to_u64()
+        at += 1
+    }
+    let whole = at - start
+    if whole == 0 || (whole > 1 && b[start] == '0') { return .None }
+    if at == to {
+        if whole > 11 || (is_negative && digits == 0) { return .None }
+        let value = digits.to_f64()
+        return .Some(PlainNumber { value: if is_negative { -value } else { value }, decimals: 0 })
+    }
+    if b[at] != '.' { return .None }
+    at += 1
+    let decimals = to - at
+    if decimals == 0 || whole + decimals > MAX_DIGITS { return .None }
+    while at < to {
+        if b[at] < '0' || b[at] > '9' { return .None }
+        digits = digits * 10 + (b[at] - '0').to_u64()
+        at += 1
+    }
+    if is_negative && digits == 0 { return .None }
+    // Both are exact, so this is the double that is next to the number.
+    let value = digits.to_f64() / TENS[decimals]
+    let is_usual = b[to - 1] != '0' && whole + decimals <= 10
+    .Some(PlainNumber { value: if is_negative { -value } else { value }, decimals: if is_usual { 0 } else { decimals } })
+}
+
+/// What a field says, and the number format that shows it as it is written.
+@derive(Eq, Show)
+pub struct FieldValue { pub value: sheet_model.Value, pub format: Option<str> = .None }
+
+/// Only plain numbers count, so that codes such as `007` and `1-2` stay text.
+pub fn field_value(text: str) -> FieldValue {
+    let .Some(number) = plain_number(text, 0, text.len()) else { return FieldValue { value: .Text(text.clone()) } }
+    FieldValue { value: .Number(number.value), format: if number.decimals == 0 { .None } else { .Some(decimals_format(number.decimals)) } }
+}
+
+fn decimals_format(count: u64) -> str { "0.${"0".repeat(count)}" }
+
+/// Reads rows of a text file into those of a sheet. Fields are only copied when their text is new to the sheet.
+pub struct CsvReader {
+    scanner: FieldScanner
+    /// The style for numbers with so many decimals, or 0 for one that did not come up yet.
+    styles: [u32; 16]
+    /// What a field with quotes says.
+    field: str = ""
+    cells: Vec<sheet_model.Cell> = []
+    /// Cells that were read.
+    pub count: u64 = 0
+    /// Whether a row had more columns than a sheet.
+    pub is_cut: bool = false
+}
+
+pub fn CsvReader.new(delimiter: u32) -> CsvReader { CsvReader { scanner: FieldScanner.new(delimiter), styles: [0u32; 16] } }
+
+/// Reads the row that starts at `start`, as the row with the number `row`, and says where the next one starts. Number formats
+/// that are missing are added to the styles, which always have to be the same ones.
+pub fn CsvReader.read_row(
+    mut r: CsvReader, text: str, start: u64, row: u32, mut rows: sheet_model.Rows, mut styles: Vec<sheet_model.Style>,
+) -> u64 {
+    let b: [u8] = text
+    let at = start
+    let col: u32 = 0
+    r.cells.clear()
+    loop {
+        let field = r.scanner.field(b, at)
+        if field.end > at && col < sheet_model.MAX_COLS {
+            if !field.has_quotes {
+                r.add_field(col, text[at..field.end], mut rows, mut styles)
+            } else if is_quoted_once(b, at, field.end) {
+                r.add_field(col, text[at + 1..field.end - 1], mut rows, mut styles)
+            } else {
+                let own = std.mem.take(mut r.field)
+                own.clear()
+                push_unquoted(mut own, text[at..field.end])
+                r.add_field(col, own, mut rows, mut styles)
+                r.field = own
+            }
+        }
+        col = col.saturating_add(1)
+        at = field.next
+        if field.ends_row { break }
+    }
+    if col > sheet_model.MAX_COLS { r.is_cut = true }
+    if !r.cells.is_empty() {
+        r.count += r.cells.len()
+        rows.put_row(row, sheet_model.Row { cells: r.cells.clone() })
+    }
+    at
+}
+
+/// Whether a field starts and ends with a quote and has no other.
+@inline
+fn is_quoted_once(b: [u8], from: u64, to: u64) -> bool {
+    b[from] == '"' && to - from >= 2 && std.bytes.find_byte(b, from + 1, to, '"') == to - 1
+}
+
+@inline
+fn CsvReader.add_field(mut r: CsvReader, col: u32, text: str, mut rows: sheet_model.Rows, mut styles: Vec<sheet_model.Style>) {
+    if text.is_empty() { return }
+    let cell = sheet_model.Cell.at(col)
+    if plain_number(text, 0, text.len()) is .Some(number) {
+        cell.set_number(number.value)
+        if number.decimals > 0 { cell.style = r.style(number.decimals, mut styles) }
+    } else {
+        cell.set_text(rows.add_text(text))
+    }
+    r.cells.push(cell)
+}
+
+fn CsvReader.style(mut r: CsvReader, decimals: u64, mut styles: Vec<sheet_model.Style>) -> u32 {
+    if r.styles[decimals] != 0 { return r.styles[decimals] }
+    let code = decimals_format(decimals)
+    let at: u64 = 0
+    while at < styles.len() && styles[at].number_format != code { at += 1 }
+    if at == styles.len() { styles.push(sheet_model.Style { number_format: code }) }
+    r.styles[decimals] = at.to_u32()
+    at.to_u32()
+}
+
+/// Reads all rows of a text, the first one as the row with the number `first`, and says how many there are. Rows after the last
+/// one of a sheet are left out.
+pub fn CsvReader.read_rows(
+    mut r: CsvReader, text: str, first: u32, mut rows: sheet_model.Rows, mut styles: Vec<sheet_model.Style>,
+) -> u32 {
+    let at: u64 = 0
+    let row = first
+    while at < text.len() && row < sheet_model.MAX_ROWS {
+        at = r.read_row(text, at, row, mut rows, mut styles)
+        row += 1
+    }
+    row - first
+}
+
+/// A text file as a workbook with one sheet. Its columns have the usual width: see [[fit_columns]]. Fails when the reading is
+/// stopped.
+pub fn read_values(bytes: [u8], file_name: str, progress: office_files.Progress) -> sheet_model.Workbook fails { Error } {
+    let text = decode(bytes)
+    let how = dialect(text, file_name)
+    let book = sheet_model.Workbook.new(.Csv)
+    let sheet = sheet_model.Sheet { name: sheet_name(file_name) }
+    let reader = CsvReader.new(how.delimiter)
+    let at = how.start
+    let row: u32 = 0
+    progress.expect(text.len() - at)
+    while at < text.len() {
+        if row >= sheet_model.MAX_ROWS || reader.count > MAX_TEXT_CELLS {
+            sheet.truncated = true
+            break
+        }
+        let from = at
+        let left: u64 = PIECE_ROWS
+        while left > 0 && at < text.len() && row < sheet_model.MAX_ROWS {
+            at = reader.read_row(text, at, row, mut sheet.rows, mut book.styles)
+            row += 1
+            left -= 1
+        }
+        progress.add(at - from) catch { office_files.Error { message } => fail Error { message } }
+    }
+    if reader.is_cut { sheet.truncated = true }
+    if sheet.truncated {
+        book.notes.push("The file is too large, so its end was not read. Split it into smaller files to see and change all of it.")
+    }
+    book.sheets.push(sheet)
+    book
+}
+
+/// A text file as a workbook with one sheet and columns that fit. `measure` gives the width in points of a line of text in a
+/// font.
+pub fn read_csv(
+    bytes: [u8], file_name: str, progress: office_files.Progress, measure: |str, sheet_model.Font| -> f64,
+) -> sheet_model.Workbook fails { Error } {
+    let book = read_values(bytes, file_name, progress)?
+    fit_columns(mut book) { text, font => measure(text, font) }
+    book
+}
+
+/// A workbook around the rows of a text file.
+pub fn finish_book(
+    move sheet: sheet_model.Sheet, move styles: Vec<sheet_model.Style>, measure: |str, sheet_model.Font| -> f64,
+) -> sheet_model.Workbook {
+    let book = sheet_model.Workbook.new(.Csv)
+    book.styles = styles
+    book.sheets.push(sheet)
+    fit_columns(mut book) { text, font => measure(text, font) }
+    book
+}
+
+/// A text file has no widths, so the columns of its sheet get the room that their first rows need.
+pub fn fit_columns(mut book: sheet_model.Workbook, measure: |str, sheet_model.Font| -> f64) {
+    let area = sheet_model.Area.new(0, 0, ROWS_TO_FIT - 1, sheet_model.MAX_COLS - 1)
+    let widths = sheet_model.fitting_widths(book, 0, area) { text, font => measure(text, font) }
+    let columns: Vec<sheet_model.ColumnSpan> = []
+    for w in widths {
+        if w.chars > sheet_model.DEFAULT_COLUMN_CHARS {
+            columns.push(sheet_model.ColumnSpan { first: w.col, last: w.col, width: .Some(w.chars) })
+        }
+    }
+    book.sheets[0].columns = columns
+}
+
+/// The most units of UTF-16 in the name of a sheet.
+const MAX_NAME_UNITS: u64 = 31
+
+/// A file name as a sheet name, which has fewer characters to choose from.
+pub fn sheet_name(file_name: str) -> str {
+    let start = file_name.len()
+    while start > 0 && file_name.byte(start - 1) != '/' && file_name.byte(start - 1) != '\\' { start -= 1 }
+    let end = file_name.len()
+    while end > start && file_name.byte(end - 1) != '.' { end -= 1 }
+    let stem = if end > start { file_name[start..end - 1] } else { file_name[start..file_name.len()] }
+    let name = ""
+    let units: u64 = 0
+    for c in stem.chars() {
+        units += if c > 0xFFFF { 2 } else { 1 }
+        if units > MAX_NAME_UNITS { break }
+        let is_allowed = !(c == '[' || c == ']' || c == ':' || c == '*' || c == '?' || c == '/' || c == '\\')
+        name.push_scalar(if is_allowed { c } else { '_' })
+    }
+    let (from, to) = (0u64, name.len())
+    loop {
+        let (old_from, old_to) = (from, to)
+        while from < to && name.byte(from) == '\'' { from += 1 }
+        while to > from && name.byte(to - 1) == '\'' { to -= 1 }
+        let inner = sheet_model.trim_start(name[from..to])
+        from = to - inner.len()
+        to = from + sheet_model.trim_end(inner).len()
+        if from == old_from && to == old_to { break }
+    }
+    if from == to { "Sheet1" } else { name[from..to].clone() }
+}

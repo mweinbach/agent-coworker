@@ -1,0 +1,334 @@
+/// Text files, workbooks as text, search and descriptions.
+namespace sheet_parts
+
+/// Letters that are all as wide as an average one.
+fn even_width(text: str, font: sheet_model.Font) -> f64 { text.len().to_f64() * font.size * 0.5 }
+
+fn csv_book(text: str) -> sheet_model.Workbook fails { Error } {
+    read_csv(std.bytes.of_str(text), "a.csv", office_files.Progress.new()) { line, font => even_width(line, font) }?
+}
+
+fn csv_text(book: sheet_model.Workbook) -> str fails { Error } {
+    let made = write_csv(book, book.sheets[0], "a.csv", .Shown)?
+    std.bytes.to_str(made) catch { std.Malformed { .. } => fail Error { message: "no text" } }
+}
+
+fn found_places(found: Found) -> str {
+    let out = ""
+    for c in found.cells { out.push("${sheet_model.cell_name(c.row, c.col)} ") }
+    out
+}
+
+test "columns with long text are as wide as columns get" {
+    let long = "word ".repeat(20_000)
+    let book = csv_book("$long,b,$long\n$long,bb,c\nx,a text of some length,c\n")?
+    let columns = book.sheets[0].columns
+    assert columns.len() == 3 && columns[0].first == 0 && columns[1].first == 1 && columns[2].last == 2
+    assert columns[0].width == .Some(60.0) && columns[2].width == .Some(60.0)
+    assert (columns[1].width ?? 0.0) > 10.0 && (columns[1].width ?? 0.0) < 40.0
+    // The only column of a file is measured in the same way.
+    assert csv_book(long)?.sheets[0].columns[0].width == .Some(60.0)
+    // A short column keeps the usual width.
+    assert csv_book("Alder Studio and Sons,n\nx,1\n")?.sheets[0].columns.len() == 1
+}
+
+test "numbers are recognized and shown as written" {
+    let source = "\u{feff}name;n\r\n\r\nAda;1.50\r\n007;\"a;\"\"b\"\"\""
+    let book = read_values(std.bytes.of_str(source), "dir/People.csv", office_files.Progress.new())?
+    let sheet = book.sheets[0]
+    let formats = sheet_model.FormatCache.new()
+    assert sheet.name == "People"
+    assert sheet.value(2, 1) == .Number(1.5)
+    assert book.shown(sheet, sheet.cell(2, 1) ?? sheet_model.Cell.at(0), mut formats).text == "1.50"
+    assert sheet.value(3, 0) == .Text("007")
+    assert sheet.value(3, 1) == .Text("a;\"b\"")
+    assert sheet.rows.get(1).is_none()
+}
+
+test "only plain numbers are numbers" {
+    for text in ["12", "-0.5", "0", "0.0", "99999999999", "0.00000000000001"] { assert field_value(text).value is .Number(_) }
+    let others = [
+        "-0", "-0.0", "1e3", "1-2", "+1", "1,5", "1.", "12345678901234567", "123456789012", "inf", "01", "", "-", ".5", "-.5", "1.2.3",
+        "NaN", " 1", "1 ", "٣",
+    ]
+    for text in others { assert field_value(text).value == .Text(text.clone()) }
+    assert field_value("1.50").format == .Some("0.00")
+    assert field_value("1.5").format.is_none()
+}
+
+test "a number is read as its digits say and looks like them" {
+    let r: u64 = 0x2545_F491_4F6C_DD1D
+    let formats = sheet_model.FormatCache.new()
+    let numbers: u64 = 0
+    for _ in 0..20_000 {
+        r ^= r << 13
+        r ^= r >> 7
+        r ^= r << 17
+        let text = if r & 1 == 0 { "" } else { "-" }
+        for i in 0..1 + (r >> 8) % 12 { std.text.push_u64(mut text, (r >> (12 + i * 3)) % 10) }
+        let decimals = (r >> 4) % 6
+        if decimals > 0 { text.push(".") }
+        for i in 0..decimals { std.text.push_u64(mut text, (r >> (40 + i * 3)) % 10) }
+        let read = field_value(text)
+        let .Number(value) = read.value else { continue }
+        numbers += 1
+        assert value == std.num.parse_f64(text)?
+        // The usual format is taken exactly when it shows the same.
+        assert read.format.is_none() == (sheet_model.general(value) == text)
+        assert formats.format(read.format ?? "General", .Number(value), false).text == text
+    }
+    assert numbers > 5_000
+}
+
+test "other encodings are read" {
+    assert decode([99u8, 97, 102, 0xE9]) == "café"
+    assert decode([0xFFu8, 0xFE, 97, 0, 0xE9, 0]) == "aé"
+    assert decode([0xFEu8, 0xFF, 0, 97, 0xD8, 0]) == "a\u{fffd}"
+    assert decode([0x80u8, 32, 0x93, 97, 0x94, 32, 0x96, 0x81]) == "€ “a” –\u{81}"
+    assert decode([]) == ""
+}
+
+test "the separator is named or guessed" {
+    let of = ["a,b\tc\td", "a|b", "", "\"a,b,c\";d", "sep=;\r\na,b", "\u{feff}sep=→\na→b,c", "sep=\n\na", "sep=;", "sep=\"\na,b"]
+    let wanted: [u32; 9] = ['\t', '|', ',', ';', ';', 0x2192, ',', ';', ',']
+    let starts: [u64; 9] = [0, 0, 0, 0, 7, 11, 0, 0, 0]
+    for i in 0..of.len() {
+        let how = dialect(of[i], "a.csv")
+        assert how.delimiter == wanted[i] && how.start == starts[i]
+        assert how.is_named == (i == 4 || i == 5)
+    }
+    assert dialect("a,b", "x.TSV").delimiter == '\t'
+    assert dialect("sep=;\na,b", "x.tsv").delimiter == ';'
+    let book = csv_book("sep=→\na→\"→\"→←\n")?
+    assert workbook_text(book) == "Sheet \"a\" (A1:C1)\nA1: a | B1: → | C1: ←\n"
+}
+
+test "quotes hold separators and line breaks" {
+    let text = "a,\"b\nc\",d\r\"x\"\"y\",z\"w\"v\r\n\"open,\n1"
+    let book = csv_book(text)?
+    let sheet = book.sheets[0]
+    assert sheet.value(0, 1) == .Text("b\nc") && sheet.value(0, 2) == .Text("d")
+    assert sheet.value(1, 0) == .Text("x\"y") && sheet.value(1, 1) == .Text("zwv")
+    assert sheet.value(2, 0) == .Text("open,\n1") && sheet.rows.len() == 3
+    assert raw_row(text, 0) == RawRow { start: 0, end: 9, next: 10 }
+    assert row_fields("a,\"b\"\"\",,", ',') == ["a", "b\"", "", ""]
+    assert row_fields("", ',').is_empty()
+}
+
+test "names of files become names of sheets" {
+    assert sheet_name("a/b\\Report [1].final.csv") == "Report _1_.final"
+    assert sheet_name(".csv") == "Sheet1" && sheet_name("") == "Sheet1" && sheet_name("' '.csv") == "Sheet1"
+    assert sheet_name("' 'a' '.csv") == "a"
+    assert sheet_name("noend") == "noend"
+    assert sheet_name("${"x".repeat(40)}.csv").len() == 31
+    // A pair of units is not cut.
+    assert sheet_name("${"x".repeat(30)}😀.csv") == "x".repeat(30)
+}
+
+test "a file with too many rows or columns is cut and says so" {
+    let book = csv_book("1\n".repeat(1_048_577))?
+    assert book.sheets[0].truncated && book.sheets[0].rows.len() == 1_048_576 && book.notes.len() == 1
+    assert !csv_book("1\n".repeat(1_048_576))?.sheets[0].truncated
+    let wide = csv_book("${"1,".repeat(16_384)}2\n3")?
+    assert wide.sheets[0].truncated && wide.sheets[0].rows.cell_count() == 16_385
+}
+
+test "a stopped reading fails" {
+    let progress = office_files.Progress.new()
+    progress.stop()
+    let stopped = try { read_values(std.bytes.of_str("a,b\n1,2"), "a.csv", progress)?.sheets.len() } catch { Error { .. } => 99 }
+    assert stopped == 99
+}
+
+test "files are written as they are shown or in full" {
+    let book = csv_book("a,\"b \",\"c\"\"d\"\n,,\n1.50,2.5,\"x,y\"\n")?
+    assert csv_text(book)? == "a,\"b \",\"c\"\"d\"\n,,\n1.50,2.5,\"x,y\"\n"
+    let at = book.styles.len().to_u32()
+    book.styles.push(sheet_model.Style { number_format: "0.00" })
+    book.styles.push(sheet_model.Style { number_format: "yyyy-mm-dd" })
+    book.styles.push(sheet_model.Style { number_format: "0%" })
+    book.sheets[0].rows.set_value(3, 0, .Number(1.239))
+    book.sheets[0].rows.set_style(3, 0, at)
+    book.sheets[0].rows.set_value(3, 1, .Number(45_000.5))
+    book.sheets[0].rows.set_style(3, 1, at + 1)
+    book.sheets[0].rows.set_value(3, 2, .Number(0.256))
+    book.sheets[0].rows.set_style(3, 2, at + 2)
+    let last = csv_text(book)?.lines()[3].clone()
+    assert last == "1.24,2023-03-15,26%"
+    let exact = std.bytes.to_str(write_csv(book, book.sheets[0], "a.tsv", .Exact)?)?
+    assert exact.lines()[3] == "1.239\t2023-03-15 12:00:00\t25.6%"
+}
+
+test "a cell far away does not make an endless file" {
+    let book = csv_book("a")?
+    book.sheets[0].rows.set_value(1_048_575, 16_383, .Bool(true))
+    let is_refused = try { write_csv(book, book.sheets[0], "a.csv", .Shown)?.is_empty() } catch { Error { .. } => true }
+    assert is_refused
+}
+
+test "a known row keeps its quotes" {
+    let book = csv_book("a,b,c\n\"x\",\"1\",\n2,,\n")?
+    let known = KnownRows {}
+    known.add("\"x\",\"1\",", ',')
+    known.add("x,1,", ',')
+    known.add("\"\",\"\"", ',')
+    let writer = CsvWriter.new(',', 3, .Exact)
+    let out = ""
+    for row in 0..4u32 {
+        writer.push_row(book, book.sheets[0], row, known, mut out)
+        out.push("\n")
+    }
+    assert out == "a,b,c\n\"x\",\"1\",\n2,,\n\"\",\"\"\n"
+}
+
+fn data_book() -> sheet_model.Workbook {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    let sheet = sheet_model.Sheet.named("Data")
+    sheet.rows.set_value(1, 1, .Text("a\nb"))
+    let sum = sheet_model.Cell.at(3)
+    sum.set_number(3.0)
+    sum.formula_id = sheet.rows.add_text("1+2")
+    sheet.rows.put(1, sum)
+    sheet.rows.set_value(4, 1, .Number(0.5))
+    book.sheets.push(sheet)
+    book
+}
+
+test "text names sheets and cells" {
+    assert workbook_text(data_book()) == "Sheet \"Data\" (B2:D5)\nB2: a\\nb | D2: 3 {=1+2}\nB5: 0.5\n"
+    assert one_line("a\r\nb\rc\nd\te") == "a\\nb\\nc\\nd e"
+}
+
+test "grids have addresses and say where they stop" {
+    let book = data_book()
+    let all = sheet_model.Area.parse("A1:Z99") ?? sheet_model.Area {}
+    assert grid(book, book.sheets[0], all, .Formulas, 1000) == Grid { text: "\tB\tC\tD\n2\ta\\nb\t\t=1+2\n5\t0.5\n", shown: sheet_model.Area.parse("B2:D5") }
+    let cut = grid(book, book.sheets[0], all, .Values, 20)
+    assert !cut.complete && cut.shown == sheet_model.Area.parse("B2:D2")
+    assert grid(book, book.sheets[0], sheet_model.Area.cell(80, 80), .Raw, 20) == Grid {}
+}
+
+test "one row with endless text does not make an endless text" {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    let sheet = sheet_model.Sheet.named("Long")
+    let id = sheet.rows.add_text("many words ".repeat(3_000))
+    let row = sheet_model.Row {}
+    for col in 0..16_384u32 {
+        let cell = sheet_model.Cell.at(col)
+        cell.set_text(id)
+        row.cells.push(cell)
+    }
+    sheet.rows.put_row(0, row)
+    book.sheets.push(sheet)
+    let text = workbook_text(book)
+    assert text.len() < 9 << 20 && text.ends_with("because it is too long.\n")
+    assert !grid(book, book.sheets[0], sheet_model.Area.whole_sheet(), .Values, 1 << 40).complete
+}
+
+test "finds what cells show in any case" {
+    let csv = "Name,Amount\nÄpfel,1.50\nplum JAM,20\n${"jam,7\n".repeat(MAX_FOUND)}"
+    let book = csv_book(csv)?
+    let progress = office_files.Progress.new()
+    assert found_places(find(book, 0, "äpf", progress)) == "A2 "
+    assert found_places(find(book, 0, "1.50", progress)) == "B2 "
+    assert found_places(find(book, 0, "M j", progress)) == "A3 "
+    assert find(book, 0, "", progress) == Found {} && find(book, 7, "a", progress) == Found {}
+    let many = find(book, 0, "Jam", progress)
+    assert many.is_cut && many.cells.len() == MAX_FOUND
+    assert many.cells[0] == FoundCell { row: 2, col: 0 } && many.cells[1] == FoundCell { row: 3, col: 0 }
+    progress.stop()
+    assert find(book, 0, "jam", progress) == Found {}
+}
+
+test "letters that change their length in lower case are found" {
+    let book = csv_book("İstanbul,\u{212A}elvin,STRASSE,ΟΔΟΣ\n")?
+    let progress = office_files.Progress.new()
+    assert found_places(find(book, 0, "stan", progress)) == "A1 "
+    assert found_places(find(book, 0, "kelvin", progress)) == "B1 "
+    assert found_places(find(book, 0, "straße", progress)) == ""
+    assert found_places(find(book, 0, "οδο", progress)) == "D1 "
+}
+
+test "a model learns what is where" {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    let sheet = sheet_model.Sheet.named("Costs")
+    sheet.rows.set_value(0, 0, .Text("Item"))
+    sheet.rows.set_value(0, 1, .Text("Cost"))
+    sheet.rows.set_value(1, 0, .Text("Tea"))
+    sheet.rows.set_value(1, 1, .Number(4.0))
+    sheet.rows.set_value(2, 0, .Text("Milk"))
+    let bad = sheet_model.Cell.at(1)
+    bad.set_error(.Div0)
+    bad.formula_id = sheet.rows.add_text("B2/0")
+    sheet.rows.put(2, bad)
+    let color = hex("112233") ?? return
+    book.styles.push(sheet_model.Style { font: sheet_model.Font { bold: true }, fill: .Some(.Solid(color)) })
+    book.styles.push(sheet_model.Style { number_format: "0.00" })
+    book.styles.push(sheet_model.Style {
+        number_format: "0 \"kr\"", align: sheet_model.Alignment { horizontal: .CenterAcross, vertical: .Top, wrap: true },
+        borders: sheet_model.Borders { left: .Some(sheet_model.Edge { style: .MediumDashed, color }) },
+        font: sheet_model.Font { name: "Arial", size: 10.5 },
+    })
+    sheet.rows.set_style(0, 0, 1)
+    sheet.rows.set_style(0, 1, 1)
+    sheet.rows.set_style(1, 1, 2)
+    sheet.rows.set_style(2, 1, 2)
+    sheet.tables.push(sheet_model.Table { name: "Costs2", area: sheet_model.Area.new(0, 0, 2, 1), columns: ["Item", "Cost"] })
+    let chart = sheet_model.Chart { title: "Split" }
+    sheet.drawings.push(sheet_model.Drawing {
+        name: "Chart 1", anchor: sheet_model.Anchor { start: sheet_model.AnchorPoint { row: 1, col: 3 } }, kind: .Chart(std.Box.new(chart)),
+    })
+    for i in 0..45u32 { sheet.merges.push(sheet_model.Area.cell(i, 9)) }
+    book.sheets.push(sheet)
+    book.names.push(sheet_model.DefinedName { name: "Rate", formula: "Costs!$$B$$2" })
+    let text = overview(book) { pivot => pivot.name.clone() }
+    let parts = [
+        "Sheet \"Costs\": A1:B3, 3 rows x 2 columns", "Tables: Costs2 A1:B3 (Item, Cost)", "\"Chart 1\" at D2, chart titled \"Split\"",
+        "Errors: B3 #DIV/0!", "Defined names: Rate = Costs!$$B$$2", "2\tTea\t4.00", "J40; and 5 more", "Formulas: 1\n",
+    ]
+    for part in parts { assert text.contains(part) }
+    let area = sheet_model.Area.new(0, 0, 2, 1)
+    let looks = formats(book, book.sheets[0], area)
+    assert looks.contains("  A1:B1: bold, fill #112233\n") && looks.contains("  B2:B3: number_format \"0.00\"\n")
+    assert looks.ends_with("Column widths: A 9.1, B 9.1\n")
+    book.sheets[0].rows.set_style(1, 0, 3)
+    let line = "  A2: number_format \"0 \\\"kr\\\"\", font Arial, size 10.5, align centeracross, valign top, wrap, borders left MediumDashed #112233\n"
+    assert formats(book, book.sheets[0], area).contains(line)
+    assert find_text(book, "b2/", .None, 9) == "1 cell(s) match.\nCosts!B3: #DIV/0! {=B2/0}\n"
+    assert find_text(book, "e", .None, 1).contains("more cells match")
+    assert find_text(book, "e", .Some(Within { sheet: 0, area: sheet_model.Area.cell(1, 0) }), 9) == "1 cell(s) match.\nCosts!A2: Tea\n"
+}
+
+test "a pattern of styles in every cell is described soon" {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    for i in 0..5_000 { book.styles.push(sheet_model.Style { number_format: "0 \"$i\"" }) }
+    let sheet = sheet_model.Sheet.named("Mosaic")
+    for r in 0..20u32 {
+        let row = sheet_model.Row {}
+        for col in 0..16_384u32 {
+            let cell = sheet_model.Cell.at(col)
+            cell.style = (r * 7 + col) % 5_001
+            row.cells.push(cell)
+        }
+        sheet.rows.put_row(r, row)
+    }
+    book.sheets.push(sheet)
+    let text = formats(book, book.sheets[0], sheet_model.Area.whole_sheet())
+    assert text.contains("and 4900 more. Read") && text.contains("The rows from 14 on were not looked at")
+}
+
+test "a text file can end anywhere" {
+    let text = "\u{feff}sep=;\r\n\"a\"\"b\";1.50;→\r\n;\"x\ny\";-0.5\r\"\";z\"\"z;\"é"
+    let bytes = std.bytes.of_str(text)
+    for n in 0..bytes.len() + 1 {
+        for change in 0..4 {
+            let cut = bytes[0..n].to_vec()
+            if change > 0 && n > 0 { cut[n / 2] = [0u8, 34, 10, 0xFF][change] }
+            let book = read_csv(cut, "a.csv", office_files.Progress.new()) { line, font => even_width(line, font) }?
+            let _ = workbook_text(book)
+            // What is written says the same when it is read again.
+            let again = csv_book(csv_text(book)?)?
+            if dialect(csv_text(book)?, "a.csv").delimiter == ',' { assert workbook_text(again) == workbook_text(book) }
+        }
+    }
+}

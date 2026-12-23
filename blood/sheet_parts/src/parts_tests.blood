@@ -1,0 +1,202 @@
+/// Tests of protection, filters, drawings, charts and notes.
+namespace sheet_parts
+
+const SALT: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+
+test "passwords are checked as Excel keeps them" {
+    // The checksum of "test" is the one that Excel writes.
+    assert short_hash("test") == 0xcbeb
+    assert fits_password(.Short(0xcbeb), "test")?
+    assert !fits_password(.Short(0xcbeb), "Test")?
+    let made = new_password("Sommer ä", SALT)?
+    assert fits_password(made, "Sommer ä")?
+    assert !fits_password(made, "sommer ä")?
+    assert !fits_password(made, "x".repeat(300))?
+    let (long, slow, odd) = (Counted {}, Counted {}, Counted {})
+    let _ = new_password("x".repeat(256), SALT) catch { Error { .. } => { long.n += 1
+        .Short(0) } }
+    let _ = fits_password(.Salted { algorithm: "SHA-512", hash: [], salt: [], spins: 4294967295 }, "a") catch { Error { .. } => { slow.n += 1
+        false } }
+    let _ = fits_password(.Salted { algorithm: "MD2", hash: [], salt: [], spins: 1 }, "a") catch { Error { .. } => { odd.n += 1
+        false } }
+    assert long.n == 1 && slow.n == 1 && odd.n == 1
+    assert new_password("😀".repeat(127), SALT)? is .Salted { .. }
+}
+
+@derive(Copy)
+struct Counted { n: u64 = 0 }
+
+test "protection is read as it was written" {
+    let allowed: [bool; 15] = [false, true, true, false, false, false, false, false, false, false, true, false, false, false, false]
+    let own = sheet_model.Protection { password: .Some(new_password("a", SALT)?), allowed }
+    let x = sheet_xml("<worksheet>${write_protection(own, "")}</worksheet>")?
+    assert read_protection(x, x.root()) == .Some(own)
+    let old = sheet_xml("<w><sheetProtection password=\"CBEB\" sheet=\"1\" objects=\"1\"/><protectedRanges><protectedRange name=\"In\" sqref=\"A1 B2:C3\"/><protectedRange password=\"1\" name=\"P\" sqref=\"D1\"/></protectedRanges></w>")?
+    let read = read_protection(old, old.root()) ?? sheet_model.Protection {}
+    assert read.password == .Some(.Short(0xcbeb))
+    assert read.allows("select_locked") && read.allows("select_unlocked") && read.allows("scenarios")
+    assert !read.allows("objects") && !read.allows("sort")
+    let ranges = read_edit_ranges(old, old.root())
+    assert ranges[0].areas.len() == 2 && !ranges[0].has_password && ranges[1].has_password
+    let off = sheet_xml("<w><sheetProtection sheet=\"0\"/></w>")?
+    assert read_protection(off, off.root()).is_none()
+    assert write_edit_range("A<", sheet_model.Area.parse("B2:C3") ?? sheet_model.Area {}, .Some(.Short(10)), "x:") == "<x:protectedRange password=\"000A\" sqref=\"B2:C3\" name=\"A&lt;\"/>"
+}
+
+test "a workbook keeps the other settings of its lock" {
+    let x = sheet_xml("<w><workbookProtection workbookPassword=\"0001\" lockWindows=\"1\"/></w>")?
+    let id = x.child(x.root(), "workbookProtection") ?? x.root()
+    let own = sheet_model.WorkbookLock { structure: true, password: .Some(.Salted { algorithm: "SHA-512", hash: [1, 2], salt: [3], spins: 5 }) }
+    write_lock(mut x, id, own)
+    assert read_lock(x, x.root()) == own
+    assert x.write()? == "<w><workbookProtection lockWindows=\"1\" workbookAlgorithmName=\"SHA-512\" workbookHashValue=\"AQI=\" workbookSaltValue=\"Aw==\" workbookSpinCount=\"5\" lockStructure=\"1\"/></w>"
+    write_lock(mut x, id, sheet_model.WorkbookLock {})
+    assert x.write()? == "<w><workbookProtection lockWindows=\"1\"/></w>"
+}
+
+/// A sheet with a list of numbers and texts in its first column.
+fn column_book(values: [sheet_model.Value]) -> (sheet_model.Workbook, sheet_model.Sheet) {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    book.styles.push(sheet_model.Style { number_format: "yyyy-mm-dd" })
+    let sheet = sheet_model.Sheet.named("Data")
+    for i in 0..values.len { sheet.rows.set_value(i.to_u32(), 0, values[i]) }
+    (book, sheet)
+}
+
+fn passing_text(book: sheet_model.Workbook, sheet: sheet_model.Sheet, rows: u32, rule: sheet_model.Rule) -> str {
+    let table = sheet_model.Table { area: sheet_model.Area.new(0, 0, rows - 1, 0), filter_rules: [sheet_model.FilterColumn { col: 0, rule: rule.clone() }] }
+    let out = ""
+    let passes = passing(book, sheet, table, 45000.0) { _ => true }
+    for own in passes { out.push(if own { "1" } else { "0" }) }
+    out
+}
+
+test "rules choose rows" {
+    let (book, sheet) = column_book([.Number(1.0), .Text("North"), .Number(3.0), .Text(""), .Number(45000.5), .Empty, .Number(2.0)])
+    sheet.rows.set_style(4, 0, 1)
+    assert passing_text(book, sheet, 7, .Values { values: ["north", "3"], dates: [], has_blanks: false }) == "0110000"
+    assert passing_text(book, sheet, 7, .Values { values: [], dates: [[2023, 3]], has_blanks: true }) == "0001110"
+    assert passing_text(book, sheet, 7, .Conditions { conditions: [">=2", "<4"], is_any: false }) == "0010001"
+    assert passing_text(book, sheet, 7, .Conditions { conditions: ["=1", "=n*"], is_any: true }) == "1100000"
+    assert passing_text(book, sheet, 7, .Top { count: 2, is_top: true, is_percent: false }) == "0010100"
+    assert passing_text(book, sheet, 7, .Top { count: 50, is_top: false, is_percent: true }) == "1000001"
+    assert passing_text(book, sheet, 7, .Average { is_above: true }) == "0000100"
+    assert passing_text(book, sheet, 7, .Average { is_above: false }) == "1010001"
+    assert passing_text(book, sheet, 7, .Period(.Today)) == "0000100"
+    assert passing_text(book, sheet, 7, .Fill(.None)) == "1111111"
+    assert passing_text(book, sheet, 7, .FontColor(.Some(drawing.WHITE))) == "0000000"
+    assert passing_text(book, sheet, 7, .Other) == "1111111"
+}
+
+test "rules are read as they were written" {
+    let (styles_xml, styles) = blank_sheet()?
+    let red = drawing.Color.rgb(255, 0, 0)
+    let rules: Vec<sheet_model.Rule> = [
+        .Values { values: ["a<b", " x", "_x0041_"], dates: [[2024], [2024, 5, 17, 9]], has_blanks: true }
+        .Values { values: [], dates: [], has_blanks: false }
+        .Conditions { conditions: [">=10", "<>"], is_any: false }
+        .Conditions { conditions: ["=North*"], is_any: true }
+        .Top { count: 5, is_top: false, is_percent: true }
+        .Fill(.Some(red))
+        .Fill(.None)
+        .FontColor(.Some(red))
+        .Period(.LastWeek)
+        .Period(.Month(5))
+        .Average { is_above: false }
+    ]
+    let text = "<autoFilter>"
+    for i in 0..rules.len() {
+        let made = write_rule(rules[i], "", mut styles, mut styles_xml, RuleSetting { now: 45000.3, date1904: false })? ?? ""
+        text.push("<filterColumn colId=\"$i\">$made</filterColumn>")
+    }
+    text.push("<filterColumn colId=\"4294967297\"><top10/></filterColumn><filterColumn colId=\"3\" hiddenButton=\"1\"/></autoFilter>")
+    assert text.contains("<dynamicFilter type=\"lastWeek\" val=\"44990\" maxVal=\"44997\"/>")
+    let x = sheet_xml(text)?
+    let read = read_columns(x, x.root(), mut styles, styles_xml)
+    assert read.len() == rules.len()
+    for i in 0..rules.len() { assert read[i].rule == rules[i] && read[i].col.to_u64() == i }
+}
+
+const CHART: str = "<c:chartSpace><c:chart><c:plotArea><c:barChart><c:barDir val=\"col\"/><c:grouping val=\"stacked\"/><c:ser><c:tx><c:strRef><c:f>Data!B1</c:f><c:strCache><c:pt idx=\"0\"><c:v>Sales</c:v></c:pt></c:strCache></c:strRef></c:tx><c:spPr><a:solidFill><a:srgbClr val=\"FF0000\"/></a:solidFill><a:ln w=\"25400\"/></c:spPr><c:dPt><c:idx val=\"1\"/><c:spPr><a:solidFill><a:schemeClr val=\"accent1\"/></a:solidFill></c:spPr></c:dPt><c:cat><c:numRef><c:f>Data!A2:A4</c:f><c:numCache><c:formatCode>0.0</c:formatCode><c:ptCount val=\"3\"/><c:pt idx=\"0\"><c:v>1</c:v></c:pt><c:pt idx=\"2\"><c:v>x</c:v></c:pt></c:numCache></c:numRef></c:cat><c:val><c:numLit><c:pt idx=\"1\"><c:v>5</c:v></c:pt></c:numLit></c:val></c:ser><c:gapWidth val=\"900\"/><c:axId val=\"1\"/><c:axId val=\"2\"/></c:barChart><c:radarChart/><c:catAx><c:axId val=\"1\"/><c:delete val=\"0\"/></c:catAx><c:valAx><c:axId val=\"2\"/><c:scaling><c:max val=\"9\"/></c:scaling><c:majorGridlines/><c:title><c:tx><c:rich><a:p><a:r><a:t>In </a:t></a:r><a:fld><a:t>k</a:t></a:fld></a:p><a:p/></c:rich></c:tx></c:title></c:valAx></c:plotArea><c:legend><c:legendPos val=\"b\"/></c:legend></c:chart></c:chartSpace>"
+
+test "charts are read with their stored values" {
+    let x = sheet_xml(CHART)?
+    let chart = read_chart(x, x.root(), "xl/charts/chart1.xml", Palette.new(sheet_model.Theme.usual()))
+    assert chart.title == "Sales" && chart.legend == .Some(.Bottom) && chart.part == "xl/charts/chart1.xml"
+    assert chart.missing.len() == 1 && chart.missing[0] == "a radar chart"
+    assert chart.plots.len() == 1 && chart.plots[0].kind == .Column(.Stacked) && chart.plots[0].gap == 500.0
+    let s = chart.plots[0].series[0].clone()
+    assert s.name == "Sales" && s.name_ref == .Some("Data!B1") && s.width == .Some(2.0)
+    assert s.categories.len() == 3 && s.categories[0] == "1.0" && s.categories[1] == "" && s.categories[2] == "x"
+    assert s.values.len() == 2 && s.values[0].is_none() && s.values[1] == .Some(5.0)
+    assert s.point_colors.len() == 1 && s.point_colors[0].at == 1
+    assert chart.value_axis.max == .Some(9.0) && chart.value_axis.gridlines && chart.value_axis.title == "In k\n"
+    assert !chart.category_axis.hidden
+}
+
+test "a small chart can't ask for much" {
+    let text = "<c><chart><plotArea><lineChart>"
+    for _ in 0..255 { text.push("<ser><val><numRef><numCache><pt idx=\"99999\"><v>1</v></pt></numCache></numRef></val></ser>") }
+    text.push("</lineChart></plotArea></chart></c>")
+    let x = sheet_xml(text)?
+    let chart = read_chart(x, x.root(), "", Palette.new(sheet_model.Theme.usual()))
+    let sum: u64 = 0
+    for s in chart.plots[0].series { sum += s.values.len() }
+    assert chart.plots[0].series.len() == 255 && sum <= MAX_GAPS + 255
+    assert chart.plots[0].series[0].values.len() == 100000
+}
+
+test "shapes" {
+    let x = sheet_xml("<sp macro=\" Go \"><nvSpPr><cNvPr name=\"Box\" descr=\"Alt\"><hlinkClick r:id=\"rId1\" tooltip=\"T\"/></cNvPr><cNvSpPr txBox=\"1\"><spLocks noChangeAspect=\"1\"/></cNvSpPr></nvSpPr><spPr><xfrm rot=\"-5400000\" flipH=\"1\"/><prstGeom prst=\"roundRect\"><avLst><gd name=\"adj\" fmla=\"val 16667\"/><gd name=\"b\" fmla=\"*/ 1 2 3\"/></avLst></prstGeom><solidFill><srgbClr val=\"00FF00\"><alpha val=\"25000\"/></srgbClr></solidFill><ln w=\"12700\"><noFill/><prstDash val=\"dash\"/><tailEnd type=\"arrow\"/></ln></spPr><txBody><bodyPr anchor=\"ctr\"/><p><pPr algn=\"ctr\"/><r><rPr b=\"1\" sz=\"1200\"><latin typeface=\"+mn-lt\"/></rPr><t>A</t></r><br/><r><rPr i=\"1\"/><t>B</t></r></p><p/></txBody></sp>")?
+    let shape = read_shape(x, x.root(), Palette.new(sheet_model.Theme.usual()))
+    assert shape.is_text_box && !shape.is_line && shape.outline == "roundRect" && shape.transparency == 0.75
+    assert shape.handles.len() == 1 && shape.handles[0].value == 16667.0
+    assert shape.text == "A\nB\n" && shape.bold && !shape.italic && shape.size == .Some(12.0) && shape.font.is_none()
+    assert shape.is_centered && shape.align == .Center && shape.line.is_none() && shape.dash == .Some("dash")
+    assert !shape.arrow_at_start && shape.arrow_at_end
+    let links = Links.new([office_files.Relation { id: "rId1", kind: "hyperlink", target: "x.xlsx#Data!A1", path: "", is_external: false }])
+    let setup = read_setup(x, x.root(), x.root(), links)
+    assert setup.rotation == 270.0 && setup.flip_across && !setup.flip_down && setup.keeps_ratio
+    assert setup.alt_text == "Alt" && setup.macro_name == .Some(" Go ")
+    assert setup.link == .Some(sheet_model.DrawingLink { target: "#Data!A1", tip: "T" })
+}
+
+test "drawings are read from a package" {
+    let anchor = "<from><col>1</col><colOff>12700</colOff><row>99999999</row><rowOff>0</rowOff></from><to><col>3</col><row>-4</row></to>"
+    let drawing_part = "<wsDr><twoCellAnchor editAs=\"oneCell\">$anchor<pic><nvPicPr><cNvPr name=\"P\" hidden=\"1\"/></nvPicPr><blipFill><blip r:embed=\"rId1\"/><srcRect l=\"10000\"/></blipFill></pic></twoCellAnchor><absoluteAnchor><pos x=\"12700\" y=\"0\"/><ext cx=\"25400\" cy=\"1e99\"/><graphicFrame><nvGraphicFramePr><cNvPr name=\"C\"/></nvGraphicFramePr><graphic><graphicData><chart r:id=\"rId2\"/></graphicData></graphic></graphicFrame></absoluteAnchor><twoCellAnchor><AlternateContent><Choice><graphicFrame><nvGraphicFramePr><cNvPr name=\"S\"/></nvGraphicFramePr><graphic><graphicData><slicer name=\"Region_x0020_1\"/></graphicData></graphic></graphicFrame></Choice><Fallback><sp/></Fallback></AlternateContent></twoCellAnchor><twoCellAnchor><grpSp/></twoCellAnchor><twoCellAnchor/></wsDr>"
+    let rels = "<Relationships><Relationship Id=\"rId1\" Type=\"image\" Target=\"../media/image1.png\"/><Relationship Id=\"rId2\" Type=\"chart\" Target=\"../charts/chart1.xml\"/></Relationships>"
+    let bytes = office_files.build_package([
+        ("xl/drawings/drawing1.xml", drawing_part), ("xl/drawings/_rels/drawing1.xml.rels", rels), ("xl/charts/chart1.xml", CHART.clone()),
+    ])?
+    let p = office_files.Package.open(move bytes, .Sheet)?
+    let sheet = sheet_model.Sheet.named("A")
+    let palette = Palette.new(sheet_model.Theme.usual())
+    read_drawings(p, "xl/drawings/drawing1.xml", palette, mut sheet)?
+    read_drawings(p, "xl/drawings/none.xml", palette, mut sheet)?
+    assert sheet.drawings.len() == 3 && sheet.hidden_drawings.len() == 1
+    let hidden = sheet.hidden_drawings[0].clone()
+    assert hidden.name == "P" && hidden.setup.placement == .Move
+    assert hidden.anchor.start == sheet_model.AnchorPoint { row: sheet_model.MAX_ROWS - 1, col: 1, dx: 1.0 }
+    assert hidden.kind is .Picture { part, crop } && part == "xl/media/image1.png" && crop is .Some(cut) && cut.left == 0.1
+    assert sheet.drawings[0].kind is .Chart(_) && sheet.drawings[0].anchor.size == .Some(sheet_model.Size { width: 2.0, height: 1000000.0 })
+    assert sheet.drawings[1].kind is .Slicer(_) && sheet.drawings[1].name == "S"
+    assert sheet.drawings[2].kind == .Other("a group of shapes")
+}
+
+test "notes with their boxes and conversations" {
+    let sheet = sheet_model.Sheet.named("A")
+    let notes = sheet_xml("<comments><authors><author>Ann</author><author>tc={1}</author></authors><commentList><comment ref=\"B2\" authorId=\"0\"><text><r><rPr/><t>Hello </t></r><t>you_x000A_</t></text></comment><comment ref=\"C3\" authorId=\"1\"><text/></comment><comment ref=\"?\"/><comment ref=\"D4\" authorId=\"9\"/></commentList></comments>")?
+    read_comments(notes, notes.root(), mut sheet)
+    assert sheet.comments.len() == 3
+    assert sheet.comments[0].author == "Ann" && sheet.comments[0].text == "Hello you\n" && sheet.comments[1].author == ""
+    let boxes = sheet_xml("<xml><shape style=\"width: 100pt ;height:50pt;visibility:hidden\"><ClientData><Row>1</Row><Column>1</Column></ClientData></shape><shape style=\"width:9in\"><ClientData><Row> 2 </Row><Column>2</Column></ClientData></shape><shape><ClientData><Row>99999999999</Row><Column>1</Column></ClientData></shape></xml>")?
+    read_boxes(boxes, boxes.root(), mut sheet)
+    assert !sheet.comments[0].is_shown && sheet.comments[0].size == .Some(sheet_model.Size { width: 100.0, height: 50.0 })
+    assert sheet.comments[1].is_shown && sheet.comments[1].size.is_none()
+    let talks = sheet_xml("<t><threadedComment ref=\"C3\" id=\"1\" personId=\"p\" dT=\"2024\"><text>One</text></threadedComment><threadedComment parentId=\"1\" personId=\"q\" done=\"1\"><text>Two</text></threadedComment><threadedComment parentId=\"none\"/></t>")?
+    let people: std.BTreeMap<str, str> = std.BTreeMap.new()
+    people.insert("p", "Ben")
+    read_talks(talks, talks.root(), people, mut sheet)
+    assert sheet.comments[1].talk.len() == 2 && sheet.comments[1].talk[0].author == "Ben" && sheet.comments[1].talk[1].is_done
+    assert sheet.comments[0].talk.is_empty()
+}

@@ -1,0 +1,205 @@
+/// Files from strangers: cut, changed, and far too large.
+namespace sheet_parts
+
+/// The start of an XML text with its open elements closed. A tag that isn't complete is left out.
+fn closed(text: str, len: u64) -> str {
+    let end = text.floor_char_boundary(len)
+    let open: Vec<str> = []
+    let at: u64 = 0
+    let kept: u64 = end
+    while at < end {
+        if text.byte(at) != '<' {
+            at += 1
+            continue
+        }
+        let stop = at
+        while stop < end && text.byte(stop) != '>' { stop += 1 }
+        if stop == end {
+            kept = at
+            break
+        }
+        let next = text.byte(at + 1)
+        if next == '/' {
+            let _ = open.pop() ?? ""
+        } else if next != '?' && next != '!' && text.byte(stop - 1) != '/' {
+            let name_end = at + 1
+            while text.byte(name_end) != ' ' && text.byte(name_end) != '>' { name_end += 1 }
+            open.push(text[at + 1..name_end].clone())
+        }
+        at = stop + 1
+    }
+    let out: str = text[0..kept].clone()
+    while open.len() > 0 { out.push("</${open.pop() ?? ""}>") }
+    out
+}
+
+/// The text cut at every length from a place on.
+fn cuts(text: str, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for len in from..text.len() {
+        let own = closed(text, len)
+        if out.is_empty() || out[out.len() - 1] != own { out.push(own) }
+    }
+    out
+}
+
+/// Adds the text with each of its attributes and texts replaced, one after the other.
+fn push_changes(mut out: Vec<str>, text: str, value: str) {
+    for start in places_of(text, "=\"") {
+        let from = start + 2
+        let end = from
+        while text.byte(end) != '"' { end += 1 }
+        let name = start
+        while text.byte(name) != ' ' { name -= 1 }
+        if text[name + 1..start].starts_with("xmlns") { continue }
+        out.push("${text[0..from]}$value${text[end..text.len()]}")
+    }
+    for start in places_of(text, ">") {
+        let end = start + 1
+        while end < text.len() && text.byte(end) != '<' { end += 1 }
+        if end == start + 1 || end == text.len() || text[start + 1..end].trim().is_empty() { continue }
+        out.push("${text[0..start + 1]}$value${text[end..text.len()]}")
+    }
+}
+
+const ODD_VALUES: [str; 12] = [
+    "", "-1", "1e308", "-1e308", "NaN", "inf", "4294967295", "99999999999999999999", "1048577", "&#xE9;😀", "FFFFFFFFF", "A1:XFD1048576",
+]
+
+/// A look at a style sheet, and a change to it that has to be there afterwards.
+fn try_styles(text: str) fails { Error, office_files.Error } {
+    let x = sheet_xml(text)?
+    let s = StyleSheet.new(x, sheet_model.Theme.usual())
+    let _ = style_lines(x, mut s)
+    let red = drawing.Color.rgb(255, 0, 0)
+    let patch = StylePatch { bold: .Some(true), fill: .Set(red), number_format: .Some("0.00000"), bottom: .Set(sheet_model.Edge { style: .Thick, color: red }) }
+    let id = s.patched(mut x, 3, patch)?
+    let look = s.add_change(mut x, patch)?
+    let again = sheet_xml(x.write()?)?
+    let own = StyleSheet.new(again, sheet_model.Theme.usual())
+    let made = own.cell_style(again, id)
+    if !made.font.bold || made.fill != .Some(.Solid(red)) || made.number_format != "0.00000" { fail Error { message: "lost" } }
+    let .Some(change) = own.change(again, look) else { fail Error { message: "lost" } }
+    if change.bold != .Some(true) || change.fill != .Some(.Solid(red)) { fail Error { message: "lost" } }
+}
+
+test "styles can be cut anywhere and hold anything" {
+    provide { std.sys.Host } {
+        let source = office_fixtures.text("$CASES/styles.xml")?
+        let tries = cuts(source, source.find("<fonts")?)
+        assert tries.len() > 150
+        for value in ODD_VALUES { push_changes(mut tries, source, value) }
+        assert tries.len() > 2150
+        for text in tries { try_styles(text)? }
+    }
+}
+
+test "the parts of a sheet can be cut anywhere and hold anything" {
+    provide { std.sys.Host } {
+        let list = office_fixtures.json("$CASES/parts.json")?.at(0)?
+        let parts: Vec<(str, str)> = []
+        for i in 0..list.len() { parts.push(((list.at(i)?).at(0)?.as_str() ?? "", (list.at(i)?).at(1)?.as_str() ?? "")) }
+        let (count, refused) = (0u64, 0u64)
+        for at in 0..9u64 {
+            let kept = parts[at].clone()
+            let tries = cuts(kept.1, kept.1.find(">")? + 1)
+            for i in 0..3u64 { push_changes(mut tries, kept.1, ODD_VALUES[(at * 3 + i * 4) % 12]) }
+            for text in tries {
+                parts[at] = (kept.0.clone(), text.clone())
+                count += 1
+                let own = sheet_lines(office_files.Package.open(office_files.build_package(parts)?, .Sheet)?) catch {
+                    Error { .. } | office_files.Error { .. } => {
+                        refused += 1
+                        []
+                    }
+                }
+                assert own.len() < 60
+            }
+            parts[at] = kept
+        }
+        assert count > 1500 && refused < 60
+    }
+}
+
+test "a side in the newer way is changed and not doubled" {
+    let x = sheet_xml("<styleSheet><borders><border><start style=\"thin\"/><end style=\"thin\"/><top/></border></borders><cellXfs><xf borderId=\"0\"/></cellXfs></styleSheet>")?
+    let s = StyleSheet.new(x, sheet_model.Theme.usual())
+    let edge = sheet_model.Edge { style: .Double, color: drawing.BLACK }
+    let id = s.patched(mut x, 0, StylePatch { left: .Set(edge), right: .Clear })?
+    let made = s.cell_style(x, id).borders
+    assert made.left == .Some(edge) && made.right.is_none()
+    let text = x.write()?
+    assert places_of(text, "<start").len() == 1 && places_of(text, "<end").len() == 1
+}
+
+/// A text many times.
+fn many(count: u64, start: str, item: str, end: str) -> str {
+    let out = start.clone()
+    for _ in 0..count { out.push(item) }
+    out.push(end)
+    out
+}
+
+test "a million styles" {
+    let text = many(1_000_000, "<styleSheet><fonts><font><b/></font></fonts><cellXfs>", "<xf fontId=\"0\"/>", "</cellXfs></styleSheet>")
+    let x = sheet_xml(text)?
+    let s = StyleSheet.new(x, sheet_model.Theme.usual())
+    let all = s.cell_styles(x)
+    assert all.len() > 60_000 && all.len() <= 1_000_000
+    let full: u64 = 0
+    let id = s.patched(mut x, 0, StylePatch { italic: .Some(true) }) catch { Error { .. } => { full += 1
+        0 } }
+    assert full == 1 && id == 0
+}
+
+test "a million differential styles" {
+    let x = sheet_xml(many(1_000_000, "<styleSheet><dxfs>", "<dxf><font><b/></font></dxf>", "</dxfs></styleSheet>"))?
+    let s = StyleSheet.new(x, sheet_model.Theme.usual())
+    assert s.changes(x).len() <= 65_000
+    assert s.filter_color(x, 999_999, .Fill).is_none()
+}
+
+test "a filter with a million values" {
+    let (xml, styles) = blank_sheet()?
+    let x = sheet_xml(many(1_000_000, "<autoFilter><filterColumn colId=\"0\"><filters>", "<filter val=\"North\"/><dateGroupItem year=\"2024\"/>", "</filters></filterColumn></autoFilter>"))?
+    let read = read_columns(x, x.root(), mut styles, xml)
+    assert read.len() == 1
+    let .Values { values, dates, .. } = read[0].rule else { fail Error { message: "another rule" } }
+    // Without some of them, rows would be hidden that the filter shows.
+    assert values.len() == 1_000_000 && dates.len() == 1_000_000
+    let (book, sheet) = column_book([.Text("north"), .Number(5.0), .Text("south")])
+    assert passing_text(book, sheet, 3, read[0].rule) == "100"
+}
+
+test "a chart with a million points and series" {
+    let palette = Palette.new(sheet_model.Theme.usual())
+    let x = sheet_xml(many(1_000_000, "<c><chart><plotArea><lineChart><ser><val><numRef><numCache>", "<pt><v>1</v></pt>", "</numCache></numRef></val></ser></lineChart></plotArea></chart></c>"))?
+    let chart = read_chart(x, x.root(), "a", palette)
+    assert chart.plots[0].series[0].values.len() == MAX_POINTS
+    let wide = sheet_xml(many(1_000_000, "<c><chart><plotArea><lineChart>", "<ser/>", "</lineChart></plotArea></chart></c>"))?
+    assert read_chart(wide, wide.root(), "a", palette).plots[0].series.len() == MAX_SERIES
+    let deep = sheet_xml(many(200_000, "<c><chart><plotArea>", "<lineChart><ser/></lineChart><valAx/>", "</plotArea></chart></c>"))?
+    assert read_chart(deep, deep.root(), "a", palette).plots.len() <= 200_000
+}
+
+test "notes for a million cells, and a conversation without an end" {
+    let sheet = sheet_model.Sheet.named("a")
+    let notes = sheet_xml(many(1_000_000, "<comments><commentList>", "<comment ref=\"A1\"/>", "</commentList></comments>"))?
+    read_comments(notes, notes.root(), mut sheet)
+    assert sheet.comments.len() == MAX_NOTES
+    let talks = sheet_xml(many(300_000, "<t><threadedComment ref=\"A1\" id=\"1\"/>", "<threadedComment parentId=\"1\"><text>x</text></threadedComment>", "</t>"))?
+    read_talks(talks, talks.root(), std.BTreeMap.new(), mut sheet)
+    let said: u64 = 0
+    for c in sheet.comments { said += c.talk.len() }
+    assert said > MAX_REPLIES && said <= MAX_REPLIES + 2
+    let boxes = sheet_xml(many(300_000, "<x>", "<shape style=\"width:1pt;height:2pt\"><ClientData><Row>0</Row><Column>0</Column></ClientData></shape>", "</x>"))?
+    read_boxes(boxes, boxes.root(), mut sheet)
+    assert sheet.comments[0].size == .Some(sheet_model.Size { width: 1.0, height: 2.0 })
+}
+
+test "a million cells that can be changed" {
+    let x = sheet_xml(many(200_000, "<w><protectedRanges>", "<protectedRange name=\"a\" sqref=\"A1 B2 C3 D4 E5\"/>", "</protectedRanges></w>"))?
+    assert read_edit_ranges(x, x.root()).len() == MAX_RANGES
+    let long = sheet_xml("<w><protectedRanges><protectedRange name=\"a\" sqref=\"${"A1 ".repeat(1_000_000)}\"/></protectedRanges></w>")?
+    assert read_edit_ranges(long, long.root())[0].areas.len() == MAX_AREAS
+}

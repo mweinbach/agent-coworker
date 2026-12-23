@@ -1,0 +1,144 @@
+/// The colors that a workbook can name by their number, and its theme.
+namespace sheet_parts
+
+/// Colors that a file can list as its own.
+const MAX_INDEXED: u64 = 256
+
+/// The colors a workbook can refer to by number.
+@derive(Eq, Show)
+pub struct Palette {
+    pub theme: sheet_model.Theme
+    /// The colors that the file has in the place of Excel's fixed ones.
+    pub own: Vec<drawing.Color> = []
+}
+
+pub fn Palette.new(move theme: sheet_model.Theme) -> Palette { Palette { theme } }
+
+/// The color with a number in the list of the file, or in Excel's.
+pub fn Palette.indexed(p: Palette, index: u64) -> Option<drawing.Color> {
+    if index < p.own.len() { .Some(p.own[index]) } else { sheet_model.indexed_color(index) }
+}
+
+/// The color an element such as `<color theme="4" tint="0.6"/>` describes. Automatic is none.
+pub fn Palette.color(p: Palette, x: office_files.Xml, id: office_files.NodeId) -> Option<drawing.Color> {
+    let base = if x.attr(id, "rgb") is .Some(rgb) {
+        hex(rgb)?
+    } else if x.whole(id, "theme") is .Some(theme) {
+        if theme >= p.theme.colors.len() { return .None }
+        p.theme.colors[theme]
+    } else {
+        p.indexed(x.whole(id, "indexed")?)?
+    }
+    .Some(tint(base, x.number(id, "tint") ?? 0.0))
+}
+
+/// The color in a child of an element.
+fn Palette.color_in(p: Palette, x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<drawing.Color> {
+    p.color(x, x.child(id, name)?)
+}
+
+/// A DrawingML color: the first color element inside of an element, with its changes applied.
+pub fn Palette.drawing_color(p: Palette, x: office_files.Xml, id: office_files.NodeId) -> Option<drawing.Color> {
+    let at = x.first_element(id)
+    while at is .Some(source) {
+        if p.drawing_base(x, source) is .Some(base) { return .Some(changed_color(x, source, base)) }
+        at = x.next_element(source)
+    }
+    .None
+}
+
+fn Palette.drawing_base(p: Palette, x: office_files.Xml, id: office_files.NodeId) -> Option<drawing.Color> {
+    match x.tag(id) {
+        "srgbClr" => hex(x.attr(id, "val")?)
+        "sysClr" => hex(x.attr(id, "lastClr")?)
+        "schemeClr" => .Some(p.theme.colors[theme_place(x.attr(id, "val")?)?])
+        "prstClr" => named_color(x.attr(id, "val")?)
+        _ => .None
+    }
+}
+
+/// Where a color of the theme stands, by its name in drawings.
+fn theme_place(name: str) -> Option<u64> {
+    .Some(match name {
+        "bg1" | "lt1" => 0
+        "tx1" | "dk1" | "phClr" => 1
+        "bg2" | "lt2" => 2
+        "tx2" | "dk2" => 3
+        "accent1" => 4
+        "accent2" => 5
+        "accent3" => 6
+        "accent4" => 7
+        "accent5" => 8
+        "accent6" => 9
+        "hlink" => 10
+        "folHlink" => 11
+        _ => return .None
+    })
+}
+
+fn changed_color(x: office_files.Xml, id: office_files.NodeId, base: drawing.Color) -> drawing.Color {
+    let color = base
+    let at = x.first_element(id)
+    while at is .Some(change) {
+        at = x.next_element(change)
+        let amount = (x.number(change, "val") ?? 100000.0) / 100000.0
+        let hsl = to_hsl(color)
+        match x.tag(change) {
+            "lumMod" => hsl.light = std.f64.clamp(hsl.light * amount, 0.0, 1.0)
+            "lumOff" => hsl.light = std.f64.clamp(hsl.light + amount, 0.0, 1.0)
+            "satMod" => hsl.saturation = std.f64.clamp(hsl.saturation * amount, 0.0, 1.0)
+            "shade" => {
+                color = drawing.Color.rgb(shaded(color.r, amount), shaded(color.g, amount), shaded(color.b, amount))
+                continue
+            }
+            "tint" => {
+                color = drawing.Color.rgb(lighter(color.r, amount), lighter(color.g, amount), lighter(color.b, amount))
+                continue
+            }
+            _ => continue
+        }
+        color = from_hsl(hsl)
+    }
+    color
+}
+
+fn shaded(part: u8, amount: f64) -> u8 { std.f64.clamp(std.f64.round(part.to_f64() * amount), 0.0, 255.0).to_u8() }
+
+fn lighter(part: u8, amount: f64) -> u8 { std.f64.clamp(std.f64.round(255.0 - (255.0 - part.to_f64()) * amount), 0.0, 255.0).to_u8() }
+
+fn named_color(name: str) -> Option<drawing.Color> {
+    let (r, g, b): (u8, u8, u8) = match name {
+        "black" => (0, 0, 0)
+        "white" => (255, 255, 255)
+        "red" => (255, 0, 0)
+        "green" => (0, 128, 0)
+        "blue" => (0, 0, 255)
+        "yellow" => (255, 255, 0)
+        "gray" | "grey" => (128, 128, 128)
+        "orange" => (255, 165, 0)
+        "purple" => (128, 0, 128)
+        _ => return .None
+    }
+    .Some(drawing.Color.rgb(r, g, b))
+}
+
+/// The colors and fonts in a part such as `theme1.xml`. What it doesn't say is as in the oldest theme.
+pub fn read_theme(x: office_files.Xml) -> sheet_model.Theme {
+    let theme = sheet_model.Theme.usual()
+    let .Some(elements) = x.child(x.root(), "themeElements") else { return theme }
+    if x.child(elements, "clrScheme") is .Some(scheme) {
+        let plain = Palette.new(sheet_model.Theme.usual())
+        for i in 0..THEME_COLORS.len() {
+            let .Some(entry) = x.child(scheme, THEME_COLORS[i]) else { continue }
+            if plain.drawing_color(x, entry) is .Some(color) { theme.colors[THEME_PLACES[i]] = color }
+        }
+    }
+    if theme_font(x, elements, "majorFont") is .Some(name) { theme.major_font = name }
+    if theme_font(x, elements, "minorFont") is .Some(name) { theme.minor_font = name }
+    theme
+}
+
+fn theme_font(x: office_files.Xml, elements: office_files.NodeId, kind: str) -> Option<str> {
+    let face = x.attr(x.path(elements, ["fontScheme", kind.clone(), "latin"])?, "typeface")?
+    if face == "" { .None } else { .Some(short_name(move face)) }
+}

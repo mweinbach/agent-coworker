@@ -1,0 +1,229 @@
+namespace slide_motion
+
+/// The id on a slide of a shape that belongs to its layout or its master.
+pub fn outer_id(is_layout: bool, id: str) -> str { if is_layout { "layout:$id" } else { "master:$id" } }
+
+/// A shape on the slide that fills a placeholder.
+struct Filler {
+    id: str,
+    /// The levels of its paragraphs from 0, or nothing for those without text.
+    levels: Vec<Option<u64>> = [],
+}
+
+/// Nothing for a place that is still empty, which shows do not have.
+fn filler_of(shape: slide_files.Element) -> Option<Filler> {
+    let levels: Vec<Option<u64>> = []
+    let has_text = false
+    if shape.child("txBody") is .Some(body) {
+        for p in body.all("p") {
+            if slide_files.paragraph_text(p).is_empty() { levels.push(.None); continue }
+            has_text = true
+            let level: Option<u64> = if p.child("pPr") is .Some(own) { number_attr(own, "lvl") } else { .None }
+            levels.push(.Some(level ?? 0))
+        }
+    }
+    if shape.is("sp") && !has_text { return .None }
+    .Some(Filler { id: number_of_shape(shape)?, levels: move levels })
+}
+
+/// How deep a paragraph can be and still come in by itself, for each shape of a layout.
+fn build_levels(root: slide_files.Element) -> std.BTreeMap<str, u64> {
+    let out = std.BTreeMap.new<str, u64>()
+    let .Some(timing) = timing_of(root) else { return out }
+    let .Some(list) = timing.child("bldLst") else { return out }
+    for build in list.all("bldP") {
+        if !build.attr_is("build", "p") { continue }
+        if build.attr("spid") is .Some(shape) { out.insert(move shape, number_attr(build, "bldLvl") ?? 1) }
+    }
+    out
+}
+
+/// A key for the effects of one kind on the paragraphs of one shape.
+fn text_key(shape: str, class: Class) -> str { "${class.name()}:$shape" }
+
+/// Where an effect is among some steps.
+@derive(Copy)
+struct Spotted { step: u64, effect: u64 }
+
+/// The effects on paragraphs, by [[text_key]], in their order.
+fn paragraph_effects(steps: Vec<Step>) -> std.BTreeMap<str, Vec<Spotted>> {
+    let out = std.BTreeMap.new<str, Vec<Spotted>>()
+    for step in 0..steps.len() {
+        for effect in 0..steps[step].effects.len() {
+            let own: view Effect = steps[step].effects[effect]
+            if !(own.part is .Paragraphs(_, _)) { continue }
+            let key = text_key(own.shape, own.class)
+            let all = match out.remove(key) { .Some(known) => known, .None => [] }
+            all.push(Spotted { step, effect })
+            out.insert(move key, move all)
+        }
+    }
+    out
+}
+
+/// What one layout or master moves on the slide.
+struct LayerReader {
+    fillers: std.BTreeMap<str, Vec<Filler>>,
+    levels: std.BTreeMap<str, u64>,
+    /// The texts that have their effects already, by [[text_key]].
+    done: std.BTreeSet<str>,
+    /// Effects that still fit.
+    left: u64,
+}
+
+fn LayerReader.fill(mut r: LayerReader, shape: str, move filler: Filler) {
+    let all = match r.fillers.remove(shape) { .Some(known) => known, .None => [] }
+    all.push(move filler)
+    r.fillers.insert(shape.clone(), move all)
+}
+
+/// The effect that the prompt gives to a level: its own, or that of the nearest level above.
+fn effect_of_level(steps: Vec<Step>, all: Vec<Spotted>, level: u64) -> Option<Spotted> {
+    let best: u64 = 0
+    let out: Option<Spotted> = .None
+    for own in all {
+        let .Paragraphs(from, _) = steps[own.step].effects[own.effect].part else { continue }
+        if from <= level && (out.is_none() || from >= best) { best = from; out = .Some(own) }
+    }
+    out
+}
+
+/// The effects for the paragraphs of a shape, in the steps they come in.
+fn LayerReader.paragraphs(mut r: LayerReader, steps: Vec<Step>, all: Vec<Spotted>, own: Filler, levels: u64) -> Vec<Step> {
+    let out: Vec<Step> = []
+    if all.is_empty() { return out }
+    let first: view Effect = steps[all[0].step].effects[all[0].effect]
+    let start = first.start
+    let begin = first.begin
+    for n in 0..own.levels.len() {
+        let .Some(level) = own.levels[n] else { continue }
+        let .Some(found) = effect_of_level(steps, all, level) else { continue }
+        if r.left == 0 { break }
+        r.left -= 1
+        let is_first = out.is_empty()
+        let joins = !is_first && level >= levels
+        // Without clicks they come one after the other.
+        if !joins { if is_first || start == .Click { out.push(Step {}) } else { begin = out[out.len() - 1].length() } }
+        let effect = steps[found.step].effects[found.effect].clone()
+        effect.shape = own.id.clone()
+        effect.part = .Paragraphs(n, n)
+        effect.start = if joins { .With } else { start }
+        effect.begin = begin
+        out[out.len() - 1].effects.push(move effect)
+    }
+    out
+}
+
+fn LayerReader.steps(mut r: LayerReader, steps: Vec<Step>) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let texts = paragraph_effects(steps)
+    for step in steps {
+        let now = Step {}
+        let later: Vec<Step> = []
+        for effect in step.effects {
+            if effect.command.is_some() { continue }
+            let fillers: Vec<Filler> = r.fillers.get_cloned(effect.shape) ?? []
+            for own in fillers {
+                if r.left == 0 { break }
+                if !(effect.part is .Paragraphs(_, _)) {
+                    r.left -= 1
+                    let copy = effect.clone()
+                    copy.shape = own.id.clone()
+                    now.effects.push(move copy)
+                    continue
+                }
+                // The levels of a text take part together, where the first of them is.
+                if !r.done.insert(text_key(own.id, effect.class)) { continue }
+                let all: Vec<Spotted> = texts.get_cloned(text_key(effect.shape, effect.class)) ?? []
+                let levels = r.levels.get_cloned(effect.shape) ?? 1
+                let made = r.paragraphs(steps, all, own, levels)
+                for i in 0..made.len() { if i == 0 { for one in made[i].effects { now.effects.push(one.clone()) } } else { later.push(made[i].clone()) } }
+            }
+        }
+        if !now.effects.is_empty() { out.push(move now) }
+        for one in move later { if !one.effects.is_empty() { out.push(move one) } }
+    }
+    out
+}
+
+/// What one layer moves. `own` is its timeline.
+fn layer_motion(d: slide_files.Deck, chain: slide_files.Chain, layer: slide_files.OpenPart, is_visible: bool, own: Timeline, left: u64) -> Timeline {
+    let root = slide_files.root_of(d.package.trees[layer.tree])
+    let r = LayerReader { fillers: std.BTreeMap.new(), levels: build_levels(root), done: std.BTreeSet.new(), left }
+    if slide_files.shape_tree(chain.slide_root(d)) is .Some(top) {
+        for shape in top.elements() {
+            let .Some(place) = slide_files.Placeholder.of(shape) else { continue }
+            for parent in chain.parents(d, place) {
+                if parent.tree != layer.tree { continue }
+                let .Some(id) = number_of_shape(d.at(parent)) else { continue }
+                if filler_of(shape) is .Some(filler) { r.fill(id, move filler) }
+            }
+        }
+    }
+    if is_visible {
+        let is_layout = if chain.layout is .Some(layout) { layout.tree == layer.tree } else { false }
+        if slide_files.shape_tree(root) is .Some(top) {
+            for shape in top.elements() {
+                if slide_files.Placeholder.of(shape).is_some() { continue }
+                if number_of_shape(shape) is .Some(id) { r.fill(id, Filler { id: outer_id(is_layout, id) }) }
+            }
+        }
+    }
+    let out = Timeline { steps: r.steps(own.steps), starts_itself: own.starts_itself }
+    for trigger in own.triggers {
+        let steps = r.steps(trigger.steps)
+        if steps.is_empty() { continue }
+        let size: u64 = 0
+        for step in steps { size += step.effects.len() }
+        let fillers: Vec<Filler> = r.fillers.get_cloned(trigger.cause.shape) ?? []
+        for i in 0..fillers.len() {
+            // The first copy is counted already.
+            if i > 0 { if r.left < size { break }; r.left -= size }
+            out.triggers.push(Trigger { cause: Cause { shape: fillers[i].id.clone(), bookmark: trigger.cause.bookmark.clone() }, steps: steps.clone() })
+        }
+    }
+    out
+}
+
+/// What the layout and the master of a slide move on it, before anything of its own.
+///
+/// Their own shapes move on every slide, and a placeholder moves the shape that fills it. For text that comes in by
+/// paragraph, the paragraphs of the prompt say how each level does so.
+pub fn inherited_timeline(d: slide_files.Deck, chain: slide_files.Chain) -> Timeline {
+    let out = Timeline {}
+    let layers = chain.layers()
+    let seen = chain.visible_layers(d)
+    let left = MAX_EFFECTS
+    let at = layers.len()
+    while at > 1 {
+        at -= 1
+        let own = Timeline.read(slide_files.root_of(d.package.trees[layers[at].tree]), chain.scheme)
+        if own.is_empty() { continue }
+        own.find_files(d.package, layers[at].part)
+        let next = layer_motion(d, chain, layers[at], at < seen, own, left)
+        left -= std.num.min(next.effects().len(), left)
+        out = Timeline.then(move out, move next)
+    }
+    count_pieces(mut out, chain.slide_root(d))
+    out
+}
+
+/// This one, and another after it.
+pub fn Timeline.then(move t: Timeline, move next: Timeline) -> Timeline {
+    let out: Timeline = move t
+    let from: u64 = 0
+    if out.steps.is_empty() { out.starts_itself = next.starts_itself } else if next.starts_itself && !next.steps.is_empty() {
+        // What starts by itself follows the last of what came before.
+        let last = out.steps.len() - 1
+        let end = out.steps[last].length()
+        for effect in next.steps[0].effects {
+            let own = effect.clone()
+            own.begin += end
+            out.steps[last].effects.push(move own)
+        }
+        from = 1
+    }
+    for i in from..next.steps.len() { out.steps.push(next.steps[i].clone()) }
+    for trigger in next.triggers { out.triggers.push(trigger.clone()) }
+    out
+}

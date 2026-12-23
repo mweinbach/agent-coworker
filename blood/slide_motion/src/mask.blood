@@ -1,0 +1,467 @@
+namespace slide_motion
+
+/// Pieces across and down for the effects that use a grid.
+const GRID_COLUMNS: u64 = 16
+const GRID_ROWS: u64 = 9
+const BARS: u64 = 24
+const BLINDS: u64 = 6
+
+/// Fixed orders that look random, the same on every frame. A test works them out again.
+const BAR_ORDER: [u8; 24] = [
+    10, 11, 5, 2, 23, 3, 9, 20, 17, 13, 0, 6, 21, 8, 22, 1, 4, 14, 7, 18, 15, 19, 16, 12,
+]
+
+const FIELD_ORDER: [u8; 144] = [
+    68, 97, 71, 10, 143, 11, 5, 2, 93, 72, 52, 69, 94, 62, 122, 74, 141, 118, 23, 101, 91, 137, 125, 76,
+    44, 64, 3, 66, 112, 9, 37, 58, 124, 56, 20, 61, 17, 13, 65, 115, 98, 79, 89, 73, 111, 136, 126, 88,
+    134, 82, 47, 59, 63, 57, 87, 132, 60, 0, 135, 110, 6, 81, 31, 90, 142, 100, 41, 51, 75, 40, 117, 36,
+    55, 113, 33, 120, 54, 99, 21, 38, 96, 35, 116, 138, 109, 140, 107, 8, 24, 70, 84, 105, 95, 80, 30, 127,
+    86, 32, 22, 104, 131, 128, 119, 102, 49, 29, 28, 139, 48, 34, 50, 46, 53, 45, 121, 103, 106, 1, 26, 4,
+    14, 39, 114, 85, 92, 129, 42, 7, 18, 83, 15, 133, 43, 67, 19, 16, 25, 78, 27, 108, 12, 77, 130, 123,
+]
+
+@derive(Copy, Eq, Show)
+pub enum Edge { Left, Right, Top, Bottom }
+
+pub fn Edge.opposite(e: Edge) -> Edge {
+    match e {
+        .Left => .Right
+        .Right => .Left
+        .Top => .Bottom
+        .Bottom => .Top
+    }
+}
+
+fn Edge.side(e: Edge) -> str {
+    match e {
+        .Left => "left"
+        .Right => "right"
+        .Top => "up"
+        .Bottom => "down"
+    }
+}
+
+/// The filters that PowerPoint knows, such as `wipe(left)`: how a shape or slide is uncovered bit by bit.
+@derive(Copy, Eq, Show)
+pub enum Filter {
+    Fade
+    /// Starts at one edge.
+    Wipe(Edge)
+    /// Two halves. `upright` ones are left and right of each other.
+    Barn { upright: bool, inward: bool }
+    Box { inward: bool }
+    Circle { inward: bool }
+    Diamond { inward: bool }
+    Plus { inward: bool }
+    Wheel(u8)
+    /// Against the clock.
+    WheelReverse(u8)
+    Wedge
+    Blinds { upright: bool }
+    Checkerboard { down: bool }
+    RandomBars { upright: bool }
+    Dissolve
+    /// Starts at a corner: right or left, bottom or top.
+    Strips { right: bool, bottom: bool }
+    /// Comes from behind an edge of its own place.
+    Slide(Edge)
+    /// Grows from an edge, or from the middle to both sides.
+    Stretch(Option<Edge>)
+}
+
+/// Keeps the points where `p.x * x + p.y * y <= limit`, all in shares of the whole.
+@derive(Copy, Eq, Show)
+pub struct Cut { pub x: f64 = 0.0, pub y: f64 = 0.0, pub limit: f64 = 0.0 }
+
+/// A part that can be seen, in shares of the whole.
+@derive(Copy, Eq, Show)
+pub enum Region {
+    /// All of it, at this opacity.
+    Whole(f64)
+    /// Everything up to a share of the way from an edge, with a soft end.
+    Soft(Edge, f64)
+    Rect(drawing.Rect)
+    Ellipse(drawing.Rect)
+    /// All but an ellipse.
+    AroundEllipse(drawing.Rect)
+    /// The part of a rectangle that is inside of the first `count` cuts.
+    Cut { rect: drawing.Rect, cuts: [Cut; 4], count: u64 }
+}
+
+const NO_CUTS: [Cut; 4] = [Cut { x: 0.0, y: 0.0, limit: 0.0 }; 4]
+const ALL_OF_IT: drawing.Rect = drawing.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+
+fn one_cut(rect: drawing.Rect, cut: Cut) -> Region {
+    let cuts: [Cut; 4] = NO_CUTS
+    cuts[0] = cut
+    .Cut { rect, cuts, count: 1 }
+}
+
+/// The same part with left and right swapped. Only slices of a pie need it.
+fn Region.mirrored(r: Region) -> Region {
+    let .Cut { rect, cuts, count } = r else { return r }
+    let turned: [Cut; 4] = NO_CUTS
+    for i in 0..count { turned[i] = Cut { x: -cuts[i].x, y: cuts[i].y, limit: cuts[i].limit - cuts[i].x } }
+    .Cut { rect: drawing.Rect.new(1.0 - rect.x - rect.w, rect.y, rect.w, rect.h), cuts: turned, count }
+}
+
+fn is_inside(r: drawing.Rect, x: f64, y: f64) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+
+fn is_inside_ellipse(r: drawing.Rect, x: f64, y: f64) -> bool {
+    let w = r.w / 2.0
+    let h = r.h / 2.0
+    if !(w > 0.0 && h > 0.0) { return false }
+    let across = (x - r.x - w) / w
+    let down = (y - r.y - h) / h
+    across * across + down * down <= 1.0
+}
+
+/// Whether a point can be seen. Soft edges count as seen from their middle.
+pub fn Region.contains(r: Region, x: f64, y: f64) -> bool {
+    match r {
+        .Whole(opacity) => opacity > 0.0
+        .Soft(edge, share) => {
+            match edge {
+                .Left => x < share
+                .Right => 1.0 - x < share
+                .Top => y < share
+                .Bottom => 1.0 - y < share
+            }
+        }
+        .Rect(own) => is_inside(own, x, y)
+        .Ellipse(own) => is_inside_ellipse(own, x, y)
+        .AroundEllipse(own) => !is_inside_ellipse(own, x, y)
+        .Cut { rect, cuts, count } => {
+            if !is_inside(rect, x, y) { return false }
+            for i in 0..count { if x * cuts[i].x + y * cuts[i].y > cuts[i].limit { return false } }
+            true
+        }
+    }
+}
+
+fn in_the_middle(w: f64, h: f64) -> drawing.Rect { drawing.Rect.new((1.0 - w) / 2.0, (1.0 - h) / 2.0, w, h) }
+
+fn push_rect(mut out: Vec<Region>, x: f64, y: f64, w: f64, h: f64) {
+    if w > 0.0 && h > 0.0 { out.push(.Rect(drawing.Rect.new(x, y, w, h))) }
+}
+
+/// The side of a slice at a share of a full turn, clockwise from the top.
+fn slice_side(turn: f64, sign: f64) -> Cut {
+    let angle = turn * std.f64.TAU
+    let x = -std.f64.cos(angle) * sign
+    let y = -std.f64.sin(angle) * sign
+    Cut { x, y, limit: (x + y) / 2.0 }
+}
+
+/// A slice of a pie with its tip in the middle. Shares of a full turn, clockwise from the top.
+fn push_slices(mut out: Vec<Region>, start: f64, sweep: f64) {
+    let from = start
+    let left = std.f64.min(sweep, 1.0)
+    while left > 0.0001 {
+        // Two cuts can only bound up to half a turn.
+        let size = std.f64.min(left, 0.5)
+        let cuts: [Cut; 4] = NO_CUTS
+        cuts[0] = slice_side(from, 1.0)
+        cuts[1] = slice_side(from + size, -1.0)
+        out.push(.Cut { rect: ALL_OF_IT, cuts, count: 2 })
+        from += size
+        left -= size
+    }
+}
+
+/// The four corners around a diamond in the middle.
+fn push_around_diamond(mut out: Vec<Region>, size: f64) {
+    for row in 0..2 {
+        for column in 0..2 {
+            let x: f64 = if column == 0 { -1.0 } else { 1.0 }
+            let y: f64 = if row == 0 { -1.0 } else { 1.0 }
+            let corner = drawing.Rect.new(std.f64.max(x, 0.0) / 2.0, std.f64.max(y, 0.0) / 2.0, 0.5, 0.5)
+            out.push(one_cut(corner, Cut { x: -x, y: -y, limit: -(x + y) / 2.0 - size }))
+        }
+    }
+}
+
+/// Reads a filter such as `barn(inVertical)`. Several can be listed; the first counts.
+pub fn Filter.read(raw: str) -> Option<Filter> {
+    let end = raw.find_byte_from(0) { b => b == ';' } ?? raw.len()
+    let source: view str = raw[..end].trim_view()
+    let open = source.find_byte_from(0) { b => b == '(' } ?? source.len()
+    let name = lower(source[..open].trim_view())
+    let detail = ""
+    if open < source.len() {
+        let rest: view str = source[open + 1..].trim_view()
+        if !rest.ends_with(")") { return .None }
+        detail = rest[..rest.len() - 1].trim()
+    }
+    let small = lower(detail)
+    let inward = small == "in"
+    let upright = small == "vertical"
+    let edge = edge_named(small)
+    if name == "fade" { return .Some(.Fade) }
+    if name == "wipe" { return .Some(.Wipe(edge ?? .Left)) }
+    if name == "slide" { return .Some(.Slide(edge ?? .Left)) }
+    if name == "stretch" { return .Some(.Stretch(edge)) }
+    if name == "barn" { return .Some(.Barn { upright: detail.ends_with("Vertical"), inward: detail.starts_with("in") }) }
+    if name == "box" { return .Some(.Box(inward)) }
+    if name == "circle" { return .Some(.Circle(inward)) }
+    if name == "diamond" { return .Some(.Diamond(inward)) }
+    if name == "plus" { return .Some(.Plus(inward)) }
+    if name == "wheel" { return .Some(.Wheel(spokes_in(detail))) }
+    if name == "wheelreverse" { return .Some(.WheelReverse(spokes_in(detail))) }
+    if name == "wedge" { return .Some(.Wedge) }
+    if name == "blinds" { return .Some(.Blinds(upright)) }
+    if name == "checkerboard" { return .Some(.Checkerboard(small == "down")) }
+    if name == "randombar" { return .Some(.RandomBars(upright)) }
+    if name == "dissolve" || name == "pixelate" { return .Some(.Dissolve) }
+    // The direction names where it goes, so it starts across from there.
+    if name == "strips" { return .Some(.Strips { right: detail.ends_with("Left"), bottom: detail.starts_with("up") }) }
+    .None
+}
+
+fn edge_named(name: str) -> Option<Edge> {
+    if name == "left" || name == "fromleft" { return .Some(.Left) }
+    if name == "right" || name == "fromright" { return .Some(.Right) }
+    if name == "up" || name == "fromtop" { return .Some(.Top) }
+    if name == "down" || name == "frombottom" { return .Some(.Bottom) }
+    .None
+}
+
+/// From 1 to 8 spokes. What isn't a number that fits into a byte counts as 1.
+fn spokes_in(detail: str) -> u8 {
+    let count = whole_in(detail) ?? 1
+    if count > 255 { 1 } else { std.num.clamp(count, 1, 8).to_u8() }
+}
+
+fn way_of(inward: bool) -> str { if inward { "in" } else { "out" } }
+fn lie_of(upright: bool) -> str { if upright { "vertical" } else { "horizontal" } }
+
+pub fn Filter.write(f: Filter) -> str {
+    match f {
+        .Fade => "fade"
+        .Wipe(edge) => "wipe(${edge.side()})"
+        .Slide(edge) => {
+            match edge {
+                .Left => "slide(fromLeft)"
+                .Right => "slide(fromRight)"
+                .Top => "slide(fromTop)"
+                .Bottom => "slide(fromBottom)"
+            }
+        }
+        .Stretch(edge) => match edge { .Some(own) => "stretch(${own.side()})", .None => "stretch(across)" }
+        .Barn { upright, inward } => "barn(${way_of(inward)}${if upright { "Vertical" } else { "Horizontal" }})"
+        .Box(inward) => "box(${way_of(inward)})"
+        .Circle(inward) => "circle(${way_of(inward)})"
+        .Diamond(inward) => "diamond(${way_of(inward)})"
+        .Plus(inward) => "plus(${way_of(inward)})"
+        .Wheel(spokes) => "wheel($spokes)"
+        .WheelReverse(spokes) => "wheelReverse($spokes)"
+        .Wedge => "wedge"
+        .Blinds(upright) => "blinds(${lie_of(upright)})"
+        .Checkerboard(down) => if down { "checkerboard(down)" } else { "checkerboard(across)" }
+        .RandomBars(upright) => "randombar(${lie_of(upright)})"
+        .Dissolve => "dissolve"
+        .Strips { right, bottom } => "strips(${if bottom { "up" } else { "down" }}${if right { "Left" } else { "Right" }})"
+    }
+}
+
+/// Which way an effect goes: more and more can be seen, or what could be seen is taken away.
+@derive(Copy, Eq, Show)
+pub enum Uncovering { Opens, Closes }
+
+/// What can be seen when `share` of the effect is over.
+pub fn Filter.regions(f: Filter, share: f64, way: Uncovering) -> Vec<Region> {
+    let out: Vec<Region> = []
+    f.push_regions(mut out, share, way)
+    out
+}
+
+/// The same as [[Filter.regions]], at the end of a list.
+fn Filter.push_regions(f: Filter, mut out: Vec<Region>, raw: f64, way: Uncovering) {
+    let share = between(raw, 0.0, 1.0)
+    let is_opening = way == .Opens
+    if share >= 1.0 {
+        if is_opening { out.push(.Whole(1.0)) }
+        return
+    }
+    if share <= 0.0 {
+        if !is_opening { out.push(.Whole(1.0)) }
+        return
+    }
+    if is_opening { return f.push_shown(mut out, share) }
+    let left = 1.0 - share
+    match f {
+        .Wipe(edge) => Filter.Wipe(edge.opposite()).push_shown(mut out, left)
+        .Barn { upright, inward } => Filter.Barn { upright, inward: !inward }.push_shown(mut out, left)
+        .Box(inward) => Filter.Box(!inward).push_shown(mut out, left)
+        .Circle(inward) => Filter.Circle(!inward).push_shown(mut out, left)
+        .Diamond(inward) => Filter.Diamond(!inward).push_shown(mut out, left)
+        .Plus(inward) => Filter.Plus(!inward).push_shown(mut out, left)
+        .Strips { right, bottom } => Filter.Strips { right: !right, bottom: !bottom }.push_shown(mut out, left)
+        .Wheel(spokes) => push_wheel(mut out, spokes, share, left)
+        .WheelReverse(spokes) => {
+            let from = out.len()
+            push_wheel(mut out, spokes, share, left)
+            for i in from..out.len() { out[i] = out[i].mirrored() }
+        }
+        .Wedge => push_slices(mut out, share / 2.0, left)
+        _ => f.push_shown(mut out, left)
+    }
+}
+
+/// A slice between every two spokes, from one share of the room between them for another share of it.
+fn push_wheel(mut out: Vec<Region>, spokes: u8, from: f64, size: f64) {
+    let each = 1.0 / spokes.to_f64()
+    for n in 0..spokes { push_slices(mut out, each * (n.to_f64() + from), each * size) }
+}
+
+/// Where a filter puts a shape: how far from its place, in shares of its size, and how large.
+@derive(Copy, Eq, Show)
+struct Shove { shift: drawing.Point = drawing.Point { x: 0.0, y: 0.0 }, scale: drawing.Point = drawing.Point { x: 1.0, y: 1.0 } }
+
+/// Where a shape is while `shown` of it can be seen.
+fn Filter.place(f: Filter, shown: f64) -> Shove {
+    let left = 1.0 - between(shown, 0.0, 1.0)
+    let own = Shove {}
+    match f {
+        .Slide(edge) => {
+            own.shift = match edge {
+                .Left => drawing.Point.at(-left, 0.0)
+                .Right => drawing.Point.at(left, 0.0)
+                .Top => drawing.Point.at(0.0, -left)
+                .Bottom => drawing.Point.at(0.0, left)
+            }
+        }
+        .Stretch(from) => {
+            let .Some(edge) = from else {
+                own.scale.x = 1.0 - left
+                return own
+            }
+            if edge == .Left || edge == .Right {
+                own.scale.x = 1.0 - left
+                own.shift.x = if edge == .Left { -left / 2.0 } else { left / 2.0 }
+            } else {
+                own.scale.y = 1.0 - left
+                own.shift.y = if edge == .Top { -left / 2.0 } else { left / 2.0 }
+            }
+        }
+        _ => {}
+    }
+    own
+}
+
+/// How many pieces of `count` are there after a share of the time.
+fn pieces(share: f64, count: u64) -> u64 { std.num.min(std.f64.ceil(share * count.to_f64()).to_u64(), count) }
+
+const SQRT_2: f64 = 1.4142135623730951
+
+fn Filter.push_shown(f: Filter, mut out: Vec<Region>, share: f64) {
+    let left = 1.0 - share
+    let half = share / 2.0
+    match f {
+        .Fade => out.push(.Whole(share))
+        .Wipe(edge) => out.push(.Soft(edge, share))
+        .Barn { upright, inward } => {
+            if inward && upright {
+                push_rect(mut out, 0.0, 0.0, half, 1.0)
+                push_rect(mut out, 1.0 - half, 0.0, half, 1.0)
+            } else if inward {
+                push_rect(mut out, 0.0, 0.0, 1.0, half)
+                push_rect(mut out, 0.0, 1.0 - half, 1.0, half)
+            } else if upright { push_rect(mut out, left / 2.0, 0.0, share, 1.0) } else { push_rect(mut out, 0.0, left / 2.0, 1.0, share) }
+        }
+        .Box(inward) => {
+            if !inward { return push_rect(mut out, left / 2.0, left / 2.0, share, share) }
+            push_rect(mut out, 0.0, 0.0, 1.0, half)
+            push_rect(mut out, 0.0, 1.0 - half, 1.0, half)
+            push_rect(mut out, 0.0, half, half, left)
+            push_rect(mut out, 1.0 - half, half, half, left)
+        }
+        // The ellipse has to reach the corners in the end.
+        .Circle(inward) => {
+            let size = (if inward { left } else { share }) * SQRT_2
+            out.push(if inward { .AroundEllipse(in_the_middle(size, size)) } else { .Ellipse(in_the_middle(size, size)) })
+        }
+        .Diamond(inward) => {
+            if inward { return push_around_diamond(mut out, left) }
+            out.push(.Cut {
+                rect: ALL_OF_IT,
+                cuts: [
+                    Cut { x: 1.0, y: 1.0, limit: 1.0 + share }, Cut { x: 1.0, y: -1.0, limit: share },
+                    Cut { x: -1.0, y: 1.0, limit: share }, Cut { x: -1.0, y: -1.0, limit: share - 1.0 },
+                ],
+                count: 4,
+            })
+        }
+        .Plus(inward) => {
+            if inward {
+                push_rect(mut out, 0.0, 0.0, half, half)
+                push_rect(mut out, 0.0, 1.0 - half, half, half)
+                push_rect(mut out, 1.0 - half, 0.0, half, half)
+                push_rect(mut out, 1.0 - half, 1.0 - half, half, half)
+            } else {
+                push_rect(mut out, left / 2.0, 0.0, share, 1.0)
+                push_rect(mut out, 0.0, left / 2.0, left / 2.0, share)
+                push_rect(mut out, 1.0 - left / 2.0, left / 2.0, left / 2.0, share)
+            }
+        }
+        .Wheel(spokes) => push_wheel(mut out, spokes, 0.0, share)
+        .WheelReverse(spokes) => {
+            let from = out.len()
+            push_wheel(mut out, spokes, 0.0, share)
+            for i in from..out.len() { out[i] = out[i].mirrored() }
+        }
+        .Wedge => push_slices(mut out, 1.0 - half, share)
+        .Blinds(upright) => {
+            let each = 1.0 / BLINDS.to_f64()
+            for n in 0..BLINDS { push_bar(mut out, upright, n.to_f64() * each, each * share) }
+        }
+        .Checkerboard(down) => push_checkerboard(mut out, down, share)
+        .RandomBars(upright) => {
+            let each = 1.0 / BARS.to_f64()
+            for i in 0..pieces(share, BARS) { push_bar(mut out, upright, BAR_ORDER[i].to_f64() * each, each) }
+        }
+        .Dissolve => {
+            let w = 1.0 / GRID_COLUMNS.to_f64()
+            let h = 1.0 / GRID_ROWS.to_f64()
+            for i in 0..pieces(share, GRID_COLUMNS * GRID_ROWS) {
+                let n = FIELD_ORDER[i].to_u64()
+                push_rect(mut out, (n % GRID_COLUMNS).to_f64() * w, (n / GRID_COLUMNS).to_f64() * h, w, h)
+            }
+        }
+        // The part that is still behind the edge can't be seen.
+        .Slide(edge) => {
+            match edge {
+                .Left => push_rect(mut out, left, 0.0, share, 1.0)
+                .Right => push_rect(mut out, 0.0, 0.0, share, 1.0)
+                .Top => push_rect(mut out, 0.0, left, 1.0, share)
+                .Bottom => push_rect(mut out, 0.0, 0.0, 1.0, share)
+            }
+        }
+        .Stretch(_) => out.push(.Whole(1.0))
+        .Strips { right, bottom } => {
+            let x: f64 = if right { -1.0 } else { 1.0 }
+            let y: f64 = if bottom { -1.0 } else { 1.0 }
+            out.push(one_cut(ALL_OF_IT, Cut { x, y, limit: std.f64.min(x, 0.0) + std.f64.min(y, 0.0) + share * 2.0 }))
+        }
+    }
+}
+
+/// A bar over the whole height or width.
+fn push_bar(mut out: Vec<Region>, upright: bool, at: f64, size: f64) {
+    if upright { push_rect(mut out, at, 0.0, size, 1.0) } else { push_rect(mut out, 0.0, at, 1.0, size) }
+}
+
+fn push_checkerboard(mut out: Vec<Region>, down: bool, share: f64) {
+    let w: f64 = 1.0 / 8.0
+    let h: f64 = 1.0 / 6.0
+    for row in 0..6 {
+        for column in 0..8 {
+            // Every other field starts when the first ones are full.
+            let late: f64 = if (row + column) % 2 == 1 { 1.0 } else { 0.0 }
+            let own = between(share * 2.0 - late, 0.0, 1.0)
+            let x = column.to_f64() * w
+            let y = row.to_f64() * h
+            if down { push_rect(mut out, x, y, w, h * own) } else { push_rect(mut out, x, y, w * own, h) }
+        }
+    }
+}

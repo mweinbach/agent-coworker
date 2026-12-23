@@ -1,0 +1,452 @@
+namespace slide_motion
+
+const BASE: drawing.Rect = drawing.Rect { x: 0.4, y: 0.4, w: 0.2, h: 0.2 }
+const RED: str = "<a:srgbClr val=\"FF0000\"/>"
+
+/// A slide with one shape, number 4, and more after its content.
+fn small_slide(more: str) -> str {
+    "<p:sld ${slide_files.XMLNS}><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id=\"4\" name=\"Box\"/></p:nvSpPr><p:spPr/><p:txBody><a:p><a:r><a:t>One</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr/>$more</p:sld>"
+}
+
+fn slide_tree(source: str) -> office_files.Xml fails { office_files.Error } { office_files.Xml.parse(source.clone(), .Slide)? }
+
+fn timeline_in(tree: office_files.Xml) -> Timeline {
+    Timeline.read(slide_files.root_of(tree), slide_files.Scheme.new(slide_files.Theme.plain(), .None))
+}
+
+/// The usual form of an effect. Its class is its own, unless it leaves.
+fn wish_for(name: str, class: Option<Class>) -> Wish {
+    let kind = EffectKind.find(name, class) ?? effect_kinds()[0].clone()
+    let out = Wish.new(kind, class ?? kind.class)
+    if kind.needs_color { out.color = .Some(RED.clone()) }
+    if kind.name == "custom_path" { out.path = .Some("M 0 0 L 0.1 0.2 E") }
+    out
+}
+
+/// One effect on the shape of [[small_slide]] that is still to be put into the slide.
+@derive(Eq)
+struct Planned { wish: Wish, start: Start = .Click, delay: f64 = 0.0, part: Part = .Whole }
+
+fn planned(name: str, start: Start) -> Planned { Planned { wish: wish_for(name, .None), start } }
+
+fn Planned.entry(p: Planned, mut tree: office_files.Xml) -> Entry fails { office_files.Error } {
+    Entry { start: p.start, delay: p.delay, length: p.wish.seconds, node: new_effect(mut tree, p.wish, "4", p.part, .Some(0))? }
+}
+
+fn slide_with(all: Vec<Planned>) -> office_files.Xml fails { office_files.Error } {
+    let tree = slide_tree(small_slide(""))?
+    let entries: Vec<Entry> = []
+    for one in all { entries.push(one.entry(mut tree)?) }
+    put_entries(mut tree, .None, entries)?
+    tree
+}
+
+/// The pose of the whole shape 4, or of a part of it.
+fn pose_at(timeline: Timeline, playing: Playing, now: f64) -> Pose { part_at(timeline, playing, .Whole, now) }
+
+fn part_at(timeline: Timeline, playing: Playing, part: Part, now: f64) -> Pose {
+    playing.pose(timeline, Cues.of(timeline).part(timeline, "4", part), BASE, now)
+}
+
+fn is_close(a: f64, b: f64, slack: f64) -> bool { std.f64.abs(a - b) < slack }
+
+/// The same random numbers in every run, each below what is asked for.
+@derive(Copy)
+struct Dice { seed: u64 }
+
+@overflow(wrap)
+fn Dice.below(mut d: Dice, below: u64) -> u64 {
+    d.seed = d.seed * 6364136223846793005 + 1442695040888963407
+    (d.seed >> 33) % below
+}
+
+const BAD_WORDS: [str; 10] = ["-1", "indefinite", "1e99", "NaN", "", "99999999999999", "#ppt_x/0", "remove", "M E", "-2147483648"]
+
+/// XML with other values between some of its quotes, so that most of it stays readable.
+fn damaged(good: str, most: u64, mut dice: Dice) -> str {
+    let parts = good.split("\"")
+    for _ in 0..dice.below(most) {
+        let at = dice.below(parts.len() / 2) * 2 + 1
+        if at < parts.len() && !parts[at - 1].contains("xmlns") { parts[at] = BAD_WORDS[dice.below(BAD_WORDS.len())].clone() }
+    }
+    std.text.join(parts, "\"")
+}
+
+/// What is wrong with how an effect starts, goes on and ends.
+fn faults_of(wish: Wish, timeline: Timeline) -> Vec<str> {
+    let out: Vec<str> = []
+    let effects = timeline.effects()
+    let .Some(place) = effects.get_cloned(0) else { return ["it is gone"] }
+    let .Some(effect) = timeline.effect(place) else { return ["it is gone"] }
+    if effect.known() != .Some(KnownEffect { kind: wish.kind.clone(), direction: wish.direction.clone() }) { out.push("it is another one") }
+    if effect.class != wish.class { out.push("its class is ${effect.class}") }
+    let seconds = wish.kind.duration
+    if !is_close(effect.pace.length(), seconds, 0.03) { out.push("it takes ${effect.pace.length()}") }
+
+    let before = pose_at(timeline, Playing.new(), 0.0)
+    if before.is_visible == (wish.class == .Entrance) { out.push("it starts wrong") }
+    let playing = Playing.new()
+    let _ = playing.next(timeline, 10.0)
+    let end = pose_at(timeline, playing, 10.0 + seconds + 0.1)
+    if end.is_visible == (wish.class == .Exit) { out.push("it ends wrong") }
+    if wish.class == .Entrance {
+        let is_home = is_close(end.shift.x, 0.0, 0.001) && is_close(end.shift.y, 0.0, 0.001) && is_close(end.scale.x, 1.0, 0.001) && is_close(end.scale.y, 1.0, 0.001)
+        if !is_home || !is_close(end.turn, 0.0, 0.001) || !is_close(end.opacity, 1.0, 0.001) || end.is_cut { out.push("it does not end where the shape is") }
+    }
+    // On the way something is different from both ends.
+    if seconds > 0.01 && wish.kind.name != "underline" && wish.kind.name != "bold_reveal" {
+        let share = if wish.kind.name == "bold_flash" { 0.55 } else { 0.4 }
+        let middle = pose_at(timeline, playing, 10.0 + seconds * share)
+        if middle == end && wish.class != .Exit { out.push("it is there at once") }
+        if middle == before { out.push("it does nothing") }
+    }
+    out
+}
+
+test "each effect reads back as itself and ends where it should" {
+    let wrong: Vec<str> = []
+    for kind in effect_kinds() {
+        let classes: Vec<Class> = [kind.class]
+        if kind.leaves { classes.push(.Exit) }
+        for class in classes {
+            for direction in kind.directions() {
+                let wish = wish_for(kind.name, .Some(class))
+                wish.direction = direction.name.clone()
+                let tree = slide_with([Planned { wish: wish.clone() }])?
+                for fault in faults_of(wish, timeline_in(tree)) { wrong.push("${kind.name} $class ${direction.name}: $fault") }
+            }
+        }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+test "flying in starts outside of the slide" {
+    let fly = planned("fly", .Click)
+    fly.wish.direction = "from_left"
+    let timeline = timeline_in(slide_with([fly])?)
+    let playing = Playing.new()
+    let _ = playing.next(timeline, 0.0)
+    // The middle of the shape is half its width left of the edge.
+    assert is_close(pose_at(timeline, playing, 0.0).shift.x, -0.6, 0.0001)
+    assert is_close(pose_at(timeline, playing, 0.25).shift.x, -0.3, 0.0001)
+}
+
+test "effects wait for each other, and taking them apart changes nothing" {
+    let spin = planned("spin", .With)
+    spin.delay = 0.25
+    let late = planned("fade", .After)
+    late.delay = 1.0
+    let tree = slide_with([planned("fade", .Click), spin, late, planned("fade", .Click)])?
+    let timeline = timeline_in(tree)
+    let begins = ""
+    for step in timeline.steps {
+        for effect in step.effects { begins.push("${effect.begin} ") }
+        begins.push("| ")
+    }
+    assert begins == "0.0 0.25 3.25 | 0.0 | "
+    assert !timeline.starts_itself
+
+    let before = tree.write()?
+    let flat = timeline.entries(tree, .None)?
+    put_entries(mut tree, .None, flat)?
+    assert tree.write()? == before
+    let count: u64 = 0
+    for node in tree.find_all(tree.root(), "cTn") {
+        count += 1
+        assert tree.attr(node, "id") == .Some("$count")
+    }
+    assert count > 10
+}
+
+test "a first effect that follows starts with the slide" {
+    let tree = slide_with([planned("fade", .After)])?
+    let timeline = timeline_in(tree)
+    assert timeline.starts_itself
+    let .Some(sequence) = sequence_of(tree, .None) else { fail bad("no sequence") }
+    let number = tree.attr(sequence, "id") ?? "none"
+    assert tree.write()?.contains("<p:cond evt=\"onBegin\" delay=\"0\"><p:tn val=\"$number\"/>")
+    // Back does not undo what the slide did by itself.
+    let playing = Playing.new()
+    let _ = playing.next(timeline, 0.0)
+    assert !playing.back(timeline)
+}
+
+test "a click hurries and back undoes" {
+    let timeline = timeline_in(slide_with([planned("fly", .Click), planned("spin", .Click)])?)
+    let playing = Playing.new()
+    let _ = playing.next(timeline, 0.0)
+    assert playing.ends() > 0.1
+    let _ = playing.next(timeline, 0.1)
+    let pose = pose_at(timeline, playing, 0.1)
+    assert std.f64.abs(pose.shift.x) + std.f64.abs(pose.shift.y) < 0.0001
+    assert playing.next(timeline, 0.2).is_none()
+    assert is_close(pose_at(timeline, playing, 1.1).turn, 180.0, 0.5)
+    assert playing.back(timeline)
+    assert pose_at(timeline, playing, 1.1).turn == 0.0
+    assert playing.back(timeline)
+    assert !pose_at(timeline, playing, 1.1).is_visible
+    assert !playing.back(timeline)
+    // Reduced motion jumps to the end.
+    let still = Playing.new()
+    still.is_still = true
+    let _ = still.next(timeline, 5.0)
+    assert !still.is_moving(5.0)
+    assert std.f64.abs(pose_at(timeline, still, 5.0).shift.y) < 0.0001
+}
+
+test "paragraphs come one by one" {
+    let body = planned("fade", .Click)
+    body.part = .Body
+    let first = planned("fade", .With)
+    first.part = .Paragraphs(0, 0)
+    let second = planned("fade", .Click)
+    second.part = .Paragraphs(1, 1)
+    let tree = slide_with([body, first, second])?
+    let timeline = timeline_in(tree)
+    assert timeline.rows().len() == 1
+    assert tree.write()?.contains("<p:bldP spid=\"4\" grpId=\"0\" build=\"p\" animBg=\"1\"/>")
+    let playing = Playing.new()
+    let _ = playing.next(timeline, 0.0)
+    assert part_at(timeline, playing, .Paragraphs(0, 0), 2.0).is_visible
+    assert !part_at(timeline, playing, .Paragraphs(1, 1), 2.0).is_visible
+    assert part_at(timeline, playing, .Paragraphs(2, 2), 2.0).is_visible
+}
+
+/// A slide whose shape spins, with one more setting on the effect.
+fn spinning(name: str, value: str) -> Timeline fails { office_files.Error } {
+    let tree = slide_with([planned("spin", .Click)])?
+    for node in tree.find_all(tree.root(), "cTn") { if tree.has_attr(node, "presetID") { tree.set_attr(node, name, value) } }
+    timeline_in(tree)
+}
+
+test "effects rewind, or go on without an end" {
+    let rewinds = spinning("fill", "remove")?
+    let playing = Playing.new()
+    let _ = playing.next(rewinds, 0.0)
+    assert pose_at(rewinds, playing, 1.0).turn > 100.0
+    assert pose_at(rewinds, playing, 3.0).turn == 0.0
+
+    let endless = spinning("repeatCount", "indefinite")?
+    let again = Playing.new()
+    let _ = again.next(endless, 0.0)
+    assert again.is_moving(500.0)
+    assert again.ends() < 500.0
+    assert is_close(pose_at(endless, again, 101.0).turn, 180.0, 1.0)
+}
+
+test "stretching keeps the proportions" {
+    let tree = slide_with([planned("teeter", .Click)])?
+    for own in timeline_in(tree).entries(tree, .None)? { own.stretch(mut tree, 1.0, 3.0) }
+    let timeline = timeline_in(tree)
+    let .Some(effect) = timeline.effect(timeline.effects()[0]) else { fail bad("the effect is gone") }
+    assert is_close(effect.pace.length(), 3.0, 0.01)
+}
+
+/// A main sequence with an effect that has no name here, and a click on shape 7 that pauses its video.
+const UNKNOWN_TIMING: str = "<p:timing><p:tnLst><p:par><p:cTn id=\"1\" nodeType=\"tmRoot\"><p:childTnLst><p:seq><p:cTn id=\"2\" nodeType=\"mainSeq\"><p:childTnLst><p:par><p:cTn id=\"3\" fill=\"hold\"><p:stCondLst><p:cond delay=\"indefinite\"/></p:stCondLst><p:childTnLst><p:par><p:cTn id=\"4\" fill=\"hold\"><p:stCondLst><p:cond delay=\"0\"/></p:stCondLst><p:childTnLst><p:par><p:cTn id=\"5\" presetID=\"999\" presetClass=\"entr\" nodeType=\"clickEffect\"><p:stCondLst><p:cond delay=\"500\"/></p:stCondLst><p:childTnLst><p:set><p:cBhvr><p:cTn id=\"6\" dur=\"1\"/><p:tgtEl><p:spTgt spid=\"4\"/></p:tgtEl><p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val=\"visible\"/></p:to></p:set><p:animEffect transition=\"in\" filter=\"swirl(in)\"><p:cBhvr><p:cTn id=\"7\" dur=\"1000\"/><p:tgtEl><p:spTgt spid=\"4\"/></p:tgtEl></p:cBhvr></p:animEffect></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:seq><p:seq><p:cTn id=\"8\" nodeType=\"interactiveSeq\"><p:stCondLst><p:cond evt=\"onClick\" delay=\"0\"><p:tgtEl><p:spTgt spid=\"7\"/></p:tgtEl></p:cond></p:stCondLst><p:childTnLst><p:par><p:cTn id=\"9\"><p:childTnLst><p:par><p:cTn id=\"10\"><p:childTnLst><p:par><p:cTn id=\"11\" presetClass=\"mediacall\" presetID=\"2\" nodeType=\"clickEffect\"><p:childTnLst><p:cmd type=\"call\" cmd=\"togglePause\"><p:cBhvr><p:cTn id=\"12\" dur=\"1\"/><p:tgtEl><p:spTgt spid=\"7\"/></p:tgtEl></p:cBhvr></p:cmd></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"
+
+test "unknown effects still do what their steps say" {
+    let timeline = timeline_in(slide_tree(small_slide(UNKNOWN_TIMING))?)
+    let playing = Playing.new()
+    let .Some(first) = playing.next(timeline, 0.0) else { fail bad("no step") }
+    let .Some(step) = timeline.step(first) else { fail bad("no step") }
+    assert step.length() == 1.5
+    assert !pose_at(timeline, playing, 0.2).is_visible
+    let half = pose_at(timeline, playing, 1.0)
+    assert half.is_visible && is_close(half.opacity, 0.5, 0.001)
+    let .Some(second) = playing.trigger(timeline, Cause.click("7"), 1.0) else { fail bad("no trigger") }
+    let .Some(effect) = timeline.effect(EffectPlace { step: second, effect: 0 }) else { fail bad("no effect") }
+    assert effect.command == .Some(.Toggle)
+    assert playing.trigger(timeline, Cause.click("4"), 1.0).is_none()
+}
+
+/// The names of what is directly in a slide.
+fn root_names(tree: office_files.Xml) -> str {
+    let out: Vec<str> = []
+    for child in tree.elements(tree.root()) { out.push(tree.local(child).to_owned()) }
+    std.text.join(out, " ")
+}
+
+test "transitions read back as written" {
+    let wrong: Vec<str> = []
+    for own in transitions() {
+        let directions: Vec<str> = [""]
+        if !own.directions.is_empty() { directions = own.directions.clone() }
+        for direction in directions {
+            let tree = slide_tree(small_slide("<p:timing/>"))?
+            let new = NewTransition {
+                kind: .Some(TransitionChoice { name: own.name.clone(), direction: direction.clone() }),
+                duration: .Some(1.25), on_click: .Some(false), after: .Some(.After(4.0)),
+            }
+            new.write(mut tree)?
+            let what = "${own.name} $direction"
+            let .Some(found) = Transition.read(slide_files.root_of(tree)) else { wrong.push("$what is gone"); continue }
+            if found.name != own.name || (found.direction ?? "") != direction { wrong.push("$what became ${found.name} ${found.direction ?? ""}") }
+            if found.on_click || found.after != .Some(4.0) { wrong.push("$what goes on in another way") }
+            if own.name != "none" && own.name != "cut" && found.duration != 1.25 { wrong.push("$what takes ${found.duration}") }
+            let order = root_names(tree)
+            if !order.starts_with("cSld clrMapOvr ") || !order.ends_with(" timing") { wrong.push("$what: $order") }
+        }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+test "damaged transitions never break" {
+    let dice = Dice { seed: 3 }
+    let all = transitions()
+    let found: u64 = 0
+    for _ in 0..600 {
+        let own = all[dice.below(all.len())]
+        let tree = slide_tree(small_slide(""))?
+        let direction = if own.directions.is_empty() { "" } else { own.directions[0].clone() }
+        let new = NewTransition { kind: .Some(TransitionChoice { name: own.name.clone(), direction }), after: .Some(.After(2.0)) }
+        new.write(mut tree)?
+        let bad = slide_tree(damaged(tree.write()?, 8, mut dice)) catch { office_files.Error { .. } => continue }
+        let .Some(read) = Transition.read(slide_files.root_of(bad)) else { continue }
+        found += 1
+        assert read.duration >= 0.0 && read.duration <= 3600.0
+        if read.after is .Some(seconds) { assert seconds >= 0.0 && seconds <= 3600.0 }
+        if read.kind is .Some(.Shade(shade)) { assert std.i64.abs(shade.way.x) <= 1 && std.i64.abs(shade.way.y) <= 1 }
+    }
+    assert found > 300
+}
+
+test "sounds of effects and transitions read back, also when they are damaged" {
+    let bell = NewSound.Play { link: "rId7", name: "a \"bell\".wav" }
+    let tree = slide_tree(small_slide(""))?
+    let entry = planned("fade", .Click).entry(mut tree)?
+    entry.set_sound(mut tree, bell)?
+    put_entries(mut tree, .None, [entry])?
+    let new = NewTransition { sound: .Some(bell.clone()) }
+    new.write(mut tree)?
+    let whole = timeline_in(tree)
+    let .Some(effect) = whole.effect(whole.effects()[0]) else { fail bad("the effect is gone") }
+    let .Some(transition) = Transition.read(slide_files.root_of(tree)) else { fail bad("the transition is gone") }
+    assert effect.sound == transition.sound && effect.sound.is_some()
+
+    let good = tree.write()?
+    let dice = Dice { seed: 11 }
+    let heard: u64 = 0
+    for _ in 0..600 {
+        let bad = slide_tree(damaged(good, 12, mut dice)) catch { office_files.Error { .. } => continue }
+        let sounds: Vec<Sound> = []
+        let timeline = timeline_in(bad)
+        for place in timeline.effects() { if timeline.effect(place) is .Some(own) { if own.sound is .Some(sound) { sounds.push(sound.clone()) } } }
+        if Transition.read(slide_files.root_of(bad)) is .Some(own) { if own.sound is .Some(sound) { sounds.push(sound.clone()) } }
+        for sound in sounds {
+            heard += 1
+            if sound.media() is .Some(media) { assert media.volume >= 0.0 && media.volume <= 1.0 }
+        }
+    }
+    assert heard > 100
+}
+
+test "a random transition can become any other" {
+    let names = std.BTreeSet.new<str>()
+    let dice = Dice { seed: 5 }
+    for _ in 0..4000 {
+        let kind = TransitionKind.Random.settled(dice.below(1 << 30))
+        assert kind != .Random
+        let _ = names.insert(match kind {
+            .Cut { .. } => "cut"
+            .Fade { .. } => "fade"
+            .Mask(_) => "mask"
+            .Push(_) => "push"
+            .Cover(_) => "cover"
+            .Uncover(_) => "uncover"
+            .Reveal { .. } => "reveal"
+            .Zoom { .. } => "zoom"
+            .Shade(_) => "shade"
+            .Morph(_) => "morph"
+            .Random => "random"
+        })
+    }
+    // All but the cut, the morph, and the random one itself.
+    assert names.len() == 8
+    assert !names.contains("cut") && !names.contains("morph")
+}
+
+/// Every effect there is, one after the other.
+fn all_effects() -> office_files.Xml fails { office_files.Error } {
+    let all: Vec<Planned> = []
+    for kind in effect_kinds() { all.push(planned(kind.name, .After)) }
+    slide_with(all)?
+}
+
+test "damaged timing never breaks" {
+    let good = all_effects()?.write()?
+    let dice = Dice { seed: 7 }
+    let parsed: u64 = 0
+    for _ in 0..200 {
+        let bad = slide_tree(damaged(good, 40, mut dice)) catch { office_files.Error { .. } => continue }
+        parsed += 1
+        let timeline = timeline_in(bad)
+        let playing = Playing.new()
+        let now: f64 = 0.0
+        let cast = Cues.of(timeline).part(timeline, "4", .Whole)
+        while playing.next(timeline, now).is_some() {
+            for _ in 0..4 {
+                now += 0.7
+                let pose = playing.pose(timeline, cast, BASE, now)
+                assert drawing.is_finite(pose.opacity) && drawing.is_finite(pose.turn)
+                assert drawing.is_finite(pose.shift.x) && drawing.is_finite(pose.shift.y) && drawing.is_finite(pose.scale.x) && drawing.is_finite(pose.scale.y)
+            }
+        }
+        let list = timeline.entries(bad, .None) catch { office_files.Error { .. } => continue }
+        put_entries(mut bad, .None, list)?
+    }
+    assert parsed > 150
+}
+
+/// A slide with a transition of a kind that only some programs know, declared around it, with something unknown.
+const RARE: str = "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Choice xmlns:p15=\"http://schemas.microsoft.com/office/powerpoint/2012/main\" xmlns:p14=\"http://schemas.microsoft.com/office/powerpoint/2010/main\" Requires=\"p15\"><p:transition spd=\"slow\" p14:dur=\"1250\"><p15:prstTrans prst=\"peelOff\"/><p:extLst><p:ext uri=\"{1}\"/></p:extLst></p:transition></mc:Choice><mc:Fallback><p:transition spd=\"slow\"><p:fade/></p:transition></mc:Fallback></mc:AlternateContent>"
+
+test "what is unknown about a transition stays when only its settings change" {
+    let tree = slide_tree(small_slide(RARE))?
+    NewTransition { duration: .Some(3.0), after: .Some(.After(2.0)) }.write(mut tree)?
+    let source = tree.write()?
+    assert source.contains("xmlns:p15") && source.contains("prst=\"peelOff\"") && source.contains("p14:dur=\"3000\"") && source.contains("<p:ext uri=\"{1}\"/>")
+    let read = Transition.read(slide_files.root_of(slide_tree(source)?)) ?? fail bad("It is gone.")
+    assert read.name == "peel_off" && read.duration == 3.0 && read.after == .Some(2.0)
+    // Another kind doesn't take it along.
+    NewTransition { kind: .Some(TransitionChoice { name: "fade", direction: "smoothly" }) }.write(mut tree)?
+    assert !tree.write()?.contains("p:ext ")
+}
+
+test "a transition that can't be written leaves the slide as it was" {
+    let tree = slide_tree(small_slide(RARE))?
+    let before = tree.write()?
+    let wrong: Vec<NewTransition> = [
+        NewTransition { duration: .Some(61.0) }, NewTransition { duration: .Some(std.f64.INFINITY) }, NewTransition { after: .Some(.After(90000.0)) },
+        NewTransition { loops: .Some(true) }, NewTransition { kind: .Some(TransitionChoice { name: "nothing" }) },
+    ]
+    for own in wrong {
+        let is_refused = false
+        try { own.write(mut tree)? } catch { office_files.Error { .. } => is_refused = true }
+        assert is_refused && tree.write()? == before
+    }
+}
+
+test "white space and what isn't understood stay when effects are added, changed and taken out" {
+    let odd = "<!-- one -->\n  <p:extLst><p:ext uri=\"{2}\"><x:y xmlns:x=\"z\" a='1'> b </x:y></p:ext></p:extLst>\n"
+    let tree = slide_tree(small_slide(odd))?
+    let first = planned("fade", .Click).entry(mut tree)?
+    put_entries(mut tree, .None, [first])?
+    assert tree.write()?.contains("<!-- one -->\n  ") && tree.write()?.contains("<x:y xmlns:x=\"z\" a='1'> b </x:y>")
+    clear(mut tree)?
+    assert tree.write()? == small_slide(odd)
+    // Inside of the timing as well.
+    let source = slide_with([planned("fade", .Click)])?.write()?.replace("</p:bldLst>", "</p:bldLst><p:extLst><p:ext uri=\"{3}\"/></p:extLst>").replace("<p:nextCondLst>", "<p:nextCondLst><p:cond evt=\"other\" delay=\"7\"/>")
+    let changed = slide_tree(source)?
+    let list = timeline_in(changed).entries(changed, .None)?
+    list.push(planned("spin", .With).entry(mut changed)?)
+    put_entries(mut changed, .None, list)?
+    assert changed.write()?.contains("<p:ext uri=\"{3}\"/>") && changed.write()?.contains("<p:cond evt=\"other\" delay=\"7\"/>")
+}
+
+test "a cause without steps starts nothing" {
+    let cause = Cause.click("4")
+    let empty = Timeline { triggers: [Trigger { cause: cause.clone(), steps: [] }] }
+    let playing = Playing.new()
+    assert playing.trigger(empty, cause, 0.0).is_none() && !playing.back(empty) && playing.done() == 0
+}

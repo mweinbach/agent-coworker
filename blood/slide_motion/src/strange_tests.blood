@@ -1,0 +1,109 @@
+/// Slides that no program writes, but someone who wants to break things.
+namespace slide_motion
+
+/// Everything that a show does with a slide.
+fn show_all(tree: office_files.Xml) -> u64 {
+    let t = timeline_in(tree)
+    let w = Watch.of(t)
+    let seen: u64 = 0
+    let now: f64 = 0.0
+    for _ in 0..3 {
+        if w.playing.next(t, now).is_none() { break }
+        now += 0.7
+        for own in w.parts {
+            let pose = w.playing.pose(t, w.cues.part(t, own.shape, own.part), BASE, now)
+            assert drawing.is_finite(pose.opacity) && drawing.is_finite(pose.shift.x) && drawing.is_finite(pose.scale.y) && drawing.is_finite(pose.turn)
+            seen += 1
+        }
+    }
+    for own in t.triggers { let _ = w.playing.trigger(t, own.cause, now) }
+    while w.playing.back(t) {}
+    let _ = (t.variants().len(), spots_of(slide_files.root_of(tree), t).len(), t.rows().len(), w.playing.settles())
+    seen
+}
+
+test "timing can stop anywhere or miss any of its elements" {
+    let source = slide_with([planned("fly", .Click), planned("spin", .After)])?.write()?
+    for end in 0..source.len() {
+        if !source.is_char_boundary(end) { continue }
+        let tree = office_files.Xml.parse(source[..end].clone(), .Slide) catch { office_files.Error { .. } => continue }
+        let _ = show_all(tree)
+    }
+    let whole = slide_tree(source)?
+    let from = timing_of(slide_files.root_of(whole)) ?? fail bad("There is no timing.")
+    let nodes: Vec<office_files.NodeId> = [from.id]
+    let at: u64 = 0
+    while at < nodes.len() {
+        for child in whole.elements(nodes[at]) { nodes.push(child) }
+        at += 1
+    }
+    assert nodes.len() > 50
+    for node in nodes {
+        let tree = whole.clone()
+        tree.detach(node)
+        let _ = show_all(tree)
+        // An edit either works or says that it can't.
+        try { put_entries(mut tree, .None, timeline_in(tree).entries(tree, .None)?)? } catch { office_files.Error { message } => assert !message.is_empty() }
+        let _ = show_all(tree)
+    }
+}
+
+test "steps inside of steps without an end are left out" {
+    let deep = 200
+    let wait = "<p:par><p:cTn><p:stCondLst><p:cond delay=\"1\"/></p:stCondLst><p:childTnLst>"
+    let fade = FADE_IN.replace("<p:childTnLst>", "").replace("</p:childTnLst>", "")
+    for count in [1u64, 30, deep] {
+        let source = one_effect(ENTRANCE, "<p:childTnLst>${wait.repeat(count)}$fade${"</p:childTnLst></p:cTn></p:par>".repeat(count)}</p:childTnLst>", WHOLE_TARGET)
+        let tree = slide_tree(small_slide(source)) catch { office_files.Error { .. } => continue }
+        let _ = show_all(tree)
+    }
+    let formula = "${"(".repeat(100000)}1${")".repeat(100000)}"
+    let steps = "<p:childTnLst><p:anim valueType=\"num\"><p:cBhvr><p:cTn dur=\"1000\"/>TARGET<p:attrNameLst><p:attrName>ppt_x</p:attrName></p:attrNameLst></p:cBhvr><p:tavLst><p:tav tm=\"0\"><p:val><p:strVal val=\"$formula\"/></p:val></p:tav></p:tavLst></p:anim></p:childTnLst>"
+    assert show_all(slide_tree(small_slide(one_effect(ENTRANCE, steps, WHOLE_TARGET)))?) > 0
+}
+
+test "many effects, values, names and causes stay within limits" {
+    // More effects than a slide may have.
+    let one = appearing("4", .None, "withEffect")
+    let many = slide_tree(small_slide(timing_with([one.repeat(20000)], "")))?
+    assert timeline_in(many).effects().len() == MAX_EFFECTS
+    assert show_all(many) > 0
+    // The same values for thousands of names.
+    let names = "<p:attrName>ppt_x</p:attrName>".repeat(20000)
+    let tavs = "<p:tav tm=\"5000\"><p:val><p:strVal val=\"${"#ppt_x+".repeat(100)}1\"/></p:val></p:tav>".repeat(3000)
+    let steps = "<p:childTnLst><p:anim valueType=\"num\"><p:cBhvr><p:cTn dur=\"1000\"/>TARGET<p:attrNameLst>$names</p:attrNameLst></p:cBhvr><p:tavLst>$tavs</p:tavLst></p:anim></p:childTnLst>"
+    let _ = show_all(slide_tree(small_slide(one_effect(ENTRANCE, steps, WHOLE_TARGET)))?)
+    // Paths of megabytes in many effects.
+    let path = "M 0 0${" L 0.1 0.1 L 0 0".repeat(60000)}"
+    let move_it = "<p:par><p:cTn presetID=\"0\" presetClass=\"path\" nodeType=\"withEffect\"><p:stCondLst><p:cond delay=\"0\"/></p:stCondLst><p:childTnLst><p:animMotion path=\"$path\"><p:cBhvr><p:cTn dur=\"1000\"/>$WHOLE_TARGET</p:cBhvr></p:animMotion></p:childTnLst></p:cTn></p:par>"
+    let _ = show_all(slide_tree(small_slide(timing_with([move_it.repeat(6)], "")))?)
+    // Thousands of causes, of shapes that are not there.
+    let wait = ""
+    for i in 0..5000 {
+        wait.push("<p:seq><p:cTn nodeType=\"interactiveSeq\"><p:stCondLst><p:cond evt=\"onClick\" delay=\"0\"><p:tgtEl><p:spTgt spid=\"$i\"/></p:tgtEl></p:cond></p:stCondLst><p:childTnLst><p:par><p:cTn fill=\"hold\"><p:childTnLst><p:par><p:cTn fill=\"hold\"><p:childTnLst>${appearing("x$i", .None, "clickEffect")}</p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:seq>")
+    }
+    let source = timing_with([one], "").replace("</p:seq></p:childTnLst>", "</p:seq>$wait</p:childTnLst>")
+    let causes = slide_tree(small_slide(source))?
+    assert timeline_in(causes).triggers.len() > 1000
+    let _ = show_all(causes)
+}
+
+test "numbers without a limit do no harm" {
+    let source = slide_with([planned("fly", .Click), planned("spin", .With), planned("grow_shrink", .After)])?.write()?
+    let names = ["dur", "delay", "repeatCount", "repeatDur", "spd", "accel", "decel", "tm", "x", "y", "by", "spid", "id", "grpId", "presetID", "presetSubtype", "val", "from", "to", "autoRev", "tmFilter"]
+    let numbers = ["1e308", "-1e308", "1e400", "-0", "0.0000000001", "18446744073709551616", "-9223372036854775809", "+5", "0x10", "１", "infinity", "nan", " 7 ", "1;2", "100%", "-100%"]
+    for name in names {
+        for number in numbers {
+            let parts = source.split(" $name=\"")
+            let out: str = parts[0].clone()
+            for i in 1..parts.len() {
+                let end = parts[i].find("\"") catch { NotFound => continue }
+                out.push(" $name=\"$number\"")
+                out.push(parts[i][end + 1..])
+            }
+            let _ = show_all(slide_tree(out)?)
+        }
+        // Settings that nothing has are added to every step.
+        let _ = show_all(slide_tree(source.replace("<p:cTn ", "<p:cTn $name=\"-1e99\" ").replace("dur=\"-1e99\" id", "id"))  catch { office_files.Error { .. } => continue })
+    }
+}

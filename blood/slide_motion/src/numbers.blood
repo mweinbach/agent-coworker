@@ -1,0 +1,79 @@
+namespace slide_motion
+
+/// The largest number that Rust and PowerPoint can hold in a value of an effect. Larger ones count as no number.
+const LARGEST: f64 = 340282346638528860000000000000000000000.0
+
+/// A number that can be used.
+fn is_number(value: f64) -> bool { value >= -LARGEST && value <= LARGEST }
+
+/// A number from a file, or nothing.
+fn number_in(text: str) -> Option<f64> {
+    let value = office_files.number_of(text)?
+    if is_number(value) { .Some(value) } else { .None }
+}
+
+/// A whole number from 0 up to what an attribute of the format can hold.
+fn whole_in(raw: str) -> Option<u64> {
+    let text: view str = raw.trim_view()
+    let digits: view str = if text.starts_with("+") { text[1..] } else { text[0..] }
+    if digits.is_empty() || digits.len() > 18 { return .None }
+    let value: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        value = value * 10 + (b - '0').to_u64()
+    }
+    .Some(value)
+}
+
+/// `value`, but not below `low` or above `high`. What is not a number becomes `low`.
+fn between(value: f64, low: f64, high: f64) -> f64 { if value > high { high } else if value > low { value } else { low } }
+
+fn blend(a: f64, b: f64, share: f64) -> f64 { a + (b - a) * share }
+
+/// Which of two finite numbers comes first.
+fn order_of(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// Writes a number with at most five decimals and without an exponent, such as `-0.25`.
+fn push_number(mut out: std.bytes.Bytes, value: f64) {
+    let whole = std.f64.round(std.f64.abs(between(value, -1000000000.0, 1000000000.0)) * 100000.0).to_u64()
+    if value < 0.0 && whole > 0 { out.push_byte('-') }
+    out.push_u64(whole / 100000)
+    let rest = whole % 100000
+    if rest == 0 { return }
+    out.push_byte('.')
+    let unit: u64 = 10000
+    while rest > 0 {
+        out.push_byte('0' + (rest / unit).to_u8())
+        rest %= unit
+        unit = std.num.max(unit / 10, 1)
+    }
+}
+
+fn number_text(value: f64) -> str {
+    let out = std.bytes.Bytes.new()
+    push_number(mut out, value)
+    text_of(out)
+}
+
+/// The text in bytes that were made from text.
+fn text_of(out: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(out.view_of()) }
+
+fn bad(message: str) -> office_files.Error { office_files.Error { message: message.clone() } }
+
+test "numbers are written short" {
+    assert number_text(0.1) == "0.1"
+    assert number_text(-0.25) == "-0.25"
+    assert number_text(1.0) == "1"
+    assert number_text(-0.0000001) == "0"
+    assert number_text(12.000012) == "12.00001"
+    assert number_text(0.00305) == "0.00305"
+}
+
+test "whole numbers have only digits" {
+    assert whole_in(" 12 ") == .Some(12)
+    assert whole_in("+7") == .Some(7)
+    assert whole_in("-7") == .None
+    assert whole_in("") == .None
+    assert whole_in("99999999999999999999999") == .None
+}

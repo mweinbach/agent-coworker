@@ -1,0 +1,184 @@
+namespace slide_motion
+
+/// What can hold a video or sound, number 8 and 9.
+const HOLDERS: str = "<p:pic><p:nvPicPr><p:cNvPr id=\"8\" name=\"Talk\"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill/><p:spPr/></p:pic><p:pic><p:nvPicPr><p:cNvPr id=\"9\" name=\"Bell\"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill/><p:spPr/></p:pic>"
+const NEW_LINK: str = "http://schemas.microsoft.com/office/2007/relationships/media"
+const TALK: str = "ppt/media/talk.wav"
+
+/// A deck whose slide has a box, 4, a sound of 5 seconds, 8, and a link to a film, 9.
+fn deck_with_media() -> slide_files.Deck fails { office_files.Error } {
+    let deck = deck_of(small_slide("").replace("</p:spTree>", "$HOLDERS</p:spTree>"))?
+    let bytes = wave()
+    deck.package.set(TALK, bytes)
+    deck.package.set_default_type("wav", "audio/wav")?
+    let inside = NewSource { is_video: false, link: deck.package.relate(ONE_SLIDE, "audio", .Part(TALK.clone()))?, media: deck.package.relate(ONE_SLIDE, NEW_LINK, .Part(TALK.clone()))? }
+    let film = "clips/talk.mp4"
+    let outside = NewSource {
+        is_video: true, link: deck.package.relate(ONE_SLIDE, "video", .Address(film.clone()))?, media: deck.package.relate(ONE_SLIDE, NEW_LINK, .Address(film.clone()))?, is_outside: true,
+    }
+    let tree = deck.package.read_xml(ONE_SLIDE)?
+    inside.mark(mut tree, shape_numbered(tree, "8") ?? fail bad("There is no 8."))?
+    outside.mark(mut tree, shape_numbered(tree, "9") ?? fail bad("There is no 9."))?
+    let _ = deck.package.set_xml(ONE_SLIDE, move tree)?
+    change_media(mut deck, ONE_SLIDE, "8", MediaWish { start: .Some(.Automatic) })?
+    change_media(mut deck, ONE_SLIDE, "9", MediaWish { start: .Some(.OnClick) })?
+    deck
+}
+
+fn media_of(mut deck: slide_files.Deck, id: str) -> Media fails { office_files.Error } {
+    for own in motion_in(mut deck)?.media { if own.shape == id { return own.clone() } }
+    fail bad("There is no media $id.")
+}
+
+/// Adds effects to what a cause starts.
+fn add_planned(mut deck: slide_files.Deck, trigger: Option<Cause>, all: Vec<Planned>) fails { office_files.Error } {
+    let tree = deck.package.read_xml(ONE_SLIDE)?
+    let list = timeline_in(tree).entries(tree, trigger)?
+    for one in all { list.push(one.entry(mut tree)?) }
+    put_entries(mut tree, trigger, list)?
+    let _ = deck.package.set_xml(ONE_SLIDE, move tree)?
+}
+
+fn count_of(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+/// The text up to the plain form that older programs read, and that form with the rest.
+fn both_forms(source: str) -> (str, str) fails { office_files.Error } {
+    let at = source.find("<mc:Fallback>") catch { NotFound => fail bad("There is only one form.") }
+    (source[..at].clone(), source[at..].clone())
+}
+
+test "a bookmark starts an effect" {
+    let deck = deck_with_media()?
+    let marks: Vec<Bookmark> = [Bookmark { name: "First", at: 1.5 }, Bookmark { name: "Second", at: 3.0 }]
+    change_media(mut deck, ONE_SLIDE, "8", MediaWish { bookmarks: .Some(marks.clone()) })?
+    assert media_of(mut deck, "8")?.bookmarks == marks
+    let cause = Cause { shape: "8", bookmark: .Some("Second") }
+    add_planned(mut deck, .Some(cause.clone()), [planned("fade", .Click)])?
+    add_planned(mut deck, .None, [planned("spin", .Click)])?
+    let t = motion_in(mut deck)?.timeline
+    let found = false
+    for own in t.triggers { if own.cause == cause { found = own.steps[0].effects[0].preset == .Some(10) } }
+    assert found && !cause.is_click_on("8")
+
+    // Older programs get a form without it, which still has the rest.
+    let (new, plain) = both_forms(deck.package.text(ONE_SLIDE)?)?
+    assert new.contains("bmkTgt") && new.contains("Requires=\"p14\"")
+    assert plain.contains("<p:timing") && !plain.contains("p14:")
+    assert plain.contains("presetID=\"8\"") && !plain.contains("presetID=\"10\"")
+
+    // It plays when the bookmark is reached, and not at a click.
+    let playing = Playing.new()
+    assert playing.trigger(t, Cause.click("4"), 0.0).is_none()
+    assert playing.trigger(t, cause, 0.0).is_some()
+
+    // Without the effect and the bookmarks, nothing needs the second form any more.
+    let tree = deck.package.read_xml(ONE_SLIDE)?
+    put_entries(mut tree, .Some(cause), [])?
+    let _ = deck.package.set_xml(ONE_SLIDE, move tree)?
+    change_media(mut deck, ONE_SLIDE, "8", MediaWish { bookmarks: .Some([]) })?
+    let left = deck.package.text(ONE_SLIDE)?
+    assert !left.contains("Fallback") && !left.contains("bmk") && left.contains("presetID=\"8\"")
+}
+
+// PowerPoint writes the whole timing twice when an effect ends with a bounce.
+test "timing that is written twice is played and changed once" {
+    let tree = slide_with([planned("fly", .Click)])?
+    let source = tree.write()?
+    let timing: str = source[source.find("<p:timing")?..source.find("</p:sld>")?].clone()
+    let new = timing.replace("<p:anim ", "<p:anim p14:bounceEnd=\"40000\" ")
+    let both = "<mc:AlternateContent xmlns:mc=\"$MC\"><mc:Choice xmlns:p14=\"$P14\" Requires=\"p14\">$new</mc:Choice><mc:Fallback>$timing</mc:Fallback></mc:AlternateContent>"
+    let changed = slide_tree(source.replace(timing, both))?
+    let t = timeline_in(changed)
+    assert t.effects().len() == 1 && t.steps[0].effects[0].bounce == 0.4
+    let list = t.entries(changed, .None)?
+    list[0].delay = 2.0
+    put_entries(mut changed, .None, list)?
+    assert timeline_in(changed).steps[0].effects[0].delay == 2.0
+    let written = changed.write()?
+    assert count_of(written, "<p:timing") == 2
+    let (one, plain) = both_forms(written)?
+    assert one.contains("p14:bounceEnd") && !plain.contains("bounceEnd")
+    assert one.contains("delay=\"2000\"") && plain.contains("delay=\"2000\"")
+}
+
+test "a file outside can be cut too" {
+    let deck = deck_with_media()?
+    change_media(mut deck, ONE_SLIDE, "9", MediaWish { trim: NewEnds { start: .Some(2.0) }, fade: NewEnds { end: .Some(1.0) } })?
+    let own = media_of(mut deck, "9")?
+    assert own.file == .Linked("clips/talk.mp4")
+    assert own.trim == Ends { start: 2.0 } && own.fade == Ends { end: 1.0 }
+
+    // An older program only wrote the first of the two forms.
+    let tree = deck.package.read_xml(ONE_SLIDE)?
+    let shape = shape_numbered(tree, "9") ?? fail bad("There is no 9.")
+    let properties = tree.path(shape, ["nvPicPr", "nvPr"]) ?? fail bad("There are no properties.")
+    tree.remove_all(properties, ["extLst"])
+    assert !has_new_form(slide_files.Element { tree, id: shape }) && new_form(slide_files.Element { tree, id: shape }).is_none()
+    let link = deck.package.relate(ONE_SLIDE, NEW_LINK, .Address("clips/talk.mp4"))?
+    NewSource { is_video: true, link: "", media: link, is_outside: true }.add_new_form(mut tree, shape)?
+    let _ = deck.package.set_xml(ONE_SLIDE, move tree)?
+    change_media(mut deck, ONE_SLIDE, "9", MediaWish { trim: NewEnds { end: .Some(3.0) }, bookmarks: .Some([Bookmark { name: "A", at: 4.0 }]) })?
+    let again = media_of(mut deck, "9")?
+    assert again.file == .Linked("clips/talk.mp4") && again.trim == Ends { end: 3.0 } && again.bookmarks[0].name == "A"
+}
+
+fn set_captions(mut deck: slide_files.Deck, new: NewCaptions) fails { office_files.Error } {
+    let tree = deck.package.read_xml(ONE_SLIDE)?
+    new.write(mut tree, shape_numbered(tree, "8") ?? fail bad("There is no 8."))?
+    let _ = deck.package.set_xml(ONE_SLIDE, move tree)?
+}
+
+/// Stores captions and gives what adds them.
+fn captions_with(mut deck: slide_files.Deck, name: str, label: str) -> NewCaptions fails { office_files.Error } {
+    let part = "ppt/media/$name.vtt"
+    deck.package.set(part, std.bytes.of_str("WEBVTT\n\n00:01.000 --> 00:02.000\n$name\n"))
+    deck.package.set_default_type("vtt", "text/vtt")?
+    let link = deck.package.relate(ONE_SLIDE, "http://schemas.microsoft.com/office/2017/04/relationships/track", .Part(part))?
+    .Add { link, id: "{00000000-0000-0000-0000-000000000000}", label: label.clone(), language: .Some("en") }
+}
+
+test "captions are set by label and stay through edits" {
+    let deck = deck_with_media()?
+    for (name, label) in [("Hallo", "English"), ("Hallo", "Deutsch"), ("Hello", "English")] {
+        let new = captions_with(mut deck, name, label)?
+        set_captions(mut deck, new)?
+    }
+    change_media(mut deck, ONE_SLIDE, "8", MediaWish { bookmarks: .Some([Bookmark { name: "A", at: 1.0 }]), trim: NewEnds { start: .Some(1.0) } })?
+    change_media(mut deck, ONE_SLIDE, "8", MediaWish { bookmarks: .Some([]) })?
+    let own = media_of(mut deck, "8")?
+    assert !own.captions_on_slide && own.bookmarks.is_empty() && own.trim.start == 1.0
+    assert own.captions.len() == 2 && own.captions[0].label == "Deutsch" && own.captions[1].label == "English"
+    let .Inside(file) = own.captions[1].file else { fail bad("The file is missing.") }
+    let lines = captions(deck.package.read(file)?)
+    assert lines.len() == 1 && lines[0].text == "Hello"
+    set_captions(mut deck, .Remove)?
+    assert media_of(mut deck, "8")?.captions.is_empty()
+    assert !deck.package.text(ONE_SLIDE)?.contains("track")
+}
+
+test "copies of media keep how they play, in the order of the file" {
+    let deck = deck_with_media()?
+    change_media(mut deck, ONE_SLIDE, "8", MediaWish { volume: .Some(0.25), loops: .Some(true) })?
+    let from = deck.package.read_xml(ONE_SLIDE)?
+    let empty = small_slide("").replace("</p:spTree>", "${HOLDERS.replace("id=\"8\"", "id=\"18\"").replace("id=\"9\"", "id=\"19\"")}</p:spTree>")
+    let numbers = std.BTreeMap.new<str, str>()
+    numbers.insert("9", "19")
+    numbers.insert("8", "18")
+    numbers.insert("7", "17")
+    let first = ""
+    for i in 0..5 {
+        let to = slide_tree(empty)?
+        bring_media(from, mut to, numbers)?
+        let source = to.write()?
+        assert source.contains("vol=\"25000\"") && source.contains("repeatCount=\"indefinite\"")
+        assert source.find("spid=\"18\"")? < source.find("spid=\"19\"")?
+        assert !source.contains("spid=\"8\"") && !source.contains("spid=\"17\"")
+        if i == 0 { first = source.clone() }
+        assert source == first
+    }
+    // Nothing comes when no shape does.
+    let to = slide_tree(empty)?
+    let before = to.write()?
+    bring_media(from, mut to, std.BTreeMap.new())?
+    assert to.write()? == before
+}

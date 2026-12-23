@@ -1,0 +1,114 @@
+namespace slide_motion
+
+@derive(Copy, Eq, Show)
+pub enum Unit { Word, Letter }
+
+pub const UNITS: [Unit; 2] = [.Word, .Letter]
+
+pub fn Unit.name(u: Unit) -> str { match u { .Word => "word", .Letter => "letter" } }
+
+/// PowerPoint's name for it.
+fn Unit.code(u: Unit) -> str { match u { .Word => "wd", .Letter => "lt" } }
+
+fn Unit.number(u: Unit, spot: Spot) -> u64 { match u { .Word => spot.word, .Letter => spot.letter } }
+
+/// How an effect goes through the text it moves, one word or letter after another.
+@derive(Copy, Eq, Show)
+pub struct Spread {
+    pub unit: Unit,
+    /// Seconds from one start to the next.
+    pub gap: f64,
+    pub is_backwards: bool = false,
+    /// The number of the first word or letter, and how many there are.
+    priv first: u64 = 0,
+    priv count: u64 = 1,
+}
+
+/// Reads `p:iterate` of an effect that takes `seconds` for each piece.
+fn Spread.read(node: slide_files.Element, seconds: f64) -> Option<Spread> {
+    let own = node.child("iterate")?
+    let kind = own.attr("type")?
+    let unit: Unit = if kind == Unit.Word.code() { .Word } else if kind == Unit.Letter.code() { .Letter } else { return .None }
+    let gap = match own.val("tmPct") {
+        .Some(share) => slide_files.percent_of(share)? * seconds
+        .None => number_in(own.val("tmAbs")?)? / 1000.0
+    }
+    .Some(Spread { unit, gap: between(gap, 0.0, 600.0), is_backwards: own.flag("backwards") ?? false })
+}
+
+fn Spread.last(s: Spread) -> u64 { if s.count > 0 { s.count - 1 } else { 0 } }
+
+/// Seconds from the first start to the last.
+pub fn Spread.extra(s: Spread) -> f64 { s.gap * s.last().to_f64() }
+
+/// Seconds until this piece starts.
+fn Spread.wait(s: Spread, spot: Spot) -> f64 {
+    let number = s.unit.number(spot)
+    let at = std.num.min(if number > s.first { number - s.first } else { 0 }, s.last())
+    s.gap * (if s.is_backwards { s.last() - at } else { at }).to_f64()
+}
+
+/// Whether an effect needs the letters of its text apart from each other.
+pub fn Effect.cuts(e: Effect) -> bool { e.spread.is_some() || e.part is .Letters(_, _) }
+
+/// The text of every shape whose text has to be cut, by its number.
+pub fn spots_of(slide: slide_files.Element, timeline: Timeline) -> std.BTreeMap<str, Spots> {
+    let wanted = std.BTreeSet.new<str>()
+    for place in timeline.effects() {
+        let .Some(effect) = timeline.effect(place) else { continue }
+        if effect.cuts() { let _ = wanted.insert(effect.shape.clone()) }
+    }
+    texts_of(slide, wanted)
+}
+
+/// The text of some shapes, by their numbers.
+pub fn texts_of(slide: slide_files.Element, wanted: std.BTreeSet<str>) -> std.BTreeMap<str, Spots> {
+    let out = std.BTreeMap.new<str, Spots>()
+    if wanted.len() == 0 { return out }
+    let tree: view office_files.Xml = slide.tree
+    let next = tree.find(slide.id, "txBody")
+    while next is .Some(id) {
+        let body = slide_files.Element { tree, id }
+        next = next_named(tree, slide.id, id, "txBody")
+        let .Some(shape) = body.parent() else { continue }
+        let .Some(properties) = shape.path(["nvSpPr", "cNvPr"]) else { continue }
+        let .Some(number) = properties.attr("id") else { continue }
+        if !wanted.contains(number) || shape.child("txBody") is .Some(first) && first.id != id { continue }
+        let texts: Vec<str> = []
+        for p in body.all("p") { texts.push(slide_files.paragraph_text(p)) }
+        out.insert(move number, Spots.of(move texts))
+    }
+    out
+}
+
+/// The next element with a name after another one, inside of `top`.
+fn next_named(tree: office_files.Xml, top: office_files.NodeId, id: office_files.NodeId, tag: str) -> Option<office_files.NodeId> {
+    let next = tree.next_inside(top, id)
+    while next is .Some(one) {
+        if tree.is_element(one) && tree.is(one, tag) { return next }
+        next = tree.next_inside(top, one)
+    }
+    .None
+}
+
+/// Counts the pieces of every effect that goes through a text.
+fn count_pieces(mut timeline: Timeline, slide: slide_files.Element) {
+    let texts = spots_of(slide, timeline)
+    for step in mut timeline.steps { step.count_pieces(texts) }
+    for trigger in mut timeline.triggers { for step in mut trigger.steps { step.count_pieces(texts) } }
+}
+
+fn Step.count_pieces(mut s: Step, texts: std.BTreeMap<str, Spots>) {
+    for effect in mut s.effects {
+        let .Some(spread) = effect.spread else { continue }
+        // Without a text it moves as one.
+        effect.spread = .None
+        if effect.part == .Body { continue }
+        let .Some(own) = texts.get_view(effect.shape) else { continue }
+        let ends = match effect.part { .Paragraphs(from, to) => own.ends(from, to), _ => own.ends(0, std.u64.MAX) }
+        let .Some(found) = ends else { continue }
+        spread.first = spread.unit.number(found.first)
+        spread.count = spread.unit.number(found.last) - spread.first + 1
+        effect.spread = .Some(spread)
+    }
+}

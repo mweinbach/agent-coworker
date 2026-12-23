@@ -1,0 +1,387 @@
+namespace slide_motion
+
+/// Effects on one slide. The rest stay in the file and are not played.
+pub const MAX_EFFECTS: u64 = 2000
+/// The longest time a file can ask for, in seconds.
+const MAX_SECONDS: f64 = 86400.0
+
+/// What starts an effect.
+@derive(Copy, Eq, Show)
+pub enum Start { Click, With, After }
+
+@derive(Copy, Eq, Show)
+pub enum Class { Entrance, Emphasis, Exit, Path, Media }
+
+/// Which part of a shape moves.
+@derive(Copy, Eq, Show)
+pub enum Part {
+    Whole
+    /// The shape without its text.
+    Body
+    /// Paragraphs from the first to the last, counted from 0.
+    Paragraphs(u64, u64)
+    /// Characters of the whole text from the first to the last. A new paragraph counts as one.
+    Letters(u64, u64)
+}
+
+/// How often and how evenly something runs. Times are in seconds.
+@derive(Copy, Eq, Show)
+pub struct Pace {
+    /// One run, forwards only.
+    pub duration: f64 = 0.0,
+    /// How often it runs. Infinite when it goes on without an end.
+    pub repeat: f64 = 1.0,
+    pub reverses: bool = false,
+    /// Shares of a run spent speeding up and slowing down.
+    pub speed_up: f64 = 0.0,
+    pub slow_down: f64 = 0.0,
+}
+
+pub fn Pace.is_endless(p: Pace) -> bool { !drawing.is_finite(p.repeat) }
+
+fn Pace.cycle(p: Pace) -> f64 { if p.reverses { p.duration * 2.0 } else { p.duration } }
+
+/// How long all runs take together. A run that repeats forever counts once.
+pub fn Pace.length(p: Pace) -> f64 { if p.is_endless() { p.cycle() } else { p.cycle() * p.repeat } }
+
+/// How far along a run is at `time`, from 0 to 1.
+fn Pace.at(p: Pace, time: f64) -> f64 {
+    let cycle = p.cycle()
+    let end: f64 = if p.reverses { 0.0 } else { 1.0 }
+    if cycle <= 0.0 { return end }
+    let runs = std.f64.min(std.f64.max(time, 0.0) / cycle, p.repeat)
+    if !drawing.is_finite(runs) { return end }
+    let share = std.f64.fract(runs)
+    // The end of the last run, not the start of one more.
+    if runs > 0.0 && runs == p.repeat && share == 0.0 { share = 1.0 }
+    if p.reverses { share = if share <= 0.5 { share * 2.0 } else { 2.0 - share * 2.0 } }
+    p.eased(share)
+}
+
+fn Pace.eased(p: Pace, share: f64) -> f64 {
+    let up = p.speed_up
+    let down = p.slow_down
+    if up + down <= 0.0 { return share }
+    let top = 1.0 / (1.0 - up / 2.0 - down / 2.0)
+    if share < up { return top * share * share / (2.0 * up) }
+    if share <= 1.0 - down { return top * (share - up / 2.0) }
+    let left = 1.0 - share
+    1.0 - top * left * left / (2.0 * down)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Paint { Fill, Line, Text }
+
+@derive(Eq)
+struct Key {
+    /// From 0 to 1.
+    at: f64,
+    value: Formula,
+    /// Turns the value on the way to the next key into the real one. `$$` stands for it.
+    around: Option<Formula> = .None,
+}
+
+@derive(Eq)
+enum Change {
+    Show(bool)
+    Mask { filter: Filter, way: Uncovering }
+    Opacity(f64)
+    Value { property: Property, keys: Vec<Key>, jumps: bool }
+    /// Goes on from the size there is when `from` is missing.
+    Scale { from: Option<drawing.Point>, to: drawing.Point, is_factor: bool }
+    Turn { from: Option<f64>, by: f64 }
+    Move(MotionPath)
+    /// `jumps` when it is there at once, instead of coming slowly.
+    Color { paint: Paint, to: Tint, jumps: bool }
+    Style { to: Style, jumps: bool }
+    /// Only takes time, as a video does.
+    Wait
+}
+
+@derive(Copy, Eq)
+struct Bend { at: f64, to: f64 }
+
+/// A basic step of an effect, such as "change ppt_x from here to there".
+@derive(Eq)
+struct Act {
+    /// Seconds after the effect starts.
+    begin: f64,
+    pace: Pace,
+    /// How far along the change is at shares of its time, when that is not even.
+    bends: Vec<Bend> = [],
+    /// The share of its time in which it swings around where it ends.
+    bounce: f64 = 0.0,
+    change: Change,
+}
+
+/// Reaches 1 early, and swings around it for the last `part` of the time.
+fn bounced(share: f64, part: f64) -> f64 {
+    let arrives = 1.0 - part
+    if part <= 0.0 || share < arrives { return share / arrives }
+    let rest = (share - arrives) / part
+    // Three half swings.
+    let swings = 3.0 * std.f64.PI
+    // It goes on as fast as it came.
+    let height = std.f64.min(part / (arrives * swings), 0.3)
+    1.0 + height * std.f64.sin(swings * rest) * (1.0 - rest) * (1.0 - rest)
+}
+
+fn Act.at(a: Act, time: f64) -> f64 {
+    let share = bounced(a.pace.at(time - a.begin), a.bounce)
+    let count = a.bends.len()
+    if count == 0 { return share }
+    // The first bend that is later.
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let middle = (low + high) / 2
+        if a.bends[middle].at <= share { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { return a.bends[0].to }
+    if low == count { return a.bends[count - 1].to }
+    let from = a.bends[low - 1]
+    let to = a.bends[low]
+    from.to + (to.to - from.to) * (share - from.at) / (to.at - from.at)
+}
+
+/// What an effect does to the video or sound of its shape.
+@derive(Copy, Eq, Show)
+pub enum Command {
+    /// From so many seconds after its start.
+    Play(f64)
+    /// Pauses, or goes on when it is paused.
+    Toggle
+    Pause
+    Resume
+    Stop
+}
+
+/// One effect as people know it, such as "Fly in".
+@derive(Eq)
+pub struct Effect {
+    pub shape: str,
+    pub part: Part = .Whole,
+    pub class: Class,
+    /// PowerPoint's number for the effect, and for its direction or form.
+    pub preset: Option<u64> = .None,
+    pub subtype: u64 = 0,
+    pub start: Start,
+    /// Seconds after its step starts, with the wait for earlier effects.
+    pub begin: f64 = 0.0,
+    /// Seconds it waits by its own choice.
+    pub delay: f64 = 0.0,
+    pub pace: Pace,
+    /// Words or letters come one after another.
+    pub spread: Option<Spread> = .None,
+    /// The share of its time in which it swings around where it ends.
+    pub bounce: f64 = 0.0,
+    /// Goes back to how the shape was before.
+    pub rewinds: bool = false,
+    /// A run without end stops at the next click.
+    pub until_click: bool = false,
+    pub command: Option<Command> = .None,
+    /// What is heard when it starts.
+    pub sound: Option<Sound> = .None,
+    priv acts: Acts,
+    /// What happens after it: at its end, or at the next click.
+    priv after: Acts,
+    priv after_waits: bool = false,
+}
+
+/// Basic steps in the order of the file.
+@derive(Eq)
+struct Acts {
+    all: Vec<Act> = [],
+    /// Their numbers in the order in which they start. It is empty when that is the same.
+    order: Vec<u64> = [],
+}
+
+fn Acts.of(move all: Vec<Act>) -> Acts {
+    let is_sorted = for i in 1..all.len() { if all[i].begin < all[i - 1].begin { break false } } else { true }
+    let order: Vec<u64> = []
+    if !is_sorted {
+        order = Vec.from_fn(all.len()) { i => i }
+        order.sort_by { a, b => order_of(all[a].begin, all[b].begin) }
+    }
+    Acts { all: move all, order: move order }
+}
+
+/// The number of the step that comes at a place when they are played.
+fn Acts.played(a: Acts, at: u64) -> u64 { if a.order.is_empty() { at } else { a.order[at] } }
+
+/// How long it takes, for all of its words or letters.
+pub fn Effect.length(e: Effect) -> f64 {
+    e.pace.length() + (match e.spread { .Some(own) => own.extra(), .None => 0.0 })
+}
+
+/// Seconds after the start of its step when it is done. Endless effects count one run.
+pub fn Effect.end(e: Effect) -> f64 { e.begin + e.length() }
+
+pub fn Effect.is_endless(e: Effect) -> bool { e.pace.is_endless() }
+
+/// How far it grows, in percent, how far it turns, or how clear it gets.
+pub fn Effect.amount(e: Effect) -> Option<f64> {
+    for act in e.acts.all {
+        match act.change {
+            .Scale { to, .. } => return .Some(to.x * 100.0)
+            .Turn { by, .. } => return .Some(std.f64.abs(by))
+            .Opacity(to) => return .Some((1.0 - to) * 100.0)
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// The largest it gets against its own size, at least 1.
+pub fn Effect.growth(e: Effect) -> f64 {
+    let most: f64 = 1.0
+    for act in e.acts.all {
+        if act.change is .Scale { to, .. } { most = std.f64.max(most, std.f64.max(std.f64.abs(to.x), std.f64.abs(to.y))) }
+    }
+    most
+}
+
+/// The color it changes to.
+pub fn Effect.color(e: Effect) -> Option<drawing.Color> {
+    for act in e.acts.all { if act.change is .Color { to: .To(color), .. } { return .Some(color) } }
+    .None
+}
+
+/// Whether it only turns against the clock.
+fn Effect.turns_back(e: Effect) -> bool {
+    for act in e.acts.all { if act.change is .Turn { by, .. } { return by < 0.0 } }
+    false
+}
+
+/// Effects that one click sets off.
+@derive(Eq)
+pub struct Step { pub effects: Vec<Effect> = [] }
+
+pub fn Step.length(s: Step) -> f64 {
+    let most: f64 = 0.0
+    for effect in s.effects { most = std.f64.max(most, effect.end()) }
+    most
+}
+
+/// A click on a shape, or a moment of the video or sound in it.
+@derive(Eq, Show)
+pub struct Cause { pub shape: str, pub bookmark: Option<str> = .None }
+
+pub fn Cause.click(shape: str) -> Cause { Cause { shape: shape.clone() } }
+
+pub fn Cause.is_click_on(c: Cause, shape: str) -> bool { c.bookmark.is_none() && c.shape == shape }
+
+/// Steps that something else than the next click starts.
+@derive(Eq)
+pub struct Trigger { pub cause: Cause, pub steps: Vec<Step> }
+
+/// Everything that a slide does over time.
+///
+/// PowerPoint stores every effect as basic steps, and those are what [[Playing]] plays. So effects that have no name here
+/// still move as they should.
+@derive(Eq)
+pub struct Timeline {
+    pub steps: Vec<Step> = [],
+    /// The first step starts with the slide rather than with a click.
+    pub starts_itself: bool = false,
+    pub triggers: Vec<Trigger> = [],
+}
+
+/// Where a step is: in the main sequence, or in that of a trigger.
+@derive(Copy, Eq, Show)
+pub struct StepPlace { pub trigger: Option<u64> = .None, pub step: u64 = 0 }
+
+@derive(Copy, Eq, Show)
+pub struct EffectPlace { pub step: StepPlace, pub effect: u64 }
+
+pub fn Timeline.is_empty(t: Timeline) -> bool { t.steps.is_empty() && t.triggers.is_empty() }
+
+pub fn Timeline.step(t: Timeline, place: StepPlace) -> Option<view Step> {
+    match place.trigger {
+        .Some(trigger) => t.triggers.get_view(trigger)?.steps.get_view(place.step)
+        .None => t.steps.get_view(place.step)
+    }
+}
+
+pub fn Timeline.effect(t: Timeline, place: EffectPlace) -> Option<view Effect> { t.step(place.step)?.effects.get_view(place.effect) }
+
+/// The places of all steps: first the main sequence, then the triggers.
+fn Timeline.step_places(t: Timeline) -> Vec<StepPlace> {
+    let out: Vec<StepPlace> = Vec.with_capacity(t.steps.len())
+    for step in 0..t.steps.len() { out.push(StepPlace { step }) }
+    for i in 0..t.triggers.len() { for step in 0..t.triggers[i].steps.len() { out.push(StepPlace { trigger: .Some(i), step }) } }
+    out
+}
+
+/// The places of all effects, in the same order.
+pub fn Timeline.effects(t: Timeline) -> Vec<EffectPlace> {
+    let out: Vec<EffectPlace> = []
+    for step in t.step_places() {
+        let count = match t.step(step) { .Some(own) => own.effects.len(), .None => 0 }
+        for effect in 0..count { out.push(EffectPlace { step, effect }) }
+    }
+    out
+}
+
+/// One line in a list of animations: an effect, or the same effect on neighbouring paragraphs.
+@derive(Eq, Show)
+pub struct Row {
+    pub effects: Vec<EffectPlace>,
+    /// The number of the trigger it belongs to.
+    pub trigger: Option<u64> = .None,
+}
+
+/// The list that people and agents see. Its numbers, from 1, name an animation in edits.
+pub fn Timeline.rows(t: Timeline) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for place in t.effects() {
+        if t.joins_last(out, place) { out[out.len() - 1].effects.push(place) } else { out.push(Row { effects: [place], trigger: place.step.trigger }) }
+    }
+    out
+}
+
+/// Whether an effect belongs into the last line so far.
+fn Timeline.joins_last(t: Timeline, rows: Vec<Row>, place: EffectPlace) -> bool {
+    if rows.is_empty() { return false }
+    let row: view Row = rows[rows.len() - 1]
+    if row.trigger != place.step.trigger {
+        // Two sequences can start with the same click.
+        let .Some(a) = row.trigger else { return false }
+        let .Some(b) = place.step.trigger else { return false }
+        if t.triggers[a].cause != t.triggers[b].cause { return false }
+    }
+    let .Some(last) = t.effect(row.effects[row.effects.len() - 1]) else { return false }
+    let .Some(next) = t.effect(place) else { return false }
+    follows(last, next)
+}
+
+/// Whether `next` is the same effect on the paragraphs after those of `last`.
+fn follows(last: Effect, next: Effect) -> bool {
+    let .Paragraphs(from, _) = next.part else { return false }
+    let is_after = match last.part {
+        .Body => true
+        .Paragraphs(_, to) => from > to
+        _ => false
+    }
+    is_after && last.class == next.class && last.preset == next.preset && last.subtype == next.subtype && last.shape == next.shape
+}
+
+/// Only one line of the list, which starts at once. It is for looking at that line alone.
+pub fn Timeline.only(t: Timeline, number: u64) -> Timeline {
+    let rows = t.rows()
+    // Paragraphs that wait for clicks of their own come one after the other.
+    let begin: f64 = 0.0
+    let last: f64 = 0.0
+    let own: Vec<Effect> = []
+    if number > 0 && number <= rows.len() {
+        for place in rows[number - 1].effects {
+            let .Some(found) = t.effect(place) else { continue }
+            if found.start != .With { begin = last }
+            let effect: Effect = found.to_owned()
+            effect.begin = begin
+            last = std.f64.max(effect.end(), last)
+            own.push(move effect)
+        }
+    }
+    Timeline { steps: [Step { effects: move own }], starts_itself: true }
+}

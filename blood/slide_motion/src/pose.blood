@@ -1,0 +1,497 @@
+namespace slide_motion
+
+/// No shape gets larger than this, however many effects make it grow.
+const LARGEST_SCALE: f64 = 1000000000.0
+
+/// A filter that is on a shape, and how far it is.
+@derive(Copy, Eq)
+struct Mask { filter: Filter, share: f64, way: Uncovering }
+
+/// How a shape differs from how it was drawn.
+@derive(Eq)
+pub struct Pose {
+    pub is_visible: bool = true,
+    pub opacity: f64 = 1.0,
+    /// How far it moved, in shares of the slide's width and height.
+    pub shift: drawing.Point = drawing.Point { x: 0.0, y: 0.0 },
+    /// Its size against the drawn one. Negative sizes are mirrored.
+    pub scale: drawing.Point = drawing.Point { x: 1.0, y: 1.0 },
+    /// Degrees, clockwise.
+    pub turn: f64 = 0.0,
+    /// The parts that can be seen, when it `is_cut`.
+    pub is_cut: bool = false,
+    pub regions: Vec<Region> = [],
+    /// How far it leans to the left for the way up, and down for the way to the right.
+    pub lean: drawing.Point = drawing.Point { x: 0.0, y: 0.0 },
+    /// Its colors and the form of its letters.
+    pub dress: Dress = Dress {},
+    /// Room to work in, which stays for the next frame.
+    priv masks: Vec<Mask> = [],
+    priv turns: Vec<Turn> = [],
+}
+
+/// A part of a cast that is played, by when its step was started.
+@derive(Copy, Eq)
+struct Turn { serial: u64, run: u64 }
+
+/// Back to how the shape was drawn, with the room for lists that it had.
+fn Pose.reset(mut p: Pose) {
+    p.is_visible = true
+    p.opacity = 1.0
+    p.shift = drawing.Point.at(0.0, 0.0)
+    p.scale = drawing.Point.at(1.0, 1.0)
+    p.turn = 0.0
+    p.is_cut = false
+    p.regions.clear()
+    p.lean = drawing.Point.at(0.0, 0.0)
+    if !p.dress.styles.is_empty() { p.dress.styles = Styles {} }
+    if p.dress.before.is_some() { p.dress.before = .None }
+    p.dress.colors.clear()
+    p.masks.clear()
+    p.turns.clear()
+}
+
+/// A place or size now, in shares of the slide.
+fn Pose.get(p: Pose, what: Property, base: drawing.Rect) -> f64 {
+    match what {
+        .X => base.x + base.w / 2.0 + p.shift.x
+        .Y => base.y + base.h / 2.0 + p.shift.y
+        .Width => base.w * p.scale.x
+        .Height => base.h * p.scale.y
+        .Turn => p.turn
+        .Opacity => p.opacity
+        .Lean => p.lean.x
+        .LeanDown => p.lean.y
+    }
+}
+
+/// The same from before any animation.
+fn value_before(what: Property, base: drawing.Rect) -> f64 {
+    match what {
+        .X => base.x + base.w / 2.0
+        .Y => base.y + base.h / 2.0
+        .Width => base.w
+        .Height => base.h
+        .Opacity => 1.0
+        _ => 0.0
+    }
+}
+
+fn scaled(value: f64) -> f64 { between(value, -LARGEST_SCALE, LARGEST_SCALE) }
+
+fn Pose.set(mut p: Pose, what: Property, raw: f64, base: drawing.Rect) {
+    let value = between(raw, -1000.0, 1000.0)
+    match what {
+        .X => p.shift.x = value - base.x - base.w / 2.0
+        .Y => p.shift.y = value - base.y - base.h / 2.0
+        .Width => p.scale.x = if base.w > 0.000001 { value / base.w } else { 1.0 }
+        .Height => p.scale.y = if base.h > 0.000001 { value / base.h } else { 1.0 }
+        .Turn => p.turn = value
+        .Opacity => p.opacity = value
+        .Lean => p.lean.x = between(value, -10.0, 10.0)
+        .LeanDown => p.lean.y = between(value, -10.0, 10.0)
+    }
+}
+
+/// The effects of a slide by the shape they are on. It is made once, and again when the timeline changes.
+pub struct Cues { priv by_shape: std.BTreeMap<str, Vec<EffectPlace>> }
+
+pub fn Cues.of(timeline: Timeline) -> Cues {
+    let lists: Vec<Vec<EffectPlace>> = []
+    let shapes: Vec<str> = []
+    let numbers = std.BTreeMap.new<str, u64>()
+    for place in timeline.effects() {
+        let .Some(effect) = timeline.effect(place) else { continue }
+        match numbers.get_cloned(effect.shape) {
+            .Some(number) => lists[number].push(place)
+            .None => {
+                numbers.insert(effect.shape.clone(), lists.len())
+                shapes.push(effect.shape.clone())
+                lists.push([place])
+            }
+        }
+    }
+    let by_shape = std.BTreeMap.new<str, Vec<EffectPlace>>()
+    let at: u64 = 0
+    for list in move lists {
+        by_shape.insert(shapes[at].clone(), move list)
+        at += 1
+    }
+    Cues { by_shape }
+}
+
+/// The effects on a shape or any part of it, in the order of [[Timeline.effects]].
+pub fn Cues.places(c: Cues, shape: str) -> Vec<EffectPlace> { c.by_shape.get_cloned(shape) ?? [] }
+
+/// Whether any effect is on a shape or a part of it.
+pub fn Cues.has(c: Cues, shape: str) -> bool { c.by_shape.contains(shape) }
+
+/// An effect that something takes part in, and when it starts for it.
+@derive(Copy, Eq)
+struct Cue { effect: u64, begin: f64 }
+
+/// The effects of one step, in the order in which they start.
+@derive(Copy, Eq)
+struct Run { place: StepPlace, from: u64, to: u64 }
+
+/// The effects that a part of a shape or a piece of its text takes part in.
+///
+/// Find it once for each thing that is drawn, and ask [[Playing.pose]] with it for every frame.
+@derive(Eq)
+pub struct Cast {
+    /// It isn't there until an effect brings it in.
+    pub starts_hidden: bool = false,
+    priv runs: Vec<Run> = [],
+    priv cues: Vec<Cue> = [],
+}
+
+/// Whether nothing ever changes it.
+pub fn Cast.is_empty(c: Cast) -> bool { c.cues.is_empty() }
+
+/// The effects on a part of a shape itself. Those on the whole shape are asked for apart, because they move all parts together.
+pub fn Cues.part(c: Cues, timeline: Timeline, shape: str, part: Part) -> Cast {
+    let out = Cast {}
+    let first: Option<bool> = .None
+    let .Some(places) = c.by_shape.get_view(shape) else { return out }
+    for i in 0..places.len() {
+        let place = places[i]
+        let .Some(effect) = timeline.effect(place) else { continue }
+        // What goes through the text takes the shape around it along with the first piece.
+        let is_own = if effect.spread.is_none() { covers(effect.part, part) } else { effect.part == .Whole && part == .Body }
+        if is_own { out.add(place, effect, 0.0, mut first) }
+    }
+    out.finish(first)
+    out
+}
+
+/// The effects that tell the letters or words of a text apart, for one piece of it. Its paragraph has a cast besides.
+pub fn Cues.text(c: Cues, timeline: Timeline, shape: str, paragraph: u64, spot: Spot) -> Cast {
+    let out = Cast {}
+    let first: Option<bool> = .None
+    let .Some(places) = c.by_shape.get_view(shape) else { return out }
+    for i in 0..places.len() {
+        let place = places[i]
+        let .Some(effect) = timeline.effect(place) else { continue }
+        let is_own = match effect.part {
+            .Letters(from, to) => from <= spot.from && spot.to <= to
+            .Paragraphs(from, to) => effect.spread.is_some() && from <= paragraph && paragraph <= to
+            .Whole => effect.spread.is_some()
+            .Body => false
+        }
+        if !is_own { continue }
+        let wait = match effect.spread { .Some(spread) => spread.wait(spot), .None => 0.0 }
+        out.add(place, effect, wait, mut first)
+    }
+    out.finish(first)
+    out
+}
+
+/// Whether an effect on `own` moves `part` by itself.
+fn covers(own: Part, part: Part) -> bool {
+    if own is .Paragraphs(from, to) { if part is .Paragraphs(first, last) { return from <= first && last <= to } }
+    own == part
+}
+
+/// Adds an effect. `first` is whether the first one that shows or hides something brings it in.
+fn Cast.add(mut c: Cast, place: EffectPlace, effect: Effect, wait: f64, mut first: Option<bool>) {
+    if first.is_none() {
+        for act in effect.acts.all { if act.change is .Show(on) { first = .Some(on); break } }
+    }
+    let at = c.cues.len()
+    if c.runs.is_empty() || c.runs[c.runs.len() - 1].place != place.step { c.runs.push(Run { place: place.step, from: at, to: at }) }
+    c.cues.push(Cue { effect: place.effect, begin: effect.begin + wait })
+    c.runs[c.runs.len() - 1].to = at + 1
+}
+
+fn Cast.finish(mut c: Cast, first: Option<bool>) {
+    c.starts_hidden = first == .Some(true)
+    for i in 0..c.runs.len() {
+        let run = c.runs[i]
+        if run.to - run.from < 2 { continue }
+        let own = c.cues.slice_mut(run.from, run.to)
+        std.slice.sort_by(mut own) { a, b => order_of(a.begin, b.begin) }
+    }
+}
+
+/// A step that was started.
+@derive(Copy, Eq)
+struct Started {
+    /// How many were started before it.
+    serial: u64,
+    /// Seconds on the clock of the show.
+    at: f64,
+    /// When everything in it is over that ends by itself, and only the video and sound, and all but those.
+    ends: f64,
+    media_ends: f64,
+    settles: f64,
+    /// Something goes on without end, also after the next click.
+    is_endless: bool,
+    is_endless_over: bool,
+}
+
+fn Started.of(step: Step, serial: u64, at: f64) -> Started {
+    let out = Started { serial, at, ends: 0.0, media_ends: 0.0, settles: 0.0, is_endless: false, is_endless_over: false }
+    for effect in step.effects {
+        let end = at + effect.end()
+        out.ends = std.f64.max(out.ends, end)
+        if effect.command.is_some() { out.media_ends = std.f64.max(out.media_ends, end) } else { out.settles = std.f64.max(out.settles, end) }
+        if effect.is_endless() {
+            out.is_endless = true
+            if !effect.until_click { out.is_endless_over = true }
+        }
+    }
+    out
+}
+
+/// How far a slide has been played.
+///
+/// It only knows which steps were started and when. What anything looks like at a moment is worked out from the timeline.
+pub struct Playing {
+    /// Without motion everything jumps to its end.
+    pub is_still: bool = false,
+    /// The steps of the main sequence that were started, and those of each trigger.
+    priv main: Vec<Started> = [],
+    priv triggered: Vec<Vec<Started>> = [],
+    priv next_serial: u64 = 0,
+    /// Those before this one were hurried to their end by a click.
+    priv over: u64 = 0,
+    priv ends_at: f64 = 0.0,
+    priv media_ends_at: f64 = 0.0,
+    priv settles_at: f64 = 0.0,
+    priv is_restless: bool = false,
+}
+
+pub fn Playing.new() -> Playing { Playing {} }
+
+/// Everything the slide does, already done.
+pub fn Playing.finished(timeline: Timeline) -> Playing {
+    let out = Playing {}
+    for step in timeline.steps {
+        out.main.push(Started.of(step, out.next_serial, 0.0))
+        out.next_serial += 1
+    }
+    out.over = out.next_serial
+    out.count()
+    out
+}
+
+/// Works out again when everything is over.
+fn Playing.count(mut p: Playing) {
+    p.ends_at = 0.0
+    p.media_ends_at = 0.0
+    p.settles_at = 0.0
+    p.is_restless = false
+    for one in p.main { p.count_one(one) }
+    for i in 0..p.triggered.len() { for j in 0..p.triggered[i].len() { p.count_one(p.triggered[i][j]) } }
+}
+
+fn Playing.count_one(mut p: Playing, one: Started) {
+    if one.serial < p.over {
+        if one.is_endless_over { p.is_restless = true }
+        return
+    }
+    p.ends_at = std.f64.max(p.ends_at, one.ends)
+    p.media_ends_at = std.f64.max(p.media_ends_at, one.media_ends)
+    p.settles_at = std.f64.max(p.settles_at, one.settles)
+    if one.is_endless { p.is_restless = true }
+}
+
+/// Steps of the main sequence that were started.
+pub fn Playing.done(p: Playing) -> u64 { p.main.len() }
+
+/// When everything started that ends by itself is over.
+pub fn Playing.ends(p: Playing) -> f64 { if p.is_still { p.media_ends_at } else { p.ends_at } }
+
+/// When everything that was started is where it stays. Video and sound may go on.
+pub fn Playing.settles(p: Playing) -> f64 { if p.is_still { 0.0 } else { p.settles_at } }
+
+/// Whether the picture changes from one frame to the next.
+pub fn Playing.is_moving(p: Playing, now: f64) -> bool { !p.is_still && (now < p.settles_at || p.is_restless) }
+
+/// Starts the next step of the main sequence, and ends what still runs, as a click does. There is none after the last.
+pub fn Playing.next(mut p: Playing, timeline: Timeline, now: f64) -> Option<StepPlace> {
+    let step = p.main.len()
+    let found = timeline.steps.get_view(step)?
+    p.over = p.next_serial
+    p.main.push(Started.of(found, p.next_serial, now))
+    p.next_serial += 1
+    p.count()
+    .Some(StepPlace { step })
+}
+
+/// Starts the next step that belongs to a trigger. After the last it starts again.
+pub fn Playing.trigger(mut p: Playing, timeline: Timeline, cause: Cause, now: f64) -> Option<StepPlace> {
+    let number: u64 = 0
+    while number < timeline.triggers.len() && timeline.triggers[number].cause != cause { number += 1 }
+    if number == timeline.triggers.len() { return .None }
+    for _ in p.triggered.len()..number + 1 { p.triggered.push([]) }
+    let steps = timeline.triggers[number].steps.len()
+    if p.triggered[number].len() >= steps { p.triggered[number].clear() }
+    let step = p.triggered[number].len()
+    let found = timeline.triggers[number].steps.get_view(step)?
+    p.triggered[number].push(Started.of(found, p.next_serial, now))
+    p.next_serial += 1
+    p.count()
+    .Some(StepPlace { trigger: .Some(number), step })
+}
+
+/// Takes back the last step of the main sequence, and what was triggered since. Returns false when there is none.
+pub fn Playing.back(mut p: Playing, timeline: Timeline) -> bool {
+    let first: u64 = if timeline.starts_itself { 1 } else { 0 }
+    if p.main.len() <= first { return false }
+    let from = p.main[p.main.len() - 1].serial
+    p.main.truncate(p.main.len() - 1)
+    for list in mut p.triggered { while !list.is_empty() && list[list.len() - 1].serial > from { let _ = list.try_pop() } }
+    p.over = p.next_serial
+    p.count()
+    true
+}
+
+/// The steps that were started in the same sequence as this one.
+fn Playing.sequence(p: Playing, trigger: Option<u64>) -> Option<view Vec<Started>> {
+    match trigger { .Some(number) => p.triggered.get_view(number), .None => .Some(p.main) }
+}
+
+/// The pose of something at a moment. `base` is where it was drawn, in shares of the slide.
+pub fn Playing.pose(p: Playing, timeline: Timeline, cast: Cast, base: drawing.Rect, now: f64) -> Pose {
+    let out = Pose {}
+    p.pose_into(timeline, cast, base, now, mut out)
+    out
+}
+
+/// The same as [[Playing.pose]] in place of an older pose, so that a frame needs no new memory.
+pub fn Playing.pose_into(p: Playing, timeline: Timeline, cast: Cast, base: drawing.Rect, now: f64, mut pose: Pose) {
+    pose.reset()
+    pose.is_visible = !cast.starts_hidden
+    let is_mixed = false
+    for i in 0..cast.runs.len() {
+        let run = cast.runs[i]
+        let .Some(list) = p.sequence(run.place.trigger) else { continue }
+        if run.place.step >= list.len() { continue }
+        pose.turns.push(Turn { serial: list[run.place.step].serial, run: i })
+        if run.place.trigger.is_some() { is_mixed = true }
+    }
+    // The steps of one sequence follow each other already.
+    if is_mixed { pose.turns.sort_unstable_by { a, b => a.serial.cmp(b.serial) } }
+    for i in 0..pose.turns.len() { p.play_run(timeline, cast, cast.runs[pose.turns[i].run], base, now, mut pose) }
+    pose.opacity = between(pose.opacity, 0.0, 1.0)
+    for i in 0..pose.masks.len() {
+        let mask = pose.masks[i]
+        pose.cover(mask, base)
+    }
+    pose.masks.clear()
+    pose.turns.clear()
+}
+
+/// Plays the effects of one step.
+fn Playing.play_run(p: Playing, timeline: Timeline, cast: Cast, run: Run, base: drawing.Rect, now: f64, mut pose: Pose) {
+    let .Some(step) = timeline.step(run.place) else { return }
+    let .Some(list) = p.sequence(run.place.trigger) else { return }
+    let started = list[run.place.step]
+    let time = std.f64.max(now - started.at, 0.0)
+    let was_hurried = started.serial < p.over
+    // The next click, for what waits for it.
+    let is_past = run.place.step + 1 < list.len()
+    for i in run.from..run.to {
+        let begin = cast.cues[i].begin
+        let .Some(effect) = step.effects.get_view(cast.cues[i].effect) else { continue }
+        let goes_on = effect.is_endless() && !p.is_still && !(was_hurried && effect.until_click)
+        let is_over = !goes_on && (was_hurried || p.is_still || time >= begin + effect.pace.length())
+        if !is_over && time < begin { continue }
+        if is_over && effect.rewinds { continue }
+        if is_over && effect.class == .Exit {
+            // What left is gone. When it comes back, it does so at its own place.
+            pose.is_visible = false
+        } else {
+            let own = effect.pace.at(if is_over { std.f64.INFINITY } else { time - begin }) * effect.pace.duration
+            pose.play(effect.acts, own, is_over, base)
+        }
+        if if effect.after_waits { is_past } else { is_over } { pose.play(effect.after, std.f64.INFINITY, true, base) }
+    }
+}
+
+/// Applies basic steps in the order in which they start. `time` counts from the start of the effect.
+fn Pose.play(mut p: Pose, acts: Acts, time: f64, is_over: bool, base: drawing.Rect) {
+    for i in 0..acts.all.len() {
+        let act: view Act = acts.all[acts.played(i)]
+        if time < act.begin && !is_over { continue }
+        let share = act.at(time)
+        match act.change {
+            .Show(on) => {
+                p.is_visible = on
+                // It comes back whole, whatever took it away before.
+                if on { p.masks.clear() }
+            }
+            .Mask { filter, way } => {
+                p.masks.retain { own => own.filter != filter }
+                if !(share >= 1.0 && way == .Opens) { p.masks.push(Mask { filter, share, way }) }
+            }
+            .Opacity(to) => p.opacity = to
+            .Value { property, keys, jumps } => {
+                let found = value_at(keys, share, jumps, base, p)
+                if found is .Some(value) { p.set(property, value, base) }
+            }
+            .Scale { from, to, is_factor } => {
+                let start = from ?? p.scale
+                let end = if is_factor { drawing.Point.at(start.x * to.x, start.y * to.y) } else { to }
+                p.scale = drawing.Point.at(scaled(blend(start.x, end.x, share)), scaled(blend(start.y, end.y, share)))
+            }
+            .Turn { from, by } => p.turn = (from ?? p.turn) + by * share
+            .Move(path) => p.shift = path.at(share)
+            .Color { paint, to, jumps } => p.dress.recolor(paint, to, if jumps { 1.0 } else { share })
+            .Style { to, jumps } => p.dress.restyle(to, if jumps { 1.0 } else { share })
+            .Wait => {}
+        }
+    }
+}
+
+/// The value of a property after a share of a change.
+fn value_at(keys: Vec<Key>, share: f64, jumps: bool, base: drawing.Rect, pose: Pose) -> Option<f64> {
+    let count = keys.len()
+    if count == 0 { return .None }
+    // The first key that is later.
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let middle = (low + high) / 2
+        if keys[middle].at <= share { low = middle + 1 } else { high = middle }
+    }
+    let last = if low == 0 { 0 } else { low - 1 }
+    let has_next = low > 0 && low < count
+    // A swing goes past the end, the way the last stretch went.
+    if low == count && share > 1.0 && count > 1 {
+        last = count - 2
+        has_next = true
+    }
+    let value = keys[last].value.value(share, base, pose)?
+    if has_next && !jumps {
+        let room = keys[last + 1].at - keys[last].at
+        let time = if room > 0.0 { (share - keys[last].at) / room } else { 1.0 }
+        value = blend(value, keys[last + 1].value.value(share, base, pose)?, time)
+    }
+    if keys[last].around is .Some(around) { return around.value(value, base, pose) }
+    // At the end the formula of the stretch before still counts.
+    if share >= 1.0 && count > 1 { if keys[count - 2].around is .Some(around) { return around.value(value, base, pose) } }
+    .Some(value)
+}
+
+/// Covers what a filter hides at the end of a pose.
+fn Pose.cover(mut p: Pose, mask: Mask, base: drawing.Rect) {
+    let shove = mask.filter.place(if mask.way == .Opens { mask.share } else { 1.0 - mask.share })
+    p.shift.x += shove.shift.x * base.w * p.scale.x
+    p.shift.y += shove.shift.y * base.h * p.scale.y
+    p.scale.x *= shove.scale.x
+    p.scale.y *= shove.scale.y
+    let from = p.regions.len()
+    mask.filter.push_regions(mut p.regions, mask.share, mask.way)
+    if p.regions.len() == from + 1 {
+        if p.regions[from] is .Whole(opacity) {
+            p.opacity *= opacity
+            p.regions.truncate(from)
+            return
+        }
+    }
+    // The last filter counts.
+    p.regions.drop_front(from)
+    p.is_cut = true
+}

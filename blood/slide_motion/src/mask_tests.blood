@@ -1,0 +1,84 @@
+namespace slide_motion
+
+const ALL_FILTERS: [str; 27] = [
+    "slide(fromBottom)", "slide(fromLeft)", "fade", "wipe(left)", "wipe(right)", "wipe(up)", "wipe(down)", "barn(inVertical)",
+    "barn(outHorizontal)", "box(in)", "box(out)", "circle(in)", "circle(out)", "diamond(in)", "diamond(out)", "plus(in)", "plus(out)",
+    "wheel(1)", "wheel(4)", "wheelReverse(3)", "wedge", "blinds(horizontal)", "checkerboard(across)", "checkerboard(down)",
+    "randombar(vertical)", "dissolve", "strips(downLeft)",
+]
+
+/// How often each of 400 places is covered by what can be seen.
+fn covered(filter: Filter, share: f64, way: Uncovering) -> Vec<u64> {
+    let regions = filter.regions(share, way)
+    Vec.from_fn(400) { n =>
+        let x = (n % 20).to_f64() / 20.0 + 0.021
+        let y = (n / 20).to_f64() / 20.0 + 0.017
+        let hits: u64 = 0
+        for r in regions { if r.contains(x, y) { hits += 1 } }
+        hits
+    }
+}
+
+fn total(counts: Vec<u64>) -> u64 { counts.fold(0) { sum, n => sum + n } }
+
+test "every filter uncovers more and more and takes it away again" {
+    let wrong: Vec<str> = []
+    for source in ALL_FILTERS {
+        let .Some(filter) = Filter.read(source) else { wrong.push("$source is not known"); continue }
+        if filter.write() != source { wrong.push("$source became ${filter.write()}") }
+        if total(covered(filter, 0.0, .Opens)) != 0 { wrong.push("$source starts with something") }
+        if total(covered(filter, 1.0, .Opens)) != 400 { wrong.push("$source does not show all") }
+        if total(covered(filter, 1.0, .Closes)) != 0 { wrong.push("$source leaves something") }
+        if total(covered(filter, 0.0, .Closes)) != 400 { wrong.push("$source leaves too early") }
+        let before = covered(filter, 0.02, .Opens)
+        for step in 1..=20 {
+            let now = covered(filter, step.to_f64() / 20.0, .Opens)
+            for i in 0..400 {
+                if now[i] < before[i] { wrong.push("$source shrinks at $step"); break }
+                // Parts that lie over each other would show twice in a see-through shape.
+                if now[i] > 1 { wrong.push("$source covers a place twice at $step"); break }
+            }
+            before = now
+        }
+        if source == "fade" { continue }
+        let half = total(covered(filter, 0.5, .Opens))
+        if half < 60 || half >= 340 { wrong.push("$source shows $half of 400") }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+test "names of filters are read as programs write them" {
+    assert Filter.read("image") == .None
+    assert Filter.read("wipe(left") == .None
+    assert Filter.read("wheel(999999)") == .Some(.Wheel(1))
+    assert Filter.read("wheel(200)") == .Some(.Wheel(8))
+    assert Filter.read("wheel(0)") == .Some(.Wheel(1))
+    assert Filter.read(" Wipe( LEFT ) ; fade") == .Some(.Wipe(.Left))
+    assert Filter.read("stretch(across)") == .Some(.Stretch(.None))
+    assert Filter.read("pixelate") == .Some(.Dissolve)
+    assert Filter.read("") == .None
+}
+
+test "a shape leaves the way it came" {
+    let wipe = Filter.Wipe(.Left).regions(0.25, .Closes)
+    assert !wipe[0].contains(0.2, 0.5) && wipe[0].contains(0.3, 0.5)
+    let wheel = Filter.Wheel(1).regions(0.25, .Closes)
+    assert !(wheel.any { r => r.contains(0.7, 0.2) })
+    assert wheel.any { r => r.contains(0.7, 0.7) }
+}
+
+@overflow(wrap)
+fn mixed(i: u64) -> u32 {
+    let one = (i.to_u32() + 1) * 0x9e3779b1
+    let two = (one ^ (one >> 15)) * 0x85ebca77
+    two ^ (two >> 13)
+}
+
+test "the orders that look random are the ones of Rust" {
+    let bars: Vec<u8> = Vec.from_fn(24) { i => i.to_u8() }
+    bars.sort_by_key { i => mixed(i.to_u64()) }
+    for i in 0..24 { assert bars[i] == BAR_ORDER[i] }
+    let fields: Vec<u8> = Vec.from_fn(144) { i => i.to_u8() }
+    fields.sort_by_key { i => mixed(i.to_u64()) }
+    for i in 0..144 { assert fields[i] == FIELD_ORDER[i] }
+}

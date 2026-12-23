@@ -1,0 +1,135 @@
+namespace slide_motion
+
+const NOW: str = "2026-01-31T09:30:00Z"
+const SLIDE_MIME: str = "application/vnd.openxmlformats-officedocument.presentationml.slide+xml"
+const ONE_SLIDE: str = "ppt/slides/slide1.xml"
+const LAYOUT: str = "ppt/slideLayouts/slideLayout2.xml"
+const MASTER: str = "ppt/slideMasters/slideMaster1.xml"
+
+/// A new deck with one slide of this source, made from the layout with a title and a text.
+fn deck_of(source: str) -> slide_files.Deck fails { office_files.Error } {
+    let deck = slide_files.blank(slide_files.DESIGNS[0], "Test", NOW)?
+    slide_files.part_with(mut deck.package, ONE_SLIDE, SLIDE_MIME, source)?
+    let _ = deck.package.relate(ONE_SLIDE, "slideLayout", .Part(LAYOUT.clone()))?
+    let id = deck.package.relate(deck.main, "slide", .Part(ONE_SLIDE.clone()))?
+    let main = deck.package.text(deck.main)?.replace("<p:sldIdLst/>", "<p:sldIdLst><p:sldId id=\"256\" r:id=\"$id\"/></p:sldIdLst>")
+    deck.package.set(deck.main, std.bytes.of_str(main))
+    slide_files.Deck.open(deck.save()?)?
+}
+
+/// A shape that fills a place of its layout, with a paragraph for each level.
+fn filling(id: str, place: str, levels: Vec<u64>) -> str {
+    let paragraphs = ""
+    for level in levels { paragraphs.push("<a:p><a:pPr lvl=\"$level\"/><a:r><a:t>Text</a:t></a:r></a:p>") }
+    "<p:sp><p:nvSpPr><p:cNvPr id=\"$id\" name=\"x\"/><p:cNvSpPr/><p:nvPr><p:ph $place/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/>$paragraphs</p:txBody></p:sp>"
+}
+
+/// A slide with a title, 12, and a text, 13, of three paragraphs, of which the second is below the first.
+fn filled_slide(settings: str, more: str) -> str {
+    "<p:sld ${slide_files.XMLNS} $settings><p:cSld><p:spTree>${slide_files.TREE_HEAD}${filling("12", "type=\"title\"", [0])}${filling("13", "idx=\"1\"", [0, 1, 0])}</p:spTree></p:cSld>$more</p:sld>"
+}
+
+/// One effect that brings a shape, or a paragraph of it, in.
+fn appearing(id: str, paragraph: Option<u64>, start: str) -> str {
+    let part = if paragraph is .Some(n) { "<p:txEl><p:pRg st=\"$n\" end=\"$n\"/></p:txEl>" } else { "" }
+    "<p:par><p:cTn presetID=\"1\" presetClass=\"entr\" presetSubtype=\"0\" fill=\"hold\" nodeType=\"$start\"><p:stCondLst><p:cond delay=\"0\"/></p:stCondLst><p:childTnLst><p:set><p:cBhvr><p:cTn dur=\"1\" fill=\"hold\"/><p:tgtEl><p:spTgt spid=\"$id\">$part</p:spTgt></p:tgtEl><p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val=\"visible\"/></p:to></p:set></p:childTnLst></p:cTn></p:par>"
+}
+
+/// Timing with these steps, each with its effects.
+fn timing_with(steps: Vec<str>, builds: str) -> str {
+    let all = ""
+    for own in steps {
+        let begin = if own.contains("clickEffect") { "indefinite" } else { "0" }
+        all.push("<p:par><p:cTn fill=\"hold\"><p:stCondLst><p:cond delay=\"$begin\"/></p:stCondLst><p:childTnLst><p:par><p:cTn fill=\"hold\"><p:stCondLst><p:cond delay=\"0\"/></p:stCondLst><p:childTnLst>$own</p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par>")
+    }
+    "<p:timing><p:tnLst><p:par><p:cTn id=\"1\" dur=\"indefinite\" restart=\"never\" nodeType=\"tmRoot\"><p:childTnLst><p:seq concurrent=\"1\" nextAc=\"seek\"><p:cTn id=\"2\" dur=\"indefinite\" nodeType=\"mainSeq\"><p:childTnLst>$all</p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst><p:bldLst>$builds</p:bldLst></p:timing>"
+}
+
+/// Puts XML before the end of an element of a part.
+fn put_before(mut deck: slide_files.Deck, part: str, end: str, more: str) fails { office_files.Error } {
+    deck.package.set(part, std.bytes.of_str(deck.package.text(part)?.replace(end, "$more$end")))
+}
+
+fn motion_in(mut deck: slide_files.Deck) -> Motion fails { office_files.Error } { Motion.of(deck, deck.chain(ONE_SLIDE)?) }
+
+/// The steps as text, such as `12 whole, 13 p 0 0 / 13 p 2 2`.
+fn steps_text(t: Timeline) -> str {
+    let steps: Vec<str> = []
+    for step in t.steps {
+        let own: Vec<str> = []
+        for e in step.effects { own.push("${e.shape} ${part_text(e.part)}") }
+        steps.push(std.text.join(own, ", "))
+    }
+    std.text.join(steps, " / ")
+}
+
+/// The number of the shape in a layout that has this place.
+fn place_in(deck: slide_files.Deck, part: str, is_title: bool) -> str fails { office_files.Error } {
+    let tree = deck.package.read_xml(part)?
+    let top = slide_files.shape_tree(slide_files.root_of(tree)) ?? fail bad("There are no shapes.")
+    for shape in slide_files.shapes_in(top) {
+        let .Some(place) = slide_files.Placeholder.of(shape) else { continue }
+        if place.is_title() == is_title { return number_of_shape(shape) ?? "" }
+    }
+    fail bad("There is no such place.")
+}
+
+test "text comes in as the layout says for each level" {
+    let deck = deck_of(filled_slide("", ""))?
+    let (title, body) = (place_in(deck, LAYOUT, true)?, place_in(deck, LAYOUT, false)?)
+    let steps: Vec<str> = [appearing(title, .None, "clickEffect"), "${appearing(body, .Some(0), "clickEffect")}${appearing(body, .Some(1), "withEffect")}"]
+    put_before(mut deck, LAYOUT, "</p:sldLayout>", timing_with(steps, "<p:bldP spid=\"$body\" grpId=\"0\" build=\"p\"/>"))?
+    let motion = motion_in(mut deck)?
+    assert motion.timeline.is_empty()
+    // The paragraph below the first one comes with it. The last is a click of its own.
+    assert steps_text(motion.inherited) == "12 whole / 13 p 0 0, 13 p 1 1 / 13 p 2 2"
+    // People and agents are told, but can't change it here.
+    let told = motion.json()
+    assert field(told, "animations_from_layout").len() == 2 && field(told, "animations") == .Null
+}
+
+test "shapes of the master move on every slide" {
+    let deck = deck_of(filled_slide("", ""))?
+    let band = "<p:sp><p:nvSpPr><p:cNvPr id=\"900\" name=\"Band\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/></p:sp>"
+    put_before(mut deck, MASTER, "</p:spTree>", band)?
+    // Shape 901 isn't there, so nothing waits for a click.
+    put_before(mut deck, MASTER, "</p:sldMaster>", timing_with([appearing("900", .None, "afterEffect"), appearing("901", .None, "clickEffect")], ""))?
+    let motion = motion_in(mut deck)?
+    assert steps_text(motion.inherited) == "master:900 whole" && motion.inherited.starts_itself
+    assert outer_id(false, "900") == "master:900"
+
+    // What the slide does itself comes later, and what starts by itself follows at once.
+    let own = timing_with([appearing("12", .None, "afterEffect")], "")
+    deck.package.set(ONE_SLIDE, std.bytes.of_str(filled_slide("", own)))
+    let both = motion_in(mut deck)?
+    let whole = both.inherited.then(both.timeline)
+    assert steps_text(whole) == "master:900 whole, 12 whole"
+    // A click is a step of its own.
+    deck.package.set(ONE_SLIDE, std.bytes.of_str(filled_slide("", own.replace("afterEffect", "clickEffect").replace("delay=\"0\"/></p:stCondLst><p:childTnLst><p:par>", "delay=\"indefinite\"/></p:stCondLst><p:childTnLst><p:par>"))))
+    let clicked = motion_in(mut deck)?
+    assert steps_text(clicked.inherited.then(clicked.timeline)) == "master:900 whole / 12 whole"
+
+    // A slide that hides what is behind it does not wait for it either.
+    deck.package.set(ONE_SLIDE, std.bytes.of_str(filled_slide("showMasterSp=\"0\"", own)))
+    assert motion_in(mut deck)?.inherited.is_empty()
+}
+
+test "a master with too many effects keeps the first ones" {
+    let deck = deck_of(filled_slide("", ""))?
+    let body = place_in(deck, MASTER, false)?
+    let one = appearing(body, .None, "withEffect")
+    put_before(mut deck, MASTER, "</p:sldMaster>", timing_with([one.repeat(5000)], ""))?
+    let motion = motion_in(mut deck)?
+    let count = motion.inherited.effects().len()
+    assert count > 0 && count <= MAX_EFFECTS
+}
+
+test "paragraphs of a long text come within limits" {
+    let many = Vec.from_fn(5000) { i => i % 9 }
+    let deck = deck_of(filled_slide("", "").replace(filling("13", "idx=\"1\"", [0, 1, 0]), filling("13", "idx=\"1\"", many)))?
+    let body = place_in(deck, LAYOUT, false)?
+    let all = ""
+    for i in 0..9 { all.push(appearing(body, .Some(i), "clickEffect")) }
+    put_before(mut deck, LAYOUT, "</p:sldLayout>", timing_with([all], "<p:bldP spid=\"$body\" grpId=\"0\" build=\"p\" bldLvl=\"9\"/>"))?
+    assert motion_in(mut deck)?.inherited.effects().len() <= MAX_EFFECTS
+}

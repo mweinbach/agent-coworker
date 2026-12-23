@@ -1,0 +1,195 @@
+namespace slide_motion
+
+/// Where a video or sound comes from.
+@derive(Eq, Show)
+pub enum MediaFile {
+    /// A part of the presentation.
+    Inside(str)
+    /// A file beside the presentation, as the link is written.
+    Linked(str)
+    /// An address on the internet. It is never opened from here.
+    Online(str)
+    Missing
+}
+
+/// A sound that comes with a transition or an animation, rather than from a shape on the slide.
+@derive(Eq, Show)
+pub enum Sound {
+    Play {
+        /// The relationship of the slide that leads to the file.
+        link: str,
+        file: MediaFile,
+        name: str,
+        /// Goes on until the next of these sounds.
+        loops: bool,
+        /// From 0 to 1.
+        volume: f64,
+    }
+    /// Ends the one that still plays.
+    Stop
+}
+
+/// The word for ending the sound before.
+pub const STOP: str = "stop_previous"
+
+fn sound_in(e: slide_files.Element, loops: bool, volume: f64) -> Option<Sound> {
+    .Some(.Play { link: e.rel_id("embed")?, file: .Missing, name: e.attr("name") ?? "", loops, volume })
+}
+
+/// The sound in `p:sndAc` of a transition.
+fn Sound.of_transition(transition: slide_files.Element) -> Option<Sound> {
+    let own = transition.child("sndAc")?
+    if own.child("endSnd").is_some() { return .Some(.Stop) }
+    let start = own.child("stSnd")?
+    sound_in(start.child("snd")?, start.flag("loop") ?? false, 1.0)
+}
+
+fn stops_sound(e: slide_files.Element) -> bool { e.is("cmd") && e.attr_is("cmd", "onstopaudio") }
+
+/// The sound among what goes with an effect, `p:subTnLst`.
+fn Sound.of_effect(list: slide_files.Element) -> Option<Sound> {
+    let next = list.first()
+    while next is .Some(e) {
+        if stops_sound(e) { return .Some(.Stop) }
+        if e.is("audio") { if sound_of_audio(e) is .Some(sound) { return .Some(sound) } }
+        next = e.next()
+    }
+    .None
+}
+
+fn sound_of_audio(e: slide_files.Element) -> Option<Sound> {
+    let node = e.child("cMediaNode")?
+    let target = node.path(["tgtEl", "sndTgt"])?
+    let volume = if node.flag("mute") ?? false { 0.0 } else { volume_of(node) }
+    let loops = match node.child("cTn") { .Some(own) => own.attr_is("repeatCount", "indefinite"), .None => false }
+    sound_in(target, loops, volume)
+}
+
+/// The volume of a media node, from 0 to 1.
+fn volume_of(node: slide_files.Element) -> f64 {
+    let .Some(raw) = node.attr("vol") else { return 1.0 }
+    between(slide_files.percent_of(raw) ?? 1.0, 0.0, 1.0)
+}
+
+/// The same settings that a sound on the slide has.
+pub fn Sound.media(s: Sound) -> Option<Media> {
+    let .Play { file, loops, volume, .. } = s else { return .None }
+    .Some(Media { shape: "", is_video: false, file: file.clone(), start: .Automatic, volume, loops })
+}
+
+/// How operations and readers call it.
+pub fn Sound.word(s: Sound) -> str { match s { .Play { name, .. } => name.clone(), .Stop => "$STOP" } }
+
+/// Which file a sound of a slide plays. One that is not in the presentation is never looked for.
+fn Sound.find(mut s: Sound, files: Files) {
+    let found = match s {
+        .Stop => return
+        .Play { link, .. } => files.inside(link)
+    }
+    let .Some(path) = found else { return }
+    let new: Sound = match s {
+        .Stop => .Stop
+        .Play { link, name, loops, volume, .. } => .Play { link: link.clone(), file: .Inside(path), name: name.clone(), loops, volume }
+    }
+    s = move new
+}
+
+/// The files that one part of a package leads to.
+@derive(Copy)
+struct Files { package: view office_files.Package, links: view slide_files.Links }
+
+/// The part that a relationship leads to, when it is there.
+fn Files.inside(f: Files, link: str) -> Option<str> {
+    let path = f.links.part(link)?
+    if f.package.has(path) { .Some(path.to_owned()) } else { .None }
+}
+
+fn is_online(target: str) -> bool {
+    let text = lower(target.trim_view())
+    for start in ["http://", "https://", "rtsp://", "mms://", "ftp://", "//", "\\\\"] { if text.starts_with(start) { return true } }
+    false
+}
+
+/// The file that the first of these links that is good leads to.
+fn Files.find(f: Files, links: Vec<str>) -> MediaFile {
+    let out: MediaFile = .Missing
+    for link in links {
+        let .Some(relation) = f.links.get(link) else { continue }
+        if !relation.is_external {
+            if f.inside(link) is .Some(path) { return .Inside(path) }
+        } else if is_online(relation.target) { out = .Online(relation.target.clone()) } else if !(out is .Online(_)) { out = .Linked(relation.target.clone()) }
+    }
+    out
+}
+
+/// Fills in which file the sound of a transition plays. `part` is the slide.
+pub fn Transition.find_files(mut t: Transition, package: office_files.Package, part: str) {
+    let .Some(sound) = t.sound else { return }
+    let found: Sound = sound.clone()
+    let links = slide_files.Links.of(package, part)
+    found.find(Files { package, links })
+    t.sound = .Some(move found)
+}
+
+/// Fills in which files the sounds of effects play. `part` is the slide.
+pub fn Timeline.find_files(mut t: Timeline, package: office_files.Package, part: str) {
+    let links = slide_files.Links.of(package, part)
+    let files = Files { package, links }
+    for step in mut t.steps { step.find_files(files) }
+    for trigger in mut t.triggers { for step in mut trigger.steps { step.find_files(files) } }
+}
+
+fn Step.find_files(mut s: Step, files: Files) {
+    for effect in mut s.effects {
+        let .Some(sound) = effect.sound else { continue }
+        let found: Sound = sound.clone()
+        found.find(files)
+        effect.sound = .Some(move found)
+    }
+}
+
+/// The sound that an edit asks for.
+@derive(Eq, Show)
+pub enum NewSound {
+    Silent
+    Stop
+    /// `link` is the relationship of the slide that leads to the file.
+    Play { link: str, name: str }
+}
+
+const RELATIONS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+/// `p:sndAc` for a transition, or nothing. It is empty without a sound.
+fn NewSound.transition_xml(n: NewSound) -> str {
+    match n {
+        .Silent => ""
+        .Stop => "<p:sndAc><p:endSnd/></p:sndAc>"
+        .Play { link, name } => "<p:sndAc><p:stSnd><p:snd xmlns:r=\"$RELATIONS\" r:embed=\"${escaped(link)}\" name=\"${escaped(name)}\"/></p:stSnd></p:sndAc>"
+    }
+}
+
+/// What goes with an effect. Number 0 becomes that of the effect once all numbers are known.
+fn NewSound.effect_xml(n: NewSound) -> str {
+    let begin = "<p:stCondLst><p:cond evt=\"begin\" delay=\"0\"><p:tn val=\"0\"/></p:cond></p:stCondLst>"
+    match n {
+        .Silent => ""
+        .Stop => "<p:cmd type=\"evt\" cmd=\"onstopaudio\"><p:cBhvr><p:cTn id=\"0\" display=\"0\" masterRel=\"sameClick\">$begin</p:cTn><p:tgtEl><p:sldTgt/></p:tgtEl></p:cBhvr></p:cmd>"
+        .Play { link, name } => "<p:audio><p:cMediaNode><p:cTn id=\"0\" display=\"0\" masterRel=\"sameClick\">$begin<p:endCondLst><p:cond evt=\"onStopAudio\" delay=\"0\"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:endCondLst></p:cTn><p:tgtEl><p:sndTgt xmlns:r=\"$RELATIONS\" r:embed=\"${escaped(link)}\" name=\"${escaped(name)}\"/></p:tgtEl></p:cMediaNode></p:audio>"
+    }
+}
+
+/// Puts it into an effect in place of the sound that is there.
+pub fn Entry.set_sound(e: Entry, mut tree: office_files.Xml, sound: NewSound) fails { office_files.Error } {
+    let node = tree.child(e.node, "cTn") ?? fail bad("This effect is damaged.")
+    let list = tree.ensure_after(node, "p:subTnLst", BEFORE_SUB_LIST)
+    for child in tree.elements(list) {
+        let own = slide_files.Element { tree, id: child }
+        if stops_sound(own) || own.is("audio") && own.path(["cMediaNode", "tgtEl", "sndTgt"]).is_some() { tree.detach(child) }
+    }
+    let source = sound.effect_xml()
+    if !source.is_empty() {
+        let new = tree.fragment(source)?
+        tree.append(list, new)
+    }
+    if tree.first_element(list).is_none() { tree.remove_all(node, ["subTnLst"]) }
+}

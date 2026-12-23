@@ -1,0 +1,202 @@
+namespace slide_motion
+
+/// Boxes looked at in one file, and how deep they nest.
+const MAX_BOXES: u64 = 10000
+const MAX_BOX_DEPTH: u64 = 6
+
+/// What kind of video or sound a file is, how long it takes, and how large its picture is. Only headers are read. Playing
+/// is the platform's work.
+@derive(Eq, Show)
+pub struct Probe {
+    pub is_video: bool,
+    pub extension: str,
+    pub content_type: str,
+    /// `.None` when the file does not say.
+    pub seconds: Option<f64> = .None,
+    /// Width and height in pixels.
+    pub size: Option<slide_files.Size> = .None,
+}
+
+fn sound_kind(extension: str, content_type: str) -> Probe { Probe { is_video: false, extension: extension.clone(), content_type: content_type.clone() } }
+
+fn video_kind(extension: str, content_type: str) -> Probe { Probe { is_video: true, extension: extension.clone(), content_type: content_type.clone() } }
+
+/// Four bytes with the highest first, when they are there.
+fn high_first(b: [u8], at: u64) -> Option<u64> {
+    if b.len() < 4 || at > b.len() - 4 { return .None }
+    .Some(((b[at].to_u64() * 256 + b[at + 1].to_u64()) * 256 + b[at + 2].to_u64()) * 256 + b[at + 3].to_u64())
+}
+
+fn low_first(b: [u8], at: u64) -> Option<u64> {
+    if b.len() < 4 || at > b.len() - 4 { return .None }
+    .Some(((b[at + 3].to_u64() * 256 + b[at + 2].to_u64()) * 256 + b[at + 1].to_u64()) * 256 + b[at].to_u64())
+}
+
+/// Whether these bytes are at a place.
+fn has_at(b: [u8], at: u64, word: str) -> bool {
+    if at > b.len() || b.len() - at < word.len() { return false }
+    for i in 0..word.len() { if b[at + i] != word.byte(i) { return false } }
+    true
+}
+
+/// Seconds, when they make sense.
+fn media_seconds(units: f64, rate: f64) -> Option<f64> {
+    if rate <= 0.0 { return .None }
+    let seconds = units / rate
+    if seconds > 0.0 && seconds < 1000000.0 { .Some(seconds) } else { .None }
+}
+
+/// What the boxes of an MP4 or QuickTime file say.
+@derive(Copy)
+struct Boxes { left: u64 = MAX_BOXES, seconds: Option<f64> = .None, size: Option<slide_files.Size> = .None, has_video: bool = false }
+
+fn Boxes.visit(mut x: Boxes, bytes: [u8], depth: u64) {
+    let at: u64 = 0
+    while x.left > 0 && bytes.len() - at >= 8 {
+        x.left -= 1
+        let room = bytes.len() - at
+        let head: u64 = 8
+        let length = high_first(bytes, at) ?? 0
+        if length == 0 { length = room } else if length == 1 {
+            head = 16
+            let .Some(high) = high_first(bytes, at + 8) else { return }
+            let .Some(low) = high_first(bytes, at + 12) else { return }
+            // No file is that long.
+            length = if high >= 65536 { room + 1 } else { high * 4294967296 + low }
+        }
+        // A box that ends after the file is read as far as it goes.
+        let end = std.num.min(length, room)
+        if head > end { return }
+        x.one(bytes, at + 4, bytes[at + head..at + end], depth)
+        if length > room { return }
+        at += std.num.max(length, 8)
+    }
+}
+
+/// Reads one box. Its name is at a place in `all`.
+fn Boxes.one(mut x: Boxes, all: [u8], name: u64, body: [u8], depth: u64) {
+    if has_at(all, name, "moov") || has_at(all, name, "trak") || has_at(all, name, "mdia") { if depth < MAX_BOX_DEPTH { x.visit(body, depth + 1) } }
+    if has_at(all, name, "mvhd") { x.seconds = movie_seconds(body) }
+    if has_at(all, name, "tkhd") { if track_size(body) is .Some(size) { x.size = .Some(size) } }
+    if has_at(all, name, "hdlr") && has_at(body, 8, "vide") { x.has_video = true }
+}
+
+fn movie_seconds(body: [u8]) -> Option<f64> {
+    if body.len() > 0 && body[0] == 1 {
+        let units = high_first(body, 24)?.to_f64() * 4294967296.0 + high_first(body, 28)?.to_f64()
+        return media_seconds(units, high_first(body, 20)?.to_f64())
+    }
+    media_seconds(high_first(body, 16)?.to_f64(), high_first(body, 12)?.to_f64())
+}
+
+fn track_size(body: [u8]) -> Option<slide_files.Size> {
+    if body.len() < 8 { return .None }
+    // The size is at the end, after the matrix that turns the picture.
+    let at = body.len() - 8
+    let w = high_first(body, at)?.to_f64() / 65536.0
+    let h = high_first(body, at + 4)?.to_f64() / 65536.0
+    if w < 1.0 || h < 1.0 { return .None }
+    // Phones film on their side and only say how to turn it.
+    let is_turned = at >= 36 && high_first(body, at - 36) == .Some(0)
+    .Some(if is_turned { slide_files.Size { w: h, h: w } } else { slide_files.Size { w, h } })
+}
+
+fn probe_boxes(bytes: [u8]) -> Probe {
+    let boxes = Boxes {}
+    boxes.visit(bytes, 0)
+    let is_sound = has_at(bytes, 8, "M4A ") || has_at(bytes, 8, "M4B ") || !boxes.has_video && boxes.seconds.is_some()
+    let out = if is_sound { sound_kind("m4a", "audio/mp4") } else if has_at(bytes, 8, "qt  ") { video_kind("mov", "video/quicktime") } else if has_at(bytes, 8, "M4V ") {
+        video_kind("m4v", "video/x-m4v")
+    } else { video_kind("mp4", "video/mp4") }
+    out.seconds = boxes.seconds
+    if out.is_video { out.size = boxes.size }
+    out
+}
+
+fn probe_wav(bytes: [u8]) -> Probe {
+    let out = sound_kind("wav", "audio/wav")
+    let at: u64 = 12
+    let rate: Option<u64> = .None
+    for _ in 0..MAX_BOXES {
+        let .Some(length) = low_first(bytes, at + 4) else { break }
+        if has_at(bytes, at, "fmt ") { rate = low_first(bytes, at + 16) }
+        if has_at(bytes, at, "data") {
+            if rate is .Some(own) { out.seconds = media_seconds(std.num.min(length, bytes.len() - at - 8).to_f64(), own.to_f64()) }
+            break
+        }
+        // Parts start at even places.
+        at += 8 + length + length % 2
+    }
+    out
+}
+
+/// How an MP3 frame is packed: bits per second, samples per second, and samples in it.
+@derive(Copy)
+struct Mp3Frame { bits: f64, rate: f64, samples: f64 }
+
+const FIRST_BITS: [u64; 14] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+const SECOND_BITS: [u64; 14] = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+
+fn mp3_frame(b: [u8], at: u64) -> Option<Mp3Frame> {
+    let head = high_first(b, at)?
+    // Eleven bits that are set, and the third layer.
+    if head / 2097152 != 2047 || head / 131072 % 4 != 1 { return .None }
+    let version = head / 524288 % 4
+    let bits = head / 4096 % 16
+    let speed = head / 1024 % 4
+    if bits == 0 || bits == 15 || speed == 3 || version == 1 { return .None }
+    let full: f64 = if speed == 0 { 44100.0 } else if speed == 1 { 48000.0 } else { 32000.0 }
+    let table = if version == 3 { FIRST_BITS } else { SECOND_BITS }
+    .Some(Mp3Frame {
+        bits: table[bits - 1].to_f64() * 1000.0, rate: if version == 3 { full } else if version == 2 { full / 2.0 } else { full / 4.0 },
+        samples: if version == 3 { 1152.0 } else { 576.0 },
+    })
+}
+
+fn probe_mp3(bytes: [u8]) -> Option<Probe> {
+    let from: u64 = 0
+    if has_at(bytes, 0, "ID3") {
+        if bytes.len() < 10 { return .None }
+        for i in 6..10 { from = from * 128 + bytes[i].to_u64() % 128 }
+        from += 10
+    }
+    // Players skip a little before the first frame, so some files have it.
+    let start: Option<u64> = .None
+    for i in 0..4096 { if mp3_frame(bytes, from + i).is_some() { start = .Some(from + i); break } }
+    let at = start?
+    if from == 0 && at > 0 { return .None }
+    let frame = mp3_frame(bytes, at)?
+    let out = sound_kind("mp3", "audio/mpeg")
+    // Files with a changing rate say how many frames they have.
+    let end = std.num.min(bytes.len(), at + 200)
+    for i in at..end {
+        if !has_at(bytes[..end], i, "Xing") && !has_at(bytes[..end], i, "Info") { continue }
+        if (high_first(bytes[..end], i + 4) ?? 0) % 2 == 0 { break }
+        let .Some(frames) = high_first(bytes[..end], i + 8) else { break }
+        out.seconds = media_seconds(frames.to_f64() * frame.samples, frame.rate)
+        return .Some(out)
+    }
+    out.seconds = media_seconds((bytes.len() - at).to_f64() * 8.0, frame.bits)
+    .Some(out)
+}
+
+/// What a file is, or nothing when it is not video or sound that PowerPoint takes.
+pub fn probe(bytes: [u8]) -> Option<Probe> {
+    if bytes.len() < 12 { return .None }
+    if has_at(bytes, 4, "ftyp") { return .Some(probe_boxes(bytes)) }
+    // Older QuickTime files start with what they hold.
+    if has_at(bytes, 4, "moov") || has_at(bytes, 4, "mdat") || has_at(bytes, 4, "wide") || has_at(bytes, 4, "free") || has_at(bytes, 4, "skip") {
+        let own = probe_boxes(bytes)
+        if own.is_video { own.extension = "mov"; own.content_type = "video/quicktime" }
+        return .Some(own)
+    }
+    if has_at(bytes, 0, "RIFF") && has_at(bytes, 8, "WAVE") { return .Some(probe_wav(bytes)) }
+    if has_at(bytes, 0, "RIFF") && has_at(bytes, 8, "AVI ") { return .Some(video_kind("avi", "video/x-msvideo")) }
+    if has_at(bytes, 0, "FORM") && (has_at(bytes, 8, "AIFF") || has_at(bytes, 8, "AIFC")) { return .Some(sound_kind("aiff", "audio/x-aiff")) }
+    let magic = high_first(bytes, 0)
+    if magic == .Some(807842421) { return .Some(video_kind("wmv", "video/x-ms-wmv")) }
+    if magic == .Some(440786851) { return .Some(video_kind("webm", "video/webm")) }
+    // The two bytes ff f0, ff f1, ff f8 and ff f9 start a frame of AAC.
+    if bytes[0] == 255 && (bytes[1] == 240 || bytes[1] == 241 || bytes[1] == 248 || bytes[1] == 249) { return .Some(sound_kind("aac", "audio/aac")) }
+    probe_mp3(bytes)
+}

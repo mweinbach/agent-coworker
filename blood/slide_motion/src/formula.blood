@@ -1,0 +1,352 @@
+namespace slide_motion
+
+/// Deeper or longer formulas are not evaluated.
+const FORMULA_DEPTH: u64 = 32
+const FORMULA_LENGTH: u64 = 2000
+/// Numbers that wait for their sign. Less than four are open on each level.
+const FORMULA_ROOM: u64 = 136
+
+/// A number of the shape that a step changes. Places and sizes are shares of the slide.
+@derive(Copy, Eq, Show)
+pub enum Property {
+    X
+    Y
+    Width
+    Height
+    /// Degrees, clockwise.
+    Turn
+    Opacity
+    /// How far it leans: the way across for the way down, and the other way around.
+    Lean
+    LeanDown
+}
+
+/// The property that a name in a file stands for.
+fn property(name: str) -> Option<Property> {
+    if name == "ppt_x" { return .Some(.X) }
+    if name == "ppt_y" { return .Some(.Y) }
+    if name == "ppt_w" { return .Some(.Width) }
+    if name == "ppt_h" { return .Some(.Height) }
+    if name == "r" || name == "ppt_r" || name == "style.rotation" { return .Some(.Turn) }
+    if name == "style.opacity" { return .Some(.Opacity) }
+    if name == "xshear" || name == "ppt_xshear" { return .Some(.Lean) }
+    if name == "yshear" || name == "ppt_yshear" { return .Some(.LeanDown) }
+    .None
+}
+
+@derive(Copy, Eq)
+enum Function { Abs, Acos, Asin, Atan, Ceil, Cos, Cosh, Deg, Exp, Floor, Ln, Max, Min, Rad, Sin, Sinh, Sqrt, Tan, Tanh, Rand }
+
+fn function(name: str) -> Option<Function> {
+    if name == "sin" { return .Some(.Sin) }
+    if name == "cos" { return .Some(.Cos) }
+    if name == "abs" { return .Some(.Abs) }
+    if name == "acos" { return .Some(.Acos) }
+    if name == "asin" { return .Some(.Asin) }
+    if name == "atan" { return .Some(.Atan) }
+    if name == "ceil" { return .Some(.Ceil) }
+    if name == "cosh" { return .Some(.Cosh) }
+    if name == "deg" { return .Some(.Deg) }
+    if name == "exp" { return .Some(.Exp) }
+    if name == "floor" { return .Some(.Floor) }
+    if name == "ln" { return .Some(.Ln) }
+    if name == "max" { return .Some(.Max) }
+    if name == "min" { return .Some(.Min) }
+    if name == "rad" { return .Some(.Rad) }
+    if name == "sinh" { return .Some(.Sinh) }
+    if name == "sqrt" { return .Some(.Sqrt) }
+    if name == "tan" { return .Some(.Tan) }
+    if name == "tanh" { return .Some(.Tanh) }
+    if name == "rand" { return .Some(.Rand) }
+    .None
+}
+
+/// One step of working a formula out. Each takes its numbers from the end of a list and puts its own there.
+@derive(Copy, Eq)
+enum Sum {
+    Number(f64)
+    /// `$`: how far along the change is, or the value to change.
+    Share
+    /// A property now.
+    Now(Property)
+    /// A property before any animation, which files write with a `#`.
+    Before(Property)
+    Negative
+    Add
+    Less
+    Times
+    Over
+    Rest
+    Power
+    Call(Function)
+}
+
+/// One of the small formulas that PowerPoint writes for positions and sizes, such as `1+#ppt_h/2`.
+///
+/// It is read once into the order in which it is worked out, with its names already looked up.
+@derive(Eq)
+struct Formula {
+    sums: Vec<Sum>,
+    /// It names something that nobody knows, so it never has a value.
+    is_unknown: bool,
+}
+
+struct FormulaReader {
+    text: view str,
+    at: u64 = 0,
+    sums: Vec<Sum> = [],
+    is_unknown: bool = false,
+    /// Numbers in the list at this place, and the most there were.
+    open: u64 = 0,
+    most: u64 = 0,
+}
+
+fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '_' || b == '.' }
+
+/// A sign outside of brackets, after any spaces.
+fn FormulaReader.peek(mut r: FormulaReader) -> u8 {
+    while r.at < r.text.len() && std.text.is_ascii_space(r.text.byte(r.at)) { r.at += 1 }
+    if r.at < r.text.len() { r.text.byte(r.at) } else { 0 }
+}
+
+fn FormulaReader.take(mut r: FormulaReader, sign: u8) -> bool {
+    if r.peek() != sign { return false }
+    r.at += 1
+    true
+}
+
+fn FormulaReader.put(mut r: FormulaReader, sum: Sum) {
+    match sum {
+        .Number(_) => r.open += 1
+        .Share => r.open += 1
+        .Now(_) => r.open += 1
+        .Before(_) => r.open += 1
+        .Negative => {}
+        .Call(kind) => if kind == .Max || kind == .Min { r.open -= 1 }
+        _ => r.open -= 1
+    }
+    r.most = std.num.max(r.most, r.open)
+    r.sums.push(sum)
+}
+
+fn FormulaReader.sum(mut r: FormulaReader, depth: u64) -> Option<()> {
+    r.product(depth)?
+    loop {
+        let sign = r.peek()
+        if sign != '+' && sign != '-' { return .Some(()) }
+        r.at += 1
+        r.product(depth)?
+        r.put(if sign == '+' { .Add } else { .Less })
+    }
+}
+
+fn FormulaReader.product(mut r: FormulaReader, depth: u64) -> Option<()> {
+    r.signed(depth)?
+    loop {
+        let sign = r.peek()
+        if sign != '*' && sign != '/' && sign != '%' { return .Some(()) }
+        r.at += 1
+        r.signed(depth)?
+        r.put(if sign == '*' { .Times } else if sign == '/' { .Over } else { .Rest })
+    }
+}
+
+fn FormulaReader.signed(mut r: FormulaReader, depth: u64) -> Option<()> {
+    let is_negative = false
+    loop {
+        if r.take('-') { is_negative = !is_negative } else if !r.take('+') { break }
+    }
+    r.value(depth)?
+    if r.take('^') {
+        if depth == 0 { return .None }
+        r.signed(depth - 1)?
+        r.put(.Power)
+    }
+    if is_negative { r.put(.Negative) }
+    .Some(())
+}
+
+fn FormulaReader.value(mut r: FormulaReader, depth: u64) -> Option<()> {
+    if depth == 0 { return .None }
+    let first = r.peek()
+    if first == '(' {
+        r.at += 1
+        r.sum(depth - 1)?
+        return if r.take(')') { .Some(()) } else { .None }
+    }
+    if std.text.is_ascii_digit(first) || first == '.' {
+        let value = r.number()?
+        r.put(.Number(value))
+        return .Some(())
+    }
+    if !std.text.is_ascii_alpha(first) && first != '#' && first != '$' { return .None }
+    let from = r.at
+    r.at += 1
+    while r.at < r.text.len() && is_name_byte(r.text.byte(r.at)) { r.at += 1 }
+    let name = lower(r.text[from..r.at])
+    if r.take('(') { r.call(name, depth - 1) } else { r.named(name) }
+}
+
+fn FormulaReader.number(mut r: FormulaReader) -> Option<f64> {
+    let from = r.at
+    while r.at < r.text.len() && (std.text.is_ascii_digit(r.text.byte(r.at)) || r.text.byte(r.at) == '.') { r.at += 1 }
+    // An exponent such as 1.5e-3.
+    if r.at < r.text.len() && (r.text.byte(r.at) == 'e' || r.text.byte(r.at) == 'E') {
+        let to = r.at + 1
+        if to < r.text.len() && (r.text.byte(to) == '+' || r.text.byte(to) == '-') { to += 1 }
+        let digits = to
+        while to < r.text.len() && std.text.is_ascii_digit(r.text.byte(to)) { to += 1 }
+        if to > digits { r.at = to }
+    }
+    // A number that Rust and PowerPoint can't hold makes the whole formula worth nothing, not only this part.
+    let value = office_files.number_of(r.text[from..r.at])?
+    .Some(if is_number(value) { value } else { std.f64.INFINITY })
+}
+
+fn FormulaReader.named(mut r: FormulaReader, name: str) -> Option<()> {
+    if name == "$$" { r.put(.Share); return .Some(()) }
+    if name == "pi" { r.put(.Number(std.f64.PI)); return .Some(()) }
+    if name == "e" { r.put(.Number(std.f64.E)); return .Some(()) }
+    let is_before = name.starts_with("#")
+    let found = property(if is_before { name[1..] } else { name[0..] })
+    if found is .Some(known) {
+        r.put(if is_before { .Before(known) } else { .Now(known) })
+    } else {
+        r.is_unknown = true
+        r.put(.Number(0.0))
+    }
+    .Some(())
+}
+
+/// The values of a function, up to its closing bracket. Those it doesn't use are read and forgotten.
+fn FormulaReader.call(mut r: FormulaReader, name: str, depth: u64) -> Option<()> {
+    let kind = function(name)
+    let wanted: u64 = if kind == .Some(.Max) || kind == .Some(.Min) { 2 } else { 1 }
+    r.sum(depth)?
+    let count: u64 = 1
+    while r.take(',') {
+        let kept = r.sums.len()
+        let open = r.open
+        let is_unknown = r.is_unknown
+        r.sum(depth)?
+        count += 1
+        if count > wanted {
+            r.sums.truncate(kept)
+            r.open = open
+            r.is_unknown = is_unknown
+        }
+    }
+    if !r.take(')') { return .None }
+    let .Some(known) = kind else {
+        r.is_unknown = true
+        return .Some(())
+    }
+    if count < wanted {
+        r.is_unknown = true
+        return .Some(())
+    }
+    r.put(.Call(known))
+    .Some(())
+}
+
+fn lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() { out.push_byte(std.text.ascii_lower(text.byte(i))) }
+    text_of(out)
+}
+
+/// Reads a formula. There is none when it isn't one that this code knows.
+fn Formula.read(source: str) -> Option<Formula> {
+    if source.len() > FORMULA_LENGTH { return .None }
+    let r = FormulaReader { text: source[0..] }
+    r.sum(FORMULA_DEPTH)?
+    let _ = r.peek()
+    if r.at < source.len() || r.most > FORMULA_ROOM { return .None }
+    .Some(Formula { sums: r.sums, is_unknown: r.is_unknown })
+}
+
+/// The value of a formula: `share` stands for `$`, and the names for what `pose` and `base` say.
+fn Formula.value(f: Formula, share: f64, base: drawing.Rect, pose: Pose) -> Option<f64> {
+    if f.is_unknown { return .None }
+    // Most are a single number or name.
+    if f.sums.len() == 1 { return known_number(simple_value(f.sums[0], share, base, pose)) }
+    let room: [f64; 136] = [0.0; 136]
+    let count: u64 = 0
+    for sum in f.sums {
+        match sum {
+            .Negative => room[count - 1] = -room[count - 1]
+            .Call(kind) => {
+                if kind == .Max || kind == .Min {
+                    count -= 1
+                    room[count - 1] = larger_or_smaller(kind, room[count - 1], room[count])
+                } else {
+                    room[count - 1] = called(kind, room[count - 1])
+                }
+            }
+            .Add => { count -= 1; room[count - 1] = room[count - 1] + room[count] }
+            .Less => { count -= 1; room[count - 1] = room[count - 1] - room[count] }
+            .Times => { count -= 1; room[count - 1] = room[count - 1] * room[count] }
+            .Over => { count -= 1; room[count - 1] = room[count - 1] / room[count] }
+            .Rest => { count -= 1; room[count - 1] = rest_of(room[count - 1], room[count]) }
+            .Power => { count -= 1; room[count - 1] = std.f64.pow(room[count - 1], room[count]) }
+            _ => {
+                room[count] = simple_value(sum, share, base, pose)
+                count += 1
+            }
+        }
+    }
+    known_number(room[0])
+}
+
+fn known_number(value: f64) -> Option<f64> { if is_number(value) { .Some(value) } else { .None } }
+
+fn simple_value(sum: Sum, share: f64, base: drawing.Rect, pose: Pose) -> f64 {
+    match sum {
+        .Number(n) => n
+        .Share => share
+        .Now(what) => pose.get(what, base)
+        .Before(what) => value_before(what, base)
+        _ => 0.0
+    }
+}
+
+/// What is left of `a` after whole steps of `b`, with the sign of `a`.
+fn rest_of(a: f64, b: f64) -> f64 {
+    let size = std.f64.abs(b)
+    if !(size > 0.0) || !drawing.is_finite(a) { return std.f64.NAN }
+    if !drawing.is_finite(size) { return a }
+    let rest = std.f64.rem_euclid(std.f64.abs(a), size)
+    if a < 0.0 { -rest } else { rest }
+}
+
+fn larger_or_smaller(kind: Function, a: f64, b: f64) -> f64 {
+    if a != a { return b }
+    if b != b { return a }
+    if (a > b) == (kind == .Max) { a } else { b }
+}
+
+fn called(kind: Function, a: f64) -> f64 {
+    match kind {
+        .Abs => std.f64.abs(a)
+        .Acos => std.f64.acos(a)
+        .Asin => std.f64.asin(a)
+        .Atan => std.f64.atan(a)
+        .Ceil => std.f64.ceil(a)
+        .Cos => std.f64.cos(a)
+        .Cosh => std.f64.cosh(a)
+        .Deg => a * (180.0 / std.f64.PI)
+        .Exp => std.f64.exp(a)
+        .Floor => std.f64.floor(a)
+        .Ln => std.f64.ln(a)
+        .Rad => a * (std.f64.PI / 180.0)
+        .Sin => std.f64.sin(a)
+        .Sinh => std.f64.sinh(a)
+        .Sqrt => std.f64.sqrt(a)
+        .Tan => std.f64.tan(a)
+        .Tanh => std.f64.tanh(a)
+        // A new number for every frame would only flicker.
+        .Rand => a / 2.0
+        .Max => a
+        .Min => a
+    }
+}

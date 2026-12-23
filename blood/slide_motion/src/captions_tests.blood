@@ -1,0 +1,39 @@
+namespace slide_motion
+
+const CAPTION_FILE: str = "\u{feff}WEBVTT - talk\n\nNOTE a note\n--\n\n1\n00:01.000 --> 00:02.500 line:0\n<v Ann>Hello &amp; <i>welcome</i>\nto &lt;Rust&gt;\n\n01:00:00.000 --> 01:00:01.000\r\nLate\r\n\n00:05.000 --> 00:04.000\nWrong\n\nx --> y\nWrong\n"
+
+test "captions have their words and times" {
+    let own = captions(std.bytes.of_str(CAPTION_FILE))
+    assert own == [Caption { from: 1.0, to: 2.5, text: "Hello & welcome\nto <Rust>" }, Caption { from: 3600.0, to: 3601.0, text: "Late" }]
+    assert captions(std.bytes.of_str("1\n00:00:01,000 --> 00:00:02,000\nHi")).is_empty()
+}
+
+test "damaged captions never break" {
+    let dice = Dice { seed: 7 }
+    let good = std.bytes.of_str(CAPTION_FILE)
+    let marks = "<>&:-.\n\0"
+    for _ in 0..1500 {
+        let bytes: Vec<u8> = good.clone()
+        for _ in 0..dice.below(9) {
+            let at = dice.below(bytes.len())
+            let way = dice.below(3)
+            if way == 0 { bytes[at] = dice.below(256).to_u8() } else if way == 1 { bytes = bytes.slice(0, std.num.max(at, 1)) } else { bytes[at] = marks.byte(dice.below(8)) }
+        }
+        for own in captions(bytes) { assert drawing.is_finite(own.from) && own.to > own.from }
+    }
+    // A file can also stop anywhere.
+    for end in 0..good.len() { let _ = captions(good[..end]) }
+}
+
+test "long captions are cut" {
+    let head = "WEBVTT\n\n00:00.000 --> 00:01.000\n"
+    let lines = captions(std.bytes.of_str("$head${"a\n".repeat(100000)}"))
+    assert lines.len() == 1 && lines[0].text.len() <= MAX_CAPTION_TEXT + 2
+    // One line without an end as well, and never inside a letter.
+    let line = captions(std.bytes.of_str("$head${"é".repeat(2000000)}"))
+    assert line.len() == 1 && line[0].text.len() <= MAX_CAPTION_TEXT + 2 && line[0].text.starts_with("éé")
+    let marks = captions(std.bytes.of_str("$head${"<&amp;".repeat(500000)}"))
+    assert marks.is_empty()
+    let many = "00:00.000 --> 00:01.000\na\n\n".repeat(60000)
+    assert captions(std.bytes.of_str("WEBVTT\n\n$many")).len() == MAX_CAPTIONS
+}

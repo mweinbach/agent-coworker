@@ -1,0 +1,468 @@
+namespace slide_motion
+
+const P159: str = "http://schemas.microsoft.com/office/powerpoint/2015/09/main"
+/// The longest transition that a file can ask for, and the longest wait after it, in seconds.
+const MAX_TRANSITION: f64 = 3600.0
+/// The longest transition that an edit can ask for.
+const MAX_NEW_TRANSITION: f64 = 60.0
+
+@derive(Copy, Eq, Show)
+pub enum TransitionGroup {
+    Subtle
+    Exciting
+    /// Only the content moves.
+    Content
+}
+
+/// A transition that edits can set.
+@derive(Eq, Show)
+pub struct TransitionInfo {
+    pub name: str,
+    /// The name people see.
+    pub label: str,
+    /// The first one is the usual one.
+    pub directions: Vec<str>,
+    pub group: TransitionGroup,
+}
+
+/// The ones that only place, clip, and fade the slides, with their names for people.
+const PLAIN: [(str, str); 21] = [
+    ("none", "None"), ("cut", "Cut"), ("fade", "Fade"), ("morph", "Morph"), ("push", "Push"), ("wipe", "Wipe"), ("split", "Split"), ("reveal", "Reveal"),
+    ("cover", "Cover"), ("uncover", "Uncover"), ("random_bars", "Random bars"), ("shape", "Shape"), ("zoom", "Zoom"), ("wheel", "Clock"),
+    ("wheel_reverse", "Clock, backwards"), ("wedge", "Wedge"), ("strips", "Strips"), ("blinds", "Blinds"), ("checkerboard", "Checkerboard"),
+    ("dissolve", "Dissolve"), ("random", "Random"),
+]
+
+fn from_all_sides() -> Vec<str> {
+    ["from_right", "from_left", "from_top", "from_bottom", "from_top_left", "from_top_right", "from_bottom_left", "from_bottom_right"]
+}
+
+fn strip_directions() -> Vec<str> { ["from_top_right", "from_bottom_right", "from_top_left", "from_bottom_left"] }
+
+fn plain_directions(name: str) -> Vec<str> {
+    if name == "cut" || name == "fade" { return ["smoothly", "through_black"] }
+    if name == "morph" { return ["by_object", "by_word", "by_character"] }
+    if name == "push" { return ["from_bottom", "from_left", "from_right", "from_top"] }
+    if name == "wipe" { return ["from_right", "from_left", "from_top", "from_bottom"] }
+    if name == "split" { return ["vertical_out", "vertical_in", "horizontal_in", "horizontal_out"] }
+    if name == "reveal" { return ["from_right", "from_left", "through_black_from_right", "through_black_from_left"] }
+    if name == "cover" || name == "uncover" { return from_all_sides() }
+    if name == "random_bars" || name == "blinds" { return ["vertical", "horizontal"] }
+    if name == "shape" { return ["circle", "diamond", "plus"] }
+    if name == "zoom" { return ["in", "out"] }
+    if name == "wheel" || name == "wheel_reverse" { return ["1", "2", "3", "4", "8"] }
+    if name == "strips" { return strip_directions() }
+    if name == "checkerboard" { return ["across", "down"] }
+    []
+}
+
+fn ShadeRow.info(r: ShadeRow) -> TransitionInfo {
+    let directions: Vec<str> = []
+    for one in r.options() { if !one.direction.is_empty() { directions.push(one.direction.clone()) } }
+    TransitionInfo { name: r.name.clone(), label: r.label.clone(), directions, group: if r.kind.moves_content() { .Content } else { .Exciting } }
+}
+
+/// Every transition that edits can set, with "none" first.
+pub fn transitions() -> Vec<TransitionInfo> {
+    let out: Vec<TransitionInfo> = Vec.with_capacity(PLAIN.len() + SHADES.len())
+    for (name, label) in PLAIN { out.push(TransitionInfo { name: name.clone(), label: label.clone(), directions: plain_directions(name), group: .Subtle }) }
+    for row in SHADES { out.push(row.info()) }
+    out
+}
+
+pub fn TransitionInfo.of(name: str) -> Option<TransitionInfo> {
+    for (own, label) in PLAIN { if own == name { return .Some(TransitionInfo { name: own.clone(), label: label.clone(), directions: plain_directions(own), group: .Subtle }) } }
+    for row in SHADES { if row.name == name { return .Some(row.info()) } }
+    .None
+}
+
+/// What it does in each of its directions.
+pub fn TransitionInfo.kinds(i: TransitionInfo) -> Vec<TransitionKind> {
+    let out: Vec<TransitionKind> = []
+    let directions: Vec<str> = if i.directions.is_empty() { [""] } else { i.directions.clone() }
+    for direction in directions {
+        let own = try {
+            let tree = office_files.Xml.parse(kind_xml(i.name, direction)?, .Slide)?
+            Option.Some(kind_of(slide_files.root_of(tree)).kind)
+        } catch { office_files.Error { .. } => .None }
+        if own is .Some(kind) { out.push(kind) }
+    }
+    out
+}
+
+/// How a morph matches text.
+@derive(Copy, Eq, Show)
+pub enum MorphBy { Object, Word, Character }
+
+@derive(Copy, Eq, Show)
+pub enum TransitionKind {
+    Cut { through_black: bool }
+    Fade { through_black: bool }
+    /// Uncovers the new slide part by part.
+    Mask(Filter)
+    /// The new slide comes in from an edge and pushes the old one out.
+    Push(Edge)
+    /// The new slide moves this way onto the old one,
+    Cover(Way)
+    /// or the old slide moves off the new one.
+    Uncover(Way)
+    /// Both drift away from the edge while they fade.
+    Reveal { from: Edge, through_black: bool }
+    Zoom { inward: bool }
+    /// Bends or breaks the whole picture.
+    Shade(Shade)
+    /// Shapes that both slides have move to their new place.
+    Morph(MorphBy)
+    /// One of the others, chosen again for every show.
+    Random
+}
+
+/// What a random transition is this time. `seed` can be any number.
+pub fn TransitionKind.settled(k: TransitionKind, seed: u64) -> TransitionKind {
+    if k != .Random { return k }
+    let usable: Vec<TransitionInfo> = []
+    for own in transitions() { if own.name != "none" && own.name != "cut" && own.name != "random" && own.name != "morph" { usable.push(own.clone()) } }
+    let kinds = usable[seed % usable.len()].kinds()
+    if kinds.is_empty() { .Fade { through_black: false } } else { kinds[seed / usable.len() % kinds.len()] }
+}
+
+@derive(Eq, Show)
+pub struct Transition {
+    /// `.None` when the slide only appears.
+    pub kind: Option<TransitionKind>,
+    /// As in [[transitions]], or the name in the file when it is not one of those.
+    pub name: str,
+    pub direction: Option<str> = .None,
+    /// Seconds.
+    pub duration: f64,
+    pub on_click: bool = true,
+    /// Goes on by itself after this many seconds.
+    pub after: Option<f64> = .None,
+    pub sound: Option<Sound> = .None,
+}
+
+/// Where a movement starts when it goes the way `dir` says.
+fn edge_of(way: str) -> Edge {
+    if way.starts_with("u") { return .Bottom }
+    if way.starts_with("d") { return .Top }
+    if way.starts_with("r") { .Left } else { .Right }
+}
+
+fn from_edge(edge: Edge) -> str { match edge { .Left => "from_left", .Right => "from_right", .Top => "from_top", .Bottom => "from_bottom" } }
+
+/// How a file calls the way of something that comes from a side.
+fn side_code(direction: str) -> str {
+    if direction == "from_left" { return "r" }
+    if direction == "from_top" { return "d" }
+    if direction == "from_bottom" { "u" } else { "l" }
+}
+
+/// Where something moves that comes from a side or corner.
+fn way_from(direction: str) -> Way {
+    Way {
+        x: if direction.contains("left") { 1 } else if direction.contains("right") { -1 } else { 0 },
+        y: if direction.contains("top") { 1 } else if direction.contains("bottom") { -1 } else { 0 },
+    }
+}
+
+/// How a file calls that.
+fn Way.code(w: Way) -> str { "${if w.x < 0 { "l" } else if w.x > 0 { "r" } else { "" }}${if w.y < 0 { "u" } else if w.y > 0 { "d" } else { "" }}" }
+
+/// The one of these directions that a file calls `code`.
+fn direction_with(all: Vec<str>, code: str) -> Option<str> {
+    for own in all { if way_from(own).code() == code { return .Some(own.clone()) } }
+    .None
+}
+
+fn branch_with_transition(wrapper: slide_files.Element) -> Option<slide_files.Element> {
+    let next = wrapper.first()
+    while next is .Some(branch) {
+        if branch.child("transition").is_some() { return next }
+        next = branch.next()
+    }
+    .None
+}
+
+/// The transition in a slide, also inside of `mc:AlternateContent`, whose newest form comes first.
+pub fn transition_of(slide: slide_files.Element) -> Option<slide_files.Element> {
+    let next = slide.first()
+    while next is .Some(e) {
+        if e.is("transition") { return next }
+        if e.is("AlternateContent") { if branch_with_transition(e) is .Some(branch) { return branch.child("transition") } }
+        next = e.next()
+    }
+    .None
+}
+
+/// The element that says what a transition does. The others are for its sound and for later versions.
+fn kind_element(transition: slide_files.Element) -> Option<slide_files.Element> {
+    let next = transition.first()
+    while next is .Some(e) {
+        if !e.is("sndAc") && !e.is("extLst") { return next }
+        next = e.next()
+    }
+    .None
+}
+
+/// What a transition does, with its names in edits.
+struct ReadKind { kind: TransitionKind, name: str, direction: Option<str> = .None }
+
+fn kind_of(e: slide_files.Element) -> ReadKind {
+    if plain_kind(e) is .Some(own) { return own }
+    if read_shade(e) is .Some(own) {
+        let direction: Option<str> = if own.direction.is_empty() { .None } else { .Some(own.direction.clone()) }
+        return ReadKind { kind: .Shade(own.shade), name: own.name.clone(), direction }
+    }
+    // One from a later version than this knows.
+    ReadKind { kind: .Fade { through_black: false }, name: e.attr("prst") ?? e.local().to_owned() }
+}
+
+fn named(kind: TransitionKind, name: str, direction: str) -> Option<ReadKind> {
+    // A file can have a value that edits don't offer, such as five spokes.
+    let known = plain_directions(name).contains(direction)
+    .Some(ReadKind { kind, name: name.clone(), direction: if known { .Some(direction.clone()) } else { .None } })
+}
+
+fn plain_kind(e: slide_files.Element) -> Option<ReadKind> {
+    let way = e.attr("dir") ?? ""
+    let edge = edge_of(way)
+    let through_black = e.flag("thruBlk") ?? false
+    let dark = if through_black { "through_black" } else { "smoothly" }
+    if e.is("cut") { return named(.Cut { through_black }, "cut", dark) }
+    if e.is("fade") { return named(.Fade { through_black }, "fade", dark) }
+    if e.is("push") { return named(.Push(edge), "push", from_edge(edge)) }
+    if e.is("cover") || e.is("pull") {
+        let side = direction_with(from_all_sides(), way) ?? "from_right"
+        return if e.is("cover") { named(.Cover(way_from(side)), "cover", side) } else { named(.Uncover(way_from(side)), "uncover", side) }
+    }
+    if e.is("reveal") { return named(.Reveal { from: edge, through_black }, "reveal", if through_black { "through_black_${from_edge(edge)}" } else { from_edge(edge) }) }
+    if e.is("zoom") { return named(.Zoom { inward: way == "in" }, "zoom", if way == "in" { "in" } else { "out" }) }
+    if e.is("morph") {
+        if e.attr_is("option", "byWord") { return named(.Morph(.Word), "morph", "by_word") }
+        return if e.attr_is("option", "byChar") { named(.Morph(.Character), "morph", "by_character") } else { named(.Morph(.Object), "morph", "by_object") }
+    }
+    if e.is("random") { return named(.Random, "random", "") }
+    mask_kind(e, way)
+}
+
+fn mask_kind(e: slide_files.Element, way: str) -> Option<ReadKind> {
+    let upright = way == "vert"
+    let lie = if upright { "vertical" } else { "horizontal" }
+    if e.is("wipe") { return named(.Mask(.Wipe(edge_of(way))), "wipe", from_edge(edge_of(way))) }
+    if e.is("split") {
+        let stands = e.attr_is("orient", "vert")
+        let inward = way == "in"
+        return named(.Mask(.Barn { upright: stands, inward }), "split", "${if stands { "vertical" } else { "horizontal" }}_${if inward { "in" } else { "out" }}")
+    }
+    if e.is("randomBar") { return named(.Mask(.RandomBars { upright }), "random_bars", lie) }
+    if e.is("blinds") { return named(.Mask(.Blinds { upright }), "blinds", lie) }
+    if e.is("checker") { return named(.Mask(.Checkerboard { down: upright }), "checkerboard", if upright { "down" } else { "across" }) }
+    if e.is("circle") { return named(.Mask(.Circle { inward: false }), "shape", "circle") }
+    if e.is("diamond") { return named(.Mask(.Diamond { inward: false }), "shape", "diamond") }
+    if e.is("plus") { return named(.Mask(.Plus { inward: false }), "shape", "plus") }
+    if e.is("wedge") { return named(.Mask(.Wedge), "wedge", "") }
+    if e.is("dissolve") { return named(.Mask(.Dissolve), "dissolve", "") }
+    if e.is("wheel") || e.is("wheelReverse") {
+        let count = number_attr(e, "spokes") ?? 4
+        let spokes = if count > 255 { 4 } else { std.num.clamp(count, 1, 8) }
+        return if e.is("wheel") { named(.Mask(.Wheel(spokes.to_u8())), "wheel", "$spokes") } else { named(.Mask(.WheelReverse(spokes.to_u8())), "wheel_reverse", "$spokes") }
+    }
+    if e.is("strips") {
+        let direction = direction_with(strip_directions(), way) ?? "from_bottom_right"
+        return named(.Mask(.Strips { right: direction.ends_with("right"), bottom: direction.contains("bottom") }), "strips", direction)
+    }
+    .None
+}
+
+/// Seconds from thousandths.
+fn transition_time(raw: Option<str>) -> Option<f64> { .Some(between(number_in(raw?)? / 1000.0, 0.0, MAX_TRANSITION)) }
+
+/// Reads how a slide comes in. `slide` is its root. [[Transition.find_files]] says where its sound is.
+pub fn Transition.read(slide: slide_files.Element) -> Option<Transition> {
+    let e = transition_of(slide)?
+    let own: Option<ReadKind> = if kind_element(e) is .Some(kind) { .Some(kind_of(kind)) } else { .None }
+    let usual: f64 = if e.attr_is("spd", "slow") { 1.5 } else if e.attr_is("spd", "med") { 0.75 } else { 0.5 }
+    let out = Transition {
+        kind: .None, name: "none", duration: transition_time(e.rel_id("dur")) ?? usual, on_click: e.flag("advClick") ?? true,
+        after: transition_time(e.attr("advTm")), sound: Sound.of_transition(e),
+    }
+    if own is .Some(found) {
+        out.kind = .Some(found.kind)
+        out.name = found.name.clone()
+        out.direction = found.direction.clone()
+        if found.kind is .Cut { through_black } && !through_black { out.duration = 0.0 }
+    }
+    .Some(out)
+}
+
+/// The element for a kind and direction from [[transitions]].
+fn kind_xml(name: str, direction: str) -> str fails { office_files.Error } {
+    if shade_xml(name, direction) is .Some(own) { return own }
+    let dark = if direction.starts_with("through_black") { " thruBlk=\"1\"" } else { "" }
+    let lie = if direction.starts_with("vert") { "vert" } else { "horz" }
+    if name == "cut" || name == "fade" { return "<p:$name$dark/>" }
+    if name == "dissolve" || name == "wedge" || name == "random" { return "<p:$name/>" }
+    if name == "push" || name == "wipe" { return "<p:$name dir=\"${side_code(direction)}\"/>" }
+    if name == "cover" || name == "strips" { return "<p:$name dir=\"${way_from(direction).code()}\"/>" }
+    if name == "uncover" { return "<p:pull dir=\"${way_from(direction).code()}\"/>" }
+    if name == "reveal" { return "<p14:reveal xmlns:p14=\"$P14\"$dark dir=\"${if direction.ends_with("left") { "r" } else { "l" }}\"/>" }
+    if name == "split" { return "<p:split orient=\"$lie\" dir=\"${if direction.ends_with("in") { "in" } else { "out" }}\"/>" }
+    if name == "random_bars" { return "<p:randomBar dir=\"$lie\"/>" }
+    if name == "blinds" { return "<p:blinds dir=\"$lie\"/>" }
+    if name == "checkerboard" { return "<p:checker dir=\"${if direction == "down" { "vert" } else { "horz" }}\"/>" }
+    if name == "shape" { return if direction == "diamond" || direction == "plus" { "<p:$direction/>" } else { "<p:circle/>" } }
+    if name == "zoom" { return "<p:zoom dir=\"${if direction == "out" { "out" } else { "in" }}\"/>" }
+    if name == "wheel" { return "<p:wheel spokes=\"${escaped(direction)}\"/>" }
+    if name == "wheel_reverse" { return "<p14:wheelReverse xmlns:p14=\"$P14\" spokes=\"${escaped(direction)}\"/>" }
+    if name == "morph" {
+        let by = if direction == "by_word" { "byWord" } else if direction == "by_character" { "byChar" } else { "byObject" }
+        return "<p159:morph xmlns:p159=\"$P159\" option=\"$by\"/>"
+    }
+    fail bad("There is no transition '$name'.")
+}
+
+/// A transition from [[transitions]] with one of its directions.
+@derive(Eq, Show)
+pub struct TransitionChoice { pub name: str, pub direction: str = "" }
+
+/// Whether the next slide comes by itself.
+@derive(Copy, Eq, Show)
+pub enum Advance { Never, After(f64) }
+
+/// What an edit sets. Fields that are missing stay as they are.
+@derive(Eq, Show)
+pub struct NewTransition {
+    pub kind: Option<TransitionChoice> = .None,
+    /// Seconds. Without them a new kind takes its usual time.
+    pub duration: Option<f64> = .None,
+    pub on_click: Option<bool> = .None,
+    pub after: Option<Advance> = .None,
+    pub sound: Option<NewSound> = .None,
+    /// Whether the sound goes on until the next one.
+    pub loops: Option<bool> = .None,
+}
+
+/// How long a transition with this name usually takes, in seconds.
+fn usual_seconds(name: str) -> f64 { if name == "morph" { 2.0 } else { shade_seconds(name) ?? 0.75 } }
+
+/// The first prefix-and-name pair's prefix. It is empty without one.
+fn prefix_of(name: str) -> str {
+    let .Some(at) = name.find_byte_from(0) { b => b == ':' } else { return "" }
+    let out: view str = name[..at]
+    out.to_owned()
+}
+
+/// What a prefix stands for at a place in a file.
+fn space_at(tree: office_files.Xml, id: office_files.NodeId, prefix: str) -> Option<str> {
+    let name = "xmlns:$prefix"
+    let next: Option<office_files.NodeId> = .Some(id)
+    while next is .Some(one) {
+        if tree.attr(one, name) is .Some(space) { return .Some(space) }
+        next = tree.parent(one)
+    }
+    .None
+}
+
+/// What stays of the transition that a slide had.
+struct OldTransition { kind: Option<office_files.NodeId> = .None, space: Option<str> = .None, sound: Option<office_files.NodeId> = .None, more: Option<office_files.NodeId> = .None }
+
+fn old_transition(tree: office_files.Xml) -> OldTransition {
+    let .Some(old) = transition_of(slide_files.root_of(tree)) else { return OldTransition {} }
+    let kind: Option<office_files.NodeId> = if kind_element(old) is .Some(own) { .Some(own.id) } else { .None }
+    let space: Option<str> = match kind { .Some(id) => space_at(tree, id, prefix_of(tree.full_name(id))), .None => .None }
+    OldTransition { kind, space, sound: tree.child(old.id, "sndAc"), more: tree.child(old.id, "extLst") }
+}
+
+/// Takes the transition out of a slide.
+fn drop_transition(mut tree: office_files.Xml) {
+    for child in tree.elements(tree.root()) {
+        let is_wrapper = tree.is(child, "AlternateContent") && branch_with_transition(slide_files.Element { tree, id: child }).is_some()
+        if tree.is(child, "transition") || is_wrapper { tree.detach(child) }
+    }
+}
+
+const BEFORE_TRANSITION: [str; 2] = ["cSld", "clrMapOvr"]
+
+fn NewTransition.check(n: NewTransition) fails { office_files.Error } {
+    if n.duration is .Some(seconds) { if !(seconds >= 0.0 && seconds <= MAX_NEW_TRANSITION) { fail bad("'duration' can be at most 60 seconds.") } }
+    if n.after is .Some(.After(seconds)) { if !(seconds >= 0.0 && seconds <= MAX_SECONDS) { fail bad("'advance_after_seconds' can be at most 86400 seconds.") } }
+}
+
+/// The sound a slide will have: a new one, or the one from before, with or without an end.
+fn NewTransition.sound_node(n: NewTransition, mut tree: office_files.Xml, old: OldTransition) -> Option<office_files.NodeId> fails { office_files.Error } {
+    let out = old.sound
+    if n.sound is .Some(new) {
+        let source = new.transition_xml()
+        out = if source.is_empty() { .None } else { .Some(tree.fragment(source)?) }
+    }
+    if n.loops is .Some(loops) {
+        let sound = out ?? fail bad("'loop_sound' needs a sound. Give one in 'sound'.")
+        let start = tree.child(sound, "stSnd") ?? fail bad("'loop_sound' needs a sound. Give one in 'sound'.")
+        if loops { tree.set_attr(start, "loop", "1") } else { tree.remove_attr(start, "loop") }
+    }
+    out
+}
+
+/// Puts the transition into a slide.
+pub fn NewTransition.write(n: NewTransition, mut tree: office_files.Xml) fails { office_files.Error } {
+    n.check()?
+    let before = Transition.read(slide_files.root_of(tree))
+    let old = old_transition(tree)
+    let inner = old.kind
+    if n.kind is .Some(choice) { inner = if choice.name == "none" { .None } else { .Some(tree.fragment(kind_xml(choice.name, choice.direction)?)?) } }
+    let space = if inner is .Some(kind) { needed_space(tree, kind, old.space)? } else { "" }
+    let sound = n.sound_node(mut tree, old)?
+    // What is unknown about a transition stays with its kind.
+    let more: Option<office_files.NodeId> = if n.kind.is_none() { old.more } else { .None }
+    let on_click = n.on_click ?? (match before { .Some(own) => own.on_click, .None => true })
+    let after: Option<f64> = match n.after {
+        .Some(.Never) => .None
+        .Some(.After(seconds)) => .Some(seconds)
+        .None => match before { .Some(own) => own.after, .None => .None }
+    }
+    drop_transition(mut tree)
+    if inner.is_none() && after.is_none() && on_click && sound.is_none() && more.is_none() { return }
+    let usual = match n.kind {
+        .Some(choice) => usual_seconds(choice.name)
+        .None => match before { .Some(own) => own.duration, .None => 0.75 }
+    }
+    let duration = n.duration ?? usual
+    let plain = tree.element("p:transition")
+    tree.set_attr(plain, "spd", if duration <= 0.5 { "fast" } else if duration < 1.0 { "med" } else { "slow" })
+    if !on_click { tree.set_attr(plain, "advClick", "0") }
+    if after is .Some(seconds) { tree.set_attr(plain, "advTm", thousandths(seconds)) }
+    if sound is .Some(own) { tree.append(plain, own) }
+    if more is .Some(own) { tree.append(plain, own) }
+    let whole = if inner is .Some(kind) { wrap_transition(mut tree, plain, kind, space, duration)? } else { plain }
+    tree.insert_after_tags(tree.root(), whole, BEFORE_TRANSITION)
+}
+
+/// What the prefix of a kind stands for, unless every program that knows the exact time knows it. It is empty then.
+fn needed_space(tree: office_files.Xml, kind: office_files.NodeId, old: Option<str>) -> str fails { office_files.Error } {
+    let prefix = prefix_of(tree.full_name(kind))
+    if prefix == "p" || prefix == "p14" || prefix.is_empty() { return "" }
+    let known: Option<str> = if prefix == "p159" { .Some("$P159") } else { .None }
+    tree.attr(kind, "xmlns:$prefix") ?? old.clone() ?? known ?? fail bad("This transition can only be changed by choosing another one.")
+}
+
+/// Older programs do not know the exact time, and some of the kinds, so they get a plain form beside the new one.
+fn wrap_transition(mut tree: office_files.Xml, plain: office_files.NodeId, kind: office_files.NodeId, space: str, duration: f64) -> office_files.NodeId fails { office_files.Error } {
+    let prefix = prefix_of(tree.full_name(kind))
+    let new = tree.clone_subtree(plain)?
+    tree.set_attr(new, "p14:dur", thousandths(duration))
+    let choice = tree.element("mc:Choice")
+    tree.set_attr(choice, "xmlns:p14", P14)
+    if !space.is_empty() { tree.set_attr(choice, "xmlns:$prefix", space) }
+    tree.set_attr(choice, "Requires", if space.is_empty() { "p14" } else { "$prefix p14" })
+    let fallback = if prefix == "p" { tree.clone_subtree(kind)? } else { tree.element("p:fade") }
+    tree.insert(new, 0, kind)
+    tree.insert(plain, 0, fallback)
+    let out = tree.element("mc:AlternateContent")
+    tree.set_attr(out, "xmlns:mc", MC)
+    let older = tree.element("mc:Fallback")
+    tree.append(choice, new)
+    tree.append(older, plain)
+    tree.append(out, choice)
+    tree.append(out, older)
+    out
+}

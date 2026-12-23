@@ -1,0 +1,265 @@
+namespace slide_motion
+
+const P15: str = "http://schemas.microsoft.com/office/powerpoint/2012/main"
+
+/// What happens between two slides when the whole picture bends, breaks, or turns.
+@derive(Copy, Eq, Show)
+pub enum ShadeKind {
+    Airplane
+    Comb
+    Conveyor
+    Crush
+    /// Two sides of a block. The other form looks at it from inside.
+    Cube
+    Curtains
+    Doors
+    Drape
+    FallOver
+    Ferris
+    Flash
+    Flip
+    FlyThrough
+    Fracture
+    Gallery
+    Glitter
+    Honeycomb
+    Newsflash
+    Origami
+    PageCurl
+    Pan
+    PeelOff
+    Prestige
+    Ripple
+    /// As `Cube`, for the content alone.
+    Rotate
+    Shred
+    Switch
+    Vortex
+    Warp
+    Wind
+    Window
+}
+
+/// Whether only the content moves, while one background fades into the other.
+pub fn ShadeKind.moves_content(k: ShadeKind) -> bool {
+    k == .Pan || k == .Ferris || k == .Conveyor || k == .Rotate || k == .Window || k == .FlyThrough
+}
+
+/// Where something moves: -1, 0 or 1 to the right, and down.
+@derive(Copy, Eq, Show)
+pub struct Way { pub x: i64 = 0, pub y: i64 = 0 }
+
+const LEFTWARDS: Way = Way { x: -1, y: 0 }
+const RIGHTWARDS: Way = Way { x: 1, y: 0 }
+const UPWARDS: Way = Way { x: 0, y: -1 }
+const DOWNWARDS: Way = Way { x: 0, y: 1 }
+const NO_WAY: Way = Way { x: 0, y: 0 }
+
+/// One of these transitions with its options.
+@derive(Copy, Eq, Show)
+pub struct Shade {
+    pub kind: ShadeKind,
+    /// Where things move. For some it only says which way they lie.
+    pub way: Way,
+    /// Which of its forms it takes, from 0.
+    pub form: u64,
+}
+
+/// An attribute in the file, and its value.
+struct Setting { name: str, to: str }
+
+/// An option of a transition: its name in edits, its attributes in the file, and what they mean.
+struct ShadeForm { direction: str, settings: Vec<Setting>, way: Way, form: u64 }
+
+/// Lists of options that several transitions share.
+@derive(Copy, Eq)
+enum ShadeForms { Plain, FromSides, FromAll, Lies, Depths, Comb, LeftRight, RightLeft, Preset, PageCurl, Corners, Glitter, Shred, Block, FlyThrough }
+
+/// One of these transitions: how a file names it, so that reading and writing always agree.
+struct ShadeRow {
+    /// Its name in edits, and the one people see.
+    name: str,
+    label: str,
+    /// Seconds that it takes in PowerPoint.
+    seconds: f64,
+    kind: ShadeKind,
+    /// The prefix and name of its element in the file.
+    prefix: str = "p14",
+    element: str,
+    forms: ShadeForms = .Plain,
+    /// The name of a preset of PowerPoint 2013. It can only be mirrored.
+    preset: str = "",
+    /// Which side of a block: its content alone, or from inside.
+    is_content: bool = false,
+    is_inverted: bool = false,
+}
+
+const PRESET: str = "prstTrans"
+const PRISM: str = "prism"
+
+const SHADES: [ShadeRow; 33] = [
+    ShadeRow { name: "flash", label: "Flash", seconds: 0.7, kind: .Flash, element: "flash" },
+    ShadeRow { name: "comb", label: "Comb", seconds: 1.0, kind: .Comb, prefix: "p", element: "comb", forms: .Comb },
+    ShadeRow { name: "newsflash", label: "Newsflash", seconds: 1.0, kind: .Newsflash, prefix: "p", element: "newsflash" },
+    ShadeRow { name: "fall_over", label: "Fall over", seconds: 1.25, kind: .FallOver, prefix: "p15", element: PRESET, forms: .LeftRight, preset: "fallOver" },
+    ShadeRow { name: "drape", label: "Drape", seconds: 1.5, kind: .Drape, prefix: "p15", element: PRESET, forms: .LeftRight, preset: "drape" },
+    ShadeRow { name: "curtains", label: "Curtains", seconds: 4.0, kind: .Curtains, prefix: "p15", element: PRESET, forms: .Preset, preset: "curtains" },
+    ShadeRow { name: "wind", label: "Wind", seconds: 2.0, kind: .Wind, prefix: "p15", element: PRESET, forms: .RightLeft, preset: "wind" },
+    ShadeRow { name: "prestige", label: "Prestige", seconds: 2.0, kind: .Prestige, prefix: "p15", element: PRESET, forms: .Preset, preset: "prestige" },
+    ShadeRow { name: "fracture", label: "Fracture", seconds: 2.0, kind: .Fracture, prefix: "p15", element: PRESET, forms: .Preset, preset: "fracture" },
+    ShadeRow { name: "crush", label: "Crush", seconds: 2.0, kind: .Crush, prefix: "p15", element: PRESET, forms: .Preset, preset: "crush" },
+    ShadeRow { name: "peel_off", label: "Peel off", seconds: 1.25, kind: .PeelOff, prefix: "p15", element: PRESET, forms: .LeftRight, preset: "peelOff" },
+    ShadeRow { name: "page_curl", label: "Page curl", seconds: 1.25, kind: .PageCurl, prefix: "p15", element: PRESET, forms: .PageCurl },
+    ShadeRow { name: "airplane", label: "Airplane", seconds: 1.5, kind: .Airplane, prefix: "p15", element: PRESET, forms: .RightLeft, preset: "airplane" },
+    ShadeRow { name: "origami", label: "Origami", seconds: 3.0, kind: .Origami, prefix: "p15", element: PRESET, forms: .LeftRight, preset: "origami" },
+    ShadeRow { name: "ripple", label: "Ripple", seconds: 1.4, kind: .Ripple, element: "ripple", forms: .Corners },
+    ShadeRow { name: "honeycomb", label: "Honeycomb", seconds: 4.0, kind: .Honeycomb, element: "honeycomb" },
+    ShadeRow { name: "glitter", label: "Glitter", seconds: 2.0, kind: .Glitter, element: "glitter", forms: .Glitter },
+    ShadeRow { name: "vortex", label: "Vortex", seconds: 4.0, kind: .Vortex, element: "vortex", forms: .FromAll },
+    ShadeRow { name: "shred", label: "Shred", seconds: 1.4, kind: .Shred, element: "shred", forms: .Shred },
+    ShadeRow { name: "switch", label: "Switch", seconds: 1.25, kind: .Switch, element: "switch", forms: .FromSides },
+    ShadeRow { name: "flip", label: "Flip", seconds: 1.25, kind: .Flip, element: "flip", forms: .FromSides },
+    ShadeRow { name: "gallery", label: "Gallery", seconds: 1.6, kind: .Gallery, element: "gallery", forms: .FromSides },
+    ShadeRow { name: "cube", label: "Cube", seconds: 1.2, kind: .Cube, element: PRISM, forms: .Block },
+    ShadeRow { name: "doors", label: "Doors", seconds: 1.4, kind: .Doors, element: "doors", forms: .Lies },
+    ShadeRow { name: "box", label: "Box", seconds: 1.6, kind: .Cube, element: PRISM, forms: .Block, is_inverted: true },
+    ShadeRow { name: "warp", label: "Zoom and fade", seconds: 0.8, kind: .Warp, element: "warp", forms: .Depths },
+    ShadeRow { name: "pan", label: "Pan", seconds: 1.0, kind: .Pan, element: "pan", forms: .FromAll },
+    ShadeRow { name: "ferris", label: "Ferris wheel", seconds: 1.6, kind: .Ferris, element: "ferris", forms: .FromSides },
+    ShadeRow { name: "conveyor", label: "Conveyor", seconds: 1.6, kind: .Conveyor, element: "conveyor", forms: .FromSides },
+    ShadeRow { name: "rotate", label: "Rotate", seconds: 1.6, kind: .Rotate, element: PRISM, forms: .Block, is_content: true },
+    ShadeRow { name: "window", label: "Window", seconds: 1.6, kind: .Window, element: "window", forms: .Lies },
+    ShadeRow { name: "orbit", label: "Orbit", seconds: 1.6, kind: .Rotate, element: PRISM, forms: .Block, is_content: true, is_inverted: true },
+    ShadeRow { name: "fly_through", label: "Fly through", seconds: 0.8, kind: .FlyThrough, element: "flythrough", forms: .FlyThrough },
+]
+
+fn dir(direction: str, to: str, way: Way) -> ShadeForm { ShadeForm { direction: direction.clone(), settings: [Setting { name: "dir", to: to.clone() }], way, form: 0 } }
+
+/// A direction with one more attribute.
+fn dir_with(direction: str, to: str, way: Way, name: str, more: str, form: u64) -> ShadeForm {
+    ShadeForm { direction: direction.clone(), settings: [Setting { name: "dir", to: to.clone() }, Setting { name: name.clone(), to: more.clone() }], way, form }
+}
+
+fn mirrored(direction: str, preset: str, mirror: str, way: Way, form: u64) -> ShadeForm {
+    ShadeForm { direction: direction.clone(), settings: [Setting { name: "prst", to: preset.clone() }, Setting { name: "invX", to: mirror.clone() }], way, form }
+}
+
+/// From all four sides.
+fn from_all() -> Vec<ShadeForm> {
+    [dir("from_right", "l", LEFTWARDS), dir("from_left", "r", RIGHTWARDS), dir("from_top", "d", DOWNWARDS), dir("from_bottom", "u", UPWARDS)]
+}
+
+/// The options of a transition. The first one is the usual one.
+fn ShadeRow.options(r: ShadeRow) -> Vec<ShadeForm> {
+    match r.forms {
+        .Plain => [ShadeForm { direction: "", settings: [], way: NO_WAY, form: 0 }]
+        .FromSides => [dir("from_right", "l", LEFTWARDS), dir("from_left", "r", RIGHTWARDS)]
+        .FromAll => from_all()
+        .Lies => [dir("vertical", "vert", RIGHTWARDS), dir("horizontal", "horz", DOWNWARDS)]
+        .Comb => [dir("horizontal", "horz", RIGHTWARDS), dir("vertical", "vert", DOWNWARDS)]
+        .Depths => [dir("in", "in", NO_WAY), ShadeForm { form: 1, ..dir("out", "out", NO_WAY) }]
+        .LeftRight => [mirrored("left", r.preset, "0", LEFTWARDS, 0), mirrored("right", r.preset, "1", RIGHTWARDS, 0)]
+        .RightLeft => [mirrored("right", r.preset, "0", RIGHTWARDS, 0), mirrored("left", r.preset, "1", LEFTWARDS, 0)]
+        .Preset => [ShadeForm { direction: "", settings: [Setting { name: "prst", to: r.preset.clone() }], way: NO_WAY, form: 0 }]
+        .PageCurl => [
+            mirrored("double_left", "pageCurlDouble", "0", LEFTWARDS, 0), mirrored("double_right", "pageCurlDouble", "1", RIGHTWARDS, 0),
+            mirrored("single_left", "pageCurlSingle", "0", LEFTWARDS, 1), mirrored("single_right", "pageCurlSingle", "1", RIGHTWARDS, 1),
+        ]
+        .Corners => [
+            dir("center", "center", NO_WAY), dir("from_top_left", "rd", Way { x: 1, y: 1 }), dir("from_top_right", "ld", Way { x: -1, y: 1 }),
+            dir("from_bottom_left", "ru", Way { x: 1, y: -1 }), dir("from_bottom_right", "lu", Way { x: -1, y: -1 }),
+        ]
+        .Glitter => {
+            let out: Vec<ShadeForm> = []
+            for one in from_all() { out.push(dir_with("hexagon_${one.direction}", one.settings[0].to, one.way, "pattern", "hexagon", 0)) }
+            for one in from_all() { out.push(dir_with("diamond_${one.direction}", one.settings[0].to, one.way, "pattern", "diamond", 1)) }
+            out
+        }
+        .Shred => [
+            shredded("strips_in", "strip", "in", 0), shredded("strips_out", "strip", "out", 1),
+            shredded("rectangles_in", "rectangle", "in", 2), shredded("rectangles_out", "rectangle", "out", 3),
+        ]
+        .Block => {
+            let out: Vec<ShadeForm> = []
+            for one in from_all() {
+                let own = dir_with(one.direction, one.settings[0].to, one.way, "isContent", bit(r.is_content), if r.is_inverted { 1 } else { 0 })
+                own.settings.push(Setting { name: "isInverted", to: bit(r.is_inverted) })
+                out.push(move own)
+            }
+            out
+        }
+        .FlyThrough => [
+            dir_with("in", "in", NO_WAY, "hasBounce", "0", 0), dir_with("out", "out", NO_WAY, "hasBounce", "0", 1),
+            dir_with("in_with_bounce", "in", NO_WAY, "hasBounce", "1", 2), dir_with("out_with_bounce", "out", NO_WAY, "hasBounce", "1", 3),
+        ]
+    }
+}
+
+fn bit(on: bool) -> str { if on { "1" } else { "0" } }
+
+fn shredded(direction: str, pattern: str, to: str, form: u64) -> ShadeForm {
+    ShadeForm { direction: direction.clone(), settings: [Setting { name: "pattern", to: pattern.clone() }, Setting { name: "dir", to: to.clone() }], way: NO_WAY, form }
+}
+
+/// The value of an attribute, also when the file leaves it out.
+fn setting_of(e: slide_files.Element, name: str) -> str {
+    if e.attr(name) is .Some(value) { return if value == "true" { "1" } else if value == "false" { "0" } else { value } }
+    if name == "dir" {
+        if e.is("doors") || e.is("window") || e.is("comb") { return "horz" }
+        if e.is("ripple") { return "center" }
+        if e.is("shred") { return "in" }
+        if e.is("warp") || e.is("flythrough") { return "out" }
+        return "l"
+    }
+    if name == "pattern" { return if e.is("shred") { "strip" } else { "diamond" } }
+    "0"
+}
+
+fn ShadeForm.fits(f: ShadeForm, e: slide_files.Element) -> bool {
+    for own in f.settings { if setting_of(e, own.name) != own.to { return false } }
+    true
+}
+
+/// A transition as a file has it: what it does, and its names in edits.
+struct ReadShade { shade: Shade, name: str, direction: str }
+
+/// The transition that an element stands for.
+fn read_shade(e: slide_files.Element) -> Option<ReadShade> {
+    for row in SHADES {
+        if !e.is(row.element) { continue }
+        let options = row.options()
+        // A direction from a later version is the usual one. A preset or block is only itself.
+        let at: Option<u64> = if row.element == PRESET || row.element == PRISM { .None } else { .Some(0) }
+        for i in 0..options.len() { if options[i].fits(e) { at = .Some(i); break } }
+        let .Some(found) = at else { continue }
+        let own = options[found].clone()
+        return .Some(ReadShade { shade: Shade { kind: row.kind, way: own.way, form: own.form }, name: row.name.clone(), direction: own.direction.clone() })
+    }
+    .None
+}
+
+/// The element for a name and direction. Nothing for another kind of transition.
+fn shade_xml(name: str, direction: str) -> Option<str> {
+    for row in SHADES {
+        if row.name != name { continue }
+        let options = row.options()
+        let at: u64 = 0
+        for i in 0..options.len() { if options[i].direction == direction { at = i; break } }
+        let out = "<${row.prefix}:${row.element}"
+        if row.prefix == "p14" { out.push(" xmlns:p14=\"$P14\"") }
+        if row.prefix == "p15" { out.push(" xmlns:p15=\"$P15\"") }
+        for own in options[at].settings {
+            // What is off by itself stays out of the file.
+            if own.to != "0" { out.push(" ${own.name}=\"${own.to}\"") }
+        }
+        out.push("/>")
+        return .Some(out)
+    }
+    .None
+}
+
+/// How long a transition usually takes, in seconds.
+fn shade_seconds(name: str) -> Option<f64> {
+    for row in SHADES { if row.name == name { return .Some(row.seconds) } }
+    .None
+}

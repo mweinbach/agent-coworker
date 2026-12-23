@@ -1,0 +1,551 @@
+namespace slide_motion
+
+/// The ways in which an effect can come. [[Directions.all]] has their names.
+@derive(Copy, Eq, Show)
+enum Directions { One, Edges, Sides, Halves, InOut, Lies, Ways, UpDown, Spokes, AcrossDown, Centers, Clock }
+
+/// The name of a direction or form, with PowerPoint's number for it.
+@derive(Eq, Show)
+pub struct Direction { pub name: str, pub number: u64 = 0 }
+
+/// The first is the usual one.
+fn Directions.all(d: Directions) -> Vec<Direction> {
+    match d {
+        .One => [Direction { name: "" }]
+        .Edges => [
+            Direction { name: "from_bottom", number: 4 }, Direction { name: "from_left", number: 8 },
+            Direction { name: "from_right", number: 2 }, Direction { name: "from_top", number: 1 },
+            Direction { name: "from_bottom_left", number: 12 }, Direction { name: "from_bottom_right", number: 6 },
+            Direction { name: "from_top_left", number: 9 }, Direction { name: "from_top_right", number: 3 },
+        ]
+        .Sides => [
+            Direction { name: "from_bottom", number: 4 }, Direction { name: "from_left", number: 8 },
+            Direction { name: "from_right", number: 2 }, Direction { name: "from_top", number: 1 },
+        ]
+        .Halves => [
+            Direction { name: "vertical_in", number: 21 }, Direction { name: "vertical_out", number: 37 },
+            Direction { name: "horizontal_in", number: 26 }, Direction { name: "horizontal_out", number: 42 },
+        ]
+        .InOut => [Direction { name: "in", number: 16 }, Direction { name: "out", number: 32 }]
+        .Lies => [Direction { name: "horizontal", number: 10 }, Direction { name: "vertical", number: 5 }]
+        .Ways => [Direction { name: "down" }, Direction { name: "up" }, Direction { name: "left" }, Direction { name: "right" }]
+        .UpDown => [Direction { name: "up" }, Direction { name: "down" }]
+        .Spokes => [
+            Direction { name: "1", number: 1 }, Direction { name: "2", number: 2 }, Direction { name: "3", number: 3 },
+            Direction { name: "4", number: 4 }, Direction { name: "8", number: 8 },
+        ]
+        .AcrossDown => [Direction { name: "across", number: 10 }, Direction { name: "down", number: 5 }]
+        .Centers => [Direction { name: "object_center", number: 16 }, Direction { name: "slide_center", number: 528 }]
+        .Clock => [Direction { name: "clockwise" }, Direction { name: "counterclockwise" }]
+    }
+}
+
+/// An effect people can choose, with its directions.
+@derive(Eq, Show)
+pub struct EffectKind {
+    pub name: str,
+    pub label: str,
+    pub class: Class = .Entrance,
+    /// It also works backwards, to take a shape away.
+    pub leaves: bool = false,
+    /// PowerPoint's number.
+    preset: u64,
+    priv ways: Directions = .One,
+    /// Seconds that it usually takes.
+    pub duration: f64,
+    pub needs_color: bool = false,
+}
+
+/// Every effect. Those that bring a shape in come first.
+const EFFECTS: [EffectKind; 41] = [
+    EffectKind { name: "appear", label: "Appear", leaves: true, preset: 1, duration: 0.001 },
+    EffectKind { name: "fade", label: "Fade", leaves: true, preset: 10, duration: 0.5 },
+    EffectKind { name: "fly", label: "Fly", leaves: true, preset: 2, ways: .Edges, duration: 0.5 },
+    EffectKind { name: "float", label: "Float", leaves: true, preset: 42, ways: .UpDown, duration: 1.0 },
+    EffectKind { name: "wipe", label: "Wipe", leaves: true, preset: 22, ways: .Sides, duration: 0.5 },
+    EffectKind { name: "split", label: "Split", leaves: true, preset: 16, ways: .Halves, duration: 0.5 },
+    EffectKind { name: "wheel", label: "Wheel", leaves: true, preset: 21, ways: .Spokes, duration: 2.0 },
+    EffectKind { name: "circle", label: "Circle", leaves: true, preset: 6, ways: .InOut, duration: 2.0 },
+    EffectKind { name: "box", label: "Box", leaves: true, preset: 4, ways: .InOut, duration: 2.0 },
+    EffectKind { name: "diamond", label: "Diamond", leaves: true, preset: 8, ways: .InOut, duration: 2.0 },
+    EffectKind { name: "plus", label: "Plus", leaves: true, preset: 13, ways: .InOut, duration: 2.0 },
+    EffectKind { name: "random_bars", label: "Random bars", leaves: true, preset: 14, ways: .Lies, duration: 0.5 },
+    EffectKind { name: "blinds", label: "Blinds", leaves: true, preset: 3, ways: .Lies, duration: 0.5 },
+    EffectKind { name: "checkerboard", label: "Checkerboard", leaves: true, preset: 5, ways: .AcrossDown, duration: 0.5 },
+    EffectKind { name: "dissolve", label: "Dissolve", leaves: true, preset: 9, duration: 0.5 },
+    EffectKind { name: "zoom", label: "Zoom", leaves: true, preset: 53, ways: .Centers, duration: 0.5 },
+    EffectKind { name: "grow_turn", label: "Grow and turn", leaves: true, preset: 31, duration: 1.0 },
+    EffectKind { name: "swivel", label: "Swivel", leaves: true, preset: 45, duration: 2.0 },
+    EffectKind { name: "bounce", label: "Bounce", preset: 26, duration: 2.0 },
+    EffectKind { name: "pulse", label: "Pulse", class: .Emphasis, preset: 26, duration: 0.5 },
+    EffectKind { name: "spin", label: "Spin", class: .Emphasis, preset: 8, ways: .Clock, duration: 2.0 },
+    EffectKind { name: "grow_shrink", label: "Grow or shrink", class: .Emphasis, preset: 6, duration: 2.0 },
+    EffectKind { name: "teeter", label: "Teeter", class: .Emphasis, preset: 32, duration: 1.0 },
+    EffectKind { name: "transparency", label: "Transparency", class: .Emphasis, preset: 9, duration: 0.001 },
+    EffectKind { name: "fill_color", label: "Fill color", class: .Emphasis, preset: 1, duration: 2.0, needs_color: true },
+    EffectKind { name: "line_color", label: "Line color", class: .Emphasis, preset: 7, duration: 2.0, needs_color: true },
+    EffectKind { name: "font_color", label: "Font color", class: .Emphasis, preset: 3, duration: 2.0, needs_color: true },
+    EffectKind { name: "object_color", label: "Object color", class: .Emphasis, preset: 19, duration: 2.0, needs_color: true },
+    EffectKind { name: "color_pulse", label: "Color pulse", class: .Emphasis, preset: 27, duration: 0.5, needs_color: true },
+    EffectKind { name: "darken", label: "Darken", class: .Emphasis, preset: 24, duration: 0.5 },
+    EffectKind { name: "lighten", label: "Lighten", class: .Emphasis, preset: 30, duration: 0.5 },
+    EffectKind { name: "desaturate", label: "Desaturate", class: .Emphasis, preset: 25, duration: 0.5 },
+    EffectKind { name: "complementary_color", label: "Complementary color", class: .Emphasis, preset: 21, duration: 0.5 },
+    EffectKind { name: "underline", label: "Underline", class: .Emphasis, preset: 18, duration: 0.5 },
+    EffectKind { name: "bold_flash", label: "Bold flash", class: .Emphasis, preset: 10, duration: 1.0 },
+    EffectKind { name: "bold_reveal", label: "Bold reveal", class: .Emphasis, preset: 15, duration: 0.5 },
+    EffectKind { name: "wave", label: "Wave", class: .Emphasis, preset: 34, duration: 0.5 },
+    EffectKind { name: "line", label: "Line", class: .Path, preset: 42, ways: .Ways, duration: 2.0 },
+    EffectKind { name: "arc", label: "Arc", class: .Path, preset: 37, ways: .Ways, duration: 2.0 },
+    EffectKind { name: "circle_path", label: "Circle", class: .Path, preset: 1, duration: 2.0 },
+    EffectKind { name: "custom_path", label: "Custom path", class: .Path, preset: 0, duration: 2.0 },
+]
+
+/// Every direction, for tool descriptions.
+pub const DIRECTIONS: str = "fly, wipe: from_bottom, from_left, from_right, from_top (fly also from_top_left and the other corners); float, line, arc: up, down (line and arc also left, right); split: vertical_in, vertical_out, horizontal_in, horizontal_out; circle, box, diamond, plus: in, out; random_bars, blinds: horizontal, vertical; checkerboard: across, down; wheel: 1, 2, 3, 4, 8 spokes; zoom: object_center, slide_center; spin: clockwise, counterclockwise"
+
+/// Every effect that people can choose. Those that bring a shape in come first.
+pub fn effect_kinds() -> Vec<EffectKind> {
+    let out: Vec<EffectKind> = []
+    for kind in EFFECTS { out.push(kind.clone()) }
+    out
+}
+
+/// A known effect as a file uses it. The direction is empty when there is only one.
+@derive(Eq, Show)
+pub struct KnownEffect { pub kind: EffectKind, pub direction: str }
+
+fn EffectKind.works_for(k: EffectKind, class: Class) -> bool { if class == .Exit { k.leaves } else { k.class == class } }
+
+/// Finds an effect by name for a class. Without a class it is the one the name stands for.
+pub fn EffectKind.find(name: str, class: Option<Class>) -> Option<EffectKind> {
+    for kind in EFFECTS {
+        if kind.name != name { continue }
+        let fits = match class { .None => true, .Some(own) => kind.works_for(own) }
+        if fits { return .Some(kind.clone()) }
+    }
+    .None
+}
+
+pub fn EffectKind.directions(k: EffectKind) -> Vec<Direction> { k.ways.all() }
+
+/// Whether it can swing around its end, as in PowerPoint.
+pub fn EffectKind.can_bounce(k: EffectKind) -> bool { k.class == .Path || k.name == "fly" || k.name == "spin" || k.name == "grow_shrink" }
+
+/// How a text moves piece by piece: with the share of the time of one between two starts.
+@derive(Copy, Eq, Show)
+pub struct SpreadWish { pub unit: Unit, pub share: f64 }
+
+/// How it usually goes through a text.
+pub fn EffectKind.spread(k: EffectKind) -> Option<SpreadWish> {
+    if k.name == "underline" || k.name == "bold_reveal" { return .Some(SpreadWish { unit: .Letter, share: 0.04 }) }
+    if k.name == "wave" { return .Some(SpreadWish { unit: .Letter, share: 0.1 }) }
+    .None
+}
+
+/// Some directions of one effect have numbers of their own. An empty direction says nothing.
+@derive(Copy)
+struct Numbered { preset: u64, direction: view str }
+
+fn numbered(class: Class, preset: u64) -> Numbered {
+    if class == .Path {
+        if preset == 42 { return Numbered { preset: 42, direction: "down" } }
+        if preset == 64 { return Numbered { preset: 42, direction: "up" } }
+        if preset == 35 { return Numbered { preset: 42, direction: "left" } }
+        if preset == 63 { return Numbered { preset: 42, direction: "right" } }
+        if preset == 37 { return Numbered { preset: 37, direction: "down" } }
+        if preset == 44 { return Numbered { preset: 37, direction: "up" } }
+        if preset == 51 { return Numbered { preset: 37, direction: "left" } }
+        if preset == 58 { return Numbered { preset: 37, direction: "right" } }
+    }
+    // Floating out goes on in the same direction.
+    if class == .Entrance && preset == 42 || class == .Exit && preset == 47 { return Numbered { preset: 42, direction: "up" } }
+    if class == .Entrance && preset == 47 || class == .Exit && preset == 42 { return Numbered { preset: 42, direction: "down" } }
+    Numbered { preset, direction: "" }
+}
+
+/// The effect a file uses, with its direction.
+pub fn Effect.known(e: Effect) -> Option<KnownEffect> {
+    let own = numbered(e.class, e.preset?)
+    for kind in EFFECTS {
+        if kind.preset != own.preset || !kind.works_for(e.class) { continue }
+        if !own.direction.is_empty() { return .Some(KnownEffect { kind: kind.clone(), direction: own.direction.to_owned() }) }
+        if kind.name == "spin" && e.turns_back() { return .Some(KnownEffect { kind: kind.clone(), direction: "counterclockwise" }) }
+        let all = kind.directions()
+        let direction = all[0].name.clone()
+        for one in all { if one.number == e.subtype { direction = one.name.clone(); break } }
+        return .Some(KnownEffect { kind: kind.clone(), direction })
+    }
+    .None
+}
+
+/// How an effect should be, apart from when it starts.
+@derive(Eq, Show)
+pub struct Wish {
+    pub kind: EffectKind,
+    pub class: Class,
+    pub direction: str,
+    pub seconds: f64,
+    /// The XML of a color element, such as `<a:srgbClr val="FF0000"/>`.
+    pub color: Option<str> = .None,
+    /// How far it grows or turns, or how clear it gets.
+    pub amount: Option<f64> = .None,
+    /// For a path that was drawn by hand.
+    pub path: Option<str> = .None,
+}
+
+pub fn Wish.new(kind: EffectKind, class: Class) -> Wish {
+    Wish { kind: kind.clone(), class, direction: kind.directions()[0].name.clone(), seconds: kind.duration }
+}
+
+/// What an effect in a file asks for, when it is one of those known here. `node` is its element.
+pub fn Wish.of(effect: Effect, node: slide_files.Element) -> Option<Wish> {
+    let known = effect.known()?
+    let out = Wish.new(known.kind, effect.class)
+    out.direction = known.direction.clone()
+    out.seconds = effect.pace.duration
+    out.amount = effect.amount()
+    if node.find("animClr") is .Some(change) { if change.child("to") is .Some(to) { if to.first() is .Some(color) { out.color = .Some(color.tree.outer(color.id)) } } }
+    if known.kind.name == "custom_path" { if node.find("animMotion") is .Some(motion) { out.path = motion.attr("path") } }
+    .Some(out)
+}
+
+/// PowerPoint's numbers for an effect and its direction.
+@derive(Copy, Eq, Show)
+struct Numbers { preset: u64, subtype: u64 }
+
+fn Wish.numbers(w: Wish) -> Numbers {
+    let subtype: u64 = 0
+    for one in w.kind.directions() { if one.name == w.direction { subtype = one.number; break } }
+    Numbers { preset: w.preset(), subtype }
+}
+
+fn Wish.preset(w: Wish) -> u64 {
+    let way = w.direction
+    if w.kind.name == "float" { return if (way == "up") == (w.class == .Exit) { 47 } else { 42 } }
+    if w.kind.name == "line" {
+        if way == "up" { return 64 }
+        if way == "left" { return 35 }
+        if way == "right" { return 63 }
+    }
+    if w.kind.name == "arc" {
+        if way == "up" { return 44 }
+        if way == "left" { return 51 }
+        if way == "right" { return 58 }
+    }
+    w.kind.preset
+}
+
+fn escaped(text: str) -> str { office_files.escape_attribute(text, .Slide) }
+
+/// A whole number as text, the way Rust rounds one: halves go to the even neighbour.
+fn whole_text(value: f64) -> str { "${std.f64.round_ties_even(between(value, -9000000000000000.0, 9000000000000000.0)).to_i64()}" }
+
+/// Thousandths of a second for a basic step, which always takes at least one.
+fn step_time(seconds: f64) -> str { whole_text(std.f64.max(std.f64.round(between(seconds, 0.0, 1000000000.0) * 1000.0), 1.0)) }
+
+/// The XML of the shape part that an effect works on.
+fn target_xml(shape: str, part: Part) -> str {
+    let id = escaped(shape)
+    match part {
+        .Whole => "<p:spTgt spid=\"$id\"/>"
+        .Body => "<p:spTgt spid=\"$id\"><p:bg/></p:spTgt>"
+        .Paragraphs(from, to) => "<p:spTgt spid=\"$id\"><p:txEl><p:pRg st=\"$from\" end=\"$to\"/></p:txEl></p:spTgt>"
+        .Letters(from, to) => "<p:spTgt spid=\"$id\"><p:txEl><p:charRg st=\"$from\" end=\"$to\"/></p:txEl></p:spTgt>"
+    }
+}
+
+/// When a basic step runs, in seconds, with more attributes for its time node.
+struct Beat { seconds: f64, wait: f64 = 0.0, more: str = "" }
+
+const HOLD: str = " fill=\"hold\""
+const COLORS: [str; 3] = ["style.color", "fillcolor", "stroke.color"]
+
+/// The attributes and start of a time node.
+fn Beat.node(b: Beat) -> str {
+    let start = if b.wait > 0.0 { "<p:stCondLst><p:cond delay=\"${step_time(b.wait)}\"/></p:stCondLst>" } else { "" }
+    "id=\"0\" dur=\"${step_time(b.seconds)}\"${b.more}>$start"
+}
+
+/// A color wheel's turn, a saturation, and a light, in the file's units.
+@derive(Copy)
+struct Shift { h: i64 = 0, s: i64 = 0, l: i64 = 0 }
+
+/// Writes basic steps for one part of a shape.
+struct StepPen { target: str, out: std.bytes.Bytes }
+
+/// The time node, the target and the names of the properties, which every step has.
+fn StepPen.common(p: StepPen, node: str, names: Vec<str>) -> str {
+    let out = "<p:cTn $node</p:cTn><p:tgtEl>${p.target}</p:tgtEl>"
+    if names.is_empty() { return out }
+    out.push("<p:attrNameLst>")
+    for name in names { out.push("<p:attrName>$name</p:attrName>") }
+    out.push("</p:attrNameLst>")
+    out
+}
+
+fn StepPen.set(mut p: StepPen, name: str, value: str, wait: f64) {
+    let delay = if wait > 0.0 { step_time(wait) } else { "0" }
+    let common = p.common("id=\"0\" dur=\"1\" fill=\"hold\"><p:stCondLst><p:cond delay=\"$delay\"/></p:stCondLst>", [name.clone()])
+    p.out.push_str("<p:set><p:cBhvr>$common</p:cBhvr><p:to><p:strVal val=\"$value\"/></p:to></p:set>")
+}
+
+fn StepPen.filter(mut p: StepPen, filter: str, way: Uncovering, beat: Beat) {
+    let common = p.common(beat.node(), [])
+    let word = if way is .Opens { "in" } else { "out" }
+    p.out.push_str("<p:animEffect transition=\"$word\" filter=\"$filter\"><p:cBhvr>$common</p:cBhvr></p:animEffect>")
+}
+
+fn key_xml(at: u64, value: str, around: str) -> str {
+    let own = if office_files.number_of(value).is_some() { "<p:fltVal val=\"$value\"/>" } else { "<p:strVal val=\"$value\"/>" }
+    let formula = if around.is_empty() { "" } else { " fmla=\"$around\"" }
+    "<p:tav tm=\"$at\"$formula><p:val>$own</p:val></p:tav>"
+}
+
+/// From one formula to another. `around` turns numbers into places, unless it is empty.
+struct Course { from: str, to: str, around: str = "" }
+
+/// Moves a number.
+fn StepPen.value(mut p: StepPen, name: str, way: Course, beat: Beat) {
+    let common = p.common((Beat { more: HOLD, ..beat }).node(), [name.clone()])
+    let keys = "${key_xml(0, way.from, way.around)}${key_xml(100000, way.to, "")}"
+    p.out.push_str("<p:anim calcmode=\"lin\" valueType=\"num\"><p:cBhvr additive=\"base\">$common</p:cBhvr><p:tavLst>$keys</p:tavLst></p:anim>")
+}
+
+/// `how` is "by" or "to".
+fn StepPen.scale(mut p: StepPen, how: str, to: drawing.Point, beat: Beat) {
+    let common = p.common(beat.node(), [])
+    p.out.push_str("<p:animScale><p:cBhvr>$common</p:cBhvr><p:$how x=\"${whole_text(to.x * 100000.0)}\" y=\"${whole_text(to.y * 100000.0)}\"/></p:animScale>")
+}
+
+fn StepPen.turn(mut p: StepPen, degrees: f64, beat: Beat) {
+    let common = p.common((Beat { more: HOLD, ..beat }).node(), ["r"])
+    p.out.push_str("<p:animRot by=\"${whole_text(degrees * 60000.0)}\"><p:cBhvr>$common</p:cBhvr></p:animRot>")
+}
+
+fn StepPen.color(mut p: StepPen, name: str, color: str, beat: Beat) {
+    let common = p.common(beat.node(), [name.clone()])
+    p.out.push_str("<p:animClr clrSpc=\"rgb\" dir=\"cw\"><p:cBhvr>$common</p:cBhvr><p:to>$color</p:to></p:animClr>")
+}
+
+/// Changes all colors of a shape from what they are.
+fn StepPen.tint(mut p: StepPen, by: Shift, seconds: f64) {
+    for name in COLORS {
+        let common = p.common((Beat { seconds, more: HOLD }).node(), [name.clone()])
+        p.out.push_str("<p:animClr clrSpc=\"hsl\" dir=\"cw\"><p:cBhvr>$common</p:cBhvr><p:by><p:hsl h=\"${by.h}\" s=\"${by.s}\" l=\"${by.l}\"/></p:by></p:animClr>")
+    }
+    p.set("fill.type", "solid", 0.0)
+}
+
+/// Changes the form of letters and keeps it.
+fn StepPen.style(mut p: StepPen, name: str, value: str, seconds: f64) {
+    let common = p.common((Beat { seconds, more: HOLD }).node(), [name.clone()])
+    p.out.push_str("<p:set><p:cBhvr override=\"childStyle\">$common</p:cBhvr><p:to><p:strVal val=\"$value\"/></p:to></p:set>")
+}
+
+/// From somewhere to the shape's own value, or away from what it is now.
+fn StepPen.slide(mut p: StepPen, name: str, far: str, way: Uncovering, seconds: f64) {
+    if way is .Opens { p.value(name, Course { from: far.clone(), to: "#$name" }, Beat { seconds }) } else { p.value(name, Course { from: name.clone(), to: far.replace("#", "") }, Beat { seconds }) }
+}
+
+/// The path of a movement with a name, a quarter of the slide long.
+fn named_path(kind: str, direction: str) -> str {
+    if kind == "line" {
+        if direction == "up" { return "M 0 0 L 0 -0.25 E" }
+        if direction == "left" { return "M 0 0 L -0.25 0 E" }
+        if direction == "right" { return "M 0 0 L 0.25 0 E" }
+        return "M 0 0 L 0 0.25 E"
+    }
+    if kind == "arc" {
+        if direction == "up" { return "M 0 0 C 0 -0.069 0.056 -0.125 0.125 -0.125 C 0.194 -0.125 0.25 -0.069 0.25 0 E" }
+        if direction == "left" { return "M 0 0 C -0.069 0 -0.125 0.056 -0.125 0.125 C -0.125 0.194 -0.069 0.25 0 0.25 E" }
+        if direction == "right" { return "M 0 0 C 0.069 0 0.125 0.056 0.125 0.125 C 0.125 0.194 0.069 0.25 0 0.25 E" }
+        return "M 0 0 C 0 0.069 0.056 0.125 0.125 0.125 C 0.194 0.125 0.25 0.069 0.25 0 E"
+    }
+    "M 0 0 C 0.069 0 0.125 0.056 0.125 0.125 C 0.125 0.194 0.069 0.25 0 0.25 C -0.069 0.25 -0.125 0.194 -0.125 0.125 C -0.125 0.056 -0.069 0 0 0 Z E"
+}
+
+/// The basic steps of the effect for one part of a shape, as XML.
+fn Wish.steps(w: Wish, shape: str, part: Part) -> str fails { office_files.Error } {
+    let pen = StepPen { target: target_xml(shape, part), out: std.bytes.Bytes.new() }
+    let all = std.f64.max(between(w.seconds, 0.0, MAX_SECONDS), 0.001)
+    match w.class {
+        .Entrance => {
+            pen.set("style.visibility", "visible", 0.0)
+            w.come_or_go(mut pen, all, .Opens)
+        }
+        .Exit => {
+            w.come_or_go(mut pen, all, .Closes)
+            pen.set("style.visibility", "hidden", if w.kind.name == "appear" { 0.0 } else { all - 0.001 })
+        }
+        _ => w.stay(mut pen, all)?
+    }
+    text_of(pen.out)
+}
+
+fn Wish.come_or_go(w: Wish, mut pen: StepPen, all: f64, way: Uncovering) {
+    let name = w.kind.name
+    if name == "appear" { return }
+    if name == "fly" { w.fly(mut pen, all, way); return }
+    if name == "bounce" { pen.bounce(all / 2.0); return }
+    if name == "float" {
+        let starts_below = (w.direction == "up") == (way is .Opens)
+        pen.slide("ppt_y", if starts_below { "#ppt_y+.1" } else { "#ppt_y-.1" }, way, all)
+    }
+    if name == "zoom" || name == "grow_turn" {
+        pen.slide("ppt_w", "0", way, all)
+        pen.slide("ppt_h", "0", way, all)
+    }
+    if name == "zoom" && w.direction == "slide_center" {
+        pen.slide("ppt_x", "0.5", way, all)
+        pen.slide("ppt_y", "0.5", way, all)
+    }
+    if name == "grow_turn" {
+        if way is .Opens { pen.value("style.rotation", Course { from: "90", to: "0" }, Beat { seconds: all }) } else { pen.value("style.rotation", Course { from: "0", to: "90" }, Beat { seconds: all }) }
+    }
+    if name == "swivel" {
+        let around = "#ppt_w*sin(2.5*pi*$$)"
+        if way is .Opens { pen.value("ppt_w", Course { from: "0", to: "1", around }, Beat { seconds: all }) } else { pen.value("ppt_w", Course { from: "1", to: "0", around }, Beat { seconds: all }) }
+    }
+    pen.filter(w.filter(), way, Beat { seconds: all })
+}
+
+fn Wish.fly(w: Wish, mut pen: StepPen, all: f64, way: Uncovering) {
+    let from = w.direction
+    pen.slide("ppt_x", if from.ends_with("left") { "0-#ppt_w/2" } else if from.ends_with("right") { "1+#ppt_w/2" } else { "#ppt_x" }, way, all)
+    pen.slide("ppt_y", if from.starts_with("from_bottom") { "1+#ppt_h/2" } else if from.starts_with("from_top") { "0-#ppt_h/2" } else { "#ppt_y" }, way, all)
+}
+
+/// How the file calls the way in which the shape is uncovered.
+fn Wish.filter(w: Wish) -> str {
+    let name = w.kind.name
+    let way = w.direction
+    if name == "float" || name == "zoom" || name == "grow_turn" || name == "swivel" { return "fade" }
+    if name == "wipe" {
+        if way == "from_left" { return "wipe(left)" }
+        if way == "from_right" { return "wipe(right)" }
+        return if way == "from_top" { "wipe(up)" } else { "wipe(down)" }
+    }
+    if name == "split" {
+        if way == "vertical_out" { return "barn(outVertical)" }
+        if way == "horizontal_in" { return "barn(inHorizontal)" }
+        return if way == "horizontal_out" { "barn(outHorizontal)" } else { "barn(inVertical)" }
+    }
+    if name == "random_bars" { return "randombar($way)" }
+    if way.is_empty() { name.clone() } else { "$name($way)" }
+}
+
+fn Wish.needed_color(w: Wish) -> str fails { office_files.Error } { w.color.clone() ?? fail bad("'color' is required for this effect.") }
+
+fn Wish.stay(w: Wish, mut pen: StepPen, all: f64) fails { office_files.Error } {
+    let name = w.kind.name
+    if name == "pulse" {
+        let bends = " tmFilter=\"0, 0; .2, .5; .8, .5; 1, 0\""
+        pen.filter("fade", .Closes, Beat { seconds: all, more: bends })
+        pen.scale("by", drawing.Point.at(1.05, 1.05), Beat { seconds: all / 2.0, more: " autoRev=\"1\" fill=\"hold\"" })
+        return
+    }
+    if name == "spin" { pen.turn((w.amount ?? 360.0) * (if w.direction == "counterclockwise" { -1.0 } else { 1.0 }), Beat { seconds: all }); return }
+    if name == "grow_shrink" {
+        let size = (w.amount ?? 150.0) / 100.0
+        pen.scale("by", drawing.Point.at(size, size), Beat { seconds: all, more: HOLD })
+        return
+    }
+    if name == "teeter" { pen.teeter(all / 10.0); return }
+    if name == "transparency" { pen.transparency(1.0 - between(w.amount ?? 50.0, 0.0, 100.0) / 100.0); return }
+    if w.kind.needs_color { w.recolor(mut pen, all)?; return }
+    if name == "darken" { pen.tint(Shift { s: -12549, l: -25098 }, all); return }
+    if name == "lighten" { pen.tint(Shift { s: 12549, l: 25098 }, all); return }
+    if name == "desaturate" { pen.tint(Shift { s: -70588 }, all); return }
+    if name == "complementary_color" { pen.tint(Shift { h: 7200000 }, all); return }
+    if name == "underline" { pen.style("style.textDecorationUnderline", "true", all); return }
+    if name == "bold_reveal" { pen.style("style.fontWeight", "bold", all); return }
+    if name == "bold_flash" { pen.bold_flash(all); return }
+    if name == "wave" { pen.wave(all); return }
+    let path = match w.path {
+        .Some(own) => own.clone()
+        .None => if name == "custom_path" { fail bad("'path' is required for a custom path.") } else { named_path(name, w.direction) }
+    }
+    let common = pen.common((Beat { seconds: all, more: HOLD }).node(), ["ppt_x", "ppt_y"])
+    pen.out.push_str("<p:animMotion origin=\"layout\" path=\"${escaped(path)}\" pathEditMode=\"relative\" rAng=\"0\" ptsTypes=\"\"><p:cBhvr>$common</p:cBhvr></p:animMotion>")
+}
+
+fn Wish.recolor(w: Wish, mut pen: StepPen, all: f64) fails { office_files.Error } {
+    let color = w.needed_color()?
+    let name = w.kind.name
+    if name == "object_color" || name == "color_pulse" {
+        let beat = if name == "color_pulse" { Beat { seconds: all / 2.0, more: " autoRev=\"1\" fill=\"remove\"" } } else { Beat { seconds: all, more: HOLD } }
+        for one in COLORS { pen.color(one, color, beat) }
+        return
+    }
+    let beat = Beat { seconds: all, more: HOLD }
+    if name == "fill_color" {
+        pen.color("fillcolor", color, beat)
+        pen.set("fill.type", "solid", 0.0)
+        pen.set("fill.on", "true", 0.0)
+    } else if name == "line_color" {
+        pen.color("stroke.color", color, beat)
+        pen.set("stroke.on", "true", 0.0)
+    } else { pen.color("style.color", color, beat) }
+}
+
+/// Tilts to both sides. `unit` is a tenth of the whole time.
+fn StepPen.teeter(mut p: StepPen, unit: f64) {
+    p.turn(2.0, Beat { seconds: unit })
+    p.turn(-4.0, Beat { seconds: unit * 2.0, wait: unit * 2.0 })
+    p.turn(4.0, Beat { seconds: unit * 2.0, wait: unit * 4.0 })
+    p.turn(-4.0, Beat { seconds: unit * 2.0, wait: unit * 6.0 })
+    p.turn(2.0, Beat { seconds: unit * 2.0, wait: unit * 8.0 })
+}
+
+/// A share with two decimals, such as `0.50`.
+fn two_decimals(share: f64) -> str {
+    let all = std.f64.round_ties_even(between(share, 0.0, 1.0) * 100.0).to_u64()
+    "${all / 100}.${all / 10 % 10}${all % 10}"
+}
+
+fn StepPen.transparency(mut p: StepPen, share: f64) {
+    let opacity = two_decimals(share)
+    let endless = "id=\"0\" dur=\"indefinite\">"
+    let common = p.common(endless, ["style.opacity"])
+    p.out.push_str("<p:set><p:cBhvr>$common</p:cBhvr><p:to><p:strVal val=\"$opacity\"/></p:to></p:set>")
+    common = p.common(endless, [])
+    p.out.push_str("<p:animEffect filter=\"image\" prLst=\"opacity: $opacity\"><p:cBhvr rctx=\"IE\">$common</p:cBhvr></p:animEffect>")
+}
+
+fn StepPen.bold_flash(mut p: StepPen, all: f64) {
+    let common = p.common((Beat { seconds: all }).node(), ["style.fontWeight"])
+    let keys = "${key_xml(0, "normal", "")}${key_xml(50000, "bold", "")}${key_xml(60000, "normal", "")}${key_xml(100000, "normal", "")}"
+    p.out.push_str("<p:anim calcmode=\"discrete\" valueType=\"str\"><p:cBhvr override=\"childStyle\">$common</p:cBhvr><p:tavLst>$keys</p:tavLst></p:anim>")
+}
+
+fn StepPen.wave(mut p: StepPen, all: f64) {
+    let swing = Beat { seconds: all / 2.0, more: " accel=\"50000\" decel=\"50000\" autoRev=\"1\" fill=\"hold\"" }
+    let common = p.common(swing.node(), ["ppt_x", "ppt_y"])
+    p.out.push_str("<p:animMotion origin=\"layout\" path=\"M 0 0 L 0 -0.07213\" pathEditMode=\"relative\" ptsTypes=\"\"><p:cBhvr>$common</p:cBhvr></p:animMotion>")
+    p.turn(25.0, Beat { seconds: all / 4.0 })
+    p.turn(-25.0, Beat { seconds: all / 4.0, wait: all * 0.25 })
+    p.turn(-25.0, Beat { seconds: all / 4.0, wait: all * 0.5 })
+    p.turn(25.0, Beat { seconds: all / 4.0, wait: all * 0.75 })
+}
+
+/// Falls in from the left, touching down four times. `k` stretches the usual two seconds.
+fn StepPen.bounce(mut p: StepPen, k: f64) {
+    p.filter("wipe(down)", .Opens, Beat { seconds: 0.58 * k })
+    p.value("ppt_x", Course { from: "#ppt_x-0.25", to: "#ppt_x" }, Beat { seconds: 1.822 * k })
+    p.fall("0.5", 3, Beat { seconds: 0.664 * k })
+    p.fall("0", 9, Beat { seconds: 0.664 * k, wait: 0.664 * k })
+    p.fall("0", 27, Beat { seconds: 0.332 * k, wait: 1.324 * k })
+    p.fall("0", 81, Beat { seconds: 0.164 * k, wait: 1.656 * k })
+    p.land(0.6, 0.65, k)
+    p.land(0.8, 1.312, k)
+    p.land(0.9, 1.642, k)
+    p.land(0.95, 1.808, k)
+}
+
+fn StepPen.fall(mut p: StepPen, from: str, part: u64, beat: Beat) { p.value("ppt_y", Course { from: from.clone(), to: "1", around: "#ppt_y-sin(pi*$$)/$part" }, beat) }
+
+fn StepPen.land(mut p: StepPen, height: f64, wait: f64, k: f64) {
+    p.scale("to", drawing.Point.at(1.0, height), Beat { seconds: 0.026 * k, wait: wait * k })
+    p.scale("to", drawing.Point.at(1.0, 1.0), Beat { seconds: 0.166 * k, wait: (wait + 0.026) * k, more: " decel=\"50000\"" })
+}

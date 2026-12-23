@@ -1,0 +1,61 @@
+namespace slide_motion
+
+/// Works a formula out for a shape at 0.25 of the slide that is 0.5 high, in the middle of a change.
+fn worked_out(source: str) -> Option<f64> {
+    let pose = Pose { opacity: 0.75, turn: 30.0 }
+    Formula.read(source)?.value(0.5, drawing.Rect.new(0.25, 0.1, 0.0, 0.5), pose)
+}
+
+fn is_near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.0001 }
+
+fn is_formula(source: str, wanted: f64) -> bool {
+    match worked_out(source) { .Some(value) => is_near(value, wanted), .None => false }
+}
+
+test "formulas that PowerPoint writes are evaluated" {
+    assert is_formula("1+#ppt_h/2", 1.25)
+    assert is_formula("#ppt_x-.5", -0.25)
+    assert is_formula("0-#ppt_h/2", -0.25)
+    assert is_formula("-2^2", -4.0)
+    assert is_formula("2*(3+4)%5", 4.0)
+    assert is_formula("#ppt_x+(cos(-2*pi*(1-$$))*-#ppt_x)*(1-$$)", 0.375)
+    assert is_formula("max(1, 2)+1.5e-1", 2.15)
+    assert is_formula(" $$ ", 0.5)
+    assert is_formula("PPT_R + style.rotation", 60.0)
+    assert is_formula("#style.opacity - style.opacity", 0.25)
+}
+
+test "every function has its value" {
+    let wanted: Vec<(str, f64)> = [
+        ("abs(-2)", 2.0), ("acos(1)", 0.0), ("asin(1)", 1.5707963), ("atan(1)", 0.7853982), ("ceil(1.2)", 2.0), ("cos(0)", 1.0),
+        ("cosh(1)", 1.5430806), ("deg(pi)", 180.0), ("exp(1)", 2.7182818), ("floor(-1.2)", -2.0), ("ln(e)", 1.0), ("max(1,2)", 2.0),
+        ("min(1,2)", 1.0), ("rad(180)", 3.1415927), ("sin(pi/2)", 1.0), ("sinh(1)", 1.1752012), ("sqrt(9)", 3.0), ("tan(0.5)", 0.5463025),
+        ("tanh(1)", 0.7615942), ("rand(3)", 1.5), ("-7%4", -3.0), ("2^3^2", 512.0), ("2^-1", 0.5), ("--2", 2.0), ("sin(0, nope)", 0.0),
+    ]
+    let wrong: Vec<str> = []
+    for (source, value) in wanted { if !is_formula(source, value) { wrong.push(source.clone()) } }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+test "broken formulas have no value" {
+    let wrong: Vec<str> = []
+    for source in ["", "1+", "(1", "ppt_z", "1/0", "nope(1)", "1 2", "\u{e9}", "max(1)", "1..2", "sqrt(-1)", "1e999", "#", "$$x", "1,2", "()"] {
+        if worked_out(source).is_some() { wrong.push(source.clone()) }
+    }
+    assert std.text.join(wrong, "\n") == ""
+    assert worked_out("(".repeat(1000)) == .None
+    assert worked_out("-".repeat(1900)) == .None
+    assert worked_out("2^".repeat(900)) == .None
+    assert worked_out("9999999^9999999") == .None
+}
+
+test "deep and long formulas stay in their room" {
+    // As many open numbers as the depth allows.
+    let deep = "${"1+2*3^(".repeat(15)}1${")".repeat(15)}"
+    assert Formula.read(deep).is_some()
+    assert Formula.read("${"(".repeat(31)}1${")".repeat(31)}").is_some()
+    assert Formula.read("${"(".repeat(32)}1${")".repeat(32)}").is_none()
+    let nested = "${"max(1+2*3,1+2*".repeat(31)}1${")".repeat(31)}"
+    assert worked_out(nested).is_some()
+    assert is_formula("${"1+".repeat(900)}1", 901.0)
+}

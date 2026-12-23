@@ -1,0 +1,205 @@
+namespace slide_motion
+
+const MAX_LEGS: u64 = 4000
+/// How finely a curve is measured, so that shapes keep an even speed on it.
+const CURVE_STEPS: u64 = 24
+const PATH_LENGTH: u64 = 200000
+
+@derive(Copy, Eq, Show)
+pub enum Leg {
+    /// Goes on from another place without a line.
+    Jump(drawing.Point)
+    Line(drawing.Point)
+    Curve(drawing.Point, drawing.Point, drawing.Point)
+}
+
+/// A point on the way, and how far it is from the start.
+@derive(Copy, Eq)
+struct Mark { along: f64, at: drawing.Point }
+
+/// The line that a shape moves along, written like an SVG path in shares of the slide.
+@derive(Eq)
+pub struct MotionPath {
+    pub legs: Vec<Leg>,
+    priv marks: Vec<Mark>,
+}
+
+fn blend_points(a: drawing.Point, b: drawing.Point, share: f64) -> drawing.Point {
+    drawing.Point.at(blend(a.x, b.x, share), blend(a.y, b.y, share))
+}
+
+pub fn MotionPath.new(move legs: Vec<Leg>) -> MotionPath {
+    let marks: Vec<Mark> = Vec.with_capacity(legs.len())
+    let here = drawing.Point.at(0.0, 0.0)
+    let along: f64 = 0.0
+    for leg in legs {
+        match leg {
+            .Jump(to) => here = to
+            .Line(to) => {
+                along += std.f64.hypot(to.x - here.x, to.y - here.y)
+                here = to
+            }
+            .Curve(a, b, to) => {
+                let from = here
+                for step in 1..CURVE_STEPS {
+                    let share = step.to_f64() / CURVE_STEPS.to_f64()
+                    let p = blend_points(from, a, share)
+                    let q = blend_points(a, b, share)
+                    let r = blend_points(b, to, share)
+                    let next = blend_points(blend_points(p, q, share), blend_points(q, r, share), share)
+                    along += std.f64.hypot(next.x - here.x, next.y - here.y)
+                    here = next
+                    marks.push(Mark { along, at: here })
+                }
+                along += std.f64.hypot(to.x - here.x, to.y - here.y)
+                here = to
+            }
+        }
+        marks.push(Mark { along, at: here })
+    }
+    MotionPath { legs: move legs, marks: move marks }
+}
+
+fn is_letter(b: u8) -> bool { std.text.is_ascii_alpha(b) }
+
+/// The words of a path: its letters and numbers.
+@derive(Copy)
+struct PathWords { text: view str, at: u64 = 0 }
+
+fn PathWords.skip(mut w: PathWords) {
+    while w.at < w.text.len() && (std.text.is_ascii_space(w.text.byte(w.at)) || w.text.byte(w.at) == ',') { w.at += 1 }
+}
+
+/// The letter that comes next, or 0 when it is something else.
+fn PathWords.letter(mut w: PathWords) -> u8 {
+    w.skip()
+    if w.at < w.text.len() && is_letter(w.text.byte(w.at)) { w.text.byte(w.at) } else { 0 }
+}
+
+fn PathWords.number(mut w: PathWords) -> Option<f64> {
+    w.skip()
+    let from = w.at
+    let before: u8 = ' '
+    while w.at < w.text.len() {
+        let b = w.text.byte(w.at)
+        if b == ',' || std.text.is_ascii_space(b) { break }
+        // An E inside a number such as 4.2E-6 is not the end of the path.
+        if is_letter(b) && !((b == 'e' || b == 'E') && (std.text.is_ascii_digit(before) || before == '.')) { break }
+        before = b
+        w.at += 1
+    }
+    let value = number_in(w.text[from..w.at])?
+    if std.f64.abs(value) <= 100.0 { .Some(value) } else { .None }
+}
+
+fn PathWords.point(mut w: PathWords, base: drawing.Point) -> Option<drawing.Point> {
+    let x = w.number()?
+    let y = w.number()?
+    .Some(drawing.Point.at(base.x + x, base.y + y))
+}
+
+/// The path without its end. Some programs leave no room before that.
+fn without_end(source: str) -> view str {
+    let to = source.len()
+    while to > 0 && (source.byte(to - 1) == 'E' || source.byte(to - 1) == 'e' || source.byte(to - 1) == ' ') { to -= 1 }
+    source[..to]
+}
+
+/// Reads `M 0 0 L 0.25 0 E`. Lowercase letters count from the point before.
+pub fn MotionPath.read(source: str) -> Option<MotionPath> { .Some(MotionPath.new(path_legs(source)?)) }
+
+fn path_legs(source: str) -> Option<Vec<Leg>> {
+    if source.len() > PATH_LENGTH { return .None }
+    let words = PathWords { text: without_end(source) }
+    let legs: Vec<Leg> = []
+    let zero = drawing.Point.at(0.0, 0.0)
+    let here = zero
+    let first = zero
+    let letter: u8 = ' '
+    loop {
+        let next = words.letter()
+        if words.at >= words.text.len() { break }
+        if next != 0 {
+            letter = next
+            words.at += 1
+        } else if letter == ' ' || letter == 'Z' || letter == 'z' { return .None }
+        let is_relative = letter >= 'a'
+        let base = if is_relative { here } else { zero }
+        let kind = std.text.ascii_lower(letter)
+        if kind == 'm' {
+            here = words.point(base)?
+            first = here
+            legs.push(.Jump(here))
+            // More pairs after a move are lines.
+            letter = if is_relative { 'l' } else { 'L' }
+        } else if kind == 'l' {
+            here = words.point(base)?
+            legs.push(.Line(here))
+        } else if kind == 'c' {
+            let a = words.point(base)?
+            let b = words.point(base)?
+            here = words.point(base)?
+            legs.push(.Curve(a, b, here))
+        } else if kind == 'z' {
+            here = first
+            legs.push(.Line(here))
+        } else if kind == 'e' { break } else { return .None }
+        if legs.len() > MAX_LEGS { return .None }
+    }
+    if legs.is_empty() { .None } else { .Some(legs) }
+}
+
+/// The path as PowerPoint writes it.
+pub fn MotionPath.write(p: MotionPath) -> str {
+    let out = std.bytes.Bytes.with_capacity(p.legs.len() * 16 + 1)
+    for leg in p.legs {
+        match leg {
+            .Jump(to) => { out.push_byte('M'); push_point(mut out, to) }
+            .Line(to) => { out.push_byte('L'); push_point(mut out, to) }
+            .Curve(a, b, to) => {
+                out.push_byte('C')
+                push_point(mut out, a)
+                push_point(mut out, b)
+                push_point(mut out, to)
+            }
+        }
+        out.push_byte(' ')
+    }
+    out.push_byte('E')
+    text_of(out)
+}
+
+fn push_point(mut out: std.bytes.Bytes, p: drawing.Point) {
+    out.push_byte(' ')
+    push_number(mut out, p.x)
+    out.push_byte(' ')
+    push_number(mut out, p.y)
+}
+
+/// The place after a share of the whole way.
+pub fn MotionPath.at(p: MotionPath, share: f64) -> drawing.Point {
+    if p.marks.is_empty() { return drawing.Point.at(0.0, 0.0) }
+    let end = p.marks[p.marks.len() - 1]
+    if end.along <= 0.0 || share == 1.0 { return end.at }
+    // A swing goes past the end, straight on.
+    if share > 1.0 { return blend_points(p.inside(0.98), end.at, 1.0 + (share - 1.0) / 0.02) }
+    p.inside(share)
+}
+
+/// The place after a share below 1.
+fn MotionPath.inside(p: MotionPath, share: f64) -> drawing.Point {
+    let wanted = p.marks[p.marks.len() - 1].along * share
+    // The first mark that is at least so far.
+    let low: u64 = 0
+    let high = p.marks.len() - 1
+    while low < high {
+        let middle = (low + high) / 2
+        if p.marks[middle].along < wanted { low = middle + 1 } else { high = middle }
+    }
+    let to = p.marks[low]
+    let from = if low == 0 { Mark { along: 0.0, at: to.at } } else { p.marks[low - 1] }
+    if to.along > from.along { blend_points(from.at, to.at, std.f64.max((wanted - from.along) / (to.along - from.along), 0.0)) } else { to.at }
+}
+
+/// A path as PowerPoint writes it, or nothing when it can't be read.
+pub fn clean_path(source: str) -> Option<str> { .Some((MotionPath.read(source)?).write()) }

@@ -1,0 +1,13 @@
+[
+["0","fade false"],
+["1","push bottom"],
+["2","mask wipe right"],
+["3","mask barn vertical out"],
+["17","shade Flash 0 0 0 false"],
+["40","shade Doors 1 0 0 false"],
+["99","shade FlyThrough 0 0 1 true"],
+["1234","shade Vortex -1 0 0 false"],
+["56789","shade Cube 0 -1 0 false"],
+["1099511627776","shade Crush 0 0 0 false"],
+["18446744073709551615","mask checkerboard false"]
+]

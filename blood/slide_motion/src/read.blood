@@ -1,0 +1,533 @@
+namespace slide_motion
+
+/// Basic steps in one effect, points in one of them, and the properties that one changes.
+const MAX_ACTS: u64 = 200
+const MAX_KEYS: u64 = 500
+const MAX_NAMES: u64 = 20
+/// How much one slide may ask to remember: the points of paths, and the parts of formulas.
+const MAX_ROOM: u64 = 2000000
+
+/// Seconds from thousandths, or nothing for "indefinite".
+fn seconds_in(raw: Option<str>) -> Option<f64> { .Some(between(number_in(raw?)? / 1000.0, 0.0, MAX_SECONDS)) }
+
+/// A share such as `50000` or `50%`.
+fn share_in(raw: Option<str>) -> Option<f64> { .Some(between(slide_files.percent_of(raw?)?, -1000.0, 1000.0)) }
+
+/// How long a time node waits after its parent starts.
+fn delay_of(node: slide_files.Element) -> f64 {
+    let .Some(list) = node.child("stCondLst") else { return 0.0 }
+    let next = list.first()
+    while next is .Some(condition) {
+        if condition.is("cond") && !condition.has("evt") { if seconds_in(condition.attr("delay")) is .Some(delay) { return delay } }
+        next = condition.next()
+    }
+    0.0
+}
+
+fn portion_in(node: slide_files.Element, name: str) -> f64 { between(share_in(node.attr(name)) ?? 0.0, 0.0, 1.0) }
+
+fn repeat_of(node: slide_files.Element) -> f64 {
+    let .Some(raw) = node.attr("repeatCount") else { return 1.0 }
+    if raw == "indefinite" { return std.f64.INFINITY }
+    let .Some(count) = number_in(raw) else { return 1.0 }
+    if count > 0.0 { std.f64.min(count / 1000.0, 100000.0) } else { 1.0 }
+}
+
+fn pace_of(node: slide_files.Element) -> Pace {
+    let up = portion_in(node, "accel")
+    let down = portion_in(node, "decel")
+    // Together they cannot take longer than the run.
+    let over = std.f64.max(up + down, 1.0)
+    // A speed can only be given instead of a length, and stretches it.
+    let speed = share_in(node.attr("spd")) ?? 1.0
+    if !(speed > 0.01) { speed = 1.0 }
+    let out = Pace {
+        duration: (seconds_in(node.attr("dur")) ?? 0.0) / speed, repeat: repeat_of(node), reverses: node.flag("autoRev") ?? false,
+        speed_up: up / over, slow_down: down / over,
+    }
+    if out.cycle() > 0.0 { if seconds_in(node.attr("repeatDur")) is .Some(all) { out.repeat = std.f64.min(out.repeat, all / out.cycle()) } }
+    out
+}
+
+/// Pairs such as `0, 0; .2, .5; 1, 0`: how far along a change is at shares of its time.
+fn bends_in(raw: Option<str>) -> Vec<Bend> {
+    let out: Vec<Bend> = []
+    let .Some(text) = raw else { return out }
+    let from: u64 = 0
+    for _ in 0..MAX_KEYS {
+        if from > text.len() { break }
+        let to = text.find_byte_from(from) { b => b == ';' } ?? text.len()
+        if bend_in(text[from..to]) is .Some(bend) { out.push(bend) }
+        from = to + 1
+    }
+    out.sort_by { a, b => order_of(a.at, b.at) }
+    out
+}
+
+fn bend_in(pair: str) -> Option<Bend> {
+    let comma = pair.find_byte_from(0) { b => b == ',' }?
+    .Some(Bend { at: between(number_in(pair[..comma])?, 0.0, 1.0), to: between(number_in(pair[comma + 1..])?, 0.0, 1.0) })
+}
+
+/// PowerPoint 2010's "bounce end", as a share of the time.
+fn bounce_of(e: slide_files.Element, name: str) -> f64 { between(share_in(e.rel_id(name)) ?? 0.0, 0.0, 0.95) }
+
+/// The shape that a step works on, and which part of it.
+@derive(Eq)
+struct Target { shape: str, part: Part }
+
+fn target_of(node: slide_files.Element) -> Option<Target> {
+    let target = node.path(["tgtEl", "spTgt"])?
+    let shape = target.attr("spid")?
+    if target.child("bg").is_some() { return .Some(Target { shape, part: .Body }) }
+    let .Some(text) = target.child("txEl") else { return .Some(Target { shape, part: .Whole }) }
+    let range = text.child("pRg") ?? text.child("charRg")?
+    let a = whole_in(range.attr("st")?)?
+    let b = whole_in(range.attr("end")?)?
+    let from = std.num.min(a, b)
+    let to = std.num.max(a, b)
+    .Some(Target { shape, part: if range.is("charRg") { .Letters(from, to) } else { .Paragraphs(from, std.num.min(to, from + 20000)) } })
+}
+
+fn paint_named(name: str) -> Option<Paint> {
+    if name == "fillcolor" || name == "fill.color" { return .Some(.Fill) }
+    if name == "stroke.color" { return .Some(.Line) }
+    if name == "style.color" || name == "ppt_c" { return .Some(.Text) }
+    .None
+}
+
+/// The value in `p:val`, `p:to`, and the like.
+fn value_in(holder: slide_files.Element) -> Option<str> { holder.first()?.attr("val") }
+
+fn keys_of(e: slide_files.Element) -> Vec<Key> {
+    let out: Vec<Key> = []
+    if e.child("tavLst") is .Some(list) {
+        let next = list.first()
+        let count: u64 = 0
+        while next is .Some(tav) {
+            next = tav.next()
+            if !tav.is("tav") { continue }
+            count += 1
+            if count > MAX_KEYS { break }
+            if key_of(tav) is .Some(key) { out.push(key) }
+        }
+        out.sort_by { a, b => order_of(a.at, b.at) }
+    }
+    if !out.is_empty() { return out }
+    if formula_in(e.attr("from")) is .Some(value) { out.push(Key { at: 0.0, value }) }
+    if formula_in(e.attr("to")) is .Some(value) { out.push(Key { at: 1.0, value }) }
+    out
+}
+
+fn formula_in(raw: Option<str>) -> Option<Formula> { Formula.read(raw?) }
+
+fn key_of(tav: slide_files.Element) -> Option<Key> {
+    let value = formula_in(value_in(tav.child("val")?))?
+    .Some(Key { at: between(share_in(tav.attr("tm")) ?? 0.0, 0.0, 1.0), value, around: formula_in(tav.attr("fmla")) })
+}
+
+fn pair_of(e: Option<slide_files.Element>) -> Option<drawing.Point> {
+    let own = e?
+    .Some(drawing.Point.at(share_in(own.attr("x"))?, share_in(own.attr("y"))?))
+}
+
+/// The names that a step changes, by what they stand for.
+struct Names { all: Vec<str> }
+
+fn Names.of(common: slide_files.Element) -> Names {
+    let out: Vec<str> = []
+    let .Some(list) = common.child("attrNameLst") else { return Names { all: out } }
+    let next = list.first()
+    while next is .Some(name) {
+        if name.is("attrName") && out.len() < MAX_NAMES { out.push(name.text().trim()) }
+        next = name.next()
+    }
+    Names { all: out }
+}
+
+/// A change of each color that is named.
+fn Names.colors(n: Names, to: Option<Tint>, jumps: bool) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let .Some(tint) = to else { return out }
+    for name in n.all { if paint_named(name) is .Some(paint) { out.push(.Color { paint, to: tint, jumps }) } }
+    out
+}
+
+fn Names.styles(n: Names, value: Option<str>, jumps: bool) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let .Some(text) = value else { return out }
+    for name in n.all { if Style.read(name, text) is .Some(to) { out.push(.Style { to, jumps }) } }
+    out
+}
+
+fn Names.values(n: Names, keys: Vec<Key>, jumps: bool) -> Vec<Change> {
+    let out: Vec<Change> = []
+    if keys.is_empty() { return out }
+    for name in n.all { if property(name) is .Some(what) { out.push(.Value { property: what, keys: keys.clone(), jumps }) } }
+    out
+}
+
+/// What one basic step changes. Nothing for those that are not drawn.
+fn changes_of(e: slide_files.Element, names: Names, scheme: slide_files.Scheme) -> Vec<Change> {
+    if e.is("set") { return changes_of_set(e, names, scheme) }
+    if e.is("anim") { return changes_of_values(e, names) }
+    if e.is("animClr") { return names.colors(Tint.read(e, scheme), false) }
+    match change_of(e) { .Some(change) => [change], .None => [] }
+}
+
+fn changes_of_set(e: slide_files.Element, names: Names, scheme: slide_files.Scheme) -> Vec<Change> {
+    let value: Option<str> = if e.child("to") is .Some(to) { value_in(to) } else { .None }
+    let .Some(text) = value else { return names.colors(Tint.read(e, scheme), true) }
+    if names.all.contains("style.visibility") { return [.Show(text != "hidden")] }
+    let styles = names.styles(.Some(text.clone()), true)
+    if !styles.is_empty() { return styles }
+    let .Some(formula) = Formula.read(text) else { return [] }
+    names.values([Key { at: 0.0, value: formula }], true)
+}
+
+fn changes_of_values(e: slide_files.Element, names: Names) -> Vec<Change> {
+    let list = e.child("tavLst")
+    if list.is_none() { if e.attr("by") is .Some(by) { return changes_by(e, names, by) } }
+    // Letters change their form at once, or fade over to it.
+    let to = e.attr("to")
+    if to.is_none() {
+        let tavs = match list { .Some(own) => own.all("tav"), .None => [] }
+        if !tavs.is_empty() { if tavs[tavs.len() - 1].child("val") is .Some(value) { to = value_in(value) } }
+    }
+    let styles = names.styles(to, false)
+    if !styles.is_empty() { return styles }
+    names.values(keys_of(e), e.attr_is("calcmode", "discrete"))
+}
+
+/// From where it is, or from what is given, by so much.
+fn changes_by(e: slide_files.Element, names: Names, by: str) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for name in names.all {
+        let .Some(what) = property(name) else { continue }
+        let from = e.attr("from") ?? (if name.starts_with("ppt_") { name.clone() } else { "0" })
+        let .Some(start) = Formula.read(from) else { continue }
+        let .Some(end) = Formula.read("($from)+($by)") else { continue }
+        out.push(.Value { property: what, keys: [Key { at: 0.0, value: start }, Key { at: 1.0, value: end }], jumps: false })
+    }
+    out
+}
+
+fn change_of(e: slide_files.Element) -> Option<Change> {
+    if e.is("animEffect") {
+        let filter = e.attr("filter") ?? "fade"
+        if filter.trim_start_view().starts_with("image") { return .Some(.Opacity(between(opacity_in(e.attr("prLst")?)?, 0.0, 1.0))) }
+        let way = e.attr("transition") ?? "in"
+        if way == "none" { return .None }
+        // A filter with another name still uncovers the shape, so it fades.
+        return .Some(.Mask { filter: Filter.read(filter) ?? .Fade, way: if way == "out" { .Closes } else { .Opens } })
+    }
+    if e.is("animScale") {
+        let from = pair_of(e.child("from"))
+        if pair_of(e.child("to")) is .Some(to) { return .Some(.Scale { from, to, is_factor: false }) }
+        return .Some(.Scale { from, to: pair_of(e.child("by"))?, is_factor: true })
+    }
+    if e.is("animRot") {
+        let from = angle_in(e, "from")
+        let by = match angle_in(e, "by") { .Some(own) => own, .None => angle_in(e, "to")? - (from ?? 0.0) }
+        return .Some(.Turn { from, by })
+    }
+    if e.is("animMotion") {
+        if e.attr("path") is .Some(source) { if MotionPath.read(source) is .Some(path) { return .Some(.Move(path)) } }
+        let by = pair_of(e.child("by"))?
+        if std.f64.abs(by.x) > 100.0 || std.f64.abs(by.y) > 100.0 { return .None }
+        return .Some(.Move(MotionPath.new([.Jump(drawing.Point.at(0.0, 0.0)), .Line(by)])))
+    }
+    .None
+}
+
+fn angle_in(e: slide_files.Element, name: str) -> Option<f64> { .Some(between(number_in(e.attr(name)?)? / 60000.0, -100000.0, 100000.0)) }
+
+/// The opacity in a list such as `opacity: 0.5; size: 1`.
+fn opacity_in(list: str) -> Option<f64> {
+    let from: u64 = 0
+    while from <= list.len() {
+        let to = list.find_byte_from(from) { b => b == ';' } ?? list.len()
+        let one: view str = list[from..to]
+        from = to + 1
+        let .Some(colon) = one.find_byte_from(0) { b => b == ':' } else { continue }
+        if one[..colon].trim_view() != "opacity" { continue }
+        if number_in(one[colon + 1..]) is .Some(value) { return .Some(value) }
+    }
+    .None
+}
+
+fn command_of(e: slide_files.Element) -> Option<Command> {
+    let raw = e.attr("cmd")?
+    let name: view str = raw.trim_view()
+    let open = name.find_byte_from(0) { b => b == '(' } ?? name.len()
+    let word: view str = name[..open]
+    if word == "play" || word == "resume" { return .Some(.Resume) }
+    if word == "togglePause" { return .Some(.Toggle) }
+    if word == "pause" { return .Some(.Pause) }
+    if word == "stop" { return .Some(.Stop) }
+    if word != "playFrom" || open == name.len() { return .None }
+    let rest: view str = name[open + 1..]
+    let end = rest.find_byte_from(0) { b => b == ')' || b == '(' } ?? rest.len()
+    .Some(.Play(std.f64.max(number_in(rest[..end]) ?? 0.0, 0.0)))
+}
+
+/// A form of the letters at a share of the time.
+struct Flip { at: f64, to: Style }
+
+/// The moments at which letters change their form, for steps that go back and forth.
+fn flips_of(e: slide_files.Element, names: Names) -> Vec<Flip> {
+    let out: Vec<Flip> = []
+    if !e.is("anim") || !e.attr_is("calcmode", "discrete") { return out }
+    let .Some(list) = e.child("tavLst") else { return out }
+    let next = list.first()
+    let count: u64 = 0
+    while next is .Some(tav) {
+        next = tav.next()
+        if !tav.is("tav") { continue }
+        count += 1
+        if count > MAX_KEYS { break }
+        if flip_of(tav, names) is .Some(flip) { out.push(flip) }
+    }
+    out
+}
+
+fn flip_of(tav: slide_files.Element, names: Names) -> Option<Flip> {
+    let at = between(share_in(tav.attr("tm"))?, 0.0, 1.0)
+    let value = value_in(tav.child("val")?)?
+    for name in names.all { if Style.read(name, value) is .Some(to) { return .Some(Flip { at, to }) } }
+    .None
+}
+
+/// How much a change needs to be remembered.
+fn Change.room(c: Change) -> u64 {
+    match c {
+        .Value { keys, .. } => {
+            let sum: u64 = 10
+            for key in keys { sum += 4 + key.value.sums.len() + (match key.around { .Some(around) => around.sums.len(), .None => 0 }) }
+            sum
+        }
+        .Move(path) => 10 + path.marks.len()
+        _ => 10
+    }
+}
+
+/// The basic steps below an effect, with when they start.
+struct Found { acts: Vec<Act> = [], command: Option<Command> = .None, target: Option<Target> = .None }
+
+@derive(Copy)
+struct TimingReader {
+    scheme: view slide_files.Scheme,
+    /// Effects so far.
+    count: u64 = 0,
+    room: u64 = MAX_ROOM,
+}
+
+fn is_time_container(e: slide_files.Element) -> bool { e.is("par") || e.is("seq") || e.is("excl") }
+
+fn TimingReader.keep(mut r: TimingReader, mut found: Found, move act: Act) {
+    let need = act.change.room() + act.bends.len()
+    if found.acts.len() >= MAX_ACTS || need > r.room { return }
+    r.room -= need
+    found.acts.push(move act)
+}
+
+fn TimingReader.acts(mut r: TimingReader, list: slide_files.Element, wait: f64, mut found: Found) {
+    let next = list.first()
+    while next is .Some(e) {
+        if found.acts.len() >= MAX_ACTS { return }
+        next = e.next()
+        if is_time_container(e) {
+            let .Some(node) = e.child("cTn") else { continue }
+            if node.child("childTnLst") is .Some(inner) { r.acts(inner, wait + delay_of(node), mut found) }
+            continue
+        }
+        let .Some(common) = e.child("cBhvr") else { continue }
+        let .Some(node) = common.child("cTn") else { continue }
+        if found.target.is_none() { found.target = target_of(common) }
+        let names = Names.of(common)
+        let begin = wait + delay_of(node)
+        let pace = pace_of(node)
+        if e.is("cmd") {
+            found.command = command_of(e)
+            r.keep(mut found, Act { begin, pace, bends: bends_in(node.attr("tmFilter")), bounce: bounce_of(e, "bounceEnd"), change: .Wait })
+            continue
+        }
+        let flips = flips_of(e, names)
+        if !flips.is_empty() {
+            for flip in move flips {
+                r.keep(mut found, Act { begin: begin + flip.at * pace.duration, pace: Pace { duration: 0.0, ..pace }, change: .Style { to: flip.to, jumps: true } })
+            }
+            continue
+        }
+        let bends = bends_in(node.attr("tmFilter"))
+        let bounce = bounce_of(e, "bounceEnd")
+        for change in move changes_of(e, names, r.scheme) { r.keep(mut found, Act { begin, pace, bends: bends.clone(), bounce, change: move change }) }
+    }
+}
+
+fn shows(acts: Vec<Act>, wanted: bool) -> bool { acts.any { act => act.change is .Show(on) && on == wanted } }
+
+fn class_of(node: slide_files.Element, found: Found) -> Class {
+    let name = node.attr("presetClass") ?? ""
+    if name == "entr" { return .Entrance }
+    if name == "exit" { return .Exit }
+    if name == "emph" { return .Emphasis }
+    if name == "path" { return .Path }
+    if name == "mediacall" || found.command.is_some() { return .Media }
+    if shows(found.acts, true) { return .Entrance }
+    if shows(found.acts, false) { .Exit } else { .Emphasis }
+}
+
+fn number_attr(node: slide_files.Element, name: str) -> Option<u64> {
+    let value = whole_in(node.attr(name)?)?
+    if value <= 4294967295 { .Some(value) } else { .None }
+}
+
+/// Whether anything in a list waits for the next click.
+fn waits_for_click(list: slide_files.Element) -> bool {
+    for id in list.tree.descendants(list.id) { if list.tree.is_element(id) && list.tree.attr_is(id, "masterRel", "nextClick") { return true } }
+    list.attr_is("masterRel", "nextClick")
+}
+
+fn ends_at_click(node: slide_files.Element) -> bool {
+    let .Some(list) = node.child("endCondLst") else { return false }
+    let next = list.first()
+    while next is .Some(condition) {
+        if condition.is("cond") && condition.attr_is("evt", "onNext") { return true }
+        next = condition.next()
+    }
+    false
+}
+
+fn TimingReader.effect(mut r: TimingReader, node: slide_files.Element, wait: f64, start: Start) -> Option<Effect> {
+    let found = Found {}
+    r.acts(node.child("childTnLst")?, 0.0, mut found)
+    let target = found.target.clone()?
+    let pace = pace_of(node)
+    let length: f64 = 0.0
+    let bounce: f64 = 0.0
+    // A basic step without end makes the whole effect go on.
+    for act in mut found.acts {
+        if act.pace.is_endless() {
+            act.pace.repeat = 1.0
+            pace.repeat = std.f64.INFINITY
+        }
+        length = std.f64.max(length, act.begin + act.pace.length())
+        bounce = std.f64.max(bounce, act.bounce)
+    }
+    if pace.duration <= 0.0 { pace.duration = length }
+    let later = Found {}
+    let sound: Option<Sound> = .None
+    let after_waits = false
+    if node.child("subTnLst") is .Some(after) {
+        r.acts(after, 0.0, mut later)
+        after_waits = waits_for_click(after)
+        sound = Sound.of_effect(after)
+    }
+    let delay = delay_of(node)
+    .Some(Effect {
+        shape: target.shape.clone(), part: target.part, class: class_of(node, found), preset: number_attr(node, "presetID"),
+        subtype: number_attr(node, "presetSubtype") ?? 0, start, begin: wait + delay, delay, pace, spread: Spread.read(node, pace.duration),
+        bounce, rewinds: node.attr_is("fill", "remove"), until_click: ends_at_click(node), command: found.command, sound,
+        acts: Acts.of(found.acts.clone()), after: Acts.of(later.acts.clone()), after_waits,
+    })
+}
+
+/// Whether basic steps are directly in a list.
+fn has_behavior(list: Option<slide_files.Element>) -> bool {
+    let .Some(own) = list else { return false }
+    let next = own.first()
+    while next is .Some(e) {
+        if e.child("cBhvr").is_some() { return true }
+        next = e.next()
+    }
+    false
+}
+
+fn start_of(kind: str) -> Start { if kind == "withEffect" { .With } else if kind == "afterEffect" { .After } else { .Click } }
+
+/// Whether a time node is an effect, rather than a group of them.
+fn is_effect_node(node: slide_files.Element) -> bool {
+    node.has("presetClass") || (node.attr("nodeType") ?? "").ends_with("Effect") || has_behavior(node.child("childTnLst"))
+}
+
+/// Collects the effects at or below a time node.
+fn TimingReader.collect(mut r: TimingReader, node: slide_files.Element, wait: f64, mut out: Vec<Effect>) {
+    if is_effect_node(node) {
+        if r.count >= MAX_EFFECTS { return }
+        r.count += 1
+        if r.effect(node, wait, start_of(node.attr("nodeType") ?? "")) is .Some(effect) { out.push(effect) }
+        return
+    }
+    let .Some(list) = node.child("childTnLst") else { return }
+    let own = wait + delay_of(node)
+    let next = list.first()
+    while next is .Some(child) {
+        if child.child("cTn") is .Some(inner) { r.collect(inner, own, mut out) }
+        next = child.next()
+    }
+}
+
+fn TimingReader.steps(mut r: TimingReader, sequence: slide_files.Element) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let .Some(list) = sequence.child("childTnLst") else { return out }
+    let next = list.first()
+    while next is .Some(e) {
+        let effects: Vec<Effect> = []
+        if e.child("cTn") is .Some(node) { r.collect(node, 0.0, mut effects) }
+        if !effects.is_empty() { out.push(Step { effects: move effects }) }
+        next = e.next()
+    }
+    out
+}
+
+/// Whether the first step of the main sequence begins together with it.
+fn starts_with_slide(sequence: slide_files.Element) -> bool {
+    let .Some(list) = sequence.child("childTnLst") else { return false }
+    let .Some(first) = list.first() else { return false }
+    let .Some(conditions) = first.path(["cTn", "stCondLst"]) else { return false }
+    for condition in conditions.all("cond") {
+        if condition.attr_is("evt", "onBegin") || condition.has("delay") && !condition.attr_is("delay", "indefinite") { return true }
+    }
+    false
+}
+
+/// The time nodes of the sequences directly below the root of the timing tree.
+fn sequences_of(timing: slide_files.Element) -> Vec<slide_files.Element> {
+    let out: Vec<slide_files.Element> = []
+    let .Some(list) = timing.path(["tnLst", "par", "cTn", "childTnLst"]) else { return out }
+    for sequence in list.all("seq") { if sequence.child("cTn") is .Some(node) { out.push(node) } }
+    out
+}
+
+/// What starts an interactive sequence.
+fn cause_of(sequence: slide_files.Element) -> Option<Cause> {
+    for condition in sequence.child("stCondLst")?.all("cond") {
+        let .Some(target) = condition.child("tgtEl") else { continue }
+        if target.child("bmkTgt") is .Some(mark) {
+            let .Some(shape) = mark.attr("spid") else { continue }
+            let .Some(name) = mark.attr("bmkName") else { continue }
+            return .Some(Cause { shape, bookmark: .Some(name) })
+        }
+        let .Some(shape) = target.child("spTgt") else { continue }
+        if condition.attr_is("evt", "onClick") { if shape.attr("spid") is .Some(id) { return .Some(Cause { shape: id }) } }
+    }
+    .None
+}
+
+/// Reads what a slide does over time. `slide` is the root of a slide, a layout or a master.
+pub fn Timeline.read(slide: slide_files.Element, scheme: slide_files.Scheme) -> Timeline {
+    let out = Timeline {}
+    let .Some(timing) = timing_of(slide) else { return out }
+    let r = TimingReader { scheme }
+    for sequence in sequences_of(timing) {
+        let steps = r.steps(sequence)
+        if steps.is_empty() { continue }
+        if cause_of(sequence) is .Some(cause) { out.triggers.push(Trigger { cause, steps: move steps }) } else if out.steps.is_empty() {
+            out.starts_itself = starts_with_slide(sequence)
+            out.steps = move steps
+        }
+    }
+    count_pieces(mut out, slide)
+    out
+}

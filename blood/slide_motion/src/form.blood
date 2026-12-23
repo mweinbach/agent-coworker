@@ -1,0 +1,175 @@
+namespace slide_motion
+
+const MC: str = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+const P14: str = "http://schemas.microsoft.com/office/powerpoint/2010/main"
+
+/// The timing of a slide, also inside of `mc:AlternateContent`, whose newest form comes first.
+///
+/// PowerPoint writes one form with what only newer programs know, and beside it a plain one for all others. Edits change
+/// the first, which [[open_timing]] leaves alone, and [[close_timing]] makes the second again.
+pub fn timing_of(slide: slide_files.Element) -> Option<slide_files.Element> {
+    let next = slide.first()
+    while next is .Some(e) {
+        if e.is("timing") { return next }
+        if e.is("AlternateContent") { if newest_branch(e) is .Some(branch) { return branch.child("timing") } }
+        next = e.next()
+    }
+    .None
+}
+
+fn newest_branch(wrapper: slide_files.Element) -> Option<slide_files.Element> {
+    let next = wrapper.first()
+    while next is .Some(branch) {
+        if branch.child("timing").is_some() { return next }
+        next = branch.next()
+    }
+    .None
+}
+
+/// Leaves only the newest form of the timing of a slide, to change it. It has the names that were declared around it.
+pub fn open_timing(mut tree: office_files.Xml) -> Option<office_files.NodeId> {
+    for wrapper in tree.all(tree.root(), "AlternateContent") {
+        let .Some(branch) = newest_branch(slide_files.Element { tree, id: wrapper }) else { continue }
+        let place = branch.id
+        let .Some(timing) = tree.child(place, "timing") else { continue }
+        for owner in [place, wrapper] {
+            for attr in tree.attrs(owner) {
+                if attr.name.starts_with("xmlns:") && !tree.has_attr(timing, attr.name) { tree.set_attr(timing, attr.name, attr.value) }
+            }
+        }
+        tree.replace(wrapper, timing)
+    }
+    tree.child(tree.root(), "timing")
+}
+
+/// The prefix of a name, unless every program knows what it stands for.
+fn new_prefix(name: str) -> Option<view str> {
+    let at = name.find_byte_from(0) { b => b == ':' }?
+    let prefix: view str = name[..at]
+    if prefix == "p" || prefix == "a" || prefix == "r" || prefix == "mc" || prefix == "xml" || prefix == "xmlns" { return .None }
+    .Some(prefix)
+}
+
+fn has_new_prefix(name: str) -> bool { new_prefix(name).is_some() }
+
+/// Whether an element, or one in it, has a name that only newer programs know.
+fn has_new_element(tree: office_files.Xml, top: office_files.NodeId) -> bool {
+    let next: Option<office_files.NodeId> = .Some(top)
+    while next is .Some(id) {
+        if tree.is_element(id) && has_new_prefix(tree.full_name(id)) { return true }
+        next = tree.next_inside(top, id)
+    }
+    false
+}
+
+/// The prefixes that a program has to know. Extensions may be skipped by those that do not.
+fn needed_prefixes(tree: office_files.Xml, top: office_files.NodeId) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    let next: Option<office_files.NodeId> = .Some(top)
+    while next is .Some(id) {
+        if !tree.is_element(id) { next = tree.next_after(top, id); continue }
+        if tree.is(id, "extLst") { next = tree.next_after(top, id); continue }
+        if new_prefix(tree.full_name(id)) is .Some(prefix) { let _ = out.insert(prefix.to_owned()) }
+        for attr in tree.attrs(id) { if new_prefix(attr.name) is .Some(prefix) { let _ = out.insert(prefix.to_owned()) } }
+        next = tree.next_inside(top, id)
+    }
+    out
+}
+
+/// Takes out what only newer programs know: whole sequences that start at a bookmark, and settings of single steps.
+fn make_plain(mut tree: office_files.Xml, timing: office_files.NodeId) {
+    let left: Vec<office_files.NodeId> = [timing]
+    while left.try_pop() is .Some(id) {
+        if tree.is(id, "extLst") { continue }
+        for attr in tree.attrs(id) { if has_new_prefix(attr.name) { tree.remove_attr(id, attr.name) } }
+        for child in tree.elements(id) {
+            if has_new_prefix(tree.full_name(child)) || has_new_start(tree, child) { tree.detach(child) } else { left.push(child) }
+        }
+    }
+    drop_lost_builds(mut tree, timing)
+}
+
+fn has_new_start(tree: office_files.Xml, id: office_files.NodeId) -> bool {
+    match tree.path(id, ["cTn", "stCondLst"]) { .Some(starts) => has_new_element(tree, starts), .None => false }
+}
+
+fn group_key(shape: str, group: str) -> str { "${shape.len()}:$shape$group" }
+
+/// The list of builds only names groups that are there.
+fn drop_lost_builds(mut tree: office_files.Xml, timing: office_files.NodeId) {
+    let .Some(list) = tree.child(timing, "bldLst") else { return }
+    let groups = groups_of(tree, timing)
+    for build in tree.elements(list) {
+        if !tree.is(build, "bldP") { continue }
+        let key = group_key(tree.attr(build, "spid") ?? "", tree.attr(build, "grpId") ?? "")
+        if !groups.contains(key) { tree.detach(build) }
+    }
+    if tree.first_element(list).is_none() { tree.detach(list) }
+}
+
+/// A time node that names a group, with the first shape that it works on.
+@derive(Copy)
+struct Grouped { node: office_files.NodeId, target: office_files.NodeId }
+
+/// The time nodes that name a group and work on a shape, in the order of the file.
+fn grouped_nodes(tree: office_files.Xml, timing: office_files.NodeId) -> Vec<Grouped> {
+    // The first target of every node around one. A target that comes later finds those done.
+    let targets = std.BTreeMap.new<u64, office_files.NodeId>()
+    let next = next_named(tree, timing, timing, "spTgt")
+    while next is .Some(target) {
+        let above = tree.parent(target)
+        while above is .Some(node) {
+            if node == timing { break }
+            if tree.is(node, "cTn") {
+                if targets.contains(node.index()) { break }
+                targets.insert(node.index(), target)
+            }
+            above = tree.parent(node)
+        }
+        next = next_named(tree, timing, target, "spTgt")
+    }
+    let out: Vec<Grouped> = []
+    next = next_named(tree, timing, timing, "cTn")
+    while next is .Some(node) {
+        if tree.has_attr(node, "grpId") { if targets.get_cloned(node.index()) is .Some(target) { out.push(Grouped { node, target }) } }
+        next = next_named(tree, timing, node, "cTn")
+    }
+    out
+}
+
+/// The groups that time nodes name, each with its shape.
+fn groups_of(tree: office_files.Xml, timing: office_files.NodeId) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    for own in grouped_nodes(tree, timing) { let _ = out.insert(group_key(tree.attr(own.target, "spid") ?? "", tree.attr(own.node, "grpId") ?? "")) }
+    out
+}
+
+/// Puts the plain form beside the timing again, when it holds something that is not plain.
+pub fn close_timing(mut tree: office_files.Xml) fails { office_files.Error } {
+    let .Some(timing) = tree.child(tree.root(), "timing") else { return }
+    let wanted = needed_prefixes(tree, timing).to_vec_cloned()
+    if wanted.is_empty() { return }
+    let plain = tree.clone_subtree(timing)?
+    make_plain(mut tree, plain)
+    let choice = tree.element("mc:Choice")
+    for prefix in wanted {
+        let name = "xmlns:$prefix"
+        // Names that the slide itself declares need no more.
+        let space = tree.attr(timing, name)
+        if space.is_none() && prefix == "p14" { space = .Some("$P14") }
+        if space is .Some(known) { tree.set_attr(choice, name, known) }
+    }
+    tree.set_attr(choice, "Requires", std.text.join(wanted, " "))
+    let wrapper = tree.element("mc:AlternateContent")
+    tree.set_attr(wrapper, "xmlns:mc", MC)
+    let fallback = tree.element("mc:Fallback")
+    tree.replace(timing, wrapper)
+    tree.append(choice, timing)
+    tree.append(wrapper, choice)
+    tree.append(wrapper, fallback)
+    let is_empty = match tree.path(plain, ["tnLst", "par", "cTn", "childTnLst"]) {
+        .Some(list) => tree.first_element(list).is_none()
+        .None => true
+    }
+    if !is_empty { tree.append(fallback, plain) }
+}

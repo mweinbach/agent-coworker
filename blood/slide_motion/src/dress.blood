@@ -1,0 +1,285 @@
+namespace slide_motion
+
+/// Pictures of one shape in other looks.
+const MAX_VARIANTS: u64 = 24
+/// Parts that change their looks by themselves on one slide.
+const MAX_PARTS: u64 = 200
+
+/// How a color changes.
+@derive(Copy, Eq, Show)
+pub enum Tint {
+    To(drawing.Color)
+    /// Degrees around the color wheel, and what is added to the saturation and the light.
+    By(f64, f64, f64)
+    /// Added to red, green, and blue.
+    Add(f64, f64, f64)
+}
+
+fn part_of_color(e: slide_files.Element, name: str) -> Option<f64> { .Some(between(e.number(name)? / 100000.0, -1.0, 1.0)) }
+
+/// Reads the end of `p:animClr` and `p:set`.
+fn Tint.read(e: slide_files.Element, scheme: slide_files.Scheme) -> Option<Tint> {
+    if e.child("to") is .Some(to) { return .Some(.To(scheme.child_color(to, .None)?)) }
+    let by = e.child("by")?.first()?
+    if by.local() == "hsl" {
+        let turn = between(by.number("h")? / 60000.0, -3600.0, 3600.0)
+        return .Some(.By(turn, part_of_color(by, "s")?, part_of_color(by, "l")?))
+    }
+    if by.local() == "rgb" { return .Some(.Add(part_of_color(by, "r")?, part_of_color(by, "g")?, part_of_color(by, "b")?)) }
+    .None
+}
+
+fn add_to_byte(own: u8, by: f64) -> u8 { std.f64.round(between(own.to_f64() + by * 255.0, 0.0, 255.0)).to_u8() }
+
+pub fn Tint.of(t: Tint, color: drawing.Color) -> drawing.Color {
+    match t {
+        .To(to) => to
+        .By(turn, saturation, light) => {
+            let hsl = slide_files.to_hsl(color)
+            slide_files.from_hsl(slide_files.Hsl { h: hsl.h + turn, s: hsl.s + saturation, l: hsl.l + light }, color.a)
+        }
+        .Add(r, g, b) => drawing.Color { r: add_to_byte(color.r, r), g: add_to_byte(color.g, g), b: add_to_byte(color.b, b), a: color.a }
+    }
+}
+
+/// This change on top of an earlier one.
+fn Tint.after(t: Tint, before: Option<Tint>) -> Tint {
+    let .Some(earlier) = before else { return t }
+    match earlier {
+        .To(color) => if t is .To(_) { t } else { .To(t.of(color)) }
+        .By(d, e, f) => if t is .By(a, b, c) { .By(a + d, b + e, c + f) } else { t }
+        .Add(d, e, f) => if t is .Add(a, b, c) { .Add(a + d, b + e, c + f) } else { t }
+    }
+}
+
+/// The same for a whole area. One new color covers a gradient or a picture.
+pub fn Tint.fill(t: Tint, fill: drawing.Fill) -> drawing.Fill {
+    if t is .To(to) { return .Solid(to) }
+    match fill {
+        .Solid(color) => .Solid(t.of(color))
+        .Linear { from, to, stops } => .Linear { from, to, stops: t.stops(stops) }
+        .Radial { center, radius, stops } => .Radial { center, radius, stops: t.stops(stops) }
+        _ => fill.clone()
+    }
+}
+
+fn Tint.stops(t: Tint, stops: Vec<drawing.GradientStop>) -> Vec<drawing.GradientStop> {
+    let out = stops.clone()
+    for stop in mut out { stop.color = t.of(stop.color) }
+    out
+}
+
+/// Another form of the letters of a text.
+@derive(Eq, Show)
+pub enum Style {
+    Bold(bool)
+    Italic(bool)
+    Underline(bool)
+    /// Against the size it has.
+    Size(f64)
+    Font(str)
+}
+
+/// Reads what `p:set` and `p:anim` say about an attribute.
+fn Style.read(name: str, raw: str) -> Option<Style> {
+    if !name.starts_with("style.") { return .None }
+    let value: view str = raw.trim_view()
+    if name == "style.fontWeight" { return .Some(.Bold(value.starts_with("bold") || value == "700")) }
+    if name == "style.fontStyle" { return .Some(.Italic(value != "normal")) }
+    if name == "style.textDecorationUnderline" { return .Some(.Underline(value != "false")) }
+    if name == "style.fontSize" { return .Some(.Size(between(number_in(value)?, 0.05, 4.0))) }
+    if name == "style.fontFamily" && !value.is_empty() && value.len() < 200 { return .Some(.Font(value.to_owned())) }
+    .None
+}
+
+/// The forms of the letters of a text, at most one of each kind. What is missing is as it was.
+@derive(Eq, Show)
+pub struct Styles {
+    pub bold: Option<bool> = .None,
+    pub italic: Option<bool> = .None,
+    pub underline: Option<bool> = .None,
+    /// Against the size it has.
+    pub size: Option<f64> = .None,
+    pub font: Option<str> = .None,
+}
+
+pub fn Styles.is_empty(s: Styles) -> bool {
+    s.bold.is_none() && s.italic.is_none() && s.underline.is_none() && s.size.is_none() && s.font.is_none()
+}
+
+/// Adds a form, in place of one of its kind.
+fn Styles.put(mut s: Styles, style: Style) {
+    match style {
+        .Bold(on) => s.bold = .Some(on)
+        .Italic(on) => s.italic = .Some(on)
+        .Underline(on) => s.underline = .Some(on)
+        .Size(size) => s.size = .Some(size)
+        .Font(name) => s.font = .Some(name.clone())
+    }
+}
+
+/// These forms on top of others.
+fn Styles.over(s: Styles, below: Styles) -> Styles {
+    let out = s.clone()
+    if out.bold.is_none() { out.bold = below.bold }
+    if out.italic.is_none() { out.italic = below.italic }
+    if out.underline.is_none() { out.underline = below.underline }
+    if out.size.is_none() { out.size = below.size }
+    if out.font.is_none() { out.font = below.font.clone() }
+    out
+}
+
+const BEFORE_FONT: [str; 12] = [
+    "ln", "noFill", "solidFill", "gradFill", "blipFill", "pattFill", "effectLst", "highlight", "uLnTx", "uLn", "uFillTx", "uFill",
+]
+
+/// Gives all text of a shape these forms.
+pub fn Styles.write(s: Styles, mut tree: office_files.Xml, shape: office_files.NodeId) {
+    let .Some(body) = tree.child(shape, "txBody") else { return }
+    if s.size is .Some(size) {
+        let properties = tree.ensure(body, "a:bodyPr", ["bodyPr", "lstStyle", "p"])
+        let old: f64 = 1.0
+        if tree.child(properties, "normAutofit") is .Some(fit) {
+            if tree.attr(fit, "fontScale") is .Some(text) { old = slide_files.percent_of(text) ?? 1.0 }
+        }
+        tree.remove_all(properties, ["noAutofit", "normAutofit", "spAutoFit"])
+        let fit = tree.element("a:normAutofit")
+        tree.set_attr(fit, "fontScale", "${std.f64.round_ties_even(between(old * size * 100000.0, 0.0, 100000000.0)).to_i64()}")
+        tree.insert_after_tags(properties, fit, ["prstTxWarp"])
+    }
+    if s.bold.is_none() && s.italic.is_none() && s.underline.is_none() && s.font.is_none() { return }
+    for run in tree.descendants(body) {
+        if !tree.is_element(run) || !(tree.is(run, "r") || tree.is(run, "fld")) { continue }
+        let properties = tree.ensure_first(run, "a:rPr")
+        if s.bold is .Some(on) { tree.set_attr(properties, "b", if on { "1" } else { "0" }) }
+        if s.italic is .Some(on) { tree.set_attr(properties, "i", if on { "1" } else { "0" }) }
+        if s.underline is .Some(on) { tree.set_attr(properties, "u", if on { "sng" } else { "none" }) }
+        if s.font is .Some(name) {
+            tree.remove_all(properties, ["latin"])
+            let font = tree.element("a:latin")
+            tree.set_attr(font, "typeface", name)
+            tree.insert_after_tags(properties, font, BEFORE_FONT)
+        }
+    }
+}
+
+/// One way in which a shape is drawn differently.
+@derive(Eq, Show)
+pub struct Variant { pub styles: Styles = Styles {}, pub color: Option<NewColor> = .None }
+
+@derive(Copy, Eq, Show)
+pub struct NewColor { pub paint: Paint, pub tint: Tint }
+
+/// A color over that of the shape, and how much of it shows.
+@derive(Copy, Eq, Show)
+pub struct Worn { pub paint: Paint, pub tint: Tint, pub share: f64 }
+
+/// The forms from before while letters go over to new ones, and how much of the new shows.
+@derive(Eq, Show)
+pub struct Earlier { pub styles: Styles, pub share: f64 }
+
+/// What a shape looks like at a moment, apart from its place.
+@derive(Eq, Show)
+pub struct Dress {
+    pub styles: Styles = Styles {},
+    pub before: Option<Earlier> = .None,
+    /// Other colors. Later ones cover earlier ones.
+    pub colors: Vec<Worn> = [],
+}
+
+/// The outline is drawn over the inside, and the text over both.
+fn Paint.rank(p: Paint) -> u64 { match p { .Fill => 0, .Line => 1, .Text => 2 } }
+
+fn Dress.restyle(mut d: Dress, style: Style, share: f64) {
+    d.before = if share < 1.0 { .Some(Earlier { styles: d.styles.clone(), share: std.f64.max(share, 0.0) }) } else { .None }
+    d.styles.put(style)
+}
+
+fn Dress.recolor(mut d: Dress, paint: Paint, new: Tint, share: f64) {
+    if share <= 0.0 { return }
+    let old: Option<Tint> = .None
+    for color in d.colors { if color.paint == paint && color.share >= 1.0 && old.is_none() { old = .Some(color.tint) } }
+    // A color that is all there stays below the next one.
+    d.colors.retain { color => color.paint != paint || color.share >= 1.0 && share < 1.0 }
+    let own = Worn { paint, tint: new.after(old), share: std.f64.min(share, 1.0) }
+    // Behind all of its kind.
+    let at = d.colors.len()
+    d.colors.push(own)
+    while at > 0 && d.colors[at - 1].paint.rank() > paint.rank() {
+        d.colors.swap(at - 1, at)
+        at -= 1
+    }
+}
+
+/// The looks of a part inside of a shape that has some of its own.
+pub fn Dress.over(d: Dress, outer: Dress) -> Dress {
+    let out = Dress { styles: d.styles.over(outer.styles), colors: outer.colors.clone() }
+    if d.before is .Some(own) { out.before = .Some(Earlier { styles: own.styles.over(outer.styles), share: own.share }) }
+    else if outer.before is .Some(own) { out.before = .Some(Earlier { styles: d.styles.over(own.styles), share: own.share }) }
+    for color in d.colors { out.recolor(color.paint, color.tint, color.share) }
+    out
+}
+
+/// The pictures that this needs.
+fn Dress.variants(d: Dress) -> Vec<Variant> {
+    let out: Vec<Variant> = []
+    if !d.styles.is_empty() { out.push(Variant { styles: d.styles.clone() }) }
+    for color in d.colors { out.push(Variant { styles: d.styles.clone(), color: .Some(NewColor { paint: color.paint, tint: color.tint }) }) }
+    out
+}
+
+/// Whether a step changes how something looks.
+fn Act.dresses(a: Act) -> bool { a.change is .Color { .. } | .Style { .. } }
+
+/// Puts on what a step leads to.
+fn Act.wear(a: Act, mut dress: Dress) {
+    match a.change {
+        .Color { paint, to, .. } => dress.recolor(paint, to, 1.0)
+        .Style { to, .. } => dress.restyle(to, 1.0)
+        _ => {}
+    }
+}
+
+fn Acts.dresses(a: Acts) -> bool { a.all.any { act => act.dresses() } }
+
+/// The looks that a part takes on, one after another.
+fn add_variants(timeline: Timeline, places: Vec<EffectPlace>, part: Part, mut out: Vec<Variant>) {
+    let now = Dress {}
+    for place in places {
+        let .Some(effect) = timeline.effect(place) else { continue }
+        if effect.part != part && effect.part != .Whole { continue }
+        let during = now.clone()
+        for i in 0..effect.acts.all.len() + effect.after.all.len() {
+            let count = effect.acts.all.len()
+            let act: view Act = if i < count { effect.acts.all[effect.acts.played(i)] } else { effect.after.all[i - count] }
+            if !act.dresses() { continue }
+            act.wear(mut during)
+            for variant in move during.variants() { if out.len() < MAX_VARIANTS && !out.contains(variant) { out.push(move variant) } }
+            // What goes back at its end is not there for the next one.
+            if !effect.rewinds && act.at(std.f64.INFINITY) >= 1.0 { act.wear(mut now) }
+        }
+    }
+}
+
+/// The looks that each shape takes on, so that they can be drawn before the show.
+pub fn Timeline.variants(t: Timeline) -> std.BTreeMap<str, Vec<Variant>> {
+    let out = std.BTreeMap.new<str, Vec<Variant>>()
+    let cues = Cues.of(t)
+    let count: u64 = 0
+    // Shapes and their parts whose looks were found.
+    let done = std.BTreeMap.new<str, Vec<Part>>()
+    for place in t.effects() {
+        if count >= MAX_PARTS { break }
+        let .Some(effect) = t.effect(place) else { continue }
+        if !effect.acts.dresses() && !effect.after.dresses() { continue }
+        let parts = done.get_cloned(effect.shape) ?? []
+        if parts.contains(effect.part) { continue }
+        parts.push(effect.part)
+        done.insert(effect.shape.clone(), move parts)
+        count += 1
+        let list = out.remove(effect.shape) ?? []
+        add_variants(t, cues.places(effect.shape), effect.part, mut list)
+        out.insert(effect.shape.clone(), move list)
+    }
+    out
+}

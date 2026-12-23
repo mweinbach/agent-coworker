@@ -1,0 +1,197 @@
+namespace slide_motion
+
+/// Effects that move words and letters, change their form, lean, or swing around their end.
+const SPELLED: str = "One underlined word\nTwo"
+const FADE_IN: str = "<p:childTnLst><p:set><p:cBhvr><p:cTn id=\"6\" dur=\"1\" fill=\"hold\"><p:stCondLst><p:cond delay=\"0\"/></p:stCondLst></p:cTn>TARGET<p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val=\"visible\"/></p:to></p:set><p:animEffect transition=\"in\" filter=\"fade\"><p:cBhvr><p:cTn id=\"7\" dur=\"500\"/>TARGET</p:cBhvr></p:animEffect></p:childTnLst>"
+const ENTRANCE: str = "presetID=\"10\" presetClass=\"entr\" presetSubtype=\"0\""
+const WHOLE_TARGET: str = "<p:tgtEl><p:spTgt spid=\"4\"/></p:tgtEl>"
+
+/// The timing with one effect that a click starts. `node` are its settings, and `steps` its inside, where `TARGET` stands for `target`.
+fn one_effect(node: str, steps: str, target: str) -> str {
+    let inside = steps.replace("TARGET", target)
+    "<p:timing><p:tnLst><p:par><p:cTn id=\"1\" dur=\"indefinite\" restart=\"never\" nodeType=\"tmRoot\"><p:childTnLst><p:seq concurrent=\"1\" nextAc=\"seek\"><p:cTn id=\"2\" dur=\"indefinite\" nodeType=\"mainSeq\"><p:childTnLst><p:par><p:cTn id=\"3\" fill=\"hold\"><p:stCondLst><p:cond delay=\"indefinite\"/></p:stCondLst><p:childTnLst><p:par><p:cTn id=\"4\" fill=\"hold\"><p:stCondLst><p:cond delay=\"0\"/></p:stCondLst><p:childTnLst><p:par><p:cTn id=\"5\" $node fill=\"hold\" nodeType=\"clickEffect\"><p:stCondLst><p:cond delay=\"0\"/></p:stCondLst>$inside</p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"
+}
+
+/// A slide whose shape 4 has this text, a paragraph for each line, and this timing.
+fn text_slide(text: str, timing: str) -> str {
+    let paragraphs = ""
+    for line in text.split("\n") { paragraphs.push("<a:p><a:r><a:t>$line</a:t></a:r></a:p>") }
+    small_slide(timing).replace("<a:p><a:r><a:t>One</a:t></a:r></a:p>", paragraphs)
+}
+
+/// One slide with its text and what moves it.
+struct Spelled { timeline: Timeline, spots: Spots }
+
+fn spelled(text: str, timing: str) -> Spelled fails { office_files.Error } {
+    let tree = slide_tree(text_slide(text, timing))?
+    let timeline = timeline_in(tree)
+    let all = spots_of(slide_files.root_of(tree), timeline)
+    Spelled { timeline, spots: all.get_cloned("4") ?? Spots.of([]) }
+}
+
+fn iterate(kind: str, more: str) -> str { "<p:iterate type=\"$kind\"$more><p:tmPct val=\"10000\"/></p:iterate>$FADE_IN" }
+
+/// How much can be seen of each letter at a time after the first click.
+fn Spelled.seen(s: Spelled, now: f64) -> Vec<f64> {
+    let playing = Playing.new()
+    let _ = playing.next(s.timeline, 0.0)
+    let cues = Cues.of(s.timeline)
+    let out: Vec<f64> = []
+    for n in 0..s.spots.len() {
+        for one in s.spots.paragraph(n) {
+            if std.text.is_whitespace(std.text.Char(one.letter)) { continue }
+            let pose = playing.pose(s.timeline, cues.text(s.timeline, "4", n, one.spot), BASE, now)
+            let is_masked = pose.is_cut && pose.regions.is_empty()
+            out.push(if pose.is_visible && !is_masked { pose.opacity } else { 0.0 })
+        }
+    }
+    out
+}
+
+test "letters come one after another" {
+    let own = spelled(SPELLED, one_effect(ENTRANCE, iterate("lt", ""), WHOLE_TARGET))?
+    let letters: u64 = 20
+    let now = own.seen(0.3)
+    assert now.len() == letters
+    // Each letter waits a tenth of the half second longer.
+    let .Some(effect) = own.timeline.effect(own.timeline.effects()[0]) else { fail bad("no effect") }
+    assert is_close(effect.length(), 0.5 + 0.05 * (letters - 1).to_f64(), 0.0001)
+    assert is_close(now[0], 0.6, 0.01) && is_close(now[2], 0.4, 0.01) && now[7] == 0.0
+    for one in own.seen(effect.length()) { assert one == 1.0 }
+}
+
+test "words can go backwards" {
+    let now = spelled(SPELLED, one_effect(ENTRANCE, iterate("wd", " backwards=\"1\""), WHOLE_TARGET))?.seen(0.12)
+    // The first letters of the four words.
+    assert now[17] > now[13] && now[13] > now[3] && now[3] > now[0]
+    assert now[0] == now[2] && now[3] == now[12]
+}
+
+test "an effect can have only some letters" {
+    // "Two" starts after the new line, which counts as one letter.
+    let from = SPELLED.find("Two")?
+    let target = "<p:tgtEl><p:spTgt spid=\"4\"><p:txEl><p:charRg st=\"$from\" end=\"${from + 1}\"/></p:txEl></p:spTgt></p:tgtEl>"
+    let own = spelled(SPELLED, one_effect(ENTRANCE, FADE_IN, target))?
+    let before = own.seen(0.0)
+    for i in 0..before.len() { assert before[i] == (if i == 17 || i == 18 { 0.0 } else { 1.0 }) }
+    for one in own.seen(0.6) { assert one == 1.0 }
+}
+
+const NEW_LOOK: str = "<p:childTnLst><p:animClr clrSpc=\"hsl\" dir=\"cw\"><p:cBhvr><p:cTn id=\"6\" dur=\"500\" fill=\"hold\"/>TARGET<p:attrNameLst><p:attrName>style.color</p:attrName></p:attrNameLst></p:cBhvr><p:by><p:hsl h=\"7200000\" s=\"0\" l=\"50000\"/></p:by></p:animClr><p:set><p:cBhvr><p:cTn id=\"7\" dur=\"500\" fill=\"hold\"/>TARGET<p:attrNameLst><p:attrName>style.fontWeight</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val=\"bold\"/></p:to></p:set></p:childTnLst>"
+
+test "colors shift and letters change their form" {
+    let timeline = spelled(SPELLED, one_effect("presetID=\"22\" presetClass=\"emph\" presetSubtype=\"0\"", NEW_LOOK, WHOLE_TARGET))?.timeline
+    let looks = timeline.variants().get_cloned("4") ?? []
+    // The new color, bold letters, and both.
+    let bold = Styles { bold: .Some(true) }
+    let new = NewColor { paint: .Text, tint: .By(120.0, 0.0, 0.5) }
+    assert looks.len() == 3
+    assert looks[0] == Variant { color: .Some(new) }
+    assert looks[1] == Variant { styles: bold.clone() }
+    assert looks[2] == Variant { styles: bold.clone(), color: .Some(new) }
+    let turned = Tint.By(120.0, 0.0, 0.0)
+    assert turned.of(drawing.Color.rgb(255, 0, 0)) == drawing.Color.rgb(0, 255, 0)
+    let playing = Playing.new()
+    let _ = playing.next(timeline, 0.0)
+    let own = pose_at(timeline, playing, 1.0)
+    assert own.dress.styles == bold && own.dress.colors.len() == 1
+}
+
+const SWINGS: str = "<p:childTnLst><p:anim calcmode=\"lin\" valueType=\"num\" p14:bounceEnd=\"40000\" xmlns:p14=\"$P14\"><p:cBhvr additive=\"base\"><p:cTn id=\"6\" dur=\"1000\" fill=\"hold\"/>TARGET<p:attrNameLst><p:attrName>ppt_x</p:attrName></p:attrNameLst></p:cBhvr><p:tavLst><p:tav tm=\"0\"><p:val><p:strVal val=\"0-#ppt_w/2\"/></p:val></p:tav><p:tav tm=\"100000\"><p:val><p:strVal val=\"#ppt_x\"/></p:val></p:tav></p:tavLst></p:anim><p:anim from=\"-1.0\" to=\"0.0\" calcmode=\"lin\" valueType=\"num\"><p:cBhvr><p:cTn id=\"7\" dur=\"1000\" fill=\"hold\"/>TARGET<p:attrNameLst><p:attrName>xshear</p:attrName></p:attrNameLst></p:cBhvr></p:anim></p:childTnLst>"
+
+/// The pose after one click on a slide with this effect.
+fn pose_of(node: str, steps: str, now: f64) -> Pose fails { office_files.Error } {
+    let timeline = spelled(SPELLED, one_effect(node, steps, WHOLE_TARGET))?.timeline
+    let playing = Playing.new()
+    let _ = playing.next(timeline, 0.0)
+    pose_at(timeline, playing, now)
+}
+
+test "a movement swings around its end and leans" {
+    let node = "presetID=\"2\" presetClass=\"entr\" presetSubtype=\"8\""
+    let first = pose_of(node, SWINGS, 0.0)?
+    assert is_close(first.shift.x, -0.6, 0.001) && is_close(first.lean.x, -1.0, 0.001)
+    // It is there after six tenths, then too far, then back.
+    assert is_close(pose_of(node, SWINGS, 0.6)?.shift.x, 0.0, 0.001)
+    let far = pose_of(node, SWINGS, 0.65)?.shift.x
+    assert far > 0.01 && far < 0.1
+    assert pose_of(node, SWINGS, 0.8)?.shift.x < 0.0
+    let last = pose_of(node, SWINGS, 1.0)?
+    assert is_close(last.shift.x, 0.0, 0.000001) && is_close(last.lean.x, 0.0, 0.000001)
+}
+
+fn half_way(filter: str) -> Pose fails { office_files.Error } {
+    pose_of(ENTRANCE, "<p:childTnLst><p:animEffect transition=\"in\" filter=\"$filter\"><p:cBhvr><p:cTn id=\"7\" dur=\"1000\"/>TARGET</p:cBhvr></p:animEffect></p:childTnLst>", 0.5)?
+}
+
+fn is_point(p: drawing.Point, x: f64, y: f64) -> bool { is_close(p.x, x, 0.0001) && is_close(p.y, y, 0.0001) }
+
+test "shapes slide and stretch inside their place" {
+    // The lower half comes into sight at the top, and only that is drawn.
+    let slides = half_way("slide(fromTop)")?
+    assert is_point(slides.shift, 0.0, -0.1) && is_point(slides.scale, 1.0, 1.0)
+    assert slides.is_cut && slides.regions == [Region.Rect(drawing.Rect.new(0.0, 0.5, 1.0, 0.5))]
+    // The left edge stays where it is.
+    let stretches = half_way("stretch(fromLeft)")?
+    assert is_point(stretches.shift, -0.05, 0.0) && is_point(stretches.scale, 0.5, 1.0)
+    let across = half_way("stretch(across)")?
+    assert is_point(across.shift, 0.0, 0.0) && is_point(across.scale, 0.5, 1.0)
+}
+
+const BY_AMOUNT: str = "<p:childTnLst><p:anim by=\"0.2\" calcmode=\"lin\" valueType=\"num\"><p:cBhvr additive=\"base\"><p:cTn id=\"6\" dur=\"1000\" fill=\"hold\"/>TARGET<p:attrNameLst><p:attrName>ppt_x</p:attrName></p:attrNameLst></p:cBhvr></p:anim><p:anim from=\"10\" by=\"80\" calcmode=\"lin\" valueType=\"num\"><p:cBhvr><p:cTn id=\"7\" dur=\"1000\" fill=\"hold\"/>TARGET<p:attrNameLst><p:attrName>r</p:attrName></p:attrNameLst></p:cBhvr></p:anim></p:childTnLst>"
+
+test "a change by an amount starts where the shape is" {
+    let node = "presetID=\"0\" presetClass=\"emph\" presetSubtype=\"0\""
+    let first = pose_of(node, BY_AMOUNT, 0.0)?
+    assert is_close(first.shift.x, 0.0, 0.0001) && is_close(first.turn, 10.0, 0.001)
+    let last = pose_of(node, BY_AMOUNT, 1.0)?
+    assert is_close(last.shift.x, 0.2, 0.0001) && is_close(last.turn, 90.0, 0.001)
+}
+
+test "letters and swings are set and taken away" {
+    let fly = planned("fly", .Click)
+    fly.wish.seconds = 1.0
+    let tree = slide_tree(text_slide(SPELLED, ""))?
+    let entry = fly.entry(mut tree)?
+    entry.set_spread(mut tree, .Some(SpreadWish { unit: .Letter, share: 0.2 }))
+    entry.set_bounce(mut tree, 0.25)
+    put_entries(mut tree, .None, [entry, planned("spin", .After).entry(mut tree)?])?
+    // The waits are written again once it is known how long all letters take.
+    let first = timeline_in(tree)
+    put_entries(mut tree, .None, first.entries(tree, .None)?)?
+    let timeline = timeline_in(tree)
+    let .Some(effect) = timeline.effect(timeline.effects()[0]) else { fail bad("no effect") }
+    assert effect.bounce == 0.25
+    let .Some(spread) = effect.spread else { fail bad("no spread") }
+    assert spread.unit == .Letter && is_close(spread.gap, 0.2, 0.0001)
+    let .Some(second) = timeline.effect(timeline.effects()[1]) else { fail bad("no effect") }
+    assert is_close(second.begin, 1.0 + 0.2 * 19.0, 0.001)
+    // Only newer programs know the swing, so the timing is there twice.
+    let source = tree.write()?
+    assert source.contains("p14:bounceEnd") && source.contains("<mc:Fallback>")
+
+    let entries = timeline.entries(tree, .None)?
+    entries[0].set_spread(mut tree, .None)
+    entries[0].set_bounce(mut tree, 0.0)
+    put_entries(mut tree, .None, entries)?
+    let after = timeline_in(tree)
+    put_entries(mut tree, .None, after.entries(tree, .None)?)?
+    let .Some(plain) = timeline_in(tree).effect(after.effects()[0]) else { fail bad("no effect") }
+    assert plain.spread.is_none() && plain.bounce == 0.0
+    assert !tree.write()?.contains("AlternateContent")
+}
+
+test "odd texts are told apart without harm" {
+    let dice = Dice { seed: 7 }
+    let letters: [str; 13] = ["a", " ", "\t", "fi", "é", "e\u{301}", "漢", "ש", "\u{200d}", "👩‍👩‍👧", "\n", "\u{a0}", "-"]
+    for kind in ["lt", "wd"] {
+        for _ in 0..25 {
+            let text = "x"
+            for _ in 0..dice.below(60) { text.push(letters[dice.below(13)]) }
+            let own = spelled(text, one_effect(ENTRANCE, iterate(kind, ""), WHOLE_TARGET))?
+            let .Some(effect) = own.timeline.effect(own.timeline.effects()[0]) else { fail bad("no effect") }
+            assert drawing.is_finite(effect.length())
+            for one in own.seen(effect.length()) { assert one == 1.0 }
+        }
+    }
+}

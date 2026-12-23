@@ -1,0 +1,476 @@
+namespace slide_motion
+
+/// One effect in a flat list. PowerPoint nests effects by click and by when they follow each other, and works out the
+/// waits. An edit takes the effects of a sequence out into a flat list, changes that, and nests them again. Each effect
+/// keeps its own XML, so one that this code does not know stays as it is.
+@derive(Copy, Eq)
+pub struct Entry {
+    pub start: Start,
+    /// Seconds of its own delay, and how long it takes after that.
+    pub delay: f64 = 0.0,
+    pub length: f64 = 0.0,
+    /// The effect's `p:par` in the slide's tree.
+    pub node: office_files.NodeId,
+}
+
+const ODD: str = "The animations of this slide have an unusual form, so they can be played but not changed. Remove them all to start again."
+
+const LIST: str = "p:childTnLst"
+const BEFORE_LIST: [str; 4] = ["stCondLst", "endCondLst", "endSync", "iterate"]
+const BEFORE_SUB_LIST: [str; 5] = ["stCondLst", "endCondLst", "endSync", "iterate", "childTnLst"]
+
+/// The number of the shape's list of builds that it belongs to.
+pub fn Entry.group(e: Entry, tree: office_files.Xml) -> Option<u64> { number_attr(slide_files.Element { tree, id: tree.child(e.node, "cTn")? }, "grpId") }
+
+/// Whether it moves a shape without its text.
+pub fn Entry.is_body(e: Entry, tree: office_files.Xml) -> bool {
+    let .Some(target) = tree.find(e.node, "spTgt") else { return false }
+    tree.child(target, "bg").is_some()
+}
+
+/// The first paragraph that it moves.
+pub fn Entry.paragraph(e: Entry, tree: office_files.Xml) -> Option<u64> { whole_in(tree.attr(tree.find(e.node, "pRg")?, "st")?) }
+
+/// Takes over how another effect repeats and ends.
+pub fn Entry.keep_timing(e: Entry, mut tree: office_files.Xml, old: Entry) fails { office_files.Error } {
+    let .Some(new) = tree.child(e.node, "cTn") else { return }
+    let .Some(own) = tree.child(old.node, "cTn") else { return }
+    for name in ["repeatCount", "repeatDur", "autoRev", "fill"] { if tree.attr(own, name) is .Some(value) { tree.set_attr(new, name, value) } }
+    if tree.child(own, "endCondLst") is .Some(list) {
+        let copy = tree.clone_subtree(list)?
+        tree.insert_after_tags(new, copy, ["stCondLst"])
+    }
+    if tree.child(own, "iterate") is .Some(list) {
+        let copy = tree.clone_subtree(list)?
+        tree.insert_after_tags(new, copy, ["stCondLst", "endCondLst", "endSync"])
+    }
+    if tree.child(own, "subTnLst") is .Some(list) {
+        let copy = tree.clone_subtree(list)?
+        tree.insert_after_tags(new, copy, BEFORE_SUB_LIST)
+    }
+}
+
+/// `p:par` with a time node that starts after a delay.
+fn group_node(mut tree: office_files.Xml, delay: str, children: [office_files.NodeId]) -> office_files.NodeId fails { office_files.Error } {
+    let out = tree.fragment("<p:par><p:cTn id=\"0\" fill=\"hold\"><p:stCondLst><p:cond delay=\"$delay\"/></p:stCondLst><p:childTnLst/></p:cTn></p:par>")?
+    let list = tree.path(out, ["cTn", "childTnLst"]) ?? fail bad(ODD)
+    for child in children { tree.append(list, child) }
+    out
+}
+
+/// Thousandths of a second, without a fraction.
+fn thousandths(seconds: f64) -> str { whole_text(seconds * 1000.0) }
+
+/// Sets how long a time node waits, and keeps its other conditions.
+fn set_delay(mut tree: office_files.Xml, node: office_files.NodeId, delay: f64) {
+    let list = tree.ensure_first(node, "p:stCondLst")
+    let next = tree.first_element(list)
+    while next is .Some(condition) {
+        if tree.is(condition, "cond") && !tree.has_attr(condition, "evt") { tree.set_attr(condition, "delay", thousandths(delay)); return }
+        next = tree.next_element(condition)
+    }
+    let own = tree.element("p:cond")
+    tree.set_attr(own, "delay", thousandths(delay))
+    tree.append(list, own)
+}
+
+/// The time nodes in the list of another one. Anything that is not a `p:par` with a time node is odd.
+fn nodes_below(tree: office_files.Xml, node: office_files.NodeId) -> Vec<office_files.NodeId> fails { office_files.Error } {
+    let out: Vec<office_files.NodeId> = []
+    let .Some(list) = tree.child(node, "childTnLst") else { return out }
+    let next = tree.first_element(list)
+    while next is .Some(par) {
+        if !tree.is(par, "par") { fail bad(ODD) }
+        out.push(tree.child(par, "cTn") ?? fail bad(ODD))
+        next = tree.next_element(par)
+    }
+    out
+}
+
+/// The effects of the sequences with this trigger. The main one has none.
+pub fn Timeline.effects_of(t: Timeline, trigger: Option<Cause>) -> Vec<EffectPlace> {
+    let out: Vec<EffectPlace> = []
+    for place in t.effects() {
+        let own: Option<Cause> = match place.step.trigger { .Some(number) => .Some(t.triggers[number].cause.clone()), .None => .None }
+        if own == trigger { out.push(place) }
+    }
+    out
+}
+
+/// Takes the sequence with this trigger apart. The timeline has to be read from the same slide. It is empty when there is
+/// no such sequence, and fails when its form is not the one that PowerPoint writes.
+pub fn Timeline.entries(t: Timeline, tree: office_files.Xml, trigger: Option<Cause>) -> Vec<Entry> fails { office_files.Error } {
+    let out: Vec<Entry> = []
+    let .Some(sequence) = sequence_of(tree, trigger) else { return out }
+    let places = t.effects_of(trigger)
+    for click in nodes_below(tree, sequence)? {
+        for wait in nodes_below(tree, click)? {
+            for own in nodes_below(tree, wait)? {
+                if out.len() >= places.len() { fail bad(ODD) }
+                let effect = t.effect(places[out.len()]) ?? fail bad(ODD)
+                let node = slide_files.Element { tree, id: own }
+                if !(node.attr("nodeType") ?? "").ends_with("Effect") { fail bad(ODD) }
+                out.push(Entry { start: effect.start, delay: delay_of(node), length: effect.length(), node: tree.parent(own) ?? fail bad(ODD) })
+            }
+        }
+    }
+    if out.len() != places.len() { fail bad(ODD) }
+    out
+}
+
+fn Start.node_type(s: Start) -> str { match s { .Click => "clickEffect", .With => "withEffect", .After => "afterEffect" } }
+
+/// Effects that start together, seconds after their click.
+struct Batch { begin: f64, nodes: Vec<office_files.NodeId> = [] }
+
+/// Everything that one click sets off, one batch after the other.
+struct ClickNest { starts_itself: bool, batches: Vec<Batch> = [], end: f64 = 0.0 }
+
+/// Nests a flat list again: clicks hold groups that start one after the other.
+fn nest(mut tree: office_files.Xml, entries: Vec<Entry>) -> Vec<office_files.NodeId> fails { office_files.Error } {
+    let out: Vec<office_files.NodeId> = []
+    let click = ClickNest { starts_itself: false }
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if entry.start == .Click || i == 0 {
+            if i > 0 { out.push(click.close(mut tree)?) }
+            click = ClickNest { starts_itself: i == 0 && entry.start != .Click }
+        }
+        if entry.start == .After || click.batches.is_empty() { click.batches.push(Batch { begin: click.end }) }
+        if tree.child(entry.node, "cTn") is .Some(node) {
+            tree.set_attr(node, "nodeType", entry.start.node_type())
+            set_delay(mut tree, node, entry.delay)
+        }
+        let last = click.batches.len() - 1
+        click.end = std.f64.max(click.end, click.batches[last].begin + entry.delay + entry.length)
+        click.batches[last].nodes.push(entry.node)
+    }
+    if !entries.is_empty() { out.push(click.close(mut tree)?) }
+    out
+}
+
+fn ClickNest.close(c: ClickNest, mut tree: office_files.Xml) -> office_files.NodeId fails { office_files.Error } {
+    let groups: Vec<office_files.NodeId> = []
+    for batch in c.batches { groups.push(group_node(mut tree, thousandths(batch.begin), batch.nodes)?) }
+    let out = group_node(mut tree, "indefinite", groups)?
+    if c.starts_itself {
+        // The number of the sequence is put in when all numbers are known.
+        let begin = tree.fragment("<p:cond evt=\"onBegin\" delay=\"0\"><p:tn val=\"main\"/></p:cond>")?
+        tree.append(tree.path(out, ["cTn", "stCondLst"]) ?? fail bad(ODD), begin)
+    }
+    out
+}
+
+/// A list with one condition: an event of a shape, or of the slide when `target` is empty.
+fn event_xml(kind: str, name: str, target: str) -> str {
+    let own = if target.is_empty() { "<p:sldTgt/>" } else { target.clone() }
+    "<p:$kind><p:cond evt=\"$name\" delay=\"0\"><p:tgtEl>$own</p:tgtEl></p:cond></p:$kind>"
+}
+
+/// The click, or the moment when a video or sound gets to a bookmark.
+fn Cause.xml(c: Cause, kind: str) -> str {
+    match c.bookmark {
+        .Some(bookmark) => event_xml(kind, "onMediaBookmark", "<p14:bmkTgt spid=\"${escaped(c.shape)}\" bmkName=\"${escaped(bookmark)}\"/>")
+        .None => event_xml(kind, "onClick", "<p:spTgt spid=\"${escaped(c.shape)}\"/>")
+    }
+}
+
+/// An empty sequence, for the main one or for one that something else starts.
+fn new_sequence(mut tree: office_files.Xml, trigger: Option<Cause>) -> office_files.NodeId fails { office_files.Error } {
+    let .Some(cause) = trigger else {
+        return tree.fragment("<p:seq concurrent=\"1\" nextAc=\"seek\"><p:cTn id=\"0\" dur=\"indefinite\" nodeType=\"mainSeq\"><p:childTnLst/></p:cTn>${event_xml("prevCondLst", "onPrev", "")}${event_xml("nextCondLst", "onNext", "")}</p:seq>")?
+    }
+    tree.fragment("<p:seq concurrent=\"1\" nextAc=\"seek\"><p:cTn id=\"0\" restart=\"whenNotActive\" fill=\"hold\" evtFilter=\"cancelBubble\" nodeType=\"interactiveSeq\">${cause.xml("stCondLst")}<p:endSync evt=\"end\" delay=\"0\"><p:rtn val=\"all\"/></p:endSync><p:childTnLst/></p:cTn>${cause.xml("nextCondLst")}</p:seq>")?
+}
+
+/// Whether a child of a slide's root comes before the timing. A transition can be wrapped for older programs.
+fn comes_before_timing(tree: office_files.Xml, id: office_files.NodeId) -> bool {
+    if tree.is(id, "cSld") || tree.is(id, "clrMapOvr") || tree.is(id, "transition") { return true }
+    if !tree.is(id, "AlternateContent") { return false }
+    let next = tree.first_element(id)
+    while next is .Some(branch) {
+        if tree.child(branch, "transition").is_some() { return true }
+        next = tree.next_element(branch)
+    }
+    false
+}
+
+/// The list that holds the sequences and the media, made when it is missing. [[tidy]] has to come after a change.
+pub fn root_list(mut tree: office_files.Xml) -> office_files.NodeId fails { office_files.Error } {
+    let timing = match open_timing(mut tree) {
+        .Some(own) => own
+        .None => {
+            let own = tree.fragment("<p:timing><p:tnLst><p:par><p:cTn id=\"1\" dur=\"indefinite\" restart=\"never\" nodeType=\"tmRoot\"><p:childTnLst/></p:cTn></p:par></p:tnLst></p:timing>")?
+            let last: Option<office_files.NodeId> = .None
+            for child in tree.elements(tree.root()) { if comes_before_timing(tree, child) { last = .Some(child) } }
+            match last { .Some(before) => tree.insert_after(before, own), .None => tree.insert(tree.root(), 0, own) }
+            own
+        }
+    }
+    let list = tree.ensure_first(timing, "p:tnLst")
+    let root = tree.path(list, ["par", "cTn"]) ?? fail bad(ODD)
+    tree.ensure_after(root, LIST, BEFORE_LIST)
+}
+
+fn is_sequence(tree: office_files.Xml, id: office_files.NodeId, trigger: Option<Cause>) -> bool {
+    if !tree.is(id, "seq") { return false }
+    let .Some(node) = tree.child(id, "cTn") else { return false }
+    cause_of(slide_files.Element { tree, id: node }) == trigger
+}
+
+/// The time node of the sequence with this trigger as it is now.
+pub fn sequence_of(tree: office_files.Xml, trigger: Option<Cause>) -> Option<office_files.NodeId> {
+    for node in sequences_of(timing_of(slide_files.root_of(tree))?) { if cause_of(node) == trigger { return .Some(node.id) } }
+    .None
+}
+
+/// Replaces the effects of a sequence.
+pub fn put_entries(mut tree: office_files.Xml, trigger: Option<Cause>, entries: Vec<Entry>) fails { office_files.Error } {
+    let list = root_list(mut tree)?
+    let steps = nest(mut tree, entries)?
+    let found: Option<office_files.NodeId> = .None
+    let last: Option<office_files.NodeId> = .None
+    for child in tree.elements(list) {
+        if found.is_none() && is_sequence(tree, child, trigger) { found = .Some(child) }
+        if tree.is(child, "seq") { last = .Some(child) }
+    }
+    if steps.is_empty() {
+        if found is .Some(sequence) { tree.detach(sequence) }
+        tidy(mut tree)?
+        return
+    }
+    let sequence = match found {
+        .Some(own) => own
+        .None => {
+            let own = new_sequence(mut tree, trigger)?
+            // The main sequence comes first, and media last.
+            if trigger.is_some() && last is .Some(before) { tree.insert_after(before, own) } else { tree.insert(list, 0, own) }
+            own
+        }
+    }
+    let node = tree.child(sequence, "cTn") ?? fail bad(ODD)
+    let inner = tree.ensure_after(node, LIST, BEFORE_LIST)
+    tree.clear(inner)
+    for step in steps { tree.append(inner, step) }
+    tidy(mut tree)?
+}
+
+/// Numbers every time node again, renews the list of builds, and takes out timing that is empty.
+pub fn tidy(mut tree: office_files.Xml) fails { office_files.Error } {
+    let .Some(timing) = open_timing(mut tree) else { return }
+    if tree.path(timing, ["tnLst", "par", "cTn"]) is .Some(root) {
+        let is_empty = match tree.child(root, "childTnLst") { .Some(list) => tree.first_element(list).is_none(), .None => true }
+        if is_empty { tree.remove_all(tree.root(), ["timing"]); return }
+    }
+    let shapes = shapes_with_text(tree)
+    number_nodes(mut tree, timing)
+    list_builds(mut tree, timing, shapes)
+    close_timing(mut tree)?
+}
+
+/// Shapes that can have text, by their number, and whether they have a look of their own around it.
+fn shapes_with_text(tree: office_files.Xml) -> std.BTreeMap<str, bool> {
+    let out = std.BTreeMap.new<str, bool>()
+    let .Some(top) = tree.path(tree.root(), ["cSld", "spTree"]) else { return out }
+    let next = next_named(tree, top, top, "sp")
+    while next is .Some(id) {
+        next = next_named(tree, top, id, "sp")
+        let shape = slide_files.Element { tree, id }
+        let .Some(properties) = shape.path(["nvSpPr", "cNvPr"]) else { continue }
+        let .Some(number) = properties.attr("id") else { continue }
+        let has_body = shape.child("style").is_some()
+        if shape.child("spPr") is .Some(look) {
+            for part in tree.elements(look.id) { if tree.local(part).ends_with("Fill") && !tree.is(part, "noFill") { has_body = true } }
+        }
+        out.insert(move number, has_body)
+    }
+    out
+}
+
+fn number_nodes(mut tree: office_files.Xml, timing: office_files.NodeId) {
+    let numbers = std.BTreeMap.new<str, str>()
+    let main: Option<str> = .None
+    let count: u64 = 0
+    let all = tree.descendants(timing)
+    for id in all {
+        if !tree.is(id, "cTn") { continue }
+        count += 1
+        let old = tree.attr(id, "id") ?? ""
+        if !numbers.contains(old) { numbers.insert(move old, "$count") }
+        tree.set_attr(id, "id", "$count")
+        if tree.attr_is(id, "nodeType", "mainSeq") { main = .Some("$count") }
+    }
+    // What goes with a new effect starts with that effect, whose number was not known before.
+    let done = std.BTreeSet.new<u64>()
+    let next: Option<office_files.NodeId> = .Some(timing)
+    while next is .Some(id) {
+        let owner = tree.parent(id)
+        if !tree.is(id, "subTnLst") || owner is .Some(node) && !tree.is(node, "cTn") { next = tree.next_inside(timing, id); continue }
+        next = tree.next_after(timing, id)
+        let .Some(node) = owner else { continue }
+        let .Some(number) = tree.attr(node, "id") else { continue }
+        for one in tree.find_all(id, "tn") {
+            if !tree.attr_is(one, "val", "0") { continue }
+            tree.set_attr(one, "val", number)
+            let _ = done.insert(one.index())
+        }
+    }
+    for id in all {
+        if !tree.is(id, "tn") || done.contains(id.index()) { continue }
+        let .Some(old) = tree.attr(id, "val") else { continue }
+        let new = if old == "main" { main.clone() } else { numbers.get_cloned(old) }
+        if new is .Some(own) { tree.set_attr(id, "val", own) }
+    }
+}
+
+/// How the text of a shape is built up in one group.
+struct Build { shape: str, group: str, is_split: bool = false, is_body: bool = false }
+
+/// The entries of `p:bldLst` say how the text of each animated shape is built up.
+fn list_builds(mut tree: office_files.Xml, timing: office_files.NodeId, shapes: std.BTreeMap<str, bool>) {
+    let wanted: Vec<Build> = []
+    let places = std.BTreeMap.new<str, u64>()
+    for own in grouped_nodes(tree, timing) {
+        let shape = tree.attr(own.target, "spid") ?? ""
+        if !shapes.contains(shape) { continue }
+        let group = tree.attr(own.node, "grpId") ?? ""
+        let key = group_key(shape, group)
+        let at = match places.get_cloned(key) {
+            .Some(known) => known
+            .None => {
+                places.insert(move key, wanted.len())
+                wanted.push(Build { shape, group })
+                wanted.len() - 1
+            }
+        }
+        if tree.child(own.target, "txEl").is_some() { wanted[at].is_split = true }
+        if tree.child(own.target, "bg").is_some() { wanted[at].is_body = true }
+    }
+    // Entries that are there, with settings this code does not know. Charts and diagrams have entries of other kinds.
+    let old = std.BTreeMap.new<str, office_files.NodeId>()
+    let others: Vec<office_files.NodeId> = []
+    if tree.child(timing, "bldLst") is .Some(before) {
+        for build in tree.elements(before) {
+            if !tree.is(build, "bldP") { others.push(build); continue }
+            let .Some(shape) = tree.attr(build, "spid") else { continue }
+            let .Some(group) = tree.attr(build, "grpId") else { continue }
+            let key = build_key(shape, group, tree.attr_is(build, "build", "p"))
+            if !old.contains(key) { old.insert(move key, build) }
+        }
+    }
+    let list = tree.element("p:bldLst")
+    for build in wanted {
+        if old.get_cloned(build_key(build.shape, build.group, build.is_split)) is .Some(kept) { tree.append(list, kept); continue }
+        let new = tree.element("p:bldP")
+        tree.set_attr(new, "spid", build.shape)
+        tree.set_attr(new, "grpId", build.group)
+        if build.is_split { tree.set_attr(new, "build", "p") }
+        if build.is_body || !build.is_split && (shapes.get_cloned(build.shape) ?? false) { tree.set_attr(new, "animBg", "1") }
+        tree.append(list, new)
+    }
+    for other in others { tree.append(list, other) }
+    tree.remove_all(timing, ["bldLst"])
+    if tree.has_children(list) { tree.insert_after_tags(timing, list, ["tnLst"]) }
+}
+
+fn build_key(shape: str, group: str, is_split: bool) -> str { "${if is_split { "p" } else { "-" }}${group_key(shape, group)}" }
+
+fn Class.code(c: Class) -> str {
+    match c { .Entrance => "entr", .Exit => "exit", .Path => "path", .Emphasis => "emph", .Media => "emph" }
+}
+
+/// A new effect with its settings. It is not yet in any list.
+pub fn new_effect(mut tree: office_files.Xml, wish: Wish, shape: str, part: Part, group: Option<u64>) -> office_files.NodeId fails { office_files.Error } {
+    let numbers = wish.numbers()
+    let speed = if wish.class == .Path { " accel=\"50000\" decel=\"50000\"" } else { "" }
+    let own = match group { .Some(number) => " grpId=\"$number\"", .None => "" }
+    let steps = wish.steps(shape, part)?
+    tree.fragment("<p:par><p:cTn id=\"0\" presetID=\"${numbers.preset}\" presetClass=\"${wish.class.code()}\" presetSubtype=\"${numbers.subtype}\"$speed fill=\"hold\"$own nodeType=\"clickEffect\"><p:childTnLst>$steps</p:childTnLst></p:cTn></p:par>")?
+}
+
+/// Makes the words or letters of a text move one after another.
+pub fn Entry.set_spread(e: Entry, mut tree: office_files.Xml, spread: Option<SpreadWish>) {
+    let .Some(node) = tree.child(e.node, "cTn") else { return }
+    tree.remove_all(node, ["iterate"])
+    // The shape around the text moves as one.
+    if e.is_body(tree) { return }
+    let .Some(own) = spread else { return }
+    let list = tree.element("p:iterate")
+    tree.set_attr(list, "type", own.unit.code())
+    let share = tree.element("p:tmPct")
+    tree.set_attr(share, "val", whole_text(own.share * 100000.0))
+    tree.append(list, share)
+    tree.insert_after_tags(node, list, ["stCondLst", "endCondLst", "endSync"])
+}
+
+/// Makes the movements of an effect swing around their end for a share of their time.
+pub fn Entry.set_bounce(e: Entry, mut tree: office_files.Xml, share: f64) {
+    let .Some(node) = tree.child(e.node, "cTn") else { return }
+    put_share(mut tree, node, "p14:presetBounceEnd", share)
+    let .Some(list) = tree.child(node, "childTnLst") else { return }
+    for id in tree.descendants(list) {
+        if tree.is(id, "anim") || tree.is(id, "animMotion") || tree.is(id, "animRot") || tree.is(id, "animScale") { put_share(mut tree, id, "p14:bounceEnd", share) }
+    }
+}
+
+fn put_share(mut tree: office_files.Xml, id: office_files.NodeId, name: str, share: f64) {
+    if share > 0.0 { tree.set_attr(id, name, whole_text(share * 100000.0)) } else { tree.remove_attr(id, name) }
+}
+
+/// How often an effect runs.
+@derive(Copy, Eq, Show)
+pub enum Repeat { Times(f64), UntilClick, UntilEnd }
+
+pub fn Entry.set_repeat(e: Entry, mut tree: office_files.Xml, repeat: Repeat) fails { office_files.Error } {
+    let .Some(node) = tree.child(e.node, "cTn") else { return }
+    tree.remove_all(node, ["endCondLst"])
+    match repeat {
+        .Times(count) => if count == 1.0 { tree.remove_attr(node, "repeatCount") } else { tree.set_attr(node, "repeatCount", thousandths(count)) }
+        _ => tree.set_attr(node, "repeatCount", "indefinite")
+    }
+    if repeat != .UntilClick { return }
+    let end = tree.fragment(event_xml("endCondLst", "onNext", ""))?
+    tree.insert_after_tags(node, end, ["stCondLst"])
+}
+
+/// A number for a new list of builds of a shape.
+pub fn next_group(tree: office_files.Xml, shape: str) -> u64 {
+    let out: u64 = 0
+    let .Some(timing) = timing_of(slide_files.root_of(tree)) else { return out }
+    for own in grouped_nodes(tree, timing.id) {
+        if !tree.attr_is(own.target, "spid", shape) { continue }
+        if number_attr(slide_files.Element { tree, id: own.node }, "grpId") is .Some(group) { out = std.num.max(out, std.num.min(group + 1, 4294967295)) }
+    }
+    out
+}
+
+/// Takes out every animation. Media stays, and still plays on a click.
+pub fn clear(mut tree: office_files.Xml) fails { office_files.Error } {
+    let .Some(timing) = open_timing(mut tree) else { return }
+    let .Some(list) = tree.path(timing, ["tnLst", "par", "cTn", "childTnLst"]) else { return }
+    for child in tree.elements(list) {
+        if !tree.is(child, "seq") { continue }
+        let plays = tree.find(child, "cmd").is_some()
+        if plays { if tree.child(child, "cTn") is .Some(node) { if cause_of(slide_files.Element { tree, id: node }).is_some() { continue } } }
+        tree.detach(child)
+    }
+    tidy(mut tree)?
+}
+
+/// Stretches the basic steps of an effect so that one run takes `to` instead of `from` seconds.
+pub fn Entry.stretch(e: Entry, mut tree: office_files.Xml, from: f64, to: f64) {
+    if from <= 0.0 || !is_number(to / from) { return }
+    let .Some(node) = tree.child(e.node, "cTn") else { return }
+    let factor = to / from
+    stretch_attr(mut tree, node, "dur", factor)
+    let .Some(list) = tree.child(node, "childTnLst") else { return }
+    for id in tree.descendants(list) {
+        if tree.is(id, "cTn") { stretch_attr(mut tree, id, "dur", factor) } else if tree.is(id, "cond") && !tree.has_attr(id, "evt") { stretch_attr(mut tree, id, "delay", factor) }
+    }
+}
+
+fn stretch_attr(mut tree: office_files.Xml, id: office_files.NodeId, name: str, factor: f64) {
+    let .Some(raw) = tree.attr(id, name) else { return }
+    // A step of one thousandth only switches something.
+    if number_in(raw) is .Some(value) { if value > 1.0 { tree.set_attr(id, name, whole_text(std.f64.max(value * factor, 1.0))) } }
+}

@@ -1,0 +1,989 @@
+/// Compares with what Rust makes, see `crates/cowork-office/src/blood_interop/slide_motion.rs`.
+namespace slide_motion
+
+// Poses and effects are written as text and compared with that of Rust word by word. Rust counts in 32 bits, so numbers may
+// differ a little.
+
+const RUST_BASE: drawing.Rect = drawing.Rect { x: 0.3, y: 0.4, w: 0.25, h: 0.2 }
+const LINES: str = "One underlined word\n\nTwo – déjà vu"
+const AT_TIMES: [f64; 5] = [0.0, 0.13, 0.42, 0.77, 1.01]
+const ANY_EMPHASIS: str = "presetID=\"999\" presetClass=\"emph\" presetSubtype=\"0\" fill=\"hold\""
+
+fn fixture(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    office_fixtures.json("interop/slide_motion/$name.json")?
+}
+
+fn field(v: std.json.Value, name: str) -> std.json.Value { try { v.get(name)? } catch { NotFound => std.json.Value.Null } }
+
+fn item(v: std.json.Value, i: u64) -> std.json.Value { try { v.at(i)? } catch { NotFound => std.json.Value.Null } }
+
+fn text_in(v: std.json.Value) -> str { v.as_str() ?? "" }
+
+fn number_field(v: std.json.Value, name: str) -> Option<f64> { v.get_view(name)?.as_f64() }
+
+fn text_field(v: std.json.Value, name: str) -> Option<str> { v.get_view(name)?.as_str() }
+
+fn flag_field(v: std.json.Value, name: str) -> Option<bool> { if field(v, name) is .Bool { value } { .Some(value) } else { .None } }
+
+/// The number in a word, without the brackets and commas around it.
+fn number_of_word(word: str) -> Option<f64> {
+    let (from, to) = (0u64, word.len())
+    while from < to && (word.byte(from) == '[' || word.byte(from) == '(') { from += 1 }
+    while to > from && (word.byte(to - 1) == ']' || word.byte(to - 1) == ',' || word.byte(to - 1) == ')') { to -= 1 }
+    let own: view str = word[from..to]
+    number_in(own.to_owned())
+}
+
+fn is_almost(a: f64, b: f64, slack: f64) -> bool { std.f64.abs(a - b) <= slack * (1.0 + std.f64.abs(b) / 100.0) }
+
+/// Whether two texts are the same but for numbers that differ a little. The channels of a color, after `to`, may round to the
+/// other side.
+fn is_same_text(a: str, b: str, slack: f64) -> bool {
+    if a == b { return true }
+    let (one, other) = (a.split(" "), b.split(" "))
+    if one.len() != other.len() { return false }
+    let color: u64 = 0
+    for i in 0..one.len() {
+        if one[i] == "to" { color = 5 }
+        if color > 0 { color -= 1 }
+        if one[i] == other[i] { continue }
+        let (.Some(x), .Some(y)) = (number_of_word(one[i]), number_of_word(other[i])) else { return false }
+        if !is_almost(x, y, if color > 0 { 1.0 } else { slack }) { return false }
+    }
+    true
+}
+
+/// Poses without those that change nothing that can be seen, such as a turn by a millionth of a degree.
+fn seen_poses(all: std.json.Value) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for i in 0..all.len() {
+        let own: Vec<str> = []
+        for one in text_in(item(all, i)).split(" ;; ") {
+            let at = one.find(": ") catch { NotFound => 0 }
+            if at > 0 && is_same_text(one[at + 2..one.len()], "1 1 0 0 1 1 0 0 0", 0.00002) { continue }
+            own.push(one.clone())
+        }
+        out.push(text_value(std.text.join(own, " ;; ")))
+    }
+    values(move out)
+}
+
+fn compare_poses(mut wrong: Vec<str>, where: str, made: std.json.Value, wanted: std.json.Value, slack: f64) { compare(mut wrong, where, seen_poses(made), seen_poses(wanted), slack) }
+
+/// Notes where two values differ.
+fn compare(mut wrong: Vec<str>, where: str, made: std.json.Value, wanted: std.json.Value, slack: f64) {
+    if wrong.len() > 12 { return }
+    if made.is_number() && wanted.is_number() {
+        let (a, b) = (made.as_f64() ?? 0.0, wanted.as_f64() ?? 1.0)
+        if !is_almost(a, b, slack) { wrong.push("$where: $a, not $b") }
+        return
+    }
+    if made is .Str { value: a } { if wanted is .Str { value: b } {
+        if !is_same_text(a, b, slack) { wrong.push("$where: ${office_fixtures.difference(a, b)}") }
+        return
+    } }
+    if made.is_array() && wanted.is_array() && made.len() == wanted.len() {
+        for i in 0..made.len() { if made.at_view(i) is .Some(a) { if wanted.at_view(i) is .Some(b) { compare(mut wrong, "$where[$i]", a, b, slack) } } }
+        return
+    }
+    if made is .Object { keys, values } { if wanted is .Object { keys: others, .. } {
+        for i in 0..others.len() { if made.get_view(others[i]).is_none() { wrong.push("$where has no ${others[i]}") } }
+        for i in 0..keys.len() {
+            let .Some(other) = wanted.get_view(keys[i]) else {
+                wrong.push("$where has ${keys[i]}")
+                continue
+            }
+            compare(mut wrong, "$where.${keys[i]}", values[i], other, slack)
+        }
+        return
+    } }
+    if made != wanted {
+        let (a, b) = (made.encode(), wanted.encode())
+        wrong.push("$where: ${a[0..a.floor_char_boundary(std.num.min(a.len(), 500))]}, not ${b[0..b.floor_char_boundary(std.num.min(b.len(), 500))]}")
+    }
+}
+
+fn text_value(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+fn flag_value(on: bool) -> std.json.Value { .Bool { value: on } }
+
+fn count_value(count: u64) -> std.json.Value { std.json.Value.from_u64(count) }
+
+fn values(move items: Vec<std.json.Value>) -> std.json.Value { list_value(move items) }
+
+fn object_value(names: [str], all: Vec<std.json.Value>) -> std.json.Value {
+    let out = Members {}
+    for i in 0..names.len() { out.add(names[i], all[i].clone()) }
+    Members.object(move out)
+}
+
+fn texts_value(all: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for own in all { out.push(text_value(own)) }
+    values(move out)
+}
+
+/// JSON has no number without an end.
+fn short(value: f64) -> std.json.Value { if drawing.is_finite(value) { std.json.Value.from_f64(value) } else { text_value("endless") } }
+
+fn part_text(part: Part) -> str {
+    match part {
+        .Whole => "whole"
+        .Body => "body"
+        .Paragraphs(from, to) => "p $from $to"
+        .Letters(from, to) => "l $from $to"
+    }
+}
+
+fn file_text(file: MediaFile) -> str {
+    match file {
+        .Inside(part) => "inside $part"
+        .Linked(link) => "linked $link"
+        .Online(link) => "online $link"
+        .Missing => "missing"
+    }
+}
+
+fn sound_value(sound: Option<Sound>) -> std.json.Value {
+    match sound {
+        .None => .Null
+        .Some(.Stop) => text_value("stop")
+        .Some(.Play { link, file, name, loops, volume }) => values([text_value(link), text_value(file_text(file)), text_value(name), flag_value(loops), short(volume)])
+    }
+}
+
+fn command_text(command: Command) -> str {
+    match command {
+        .Play(from) => "play $from"
+        .Toggle => "toggle"
+        .Pause => "pause"
+        .Resume => "resume"
+        .Stop => "stop"
+    }
+}
+
+fn effect_value(e: Effect) -> std.json.Value {
+    let kind = std.json.Value.Null
+    if e.known() is .Some(own) { kind = text_value("${own.kind.name} ${own.direction}") }
+    let spread = std.json.Value.Null
+    if e.spread is .Some(own) { spread = values([text_value(own.unit.name()), short(own.gap), flag_value(own.is_backwards), short(own.extra())]) }
+    let command = std.json.Value.Null
+    if e.command is .Some(own) { command = text_value(command_text(own)) }
+    let preset = std.json.Value.Null
+    if e.preset is .Some(own) { preset = count_value(own) }
+    let p = e.pace
+    values([
+        text_value(e.shape), text_value(part_text(e.part)), text_value(e.class.name()), preset, count_value(e.subtype), kind, text_value(e.start.name()),
+        short(e.begin), short(e.delay), values([short(p.duration), short(p.repeat), flag_value(p.reverses), short(p.speed_up), short(p.slow_down)]),
+        spread, short(e.bounce), flag_value(e.rewinds), flag_value(e.until_click), command, sound_value(e.sound), short(e.length()),
+    ])
+}
+
+fn steps_value(steps: Vec<Step>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for step in steps {
+        let own: Vec<std.json.Value> = []
+        for effect in step.effects { own.push(effect_value(effect)) }
+        out.push(values(move own))
+    }
+    values(move out)
+}
+
+fn timeline_value(t: Timeline) -> std.json.Value {
+    let triggers: Vec<std.json.Value> = []
+    for own in t.triggers {
+        let bookmark = std.json.Value.Null
+        if own.cause.bookmark is .Some(name) { bookmark = text_value(name) }
+        triggers.push(values([text_value(own.cause.shape), bookmark, steps_value(own.steps)]))
+    }
+    object_value(["itself", "steps", "triggers"], [flag_value(t.starts_itself), steps_value(t.steps), values(move triggers)])
+}
+
+fn edge_text(edge: Edge) -> str { match edge { .Left => "left", .Right => "right", .Top => "top", .Bottom => "bottom" } }
+
+fn rect_text(r: drawing.Rect) -> str { "${r.x} ${r.y} ${r.w} ${r.h}" }
+
+fn region_text(own: Region) -> str {
+    match own {
+        .Whole(opacity) => "whole $opacity"
+        .Soft(edge, share) => "soft ${edge_text(edge)} $share"
+        .Rect(r) => "rect ${rect_text(r)}"
+        .Ellipse(r) => "ellipse ${rect_text(r)}"
+        .AroundEllipse(r) => "around ${rect_text(r)}"
+        .Cut { rect, cuts, count } => {
+            let all: Vec<str> = []
+            for i in 0..count { all.push("${cuts[i].x} ${cuts[i].y} ${cuts[i].limit}") }
+            "cut ${rect_text(rect)} | ${std.text.join(all, " | ")}"
+        }
+    }
+}
+
+/// The parts that can be seen. Of many, only which of some places they cover.
+fn mask_text(pose: Pose) -> str {
+    if !pose.is_cut { return "" }
+    if pose.regions.len() <= 4 {
+        let all: Vec<str> = []
+        for own in pose.regions { all.push(region_text(own)) }
+        return "[${std.text.join(all, ", ")}]"
+    }
+    let out = "${pose.regions.len()} regions "
+    let digits = "0123456789abcdef"
+    for row in 0..18 {
+        for four in 0..8 {
+            let bits: u64 = 0
+            for n in 0..4 {
+                let x = ((four * 4 + n).to_f64() + 0.47) / 32.0
+                let y = (row.to_f64() + 0.43) / 18.0
+                let is_seen = false
+                for own in pose.regions { if own.contains(x, y) { is_seen = true; break } }
+                bits = bits * 2 + (if is_seen { 1 } else { 0 })
+            }
+            out.push(digits[bits..bits + 1])
+        }
+    }
+    out
+}
+
+fn styles_text(s: Styles) -> str {
+    let out: Vec<str> = []
+    if s.bold is .Some(on) { out.push("bold $on") }
+    if s.italic is .Some(on) { out.push("italic $on") }
+    if s.underline is .Some(on) { out.push("underline $on") }
+    if s.size is .Some(size) { out.push("size $size") }
+    if s.font is .Some(name) { out.push("font $name") }
+    std.text.join(out, " ")
+}
+
+fn color_text(c: drawing.Color) -> str { "${c.r} ${c.g} ${c.b} ${c.a}" }
+
+fn tint_text(tint: Tint) -> str {
+    match tint {
+        .To(color) => "to ${color_text(color)}"
+        .By(turn, saturation, light) => "by $turn $saturation $light"
+        .Add(r, g, b) => "add $r $g $b"
+    }
+}
+
+fn paint_text(paint: Paint) -> str { match paint { .Fill => "fill", .Line => "line", .Text => "text" } }
+
+fn pose_text(pose: Pose) -> str {
+    let seen = if pose.is_visible { "1" } else { "0" }
+    let out = "$seen ${pose.opacity} ${pose.shift.x} ${pose.shift.y} ${pose.scale.x} ${pose.scale.y} ${pose.turn} ${pose.lean.x} ${pose.lean.y}"
+    let more: Vec<str> = [mask_text(pose), styles_text(pose.dress.styles)]
+    more.push(match pose.dress.before {
+        .Some(before) => "from ${styles_text(before.styles)} at ${before.share}"
+        .None => ""
+    })
+    for own in pose.dress.colors { more.push("${paint_text(own.paint)} ${tint_text(own.tint)} at ${own.share}") }
+    while !more.is_empty() && more[more.len() - 1] == "" { let _ = more.try_pop() }
+    for one in more {
+        out.push(" ; ")
+        out.push(one)
+    }
+    out
+}
+
+/// Whether nothing is changed. Rust leaves such shapes out.
+fn is_as_drawn(pose: Pose) -> bool {
+    pose.is_visible && pose.opacity == 1.0 && pose.shift.x == 0.0 && pose.shift.y == 0.0 && pose.scale.x == 1.0 && pose.scale.y == 1.0 && pose.turn == 0.0 && !pose.is_cut && pose.lean.x == 0.0
+    && pose.lean.y == 0.0 && pose.dress == Dress {}
+}
+
+@derive(Eq)
+struct PlacedPart { shape: str, part: Part }
+
+@derive(Copy, Eq)
+struct PlacedSpot { paragraph: u64, spot: Spot }
+
+/// A slide while it is shown, with what is looked at.
+struct Watch { timeline: Timeline, playing: Playing, cues: Cues, parts: Vec<PlacedPart>, spots: Vec<PlacedSpot>, out: Vec<str> = [] }
+
+/// Every part that an effect moves, and besides those the whole of its shape.
+fn parts_of(timeline: Timeline) -> Vec<PlacedPart> {
+    let out: Vec<PlacedPart> = []
+    for place in timeline.effects() {
+        let .Some(effect) = timeline.effect(place) else { continue }
+        let own: Vec<Part> = [.Whole, effect.part]
+        if effect.spread.is_some() { own.push(.Body) }
+        for part in own {
+            let one = PlacedPart { shape: effect.shape.clone(), part }
+            if part is .Letters(_, _) { continue }
+            if !out.contains(one) { out.push(one) }
+        }
+    }
+    out
+}
+
+/// The first two letters, some in the middle, and the last.
+fn some_spots() -> Vec<PlacedSpot> {
+    let spots = Spots.of(LINES.split("\n"))
+    let all: Vec<PlacedSpot> = []
+    for n in 0..spots.len() {
+        for one in spots.paragraph(n) { if !std.text.is_whitespace(std.text.Char(one.letter)) { all.push(PlacedSpot { paragraph: n, spot: one.spot }) } }
+    }
+    [all[0], all[1], all[7], all[18], all[all.len() - 1]]
+}
+
+fn Watch.of(timeline: Timeline) -> Watch {
+    let has_letters = false
+    for place in timeline.effects() {
+        if timeline.effect(place) is .Some(own) { if own.shape == "4" && (own.spread.is_some() || own.part is .Letters(_, _)) { has_letters = true } }
+    }
+    let spots: Vec<PlacedSpot> = if has_letters { some_spots() } else { [] }
+    Watch { timeline: timeline.clone(), playing: Playing.new(), cues: Cues.of(timeline), parts: parts_of(timeline), spots }
+}
+
+/// Everything at one time.
+fn Watch.poses(w: Watch, now: f64) -> str {
+    let out: Vec<str> = []
+    for own in w.parts {
+        let pose = w.playing.pose(w.timeline, w.cues.part(w.timeline, own.shape, own.part), RUST_BASE, now)
+        if !is_as_drawn(pose) { out.push("${own.shape} ${part_text(own.part)}: ${pose_text(pose)}") }
+    }
+    for own in w.spots {
+        let small = drawing.Rect { x: 0.3 + own.spot.letter.to_f64() * 0.01, y: RUST_BASE.y, w: 0.01, h: RUST_BASE.h }
+        let pose = w.playing.pose(w.timeline, w.cues.text(w.timeline, "4", own.paragraph, own.spot), small, now)
+        if !is_as_drawn(pose) { out.push("letter ${own.spot.letter}: ${pose_text(pose)}") }
+    }
+    std.text.join(out, " ;; ")
+}
+
+fn Watch.look(mut w: Watch, from: f64, length: f64, times: [f64]) {
+    for i in 0..times.len() { w.out.push(w.poses(from + length * times[i])) }
+    w.out.push("${w.playing.done()} ${w.playing.ends()} ${w.playing.settles()} ${w.playing.is_moving(from + length * 0.5)}")
+}
+
+fn Watch.length_of(w: Watch, place: StepPlace) -> f64 { match w.timeline.step(place) { .Some(step) => step.length(), .None => 0.0 } }
+
+/// Plays a slide: each step of the main sequence, then what waits for something else, and the last steps back.
+fn play(timeline: Timeline, times: [f64]) -> std.json.Value {
+    let w = Watch.of(timeline)
+    w.out.push(w.poses(0.0))
+    let now: f64 = 1.0
+    let count: u64 = 0
+    while w.playing.next(timeline, now) is .Some(place) {
+        let length = w.length_of(place)
+        w.look(now, length, times)
+        now += length * (if count % 2 == 0 { 0.4 } else { 1.5 })
+        count += 1
+        if count == 6 { break }
+    }
+    for i in 0..std.num.min(timeline.triggers.len(), 3) {
+        for _ in 0..3 {
+            let .Some(place) = w.playing.trigger(timeline, timeline.triggers[i].cause, now) else { break }
+            let length = w.length_of(place)
+            w.look(now, length, times[2..3])
+            now += length * 0.7
+        }
+    }
+    if count > 1 || !timeline.triggers.is_empty() {
+        let is_back = w.playing.back(timeline)
+        w.out.push("$is_back ${w.poses(now)}")
+    }
+    texts_value(w.out)
+}
+
+const KIND_OF_SOUND: str = "ppt/media/media-8927ac35f11cf81a88a7a7d5.wav"
+
+/// A deck from Rust with one slide, which has only a relation to its layout.
+struct Stand { deck: slide_files.Deck, part: str, slide: str }
+
+fn stand() -> Stand needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, office_files.Error } {
+    let deck = slide_files.Deck.open(office_fixtures.bytes("interop/slide_motion/media.pptx")?)?
+    let part = deck.slides()?[0].part.clone()
+    let layout = deck.package.related(part, "slideLayout")? ?? ""
+    deck.package.set_relations(part, [])?
+    let _ = deck.package.relate(part, "slideLayout", .Part(layout))?
+    Stand { deck, part, slide: office_fixtures.text("interop/slide_motion/slide.xml")? }
+}
+
+/// Puts this after the content of the slide. The slide is damaged when there is nothing.
+fn Stand.motion(mut s: Stand, tail: str) -> Option<Motion> {
+    s.deck.package.set(s.part, std.bytes.of_str(s.slide.replace("</p:sld>", "$tail</p:sld>")))
+    let chain = s.deck.chain(s.part) catch { office_files.Error { .. } => return .None }
+    .Some(Motion.of(s.deck, chain))
+}
+
+fn Stand.told(mut s: Stand, tail: str, name: str) -> std.json.Value {
+    let .Some(motion) = s.motion(tail) else { return .Null }
+    field(motion.json(), name)
+}
+
+/// What comes after the content of a slide.
+fn tail_of(tree: office_files.Xml) -> str fails { office_files.Error } {
+    let source = tree.write()?
+    let mark = "</p:clrMapOvr>"
+    let at = source.find(mark) catch { NotFound => return "no $mark" }
+    let out: view str = source[at + mark.len()..source.len() - "</p:sld>".len()]
+    out.to_owned()
+}
+
+/// The XML of a color as an edit writes it.
+fn color_xml(raw: str) -> str { if raw.starts_with("#") { "<a:srgbClr val=\"${raw[1..raw.len()]}\"/>" } else { "<a:schemeClr val=\"$raw\"/>" } }
+
+fn start_named(name: str) -> Start {
+    for own in STARTS { if own.name() == name { return own } }
+    .Click
+}
+
+/// Adds an effect as `add_animation` does.
+fn add_effect(mut tree: office_files.Xml, own: std.json.Value) fails { office_files.Error } {
+    let name = text_field(own, "effect") ?? ""
+    let class: Option<Class> = if text_field(own, "kind") == .Some("exit") { .Some(.Exit) } else { .None }
+    let kind = EffectKind.find(name, class) ?? fail bad("There is no $name.")
+    let wish = Wish.new(kind, class ?? kind.class)
+    if text_field(own, "direction") is .Some(direction) { wish.direction = direction }
+    if text_field(own, "color") is .Some(color) { wish.color = .Some(color_xml(color)) }
+    for amount in ["size", "degrees", "transparency"] { if number_field(own, amount) is .Some(value) { wish.amount = .Some(value) } }
+    if text_field(own, "path") is .Some(path) { wish.path = .Some(clean_path(path) ?? fail bad("This path is wrong.")) }
+    if number_field(own, "duration") is .Some(seconds) { wish.seconds = std.f64.max(seconds, 0.001) }
+
+    let shape = text_field(own, "shape") ?? "4"
+    let parts: Vec<Part> = [.Whole]
+    if flag_field(own, "by_paragraph") == .Some(true) { parts = if shape == "4" { [.Paragraphs(0, 0), .Paragraphs(2, 2)] } else { [.Body, .Paragraphs(0, 0)] } }
+    let group: Option<u64> = if shape == "9" { .None } else { .Some(next_group(tree, shape)) }
+    let new: Vec<Entry> = []
+    let start = start_named(text_field(own, "start") ?? "on_click")
+    for i in 0..parts.len() {
+        let is_joined = i == 1 && new[0].is_body(tree)
+        new.push(Entry { start: if is_joined { .With } else { start }, delay: number_field(own, "delay") ?? 0.0, length: wish.seconds, node: new_effect(mut tree, wish, shape, parts[i], group)? })
+    }
+    let spread = kind.spread()
+    let unit = text_field(own, "text_by")
+    let share = number_field(own, "text_delay")
+    if unit.is_some() || share.is_some() {
+        let usual = spread ?? SpreadWish { unit: .Letter, share: 0.1 }
+        let chosen = if unit == .Some("word") { Unit.Word } else if unit == .Some("letter") { Unit.Letter } else { usual.unit }
+        spread = .Some(SpreadWish { unit: chosen, share: if share is .Some(percent) { percent / 100.0 } else { usual.share } })
+    }
+    let repeat: Option<Repeat> = .None
+    if number_field(own, "repeat") is .Some(times) { repeat = .Some(.Times(times)) }
+    if text_field(own, "repeat") is .Some(until) { repeat = if until == "until_click" { .Some(.UntilClick) } else { .Some(.UntilEnd) } }
+    for entry in new {
+        if repeat is .Some(times) { entry.set_repeat(mut tree, times)? }
+        if spread.is_some() { entry.set_spread(mut tree, spread) }
+        if number_field(own, "bounce_end") is .Some(seconds) { entry.set_bounce(mut tree, std.f64.min(seconds / wish.seconds, 0.95)) }
+        if text_field(own, "sound") == .Some(STOP) { entry.set_sound(mut tree, .Stop)? }
+    }
+    let trigger: Option<Cause> = .None
+    if text_field(own, "trigger") is .Some(by) { trigger = .Some(Cause.click(by)) }
+    let list = timeline_in(tree).entries(tree, trigger)?
+    for entry in new { list.push(entry) }
+    put_entries(mut tree, trigger, list)?
+    // Once more, as it is known only now how long repeats, words and letters take.
+    let again = timeline_in(tree).entries(tree, trigger)?
+    put_entries(mut tree, trigger, again)?
+}
+
+fn check_effects(name: str, times: [f64]) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, office_files.Error } {
+    let all = fixture(name)?
+    let s = stand()?
+    let wrong: Vec<str> = []
+    for i in 0..all.len() {
+        let own = item(all, i)
+        let wanted = field(own, "wanted")
+        let where = "$i ${wanted.encode()}"
+        let tree = office_files.Xml.parse(s.slide.clone(), .Slide)?
+        for n in 0..wanted.len() { add_effect(mut tree, item(wanted, n))? }
+        let tail = tail_of(tree)?
+        if tail != text_in(field(own, "tail")) { wrong.push("$where: ${office_fixtures.difference(tail, text_in(field(own, "tail")))}") }
+        let .Some(motion) = s.motion(tail) else {
+            wrong.push("$where can't be read")
+            continue
+        }
+        compare_poses(mut wrong, "$where poses", play(motion.timeline, times), field(own, "poses"), 0.0003)
+        compare(mut wrong, "$where told", field(motion.json(), "animations"), field(own, "told"), 0.0003)
+        if wrong.len() > 12 { break }
+    }
+    assert all.len() > 10
+    std.text.join(wrong, "\n")
+}
+
+test "each effect is written and played as in Rust" { provide { std.sys.Host } { assert check_effects("effects", [0.0, 0.13, 0.5, 1.01])? == "" } }
+
+test "options of effects are written and played as in Rust" { provide { std.sys.Host } { assert check_effects("options", AT_TIMES)? == "" } }
+
+/// The timing with one effect, of which all in its `p:cTn` is given.
+fn framed(inside: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    office_fixtures.text("interop/slide_motion/timing_frame.txt")?.replace("@", inside)
+}
+
+/// The inside of an effect that only makes a shape stand out.
+fn emphasis(steps: str) -> str {
+    let own = steps.replace("TARGET", WHOLE_TARGET)
+    "$ANY_EMPHASIS nodeType=\"clickEffect\"><p:stCondLst><p:cond delay=\"0\"/></p:stCondLst><p:childTnLst>$own</p:childTnLst>"
+}
+
+test "odd timing is read and played as in Rust" {
+    provide { std.sys.Host } {
+        let all = fixture("timings")?
+        let s = stand()?
+        let wrong: Vec<str> = []
+        for i in 0..all.len() {
+            let own = item(all, i)
+            let source = text_in(field(own, "source"))
+            let .Some(motion) = s.motion(framed(source)?) else { fail bad("$i can't be read.") }
+            let count = wrong.len()
+            compare(mut wrong, "$i", timeline_value(motion.timeline), field(own, "timeline"), 0.0003)
+            compare_poses(mut wrong, "$i poses", play(motion.timeline, AT_TIMES), field(own, "poses"), 0.0005)
+            if wrong.len() > count { wrong.push(source) }
+        }
+        assert all.len() > 80
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "filters uncover the same as in Rust" {
+    provide { std.sys.Host } {
+        let all = fixture("filters")?
+        let s = stand()?
+        let wrong: Vec<str> = []
+        for i in 0..all.len() {
+            let own = item(all, i)
+            let (name, way) = (text_in(field(own, "filter")), text_in(field(own, "way")))
+            let steps = "<p:animEffect transition=\"$way\" filter=\"$name\"><p:cBhvr><p:cTn id=\"6\" dur=\"1000\" fill=\"hold\"/>TARGET</p:cBhvr></p:animEffect>"
+            let .Some(motion) = s.motion(framed(emphasis(steps))?) else { fail bad("$name can't be read.") }
+            compare_poses(mut wrong, "$name $way", play(motion.timeline, [0.0, 0.1, 0.37, 0.5, 0.86, 1.01]), field(own, "poses"), 0.0003)
+        }
+        assert all.len() == 102
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "formulas have the same values as in Rust" {
+    provide { std.sys.Host } {
+        let all = fixture("formulas")?
+        let s = stand()?
+        let names = ["ppt_x", "ppt_y", "ppt_w", "ppt_h", "r", "style.opacity", "xshear"]
+        let wrong: Vec<str> = []
+        for i in 0..all.len() {
+            // The tangent of a half turn, and the rest of two numbers of which one is a multiple of the other, depend on the last
+            // digit of a number.
+            if i == 89 || i == 150 { continue }
+            let own = item(all, i)
+            let formula = text_in(field(own, "formula"))
+            let list = if i % 3 == 0 {
+                "<p:tav tm=\"0\" fmla=\"$formula\"><p:val><p:fltVal val=\"0\"/></p:val></p:tav><p:tav tm=\"100000\"><p:val><p:fltVal val=\"1\"/></p:val></p:tav>"
+            } else {
+                "<p:tav tm=\"0\"><p:val><p:strVal val=\"0.5\"/></p:val></p:tav><p:tav tm=\"60000\"><p:val><p:strVal val=\"$formula\"/></p:val></p:tav><p:tav tm=\"100000\"><p:val><p:strVal val=\"#ppt_x\"/></p:val></p:tav>"
+            }
+            let steps = "<p:anim calcmode=\"lin\" valueType=\"num\"><p:cBhvr additive=\"base\"><p:cTn id=\"6\" dur=\"1000\" fill=\"hold\"/>TARGET<p:attrNameLst><p:attrName>${names[i % 7]}</p:attrName></p:attrNameLst></p:cBhvr><p:tavLst>$list</p:tavLst></p:anim>"
+            let .Some(motion) = s.motion(framed(emphasis(steps))?) else { fail bad("$formula can't be read.") }
+            compare_poses(mut wrong, "$i ${names[i % 7]} $formula", play(motion.timeline, [0.2, 0.6, 0.9]), field(own, "poses"), 0.001)
+        }
+        assert all.len() > 190
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "paths lead to the same places as in Rust" {
+    provide { std.sys.Host } {
+        let all = fixture("paths")?
+        let s = stand()?
+        let wrong: Vec<str> = []
+        for i in 0..all.len() {
+            let own = item(all, i)
+            let path = text_in(field(own, "path"))
+            let steps = "<p:animMotion origin=\"layout\" path=\"$path\" pathEditMode=\"relative\"><p:cBhvr><p:cTn id=\"6\" dur=\"1000\" fill=\"hold\"/>TARGET</p:cBhvr></p:animMotion>"
+            let .Some(motion) = s.motion(framed(emphasis(steps))?) else { fail bad("$path can't be read.") }
+            compare_poses(mut wrong, path, play(motion.timeline, [0.0, 0.15, 0.4, 0.5, 0.75, 1.01]), field(own, "poses"), 0.0003)
+            let written = std.json.Value.Null
+            if clean_path(path) is .Some(clean) { written = text_value(clean) }
+            compare(mut wrong, "$path written", written, field(own, "written"), 0.0003)
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "damaged timing does the same as in Rust" {
+    provide { std.sys.Host } {
+        let (odd, effects, all) = (fixture("timings")?, fixture("effects")?, fixture("damaged")?)
+        let goods: Vec<str> = []
+        for i in 0..odd.len() { goods.push(framed(text_in(field(item(odd, i), "source")))?) }
+        for i in 0..effects.len() { goods.push(text_in(field(item(effects, i), "tail"))) }
+        let s = stand()?
+        let dice = Dice { seed: 23 }
+        let wrong: Vec<str> = []
+        for i in 0..all.len() {
+            let own = item(all, i)
+            let from = dice.below(goods.len())
+            assert field(own, "from").as_f64() == .Some(from.to_f64())
+            let bad = damaged(goods[from], 7, mut dice)
+            let made = std.json.Value.Null
+            if s.motion(bad) is .Some(motion) { made = object_value(["poses", "timeline"], [play(motion.timeline, [0.3, 1.01]), timeline_value(motion.timeline)]) }
+            let count = wrong.len()
+            compare(mut wrong, "$i", field(made, "timeline"), field(field(own, "result"), "timeline"), 0.001)
+            // Both have 1e99, which has no end in Rust and is no number here.
+            if i == 109 || i == 133 { continue }
+            compare_poses(mut wrong, "$i poses", field(made, "poses"), field(field(own, "result"), "poses"), 0.001)
+            if wrong.len() > count { wrong.push(bad) }
+        }
+        assert all.len() == 260
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+fn filter_text(filter: Filter) -> str {
+    match filter {
+        .Fade => "fade"
+        .Wipe(edge) => "wipe ${edge_text(edge)}"
+        .Barn { upright, inward } => "barn ${lie_of(upright)} ${way_of(inward)}"
+        .Box { inward } => "box ${way_of(inward)}"
+        .Circle { inward } => "circle ${way_of(inward)}"
+        .Diamond { inward } => "diamond ${way_of(inward)}"
+        .Plus { inward } => "plus ${way_of(inward)}"
+        .Wheel(spokes) => "wheel $spokes"
+        .WheelReverse(spokes) => "wheel back $spokes"
+        .Wedge => "wedge"
+        .Blinds { upright } => "blinds ${lie_of(upright)}"
+        .Checkerboard { down } => "checkerboard $down"
+        .RandomBars { upright } => "bars ${lie_of(upright)}"
+        .Dissolve => "dissolve"
+        .Strips { right, bottom } => "strips $right $bottom"
+        .Slide(edge) => "slide ${edge_text(edge)}"
+        .Stretch(edge) => "stretch ${if edge is .Some(own) { edge_text(own) } else { "across" }}"
+    }
+}
+
+/// The name of a variant, as Rust shows it.
+fn variant_name(shown: str) -> str {
+    let from = shown.len()
+    while from > 0 && shown.byte(from - 1) != '.' { from -= 1 }
+    let out: view str = shown[from..]
+    out.to_owned()
+}
+
+fn kind_text(kind: TransitionKind) -> str {
+    match kind {
+        .Cut { through_black } => "cut $through_black"
+        .Fade { through_black } => "fade $through_black"
+        .Mask(filter) => "mask ${filter_text(filter)}"
+        .Push(edge) => "push ${edge_text(edge)}"
+        .Cover(way) => "cover ${way.x} ${way.y}"
+        .Uncover(way) => "uncover ${way.x} ${way.y}"
+        .Reveal { from, through_black } => "reveal ${edge_text(from)} $through_black"
+        .Zoom { inward } => "zoom $inward"
+        .Shade(own) => "shade ${variant_name("${own.kind}")} ${own.way.x} ${own.way.y} ${own.form} ${own.kind.moves_content()}"
+        .Morph(by) => "morph ${variant_name("$by")}"
+        .Random => "random"
+    }
+}
+
+fn transition_value(own: Option<Transition>) -> std.json.Value {
+    let .Some(t) = own else { return .Null }
+    let kind = std.json.Value.Null
+    if t.kind is .Some(known) { kind = text_value(kind_text(known)) }
+    let direction = std.json.Value.Null
+    if t.direction is .Some(name) { direction = text_value(name) }
+    let after = std.json.Value.Null
+    if t.after is .Some(seconds) { after = short(seconds) }
+    values([kind, text_value(t.name), direction, short(t.duration), flag_value(t.on_click), after, sound_value(t.sound)])
+}
+
+/// Changes a transition as `set_transition` does. `bell` is the link to a sound.
+fn change_transition(mut tree: office_files.Xml, own: std.json.Value, bell: str) fails { office_files.Error } {
+    let new = NewTransition { duration: number_field(own, "duration"), on_click: flag_field(own, "advance_on_click"), loops: flag_field(own, "loop_sound") }
+    if text_field(own, "type") is .Some(name) {
+        let info = TransitionInfo.of(name) ?? fail bad("There is no $name.")
+        let usual = if info.directions.is_empty() { "" } else { info.directions[0].clone() }
+        new.kind = .Some(TransitionChoice { name, direction: text_field(own, "direction") ?? usual })
+    }
+    if number_field(own, "advance_after_seconds") is .Some(seconds) { new.after = .Some(.After(seconds)) }
+    if flag_field(own, "advance_by_itself") == .Some(false) { new.after = .Some(.Never) }
+    if text_field(own, "sound") is .Some(sound) {
+        new.sound = .Some(if sound == "none" { .Silent } else if sound == STOP { .Stop } else { .Play { link: bell.clone(), name: "bell.wav" } })
+    }
+    new.write(mut tree)?
+}
+
+test "transitions are written and read as in Rust" {
+    provide { std.sys.Host } {
+        let all = fixture("transitions")?
+        let s = stand()?
+        let bell = s.deck.package.relate(s.part, "audio", .Part(KIND_OF_SOUND.clone()))?
+        let wrong: Vec<str> = []
+        for i in 0..all.len() {
+            let own = item(all, i)
+            let wanted = field(own, "wanted")
+            let where = "$i ${wanted.encode()}"
+            let tree = office_files.Xml.parse(s.slide.clone(), .Slide)?
+            for n in 0..wanted.len() { change_transition(mut tree, item(wanted, n), bell)? }
+            let tail = tail_of(tree)?
+            if tail != text_in(field(own, "tail")) { wrong.push("$where: ${office_fixtures.difference(tail, text_in(field(own, "tail")))}") }
+            let .Some(motion) = s.motion(tail) else { fail bad("$where can't be read.") }
+            compare(mut wrong, "$where read", transition_value(motion.transition), field(own, "read"), 0.0001)
+            compare(mut wrong, "$where told", field(motion.json(), "transition"), field(own, "told"), 0.0001)
+        }
+        assert all.len() > 200
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "damaged transitions are read as in Rust" {
+    provide { std.sys.Host } {
+        let (goods, all) = (fixture("transitions")?, fixture("damaged_transitions")?)
+        let s = stand()?
+        let dice = Dice { seed: 29 }
+        let wrong: Vec<str> = []
+        let at: u64 = 0
+        for i in 0..400 {
+            let from = dice.below(goods.len())
+            let good = text_in(field(item(goods, from), "tail"))
+            if good == "" { continue }
+            let bad = damaged(good, 6, mut dice)
+            let motion = s.motion(bad)
+            let read = std.json.Value.Null
+            if motion is .Some(own) { read = transition_value(own.transition) }
+            let count = wrong.len()
+            compare(mut wrong, "$i", values([count_value(i), count_value(from), flag_value(motion.is_some()), read]), item(all, at), 0.0001)
+            if wrong.len() > count { wrong.push(bad) }
+            at += 1
+        }
+        assert at == all.len()
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "transitions have the same names, and a random one becomes the same" {
+    provide { std.sys.Host } {
+        let (names, settled) = (fixture("transition_names")?, fixture("settled")?)
+        let made: Vec<std.json.Value> = []
+        for own in transitions() { made.push(values([text_value(own.name), text_value(own.label), texts_value(own.directions), text_value(variant_name("${own.group}"))])) }
+        let wrong: Vec<str> = []
+        compare(mut wrong, "names", values(move made), names, 0.0)
+        for i in 0..settled.len() {
+            let own = item(settled, i)
+            let seed = std.num.parse_u64(text_in(item(own, 0)))?
+            compare(mut wrong, "seed $seed", text_value(kind_text(TransitionKind.Random.settled(seed))), item(own, 1), 0.0)
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+fn media_value(all: Vec<Media>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for m in all {
+        let marks: Vec<std.json.Value> = []
+        for b in m.bookmarks { marks.push(values([text_value(b.name), short(b.at)])) }
+        let tracks: Vec<std.json.Value> = []
+        for c in m.captions { tracks.push(values([text_value(c.label), text_value(c.language), text_value(file_text(c.file))])) }
+        out.push(values([
+            text_value(m.shape), flag_value(m.is_video), text_value(file_text(m.file)), text_value(m.start.name()), short(m.volume), flag_value(m.is_muted),
+            flag_value(m.loops), flag_value(m.hides_when_stopped), flag_value(m.full_screen), flag_value(m.rewinds), count_value(m.slides),
+            values([short(m.trim.start), short(m.trim.end)]), values([short(m.fade.start), short(m.fade.end)]), values(move marks), values(move tracks),
+            flag_value(m.captions_on_slide),
+        ]))
+    }
+    values(move out)
+}
+
+fn media_wish(own: std.json.Value) -> MediaWish {
+    let out = MediaWish {
+        is_muted: flag_field(own, "muted"), loops: flag_field(own, "loop"), hides_when_stopped: flag_field(own, "hide_when_stopped"),
+        full_screen: flag_field(own, "full_screen"), rewinds: flag_field(own, "rewind"), across_slides: flag_field(own, "across_slides"),
+        trim: NewEnds { start: number_field(own, "trim_start"), end: number_field(own, "trim_end") },
+        fade: NewEnds { start: number_field(own, "fade_in"), end: number_field(own, "fade_out") },
+    }
+    if number_field(own, "volume") is .Some(volume) { out.volume = .Some(volume / 100.0) }
+    if text_field(own, "start") is .Some(name) { for start in MEDIA_STARTS { if start.name() == name { out.start = .Some(start) } } }
+    if own.get_view("bookmarks") is .Some(list) {
+        let marks: Vec<Bookmark> = []
+        for i in 0..list.len() { marks.push(Bookmark { name: text_in(field(item(list, i), "name")), at: number_field(item(list, i), "time") ?? 0.0 }) }
+        marks.sort_by { a, b => order_of(a.at, b.at) }
+        out.bookmarks = .Some(marks)
+    }
+    out
+}
+
+/// Changes media as `set_media` does.
+fn change_media(mut deck: slide_files.Deck, part: str, id: str, wish: MediaWish) fails { office_files.Error } {
+    let chain = deck.chain(part)?
+    let motion = Motion.of(deck, chain)
+    let media: Option<Media> = .None
+    for own in motion.media { if own.shape == id { media = .Some(own.clone()) } }
+    let own = media ?? fail bad("There is no media $id.")
+    let new = wish.clone()
+    if own.file is .Inside(file) {
+        if probe(deck.package.read(file)?) is .Some(found) {
+            if found.seconds is .Some(all) { new.length = .Some(all - (wish.trim.start ?? own.trim.start) - (wish.trim.end ?? own.trim.end)) }
+        }
+    }
+    let tree = deck.package.read_xml(part)?
+    if new.changes_shape() {
+        let .Some(shape) = shape_numbered(tree, id) else { fail bad("There is no shape $id.") }
+        new.write_shape(mut tree, shape)?
+    }
+    new.write(mut tree, own, motion.timeline)?
+    let _ = deck.package.set_xml(part, move tree)?
+}
+
+/// The shape with this number right on the slide.
+fn shape_numbered(tree: office_files.Xml, id: str) -> Option<office_files.NodeId> {
+    for shape in slide_files.shapes_in(slide_files.shape_tree(slide_files.root_of(tree))?) { if number_of_shape(shape) == .Some(id.clone()) { return .Some(shape.id) } }
+    .None
+}
+
+test "media are changed and read as in Rust" {
+    provide { std.sys.Host } {
+        let all = fixture("media")?
+        let deck = slide_files.Deck.open(office_fixtures.bytes("interop/slide_motion/media.pptx")?)?
+        let part = deck.slides()?[0].part.clone()
+        let wrong: Vec<str> = []
+        for i in 0..all.len() {
+            let own = item(all, i)
+            if i > 0 { change_media(mut deck, part, text_in(field(own, "shape")), media_wish(field(own, "set")))? }
+            let where = "$i ${field(own, "set").encode()}"
+            let source = deck.package.text(part)?
+            if i > 0 {
+                let mark = "</p:cxnSp>"
+                let at = source.find(mark) catch { NotFound => 0 }
+                let made: str = source[at + mark.len()..source.len()].clone()
+                if made != text_in(field(own, "slide")) { wrong.push("$where: ${office_fixtures.difference(made, text_in(field(own, "slide")))}") }
+            }
+            let motion = Motion.of(deck, deck.chain(part)?)
+            compare(mut wrong, "$where media", media_value(motion.media), field(own, "media"), 0.0001)
+            if i > 0 { compare(mut wrong, "$where told", field(motion.json(), "media"), field(own, "told"), 0.0001) }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "a slide with captions, bookmarks and sounds is read as in Rust" {
+    provide { std.sys.Host } {
+        let all = fixture("captions_deck")?
+        let deck = slide_files.Deck.open(office_fixtures.bytes("interop/slide_motion/captions.pptx")?)?
+        let motion = Motion.of(deck, deck.chain(deck.slides()?[0].part.clone())?)
+        let told = motion.json()
+        let made = values([
+            media_value(motion.media), timeline_value(motion.timeline), transition_value(motion.transition), play(motion.timeline, AT_TIMES),
+            values([field(told, "transition"), field(told, "animations"), field(told, "media")]),
+        ])
+        let wrong: Vec<str> = []
+        compare(mut wrong, "it", made, all, 0.0003)
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+fn captions_value(bytes: [u8]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for own in captions(bytes) { out.push(values([short(own.from), short(own.to), text_value(own.text)])) }
+    values(move out)
+}
+
+test "captions are read as in Rust" {
+    provide { std.sys.Host } {
+        let all = fixture("captions")?
+        let good = text_in(item(item(all, 0), 0))
+        let wrong: Vec<str> = []
+        compare(mut wrong, "all", captions_value(std.bytes.of_str(good)), item(item(all, 0), 1), 0.0001)
+        let plain = std.bytes.of_str(good.replace("\u{feff}", "").replace("é", ""))
+        let marks = "<>&:-.\n 0;"
+        let dice = Dice { seed: 31 }
+        for i in 1..all.len() {
+            let bytes: Vec<u8> = plain.clone()
+            for _ in 0..1 + dice.below(8) {
+                let at = dice.below(bytes.len())
+                bytes[at] = marks.byte(dice.below(10))
+            }
+            compare(mut wrong, "$i", captions_value(bytes), item(all, i), 0.0001)
+        }
+        assert all.len() == 201
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+fn from_hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let digit = 0u64
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let own = if b >= 'a' { b.to_u64() - 87 } else { b.to_u64() - 48 }
+        if i % 2 == 0 { digit = own } else { out.push((digit * 16 + own).to_u8()) }
+    }
+    out
+}
+
+fn probe_value(bytes: [u8]) -> std.json.Value {
+    let .Some(own) = probe(bytes) else { return .Null }
+    let seconds = std.json.Value.Null
+    if own.seconds is .Some(all) { seconds = short(all) }
+    let size = std.json.Value.Null
+    if own.size is .Some(all) { size = values([short(all.w), short(all.h)]) }
+    values([flag_value(own.is_video), text_value(own.extension), text_value(own.content_type), seconds, size])
+}
+
+test "heads of films and sounds are read as in Rust" {
+    provide { std.sys.Host } {
+        let all = fixture("heads")?
+        let goods: Vec<Vec<u8>> = []
+        let wrong: Vec<str> = []
+        // The first ones are whole files, and those after them damaged forms of these.
+        while item(item(all, goods.len()), 0) is .Str { value } {
+            let own = from_hex(value)
+            compare(mut wrong, "file ${goods.len()}", probe_value(own), item(item(all, goods.len()), 1), 0.001)
+            goods.push(own)
+        }
+        let dice = Dice { seed: 31 }
+        // Rust made the captions with the same numbers before.
+        for _ in 0..200 { for _ in 0..1 + dice.below(8) { let _ = dice.below(1) + dice.below(1) } }
+        for i in goods.len()..all.len() {
+            let from = dice.below(goods.len())
+            let bad = goods[from].clone()
+            for _ in 0..1 + dice.below(6) {
+                let at = dice.below(bad.len())
+                bad[at] = [0u8, 1, 255, 8, 32][dice.below(5)]
+            }
+            if dice.below(4) == 0 { bad = bad.slice(0, dice.below(bad.len() + 1)) }
+            compare(mut wrong, "$i", values([count_value(from), probe_value(bad)]), item(all, i), 0.001)
+        }
+        assert goods.len() == 16 && all.len() == 516
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "colors shift and letters are counted as in Rust" {
+    provide { std.sys.Host } {
+        let (tints, spots) = (fixture("tints")?, fixture("spots")?)
+        let wrong: Vec<str> = []
+        let all: Vec<Tint> = [
+            .By(120.0, 0.0, 0.0), .By(-45.5, 0.25, -0.1), .By(0.0, -0.7, 0.3), .By(3600.0, 1.0, -1.0), .Add(0.1, -0.2, 0.9), .To(drawing.Color.rgb(1, 2, 3)),
+        ]
+        for i in 0..tints.len() {
+            let own = item(tints, i)
+            let tint = all[i / 6]
+            let words = text_in(item(own, 1)).split(" ")
+            let parts: Vec<u8> = []
+            for word in words { parts.push(std.num.parse_u64(word)?.to_u8()) }
+            let made = tint.of(drawing.Color { r: parts[0], g: parts[1], b: parts[2], a: parts[3] })
+            // A channel may round to the other side.
+            compare(mut wrong, "tint $i", texts_value([tint_text(tint), color_text(made)]), values([item(own, 0), item(own, 2)]), 1.0)
+        }
+        let own = Spots.of(LINES.split("\n"))
+        let letters: Vec<std.json.Value> = []
+        for n in 0..own.len() {
+            for one in own.paragraph(n) {
+                let s = one.spot
+                if !std.text.is_whitespace(std.text.Char(one.letter)) { letters.push(values([count_value(n), count_value(s.letter), count_value(s.word), count_value(s.from), count_value(s.to)])) }
+            }
+        }
+        compare(mut wrong, "letters", values(move letters), item(item(spots, 0), 1), 0.0)
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "layouts move what is on slides as in Rust" {
+    provide { std.sys.Host } {
+        let all = fixture("layouts")?
+        let deck = slide_files.Deck.open(office_fixtures.bytes("interop/slide_motion/layouts.pptx")?)?
+        let part = deck.slides()?[0].part.clone()
+        let motion = Motion.of(deck, deck.chain(part)?)
+        let wrong: Vec<str> = []
+        compare(mut wrong, "timeline", timeline_value(motion.inherited), item(all, 0), 0.0001)
+        compare_poses(mut wrong, "poses", play(motion.inherited, AT_TIMES), item(all, 1), 0.0003)
+        compare(mut wrong, "told", field(motion.json(), "animations_from_layout"), item(all, 2), 0.0001)
+        // A slide that hides what is behind it does not wait for it either.
+        deck.package.set(part, std.bytes.of_str(deck.package.text(part)?.replace("<p:sld ", "<p:sld showMasterSp=\"0\" ")))
+        compare(mut wrong, "hidden", timeline_value(Motion.of(deck, deck.chain(part)?).inherited), item(all, 3), 0.0001)
+        assert std.text.join(wrong, "\n") == ""
+    }
+}

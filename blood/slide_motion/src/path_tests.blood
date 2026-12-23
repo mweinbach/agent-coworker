@@ -1,0 +1,48 @@
+namespace slide_motion
+
+fn is_at(p: drawing.Point, x: f64, y: f64) -> bool { std.f64.abs(p.x - x) < 0.00001 && std.f64.abs(p.y - y) < 0.00001 }
+
+fn path_at(source: str, share: f64) -> Option<drawing.Point> { .Some((MotionPath.read(source)?).at(share)) }
+
+test "paths are followed at an even speed" {
+    let .Some(path) = MotionPath.read("M 0 0 L 0.3 0 L 0.3 0.1 E") else { assert false; return }
+    assert path.at(0.0) == drawing.Point.at(0.0, 0.0)
+    assert is_at(path.at(0.75), 0.3, 0.0)
+    assert is_at(path.at(0.5), 0.2, 0.0)
+    assert path.at(1.0) == drawing.Point.at(0.3, 0.1)
+    // A swing goes past the end, the way it came.
+    assert is_at(path.at(1.1), 0.3, 0.14)
+    assert path.write() == "M 0 0 L 0.3 0 L 0.3 0.1 E"
+    assert MotionPath.read(path.write()) == .Some(path)
+    assert path_at("M0,0C0,0.1,0.1,0.2,0.2,0.2Z", 1.0) == .Some(drawing.Point.at(0.0, 0.0))
+    let .Some(end) = path_at("m 0 0 l 0.1 0 0.1 0.1", 1.0) else { assert false; return }
+    assert is_at(end, 0.2, 0.1)
+    let .Some(tiny) = path_at("M 0 0 L -4.16667E-6 0.25 E", 1.0) else { assert false; return }
+    assert tiny.y == 0.25
+    assert clean_path("M0 0L.5 .25E") == .Some("M 0 0 L 0.5 0.25 E")
+    assert clean_path("M 1 1 2 2 E M 3 3") == .Some("M 1 1 L 2 2 E")
+}
+
+test "a curve is as long as it looks" {
+    // A quarter of a circle.
+    let .Some(path) = MotionPath.read("M 0 0 C 0 0.5523 0.4477 1 1 1") else { assert false; return }
+    let half = path.at(0.5)
+    assert std.f64.abs(half.x - 0.2929) < 0.001 && std.f64.abs(half.y - 0.7071) < 0.001
+}
+
+test "broken paths are refused" {
+    let wrong: Vec<str> = []
+    for source in ["", "0 0", "M 0", "M 0 0 Q 1 1 2 2", "M x y", "M 0 0 L 1e30 0", "\u{e9}", "M 0 0 Z 1 1", "E", "M 0 0 L 1 nan", "M -- 1"] {
+        if MotionPath.read(source).is_some() { wrong.push(source.clone()) }
+    }
+    assert std.text.join(wrong, "\n") == ""
+    assert MotionPath.read("M 0 0${" L 1 1".repeat(3999)}").is_some()
+    assert MotionPath.read("M 0 0${" L 1 1".repeat(4001)}").is_none()
+    assert MotionPath.read("M 0 0${" Z".repeat(5000)}").is_none()
+    assert MotionPath.read(" ".repeat(200001)).is_none()
+}
+
+test "a path that stands still has a place" {
+    assert path_at("M 0.5 0.5", 0.3) == .Some(drawing.Point.at(0.5, 0.5))
+    assert path_at("M 0.5 0.5 L 0.5 0.5", 7.0) == .Some(drawing.Point.at(0.5, 0.5))
+}

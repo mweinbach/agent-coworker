@@ -1,0 +1,196 @@
+namespace slide_motion
+
+pub const STARTS: [Start; 3] = [.Click, .With, .After]
+
+/// How operations call it.
+pub fn Start.name(s: Start) -> str { match s { .Click => "on_click", .With => "with_previous", .After => "after_previous" } }
+
+/// Those that people choose. Media has settings of its own.
+pub const CLASSES: [Class; 4] = [.Entrance, .Emphasis, .Exit, .Path]
+
+pub fn Class.name(c: Class) -> str { match c { .Entrance => "entrance", .Emphasis => "emphasis", .Exit => "exit", .Path => "path", .Media => "media" } }
+
+/// The effect that starts a row of [[Timeline.rows]].
+pub fn Timeline.first_of(t: Timeline, row: Row) -> Option<view Effect> { t.effect(row.effects.get_cloned(0)?) }
+
+pub fn Timeline.is_by_paragraph(t: Timeline, row: Row) -> bool {
+    for place in row.effects { if t.effect(place) is .Some(effect) { if effect.part is .Paragraphs(_, _) { return true } } }
+    false
+}
+
+/// How a row goes through words or letters.
+pub fn Timeline.spread_of(t: Timeline, row: Row) -> Option<Spread> {
+    for place in row.effects { if t.effect(place) is .Some(effect) { if effect.spread.is_some() { return effect.spread } } }
+    .None
+}
+
+/// A JSON object that is being made. Its members stay in the order in which they come.
+struct Members { names: Vec<str> = [], values: Vec<std.json.Value> = [] }
+
+fn Members.add(mut m: Members, name: str, move value: std.json.Value) {
+    m.names.push(name.clone())
+    m.values.push(move value)
+}
+
+fn Members.text(mut m: Members, name: str, value: str) { m.add(name, .Str { value: value.clone() }) }
+
+fn Members.yes(mut m: Members, name: str) { m.add(name, .Bool { value: true }) }
+
+fn Members.number(mut m: Members, name: str, value: f64) { m.add(name, number_value(value)) }
+
+/// A number with at most three decimals. A whole one has no point.
+fn number_value(value: f64) -> std.json.Value {
+    let own = std.f64.round(between(value, -1000000000.0, 1000000000.0) * 1000.0) / 1000.0
+    if own == std.f64.trunc(own) { std.json.Value.from_i64(own.to_i64()) } else { std.json.Value.from_f64(own) }
+}
+
+fn Members.object(move m: Members) -> std.json.Value {
+    let own: Members = move m
+    .Object { keys: own.names.items, values: own.values.items }
+}
+
+fn list_value(move all: Vec<std.json.Value>) -> std.json.Value { .List { items: all.items } }
+
+const OTHER_NOTE: str = "PowerPoint knows this effect. It plays here by its steps, and can be timed, moved, or removed."
+
+/// How a row starts. Only the first of its paragraphs may wait for a click. `number` names it in edits, unless it is 0.
+fn Timeline.row_json(t: Timeline, row: Row, number: u64) -> Option<std.json.Value> {
+    let first = t.first_of(row)?
+    let out = Members {}
+    if number > 0 { out.number("animation", number.to_f64()) }
+    out.text("shape", first.shape)
+    out.text("kind", first.class.name())
+    if first.known() is .Some(known) {
+        out.text("effect", known.kind.name)
+        if !known.direction.is_empty() { out.text("direction", known.direction) }
+    } else if first.class == .Media { out.text("effect", "play") } else {
+        out.text("effect", "other")
+        out.text("note", OTHER_NOTE)
+    }
+    out.text("start", first.start.name())
+    out.number("duration", first.pace.duration)
+    if first.delay > 0.0 { out.number("delay", first.delay) }
+    if first.is_endless() { out.text("repeat", if first.until_click { "until_click" } else { "until_end" }) } else if first.pace.repeat != 1.0 { out.number("repeat", first.pace.repeat) }
+    if t.is_by_paragraph(row) { out.yes("by_paragraph") }
+    if t.spread_of(row) is .Some(spread) {
+        out.text("text_by", spread.unit.name())
+        if first.pace.duration > 0.0 { out.number("text_delay", std.f64.round(spread.gap / first.pace.duration * 100.0)) }
+    }
+    if first.bounce > 0.0 { out.number("bounce_end", first.bounce * first.pace.duration) }
+    if first.sound is .Some(sound) { out.text("sound", sound.word()) }
+    if row.trigger is .Some(trigger) {
+        let cause: view Cause = t.triggers[trigger].cause
+        out.text("trigger", cause.shape)
+        if cause.bookmark is .Some(bookmark) { out.text("bookmark", bookmark) }
+    }
+    .Some(Members.object(move out))
+}
+
+fn Transition.json(t: Transition) -> std.json.Value {
+    let out = Members {}
+    out.text("type", t.name)
+    out.number("duration", t.duration)
+    if t.direction is .Some(direction) { out.text("direction", direction) }
+    if !t.on_click { out.add("advance_on_click", .Bool { value: false }) }
+    if t.after is .Some(seconds) { out.number("advance_after_seconds", seconds) }
+    if t.sound is .Some(sound) {
+        out.text("sound", sound.word())
+        if sound is .Play { loops, .. } && loops { out.yes("loop_sound") }
+    }
+    Members.object(move out)
+}
+
+fn Media.json(m: Media) -> std.json.Value {
+    let out = Members {}
+    out.text("shape", m.shape)
+    out.text("type", if m.is_video { "video" } else { "sound" })
+    match m.file {
+        .Inside(part) => out.text("file", office_files.file_of(part).to_owned())
+        .Linked(link) => out.text("linked_file", link)
+        .Online(link) => out.text("online", link)
+        .Missing => out.yes("missing")
+    }
+    out.text("start", m.start.name())
+    out.number("volume", std.f64.round(m.volume * 100.0))
+    if m.is_muted { out.yes("muted") }
+    if m.loops { out.yes("loop") }
+    if m.hides_when_stopped { out.yes("hide_when_stopped") }
+    if m.full_screen { out.yes("full_screen") }
+    if m.rewinds { out.yes("rewind") }
+    if m.plays_across_slides() { out.yes("across_slides") }
+    if m.trim.start > 0.0 { out.number("trim_start", m.trim.start) }
+    if m.trim.end > 0.0 { out.number("trim_end", m.trim.end) }
+    if m.fade.start > 0.0 { out.number("fade_in", m.fade.start) }
+    if m.fade.end > 0.0 { out.number("fade_out", m.fade.end) }
+    if !m.bookmarks.is_empty() {
+        let all: Vec<std.json.Value> = []
+        for own in m.bookmarks {
+            let one = Members {}
+            one.text("name", own.name)
+            one.number("time", own.at)
+            all.push(Members.object(move one))
+        }
+        out.add("bookmarks", list_value(move all))
+    }
+    if !m.captions.is_empty() {
+        let all: Vec<std.json.Value> = []
+        for own in m.captions {
+            let one = Members {}
+            one.text("label", own.label)
+            one.text("language", own.language)
+            all.push(Members.object(move one))
+        }
+        out.add("captions", list_value(move all))
+    }
+    Members.object(move out)
+}
+
+/// Everything on a slide that moves or plays.
+@derive(Eq)
+pub struct Motion {
+    pub timeline: Timeline = Timeline {},
+    /// What the layout and the master move here, before that. It can't be edited on the slide.
+    pub inherited: Timeline = Timeline {},
+    pub transition: Option<Transition> = .None,
+    pub media: Vec<Media> = [],
+}
+
+/// Reads everything that moves or plays on a slide.
+pub fn Motion.of(d: slide_files.Deck, chain: slide_files.Chain) -> Motion {
+    let slide = chain.slide_root(d)
+    let part = chain.slide.part.clone()
+    let timeline = Timeline.read(slide, chain.scheme)
+    timeline.find_files(d.package, part)
+    let transition = Transition.read(slide)
+    if transition is .Some(own) {
+        let known = own.clone()
+        known.find_files(d.package, part)
+        transition = .Some(move known)
+    }
+    Motion { media: read_media(d.package, part, slide, timeline), inherited: inherited_timeline(d, chain), transition, timeline: move timeline }
+}
+
+/// The fields that reading a slide adds: an object with `transition`, `animations`, `animations_from_layout` and `media`,
+/// as far as there are any.
+pub fn Motion.json(m: Motion) -> std.json.Value {
+    let out = Members {}
+    if m.transition is .Some(transition) { out.add("transition", transition.json()) }
+    let rows = m.timeline.rows_json(true)
+    if !rows.is_empty() { out.add("animations", list_value(move rows)) }
+    let before = m.inherited.rows_json(false)
+    if !before.is_empty() { out.add("animations_from_layout", list_value(move before)) }
+    if !m.media.is_empty() {
+        let all: Vec<std.json.Value> = []
+        for own in m.media { all.push(own.json()) }
+        out.add("media", list_value(move all))
+    }
+    Members.object(move out)
+}
+
+/// The rows as JSON. Those that edits can change have a number.
+fn Timeline.rows_json(t: Timeline, has_numbers: bool) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let rows = t.rows()
+    for i in 0..rows.len() { if t.row_json(rows[i], if has_numbers { i + 1 } else { 0 }) is .Some(own) { out.push(own) } }
+    out
+}

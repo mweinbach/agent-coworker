@@ -1,4 +1,58 @@
 namespace windows_check
 
 /// The biggest entry points of `slide_motion`, so that they are compiled.
-fn check_slide_motion() {}
+fn check_slide_motion() {
+    check_motion() catch { office_files.Error { .. } => return }
+}
+
+priv fn check_motion() fails { office_files.Error } {
+    let deck = slide_files.blank(slide_files.DESIGNS[0], "Title", "2026-01-01T00:00:00Z")?
+    for slide in deck.slides()? {
+        let motion = slide_motion.Motion.of(deck, deck.chain(slide.part)?)
+        let _ = motion.json()
+        let tree = deck.package.read_xml(slide.part)?.clone()
+        check_effects(mut tree, motion.timeline)?
+        check_media(mut tree, slide_motion.read_media(deck.package, slide.part, slide_files.root_of(tree), motion.timeline), motion.timeline)?
+        slide_motion.NewTransition { duration: .Some(1.0) }.write(mut tree)?
+        slide_motion.bring_media(deck.package.read_xml(slide.part)?, mut tree, std.BTreeMap.new<str, str>())?
+        check_show(motion.inherited.then(motion.timeline.only(0)))
+    }
+    let _ = (slide_motion.captions([]), slide_motion.probe([]).is_some())
+}
+
+priv fn check_effects(mut tree: office_files.Xml, timeline: slide_motion.Timeline) fails { office_files.Error } {
+    let kind = slide_motion.effect_kinds()[0].clone()
+    let wish = slide_motion.Wish.new(kind, kind.class)
+    let node = slide_motion.new_effect(mut tree, wish, "2", .Whole, .Some(slide_motion.next_group(tree, "2")))?
+    let entries = timeline.entries(tree, .None)?
+    let own = slide_motion.Entry { start: .Click, delay: 0.0, length: 1.0, node }
+    own.set_spread(mut tree, kind.spread())
+    own.set_bounce(mut tree, 0.5)
+    own.set_repeat(mut tree, .UntilClick)?
+    own.set_sound(mut tree, .Silent)?
+    own.stretch(mut tree, 1.0, 2.0)
+    entries.push(own)
+    slide_motion.put_entries(mut tree, .None, entries)?
+    slide_motion.tidy(mut tree)?
+    slide_motion.clear(mut tree)?
+}
+
+priv fn check_media(mut tree: office_files.Xml, all: Vec<slide_motion.Media>, timeline: slide_motion.Timeline) fails { office_files.Error } {
+    let shape = slide_files.root_of(tree).id
+    let source = slide_motion.NewSource { is_video: true, link: "rId1", media: "rId2" }
+    source.mark(mut tree, shape)?
+    source.add_new_form(mut tree, shape)?
+    let wish = slide_motion.MediaWish { volume: .Some(0.5) }
+    if wish.changes_shape() { wish.write_shape(mut tree, shape)? }
+    for media in all { wish.write(mut tree, media, timeline)? }
+    slide_motion.NewCaptions.Remove.write(mut tree, shape)?
+}
+
+priv fn check_show(timeline: slide_motion.Timeline) {
+    let cues = slide_motion.Cues.of(timeline)
+    let playing = slide_motion.Playing.new()
+    let _ = (playing.next(timeline, 0.0), playing.trigger(timeline, slide_motion.Cause.click("2"), 1.0), playing.back(timeline), timeline.variants(), timeline.rows())
+    let base = drawing.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+    let pose = playing.pose(timeline, cues.part(timeline, "2", .Whole), base, 1.0)
+    for own in slide_motion.Spots.of(["One two"]).paragraph(0) { playing.pose_into(timeline, cues.text(timeline, "2", 0, own.spot), base, 1.0, mut pose) }
+}

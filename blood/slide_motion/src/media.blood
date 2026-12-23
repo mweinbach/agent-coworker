@@ -1,0 +1,403 @@
+namespace slide_motion
+
+/// The extension of a picture that holds its media.
+const MEDIA_EXT: str = "{DAA4B4D4-6D71-4841-9C94-3DE7FCFB9230}"
+/// Media on one slide. More are shown as pictures only.
+const MAX_MEDIA: u64 = 200
+/// Bookmarks in one video or sound.
+pub const MAX_BOOKMARKS: u64 = 500
+/// PowerPoint writes this many slides for sound that never stops.
+const ALL_SLIDES: u64 = 999
+
+/// What starts a video or sound. A click on it always plays and pauses it.
+@derive(Copy, Eq, Show)
+pub enum MediaStart {
+    OnClick
+    Automatic
+    /// Its turn comes among the animations.
+    InSequence
+}
+
+pub const MEDIA_STARTS: [MediaStart; 3] = [.Automatic, .OnClick, .InSequence]
+
+pub fn MediaStart.name(s: MediaStart) -> str { match s { .OnClick => "on_click", .Automatic => "automatic", .InSequence => "in_sequence" } }
+
+/// A moment of a video or sound with a name, which animations can start at.
+@derive(Eq, Show)
+pub struct Bookmark {
+    pub name: str,
+    /// Seconds from the start of the file, also when that is cut off.
+    pub at: f64,
+}
+
+/// Seconds at the start and at the end of a video or sound.
+@derive(Copy, Eq, Show)
+pub struct Ends { pub start: f64 = 0.0, pub end: f64 = 0.0 }
+
+@derive(Eq, Show)
+pub struct Media {
+    /// The number of the shape in the slide.
+    pub shape: str,
+    pub is_video: bool,
+    pub file: MediaFile,
+    pub start: MediaStart,
+    /// From 0 to 1.
+    pub volume: f64 = 1.0,
+    pub is_muted: bool = false,
+    pub loops: bool = false,
+    pub hides_when_stopped: bool = false,
+    pub full_screen: bool = false,
+    pub rewinds: bool = false,
+    /// Slides it goes on for, with its own.
+    pub slides: u64 = 1,
+    /// What is left out.
+    pub trim: Ends = Ends { start: 0.0, end: 0.0 },
+    /// Over which the sound comes and goes.
+    pub fade: Ends = Ends { start: 0.0, end: 0.0 },
+    /// In the order in which they come.
+    pub bookmarks: Vec<Bookmark> = [],
+    pub captions: Vec<CaptionTrack> = [],
+    /// Captions go to the bottom of the slide rather than of the video.
+    pub captions_on_slide: bool = false,
+}
+
+pub fn Media.plays_across_slides(m: Media) -> bool { m.slides > 1 }
+
+/// The properties of a shape that only presentations have.
+fn slide_properties(shape: slide_files.Element) -> Option<slide_files.Element> {
+    let next = shape.first()
+    while next is .Some(e) {
+        if e.child("nvPr") is .Some(own) { return .Some(own) }
+        next = e.next()
+    }
+    .None
+}
+
+/// The element that says a picture is a video or sound.
+pub fn media_source(shape: slide_files.Element) -> Option<slide_files.Element> {
+    let next = slide_properties(shape)?.first()
+    while next is .Some(e) {
+        if e.is("videoFile") || e.is("audioFile") || e.is("quickTimeFile") || e.is("wavAudioFile") { return next }
+        next = e.next()
+    }
+    .None
+}
+
+/// The newer form beside it, which holds the file, how it is trimmed, and its bookmarks.
+pub fn new_form(shape: slide_files.Element) -> Option<slide_files.Element> {
+    let next = slide_properties(shape)?.child("extLst")?.first()
+    while next is .Some(ext) {
+        if ext.child("media") is .Some(own) { return .Some(own) }
+        next = ext.next()
+    }
+    .None
+}
+
+fn number_of_shape(shape: slide_files.Element) -> Option<str> { slide_files.non_visual(shape)?.child("cNvPr")?.attr("id") }
+
+/// The links of an element to a file, the best one first.
+fn links_in(e: slide_files.Element) -> Vec<str> {
+    let out: Vec<str> = []
+    if e.rel_id("embed") is .Some(id) { out.push(id) }
+    if e.rel_id("link") is .Some(id) { out.push(id) }
+    out
+}
+
+fn target_shape(holder: slide_files.Element) -> Option<str> { holder.path(["cMediaNode", "tgtEl", "spTgt"])?.attr("spid") }
+
+/// The first `p:video` or `p:audio` of every shape in the timing.
+fn media_nodes(slide: slide_files.Element) -> std.BTreeMap<str, office_files.NodeId> {
+    let out = std.BTreeMap.new<str, office_files.NodeId>()
+    let .Some(timing) = timing_of(slide) else { return out }
+    let .Some(list) = timing.path(["tnLst", "par", "cTn", "childTnLst"]) else { return out }
+    let next = list.first()
+    while next is .Some(e) {
+        if target_shape(e) is .Some(shape) { if !out.contains(shape) { out.insert(shape, e.id) } }
+        next = e.next()
+    }
+    out
+}
+
+fn media_time(e: Option<slide_files.Element>, name: str) -> f64 {
+    let .Some(own) = e else { return 0.0 }
+    let .Some(raw) = own.attr(name) else { return 0.0 }
+    between((number_in(raw) ?? 0.0) / 1000.0, 0.0, MAX_SECONDS)
+}
+
+fn bookmarks_of(form: slide_files.Element) -> Vec<Bookmark> {
+    let out: Vec<Bookmark> = []
+    let .Some(list) = form.child("bmkLst") else { return out }
+    let next = list.first()
+    let count: u64 = 0
+    while next is .Some(mark) {
+        next = mark.next()
+        if !mark.is("bmk") { continue }
+        count += 1
+        if count > MAX_BOOKMARKS { break }
+        if mark.attr("name") is .Some(name) { out.push(Bookmark { name, at: media_time(.Some(mark), "time") }) }
+    }
+    out.sort_by { a, b => order_of(a.at, b.at) }
+    out
+}
+
+/// What the timing of a slide says about its media.
+struct MediaReader { files: Files, nodes: std.BTreeMap<str, office_files.NodeId>, starts: std.BTreeMap<str, Start> }
+
+fn MediaReader.one(r: MediaReader, shape: slide_files.Element) -> Option<Media> {
+    let source = media_source(shape)?
+    let id = number_of_shape(shape)?
+    let form = new_form(shape)
+    let links: Vec<str> = []
+    let out = Media {
+        shape: id.clone(), is_video: source.is("videoFile") || source.is("quickTimeFile"), file: .Missing,
+        start: match r.starts.get_cloned(id) { .None => .OnClick, .Some(.Click) => .InSequence, .Some(_) => .Automatic },
+    }
+    if form is .Some(own) {
+        links = links_in(own)
+        out.trim = Ends { start: media_time(own.child("trim"), "st"), end: media_time(own.child("trim"), "end") }
+        out.fade = Ends { start: media_time(own.child("fade"), "in"), end: media_time(own.child("fade"), "out") }
+        out.bookmarks = bookmarks_of(own)
+        let tracks = caption_tracks(r.files, own)
+        out.captions_on_slide = tracks.on_slide
+        out.captions = tracks.all.clone()
+    }
+    for link in links_in(source) { links.push(link.clone()) }
+    out.file = r.files.find(links)
+    let .Some(place) = r.nodes.get_cloned(id) else { return .Some(out) }
+    let holder = slide_files.Element { tree: shape.tree, id: place }
+    out.full_screen = holder.flag("fullScrn") ?? false
+    let .Some(node) = holder.child("cMediaNode") else { return .Some(out) }
+    out.volume = 0.5
+    if node.attr("vol") is .Some(raw) { if slide_files.percent_of(raw) is .Some(volume) { out.volume = between(volume, 0.0, 1.0) } }
+    out.is_muted = node.flag("mute") ?? false
+    out.hides_when_stopped = node.flag("showWhenStopped") == .Some(false)
+    out.slides = std.num.clamp(number_attr(node, "numSld") ?? 1, 1, ALL_SLIDES)
+    let .Some(own) = node.child("cTn") else { return .Some(out) }
+    out.loops = own.attr_is("repeatCount", "indefinite")
+    out.rewinds = own.attr_is("fill", "remove")
+    .Some(out)
+}
+
+/// When each media shape first plays by itself or in its turn.
+fn media_starts(timeline: Timeline) -> std.BTreeMap<str, Start> {
+    let out = std.BTreeMap.new<str, Start>()
+    for step in timeline.steps {
+        for effect in step.effects { if effect.command is .Some(.Play(_)) && !out.contains(effect.shape) { out.insert(effect.shape.clone(), effect.start) } }
+    }
+    out
+}
+
+/// The video and sound of a slide. `part` is its name in the package, and `timeline` how it plays.
+pub fn read_media(package: office_files.Package, part: str, slide: slide_files.Element, timeline: Timeline) -> Vec<Media> {
+    let out: Vec<Media> = []
+    let .Some(top) = slide_files.shape_tree(slide) else { return out }
+    let links = slide_files.Links.of(package, part)
+    let reader = MediaReader { files: Files { package, links }, nodes: media_nodes(slide), starts: media_starts(timeline) }
+    let tree: view office_files.Xml = slide.tree
+    let next = tree.next_inside(top.id, top.id)
+    while next is .Some(id) {
+        if out.len() >= MAX_MEDIA { break }
+        next = tree.next_inside(top.id, id)
+        if !tree.is_element(id) { continue }
+        let shape = slide_files.Element { tree, id }
+        if shape.is("pic") || shape.is("sp") || shape.is("graphicFrame") { if reader.one(shape) is .Some(own) { out.push(own) } }
+    }
+    out
+}
+
+/// Copies the settings of copied media to another slide. `numbers` leads from the old numbers of shapes to the new ones.
+pub fn bring_media(from: office_files.Xml, mut to: office_files.Xml, numbers: std.BTreeMap<str, str>) fails { office_files.Error } {
+    if timing_of(slide_files.root_of(from)) is .Some(timing) {
+        let done = std.BTreeSet.new<str>()
+        if timing.path(["tnLst", "par", "cTn", "childTnLst"]) is .Some(list) {
+            for old in list.elements() {
+                let .Some(shape) = target_shape(old) else { continue }
+                let .Some(new) = numbers.get_cloned(shape) else { continue }
+                if !done.insert(shape) { continue }
+                let node = to.import(from, old.id)?
+                if to.path(node, ["cMediaNode", "tgtEl", "spTgt"]) is .Some(target) { to.set_attr(target, "spid", new) }
+                let root = root_list(mut to)?
+                to.append(root, node)
+            }
+        }
+    }
+    tidy(mut to)?
+}
+
+/// Changes to the start and the end. What is missing stays as it is.
+@derive(Copy, Eq, Show)
+pub struct NewEnds { pub start: Option<f64> = .None, pub end: Option<f64> = .None }
+
+fn NewEnds.is_empty(e: NewEnds) -> bool { e.start.is_none() && e.end.is_none() }
+
+/// Changes to how media plays. What is missing stays as it is.
+@derive(Eq, Show)
+pub struct MediaWish {
+    pub start: Option<MediaStart> = .None,
+    pub volume: Option<f64> = .None,
+    pub is_muted: Option<bool> = .None,
+    pub loops: Option<bool> = .None,
+    pub hides_when_stopped: Option<bool> = .None,
+    pub full_screen: Option<bool> = .None,
+    pub rewinds: Option<bool> = .None,
+    pub across_slides: Option<bool> = .None,
+    pub trim: NewEnds = NewEnds { start: .None, end: .None },
+    pub fade: NewEnds = NewEnds { start: .None, end: .None },
+    /// All of them.
+    pub bookmarks: Option<Vec<Bookmark>> = .None,
+    /// Seconds the file takes, which later animations wait for.
+    pub length: Option<f64> = .None,
+}
+
+/// One effect that starts, or plays and pauses, the media of a shape.
+fn command_node(mut tree: office_files.Xml, shape: str, preset: u64, command: str, seconds: f64) -> office_files.NodeId fails { office_files.Error } {
+    let time = whole_text(std.f64.max(between(seconds, 0.0, MAX_SECONDS) * 1000.0, 1.0))
+    tree.fragment("<p:par><p:cTn id=\"0\" presetID=\"$preset\" presetClass=\"mediacall\" presetSubtype=\"0\" fill=\"hold\" nodeType=\"clickEffect\"><p:stCondLst><p:cond delay=\"0\"/></p:stCondLst><p:childTnLst><p:cmd type=\"call\" cmd=\"$command\"><p:cBhvr><p:cTn id=\"0\" dur=\"$time\" fill=\"hold\"/><p:tgtEl><p:spTgt spid=\"${escaped(shape)}\"/></p:tgtEl></p:cBhvr></p:cmd></p:childTnLst></p:cTn></p:par>")?
+}
+
+/// Applies the settings to the media of a shape. `timeline` is how the slide plays now.
+pub fn MediaWish.write(w: MediaWish, mut tree: office_files.Xml, media: Media, timeline: Timeline) fails { office_files.Error } {
+    w.write_node(mut tree, media)?
+    let own_click: Option<Cause> = .Some(Cause.click(media.shape))
+    if sequence_of(tree, own_click).is_none() {
+        let node = command_node(mut tree, media.shape, 2, "togglePause", 0.0)?
+        put_entries(mut tree, own_click, [Entry { start: .Click, node }])?
+    }
+    if w.start is .Some(start) { if start != media.start { w.write_start(mut tree, media.shape, start, timeline)? } }
+    tidy(mut tree)?
+}
+
+fn MediaWish.write_start(w: MediaWish, mut tree: office_files.Xml, shape: str, start: MediaStart, timeline: Timeline) fails { office_files.Error } {
+    let all = timeline.entries(tree, .None)?
+    let places = timeline.effects_of(.None)
+    let list: Vec<Entry> = []
+    for i in 0..all.len() {
+        let .Some(effect) = timeline.effect(places[i]) else { continue }
+        if effect.shape != shape || effect.class != .Media { list.push(all[i]) }
+    }
+    if start != .OnClick {
+        let length = w.length ?? 0.0
+        let node = command_node(mut tree, shape, 1, "playFrom(0.0)", length)?
+        if start == .InSequence { list.push(Entry { start: .Click, length, node }) } else {
+            // Beside what starts with the slide already, so that nothing waits for it.
+            let at: u64 = if !list.is_empty() && list[0].start != .Click { 1 } else { 0 }
+            let longer: Vec<Entry> = list[..at].to_vec()
+            longer.push(Entry { start: .With, length, node })
+            for entry in list[at..] { longer.push(entry) }
+            list = move longer
+        }
+    }
+    put_entries(mut tree, .None, list)?
+}
+
+/// Sets an on/off attribute, or takes it out when it is as usual.
+fn set_flag(mut tree: office_files.Xml, id: office_files.NodeId, name: str, on: Option<bool>, usual: str) {
+    let .Some(own) = on else { return }
+    if bit(own) == usual { tree.remove_attr(id, name) } else { tree.set_attr(id, name, bit(own)) }
+}
+
+fn MediaWish.write_node(w: MediaWish, mut tree: office_files.Xml, media: Media) fails { office_files.Error } {
+    let list = root_list(mut tree)?
+    let holder = match media_nodes(slide_files.root_of(tree)).get_cloned(media.shape) {
+        .Some(own) => own
+        .None => {
+            let kind = if media.is_video { "video" } else { "audio" }
+            let own = tree.fragment("<p:$kind><p:cMediaNode vol=\"80000\"><p:cTn id=\"0\" fill=\"hold\" display=\"0\"><p:stCondLst><p:cond delay=\"indefinite\"/></p:stCondLst></p:cTn><p:tgtEl><p:spTgt spid=\"${escaped(media.shape)}\"/></p:tgtEl></p:cMediaNode></p:$kind>")?
+            tree.append(list, own)
+            own
+        }
+    }
+    if tree.is(holder, "video") { set_flag(mut tree, holder, "fullScrn", w.full_screen, "0") }
+    let node = tree.child(holder, "cMediaNode") ?? fail bad("The slide has no settings for this media.")
+    if w.volume is .Some(volume) { tree.set_attr(node, "vol", whole_text(between(volume, 0.0, 1.0) * 100000.0)) }
+    set_flag(mut tree, node, "mute", w.is_muted, "0")
+    if w.hides_when_stopped is .Some(hides) { set_flag(mut tree, node, "showWhenStopped", .Some(!hides), "1") }
+    if w.across_slides is .Some(on) { if on { tree.set_attr(node, "numSld", "$ALL_SLIDES") } else { tree.remove_attr(node, "numSld") } }
+    let .Some(own) = tree.child(node, "cTn") else { return }
+    if w.loops is .Some(on) { if on { tree.set_attr(own, "repeatCount", "indefinite") } else { tree.remove_attr(own, "repeatCount") } }
+    if w.rewinds is .Some(on) { tree.set_attr(own, "fill", if on { "remove" } else { "hold" }) }
+}
+
+/// Whether it changes something that is kept in the shape itself.
+pub fn MediaWish.changes_shape(w: MediaWish) -> bool { !w.trim.is_empty() || !w.fade.is_empty() || w.bookmarks.is_some() }
+
+/// The newer form of a shape, to change it.
+fn needed_form(tree: office_files.Xml, shape: office_files.NodeId) -> office_files.NodeId fails { office_files.Error } {
+    let form = new_form(slide_files.Element { tree, id: shape }) ?? fail bad("This shape has no video or sound.")
+    form.id
+}
+
+/// Puts what is cut off, how the sound comes and goes, and bookmarks into the shape itself.
+pub fn MediaWish.write_shape(w: MediaWish, mut tree: office_files.Xml, shape: office_files.NodeId) fails { office_files.Error } {
+    if !w.changes_shape() { return }
+    let form = needed_form(tree, shape)?
+    let own = prefix_of(tree.full_name(form))
+    let prefix = if own.is_empty() { "p14" } else { own }
+    // The format fixes the order: trim, fade, then bookmarks.
+    if !w.trim.is_empty() {
+        let e = tree.ensure_after(form, "$prefix:trim", [])
+        set_ends(mut tree, form, e, "st", "end", w.trim)
+    }
+    if !w.fade.is_empty() {
+        let e = tree.ensure_after(form, "$prefix:fade", ["trim"])
+        set_ends(mut tree, form, e, "in", "out", w.fade)
+    }
+    let .Some(bookmarks) = w.bookmarks else { return }
+    tree.remove_all(form, ["bmkLst"])
+    if bookmarks.is_empty() { return }
+    let list = tree.element("$prefix:bmkLst")
+    for mark in bookmarks {
+        let e = tree.element("$prefix:bmk")
+        tree.set_attr(e, "name", mark.name)
+        tree.set_attr(e, "time", thousandths(mark.at))
+        tree.append(list, e)
+    }
+    tree.insert_after_tags(form, list, ["trim", "fade"])
+}
+
+fn set_ends(mut tree: office_files.Xml, form: office_files.NodeId, e: office_files.NodeId, first: str, last: str, to: NewEnds) {
+    set_end(mut tree, e, first, to.start)
+    set_end(mut tree, e, last, to.end)
+    if tree.attrs(e).is_empty() { tree.detach(e) }
+}
+
+fn set_end(mut tree: office_files.Xml, e: office_files.NodeId, name: str, to: Option<f64>) {
+    let .Some(seconds) = to else { return }
+    if seconds > 0.0 { tree.set_attr(e, name, thousandths(seconds)) } else { tree.remove_attr(e, name) }
+}
+
+/// Whether the shape says what is cut off and has a place for bookmarks.
+pub fn has_new_form(shape: slide_files.Element) -> bool { new_form(shape).is_some() }
+
+/// The file of a new video or sound, by the relationships of its slide.
+@derive(Eq, Show)
+pub struct NewSource {
+    pub is_video: bool,
+    /// The relationship that older programs use.
+    pub link: str,
+    /// The one that leads to the media, and whether that is outside of the presentation.
+    pub media: str,
+    pub is_outside: bool = false,
+}
+
+fn place_for_media(tree: office_files.Xml, shape: office_files.NodeId) -> office_files.NodeId fails { office_files.Error } {
+    let own = slide_properties(slide_files.Element { tree, id: shape }) ?? fail bad("This shape can't hold media.")
+    own.id
+}
+
+/// Makes a picture a video or sound.
+pub fn NewSource.mark(s: NewSource, mut tree: office_files.Xml, shape: office_files.NodeId) fails { office_files.Error } {
+    let properties = place_for_media(tree, shape)?
+    let source = tree.fragment("<a:${if s.is_video { "videoFile" } else { "audioFile" }} r:link=\"${escaped(s.link)}\"/>")?
+    tree.insert_after_tags(properties, source, ["ph"])
+    s.add_new_form(mut tree, shape)?
+}
+
+/// Adds the newer form, with its link to the file.
+pub fn NewSource.add_new_form(s: NewSource, mut tree: office_files.Xml, shape: office_files.NodeId) fails { office_files.Error } {
+    let properties = place_for_media(tree, shape)?
+    let way = if s.is_outside { "link" } else { "embed" }
+    let ext = tree.fragment("<p:ext uri=\"$MEDIA_EXT\"><p14:media xmlns:p14=\"$P14\" r:$way=\"${escaped(s.media)}\"/></p:ext>")?
+    let list = tree.ensure_after(properties, "p:extLst", ["ph", "videoFile", "audioFile", "quickTimeFile", "wavAudioFile", "audioCd", "custDataLst"])
+    tree.append(list, ext)
+}

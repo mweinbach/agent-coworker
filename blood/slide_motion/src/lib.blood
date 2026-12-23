@@ -1,5 +1,31 @@
 /// `slide_motion`: effects, transitions, sounds and films of a presentation: what they do to a shape at any time, and how they are written.
 ///
+/// - [[Motion.of]] reads all that moves or sounds on a slide, with what its layout and master bring along.
+///   [[Motion.json]] tells it to people and agents.
+/// - [[Timeline]] has the effects of a slide in steps, and what waits for a click on a shape or a place in a film.
+///   [[Effect.known]] names an effect as PowerPoint does.
+/// - [[Playing]] is how far a slide has been played. A show makes [[Cues]] once and a [[Cast]] for each shape, paragraph
+///   or letter that it draws, and asks [[Playing.pose_into]] for its [[Pose]] in every frame. A frame of 500 effects takes
+///   about 20 microseconds and no new memory.
+/// - [[Spots]] tells which letters and words of a text move apart.
+/// - [[effect_kinds]] are the effects that can be added. [[new_effect]] makes one from a [[Wish]], [[Timeline.entries]] and
+///   [[put_entries]] take a sequence apart and put it back. What isn't understood in it stays.
+/// - [[Transition.read]] and [[NewTransition]] are how a slide comes in, and [[Shade]] what that looks like.
+/// - [[read_media]], [[MediaWish]] and [[NewCaptions]] are for sounds and films, [[probe]] looks into their files, and
+///   [[captions]] reads what is said in them.
+///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - Numbers are `f64`. Rust has `f32`. One beyond its range is no number: a formula with it has no value, as in Rust, and
+///   anywhere else it is ignored.
+/// - There are limits on what a file can ask for: 2000 effects, 20 properties in one change, what all effects of a slide
+///   remember together, and sizes below a billion. Layouts and masters keep the first 2000 effects. Rust drops all of them.
+/// - Formulas and paths have only the white space of ASCII between their parts. A written path has no `-0`.
+/// - Colors that are added to each other stay between black and white.
+/// - A cause without steps starts nothing. Rust divides by zero.
+/// - Settings of a transition can be changed without losing its extensions, and also when the name of its kind is declared
+///   around it, as PowerPoint does. When a transition can't be written, the slide stays as it was.
+/// - A slide moves on by itself after a day at most, and an effect takes a day at most.
+/// - White space between the children of a slide stays when timing is added.
+/// - [[bring_media]] keeps the order of the file. In Rust it is random.
+/// - A line of captions ends after about 2000 bytes.
 namespace slide_motion

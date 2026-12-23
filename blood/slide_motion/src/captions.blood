@@ -1,0 +1,173 @@
+namespace slide_motion
+
+/// Tracks of one video or sound, and lines in one of them.
+const MAX_TRACKS: u64 = 50
+const MAX_CAPTIONS: u64 = 20000
+/// Bytes of text that are shown together.
+const MAX_CAPTION_TEXT: u64 = 2000
+const MAX_CAPTION_FILE: u64 = 4194304
+/// The extension of media that lists its captions.
+const TRACKS_EXT: str = "{3AFAAA56-56D3-431D-BCD4-E75A35582382}"
+const P173: str = "http://schemas.microsoft.com/office/powerpoint/2017/3/main"
+
+/// The captions in one language: a WebVTT file inside the presentation.
+@derive(Eq, Show)
+pub struct CaptionTrack {
+    pub label: str,
+    /// Such as "en-US". It can be missing.
+    pub language: str,
+    pub file: MediaFile,
+}
+
+/// Words that are shown for a while. Times are seconds of the file.
+@derive(Eq, Show)
+pub struct Caption { pub from: f64, pub to: f64, pub text: str = "" }
+
+struct CaptionTracks { all: Vec<CaptionTrack> = [], on_slide: bool = false }
+
+fn tracks_info(media: slide_files.Element) -> Option<slide_files.Element> {
+    let next = media.child("extLst")?.first()
+    while next is .Some(ext) {
+        if ext.child("tracksInfo") is .Some(own) { return .Some(own) }
+        next = ext.next()
+    }
+    .None
+}
+
+/// The tracks that `p14:media` lists, and whether they go below the slide instead of the video.
+fn caption_tracks(files: Files, media: slide_files.Element) -> CaptionTracks {
+    let out = CaptionTracks {}
+    let .Some(info) = tracks_info(media) else { return out }
+    out.on_slide = info.attr_is("displayLoc", "slide")
+    let .Some(list) = info.child("trackLst") else { return out }
+    let next = list.first()
+    while next is .Some(track) {
+        if out.all.len() >= MAX_TRACKS { break }
+        next = track.next()
+        if track.is("track") { out.all.push(CaptionTrack { label: track.attr("label") ?? "", language: track.attr("lang") ?? "", file: files.find(links_in(track)) }) }
+    }
+    out
+}
+
+/// What to do with the captions of a video or sound.
+@derive(Eq, Show)
+pub enum NewCaptions {
+    Remove
+    /// Takes the place of a track with the same label. `link` is the relationship of the slide that leads to the file.
+    Add { link: str, id: str, label: str, language: Option<str> }
+}
+
+/// Changes the list of captions of a shape.
+pub fn NewCaptions.write(n: NewCaptions, mut tree: office_files.Xml, shape: office_files.NodeId) fails { office_files.Error } {
+    let form = needed_form(tree, shape)?
+    let .Add { link, id, label, language } = n else {
+        let .Some(list) = tree.child(form, "extLst") else { return }
+        for ext in tree.elements(list) { if tree.child(ext, "tracksInfo").is_some() { tree.detach(ext) } }
+        if tree.first_element(list).is_none() { tree.detach(list) }
+        return
+    }
+    let list = tree.ensure_after(form, "p14:extLst", ["trim", "fade", "bmkLst"])
+    if tracks_info(slide_files.Element { tree, id: form }).is_none() {
+        let ext = tree.fragment("<p:ext uri=\"$TRACKS_EXT\"><p173:tracksInfo xmlns:p173=\"$P173\" displayLoc=\"media\"><p173:trackLst/></p173:tracksInfo></p:ext>")?
+        tree.append(list, ext)
+    }
+    let info = tracks_info(slide_files.Element { tree, id: form }) ?? fail bad("The captions of this video or sound have an unusual form.")
+    let place = info.id
+    let tracks = tree.child(place, "trackLst") ?? fail bad("The captions of this video or sound have an unusual form.")
+    for track in tree.elements(tracks) { if tree.attr_is(track, "label", label) { tree.detach(track) } }
+    let own = prefix_of(tree.full_name(tracks))
+    let track = tree.element("${if own.is_empty() { "p173" } else { own }}:track")
+    tree.set_attr(track, "id", id)
+    tree.set_attr(track, "label", label)
+    if language is .Some(name) { tree.set_attr(track, "lang", name) }
+    tree.set_attr(track, "r:embed", link)
+    tree.append(tracks, track)
+}
+
+/// Seconds from "01:02:03.456" or "02:03.456".
+fn clock_seconds(raw: str) -> Option<f64> {
+    let out: f64 = 0.0
+    let count: u64 = 0
+    let from: u64 = 0
+    while from <= raw.len() {
+        let to = raw.find_byte_from(from) { b => b == ':' } ?? raw.len()
+        let part: view str = raw[from..to]
+        for i in 0..part.len() { if !std.text.is_ascii_digit(part.byte(i)) && part.byte(i) != '.' { return .None } }
+        count += 1
+        if count > 3 { return .None }
+        out = out * 60.0 + office_files.number_of(part)?
+        from = to + 1
+    }
+    if count >= 2 && out <= MAX_SECONDS { .Some(out) } else { .None }
+}
+
+/// A name for a letter in WebVTT, and that letter.
+const LETTER_NAMES: [(str, str); 6] = [("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&nbsp;", "\u{a0}"), ("&lrm;", "\u{200e}"), ("&rlm;", "\u{200f}")]
+
+/// Adds the words of a line without their marks for speakers, fonts, and times.
+fn push_words(mut out: str, line: str) {
+    let is_mark = false
+    let at: u64 = 0
+    while at < line.len() && out.len() < MAX_CAPTION_TEXT {
+        let b = line.byte(at)
+        if b == '<' { is_mark = true; at += 1; continue }
+        if b == '>' && is_mark { is_mark = false; at += 1; continue }
+        if b == '&' {
+            let rest: view str = line[at..]
+            let read: u64 = 0
+            for (name, letter) in LETTER_NAMES {
+                if !rest.starts_with(name) { continue }
+                read = name.len()
+                if !is_mark { out.push(letter) }
+                break
+            }
+            if read > 0 { at += read; continue }
+        }
+        // Up to the next byte that could mean something.
+        let end = line.find_byte_from(at + 1) { next => next == '<' || next == '>' || next == '&' } ?? line.len()
+        if !is_mark { out.push(line[at..line.floor_char_boundary(std.num.min(end, at + MAX_CAPTION_TEXT))]) }
+        at = end
+    }
+}
+
+/// Goes through a WebVTT file line by line.
+struct CaptionReader { all: Vec<Caption> = [], is_open: bool = false }
+
+fn CaptionReader.line(mut r: CaptionReader, line: str) {
+    if line.trim_view().is_empty() { r.is_open = false; return }
+    let arrow = line.find("-->") catch { NotFound => line.len() }
+    if arrow < line.len() {
+        r.is_open = false
+        // Settings, such as its place, come after the second time.
+        let rest: view str = line[arrow + 3..].trim_start_view()
+        let end = rest.find_byte_from(0) { b => b == ' ' || b == '\t' } ?? rest.len()
+        let .Some(from) = clock_seconds(line[..arrow].trim_view()) else { return }
+        let .Some(to) = clock_seconds(rest[..end].trim_view()) else { return }
+        if to > from { r.all.push(Caption { from, to }); r.is_open = true }
+        return
+    }
+    if !r.is_open { return }
+    let last = r.all.len() - 1
+    if r.all[last].text.len() >= MAX_CAPTION_TEXT { return }
+    if !r.all[last].text.is_empty() { r.all[last].text.push("\n") }
+    push_words(mut r.all[last].text, line)
+}
+
+/// Reads a WebVTT file. Lines it does not understand are left out.
+pub fn captions(bytes: [u8]) -> Vec<Caption> {
+    let whole = std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len(), MAX_CAPTION_FILE)])
+    let from: u64 = 0
+    while whole[from..].starts_with("\u{feff}") { from += 3 }
+    if !whole[from..].starts_with("WEBVTT") { return [] }
+    let r = CaptionReader {}
+    while from < whole.len() && r.all.len() <= MAX_CAPTIONS {
+        let end = whole.find_byte_from(from) { b => b == '\n' } ?? whole.len()
+        let stop = if end > from && whole.byte(end - 1) == '\r' { end - 1 } else { end }
+        r.line(whole[from..stop])
+        from = end + 1
+    }
+    let out: Vec<Caption> = []
+    for own in r.all { if out.len() < MAX_CAPTIONS && !own.text.trim_view().is_empty() { out.push(own.clone()) } }
+    out.sort_by { a, b => order_of(a.from, b.from) }
+    out
+}

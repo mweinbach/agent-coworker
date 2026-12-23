@@ -1,0 +1,71 @@
+namespace slide_motion
+
+/// Where the effects of [[Crowd.of]] are.
+@derive(Copy, Eq)
+enum Gathering {
+    /// Each has a shape of its own.
+    Apart,
+    OneShape,
+}
+
+/// A slide on which 500 effects play at the same time: all kinds in turn.
+struct Crowd { timeline: Timeline, playing: Playing, casts: Vec<Cast>, poses: Vec<Pose> }
+
+fn Crowd.of(gathering: Gathering) -> Crowd fails { office_files.Error } {
+    let tree = slide_tree(small_slide(""))?
+    let kinds = effect_kinds()
+    let entries: Vec<Entry> = []
+    for i in 0u64..500 {
+        let kind: view EffectKind = kinds[i % kinds.len()]
+        let wish = wish_for(kind.name, .Some(kind.class))
+        let shape = if gathering == .Apart { "s$i" } else { "4" }
+        let node = new_effect(mut tree, wish, shape, .Whole, .Some(0))?
+        entries.push(Entry { start: if i == 0 { .Click } else { .With }, delay: 0.0, length: wish.seconds, node })
+    }
+    put_entries(mut tree, .None, entries)?
+
+    let timeline = timeline_in(tree)
+    let cues = Cues.of(timeline)
+    let playing = Playing.new()
+    let _ = playing.next(timeline, 0.0)
+    let casts: Vec<Cast> = []
+    let poses: Vec<Pose> = []
+    for i in 0u64..(if gathering == .Apart { 500 } else { 1 }) {
+        casts.push(cues.part(timeline, if gathering == .Apart { "s$i" } else { "4" }, .Whole))
+        poses.push(Pose {})
+    }
+    Crowd { timeline, playing, casts, poses }
+}
+
+/// Works out every pose, as a show does for each frame.
+fn Crowd.frame(mut c: Crowd, now: f64) {
+    for i in 0..c.casts.len() { c.playing.pose_into(c.timeline, c.casts[i], BASE, now, mut c.poses[i]) }
+}
+
+test "a frame of 500 effects takes no new memory" {
+    for gathering in [Gathering.Apart, .OneShape] {
+        let c = Crowd.of(gathering)?
+        assert c.timeline.effects().len() == 500
+        // The first round finds out how much room each pose needs.
+        for i in 0u64..240 { c.frame(i.to_f64() / 60.0) }
+        let before = std.perf.heap_allocs()
+        for i in 0u64..240 { c.frame(i.to_f64() / 60.0) }
+        assert std.perf.heap_allocs() == before
+    }
+}
+
+fn frames(mut b: std.perf.Bencher, gathering: Gathering) -> u64 {
+    let c = Crowd.of(gathering) catch { office_files.Error { .. } => return 0 }
+    let count: u64 = 0
+    while b.step() {
+        c.frame((count % 240).to_f64() / 60.0)
+        count += 1
+    }
+    count
+}
+
+/// A frame of 500 shapes with an effect each.
+pub fn bench_frame_of_500_shapes(mut b: std.perf.Bencher) -> u64 { frames(mut b, .Apart) }
+
+/// A frame of one shape with 500 effects.
+pub fn bench_frame_of_one_shape(mut b: std.perf.Bencher) -> u64 { frames(mut b, .OneShape) }

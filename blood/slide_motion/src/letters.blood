@@ -1,0 +1,123 @@
+namespace slide_motion
+
+/// Where a piece of text is in all of its shape's text.
+@derive(Copy, Eq, Show)
+pub struct Spot {
+    /// The number of its first letter and of its word, without spaces.
+    pub letter: u64 = 0,
+    pub word: u64 = 0,
+    /// Its characters from the first to the last. A new paragraph counts as one.
+    pub from: u64 = 0,
+    pub to: u64 = 0,
+}
+
+/// A character of a text with its place.
+@derive(Copy, Eq, Show)
+pub struct Lettered { pub letter: u32, pub spot: Spot }
+
+/// The places of all characters of a text by paragraph. They are worked out again when they are needed, as a text can be long.
+@derive(Eq)
+pub struct Spots {
+    priv paragraphs: Vec<SpotText>,
+    /// The paragraphs that have a letter.
+    priv full: Vec<u64>,
+}
+
+@derive(Eq)
+struct SpotText { text: str, start: Spot, first: Spot = Spot {}, last: Spot = Spot {} }
+
+/// Goes on from one character to the next.
+@derive(Copy)
+struct SpotCounter { next: Spot, in_word: bool = false }
+
+fn SpotCounter.take(mut c: SpotCounter, letter: u32) -> Spot {
+    let is_space = std.text.is_whitespace(std.text.Char(letter))
+    if is_space && c.in_word { c.next.word += 1 }
+    c.in_word = !is_space
+    let own = c.next
+    if !is_space { c.next.letter += 1 }
+    c.next.from += 1
+    c.next.to += 1
+    own
+}
+
+/// The places in a text with these paragraphs.
+pub fn Spots.of(move paragraphs: Vec<str>) -> Spots {
+    let out = Spots { paragraphs: Vec.with_capacity(paragraphs.len()), full: [] }
+    let counter = SpotCounter { next: Spot {} }
+    for text in move paragraphs {
+        let start = counter.next
+        let first: Option<Spot> = .None
+        let last = start
+        for c in text.chars() {
+            let own = counter.take(c)
+            if !counter.in_word { continue }
+            if first.is_none() { first = .Some(own) }
+            last = own
+        }
+        if counter.in_word { counter.next.word += 1 }
+        counter.in_word = false
+        counter.next.from += 1
+        counter.next.to += 1
+        if first.is_some() { out.full.push(out.paragraphs.len()) }
+        out.paragraphs.push(SpotText { text: move text, start, first: first ?? start, last })
+    }
+    out
+}
+
+/// The first and last letter of a text, or of some of its paragraphs.
+@derive(Copy, Eq, Show)
+pub struct SpotEnds { pub first: Spot, pub last: Spot }
+
+/// The ends of the paragraphs `from` to `to`, or nothing when they have no letters.
+pub fn Spots.ends(s: Spots, from: u64, to: u64) -> Option<SpotEnds> {
+    // The first full paragraph from there on, and the first after them.
+    let first = s.full_from(from)
+    let after = if to == std.u64.MAX { s.full.len() } else { s.full_from(to + 1) }
+    if first >= after { return .None }
+    .Some(SpotEnds { first: s.paragraphs[s.full[first]].first, last: s.paragraphs[s.full[after - 1]].last })
+}
+
+/// How many full paragraphs are before a number.
+fn Spots.full_from(s: Spots, number: u64) -> u64 {
+    let low: u64 = 0
+    let high = s.full.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if s.full[middle] < number { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The number of paragraphs.
+pub fn Spots.len(s: Spots) -> u64 { s.paragraphs.len() }
+
+/// The characters of a paragraph with their places. There are none after the last.
+pub fn Spots.paragraph(s: Spots, number: u64) -> Vec<Lettered> {
+    let .Some(own) = s.paragraphs.get_view(number) else { return [] }
+    let counter = SpotCounter { next: own.start }
+    let out: Vec<Lettered> = Vec.with_capacity(own.text.len())
+    for letter in own.text.chars() { out.push(Lettered { letter, spot: counter.take(letter) }) }
+    out
+}
+
+test "letters and words are counted through all paragraphs" {
+    let spots = Spots.of(["One  two", "", " \u{e9}t\u{e9} ", "end"])
+    assert spots.len() == 4
+    let first = spots.paragraph(0)
+    assert first.len() == 8
+    assert first[0].spot == Spot { letter: 0, word: 0, from: 0, to: 0 }
+    assert first[5].spot == Spot { letter: 3, word: 1, from: 5, to: 5 }
+    let third = spots.paragraph(2)
+    // Both ends of a paragraph count as a character.
+    assert third[1] == Lettered { letter: 0xe9, spot: Spot { letter: 6, word: 2, from: 11, to: 11 } }
+    assert spots.paragraph(3)[2].spot == Spot { letter: 11, word: 3, from: 18, to: 18 }
+    assert spots.paragraph(4).is_empty()
+
+    let .Some(all) = spots.ends(0, std.u64.MAX) else { assert false; return }
+    assert all.first.letter == 0 && all.last.letter == 11 && all.last.word == 3
+    let .Some(middle) = spots.ends(1, 2) else { assert false; return }
+    assert middle.first.letter == 6 && middle.last.letter == 8 && middle.first.word == middle.last.word
+    assert spots.ends(1, 1) == .None && spots.ends(4, 9) == .None && spots.ends(3, 0) == .None
+    assert Spots.of([]).ends(0, std.u64.MAX) == .None
+}

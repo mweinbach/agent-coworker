@@ -2764,6 +2764,9 @@ impl ProviderTransport for AntigravityAcpTransport {
     }
 }
 
+#[cfg(all(test, unix))]
+mod blood_interop_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

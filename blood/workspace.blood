@@ -22,6 +22,7 @@ Workspace {
         "agent_program",
         "agent_releases",
         "agent_runtimes",
+        "antigravity_acp",
         "providers",
         "live_turn",
         "windows_check",

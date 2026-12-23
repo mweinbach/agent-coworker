@@ -10,7 +10,7 @@ priv fn sh(script: str) -> Launch needs { std.sys.Fs } fails { std.Malformed } {
 priv const WAIT_NS: u64 = 5_000_000_000
 
 /// All that a script prints, until it ends.
-priv fn lines_of(script: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { inference.CallError, std.Malformed } {
+priv fn lines_of(script: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { inference.CallError, std.Malformed } {
     let p = Program.start(sh(script)?)?
     defer p.close()
     let out: Vec<str> = []
@@ -176,6 +176,44 @@ test "what others put into the outbox" {
             if heard is .Some(_) { break }
         }
         assert heard is .Some(.Notice { method, .. }) && method == "session/cancel"
+    }
+}
+
+test "a program in a cancelled scope gets to finish" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("cancelled")?
+        defer dir.close_quiet()
+        let file = dir.join("heard")?
+        let script = "read line; echo \"$$line\" >'${file}'; cat; sleep 0.2; echo end >>'${file}'"
+        let peer = Peer { program: Program.start(sh(script)?)?, versioned: false }
+        let outbox = Outbox.new(false)
+        defer outbox.close()
+        outbox.tell("session/cancel", .Null)
+        scope {
+            std.tasks.scope_token().cancel()
+            assert (try peer.next(outbox)) is .Err(_)
+            outbox.tell("session/cancel", .Null)
+            peer.say_last(outbox)
+            peer.close()
+        }
+        assert std.sys.Fs.read_text(file)? == "{\"method\":\"session/cancel\",\"params\":null}\nend\n"
+    }
+}
+
+test "the last words don't wait for a program that doesn't read" {
+    if no_shell() { return }
+    provide { std.sys.Host } {
+        let peer = Peer { program: Program.start(sh("sleep 60")?)?, versioned: false }
+        let outbox = Outbox.new(false)
+        defer outbox.close()
+        let long = "x"
+        for _ in 0..20 { long = "${long}${long}" }
+        outbox.tell(long, .Null)
+        let before = std.sys.Clock.now()
+        peer.say_last(outbox)
+        peer.close()
+        assert std.sys.Clock.now() - before < 3_000_000_000
     }
 }
 

@@ -37,8 +37,13 @@ fn take_event<R: inference.AnswerReader>(mut answer: R, data: str, mut gate: inf
 fn finish_answer<R: inference.AnswerReader>(mut answer: R, mut gate: inference.Gate) -> inference.StepResult
     needs { inference.StreamOutput, std.sys.Clock, std.sys.Random } fails { inference.CallError } {
     let found: Vec<inference.StreamEvent> = []
-    let id = std.Uuid.v4() catch { std.os.Errno { .. } => fail inference.CallError { message: "The system has no random numbers for a message id." } }
-    let result = R.finish(mut answer, "msg-${id.text()}", config_core.iso_millis(std.sys.Clock.wall()), mut found)?
+    let result = R.finish(mut answer, message_id()?, config_core.iso_millis(std.sys.Clock.wall()), mut found)?
     for e in found { gate.send(e) }
     result
+}
+
+/// A new id for a message.
+fn message_id() -> str needs { std.sys.Random } fails { inference.CallError } {
+    let id = std.Uuid.v4() catch { std.os.Errno { .. } => fail inference.CallError { message: "The system has no random numbers for a message id." } }
+    "msg-${id.text()}"
 }

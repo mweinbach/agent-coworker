@@ -28,7 +28,7 @@ pub fn Peer.start(launch: Launch, versioned: bool) -> Peer needs { std.sys.Proce
     Peer { program: Program.start(launch)?, versioned }
 }
 
-pub fn Peer.close(move p: Peer) needs { std.sys.Process } {
+pub fn Peer.close(move p: Peer) needs { std.sys.Process, std.sys.Clock } {
     let Peer { program, .. } = move p
     program.close()
 }
@@ -81,6 +81,14 @@ pub fn Peer.flush(mut p: Peer, outbox: Outbox) fails { inference.CallError } {
     let lines: Vec<str> = []
     outbox.lines.drain(mut lines)
     for line in lines { p.program.send(line)? }
+}
+
+/// Sends what is in `outbox` before [[Peer.close]]. It works in a cancelled scope too, and doesn't wait for a program that
+/// no longer reads.
+pub fn Peer.say_last(mut p: Peer, outbox: Outbox) {
+    let lines: Vec<str> = []
+    outbox.lines.drain(mut lines)
+    p.program.send_last(lines)
 }
 
 /// The last it said about errors, for a message to the user.

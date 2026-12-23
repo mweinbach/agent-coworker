@@ -33,6 +33,7 @@
 /// - Only a version is remembered, not that a program had none to say. It may have been slow to start.
 /// - A home for a program that can't be created is an error. Rust starts the program anyway.
 /// - Antigravity's settings are replaced in one step.
+/// - Antigravity isn't told to use Google Cloud's login if there is a key.
 /// - What went wrong while an installed program could still be used is in [[Ready.warning]], not in the log.
 namespace agent_runtimes
 

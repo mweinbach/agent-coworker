@@ -1,0 +1,170 @@
+/// What is different from Rust on purpose, so that the saved cases don't have it.
+namespace antigravity_acp
+
+priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+/// The events for `updates` in short, and then the text of the message.
+priv fn told(updates: Vec<str>) -> Vec<str> fails { std.json.Bad } {
+    let u = Updates.new("t1", "s1")
+    let events: Vec<inference.StreamEvent> = []
+    for text in updates { u.add(loose.object([("sessionId", loose.text("s1")), ("update", json(text)?)]), { name => cowork(name) }, mut events) }
+    let (message, _) = u.finish(json("{}")?, "m", "2026-12-01T00:00:00Z", "pro", mut events)
+    let out = [short(e) for e in events]
+    for b in message.content { if b is .Text { text, .. } { out.push("all ${text}") } }
+    out
+}
+
+priv fn short(e: inference.StreamEvent) -> str {
+    match e {
+        .TextStart { block_index, .. } => "text ${block_index}"
+        .TextDelta { delta, .. } => "+${delta}"
+        .TextEnd { text, .. } => "end ${text}"
+        .ToolCallStart { name, .. } => "start ${name}"
+        .ToolCallEnd { name, arguments, .. } => "input ${name} ${config_core.object_value(arguments ?? Map.new()).encode()}"
+        .ToolResult { name, result, is_error, .. } => "result ${name} ${result.encode()} ${is_error}"
+        _ => "other"
+    }
+}
+
+priv fn cowork(name: str) -> Option<str> { if name == "mcp__cowork__todoWrite" { .Some("todoWrite") } else { .None } }
+
+/// A piece of the message `id`. `text` is as in JSON.
+priv fn piece(id: str, text: str) -> str { "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"$id\",\"content\":{\"type\":\"text\",\"text\":\"$text\"}}" }
+
+test "each message has a text of its own" {
+    let parts = told([piece("a", "One"), piece("a", " more"), piece("b", "Two")])?
+    assert parts == ["text 0", "+One", "+ more", "end One more", "text 1", "+Two", "end Two", "all One more\n\nTwo"]
+    // The second one brings its own line breaks.
+    let spaced = told([piece("a", "One"), piece("b", "\\n\\nTwo")])?
+    assert spaced.pop()? == "all One\n\nTwo"
+}
+
+test "a title doesn't rename a tool" {
+    let named = r#"{"sessionUpdate":"tool_call","toolCallId":"c","name":"run_command","title":"Run it","rawInput":{"a":1}}"#
+    let done = r#"{"sessionUpdate":"tool_call_update","toolCallId":"c","title":"Ran it","status":"completed","rawOutput":{},"content":[1]}"#
+    // The empty `rawOutput` isn't the result either.
+    assert told([named, done.clone()])? == ["start run_command", "input run_command {\"a\":1}", "result run_command [1] false"]
+    let untitled = r#"{"sessionUpdate":"tool_call","toolCallId":"c","title":"Run it"}"#
+    assert told([untitled, done])? == ["start Run it", "input Ran it {}", "result Ran it [1] false"]
+}
+
+test "a cancelled tool has failed" {
+    assert told([r#"{"sessionUpdate":"tool_call","toolCallId":"c","name":"grep","status":"cancelled"}"#])? == ["start grep", "input grep {}", "result grep null true"]
+    assert ended_call(json(r#"{"update":{"sessionUpdate":"tool_call_update","toolCallId":" c ","status":"cancelled"}}"#)?) == .Some("c")
+    assert ended_call(json(r#"{"update":{"sessionUpdate":"tool_call_update","toolCallId":"c","status":"in_progress"}}"#)?) == .None
+    assert ended_call(json(r#"{"update":{"sessionUpdate":"plan","toolCallId":"c","status":"completed"}}"#)?) == .None
+}
+
+/// As version 1.6.3 of `agy` sends it.
+priv const WRAPPED: str = r#"{"sessionUpdate":"tool_call","toolCallId":"c","name":"call_mcp_tool","kind":"execute","title":"todoWrite","rawInput":{"ServerName":"cowork","ToolName":"todoWrite","Arguments":{"a":1}}}"#
+
+test "tools in Antigravity's wrapper" {
+    let done = r#"{"sessionUpdate":"tool_call_update","toolCallId":"c","status":"completed","rawOutput":"ok"}"#
+    assert told([WRAPPED.clone(), done])? == ["start todoWrite", "input todoWrite {\"a\":1}", "result todoWrite \"ok\" false"]
+    let other = WRAPPED.replace("\"cowork\"", "\"files\"")
+    assert told([other.clone()])?.get(0)? == "start mcp__files__todoWrite"
+
+    let ours = Question.of(loose.object([("toolCall", json(WRAPPED)?)]), .None)
+    assert ours.our_tool({ name => cowork(name) }) == .Some("todoWrite")
+    // A tool of another server isn't a shell command either.
+    let theirs = Question.of(loose.object([("toolCall", json(other)?)]), .None)
+    assert theirs.our_tool({ name => cowork(name) }) == .None
+    assert theirs.like() == ["mcpCall"]
+    assert loose.value_at(theirs.params, "toolCall") is .Some(call) && loose.value_at(call, "kind").is_none()
+    assert !theirs.is_open(false, .Some(["bash", "todoWrite"]))
+    // Without the names in the input it stays what it says it is.
+    let bare = Question.of(json(r#"{"toolCall":{"toolCallId":"c","name":"call_mcp_tool","kind":"execute","rawInput":{"ToolName":"todoWrite"}}}"#)?, .None)
+    assert bare.our_tool({ name => cowork(name) }) == .None && bare.like() == ["bash"]
+}
+
+test "a request that names only the call" {
+    let u = Updates.new("t1", "s1")
+    let events: Vec<inference.StreamEvent> = []
+    u.add(json(r#"{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"c","name":"run_command","kind":"execute","rawInput":{"command":"ls"}}}"#)?, { name => cowork(name) }, mut events)
+    let asked = json(r#"{"sessionId":"s1","toolCall":{"toolCallId":"c"},"options":[]}"#)?
+    let q = Question.of(asked, u.about("c"))
+    assert q.like() == ["bash"]
+    assert !q.is_open(false, .Some(["read"]))
+    assert at(q.params, ["toolCall", "rawInput", "command"]) == .Some(loose.text("ls"))
+    // What the request says itself counts more.
+    let own = Question.of(json(r#"{"toolCall":{"toolCallId":"c","name":"view_file","kind":"read"}}"#)?, u.about("c"))
+    assert own.like() == ["read"]
+    assert u.about("d").is_none()
+}
+
+priv const SESSION: str = r#"{"configOptions":[
+    {"id":"m","category":"model","currentValue":"flash","options":[{"value":"flash"},{"value":"Pro"}]},
+    {"id":"t","category":"thought_level","currentValue":"high","options":[{"value":"low"},{"value":"high"}]},
+    {"id":"mode","category":"mode","currentValue":"accept-edits","options":[{"value":"default"},{"value":"accept-edits"}]}]}"#
+
+priv fn params(c: Option<Change>) -> str { if c is .Some(x) { "${x.method} ${x.params.encode()}" } else { "nothing" } }
+
+test "choosing a model and how much it thinks" {
+    let c = Choices.of(json(SESSION)?)
+    assert c.model_for("pro") == "Pro"
+    // It has no such model, so it keeps the one it has.
+    assert c.model_for("other") == "flash" && c.model_for(" ") == "flash"
+    assert params(c.choose_model("s", "flash")) == "nothing"
+    assert params(c.choose_model("s", "Pro")) == "session/set_config_option {\"sessionId\":\"s\",\"configId\":\"m\",\"value\":\"Pro\"}"
+    assert params(c.choose_effort("s", "low")) == "session/set_config_option {\"sessionId\":\"s\",\"configId\":\"t\",\"value\":\"low\"}"
+    for level in ["high", "max", "none"] { assert params(c.choose_effort("s", level)) == "nothing" }
+    // Another model has other levels.
+    c.update(json(r#"{"configOptions":[{"id":"t","category":"thought_level","currentValue":"high","options":[{"value":"none"}]}]}"#)?)
+    assert params(c.choose_effort("s", "none")) == "session/set_config_option {\"sessionId\":\"s\",\"configId\":\"t\",\"value\":\"none\"}"
+    c.update(json("{}")?)
+    assert params(c.choose_effort("s", "none")) != "nothing"
+
+    let old = Choices.of(json(r#"{"models":{"currentModelId":"a","availableModels":[{"modelId":"b"},{"modelId":"a"}]}}"#)?)
+    assert old.model_for("c") == "a" && params(old.choose_model("s", "a")) == "nothing"
+    assert params(old.choose_model("s", "b")) == "session/set_model {\"sessionId\":\"s\",\"modelId\":\"b\"}"
+}
+
+test "Antigravity has to ask" {
+    let c = Choices.of(json(SESSION)?)
+    assert params(c.choose_mode("s")?) == "session/set_config_option {\"sessionId\":\"s\",\"configId\":\"mode\",\"value\":\"default\"}"
+    assert params(Choices.of(json(SESSION.replace("\"accept-edits\",\"options\"", "\"default\",\"options\""))?).choose_mode("s")?) == "nothing"
+    assert params(Choices.of(json("{}")?).choose_mode("s")?) == "nothing"
+    let never = "Antigravity is in its mode `yolo` and has none in which it asks Cowork for permission."
+    let old = r#"{"modes":{"currentModeId":"yolo","availableModes":[{"id":"yolo"},{"id":"default"}]}}"#
+    assert params(Choices.of(json(old)?).choose_mode("s")?) == "session/set_mode {\"sessionId\":\"s\",\"modeId\":\"default\"}"
+    for session in [old.replace(",{\"id\":\"default\"}", ""), r#"{"configOptions":[{"id":"mode","currentValue":"yolo","options":[{"value":"yolo"}]}]}"#] {
+        assert (try Choices.of(json(session)?).choose_mode("s")) is .Err(e) && e.message == never
+    }
+}
+
+test "tokens from the cache" {
+    // As `agy` sends it for a prompt of 100.
+    let u = usage_in(json(r#"{"usage":{"inputTokens":60,"cachedReadTokens":40,"outputTokens":12,"totalTokens":112}}"#)?) ?? { fail NotFound {} }
+    assert (u.prompt_tokens, u.completion_tokens, u.total_tokens, u.cached_prompt_tokens) == (100, 12, 112, .Some(40))
+    // These have them in the input already.
+    let v = usage_in(json(r#"{"usage":{"inputTokens":100,"cachedReadTokens":40,"outputTokens":12,"totalTokens":112}}"#)?) ?? { fail NotFound {} }
+    assert (v.prompt_tokens, v.total_tokens, v.cached_prompt_tokens) == (100, 112, .Some(40))
+}
+
+test "what the program can do" {
+    let none = Abilities.of(json("{}")?)?
+    assert !none.resumes && !none.takes_servers && !none.takes_images && none.logins.is_empty()
+    let all = r#"{"protocolVersion":1,"authMethods":[{"id":"oauth-personal"},{"id":"gemini-api-key"}],
+        "agentCapabilities":{"sessionCapabilities":{"resume":{}},"mcpCapabilities":{"http":true},"promptCapabilities":{"image":true}}}"#
+    let can = Abilities.of(json(all)?)?
+    assert can.resumes && can.takes_servers && can.takes_images
+    assert login_params(can, true) == .Some(json(r#"{"methodId":"gemini-api-key"}"#)?)
+    assert login_params(can, false) == .None
+    assert (try Abilities.of(json(r#"{"protocolVersion":2}"#)?)) is .Err(e)
+        && e.message == "Antigravity speaks version 2 of the Agent Client Protocol, and Cowork only version 1."
+}
+
+test "pictures that the program can't take" {
+    let picture: inference.ContentBlock = .Media { kind: .Image, source: .Base64 { mime_type: "image/png", data: "AA" } }
+    let ask = inference.Message { id: "m", role: .User, content: [.Text { text: "See" }, picture], created_at: "" }
+    assert [loose.string_at(b, "type") ?? "" for b in new_messages([ask.clone()], true)] == ["text", "image"]
+    assert [loose.string_at(b, "text") ?? "" for b in new_messages([ask.clone()], false)] == ["See", NO_IMAGE.clone()]
+    assert loose.list(whole_prompt("", [ask.clone(), ask], false)).encode().contains("User: See\\n[An image that")
+}
+
+test "a missing login" {
+    let login = "Sign in with Antigravity CLI and refresh providers, add a Gemini API key, or configure Google Cloud ADC."
+    assert explained(inference.CallError { message: "No.", code: .Some("-32000") }).message == login
+    assert explained(inference.CallError { message: "You are Not Authenticated", code: .Some("-32603") }).message == login
+    assert explained(inference.CallError { message: "No.", code: .Some("-32603") }).message == "No."
+}

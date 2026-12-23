@@ -1,0 +1,75 @@
+/// What we ask before and at the start of a turn.
+namespace antigravity_acp
+
+/// The version of the protocol.
+priv const PROTOCOL: u64 = 1
+
+/// For `initialize`. `version` is Cowork's.
+pub fn hello(version: str) -> std.json.Value {
+    let us = loose.object([("name", loose.text("agent-coworker")), ("version", loose.text(version))])
+    // We offer it no files and no terminal, so it uses its own tools and asks for permission.
+    loose.object([("protocolVersion", std.json.Value.from_u64(PROTOCOL)), ("clientInfo", us), ("clientCapabilities", loose.object([]))])
+}
+
+/// What the program can do, from its answer to [[hello]]. What it doesn't mention it can't.
+pub struct Abilities {
+    /// Go on with an earlier session.
+    pub resumes: bool,
+    /// Use tools of a server that speaks HTTP.
+    pub takes_servers: bool,
+    pub takes_images: bool,
+    /// The ways to sign in.
+    pub logins: Vec<str>,
+}
+
+pub fn Abilities.of(answer: std.json.Value) -> Abilities fails { inference.CallError } {
+    if loose.value_at(answer, "protocolVersion") is .Some(v) {
+        if v.as_u64() != .Some(PROTOCOL) { fail failed("Antigravity speaks version ${v.encode()} of the Agent Client Protocol, and Cowork only version ${PROTOCOL}.") }
+    }
+    let can = loose.value_at(answer, "agentCapabilities") ?? loose.object([])
+    Abilities {
+        resumes: at(can, ["sessionCapabilities", "resume"]).is_some(),
+        takes_servers: at(can, ["mcpCapabilities", "http"]) == .Some(loose.flag(true)),
+        takes_images: at(can, ["promptCapabilities", "image"]) == .Some(loose.flag(true)),
+        logins: [loose.text_at(m, "id") ?? "" for m in loose.items_of(loose.value_at(answer, "authMethods") ?? .Null)],
+    }
+}
+
+/// How to sign in without a person: with the key that the program has in its environment, or with Google Cloud's.
+pub fn login_params(a: Abilities, has_key: bool) -> Option<std.json.Value> {
+    let way = if has_key { "gemini-api-key" } else { "agent-platform" }
+    if config_core.one_of(way, a.logins) { .Some(loose.object([("methodId", loose.text(way))])) } else { .None }
+}
+
+/// For `session/new`, or for `session/resume` with the session to go on with.
+pub fn session_params(resumes: Option<str>, cwd: str, servers: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if resumes is .Some(session) { o.push("sessionId", loose.text(session)) }
+    o.push("cwd", loose.text(cwd))
+    o.push("mcpServers", servers)
+    o.finish()
+}
+
+pub fn session_id(answer: std.json.Value) -> str fails { inference.CallError } {
+    loose.string_at(answer, "sessionId") ?? { fail failed("Antigravity ACP session/new did not return sessionId") }
+}
+
+/// For `session/prompt`.
+pub fn prompt_params(session: str, blocks: Vec<std.json.Value>) -> std.json.Value {
+    loose.object([("sessionId", loose.text(session)), ("prompt", loose.list(blocks))])
+}
+
+/// For `session/cancel`.
+pub fn cancel_params(session: str) -> std.json.Value { loose.object([("sessionId", loose.text(session))]) }
+
+/// Whether the program refused because nobody has signed in.
+pub fn needs_login(e: inference.CallError) -> bool {
+    let said = std.text.ascii_lower_str(e.message)
+    e.code == .Some("-32000") || said.contains("authentication required") || said.contains("not authenticated")
+}
+
+/// The error to show for one that the program sent.
+pub fn explained(e: inference.CallError) -> inference.CallError {
+    if !needs_login(e) { return e.clone() }
+    failed("Sign in with Antigravity CLI and refresh providers, add a Gemini API key, or configure Google Cloud ADC.")
+}

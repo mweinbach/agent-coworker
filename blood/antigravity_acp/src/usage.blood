@@ -1,0 +1,59 @@
+/// How many tokens a turn took and what it cost.
+namespace antigravity_acp
+
+/// From an update or from the answer to the prompt. None if it says nothing about either.
+fn usage_in(v: std.json.Value) -> Option<protocol.TurnUsage> {
+    let u = loose.member(v, "usage") ?? v.clone()
+    let input = count(u, ["inputTokens", "input_tokens", "promptTokens"])
+    let output = count(u, ["outputTokens", "output_tokens", "completionTokens"])
+    // How full the context is. It's all that some updates have.
+    let used = loose.count_at(u, "used")
+    let cost = cost_in(v)
+    if input.is_none() && output.is_none() && used.is_none() && cost.is_none() { return .None }
+    let cached = count(u, ["cachedReadTokens", "cachedInputTokens", "cached_read_tokens", "cachedTokens"]) ?? 0
+    let written = count(u, ["cachedWriteTokens", "cached_write_tokens"]) ?? 0
+    let prompt = if input.is_none() && output.is_none() { used ?? 0 } else { input ?? 0 }
+    let answer = output ?? 0
+    // Our count of the prompt has the cached tokens in it. The total tells whether theirs does.
+    if count(u, ["totalTokens", "total_tokens"]) is .Some(total) { if total >= prompt + answer + cached + written { prompt += cached + written } }
+    .Some(protocol.TurnUsage {
+        prompt_tokens: prompt, completion_tokens: answer, total_tokens: prompt + answer, cached_prompt_tokens: unless_0(cached),
+        cache_write_prompt_tokens: unless_0(written), reasoning_output_tokens: unless_0(count(u, ["thoughtTokens", "reasoningTokens"]) ?? 0), estimated_cost_usd: cost,
+    })
+}
+
+/// The number at the first of `keys` that is there. One that no real count reaches is left out, so that sums can't overflow.
+priv fn count(u: std.json.Value, keys: [str]) -> Option<u64> {
+    for key in keys { if u.get_view(key) is .Some(x) { return if x.as_u64() is .Some(n) { if n < 1_000_000_000_000 { .Some(n) } else { .None } } else { .None } } }
+    .None
+}
+
+priv fn unless_0(n: u64) -> Option<u64> { if n > 0 { .Some(n) } else { .None } }
+
+/// What the session has cost so far, if that is in dollars.
+priv fn cost_in(v: std.json.Value) -> Option<f64> {
+    let .Some(cost) = either(loose.member(v, "cost"), at(v, ["usage", "cost"])) else { return .None }
+    let currency = word_at(cost, ["currency"]) ?? "USD"
+    let .Some(amount) = loose.member(cost, "amount") else { return .None }
+    let dollars = amount.as_f64() ?? -1.0
+    if is_amount(dollars) && std.text.eq_ignore_ascii_case(currency, "USD") { .Some(dollars) } else { .None }
+}
+
+fn is_amount(dollars: f64) -> bool { dollars >= 0.0 && dollars < std.f64.INFINITY }
+
+/// The newest counts, and the newest cost.
+fn merge_usage(mut all: protocol.TurnUsage, new: protocol.TurnUsage) {
+    let cost = either(new.estimated_cost_usd, all.estimated_cost_usd)
+    let counted = new.total_tokens > 0 || new.cached_prompt_tokens.is_some() || new.cache_write_prompt_tokens.is_some() || new.reasoning_output_tokens.is_some()
+    if counted { all = new.clone() }
+    all.estimated_cost_usd = cost
+}
+
+/// What this turn cost, and what the session has cost now. Antigravity counts for the whole session, so the turn is
+/// what came on top of `before`, the cost after the last turn. That is only known when the session went on.
+pub fn turn_cost(session: Option<f64>, before: Option<f64>) -> (Option<f64>, Option<f64>) {
+    let .Some(now) = session else { return (.None, before) }
+    let base = before ?? 0.0
+    // If it's less than before, the program has begun to count from zero.
+    (.Some(if now >= base { now - base } else { now }), .Some(now))
+}

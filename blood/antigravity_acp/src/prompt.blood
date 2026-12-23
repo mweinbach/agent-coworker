@@ -1,0 +1,101 @@
+/// The prompt as blocks of text and pictures.
+namespace antigravity_acp
+
+/// The prompt for a new session: the system prompt, the conversation so far as text, and the last message.
+pub fn whole_prompt(system_prompt: str, messages: [inference.Message], images: bool) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if system_prompt.trim() != "" { out.push(text_block("System instructions:\n${system_prompt.trim()}")) }
+    if messages.is_empty() { return out }
+    let last = messages.len() - 1
+    let before = History { blocks: move out, images }
+    for m in messages[0..last] { before.add(m) }
+    out = before.finish()
+    for b in new_messages(messages[last..], images) { out.push(b.clone()) }
+    out
+}
+
+/// The prompt for a session that has the rest already.
+pub fn new_messages(messages: [inference.Message], images: bool) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for m in messages {
+        for b in m.content {
+            match b {
+                .Text { text, .. } => if text != "" { out.push(text_block(text)) }
+                .Media { kind: .Image, source: .Base64 { mime_type, data }, .. } => out.push(if images { image_block(mime_type, data) } else { text_block(NO_IMAGE) })
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+priv const NO_IMAGE: str = "[An image that this version of Antigravity can't take]"
+
+priv fn text_block(text: str) -> std.json.Value { loose.object([("type", loose.text("text")), ("text", loose.text(text))]) }
+
+priv fn image_block(mime_type: str, data: str) -> std.json.Value {
+    loose.object([("type", loose.text("image")), ("mimeType", loose.text(mime_type)), ("data", loose.text(data))])
+}
+
+/// The earlier messages. They are one text, except that pictures are blocks of their own.
+priv struct History {
+    blocks: Vec<std.json.Value>,
+    images: bool,
+    /// Not in a block yet.
+    text: str = "",
+    began: bool = false,
+}
+
+priv fn History.add(mut h: History, m: inference.Message) {
+    let who = match m.role { .User => "User", .Assistant => "Assistant", .Tool => "Tool", .System | .Developer => "System" }
+    let named = false
+    // Whether there is text of this message right before.
+    let after_text = false
+    for b in m.content {
+        let piece = match b {
+            .Text { text, .. } => text.trim().clone()
+            .ToolResult { tool_name, content, is_error, .. } => {
+                let parts = loose.list([json_of(p) for p in content])
+                "[tool_result ${tool_name ?? "tool"} (error=${is_error})]: ${parts.encode()}"
+            }
+            .Media { kind: .Image, source: .Base64 { mime_type, data }, .. } => {
+                if h.images {
+                    if !named { h.speaks("${who}:") }
+                    named = true
+                    h.end_text()
+                    h.blocks.push(image_block(mime_type, data))
+                    after_text = false
+                    continue
+                }
+                NO_IMAGE.clone()
+            }
+            _ => continue
+        }
+        if piece == "" { continue }
+        if !named { h.speaks("${who}: ") } else if after_text { h.text.push("\n") }
+        named = true
+        after_text = true
+        h.text.push(piece)
+    }
+}
+
+priv fn json_of(p: inference.ToolResultPart) -> std.json.Value {
+    std.json.Value.parse(wire.encode<inference.ToolResultPart>(p)) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn History.speaks(mut h: History, who: str) {
+    if !h.began { h.text.push("Prior conversation context:\n") } else if h.text != "" { h.text.push("\n\n") }
+    h.began = true
+    h.text.push(who)
+}
+
+priv fn History.end_text(mut h: History) { if h.text != "" { h.blocks.push(text_block(std.mem.take(mut h.text))) } }
+
+priv fn History.finish(move h: History) -> Vec<std.json.Value> {
+    if h.began {
+        if h.text != "" { h.text.push("\n\n") }
+        h.text.push("Latest user message:")
+        h.end_text()
+    }
+    h.blocks
+}

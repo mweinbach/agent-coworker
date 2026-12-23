@@ -1,0 +1,132 @@
+/// The model, the thinking level and the mode of a session.
+namespace antigravity_acp
+
+/// What a session offers, and what it has now.
+pub struct Choices {
+    /// The options with a list of values. This is how the protocol does it now.
+    priv options: Vec<std.json.Value>,
+    /// How it was done before. Antigravity sends both.
+    priv models: Offer,
+    priv modes: Offer,
+}
+
+/// A list to choose from, and what is chosen.
+struct Offer { values: Vec<str> = [], now: Option<str> = .None }
+
+/// A request that chooses something.
+@derive(Eq)
+pub struct Change { pub method: str, pub params: std.json.Value }
+
+/// From the answer to `session/new` or `session/resume`.
+pub fn Choices.of(session: std.json.Value) -> Choices {
+    let models = Offer {}
+    for list in [at(session, ["models", "availableModels"]), loose.value_at(session, "availableModels")] {
+        for m in loose.items_of(list ?? .Null) { if word_at(m, ["modelId", "id"]) is .Some(id) { models.values.push(id) } }
+    }
+    let modes = Offer {}
+    for m in loose.items_of(at(session, ["modes", "availableModes"]) ?? .Null) { if word_at(m, ["id"]) is .Some(id) { modes.values.push(id) } }
+    if loose.value_at(session, "models") is .Some(m) { models.now = word_at(m, ["currentModelId"]) }
+    if loose.value_at(session, "modes") is .Some(m) { modes.now = word_at(m, ["currentModeId"]) }
+    Choices { options: loose.items_of(loose.value_at(session, "configOptions") ?? .Null), models, modes }
+}
+
+/// Takes the answer to a [[Change]]. It has all options again, because each model has its own levels.
+pub fn Choices.update(mut c: Choices, answer: std.json.Value) {
+    if loose.value_at(answer, "configOptions") is .Some(.List { items }) { c.options = loose.items_of(.List { items }) }
+}
+
+/// The id of the option for `purpose` and what it offers. Its category says what it's for, or its id if none has the category.
+priv fn Choices.option(c: Choices, purpose: str) -> Option<(str, Offer)> {
+    for key in ["category", "id"] {
+        for o in c.options {
+            let .Some(id) = loose.text_at(o, "id") else { continue }
+            if id.trim() == "" || loose.text_at(o, key) != .Some(purpose.clone()) { continue }
+            let offer = Offer { now: loose.text_at(o, "currentValue") }
+            for x in loose.items_of(loose.value_at(o, "options") ?? .Null) {
+                // The values can be in groups.
+                let group: Vec<std.json.Value> = if loose.value_at(x, "options") is .Some(g) { loose.items_of(g) } else { [x.clone()] }
+                for v in group {
+                    if word_at(v, ["value"]) is .Some(value) { offer.values.push(value) }
+                }
+            }
+            return .Some((id, offer))
+        }
+    }
+    .None
+}
+
+priv fn found(values: Vec<str>, wanted: str) -> Option<str> {
+    if values.contains(wanted) { return .Some(wanted.clone()) }
+    for v in values { if std.text.eq_ignore_ascii_case(v, wanted) { return .Some(v.clone()) } }
+    .None
+}
+
+/// All models that the session offers.
+pub fn Choices.model_names(c: Choices) -> Vec<str> {
+    let out: Vec<str> = if c.option("model") is .Some((_, offer)) { offer.values } else { [] }
+    for m in c.models.values { if !out.contains(m) { out.push(m.clone()) } }
+    out
+}
+
+/// The model to use for `wanted`: that one, or what the session has if it isn't offered.
+pub fn Choices.model_for(c: Choices, wanted: str) -> str {
+    let name = wanted.trim()
+    let all = c.model_names()
+    if name != "" { if all.is_empty() { return name.clone() } else if found(all, name) is .Some(m) { return m } }
+    let now: Option<str> = if c.option("model") is .Some((_, offer)) { offer.now } else { .None }
+    either(now, c.models.now.clone()) ?? all.get_cloned(0) ?? ""
+}
+
+/// None if the session has `model` already.
+pub fn Choices.choose_model(c: Choices, session: str, model: str) -> Option<Change> {
+    if model == "" { return .None }
+    if c.option("model") is .Some((id, offer)) {
+        // A list from before can have models that the option doesn't.
+        if offer.values.contains(model) || !c.models.values.contains(model) { return set(session, id, offer.now, model) }
+    }
+    if c.models.now == .Some(model.clone()) { return .None }
+    .Some(Change { method: "session/set_model", params: loose.object([("sessionId", loose.text(session)), ("modelId", loose.text(model))]) })
+}
+
+/// None if the session has the level already or doesn't offer it.
+pub fn Choices.choose_effort(c: Choices, session: str, effort: str) -> Option<Change> {
+    let .Some((id, offer)) = c.option("thought_level") else { return .None }
+    let .Some(level) = found(offer.values, effort) else { return .None }
+    set(session, id, offer.now, level)
+}
+
+/// In this mode Antigravity asks before it changes something, unless the user's own settings for it allow that.
+priv const ASKS: str = "default"
+
+/// Chooses the mode that asks. None if the session is in it already or has no modes.
+pub fn Choices.choose_mode(c: Choices, session: str) -> Option<Change> fails { inference.CallError } {
+    if c.option("mode") is .Some((id, offer)) {
+        if offer.now != .Some(ASKS.clone()) && !offer.values.contains(ASKS) { fail never_asks(offer.now) }
+        return set(session, id, offer.now, ASKS)
+    }
+    if c.modes.now is .None || c.modes.now == .Some(ASKS.clone()) { return .None }
+    if !c.modes.values.contains(ASKS) { fail never_asks(c.modes.now) }
+    .Some(Change { method: "session/set_mode", params: loose.object([("sessionId", loose.text(session)), ("modeId", loose.text(ASKS))]) })
+}
+
+priv fn never_asks(mode: Option<str>) -> inference.CallError {
+    failed("Antigravity is in its mode `${mode ?? "unknown"}` and has none in which it asks Cowork for permission.")
+}
+
+priv fn set(session: str, option: str, now: Option<str>, value: str) -> Option<Change> {
+    if now == .Some(value.clone()) { return .None }
+    .Some(Change {
+        method: "session/set_config_option",
+        params: loose.object([("sessionId", loose.text(session)), ("configId", loose.text(option)), ("value", loose.text(value))]),
+    })
+}
+
+/// Turns all tools off.
+pub fn no_tools(session: str) -> Change {
+    Change {
+        method: "session/set_config_option",
+        params: loose.object([
+            ("sessionId", loose.text(session)), ("configId", loose.text("tools_enabled")), ("type", loose.text("boolean")), ("value", loose.flag(false)),
+        ]),
+    }
+}

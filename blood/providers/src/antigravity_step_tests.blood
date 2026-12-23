@@ -1,0 +1,441 @@
+/// Whole steps with a shell script that plays Antigravity.
+namespace providers
+
+priv fn no_shell() -> bool { std.os.target() is .Windows }
+
+/// It answers as `agy` does. `TURN` is what it does for a prompt, and the other capitals are put in by [[Play]].
+/// What it hears goes to the file `heard`.
+priv const SCRIPT: str = r#"
+cd 'DIR'
+say() { printf '%s\n' "$1"; }
+ok() { say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$1}"; }
+bad() { say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$1,\"message\":\"$2\"}}"; }
+update() { say "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":$1}}"; }
+text() { update "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"$1\"}}"; }
+ask() { say "{\"jsonrpc\":\"2.0\",\"id\":\"$1\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":$2,\"options\":[{\"optionId\":\"yes\",\"kind\":\"allow_once\"},{\"optionId\":\"no\",\"kind\":\"reject_once\"}]}}"; }
+hear() { IFS= read -r line && printf '%s\n' "$line" >>heard; }
+say x >>starts
+starts=$(wc -l <starts | tr -d ' ')
+env >env
+say "$*" >args
+while hear; do
+  id=${line#*\"id\":}; id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*) ok 'HELLO' ;;
+    *'"method":"session/new"'*) new=$line; NEW ;;
+    *'"method":"session/resume"'*) RESUME ;;
+    *'"method":"session/set_config_option"'*) CONFIG ;;
+    *'"method":"session/prompt"'*) prompt=$id; TURN ;;
+    *'"method":'*) ok '{}' ;;
+  esac
+done
+"#
+
+priv const HELLO: str = r#"{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}},"mcpCapabilities":{"http":true},"promptCapabilities":{"image":true}},"authMethods":[{"id":"oauth-personal"},{"id":"gemini-api-key"}]}"#
+
+priv const OPTIONS: str = r#"[{"id":"model","category":"model","currentValue":"flash","options":[{"value":"flash"},{"value":"pro"}]},{"id":"effort","category":"thought_level","currentValue":"low","options":[{"value":"low"},{"value":"high"}]},{"id":"mode","category":"mode","currentValue":"plan","options":[{"value":"default"},{"value":"plan"}]}]"#
+
+/// What the script does.
+priv struct Play {
+    hello: str = HELLO,
+    new: str = "ok '{\"sessionId\":\"s1\",\"configOptions\":OPTIONS}'",
+    resume: str = "ok '{\"configOptions\":OPTIONS}'",
+    config: str = "ok '{\"configOptions\":OPTIONS}'",
+    turn: str = "text Hi; ok '{\"stopReason\":\"end_turn\"}'",
+}
+
+priv fn Play.script(p: Play, dir: str) -> str {
+    SCRIPT.replace("DIR", dir).replace("HELLO", p.hello).replace("NEW", p.new).replace("RESUME", p.resume).replace("CONFIG", p.config).replace("TURN", p.turn).replace("OPTIONS", OPTIONS)
+}
+
+/// Cowork in these tests. It writes down what it's asked, and allows what has `fine` in it. What has `slow` in it
+/// takes until the turn ends.
+priv layer Host(move asked: std.sync.Shared<std.sync.Mutex<Vec<str>>>): agent_program.HostTools needs { std.tasks.Tasks } {
+    defer let_go(move asked)
+
+    fn run(name: str, args: std.json.Value) -> agent_program.ToolOutput {
+        asked.with_mutex { mut all => all.push("run ${name} ${args.encode()}") }
+        agent_program.ToolOutput.text("${name} is done")
+    }
+
+    fn approves(_method: str, params: std.json.Value) -> bool {
+        let call = (loose.value_at(params, "toolCall") ?? .Null).encode()
+        asked.with_mutex { mut all => all.push("may ${call}") }
+        if call.contains("slow") { std.tasks.sleep(std.time.seconds(60)) ?? () }
+        call.contains("fine")
+    }
+
+    fn ask_user(_method: str, _params: std.json.Value) -> std.json.Value { .Null }
+}
+
+priv struct Turned {
+    result: Result<inference.StepResult, inference.CallError>,
+    sent: Vec<str>,
+    /// What Cowork was asked.
+    asked: Vec<str>,
+    /// The files that the script wrote.
+    notes: Map<str, str>,
+}
+
+priv fn Turned.error(s: Turned) -> str { if s.result is .Err(e) { e.message.clone() } else { "" } }
+
+/// The text of a file that the script wrote. Empty if it didn't.
+priv fn Turned.note(s: Turned, name: str) -> str { s.notes.get_cloned(name) ?? "" }
+
+/// The `params` of each request that the script got for `method`.
+priv fn Turned.heard(s: Turned, method: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in s.note("heard").lines() {
+        let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => continue }
+        if loose.string_at(v, "method") == .Some(method.clone()) { out.push((loose.value_at(v, "params") ?? .Null).encode()) }
+    }
+    out
+}
+
+priv fn asks(text: str) -> inference.StepRequest { inference.StepRequest { model: "pro", turn_id: "t", messages: [said("m1", .User, text)], policy: inference.RequestPolicy { base_delay_ms: 1, max_attempts: 3 } } }
+
+priv fn said(id: str, role: inference.Role, text: str) -> inference.Message {
+    inference.Message { id: id.clone(), role, content: [.Text { text: text.clone() }], created_at: "2026-01-01T00:00:00.000Z" }
+}
+
+priv fn tool(name: str) -> inference.ToolDefinition {
+    inference.ToolDefinition { name: name.clone(), description: "A tool.", parameters: loose.object([("type", loose.text("object"))]) }
+}
+
+priv fn how(dir: str, play: Play) -> Antigravity fails { std.Malformed } {
+    Antigravity {
+        command: "/bin/sh", args: ["-c", play.script(dir), "agy"], env: std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("GEMINI_API_KEY", "mine"), ("no_proxy", "a.example")])?,
+        home: std.path.join(dir, "home"), version: "1.2.3", cwd: dir.clone(),
+    }
+}
+
+/// Runs a step in `dir`. It's cancelled once the script has written the file `stop`, if it ever does.
+priv fn act(dir: str, play: Play, request: inference.StepRequest) -> Turned
+    needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks } fails { std.Malformed, wire.Invalid, std.json.Bad } {
+    act_as(how(dir, play)?, dir, request)?
+}
+
+priv fn act_as(program: Antigravity, dir: str, request: inference.StepRequest) -> Turned
+    needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks } fails { wire.Invalid, std.json.Bad } {
+    let specs = config_core.ProviderSpecs.bundled()?
+    let catalog = config_core.ModelsDevSnapshot.bundled()?
+    let programs = Programs { antigravity: .Some(program.clone()) }
+    let sent = std.sync.Shared.new_mutex<Vec<str>>([])
+    let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+    let result = provide { Kept(sent.share()), Host(asked.share()), model_http.SystemTls, model_http.KeptConnections } {
+        scope {
+            let both = std.tasks.scope_token()
+            let watch = fork {
+                while !both.is_cancelled() {
+                    if std.sys.Fs.exists(std.path.join(dir, "stop")) ?? false { both.cancel() }
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+            }
+            let result = try step(specs.of(.AntigravityAcp), request, catalog, model_http.ProxySettings.none(), mut AwsLogin {}, programs)
+            both.cancel()
+            watch.join_ok()
+            result
+        }
+    }
+    let all = sent.with_mutex { mut all => std.mem.take(mut all) }
+    let calls = asked.with_mutex { mut all => std.mem.take(mut all) }
+    let_go(move sent)
+    let_go(move asked)
+    let notes: Map<str, str> = Map.new()
+    for name in ["heard", "env", "args", "starts", "tools", "model", "pid"] { notes.insert(name.clone(), std.sys.Fs.read_text(std.path.join(dir, name)) ?? "") }
+    Turned { result, sent: all, asked: calls, notes }
+}
+
+test "a turn with Antigravity" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("agy")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let turn = """
+        update '{"sessionUpdate":"tool_call","toolCallId":"c1","name":"write_to_file","kind":"edit","status":"pending","rawInput":{"path":"fine.txt"}}'
+        ask q1 '{"toolCallId":"c1"}'; hear
+        update '{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","rawOutput":{"ok":true}}'
+        ask q2 '{"toolCallId":"c2","name":"run_command","kind":"execute","rawInput":{"command":"rm x"}}'; hear
+        text Done
+        id=$$prompt; ok '{"stopReason":"end_turn","usage":{"inputTokens":60,"cachedReadTokens":40,"outputTokens":12,"totalTokens":112},"cost":{"amount":0.5,"currency":"USD"}}'
+        """
+        let play = Play { turn }
+        let request = asks("Hello")
+        request.system_prompt = "Be kind."
+        request.options.insert("reasoningEffort", loose.text("high"))
+        let s = act(dir, play, request)?
+        assert s.error() == ""
+        let .Ok(r) = s.result else { return }
+        assert s.sent == ["call write_to_file", "with {\"path\":\"fine.txt\"}", "text Done", "all Done"]
+        assert s.asked == [
+            "may {\"toolCallId\":\"c1\",\"sessionUpdate\":\"tool_call\",\"name\":\"write_to_file\",\"kind\":\"edit\",\"status\":\"pending\",\"rawInput\":{\"path\":\"fine.txt\"}}",
+            "may {\"toolCallId\":\"c2\",\"name\":\"run_command\",\"kind\":\"execute\",\"rawInput\":{\"command\":\"rm x\"}}",
+        ]
+        let all = s.note("heard")
+        assert all.contains("{\"jsonrpc\":\"2.0\",\"id\":\"q1\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"yes\"}}}")
+        assert all.contains("{\"jsonrpc\":\"2.0\",\"id\":\"q2\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"no\"}}}")
+        assert s.heard("session/new") == ["{\"cwd\":\"${dir}\",\"mcpServers\":[]}"]
+        assert s.heard("session/set_config_option") == [
+            "{\"sessionId\":\"s1\",\"configId\":\"model\",\"value\":\"pro\"}", "{\"sessionId\":\"s1\",\"configId\":\"effort\",\"value\":\"high\"}",
+            "{\"sessionId\":\"s1\",\"configId\":\"mode\",\"value\":\"default\"}",
+        ]
+        assert s.heard("session/prompt") == ["{\"sessionId\":\"s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"System instructions:\\nBe kind.\"},{\"type\":\"text\",\"text\":\"Hello\"}]}"]
+        assert s.note("args") == "acp --disable-telemetry --include-default-customizations=false\n"
+        assert !s.note("env").contains("GEMINI")
+        assert !std.sys.Fs.exists(std.path.join(dir, "home/auth/antigravity-acp/gemini"))?
+        assert r.usage.prompt_tokens == 100 && r.usage.total_tokens == 112 && r.usage.estimated_cost_usd == .Some(0.5)
+        assert r.shares.is_empty() && r.message.model == .Some("pro")
+
+        // The next turn goes on with the session, and pays only for what is new.
+        request.messages = [said("m1", .User, "Hello"), r.message.for_replay() ?? r.message.clone(), said("m2", .User, "More")]
+        request.continuation = r.continuation.clone()
+        std.sys.write_text(std.path.join(dir, "heard"), "")?
+        let costly = Play { turn: "text Yes; ok '{\"stopReason\":\"end_turn\",\"cost\":{\"amount\":0.75}}'" }
+        let next = act(dir, costly, request)?
+        assert next.error() == ""
+        let .Ok(second) = next.result else { return }
+        assert next.heard("session/new").is_empty()
+        assert next.heard("session/resume") == ["{\"sessionId\":\"s1\",\"cwd\":\"${dir}\",\"mcpServers\":[]}"]
+        assert next.heard("session/prompt") == ["{\"sessionId\":\"s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"More\"}]}"]
+        assert second.usage.estimated_cost_usd == .Some(0.25)
+
+        // If the program has forgotten the session, all goes into a new one.
+        std.sys.write_text(std.path.join(dir, "heard"), "")?
+        costly.resume = "bad -32002 gone"
+        let fresh = act(dir, costly, request)?
+        assert fresh.error() == "" && fresh.heard("session/new").len() == 1
+        assert fresh.heard("session/prompt")[0].contains("User: Hello\\n\\nAssistant: Done\\n\\nLatest user message:")
+        assert fresh.result is .Ok(x) && x.usage.estimated_cost_usd == .Some(0.75)
+    }
+}
+
+/// Runs `play` in a folder of its own with `request`.
+priv fn played(play: Play, request: inference.StepRequest) -> Turned
+    needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, wire.Invalid, std.json.Bad } {
+    let tmp = std.r#test.TempDir.with_prefix("agy")?
+    defer tmp.close_quiet()
+    act(tmp.path(), play, request)?
+}
+
+test "Antigravity uses Cowork's tools" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let turn = r#"
+url=${new#*\"url\":\"}; url=${url%%\"*}; token=${new#*Bearer }; token=${token%%\"*}
+use() { curl -s -m 20 -H "Authorization: Bearer $1" -H 'Content-Type: application/json' -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$2\",\"arguments\":{\"a\":1}}}" "$url" >>tools; echo >>tools; }
+call='{"toolCallId":"c1","name":"call_mcp_tool","kind":"execute","title":"codeMode","status":"pending","rawInput":{"ServerName":"cowork","ToolName":"codeMode","Arguments":{"a":1}}}'
+update "{\"sessionUpdate\":\"tool_call\",${call#?}"
+ask q1 "$call"; hear
+use "$token" codeMode
+update '{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","rawOutput":"done"}'
+use "$token" webFetch
+use wrong codeMode
+ask q2 '{"toolCallId":"c2","name":"call_mcp_tool","kind":"execute","rawInput":{"ServerName":"other","ToolName":"codeMode","Arguments":{}}}'; hear
+id=$prompt; ok '{"stopReason":"end_turn"}'
+"#
+        let request = asks("Hello")
+        request.tools = [tool("codeMode"), tool("bash"), tool("webFetch")]
+        request.allowed_tools = .Some(["codeMode", "bash", "mcpCall"])
+        let s = played(Play { turn }, request)?
+        assert s.error() == ""
+        assert s.asked == [
+            "run codeMode {\"a\":1}", "may {\"toolCallId\":\"c2\",\"name\":\"mcp__other__codeMode\",\"rawInput\":{}}",
+        ]
+        assert s.sent == ["call codeMode", "with {\"a\":1}"]
+        let lines = s.note("tools").lines()
+        assert lines[0].contains("codeMode is done")
+        assert lines[1].contains("'webFetch' is not available")
+        assert lines[2] == "Unauthorized MCP bridge request"
+        let answers = s.note("heard")
+        assert answers.contains("\"id\":\"q1\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"yes\"}}")
+        assert answers.contains("\"id\":\"q2\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"no\"}}")
+        let prompt = s.heard("session/prompt")[0]
+        assert prompt.contains("`mcp__cowork__codeMode` (`codeMode`)") && prompt.contains("`call_mcp_tool`") && !prompt.contains("__bash`")
+        assert s.note("args").ends_with(" --process-per-session\n")
+        assert s.note("env").contains("NO_PROXY=a.example,127.0.0.1,localhost,::1\n")
+    }
+}
+
+test "what isn't open to Antigravity" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        // It may run commands, but nobody is asked while an edit that was approved goes on.
+        let turn = """
+        ask q1 '{"toolCallId":"c1","name":"view_file","kind":"read","rawInput":{"path":"fine"}}'; hear
+        ask q2 '{"toolCallId":"c2","name":"read_url_content","kind":"fetch","rawInput":{"Url":"http://fine"}}'; hear
+        ask q3 '{"toolCallId":"c3","name":"edit_file","kind":"edit","rawInput":{"path":"fine"}}'; hear
+        ask q4 '{"toolCallId":"c4","name":"run_command","kind":"execute","rawInput":{"command":"fine"}}'; sleep 0.2
+        id=$$prompt; ok '{"stopReason":"end_turn"}'; hear
+        """
+        let request = asks("Hello")
+        request.allowed_tools = .Some(["edit", "bash", "webFetch"])
+        let s = played(Play { turn }, request)?
+        assert s.error() == ""
+        assert s.asked.len() == 1 && s.asked[0].contains("edit_file")
+        let answers = s.note("heard")
+        for (id, answer) in [("q1", "no"), ("q2", "no"), ("q3", "yes")] {
+            assert answers.contains("\"id\":\"${id}\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"${answer}\"}}")
+        }
+        assert answers.contains("\"id\":\"q4\",\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}")
+    }
+}
+
+test "Antigravity never sees the key" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let turn = r#"
+curl -s -m 20 -H "x-goog-api-key: $GEMINI_API_KEY" -d 'hi' "$GOOGLE_GEMINI_BASE_URL/v1beta/models/pro" >model
+text "$(cat model)"; ok '{"stopReason":"end_turn"}'
+"#
+        let google = model_http.Loopback.open()?
+        defer google.close()
+        let request = asks("Hello")
+        request.api_key = .Some(" real-key ")
+        request.base_url = .Some("http://127.0.0.1:${google.port}")
+        let got = scope {
+            let far = fork {
+                google.serve() { mut c =>
+                    let asked = c.head() catch { model_http.BadRequest { .. } => return }
+                    let right = asked is .Some(a) && a.path == "/v1beta/models/pro" && a.header("x-goog-api-key") == .Some("real-key")
+                    c.answer(200, [], std.bytes.of_str(if right { "It is right." } else { "It is wrong." }))
+                }
+            }
+            let seen: Option<Turned> = try played(Play { turn }, request)
+            far.cancel()
+            seen
+        }
+        let .Some(s) = got else { fail std.Malformed { at: 0 } }
+        assert s.error() == ""
+        assert s.sent == ["text It is right.", "all It is right."]
+        assert s.note("args").starts_with("acp --disable-telemetry --gemini-dir ") && s.note("args").ends_with("/home/auth/antigravity-acp/gemini\n")
+        for file in ["env", "args", "heard"] { assert !s.note(file).contains("real-key") }
+    }
+}
+
+priv const NEEDS_LOGIN: str = "bad -32000 'Authentication required'"
+
+test "signing in" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        // Nobody can sign in with a browser here, so it isn't tried.
+        let s = played(Play { new: NEEDS_LOGIN }, asks("Hello"))?
+        assert s.error() == "Sign in with Antigravity CLI and refresh providers, add a Gemini API key, or configure Google Cloud ADC."
+        assert s.heard("authenticate").is_empty() && s.note("starts") == "x\n"
+        s = played(Play { turn: NEEDS_LOGIN }, asks("Hello"))?
+        assert s.error().starts_with("Sign in with Antigravity CLI")
+        let request = asks("Hello")
+        request.api_key = .Some("k")
+        let once = "if grep -q authenticate heard; then ok '{\"sessionId\":\"s1\"}'; else ${NEEDS_LOGIN}; fi"
+        s = played(Play { new: once }, request)?
+        assert s.error() == ""
+        assert s.heard("authenticate") == ["{\"methodId\":\"gemini-api-key\"}"] && s.heard("session/new").len() == 2
+        let tmp = std.r#test.TempDir.with_prefix("agy")?
+        defer tmp.close_quiet()
+        let cloud = how(tmp.path(), Play {})?
+        cloud.env = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("COWORK_ANTIGRAVITY_ADC", "yes")])?
+        s = act_as(cloud, tmp.path(), asks("Hello"))?
+        assert s.error() == ""
+        assert s.note("env").contains("AGY_ADC_AUTH=true\n") && s.note("args").contains("/home/auth/antigravity-acp/gemini")
+    }
+}
+
+/// Whether the process whose id is in the file `pid` has ended, or does so soon.
+priv fn Turned.left_nothing(s: Turned) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let pid = std.num.parse_u64(s.note("pid").trim()) ?? 0
+    for _ in 0..200 {
+        if pid > 0 && (try std.sys.Process.kill(pid, 0)) is .Err(_) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+test "stopping a turn" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let turn = r#"
+sleep 60 & echo $! >pid
+text Hi
+ask q1 '{"toolCallId":"c1","name":"run_command","kind":"execute","rawInput":{"command":"slow"}}'
+ask q2 '{"toolCallId":"c2","name":"run_command","kind":"execute","rawInput":{"command":"fine"}}'
+sleep 0.2; echo x >stop
+"#
+        let s = played(Play { turn }, asks("Hello"))?
+        assert s.result is .Err(e) && e.kind is .Aborted
+        assert s.sent == ["text Hi"]
+        // The second question waits for the first, so nobody was asked it.
+        assert s.asked.len() == 1
+        let lines = s.note("heard").lines()
+        let last = lines[lines.len() - 3..]
+        assert last[0] == "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s1\"}}"
+        assert last[1] == "{\"jsonrpc\":\"2.0\",\"id\":\"q1\",\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}"
+        assert last[2] == "{\"jsonrpc\":\"2.0\",\"id\":\"q2\",\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}"
+        assert s.left_nothing()
+        // While it still starts, too.
+        s = played(Play { hello: "{}", new: "sleep 60 & echo $$! >pid; echo x >stop; wait" }, asks("Hello"))?
+        assert s.result is .Err(e) && e.kind is .Aborted
+        assert s.left_nothing()
+        let late = asks("Hello")
+        late.policy.step_timeout_ms = .Some(400)
+        s = played(Play { turn: "sleep 60 & echo $$! >pid; wait" }, late)?
+        assert s.error() == "Model step exceeded 400ms budget."
+        assert s.left_nothing()
+    }
+}
+
+test "Antigravity breaks off" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let s = played(Play { turn: "text Hi; echo 'out of memory' >&2; exit 3" }, asks("Hello"))?
+        assert s.error() == "Antigravity ended before it was done. It said: out of memory"
+        assert s.sent == ["text Hi"] && s.note("starts") == "x\n"
+        // Nobody has seen anything yet, so it's tried again if that may help.
+        let busy = "if [ $$starts = 1 ]; then bad -32603 'Service unavailable'; else text Hi; ok '{}'; fi"
+        s = played(Play { turn: busy }, asks("Hello"))?
+        assert s.error() == "" && s.sent == ["text Hi", "all Hi"] && s.note("starts") == "x\nx\n"
+        s = played(Play { turn: "text Hi; bad -32603 'Service unavailable'" }, asks("Hello"))?
+        assert s.error() == "Service unavailable (code=-32603)" && s.note("starts") == "x\n"
+        s = played(Play { turn: "say '{\"jsonrpc\":\"2.0\",\"id\":\"f\",\"method\":\"fs/read_text_file\",\"params\":{}}'; hear; text Hi; id=$$prompt; ok '{}'" }, asks("Hello"))?
+        assert s.error() == ""
+        assert s.note("heard").contains("{\"jsonrpc\":\"2.0\",\"id\":\"f\",\"error\":{\"code\":-32601,\"message\":\"Unsupported ACP client method: fs/read_text_file\"}}")
+    }
+}
+
+test "what a turn can't do without" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let s = played(Play { hello: "{\"protocolVersion\":2}" }, asks("Hello"))?
+        assert s.error() == "Antigravity speaks version 2 of the Agent Client Protocol, and Cowork only version 1."
+        let tools = asks("Hello")
+        tools.tools = [tool("todoWrite")]
+        s = played(Play { hello: "{\"protocolVersion\":1}" }, tools)?
+        assert s.error().starts_with("Antigravity ACP runtime does not support HTTP MCP servers")
+        s = played(Play { config: "bad -32602 no" }, asks("Hello"))?
+        assert s.error() == "Antigravity ACP failed to select model 'pro': no (code=-32602). Available models: flash, pro"
+        let flash = asks("Hello")
+        flash.model = "flash"
+        s = played(Play { config: "bad -32602 no" }, flash)?
+        assert s.error() == "Antigravity can't be made to ask for permission: no (code=-32602)"
+
+        let none = asks("Hello")
+        none.options.insert(inference.TOOLS_OFF_OPTION.clone(), loose.flag(true))
+        let old = "ok '{\"sessionId\":\"s1\",\"models\":{\"currentModelId\":\"flash\",\"availableModels\":[{\"modelId\":\"flash\"}]}}'"
+        s = played(Play { new: old.clone(), config: "bad -32602 'Unknown config option'" }, none)?
+        assert s.error() == "Antigravity ACP failed to disable tools for this turn: Unknown config option (code=-32602)"
+        assert s.heard("session/prompt").is_empty()
+        // The message names the model that really answered.
+        s = played(Play { new: old }, asks("Hello"))?
+        assert s.result is .Ok(r) && r.message.model == .Some("flash") && r.shares.len() == 1 && r.shares[0].model == "flash"
+
+        let silent = asks("")
+        s = played(Play {}, silent)?
+        assert s.error() == "Antigravity ACP runtime requires a user message."
+        silent.options.insert("cwd", loose.text("/nowhere/x"))
+        s = played(Play {}, silent)?
+        assert s.error() == "Working directory `/nowhere/x` does not exist or is not a directory."
+        silent.options.insert("cwd", loose.flag(true))
+        s = played(Play {}, silent)?
+        assert s.error() == "Working directory must be a path, got `true`."
+        assert error_of(outcome_of(.AntigravityAcp, .None, [])?) == "Antigravity isn't installed."
+    }
+}

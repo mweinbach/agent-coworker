@@ -61,6 +61,21 @@ pub fn Program.send(mut p: Program, line: str) fails { inference.CallError } {
     p.child.write_all(all) catch { e => fail p.failure(e) }
 }
 
+/// Sends `lines` even if the scope is cancelled, but only as far as they fit in the pipe right now.
+fn Program.send_last(mut p: Program, lines: Vec<str>) {
+    let all = std.bytes.Bytes.new()
+    for line in lines {
+        all.push_str(line)
+        all.push_byte('\n')
+    }
+    let sent: u64 = 0
+    while sent < all.len() {
+        let n = p.child.write_some(all.view_of()[sent..]) ?? 0
+        if n == 0 { return }
+        sent += n
+    }
+}
+
 /// What [[Program.next]] found.
 pub enum Said { Line { text: str }, Nothing, End }
 
@@ -140,8 +155,8 @@ priv fn Program.failure(mut p: Program, e: std.sys.IoError) -> inference.CallErr
 }
 
 /// Closes its input, which tells it to save its work and end. If it doesn't, it is made to, together with
-/// everything it started.
-pub fn Program.close(move p: Program) needs { std.sys.Process } {
+/// everything it started. It gets this time in a cancelled scope too.
+pub fn Program.close(move p: Program) needs { std.sys.Process, std.sys.Clock } {
     let Program { child, .. } = move p
     child.close_stdin()
     if !ends_within(mut child, LEAVES_NS) {
@@ -153,5 +168,21 @@ pub fn Program.close(move p: Program) needs { std.sys.Process } {
 
 priv const SIGTERM: i32 = 15
 
-/// It may have to write its last words before it can end, so we go on reading them.
-priv fn ends_within(mut child: std.sys.IoChild, ns: u64) -> bool { (try child.wait_within(ns)) is .Ok(.Some(_)) }
+/// It may have to write its last words before it can end, so we go on reading them. In a cancelled scope we can't, and only
+/// what fits in the pipe gets out.
+priv fn ends_within(mut child: std.sys.IoChild, ns: u64) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + ns
+    loop {
+        let now = std.sys.Clock.now()
+        match (try child.wait_within(if now < until { until - now } else { 0 })) {
+            .Ok(.Some(_)) => return true
+            .Ok(.None) => {}
+            .Err(_) => return false
+        }
+        if std.sys.Clock.now() >= until { return false }
+        // There `wait_within` comes back at once.
+        std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS))
+    }
+}
+
+priv const LOOK_AGAIN_MS: i64 = 5

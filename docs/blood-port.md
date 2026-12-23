@@ -173,7 +173,11 @@ Google's answers tell which thinking levels a model takes and what else it refus
 Codex, Claude Code and Antigravity are programs that we start:
 
 - `blood/agent_program` starts one without our keys in its environment, talks to it, offers it Cowork's tools, and keeps the provider's key in a small server of ours.
-- `blood/agent_runtimes` downloads or finds the program and gives it a home of its own. A download can take longer than the 5 minutes that a step has, so call `ready_*` before the step's time starts. The caller keeps one `KnownVersions`, and starts a new one when the user asks to look for updates.
+- `blood/agent_runtimes` downloads or finds the program and gives it a home of its own. The caller keeps one `KnownVersions`, and starts a new one when the user asks to look for updates.
+- `providers.Programs.ready` does that for a provider and gives the `Programs` that `step` takes. A download can take long, so call it before `step`.
+- Each of these programs runs a whole turn as one step. Set `RequestPolicy.step_timeout_ms` to `.None` for them, as Rust does, or a long turn ends after 5 minutes.
+- They run Cowork's tools and ask for permission through `agent_program.HostTools`. Provide `agent_program.NoHostTools` where there are none.
+- Antigravity is ported. We ran a step with the real `agy` 1.6.3 against a made-up Gemini server: it used one of Cowork's tools, asked for permission, and went on with the session in the next step.
 - On macOS, Claude Code 2.1.330 and Antigravity 1.6.3 were really downloaded, checked, installed and asked for their version. On Windows and Linux this only compiles.
 
 With OpenAI, a step sends only what is new since the last answer, as in Rust. If the server doesn't have that answer, the step sends the whole conversation.
@@ -193,9 +197,7 @@ Known gaps in `model_http`:
 - Looking up a host name can't be cancelled, except by Apple's TLS.
 - Nobody has run the keepalive settings on Windows or Linux. They compile, and the tests check them on macOS.
 
-Still to do: the other providers (Codex, the Claude SDK and Antigravity), model discovery and sign-in.
-
-Port one provider and run it for real before the other fifteen.
+Still to do: Codex, the Claude SDK, model discovery and sign-in.
 
 Done when recorded streams from every provider produce the same events in both versions, and each provider has completed a live turn.
 

@@ -28,7 +28,10 @@ test "each program gets a home and a login of its own" {
         assert codex.get("CODEX_HOME") == .Some(codex_home(home)) && codex.get("ANTHROPIC_API_KEY").is_none()
         let agy = antigravity_env(home, ours, .Some(login()), "/work")?
         assert agy.get("GEMINI_API_KEY") == .Some("placeholder") && agy.get("GOOGLE_GEMINI_BASE_URL") == .Some("http://127.0.0.1:9")
-        assert agy.get("AGY_ADC_AUTH") == .Some("true") && agy.get("AGY_X").is_none() && agy.get("GOOGLE_API_KEY").is_none()
+        assert agy.get("AGY_ADC_AUTH").is_none() && agy.get("AGY_X").is_none() && agy.get("GOOGLE_API_KEY").is_none()
+        let cloud = antigravity_env(home, ours, .None, "/work")?
+        assert cloud.get("AGY_ADC_AUTH") == .Some("true") && cloud.get("GEMINI_API_KEY").is_none()
+        assert cloud.get("NO_PROXY") == .Some("a.example,127.0.0.1,localhost,::1") && agy.get("NO_PROXY") == cloud.get("NO_PROXY")
         if no_shell() { return }
         for dir in [claude_home(home), codex_home(home), antigravity_home(home)] { assert mode_of(dir)? == 0o700 }
     }

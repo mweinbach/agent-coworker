@@ -1,0 +1,317 @@
+/// A step with Antigravity's `agy`, which is a program of its own that we start for the step.
+namespace providers
+
+/// What it takes to start Antigravity. [[Programs.ready]] makes one.
+pub struct Antigravity {
+    pub command: str,
+    pub args: Vec<str> = [],
+    /// Our environment. The program gets it without keys. It also says whether to sign in with Google Cloud's default login
+    /// if the request has no key. Otherwise it's the user's own login with the program.
+    pub env: std.sys.EnvMap,
+    /// `~/.cowork`, where its settings and sessions are when it doesn't use the user's own login.
+    pub home: str,
+    /// Cowork's version.
+    pub version: str,
+    /// Where it works, unless the options have a `cwd`.
+    pub cwd: str,
+}
+
+/// What stays the same in all tries.
+priv struct AntigravityTurn {
+    how: Antigravity,
+    request: inference.StepRequest,
+    /// Those of Cowork's that it gets.
+    tools: Vec<inference.ToolDefinition>,
+    cwd: str,
+    key: Option<std.Redacted<str>>,
+    /// Whether it signs in with Google Cloud's default login.
+    uses_cloud: bool,
+    proxies: model_http.ProxySettings,
+}
+
+/// Where Antigravity sends its requests if it uses a key.
+priv const GEMINI_URL: str = "https://generativelanguage.googleapis.com"
+
+fn antigravity_step(spec: config_core.ProviderSpec, how: Antigravity, request: inference.StepRequest, proxies: model_http.ProxySettings) -> inference.StepResult
+    needs {
+        inference.StreamOutput, agent_program.HostTools, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+    }
+    fails { inference.CallError } {
+    let key = key_for(spec, request, "x-goog-api-key")?
+    let turn = AntigravityTurn {
+        how: how.clone(), request: request.clone(), tools: if request.tools_are_off() { [] } else { agent_program.tools_to_offer(request.tools, request.allowed_tools) },
+        cwd: working_dir(request, how.cwd)?, uses_cloud: key.is_none() && agent_releases.wants_google_cloud(how.env),
+        key: if key is .Some(k) { .Some(std.Redacted.new(k)) } else { .None }, proxies: proxies.clone(),
+    }
+    inference.run_step<inference.StepResult>(request.policy) { _, gate => try turn.attempt(mut gate) }?
+}
+
+/// The folder that the program works in: `cwd` in the options, or else `usual`.
+fn working_dir(request: inference.StepRequest, usual: str) -> str needs { std.sys.Fs } fails { inference.CallError } {
+    let asked = request.options.get_cloned("cwd") ?? .Null
+    if asked.is_null() { return usual.clone() }
+    let .Str { value: dir } = asked else { fail inference.CallError { message: "Working directory must be a path, got `${asked.encode()}`." } }
+    let found = try std.sys.Fs.lstat(config.canonicalize_physical(dir))
+    if !(found is .Ok(s) && s.kind is .Dir) { fail inference.CallError { message: "Working directory `${dir}` does not exist or is not a directory." } }
+    dir.clone()
+}
+
+/// One try, with a program and servers of its own.
+priv fn AntigravityTurn.attempt(t: AntigravityTurn, mut gate: inference.Gate) -> inference.StepResult
+    needs {
+        inference.StreamOutput, agent_program.HostTools, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+    }
+    fails { inference.CallError } {
+    let changes = agent_program.FileChanges.new()
+    defer changes.close()
+    let broker = t.open_broker()?
+    defer if move broker is .Some(b) { b.close() }
+    let server = t.open_server()?
+    defer if move server is .Some(s) { s.close() }
+    scope {
+        let a = fork { if broker is .Some(b) { b.serve() } }
+        let b = fork { if server is .Some(s) { s.serve(changes) } }
+        let done = try {
+            let peer = agent_program.Peer.start(t.launch(broker, server.is_some())?, true)?
+            defer peer.close()
+            let servers = if server is .Some(s) { s.acp_servers() } else { loose.list([]) }
+            t.converse(mut peer, servers, changes, mut gate)?
+        }
+        a.cancel()
+        b.cancel()
+        done?
+    }
+}
+
+priv fn AntigravityTurn.open_broker(t: AntigravityTurn) -> Option<agent_program.KeyBroker> needs { std.sys.Net, std.sys.Random } fails { inference.CallError } {
+    let .Some(key) = t.key else { return .None }
+    let base = (t.request.base_url ?? "").trim()
+    .Some(agent_program.KeyBroker.open(if base == "" { GEMINI_URL } else { base }, .Gemini { key: key.clone() }, t.proxies)?)
+}
+
+priv fn AntigravityTurn.open_server(t: AntigravityTurn) -> Option<agent_program.ToolServer> needs { std.sys.Net, std.sys.Random } fails { inference.CallError } {
+    if t.tools.is_empty() { .None } else { .Some(agent_program.ToolServer.open(t.tools, t.how.version)?) }
+}
+
+priv fn AntigravityTurn.launch(t: AntigravityTurn, broker: Option<agent_program.KeyBroker>, has_server: bool) -> agent_program.Launch
+    needs { std.sys.Fs } fails { inference.CallError } {
+    let login: Option<agent_runtimes.ProxyLogin> = if broker is .Some(b) { .Some(agent_runtimes.ProxyLogin { base_url: b.url(), token: b.token.clone() }) } else { .None }
+    agent_program.Launch {
+        name: "Antigravity", command: t.how.command.clone(), args: t.launch_args(has_server)?, cwd: t.cwd.clone(),
+        env: agent_runtimes.antigravity_env(t.how.home, t.how.env, login, t.cwd)?,
+    }
+}
+
+/// The caller's arguments, and ours unless they are there already.
+priv fn AntigravityTurn.launch_args(t: AntigravityTurn, has_server: bool) -> Vec<str> needs { std.sys.Fs } fails { inference.CallError } {
+    let args = t.how.args.clone()
+    let add: Vec<Vec<str>> = [["acp"], ["--disable-telemetry"]]
+    if t.key.is_none() && !t.uses_cloud {
+        // With the user's own login it uses their folder. What they have customized there isn't for Cowork.
+        add.push(["--include-default-customizations=false"])
+    } else if !args.contains("--gemini-dir") && !args.contains("--gemini_dir") {
+        add.push(["--gemini-dir", agent_runtimes.prepare_gemini_dir(t.how.home, t.key.is_some())?])
+    }
+    // Without it, it takes no servers from us.
+    if has_server { add.push(["--process-per-session"]) }
+    for more in add {
+        let name = more[0].split("=")[0].clone()
+        let has = false
+        for a in args { if a == name || a.starts_with("${name}=") { has = true } }
+        if !has { for a in more { args.push(a.clone()) } }
+    }
+    args
+}
+
+/// The session that the turn runs in.
+priv struct AntigravitySession {
+    id: str,
+    model: str,
+    takes_images: bool,
+    /// Where it goes on, if it isn't new.
+    from: Option<antigravity_acp.ResumePoint>,
+}
+
+/// The whole turn with a program that just started.
+priv fn AntigravityTurn.converse(
+    t: AntigravityTurn, mut peer: agent_program.Peer, servers: std.json.Value, changes: agent_program.FileChanges, mut gate: inference.Gate,
+) -> inference.StepResult
+    needs { inference.StreamOutput, agent_program.HostTools, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { inference.CallError } {
+    let session = t.open_session(mut peer, servers) catch { e => fail antigravity_acp.explained(e) }
+    let all = t.request.messages
+    let blocks = if session.from is .Some(p) {
+        antigravity_acp.new_messages(all[p.first_new..], session.takes_images)
+    } else { antigravity_acp.whole_prompt(t.system_prompt(), all, session.takes_images) }
+    if blocks.is_empty() { fail inference.CallError { message: "Antigravity ACP runtime requires a user message." } }
+
+    let updates = antigravity_acp.Updates.new(t.request.turn_id, session.id)
+    let answer = t.prompt(mut peer, session.id, blocks, mut updates, changes, mut gate) catch { e => fail antigravity_acp.explained(e) }
+    let found: Vec<inference.StreamEvent> = []
+    let (message, usage) = updates.finish(answer, message_id()?, config_core.iso_millis(std.sys.Clock.wall()), session.model, mut found)
+    for e in found { gate.send(e) }
+
+    let before: Option<f64> = if session.from is .Some(p) { p.cost } else { .None }
+    let (cost, session_cost) = antigravity_acp.turn_cost(usage.estimated_cost_usd, before)
+    usage.estimated_cost_usd = cost
+    let continuation = antigravity_acp.continuation_after(t.request, t.tools, session.id, message, session_cost)
+    let shares: Vec<inference.ModelShare> = if session.model == t.request.model { [] } else { [inference.ModelShare { model: session.model.clone(), usage: usage.clone() }] }
+    inference.StepResult { message, usage, shares, continuation }
+}
+
+/// Signs in if need be, and begins the session or goes on with the last one.
+priv fn AntigravityTurn.open_session(t: AntigravityTurn, mut peer: agent_program.Peer, servers: std.json.Value) -> AntigravitySession
+    needs { std.sys.Clock } fails { inference.CallError } {
+    let can = antigravity_acp.Abilities.of(peer.call("initialize", antigravity_acp.hello(t.how.version), agent_program.CALL_MS)?)?
+    if !t.tools.is_empty() && !can.takes_servers {
+        fail inference.CallError { message: "Antigravity ACP runtime does not support HTTP MCP servers required to bridge Cowork harness tools." }
+    }
+    let from: Option<antigravity_acp.ResumePoint> = if can.resumes { antigravity_acp.resume_point(t.request, t.tools) } else { .None }
+    if from is .Some(p) {
+        let resumed = try peer.call("session/resume", antigravity_acp.session_params(.Some(p.session.clone()), t.cwd, servers), agent_program.CALL_MS)
+        // It may have forgotten the session. Then all goes into a new one.
+        if resumed is .Ok(answer) { return t.set_up(mut peer, p.session, answer, can, from)? }
+    }
+    let new = antigravity_acp.session_params(.None, t.cwd, servers)
+    let answer = peer.call("session/new", new, agent_program.CALL_MS) catch {
+        e => {
+            let has_way = t.key.is_some() || t.uses_cloud
+            let .Some(login) = antigravity_acp.login_params(can, t.key.is_some()) else { fail e }
+            if !has_way || !antigravity_acp.needs_login(e) { fail e }
+            peer.call("authenticate", login, agent_program.CALL_MS)?
+            peer.call("session/new", new, agent_program.CALL_MS)?
+        }
+    }
+    t.set_up(mut peer, antigravity_acp.session_id(answer)?, answer, can, .None)?
+}
+
+/// Chooses the model, how much it thinks and that it asks. `answer` is what the program said about the session.
+priv fn AntigravityTurn.set_up(
+    t: AntigravityTurn, mut peer: agent_program.Peer, id: str, answer: std.json.Value, can: antigravity_acp.Abilities, from: Option<antigravity_acp.ResumePoint>,
+) -> AntigravitySession needs { std.sys.Clock } fails { inference.CallError } {
+    let choices = antigravity_acp.Choices.of(answer)
+    let model = choices.model_for(t.request.model)
+    if choices.choose_model(id, model) is .Some(change) {
+        match (try peer.call(change.method, change.params, agent_program.CALL_MS)) {
+            .Ok(now) => choices.update(now)
+            // One that can't choose has only one model.
+            .Err(e) => if !(change.method == "session/set_model" && e.code == .Some("-32601")) {
+                let names = choices.model_names()
+                let offered = if names.is_empty() { "none advertised" } else { std.text.join(names, ", ") }
+                fail about(e, "Antigravity ACP failed to select model '${model}': ${e.message}. Available models: ${offered}")
+            }
+        }
+    }
+    if antigravity_acp.effort(t.request.options) is .Some(effort) {
+        if choices.choose_effort(id, effort) is .Some(change) {
+            // The turn works without it too.
+            if (try peer.call(change.method, change.params, agent_program.CALL_MS)) is .Ok(now) { choices.update(now) }
+        }
+    }
+    if choices.choose_mode(id)? is .Some(change) {
+        peer.call(change.method, change.params, agent_program.CALL_MS) catch { e => fail about(e, "Antigravity can't be made to ask for permission: ${e.message}") }
+    }
+    if t.request.tools_are_off() {
+        let change = antigravity_acp.no_tools(id)
+        peer.call(change.method, change.params, agent_program.CALL_MS) catch { e => fail about(e, "Antigravity ACP failed to disable tools for this turn: ${e.message}") }
+    }
+    AntigravitySession { id: id.clone(), model, takes_images: can.takes_images, from: from.clone() }
+}
+
+/// `e` with another message, unless that is about something else.
+priv fn about(e: inference.CallError, message: str) -> inference.CallError {
+    let out = e.clone()
+    if e.kind is .Refused && !antigravity_acp.needs_login(e) { out.message = message.clone() }
+    out
+}
+
+/// The system prompt with what it has to know about Cowork's tools.
+priv fn AntigravityTurn.system_prompt(t: AntigravityTurn) -> str {
+    let own = t.request.system_prompt.clone()
+    let .Some(note) = agent_program.tool_note(t.tools) else { return own }
+    let how = "If you have no tools with these names, call `call_mcp_tool` with the server name `${agent_program.SERVER_NAME}` and the name in parentheses."
+    if own.trim() == "" { "${note}\n${how}" } else { "${own}\n\n${note}\n${how}" }
+}
+
+/// Sends the prompt and follows the turn until the program has answered it.
+priv fn AntigravityTurn.prompt(
+    t: AntigravityTurn, mut peer: agent_program.Peer, session: str, blocks: Vec<std.json.Value>, mut updates: antigravity_acp.Updates, changes: agent_program.FileChanges,
+    mut gate: inference.Gate,
+) -> std.json.Value
+    needs { inference.StreamOutput, agent_program.HostTools, std.tasks.Tasks } fails { inference.CallError } {
+    let outbox = agent_program.Outbox.new(true)
+    defer outbox.close()
+    let asked = peer.ask("session/prompt", antigravity_acp.prompt_params(session, blocks))?
+    // A task can't be given a question directly, so each takes one from here.
+    let waiting: std.sync.Channel<Asking> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move waiting)
+    scope {
+        // Each returns the id of its question if the turn ended first.
+        let questions = Vec.new_linear<std.tasks.Task<Option<std.json.Value>, std.tasks.NoError>>()
+        let answer: Result<std.json.Value, inference.CallError> = loop {
+            match (try peer.next(outbox)) {
+                .Err(e) => break .Err(e)
+                .Ok(.None) => {}
+                .Ok(.Some(.Reply { id, result })) => if id == asked { break result }
+                .Ok(.Some(.Notice { method, params })) => if method == "session/update" {
+                    let found: Vec<inference.StreamEvent> = []
+                    updates.add(params, { name => t.our_tool(name) }, mut found)
+                    for e in found { gate.send(e) }
+                    if antigravity_acp.ended_call(params) is .Some(call) { changes.ended(call) }
+                }
+                .Ok(.Some(.Call { id, method, params })) => {
+                    if method == ASKS_PERMISSION {
+                        let known: Option<std.json.Value> = if antigravity_acp.call_id(params) is .Some(call) { updates.about(call) } else { .None }
+                        let _ = waiting.try_send(Asking { id, question: antigravity_acp.Question.of(params, known) })
+                        questions.push(fork { t.answer_next(waiting, outbox, changes) })
+                    } else { outbox.refuse(id, -32601, "Unsupported ACP client method: ${method}") }
+                }
+            }
+        }
+        // It has to know that the turn is over before it hears that nobody answered.
+        if answer is .Err(_) { outbox.tell("session/cancel", antigravity_acp.cancel_params(session)) }
+        std.tasks.scope_token().cancel()
+        questions.drain_with { move q => if q.join_ok() is .Some(id) { outbox.answer(id, antigravity_acp.no_answer()) } }
+        peer.say_last(outbox)
+        changes.all_ended()
+        answer?
+    }
+}
+
+priv struct Asking { id: std.json.Value, question: antigravity_acp.Question }
+
+/// Answers one of `waiting`. Returns its id if the turn ends first.
+priv fn AntigravityTurn.answer_next(
+    t: AntigravityTurn, waiting: std.sync.Channel<Asking>, outbox: agent_program.Outbox, changes: agent_program.FileChanges,
+) -> Option<std.json.Value> needs { agent_program.HostTools, std.tasks.Tasks } {
+    let .Ok(Asking { id, question }) = waiting.try_recv() else { return .None }
+    let yes = t.approves(question, changes)
+    if std.tasks.scope_cancelled() { return .Some(id) }
+    outbox.answer(id, antigravity_acp.permission(question.params, yes))
+    .None
+}
+
+priv fn AntigravityTurn.our_tool(t: AntigravityTurn, name: str) -> Option<str> { agent_program.our_tool(t.tools, name, true) }
+
+/// Whether Antigravity may go on with what it asks about.
+priv fn AntigravityTurn.approves(t: AntigravityTurn, q: antigravity_acp.Question, changes: agent_program.FileChanges) -> bool
+    needs { agent_program.HostTools, std.tasks.Tasks } {
+    let call = q.call ?? ""
+    if q.our_tool({ name => t.our_tool(name) }) is .Some(tool) {
+        // Cowork asks when it runs the tool. But nothing may be decided about files until it has.
+        return !agent_program.may_change_files(tool) || (changes.decide(call, true) { true })
+    }
+    if !q.is_open(t.request.tools_are_off(), t.request.allowed_tools) { return false }
+    let like = q.like()
+    let touches = false
+    let alters = false
+    for tool in like {
+        touches = touches || agent_program.touches_files(tool)
+        alters = alters || agent_program.changes_files(tool)
+    }
+    if !touches { return agent_program.HostTools.approves(ASKS_PERMISSION, q.params) }
+    changes.decide(call, alters) { agent_program.HostTools.approves(ASKS_PERMISSION, q.params) }
+}
+
+priv const ASKS_PERMISSION: str = "session/request_permission"

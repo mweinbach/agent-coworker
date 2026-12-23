@@ -1,0 +1,140 @@
+/// Goes through what `crates/cowork-providers/src/antigravity_acp/blood_interop_tests.rs` saved.
+namespace antigravity_acp
+
+priv fn cases(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    interop.cases("antigravity_acp", name)?
+}
+
+priv fn check_same(what: str, blood: std.json.Value, rust: std.json.Value) { assert interop.difference(what, blood, rust) == .None }
+
+priv fn text_or_null(s: Option<str>) -> std.json.Value { if s is .Some(x) { loose.text(x) } else { .Null } }
+
+/// The tools of Cowork's that all cases have, under the names that Antigravity may use for them.
+priv fn ours(raw: str) -> Option<str> {
+    for front in ["mcp__cowork__", "cowork/", "cowork:", "cowork__"] {
+        for name in ["todoWrite", "webFetch"] {
+            if raw.ends_with(name) && std.text.eq_ignore_ascii_case(raw[0..raw.len() - name.len()], front) { return .Some(name.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn request_in(input: std.json.Value) -> inference.StepRequest fails { wire.Invalid } {
+    let r = interop.request_in(interop.str_in(input, "model"), input)?
+    if loose.value_at(input, "allowed") is .Some(names) { r.allowed_tools = .Some([n.as_str() ?? "" for n in loose.items_of(names)]) }
+    if loose.value_at(input, "continuation") is .Some(c) { r.continuation = .Some(wire.decode<inference.Continuation>(c)?) }
+    r
+}
+
+test "prompts are the same" {
+    provide { std.sys.Host } {
+        for c in cases("prompts")? {
+            let messages = request_in(c)?.messages
+            check_same(c.encode(), loose.list(whole_prompt(interop.str_in(c, "system"), messages, true)), interop.get(c, "whole"))
+            check_same(c.encode(), loose.list(new_messages(messages, true)), interop.get(c, "new"))
+        }
+    }
+}
+
+test "efforts are the same" {
+    provide { std.sys.Host } {
+        for c in cases("efforts")? {
+            // Rust has no word for none.
+            let e = effort(config_core.object_of(interop.get(c, "options")) ?? Map.new()).filter { e => e != "none" }
+            check_same(c.encode(), text_or_null(e), interop.get(c, "effort"))
+        }
+    }
+}
+
+test "what a missing login is called" {
+    provide { std.sys.Host } {
+        for c in cases("logins")? { assert explained(failed(interop.str_in(c, "message"))).message == interop.str_in(c, "explained") }
+    }
+}
+
+test "the same sessions go on" {
+    provide { std.sys.Host } {
+        let some: u64 = 0
+        for c in cases("resumes")? {
+            let request = request_in(interop.get(c, "input"))?
+            let p = resume_point(request, request.tools)
+            check_same(c.encode(), text_or_null(if p is .Some(x) { .Some(x.session.clone()) } else { Option<str>.None }), interop.get(c, "session"))
+            check_same(c.encode(), if p is .Some(x) { std.json.Value.from_u64(x.first_new) } else { .Null }, interop.get(c, "first_new"))
+            if p is .Some(x) {
+                assert x.cost == .Some(0.5)
+                some += 1
+            }
+        }
+        assert some > 10
+    }
+}
+
+test "the same is allowed" {
+    provide { std.sys.Host } {
+        for c in cases("permissions")? {
+            let params = interop.get(c, "params")
+            let q = Question.of(params, .None)
+            let allowed: Option<Vec<str>> = if loose.value_at(c, "allowed") is .Some(names) { .Some([n.as_str() ?? "" for n in loose.items_of(names)]) } else { .None }
+            let like = q.like()
+            like.sort()
+            let blood = loose.object([
+                ("ours", text_or_null(q.our_tool({ name => ours(name) }))), ("open", loose.flag(q.is_open(interop.get(c, "off") == loose.flag(true), allowed))),
+                ("like", loose.list([loose.text(t) for t in like])), ("call", text_or_null(q.call)), ("yes", permission(params, true)), ("no", permission(params, false)),
+            ])
+            let rust = loose.object([
+                ("ours", interop.get(c, "ours")), ("open", interop.get(c, "open")), ("like", interop.get(c, "like")), ("call", interop.get(c, "call")), ("yes", interop.get(c, "yes")), ("no", interop.get(c, "no")),
+            ])
+            check_same(c.encode(), blood, rust)
+        }
+    }
+}
+
+test "usage is the same" {
+    provide { std.sys.Host } {
+        for c in cases("usages")? {
+            let u = usage_in(interop.get(c, "value"))
+            check_same(c.encode(), if u is .Some(x) { interop.json_of<protocol.TurnUsage>(x) } else { .Null }, interop.get(c, "usage"))
+        }
+        for c in cases("costs")? { assert turn_cost(interop.get(c, "session").as_f64(), interop.get(c, "before").as_f64()) == (interop.get(c, "turn").as_f64(), interop.get(c, "all").as_f64()) }
+    }
+}
+
+priv fn asked(method: str, params: std.json.Value) -> std.json.Value { loose.object([("method", loose.text(method)), ("params", params.clone())]) }
+
+test "a session is set up the same way" {
+    provide { std.sys.Host } {
+        for c in cases("setups")? {
+            let r = request_in(interop.get(c, "input"))?
+            let choices = Choices.of(interop.get(c, "session"))
+            let out: Vec<std.json.Value> = [asked("initialize", hello("1.0")), asked("session/new", session_params(.None, "/work", if r.tools.is_empty() || r.tools_are_off() { loose.list([]) } else { loose.list([loose.text("ours")]) }))]
+            if choices.choose_model("s1", choices.model_for(r.model)) is .Some(x) { out.push(asked(x.method, x.params)) }
+            if choices.choose_effort("s1", effort(r.options) ?? "") is .Some(x) { out.push(asked(x.method, x.params)) }
+            if r.tools_are_off() { out.push(asked(no_tools("s1").method, no_tools("s1").params)) }
+            if r.system_prompt != "" { out.push(asked("session/prompt", prompt_params("s1", whole_prompt(r.system_prompt, r.messages, true)))) }
+            check_same(c.encode(), loose.list(out), interop.get(c, "heard"))
+        }
+    }
+}
+
+test "turns are the same" {
+    provide { std.sys.Host } {
+        for c in cases("streams")? {
+            let r = request_in(interop.get(c, "input"))?
+            let before: Option<f64> = if resume_point(r, r.tools) is .Some(p) { p.cost } else { .None }
+            let u = Updates.new("t1", "s1")
+            let events: Vec<inference.StreamEvent> = []
+            for f in loose.items_of(interop.get(c, "frames")) {
+                if loose.string_at(f, "method") == .Some("session/update") { u.add(interop.get(f, "params"), { name => ours(name) }, mut events) }
+            }
+            let (message, usage) = u.finish(interop.get(c, "answer"), "msg-1", "2026-12-01T00:00:00Z", "pro", mut events)
+            let (cost, all) = turn_cost(usage.estimated_cost_usd, before)
+            usage.estimated_cost_usd = cost
+            check_same(c.encode(), loose.list([interop.event_json(e) for e in events]), interop.get(c, "events"))
+            check_same(c.encode(), loose.object([("message", interop.json_of<inference.Message>(message)), ("usage", interop.json_of<protocol.TurnUsage>(usage))]), interop.get(c, "end"))
+            let after = continuation_after(r, r.tools, "s1", message, all)
+            let kept: std.json.Value = if after is .Some(x) { interop.json_of<inference.Continuation>(x) } else { .Null }
+            let rust = interop.get(c, "continuation")
+            for key in ["provider", "model", "sessionId", "sessionCostUsd"] { check_same(c.encode(), interop.get(kept, key), interop.get(rust, key)) }
+        }
+    }
+}

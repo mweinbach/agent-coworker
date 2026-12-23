@@ -1,0 +1,56 @@
+/// The tools of Antigravity, and which of Cowork's they are like.
+namespace antigravity_acp
+
+/// What Antigravity calls all tools of MCP servers through.
+priv const WRAPPER: str = "call_mcp_tool"
+
+/// `call` without that wrapper: with the name of the tool that is meant and what it gets. Its kind is left out then,
+/// because it says that a shell command is run.
+fn unwrapped(call: std.json.Value) -> std.json.Value {
+    if explicit_name(call) != .Some(WRAPPER.clone()) { return call.clone() }
+    let .Some(input) = loose.value_at(call, "rawInput") else { return call.clone() }
+    let (.Some(server), .Some(tool)) = (word_at(input, ["ServerName"]), word_at(input, ["ToolName"])) else { return call.clone() }
+    let new = std.json.object()
+    let .Object { keys, values } = call else { return call.clone() }
+    for i in 0..keys.len() { if !config_core.one_of(keys[i], ["toolName", "tool_name", "name", "kind", "rawInput"]) { new.push(keys[i], values[i].clone()) } }
+    new.push("name", loose.text("mcp__${server}__${tool}"))
+    new.push("rawInput", loose.value_at(input, "Arguments") ?? loose.object([]))
+    new.finish()
+}
+
+/// The name that a program would use for the tool. A title is for people and can say anything.
+fn explicit_name(call: std.json.Value) -> Option<str> { word_at(call, ["toolName", "tool_name", "name"]) }
+
+/// What Cowork calls the tools that do the same as the one called `name`. Empty if we don't know it.
+fn like_name(name: str) -> Vec<str> {
+    let n = std.text.ascii_lower_str(name.trim().clone())
+    if n.starts_with("mcp_") { return ["mcpCall"] }
+    match n {
+        "bash" | "shell" | "exec" | "execute" | "run_cmd" | "run_command" | "terminal" | "command_status" | "send_command_input" => ["bash"]
+        "read" | "read_file" | "view_file" | "view_file_outline" | "view_code_item" | "list_dir" => ["read"]
+        "write" | "write_file" | "write_to_file" | "create_file" => ["write"]
+        "edit" | "edit_file" | "replace_file_content" | "multi_replace_file_content" | "apply_patch" => ["edit"]
+        "glob" | "find_by_name" | "list_files" => ["glob"]
+        "grep" | "grep_search" | "search_files" => ["grep"]
+        "webfetch" | "web_fetch" | "read_url_content" | "fetch_url" => ["webFetch"]
+        "websearch" | "web_search" | "search_web" => ["webSearch"]
+        "askuserquestion" | "ask_user" => ["AskUserQuestion"]
+        "todowrite" | "todo_write" => ["todoWrite"]
+        "skill" => ["skill"]
+        "spawnagent" | "invoke_subagent" | "agent" | "task" => ["spawnAgent"]
+        _ => []
+    }
+}
+
+/// The same for a kind of tool, as the protocol has them. Empty for one that says nothing, such as `other`.
+fn like_kind(kind: str) -> Vec<str> {
+    match std.text.ascii_lower_str(kind.trim().clone()) {
+        "execute" => ["bash"]
+        "read" => ["read"]
+        "edit" => ["edit", "write"]
+        "delete" | "move" => ["write"]
+        "search" => ["grep", "glob"]
+        "fetch" => ["webFetch", "webSearch"]
+        _ => []
+    }
+}

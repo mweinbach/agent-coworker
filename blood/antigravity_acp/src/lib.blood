@@ -1,0 +1,55 @@
+/// `antigravity_acp`: makes the requests for Antigravity and reads what it sends during a turn.
+/// Except for what is listed here, requests, events and messages are the same as in the Rust build.
+///
+/// - [[hello]], [[session_params]] and [[prompt_params]] are what we ask, and [[Abilities]] is what it can do.
+/// - [[Choices]] are the model, the thinking level and the mode of a session.
+/// - [[Updates]] reads what happens during the turn.
+/// - [[Question]] is something it wants permission for.
+/// - [[resume_point]] and [[continuation_after]] go on from one turn to the next.
+///
+/// Different from Rust on purpose:
+/// - A program with another version of the protocol is refused.
+/// - We only use what the program says it can do: going on with a session, tools over HTTP, and pictures. Without the
+///   last, the prompt says that a picture is missing.
+/// - The session is put into the mode that asks before it changes something. In another one, Antigravity approves edits
+///   itself and Cowork never hears of them.
+/// - A Cowork tool that Antigravity calls through its `call_mcp_tool` is recognised, in permission requests and in
+///   events. Rust takes it for a shell command and refuses it.
+/// - A permission request that names only the call gets the rest from what was said about the call before.
+/// - A model that isn't offered is replaced by the one the session has, and the message and the costs name that one.
+///   Rust takes the first in the alphabet, and names the one that was asked for.
+/// - The effort `none` picks that level if the model has it. A level is only set if it's offered. What already has the
+///   right value isn't set again.
+/// - `inputTokens` without the cached ones, as Antigravity sends it, gets them added. Rust loses them.
+/// - A new `messageId` begins a new text. There is no blank line between texts if the second brings its own.
+/// - The name of a tool stays when a later update has only a title.
+/// - Of `rawOutput` and `content` the first that isn't empty is the result.
+/// - A tool call can end as `cancelled`, which counts as failed.
+/// - A missing login is explained wherever it shows, not only when a session begins. With a key or Google Cloud's login the
+///   program is asked once to sign in with that.
+/// - The system prompt also says how to call Cowork's tools through `call_mcp_tool`.
+/// - When a turn is stopped, open permission requests are answered with `cancelled`, as the protocol wants it.
+///
+/// Not here yet: which models Antigravity has, and signing in with a browser.
+namespace antigravity_acp
+
+/// The provider's id, which is also the `api` of its messages.
+pub const API: str = "antigravity-acp"
+
+/// The value at the end of `path`, unless it's null.
+fn at(v: std.json.Value, path: [str]) -> Option<std.json.Value> {
+    let here = v.clone()
+    for key in path { here = loose.value_at(here, key) ?? { return .None } }
+    .Some(here)
+}
+
+/// The text at the first of `keys` that has one, without the space around it.
+fn word_at(v: std.json.Value, keys: [str]) -> Option<str> {
+    for key in keys { if loose.text_at(v, key) is .Some(s) { if s.trim() != "" { return .Some(s.trim().clone()) } } }
+    .None
+}
+
+/// The first of the two that is there.
+fn either<T>(move a: Option<T>, move b: Option<T>) -> Option<T> { if a.is_some() { a } else { b } }
+
+fn failed(message: str) -> inference.CallError { inference.CallError { message: message.clone() } }

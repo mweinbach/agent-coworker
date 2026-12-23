@@ -63,12 +63,14 @@ pub(crate) fn object(v: &Value) -> Map<String, Value> {
     v.as_object().cloned().unwrap_or_default()
 }
 
-/// Leaves out what the Blood events don't have, and whatever is empty.
+/// Leaves out what the Blood events don't have, and whatever is empty. What a tool gave stays as it is.
 pub(crate) fn event_json(event: &StreamEvent) -> Value {
     let mut fields = object(&serde_json::to_value(event).unwrap());
     fields.remove("turn_id");
     fields.retain(|key, v| {
-        key == "arguments" || !(v.is_null() || *v == json!(false) || *v == json!([]))
+        key == "arguments"
+            || key == "result"
+            || !(v.is_null() || *v == json!(false) || *v == json!([]))
     });
     Value::Object(fields)
 }

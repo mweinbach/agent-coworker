@@ -109,9 +109,9 @@ priv fn run_steps(
     std.os.Libc, model_http.AppleTlsSys, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
 } {
     let own = aws.clone()
-    provide { Kept(move sent), model_http.SystemTls, model_http.KeptConnections } {
+    provide { Kept(move sent), agent_program.NoHostTools, model_http.SystemTls, model_http.KeptConnections } {
         for _ in 0..count {
-            let result = try step(spec, request, catalog, no_internet(), mut own)
+            let result = try step(spec, request, catalog, no_internet(), mut own, Programs {})
             all.with { mut a => a.push(result.clone()) }
         }
     }

@@ -1,0 +1,224 @@
+/// What Antigravity does during a turn, as it says it.
+namespace antigravity_acp
+
+/// Reads the `session/update` notices of one turn.
+pub struct Updates {
+    priv turn: str,
+    priv session: str,
+    priv thought: Writing = Writing {},
+    priv text: Writing = Writing {},
+    priv calls: Map<str, Call> = Map.new(),
+    priv usage: protocol.TurnUsage = protocol.TurnUsage { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+}
+
+/// Text that comes in pieces. Something else can come in between, and then a new part begins.
+priv struct Writing {
+    all: str = "",
+    /// The part that isn't over yet.
+    part: Option<str> = .None,
+    /// The number of the part that comes next.
+    next: u64 = 0,
+    /// The message that the part is from.
+    message: Option<str> = .None,
+}
+
+priv struct Call {
+    /// The newest value of each field.
+    fields: Map<str, std.json.Value> = Map.new(),
+    name: str = "",
+    /// Whether that name is more than a title.
+    is_named: bool = false,
+    input: Map<str, std.json.Value> = Map.new(),
+    output: Option<std.json.Value> = .None,
+    began: bool = false,
+    /// Whether the events have the input yet.
+    has_told: bool = false,
+    ended: bool = false,
+}
+
+/// `turn` is the turn's id.
+pub fn Updates.new(turn: str, session: str) -> Updates { Updates { turn: turn.clone(), session: session.clone() } }
+
+/// Reads the `params` of one notice and adds what it means to `out`. `ours` gives the tool of Cowork's for the name
+/// that Antigravity uses, if there is one.
+pub fn Updates.add(mut u: Updates, params: std.json.Value, ours: |str| -> Option<str>, mut out: Vec<inference.StreamEvent>) {
+    if loose.string_at(params, "sessionId") is .Some(id) { if id != u.session { return } }
+    let update = loose.member(params, "update") ?? params.clone()
+    match kind_of(update) {
+        "agent_thought_chunk" => if chunk(update) is .Some(piece) { u.think(piece, loose.text_at(update, "messageId"), mut out) }
+        "agent_message_chunk" => if chunk(update) is .Some(piece) { u.write(piece, loose.text_at(update, "messageId"), mut out) }
+        "tool_call" | "tool_call_update" => if word_at(update, ["toolCallId"]) is .Some(id) { u.use_tool(id, update, ours, mut out) }
+        "usage_update" => if usage_in(update) is .Some(new) { merge_usage(mut u.usage, new) }
+        _ => {}
+    }
+}
+
+priv fn kind_of(update: std.json.Value) -> str { loose.string_at(update, "sessionUpdate") ?? loose.string_at(update, "type") ?? "" }
+
+/// The call that ended with this notice.
+pub fn ended_call(params: std.json.Value) -> Option<str> {
+    let update = loose.member(params, "update") ?? params.clone()
+    let is_call = kind_of(update) is "tool_call" | "tool_call_update"
+    if is_call && has_ended(loose.string_at(update, "status") ?? "") { word_at(update, ["toolCallId"]) } else { .None }
+}
+
+priv fn has_ended(status: str) -> bool { status is "completed" | "failed" | "cancelled" }
+
+priv fn chunk(update: std.json.Value) -> Option<str> {
+    let content = loose.value_at(update, "content") ?? .Null
+    either(loose.text_at(content, "text"), either(loose.text_at(update, "text"), loose.text_at(update, "delta")))
+}
+
+/// All that was said about a call so far, for [[Question.of]].
+pub fn Updates.about(u: Updates, call: str) -> Option<std.json.Value> {
+    let .Some(c) = u.calls.get_view(call) else { return .None }
+    .Some(config_core.object_value(c.fields))
+}
+
+/// Whether a new part begins with this piece. A part is from one message.
+priv fn Writing.is_new(w: Writing, message: Option<str>) -> bool { w.part.is_none() || (w.message.is_some() && message.is_some() && w.message != message) }
+
+priv fn Writing.add(mut w: Writing, piece: str) {
+    w.all.push(piece)
+    let part = std.mem.take(mut w.part) ?? ""
+    part.push(piece)
+    w.part = .Some(part)
+}
+
+priv fn Updates.think(mut u: Updates, piece: str, message: Option<str>, mut out: Vec<inference.StreamEvent>) {
+    u.end_text(mut out)
+    if u.thought.is_new(message) {
+        u.end_thought(mut out)
+        out.push(.ThinkingStart { stream_id: u.thought_id(), mode: .Summary })
+        u.thought.message = message.clone()
+    }
+    u.thought.add(piece)
+    out.push(.ThinkingDelta { stream_id: u.thought_id(), mode: .Summary, delta: piece.clone() })
+}
+
+priv fn Updates.write(mut u: Updates, piece: str, message: Option<str>, mut out: Vec<inference.StreamEvent>) {
+    u.end_thought(mut out)
+    if u.text.is_new(message) {
+        u.end_text(mut out)
+        out.push(.TextStart { block_index: u.text.next })
+        u.text.message = message.clone()
+        if u.text.all != "" && !piece.starts_with("\n") { u.text.all.push("\n\n") }
+    }
+    u.text.add(piece)
+    out.push(.TextDelta { block_index: u.text.next, delta: piece.clone() })
+}
+
+priv fn Updates.thought_id(u: Updates) -> str { "${u.turn}:acp-think-${u.thought.next}" }
+
+priv fn Updates.end_thought(mut u: Updates, mut out: Vec<inference.StreamEvent>) {
+    let .Some(text) = std.mem.take(mut u.thought.part) else { return }
+    out.push(.ThinkingEnd { stream_id: u.thought_id(), mode: .Summary, text })
+    u.thought.next += 1
+}
+
+priv fn Updates.end_text(mut u: Updates, mut out: Vec<inference.StreamEvent>) {
+    let .Some(text) = std.mem.take(mut u.text.part) else { return }
+    out.push(.TextEnd { block_index: u.text.next, text })
+    u.text.next += 1
+}
+
+priv fn Updates.use_tool(mut u: Updates, id: str, update: std.json.Value, ours: |str| -> Option<str>, mut out: Vec<inference.StreamEvent>) {
+    let c = u.calls.remove(id) ?? Call {}
+    if !c.ended {
+        if update is .Object { keys, values } {
+            for i in 0..keys.len() { if !values[i].is_null() { c.fields.insert(keys[i].clone(), values[i].clone()) } }
+        }
+        let is_renamed = c.rename(update, ours)
+        let has_new_input = c.take_input(update)
+        c.take_output(update)
+        let status = loose.string_at(update, "status") ?? ""
+        c.ended = has_ended(status)
+        if !c.began {
+            c.began = true
+            u.end_text(mut out)
+            u.end_thought(mut out)
+            out.push(.ToolCallStart { key: id.clone(), name: c.name.clone(), initial_args: if c.input.is_empty() { .None } else { .Some(c.input.clone()) } })
+        }
+        if (if c.has_told { has_new_input || (c.ended && is_renamed) } else { !c.input.is_empty() || c.ended }) {
+            c.has_told = true
+            out.push(.ToolCallEnd { key: id.clone(), name: c.name.clone(), arguments: .Some(c.input.clone()) })
+        }
+        if c.ended {
+            // Thinking goes on while a tool that began before it ends.
+            u.end_text(mut out)
+            out.push(.ToolResult { key: id.clone(), name: c.name.clone(), result: c.output.clone() ?? .Null, is_error: status != "completed" })
+        }
+    }
+    u.calls.insert(id.clone(), c)
+}
+
+/// Whether the call has another name now.
+priv fn Call.rename(mut c: Call, update: std.json.Value, ours: |str| -> Option<str>) -> bool {
+    // An update can leave out what the first notice said, such as the name of the wrapper.
+    let known = unwrapped(config_core.object_value(c.fields))
+    let said = explicit_name(update).is_some()
+    let raw: Option<str> = if said { explicit_name(known) } else if c.is_named { .None } else { word_at(update, ["title", "kind"]) }
+    let name = if raw is .Some(r) { ours(r) ?? r } else if c.name == "" { "tool" } else { return false }
+    c.is_named = c.is_named || said
+    let is_new = name != c.name
+    c.name = name
+    is_new
+}
+
+/// Whether there is something new in the input.
+priv fn Call.take_input(mut c: Call, update: std.json.Value) -> bool {
+    if loose.value_at(update, "rawInput").is_none() { return false }
+    let .Some(raw) = loose.value_at(unwrapped(config_core.object_value(c.fields)), "rawInput") else { return false }
+    let fresh = config_core.object_of(raw) ?? {
+        let whole: Map<str, std.json.Value> = Map.new()
+        whole.insert("rawInput", raw)
+        whole
+    }
+    let is_new = false
+    for (key, value) in fresh.entries() {
+        if loose.same_or_missing(c.input.get_cloned(key), .Some(value.clone())) { continue }
+        c.input.insert(key.clone(), value.clone())
+        is_new = true
+    }
+    is_new
+}
+
+priv fn Call.take_output(mut c: Call, update: std.json.Value) {
+    let found: Option<std.json.Value> = .None
+    for key in ["rawOutput", "content"] {
+        let .Some(x) = loose.value_at(update, key) else { continue }
+        if !is_empty(x) {
+            c.output = .Some(x)
+            return
+        }
+        if found.is_none() { found = .Some(x) }
+    }
+    if c.output.is_none() { c.output = found }
+}
+
+priv fn is_empty(v: std.json.Value) -> bool {
+    match v { .Str { value } => value == "", .List { items } => items.len() == 0, .Object { keys, .. } => keys.len() == 0, _ => false }
+}
+
+/// The message and what the turn took, now that the program has answered the prompt with `answer`. The cost is that of the
+/// whole session. See [[turn_cost]]. `id`, `created_at` and `model` are for the message.
+pub fn Updates.finish(
+    mut u: Updates, answer: std.json.Value, id: str, created_at: str, model: str, mut out: Vec<inference.StreamEvent>,
+) -> (inference.Message, protocol.TurnUsage) {
+    if usage_in(answer) is .Some(new) { merge_usage(mut u.usage, new) }
+    u.end_thought(mut out)
+    u.end_text(mut out)
+    let content: Vec<inference.ContentBlock> = []
+    if u.thought.all != "" { content.push(.Thinking { text: u.thought.all.clone() }) }
+    if u.text.all != "" { content.push(.Text { text: u.text.all.clone() }) }
+    let why: inference.StopReason = match loose.string_at(answer, "stopReason") ?? "" {
+        "max_tokens" | "max_turn_requests" => .Length
+        "refusal" => .Error
+        "cancelled" => .Aborted
+        _ => .Stop
+    }
+    let message = inference.Message {
+        id: id.clone(), role: .Assistant, content, provider: .Some(API), api: .Some(API), model: .Some(model.clone()), stop_reason: .Some(why), created_at: created_at.clone(),
+    }
+    (message, u.usage.clone())
+}

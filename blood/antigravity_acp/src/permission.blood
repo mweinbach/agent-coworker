@@ -1,0 +1,144 @@
+/// What Antigravity asks permission for, and how to answer. If in doubt, the answer is no.
+namespace antigravity_acp
+
+/// A `session/request_permission`.
+pub struct Question {
+    /// All that is known, in the form of the request. This is what to show to whoever decides.
+    pub params: std.json.Value,
+    /// The call that it's about.
+    pub call: Option<str>,
+    /// As [[explicit_name]].
+    priv name: Option<str>,
+    priv title: Option<str>,
+    priv kind: Option<str>,
+    /// What the tool gets.
+    priv input: Option<std.json.Value>,
+}
+
+/// `known` is what came before about the same call, from [[Updates.about]]. The request itself may name only the call.
+pub fn Question.of(params: std.json.Value, known: Option<std.json.Value>) -> Question {
+    let call = unwrapped(completed(loose.value_at(params, "toolCall") ?? .Null, known))
+    let all = std.json.object()
+    if params is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != "toolCall" { all.push(keys[i], values[i].clone()) } } }
+    if !call.is_null() { all.push("toolCall", call) }
+    Question {
+        params: all.finish(), call: call_id(params), name: either(explicit_name(call), explicit_name(params)), title: word_at(call, ["title"]),
+        kind: first_text(call, params, ["kind"]), input: either(input_of(call), input_of(params)),
+    }
+}
+
+/// The call that a request is about.
+pub fn call_id(params: std.json.Value) -> Option<str> { first_text(loose.value_at(params, "toolCall") ?? .Null, params, ["toolCallId", "id"]) }
+
+/// `call` with what only `known` has.
+priv fn completed(call: std.json.Value, known: Option<std.json.Value>) -> std.json.Value {
+    let .Some(.Object { keys, values }) = known else { return call.clone() }
+    if !call.is_object() && !call.is_null() { return call.clone() }
+    let all = std.json.object()
+    if call is .Object { keys: own, values: theirs } { for i in 0..own.len() { if !theirs[i].is_null() { all.push(own[i], theirs[i].clone()) } } }
+    for i in 0..keys.len() { if loose.value_at(call, keys[i]).is_none() { all.push(keys[i], values[i].clone()) } }
+    all.finish()
+}
+
+priv fn input_of(v: std.json.Value) -> Option<std.json.Value> { first(v, ["rawInput", "input", "arguments"]) }
+
+/// The value of the first of `keys` that is there, even if it's null.
+priv fn first(v: std.json.Value, keys: [str]) -> Option<std.json.Value> {
+    for key in keys { if loose.member(v, key) is .Some(x) { return .Some(x) } }
+    .None
+}
+
+/// The text at the first of `keys` in `call`, or else at the first of them in `params`.
+priv fn first_text(call: std.json.Value, params: std.json.Value, keys: [str]) -> Option<str> {
+    let .Some(x) = either(first(call, keys), first(params, keys[0..1])) else { return .None }
+    let s = (x.as_str() ?? "").trim()
+    if s == "" { .None } else { .Some(s) }
+}
+
+/// Only an object can be checked.
+priv fn Question.is_readable(q: Question) -> bool { if q.input is .Some(x) { x.is_null() || x.is_object() } else { true } }
+
+/// The tool of Cowork's that this is about. `ours` gives it for the name that Antigravity uses, if there is one. Those
+/// need no permission here, because Cowork asks by itself when it runs them.
+pub fn Question.our_tool(q: Question, ours: |str| -> Option<str>) -> Option<str> {
+    // One of Antigravity's own tools can't pass for ours.
+    if !q.is_readable() || !like_kind(q.kind ?? "").is_empty() { return .None }
+    let .Some(name) = q.name else { return .None }
+    ours(name)
+}
+
+/// What Cowork calls the tools that do the same.
+pub fn Question.like(q: Question) -> Vec<str> {
+    let out = like_kind(q.kind ?? "")
+    for t in like_name(q.name ?? q.title ?? "") { if !out.contains(t) { out.push(t.clone()) } }
+    out
+}
+
+/// Whether the turn may use such a tool at all. If so, someone still has to approve it.
+pub fn Question.is_open(q: Question, tools_are_off: bool, allowed: Option<Vec<str>>) -> bool {
+    if tools_are_off || !q.is_readable() || q.fetches() { return false }
+    let .Some(names) = allowed else { return true }
+    let by_kind = like_kind(q.kind ?? "")
+    // The kind says what the tool really does, whatever it's called.
+    if !by_kind.is_empty() && !has_one(names, by_kind) { return false }
+    let name = (q.name ?? q.title ?? "").clone()
+    if name != "" && has_one(names, [name.clone()]) { return true }
+    let by_name = like_name(name)
+    if by_name.is_empty() { !by_kind.is_empty() } else { has_one(names, by_name) }
+}
+
+/// Whether one of `names` is in `allowed`, in upper or lower case.
+priv fn has_one(allowed: Vec<str>, names: Vec<str>) -> bool {
+    for a in allowed { for n in names { if std.text.eq_ignore_ascii_case(a.trim(), n) { return true } } }
+    false
+}
+
+/// Whether it opens an address itself. Only Cowork's `webFetch` is safe from addresses on the local network.
+priv fn Question.fetches(q: Question) -> bool {
+    if like_name(q.name ?? q.title ?? "").contains("webFetch") { return true }
+    if !std.text.eq_ignore_ascii_case(q.kind ?? "", "fetch") { return false }
+    // A search is of this kind too.
+    let searches = like_name(q.name ?? "").contains("webSearch")
+    !searches || (if q.input is .Some(x) { names_address(x, MOST_DEPTH) } else { false })
+}
+
+priv const MOST_DEPTH: u64 = 16
+
+/// Whether some field in it is for an address. True too if it's nested too deep to look.
+priv fn names_address(v: std.json.Value, depth: u64) -> bool {
+    if v.is_null() { return false }
+    if depth == 0 { return true }
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { if is_for_address(keys[i]) || names_address(values[i], depth - 1) { return true } }
+            false
+        }
+        .List { items } => {
+            for i in 0..items.len() { if names_address(items[i], depth - 1) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn is_for_address(key: str) -> bool {
+    let k = std.text.ascii_lower_str(key)
+    for end in ["url", "urls", "uri", "uris", "href"] { if k.ends_with(end) { return true } }
+    k.starts_with("url_") || k.starts_with("uri_")
+}
+
+/// The answer. We only ever allow this one call, because after `allow_always` Antigravity wouldn't ask again.
+pub fn permission(params: std.json.Value, approved: bool) -> std.json.Value {
+    let kinds: Vec<str> = if approved { ["allow_once", "reject_once", "reject_always"] } else { ["reject_once", "reject_always"] }
+    for kind in kinds {
+        for o in loose.items_of(loose.value_at(params, "options") ?? .Null) {
+            if loose.string_at(o, "kind") != .Some(kind.clone()) { continue }
+            let .Some(id) = loose.string_at(o, "optionId") else { continue }
+            return loose.object([("outcome", loose.object([("outcome", loose.text("selected")), ("optionId", loose.text(id))]))])
+        }
+    }
+    no_answer()
+}
+
+/// The answer when the turn is being stopped.
+pub fn no_answer() -> std.json.Value { loose.object([("outcome", loose.object([("outcome", loose.text("cancelled"))]))]) }

@@ -47,16 +47,16 @@ pub fn codex_env(home: str, ours: std.sys.EnvMap, workspace: str) -> std.sys.Env
     agent_program.child_env(ours, ["CODEX_"], set, workspace)
 }
 
-/// The environment for Antigravity. Call [[prepare_gemini_dir]] too.
+/// The environment for Antigravity. Call [[prepare_gemini_dir]] too, unless it uses the user's own login.
 pub fn antigravity_env(home: str, ours: std.sys.EnvMap, login: Option<ProxyLogin>, workspace: str) -> std.sys.EnvMap needs { std.sys.Fs } fails { inference.CallError } {
     create_home(antigravity_home(home))?
     let set: Map<str, str> = Map.new()
     if login is .Some(l) {
         set.insert("GOOGLE_GEMINI_BASE_URL", l.base_url.clone())
         set.insert("GEMINI_API_KEY", l.token.clone())
-        go_directly(mut set, ours)
-    }
-    if agent_releases.wants_google_cloud(ours) { set.insert("AGY_ADC_AUTH", "true") }
+    } else if agent_releases.wants_google_cloud(ours) { set.insert("AGY_ADC_AUTH", "true") }
+    // Cowork's tools are on this computer too.
+    go_directly(mut set, ours)
     agent_program.child_env(ours, ["ANTIGRAVITY_", "AGY_", "GEMINI_", "GOOGLE_API_KEY", "GOOGLE_GEMINI_"], set, workspace)
 }
 

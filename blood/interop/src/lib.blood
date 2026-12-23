@@ -71,7 +71,7 @@ pub fn read_stream<R: inference.AnswerReader>(mut reader: R, frames: std.json.Va
 priv fn add_phase(phase: Option<inference.TextPhase>, mut o: Map<str, std.json.Value>) { if phase is .Some(p) { o.insert("phase", loose.text(p.text())) } }
 
 /// The event as Rust writes it, without what is empty.
-priv fn event_json(e: inference.StreamEvent) -> std.json.Value {
+pub fn event_json(e: inference.StreamEvent) -> std.json.Value {
     let o: Map<str, std.json.Value> = Map.new()
     let kind = match e {
         .TextStart { block_index, phase } => {

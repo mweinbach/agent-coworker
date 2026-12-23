@@ -1,5 +1,31 @@
-/// `drawing_raster`: draws pages as pixels, and reads pictures.
+/// `drawing_raster`: a page as pixels, and the pictures of files.
+///
+/// [[rasterize]] draws one `drawing.Page`. A [[Raster]] draws many pages of a layout, and keeps glyphs and scaled pictures
+/// between them. Text comes from a [[GlyphSource]], so this package knows no fonts. [[decode_with]] reads a picture and
+/// hands what isn't made of pixels (EMF, WMF, SVG, PICT) to [[VectorPictures]].
 ///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - Edges are as dark as the exact area that a shape covers. Rust looks at 4 by 4 points in a pixel, so it knows 17 shades.
+/// - A blur is a true one with the size that was asked for. Rust does three averages of whole pixels, which makes a small
+///   blur wider than asked. A wide one is drawn with fewer pixels, where nothing small is left to see.
+/// - Hairlines are equally dark in all directions. In Rust they get thinner on a slant.
+/// - A picture is made smaller by its width and by its height. Rust looks only at the width, so a picture that is only
+///   pressed flat flickers. Pictures with an odd size don't lose their last row or column either.
+/// - A scaled picture is kept, so one that is used often, or shown in parts, is only made smaller once.
+/// - Dashes shorter than half a pixel become a paler line. Rust draws nothing when there are too many of them.
+/// - See-through text of a font without a bold face has one color. In Rust the lines around the letters overlap them.
+/// - TIFF: also palettes, gray with 2 and 4 bits or with alpha, JPEG with luma and chroma, fax with one or two dimensions,
+///   and colors that were multiplied by alpha are divided again. A damaged strip leaves the others.
+/// - A cut or damaged JPEG or PNG shows what is left of it. Rust can do so for most cut JPEGs, but not when a
+///   PNG is cut inside its pixels. For a PDF, such a JPEG is stored as pixels.
+/// - A page without colors becomes a gray PNG, which is smaller and faster to write.
+/// - The share in the name of a pattern (`pct250`) stops at 100. A huge one overflows in Rust.
+/// - Patterns and pictures live in `drawing.Pictures`.
+///
+/// Not read, as in Rust: ICO, TIFF with Lab, subsampled raw YCbCr or old-style JPEG, and BigTIFF. Orientation in Exif or TIFF
+/// is not followed.
 namespace drawing_raster
+
+/// Why something could not be done, in plain words.
+@derive(Eq, Show)
+pub struct Error { pub message: str }

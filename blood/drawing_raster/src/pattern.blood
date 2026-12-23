@@ -1,0 +1,170 @@
+/// The two-color fill patterns of Word, Excel, and PowerPoint.
+namespace drawing_raster
+
+/// Pixels along one side of a pattern.
+const SIDE: u32 = 8
+/// A pattern pixel is one pixel of a 96 dpi screen.
+const TILE_POINTS: f64 = 6.0
+/// Pixels that may differ between a bitmap and the pattern it is taken for.
+const CLOSE_PATTERN: u64 = 6
+const WAVE: [u32; 8] = [2, 1, 1, 2, 2, 3, 3, 2]
+const ZIG_ZAG: [u32; 8] = [0, 1, 2, 3, 3, 2, 1, 0]
+
+/// The names of DrawingML patterns.
+const PRESETS: [str; 48] = [
+    "pct5", "pct10", "pct20", "pct25", "pct30", "pct40", "pct50", "pct60", "pct70", "pct75",
+    "pct80", "pct90", "ltHorz", "ltVert", "ltDnDiag", "ltUpDiag", "dkHorz", "dkVert", "dkDnDiag", "dkUpDiag",
+    "narHorz", "narVert", "wdDnDiag", "wdUpDiag", "dashHorz", "dashVert", "dashDnDiag", "dashUpDiag", "smGrid", "lgGrid",
+    "dotGrid", "smCheck", "lgCheck", "openDmnd", "dotDmnd", "solidDmnd", "smConfetti", "lgConfetti", "horzBrick", "diagBrick",
+    "plaid", "sphere", "weave", "divot", "shingle", "wave", "trellis", "zigZag",
+]
+
+/// The fill for a pattern name from any of the three formats, such as `pct25`, `dkUpDiag`, `lightGray`, or `diagStripe`.
+/// Nothing for an unknown name. Its picture is kept in `pictures`, once for each pattern with its colors.
+pub fn pattern_fill(name: str, foreground: drawing.Color, background: drawing.Color, mut pictures: drawing.Pictures) -> Option<drawing.Fill> {
+    let .Some(bits) = pattern_bits(name) else { return .None }
+    let (f, b) = (color_number(foreground), color_number(background))
+    // No part of a file has a name with a zero in it.
+    let key = "\0pattern $bits $f $b"
+    let found = pictures.known(key)
+    let picture = if found is .Some(id) {
+        id
+    } else {
+        let rgba: Vec<u8> = []
+        for i in 0..64 {
+            let c = if (bits >> i) & 1 == 1 { foreground } else { background }
+            rgba.push(c.r)
+            rgba.push(c.g)
+            rgba.push(c.b)
+            rgba.push(c.a)
+        }
+        pictures.keep(key, drawing.StoredPicture { picture: drawing.Picture { width: 8, height: 8, rgba } })
+    }
+    .Some(.Tile { picture, tile: drawing.Rect.new(0.0, 0.0, TILE_POINTS, TILE_POINTS), smooth: false })
+}
+
+fn color_number(c: drawing.Color) -> u64 { (c.r.to_u64() << 24) | (c.g.to_u64() << 16) | (c.b.to_u64() << 8) | c.a.to_u64() }
+
+/// The pattern as rows of 8 pixels, the first in the lowest bit, with the foreground as 1.
+fn pattern_bits(name: str) -> Option<u64> {
+    let bits: u64 = 0
+    for i in 0..64 {
+        let .Some(on) = is_foreground(name, (i % 8).to_u32(), (i / 8).to_u32()) else { return .None }
+        if on { bits |= 1u64 << i }
+    }
+    .Some(bits)
+}
+
+/// The pattern that looks most like an 8 by 8 bitmap, row by row with the foreground as true. Nothing when no pattern comes
+/// close, or when there aren't 64 pixels.
+pub fn closest_pattern(bits: [bool]) -> Option<str> {
+    if bits.len != 64 { return .None }
+    let asked: u64 = 0
+    for i in 0..64 { if bits[i] { asked |= 1u64 << i } }
+    let (best, fewest): (u64, u64) = (0, CLOSE_PATTERN + 1)
+    for at in 0..PRESETS.len {
+        let pattern = pattern_bits(PRESETS[at]) ?? 0
+        // The same pattern may start at another corner.
+        for shift in 0..64 {
+            let differ = popcount(asked ^ moved_pattern(pattern, shift % 8, shift / 8))
+            if differ < fewest {
+                fewest = differ
+                best = at
+            }
+        }
+    }
+    if fewest <= CLOSE_PATTERN { .Some(PRESETS[best].clone()) } else { .None }
+}
+
+fn popcount(x: u64) -> u64 {
+    let (left, count): (u64, u64) = (x, 0)
+    while left != 0 {
+        left &= left - 1
+        count += 1
+    }
+    count
+}
+
+/// The pattern from pixel `dx`, `dy` on.
+@overflow(wrap)
+fn moved_pattern(bits: u64, dx: u64, dy: u64) -> u64 {
+    let rows = if dy == 0 { bits } else { (bits >> (dy * 8)) | (bits << (64 - dy * 8)) }
+    if dx == 0 { return rows }
+    let low = 0x0101_0101_0101_0101 * ((1u64 << (8 - dx)) - 1)
+    ((rows >> dx) & low) | ((rows << (8 - dx)) & ~low)
+}
+
+/// Spreads `percent` of the pixels evenly.
+fn dither(percent: u32, x: u32, y: u32) -> bool {
+    // The rank of each pixel in an 8x8 ordered dither.
+    let mixed = x ^ y
+    let rank: u32 = 0
+    for bit in 0..3 {
+        let bit = bit.to_u32()
+        rank = (rank << 2) | (((mixed >> bit) & 1) << 1) | ((y >> bit) & 1)
+    }
+    rank * 100 < percent * 64
+}
+
+fn is_every(value: u32, step: u32) -> bool { value % step == 0 }
+
+fn is_foreground(name: str, x: u32, y: u32) -> Option<bool> {
+    let down = (x + SIDE - y) % SIDE
+    let up = (x + y) % SIDE
+    // Distances from the middle of the tile, for diamonds and dots.
+    let from_middle = (if x > 4 { x - 4 } else { 4 - x }) + (if y > 4 { y - 4 } else { 4 - y })
+    if name.starts_with("pct") {
+        let percent = try { std.num.parse_u64(name[3..name.len()])? } catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } }
+        return .Some(dither(std.num.min(percent, 100).to_u32(), x, y))
+    }
+    .Some(match name {
+        "gray0625" => dither(6, x, y)
+        "gray125" => dither(13, x, y)
+        "lightGray" => dither(25, x, y)
+        "mediumGray" => dither(50, x, y)
+        "darkGray" => dither(75, x, y)
+        "horz" | "horzStripe" => y == 0
+        "vert" | "vertStripe" => x == 0
+        "ltHorz" | "lightHorizontal" | "thinHorzStripe" => is_every(y, 4)
+        "ltVert" | "lightVertical" | "thinVertStripe" => is_every(x, 4)
+        "dkHorz" | "darkHorizontal" => y % 4 < 2
+        "dkVert" | "darkVertical" => x % 4 < 2
+        "narHorz" => is_every(y, 2)
+        "narVert" => is_every(x, 2)
+        "dashHorz" => (y == 0 && x < 4) || (y == 4 && x >= 4)
+        "dashVert" => (x == 0 && y < 4) || (x == 4 && y >= 4)
+        "cross" | "lgGrid" | "horzCross" => x == 0 || y == 0
+        "smGrid" | "lightGrid" | "thinHorzCross" => is_every(x, 4) || is_every(y, 4)
+        "darkGrid" => x % 4 < 2 || y % 4 < 2
+        "dotGrid" => (y == 0 && is_every(x, 2)) || (x == 0 && is_every(y, 2))
+        "dnDiag" | "reverseDiagStripe" => down == 0
+        "upDiag" | "diagStripe" => up == 7
+        "ltDnDiag" | "lightDown" | "thinReverseDiagStripe" => is_every(down, 4)
+        "ltUpDiag" | "lightUp" | "thinDiagStripe" => up % 4 == 3
+        "dkDnDiag" | "darkDown" => down % 4 < 2
+        "dkUpDiag" | "darkUp" => up % 4 > 1
+        "wdDnDiag" => down < 3
+        "wdUpDiag" => up > 4
+        "dashDnDiag" => is_every(down, 4) && y < 4
+        "dashUpDiag" => up % 4 == 3 && y < 4
+        "diagCross" | "openDmnd" => down == 0 || up == 7
+        "lightTrellis" | "thinDiagCross" => is_every(down, 4) || up % 4 == 3
+        "darkTrellis" | "trellis" => down % 4 < 2 || up % 4 > 1
+        "dotDmnd" => (down == 0 || up == 0) && is_every(x, 2)
+        "solidDmnd" => from_middle < 4
+        "smCheck" => is_every(x / 2 + y / 2, 2)
+        "lgCheck" => is_every(x / 4 + y / 4, 2)
+        "smConfetti" => is_every(x * 5 + y * 3, 8)
+        "lgConfetti" => is_every((x / 2) * 5 + (y / 2) * 3, 4) && !is_every(x / 2 + y, 3)
+        "horzBrick" => is_every(y, 4) || x == (if y < 4 { 0 } else { 4 })
+        "diagBrick" => up == 7 || (down == 0 && x < 4)
+        "plaid" => (y < 4 && is_every(x + y, 2)) || (y >= 4 && x < 4)
+        "sphere" => from_middle == 3 || (x < 4 && y < 4 && is_every(x + y, 3))
+        "weave" => down == 0 || (up == 7 && x % 4 < 2)
+        "divot" => (x == 1 && y == 1) || (x == 2 && y == 2) || (x == 6 && y == 5) || (x == 5 && y == 6)
+        "shingle" => up == 7 || (y == 7 && x < 3) || (down == 4 && x < 4)
+        "wave" => y % 4 == WAVE[x.to_u64()]
+        "zigZag" => y % 4 == ZIG_ZAG[x.to_u64()]
+        _ => { return .None }
+    })
+}

@@ -1,0 +1,316 @@
+/// Pictures from files, and changes of their colors.
+namespace drawing_raster
+
+/// Pixels in one picture. A larger one is skipped rather than decoded.
+const MAX_PIXELS: u64 = 64 * 1024 * 1024
+/// Parts of a PNG, which some programs write in very small pieces.
+const MAX_CHUNKS: u64 = 1024 * 1024
+const DAMAGED: str = "The picture is damaged."
+const MAX_VECTOR_BYTES: u64 = 64 * 1024 * 1024
+/// Longest side in pixels of a drawn SVG, EMF, WMF, or PICT.
+pub const MAX_VECTOR_SIDE: u64 = 2000
+const MIN_VECTOR_SIDE: f64 = 512.0
+
+/// Pixels per point for a picture made of shapes with this size in points: about 200 dpi, more for a small one that may be
+/// shown larger.
+pub fn vector_scale(width: f64, height: f64) -> f64 {
+    let longest = std.num.max(std.num.max(width, height), 0.01)
+    std.f64.clamp(longest * 200.0 / 72.0, MIN_VECTOR_SIDE, MAX_VECTOR_SIDE.to_f64()) / longest
+}
+
+/// Draws a picture that is made of drawing steps, large enough to look sharp on a page.
+pub fn draw_vector<F: GlyphSource>(page: drawing.Page, pictures: drawing.Pictures, fonts: F) -> drawing.Picture fails { Error } {
+    rasterize(page, pictures, fonts, Options { scale: vector_scale(page.width, page.height), max_side: MAX_VECTOR_SIDE })?
+}
+
+/// The file type of a picture that Office can show.
+@derive(Copy, Eq, Show)
+pub enum PictureType { Png, Jpeg, Gif, Bmp, Tiff, Emf, Wmf }
+
+/// The type of a picture by its first bytes.
+pub fn picture_type(bytes: [u8]) -> Option<PictureType> {
+    if starts_with(bytes, b"\x89PNG") { return .Some(.Png) }
+    if starts_with(bytes, b"\xff\xd8") { return .Some(.Jpeg) }
+    if starts_with(bytes, b"GIF8") { return .Some(.Gif) }
+    if starts_with(bytes, b"BM") { return .Some(.Bmp) }
+    if starts_with(bytes, b"II*\x00") || starts_with(bytes, b"MM\x00*") { return .Some(.Tiff) }
+    if starts_with(bytes, b"\x01\x00\x00\x00") { return .Some(.Emf) }
+    if starts_with(bytes, b"\xd7\xcd\xc6\x9a") { return .Some(.Wmf) }
+    .None
+}
+
+/// The end of a file name, without the dot.
+pub fn PictureType.extension(t: PictureType) -> str {
+    match t { .Png => "png", .Jpeg => "jpeg", .Gif => "gif", .Bmp => "bmp", .Tiff => "tiff", .Emf => "emf", .Wmf => "wmf" }
+}
+
+pub fn PictureType.content_type(t: PictureType) -> str {
+    match t {
+        .Emf => "image/x-emf"
+        .Wmf => "image/x-wmf"
+        _ => "image/${t.extension()}"
+    }
+}
+
+fn starts_with(bytes: [u8], head: [u8]) -> bool { bytes.len >= head.len && std.bytes.eq(bytes[0..head.len], head) }
+
+/// Draws pictures that are made of shapes: EMF, WMF, PICT and SVG. [[decode_with]] hands them over, without the compression
+/// of `.emz` and `.wmz`.
+pub trait VectorPictures {
+    /// Nothing when it isn't one of them.
+    fn draw(vectors: Self, bytes: [u8]) -> Option<drawing.Picture> fails { Error }
+}
+
+/// Knows no pictures made of shapes.
+@derive(Copy)
+pub struct NoVectors {}
+
+impl VectorPictures for NoVectors {
+    fn draw(_vectors: NoVectors, _bytes: [u8]) -> Option<drawing.Picture> fails { Error } { .None }
+}
+
+/// Decodes a picture made of pixels, see [[decode_with]].
+pub fn decode(bytes: [u8]) -> drawing.Picture fails { Error } { decode_with(bytes, NoVectors {})? }
+
+/// Decodes a picture, chosen by content rather than file name: PNG, JPEG, GIF (first frame), BMP, WebP and TIFF (first page).
+/// Everything else goes to `vectors`.
+pub fn decode_with<V: VectorPictures>(bytes: [u8], vectors: V) -> drawing.Picture fails { Error } {
+    if starts_with(bytes, b"\x1f\x8b") {
+        let inner = unwrapped(bytes)?
+        return decode_plain(inner, vectors)?
+    }
+    decode_plain(bytes, vectors)?
+}
+
+/// A compressed metafile (`.emz` or `.wmz`) without its compression.
+fn unwrapped(bytes: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let good = try {
+        let decoder = std.compress.gzip.Decoder.new()
+        let at: u64 = 0
+        while at < bytes.len && out.len() <= MAX_VECTOR_BYTES {
+            let (used, made) = decoder.push_bounded(bytes[at..bytes.len], 1024 * 1024, mut out)?
+            at += used
+            if used == 0 && made == 0 { break }
+        }
+        while out.len() <= MAX_VECTOR_BYTES { if decoder.finish_bounded(1024 * 1024, mut out)? == 0 { break } }
+        true
+    } catch {
+        std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt | std.compress.gzip.Error.Truncated => false
+        std.compress.gzip.Error.ChecksumMismatch | std.compress.gzip.Error.OutputTooLarge => false
+    }
+    if !good || out.len() > MAX_VECTOR_BYTES || starts_with(out, b"\x1f\x8b") { fail Error { message: "The compressed picture is not supported." } }
+    out
+}
+
+fn decode_plain<V: VectorPictures>(bytes: [u8], vectors: V) -> drawing.Picture fails { Error } {
+    let webp = bytes.len >= 12 && starts_with(bytes, b"RIFF") && std.bytes.eq(bytes[8..12], b"WEBP")
+    match picture_type(bytes) {
+        .Some(.Tiff) => { return decode_tiff(bytes)? }
+        .Some(.Png) | .Some(.Jpeg) | .Some(.Gif) | .Some(.Bmp) => { return decode_common(bytes)? }
+        _ => {}
+    }
+    if webp { return decode_common(bytes)? }
+    if vectors.draw(bytes)? is .Some(drawn) { return drawn.clone() }
+    fail Error { message: "The picture format is not supported." }
+}
+
+/// A damaged JPEG or PNG gives the part of the picture that is left.
+fn decode_common(bytes: [u8]) -> drawing.Picture fails { Error } {
+    let read = try { return read_common(bytes)? } catch { e => e.message.clone() }
+    if read != DAMAGED { fail Error { message: read } }
+    let mended: Option<Vec<u8>> = match picture_type(bytes) {
+        .Some(.Jpeg) => mended_jpeg(bytes)
+        .Some(.Png) => mended_png(bytes)
+        _ => .None
+    }
+    let .Some(mended) = mended else { fail Error { message: read } }
+    read_common(mended)?
+}
+
+fn read_common(bytes: [u8]) -> drawing.Picture fails { Error } {
+    let caps = image.Caps { max_pixels: MAX_PIXELS, max_chunks: MAX_CHUNKS }
+    let made = try {
+        let header = image.inspect(bytes, caps)?
+        check_size(header.w.to_u64(), header.h.to_u64())?
+        image.decode(bytes, caps)?
+    } catch {
+        image.Error.Malformed => { fail Error { message: DAMAGED } }
+        image.Error.Unsupported => { fail Error { message: "This kind of picture is not supported." } }
+        image.Error.PixelLimit { w, h } => { fail Error { message: "The picture size ${w}x${h} is not supported." } }
+        Error { message } => { fail Error { message: message.clone() } }
+    }
+    drawing.Picture { width: made.w.to_u64(), height: made.h.to_u64(), rgba: std.mem.take(mut made.pixels) }
+}
+
+/// Decodes a picture for a layout. It keeps the file of a JPEG that a PDF can show as it is.
+pub fn stored<V: VectorPictures>(bytes: [u8], vectors: V) -> drawing.StoredPicture fails { Error } {
+    if picture_type(bytes) == .Some(.Jpeg) {
+        let caps = image.Caps { max_pixels: MAX_PIXELS, max_chunks: MAX_CHUNKS }
+        let channels = try { image.inspect(bytes, caps)?.channels } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => 0 }
+        // With four colors, programs don't agree on which way around they are. A damaged file is stored as pixels too.
+        if channels == 1 || channels == 3 {
+            let whole: Option<drawing.Picture> = try { .Some(read_common(bytes)?) } catch { Error { .. } => .None }
+            if move whole is .Some(picture) { return drawing.StoredPicture { picture, source: .Jpeg, original: bytes.to_vec() } }
+        }
+    }
+    drawing.StoredPicture { picture: decode_with(bytes, vectors)? }
+}
+
+/// More pixels than this are written by the package `image`.
+const MAX_GRAY_PIXELS: u64 = 268_435_456
+
+/// The picture as a PNG file. It has no alpha when nothing is see-through, and only gray when a flat picture, such as a page
+/// of black text, has no colors.
+pub fn encode_png(picture: drawing.Picture) -> Vec<u8> fails { Error } {
+    if !is_whole(picture) { fail Error { message: "The picture has no size." } }
+    if gray_rows(picture) is .Some(rows) { return gray_png(picture.width, picture.height, rows) }
+    let source = image.Image { w: picture.width.to_u32(), h: picture.height.to_u32(), pixels: picture.rgba.clone() }
+    try { image.png_encode(source)? } catch { _ => { fail Error { message: "The picture is too large." } } }
+}
+
+/// The rows of a gray picture as a PNG stores them, or nothing if it has colors, or isn't flat enough to do without filters.
+@overflow(wrap)
+fn gray_rows(p: drawing.Picture) -> Option<Vec<u8>> {
+    let (w, h) = (p.width, p.height)
+    if w * h > MAX_GRAY_PIXELS { return .None }
+    let rows = Vec.zeroed_u8((w + 1) * h)
+    let same: u64 = 0
+    for y in 0..h {
+        let from = p.rgba[y * w * 4..(y + 1) * w * 4]
+        let to = rows.slice_mut(y * (w + 1) + 1, (y + 1) * (w + 1))
+        let (last, colors, equal): (u32, u32, u64) = (0, 0, 0)
+        for x in 0..w {
+            let c = std.bytes.load_u32_le(from, x * 4)
+            // Three equal colors, and an alpha of 255.
+            colors |= ((c ^ (c >> 8)) & 0xffff) | (c >> 24 ^ 255)
+            if c == last { equal += 1 }
+            last = c
+            to[x] = (c & 0xff).to_u8()
+        }
+        if colors != 0 { return .None }
+        same += equal
+    }
+    if same * 2 < w * h { .None } else { .Some(rows) }
+}
+
+fn gray_png(w: u64, h: u64, rows: [u8]) -> Vec<u8> {
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(w.to_u32())
+    head.push_u32_be(h.to_u32())
+    // Eight bits of gray.
+    head.push_bytes([8, 0, 0, 0, 0])
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    put_chunk(mut out, b"IHDR", head)
+    put_chunk(mut out, b"IDAT", std.compress.deflate.deflate_zlib_level(rows, 3))
+    put_chunk(mut out, b"IEND", b"")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn put_chunk(mut out: std.bytes.Bytes, name: [u8], data: [u8]) {
+    out.push_u32_be(data.len.to_u32())
+    let start = out.len()
+    out.push_bytes(name)
+    out.push_bytes(data)
+    let sum = std.hash.crc32(out.view_of()[start..out.len()])
+    out.push_u32_be(sum)
+}
+
+/// Makes each square of `factor` by `factor` pixels into one.
+pub fn reduced(picture: drawing.Picture, factor: u64) -> drawing.Picture {
+    let step = std.num.max(factor, 1)
+    if step == 1 || !is_whole(picture) { return picture.clone() }
+    let (w, h) = (picture.width, picture.height)
+    let (to_w, to_h) = ((w - 1) / step + 1, (h - 1) / step + 1)
+    let out: Vec<u8> = Vec.with_capacity(to_w * to_h * 4)
+    for y in 0..to_h {
+        for x in 0..to_w {
+            let (r, g, b, a, count): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+            for row in y * step..std.num.min((y + 1) * step, h) {
+                for i in row * w + x * step..row * w + std.num.min((x + 1) * step, w) {
+                    let alpha = picture.rgba[i * 4 + 3].to_u64()
+                    r += picture.rgba[i * 4].to_u64() * alpha
+                    g += picture.rgba[i * 4 + 1].to_u64() * alpha
+                    b += picture.rgba[i * 4 + 2].to_u64() * alpha
+                    a += alpha
+                    count += 1
+                }
+            }
+            let all = std.num.max(a, 1)
+            out.push((r / all).to_u8())
+            out.push((g / all).to_u8())
+            out.push((b / all).to_u8())
+            out.push((a / count).to_u8())
+        }
+    }
+    drawing.Picture { width: to_w, height: to_h, rgba: out }
+}
+
+/// A color change for a whole picture.
+@derive(Copy, Eq, Show)
+pub enum Recolor {
+    Grayscale
+    /// White where the picture is at least this bright (0 to 1), black elsewhere.
+    BlackAndWhite(f64)
+    /// Dark parts take the first color and light parts the second.
+    Duotone(drawing.Color, drawing.Color)
+    /// Both from -1 to 1, where 0 changes nothing.
+    Luminance { brightness: f64, contrast: f64 }
+}
+
+@inline
+fn light_of(r: u8, g: u8, b: u8) -> f64 { (r.to_f64() * 0.2126 + g.to_f64() * 0.7152 + b.to_f64() * 0.0722) / 255.0 }
+
+@inline
+fn byte_of(v: f64) -> u8 { if v > 0.0 { (std.num.min(v, 1.0) * 255.0 + 0.5).to_u8() } else { 0 } }
+
+/// Changes the color of every pixel. Alpha stays.
+pub fn recolor(mut picture: drawing.Picture, how: Recolor) {
+    let n = picture.rgba.len() / 4
+    match how {
+        .Grayscale => for i in 0..n {
+            let v = byte_of(light_of(picture.rgba[i * 4], picture.rgba[i * 4 + 1], picture.rgba[i * 4 + 2]))
+            put_color(mut picture, i, v, v, v)
+        }
+        .BlackAndWhite(threshold) => for i in 0..n {
+            let v: u8 = if light_of(picture.rgba[i * 4], picture.rgba[i * 4 + 1], picture.rgba[i * 4 + 2]) >= threshold { 255 } else { 0 }
+            put_color(mut picture, i, v, v, v)
+        }
+        .Duotone(dark, bright) => for i in 0..n {
+            let t = light_of(picture.rgba[i * 4], picture.rgba[i * 4 + 1], picture.rgba[i * 4 + 2])
+            put_color(mut picture, i, between_bytes(dark.r, bright.r, t), between_bytes(dark.g, bright.g, t), between_bytes(dark.b, bright.b, t))
+        }
+        .Luminance { brightness, contrast } => {
+            let contrast = std.f64.clamp(contrast, -1.0, 1.0)
+            let gain = if contrast > 0.0 { 1.0 / std.num.max(1.0 - contrast, 0.004) } else { 1.0 + contrast }
+            let table: Vec<u8> = []
+            for c in 0..256 { table.push(byte_of((c.to_f64() / 255.0 - 0.5) * gain + 0.5 + brightness)) }
+            for i in 0..n {
+                put_color(mut picture, i, table[picture.rgba[i * 4].to_u64()], table[picture.rgba[i * 4 + 1].to_u64()], table[picture.rgba[i * 4 + 2].to_u64()])
+            }
+        }
+    }
+}
+
+@inline
+fn between_bytes(a: u8, b: u8, t: f64) -> u8 { byte_of((a.to_f64() * (1.0 - t) + b.to_f64() * t) / 255.0) }
+
+@inline
+fn put_color(mut p: drawing.Picture, i: u64, r: u8, g: u8, b: u8) {
+    p.rgba[i * 4] = r
+    p.rgba[i * 4 + 1] = g
+    p.rgba[i * 4 + 2] = b
+}
+
+/// Makes pixels close to `color` see-through, as Office does for "Set Transparent Color".
+pub fn hide_color(mut picture: drawing.Picture, color: drawing.Color) {
+    for i in 0..picture.rgba.len() / 4 {
+        if is_close(picture.rgba[i * 4], color.r) && is_close(picture.rgba[i * 4 + 1], color.g) && is_close(picture.rgba[i * 4 + 2], color.b) {
+            picture.rgba[i * 4 + 3] = 0
+        }
+    }
+}
+
+@inline
+fn is_close(a: u8, b: u8) -> bool { if a > b { a - b <= 4 } else { b - a <= 4 } }

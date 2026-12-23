@@ -1,0 +1,227 @@
+/// Drawing of pages.
+namespace drawing_raster
+
+fn shown(ops: Vec<drawing.Op>) -> drawing.Picture fails { Error } { shown_with(ops, drawing.Pictures.new())? }
+
+fn shown_with(ops: Vec<drawing.Op>, pictures: drawing.Pictures) -> drawing.Picture fails { Error } {
+    rasterize(drawing.Page { width: 100.0, height: 100.0, ops: ops.clone() }, pictures, NoFonts {}, Options { scale: 1.0, max_side: 1000 })?
+}
+
+fn pixel(p: drawing.Picture, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * p.width + x) * 4
+    [p.rgba[at], p.rgba[at + 1], p.rgba[at + 2], p.rgba[at + 3]]
+}
+
+const WHITE_PIXEL: [u8; 4] = [255, 255, 255, 255]
+const RED_PIXEL: [u8; 4] = [255, 0, 0, 255]
+const RED: drawing.Color = drawing.Color { r: 255, g: 0, b: 0, a: 255 }
+
+fn box_path(x: f64, y: f64, w: f64, h: f64) -> drawing.Path { drawing.Rect.new(x, y, w, h).to_path() ?? drawing.Path {} }
+
+fn red_square(x: f64, y: f64, side: f64) -> drawing.Op { .Path(drawing.PathOp { path: box_path(x, y, side, side), fill: .Some(.Solid(RED)) }) }
+
+fn within(clip: drawing.Path, ops: Vec<drawing.Op>) -> drawing.Op { .Group(drawing.GroupOp { clip: .Some(clip.clone()), ops: ops.clone() }) }
+
+fn diamond() -> drawing.Path {
+    let p = drawing.Path {}
+    p.move_to(50.0, 10.0)
+    p.line_to(90.0, 50.0)
+    p.line_to(50.0, 90.0)
+    p.line_to(10.0, 50.0)
+    p.close()
+    p
+}
+
+/// How much is painted with black on white, in pixels.
+fn ink(p: drawing.Picture) -> f64 {
+    let sum: u64 = 0
+    for i in 0..p.width * p.height { sum += 255 - p.rgba[i * 4].to_u64() }
+    sum.to_f64() / 255.0
+}
+
+fn stroked(path: drawing.Path, stroke: drawing.Stroke) -> drawing.Op { .Path(drawing.PathOp { path: path.clone(), stroke: .Some(stroke.clone()) }) }
+
+fn is_near(a: f64, b: f64, by: f64) -> bool { std.f64.abs(a - b) <= by }
+
+test "groups move, clip and fade" {
+    let group: drawing.Op = .Group(drawing.GroupOp {
+        transform: drawing.Transform.translate(10.0, 10.0), clip: drawing.Rect.new(0.0, 0.0, 20.0, 20.0).to_path(), opacity: 0.5, ops: [red_square(0.0, 0.0, 100.0)],
+    })
+    let p = shown([group])?
+    assert pixel(p, 5, 5) == WHITE_PIXEL && pixel(p, 40, 40) == WHITE_PIXEL
+    let mixed = pixel(p, 20, 20)
+    assert mixed[0] == 255 && mixed[1] >= 120 && mixed[1] <= 135
+}
+
+test "nested clips combine" {
+    let left = box_path(0.0, 0.0, 50.0, 100.0)
+    for (outer, inner) in [(left.clone(), diamond()), (diamond(), left)] {
+        let p = shown([within(outer, [within(inner, [red_square(0.0, 0.0, 100.0)])])])?
+        assert pixel(p, 30, 50) == RED_PIXEL
+        assert pixel(p, 70, 50) == WHITE_PIXEL && pixel(p, 12, 12) == WHITE_PIXEL
+    }
+    let p = shown([within(box_path(10.0, 10.0, 40.0, 40.0), [within(box_path(30.0, 30.0, 60.0, 60.0), [red_square(0.0, 0.0, 100.0)])])])?
+    assert pixel(p, 40, 40) == RED_PIXEL && pixel(p, 20, 20) == WHITE_PIXEL && pixel(p, 70, 70) == WHITE_PIXEL
+    // A clip without an area hides everything.
+    assert ink(shown([within(drawing.Path {}, [red_square(0.0, 0.0, 100.0)])])?) == 0.0
+}
+
+test "shadows are offset, tinted and soft" {
+    let blue = drawing.Color.rgb(0, 0, 255)
+    let sharp = shown([.Shadow(drawing.ShadowOp { ops: [red_square(20.0, 20.0, 40.0)], color: blue, offset: drawing.Point.at(10.0, 10.0) })])?
+    assert pixel(sharp, 25, 25) == WHITE_PIXEL
+    assert pixel(sharp, 50, 50) == [0, 0, 255, 255] && pixel(sharp, 66, 66) == [0, 0, 255, 255]
+    let soft = shown([.Shadow(drawing.ShadowOp { ops: [red_square(20.0, 20.0, 40.0)], color: blue, offset: drawing.Point.at(10.0, 10.0), blur: 12.0 })])?
+    let (edge, near, far) = (pixel(soft, 30, 50)[0], pixel(soft, 24, 50)[0], pixel(soft, 8, 50)[0])
+    assert edge >= 90 && edge <= 165 && edge < near && near < far && far > 250
+    assert pixel(soft, 50, 50)[0] < 10
+}
+
+test "pictures are cropped" {
+    let pictures = drawing.Pictures.new()
+    let picture = pictures.add(drawing.StoredPicture { picture: drawing.Picture { width: 2, height: 1, rgba: [0, 0, 255, 255, 0, 255, 0, 255] } })
+    let op: drawing.Op = .Picture(drawing.PictureOp { picture, rect: drawing.Rect.new(0.0, 0.0, 100.0, 100.0), crop: .Some(drawing.Rect.new(0.5, 0.0, 0.5, 1.0)) })
+    let p = shown_with([op], pictures)?
+    assert pixel(p, 80, 50) == [0, 255, 0, 255]
+    assert decode(encode_png(p)?)? == p
+}
+
+test "a pattern repeats" {
+    let pictures = drawing.Pictures.new()
+    let fill = pattern_fill("dkVert", drawing.BLACK, drawing.WHITE, mut pictures)
+    let p = shown_with([.Path(drawing.PathOp { path: box_path(0.0, 0.0, 96.0, 96.0), fill: fill.clone() })], pictures)?
+    let dark: u64 = 0
+    for x in 0..96 { if pixel(p, x, 50)[0] < 128 { dark += 1 } }
+    assert dark >= 40 && dark <= 56
+    for x in 0..24 { assert pixel(p, x, 50) == pixel(p, x + 24, 50) }
+    // The same pattern is stored once.
+    let again = pattern_fill("dkVert", drawing.BLACK, drawing.WHITE, mut pictures)
+    assert again == fill && pictures.len() == 1
+}
+
+test "the area of shapes is exact" {
+    let fill: Option<drawing.Fill> = .Some(.Solid(drawing.BLACK))
+    let round = drawing.Path {}
+    // A circle of four curves.
+    let (r, k): (f64, f64) = (30.0, 30.0 * 0.5522847498)
+    round.move_to(50.0 + r, 50.3)
+    round.cubic_to(drawing.Point.at(50.0 + r, 50.3 + k), drawing.Point.at(50.0 + k, 50.3 + r), drawing.Point.at(50.0, 50.3 + r))
+    round.cubic_to(drawing.Point.at(50.0 - k, 50.3 + r), drawing.Point.at(50.0 - r, 50.3 + k), drawing.Point.at(50.0 - r, 50.3))
+    round.cubic_to(drawing.Point.at(50.0 - r, 50.3 - k), drawing.Point.at(50.0 - k, 50.3 - r), drawing.Point.at(50.0, 50.3 - r))
+    round.cubic_to(drawing.Point.at(50.0 + k, 50.3 - r), drawing.Point.at(50.0 + r, 50.3 - k), drawing.Point.at(50.0 + r, 50.3))
+    let disc = shown([.Path(drawing.PathOp { path: round.clone(), fill: fill.clone() })])?
+    assert is_near(ink(disc), 2827.4, 6.0)
+    assert is_near(ink(shown([.Path(drawing.PathOp { path: diamond(), fill: fill.clone() })])?), 3200.0, 2.0)
+    assert is_near(ink(shown([.Path(drawing.PathOp { path: box_path(10.25, 10.5, 20.5, 0.25), fill })])?), 5.125, 0.1)
+    // A line along the circle covers its length times its width, and half of that with even dashes.
+    let line = drawing.Stroke { color: drawing.BLACK, width: 3.0 }
+    assert is_near(ink(shown([stroked(round, line)])?), 565.5, 2.0)
+    let turn = 188.496
+    line.dash = [turn / 40.0, turn / 40.0]
+    assert is_near(ink(shown([stroked(round, line)])?), 282.7, 2.0)
+}
+
+test "ends and corners of lines" {
+    let path = drawing.Path {}
+    path.move_to(20.0, 50.0)
+    path.line_to(60.0, 50.0)
+    let line = drawing.Stroke { color: drawing.BLACK, width: 10.0 }
+    assert is_near(ink(shown([stroked(path, line)])?), 400.0, 0.5)
+    line.cap = .Square
+    assert is_near(ink(shown([stroked(path, line)])?), 500.0, 0.5)
+    line.cap = .Round
+    assert is_near(ink(shown([stroked(path, line)])?), 478.5, 1.5)
+    path.line_to(60.0, 90.0)
+    line.cap = .Butt
+    for (join, corner) in [(drawing.LineJoin.Miter, 25.0f64), (.Bevel, 12.5), (.Round, 19.6)] {
+        line.join = join
+        assert is_near(ink(shown([stroked(path, line)])?), 775.0 + corner - 0.0, 1.5)
+    }
+    // A point with round ends is a dot, and nothing with flat ones.
+    let dot = drawing.Path {}
+    dot.move_to(50.0, 50.0)
+    dot.line_to(50.0, 50.0)
+    line.cap = .Round
+    assert is_near(ink(shown([stroked(dot, line)])?), 78.5, 1.0)
+    line.cap = .Butt
+    assert ink(shown([stroked(dot, line)])?) == 0.0
+}
+
+test "only the dashes that show are drawn" {
+    let path = drawing.Path {}
+    path.move_to(0.0 - 100_000.0, 50.0)
+    path.line_to(100_000.0, 50.0)
+    // Far wider than the page, so only the gaps show.
+    let wide = drawing.Stroke { color: drawing.BLACK, width: 1.0e6, dash: [6.0, 4.0] }
+    let raster = Raster.new()
+    let page = drawing.Page { width: 100.0, height: 100.0, ops: [stroked(path, wide)] }
+    assert is_near(ink(raster.draw(page, drawing.Pictures.new(), NoFonts {}, Options { scale: 1.0 })?), 6000.0, 1.0)
+    assert raster.tools.stroke.dashes_left > MAX_DASHES - 100
+    // Their round ends close the gaps.
+    wide.cap = .Round
+    assert ink(shown([stroked(path, wide)])?) == 10_000.0
+    // But not those of a thinner line, which has a wave of a pixel.
+    let thinner = drawing.Stroke { width: 10.0, dash: [0.0, 6.0], ..wide }
+    let p = shown([stroked(path, thinner)])?
+    assert ink(p) > 900.0 && ink(p) < 990.0
+}
+
+test "thin lines get paler" {
+    let path = drawing.Path {}
+    path.move_to(10.0, 50.5)
+    path.line_to(90.0, 50.5)
+    let half = shown([stroked(path, drawing.Stroke { color: drawing.BLACK, width: 0.5 })])?
+    assert pixel(half, 50, 50)[0] >= 126 && pixel(half, 50, 50)[0] <= 129
+    assert pixel(shown([stroked(path, drawing.Stroke { color: drawing.BLACK, width: 0.0 })])?, 50, 50)[0] == 0
+    // Dashes too short to see make a line that is as dark as they are on the whole.
+    let tiny = shown([stroked(path, drawing.Stroke { color: drawing.BLACK, width: 4.0, dash: [0.0001, 0.0003] })])?
+    assert is_near(ink(tiny), 80.0, 4.0)
+}
+
+test "a gradient goes from one color to the next" {
+    let stops = [drawing.GradientStop { offset: 0.0, color: drawing.BLACK }, drawing.GradientStop { offset: 1.0, color: drawing.WHITE }]
+    let fill: drawing.Fill = .Linear { from: drawing.Point.at(0.0, 0.0), to: drawing.Point.at(100.0, 0.0), stops: stops.to_vec() }
+    let p = shown([.Path(drawing.PathOp { path: box_path(0.0, 0.0, 100.0, 100.0), fill: .Some(fill) })])?
+    for x in 0..100 { assert is_near(pixel(p, x, 30)[1].to_f64(), (x.to_f64() + 0.5) * 2.55, 1.0) }
+    // The ends are the same point, and there are no stops at all.
+    for (to, stops) in [(drawing.Point.at(0.0, 0.0), stops.to_vec()), (drawing.Point.at(1.0, 0.0), [])] {
+        shown([.Path(drawing.PathOp { path: box_path(0.0, 0.0, 100.0, 100.0), fill: .Some(.Linear { from: drawing.Point.at(0.0, 0.0), to, stops: stops.clone() }) })])?
+        shown([.Path(drawing.PathOp { path: box_path(0.0, 0.0, 100.0, 100.0), fill: .Some(.Radial { center: to, radius: to.x, stops: stops.clone() }) })])?
+    }
+}
+
+test "a page without a background stays see-through" {
+    let page = drawing.Page { width: 10.0, height: 10.0, background: drawing.Color { a: 0, ..drawing.WHITE }, ops: [red_square(2.0, 2.0, 5.0)] }
+    let p = rasterize(page, drawing.Pictures.new(), NoFonts {}, Options { scale: 1.0 })?
+    assert pixel(p, 0, 0)[3] == 0 && pixel(p, 4, 4) == RED_PIXEL
+    assert decode(encode_png(p)?)? == p
+}
+
+test "sizes of pages" {
+    for (w, h, scale, side, want_w, want_h) in [(100.0f64, 50.0f64, 2.0f64, 1000u64, 200u64, 100u64), (100.0, 50.0, 2.0, 100, 100, 50), (0.1, 5000.0, 1.0, 500, 1, 500)] {
+        let p = rasterize(drawing.Page { width: w, height: h }, drawing.Pictures.new(), NoFonts {}, Options { scale, max_side: side })?
+        assert p.width == want_w && p.height == want_h
+    }
+    for (w, h, message) in [
+        (0.0f64, 10.0f64, "The page has no size."), (10.0, 0.0 - 1.0, "The page has no size."), (std.f64.NAN, 10.0, "The page has no size."),
+        (std.f64.INFINITY, 10.0, "The page has no size."), (50000.0, 50000.0, "The page is too large to draw."),
+    ] {
+        let said = try {
+            rasterize(drawing.Page { width: w, height: h }, drawing.Pictures.new(), NoFonts {}, Options { scale: 1.0, max_side: std.u64.MAX })?
+            ""
+        } catch { Error { message } => message.clone() }
+        assert said == message
+    }
+}
+
+test "what steps cover" {
+    let square = red_square(10.0, 10.0, 20.0)
+    assert bounds([square.clone()]) == .Some(drawing.Rect.new(10.0, 10.0, 20.0, 20.0))
+    assert bounds([]) == .None
+    assert bounds([within(box_path(0.0, 0.0, 15.0, 15.0), [square.clone()])]) == .Some(drawing.Rect.new(10.0, 10.0, 5.0, 5.0))
+    assert bounds([red_square(std.f64.NAN, 0.0, 10.0), square.clone()]) == .Some(drawing.Rect.new(10.0, 10.0, 20.0, 20.0))
+    assert overlap(drawing.Rect.new(0.0, 0.0, 10.0, 10.0), drawing.Rect.new(5.0, 5.0, 10.0, 10.0)) == .Some(drawing.Rect.new(5.0, 5.0, 5.0, 5.0))
+    assert overlap(drawing.Rect.new(0.0, 0.0, 10.0, 10.0), drawing.Rect.new(10.0, 0.0, 10.0, 10.0)) == .None
+    let .Some(area) = op_area(.Shadow(drawing.ShadowOp { ops: [square], color: drawing.BLACK, blur: 8.0 })) else { fail Error { message: "none" } }
+    assert area.x < 2.0 && area.x + area.w > 38.0
+}

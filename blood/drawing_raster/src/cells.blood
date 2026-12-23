@@ -1,0 +1,376 @@
+/// Coverage of a shape, exact to the area of each pixel that it covers.
+///
+/// Each line of an outline adds what it covers to the cells that it crosses. The sum of the cells of a row, from the left
+/// up to a pixel, is then how much of that pixel is inside. Everything is counted in 1/65536 of a pixel, so the lines of a
+/// closed outline cancel out exactly, and pixels far from any line need no work.
+namespace drawing_raster
+
+/// A whole pixel.
+const FULL: i32 = 65536
+/// Heights are counted in this part of a pixel.
+const STEPS: f64 = 4096.0
+const STEPS_SHIFT: u64 = 12
+const STEP: i32 = 16
+/// Cells that are worked on at once. They stay in the cache of a core.
+const MAX_CELLS: u64 = 65536
+const NO_LINE: u32 = 0xffff_ffff
+
+/// Device pixels, or any upright area. Nothing is inside when `left >= right` or `top >= bottom`.
+@derive(Copy, Eq, Show)
+struct Area { left: f64, top: f64, right: f64, bottom: f64 }
+
+const NO_AREA: Area = Area { left: 1.0e300, top: 1.0e300, right: -1.0e300, bottom: -1.0e300 }
+
+fn Area.is_empty(a: Area) -> bool { !(a.left < a.right && a.top < a.bottom) }
+
+@inline
+fn Area.add(mut a: Area, x: f64, y: f64) {
+    if x < a.left { a.left = x }
+    if x > a.right { a.right = x }
+    if y < a.top { a.top = y }
+    if y > a.bottom { a.bottom = y }
+}
+
+fn Area.union(a: Area, b: Area) -> Area {
+    Area {
+        left: std.num.min(a.left, b.left),
+        top: std.num.min(a.top, b.top),
+        right: std.num.max(a.right, b.right),
+        bottom: std.num.max(a.bottom, b.bottom),
+    }
+}
+
+fn Area.intersect(a: Area, b: Area) -> Area {
+    Area {
+        left: std.num.max(a.left, b.left),
+        top: std.num.max(a.top, b.top),
+        right: std.num.min(a.right, b.right),
+        bottom: std.num.min(a.bottom, b.bottom),
+    }
+}
+
+fn Area.grown(a: Area, by: f64) -> Area {
+    Area { left: a.left - by, top: a.top - by, right: a.right + by, bottom: a.bottom + by }
+}
+
+fn Area.contains(a: Area, b: Area) -> bool {
+    a.left <= b.left && a.top <= b.top && a.right >= b.right && a.bottom >= b.bottom
+}
+
+/// A line that waits for its rows. It goes down from `x` at `y` to `y_end`, both in [[STEPS]].
+@derive(Copy)
+struct Line { x: f64, slope: f64, x_end: f64, y: i32, y_end: i32, up: bool, next: u32 }
+
+struct Cells {
+    /// Whole pixels that the shape may touch.
+    left: u64
+    top: u64
+    w: u64
+    h: u64
+    /// Where the shape is cut off, from the left and top.
+    cut: Area
+    /// All rows fit in `sums` at once.
+    direct: bool
+    band_rows: u64
+    stride: u64
+    words: u64
+    sums: Vec<i32>
+    /// One bit for each cell that isn't zero, or that may not be.
+    touched: Vec<u64>
+    lines: Vec<Line>
+    /// The first line that starts in each band.
+    heads: Vec<u32>
+    active: Vec<u32>
+}
+
+fn Cells.new() -> Cells {
+    Cells {
+        left: 0, top: 0, w: 0, h: 0, cut: NO_AREA, direct: true, band_rows: 0, stride: 0, words: 0,
+        sums: [], touched: [], lines: [], heads: [], active: [],
+    }
+}
+
+/// Starts a shape that is cut off at `cut`, in device pixels. False when nothing can show.
+fn Cells.start(mut c: Cells, cut: Area) -> bool {
+    if cut.is_empty() || !(cut.left >= 0.0 && cut.top >= 0.0 && cut.right <= 65536.0 && cut.bottom <= 65536.0) { return false }
+    let (left, top) = (std.f64.floor(cut.left), std.f64.floor(cut.top))
+    c.left = left.to_u64()
+    c.top = top.to_u64()
+    c.w = std.f64.ceil(cut.right).to_u64() - c.left
+    c.h = std.f64.ceil(cut.bottom).to_u64() - c.top
+    c.cut = Area { left: cut.left - left, top: cut.top - top, right: cut.right - left, bottom: cut.bottom - top }
+    c.stride = c.w + 2
+    c.words = c.stride / 64 + 1
+    let rows = std.num.max(MAX_CELLS / c.stride, 1)
+    c.direct = c.h <= rows
+    c.band_rows = std.num.min(rows, c.h)
+    let (cells, words) = (c.stride * c.band_rows, c.words * c.band_rows)
+    if c.sums.len() < cells { c.sums = Vec.filled(std.num.max(cells, MAX_CELLS), 0i32) }
+    if c.touched.len() < words { c.touched = Vec.filled(std.num.max(words, 4096), 0u64) }
+    if !c.direct {
+        c.lines.clear()
+        c.active.clear()
+        c.heads.clear()
+        let bands = (c.h + c.band_rows - 1) / c.band_rows
+        for _ in 0..bands { c.heads.push(NO_LINE) }
+    }
+    true
+}
+
+/// Adds a line of a closed outline, in device pixels. The numbers have to be finite.
+@inline
+fn Cells.line(mut c: Cells, ax: f64, ay: f64, bx: f64, by: f64) {
+    if ay == by { return }
+    let (ox, oy) = (c.left.to_f64(), c.top.to_f64())
+    if ay < by { c.down(ax - ox, ay - oy, bx - ox, by - oy, false) } else { c.down(bx - ox, by - oy, ax - ox, ay - oy, true) }
+}
+
+fn Cells.down(mut c: Cells, ax: f64, ay: f64, bx: f64, by: f64, up: bool) {
+    let cut = c.cut
+    if by <= cut.top || ay >= cut.bottom { return }
+    let (x0, y0, x1, y1) = (ax, ay, bx, by)
+    if x0 >= cut.left && x0 <= cut.right && x1 >= cut.left && x1 <= cut.right && y0 >= cut.top && y1 <= cut.bottom {
+        c.inside(x0, y0, x1, y1, up)
+        return
+    }
+    let slope = (bx - ax) / (by - ay)
+    if y0 < cut.top {
+        x0 = between(ax + (cut.top - ay) * slope, ax, bx)
+        y0 = cut.top
+    }
+    if y1 > cut.bottom {
+        x1 = between(ax + (cut.bottom - ay) * slope, ax, bx)
+        y1 = cut.bottom
+    }
+    // What is left of the cut covers everything from there on, and what is right of it nothing.
+    if x0 <= cut.left && x1 <= cut.left {
+        c.inside(cut.left, y0, cut.left, y1, up)
+        return
+    }
+    if x0 >= cut.right && x1 >= cut.right {
+        c.inside(cut.right, y0, cut.right, y1, up)
+        return
+    }
+    let y_left = std.f64.clamp(ay + (cut.left - ax) / slope, y0, y1)
+    let y_right = std.f64.clamp(ay + (cut.right - ax) / slope, y0, y1)
+    if x0 < cut.left {
+        c.inside(cut.left, y0, cut.left, y_left, up)
+        x0 = cut.left
+        y0 = y_left
+    } else if x0 > cut.right {
+        c.inside(cut.right, y0, cut.right, y_right, up)
+        x0 = cut.right
+        y0 = y_right
+    }
+    if x1 < cut.left {
+        c.inside(cut.left, y_left, cut.left, y1, up)
+        x1 = cut.left
+        y1 = y_left
+    } else if x1 > cut.right {
+        c.inside(cut.right, y_right, cut.right, y1, up)
+        x1 = cut.right
+        y1 = y_right
+    }
+    c.inside(x0, y0, x1, y1, up)
+}
+
+/// `x`, but not outside `a` and `b`, which may be in any order.
+fn between(x: f64, a: f64, b: f64) -> f64 {
+    let (low, high) = if a < b { (a, b) } else { (b, a) }
+    if x > low { if x < high { x } else { high } } else { low }
+}
+
+@inline
+@overflow(wrap)
+fn Cells.inside(mut c: Cells, x0: f64, y0: f64, x1: f64, y1: f64, up: bool) {
+    let y = (y0 * STEPS + 0.5).to_i32()
+    let y_end = (y1 * STEPS + 0.5).to_i32()
+    if y >= y_end { return }
+    let slope = (x1 - x0) / (y_end - y).to_f64()
+    let line = Line { x: x0, slope, x_end: x1, y, y_end, up, next: NO_LINE }
+    if c.direct {
+        let (cells, words) = (c.stride * c.band_rows, c.words * c.band_rows)
+        cover(mut c.sums.slice_mut(0, cells), mut c.touched.slice_mut(0, words), c.stride, c.words, 0, line)
+    } else {
+        let band = (y.to_u64() >> STEPS_SHIFT) / c.band_rows
+        if band >= c.heads.len() || c.lines.len() >= NO_LINE.to_u64() { return }
+        line.next = c.heads[band]
+        c.heads[band] = c.lines.len().to_u32()
+        c.lines.push(line)
+    }
+}
+
+/// Adds what `line` covers. `first` is the row that the cells start with.
+@overflow(wrap)
+fn cover(mut sums: [i32], mut touched: [u64], stride: u64, words: u64, first: u64, line: Line) {
+    let y = line.y
+    let row = (y.to_u64() >> STEPS_SHIFT) - first
+    let sign = if line.up { 0 - STEP } else { STEP }
+    let x = line.x
+    let row_slope = line.slope * STEPS
+    while y < line.y_end {
+        let row_end = (y | 4095) + 1
+        let (part, next_x) = if row_end >= line.y_end {
+            (line.y_end - y, line.x_end)
+        } else if row_end - y == 4096 {
+            (4096i32, x + row_slope)
+        } else {
+            (row_end - y, x + line.slope * (row_end - y).to_f64())
+        }
+        cover_row(mut sums, mut touched, row * stride, row * words, stride, x, next_x, part * sign)
+        x = next_x
+        y = row_end
+        row += 1
+    }
+}
+
+/// Adds one row of a line that goes from `xa` to `xb`. `height` is the part of the row that it goes through, with a sign for
+/// its direction.
+@inline(always)
+@overflow(wrap)
+fn cover_row(mut sums: [i32], mut touched: [u64], at: u64, word_at: u64, stride: u64, xa: f64, xb: f64, height: i32) {
+    let (low, high) = if xa < xb { (xa, xb) } else { (xb, xa) }
+    let cell = low.to_u64()
+    if cell + 2 > stride { return }
+    let from = cell.to_f64()
+    if high <= from + 1.0 {
+        let beyond = (height.to_f64() * ((xa + xb) * 0.5 - from)).to_i32()
+        sums[at + cell] += height - beyond
+        sums[at + cell + 1] += beyond
+        let bit = cell & 63
+        touched[word_at + (cell >> 6)] |= 3u64 << bit
+        if bit == 63 { touched[word_at + (cell >> 6) + 1] |= 1 }
+        return
+    }
+    // The part right of the line, from its start up to `edge`, grows with the square of the distance.
+    let grow = height.to_f64() * 0.5 / (high - low)
+    let (edge, i) = (from + 1.0, cell)
+    let (area, given): (f64, i32) = (0.0, 0)
+    while edge < high {
+        let next = grow * (edge - low) * (edge - low)
+        let covered = (next - area).to_i32()
+        sums[at + i] += covered - given
+        touched[word_at + (i >> 6)] |= 1u64 << (i & 63)
+        given = covered
+        area = next
+        edge += 1.0
+        i += 1
+    }
+    if i + 2 > stride { i = stride - 2 }
+    let covered = (height.to_f64() * (edge - (low + high) * 0.5) - area).to_i32()
+    sums[at + i] += covered - given
+    sums[at + i + 1] += height - covered
+    touched[word_at + (i >> 6)] |= 1u64 << (i & 63)
+    touched[word_at + ((i + 1) >> 6)] |= 1u64 << ((i + 1) & 63)
+}
+
+/// How many times [[Cells.band]] has to be called.
+fn Cells.bands(c: Cells) -> u64 { if c.direct { 1 } else { c.heads.len() } }
+
+/// Fills the cells of a band, and gives its rows, counted from the top of the shape. The caller has to clear them again.
+fn Cells.band(mut c: Cells, band: u64) -> (u64, u64) {
+    let first = band * c.band_rows
+    let last = std.num.min(first + c.band_rows, c.h)
+    if !c.direct {
+        let sums = c.sums.slice_mut(0, c.stride * c.band_rows)
+        let touched = c.touched.slice_mut(0, c.words * c.band_rows)
+        let end = (last << STEPS_SHIFT).to_i32()
+        let kept: u64 = 0
+        for i in 0..c.active.len() {
+            let at = c.active[i]
+            if cover_until(mut sums, mut touched, c.stride, c.words, first, end, mut c.lines[at.to_u64()]) {
+                c.active[kept] = at
+                kept += 1
+            }
+        }
+        c.active.truncate(kept)
+        let at = c.heads[band]
+        while at != NO_LINE {
+            let next = c.lines[at.to_u64()].next
+            if cover_until(mut sums, mut touched, c.stride, c.words, first, end, mut c.lines[at.to_u64()]) { c.active.push(at) }
+            at = next
+        }
+    }
+    (first, last)
+}
+
+/// Adds what `line` covers above `end`, and tells if there is more of it below.
+@overflow(wrap)
+fn cover_until(mut sums: [i32], mut touched: [u64], stride: u64, words: u64, first: u64, end: i32, mut line: Line) -> bool {
+    if line.y_end <= end {
+        cover(mut sums, mut touched, stride, words, first, line)
+        return false
+    }
+    let x = between(line.x + line.slope * (end - line.y).to_f64(), line.x, line.x_end)
+    cover(mut sums, mut touched, stride, words, first, Line { x_end: x, y_end: end, ..line })
+    line.x = x
+    line.y = end
+    true
+}
+
+/// From a sum of cells to 0..255.
+@inline(always)
+@overflow(wrap)
+fn coverage(sum: i32, even_odd: bool) -> u32 {
+    let size = if sum < 0 { 0 - sum } else { sum }
+    if even_odd {
+        size &= FULL * 2 - 1
+        if size > FULL { size = FULL * 2 - size }
+    } else if size > FULL {
+        size = FULL
+    }
+    ((size * 255 + FULL / 2) >> 16).to_u32()
+}
+
+/// Writes the coverage of a row to `out`, one byte for each pixel, clears its cells, and gives the pixels that aren't zero as
+/// a range. What is outside of the range isn't written.
+@overflow(wrap)
+fn row_coverage(mut sums: [i32], mut touched: [u64], w: u64, even_odd: bool, mut out: [u8]) -> (u64, u64) {
+    let (sum, now) = (0i32, 0u32)
+    let (x, first, last): (u64, u64, u64) = (0, w, 0)
+    for i in 0..touched.len {
+        let bits = touched[i]
+        if bits == 0 { continue }
+        touched[i] = 0
+        while bits != 0 {
+            let at = (i << 6) + bits.trailing_zeros()
+            bits &= bits - 1
+            if at > x {
+                if first < w { fill_bytes(mut out, x, std.num.min(at, w), now.to_u8()) }
+                if now != 0 { last = std.num.min(at, w) }
+            }
+            sum += sums[at]
+            sums[at] = 0
+            now = coverage(sum, even_odd)
+            if at < w {
+                if now != 0 {
+                    if first == w { first = at }
+                    last = at + 1
+                }
+                if first < w { out[at] = now.to_u8() }
+            }
+            x = at + 1
+        }
+    }
+    if x < w && now != 0 {
+        fill_bytes(mut out, x, w, now.to_u8())
+        last = w
+    }
+    if first >= last { (0, 0) } else { (first, last) }
+}
+
+@inline
+@overflow(wrap)
+fn fill_bytes(mut out: [u8], from: u64, to: u64, value: u8) {
+    let i = from
+    if to > out.len { return }
+    let many = std.simd.u8x16.splat(value)
+    while i + 16 <= to {
+        std.simd.u8x16.store(many, mut out, i)
+        i += 16
+    }
+    while i < to {
+        out[i] = value
+        i += 1
+    }
+}

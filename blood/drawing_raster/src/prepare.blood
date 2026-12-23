@@ -1,0 +1,143 @@
+/// Pictures at about the size that they are drawn at, with colors multiplied by alpha.
+namespace drawing_raster
+
+/// How often a picture was halved along x and y, and what came out.
+struct Prepared { w: u64, h: u64, pixels: Vec<u8> }
+
+struct Store {
+    all: Vec<Prepared>
+    /// By [[prepared_key]].
+    places: Map<u64, u64>
+    /// If a picture lets nothing through.
+    solid: Map<u64, bool>
+    bytes: u64
+}
+
+fn Store.new() -> Store { Store { all: [], places: Map.new(), solid: Map.new(), bytes: 0 } }
+
+/// `picture` says which picture it is, below 2^48.
+fn prepared_key(picture: u64, kx: u64, ky: u64) -> u64 { (picture << 16) | (kx << 8) | ky }
+
+/// The picture in the store that is `w` by `h` pixels halved until it isn't much larger than what is drawn. Nothing when the
+/// pixels of the picture can be used as they are.
+fn Store.prepare(mut s: Store, key: u64, picture: drawing.Picture, drawn_w: f64, drawn_h: f64) -> Option<u64> {
+    let (kx, ky, w, h): (u64, u64, u64, u64) = (0, 0, picture.width, picture.height)
+    while w >= 2 && w.to_f64() > drawn_w * 2.0 {
+        w = (w + 1) / 2
+        kx += 1
+    }
+    while h >= 2 && h.to_f64() > drawn_h * 2.0 {
+        h = (h + 1) / 2
+        ky += 1
+    }
+    let solid = match s.solid.lookup(key) {
+        .Some(known) => known
+        .None => {
+            let found = is_solid(picture.rgba)
+            s.solid.insert(key, found)
+            found
+        }
+    }
+    if solid && kx == 0 && ky == 0 { return .None }
+    let place = prepared_key(key, kx, ky)
+    if s.places.lookup(place) is .Some(at) { return .Some(at) }
+    let made = made_smaller(picture, solid, kx, ky)
+    if s.bytes + made.pixels.len() > MAX_PREPARED_BYTES {
+        s.all.clear()
+        s.places = Map.new()
+        s.bytes = 0
+    }
+    s.bytes += made.pixels.len()
+    let at = s.all.len()
+    s.all.push(move made)
+    s.places.insert(place, at)
+    .Some(at)
+}
+
+fn made_smaller(picture: drawing.Picture, solid: bool, across: u64, down: u64) -> Prepared {
+    let (w, h, kx, ky) = (picture.width, picture.height, across, down)
+    let pixels: Vec<u8> = []
+    if !solid {
+        pixels = picture.rgba.clone()
+        make_premultiplied(mut pixels)
+    }
+    while kx > 0 || ky > 0 {
+        let from: [u8] = if pixels.is_empty() { picture.rgba } else { pixels }
+        let next = if kx > 0 && ky > 0 { halved(from, w, h) } else if kx > 0 { halved_across(from, w, h) } else { halved_down(from, w, h) }
+        pixels = move next
+        if kx > 0 {
+            kx -= 1
+            w = (w + 1) / 2
+        }
+        if ky > 0 {
+            ky -= 1
+            h = (h + 1) / 2
+        }
+    }
+    Prepared { w, h, pixels }
+}
+
+const EVEN_OF_TWO: u64 = 0x00ff_00ff_00ff_00ff
+const TWOS: u64 = 0x0002_0002
+const ONES: u64 = 0x0001_0001
+const EVEN: u64 = 0x00ff_00ff
+
+/// Half as wide and high, each pixel from four. At an odd end, the last row and column count twice.
+@overflow(wrap)
+fn halved(from: [u8], w: u64, h: u64) -> Vec<u8> {
+    let (to_w, to_h) = ((w + 1) / 2, (h + 1) / 2)
+    let out = Vec.zeroed_u8(to_w * to_h * 4)
+    for y in 0..to_h {
+        let upper = from[y * 2 * w * 4..(y * 2 + 1) * w * 4]
+        let below = std.num.min(y * 2 + 1, h - 1)
+        let lower = from[below * w * 4..(below + 1) * w * 4]
+        let row = out.slice_mut(y * to_w * 4, (y + 1) * to_w * 4)
+        for x in 0..w / 2 {
+            let (a, b) = (std.bytes.load_u64_le(upper, x * 8), std.bytes.load_u64_le(lower, x * 8))
+            let low = (a & EVEN_OF_TWO) + (b & EVEN_OF_TWO)
+            let high = ((a >> 8) & EVEN_OF_TWO) + ((b >> 8) & EVEN_OF_TWO)
+            let low = (((low & 0xffff_ffff) + (low >> 32) + TWOS) >> 2) & EVEN
+            let high = (((high & 0xffff_ffff) + (high >> 32) + TWOS) >> 2) & EVEN
+            std.bytes.store_u32_le_slice(mut row, x * 4, (low | (high << 8)).to_u32())
+        }
+        if w % 2 == 1 {
+            let at = (w - 1) * 4
+            std.bytes.store_u32_le_slice(mut row, (to_w - 1) * 4, mean(std.bytes.load_u32_le(upper, at), std.bytes.load_u32_le(lower, at)))
+        }
+    }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+fn mean(a: u32, b: u32) -> u32 {
+    let low = (((a & EVEN_BYTES) + (b & EVEN_BYTES) + 0x0001_0001) >> 1) & EVEN_BYTES
+    let high = ((((a >> 8) & EVEN_BYTES) + ((b >> 8) & EVEN_BYTES) + 0x0001_0001) >> 1) & EVEN_BYTES
+    low | (high << 8)
+}
+
+fn halved_across(from: [u8], w: u64, h: u64) -> Vec<u8> {
+    let to_w = (w + 1) / 2
+    let out = Vec.zeroed_u8(to_w * h * 4)
+    for y in 0..h {
+        for x in 0..to_w {
+            let next = std.num.min(x * 2 + 1, w - 1)
+            let color = mean(std.bytes.load_u32_le(from, (y * w + x * 2) * 4), std.bytes.load_u32_le(from, (y * w + next) * 4))
+            std.bytes.store_u32_le_slice(mut out, (y * to_w + x) * 4, color)
+        }
+    }
+    out
+}
+
+fn halved_down(from: [u8], w: u64, h: u64) -> Vec<u8> {
+    let to_h = (h + 1) / 2
+    let out = Vec.zeroed_u8(w * to_h * 4)
+    for y in 0..to_h {
+        let next = std.num.min(y * 2 + 1, h - 1)
+        for x in 0..w {
+            let color = mean(std.bytes.load_u32_le(from, (y * 2 * w + x) * 4), std.bytes.load_u32_le(from, (next * w + x) * 4))
+            std.bytes.store_u32_le_slice(mut out, (y * w + x) * 4, color)
+        }
+    }
+    out
+}

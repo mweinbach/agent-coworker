@@ -1,0 +1,249 @@
+/// Paths as lines in device pixels.
+namespace drawing_raster
+
+/// How far a line may be from the curve that it stands for, in pixels.
+const FLAT: f64 = 0.05
+/// Points further away than this are taken for damage, and their path isn't drawn.
+const FARTHEST: f64 = 1.0e30
+/// A curve with more lines than this is cut in halves first, as most of it may be outside of the page.
+const MAX_CURVE_LINES: u64 = 64
+/// How often a curve is cut in halves at most.
+const MAX_HALVES: u64 = 10
+
+fn is_usable(x: f64) -> bool { x < FARTHEST && x > 0.0 - FARTHEST }
+
+@inline
+fn map_x(t: drawing.Transform, p: drawing.Point) -> f64 { t.sx * p.x + t.kx * p.y + t.tx }
+
+@inline
+fn map_y(t: drawing.Transform, p: drawing.Point) -> f64 { t.ky * p.x + t.sy * p.y + t.ty }
+
+/// The box around the points of `path` in device pixels, with the control points. Nothing when a point is too far away or
+/// not a number, or when there is nothing to draw.
+fn path_area(path: drawing.Path, t: drawing.Transform) -> Option<Area> {
+    let a = NO_AREA
+    // Any point that isn't a number, or infinite, makes this so too.
+    let sum = 0.0
+    for s in path.segments {
+        match s {
+            .Move(p) | .Line(p) => {
+                let x = map_x(t, p)
+                let y = map_y(t, p)
+                a.add(x, y)
+                sum += x * 0.0 + y * 0.0
+            }
+            .Quad(p, q) => {
+                let (x, y, x2, y2) = (map_x(t, p), map_y(t, p), map_x(t, q), map_y(t, q))
+                a.add(x, y)
+                a.add(x2, y2)
+                sum += x * 0.0 + y * 0.0 + x2 * 0.0 + y2 * 0.0
+            }
+            .Cubic(p, q, r) => {
+                let (x, y, x2, y2, x3, y3) = (map_x(t, p), map_y(t, p), map_x(t, q), map_y(t, q), map_x(t, r), map_y(t, r))
+                a.add(x, y)
+                a.add(x2, y2)
+                a.add(x3, y3)
+                sum += x * 0.0 + y * 0.0 + x2 * 0.0 + y2 * 0.0 + x3 * 0.0 + y3 * 0.0
+            }
+            .Close => {}
+        }
+    }
+    if sum != 0.0 || !(a.left <= a.right) || !is_usable(a.left) || !is_usable(a.top) || !is_usable(a.right) || !is_usable(a.bottom) {
+        return .None
+    }
+    .Some(a)
+}
+
+/// The path as an upright rectangle in its own coordinates, if it's exactly that.
+fn as_rectangle(path: drawing.Path) -> Option<Area> {
+    let n = path.segments.len()
+    if n < 4 || n > 7 { return .None }
+    let a = NO_AREA
+    let (x0, y0, x, y): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    let count: u64 = 0
+    // Which way each side goes: along x, or along y.
+    let sides: u64 = 0
+    let closed = false
+    for s in path.segments {
+        match s {
+            .Move(p) => {
+                if count != 0 { return .None }
+                x0 = p.x
+                y0 = p.y
+                x = p.x
+                y = p.y
+                count = 1
+            }
+            .Line(p) => {
+                if count == 0 || count > 4 || closed { return .None }
+                if count == 4 {
+                    if p.x != x0 || p.y != y0 { return .None }
+                } else {
+                    if (p.x == x) == (p.y == y) { return .None }
+                    let along: u64 = if p.y == y { 1 } else { 2 }
+                    if along == sides { return .None }
+                    sides = along
+                }
+                x = p.x
+                y = p.y
+                count += 1
+            }
+            .Close => { closed = true }
+            _ => { return .None }
+        }
+        if s != .Close { a.add(x, y) }
+    }
+    // The last side has to turn too, and go straight back.
+    if count == 4 {
+        if (x == x0) == (y == y0) { return .None }
+        let along: u64 = if y == y0 { 1 } else { 2 }
+        if along == sides { return .None }
+    } else if count != 5 {
+        return .None
+    }
+    if !(a.left < a.right && a.top < a.bottom) { return .None }
+    .Some(a)
+}
+
+/// Adds the outline of `path` to `c`. [[path_area]] has to be happy with it. Open parts are closed.
+fn add_path(mut c: Cells, path: drawing.Path, t: drawing.Transform) {
+    let (sx, sy, x, y): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    let started = false
+    for s in path.segments {
+        match s {
+            .Move(p) => {
+                if started { c.line(x, y, sx, sy) }
+                x = map_x(t, p)
+                y = map_y(t, p)
+                sx = x
+                sy = y
+                started = true
+            }
+            .Line(p) => {
+                let (x1, y1) = (map_x(t, p), map_y(t, p))
+                c.line(x, y, x1, y1)
+                x = x1
+                y = y1
+            }
+            .Quad(p, q) => {
+                let (x1, y1) = (map_x(t, q), map_y(t, q))
+                add_quad(mut c, Curve { ax: x, ay: y, bx: map_x(t, p), by: map_y(t, p), cx: x1, cy: y1 }, 0)
+                x = x1
+                y = y1
+            }
+            .Cubic(p, q, r) => {
+                let (x1, y1) = (map_x(t, r), map_y(t, r))
+                add_cubic(mut c, Cubic { ax: x, ay: y, bx: map_x(t, p), by: map_y(t, p), cx: map_x(t, q), cy: map_y(t, q), dx: x1, dy: y1 }, 0)
+                x = x1
+                y = y1
+            }
+            .Close => {
+                c.line(x, y, sx, sy)
+                x = sx
+                y = sy
+            }
+        }
+    }
+    c.line(x, y, sx, sy)
+}
+
+@derive(Copy)
+struct Curve { ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64 }
+
+@derive(Copy)
+struct Cubic { ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, dx: f64, dy: f64 }
+
+/// How many lines are close enough to a curve with this second difference.
+@inline
+fn lines_for(squared: f64, factor: f64) -> u64 {
+    // The square root of the length, of which `squared` is the square.
+    let n = std.f64.sqrt(std.f64.sqrt(squared) * factor)
+    if n < 1.0 { 1 } else if n < 4000.0 { n.to_u64() + 1 } else { 4000 }
+}
+
+fn Curve.lines(q: Curve) -> u64 {
+    let (ex, ey) = (q.ax - 2.0 * q.bx + q.cx, q.ay - 2.0 * q.by + q.cy)
+    lines_for(ex * ex + ey * ey, 0.25 / FLAT)
+}
+
+fn Cubic.lines(q: Cubic) -> u64 {
+    let (ex, ey) = (q.ax - 2.0 * q.bx + q.cx, q.ay - 2.0 * q.by + q.cy)
+    let (fx, fy) = (q.bx - 2.0 * q.cx + q.dx, q.by - 2.0 * q.cy + q.dy)
+    lines_for(std.num.max(ex * ex + ey * ey, fx * fx + fy * fy), 0.75 / FLAT)
+}
+
+/// If a curve with these ends can be drawn as one line, as nobody sees where exactly it goes.
+fn Cells.is_unseen(c: Cells, left: f64, top: f64, right: f64, bottom: f64) -> bool {
+    let (ox, oy) = (c.left.to_f64(), c.top.to_f64())
+    bottom - oy <= c.cut.top || top - oy >= c.cut.bottom || left - ox >= c.cut.right || right - ox <= c.cut.left
+}
+
+fn min4(a: f64, b: f64, c: f64, d: f64) -> f64 { std.num.min(std.num.min(a, b), std.num.min(c, d)) }
+
+fn max4(a: f64, b: f64, c: f64, d: f64) -> f64 { std.num.max(std.num.max(a, b), std.num.max(c, d)) }
+
+fn add_quad(mut c: Cells, q: Curve, depth: u64) {
+    let n = q.lines()
+    if n > MAX_CURVE_LINES {
+        if c.is_unseen(min4(q.ax, q.bx, q.cx, q.cx), min4(q.ay, q.by, q.cy, q.cy), max4(q.ax, q.bx, q.cx, q.cx), max4(q.ay, q.by, q.cy, q.cy)) {
+            n = 1
+        } else if depth < MAX_HALVES {
+            let (dx, dy) = ((q.ax + q.bx) * 0.5, (q.ay + q.by) * 0.5)
+            let (ex, ey) = ((q.bx + q.cx) * 0.5, (q.by + q.cy) * 0.5)
+            let (mx, my) = ((dx + ex) * 0.5, (dy + ey) * 0.5)
+            add_quad(mut c, Curve { ax: q.ax, ay: q.ay, bx: dx, by: dy, cx: mx, cy: my }, depth + 1)
+            add_quad(mut c, Curve { ax: mx, ay: my, bx: ex, by: ey, cx: q.cx, cy: q.cy }, depth + 1)
+            return
+        } else {
+            n = MAX_CURVE_LINES
+        }
+    }
+    let (x, y) = (q.ax, q.ay)
+    let (ux, uy) = (2.0 * (q.bx - q.ax), 2.0 * (q.by - q.ay))
+    let (vx, vy) = (q.ax - 2.0 * q.bx + q.cx, q.ay - 2.0 * q.by + q.cy)
+    let step = 1.0 / n.to_f64()
+    let t = step
+    for _ in 1..n {
+        let (x1, y1) = (q.ax + t * (ux + t * vx), q.ay + t * (uy + t * vy))
+        c.line(x, y, x1, y1)
+        x = x1
+        y = y1
+        t += step
+    }
+    c.line(x, y, q.cx, q.cy)
+}
+
+fn add_cubic(mut c: Cells, q: Cubic, depth: u64) {
+    let n = q.lines()
+    if n > MAX_CURVE_LINES {
+        if c.is_unseen(min4(q.ax, q.bx, q.cx, q.dx), min4(q.ay, q.by, q.cy, q.dy), max4(q.ax, q.bx, q.cx, q.dx), max4(q.ay, q.by, q.cy, q.dy)) {
+            n = 1
+        } else if depth < MAX_HALVES {
+            let (ex, ey) = ((q.ax + q.bx) * 0.5, (q.ay + q.by) * 0.5)
+            let (fx, fy) = ((q.bx + q.cx) * 0.5, (q.by + q.cy) * 0.5)
+            let (gx, gy) = ((q.cx + q.dx) * 0.5, (q.cy + q.dy) * 0.5)
+            let (hx, hy) = ((ex + fx) * 0.5, (ey + fy) * 0.5)
+            let (ix, iy) = ((fx + gx) * 0.5, (fy + gy) * 0.5)
+            let (mx, my) = ((hx + ix) * 0.5, (hy + iy) * 0.5)
+            add_cubic(mut c, Cubic { ax: q.ax, ay: q.ay, bx: ex, by: ey, cx: hx, cy: hy, dx: mx, dy: my }, depth + 1)
+            add_cubic(mut c, Cubic { ax: mx, ay: my, bx: ix, by: iy, cx: gx, cy: gy, dx: q.dx, dy: q.dy }, depth + 1)
+            return
+        } else {
+            n = MAX_CURVE_LINES
+        }
+    }
+    let (x, y) = (q.ax, q.ay)
+    let (ux, uy) = (3.0 * (q.bx - q.ax), 3.0 * (q.by - q.ay))
+    let (vx, vy) = (3.0 * (q.ax - 2.0 * q.bx + q.cx), 3.0 * (q.ay - 2.0 * q.by + q.cy))
+    let (wx, wy) = (q.dx - q.ax + 3.0 * (q.bx - q.cx), q.dy - q.ay + 3.0 * (q.by - q.cy))
+    let step = 1.0 / n.to_f64()
+    let t = step
+    for _ in 1..n {
+        let (x1, y1) = (q.ax + t * (ux + t * (vx + t * wx)), q.ay + t * (uy + t * (vy + t * wy)))
+        c.line(x, y, x1, y1)
+        x = x1
+        y = y1
+        t += step
+    }
+    c.line(x, y, q.dx, q.dy)
+}

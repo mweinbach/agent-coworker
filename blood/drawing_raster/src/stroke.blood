@@ -1,0 +1,449 @@
+/// Lines with a width, as outlines.
+///
+/// Every piece of a line, join and cap goes around in the same direction, so where they overlap nothing cancels out. The
+/// sides of a line are added on the way, so nothing has to be kept but the points of one part of the path.
+namespace drawing_raster
+
+/// A mitered corner may stick out by this many half widths.
+const MITER_LIMIT: f64 = 4.0
+/// Most lines for a curve that is stroked. Longer ones are far larger than a page.
+const MAX_STROKED_CURVE_LINES: u64 = 256
+/// Most lines for a round corner or end.
+const MAX_ARC_LINES: f64 = 128.0
+/// Dashes, with their gaps, on one page. Lines that come after are drawn without.
+const MAX_DASHES: u64 = 1_000_000
+/// How much of a gap between dashes nobody sees, in pixels.
+const UNSEEN_GAP: f64 = 0.05
+/// A dash with its gap is at least this many pixels long. Shorter ones look like a paler line.
+const SHORTEST_DASH: f64 = 0.5
+
+@derive(Copy)
+struct PenPoint {
+    x: f64
+    y: f64
+    /// Inside a curve, where the line has no corner.
+    smooth: bool
+}
+
+struct StrokeBuffers { points: Vec<PenPoint>, dash: Vec<PenPoint>, first: Vec<PenPoint>, dashes_left: u64 }
+
+fn StrokeBuffers.new() -> StrokeBuffers { StrokeBuffers { points: [], dash: [], first: [], dashes_left: MAX_DASHES } }
+
+struct Pen {
+    half: f64
+    cap: drawing.LineCap
+    join: drawing.LineJoin
+    t: drawing.Transform
+    /// Pixels for one unit of the path, where it's the most.
+    size: f64
+    /// The angle of one line of a round corner.
+    turn: f64
+    /// The sine of an angle inside a curve from which it needs a round corner.
+    bend: f64
+}
+
+/// The longest that something of length 1 can get.
+fn largest_scale(t: drawing.Transform) -> f64 {
+    let (a, b) = (t.sx * t.sx + t.ky * t.ky, t.kx * t.kx + t.sy * t.sy)
+    let c = t.sx * t.kx + t.ky * t.sy
+    let d = std.f64.sqrt((a - b) * (a - b) + 4.0 * c * c)
+    std.f64.sqrt(0.5 * (a + b + d))
+}
+
+fn Pen.new(width: f64, cap: drawing.LineCap, join: drawing.LineJoin, t: drawing.Transform) -> Pen {
+    let size = largest_scale(t)
+    let pixels = std.num.max(width * 0.5 * size, 0.01)
+    let turn = std.num.min(std.f64.sqrt(8.0 * FLAT / pixels), 1.0)
+    Pen { half: width * 0.5, cap, join, t, size, turn, bend: std.num.min(turn * 1.5, 0.7) }
+}
+
+/// How far the outline can be from the path, in pixels.
+fn Pen.reach(p: Pen) -> f64 {
+    let by = if p.join is .Miter { MITER_LIMIT } else { 1.5 }
+    p.half * p.size * by + 1.0
+}
+
+@inline
+fn Pen.line(p: Pen, mut c: Cells, ax: f64, ay: f64, bx: f64, by: f64) {
+    let t = p.t
+    c.line(t.sx * ax + t.kx * ay + t.tx, t.ky * ax + t.sy * ay + t.ty, t.sx * bx + t.kx * by + t.tx, t.ky * bx + t.sy * by + t.ty)
+}
+
+/// From `p + a` around `p` by `angle`, backward, to `p + b`.
+fn Pen.arc(p: Pen, mut c: Cells, x: f64, y: f64, ax: f64, ay: f64, bx: f64, by: f64, angle: f64) {
+    let n = std.f64.clamp(std.f64.ceil(angle / p.turn), 1.0, MAX_ARC_LINES)
+    let (sin, cos) = std.f64.sin_cos(0.0 - angle / n)
+    let (px, py) = (ax, ay)
+    for _ in 1..n.to_u64() {
+        let (qx, qy) = (px * cos - py * sin, px * sin + py * cos)
+        p.line(mut c, x + px, y + py, x + qx, y + qy)
+        px = qx
+        py = qy
+    }
+    p.line(mut c, x + px, y + py, x + bx, y + by)
+}
+
+/// The end of a line that goes on in the direction `dx`, `dy`, which has length 1.
+fn Pen.end(p: Pen, mut c: Cells, x: f64, y: f64, dx: f64, dy: f64) {
+    let (nx, ny) = (0.0 - dy * p.half, dx * p.half)
+    match p.cap {
+        .Butt => p.line(mut c, x + nx, y + ny, x - nx, y - ny)
+        .Round => p.arc(mut c, x, y, nx, ny, 0.0 - nx, 0.0 - ny, std.f64.PI)
+        .Square => {
+            let (ex, ey) = (x + dx * p.half, y + dy * p.half)
+            p.line(mut c, x + nx, y + ny, ex + nx, ey + ny)
+            p.line(mut c, ex + nx, ey + ny, ex - nx, ey - ny)
+            p.line(mut c, ex - nx, ey - ny, x - nx, y - ny)
+        }
+    }
+}
+
+/// A line without a length, which only has ends.
+fn Pen.dot(p: Pen, mut c: Cells, x: f64, y: f64, dx: f64, dy: f64) {
+    if p.cap is .Butt { return }
+    p.end(mut c, x, y, dx, dy)
+    p.end(mut c, x, y, 0.0 - dx, 0.0 - dy)
+}
+
+/// Where a line with the direction `d` turns to `e`. Both have length 1.
+fn Pen.corner(p: Pen, mut c: Cells, x: f64, y: f64, dx: f64, dy: f64, ex: f64, ey: f64, smooth: bool) {
+    let h = p.half
+    let (ax, ay) = (0.0 - dy * h, dx * h)
+    let (bx, by) = (0.0 - ey * h, ex * h)
+    let (cross, dot) = (dx * ey - dy * ex, dx * ex + dy * ey)
+    if dot > 0.0 && std.f64.abs(cross) < (if smooth { p.bend } else { 1.0e-6 }) {
+        p.line(mut c, x + ax, y + ay, x + bx, y + by)
+        p.line(mut c, x - bx, y - by, x - ax, y - ay)
+        return
+    }
+    if cross >= 0.0 {
+        p.line(mut c, x + ax, y + ay, x, y)
+        p.line(mut c, x, y, x + bx, y + by)
+        p.outside(mut c, x, y, 0.0 - bx, 0.0 - by, 0.0 - ax, 0.0 - ay, dot, smooth)
+    } else {
+        p.line(mut c, x - bx, y - by, x, y)
+        p.line(mut c, x, y, x - ax, y - ay)
+        p.outside(mut c, x, y, ax, ay, bx, by, dot, smooth)
+    }
+}
+
+/// The outer side of a corner, from `p + a` to `p + b`.
+fn Pen.outside(p: Pen, mut c: Cells, x: f64, y: f64, ax: f64, ay: f64, bx: f64, by: f64, dot: f64, smooth: bool) {
+    if smooth || p.join is .Round {
+        p.arc(mut c, x, y, ax, ay, bx, by, std.f64.acos(std.f64.clamp(dot, -1.0, 1.0)))
+        return
+    }
+    if p.join is .Miter && (1.0 + dot) * 0.5 * MITER_LIMIT * MITER_LIMIT >= 1.0 {
+        let (mx, my) = (x + (ax + bx) / (1.0 + dot), y + (ay + by) / (1.0 + dot))
+        p.line(mut c, x + ax, y + ay, mx, my)
+        p.line(mut c, mx, my, x + bx, y + by)
+        return
+    }
+    p.line(mut c, x + ax, y + ay, x + bx, y + by)
+}
+
+/// The outline of a line through `points`, of which no two that follow each other are the same.
+fn Pen.through(p: Pen, mut c: Cells, points: [PenPoint], closed: bool) {
+    let n = points.len
+    if n < 2 { return }
+    let count = if closed { n } else { n - 1 }
+    let (first_x, first_y, last_x, last_y): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    for i in 0..count {
+        let a = points[i]
+        let b = points[if i + 1 == n { 0 } else { i + 1 }]
+        let (dx, dy) = (b.x - a.x, b.y - a.y)
+        let long = 1.0 / length(dx, dy)
+        dx *= long
+        dy *= long
+        if i == 0 {
+            first_x = dx
+            first_y = dy
+            if !closed { p.end(mut c, a.x, a.y, 0.0 - dx, 0.0 - dy) }
+        } else {
+            p.corner(mut c, a.x, a.y, last_x, last_y, dx, dy, a.smooth)
+        }
+        let (nx, ny) = (0.0 - dy * p.half, dx * p.half)
+        p.line(mut c, a.x + nx, a.y + ny, b.x + nx, b.y + ny)
+        p.line(mut c, b.x - nx, b.y - ny, a.x - nx, a.y - ny)
+        last_x = dx
+        last_y = dy
+    }
+    if closed {
+        p.corner(mut c, points[0].x, points[0].y, last_x, last_y, first_x, first_y, points[0].smooth)
+    } else {
+        p.end(mut c, points[n - 1].x, points[n - 1].y, last_x, last_y)
+    }
+}
+
+@inline
+fn length(x: f64, y: f64) -> f64 { std.f64.sqrt(x * x + y * y) }
+
+/// Lengths of on and off, or nothing if the line is drawn without. `paler` is what is left of the color, when the dashes are
+/// too short to see.
+struct Dashes { lengths: Vec<f64>, sum: f64, paler: f64 }
+
+fn Dashes.of(dash: [f64], pen: Pen) -> Dashes {
+    let none = Dashes { lengths: [], sum: 0.0, paler: 1.0 }
+    if dash.len < 2 || dash.len % 2 != 0 { return none }
+    let (sum, on, widest) = (0.0f64, 0.0f64, 0.0f64)
+    for i in 0..dash.len {
+        if !(dash[i] >= 0.0) { return none }
+        sum += dash[i]
+        if i % 2 == 0 { on += dash[i] + (if pen.cap is .Butt { 0.0 } else { pen.half * 2.0 }) } else { widest = std.num.max(widest, dash[i]) }
+    }
+    if !(sum > 0.0) || !is_usable(sum) { return none }
+    // The ends of a thick line run into each other. What stays open between two round ones is this deep at the most.
+    if !(pen.cap is .Butt) && widest < pen.half && widest * widest / (4.0 * pen.half) * pen.size < UNSEEN_GAP { return none }
+    // Many lengths in one dash can be just as short.
+    if sum * pen.size < SHORTEST_DASH * (dash.len / 2).to_f64() {
+        return Dashes { lengths: [], sum: 0.0, paler: std.num.min(on / sum, 1.0) }
+    }
+    Dashes { lengths: dash.to_vec(), sum, paler: 1.0 }
+}
+
+/// Adds the outline of a line along `path`. [[path_area]] has to be happy with the path.
+fn add_stroke(mut c: Cells, mut buffers: StrokeBuffers, path: drawing.Path, pen: Pen, dashes: Dashes) {
+    let points = std.mem.take(mut buffers.points)
+    points.clear()
+    let dashes_left = buffers.dashes_left
+    // `drawn` is set when the part has more than a start.
+    let drawn = false
+    let start = PenPoint { x: 0.0, y: 0.0, smooth: false }
+    let last = start
+    let near = 1.0e-4 / pen.size
+    let near = near * near
+    for s in path.segments {
+        match s {
+            .Move(p) => {
+                finish_part(mut c, mut buffers, mut points, pen, dashes, if drawn { .Open } else { .Nothing }, near, mut dashes_left)
+                start = PenPoint { x: p.x, y: p.y, smooth: false }
+                last = start
+                drawn = false
+                points.push(start)
+            }
+            .Close => {
+                finish_part(mut c, mut buffers, mut points, pen, dashes, .Closed, near, mut dashes_left)
+                last = start
+                drawn = false
+                points.push(start)
+            }
+            .Line(p) => {
+                if points.is_empty() { points.push(start) }
+                drawn = true
+                last = PenPoint { x: p.x, y: p.y, smooth: false }
+                add_point(mut points, last, near)
+            }
+            .Quad(p, q) => {
+                if points.is_empty() { points.push(start) }
+                drawn = true
+                add_stroked_quad(mut points, c, pen, last, p, q, near)
+                last = PenPoint { x: q.x, y: q.y, smooth: false }
+                add_point(mut points, last, near)
+            }
+            .Cubic(p, q, r) => {
+                if points.is_empty() { points.push(start) }
+                drawn = true
+                add_stroked_cubic(mut points, c, pen, last, p, q, r, near)
+                last = PenPoint { x: r.x, y: r.y, smooth: false }
+                add_point(mut points, last, near)
+            }
+        }
+    }
+    finish_part(mut c, mut buffers, mut points, pen, dashes, if drawn { .Open } else { .Nothing }, near, mut dashes_left)
+    buffers.points = move points
+    buffers.dashes_left = dashes_left
+}
+
+fn add_point(mut points: Vec<PenPoint>, p: PenPoint, near: f64) {
+    let last = points.len() - 1
+    let (dx, dy) = (p.x - points[last].x, p.y - points[last].y)
+    if dx * dx + dy * dy > near {
+        points.push(p)
+    } else if !p.smooth {
+        points[last].smooth = false
+    }
+}
+
+/// The number of lines for a curve, or one if it's outside of what can be seen.
+fn stroked_lines(c: Cells, pen: Pen, squared: f64, factor: f64, points: [drawing.Point]) -> u64 {
+    let n = lines_for(squared * pen.size * pen.size, factor)
+    if n <= 8 { return n }
+    let a = NO_AREA
+    for p in points { a.add(map_x(pen.t, p), map_y(pen.t, p)) }
+    let reach = pen.reach()
+    if c.is_unseen(a.left - reach, a.top - reach, a.right + reach, a.bottom + reach) { return 1 }
+    std.num.min(n, MAX_STROKED_CURVE_LINES)
+}
+
+fn add_stroked_quad(mut points: Vec<PenPoint>, c: Cells, pen: Pen, a: PenPoint, b: drawing.Point, d: drawing.Point, near: f64) {
+    let (vx, vy) = (a.x - 2.0 * b.x + d.x, a.y - 2.0 * b.y + d.y)
+    let n = stroked_lines(c, pen, vx * vx + vy * vy, 0.25 / FLAT, [drawing.Point.at(a.x, a.y), b, d])
+    let (ux, uy) = (2.0 * (b.x - a.x), 2.0 * (b.y - a.y))
+    for i in 1..n {
+        let t = i.to_f64() / n.to_f64()
+        add_point(mut points, PenPoint { x: a.x + t * (ux + t * vx), y: a.y + t * (uy + t * vy), smooth: true }, near)
+    }
+}
+
+fn add_stroked_cubic(mut points: Vec<PenPoint>, c: Cells, pen: Pen, a: PenPoint, b: drawing.Point, d: drawing.Point, e: drawing.Point, near: f64) {
+    let (fx, fy) = (a.x - 2.0 * b.x + d.x, a.y - 2.0 * b.y + d.y)
+    let (gx, gy) = (b.x - 2.0 * d.x + e.x, b.y - 2.0 * d.y + e.y)
+    let bend = std.num.max(fx * fx + fy * fy, gx * gx + gy * gy)
+    let n = stroked_lines(c, pen, bend, 0.75 / FLAT, [drawing.Point.at(a.x, a.y), b, d, e])
+    let (ux, uy) = (3.0 * (b.x - a.x), 3.0 * (b.y - a.y))
+    let (vx, vy) = (3.0 * fx, 3.0 * fy)
+    let (wx, wy) = (e.x - a.x + 3.0 * (b.x - d.x), e.y - a.y + 3.0 * (b.y - d.y))
+    for i in 1..n {
+        let t = i.to_f64() / n.to_f64()
+        add_point(mut points, PenPoint { x: a.x + t * (ux + t * (vx + t * wx)), y: a.y + t * (uy + t * (vy + t * wy)), smooth: true }, near)
+    }
+}
+
+/// How a part of a path ends. One with only a start has `Nothing` to draw.
+@derive(Copy)
+enum PartEnd { Nothing, Open, Closed }
+
+/// Draws the part of the path that `points` has, and empties it.
+fn finish_part(
+    mut c: Cells, mut buffers: StrokeBuffers, mut points: Vec<PenPoint>, pen: Pen, dashes: Dashes, end: PartEnd,
+    near: f64, mut dashes_left: u64,
+) {
+    if points.is_empty() { return }
+    let closed = end is .Closed
+    if closed && points.len() > 1 {
+        let (a, b) = (points[0], points[points.len() - 1])
+        let (dx, dy) = (a.x - b.x, a.y - b.y)
+        if dx * dx + dy * dy <= near { points.truncate(points.len() - 1) }
+    }
+    if points.len() == 1 {
+        if !(end is .Nothing) { pen.dot(mut c, points[0].x, points[0].y, 1.0, 0.0) }
+    } else if dashes.lengths.is_empty() || dashes_left == 0 {
+        pen.through(mut c, points, closed)
+    } else {
+        add_dashes(mut c, mut buffers, points, pen, dashes, closed, mut dashes_left)
+    }
+    points.clear()
+}
+
+/// Which part of the line from `a` to `b` can show, as distances from `a`. Nothing if no part can.
+fn seen_part(c: Cells, pen: Pen, a: PenPoint, b: PenPoint, long: f64) -> Option<(f64, f64)> {
+    let area = Area {
+        left: c.cut.left + c.left.to_f64(), top: c.cut.top + c.top.to_f64(),
+        right: c.cut.right + c.left.to_f64(), bottom: c.cut.bottom + c.top.to_f64(),
+    }.grown(pen.reach())
+    let (ax, ay) = (pen.t.sx * a.x + pen.t.kx * a.y + pen.t.tx, pen.t.ky * a.x + pen.t.sy * a.y + pen.t.ty)
+    let (bx, by) = (pen.t.sx * b.x + pen.t.kx * b.y + pen.t.tx, pen.t.ky * b.x + pen.t.sy * b.y + pen.t.ty)
+    let (from, to) = (0.0f64, 1.0f64)
+    for (p, d, low, high) in [(ax, bx - ax, area.left, area.right), (ay, by - ay, area.top, area.bottom)] {
+        if d == 0.0 {
+            if p < low || p > high { return .None }
+            continue
+        }
+        let (u, v) = ((low - p) / d, (high - p) / d)
+        from = std.num.max(from, std.num.min(u, v))
+        to = std.num.min(to, std.num.max(u, v))
+    }
+    if !(from <= to) { return .None }
+    let (first, last) = (from * long, to * long)
+    // Along the line, only its ends reach further than the dashes. That matters for lines wider than the page.
+    let .Some(back) = pen.t.inverse() else { return .Some((first, last)) }
+    let (low, high) = (std.f64.INFINITY, 0.0 - std.f64.INFINITY)
+    let (dx, dy) = ((b.x - a.x) / long, (b.y - a.y) / long)
+    let (left, top) = (c.cut.left + c.left.to_f64(), c.cut.top + c.top.to_f64())
+    let (right, bottom) = (c.cut.right + c.left.to_f64(), c.cut.bottom + c.top.to_f64())
+    for (x, y) in [(left, top), (right, top), (left, bottom), (right, bottom)] {
+        let p = back.apply(drawing.Point.at(x, y))
+        let along = (p.x - a.x) * dx + (p.y - a.y) * dy
+        low = std.num.min(low, along)
+        high = std.num.max(high, along)
+    }
+    let more = if pen.cap is .Butt { 0.0 } else { pen.half }
+    if !is_usable(low) || !is_usable(high) { return .Some((first, last)) }
+    let (first, last) = (std.num.max(first, low - more), std.num.min(last, high + more))
+    if first <= last { .Some((first, last)) } else { .None }
+}
+
+fn add_dashes(
+    mut c: Cells, mut buffers: StrokeBuffers, points: [PenPoint], pen: Pen, dashes: Dashes, closed: bool, mut dashes_left: u64,
+) {
+    let dash = std.mem.take(mut buffers.dash)
+    let first = std.mem.take(mut buffers.first)
+    dash.clear()
+    first.clear()
+    let lengths = dashes.lengths.view_of()
+    let (index, left) = (0u64, lengths[0])
+    // The dash that a closed line starts with goes on at its end, so it's drawn last.
+    let is_first = closed
+    dash.push(PenPoint { smooth: false, ..points[0] })
+    let n = points.len
+    let count = if closed { n } else { n - 1 }
+    for i in 0..count {
+        let (a, b) = (points[i], points[if i + 1 == n { 0 } else { i + 1 }])
+        let long = length(b.x - a.x, b.y - a.y)
+        let (dx, dy) = ((b.x - a.x) / long, (b.y - a.y) / long)
+        let seen = seen_part(c, pen, a, b, long)
+        let at: f64 = 0.0
+        while left <= long - at && dashes_left > 0 {
+            dashes_left -= 1
+            let on = index % 2 == 0
+            if !on {
+                // Nobody sees the dashes before and after the part that shows.
+                let until = match seen { .Some((from, to)) => if at < from { from } else if at > to { long } else { at }, .None => long }
+                let skipped = std.f64.floor((until - at) / dashes.sum) - 1.0
+                if skipped >= 1.0 {
+                    at += skipped * dashes.sum
+                    if left > long - at { break }
+                }
+            }
+            at += left
+            let here = PenPoint { x: a.x + dx * at, y: a.y + dy * at, smooth: false }
+            if on {
+                if is_first {
+                    dash.push(here)
+                    std.mem.swap(mut dash, mut first)
+                    is_first = false
+                } else if lengths[index] == 0.0 {
+                    pen.dot(mut c, here.x, here.y, dx, dy)
+                } else {
+                    dash.push(here)
+                    draw_dash(mut c, pen, mut dash)
+                }
+                dash.clear()
+            } else {
+                dash.push(here)
+            }
+            index = if index + 1 == lengths.len { 0 } else { index + 1 }
+            left = lengths[index]
+        }
+        left = std.num.max(left - (long - at), 0.0)
+        if index % 2 == 0 || dashes_left == 0 { dash.push(b) }
+    }
+    if is_first {
+        // It's longer than the whole line.
+        pen.through(mut c, points, closed)
+    } else {
+        if index % 2 == 0 {
+            for i in 1..first.len() { dash.push(first[i]) }
+            draw_dash(mut c, pen, mut dash)
+        } else if first.len() > 1 {
+            draw_dash(mut c, pen, mut first)
+        }
+    }
+    buffers.dash = move dash
+    buffers.first = move first
+}
+
+/// Draws one dash. Points can be on the same place, where a dash starts or ends at a corner.
+fn draw_dash(mut c: Cells, pen: Pen, mut dash: Vec<PenPoint>) {
+    if dash.is_empty() { return }
+    let kept: u64 = 1
+    for i in 1..dash.len() {
+        let (p, last) = (dash[i], dash[kept - 1])
+        if length(p.x - last.x, p.y - last.y) * pen.size > 1.0e-4 {
+            dash[kept] = p
+            kept += 1
+        }
+    }
+    dash.truncate(kept)
+    if kept == 1 { pen.dot(mut c, dash[0].x, dash[0].y, 1.0, 0.0) } else { pen.through(mut c, dash, false) }
+}

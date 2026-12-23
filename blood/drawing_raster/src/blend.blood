@@ -1,0 +1,199 @@
+/// Puts colors over pixels. A pixel is red, green, blue and alpha in one number, with red in the low byte and the colors
+/// multiplied with alpha.
+namespace drawing_raster
+
+const EVEN_BYTES: u32 = 0x00ff_00ff
+const HALVES: u32 = 0x0080_0080
+
+/// `a * b / 255`, rounded.
+@inline(always)
+@overflow(wrap)
+fn part(a: u32, b: u32) -> u32 {
+    let t = a * b + 128
+    (t + (t >> 8)) >> 8
+}
+
+fn premultiplied(c: drawing.Color) -> u32 {
+    let a = c.a.to_u32()
+    part(c.r.to_u32(), a) | (part(c.g.to_u32(), a) << 8) | (part(c.b.to_u32(), a) << 16) | (a << 24)
+}
+
+/// A pixel with all four parts multiplied by `by / 255`.
+@inline(always)
+@overflow(wrap)
+fn scaled(pixel: u32, by: u32) -> u32 {
+    let low = (pixel & EVEN_BYTES) * by + HALVES
+    let high = ((pixel >> 8) & EVEN_BYTES) * by + HALVES
+    (((low + ((low >> 8) & EVEN_BYTES)) >> 8) & EVEN_BYTES) | ((high + ((high >> 8) & EVEN_BYTES)) & 0xff00_ff00)
+}
+
+@inline(always)
+@overflow(wrap)
+fn over(under: u32, pixel: u32) -> u32 { pixel + scaled(under, 255 - (pixel >> 24)) }
+
+@inline(always)
+@overflow(wrap)
+fn scaled8(pixels: simd<u32, 8>, by: simd<u32, 8>) -> simd<u32, 8> {
+    let even = std.simd.u32x8.splat(EVEN_BYTES)
+    let halves = std.simd.u32x8.splat(HALVES)
+    let low = (pixels & even) * by + halves
+    let high = ((pixels >> 8u32) & even) * by + halves
+    (((low + ((low >> 8u32) & even)) >> 8u32) & even) | ((high + ((high >> 8u32) & even)) & std.simd.u32x8.splat(0xff00_ff00))
+}
+
+@inline(always)
+@overflow(wrap)
+fn over8(under: simd<u32, 8>, pixels: simd<u32, 8>) -> simd<u32, 8> {
+    pixels + scaled8(under, std.simd.u32x8.splat(255) - (pixels >> 24u32))
+}
+
+/// Eight bytes, each in its own lane.
+@inline(always)
+fn bytes8(from: [u8], at: u64) -> simd<u32, 8> {
+    std.simd.u32x8.from_array([
+        from[at].to_u32(), from[at + 1].to_u32(), from[at + 2].to_u32(), from[at + 3].to_u32(),
+        from[at + 4].to_u32(), from[at + 5].to_u32(), from[at + 6].to_u32(), from[at + 7].to_u32(),
+    ])
+}
+
+/// One color over `count` pixels. `at` is the first byte.
+@inline
+@overflow(wrap)
+fn put_run(mut pixels: [u8], at: u64, count: u64, color: u32) {
+    let (i, end) = (at, at + count * 4)
+    if end > pixels.len { return }
+    let many = std.simd.u32x8.splat(color)
+    if color >> 24 == 255 {
+        while i + 32 <= end {
+            std.simd.u32x8.store(many, mut pixels, i)
+            i += 32
+        }
+        while i < end {
+            std.bytes.store_u32_le_slice(mut pixels, i, color)
+            i += 4
+        }
+        return
+    }
+    if color == 0 { return }
+    let rest = 255 - (color >> 24)
+    let rests = std.simd.u32x8.splat(rest)
+    while i + 32 <= end {
+        std.simd.u32x8.store(many + scaled8(std.simd.u32x8.load(pixels, i), rests), mut pixels, i)
+        i += 32
+    }
+    while i < end {
+        std.bytes.store_u32_le_slice(mut pixels, i, color + scaled(std.bytes.load_u32_le(pixels, i), rest))
+        i += 4
+    }
+}
+
+/// One color over pixels that are partly covered: `cover` has a byte for each pixel.
+@overflow(wrap)
+fn put_covered(mut pixels: [u8], at: u64, cover: [u8], color: u32) {
+    let (i, count) = (0u64, cover.len)
+    if color == 0 || at + count * 4 > pixels.len { return }
+    let many = std.simd.u32x8.splat(color)
+    while i + 8 <= count {
+        let eight = std.bytes.load_u64_le(cover, i)
+        if eight == 0xffff_ffff_ffff_ffff {
+            put_run(mut pixels, at + i * 4, 8, color)
+        } else if eight != 0 {
+            let to = at + i * 4
+            std.simd.u32x8.store(over8(std.simd.u32x8.load(pixels, to), scaled8(many, bytes8(cover, i))), mut pixels, to)
+        }
+        i += 8
+    }
+    while i < count {
+        let to = at + i * 4
+        std.bytes.store_u32_le_slice(mut pixels, to, over(std.bytes.load_u32_le(pixels, to), scaled(color, cover[i].to_u32())))
+        i += 1
+    }
+}
+
+/// A row of pixels over others, partly covered.
+@overflow(wrap)
+fn put_line(mut pixels: [u8], at: u64, cover: [u8], line: [u32]) {
+    let (i, count) = (0u64, cover.len)
+    if line.len < count || at + count * 4 > pixels.len { return }
+    let solid = std.simd.u32x8.splat(0xff00_0000)
+    while i + 8 <= count {
+        let eight = std.bytes.load_u64_le(cover, i)
+        if eight != 0 {
+            let to = at + i * 4
+            let some = std.simd.u32x8.load_slice(line, i)
+            if eight == 0xffff_ffff_ffff_ffff {
+                if ((some & solid) == solid).all() {
+                    std.simd.u32x8.store(some, mut pixels, to)
+                } else {
+                    std.simd.u32x8.store(over8(std.simd.u32x8.load(pixels, to), some), mut pixels, to)
+                }
+            } else {
+                std.simd.u32x8.store(over8(std.simd.u32x8.load(pixels, to), scaled8(some, bytes8(cover, i))), mut pixels, to)
+            }
+        }
+        i += 8
+    }
+    while i < count {
+        let to = at + i * 4
+        std.bytes.store_u32_le_slice(mut pixels, to, over(std.bytes.load_u32_le(pixels, to), scaled(line[i], cover[i].to_u32())))
+        i += 1
+    }
+}
+
+/// Multiplies the bytes of `a` with those of `b`, as parts of 255.
+@overflow(wrap)
+fn multiply(mut a: [u8], b: [u8]) {
+    let count = std.num.min(a.len, b.len)
+    for i in 0..count { a[i] = part(a[i].to_u32(), b[i].to_u32()).to_u8() }
+}
+
+/// From premultiplied to straight colors, in place.
+@overflow(wrap)
+fn make_straight(mut pixels: [u8]) {
+    let i: u64 = 0
+    while i + 4 <= pixels.len {
+        let p = std.bytes.load_u32_le(pixels, i)
+        let a = p >> 24
+        if a != 255 && a != 0 {
+            let half = a >> 1
+            let r = std.num.min(((p & 255) * 255 + half) / a, 255)
+            let g = std.num.min((((p >> 8) & 255) * 255 + half) / a, 255)
+            let b = std.num.min((((p >> 16) & 255) * 255 + half) / a, 255)
+            std.bytes.store_u32_le_slice(mut pixels, i, r | (g << 8) | (b << 16) | (a << 24))
+        }
+        i += 4
+    }
+}
+
+/// From straight to premultiplied colors, in place.
+@overflow(wrap)
+fn make_premultiplied(mut pixels: [u8]) {
+    let i: u64 = 0
+    let solid = std.simd.u32x8.splat(0xff00_0000)
+    while i + 32 <= pixels.len {
+        let p = std.simd.u32x8.load(pixels, i)
+        // Alpha multiplied with itself would be wrong, so it's 255 while the colors are scaled.
+        std.simd.u32x8.store((scaled8(p | solid, p >> 24u32) & ~solid) | (p & solid), mut pixels, i)
+        i += 32
+    }
+    while i + 4 <= pixels.len {
+        let p = std.bytes.load_u32_le(pixels, i)
+        std.bytes.store_u32_le_slice(mut pixels, i, scaled(p | 0xff00_0000, p >> 24))
+        i += 4
+    }
+}
+
+/// If no pixel lets anything through.
+fn is_solid(pixels: [u8]) -> bool {
+    let i: u64 = 0
+    let solid = std.simd.u32x8.splat(0xff00_0000)
+    while i + 32 <= pixels.len {
+        if !((std.simd.u32x8.load(pixels, i) & solid) == solid).all() { return false }
+        i += 32
+    }
+    while i + 4 <= pixels.len {
+        if pixels[i + 3] != 255 { return false }
+        i += 4
+    }
+    true
+}

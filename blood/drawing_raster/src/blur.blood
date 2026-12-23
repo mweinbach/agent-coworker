@@ -1,0 +1,116 @@
+/// A blur with the shape of a Gaussian, for shadows and glows.
+namespace drawing_raster
+
+/// How far a blur of `sigma` reaches in [[blurred]]. What is beyond is too pale to see.
+const BLUR_SIGMAS: f64 = 3.0
+const MAX_BLUR_REACH: u64 = 24
+const EVEN_OF_16: u16 = 0x00ff
+
+/// How much a pixel counts that is 0, 1, 2 and so on away. All together, with both sides, they are 256.
+fn blur_weights(sigma: f64) -> Vec<u16> {
+    let reach = std.num.min(std.f64.ceil(sigma * BLUR_SIGMAS).to_u64(), MAX_BLUR_REACH)
+    let exact: Vec<f64> = []
+    let sum: f64 = 0.0
+    for i in 0..=reach {
+        let at = i.to_f64() / sigma
+        let one = std.f64.exp(-0.5 * at * at)
+        exact.push(one)
+        sum += if i == 0 { one } else { one * 2.0 }
+    }
+    // Rounded so that the sum up to each of them is right, from the outside in. What is left is for the middle.
+    let out: Vec<u16> = Vec.filled(reach + 1, 0u16)
+    let (so_far, given): (f64, u64) = (0.0, 0)
+    for i in 0..reach {
+        let at = reach - i
+        so_far += exact[at] / sum * 256.0
+        let here = (so_far + 0.5).to_u64() - given
+        out[at] = here.to_u16()
+        given += here
+    }
+    out[0] = (256 - given * 2).to_u16()
+    while out.len() > 1 && out[out.len() - 1] == 0 { out.truncate(out.len() - 1) }
+    out
+}
+
+/// Blurs one byte for each pixel. Beyond the edges everything is 0. `sigma` should be below 8.
+fn blurred(alpha: [u8], w: u64, h: u64, sigma: f64) -> Vec<u8> {
+    let weights = blur_weights(sigma)
+    let reach = weights.len() - 1
+    // Room on both sides, so that no pixel is a special case.
+    let stride = (w + reach * 2 + 63) / 32 * 32
+    let source = Vec.zeroed_u8(stride * h)
+    for y in 0..h {
+        let to = source.slice_mut(y * stride + reach, y * stride + reach + w)
+        copy_bytes(mut to, alpha[y * w..(y + 1) * w])
+    }
+    let down = Vec.zeroed_u8(stride * h)
+    for y in 0..h {
+        let to = down.slice_mut(y * stride, (y + 1) * stride)
+        for i in 0..stride / 32 { blur_down(mut to, source, stride, y, h, i * 32, weights) }
+    }
+    // Each row writes a bit more than its own pixels.
+    let out = Vec.zeroed_u8(w * h + 32)
+    for y in 0..h {
+        let from = down[y * stride..(y + 1) * stride]
+        let to = out.slice_mut(y * w, out.len())
+        for i in 0..(w + 31) / 32 { blur_across(mut to, from, i * 32, reach, weights) }
+    }
+    out.truncate(w * h)
+    out
+}
+
+fn copy_bytes(mut to: [u8], from: [u8]) {
+    let i: u64 = 0
+    while i + 16 <= from.len {
+        std.simd.u8x16.store(std.simd.u8x16.load(from, i), mut to, i)
+        i += 16
+    }
+    while i < from.len {
+        to[i] = from[i]
+        i += 1
+    }
+}
+
+@inline
+@overflow(wrap)
+fn blur_down(mut to: [u8], from: [u8], stride: u64, y: u64, h: u64, x: u64, weights: [u16]) {
+    let bytes = std.simd.u16x16.splat(EVEN_OF_16)
+    let half = std.simd.u16x16.splat(128)
+    let weight = std.simd.u16x16.splat(weights[0])
+    let v = std.simd.u16x16.load(from, y * stride + x)
+    let even = (v & bytes) * weight + half
+    let odd = (v >> 8u16) * weight + half
+    for j in 1..weights.len {
+        let weight = std.simd.u16x16.splat(weights[j])
+        if j <= y {
+            let v = std.simd.u16x16.load(from, (y - j) * stride + x)
+            even += (v & bytes) * weight
+            odd += (v >> 8u16) * weight
+        }
+        if y + j < h {
+            let v = std.simd.u16x16.load(from, (y + j) * stride + x)
+            even += (v & bytes) * weight
+            odd += (v >> 8u16) * weight
+        }
+    }
+    std.simd.u16x16.store((even >> 8u16) | (odd & ~bytes), mut to, x)
+}
+
+@inline
+@overflow(wrap)
+fn blur_across(mut to: [u8], from: [u8], x: u64, reach: u64, weights: [u16]) {
+    let bytes = std.simd.u16x16.splat(EVEN_OF_16)
+    let half = std.simd.u16x16.splat(128)
+    let weight = std.simd.u16x16.splat(weights[0])
+    let at = x + reach
+    let v = std.simd.u16x16.load(from, at)
+    let even = (v & bytes) * weight + half
+    let odd = (v >> 8u16) * weight + half
+    for j in 1..weights.len {
+        let weight = std.simd.u16x16.splat(weights[j])
+        let (a, b) = (std.simd.u16x16.load(from, at - j), std.simd.u16x16.load(from, at + j))
+        even += ((a & bytes) + (b & bytes)) * weight
+        odd += ((a >> 8u16) + (b >> 8u16)) * weight
+    }
+    std.simd.u16x16.store((even >> 8u16) | (odd & ~bytes), mut to, x)
+}

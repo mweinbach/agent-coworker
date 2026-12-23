@@ -1,0 +1,240 @@
+/// Black and white pictures as fax machines send them: CCITT groups 3 and 4, which TIFF files use for scans.
+namespace drawing_raster
+
+/// Codes for runs of black pixels: the bits of a code times 2^20, its run times 2^13, and the code. A run from 64 on is a
+/// number of 64s, plus 64.
+const BLACK_RUNS: [u32; 104] = [
+    0xa00037, 0x302002, 0x204003, 0x206002, 0x308003, 0x40a003, 0x40c002, 0x50e003, 0x610005, 0x612004, 0x714004, 0x716005,
+    0x718007, 0x81a004, 0x81c007, 0x91e018, 0xa20017, 0xa22018, 0xa24008, 0xb26067, 0xb28068, 0xb2a06c, 0xb2c037, 0xb2e028,
+    0xb30017, 0xb32018, 0xc340ca, 0xc360cb, 0xc380cc, 0xc3a0cd, 0xc3c068, 0xc3e069, 0xc4006a, 0xc4206b, 0xc440d2, 0xc460d3,
+    0xc480d4, 0xc4a0d5, 0xc4c0d6, 0xc4e0d7, 0xc5006c, 0xc5206d, 0xc540da, 0xc560db, 0xc58054, 0xc5a055, 0xc5c056, 0xc5e057,
+    0xc60064, 0xc62065, 0xc64052, 0xc66053, 0xc68024, 0xc6a037, 0xc6c038, 0xc6e027, 0xc70028, 0xc72058, 0xc74059, 0xc7602b,
+    0xc7802c, 0xc7a05a, 0xc7c066, 0xc7e067, 0xa8200f, 0xc840c8, 0xc860c9, 0xc8805b, 0xc8a033, 0xc8c034, 0xc8e035, 0xd9006c,
+    0xd9206d, 0xd9404a, 0xd9604b, 0xd9804c, 0xd9a04d, 0xd9c072, 0xd9e073, 0xda0074, 0xda2075, 0xda4076, 0xda6077, 0xda8052,
+    0xdaa053, 0xdac054, 0xdae055, 0xdb005a, 0xdb205b, 0xdb4064, 0xdb6065, 0xbb8008, 0xbba00c, 0xbbc00d, 0xcbe012, 0xcc0013,
+    0xcc2014, 0xcc4015, 0xcc6016, 0xcc8017, 0xcca01c, 0xccc01d, 0xcce01e, 0xcd001f,
+]
+
+/// Codes for runs of white pixels.
+const WHITE_RUNS: [u32; 104] = [
+    0x800035, 0x602007, 0x404007, 0x406008, 0x40800b, 0x40a00c, 0x40c00e, 0x40e00f, 0x510013, 0x512014, 0x514007, 0x516008,
+    0x618008, 0x61a003, 0x61c034, 0x61e035, 0x62002a, 0x62202b, 0x724027, 0x72600c, 0x728008, 0x72a017, 0x72c003, 0x72e004,
+    0x730028, 0x73202b, 0x734013, 0x736024, 0x738018, 0x83a002, 0x83c003, 0x83e01a, 0x84001b, 0x842012, 0x844013, 0x846014,
+    0x848015, 0x84a016, 0x84c017, 0x84e028, 0x850029, 0x85202a, 0x85402b, 0x85602c, 0x85802d, 0x85a004, 0x85c005, 0x85e00a,
+    0x86000b, 0x862052, 0x864053, 0x866054, 0x868055, 0x86a024, 0x86c025, 0x86e058, 0x870059, 0x87205a, 0x87405b, 0x87604a,
+    0x87804b, 0x87a032, 0x87c033, 0x87e034, 0x58201b, 0x584012, 0x686017, 0x788037, 0x88a036, 0x88c037, 0x88e064, 0x890065,
+    0x892068, 0x894067, 0x9960cc, 0x9980cd, 0x99a0d2, 0x99c0d3, 0x99e0d4, 0x9a00d5, 0x9a20d6, 0x9a40d7, 0x9a60d8, 0x9a80d9,
+    0x9aa0da, 0x9ac0db, 0x9ae098, 0x9b0099, 0x9b209a, 0x6b4018, 0x9b609b, 0xbb8008, 0xbba00c, 0xbbc00d, 0xcbe012, 0xcc0013,
+    0xcc2014, 0xcc4015, 0xcc6016, 0xcc8017, 0xcca01c, 0xccc01d, 0xcce01e, 0xcd001f,
+]
+
+/// The longest code.
+const FAX_BITS: u64 = 13
+/// No code is longer than this many bits with only zeros in front.
+const NO_RUN: u16 = 0xffff
+
+/// How the rows of a fax are written.
+@derive(Copy, Eq, Show)
+enum FaxKind {
+    /// Each row is on its own and starts with a new byte, and nothing is in between.
+    Plain
+    /// Group 3. `mixed` when some rows only say how they differ from the one above.
+    Group3 { mixed: bool }
+    /// Group 4: all rows say how they differ from the one above.
+    Group4
+}
+
+/// For the next [[FAX_BITS]] bits, the run and the length of its code: a run times 16, and the length.
+struct FaxTables { black: Vec<u16>, white: Vec<u16> }
+
+fn FaxTables.new() -> FaxTables { FaxTables { black: fax_table(BLACK_RUNS), white: fax_table(WHITE_RUNS) } }
+
+fn fax_table(codes: [u32]) -> Vec<u16> {
+    let out = Vec.filled(1u64 << FAX_BITS, NO_RUN)
+    for entry in codes {
+        let (bits, run, code) = ((entry >> 20).to_u64(), (entry >> 13) & 127, (entry & 0x1fff).to_u64())
+        let first = code << (FAX_BITS - bits)
+        for i in first..first + (1u64 << (FAX_BITS - bits)) { out[i] = ((run << 4) | bits.to_u32()).to_u16() }
+    }
+    out
+}
+
+@derive(Copy)
+struct FaxBits { at: u64 }
+
+/// The next `count` bits, up to 24, with zeros after the end.
+fn FaxBits.peek(b: FaxBits, data: [u8], count: u64) -> u64 {
+    let (byte, value): (u64, u64) = (b.at / 8, 0)
+    for i in 0..4 { value = (value << 8) | (if byte + i < data.len { data[byte + i].to_u64() } else { 0 }) }
+    (value >> (32 - b.at % 8 - count)) & ((1u64 << count) - 1)
+}
+
+/// The length of the next run, or nothing when the data is damaged or over.
+fn FaxBits.run(mut b: FaxBits, data: [u8], table: [u16]) -> Option<u64> {
+    let total: u64 = 0
+    // Runs as wide as a picture can be, in parts of 2560 pixels.
+    while b.at < data.len * 8 {
+        let entry = table[b.peek(data, FAX_BITS)]
+        if entry == NO_RUN { return .None }
+        b.at += (entry & 15).to_u64()
+        let run = (entry >> 4).to_u64()
+        if run < 64 { return .Some(total + run) }
+        total += (run - 64) * 64
+        if total > 0x7fff_ffff { return .None }
+    }
+    .None
+}
+
+/// Goes past the end of a row, and the zeros before it. False if no end is next.
+fn FaxBits.row_end(mut b: FaxBits, data: [u8]) -> bool {
+    if b.peek(data, 11) != 0 { return false }
+    let at = b.at + 11
+    while at < data.len * 8 {
+        if at % 8 == 0 && data[at / 8] == 0 {
+            at += 8
+            continue
+        }
+        let bit = (data[at / 8] >> (7 - at % 8).to_u8()) & 1
+        at += 1
+        if bit == 1 {
+            b.at = at
+            return true
+        }
+    }
+    false
+}
+
+/// Reads up to `h` rows of `w` pixels, eight in a byte and with black as 1. Rows after damage stay white.
+fn fax_rows(data: [u8], w: u64, h: u64, kind: FaxKind, tables: FaxTables) -> Vec<u8> {
+    let stride = (w + 7) / 8
+    let out = Vec.zeroed_u8(stride * h)
+    let bits = FaxBits { at: 0 }
+    // Where the color changes in the row above and in this one, starting from white.
+    let (above, here): (Vec<u64>, Vec<u64>) = ([], [])
+    for y in 0..h {
+        let flat = match kind {
+            .Plain => {
+                bits.at = (bits.at + 7) / 8 * 8
+                true
+            }
+            .Group3 { mixed } => {
+                bits.row_end(data)
+                if mixed {
+                    let one = bits.peek(data, 1) == 1
+                    bits.at += 1
+                    one
+                } else {
+                    true
+                }
+            }
+            .Group4 => false
+        }
+        if bits.at >= data.len * 8 { break }
+        here.clear()
+        let good = if flat { flat_row(data, mut bits, w, tables, mut here) } else { changed_row(data, mut bits, w, tables, above, mut here) }
+        paint_runs(mut out.slice_mut(y * stride, (y + 1) * stride), here, w)
+        if !good {
+            // The next row may be fine again, where rows have an end.
+            if kind == .Group4 || kind == .Plain { break }
+            while bits.at < data.len * 8 && bits.peek(data, 12) != 1 { bits.at += 1 }
+        }
+        std.mem.swap(mut above, mut here)
+    }
+    out
+}
+
+/// A row as runs of white and black, one after the other.
+fn flat_row(data: [u8], mut bits: FaxBits, w: u64, tables: FaxTables, mut here: Vec<u64>) -> bool {
+    let (x, black): (u64, bool) = (0, false)
+    while x < w {
+        let .Some(run) = bits.run(data, if black { tables.black } else { tables.white }) else { return false }
+        if here.len() > w + 2 { return false }
+        x = std.num.min(x + run, w)
+        here.push(x)
+        black = !black
+    }
+    true
+}
+
+/// A row that says how it differs from the one above.
+fn changed_row(data: [u8], mut bits: FaxBits, w: u64, tables: FaxTables, above: [u64], mut here: Vec<u64>) -> bool {
+    let (x, black, next): (u64, bool, u64) = (0, false, 0)
+    let started = false
+    while x < w {
+        // The first change above that is right of here and goes to the other color.
+        while next > 0 && above_at(above, next - 1, w) > x { next -= 1 }
+        if next % 2 != (if black { 1 } else { 0 }) { next += 1 }
+        while next < above.len && (above[next] < x || (above[next] == x && started)) { next += 2 }
+        let first = above_at(above, next, w)
+        // More changes than pixels are a sign of damage.
+        if here.len() > w + 2 { return false }
+        let code = bits.peek(data, 7)
+        let to: u64 = 0
+        if code >= 64 {
+            bits.at += 1
+            to = first
+        } else if code >= 16 && code < 32 {
+            // A run, and one of the other color.
+            bits.at += 3
+            for _ in 0..2 {
+                let .Some(run) = bits.run(data, if black { tables.black } else { tables.white }) else { return false }
+                x = std.num.min(x + run, w)
+                here.push(x)
+                black = !black
+            }
+            started = true
+            continue
+        } else if code >= 8 && code < 16 {
+            // The run goes on below both changes above.
+            bits.at += 4
+            x = above_at(above, next + 1, w)
+            started = true
+            continue
+        } else {
+            let (length, right, by): (u64, bool, u64) = if code >= 48 {
+                (3, true, 1)
+            } else if code >= 32 {
+                (3, false, 1)
+            } else if code >= 6 {
+                (6, true, 2)
+            } else if code >= 4 {
+                (6, false, 2)
+            } else if code == 3 {
+                (7, true, 3)
+            } else if code == 2 {
+                (7, false, 3)
+            } else {
+                return false
+            }
+            bits.at += length
+            to = if right { std.num.min(first + by, w) } else if first >= by { first - by } else { 0 }
+        }
+        if to < x || bits.at > data.len * 8 { return false }
+        x = to
+        here.push(x)
+        black = !black
+        started = true
+    }
+    true
+}
+
+fn above_at(above: [u64], at: u64, w: u64) -> u64 { if at < above.len { above[at] } else { w } }
+
+/// Sets the black pixels of a row.
+fn paint_runs(mut row: [u8], changes: [u64], w: u64) {
+    let i: u64 = 0
+    while i < changes.len {
+        let (from, to) = (changes[i], if i + 1 < changes.len { changes[i + 1] } else { w })
+        i += 2
+        let x = from
+        while x < to {
+            if x % 8 == 0 && x + 8 <= to {
+                row[x / 8] = 255
+                x += 8
+            } else {
+                row[x / 8] |= 128u8 >> (x % 8).to_u8()
+                x += 1
+            }
+        }
+    }
+}

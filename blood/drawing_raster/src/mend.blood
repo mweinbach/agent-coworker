@@ -1,0 +1,309 @@
+/// Makes files whole again that were cut off or damaged on the way, so that what is left of the picture shows.
+///
+/// Only files that can't be decoded as they are come here.
+namespace drawing_raster
+
+/// Huffman codes of a JPEG: how many have each length, and what they stand for.
+struct Codes { counts: [u8; 16], symbols: Vec<u8> }
+
+@derive(Copy)
+struct JpegPart { id: u8, across: u64, down: u64, dc: u64, ac: u64 }
+
+/// Reads the bits of a scan. `used` bits of the byte at `at` are done.
+@derive(Copy)
+struct ScanBits { data: [u8], at: u64, used: u32, over: bool }
+
+@derive(Copy)
+struct ScanPlace { at: u64, used: u32 }
+
+fn ScanBits.bit(mut b: ScanBits) -> u32 {
+    if b.over || b.at >= b.data.len || b.is_marker() {
+        b.over = true
+        return 0
+    }
+    let byte = b.data[b.at].to_u32()
+    let bit = (byte >> (7 - b.used)) & 1
+    b.used += 1
+    if b.used == 8 { b.skip_byte() }
+    bit
+}
+
+/// A 0xff that isn't part of the bits. The last byte of a cut file may be the first half of a marker too.
+fn ScanBits.is_marker(b: ScanBits) -> bool { b.data[b.at] == 0xff && (b.at + 1 >= b.data.len || b.data[b.at + 1] != 0) }
+
+fn ScanBits.skip_byte(mut b: ScanBits) {
+    b.at += if b.data[b.at] == 0xff { 2 } else { 1 }
+    b.used = 0
+}
+
+fn ScanBits.symbol(mut b: ScanBits, codes: Codes) -> u32 {
+    let (code, first, index): (u32, u32, u32) = (0, 0, 0)
+    for i in 0..16 {
+        code = (code << 1) | b.bit()
+        let count = codes.counts[i].to_u32()
+        if code < first + count && code >= first {
+            let at = (index + code - first).to_u64()
+            if at < codes.symbols.len() { return codes.symbols[at].to_u32() }
+            break
+        }
+        index += count
+        first = (first + count) << 1
+    }
+    b.over = true
+    0
+}
+
+/// Goes past one block. If it isn't there, or makes no sense, `over` is set.
+fn ScanBits.block(mut b: ScanBits, dc: Codes, ac: Codes) {
+    let size = b.symbol(dc)
+    if size > 15 { b.over = true }
+    for _ in 0..size { b.bit() }
+    let k: u32 = 1
+    while k < 64 && !b.over {
+        let symbol = b.symbol(ac)
+        let (run, size) = (symbol >> 4, symbol & 15)
+        if size == 0 && run != 15 { return }
+        k += run + 1
+        for _ in 0..size { b.bit() }
+    }
+    if k > 64 { b.over = true }
+}
+
+/// Writes bits after what is already there, and a zero after each 0xff.
+struct ScanWriter { out: Vec<u8>, byte: u32, used: u32 }
+
+fn ScanWriter.bits(mut w: ScanWriter, value: u32, count: u32) {
+    let left = count
+    while left > 0 {
+        left -= 1
+        w.byte = (w.byte << 1) | ((value >> left) & 1)
+        w.used += 1
+        if w.used == 8 {
+            w.out.push(w.byte.to_u8())
+            if w.byte == 0xff { w.out.push(0) }
+            w.byte = 0
+            w.used = 0
+        }
+    }
+}
+
+/// Fills the byte with ones, as before a marker.
+fn ScanWriter.end(mut w: ScanWriter) { if w.used > 0 { w.bits(0xff, 8 - w.used) } }
+
+/// The code for zero, which stands for no change and for the end of a block. Its bits and their count.
+fn Codes.nothing(c: Codes) -> Option<(u32, u32)> {
+    let (first, index): (u32, u64) = (0, 0)
+    for i in 0..16 {
+        let count = c.counts[i].to_u32()
+        for k in 0..count {
+            let at = index + k.to_u64()
+            if at < c.symbols.len() && c.symbols[at] == 0 { return .Some((first + k, i.to_u32() + 1)) }
+        }
+        index += count.to_u64()
+        first = (first + count) << 1
+    }
+    .None
+}
+
+fn big_u16(data: [u8], at: u64) -> u64 { data[at].to_u64() * 256 + data[at + 1].to_u64() }
+
+/// A JPEG that ends properly. The part that is missing gets the color of what came before it. Nothing when even the start
+/// of the picture isn't there.
+fn mended_jpeg(data: [u8]) -> Option<Vec<u8>> {
+    let tables: Vec<Codes> = []
+    for _ in 0..8 { tables.push(Codes { counts: [0; 16], symbols: [] }) }
+    let parts: Vec<JpegPart> = []
+    let (width, height, interval, scans): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let progressive = false
+    let at: u64 = 2
+    while at + 4 <= data.len {
+        if data[at] != 0xff { return .None }
+        let marker = data[at + 1]
+        if marker == 0xff {
+            at += 1
+            continue
+        }
+        let size = big_u16(data, at + 2)
+        if size < 2 || at + 2 + size > data.len { return if progressive && scans > 0 { .Some(ended(data[0..at])) } else { .None } }
+        let part = data[at + 4..at + 2 + size]
+        let next = at + 2 + size
+        match marker {
+            0xc4 => if !read_codes(part, mut tables) { return .None }
+            0xc0 | 0xc1 | 0xc2 => {
+                if part.len < 6 || part[0] != 8 || part.len < 6 + part[5].to_u64() * 3 || parts.len() > 0 { return .None }
+                progressive = marker == 0xc2
+                height = big_u16(part, 1)
+                width = big_u16(part, 3)
+                for i in 0..part[5].to_u64() {
+                    let sides = part[7 + i * 3].to_u64()
+                    let (across, down) = (sides >> 4, sides & 15)
+                    if across == 0 || down == 0 || across > 4 || down > 4 { return .None }
+                    parts.push(JpegPart { id: part[6 + i * 3], across, down, dc: 0, ac: 0 })
+                }
+            }
+            0xdd => if part.len >= 2 { interval = big_u16(part, 0) }
+            0xda => {
+                if width == 0 || height == 0 || width * height > MAX_PIXELS { return .None }
+                if !progressive { return mended_scan(data, next, part, tables, parts, width, height, interval) }
+                let end = scan_end(data, next)
+                if end + 2 > data.len || data[end + 1] == 0xd9 {
+                    // The last scan only makes it sharper. Without the first there would be nothing.
+                    if scans > 0 { return .Some(ended(data[0..at])) }
+                    let padded = data.to_vec()
+                    for _ in 0..width * height / 64 + 64 { padded.push(0) }
+                    return .Some(ended(padded))
+                }
+                scans += 1
+                at = end
+                continue
+            }
+            _ => {}
+        }
+        at = next
+    }
+    if progressive && scans > 0 { .Some(ended(data[0..std.num.min(at, data.len)])) } else { .None }
+}
+
+/// With the marker for the end.
+fn ended(data: [u8]) -> Vec<u8> {
+    let out = data.to_vec()
+    out.push(0xff)
+    out.push(0xd9)
+    out
+}
+
+/// The next marker that isn't part of a scan.
+fn scan_end(data: [u8], from: u64) -> u64 {
+    let at = from
+    while at + 1 < data.len {
+        if data[at] == 0xff && data[at + 1] != 0 && data[at + 1] != 0xff && (data[at + 1] < 0xd0 || data[at + 1] > 0xd7) { return at }
+        at += 1
+    }
+    data.len
+}
+
+fn read_codes(part: [u8], mut tables: Vec<Codes>) -> bool {
+    let at: u64 = 0
+    while at + 17 <= part.len {
+        let (class, id) = (part[at].to_u64() >> 4, part[at].to_u64() & 15)
+        if class > 1 || id > 3 { return false }
+        let codes = Codes { counts: [0; 16], symbols: [] }
+        let total: u64 = 0
+        for i in 0..16 {
+            codes.counts[i] = part[at + 1 + i]
+            total += part[at + 1 + i].to_u64()
+        }
+        at += 17
+        if total > 256 || at + total > part.len { return false }
+        codes.symbols.push_bytes(part[at..at + total])
+        at += total
+        tables[class * 4 + id] = move codes
+    }
+    true
+}
+
+/// The file with blocks without any change in place of those that are missing. `scan` is the start of the scan.
+fn mended_scan(
+    data: [u8], start: u64, scan: [u8], tables: [Codes], parts: [JpegPart], width: u64, height: u64, interval: u64,
+) -> Option<Vec<u8>> {
+    if scan.len < 1 || scan[0].to_u64() != parts.len || scan.len < 1 + parts.len * 2 { return .None }
+    let (most_across, most_down): (u64, u64) = (1, 1)
+    // The tables for each block of a unit.
+    let blocks: Vec<(u64, u64)> = []
+    for i in 0..parts.len {
+        let p = parts[i]
+        most_across = std.num.max(most_across, p.across)
+        most_down = std.num.max(most_down, p.down)
+        let (dc, ac) = (scan[2 + i * 2].to_u64() >> 4, scan[2 + i * 2].to_u64() & 15)
+        if scan[1 + i * 2] != p.id || dc > 3 || ac > 3 { return .None }
+        for _ in 0..(if parts.len == 1 { 1 } else { p.across * p.down }) { blocks.push((dc, ac + 4)) }
+    }
+    if parts.len == 1 {
+        most_across = 1
+        most_down = 1
+    }
+    let (across, down) = (most_across * 8, most_down * 8)
+    let units = ((width + across - 1) / across) * ((height + down - 1) / down)
+    let bits = ScanBits { data, at: start, used: 0, over: false }
+    let good = ScanPlace { at: start, used: 0 }
+    let done: u64 = 0
+    while done < units {
+        if interval > 0 && done > 0 && done % interval == 0 {
+            if bits.used > 0 { bits.skip_byte() }
+            if bits.at + 1 >= data.len || data[bits.at] != 0xff || data[bits.at + 1] < 0xd0 || data[bits.at + 1] > 0xd7 { break }
+            bits.at += 2
+        }
+        for (dc, ac) in blocks { if !bits.over { bits.block(tables[dc], tables[ac]) } }
+        if bits.over { break }
+        done += 1
+        good = ScanPlace { at: bits.at, used: bits.used }
+    }
+    if done == 0 { return .None }
+    let w = ScanWriter { out: data[0..good.at].to_vec(), byte: 0, used: 0 }
+    if good.used > 0 { w.bits(data[good.at].to_u32() >> (8 - good.used), good.used) }
+    let empty: Vec<(u32, u32)> = []
+    for (dc, ac) in blocks {
+        let .Some(a) = tables[dc].nothing() else { return .None }
+        let .Some(b) = tables[ac].nothing() else { return .None }
+        empty.push(a)
+        empty.push(b)
+    }
+    while done < units {
+        if interval > 0 && done > 0 && done % interval == 0 {
+            w.end()
+            w.out.push(0xff)
+            w.out.push(0xd0 + ((done / interval - 1) % 8).to_u8())
+        }
+        for (code, count) in empty { w.bits(code, count) }
+        done += 1
+    }
+    w.end()
+    .Some(ended(w.out))
+}
+
+/// A PNG with the rows that are left, and nothing in the others. Nothing when the start is missing.
+fn mended_png(data: [u8]) -> Option<Vec<u8>> {
+    if data.len < 33 || !std.bytes.eq(data[12..16], b"IHDR") { return .None }
+    let (width, height) = (std.bytes.load_u32_le(data, 16).swap_bytes().to_u64(), std.bytes.load_u32_le(data, 20).swap_bytes().to_u64())
+    let (depth, kind, interlaced) = (data[24].to_u64(), data[25], data[28])
+    if width == 0 || height == 0 || width > MAX_PIXELS || height > MAX_PIXELS || width * height > MAX_PIXELS || depth > 16 { return .None }
+    let channels: u64 = match kind {
+        0 | 3 => 1
+        2 => 3
+        4 => 2
+        6 => 4
+        _ => { return .None }
+    }
+    let size: u64 = 0
+    if interlaced == 0 {
+        size = (1 + (width * channels * depth + 7) / 8) * height
+    } else {
+        for (x, y, dx, dy) in [(0u64, 0u64, 8u64, 8u64), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)] {
+            let (w, h) = ((width + dx - 1 - x) / dx, (height + dy - 1 - y) / dy)
+            if w > 0 { size += (1 + (w * channels * depth + 7) / 8) * h }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(data[0..8])
+    put_chunk(mut out, b"IHDR", data[16..29])
+    let packed: Vec<u8> = []
+    let at: u64 = 33
+    while at + 8 <= data.len {
+        let claimed = std.bytes.load_u32_le(data, at).swap_bytes().to_u64()
+        let name = data[at + 4..at + 8]
+        let part = data[at + 8..std.num.min(at + 8 + claimed, data.len)]
+        if std.bytes.eq(name, b"IDAT") { packed.push_bytes(part) }
+        if std.bytes.eq(name, b"IEND") || part.len < claimed { break }
+        if (std.bytes.eq(name, b"PLTE") || std.bytes.eq(name, b"tRNS")) && packed.is_empty() { put_chunk(mut out, name, part) }
+        at += 12 + claimed
+    }
+    let rows: Vec<u8> = []
+    let options = std.compress.deflate.Options { max_out: size, ..std.compress.deflate.Options.default() }
+    // What came out before a mistake stays.
+    let read = try std.compress.deflate.inflate_zlib_prefix_into(packed, options, mut rows)
+    if read.is_err() && rows.is_empty() { return .None }
+    if rows.len() < size { rows.push_bytes(Vec.zeroed_u8(size - rows.len())) }
+    put_chunk(mut out, b"IDAT", std.compress.deflate.deflate_zlib_level(rows, 0))
+    put_chunk(mut out, b"IEND", b"")
+    .Some(std.bytes.Bytes.into_vec(move out))
+}

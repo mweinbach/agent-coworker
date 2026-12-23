@@ -1,0 +1,62 @@
+/// The part of a page that drawing steps can touch.
+namespace drawing_raster
+
+/// What two rectangles share. Nothing when they only touch.
+pub fn overlap(a: drawing.Rect, b: drawing.Rect) -> Option<drawing.Rect> {
+    let (x, y) = (std.num.max(a.x, b.x), std.num.max(a.y, b.y))
+    let (right, low) = (std.num.min(a.x + a.w, b.x + b.w), std.num.min(a.y + a.h, b.y + b.h))
+    if right > x && low > y { .Some(drawing.Rect.new(x, y, right - x, low - y)) } else { .None }
+}
+
+/// The upright box around everything that `ops` draw, rather too large than too small. Nothing if they draw nothing.
+pub fn bounds(ops: [drawing.Op]) -> Option<drawing.Rect> { rect_of(seen_area(ops, 0)) }
+
+fn rect_of(a: Area) -> Option<drawing.Rect> {
+    if a.left <= a.right && a.top <= a.bottom { .Some(drawing.Rect.new(a.left, a.top, a.right - a.left, a.bottom - a.top)) } else { .None }
+}
+
+/// Adds the corners of `area` after `t`, but none that is endless or not a number.
+fn Area.add_mapped(mut a: Area, area: Area, t: drawing.Transform) {
+    if !(area.left <= area.right && area.top <= area.bottom) { return }
+    for (x, y) in [(area.left, area.top), (area.right, area.top), (area.left, area.bottom), (area.right, area.bottom)] {
+        let p = drawing.Point.at(x, y)
+        let (x, y) = (map_x(t, p), map_y(t, p))
+        if is_usable(x) && is_usable(y) { a.add(x, y) }
+    }
+}
+
+fn seen_area(ops: [drawing.Op], depth: u64) -> Area {
+    let seen = NO_AREA
+    let here = drawing.Transform {}
+    // As deep as drawing goes.
+    if depth > MAX_GROUP_DEPTH { return seen }
+    for op in ops {
+        match op {
+            .Path(p) => {
+                let .Some(area) = path_area(p.path, here) else { continue }
+                // Sharp corners reach further than half the line.
+                let line = if p.stroke is .Some(s) { std.num.max(s.width * 2.0, 0.0) } else { 0.0 }
+                seen.add_mapped(area.grown(line), here)
+            }
+            .Glyphs(run) => {
+                let area = Area { left: run.x, top: run.y - run.size, right: run.x + run.width, bottom: run.y + run.size * 0.4 }
+                seen.add_mapped(area.grown(run.size * 0.5), here)
+            }
+            .Picture(p) => seen.add_mapped(area_of(p.rect), here)
+            .Group(g) => {
+                let area = seen_area(g.ops, depth + 1)
+                if g.clip is .Some(clip) {
+                    area = area.intersect(path_area(clip, here) ?? NO_AREA)
+                    if area.is_empty() { continue }
+                }
+                seen.add_mapped(area, g.transform)
+            }
+            .Shadow(s) => {
+                let area = seen_area(s.ops, depth + 1)
+                seen.add_mapped(area.grown(std.num.max(s.blur, 0.0) * 2.0), drawing.Transform.translate(s.offset.x, s.offset.y))
+            }
+            .Link(_) => {}
+        }
+    }
+    seen
+}

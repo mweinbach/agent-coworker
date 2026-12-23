@@ -1,0 +1,557 @@
+/// Draws the steps of a page.
+namespace drawing_raster
+
+/// Slant used when a family has no italic face.
+pub const FAKE_ITALIC_SKEW: f64 = 0.21
+/// Groups in groups that are drawn. What is deeper isn't.
+pub const MAX_GROUP_DEPTH: u64 = 64
+/// Layers alive at once. Deeper see-through groups are drawn opaque, and deeper shadows not at all.
+const MAX_LAYERS: u64 = 6
+/// The most pixels of a page, and the longest side.
+const MAX_PAGE_PIXELS: f64 = 134_217_728.0
+const MAX_PAGE_SIDE: f64 = 65536.0
+/// The most that a shadow is blurred, in pixels.
+const MAX_SIGMA: f64 = 200.0
+/// A blur below this can't be seen.
+const MIN_SIGMA: f64 = 0.3
+/// A shadow is drawn smaller and stretched, as long as this much blur is left in its own pixels.
+const MIN_SMALL_SIGMA: f64 = 2.0
+
+/// 110 dots for an inch.
+const DEFAULT_SCALE: f64 = 110.0 / 72.0
+
+@derive(Copy, Eq, Show)
+pub struct Options {
+    /// Pixels for a point. 1.0 is 72 dpi.
+    pub scale: f64 = DEFAULT_SCALE
+    /// The scale is lowered when a page would have more pixels than this on its longer side.
+    pub max_side: u64 = 2400
+}
+
+/// Pixels to draw on, with colors multiplied by alpha.
+struct Target { w: u64, h: u64, pixels: Vec<u8> }
+
+/// How much of each pixel a clip leaves, in the pixels of the target. Without a size, it leaves everything.
+struct Mask { left: u64, top: u64, w: u64, h: u64, cover: Vec<u8> }
+
+/// Where drawing is allowed. Upright rectangles are tracked by their edges, so a mask is only made for other shapes.
+@derive(Copy)
+struct Clip {
+    area: Area
+    /// The place in [[Raster.masks]]. The first one leaves everything.
+    mask: u64
+}
+
+/// Draws pages. It keeps the outlines of glyphs and pictures in the size that they were drawn at, which saves time when more
+/// pages follow. All of them have to be from the same layout, with the same pictures and fonts.
+pub struct Raster { tools: Tools, store: Store, glyphs: GlyphCache, found: Vec<PlacedGlyph>, masks: Vec<Mask>, layers: u64 }
+
+@derive(Copy)
+struct PlacedGlyph { outline: u64, t: drawing.Transform }
+
+pub fn Raster.new() -> Raster {
+    Raster {
+        tools: Tools.new(), store: Store.new(), glyphs: GlyphCache.new(), found: [],
+        masks: [Mask { left: 0, top: 0, w: 0, h: 0, cover: [] }], layers: 0,
+    }
+}
+
+/// Draws a single page. The result has straight alpha.
+pub fn rasterize<F: GlyphSource>(page: drawing.Page, pictures: drawing.Pictures, fonts: F, options: Options) -> drawing.Picture fails { Error } {
+    let raster = Raster.new()
+    raster.draw(page, pictures, fonts, options)?
+}
+
+/// Draws a page. The result has straight alpha.
+pub fn Raster.draw<F: GlyphSource>(mut r: Raster, page: drawing.Page, pictures: drawing.Pictures, fonts: F, options: Options) -> drawing.Picture fails { Error } {
+    let longest = std.num.max(page.width, page.height)
+    if !(page.width > 0.0 && page.height > 0.0 && options.scale > 0.0) || !is_usable(longest) { fail Error { message: "The page has no size." } }
+    let scale = std.num.min(options.scale, options.max_side.to_f64() / longest)
+    let (w, h) = (std.num.max(std.f64.round(page.width * scale), 1.0), std.num.max(std.f64.round(page.height * scale), 1.0))
+    if !(w <= MAX_PAGE_SIDE && h <= MAX_PAGE_SIDE && w * h <= MAX_PAGE_PIXELS) { fail Error { message: "The page is too large to draw." } }
+    let target = Target { w: w.to_u64(), h: h.to_u64(), pixels: Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4) }
+    put_run(mut target.pixels, 0, target.w * target.h, premultiplied(page.background))
+    // The store knows pictures of glyphs by their places.
+    if r.glyphs.tidy() { r.store = Store.new() }
+    r.tools.stroke.dashes_left = MAX_DASHES
+    let clip = Clip { area: Area { left: 0.0, top: 0.0, right: w, bottom: h }, mask: 0 }
+    r.ops(mut target, page.ops, pictures, fonts, drawing.Transform.scale(scale, scale), clip, 0)
+    if page.background.a != 255 { make_straight(mut target.pixels) }
+    drawing.Picture { width: target.w, height: target.h, rgba: std.mem.take(mut target.pixels) }
+}
+
+/// Sizes along x and y after `t`.
+fn scales(t: drawing.Transform) -> (f64, f64) { (length(t.sx, t.ky), length(t.kx, t.sy)) }
+
+/// The box around `rect` after `t`.
+fn mapped(rect: Area, t: drawing.Transform) -> Area {
+    let a = NO_AREA
+    for (x, y) in [(rect.left, rect.top), (rect.right, rect.top), (rect.left, rect.bottom), (rect.right, rect.bottom)] {
+        let p = drawing.Point.at(x, y)
+        a.add(map_x(t, p), map_y(t, p))
+    }
+    a
+}
+
+/// The smallest area of whole pixels around it.
+fn Area.outward(a: Area) -> Area {
+    Area { left: std.f64.floor(a.left), top: std.f64.floor(a.top), right: std.f64.ceil(a.right), bottom: std.f64.ceil(a.bottom) }
+}
+
+fn area_of(r: drawing.Rect) -> Area { Area { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h } }
+
+/// A box that surely holds the run, without looking at its glyphs.
+fn run_area(run: drawing.GlyphRun, t: drawing.Transform) -> Area {
+    let right = run.x + std.num.max(run.width, 0.0) + run.size
+    let a = Area { left: run.x - run.size, top: run.y - run.size * 2.0, right, bottom: run.y + run.size * 1.5 }
+    if a.is_empty() { NO_AREA } else { mapped(a, t) }
+}
+
+/// The area that `ops` may touch.
+fn ops_area(ops: [drawing.Op], t: drawing.Transform, depth: u64) -> Area {
+    let out = NO_AREA
+    if depth >= MAX_GROUP_DEPTH { return out }
+    for op in ops {
+        let one = step_area(op, t, depth)
+        if !one.is_empty() { out = out.union(one) }
+    }
+    out
+}
+
+fn step_area(op: drawing.Op, t: drawing.Transform, depth: u64) -> Area {
+    match op {
+        .Path(p) => {
+            let (sx, sy) = scales(t)
+            // Mitered corners stick out by up to four half widths.
+            let reach = if p.stroke is .Some(s) { std.num.max(s.width, 0.0) * 2.0 * std.num.max(sx, sy) + 1.0 } else { 0.0 }
+            (path_area(p.path, t) ?? NO_AREA).grown(reach + 1.0)
+        }
+        .Glyphs(run) => run_area(run, t)
+        .Picture(p) => if p.rect.w > 0.0 && p.rect.h > 0.0 { mapped(area_of(p.rect), t).grown(1.0) } else { NO_AREA }
+        .Group(g) => {
+            let own = g.transform.then(t)
+            let inside = ops_area(g.ops, own, depth + 1)
+            if g.clip is .Some(clip) { inside.intersect((path_area(clip, own) ?? NO_AREA).grown(1.0)) } else { inside }
+        }
+        .Shadow(s) => {
+            let own = drawing.Transform.translate(s.offset.x, s.offset.y).then(t)
+            ops_area(s.ops, own, depth + 1).grown(blur_reach(s.blur, own))
+        }
+        .Link(_) => NO_AREA
+    }
+}
+
+/// The area that a step covers on the page, such as that of a shadow with its blur. Nothing if it covers none.
+pub fn op_area(op: drawing.Op) -> Option<drawing.Rect> {
+    let a = step_area(op, drawing.Transform {}, 0)
+    if a.is_empty() || !is_usable(a.left) || !is_usable(a.top) || !is_usable(a.right) || !is_usable(a.bottom) { return .None }
+    .Some(drawing.Rect.new(a.left, a.top, a.right - a.left, a.bottom - a.top))
+}
+
+/// Standard deviation in pixels for a blur in points.
+fn blur_sigma(blur: f64, t: drawing.Transform) -> f64 {
+    let (sx, sy) = scales(t)
+    let sigma = std.num.max(blur, 0.0) * (sx + sy) / 4.0
+    if sigma < MAX_SIGMA { sigma } else { MAX_SIGMA }
+}
+
+fn blur_reach(blur: f64, t: drawing.Transform) -> f64 { blur_sigma(blur, t) * BLUR_SIGMAS + 1.0 }
+
+fn part_of_255(opacity: f64) -> u32 { if opacity > 0.0 { (std.num.min(opacity, 1.0) * 255.0 + 0.5).to_u32() } else { 0 } }
+
+fn Raster.ops<F: GlyphSource>(
+    mut r: Raster, mut target: Target, ops: [drawing.Op], pictures: drawing.Pictures, fonts: F, t: drawing.Transform, clip: Clip, depth: u64,
+) {
+    for op in ops {
+        match op {
+            .Path(p) => {
+                let .Some(area) = path_area(p.path, t) else { continue }
+                if p.fill is .Some(fill) { r.fill(mut target, p.path, fill, p.even_odd, pictures, t, area, clip) }
+                if p.stroke is .Some(stroke) { r.stroke(mut target, p.path, stroke, t, area, clip) }
+            }
+            .Glyphs(run) => r.run(mut target, run, fonts, t, clip, depth)
+            .Picture(p) => {
+                let .Some(stored) = pictures.get_view(p.picture) else { continue }
+                draw_picture(mut r.tools, mut r.store, mut target, stored.picture, p.picture.at * 2, p.rect, p.crop, p.opacity, t, clip, r.masks[clip.mask])
+            }
+            .Group(g) => {
+                if depth >= MAX_GROUP_DEPTH || g.ops.is_empty() { continue }
+                let own = g.transform.then(t)
+                let masks = r.masks.len()
+                let inner = clip
+                if g.clip is .Some(path) { inner = r.and(clip, path, own) }
+                if !inner.area.is_empty() {
+                    if g.opacity >= 0.999 || r.layers >= MAX_LAYERS {
+                        r.ops(mut target, g.ops, pictures, fonts, own, inner, depth + 1)
+                    } else if part_of_255(g.opacity) > 0 {
+                        r.see_through(mut target, g.ops, pictures, fonts, own, inner, part_of_255(g.opacity), depth)
+                    }
+                }
+                r.masks.truncate(masks)
+            }
+            .Shadow(s) => {
+                if depth >= MAX_GROUP_DEPTH || r.layers >= MAX_LAYERS || s.color.a == 0 { continue }
+                r.shadow(mut target, s, pictures, fonts, t, clip, depth)
+            }
+            .Link(_) => {}
+        }
+    }
+}
+
+/// The part of `clip` inside `path`.
+fn Raster.and(mut r: Raster, clip: Clip, path: drawing.Path, t: drawing.Transform) -> Clip {
+    let nothing = Clip { area: NO_AREA, mask: 0 }
+    let .Some(area) = path_area(path, t) else { return nothing }
+    if (t.kx == 0.0 && t.ky == 0.0) || (t.sx == 0.0 && t.sy == 0.0) {
+        if as_rectangle(path) is .Some(rect) { return Clip { area: clip.area.intersect(mapped(rect, t)), mask: clip.mask } }
+    }
+    let cut = clip.area.intersect(area.outward())
+    if !r.tools.cells.start(cut) { return nothing }
+    add_path(mut r.tools.cells, path, t)
+    let (w, h) = (r.tools.cells.w, r.tools.cells.h)
+    let mask = Mask { left: r.tools.cells.left, top: r.tools.cells.top, w, h, cover: Vec.zeroed_u8(w * h) }
+    for band in 0..r.tools.cells.bands() {
+        let (first, last) = r.tools.cells.band(band)
+        let (stride, words) = (r.tools.cells.stride, r.tools.cells.words)
+        for y in first..last {
+            let at = y - first
+            let out = mask.cover.slice_mut(y * w, (y + 1) * w)
+            let (from, to) = row_coverage(
+                mut r.tools.cells.sums.slice_mut(at * stride, (at + 1) * stride), mut r.tools.cells.touched.slice_mut(at * words, (at + 1) * words),
+                w, false, mut out,
+            )
+            if from >= to { continue }
+            r.masks[clip.mask].apply(mask.left, mask.top + y, from, mut out[from..to])
+        }
+    }
+    r.masks.push(move mask)
+    Clip { area: cut, mask: r.masks.len() - 1 }
+}
+
+/// Leaves of `cover`, a part of row `y` from `left + from`, only what the mask lets through.
+fn Mask.apply(m: Mask, left: u64, y: u64, from: u64, mut cover: [u8]) {
+    if m.w == 0 { return }
+    let (first, last) = (left + from, left + from + cover.len)
+    let (inside, end) = (std.num.max(first, m.left), std.num.min(last, m.left + m.w))
+    if y < m.top || y >= m.top + m.h || inside >= end {
+        for c in mut cover { c = 0 }
+        return
+    }
+    for i in 0..inside - first { cover[i] = 0 }
+    for i in end - first..cover.len { cover[i] = 0 }
+    let row = (y - m.top) * m.w
+    multiply(mut cover[inside - first..end - first], m.cover[row + inside - m.left..row + end - m.left])
+}
+
+/// Colors the shape in the cells of `tools`.
+fn finish(mut tools: Tools, mut target: Target, shade: Shade, pixels: [u8], mask: Mask, even_odd: bool) {
+    let (left, top, w) = (tools.cells.left, tools.cells.top, tools.cells.w)
+    if left + w > target.w || top + tools.cells.h > target.h { return }
+    let direct = shade.kind == .Solid && mask.w == 0
+    if tools.cover.len() < w { tools.cover = Vec.zeroed_u8(w) }
+    if shade.kind != .Solid && tools.line.len() < w { tools.line = Vec.filled(w, 0u32) }
+    if shade.kind == .Picture && shade.uy == 0.0 && shade.vx == 0.0 { tools.find_columns(shade, left, w) }
+    for band in 0..tools.cells.bands() {
+        let (first, last) = tools.cells.band(band)
+        let (stride, words) = (tools.cells.stride, tools.cells.words)
+        for y in first..last {
+            let i = y - first
+            let at = ((top + y) * target.w + left) * 4
+            if direct {
+                solid_row(
+                    mut tools.cells.sums.slice_mut(i * stride, (i + 1) * stride), mut tools.cells.touched.slice_mut(i * words, (i + 1) * words),
+                    w, even_odd, mut target.pixels.slice_mut(at, at + w * 4), shade.color,
+                )
+                continue
+            }
+            let (from, to) = row_coverage(
+                mut tools.cells.sums.slice_mut(i * stride, (i + 1) * stride), mut tools.cells.touched.slice_mut(i * words, (i + 1) * words),
+                w, even_odd, mut tools.cover.slice_mut(0, w),
+            )
+            if from >= to { continue }
+            mask.apply(left, top + y, from, mut tools.cover.slice_mut(from, to))
+            if tools.shade_row(shade, pixels, left + from, top + y, from, to) is .Some(color) {
+                put_covered(mut target.pixels, at + from * 4, tools.cover[from..to], color)
+            } else {
+                put_line(mut target.pixels, at + from * 4, tools.cover[from..to], tools.line[from..to])
+            }
+        }
+    }
+}
+
+/// Puts one color where the cells of a row say, and clears them.
+@overflow(wrap)
+fn solid_row(mut sums: [i32], mut touched: [u64], w: u64, even_odd: bool, mut pixels: [u8], color: u32) {
+    let (sum, now) = (0i32, 0u32)
+    let x: u64 = 0
+    for i in 0..touched.len {
+        let bits = touched[i]
+        if bits == 0 { continue }
+        touched[i] = 0
+        while bits != 0 {
+            let at = (i << 6) + bits.trailing_zeros()
+            bits &= bits - 1
+            if at > x && now != 0 { put_run(mut pixels, x * 4, std.num.min(at, w) - x, if now == 255 { color } else { scaled(color, now) }) }
+            sum += sums[at]
+            sums[at] = 0
+            now = coverage(sum, even_odd)
+            if at < w && now != 0 {
+                let to = at * 4
+                std.bytes.store_u32_le_slice(mut pixels, to, over(std.bytes.load_u32_le(pixels, to), scaled(color, now)))
+            }
+            x = at + 1
+        }
+    }
+    if x < w && now != 0 { put_run(mut pixels, x * 4, w - x, if now == 255 { color } else { scaled(color, now) }) }
+}
+
+fn Raster.fill(
+    mut r: Raster, mut target: Target, path: drawing.Path, fill: drawing.Fill, even_odd: bool, pictures: drawing.Pictures, t: drawing.Transform,
+    area: Area, clip: Clip,
+) {
+    let cut = clip.area.intersect(area.outward())
+    if cut.is_empty() { return }
+    let none: Vec<u8> = []
+    let (shade, pixels): (Option<Shade>, [u8]) = (.None, none)
+    match fill {
+        .Solid(color) => { shade = .Some(Shade.solid(color)) }
+        .Linear { from, to, stops } => { shade = linear_shade(mut r.tools.table, from, to, stops, t) }
+        .Radial { center, radius, stops } => { shade = radial_shade(mut r.tools.table, center, radius, stops, t) }
+        .Tile { picture, tile, smooth } => {
+            let .Some(stored) = pictures.get_view(picture) else { return }
+            if !is_whole(stored.picture) || !(tile.w > 0.0 && tile.h > 0.0) { return }
+            let .Some(back) = t.inverse() else { return }
+            let (sx, sy) = scales(t)
+            let (drawn_w, drawn_h) = if smooth { (tile.w * sx, tile.h * sy) } else { (FARTHEST, FARTHEST) }
+            let (w, h) = (stored.picture.width, stored.picture.height)
+            pixels = stored.picture.rgba
+            if r.store.prepare(picture.at * 2, stored.picture, drawn_w, drawn_h) is .Some(at) {
+                w = r.store.all[at].w
+                h = r.store.all[at].h
+                pixels = r.store.all[at].pixels
+            }
+            // A pattern stays crisp and even when each of its pixels covers whole pixels here.
+            let (pw, ph) = (tile.w / w.to_f64(), tile.h / h.to_f64())
+            if !smooth {
+                pw = std.num.max(std.f64.round(pw * sx), 1.0) / sx
+                ph = std.num.max(std.f64.round(ph * sy), 1.0) / sy
+            }
+            let s = Shade { kind: .Picture, w, h, smooth, repeat: true }
+            s.place(back.then(drawing.Transform { sx: 1.0 / pw, sy: 1.0 / ph, tx: 0.0 - tile.x / pw, ty: 0.0 - tile.y / ph }))
+            if s.is_placed() { shade = .Some(s) }
+        }
+    }
+    let .Some(shade) = shade else { return }
+    if !shade.shows() || !r.tools.cells.start(cut) { return }
+    add_path(mut r.tools.cells, path, t)
+    finish(mut r.tools, mut target, shade, pixels, r.masks[clip.mask], even_odd)
+}
+
+fn Shade.is_placed(s: Shade) -> bool {
+    is_usable(s.ux) && is_usable(s.uy) && is_usable(s.u0) && is_usable(s.vx) && is_usable(s.vy) && is_usable(s.v0)
+}
+
+/// If the pixels are as many as the size says.
+fn is_whole(p: drawing.Picture) -> bool {
+    p.width > 0 && p.height > 0 && p.width <= 0x7fff_ffff && p.height <= 0x7fff_ffff && p.width * p.height * 4 == p.rgba.len()
+}
+
+fn Raster.stroke(mut r: Raster, mut target: Target, path: drawing.Path, s: drawing.Stroke, t: drawing.Transform, area: Area, clip: Clip) {
+    if !(s.width >= 0.0) || !is_usable(s.width) { return }
+    let (sx, sy) = scales(t)
+    let size = std.num.max(sx, sy)
+    if !(size > 1.0e-12) { return }
+    let color = premultiplied(s.color)
+    let width = s.width
+    if width * size <= 1.0 {
+        // A line thinner than a pixel is a paler one of a pixel. Without a width, it's always the thinnest that shows.
+        if width > 0.0 { color = scaled(color, part_of_255(width * (sx + sy) * 0.5)) }
+        width = 1.0 / size
+        if std.num.min(sx, sy) < size * 0.99 {
+            let flat = drawing.Stroke { width: 1.0, dash: [], ..s.clone() }
+            for d in s.dash { flat.dash.push(d * (sx + sy) * 0.5) }
+            r.wide_stroke(mut target, path.transformed(t), flat, 1.0, color, drawing.Transform {}, area, clip)
+            return
+        }
+    }
+    r.wide_stroke(mut target, path, s, width, color, t, area, clip)
+}
+
+fn Raster.wide_stroke(
+    mut r: Raster, mut target: Target, path: drawing.Path, s: drawing.Stroke, width: f64, color: u32, t: drawing.Transform, area: Area, clip: Clip,
+) {
+    let pen = Pen.new(width, s.cap, s.join, t)
+    let dashes = Dashes.of(s.dash, pen)
+    let shade = Shade { color: if dashes.paler < 1.0 { scaled(color, part_of_255(dashes.paler)) } else { color } }
+    let cut = clip.area.intersect(area.grown(pen.reach()).outward())
+    if !shade.shows() || !r.tools.cells.start(cut) { return }
+    add_stroke(mut r.tools.cells, mut r.tools.stroke, path, pen, dashes)
+    let none: Vec<u8> = []
+    finish(mut r.tools, mut target, shade, none, r.masks[clip.mask], false)
+}
+
+/// `key` says which picture it is, for the store.
+fn draw_picture(
+    mut tools: Tools, mut store: Store, mut target: Target, picture: drawing.Picture, key: u64, rect: drawing.Rect, asked: Option<drawing.Rect>,
+    opacity: f64, t: drawing.Transform, clip: Clip, mask: Mask,
+) {
+    let crop = asked ?? drawing.Rect.new(0.0, 0.0, 1.0, 1.0)
+    if !(crop.w > 0.0 && crop.h > 0.0 && rect.w > 0.0 && rect.h > 0.0) || !is_whole(picture) { return }
+    let area = mapped(area_of(rect), t)
+    let cut = clip.area.intersect(area.outward())
+    let .Some(back) = t.inverse() else { return }
+    if cut.is_empty() || !is_usable(area.left) || !is_usable(area.top) || !is_usable(area.right) || !is_usable(area.bottom) { return }
+    let (sx, sy) = scales(t)
+    let shade = Shade { kind: .Picture, opacity: part_of_255(opacity), w: picture.width, h: picture.height, smooth: true }
+    if !shade.shows() { return }
+    let pixels: [u8] = picture.rgba
+    // How many pixels of the file are in one of those that are drawn.
+    let (in_x, in_y): (f64, f64) = (1.0, 1.0)
+    if store.prepare(key, picture, rect.w / crop.w * sx, rect.h / crop.h * sy) is .Some(at) {
+        while shade.w > store.all[at].w {
+            shade.w = (shade.w + 1) / 2
+            in_x *= 2.0
+        }
+        while shade.h > store.all[at].h {
+            shade.h = (shade.h + 1) / 2
+            in_y *= 2.0
+        }
+        pixels = store.all[at].pixels
+    }
+    let (w, h) = (picture.width.to_f64() / in_x, picture.height.to_f64() / in_y)
+    let (by_x, by_y) = (crop.w * w / rect.w, crop.h * h / rect.h)
+    shade.place(back.then(drawing.Transform { sx: by_x, sy: by_y, tx: crop.x * w - rect.x * by_x, ty: crop.y * h - rect.y * by_y }))
+    if !shade.is_placed() { return }
+    if shade.uy == 0.0 && shade.vx == 0.0 && std.f64.abs(shade.ux - 1.0) < 1.0e-6 && std.f64.abs(shade.vy - 1.0) < 1.0e-6 {
+        // Each pixel of the picture is one here, so it stays sharp.
+        shade.smooth = false
+        shade.ux = 1.0
+        shade.vy = 1.0
+    }
+    if !tools.cells.start(cut) { return }
+    let r = area_of(rect)
+    let (a, b) = (t.apply(drawing.Point.at(r.left, r.top)), t.apply(drawing.Point.at(r.right, r.top)))
+    let (c, d) = (t.apply(drawing.Point.at(r.right, r.bottom)), t.apply(drawing.Point.at(r.left, r.bottom)))
+    tools.cells.line(a.x, a.y, b.x, b.y)
+    tools.cells.line(b.x, b.y, c.x, c.y)
+    tools.cells.line(c.x, c.y, d.x, d.y)
+    tools.cells.line(d.x, d.y, a.x, a.y)
+    finish(mut tools, mut target, shade, pixels, mask, false)
+}
+
+/// Draws `ops` apart from the page, and then puts them there with one opacity.
+fn Raster.see_through<F: GlyphSource>(
+    mut r: Raster, mut target: Target, ops: [drawing.Op], pictures: drawing.Pictures, fonts: F, t: drawing.Transform, clip: Clip, opacity: u32, depth: u64,
+) {
+    let area = ops_area(ops, t, depth).intersect(clip.area)
+    if area.is_empty() { return }
+    let area = area.outward()
+    let layer = r.layer(ops, pictures, fonts, t, area, 1.0, depth)
+    let shade = Shade { kind: .Picture, opacity, w: layer.w, h: layer.h, ux: 1.0, u0: 0.0 - area.left, vy: 1.0, v0: 0.0 - area.top }
+    r.put_layer(mut target, layer, shade, area, clip)
+}
+
+/// A transparent picture of `ops` in `area`, made smaller by `smaller`.
+fn Raster.layer<F: GlyphSource>(
+    mut r: Raster, ops: [drawing.Op], pictures: drawing.Pictures, fonts: F, t: drawing.Transform, area: Area, smaller: f64, depth: u64,
+) -> Target {
+    let (w, h) = (std.f64.ceil((area.right - area.left) / smaller), std.f64.ceil((area.bottom - area.top) / smaller))
+    let layer = Target { w: w.to_u64(), h: h.to_u64(), pixels: Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4) }
+    let by = 1.0 / smaller
+    let here = t.then(drawing.Transform { sx: by, sy: by, tx: 0.0 - area.left * by, ty: 0.0 - area.top * by })
+    r.layers += 1
+    r.ops(mut layer, ops, pictures, fonts, here, Clip { area: Area { left: 0.0, top: 0.0, right: w, bottom: h }, mask: 0 }, depth + 1)
+    r.layers -= 1
+    layer
+}
+
+fn Raster.put_layer(mut r: Raster, mut target: Target, layer: Target, shade: Shade, area: Area, clip: Clip) {
+    let a = area.intersect(clip.area)
+    if !r.tools.cells.start(a) { return }
+    r.tools.cells.line(a.left, a.top, a.left, a.bottom)
+    r.tools.cells.line(a.right, a.bottom, a.right, a.top)
+    finish(mut r.tools, mut target, shade, layer.pixels, r.masks[clip.mask], false)
+}
+
+fn Raster.shadow<F: GlyphSource>(
+    mut r: Raster, mut target: Target, s: drawing.ShadowOp, pictures: drawing.Pictures, fonts: F, page: drawing.Transform, clip: Clip, depth: u64,
+) {
+    let t = drawing.Transform.translate(s.offset.x, s.offset.y).then(page)
+    let (sigma, reach) = (blur_sigma(s.blur, t), blur_reach(s.blur, t))
+    let area = ops_area(s.ops, t, depth).grown(reach).intersect(clip.area.grown(reach))
+    if area.is_empty() || area.intersect(clip.area).is_empty() { return }
+    // A wide blur leaves nothing small, so it's done with fewer pixels.
+    let smaller: f64 = 1.0
+    while sigma / (smaller * 2.0) >= MIN_SMALL_SIGMA { smaller *= 2.0 }
+    let area = area.outward()
+    let layer = r.layer(s.ops, pictures, fonts, t, area, smaller, depth)
+    let count = layer.w * layer.h
+    let alpha: Vec<u8> = Vec.zeroed_u8(count)
+    for i in 0..count { alpha[i] = layer.pixels[i * 4 + 3] }
+    if sigma > MIN_SIGMA {
+        let own = sigma / smaller
+        // Drawing smaller and stretching blur a bit too.
+        if smaller > 1.0 { own = std.f64.sqrt(own * own - 0.25) }
+        alpha = blurred(alpha, layer.w, layer.h, own)
+    }
+    let color = premultiplied(s.color)
+    for i in 0..count { std.bytes.store_u32_le_slice(mut layer.pixels, i * 4, scaled(color, alpha[i].to_u32())) }
+    let by = 1.0 / smaller
+    let shade = Shade {
+        kind: .Picture, w: layer.w, h: layer.h, smooth: smaller > 1.0,
+        ux: by, u0: 0.0 - area.left * by, vy: by, v0: 0.0 - area.top * by,
+    }
+    r.put_layer(mut target, layer, shade, area, clip)
+}
+
+fn Raster.run<F: GlyphSource>(mut r: Raster, mut target: Target, run: drawing.GlyphRun, fonts: F, t: drawing.Transform, clip: Clip, depth: u64) {
+    if clip.area.intersect(run_area(run, t)).is_empty() { return }
+    let .Some(style) = fonts.style(run.face) else { return }
+    let scale = run.size / style.units_per_em
+    if !is_usable(scale) || !(scale > 0.0) || !is_usable(style.x_scale) { return }
+    if style.fake_bold && run.color.a != 255 && r.layers < MAX_LAYERS {
+        // The letters and the lines around them overlap, which would show.
+        let opaque: Vec<drawing.Op> = [.Glyphs(drawing.GlyphRun { color: drawing.Color { a: 255, ..run.color }, ..run.clone() })]
+        if run.color.a != 0 { r.see_through(mut target, opaque, drawing.Pictures.new(), fonts, t, clip, run.color.a.to_u32(), depth) }
+        return
+    }
+    let skew = if style.fake_italic { FAKE_ITALIC_SKEW } else { 0.0 }
+    let found = std.mem.take(mut r.found)
+    found.clear()
+    let area = NO_AREA
+    for glyph in run.glyphs {
+        let (x, y) = (run.x + glyph.x, run.y + glyph.y)
+        if style.has_pictures {
+            let at = r.glyphs.picture(fonts, run.face, glyph.id)
+            if at != NOTHING {
+                let place = r.glyphs.pictures[at].place
+                let rect = drawing.Rect.new(x + place.x * run.size, y + place.y * run.size, place.w * run.size, place.h * run.size)
+                draw_picture(mut r.tools, mut r.store, mut target, r.glyphs.pictures[at].picture, at * 2 + 1, rect, .None, 1.0, t, clip, r.masks[clip.mask])
+                continue
+            }
+        }
+        let outline = r.glyphs.outline(fonts, run.face, glyph.id)
+        if outline == NOTHING { continue }
+        let place = drawing.Transform { sx: scale * style.x_scale, ky: 0.0, kx: skew * scale, sy: 0.0 - scale, tx: x, ty: y }
+        let box = mapped(r.glyphs.outlines[outline].area, place.then(t))
+        if !is_usable(box.left) || !is_usable(box.top) || !is_usable(box.right) || !is_usable(box.bottom) { continue }
+        if clip.area.intersect(box.grown(run.size * largest_scale(t) / 16.0 + 1.0)).is_empty() { continue }
+        area = area.union(box)
+        found.push(PlacedGlyph { outline, t: place })
+    }
+    let cut = clip.area.intersect(area.outward())
+    let shade = Shade.solid(run.color)
+    let none: Vec<u8> = []
+    if shade.shows() && r.tools.cells.start(cut) {
+        for g in found { add_path(mut r.tools.cells, r.glyphs.outlines[g.outline].path, g.t.then(t)) }
+        finish(mut r.tools, mut target, shade, none, r.masks[clip.mask], false)
+    }
+    if style.fake_bold && !found.is_empty() {
+        let whole = drawing.Path {}
+        for g in found {
+            for s in r.glyphs.outlines[g.outline].path.transformed(g.t).segments { whole.segments.push(s) }
+        }
+        r.stroke(mut target, whole, drawing.Stroke { color: run.color, width: run.size / 32.0 }, t, area, clip)
+    }
+    r.found = move found
+}

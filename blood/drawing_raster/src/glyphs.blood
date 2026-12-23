@@ -1,0 +1,108 @@
+/// What drawing needs from fonts.
+namespace drawing_raster
+
+/// How the glyphs of a face are drawn.
+@derive(Copy, Eq, Show)
+pub struct FaceStyle {
+    /// Units of an outline for the size of the text.
+    pub units_per_em: f64
+    /// How much wider the glyphs are drawn, so that they take the room of the font that they stand in for.
+    pub x_scale: f64 = 1.0
+    /// The font has no bold face, so its lines are made thicker.
+    pub fake_bold: bool = false
+    /// The font has no italic face, so its glyphs are slanted.
+    pub fake_italic: bool = false
+    /// Some glyphs may be pictures, such as emoji.
+    pub has_pictures: bool = false
+}
+
+/// A glyph that is a picture. `place` is where it goes, as parts of the size of the text, from the start of the glyph on the
+/// baseline and with y down.
+@derive(Eq)
+pub struct GlyphPicture { pub picture: drawing.Picture, pub place: drawing.Rect }
+
+/// The fonts of a layout. A [[Raster]] asks for each glyph once.
+pub trait GlyphSource {
+    /// Nothing for a face that isn't there, whose text isn't drawn.
+    fn style(fonts: Self, face: drawing.FaceId) -> Option<FaceStyle>
+    /// The outline in units of the font, with y up. Nothing when the glyph has none, as for a space.
+    fn outline(fonts: Self, face: drawing.FaceId, glyph: u32) -> Option<drawing.Path>
+    /// Only asked for when [[FaceStyle.has_pictures]] is set. Nothing when the glyph isn't a picture.
+    fn picture(fonts: Self, face: drawing.FaceId, glyph: u32) -> Option<GlyphPicture>
+}
+
+/// For pages without text.
+@derive(Copy)
+pub struct NoFonts {}
+
+impl GlyphSource for NoFonts {
+    fn style(_fonts: NoFonts, _face: drawing.FaceId) -> Option<FaceStyle> { .None }
+    fn outline(_fonts: NoFonts, _face: drawing.FaceId, _glyph: u32) -> Option<drawing.Path> { .None }
+    fn picture(_fonts: NoFonts, _face: drawing.FaceId, _glyph: u32) -> Option<GlyphPicture> { .None }
+}
+
+/// An outline, and the box around its points.
+struct Outline { path: drawing.Path, area: Area }
+
+/// Parts of outlines and bytes of pictures that are kept at most.
+const MAX_KEPT_SEGMENTS: u64 = 4_000_000
+const MAX_KEPT_PICTURE_BYTES: u64 = 256 * 1024 * 1024
+/// Stands for a glyph without an outline or picture.
+const NOTHING: u64 = 0xffff_ffff_ffff_ffff
+
+/// Glyphs that were drawn before. The keys come from files, so the maps are sorted ones.
+struct GlyphCache {
+    outlines: Vec<Outline>
+    outline_places: std.BTreeMap<u64, u64>
+    segments: u64
+    pictures: Vec<GlyphPicture>
+    picture_places: std.BTreeMap<u64, u64>
+    picture_bytes: u64
+}
+
+fn GlyphCache.new() -> GlyphCache {
+    GlyphCache {
+        outlines: [], outline_places: std.BTreeMap.new<u64, u64>(), segments: 0,
+        pictures: [], picture_places: std.BTreeMap.new<u64, u64>(), picture_bytes: 0,
+    }
+}
+
+/// Forgets everything when it has become too much. Places that were given before are wrong afterwards.
+fn GlyphCache.tidy(mut c: GlyphCache) -> bool {
+    if c.segments <= MAX_KEPT_SEGMENTS && c.picture_bytes <= MAX_KEPT_PICTURE_BYTES { return false }
+    c = GlyphCache.new()
+    true
+}
+
+@overflow(wrap)
+fn glyph_key(face: drawing.FaceId, glyph: u32) -> u64 { (face.at << 32) | glyph.to_u64() }
+
+/// The place of an outline in `outlines`, or [[NOTHING]].
+fn GlyphCache.outline<F: GlyphSource>(mut c: GlyphCache, fonts: F, face: drawing.FaceId, glyph: u32) -> u64 {
+    let key = glyph_key(face, glyph)
+    if c.outline_places.get_cloned(key) is .Some(at) { return at }
+    let at = NOTHING
+    if fonts.outline(face, glyph) is .Some(path) {
+        if path_area(path, drawing.Transform {}) is .Some(area) {
+            at = c.outlines.len()
+            c.segments += path.segments.len()
+            c.outlines.push(Outline { path: path.clone(), area })
+        }
+    }
+    c.outline_places.insert(key, at)
+    at
+}
+
+/// The place of a picture in `pictures`, or [[NOTHING]].
+fn GlyphCache.picture<F: GlyphSource>(mut c: GlyphCache, fonts: F, face: drawing.FaceId, glyph: u32) -> u64 {
+    let key = glyph_key(face, glyph)
+    if c.picture_places.get_cloned(key) is .Some(at) { return at }
+    let at = NOTHING
+    if fonts.picture(face, glyph) is .Some(found) {
+        at = c.pictures.len()
+        c.picture_bytes += found.picture.rgba.len()
+        c.pictures.push(found.clone())
+    }
+    c.picture_places.insert(key, at)
+    at
+}

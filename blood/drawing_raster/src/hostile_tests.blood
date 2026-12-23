@@ -1,0 +1,235 @@
+/// Input that nobody makes by accident. Nothing here may trap, hang or fill the memory.
+namespace drawing_raster
+
+fn strange_numbers() -> Vec<f64> {
+    [
+        0.0, 0.0 - 0.0, 1.0, 50.0, 0.0 - 50.0, 1.0e-30, 1.0e-320, 1.0e7, 1.0e15, 0.0 - 1.0e15, 1.0e100, 0.0 - 1.0e100, std.f64.MAX, 0.0 - std.f64.MAX,
+        std.f64.NAN, std.f64.INFINITY, 0.0 - std.f64.INFINITY, 65536.0, 2147483648.0, 4294967296.0,
+    ]
+}
+
+/// Numbers that look random and are the same each time.
+@derive(Copy)
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.next(mut d: Dice, below: u64) -> u64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    (d.state >> 33) % below
+}
+
+fn Dice.number(mut d: Dice, all: [f64]) -> f64 {
+    if d.next(3) == 0 { all[d.next(all.len)] } else { d.next(2000).to_f64() / 10.0 - 50.0 }
+}
+
+fn Dice.point(mut d: Dice, all: [f64]) -> drawing.Point { drawing.Point.at(d.number(all), d.number(all)) }
+
+fn Dice.path(mut d: Dice, all: [f64]) -> drawing.Path {
+    let p = drawing.Path {}
+    for _ in 0..d.next(8) {
+        p.segments.push(match d.next(6) {
+            0 => .Move(d.point(all))
+            1 | 2 => .Line(d.point(all))
+            3 => .Quad(d.point(all), d.point(all))
+            4 => .Cubic(d.point(all), d.point(all), d.point(all))
+            _ => .Close
+        })
+    }
+    p
+}
+
+fn Dice.color(mut d: Dice) -> drawing.Color {
+    drawing.Color { r: d.next(256).to_u8(), g: d.next(256).to_u8(), b: d.next(256).to_u8(), a: if d.next(2) == 0 { 255 } else { d.next(256).to_u8() } }
+}
+
+fn Dice.stops(mut d: Dice, all: [f64]) -> Vec<drawing.GradientStop> {
+    let out: Vec<drawing.GradientStop> = []
+    for _ in 0..d.next(5) { out.push(drawing.GradientStop { offset: if d.next(4) == 0 { d.number(all) } else { d.next(101).to_f64() / 100.0 }, color: d.color() }) }
+    out
+}
+
+fn Dice.rect(mut d: Dice, all: [f64]) -> drawing.Rect { drawing.Rect.new(d.number(all), d.number(all), d.number(all), d.number(all)) }
+
+fn Dice.fill(mut d: Dice, all: [f64]) -> drawing.Fill {
+    match d.next(4) {
+        0 => .Solid(d.color())
+        1 => .Linear { from: d.point(all), to: d.point(all), stops: d.stops(all) }
+        2 => .Radial { center: d.point(all), radius: d.number(all), stops: d.stops(all) }
+        _ => .Tile { picture: drawing.PictureId { at: d.next(4) }, tile: d.rect(all), smooth: d.next(2) == 0 }
+    }
+}
+
+fn Dice.stroke(mut d: Dice, all: [f64]) -> drawing.Stroke {
+    let dash: Vec<f64> = []
+    for _ in 0..d.next(4) { dash.push(d.number(all)) }
+    drawing.Stroke {
+        color: d.color(), width: d.number(all), dash, cap: match d.next(3) { 0 => .Butt, 1 => .Round, _ => .Square },
+        join: match d.next(3) { 0 => .Miter, 1 => .Round, _ => .Bevel },
+    }
+}
+
+fn Dice.transform(mut d: Dice, all: [f64]) -> drawing.Transform {
+    if d.next(2) == 0 { return drawing.Transform.rotate(d.next(360).to_f64()) }
+    drawing.Transform { sx: d.number(all) / 50.0, ky: d.number(all) / 50.0, kx: d.number(all) / 50.0, sy: d.number(all) / 50.0, tx: d.number(all), ty: d.number(all) }
+}
+
+fn Dice.ops(mut d: Dice, all: [f64], depth: u64) -> Vec<drawing.Op> {
+    let out: Vec<drawing.Op> = []
+    for _ in 0..1 + d.next(4) {
+        let what = d.next(if depth < 3 { 6 } else { 4 })
+        if what < 3 {
+            let (fill, stroke): (Option<drawing.Fill>, Option<drawing.Stroke>) = (.None, .None)
+            if d.next(3) != 0 { fill = .Some(d.fill(all)) }
+            if d.next(2) != 0 { stroke = .Some(d.stroke(all)) }
+            out.push(.Path(drawing.PathOp { path: d.path(all), fill, even_odd: d.next(2) == 0, stroke }))
+        } else if what == 3 {
+            let crop: Option<drawing.Rect> = if d.next(2) == 0 { .Some(d.rect(all)) } else { .None }
+            out.push(.Picture(drawing.PictureOp { picture: drawing.PictureId { at: d.next(4) }, rect: d.rect(all), crop, opacity: d.number(all) / 50.0 }))
+        } else if what == 4 {
+            let clip: Option<drawing.Path> = if d.next(2) == 0 { .Some(d.path(all)) } else { .None }
+            out.push(.Group(drawing.GroupOp { transform: d.transform(all), clip, opacity: d.number(all) / 50.0, ops: d.ops(all, depth + 1) }))
+        } else {
+            out.push(.Shadow(drawing.ShadowOp { ops: d.ops(all, depth + 1), color: d.color(), offset: d.point(all), blur: d.number(all) }))
+        }
+    }
+    out
+}
+
+test "random steps with strange numbers" {
+    let all = strange_numbers()
+    let pictures = drawing.Pictures.new()
+    pictures.add(drawing.StoredPicture { picture: drawing.Picture { width: 3, height: 5, rgba: Vec.filled(60, 128u8) } })
+    pictures.add(drawing.StoredPicture { picture: drawing.Picture { width: 0, height: 0, rgba: [] } })
+    pictures.add(drawing.StoredPicture { picture: drawing.Picture { width: 40, height: 40, rgba: [1, 2, 3] } })
+    let d = Dice { state: 7 }
+    let raster = Raster.new()
+    for _ in 0..4000 {
+        let page = drawing.Page { width: 60.0, height: 40.0, background: d.color(), ops: d.ops(all, 0) }
+        let made = raster.draw(page, pictures, NoFonts {}, Options { scale: 1.0 })?
+        assert made.rgba.len() == 9600
+        let _ = bounds(page.ops)
+        for op in page.ops { let _ = op_area(op) }
+    }
+}
+
+test "a path with a million points" {
+    let path = drawing.Path {}
+    path.move_to(0.0, 0.0)
+    let d = Dice { state: 3 }
+    for _ in 0..1_000_000 { path.line_to(d.next(100_000).to_f64() / 1000.0, d.next(100_000).to_f64() / 1000.0) }
+    let stroke = drawing.Stroke { color: drawing.BLACK, width: 0.1, join: .Round, cap: .Round }
+    let p = shown([.Path(drawing.PathOp { path: path.clone(), fill: .Some(.Solid(RED)), stroke: .Some(stroke) }), within(path, [red_square(0.0, 0.0, 100.0)])])?
+    assert p.width == 100
+}
+
+test "tiny dashes on long lines" {
+    let path = drawing.Path {}
+    path.move_to(0.0 - 1.0e9, 50.0)
+    path.line_to(1.0e9, 50.0)
+    path.cubic_to(drawing.Point.at(1.0e6, 1.0e6), drawing.Point.at(0.0 - 1.0e6, 70.0), drawing.Point.at(50.0, 60.0))
+    for dash in [[1.0e-9f64, 1.0e-9], [1.0, 1.0e-9], [0.0, 0.0], [0.0, 1.0], [std.f64.INFINITY, 1.0], [0.0 - 1.0, 2.0], [0.6, 0.6], [1.0e-300, 1.0e300]] {
+        let p = shown([stroked(path, drawing.Stroke { color: drawing.BLACK, width: 4.0, dash: dash.to_vec(), cap: .Round })])?
+        assert p.width == 100
+    }
+}
+
+test "groups in groups in groups" {
+    let ops: Vec<drawing.Op> = [red_square(0.0, 0.0, 100.0)]
+    for i in 0..500 {
+        ops = if i % 3 == 0 { [.Shadow(drawing.ShadowOp { ops, color: RED, blur: 3.0 })] } else { [.Group(drawing.GroupOp { clip: .Some(diamond()), opacity: 0.9, ops })] }
+    }
+    shown(ops)?
+    let _ = bounds(ops)
+    // As deep as drawing goes, and one more.
+    for (deep, red) in [(MAX_GROUP_DEPTH, true), (MAX_GROUP_DEPTH + 1, false)] {
+        let ops: Vec<drawing.Op> = [red_square(0.0, 0.0, 100.0)]
+        for _ in 0..deep { ops = [.Group(drawing.GroupOp { ops })] }
+        assert (pixel(shown(ops)?, 50, 50) == RED_PIXEL) == red
+    }
+}
+
+const FORMATS: [str; 25] = [
+    "bw.png", "rgb.png", "rgba.png", "palette-clear.png", "gray16.png", "cmyk.jpg", "gray.jpg", "progressive.jpg", "rgb-420.jpg", "two-frames.gif",
+    "palette.bmp", "lossy-alpha.webp", "rgb.webp", "fax-group3.tiff", "fax-group3-2d.tiff", "fax-group4.tiff", "rgb-lzw-predictor.tiff", "rgb-packbits.tiff",
+    "rgb-tiff_deflate.tiff", "rgb-jpeg.tiff", "strips.tiff", "tiled.tiff", "planar.tiff", "fractions.tiff", "palette4.tiff",
+]
+
+/// Either a whole picture or an error.
+fn try_picture(bytes: [u8]) {
+    let made = try { stored(bytes, NoVectors {})? } catch { Error { .. } => { return } }
+    assert is_whole(made.picture)
+}
+
+test "files cut at every length" {
+    provide { std.sys.Host } {
+        for name in FORMATS {
+            let bytes = office_fixtures.bytes("interop/raster/formats/$name")?
+            for cut in 0..bytes.len() { try_picture(bytes[0..cut]) }
+        }
+    }
+}
+
+test "files with damage" {
+    provide { std.sys.Host } {
+        let d = Dice { state: 11 }
+        for name in FORMATS {
+            let bytes = office_fixtures.bytes("interop/raster/formats/$name")?
+            for _ in 0..400 {
+                let bad = bytes.clone()
+                for _ in 0..1 + d.next(4) {
+                    // The start says most about the size and kind.
+                    let at = d.next(if d.next(2) == 0 { bytes.len() } else { std.num.min(bytes.len(), 200) })
+                    bad[at] = match d.next(4) { 0 => 0, 1 => 255, _ => d.next(256).to_u8() }
+                }
+                try_picture(bad)
+            }
+        }
+    }
+}
+
+test "what is left of a cut picture shows" {
+    provide { std.sys.Host } {
+        for (name, part, same) in [("rgb.jpg", 80u64, 16u64), ("cmyk.jpg", 80, 16), ("gray.jpg", 80, 8), ("rgb.png", 80, 12)] {
+            let bytes = office_fixtures.bytes("interop/raster/formats/$name")?
+            let (whole, cut) = (decode(bytes)?, decode(bytes[0..bytes.len() * part / 100])?)
+            assert whole.width == cut.width && whole.height == cut.height
+            // The first rows are all there, except for a unit at the end.
+            for y in 0..same - 8 { for x in 0..16 { assert pixel(whole, x, y) == pixel(cut, x, y) } }
+            // A PDF needs a whole file.
+            assert stored(bytes[0..bytes.len() * part / 100], NoVectors {})?.source == .Pixels
+        }
+        assert stored(office_fixtures.bytes("interop/raster/formats/rgb.jpg")?, NoVectors {})?.source == .Jpeg
+        assert stored(office_fixtures.bytes("interop/raster/formats/cmyk.jpg")?, NoVectors {})?.source == .Pixels
+    }
+}
+
+test "bytes that are no picture" {
+    let cases: Vec<(Vec<u8>, str)> = [
+        (b"nothing known".to_vec(), "The picture format is not supported."), ([], "The picture format is not supported."),
+        (b"\x1f\x8b".to_vec(), "The compressed picture is not supported."), (b"\x89PNG\r\n\x1a\n".to_vec(), "The picture is damaged."),
+    ]
+    for (bytes, message) in cases {
+        let said = try {
+            decode(bytes)?
+            ""
+        } catch { Error { message } => message.clone() }
+        assert said == message
+    }
+}
+
+test "a list that a TIFF names thousands of times is read once" {
+    let file = std.bytes.Bytes.new()
+    file.push_bytes(b"II*\x00")
+    file.push_u32_le(8)
+    let (entries, list): (u64, u64) = (60000, 1_000_000)
+    file.push_u16_le(entries.to_u16())
+    for _ in 0..entries {
+        // Places of strips, each with 32 bits.
+        file.push_u16_le(273)
+        file.push_u16_le(4)
+        file.push_u32_le(list.to_u32())
+        file.push_u32_le((8 + 2 + entries * 12).to_u32())
+    }
+    file.push_bytes(Vec.zeroed_u8(list * 4))
+    try_picture(file)
+}

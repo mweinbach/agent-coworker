@@ -1,0 +1,389 @@
+/// What a shape is filled with, one row at a time.
+namespace drawing_raster
+
+/// Pictures of a layout that [[Raster.prepare]] made smaller are forgotten when they take more than this together.
+const MAX_PREPARED_BYTES: u64 = 256 * 1024 * 1024
+/// A gradient shorter than this shows only its last color.
+const SHORTEST_GRADIENT: f64 = 1.0 / 32768.0
+
+@derive(Copy, Eq)
+enum ShadeKind { Solid, Linear, Radial, Picture }
+
+/// How to color a shape. The table of a gradient is in [[Tools]], and the pixels of a picture are handed over separately.
+struct Shade {
+    kind: ShadeKind = .Solid
+    /// Premultiplied.
+    color: u32 = 0
+    /// Everything is multiplied by this part of 255.
+    opacity: u32 = 255
+    /// From the middle of a pixel of the target to `u` and `v`. For a linear gradient, `u` goes from 0 to 1 over its length.
+    /// For a radial one, `u` and `v` are at a distance of 1 from its center at the end. For a picture they are pixels.
+    ux: f64 = 0.0
+    uy: f64 = 0.0
+    u0: f64 = 0.0
+    vx: f64 = 0.0
+    vy: f64 = 0.0
+    v0: f64 = 0.0
+    /// The size of the picture.
+    w: u64 = 0
+    h: u64 = 0
+    smooth: bool = false
+    repeat: bool = false
+}
+
+fn Shade.solid(color: drawing.Color) -> Shade { Shade { color: premultiplied(color) } }
+
+fn Shade.shows(s: Shade) -> bool { if s.kind == .Solid { s.color != 0 } else { s.opacity != 0 } }
+
+/// Sets `u` and `v` from `back`, which goes from the target to them.
+fn Shade.place(mut s: Shade, back: drawing.Transform) {
+    s.ux = back.sx
+    s.uy = back.kx
+    s.u0 = back.tx
+    s.vx = back.ky
+    s.vy = back.sy
+    s.v0 = back.ty
+}
+
+/// The shade of a gradient from `from` to `to`, or nothing when it can't show.
+fn linear_shade(mut table: Vec<u32>, from: drawing.Point, to: drawing.Point, stops: [drawing.GradientStop], t: drawing.Transform) -> Option<Shade> {
+    if stops.len == 0 { return .None }
+    let last = Shade.solid(stops[stops.len - 1].color)
+    let (dx, dy) = (to.x - from.x, to.y - from.y)
+    let long = dx * dx + dy * dy
+    if stops.len == 1 || !(long > SHORTEST_GRADIENT * SHORTEST_GRADIENT) || !is_usable(long) { return .Some(last) }
+    let .Some(back) = t.inverse() else { return .None }
+    // `u` is how far along the line from `from` to `to` a point is.
+    let s = Shade { kind: .Linear }
+    s.ux = (back.sx * dx + back.ky * dy) / long
+    s.uy = (back.kx * dx + back.sy * dy) / long
+    s.u0 = ((back.tx - from.x) * dx + (back.ty - from.y) * dy) / long
+    if !(is_usable(s.ux) && is_usable(s.uy) && is_usable(s.u0)) { return .None }
+    fill_table(mut table, stops, 1.0 / length(s.ux, s.uy))
+    .Some(s)
+}
+
+fn radial_shade(mut table: Vec<u32>, center: drawing.Point, radius: f64, stops: [drawing.GradientStop], t: drawing.Transform) -> Option<Shade> {
+    if stops.len == 0 { return .None }
+    let last = Shade.solid(stops[stops.len - 1].color)
+    if stops.len == 1 || !(radius > SHORTEST_GRADIENT) || !is_usable(radius) { return .Some(last) }
+    let .Some(back) = t.inverse() else { return .None }
+    let by = 1.0 / radius
+    let s = Shade { kind: .Radial }
+    s.place(back.then(drawing.Transform { sx: by, sy: by, tx: 0.0 - center.x * by, ty: 0.0 - center.y * by }))
+    if !(is_usable(s.ux) && is_usable(s.uy) && is_usable(s.u0) && is_usable(s.vx) && is_usable(s.vy) && is_usable(s.v0)) { return .None }
+    fill_table(mut table, stops, radius * largest_scale(t))
+    .Some(s)
+}
+
+/// Fills `table` with the colors from the start to the end of a gradient that is about `pixels` long. Its size is a power of two.
+fn fill_table(mut table: Vec<u32>, stops: [drawing.GradientStop], pixels: f64) {
+    let n: u64 = 256
+    while n < 4096 && !(pixels * 2.0 <= n.to_f64()) { n *= 2 }
+    table.clear()
+    // Between the stops `at - 1` and `at`.
+    let at: u64 = 0
+    let (before, after) = (0.0f64, offset_of(stops[0], 0.0))
+    for i in 0..n {
+        let u = i.to_f64() / (n - 1).to_f64()
+        while at < stops.len && after <= u {
+            before = after
+            at += 1
+            if at < stops.len { after = offset_of(stops[at], before) }
+        }
+        let color = if at == 0 {
+            premultiplied(stops[0].color)
+        } else if at == stops.len {
+            premultiplied(stops[stops.len - 1].color)
+        } else {
+            mixed(stops[at - 1].color, stops[at].color, (u - before) / (after - before))
+        }
+        table.push(color)
+    }
+}
+
+/// Where a stop is. No stop comes before the one that it follows.
+fn offset_of(stop: drawing.GradientStop, before: f64) -> f64 { if stop.offset > before { std.num.min(stop.offset, 1.0) } else { before } }
+
+fn mixed(a: drawing.Color, b: drawing.Color, by: f64) -> u32 {
+    let alpha = a.a.to_f64() + (b.a.to_f64() - a.a.to_f64()) * by
+    let color = (alpha + 0.5).to_u32() << 24
+    let shift: u32 = 0
+    for (p, q) in [(a.r, b.r), (a.g, b.g), (a.b, b.b)] {
+        color |= ((p.to_f64() + (q.to_f64() - p.to_f64()) * by) * alpha / 255.0 + 0.5).to_u32() << shift
+        shift += 8
+    }
+    color
+}
+
+/// Space for the work on one shape, kept for the next.
+struct Tools {
+    cells: Cells
+    stroke: StrokeBuffers
+    /// How much of each pixel of a row is covered.
+    cover: Vec<u8>
+    /// The colors of a row.
+    line: Vec<u32>
+    /// The colors of a gradient.
+    table: Vec<u32>
+    /// For each pixel of a row, the pixel in the picture that's on its left, and how much the next one counts, as part of 256.
+    columns: Vec<u32>
+    weights: Vec<u32>
+    /// The first and last of `columns`.
+    column_first: u64
+    column_last: u64
+    /// `columns` count up by one, and only the pixel on the left counts.
+    in_order: bool
+    /// A row of the picture between two others.
+    between: Vec<u32>
+}
+
+fn Tools.new() -> Tools {
+    Tools {
+        cells: Cells.new(), stroke: StrokeBuffers.new(), cover: [], line: [], table: [], columns: [], weights: [],
+        column_first: 0, column_last: 0, in_order: false, between: [],
+    }
+}
+
+/// Which pixel of `s` is at `place`, of `count` in a row or column, and how much the one after it counts.
+@inline(always)
+@overflow(wrap)
+fn pixel_at(s: Shade, place: f64, count: u64) -> (u64, u32) {
+    let n = count.to_f64()
+    let u = place
+    if s.repeat {
+        u = u - std.f64.floor(u / n) * n
+        if !(u >= 0.0 && u < n) { u = 0.0 }
+    }
+    if !s.smooth {
+        let i = u.to_u64()
+        return (if i < count { i } else { count - 1 }, 0)
+    }
+    u -= 0.5
+    if u < 0.0 {
+        if !s.repeat { return (0, 0) }
+        u += n
+    }
+    if u >= n - 1.0 && !s.repeat { return (count - 1, 0) }
+    let i = std.num.min(u.to_u64(), count - 1)
+    (i, ((u - i.to_f64()) * 256.0).to_u32() & 255)
+}
+
+/// Finds the columns of a picture for pixels from `left`, for a picture that isn't turned.
+fn Tools.find_columns(mut tools: Tools, s: Shade, left: u64, w: u64) {
+    tools.columns.clear()
+    tools.weights.clear()
+    let (first, last): (u64, u64) = (s.w, 0)
+    let any: u32 = 0
+    let in_order = true
+    for x in 0..w {
+        let (i, weight) = pixel_at(s, s.ux * ((left + x).to_f64() + 0.5) + s.u0, s.w)
+        tools.columns.push(i.to_u32())
+        tools.weights.push(weight)
+        any |= weight
+        if x > 0 && i != last + 1 { in_order = false }
+        first = std.num.min(first, i)
+        last = std.num.max(last, i)
+    }
+    tools.in_order = in_order && any == 0
+    // After the last pixel comes the first.
+    if s.repeat && last + 1 == s.w { first = 0 }
+    tools.column_first = first
+    tools.column_last = last
+    // One more than the picture can have, for the pixel after the last.
+    if tools.between.len() < last - first + 2 { tools.between = Vec.filled(last - first + 2, 0u32) }
+}
+
+/// `a` and `b` mixed, where `b` counts `by` parts of 256.
+@inline(always)
+@overflow(wrap)
+fn between_pixels(a: u32, b: u32, by: u32) -> u32 {
+    let low = (a & EVEN_BYTES) * (256 - by) + (b & EVEN_BYTES) * by + HALVES
+    let high = ((a >> 8) & EVEN_BYTES) * (256 - by) + ((b >> 8) & EVEN_BYTES) * by + HALVES
+    ((low >> 8) & EVEN_BYTES) | (high & 0xff00_ff00)
+}
+
+@inline(always)
+@overflow(wrap)
+fn between_pixels8(a: simd<u32, 8>, b: simd<u32, 8>, by: simd<u32, 8>) -> simd<u32, 8> {
+    let even = std.simd.u32x8.splat(EVEN_BYTES)
+    let halves = std.simd.u32x8.splat(HALVES)
+    let rest = std.simd.u32x8.splat(256) - by
+    let low = (a & even) * rest + (b & even) * by + halves
+    let high = ((a >> 8u32) & even) * rest + ((b >> 8u32) & even) * by + halves
+    ((low >> 8u32) & even) | (high & std.simd.u32x8.splat(0xff00_ff00))
+}
+
+/// The colors of the pixels from `x` in row `y`, in `tools.line` from `at` to `end`. A row with the same color everywhere
+/// gives that instead.
+@overflow(wrap)
+fn Tools.shade_row(mut tools: Tools, s: Shade, pixels: [u8], x: u64, y: u64, at: u64, end: u64) -> Option<u32> {
+    let uniform: Option<u32> = match s.kind {
+        .Solid => .Some(s.color)
+        .Linear => linear_row(s, tools.table, x, y, mut tools.line.slice_mut(at, end))
+        .Radial => {
+            radial_row(s, tools.table, x, y, mut tools.line.slice_mut(at, end))
+            .None
+        }
+        .Picture => {
+            tools.picture_row(s, pixels, x, y, at, end)
+            .None
+        }
+    }
+    if s.opacity == 255 || s.kind == .Solid { return uniform }
+    if uniform is .Some(color) { return .Some(scaled(color, s.opacity)) }
+    let line = tools.line.slice_mut(at, end)
+    let by = std.simd.u32x8.splat(s.opacity)
+    let i: u64 = 0
+    while i + 8 <= line.len {
+        std.simd.u32x8.store_slice(scaled8(std.simd.u32x8.load_slice(line, i), by), mut line, i)
+        i += 8
+    }
+    while i < line.len {
+        line[i] = scaled(line[i], s.opacity)
+        i += 1
+    }
+    .None
+}
+
+@inline(always)
+fn eight(from: [u32], at: simd<u32, 8>) -> simd<u32, 8> {
+    let i = std.simd.u32x8.to_array(at)
+    std.simd.u32x8.from_array([
+        from[i[0].to_u64()], from[i[1].to_u64()], from[i[2].to_u64()], from[i[3].to_u64()],
+        from[i[4].to_u64()], from[i[5].to_u64()], from[i[6].to_u64()], from[i[7].to_u64()],
+    ])
+}
+
+const STEPS_OF_8: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+
+@overflow(wrap)
+fn linear_row(s: Shade, table: [u32], x: u64, y: u64, mut line: [u32]) -> Option<u32> {
+    let end = (table.len - 1).to_f64()
+    let start = (s.ux * (x.to_f64() + 0.5) + s.uy * (y.to_f64() + 0.5) + s.u0) * end + 0.5
+    let step = s.ux * end
+    // Across the direction of the gradient, a row has one color.
+    if std.f64.abs(step) * line.len.to_f64() < 0.01 {
+        return .Some(table[std.f64.clamp(start, 0.0, end + 0.5).to_u64() & (table.len - 1)])
+    }
+    let mask = std.simd.u32x8.splat((table.len - 1).to_u32())
+    let steps = std.simd.f32x8.from_array(STEPS_OF_8) * std.simd.f32x8.splat(step.to_f32())
+    let i: u64 = 0
+    while i < line.len {
+        let from = std.f64.clamp(start + step * i.to_f64(), -1.0e6, 1.0e6).to_f32()
+        let u = std.simd.f32x8.clamp(std.simd.f32x8.splat(from) + steps, 0.0, end.to_f32())
+        put_eight(mut line, i, eight(table, std.simd.f32x8.to_u32(u) & mask))
+        i += 8
+    }
+    .None
+}
+
+@overflow(wrap)
+fn radial_row(s: Shade, table: [u32], x: u64, y: u64, mut line: [u32]) {
+    let end = (table.len - 1).to_f64()
+    let (px, py) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+    let (u0, v0) = (s.ux * px + s.uy * py + s.u0, s.vx * px + s.vy * py + s.v0)
+    let mask = std.simd.u32x8.splat((table.len - 1).to_u32())
+    let steps = std.simd.f32x8.from_array(STEPS_OF_8)
+    let (us, vs) = (steps * std.simd.f32x8.splat(s.ux.to_f32()), steps * std.simd.f32x8.splat(s.vx.to_f32()))
+    let (by, half) = (std.simd.f32x8.splat(end.to_f32()), std.simd.f32x8.splat(0.5))
+    let i: u64 = 0
+    while i < line.len {
+        let at = i.to_f64()
+        let u = std.simd.f32x8.splat(std.f64.clamp(u0 + s.ux * at, -1.0e9, 1.0e9).to_f32()) + us
+        let v = std.simd.f32x8.splat(std.f64.clamp(v0 + s.vx * at, -1.0e9, 1.0e9).to_f32()) + vs
+        let far = std.simd.f32x8.clamp(std.simd.f32x8.sqrt(u * u + v * v) * by + half, 0.0, end.to_f32())
+        put_eight(mut line, i, eight(table, std.simd.f32x8.to_u32(far) & mask))
+        i += 8
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn put_eight(mut line: [u32], at: u64, colors: simd<u32, 8>) {
+    if at + 8 <= line.len {
+        std.simd.u32x8.store_slice(colors, mut line, at)
+    } else {
+        for i in at..line.len { line[i] = std.simd.u32x8.lane(colors, i - at) }
+    }
+}
+
+@overflow(wrap)
+fn Tools.picture_row(mut tools: Tools, s: Shade, pixels: [u8], x: u64, y: u64, at: u64, end: u64) {
+    let (px, py) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+    if s.uy != 0.0 || s.vx != 0.0 {
+        turned_row(s, pixels, s.ux * px + s.uy * py + s.u0, s.vx * px + s.vy * py + s.v0, mut tools.line.slice_mut(at, end))
+        return
+    }
+    let (row, by) = pixel_at(s, s.vy * py + s.v0, s.h)
+    let (first, last) = (tools.column_first, tools.column_last)
+    let line = tools.line.slice_mut(at, end)
+    if tools.in_order && by == 0 {
+        let from = (row * s.w + tools.columns[at].to_u64()) * 4
+        let i: u64 = 0
+        while i + 8 <= line.len {
+            std.simd.u32x8.store_slice(std.simd.u32x8.load(pixels, from + i * 4), mut line, i)
+            i += 8
+        }
+        while i < line.len {
+            line[i] = std.bytes.load_u32_le(pixels, from + i * 4)
+            i += 1
+        }
+        return
+    }
+    let count = last - first + 1
+    let upper = pixels[(row * s.w + first) * 4..(row * s.w + last + 1) * 4]
+    let next = if row + 1 < s.h { row + 1 } else if s.repeat { 0 } else { row }
+    let lower = pixels[(next * s.w + first) * 4..(next * s.w + last + 1) * 4]
+    let between = tools.between.slice_mut(0, count + 1)
+    let i: u64 = 0
+    let many = std.simd.u32x8.splat(by)
+    while i + 8 <= count {
+        let a = std.simd.u32x8.load(upper, i * 4)
+        std.simd.u32x8.store_slice(if by == 0 { a } else { between_pixels8(a, std.simd.u32x8.load(lower, i * 4), many) }, mut between, i)
+        i += 8
+    }
+    while i < count {
+        between[i] = between_pixels(std.bytes.load_u32_le(upper, i * 4), std.bytes.load_u32_le(lower, i * 4), by)
+        i += 1
+    }
+    // What comes after the last column. It only counts when the picture is repeated.
+    between[count] = if s.repeat && first == 0 { between[0] } else { between[count - 1] }
+    let columns = tools.columns[at..end]
+    let weights = tools.weights[at..end]
+    let left = std.simd.u32x8.splat(first.to_u32())
+    let one = std.simd.u32x8.splat(1)
+    i = 0
+    while i + 8 <= line.len {
+        let c = std.simd.u32x8.load_slice(columns, i) - left
+        let a = eight(between, c)
+        let w = std.simd.u32x8.load_slice(weights, i)
+        std.simd.u32x8.store_slice(if s.smooth { between_pixels8(a, eight(between, c + one), w) } else { a }, mut line, i)
+        i += 8
+    }
+    while i < line.len {
+        let c = columns[i].to_u64() - first
+        line[i] = between_pixels(between[c], between[c + 1], weights[i])
+        i += 1
+    }
+}
+
+/// A row through a picture that is turned.
+@overflow(wrap)
+fn turned_row(s: Shade, pixels: [u8], u0: f64, v0: f64, mut line: [u32]) {
+    for i in 0..line.len {
+        let at = i.to_f64()
+        let (x, bx) = pixel_at(s, u0 + s.ux * at, s.w)
+        let (y, by) = pixel_at(s, v0 + s.vx * at, s.h)
+        let a = std.bytes.load_u32_le(pixels, (y * s.w + x) * 4)
+        if bx | by == 0 {
+            line[i] = a
+            continue
+        }
+        let x1 = if x + 1 < s.w { x + 1 } else if s.repeat { 0 } else { x }
+        let y1 = if y + 1 < s.h { y + 1 } else if s.repeat { 0 } else { y }
+        let upper = between_pixels(a, std.bytes.load_u32_le(pixels, (y * s.w + x1) * 4), bx)
+        let lower = between_pixels(std.bytes.load_u32_le(pixels, (y1 * s.w + x) * 4), std.bytes.load_u32_le(pixels, (y1 * s.w + x1) * 4), bx)
+        line[i] = between_pixels(upper, lower, by)
+    }
+}

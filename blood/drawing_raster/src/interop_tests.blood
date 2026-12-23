@@ -1,0 +1,277 @@
+/// Compares with what Rust makes, see `crates/cowork-office/src/blood_interop/raster.rs`.
+namespace drawing_raster
+
+fn number_at(v: std.json.Value, i: u64) -> f64 { if v.at_view(i) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 } }
+
+fn field(v: std.json.Value, name: str) -> std.json.Value { try { v.get(name)? } catch { NotFound => std.json.Value.Null } }
+
+fn test_color(v: std.json.Value) -> drawing.Color {
+    drawing.Color { r: number_at(v, 0).to_u8(), g: number_at(v, 1).to_u8(), b: number_at(v, 2).to_u8(), a: number_at(v, 3).to_u8() }
+}
+
+fn test_rect(v: std.json.Value) -> drawing.Rect { drawing.Rect.new(number_at(v, 0), number_at(v, 1), number_at(v, 2), number_at(v, 3)) }
+
+fn point_at(v: std.json.Value, i: u64) -> drawing.Point { drawing.Point.at(number_at(v, i), number_at(v, i + 1)) }
+
+fn test_path(v: std.json.Value) -> drawing.Path {
+    let out = drawing.Path {}
+    let i: u64 = 0
+    while i < v.len() {
+        let .Some(name) = v.at_view(i) else { break }
+        let name = name.as_str() ?? "?"
+        i += 1
+        if name == "M" {
+            out.segments.push(.Move(point_at(v, i)))
+            i += 2
+        } else if name == "L" {
+            out.segments.push(.Line(point_at(v, i)))
+            i += 2
+        } else if name == "Q" {
+            out.segments.push(.Quad(point_at(v, i), point_at(v, i + 2)))
+            i += 4
+        } else if name == "C" {
+            out.segments.push(.Cubic(point_at(v, i), point_at(v, i + 2), point_at(v, i + 4)))
+            i += 6
+        } else {
+            out.segments.push(.Close)
+        }
+    }
+    out
+}
+
+fn test_stops(v: std.json.Value) -> Vec<drawing.GradientStop> {
+    let out: Vec<drawing.GradientStop> = []
+    for i in 0..v.len() {
+        let .Some(s) = v.at_view(i) else { break }
+        let color = drawing.Color { r: number_at(s, 1).to_u8(), g: number_at(s, 2).to_u8(), b: number_at(s, 3).to_u8(), a: number_at(s, 4).to_u8() }
+        out.push(drawing.GradientStop { offset: number_at(s, 0), color })
+    }
+    out
+}
+
+fn test_fill(v: std.json.Value) -> Option<drawing.Fill> {
+    let solid = field(v, "solid")
+    if solid.len() > 0 { return .Some(.Solid(test_color(solid))) }
+    let stops = test_stops(field(v, "stops"))
+    let linear = field(v, "linear")
+    if linear.len() > 0 {
+        return .Some(.Linear { from: drawing.Point.at(number_at(linear, 0), number_at(linear, 1)), to: drawing.Point.at(number_at(linear, 2), number_at(linear, 3)), stops })
+    }
+    let radial = field(v, "radial")
+    if radial.len() > 0 {
+        return .Some(.Radial { center: drawing.Point.at(number_at(radial, 0), number_at(radial, 1)), radius: number_at(radial, 2), stops })
+    }
+    let tile = field(v, "tile")
+    if tile.len() > 0 {
+        let picture = drawing.PictureId { at: (field(v, "picture").as_f64() ?? 0.0).to_u64() }
+        return .Some(.Tile { picture, tile: test_rect(tile), smooth: field(v, "smooth").as_bool() ?? false })
+    }
+    .None
+}
+
+fn test_stroke(v: std.json.Value) -> Option<drawing.Stroke> {
+    let color = field(v, "color")
+    if color.len() == 0 { return .None }
+    let dash: Vec<f64> = []
+    let given = field(v, "dash")
+    for i in 0..given.len() { dash.push(number_at(given, i)) }
+    let (cap, join) = (field(v, "cap").as_str() ?? "", field(v, "join").as_str() ?? "")
+    .Some(drawing.Stroke {
+        color: test_color(color), width: field(v, "width").as_f64() ?? 0.0, dash,
+        cap: if cap == "round" { .Round } else if cap == "square" { .Square } else { .Butt },
+        join: if join == "round" { .Round } else if join == "bevel" { .Bevel } else { .Miter },
+    })
+}
+
+fn test_steps(v: std.json.Value) -> Vec<drawing.Op> {
+    let out: Vec<drawing.Op> = []
+    for i in 0..v.len() {
+        let .Some(s) = v.at_view(i) else { break }
+        let path = field(s, "path")
+        let group = field(s, "group")
+        let shadow = field(s, "shadow")
+        if path.len() > 0 {
+            out.push(.Path(drawing.PathOp {
+                path: test_path(path), fill: test_fill(field(s, "fill")), even_odd: field(s, "evenOdd").as_bool() ?? false, stroke: test_stroke(field(s, "stroke")),
+            }))
+        } else if group.len() > 0 {
+            let t = field(s, "transform")
+            let clip = field(s, "clip")
+            out.push(.Group(drawing.GroupOp {
+                transform: drawing.Transform {
+                    sx: number_at(t, 0), ky: number_at(t, 1), kx: number_at(t, 2), sy: number_at(t, 3), tx: number_at(t, 4), ty: number_at(t, 5),
+                },
+                clip: if clip.len() > 0 { .Some(test_path(clip)) } else { .None },
+                opacity: field(s, "opacity").as_f64() ?? 1.0, ops: test_steps(group),
+            }))
+        } else if shadow.len() > 0 {
+            let offset = field(s, "offset")
+            out.push(.Shadow(drawing.ShadowOp {
+                ops: test_steps(shadow), color: test_color(field(s, "color")), offset: drawing.Point.at(number_at(offset, 0), number_at(offset, 1)),
+                blur: field(s, "blur").as_f64() ?? 0.0,
+            }))
+        } else {
+            let crop = field(s, "crop")
+            out.push(.Picture(drawing.PictureOp {
+                picture: drawing.PictureId { at: (field(s, "picture").as_f64() ?? 0.0).to_u64() }, rect: test_rect(field(s, "rect")),
+                crop: if crop.len() > 0 { .Some(test_rect(crop)) } else { .None }, opacity: field(s, "opacity").as_f64() ?? 1.0,
+            }))
+        }
+    }
+    out
+}
+
+/// How different two pictures are: pixels in a thousand with a color that differs by more than `more`, and the largest difference.
+fn compared(a: drawing.Picture, b: drawing.Picture, more: u8) -> (u64, u64) {
+    if a.width != b.width || a.height != b.height { return (1000, 255) }
+    let (count, largest): (u64, u64) = (0, 0)
+    for i in 0..a.rgba.len() / 4 {
+        let most: u8 = 0
+        // The color of a pixel that can't be seen doesn't matter.
+        let (p, q) = (a.rgba[i * 4 + 3], b.rgba[i * 4 + 3])
+        for c in 0..4 {
+            let (x, y) = if c == 3 { (p, q) } else { (scaled(a.rgba[i * 4 + c].to_u32(), p.to_u32()).to_u8(), scaled(b.rgba[i * 4 + c].to_u32(), q.to_u32()).to_u8()) }
+            most = std.num.max(most, if x > y { x - y } else { y - x })
+        }
+        if most > more { count += 1 }
+        largest = std.num.max(largest, most.to_u64())
+    }
+    (count * 1000 / (a.rgba.len() / 4), largest)
+}
+
+fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 12.0 }
+
+fn drawn_scene(name: str) -> drawing.Picture needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, Error } {
+    let scene = office_fixtures.json("interop/raster/scenes/$name.json")?
+    let pictures = drawing.Pictures.new()
+    for i in 0..(field(scene, "pictures").as_f64() ?? 0.0).to_u64() {
+        pictures.add(drawing.StoredPicture { picture: decode(office_fixtures.bytes("interop/raster/scenes/$name-$i.png")?)? })
+    }
+    let size = field(scene, "size")
+    let page = drawing.Page {
+        width: number_at(size, 0), height: number_at(size, 1), background: test_color(field(scene, "background")), ops: test_steps(field(scene, "steps")),
+    }
+    let area = bounds(page.ops) ?? drawing.Rect {}
+    let wanted = test_rect(field(scene, "bounds"))
+    // Rust has a tighter box for curves, and one that is less so for what is turned.
+    assert near(area.x, wanted.x) && near(area.y, wanted.y) && near(area.x + area.w, wanted.x + wanted.w) && near(area.y + area.h, wanted.y + wanted.h)
+    rasterize(page, pictures, NoFonts {}, Options { scale: field(scene, "scale").as_f64() ?? 1.0, max_side: 2000 })?
+}
+
+test "pages look as in Rust" {
+    provide { std.sys.Host } {
+        // The most pixels in a thousand that may differ by more than 24 of 255.
+        for (name, most) in [
+            ("shapes", 3u64), ("lines", 12), ("gradients", 3), ("pictures", 8), ("groups", 3), ("shadows", 3), ("see-through", 3),
+        ] {
+            let made = drawn_scene(name)?
+            let wanted = decode(office_fixtures.bytes("interop/raster/scenes/$name.png")?)?
+            let (share, _) = compared(made, wanted, 24)
+            assert share <= most
+        }
+    }
+}
+
+test "patterns are the same as in Rust" {
+    provide { std.sys.Host } {
+        let cases = office_fixtures.json("interop/raster/patterns.json")?
+        assert cases.len() > 80
+        for i in 0..cases.len() {
+            let .Some(case) = cases.at_view(i) else { break }
+            let name = field(case, "name").as_str() ?? "?"
+            let pictures = drawing.Pictures.new()
+            let made = pattern_fill(name, drawing.BLACK, drawing.WHITE, mut pictures)
+            let .Some(wanted) = field(case, "bits").as_str() else {
+                assert made is .None
+                continue
+            }
+            let .Some(stored) = pictures.get_view(drawing.PictureId { at: 0 }) else { fail Error { message: "$name has no picture" } }
+            let bits = ""
+            let on: Vec<bool> = []
+            for p in 0..64 {
+                let dark = stored.picture.rgba[p * 4] == 0
+                bits.push(if dark { "#" } else { "." })
+                on.push(dark)
+            }
+            assert bits == wanted
+            assert (closest_pattern(on) ?? "") == (field(case, "closest").as_str() ?? "")
+        }
+    }
+}
+
+test "letters of symbol fonts are the same as in Rust" {
+    provide { std.sys.Host } {
+        let families = office_fixtures.json("interop/raster/symbols.json")?
+        for family in ["Symbol", "Wingdings", "Wingdings 2", "Webdings", " symbol ", "Arial"] {
+            let wanted = std.json.Value.parse(families.get(family)?.as_str() ?? "")?
+            let made: Vec<u32> = []
+            for (from, to) in [(0u32, 0x100u32), (0xf000, 0xf100), (0x100, 0x101), (0xf100, 0xf101), (0x1f600, 0x1f601)] {
+                for c in from..to {
+                    if symbol_to_unicode(family, c) is .Some(u) {
+                        made.push(c)
+                        made.push(u)
+                    }
+                }
+            }
+            assert made.len() == wanted.len()
+            for i in 0..made.len() { assert made[i].to_f64() == number_at(wanted, i) }
+        }
+    }
+}
+
+test "recolored pictures are the same as in Rust" {
+    provide { std.sys.Host } {
+        let picture = decode(office_fixtures.bytes("interop/raster/colors/picture.png")?)?
+        let orange = drawing.Color.rgb(240, 120, 40)
+        for (name, how) in [
+            ("gray", Recolor.Grayscale), ("black-white", Recolor.BlackAndWhite(0.5)), ("duotone", Recolor.Duotone(drawing.Color.rgb(10, 20, 30), orange)),
+            ("washout", Recolor.Luminance { brightness: 0.7, contrast: 0.0 - 0.7 }), ("hard", Recolor.Luminance { brightness: 0.0 - 0.1, contrast: 0.6 }),
+        ] {
+            let made = picture.clone()
+            recolor(mut made, how)
+            let (_, most) = compared(made, decode(office_fixtures.bytes("interop/raster/colors/$name.png")?)?, 0)
+            assert most <= 1
+        }
+        let made = picture.clone()
+        hide_color(mut made, drawing.Color.rgb(120, 100, 220))
+        assert made == decode(office_fixtures.bytes("interop/raster/colors/hidden.png")?)?
+    }
+}
+
+test "files are read as in Rust" {
+    provide { std.sys.Host } {
+        let cases = office_fixtures.json("interop/raster/formats/read.json")?
+        assert cases.len() > 40
+        for i in 0..cases.len() {
+            let .Some(case) = cases.at_view(i) else { break }
+            let name = field(case, "name").as_str() ?? "?"
+            let bytes = office_fixtures.bytes("interop/raster/formats/$name")?
+            let kind = field(case, "type")
+            if picture_type(bytes) is .Some(t) {
+                assert kind.at_view(0) is .Some(x) && (x.as_str() ?? "") == t.extension()
+                assert kind.at_view(1) is .Some(x) && (x.as_str() ?? "") == t.content_type()
+            } else {
+                assert kind.len() == 0
+            }
+            let made = decode(bytes) catch { Error { message } => { fail Error { message: "$name: $message" } } }
+            // Rust can't read a few, which are checked below.
+            let .Some(wanted) = field(case, "pixels").as_str() else { continue }
+            let size = field(case, "size")
+            assert made.width.to_f64() == number_at(size, 0) && made.height.to_f64() == number_at(size, 1)
+            let wanted = std.json.Value.parse(wanted)?
+            let step = std.num.max(made.width * made.height / 40, 1)
+            let most = 0.0
+            for k in 0..wanted.len() { most = std.num.max(most, std.f64.abs(number_at(wanted, k) - made.rgba[(k / 4) * step * 4 + k % 4].to_f64())) }
+            // Colors that were multiplied by alpha stay so in Rust.
+            assert most <= 2.0 || name == "rgba-premultiplied.tiff"
+        }
+        for (name, same, most) in [
+            ("fax-group3", "fax-group4.tiff", 0u64), ("fax-group3-2d", "fax-group4.tiff", 0), ("fax-tiff_ccitt", "fax-group4.tiff", 0), ("palette", "palette.png", 0),
+            ("palette4", "palette4.png", 0), ("rgba-premultiplied", "rgba-premultiplied.png", 2),
+        ] {
+            let made = decode(office_fixtures.bytes("interop/raster/formats/$name.tiff")?)?
+            let (_, differ) = compared(made, decode(office_fixtures.bytes("interop/raster/formats/$same")?)?, 0)
+            assert differ <= most
+        }
+    }
+}

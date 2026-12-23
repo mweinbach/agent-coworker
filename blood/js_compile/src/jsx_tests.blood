@@ -1,0 +1,233 @@
+namespace js_compile
+
+priv fn render_ui_json(source: str) -> Result<str, str> {
+    let prog = try { compile_ui(source, true)? } catch {
+        CompileError { message } => return .Err(message)
+    }
+    let harness = """
+        const __Frag = "__Frag";
+        const __isRenderable = (v) => v !== null && v !== undefined && typeof v !== "boolean";
+        const __h = (type, props, ...children) => {
+            if (typeof type === "function") return type(Object.assign({}, props || {}, { children }));
+            return { type, props: props || null, children };
+        };
+        const useState = (init) => [typeof init === "function" ? init() : init, () => {}];
+        const React = { createElement: __h, Fragment: __Frag, useState };
+        ${prog.code}
+        return __CoworkGenUi({ dark: false, theme: { accent: "#00f", border: "#ccc" }, width: 720 });
+    """
+    eval_js_json(harness)
+}
+
+test "insert_jsx_semicolons handles escaped multibyte UTF-8" {
+    let src = "const a = \"\\é\"\nconst b = \"C:\\資料\"\nconst c = '\\é'\nconst d = `\\é`\n<Text>{a}{b}{c}{d}</Text>"
+    let normalized = insert_jsx_semicolons(src)
+    assert normalized.contains("\"\\é\"")
+    assert normalized.contains("\"C:\\資料\"")
+    assert normalized.contains("'\\é'")
+    assert normalized.contains("`\\é`;")
+    let p1 = compile_ui(src, true)?
+    assert p1.complete && p1.source_hash.len() == 64
+    let p2 = compile_ui(src, false)?
+    assert !p2.complete
+    assert insert_jsx_semicolons("const s = \"\\") == "const s = \"\\"
+    assert insert_jsx_semicolons("`\\") == "`\\"
+}
+
+test "comments and regexes before JSX do not break semicolon-free code" {
+    let cases: Vec<str> = [
+        "const a = 1 // one\n<Text>{a}</Text>",
+        "const a = 1\n// the card\n<Text>{a}</Text>",
+        "const a = 1\n/* the\n card */\n<Text>{a}</Text>",
+        "const a = 1 // it's fine\n// <b>really</b>\n<Text>{a}</Text>",
+        "const s = \"it's\".replace(/'/g, '')\n<Text>{s}</Text>",
+        "const s = 'a/b'.split(/[/\"]/)\n<Text>{s.length / 2}</Text>",
+        "const s = 'x'.replace(/\\//g, '-') // slash\n<Text>{s}</Text>",
+        "const half = (4 + 2) / 2 / 1\n<Text>{half}</Text>",
+    ]
+    for i in 0..cases.len() {
+        let _ = compile_ui(cases[i], true)?
+    }
+    assert insert_jsx_semicolons("const a = 1 // one\n<Text />") == "const a = 1 ;// one\n<Text />"
+}
+
+test "HTML form and table tags may be root after semicolon-free code" {
+    let tags: Vec<str> = ["select", "table", "textarea", "pre", "blockquote", "dl", "figure"]
+    for i in 0..tags.len() {
+        let tag = tags[i]
+        let _ = compile_ui("const a = 1\n<${tag}>{a}</${tag}>", true)?
+    }
+}
+
+test "React imports are dropped and other imports name the module" {
+    let ok_cases: Vec<str> = [
+        "import React from 'react'\nconst [n] = React.useState(1)\n<Text>{n}</Text>",
+        "import { useState } from \"react\";\nconst [n] = useState(1);\n<Text>{n}</Text>",
+        "import R, { useState as useS, type FC } from 'react'\nconst [n] = useS(1)\n<Text>{n}</Text>",
+        "import * as R from 'react'\n<Text>ok</Text>",
+    ]
+    for i in 0..ok_cases.len() {
+        let p = compile_ui(ok_cases[i], true)?
+        assert !p.code.contains("import")
+    }
+    let renamed = compile_ui("import R, { useState as useS } from 'react'\nconst [n] = useS(5)\n<Text>{n}</Text>", true)?
+    assert renamed.code.contains("const R = React") && renamed.code.contains("useS = React.useState")
+
+    let err_msg_got = try { let _ = compile_ui("import { Bar } from 'recharts'\n<Bar />", true)?; "" } catch { CompileError { message } => message }
+    assert err_msg_got.contains("imports") && err_msg_got.contains("recharts")
+}
+
+test "regexes that can backtrack forever are refused" {
+    let bad: Vec<str> = ["(a+)+$", "^(\\w+\\s*)*$", "(?:[a-z]+)*x", "((\\d+)?)+", "(?<n>.*)+", "(a{2,})+"]
+    for i in 0..bad.len() { assert regex_may_backtrack_forever(bad[i]) }
+    let fine: Vec<str> = [
+        "\\B(?=(\\d{3})+(?!\\d))",
+        "(?:,\\d+)*",
+        "([a-z]+\\.)+",
+        "\\s+",
+        "^[^@]+@[^@]+$",
+        "(a|b)+",
+        "(\\*\\*[^*]+\\*\\*|`[^`]+`)",
+        "[(a+)+]*",
+    ]
+    for i in 0..fine.len() { assert !regex_may_backtrack_forever(fine[i]) }
+    let err = try { let _ = compile_ui("const ok = /(a+)+$/.test('aaa')\n<Text>{ok}</Text>", true)?; "" } catch { CompileError { message } => message }
+    assert err.contains("run forever")
+}
+
+test "unfinished lists and code samples stream what has arrived" {
+    let c1 = repair_streaming_source("<Card>\n<Table columns={['A','B']} rows={[['a', 1], ['b', 2], ['c'")
+    assert c1[0] == "<Card>\n<Table columns={['A','B']} rows={[['a', 1], ['b', 2]]} /></Card>"
+    let c2 = repair_streaming_source("<Table rows={[{ a: 1 }, { a: 2 }]} caption=\"To")
+    assert c2[0] == "<Table rows={[{ a: 1 }, { a: 2 }]} />"
+    let c3 = repair_streaming_source("<Timeline items={[{ title: 'x' }, { title:")
+    assert c3[0] == "<Timeline items={[{ title: 'x' }]} />"
+    let c4 = repair_streaming_source("<CodeBlock language=\"js\" code={`let a = 1;\nlet b = \\")
+    assert c4[0] == "<CodeBlock language=\"js\" code={`let a = 1;\nlet b = `} />"
+
+    let wait_cases: Vec<str> = [
+        "<Card>\n<Table rows={[['a', 1], ['b'",
+        "<Card>\n<Table columns={['A','B'",
+        "<Card>\n<Chart type=\"bar\" labels={['a', 'b'",
+    ]
+    for i in 0..wait_cases.len() {
+        assert repair_streaming_source(wait_cases[i])[0] == "<Card>\n</Card>"
+    }
+    assert repair_streaming_source("<Card><Table rows={[{ a: 1 }]} /><Badge tone={")[0] == "<Card><Table rows={[{ a: 1 }]} /></Card>"
+}
+
+test "repair_streaming_source does not synthesize empty calls mid-argument" {
+    let partials: Vec<str> = [
+        "const tiers = { a: 1 }\nconst [tier, setTier] = useState('20-Core Laptop",
+        "const tiers = { a: 1 }\nconst [tier, setTier] = useState(`20-Core",
+        "const tiers = { a: 1 }\nconst [tier, setTier] = useState(",
+        "const tiers = { a: 1 }\nconst [tier, setTier] = useState( // pending",
+        "const tiers = { a: 1 }\nconst [tier, setTier] = useState('a', ",
+        "const [tier, setTier] = useState('20-Core Laptop",
+    ]
+    for i in 0..partials.len() {
+        let cands = repair_streaming_source(partials[i])
+        for j in 0..cands.len() {
+            assert !cands[j].contains("useState()")
+            assert !cands[j].contains("useState('a', )")
+        }
+    }
+    let with_prior = "const [a, setA] = useState(false)\n<Checkbox checked={a} />\nconst [b, setB] = useState('open"
+    let cands = repair_streaming_source(with_prior)
+    let found = false
+    for i in 0..cands.len() {
+        if cands[i].contains("<Checkbox checked={a} />") && !cands[i].contains("useState()") { found = true }
+    }
+    assert found
+    let _ = compile_ui("const [x, setX] = useState()\n<Text>{x}</Text>", true)?
+}
+
+test "JSX compiler lowers elements, fragments, spreads, entities, TSX generics, and runs in psychoscript" {
+    let src = """
+        const extra = { "data-k": 7, disabled: false };
+        const id = <T,>(x: T): T => x;
+        enum Tone { Ok = "ok" }
+        const [n] = useState<number>(id(10));
+        const ok = 1 < 2 && 3 > 1;
+        function Card(p) { return { card: p.title, body: p.children }; }
+        const UI = { Tag: (p) => ({ tag: p.label, rest: p }) };
+        <Card title="A &amp; B &#39;C&#39;">
+          {/* ignored comment */}
+          <>
+            <div class="box" data-id="1" active {...extra}>
+              Hello
+              world {n * 2} {ok ? Tone.Ok : "no"}
+            </div>
+            <UI.Tag label="hi" />
+            <svg viewBox="0 0 10 10"><circle cx={5} /></svg>
+          </>
+        </Card>
+    """
+    let out = unwrap_ok(render_ui_json(src))
+    assert out.contains(r#""card":"A & B 'C'""#)
+    assert out.contains(r#""class":"box""#)
+    assert out.contains(r#""data-id":"1""#)
+    assert out.contains(r#""data-k":7"#)
+    assert out.contains(r#""disabled":false"#)
+    assert out.contains(r#""Hello world ""#)
+    assert out.contains(r#""ok""#)
+    assert out.contains(r#""type":"svg""#)
+    assert out.contains(r#""type":"circle""#)
+
+    // export default function App()
+    let def_src = """
+        export default function App() {
+          const [n] = useState<number>(7);
+          return <span id="v">{n}</span>;
+        }
+    """
+    assert unwrap_ok(render_ui_json(def_src)) == r#"{"type":"span","props":{"id":"v"},"children":[7]}"#
+
+    // Standalone uppercase function App()
+    let fn_src = "function App() { return <b>{42}</b>; }"
+    assert unwrap_ok(render_ui_json(fn_src)) == r#"{"type":"b","props":null,"children":[42]}"#
+
+    // Top-level return
+    let ret_src = "const [n] = useState(3); return <p>{n}</p>"
+    assert unwrap_ok(render_ui_json(ret_src)) == r#"{"type":"p","props":null,"children":[3]}"#
+}
+
+test "JSX compiler rejects invalid syntax, namespaces, disallowed statements, and oversized blocks" {
+    let bad: Vec<str> = [
+        "   ",
+        "import fs from 'fs'\n<div>x</div>",
+        "export * from 'fs'",
+        "export { x } from 'react'",
+        "const m = import('fs')\n<div>x</div>",
+        "debugger\n<div>x</div>",
+        "with (x) {}\n<div>x</div>",
+        "<div></span>",
+        "<div>",
+        "<svg:path />",
+        "<div xml:lang=\"en\" />",
+        "export default 1;\nexport default 2;",
+        "} evil(); {",
+    ]
+    for i in 0..bad.len() {
+        let failed = try { let _ = compile_ui(bad[i], true)?; false } catch { CompileError { .. } => true }
+        assert failed
+    }
+
+    let huge = ""
+    for _ in 0..32769 { huge.push("a") }
+    let too_big = try { let _ = compile_ui(huge, true)?; false } catch { CompileError { .. } => true }
+    assert too_big
+
+    // Streaming prefixes compile cleanly with complete = false.
+    let partials: Vec<str> = [
+        r#"<Card title="Note"><Stack><Text>Don't forget"#,
+        r#"<Card title="Note"><Text>Hello</Text><Button onClick={() => setN("#,
+        r#"<Card title="Note"><Text>Value: {1 + "#,
+        r#"<Card title="Note"><Text>Hi</Te"#,
+        "export default function App() {\n  const [n, setN] = useState<number>(7)\n  return (\n    <Card title=\"Bagels\">\n      <Stat label=\"Flour\" value={n * 75} />\n      <Stepper val",
+    ]
+    for i in 0..partials.len() {
+        let p = compile_ui(partials[i], false)?
+        assert !p.complete && p.code.contains("function __CoworkGenUi")
+    }
+}

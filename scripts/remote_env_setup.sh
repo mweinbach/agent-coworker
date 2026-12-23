@@ -126,6 +126,14 @@ install_blood() {
 
   sync_blood_skill
 
+  if [ -e "$REPO_ROOT/.git" ] && [ -f "$REPO_ROOT/.gitmodules" ] && \
+     [ ! -f "$REPO_ROOT/blood/vendor/psychoscript/blood/psychoscript/deps.sh" ]; then
+    git -C "$REPO_ROOT" submodule update --init blood/vendor/psychoscript
+  fi
+  if [ -f "$REPO_ROOT/blood/vendor/psychoscript/blood/psychoscript/deps.sh" ]; then
+    (cd "$REPO_ROOT/blood" && bash vendor/psychoscript/blood/psychoscript/deps.sh)
+  fi
+
   "$BLOOD_ROOT/bin/blood" --version
 }
 

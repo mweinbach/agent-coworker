@@ -634,20 +634,25 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          submodules: true
 
       - name: Setup Blood
         uses: ./.github/actions/setup-blood
         with:
           host: ${{ matrix.host }}
 
+      - name: Stage vendored Blood dependencies
+        run: bash vendor/psychoscript/blood/psychoscript/deps.sh
+
       - name: Check
         run: blood check --all-errors
 
       - name: Lint
-        run: blood lint
+        run: blood lint wire/ protocol/ protocol_schema/ js_compile/
 
       - name: Test
-        run: blood test --all-reaching
+        run: blood test --all-reaching wire/ protocol/ protocol_schema/ js_compile/
 
       - name: Protocol schema is up to date
         run: |

@@ -1,0 +1,1434 @@
+/// Replacement for `crates/cowork-js-vm/src/transpile.rs`.
+///
+/// Reuses `psychoscript`'s own erasable TypeScript stripper and parser (unmodified in
+/// `blood/vendor/psychoscript`) after lowering enums, parameter properties, and runtime namespaces
+/// via [[desugar_ts]]. Adds import rejection, `meta`/`default` export checks, syntax checks for
+/// features `psychoscript` 0.10.3 does not support, and ES-module lowering to `__cowork_module`.
+namespace js_compile
+
+/// Name of the async function [[compile_code_mode_function]] wraps a `codeMode` body in.
+pub const CODE_MODE_ENTRY_FUNCTION: str = "__cowork_main"
+
+/// Name of the async function wrapping lowered ES modules for `psychoscript` execution.
+pub const MODULE_ENTRY_FUNCTION: str = "__cowork_module"
+
+pub const WORKFLOW_IMPORT_DENY_MESSAGE: str = "imports are not available in workflow scripts; everything you need is the argument to the default export"
+
+pub const ISOLATED_IMPORT_DENY_MESSAGE: str = "imports are not available in isolated scripts"
+
+priv struct ExportBinding {
+    exported: str,
+    local: str,
+}
+
+priv struct MaskedSpan {
+    start: u64,
+    end: u64,
+    restore: str,
+}
+
+/// Strips TypeScript syntax (including enums, parameter properties, and runtime namespaces) while
+/// preserving ES module `import` and `export` declarations.
+pub fn strip_typescript(source: str, filename: str) -> str fails { CompileIssues } {
+    let _ = filename
+    let desugared = try { desugar_ts(source)? } catch {
+        CompileError { message } => fail CompileIssues {
+            issues: [CompileIssue { path: "script", message: "script failed to transpile: $message" }],
+        }
+    }
+    let toks = tokenize(desugared)
+    let end = if toks.len() > 0 { toks.len() - 1 } else { 0 }
+    let mask_edits: Vec<Edit> = []
+    let restores: Vec<MaskedSpan> = []
+    let has_export_default_expr = false
+    let unesc = unescape_js_unicode_escapes(desugared)
+    let def_ident = fresh_ident("__cw_ed", desugared, unesc)
+    let def_counter: u64 = 0
+
+    let i: u64 = 0
+    while i < end {
+        let t = toks[i]
+        if t.kind == TK_SEMI { i += 1; continue }
+        if tok_is(desugared, t, "import") && i + 1 < end && toks[i + 1].kind != TK_LPAREN && toks[i + 1].kind != TK_DOT {
+            let next = skip_export_or_import_clause(toks, i, end)
+            let span_end = toks[next - 1].end
+            if tok_is(desugared, toks[i + 1], "type") && i + 2 < next && (toks[i + 2].kind == TK_LBRACE || toks[i + 2].kind == TK_STAR || (toks[i + 2].kind == TK_IDENT && i + 3 < next && tok_is(desugared, toks[i + 3], "from"))) {
+                mask_edits.push(Edit { start: t.start, end: span_end, text: blank_span(desugared, t.start, span_end) })
+            } else {
+                let kept = filter_import_type_specifiers(desugared, toks, i, next)
+                mask_edits.push(Edit { start: t.start, end: span_end, text: blank_span(desugared, t.start, span_end) })
+                if kept != "" {
+                    restores.push(MaskedSpan { start: t.start, end: span_end, restore: pad_newlines(desugared, t.start, span_end, kept) })
+                }
+            }
+            i = next
+            continue
+        }
+        if tok_is(desugared, t, "export") && i + 1 < end {
+            let n1 = toks[i + 1]
+            if is_type_only_export(desugared, toks, i, end) {
+                let next = skip_type_only_export(desugared, toks, i, end)
+                let span_end = toks[next - 1].end
+                mask_edits.push(Edit { start: t.start, end: span_end, text: blank_span(desugared, t.start, span_end) })
+                i = next
+                continue
+            }
+            if n1.kind == TK_LBRACE || n1.kind == TK_STAR {
+                let next = skip_export_or_import_clause(toks, i, end)
+                let span_end = toks[next - 1].end
+                let kept = if n1.kind == TK_LBRACE {
+                    filter_export_type_specifiers(desugared, toks, i, next)
+                } else {
+                    desugared[t.start..span_end].clone()
+                }
+                mask_edits.push(Edit { start: t.start, end: span_end, text: blank_span(desugared, t.start, span_end) })
+                if kept != "" {
+                    restores.push(MaskedSpan { start: t.start, end: span_end, restore: pad_newlines(desugared, t.start, span_end, kept) })
+                }
+                i = next
+                continue
+            }
+            if tok_is(desugared, n1, "default") && i + 2 < end {
+                let n2 = toks[i + 2]
+                let is_named_fn = (tok_is(desugared, n2, "function") && i + 3 < end && toks[i + 3].kind == TK_IDENT)
+                    || (tok_is(desugared, n2, "function") && i + 4 < end && toks[i + 3].kind == TK_STAR && toks[i + 4].kind == TK_IDENT)
+                    || (tok_is(desugared, n2, "async") && i + 4 < end && tok_is(desugared, toks[i + 3], "function") && toks[i + 4].kind == TK_IDENT)
+                    || (tok_is(desugared, n2, "class") && i + 3 < end && toks[i + 3].kind == TK_IDENT)
+                let is_iface = tok_is(desugared, n2, "interface") && i + 3 < end && toks[i + 3].kind == TK_IDENT
+                if is_iface {
+                    let next = skip_interface(toks, i + 2, end)
+                    let span_end = toks[next - 1].end
+                    mask_edits.push(Edit { start: t.start, end: span_end, text: blank_span(desugared, t.start, span_end) })
+                    i = next
+                    continue
+                }
+                if is_named_fn {
+                    mask_edits.push(Edit { start: t.start, end: n1.end, text: blank_span(desugared, t.start, n1.end) })
+                    restores.push(MaskedSpan { start: t.start, end: n1.end, restore: desugared[t.start..n1.end].clone() })
+                    i += 2
+                    continue
+                }
+                // Anonymous `export default function() {}` or `export default expr`: wrap in `const __cw_ed = ` so ps parses it.
+                let placeholder = "const ${def_ident}_${def_counter} ="
+                def_counter += 1
+                has_export_default_expr = true
+                mask_edits.push(Edit { start: t.start, end: n1.end, text: placeholder.clone() })
+                restores.push(MaskedSpan { start: 0, end: 0, restore: placeholder })
+                i += 2
+                continue
+            }
+            // `export const/let/var/function/async/class/abstract`
+            if tok_is(desugared, n1, "const") || tok_is(desugared, n1, "let") || tok_is(desugared, n1, "var")
+                || tok_is(desugared, n1, "function") || tok_is(desugared, n1, "async")
+                || tok_is(desugared, n1, "class") || tok_is(desugared, n1, "abstract") {
+                mask_edits.push(Edit { start: t.start, end: t.end, text: blank_span(desugared, t.start, t.end) })
+                restores.push(MaskedSpan { start: t.start, end: t.end, restore: "export" })
+                i += 1
+                continue
+            }
+        }
+        i = advance_top_level_stmt(desugared, toks, i, end)
+    }
+
+    let masked = apply_edits(desugared, mask_edits)
+    let stripped = try { ps_strip_plain_ts(masked)? } catch {
+        CompileError { message } => fail CompileIssues {
+            issues: [CompileIssue { path: "script", message: "script failed to parse: $message" }],
+        }
+    }
+    if restores.len() == 0 { return stripped }
+
+    if !has_export_default_expr {
+        let rev_edits: Vec<Edit> = [Edit { start: r.start, end: r.end, text: r.restore.clone() } for r in restores]
+        return apply_edits(stripped, rev_edits)
+    }
+    // When `export default` placeholders changed string length, restore via exact-length replacement
+    // for same-length spans adjusted by cumulative delta.
+    let out = stripped
+    let delta: i64 = 0
+    let mi: u64 = 0
+    for ri in 0..restores.len() {
+        let r = restores[ri]
+        // Advance `mi` to matching mask edit that changed length.
+        while mi < mask_edits.len() {
+            let me = mask_edits[mi]
+            if r.start == 0 && r.end == 0 && me.text == r.restore {
+                let adj = (me.start.to_i64() + delta).to_u64()
+                let plen = me.text.len()
+                if adj + plen <= out.len() && out[adj..adj + plen] == me.text {
+                    let repl = pad_newlines(desugared, me.start, me.end, "export default")
+                    out = out[0..adj].clone().concat(repl).concat(out[adj + plen..out.len()])
+                    delta += repl.len().to_i64() - (me.end - me.start).to_i64()
+                }
+                mi += 1
+                break
+            }
+            if r.start == me.start && r.end == me.end {
+                let adj = (r.start.to_i64() + delta).to_u64()
+                let slen = me.end - me.start
+                if adj + slen <= out.len() {
+                    out = out[0..adj].clone().concat(r.restore).concat(out[adj + slen..out.len()])
+                    delta += r.restore.len().to_i64() - slen.to_i64()
+                }
+                mi += 1
+                break
+            }
+            delta += me.text.len().to_i64() - (me.end - me.start).to_i64()
+            mi += 1
+        }
+    }
+    out
+}
+
+/// Wraps a `codeMode` async function body in `async function __cowork_main(tools)`, rejects
+/// imports and wrapper breakout, lowers enums/parameter properties/namespaces, and strips types.
+pub fn compile_code_mode_function(code: str) -> str fails { CompileError } {
+    let wrapped = "async function ${CODE_MODE_ENTRY_FUNCTION}(tools: any): Promise<any> { \"use strict\";\n${code}\n}"
+    let raw_toks = tokenize(wrapped)
+    let raw_end = if raw_toks.len() > 0 { raw_toks.len() - 1 } else { 0 }
+    // Check wrapper breakout and forbidden import statements before stripping.
+    let body_brace = find_first_tok(raw_toks, 0, raw_end, TK_LBRACE)
+    let after_fn = skip_balanced_tok(raw_toks, body_brace)
+    if after_fn == 0 || after_fn > raw_end || raw_toks[after_fn - 1].kind != TK_RBRACE {
+        fail CompileError { message: "code mode syntax error: unterminated function body" }
+    }
+    if after_fn < raw_end {
+        let k = after_fn
+        while k < raw_end {
+            if is_static_import_or_reexport_all(wrapped, raw_toks, k, raw_end) {
+                fail CompileError { message: "imports are not available in code mode" }
+            }
+            k += 1
+        }
+        fail CompileError { message: "code mode body may not break out of its async function wrapper" }
+    }
+    // Also reject static `import` statements inside the body.
+    let imports = collect_static_imports(wrapped, raw_toks, body_brace + 1, after_fn - 1)
+    if imports.len() > 0 {
+        fail CompileError { message: "imports are not available in code mode" }
+    }
+
+    let desugared = try { desugar_ts(wrapped)? } catch {
+        CompileError { message } => fail CompileError { message: "code mode transform error: $message" }
+    }
+    let stripped = try { ps_strip_plain_ts(desugared)? } catch {
+        CompileError { message } => {
+            if contains_ascii_ci(message, "import") {
+                fail CompileError { message: "imports are not available in code mode: $message" }
+            }
+            fail CompileError { message: "code mode syntax error: $message" }
+        }
+    }
+    // Verify stripped output is still a single `async function` declaration.
+    let stoks = tokenize(stripped)
+    let send = if stoks.len() > 0 { stoks.len() - 1 } else { 0 }
+    let sbrace = find_first_tok(stoks, 0, send, TK_LBRACE)
+    let safter = skip_balanced_tok(stoks, sbrace)
+    if safter != send || !tok_is(stripped, stoks[0], "async") || send < 2 || !tok_is(stripped, stoks[1], "function") {
+        fail CompileError { message: "code mode body may not break out of its async function wrapper" }
+    }
+    stripped
+}
+
+/// Compiles and validates a workflow TypeScript module, matching `cowork_js_vm::compile_workflow_source`.
+pub fn compile_workflow_source(source: str) -> WorkflowCompileResult {
+    let trimmed = source.trim()
+    if trimmed == "" {
+        return WorkflowCompileResult.Err {
+            issues: [CompileIssue { path: "script", message: "script is empty" }],
+        }
+    }
+
+    let desugared = try { desugar_ts(trimmed)? } catch {
+        CompileError { message } => return WorkflowCompileResult.Err {
+            issues: [CompileIssue { path: "script", message: "script failed to transpile: $message" }],
+        }
+    }
+
+    let toks = tokenize(desugared)
+    let end = if toks.len() > 0 { toks.len() - 1 } else { 0 }
+    let found_imports = collect_all_imports(desugared, toks, 0, end)
+
+    let unesc = unescape_js_unicode_escapes(desugared)
+    let default_ident = fresh_ident("__cowork_default", desugared, unesc)
+    let exports: Vec<ExportBinding> = []
+    let edits: Vec<Edit> = []
+    let export_err = collect_and_rewrite_exports(desugared, toks, 0, end, default_ident, mut exports, mut edits)
+
+    let has_meta = false
+    let has_default = false
+    for ei in 0..exports.len() {
+        if exports[ei].exported == "meta" { has_meta = true }
+        if exports[ei].exported == "default" { has_default = true }
+    }
+
+    let issues: Vec<CompileIssue> = []
+    if found_imports.len() > 0 {
+        issues.push(CompileIssue {
+            path: "imports",
+            message: "workflow scripts may not import anything (found: ${std.text.join(found_imports, ", ")}). Everything you need is provided as the argument to the default export.",
+        })
+    }
+    if !has_meta {
+        issues.push(CompileIssue {
+            path: "exports.meta",
+            message: "script must `export const meta = { name, description, phases }` as a pure literal",
+        })
+    }
+    if !has_default {
+        issues.push(CompileIssue {
+            path: "exports.default",
+            message: "script must `export default async function run({ agent, parallel, pipeline, phase, log, args, budget }) { ... }`",
+        })
+    }
+    if issues.len() > 0 {
+        return WorkflowCompileResult.Err { issues }
+    }
+    if export_err is .Some(msg) {
+        return WorkflowCompileResult.Err {
+            issues: [CompileIssue { path: "script", message: msg }],
+        }
+    }
+
+    let leading_lines = count_leading_newlines(source)
+    let no_exports_ts = apply_edits(desugared, edits)
+    let stripped = try { ps_strip_plain_ts(no_exports_ts)? } catch {
+        CompileError { message } => {
+            let early = pre_parse_private_member_issues(no_exports_ts, leading_lines)
+            if early.len() > 0 && contains_ascii_ci(message, "invalid token") {
+                return WorkflowCompileResult.Err { issues: early }
+            }
+            return WorkflowCompileResult.Err {
+                issues: [CompileIssue { path: "script", message: "script failed to parse: $message" }],
+            }
+        }
+    }
+
+    let syntax_issues = unsupported_syntax_issues(stripped, leading_lines)
+    if syntax_issues.len() > 0 {
+        return WorkflowCompileResult.Err { issues: syntax_issues }
+    }
+
+    let create_ident = fresh_ident("__cowork_create", stripped, unescape_js_unicode_escapes(stripped))
+    let ns_ident = fresh_ident("__cowork_ns", stripped, unescape_js_unicode_escapes(stripped))
+    let js = wrap_module_body(stripped, exports, create_ident, ns_ident)
+    let source_hash = sha256_hex(trimmed)
+    WorkflowCompileResult.Ok { js, source_hash }
+}
+
+/// Lowers ES module `export` syntax in already-transpiled JavaScript into
+/// `const __cowork_module = ((__cowork_create) => async function __cowork_module() { ... })(Object.create);`.
+pub fn lower_es_module_to_function(js: str, import_deny_message: str) -> str fails { CompileError } {
+    lower_or_validate_module(js, import_deny_message, false)?
+}
+
+/// Validates workflow JavaScript and lowers top-level `export` syntax into `__cowork_module`,
+/// accepting an already-lowered wrapper without double-wrapping while rejecting imports and breakout.
+pub fn prepare_workflow_module_js(js: str) -> str fails { CompileError } {
+    lower_or_validate_module(js, WORKFLOW_IMPORT_DENY_MESSAGE, true)?
+}
+
+priv fn lower_or_validate_module(js: str, import_deny_message: str, allow_prebuilt: bool) -> str fails { CompileError } {
+    let toks = tokenize(js)
+    let end = if toks.len() > 0 { toks.len() - 1 } else { 0 }
+    let found_imports = collect_all_imports(js, toks, 0, end)
+    if found_imports.len() > 0 {
+        fail CompileError { message: "${import_deny_message} (${std.text.join(found_imports, ", ")})" }
+    }
+    if allow_prebuilt && is_prebuilt_module_wrapper(js, toks, end) {
+        let _ = try { ps_strip_plain_ts(js)? } catch {
+            CompileError { message } => fail CompileError { message: "script failed to parse: $message" }
+        }
+        return js.clone()
+    }
+    let unesc = unescape_js_unicode_escapes(js)
+    let create_ident = fresh_ident("__cowork_create", js, unesc)
+    let ns_ident = fresh_ident("__cowork_ns", js, unesc)
+    let default_ident = fresh_ident("__cowork_default", js, unesc)
+    let exports: Vec<ExportBinding> = []
+    let edits: Vec<Edit> = []
+    if collect_and_rewrite_exports(js, toks, 0, end, default_ident, mut exports, mut edits) is .Some(msg) {
+        fail CompileError { message: msg }
+    }
+    let rewritten = apply_edits(js, edits)
+    // Verify valid JS syntax using psychoscript's parser.
+    let _ = try { ps_strip_plain_ts(rewritten)? } catch {
+        CompileError { message } => fail CompileError { message: "script failed to parse: $message" }
+    }
+    wrap_module_body(rewritten, exports, create_ident, ns_ident)
+}
+
+priv fn wrap_module_body(
+    rewritten: str,
+    exports: Vec<ExportBinding>,
+    create_ident: str,
+    ns_ident: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(rewritten.len() + exports.len() * 48 + 160)
+    out.push_str("const ")
+    out.push_str(MODULE_ENTRY_FUNCTION)
+    out.push_str(" = ((")
+    out.push_str(create_ident)
+    out.push_str(") => async function ")
+    out.push_str(MODULE_ENTRY_FUNCTION)
+    out.push_str("() {\n\"use strict\";\n")
+    out.push_str(rewritten)
+    out.push_str("\nconst ")
+    out.push_str(ns_ident)
+    out.push_str(" = ")
+    out.push_str(create_ident)
+    out.push_str("(null);\n")
+    for i in 0..exports.len() {
+        out.push_str(ns_ident)
+        out.push_str("[")
+        out.push_str(js_quote(exports[i].exported))
+        out.push_str("] = ")
+        out.push_str(exports[i].local)
+        out.push_str(";\n")
+    }
+    out.push_str("return ")
+    out.push_str(ns_ident)
+    out.push_str(";\n})(Object.create);\n")
+    out.to_str() catch { std.Malformed { .. } => rewritten.clone() }
+}
+
+/// Checks whether `toks[0..end]` is exactly the trusted single-statement module wrapper
+/// `async function __cowork_module() { ... }` or
+/// `const __cowork_module = ((c) => async function __cowork_module() { ... })(Object.create);`.
+priv fn is_prebuilt_module_wrapper(js: str, toks: Vec<Tok>, end: u64) -> bool {
+    let lim = end
+    while lim > 0 && toks[lim - 1].kind == TK_SEMI { lim -= 1 }
+    if lim < 5 { return false }
+    // Form 1: `async function __cowork_module() { ... }`
+    if tok_is(js, toks[0], "async") && tok_is(js, toks[1], "function")
+        && tok_is(js, toks[2], MODULE_ENTRY_FUNCTION)
+        && toks[3].kind == TK_LPAREN && toks[4].kind == TK_RPAREN
+        && lim >= 7 && toks[5].kind == TK_LBRACE {
+        return skip_balanced_tok(toks, 5) == lim
+    }
+    // Form 2: `const __cowork_module = ((c) => async function __cowork_module() { ... })(Object.create)`
+    if lim < 18 { return false }
+    if !tok_is(js, toks[0], "const") || !tok_is(js, toks[1], MODULE_ENTRY_FUNCTION) || toks[2].kind != TK_EQ {
+        return false
+    }
+    if toks[3].kind != TK_LPAREN { return false }
+    let i: u64 = 4
+    // Allow extra wrapping parens only around the arrow `( (c) => ... )`.
+    if toks[i].kind != TK_LPAREN || toks[i + 1].kind != TK_IDENT || toks[i + 2].kind != TK_RPAREN || toks[i + 3].kind != TK_ARROW {
+        return false
+    }
+    let f = i + 4
+    if f + 5 >= lim { return false }
+    if !tok_is(js, toks[f], "async") || !tok_is(js, toks[f + 1], "function")
+        || !tok_is(js, toks[f + 2], MODULE_ENTRY_FUNCTION)
+        || toks[f + 3].kind != TK_LPAREN || toks[f + 4].kind != TK_RPAREN
+        || toks[f + 5].kind != TK_LBRACE {
+        return false
+    }
+    let after_body = skip_balanced_tok(toks, f + 5)
+    if after_body + 5 >= lim { return false }
+    if toks[after_body].kind != TK_RPAREN { return false }
+    let call_lp = after_body + 1
+    if call_lp + 4 != lim - 1 { return false }
+    toks[call_lp].kind == TK_LPAREN
+        && tok_is(js, toks[call_lp + 1], "Object")
+        && toks[call_lp + 2].kind == TK_DOT
+        && tok_is(js, toks[call_lp + 3], "create")
+        && toks[call_lp + 4].kind == TK_RPAREN
+}
+
+// ---------------------------------------------------------------------------
+// Unsupported-syntax analysis for `psychoscript` 0.10.3
+// ---------------------------------------------------------------------------
+
+priv const BIND_OTHER: u8 = 0
+priv const BIND_FUNC: u8 = 1
+priv const BIND_MUTATED: u8 = 2
+
+priv struct Scope {
+    bindings: Map<str, u8>,
+}
+
+priv struct Finding {
+    start: u64,
+    message: str,
+}
+
+priv fn pre_parse_private_member_issues(source: str, leading_lines: u64) -> Vec<CompileIssue> {
+    let toks = tokenize(source)
+    let end = if toks.len() > 0 { toks.len() - 1 } else { 0 }
+    let depth: i64 = 0
+    let i: u64 = 0
+    while i < end {
+        let t = toks[i]
+        let k = t.kind
+        if depth == 0 && tok_is(source, t, "declare") && i + 1 < end && !toks[i + 1].had_newline {
+            let next = skip_ambient(source, toks, i + 1, end)
+            i = if next > i { next } else { i + 1 }
+            continue
+        }
+        if k == TK_LBRACE || k == TK_LPAREN || k == TK_LBRACKET {
+            depth += 1
+        } else if (k == TK_RBRACE || k == TK_RPAREN || k == TK_RBRACKET) && depth > 0 {
+            depth -= 1
+        } else if k == TK_PRIVATE {
+            let line = leading_lines + line_of(source, t.start)
+            return [CompileIssue {
+                path: "script",
+                message: "line ${line}: private class members (#name) are not supported; use a regular property",
+            }]
+        }
+        i += 1
+    }
+    []
+}
+
+/// Reports syntax and globals that `psychoscript` 0.10.3 rejects only at runtime (or silently runs
+/// without disposing, for `using` / `await using`), one issue per kind at its first line.
+///
+/// Unlike `psychoscript` 0.4.0, `0.10.3` implements `Reflect`, so `Reflect` is allowed here.
+pub fn unsupported_syntax_issues(source: str, leading_lines: u64) -> Vec<CompileIssue> {
+    let toks = tokenize(source)
+    let end = if toks.len() > 0 { toks.len() - 1 } else { 0 }
+
+    // Pass 1: find globals guarded with `typeof Proxy` / `typeof Symbol` anywhere in the module,
+    // and collect names that are ever reassigned or redeclared so `new f()` avoids false positives.
+    let guarded = Set.new<str>()
+    let i: u64 = 0
+    while i < end {
+        if tok_is(source, toks[i], "typeof") && !(i > 0 && (toks[i - 1].kind == TK_DOT || toks[i - 1].kind == TK_QDOT)) {
+            let p = i + 1
+            while p < end && toks[p].kind == TK_LPAREN { p += 1 }
+            if p < end && toks[p].kind == TK_IDENT {
+                let w = tok_text(source, toks[p]).clone()
+                let _ = guarded.insert(w)
+            }
+        }
+        i += 1
+    }
+
+    // Track names assigned or redeclared anywhere (conservative: never mis-flags a reassigned `let P`).
+    let mutated = Set.new<str>()
+    let decl_counts = Map.new<str, u64>()
+    let scopes: Vec<Scope> = [Scope { bindings: Map.new<str, u8>() }]
+    // Pre-scan mutations so forward/hoisted assignments are caught.
+    let mi: u64 = 0
+    while mi < end {
+        let t = toks[mi]
+        if t.kind == TK_IDENT && !(mi > 0 && (toks[mi - 1].kind == TK_DOT || toks[mi - 1].kind == TK_QDOT)) {
+            let is_decl = mi > 0 && (tok_is(source, toks[mi - 1], "const") || tok_is(source, toks[mi - 1], "let") || tok_is(source, toks[mi - 1], "var") || tok_is(source, toks[mi - 1], "function") || tok_is(source, toks[mi - 1], "class"))
+            if !is_decl && mi + 1 < end && (toks[mi + 1].kind == TK_EQ || toks[mi + 1].kind == TK_ASSIGN_OP || (toks[mi + 1].kind == TK_UPDATE && !toks[mi + 1].had_newline)) {
+                let _ = mutated.insert(tok_text(source, t).clone())
+            }
+        }
+        if t.kind == TK_UPDATE && mi + 1 < end && toks[mi + 1].kind == TK_IDENT && !toks[mi + 1].had_newline {
+            let _ = mutated.insert(tok_text(source, toks[mi + 1]).clone())
+        }
+        mi += 1
+    }
+
+    let findings: Vec<Finding> = []
+    let pending_params: Vec<str> = []
+    let pending_is_fn = false
+    let _ = decl_counts
+    let p: u64 = 0
+    while p < end {
+        let t = toks[p]
+        let k = t.kind
+        let after_dot = p > 0 && (toks[p - 1].kind == TK_DOT || toks[p - 1].kind == TK_QDOT)
+
+        if k == TK_LBRACE {
+            let s = Scope { bindings: Map.new<str, u8>() }
+            for pi in 0..pending_params.len() {
+                s.bindings.insert(pending_params[pi].clone(), BIND_OTHER)
+            }
+            pending_params.clear()
+            pending_is_fn = false
+            scopes.push(move s)
+            p += 1
+            continue
+        }
+        if k == TK_RBRACE {
+            if scopes.len() > 1 {
+                let _ = scopes.pop() catch { NotFound { .. } => Scope { bindings: Map.new<str, u8>() } }
+            }
+            p += 1
+            continue
+        }
+
+        // 1. Private class members `#name`
+        if k == TK_PRIVATE {
+            findings.push(Finding {
+                start: t.start,
+                message: "private class members (#name) are not supported; use a regular property",
+            })
+            p += 1
+            continue
+        }
+
+        // 2. Class `static { ... }` blocks
+        if !after_dot && tok_is(source, t, "static") && p + 1 < end && toks[p + 1].kind == TK_LBRACE {
+            findings.push(Finding {
+                start: t.start,
+                message: "class static blocks are not supported; assign static fields instead",
+            })
+            p += 1
+            continue
+        }
+
+        // 3. `new.target`
+        if !after_dot && tok_is(source, t, "new") && p + 2 < end && toks[p + 1].kind == TK_DOT && tok_is(source, toks[p + 2], "target") {
+            findings.push(Finding {
+                start: t.start,
+                message: "new.target is not supported",
+            })
+            p += 3
+            continue
+        }
+
+        // 4. `using x = ...` / `await using x = ...`
+        if !after_dot && tok_is(source, t, "using") && is_using_decl(source, toks, p, end) {
+            findings.push(Finding {
+                start: t.start,
+                message: "`using` declarations are not supported (the value is never disposed); use try/finally",
+            })
+            p += 1
+            continue
+        }
+
+        // Record `function` declarations/expressions and their parameter names.
+        if !after_dot && tok_is(source, t, "function") {
+            let q = p + 1
+            if q < end && toks[q].kind == TK_STAR { q += 1 }
+            let is_expr = p > 0 && is_expr_before_fn(source, toks[p - 1])
+            if q < end && toks[q].kind == TK_IDENT {
+                let fname = tok_text(source, toks[q]).clone()
+                if is_expr {
+                    pending_params.push(fname)
+                } else {
+                    bind_name(mut scopes, fname, BIND_FUNC)
+                }
+                q += 1
+            }
+            if q < end && toks[q].kind == TK_LPAREN {
+                let after_p = skip_balanced_tok(toks, q)
+                let pe = if after_p > 0 && after_p - 1 < end { after_p - 1 } else { end }
+                collect_param_names(source, toks, q + 1, pe, mut pending_params)
+                pending_is_fn = true
+                p = if after_p < end { after_p } else { end }
+                continue
+            }
+        }
+
+        // Record `class` declarations/expressions (not plain functions).
+        if !after_dot && tok_is(source, t, "class") {
+            let q = p + 1
+            if q < end && toks[q].kind == TK_IDENT && !tok_is(source, toks[q], "extends") {
+                let cname = tok_text(source, toks[q]).clone()
+                let is_expr = p > 0 && is_expr_before_fn(source, toks[p - 1])
+                if !is_expr {
+                    bind_name(mut scopes, cname, BIND_OTHER)
+                } else {
+                    pending_params.push(cname)
+                }
+                p = q + 1
+                continue
+            }
+        }
+
+        // Arrow function parameter lists: `(a, b) => ...` or `x => ...`
+        if k == TK_LPAREN {
+            let after_p = skip_balanced_tok(toks, p)
+            if after_p < end && toks[after_p].kind == TK_ARROW {
+                let pe = if after_p > 0 && after_p - 1 < end { after_p - 1 } else { end }
+                let arrow_params: Vec<str> = []
+                collect_param_names(source, toks, p + 1, pe, mut arrow_params)
+                if after_p + 1 < end && toks[after_p + 1].kind == TK_LBRACE {
+                    for ai in 0..arrow_params.len() { pending_params.push(arrow_params[ai].clone()) }
+                } else {
+                    // Expression-bodied arrow: push a tiny single-expression scope via recursive check.
+                    let expr_end = find_arrow_expr_end(source, toks, after_p + 1, end)
+                    let s = Scope { bindings: Map.new<str, u8>() }
+                    for ai in 0..arrow_params.len() { s.bindings.insert(arrow_params[ai].clone(), BIND_OTHER) }
+                    scopes.push(move s)
+                    check_arrow_expr(source, toks, after_p + 1, expr_end, scopes, guarded, mutated, mut findings)
+                    let _ = scopes.pop() catch { NotFound { .. } => Scope { bindings: Map.new<str, u8>() } }
+                    p = expr_end
+                    continue
+                }
+                p = after_p + 1
+                continue
+            }
+        }
+        if k == TK_IDENT && !after_dot && p + 1 < end && toks[p + 1].kind == TK_ARROW && !toks[p + 1].had_newline {
+            let pname = tok_text(source, t).clone()
+            if p + 2 < end && toks[p + 2].kind == TK_LBRACE {
+                pending_params.push(pname)
+            } else {
+                let expr_end = find_arrow_expr_end(source, toks, p + 2, end)
+                let s = Scope { bindings: Map.new<str, u8>() }
+                s.bindings.insert(pname, BIND_OTHER)
+                scopes.push(move s)
+                check_arrow_expr(source, toks, p + 2, expr_end, scopes, guarded, mutated, mut findings)
+                let _ = scopes.pop() catch { NotFound { .. } => Scope { bindings: Map.new<str, u8>() } }
+                p = expr_end
+                continue
+            }
+            p += 2
+            continue
+        }
+
+        // `catch (err) { ... }`
+        if !after_dot && tok_is(source, t, "catch") && p + 1 < end && toks[p + 1].kind == TK_LPAREN {
+            let after_p = skip_balanced_tok(toks, p + 1)
+            let pe = if after_p > 0 && after_p - 1 < end { after_p - 1 } else { end }
+            collect_param_names(source, toks, p + 2, pe, mut pending_params)
+            p = if after_p < end { after_p } else { end }
+            continue
+        }
+
+        // `const`/`let`/`var` bindings (track whether initialized to a function or arrow literal).
+        if !after_dot && (tok_is(source, t, "const") || tok_is(source, t, "let") || tok_is(source, t, "var")) {
+            let se = find_var_stmt_end(source, toks, p, end)
+            let d = p + 1
+            while d < se && toks[d].kind != TK_SEMI {
+                if toks[d].kind == TK_IDENT {
+                    let bname = tok_text(source, toks[d]).clone()
+                    let is_fn_init = d + 1 < se && toks[d + 1].kind == TK_EQ && starts_with_fn_or_arrow(source, toks, d + 2, se)
+                    bind_name(mut scopes, bname, if is_fn_init { BIND_FUNC } else { BIND_OTHER })
+                    d += 1
+                } else {
+                    let names: Vec<str> = []
+                    d = collect_pattern_names(source, toks, d, se, mut names)
+                    for ni in 0..names.len() { bind_name(mut scopes, names[ni].clone(), BIND_OTHER) }
+                }
+                while d < se && toks[d].kind != TK_COMMA && toks[d].kind != TK_SEMI {
+                    if toks[d].kind == TK_LPAREN || toks[d].kind == TK_LBRACKET || toks[d].kind == TK_LBRACE {
+                        let a = skip_balanced_tok(toks, d)
+                        d = if a < se { a } else { se }
+                        continue
+                    }
+                    d += 1
+                }
+                if d < se && toks[d].kind == TK_COMMA { d += 1 }
+            }
+            p += 1
+            continue
+        }
+
+        // Check `Symbol(...)`, `Proxy`, and `new f(...)`.
+        check_tok_unsupported(source, toks, p, end, scopes, guarded, mutated, mut findings)
+        let _ = pending_is_fn
+        p += 1
+    }
+
+    // Sort by `(start, message)` and keep first occurrence of each distinct message.
+    let order: Vec<u64> = [idx for idx in 0..findings.len()]
+    let oi: u64 = 1
+    while oi < order.len() {
+        let key = order[oi]
+        let ks = findings[key].start
+        let oj = oi
+        while oj > 0 && findings[order[oj - 1]].start > ks {
+            order[oj] = order[oj - 1]
+            oj -= 1
+        }
+        order[oj] = key
+        oi += 1
+    }
+    let issues: Vec<CompileIssue> = []
+    let seen = Set.new<str>()
+    for idx in 0..order.len() {
+        let f = findings[order[idx]]
+        if seen.contains(f.message) { continue }
+        let _ = seen.insert(f.message.clone())
+        let line = leading_lines + line_of(source, f.start)
+        issues.push(CompileIssue { path: "script", message: "line ${line}: ${f.message}" })
+    }
+    issues
+}
+
+priv fn check_arrow_expr(
+    source: str,
+    toks: Vec<Tok>,
+    lo: u64,
+    hi: u64,
+    scopes: Vec<Scope>,
+    guarded: Set<str>,
+    mutated: Set<str>,
+    mut findings: Vec<Finding>,
+) {
+    let i = lo
+    while i < hi {
+        check_tok_unsupported(source, toks, i, hi, scopes, guarded, mutated, mut findings)
+        i += 1
+    }
+}
+
+priv fn check_tok_unsupported(
+    source: str,
+    toks: Vec<Tok>,
+    p: u64,
+    end: u64,
+    scopes: Vec<Scope>,
+    guarded: Set<str>,
+    mutated: Set<str>,
+    mut findings: Vec<Finding>,
+) {
+    let t = toks[p]
+    let after_dot = p > 0 && (toks[p - 1].kind == TK_DOT || toks[p - 1].kind == TK_QDOT)
+    if after_dot { return }
+
+    // `Symbol(...)` or `(Symbol)(...)`
+    if t.kind == TK_LPAREN {
+        let inner = p + 1
+        while inner < end && toks[inner].kind == TK_LPAREN { inner += 1 }
+        if inner < end && tok_is(source, toks[inner], "Symbol") {
+            let after_p = skip_balanced_tok(toks, p)
+            if after_p < end && toks[after_p].kind == TK_LPAREN && lookup_binding(scopes, "Symbol") is .None {
+                findings.push(Finding {
+                    start: p_start(toks, p),
+                    message: "Symbol(...) is not supported; only built-in symbols such as Symbol.iterator exist",
+                })
+                return
+            }
+        }
+    }
+    if tok_is(source, t, "Symbol") && p + 1 < end && toks[p + 1].kind == TK_LPAREN && !is_prop_key_or_decl(source, toks, p, end) {
+        if lookup_binding(scopes, "Symbol") is .None {
+            findings.push(Finding {
+                start: t.start,
+                message: "Symbol(...) is not supported; only built-in symbols such as Symbol.iterator exist",
+            })
+        }
+        return
+    }
+    // `Proxy` global (unshadowed and not `typeof Proxy`-guarded)
+    if tok_is(source, t, "Proxy") && !is_prop_key_or_decl(source, toks, p, end) {
+        if !(p > 0 && tok_is(source, toks[p - 1], "typeof"))
+            && lookup_binding(scopes, "Proxy") is .None
+            && !guarded.contains("Proxy") {
+            findings.push(Finding {
+                start: t.start,
+                message: "Proxy is not available in workflow scripts",
+            })
+        }
+        return
+    }
+    // `new f(...)` where `f` is certainly a plain or arrow function
+    if tok_is(source, t, "new") && p + 1 < end && !(toks[p + 1].kind == TK_DOT) {
+        let q = p + 1
+        while q < end && toks[q].kind == TK_LPAREN { q += 1 }
+        if q < end {
+            if tok_is(source, toks[q], "function") || (tok_is(source, toks[q], "async") && q + 1 < end && tok_is(source, toks[q + 1], "function")) {
+                findings.push(Finding {
+                    start: t.start,
+                    message: "new function(...) is not supported because it is a plain function; use a class, or call it and return an object",
+                })
+                return
+            }
+            if toks[q].kind == TK_IDENT {
+                let name = tok_text(source, toks[q]).clone()
+                let is_arrow = q + 1 < end && toks[q + 1].kind == TK_ARROW && !toks[q + 1].had_newline
+                if is_arrow {
+                    findings.push(Finding {
+                        start: t.start,
+                        message: "new function(...) is not supported because it is a plain function; use a class, or call it and return an object",
+                    })
+                    return
+                }
+                // Make sure it's `new P(...)` / `new P` and not `new P.Foo()`.
+                let after_q = q + 1
+                while after_q < end && toks[after_q].kind == TK_RPAREN { after_q += 1 }
+                let is_member = after_q < end && (toks[after_q].kind == TK_DOT || toks[after_q].kind == TK_LBRACKET)
+                if !is_member && !mutated.contains(name) {
+                    if lookup_binding(scopes, name) is .Some(BIND_FUNC) {
+                        findings.push(Finding {
+                            start: t.start,
+                            message: "new ${name}(...) is not supported because it is a plain function; use a class, or call it and return an object",
+                        })
+                    }
+                }
+            } else if toks[q].kind == TK_RPAREN {
+                // `new (() => {})()`
+                let after_paren = q + 1
+                if after_paren < end && toks[after_paren].kind == TK_ARROW {
+                    findings.push(Finding {
+                        start: t.start,
+                        message: "new function(...) is not supported because it is a plain function; use a class, or call it and return an object",
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn p_start(toks: Vec<Tok>, i: u64) -> u64 { toks[i].start }
+
+priv fn is_prop_key_or_decl(source: str, toks: Vec<Tok>, p: u64, end: u64) -> bool {
+    if p + 1 < end && toks[p + 1].kind == TK_COLON {
+        if p == 0 || toks[p - 1].kind == TK_LBRACE || toks[p - 1].kind == TK_COMMA || toks[p - 1].kind == TK_SEMI {
+            return true
+        }
+    }
+    if p > 0 {
+        let prev = toks[p - 1]
+        if tok_is(source, prev, "const") || tok_is(source, prev, "let") || tok_is(source, prev, "var") || tok_is(source, prev, "function") || tok_is(source, prev, "class") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_using_decl(source: str, toks: Vec<Tok>, p: u64, end: u64) -> bool {
+    if p + 1 >= end || toks[p + 1].had_newline { return false }
+    let nk = toks[p + 1].kind
+    if nk != TK_IDENT && nk != TK_LBRACE && nk != TK_LBRACKET { return false }
+    if nk == TK_IDENT && (tok_is(source, toks[p + 1], "of") || tok_is(source, toks[p + 1], "in")) { return false }
+    if p == 0 { return true }
+    let prev = toks[p - 1]
+    if prev.kind == TK_LBRACE {
+        // Distinguish `{ using: 1 }` from `{ using x = ... }`.
+        return p + 2 < end && toks[p + 1].kind == TK_IDENT && toks[p + 2].kind == TK_EQ
+    }
+    prev.kind == TK_SEMI || prev.kind == TK_RBRACE || tok_is(source, prev, "await") || prev.kind == TK_LPAREN || toks[p].had_newline
+}
+
+priv fn is_expr_before_fn(source: str, prev: Tok) -> bool {
+    match prev.kind {
+        TK_LPAREN | TK_LBRACKET | TK_COMMA | TK_EQ | TK_ASSIGN_OP | TK_COLON | TK_QUESTION | TK_ARROW | TK_OP | TK_BANG => true
+        TK_IDENT => is_expr_prefix_kw(tok_text(source, prev))
+        _ => false
+    }
+}
+
+priv fn starts_with_fn_or_arrow(source: str, toks: Vec<Tok>, lo: u64, hi: u64) -> bool {
+    let p = lo
+    while p < hi && toks[p].kind == TK_LPAREN {
+        let after = skip_balanced_tok(toks, p)
+        if after < hi && toks[after].kind == TK_ARROW { return true }
+        p += 1
+    }
+    if p >= hi { return false }
+    if tok_is(source, toks[p], "function") { return true }
+    if tok_is(source, toks[p], "async") && p + 1 < hi {
+        if tok_is(source, toks[p + 1], "function") { return true }
+        if toks[p + 1].kind == TK_IDENT && p + 2 < hi && toks[p + 2].kind == TK_ARROW { return true }
+        if toks[p + 1].kind == TK_LPAREN {
+            let a = skip_balanced_tok(toks, p + 1)
+            if a < hi && toks[a].kind == TK_ARROW { return true }
+        }
+    }
+    toks[p].kind == TK_IDENT && p + 1 < hi && toks[p + 1].kind == TK_ARROW && !toks[p + 1].had_newline
+}
+
+priv fn find_arrow_expr_end(source: str, toks: Vec<Tok>, lo: u64, hi: u64) -> u64 {
+    let i = lo
+    while i < hi {
+        let k = toks[i].kind
+        if k == TK_COMMA || k == TK_SEMI || k == TK_RPAREN || k == TK_RBRACKET || k == TK_RBRACE { return i }
+        if i > lo && toks[i].had_newline && can_end_stmt(source, toks[i - 1]) { return i }
+        if k == TK_LPAREN || k == TK_LBRACKET || k == TK_LBRACE {
+            let a = skip_balanced_tok(toks, i)
+            i = if a < hi { a } else { hi }
+            continue
+        }
+        i += 1
+    }
+    hi
+}
+
+priv fn bind_name(mut scopes: Vec<Scope>, name: str, kind: u8) {
+    if scopes.len() == 0 { return }
+    let top = scopes.len() - 1
+    if scopes[top].bindings.contains(name) {
+        // Redeclared in the same scope: treat as non-unique so `new f()` stays conservative.
+        scopes[top].bindings.insert(name.clone(), BIND_MUTATED)
+    } else {
+        scopes[top].bindings.insert(name.clone(), kind)
+    }
+}
+
+priv fn lookup_binding(scopes: Vec<Scope>, name: str) -> Option<u8> {
+    let i = scopes.len()
+    while i > 0 {
+        i -= 1
+        if scopes[i].bindings.lookup(name) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Import & export scanning helpers
+// ---------------------------------------------------------------------------
+
+priv fn collect_all_imports(src: str, toks: Vec<Tok>, lo: u64, hi: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = lo
+    let depth: u64 = 0
+    while i < hi {
+        let t = toks[i]
+        if t.kind == TK_LBRACE || t.kind == TK_TMPL_HEAD { depth += 1 }
+        else if (t.kind == TK_RBRACE || t.kind == TK_TMPL_TAIL) && depth > 0 { depth -= 1 }
+        let after_dot = i > lo && (toks[i - 1].kind == TK_DOT || toks[i - 1].kind == TK_QDOT)
+        if !after_dot && tok_is(src, t, "import") && i + 1 < hi {
+            if toks[i + 1].kind == TK_LPAREN {
+                let after = skip_balanced_tok(toks, i + 1)
+                let pe = if after > 0 && after - 1 < hi { after - 1 } else { hi }
+                let label = if i + 2 < pe {
+                    let raw = src[toks[i + 2].start..toks[pe - 1].end].trim()
+                    if raw.len() >= 2 && ((raw.starts_with("\"") && raw.ends_with("\"")) || (raw.starts_with("'") && raw.ends_with("'"))) {
+                        raw[1..raw.len() - 1].clone()
+                    } else if raw == "" {
+                        "dynamic import()"
+                    } else {
+                        raw
+                    }
+                } else {
+                    "dynamic import()"
+                }
+                if !out.contains(label) { out.push(label) }
+            } else if toks[i + 1].kind != TK_DOT && depth == 0 {
+                // Static `import ... from "spec"`, `import "spec"`, or `import X = require("spec")`.
+                let next = skip_export_or_import_clause(toks, i, hi)
+                if i + 2 < next && toks[i + 1].kind == TK_IDENT && toks[i + 2].kind == TK_EQ {
+                    let label = if i + 5 < next && tok_is(src, toks[i + 3], "require") && toks[i + 4].kind == TK_LPAREN && toks[i + 5].kind == TK_STR {
+                        unquote_js_string(tok_text(src, toks[i + 5]).clone())
+                    } else {
+                        tok_text(src, toks[i + 1]).clone()
+                    }
+                    if !out.contains(label) { out.push(label) }
+                } else if next > i + 1 {
+                    let last = if toks[next - 1].kind == TK_SEMI && next >= i + 3 { toks[next - 2] } else { toks[next - 1] }
+                    let label = if last.kind == TK_STR { unquote_js_string(tok_text(src, last).clone()) } else { "import" }
+                    if !out.contains(label) { out.push(label) }
+                }
+            }
+        }
+        if !after_dot && depth == 0 && tok_is(src, t, "export") && i + 1 < hi {
+            let n1 = toks[i + 1]
+            if n1.kind == TK_STAR || n1.kind == TK_LBRACE || (tok_is(src, n1, "type") && i + 2 < hi && (toks[i + 2].kind == TK_STAR || toks[i + 2].kind == TK_LBRACE)) {
+                let next = skip_export_or_import_clause(toks, i, hi)
+                let fi = i + 1
+                while fi + 1 < next {
+                    if tok_is(src, toks[fi], "from") && toks[fi + 1].kind == TK_STR {
+                        let label = unquote_js_string(tok_text(src, toks[fi + 1]).clone())
+                        if !out.contains(label) { out.push(label) }
+                        break
+                    }
+                    fi += 1
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn collect_static_imports(src: str, toks: Vec<Tok>, lo: u64, hi: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = lo
+    while i < hi {
+        if !(i > lo && (toks[i - 1].kind == TK_DOT || toks[i - 1].kind == TK_QDOT)) {
+            if tok_is(src, toks[i], "import") && i + 1 < hi && toks[i + 1].kind != TK_LPAREN && toks[i + 1].kind != TK_DOT {
+                out.push("import")
+                break
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn is_static_import_or_reexport_all(src: str, toks: Vec<Tok>, i: u64, hi: u64) -> bool {
+    if tok_is(src, toks[i], "import") && i + 1 < hi && toks[i + 1].kind != TK_LPAREN && toks[i + 1].kind != TK_DOT {
+        return true
+    }
+    tok_is(src, toks[i], "export") && i + 1 < hi && toks[i + 1].kind == TK_STAR
+}
+
+priv fn is_type_only_export(src: str, toks: Vec<Tok>, i: u64, hi: u64) -> bool {
+    if i + 1 >= hi { return false }
+    let n1 = toks[i + 1]
+    if tok_is(src, n1, "declare") && i + 2 < hi && !toks[i + 2].had_newline { return true }
+    if tok_is(src, n1, "interface") && i + 2 < hi && !toks[i + 2].had_newline && toks[i + 2].kind == TK_IDENT { return true }
+    if tok_is(src, n1, "type") && i + 2 < hi && !toks[i + 2].had_newline {
+        if toks[i + 2].kind == TK_LBRACE || toks[i + 2].kind == TK_STAR { return true }
+        if toks[i + 2].kind == TK_IDENT {
+            let an = skip_opt_generics(src, toks, i + 3, hi)
+            if an < hi && toks[an].kind == TK_EQ { return true }
+        }
+    }
+    false
+}
+
+priv fn skip_type_only_export(src: str, toks: Vec<Tok>, i: u64, hi: u64) -> u64 {
+    let n1 = toks[i + 1]
+    if tok_is(src, n1, "declare") { return skip_ambient(src, toks, i + 2, hi) }
+    if tok_is(src, n1, "interface") { return skip_interface(toks, i + 1, hi) }
+    if tok_is(src, n1, "type") {
+        if toks[i + 2].kind == TK_LBRACE || toks[i + 2].kind == TK_STAR {
+            return skip_export_or_import_clause(toks, i + 1, hi)
+        }
+        let an = skip_opt_generics(src, toks, i + 3, hi)
+        return skip_type_alias(src, toks, an + 1, hi)
+    }
+    i + 1
+}
+
+/// Rewrites top-level `export` statements into plain declarations while preserving newline counts.
+priv fn collect_and_rewrite_exports(
+    src: str,
+    toks: Vec<Tok>,
+    lo: u64,
+    hi: u64,
+    default_ident: str,
+    mut exports: Vec<ExportBinding>,
+    mut edits: Vec<Edit>,
+) -> Option<str> {
+    let i = lo
+    while i < hi {
+        let t = toks[i]
+        if t.kind == TK_SEMI { i += 1; continue }
+        if tok_is(src, t, "export") && i + 1 < hi {
+            let n1 = toks[i + 1]
+            if n1.kind == TK_EQ || (tok_is(src, n1, "as") && i + 2 < hi && tok_is(src, toks[i + 2], "namespace")) {
+                return .Some("unsupported TypeScript export declaration")
+            }
+            if is_type_only_export(src, toks, i, hi) {
+                let next = skip_type_only_export(src, toks, i, hi)
+                edits.push(Edit { start: t.start, end: toks[next - 1].end, text: blank_span(src, t.start, toks[next - 1].end) })
+                i = next
+                continue
+            }
+            if n1.kind == TK_LBRACE {
+                let next = skip_export_or_import_clause(toks, i, hi)
+                let after_b = skip_balanced_tok(toks, i + 1)
+                let be = if after_b > 0 && after_b - 1 < hi { after_b - 1 } else { hi }
+                let s = i + 2
+                while s < be {
+                    if toks[s].kind == TK_COMMA { s += 1; continue }
+                    let is_t = tok_is(src, toks[s], "type") && s + 1 < be && toks[s + 1].kind != TK_COMMA && !tok_is(src, toks[s + 1], "as")
+                    if is_t { s += 1 }
+                    if s >= be { break }
+                    if toks[s].kind == TK_STR {
+                        return .Some("string-literal local export names are not supported")
+                    }
+                    let local = tok_text(src, toks[s]).clone()
+                    let exported = local.clone()
+                    s += 1
+                    if s + 1 < be && tok_is(src, toks[s], "as") {
+                        exported = if toks[s + 1].kind == TK_STR {
+                            unquote_js_string(tok_text(src, toks[s + 1]).clone())
+                        } else {
+                            tok_text(src, toks[s + 1]).clone()
+                        }
+                        s += 2
+                    }
+                    if !is_t {
+                        exports.push(ExportBinding { exported, local })
+                    }
+                }
+                edits.push(Edit { start: t.start, end: toks[next - 1].end, text: blank_span(src, t.start, toks[next - 1].end) })
+                i = next
+                continue
+            }
+            if tok_is(src, n1, "default") && i + 2 < hi {
+                let n2 = toks[i + 2]
+                if tok_is(src, n2, "interface") && i + 3 < hi && toks[i + 3].kind == TK_IDENT {
+                    let next = skip_interface(toks, i + 2, hi)
+                    edits.push(Edit { start: t.start, end: toks[next - 1].end, text: blank_span(src, t.start, toks[next - 1].end) })
+                    i = next
+                    continue
+                }
+                let is_fn = tok_is(src, n2, "function") || (tok_is(src, n2, "async") && i + 3 < hi && tok_is(src, toks[i + 3], "function"))
+                if is_fn {
+                    let fn_end = find_fn_stmt_end(src, toks, i + 2, hi)
+                    let fp = if tok_is(src, n2, "async") { i + 4 } else { i + 3 }
+                    if fp < fn_end && toks[fp].kind == TK_STAR { fp += 1 }
+                    if fp < fn_end && toks[fp].kind == TK_IDENT {
+                        exports.push(ExportBinding { exported: "default", local: tok_text(src, toks[fp]).clone() })
+                        edits.push(Edit { start: t.start, end: n2.start, text: blank_span(src, t.start, n2.start) })
+                    } else {
+                        exports.push(ExportBinding { exported: "default", local: default_ident.clone() })
+                        edits.push(Edit { start: t.start, end: n2.start, text: pad_newlines(src, t.start, n2.start, "const ${default_ident} = ") })
+                        let at = toks[fn_end - 1].end
+                        edits.push(Edit { start: at, end: at, text: ";" })
+                    }
+                    i = fn_end
+                    continue
+                }
+                let is_cls = tok_is(src, n2, "class") || (tok_is(src, n2, "abstract") && i + 3 < hi && tok_is(src, toks[i + 3], "class"))
+                if is_cls {
+                    let ci = if tok_is(src, n2, "abstract") { i + 3 } else { i + 2 }
+                    let cp = ci
+                    while cp < hi && toks[cp].kind != TK_LBRACE { cp += 1 }
+                    let cls_after = if cp < hi { skip_balanced_tok(toks, cp) } else { hi }
+                    let cls_end = if cls_after < hi { cls_after } else { hi }
+                    if ci + 1 < cls_end && toks[ci + 1].kind == TK_IDENT && !tok_is(src, toks[ci + 1], "extends") && !tok_is(src, toks[ci + 1], "implements") {
+                        exports.push(ExportBinding { exported: "default", local: tok_text(src, toks[ci + 1]).clone() })
+                        edits.push(Edit { start: t.start, end: n2.start, text: blank_span(src, t.start, n2.start) })
+                    } else {
+                        exports.push(ExportBinding { exported: "default", local: default_ident.clone() })
+                        edits.push(Edit { start: t.start, end: n2.start, text: pad_newlines(src, t.start, n2.start, "const ${default_ident} = ") })
+                        let at = toks[cls_end - 1].end
+                        edits.push(Edit { start: at, end: at, text: ";" })
+                    }
+                    i = cls_end
+                    continue
+                }
+                let expr_end = find_expr_stmt_end(src, toks, i + 2, hi)
+                let last_tok = if expr_end > i + 2 && toks[expr_end - 1].kind == TK_SEMI { expr_end - 1 } else { expr_end }
+                if last_tok <= i + 2 {
+                    return .Some("script failed to parse: missing expression after export default")
+                }
+                exports.push(ExportBinding { exported: "default", local: default_ident.clone() })
+                edits.push(Edit { start: t.start, end: n2.start, text: pad_newlines(src, t.start, n2.start, "const ${default_ident} = (") })
+                let at = toks[last_tok - 1].end
+                edits.push(Edit { start: at, end: at, text: ")" })
+                if expr_end == last_tok {
+                    edits.push(Edit { start: at, end: at, text: ";" })
+                }
+                i = expr_end
+                continue
+            }
+            if tok_is(src, n1, "const") || tok_is(src, n1, "let") || tok_is(src, n1, "var") {
+                let se = find_var_stmt_end(src, toks, i + 1, hi)
+                let names: Vec<str> = []
+                collect_var_decl_names(src, toks, i + 2, se, mut names)
+                for ni in 0..names.len() {
+                    exports.push(ExportBinding { exported: names[ni].clone(), local: names[ni].clone() })
+                }
+                edits.push(Edit { start: t.start, end: n1.start, text: blank_span(src, t.start, n1.start) })
+                if se > 0 && toks[se - 1].kind != TK_SEMI {
+                    let at = toks[se - 1].end
+                    edits.push(Edit { start: at, end: at, text: ";" })
+                }
+                i = se
+                continue
+            }
+            if tok_is(src, n1, "function") || (tok_is(src, n1, "async") && i + 2 < hi && tok_is(src, toks[i + 2], "function")) {
+                let fn_end = find_fn_stmt_end(src, toks, i + 1, hi)
+                let fp = if tok_is(src, n1, "async") { i + 3 } else { i + 2 }
+                if fp < fn_end && toks[fp].kind == TK_STAR { fp += 1 }
+                if fp < fn_end && toks[fp].kind == TK_IDENT && fn_end > 0 && toks[fn_end - 1].kind == TK_RBRACE {
+                    let name = tok_text(src, toks[fp]).clone()
+                    exports.push(ExportBinding { exported: name.clone(), local: name })
+                }
+                edits.push(Edit { start: t.start, end: n1.start, text: blank_span(src, t.start, n1.start) })
+                i = fn_end
+                continue
+            }
+            if tok_is(src, n1, "class") || (tok_is(src, n1, "abstract") && i + 2 < hi && tok_is(src, toks[i + 2], "class")) {
+                let ci = if tok_is(src, n1, "abstract") { i + 2 } else { i + 1 }
+                let cp = ci
+                while cp < hi && toks[cp].kind != TK_LBRACE { cp += 1 }
+                let cls_after = if cp < hi { skip_balanced_tok(toks, cp) } else { hi }
+                let cls_end = if cls_after < hi { cls_after } else { hi }
+                if ci + 1 < cls_end && toks[ci + 1].kind == TK_IDENT {
+                    let name = tok_text(src, toks[ci + 1]).clone()
+                    exports.push(ExportBinding { exported: name.clone(), local: name })
+                }
+                edits.push(Edit { start: t.start, end: n1.start, text: blank_span(src, t.start, n1.start) })
+                i = cls_end
+                continue
+            }
+            return .Some("unsupported export declaration in module")
+        }
+        i = advance_top_level_stmt(src, toks, i, hi)
+    }
+    .None
+}
+
+pub fn advance_top_level_stmt(src: str, toks: Vec<Tok>, i: u64, hi: u64) -> u64 {
+    if i >= hi { return hi }
+    let t = toks[i]
+    if t.kind == TK_SEMI { return i + 1 }
+    if t.kind == TK_LBRACE {
+        let a = skip_balanced_tok(toks, i)
+        return if a < hi { a } else { hi }
+    }
+    if tok_is(src, t, "declare") && i + 1 < hi && !toks[i + 1].had_newline {
+        return skip_ambient(src, toks, i + 1, hi)
+    }
+    if tok_is(src, t, "interface") && i + 1 < hi && !toks[i + 1].had_newline && toks[i + 1].kind == TK_IDENT {
+        return skip_interface(toks, i, hi)
+    }
+    if tok_is(src, t, "type") && i + 2 < hi && !toks[i + 1].had_newline && toks[i + 1].kind == TK_IDENT {
+        let an = skip_opt_generics(src, toks, i + 2, hi)
+        if an < hi && toks[an].kind == TK_EQ { return skip_type_alias(src, toks, an + 1, hi) }
+    }
+    if is_enum_start(src, toks, i, hi) || is_namespace_start(src, toks, i, hi) {
+        let cp = i + 1
+        while cp < hi && toks[cp].kind != TK_LBRACE { cp += 1 }
+        if cp < hi {
+            let a = skip_balanced_tok(toks, cp)
+            return if a < hi { a } else { hi }
+        }
+        return hi
+    }
+    if tok_is(src, t, "const") || tok_is(src, t, "let") || tok_is(src, t, "var") {
+        return find_var_stmt_end(src, toks, i, hi)
+    }
+    if tok_is(src, t, "function") || (tok_is(src, t, "async") && i + 1 < hi && tok_is(src, toks[i + 1], "function")) {
+        return find_fn_stmt_end(src, toks, i, hi)
+    }
+    if tok_is(src, t, "class") || (tok_is(src, t, "abstract") && i + 1 < hi && tok_is(src, toks[i + 1], "class")) {
+        let cp = i + 1
+        while cp < hi && toks[cp].kind != TK_LBRACE { cp += 1 }
+        if cp < hi {
+            let a = skip_balanced_tok(toks, cp)
+            return if a < hi { a } else { hi }
+        }
+        return hi
+    }
+    if tok_is(src, t, "if") || tok_is(src, t, "while") || tok_is(src, t, "for") || tok_is(src, t, "switch") || tok_is(src, t, "with") {
+        let p = i + 1
+        if tok_is(src, t, "for") && p < hi && tok_is(src, toks[p], "await") { p += 1 }
+        if p < hi && toks[p].kind == TK_LPAREN {
+            let a = skip_balanced_tok(toks, p)
+            p = if a < hi { a } else { hi }
+        }
+        if tok_is(src, t, "switch") && p < hi && toks[p].kind == TK_LBRACE {
+            let a = skip_balanced_tok(toks, p)
+            return if a < hi { a } else { hi }
+        }
+        p = advance_top_level_stmt(src, toks, p, hi)
+        if tok_is(src, t, "if") && p < hi && tok_is(src, toks[p], "else") {
+            return advance_top_level_stmt(src, toks, p + 1, hi)
+        }
+        return p
+    }
+    if tok_is(src, t, "try") && i + 1 < hi && toks[i + 1].kind == TK_LBRACE {
+        let p = skip_balanced_tok(toks, i + 1)
+        if p < hi && tok_is(src, toks[p], "catch") {
+            p += 1
+            if p < hi && toks[p].kind == TK_LPAREN { p = skip_balanced_tok(toks, p) }
+            if p < hi && toks[p].kind == TK_LBRACE { p = skip_balanced_tok(toks, p) }
+        }
+        if p < hi && tok_is(src, toks[p], "finally") && p + 1 < hi && toks[p + 1].kind == TK_LBRACE {
+            p = skip_balanced_tok(toks, p + 1)
+        }
+        return if p < hi { p } else { hi }
+    }
+    if tok_is(src, t, "do") {
+        let p = advance_top_level_stmt(src, toks, i + 1, hi)
+        if p < hi && tok_is(src, toks[p], "while") && p + 1 < hi && toks[p + 1].kind == TK_LPAREN {
+            let a = skip_balanced_tok(toks, p + 1)
+            let q = if a < hi { a } else { hi }
+            if q < hi && toks[q].kind == TK_SEMI { return q + 1 }
+            return q
+        }
+        return p
+    }
+    let next = find_expr_stmt_end(src, toks, i, hi)
+    if next > i { next } else { i + 1 }
+}
+
+pub fn find_expr_stmt_end(src: str, toks: Vec<Tok>, start: u64, hi: u64) -> u64 {
+    let i = start
+    let angle: i64 = 0
+    while i < hi {
+        let t = toks[i]
+        let k = t.kind
+        if k == TK_SEMI && angle == 0 { return i + 1 }
+        if k == TK_RBRACE && angle == 0 { return i }
+        if k == TK_LPAREN || k == TK_LBRACKET || k == TK_LBRACE {
+            let a = skip_balanced_tok(toks, i)
+            i = if a < hi { a } else { hi }
+            continue
+        }
+        if i > start && t.had_newline && angle == 0 && can_end_stmt(src, toks[i - 1]) {
+            if !(k == TK_DOT || k == TK_QDOT || k == TK_QUESTION || k == TK_COLON || k == TK_COMMA || k == TK_EQ || k == TK_ASSIGN_OP || k == TK_OP || k == TK_STAR || k == TK_SLASH) {
+                if !tok_is(src, t, "as") && !tok_is(src, t, "satisfies") && !tok_is(src, t, "in") && !tok_is(src, t, "of") && !tok_is(src, t, "instanceof") {
+                    return i
+                }
+            }
+        }
+        i += 1
+    }
+    hi
+}
+
+priv fn filter_export_type_specifiers(src: str, toks: Vec<Tok>, start: u64, end: u64) -> str {
+    let lb = find_first_tok(toks, start, end, TK_LBRACE)
+    let after_b = skip_balanced_tok(toks, lb)
+    let be = if after_b > 0 && after_b - 1 < end { after_b - 1 } else { end }
+    let kept: Vec<str> = []
+    let s = lb + 1
+    while s < be {
+        if toks[s].kind == TK_COMMA { s += 1; continue }
+        let is_t = tok_is(src, toks[s], "type") && s + 1 < be && toks[s + 1].kind != TK_COMMA && !tok_is(src, toks[s + 1], "as")
+        if is_t { s += 1 }
+        let item_start = s
+        while s < be && toks[s].kind != TK_COMMA { s += 1 }
+        if !is_t && s > item_start {
+            kept.push(src[toks[item_start].start..toks[s - 1].end].clone())
+        }
+    }
+    if kept.len() == 0 { return "" }
+    let tail = if after_b < end { " ".concat(src[toks[after_b].start..toks[end - 1].end]) } else { ";" }
+    "export { ${std.text.join(kept, ", ")} }${tail}"
+}
+
+priv fn filter_import_type_specifiers(src: str, toks: Vec<Tok>, start: u64, end: u64) -> str {
+    let lb = find_first_tok(toks, start, end, TK_LBRACE)
+    if lb >= end { return src[toks[start].start..toks[end - 1].end].clone() }
+    let after_b = skip_balanced_tok(toks, lb)
+    let be = if after_b > 0 && after_b - 1 < end { after_b - 1 } else { end }
+    let kept: Vec<str> = []
+    let s = lb + 1
+    while s < be {
+        if toks[s].kind == TK_COMMA { s += 1; continue }
+        let is_t = tok_is(src, toks[s], "type") && s + 1 < be && toks[s + 1].kind != TK_COMMA && !tok_is(src, toks[s + 1], "as")
+        if is_t { s += 1 }
+        let item_start = s
+        while s < be && toks[s].kind != TK_COMMA { s += 1 }
+        if !is_t && s > item_start {
+            kept.push(src[toks[item_start].start..toks[s - 1].end].clone())
+        }
+    }
+    let before = src[toks[start].start..toks[lb].start].trim_end()
+    let after = if after_b < end { src[toks[after_b].start..toks[end - 1].end].clone() } else { ";" }
+    if kept.len() == 0 {
+        if !before.ends_with(",") { return "" }
+        return "${before[0..before.len() - 1]} ${after}"
+    }
+    "${before} { ${std.text.join(kept, ", ")} } ${after}"
+}
+
+pub fn find_first_tok(toks: Vec<Tok>, lo: u64, hi: u64, kind: u8) -> u64 {
+    let i = lo
+    while i < hi {
+        if toks[i].kind == kind { return i }
+        i += 1
+    }
+    hi
+}
+
+priv fn count_leading_newlines(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\n' { n += 1; i += 1 }
+        else if b == ' ' || b == '\t' || b == '\r' || b == 0x0b || b == 0x0c { i += 1 }
+        else { break }
+    }
+    n
+}
+
+pub fn contains_ascii_ci(hay: str, needle_lower: str) -> bool {
+    if needle_lower.len() == 0 { return true }
+    if hay.len() < needle_lower.len() { return false }
+    let limit = hay.len() - needle_lower.len() + 1
+    for i in 0..limit {
+        let ok = for j in 0..needle_lower.len() {
+            let b = hay.byte(i + j)
+            let lo = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            if lo != needle_lower.byte(j) { break false }
+        } else { true }
+        if ok { return true }
+    }
+    false
+}

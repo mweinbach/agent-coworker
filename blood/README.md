@@ -8,7 +8,14 @@ This is a rewrite, not a line-by-line copy. If you find a better way to do somet
 
 You need Blood 0.0.19 and Clang 16 or newer. Blood is pre-alpha and any release can break us, so everyone uses the same version. The [Blood README](https://github.com/anomalyco/blood#readme) has the install steps.
 
-On Linux, `clang` and `lld` must be the same major version. Clang 20 with lld 18 fails at link time with `Invalid attribute group entry`.
+On Linux, `clang` and `lld` must be the same major version. Clang 20 with lld 18 fails at link time with `Invalid attribute group entry` (pass `BLOOD_CC=clang-20` if `/usr/bin/clang` is older).
+
+Initialize the `psychoscript` submodule and stage its pinned `pkg/regex` and `pkg/verify` dependencies:
+
+```sh
+git submodule update --init blood/vendor/psychoscript
+cd blood && bash vendor/psychoscript/blood/psychoscript/deps.sh
+```
 
 ## Check and test
 
@@ -16,13 +23,13 @@ Run these from `blood/`:
 
 ```sh
 blood check --all-errors
-blood lint
-blood test
+blood lint wire/ protocol/ protocol_schema/ js_compile/
+blood test wire/ protocol/ protocol_schema/ js_compile/
 ```
 
-CI runs the same three on macOS and Linux.
+`lint` and `test` are scoped to our packages so upstream advice and test suites in `vendor/` and `pkg/` stay out of our run. CI runs the same three (with `--all-reaching` on `blood test`) on macOS and Linux.
 
-`.blood/` is the compiler's local store. Git ignores it.
+`.blood/` is the compiler's local store and `pkg/` is staged by `deps.sh`. Git ignores both.
 
 ## Packages
 
@@ -31,6 +38,8 @@ CI runs the same three on macOS and Linux.
 | `wire/` | `wire` | New. Does the job of serde and schemars | Done |
 | `protocol/` | `protocol` | `crates/cowork-protocol` | Types, schema, envelope, turns, chart, office, file change, CSV. [What's left](../docs/blood-port.md#2-protocol) |
 | `protocol_schema/` | `protocol_schema` | New | Done |
+| `js_compile/` | `js_compile` | `crates/cowork-js-vm/src/transpile.rs`, `crates/cowork-visualization/src/compiler.rs` | Replaces oxc (TS strip, enums/param props/namespaces, checks, JSX, streaming repair) |
+| `vendor/psychoscript/` | `psychoscript` | External git submodule (`dev` branch, `0.10.3`) | Pinned unmodified at `02a95454` |
 
 To add one, create a folder with a `package.blood`, list it in `workspace.blood`, and add a row here. Set `caps` to the least the package needs. Pure code gets `caps: []`, which stops it from touching files, the network or the clock.
 

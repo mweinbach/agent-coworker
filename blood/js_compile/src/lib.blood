@@ -1,0 +1,366 @@
+/// Shared types and string/span helpers for `js_compile`.
+namespace js_compile
+
+/// Single compile error with a 1-based line number when known.
+@derive(Eq, Show)
+pub struct CompileError {
+    pub message: str,
+}
+
+/// One diagnostic issue matching `cowork_js_vm::CompileIssue`.
+@derive(Eq, Show, wire.Json)
+pub struct CompileIssue {
+    pub path: str,
+    pub message: str,
+}
+
+/// Multiple compile issues returned by [[strip_typescript]].
+@derive(Eq, Show)
+pub struct CompileIssues {
+    pub issues: Vec<CompileIssue>,
+}
+
+/// Result of [[compile_workflow_source]], matching `cowork_js_vm::WorkflowCompileResult`.
+@derive(Eq, Show, wire.Json)
+@wire.Json(tag: "ok")
+pub enum WorkflowCompileResult {
+    @wire.Json(tag_json: "true")
+    Ok {
+        js: str,
+        source_hash: str,
+    },
+    @wire.Json(tag_json: "false")
+    Err {
+        issues: Vec<CompileIssue>,
+    },
+}
+
+pub fn WorkflowCompileResult.is_ok(r: WorkflowCompileResult) -> bool {
+    r is WorkflowCompileResult.Ok { .. }
+}
+
+/// Result of [[compile_ui]], matching `cowork_protocol::genui::CompiledUiProgram`.
+@derive(Eq, Show, wire.Json)
+pub struct CompiledUiProgram {
+    pub code: str,
+    pub source_hash: str,
+    pub complete: bool,
+}
+
+pub fn err_msg(message: str) -> CompileError {
+    CompileError { message: message.clone() }
+}
+
+/// Lowercase 64-character SHA-256 hex digest of `text`'s UTF-8 bytes.
+pub fn sha256_hex(text: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(text))
+    let hex = "0123456789abcdef"
+    let out = ""
+    for i in 0..32 {
+        let b = digest[i].to_u64()
+        let hi = b / 16
+        let lo = b % 16
+        out.push(hex[hi..hi + 1])
+        out.push(hex[lo..lo + 1])
+    }
+    out
+}
+
+/// 1-based line number of byte offset `pos` in `src`.
+pub fn line_of(src: str, pos: u64) -> u64 {
+    let limit = if pos > src.len() { src.len() } else { pos }
+    let line: u64 = 1
+    for i in 0..limit {
+        if src.byte(i) == '\n' { line += 1 }
+    }
+    line
+}
+
+pub fn count_newlines(src: str, lo: u64, hi: u64) -> u64 {
+    let end = if hi > src.len() { src.len() } else { hi }
+    let n: u64 = 0
+    let i = lo
+    while i < end {
+        if src.byte(i) == '\n' { n += 1 }
+        i += 1
+    }
+    n
+}
+
+/// Replaces every non-newline byte in `src[lo..hi]` with an ASCII space so line and column offsets
+/// stay aligned with the original source.
+pub fn blank_span(src: str, lo: u64, hi: u64) -> str {
+    let end = if hi > src.len() { src.len() } else { hi }
+    if end <= lo { return "" }
+    let out = ""
+    let i = lo
+    while i < end {
+        let ch = src.byte(i)
+        if ch == '\n' {
+            out.push("\n")
+        } else if ch == '\r' {
+            out.push("\r")
+        } else {
+            out.push(" ")
+        }
+        i += 1
+    }
+    out
+}
+
+/// Keeps only the `\n` bytes from `src[lo..hi]` (preserving line numbers without trailing spaces).
+pub fn keep_newlines(src: str, lo: u64, hi: u64) -> str {
+    let n = count_newlines(src, lo, hi)
+    let out = ""
+    for _ in 0..n { out.push("\n") }
+    out
+}
+
+/// Appends `\n` to `replacement` until it has at least as many newlines as `src[lo..hi]`.
+pub fn pad_newlines(src: str, lo: u64, hi: u64, replacement: str) -> str {
+    let want = count_newlines(src, lo, hi)
+    let have = count_newlines(replacement, 0, replacement.len())
+    if have >= want { return replacement.clone() }
+    let out = replacement.clone()
+    for _ in 0..(want - have) { out.push("\n") }
+    out
+}
+
+/// A non-overlapping byte-range replacement against a source string.
+pub struct Edit {
+    pub start: u64,
+    pub end: u64,
+    pub text: str,
+}
+
+/// Applies `edits` (sorted by `start`, then `end`) to `src`. Overlapping later edits are skipped.
+pub fn apply_edits(src: str, edits: Vec<Edit>) -> str {
+    if edits.len() == 0 { return src.clone() }
+    let order: Vec<u64> = [i for i in 0..edits.len()]
+    // Insertion sort keeps order stable for equal-start zero-width insertions.
+    let i: u64 = 1
+    while i < order.len() {
+        let key = order[i]
+        let ks = edits[key].start
+        let ke = edits[key].end
+        let j = i
+        while j > 0 {
+            let prev = order[j - 1]
+            let ps = edits[prev].start
+            let pe = edits[prev].end
+            if ps > ks || (ps == ks && pe > ke) {
+                order[j] = prev
+                j -= 1
+            } else {
+                break
+            }
+        }
+        order[j] = key
+        i += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len() + 64)
+    let cursor: u64 = 0
+    for oi in 0..order.len() {
+        let e = edits[order[oi]]
+        if e.start < cursor { continue }
+        if e.start > cursor {
+            out.push_str(src[cursor..e.start])
+        }
+        out.push_str(e.text)
+        if e.end > cursor { cursor = e.end }
+    }
+    if cursor < src.len() {
+        out.push_str(src[cursor..src.len()])
+    }
+    out.to_str() catch { std.Malformed { .. } => src.clone() }
+}
+
+/// JSON/JS double-quoted string literal (also escaping U+2028 and U+2029 for JS safety).
+pub fn js_quote(s: str) -> str {
+    let escaped = ps.diag_json_escape(s)
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    let n = escaped.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 2 < n && escaped.byte(i) == 0xe2 && escaped.byte(i + 1) == 0x80 {
+            let third = escaped.byte(i + 2)
+            if third == 0xa8 {
+                out.push_str("\\u2028")
+                i += 3
+                continue
+            }
+            if third == 0xa9 {
+                out.push_str("\\u2029")
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(escaped.byte(i))
+        i += 1
+    }
+    out.push_byte('"')
+    out.to_str() catch { std.Malformed { .. } => "\"${escaped}\"" }
+}
+
+/// Decodes JS `\uXXXX` and `\u{X..X}` escapes so [[fresh_ident]] cannot collide with
+/// Unicode-escaped identifiers (e.g. `\u005f_cowork_ns`).
+pub fn unescape_js_unicode_escapes(src: str) -> str {
+    if !src.contains("\\u") { return "" }
+    let n = src.len()
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        if src.byte(i) == '\\' && i + 1 < n && src.byte(i + 1) == 'u' {
+            if i + 2 < n && src.byte(i + 2) == '{' {
+                let end = i + 3
+                while end < n && src.byte(end) != '}' { end += 1 }
+                let hex_len = end - (i + 3)
+                if end < n && hex_len >= 1 && hex_len <= 6 {
+                    if parse_hex_u32(src, i + 3, end) is .Some(cp) {
+                        if is_unicode_scalar(cp) {
+                            std.text.push_scalar(mut out, cp)
+                            i = end + 1
+                            continue
+                        }
+                    }
+                }
+            } else if i + 6 <= n {
+                if parse_hex_u32(src, i + 2, i + 6) is .Some(cp) {
+                    if is_unicode_scalar(cp) {
+                        std.text.push_scalar(mut out, cp)
+                        i += 6
+                        continue
+                    }
+                }
+            }
+        }
+        let dec = std.text.decode_char(src, i)
+        out.push(src[i..i + dec.len])
+        i += dec.len
+    }
+    out
+}
+
+pub fn parse_hex_u32(src: str, lo: u64, hi: u64) -> Option<u32> {
+    if hi <= lo { return .None }
+    let acc: u32 = 0
+    let i = lo
+    while i < hi {
+        let b = src.byte(i)
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_u32()
+        } else {
+            return .None
+        }
+        acc = acc * 16 + d
+        i += 1
+    }
+    .Some(acc)
+}
+
+pub fn is_unicode_scalar(cp: u32) -> bool {
+    cp < 0x110000 && (cp < 0xd800 || cp > 0xdfff)
+}
+
+/// Returns `base`, `base_0`, `base_1`, ... absent from both `raw` and `unescaped`.
+pub fn fresh_ident(base: str, raw: str, unescaped: str) -> str {
+    if !raw.contains(base) && !unescaped.contains(base) { return base.clone() }
+    let suffix: u64 = 0
+    loop {
+        let candidate = "${base}_${suffix}"
+        if !raw.contains(candidate) && !unescaped.contains(candidate) {
+            return candidate
+        }
+        suffix += 1
+    }
+}
+
+/// Decodes a JS string literal (`"..."` or `'...'`) into its string value.
+pub fn unquote_js_string(raw: str) -> str {
+    if raw.len() < 2 { return "" }
+    let inner = raw[1..raw.len() - 1]
+    if !inner.contains("\\") { return inner.clone() }
+    let n = inner.len()
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        let b = inner.byte(i)
+        if b == '\\' && i + 1 < n {
+            let nxt = inner.byte(i + 1)
+            if nxt == 'n' { out.push("\n"); i += 2 }
+            else if nxt == 'r' { out.push("\r"); i += 2 }
+            else if nxt == 't' { out.push("\t"); i += 2 }
+            else if nxt == 'b' { std.text.push_scalar(mut out, 8); i += 2 }
+            else if nxt == 'f' { std.text.push_scalar(mut out, 12); i += 2 }
+            else if nxt == 'v' { std.text.push_scalar(mut out, 11); i += 2 }
+            else if nxt == '0' && (i + 2 >= n || inner.byte(i + 2) < '0' || inner.byte(i + 2) > '9') {
+                std.text.push_scalar(mut out, 0)
+                i += 2
+            }
+            else if nxt == '\\' || nxt == '\'' || nxt == '"' {
+                out.push(inner[i + 1..i + 2])
+                i += 2
+            }
+            else if nxt == '\n' { i += 2 }
+            else if nxt == '\r' {
+                i += if i + 2 < n && inner.byte(i + 2) == '\n' { 3 } else { 2 }
+            }
+            else if nxt == 'x' && i + 4 <= n {
+                if parse_hex_u32(inner, i + 2, i + 4) is .Some(cp) {
+                    std.text.push_scalar(mut out, cp)
+                    i += 4
+                } else {
+                    out.push("x")
+                    i += 2
+                }
+            }
+            else if nxt == 'u' {
+                if i + 2 < n && inner.byte(i + 2) == '{' {
+                    let end = i + 3
+                    while end < n && inner.byte(end) != '}' { end += 1 }
+                    if end < n && parse_hex_u32(inner, i + 3, end) is .Some(cp) {
+                        if is_unicode_scalar(cp) { std.text.push_scalar(mut out, cp) }
+                        i = end + 1
+                    } else {
+                        out.push("u")
+                        i += 2
+                    }
+                } else if i + 6 <= n {
+                    if parse_hex_u32(inner, i + 2, i + 6) is .Some(cp) {
+                        if is_unicode_scalar(cp) { std.text.push_scalar(mut out, cp) }
+                        i += 6
+                    } else {
+                        out.push("u")
+                        i += 2
+                    }
+                } else {
+                    out.push("u")
+                    i += 2
+                }
+            }
+            else {
+                let dec = std.text.decode_char(inner, i + 1)
+                out.push(inner[i + 1..i + 1 + dec.len])
+                i = i + 1 + dec.len
+            }
+        } else {
+            let dec = std.text.decode_char(inner, i)
+            out.push(inner[i..i + dec.len])
+            i += dec.len
+        }
+    }
+    out
+}
+
+/// Checks `source` and strips erasable TypeScript using `psychoscript`'s own stripper and parser.
+/// Caller must ensure `source` contains no top-level `import`/`export` when preserving source text.
+pub fn ps_strip_plain_ts(source: str) -> str fails { CompileError } {
+    let r = ps.ps_lower_esm_to_cjs(source, true, 0)
+    if !r.ok { fail CompileError { message: r.error.clone() } }
+    r.code
+}

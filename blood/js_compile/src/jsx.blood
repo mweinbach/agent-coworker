@@ -1,0 +1,1937 @@
+/// Streaming-tolerant JSX/TSX compiler for inline GenUI (`ui`) blocks.
+///
+/// Replaces `crates/cowork-visualization/src/compiler.rs`. Compiles to classic JSX calls
+/// (`__h` / `__Frag`, `Object.assign` for mixed/spread props, rejecting XML namespaces), lowers
+/// TypeScript enums/parameter properties/namespaces via [[desugar_ts]], and strips remaining
+/// erasable TypeScript through `psychoscript`.
+namespace js_compile
+
+/// Matches `cowork_protocol::genui::MAX_GENUI_SOURCE_BYTES`.
+pub const MAX_GENUI_SOURCE_BYTES: u64 = 32768
+
+/// Compiles a GenUI JSX/TSX block into a plain JavaScript module declaring `__CoworkGenUi`.
+/// When `complete` is `false`, attempts to repair/auto-close the streaming prefix first.
+pub fn compile_ui(source: str, complete: bool) -> CompiledUiProgram fails { CompileError } {
+    if source.len() > MAX_GENUI_SOURCE_BYTES {
+        fail CompileError { message: "UI block exceeds ${MAX_GENUI_SOURCE_BYTES} UTF-8 bytes" }
+    }
+    let trimmed = source.trim()
+    if trimmed == "" {
+        fail CompileError { message: "UI block is empty" }
+    }
+    let source_hash = sha256_hex(source)
+    if complete {
+        let code = compile_candidate(trimmed)?
+        return CompiledUiProgram { code, source_hash, complete: true }
+    }
+    let last_err = "Incomplete UI block"
+    let candidates = repair_streaming_source(source)
+    for i in 0..candidates.len() {
+        let cand = candidates[i].trim()
+        if cand == "" { continue }
+        let res = try { compile_candidate(cand)? } catch {
+            CompileError { message } => {
+                last_err = message
+                continue
+            }
+        }
+        return CompiledUiProgram { code: res, source_hash, complete: false }
+    }
+    fail CompileError { message: last_err }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Streaming repair & JSX semicolon insertion (ported from compiler.rs)
+// ---------------------------------------------------------------------------
+
+priv enum Ctx {
+    JsBrace,
+    JsParen,
+    JsBracket,
+    JsxTag { name: str },
+    JsxExpr { open_brace: u64 },
+    TemplateExpr,
+}
+
+@derive(Copy, Eq)
+priv enum ScanMode {
+    Js,
+    JsxChildren,
+}
+
+@derive(Copy, Eq)
+priv enum PrevTok {
+    Start,
+    ExprOp,
+    ExprEnd,
+    KeywordExpr,
+    Newline,
+}
+
+priv struct SafeEnd {
+    pos: u64,
+    stack: Vec<Ctx>,
+}
+
+priv struct TagOpen {
+    pos: u64,
+    name: str,
+}
+
+/// Generates progressively safer repaired JSX/TSX candidates for an in-flight streaming block.
+pub fn repair_streaming_source(src: str) -> Vec<str> {
+    let len = src.len()
+    let i: u64 = 0
+    let stack: Vec<Ctx> = []
+    let mode = ScanMode.Js
+    let prev = PrevTok.Start
+    let last_safe_ends: Vec<SafeEnd> = []
+
+    let active_line_comment = false
+    let active_block_comment: Option<u64> = .None
+    let active_string: Option<u8> = .None
+    let active_template: Option<u64> = .None
+    let active_tag_open: Option<u64> = .None
+    let active_tag_close: Option<u64> = .None
+
+    let tag_open_stack: Vec<TagOpen> = []
+    let current_tag_name = ""
+    let reading_tag_name = false
+    let attr_quote: Option<u8> = .None
+
+    let in_template_text = false
+    let template_start_stack: Vec<u64> = []
+
+    let has_partial = false
+    let partial_pos: u64 = 0
+    let partial_closer = ""
+
+    while i < len {
+        let b = src.byte(i)
+        if active_line_comment {
+            if b == '\n' || b == '\r' {
+                active_line_comment = false
+                if mode == ScanMode.Js && prev == PrevTok.ExprEnd && is_stmt_boundary(stack) {
+                    push_safe(mut last_safe_ends, i, stack)
+                }
+            }
+            i += 1
+            continue
+        }
+        if active_block_comment is .Some(_) {
+            if b == '*' && i + 1 < len && src.byte(i + 1) == '/' {
+                active_block_comment = .None
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if active_string is .Some(q) {
+            if b == '\\' && i + 1 < len {
+                let dec = std.text.decode_char(src, i + 1)
+                i = i + 1 + dec.len
+                continue
+            }
+            if b == q {
+                active_string = .None
+                prev = PrevTok.ExprEnd
+            }
+            let dec = std.text.decode_char(src, i)
+            i += dec.len
+            continue
+        }
+        if in_template_text {
+            if b == '\\' && i + 1 < len {
+                let dec = std.text.decode_char(src, i + 1)
+                i = i + 1 + dec.len
+                continue
+            }
+            if b == '`' {
+                in_template_text = false
+                let _ = template_start_stack.pop() catch { NotFound { .. } => 0 }
+                active_template = if template_start_stack.len() > 0 { .Some(template_start_stack[template_start_stack.len() - 1]) } else { .None }
+                prev = PrevTok.ExprEnd
+                i += 1
+                continue
+            }
+            if b == '$' && i + 1 < len && src.byte(i + 1) == '{' {
+                in_template_text = false
+                stack.push(Ctx.TemplateExpr)
+                prev = PrevTok.ExprOp
+                i += 2
+                continue
+            }
+            let dec = std.text.decode_char(src, i)
+            i += dec.len
+            continue
+        }
+        if active_tag_close is .Some(_) {
+            if b == '>' {
+                active_tag_close = .None
+                while stack.len() > 0 {
+                    let top = stack.pop() catch { NotFound { .. } => break }
+                    if top is Ctx.JsxTag { .. } { break }
+                }
+                mode = if top_is_jsx_tag(stack) { ScanMode.JsxChildren } else { ScanMode.Js }
+                prev = PrevTok.ExprEnd
+                if mode == ScanMode.Js && is_stmt_boundary(stack) {
+                    push_safe(mut last_safe_ends, i + 1, stack)
+                }
+            }
+            i += 1
+            continue
+        }
+        if active_tag_open is .Some(open_lt) {
+            if attr_quote is .Some(q) {
+                if b == q { attr_quote = .None }
+                let dec = std.text.decode_char(src, i)
+                i += dec.len
+                continue
+            }
+            if reading_tag_name {
+                if is_ascii_ident_part(b) || b == '-' || b == '.' {
+                    current_tag_name.push(src[i..i + 1])
+                    i += 1
+                    continue
+                }
+                reading_tag_name = false
+            }
+            if b == '"' || b == '\'' {
+                attr_quote = .Some(b)
+                i += 1
+            } else if b == '{' {
+                if tag_open_stack.len() == 0 && has_partial && partial_pos < open_lt {
+                    has_partial = false
+                }
+                tag_open_stack.push(TagOpen { pos: open_lt, name: std.mem.take(mut current_tag_name) })
+                active_tag_open = .None
+                stack.push(Ctx.JsxExpr { open_brace: i })
+                mode = ScanMode.Js
+                prev = PrevTok.ExprOp
+                i += 1
+            } else if b == '/' && i + 1 < len && src.byte(i + 1) == '>' {
+                active_tag_open = .None
+                current_tag_name.clear()
+                mode = if top_is_jsx_tag(stack) { ScanMode.JsxChildren } else { ScanMode.Js }
+                prev = PrevTok.ExprEnd
+                if mode == ScanMode.Js && is_stmt_boundary(stack) {
+                    push_safe(mut last_safe_ends, i + 2, stack)
+                }
+                i += 2
+            } else if b == '>' {
+                let name = std.mem.take(mut current_tag_name)
+                active_tag_open = .None
+                stack.push(Ctx.JsxTag { name })
+                mode = ScanMode.JsxChildren
+                i += 1
+            } else {
+                let dec = std.text.decode_char(src, i)
+                i += dec.len
+            }
+            continue
+        }
+
+        if mode == ScanMode.JsxChildren {
+            if b == '<' && i + 1 < len && src.byte(i + 1) == '/' {
+                active_tag_close = .Some(i)
+                i += 2
+            } else if b == '<' {
+                active_tag_open = .Some(i)
+                current_tag_name.clear()
+                reading_tag_name = true
+                attr_quote = .None
+                i += 1
+            } else if b == '{' {
+                stack.push(Ctx.JsxExpr { open_brace: i })
+                mode = ScanMode.Js
+                prev = PrevTok.ExprOp
+                i += 1
+            } else {
+                let dec = std.text.decode_char(src, i)
+                i += dec.len
+            }
+            continue
+        }
+
+        // ScanMode.Js
+        if b == '/' && i + 1 < len && src.byte(i + 1) == '/' {
+            active_line_comment = true
+            i += 2
+        } else if b == '/' && i + 1 < len && src.byte(i + 1) == '*' {
+            active_block_comment = .Some(i)
+            i += 2
+        } else if b == '/' && prev != PrevTok.ExprEnd {
+            if scan_regex(src, i) is .Some(re_end) {
+                prev = PrevTok.ExprEnd
+                i = re_end
+            } else {
+                prev = PrevTok.ExprOp
+                i += 1
+            }
+        } else if b == '"' || b == '\'' {
+            active_string = .Some(b)
+            i += 1
+        } else if b == '`' {
+            in_template_text = true
+            template_start_stack.push(i)
+            active_template = .Some(i)
+            i += 1
+        } else if b == '<' && can_start_jsx(prev, src, i) {
+            active_tag_open = .Some(i)
+            current_tag_name.clear()
+            reading_tag_name = true
+            attr_quote = .None
+            i += 1
+        } else if b == '{' {
+            stack.push(Ctx.JsBrace)
+            prev = PrevTok.Start
+            i += 1
+        } else if b == '(' {
+            stack.push(Ctx.JsParen)
+            prev = PrevTok.ExprOp
+            i += 1
+        } else if b == '[' {
+            stack.push(Ctx.JsBracket)
+            prev = PrevTok.ExprOp
+            i += 1
+        } else if b == '}' {
+            if stack.len() == 0 { break }
+            let popped = stack.pop() catch { NotFound { .. } => break }
+            match popped {
+                Ctx.JsxExpr { .. } => {
+                    if tag_open_stack.len() == 1 && has_partial {
+                        partial_pos = i + 1
+                        partial_closer = " />"
+                    }
+                    if tag_open_stack.len() > 0 {
+                        let saved = tag_open_stack.pop() catch { NotFound { .. } => break }
+                        active_tag_open = .Some(saved.pos)
+                        current_tag_name = saved.name
+                        reading_tag_name = false
+                    } else {
+                        mode = ScanMode.JsxChildren
+                    }
+                }
+                Ctx.TemplateExpr => { in_template_text = true }
+                Ctx.JsBrace => {
+                    prev = PrevTok.ExprEnd
+                    if in_growing_list(src, stack, tag_open_stack) {
+                        has_partial = true
+                        partial_pos = i + 1
+                        partial_closer = "]} />"
+                    }
+                    if is_stmt_boundary(stack) {
+                        push_safe(mut last_safe_ends, i + 1, stack)
+                    }
+                }
+                other => {
+                    stack.push(other)
+                    break
+                }
+            }
+            i += 1
+        } else if b == ')' {
+            if stack.len() > 0 && stack[stack.len() - 1] is Ctx.JsParen {
+                let _ = stack.pop() catch { NotFound { .. } => Ctx.JsParen }
+                prev = PrevTok.ExprEnd
+            }
+            i += 1
+        } else if b == ']' {
+            if stack.len() > 0 && stack[stack.len() - 1] is Ctx.JsBracket {
+                let _ = stack.pop() catch { NotFound { .. } => Ctx.JsBracket }
+                prev = PrevTok.ExprEnd
+                if in_growing_list(src, stack, tag_open_stack) {
+                    has_partial = true
+                    partial_pos = i + 1
+                    partial_closer = "]} />"
+                }
+            }
+            i += 1
+        } else if b == ',' {
+            if prev == PrevTok.ExprEnd && in_growing_list(src, stack, tag_open_stack) {
+                has_partial = true
+                partial_pos = i
+                partial_closer = "]} />"
+            }
+            prev = PrevTok.ExprOp
+            i += 1
+        } else if b == ';' {
+            prev = PrevTok.Start
+            if is_stmt_boundary(stack) { push_safe(mut last_safe_ends, i + 1, stack) }
+            i += 1
+        } else if b == '\n' || b == '\r' {
+            if prev == PrevTok.ExprEnd && is_stmt_boundary(stack) { push_safe(mut last_safe_ends, i, stack) }
+            if prev != PrevTok.ExprOp && prev != PrevTok.KeywordExpr { prev = PrevTok.Newline }
+            i += 1
+        } else if b == ' ' || b == '\t' || b == 0x0b || b == 0x0c {
+            i += 1
+        } else if b == '=' && i + 1 < len && src.byte(i + 1) == '>' {
+            prev = PrevTok.ExprOp
+            i += 2
+        } else if is_jsx_scan_op(b) {
+            prev = PrevTok.ExprOp
+            i += 1
+        } else if is_ascii_ident_start(b) {
+            let start = i
+            i += 1
+            while i < len && is_ascii_ident_part(src.byte(i)) { i += 1 }
+            let word = src[start..i]
+            prev = if is_scan_kw_expr(word) { PrevTok.KeywordExpr } else { PrevTok.ExprEnd }
+        } else if is_digit(b) {
+            i += 1
+            while i < len && (is_ascii_ident_part(src.byte(i)) || src.byte(i) == '.') { i += 1 }
+            prev = PrevTok.ExprEnd
+        } else {
+            let dec = std.text.decode_char(src, i)
+            i += dec.len
+        }
+    }
+
+    let out: Vec<str> = []
+    let cut = len
+    let close_stack = stack.clone()
+    let needs_newline = false
+    let skip_primary = false
+
+    let open_tag_pos: Option<u64> = if tag_open_stack.len() > 0 { .Some(tag_open_stack[0].pos) } else { active_tag_open }
+    if open_tag_pos is .Some(open_lt) {
+        cut = open_lt
+        while close_stack.len() > 0 {
+            let top = close_stack[close_stack.len() - 1]
+            if top is Ctx.JsxTag { .. } { break }
+            if top is Ctx.JsxExpr { open_brace } {
+                if open_brace < open_lt { break }
+            }
+            if tag_open_stack.len() == 0 { break }
+            let _ = close_stack.pop() catch { NotFound { .. } => break }
+        }
+    } else if active_tag_close is .Some(close_lt) {
+        cut = close_lt
+    } else if mode == ScanMode.Js {
+        if last_jsx_expr_index(close_stack) is .Some(idx) {
+            if close_stack[idx] is Ctx.JsxExpr { open_brace } {
+                cut = open_brace
+                truncate_ctx(mut close_stack, idx)
+            }
+        } else if active_string is .Some(_) || active_template is .Some(_) {
+            skip_primary = true
+        } else if active_block_comment is .Some(c_start) {
+            if prev == PrevTok.ExprOp || prev == PrevTok.KeywordExpr { skip_primary = true } else { cut = c_start }
+        } else if active_line_comment {
+            if prev == PrevTok.ExprOp || prev == PrevTok.KeywordExpr { skip_primary = true } else { needs_newline = true }
+        } else if prev == PrevTok.ExprOp || prev == PrevTok.KeywordExpr {
+            skip_primary = true
+        }
+    } else if active_string is .Some(_) || active_template is .Some(_) {
+        skip_primary = true
+    } else if active_block_comment is .Some(c_start) {
+        cut = c_start
+    } else if active_line_comment {
+        needs_newline = true
+    }
+
+    if open_tag_pos is .Some(open_lt) {
+        if in_template_text && template_start_stack.len() == 1 && in_growing_code(src, stack, tag_open_stack) {
+            let tend = src.len()
+            while tend > 0 && (src.byte(tend - 1) == '\\' || src.byte(tend - 1) == '$') { tend -= 1 }
+            if tend > template_start_stack[0] {
+                has_partial = true
+                partial_pos = tend
+                partial_closer = "`} />"
+            }
+        }
+        if has_partial && partial_pos > open_lt {
+            let s = src[0..partial_pos].clone()
+            s.push(partial_closer)
+            append_closers(mut s, close_stack)
+            push_unique_str(mut out, s)
+        }
+    }
+
+    if !skip_primary {
+        let s = if cut == len && needs_newline {
+            let t = src.clone()
+            t.push("\n")
+            t
+        } else {
+            src[0..cut].clone()
+        }
+        append_closers(mut s, close_stack)
+        push_unique_str(mut out, s)
+    }
+
+    if last_jsx_expr_index(close_stack) is .Some(idx) {
+        if close_stack[idx] is Ctx.JsxExpr { open_brace } {
+            let s = src[0..open_brace].clone()
+            let sub: Vec<Ctx> = [close_stack[j].clone() for j in 0..idx]
+            append_closers(mut s, sub)
+            push_unique_str(mut out, s)
+        }
+    }
+
+    let si = last_safe_ends.len()
+    while si > 0 {
+        si -= 1
+        let se = last_safe_ends[si]
+        let s = src[0..se.pos].clone()
+        append_closers(mut s, se.stack)
+        push_unique_str(mut out, s)
+    }
+
+    if active_string is .None && active_template is .None && active_block_comment is .None && stack.len() == 0 {
+        push_unique_str(mut out, src)
+    }
+    out
+}
+
+/// Inserts explicit semicolons where a top-level JS statement or closed JSX element is followed on
+/// a new line by a JSX tag (or another statement after a top-level JSX tag).
+pub fn insert_jsx_semicolons(src: str) -> str {
+    let len = src.len()
+    let out = ""
+    let i: u64 = 0
+    let stack: Vec<Ctx> = []
+    let mode = ScanMode.Js
+    let prev = PrevTok.Start
+    let active_tag_open = false
+    let tag_open_depth: u64 = 0
+    let active_tag_close = false
+    let attr_quote: Option<u8> = .None
+    let in_template_text = false
+
+    while i < len {
+        let b = src.byte(i)
+        if in_template_text {
+            if b == '\\' && i + 1 < len {
+                let dec = std.text.decode_char(src, i + 1)
+                let end = i + 1 + dec.len
+                out.push(src[i..end])
+                i = end
+                continue
+            }
+            if b == '`' {
+                in_template_text = false
+                prev = PrevTok.ExprEnd
+                out.push("`")
+                i += 1
+                continue
+            }
+            if b == '$' && i + 1 < len && src.byte(i + 1) == '{' {
+                in_template_text = false
+                stack.push(Ctx.TemplateExpr)
+                prev = PrevTok.ExprOp
+                out.push(r"${")
+                i += 2
+                continue
+            }
+            let dec = std.text.decode_char(src, i)
+            out.push(src[i..i + dec.len])
+            i += dec.len
+            continue
+        }
+        if active_tag_close {
+            let dec = std.text.decode_char(src, i)
+            out.push(src[i..i + dec.len])
+            i += dec.len
+            if b == '>' {
+                active_tag_close = false
+                while stack.len() > 0 {
+                    let top = stack.pop() catch { NotFound { .. } => break }
+                    if top is Ctx.JsxTag { .. } { break }
+                }
+                mode = if top_is_jsx_tag(stack) { ScanMode.JsxChildren } else { ScanMode.Js }
+                prev = PrevTok.ExprEnd
+                if mode == ScanMode.Js && is_stmt_boundary(stack) {
+                    maybe_insert_after_top_level_jsx(src, i, mut out)
+                }
+            }
+            continue
+        }
+        if active_tag_open {
+            if attr_quote is .Some(q) {
+                if b == q { attr_quote = .None }
+                let dec = std.text.decode_char(src, i)
+                out.push(src[i..i + dec.len])
+                i += dec.len
+                continue
+            }
+            if b == '"' || b == '\'' {
+                attr_quote = .Some(b)
+                out.push(src[i..i + 1])
+                i += 1
+            } else if b == '{' {
+                tag_open_depth += 1
+                active_tag_open = false
+                stack.push(Ctx.JsxExpr { open_brace: i })
+                mode = ScanMode.Js
+                prev = PrevTok.ExprOp
+                out.push("{")
+                i += 1
+            } else if b == '/' && i + 1 < len && src.byte(i + 1) == '>' {
+                active_tag_open = false
+                out.push("/>")
+                i += 2
+                mode = if top_is_jsx_tag(stack) { ScanMode.JsxChildren } else { ScanMode.Js }
+                prev = PrevTok.ExprEnd
+                if mode == ScanMode.Js && is_stmt_boundary(stack) {
+                    maybe_insert_after_top_level_jsx(src, i, mut out)
+                }
+            } else if b == '>' {
+                active_tag_open = false
+                stack.push(Ctx.JsxTag { name: "" })
+                mode = ScanMode.JsxChildren
+                out.push(">")
+                i += 1
+            } else {
+                let dec = std.text.decode_char(src, i)
+                out.push(src[i..i + dec.len])
+                i += dec.len
+            }
+            continue
+        }
+        if mode == ScanMode.JsxChildren {
+            if b == '<' && i + 1 < len && src.byte(i + 1) == '/' {
+                active_tag_close = true
+                out.push("</")
+                i += 2
+            } else if b == '<' {
+                active_tag_open = true
+                out.push("<")
+                i += 1
+            } else if b == '{' {
+                stack.push(Ctx.JsxExpr { open_brace: i })
+                mode = ScanMode.Js
+                prev = PrevTok.ExprOp
+                out.push("{")
+                i += 1
+            } else {
+                let dec = std.text.decode_char(src, i)
+                out.push(src[i..i + dec.len])
+                i += dec.len
+            }
+            continue
+        }
+        // ScanMode.Js
+        if b == '/' && i + 1 < len && src.byte(i + 1) == '/' {
+            let end = src.find_from("\n", i) catch { NotFound { .. } => len }
+            if prev == PrevTok.ExprEnd && is_stmt_boundary(stack) && next_line_starts_jsx(src, end) {
+                out.push(";")
+                prev = PrevTok.Start
+            }
+            out.push(src[i..end])
+            i = end
+        } else if b == '/' && i + 1 < len && src.byte(i + 1) == '*' {
+            let end = try { src.find_from("*/", i + 2)? + 2 } catch { NotFound { .. } => len }
+            out.push(src[i..end])
+            i = end
+        } else if b == '/' && prev != PrevTok.ExprEnd {
+            if scan_regex(src, i) is .Some(re_end) {
+                out.push(src[i..re_end])
+                prev = PrevTok.ExprEnd
+                i = re_end
+            } else {
+                prev = PrevTok.ExprOp
+                out.push("/")
+                i += 1
+            }
+        } else if b == '"' || b == '\'' {
+            let q = b
+            out.push(src[i..i + 1])
+            i += 1
+            while i < len {
+                let c = src.byte(i)
+                if c == '\\' && i + 1 < len {
+                    let dec = std.text.decode_char(src, i + 1)
+                    let end = i + 1 + dec.len
+                    out.push(src[i..end])
+                    i = end
+                    continue
+                }
+                let dec = std.text.decode_char(src, i)
+                out.push(src[i..i + dec.len])
+                i += dec.len
+                if c == q { break }
+            }
+            prev = PrevTok.ExprEnd
+        } else if b == '`' {
+            in_template_text = true
+            out.push("`")
+            i += 1
+        } else if b == '<' && can_start_jsx(prev, src, i) {
+            active_tag_open = true
+            out.push("<")
+            i += 1
+        } else if b == '{' {
+            stack.push(Ctx.JsBrace)
+            prev = PrevTok.Start
+            out.push("{")
+            i += 1
+        } else if b == '(' {
+            stack.push(Ctx.JsParen)
+            prev = PrevTok.ExprOp
+            out.push("(")
+            i += 1
+        } else if b == '[' {
+            stack.push(Ctx.JsBracket)
+            prev = PrevTok.ExprOp
+            out.push("[")
+            i += 1
+        } else if b == '}' {
+            if stack.len() > 0 {
+                let popped = stack.pop() catch { NotFound { .. } => Ctx.JsBrace }
+                match popped {
+                    Ctx.JsxExpr { .. } => {
+                        if tag_open_depth > 0 {
+                            tag_open_depth -= 1
+                            active_tag_open = true
+                        } else {
+                            mode = ScanMode.JsxChildren
+                        }
+                    }
+                    Ctx.TemplateExpr => { in_template_text = true }
+                    _ => { prev = PrevTok.ExprEnd }
+                }
+            } else {
+                prev = PrevTok.ExprEnd
+            }
+            out.push("}")
+            i += 1
+        } else if b == ')' {
+            if stack.len() > 0 && stack[stack.len() - 1] is Ctx.JsParen {
+                let _ = stack.pop() catch { NotFound { .. } => Ctx.JsParen }
+                prev = PrevTok.ExprEnd
+            }
+            out.push(")")
+            i += 1
+        } else if b == ']' {
+            if stack.len() > 0 && stack[stack.len() - 1] is Ctx.JsBracket {
+                let _ = stack.pop() catch { NotFound { .. } => Ctx.JsBracket }
+                prev = PrevTok.ExprEnd
+            }
+            out.push("]")
+            i += 1
+        } else if b == ';' {
+            prev = PrevTok.Start
+            out.push(";")
+            i += 1
+        } else if b == '\n' {
+            if prev == PrevTok.ExprEnd && is_stmt_boundary(stack) && next_line_starts_jsx(src, i + 1) {
+                out.push(";")
+            }
+            if prev != PrevTok.ExprOp && prev != PrevTok.KeywordExpr { prev = PrevTok.Newline }
+            out.push("\n")
+            i += 1
+        } else if b == ' ' || b == '\t' || b == '\r' {
+            out.push(src[i..i + 1])
+            i += 1
+        } else if b == '=' && i + 1 < len && src.byte(i + 1) == '>' {
+            prev = PrevTok.ExprOp
+            out.push("=>")
+            i += 2
+        } else if b == ',' || is_jsx_scan_op(b) {
+            prev = PrevTok.ExprOp
+            out.push(src[i..i + 1])
+            i += 1
+        } else if is_ascii_ident_start(b) {
+            let start = i
+            i += 1
+            while i < len && is_ascii_ident_part(src.byte(i)) { i += 1 }
+            let word = src[start..i]
+            out.push(word)
+            prev = if is_scan_kw_expr(word) { PrevTok.KeywordExpr } else { PrevTok.ExprEnd }
+        } else if is_digit(b) {
+            let start = i
+            i += 1
+            while i < len && (is_ascii_ident_part(src.byte(i)) || src.byte(i) == '.') { i += 1 }
+            out.push(src[start..i])
+            prev = PrevTok.ExprEnd
+        } else {
+            let dec = std.text.decode_char(src, i)
+            out.push(src[i..i + dec.len])
+            i += dec.len
+        }
+    }
+    out
+}
+
+priv fn push_safe(mut ends: Vec<SafeEnd>, pos: u64, st: Vec<Ctx>) {
+    if ends.len() == 0 || ends[ends.len() - 1].pos != pos {
+        ends.push(SafeEnd { pos, stack: st.clone() })
+        if ends.len() > 8 {
+            let trimmed: Vec<SafeEnd> = [ends[j].clone() for j in 1..ends.len()]
+            ends = trimmed
+        }
+    }
+}
+
+priv fn push_unique_str(mut out: Vec<str>, s: str) {
+    if s.trim() == "" || out.contains(s) { return }
+    out.push(s.clone())
+}
+
+priv fn top_is_jsx_tag(stack: Vec<Ctx>) -> bool {
+    stack.len() > 0 && stack[stack.len() - 1] is Ctx.JsxTag { .. }
+}
+
+priv fn is_stmt_boundary(stack: Vec<Ctx>) -> bool {
+    for i in 0..stack.len() {
+        if !(stack[i] is Ctx.JsBrace) { return false }
+    }
+    true
+}
+
+priv fn last_jsx_expr_index(stack: Vec<Ctx>) -> Option<u64> {
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        if stack[i] is Ctx.JsxExpr { .. } { return .Some(i) }
+    }
+    .None
+}
+
+priv fn truncate_ctx(mut stack: Vec<Ctx>, keep: u64) {
+    while stack.len() > keep {
+        let _ = stack.pop() catch { NotFound { .. } => break }
+    }
+}
+
+priv fn append_closers(mut out: str, stack: Vec<Ctx>) {
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        match stack[i] {
+            Ctx.JsxTag { name } => { out.push("</"); out.push(name); out.push(">") }
+            Ctx.JsParen => out.push(")")
+            Ctx.JsBracket => out.push("]")
+            Ctx.JsBrace | Ctx.JsxExpr { .. } | Ctx.TemplateExpr => out.push("}")
+        }
+    }
+}
+
+priv struct OpenAttr {
+    tag: str,
+    attr: str,
+    open_lt: u64,
+}
+
+priv fn open_attribute(src: str, stack: Vec<Ctx>, tags: Vec<TagOpen>, depth: u64) -> Option<OpenAttr> {
+    if tags.len() != 1 || stack.len() <= depth { return .None }
+    let idx = stack.len() - depth - 1
+    let Ctx.JsxExpr { open_brace } = stack[idx] else { return .None }
+    let open_lt = tags[0].pos
+    if open_brace <= open_lt { return .None }
+    let head = src[open_lt..open_brace].trim_end()
+    let before = std.text.strip_suffix(head, "=") catch { NotFound { .. } => return .None }
+    let start = before.len()
+    while start > 0 {
+        let b = before.byte(start - 1)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+            start -= 1
+        } else {
+            break
+        }
+    }
+    .Some(OpenAttr { tag: tags[0].name.clone(), attr: before[start..before.len()].clone(), open_lt })
+}
+
+priv fn in_growing_list(src: str, stack: Vec<Ctx>, tags: Vec<TagOpen>) -> bool {
+    if stack.len() == 0 || !(stack[stack.len() - 1] is Ctx.JsBracket) { return false }
+    let .Some(oa) = open_attribute(src, stack, tags, 1) else { return false }
+    if oa.tag == "Table" || oa.tag == "DataTable" {
+        if oa.attr != "rows" && oa.attr != "data" { return false }
+        let tail = src[oa.open_lt..src.len()]
+        if tail.contains("columns=") { return true }
+        let needle = "${oa.attr}={[".clone()
+        let pos = tail.find(needle) catch { NotFound { .. } => return false }
+        let after = tail[pos + needle.len()..tail.len()].trim_start()
+        return after.starts_with("{")
+    }
+    if oa.tag == "Timeline" || oa.tag == "Steps" || oa.tag == "Tree" || oa.tag == "FileTree" || oa.tag == "TreeView" || oa.tag == "Accordion" {
+        return oa.attr == "items" || oa.attr == "steps" || oa.attr == "events" || oa.attr == "nodes"
+    }
+    false
+}
+
+priv fn in_growing_code(src: str, stack: Vec<Ctx>, tags: Vec<TagOpen>) -> bool {
+    let .Some(oa) = open_attribute(src, stack, tags, 0) else { return false }
+    let ok_tag = oa.tag == "CodeBlock" || oa.tag == "Code" || oa.tag == "Pre" || oa.tag == "Terminal" || oa.tag == "Markdown"
+    let ok_attr = oa.attr == "code" || oa.attr == "source" || oa.attr == "value" || oa.attr == "content" || oa.attr == "text"
+    ok_tag && ok_attr
+}
+
+priv fn is_jsx_scan_op(b: u8) -> bool {
+    b == '=' || b == ':' || b == '?' || b == '!' || b == '&' || b == '|' || b == '+' || b == '-'
+        || b == '*' || b == '/' || b == '%' || b == '^' || b == '~' || b == '<' || b == '>'
+}
+
+priv fn is_scan_kw_expr(w: view str) -> bool {
+    w == "return" || w == "case" || w == "yield" || w == "await" || w == "of" || w == "in"
+        || w == "else" || w == "throw" || w == "typeof" || w == "void" || w == "delete"
+        || w == "new" || w == "default"
+}
+
+priv fn is_known_lowercase_tag(name: view str) -> bool {
+    name == "a" || name == "article" || name == "aside" || name == "b" || name == "blockquote"
+        || name == "button" || name == "code" || name == "details" || name == "div" || name == "dl"
+        || name == "em" || name == "fieldset" || name == "figure" || name == "footer" || name == "form"
+        || name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6"
+        || name == "header" || name == "hr" || name == "i" || name == "img" || name == "input"
+        || name == "label" || name == "li" || name == "main" || name == "nav" || name == "ol"
+        || name == "p" || name == "pre" || name == "progress" || name == "section" || name == "select"
+        || name == "small" || name == "span" || name == "strong" || name == "svg" || name == "table"
+        || name == "textarea" || name == "ul"
+}
+
+priv fn can_start_jsx(prev: PrevTok, src: str, lt_pos: u64) -> bool {
+    if prev == PrevTok.ExprEnd { return false }
+    if lt_pos + 1 >= src.len() { return true }
+    let first = src.byte(lt_pos + 1)
+    if first == '>' || (first >= 'A' && first <= 'Z') { return true }
+    if first >= 'a' && first <= 'z' {
+        let p = lt_pos + 1
+        while p < src.len() {
+            let c = src.byte(p)
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' {
+                p += 1
+            } else {
+                break
+            }
+        }
+        let name = src[lt_pos + 1..p]
+        let ok_follow = p >= src.len() || is_ascii_ws(src.byte(p)) || src.byte(p) == '>' || src.byte(p) == '/' || src.byte(p) == ':'
+        if prev == PrevTok.Newline { return is_known_lowercase_tag(name) && ok_follow }
+        return ok_follow
+    }
+    false
+}
+
+priv fn is_ascii_ws(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c }
+
+priv fn next_line_starts_jsx(src: str, start: u64) -> bool {
+    let pos = start
+    let n = src.len()
+    loop {
+        while pos < n && is_ascii_ws(src.byte(pos)) { pos += 1 }
+        if pos + 1 < n && src.byte(pos) == '/' && src.byte(pos + 1) == '/' {
+            pos = src.find_from("\n", pos) catch { NotFound { .. } => n }
+        } else if pos + 1 < n && src.byte(pos) == '/' && src.byte(pos + 1) == '*' {
+            pos = try { src.find_from("*/", pos + 2)? + 2 } catch { NotFound { .. } => n }
+        } else {
+            break
+        }
+    }
+    pos < n && src.byte(pos) == '<' && can_start_jsx(PrevTok.Newline, src, pos)
+}
+
+priv fn maybe_insert_after_top_level_jsx(src: str, pos: u64, mut out: str) {
+    let rest = src[pos..src.len()]
+    let trimmed = rest.trim_start()
+    if trimmed == "" || trimmed.starts_with(";") || trimmed.starts_with("}") { return }
+    if trimmed.starts_with("<") && can_start_jsx(PrevTok.Newline, trimmed, 0) {
+        out.push(";")
+        return
+    }
+    if rest.contains("\n") {
+        let kws: Vec<str> = ["const ", "let ", "var ", "function ", "if ", "if(", "for ", "for(", "while ", "return", "export "]
+        for i in 0..kws.len() {
+            if trimmed.starts_with(kws[i]) {
+                out.push(";")
+                return
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Catastrophic backtracking regex check (ported from compiler.rs)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct RegexGroup {
+    repeats: bool,
+    has_literal: bool,
+}
+
+/// Whether `pattern` nests an unbounded quantifier over a repeating group without a fixed separator.
+pub fn regex_may_backtrack_forever(pattern: str) -> bool {
+    let n = pattern.len()
+    let stack: Vec<RegexGroup> = [RegexGroup { repeats: false, has_literal: false }]
+    let i: u64 = 0
+    while i < n {
+        let literal = false
+        let b = pattern.byte(i)
+        if b == '(' {
+            stack.push(RegexGroup { repeats: false, has_literal: false })
+            i += 1
+            if i < n && pattern.byte(i) == '?' {
+                i += 1
+                if i < n && pattern.byte(i) == '<' && !(i + 1 < n && (pattern.byte(i + 1) == '=' || pattern.byte(i + 1) == '!')) {
+                    while i < n && pattern.byte(i) != '>' { i += 1 }
+                }
+                if i < n { i += 1 }
+            }
+            continue
+        }
+        if b == ')' {
+            let group = if stack.len() > 1 {
+                stack.pop() catch { NotFound { .. } => RegexGroup { repeats: false, has_literal: false } }
+            } else {
+                RegexGroup { repeats: false, has_literal: false }
+            }
+            let repeated = is_unbounded_quant(pattern, i + 1)
+            if repeated && group.repeats && !group.has_literal { return true }
+            if stack.len() > 0 {
+                let top = stack.len() - 1
+                stack[top].repeats = stack[top].repeats || repeated || group.repeats
+                let next_opt = i + 1 < n && (pattern.byte(i + 1) == '*' || pattern.byte(i + 1) == '?' || pattern.byte(i + 1) == '{')
+                stack[top].has_literal = stack[top].has_literal || (group.has_literal && !next_opt)
+            }
+            i += 1
+            continue
+        }
+        if b == '[' {
+            i += 1
+            while i < n && pattern.byte(i) != ']' {
+                i += if pattern.byte(i) == '\\' { 2 } else { 1 }
+            }
+        } else if b == '\\' {
+            i += 1
+            if i < n { literal = is_ascii_punct(pattern.byte(i)) }
+        } else if b == '{' {
+            while i < n && pattern.byte(i) != '}' { i += 1 }
+        } else if !(b == '*' || b == '+' || b == '?' || b == '}' || b == '|' || b == '^' || b == '$' || b == '.') {
+            literal = true
+        }
+        if i < n { i += 1 }
+        if stack.len() > 0 {
+            let top = stack.len() - 1
+            stack[top].repeats = stack[top].repeats || is_unbounded_quant(pattern, i)
+            let next_q = i < n && (pattern.byte(i) == '*' || pattern.byte(i) == '+' || pattern.byte(i) == '?' || pattern.byte(i) == '{')
+            stack[top].has_literal = stack[top].has_literal || (literal && !next_q)
+        }
+    }
+    false
+}
+
+priv fn is_unbounded_quant(pattern: str, i: u64) -> bool {
+    if i >= pattern.len() { return false }
+    let b = pattern.byte(i)
+    if b == '*' || b == '+' { return true }
+    if b == '{' {
+        let close = pattern.find_from("}", i + 1) catch { NotFound { .. } => return false }
+        let body_len = close - (i + 1)
+        return body_len > 1 && pattern.byte(close - 1) == ','
+    }
+    false
+}
+
+priv fn is_ascii_punct(b: u8) -> bool {
+    (b >= 33 && b <= 47) || (b >= 58 && b <= 64) || (b >= 91 && b <= 96) || (b >= 123 && b <= 126)
+}
+
+// ---------------------------------------------------------------------------
+// 3. JSX-to-`__h`/`__Frag` compiler (classic runtime, newline-preserving)
+// ---------------------------------------------------------------------------
+
+/// Lowers every JSX element and fragment in `src` to `__h(...)` / `__h(__Frag, ...)` calls while
+/// preserving line counts. Rejects JSX XML namespaces (`<a:b>` / `xml:lang`).
+pub fn lower_jsx(src: str) -> str fails { CompileError } {
+    if !src.contains("<") { return src.clone() }
+    let out = ""
+    let (end, _) = scan_js_with_jsx(src, 0, src.len(), 0, mut out)?
+    let _ = end
+    out
+}
+
+/// Scans JS/TS inside `src[start..limit]` replacing JSX elements with `__h(...)`.
+/// `stop_mode`: `0` = EOF, `1` = matching `}` (for `{expr}` inside JSX).
+/// Returns `(next_pos, stopped_at_rbrace)`.
+priv fn scan_js_with_jsx(
+    src: str,
+    start: u64,
+    limit: u64,
+    stop_mode: u8,
+    mut out: str,
+) -> (u64, bool) fails { CompileError } {
+    let i = start
+    let expr_allowed = true
+    let prev_ctrl = false
+    let prev_was_dot = false
+    let stack: Vec<u8> = []
+    let brace_depth: u64 = 0
+
+    while i < limit {
+        let b = src.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c {
+            out.push(src[i..i + 1])
+            i += 1
+            continue
+        }
+        if b == '/' && i + 1 < limit && src.byte(i + 1) == '/' {
+            let end = src.find_from("\n", i) catch { NotFound { .. } => limit }
+            let e = if end < limit { end } else { limit }
+            out.push(src[i..e])
+            i = e
+            continue
+        }
+        if b == '/' && i + 1 < limit && src.byte(i + 1) == '*' {
+            let end = try { src.find_from("*/", i + 2)? + 2 } catch { NotFound { .. } => limit }
+            let e = if end < limit { end } else { limit }
+            out.push(src[i..e])
+            i = e
+            continue
+        }
+        // Template literal interpolation resume.
+        if b == '}' && stack.len() > 0 && stack[stack.len() - 1] == DELIM_TMPL {
+            let _ = stack.pop() catch { NotFound { .. } => 0u8 }
+            let (end, is_tail) = scan_template_body(src, i + 1)
+            let e = if end < limit { end } else { limit }
+            out.push(src[i..e])
+            if !is_tail { stack.push(DELIM_TMPL) }
+            expr_allowed = !is_tail
+            prev_ctrl = false
+            prev_was_dot = false
+            i = e
+            continue
+        }
+        if b == '`' {
+            let (end, is_tail) = scan_template_body(src, i + 1)
+            let e = if end < limit { end } else { limit }
+            out.push(src[i..e])
+            if !is_tail { stack.push(DELIM_TMPL) }
+            expr_allowed = !is_tail
+            prev_ctrl = false
+            prev_was_dot = false
+            i = e
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let q = b
+            let s0 = i
+            i += 1
+            while i < limit {
+                let c = src.byte(i)
+                if c == '\\' && i + 1 < limit {
+                    let dec = std.text.decode_char(src, i + 1)
+                    i = i + 1 + dec.len
+                    continue
+                }
+                let dec = std.text.decode_char(src, i)
+                i += dec.len
+                if c == q { break }
+            }
+            out.push(src[s0..i])
+            expr_allowed = false
+            prev_ctrl = false
+            prev_was_dot = false
+            continue
+        }
+        if b == '/' && expr_allowed {
+            if scan_regex(src, i) is .Some(re_end) {
+                let e = if re_end < limit { re_end } else { limit }
+                out.push(src[i..e])
+                expr_allowed = false
+                prev_ctrl = false
+                prev_was_dot = false
+                i = e
+                continue
+            }
+        }
+        // Check JSX start vs `<` comparison vs TSX generic arrow `<T,>` / `<T extends U>`.
+        if b == '<' && expr_allowed && !prev_was_dot && is_jsx_element_start(src, i, limit) && !is_tsx_generic_arrow(src, i, limit) {
+            let (next_i, lowered) = parse_jsx_element(src, i, limit)?
+            out.push(lowered)
+            expr_allowed = false
+            prev_ctrl = false
+            prev_was_dot = false
+            i = next_i
+            continue
+        }
+        if b == '{' {
+            stack.push(DELIM_BRACE_BLOCK)
+            brace_depth += 1
+            out.push("{")
+            expr_allowed = true
+            prev_ctrl = false
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if b == '}' {
+            if stop_mode == 1 && brace_depth == 0 {
+                return (i, true)
+            }
+            if stack.len() > 0 && (stack[stack.len() - 1] == DELIM_BRACE_BLOCK || stack[stack.len() - 1] == DELIM_BRACE_EXPR) {
+                let _ = stack.pop() catch { NotFound { .. } => DELIM_BRACE_BLOCK }
+            }
+            if brace_depth > 0 { brace_depth -= 1 }
+            out.push("}")
+            expr_allowed = true
+            prev_ctrl = false
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if b == '(' {
+            stack.push(if prev_ctrl { DELIM_PAREN_CTRL } else { DELIM_PAREN_EXPR })
+            out.push("(")
+            expr_allowed = true
+            prev_ctrl = false
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if b == ')' {
+            let top = if stack.len() > 0 && (stack[stack.len() - 1] == DELIM_PAREN_CTRL || stack[stack.len() - 1] == DELIM_PAREN_EXPR) {
+                stack.pop() catch { NotFound { .. } => DELIM_PAREN_EXPR }
+            } else {
+                DELIM_PAREN_EXPR
+            }
+            out.push(")")
+            expr_allowed = top == DELIM_PAREN_CTRL
+            prev_ctrl = false
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if b == '[' {
+            out.push("[")
+            expr_allowed = true
+            prev_ctrl = false
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if b == ']' {
+            out.push("]")
+            expr_allowed = false
+            prev_ctrl = false
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if b == '.' {
+            if i + 2 < limit && src.byte(i + 1) == '.' && src.byte(i + 2) == '.' {
+                out.push("...")
+                expr_allowed = true
+                prev_was_dot = false
+                i += 3
+            } else {
+                out.push(".")
+                expr_allowed = false
+                prev_was_dot = true
+                i += 1
+            }
+            prev_ctrl = false
+            continue
+        }
+        if b == '=' && i + 1 < limit && src.byte(i + 1) == '>' {
+            out.push("=>")
+            expr_allowed = true
+            prev_ctrl = false
+            prev_was_dot = false
+            i += 2
+            continue
+        }
+        if is_ascii_ident_start(b) {
+            let s0 = i
+            i += 1
+            while i < limit && is_ascii_ident_part(src.byte(i)) { i += 1 }
+            let word = src[s0..i]
+            out.push(word)
+            expr_allowed = !prev_was_dot && is_expr_prefix_kw(word)
+            prev_ctrl = !prev_was_dot && (word == "if" || word == "while" || word == "for" || word == "with")
+            prev_was_dot = false
+            continue
+        }
+        if is_digit(b) {
+            let s0 = i
+            i += 1
+            while i < limit && (is_ascii_ident_part(src.byte(i)) || src.byte(i) == '.') { i += 1 }
+            out.push(src[s0..i])
+            expr_allowed = false
+            prev_ctrl = false
+            prev_was_dot = false
+            continue
+        }
+        if b == '!' && !(i + 1 < limit && src.byte(i + 1) == '=') {
+            let is_postfix = !expr_allowed
+            out.push("!")
+            expr_allowed = !is_postfix
+            prev_ctrl = false
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if (b == '+' || b == '-') && i + 1 < limit && src.byte(i + 1) == b {
+            out.push(src[i..i + 2])
+            expr_allowed = false
+            prev_ctrl = false
+            prev_was_dot = false
+            i += 2
+            continue
+        }
+        let dec = std.text.decode_char(src, i)
+        out.push(src[i..i + dec.len])
+        expr_allowed = true
+        prev_ctrl = false
+        prev_was_dot = false
+        i += dec.len
+    }
+    (i, false)
+}
+
+priv fn is_jsx_element_start(src: str, lt: u64, limit: u64) -> bool {
+    let p = skip_ws_in_jsx(src, lt + 1, limit)
+    if p >= limit { return false }
+    let b = src.byte(p)
+    b == '>' || is_ascii_ident_start(b)
+}
+
+/// In TSX, `<T,>(x) => ...` and `<T extends U>(x) => ...` are generic arrows rather than JSX tags.
+priv fn is_tsx_generic_arrow(src: str, lt: u64, limit: u64) -> bool {
+    let p = skip_ws_in_jsx(src, lt + 1, limit)
+    if p >= limit || !is_ascii_ident_start(src.byte(p)) { return false }
+    // Allow optional `const ` type parameter modifier (`<const T,>`).
+    let w0 = p
+    while p < limit && is_ascii_ident_part(src.byte(p)) { p += 1 }
+    if src[w0..p] == "const" {
+        p = skip_ws_in_jsx(src, p, limit)
+        if p >= limit || !is_ascii_ident_start(src.byte(p)) { return false }
+        while p < limit && is_ascii_ident_part(src.byte(p)) { p += 1 }
+    }
+    p = skip_ws_in_jsx(src, p, limit)
+    if p >= limit { return false }
+    if src.byte(p) == ',' { return true }
+    if p + 7 <= limit && src[p..p + 7] == "extends" && (p + 7 >= limit || !is_ascii_ident_part(src.byte(p + 7))) {
+        return true
+    }
+    false
+}
+
+priv fn skip_ws_in_jsx(src: str, start: u64, limit: u64) -> u64 {
+    let i = start
+    while i < limit && is_ascii_ws(src.byte(i)) { i += 1 }
+    i
+}
+
+priv fn parse_jsx_element(src: str, start: u64, limit: u64) -> (u64, str) fails { CompileError } {
+    let i = skip_ws_in_jsx(src, start + 1, limit)
+    if i >= limit {
+        fail CompileError { message: "line ${line_of(src, start)}: UI syntax error: unterminated JSX tag" }
+    }
+    // Fragment `<> ... </>`
+    if src.byte(i) == '>' {
+        let (next_i, children) = parse_jsx_children(src, i + 1, limit, "", start)?
+        let out = "__h(__Frag, null"
+        for ci in 0..children.len() {
+            out.push(", ")
+            out.push(children[ci])
+        }
+        out.push(")")
+        return (next_i, pad_newlines(src, start, next_i, out))
+    }
+
+    // Read tag name (ident, ident.ident..., hyphenated intrinsic, or rejected `ns:name`).
+    let name_start = i
+    if !is_ascii_ident_start(src.byte(i)) {
+        fail CompileError { message: "line ${line_of(src, start)}: UI syntax error: expected JSX tag name" }
+    }
+    while i < limit {
+        let c = src.byte(i)
+        if is_ascii_ident_part(c) || c == '-' || c == '.' {
+            i += 1
+        } else if c == ':' {
+            fail CompileError { message: "line ${line_of(src, i)}: UI transform error: JSX namespace tags are not supported" }
+        } else {
+            break
+        }
+    }
+    let tag_name = src[name_start..i].clone()
+    let is_intrinsic = tag_name.len() > 0 && tag_name.byte(0) >= 'a' && tag_name.byte(0) <= 'z' && !tag_name.contains(".")
+    let tag_expr = if is_intrinsic { js_quote(tag_name) } else { tag_name.clone() }
+
+    // Skip optional TSX type arguments on component tag: `<List<Item> ... />`.
+    let after_name = skip_ws_in_jsx(src, i, limit)
+    if !is_intrinsic && after_name < limit && src.byte(after_name) == '<' {
+        let depth: i64 = 1
+        let tp = after_name + 1
+        while tp < limit && depth > 0 {
+            let c = src.byte(tp)
+            if c == '<' { depth += 1 }
+            else if c == '>' { depth -= 1 }
+            else if c == '"' || c == '\'' {
+                let q = c
+                tp += 1
+                while tp < limit && src.byte(tp) != q {
+                    tp += if src.byte(tp) == '\\' { 2 } else { 1 }
+                }
+            }
+            if tp < limit { tp += 1 }
+        }
+        i = tp
+    }
+
+    // Parse attributes into `Object.assign` segments when spread props are present.
+    let segments: Vec<str> = []
+    let cur_props: Vec<str> = []
+    let has_spread = false
+    let self_closing = false
+
+    loop {
+        i = skip_ws_in_jsx(src, i, limit)
+        if i >= limit {
+            fail CompileError { message: "line ${line_of(src, start)}: UI syntax error: unterminated opening tag <$tag_name>" }
+        }
+        let b = src.byte(i)
+        if b == '/' && i + 1 < limit && src.byte(i + 1) == '>' {
+            self_closing = true
+            i += 2
+            break
+        }
+        if b == '>' {
+            i += 1
+            break
+        }
+        if b == '{' {
+            let p = skip_ws_in_jsx(src, i + 1, limit)
+            if p + 2 < limit && src.byte(p) == '.' && src.byte(p + 1) == '.' && src.byte(p + 2) == '.' {
+                let expr_out = ""
+                let (after_e, closed) = scan_js_with_jsx(src, p + 3, limit, 1, mut expr_out)?
+                if !closed {
+                    fail CompileError { message: "line ${line_of(src, i)}: UI syntax error: unterminated JSX spread attribute" }
+                }
+                if cur_props.len() > 0 {
+                    segments.push("{ ${std.text.join(cur_props, ", ")} }")
+                    cur_props.clear()
+                }
+                segments.push("(${expr_out.trim()})")
+                has_spread = true
+                i = after_e + 1
+                continue
+            }
+            fail CompileError { message: "line ${line_of(src, i)}: UI syntax error: expected attribute or spread `{...props}`" }
+        }
+        if !is_ascii_ident_start(b) {
+            fail CompileError { message: "line ${line_of(src, i)}: UI syntax error: unexpected character in JSX attribute" }
+        }
+        let attr_start = i
+        while i < limit {
+            let c = src.byte(i)
+            if is_ascii_ident_part(c) || c == '-' {
+                i += 1
+            } else if c == ':' {
+                fail CompileError { message: "line ${line_of(src, i)}: UI transform error: JSX namespace attributes are not supported" }
+            } else {
+                break
+            }
+        }
+        let attr_name = src[attr_start..i].clone()
+        let key_js = if attr_name.contains("-") || is_reserved_attr_key(attr_name) { js_quote(attr_name) } else { attr_name }
+        let eq_pos = skip_ws_in_jsx(src, i, limit)
+        if eq_pos < limit && src.byte(eq_pos) == '=' {
+            let val_pos = skip_ws_in_jsx(src, eq_pos + 1, limit)
+            if val_pos >= limit {
+                fail CompileError { message: "line ${line_of(src, eq_pos)}: UI syntax error: expected attribute value" }
+            }
+            let vb = src.byte(val_pos)
+            if vb == '"' || vb == '\'' {
+                let s0 = val_pos + 1
+                let p = s0
+                while p < limit && src.byte(p) != vb {
+                    let dec = std.text.decode_char(src, p)
+                    p += dec.len
+                }
+                if p >= limit {
+                    fail CompileError { message: "line ${line_of(src, val_pos)}: UI syntax error: unterminated JSX attribute string" }
+                }
+                let decoded = decode_jsx_entities(src[s0..p].clone())
+                cur_props.push("${key_js}: ${js_quote(decoded)}")
+                i = p + 1
+            } else if vb == '{' {
+                let expr_out = ""
+                let (after_e, closed) = scan_js_with_jsx(src, val_pos + 1, limit, 1, mut expr_out)?
+                if !closed {
+                    fail CompileError { message: "line ${line_of(src, val_pos)}: UI syntax error: unterminated JSX attribute expression" }
+                }
+                let trimmed_e = expr_out.trim()
+                if trimmed_e == "" {
+                    fail CompileError { message: "line ${line_of(src, val_pos)}: UI syntax error: JSX attribute expression cannot be empty" }
+                }
+                cur_props.push("${key_js}: (${trimmed_e})")
+                i = after_e + 1
+            } else if vb == '<' {
+                let (after_el, el_js) = parse_jsx_element(src, val_pos, limit)?
+                cur_props.push("${key_js}: ${el_js}")
+                i = after_el
+            } else {
+                fail CompileError { message: "line ${line_of(src, val_pos)}: UI syntax error: expected string or `{expr}` for JSX attribute" }
+            }
+        } else {
+            cur_props.push("${key_js}: true")
+        }
+    }
+
+    if cur_props.len() > 0 {
+        segments.push("{ ${std.text.join(cur_props, ", ")} }")
+    }
+    let props_js = if segments.len() == 0 {
+        "null"
+    } else if !has_spread && segments.len() == 1 {
+        segments[0].clone()
+    } else if segments[0].starts_with("{") {
+        "Object.assign(${std.text.join(segments, ", ")})"
+    } else {
+        "Object.assign({}, ${std.text.join(segments, ", ")})"
+    }
+
+    if self_closing {
+        let out = "__h(${tag_expr}, ${props_js})"
+        return (i, pad_newlines(src, start, i, out))
+    }
+
+    let (next_i, children) = parse_jsx_children(src, i, limit, tag_name, start)?
+    let out = "__h(${tag_expr}, ${props_js}"
+    for ci in 0..children.len() {
+        out.push(", ")
+        out.push(children[ci])
+    }
+    out.push(")")
+    (next_i, pad_newlines(src, start, next_i, out))
+}
+
+priv fn parse_jsx_children(
+    src: str,
+    start: u64,
+    limit: u64,
+    open_tag: str,
+    open_pos: u64,
+) -> (u64, Vec<str>) fails { CompileError } {
+    let children: Vec<str> = []
+    let i = start
+    while i < limit {
+        let b = src.byte(i)
+        if b == '<' && i + 1 < limit && src.byte(i + 1) == '/' {
+            let p = skip_ws_in_jsx(src, i + 2, limit)
+            let ns = p
+            while p < limit {
+                let c = src.byte(p)
+                if is_ascii_ident_part(c) || c == '-' || c == '.' || c == ':' { p += 1 } else { break }
+            }
+            let close_name = src[ns..p].clone()
+            let gt = skip_ws_in_jsx(src, p, limit)
+            if gt >= limit || src.byte(gt) != '>' {
+                fail CompileError { message: "line ${line_of(src, i)}: UI syntax error: expected '>' in closing tag" }
+            }
+            if close_name != open_tag {
+                let expected = if open_tag == "" { "</>" } else { "</$open_tag>" }
+                let got = if close_name == "" { "</>" } else { "</$close_name>" }
+                fail CompileError { message: "line ${line_of(src, i)}: UI syntax error: expected closing tag $expected, found $got" }
+            }
+            return (gt + 1, children)
+        }
+        if b == '<' {
+            let (next_i, el_js) = parse_jsx_element(src, i, limit)?
+            children.push(el_js)
+            i = next_i
+            continue
+        }
+        if b == '{' {
+            let expr_out = ""
+            let (after_e, closed) = scan_js_with_jsx(src, i + 1, limit, 1, mut expr_out)?
+            if !closed {
+                fail CompileError { message: "line ${line_of(src, i)}: UI syntax error: unterminated JSX expression" }
+            }
+            let trimmed_e = strip_comments_and_trim(expr_out)
+            if trimmed_e != "" {
+                children.push("(${expr_out.trim()})")
+            }
+            i = after_e + 1
+            continue
+        }
+        if b == '}' {
+            fail CompileError { message: "line ${line_of(src, i)}: UI syntax error: unexpected '}' in JSX text" }
+        }
+        let ts = i
+        while i < limit && src.byte(i) != '<' && src.byte(i) != '{' && src.byte(i) != '}' {
+            let dec = std.text.decode_char(src, i)
+            i += dec.len
+        }
+        let cleaned = clean_jsx_text(src[ts..i].clone())
+        if cleaned != "" {
+            children.push(js_quote(cleaned))
+        }
+    }
+    let expected = if open_tag == "" { "</>" } else { "</$open_tag>" }
+    fail CompileError { message: "line ${line_of(src, open_pos)}: UI syntax error: unclosed JSX tag, expected $expected" }
+}
+
+/// Collapses JSX text whitespace following Babel/React/oxc rules and decodes HTML entities.
+priv fn clean_jsx_text(raw: str) -> str {
+    if !raw.contains("\n") && !raw.contains("\r") {
+        return decode_jsx_entities(raw)
+    }
+    let lines: Vec<str> = []
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '\r' || b == '\n' {
+            lines.push(raw[start..i].clone())
+            if b == '\r' && i + 1 < raw.len() && raw.byte(i + 1) == '\n' { i += 2 } else { i += 1 }
+            start = i
+        } else {
+            let dec = std.text.decode_char(raw, i)
+            i += dec.len
+        }
+    }
+    lines.push(raw[start..raw.len()].clone())
+
+    let non_empty: Vec<str> = []
+    let last_idx = lines.len() - 1
+    for li in 0..lines.len() {
+        let line = lines[li]
+        let is_first = li == 0
+        let is_last = li == last_idx
+        let lo: u64 = 0
+        let hi = line.len()
+        if !is_first {
+            while lo < hi && (line.byte(lo) == ' ' || line.byte(lo) == '\t') { lo += 1 }
+        }
+        if !is_last {
+            while hi > lo && (line.byte(hi - 1) == ' ' || line.byte(hi - 1) == '\t') { hi -= 1 }
+        }
+        if hi > lo {
+            non_empty.push(decode_jsx_entities(line[lo..hi].clone().replace("\t", " ")))
+        }
+    }
+    std.text.join(non_empty, " ")
+}
+
+priv fn decode_jsx_entities(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = ""
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == '&' {
+            let semi = s.find_from(";", i + 1) catch { NotFound { .. } => 0 }
+            if semi > i + 1 && semi - i <= 10 {
+                let ent = s[i + 1..semi]
+                let repl: Option<str> = if ent == "amp" { .Some("&") }
+                    else if ent == "lt" { .Some("<") }
+                    else if ent == "gt" { .Some(">") }
+                    else if ent == "quot" { .Some("\"") }
+                    else if ent == "apos" { .Some("'") }
+                    else if ent == "nbsp" { .Some("\u{00a0}") }
+                    else if ent.starts_with("#x") || ent.starts_with("#X") {
+                        match parse_hex_u32(ent.clone(), 2, ent.len()) {
+                            .Some(cp) => if is_unicode_scalar(cp) { .Some(std.text.from_scalar(cp)) } else { .None }
+                            _ => .None
+                        }
+                    } else if ent.starts_with("#") {
+                        match try { Option.Some(std.num.parse_u64(ent[1..ent.len()].clone())?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None } {
+                            .Some(v) => if v < 0x110000 && is_unicode_scalar(v.to_u32()) { .Some(std.text.from_scalar(v.to_u32())) } else { .None }
+                            _ => .None
+                        }
+                    } else {
+                        .None
+                    }
+                if repl is .Some(r) {
+                    out.push(r)
+                    i = semi + 1
+                    continue
+                }
+            }
+        }
+        let dec = std.text.decode_char(s, i)
+        out.push(s[i..i + dec.len])
+        i += dec.len
+    }
+    out
+}
+
+priv fn strip_comments_and_trim(s: str) -> str {
+    let toks = tokenize(s)
+    if toks.len() <= 1 { "" } else { s.trim() }
+}
+
+priv fn is_reserved_attr_key(name: str) -> bool {
+    name == "class" || name == "for" || name == "default" || name == "in" || name == "delete" || name == "return" || name == "typeof"
+}
+
+// ---------------------------------------------------------------------------
+// 4. Candidate compilation & wrapper generation
+// ---------------------------------------------------------------------------
+
+priv fn compile_candidate(raw: str) -> str fails { CompileError } {
+    let normalized = insert_jsx_semicolons(raw)
+    // Lower JSX before top-level statement analysis so JSX tags don't confuse JS statement scanning.
+    let js_like = lower_jsx(normalized)?
+    let toks = tokenize(js_like)
+    let end = if toks.len() > 0 { toks.len() - 1 } else { 0 }
+
+    // Reject dynamic `import(...)` anywhere in the candidate.
+    for i in 0..end {
+        if !(i > 0 && (toks[i - 1].kind == TK_DOT || toks[i - 1].kind == TK_QDOT))
+            && tok_is(js_like, toks[i], "import") && i + 1 < end && toks[i + 1].kind == TK_LPAREN {
+            fail CompileError { message: "UI blocks may not use imports" }
+        }
+    }
+
+    let edits: Vec<Edit> = []
+    let has_default_export = false
+    let has_expr_stmt = false
+    let has_top_level_return = false
+    let last_component_fn: Option<str> = .None
+
+    let i: u64 = 0
+    while i < end {
+        let t = toks[i]
+        if t.kind == TK_SEMI { i += 1; continue }
+        if tok_is(js_like, t, "with") {
+            fail CompileError { message: "UI blocks may not use `with`" }
+        }
+        if tok_is(js_like, t, "debugger") {
+            fail CompileError { message: "UI blocks may not use `debugger`" }
+        }
+        if tok_is(js_like, t, "return") {
+            has_top_level_return = true
+            break
+        }
+        if tok_is(js_like, t, "import") && i + 1 < end && toks[i + 1].kind != TK_LPAREN && toks[i + 1].kind != TK_DOT {
+            let next = skip_export_or_import_clause(toks, i, end)
+            if i + 2 < next && toks[i + 1].kind == TK_IDENT && toks[i + 2].kind == TK_EQ {
+                fail CompileError { message: "UI blocks may not use imports" }
+            }
+            let last = if toks[next - 1].kind == TK_SEMI && next >= i + 3 { toks[next - 2] } else { toks[next - 1] }
+            let mod_name = if last.kind == TK_STR { unquote_js_string(tok_text(js_like, last).clone()) } else { "" }
+            if !is_react_module(mod_name) {
+                fail CompileError { message: "UI blocks may not use imports (`${mod_name}`): every component and hook is already in scope" }
+            }
+            let bindings = react_import_bindings(js_like, toks, i, next)
+            edits.push(Edit { start: t.start, end: toks[next - 1].end, text: pad_newlines(js_like, t.start, toks[next - 1].end, bindings) })
+            i = next
+            continue
+        }
+        if tok_is(js_like, t, "export") && i + 1 < end {
+            let n1 = toks[i + 1]
+            if n1.kind == TK_STAR {
+                fail CompileError { message: "UI blocks may not use imports" }
+            }
+            if is_type_only_export(js_like, toks, i, end) {
+                let next = skip_type_only_export(js_like, toks, i, end)
+                edits.push(Edit { start: t.start, end: toks[next - 1].end, text: blank_span(js_like, t.start, toks[next - 1].end) })
+                i = next
+                continue
+            }
+            if n1.kind == TK_LBRACE {
+                let next = skip_export_or_import_clause(toks, i, end)
+                let fi = i + 1
+                while fi + 1 < next {
+                    if tok_is(js_like, toks[fi], "from") && toks[fi + 1].kind == TK_STR {
+                        let mod_name = unquote_js_string(tok_text(js_like, toks[fi + 1]).clone())
+                        if !is_react_module(mod_name) {
+                            fail CompileError { message: "UI blocks may not use imports (`${mod_name}`): every component and hook is already in scope" }
+                        }
+                        fail CompileError { message: "UI blocks may not re-export from modules" }
+                    }
+                    fi += 1
+                }
+                edits.push(Edit { start: t.start, end: toks[next - 1].end, text: blank_span(js_like, t.start, toks[next - 1].end) })
+                i = next
+                continue
+            }
+            if tok_is(js_like, n1, "default") && i + 2 < end {
+                if has_default_export {
+                    fail CompileError { message: "UI block may only have one default export" }
+                }
+                has_default_export = true
+                let next = advance_top_level_stmt(js_like, toks, i + 2, end)
+                let last_idx = if next > i + 2 && toks[next - 1].kind == TK_SEMI { next - 1 } else { next }
+                if last_idx <= i + 2 {
+                    fail CompileError { message: "UI syntax error: missing default export declaration" }
+                }
+                let inner_src = js_like[toks[i + 2].start..toks[last_idx - 1].end].clone()
+                let repl = "const __default_export = (${inner_src});"
+                edits.push(Edit { start: t.start, end: toks[next - 1].end, text: pad_newlines(js_like, t.start, toks[next - 1].end, repl) })
+                i = next
+                continue
+            }
+            // `export const/let/var/function/class/enum/namespace` -> drop `export`.
+            edits.push(Edit { start: t.start, end: n1.start, text: blank_span(js_like, t.start, n1.start) })
+            i += 1
+            continue
+        }
+        if tok_is(js_like, t, "function") && i + 1 < end {
+            let fn_end = find_fn_stmt_end(js_like, toks, i, end)
+            let fp = if toks[i + 1].kind == TK_STAR { i + 2 } else { i + 1 }
+            if fp < fn_end && toks[fp].kind == TK_IDENT {
+                let name = tok_text(js_like, toks[fp]).clone()
+                if name.len() > 0 && name.byte(0) >= 'A' && name.byte(0) <= 'Z' {
+                    last_component_fn = .Some(name)
+                }
+            }
+            i = fn_end
+            continue
+        }
+        if is_non_expr_stmt_start(js_like, toks, i, end) {
+            i = advance_top_level_stmt(js_like, toks, i, end)
+            continue
+        }
+        // Top-level expression statement -> wrap in `__emit((...));`.
+        let next = find_expr_stmt_end(js_like, toks, i, end)
+        let last_idx = if next > i && toks[next - 1].kind == TK_SEMI { next - 1 } else { next }
+        if last_idx > i {
+            has_expr_stmt = true
+            let expr_src = js_like[t.start..toks[last_idx - 1].end].clone()
+            let repl = "__emit((${expr_src}));"
+            edits.push(Edit { start: t.start, end: toks[next - 1].end, text: pad_newlines(js_like, t.start, toks[next - 1].end, repl) })
+        }
+        i = if next > i { next } else { i + 1 }
+    }
+
+    let rewritten = apply_edits(js_like, edits)
+    if has_top_level_return {
+        let wrapped = "function __CoworkGenUi(__props) {\n\"use strict\";\nconst { dark, theme, width } = __props;\n${rewritten}\n}"
+        return transpile_wrapped_ui(wrapped)?
+    }
+
+    let wrapped = if has_default_export {
+        "function __CoworkGenUi(__props) {\n\"use strict\";\nconst { dark, theme, width } = __props;\nconst __out = [];\nconst __emit = (v) => { if (__isRenderable(v)) __out.push(v); };\n${rewritten}\nreturn typeof __default_export === \"function\" ? __h(__default_export, __props) : __default_export;\n}"
+    } else if !has_expr_stmt && last_component_fn is .Some(comp) {
+        "function __CoworkGenUi(__props) {\n\"use strict\";\nconst { dark, theme, width } = __props;\n${rewritten}\nreturn __h(${comp}, __props);\n}"
+    } else {
+        "function __CoworkGenUi(__props) {\n\"use strict\";\nconst { dark, theme, width } = __props;\nconst __out = [];\nconst __emit = (v) => { if (__isRenderable(v)) __out.push(v); };\n${rewritten}\nreturn __out.length === 1 ? __out[0] : __h(__Frag, null, ...__out);\n}"
+    }
+    transpile_wrapped_ui(wrapped)?
+}
+
+priv fn is_non_expr_stmt_start(src: str, toks: Vec<Tok>, i: u64, hi: u64) -> bool {
+    let t = toks[i]
+    if t.kind == TK_LBRACE { return true }
+    if t.kind != TK_IDENT || t.has_escape { return false }
+    let w = tok_text(src, t)
+    if w == "const" || w == "let" || w == "var" || w == "function" || w == "class" || w == "abstract"
+        || w == "if" || w == "for" || w == "while" || w == "do" || w == "switch" || w == "try"
+        || w == "throw" || w == "break" || w == "continue" || w == "return" || w == "with"
+        || w == "debugger" || w == "import" || w == "export" || w == "enum" || w == "namespace"
+        || w == "interface" || w == "declare" {
+        return true
+    }
+    if w == "async" && i + 1 < hi && tok_is(src, toks[i + 1], "function") { return true }
+    if w == "type" && i + 2 < hi && !toks[i + 1].had_newline && toks[i + 1].kind == TK_IDENT {
+        let an = skip_opt_generics(src, toks, i + 2, hi)
+        return an < hi && toks[an].kind == TK_EQ
+    }
+    if w == "module" && i + 2 < hi && !toks[i + 1].had_newline && toks[i + 1].kind == TK_IDENT {
+        return true
+    }
+    false
+}
+
+priv fn is_react_module(name: str) -> bool {
+    name == "react" || name == "react-dom" || name == "react/jsx-runtime" || name == "react/jsx-dev-runtime"
+}
+
+priv fn react_import_bindings(src: str, toks: Vec<Tok>, start: u64, end: u64) -> str {
+    let out = ""
+    let p = start + 1
+    if p >= end || toks[p].kind == TK_STR { return out }
+    if tok_is(src, toks[p], "type") && p + 1 < end && (toks[p + 1].kind == TK_LBRACE || toks[p + 1].kind == TK_STAR || (toks[p + 1].kind == TK_IDENT && p + 2 < end && tok_is(src, toks[p + 2], "from"))) {
+        return out
+    }
+    while p < end && !tok_is(src, toks[p], "from") {
+        if toks[p].kind == TK_COMMA { p += 1; continue }
+        if toks[p].kind == TK_STAR && p + 2 < end && tok_is(src, toks[p + 1], "as") && toks[p + 2].kind == TK_IDENT {
+            let local = tok_text(src, toks[p + 2]).clone()
+            if local != "React" { out.push("const ${local} = React;") }
+            p += 3
+            continue
+        }
+        if toks[p].kind == TK_LBRACE {
+            let after_b = skip_balanced_tok(toks, p)
+            let be = if after_b > 0 && after_b - 1 < end { after_b - 1 } else { end }
+            let s = p + 1
+            while s < be {
+                if toks[s].kind == TK_COMMA { s += 1; continue }
+                let is_t = tok_is(src, toks[s], "type") && s + 1 < be && toks[s + 1].kind != TK_COMMA && !tok_is(src, toks[s + 1], "as")
+                if is_t { s += 1 }
+                if s >= be { break }
+                let imported = tok_text(src, toks[s]).clone()
+                let local = imported.clone()
+                s += 1
+                if s + 1 < be && tok_is(src, toks[s], "as") {
+                    local = tok_text(src, toks[s + 1]).clone()
+                    s += 2
+                }
+                if !is_t && local != imported {
+                    out.push("const ${local} = React.${imported};")
+                }
+            }
+            p = if after_b < end { after_b } else { end }
+            continue
+        }
+        if toks[p].kind == TK_IDENT {
+            let local = tok_text(src, toks[p]).clone()
+            if local != "React" { out.push("const ${local} = React;") }
+            p += 1
+            continue
+        }
+        p += 1
+    }
+    out
+}
+
+priv fn transpile_wrapped_ui(wrapped: str) -> str fails { CompileError } {
+    let toks = tokenize(wrapped)
+    let end = if toks.len() > 0 { toks.len() - 1 } else { 0 }
+    let brace = find_first_tok(toks, 0, end, TK_LBRACE)
+    let after = skip_balanced_tok(toks, brace)
+    if after == 0 || after > end || toks[after - 1].kind != TK_RBRACE {
+        fail CompileError { message: "UI syntax error: unterminated wrapper function" }
+    }
+    if after != end {
+        fail CompileError { message: "UI block may not break out of its wrapper function" }
+    }
+    // Check for any remaining import, `with`, `debugger`, or ReDoS regex literals.
+    for i in 0..end {
+        let t = toks[i]
+        let after_dot = i > 0 && (toks[i - 1].kind == TK_DOT || toks[i - 1].kind == TK_QDOT)
+        if !after_dot && tok_is(wrapped, t, "import") && i + 1 < end && toks[i + 1].kind != TK_DOT {
+            fail CompileError { message: "UI blocks may not use imports" }
+        }
+        if !after_dot && tok_is(wrapped, t, "with") {
+            fail CompileError { message: "UI blocks may not use `with`" }
+        }
+        if !after_dot && tok_is(wrapped, t, "debugger") {
+            fail CompileError { message: "UI blocks may not use `debugger`" }
+        }
+        if t.kind == TK_REGEX {
+            let pat = regex_pattern(tok_text(wrapped, t).clone())
+            if regex_may_backtrack_forever(pat) {
+                fail CompileError { message: "UI blocks may not use a regular expression that repeats a repeated group, which can run forever: /${pat}/" }
+            }
+        }
+    }
+
+    let desugared = try { desugar_ts(wrapped)? } catch {
+        CompileError { message } => fail CompileError { message: "UI transform error: $message" }
+    }
+    let stripped = try { ps_strip_plain_ts(desugared)? } catch {
+        CompileError { message } => fail CompileError { message: "UI syntax error: $message" }
+    }
+    // Re-check regex literals after TS stripping in case a regex followed a stripped `as`/`!`.
+    let stoks = tokenize(stripped)
+    let send = if stoks.len() > 0 { stoks.len() - 1 } else { 0 }
+    for i in 0..send {
+        if stoks[i].kind == TK_REGEX {
+            let pat = regex_pattern(tok_text(stripped, stoks[i]).clone())
+            if regex_may_backtrack_forever(pat) {
+                fail CompileError { message: "UI blocks may not use a regular expression that repeats a repeated group, which can run forever: /${pat}/" }
+            }
+        }
+    }
+    stripped
+}

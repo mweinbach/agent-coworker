@@ -1,0 +1,4 @@
+[submodule "vendor/psychoscript"]
+	path = blood/vendor/psychoscript
+	url = https://github.com/anomalyco/psychoscript.git
+	branch = dev

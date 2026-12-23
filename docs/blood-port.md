@@ -25,7 +25,7 @@ To compare the two versions, we save inputs and outputs from the Rust tests as f
 | --- | --- | --- |
 | 1 | Nothing. Set up CI. Done | 0 |
 | 2 | `cowork-protocol`. Under way | 7,900 |
-| 3 | `cowork-js-vm`, and the compiler and runtime in `cowork-visualization`. This replaces oxc | 13,100 for both crates |
+| 3 | `cowork-js-vm`, and the compiler and runtime in `cowork-visualization`. This replaces oxc. Under way | 13,100 for both crates |
 | 4 | AWS credentials and request signing | 1,700 |
 | 5 | `cowork-config`, `cowork-storage`, `cowork-inference` | 44,400 |
 | 6 | `cowork-providers` | 76,300 |
@@ -76,6 +76,10 @@ Our work here is replacing oxc. It's in the app, in two crates. The mobile app d
 The Blood type stripper only erases types. It rejects enums, parameter properties, namespaces that contain code, decorators and `<T>value` casts. oxc compiles the first three today, so a saved workflow that uses an enum would stop working, and one of our own tests would fail. Add enums, parameter properties and namespaces to our compiler or to psychoscript.
 
 We don't need a general replacement for oxc. We need one parser for the JavaScript, TypeScript and JSX that models write for us, with good line numbers in errors. The code that repairs half-streamed UI is already ours and ports directly.
+
+Done so far: `psychoscript` (`dev` branch, `0.10.3`, commit `02a95454`) is pinned unmodified as a git submodule at `blood/vendor/psychoscript`, with its `pkg/regex` and `pkg/verify` dependencies staged into `blood/pkg/` via `deps.sh` (`blood pkg add` rejects it directly because `package.blood` names bare workspace member `regex` while `workspace.blood` lives under `blood/`, and `Workspace.members` forbids `../`). The pure `blood/js_compile` package (`caps: []`) replaces oxc for both `crates/cowork-js-vm/src/transpile.rs` and `crates/cowork-visualization/src/compiler.rs`: a newline-preserving pre-pass lowers `enum` / `const enum`, class constructor parameter properties, and non-ambient `namespace` / `module` declarations (leaving decorators and `<T>value` casts rejected), lowers JSX/TSX to classic `__h` / `__Frag` calls, ports streaming GenUI repair, and delegates type stripping and JS syntax checks to `psychoscript`. Because `psychoscript` 0.10.3 implements `Reflect`, `js_compile` allows `Reflect` while still refusing private fields (`#name`), `static {}` blocks, `new.target`, callable `Symbol(...)`, `Proxy`, `new f()` on plain/arrow functions, and `using` / `await using`.
+
+Still to port in step 3: `code_mode`, `genui` and `html_render` from `cowork-protocol`, plus the runtime portions of `cowork-js-vm` and `cowork-visualization`.
 
 Done when the tests from both crates have Blood versions that pass, and a set of real workflow and UI scripts gives the same results in Blood and Rust.
 

@@ -1,0 +1,723 @@
+/// Offset-preserving JavaScript/TypeScript lexer with regex/division disambiguation,
+/// template-literal brace nesting, and escape-aware identifier tracking.
+namespace js_compile
+
+pub const TK_EOF: u8 = 0
+pub const TK_IDENT: u8 = 1
+pub const TK_NUM: u8 = 2
+pub const TK_STR: u8 = 3
+pub const TK_NO_SUB_TMPL: u8 = 4
+pub const TK_TMPL_HEAD: u8 = 5
+pub const TK_TMPL_MID: u8 = 6
+pub const TK_TMPL_TAIL: u8 = 7
+pub const TK_REGEX: u8 = 8
+pub const TK_PRIVATE: u8 = 9
+pub const TK_LPAREN: u8 = 10
+pub const TK_RPAREN: u8 = 11
+pub const TK_LBRACE: u8 = 12
+pub const TK_RBRACE: u8 = 13
+pub const TK_LBRACKET: u8 = 14
+pub const TK_RBRACKET: u8 = 15
+pub const TK_SEMI: u8 = 16
+pub const TK_COMMA: u8 = 17
+pub const TK_DOT: u8 = 18
+pub const TK_ELLIPSIS: u8 = 19
+pub const TK_QUESTION: u8 = 20
+pub const TK_QDOT: u8 = 21
+pub const TK_COLON: u8 = 22
+pub const TK_EQ: u8 = 23
+pub const TK_ARROW: u8 = 24
+pub const TK_LT: u8 = 25
+pub const TK_GT: u8 = 26
+pub const TK_AT: u8 = 27
+pub const TK_BANG: u8 = 28
+pub const TK_STAR: u8 = 29
+pub const TK_SLASH: u8 = 30
+pub const TK_OP: u8 = 31
+pub const TK_ASSIGN_OP: u8 = 32
+pub const TK_UPDATE: u8 = 33
+pub const TK_ERROR: u8 = 34
+
+// Delimiter context kinds for regex/division disambiguation.
+pub const DELIM_PAREN_EXPR: u8 = 1
+pub const DELIM_PAREN_CTRL: u8 = 2
+pub const DELIM_BRACE_EXPR: u8 = 3
+pub const DELIM_BRACE_BLOCK: u8 = 4
+pub const DELIM_TMPL: u8 = 5
+
+@derive(Copy, Eq)
+pub struct Tok {
+    pub kind: u8,
+    pub start: u64,
+    pub end: u64,
+    pub had_newline: bool,
+    pub has_escape: bool,
+}
+
+pub fn tok_text(src: str, t: Tok) -> str {
+    src[t.start..t.end].clone()
+}
+
+pub fn tok_is(src: str, t: Tok, word: str) -> bool {
+    t.kind == TK_IDENT && !t.has_escape && src[t.start..t.end] == word
+}
+
+pub fn tok_op_is(src: str, t: Tok, op: str) -> bool {
+    (t.kind == TK_OP || t.kind == TK_ASSIGN_OP || t.kind == TK_UPDATE || t.kind == TK_LT || t.kind == TK_GT || t.kind == TK_STAR || t.kind == TK_SLASH || t.kind == TK_BANG || t.kind == TK_EQ)
+        && src[t.start..t.end] == op
+}
+
+/// Tokenizes `src` into a flat vector ending with `TK_EOF`.
+pub fn tokenize(src: str) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let n = src.len()
+    let i: u64 = 0
+    // Skip leading hashbang.
+    if n >= 2 && src.byte(0) == '#' && src.byte(1) == '!' {
+        while i < n && src.byte(i) != '\n' { i += 1 }
+    }
+    let expr_allowed = true
+    let prev_ctrl = false
+    let prev_was_dot = false
+    let stack: Vec<u8> = []
+
+    while i < n {
+        let had_newline = false
+        // Skip whitespace and comments.
+        loop {
+            while i < n {
+                let b = src.byte(i)
+                if b == ' ' || b == '\t' || b == 0x0b || b == 0x0c {
+                    i += 1
+                } else if b == '\n' || b == '\r' {
+                    had_newline = true
+                    i += 1
+                } else if b == 0xe2 && i + 2 < n && src.byte(i + 1) == 0x80 && (src.byte(i + 2) == 0xa8 || src.byte(i + 2) == 0xa9) {
+                    had_newline = true
+                    i += 3
+                } else if b == 0xef && i + 2 < n && src.byte(i + 1) == 0xbb && src.byte(i + 2) == 0xbf {
+                    i += 3
+                } else {
+                    break
+                }
+            }
+            if i + 1 < n && src.byte(i) == '/' && src.byte(i + 1) == '/' {
+                i += 2
+                while i < n && src.byte(i) != '\n' && src.byte(i) != '\r' { i += 1 }
+                continue
+            }
+            if i + 1 < n && src.byte(i) == '/' && src.byte(i + 1) == '*' {
+                i += 2
+                while i + 1 < n && !(src.byte(i) == '*' && src.byte(i + 1) == '/') {
+                    if src.byte(i) == '\n' || src.byte(i) == '\r' { had_newline = true }
+                    i += 1
+                }
+                i = if i + 1 < n { i + 2 } else { n }
+                continue
+            }
+            break
+        }
+        if i >= n { break }
+
+        let start = i
+        let b = src.byte(i)
+
+        // Closing brace of template interpolation resumes scanning the template literal.
+        if b == '}' && stack.len() > 0 && stack[stack.len() - 1] == DELIM_TMPL {
+            let _ = stack.pop() catch { NotFound { .. } => 0u8 }
+            let (end, is_tail) = scan_template_body(src, i + 1)
+            let kind = if is_tail { TK_TMPL_TAIL } else {
+                stack.push(DELIM_TMPL)
+                TK_TMPL_MID
+            }
+            out.push(Tok { kind, start, end, had_newline, has_escape: false })
+            expr_allowed = !is_tail
+            prev_ctrl = false
+            prev_was_dot = false
+            i = end
+            continue
+        }
+
+        if b == '`' {
+            let (end, is_tail) = scan_template_body(src, i + 1)
+            let kind = if is_tail { TK_NO_SUB_TMPL } else {
+                stack.push(DELIM_TMPL)
+                TK_TMPL_HEAD
+            }
+            out.push(Tok { kind, start, end, had_newline, has_escape: false })
+            expr_allowed = !is_tail
+            prev_ctrl = false
+            prev_was_dot = false
+            i = end
+            continue
+        }
+
+        if b == '"' || b == '\'' {
+            let end = scan_string(src, i, b)
+            out.push(Tok { kind: TK_STR, start, end, had_newline, has_escape: false })
+            expr_allowed = false
+            prev_ctrl = false
+            prev_was_dot = false
+            i = end
+            continue
+        }
+
+        if b == '#' {
+            let (end, has_esc) = scan_ident(src, i + 1)
+            let kind = if end > i + 1 { TK_PRIVATE } else { TK_ERROR }
+            out.push(Tok { kind, start, end, had_newline, has_escape: has_esc })
+            expr_allowed = false
+            prev_ctrl = false
+            prev_was_dot = false
+            i = end
+            continue
+        }
+
+        if b == '@' {
+            out.push(Tok { kind: TK_AT, start, end: i + 1, had_newline, has_escape: false })
+            expr_allowed = true
+            prev_ctrl = false
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+
+        if is_digit(b) || (b == '.' && i + 1 < n && is_digit(src.byte(i + 1))) {
+            let end = scan_number(src, i)
+            out.push(Tok { kind: TK_NUM, start, end, had_newline, has_escape: false })
+            expr_allowed = false
+            prev_ctrl = false
+            prev_was_dot = false
+            i = end
+            continue
+        }
+
+        if is_ident_start_at(src, i) {
+            let (end, has_esc) = scan_ident(src, i)
+            let word = src[start..end]
+            let is_kw_expr = !has_esc && !prev_was_dot && is_expr_prefix_kw(word)
+            let is_ctrl = !has_esc && !prev_was_dot && (word == "if" || word == "while" || word == "for" || word == "with")
+            out.push(Tok { kind: TK_IDENT, start, end, had_newline, has_escape: has_esc })
+            expr_allowed = is_kw_expr
+            prev_ctrl = is_ctrl
+            prev_was_dot = false
+            i = end
+            continue
+        }
+
+        if b == '(' {
+            stack.push(if prev_ctrl { DELIM_PAREN_CTRL } else { DELIM_PAREN_EXPR })
+            out.push(Tok { kind: TK_LPAREN, start, end: i + 1, had_newline, has_escape: false })
+            expr_allowed = true
+            prev_ctrl = false
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if b == ')' {
+            let top = if stack.len() > 0 && (stack[stack.len() - 1] == DELIM_PAREN_CTRL || stack[stack.len() - 1] == DELIM_PAREN_EXPR) {
+                stack.pop() catch { NotFound { .. } => DELIM_PAREN_EXPR }
+            } else {
+                DELIM_PAREN_EXPR
+            }
+            out.push(Tok { kind: TK_RPAREN, start, end: i + 1, had_newline, has_escape: false })
+            expr_allowed = top == DELIM_PAREN_CTRL
+            prev_ctrl = false
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if b == '{' {
+            let is_obj = is_object_brace(src, out, expr_allowed)
+            stack.push(if is_obj { DELIM_BRACE_EXPR } else { DELIM_BRACE_BLOCK })
+            out.push(Tok { kind: TK_LBRACE, start, end: i + 1, had_newline, has_escape: false })
+            expr_allowed = true
+            prev_ctrl = false
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if b == '}' {
+            let top = if stack.len() > 0 && (stack[stack.len() - 1] == DELIM_BRACE_EXPR || stack[stack.len() - 1] == DELIM_BRACE_BLOCK) {
+                stack.pop() catch { NotFound { .. } => DELIM_BRACE_BLOCK }
+            } else {
+                DELIM_BRACE_BLOCK
+            }
+            out.push(Tok { kind: TK_RBRACE, start, end: i + 1, had_newline, has_escape: false })
+            expr_allowed = top == DELIM_BRACE_BLOCK
+            prev_ctrl = false
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if b == '[' {
+            out.push(Tok { kind: TK_LBRACKET, start, end: i + 1, had_newline, has_escape: false })
+            expr_allowed = true
+            prev_ctrl = false
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if b == ']' {
+            out.push(Tok { kind: TK_RBRACKET, start, end: i + 1, had_newline, has_escape: false })
+            expr_allowed = false
+            prev_ctrl = false
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if b == ';' {
+            out.push(Tok { kind: TK_SEMI, start, end: i + 1, had_newline, has_escape: false })
+            expr_allowed = true
+            prev_ctrl = false
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if b == ',' {
+            out.push(Tok { kind: TK_COMMA, start, end: i + 1, had_newline, has_escape: false })
+            expr_allowed = true
+            prev_ctrl = false
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if b == ':' {
+            out.push(Tok { kind: TK_COLON, start, end: i + 1, had_newline, has_escape: false })
+            expr_allowed = true
+            prev_ctrl = false
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if b == '.' {
+            if i + 2 < n && src.byte(i + 1) == '.' && src.byte(i + 2) == '.' {
+                out.push(Tok { kind: TK_ELLIPSIS, start, end: i + 3, had_newline, has_escape: false })
+                expr_allowed = true
+                prev_was_dot = false
+                i += 3
+            } else {
+                out.push(Tok { kind: TK_DOT, start, end: i + 1, had_newline, has_escape: false })
+                expr_allowed = false
+                prev_was_dot = true
+                i += 1
+            }
+            prev_ctrl = false
+            continue
+        }
+        if b == '?' {
+            if i + 1 < n && src.byte(i + 1) == '.' && (i + 2 >= n || !is_digit(src.byte(i + 2))) {
+                out.push(Tok { kind: TK_QDOT, start, end: i + 2, had_newline, has_escape: false })
+                expr_allowed = false
+                prev_was_dot = true
+                i += 2
+            } else if i + 1 < n && src.byte(i + 1) == '?' {
+                if i + 2 < n && src.byte(i + 2) == '=' {
+                    out.push(Tok { kind: TK_ASSIGN_OP, start, end: i + 3, had_newline, has_escape: false })
+                    i += 3
+                } else {
+                    out.push(Tok { kind: TK_OP, start, end: i + 2, had_newline, has_escape: false })
+                    i += 2
+                }
+                expr_allowed = true
+                prev_was_dot = false
+            } else {
+                out.push(Tok { kind: TK_QUESTION, start, end: i + 1, had_newline, has_escape: false })
+                expr_allowed = true
+                prev_was_dot = false
+                i += 1
+            }
+            prev_ctrl = false
+            continue
+        }
+        if b == '/' {
+            if expr_allowed {
+                if scan_regex(src, i) is .Some(end) {
+                    out.push(Tok { kind: TK_REGEX, start, end, had_newline, has_escape: false })
+                    expr_allowed = false
+                    prev_ctrl = false
+                    prev_was_dot = false
+                    i = end
+                    continue
+                }
+            }
+            if i + 1 < n && src.byte(i + 1) == '=' {
+                out.push(Tok { kind: TK_ASSIGN_OP, start, end: i + 2, had_newline, has_escape: false })
+                i += 2
+            } else {
+                out.push(Tok { kind: TK_SLASH, start, end: i + 1, had_newline, has_escape: false })
+                i += 1
+            }
+            expr_allowed = true
+            prev_ctrl = false
+            prev_was_dot = false
+            continue
+        }
+        if b == '=' {
+            if i + 1 < n && src.byte(i + 1) == '>' {
+                out.push(Tok { kind: TK_ARROW, start, end: i + 2, had_newline, has_escape: false })
+                i += 2
+            } else if i + 1 < n && src.byte(i + 1) == '=' {
+                let end = if i + 2 < n && src.byte(i + 2) == '=' { i + 3 } else { i + 2 }
+                out.push(Tok { kind: TK_OP, start, end, had_newline, has_escape: false })
+                i = end
+            } else {
+                out.push(Tok { kind: TK_EQ, start, end: i + 1, had_newline, has_escape: false })
+                i += 1
+            }
+            expr_allowed = true
+            prev_ctrl = false
+            prev_was_dot = false
+            continue
+        }
+        if b == '!' {
+            if i + 1 < n && src.byte(i + 1) == '=' {
+                let end = if i + 2 < n && src.byte(i + 2) == '=' { i + 3 } else { i + 2 }
+                out.push(Tok { kind: TK_OP, start, end, had_newline, has_escape: false })
+                expr_allowed = true
+                i = end
+            } else {
+                // Postfix non-null assertion `x! / 2` keeps division mode.
+                let is_postfix = !expr_allowed && !had_newline
+                out.push(Tok { kind: TK_BANG, start, end: i + 1, had_newline, has_escape: false })
+                expr_allowed = !is_postfix
+                i += 1
+            }
+            prev_ctrl = false
+            prev_was_dot = false
+            continue
+        }
+        if b == '<' {
+            if i + 1 < n && src.byte(i + 1) == '<' {
+                if i + 2 < n && src.byte(i + 2) == '=' {
+                    out.push(Tok { kind: TK_ASSIGN_OP, start, end: i + 3, had_newline, has_escape: false })
+                    i += 3
+                } else {
+                    out.push(Tok { kind: TK_OP, start, end: i + 2, had_newline, has_escape: false })
+                    i += 2
+                }
+            } else if i + 1 < n && src.byte(i + 1) == '=' {
+                out.push(Tok { kind: TK_OP, start, end: i + 2, had_newline, has_escape: false })
+                i += 2
+            } else {
+                out.push(Tok { kind: TK_LT, start, end: i + 1, had_newline, has_escape: false })
+                i += 1
+            }
+            expr_allowed = true
+            prev_ctrl = false
+            prev_was_dot = false
+            continue
+        }
+        if b == '>' {
+            if i + 2 < n && src.byte(i + 1) == '>' && src.byte(i + 2) == '>' {
+                if i + 3 < n && src.byte(i + 3) == '=' {
+                    out.push(Tok { kind: TK_ASSIGN_OP, start, end: i + 4, had_newline, has_escape: false })
+                    i += 4
+                } else {
+                    out.push(Tok { kind: TK_OP, start, end: i + 3, had_newline, has_escape: false })
+                    i += 3
+                }
+            } else if i + 1 < n && src.byte(i + 1) == '>' {
+                if i + 2 < n && src.byte(i + 2) == '=' {
+                    out.push(Tok { kind: TK_ASSIGN_OP, start, end: i + 3, had_newline, has_escape: false })
+                    i += 3
+                } else {
+                    out.push(Tok { kind: TK_OP, start, end: i + 2, had_newline, has_escape: false })
+                    i += 2
+                }
+            } else if i + 1 < n && src.byte(i + 1) == '=' {
+                out.push(Tok { kind: TK_OP, start, end: i + 2, had_newline, has_escape: false })
+                i += 2
+            } else {
+                out.push(Tok { kind: TK_GT, start, end: i + 1, had_newline, has_escape: false })
+                i += 1
+            }
+            expr_allowed = true
+            prev_ctrl = false
+            prev_was_dot = false
+            continue
+        }
+        if b == '+' || b == '-' {
+            if i + 1 < n && src.byte(i + 1) == b {
+                out.push(Tok { kind: TK_UPDATE, start, end: i + 2, had_newline, has_escape: false })
+                expr_allowed = false
+                i += 2
+            } else if i + 1 < n && src.byte(i + 1) == '=' {
+                out.push(Tok { kind: TK_ASSIGN_OP, start, end: i + 2, had_newline, has_escape: false })
+                expr_allowed = true
+                i += 2
+            } else {
+                out.push(Tok { kind: TK_OP, start, end: i + 1, had_newline, has_escape: false })
+                expr_allowed = true
+                i += 1
+            }
+            prev_ctrl = false
+            prev_was_dot = false
+            continue
+        }
+        if b == '*' {
+            if i + 1 < n && src.byte(i + 1) == '*' {
+                if i + 2 < n && src.byte(i + 2) == '=' {
+                    out.push(Tok { kind: TK_ASSIGN_OP, start, end: i + 3, had_newline, has_escape: false })
+                    i += 3
+                } else {
+                    out.push(Tok { kind: TK_OP, start, end: i + 2, had_newline, has_escape: false })
+                    i += 2
+                }
+            } else if i + 1 < n && src.byte(i + 1) == '=' {
+                out.push(Tok { kind: TK_ASSIGN_OP, start, end: i + 2, had_newline, has_escape: false })
+                i += 2
+            } else {
+                out.push(Tok { kind: TK_STAR, start, end: i + 1, had_newline, has_escape: false })
+                i += 1
+            }
+            expr_allowed = true
+            prev_ctrl = false
+            prev_was_dot = false
+            continue
+        }
+        if b == '&' || b == '|' {
+            if i + 1 < n && src.byte(i + 1) == b {
+                if i + 2 < n && src.byte(i + 2) == '=' {
+                    out.push(Tok { kind: TK_ASSIGN_OP, start, end: i + 3, had_newline, has_escape: false })
+                    i += 3
+                } else {
+                    out.push(Tok { kind: TK_OP, start, end: i + 2, had_newline, has_escape: false })
+                    i += 2
+                }
+            } else if i + 1 < n && src.byte(i + 1) == '=' {
+                out.push(Tok { kind: TK_ASSIGN_OP, start, end: i + 2, had_newline, has_escape: false })
+                i += 2
+            } else {
+                out.push(Tok { kind: TK_OP, start, end: i + 1, had_newline, has_escape: false })
+                i += 1
+            }
+            expr_allowed = true
+            prev_ctrl = false
+            prev_was_dot = false
+            continue
+        }
+        if b == '%' || b == '^' || b == '~' {
+            if b != '~' && i + 1 < n && src.byte(i + 1) == '=' {
+                out.push(Tok { kind: TK_ASSIGN_OP, start, end: i + 2, had_newline, has_escape: false })
+                i += 2
+            } else {
+                out.push(Tok { kind: TK_OP, start, end: i + 1, had_newline, has_escape: false })
+                i += 1
+            }
+            expr_allowed = true
+            prev_ctrl = false
+            prev_was_dot = false
+            continue
+        }
+
+        let dec = std.text.decode_char(src, i)
+        out.push(Tok { kind: TK_ERROR, start, end: i + dec.len, had_newline, has_escape: false })
+        i += dec.len
+    }
+
+    out.push(Tok { kind: TK_EOF, start: n, end: n, had_newline: true, has_escape: false })
+    out
+}
+
+/// Scans forward past a balanced `( ... )`, `[ ... ]`, or `{ ... }` (including nested templates).
+/// Returns the index just past the matching closer (or the EOF index if unclosed).
+pub fn skip_balanced_tok(toks: Vec<Tok>, start: u64) -> u64 {
+    let n = toks.len()
+    if start >= n { return start }
+    let open = toks[start].kind
+    let close = if open == TK_LPAREN { TK_RPAREN }
+        else if open == TK_LBRACKET { TK_RBRACKET }
+        else if open == TK_LBRACE { TK_RBRACE }
+        else if open == TK_LT { TK_GT }
+        else { return start + 1 }
+    let depth: u64 = 1
+    let i = start + 1
+    while i < n && toks[i].kind != TK_EOF && depth > 0 {
+        let k = toks[i].kind
+        if k == open {
+            depth += 1
+        } else if k == close {
+            depth -= 1
+        } else if open == TK_LBRACE && k == TK_TMPL_HEAD {
+            depth += 1
+        } else if open == TK_LBRACE && k == TK_TMPL_TAIL {
+            depth -= 1
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn is_object_brace(src: str, out: Vec<Tok>, expr_allowed: bool) -> bool {
+    if !expr_allowed || out.len() == 0 { return false }
+    let prev = out[out.len() - 1]
+    match prev.kind {
+        TK_LPAREN | TK_LBRACKET | TK_COMMA | TK_EQ | TK_ASSIGN_OP | TK_QUESTION | TK_OP | TK_STAR | TK_SLASH | TK_BANG | TK_ELLIPSIS | TK_TMPL_HEAD | TK_TMPL_MID => true
+        TK_COLON => true
+        TK_IDENT => {
+            let w = src[prev.start..prev.end]
+            !prev.has_escape && (w == "return" || w == "throw" || w == "yield" || w == "await" || w == "typeof" || w == "void" || w == "delete" || w == "in" || w == "instanceof" || w == "of")
+        }
+        _ => false
+    }
+}
+
+pub fn is_expr_prefix_kw(w: view str) -> bool {
+    w == "return" || w == "case" || w == "throw" || w == "typeof" || w == "void"
+        || w == "delete" || w == "new" || w == "in" || w == "instanceof" || w == "of"
+        || w == "yield" || w == "await" || w == "else" || w == "do" || w == "default"
+        || w == "export" || w == "extends"
+}
+
+pub fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+pub fn is_ascii_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+pub fn is_ascii_ident_part(b: u8) -> bool {
+    is_ascii_ident_start(b) || is_digit(b)
+}
+
+priv fn is_ident_start_at(src: str, i: u64) -> bool {
+    let b = src.byte(i)
+    if b < 0x80 {
+        is_ascii_ident_start(b) || (b == '\\' && i + 1 < src.len() && src.byte(i + 1) == 'u')
+    } else {
+        true
+    }
+}
+
+priv fn scan_ident(src: str, start: u64) -> (u64, bool) {
+    let n = src.len()
+    let i = start
+    let has_esc = false
+    while i < n {
+        let b = src.byte(i)
+        if b < 0x80 {
+            if is_ascii_ident_part(b) {
+                i += 1
+            } else if b == '\\' && i + 1 < n && src.byte(i + 1) == 'u' {
+                has_esc = true
+                if i + 2 < n && src.byte(i + 2) == '{' {
+                    let end = i + 3
+                    while end < n && src.byte(end) != '}' { end += 1 }
+                    i = if end < n { end + 1 } else { n }
+                } else if i + 6 <= n {
+                    i += 6
+                } else {
+                    i = n
+                }
+            } else {
+                break
+            }
+        } else {
+            // Stop at U+2028/U+2029 line separators or U+FEFF.
+            if (b == 0xe2 && i + 2 < n && src.byte(i + 1) == 0x80 && (src.byte(i + 2) == 0xa8 || src.byte(i + 2) == 0xa9))
+                || (b == 0xef && i + 2 < n && src.byte(i + 1) == 0xbb && src.byte(i + 2) == 0xbf) {
+                break
+            }
+            let dec = std.text.decode_char(src, i)
+            i += dec.len
+        }
+    }
+    (i, has_esc)
+}
+
+priv fn scan_string(src: str, start: u64, quote: u8) -> u64 {
+    let n = src.len()
+    let i = start + 1
+    while i < n {
+        let b = src.byte(i)
+        if b == '\\' && i + 1 < n {
+            if src.byte(i + 1) == '\r' && i + 2 < n && src.byte(i + 2) == '\n' {
+                i += 3
+            } else {
+                let dec = std.text.decode_char(src, i + 1)
+                i = i + 1 + dec.len
+            }
+        } else if b == quote {
+            return i + 1
+        } else if b == '\n' || b == '\r' {
+            return i
+        } else {
+            let dec = std.text.decode_char(src, i)
+            i += dec.len
+        }
+    }
+    n
+}
+
+/// Scans template text starting right after `` ` `` or `}`. Returns `(end, is_tail)`.
+pub fn scan_template_body(src: str, start: u64) -> (u64, bool) {
+    let n = src.len()
+    let i = start
+    while i < n {
+        let b = src.byte(i)
+        if b == '\\' && i + 1 < n {
+            let dec = std.text.decode_char(src, i + 1)
+            i = i + 1 + dec.len
+        } else if b == '`' {
+            return (i + 1, true)
+        } else if b == '$' && i + 1 < n && src.byte(i + 1) == '{' {
+            return (i + 2, false)
+        } else {
+            let dec = std.text.decode_char(src, i)
+            i += dec.len
+        }
+    }
+    (n, true)
+}
+
+priv fn scan_number(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    while i < n {
+        let b = src.byte(i)
+        if is_ascii_ident_part(b) || b == '.' {
+            i += 1
+        } else if (b == '+' || b == '-') && i > start && (src.byte(i - 1) == 'e' || src.byte(i - 1) == 'E') {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Scans a RegExp literal starting at `/`, returning the byte offset past its flags.
+pub fn scan_regex(src: str, start: u64) -> Option<u64> {
+    let n = src.len()
+    let in_class = false
+    let i = start + 1
+    while i < n {
+        let b = src.byte(i)
+        if b == '\n' || b == '\r' { return .None }
+        if b == '\\' && i + 1 < n {
+            let nxt = src.byte(i + 1)
+            if nxt == '\n' || nxt == '\r' { return .None }
+            let dec = std.text.decode_char(src, i + 1)
+            i = i + 1 + dec.len
+            continue
+        }
+        if b == '[' { in_class = true }
+        else if b == ']' { in_class = false }
+        else if b == '/' && !in_class {
+            i += 1
+            while i < n && is_ascii_ident_part(src.byte(i)) { i += 1 }
+            return .Some(i)
+        }
+        let dec = std.text.decode_char(src, i)
+        i += dec.len
+    }
+    .None
+}
+
+/// Extracts the raw pattern text from a `TK_REGEX` token (`/pattern/flags` -> `pattern`).
+pub fn regex_pattern(raw: str) -> str {
+    if raw.len() < 2 || raw.byte(0) != '/' { return "" }
+    let end = raw.len()
+    while end > 1 && raw.byte(end - 1) != '/' { end -= 1 }
+    if end <= 1 { "" } else { raw[1..end - 1].clone() }
+}

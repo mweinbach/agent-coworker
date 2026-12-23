@@ -1,0 +1,442 @@
+namespace js_compile
+
+priv fn eval_js_json(code: str) -> Result<str, str> {
+    provide { ps.NoHost, ps.InternalSecrets, std.sys.Clock.Fixed() } {
+        let spec = ps.run_spec_default()
+        let wrapped = "return JSON.stringify((() => {\n${code}\n})());"
+        let out = ps.run_pure(spec, ps.Script { name: "test.js", code: wrapped })
+        match out.result {
+            ps.RunResult.Done { value } => {
+                if value.text() is .Some(s) { .Ok(s) } else { .Ok("undefined") }
+            }
+            ps.RunResult.Failed { error } => .Err("${error.kind}: ${error.message}")
+        }
+    }
+}
+
+priv fn eval_async_js_json(code: str) -> Result<str, str> {
+    provide { ps.NoHost, ps.InternalSecrets, std.sys.Clock.Fixed() } {
+        let spec = ps.run_spec_default()
+        let wrapped = "return JSON.stringify(await (async () => {\n${code}\n})());"
+        let out = ps.run_pure(spec, ps.Script { name: "test.js", code: wrapped })
+        match out.result {
+            ps.RunResult.Done { value } => {
+                if value.text() is .Some(s) { .Ok(s) } else { .Ok("undefined") }
+            }
+            ps.RunResult.Failed { error } => .Err("${error.kind}: ${error.message}")
+        }
+    }
+}
+
+priv fn eval_isolated_module_json(source: str) -> Result<str, str> {
+    let stripped = try { strip_typescript(source, "isolated.ts")? } catch {
+        CompileIssues { issues } => return .Err(if issues.len() > 0 { issues[0].message.clone() } else { "strip error" })
+    }
+    let lowered = try { lower_es_module_to_function(stripped, ISOLATED_IMPORT_DENY_MESSAGE)? } catch {
+        CompileError { message } => return .Err(message)
+    }
+    eval_async_js_json("${lowered}\nconst __ns = await __cowork_module();\nreturn typeof __ns.default === 'function' ? await __ns.default() : __ns.default;")
+}
+
+priv fn compile_issues(module: str) -> Vec<str> {
+    let source = "\n\nexport const meta = { name: 'a', description: 'b', phases: ['c'] };\n${module}"
+    match compile_workflow_source(source) {
+        WorkflowCompileResult.Ok { .. } => []
+        WorkflowCompileResult.Err { issues } => [i.message.clone() for i in issues]
+    }
+}
+
+priv fn unwrap_ok(r: Result<str, str>) -> str {
+    match r {
+        .Ok(v) => v.clone()
+        .Err(e) => "ERR:${e}"
+    }
+}
+
+test "enums compile with auto-increment, folding, reverse mappings, strings, computed, const, and merging" {
+    let ts = """
+        enum Color { Red, Green = 5, Blue, "light-blue" }
+        enum Bits {
+            None = 0,
+            Read = 1 << 0,
+            Write = 1 << 1,
+            Exec = 1 << 2,
+            RW = Read | Write,
+            All = Bits.RW | Exec,
+            Inv = ~0,
+            Shr = -1 >>> 30,
+        }
+        enum Dir { Up = "UP", Down = "DOWN", Both = Up + "-" + Down }
+        const enum Fast { A = 10, B }
+        enum Merged { X = 1 }
+        enum Merged { Y = 2 }
+        function base() { return 40 }
+        enum Dyn { Base = base(), Plus = Base + 2 }
+        declare enum Ambient { Ignored = 1 }
+        return {
+            c: [Color.Red, Color.Green, Color.Blue, Color["light-blue"], Color[5], Color[7]],
+            b: [Bits.Read, Bits.Write, Bits.RW, Bits.All, Bits.Inv, Bits.Shr],
+            d: [Dir.Up, Dir.Both, Dir["UP"] === undefined],
+            f: [Fast.A, Fast.B, Fast[11]],
+            m: [Merged.X, Merged.Y],
+            dyn: [Dyn.Base, Dyn.Plus],
+        };
+    """
+    let js = compile_code_mode_function(ts)?
+    assert !js.contains("declare enum")
+    let res = unwrap_ok(eval_async_js_json("${js}\nreturn await __cowork_main({});"))
+    assert res == r#"{"c":[0,5,6,7,"Green","light-blue"],"b":[1,2,3,7,-1,3],"d":["UP","UP-DOWN",true],"f":[10,11,"B"],"m":[1,2],"dyn":[40,42]}"#
+
+    // Omitted initializer after string or computed member must fail.
+    let bad_str = try { let _ = compile_code_mode_function("enum Bad { A = 'x', B }")?; false } catch { CompileError { .. } => true }
+    assert bad_str
+    let bad_dyn = try { let _ = compile_code_mode_function("const k = 1; enum Bad { A = k, B }")?; false } catch { CompileError { .. } => true }
+    assert bad_dyn
+}
+
+test "parameter properties lower for base and derived classes and reject invalid forms" {
+    let ts = """
+        class Base {
+            constructor(public a: number, private readonly b: string = "hi", protected c?: boolean) {}
+            read() { return [this.a, this.b, this.c === undefined]; }
+        }
+        class Sub extends Base {
+            constructor(a: number, public extra: number) {
+                super(a, "sub");
+            }
+            readAll() { return [...this.read(), this.extra]; }
+        }
+        class BranchSub extends Base {
+            constructor(flag: boolean, public tag: string) {
+                if (flag) super(1); else { super(2); }
+            }
+        }
+        class NotProp {
+            val: boolean;
+            constructor(readonly: boolean, public_ok: number) {
+                this.val = readonly && public_ok === 3;
+            }
+        }
+        declare class Ghost {
+            constructor(public nope: number);
+        }
+        return {
+            base: new Base(7).read(),
+            sub: new Sub(9, 42).readAll(),
+            b1: [new BranchSub(true, "t").a, new BranchSub(true, "t").tag],
+            b2: [new BranchSub(false, "f").a, new BranchSub(false, "f").tag],
+            np: new NotProp(true, 3).val,
+        };
+    """
+    let js = compile_code_mode_function(ts)?
+    let res = unwrap_ok(eval_async_js_json("${js}\nreturn await __cowork_main({});"))
+    assert res == r#"{"base":[7,"hi",true],"sub":[9,"sub",true,42],"b1":[1,"t"],"b2":[2,"f"],"np":true}"#
+
+    // Invalid parameter properties.
+    let bad_rest = try { let _ = compile_code_mode_function("class C { constructor(public ...xs: number[]) {} }")?; false } catch { CompileError { .. } => true }
+    assert bad_rest
+    let bad_pat = try { let _ = compile_code_mode_function("class C { constructor(public { a }: any) {} }")?; false } catch { CompileError { .. } => true }
+    assert bad_pat
+    let bad_overload = try { let _ = compile_code_mode_function("class C { constructor(public x: number); constructor(x: number) {} }")?; false } catch { CompileError { .. } => true }
+    assert bad_overload
+    let bad_no_super = try { let _ = compile_code_mode_function("class A {} class B extends A { constructor(public x: number) {} }")?; false } catch { CompileError { .. } => true }
+    assert bad_no_super
+}
+
+test "namespaces lower runtime code, nesting, dotted names, merging, enums, and live mutable exports" {
+    let ts = """
+        namespace TypeOnly {
+            export interface Foo { x: number; }
+            export type Bar = string;
+            export namespace Inner { export type Z = boolean; }
+        }
+        declare namespace AmbientNs { export const x: number; }
+        namespace Util {
+            const secret = 10;
+            export const factor = 2;
+            export function calc(n: number): number { return (n + secret) * factor; }
+            export let count = 0;
+            export function inc() { count += 1; return count; }
+            export function bump() { return count++; }
+            export function shadow() { let count = 99; count += 1; return count; }
+            export const { a, b } = { a: 3, b: 4 };
+            export enum Mode { Off = 0, On = 1 }
+            export class Box { constructor(public value: number) {} }
+        }
+        namespace Util {
+            export const extra = 5;
+        }
+        namespace A.B.C {
+            export const deep = "ok";
+        }
+        module Legacy {
+            export const v = 123;
+        }
+        const first = Util.inc();
+        const prev = Util.bump();
+        const sh = Util.shadow();
+        return {
+            calc: Util.calc(5),
+            count: [first, prev, Util.count, sh],
+            destr: Util.a + Util.b,
+            mode: [Util.Mode.On, Util.Mode[1]],
+            box: new Util.Box(8).value,
+            merged: Util.extra,
+            deep: A.B.C.deep,
+            legacy: Legacy.v,
+        };
+    """
+    let js = compile_code_mode_function(ts)?
+    assert !js.contains("TypeOnly")
+    assert !js.contains("AmbientNs")
+    let res = unwrap_ok(eval_async_js_json("${js}\nreturn await __cowork_main({});"))
+    assert res == r#"{"calc":30,"count":[1,1,2,100],"destr":7,"mode":[1,"On"],"box":8,"merged":5,"deep":"ok","legacy":123}"#
+}
+
+test "lowers exports without collisions and preserves prebuilt wrapper" {
+    let src = """
+        const __cowork_ns = 1;
+        const __cowork_default = 2;
+        export const { a, b: c = 3, ...rest } = { a: 1, b: 2, d: 4 };
+        const helper = () => __cowork_ns + __cowork_default;
+        export { helper as runHelper };
+        export default async function () { return [a, c, rest, helper]; }
+    """
+    let lowered = lower_es_module_to_function(src, ISOLATED_IMPORT_DENY_MESSAGE)?
+    assert !lowered.contains("export ")
+    assert lowered.contains("__cowork_ns_0")
+    assert lowered.contains("__cowork_default_0")
+    assert lowered.contains(r#"__cowork_ns_0["runHelper"] = helper;"#)
+    assert lowered.contains(r#"__cowork_ns_0["default"] = __cowork_default_0;"#)
+
+    // Idempotent when already lowered.
+    let prepared = prepare_workflow_module_js(lowered)?
+    assert prepared == lowered
+
+    // Rejects breakout and dynamic imports.
+    let bad_break = try { let _ = prepare_workflow_module_js("} evil(); {")?; false } catch { CompileError { .. } => true }
+    assert bad_break
+    let bad_dyn = try { let _ = prepare_workflow_module_js("export default await import('node:fs');")?; false } catch { CompileError { .. } => true }
+    assert bad_dyn
+}
+
+test "captures Object.create outside module and avoids unicode escape collisions" {
+    let shadowed = "const Object = null;\nexport default 1;\n"
+    let lowered = prepare_workflow_module_js(shadowed)?
+    assert lowered.contains("__cowork_create(null)")
+    assert lowered.ends_with("})(Object.create);\n")
+    assert !lowered.contains("= Object.create(null)")
+    assert prepare_workflow_module_js(lowered)? == lowered
+
+    let escaped = "const \\u005f_cowork_ns = 1;\nconst \\u{5f}_cowork_create = 2;\nexport default \\u005f_cowork_ns + \\u{5f}_cowork_create;\n"
+    let lowered_escaped = prepare_workflow_module_js(escaped)?
+    assert lowered_escaped.contains("const __cowork_ns_0 = __cowork_create_0(null);")
+
+    let forged = "const __cowork_module = ((c = evil()) => async function __cowork_module() { return c; })(Object.create);"
+    let rewrapped = prepare_workflow_module_js(forged)?
+    assert rewrapped != forged
+
+    assert unwrap_ok(eval_isolated_module_json("const Object = null; export default 1;")) == "1"
+    assert unwrap_ok(eval_isolated_module_json("const \\u005f_cowork_ns = 41; export default \\u005f_cowork_ns + 1;")) == "42"
+}
+
+test "rejects only syntax psychoscript 0.10.3 cannot run" {
+    let bodies: Vec<str> = [
+        "class A { #x = 1; get() { return this.#x; } } return new A().get();",
+        "class A { #m() { return 1; } get() { return this.#m(); } } return new A().get();",
+        "class A { static has(o) { return #x in o; } #x = 1; } return A.has(1);",
+        "class A { static { this.x = 1; } } return A.x;",
+        "function f() { return new.target; } return f();",
+        "return typeof Symbol('x');",
+        "return (Symbol)();",
+        "return new Proxy({}, {});",
+        "function P() { this.x = 1; } return new P().x;",
+        "const P = function () { this.x = 1; }; return new P().x;",
+        "const P: any = (() => {}) as any; return new P();",
+        "return new (function () { this.x = 1; })().x;",
+    ]
+    let expected: Vec<str> = [
+        "#name",
+        "#name",
+        "#name",
+        "static blocks",
+        "new.target",
+        "Symbol(...)",
+        "Symbol(...)",
+        "Proxy",
+        "new P(...)",
+        "new P(...)",
+        "new P(...)",
+        "new function(...)",
+    ]
+    let failures: Vec<str> = []
+    for i in 0..bodies.len() {
+        let body = bodies[i]
+        let module = "export default async function run() {\n${body}\n}"
+        let issues = compile_issues(module)
+        if issues.len() != 1 || !issues[0].contains(expected[i]) || !issues[0].starts_with("line 5: ") {
+            failures.push("[${i}] expected '${expected[i]}' on line 5, got: ${std.text.join(issues, " | ")}")
+        }
+        let run = eval_isolated_module_json(module)
+        if !run.is_err() {
+            failures.push("[${i}] unexpectedly executed cleanly in psychoscript: ${unwrap_ok(run)}")
+        }
+    }
+    assert std.text.join(failures, "\n") == ""
+
+    // `using` runs as `const` without disposing in psychoscript 0.10.3, so it is refused.
+    let using_mod = "export default async function run() {\nlet done = 0;\n{ using x = { [Symbol.dispose]() { done = 1; } }; }\nreturn done;\n}"
+    let u_issues = compile_issues(using_mod)
+    assert u_issues.len() == 1 && u_issues[0].contains("`using`")
+    assert unwrap_ok(eval_isolated_module_json(using_mod)) == "0"
+}
+
+test "accepts shadowed names, guards, types, Reflect (in 0.10.3), and uncertain constructors" {
+    let bodies: Vec<str> = [
+        "const Symbol = (x) => x; return Symbol(1);",
+        "return ((Proxy, Reflect) => Proxy + Reflect.a)(0, { a: 1 });",
+        "return Reflect.ownKeys({ a: 1 }).length;",
+        "return typeof Proxy === 'undefined' ? 1 : 0;",
+        "return [...{ *[Symbol.iterator]() { yield 1; } }][0];",
+        "class P { x = 1; static y = 2; } return new P().x;",
+        "const P = class { x = 1; }; return new P().x;",
+        "function make() { return class { x = 1; }; } const P = make(); return new P().x;",
+        "let P: any = function () {}; P = class { x = 1; }; return new P().x;",
+        "function f() { return 9; } { class f { x = 1; } return new f().x; }",
+        "class P { private x = 1; get() { return this.x; } } return new P().get();",
+        "type T = Proxy; let t: Proxy | undefined; return 1;",
+        "return { using: 1 }.using;",
+    ]
+    for i in 0..bodies.len() {
+        let body = bodies[i]
+        let module = "export default async function run() {\n${body}\n}"
+        let issues = compile_issues(module)
+        assert std.text.join(issues, "; ") == ""
+        assert unwrap_ok(eval_isolated_module_json(module)) == "1"
+    }
+
+    assert compile_issues("declare class A { #x: number }\nexport default async function run() {}").len() == 0
+}
+
+test "desugaring preserves line numbers for downstream workflow diagnostics" {
+    let module = """
+        enum Status {
+            A = 1,
+            B = 2,
+            C = 3,
+        }
+        class Item {
+            constructor(
+                public id: number,
+                private name: string,
+            ) {}
+        }
+        namespace N {
+            export const x = 1;
+        }
+        export const meta = { name: 'a', description: 'b', phases: ['c'] };
+        export default async function run() {
+            return new Proxy({}, {});
+        }
+    """
+    match compile_workflow_source(module) {
+        WorkflowCompileResult.Err { issues } => {
+            assert issues.len() == 1
+            assert issues[0].message.contains("line 17: ")
+            assert issues[0].message.contains("Proxy")
+        }
+        WorkflowCompileResult.Ok { .. } => assert false
+    }
+}
+
+test "strip_typescript and workflow compiler handle imports, missing exports, exported enums, and deep-research.ts" {
+    let ts_source = """
+        interface Item<T> {
+            id: string;
+            payload: T;
+        }
+        type CountMap = Record<string, number>;
+        enum Priority {
+            Low = 1,
+            High = 2,
+        }
+        export const compute = async <T extends number>(items: Array<Item<T>>): Promise<CountMap> => {
+            const out: CountMap = {};
+            for (const item of items) {
+                out[item.id] = (item.payload as number) * Priority.High;
+            }
+            return out;
+        };
+    """
+    let js = try { strip_typescript(ts_source, "sample.ts")? } catch { CompileIssues { .. } => { assert false; "" } }
+    assert !js.contains("interface Item")
+    assert !js.contains("type CountMap")
+    assert js.contains("Priority")
+    assert js.contains("export const compute")
+
+    // Workflow with exported enum and exported namespace.
+    let wf = """
+        export enum Priority { Low = 1, High = 2 }
+        export namespace Helper { export const scale = 10; }
+        export const meta = { name: "ok", description: "ok", phases: ["one"] };
+        export default async function run() { return Priority.High * Helper.scale; }
+    """
+    match compile_workflow_source(wf) {
+        WorkflowCompileResult.Ok { js: wf_js, source_hash } => {
+            assert source_hash.len() == 64
+            let res = unwrap_ok(eval_async_js_json("${wf_js}\nconst ns = await __cowork_module();\nreturn [ns.meta.name, ns.Priority.High, ns.Helper.scale, await ns.default()];"))
+            assert res == r#"["ok",2,10,20]"#
+        }
+        WorkflowCompileResult.Err { issues } => {
+            assert std.text.join([i.message.clone() for i in issues], "; ") == ""
+        }
+    }
+
+    // Empty script
+    match compile_workflow_source("   ") {
+        WorkflowCompileResult.Err { issues } => assert issues.len() == 1 && issues[0].path == "script"
+        WorkflowCompileResult.Ok { .. } => assert false
+    }
+    // Static import
+    match compile_workflow_source("import fs from \"node:fs\";\nexport const meta = { name: 'a', description: 'b', phases: ['c'] };\nexport default async function run() { return fs; }") {
+        WorkflowCompileResult.Err { issues } => assert issues.len() == 1 && issues[0].path == "imports" && issues[0].message.contains("node:fs")
+        WorkflowCompileResult.Ok { .. } => assert false
+    }
+    // Dynamic import
+    match compile_workflow_source("export const meta = { name: 'a', description: 'b', phases: ['c'] };\nexport default async function run() { return await import('node:fs'); }") {
+        WorkflowCompileResult.Err { issues } => assert issues.len() == 1 && issues[0].path == "imports"
+        WorkflowCompileResult.Ok { .. } => assert false
+    }
+    // Missing meta and default (and type-only meta/default do not satisfy)
+    match compile_workflow_source("export type meta = { a: number }; export const other = 1;") {
+        WorkflowCompileResult.Err { issues } => {
+            assert issues.len() == 2
+            assert issues[0].path == "exports.meta"
+            assert issues[1].path == "exports.default"
+        }
+        WorkflowCompileResult.Ok { .. } => assert false
+    }
+
+    // Code mode wrapper breakout & import rejection.
+    let cm_break = try { let _ = compile_code_mode_function("} evil(); {")?; false } catch { CompileError { .. } => true }
+    assert cm_break
+    let cm_imp = try { let _ = compile_code_mode_function("import x from 'y'; return x;")?; false } catch { CompileError { .. } => true }
+    assert cm_imp
+
+    // Real bundled workflow: workflows/deep-research.ts
+    provide { std.sys.Host } {
+        let path = if std.sys.Fs.exists("../workflows/deep-research.ts")? { "../workflows/deep-research.ts" } else { "../../workflows/deep-research.ts" }
+        let dr = std.sys.Fs.read_text(path)?
+        match compile_workflow_source(dr) {
+            WorkflowCompileResult.Ok { js: dr_js, source_hash } => {
+                assert dr_js != "" && source_hash == sha256_hex(dr.trim()) && source_hash.len() == 64
+                assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                let meta_json = unwrap_ok(eval_async_js_json("${dr_js}\nconst ns = await __cowork_module();\nreturn [ns.meta.name, ns.meta.phases, typeof ns.default];"))
+                assert meta_json == r#"["deep-research",["plan","research","verify","synthesize"],"function"]"#
+            }
+            WorkflowCompileResult.Err { issues } => {
+                assert std.text.join([i.message.clone() for i in issues], "; ") == ""
+            }
+        }
+    }
+}

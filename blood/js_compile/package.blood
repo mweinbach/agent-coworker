@@ -1,0 +1,14 @@
+/// `js_compile`: replaces `oxc` for `cowork-js-vm` (`transpile.rs`) and
+/// `cowork-visualization` (`compiler.rs`), built on top of `psychoscript`.
+///
+/// Pure code with no runtime capabilities or FFI.
+Package {
+    name: "js_compile"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "psychoscript", caps: [] }
+        Dep { name: "wire" }
+    ]
+    test_caps: [.Clock, .Fs]
+}

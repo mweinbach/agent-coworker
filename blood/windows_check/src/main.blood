@@ -119,7 +119,9 @@ priv fn check_inference() needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks
     let how = protocol.ToolCallingConfig { code_mode: true, deferred_tool_search: true, strategy: .Auto }
     known.learn_refused(e, inference.RefusedTools { search: true })
     let _ = known.needs_check(e, how, 1) || known.is_checked(e, 1)
-    let _ = inference.NativeTools.of(known.tools(e, how, 1), .Openai, true, [])
+    let plan = inference.ToolPlan.of(inference.ToolPlanFor { provider: .Openai, can: known.tools(e, how, 1), how, has_key: true }, [])
+    let _ = plan.helpers()
+    let _ = plan.in_request([])
     let _ = known.report(e, .Auto, 1)
     known.forget(e)
     provide { NoStream } {

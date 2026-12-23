@@ -156,21 +156,6 @@ test "answers about a model that only Blood reads this way" {
     assert old.tools == (EndpointTools { code_calls: .Some(.AnthropicCodeExecution20260120) })
 }
 
-test "the plan for a turn" {
-    let tools = [ToolDefinition { name: name.clone(), description: "", parameters: std.json.Value.Null } for name in ["webSearch", "read", "codeMode", "askUserQuestion"]]
-    let all = EndpointTools { search: .Some(.OpenaiResponses), code_calls: .Some(.OpenaiResponses) }
-    let plan = NativeTools.of(all, .Openai, true, tools)
-    assert plan == (NativeTools {
-        search: .Some(.OpenaiResponses), deferred: ["askUserQuestion", "webSearch"], code_calls: .Some(.OpenaiResponses), for_code: ["read", "webSearch"],
-    })
-    assert NativeTools.of(EndpointTools {}, .Openai, true, tools) == (NativeTools {})
-    // Codex runs its own code mode, and has to hear if it shouldn't.
-    let codex = EndpointTools { code_calls: .Some(.CodexCodeMode) }
-    assert NativeTools.of(codex, .CodexCli, true, tools) == (NativeTools { codex_code_mode: .Some(true) })
-    assert NativeTools.of(EndpointTools {}, .CodexCli, true, tools) == (NativeTools { codex_code_mode: .Some(false) })
-    assert NativeTools.of(EndpointTools {}, .CodexCli, false, tools) == (NativeTools {})
-}
-
 test "an empty plan leaves no trace in the options" {
     let r = StepRequest { model: "m", turn_id: "t" }
     r.set_native_tools(NativeTools { codex_code_mode: .Some(true) })

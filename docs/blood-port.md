@@ -179,7 +179,9 @@ Google's answers tell which thinking levels a model takes and what else it refus
 Some servers look for tools themselves, or let the model's code call ours. `inference.KnownEndpoints` knows which. The caller keeps one for the whole program:
 
 - Before a turn, if `needs_check` says so, give the answer of `providers.check_endpoint` to `learn_check`. It takes at most 2.5 seconds. Never pass it a saved key with an address that a client chose.
-- Put `inference.NativeTools.of(known.tools(…), …)` into the request with `set_native_tools`.
+- Make an `inference.ToolPlan` for each model call with `ToolPlan.of`, from `known.tools(…)` and the user's settings. Put `plan.native` into
+  the request with `set_native_tools`, send `plan.in_request(tools)`, and add the tools that `plan.helpers()` names. See
+  [`blood-tool-calling.md`](blood-tool-calling.md).
 - After a step, give `StepResult.refused_tools` to `learn_refused`.
 - When the user changes the key or asks to look again, call `forget`. `report` says what to show them.
 

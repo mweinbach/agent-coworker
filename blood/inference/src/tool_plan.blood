@@ -1,0 +1,102 @@
+/// How the model reaches our tools in a turn: which are in the request, who runs the model's code, and the one way to
+/// find the rest. `docs/blood-tool-calling.md` has the reasons.
+namespace inference
+
+@derive(Copy, Eq)
+pub enum ToolPath {
+    /// The model sees every tool and calls each one itself.
+    Direct,
+    /// The provider runs the model's code. If tools are hidden, the model has the provider's search for them, because that
+    /// code can't look for a tool.
+    ProviderCode,
+    /// `codeMode`: Cowork runs the model's code, which also finds the hidden tools.
+    OurCode,
+    /// Codex, Claude Code or Antigravity gets all tools and finds the hidden ones. Codex also runs code.
+    Program,
+    /// The provider's search, without code.
+    ProviderSearch,
+    /// `toolSearch` finds the hidden tools, and `toolCall` calls them.
+    OurSearch,
+}
+
+pub struct ToolPlan {
+    pub path: ToolPath,
+    /// The tools that aren't in the request at all. Only Cowork's helpers get to them, see [[ToolPlan.helpers]].
+    pub behind: Vec<str> = [],
+    /// What to tell the provider, with [[StepRequest.set_native_tools]].
+    pub native: NativeTools = NativeTools {},
+}
+
+/// Who gets the tools, and what they can do.
+pub struct ToolPlanFor {
+    pub provider: protocol.ProviderId,
+    /// From [[KnownEndpoints.tools]], so without what the user turned off or the server refused.
+    pub can: EndpointTools,
+    /// The user's settings. Turn `code_mode` off if this turn may not use it.
+    pub how: protocol.ToolCallingConfig,
+    /// Whether the step has an API key. Claude Code then has no search of its own.
+    pub has_key: bool,
+}
+
+/// Hiding tools costs a search, so it has to save something. Anthropic says from 10 tools or 10,000 tokens.
+/// https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool
+priv const FEW_TOOLS: u64 = 10
+priv const FEW_CHARS: u64 = 40_000
+
+/// Tools that may have to wait for the user's approval. The provider's code calls none of them: Anthropic's gives up on a
+/// call after about 4 minutes, and OpenAI says to call such tools directly.
+/// https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling
+/// https://developers.openai.com/api/docs/guides/tools-programmatic-tool-calling
+priv const MAY_WAIT: [str; 3] = ["bash", "write", "edit"]
+
+/// Decides for `tools`, which are all that the turn may use, without Cowork's helpers.
+pub fn ToolPlan.of(who: ToolPlanFor, tools: [ToolDefinition]) -> ToolPlan {
+    let hidden = if who.how.deferred_tool_search { worth_hiding(tools) } else { [] }
+    let hides = !hidden.is_empty()
+    if who.provider is .CodexCli { return ToolPlan { path: .Program, native: NativeTools { deferred: hidden, codex_code_mode: .Some(who.how.code_mode) } } }
+    // Code that can't look for tools is of no use without a search next to it.
+    if who.can.code_calls is .Some(code) && (!hides || who.can.search.is_some()) {
+        let native = NativeTools { code_calls: .Some(code), for_code: names_of(tools) { t => t.suits_code(code) && !config_core.one_of(std.text.ascii_lower_str(t.name), MAY_WAIT) } }
+        if hides {
+            native.search = who.can.search
+            native.deferred = hidden
+        }
+        return ToolPlan { path: .ProviderCode, native }
+    }
+    // Only code gets to what is behind it, so whatever code can't call stays in the request.
+    if who.how.code_mode { return ToolPlan { path: .OurCode, behind: if hides { names_of(tools) { t => t.can_hide() && t.suits_our_code() } } else { [] } } }
+    if !hides { return ToolPlan { path: .Direct } }
+    if who.can.search is .Some(search) { return ToolPlan { path: .ProviderSearch, native: NativeTools { search: .Some(search), deferred: hidden } } }
+    if who.provider is .AntigravityAcp || (who.provider is .ClaudeSdk && !who.has_key) { return ToolPlan { path: .Program, native: NativeTools { deferred: hidden } } }
+    ToolPlan { path: .OurSearch, behind: hidden }
+}
+
+/// The tools of Cowork's to add to the request for this plan.
+pub fn ToolPlan.helpers(p: ToolPlan) -> Vec<str> {
+    match p.path {
+        .OurCode => ["codeMode", "codeModeWait"]
+        .OurSearch => ["toolSearch", "toolCall"]
+        _ => []
+    }
+}
+
+/// The ones of `tools` that go into the request.
+pub fn ToolPlan.in_request(p: ToolPlan, tools: [ToolDefinition]) -> Vec<ToolDefinition> { [t.clone() for t in tools if !p.behind.contains(t.name)] }
+
+priv fn ToolDefinition.can_hide(t: ToolDefinition) -> bool { !t.stays_in_request() }
+
+/// The names of the tools to hide, or none if that isn't worth it.
+priv fn worth_hiding(tools: [ToolDefinition]) -> Vec<str> {
+    let chars: u64 = 0
+    for t in tools { if t.can_hide() { chars += t.name.len() + t.description.len() + t.parameters.encode().len() } }
+    let hidden = names_of(tools) { t => t.can_hide() }
+    if hidden.len() > FEW_TOOLS || chars > FEW_CHARS { hidden } else { [] }
+}
+
+/// In an order that is the same in each turn, or the provider's cache is of no use.
+priv fn names_of(tools: [ToolDefinition], which: |ToolDefinition| -> bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tools { if which(t) { out.push(t.name.clone()) } }
+    out.sort()
+    out
+}

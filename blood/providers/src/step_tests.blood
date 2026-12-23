@@ -218,14 +218,16 @@ test "asks again without the native tools that Anthropic's server refused" {
 
 test "the next step doesn't ask for what the server refused" {
     provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
-        let add = inference.ToolDefinition { name: "add", description: "Adds.", parameters: std.json.Value.parse("{\"type\":\"object\"}")? }
-        let request = inference.StepRequest { model: "claude-opus-5", turn_id: "t", api_key: .Some("k"), tools: [add] }
+        let object = std.json.Value.parse("{\"type\":\"object\"}")?
+        let many = [inference.ToolDefinition { name: "add${i}", description: "Adds.", parameters: object.clone() } for i in 0..20]
+        let request = inference.StepRequest { model: "claude-opus-5", turn_id: "t", api_key: .Some("k"), tools: many }
         let known = inference.KnownEndpoints.new()
         let e = inference.Endpoint { provider: .Anthropic, url: "https://api.anthropic.com", model: request.model.clone() }
         let how = protocol.ToolCallingConfig { code_mode: false, deferred_tool_search: true, strategy: .Auto }
         let turns: Vec<Vec<str>> = [[refusal("tools.0: tool_search_tool_bm25 is unknown"), anthropic_answer()], [anthropic_answer()]]
         for answers in turns {
-            request.set_native_tools(inference.NativeTools.of(known.tools(e, how, 0), .Anthropic, false, request.tools))
+            let who = inference.ToolPlanFor { provider: .Anthropic, can: known.tools(e, how, 0), how, has_key: true }
+            request.set_native_tools(inference.ToolPlan.of(who, request.tools).native)
             let o = outcome_with(.Anthropic, request, answers)?
             assert error_of(o) == "" && o.requests.len() == answers.len()
             assert o.requests[0].contains("tool_search_tool") == (answers.len() == 2)

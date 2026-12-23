@@ -14,7 +14,7 @@ test "native tools in a step's options" {
 test "which tools the model's code may call" {
     let simple = std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}}}")?
     let referring = std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"a\":{\"anyOf\":[{\"${r"$ref"}\":\"#\"}]}}}")?
-    for (name, parameters, anthropic, openai) in [("read", simple.clone(), true, true), ("AskUserQuestion", simple, false, false), ("read", referring, false, true)] {
+    for (name, parameters, anthropic, openai) in [("read", simple.clone(), true, true), ("AskUserQuestion", simple.clone(), false, false), ("bash", simple, true, true), ("read", referring, false, true)] {
         let t = ToolDefinition { name: name.clone(), description: "", parameters: parameters.clone() }
         assert t.suits_code(.AnthropicCodeExecution20260120) == anthropic
         assert t.suits_code(.OpenaiResponses) == openai

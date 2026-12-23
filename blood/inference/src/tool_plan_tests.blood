@@ -1,0 +1,120 @@
+namespace inference
+
+priv const OTHERS: [str; 4] = ["mcp__mail__send", "webSearch", "mcpCall", "taskUpdate"]
+
+/// The tools of a small turn, or of one with many MCP tools.
+priv fn tools_of(many: bool) -> Vec<ToolDefinition> {
+    let names: Vec<str> = ["bash", "read", "edit", "askUserQuestion"]
+    for n in OTHERS { names.push(n.clone()) }
+    if many { for i in 0..20 { names.push("mcp__files__t${i}") } }
+    [ToolDefinition { name: n.clone(), description: "", parameters: .Null } for n in names]
+}
+
+priv const HOW: protocol.ToolCallingConfig = protocol.ToolCallingConfig { code_mode: true, deferred_tool_search: true, strategy: .Auto }
+
+priv fn plan_at(provider: protocol.ProviderId, model: str, how: protocol.ToolCallingConfig, refused: RefusedTools, has_key: bool, tools: [ToolDefinition]) -> ToolPlan fails { wire.Invalid, std.json.Bad } {
+    let known = KnownEndpoints.new()
+    let e = Endpoint.of(config_core.ProviderSpecs.bundled()?.of(provider), .None, model)
+    known.learn_refused(e, refused)
+    ToolPlan.of(ToolPlanFor { provider, can: known.tools(e, how, 0), how, has_key }, tools)
+}
+
+test "each provider's way to many tools" {
+    let tools = tools_of(true)
+    let none = RefusedTools {}
+    for (provider, model, both, search_only) in [
+        (protocol.ProviderId.Openai, "gpt-5.6-sol", ToolPath.ProviderCode, ToolPath.ProviderSearch), (.Openai, "gpt-5.5", .OurCode, .ProviderSearch), (.Openai, "gpt-5", .OurCode, .OurSearch),
+        (.Anthropic, "claude-opus-5-6", .ProviderCode, .ProviderSearch), (.Anthropic, "claude-haiku-4-5", .OurCode, .ProviderSearch), (.Google, "gemini-4-pro", .OurCode, .OurSearch),
+        (.Bedrock, "anthropic.claude-opus-5-6", .OurCode, .OurSearch), (.Together, "m", .OurCode, .OurSearch), (.CodexCli, "gpt-5.6-sol", .Program, .Program),
+        (.ClaudeSdk, "claude-opus-5-6", .OurCode, .Program), (.AntigravityAcp, "gemini-4-pro", .OurCode, .Program),
+    ] {
+        assert plan_at(provider, model, HOW, none, false, tools)?.path == both
+        let how = HOW
+        how.code_mode = false
+        assert plan_at(provider, model, how, none, false, tools)?.path == search_only
+        how.deferred_tool_search = false
+        assert plan_at(provider, model, how, none, false, tools)?.path == (if provider == .CodexCli { .Program } else { .Direct })
+    }
+}
+
+test "what a plan says" {
+    let tools = tools_of(true)
+    let native = plan_at(.Openai, "gpt-5.6-sol", HOW, RefusedTools {}, true, tools)?
+    assert native.behind.is_empty() && native.helpers().is_empty() && native.in_request(tools).len() == tools.len()
+    // Only the model can look for tools, and only it may call the ones that aren't for code.
+    assert native.native.search == .Some(.OpenaiResponses) && native.native.deferred.contains("mcpCall") && !native.native.deferred.contains("read")
+    assert native.native.for_code.contains("read") && native.native.for_code.contains("webSearch") && !native.native.for_code.contains("mcpCall")
+    // These may have to wait for the user's approval.
+    assert !native.native.for_code.contains("bash") && !native.native.for_code.contains("edit")
+    // Without code, nothing may be out of reach: `mcpCall` only passes calls on, so it stays in the request.
+    let ours = plan_at(.Google, "gemini-4-pro", HOW, RefusedTools {}, true, tools)?
+    assert ours.native == (NativeTools {}) && ours.helpers() == ["codeMode", "codeModeWait"]
+    assert [t.name.clone() for t in ours.in_request(tools)] == ["bash", "read", "edit", "askUserQuestion", "mcpCall"]
+    // Claude Code can't look for tools if it has a key.
+    let how = HOW
+    how.code_mode = false
+    assert plan_at(.ClaudeSdk, "claude-opus-5-6", how, RefusedTools {}, true, tools)?.helpers() == ["toolSearch", "toolCall"]
+    // Codex has to hear if it shouldn't run code.
+    assert plan_at(.CodexCli, "gpt-5.5", how, RefusedTools {}, false, tools)?.native.codex_code_mode == .Some(false)
+    how = HOW
+    how.strategy = .Harness
+    assert plan_at(.CodexCli, "gpt-5.5", how, RefusedTools {}, false, tools)?.native.codex_code_mode == .Some(true)
+    assert plan_at(.Openai, "gpt-5.6-sol", how, RefusedTools {}, true, tools)?.path is .OurCode
+}
+
+test "few tools are all in the request, unless they are long" {
+    let few = tools_of(false)
+    let plan = plan_at(.Anthropic, "claude-opus-5-6", HOW, RefusedTools {}, true, few)?
+    assert plan.path is .ProviderCode && plan.native.search is .None && plan.native.deferred.is_empty()
+    assert plan_at(.Google, "gemini-4-pro", HOW, RefusedTools {}, true, few)?.behind.is_empty()
+    few[4].description = "long ".repeat(9_000)
+    assert plan_at(.Anthropic, "claude-opus-5-6", HOW, RefusedTools {}, true, few)?.native.deferred.len() == OTHERS.len()
+    // The tools that are always there don't count.
+    few[4].description = ""
+    few[0].description = "long ".repeat(9_000)
+    assert plan_at(.Anthropic, "claude-opus-5-6", HOW, RefusedTools {}, true, few)?.native.deferred.is_empty()
+}
+
+test "after a refusal the next way is used" {
+    let many = tools_of(true)
+    let few = tools_of(false)
+    // Their code can't find anything without their search, so ours does both.
+    let without_search = RefusedTools { search: true }
+    assert plan_at(.Openai, "gpt-5.6-sol", HOW, without_search, true, many)?.path is .OurCode
+    assert plan_at(.Openai, "gpt-5.6-sol", HOW, without_search, true, few)?.path is .ProviderCode
+    let without_code = plan_at(.Openai, "gpt-5.6-sol", HOW, RefusedTools { code: true }, true, many)?
+    assert without_code.path is .OurCode && without_code.native == (NativeTools {})
+}
+
+test "there is never more than one search, and every tool can be reached" {
+    let checked: u64 = 0
+    for (provider, model) in [
+        (protocol.ProviderId.Openai, "gpt-5.6-sol"), (.Openai, "gpt-5.5"), (.Openai, "o3"), (.Anthropic, "claude-opus-5-6"), (.Anthropic, "claude-haiku-4-5"), (.Google, "gemini-4-pro"),
+        (.Bedrock, "m"), (.Together, "m"), (.Lmstudio, "m"), (.CodexCli, "gpt-5.5"), (.ClaudeSdk, "claude-opus-5-6"), (.AntigravityAcp, "gemini-4-pro"),
+    ] {
+        for bits in 0..16 {
+            let (code_mode, search, many, has_key) = (bits % 2 == 0, bits / 2 % 2 == 0, bits / 4 % 2 == 0, bits / 8 == 0)
+            for strategy in [protocol.ToolCallingStrategy.Auto, .Native, .Harness] {
+                for refused in [RefusedTools {}, RefusedTools { search: true }, RefusedTools { code: true }, RefusedTools { search: true, code: true }] {
+                    let tools = tools_of(many)
+                    let plan = plan_at(provider, model, protocol.ToolCallingConfig { code_mode, deferred_tool_search: search, strategy }, refused, has_key, tools)?
+                    let is_program = plan.path is .Program
+                    let searches: u64 = 0
+                    for s in [plan.native.search.is_some(), is_program && !plan.native.deferred.is_empty(), !plan.behind.is_empty()] { if s { searches += 1 } }
+                    assert searches == (if search && many { 1 } else { 0 })
+                    // What is hidden has somebody who finds it, and nothing hides without a reason.
+                    assert plan.behind.is_empty() || plan.helpers().len() == 2
+                    assert plan.native.deferred.is_empty() || plan.native.search.is_some() || is_program
+                    assert plan.in_request(tools).len() + plan.behind.len() == tools.len()
+                    for t in tools { assert !(plan.path is .OurCode && plan.behind.contains(t.name) && !t.suits_our_code()) }
+                    // Nobody runs code twice, or against the user's wish.
+                    let runs: u64 = 0
+                    for r in [plan.path is .OurCode, plan.native.code_calls.is_some(), plan.native.codex_code_mode == .Some(true)] { if r { runs += 1 } }
+                    assert runs == (if code_mode { 1 } else { 0 })
+                    checked += 1
+                }
+            }
+        }
+    }
+    assert checked == 12 * 16 * 3 * 4
+}

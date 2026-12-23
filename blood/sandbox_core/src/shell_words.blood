@@ -1,0 +1,194 @@
+/// Reads a command line about as a shell does: enough to see which programs it starts, not to run it.
+namespace sandbox_core
+
+/// One command of a line.
+priv struct Simple {
+    /// What stands between it and the one before: `|`, `||`, `&&`, `&` or `;`. The latter also for `$(` and the like.
+    after: str,
+    words: Vec<str>,
+}
+
+priv struct Splitter {
+    done: Vec<Simple>,
+    after: str,
+    words: Vec<str>,
+    word: std.bytes.Bytes,
+    /// Also true for an empty word, such as `''`.
+    in_word: bool,
+    /// The quote we're in, or 0.
+    quote: u8,
+    /// For each open bracket or backtick, what closes it and the quote it stands in.
+    open: Vec<(u8, u8)>,
+}
+
+priv fn Splitter.add(mut s: Splitter, c: u8) {
+    s.in_word = true
+    s.word.push_byte(c)
+}
+
+priv fn Splitter.end_word(mut s: Splitter) {
+    if s.in_word { s.words.push(std.text.from_utf8_lossy(s.word)) }
+    s.word.clear()
+    s.in_word = false
+}
+
+priv fn Splitter.end_command(mut s: Splitter, next: str) {
+    s.end_word()
+    let words = std.mem.take(mut s.words)
+    let after = std.mem.replace(mut s.after, next.clone())
+    if !words.is_empty() || after != "" { s.done.push(Simple { after, words }) }
+}
+
+/// A command inside another, up to `close`.
+priv fn Splitter.enter(mut s: Splitter, close: u8) {
+    s.end_command(";")
+    s.open.push((close, s.quote))
+    s.quote = 0
+}
+
+priv fn Splitter.leave(mut s: Splitter) {
+    s.end_command(";")
+    if (try s.open.pop()) is .Ok((_, quote)) { s.quote = quote }
+}
+
+priv fn Splitter.is_open(s: Splitter, close: u8) -> bool {
+    if s.open.is_empty() { return false }
+    let (c, _) = s.open[s.open.len() - 1]
+    c == close
+}
+
+priv fn split_command(line: str, os: std.os.Os) -> Vec<Simple> {
+    let windows = os is .Windows
+    let s = Splitter { done: [], after: "", words: [], word: std.bytes.Bytes.new(), in_word: false, quote: 0, open: [] }
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        let next: u8 = if i + 1 < line.len() { line.byte(i + 1) } else { 0 }
+        i += 1
+        if s.quote == '\'' {
+            if c == '\'' { s.quote = 0 } else { s.add(c) }
+            continue
+        }
+        // PowerShell escapes with a backtick, the others with a backslash.
+        let escapes = c == (if windows { '`' } else { '\\' }) && next != 0
+        if s.quote == '"' {
+            if c == '"' {
+                s.quote = 0
+            } else if escapes && (windows || "\"\\$$`\n".contains(std.text.from_scalar(next.to_u32()))) {
+                if next != '\n' { s.add(next) }
+                i += 1
+            } else if c == '$' && next == '(' {
+                s.enter(')')
+                i += 1
+            } else if c == '`' && !windows {
+                if s.is_open('`') { s.leave() } else { s.enter('`') }
+            } else { s.add(c) }
+            continue
+        }
+        if escapes {
+            if next != '\n' || windows { s.add(next) }
+            i += 1
+        } else if c == '\'' || c == '"' {
+            s.in_word = true
+            s.quote = c
+        } else if c == '\n' || c == '\r' || c == ';' {
+            s.end_command(";")
+        } else if c == '|' || c == '&' {
+            let twice = next == c
+            s.end_command(if c == '|' { if twice { "||" } else { "|" } } else if twice { "&&" } else { "&" })
+            if twice { i += 1 }
+        } else if c == '(' {
+            s.enter(')')
+        } else if "$$<>=@".contains(std.text.from_scalar(c.to_u32())) && next == '(' {
+            // The bracket comes next.
+        } else if c == ')' {
+            s.leave()
+        } else if c == '`' {
+            if s.is_open('`') { s.leave() } else { s.enter('`') }
+        } else if c == ' ' || c == '\t' {
+            s.end_word()
+        } else { s.add(c) }
+    }
+    s.end_command("")
+    std.mem.take(mut s.done)
+}
+
+/// `NAME=value`.
+priv fn is_assignment(word: str) -> bool {
+    let end = word.find("=") catch { NotFound => return false }
+    for i in 0..end {
+        let c = word.byte(i)
+        let digit = c >= '0' && c <= '9'
+        if !(c == '_' || std.text.is_ascii_lower(c) || std.text.is_ascii_upper(c) || (digit && i > 0)) { return false }
+    }
+    end > 0
+}
+
+/// `/usr/bin/git` as `git`.
+priv fn program_name(word: str) -> str {
+    let from: u64 = 0
+    for i in 0..word.len() { if word.byte(i) == '/' || word.byte(i) == '\\' { from = i + 1 } }
+    word[from..].clone()
+}
+
+/// Run what follows them, except for `env` with something to do.
+priv const WRAPPERS: [str; 5] = ["command", "builtin", "exec", "nohup", "noglob"]
+priv const ENV_OPTIONS_WITH_VALUE: [str; 5] = ["-u", "-C", "-S", "--unset", "--chdir"]
+
+priv const GIT_OPTIONS_WITH_VALUE: [str; 8] = [
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--exec-path",
+]
+priv const GIT_OPTIONS: [str; 11] = [
+    "--bare", "--no-pager", "-p", "--paginate", "--no-replace-objects", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs",
+    "--no-optional-locks", "--no-advice",
+]
+
+priv fn plain_words(words: Vec<str>, os: std.os.Os) -> Vec<str> {
+    let at: u64 = 0
+    while at < words.len() {
+        let name = program_name(words[at])
+        if is_assignment(words[at]) {
+            at += 1
+        } else if !(os is .Windows) && config_core.one_of(name, WRAPPERS) {
+            at += 1
+            while at < words.len() && words[at].starts_with("-") {
+                at += 1
+                if words[at - 1] == "--" { break }
+            }
+        } else if !(os is .Windows) && name == "env" {
+            let after = after_env(words, at + 1)
+            // Alone it lists the variables.
+            if after >= words.len() { break }
+            at = after
+        } else { break }
+    }
+    if at >= words.len() { return words.clone() }
+    let out: Vec<str> = [program_name(words[at])]
+    let rest = at + 1
+    if std.text.ascii_lower_str(out[0]) == "git" { rest = after_git_options(words, rest) }
+    while rest < words.len() {
+        out.push(words[rest].clone())
+        rest += 1
+    }
+    out
+}
+
+priv fn after_env(words: Vec<str>, from: u64) -> u64 {
+    let at = from
+    while at < words.len() {
+        let w = words[at]
+        if w == "--" { return at + 1 }
+        if config_core.one_of(w, ENV_OPTIONS_WITH_VALUE) { at += 2 } else if w.starts_with("-") || is_assignment(w) { at += 1 } else { break }
+    }
+    at
+}
+
+priv fn after_git_options(words: Vec<str>, from: u64) -> u64 {
+    let at = from
+    while at < words.len() {
+        let w = words[at]
+        let joined = w.starts_with("-C") || w.starts_with("-c") || GIT_OPTIONS_WITH_VALUE.any({ o => o.starts_with("--") && w.starts_with(o.concat("=")) })
+        if config_core.one_of(w, GIT_OPTIONS_WITH_VALUE) { at += 2 } else if joined || config_core.one_of(w, GIT_OPTIONS) { at += 1 } else { break }
+    }
+    at
+}

@@ -1,0 +1,114 @@
+/// What the settings and the kind of agent say about commands.
+namespace sandbox
+
+pub struct Scope {
+    pub settings: config.Sandbox,
+    /// Where the agent works. The paths below may be relative to it.
+    pub cwd: str,
+    /// The project, if the agent works in a part of it.
+    pub project: Option<str> = .None,
+    pub output: Option<str> = .None,
+    pub uploads: Option<str> = .None,
+    /// Folders that Cowork's own tools need, such as a cache.
+    pub extra: Vec<str> = [],
+    /// A child agent may only change these.
+    pub targets: Vec<str> = [],
+    /// It's an agent that only looks around.
+    pub only_looks: bool = false,
+    /// The user started Cowork with `--yolo`.
+    pub yolo: bool = false,
+}
+
+pub fn Scope.strictness(s: Scope) -> sandbox_core.Strictness {
+    sandbox_core.Strictness { yolo: s.yolo, require_backend: s.settings.require_backend, scoped: !s.targets.is_empty() }
+}
+
+/// A folder as it's written, and the kind of thing to make there.
+priv struct Wanted { path: str, creates: Option<sandbox_core.RootKind> }
+
+/// The strictest of the settings and the agent's own limits wins, whatever `yolo` says.
+///
+/// Make one for a whole turn. The policy holds real paths, and a command can't change what a path means as long as the
+/// policy is in use.
+pub fn Scope.policy(s: Scope) -> sandbox_core.Policy needs { std.sys.Fs } {
+    let network = s.settings.network
+    if s.settings.mode is .ReadOnly { return .ReadOnly { network } }
+    if s.only_looks {
+        let projects: Vec<str> = []
+        for f in s.folders() { add_once(mut projects, config.canonicalize(f)) }
+        return .NoProjectWrite { projects, network }
+    }
+    if !s.targets.is_empty() { return .WorkspaceWrite { roots: roots_of(s.usable_targets()), network } }
+    if s.yolo || s.settings.mode is .DangerFullAccess { return .FullAccess { network } }
+    let cwd = config.absolute(s.cwd)
+    let project = s.project_dir()
+    let wanted: Vec<Wanted> = []
+    let all = s.folders()
+    for e in s.extra { if e.trim() != "" { all.push(from(cwd, e)) } }
+    for path in all { if !is_protected(path, project) && !is_protected(path, cwd) { wanted.push(Wanted { path: path.clone(), creates: .None }) } }
+    .WorkspaceWrite { roots: roots_of(wanted), network }
+}
+
+priv fn Scope.project_dir(s: Scope) -> str needs { std.sys.Fs } {
+    let cwd = config.absolute(s.cwd)
+    if s.project is .Some(p) && p.trim() != "" { from(cwd, p) } else { cwd }
+}
+
+/// Where the agent works, and what goes with it.
+priv fn Scope.folders(s: Scope) -> Vec<str> needs { std.sys.Fs } {
+    let cwd = config.absolute(s.cwd)
+    let out: Vec<str> = [cwd.clone()]
+    for more in [s.project.clone(), s.output.clone(), s.uploads.clone()] { if more is .Some(p) && p.trim() != "" { out.push(from(cwd, p)) } }
+    out
+}
+
+priv fn from(base: str, path: str) -> str needs { std.sys.Fs } {
+    let p = path.trim()
+    config.absolute(if std.path.is_abs_in(std.path.host_flavor(), p) { p } else { config.join(base, p) })
+}
+
+/// Whether `path` is in a `.git` or `.cowork` of `base`, as written or in truth.
+priv fn is_protected(path: str, base: str) -> bool needs { std.sys.Fs } {
+    config.crosses_protected_dir(base, path) || config.crosses_protected_dir(config.canonicalize(base), config.canonicalize(path))
+}
+
+/// The paths of a child agent that are inside the project.
+priv fn Scope.usable_targets(s: Scope) -> Vec<Wanted> needs { std.sys.Fs } {
+    let base = s.project_dir()
+    let out: Vec<Wanted> = []
+    for raw in s.targets {
+        if raw.trim() == "" { continue }
+        let path = from(config.absolute(s.cwd), raw)
+        if !is_in(path, base) || !config.is_inside(base, path) || is_protected(path, base) { continue }
+        out.push(Wanted { creates: made_kind(raw.trim(), path), path })
+    }
+    out
+}
+
+/// What a path that doesn't exist yet is going to be: `src/` a folder, and `src/a.ts` a file.
+priv fn made_kind(raw: str, path: str) -> Option<sandbox_core.RootKind> needs { std.sys.Fs } {
+    if kind_of(config.canonicalize(path)).is_some() { return .None }
+    if raw.ends_with("/") || raw.ends_with(r"\") { return .Some(.Folder) }
+    if (name_of(path) ?? "").contains(".") { .Some(.File) } else { .None }
+}
+
+/// The real paths of `wanted`, without those inside another one.
+///
+/// Leaves out what is reached through a link that a command could change: the next command would then write to
+/// wherever the link points.
+priv fn roots_of(wanted: [Wanted]) -> Vec<sandbox_core.Root> needs { std.sys.Fs } {
+    let temp = shared_temp()
+    // Commands may always write to the first one.
+    let open = temp.slice(0, std.num.min(temp.len(), 1))
+    for w in wanted { open.push(config.canonicalize(w.path)) }
+    let safe: Vec<sandbox_core.Root> = []
+    for w in wanted {
+        if goes_through_link_in(w.path, open) { continue }
+        let path = config.canonicalize(w.path)
+        if !safe.any({ r => r.path == path }) { safe.push(sandbox_core.Root { path, creates: w.creates }) }
+    }
+    let out: Vec<sandbox_core.Root> = []
+    // The folder for everyone's temporary files doesn't cover what's in it, because we look after that better.
+    for r in safe { if !safe.any({ o => is_strictly_in(r.path, o.path) && !is_one_of(o.path, temp) }) { out.push(r.clone()) } }
+    out
+}

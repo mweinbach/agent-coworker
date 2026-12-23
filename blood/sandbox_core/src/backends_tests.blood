@@ -1,0 +1,136 @@
+namespace sandbox_core
+
+priv fn plan() -> Plan {
+    Plan {
+        network: true,
+        writable: [
+            Writable { path: "/w/a.b", guards_below: true, is_ours: true }, Writable { path: "/w/f", is_file: true }, Writable { path: "/private/tmp" },
+        ],
+        read_only: [ReadOnly { path: "/w/a.b/.git" }, ReadOnly { path: "/w/a.b/c/.git", may_vanish: true }],
+        pinned: ["/w/a.b", "/w/a.b/c"],
+        hidden: [Hidden { path: "/h/.ssh/id", kind: .File }, Hidden { path: "/h/.ssh", kind: .Folder }, Hidden { path: "/h/x", kind: .Missing }, Hidden { path: "/h/key", kind: .File }],
+    }
+}
+
+priv fn run() -> Command { Command { file: "/bin/sh", args: ["-c", "true"] } }
+
+test "a macOS profile has no path in it, and its rules in the right order" {
+    let w = seatbelt(plan(), run())
+    assert w.file == "/usr/bin/sandbox-exec" && w.args[0] == "-p" && w.input.is_empty()
+    let text = w.args[1].clone()
+    for path in ["/w", "/h", "/private/tmp"] { assert !text.contains(path) }
+    let writes = text.find("(allow file-write*")?
+    let pins = text.find("(deny file-write-unlink file-write-create")?
+    let hides = text.find("(deny file-read* file-write*")?
+    assert text.find("(allow file-read*)")? < writes && writes < pins && pins < hides
+    assert text.contains("(literal (param \"WRITABLE_1\"))") && text.contains("(subpath (param \"WRITABLE_2\"))")
+    let params = std.text.join(w.args.slice(2, w.args.len()), " ")
+    assert params.contains("-DWRITABLE_0=/w/a.b ") && params.contains("-DWRITABLE_RE_0=/[wW]/[aA]\\.[bB] ") && params.ends_with(" -- /bin/sh -c true")
+    assert !params.contains("WRITABLE_RE_1") && params.contains("-DPINNED_1=/w/a.b/c") && params.contains("-DHIDDEN_2=/h/x")
+}
+
+test "only sockets in our own folders are open, and only with the network" {
+    let text = seatbelt(plan(), run()).args[1].clone()
+    assert text.contains("(remote unix-socket (subpath (param \"WRITABLE_0\")))") && !text.contains("(remote unix-socket (subpath (param \"WRITABLE_2\")))")
+    assert !text.contains("(allow network-outbound)") && !text.contains("securityd") && !text.contains("SecurityServer")
+    let offline = plan()
+    offline.network = false
+    let closed = seatbelt(offline, run()).args[1].clone()
+    assert !closed.contains("network-") && !closed.contains("system-socket") && !closed.contains("trustd")
+}
+
+test "a protected name is refused in any case, below our folders and right inside shared ones" {
+    let text = seatbelt(plan(), run()).args[1].clone()
+    assert text.contains("(param \"WRITABLE_RE_0\") \"(/.*)?${PROTECTED_NAME}\")") && text.contains("(param \"WRITABLE_RE_2\") \"${PROTECTED_NAME}\")")
+    // The whole disk has no name to put in front.
+    let all = seatbelt(Plan { network: false, writable: [Writable { path: "/", guards_below: true }] }, run())
+    assert all.args[1].contains("(regex \"^(/.*)?${PROTECTED_NAME}\")")
+}
+
+test "a policy without writable folders has no rule to write" {
+    let text = seatbelt(Plan { network: false }, run()).args[1].clone()
+    assert !text.contains("(allow file-write*") && !text.contains("(deny file")
+}
+
+/// Where the three words stand next to each other.
+priv fn at(args: Vec<str>, how: str, path: str) -> u64 fails { NotFound } {
+    for i in 0..args.len() - 2 { if args[i] == how && args[i + 1] == path && args[i + 2] == path { return i } }
+    fail NotFound {}
+}
+
+test "bubblewrap mounts what is inside after what is around it" {
+    let w = bubblewrap("/usr/bin/bwrap", plan(), run(), "/w/a.b")
+    let a = w.args.clone()
+    assert w.file == "/bin/sh" && a[0] == "-c" && a[2] == "sh" && a[3] == "/usr/bin/bwrap"
+    assert at(a, "--ro-bind", "/")? < at(a, "--bind", "/w/a.b")? && at(a, "--bind", "/w/a.b")? < at(a, "--bind-try", "/w/a.b/c")?
+    assert at(a, "--bind-try", "/w/a.b/c")? < at(a, "--ro-bind", "/w/a.b/.git")? && at(a, "--ro-bind", "/w/a.b/.git")? < at(a, "--ro-bind-try", "/w/a.b/c/.git")?
+    let line = std.text.join(a, " ")
+    // One folder covers what is in it, and what isn't there can't be covered.
+    assert line.contains("--tmpfs /h/.ssh --remount-ro /h/.ssh --ro-bind /dev/null /h/key --unshare-user") && !line.contains("/h/x") && !line.contains("/h/.ssh/id")
+    assert line.contains("--cap-drop ALL --seccomp 3 ") && line.ends_with("--proc /proc --chdir /w/a.b -- /bin/sh -c true")
+    let offline = plan()
+    offline.network = false
+    let closed = bubblewrap("/usr/bin/bwrap", offline, run(), "/w/a.b")
+    assert closed.args.contains("--unshare-net") && closed.input != w.input && w.input.len() % 8 == 0
+}
+
+/// What the kernel would answer to a call. It panics where the kernel wouldn't take the filter.
+priv fn answer(filter: Vec<Bpf>, arch: u32, number: u32, first: u32, second: u32) -> u32 {
+    let loaded: u32 = 0
+    let i: u64 = 0
+    loop {
+        let f = filter[i]
+        i += 1
+        if f.code == LOAD {
+            loaded = if f.k == NUMBER { number } else if f.k == ARCH { arch } else if f.k == FIRST_ARG { first } else { second }
+        } else if f.code == AND {
+            loaded = loaded & f.k
+        } else if f.code == IF_EQUAL {
+            i += if loaded == f.k { f.jt.to_u64() } else { f.jf.to_u64() }
+        } else if f.code == IF_AT_LEAST {
+            i += if loaded >= f.k { f.jt.to_u64() } else { f.jf.to_u64() }
+        } else {
+            assert f.code == RETURN
+            return f.k
+        }
+    }
+}
+
+test "the filter lets only known kinds of socket through" {
+    for calls in [ON_X86_64, ON_AARCH64] {
+        for network in [true, false] {
+            let f = socket_filter(network)
+            for family in 0..64u32 {
+                let known = family == 2 || family == 10 || family == 16
+                assert answer(f, calls.arch, calls.socket, family, 1) == (if network && known { ALLOW } else { NOT_PERMITTED })
+                assert answer(f, calls.arch, calls.socketpair, family, 1) == (if family == AF_UNIX { ALLOW } else { NOT_PERMITTED })
+            }
+            // `SOCK_CLOEXEC | SOCK_NONBLOCK` don't matter, the kind does.
+            assert answer(f, calls.arch, calls.socketpair, AF_UNIX, 0x0008_0801) == ALLOW
+            for kind in [2u32, 5, 0x0008_0002] { assert answer(f, calls.arch, calls.socketpair, AF_UNIX, kind) == NOT_PERMITTED }
+        }
+    }
+}
+
+test "the filter closes the ways around it and leaves the rest alone" {
+    let f = socket_filter(true)
+    for calls in [ON_X86_64, ON_AARCH64] {
+        for n in IO_URING { assert answer(f, calls.arch, n, 0, 0) == NO_SUCH_CALL }
+        for n in calls.keyring { assert answer(f, calls.arch, n, 0, 0) == NOT_PERMITTED }
+        for n in [0u32, 1, 56, 59, 220, 221, 435, 439] { assert answer(f, calls.arch, n, 1, 1) == ALLOW }
+    }
+    assert answer(f, X86_64, X32_BIT + 41, 2, 1) == NO_SUCH_CALL
+    // A 32-bit program.
+    assert answer(f, 0x4000_0003, 359, 2, 1) == KILL
+    // `socket` has another number on each. The other's is just some call.
+    assert answer(f, X86_64, 198, 1, 1) == ALLOW && answer(f, AARCH64, 41, 1, 1) == ALLOW
+}
+
+test "a denial leads to no more than it needs" {
+    let ws: Policy = .WorkspaceWrite { roots: [Root { path: "/w" }], network: false }
+    let online: Policy = .WorkspaceWrite { roots: [Root { path: "/w" }], network: true }
+    assert Escalation.after(.Network, ws, Strictness {}) == .Some(Escalation { denied: .Network, retry: online })
+    assert Escalation.after(.Write, ws, Strictness {}) == .Some(Escalation { denied: .Write, retry: .FullAccess { network: false } })
+    assert Escalation.after(.Write, ws, Strictness { scoped: true }) == .None
+    assert Escalation.after(.Write, .ReadOnly { network: true }, Strictness {}) == .None
+}

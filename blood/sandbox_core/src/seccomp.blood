@@ -1,0 +1,111 @@
+/// The filter for system calls that Linux runs in the kernel. It keeps commands away from what the mounts can't
+/// cover: sockets of programs outside, the keyring of the user, and `io_uring`, which gets around such filters.
+namespace sandbox_core
+
+/// One instruction of classic BPF, as in `<linux/filter.h>`.
+@derive(Copy, Eq, Show)
+pub struct Bpf { pub code: u16, pub jt: u8, pub jf: u8, pub k: u32 }
+
+priv const LOAD: u16 = 0x20
+priv const AND: u16 = 0x54
+priv const IF_EQUAL: u16 = 0x15
+priv const IF_AT_LEAST: u16 = 0x35
+priv const RETURN: u16 = 0x06
+
+/// Where `struct seccomp_data` has the call's number, the kind of processor and the lower halves of the first two
+/// arguments.
+priv const NUMBER: u32 = 0
+priv const ARCH: u32 = 4
+priv const FIRST_ARG: u32 = 16
+priv const SECOND_ARG: u32 = 24
+
+priv const X86_64: u32 = 0xc000_003e
+priv const AARCH64: u32 = 0xc000_00b7
+/// Calls with this bit are the same ones under other numbers.
+priv const X32_BIT: u32 = 0x4000_0000
+
+priv const ALLOW: u32 = 0x7fff_0000
+priv const KILL: u32 = 0x8000_0000
+priv const NOT_PERMITTED: u32 = 0x0005_0001
+priv const NO_SUCH_CALL: u32 = 0x0005_0026
+
+priv const AF_UNIX: u32 = 1
+/// IPv4, IPv6, and netlink, which programs ask for the computer's own addresses.
+priv const NETWORK_FAMILIES: [u32; 3] = [2, 10, 16]
+priv const SOCK_STREAM: u32 = 1
+/// All but `SOCK_CLOEXEC` and `SOCK_NONBLOCK`.
+priv const SOCK_KIND: u32 = 0xfff7_f7ff
+
+/// The numbers of the calls on one kind of processor.
+@derive(Copy)
+priv struct Calls { arch: u32, socket: u32, socketpair: u32, keyring: [u32; 3] }
+
+priv const ON_X86_64: Calls = Calls { arch: X86_64, socket: 41, socketpair: 53, keyring: [248, 249, 250] }
+priv const ON_AARCH64: Calls = Calls { arch: AARCH64, socket: 198, socketpair: 199, keyring: [217, 218, 219] }
+/// The same everywhere.
+priv const IO_URING: [u32; 3] = [425, 426, 427]
+
+/// Without `network` a command gets no sockets. Two connected ones that only it knows are fine either way.
+pub fn socket_filter(network: bool) -> Vec<Bpf> {
+    let out: Vec<Bpf> = []
+    for calls in [ON_X86_64, ON_AARCH64] {
+        let rules = rules_for(calls, network)
+        out.push(load(ARCH))
+        // A conditional jump reaches 255 instructions. There are far fewer.
+        out.push(Bpf { code: IF_EQUAL, jt: 0, jf: rules.len().to_u8(), k: calls.arch })
+        for r in rules { out.push(r) }
+    }
+    // A 32-bit program, whose calls have other numbers.
+    out.push(give(KILL))
+    out
+}
+
+priv fn load(at: u32) -> Bpf { Bpf { code: LOAD, jt: 0, jf: 0, k: at } }
+
+priv fn give(answer: u32) -> Bpf { Bpf { code: RETURN, jt: 0, jf: 0, k: answer } }
+
+/// `answer` if the loaded value is `k`.
+priv fn answer_if(mut out: Vec<Bpf>, k: u32, answer: u32) {
+    out.push(Bpf { code: IF_EQUAL, jt: 0, jf: 1, k })
+    out.push(give(answer))
+}
+
+/// `then`, which has to end with an answer, if the loaded value is `k`.
+priv fn go_if(mut out: Vec<Bpf>, k: u32, then: [Bpf]) {
+    out.push(Bpf { code: IF_EQUAL, jt: 0, jf: then.len().to_u8(), k })
+    for t in then { out.push(t) }
+}
+
+priv fn rules_for(calls: Calls, network: bool) -> Vec<Bpf> {
+    let out: Vec<Bpf> = [load(NUMBER)]
+    if calls.arch == X86_64 {
+        out.push(Bpf { code: IF_AT_LEAST, jt: 0, jf: 1, k: X32_BIT })
+        out.push(give(NO_SUCH_CALL))
+    }
+    for n in IO_URING { answer_if(mut out, n, NO_SUCH_CALL) }
+    for n in calls.keyring { answer_if(mut out, n, NOT_PERMITTED) }
+    let socket: Vec<Bpf> = [load(FIRST_ARG)]
+    if network { for family in NETWORK_FAMILIES { answer_if(mut socket, family, ALLOW) } }
+    socket.push(give(NOT_PERMITTED))
+    go_if(mut out, calls.socket, socket)
+    let pair: Vec<Bpf> = [load(FIRST_ARG), Bpf { code: IF_EQUAL, jt: 1, jf: 0, k: AF_UNIX }, give(NOT_PERMITTED), load(SECOND_ARG)]
+    pair.push(Bpf { code: AND, jt: 0, jf: 0, k: SOCK_KIND })
+    // The other kinds can take an open file from a program outside.
+    answer_if(mut pair, SOCK_STREAM, ALLOW)
+    pair.push(give(NOT_PERMITTED))
+    go_if(mut out, calls.socketpair, pair)
+    out.push(give(ALLOW))
+    out
+}
+
+/// As `struct sock_filter` has it. Both kinds of processor put the lowest byte first.
+pub fn filter_bytes(filter: [Bpf]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(filter.len() * 8)
+    for f in filter {
+        out.push_u16_le(f.code)
+        out.push_byte(f.jt)
+        out.push_byte(f.jf)
+        out.push_u32_le(f.k)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

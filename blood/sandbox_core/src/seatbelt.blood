@@ -1,0 +1,156 @@
+/// A profile for `sandbox-exec` of macOS. The last rule that matches decides.
+///
+/// No path is part of the profile's text. They're parameters, so a folder can't be named like a rule.
+namespace sandbox_core
+
+/// Never looked up in `PATH`.
+pub const SANDBOX_EXEC: str = "/usr/bin/sandbox-exec"
+
+priv const BASE: str = r#"(version 1)
+(deny default)
+(allow process-exec)
+(allow process-fork)
+(allow signal (target same-sandbox))
+(allow process-info* (target same-sandbox))
+(allow file-write-data
+  (require-all
+    (path "/dev/null")
+    (vnode-type CHARACTER-DEVICE)))
+(allow sysctl-read)
+(allow mach-lookup
+  (global-name "com.apple.system.opendirectoryd.libinfo")
+  (global-name "com.apple.PowerManagement.control")
+  (global-name "com.apple.cfprefsd.daemon")
+  (global-name "com.apple.cfprefsd.agent")
+  (local-name "com.apple.cfprefsd.agent"))
+(allow user-preference-read)
+(allow ipc-posix-sem)
+(allow ipc-posix-shm-read* ipc-posix-shm-write-create ipc-posix-shm-write-data
+  (ipc-posix-name-prefix "KMP_REGISTERED_LIB_"))
+(allow pseudo-tty)
+(allow file-read-data file-read-metadata file-write-data file-ioctl
+  (literal "/dev/ptmx"))
+(allow file-read-data file-read-metadata file-write-data file-ioctl
+  (regex #"^/dev/ttys[0-9]+$"))
+(allow file-read*)
+"#
+
+/// Other computers, this one's ports, and what it takes to look up names and check certificates.
+///
+/// Every other Unix socket belongs to a program outside the sandbox. `com.apple.securityd` and
+/// `com.apple.SecurityServer` are left out because they give away the keychain.
+priv const NETWORK: str = r#"(allow network-outbound (remote ip))
+(allow network-inbound network-bind (local ip))
+(allow network-outbound (literal "/private/var/run/mDNSResponder"))
+(allow system-socket)
+(allow mach-lookup
+  (global-name "com.apple.SystemConfiguration.DNSConfiguration")
+  (global-name "com.apple.SystemConfiguration.configd")
+  (global-name "com.apple.TrustEvaluationAgent")
+  (global-name "com.apple.trustd")
+  (global-name "com.apple.trustd.agent"))
+"#
+
+/// The names of a protected folder, in any case. macOS usually doesn't tell `.GIT` from `.git`.
+priv const PROTECTED_NAME: str = r"/(\.[gG][iI][tT]|\.[cC][oO][wW][oO][rR][kK])(/|$)"
+
+/// The profile and its parameters.
+priv struct Profile { text: str, params: Vec<str> }
+
+/// Adds a parameter and gives the expression for it.
+priv fn Profile.param(mut p: Profile, name: str, value: str) -> str {
+    p.params.push("-D${name}=${value}")
+    "(param \"${name}\")"
+}
+
+pub fn seatbelt(plan: Plan, command: Command) -> Wrapped {
+    let p = Profile { text: BASE, params: [] }
+    let sockets = write_rules(mut p, plan)
+    pin_rules(mut p, plan.pinned)
+    hide_rules(mut p, plan.hidden)
+    if plan.network {
+        p.text.push(NETWORK)
+        p.text.push(sockets)
+    }
+    let args: Vec<str> = ["-p", p.text.clone()]
+    push_all(mut args, p.params)
+    args.push("--")
+    args.push(command.file.clone())
+    push_all(mut args, command.args)
+    Wrapped { file: SANDBOX_EXEC, args }
+}
+
+/// Also gives the rules for sockets in our own folders, which come later.
+priv fn write_rules(mut p: Profile, plan: Plan) -> str {
+    if plan.everywhere {
+        p.text.push("(allow file-write*)\n")
+        return ""
+    }
+    if plan.writable.is_empty() { return "" }
+    let (roots, sockets) = ("", "")
+    for i in 0..plan.writable.len() {
+        let w = plan.writable[i]
+        let at = p.param("WRITABLE_${i}", w.path)
+        roots.push("\n    (${if w.is_file { "literal" } else { "subpath" }} ${at})")
+        if w.is_ours && !w.is_file {
+            sockets.push("(allow network-outbound (remote unix-socket (subpath ${at})))\n")
+            sockets.push("(allow network-inbound network-bind (local unix-socket (subpath ${at})))\n")
+        }
+    }
+    p.text.push("(allow file-write*\n  (require-all\n    (require-any${roots})")
+    for i in 0..plan.read_only.len() { p.text.push("\n    (require-not (subpath ${p.param("READ_ONLY_${i}", plan.read_only[i].path)}))") }
+    for i in 0..plan.writable.len() {
+        let w = plan.writable[i]
+        if w.is_file { continue }
+        let below = if w.guards_below { "(/.*)?" } else { "" }
+        p.text.push("\n    (require-not (regex ${anchored(mut p, "WRITABLE_RE_${i}", w.path, below.concat(PROTECTED_NAME))}))")
+    }
+    p.text.push("))\n")
+    sockets
+}
+
+/// A folder that can't be removed can't be moved either. One that can't be created can't take the place of another,
+/// which `renameatx_np` could do in one go.
+priv fn pin_rules(mut p: Profile, pinned: [str]) {
+    if pinned.is_empty() { return }
+    p.text.push("(deny file-write-unlink file-write-create")
+    for i in 0..pinned.len() { p.text.push("\n  (literal ${p.param("PINNED_${i}", pinned[i])})") }
+    p.text.push(")\n")
+}
+
+priv fn hide_rules(mut p: Profile, hidden: [Hidden]) {
+    if hidden.is_empty() { return }
+    p.text.push("(deny file-read* file-write*")
+    for i in 0..hidden.len() {
+        p.text.push("\n  (subpath ${p.param("HIDDEN_${i}", hidden[i].path)})")
+        p.text.push("\n  (regex ${anchored(mut p, "HIDDEN_RE_${i}", hidden[i].path, "(/|$$)")})")
+    }
+    p.text.push(")\n")
+}
+
+/// A regular expression for `path`, in any case, and then `tail`.
+priv fn anchored(mut p: Profile, name: str, path: str, tail: str) -> str {
+    let folded = any_case(path)
+    if folded == "" { return "\"^${tail}\"" }
+    "(string-append \"^\" ${p.param(name, folded)} \"${tail}\")"
+}
+
+/// `path` as a regular expression that ignores the case of the letters A to Z. `/` gives nothing.
+priv fn any_case(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len() * 4)
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    for i in 0..end {
+        let c = path.byte(i)
+        if std.text.is_ascii_lower(c) || std.text.is_ascii_upper(c) {
+            out.push_byte('[')
+            out.push_byte(std.text.ascii_lower(c))
+            out.push_byte(std.text.ascii_upper(c))
+            out.push_byte(']')
+            continue
+        }
+        if r"\.^$*+?()[]{}|".contains(std.text.from_scalar(c.to_u32())) { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    std.text.from_utf8_lossy(out)
+}

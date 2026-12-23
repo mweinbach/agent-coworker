@@ -1,0 +1,103 @@
+/// What a command may do, and who decides if the sandbox can't hold it to that.
+namespace sandbox_core
+
+@derive(Copy, Eq, Show)
+pub enum RootKind { Folder, File }
+
+/// A folder or file that a command may write to.
+@derive(Eq, Show)
+pub struct Root {
+    /// The real path.
+    pub path: str,
+    /// What it's going to be, if there is nothing yet.
+    pub creates: Option<RootKind> = .None,
+}
+
+@derive(Eq, Show)
+pub enum Policy {
+    FullAccess { network: bool },
+    /// Not even temporary files.
+    ReadOnly { network: bool },
+    /// For agents that only look around: temporary files, but nothing in `projects`.
+    NoProjectWrite { projects: Vec<str>, network: bool },
+    /// The roots and temporary files. Without roots, nothing.
+    WorkspaceWrite { roots: Vec<Root>, network: bool },
+}
+
+pub fn Policy.allows_network(p: Policy) -> bool {
+    match p {
+        .FullAccess { network } => network,
+        .ReadOnly { network } => network,
+        .NoProjectWrite { network, .. } => network,
+        .WorkspaceWrite { network, .. } => network,
+    }
+}
+
+/// Its name in settings and messages.
+pub fn Policy.word(p: Policy) -> str {
+    match p {
+        .FullAccess { .. } => "danger-full-access",
+        .ReadOnly { .. } => "read-only",
+        .NoProjectWrite { .. } => "no-project-write",
+        .WorkspaceWrite { .. } => "workspace-write",
+    }
+}
+
+/// Whether there is anything to keep the command from.
+pub fn Policy.restricts(p: Policy) -> bool { !(p is .FullAccess { network: true }) }
+
+/// How strictly a policy is meant.
+@derive(Copy, Eq, Show)
+pub struct Strictness {
+    /// The user started Cowork with `--yolo`.
+    pub yolo: bool = false,
+    /// `sandbox.requireBackend`.
+    pub require_backend: bool = false,
+    /// It runs for a child agent that may only change certain paths.
+    pub scoped: bool = false,
+}
+
+/// Whether nobody may lift the policy, not even the user when asked.
+///
+/// `--yolo` lifts the sandbox. What restricts a command even so was asked for on its own.
+pub fn Policy.is_final(p: Policy, how: Strictness) -> bool {
+    p is .ReadOnly { .. } | .NoProjectWrite { .. } || how.scoped || (how.yolo && p.restricts())
+}
+
+/// What this computer can hold commands back with.
+@derive(Eq, Show)
+pub enum Backend {
+    Missing { warning: str },
+    /// `sandbox-exec` of macOS.
+    Seatbelt,
+    /// `bwrap` of Linux.
+    Bubblewrap { program: str },
+}
+
+/// Its name in results and in the command's environment.
+pub fn Backend.word(b: Backend) -> str {
+    match b {
+        .Missing { .. } => "none",
+        .Seatbelt => "macos-seatbelt",
+        .Bubblewrap { .. } => "linux-bwrap",
+    }
+}
+
+@derive(Eq, Show)
+pub enum Gate {
+    Sandboxed,
+    Unsandboxed,
+    /// The user may let it run without the sandbox.
+    AskFirst { warning: str },
+    Refused { message: str },
+}
+
+pub fn gate(policy: Policy, backend: Backend, how: Strictness) -> Gate {
+    if !policy.restricts() { return .Unsandboxed }
+    let .Missing { warning } = backend else { return .Sandboxed }
+    if policy.is_final(how) {
+        return .Refused { message: "Refusing to run: this context requires an enforcing OS sandbox, which is unavailable (${warning})." }
+    }
+    if how.require_backend { return .Refused { message: "Refusing to run unsandboxed: ${warning} (sandbox.requireBackend is enabled)." } }
+    .AskFirst { warning: warning.clone() }
+}

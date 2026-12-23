@@ -1,0 +1,32 @@
+namespace sandbox_core
+
+priv fn risk_of(command: str) -> Risk { classify(command, .None, .MacOs).risk }
+
+test "options that write or start something need a look, also cut short" {
+    let writes = [
+        "sort --outpu=x a", "sort --compress-prog x a", "git diff --outp=x", "git log --ext-d", "rg --hostname-bin ./x foo", "ag --pager ./x foo", "tree -o x",
+        "uniq a b", "yq -s .a f.yml", "yq --split-exp .a f.yml", "yq --security-enable-system-operator .a f.yml", "file -C -m x", "date -s 10:00", "fd --exec-b rm",
+    ]
+    for w in writes { assert "${w}: ${std.text.show(risk_of(w))}" == "${w}: ${std.text.show(Risk.Review)}" }
+}
+
+test "the plain forms stay safe" {
+    let reads = [
+        "sort --reverse a", "git diff --stat", "rg --pretty foo", "ag foo", "tree -L 2", "uniq -c a", "yq -o=json .a f.yml", "file a.png", "date +%s", "fd -e rs",
+        "echo $${HOME} $$PATH", "rg '(foo)' src/", "git log --format=\"%h (%an)\"",
+    ]
+    for r in reads { assert "${r}: ${std.text.show(risk_of(r))}" == "${r}: ${std.text.show(Risk.Safe)}" }
+}
+
+test "variables that run code are not plain" {
+    for v in ["echo $${x@P}", "echo $${(e)x}", "echo \"$${x:-y}\"", "echo $${", "ls *(e:'touch x':)"] {
+        assert "${v}: ${std.text.show(risk_of(v))}" == "${v}: ${std.text.show(Risk.Review)}"
+    }
+}
+
+test "what a string runs is looked at too" {
+    assert plain_command(r#"echo "a $(command r''m -rf x) b" c"#, .Linux) == "echo a  ; rm -rf x ;  b c"
+    assert plain_command(r#"echo "`/bin/rm -rf x`""#, .Linux) == "echo  ; rm -rf x ;"
+    assert plain_command("(cd a && git -C b push --force)", .MacOs) == "; cd a && git push --force ;"
+    assert classify(r#"echo "$(r\m -rf x)""#, .None, .Linux).pattern == .Some("rm -f")
+}

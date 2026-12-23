@@ -1,0 +1,97 @@
+/// Questions about paths that the other files share.
+namespace sandbox
+
+/// `path` or something in it, by the text alone.
+priv fn is_in(path: str, folder: str) -> bool {
+    let flavor = std.path.host_flavor()
+    config.LexicalPath.parse(path, flavor).is_inside(config.LexicalPath.parse(folder, flavor))
+}
+
+priv fn is_strictly_in(path: str, folder: str) -> bool { is_in(path, folder) && !is_in(folder, path) }
+
+priv fn parent_of(path: str) -> Option<str> {
+    let up: Option<str> = try std.path.parent_in(std.path.host_flavor(), path)
+    if up is .Some(dir) && dir != "" && dir != path { .Some(dir) } else { .None }
+}
+
+/// The folders that `path` is in, the closest one first.
+priv fn folders_above(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = path.clone()
+    while parent_of(at) is .Some(up) {
+        out.push(up.clone())
+        at = up
+    }
+    out
+}
+
+/// What `path` itself is, which may be a link.
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) { .Some(st.kind) } else { .None }
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } { kind_of(path) is .Some(.Dir) }
+
+/// `path` with links followed, except for a link that it is itself.
+priv fn place_of(path: str) -> str needs { std.sys.Fs } {
+    let whole = config.absolute(path)
+    let (.Some(dir), .Some(name)) = (parent_of(whole), name_of(whole)) else { return whole }
+    config.join(config.canonicalize(dir), name)
+}
+
+priv fn name_of(path: str) -> Option<str> { try std.path.file_name_in(std.path.host_flavor(), path) }
+
+priv fn is_one_of(path: str, all: [str]) -> bool { all.any({ a => a == path }) }
+
+priv fn add_once(mut to: Vec<str>, path: str) { if !is_one_of(path, to) { to.push(path.clone()) } }
+
+/// The folders for temporary files of all programs, `/tmp` first.
+priv fn shared_temp() -> Vec<str> needs { std.sys.Fs } {
+    if std.os.target() is .Windows { [] } else { [config.canonicalize("/tmp"), config.canonicalize("/var/tmp")] }
+}
+
+/// Whether a link on the way to `path` lies in one of `folders`. Whoever may write there can point it elsewhere.
+priv fn goes_through_link_in(path: str, folders: [str]) -> bool needs { std.sys.Fs } {
+    let todo = parts_backwards(path)
+    let at = top_of(path)
+    let links: u64 = 0
+    while (try todo.pop()) is .Ok(part) {
+        if part == ".." {
+            at = parent_of(at) ?? at
+            continue
+        }
+        let next = config.join(at, part)
+        if !(kind_of(next) is .Some(.Symlink)) {
+            at = config.canonicalize(next)
+            continue
+        }
+        links += 1
+        if links > MOST_LINKS || folders.any({ f => is_in(next, f) }) { return true }
+        let to = std.sys.Fs.read_link(next) catch { std.sys.IoError { .. } => return true }
+        if std.path.is_abs_in(std.path.host_flavor(), to) { at = top_of(to) }
+        for p in parts_backwards(to) { todo.push(p.clone()) }
+    }
+    false
+}
+
+/// As many as macOS follows.
+priv const MOST_LINKS: u64 = 32
+
+priv fn top_of(path: str) -> str {
+    let above = folders_above(path)
+    above.pop() ?? path
+}
+
+/// The names in `path`, the last one first.
+priv fn parts_backwards(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let text = if std.path.host_flavor() is .Windows { path.replace(r"\", "/") } else { path.clone() }
+    let names = text.split("/")
+    let i = names.len()
+    while i > 0 {
+        i -= 1
+        // `C:` is the top, not a name.
+        if names[i] != "" && names[i] != "." && !(i == 0 && names[i].ends_with(":")) { out.push(names[i].clone()) }
+    }
+    out
+}

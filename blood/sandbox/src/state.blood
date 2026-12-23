@@ -1,0 +1,208 @@
+/// What the runs of commands have in common.
+namespace sandbox
+
+/// One for the whole server. Many tasks may use it at once.
+pub shareable service SandboxState {
+    /// What this computer can hold commands back with.
+    fn backend() -> sandbox_core.Backend;
+    /// Each `.git` and `.cowork` in `root`. Looking for them takes a while in a big project, so this may be what we found
+    /// a moment ago.
+    fn protected_in(root: str) -> Vec<str>;
+    /// To be called after something ran that can make a `.git` anywhere.
+    fn forget_protected();
+    /// A folder for temporary files that only commands with the same rights use. `rights` can be anything that tells them
+    /// apart. What a program finds in such a folder it may run, so a command could do through it what only another may.
+    fn temp_dir(rights: str) -> Option<str>;
+    /// Makes an empty folder or file where there is nothing, so that a command can't make one there. True if it's ours, also
+    /// if another command made us make it. Each needs its own `let_go`.
+    fn hold(path: str, kind: sandbox_core.RootKind) -> bool;
+    /// Removes it after the last command that needs it, unless something else has come to be there.
+    fn let_go(path: str);
+}
+
+priv struct Walk { root: str, found: Vec<str>, until: u64 }
+
+priv struct Place { path: str, users: u64, made: std.time.Timestamp }
+
+priv struct OwnTemp { rights: str, path: str, dev: u64, inode: u64 }
+
+priv struct Kept {
+    backend: Option<sandbox_core.Backend> = .None,
+    /// When to look again for a sandbox that wasn't there.
+    try_again: u64 = 0,
+    walks: Vec<Walk> = [],
+    /// Counts how often we forgot them.
+    age: u64 = 0,
+    places: Vec<Place> = [],
+    temps: Vec<OwnTemp> = [],
+}
+
+priv fn Kept.known_backend(k: Kept, now: u64) -> Option<sandbox_core.Backend> {
+    if k.backend is .Some(.Missing { .. }) && now >= k.try_again { .None } else { k.backend.clone() }
+}
+
+priv const TRY_AGAIN_NS: u64 = 60_000_000_000
+
+/// What we found stays good for this many times as long as it took to find, so looking never takes more than a
+/// twentieth of the time.
+priv const GOOD_FOR: u64 = 20
+
+/// On macOS a command can't make a new `.git` in the workspace, so only the user can. There a rule covers it too,
+/// except for moving a folder that has one.
+priv const AT_LEAST_ON_MACOS_NS: u64 = 60_000_000_000
+
+/// `env` is the server's own environment.
+pub layer KeptSandboxState(env: std.sys.EnvMap): SandboxState
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let kept: std.sync.Mutex<Kept> = std.sync.Mutex.new(Kept {})
+    defer remove_temps(move kept)
+
+    fn backend() -> sandbox_core.Backend {
+        let now = std.sys.Clock.now()
+        let known = kept.with { mut k => k.known_backend(now) }
+        if known is .Some(b) { return b }
+        let found = find_backend(env)
+        kept.with { mut k =>
+            k.backend = .Some(found.clone())
+            k.try_again = now + TRY_AGAIN_NS
+        }
+        found
+    }
+
+    fn protected_in(root: str) -> Vec<str> {
+        let began = std.sys.Clock.now()
+        let (known, age) = kept.with { mut k => (found_before(k.walks, root, began), k.age) }
+        if known is .Some(found) { return found }
+        let found = find_protected(root)
+        let ended = std.sys.Clock.now()
+        // Half of them would be worse than none.
+        if std.tasks.scope_cancelled() { return found }
+        let good_ns = std.num.max((ended - began) * GOOD_FOR, if std.os.target() is .MacOs { AT_LEAST_ON_MACOS_NS } else { 0 })
+        kept.with { mut k =>
+            if k.age == age {
+                k.walks = k.walks.filter({ w => w.root != root && w.until > ended })
+                k.walks.push(Walk { root: root.clone(), found: found.clone(), until: ended + good_ns })
+            }
+        }
+        found
+    }
+
+    fn forget_protected() {
+        kept.with { mut k =>
+            k.walks = []
+            k.age += 1
+        }
+    }
+
+    fn temp_dir(rights: str) -> Option<str> {
+        if std.os.target() is .Windows { return .None }
+        kept.with { mut k =>
+            for i in 0..k.temps.len() {
+                if k.temps[i].rights != rights { continue }
+                // A command that ran without the sandbox may have removed or replaced it.
+                if is_still(k.temps[i]) { return .Some(k.temps[i].path.clone()) }
+                let _ = k.temps.try_remove(i)
+                break
+            }
+            let .Some(made) = make_temp(rights) else { return .None }
+            seed_xcrun(env, made.path)
+            let path = made.path.clone()
+            k.temps.push(made)
+            .Some(path)
+        }
+    }
+
+    fn hold(path: str, kind: sandbox_core.RootKind) -> bool {
+        kept.with { mut k =>
+            for i in 0..k.places.len() {
+                if k.places[i].path != path { continue }
+                if kind_of(path).is_none() {
+                    let _ = k.places.try_remove(i)
+                    break
+                }
+                k.places[i].users += 1
+                return true
+            }
+            // If we can't make it, a command can't either.
+            let .Some(made) = make_empty(path, kind) else { return false }
+            k.places.push(Place { path: path.clone(), users: 1, made })
+            true
+        }
+    }
+
+    fn let_go(path: str) {
+        kept.with { mut k =>
+            for i in 0..k.places.len() {
+                if k.places[i].path != path { continue }
+                k.places[i].users -= 1
+                if k.places[i].users > 0 { return }
+                remove_empty(k.places[i])
+                let _ = k.places.try_remove(i)
+                return
+            }
+        }
+    }
+}
+
+priv fn found_before(walks: [Walk], root: str, now: u64) -> Option<Vec<str>> {
+    for w in walks { if w.root == root && w.until > now { return .Some(w.found.clone()) } }
+    .None
+}
+
+/// When it was last changed, or none if there is something already.
+priv fn make_empty(path: str, kind: sandbox_core.RootKind) -> Option<std.time.Timestamp> needs { std.sys.Fs } {
+    let st = try {
+        if kind is .Folder { std.sys.Fs.create_dir_mode(path, PRIVATE)? } else { std.sys.Fs.close_quiet(std.sys.Fs.open(path, .CreateNew)?) }
+        std.sys.Fs.lstat(path)?
+    } catch { std.sys.IoError { .. } => return .None }
+    .Some(st.changed)
+}
+
+/// Leaves a file that a command has touched, even if it's still empty. A folder with something in it can't be removed.
+priv fn remove_empty(p: Place) needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(p.path) catch { std.sys.IoError { .. } => return }
+    if st.kind is .Dir || (st.kind is .File && st.len == 0 && st.changed == p.made) { std.sys.Fs.remove(p.path) ?? () }
+}
+
+priv const PRIVATE: u32 = 0o700
+
+/// In `/var/tmp`, because every command may write to `/tmp`.
+priv fn make_temp(rights: str) -> Option<OwnTemp> needs { std.sys.Fs, std.sys.Random } {
+    let name = "cowork-${std.enc.hex_str(std.sys.Random.bytes(8) catch { std.os.Errno { .. } => return .None })}"
+    let shared = shared_temp()
+    while (try shared.pop()) is .Ok(dir) {
+        let made = try {
+            let path = config.join(dir, name)
+            std.sys.Fs.create_dir_mode(path, PRIVATE)?
+            let st = std.sys.Fs.lstat(path)?
+            OwnTemp { rights: rights.clone(), path, dev: st.dev, inode: st.inode }
+        } catch { std.sys.IoError { .. } => continue }
+        return .Some(made)
+    }
+    .None
+}
+
+priv const BIGGEST_XCRUN_DB: u64 = 1_048_576
+
+/// Apple's `git`, `cc` and `python3` look here for where they really are. If they don't find it, they ask Xcode, which
+/// takes seconds.
+priv fn seed_xcrun(env: std.sys.EnvMap, temp: str) needs { std.sys.Fs } {
+    if !(std.os.target() is .MacOs) { return }
+    if env.get("TMPDIR") is .Some(users) { copy_xcrun(users, temp) ?? () }
+}
+
+priv fn copy_xcrun(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let db = config.join(from, "xcrun_db")
+    let st = std.sys.Fs.lstat(db)?
+    if st.kind is .File && st.len <= BIGGEST_XCRUN_DB { std.sys.Fs.write(config.join(to, "xcrun_db"), std.sys.Fs.read(db)?)? }
+}
+
+priv fn is_still(t: OwnTemp) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(t.path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir && st.dev == t.dev && st.inode == t.inode
+}
+
+priv fn remove_temps(move kept: std.sync.Mutex<Kept>) needs { std.sys.Fs } {
+    let Kept { temps, .. } = std.sync.Mutex.into_inner(move kept)
+    for t in temps { if is_still(t) { std.sys.Fs.remove_tree(t.path) ?? () } }
+}

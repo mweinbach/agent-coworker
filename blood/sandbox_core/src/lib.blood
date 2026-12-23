@@ -1,0 +1,29 @@
+/// `sandbox_core`: what a shell command may do, and how the system is told to hold it to that.
+///
+/// - [[Policy]] says what a command may write to and whether it gets the network.
+/// - [[gate]] decides whether it runs in the sandbox, without one, after asking, or not at all.
+/// - [[Plan]] is a policy for one command, with everything looked up. [[seatbelt]] makes a macOS profile of it and
+///   [[bubblewrap]] the arguments for Linux, with [[socket_filter]] for system calls.
+/// - [[find_denial]] tells from its output whether the sandbox stopped a command, and [[Escalation]] what to
+///   ask the user then.
+/// - [[classify]] sorts commands into safe, unknown and dangerous before they run.
+/// - [[minimal_env]] is the environment they get.
+///
+/// Different from Rust on purpose:
+/// - Folders that a command may write to can't be moved away or replaced, and neither can the folders that hold
+///   a protected or hidden one. Rust lets a command put a link in their place, and the next command then writes
+///   to wherever the link points.
+/// - On macOS the network means other computers and this one's ports, and Unix sockets inside the workspace. Rust
+///   lets a command talk to every socket on the Mac, such as Docker's or tmux's, which can run anything outside.
+/// - On macOS a command can't reach the keychain. In Rust it can read what the program it starts may read.
+/// - On macOS the service that checks certificates is allowed, without which `curl` fails on macOS 27.
+/// - On Linux the filter names the kinds of socket that are allowed, not those that aren't. It also blocks the
+///   kernel's keyring.
+/// - On Linux bubblewrap applies the filter. Rust starts itself again inside the sandbox to do it.
+/// - On Linux a command has no capabilities, even if Cowork runs as root.
+/// - An option that is cut short, such as `sort --outpu=x`, counts as the whole one. More options that write files or
+///   start programs need a look: `rg --hostname-bin`, `ag --pager`, `tree -o`, `uniq IN OUT`, `yq --split-exp`,
+///   `file -C` and `date -s`.
+/// - Brackets outside quotes and any `${…}` that does more than name a variable need a look, because a shell may run what's
+///   in them.
+namespace sandbox_core

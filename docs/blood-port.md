@@ -31,7 +31,7 @@ The sizes include tests. We counted them on 23 December 2026.
 | 4 | AWS credentials and request signing. Done | 1,700 |
 | 5 | `cowork-config`, `cowork-storage`, `cowork-inference`. Done | 46,600 |
 | 6 | The rest of `cowork-providers` | 83,400 |
-| 7a | `cowork-sandbox`, `cowork-env`, `cowork-mcp` | 50,800 |
+| 7a | `cowork-sandbox` (done), `cowork-env`, `cowork-mcp` | 50,800 |
 | 7b | `cowork-office`. Needs only step 5, so it can run alongside the rest | 258,800 |
 | 7c | `cowork-tools`. Needs 7a and 7b | 48,000 |
 | 8 | `cowork-harness`, `cowork-server` | 183,400 |
@@ -261,7 +261,7 @@ Keep one `AwsLogin` for the whole program. `from` is a `providers.ModelSources`.
 
 After a login or logout, call `CodexServers.end_idle()` for every session, then `read_logins` with `since` set to now.
 
-Still to do: a live turn with each provider.
+Claude Code has completed two live turns with the user's own sign-in, one of them with a tool that it had to search for. Still to do: a live turn with each of the others.
 
 Done when recorded streams from every provider produce the same events in both versions, and each provider has completed a live turn.
 
@@ -270,6 +270,17 @@ Done when recorded streams from every provider produce the same events in both v
 The sandbox is what stops a model's shell command from writing where it shouldn't, so it gets its own security review. On Windows we use Microsoft's `mxc-sdk`, which is a Rust crate. When Windows comes up, keep that part as a small Rust program that Blood starts, unless Microsoft ships a C library.
 
 `cowork-office` reads, edits, draws and writes Word, Excel and PowerPoint files. It's the biggest crate we have, and more than half of it (146,000 lines) is spreadsheets. `cowork-tools`, `cowork-harness`, `cowork-server` and the desktop's editors all use it. Port it format by format, each with the same sample files in both versions, and start with what the tools need. The formats are the user's own documents, so what we don't understand in a file has to survive an edit.
+
+The sandbox is ported, in `blood/sandbox_core` and `blood/sandbox`:
+
+- The server provides one `sandbox.KeptSandboxState` for as long as it runs. For each turn, make a `sandbox.Scope` and keep the `policy()` that it gives, so that a command can't change what the next one may do. `sandbox.run` runs a command, and `sandbox.check` says before that if the user has to be asked.
+- Pass `sandbox.credential_paths` as what to hide, and add any other place where Cowork keeps keys.
+- Trying to break out of the Rust sandbox showed ways that work on macOS: a command can replace the workspace or the output folder with a link, and the next command writes to wherever that points. It can also reach every Unix socket on the Mac, such as Docker's, and some passwords in the keychain. Blood blocks all of these, and `live_tests.blood` tries them. The Rust version still has them.
+- So `git push` over HTTPS and `gh` can't use a login from the keychain in the sandbox. They need a run that the user approved.
+- Nobody has run it on Linux yet. CI will, and fails there if `bwrap` is missing.
+- Windows has no sandbox in Blood. Commands need approval, or are refused. That stays so until there is a small Rust program around `mxc-sdk`.
+
+Still to do in step 7a: `cowork-env` and `cowork-mcp`.
 
 Done when the sandbox tests pass on macOS and Linux, the tool tests give the same output, and Office files come out of an edit the same in both versions.
 

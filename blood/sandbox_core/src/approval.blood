@@ -1,0 +1,116 @@
+/// Sorts commands before they run, for modes in which the user approves them.
+///
+/// Words alone can't prove that a command is harmless, so only a few well-known ones in their plainest form are safe.
+/// The dangerous patterns are there to warn the user. Nothing is held back because of them.
+namespace sandbox_core
+
+@derive(Copy, Eq, Show)
+pub enum Risk { Safe, Review, Dangerous }
+
+@derive(Eq, Show)
+pub struct Classified {
+    pub risk: Risk,
+    /// `safe_auto_approved`, `requires_manual_review`, `matches_dangerous_pattern` or `sandbox_denied_escalation`.
+    pub reason_code: str,
+    /// The dangerous pattern, in words for the user.
+    pub pattern: Option<str> = .None,
+}
+
+priv const DENIED_CODE: str = "sandbox_denied_escalation"
+
+priv struct Pattern { regex: str, label: str }
+
+priv const DANGEROUS: [Pattern; 26] = [
+    Pattern { regex: r"\bsudo\b", label: "sudo" },
+    Pattern { regex: r"(^|[\s;&|])su(\s|$)", label: "su" },
+    Pattern { regex: r"\brm\s+(-[a-zA-Z]*f[a-zA-Z]*\s+|.*--force)", label: "rm -f" },
+    Pattern { regex: r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*\s+/", label: "rm -r /" },
+    Pattern { regex: r"\bchmod\s+777\b", label: "chmod 777" },
+    Pattern { regex: r"\bchown\b", label: "chown" },
+    Pattern { regex: r"\bmkfs\b", label: "mkfs" },
+    Pattern { regex: r"\bdd\s+if=", label: "dd if=" },
+    Pattern { regex: r">\s*/dev/sd", label: "> /dev/sd" },
+    Pattern { regex: r"\bcurl\b.*\|\s*(ba)?sh", label: "curl | sh" },
+    Pattern { regex: r"\bwget\b.*\|\s*(ba)?sh", label: "wget | sh" },
+    Pattern { regex: r"\bgit\s+push\s+.*--force", label: "git push --force" },
+    Pattern { regex: r"\bgit\s+reset\s+--hard", label: "git reset --hard" },
+    Pattern { regex: r"\bgit\s+clean\s+-[a-zA-Z]*f", label: "git clean -f" },
+    Pattern { regex: r"\bkill\s+-9\b", label: "kill -9" },
+    Pattern { regex: r"\bkillall\b", label: "killall" },
+    Pattern { regex: r"\bpkill\b", label: "pkill" },
+    Pattern { regex: r"\bshutdown\b", label: "shutdown" },
+    Pattern { regex: r"\breboot\b", label: "reboot" },
+    Pattern { regex: r"\bsystemctl\s+(stop|disable|mask)\b", label: "systemctl stop/disable/mask" },
+    Pattern { regex: r"\blaunchctl\s+unload\b", label: "launchctl unload" },
+    Pattern { regex: r"\bnpm\s+publish\b", label: "npm publish" },
+    Pattern { regex: r"\bdocker\s+rm\b", label: "docker rm" },
+    Pattern { regex: r"\bdocker\s+system\s+prune\b", label: "docker system prune" },
+    Pattern { regex: r"\bDROP\s+(TABLE|DATABASE)\b", label: "DROP TABLE/DATABASE" },
+    Pattern { regex: r"\bTRUNCATE\s+TABLE\b", label: "TRUNCATE TABLE" },
+]
+
+priv const DANGEROUS_ON_WINDOWS: [Pattern; 18] = [
+    Pattern { regex: r"\bRemove-Item\b[^\r\n;|]*\s-(Recurse|Force)\b", label: "Remove-Item -Recurse/-Force" },
+    Pattern { regex: r"\b(rd|rmdir)\b[^\r\n;|]*\s/s\b", label: "rmdir /s" },
+    Pattern { regex: r"\bdel\b[^\r\n;|]*\s/[fqs]\b", label: "del /f|/q|/s" },
+    Pattern { regex: r"\bFormat-Volume\b", label: "Format-Volume" },
+    Pattern { regex: r"\bClear-Disk\b", label: "Clear-Disk" },
+    Pattern { regex: r"\bStop-Computer\b", label: "Stop-Computer" },
+    Pattern { regex: r"\bRestart-Computer\b", label: "Restart-Computer" },
+    Pattern { regex: r"\bStop-Process\b[^\r\n;|]*\s-Force\b", label: "Stop-Process -Force" },
+    Pattern { regex: r"\btaskkill\b[^\r\n;|]*\s/f\b", label: "taskkill /f" },
+    Pattern { regex: r"\breg\s+delete\b", label: "reg delete" },
+    Pattern { regex: r"\bsc(\.exe)?\s+(stop|delete|config)\b", label: "sc stop/delete/config" },
+    Pattern { regex: r"\bStop-Service\b", label: "Stop-Service" },
+    Pattern { regex: r"\bSet-Service\b[^\r\n;|]*Disabled", label: "Set-Service Disabled" },
+    Pattern { regex: r"\b(Invoke-Expression|iex)\b", label: "Invoke-Expression" },
+    Pattern {
+        regex: r"\b(Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b[^\r\n]*\|\s*(Invoke-Expression|iex|pwsh|powershell)\b",
+        label: "iwr | iex",
+    },
+    Pattern { regex: r"\bStart-Process\b[^\r\n;|]*-Verb\s+RunAs\b", label: "Start-Process -Verb RunAs" },
+    Pattern { regex: r"\brunas\b", label: "runas" },
+    Pattern { regex: r"\bicacls\b[^\r\n;|]*/grant\b", label: "icacls /grant" },
+]
+
+/// `reason` is [[SANDBOX_DENIED]] if the sandbox stopped the command and it's about to run without one.
+pub fn classify(command: str, reason: Option<str>, os: std.os.Os) -> Classified {
+    let text = command.trim()
+    let after_denial = reason == .Some(SANDBOX_DENIED)
+    if dangerous_pattern(text, os) is .Some(label) {
+        return Classified { risk: .Dangerous, reason_code: if after_denial { DENIED_CODE } else { "matches_dangerous_pattern" }, pattern: .Some(label) }
+    }
+    if !after_denial && is_safe(text, os) { return Classified { risk: .Safe, reason_code: "safe_auto_approved" } }
+    Classified { risk: .Review, reason_code: if after_denial { DENIED_CODE } else { "requires_manual_review" } }
+}
+
+/// Looks at the command as written and in its plain form, which can only find more.
+priv fn dangerous_pattern(text: str, os: std.os.Os) -> Option<str> {
+    let plain = plain_command(text, os)
+    for p in DANGEROUS { if matches(p, text, plain) { return .Some(p.label.clone()) } }
+    if !(os is .Windows) { return .None }
+    for p in DANGEROUS_ON_WINDOWS { if matches(p, text, plain) { return .Some(p.label.clone()) } }
+    .None
+}
+
+priv fn matches(p: Pattern, text: str, plain: str) -> bool {
+    let m = regex.Matcher.compile("(?i)".concat(p.regex), regex.CompileOptions { budget: .Runtime }) catch { regex.Refused { .. } => return true }
+    regex.is_match(m, text) || regex.is_match(m, plain)
+}
+
+/// `command` without what hides the words that matter: quotes, assignments in front, `env` and the like, folders of
+/// programs, and Git's options before its subcommand. What `$(...)` runs becomes a command of its own.
+pub fn plain_command(command: str, os: std.os.Os) -> str {
+    let out = ""
+    for s in split_command(command, os) {
+        if s.after != "" {
+            if out != "" { out.push(" ") }
+            out.push(s.after)
+        }
+        let words = plain_words(s.words, os)
+        if words.is_empty() { continue }
+        if out != "" { out.push(" ") }
+        out.push(std.text.join(words, " "))
+    }
+    out
+}

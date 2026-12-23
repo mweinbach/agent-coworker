@@ -1,0 +1,71 @@
+/// A policy for one command, with every path looked up.
+namespace sandbox_core
+
+pub struct Command {
+    pub file: str,
+    pub args: Vec<str> = [],
+}
+
+/// What to start instead of a command to have it run in the sandbox.
+@derive(Eq, Show)
+pub struct Wrapped {
+    pub file: str,
+    pub args: Vec<str>,
+    /// Goes to its standard input, which then ends. The command gets an empty one.
+    pub input: Vec<u8> = [],
+}
+
+/// All paths are real ones: no part of them is a link.
+@derive(Eq, Show)
+pub struct Plan {
+    pub network: bool,
+    /// The command may write everywhere except to what's below.
+    pub everywhere: bool = false,
+    pub writable: Vec<Writable> = [],
+    /// Inside the writable ones, but not to be written to.
+    pub read_only: Vec<ReadOnly> = [],
+    /// Folders that have to stay where they are.
+    pub pinned: Vec<str> = [],
+    /// Neither to be read nor written.
+    pub hidden: Vec<Hidden> = [],
+}
+
+@derive(Eq, Show)
+pub struct Writable {
+    pub path: str,
+    pub is_file: bool = false,
+    /// Nobody may make a `.git` or `.cowork` anywhere below it. Otherwise only right inside.
+    pub guards_below: bool = false,
+    /// Only we put things there, so its Unix sockets are safe to talk to.
+    pub is_ours: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct ReadOnly {
+    pub path: str,
+    /// It could be gone when the command starts, and that's fine.
+    pub may_vanish: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub enum HiddenKind { Folder, File, Missing }
+
+@derive(Eq, Show)
+pub struct Hidden { pub path: str, pub kind: HiddenKind }
+
+/// Outer folders before what's in them, so that a rule for a folder doesn't undo one for something inside.
+priv fn outer_first(a: str, b: str) -> std.Ordering {
+    let (x, y) = (depth(a), depth(b))
+    if x == y { a.cmp(b) } else { x.cmp(y) }
+}
+
+priv fn depth(path: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' && i + 1 < path.len() && path.byte(i + 1) != '/' { n += 1 } }
+    n
+}
+
+/// `path` or something in it.
+priv fn is_at_or_in(path: str, folder: str) -> bool { path == folder || std.path.is_under_in(.Posix, path, folder) }
+
+priv fn push_all(mut out: Vec<str>, more: [str]) { for m in more { out.push(m.clone()) } }

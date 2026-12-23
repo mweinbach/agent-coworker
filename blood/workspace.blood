@@ -29,6 +29,8 @@ Workspace {
         "codex_app_server",
         "sign_in",
         "providers",
+        "sandbox",
+        "sandbox_core",
         "live_turn",
         "windows_check",
         "vendor/psychoscript/blood/psychoscript",

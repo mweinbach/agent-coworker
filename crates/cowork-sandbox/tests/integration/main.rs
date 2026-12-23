@@ -13,6 +13,7 @@ pub(crate) fn detection_cache_lock() -> &'static RwLock<()> {
 }
 
 mod backends_and_seccomp;
+mod blood_interop;
 mod credential_read_deny;
 mod policy_and_floors;
 #[cfg(unix)]

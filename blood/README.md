@@ -61,6 +61,8 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `sign_in/` | `sign_in` | `crates/cowork-providers` (`native_login`, statuses) | Done. How to sign in to each provider, checks for what the user typed, masks and statuses. `providers` runs the programs and saves the keys |
 | `model_catalog/` | `model_catalog` | `crates/cowork-providers` (model discovery and the catalog) | Done. Reads the providers' lists of models and builds the catalog that the user sees. `providers.read_models` does the asking |
 | `code_mode/` | `code_mode` | `crates/cowork-tools` (`code_mode_prompt`, search in `mcp_tools` and `catalog`) | Done. Tools as TypeScript signatures, the description of `codeMode` within a limit, the search for `tools.search` and `toolSearch`, and the definitions of the four tools. Runs nothing |
+| `sandbox_core/` | `sandbox_core` | Pure parts of `crates/cowork-sandbox` | Done (`caps: []`). Policies, the macOS profile, the arguments and system call filter for Linux, and which commands need approval |
+| `sandbox/` | `sandbox` | `crates/cowork-sandbox` | Done for macOS and Linux. Runs a command so that it only writes where it may. Windows has no sandbox yet, so commands need approval there |
 | `live_turn/` | `live_turn` | New | A tool to try a provider, described below |
 | `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package for the Linux → Windows `--emit ir` CI check |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |
@@ -106,6 +108,16 @@ Five Rust tests save sample requests, sample answers and what Rust makes of them
 ```sh
 COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-providers blood_
 ```
+
+## Test the sandbox against Rust
+
+`crates/cowork-sandbox/tests/integration/blood_interop.rs` saves what Rust thinks of a few hundred commands, environments and error messages in `crates/cowork-sandbox/tests/fixtures/interop`, and `sandbox_core/src/interop_tests.blood` goes through the same file. Where Blood is stricter on purpose, the test says so. After you change a rule in Rust, write it again and make Blood match. From `blood/`:
+
+```sh
+COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-sandbox --test integration blood_
+```
+
+The tests in `sandbox/src/live_tests.blood` run real commands that try to get out, with made-up files in `/var/tmp`. On Linux they need `bwrap` and pass without testing anything if it's missing. Set `COWORK_TEST_NEEDS_SANDBOX=1` to make them fail then, as CI does.
 
 ## Try a provider for real
 

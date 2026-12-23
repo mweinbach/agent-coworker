@@ -1,0 +1,23 @@
+/// `sandbox`: runs shell commands so that they can only write where they should.
+///
+/// - [[Scope]] turns the settings and the limits of an agent into a [[sandbox_core.Policy]]. Make one for each turn.
+/// - [[run]] runs a command under it, and [[check]] says beforehand if the user has to be asked.
+/// - [[credential_paths]] is what no command may see.
+/// - [[SandboxState]] is what the runs share. The server provides one [[KeptSandboxState]].
+///
+/// Different from Rust on purpose, besides what [[sandbox_core]] lists:
+/// - A folder that a command could reach through a link of its own isn't writable, such as an output folder that is a link
+///   in the workspace.
+/// - Commands get their own folder for temporary files, one for each set of rights, which goes when the server closes. Rust
+///   lets them share `/tmp`. They still can, but `TMPDIR` points to their own.
+/// - `~/Library/Keychains` is hidden, too.
+///
+/// What it can't do:
+/// - Windows has no sandbox here yet. Commands need the user's approval there, or are refused.
+/// - On Linux only the workspace's own `.git` and `.cowork` are kept from being made. For that an empty folder stands in
+///   for each while a command runs, and stays behind if Cowork crashes. Git looks past an empty `.git`.
+/// - On Linux a hidden path that isn't there yet can be made, except in `.cowork`, and a hidden path that is a link can be
+///   replaced by something else.
+/// - A `.git` in a folder whose name isn't UTF-8 isn't found.
+/// - On macOS `git push` over HTTPS and `gh` can't use a login from the keychain. They need a run that the user approved.
+namespace sandbox

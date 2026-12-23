@@ -1,0 +1,121 @@
+/// Which paths a policy ends up with. `crates/cowork-sandbox/tests/integration/policy_and_floors.rs` has the same cases.
+namespace sandbox
+
+/// The roots of a policy below `dir`.
+priv fn roots_in(p: sandbox_core.Policy, dir: str) -> str {
+    let all: Vec<str> = match p {
+        .WorkspaceWrite { roots, .. } => [r.path.clone() for r in roots]
+        .NoProjectWrite { projects, .. } => projects.clone()
+        _ => []
+    }
+    std.text.join([a.replace("${dir}/", "") for a in all], " ")
+}
+
+test "the strictest limit wins" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let w = World.new()?
+        defer w.clean_up()
+        for dir in ["out", "up", "cache"] { std.sys.Fs.create_dir("${w.dir}/${dir}")? }
+        let s = Scope { settings: config.Sandbox {}, cwd: w.ws.clone(), output: .Some("../out"), uploads: .Some("${w.dir}/up"), extra: ["${w.dir}/cache", " "] }
+        assert roots_in(s.policy(), w.dir) == "ws out up cache" && s.policy().allows_network()
+        s.yolo = true
+        assert s.policy() == .FullAccess { network: true }
+        s.settings.network = false
+        assert s.policy() == .FullAccess { network: false }
+        s.settings.mode = .DangerFullAccess
+        s.targets = ["src", "../outside"]
+        assert roots_in(s.policy(), w.dir) == "ws/src" && s.strictness().scoped
+        s.only_looks = true
+        assert s.policy() is .NoProjectWrite { .. } && roots_in(s.policy(), w.dir) == "ws out up"
+        s.settings.mode = .ReadOnly
+        assert s.policy() == .ReadOnly { network: false }
+    }
+}
+
+test "the paths of a child agent" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let w = World.new()?
+        defer w.clean_up()
+        std.sys.Fs.make_dir_all("${w.ws}/.github/workflows")?
+        std.sys.Fs.symlink("../outside", "${w.ws}/escape")?
+        std.sys.Fs.symlink(".git/hooks", "${w.ws}/gitlink")?
+        let s = w.scope()
+        s.targets = ["", "src", "src/new.tsx", "build/", ".github", ".env", "Makefile", "../outside", ".git", ".git/config", ".cowork/a.json", "escape/x", "gitlink/x"]
+        let .WorkspaceWrite { roots, .. } = s.policy() else { fail std.Malformed { at: 0 } }
+        let said: Vec<str> = []
+        for r in roots { said.push("${r.path.replace("${w.ws}/", "")} ${std.text.show(r.creates)}") }
+        assert std.text.join(said, ", ") == "src Option.None, build Option.Some { value: RootKind.Folder }, .github Option.None, .env Option.Some { value: RootKind.File }, Makefile Option.None"
+        // A chat without a project is in `.cowork` itself.
+        let chat = "${w.home}/.cowork/chats/1"
+        std.sys.Fs.make_dir_all(chat)?
+        let one = Scope { settings: config.Sandbox {}, cwd: chat.clone(), targets: ["notes.md", ".cowork/settings.json"] }
+        assert roots_in(one.policy(), chat) == "notes.md"
+        one.targets = []
+        assert roots_in(one.policy(), w.home) == ".cowork/chats/1"
+    }
+}
+
+test "an agent in a part of a project" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let w = World.new()?
+        defer w.clean_up()
+        let memories = "${w.home}/.cowork/memories/active"
+        std.sys.Fs.make_dir_all(memories)?
+        let s = Scope {
+            settings: config.Sandbox {}, cwd: "${w.ws}/src", project: .Some(w.ws.clone()), output: .Some("out"), uploads: .Some("${w.ws}/.git/hooks"),
+            extra: [memories.clone(), "${w.ws}/.cowork/x", ".git/objects"],
+        }
+        assert roots_in(s.policy(), w.dir) == "ws home/.cowork/memories/active"
+        // Without the project, `..` is outside.
+        s.project = .None
+        s.uploads = .None
+        assert roots_in(s.policy(), w.dir) == "ws/src home/.cowork/memories/active ws/.cowork/x"
+    }
+}
+
+test "links that a command could change lead nowhere" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let w = World.new()?
+        defer w.clean_up()
+        std.sys.Fs.symlink("../outside", "${w.ws}/out")?
+        std.sys.Fs.symlink("ws/out", "${w.dir}/twice")?
+        std.sys.Fs.symlink("outside", "${w.dir}/fine")?
+        let s = w.scope()
+        s.output = .Some("out")
+        assert roots_in(s.policy(), w.dir) == "ws"
+        s.output = .Some("../twice")
+        assert roots_in(s.policy(), w.dir) == "ws"
+        // No command can write to where this one is.
+        s.output = .Some("../fine")
+        assert roots_in(s.policy(), w.dir) == "ws outside"
+        // Everyone may put links into `/tmp`.
+        let temp = "${config.canonicalize("/tmp")}/cowork-link-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+        std.sys.Fs.symlink(w.outside, temp)?
+        defer std.sys.Fs.remove(temp) ?? ()
+        s.output = .Some(temp.clone())
+        assert roots_in(s.policy(), w.dir) == "ws"
+        assert goes_through_link_in("/tmp", [w.ws.clone()]) == false
+        assert goes_through_link_in(temp, [config.canonicalize("/tmp")])
+        std.sys.Fs.symlink("loop", "${w.dir}/loop")?
+        assert goes_through_link_in("${w.dir}/loop", [w.ws.clone()])
+    }
+}
+
+test "what no command may see" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let w = World.new()?
+        defer w.clean_up()
+        let other = "${w.dir}/other"
+        let env = std.sys.EnvMap.from([("HOME", w.home.clone()), (config.HOME_OVERRIDE_ENV, other)])?
+        let all = [p.replace("${w.dir}/", "") for p in credential_paths(env, "${w.ws}/src", .None)]
+        for p in ["home/.ssh", "other/.ssh", "home/.cowork/auth", "other/.cowork/config", "home/.cowork/mobile-pairing", "home/.aws", "ws/src/.cowork/auth", "ws/.cowork/auth"] {
+            assert "${p} ${all.contains(p)}" == "${p} true"
+        }
+        assert all.contains("home/Library/Keychains") == on_macos()
+    }
+}

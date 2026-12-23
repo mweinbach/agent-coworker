@@ -1,0 +1,18 @@
+/// `sandbox_core`: what a shell command may do, and how macOS and Linux are told to hold it to that. Ported
+/// from the parts of `crates/cowork-sandbox` that need nothing from the computer.
+///
+/// Pure code. `sandbox` looks at the disk and starts the programs.
+Package {
+    name: "sandbox_core"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "config_core" }
+        Dep { name: "regex" }
+    ]
+    test_caps: [.Clock, .Fs, .Random]
+    test_deps: [
+        Dep { name: "interop", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "loose" }
+    ]
+}

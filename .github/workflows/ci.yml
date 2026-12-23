@@ -626,6 +626,10 @@ jobs:
           ./update.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
+      - name: Set up the Linux sandbox
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/setup-linux-sandbox
+
       - name: Check
         run: ./check.sh check
 
@@ -634,6 +638,8 @@ jobs:
 
       - name: Test
         run: ./check.sh test --all-reaching
+        env:
+          COWORK_TEST_NEEDS_SANDBOX: "1"
 
       - name: Protocol schema is up to date
         run: |

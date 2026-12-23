@@ -1,0 +1,110 @@
+/// Whether the sandbox stopped a command. The system only tells the command, so we go by what it printed.
+namespace sandbox_core
+
+@derive(Copy, Eq, Show)
+pub enum Denied {
+    /// A write outside the workspace.
+    Write,
+    /// A write to `.git` or `.cowork`.
+    ProtectedFolder,
+    Network,
+}
+
+/// What it's called in events and requests to the user.
+pub fn Denied.category(d: Denied) -> str { if d is .Network { "network" } else { "filesystem" } }
+
+pub fn Denied.detail_kind(d: Denied) -> str {
+    match d {
+        .Write => "filesystem_write",
+        .ProtectedFolder => "protected_metadata",
+        .Network => "network",
+    }
+}
+
+/// For the user. It never quotes the command's output, which could say anything.
+pub fn Denied.describe(d: Denied) -> str {
+    if d is .Network { "The OS sandbox blocked network access for this command." } else {
+        "The OS sandbox blocked a write outside the workspace for this command."
+    }
+}
+
+/// Success, a time limit, not executable, not found, and stopped by the user.
+priv const OTHER_REASONS: [i32; 5] = [0, 124, 126, 127, 130]
+
+priv const WRITE_ERRORS: [str; 6] = [
+    "operation not permitted", "permission denied", "access is denied", "read-only file system", "seccomp", "landlock",
+]
+
+/// What macOS says about sockets. The words are those of a refused write.
+priv const SOCKET_ERRORS: [str; 4] = [
+    "socket: operation not permitted", "connect: operation not permitted", "sendto: operation not permitted", "network-outbound",
+]
+
+priv const NETWORK_ERRORS: [str; 9] = [
+    "network is unreachable", "network is down", "could not resolve host", "temporary failure in name resolution", "name or service not known",
+    "nodename nor servname provided, or not known", "no address associated with hostname", "couldn't connect to server", "failed to connect to ",
+]
+
+priv const WINDOWS_NETWORK_ERRORS: [str; 5] = [
+    "no such host is known", "the remote name could not be resolved", "wsahost_not_found", "wsaeconnrefused",
+    "no connection could be made because the target machine actively refused",
+]
+
+/// Someone else refused: SSH, Git, a web server, Docker or `sudo`.
+priv const NOT_OURS: [str; 9] = [
+    "permission denied (publickey)", "permission denied, please try again", "authentication failed", "fatal: could not read from remote repository",
+    "publickey,password", "403 forbidden", "permission denied while trying to connect to the docker daemon", "sudo: a terminal is required",
+    "sudo: a password is required",
+]
+
+priv const PROTECTED_MARKS: [str; 8] = ["/.git", r"\.git", ".git/", r".git\", "/.cowork", r"\.cowork", ".cowork/", r".cowork\"]
+
+/// `offline` is whether the command had no network.
+pub fn find_denial(output: str, exit_code: i32, offline: bool, os: std.os.Os) -> Option<Denied> {
+    for code in OTHER_REASONS { if code == exit_code { return .None } }
+    let said = std.text.ascii_lower_str(output)
+    if has_one(said, NOT_OURS) { return .None }
+    let about_files = if offline { without_socket_errors(said) } else { said.clone() }
+    let refused = has_one(about_files, WRITE_ERRORS) || (os is .Windows && about_files.contains("access to the path") && about_files.contains("is denied"))
+    if refused { return .Some(if has_one(said, PROTECTED_MARKS) { .ProtectedFolder } else { .Write }) }
+    if !offline { return .None }
+    let no_network = has_one(said, SOCKET_ERRORS) || has_one(said, NETWORK_ERRORS) || (os is .Windows && has_one(said, WINDOWS_NETWORK_ERRORS))
+    if no_network || said.lines().any({ l => is_refused_connection(l) }) { .Some(.Network) } else { .None }
+}
+
+priv fn has_one(said: str, marks: [str]) -> bool {
+    for m in marks { if said.contains(m) { return true } }
+    false
+}
+
+/// `connect to 1.2.3.4 port 80 failed: Operation not permitted`.
+priv fn is_refused_connection(line: str) -> bool {
+    (line.contains("connectx to ") || line.contains("connect to ")) && line.contains("operation not permitted")
+}
+
+priv fn without_socket_errors(said: str) -> str {
+    let kept: Vec<str> = []
+    for line in said.lines() { if !is_refused_connection(line) { kept.push(line.clone()) } }
+    let out = std.text.join(kept, "\n")
+    for mark in SOCKET_ERRORS { out = out.replace(mark, "") }
+    out
+}
+
+/// What we ask the user after the sandbox stopped a command, and what the command may do if they agree.
+@derive(Eq, Show)
+pub struct Escalation {
+    pub denied: Denied,
+    /// No wider than it has to be.
+    pub retry: Policy,
+}
+
+/// The reason in requests to the user, which [[classify]] takes too.
+pub const SANDBOX_DENIED: str = "sandbox_denied"
+
+/// None if the user can't lift `policy` for a command.
+pub fn Escalation.after(denied: Denied, policy: Policy, how: Strictness) -> Option<Escalation> {
+    let .WorkspaceWrite { roots, network } = policy else { return .None }
+    if how.scoped { return .None }
+    let retry: Policy = if denied is .Network { .WorkspaceWrite { roots: roots.clone(), network: true } } else { .FullAccess { network } }
+    .Some(Escalation { denied, retry })
+}

@@ -1,0 +1,100 @@
+/// Rust wrote the cases, see `crates/cowork-sandbox/tests/integration/blood_interop.rs`.
+namespace sandbox_core
+
+priv fn cases(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    interop.cases_of("cowork-sandbox", "sandbox", name)?
+}
+
+priv fn flag(v: std.json.Value, key: str) -> bool { interop.get(v, key).as_bool() ?? false }
+
+priv fn system(name: str) -> std.os.Os { if name == "win32" { .Windows } else if name == "darwin" { .MacOs } else { .Linux } }
+
+priv fn risk_word(r: Risk) -> str { match r { .Safe => "safe", .Review => "review", .Dangerous => "dangerous" } }
+
+priv fn severity(word: str) -> u64 { if word == "safe" { 0 } else if word == "review" { 1 } else { 2 } }
+
+test "commands are judged as in Rust" {
+    provide { std.sys.Host } {
+        let differ: Vec<str> = []
+        for case in cases("approvals")? {
+            let command = interop.str_in(case, "command")
+            let made = classify(command, interop.get(case, "reason").as_str(), system(interop.str_in(case, "platform")))
+            let rust = interop.get(case, "made")
+            let blood = "${risk_word(made.risk)} ${made.reason_code} ${made.pattern ?? ""}"
+            let same = blood == "${interop.str_in(rust, "riskLevel")} ${interop.str_in(rust, "reasonCode")} ${interop.str_in(rust, "matchedPattern")}"
+            if !same { differ.push("${command}: ${blood}") }
+        }
+        // Zsh can run code from a pattern in brackets.
+        assert std.text.join(differ, "\n") == "echo (Get-Date): review requires_manual_review \necho @(iex $$x): review requires_manual_review "
+    }
+}
+
+test "no line gets away with more than in Rust" {
+    provide { std.sys.Host } {
+        for case in cases("randomApprovals")? {
+            let command = interop.str_in(case, "command")
+            let blood = risk_word(classify(command, .None, .Linux).risk)
+            let rust = interop.str_in(interop.get(case, "made"), "riskLevel")
+            let gets_away = if severity(blood) < severity(rust) { "${command} is ${blood}, not ${rust}" } else { "" }
+            assert gets_away == ""
+        }
+    }
+}
+
+test "denials are recognized as in Rust" {
+    provide { std.sys.Host } {
+        for case in cases("denials")? {
+            let output = interop.str_in(case, "output")
+            let code = (interop.get(case, "exitCode").as_f64() ?? 0.0).to_i32()
+            let found = find_denial(output, code, flag(case, "offline"), system(interop.str_in(case, "platform")))
+            let rust = interop.get(case, "made")
+            let blood = if found is .Some(d) { "${d.category()} ${d.detail_kind()} ${d.describe()}" } else { "  " }
+            assert "${output}: ${blood}" == "${output}: ${interop.str_in(rust, "category")} ${interop.str_in(rust, "detailKind")} ${interop.str_in(rust, "description")}"
+        }
+    }
+}
+
+priv fn policy_of(word: str, network: bool) -> Policy {
+    match word {
+        "danger-full-access" => .FullAccess { network }
+        "read-only" => .ReadOnly { network }
+        "no-project-write" => .NoProjectWrite { projects: ["/ws"], network }
+        _ => .WorkspaceWrite { roots: [Root { path: "/ws" }], network }
+    }
+}
+
+test "without a sandbox the same commands run, ask and are refused as in Rust" {
+    provide { std.sys.Host } {
+        for case in cases("gates")? {
+            let how = Strictness { yolo: flag(case, "yolo"), require_backend: flag(case, "requireBackend"), scoped: flag(case, "scoped") }
+            let policy = policy_of(interop.str_in(case, "policy"), flag(case, "network"))
+            assert policy.word() == interop.str_in(case, "policy")
+            let made = match gate(policy, .Missing { warning: "nothing here" }, how) {
+                .Sandboxed => loose.object([("run", loose.text("sandboxed"))])
+                .Unsandboxed => loose.object([("run", loose.text("unsandboxed"))])
+                .AskFirst { warning } => loose.object([("ask", loose.text(warning))])
+                .Refused { message } => loose.object([("refused", loose.text(message))])
+            }
+            assert interop.difference(case.encode(), made, interop.get(case, "made")) == .None
+        }
+    }
+}
+
+test "commands see the same variables as in Rust" {
+    provide { std.sys.Host } {
+        for case in cases("environments")? {
+            let os = system(interop.str_in(case, "platform"))
+            let ours = std.sys.EnvMap.empty_in(if os is .Windows { .AsciiFold } else { .Exact })
+            for n in loose.items_of(interop.get(case, "names")) {
+                // Windows has it already, as `HOME`.
+                if os is .Windows && n.as_str() == .Some("home") { continue }
+                ours = ours.set(n.as_str() ?? "", "x")?
+            }
+            let kept: Vec<str> = [std.text.from_utf8_lossy(e.key) for e in minimal_env(ours, os).entries_bytes()]
+            let rust: Vec<str> = [n.as_str() ?? "" for n in loose.items_of(interop.get(case, "kept"))]
+            kept.sort()
+            rust.sort()
+            assert std.text.join(kept, " ") == std.text.join(rust, " ")
+        }
+    }
+}

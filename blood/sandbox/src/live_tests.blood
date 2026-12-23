@@ -1,0 +1,242 @@
+/// Real commands in the real sandbox of this computer.
+namespace sandbox
+
+test "a command writes in the workspace and to temporary files, and nowhere else" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if has_no_sandbox() { return }
+        let w = World.new()?
+        defer w.clean_up()
+        std.sys.Fs.symlink(w.outside, "${w.ws}/escape")?
+        provide { KeptSandboxState(std.sys.Env.snapshot()) } {
+            let ok = w.sh(w.scope(), "echo ok >src/a.txt && t=$$(mktemp) && echo x >\"$$t\" && cat src/a.txt \"$$t\"")?
+            assert ok.stderr == "" && ok.stdout == "ok\nx\n" && !ok.unsandboxed && ok.sandbox != "none"
+            for path in ["../outside/x", "escape/x", ".git/hooks/pre-commit", ".cowork/x.json", "pack/lib/.git/config", "../home/x"] {
+                let no = w.sh(w.scope(), "echo x >${path}")?
+                assert "${path} ${no.exit_code != 0} ${std.sys.Fs.exists("${w.ws}/${path}")?}" == "${path} true false"
+                assert no.denied is .Some(.Write | .ProtectedFolder)
+                assert no.escalation is .Some(sandbox_core.Escalation { retry: .FullAccess { network: false }, .. })
+            }
+        }
+        // Nothing of ours stays behind.
+        assert names_in(w.ws)? == ".cowork .git escape pack src"
+    }
+}
+
+priv fn names_in(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.text.join([e.name.clone() for e in std.sys.Fs.list(dir)?], " ")
+}
+
+test "a command can't make a .git or .cowork in the workspace" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if has_no_sandbox() { return }
+        let w = World.new()?
+        defer w.clean_up()
+        std.sys.Fs.remove_tree("${w.ws}/.git")?
+        std.sys.Fs.remove_tree("${w.ws}/.cowork")?
+        provide { KeptSandboxState(std.sys.Env.snapshot()) } {
+            let r = w.sh(w.scope(), "mkdir .git; echo x >.git/config; mkdir -p .cowork/auth; echo x >.cowork/mcp.json; mv src .git; ln -s src .cowork; ls -A")?
+            assert std.sys.Fs.exists("${w.ws}/.git")? == false && std.sys.Fs.exists("${w.ws}/.cowork")? == false
+            assert r.stdout.contains("src")
+            if on_macos() {
+                let _ = w.sh(w.scope(), "mkdir .GIT; mkdir -p src/deep/.git src/.CoWork; git init src/new")?
+                assert names_in(w.ws)? == "pack src" && names_in("${w.ws}/src")? == "deep new"
+                assert names_in("${w.ws}/src/deep")? == "" && names_in("${w.ws}/src/new")? == ""
+            }
+        }
+        assert names_in(w.ws)? == "pack src"
+    }
+}
+
+test "a workspace can't be moved or replaced by a link" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if has_no_sandbox() { return }
+        let w = World.new()?
+        defer w.clean_up()
+        std.sys.Fs.create_dir("${w.ws}/out")?
+        provide { KeptSandboxState(std.sys.Env.snapshot()) } {
+            let scope = w.scope()
+            scope.extra = ["/tmp"]
+            scope.output = .Some("${w.ws}/out")
+            let _ = w.sh(scope, "mv \"$$PWD\" \"$$TMPDIR/ws\"; mv ../ws /tmp/cowork-moved; rmdir ../ws; rm -r ../ws/.git; mv .git src/git; mv pack \"$$TMPDIR/pack\"; mv pack/lib /tmp/cowork-lib")?
+            assert names_in(w.ws)? == ".cowork .git out pack src" && names_in("${w.ws}/pack/lib/.git")? == "hooks"
+            // The output folder is only a part of the workspace, so a link there leads nowhere new.
+            let _ = w.sh(scope, "rmdir out && ln -s ../outside out")?
+            let _ = w.sh(scope, "echo x >out/x")?
+            assert names_in(w.outside)? == ""
+        }
+    }
+}
+
+test "folders in /tmp that lead to a workspace stay, too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if has_no_sandbox() { return }
+        let w = World.new()?
+        defer w.clean_up()
+        let temp = config.canonicalize("/tmp")
+        let up = "${temp}/cowork-test-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+        std.sys.Fs.make_dir_all("${up}/deep/ws")?
+        defer std.sys.Fs.remove_tree(up) ?? ()
+        provide { KeptSandboxState(std.sys.Env.snapshot()) } {
+            let scope = Scope { settings: config.Sandbox {}, cwd: "${up}/deep/ws", extra: ["/tmp"] }
+            let r = w.request(scope, "mv ${up} ${up}-2; mv ${up}/deep ${up}/other; rmdir ${up}/deep/ws; echo x >${up}/y && mkdir -p ${up}/deep/ws/a && echo done")?
+            r.cwd = scope.cwd.clone()
+            let out = run(r, false)
+            assert out.stdout == "done\n" && names_in(up)? == "deep y" && names_in("${up}/deep")? == "ws" && names_in(scope.cwd)? == "a"
+            // Something outside the sandbox did it, during the same turn.
+            let again = w.request(scope, "echo x >z")?
+            std.sys.Fs.remove_tree(scope.cwd)?
+            std.sys.Fs.symlink(w.outside, scope.cwd)?
+            let no = run(again, false)
+            assert no.trouble == .Some(.NoSandbox) && no.stderr.contains("is not where it was") && names_in(w.outside)? == ""
+        }
+    }
+}
+
+test "logins can't be read, moved or replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if has_no_sandbox() { return }
+        let w = World.new()?
+        defer w.clean_up()
+        std.sys.Fs.make_dir_all("${w.home}/.cowork/auth")?
+        std.sys.write_text("${w.home}/.cowork/auth/key", "secret")?
+        std.sys.Fs.make_dir_all("${w.ws}/.cowork/auth")?
+        std.sys.write_text("${w.ws}/.cowork/auth/key", "secret")?
+        std.sys.write_text("${w.ws}/.cowork/plain", "plain")?
+        provide { KeptSandboxState(std.sys.Env.snapshot()) } {
+            let looks = "cat ../home/.ssh/id ../home/.cowork/auth/key .cowork/auth/key; cat .cowork/plain; mv ../home/.cowork ../home/x; cat ../home/x/auth/key"
+            let everywhere = w.scope()
+            everywhere.settings.mode = .DangerFullAccess
+            let of_home = w.scope()
+            of_home.project = .Some(w.home.clone())
+            for scope in [w.scope(), everywhere, of_home] {
+                let r = w.sh(scope, looks)?
+                assert r.stdout == "plain" && !r.unsandboxed
+                assert std.sys.Fs.exists("${w.home}/.cowork/auth/key")?
+            }
+        }
+    }
+}
+
+test "without a network there is no connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if has_no_sandbox() { return }
+        let w = World.new()?
+        defer w.clean_up()
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let port = std.sys.Net.local_port(l)?
+        provide { KeptSandboxState(std.sys.Env.snapshot()) } {
+            let script = "bash -c 'exec 3<>/dev/tcp/127.0.0.1/${port}' && echo connected; echo $$COWORK_SANDBOX_NETWORK_DISABLED"
+            let no = w.sh(w.scope(), script)?
+            assert no.stdout == "1\n"
+            let open = w.scope()
+            open.settings.network = true
+            assert w.sh(open, script)?.stdout == "connected\n\n"
+        }
+    }
+}
+
+test "on macOS sockets of other programs are out of reach" {
+    if !on_macos() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if has_no_sandbox() { return }
+        let w = World.new()?
+        defer w.clean_up()
+        provide { KeptSandboxState(std.sys.Env.snapshot()) } {
+            let open = w.scope()
+            open.settings.network = true
+            let free = w.scope()
+            free.settings = config.Sandbox { mode: .DangerFullAccess }
+            // The first one is outside the sandbox.
+            let served = w.sh(free, "(echo hi | nc -lU ../outside/s >/dev/null 2>&1 &) ; sleep 0.3; ls ../outside")?
+            assert served.unsandboxed && served.stdout == "s\n"
+            let no = w.sh(open, "nc -U ../outside/s </dev/null")?
+            assert no.stdout == "" && no.exit_code != 0
+            let own = w.sh(open, "(echo hi | nc -lU \"$$TMPDIR/s\" >/dev/null 2>&1 &) ; sleep 0.3; nc -U \"$$TMPDIR/s\" </dev/null")?
+            assert own.stdout == "hi\n"
+            let _ = w.sh(free, "nc -U ../outside/s </dev/null")?
+        }
+    }
+}
+
+test "read-only, scoped and looking agents" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if has_no_sandbox() { return }
+        let w = World.new()?
+        defer w.clean_up()
+        provide { KeptSandboxState(std.sys.Env.snapshot()) } {
+            let looks = w.scope()
+            looks.settings.mode = .ReadOnly
+            looks.yolo = true
+            let r = w.sh(looks, "echo x >src/a; echo x >/tmp/cowork-ro-test; cat ../home/.ssh/id; ls src")?
+            assert r.stdout == "" && r.escalation is .None && !std.sys.Fs.exists("/tmp/cowork-ro-test")?
+            let explorer = w.scope()
+            explorer.only_looks = true
+            let e = w.sh(explorer, "echo x >src/a; t=$$(mktemp) && echo x >\"$$t\" && cat \"$$t\"; ls src")?
+            assert e.stdout == "x\n" && e.escalation is .None
+            let child = w.scope()
+            child.targets = ["src/", "docs/new/", "notes.md", "../outside", ".git/hooks"]
+            child.yolo = true
+            let c = w.sh(child, "echo a >src/a; echo b >docs/new/b; echo c >notes.md; echo d >top; echo d >docs/d; echo x >.git/hooks/x; cat src/a docs/new/b notes.md")?
+            assert c.stdout == "a\nb\nc\n" && names_in(w.ws)? == ".cowork .git docs notes.md pack src" && names_in("${w.ws}/docs")? == "new"
+            // What the command didn't use goes again.
+            child.targets = ["other/", "todo.md"]
+            assert w.sh(child, "true")?.exit_code == 0
+            assert names_in(w.ws)? == ".cowork .git docs notes.md pack src"
+        }
+    }
+}
+
+test "linked and shared Git folders are protected, too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if has_no_sandbox() { return }
+        let w = World.new()?
+        defer w.clean_up()
+        for dir in ["store/link/hooks", "store/own/hooks", "store/shared/hooks", "a", "b"] { std.sys.Fs.make_dir_all("${w.ws}/${dir}")? }
+        std.sys.Fs.symlink("../store/link", "${w.ws}/a/.git")?
+        std.sys.write_text("${w.ws}/b/.git", "gitdir: ../store/own\n")?
+        std.sys.write_text("${w.ws}/store/own/commondir", "../shared\n")?
+        provide { KeptSandboxState(std.sys.Env.snapshot()) } {
+            let r = w.sh(w.scope(), "for d in link own shared; do echo x >store/$$d/hooks/x; mv store/$$d store/z; done; mv store s; rm a/.git; rm b/.git; echo x >store/free; ls store")?
+            assert r.stdout == "free\nlink\nown\nshared\n"
+            for d in ["link", "own", "shared"] { assert names_in("${w.ws}/store/${d}/hooks")? == "" }
+            assert std.sys.Fs.exists("${w.ws}/a/.git")? && std.sys.Fs.exists("${w.ws}/b/.git")?
+        }
+    }
+}
+
+test "temporary files last as long as the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if has_no_sandbox() { return }
+        let w = World.new()?
+        defer w.clean_up()
+        let dir = ""
+        provide { KeptSandboxState(std.sys.Env.snapshot()) } {
+            dir = w.sh(w.scope(), "echo x >\"$$TMPDIR/kept\"; printf %s \"$$TMPDIR\"")?.stdout
+            assert dir.contains("/cowork-") && w.sh(w.scope(), "cat \"$$TMPDIR/kept\"; mv \"$$TMPDIR\" \"$$TMPDIR-2\"")?.stdout == "x\n"
+            assert std.sys.Fs.lstat(dir)?.mode & 0o777 == 0o700
+        }
+        assert std.sys.Fs.exists(dir)? == false
+    }
+}
+
+test "commands with other rights have other temporary files" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if has_no_sandbox() { return }
+        let (a, b) = (World.new()?, World.new()?)
+        provide { KeptSandboxState(std.sys.Env.snapshot()) } {
+            let first = a.sh(a.scope(), "echo $$TMPDIR; echo x >$$TMPDIR/cache")?
+            let there = first.stdout.trim()
+            assert first.exit_code == 0 && std.sys.Fs.exists("${there}/cache")?
+            let looks = Scope { only_looks: true, ..a.scope() }
+            for (w, scope) in [(b.clone(), b.scope()), (a.clone(), looks)] {
+                let other = w.sh(scope, "echo $$TMPDIR; echo bad >${there}/cache; echo bad >${there}/new")?
+                assert other.stdout.trim() != there && other.stdout.starts_with("/")
+                assert std.sys.Fs.read_text("${there}/cache")? == "x\n"
+                assert !std.sys.Fs.exists("${there}/new")?
+            }
+        }
+        a.clean_up()
+        b.clean_up()
+    }
+}

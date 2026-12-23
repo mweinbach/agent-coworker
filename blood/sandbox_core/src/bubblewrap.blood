@@ -1,0 +1,50 @@
+/// The arguments for `bwrap` of Linux. It gives the command its own view of the disk, where a later mount covers an
+/// earlier one.
+namespace sandbox_core
+
+/// `bwrap` reads the filter for system calls from an open file, and we can only hand over standard input. So a
+/// shell moves that to 3 and gives the command an empty one.
+priv const HAND_OVER_FILTER: str = r#"exec 3<&0 0</dev/null; exec "$@""#
+
+/// `cwd` is where the command runs.
+pub fn bubblewrap(program: str, plan: Plan, command: Command, cwd: str) -> Wrapped {
+    let args: Vec<str> = ["-c", HAND_OVER_FILTER, "sh", program.clone(), "--new-session", "--die-with-parent", "--cap-drop", "ALL", "--seccomp", "3"]
+    push_all(mut args, [if plan.everywhere { "--bind" } else { "--ro-bind" }, "/", "/", "--dev", "/dev"])
+    // Something that is mounted can't be moved or replaced.
+    let binds: Vec<str> = []
+    for w in plan.writable { binds.push(w.path.clone()) }
+    let must = binds.clone()
+    for p in plan.pinned { if !binds.contains(p) { binds.push(p.clone()) } }
+    binds.sort_by { a, b => outer_first(a, b) }
+    for path in binds { mount(mut args, if must.contains(path) { "--bind" } else { "--bind-try" }, path) }
+    let kept: Vec<str> = []
+    let firm: Vec<str> = []
+    for r in plan.read_only {
+        if !kept.contains(r.path) { kept.push(r.path.clone()) }
+        if !r.may_vanish { firm.push(r.path.clone()) }
+    }
+    kept.sort_by { a, b => outer_first(a, b) }
+    for path in kept { mount(mut args, if firm.contains(path) { "--ro-bind" } else { "--ro-bind-try" }, path) }
+    hide(mut args, plan.hidden)
+    push_all(mut args, ["--unshare-user", "--unshare-pid", "--unshare-ipc", "--proc", "/proc"])
+    if !plan.network { args.push("--unshare-net") }
+    push_all(mut args, ["--chdir", cwd.clone(), "--", command.file.clone()])
+    push_all(mut args, command.args)
+    Wrapped { file: "/bin/sh", args, input: filter_bytes(socket_filter(plan.network)) }
+}
+
+priv fn mount(mut args: Vec<str>, how: str, path: str) { push_all(mut args, [how.clone(), path.clone(), path.clone()]) }
+
+/// Covers a folder with an empty one and a file with `/dev/null`. These come last, so no other mount shows them again.
+priv fn hide(mut args: Vec<str>, hidden: [Hidden]) {
+    let sorted: Vec<Hidden> = []
+    for h in hidden { if !(h.kind is .Missing) { sorted.push(h.clone()) } }
+    sorted.sort_by { a, b => outer_first(a.path, b.path) }
+    let covered: Vec<str> = []
+    for h in sorted {
+        if covered.any({ c => is_at_or_in(h.path, c) }) { continue }
+        let at = h.path.clone()
+        if h.kind is .File { push_all(mut args, ["--ro-bind", "/dev/null", at]) } else { push_all(mut args, ["--tmpfs", at.clone(), "--remount-ro", at]) }
+        covered.push(h.path.clone())
+    }
+}

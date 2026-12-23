@@ -1,0 +1,58 @@
+/// Finds each `.git` and `.cowork` in a workspace.
+namespace sandbox
+
+priv struct Seen { folders: Vec<str>, found: Vec<str> }
+
+/// Doesn't follow links or look into what it finds. The tasks share the work, since a big project has many
+/// thousands of folders.
+priv fn find_protected(root: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    let todo: Vec<str> = [root.clone()]
+    while !todo.is_empty() && !std.tasks.scope_cancelled() {
+        let next: Vec<str> = []
+        let all = std.tasks.par_map_dynamic(todo, FOLDERS_AT_ONCE) { dir => look_in(dir) }
+        for seen in all {
+            for f in seen.found { out.push(f.clone()) }
+            for f in seen.folders { next.push(f.clone()) }
+        }
+        todo = next
+    }
+    out
+}
+
+priv const FOLDERS_AT_ONCE: u64 = 16
+
+/// A command can't get at a folder that we can't list either.
+priv fn look_in(dir: str) -> Seen needs { std.sys.Fs } {
+    let seen = Seen { folders: [], found: [] }
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if is_protected_name(e.name) { seen.found.push(config.join(dir, e.name)) } else if e.kind is .Dir { seen.folders.push(config.join(dir, e.name)) }
+    }
+    seen
+}
+
+priv fn is_protected_name(name: str) -> bool {
+    for p in config.PROTECTED_DIRS { if name == p || (!(std.os.target() is .Linux) && std.text.eq_ignore_ascii_case(name, p)) { return true } }
+    false
+}
+
+/// The folder that a `.git` file names, and the one that all worktrees of that repository share. Git runs what their
+/// `hooks` and `config` say.
+priv fn git_dirs_of(file: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Some(dir) = path_in_file(file, "gitdir:", parent_of(file) ?? file) else { return [] }
+    let out: Vec<str> = [dir.clone()]
+    if path_in_file(config.join(dir, "commondir"), "", dir) is .Some(shared) { out.push(shared) }
+    out
+}
+
+priv fn path_in_file(file: str, prefix: str, base: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(file, MOST_GIT_FILE) catch { std.sys.IoError { .. } => return .None }
+    let said = std.text.from_utf8_lossy(bytes)
+    if !said.starts_with(prefix) { return .None }
+    let path = said[prefix.len()..].trim()
+    if path == "" { return .None }
+    let whole = if std.path.is_abs_in(std.path.host_flavor(), path) { path } else { config.join(base, path) }
+    .Some(config.canonicalize_physical(whole))
+}
+
+priv const MOST_GIT_FILE: u64 = 64 * 1024

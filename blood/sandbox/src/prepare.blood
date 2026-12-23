@@ -1,0 +1,140 @@
+/// Looks up what a policy means for one command.
+namespace sandbox
+
+/// Why a command can't be held to its policy.
+priv struct Unsafe { message: str }
+
+/// The plan, and the paths that keep other things in their place.
+priv struct Draft { plan: sandbox_core.Plan, settled: Vec<str> }
+
+/// `hide` are paths that the command may neither read nor write. `held` gets those that need a `let_go` afterwards, even
+/// if this fails.
+priv fn prepare(policy: sandbox_core.Policy, hide: [str], mut held: Vec<str>) -> sandbox_core.Plan
+    needs { SandboxState, std.sys.Fs } fails { Unsafe } {
+    let d = Draft { plan: sandbox_core.Plan { network: policy.allows_network(), everywhere: policy is .FullAccess { .. } }, settled: [] }
+    add_roots(mut d, policy, mut held)?
+    add_temp(mut d, policy)
+    for w in d.plan.writable.clone() { if !w.is_file { protect_in(mut d, w, mut held) } }
+    hide_paths(mut d, hide, mut held)
+    pin(mut d)
+    d.plan
+}
+
+priv fn is_linux() -> bool { std.os.target() is .Linux }
+
+priv fn add_roots(mut d: Draft, policy: sandbox_core.Policy, mut held: Vec<str>) needs { SandboxState, std.sys.Fs } fails { Unsafe } {
+    let .WorkspaceWrite { roots, .. } = policy else { return }
+    let temp = shared_temp()
+    for r in roots {
+        // The policy has real paths. If one isn't anymore, something put a link there since.
+        check_real(r.path)?
+        let kind = kind_of(r.path)
+        if kind.is_none() && r.creates is .Some(made) {
+            make_place(r.path, made, mut held)
+            check_real(r.path)?
+        }
+        // `bwrap` can only open up what exists.
+        if is_linux() && kind_of(r.path).is_none() { continue }
+        let is_file = if kind is .Some(k) { !(k is .Dir) } else { r.creates is .Some(.File) }
+        let shared = is_one_of(r.path, temp)
+        d.plan.writable.push(sandbox_core.Writable { path: r.path.clone(), is_file, guards_below: !shared && !is_file, is_ours: !shared })
+    }
+}
+
+priv fn check_real(path: str) needs { std.sys.Fs } fails { Unsafe } {
+    if config.canonicalize(path) != path { fail Unsafe { message: "${path} is not where it was when this turn began." } }
+}
+
+/// Makes the folders that lead to `path`, which the command may not, and `path` too. macOS lets it make a file itself.
+priv fn make_place(path: str, kind: sandbox_core.RootKind, mut held: Vec<str>) needs { SandboxState, std.sys.Fs } {
+    let missing: Vec<str> = []
+    for up in folders_above(path) {
+        if kind_of(up).is_some() { break }
+        missing.push(up.clone())
+    }
+    while (try missing.pop()) is .Ok(up) { if SandboxState.hold(up, .Folder) { held.push(up) } }
+    if (is_linux() || kind is .Folder) && SandboxState.hold(path, kind) { held.push(path.clone()) }
+}
+
+/// The folders for temporary files, if the command may write anything at all.
+priv fn add_temp(mut d: Draft, policy: sandbox_core.Policy) needs { SandboxState, std.sys.Fs } {
+    let closed: Vec<str> = if policy is .NoProjectWrite { projects, .. } { projects.clone() } else { [] }
+    if !(policy is .NoProjectWrite { .. }) && d.plan.writable.is_empty() { return }
+    if shared_temp().get_cloned(0) is .Some(shared) {
+        let known = d.plan.writable.any({ w => w.path == shared })
+        // It would open up everything around a workspace that is in there.
+        let holds_root = d.plan.writable.any({ w => is_in(w.path, shared) })
+        let overlaps = closed.any({ c => is_in(c, shared) || is_in(shared, c) })
+        if !known && !holds_root && !overlaps { d.plan.writable.push(sandbox_core.Writable { path: shared }) }
+    }
+    if SandboxState.temp_dir(std.text.show(policy)) is .Some(own) && !closed.any({ c => is_in(own, c) }) { d.plan.writable.push(sandbox_core.Writable { path: own, is_ours: true }) }
+}
+
+/// Keeps each `.git` and `.cowork` in a folder as it is.
+priv fn protect_in(mut d: Draft, w: sandbox_core.Writable, mut held: Vec<str>) needs { SandboxState, std.sys.Fs } {
+    for name in config.PROTECTED_DIRS {
+        let entry = config.join(w.path, name)
+        // On macOS a rule for the name is enough.
+        if is_linux() && w.guards_below && SandboxState.hold(entry, .Folder) {
+            held.push(entry.clone())
+            // Cowork may put its logins into the second one while the command runs.
+            if name == ".cowork" { d.plan.hidden.push(sandbox_core.Hidden { path: entry, kind: .Folder }) } else { d.plan.read_only.push(sandbox_core.ReadOnly { path: entry }) }
+            continue
+        }
+        protect(mut d, entry, !w.guards_below)
+    }
+    if w.guards_below { for entry in SandboxState.protected_in(w.path) { protect(mut d, entry, true) } }
+}
+
+priv fn protect(mut d: Draft, entry: str, may_vanish: bool) needs { std.sys.Fs } {
+    let .Some(kind) = kind_of(entry) else { return }
+    let also = if kind is .Dir { [] } else { git_dirs_of(entry) }
+    if kind is .Symlink {
+        also.push(config.canonicalize(entry))
+        // Linux can't fix a link in its place, only the folder that it's in.
+        if is_linux() && parent_of(entry) is .Some(dir) && parent_of(dir).is_some() { d.plan.read_only.push(sandbox_core.ReadOnly { path: dir, may_vanish }) }
+    } else if is_linux() { d.plan.read_only.push(sandbox_core.ReadOnly { path: entry.clone(), may_vanish }) }
+    d.settled.push(entry.clone())
+    for path in also {
+        if !d.plan.writable.any({ w => is_in(path, w.path) }) || kind_of(path).is_none() { continue }
+        d.plan.read_only.push(sandbox_core.ReadOnly { path: path.clone(), may_vanish: true })
+        d.settled.push(path.clone())
+    }
+}
+
+priv fn hide_paths(mut d: Draft, hide: [str], mut held: Vec<str>) needs { SandboxState, std.sys.Fs } {
+    for h in hide {
+        let path = config.canonicalize(h)
+        if d.plan.hidden.any({ o => is_in(path, o.path) }) { continue }
+        // Cowork may make it while the command runs. macOS hides what isn't there yet.
+        if is_linux() && parent_of(path) is .Some(dir) && name_of(dir) is .Some(".cowork") && is_folder(dir) && SandboxState.hold(path, .Folder) { held.push(path.clone()) }
+        let kind: sandbox_core.HiddenKind = match kind_of(path) {
+            .None => .Missing,
+            .Some(.Dir) => .Folder,
+            .Some(_) => .File,
+        }
+        d.plan.hidden.push(sandbox_core.Hidden { path: path.clone(), kind })
+        d.settled.push(path.clone())
+        let link = place_of(h)
+        if link == path { continue }
+        d.settled.push(link.clone())
+        d.plan.hidden.push(sandbox_core.Hidden { path: link, kind: .Missing })
+    }
+}
+
+/// Folders that must stay where they are: the workspace itself, and all above something that is protected. A command that
+/// may move them could put a link in their place, or move what's in them to where no rule applies.
+priv fn pin(mut d: Draft) needs { std.sys.Fs } {
+    for w in d.plan.writable {
+        if !w.is_ours || w.is_file || !is_folder(w.path) { continue }
+        d.settled.push(w.path.clone())
+        add_once(mut d.plan.pinned, w.path)
+    }
+    for path in d.settled {
+        for up in folders_above(path) {
+            if is_one_of(up, d.plan.pinned) { continue }
+            let may_move = d.plan.everywhere || d.plan.writable.any({ w => !w.is_file && is_strictly_in(up, w.path) })
+            if may_move && parent_of(up).is_some() && is_folder(up) { d.plan.pinned.push(up.clone()) }
+        }
+    }
+}

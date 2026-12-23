@@ -1,0 +1,40 @@
+/// The environment of a command. The model can read all of it, so only names we know to hold no secrets get in.
+namespace sandbox_core
+
+priv const KEPT: [str; 44] = [
+    "CI", "COLORTERM", "COMSPEC", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "PATHEXT", "SHELL", "SystemRoot", "TEMP", "TERM", "TMP", "TMPDIR",
+    "USER", "USERNAME", "WINDIR",
+    // Where Cowork's own runtime is, and how its tools find each other.
+    "COWORK_RUNTIME_DIR", "COWORK_RUNTIME_VERSION", "COWORK_RUNTIME_ASSET", "COWORK_RUNTIME_BIN", "COWORK_RUNTIME_NODE", "COWORK_RUNTIME_PYTHON",
+    "COWORK_RUNTIME_GIT", "COWORK_RUNTIME_NODE_MODULES", "COWORK_RUNTIME_NODE_RESOLVER", "COWORK_RUNTIME_UV", "COWORK_RUNTIME_WHEELHOUSE",
+    "COWORK_RUNTIME_PACKS", "NODE_OPTIONS", "NODE_PATH", "PYTHONDONTWRITEBYTECODE", "UV_CACHE_DIR", "UV_FIND_LINKS", "UV_LINK_MODE", "UV_NO_INDEX",
+    "UV_NO_MANAGED_PYTHON", "UV_OFFLINE", "UV_PYTHON", "UV_PYTHON_DOWNLOADS", "UV_PYTHON_PREFERENCE", "VIRTUAL_ENV",
+]
+
+/// Windows programs don't start without some of these.
+priv const KEPT_ON_WINDOWS: [str; 21] = [
+    "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "ALLUSERSPROFILE", "PUBLIC", "SystemDrive", "ProgramData", "ProgramFiles",
+    "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432", "PSModulePath", "OS",
+    "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "PYTHONUTF8", "PYTHONIOENCODING",
+]
+
+/// Marks the server that the desktop app started. Another one that sees it would think it is that server.
+pub const PARENT_MANAGED: str = "COWORK_DESKTOP_PARENT_MANAGED"
+
+/// What a command gets of `ours`.
+pub fn minimal_env(ours: std.sys.EnvMap, os: std.os.Os) -> std.sys.EnvMap {
+    let out = std.sys.EnvMap.empty_in(ours.case_mode())
+    for e in ours.entries_bytes() {
+        let name = std.text.from_utf8_lossy(e.key)
+        if !is_kept(name, KEPT, os) && !(os is .Windows && is_kept(name, KEPT_ON_WINDOWS, os)) { continue }
+        let same = out.clone()
+        out = out.set_bytes(e.key, e.value) catch { std.Malformed { .. } => same }
+    }
+    out
+}
+
+priv fn is_kept(name: str, names: [str], os: std.os.Os) -> bool {
+    if !(os is .Windows) { return config_core.one_of(name, names) }
+    for n in names { if std.text.eq_ignore_ascii_case(name, n) { return true } }
+    false
+}

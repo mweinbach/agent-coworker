@@ -1,0 +1,13 @@
+/// `sandbox`: runs shell commands so that they can only write where they should. Ported from the parts of
+/// `crates/cowork-sandbox` that look at the disk and start programs.
+Package {
+    name: "sandbox"
+    src: "src"
+    caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sandbox_core" }
+    ]
+    test_caps: [.Env, .Net]
+    ffi: Ffi {}
+}

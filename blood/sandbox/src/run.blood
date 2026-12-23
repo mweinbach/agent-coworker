@@ -1,0 +1,135 @@
+/// Runs a command as its policy says.
+namespace sandbox
+
+pub struct Request {
+    pub command: sandbox_core.Command,
+    pub policy: sandbox_core.Policy,
+    pub how: sandbox_core.Strictness = sandbox_core.Strictness {},
+    pub cwd: str,
+    /// The server's own environment. The command gets only the harmless part of it, unless the user started Cowork with
+    /// `--yolo` and nothing restricts the command.
+    pub env: std.sys.EnvMap,
+    /// Goes on top of it.
+    pub extra_env: Vec<(str, str)> = [],
+    /// What it may neither read nor write, such as [[credential_paths]].
+    pub hide: Vec<str> = [],
+    /// 0 is no limit.
+    pub timeout_ns: u64 = 0,
+    /// For its output and its errors each, in bytes.
+    pub most_output: u64 = 10_485_760,
+}
+
+@derive(Eq, Show)
+pub struct Outcome {
+    pub stdout: str,
+    pub stderr: str,
+    /// What a shell would give: 128 and the signal if one ended it.
+    pub exit_code: i32,
+    pub trouble: Option<Trouble> = .None,
+    /// What held it back: `none`, `macos-seatbelt` or `linux-bwrap`.
+    pub sandbox: str,
+    /// It ran, and nothing held it back.
+    pub unsandboxed: bool = false,
+    /// Why there was no sandbox though the policy asks for one.
+    pub warning: Option<str> = .None,
+    /// The sandbox stopped something that it did.
+    pub denied: Option<sandbox_core.Denied> = .None,
+    /// What the user may allow then.
+    pub escalation: Option<sandbox_core.Escalation> = .None,
+}
+
+/// What [[run]] is going to do. If that is [[sandbox_core.Gate.AskFirst]], ask the user and tell `run` what they said.
+pub fn check(policy: sandbox_core.Policy, how: sandbox_core.Strictness) -> sandbox_core.Gate needs { SandboxState } {
+    sandbox_core.gate(policy, SandboxState.backend(), how)
+}
+
+/// Runs a command to its end. If the scope is cancelled, it ends with everything it started, and we return what it printed.
+///
+/// `approved` is whether the user lets it run without a sandbox, if this computer has none.
+pub fn run(r: Request, approved: bool) -> Outcome needs { SandboxState, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let warning: Option<str> = .None
+    match check(r.policy, r.how) {
+        .Refused { message } => return refused(message, .None)
+        .AskFirst { warning: why } => {
+            if !approved { return refused("Refusing to run: ${why} (declined).", .Some(why.clone())) }
+            warning = .Some(why.clone())
+        }
+        .Sandboxed => return run_sandboxed(r, SandboxState.backend())
+        .Unsandboxed => {}
+    }
+    let env = if r.how.yolo && !r.policy.restricts() { r.env.clone() } else { minimal_env(r.env) }
+    let done = execute(Start {
+        file: r.command.file.clone(), args: r.command.args.clone(), cwd: r.cwd.clone(), env: finish_env(env, r.extra_env, []), timeout_ns: r.timeout_ns,
+        most_output: r.most_output,
+    })
+    SandboxState.forget_protected()
+    Outcome { stdout: done.stdout, stderr: done.stderr, exit_code: done.exit_code, trouble: done.trouble, sandbox: "none", unsandboxed: true, warning }
+}
+
+priv fn refused(message: str, warning: Option<str>) -> Outcome {
+    Outcome { stdout: "", stderr: message.clone(), exit_code: 1, trouble: .Some(.Refused), sandbox: "none", warning: warning.clone() }
+}
+
+priv fn run_sandboxed(r: Request, backend: sandbox_core.Backend) -> Outcome needs { SandboxState, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let held: Vec<str> = []
+    let ready = try prepare(r.policy, r.hide, mut held)
+    let out = match ready {
+        .Err(Unsafe { message }) => Outcome { stdout: "", stderr: "Refusing to run: ${message}", exit_code: 1, trouble: .Some(.NoSandbox), sandbox: "none" }
+        .Ok(plan) => run_planned(r, backend, plan)
+    }
+    // What's in a folder goes before the folder.
+    while (try held.pop()) is .Ok(path) { SandboxState.let_go(path) }
+    out
+}
+
+priv fn run_planned(r: Request, backend: sandbox_core.Backend, plan: sandbox_core.Plan) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let wrapped = match backend {
+        .Bubblewrap { program } => sandbox_core.bubblewrap(program, plan, r.command, config.canonicalize(r.cwd))
+        _ => sandbox_core.seatbelt(plan, r.command)
+    }
+    let marks: Vec<(str, str)> = [("COWORK_SANDBOX", backend.word())]
+    if !plan.network { marks.push(("COWORK_SANDBOX_NETWORK_DISABLED", "1")) }
+    let env = finish_env(with_temp(minimal_env(r.env), plan), r.extra_env, marks)
+    let done = execute(Start {
+        file: wrapped.file.clone(), args: wrapped.args.clone(), input: wrapped.input.clone(), cwd: r.cwd.clone(), env, timeout_ns: r.timeout_ns,
+        most_output: r.most_output,
+    })
+    let denied: Option<sandbox_core.Denied> = if done.trouble.is_some() { .None } else {
+        sandbox_core.find_denial("${done.stderr}\n${done.stdout}", done.exit_code, !plan.network, std.os.target())
+    }
+    let escalation: Option<sandbox_core.Escalation> = if denied is .Some(d) { sandbox_core.Escalation.after(d, r.policy, r.how) } else { .None }
+    Outcome { stdout: done.stdout, stderr: done.stderr, exit_code: done.exit_code, trouble: done.trouble, sandbox: backend.word(), denied, escalation }
+}
+
+/// With messages in English, which [[sandbox_core.find_denial]] looks for.
+priv fn minimal_env(ours: std.sys.EnvMap) -> std.sys.EnvMap {
+    let env = sandbox_core.minimal_env(ours, std.os.target())
+    if std.os.target() is .Windows { env } else { with(env, "LC_MESSAGES", "C") }
+}
+
+/// Points programs to a folder for temporary files that they can write to, and where macOS lets them use sockets.
+priv fn with_temp(env: std.sys.EnvMap, plan: sandbox_core.Plan) -> std.sys.EnvMap needs { std.sys.Fs } {
+    let own = ""
+    for w in plan.writable { if w.is_ours && !w.guards_below && !w.is_file { own = w.path.clone() } }
+    if own == "" { return env.clone() }
+    let out = env.clone()
+    for name in ["TMPDIR", "TMP", "TEMP"] {
+        let now = env.get(name) ?? ""
+        if now.trim() == "" && name != "TMPDIR" { continue }
+        if now.trim() != "" && is_in_ours(config.canonicalize(now), plan) { continue }
+        out = with(out, name, own)
+    }
+    out
+}
+
+priv fn is_in_ours(path: str, plan: sandbox_core.Plan) -> bool { plan.writable.any({ w => w.is_ours && !w.is_file && is_in(path, w.path) }) }
+
+priv fn finish_env(env: std.sys.EnvMap, extra: [(str, str)], marks: [(str, str)]) -> std.sys.EnvMap {
+    let out = env.clone()
+    for (name, value) in extra { out = with(out, name, value) }
+    for (name, value) in marks { out = with(out, name, value) }
+    out.unset(sandbox_core.PARENT_MANAGED)
+}
+
+/// Leaves out a name that no environment can have.
+priv fn with(env: std.sys.EnvMap, name: str, value: str) -> std.sys.EnvMap { env.clone().set(name, value) catch { std.Malformed { .. } => env.clone() } }

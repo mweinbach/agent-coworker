@@ -1,0 +1,157 @@
+/// Starts a program and waits for it, without a sandbox of its own.
+namespace sandbox
+
+priv struct Start {
+    file: str,
+    args: Vec<str>,
+    /// Goes to its standard input, which then ends.
+    input: Vec<u8> = [],
+    cwd: str,
+    env: std.sys.EnvMap,
+    /// 0 is no limit.
+    timeout_ns: u64,
+    /// For its output and its errors each, in bytes.
+    most_output: u64,
+}
+
+/// Why a command didn't run to its end.
+@derive(Copy, Eq, Show)
+pub enum Trouble {
+    /// It may not run without a sandbox.
+    Refused,
+    /// The sandbox couldn't be set up.
+    NoSandbox,
+    TimedOut,
+    /// The user stopped it.
+    Stopped,
+    TooMuchOutput,
+}
+
+/// Its name in results of tools.
+pub fn Trouble.code(t: Trouble) -> str {
+    match t {
+        .Refused => "SANDBOX_REQUIRED",
+        .NoSandbox => "SANDBOX_BACKEND_FAILED",
+        .TimedOut => "TIMEOUT",
+        .Stopped => "ABORT_ERR",
+        .TooMuchOutput => "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+    }
+}
+
+priv struct Done { stdout: str, stderr: str, exit_code: i32, trouble: Option<Trouble> = .None }
+
+/// What it prints on one of its two ways out.
+priv struct Heard { bytes: std.bytes.Bytes, is_open: bool = true, is_over: bool = false }
+
+/// How long we wait before we look whether the user has stopped it.
+priv const LOOK_NS: u64 = 20_000_000
+
+/// Ends when the program has ended and nothing that it started can print anymore. Then what it left running goes on. If
+/// we have to stop it, all of that ends too.
+priv fn execute(s: Start) -> Done needs { std.sys.Process, std.sys.Clock } {
+    if std.tasks.scope_cancelled() { return Done { stdout: "", stderr: "", exit_code: STOPPED, trouble: .Some(.Stopped) } }
+    let env: Vec<str> = []
+    for e in s.env.entries_bytes() { env.push("${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}") }
+    let command = std.sys.Command {
+        program: s.file.clone(), args: s.args.clone(), cwd: s.cwd.clone(), env: .Some(env), stdout: .Capture, stderr: .Capture, timeout_ns: 0,
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: if s.input.is_empty() { .Null } else { .Pipe }, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(command, options) catch { e => return could_not_start(s.file, e) }
+    // If it doesn't read this, its exit code and errors say why.
+    if !s.input.is_empty() { child.write_all(s.input) ?? () }
+    child.close_stdin()
+    let (out, errors) = (Heard { bytes: std.bytes.Bytes.new() }, Heard { bytes: std.bytes.Bytes.new() })
+    let exit: Option<std.sys.Exit> = .None
+    let began = std.sys.Clock.now()
+    let trouble: Option<Trouble> = .None
+    while exit.is_none() || out.is_open || errors.is_open {
+        let spent = std.sys.Clock.now() - began
+        trouble = if std.tasks.scope_cancelled() { .Some(.Stopped) } else if s.timeout_ns > 0 && spent >= s.timeout_ns { .Some(.TimedOut) } else { .None }
+        if trouble.is_some() { break }
+        let pause = if s.timeout_ns > 0 { std.num.min(LOOK_NS, s.timeout_ns - spent) } else { LOOK_NS }
+        if exit.is_none() {
+            exit = child.wait_within(pause) catch { std.sys.IoError { .. } => .Some(.Unknown) }
+            pause = 0
+        }
+        if out.is_open { hear(mut child, mut out, false, pause, s.most_output) }
+        if errors.is_open { hear(mut child, mut errors, true, if out.is_open { 0 } else { pause }, s.most_output) }
+        if out.is_over || errors.is_over {
+            trouble = .Some(.TooMuchOutput)
+            break
+        }
+    }
+    let capped = out.is_over || errors.is_over
+    let done = Done { stdout: text_of(out.bytes, capped), stderr: text_of(errors.bytes, capped), exit_code: 1, trouble }
+    let .Some(why) = trouble else {
+        child.close_exit() ?? std.sys.Exit.Unknown
+        done.exit_code = code_of(exit)
+        return done
+    }
+    child.abort()
+    if why is .TimedOut {
+        done.exit_code = TIMED_OUT
+        if done.stderr == "" { done.stderr = "Command timed out" }
+    }
+    if why is .Stopped { done.exit_code = STOPPED }
+    done
+}
+
+/// The codes that shells use.
+priv const TIMED_OUT: i32 = 124
+priv const NOT_EXECUTABLE: i32 = 126
+priv const NOT_FOUND: i32 = 127
+priv const STOPPED: i32 = 130
+
+priv fn could_not_start(file: str, e: std.sys.IoError) -> Done {
+    let code = if e.kind is .NotFound { NOT_FOUND } else if e.kind is .Denied { NOT_EXECUTABLE } else { 1 }
+    Done { stdout: "", stderr: "Failed to start ${file}: ${std.text.show(e)}", exit_code: code }
+}
+
+priv fn code_of(exit: Option<std.sys.Exit>) -> i32 {
+    match exit {
+        .Some(.Code { code }) => code.to_i32(),
+        .Some(.Signal { number }) => 128 + number.to_i32(),
+        _ => 1,
+    }
+}
+
+/// Takes what is there. Waits up to `pause` for the first of it.
+priv fn hear(mut child: std.sys.IoChild, mut h: Heard, is_errors: bool, pause: u64, most: u64) {
+    let wait = pause
+    while h.bytes.len() <= most {
+        let got = if is_errors { try child.read_stderr_within(mut h.bytes, wait) } else { try child.read_stdout_within(mut h.bytes, wait) }
+        match got {
+            .Ok(0) => {
+                h.is_open = false
+                return
+            }
+            .Ok(_) => wait = 0
+            .Err(e) => {
+                if !(e.kind is .TimedOut) && !e.kind.is_interrupted() { h.is_open = false }
+                return
+            }
+        }
+    }
+    h.is_over = true
+    let kept = std.bytes.Bytes.new()
+    kept.push_bytes(h.bytes.view_of()[0..most])
+    h.bytes = kept
+}
+
+/// If the output is cut off, without the first part of a character that was cut in two.
+priv fn text_of(bytes: std.bytes.Bytes, capped: bool) -> str {
+    let all = bytes.view_of()
+    if !capped { return std.text.from_utf8_lossy(all) }
+    let start = all.len()
+    while start > 0 && all.len() - start < 4 {
+        start -= 1
+        let b = all[start]
+        if b & 0b1100_0000 == 0b1000_0000 { continue }
+        let needs: u64 = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else if b >= 0xc0 { 2 } else { 1 }
+        if all.len() - start < needs { return std.text.from_utf8_lossy(all[0..start]) }
+        break
+    }
+    std.text.from_utf8_lossy(all)
+}

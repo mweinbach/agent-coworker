@@ -1,0 +1,40 @@
+/// A made-up home folder with a workspace, for the tests.
+namespace sandbox
+
+/// Not in `/tmp`, which commands may write to.
+struct World { dir: str, home: str, ws: str, outside: str }
+
+fn World.new() -> World needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let dir = "${config.canonicalize("/var/tmp")}/cowork-test-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+    let w = World { home: "${dir}/home", ws: "${dir}/ws", outside: "${dir}/outside", dir }
+    for path in [w.home.clone(), w.ws.clone(), w.outside.clone(), "${w.home}/.ssh", "${w.ws}/src", "${w.ws}/.git/hooks", "${w.ws}/.cowork", "${w.ws}/pack/lib/.git/hooks"] {
+        std.sys.Fs.make_dir_all(path)?
+    }
+    std.sys.write_text("${w.home}/.ssh/id", "secret")?
+    w
+}
+
+fn World.clean_up(w: World) needs { std.sys.Fs } { std.sys.Fs.remove_tree(w.dir) ?? () }
+
+fn World.scope(w: World) -> Scope { Scope { settings: config.Sandbox { network: false }, cwd: w.ws.clone() } }
+
+fn World.request(w: World, scope: Scope, script: str) -> Request needs { std.sys.Fs, std.sys.Env } fails { std.Malformed } {
+    let env = std.sys.Env.snapshot().set("HOME", w.home)?.unset(config.HOME_OVERRIDE_ENV)
+    Request {
+        command: sandbox_core.Command { file: "/bin/sh", args: ["-c", script.clone()] }, policy: scope.policy(), how: scope.strictness(), cwd: w.ws.clone(),
+        hide: credential_paths(env, w.ws, .None), env, timeout_ns: 30_000_000_000,
+    }
+}
+
+fn World.sh(w: World, scope: Scope, script: str) -> Outcome
+    needs { SandboxState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.Malformed } { run(w.request(scope, script)?, false) }
+
+/// Only Linux may lack one. CI says when it may not.
+priv fn has_no_sandbox() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let none = find_backend(std.sys.Env.snapshot()) is .Missing { .. }
+    let must = !(std.os.target() is .Windows) && std.sys.Env.var("COWORK_TEST_NEEDS_SANDBOX") is .Some(_)
+    assert !(none && must)
+    none
+}
+
+priv fn on_macos() -> bool { std.os.target() is .MacOs }

@@ -1,0 +1,73 @@
+/// Finds out what this computer can hold commands back with.
+namespace sandbox
+
+/// Only folders that belong to the system. A workspace could put its own `bwrap` in `PATH`.
+priv const BWRAP_DIRS: [str; 6] = ["/usr/bin", "/bin", "/usr/local/bin", "/usr/sbin", "/sbin", "/run/current-system/sw/bin"]
+
+/// For a `bwrap` that is somewhere else.
+pub const BWRAP_PATH: str = "COWORK_BWRAP_PATH"
+
+priv const TRY_NS: u64 = 5_000_000_000
+
+priv fn find_backend(env: std.sys.EnvMap) -> sandbox_core.Backend needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match std.os.target() {
+        .MacOs => if is_apples(sandbox_core.SANDBOX_EXEC) { .Seatbelt } else {
+            .Missing { warning: "macOS sandbox-exec not found at /usr/bin/sandbox-exec — commands run unsandboxed." }
+        }
+        .Linux => {
+            let .Some(program) = find_bwrap(env) else {
+                return .Missing { warning: "bubblewrap (bwrap) not installed — commands run unsandboxed. Install bubblewrap (e.g. apt install bubblewrap) to enable sandboxing." }
+            }
+            if bwrap_works(program) { return .Bubblewrap { program } }
+            .Missing { warning: "bubblewrap (bwrap) is installed but unusable here (unprivileged user namespaces are likely disabled by kernel.apparmor_restrict_unprivileged_userns or similar) — commands run unsandboxed." }
+        }
+        // Microsoft's sandbox is a Rust crate, so it needs a small program of its own that we don't have yet.
+        .Windows => .Missing { warning: "Windows ProcessContainer (MXC/PSEC) sandbox is unavailable — commands run unsandboxed." }
+        _ => .Missing { warning: "No OS sandbox backend for platform \"${config.host_platform()}\" — commands run unsandboxed." }
+    }
+}
+
+/// Whether it's the program of that name that Apple signed.
+priv fn is_apples(program: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let st = std.sys.Fs.lstat(program) catch { std.sys.IoError { .. } => return false }
+    if !(st.kind is .File) || !is_executable(st) || st.mode & 0o022 != 0 { return false }
+    if config.canonicalize(program) != program { return false }
+    succeeds("/usr/bin/codesign", ["--verify", "--strict", "-R=identifier \"com.apple.sandbox-exec\" and anchor apple", program.clone()])
+}
+
+priv fn is_executable(st: std.sys.Stat) -> bool { st.mode & 0o111 != 0 }
+
+priv fn is_program(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(config.canonicalize(path)) catch { std.sys.IoError { .. } => return false }
+    st.kind is .File && is_executable(st)
+}
+
+/// A path in [[BWRAP_PATH]] that is of no use doesn't hide the system's own.
+priv fn find_bwrap(env: std.sys.EnvMap) -> Option<str> needs { std.sys.Fs } {
+    if env.get(BWRAP_PATH) is .Some(raw) {
+        let path = raw.trim()
+        if path.starts_with("/") && is_program(path) { return .Some(path) }
+    }
+    for dir in BWRAP_DIRS {
+        let path = config.join(dir, "bwrap")
+        if is_program(path) { return .Some(path) }
+    }
+    .None
+}
+
+/// Many systems don't let a user make the separate view of the system that it needs. Only trying tells.
+priv fn bwrap_works(program: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    for nothing in ["/usr/bin/true", "/bin/true", "/run/current-system/sw/bin/true"] {
+        if !is_program(nothing) { continue }
+        return succeeds(program, [
+            "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-net",
+            "--die-with-parent", "--", nothing.clone(),
+        ])
+    }
+    false
+}
+
+priv fn succeeds(program: str, args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let done = execute(Start { file: program.clone(), args: args.clone(), cwd: "/", env: std.sys.EnvMap.empty(), timeout_ns: TRY_NS, most_output: 64 * 1024 })
+    done.trouble.is_none() && done.exit_code == 0
+}

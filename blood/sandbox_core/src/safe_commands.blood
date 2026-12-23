@@ -1,0 +1,163 @@
+/// The commands that need no approval: they only read, and their options can't make them write or start anything.
+namespace sandbox_core
+
+priv const SAFE: [str; 35] = [
+    "ls", "pwd", "echo", "cat", "head", "tail", "wc", "file", "stat", "which", "whereis", "type", "uname", "whoami", "id", "date", "cal", "df", "du", "free",
+    "uptime", "env", "printenv", "find", "fd", "rg", "grep", "ag", "tree", "jq", "yq", "sort", "uniq", "cut", "tr",
+]
+priv const ALSO_SAFE: [str; 2] = ["diff", "comm"]
+
+priv const SAFE_ON_WINDOWS: [str; 31] = [
+    "ls", "dir", "pwd", "echo", "cat", "type", "whoami", "hostname", "ver", "get-childitem", "gci", "get-location", "gl", "get-content", "gc", "get-item", "gi",
+    "get-itemproperty", "gp", "test-path", "resolve-path", "select-string", "sls", "measure-object", "measure", "where.exe", "get-command", "gcm", "get-date",
+    "get-process", "gps",
+]
+priv const TOOLS_ON_WINDOWS: [str; 3] = ["rg", "fd", "jq"]
+
+/// Options that write a file or start a program.
+priv struct Unsafe {
+    command: str,
+    /// Also if cut short or with `=value`.
+    long: Vec<str> = [],
+    /// Letters, also among others as in `-xf`.
+    short: str = "",
+}
+
+priv fn unsafe_options() -> Vec<Unsafe> {
+    [
+        Unsafe { command: "fd", long: ["--exec", "--exec-batch"], short: "xX" },
+        Unsafe { command: "rg", long: ["--pre", "--pre-glob", "--hostname-bin"] },
+        Unsafe { command: "ag", long: ["--pager"] },
+        Unsafe { command: "sort", long: ["--output", "--compress-program"], short: "o" },
+        Unsafe { command: "tree", short: "o" },
+        Unsafe { command: "yq", long: ["--inplace", "--split-exp", "--security-enable-system-operator"], short: "is" },
+        Unsafe { command: "file", long: ["--compile"], short: "C" },
+        Unsafe { command: "date", long: ["--set"], short: "s" },
+    ]
+}
+
+priv const FIND_ACTIONS: [str; 9] = ["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"]
+
+/// Letters that make more of a line than one plain command.
+priv const NOT_PLAIN: [str; 9] = ["|", ">", ";", "&", "\n", "\r", "\0", "`", "<("]
+
+priv fn is_safe(text: str, os: std.os.Os) -> bool {
+    for mark in NOT_PLAIN { if text.contains(mark) { return false } }
+    if text.contains("$$(") || text.contains("=(") || (os is .Windows && text.contains("(")) || !has_plain_variables(text) { return false }
+    let commands = split_command(text, os)
+    if commands.len() != 1 || commands[0].after != "" { return false }
+    let words = commands[0].words.clone()
+    if words.is_empty() { return false }
+    let first = words[0].clone()
+    // An assignment can change what the command does, and a path which one it is.
+    if is_assignment(first) || first.contains("/") || first.contains(r"\") { return false }
+    let args = words.slice(1, words.len())
+    let name = std.text.ascii_lower_str(first)
+    if name == "git" { return is_safe_git(args) }
+    if config_core.one_of(name, ["node", "python", "python3", "bun", "npm"]) { return is_safe_runtime(name, args) }
+    let known = if os is .Windows { config_core.one_of(name, SAFE_ON_WINDOWS) || config_core.one_of(name, TOOLS_ON_WINDOWS) } else {
+        config_core.one_of(first, SAFE) || config_core.one_of(first, ALSO_SAFE)
+    }
+    known && has_safe_options(name, args)
+}
+
+/// Whether `$$` only comes before plain names. Bash and zsh can run code in others, such as `$${x@P}` and `$${(e)x}`.
+priv fn has_plain_variables(text: str) -> bool {
+    let from: u64 = 0
+    while (try text.find_from("$${", from)) is .Ok(at) {
+        let end = at + 2
+        while end < text.len() && is_name_byte(text.byte(end)) { end += 1 }
+        if end == at + 2 || end == text.len() || text.byte(end) != '}' { return false }
+        from = end
+    }
+    true
+}
+
+priv fn is_name_byte(c: u8) -> bool { c == '_' || (c >= '0' && c <= '9') || std.text.is_ascii_lower(c) || std.text.is_ascii_upper(c) }
+
+priv fn is_safe_runtime(name: str, args: Vec<str>) -> bool {
+    if args.is_empty() { return false }
+    let first = std.text.ascii_lower_str(args[0])
+    if name == "npm" { return first == "list" || first == "ls" }
+    if args.len() == 1 && first == "--version" { return true }
+    name == "bun" && args.len() >= 2 && first == "pm" && std.text.ascii_lower_str(args[1]) == "ls"
+}
+
+priv fn has_safe_options(name: str, args: Vec<str>) -> bool {
+    // With arguments it runs a program.
+    if name == "env" { return args.is_empty() }
+    if name == "find" { return !args.any { a => config_core.one_of(std.text.ascii_lower_str(a), FIND_ACTIONS) } }
+    // The second file is written.
+    if name == "uniq" { return args.filter({ a => !a.starts_with("-") || a == "-" }).len() < 2 }
+    for u in unsafe_options() {
+        if u.command != name { continue }
+        for a in args { if is_long_of(a, u.long) || has_letter(a, u.short) { return false } }
+    }
+    true
+}
+
+/// Whether `arg` is one of `options`, or one that is cut short, which most programs take too.
+priv fn is_long_of(arg: str, options: [str]) -> bool {
+    if !arg.starts_with("--") || arg == "--" { return false }
+    let end = arg.find("=") ?? arg.len()
+    let name = std.text.ascii_lower_str(arg[0..end].clone())
+    for o in options { if o.starts_with(name) { return true } }
+    false
+}
+
+priv fn has_letter(arg: str, letters: str) -> bool {
+    if !arg.starts_with("-") || arg.starts_with("--") { return false }
+    let end = arg.find("=") ?? arg.len()
+    for i in 1..end { if letters.contains(std.text.from_scalar(arg.byte(i).to_u32())) { return true } }
+    false
+}
+
+priv const BRANCH_FLAGS: [str; 17] = [
+    "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--show-current", "--color", "--no-color", "--abbrev", "--no-abbrev", "--column", "--no-column",
+    "-i", "--ignore-case", "--merged",
+]
+priv const TAG_FLAGS: [str; 6] = ["-n", "--merged", "--color", "--no-color", "-i", "--ignore-case"]
+/// With `=value`.
+priv const LIST_VALUES: [str; 8] = ["--sort", "--format", "--color", "--contains", "--no-contains", "--points-at", "--merged", "--no-merged"]
+/// Take the next word if there is no `=`.
+priv const LIST_VALUES_APART: [str; 5] = ["--contains", "--no-contains", "--points-at", "--sort", "--format"]
+
+priv fn is_safe_git(all: Vec<str>) -> bool {
+    if all.is_empty() { return false }
+    let args = all.slice(1, all.len())
+    match std.text.ascii_lower_str(all[0]) {
+        "status" | "log" | "diff" | "show" | "rev-parse" => !args.any { a => std.text.ascii_lower_str(a) == "-o" || is_long_of(a, ["--output", "--ext-diff"]) }
+        "branch" => only_lists(args, BRANCH_FLAGS)
+        "tag" => only_lists(args, TAG_FLAGS)
+        "remote" => args.is_empty() || config_core.one_of(std.text.ascii_lower_str(args[0]), ["-v", "--verbose", "show", "get-url"])
+        _ => false
+    }
+}
+
+/// A name on its own makes a new branch or tag. After `--list` it's a pattern.
+priv fn only_lists(args: Vec<str>, flags: [str]) -> bool {
+    let lists = false
+    let value = false
+    for a in args {
+        if value {
+            value = false
+            continue
+        }
+        let low = std.text.ascii_lower_str(a)
+        if low == "-l" || low == "--list" {
+            lists = true
+        } else if config_core.one_of(low, LIST_VALUES_APART) {
+            value = true
+        } else if low == "--no-merged" || config_core.one_of(low, flags) || is_line_count(low, flags) || LIST_VALUES.any({ v => low.starts_with(v.concat("=")) }) || low.starts_with("--abbrev=") {
+            continue
+        } else if a.starts_with("-") || !lists { return false }
+    }
+    true
+}
+
+/// `-n3` of `git tag`.
+priv fn is_line_count(arg: str, flags: [str]) -> bool {
+    if !config_core.one_of("-n", flags) || !arg.starts_with("-n") { return false }
+    for i in 2..arg.len() { if arg.byte(i) < '0' || arg.byte(i) > '9' { return false } }
+    true
+}

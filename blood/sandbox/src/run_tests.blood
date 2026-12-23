@@ -1,0 +1,175 @@
+/// How commands end, and what they print until then.
+namespace sandbox
+
+priv fn free(w: World, script: str) -> Request needs { std.sys.Fs, std.sys.Env } fails { std.Malformed } {
+    w.request(Scope { settings: config.Sandbox { mode: .DangerFullAccess }, cwd: w.ws.clone() }, script)?
+}
+
+/// Whether the process that `file` names is gone soon.
+priv fn is_gone(file: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let pid = std.sys.Fs.read_text(file)?.trim()
+    for _ in 0..250 {
+        // Linux keeps a process that nobody waited for as a `Z`.
+        let r = execute(Start { file: "/bin/sh", args: ["-c", "ps -o stat= -p ${pid} | grep -v Z"], cwd: "/", env: std.sys.EnvMap.empty(), timeout_ns: 0, most_output: 100 })
+        if r.stdout == "" { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+test "output, errors and exit codes" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let w = World.new()?
+        defer w.clean_up()
+        provide { KeptSandboxState(std.sys.Env.snapshot()) } {
+            let r = run(free(w, "echo out; echo err >&2; pwd; exit 3")?, false)
+            assert r.stdout == "out\n${w.ws}\n" && r.stderr == "err\n" && r.exit_code == 3
+            assert r.trouble is .None && r.unsandboxed && r.sandbox == "none" && r.denied is .None
+            assert run(free(w, "kill -9 $$$$")?, false).exit_code == 137
+            let much = run(free(w, "head -c 3000000 /dev/zero >&2; head -c 3000000 /dev/zero")?, false)
+            assert much.stdout.len() == 3_000_000 && much.stderr.len() == 3_000_000 && much.exit_code == 0
+            let missing = free(w, "")?
+            missing.command.file = "/no/such/program"
+            assert run(missing, false).exit_code == 127
+            missing.command.file = "${w.home}/.ssh/id"
+            assert run(missing, false).exit_code == 126
+        }
+    }
+}
+
+test "a time limit ends all that a command started" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let w = World.new()?
+        defer w.clean_up()
+        provide { KeptSandboxState(std.sys.Env.snapshot()) } {
+            // The shell itself is done at once.
+            let r = free(w, "sleep 60 & echo $$! >pid; echo hi")?
+            r.timeout_ns = 300_000_000
+            let began = std.sys.Clock.now()
+            let out = run(r, false)
+            assert out.exit_code == 124 && out.trouble == .Some(.TimedOut) && out.stdout == "hi\n" && out.stderr == "Command timed out"
+            assert std.sys.Clock.now() - began < 5_000_000_000 && is_gone("${w.ws}/pid")?
+        }
+    }
+}
+
+test "what a command leaves running goes on" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let w = World.new()?
+        defer w.clean_up()
+        provide { KeptSandboxState(std.sys.Env.snapshot()) } {
+            let began = std.sys.Clock.now()
+            let out = run(free(w, "(sleep 0.3; echo later >late) >/dev/null 2>&1 & echo hi")?, false)
+            assert out.stdout == "hi\n" && out.exit_code == 0 && std.sys.Clock.now() - began < 280_000_000
+            for _ in 0..200 {
+                if std.sys.Fs.exists("${w.ws}/late")? { break }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            assert std.sys.Fs.exists("${w.ws}/late")?
+        }
+    }
+}
+
+test "too much output" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let w = World.new()?
+        defer w.clean_up()
+        provide { KeptSandboxState(std.sys.Env.snapshot()) } {
+            let r = free(w, "sleep 60 >/dev/null 2>&1 & echo $$! >pid; printf 0123456789A")?
+            r.most_output = 10
+            let out = run(r, false)
+            assert out.stdout == "0123456789" && out.exit_code == 1 && out.trouble == .Some(.TooMuchOutput) && is_gone("${w.ws}/pid")?
+            let cut = free(w, "echo fine; printf 'a€€' >&2")?
+            cut.most_output = 6
+            let half = run(cut, false)
+            assert half.stderr == "a€" && half.stdout == "fine\n"
+            let endless = free(w, "yes")?
+            endless.most_output = 100_000
+            assert run(endless, false).stdout.len() == 100_000
+        }
+    }
+}
+
+/// Leaves the command a moment for what it prints.
+priv fn stop_when_there(file: str, all: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    for _ in 0..500 {
+        if (try std.sys.Fs.lstat(file)) is .Ok(st) && st.len > 0 { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.sys.Clock.sleep(std.time.millis(100))
+    all.cancel()
+}
+
+test "the user stops a command" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let w = World.new()?
+        defer w.clean_up()
+        provide { KeptSandboxState(std.sys.Env.snapshot()) } {
+            let r = free(w, "sleep 60 & echo $$! >pid; echo hi; wait")?
+            let out = scope {
+                let all = std.tasks.scope_token()
+                let user = fork { stop_when_there("${w.ws}/pid", all) }
+                let out = run(r, false)
+                user.join_ok()
+                out
+            }
+            assert out.exit_code == 130 && out.trouble == .Some(.Stopped) && out.stdout == "hi\n" && is_gone("${w.ws}/pid")?
+            scope {
+                std.tasks.scope_token().cancel()
+                let none = run(free(w, "echo x >made")?, false)
+                assert none.trouble == .Some(.Stopped) && none.exit_code == 130
+            }
+            assert !std.sys.Fs.exists("${w.ws}/made")?
+        }
+    }
+}
+
+test "the environment of a command" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let w = World.new()?
+        defer w.clean_up()
+        provide { KeptSandboxState(std.sys.Env.snapshot()) } {
+            let show = "echo \"$${OPENAI_API_KEY-none} $${LC_MESSAGES-none} $${MINE-none} $${COWORK_DESKTOP_PARENT_MANAGED-none} $${COWORK_SANDBOX-none}\""
+            let r = free(w, show)?
+            r.env = r.env.set("OPENAI_API_KEY", "key")?.set("COWORK_DESKTOP_PARENT_MANAGED", "1")?
+            r.extra_env = [("MINE", "yes"), ("COWORK_DESKTOP_PARENT_MANAGED", "1")]
+            assert run(r, false).stdout == "none C yes none none\n"
+            r.how.yolo = true
+            r.env = r.env.unset("LC_MESSAGES")
+            assert run(r, false).stdout == "key none yes none none\n"
+        }
+    }
+}
+
+priv layer NoSandbox: SandboxState {
+    fn backend() -> sandbox_core.Backend { .Missing { warning: "no sandbox here" } }
+    fn protected_in(_root: str) -> Vec<str> { [] }
+    fn forget_protected() {}
+    fn temp_dir(_rights: str) -> Option<str> { .None }
+    fn hold(_path: str, _kind: sandbox_core.RootKind) -> bool { false }
+    fn let_go(_path: str) {}
+}
+
+test "a computer without a sandbox" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, NoSandbox } {
+        let w = World.new()?
+        defer w.clean_up()
+        let r = w.request(w.scope(), "echo hi")?
+        assert check(r.policy, r.how) == .AskFirst { warning: "no sandbox here" }
+        let no = run(r, false)
+        assert no.stderr == "Refusing to run: no sandbox here (declined)." && no.trouble == .Some(.Refused) && no.warning == .Some("no sandbox here")
+        let yes = run(r, true)
+        assert yes.stdout == "hi\n" && yes.unsandboxed && yes.warning == .Some("no sandbox here")
+        // Here the user can't say yes.
+        let looks = w.scope()
+        looks.only_looks = true
+        assert run(w.request(looks, "echo hi")?, true).trouble == .Some(.Refused)
+    }
+}

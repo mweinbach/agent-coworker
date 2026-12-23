@@ -3,7 +3,12 @@ namespace interop
 
 /// The cases under `name` in a provider format's `file`. There must be some.
 pub fn cases(file: str, name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
-    let here = "../crates/cowork-providers/tests/fixtures/interop/${file}.json"
+    cases_of("cowork-providers", file, name)?
+}
+
+/// The same for the tests of another `crate`.
+pub fn cases_of(crate: str, file: str, name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let here = "../crates/${crate}/tests/fixtures/interop/${file}.json"
     let path = if std.sys.Fs.exists(here)? { here } else { "../${here}" }
     let out = loose.items_of(std.json.Value.parse(std.sys.Fs.read_text(path)?)?.get(name)?)
     assert out.len() > 0

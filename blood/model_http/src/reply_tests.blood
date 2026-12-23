@@ -1,0 +1,87 @@
+/// Plain requests, against a server on this computer.
+namespace model_http
+
+/// What `ask` gets from a server that does what `plays` say, one connection each, and what the server saw. In its URL `PORT` is the
+/// server's port.
+priv fn fetched(plays: Vec<Play>, ask: Ask, most: u64) -> (Result<Fetched, inference.CallError>, Vec<str>)
+    needs { AppleTlsSys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let there = ask.clone()
+    there.url = ask.url.replace("PORT", "${port}")
+    scope {
+        let server = fork { serve(listener, plays) }
+        let got: Result<Fetched, inference.CallError> = .Err(inference.CallError.aborted())
+        provide { BloodTls, KeptConnections } { got = try fetch(there, most) }
+        (got, server.join_ok())
+    }
+}
+
+priv fn at(path: str) -> Ask { Ask { url: "http://127.0.0.1:PORT${path}", headers_timeout_ms: 5_000 } }
+
+priv fn moved(status: str, to: str) -> Play { Play { pieces: ["HTTP/1.1 ${status} Moved\r\nLocation: ${to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"] } }
+
+priv const DONE: str = "HTTP/1.1 200 OK\r\nX-Id: 7\r\nContent-Length: 2\r\n\r\nok"
+
+test "a GET and what answers it" {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let (got, seen) = fetched(once(DONE), at("/models"), 2)?
+        let .Ok(f) = got else { fail std.Malformed { at: 0 } }
+        assert f.is_ok() && f.body == std.bytes.of_str("ok") && f.headers.lookup("x-id") == .Some("7")
+        assert seen[0].starts_with("GET /models HTTP/1.1\r\n") && seen[0].contains("Accept: */*\r\n") && seen[0].ends_with("\r\n\r\n")
+    }
+}
+
+test "bytes that aren't text arrive as they are" {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let ask = at("/")
+        ask.method = .Put
+        ask.body = std.bytes.of_str("a\r\n\r\nb")
+        let (_, seen) = fetched(once(DONE), ask, 2)?
+        assert seen[0].starts_with("PUT / ") && seen[0].contains("Content-Length: 6\r\n") && seen[0].ends_with("\r\n\r\na\r\n\r\nb")
+        let (got, _) = fetched([Play { pieces: ["HTTP/1.1 404 Not Found\r\nContent-Length: 28\r\n\r\n", "{\"error\":{\"message\":\"gone\"}}"] }], at("/"), 100)?
+        let .Ok(f) = got else { fail std.Malformed { at: 0 } }
+        assert f.status == 404 && !f.is_ok()
+        assert f.failure().status == .Some(404)
+    }
+}
+
+test "a body that is too long" {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let (got, _) = fetched(once(DONE), at("/"), 1)?
+        assert got is .Err(_)
+    }
+}
+
+test "a body that stops coming runs out of time" {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let ask = at("/")
+        ask.headers_timeout_ms = 200
+        let (got, _) = fetched([Play { pieces: ["HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nab"], hold_ms: 600 }], ask, 100)?
+        let .Err(e) = got else { fail std.Malformed { at: 0 } }
+        assert e.message.contains("200")
+    }
+}
+
+test "redirects of a GET, and of one that won't be followed" {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let (got, seen) = fetched([moved("302", "/b"), Play { pieces: [DONE] }], at("/a"), 9)?
+        assert got is .Ok(_) && seen[1].starts_with("GET /b ")
+        let stays = at("/a")
+        stays.follows = false
+        let post = at("/a")
+        post.method = .Post
+        for (ask, to) in [(stays, "/b"), (post, "/b"), (at("/a"), "http://localhost/b")] {
+            let (still, _) = fetched([moved("302", to)], ask, 9)?
+            let .Ok(f) = still else { fail std.Malformed { at: 0 } }
+            assert f.status == 302
+        }
+    }
+}
+
+test "a request without TLS to another computer needs plain_http" {
+    assert (try checked_url("http://169.254.169.254/latest", false)).is_err()
+    assert (try checked_url("http://169.254.169.254/latest", true)).is_ok()
+    assert (try checked_url("ftp://169.254.169.254/latest", true)).is_err()
+}

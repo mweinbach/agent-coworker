@@ -14,48 +14,34 @@ pub struct Post {
 }
 
 pub linear struct EventStream {
-    priv answer: Answer,
+    priv reply: Reply,
     priv parser: EventParser,
-    priv deadline: Deadline,
 }
-
-priv const MOST_REDIRECTS: u64 = 10
-
-/// The most we read of an answer that isn't a stream of events.
-priv const MOST_ERROR_BYTES: u64 = 64 * 1024
 
 /// Sends the request and waits until the answer begins. Fails if that is anything but a stream of events.
 pub fn EventStream.open(post: Post) -> EventStream
     needs { Tls, Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
-    let url = check_endpoint(post.url)?
-    let deadline = Deadline.after(post.headers_timeout_ms)
-    for _ in 0..MOST_REDIRECTS + 1 {
-        let answer = send(url, post, deadline)?
-        if answer.status is 307 | 308 {
-            if redirect_target(url, answer.headers.lookup("location") ?? "") is .Some(next) {
-                answer.close()
-                url = next
-                continue
-            }
-        }
-        let ok = answer.status >= 200 && answer.status < 300
-        let content_type = answer.headers.lookup("content-type")
-        if ok && is_event_stream(content_type) { return EventStream { answer, parser: EventParser {}, deadline } }
-        let body = read_start(mut answer)
-        let e = answer_failure(answer.status, answer.headers, body)
-        answer.close()
-        if ok { e.message = "Expected a text/event-stream response but got \"${content_type ?? ""}\": ${e.message}" }
-        fail e
-    }
-    fail refused("The provider redirected the request more than ${MOST_REDIRECTS} times.")
+    let headers: Map<str, str> = Map.new()
+    headers.insert("Accept", "text/event-stream")
+    headers.insert("Content-Type", "application/json")
+    post.headers.for_each { name, value => headers.insert(name.clone(), value.clone()) }
+    let reply = Reply.open(Ask {
+        method: .Post, url: post.url.clone(), headers, body: std.bytes.of_str(post.body), headers_timeout_ms: post.headers_timeout_ms,
+        proxies: post.proxies.clone(),
+    })?
+    let content_type = reply.headers().lookup("content-type")
+    if reply.is_ok() && is_event_stream(content_type) { return EventStream { reply, parser: EventParser {} } }
+    let e = reply.failure()
+    if reply.is_ok() { e.message = "Expected a text/event-stream response but got \"${content_type ?? ""}\": ${e.message}" }
+    reply.close()
+    fail e
 }
 
 /// The next event, or None at the end of the stream.
 pub fn EventStream.next(mut s: EventStream) -> Option<Event> needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
     loop {
         if s.parser.pop() is .Some(event) { return .Some(event) }
-        let piece = s.answer.next(.None) catch { e => {
-            let why = failure_of(e, s.deadline)
+        let piece = s.reply.next(.None) catch { why => {
             if why.kind is .Aborted { fail why }
             fail inference.CallError.network("SSE stream decode error: ${why.message}")
         } }
@@ -66,39 +52,12 @@ pub fn EventStream.next(mut s: EventStream) -> Option<Event> needs { Tls, std.sy
 
 /// The next request to the same server can use the connection again if the stream has ended.
 pub fn EventStream.close(move s: EventStream) needs { Tls, Connections, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let EventStream { answer, .. } = move s
-    answer.close()
-}
-
-priv fn send(url: std.url.Url, post: Post, deadline: Deadline) -> Answer
-    needs { Tls, Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
-    let ask = request(url, post.headers, post.body)?
-    if Connections.take(place_of(url, post.proxies)) is .Some(c) {
-        match (try Answer.await(move c, ask, deadline.at_ns)) {
-            .Ok(answer) => return answer
-            // The server most likely gave up on the connection while the request was on its way. We send it
-            // once more, as the next try would.
-            .Err(Stop.Closed) => {}
-            .Err(e) => fail failure_of(e, deadline)
-        }
-    }
-    let c = Connection.open(url, post.proxies, deadline)?
-    Answer.await(move c, ask, deadline.at_ns) catch { e => fail failure_of(e, deadline) }
+    let EventStream { reply, .. } = move s
+    reply.close()
 }
 
 /// An answer that doesn't say what it is may well be a stream.
 priv fn is_event_stream(content_type: Option<str>) -> bool {
     let .Some(kind) = content_type else { return true }
     std.text.eq_ignore_ascii_case(kind.split(";")[0].trim(), "text/event-stream")
-}
-
-/// The start of the body, or as much of it as arrives.
-priv fn read_start(mut answer: Answer) -> str needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let got: Vec<u8> = []
-    while got.len() < MOST_ERROR_BYTES {
-        let piece = try answer.next(.None)
-        let .Ok(.Some(bytes)) = piece else { break }
-        got.push_bytes(bytes)
-    }
-    std.text.from_utf8_lossy(got[0..std.num.min(got.len(), MOST_ERROR_BYTES)])
 }

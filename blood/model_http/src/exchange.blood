@@ -29,22 +29,21 @@ priv const MOST_PIECE: u64 = 1 << 40
 priv const SETTLE_NS: u64 = 50_000_000
 priv const SETTLE_BYTES: u64 = 64 * 1024
 
-/// The bytes of a POST with JSON.
-fn request(url: std.url.Url, headers: Map<str, str>, body: str) -> std.bytes.Bytes fails { inference.CallError } {
+/// The bytes of a request.
+fn request(url: std.url.Url, method: http.Method, headers: Map<str, str>, body: [u8]) -> std.bytes.Bytes fails { inference.CallError } {
     let all = http.ClientHeaders.new()
-    all.set("Accept", "text/event-stream") ?? ()
-    all.set("Content-Type", "application/json") ?? ()
+    all.set("Accept", "*/*") ?? ()
     headers.for_each { name, value =>
         if http.is_valid_header(name, value) && !config_core.one_of(std.text.ascii_lower_str(name), OURS) { all.set(name, value) ?? () }
     }
     let lines = ""
     for h in all.entries() { lines.push("${h.name}: ${std.text.from_utf8_lossy(h.value)}\r\n") }
     let out = std.bytes.Bytes.new()
-    let head = try { http.format_request_head(.Post, http.parse_url(url.text)?, "text/event-stream", lines, body.len(), true)? } catch {
+    let head = try { http.format_request_head(method, http.parse_url(url.text)?, "*/*", lines, body.len(), true)? } catch {
         http.BadUrl { .. } => fail refused("Invalid provider endpoint URL")
     }
     out.push_str(head)
-    out.push_str(body)
+    out.push_bytes(body)
     out
 }
 
@@ -55,11 +54,11 @@ priv const OURS: [str; 10] = [
 
 /// Sends `ask` over `c` and waits for the head of the answer. Fails with [[Stop.Closed]] if the server ended
 /// the connection without a word.
-fn Answer.await(move c: Connection, ask: std.bytes.Bytes, until: u64) -> Answer needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+fn Answer.await(move c: Connection, ask: std.bytes.Bytes, method: http.Method, until: u64) -> Answer needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
     let got = std.bytes.Bytes.new()
     let head = try {
         c.write(ask, until)?
-        read_head(mut c, mut got, until)?
+        read_head(mut c, mut got, method is .Head, until)?
     } catch { e => {
         c.close()
         fail e
@@ -85,7 +84,7 @@ fn Answer.await(move c: Connection, ask: std.bytes.Bytes, until: u64) -> Answer 
 }
 
 /// Leaves what comes after the head in `got`.
-priv fn read_head(mut c: Connection, mut got: std.bytes.Bytes, until: u64) -> http.ReplyHead needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+priv fn read_head(mut c: Connection, mut got: std.bytes.Bytes, no_body: bool, until: u64) -> http.ReplyHead needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
     let heard = false
     for _ in 0..MOST_INTERIM + 1 {
         let scanned: u64 = 0
@@ -97,7 +96,7 @@ priv fn read_head(mut c: Connection, mut got: std.bytes.Bytes, until: u64) -> ht
                 .Err(e) => fail e
             }
         }
-        let head = http.parse_reply_head(got, false) catch { http.BadReply { .. } => fail .Broken { why: "the answer isn't valid HTTP" } }
+        let head = http.parse_reply_head(got, no_body) catch { http.BadReply { .. } => fail .Broken { why: "the answer isn't valid HTTP" } }
         let after = std.bytes.Bytes.new()
         after.push_bytes(got.view_of()[head.body_start..])
         got = after

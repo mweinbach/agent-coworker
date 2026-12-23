@@ -3,7 +3,7 @@ namespace model_http
 
 /// What the server does with one connection.
 @derive(Eq)
-priv struct Play {
+struct Play {
     /// What it sends, with a pause before each piece.
     pieces: Vec<str> = [],
     pause_ms: i64 = 0,
@@ -11,12 +11,12 @@ priv struct Play {
     hold_ms: i64 = 0,
 }
 
-priv fn once(answer: str) -> Vec<Play> { [Play { pieces: [answer.clone()] }] }
+fn once(answer: str) -> Vec<Play> { [Play { pieces: [answer.clone()] }] }
 
 priv const STREAM_HEAD: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\r\n"
 
 /// Answers one connection for each of `plays` and returns the requests.
-priv fn serve(listener: std.os.Fd, plays: Vec<Play>) -> Vec<str> needs { std.sys.Net, std.tasks.Tasks } {
+fn serve(listener: std.os.Fd, plays: Vec<Play>) -> Vec<str> needs { std.sys.Net, std.tasks.Tasks } {
     let requests: Vec<str> = []
     for play in plays {
         let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return requests }

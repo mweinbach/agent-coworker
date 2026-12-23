@@ -1,0 +1,133 @@
+/// One request, and whatever answers it.
+namespace model_http
+
+pub struct Ask {
+    pub method: http.Method = .Get,
+    pub url: str,
+    /// Ones that HTTP doesn't allow are left out, and so are ones about the connection, such as `Host`.
+    pub headers: Map<str, str> = Map.new(),
+    pub body: Vec<u8> = [],
+    /// How long everything may take until the answer begins.
+    pub headers_timeout_ms: u64,
+    pub proxies: ProxySettings = ProxySettings.none(),
+    /// A redirect to the same server is followed. One to another server never is, because it would get the key.
+    pub follows: bool = true,
+    /// Lets the request go without TLS to a server that isn't on this computer. Only for a URL that no user or
+    /// project can choose, such as the one where Amazon's servers keep their credentials.
+    pub plain_http: bool = false,
+}
+
+/// An answer of any status. The body comes with [[Reply.next]].
+pub linear struct Reply {
+    priv answer: Answer,
+    priv deadline: Deadline,
+}
+
+/// An answer that has all come in.
+pub struct Fetched {
+    pub status: u16,
+    /// The names are in lower case. Of several with the same name we keep the first.
+    pub headers: Map<str, str>,
+    pub body: Vec<u8>,
+}
+
+priv const MOST_REDIRECTS: u64 = 10
+
+/// The most we read of the body of an error.
+priv const MOST_ERROR_BYTES: u64 = 64 * 1024
+
+/// Sends the request and waits until the answer begins. It fails only if none comes.
+pub fn Reply.open(ask: Ask) -> Reply
+    needs { Tls, Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
+    let url = checked_url(ask.url, ask.plain_http)?
+    let deadline = Deadline.after(ask.headers_timeout_ms)
+    for _ in 0..MOST_REDIRECTS + 1 {
+        let answer = send(url, ask, deadline)?
+        if ask.follows && keeps_method(answer.status, ask.method) {
+            if redirect_target(url, answer.headers.lookup("location") ?? "") is .Some(next) {
+                answer.close()
+                url = next
+                continue
+            }
+        }
+        return Reply { answer, deadline }
+    }
+    fail refused("The provider redirected the request more than ${MOST_REDIRECTS} times.")
+}
+
+/// Whether to follow a redirect with this status. The older ones turn a POST into a GET without its body.
+priv fn keeps_method(status: u16, method: http.Method) -> bool { status is 307 | 308 || (status is 301 | 302 | 303 && method is .Get | .Head) }
+
+pub fn Reply.status(r: Reply) -> u16 { r.answer.status }
+
+/// The names are in lower case. Of several with the same name we keep the first.
+pub fn Reply.headers(r: Reply) -> view Map<str, str> from { r } { r.answer.headers }
+
+pub fn Reply.is_ok(r: Reply) -> bool { r.answer.status >= 200 && r.answer.status < 300 }
+
+/// The next part of the body, or None at the end. It waits for as long as it takes, unless there is an `until`,
+/// a time of `std.sys.Clock.now`.
+pub fn Reply.next(mut r: Reply, until: Option<u64>) -> Option<std.bytes.Bytes> needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
+    r.answer.next(until) catch { e => fail failure_of(e, r.deadline) }
+}
+
+/// The error that this answer means, from its status and what its body says.
+pub fn Reply.failure(mut r: Reply) -> inference.CallError needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let body = read_start(mut r.answer)
+    answer_failure(r.answer.status, r.answer.headers, body)
+}
+
+/// The next request to the same server can use the connection again if the body has ended.
+pub fn Reply.close(move r: Reply) needs { Tls, Connections, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Reply { answer, .. } = move r
+    answer.close()
+}
+
+/// Sends the request and reads the whole answer, which may have any status. `ask.headers_timeout_ms` is for all
+/// of it. Fails if the body has more than `most` bytes.
+pub fn fetch(ask: Ask, most: u64) -> Fetched
+    needs { Tls, Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
+    let reply = Reply.open(ask)?
+    defer reply.close()
+    let body: Vec<u8> = []
+    loop {
+        let .Some(piece) = reply.next(.Some(reply.deadline.at_ns))? else { break }
+        if piece.len() > most - body.len() { fail refused("The answer has more than ${most} bytes.") }
+        body.push_bytes(piece)
+    }
+    Fetched { status: reply.status(), headers: reply.answer.headers.clone(), body }
+}
+
+pub fn Fetched.is_ok(f: Fetched) -> bool { f.status >= 200 && f.status < 300 }
+
+/// The error that this answer means, from its status and what its body says.
+pub fn Fetched.failure(f: Fetched) -> inference.CallError {
+    answer_failure(f.status, f.headers, std.text.from_utf8_lossy(f.body.view_of()[0..std.num.min(f.body.len(), MOST_ERROR_BYTES)]))
+}
+
+priv fn send(url: std.url.Url, ask: Ask, deadline: Deadline) -> Answer
+    needs { Tls, Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
+    let bytes = request(url, ask.method, ask.headers, ask.body)?
+    if Connections.take(place_of(url, ask.proxies)) is .Some(c) {
+        match (try Answer.await(move c, bytes, ask.method, deadline.at_ns)) {
+            .Ok(answer) => return answer
+            // The server most likely gave up on the connection while the request was on its way. We send it
+            // once more, as the next try would.
+            .Err(Stop.Closed) => {}
+            .Err(e) => fail failure_of(e, deadline)
+        }
+    }
+    let c = Connection.open(url, ask.proxies, deadline)?
+    Answer.await(move c, bytes, ask.method, deadline.at_ns) catch { e => fail failure_of(e, deadline) }
+}
+
+/// The start of the body, or as much of it as arrives.
+priv fn read_start(mut answer: Answer) -> str needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let got: Vec<u8> = []
+    while got.len() < MOST_ERROR_BYTES {
+        let piece = try answer.next(.None)
+        let .Ok(.Some(bytes)) = piece else { break }
+        got.push_bytes(bytes)
+    }
+    std.text.from_utf8_lossy(got[0..std.num.min(got.len(), MOST_ERROR_BYTES)])
+}

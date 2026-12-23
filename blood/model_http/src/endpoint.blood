@@ -2,7 +2,10 @@
 namespace model_http
 
 /// `raw` as a URL, if it's safe to send a key there. Without TLS that is only this computer.
-pub fn check_endpoint(raw: str) -> std.url.Url fails { inference.CallError } {
+pub fn check_endpoint(raw: str) -> std.url.Url fails { inference.CallError } { checked_url(raw, false)? }
+
+/// With `plain_http`, any server may get the request without TLS.
+fn checked_url(raw: str, plain_http: bool) -> std.url.Url fails { inference.CallError } {
     let text = raw.trim()
     if text == "" { fail refused("Provider endpoint URL must not be empty") }
     for c in text.chars() {
@@ -12,7 +15,7 @@ pub fn check_endpoint(raw: str) -> std.url.Url fails { inference.CallError } {
     if url.userinfo != "" { fail refused("Provider endpoint URL must not include embedded credentials") }
     match url.scheme {
         "https" => {}
-        "http" => if !is_loopback(url) {
+        "http" => if !plain_http && !is_loopback(url) {
             fail refused("Provider endpoint URL must use https:// (or http:// on localhost, 127.0.0.1, or ::1)")
         }
         _ => fail refused("Provider endpoint URL must use https:// or http://")

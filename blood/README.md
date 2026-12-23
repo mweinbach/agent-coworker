@@ -113,7 +113,7 @@ This asks a model a question, gives it a tool that adds two numbers, and prints 
 blood run live_turn.main -- together moonshotai/Kimi-K2.5
 ```
 
-Add a question of your own as a third argument. Set `COWORK_LIVE_BASE_URL` to send it to another address, such as a model server on your own computer.
+Add a question of your own as a third argument. Set `COWORK_LIVE_BASE_URL` to send it to another address, such as a model server on your own computer. `COWORK_LIVE_MANY=1` adds 20 more tools, so that the model has to look for the right one if the provider has a search.
 
 Antigravity and Claude Code are programs. Give them an empty folder in `COWORK_LIVE_HOME`, where they keep their settings and work. They are installed there too, unless you have them already. `COWORK_CLAUDE_SDK_COMMAND` and `COWORK_ANTIGRAVITY_ACP_COMMAND` name another program. Without `ANTHROPIC_API_KEY`, Claude Code uses your own sign-in and your subscription:
 

@@ -39,8 +39,14 @@ priv fn is_allowed(allowed: Option<Vec<str>>, tool: str) -> bool {
 fn tools_for(request: inference.StepRequest) -> Option<Vec<str>> {
     if request.tools_are_off() { return .Some([]) }
     if request.allowed_tools is .None { return .None }
-    .Some([t.clone() for t in NATIVE_TOOLS if is_allowed(request.allowed_tools, t)])
+    let out = [t.clone() for t in NATIVE_TOOLS if is_allowed(request.allowed_tools, t)]
+    // Without it, Claude Code hides nothing.
+    if !request.hidden_tools().is_empty() { out.push(SEARCH.clone()) }
+    .Some(out)
 }
+
+/// What finds the hidden tools.
+priv const SEARCH: str = "ToolSearch"
 
 /// The tools of Cowork's that Claude Code gets.
 pub fn offered_tools(request: inference.StepRequest) -> Vec<inference.ToolDefinition> {

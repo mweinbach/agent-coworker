@@ -140,7 +140,7 @@ priv fn AntigravityTurn.open_broker(t: AntigravityTurn) -> Option<agent_program.
 }
 
 priv fn AntigravityTurn.open_server(t: AntigravityTurn) -> Option<agent_program.ToolServer> needs { std.sys.Net, std.sys.Random } fails { inference.CallError } {
-    if t.tools.is_empty() { .None } else { .Some(agent_program.ToolServer.open(t.tools, t.how.version)?) }
+    if t.tools.is_empty() { .None } else { .Some(agent_program.ToolServer.open(t.tools, t.request.hidden_tools(), t.how.version)?) }
 }
 
 priv fn AntigravityTurn.launch(t: AntigravityTurn, broker: Option<agent_program.KeyBroker>, has_server: bool) -> agent_program.Launch
@@ -278,7 +278,7 @@ priv fn about(e: inference.CallError, message: str) -> inference.CallError {
 priv fn AntigravityTurn.system_prompt(t: AntigravityTurn) -> str {
     let own = t.request.system_prompt.clone()
     let .Some(note) = agent_program.tool_note(t.tools) else { return own }
-    let how = "If you have no tools with these names, call `call_mcp_tool` with the server name `${agent_program.SERVER_NAME}` and the name in parentheses."
+    let how = "Some of your tools have these names with single underscores, such as `mcp_${agent_program.SERVER_NAME}_taskUpdate`. Call the others with `call_mcp_tool`, with the server name `${agent_program.SERVER_NAME}` and the name in parentheses."
     if own.trim() == "" { "${note}\n${how}" } else { "${own}\n\n${note}\n${how}" }
 }
 

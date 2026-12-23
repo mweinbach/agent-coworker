@@ -22,4 +22,6 @@
 /// - The broker says why the provider couldn't be reached.
 /// - The broker only takes API keys. Rust also takes the token of a Claude subscription.
 /// - The programs open a connection for each request.
+/// - The programs put our tools into the model's request, unless the turn hides them. In Rust both hide all of our tools, also
+///   `codeMode`, and the model has to guess that it's there.
 namespace agent_program

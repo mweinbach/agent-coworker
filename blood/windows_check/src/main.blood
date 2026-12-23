@@ -90,7 +90,7 @@ priv fn check_agent_programs() needs {
         outbox.close()
         peer.close()
     }
-    if (try agent_program.ToolServer.open([], "1")) is .Ok(server) {
+    if (try agent_program.ToolServer.open([], [], "1")) is .Ok(server) {
         let changes = agent_program.FileChanges.new()
         provide { agent_program.NoHostTools } { server.serve(changes) }
         changes.close()

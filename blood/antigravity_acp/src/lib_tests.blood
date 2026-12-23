@@ -60,7 +60,7 @@ priv const WRAPPED: str = r#"{"sessionUpdate":"tool_call","toolCallId":"c","name
 
 test "tools in Antigravity's wrapper" {
     let done = r#"{"sessionUpdate":"tool_call_update","toolCallId":"c","status":"completed","rawOutput":"ok"}"#
-    assert told([WRAPPED.clone(), done])? == ["start todoWrite", "input todoWrite {\"a\":1}", "result todoWrite \"ok\" false"]
+    assert told([WRAPPED.clone(), done.clone()])? == ["start todoWrite", "input todoWrite {\"a\":1}", "result todoWrite \"ok\" false"]
     let other = WRAPPED.replace("\"cowork\"", "\"files\"")
     assert told([other.clone()])?.get(0)? == "start mcp__files__todoWrite"
 
@@ -72,6 +72,12 @@ test "tools in Antigravity's wrapper" {
     assert theirs.like() == ["mcpCall"]
     assert loose.value_at(theirs.params, "toolCall") is .Some(call) && loose.value_at(call, "kind").is_none()
     assert !theirs.is_open(false, .Some(["bash", "todoWrite"]))
+    // A tool that the model didn't have to look for has another name, and something for people in its input.
+    let direct = r#"{"sessionUpdate":"tool_call","toolCallId":"c","name":"mcp_cowork_todoWrite","args":{"a":1,"toolSummary":"Plans"},"kind":"other","title":"Run mcp_cowork_todoWrite","rawInput":{"a":1,"toolSummary":"Plans"}}"#
+    assert told([direct.clone(), done])? == ["start todoWrite", "input todoWrite {\"a\":1}", "result todoWrite \"ok\" false"]
+    assert Question.of(loose.object([("toolCall", json(direct)?)]), .None).our_tool({ name => cowork(name) }) == .Some("todoWrite")
+    let unknown = Question.of(loose.object([("toolCall", json(direct.replace("todoWrite", "nope"))?)]), .None)
+    assert unknown.our_tool({ name => cowork(name) }) == .None && unknown.like() == ["mcpCall"]
     // Without the names in the input it stays what it says it is.
     let bare = Question.of(json(r#"{"toolCall":{"toolCallId":"c","name":"call_mcp_tool","kind":"execute","rawInput":{"ToolName":"todoWrite"}}}"#)?, .None)
     assert bare.our_tool({ name => cowork(name) }) == .None && bare.like() == ["bash"]

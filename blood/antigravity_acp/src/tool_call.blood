@@ -1,20 +1,37 @@
 /// The tools of Antigravity, and which of Cowork's they are like.
 namespace antigravity_acp
 
-/// What Antigravity calls all tools of MCP servers through.
+/// What Antigravity calls the tools of MCP servers through that the model had to look for.
 priv const WRAPPER: str = "call_mcp_tool"
 
-/// `call` without that wrapper: with the name of the tool that is meant and what it gets. Its kind is left out then,
-/// because it says that a shell command is run.
+/// What it puts in front of the names of our other tools. Our server is called `cowork`, see `agent_program`.
+priv const FRONT: str = "mcp_cowork_"
+
+/// What it adds to the input of those. It's for people, and our tools never get it.
+priv const SUMMARY: str = "toolSummary"
+
+/// `call` as if the tool had been called directly: with its usual name and what it gets.
 fn unwrapped(call: std.json.Value) -> std.json.Value {
-    if explicit_name(call) != .Some(WRAPPER.clone()) { return call.clone() }
+    let .Some(name) = explicit_name(call) else { return call.clone() }
     let .Some(input) = loose.value_at(call, "rawInput") else { return call.clone() }
+    if name.starts_with(FRONT) && name.len() > FRONT.len() {
+        let own = std.json.object()
+        let .Object { keys, values } = input else { return call.clone() }
+        for i in 0..keys.len() { if keys[i] != SUMMARY { own.push(keys[i], values[i].clone()) } }
+        return renamed(call, "mcp__cowork__${name[FRONT.len()..]}", own.finish())
+    }
+    if name != WRAPPER { return call.clone() }
     let (.Some(server), .Some(tool)) = (word_at(input, ["ServerName"]), word_at(input, ["ToolName"])) else { return call.clone() }
+    renamed(call, "mcp__${server}__${tool}", loose.value_at(input, "Arguments") ?? loose.object([]))
+}
+
+/// `call` with another name and input. Its kind is left out, because it says of the wrapper that a shell command is run.
+priv fn renamed(call: std.json.Value, name: str, input: std.json.Value) -> std.json.Value {
     let new = std.json.object()
     let .Object { keys, values } = call else { return call.clone() }
-    for i in 0..keys.len() { if !config_core.one_of(keys[i], ["toolName", "tool_name", "name", "kind", "rawInput"]) { new.push(keys[i], values[i].clone()) } }
-    new.push("name", loose.text("mcp__${server}__${tool}"))
-    new.push("rawInput", loose.value_at(input, "Arguments") ?? loose.object([]))
+    for i in 0..keys.len() { if !config_core.one_of(keys[i], ["toolName", "tool_name", "name", "kind", "args", "rawInput"]) { new.push(keys[i], values[i].clone()) } }
+    new.push("name", loose.text(name))
+    new.push("rawInput", input.clone())
     new.finish()
 }
 

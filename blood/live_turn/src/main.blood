@@ -50,6 +50,10 @@ priv fn ask(provider: str, model: str, question: str) needs { std.sys.Host, std.
     // Nothing that the user saved in Cowork, so Claude Code runs with its own sign-in.
     let access = providers.Access.of(spec, config.ConnectionStore.empty(), Map.new(), env, true)
     let messages: Vec<inference.Message> = [message("m0", .User, .Text { text: question.clone() })]
+    let base_url = config_core.either(env.get("COWORK_LIVE_BASE_URL"), access.base_url.clone())
+    let is_many = (env.get("COWORK_LIVE_MANY") ?? "") != ""
+    let tools = some_tools(is_many)
+    let plan = if is_many { plan_for(inference.Endpoint.of(spec, base_url, model), access.api_key.is_some(), tools) } else { inference.ToolPlan { path: .Direct } }
     // What the provider keeps, so that the next step only sends what is new.
     let continuation: Option<inference.Continuation> = .None
     let aws = providers.AwsLogin.from_env(env.get("HOME") ?? env.get("USERPROFILE") ?? "", env)
@@ -57,10 +61,11 @@ priv fn ask(provider: str, model: str, question: str) needs { std.sys.Host, std.
     for round in 1..MOST_ROUNDS + 1 {
         let began = std.sys.Clock.now()
         let request = inference.StepRequest {
-            model: model.clone(), turn_id: "live", api_key: access.api_key.clone(), base_url: config_core.either(env.get("COWORK_LIVE_BASE_URL"), access.base_url.clone()),
-            system_prompt: "You are a calculator.", messages: messages.clone(), tools: [adder()],
+            model: model.clone(), turn_id: "live", api_key: access.api_key.clone(), base_url: base_url.clone(),
+            system_prompt: "You are a calculator.", messages: messages.clone(), tools: tools.clone(),
             policy: inference.RequestPolicy { max_attempts: 2 }, continuation: continuation.clone(),
         }
+        request.set_native_tools(plan.native)
         let result = provide { Printed(began), Calculator, agent_program.NoRunningTurn, providers.NoCodexServers } {
             providers.step(spec, request, catalog, model_http.ProxySettings.from_env(env), mut aws, programs) catch { e => fail Problem { why: std.text.show(e) } }
         }
@@ -105,8 +110,28 @@ priv fn number(arguments: Map<str, std.json.Value>, name: str) -> f64 {
     v.as_f64() ?? 0.0
 }
 
-priv fn adder() -> inference.ToolDefinition {
+/// One that adds, or so many that the model may have to look for it.
+priv fn some_tools(is_many: bool) -> Vec<inference.ToolDefinition> {
+    if !is_many { return [adder("add")] }
+    let out: Vec<inference.ToolDefinition> = [adder("mcp__math__add")]
+    for i in 0..20 { out.push(inference.ToolDefinition { name: "mcp__files__part_${i}", description: "Reads part ${i} of a file.", parameters: loose.object([("type", loose.text("object"))]) }) }
+    out
+}
+
+/// How the model reaches `tools`. Cowork's own code mode and search aren't here yet, so where they would be used, the
+/// model gets every tool.
+priv fn plan_for(e: inference.Endpoint, has_key: bool, tools: Vec<inference.ToolDefinition>) -> inference.ToolPlan {
+    let known = inference.KnownEndpoints.new()
+    for code_mode in [true, false] {
+        let how = protocol.ToolCallingConfig { code_mode, deferred_tool_search: true, strategy: .Auto }
+        let plan = inference.ToolPlan.of(inference.ToolPlanFor { provider: e.provider, can: known.tools(e, how, 0), how, has_key }, tools)
+        if plan.helpers().is_empty() { return plan }
+    }
+    inference.ToolPlan { path: .Direct }
+}
+
+priv fn adder(name: str) -> inference.ToolDefinition {
     let schema = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"number\"},\"b\":{\"type\":\"number\"}},\"required\":[\"a\",\"b\"]}"
     let parameters = std.json.Value.parse(schema) catch { std.json.Bad { .. } => std.json.Value.Null }
-    inference.ToolDefinition { name: "add", description: "Adds two numbers.", parameters }
+    inference.ToolDefinition { name: name.clone(), description: "Adds two numbers.", parameters }
 }

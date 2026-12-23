@@ -30,5 +30,6 @@
 /// - A question whose `input` is null is allowed with an empty one, not with null.
 /// - PDFs and pictures at an address reach Claude. For other attachments the message says what is missing, and where it is
 ///   if we know. Rust drops all of these without a word.
+/// - If tools are hidden, Claude Code's `ToolSearch` is there, whatever the user allows. It only finds tools.
 /// - A call without an ID that is refused for something else too says the other thing.
 namespace claude_sdk

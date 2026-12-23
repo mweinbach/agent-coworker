@@ -18,6 +18,7 @@ test "each program gets a home and a login of its own" {
         assert claude.get("ANTHROPIC_BASE_URL") == .Some("http://127.0.0.1:9") && claude.get("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST") == .Some("1")
         assert claude.get("NO_PROXY") == .Some("a.example,127.0.0.1,localhost,::1") && claude.get("no_proxy") == claude.get("NO_PROXY")
         assert claude.get("DISABLE_AUTOUPDATER") == .Some("1") && claude.get("PATH") == .Some("/bin") && claude.get("CODEX_HOME") == .Some("/me/.codex")
+        assert claude.get("CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH") == .Some("24000")
         let codex = codex_env(home, ours, "/work")?
         assert codex.get("CODEX_HOME") == .Some(codex_home(home)) && codex.get("ANTHROPIC_API_KEY").is_none()
         let own = own_codex_env(ours, "/work")?

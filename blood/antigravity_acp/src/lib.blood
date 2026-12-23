@@ -23,7 +23,9 @@
 /// - A tool call can end as `cancelled`, which counts as failed.
 /// - A missing login is explained wherever it shows, not only when a session begins. With a key or Google Cloud's login the
 ///   program is asked once to sign in with that.
-/// - The system prompt also says how to call Cowork's tools through `call_mcp_tool`.
+/// - The system prompt also says what Antigravity calls Cowork's tools, and how to call the hidden ones through `call_mcp_tool`.
+/// - A tool of ours that isn't hidden has the name `mcp_cowork_…` and gets a `toolSummary`. We show it as `mcp__cowork__…`
+///   and without that. Rust never sees such a call.
 /// - It always asks before it uses a tool of its own, whatever the user's settings for it say, and we answer for what is
 ///   harmless. Rust relies on its mode `default`, in which it edits files in the project without asking.
 /// - Without tools it plays an agent that has none. Rust sets an option that Antigravity doesn't have, so the turn fails.

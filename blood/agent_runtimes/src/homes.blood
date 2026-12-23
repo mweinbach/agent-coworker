@@ -35,6 +35,8 @@ pub fn claude_env(home: str, ours: std.sys.EnvMap, options: ClaudeOptions, works
     for name in ["DISABLE_AUTOUPDATER", "DISABLE_TELEMETRY", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] {
         set.insert(name.clone(), "1")
     }
+    // Or it cuts the description of `codeMode`, which has the signatures of our tools, after 4,096 characters.
+    set.insert("CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", "24000")
     if options.never_thinks { set.insert("MAX_THINKING_TOKENS", "0") }
     if options.proxy is .Some(l) {
         create_home(claude_home(home))?

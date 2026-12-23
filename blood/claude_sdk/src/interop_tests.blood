@@ -54,6 +54,7 @@ test "Claude Code starts the same way" {
             }
             for name in ["NO_PROXY", "no_proxy"] { let _ = env.remove(name) }
             assert env.remove("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS") == .Some("1")
+            assert env.remove("CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH").is_some()
             let rust = config_core.object_of(interop.get(c, "env")) ?? Map.new()
             if key == "" { let _ = rust.remove("CLAUDE_CONFIG_DIR") }
             let blood: Map<str, std.json.Value> = Map.new()

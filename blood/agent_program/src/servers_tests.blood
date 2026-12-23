@@ -162,7 +162,7 @@ priv fn tool_answers(messages: Vec<str>) -> Vec<str>
     needs { HostTools, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { inference.CallError, std.json.Bad } {
     let tools: Vec<inference.ToolDefinition> = [tool("todoWrite", "{\"properties\":{}}")?, tool("spawnAgent", "null")?, tool("fails", "{\"type\":\"object\"}")?]
-    let s = ToolServer.open(tools, "1.2.3")?
+    let s = ToolServer.open(tools, ["spawnAgent"], "1.2.3")?
     defer s.close()
     let changes = FileChanges.new()
     defer changes.close()
@@ -197,7 +197,9 @@ test "the tool server speaks MCP" {
         assert got[0] == "200 {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"cowork\",\"version\":\"1.2.3\"}}}"
         assert got[1].contains("\"protocolVersion\":\"2025-11-25\"")
         assert got[2] == "202 "
-        assert got[3] == result("{\"tools\":[{\"name\":\"todoWrite\",\"description\":\"Does todoWrite\",\"inputSchema\":{\"properties\":{},\"type\":\"object\"}},{\"name\":\"spawnAgent\",\"description\":\"Does spawnAgent\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"fails\",\"description\":\"Does fails\",\"inputSchema\":{\"type\":\"object\"}}]}")
+        // The model has to look for the second one.
+        let stays = "\"_meta\":{\"anthropic/alwaysLoad\":true,\"antigravity/alwaysLoad\":true}"
+        assert got[3] == result("{\"tools\":[{\"name\":\"todoWrite\",\"description\":\"Does todoWrite\",\"inputSchema\":{\"properties\":{},\"type\":\"object\"},${stays}},{\"name\":\"spawnAgent\",\"description\":\"Does spawnAgent\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"fails\",\"description\":\"Does fails\",\"inputSchema\":{\"type\":\"object\"},${stays}}]}")
         assert got[4] == result("{\"content\":[{\"type\":\"text\",\"text\":\"todoWrite {\\\"a\\\":[1]}\"}],\"isError\":false}")
         assert got[5].contains("spawnAgent {}")
         assert got[6].contains("\"isError\":true")
@@ -219,7 +221,7 @@ priv fn raw(port: u16, bytes: str) -> str needs { std.sys.Net } fails { std.sys.
 
 test "the tool server lets only the program in" {
     provide { std.sys.Host, std.tasks.PoolTasks, NoHostTools } {
-        let s = ToolServer.open([], "1")?
+        let s = ToolServer.open([], [], "1")?
         defer s.close()
         let changes = FileChanges.new()
         defer changes.close()
@@ -244,7 +246,7 @@ test "the tool server lets only the program in" {
 
 test "how the program learns of the tool server" {
     provide { std.sys.Host } {
-        let s = ToolServer.open([], "1")?
+        let s = ToolServer.open([], [], "1")?
         defer s.close()
         let url = "http://127.0.0.1:${s.server.port}/mcp"
         assert s.token.len() == 64

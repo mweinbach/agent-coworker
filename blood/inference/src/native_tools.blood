@@ -32,6 +32,9 @@ pub struct NativeTools {
     @wire.Json(optional) pub codex_code_mode: Option<bool> = .None,
 }
 
+/// The tools that the model has to look for in this step.
+pub fn StepRequest.hidden_tools(r: StepRequest) -> Vec<str> { if r.native_tools() is .Some(n) { n.deferred } else { [] } }
+
 /// None if the harness chose nothing, or something this version doesn't know.
 pub fn StepRequest.native_tools(r: StepRequest) -> Option<NativeTools> {
     let .Some(raw) = r.options.get_view(NATIVE_TOOLS_OPTION) else { return .None }

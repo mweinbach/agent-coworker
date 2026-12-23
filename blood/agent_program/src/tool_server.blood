@@ -9,6 +9,8 @@ pub const SERVER_NAME: str = "cowork"
 pub struct ToolServer {
     priv server: model_http.Loopback,
     priv tools: Vec<inference.ToolDefinition>,
+    /// The names of those that the model has to look for.
+    priv hidden: Vec<str>,
     priv token: str,
     priv session: str,
     /// Cowork's version.
@@ -71,11 +73,12 @@ pub fn our_tool(tools: Vec<inference.ToolDefinition>, raw: str, loosely: bool) -
     .None
 }
 
-/// Offers `tools`, which come from [[tools_to_offer]]. Run [[ToolServer.serve]] in a `fork` for as long as the program runs.
-pub fn ToolServer.open(tools: Vec<inference.ToolDefinition>, version: str) -> ToolServer needs { std.sys.Net, std.sys.Random } fails { inference.CallError } {
+/// Offers `tools`, which come from [[tools_to_offer]]. The program may hide those in `hidden`, so that the model has to look
+/// for them. All others are in the model's request. Run [[ToolServer.serve]] in a `fork` for as long as the program runs.
+pub fn ToolServer.open(tools: Vec<inference.ToolDefinition>, hidden: Vec<str>, version: str) -> ToolServer needs { std.sys.Net, std.sys.Random } fails { inference.CallError } {
     let token = new_secret()?
     let session = new_secret()?
-    ToolServer { server: model_http.Loopback.open()?, tools: tools.clone(), token, session: session[0..32].clone(), version: version.clone() }
+    ToolServer { server: model_http.Loopback.open()?, tools: tools.clone(), hidden: hidden.clone(), token, session: session[0..32].clone(), version: version.clone() }
 }
 
 pub fn ToolServer.close(move s: ToolServer) needs { std.sys.Net } {
@@ -178,7 +181,7 @@ priv fn ToolServer.result_of(s: ToolServer, method: str, params: std.json.Value,
             loose.object([("protocolVersion", loose.text(version)), ("capabilities", can), ("serverInfo", info)])
         }
         "ping" => loose.object([])
-        "tools/list" => loose.object([("tools", loose.list([listed(t) for t in s.tools]))])
+        "tools/list" => loose.object([("tools", loose.list([listed(t, s.hidden.contains(t.name)) for t in s.tools]))])
         "resources/list" => loose.object([("resources", loose.list([]))])
         "prompts/list" => loose.object([("prompts", loose.list([]))])
         "tools/call" => s.call(params, changes)?
@@ -186,7 +189,11 @@ priv fn ToolServer.result_of(s: ToolServer, method: str, params: std.json.Value,
     }
 }
 
-priv fn listed(t: inference.ToolDefinition) -> std.json.Value {
+/// Claude Code and Antigravity hide the tools of all MCP servers unless a tool says this. We tried it with versions 2.1.357
+/// and 1.6.3.
+priv const STAYS: [str; 2] = ["anthropic/alwaysLoad", "antigravity/alwaysLoad"]
+
+priv fn listed(t: inference.ToolDefinition, is_hidden: bool) -> std.json.Value {
     let schema = std.json.object()
     // Every tool needs an object here, and MCP wants it to say so.
     if t.parameters is .Object { keys, values } {
@@ -196,7 +203,13 @@ priv fn listed(t: inference.ToolDefinition) -> std.json.Value {
         schema.push("type", loose.text("object"))
         schema.push("properties", loose.object([]))
     }
-    loose.object([("name", loose.text(t.name)), ("description", loose.text(t.description)), ("inputSchema", schema.finish())])
+    let fields: Vec<(str, std.json.Value)> = [("name", loose.text(t.name)), ("description", loose.text(t.description)), ("inputSchema", schema.finish())]
+    if !is_hidden {
+        let stays: Vec<(str, std.json.Value)> = []
+        for key in STAYS { stays.push((key.clone(), loose.flag(true))) }
+        fields.push(("_meta", loose.object(stays)))
+    }
+    loose.object(fields)
 }
 
 priv fn ToolServer.call(s: ToolServer, params: std.json.Value, changes: FileChanges) -> std.json.Value needs { HostTools, std.tasks.Tasks } fails { Refusal } {

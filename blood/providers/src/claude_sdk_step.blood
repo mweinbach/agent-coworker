@@ -76,7 +76,7 @@ priv fn ClaudeTurn.run(t: ClaudeTurn, resume: Option<claude_sdk.Resume>, mut rea
     defer changes.close()
     let broker = t.open_broker()?
     defer if move broker is .Some(b) { b.close() }
-    let server: Option<agent_program.ToolServer> = if t.tools.is_empty() { .None } else { .Some(agent_program.ToolServer.open(t.tools, t.how.version)?) }
+    let server: Option<agent_program.ToolServer> = if t.tools.is_empty() { .None } else { .Some(agent_program.ToolServer.open(t.tools, t.request.hidden_tools(), t.how.version)?) }
     defer if move server is .Some(s) { s.close() }
 
     // What it needs to know and nobody else may read. The folder is only for this run.

@@ -27,6 +27,7 @@
 ///   in, and gives it Cowork's profile if not. A `CLAUDE_CONFIG_DIR` that is relative or in the workspace is an error.
 /// - The same goes for the `CODEX_HOME` of a user who has signed in with Codex itself.
 /// - Cowork's server has an API key behind it, never the token of a Claude subscription.
+/// - Claude Code leaves up to 24,000 characters of a tool's description, not 4,096.
 /// - A download may have 1 GiB, not 512 MiB.
 /// - What an install that was killed left behind is removed by the next one.
 /// - A version of Antigravity that the user asks for is used even if a newer one is there, and without asking Google

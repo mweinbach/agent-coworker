@@ -1,0 +1,551 @@
+/// Builds valid samples for every message shape in `ws_jsonrpc_schema.json`, decodes each with the
+/// Blood protocol types, encodes it back, and checks that only schema defaults were added.
+namespace protocol_schema
+
+priv const SCHEMA_PATH: str = "../crates/cowork-protocol/src/ws_jsonrpc_schema.json"
+priv const SCHEMA_PATH_ALT: str = "../../crates/cowork-protocol/src/ws_jsonrpc_schema.json"
+
+@derive(Copy)
+priv struct Totals {
+    methods: u64 = 0,
+    samples: u64 = 0,
+    defaults: u64 = 0,
+    tasks_skipped: u64 = 0,
+}
+
+test "every message in ws_jsonrpc_schema.json round-trips through the Blood types" {
+    provide { std.sys.Host } {
+        let path = if std.sys.Fs.exists(SCHEMA_PATH)? { SCHEMA_PATH } else { SCHEMA_PATH_ALT }
+        let doc = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+        let sections = doc.get("properties")?
+
+        let failures: Vec<str> = []
+        let totals = Totals {}
+        check_section<protocol.Request>(sections.get("requests")?, "requests", mut totals, mut failures)?
+        check_section<protocol.Reply>(sections.get("results")?, "results", mut totals, mut failures)?
+        check_section<protocol.Notice>(sections.get("notifications")?, "notifications", mut totals, mut failures)?
+        check_section<protocol.Ask>(sections.get("serverRequests")?, "serverRequests", mut totals, mut failures)?
+
+        assert std.text.join(failures, "\n") == ""
+
+        let expected = protocol.Request.names().len()
+            + protocol.Reply.names().len()
+            + protocol.Notice.names().len()
+            + protocol.Ask.names().len()
+        assert totals.methods == expected
+        assert totals.samples > totals.methods
+        assert totals.defaults >= 1
+    }
+}
+
+test "same_or_defaulted rejects dropped keys and unexpected added keys" {
+    let schema = std.json.Value.parse(r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"boolean","default":true},"m":{"type":"string","const":"skip-existing"}},"required":["a"],"additionalProperties":false}"#)?
+    let before = std.json.Value.parse(r#"{"a":"x"}"#)?
+    let with_defaults = std.json.Value.parse(r#"{"a":"x","b":true,"m":"skip-existing"}"#)?
+    let wrong_default = std.json.Value.parse(r#"{"a":"x","b":false}"#)?
+    let wrong_const = std.json.Value.parse(r#"{"a":"x","m":"other"}"#)?
+    let dropped = std.json.Value.parse(r#"{}"#)?
+    let extra = std.json.Value.parse(r#"{"a":"x","c":1}"#)?
+
+    let added: u64 = 0
+    assert same_or_defaulted(before, with_defaults, schema, "", mut added) is .None
+    assert added == 2
+
+    let a2: u64 = 0
+    assert same_or_defaulted(before, wrong_default, schema, "", mut a2) is .Some(_)
+    let a3: u64 = 0
+    assert same_or_defaulted(before, wrong_const, schema, "", mut a3) is .Some(_)
+    let a4: u64 = 0
+    assert same_or_defaulted(before, dropped, schema, "", mut a4) is .Some(_)
+    let a5: u64 = 0
+    assert same_or_defaulted(before, extra, schema, "", mut a5) is .Some(_)
+}
+
+test "SpreadsheetEdit keeps unknown arguments across round-trip" {
+    let raw = r#"{"op":"setValue","sheet":"Sheet1","row":2,"value":42,"nested":{"ok":true}}"#
+    let edit = wire.parse<protocol.SpreadsheetEdit>(raw)?
+    let before = std.json.Value.parse(raw)?
+    let after = std.json.Value.parse(wire.encode<protocol.SpreadsheetEdit>(edit))?
+    let schema = std.json.Value.parse(r#"{"type":"object","properties":{"op":{"type":"string"}},"additionalProperties":{}}"#)?
+    let added: u64 = 0
+    let diff = same_or_defaulted(before, after, schema, "", mut added) ?? ""
+    assert diff == ""
+    assert added == 0
+}
+
+priv fn record(mut failures: Vec<str>, msg: str) {
+    if failures.len() < 20 { failures.push(msg.clone()) }
+}
+
+priv fn check_section<T: wire.Methods>(
+    table: std.json.Value,
+    section: str,
+    mut totals: Totals,
+    mut failures: Vec<str>,
+) fails { std.json.Bad, NotFound } {
+    let props = table.get("properties")?
+    let std.json.Value.Object { keys, values } = props else {
+        record(mut failures, "$section.properties must be an object")
+        return
+    }
+    let seen = Set.new<str>()
+    for i in 0..keys.len() {
+        let method = keys[i]
+        let schema = values[i]
+        if method.starts_with("task/") {
+            let skipped_ok = try { T.decode(method, std.json.object().finish())? is .None } catch { wire.Invalid { .. } => true }
+            if !skipped_ok {
+                record(mut failures, "$section.$method is a deprecated task method and must not decode")
+            }
+            totals.tasks_skipped += 1
+            continue
+        }
+        let _ = seen.insert(method.clone())
+        totals.methods += 1
+        let cases = samples(schema)
+        if cases.len() == 0 {
+            record(mut failures, "$section.$method produced no samples")
+            continue
+        }
+        for ci in 0..cases.len() {
+            let sample = cases[ci]
+            let decoded = try { T.decode(method, sample)? } catch {
+                e => {
+                    record(mut failures, "$section.$method sample $ci failed decode (${e.message()}): ${sample.encode()}")
+                    continue
+                }
+            }
+            let .Some(value) = decoded else {
+                record(mut failures, "$section.$method is in ws_jsonrpc_schema.json but missing from Blood types")
+                break
+            }
+            if T.method(value) != method {
+                record(mut failures, "$section.$method decoded as ${T.method(value)}")
+                continue
+            }
+            let w = std.json.Writer.new()
+            T.encode(value, mut w)
+            let encoded_text = w.finish()
+            let after = std.json.Value.parse(encoded_text)?
+            let added: u64 = 0
+            if same_or_defaulted(sample, after, schema, "", mut added) is .Some(why) {
+                record(mut failures, "$section.$method sample $ci changed ($why)\nbefore: ${sample.encode()}\nafter:  $encoded_text")
+                continue
+            }
+            totals.defaults += added
+            totals.samples += 1
+        }
+    }
+    for name in T.names() {
+        if !seen.contains(name) {
+            record(mut failures, "$section.$name exists in Blood types but is missing from ws_jsonrpc_schema.json")
+        }
+    }
+}
+
+/// Generates a compact set of valid JSON samples covering every `anyOf` branch, every `enum` word,
+/// required-only objects, all-property objects, and each property's alternate variants.
+priv fn samples(schema: std.json.Value) -> Vec<std.json.Value> {
+    if schema.get_view("const") is .Some(c) {
+        return [c.to_owned()]
+    }
+    if schema.get_view("enum") is .Some(std.json.Value.List { items }) {
+        let out: Vec<std.json.Value> = []
+        for i in 0..items.len() { out.push(items[i].clone()) }
+        return out
+    }
+    if schema.get_view("anyOf") is .Some(std.json.Value.List { items }) {
+        let out: Vec<std.json.Value> = []
+        for i in 0..items.len() {
+            let branch = samples(items[i])
+            for j in 0..branch.len() { push_unique(mut out, branch[j]) }
+        }
+        return out
+    }
+    let kind = schema_type(schema)
+    match kind {
+        "null" => [std.json.Value.Null]
+        "boolean" => [std.json.Value.Bool { value: false }, std.json.Value.Bool { value: true }]
+        "integer" | "number" => [sample_number(schema, 0)]
+        "string" => [sample_string(schema, 0)]
+        "array" => sample_arrays(schema)
+        "object" => sample_objects(schema)
+        _ => [std.json.Value.from_i64(1)]
+    }
+}
+
+/// One deterministic valid sample for `schema`, varying by `salt` so `uniqueItems` stays distinct.
+priv fn minimal(schema: std.json.Value, salt: u64) -> std.json.Value {
+    if schema.get_view("const") is .Some(c) { return c.to_owned() }
+    if schema.get_view("enum") is .Some(std.json.Value.List { items }) {
+        if items.len() > 0 { return items[salt % items.len()].clone() }
+    }
+    if schema.get_view("anyOf") is .Some(std.json.Value.List { items }) {
+        if items.len() > 0 { return minimal(items[salt % items.len()], salt) }
+    }
+    match schema_type(schema) {
+        "null" => std.json.Value.Null
+        "boolean" => std.json.Value.Bool { value: (salt % 2) == 1 }
+        "integer" | "number" => sample_number(schema, salt)
+        "string" => sample_string(schema, salt)
+        "array" => {
+            let min_items = get_u64(schema, "minItems") ?? 0
+            if min_items == 0 { return make_list([]) }
+            let elem_schema = schema.get_view("items")
+            let items: Vec<std.json.Value> = []
+            for i in 0..min_items {
+                if elem_schema is .Some(es) {
+                    items.push(minimal(es, salt + i))
+                } else {
+                    items.push(std.json.Value.from_u64(salt + i))
+                }
+            }
+            make_list(items)
+        }
+        "object" => minimal_object(schema, salt)
+        _ => std.json.Value.from_u64(salt + 1)
+    }
+}
+
+priv fn sample_number(schema: std.json.Value, salt: u64) -> std.json.Value {
+    let base: i64 = if get_i64(schema, "exclusiveMinimum") is .Some(ex) {
+        ex + 1
+    } else if get_i64(schema, "minimum") is .Some(mn) {
+        mn
+    } else {
+        0
+    }
+    let val = base + salt.to_i64()
+    if get_i64(schema, "maximum") is .Some(mx) {
+        if val > mx { return std.json.Value.from_i64(mx) }
+    }
+    std.json.Value.from_i64(val)
+}
+
+priv fn sample_string(schema: std.json.Value, salt: u64) -> std.json.Value {
+    let fmt = get_str(schema, "format") ?? ""
+    if fmt == "date-time" {
+        let sec = 10 + (salt % 50)
+        return std.json.Value.Str { value: "2026-01-31T09:30:${sec}Z" }
+    }
+    if fmt == "uri" {
+        return std.json.Value.Str { value: "https://example.com/$salt" }
+    }
+    let pat = get_str(schema, "pattern") ?? ""
+    if pat == "^[a-f0-9]{64}$" {
+        return std.json.Value.Str { value: hex64(salt) }
+    }
+    if pat == "^sha256:[a-f0-9]{64}$" {
+        return std.json.Value.Str { value: "sha256:${hex64(salt)}" }
+    }
+    if pat == "^[a-z0-9][a-z0-9._-]*$" {
+        return std.json.Value.Str { value: "a$salt" }
+    }
+    let min_len = get_u64(schema, "minLength") ?? 0
+    if get_u64(schema, "maxLength") is .Some(0) {
+        return std.json.Value.Str { value: "" }
+    }
+    let need = if min_len > 0 { min_len } else { 1 }
+    if need == 1 {
+        let ch = ('a' + (salt % 26).to_u8())
+        return std.json.Value.Str { value: std.text.from_scalar(ch.to_u32()) }
+    }
+    let s = "a"
+    for _ in 1..need { s.push("a") }
+    std.json.Value.Str { value: s }
+}
+
+priv fn hex64(salt: u64) -> str {
+    let digits = "0123456789abcdef"
+    let idx = salt % 16
+    let head = digits[idx..idx + 1]
+    let out = head.clone()
+    for _ in 0..63 { out.push("0") }
+    out
+}
+
+priv fn sample_arrays(schema: std.json.Value) -> Vec<std.json.Value> {
+    let min_items = get_u64(schema, "minItems") ?? 0
+    let max_items = get_u64(schema, "maxItems")
+    if max_items is .Some(0) { return [make_list([])] }
+    let out: Vec<std.json.Value> = []
+    if min_items == 0 { out.push(make_list([])) }
+    let .Some(elem_schema) = schema.get_view("items") else { return out }
+    let unique = get_bool(schema, "uniqueItems") ?? false
+    let elem_samples = samples(elem_schema)
+    for i in 0..elem_samples.len() {
+        let items: Vec<std.json.Value> = [elem_samples[i].clone()]
+        let pad: u64 = 1
+        while items.len() < min_items {
+            let next = minimal(elem_schema, i + pad)
+            if !unique || !list_has(items, next) { items.push(next) }
+            pad += 1
+        }
+        push_unique(mut out, make_list(items))
+    }
+    out
+}
+
+priv fn required_set(schema: std.json.Value) -> Set<str> {
+    let req = Set.new<str>()
+    if schema.get_view("required") is .Some(std.json.Value.List { items }) {
+        for i in 0..items.len() {
+            if items[i].as_str() is .Some(name) { let _ = req.insert(name) }
+        }
+    }
+    req
+}
+
+priv fn minimal_object(schema: std.json.Value, salt: u64) -> std.json.Value {
+    let o = std.json.object()
+    let req = required_set(schema)
+    if schema.get_view("properties") is .Some(std.json.Value.Object { keys, values }) {
+        for i in 0..keys.len() {
+            if req.contains(keys[i]) {
+                o.push(keys[i], minimal(values[i], salt))
+            }
+        }
+    }
+    o.finish()
+}
+
+priv fn sample_objects(schema: std.json.Value) -> Vec<std.json.Value> {
+    let req = required_set(schema)
+    let prop_keys: Vec<str> = []
+    let prop_schemas: Vec<std.json.Value> = []
+    if schema.get_view("properties") is .Some(std.json.Value.Object { keys, values }) {
+        for i in 0..keys.len() {
+            prop_keys.push(keys[i].clone())
+            prop_schemas.push(values[i].clone())
+        }
+    }
+
+    // Pure map or empty open object: include `{}` and one populated entry per value sample so
+    // an open object that silently drops unknown keys fails immediately.
+    if prop_keys.len() == 0 {
+        let out: Vec<std.json.Value> = [std.json.object().finish()]
+        if schema.get_view("additionalProperties") is .Some(addl) {
+            if addl.is_object() {
+                let vs = samples(addl)
+                for i in 0..vs.len() {
+                    let o = std.json.object()
+                    o.push("extraKey", vs[i])
+                    push_unique(mut out, o.finish())
+                }
+            }
+        }
+        return out
+    }
+
+    let min_vals: Vec<std.json.Value> = [minimal(ps, 0) for ps in prop_schemas]
+    let min_obj = build_object(prop_keys, min_vals, req, false)
+    let full_obj = build_object(prop_keys, min_vals, req, true)
+
+    let out: Vec<std.json.Value> = []
+    push_unique(mut out, min_obj)
+    push_unique(mut out, full_obj)
+
+    for i in 0..prop_keys.len() {
+        let alts = samples(prop_schemas[i])
+        let base_include_all = !req.contains(prop_keys[i])
+        for ai in 0..alts.len() {
+            if same_value(alts[ai], min_vals[i]) { continue }
+            let vals = min_vals.clone()
+            vals[i] = alts[ai].clone()
+            push_unique(mut out, build_object(prop_keys, vals, req, base_include_all))
+        }
+    }
+    out
+}
+
+priv fn build_object(
+    keys: Vec<str>,
+    values: Vec<std.json.Value>,
+    req: Set<str>,
+    include_optional: bool,
+) -> std.json.Value {
+    let o = std.json.object()
+    for i in 0..keys.len() {
+        if include_optional || req.contains(keys[i]) {
+            o.push(keys[i], values[i])
+        }
+    }
+    o.finish()
+}
+
+/// Returns `.None` when `after` matches `before`, allowing only missing object properties whose
+/// schema specifies a matching `default` value. Counts those filled defaults in `added`.
+priv fn same_or_defaulted(
+    before: std.json.Value,
+    after: std.json.Value,
+    schema: std.json.Value,
+    path: str,
+    mut added: u64,
+) -> Option<str> {
+    if schema.get_view("anyOf") is .Some(std.json.Value.List { items }) {
+        let first_err: Option<str> = .None
+        for i in 0..items.len() {
+            let trial: u64 = 0
+            match same_or_defaulted(before, after, items[i], path, mut trial) {
+                .None => {
+                    added += trial
+                    return .None
+                }
+                .Some(err) => {
+                    if first_err is .None { first_err = .Some(err) }
+                }
+            }
+        }
+        return first_err
+    }
+
+    match before {
+        std.json.Value.Object { keys: bk, values: bv } => {
+            let std.json.Value.Object { keys: ak, values: av } = after else {
+                return .Some("at ${where_of(path)}: expected object")
+            }
+            let req = required_set(schema)
+            for i in 0..bk.len() {
+                let k = bk[i]
+                let .Some(after_v) = after.get_view(k) else {
+                    return .Some("at ${step(path, k)}: key was dropped")
+                }
+                let sub = property_schema(schema, k)
+                if same_or_defaulted(bv[i], after_v, sub, step(path, k), mut added) is .Some(err) {
+                    return .Some(err)
+                }
+            }
+            for i in 0..ak.len() {
+                let k = ak[i]
+                if before.get_view(k) is .Some(_) { continue }
+                if req.contains(k) {
+                    return .Some("at ${step(path, k)}: required key was missing from input")
+                }
+                let sub = property_schema(schema, k)
+                let def_opt: Option<view std.json.Value> = if sub.get_view("default") is .Some(d) {
+                    .Some(d)
+                } else {
+                    sub.get_view("const")
+                }
+                let .Some(def) = def_opt else {
+                    return .Some("at ${step(path, k)}: unexpected added key without schema default")
+                }
+                if !same_value(av[i], def) {
+                    return .Some("at ${step(path, k)}: added value ${av[i].encode()} does not match schema default ${def.encode()}")
+                }
+                added += 1
+            }
+            .None
+        }
+        std.json.Value.List { items: bi } => {
+            let std.json.Value.List { items: ai } = after else {
+                return .Some("at ${where_of(path)}: expected array")
+            }
+            if bi.len() != ai.len() {
+                return .Some("at ${where_of(path)}: array length ${bi.len()} != ${ai.len()}")
+            }
+            let elem_schema = if schema.get_view("items") is .Some(es) { es.to_owned() } else { std.json.object().finish() }
+            for i in 0..bi.len() {
+                if same_or_defaulted(bi[i], ai[i], elem_schema, "$path[$i]", mut added) is .Some(err) {
+                    return .Some(err)
+                }
+            }
+            .None
+        }
+        _ => {
+            if same_value(before, after) {
+                .None
+            } else {
+                .Some("at ${where_of(path)}: ${before.encode()} != ${after.encode()}")
+            }
+        }
+    }
+}
+
+priv fn property_schema(schema: std.json.Value, key: str) -> std.json.Value {
+    if schema.get_view("properties") is .Some(props) {
+        if props.get_view(key) is .Some(ps) { return ps.to_owned() }
+    }
+    if schema.get_view("additionalProperties") is .Some(addl) {
+        if addl.is_object() { return addl.to_owned() }
+    }
+    std.json.object().finish()
+}
+
+/// JSON value equality ignoring object key order and distinguishing numbers only by `f64` value.
+priv fn same_value(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.is_number() && b.is_number() {
+        if a.as_f64() is .Some(x) {
+            if b.as_f64() is .Some(y) { return x == y }
+        }
+    }
+    match a {
+        std.json.Value.Object { keys: ak, values: av } => {
+            let std.json.Value.Object { keys: bk, .. } = b else { return false }
+            if ak.len() != bk.len() { return false }
+            for i in 0..ak.len() {
+                let .Some(bv) = b.get_view(ak[i]) else { return false }
+                if !same_value(av[i], bv) { return false }
+            }
+            true
+        }
+        std.json.Value.List { items: ai } => {
+            let std.json.Value.List { items: bi } = b else { return false }
+            if ai.len() != bi.len() { return false }
+            for i in 0..ai.len() {
+                if !same_value(ai[i], bi[i]) { return false }
+            }
+            true
+        }
+        _ => a == b
+    }
+}
+
+priv fn step(path: str, key: str) -> str {
+    if path == "" { key.clone() } else { "$path.$key" }
+}
+
+priv fn where_of(path: str) -> str {
+    if path == "" { "root" } else { path.clone() }
+}
+
+priv fn make_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    std.json.Value.List { items: out }
+}
+
+priv fn push_unique(mut out: Vec<std.json.Value>, v: std.json.Value) {
+    if !list_has(out, v) { out.push(v.clone()) }
+}
+
+priv fn list_has(list: Vec<std.json.Value>, v: std.json.Value) -> bool {
+    for i in 0..list.len() {
+        if list[i] == v { return true }
+    }
+    false
+}
+
+priv fn schema_type(schema: std.json.Value) -> str {
+    get_str(schema, "type") ?? ""
+}
+
+priv fn get_str(schema: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = schema.get_view(key) else { return .None }
+    v.as_str()
+}
+
+priv fn get_i64(schema: std.json.Value, key: str) -> Option<i64> {
+    let .Some(v) = schema.get_view(key) else { return .None }
+    v.as_i64()
+}
+
+priv fn get_u64(schema: std.json.Value, key: str) -> Option<u64> {
+    let .Some(v) = schema.get_view(key) else { return .None }
+    v.as_u64()
+}
+
+priv fn get_bool(schema: std.json.Value, key: str) -> Option<bool> {
+    let .Some(v) = schema.get_view(key) else { return .None }
+    v.as_bool()
+}

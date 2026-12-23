@@ -1,0 +1,1016 @@
+/// Number formats: from a value and a format code to the text that Excel shows.
+///
+/// A code has up to four sections split by semicolons (positive, negative, zero, text), or sections with their own conditions.
+/// Rounding works on the 15 significant digits that Excel keeps, so 1.005 shown with two decimals is 1.01. Names of months and
+/// days are English.
+namespace sheet_model
+
+/// The longest format code that is read. Excel allows 255 characters.
+const MAX_CODE_CHARS: u64 = 1024
+const MAX_CACHED_FORMATS: u64 = 512
+const MAX_DECIMALS: u64 = 30
+/// Shown when a value cannot be expressed in its format, such as a negative date.
+const UNPRINTABLE: str = "########"
+
+const LONG_MONTHS: [str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+]
+const LONG_DAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+/// Where a repeated character fills the rest of the cell, as in accounting formats.
+@derive(Copy, Eq, Show)
+pub struct Filler { pub at: u64, pub char: u32 }
+
+/// A value as it is shown.
+@derive(Eq, Show, Default)
+pub struct Formatted {
+    pub text: str = ""
+    /// The color named by the format, such as `[Red]`.
+    pub color: Option<drawing.Color> = .None
+    pub fill: Option<Filler> = .None
+}
+
+/// The format code of a built-in format id, in its United States form.
+pub fn builtin_format(id: u32) -> Option<str> {
+    .Some(match id {
+        0 => "General"
+        1 => "0"
+        2 => "0.00"
+        3 => "#,##0"
+        4 => "#,##0.00"
+        5 => "$$#,##0_);($$#,##0)"
+        6 => "$$#,##0_);[Red]($$#,##0)"
+        7 => "$$#,##0.00_);($$#,##0.00)"
+        8 => "$$#,##0.00_);[Red]($$#,##0.00)"
+        9 => "0%"
+        10 => "0.00%"
+        11 => "0.00E+00"
+        12 => "# ?/?"
+        13 => "# ??/??"
+        14 | 27 | 28 | 29 | 30 | 31 | 36 | 50 | 51 | 52 | 53 | 54 | 57 | 58 => "m/d/yyyy"
+        15 => "d-mmm-yy"
+        16 => "d-mmm"
+        17 => "mmm-yy"
+        18 => "h:mm AM/PM"
+        19 => "h:mm:ss AM/PM"
+        20 | 32 | 34 | 55 => "h:mm"
+        21 | 33 | 35 | 56 => "h:mm:ss"
+        22 => "m/d/yyyy h:mm"
+        37 => "#,##0_);(#,##0)"
+        38 => "#,##0_);[Red](#,##0)"
+        39 => "#,##0.00_);(#,##0.00)"
+        40 => "#,##0.00_);[Red](#,##0.00)"
+        41 => "_(* #,##0_);_(* (#,##0);_(* \"-\"_);_(@_)"
+        42 => "_($$* #,##0_);_($$* (#,##0);_($$* \"-\"_);_(@_)"
+        43 => "_(* #,##0.00_);_(* (#,##0.00);_(* \"-\"??_);_(@_)"
+        44 => "_($$* #,##0.00_);_($$* (#,##0.00);_($$* \"-\"??_);_(@_)"
+        45 => "mm:ss"
+        46 => "[h]:mm:ss"
+        47 => "mm:ss.0"
+        48 => "##0.0E+0"
+        49 => "@"
+        _ => return .None
+    })
+}
+
+/// The built-in id of a format code, when it has one.
+pub fn builtin_id(code: str) -> Option<u32> {
+    for id in 0u32..50 {
+        if id >= 27 && id <= 36 { continue }
+        if builtin_format(id) is .Some(known) {
+            if known == code { return .Some(id) }
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+enum Digit { Zero, Hash, Question }
+
+@derive(Copy, Eq)
+enum DatePart {
+    Year(u64)
+    BuddhistYear(u64)
+    Month(u64)
+    Day(u64)
+    Weekday(u64)
+    Hour(u64)
+    Minute(u64)
+    Second(u64)
+    /// Digits after the point of the seconds.
+    Fraction(u64)
+    AmPm { short: bool, lower: bool }
+    ElapsedHours(u64)
+    ElapsedMinutes(u64)
+    ElapsedSeconds(u64)
+}
+
+@derive(Eq)
+enum FormatToken {
+    Literal(str)
+    /// Repeats to fill the cell.
+    Fill(u32)
+    Text
+    General
+    Digit(Digit)
+    Point
+    Comma
+    Percent
+    Exponent { plus: bool }
+    Slash
+    Date(DatePart)
+}
+
+@inline
+fn FormatToken.is_digit(t: FormatToken) -> bool { t is .Digit(_) }
+
+@derive(Copy, Eq)
+enum Comparison { None, Less, LessOrEqual, Greater, GreaterOrEqual, Equal, NotEqual }
+
+struct Section {
+    color: Option<drawing.Color> = .None
+    comparison: Comparison = .None
+    bound: f64 = 0.0
+    tokens: Vec<FormatToken> = []
+    is_date: bool = false
+    has_text: bool = false
+    /// What a section for digits needs to know of its tokens.
+    plan: DigitPlan = DigitPlan {}
+}
+
+/// Where the digits of a section are. Worked out once, as sheets show many numbers in few formats.
+struct DigitPlan {
+    has_digits: bool = false
+    first: u64 = 0
+    percents: u64 = 0
+    /// The slash of a fraction, or the number of tokens.
+    slash: u64 = 0
+    is_fraction: bool = false
+    has_exponent: bool = false
+    has_point: bool = false
+    point: u64 = 0
+    integer_end: u64 = 0
+    mantissa_end: u64 = 0
+    /// Digits before and after the point.
+    whole: u64 = 0
+    decimals: u64 = 0
+    /// Where the first digit before the point is.
+    whole_at: u64 = 0
+    grouped: bool = false
+    /// How many times to divide by a thousand.
+    scale: i32 = 0
+}
+
+fn Section.accepts(s: Section, value: f64) -> bool {
+    match s.comparison {
+        .None => true
+        .Less => value < s.bound
+        .LessOrEqual => value <= s.bound
+        .Greater => value > s.bound
+        .GreaterOrEqual => value >= s.bound
+        .Equal => value == s.bound
+        .NotEqual => value != s.bound
+    }
+}
+
+/// Whether every number that the section accepts is negative, so it writes its own sign.
+fn Section.only_negative(s: Section) -> bool {
+    s.comparison is .Less && s.bound <= 0.0 || s.comparison is .LessOrEqual && s.bound < 0.0
+}
+
+/// A parsed format code.
+pub struct NumberFormat {
+    priv sections: Vec<Section>
+    priv conditional: bool
+}
+
+/// Parses a code. Characters without a meaning are shown as they are.
+pub fn NumberFormat.parse(code: str) -> NumberFormat {
+    let chars: Vec<u32> = []
+    for c in code.chars() {
+        if chars.len() == MAX_CODE_CHARS { break }
+        let scalar: u32 = c
+        chars.push(scalar)
+    }
+    let sections: Vec<Section> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    let quoted = false
+    let bracket = false
+    while i < chars.len() && sections.len() < 4 {
+        let c = chars[i]
+        if c == '"' && !bracket {
+            quoted = !quoted
+        } else if c == '[' && !quoted {
+            bracket = true
+        } else if c == ']' && !quoted {
+            bracket = false
+        } else if (c == '\\' || c == '_' || c == '*') && !quoted && !bracket {
+            i += 1
+        } else if c == ';' && !quoted && !bracket {
+            sections.push(parse_section(chars[start..i]))
+            start = i + 1
+        }
+        i += 1
+    }
+    if sections.len() < 4 { sections.push(parse_section(chars[start..chars.len()])) }
+    let conditional = false
+    for i in 0..std.num.min(sections.len(), 3) {
+        if !(sections[i].comparison is .None) { conditional = true }
+    }
+    NumberFormat { sections: sections, conditional: conditional }
+}
+
+/// Whether numbers are shown as a date, a time, or a duration.
+pub fn NumberFormat.is_date(f: NumberFormat) -> bool { f.sections[0].is_date }
+
+pub fn NumberFormat.is_percent(f: NumberFormat) -> bool {
+    for t in f.sections[0].tokens {
+        if t is .Percent { return true }
+    }
+    false
+}
+
+pub fn NumberFormat.is_general(f: NumberFormat) -> bool {
+    f.sections.len() == 1 && f.sections[0].tokens.len() == 1 && f.sections[0].tokens[0] is .General
+}
+
+/// Whether the format is for text, so typed numbers stay text.
+pub fn NumberFormat.is_text(f: NumberFormat) -> bool {
+    f.sections.len() == 1 && f.sections[0].tokens.len() == 1 && f.sections[0].tokens[0] is .Text
+}
+
+pub fn NumberFormat.format(f: NumberFormat, value: Value, date1904: bool) -> Formatted {
+    match value {
+        .Empty => Formatted {}
+        .Bool(v) => Formatted { text: bool_text(v) }
+        .Error(e) => Formatted { text: e.name() }
+        .Text(text) => f.format_text(text)
+        .Number(v) => f.format_number(v, date1904)
+    }
+}
+
+pub fn bool_text(v: bool) -> str { if v { "TRUE" } else { "FALSE" } }
+
+/// Whether texts are shown as more than themselves.
+pub fn NumberFormat.changes_text(f: NumberFormat) -> bool {
+    if f.sections.len() == 4 { return true }
+    for section in f.sections {
+        if section.has_text { return true }
+    }
+    false
+}
+
+pub fn NumberFormat.format_text(f: NumberFormat, text: str) -> Formatted {
+    let own = f.sections.len()
+    if own == 4 {
+        own = 3
+    } else {
+        for i in 0..f.sections.len() {
+            if f.sections[i].has_text {
+                own = i
+                break
+            }
+        }
+    }
+    if own == f.sections.len() { return Formatted { text: text.clone() } }
+    let section = f.sections[own]
+    let out = Formatted { color: section.color }
+    for token in section.tokens {
+        match token {
+            .Literal(s) => out.text.push(s)
+            .Text | .General => out.text.push(text)
+            .Fill(c) => { out.fill = .Some(Filler { at: out.text.len(), char: c }) }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn NumberFormat.format_number(f: NumberFormat, value: f64, date1904: bool) -> Formatted {
+    if !value.is_finite() { return Formatted { text: "#NUM!" } }
+    let count = std.num.min(f.sections.len(), 3)
+    let own: u64 = 0
+    let signed = true
+    if f.conditional {
+        // A section without a condition takes what the ones before it left.
+        while own < count && !f.sections[own].accepts(value) { own += 1 }
+        if own == count { return Formatted { text: UNPRINTABLE } }
+        signed = !f.sections[own].only_negative()
+    } else if value < 0.0 && count >= 2 {
+        own = 1
+        signed = false
+    } else if value == 0.0 && count >= 3 {
+        own = 2
+    }
+    let section = f.sections[own]
+    let out = Formatted {}
+    if section.is_date {
+        // The sign of a duration or date is part of its value.
+        format_date(section.tokens, if signed { value } else { value.abs() }, date1904, mut out)
+    } else {
+        format_digits(section, value.abs(), value < 0.0 && signed, mut out)
+    }
+    out.color = section.color
+    out
+}
+
+/// Formats with a code that is not used again soon. See [[FormatCache]] for many values.
+pub fn format_value(code: str, value: Value, date1904: bool) -> Formatted { NumberFormat.parse(code).format(value, date1904) }
+
+/// Parsed formats by their codes. Sheets have many cells and few formats.
+pub struct FormatCache {
+    priv places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    priv formats: Vec<NumberFormat> = []
+    /// The last code that was asked for, as neighbors often share it.
+    priv last_code: str = ""
+    priv last: u64 = 0
+}
+
+pub fn FormatCache.new() -> FormatCache { FormatCache {} }
+
+/// The place of the format with this code, for [[FormatCache.at]]. It holds until the next call.
+pub fn FormatCache.place(mut c: FormatCache, code: str) -> u64 {
+    if c.last < c.formats.len() && c.last_code == code { return c.last }
+    let at = c.places.get_cloned(code) ?? c.formats.len()
+    if at == c.formats.len() {
+        if at >= MAX_CACHED_FORMATS {
+            c.places = std.BTreeMap.new()
+            c.formats.clear()
+            at = 0
+        }
+        c.formats.push(NumberFormat.parse(code))
+        c.places.insert(code.clone(), at)
+    }
+    c.last = at
+    c.last_code = code.clone()
+    at
+}
+
+pub fn FormatCache.at(c: FormatCache, place: u64) -> view NumberFormat { c.formats[place] }
+
+pub fn FormatCache.format(mut c: FormatCache, code: str, value: Value, date1904: bool) -> Formatted {
+    let at = c.place(code)
+    c.formats[at].format(value, date1904)
+}
+
+fn text_of(chars: [u32], start: u64, end: u64) -> str {
+    let s = ""
+    for i in start..std.num.min(end, chars.len()) { s.push_scalar(chars[i]) }
+    s
+}
+
+fn lower(c: u32) -> u32 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+fn color_by_name(name: str) -> Option<drawing.Color> {
+    let small = std.text.ascii_lower_str(name)
+    let rgb: [u8; 3] = match small {
+        "black" => [0, 0, 0]
+        "blue" => [0, 0, 255]
+        "cyan" => [0, 255, 255]
+        "green" => [0, 128, 0]
+        "magenta" => [255, 0, 255]
+        "red" => [255, 0, 0]
+        "white" => [255, 255, 255]
+        "yellow" => [255, 192, 0]
+        _ => {
+            if !small.starts_with("color") { return .None }
+            let index = parse_count(trim(small[5..small.len()])) ?? return .None
+            // Color1 to Color56 are the palette of the workbook, which starts at index 8.
+            if index > 1000 { return .None }
+            return indexed_color(index + 7)
+        }
+    }
+    .Some(drawing.Color.rgb(rgb[0], rgb[1], rgb[2]))
+}
+
+/// Reads a condition such as `<=5` into the section.
+fn read_condition(raw: str, mut section: Section) -> bool {
+    let (comparison, length): (Comparison, u64) = if raw.starts_with("<=") {
+        (.LessOrEqual, 2)
+    } else if raw.starts_with(">=") {
+        (.GreaterOrEqual, 2)
+    } else if raw.starts_with("<>") {
+        (.NotEqual, 2)
+    } else if raw.starts_with("<") {
+        (.Less, 1)
+    } else if raw.starts_with(">") {
+        (.Greater, 1)
+    } else if raw.starts_with("=") {
+        (.Equal, 1)
+    } else {
+        return false
+    }
+    let bound = parse_float(trim(raw[length..raw.len()])) ?? return false
+    section.comparison = comparison
+    section.bound = bound
+    true
+}
+
+fn push_literal(mut tokens: Vec<FormatToken>, text: str) {
+    let last = tokens.len()
+    if last > 0 {
+        if tokens[last - 1] is .Literal(_) {
+            // Taken out and put back, as a pattern lends its text only for reading.
+            let old = tokens.pop() catch { NotFound { .. } => FormatToken.Text }
+            if old is .Literal(s) {
+                let longer = s.clone()
+                longer.push(text)
+                tokens.push(.Literal(longer))
+            }
+            return
+        }
+    }
+    tokens.push(.Literal(text.clone()))
+}
+
+/// How often the letter at `start` repeats, ignoring case.
+fn run_length(chars: [u32], start: u64) -> u64 {
+    let letter = lower(chars[start])
+    let end = start
+    while end < chars.len() && lower(chars[end]) == letter { end += 1 }
+    end - start
+}
+
+fn has_word(chars: [u32], start: u64, word: str) -> bool {
+    if chars.len() - start < word.len() { return false }
+    for i in 0..word.len() {
+        if lower(chars[start + i]) != word.byte(i).to_u32() { return false }
+    }
+    true
+}
+
+fn parse_section(chars: [u32]) -> Section {
+    let section = Section {}
+    let literal = ""
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = chars[i]
+        let next: u32 = if i + 1 < chars.len() { chars[i + 1] } else { 0 }
+        let has_next = i + 1 < chars.len()
+        // Literals gather until something else follows.
+        if c == '"' {
+            let end = i + 1
+            while end < chars.len() && chars[end] != '"' {
+                literal.push_scalar(chars[end])
+                end += 1
+            }
+            if end == i + 1 { section.end_literal(mut literal, true) }
+            i = end + 1
+            continue
+        }
+        if c == '\\' {
+            if has_next { literal.push_scalar(next) }
+            i += 2
+            continue
+        }
+        if c == '_' {
+            if has_next { literal.push(" ") }
+            i += 2
+            continue
+        }
+        if c == '[' {
+            let end = i + 1
+            while end < chars.len() && chars[end] != ']' { end += 1 }
+            read_bracket(text_of(chars, i + 1, end), mut section, mut literal)
+            i = end + 1
+            continue
+        }
+        let token: FormatToken = .Text
+        let length: u64 = 1
+        let is_literal = false
+        match c {
+            '*' => {
+                length = 2
+                if !has_next {
+                    i += 2
+                    continue
+                }
+                token = .Fill(next)
+            }
+            '@' => {}
+            '0' => { token = .Digit(.Zero) }
+            '#' => { token = .Digit(.Hash) }
+            '?' => { token = .Digit(.Question) }
+            '.' => {
+                let zeros: u64 = 0
+                while i + 1 + zeros < chars.len() && chars[i + 1 + zeros] == '0' { zeros += 1 }
+                if zeros > 0 && section.is_after_seconds() {
+                    token = .Date(.Fraction(std.num.min(zeros, 9)))
+                    length = zeros + 1
+                } else {
+                    token = .Point
+                }
+            }
+            ',' => { token = .Comma }
+            '%' => { token = .Percent }
+            '/' => { token = .Slash }
+            _ => {
+                let letter = lower(c)
+                let run = run_length(chars, i)
+                if letter == 'e' && (next == '+' || next == '-') {
+                    token = .Exponent { plus: next == '+' }
+                    length = 2
+                } else if has_word(chars, i, "general") {
+                    token = .General
+                    length = 7
+                } else if has_word(chars, i, "am/pm") {
+                    token = .Date(.AmPm { short: false, lower: false })
+                    length = 5
+                } else if has_word(chars, i, "a/p") {
+                    token = .Date(.AmPm { short: true, lower: c == 'a' })
+                    length = 3
+                } else {
+                    length = run
+                    match letter {
+                        'y' => { token = .Date(.Year(run)) }
+                        'e' => { token = .Date(.Year(4)) }
+                        'b' => { token = .Date(.BuddhistYear(run)) }
+                        'm' => { token = .Date(.Month(run)) }
+                        'd' => { token = .Date(if run >= 3 { .Weekday(run) } else { .Day(run) }) }
+                        'h' => { token = .Date(.Hour(run)) }
+                        's' => { token = .Date(.Second(run)) }
+                        'a' if run >= 3 => { token = .Date(.Weekday(run)) }
+                        _ => {
+                            is_literal = true
+                            length = 1
+                        }
+                    }
+                }
+            }
+        }
+        if is_literal {
+            literal.push_scalar(c)
+        } else {
+            section.end_literal(mut literal, false)
+            section.tokens.push(token)
+        }
+        i += length
+    }
+    section.end_literal(mut literal, false)
+    section.finish()
+    section
+}
+
+/// Moves the text that was gathered into the tokens. An empty text counts too where `is_wanted`.
+fn Section.end_literal(mut s: Section, mut literal: str, is_wanted: bool) {
+    if literal.is_empty() && !is_wanted { return }
+    push_literal(mut s.tokens, literal)
+    literal = ""
+}
+
+fn read_bracket(inner: str, mut section: Section, mut literal: str) {
+    if inner.starts_with("$$") {
+        let end = inner.find("-") catch { NotFound { .. } => inner.len() }
+        literal.push(inner[1..end])
+        if end == 1 { section.end_literal(mut literal, true) }
+        return
+    }
+    let small = std.text.ascii_lower_str(inner)
+    let same = !small.is_empty()
+    for i in 1..small.len() {
+        if small.byte(i) != small.byte(0) { same = false }
+    }
+    let part: Option<DatePart> = .None
+    if same {
+        match small.byte(0) {
+            'h' => { part = .Some(.ElapsedHours(small.len())) }
+            'm' => { part = .Some(.ElapsedMinutes(small.len())) }
+            's' => { part = .Some(.ElapsedSeconds(small.len())) }
+            _ => {}
+        }
+    }
+    if part is .Some(p) {
+        section.end_literal(mut literal, false)
+        section.tokens.push(.Date(p))
+        return
+    }
+    if read_condition(inner, mut section) { return }
+    if color_by_name(inner) is .Some(color) { section.color = .Some(color) }
+}
+
+/// Whether the last date part is one of seconds, with nothing but text after it.
+fn Section.is_after_seconds(s: Section) -> bool {
+    let i = s.tokens.len()
+    while i > 0 {
+        i -= 1
+        match s.tokens[i] {
+            .Date(part) => return part is .Second(_) || part is .ElapsedSeconds(_)
+            .Literal(_) => {}
+            _ => return false
+        }
+    }
+    false
+}
+
+/// Tells minutes from months, and finds out where the digits are.
+fn Section.finish(mut s: Section) {
+    let parts: Vec<u64> = []
+    for i in 0..s.tokens.len() {
+        if s.tokens[i] is .Date(part) {
+            s.is_date = true
+            if !(part is .AmPm { .. }) { parts.push(i) }
+        }
+        if s.tokens[i] is .Text { s.has_text = true }
+    }
+    // `m` means minutes right after hours or right before seconds.
+    for n in 0..parts.len() {
+        let run: u64 = 0
+        if s.tokens[parts[n]] is .Date(part) {
+            if part is .Month(length) { run = length }
+        }
+        if run == 0 || run > 2 { continue }
+        let is_minute = false
+        if n > 0 {
+            if s.tokens[parts[n - 1]] is .Date(part) { is_minute = part is .Hour(_) || part is .ElapsedHours(_) }
+        }
+        if !is_minute && n + 1 < parts.len() {
+            if s.tokens[parts[n + 1]] is .Date(part) { is_minute = part is .Second(_) || part is .ElapsedSeconds(_) }
+        }
+        if is_minute { s.tokens[parts[n]] = .Date(.Minute(run)) }
+    }
+    s.plan = plan_digits(s.tokens)
+}
+
+fn plan_digits(tokens: [FormatToken]) -> DigitPlan {
+    let count = tokens.len()
+    let p = DigitPlan { slash: count, mantissa_end: count, integer_end: count }
+    for i in 0..count {
+        match tokens[i] {
+            .Digit(_) => {
+                if !p.has_digits { p.first = i }
+                p.has_digits = true
+            }
+            .Percent => { p.percents += 1 }
+            .Slash => { p.slash = std.num.min(p.slash, i) }
+            .Exponent { .. } => {
+                if !p.has_exponent { p.mantissa_end = i }
+                p.has_exponent = true
+            }
+            _ => {}
+        }
+    }
+    if !p.has_digits { return p }
+    if p.slash > p.first {
+        for i in p.slash + 1..count {
+            if tokens[i].is_digit() || tokens[i] is .Literal(_) { p.is_fraction = true }
+        }
+    }
+    p.integer_end = p.mantissa_end
+    for i in 0..p.mantissa_end {
+        if tokens[i] is .Point {
+            p.has_point = true
+            p.point = i
+            p.integer_end = i
+            break
+        }
+    }
+    let last_whole: u64 = 0
+    for i in 0..p.integer_end {
+        if !tokens[i].is_digit() { continue }
+        if p.whole == 0 { p.whole_at = i }
+        p.whole += 1
+        last_whole = i
+    }
+    let last = if p.whole > 0 { last_whole } else { p.first }
+    for i in p.integer_end..p.mantissa_end {
+        if tokens[i].is_digit() && p.decimals < MAX_DECIMALS {
+            p.decimals += 1
+            last = i
+        }
+    }
+    // A comma between digits groups thousands. After the last digit it divides by a thousand.
+    if p.whole > 0 {
+        for i in p.whole_at..last_whole {
+            if tokens[i] is .Comma { p.grouped = true }
+        }
+        if p.has_point {
+            for i in last_whole + 1..p.point {
+                if tokens[i] is .Comma { p.scale += 1 }
+            }
+        }
+    }
+    let i = last + 1
+    while i < p.mantissa_end && tokens[i] is .Comma {
+        p.scale += 1
+        i += 1
+    }
+    p
+}
+
+fn format_digits(section: Section, value: f64, negative: bool, mut out: Formatted) {
+    let tokens: [FormatToken] = section.tokens
+    let plan = section.plan
+    if negative { out.text.push("-") }
+    if !plan.has_digits {
+        let has_value = false
+        for token in tokens {
+            match token {
+                .Literal(s) => out.text.push(s)
+                .General | .Text => {
+                    has_value = true
+                    push_general(mut out.text, value)
+                }
+                .Fill(c) => { out.fill = .Some(Filler { at: out.text.len(), char: c }) }
+                .Percent => out.text.push("%")
+                .Point => out.text.push(".")
+                .Comma => out.text.push(",")
+                .Slash => out.text.push("/")
+                _ => {}
+            }
+        }
+        // A section made of nothing but literals, such as "-" for zero, shows no sign.
+        if negative && !has_value {
+            out.text = out.text[1..out.text.len()].clone()
+            if out.fill is .Some(fill) { out.fill = .Some(Filler { at: fill.at - 1, char: fill.char }) }
+        }
+        return
+    }
+    if plan.is_fraction {
+        format_fraction(tokens, plan, value * powi(100.0, plan.percents.to_i64()), mut out)
+        return
+    }
+    let digits = Decimal.new(value)
+    digits.point = digits.point + 2 * plan.percents.to_i32() - 3 * plan.scale
+    let power: i32 = 0
+    if plan.has_exponent {
+        let width = std.num.max(plan.whole, 1).to_i32()
+        if !digits.is_zero() {
+            power = digits.point - 1
+            if width > 1 { power = (power.to_i64().div_floor(width.to_i64()) * width.to_i64()).to_i32() }
+            digits.point -= power
+            let before = digits.point
+            digits.round(plan.decimals.to_i32())
+            if digits.point > before && digits.point > width {
+                power += width
+                digits.point -= width
+            }
+        }
+    } else {
+        digits.round(plan.decimals.to_i32())
+    }
+    // How many digits there are before the point, and after it.
+    let whole = digits.whole_digits().to_u64()
+    let used = digits.decimals_used().to_u64()
+    let place = plan.whole
+    let decimal: u64 = 0
+    let i: u64 = 0
+    while i < tokens.len() {
+        match tokens[i] {
+            .Literal(s) => out.text.push(s)
+            .Fill(c) => { out.fill = .Some(Filler { at: out.text.len(), char: c }) }
+            .Text | .General => push_general(mut out.text, value)
+            .Percent => out.text.push("%")
+            .Slash => out.text.push("/")
+            .Digit(kind) => {
+                if i < plan.integer_end {
+                    place -= 1
+                    if i == plan.whole_at && whole > place {
+                        // The first placeholder shows all remaining digits.
+                        for n in 0..whole - place { push_grouped(mut out.text, digits.digit(n.to_i32()), whole - 1 - n, plan.grouped) }
+                    } else if whole > place {
+                        push_grouped(mut out.text, digits.digit((whole - 1 - place).to_i32()), place, plan.grouped)
+                    } else if kind is .Zero {
+                        push_grouped(mut out.text, 0, place, plan.grouped)
+                    } else if kind is .Question {
+                        out.text.push(" ")
+                    }
+                } else if i < plan.mantissa_end && decimal < MAX_DECIMALS {
+                    if decimal < used || kind is .Zero {
+                        out.text.push_ascii(std.text.Ascii('0' + digits.decimal(decimal.to_i32())))
+                    } else if kind is .Question {
+                        out.text.push(" ")
+                    }
+                    decimal += 1
+                }
+            }
+            .Point => {
+                if plan.has_point && plan.point == i && plan.whole == 0 { digits.push_whole(mut out.text) }
+                out.text.push(".")
+            }
+            .Exponent { plus } => {
+                if i == plan.mantissa_end {
+                    out.text.push("E")
+                    if power < 0 {
+                        out.text.push("-")
+                    } else if plus {
+                        out.text.push("+")
+                    }
+                    let end = i + 1
+                    while end < tokens.len() && tokens[end].is_digit() { end += 1 }
+                    push_padded(mut out.text, power.unsigned_abs().to_u64(), end - i - 1)
+                    i = end
+                    continue
+                }
+            }
+            .Comma | .Date(_) => {}
+        }
+        i += 1
+    }
+}
+
+@inline
+fn push_grouped(mut text: str, digit: u8, position: u64, grouped: bool) {
+    text.push_ascii(std.text.Ascii('0' + digit))
+    if grouped && position > 0 && position % 3 == 0 { text.push(",") }
+}
+
+/// The closest fraction whose denominator is at most `max`.
+pub fn closest_fraction(value: f64, max: u64) -> (u64, u64) {
+    let (p0, q0, p1, q1) = (0u64, 1u64, 1u64, 0u64)
+    let x = value
+    for _ in 0..64 {
+        let floor = x.floor()
+        if floor >= 1e15 { break }
+        let a = to_u64_sat(floor)
+        let q2 = a.saturating_mul(q1).saturating_add(q0)
+        if q2 > max {
+            // A smaller last term can still be closer than the one before.
+            let k = (max - q0) / std.num.max(q1, 1)
+            let p = k.saturating_mul(p1).saturating_add(p0)
+            let q = k * q1 + q0
+            if q1 == 0 || (p.to_f64() / q.to_f64() - value).abs() < (p1.to_f64() / q1.to_f64() - value).abs() { return (p, q) }
+            break
+        }
+        let p2 = a.saturating_mul(p1).saturating_add(p0)
+        p0 = p1
+        q0 = q1
+        p1 = p2
+        q1 = q2
+        let rest = x - a.to_f64()
+        if rest < 1e-12 { break }
+        x = 1.0 / rest
+    }
+    (p1, std.num.max(q1, 1))
+}
+
+fn push_spaces(mut s: str, count: u64) { for _ in 0..count { s.push(" ") } }
+
+fn format_fraction(tokens: [FormatToken], plan: DigitPlan, value: f64, mut out: Formatted) {
+    let slash = plan.slash
+    // The numerator is the run of placeholders right before the slash.
+    let numerator_end = slash
+    while numerator_end > 0 && !tokens[numerator_end - 1].is_digit() { numerator_end -= 1 }
+    let numerator_start = numerator_end
+    while numerator_start > 0 && tokens[numerator_start - 1].is_digit() { numerator_start -= 1 }
+    let has_whole = plan.first < numerator_start
+    let denominator_end = slash + 1
+    let fixed = ""
+    let places: u64 = 0
+    while denominator_end < tokens.len() {
+        let is_last = false
+        match tokens[denominator_end] {
+            .Digit(kind) => {
+                places += 1
+                if kind is .Zero { fixed.push("0") }
+            }
+            .Literal(s) => {
+                let end = leading_digits(s)
+                if end == 0 { break }
+                fixed.push(s[0..end])
+                is_last = true
+            }
+            _ => break
+        }
+        denominator_end += 1
+        if is_last { break }
+    }
+    let whole = if has_whole { value.trunc() } else { 0.0 }
+    let part = value - whole
+    let denominator = parse_count(fixed) ?? 0
+    let numerator: u64 = 0
+    if denominator > 0 {
+        numerator = to_u64_sat((part * denominator.to_f64()).round())
+    } else {
+        let (p, q) = closest_fraction(part, TENS[std.num.clamp(places, 1, 7)] - 1)
+        numerator = p
+        denominator = q
+    }
+    if has_whole && numerator == denominator {
+        whole += 1.0
+        numerator = 0
+    }
+    let hide = has_whole && numerator == 0
+    for i in 0..tokens.len() {
+        match tokens[i] {
+            .Digit(_) => {
+                if i < numerator_start {
+                    if i == plan.first && (whole > 0.0 || numerator == 0) { push_general(mut out.text, whole) }
+                } else if i == numerator_start {
+                    let width = numerator_end - numerator_start
+                    if hide {
+                        push_spaces(mut out.text, width)
+                    } else {
+                        std.text.push_u64_pad_start(mut out.text, numerator, width, std.text.Char(' '))
+                    }
+                }
+            }
+            .Slash => {
+                if i != slash { continue }
+                out.text.push(if hide { " " } else { "/" })
+                let length = std.text.decimal_len(denominator)
+                if hide {
+                    push_spaces(mut out.text, std.num.max(places, length))
+                } else {
+                    std.text.push_u64(mut out.text, denominator)
+                    if places > length { push_spaces(mut out.text, places - length) }
+                }
+            }
+            .Literal(s) => {
+                let start: u64 = if i > slash && i < denominator_end { leading_digits(s) } else { 0 }
+                out.text.push(s[start..s.len()])
+            }
+            .Percent => {
+                if i < slash || i >= denominator_end { out.text.push("%") }
+            }
+            .Fill(c) => {
+                if i < slash || i >= denominator_end { out.fill = .Some(Filler { at: out.text.len(), char: c }) }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn leading_digits(s: str) -> u64 {
+    let end: u64 = 0
+    while end < s.len() && is_digit(s.byte(end)) { end += 1 }
+    end
+}
+
+fn format_date(tokens: [FormatToken], value: f64, date1904: bool, mut out: Formatted) {
+    let decimals: u64 = 0
+    let elapsed = false
+    let half_day = false
+    for token in tokens {
+        if token is .Date(part) {
+            match part {
+                .Fraction(n) => { decimals = std.num.max(decimals, n) }
+                .ElapsedHours(_) | .ElapsedMinutes(_) | .ElapsedSeconds(_) => { elapsed = true }
+                .AmPm { .. } => { half_day = true }
+                _ => {}
+            }
+        }
+    }
+    // Only durations and the 1904 system can show time before the first day.
+    let negative = value < 0.0 && (elapsed || date1904)
+    let size = if negative { value.abs() } else { value }
+    let .Some(parts) = date_parts(size, date1904 && !negative && !elapsed, decimals) else {
+        out.text.push(UNPRINTABLE)
+        return
+    }
+    let unit = EXACT_TENS[decimals]
+    let total_seconds = to_u64_sat(((size * 86_400.0 * unit).round() / unit).floor())
+    if negative { out.text.push("-") }
+    let year = parts.year.to_u64()
+    for token in tokens {
+        match token {
+            .Literal(s) => out.text.push(s)
+            .Fill(c) => { out.fill = .Some(Filler { at: out.text.len(), char: c }) }
+            .Slash => out.text.push("/")
+            .Comma => out.text.push(",")
+            .Point => out.text.push(".")
+            .Digit(kind) => { if kind is .Zero { out.text.push("0") } }
+            .Date(part) => match part {
+                .Year(run) => push_year(mut out.text, year, run)
+                .BuddhistYear(run) => push_year(mut out.text, year + 543, run)
+                .Month(run) => {
+                    let name = LONG_MONTHS[(parts.month - 1).to_u64()]
+                    match run {
+                        1 | 2 => push_padded(mut out.text, parts.month.to_u64(), run)
+                        3 => out.text.push(name[0..3])
+                        5 => out.text.push(name[0..1])
+                        _ => out.text.push(name)
+                    }
+                }
+                .Day(run) => push_padded(mut out.text, parts.day.to_u64(), std.num.min(run, 2))
+                .Weekday(run) => {
+                    let name = LONG_DAYS[(parts.weekday % 7).to_u64()]
+                    out.text.push(if run == 3 { name[0..3] } else { name })
+                }
+                .Hour(run) => {
+                    let hour = parts.hour
+                    if half_day { hour = if hour % 12 == 0 { 12 } else { hour % 12 } }
+                    push_padded(mut out.text, hour.to_u64(), std.num.min(run, 2))
+                }
+                .Minute(run) => push_padded(mut out.text, parts.minute.to_u64(), std.num.min(run, 2))
+                .Second(run) => push_padded(mut out.text, parts.second.to_u64(), std.num.min(run, 2))
+                .Fraction(places) => {
+                    out.text.push(".")
+                    push_padded(mut out.text, parts.nanos.to_u64() / TENS[9 - std.num.min(places, 9)], std.num.min(places, 9))
+                }
+                .AmPm { short, lower } => {
+                    let word = if parts.hour < 12 { if lower { "am" } else { "AM" } } else if lower { "pm" } else { "PM" }
+                    out.text.push(if short { word[0..1] } else { word })
+                }
+                .ElapsedHours(run) => push_padded(mut out.text, total_seconds / 3600, run)
+                .ElapsedMinutes(run) => push_padded(mut out.text, total_seconds / 60, run)
+                .ElapsedSeconds(run) => push_padded(mut out.text, total_seconds, run)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn push_year(mut s: str, year: u64, run: u64) {
+    if run <= 2 { push_padded(mut s, year % 100, 2) } else { push_padded(mut s, year, 4) }
+}

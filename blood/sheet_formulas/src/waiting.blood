@@ -1,0 +1,189 @@
+/// Which formula gives a cell its value, and which cells still wait for theirs.
+///
+/// Formulas ask for areas of many cells again and again, most of them without any that waits. Columns, stretches of 4096
+/// rows and stretches of 64 rows each know whether anything in them waits, so an area costs a few steps however large it is.
+namespace sheet_formulas
+
+@derive(Default)
+struct Waiting { sheets: Vec<Grid> = [] }
+
+@derive(Default)
+struct Grid {
+    /// How many cells wait.
+    count: u64 = 0
+    /// Places in `columns` plus one, by the number of the column.
+    by_col: Vec<u32> = []
+    /// The columns that are there, from left to right.
+    order: Vec<u32> = []
+    columns: Vec<GridColumn> = []
+    /// For each stretch of 4096 rows, which of its 64 leaves have cells that wait, and where the leaves are.
+    chunks: Vec<u64> = []
+    chunk_leaves: Vec<u32> = []
+    /// For each stretch of 64 rows, which cells wait, and the formula of each cell plus one.
+    leaves: Vec<u64> = []
+    owners: Vec<u32> = []
+}
+
+struct GridColumn {
+    count: u64 = 0
+    /// Places of its stretches plus one, from the top down.
+    chunks: Vec<u32> = []
+}
+
+fn Waiting.new(sheets: u64) -> Waiting {
+    let w = Waiting {}
+    for _ in 0..sheets { w.sheets.push(Grid {}) }
+    w
+}
+
+/// Where a leaf is, or nothing when there is no formula near this cell.
+@inline
+fn Grid.leaf(g: Grid, row: u32, col: u32) -> Option<u64> {
+    if col.to_u64() >= g.by_col.len() { return .None }
+    let column = g.by_col[col.to_u64()].to_u64()
+    if column == 0 { return .None }
+    let at = (row >> 12).to_u64()
+    if at >= g.columns[column - 1].chunks.len() { return .None }
+    let chunk = g.columns[column - 1].chunks[at].to_u64()
+    if chunk == 0 { return .None }
+    let leaf = g.chunk_leaves[(chunk - 1) * 64 + (row >> 6 & 63).to_u64()].to_u64()
+    if leaf == 0 { .None } else { .Some(leaf - 1) }
+}
+
+/// The same, and makes what is missing.
+fn Grid.make_leaf(mut g: Grid, row: u32, col: u32) -> u64 {
+    if g.leaf(row, col) is .Some(leaf) { return leaf }
+    while g.by_col.len() <= col.to_u64() { g.by_col.push(0) }
+    if g.by_col[col.to_u64()] == 0 {
+        g.columns.push(GridColumn {})
+        g.by_col[col.to_u64()] = g.columns.len().to_u32()
+        let at = g.order.len()
+        while at > 0 && g.order[at - 1] > col { at -= 1 }
+        g.order.push(col)
+        take_last_to(mut g.order, at)
+    }
+    let column = g.by_col[col.to_u64()].to_u64() - 1
+    let at = (row >> 12).to_u64()
+    while g.columns[column].chunks.len() <= at { g.columns[column].chunks.push(0) }
+    if g.columns[column].chunks[at] == 0 {
+        g.chunks.push(0)
+        for _ in 0u64..64 { g.chunk_leaves.push(0) }
+        g.columns[column].chunks[at] = g.chunks.len().to_u32()
+    }
+    let slot = (g.columns[column].chunks[at] - 1).to_u64() * 64 + (row >> 6 & 63).to_u64()
+    g.leaves.push(0)
+    for _ in 0u64..64 { g.owners.push(0) }
+    g.chunk_leaves[slot] = g.leaves.len().to_u32()
+    g.leaves.len() - 1
+}
+
+/// Says which formula gives the cell its value.
+fn Waiting.own(mut w: Waiting, k: Key, formula: u32) {
+    let leaf = w.sheets[k.sheet.to_u64()].make_leaf(k.row, k.col)
+    w.sheets[k.sheet.to_u64()].owners[leaf * 64 + (k.row & 63).to_u64()] = formula + 1
+}
+
+/// The cell belongs to no formula any more.
+fn Waiting.disown(mut w: Waiting, k: Key) {
+    w.finish(k)
+    if w.sheets[k.sheet.to_u64()].leaf(k.row, k.col) is .Some(leaf) {
+        w.sheets[k.sheet.to_u64()].owners[leaf * 64 + (k.row & 63).to_u64()] = 0
+    }
+}
+
+fn Waiting.owner(w: Waiting, k: Key) -> Option<u32> {
+    let g = w.sheets[k.sheet.to_u64()]
+    let leaf = g.leaf(k.row, k.col) ?? return .None
+    let owner = g.owners[leaf * 64 + (k.row & 63).to_u64()]
+    if owner == 0 { .None } else { .Some(owner - 1) }
+}
+
+/// Makes a cell that has a formula wait.
+fn Waiting.wait(mut w: Waiting, k: Key) {
+    let sheet = k.sheet.to_u64()
+    let leaf = w.sheets[sheet].make_leaf(k.row, k.col)
+    let bit = 1u64 << (k.row & 63).to_u64()
+    if w.sheets[sheet].leaves[leaf] & bit != 0 { return }
+    w.sheets[sheet].leaves[leaf] |= bit
+    w.sheets[sheet].count += 1
+    let column = w.sheets[sheet].by_col[k.col.to_u64()].to_u64() - 1
+    w.sheets[sheet].columns[column].count += 1
+    let chunk = (w.sheets[sheet].columns[column].chunks[(k.row >> 12).to_u64()] - 1).to_u64()
+    w.sheets[sheet].chunks[chunk] |= 1u64 << (k.row >> 6 & 63).to_u64()
+}
+
+/// The value of the cell is known now.
+fn Waiting.finish(mut w: Waiting, k: Key) {
+    let sheet = k.sheet.to_u64()
+    let .Some(leaf) = w.sheets[sheet].leaf(k.row, k.col) else { return }
+    let bit = 1u64 << (k.row & 63).to_u64()
+    if w.sheets[sheet].leaves[leaf] & bit == 0 { return }
+    w.sheets[sheet].leaves[leaf] ^= bit
+    w.sheets[sheet].count -= 1
+    let column = w.sheets[sheet].by_col[k.col.to_u64()].to_u64() - 1
+    w.sheets[sheet].columns[column].count -= 1
+    if w.sheets[sheet].leaves[leaf] == 0 {
+        let chunk = (w.sheets[sheet].columns[column].chunks[(k.row >> 12).to_u64()] - 1).to_u64()
+        w.sheets[sheet].chunks[chunk] ^= 1u64 << (k.row >> 6 & 63).to_u64()
+    }
+}
+
+/// Whether the cell holds a formula whose value is not known yet.
+@inline
+fn Waiting.is_waiting(w: Waiting, k: Key) -> bool {
+    if k.sheet.to_u64() >= w.sheets.len() || w.sheets[k.sheet.to_u64()].count == 0 { return false }
+    let g = w.sheets[k.sheet.to_u64()]
+    let leaf = g.leaf(k.row, k.col) ?? return false
+    g.leaves[leaf] >> (k.row & 63).to_u64() & 1 != 0
+}
+
+/// The first cell of an area that waits: from left to right, and in a column from the top down.
+@inline
+fn Waiting.first_in(w: Waiting, p: Place) -> Option<Key> {
+    if p.sheet.to_u64() >= w.sheets.len() || w.sheets[p.sheet.to_u64()].count == 0 { return .None }
+    w.search(p)
+}
+
+fn Waiting.search(w: Waiting, p: Place) -> Option<Key> {
+    let g = w.sheets[p.sheet.to_u64()]
+    let a = p.area
+    // The first column that is not left of the area.
+    let (low, high) = (0u64, g.order.len())
+    while low < high {
+        let middle = low + (high - low) / 2
+        if g.order[middle] < a.left { low = middle + 1 } else { high = middle }
+    }
+    while low < g.order.len() && g.order[low] <= a.right {
+        let col = g.order[low]
+        if g.first_row(g.by_col[col.to_u64()].to_u64() - 1, a.top, a.bottom) is .Some(row) {
+            return .Some(Key { sheet: p.sheet, row, col })
+        }
+        low += 1
+    }
+    .None
+}
+
+fn Grid.first_row(g: Grid, column: u64, top: u32, bottom: u32) -> Option<u32> {
+    if g.columns[column].count == 0 { return .None }
+    let chunks: [u32] = g.columns[column].chunks
+    let last = std.num.min((bottom >> 12).to_u64() + 1, chunks.len())
+    for at in (top >> 12).to_u64()..last {
+        if chunks[at] == 0 { continue }
+        let chunk = (chunks[at] - 1).to_u64()
+        let bits = g.chunks[chunk]
+        if at == (top >> 12).to_u64() { bits &= std.u64.MAX << (top >> 6 & 63).to_u64() }
+        while bits != 0 {
+            let part = bits.trailing_zeros()
+            let first = (at * 64 + part) * 64
+            if first > bottom.to_u64() { return .None }
+            let leaf = g.leaves[(g.chunk_leaves[chunk * 64 + part] - 1).to_u64()]
+            if first < top.to_u64() { leaf &= std.u64.MAX << (top.to_u64() - first) }
+            if leaf != 0 {
+                let row = first + leaf.trailing_zeros()
+                return if row <= bottom.to_u64() { .Some(row.to_u32()) } else { .None }
+            }
+            bits &= bits - 1
+        }
+    }
+    .None
+}

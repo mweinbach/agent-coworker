@@ -1,0 +1,70 @@
+/// Locks on sheets and workbooks. Working out and comparing passwords is the work of the packages that read and edit files.
+namespace sheet_model
+
+/// The longest password that Excel takes.
+pub const MAX_PASSWORD: u64 = 255
+
+/// Something that a protected sheet can still allow.
+@derive(Eq, Show)
+pub struct ProtectionPart {
+    /// The name in operations, and the name in the file.
+    pub name: str
+    pub file_name: str
+    /// Whether it is forbidden when the file says nothing about it.
+    pub is_forbidden: bool
+}
+
+/// In the order of [[Protection.allowed]].
+pub const PROTECTION_PARTS: [ProtectionPart; 15] = [
+    ProtectionPart { name: "select_locked", file_name: "selectLockedCells", is_forbidden: false },
+    ProtectionPart { name: "select_unlocked", file_name: "selectUnlockedCells", is_forbidden: false },
+    ProtectionPart { name: "format_cells", file_name: "formatCells", is_forbidden: true },
+    ProtectionPart { name: "format_columns", file_name: "formatColumns", is_forbidden: true },
+    ProtectionPart { name: "format_rows", file_name: "formatRows", is_forbidden: true },
+    ProtectionPart { name: "insert_columns", file_name: "insertColumns", is_forbidden: true },
+    ProtectionPart { name: "insert_rows", file_name: "insertRows", is_forbidden: true },
+    ProtectionPart { name: "insert_links", file_name: "insertHyperlinks", is_forbidden: true },
+    ProtectionPart { name: "delete_columns", file_name: "deleteColumns", is_forbidden: true },
+    ProtectionPart { name: "delete_rows", file_name: "deleteRows", is_forbidden: true },
+    ProtectionPart { name: "sort", file_name: "sort", is_forbidden: true },
+    ProtectionPart { name: "filter", file_name: "autoFilter", is_forbidden: true },
+    ProtectionPart { name: "pivot_tables", file_name: "pivotTables", is_forbidden: true },
+    ProtectionPart { name: "objects", file_name: "objects", is_forbidden: false },
+    ProtectionPart { name: "scenarios", file_name: "scenarios", is_forbidden: false },
+]
+
+/// A password as the file keeps it.
+@derive(Eq)
+pub enum Password {
+    /// The old check of 16 bits, which many passwords share.
+    Short(u16)
+    Salted { algorithm: str, hash: Vec<u8>, salt: Vec<u8>, spins: u32 }
+}
+
+/// Says only what kind it is, so that it does not end up in a log.
+pub impl std.Show for Password {
+    fn show(p: Password, mut s: str) { s.push(if p is .Short(_) { "Password.Short" } else { "Password.Salted" }) }
+}
+
+@derive(Eq, Show)
+pub struct Protection {
+    pub password: Option<Password> = .None
+    /// Whether each of [[PROTECTION_PARTS]] is allowed.
+    pub allowed: [bool; 15] = [true, true, false, false, false, false, false, false, false, false, false, false, false, true, true]
+}
+
+/// Whether the part with this name in operations is allowed.
+pub fn Protection.allows(p: Protection, name: str) -> bool {
+    for i in 0..PROTECTION_PARTS.len() {
+        if PROTECTION_PARTS[i].name == name { return p.allowed[i] }
+    }
+    false
+}
+
+/// Cells of a protected sheet that can still be edited, some with a password.
+@derive(Eq, Show)
+pub struct EditRange { pub name: str = "", pub areas: Vec<Area> = [], pub has_password: bool = false }
+
+/// The lock on adding, removing, and renaming sheets.
+@derive(Eq, Show)
+pub struct WorkbookLock { pub structure: bool = false, pub password: Option<Password> = .None }

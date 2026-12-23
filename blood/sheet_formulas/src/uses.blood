@@ -1,0 +1,105 @@
+/// Which cells a formula names, and what its result depends on besides them.
+namespace sheet_formulas
+
+/// Visits the cells that a formula names, also those behind defined names, until the closure gives false. Gives whether it
+/// got to the end.
+fn Calc.each_use(mut c: Calc, book: sheet_model.Workbook, key: Key, program: u32, see: |mut Calc, Place| -> bool) -> bool {
+    let p = c.code.programs[program.to_u64()]
+    c.each_use_between(book, key, p.start.to_u64(), p.start.to_u64() + p.len.to_u64(), see)
+}
+
+/// Each name is gone through once, after what uses it, so names that use each other come to an end.
+fn Calc.each_use_between(
+    mut c: Calc
+    book: sheet_model.Workbook
+    key: Key
+    first: u64
+    last: u64
+    see: |mut Calc, Place| -> bool
+) -> bool {
+    let names: Vec<u32> = []
+    let done: u64 = 0
+    let from = first
+    let to = last
+    loop {
+        for at in from..to {
+            let n = c.code.nodes[at]
+            match n.part {
+                .Cell | .Area => {
+                    let area = n.area(key.row, key.col)
+                    if n.link == 0 {
+                        if !see(mut c, Place { sheet: key.sheet, area }) { return false }
+                    } else {
+                        let sheets = c.sheets_of(book, n.link) ?? continue
+                        for sheet in sheets.first..=sheets.last {
+                            if !see(mut c, Place { sheet, area }) { return false }
+                        }
+                    }
+                }
+                .Name | .Named => c.add_name(book, key, n, mut names)
+                .Table => {
+                    let place = try c.table(book, key, n.a, n.b)
+                    if place is .Ok(own) { if !see(mut c, own) { return false } }
+                }
+                _ => {}
+            }
+        }
+        if done == names.len() { return true }
+        let p = c.code.programs[names[done].to_u64()]
+        from = p.start.to_u64()
+        to = from + p.len.to_u64()
+        done += 1
+    }
+}
+
+/// Adds the program of a name unless it is there already.
+fn Calc.add_name(mut c: Calc, book: sheet_model.Workbook, key: Key, n: Node, mut names: Vec<u32>) {
+    if names.is_empty() { c.stamp += 1 }
+    let program = c.named(book, key, if n.part == .Name { n.link } else { 0 }, n.a, n.b) ?? return
+    let at = program.to_u64()
+    for _ in c.seen.len()..at + 1 { c.seen.push(0) }
+    if c.seen[at] == c.stamp { return }
+    c.seen[at] = c.stamp
+    c.left = c.left.saturating_sub(1)
+    names.push(program)
+}
+
+@derive(Copy)
+struct SheetSpan { first: u32, last: u32 }
+
+/// The sheets of a prefix when they are in this workbook.
+fn Calc.sheets_of(mut c: Calc, book: sheet_model.Workbook, link: u32) -> Option<SheetSpan> {
+    let at = (link - 1).to_u64()
+    if c.code.prefixes[at].external { return .None }
+    let first = c.known_sheet(book, at) ?? return .None
+    let end = first
+    if c.code.prefixes[at].last is .Some(last) { end = book.sheet_index(last) ?? return .None }
+    .Some(SheetSpan { first: std.num.min(first, end), last: std.num.max(first, end) })
+}
+
+/// The program of a name as a cell sees it, unless there is none that can be read.
+fn Calc.named(mut c: Calc, book: sheet_model.Workbook, key: Key, link: u32, name: u32, small: u32) -> Option<u32> {
+    let sheet = if link == 0 { key.sheet } else { c.known_sheet(book, (link - 1).to_u64()) ?? return .None }
+    let program = c.name_program(book, sheet, name, small) ?? return .None
+    if program == UNREADABLE { .None } else { .Some(program) }
+}
+
+/// The [[Program]] traits of a formula together with those of the names it uses.
+fn Calc.all_traits(mut c: Calc, book: sheet_model.Workbook, key: Key, program: u32) -> u32 {
+    let names: Vec<u32> = []
+    let done: u64 = 0
+    let p = c.code.programs[program.to_u64()]
+    let traits = p.traits
+    loop {
+        if p.traits & HAS_NAMES != 0 {
+            for at in p.start.to_u64()..p.start.to_u64() + p.len.to_u64() {
+                let n = c.code.nodes[at]
+                if n.part == .Name || n.part == .Named { c.add_name(book, key, n, mut names) }
+            }
+        }
+        if done == names.len() || traits & VOLATILE != 0 { return traits }
+        p = c.code.programs[names[done].to_u64()]
+        traits |= p.traits
+        done += 1
+    }
+}

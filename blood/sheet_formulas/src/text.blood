@@ -1,0 +1,465 @@
+/// Text. Excel counts it in the units of UTF-16.
+namespace sheet_formulas
+
+/// What the codes from 128 to 159 stand for in the letters of Windows.
+const WINDOWS: [u32; 32] = [
+    0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F
+    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178
+]
+
+fn Calc.text_scalar(mut c: Calc, book: sheet_model.Workbook, fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    match fun {
+        .Len => number(units(to_text(v[0])?).to_f64())
+        .Left => {
+            let count = whole_at(v, 1, 1.0)?
+            part(to_text(v[0])?, 0, count)?
+        }
+        .Right => {
+            let text = to_text(v[0])?
+            let count = whole_at(v, 1, 1.0)?
+            part(text, std.num.max(units(text).to_i64() - count, 0), count)?
+        }
+        .Mid => {
+            let start = whole_at(v, 1, 1.0)?
+            if start < 1 { fail .Error(.Value) }
+            let text = to_text(v[0])?
+            part(text, start - 1, whole_at(v, 2, 0.0)?)?
+        }
+        // Letters that need two others to be written large, such as ß, stay as they are.
+        .Upper => .Text(std.text.upper(to_text(v[0])?))
+        .Lower => .Text(small_text(to_text(v[0])?))
+        .Proper => .Text(proper(to_text(v[0])?))
+        .Trim => {
+            let text = to_text(v[0])?
+            let out = ""
+            let b: [u8] = text
+            let at: u64 = 0
+            while at < b.len() {
+                let start = at
+                while at < b.len() && b[at] != ' ' { at += 1 }
+                if at > start {
+                    if !out.is_empty() { out.push(" ") }
+                    out.push(text[start..at])
+                }
+                at += 1
+            }
+            .Text(out)
+        }
+        .Clean => {
+            let out = ""
+            for letter in to_text(v[0])?.chars() { if letter >= 32 { out.push_scalar(letter) } }
+            .Text(out)
+        }
+        .Exact => {
+            let a = to_text(v[0])?
+            .Bool(a == to_text(v[1])?)
+        }
+        .Rept => {
+            let text = to_text(v[0])?
+            let count = whole_at(v, 1, 0.0)?
+            if count < 0 { fail .Error(.Value) }
+            if text.is_empty() { return .Text("") }
+            if count.to_u64() > sheet_model.MAX_CELL_CHARS / text.len() { fail .Error(.Value) }
+            .Text(std.text.repeat(text, count.to_u64()))
+        }
+        .Concatenate => {
+            let out = ""
+            for i in 0..v.len() { push_text(mut out, v[i])? }
+            limited(out)?
+        }
+        .Substitute => substitute(v)?
+        .Replace => {
+            let text = to_text(v[0])?
+            let start = whole_at(v, 1, 1.0)?
+            let count = whole_at(v, 2, 0.0)?
+            if start < 1 || count < 0 { fail .Error(.Value) }
+            let size = units(text)
+            let from = std.num.min((start - 1).to_u64(), size)
+            let to = std.num.min(from + count.to_u64(), size)
+            let out = cut_units(text, 0, from)
+            push_text(mut out, v[3])?
+            out.push(cut_units(text, to, size))
+            limited(out)?
+        }
+        .Find => {
+            let wanted = to_text(v[0])?
+            let text = to_text(v[1])?
+            let from = place_of_character(text, start_at(v, text)?)
+            let at = text.find_from(wanted, from) catch { NotFound { .. } => fail .Error(.Value) }
+            number(units(text[0..at]).to_f64() + 1.0)
+        }
+        .Search => {
+            let pattern = Pattern.new(to_text(v[0])?)
+            let text = to_text(v[1])?
+            let start = start_at(v, text)?
+            let letters = small_letters(text)
+            c.spend(letters.len() * pattern.parts.len() / 1024)?
+            let at = pattern.find(letters, start) ?? fail .Error(.Value)
+            let place: f64 = 1.0
+            for i in 0..at { place = place + (if letters[i] > 0xFFFF { 2.0 } else { 1.0 }) }
+            number(place)
+        }
+        .Text => {
+            let code = to_text(v[1])?
+            if code.is_empty() { return .Text("") }
+            let value: sheet_model.Value = if v[0].is_empty() { .Number(0.0) } else { v[0].clone() }
+            // Text that reads as a number is formatted as one.
+            if v[0] is .Text(text) {
+                if text_to_number(text) is .Some(n) { value = .Number(n) }
+            }
+            .Text(c.formats.format(code, value, book.date1904).text)
+        }
+        .Value => {
+            if v[0] is .Bool(_) { fail .Error(.Value) }
+            number(to_number(v[0])?)
+        }
+        .Numbervalue => number_value(v)?
+        .Fixed => {
+            let is_grouped = v.len() < 3 || !to_bool(v[2])?
+            c.fixed(v, if is_grouped { "#,##0" } else { "0" }, "")?
+        }
+        .Dollar => c.fixed(v, "$$#,##0", ")")?
+        .Char => {
+            let code = whole_at(v, 0, 0.0)?
+            if code < 1 || code > 255 { fail .Error(.Value) }
+            let out = ""
+            out.push_scalar(if code >= 128 && code < 160 { WINDOWS[(code - 128).to_u64()] } else { code.to_u32() })
+            .Text(out)
+        }
+        .Code => {
+            let first = first_letter(to_text(v[0])?)?
+            if first > 0 && first < 256 && (first < 128 || first >= 160) { return .Number(first.to_f64()) }
+            for i in 0..WINDOWS.len() { if WINDOWS[i] == first { return .Number(i.to_f64() + 128.0) } }
+            .Number(63.0)
+        }
+        .Unichar => {
+            let code = whole_at(v, 0, 0.0)?
+            if code < 1 || code > 0x10FFFF || (code >= 0xD800 && code < 0xE000) { fail .Error(.Value) }
+            let out = ""
+            out.push_scalar(code.to_u32())
+            .Text(out)
+        }
+        .Unicode => .Number(first_letter(to_text(v[0])?)?.to_f64())
+        .Textbefore | .Textafter => {
+            let text = to_text(v[0])?
+            if split_point(v, text)? is .Some(cut) {
+                return .Text(if fun == .Textbefore { text[0..cut.start].clone() } else { text[cut.end..text.len()].clone() })
+            }
+            if v.len() < 6 { fail .Error(.Na) }
+            v[5].clone()
+        }
+        .Datevalue => {
+            let found = sheet_model.parse_date_time(to_text(v[0])?, book.date1904) ?? fail .Error(.Value)
+            number(std.f64.floor(found.value))
+        }
+        _ => {
+            let found = sheet_model.parse_date_time(to_text(v[0])?, false) ?? fail .Error(.Value)
+            number(std.f64.fract(found.value))
+        }
+    }
+}
+
+/// How many units of UTF-16 a text has.
+fn units(text: str) -> u64 {
+    let b: [u8] = text
+    let count: u64 = 0
+    for i in 0..b.len() {
+        // The first byte of each character, and twice for those of four bytes.
+        if b[i] < 0x80 || b[i] >= 0xC0 { count += 1 }
+        if b[i] >= 0xF0 { count += 1 }
+    }
+    count
+}
+
+/// Some units of a text. What is left of a character that was cut in two is the sign for a broken one.
+fn cut_units(text: str, from: u64, to: u64) -> str {
+    let out = ""
+    let at: u64 = 0
+    for c in text.chars() {
+        if at >= to { break }
+        let next = at + (if c > 0xFFFF { 2 } else { 1 })
+        if at >= from && next <= to { out.push_scalar(c) } else if next > from { out.push_scalar(0xFFFD) }
+        at = next
+    }
+    out
+}
+
+fn part(text: str, start: i64, count: i64) -> sheet_model.Value fails { Stop } {
+    if count < 0 { fail .Error(.Value) }
+    let from = start.to_u64()
+    let to = from + count.to_u64()
+    if std.text.is_ascii(text) {
+        let first = std.num.min(from, text.len())
+        return .Text(text[first..std.num.min(to, text.len())].clone())
+    }
+    .Text(cut_units(text, from, to))
+}
+
+/// Small letters. The sigma at the end of a word has its own form.
+fn small_text(text: str) -> str {
+    if std.text.is_ascii(text) { return std.text.lower(text) }
+    let letters: Vec<u32> = []
+    for c in text.chars() { letters.push(scalar_of(c)) }
+    let out = ""
+    for i in 0..letters.len() {
+        if letters[i] == 0x130 {
+            // A dot above the i is all that is left of the Turkish letter.
+            out.push("i")
+            out.push_scalar(0x307)
+        } else if letters[i] == 0x3A3 && i > 0 && is_letter_at(letters, i - 1) && !is_letter_at(letters, i + 1) {
+            out.push_scalar(0x3C2)
+        } else {
+            let one = ""
+            one.push_scalar(letters[i])
+            out.push(std.text.lower(one))
+        }
+    }
+    out
+}
+
+fn is_letter_at(letters: [u32], at: u64) -> bool { at < letters.len() && std.text.is_alphabetic(std.text.Char(letters[at])) }
+
+/// Every word with a large letter at its start.
+fn proper(text: str) -> str {
+    let out = ""
+    let is_inside = false
+    for c in text.chars() {
+        let one = ""
+        one.push_scalar(c)
+        let is_letter = std.text.is_alphabetic(std.text.Char(c))
+        if !is_letter {
+            out.push(one)
+        } else if is_inside {
+            out.push(small_text(one))
+        } else if c == 0xDF {
+            out.push("SS")
+        } else {
+            out.push(std.text.upper(one))
+        }
+        is_inside = is_letter
+    }
+    out
+}
+
+fn check_text(text: str) fails { Stop } {
+    if text.len() > sheet_model.MAX_CELL_CHARS && std.text.char_count(text) > sheet_model.MAX_CELL_CHARS { fail .Error(.Value) }
+}
+
+fn limited(text: str) -> sheet_model.Value fails { Stop } {
+    check_text(text)?
+    sheet_model.Value.text(text)
+}
+
+fn first_letter(text: str) -> u32 fails { Stop } {
+    if text.is_empty() { fail .Error(.Value) }
+    std.text.decode_char(text, 0).c
+}
+
+/// Where FIND and SEARCH start, in characters from zero.
+fn start_at(v: [sheet_model.Value], text: str) -> u64 fails { Stop } {
+    let start = whole_at(v, 2, 1.0)?
+    if start < 1 || start.to_u64() > std.text.char_count(text) + 1 { fail .Error(.Value) }
+    (start - 1).to_u64()
+}
+
+/// The byte where a character starts.
+fn place_of_character(text: str, count: u64) -> u64 {
+    if std.text.is_ascii(text) { return std.num.min(count, text.len()) }
+    let at: u64 = 0
+    for _ in 0..count { if at < text.len() { at += std.text.decode_char(text, at).len } }
+    at
+}
+
+/// SUBSTITUTE
+fn substitute(v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    let text = to_text(v[0])?
+    let old = to_text(v[1])?
+    let new = to_text(v[2])?
+    if old.is_empty() { return .Text(text) }
+    if v.len() < 4 || v[3].is_empty() {
+        // The length is known before the text is made, which could take gigabytes.
+        let count = std.text.count(text, old)
+        let size = std.text.char_count(text) - count * std.text.char_count(old) + count * std.text.char_count(new)
+        if size > sheet_model.MAX_CELL_CHARS { fail .Error(.Value) }
+        return .Text(text.replace(old, new))
+    }
+    let nth = whole_at(v, 3, 1.0)?
+    if nth < 1 { fail .Error(.Value) }
+    let at: u64 = 0
+    loop {
+        at = text.find_from(old, at) catch { NotFound { .. } => return .Text(text) }
+        nth -= 1
+        if nth == 0 { break }
+        at += old.len()
+    }
+    let out = text[0..at].clone()
+    out.push(new)
+    out.push(text[at + old.len()..text.len()])
+    limited(out)?
+}
+
+/// NUMBERVALUE
+fn number_value(v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    let text = to_text(v[0])?
+    let point: u32 = if v.len() > 1 { first_letter(to_text(v[1])?)? } else { 46 }
+    let group: u32 = if v.len() > 2 { first_letter(to_text(v[2])?)? } else { 44 }
+    let plain = ""
+    for c in text.chars() {
+        if c == group || std.text.is_whitespace(std.text.Char(c)) { continue }
+        if c == point { plain.push(".") } else { plain.push_scalar(c) }
+    }
+    if plain.is_empty() { return .Number(0.0) }
+    number(text_to_number(plain) ?? fail .Error(.Value))
+}
+
+/// FIXED and DOLLAR. `close` is there when negative numbers stand in parentheses.
+fn Calc.fixed(mut c: Calc, v: [sheet_model.Value], whole: str, close: str) -> sheet_model.Value fails { Stop } {
+    let value = to_number(v[0])?
+    let digits = std.f64.trunc(number_or(v, 1, 2.0)?)
+    if digits.abs() > 100.0 { fail .Error(.Value) }
+    let code = whole.clone()
+    if digits < 0.0 {
+        let scale = sheet_model.powi(10.0, (-digits).to_i64())
+        value = std.f64.round((value / scale).abs()) * scale * sign_of(value)
+    } else if digits > 0.0 {
+        code.push(".")
+        for _ in 0..std.num.min(digits.to_u64(), 30) { code.push("0") }
+    }
+    if !close.is_empty() { code = "$code;($code)" }
+    .Text(c.formats.format(code, .Number(value), false).text)
+}
+
+@derive(Copy)
+struct Cut { start: u64, end: u64 }
+
+/// Where the text of TEXTBEFORE and TEXTAFTER is cut.
+fn split_point(v: [sheet_model.Value], text: str) -> Option<Cut> fails { Stop } {
+    let separator = to_text(v[1])?
+    let nth = whole_at(v, 2, 1.0)?
+    if nth == 0 { fail .Error(.Value) }
+    if separator.is_empty() { return .Some(if nth > 0 { Cut { start: 0, end: 0 } } else { Cut { start: text.len(), end: text.len() } }) }
+    let ignores_case = whole_at(v, 3, 0.0)? != 0
+    let searched = if ignores_case { std.text.ascii_lower_str(text) } else { text.clone() }
+    let wanted = if ignores_case { std.text.ascii_lower_str(separator) } else { separator.clone() }
+    let found: Vec<u64> = []
+    // The end of the text can count as a separator.
+    let end_counts = whole_at(v, 4, 0.0)? != 0
+    if end_counts && nth < 0 { found.push(0) }
+    let at: u64 = 0
+    loop {
+        at = searched.find_from(wanted, at) catch { NotFound { .. } => break }
+        found.push(at)
+        at += wanted.len()
+    }
+    if end_counts && nth > 0 { found.push(text.len()) }
+    let size = nth.unsigned_abs()
+    if size > found.len() { return .None }
+    let start = found[if nth > 0 { size - 1 } else { found.len() - size }]
+    .Some(Cut { start, end: text.floor_char_boundary(std.num.min(start + wanted.len(), text.len())) })
+}
+
+fn Calc.text_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
+    match fun {
+        .Concat => {
+            let out = ""
+            for i in 0..args.len() {
+                c.visit_values<Stop>(book, args[i]) { value, _typed =>
+                    push_text(mut out, value)?
+                    check_text(out)?
+                }?
+            }
+            .Value(.Text(out))
+        }
+        .Textjoin => c.join_text(book, e, args)?
+        .T => {
+            let value = c.single(book, e, args[0])?
+            .Value(if value is .Text(_) | .Error(_) { value } else { .Text("") })
+        }
+        .N => {
+            let value = c.single(book, e, args[0])?
+            .Value(match value {
+                .Number(_) | .Error(_) => value
+                .Bool(b) => .Number(if b { 1.0 } else { 0.0 })
+                _ => .Number(0.0)
+            })
+        }
+        _ => c.split_text(book, e, args)?
+    }
+}
+
+/// The values of an operand as texts.
+fn Calc.texts_of(mut c: Calc, book: sheet_model.Workbook, operand: Operand) -> Vec<str> fails { Stop } {
+    let own = c.fetch(book, operand)?
+    let array = array_in(operand, own)
+    let texts: Vec<str> = []
+    for i in 0..array.data.len() { texts.push(to_text(array.data[i])?) }
+    texts
+}
+
+/// TEXTJOIN
+fn Calc.join_text(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    let separators = c.texts_of(book, args[0])?
+    let skips_empty = is_missing(args, 1) || to_bool(c.single(book, e, args[1])?)?
+    let out = ""
+    let count: u64 = 0
+    for i in 2..args.len() {
+        let own = c.fetch(book, args[i])?
+        let array = array_in(args[i], own)
+        for at in 0..array.data.len() {
+            let text = to_text(array.data[at])?
+            if skips_empty && text.is_empty() { continue }
+            if count > 0 { out.push(separators[(count - 1) % separators.len()]) }
+            out.push(text)
+            check_text(out)?
+            count += 1
+        }
+    }
+    .Value(.Text(out))
+}
+
+/// TEXTSPLIT
+fn Calc.split_text(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    let text = to_text(c.single(book, e, args[0])?)?
+    let between_cols: Vec<str> = if is_missing(args, 1) { [] } else { c.texts_of(book, args[1])? }
+    let between_rows: Vec<str> = if is_missing(args, 2) { [] } else { c.texts_of(book, args[2])? }
+    let skips_empty = !is_missing(args, 3) && to_bool(c.single(book, e, args[3])?)?
+    if c.number_of(book, e, args, 4, 0.0)? != 0.0 { fail c.unsupported("TEXTSPLIT that ignores case") }
+    let pad: sheet_model.Value = if is_missing(args, 5) { .Error(.Na) } else { c.single(book, e, args[5])? }
+    c.spend(text.len() * (between_cols.len() + between_rows.len()) / STEPS)?
+    let table: Vec<Vec<str>> = []
+    let width: u64 = 1
+    for row in split(text, between_rows, skips_empty) {
+        let parts = split(row, between_cols, skips_empty)
+        width = std.num.max(width, parts.len())
+        table.push(parts)
+    }
+    c.build(std.num.max(table.len(), 1).to_u32(), width.to_u32()) { row, col =>
+        let r = row.to_u64()
+        let at = col.to_u64()
+        if r < table.len() && at < table[r].len() { .Text(table[r][at].clone()) } else { pad.clone() }
+    }?
+}
+
+fn split(text: str, separators: [str], skips_empty: bool) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let size: u64 = 0
+        for i in 0..separators.len() {
+            if !separators[i].is_empty() && std.text.matches_at(text, at, separators[i]) {
+                size = separators[i].len()
+                break
+            }
+        }
+        if size == 0 {
+            at += std.text.decode_char(text, at).len
+            continue
+        }
+        if at > start || !skips_empty { parts.push(text[start..at].clone()) }
+        at += size
+        start = at
+    }
+    if at > start || !skips_empty { parts.push(text[start..at].clone()) }
+    parts
+}

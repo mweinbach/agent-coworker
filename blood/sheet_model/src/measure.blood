@@ -1,0 +1,111 @@
+/// How much room text needs in a sheet.
+namespace sheet_model
+
+/// The widest a column gets from its content alone, in characters.
+const MAX_FIT: f64 = 60.0
+const MAX_MEASURED: u64 = 200_000
+/// More than this is wider than any column gets, even in the narrowest letters.
+const MAX_LINE_CHARS: u64 = 1_000
+
+/// Seven pixels a character, and five around the text. One more character looks calmer.
+fn fit_chars(points: f64) -> f64 { (points / 0.75 + 5.0) / 7.0 + 1.0 }
+
+fn line_start(line: str) -> view str {
+    if line.len() <= MAX_LINE_CHARS { return line[0..line.len()] }
+    let at: u64 = 0
+    for _ in 0..MAX_LINE_CHARS {
+        if at == line.len() { break }
+        at += std.text.decode_char(line, at).len
+    }
+    line[0..at]
+}
+
+/// A column and how wide it is, in characters.
+@derive(Copy, Eq, Show)
+pub struct ColumnWidth { pub col: u32, pub chars: f64 }
+
+/// What was seen of a column so far, in points. Below zero for nothing.
+@derive(Copy)
+struct Widest { usual: f64 = -1.0, title: f64 = -1.0 }
+
+/// The widths that show all of each column's content, for the columns that have any. `measure` gives the width in points of a
+/// line of text in a font, since this package has no fonts.
+pub fn fitting_widths(book: Workbook, index: u32, area: Area, measure: |str, Font| -> f64) -> Vec<ColumnWidth> {
+    let sheet = book.sheets[index.to_u64()]
+    let formats = FormatCache {}
+    let icons: Vec<Area> = []
+    for rule in sheet.conditional {
+        if rule.kind is .IconSet { .. } {
+            for a in rule.areas { icons.push(a) }
+        }
+    }
+    let all: Vec<Widest> = []
+    let count: u64 = 0
+    for place in sheet.rows.range(area.top, area.bottom) {
+        let row = place.number
+        let data = sheet.rows.row(place)
+        // A title runs over the empty cells next to it, so it does not make its column wide.
+        let filled: u64 = 0
+        for cell in data.cells {
+            if cell.has_content() { filled += 1 }
+        }
+        for cell in data.cells_in(area.left, area.right) {
+            let col = cell.column()
+            if cell.kind is .Empty { continue }
+            while all.len() <= col.to_u64() { all.push(Widest {}) }
+            let at = col.to_u64()
+            let style = book.style(cell.style)
+            if filled == 1 && cell.kind is .Text {
+                // Such text only counts for a column with nothing else.
+                if all[at].usual >= 0.0 { continue }
+                let text = book.shown(sheet, cell, mut formats).text
+                all[at].title = std.f64.max(all[at].title, measure(line_start(text).to_owned(), style.font))
+                continue
+            }
+            // Wrapped text fits any width, and merged cells have more than one column.
+            if style.align.wrap || sheet.merge_at(row, col).is_some() { continue }
+            // Measuring is slow, and this column does not get any wider.
+            if all[at].usual >= 0.0 && fit_chars(all[at].usual) >= MAX_FIT { continue }
+            count += 1
+            if count > MAX_MEASURED { break }
+            let text = book.shown(sheet, cell, mut formats).text
+            let width = 0.0
+            let start: u64 = 0
+            while start < text.len() {
+                let end = text.find_from("\n", start) catch { NotFound { .. } => text.len() }
+                let line = text[start..end]
+                if end < text.len() && line.ends_with("\r") { line = line[0..line.len() - 1] }
+                width = std.f64.max(width, measure(line_start(line).to_owned(), style.font))
+                start = end + 1
+            }
+            if !(style.align.horizontal is .Center) { width += style.align.indent.to_f64() * 6.75 }
+            if sheet.has_filter_button(row, col) { width += 13.0 }
+            for a in icons {
+                if a.contains(row, col) {
+                    width += style.font.size + 2.0
+                    break
+                }
+            }
+            all[at].usual = std.f64.max(all[at].usual, width)
+        }
+    }
+    let widths: Vec<ColumnWidth> = []
+    for col in 0..all.len() {
+        let points = if all[col].usual >= 0.0 { all[col].usual } else { all[col].title }
+        if points < 0.0 { continue }
+        let chars = std.f64.clamp(fit_chars(points), 3.0, MAX_FIT)
+        widths.push(ColumnWidth { col: col.to_u32(), chars: (chars * 100.0).round() / 100.0 })
+    }
+    widths
+}
+
+/// Whether a cell has the button of a filter, in the header of a table or of the filter of the sheet.
+pub fn Sheet.has_filter_button(s: Sheet, row: u32, col: u32) -> bool {
+    if s.auto_filter is .Some(f) {
+        if f.top == row && f.contains(row, col) { return true }
+    }
+    for t in s.tables {
+        if t.header_rows > 0 && t.area.top == row && t.area.contains(row, col) { return true }
+    }
+    false
+}

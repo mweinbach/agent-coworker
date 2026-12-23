@@ -1,0 +1,62 @@
+/// Many areas at once, and whether another one meets any of them.
+///
+/// A change can touch a million cells that are not next to each other, and each formula asks for the cells it names.
+namespace sheet_formulas
+
+/// Areas under one that is around them all.
+const GROUP: u64 = 16
+
+/// Some areas on each sheet.
+struct Places { sheets: Vec<Levels> }
+
+/// The areas from the top down, then those around each group of them, up to a single group.
+@derive(Default)
+struct Levels { levels: Vec<Vec<sheet_model.Area>> = [] }
+
+/// Places on sheets past `sheets` are left out.
+fn Places.new(places: [Place], sheets: u64) -> Places {
+    let own: Vec<Vec<sheet_model.Area>> = []
+    for _ in 0..sheets { own.push([]) }
+    for place in places {
+        if place.sheet.to_u64() < sheets { own[place.sheet.to_u64()].push(place.area) }
+    }
+    let made: Vec<Levels> = []
+    for i in 0..sheets { made.push(Levels.new(std.mem.take(mut own[i]))) }
+    Places { sheets: made }
+}
+
+fn Places.meet(p: Places, place: Place) -> bool { place.sheet.to_u64() < p.sheets.len() && p.sheets[place.sheet.to_u64()].meet(place.area) }
+
+fn Levels.new(move areas: Vec<sheet_model.Area>) -> Levels {
+    areas.sort_unstable_by() { a, b => compare_ranks_of(a.top.to_u64() << 32 | a.left.to_u64(), b.top.to_u64() << 32 | b.left.to_u64()) }
+    let l = Levels { levels: [areas] }
+    loop {
+        let last = l.levels.len() - 1
+        let count = l.levels[last].len()
+        if count <= GROUP { return l }
+        let around: Vec<sheet_model.Area> = []
+        for i in 0..count {
+            let area = l.levels[last][i]
+            if i % GROUP == 0 {
+                around.push(area)
+            } else {
+                let at = around.len() - 1
+                around[at] = around[at].union(area)
+            }
+        }
+        l.levels.push(around)
+    }
+}
+
+fn compare_ranks_of(a: u64, b: u64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+fn Levels.meet(l: Levels, area: sheet_model.Area) -> bool { l.meet_in(l.levels.len() - 1, 0, area) }
+
+/// There are never more than a few levels.
+fn Levels.meet_in(l: Levels, level: u64, group: u64, area: sheet_model.Area) -> bool {
+    let areas: [sheet_model.Area] = l.levels[level]
+    for at in group * GROUP..std.num.min((group + 1) * GROUP, areas.len()) {
+        if areas[at].touches(area) && (level == 0 || l.meet_in(level - 1, at, area)) { return true }
+    }
+    false
+}

@@ -1,0 +1,25 @@
+/// What a workbook says about itself.
+namespace sheet_model
+
+/// One of the usual texts: its name in operations, and its element in the file.
+@derive(Eq, Show)
+pub struct PropertyText { pub name: str, pub element: str }
+
+/// In the order of [[Properties.texts]].
+pub const PROPERTY_TEXTS: [PropertyText; 5] = [
+    PropertyText { name: "title", element: "dc:title" },
+    PropertyText { name: "subject", element: "dc:subject" },
+    PropertyText { name: "keywords", element: "cp:keywords" },
+    PropertyText { name: "comments", element: "dc:description" },
+    PropertyText { name: "category", element: "cp:category" },
+]
+
+/// A property that people add.
+@derive(Eq, Show)
+pub struct Property { pub name: str, pub value: Value }
+
+@derive(Eq, Show)
+pub struct Properties {
+    pub texts: [str; 5] = ["", "", "", "", ""]
+    pub custom: Vec<Property> = []
+}

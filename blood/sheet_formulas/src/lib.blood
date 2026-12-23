@@ -1,5 +1,47 @@
 /// `sheet_formulas`: reads, calculates and rewrites formulas.
 ///
-/// Different from Rust on purpose:
-/// - Nothing yet.
+/// - [[recalculate]] and [[recalculate_all]] bring the values of a workbook up to date. Whoever changes the workbook keeps
+///   one [[Formulas]] for it, which makes every calculation after the first quick.
+/// - [[Calculator]] calculates single formulas, such as those of conditional formats, against finished values.
+/// - [[copy_shift]], [[structure_shift]], [[rename_sheet]], [[delete_sheet]] and [[Relocation]] change a formula when cells
+///   or sheets move, [[rename_table]] and its neighbours when tables change, [[to_file]] and [[from_file]] when it is saved
+///   and opened. Each has a form that ends in `_into`, which writes nothing and says no when the formula stays as it is.
+/// - [[tokenize]] and [[check]] are for everybody who has to read a formula.
+///
+/// ## How formulas are calculated
+///
+/// - A formula becomes a short program: a list of [[Node]]s in the order in which they are calculated. References are kept
+///   as distances, so a formula that is copied down a column of 100,000 rows has one program.
+/// - Programs, and the cells that a block of rows names, are kept by the number that stands for the content of the block
+///   ([[sheet_model.Block.id]]). A change of one cell reads one block again and skips all blocks that do not use it.
+/// - Values are not passed around as trees. Areas stay references to the sheet until a function reads them, and functions
+///   that add up or count go through the rows without making a list.
+/// - A formula that needs a cell without a value stops, that cell is calculated, and the formula starts again. That takes no
+///   stack, so a chain of a million cells is no problem. What a formula names is calculated first where that is likely to
+///   help, so few of them start twice.
+/// - Looking things up in the same column again and again makes an index of it.
+///
+/// ## What a formula cannot do
+///
+/// Everything costs work, and a calculation has as much of it as [[Formulas]] says. Formulas that are left when it is used
+/// up keep their value, and [[Outcome.kept]] says why. Formulas have at most [[MAX_FORMULA_CHARS]] characters and 100
+/// levels, functions call each other at most 1024 deep, texts have at most 32,767 characters, and arrays
+/// [[MAX_ARRAY_CELLS]] cells.
+///
+/// ## Different from Rust on purpose
+///
+/// - The time and the start of the random numbers come in as a [[Moment]]. No clock stops a calculation, only the work does,
+///   so the same workbook always gives the same result.
+/// - The caller holds what is known about a workbook in a [[Formulas]]. Rust keeps it beside the cells.
+/// - More things count as work: long series, patterns with many stars, the search for a rate, new texts for `INDIRECT`, what
+///   defined names stand for, and copies of arrays in variables. Variables hold at most 8 million values.
+/// - Names that stand for other names are followed to any depth, each once. Rust stops after 8, and takes very long when
+///   many names name many others.
+/// - All parts of a union are calculated before it is looked at, so a part that cannot be calculated decides, not the first
+///   part that is not a reference.
+/// - Cells of an array that the file does not have wait for the array as the others do.
+/// - An array formula that is told to fill more than a million cells keeps its value.
+/// - [[Calculator.cells_used]] lists the cells of the formula first and then those that its names stand for.
+/// - Large and small letters follow Unicode's mapping of one character to one, as Excel does. Rust does so in `UPPER` only.
+/// - `ACOT` keeps its digits for large numbers. The last of 15 digits of `BINOM.DIST` and `PDURATION` can differ.
 namespace sheet_formulas

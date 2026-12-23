@@ -1,0 +1,431 @@
+/// A sheet: its cells and everything that lies over them.
+namespace sheet_model
+
+/// Excel's column width when a sheet does not set one, in characters.
+pub const DEFAULT_COLUMN_CHARS: f64 = 9.140625
+pub const DEFAULT_ROW_POINTS: f64 = 15.0
+
+@derive(Copy, Eq, Show)
+pub struct ColumnSpan {
+    pub first: u32
+    pub last: u32
+    /// Characters, including the padding Excel adds. Missing for the sheet's default.
+    pub width: Option<f64> = .None
+    pub hidden: bool = false
+    /// How many groups the columns are in. `collapsed` says whether they close the one beside them.
+    pub level: u8 = 0
+    pub collapsed: bool = false
+    pub style: Option<u32> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Visibility {
+    Visible
+    Hidden
+    /// Can only be shown again by a program.
+    VeryHidden
+}
+
+/// What a column of a filter shows. The column counts from the first one of the filter.
+@derive(Eq, Show)
+pub struct FilterColumn { pub col: u32, pub rule: Rule }
+
+@derive(Eq, Show)
+pub struct Table {
+    pub name: str = ""
+    pub area: Area = Area {}
+    pub columns: Vec<str> = []
+    pub header_rows: u32 = 0
+    pub totals_rows: u32 = 0
+    pub style: Option<str> = .None
+    pub row_stripes: bool = false
+    pub col_stripes: bool = false
+    pub first_column: bool = false
+    pub last_column: bool = false
+    pub part: str = ""
+    /// Whether the header has the buttons of a filter.
+    pub shows_filter: bool = false
+    /// What the last row says about each column, as the file names it, such as `sum`.
+    pub totals: Vec<str> = []
+    pub filter_rules: Vec<FilterColumn> = []
+    /// The numbers that slicers know the table and its columns by.
+    pub id: u64 = 0
+    pub column_ids: Vec<u64> = []
+}
+
+/// The rows between the header and the totals, if there are any.
+pub fn Table.data_area(t: Table) -> Option<Area> {
+    let top = t.area.top.to_u64() + t.header_rows.to_u64()
+    let end = t.area.bottom.to_u64() + 1
+    if end < t.totals_rows.to_u64() || top + t.totals_rows.to_u64() >= end { return .None }
+    .Some(Area { top: top.to_u32(), left: t.area.left, bottom: (end - t.totals_rows.to_u64()).to_u32() - 1, right: t.area.right })
+}
+
+@derive(Eq, Show)
+pub enum CondValue {
+    Min
+    Max
+    Number(f64)
+    Percent(f64)
+    Percentile(f64)
+    Formula(str)
+}
+
+@derive(Eq, Show)
+pub struct ColorPoint { pub at: CondValue, pub color: drawing.Color }
+
+@derive(Eq, Show)
+pub enum CondKind {
+    /// Operator and one or two formulas.
+    CellIs { operator: str, formulas: Vec<str> }
+    Expression(str)
+    ColorScale(Vec<ColorPoint>)
+    DataBar { low: CondValue, high: CondValue, color: drawing.Color, show_value: bool }
+    IconSet { name: str, thresholds: Vec<CondValue>, reverse: bool, show_value: bool }
+    Top { rank: u32, percent: bool, bottom: bool }
+    AboveAverage { above: bool, or_equal: bool, deviations: u32 }
+    Duplicates { unique: bool }
+    /// Operator (contains, notContains, beginsWith, endsWith) and text.
+    Text { operator: str, text: str }
+    Blanks(bool)
+    Errors(bool)
+    /// Something the drawing leaves out, by its name in the file.
+    Other(str)
+}
+
+@derive(Eq, Show)
+pub struct CondRule {
+    pub areas: Vec<Area> = []
+    pub kind: CondKind
+    pub priority: i64 = 0
+    pub stop: bool = false
+    pub change: StyleChange = StyleChange {}
+}
+
+@derive(Eq, Show)
+pub struct Validation {
+    pub areas: Vec<Area> = []
+    pub kind: str = ""
+    pub operator: str = ""
+    pub formula1: Option<str> = .None
+    pub formula2: Option<str> = .None
+    /// stop, warning, or information: what happens with other values.
+    pub alert: str = ""
+    pub ignore_blank: bool = false
+    pub hide_dropdown: bool = false
+    pub show_message: bool = false
+    pub show_error: bool = false
+    pub title: str = ""
+    pub message: str = ""
+    pub error_title: str = ""
+    pub error: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct AnchorPoint {
+    pub row: u32 = 0
+    pub col: u32 = 0
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+}
+
+/// Width and height in points.
+@derive(Copy, Eq, Show)
+pub struct Size { pub width: f64 = 0.0, pub height: f64 = 0.0 }
+
+/// Where a drawing sits: cells with offsets in points, and its size when it does not stretch.
+@derive(Eq, Show)
+pub struct Anchor {
+    pub start: AnchorPoint = AnchorPoint {}
+    pub end: Option<AnchorPoint> = .None
+    pub size: Option<Size> = .None
+}
+
+/// The parts of a picture that are cut off at its edges, from 0 to 1.
+@derive(Copy, Eq, Show)
+pub struct Crop {
+    pub left: f64 = 0.0
+    pub top: f64 = 0.0
+    pub right: f64 = 0.0
+    pub bottom: f64 = 0.0
+}
+
+@derive(Eq, Show)
+pub enum DrawingKind {
+    /// The file part that holds the picture, and the part of it to show.
+    Picture { part: str, crop: Option<Crop> }
+    Chart(std.Box<Chart>)
+    Shape(std.Box<Shape>)
+    /// Buttons or a timeline that filter pivot tables or a table.
+    Slicer(std.Box<Slicer>)
+    /// Something the drawing leaves out, in plain words.
+    Other(str)
+}
+
+@derive(Eq, Show)
+pub struct ShapeHandle { pub name: str, pub value: f64 }
+
+/// A shape, a text box, or a line.
+@derive(Eq, Show)
+pub struct Shape {
+    /// The name of a built-in outline, such as `roundRect`, or nothing for one that was drawn.
+    pub outline: str = ""
+    /// What the handles of the outline are set to.
+    pub handles: Vec<ShapeHandle> = []
+    pub is_text_box: bool = false
+    pub is_line: bool = false
+    pub text: str = ""
+    pub font: Option<str> = .None
+    /// Points.
+    pub size: Option<f64> = .None
+    pub bold: bool = false
+    pub italic: bool = false
+    pub underline: bool = false
+    /// The color of the text.
+    pub color: Option<drawing.Color> = .None
+    pub align: HAlign = .General
+    /// Text starts at the top, as in the file when it says nothing.
+    pub is_centered: bool = false
+    pub is_at_bottom: bool = false
+    pub fill: Option<drawing.Color> = .None
+    /// From 0 to 1.
+    pub transparency: f64 = 0.0
+    pub line: Option<drawing.Color> = .None
+    /// Points.
+    pub weight: f64 = 0.0
+    /// The pattern of the line, by its name in the file.
+    pub dash: Option<str> = .None
+    /// Arrows at the start and at the end of a line.
+    pub arrow_at_start: bool = false
+    pub arrow_at_end: bool = false
+}
+
+/// Whether a drawing follows the cells below it.
+@derive(Copy, Eq, Show)
+pub enum Placement { MoveAndSize, Move, Free }
+
+/// Where a click leads, and what is shown for it. Places in the workbook start with `#`.
+@derive(Eq, Show)
+pub struct DrawingLink { pub target: str, pub tip: str = "" }
+
+/// What every kind of drawing can have.
+@derive(Eq, Show)
+pub struct DrawingSetup {
+    /// Degrees clockwise.
+    pub rotation: f64 = 0.0
+    pub flip_across: bool = false
+    pub flip_down: bool = false
+    pub alt_text: str = ""
+    pub placement: Placement = .MoveAndSize
+    pub keeps_ratio: bool = false
+    /// The macro that a click runs, as the file names it.
+    pub macro_name: Option<str> = .None
+    pub link: Option<DrawingLink> = .None
+}
+
+@derive(Eq, Show)
+pub struct Drawing {
+    pub name: str = ""
+    pub anchor: Anchor = Anchor {}
+    pub kind: DrawingKind
+    pub setup: DrawingSetup = DrawingSetup {}
+}
+
+/// A shape or a button on a sheet that runs a macro.
+@derive(Eq, Show)
+pub struct MacroButton {
+    /// The macro as the file names it, such as `Module1.Update`.
+    pub macro_name: str = ""
+    pub text: str = ""
+    pub anchor: Anchor = Anchor {}
+    /// Whether it is also one of the drawings, or else a plain button.
+    pub is_drawing: bool = false
+}
+
+/// Inches.
+@derive(Copy, Eq, Show)
+pub struct Margins {
+    pub left: f64 = 0.7
+    pub right: f64 = 0.7
+    pub top: f64 = 0.75
+    pub bottom: f64 = 0.75
+    /// From the edges of the paper to the header and to the footer.
+    pub header: f64 = 0.3
+    pub footer: f64 = 0.3
+}
+
+/// Pages across and down when the sheet shrinks to fit. Zero means as many as needed.
+@derive(Copy, Eq, Show)
+pub struct PageFit { pub across: u32 = 0, pub down: u32 = 0 }
+
+@derive(Eq, Show)
+pub struct PageSetup {
+    pub landscape: bool = false
+    /// Excel's paper number. 1 is Letter and 9 is A4.
+    pub paper: u32 = 1
+    /// Percent.
+    pub scale: u32 = 100
+    pub fit: Option<PageFit> = .None
+    pub margins: Margins = Margins {}
+    pub gridlines: bool = false
+    pub headings: bool = false
+    pub center_horizontally: bool = false
+    pub center_vertically: bool = false
+    pub over_then_down: bool = false
+    pub black_and_white: bool = false
+    pub draft: bool = false
+    /// The number of the first page, when it is not 1.
+    pub first_page: Option<u32> = .None
+    /// First rows and columns of new pages.
+    pub row_breaks: Vec<u32> = []
+    pub col_breaks: Vec<u32> = []
+    pub header: str = ""
+    pub footer: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Comment {
+    pub row: u32 = 0
+    pub col: u32 = 0
+    pub author: str = ""
+    pub text: str = ""
+    /// Whether its box stays open.
+    pub is_shown: bool = false
+    /// The box.
+    pub size: Option<Size> = .None
+    /// The conversation, when it is not a plain note: the comment and the replies to it.
+    pub talk: Vec<Remark> = []
+}
+
+@derive(Eq, Show)
+pub struct Remark {
+    pub author: str = ""
+    pub text: str = ""
+    /// As in the file, such as `2024-05-01T09:30:00.00`.
+    pub date: str = ""
+    pub is_done: bool = false
+}
+
+/// How a sheet is shown.
+@derive(Eq, Show)
+pub struct View {
+    /// Percent, when it is not 100.
+    pub zoom: Option<u32> = .None
+    pub hide_headings: bool = false
+    pub hide_zeros: bool = false
+    pub show_formulas: bool = false
+    /// The name of a view other than the normal one: pageBreakPreview or pageLayout.
+    pub mode: Option<str> = .None
+    /// The row and column in the corner.
+    pub top: u32 = 0
+    pub left: u32 = 0
+}
+
+/// A text that belongs to an area: where a link leads, or what is shown for it.
+@derive(Eq, Show)
+pub struct AreaText { pub area: Area, pub text: str }
+
+pub struct Sheet {
+    pub name: str = ""
+    /// The name of the sheet's module in the macros of the workbook.
+    pub code_name: Option<str> = .None
+    pub visibility: Visibility = .Visible
+    /// The part of the file that holds the sheet, when it has one.
+    pub part: str = ""
+    pub rows: Rows = Rows {}
+    /// Sorted and without overlaps.
+    pub columns: Vec<ColumnSpan> = []
+    pub default_col_width: Option<f64> = .None
+    pub default_row_height: Option<f64> = .None
+    /// Whether totals stand above and left of the rows and columns that are grouped.
+    pub summary_above: bool = false
+    pub summary_left: bool = false
+    pub merges: Vec<Area> = []
+    /// Rows and columns that stay in place when scrolling.
+    pub frozen_rows: u32 = 0
+    pub frozen_cols: u32 = 0
+    pub hide_gridlines: bool = false
+    pub right_to_left: bool = false
+    pub tab_color: Option<drawing.Color> = .None
+    pub auto_filter: Option<Area> = .None
+    pub filter_rules: Vec<FilterColumn> = []
+    pub tables: Vec<Table> = []
+    pub pivots: Vec<Pivot> = []
+    pub conditional: Vec<CondRule> = []
+    pub validations: Vec<Validation> = []
+    pub drawings: Vec<Drawing> = []
+    /// Drawings that are not shown.
+    pub hidden_drawings: Vec<Drawing> = []
+    pub buttons: Vec<MacroButton> = []
+    pub links: Vec<AreaText> = []
+    /// What links show when the pointer is over them.
+    pub link_tips: Vec<AreaText> = []
+    pub comments: Vec<Comment> = []
+    pub page: PageSetup = PageSetup {}
+    pub view: View = View {}
+    pub protection: Option<Protection> = .None
+    pub edit_ranges: Vec<EditRange> = []
+    /// Whether the sheet had more cells than were read.
+    pub truncated: bool = false
+}
+
+pub fn Sheet.named(name: str) -> Sheet { Sheet { name: name.clone() } }
+
+@inline
+pub fn Sheet.cell(s: Sheet, row: u32, col: u32) -> Option<Cell> { s.rows.cell(row, col) }
+
+pub fn Sheet.value(s: Sheet, row: u32, col: u32) -> Value { s.rows.value_at(row, col) }
+
+/// The formula of a cell, without the equals sign.
+pub fn Sheet.formula(s: Sheet, row: u32, col: u32) -> Option<view str> {
+    let .Some(cell) = s.rows.cell(row, col) else { return .None }
+    s.rows.formula(cell)
+}
+
+/// The smallest area from the first to the last cell with a value or formula.
+pub fn Sheet.used_area(s: Sheet) -> Option<Area> { s.rows.used_area() }
+
+/// The smallest area with every stored cell, including empty ones that only have a style.
+pub fn Sheet.stored_area(s: Sheet) -> Option<Area> { s.rows.stored_area() }
+
+pub fn Sheet.column(s: Sheet, col: u32) -> Option<ColumnSpan> {
+    let (low, high) = (0u64, s.columns.len())
+    while low < high {
+        let middle = low + (high - low) / 2
+        if s.columns[middle].last < col { low = middle + 1 } else { high = middle }
+    }
+    if low < s.columns.len() && s.columns[low].first <= col { .Some(s.columns[low]) } else { .None }
+}
+
+/// The width of a column in points, or zero when it is hidden.
+pub fn Sheet.column_points(s: Sheet, col: u32) -> f64 {
+    let usual = s.default_col_width ?? DEFAULT_COLUMN_CHARS
+    let .Some(span) = s.column(col) else { return chars_to_points(usual) }
+    if span.hidden { return 0.0 }
+    chars_to_points(span.width ?? usual)
+}
+
+/// The style of a cell, falling back to its row and column.
+pub fn Sheet.style_at(s: Sheet, row: u32, col: u32) -> u32 {
+    if s.rows.get(row) is .Some(data) {
+        if data.cell(col) is .Some(cell) { return cell.style }
+        if data.style is .Some(style) { return style }
+    }
+    let .Some(span) = s.column(col) else { return 0 }
+    span.style ?? 0
+}
+
+pub fn Sheet.merge_at(s: Sheet, row: u32, col: u32) -> Option<Area> {
+    for m in s.merges {
+        if m.contains(row, col) { return .Some(m) }
+    }
+    .None
+}
+
+/// A copy of everything but the rows. For an earlier state to go back to, together with [[Rows.start_watching]].
+pub fn Sheet.clone_without_rows(mut s: Sheet) -> Sheet {
+    let rows = std.mem.take(mut s.rows)
+    let copy = s.clone()
+    s.rows = rows
+    copy
+}

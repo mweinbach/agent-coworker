@@ -1,0 +1,87 @@
+/// Dates as the days that a workbook counts.
+namespace sheet_model
+
+/// The day after the last one Excel can show, which is December 31, 9999.
+const END_OF_DATES: f64 = 2_958_466.0
+/// The number of January 1, 1970 in the 1900 system.
+const EPOCH_1970: i64 = 25_569
+/// Days between the 1900 and the 1904 system.
+pub const DAYS_1904: f64 = 1462.0
+
+/// A calendar date and time of day.
+@derive(Copy, Eq, Show)
+pub struct DateParts {
+    pub year: i64 = 0
+    pub month: u32 = 0
+    /// Zero for the day before January 1, 1900.
+    pub day: u32 = 0
+    /// Zero is Sunday.
+    pub weekday: u32 = 0
+    pub hour: u32 = 0
+    pub minute: u32 = 0
+    pub second: u32 = 0
+    pub nanos: u32 = 0
+}
+
+/// Days since January 1, 1970.
+pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y.div_floor(400)
+    let of_era = y.rem_floor(400)
+    let from_march = ((month + 9) % 12).to_i64()
+    let of_year = (153 * from_march + 2) / 5 + day.to_i64() - 1
+    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
+}
+
+/// The year, month and day of a day since January 1, 1970.
+pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468
+    let era = z.div_floor(146_097)
+    let doe = z.rem_floor(146_097)
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = (doy - (153 * mp + 2) / 5 + 1).to_u32()
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }).to_u32()
+    (yoe + era * 400 + (if month <= 2 { 1i64 } else { 0i64 }), month, day)
+}
+
+/// The number of a date. The 1900 system counts a February 29, 1900 that never was.
+pub fn serial_from_date(year: i64, month: u32, day: u32, date1904: bool) -> f64 {
+    let serial = days_from_civil(year, month, day) + EPOCH_1970
+    if date1904 { return serial.to_f64() - DAYS_1904 }
+    (if serial < 61 { serial - 1 } else { serial }).to_f64()
+}
+
+/// Splits a number into a date and time, rounded to `decimals` digits of a second.
+pub fn date_parts(number: f64, date1904: bool, decimals: u64) -> Option<DateParts> {
+    let serial = if date1904 { number + DAYS_1904 } else { number }
+    if !(serial >= 0.0 && serial < END_OF_DATES) { return .None }
+    let unit = TENS[std.num.min(decimals, 9)].to_i64()
+    let per_day = 86_400 * unit
+    let day = serial.floor().to_i64()
+    let ticks = ((serial - serial.floor()) * per_day.to_f64()).round().to_i64()
+    if ticks >= per_day {
+        ticks -= per_day
+        day += 1
+    }
+    let (year, month, date) = if day == 0 && !date1904 {
+        (1900i64, 1u32, 0u32)
+    } else if day == 60 && !date1904 {
+        (1900i64, 2u32, 29u32)
+    } else {
+        civil_from_days(day - EPOCH_1970 + (if day < 60 && !date1904 { 1i64 } else { 0i64 }))
+    }
+    let seconds = ticks / unit
+    .Some(DateParts {
+        year: year
+        month: month
+        day: date
+        // Day 1 is a Sunday in Excel because of the extra day in 1900.
+        weekday: ((day + 6) % 7).to_u32()
+        hour: (seconds / 3600).to_u32()
+        minute: (seconds / 60 % 60).to_u32()
+        second: (seconds % 60).to_u32()
+        nanos: (ticks % unit * (1_000_000_000 / unit)).to_u32()
+    })
+}

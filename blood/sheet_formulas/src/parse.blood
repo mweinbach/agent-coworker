@@ -1,0 +1,549 @@
+/// Turns the text of a formula into [[Code]].
+namespace sheet_formulas
+
+const MAX_DEPTH: u64 = 100
+const MAX_ARGUMENTS: u32 = 255
+
+/// What is known about the part of a formula that was just read.
+@derive(Copy)
+struct Shape {
+    /// Whether a space after it can mean the overlap of two areas.
+    is_reference: bool = false
+    /// Whether it can be called.
+    is_call: bool = false
+    /// Whether nothing but cells of the own sheet, plain values and arithmetic is in it.
+    is_plain: bool = false
+}
+
+struct Parser {
+    text: view str
+    /// Where the next token starts.
+    at: u64
+    token: Token
+    /// Whether there are no more tokens.
+    is_done: bool = false
+    row: u32
+    col: u32
+    depth: u64 = 0
+    /// [[WIDE]] inside of arguments that are calculated position by position.
+    wide: u8 = 0
+}
+
+/// Whether a formula without its equals sign can be read, and what is wrong with it otherwise.
+pub fn check(formula: str) fails { Error } {
+    let code = Code.new()
+    let _ = code.try_compile(formula, 0, 0) catch { w => fail Error { message: w.message(formula) } }
+}
+
+/// Whether one of these functions is called anywhere in a formula. A formula that cannot be read calls none.
+pub fn calls(formula: str, names: [str]) -> bool {
+    let code = Code.new()
+    let program = code.compile(formula, 0, 0)
+    if program == UNREADABLE { return false }
+    for n in code.nodes {
+        for name in names {
+            match n.part {
+                .Call | .Lazy | .Bad => { if function_name(n.op.to_u64()) == name { return true } }
+                .Named => { if std.text.eq_ignore_ascii_case(code.text(n.a), name) { return true } }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Whether the result of a formula is cells, whatever is in them: a reference, a name, a part of a table, a call that gives a
+/// reference, or a combination of these.
+pub fn is_reference(formula: str) -> bool {
+    let code = Code.new()
+    let program = code.compile(formula, 0, 0)
+    if program == UNREADABLE { return false }
+    let found: Vec<bool> = []
+    let at = code.programs[program.to_u64()].start.to_u64()
+    while at < code.nodes.len() {
+        let n = code.nodes[at]
+        at += 1
+        let is_one = match n.part {
+            .Cell | .Area | .Name | .Table => true
+            .Spill => {
+                let _ = take_all(mut found, 1)
+                true
+            }
+            .Range | .Intersect => take_all(mut found, 2)
+            .Union => take_all(mut found, n.a.to_u64())
+            .Negate | .Percent | .Single | .Invoke => take_none(mut found, 1)
+            .Binary => take_none(mut found, 2)
+            .Call => {
+                let _ = take_all(mut found, n.a.to_u64())
+                gives_reference(n)
+            }
+            .Bad => gives_reference(n)
+            _ => false
+        }
+        // The arguments of these come after them.
+        if n.part is .Lazy | .Named | .Bad | .Invoke { at += n.size.to_u64() }
+        found.push(is_one)
+    }
+    found.len() == 1 && found[0]
+}
+
+fn gives_reference(n: Node) -> bool { FUNCTIONS[n.op.to_u64()].fun is .Offset | .Indirect | .Index }
+
+/// Takes away what stands for `count` values, and says whether all of them were references.
+fn take_all(mut found: Vec<bool>, count: u64) -> bool {
+    let start = found.len() - std.num.min(count, found.len())
+    let is_all = true
+    for i in start..found.len() {
+        if !found[i] { is_all = false }
+    }
+    found.truncate(start)
+    is_all
+}
+
+fn take_none(mut found: Vec<bool>, count: u64) -> bool {
+    let _ = take_all(mut found, count)
+    false
+}
+
+/// Appends the parts of a formula. `row` and `col` are its cell.
+fn parse_into(mut c: Code, formula: str, row: u32, col: u32) fails { Wrong } {
+    check_length(formula)?
+    let done = try parse_all(mut c, formula, row, col)
+    if done is .Err(wrong) {
+        // What cannot be split into tokens is reported first, wherever it is.
+        let tokens: Vec<Token> = []
+        tokenize_into(formula, mut tokens)?
+        fail wrong
+    }
+}
+
+fn parse_all(mut c: Code, formula: str, row: u32, col: u32) fails { Wrong } {
+    let p = Parser { text: formula, at: 0, token: piece(.Space, 0, 0), row, col }
+    p.advance()?
+    let _ = p.expression(mut c, 0)?
+    p.skip_space()?
+    if !p.is_done { fail .UnexpectedToken { start: p.token.start, end: p.token.end } }
+}
+
+@inline
+fn Parser.advance(mut p: Parser) fails { Wrong } {
+    if p.at >= p.text.len() {
+        p.is_done = true
+        return
+    }
+    p.token = next_token(p.text, p.at)?
+    p.at = p.token.end.to_u64()
+}
+
+@inline
+fn Parser.skip_space(mut p: Parser) fails { Wrong } {
+    while !p.is_done && p.token.tok is .Space { p.advance()? }
+}
+
+/// Whether the next token is this sign.
+@inline
+fn Parser.is_operator(p: Parser, operator: Operator) -> bool {
+    if p.is_done { return false }
+    if p.token.tok is .Operator(own) { own == operator } else { false }
+}
+
+fn Parser.push(p: Parser, mut c: Code, node: Node) {
+    let own = node
+    own.flags |= p.wide
+    c.nodes.push(own)
+}
+
+/// How tight an operator binds, or 0 when it is not between two values.
+@inline
+fn level_of(operator: Operator) -> u32 {
+    match operator {
+        .Equal | .NotEqual | .Less | .LessOrEqual | .Greater | .GreaterOrEqual => 1
+        .Join => 2
+        .Add | .Subtract => 3
+        .Multiply | .Divide => 4
+        .Power => 5
+        .Percent | .Colon | .At | .Hash => 0
+    }
+}
+
+/// Says of the reference to a cell that ends at the part `at` that only its value is wanted.
+@inline
+fn Code.read_cell(mut c: Code, at: u64) {
+    if c.nodes[at].part == .Cell { c.nodes[at].flags |= READS }
+}
+
+fn Parser.expression(mut p: Parser, mut c: Code, min: u32) -> Shape fails { Wrong } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail .TooDeep }
+    let left = p.prefixed(mut c)?
+    loop {
+        p.skip_space()?
+        if p.is_done { break }
+        let .Operator(operator) = p.token.tok else { break }
+        let level = level_of(operator)
+        if level <= min { break }
+        p.advance()?
+        let left_end = c.nodes.len() - 1
+        let right = p.expression(mut c, level)?
+        if right.is_plain { c.read_cell(left_end) }
+        c.read_cell(c.nodes.len() - 1)
+        p.push(mut c, Node { part: .Binary, operator })
+        left = Shape { is_plain: left.is_plain && right.is_plain }
+    }
+    p.depth -= 1
+    left
+}
+
+/// Signs bind tighter than every operator but the percent sign, so -2^2 is 4.
+fn Parser.prefixed(mut p: Parser, mut c: Code) -> Shape fails { Wrong } {
+    p.skip_space()?
+    let signs: Vec<Operator> = []
+    while p.is_operator(.Subtract) || p.is_operator(.Add) || p.is_operator(.At) {
+        if p.token.tok is .Operator(sign) { signs.push(sign) }
+        if signs.len() > MAX_DEPTH { fail .TooDeep }
+        p.advance()?
+        p.skip_space()?
+    }
+    let shape = p.reference_operators(mut c)?
+    while !signs.is_empty() {
+        let sign = signs.pop() catch { NotFound { .. } => .Add }
+        // A plus sign changes nothing.
+        if sign == .Subtract { c.read_cell(c.nodes.len() - 1) }
+        if sign != .Add { p.push(mut c, Node { part: if sign == .Subtract { .Negate } else { .Single } }) }
+        shape = Shape { is_plain: shape.is_plain }
+    }
+    loop {
+        p.skip_space()?
+        if !p.is_operator(.Percent) { return shape }
+        p.advance()?
+        c.read_cell(c.nodes.len() - 1)
+        p.push(mut c, Node { part: .Percent })
+        shape = Shape { is_plain: shape.is_plain }
+    }
+}
+
+/// Ranges with computed ends, and spaces that mean the overlap of two areas.
+fn Parser.reference_operators(mut p: Parser, mut c: Code) -> Shape fails { Wrong } {
+    let left = p.primary(mut c)?
+    loop {
+        let is_spaced = !p.is_done && p.token.tok is .Space
+        p.skip_space()?
+        if p.is_operator(.Colon) {
+            p.advance()?
+            p.skip_space()?
+            let _ = p.primary(mut c)?
+            p.push(mut c, Node { part: .Range })
+        } else if is_spaced && left.is_reference && !p.is_done && p.token.tok is .Reference(_) | .Name | .Function | .Table {
+            let _ = p.primary(mut c)?
+            p.push(mut c, Node { part: .Intersect })
+        } else {
+            return left
+        }
+        left = Shape { is_reference: true }
+    }
+}
+
+fn Parser.primary(mut p: Parser, mut c: Code) -> Shape fails { Wrong } {
+    p.skip_space()?
+    if p.is_done { fail .EndsEarly }
+    let token = p.token
+    let plain = Shape { is_plain: true }
+    p.advance()?
+    let shape = match token.tok {
+        .Number(value) => {
+            let bits = value.to_bits()
+            p.push(mut c, Node { part: .Number, a: (bits & 0xFFFF_FFFF).to_u32(), b: (bits >> 32).to_u32() })
+            plain
+        }
+        .Text => {
+            let content = p.text[token.start.to_u64() + 1..token.end.to_u64() - 1]
+            let id = if content.contains("\"") { c.texts.add(token.unquoted(p.text)) } else { c.texts.add(content) }
+            p.push(mut c, Node { part: .Text, a: id })
+            plain
+        }
+        .Bool(value) => {
+            p.push(mut c, Node { part: .Bool, a: if value { 1 } else { 0 } })
+            plain
+        }
+        .Error(error) => {
+            p.push(mut c, Node { part: .Error, error })
+            Shape { is_plain: true, is_reference: error == .Ref }
+        }
+        .Reference(reference) => p.reference(mut c, token, reference)
+        .Name => {
+            let link = p.link(mut c, token)
+            let name = c.texts.add(token.name(p.text))
+            let small = c.add_small(token.name(p.text))
+            p.push(mut c, Node { part: .Name, link, a: name, b: small })
+            Shape { is_reference: true }
+        }
+        .Table => {
+            let name = c.texts.add(token.name(p.text))
+            let columns = c.texts.add(token.columns(p.text))
+            p.push(mut c, Node { part: .Table, a: name, b: columns })
+            Shape { is_reference: true }
+        }
+        .Function => p.call(mut c, token)?
+        .Open => p.parentheses(mut c)?
+        .OpenBrace => {
+            p.array(mut c, token.start.to_u64())?
+            Shape {}
+        }
+        _ => fail .NoValue
+    }
+    loop {
+        if p.is_operator(.Hash) {
+            p.advance()?
+            p.push(mut c, Node { part: .Spill })
+            shape = Shape {}
+        } else if shape.is_call && !p.is_done && p.token.tok is .Open {
+            p.advance()?
+            let marker = c.nodes.len()
+            p.push(mut c, Node { part: .Invoke })
+            let count = p.apart_arguments(mut c)?
+            c.close(marker, count)
+            shape = Shape { is_call: true }
+        } else {
+            return shape
+        }
+    }
+}
+
+/// The name in small letters, by which variables are found.
+fn Code.add_small(mut c: Code, name: str) -> u32 {
+    let b: [u8] = name
+    for i in 0..b.len() {
+        if b[i] >= 'A' && b[i] <= 'Z' {
+            let small = ""
+            for letter in name.chars() { small.push_scalar(if letter >= 65 && letter <= 90 { letter + 32 } else { letter }) }
+            return c.texts.add(small)
+        }
+    }
+    c.texts.add(name)
+}
+
+fn Parser.link(p: Parser, mut c: Code, token: Token) -> u32 {
+    if token.body == token.start { 0 } else { c.add_prefix(token.sheet(p.text)) }
+}
+
+@inline
+fn Parser.reference(p: Parser, mut c: Code, token: Token, reference: Reference) -> Shape {
+    let link = if token.body == token.start { 0 } else { p.link(mut c, token) }
+    let node = Node { part: .Cell, link }
+    let first = reference.first
+    if first.row is .Some(row) {
+        node.a = if first.row_fixed { row } else { row.wrapping_sub(p.row) & ROW_MASK }
+        if first.row_fixed { node.flags |= ROW_FIXED }
+    } else { node.flags |= ROW_FIXED }
+    if first.col is .Some(col) {
+        node.b = if first.col_fixed { col } else { col.wrapping_sub(p.col) & COL_MASK }
+        if first.col_fixed { node.flags |= COL_FIXED }
+    } else { node.flags |= COL_FIXED }
+    if reference.last is .Some(last) {
+        node.part = .Area
+        node.c = ROW_MASK
+        node.d = COL_MASK
+        if last.row is .Some(row) {
+            node.c = if last.row_fixed { row } else { row.wrapping_sub(p.row) & ROW_MASK }
+            if last.row_fixed { node.flags |= LAST_ROW_FIXED }
+        } else { node.flags |= LAST_ROW_FIXED }
+        if last.col is .Some(col) {
+            node.d = if last.col_fixed { col } else { col.wrapping_sub(p.col) & COL_MASK }
+            if last.col_fixed { node.flags |= LAST_COL_FIXED }
+        } else { node.flags |= LAST_COL_FIXED }
+    }
+    p.push(mut c, node)
+    Shape { is_reference: true, is_plain: node.part == .Cell && link == 0 }
+}
+
+/// What is between parentheses: one expression, or several areas.
+fn Parser.parentheses(mut p: Parser, mut c: Code) -> Shape fails { Wrong } {
+    let shape = p.expression(mut c, 0)?
+    let count: u32 = 1
+    loop {
+        p.skip_space()?
+        if p.is_done { fail .MissingParenthesis }
+        if p.token.tok is .Comma {
+            p.advance()?
+            let _ = p.expression(mut c, 0)?
+            count += 1
+        } else if p.token.tok is .Close {
+            p.advance()?
+            break
+        } else {
+            fail .MissingParenthesis
+        }
+    }
+    if count == 1 { return shape }
+    p.push(mut c, Node { part: .Union, a: count })
+    Shape { is_reference: true }
+}
+
+/// Whether [[Kind.Mixed]] calculates an argument position by position.
+fn is_wide(fun: Fun, argument: u32) -> bool {
+    match fun {
+        .Index => argument == 0
+        .Lookup => argument > 0
+        .Aggregate => argument > 1
+        _ => false
+    }
+}
+
+/// A function with its arguments. Its opening parenthesis was read.
+fn Parser.call(mut p: Parser, mut c: Code, token: Token) -> Shape fails { Wrong } {
+    let start = c.nodes.len()
+    let name = token.name(p.text)
+    let known = function_at(name)
+    let .Some(at) = known else {
+        let large = ""
+        for letter in name.chars() { large.push_scalar(if letter >= 97 && letter <= 122 { letter - 32 } else { letter }) }
+        let written = c.texts.add(large)
+        let small = c.add_small(name)
+        p.push(mut c, Node { part: .Named, a: written, b: small })
+        let count = p.apart_arguments(mut c)?
+        c.nodes[start].size = (c.nodes.len() - start - 1).to_u32()
+        c.nodes[start].c = count
+        return Shape { is_call: true }
+    }
+    let function = FUNCTIONS[at]
+    let shape = Shape { is_call: true, is_reference: function.fun is .Index | .Offset | .Indirect | .Choose | .If }
+    if function.kind == .Lazy {
+        p.push(mut c, Node { part: .Lazy, op: at.to_u16() })
+        let count = p.apart_arguments(mut c)?
+        c.close(start, count)
+        if count < function.min || count > function.max { c.nodes[start].part = .Bad }
+        return shape
+    }
+    let count = p.arguments(mut c, function.kind, function.fun)?
+    if count < function.min || count > function.max {
+        // The arguments are not calculated, so what says so has to come first.
+        c.nodes.push(Node { part: .Bad, flags: p.wide, op: at.to_u16(), a: count })
+        take_last_to(mut c.nodes, start)
+        c.close(start, count)
+        return shape
+    }
+    p.push(mut c, Node { part: .Call, op: at.to_u16(), a: count })
+    shape
+}
+
+fn Code.close(mut c: Code, marker: u64, count: u32) {
+    c.nodes[marker].size = (c.nodes.len() - marker - 1).to_u32()
+    c.nodes[marker].a = count
+}
+
+/// Reads arguments up to and including the closing parenthesis, one after the other.
+fn Parser.arguments(mut p: Parser, mut c: Code, kind: Kind, fun: Fun) -> u32 fails { Wrong } {
+    p.skip_space()?
+    if !p.is_done && p.token.tok is .Close {
+        p.advance()?
+        return 0
+    }
+    let wide = p.wide
+    let count: u32 = 0
+    // The last arguments that are only cells and plain values, as long as nothing else follows them.
+    let last: [u64; 4] = [0, 0, 0, 0]
+    let plain: u64 = 0
+    let reads = kind == .Scalar || kind == .Check
+    loop {
+        if kind == .Arrays || (kind == .Mixed && is_wide(fun, count)) { p.wide = WIDE } else { p.wide = wide }
+        let shape = p.argument(mut c)?
+        count += 1
+        if count > MAX_ARGUMENTS { fail .TooManyArguments }
+        if !shape.is_plain { plain = 0 }
+        last[plain % 4] = c.nodes.len() - 1
+        plain += 1
+        if p.closes()? { break }
+    }
+    p.wide = wide
+    if reads {
+        for i in 0..std.num.min(plain, 4) { c.read_cell(last[i]) }
+    }
+    count
+}
+
+/// Reads arguments up to and including the closing parenthesis, each behind a part that knows its size.
+fn Parser.apart_arguments(mut p: Parser, mut c: Code) -> u32 fails { Wrong } {
+    p.skip_space()?
+    if !p.is_done && p.token.tok is .Close {
+        p.advance()?
+        return 0
+    }
+    let count: u32 = 0
+    loop {
+        let marker = c.nodes.len()
+        p.push(mut c, Node { part: .Arg })
+        let _ = p.argument(mut c)?
+        c.nodes[marker].size = (c.nodes.len() - marker - 1).to_u32()
+        count += 1
+        if count > MAX_ARGUMENTS { fail .TooManyArguments }
+        if p.closes()? { return count }
+    }
+}
+
+fn Parser.argument(mut p: Parser, mut c: Code) -> Shape fails { Wrong } {
+    p.skip_space()?
+    if !p.is_done && p.token.tok is .Comma | .Close {
+        p.push(mut c, Node { part: .Missing })
+        return Shape { is_plain: true }
+    }
+    p.expression(mut c, 0)?
+}
+
+/// Reads what is after an argument, and says whether it was the last one.
+fn Parser.closes(mut p: Parser) -> bool fails { Wrong } {
+    p.skip_space()?
+    if p.is_done { fail .MissingComma }
+    let is_last = p.token.tok is .Close
+    if !is_last && !(p.token.tok is .Comma) { fail .MissingComma }
+    p.advance()?
+    is_last
+}
+
+/// An array in braces, whose opening brace is at `start` and was read.
+fn Parser.array(mut p: Parser, mut c: Code, start: u64) fails { Wrong } {
+    let data: Vec<sheet_model.Value> = []
+    let rows: u32 = 1
+    let width: u32 = 0
+    let own: u32 = 0
+    let is_uneven = false
+    loop {
+        p.skip_space()?
+        let is_negative = p.is_operator(.Subtract)
+        if is_negative { p.advance()? }
+        p.skip_space()?
+        if p.is_operator(.Add) { p.advance()? }
+        p.skip_space()?
+        if p.is_done { fail .NotAValue }
+        let value: sheet_model.Value = match p.token.tok {
+            .Number(n) => .Number(if is_negative { -n } else { n })
+            .Text => .Text(p.token.unquoted(p.text))
+            .Bool(b) => .Bool(b)
+            .Error(e) => .Error(e)
+            _ => fail .NotAValue
+        }
+        data.push(value)
+        own += 1
+        p.advance()?
+        p.skip_space()?
+        if p.is_done { fail .MissingBrace }
+        let is_last = p.token.tok is .CloseBrace
+        if is_last || p.token.tok is .Semicolon {
+            if rows == 1 { width = own } else if own != width { is_uneven = true }
+            if is_last { break }
+            rows += 1
+            own = 0
+        } else if !(p.token.tok is .Comma) {
+            fail .MissingBrace
+        }
+        p.advance()?
+    }
+    let written = c.texts.add(p.text[start..p.token.end.to_u64()])
+    p.advance()?
+    if is_uneven { fail .RowsDiffer }
+    let id = c.known_arrays.get_cloned(written) ?? c.arrays.len().to_u32()
+    if id.to_u64() == c.arrays.len() {
+        c.arrays.push(Array { rows, cols: width, data })
+        c.known_arrays.insert(written, id)
+    }
+    p.push(mut c, Node { part: .Array, a: id })
+}

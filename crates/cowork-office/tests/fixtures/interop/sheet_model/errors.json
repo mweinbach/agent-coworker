@@ -1,0 +1,15 @@
+[
+["#NULL!","#NULL!"],
+["#div/0!","#DIV/0!"],
+["#VALUE!","#VALUE!"],
+["#Ref!","#REF!"],
+["#NAME?","#NAME?"],
+["#NUM!","#NUM!"],
+["#N/A","#N/A"],
+["#SPILL!","#SPILL!"],
+["#CALC!","#CALC!"],
+["#GETTING_DATA","#GETTING_DATA"],
+["#N/A ",null],
+["N/A",null],
+["#",null]
+]

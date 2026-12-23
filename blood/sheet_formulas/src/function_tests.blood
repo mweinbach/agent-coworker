@@ -1,0 +1,532 @@
+/// Expected values come from Excel's documentation and from working the formulas out by hand.
+namespace sheet_formulas
+
+/// A cell with a formula when the text starts with an equals sign.
+fn put_text(mut book: sheet_model.Workbook, sheet: u64, at: str, text: str) {
+    let area = sheet_model.Area.parse(at) ?? return
+    if text.starts_with("=") {
+        book.sheets[sheet].rows.set_formula(area.top, area.left, text[1..text.len()])
+        return
+    }
+    let value: sheet_model.Value = if (try std.num.parse_f64(text)) is .Ok(number) {
+        .Number(number)
+    } else if text == "TRUE" {
+        .Bool(true)
+    } else if sheet_model.ErrorKind.parse(text) is .Some(error) {
+        .Error(error)
+    } else {
+        .Text(text.clone())
+    }
+    book.sheets[sheet].rows.set_value(area.top, area.left, value)
+}
+
+/// A workbook with one sheet. Cells are written as `A1: text`.
+fn sheet_with(cells: [str]) -> sheet_model.Workbook {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    book.sheets = []
+    add_sheet(mut book, "S", cells)
+    book
+}
+
+fn add_sheet(mut book: sheet_model.Workbook, name: str, cells: [str]) {
+    book.sheets.push(sheet_model.Sheet.named(name))
+    let sheet = book.sheets.len() - 1
+    for cell in cells {
+        let end = cell.find(": ") catch { NotFound { .. } => continue }
+        put_text(mut book, sheet, cell[0..end], cell[end + 2..cell.len()])
+    }
+}
+
+fn sales() -> sheet_model.Workbook {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    book.sheets = []
+    add_sheet(mut book, "Data", [
+        "A1: Region", "B1: Units", "C1: Price", "D1: Date"
+        "A2: North", "B2: 10", "C2: 2.5", "D2: 45292"
+        "A3: South", "B3: 20", "C3: 1.5", "D3: 45323"
+        "A4: East", "B4: 30", "C4: 4", "D4: 45352"
+        "A5: north", "B5: 40", "C5: 3", "D5: 45383"
+        "A6: West", "B6: text", "D6: 45413"
+        "F1: 1", "F2: 3", "F3: 5", "F4: 7"
+        "G1: one", "G2: three", "G3: five", "G4: seven"
+        "H1: #DIV/0!", "H2: TRUE", "H3: 12"
+    ])
+    add_sheet(mut book, "My Sheet", ["A1: 100", "B2: =A1*2"])
+    add_sheet(mut book, "Third", ["A1: 7"])
+    let area = sheet_model.Area.new(0, 0, 5, 3)
+    book.sheets[0].tables.push(sheet_model.Table { name: "Sales", area, columns: ["Region", "Units", "Price", "Date"], header_rows: 1 })
+    book.names.push(sheet_model.DefinedName { name: "Rate", formula: "0.25" })
+    book.names.push(sheet_model.DefinedName { name: "Units", formula: "Data!$$B$$2:$$B$$5" })
+    book
+}
+
+const SOME_TIME: Moment = Moment { now: 45_678.5, seed: 1 }
+
+fn all_of(mut book: sheet_model.Workbook) -> Outcome {
+    let formulas = Formulas.new()
+    recalculate_all(mut book, SOME_TIME, mut formulas)
+}
+
+/// Has a tenth of the usual work, so that what uses all of it is quick to test.
+fn all_with_little_work(mut book: sheet_model.Workbook) -> Outcome {
+    let formulas = Formulas.new()
+    formulas.work /= 10
+    recalculate_all(mut book, SOME_TIME, mut formulas)
+}
+
+fn shown_value(value: sheet_model.Value) -> str {
+    match value {
+        .Empty => "empty"
+        .Number(v) => {
+            let formats = sheet_model.FormatCache.new()
+            let text = formats.format("0.000000000", .Number(v), false).text
+            let end = text.len()
+            while text.byte(end - 1) == '0' { end -= 1 }
+            if text.byte(end - 1) == '.' { end -= 1 }
+            copied(text[0..end])
+        }
+        .Text(text) => "\"$text\""
+        .Bool(b) => if b { "TRUE" } else { "FALSE" }
+        .Error(error) => error.name()
+    }
+}
+
+fn shown_at(book: sheet_model.Workbook, row: u32, col: u32) -> str { shown_value(book.sheets[0].value(row, col)) }
+
+/// Puts each formula in its own cell of column K and compares the results.
+fn check_all(cases: [(str, str)]) fails { WrongResult } {
+    let book = sales()
+    let calculator = Calculator.new(1_000_000, SOME_TIME)
+    for i in 0..cases.len() {
+        let row = i.to_u32() * 20
+        let need = calculator.array_need(book, Key.new(0, row, 10), cases[i].0)
+        book.sheets[0].rows.set_formula(row, 10, cases[i].0)
+        if need != .No { make_array(mut book, row, 10) }
+    }
+    let outcome = all_of(mut book)
+    let wrong = ""
+    for i in 0..cases.len() {
+        let row = i.to_u32() * 20
+        let area = sheet_model.Area.cell(row, 10)
+        if book.sheets[0].cell(row, 10) is .Some(cell) { area = book.sheets[0].rows.array(cell) ?? area }
+        let actual = ""
+        for r in area.top..=area.bottom {
+            if r > area.top { actual.push(";") }
+            for c in area.left..=area.right {
+                if c > area.left { actual.push(",") }
+                actual.push(shown_at(book, r, c))
+            }
+        }
+        for kept in outcome.kept { if kept.key == Key.new(0, row, 10) { actual = "kept: ${kept.reason}" } }
+        if actual != cases[i].1 { wrong.push("=${cases[i].0}\n  expected ${cases[i].1}\n  got      $actual\n") }
+    }
+    if !wrong.is_empty() { fail WrongResult { text: wrong } }
+}
+
+@derive(Show)
+struct WrongResult { text: str }
+
+/// The formula fills as many cells as it needs.
+fn make_array(mut book: sheet_model.Workbook, row: u32, col: u32) {
+    book.sheets[0].rows.set_extra(row, col, sheet_model.CellExtra { array: .Some(sheet_model.Area.cell(row, col)), spills: true })
+}
+
+test "arithmetic and comparisons" {
+    check_all([
+        ("1+2*3^2", "19")
+        ("-2^2", "4")
+        ("2^3^2", "64")
+        ("50%*10", "5")
+        ("1/0", "#DIV/0!")
+        ("0.1+0.2-0.3", "0")
+        ("1.1-1", "0.1")
+        ("\"3\"*\"4\"", "12")
+        ("\"a\"+1", "#VALUE!")
+        ("\"a\"&1&TRUE", "\"a1TRUE\"")
+        ("0.1+0.2=0.3", "TRUE")
+        ("\"ABC\"=\"abc\"", "TRUE")
+        ("\"a\">1", "TRUE")
+        ("TRUE>\"z\"", "TRUE")
+        ("Z99=0", "TRUE")
+        ("Z99=\"\"", "TRUE")
+        ("Z99", "0")
+        ("B2:B3 B3:B4", "20")
+        ("'My Sheet'!B2", "200")
+        ("Missing!A1", "#REF!")
+        ("NoSuchName", "#NAME?")
+        ("Rate*4", "1")
+        ("SUM(Units)", "100")
+        ("SUM(Data:Third!A1)", "107")
+        ("NOSUCH(1)", "kept: It uses the function NOSUCH, which cannot be calculated here.")
+        ("[1]Data!A1", "kept: It uses a reference to another file, which cannot be calculated here.")
+    ])?
+}
+
+test "math" {
+    check_all([
+        ("SUM(B2:B6,5,\"6\",TRUE)", "112")
+        ("SUM(H1:H3)", "#DIV/0!")
+        ("SUM(H2:H3)", "12")
+        ("PRODUCT(B2:B4)", "6000")
+        ("SUMPRODUCT(B2:B5,C2:C5)", "295")
+        ("SUMPRODUCT((A2:A5=\"north\")*B2:B5)", "50")
+        ("SUMPRODUCT(--(B2:B5>15),C2:C5)", "8.5")
+        ("SUMSQ(3,4)", "25")
+        ("ROUND(2.5,0)", "3")
+        ("ROUND(-2.5,0)", "-3")
+        ("ROUND(1.005,2)", "1.01")
+        ("ROUND(1234.5,-2)", "1200")
+        ("ROUND(1.234E-18,20)=1.23E-18", "TRUE")
+        ("ROUNDUP(1.234E-18,20)=1.24E-18", "TRUE")
+        ("ROUND(1234.5678,300)", "1234.5678")
+        ("ROUND(1234.5,-300)", "0")
+        ("ROUNDUP(3.2,0)", "4")
+        ("ROUNDUP(-3.21,1)", "-3.3")
+        ("ROUNDDOWN(-3.9,0)", "-3")
+        ("TRUNC(8.99,1)", "8.9")
+        ("INT(-8.9)", "-9")
+        ("MOD(-3,2)", "1")
+        ("MOD(3,-2)", "-1")
+        ("MOD(5.3,0.1)", "0")
+        ("QUOTIENT(-10,3)", "-3")
+        ("MROUND(10,3)", "9")
+        ("MROUND(1.3,0.2)", "1.4")
+        ("CEILING(2.5,1)", "3")
+        ("CEILING(-2.5,-2)", "-4")
+        ("CEILING(1.1,0.1)", "1.1")
+        ("FLOOR(-2.5,2)", "-4")
+        ("CEILING.MATH(-5.5,2)", "-4")
+        ("CEILING.MATH(-5.5,2,-1)", "-6")
+        ("FLOOR.MATH(-8.1,2)", "-10")
+        ("EVEN(1.5)", "2")
+        ("ODD(-2)", "-3")
+        ("ODD(1.5)", "3")
+        ("LOG(8,2)", "3")
+        ("LN(EXP(2))", "2")
+        ("SQRT(-1)", "#NUM!")
+        ("POWER(2,10)", "1024")
+        ("0^0", "#NUM!")
+        ("ATAN2(1,1)", "0.785398163")
+        ("DEGREES(PI())", "180")
+        ("FACT(5)", "120")
+        ("COMBIN(8,2)", "28")
+        ("PERMUT(5,2)", "20")
+        ("GCD(24,36)", "12")
+        ("LCM(4,6)", "12")
+        ("BASE(15,2,8)", "\"00001111\"")
+        ("DECIMAL(\"FF\",16)", "255")
+        ("DEC2HEX(-1)", "\"FFFFFFFFFF\"")
+        ("HEX2DEC(\"FFFFFFFFFF\")", "-1")
+        ("BIN2DEC(\"1100100\")", "100")
+        ("BITAND(13,25)", "9")
+        ("ROMAN(1994)", "\"MCMXCIV\"")
+        ("ARABIC(\"mcmxciv\")", "1994")
+        ("SUBTOTAL(9,B2:B6)", "100")
+        ("SUBTOTAL(103,A2:A6)", "5")
+        ("AGGREGATE(9,6,H1:H3)", "12")
+        ("AGGREGATE(14,6,B2:B5/(B2:B5<35),1)", "30")
+        ("MDETERM({1,2;3,4})", "-2")
+        ("MMULT({1,2;3,4},{1;1})", "3;7")
+        ("MINVERSE({2,0;0,4})", "0.5,0;0,0.25")
+        ("MUNIT(2)", "1,0;0,1")
+    ])?
+}
+
+test "functions about cells answer for each cell" {
+    check_all([
+        ("ROW(A1:A3)", "1;2;3")
+        ("COLUMN(B1:D1)", "2,3,4")
+        ("ROW(B2:D2)", "2")
+        ("SUM(ROW(A1:A3))", "6")
+        ("SUM(ROW(INDIRECT(\"1:4\")))", "10")
+        ("ROW(A1:A3)*2", "2;4;6")
+        ("ROW(C7)", "7")
+        ("ROW()", "141")
+        ("ISFORMULA(A1:B1)", "FALSE,FALSE")
+        ("ISFORMULA(K1)", "TRUE")
+        ("FORMULATEXT(K41)", "\"=ROW(B2:D2)\"")
+        ("FORMULATEXT(A1)", "#N/A")
+        ("SUM(--ISFORMULA(K1:K41))", "3")
+    ])?
+}
+
+test "a result past the end of the results is not available" {
+    check_all([
+        ("LOOKUP(1,{1;2},{10})", "10")
+        ("LOOKUP(2,{1;2},{10})", "#N/A")
+        ("LOOKUP(2,{1;2},B2:B2)", "#N/A")
+    ])?
+}
+
+test "statistics" {
+    check_all([
+        ("COUNT(A1:C6)", "8")
+        ("COUNTA(A1:C6)", "17")
+        ("COUNTBLANK(A1:C6)", "1")
+        ("AVERAGE(B2:B6)", "25")
+        ("AVERAGE(A2:A6)", "#DIV/0!")
+        ("AVERAGEA(B2:B6)", "20")
+        ("MAX(B2:B6)", "40")
+        ("MIN(B2:B6,3)", "3")
+        ("COUNTIF(A2:A6,\"north\")", "2")
+        ("COUNTIF(A2:A6,\"*th\")", "3")
+        ("COUNTIF(B2:B6,\">=20\")", "3")
+        ("COUNTIF(B2:B6,\"<>20\")", "4")
+        ("COUNTIF(A:A,\"\")", "1048570")
+        ("SUMIF(A2:A6,\"north\",B2:B6)", "50")
+        ("SUMIF(B2:B5,\">15\")", "90")
+        ("SUMIF(Third!B5:B6,\"\",B2:B3)", "30")
+        ("SUMIFS(B2:B3,Third!B5:B6,\"\")", "30")
+        ("MAXIFS(B2:B3,Third!B5:B6,\"\")", "20")
+        ("SUMIFS(B2:B5,A2:A5,\"north\",C2:C5,\">2.6\")", "40")
+        ("SUMIFS(B:B,A:A,\"north\")", "50")
+        ("COUNTIFS(A2:A5,\"n*\",B2:B5,\"<15\")", "1")
+        ("AVERAGEIF(A2:A6,\"north\",B2:B6)", "25")
+        ("AVERAGEIFS(B2:B5,A2:A5,\"none\")", "#DIV/0!")
+        ("MAXIFS(B2:B5,A2:A5,\"north\")", "40")
+        ("MINIFS(B2:B5,A2:A5,\"north\")", "10")
+        ("COUNTIF(A2:A6,{\"north\",\"South\"})", "2,1")
+        ("MEDIAN(B2:B5)", "25")
+        ("MODE(1,2,2,3)", "2")
+        ("STDEV(B2:B5)", "12.909944487")
+        ("STDEV.P(B2:B5)", "11.180339887")
+        ("VAR(B2:B5)", "166.666666667")
+        ("LARGE(B2:B5,2)", "30")
+        ("SMALL(B2:B5,{1,2})", "10,20")
+        ("LARGE(B2:B5,9)", "#NUM!")
+        ("PERCENTILE(B2:B5,0.3)", "19")
+        ("PERCENTILE.EXC(B2:B5,0.3)", "15")
+        ("QUARTILE(B2:B5,1)", "17.5")
+        ("RANK(20,B2:B5)", "3")
+        ("RANK(20,B2:B5,1)", "2")
+        ("RANK.AVG(2,{1,2,2,3})", "2.5")
+        ("PERCENTRANK(B2:B5,25)", "0.5")
+        ("CORREL(F1:F4,B2:B5)", "1")
+        ("SLOPE(B2:B5,F1:F4)", "5")
+        ("INTERCEPT(B2:B5,F1:F4)", "5")
+        ("FORECAST(9,B2:B5,F1:F4)", "50")
+        ("RSQ(B2:B5,C2:C5)", "0.246153846")
+        ("COVAR(F1:F4,B2:B5)", "25")
+        ("GEOMEAN(4,9)", "6")
+        ("SKEW(1,2,2,9)", "1.900103815")
+        ("NORM.S.DIST(1.96,TRUE)", "0.975002105")
+        ("NORM.S.INV(0.975)", "1.959963985")
+        ("NORM.INV(0.9,100,15)", "119.223273483")
+        ("NORM.DIST(-9,0,1,TRUE)*1E19", "1.128588406")
+        ("BINOM.DIST(3,10,0.5,TRUE)", "0.171875")
+        ("POISSON.DIST(2,3,FALSE)", "0.224041808")
+        ("FREQUENCY(B2:B5,{15,30})", "1;2;1")
+        ("TRIMMEAN({1,2,3,100},0.5)", "2.5")
+    ])?
+}
+
+test "logic" {
+    check_all([
+        ("IF(1>2,\"a\",\"b\")", "\"b\"")
+        ("IF(1>2,\"a\")", "FALSE")
+        ("IF(TRUE,,5)", "0")
+        ("IF(TRUE,1,1/0)", "1")
+        ("IF(H1,1,2)", "#DIV/0!")
+        ("IFERROR(1/0,\"none\")", "\"none\"")
+        ("IFERROR(5,\"none\")", "5")
+        ("IFNA(1/0,3)", "#DIV/0!")
+        ("IFNA(NA(),3)", "3")
+        ("IFS(B2>50,\"big\",B2>5,\"small\")", "\"small\"")
+        ("IFS(FALSE,1)", "#N/A")
+        ("SWITCH(2,1,\"one\",2,\"two\",\"other\")", "\"two\"")
+        ("SWITCH(9,1,\"one\",\"other\")", "\"other\"")
+        ("CHOOSE(2,\"a\",\"b\",1/0)", "\"b\"")
+        ("AND(TRUE,1,B2>5)", "TRUE")
+        ("OR(FALSE,0)", "FALSE")
+        ("XOR(TRUE,TRUE,TRUE)", "TRUE")
+        ("NOT(0)", "TRUE")
+        ("ISBLANK(Z1)", "TRUE")
+        ("ISNUMBER(B6)", "FALSE")
+        ("ISERROR(H1)", "TRUE")
+        ("ISNA(H1)", "FALSE")
+        ("ERROR.TYPE(H1)", "2")
+        ("SUM(IF(B2:B5>15,B2:B5))", "90")
+        ("IF({TRUE,FALSE},1,2)", "1,2")
+        ("LET(x,5,y,x*2,x+y)", "15")
+        ("LAMBDA(a,b,a*b)(3,4)", "12")
+        ("MAP(F1:F3,LAMBDA(v,v*v))", "1;9;25")
+        ("REDUCE(0,F1:F4,LAMBDA(a,v,a+v))", "16")
+        ("SCAN(0,F1:F3,LAMBDA(a,v,a+v))", "1;4;9")
+        ("BYROW(B2:C3,LAMBDA(r,SUM(r)))", "12.5;21.5")
+        ("LET(f,LAMBDA(g,n,IF(n<2,1,n*g(g,n-1))),f(f,5))", "120")
+        ("LET(f,LAMBDA(g,g(g)),f(f))", "#NUM!")
+    ])?
+}
+
+test "lookups" {
+    check_all([
+        ("VLOOKUP(\"south\",A2:C5,3,FALSE)", "1.5")
+        ("VLOOKUP(\"nowhere\",A2:C5,3,FALSE)", "#N/A")
+        ("VLOOKUP(\"south\",A2:C5,9,FALSE)", "#REF!")
+        ("VLOOKUP(4,F1:G4,2)", "\"three\"")
+        ("VLOOKUP(0,F1:G4,2)", "#N/A")
+        ("VLOOKUP(\"s*\",A2:B5,2,0)", "20")
+        ("HLOOKUP(\"price\",A1:C3,3,FALSE)", "1.5")
+        ("MATCH(5,F1:F4,0)", "3")
+        ("MATCH(6,F1:F4)", "3")
+        ("MATCH(6,{9,7,5},-1)", "2")
+        ("INDEX(A2:C5,2,3)", "1.5")
+        ("INDEX(F1:F4,9)", "#REF!")
+        ("SUM(INDEX(B2:C5,0,1))", "100")
+        ("INDEX(A2:A5,MATCH(1,INDEX((A2:A5=\"north\")*(B2:B5>15),0),0))", "\"north\"")
+        ("LOOKUP(6,F1:F4,G1:G4)", "\"five\"")
+        ("LOOKUP(2,1/(A2:A5=\"north\"),B2:B5)", "40")
+        ("XLOOKUP(\"East\",A2:A5,B2:B5)", "30")
+        ("XLOOKUP(\"none\",A2:A5,B2:B5,\"missing\")", "\"missing\"")
+        ("XLOOKUP(2,{1,2,3},{4,5,6})", "5")
+        ("XLOOKUP(4,F1:F4,G1:G4,,-1)", "\"three\"")
+        ("XLOOKUP(4,F1:F4,G1:G4,,1)", "\"five\"")
+        ("XLOOKUP(\"north\",A2:A5,B2:B5,,0,-1)", "40")
+        ("XLOOKUP(\"south\",A2:A5,B2:C5)", "20,1.5")
+        ("XMATCH(\"e*\",A2:A5,2)", "3")
+        ("SUM(OFFSET(B2,1,0,2,1))", "50")
+        ("SUM(INDIRECT(\"B2:B\"&4))", "60")
+        ("INDIRECT(\"'My Sheet'!A1\")", "100")
+        ("INDIRECT(\"nonsense!!\")", "#REF!")
+        ("ROW(C7)", "7")
+        ("COLUMN(C7)", "3")
+        ("ROWS(A1:B9)", "9")
+        ("COLUMNS(A1:B9)", "2")
+        ("ADDRESS(2,3)", "\"$$C$$2\"")
+        ("ADDRESS(2,3,4,TRUE,\"My Sheet\")", "\"'My Sheet'!C2\"")
+        ("SUM(Sales[Units])", "100")
+        ("COUNTA(Sales[[#Headers],[Region]:[Price]])", "3")
+        ("Sales[@Units]", "#VALUE!")
+        ("TRANSPOSE(F1:F3)", "1,3,5")
+        ("HYPERLINK(\"https://example.com\",\"here\")", "\"here\"")
+        ("SHEETS()", "3")
+    ])?
+}
+
+test "arrays" {
+    check_all([
+        ("FILTER(A2:B5,B2:B5>15)", "\"South\",20;\"East\",30;\"north\",40")
+        ("FILTER(A2:A5,B2:B5>99,\"none\")", "\"none\"")
+        ("FILTER(A2:A5,B2:B5>99)", "#CALC!")
+        ("SORT(A2:A6)", "\"East\";\"North\";\"north\";\"South\";\"West\"")
+        ("SORT(B2:C4,2,-1)", "30,4;10,2.5;20,1.5")
+        ("SORTBY({1,2,3;4,5,6},{1;2},1,{1,2,3},1)", "#VALUE!")
+        ("SORTBY({1,2,3;4,5,6},{3,1,2},1)", "2,3,1;5,6,4")
+        ("SORTBY(A2:A4,B2:B4,-1)", "\"East\";\"South\";\"North\"")
+        ("UNIQUE(A2:A6)", "\"North\";\"South\";\"East\";\"West\"")
+        ("UNIQUE({#N/A;#DIV/0!;#N/A})", "#N/A;#DIV/0!")
+        ("UNIQUE({#N/A;#DIV/0!;#N/A},,TRUE)", "#DIV/0!")
+        ("UNIQUE(A2:A6,,TRUE)", "\"South\";\"East\";\"West\"")
+        ("SEQUENCE(2,3,10,5)", "10,15,20;25,30,35")
+        ("TAKE(A2:B5,-1)", "\"north\",40")
+        ("DROP(B2:B5,2)", "30;40")
+        ("CHOOSECOLS(A2:C3,3,1)", "2.5,\"North\";1.5,\"South\"")
+        ("VSTACK(F1:F2,{9,8})", "1,#N/A;3,#N/A;9,8")
+        ("HSTACK(F1:F2,G1:G2)", "1,\"one\";3,\"three\"")
+        ("TOCOL({1,2;3,4})", "1;2;3;4")
+        ("WRAPROWS({1,2,3},2,0)", "1,2;3,0")
+        ("B2:B4*2", "20;40;60")
+        ("F1:F2+{10,20}", "11,21;13,23")
+        ("MAX(LEN(G1:G4))", "5")
+    ])?
+}
+
+test "text" {
+    check_all([
+        ("LEFT(\"Quarter\",3)", "\"Qua\"")
+        ("RIGHT(\"Quarter\",3)", "\"ter\"")
+        ("MID(\"Quarter\",2,3)", "\"uar\"")
+        ("LEN(\"héllo😀\")", "7")
+        ("UPPER(\"straße\")", "\"STRAßE\"")
+        ("PROPER(\"hELLO wORLD-wide\")", "\"Hello World-Wide\"")
+        ("TRIM(\"  a   b \")", "\"a b\"")
+        ("SUBSTITUTE(\"a-b-c\",\"-\",\"+\",2)", "\"a-b+c\"")
+        ("REPLACE(\"abcdef\",2,3,\"X\")", "\"aXef\"")
+        ("FIND(\"b\",\"abcb\",3)", "4")
+        ("FIND(\"B\",\"abc\")", "#VALUE!")
+        ("SEARCH(\"B?\",\"abc\")", "2")
+        ("TEXT(1234.5,\"#,##0.00\")", "\"1,234.50\"")
+        ("TEXT(45292,\"yyyy-mm-dd\")", "\"2024-01-01\"")
+        ("TEXT(0.256,\"0.0%\")", "\"25.6%\"")
+        ("VALUE(\"$$1,234.50\")", "1234.5")
+        ("VALUE(\"12%\")", "0.12")
+        ("VALUE(\"abc\")", "#VALUE!")
+        ("NUMBERVALUE(\"1.234,5\",\",\",\".\")", "1234.5")
+        ("TEXTJOIN(\", \",TRUE,A2:A4,Z1,\"end\")", "\"North, South, East, end\"")
+        ("CONCAT(A2:A3,1)", "\"NorthSouth1\"")
+        ("CONCATENATE(\"a\",B2)", "\"a10\"")
+        ("REPT(\"ab\",3)", "\"ababab\"")
+        ("EXACT(\"a\",\"A\")", "FALSE")
+        ("CHAR(65)", "\"A\"")
+        ("CODE(\"€\")", "128")
+        ("UNICHAR(8364)", "\"€\"")
+        ("FIXED(1234.567,1)", "\"1,234.6\"")
+        ("DOLLAR(-1234.567)", "\"($$1,234.57)\"")
+        ("TEXTBEFORE(\"a/b/c\",\"/\",2)", "\"a/b\"")
+        ("TEXTAFTER(\"a/b/c\",\"/\",-1)", "\"c\"")
+        ("TEXTSPLIT(\"a,b;c\",\",\",\";\")", "\"a\",\"b\";\"c\",#N/A")
+        ("T(5)&N(\"x\")", "\"0\"")
+        ("1/3&\"\"", "\"0.333333333333333\"")
+    ])?
+}
+
+test "dates" {
+    check_all([
+        ("DATE(2024,2,29)", "45351")
+        ("DATE(2024,14,1)", "45689")
+        ("DATE(2024,3,0)", "45351")
+        ("DATE(1900,3,1)", "61")
+        ("YEAR(45351)", "2024")
+        ("MONTH(45351)", "2")
+        ("DAY(45351)", "29")
+        ("TIME(12,30,0)", "0.520833333")
+        ("HOUR(0.75)", "18")
+        ("MINUTE(\"10:45\")", "45")
+        ("WEEKDAY(45292)", "2")
+        ("WEEKDAY(45292,2)", "1")
+        ("WEEKNUM(45299)", "2")
+        ("ISOWEEKNUM(DATE(2021,1,3))", "53")
+        ("EDATE(DATE(2024,1,31),1)", "45351")
+        ("EOMONTH(DATE(2024,1,15),0)", "45322")
+        ("DAYS(45300,45292)", "8")
+        ("DAYS360(DATE(2024,1,30),DATE(2024,3,31))", "60")
+        ("YEARFRAC(DATE(2024,1,1),DATE(2024,7,1))", "0.5")
+        ("YEARFRAC(DATE(2023,1,1),DATE(2024,1,1),1)", "1")
+        ("DATEDIF(DATE(2020,2,15),DATE(2024,1,10),\"Y\")", "3")
+        ("DATEDIF(DATE(2020,2,15),DATE(2024,1,10),\"YM\")", "10")
+        ("DATEDIF(DATE(2020,2,15),DATE(2024,1,10),\"D\")", "1425")
+        ("NETWORKDAYS(DATE(2024,1,1),DATE(2024,1,31))", "23")
+        ("NETWORKDAYS(DATE(2024,1,1),DATE(2024,1,31),DATE(2024,1,1))", "22")
+        ("WORKDAY(DATE(2024,1,1),10)", "45306")
+        ("WORKDAY(DATE(2024,1,8),-1)", "45296")
+        ("NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,1,7),7)", "5")
+        ("DATEVALUE(\"2024-01-01\")", "45292")
+        ("TEXT(D2,\"mmm yyyy\")", "\"Jan 2024\"")
+        ("TODAY()=INT(NOW())", "TRUE")
+    ])?
+}
+
+test "finance" {
+    check_all([
+        ("PMT(0.08/12,10,10000)", "-1037.032089359")
+        ("PMT(0,10,1000)", "-100")
+        ("PMT(0.06/12,216,0,50000)", "-129.081160868")
+        ("IPMT(0.1/12,1,36,8000)", "-66.666666667")
+        ("PPMT(0.1/12,1,24,2000)", "-75.623186008")
+        ("PV(0.08/12,240,500)", "-59777.145851188")
+        ("FV(0.06/12,10,-200,-500,1)", "2581.40337406")
+        ("NPER(0.01,-100,-1000,10000,1)", "59.673865674")
+        ("RATE(48,-200,8000)*12", "0.09241767")
+        ("NPV(0.1,-10000,3000,4200,6800)", "1188.443412335")
+        ("IRR({-70000,12000,15000,18000,21000,26000})", "0.086630948")
+        ("XNPV(0.09,{-10000,2750,4250,3250,2750},{39448,39508,39751,39859,39904})", "2086.647602032")
+        ("XIRR({-10000,2750,4250,3250,2750},{39448,39508,39751,39859,39904})", "0.373362534")
+        ("MIRR({-120000,39000,30000,21000,37000,46000},0.1,0.12)", "0.12609413")
+        ("SLN(30000,7500,10)", "2250")
+        ("SYD(30000,7500,10,1)", "4090.909090909")
+        ("DDB(2400,300,10,1)", "480")
+        ("DB(1000000,100000,6,1,7)", "186083.333333333")
+        ("EFFECT(0.0525,4)", "0.053542667")
+        ("CUMIPMT(0.09/12,360,125000,13,24,0)", "-11135.232130751")
+    ])?
+}

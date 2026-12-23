@@ -1,0 +1,74 @@
+/// Small helpers for text and numbers that work as their namesakes in Rust do.
+namespace sheet_model
+
+/// `s` without white space at its ends, also other than ASCII.
+pub fn trim(s: str) -> view str { s[skip_space(s)..end_without_space(s)] }
+
+pub fn trim_start(s: str) -> view str { s[skip_space(s)..s.len()] }
+
+pub fn trim_end(s: str) -> view str { s[0..end_without_space(s)] }
+
+fn skip_space(s: str) -> u64 {
+    let at: u64 = 0
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(c.c) { return at }
+        at += c.len
+    }
+    at
+}
+
+fn end_without_space(s: str) -> u64 {
+    let end = s.len()
+    let start = skip_space(s)
+    while end > start {
+        let before = std.text.char_start_before(s, end)
+        if !std.text.is_whitespace(std.text.decode_char(s, before).c) { return end }
+        end = before
+    }
+    start
+}
+
+/// A whole number, with or without a plus sign.
+pub fn parse_count(text: str) -> Option<u64> {
+    let start: u64 = if text.starts_with("+") { 1 } else { 0 }
+    let n = std.num.parse_u64(text[start..text.len()]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    .Some(n)
+}
+
+pub fn parse_float(text: str) -> Option<f64> {
+    let n = std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
+    .Some(n)
+}
+
+/// `x` to a whole power by squaring, which rounds as the function of the same name in Rust does.
+pub fn powi(x: f64, n: i64) -> f64 {
+    let left = n.unsigned_abs()
+    let square = x
+    let result = 1.0
+    loop {
+        if left & 1 != 0 { result = result * square }
+        left = left / 2
+        if left == 0 { break }
+        square = square * square
+    }
+    if n < 0 { 1.0 / result } else { result }
+}
+
+/// Appends a number with zeros before it, up to `width` digits.
+pub fn push_padded(mut s: str, n: u64, width: u64) { std.text.push_u64_pad_start(mut s, n, width, std.text.Char('0')) }
+
+/// The whole part, or the nearest end of the range. Zero for what is not a number.
+pub fn to_u64_sat(x: f64) -> u64 {
+    if !(x >= 1.0) { return 0 }
+    if x >= 18446744073709551616.0 { return std.u64.MAX }
+    x.to_u64()
+}
+
+/// The whole part, or the nearest end of the range. Zero for what is not a number.
+pub fn to_i64_sat(x: f64) -> i64 {
+    if x != x { return 0 }
+    if x >= 9223372036854775808.0 { return std.i64.MAX }
+    if x <= -9223372036854775808.0 { return std.i64.MIN }
+    x.to_i64()
+}

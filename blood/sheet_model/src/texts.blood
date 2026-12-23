@@ -1,0 +1,124 @@
+/// The texts of a sheet, each stored once and named by a number.
+namespace sheet_model
+
+/// Texts are only added, so a number stays valid as long as the sheet lives, also for earlier states of its cells.
+/// Number 0 is the empty text.
+@derive(Default)
+pub struct Texts {
+    /// All texts, one after the other.
+    all: str = ""
+    entries: Vec<TextEntry> = []
+    /// Numbers of texts at the place of their hash, or 0. Its length is a power of two.
+    slots: Vec<u32> = []
+}
+
+@derive(Copy)
+struct TextEntry { end: u64, hash: u64 }
+
+/// How many places are tried for a text. Texts that were made to fall on the same place are stored more than once instead of
+/// making the search slow.
+const MAX_TRIES: u64 = 24
+
+@inline
+pub fn Texts.len(t: Texts) -> u64 { t.entries.len() + 1 }
+
+/// The bytes that the texts take.
+pub fn Texts.bytes(t: Texts) -> u64 { t.all.len() + t.entries.len() * 24 }
+
+@inline
+pub fn Texts.get(t: Texts, id: u32) -> view str {
+    if id == 0 { return t.all[0..0] }
+    let at = (id - 1).to_u64()
+    let start: u64 = if at == 0 { 0 } else { t.entries[at - 1].end }
+    t.all[start..t.entries[at].end]
+}
+
+/// A number for the content of a text, the same in every sheet.
+@inline
+pub fn Texts.hash(t: Texts, id: u32) -> u64 { if id == 0 { 0 } else { t.entries[(id - 1).to_u64()].hash } }
+
+/// The number of a text, which is added when it is new.
+pub fn Texts.add(mut t: Texts, text: str) -> u32 {
+    if text.is_empty() { return 0 }
+    if (t.entries.len() + 1) * 2 > t.slots.len() { t.grow() }
+    let hash = hash_text(text)
+    let mask = t.slots.len() - 1
+    let slot = hash & mask
+    let free: Option<u64> = .None
+    for _ in 0..MAX_TRIES {
+        let id = t.slots[slot]
+        if id == 0 {
+            free = .Some(slot)
+            break
+        }
+        if t.hash(id) == hash && t.get(id) == text { return id }
+        slot = (slot + 1) & mask
+    }
+    // More texts than numbers do not fit into memory either.
+    let id = (t.entries.len() + 1).to_u32()
+    t.all.push(text)
+    t.entries.push(TextEntry { end: t.all.len(), hash })
+    if free is .Some(at) { t.slots[at] = id }
+    id
+}
+
+/// The number of a text that is there already.
+pub fn Texts.find(t: Texts, text: str) -> Option<u32> {
+    if text.is_empty() { return .Some(0) }
+    if t.slots.is_empty() { return .None }
+    let hash = hash_text(text)
+    let mask = t.slots.len() - 1
+    let slot = hash & mask
+    for _ in 0..MAX_TRIES {
+        let id = t.slots[slot]
+        if id == 0 { return .None }
+        if t.hash(id) == hash && t.get(id) == text { return .Some(id) }
+        slot = (slot + 1) & mask
+    }
+    .None
+}
+
+fn Texts.grow(mut t: Texts) {
+    let size: u64 = if t.slots.is_empty() { 64 } else { t.slots.len() * 2 }
+    let slots: Vec<u32> = Vec.filled(size, 0)
+    let mask = size - 1
+    for i in 0..t.entries.len() {
+        let slot = t.entries[i].hash & mask
+        for _ in 0..MAX_TRIES {
+            if slots[slot] == 0 {
+                slots[slot] = (i + 1).to_u32()
+                break
+            }
+            slot = (slot + 1) & mask
+        }
+    }
+    t.slots = slots
+}
+
+fn hash_text(text: str) -> u64 {
+    let b: [u8] = text
+    let h = b.len().wrapping_mul(MIX_A)
+    let i: u64 = 0
+    while i + 8 <= b.len() {
+        h = mix(h, std.bytes.load_u64_le(b, i))
+        i += 8
+    }
+    let rest: u64 = 0
+    let shift: u64 = 0
+    while i < b.len() {
+        rest |= b[i].to_u64() << shift
+        shift += 8
+        i += 1
+    }
+    mix(h, rest)
+}
+
+const MIX_A: u64 = 0x9E37_79B9_7F4A_7C15
+const MIX_B: u64 = 0xBF58_476D_1CE4_E5B9
+
+/// Puts another number into a hash.
+@inline
+fn mix(h: u64, x: u64) -> u64 {
+    let v = (h ^ x).wrapping_mul(MIX_B)
+    (v ^ (v >> 29)).wrapping_mul(MIX_A) ^ (v >> 32)
+}

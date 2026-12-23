@@ -5,7 +5,9 @@ Package {
     name: "sheet_model"
     src: "src"
     caps: []
-    deps: []
+    deps: [
+        Dep { name: "drawing" }
+    ]
     test_caps: [.Fs]
     test_deps: [
         Dep { name: "office_fixtures", caps: [.Fs] }

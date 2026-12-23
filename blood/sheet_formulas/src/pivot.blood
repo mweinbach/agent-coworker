@@ -1,0 +1,303 @@
+/// Reading a value out of a pivot table.
+namespace sheet_formulas
+
+/// A cell of a sheet.
+@derive(Copy, Eq, Show)
+pub struct CellPlace { pub row: u32, pub col: u32 }
+
+/// GETPIVOTDATA
+fn Calc.pivot_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    // The form of old versions: the pivot table first, and then everything in one text.
+    if args.len() == 2 {
+        if args[0] is .Area(place) {
+            let names = to_text(c.single(book, e, args[1])?)?
+            let at = c.pivot_at(book, place)?
+            let pivot = book.sheets[place.sheet.to_u64()].pivots[at]
+            return c.shown(book, place, cell_named(pivot, book.pivot_caches[pivot.cache.to_u64()], names))?
+        }
+    }
+    let value = to_text(c.single(book, e, args[0])?)?
+    let .Area(place) = args[1] else { fail .Error(.Ref) }
+    if args.len() % 2 == 1 { fail .Error(.Ref) }
+    let items: Vec<PivotChoice> = []
+    let at: u64 = 2
+    while at < args.len() {
+        let field = to_text(c.single(book, e, args[at])?)?
+        items.push(PivotChoice { field, item: c.single(book, e, args[at + 1])? })
+        at += 2
+    }
+    let number = c.pivot_at(book, place)?
+    let pivot = book.sheets[place.sheet.to_u64()].pivots[number]
+    c.shown(book, place, value_cell(pivot, book.pivot_caches[pivot.cache.to_u64()], value, items))?
+}
+
+/// The pivot table that touches a place. Looking through its items and lines counts as work.
+fn Calc.pivot_at(mut c: Calc, book: sheet_model.Workbook, place: Place) -> u64 fails { Stop } {
+    if place.sheet.to_u64() >= book.sheets.len() { fail .Error(.Ref) }
+    let pivots = book.sheets[place.sheet.to_u64()].pivots.view_of()
+    for i in 0..pivots.len() {
+        if !pivots[i].frame().touches(place.area) { continue }
+        if pivots[i].cache.to_u64() >= book.pivot_caches.len() { fail .Error(.Ref) }
+        let work = pivots[i].row_lines.len() + pivots[i].column_lines.len()
+        for field in pivots[i].fields { work += field.items.len() }
+        c.spend(work)?
+        return i
+    }
+    fail .Error(.Ref)
+}
+
+/// What the pivot table shows in a cell. A group without data shows an empty one.
+fn Calc.shown(mut c: Calc, book: sheet_model.Workbook, place: Place, found: Option<CellPlace>) -> Operand fails { Stop } {
+    let at = found ?? fail .Error(.Ref)
+    let value = c.cell(book, place.sheet, at.row, at.col)?
+    .Value(if value.is_empty() { .Number(0.0) } else { value })
+}
+
+/// A field by its name, and the value of one of its items.
+@derive(Eq, Show)
+pub struct PivotChoice { pub field: str, pub item: sheet_model.Value }
+
+/// The names of the items of a field, one after the other.
+fn each_label(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32, see: |u32, str| -> bool) {
+    let at = field.to_u64()
+    if at >= pivot.fields.len() || at >= cache.fields.len() { return }
+    let formats: Option<sheet_model.LabelFormats> = .Some(sheet_model.LabelFormats.new(cache.fields[at].format))
+    let items = pivot.fields[at].items.view_of()
+    for i in 0..items.len() {
+        if !see(i.to_u32(), pivot.item_name(cache, field, items[i], formats)) { return }
+    }
+}
+
+/// The item that a value in a formula means, by its place in the list of the field.
+fn item_place(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32, wanted: sheet_model.Value) -> Option<u32> {
+    let at = field.to_u64()
+    if at >= pivot.fields.len() || at >= cache.fields.len() { return .None }
+    let text = match wanted {
+        .Text(own) => sheet_model.trim(own).to_owned()
+        .Number(n) => sheet_model.general(n)
+        .Bool(b) => if b { "TRUE" } else { "FALSE" }
+        _ => return .None
+    }
+    let found: Option<u32> = .None
+    each_label(pivot, cache, field) { i, label =>
+        if same_name(label, text) { found = .Some(i) }
+        found.is_none()
+    }
+    if found.is_some() { return found }
+    let .Number(number) = wanted else { return .None }
+    let items = pivot.fields[at].items.view_of()
+    let shown = cache.fields[at].shown_items()
+    for i in 0..items.len() {
+        if items[i].item.to_u64() >= shown.len() { continue }
+        let own = match shown[items[i].item.to_u64()] {
+            .Number(n) | .Date(n) => n
+            _ => continue
+        }
+        if own == number { return .Some(i.to_u32()) }
+    }
+    // Months and quarters can be given by their number.
+    let .Some(group) = cache.fields[at].group else { return .None }
+    let .Steps(steps) = group.kind else { return .None }
+    if steps.by == .Range || steps.by == .Years { return .None }
+    for i in 0..items.len() {
+        if items[i].item.to_f64() == number { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Whether the line itself shows the sums of its items, not only their names.
+fn has_sums(pivot: sheet_model.Pivot, line: sheet_model.PivotLine, levels: [sheet_model.PivotAxis]) -> bool {
+    match line.kind {
+        .Grand => true
+        .Blank => false
+        .Subtotal(own) => own.is_none()
+        .Item => {
+            if line.path.len() == levels.len() { return true }
+            if line.path.is_empty() || line.path.len() > levels.len() { return false }
+            // The line of a group shows its sums unless they stand below it.
+            let .Field(field) = levels[line.path.len() - 1] else { return false }
+            if field.to_u64() >= pivot.fields.len() { return false }
+            let own = pivot.fields[field.to_u64()]
+            own.default_subtotal && own.subtotal_on_top && own.outline
+        }
+    }
+}
+
+/// Whether a line stands for exactly these items.
+fn is_line_of(line: sheet_model.PivotLine, levels: [sheet_model.PivotAxis], items: [sheet_model.FieldItem]) -> bool {
+    if line.kind == .Grand { return items.is_empty() }
+    let count: u64 = 0
+    for i in 0..std.num.min(levels.len(), line.path.len()) {
+        let .Field(field) = levels[i] else { continue }
+        let is_wanted = false
+        for item in items { is_wanted = is_wanted || (item.field == field && item.item == line.path[i]) }
+        if !is_wanted { return false }
+        count += 1
+    }
+    count == items.len()
+}
+
+/// The line that stands for exactly these items, and for a value when those have lines.
+fn line_place(
+    pivot: sheet_model.Pivot
+    lines: [sheet_model.PivotLine]
+    levels: [sheet_model.PivotAxis]
+    items: [sheet_model.FieldItem]
+    data: u32
+) -> Option<u32> {
+    let has_values = false
+    for level in levels { has_values = has_values || (level is .Values && pivot.data.len() > 1) }
+    let first: Option<u32> = .None
+    for i in 0..lines.len() {
+        let is_total = lines[i].kind is .Subtotal(_)
+        if first.is_some() && !is_total { continue }
+        if has_values && lines[i].data != data { continue }
+        if !is_line_of(lines[i], levels, items) || !has_sums(pivot, lines[i], levels) { continue }
+        if is_total { return .Some(i.to_u32()) }
+        first = .Some(i.to_u32())
+    }
+    first
+}
+
+/// The value with this name, or the first one of the field with this name.
+fn data_place(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, given: str) -> Option<u32> {
+    let name = sheet_model.trim(given)
+    for i in 0..pivot.data.len() { if same_name(pivot.data[i].name, name) { return .Some(i.to_u32()) } }
+    let field = pivot.field(cache, name) ?? return .None
+    for i in 0..pivot.data.len() { if pivot.data[i].field == field { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// The cell that shows a value for some items, or none when the pivot table does not show it.
+pub fn value_cell(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, value: str, items: [PivotChoice]) -> Option<CellPlace> {
+    let data = data_place(pivot, cache, value) ?? return .None
+    let wanted: Vec<sheet_model.FieldItem> = []
+    for i in 0..items.len() {
+        let field = pivot.field(cache, items[i].field) ?? return .None
+        let item = item_place(pivot, cache, field, items[i].item) ?? return .None
+        wanted.push(sheet_model.FieldItem { field, item })
+    }
+    cell_of(pivot, data, wanted)
+}
+
+/// How many bytes at the start of a text are a name, which ends at a space. Names can stand between single quotes.
+fn name_length(text: str, name: str) -> Option<u64> {
+    let is_quoted = text.starts_with("'")
+    let at: u64 = if is_quoted { 1 } else { 0 }
+    let wanted = sheet_model.trim(name)
+    let from: u64 = 0
+    while from < wanted.len() {
+        if at >= text.len() { return .None }
+        let a = std.text.decode_char(wanted, from)
+        let b = std.text.decode_char(text, at)
+        if a.c != b.c && lower(wanted[from..from + a.len]) != lower(text[at..at + b.len]) { return .None }
+        from += a.len
+        at += b.len
+    }
+    if is_quoted {
+        if at >= text.len() || text.byte(at) != '\'' { return .None }
+        at += 1
+    }
+    if at == text.len() || text.byte(at) == ' ' || text.byte(at) == ',' { .Some(at) } else { .None }
+}
+
+fn after_separators(text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() && (text.byte(at) == ' ' || text.byte(at) == ',') { at += 1 }
+    at
+}
+
+/// A name without spaces around it and without quotes.
+fn bare(text: str) -> str {
+    let own = sheet_model.trim(text)
+    let start: u64 = 0
+    let end = own.len()
+    while start < end && own.byte(start) == '\'' { start += 1 }
+    while end > start && own.byte(end - 1) == '\'' { end -= 1 }
+    copied(own[start..end])
+}
+
+/// The longest name found so far at the start of what is left of a text.
+@derive(Copy)
+struct Best { length: Option<u64> = .None, item: Option<sheet_model.FieldItem> = .None, data: u32 = 0 }
+
+fn Best.offer(mut b: Best, length: Option<u64>, item: Option<sheet_model.FieldItem>, data: u32) {
+    let own = length ?? return
+    if b.length is .Some(known) { if own <= known { return } }
+    b.length = .Some(own)
+    b.item = item
+    b.data = data
+}
+
+/// Names in one text. Each is looked for among all items.
+const MAX_NAMES: u64 = 32
+
+/// The cell that a text such as "Sum of Sales North Desk" names: a value and items, in any order. Without a value there has to
+/// be only one. An item can name its field, as in Region[North].
+pub fn cell_named(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, text: str) -> Option<CellPlace> {
+    let data: Option<u32> = .None
+    let items: Vec<sheet_model.FieldItem> = []
+    let at = after_separators(text, 0)
+    for _ in 0..MAX_NAMES {
+        if at >= text.len() { break }
+        let open = text.find_from("[", at) catch { NotFound { .. } => text.len() }
+        let close = if open < text.len() { text.find_from("]", open) catch { NotFound { .. } => text.len() } } else { text.len() }
+        if close < text.len() {
+            if pivot.field(cache, bare(text[at..open])) is .Some(field) {
+                let item = item_place(pivot, cache, field, sheet_model.Value.text(bare(text[open + 1..close]))) ?? return .None
+                items.push(sheet_model.FieldItem { field, item })
+                at = after_separators(text, close + 1)
+                continue
+            }
+        }
+        // The longest name counts, so that "North East" is not "North".
+        let rest = text[at..text.len()]
+        let best = Best {}
+        if data.is_none() {
+            for i in 0..pivot.data.len() {
+                best.offer(name_length(rest, pivot.data[i].name), .None, i.to_u32())
+                best.offer(name_length(rest, pivot.field_name(cache, pivot.data[i].field)), .None, i.to_u32())
+            }
+        }
+        for f in 0..pivot.fields.len() {
+            let field = f.to_u32()
+            let is_named = false
+            for item in items { is_named = is_named || item.field == field }
+            if is_named || !pivot.is_on_axis(field) { continue }
+            each_label(pivot, cache, field) { i, label =>
+                best.offer(name_length(rest, label), .Some(sheet_model.FieldItem { field, item: i }), 0)
+                true
+            }
+        }
+        let length = best.length ?? return .None
+        if best.item is .Some(item) { items.push(item) } else { data = .Some(best.data) }
+        at = after_separators(text, at + length)
+    }
+    if at < text.len() { return .None }
+    if data.is_none() && pivot.data.len() == 1 { data = .Some(0) }
+    cell_of(pivot, data ?? return .None, items)
+}
+
+fn cell_of(pivot: sheet_model.Pivot, data: u32, items: [sheet_model.FieldItem]) -> Option<CellPlace> {
+    let rows: Vec<sheet_model.FieldItem> = []
+    let columns: Vec<sheet_model.FieldItem> = []
+    for item in items {
+        let axis = sheet_model.PivotAxis.Field(item.field)
+        if pivot.rows.contains(axis) {
+            rows.push(item)
+        } else if pivot.columns.contains(axis) {
+            columns.push(item)
+        } else {
+            // A filter does not add a line, so it has to show this item already.
+            let page = pivot.page_of(item.field) ?? return .None
+            let known = pivot.fields[item.field.to_u64()].items.view_of()
+            if item.item.to_u64() >= known.len() { return .None }
+            if page.item != .Some(known[item.item.to_u64()].item) { return .None }
+        }
+    }
+    let row = line_place(pivot, pivot.row_lines, pivot.rows, rows, data) ?? return .None
+    let col = line_place(pivot, pivot.column_lines, pivot.columns, columns, data) ?? return .None
+    let own_row = pivot.area.top.saturating_add(pivot.first_data_row).saturating_add(row)
+    let own_col = pivot.area.left.saturating_add(pivot.first_data_col).saturating_add(col)
+    if pivot.area.contains(own_row, own_col) { .Some(CellPlace { row: own_row, col: own_col }) } else { .None }
+}

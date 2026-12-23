@@ -1,0 +1,310 @@
+/// Reads what a person types into a cell, the way Excel does.
+namespace sheet_model
+
+/// The longest text a cell can hold.
+pub const MAX_CELL_CHARS: u64 = 32_767
+
+@derive(Eq, Show)
+pub enum Input {
+    Empty
+    /// Without the equals sign.
+    Formula(str)
+    /// A value, and the number format it suggests for a cell that has none.
+    Value { value: Value, format: Option<str> }
+    Text(str)
+}
+
+/// A number, and the number format that its form suggests.
+@derive(Eq, Show)
+pub struct TypedNumber { pub value: f64, pub format: Option<str> = .None }
+
+/// Reads text typed into a cell that has a number format. A cell for text keeps it as it is, and a percent cell takes 7 as 7%.
+/// Numbers below 1 stay what they are there, so 0.07 is 7% as well.
+pub fn parse_typed(raw: str, format: NumberFormat, date1904: bool) -> Input {
+    if format.is_text() && !raw.is_empty() { return .Text(raw[apostrophe(raw)..raw.len()].clone()) }
+    let input = parse_input(raw, date1904)
+    if input is .Value { value, format: own } {
+        if value is .Number(v) {
+            let is_plain = own.is_none() || own == .Some("#,##0") || own == .Some("#,##0.00")
+            if is_plain && format.is_percent() && v.abs() >= 1.0 { return .Value { value: .Number(v / 100.0), format: .None } }
+        }
+    }
+    input
+}
+
+fn apostrophe(raw: str) -> u64 { if raw.starts_with("'") { 1 } else { 0 } }
+
+pub fn parse_input(raw: str, date1904: bool) -> Input {
+    if raw.is_empty() { return .Empty }
+    if raw.starts_with("'") { return .Text(raw[1..raw.len()].clone()) }
+    let trimmed = trim(raw)
+    if trimmed.starts_with("=") {
+        let formula = trim(trimmed[1..trimmed.len()])
+        if !formula.is_empty() { return .Formula(formula.to_owned()) }
+    }
+    if std.text.eq_ignore_ascii_case(trimmed, "true") { return .Value { value: .Bool(true), format: .None } }
+    if std.text.eq_ignore_ascii_case(trimmed, "false") { return .Value { value: .Bool(false), format: .None } }
+    if ErrorKind.parse(trimmed) is .Some(error) { return .Value { value: .Error(error), format: .None } }
+    if parse_number(trimmed) is .Some(n) { return .Value { value: .Number(n.value), format: n.format.clone() } }
+    if parse_date_time(trimmed, date1904) is .Some(n) { return .Value { value: .Number(n.value), format: n.format.clone() } }
+    .Text(raw.clone())
+}
+
+/// A number with optional sign, currency, thousands separators, percent, or parentheses.
+pub fn parse_number(text: str) -> Option<TypedNumber> {
+    let rest = trim(text)
+    let negative = false
+    if rest.len() > 1 && rest.starts_with("(") && rest.ends_with(")") {
+        negative = true
+        rest = trim(rest[1..rest.len() - 1])
+    }
+    let currency = false
+    for _ in 0..2 {
+        if rest.starts_with("-") && !negative {
+            negative = true
+            rest = trim_start(rest[1..rest.len()])
+        } else if rest.starts_with("+") {
+            rest = trim_start(rest[1..rest.len()])
+        }
+        if rest.starts_with("$$") && !currency {
+            currency = true
+            rest = trim_start(rest[1..rest.len()])
+        }
+    }
+    let percent = rest.ends_with("%")
+    if percent { rest = trim_end(rest[0..rest.len() - 1]) }
+    if rest.is_empty() || !(is_digit(rest.byte(0)) || rest.byte(0) == '.') { return .None }
+    let tail = rest.len()
+    let grouped = false
+    // Digits since the last comma.
+    let group: u64 = 0
+    let has_exponent = false
+    let plain = ""
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if is_digit(b) {
+            group += 1
+        } else if b == ',' {
+            if i > tail || group == 0 || group > 3 || grouped && group != 3 { return .None }
+            grouped = true
+            group = 0
+            continue
+        } else if b == '.' || b == 'e' || b == 'E' {
+            tail = std.num.min(tail, i)
+            if b != '.' { has_exponent = true }
+            if i == tail && grouped && group != 3 { return .None }
+        } else if b != '+' && b != '-' {
+            return .None
+        } else if i < tail && grouped {
+            return .None
+        }
+        plain.push_ascii(std.text.Ascii(b))
+    }
+    if tail == rest.len() && grouped && group != 3 { return .None }
+    let value = parse_float(plain) ?? return .None
+    if !value.is_finite() { return .None }
+    if percent { value = value / 100.0 }
+    if negative { value = -value }
+    let decimals = tail < rest.len() && rest.byte(tail) == '.'
+    let format: Option<str> = if percent {
+        .Some(if decimals { "0.00%" } else { "0%" })
+    } else if currency {
+        .Some(if decimals { "$$#,##0.00" } else { "$$#,##0" })
+    } else if grouped {
+        .Some(if decimals { "#,##0.00" } else { "#,##0" })
+    } else if has_exponent {
+        .Some("0.00E+00")
+    } else {
+        .None
+    }
+    .Some(TypedNumber { value: value, format: format })
+}
+
+fn month_by_name(raw: str) -> Option<u32> {
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) == '.' { end -= 1 }
+    let word = std.text.ascii_lower_str(raw[0..end].clone())
+    if word == "sept" { return .Some(9) }
+    for i in 0..12u32 {
+        let full = std.text.ascii_lower_str(LONG_MONTHS[i.to_u64()])
+        if word == full || word == full[0..3] { return .Some(i + 1) }
+    }
+    .None
+}
+
+/// A number of at most so many digits.
+fn small(text: str, max_len: u64) -> Option<u32> {
+    if text.is_empty() || text.len() > max_len { return .None }
+    let n: u32 = 0
+    for i in 0..text.len() {
+        if !is_digit(text.byte(i)) { return .None }
+        n = n * 10 + (text.byte(i) - '0').to_u32()
+    }
+    .Some(n)
+}
+
+fn full_year(text: str) -> Option<i64> {
+    let year = (small(text, 4) ?? return .None).to_i64()
+    match text.len() {
+        // Excel puts 30 to 99 in the last century.
+        1 | 2 => .Some(if year < 30 { 2000 + year } else { 1900 + year })
+        4 => .Some(year)
+        _ => .None
+    }
+}
+
+pub fn days_in_month(year: i64, month: u32) -> u32 {
+    let leap = year.rem_floor(4) == 0 && (year.rem_floor(100) != 0 || year.rem_floor(400) == 0)
+    match month {
+        2 => if leap { 29 } else { 28 }
+        4 | 6 | 9 | 11 => 30
+        _ => 31
+    }
+}
+
+fn valid_date(year: Option<i64>, month: Option<u32>, day: Option<u32>, date1904: bool, format: str) -> Option<TypedNumber> {
+    let (y, m, d) = (year ?? return .None, month ?? return .None, day ?? return .None)
+    let first: i64 = if date1904 { 1904 } else { 1900 }
+    if y < first || y > 9999 || m == 0 || m > 12 || d == 0 || d > days_in_month(y, m) { return .None }
+    .Some(TypedNumber { value: serial_from_date(y, m, d, date1904), format: .Some(format.clone()) })
+}
+
+/// Year first with dashes or slashes, month first with slashes, or a month's name.
+fn parse_date(text: str, date1904: bool) -> Option<TypedNumber> {
+    let parts: [str; 3] = ["", "", ""]
+    let count: u64 = 0
+    let start: u64 = 0
+    let (slashes, dashes, spaces) = (0u64, 0u64, 0u64)
+    for i in 0..=text.len() {
+        if i < text.len() {
+            match text.byte(i) {
+                '/' => { slashes += 1 }
+                '-' => { dashes += 1 }
+                ' ' => { spaces += 1 }
+                ',' => {}
+                _ => continue
+            }
+        }
+        if i > start {
+            if count == 3 { return .None }
+            parts[count] = text[start..i].clone()
+            count += 1
+        }
+        start = i + 1
+    }
+    if count != 3 { return .None }
+    let a = parts[0]
+    let b = parts[1]
+    let c = parts[2]
+    let is_joined = slashes == 2 || dashes == 2
+    if a.len() == 4 && is_joined { return valid_date(full_year(a), small(b, 2), small(c, 2), date1904, "yyyy-mm-dd") }
+    if is_joined && spaces == 0 {
+        if small(a, 2).is_some() && small(b, 2).is_some() { return valid_date(full_year(c), small(a, 2), small(b, 2), date1904, "m/d/yyyy") }
+        return valid_date(full_year(c), month_by_name(b), small(a, 2), date1904, "d-mmm-yy")
+    }
+    if is_joined || c.len() != 4 { return .None }
+    match (month_by_name(a), month_by_name(b)) {
+        (.Some(month), .None) => valid_date(full_year(c), .Some(month), small(b, 2), date1904, "d-mmm-yy")
+        (.None, .Some(month)) => valid_date(full_year(c), .Some(month), small(a, 2), date1904, "d-mmm-yy")
+        _ => .None
+    }
+}
+
+/// Hours and minutes, with optional seconds and AM or PM, as part of a day.
+fn parse_time(text: str) -> Option<TypedNumber> {
+    let low = std.text.ascii_lower_str(text)
+    let has_half = low.ends_with("am") || low.ends_with("pm")
+    let digits = if has_half { trim_end(low[0..low.len() - 2]) } else { trim_end(low) }
+    // Only a text with AM or PM may have a space at its end.
+    if !has_half && digits.len() != low.len() { return .None }
+    let first = digits.find(":") catch { NotFound { .. } => return .None }
+    let second = digits.find_from(":", first + 1) catch { NotFound { .. } => digits.len() }
+    let hours = small(digits[0..first], 2) ?? return .None
+    let minutes = small(digits[first + 1..second], 2) ?? return .None
+    let seconds = 0.0
+    if second < digits.len() {
+        let last = digits[second + 1..digits.len()]
+        for i in 0..last.len() {
+            if !is_digit(last.byte(i)) && last.byte(i) != '.' { return .None }
+        }
+        seconds = parse_float(last) ?? return .None
+    }
+    if minutes > 59 || !(seconds >= 0.0 && seconds < 60.0) { return .None }
+    if has_half {
+        if hours == 0 || hours > 12 { return .None }
+        hours = hours % 12 + (if low.ends_with("pm") { 12 } else { 0 })
+    } else if hours > 23 {
+        return .None
+    }
+    let format = if second == digits.len() {
+        if has_half { "h:mm AM/PM" } else { "h:mm" }
+    } else if has_half {
+        "h:mm:ss AM/PM"
+    } else {
+        "h:mm:ss"
+    }
+    let total = (hours * 3600 + minutes * 60).to_f64() + seconds
+    .Some(TypedNumber { value: total / 86_400.0, format: .Some(format) })
+}
+
+/// A date, a time, or both, in the 1900 system or the one that starts in 1904.
+pub fn parse_date_time(raw: str, date1904: bool) -> Option<TypedNumber> {
+    let text = trim(raw)
+    if text.len() > 40 || !std.text.is_ascii(text) { return .None }
+    let has_digit = false
+    for i in 0..text.len() {
+        if is_digit(text.byte(i)) { has_digit = true }
+    }
+    if !has_digit { return .None }
+    if parse_date(text, date1904) is .Some(found) { return .Some(found.clone()) }
+    if parse_time(text) is .Some(found) { return .Some(found.clone()) }
+    let colon = text.find(":") catch { NotFound { .. } => return .None }
+    let last_colon = text.rfind(":") catch { NotFound { .. } => return .None }
+    for i in 0..colon {
+        let b = text.byte(i)
+        if b != ' ' && b != 'T' || i >= last_colon { continue }
+        let date = parse_date(trim_end(text[0..i]), date1904) ?? return .None
+        let end = text.len()
+        while end > i + 1 && text.byte(end - 1) == 'Z' { end -= 1 }
+        let time = parse_time(trim(text[i + 1..end])) ?? return .None
+        let is_iso = is_digit(text.byte(0)) && text.byte(4) == '-'
+        return .Some(TypedNumber {
+            value: date.value + time.value
+            format: .Some(if is_iso { "yyyy-mm-dd h:mm" } else { "m/d/yyyy h:mm" })
+        })
+    }
+    .None
+}
+
+/// How a number is typed into a cell for dates or percentages, or none when digits are all it takes.
+pub fn formatted_input(value: f64, format: NumberFormat, date1904: bool) -> Option<str> {
+    if format.is_date() { return date_input(value, date1904) }
+    if !format.is_percent() { return .None }
+    let text = full_precision(value * 100.0)
+    text.push("%")
+    .Some(text)
+}
+
+/// A date or time that [[parse_input]] reads back to the same value.
+pub fn date_input(serial: f64, date1904: bool) -> Option<str> {
+    let .Some(parts) = date_parts(serial, date1904, 0) else { return .None }
+    let days = serial.floor()
+    let exact = ((serial - days) * 86_400.0).round() / 86_400.0 + days
+    if (exact - serial).abs() > 1e-9 || parts.day == 0 && days != 0.0 { return .None }
+    let s = ""
+    if days != 0.0 {
+        push_padded(mut s, parts.year.to_u64(), 4)
+        s.push("-")
+        push_padded(mut s, parts.month.to_u64(), 2)
+        s.push("-")
+        push_padded(mut s, parts.day.to_u64(), 2)
+        if serial == days { return .Some(s) }
+        s.push(" ")
+    }
+    push_padded(mut s, parts.hour.to_u64(), 2)
+    s.push(":")
+    push_padded(mut s, parts.minute.to_u64(), 2)
+    s.push(":")
+    push_padded(mut s, parts.second.to_u64(), 2)
+    .Some(s)
+}

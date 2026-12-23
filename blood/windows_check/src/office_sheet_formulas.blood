@@ -1,4 +1,30 @@
 namespace windows_check
 
 /// The biggest entry points of `sheet_formulas`, so that they are compiled.
-fn check_sheet_formulas() {}
+fn check_sheet_formulas() {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    let formulas = sheet_formulas.Formulas.new()
+    let moment = sheet_formulas.Moment { now: 45_000.5, seed: 1 }
+    let _ = book.sheets[0].rows.set_formula(0, 0, "SUM(B1:B9)+1")
+    let _ = sheet_formulas.recalculate_all(mut book, moment, mut formulas)
+    let _ = sheet_formulas.recalculate(mut book, [], moment, mut formulas)
+    let calculator = sheet_formulas.Calculator.new(1_000_000, moment)
+    let key = sheet_formulas.Key.new(0, 1, 1)
+    let _ = calculator.value(book, key, "TEXT(TODAY(),\"yyyy\")")
+    let _ = calculator.answer(book, key, "A1:B2")
+    let _ = calculator.call(book, key, "MAX", [])
+    let _ = calculator.cells_used(book, key, "A1:B2")
+    let _ = calculator.array_need(book, key, "A1:B2*2")
+    let _ = book.sheets[0].rows.change_formulas { text, new => sheet_formulas.structure_shift_into(mut new, text, "Sheet1", true, sheet_formulas.Shift { at: 0, count: 1 }) }
+    let _ = sheet_formulas.anchored_shift("A1", "Sheet1", sheet_formulas.Shift { at: 0, count: 1, delete: true }, 0, 0, sheet_model.Area.cell(0, 0))
+    let _ = sheet_formulas.copy_shift("A1", 1, 1)
+    let _ = sheet_formulas.rename_sheet("Old!A1", "Old", .Some("New"))
+    let _ = sheet_formulas.delete_sheet("Old!A1", "Old", ["Old", "New"])
+    let _ = sheet_formulas.rename_columns("T[A]", "T", false, [sheet_formulas.ColumnRename { old: "A", new: "B" }])
+    let _ = sheet_formulas.lose_column("T[A]", "T", "A")
+    let _ = sheet_formulas.from_file(sheet_formulas.to_file("XLOOKUP(1,A1#,B1#)", .None))
+    let area = sheet_model.Area.cell(0, 0)
+    let moved = sheet_formulas.Relocation { from_sheet: "Sheet1", to_sheet: "Sheet1", from: area, to: area }
+    let _ = moved.follow("A1", sheet_formulas.Reader {})
+    let _ = sheet_formulas.Criteria.new(.Text(">5")).matches(.Number(6.0))
+}

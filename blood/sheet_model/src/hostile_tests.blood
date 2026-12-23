@@ -1,0 +1,96 @@
+/// Files and people can write anything. Nothing here may stop the program or take long.
+namespace sheet_model
+
+test "long and broken number formats end" {
+    let codes: Vec<str> = [
+        std.text.repeat("0", 10_000)
+        std.text.repeat("#,", 5_000)
+        std.text.repeat("[", 10_000)
+        std.text.repeat("\"", 9_999)
+        std.text.repeat(";", 10_000)
+        std.text.repeat("[h]", 3_000)
+        std.text.repeat("?/", 5_000)
+        std.text.repeat("0.0E+", 2_000)
+        std.text.repeat("é", 10_000)
+        std.text.repeat("\\", 10_001)
+        "[>1e999]0;[<-1e999]0;0"
+        "[$-"
+        "yyyy\\"
+        "_"
+        "*"
+        "0*"
+        "# ?/99999999999999999999"
+        "@@@@"
+    ]
+    let values: Vec<f64> = [0.0, -0.0, 1.0, -1.5, 2958466.0, -1.0, 1e15, 1e300, -1e300, 5e-324, std.f64.MAX, 0.1]
+    let longest: u64 = 0
+    for code in codes {
+        let format = NumberFormat.parse(code)
+        for v in values {
+            for date1904 in [false, true] {
+                longest = std.num.max(longest, format.format_number(v, date1904).text.len())
+            }
+        }
+        longest = std.num.max(longest, format.format(.Text("text"), false).text.len())
+    }
+    assert longest < 200_000
+}
+
+test "typed texts of any kind are read" {
+    let general = NumberFormat.parse("General")
+    for raw in [
+        std.text.repeat("9", 40_000)
+        std.text.repeat("1/", 10_000)
+        std.text.repeat(":", 10_000)
+        std.text.repeat("-", 10_000)
+        std.text.repeat("(", 10_000)
+        "99999999999999999999/12/31"
+        "1/99999999999/2020"
+        "1e99999999999"
+        "0001-01-01"
+        "24:99:99"
+        "99999999999999999999:00"
+        "12 é/4"
+        "€"
+        "%"
+        "$"
+        "="
+    ] {
+        let _ = parse_input(raw, false)
+        let _ = parse_typed(raw, general, false)
+        let _ = parse_number(raw)
+        let _ = parse_date_time(raw, true)
+        let _ = Area.parse(raw)
+        let _ = ErrorKind.at_start_of(raw)
+    }
+    assert Area.parse("A0").is_none()
+    assert Area.parse("XFE1").is_none()
+    assert Area.parse("é1").is_none()
+}
+
+test "numbers past every date are not dates" {
+    let numbers: Vec<f64> = [-1.0, 2958466.0, 1e18, -1e300, std.f64.MAX]
+    for n in numbers {
+        assert date_parts(n, false, 3).is_none()
+        assert date_parts(n, true, 3).is_none() || n == -1.0
+    }
+}
+
+test "rows at the ends of a sheet can be moved" {
+    let r = Rows {}
+    for row in [0u32, 1, MAX_ROWS - 2, MAX_ROWS - 1] {
+        r.set_value(row, MAX_COLS - 1, .Number(row.to_f64()))
+        r.set_value(row, 0, .Number(1.0))
+    }
+    r.insert_rows(0, std.u32.MAX)
+    assert r.is_empty()
+    r.set_value(MAX_ROWS - 1, MAX_COLS - 1, .Number(1.0))
+    r.insert_rows(5, 1)
+    assert r.is_empty()
+    r.set_value(3, MAX_COLS - 1, .Number(1.0))
+    r.insert_cols(0, std.u32.MAX)
+    assert r.cell_count() == 0
+    r.delete_rows(0, std.u32.MAX)
+    r.delete_cols(7, std.u32.MAX)
+    assert r.is_empty()
+}

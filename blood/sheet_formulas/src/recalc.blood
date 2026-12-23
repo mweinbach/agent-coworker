@@ -1,0 +1,918 @@
+/// Brings the values of a workbook's formulas up to date.
+namespace sheet_formulas
+
+/// The work of one calculation, in cells that are read. A large real workbook needs a few million.
+const BUDGET: u64 = 300_000_000
+/// Areas up to this size are followed cell by cell.
+const SMALL_AREA: u64 = 64
+const MAX_DEPENDENCY_WORK: u64 = 100_000_000
+/// How often formulas are calculated again because an array filled more cells than before.
+const MAX_SPILL_ROUNDS: u64 = 8
+/// Cells of arrays that are followed even when the file does not have them.
+const MAX_OWNED: u64 = 4_000_000
+/// A block that names more places than this is taken to use everything between them.
+const MAX_BLOCK_PLACES: u64 = 64
+/// Parts of formulas that are kept from one calculation to the next.
+const MAX_KEPT_NODES: u64 = 2_000_000
+
+/// How many of the changed cells are remembered as they were, which is what a report lists.
+pub const MAX_OLD: u64 = 200
+
+/// A formula that kept the value it had, and why.
+@derive(Eq, Show)
+pub struct Kept { pub key: Key, pub reason: str }
+
+/// A cell as it was before a calculation.
+@derive(Eq, Show)
+pub struct OldCell { pub key: Key, pub cell: Option<sheet_model.CellData> }
+
+@derive(Eq, Show, Default)
+pub struct Outcome {
+    /// Cells whose value is different now, and array formulas that fill another area.
+    pub changed: Vec<Key> = []
+    pub calculated: u64 = 0
+    pub kept: Vec<Kept> = []
+    /// The first of the changed cells as they were.
+    pub old: Vec<OldCell> = []
+}
+
+/// What is known about the formulas of a workbook, so that the next calculation is quick. Whoever changes a workbook keeps
+/// one of these for it. It never gives a wrong result: it goes by what is in the cells, and one that was used for another
+/// workbook only knows nothing about this one.
+pub struct Formulas {
+    calc: Calc
+    /// By the number of a block of rows, see [[number_of_block]].
+    blocks: std.BTreeMap<u64, u32>
+    infos: Vec<BlockInfo> = []
+    /// Work one calculation may do, in cells that are read. Formulas that are left then keep their value. 300 million take
+    /// about two seconds.
+    pub work: u64 = BUDGET
+}
+
+pub fn Formulas.new() -> Formulas { Formulas { calc: Calc.new(Code.new(), 0, Moment {}), blocks: std.BTreeMap.new() } }
+
+/// The formulas of a block of rows and the cells that they name. A change can skip the blocks that do not use it.
+@derive(Default)
+struct BlockInfo {
+    formulas: Vec<BlockFormula> = []
+    /// Whether to look at its formulas whatever changed, because their result depends on more than the cells they name.
+    always: bool = false
+    /// Whether some formulas have no value yet.
+    is_unfinished: bool = false
+    /// By the sheet's number in [[Code]], or 0 for the block's own.
+    places: Vec<LinkedArea> = []
+    /// Everything its formulas fill.
+    fills: Option<sheet_model.Area> = .None
+    has_arrays: bool = false
+}
+
+/// `at` is the place of its row in the block.
+@derive(Copy)
+struct BlockFormula { at: u32, col: u32, program: u32, is_array: bool }
+
+@derive(Copy)
+struct LinkedArea { link: u32, area: sheet_model.Area }
+
+/// The same number only for the same cells in the same rows.
+fn number_of_block(block: sheet_model.Block) -> u64 { mix(block.id(), block.first().to_u64()) }
+
+fn read_block(mut code: Code, rows: sheet_model.Rows, block: sheet_model.Block) -> BlockInfo {
+    let info = BlockInfo { formulas: Vec.with_capacity(block.formula_count()) }
+    let text = ""
+    for at in 0..block.len() {
+        let row = block.number(at)
+        let cells: [sheet_model.Cell] = block.row(at).cells
+        for i in 0..cells.len() {
+            text.clear()
+            text.push(rows.formula(cells[i]) ?? continue)
+            let col = cells[i].column()
+            let program = code.compile(text, row, col)
+            let own = rows.array(cells[i])
+            info.formulas.push(BlockFormula { at: at.to_u32(), col, program, is_array: cells[i].extra_id != 0 })
+            info.has_arrays = info.has_arrays || cells[i].extra_id != 0
+            let filled = own ?? sheet_model.Area.cell(row, col)
+            info.fills = .Some(if info.fills is .Some(before) { before.union(filled) } else { filled })
+            let p = code.programs[program.to_u64()]
+            info.is_unfinished = info.is_unfinished || cells[i].is_empty()
+            info.always = info.always || cells[i].extra_id != 0 || p.traits & ~TOTALS != 0
+            for n in p.start.to_u64()..p.start.to_u64() + p.len.to_u64() {
+                let node = code.nodes[n]
+                if node.part == .Cell || node.part == .Area { info.add(LinkedArea { link: node.link, area: node.area(row, col) }) }
+            }
+        }
+    }
+    if info.places.len() > MAX_BLOCK_PLACES {
+        let merged: Vec<LinkedArea> = []
+        for place in info.places {
+            let is_known = for i in 0..merged.len() {
+                if merged[i].link != place.link { continue }
+                merged[i].area = merged[i].area.union(place.area)
+                break true
+            } else {
+                false
+            }
+            if !is_known { merged.push(place) }
+        }
+        info.places = merged
+    }
+    info
+}
+
+/// Formulas in a column mostly name the same columns.
+fn BlockInfo.add(mut b: BlockInfo, own: LinkedArea) {
+    let count = b.places.len()
+    // Past so many they are put together anyway.
+    let first = if count > MAX_BLOCK_PLACES * 4 { count - MAX_BLOCK_PLACES * 4 } else { 0 }
+    for i in first..count {
+        let known = b.places[i]
+        if known.link == own.link && known.area.left == own.area.left && known.area.right == own.area.right {
+            b.places[i].area = known.area.union(own.area)
+            return
+        }
+    }
+    b.places.push(own)
+}
+
+/// A formula that may have to be calculated.
+@derive(Copy)
+struct Formula {
+    key: Key
+    program: u32
+    /// The place of its area in `arrays` plus one, or 0 for a plain formula.
+    array: u32 = 0
+    /// Which of [[KEPT]], [[ON_STACK]] and [[NO_AHEAD]] it is.
+    state: u32 = 0
+}
+
+/// It kept its value.
+const KEPT: u32 = 1
+/// It waits for another formula.
+const ON_STACK: u32 = 2
+/// The cells it names can no longer be calculated ahead of it.
+const NO_AHEAD: u32 = 4
+
+@derive(Copy)
+struct ArrayCells { area: sheet_model.Area, is_array: bool, spills: bool }
+
+/// A formula that waits for the one after it.
+@derive(Copy)
+struct Frame {
+    id: u32
+    /// Whether it was started because another formula names it, not because its value was needed.
+    ahead: bool
+    /// Whether what it names is calculated first, which is so once it had to wait.
+    is_careful: bool
+}
+
+struct Reason { id: u32, text: str }
+
+/// One calculation.
+struct Run {
+    formulas: Vec<Formula> = []
+    arrays: Vec<ArrayCells> = []
+    /// The blocks of each sheet whose formulas were read.
+    loaded: Vec<Vec<bool>> = []
+    /// All blocks with formulas, as they were when formulas were last read.
+    blocks: Vec<BlockAt> = []
+    owned: u64 = 0
+    /// Arrays that fill more cells than before. What uses those cells may be calculated already.
+    grown: Vec<Place> = []
+    reasons: Vec<Reason> = []
+    changed: Vec<Key> = []
+    old: Vec<OldCell> = []
+    calculated: u64 = 0
+    frames: Vec<Frame> = []
+    stack: Vec<Operand> = []
+}
+
+/// Calculates all formulas and stores their values in the workbook.
+pub fn recalculate_all(mut book: sheet_model.Workbook, moment: Moment, mut formulas: Formulas) -> Outcome {
+    calculate_formulas(mut book, .None, moment, mut formulas)
+}
+
+/// Calculates the formulas that use these cells, directly or not, and those without a value.
+pub fn recalculate(mut book: sheet_model.Workbook, changed: [Place], moment: Moment, mut formulas: Formulas) -> Outcome {
+    let places: Vec<Place> = []
+    for place in changed { places.push(place) }
+    calculate_formulas(mut book, .Some(places), moment, mut formulas)
+}
+
+fn calculate_formulas(mut book: sheet_model.Workbook, places: Option<Vec<Place>>, moment: Moment, mut f: Formulas) -> Outcome {
+    if f.calc.code.nodes.len() > MAX_KEPT_NODES {
+        f.calc.code = Code.new()
+        f.blocks.clear()
+        f.infos.clear()
+    }
+    f.calc.forget()
+    f.calc.left = f.work
+    f.calc.now = moment.now
+    f.calc.random = Random { seed: moment.seed }
+    f.calc.waiting = Waiting.new(book.sheets.len())
+    let r = Run {}
+    for sheet in book.sheets { r.loaded.push(Vec.filled(sheet.rows.blocks().len(), false)) }
+    r.load(book, mut f, places)
+    if places is .Some(own) {
+        let dirty = r.find_dirty(book, mut f.calc, own, .Changed)
+        r.wait_for(book, mut f.calc, dirty)
+    }
+    r.settle_all(mut book, mut f.calc)
+    let round: u64 = 0
+    while !r.grown.is_empty() {
+        let grown = std.mem.take(mut r.grown)
+        round += 1
+        if round > MAX_SPILL_ROUNDS {
+            r.keep_users(book, mut f.calc, grown)
+            break
+        }
+        r.remember_blocks(book, mut f)
+        r.load(book, mut f, .Some(grown.clone()))
+        let dirty = r.find_dirty(book, mut f.calc, grown, .Grown)
+        r.wait_for(book, mut f.calc, dirty)
+        for own in mut r.formulas { own.state &= KEPT }
+        f.calc.lookups = Lookups.new()
+        r.settle_all(mut book, mut f.calc)
+    }
+    r.remember_blocks(book, mut f)
+    f.calc.forget()
+    f.calc.waiting = Waiting {}
+    r.finish()
+}
+
+fn Run.finish(mut r: Run) -> Outcome {
+    let out = Outcome { calculated: r.calculated, old: std.mem.take(mut r.old) }
+    for reason in r.reasons { out.kept.push(Kept { key: r.formulas[reason.id.to_u64()].key, reason: reason.text.clone() }) }
+    out.kept.sort_by() { a, b => a.key.cmp(b.key) }
+    r.changed.sort_unstable()
+    for key in r.changed {
+        if !out.changed.is_empty() {
+            if out.changed[out.changed.len() - 1] == key { continue }
+        }
+        out.changed.push(key)
+    }
+    out
+}
+
+// Reading formulas
+
+/// A block of rows with formulas.
+@derive(Copy)
+struct BlockAt { sheet: u32, first: u32, block: u64, number: u64, info: u64 }
+
+/// Reads the formulas that may need a new value when these places change, or all of them. All of them also wait then.
+fn Run.load(mut r: Run, book: sheet_model.Workbook, mut f: Formulas, places: Option<Vec<Place>>) {
+    let blocks: Vec<BlockAt> = []
+    for s in 0..book.sheets.len() {
+        let rows = book.sheets[s].rows
+        let own = rows.blocks()
+        for b in 0..own.len() {
+            if own[b].formula_count() == 0 { continue }
+            blocks.push(BlockAt { sheet: s.to_u32(), first: own[b].first(), block: b, number: number_of_block(own[b]), info: f.info_of(rows, own[b]) })
+        }
+    }
+    r.blocks = blocks.clone()
+    let wanted: Vec<BlockAt> = []
+    if places is .Some(given) {
+        // The sheets that prefixes stand for.
+        let queue = given.clone()
+        let is_first = true
+        while is_first || !queue.is_empty() {
+            let changed = Places.new(queue, book.sheets.len())
+            queue.clear()
+            let left: Vec<BlockAt> = []
+            for block in blocks {
+                let info = f.infos[block.info]
+                let is_wanted = is_first && (info.always || info.is_unfinished)
+                if !is_wanted {
+                    if info.fills is .Some(area) { is_wanted = changed.meet(Place { sheet: block.sheet, area }) }
+                }
+                for place in info.places {
+                    if is_wanted { break }
+                    let sheet: Option<u32> = if place.link == 0 { .Some(block.sheet) } else { f.calc.known_sheet(book, (place.link - 1).to_u64()) }
+                    if sheet is .Some(own) { is_wanted = changed.meet(Place { sheet: own, area: place.area }) }
+                }
+                if is_wanted {
+                    wanted.push(block)
+                    if info.fills is .Some(area) { queue.push(Place { sheet: block.sheet, area }) }
+                } else {
+                    left.push(block)
+                }
+            }
+            blocks = left
+            is_first = false
+        }
+        wanted.sort_unstable_by() { a, b => compare_ranks_of(a.sheet.to_u64() << 32 | a.block, b.sheet.to_u64() << 32 | b.block) }
+    } else {
+        wanted = blocks
+    }
+    let waits = places.is_none()
+    for block in wanted {
+        let sheet = block.sheet.to_u64()
+        if r.loaded[sheet][block.block] { continue }
+        r.loaded[sheet][block.block] = true
+        let rows = book.sheets[sheet].rows
+        let own = rows.blocks()[block.block]
+        for formula in f.infos[block.info].formulas {
+            let key = Key { sheet: block.sheet, row: own.number(formula.at.to_u64()), col: formula.col }
+            let id = r.formulas.len().to_u32()
+            let made = Formula { key, program: formula.program }
+            if formula.is_array {
+                r.add_array(rows, mut f.calc, key, id)
+                made.array = r.arrays.len().to_u32()
+            }
+            r.formulas.push(made)
+            f.calc.waiting.own(key, id)
+            if waits && made.array == 0 { f.calc.waiting.wait(key) }
+        }
+    }
+    if waits {
+        for i in 0..r.formulas.len() { if r.formulas[i].array != 0 { r.wait(book, mut f.calc, i) } }
+    }
+}
+
+/// What is known about a block, which is read when it is new.
+fn Formulas.info_of(mut f: Formulas, rows: sheet_model.Rows, block: sheet_model.Block) -> u64 {
+    let number = number_of_block(block)
+    if f.blocks.get_cloned(number) is .Some(known) { return known.to_u64() }
+    f.infos.push(read_block(mut f.calc.code, rows, block))
+    f.blocks.insert(number, (f.infos.len() - 1).to_u32())
+    f.infos.len() - 1
+}
+
+/// A formula with something more than a plain one has. Its cells belong to it.
+fn Run.add_array(mut r: Run, rows: sheet_model.Rows, mut c: Calc, key: Key, id: u32) {
+    let made = ArrayCells { area: sheet_model.Area.cell(key.row, key.col), is_array: false, spills: false }
+    if rows.cell(key.row, key.col) is .Some(cell) {
+        if rows.array(cell) is .Some(area) {
+            made.area = area
+            made.is_array = true
+        }
+        if rows.extra(cell) is .Some(extra) { made.spills = extra.spills }
+    }
+    r.arrays.push(made)
+    if made.area.is_cell() { return }
+    let cells = made.area.cells()
+    if cells <= MAX_ARRAY_CELLS && r.owned + cells <= MAX_OWNED {
+        r.owned += cells
+        for row in made.area.top..=made.area.bottom {
+            for col in made.area.left..=made.area.right { c.waiting.own(Key { sheet: key.sheet, row, col }, id) }
+        }
+        return
+    }
+    for row in rows.range(made.area.top, made.area.bottom) {
+        for cell in rows.row(row).cells_in(made.area.left, made.area.right) { c.waiting.own(Key { sheet: key.sheet, row: row.number, col: cell.column() }, id) }
+    }
+}
+
+fn Run.area(r: Run, id: u64) -> sheet_model.Area {
+    let f = r.formulas[id]
+    if f.array == 0 { sheet_model.Area.cell(f.key.row, f.key.col) } else { r.arrays[(f.array - 1).to_u64()].area }
+}
+
+/// Makes the cells of a formula wait for its value.
+fn Run.wait(r: Run, book: sheet_model.Workbook, mut c: Calc, id: u64) {
+    let key = r.formulas[id].key
+    let area = r.area(id)
+    if area.is_cell() {
+        if c.waiting.owner(key) == .Some(id.to_u32()) { c.waiting.wait(key) }
+        return
+    }
+    if area.cells() <= MAX_ARRAY_CELLS {
+        for row in area.top..=area.bottom {
+            for col in area.left..=area.right {
+                let own = Key { sheet: key.sheet, row, col }
+                if c.waiting.owner(own) == .Some(id.to_u32()) { c.waiting.wait(own) }
+            }
+        }
+        return
+    }
+    let rows = book.sheets[key.sheet.to_u64()].rows
+    for row in rows.range(area.top, area.bottom) {
+        for cell in rows.row(row).cells_in(area.left, area.right) {
+            let own = Key { sheet: key.sheet, row: row.number, col: cell.column() }
+            if c.waiting.owner(own) == .Some(id.to_u32()) { c.waiting.wait(own) }
+        }
+    }
+}
+
+fn Run.wait_for(r: Run, book: sheet_model.Workbook, mut c: Calc, dirty: [bool]) {
+    for id in 0..dirty.len() { if dirty[id] { r.wait(book, mut c, id) } }
+}
+
+/// Which places changed: those that somebody changed, or those that arrays fill now. In the second case the arrays are up to
+/// date and random numbers stay as they are.
+@derive(Copy, Eq)
+enum Cause { Changed, Grown }
+
+@derive(Copy)
+struct Edge { from: u32, to: u32 }
+
+@derive(Copy)
+struct LargeUse { area: sheet_model.Area, user: u32 }
+
+/// Large areas over the same columns, such as those of running totals, with the formulas that name them.
+struct LargeUses {
+    left: u32
+    right: u32
+    /// By the first row of the area.
+    uses: Vec<LargeUse>
+    /// A tree over `uses`: each place has the larger of the two values below it, which start at twice its number. The values at
+    /// the bottom are the row after the last one of the area, or 0 when the use was taken.
+    ends: Vec<u32> = []
+}
+
+/// Puts the uses of a sheet together by their columns.
+fn group_uses(mut all: Vec<LargeUse>) -> Vec<LargeUses> {
+    all.sort_unstable_by() { a, b => compare_ranks_of(rank_of_use(a), rank_of_use(b)) }
+    let groups: Vec<LargeUses> = []
+    for own in all {
+        let is_new = if groups.is_empty() {
+            true
+        } else {
+            let last = groups.len() - 1
+            groups[last].left != own.area.left || groups[last].right != own.area.right
+        }
+        if is_new { groups.push(LargeUses { left: own.area.left, right: own.area.right, uses: [] }) }
+        let last = groups.len() - 1
+        groups[last].uses.push(own)
+    }
+    for group in mut groups {
+        let leaves: u64 = 1
+        while leaves < group.uses.len() { leaves *= 2 }
+        group.ends = Vec.filled(leaves * 2, 0)
+        for i in 0..group.uses.len() { group.ends[leaves + i] = group.uses[i].area.bottom + 1 }
+        for i in 1..leaves {
+            let at = leaves - i
+            group.ends[at] = std.num.max(group.ends[at * 2], group.ends[at * 2 + 1])
+        }
+    }
+    groups
+}
+
+fn rank_of_use(own: LargeUse) -> u64 { own.area.left.to_u64() << 48 | own.area.right.to_u64() << 32 | own.area.top.to_u64() }
+
+/// Takes out a use that names one of these cells.
+fn LargeUses.take(mut g: LargeUses, area: sheet_model.Area) -> Option<u32> {
+    if area.left > g.right || area.right < g.left || g.ends[1] <= area.top { return .None }
+    let leaves = g.ends.len() / 2
+    // The first one that ends in or below the area. When it starts below, so do all others.
+    let at: u64 = 1
+    while at < leaves { at = if g.ends[at * 2] > area.top { at * 2 } else { at * 2 + 1 } }
+    let own = g.uses[at - leaves]
+    if own.area.top > area.bottom { return .None }
+    g.ends[at] = 0
+    while at > 1 {
+        at /= 2
+        g.ends[at] = std.num.max(g.ends[at * 2], g.ends[at * 2 + 1])
+    }
+    .Some(own.user)
+}
+
+/// The formulas that need a new value after cells changed.
+fn Run.find_dirty(r: Run, book: sheet_model.Workbook, mut c: Calc, changed: [Place], cause: Cause) -> Vec<bool> {
+    let places = Places.new(changed, book.sheets.len())
+    let count = r.formulas.len()
+    let dirty: Vec<bool> = Vec.filled(count, false)
+    let queue: Vec<u32> = []
+    let edges: Vec<Edge> = []
+    let large: Vec<Vec<LargeUse>> = []
+    for _ in 0..book.sheets.len() { large.push([]) }
+    for id in 0..count {
+        let f = r.formulas[id]
+        let traits = c.code.programs[f.program.to_u64()].traits
+        if traits & HAS_NAMES != 0 { traits = c.all_traits(book, f.key, f.program) }
+        let is_dirty = traits & (if cause == .Changed { VOLATILE | RANDOM } else { VOLATILE }) != 0
+        if !is_dirty {
+            let rows = book.sheets[f.key.sheet.to_u64()].rows
+            if rows.cell(f.key.row, f.key.col) is .Some(cell) {
+                is_dirty = cell.is_empty()
+                // What was in the way may be gone, and the formula does not name those cells.
+                if f.array != 0 && cause == .Changed && cell.error() == .Some(.Spill) { is_dirty = is_dirty || r.arrays[(f.array - 1).to_u64()].spills }
+            } else {
+                is_dirty = true
+            }
+        }
+        if !is_dirty && cause == .Changed { is_dirty = places.meet(Place { sheet: f.key.sheet, area: r.area(id) }) }
+        if !is_dirty { is_dirty = !c.each_use(book, f.key, f.program) { mut _c, place => !places.meet(place) } }
+        if is_dirty {
+            dirty[id] = true
+            queue.push(id.to_u32())
+            continue
+        }
+        let _ = c.each_use(book, f.key, f.program) { mut c, place =>
+            if place.area.is_cell() {
+                let own = Key { sheet: place.sheet, row: place.area.top, col: place.area.left }
+                if c.waiting.owner(own) is .Some(owner) { edges.push(Edge { from: owner, to: id.to_u32() }) }
+            } else if place.area.cells() > SMALL_AREA {
+                if place.sheet.to_u64() < large.len() { large[place.sheet.to_u64()].push(LargeUse { area: place.area, user: id.to_u32() }) }
+            } else {
+                for row in place.area.top..=place.area.bottom {
+                    for col in place.area.left..=place.area.right {
+                        if c.waiting.owner(Key { sheet: place.sheet, row, col }) is .Some(owner) { edges.push(Edge { from: owner, to: id.to_u32() }) }
+                    }
+                }
+            }
+            true
+        }
+    }
+    // The users of each formula, one formula after the other.
+    let starts: Vec<u32> = Vec.filled(count + 1, 0)
+    for edge in edges { starts[edge.from.to_u64() + 1] += 1 }
+    for i in 0..count { starts[i + 1] += starts[i] }
+    let next = starts.clone()
+    let users: Vec<u32> = Vec.filled(edges.len(), 0)
+    for edge in edges {
+        users[next[edge.from.to_u64()].to_u64()] = edge.to
+        next[edge.from.to_u64()] += 1
+    }
+    let groups: Vec<Vec<LargeUses>> = []
+    for own in mut large { groups.push(group_uses(mut own)) }
+    let work: u64 = 0
+    loop {
+        let id = (queue.pop() catch { NotFound { .. } => break }).to_u64()
+        let sheet = r.formulas[id].key.sheet.to_u64()
+        let own = r.area(id)
+        work += own.cells() + groups[sheet].len()
+        if work > MAX_DEPENDENCY_WORK { return Vec.filled(count, true) }
+        for at in starts[id].to_u64()..starts[id + 1].to_u64() {
+            let user = users[at]
+            if !dirty[user.to_u64()] {
+                dirty[user.to_u64()] = true
+                queue.push(user)
+            }
+        }
+        for group in mut groups[sheet] {
+            while group.take(own) is .Some(user) {
+                if dirty[user.to_u64()] { continue }
+                dirty[user.to_u64()] = true
+                queue.push(user)
+            }
+        }
+    }
+    dirty
+}
+
+// Calculating
+
+fn Run.is_waiting(r: Run, c: Calc, id: u64) -> bool { r.formulas[id].state & KEPT == 0 && c.waiting.is_waiting(r.formulas[id].key) }
+
+fn Run.settle_all(mut r: Run, mut book: sheet_model.Workbook, mut c: Calc) {
+    for id in 0..r.formulas.len() {
+        if r.is_waiting(c, id) { r.settle(mut book, mut c, id) }
+    }
+}
+
+fn Run.keep(mut r: Run, id: u64, reason: str) {
+    if r.formulas[id].state & KEPT != 0 { return }
+    r.formulas[id].state |= KEPT
+    r.reasons.push(Reason { id: id.to_u32(), text: reason.clone() })
+}
+
+/// Keeps the formulas that use cells which arrays go on to change.
+fn Run.keep_users(mut r: Run, book: sheet_model.Workbook, mut c: Calc, grown: [Place]) {
+    let places = Places.new(grown, book.sheets.len())
+    for id in 0..r.formulas.len() {
+        let is_free = c.each_use(book, r.formulas[id].key, r.formulas[id].program) { mut _c, place => !places.meet(place) }
+        if !is_free {
+            r.keep(id, "Its result changes the cells that it uses.")
+        }
+    }
+}
+
+/// Calculates a formula after everything it needs.
+fn Run.settle(mut r: Run, mut book: sheet_model.Workbook, mut c: Calc, first: u64) {
+    let needed = r.calculate(mut book, mut c, first) ?? return
+    r.frames.clear()
+    r.push_frame(Frame { id: first.to_u32(), ahead: false, is_careful: true })
+    r.need(book, mut c, needed)
+    while !r.frames.is_empty() {
+        let last = r.frames.len() - 1
+        let id = r.frames[last].id.to_u64()
+        if r.frames[last].is_careful {
+            if r.next_ahead(book, mut c, id) is .Some(next) {
+                r.push_frame(Frame { id: next, ahead: true, is_careful: false })
+                continue
+            }
+        }
+        if r.calculate(mut book, mut c, id) is .Some(needed) {
+            r.frames[last].is_careful = true
+            r.need(book, mut c, needed)
+        } else {
+            r.pop_frame()
+        }
+    }
+}
+
+fn Run.push_frame(mut r: Run, frame: Frame) {
+    r.formulas[frame.id.to_u64()].state |= ON_STACK
+    r.frames.push(frame)
+}
+
+fn Run.pop_frame(mut r: Run) {
+    let frame = r.frames.pop() catch { NotFound { .. } => return }
+    r.formulas[frame.id.to_u64()].state &= ~ON_STACK
+}
+
+/// Goes on with the formula that the last one needs.
+fn Run.need(mut r: Run, book: sheet_model.Workbook, mut c: Calc, needed: u32) {
+    let id = r.frames[r.frames.len() - 1].id.to_u64()
+    let state = r.formulas[needed.to_u64()].state
+    if state & KEPT != 0 {
+        let key = r.formulas[needed.to_u64()].key
+        let cell = ""
+        if key.sheet != r.formulas[id].key.sheet {
+            cell.push(quote_sheet(book.sheets[key.sheet.to_u64()].name))
+            cell.push("!")
+        }
+        sheet_model.push_cell_name(mut cell, key.row, key.col)
+        r.keep(id, "It uses $cell, which kept its old value.")
+        r.pop_frame()
+        return
+    }
+    if state & ON_STACK == 0 {
+        r.push_frame(Frame { id: needed, ahead: false, is_careful: false })
+        return
+    }
+    // A circle. The frames from `start` on are in it.
+    let start = r.frames.len() - 1
+    let guess: Option<u64> = .None
+    while r.frames[start].id != needed {
+        if r.frames[start].ahead && guess.is_none() { guess = .Some(start) }
+        start -= 1
+    }
+    // Going through a long chain again and again is work too.
+    c.left = c.left.saturating_sub((r.frames.len() - start) / 8)
+    let end = start
+    if guess is .Some(at) {
+        // It runs through a reference that may not be used after all.
+        r.formulas[r.frames[at - 1].id.to_u64()].state |= NO_AHEAD
+        end = at
+    } else {
+        for i in start..r.frames.len() { r.keep(r.frames[i].id.to_u64(), "It is part of a circular reference.") }
+    }
+    while r.frames.len() > end { r.pop_frame() }
+}
+
+/// A formula among the direct references that should be calculated before this one.
+fn Run.next_ahead(r: Run, book: sheet_model.Workbook, mut c: Calc, id: u64) -> Option<u32> {
+    let f = r.formulas[id]
+    if f.state & NO_AHEAD != 0 { return .None }
+    let found: Option<u32> = .None
+    let _ = c.each_use(book, f.key, f.program) { mut c, place =>
+        if c.waiting.first_in(place) is .Some(key) {
+            if c.waiting.owner(key) is .Some(owner) {
+                if r.formulas[owner.to_u64()].state & (KEPT | ON_STACK) == 0 { found = .Some(owner) }
+            }
+        }
+        found.is_none()
+    }
+    found
+}
+
+/// Calculates a formula and stores its result, or gives the formula that it needs first.
+fn Run.calculate(mut r: Run, mut book: sheet_model.Workbook, mut c: Calc, id: u64) -> Option<u32> {
+    let f = r.formulas[id]
+    r.stack.clear()
+    c.variables.clear()
+    c.lambdas.clear()
+    c.held = 0
+    let is_array = f.array != 0 && r.arrays[(f.array - 1).to_u64()].is_array
+    let stopped = if is_array {
+        match (try c.array_result(mut r.stack, book, f)) {
+            .Ok(result) => {
+                r.store_array(mut book, mut c, id, result)
+                return .None
+            }
+            .Err(stop) => stop
+        }
+    } else {
+        match (try c.single_result(mut r.stack, book, f)) {
+            .Ok(value) => {
+                r.store(mut book, mut c, id, value)
+                return .None
+            }
+            .Err(stop) => stop
+        }
+    }
+    match stopped {
+        .Error(error) => {
+            if is_array { r.store_array(mut book, mut c, id, Array.single(.Error(error))) } else { r.store(mut book, mut c, id, .Error(error)) }
+        }
+        .Pending(key) => {
+            if c.waiting.owner(key) is .Some(owner) { return .Some(owner) }
+            r.keep(id, "It takes too long to calculate.")
+        }
+        .Unsupported => {
+            let why = c.why.clone()
+            r.keep(id, "It uses $why, which cannot be calculated here.")
+        }
+        .TooMuchWork => r.keep(id, "It takes too long to calculate.")
+    }
+    .None
+}
+
+fn Calc.result(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, program: u32) -> Operand fails { Stop } {
+    if program == UNREADABLE { fail c.unsupported("a formula in a form that cannot be read") }
+    let p = c.code.programs[program.to_u64()]
+    c.evaluate(mut s, book, e, p.start.to_u64(), p.start.to_u64() + p.len.to_u64())?
+}
+
+/// A formula that finds an empty cell shows zero.
+fn Calc.single_result(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, f: Formula) -> sheet_model.Value fails { Stop } {
+    let e = Env { key: f.key }
+    let made = c.result(mut s, book, e, f.program)?
+    if made is .Value(_) {
+        let .Value(own) = made else { return .Number(0.0) }
+        return if own.is_empty() { .Number(0.0) } else { own }
+    }
+    let value = c.single(book, e, made)?
+    if value.is_empty() { .Number(0.0) } else { value }
+}
+
+fn Calc.array_result(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, f: Formula) -> Array fails { Stop } {
+    let made = c.result(mut s, book, Env { key: f.key, arrays: true }, f.program)?
+    let array = c.array(book, made)?
+    c.spend(array.data.len())?
+    for i in 0..array.data.len() { if array.data[i].is_empty() { array.data[i] = .Number(0.0) } }
+    array
+}
+
+/// Whether two values are the same but for noise past the digits that files keep.
+fn is_same_number(a: f64, b: f64) -> bool { a == b || (a - b).abs() <= std.f64.max(a.abs(), b.abs()) * 1e-15 }
+
+fn is_same_cell(rows: sheet_model.Rows, cell: sheet_model.Cell, value: sheet_model.Value) -> bool {
+    match value {
+        .Number(n) => if cell.number() is .Some(own) { is_same_number(own, n) } else { false }
+        .Text(text) => cell.kind == .Text && rows.text(cell) == text
+        .Bool(b) => cell.bool() == .Some(b)
+        .Error(error) => cell.error() == .Some(error)
+        .Empty => cell.is_empty()
+    }
+}
+
+/// Remembers a cell before its first change, when it is among the first that change.
+fn Run.keep_old(mut r: Run, rows: sheet_model.Rows, key: Key) {
+    let count = r.old.len()
+    if count >= MAX_OLD {
+        if r.old[count - 1].key.cmp(key) is .Less { return }
+    }
+    let at = count
+    while at > 0 && key.cmp(r.old[at - 1].key) is .Less { at -= 1 }
+    if at > 0 {
+        if r.old[at - 1].key == key { return }
+    }
+    let cell: Option<sheet_model.CellData> = if rows.cell(key.row, key.col) is .Some(own) { .Some(rows.data(own)) } else { .None }
+    r.old.push(OldCell { key, cell })
+    take_last_to(mut r.old, at)
+    if r.old.len() > MAX_OLD { r.old.truncate(MAX_OLD) }
+}
+
+/// Puts a value into a cell. Nothing changes when it is there already.
+fn Run.write(mut r: Run, mut book: sheet_model.Workbook, key: Key, value: sheet_model.Value) {
+    let sheet = key.sheet.to_u64()
+    let known = book.sheets[sheet].rows.cell(key.row, key.col)
+    if known is .Some(own) {
+        if is_same_cell(book.sheets[sheet].rows, own, value) { return }
+    } else if value.is_empty() {
+        return
+    }
+    r.keep_old(book.sheets[sheet].rows, key)
+    let cell = known ?? sheet_model.Cell.at(key.col)
+    if cell.extra_id != 0 {
+        // The formatted stretches and the text that a file had belong to the old value.
+        let array = book.sheets[sheet].rows.array(cell)
+        let spills = if book.sheets[sheet].rows.extra(cell) is .Some(extra) { extra.spills } else { false }
+        let extra = sheet_model.CellExtra { array, spills }
+        cell.extra_id = book.sheets[sheet].rows.add_extra(extra)
+    }
+    book.sheets[sheet].rows.fill(mut cell, value)
+    book.sheets[sheet].rows.put(key.row, cell)
+    r.changed.push(key)
+}
+
+fn Run.store(mut r: Run, mut book: sheet_model.Workbook, mut c: Calc, id: u64, value: sheet_model.Value) {
+    r.calculated += 1
+    let key = r.formulas[id].key
+    c.waiting.finish(key)
+    r.write(mut book, key, value)
+}
+
+fn Run.store_array(mut r: Run, mut book: sheet_model.Workbook, mut c: Calc, id: u64, move given: Array) {
+    let result = given
+    let key = r.formulas[id].key
+    let sheet = key.sheet.to_u64()
+    let at = (r.formulas[id].array - 1).to_u64()
+    let old = r.arrays[at].area
+    let area = old
+    if r.arrays[at].spills {
+        area.bottom = key.row.saturating_add(result.rows - 1)
+        area.right = key.col.saturating_add(result.cols - 1)
+        // Every merged area is looked at.
+        c.left = c.left.saturating_sub(book.sheets[sheet].merges.len() / 16)
+        if area.bottom >= sheet_model.MAX_ROWS || area.right >= sheet_model.MAX_COLS || is_blocked(book.sheets[sheet], area, old, key) {
+            area = sheet_model.Area.cell(key.row, key.col)
+            result = Array.single(.Error(.Spill))
+        }
+    }
+    // An array that is told to fill more than an array can have is written only where there are cells.
+    if area.cells() > MAX_ARRAY_CELLS {
+        r.keep(id, "It takes too long to calculate.")
+        return
+    }
+    r.calculated += 1
+    if area != old {
+        if !old.covers(area) { r.grown.push(Place { sheet: key.sheet, area }) }
+        r.arrays[at].area = area
+        r.keep_old(book.sheets[sheet].rows, key)
+        let extra: sheet_model.CellExtra = sheet_model.CellExtra { array: .Some(area), spills: true }
+        if book.sheets[sheet].rows.cell(key.row, key.col) is .Some(cell) {
+            if book.sheets[sheet].rows.extra(cell) is .Some(before) {
+                extra.rich = before.rich.clone()
+                extra.shown = before.shown.clone()
+            }
+        }
+        book.sheets[sheet].rows.set_extra(key.row, key.col, extra)
+        r.changed.push(key)
+    }
+    if old.cells() <= MAX_ARRAY_CELLS {
+        for row in old.top..=old.bottom {
+            for col in old.left..=old.right {
+                let own = Key { sheet: key.sheet, row, col }
+                // A cell with a formula of its own belongs to that.
+                if c.waiting.owner(own) != .Some(id.to_u32()) { continue }
+                c.waiting.finish(own)
+                if !area.contains(row, col) {
+                    c.waiting.disown(own)
+                    r.write(mut book, own, .Empty)
+                }
+            }
+        }
+    }
+    for row in area.top..=area.bottom {
+        for col in area.left..=area.right {
+            let own = Key { sheet: key.sheet, row, col }
+            r.write(mut book, own, result.stretched(row - key.row, col - key.col))
+            if !area.is_cell() { c.waiting.own(own, id.to_u32()) }
+        }
+    }
+}
+
+/// Whether something else is in the cells an array wants to fill.
+fn is_blocked(sheet: sheet_model.Sheet, area: sheet_model.Area, old: sheet_model.Area, own: Key) -> bool {
+    for merged in sheet.merges { if merged.touches(area) { return true } }
+    for row in sheet.rows.range(area.top, area.bottom) {
+        for cell in sheet.rows.row(row).cells_in(area.left, area.right) {
+            if !cell.has_content() || (row.number == own.row && cell.column() == own.col) { continue }
+            if cell.has_formula() || !old.contains(row.number, cell.column()) { return true }
+        }
+    }
+    false
+}
+
+/// Keeps what is known about the blocks as they are now, and nothing about others. A calculation gives blocks other values,
+/// and with them other numbers, but their formulas stay.
+fn Run.remember_blocks(r: Run, book: sheet_model.Workbook, mut f: Formulas) {
+    f.blocks.clear()
+    let count = f.infos.len()
+    // Blocks of copied sheets share what is known.
+    let is_kept: Vec<bool> = Vec.filled(count, false)
+    let is_unfinished: Vec<bool> = Vec.filled(count, false)
+    let known: Vec<BlockAt> = []
+    for own in r.blocks {
+        let blocks = book.sheets[own.sheet.to_u64()].rows.blocks()
+        if own.block >= blocks.len() { continue }
+        let number = number_of_block(blocks[own.block])
+        let info = f.infos[own.info]
+        let state = info.is_unfinished
+        if number != own.number {
+            if info.has_arrays || blocks[own.block].first() != own.first { continue }
+            state = info.lacks_values(blocks[own.block]) ?? continue
+        }
+        is_kept[own.info] = true
+        is_unfinished[own.info] = is_unfinished[own.info] || state
+        known.push(BlockAt { sheet: own.sheet, first: own.first, block: own.block, number, info: own.info })
+    }
+    let infos: Vec<BlockInfo> = []
+    let places: Vec<u32> = Vec.filled(count, 0)
+    for i in 0..count {
+        if !is_kept[i] { continue }
+        let info = std.mem.take(mut f.infos[i])
+        info.is_unfinished = is_unfinished[i]
+        places[i] = infos.len().to_u32()
+        infos.push(info)
+    }
+    f.infos = infos
+    for own in known { f.blocks.insert(own.number, places[own.info]) }
+}
+
+/// Whether some formulas of a block have no value, or nothing when its formulas are in other places than before.
+fn BlockInfo.lacks_values(b: BlockInfo, block: sheet_model.Block) -> Option<bool> {
+    if block.formula_count() != b.formulas.len() { return .None }
+    let lacks = false
+    for own in b.formulas {
+        if own.at.to_u64() >= block.len() { return .None }
+        let cell = block.row(own.at.to_u64()).cell(own.col) ?? return .None
+        if !cell.has_formula() { return .None }
+        lacks = lacks || cell.is_empty()
+    }
+    .Some(lacks)
+}

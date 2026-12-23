@@ -1,0 +1,292 @@
+namespace sheet_formulas
+
+fn number_in(book: sheet_model.Workbook, row: u32, col: u32) -> f64 {
+    if book.sheets[0].value(row, col) is .Number(v) { v } else { std.f64.NAN }
+}
+
+/// The first sheet from `A1` on, as far as it is used, with rows on lines.
+fn shown_row(book: sheet_model.Workbook, row: u32, cols: u32) -> str {
+    let out = ""
+    for col in 0..cols {
+        if col > 0 { out.push(",") }
+        out.push(shown_at(book, row, col))
+    }
+    out
+}
+
+fn kept_lines(outcome: Outcome) -> str {
+    let out = ""
+    for kept in outcome.kept {
+        sheet_model.push_cell_name(mut out, kept.key.row, kept.key.col)
+        out.push(": ${kept.reason}\n")
+    }
+    out
+}
+
+fn cell_place(sheet: u32, at: str) -> Place { Place { sheet, area: sheet_model.Area.parse(at) ?? sheet_model.Area.cell(0, 0) } }
+
+test "a wrong result is found" {
+    let result = try check_all([("1+1", "3")])
+    assert result is .Err(_)
+}
+
+test "only real totals are left out of a total" {
+    let book = sales()
+    let formulas = [
+        "LEN(\"SUBTOTAL(\")"
+        "SUBTOTAL(9,B2:B6)"
+        "1+subtotal(9,B2:B6)"
+        "AGGREGATE(9,6,B2:B6)"
+        "LEN(\"AGGREGATE(\")"
+        "SUBTOTAL(9,U1:U5)"
+    ]
+    for i in 0..formulas.len() { book.sheets[0].rows.set_formula(i.to_u32(), 20, formulas[i]) }
+    let _ = all_of(mut book)
+    // Only the two lengths count, 9 and 10.
+    assert shown_at(book, 5, 20) == "19"
+}
+
+test "plain formulas use the cell in line" {
+    let book = sheet_with(["A1: 1", "A2: 2", "B2: =A1:A3*10", "B9: =A1:A3*10"])
+    let _ = all_of(mut book)
+    assert shown_at(book, 1, 1) == "20"
+    assert shown_at(book, 8, 1) == "#VALUE!"
+}
+
+test "only formulas that depend on a change are calculated" {
+    let book = sheet_with(["A1: 1", "B1: =A1+1", "C1: =SUM(A:B)", "D1: =Z1", "E1: =NOSUCH(Z1)", "F1: =NOSUCH(A1)"])
+    for col in 1u32..6 { book.sheets[0].rows.set_value(0, col, .Number(99.0)) }
+    book.sheets[0].rows.set_value(0, 0, .Number(5.0))
+    let formulas = Formulas.new()
+    let outcome = recalculate(mut book, [cell_place(0, "A1")], SOME_TIME, mut formulas)
+    assert shown_row(book, 0, 6) == "5,6,11,99,99,99"
+    assert outcome.changed == [Key.new(0, 0, 1), Key.new(0, 0, 2)]
+    assert kept_lines(outcome) == "F1: It uses the function NOSUCH, which cannot be calculated here.\n"
+    assert outcome.old.len() == 2
+    assert outcome.old[0].key == Key.new(0, 0, 1)
+    // The same again with what is known from before.
+    book.sheets[0].rows.set_value(0, 0, .Number(6.0))
+    let again = recalculate(mut book, [cell_place(0, "A1")], SOME_TIME, mut formulas)
+    assert shown_row(book, 0, 6) == "6,7,13,99,99,99"
+    assert again.calculated == 2
+    book.sheets[0].rows.set_formula(0, 1, "A1*2")
+    let _ = recalculate(mut book, [cell_place(0, "B1")], SOME_TIME, mut formulas)
+    assert shown_row(book, 0, 6) == "6,12,18,99,99,99"
+}
+
+test "circles and what uses them keep their values" {
+    let book = sheet_with(["A1: =B1", "B1: =A1+1", "C1: =B1*2", "D1: =IF(TRUE,1,E1)", "E1: =D1+1"])
+    let outcome = all_of(mut book)
+    let wanted = "A1: It is part of a circular reference.\nB1: It is part of a circular reference.\nC1: It uses B1, which kept its old value.\n"
+    assert kept_lines(outcome) == wanted
+    assert shown_at(book, 0, 4) == "2"
+}
+
+test "long chains and running totals finish quickly" {
+    let book = sheet_with([])
+    let count: u32 = 20_000
+    for row in 0..count {
+        book.sheets[0].rows.set_value(row, 0, .Number(1.0))
+        book.sheets[0].rows.set_formula(row, 1, if row == count - 1 { "A1" } else { "B${row + 2}+1" })
+        book.sheets[0].rows.set_formula(row, 2, "VLOOKUP($row+1,B:B,1,FALSE)")
+    }
+    let outcome = all_of(mut book)
+    assert kept_lines(outcome) == ""
+    assert shown_at(book, 0, 1) == "20000"
+    assert shown_at(book, 9, 2) == "10"
+}
+
+test "work is bounded" {
+    let book = sheet_with(["A1: =SUM(SEQUENCE(1000,1000)*SEQUENCE(1000,1000))"])
+    let nested = "SUM(MMULT(SEQUENCE(1000,1000),SEQUENCE(1000,1000)))"
+    for col in 1u32..4 { book.sheets[0].rows.set_formula(0, col, nested) }
+    let outcome = all_of(mut book)
+    assert outcome.kept.len() == 3
+    assert outcome.kept[0].reason == "It takes too long to calculate."
+}
+
+/// Whatever a formula does without reading cells, its work has an end.
+fn takes_too_long(formula: str) -> bool {
+    let book = sheet_with([])
+    book.sheets[0].rows.set_formula(0, 0, formula)
+    let outcome = all_with_little_work(mut book)
+    kept_lines(outcome) == "A1: It takes too long to calculate.\n"
+}
+
+test "work is bounded: calls that branch" {
+    assert takes_too_long("LET(f,LAMBDA(g,n,IF(n=0,0,g(g,n-1)+g(g,n-1))),f(f,40))")
+}
+
+test "work is bounded: long texts in an array" {
+    assert takes_too_long("SUM(LEN(SEQUENCE(100000)&REPT(\"x\",32000)))")
+}
+
+test "work is bounded: a long text in a variable" {
+    assert takes_too_long("LET(t,REPT(\"x\",32000),SUM(MAP(SEQUENCE(1000000),LAMBDA(i,LEN(t)))))")
+}
+
+test "work is bounded: an array read by each call" {
+    assert takes_too_long("LET(a,SEQUENCE(1000000),SUM(MAP(a,LAMBDA(i,SUM(a)))))")
+}
+
+test "work is bounded: an unsorted array searched for each value" {
+    assert takes_too_long("LET(a,SEQUENCE(1000000),SUM(XMATCH(-a,a)))")
+}
+
+test "work is bounded: an array made by each call" {
+    assert takes_too_long("REDUCE(0,SEQUENCE(1000000),LAMBDA(a,b,ROWS(SEQUENCE(1000000))))")
+}
+
+test "work is bounded: a rank for each value" {
+    assert takes_too_long("SUM(LARGE(SEQUENCE(100000),SEQUENCE(100000)))")
+}
+
+test "large formulas that people use are calculated" {
+    let book = sheet_with([
+        "A1: =LET(a,SEQUENCE(20000),SUM(MAP(a,LAMBDA(i,INDEX(a,i)*2))))"
+        "A2: =SUM(LEN(SEQUENCE(100000)&REPT(\"x\",100)))"
+        "A3: =LEN(SUBSTITUTE(REPT(\"ab\",10000),\"b\",\"cd\"))"
+        "A4: =SUBSTITUTE(REPT(\"a\",32000),\"a\",REPT(\"b\",32000))"
+        "A5: =REDUCE(0,SEQUENCE(200000),LAMBDA(a,b,a+b))"
+    ])
+    let outcome = all_of(mut book)
+    assert kept_lines(outcome) == ""
+    let wanted = ["400020000", "10488895", "30000", "#VALUE!", "20000100000"]
+    for row in 0..wanted.len() { assert(shown_at(book, row.to_u32(), 0) == wanted[row]) }
+}
+
+test "arrays grow, shrink and do not overwrite" {
+    let book = sheet_with(["A1: 1", "A2: 2", "A3: 3", "C1: =FILTER(A1:A3,A1:A3>0)"])
+    make_array(mut book, 0, 2)
+    let formulas = Formulas.new()
+    let _ = recalculate_all(mut book, SOME_TIME, mut formulas)
+    assert shown_at(book, 2, 2) == "3"
+    book.sheets[0].rows.set_value(2, 0, .Number(-3.0))
+    let outcome = recalculate(mut book, [cell_place(0, "A3")], SOME_TIME, mut formulas)
+    assert outcome.changed == [Key.new(0, 0, 2), Key.new(0, 2, 2)]
+    assert shown_at(book, 2, 2) == "empty"
+    // Text typed over the array belongs to the array's cells until the editor clears them.
+    book.sheets[0].rows.set_value(1, 2, .Text("mine"))
+    book.sheets[0].rows.set_extra(0, 2, sheet_model.CellExtra { array: .Some(sheet_model.Area.cell(0, 2)), spills: true })
+    let _ = recalculate_all(mut book, SOME_TIME, mut formulas)
+    assert shown_at(book, 0, 2) == "#SPILL!"
+    assert shown_at(book, 1, 2) == "\"mine\""
+    // It fills its cells again once the text is gone, although it does not name that cell.
+    let _ = book.sheets[0].rows.remove_cell(1, 2)
+    let _ = recalculate(mut book, [cell_place(0, "C2")], SOME_TIME, mut formulas)
+    assert shown_at(book, 1, 2) == "2"
+}
+
+test "what uses the new cells of an array is calculated after it" {
+    let book = sheet_with(["A1: =SUM(C1:C9)", "B1: =C3*2", "C1: =SEQUENCE(D1)", "D1: 2"])
+    make_array(mut book, 0, 2)
+    let formulas = Formulas.new()
+    let _ = recalculate_all(mut book, SOME_TIME, mut formulas)
+    assert shown_row(book, 0, 3) == "3,0,1"
+    book.sheets[0].rows.set_value(0, 3, .Number(4.0))
+    let outcome = recalculate(mut book, [cell_place(0, "D1")], SOME_TIME, mut formulas)
+    assert shown_row(book, 0, 3) == "10,6,1"
+    assert kept_lines(outcome) == ""
+}
+
+test "an array that changes what it reads stops" {
+    let book = sheet_with(["A1: =SEQUENCE(COUNT(A2:A99)+2)"])
+    make_array(mut book, 0, 0)
+    let outcome = all_of(mut book)
+    assert outcome.kept.len() == 1
+}
+
+test "names without dollar signs count from their cell" {
+    let book = sheet_with(["A1: 1", "A2: 2", "C2: =Left*10"])
+    book.names.push(sheet_model.DefinedName { name: "Left", formula: "S!XFC1" })
+    // Seen from A1, two columns to the left runs over the edge and comes back on the right.
+    let _ = all_of(mut book)
+    assert shown_at(book, 1, 2) == "20"
+}
+
+test "names that use each other come to an end" {
+    let book = sheet_with(["A1: =X1a", "B1: =A1+1"])
+    for i in 0u64..12 {
+        let many = "X1a"
+        for k in 0u64..12 { many.push("+N${k}_") }
+        book.names.push(sheet_model.DefinedName { name: "N${i}_", formula: many })
+    }
+    book.names.push(sheet_model.DefinedName { name: "X1a", formula: "N0_+N1_" })
+    let outcome = all_with_little_work(mut book)
+    assert outcome.kept.len() <= 2
+    let formulas = Formulas.new()
+    formulas.work /= 10
+    let _ = recalculate(mut book, [cell_place(0, "D1")], SOME_TIME, mut formulas)
+}
+
+test "references around the edge of the sheet are found" {
+    let places: Vec<Place> = []
+    for i in 0u32..1000 { places.push(Place { sheet: 0, area: sheet_model.Area.cell(i * 7 % 1000, i * 13 % 50) }) }
+    let all = Places.new(places, 2)
+    for row in 0u32..200 {
+        for col in 0u32..50 {
+            let area = sheet_model.Area.new(row, col, row + 1, col + 1)
+            let wanted = false
+            for place in places { wanted = wanted || place.area.touches(area) }
+            assert all.meet(Place { sheet: 0, area }) == wanted
+        }
+    }
+    assert !all.meet(Place { sheet: 1, area: sheet_model.Area.new(0, 0, 2000, 60) })
+    assert !all.meet(Place { sheet: 5, area: sheet_model.Area.cell(0, 0) })
+}
+
+/// The first cells that differ between two workbooks.
+fn differences(a: sheet_model.Workbook, b: sheet_model.Workbook) -> str {
+    let out = ""
+    for row in 0u32..1500 {
+        for col in 0u32..11 {
+            if a.sheets[0].value(row, col) == b.sheets[0].value(row, col) || out.len() > 500 { continue }
+            sheet_model.push_cell_name(mut out, row, col)
+            out.push(": ${shown_at(a, row, col)}, not ${shown_at(b, row, col)}\n")
+        }
+    }
+    out
+}
+
+test "a change gives what calculating everything gives" {
+    let random = Random { seed: 7 }
+    let count: u32 = 700
+    let book = sheet_with(["K1: 500"])
+    for row in 0..count {
+        // The array makes these rows, between others with formulas.
+        if row % 7 == 3 { continue }
+        let n = row + 1
+        book.sheets[0].rows.set_value(row, 0, .Number((row % 13).to_f64()))
+        book.sheets[0].rows.set_formula(row, 1, "A$n+1")
+        book.sheets[0].rows.set_formula(row, 2, if row % 2 == 0 { "SUM(A$$1:A$n)" } else { "SUM(B$n:B$count)" })
+        if row % 3 != 0 { book.sheets[0].rows.set_formula(row, 3, "COUNTIF(B$$1:B$$200,A$n)+SUM(I$n:I900)") }
+        if row % 5 == 0 { book.sheets[0].rows.set_formula(row, 4, "MAX(C$$${row / 2 + 1}:D$n)") }
+    }
+    book.sheets[0].rows.set_formula(0, 8, "SEQUENCE(K1)")
+    make_array(mut book, 0, 8)
+    let formulas = Formulas.new()
+    let _ = recalculate_all(mut book, SOME_TIME, mut formulas)
+    for step in 0u64..25 {
+        let row = (random.next() * count.to_f64()).to_u32()
+        let number = std.f64.floor(random.next() * 1400.0) + 1.0
+        let at = sheet_model.Area.cell(row, 0)
+        if step % 5 == 0 {
+            // The array fills more or fewer rows, some of them new.
+            at = sheet_model.Area.cell(0, 10)
+            book.sheets[0].rows.set_value(0, 10, .Number(number))
+        } else if step % 5 == 1 {
+            at = sheet_model.Area.cell(row, 1)
+            book.sheets[0].rows.set_formula(row, 1, "A${row + 1}*2")
+        } else if step % 5 == 2 {
+            at = sheet_model.Area.cell(row, 6)
+            book.sheets[0].rows.set_formula(row, 6, "E1+C${row + 1}")
+        } else {
+            book.sheets[0].rows.set_value(row, 0, .Number(number))
+        }
+        let outcome = recalculate(mut book, [Place { sheet: 0, area: at }], SOME_TIME, mut formulas)
+        assert kept_lines(outcome) == ""
+        let fresh = book.clone()
+        let _ = all_of(mut fresh)
+        assert differences(book, fresh) == ""
+    }
+}

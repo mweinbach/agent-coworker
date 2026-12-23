@@ -1,0 +1,204 @@
+/// One cell in the form in which a sheet keeps it, and a row of them.
+namespace sheet_model
+
+@derive(Copy, Eq, Show)
+pub enum CellKind {
+    @std.Default(default)
+    Empty
+    Number
+    Text
+    Bool
+    Error
+}
+
+/// A cell in 24 bytes. Its text, its formula and what else is rare are numbers into the [[Rows]] that it came from, which
+/// reads them: `rows.text(cell)`, `rows.formula(cell)`, `rows.extra(cell)`, `rows.value(cell)`.
+@derive(Copy, Eq)
+pub struct Cell {
+    /// The bits of a number, the number of a text, 0 or 1, or the place of an error in its list.
+    bits: u64 = 0
+    /// Index into [[Workbook]]`.styles`.
+    pub style: u32 = 0
+    /// The number of the text of the formula, or 0.
+    pub formula_id: u32 = 0
+    /// The number of the [[CellExtra]], or 0.
+    pub extra_id: u32 = 0
+    pub col: u16 = 0
+    pub kind: CellKind = .Empty
+}
+
+pub fn Cell.at(col: u32) -> Cell { Cell { col: col.to_u16() } }
+
+@inline
+pub fn Cell.is_empty(c: Cell) -> bool { c.kind == .Empty }
+
+@inline
+pub fn Cell.has_formula(c: Cell) -> bool { c.formula_id != 0 }
+
+/// Whether it has a value or a formula, and not only a style.
+@inline
+pub fn Cell.has_content(c: Cell) -> bool { c.kind != .Empty || c.formula_id != 0 }
+
+@inline
+pub fn Cell.column(c: Cell) -> u32 { c.col.to_u32() }
+
+@inline
+pub fn Cell.number(c: Cell) -> Option<f64> { if c.kind == .Number { .Some(std.f64.from_bits(c.bits)) } else { .None } }
+
+@inline
+pub fn Cell.bool(c: Cell) -> Option<bool> { if c.kind == .Bool { .Some(c.bits != 0) } else { .None } }
+
+@inline
+pub fn Cell.error(c: Cell) -> Option<ErrorKind> { if c.kind == .Error { .Some(ERRORS[c.bits]) } else { .None } }
+
+/// The number of its text, or 0 when it has none.
+@inline
+pub fn Cell.text_id(c: Cell) -> u32 { if c.kind == .Text { c.bits.to_u32() } else { 0 } }
+
+@inline
+pub fn Cell.set_number(mut c: Cell, v: f64) {
+    c.kind = .Number
+    c.bits = v.to_bits()
+}
+
+@inline
+pub fn Cell.set_bool(mut c: Cell, v: bool) {
+    c.kind = .Bool
+    c.bits = if v { 1 } else { 0 }
+}
+
+pub fn Cell.set_error(mut c: Cell, v: ErrorKind) {
+    c.kind = .Error
+    for i in 0..ERRORS.len() {
+        if ERRORS[i] == v { c.bits = i }
+    }
+}
+
+/// `id` comes from `rows.add_text`.
+@inline
+pub fn Cell.set_text(mut c: Cell, id: u32) {
+    c.kind = .Text
+    c.bits = id.to_u64()
+}
+
+/// Takes the value away. The style and the formula stay.
+@inline
+pub fn Cell.clear(mut c: Cell) {
+    c.kind = .Empty
+    c.bits = 0
+}
+
+/// A formatted stretch of a cell's text.
+@derive(Eq, Show)
+pub struct RichRun {
+    pub text: str
+    /// Missing when the run looks like the cell.
+    pub font: Option<Font> = .None
+}
+
+/// What few cells have.
+@derive(Eq, Show)
+pub struct CellExtra {
+    /// The cells an array formula fills. Set on the cell that holds the formula.
+    pub array: Option<Area> = .None
+    /// Whether the array formula fills as many cells as its result needs.
+    pub spills: bool = false
+    pub rich: Vec<RichRun> = []
+    /// The text the author saw, for formats that store it.
+    pub shown: Option<str> = .None
+}
+
+pub fn CellExtra.is_empty(e: CellExtra) -> bool { e.array.is_none() && !e.spills && e.rich.is_empty() && e.shown.is_none() }
+
+/// A cell with everything that belongs to it, to take it to another sheet or to make one from nothing.
+@derive(Eq, Show)
+pub struct CellData {
+    pub value: Value = .Empty
+    pub style: u32 = 0
+    /// Without the equals sign, and without the prefixes files put before newer functions.
+    pub formula: Option<str> = .None
+    pub extra: Option<CellExtra> = .None
+}
+
+@derive(Eq, Default)
+pub struct Row {
+    /// Points. Missing when the row takes the height of its content.
+    pub height: Option<f64> = .None
+    /// Whether a person set the height, so it no longer follows the content.
+    pub custom_height: bool = false
+    pub hidden: bool = false
+    pub collapsed: bool = false
+    /// How many groups the row is in. `collapsed` says whether it closes the one beside it.
+    pub level: u8 = 0
+    /// The style of cells that are not in `cells`.
+    pub style: Option<u32> = .None
+    /// Sorted by column.
+    pub cells: Vec<Cell> = []
+}
+
+/// The place of the first cell that is not left of `col`.
+@inline
+pub fn Row.place(r: Row, col: u32) -> u64 {
+    let n = r.cells.len()
+    if n == 0 { return 0 }
+    // Most rows have no gaps, so the place can be told from the first column.
+    let first = r.cells[0].column()
+    if col <= first { return 0 }
+    let guess = (col - first).to_u64()
+    if guess < n && r.cells[guess].column() == col { return guess }
+    if r.cells[n - 1].column() < col { return n }
+    r.search(col)
+}
+
+fn Row.search(r: Row, col: u32) -> u64 {
+    let (low, high) = (0u64, r.cells.len())
+    while low < high {
+        let middle = low + (high - low) / 2
+        if r.cells[middle].column() < col { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+@inline
+pub fn Row.cell(r: Row, col: u32) -> Option<Cell> {
+    let at = r.place(col)
+    if at < r.cells.len() && r.cells[at].column() == col { .Some(r.cells[at]) } else { .None }
+}
+
+/// Puts a cell into its column, in place of the one that is there.
+pub fn Row.put(mut r: Row, cell: Cell) {
+    let at = r.place(cell.column())
+    if at == r.cells.len() {
+        r.cells.push(cell)
+    } else if r.cells[at].col == cell.col {
+        r.cells[at] = cell
+    } else {
+        insert_at(mut r.cells, at, cell)
+    }
+}
+
+pub fn Row.remove(mut r: Row, col: u32) -> Option<Cell> {
+    let at = r.place(col)
+    if at == r.cells.len() || r.cells[at].column() != col { return .None }
+    let cell = r.cells[at]
+    r.cells.remove_copy(at) catch { NotFound { .. } => cell }
+    .Some(cell)
+}
+
+/// The cells from `left` to `right`.
+pub fn Row.cells_in(r: Row, left: u32, right: u32) -> [Cell] {
+    let from = r.place(left)
+    let to = if right == std.u32.MAX { r.cells.len() } else { r.place(right + 1) }
+    r.cells.view_of()[from..std.num.max(from, to)]
+}
+
+/// Whether nothing is known about the row.
+pub fn Row.is_blank(r: Row) -> bool {
+    r.cells.is_empty() && r.height.is_none() && !r.custom_height && !r.hidden && !r.collapsed && r.level == 0 && r.style.is_none()
+}
+
+/// Puts something in between. `at` is a place in the list or its end.
+fn insert_at<T>(mut list: Vec<T>, at: u64, move x: T) {
+    let done = try list.insert(at, x)
+    assert done.is_ok()
+}

@@ -1,0 +1,254 @@
+/// Tests of everything that changes the text of formulas.
+namespace sheet_formulas
+
+fn insert_rows(at: u32, count: u32) -> Shift { Shift { at, count } }
+
+fn delete_rows(at: u32, count: u32) -> Shift { Shift { at, count, delete: true } }
+
+test "copies shift only relative references" {
+    let cases: [(str, i64, i64, str)] = [
+        ("A1*$$B$$1", 1, 0, "A2*$$B$$1")
+        ("SUM(A$$1:A1)+Sheet1!B1", 0, 1, "SUM(B$$1:B1)+Sheet1!C1")
+        ("'My Sheet'!$$A1&\"A1\"", 2, 5, "'My Sheet'!$$A3&\"A1\"")
+        ("LOG10(A1)", 1, 0, "LOG10(A2)")
+        ("SUM(B:B)+SUM(2:2)", 1, 1, "SUM(C:C)+SUM(3:3)")
+        ("SUM($$C:C) + SUM($$3:3)", 1, 1, "SUM($$C:D) + SUM($$3:4)")
+        ("Table1[[#This Row],[A1]]+XFD1", 0, 1, "Table1[[#This Row],[A1]]+#REF!")
+        ("SUM(Sheet1:Sheet3!A1)+[1]Data!A1+#REF!", 1, 1, "SUM(Sheet1:Sheet3!B2)+[1]Data!B2+#REF!")
+        ("'Fünf Ü''s'!A1", 1, 1, "'Fünf Ü''s'!B2")
+        ("A1", -1, 0, "#REF!")
+        ("1.5E3+my_A1+A1_x", 1, 1, "1.5E3+my_A1+A1_x")
+    ]
+    for (formula, rows, cols, wanted) in cases { assert copy_shift(formula, rows, cols) == wanted }
+    assert wrapping_shift("A1+$$A1", -1, -1) == "XFD1048576+$$A1048576"
+    assert copy_shift("A1", std.i64.MAX, 0) == "#REF!"
+}
+
+test "inserted and deleted rows move references" {
+    let cases: [(str, Shift, str)] = [
+        ("SUM(A1:A10)+$$B$$5", insert_rows(4, 2), "SUM(A1:A12)+$$B$$7")
+        ("SUM(A1:A3)", insert_rows(3, 1), "SUM(A1:A3)")
+        ("SUM(A2:A9)+A5", delete_rows(3, 2), "SUM(A2:A7)+#REF!")
+        ("SUM(A4:A5)", delete_rows(3, 2), "SUM(#REF!)")
+        ("SUM(A3:A5)+A:A", delete_rows(3, 5), "SUM(A3:A3)+A:A")
+        ("Other!A9+Data!A9", insert_rows(0, 1), "Other!A9+Data!A10")
+        ("B2+A2+SUM(A:C)+SUM(3:4)", Shift { columns: true, at: 1, count: 1 }, "C2+A2+SUM(A:D)+SUM(3:4)")
+        ("A2+99999999999999999999999", insert_rows(5, 1), "A2+99999999999999999999999")
+    ]
+    for (formula, shift, wanted) in cases { assert structure_shift(formula, "Data", true, shift) == wanted }
+    assert structure_shift("A9+data!A9", "Data", false, insert_rows(0, 1)) == "A9+data!A10"
+    // Nothing traps when more is taken away than there is.
+    let all = Shift { at: 5, count: std.u32.MAX, delete: true }
+    assert structure_shift("A9+A2+A2:A9", "Data", true, all) == "#REF!+A2+A2:A5"
+    assert all.origin(9) == sheet_model.MAX_ROWS - 1
+    assert insert_rows(0, std.u32.MAX).position(1) == .None
+}
+
+test "sheets are renamed everywhere" {
+    assert rename_sheet("Old!A1+'old'!B2+New!C3", "Old", .Some("My Data")) == "'My Data'!A1+'My Data'!B2+New!C3"
+    assert rename_sheet("SUM(Old:End!A1)", "Old", .Some("Start")) == "SUM('Start:End'!A1)"
+    assert rename_sheet("Old!A1*2", "Old", .None) == "#REF!*2"
+    assert rename_sheet("\"Old!A1\"&[1]Old!A1", "Old", .Some("X")) == "\"Old!A1\"&[1]Old!A1"
+    let order = ["Jan", "Feb", "Mar", "Q 2"]
+    let cases: [(str, str, str)] = [
+        ("SUM(Jan:Mar!A1)", "Jan", "SUM('Feb:Mar'!A1)")
+        ("SUM(Jan:Mar!A1)", "Mar", "SUM('Jan:Feb'!A1)")
+        ("SUM(Mar:Jan!A1)", "mar", "SUM('Feb:Jan'!A1)")
+        ("SUM(Jan:Mar!A1)+Feb!B1", "Feb", "SUM(Jan:Mar!A1)+#REF!")
+        ("SUM('Mar:Q 2'!A1)", "Mar", "SUM('Q 2'!A1)")
+        ("SUM(Jan:Jan!A1)", "Jan", "SUM(#REF!)")
+    ]
+    for (formula, sheet, wanted) in cases { assert delete_sheet(formula, sheet, order) == wanted }
+    assert runs_across("1+SUM(Mar:Jan!A1)", 1, order)
+    assert !runs_across("1+SUM(Mar:Jan!A1)", 3, order)
+    let names: [(str, str)] = [
+        ("Data", "Data")
+        ("Q1", "'Q1'")
+        ("2024", "'2024'")
+        ("It's", "'It''s'")
+        ("R1C1", "'R1C1'")
+        ("Récap", "Récap")
+        ("TRUE", "'TRUE'")
+    ]
+    for (name, quoted) in names { assert quote_sheet(name) == quoted }
+}
+
+test "tables and their columns are renamed everywhere" {
+    assert rename_table("SUM(Sales[Total])", "sales", "Orders") == "SUM(Orders[Total])"
+    let columns = [ColumnRename { old: "Old [x]", new: "New" }, ColumnRename { old: "Qty", new: "Unit #" }]
+    let cases: [(str, bool, str)] = [
+        ("SUM(T[Qty])*[@Qty]", false, "SUM(T[Unit '#])*[@Qty]")
+        ("[@Qty]+Other[Qty]", true, "[@[Unit '#]]+Other[Qty]")
+        ("t[[#This Row],[Old '[x']]:[Qty]]", false, "t[[#This Row],[New]:[Unit '#]]")
+    ]
+    for (formula, own, wanted) in cases { assert rename_columns(formula, "T", own, columns) == wanted }
+}
+
+test "newer functions get their prefix in files" {
+    let cases: [(str, str)] = [
+        ("XLOOKUP(A1,B:B,C:C)", "_xlfn.XLOOKUP(A1,B:B,C:C)")
+        ("SUM(FILTER(A1:A9,B1:B9>1))", "SUM(_xlfn._xlws.FILTER(A1:A9,B1:B9>1))")
+        ("LET(rate, 2, rate*A1)", "_xlfn.LET(_xlpm.rate, 2, _xlpm.rate*A1)")
+        ("SUM(A1)", "SUM(A1)")
+        ("ENCODEURL(A1)", "_xlfn.ENCODEURL(A1)")
+        ("PERCENTOF(A1,A:A)", "_xlfn.PERCENTOF(A1,A:A)")
+    ]
+    for (typed, stored) in cases {
+        assert to_file(typed, .None) == stored
+        assert from_file(stored) == typed
+    }
+}
+
+test "signs and rows of tables are stored as Excel does" {
+    let cases: [(str, str)] = [
+        ("SUM(G1#)", "SUM(_xlfn.ANCHORARRAY(G1))")
+        ("'My Data'!$$G$$1#*2", "_xlfn.ANCHORARRAY('My Data'!$$G$$1)*2")
+        ("OFFSET(A1,1,0)#", "_xlfn.ANCHORARRAY(OFFSET(A1,1,0))")
+        ("(A1)#", "_xlfn.ANCHORARRAY(A1)")
+        ("@A1:A3", "_xlfn.SINGLE(A1:A3)")
+        ("-@A1#+1", "-_xlfn.SINGLE(_xlfn.ANCHORARRAY(A1))+1")
+        ("IF(@Names=\"a\",@INDEX(A:A,B1):C3,1)", "IF(_xlfn.SINGLE(Names)=\"a\",_xlfn.SINGLE(INDEX(A:A,B1):C3),1)")
+        ("@(A1:A3+1)*2", "_xlfn.SINGLE(A1:A3+1)*2")
+        ("LET(f,LAMBDA(x,x+1),f(A1)#)", "_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.x,_xlpm.x+1),_xlfn.ANCHORARRAY(f(A1)))")
+        (
+            "T[@Qty]*T[@[Unit Price]]+SUM(T[@[A]:[B '#]])+ROWS(T[@])+SUM(T[Qty])",
+            "T[[#This Row],[Qty]]*T[[#This Row],[Unit Price]]+SUM(T[[#This Row],[A]:[B '#]])+ROWS(T[#This Row])+SUM(T[Qty])"
+        )
+    ]
+    for (shown, stored) in cases {
+        assert to_file(shown, .None) == stored
+        if shown != "(A1)#" { assert from_file(stored) == shown }
+    }
+    assert to_file("[@Qty]+SUM([Qty])", .Some("T")) == "T[[#This Row],[Qty]]+SUM(T[Qty])"
+    assert inside_table("T[@Qty]+U[@Qty]+T[Qty]", "t") == "[@Qty]+U[@Qty]+T[Qty]"
+    // What cannot be shown in a way that comes back the same stays readable and intact.
+    for stored in [
+        "_xlfn.NEWER.THING(A1)"
+        "_xlfn.ANCHORARRAY((A1))"
+        "_xlfn.SINGLE( A1:A2 )"
+        "_xlfn.SINGLE(A1):B3"
+        "A1:_xlfn.SINGLE(B1)"
+        "_xlfn.SINGLE(A1,B1)"
+        "T[[#this row],[Qty]]+_xlfn.SINGLE((A1))"
+    ] {
+        assert to_file(from_file(stored), .None) == stored
+    }
+}
+
+fn relocation(to_sheet: str, from: str, to: str) -> Relocation {
+    let none = sheet_model.Area.cell(0, 0)
+    Relocation {
+        from_sheet: "My data"
+        to_sheet: to_sheet.clone()
+        from: sheet_model.Area.parse(from) ?? none
+        to: sheet_model.Area.parse(to) ?? none
+        local_names: ["Rate"]
+    }
+}
+
+test "references follow cells that move" {
+    let own = Reader { sheet: .Some("My data") }
+    let other = Reader { sheet: .Some("Out") }
+    let moves = Reader { sheet: .Some("My data"), moves: true }
+    let same = relocation("My data", "B2:C5", "E4:F7")
+    let away = relocation("Out", "B2:C5", "E4:F7")
+    assert same.follow("SUM($$B$$2:C5)+B1", own) == "SUM($$E$$4:F7)+B1"
+    assert same.follow("E4+E4:F9", own) == "#REF!+E4:F9"
+    assert same.follow("'My data'!B2+B2", other) == "'My data'!E4+B2"
+    assert same.follow("B:B+2:2+\"B2\"", own) == "B:B+2:2+\"B2\""
+    assert same.follow("[1]Data!B2+'My data:Out'!B2", own) == "[1]Data!B2+'My data:Out'!B2"
+    assert away.follow("B2+A1+Rate", own) == "Out!E4+A1+Rate"
+    assert away.follow("'My data'!B2+E4", other) == "Out!E4+#REF!"
+    assert away.follow("B2+A1+Rate+Out!A1", moves) == "E4+'My data'!A1+'My data'!Rate+Out!A1"
+    // A rule for ten rows reads more than the cell in its text.
+    assert same.follow("B2+$$B$$2", Reader { sheet: .Some("My data"), more_rows: 9 }) == "B2+$$E$$4"
+    assert has_relative("A$$1")
+    assert !has_relative("$$A$$1:$$B$$2+$$C:$$C")
+}
+
+test "a column that goes leaves its marks" {
+    assert lose_column("SUM(Costs[Price])+Costs[[#This Row],[Units]]", "Costs", "price") == "SUM(#REF!)+Costs[[#This Row],[Units]]"
+    assert lose_column("SUM(Other[Price])", "Costs", "Price") == "SUM(Other[Price])"
+    let lost = LostColumn { sheet: "Data", first_row: 0, last_row: 4, col: 2 }
+    assert narrow("SUM(A1:E5)", true, lost) == "SUM(A1:D5)"
+    assert narrow("SUM($$C$$1:E5)", true, lost) == "SUM($$D$$1:E5)"
+    assert narrow("SUM(A1:E9)", true, lost) == "SUM(A1:E9)"
+}
+
+test "a table becomes plain cells" {
+    let plain = plain_table("SUM(Costs[Price])*Costs[Tax]", "Costs") { columns => if columns == "[Price]" { .Some("$$B$$2:$$B$$5") } else { .None } }
+    assert plain == "SUM($$B$$2:$$B$$5)*Costs[Tax]"
+}
+
+test "functions are found by their name" {
+    for i in 0..FUNCTIONS.len() {
+        assert function_at(function_name(i)) == .Some(i)
+        assert function_at(std.text.lower(function_name(i))) == .Some(i)
+    }
+    assert function_at("NOTHING") == .None
+    assert function_at("") == .None
+    for i in 1..NEWER.len() { assert NEWER[i - 1] < NEWER[i] }
+    for name in NEWER { assert prefix_of(name) == .Some("_xlfn.") }
+    assert prefix_of("xLookup") == .Some("_xlfn.")
+    assert prefix_of("Sort") == .Some("_xlfn._xlws.")
+    assert prefix_of("SUM") == .None
+    assert is_supported("sum") && !is_supported("_xlfn.SUM")
+}
+
+test "errors say what is wrong" {
+    let cases: [(str, str)] = [
+        ("SUM(A1", "missing a comma or closing parenthesis")
+        ("1+", "ends too early")
+        ("A1 5", "unexpected \"5\" at character 4")
+        ("{1,2;3}", "different lengths")
+        ("\"abc", "closing quote")
+        ("(1", "closing parenthesis")
+        ("1+*2", "between two operators")
+        (repeated("(", 4000), "nested too deeply")
+    ]
+    for (formula, part) in cases {
+        let message = try { check(formula)?; "" } catch { Error { message } => message }
+        assert message.contains(part)
+    }
+}
+
+test "what gives cells is told from what gives values" {
+    for formula in ["A1", "A1:B2 B2:C3", "A1:INDEX(B:B,3)", "(A1,B2:C3)", "Name", "T[Qty]", "A1#", "OFFSET(A1,1,1)"] {
+        assert is_reference(formula)
+    }
+    for formula in ["A1+2", "SUM((A1,B2))", "5", "-A1", "@A1:A3", "IF(A1,B1,C1)", "(A1,5)", "A1:", ""] { assert !is_reference(formula) }
+}
+
+fn repeated(part: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(part) }
+    out
+}
+
+test "criteria compare by type" {
+    let cases: [(str, sheet_model.Value, bool)] = [
+        (">5", .Number(6.0), true)
+        (">5", .Text("6"), false)
+        ("5", .Text("5"), true)
+        ("<>5", .Empty, true)
+        ("=", .Empty, true)
+        ("=", .Text(""), false)
+        ("", .Text(""), true)
+        ("", .Empty, true)
+        ("<>", .Text("x"), true)
+        ("<>", .Empty, false)
+        ("true", .Bool(true), true)
+        ("b*", .Text("Banana"), true)
+        ("a*c", .Text("ABBC"), true)
+        ("a?c", .Text("abc"), true)
+        ("a?c", .Text("ac"), false)
+        ("*b*b", .Text("abcb"), true)
+        ("what~?", .Text("what?"), true)
+        ("what~?", .Text("whats"), false)
+        ("*", .Text(""), true)
+    ]
+    for (criteria, value, wanted) in cases {
+        let made = Criteria.new(.Text(criteria.clone())).matches(value)
+        assert "$criteria $made" == "$criteria $wanted"
+    }
+}

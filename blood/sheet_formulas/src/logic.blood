@@ -1,0 +1,354 @@
+/// Conditions, checks for errors, and functions that take functions.
+namespace sheet_formulas
+
+// Functions that decide which arguments are calculated
+
+/// The arguments follow the part at `at`, each behind one that knows its size.
+fn Calc.lazy(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, n: Node, at: u64) -> Operand fails { Stop } {
+    match FUNCTIONS[n.op.to_u64()].fun {
+        .If => c.choose_if(mut s, book, e, n, at)?
+        .Iferror | .Ifna => c.on_error(mut s, book, e, n, at)?
+        .Ifs => c.choose_ifs(mut s, book, e, n, at)?
+        .Switch => c.switch(mut s, book, e, n, at)?
+        .Choose => c.choose(mut s, book, e, n, at)?
+        .Let => c.bind_all(mut s, book, e, n, at)?
+        _ => c.make_lambda(e, n, at)?
+    }
+}
+
+@inline
+fn is_array(operand: Operand, arrays: bool) -> bool { operand is .Held(_) || is_many(operand, arrays) }
+
+/// Calculates an argument and gives one value of it.
+fn Calc.single_of(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, arg: ArgPlace) -> sheet_model.Value fails { Stop } {
+    let made = c.evaluate(mut s, book, e, arg.from, arg.to)?
+    c.single(book, e, made)?
+}
+
+fn Calc.choose_if(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, n: Node, at: u64) -> Operand fails { Stop } {
+    let check = c.arg(at + 1)
+    let yes = c.arg(check.to)
+    c.run(mut s, book, e, check.from, check.to)?
+    let is_true = false
+    if s[s.len() - 1] is .Value(.Bool(b)) {
+        s.truncate(s.len() - 1)
+        is_true = b
+    } else if is_array(s[s.len() - 1], e.arrays) {
+        c.run(mut s, book, e, yes.from, yes.to)?
+        if n.a > 2 {
+            let no = c.arg(yes.to)
+            c.run(mut s, book, e, no.from, no.to)?
+        } else {
+            s.push(.Value(.Bool(false)))
+        }
+        let own = e
+        own.arrays = true
+        return c.pick_last(mut s, book, own, n, 3)?
+    } else {
+        let check = s.pop() catch { NotFound { .. } => .Missing }
+        is_true = to_bool(c.single(book, e, check)?)?
+    }
+    if !is_true && n.a < 3 { return .Value(.Bool(false)) }
+    let own = if is_true { yes } else { c.arg(yes.to) }
+    if c.is_left_out(own) { return .Value(.Number(0.0)) }
+    c.evaluate(mut s, book, e, own.from, own.to)?
+}
+
+/// Picks one of the last operands at each position.
+fn Calc.pick_last(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, n: Node, count: u64) -> Operand fails { Stop } {
+    let start = s.len() - count
+    let lent = c.lend(mut s, start)
+    let result = try c.map(book, e, n, s[start..s.len()])
+    c.give_back(mut s, lent)
+    s.truncate(start)
+    result?
+}
+
+/// What IF, IFERROR and IFNA take at one position of arrays.
+fn pick_value(fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    if fun == .If { return (if to_bool(v[0])? { v[1] } else { v[2] }).clone() }
+    (if is_caught(fun, v[0]) { v[1] } else { v[0] }).clone()
+}
+
+fn is_caught(fun: Fun, value: sheet_model.Value) -> bool {
+    if value is .Error(error) { fun == .Iferror || error == .Na } else { false }
+}
+
+fn Calc.on_error(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, n: Node, at: u64) -> Operand fails { Stop } {
+    let fun = FUNCTIONS[n.op.to_u64()].fun
+    let first = c.arg(at + 1)
+    let other = c.arg(first.to)
+    c.run(mut s, book, e, first.from, first.to)?
+    if is_array(s[s.len() - 1], e.arrays) {
+        c.run(mut s, book, e, other.from, other.to)?
+        return c.pick_last(mut s, book, e, n, 2)?
+    }
+    let value = s.pop() catch { NotFound { .. } => .Missing }
+    let single = c.value_of(book, e, value)?
+    if is_caught(fun, single) {
+        if c.is_left_out(other) { return .Value(.Number(0.0)) }
+        return c.evaluate(mut s, book, e, other.from, other.to)?
+    }
+    if value is .Missing || single.is_empty() { return .Value(.Number(0.0)) }
+    value
+}
+
+fn Calc.choose_ifs(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, n: Node, at: u64) -> Operand fails { Stop } {
+    let next = at + 1
+    let left = n.a
+    while left > 0 {
+        if left == 1 { fail .Error(.Na) }
+        let check = c.arg(next)
+        let result = c.arg(check.to)
+        let made = c.evaluate(mut s, book, e, check.from, check.to)?
+        if is_array(made, e.arrays) { fail c.unsupported("IFS on whole areas") }
+        if to_bool(c.single(book, e, made)?)? { return c.evaluate(mut s, book, e, result.from, result.to)? }
+        next = result.to
+        left -= 2
+    }
+    fail .Error(.Na)
+}
+
+fn Calc.switch(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, n: Node, at: u64) -> Operand fails { Stop } {
+    let first = c.arg(at + 1)
+    let value = c.single_of(mut s, book, e, first)?
+    if value is .Error(error) { fail .Error(error) }
+    let next = first.to
+    let left = n.a - 1
+    while left > 1 {
+        let wanted = c.arg(next)
+        let result = c.arg(wanted.to)
+        let candidate = c.single_of(mut s, book, e, wanted)?
+        let is_alike = same_kind(value, candidate) || value.is_empty() || candidate.is_empty()
+        if is_alike && compare(value, candidate) is .Equal { return c.evaluate(mut s, book, e, result.from, result.to)? }
+        next = result.to
+        left -= 2
+    }
+    if left == 0 { fail .Error(.Na) }
+    let default = c.arg(next)
+    c.evaluate(mut s, book, e, default.from, default.to)?
+}
+
+fn Calc.choose(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, n: Node, at: u64) -> Operand fails { Stop } {
+    let first = c.arg(at + 1)
+    let made = c.evaluate(mut s, book, e, first.from, first.to)?
+    if is_array(made, e.arrays) { fail c.unsupported("CHOOSE with several positions") }
+    let index = std.f64.trunc(to_number(c.single(book, e, made)?)?)
+    if !(index >= 1.0 && index < n.a.to_f64()) { fail .Error(.Value) }
+    let own = first
+    for _ in 0..index.to_u64() { own = c.arg(own.to) }
+    c.evaluate(mut s, book, e, own.from, own.to)?
+}
+
+/// The number of the name that an argument is, in small letters.
+fn Calc.variable_name(c: Calc, arg: ArgPlace) -> u32 fails { Stop } {
+    let n = c.code.nodes[arg.from]
+    if n.part != .Name || n.link != 0 || arg.to != arg.from + 1 { fail .Error(.Name) }
+    n.b
+}
+
+/// LET
+fn Calc.bind_all(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, n: Node, at: u64) -> Operand fails { Stop } {
+    if n.a % 2 == 0 { fail .Error(.Value) }
+    let mark = c.variables.len()
+    let lambdas = c.lambdas.len()
+    let own = e
+    let next = at + 1
+    for _ in 0..n.a / 2 {
+        let name = c.arg(next)
+        let value = c.arg(name.to)
+        let made = c.evaluate(mut s, book, own, value.from, value.to)?
+        own.variables = c.bind(own, c.variable_name(name)?, made)?
+        next = value.to
+    }
+    let last = c.arg(next)
+    let result = c.evaluate(mut s, book, own, last.from, last.to)?
+    c.release(mark, lambdas, result)
+}
+
+fn Calc.make_lambda(mut c: Calc, e: Env, n: Node, at: u64) -> Operand fails { Stop } {
+    let params: Vec<u32> = []
+    let next = c.arg(at + 1)
+    for _ in 1..n.a {
+        params.push(c.variable_name(next)?)
+        next = c.arg(next.to)
+    }
+    if c.lambdas.len() > MAX_HELD_CELLS { fail .TooMuchWork }
+    c.lambdas.push(Lambda { params, start: next.from, end: next.to, variables: e.variables })
+    .Lambda((c.lambdas.len() - 1).to_u32())
+}
+
+// Functions that call a LAMBDA for each value
+
+fn Calc.call_calls(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
+    if fun == .Indirect { return c.indirect(mut s, book, e, args)? }
+    let count = args.len() - 1
+    let .Lambda(lambda) = args[count] else { fail .Error(.Value) }
+    match fun {
+        .Map => {
+            let arrays: Vec<Array> = []
+            let rows: u32 = 1
+            let cols: u32 = 1
+            for i in 0..count {
+                let own = c.array(book, args[i])?
+                rows = std.num.max(rows, own.rows)
+                cols = std.num.max(cols, own.cols)
+                arrays.push(own)
+            }
+            c.fill(mut s, book, e, rows, cols) { mut c, mut s, row, col => try {
+                let values: Vec<Operand> = []
+                for i in 0..arrays.len() { values.push(.Value(arrays[i].stretched(row, col))) }
+                c.apply(mut s, book, e, lambda, values)?
+            } }?
+        }
+        .Reduce => {
+            let own = c.fetch(book, args[1])?
+            let values = array_in(args[1], own)
+            let total = args[0].clone()
+            for i in 0..values.data.len() {
+                let given: Vec<Operand> = [std.mem.take(mut total), .Value(values.data[i].clone())]
+                total = c.apply(mut s, book, e, lambda, given)?
+            }
+            total
+        }
+        .Scan => {
+            let own = c.fetch(book, args[1])?
+            let values = array_in(args[1], own)
+            let total = args[0].clone()
+            c.fill(mut s, book, e, values.rows, values.cols) { mut c, mut s, row, col => try {
+                // After an error of the formula, the total before it goes on.
+                let given: Vec<Operand> = [total.clone(), .Value(values.at(row, col).to_owned())]
+                total = c.apply(mut s, book, e, lambda, given)?
+                total.clone()
+            } }?
+        }
+        .Byrow => {
+            let own = c.fetch(book, args[0])?
+            let values = array_in(args[0], own)
+            c.fill(mut s, book, e, values.rows, 1) { mut c, mut s, row, _col => try {
+                let data: Vec<sheet_model.Value> = []
+                for v in values.row(row) { data.push(v.clone()) }
+                let given: Vec<Operand> = [of_array(Array { rows: 1, cols: values.cols, data })]
+                c.apply(mut s, book, e, lambda, given)?
+            } }?
+        }
+        .Bycol => {
+            let own = c.fetch(book, args[0])?
+            let values = array_in(args[0], own)
+            c.fill(mut s, book, e, 1, values.cols) { mut c, mut s, _row, col => try {
+                let data: Vec<sheet_model.Value> = []
+                for r in 0..values.rows { data.push(values.at(r, col).to_owned()) }
+                let given: Vec<Operand> = [of_array(Array { rows: values.rows, cols: 1, data })]
+                c.apply(mut s, book, e, lambda, given)?
+            } }?
+        }
+        _ => {
+            let rows = c.number_of(book, e, args, 0, 1.0)?
+            let cols = c.number_of(book, e, args, 1, 1.0)?
+            if !(rows >= 1.0 && rows <= 1e6) || !(cols >= 1.0 && cols <= 1e6) { fail .Error(.Value) }
+            c.fill(mut s, book, e, rows.to_u32(), cols.to_u32()) { mut c, mut s, row, col => try {
+                let given: Vec<Operand> = [.Value(.Number(row.to_f64() + 1.0)), .Value(.Number(col.to_f64() + 1.0))]
+                c.apply(mut s, book, e, lambda, given)?
+            } }?
+        }
+    }
+}
+
+/// A result as an operand, where an error of the formula is a value.
+fn result_of(move result: Result<Operand, Stop>) -> Operand fails { Stop } {
+    match move result {
+        .Ok(made) => made
+        .Err(stop) => {
+            let .Error(error) = stop else { fail stop }
+            .Value(.Error(error))
+        }
+    }
+}
+
+/// Builds an array from calls that each give one value.
+fn Calc.fill(
+    mut c: Calc
+    mut s: Vec<Operand>
+    book: sheet_model.Workbook
+    e: Env
+    rows: u32
+    cols: u32
+    call: |mut Calc, mut Vec<Operand>, u32, u32| -> Result<Operand, Stop>
+) -> Operand fails { Stop } {
+    let cells = rows.to_u64() * cols.to_u64()
+    if cells > MAX_ARRAY_CELLS { fail .TooMuchWork }
+    let data: Vec<sheet_model.Value> = Vec.with_capacity(cells)
+    for row in 0..rows {
+        for col in 0..cols {
+            let made = result_of(call(mut c, mut s, row, col))?
+            data.push(c.value_of(book, e, made)?)
+        }
+    }
+    of_array(Array { rows, cols, data })
+}
+
+// The other functions
+
+fn logic_scalar(fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    match fun {
+        .Not => .Bool(!to_bool(v[0])?)
+        .TrueValue => .Bool(true)
+        .FalseValue => .Bool(false)
+        .Iserror => .Bool(v[0] is .Error(_))
+        .Iserr => .Bool(if v[0] is .Error(error) { error != .Na } else { false })
+        .Isna => .Bool(if v[0] is .Error(error) { error == .Na } else { false })
+        .Isnumber => .Bool(v[0] is .Number(_))
+        .Istext => .Bool(v[0] is .Text(_))
+        .Isnontext => .Bool(!(v[0] is .Text(_)))
+        .Islogical => .Bool(v[0] is .Bool(_))
+        .Isblank => .Bool(v[0].is_empty())
+        .Iseven => .Bool(whole_at(v, 0, 0.0)? % 2 == 0)
+        .Isodd => .Bool(whole_at(v, 0, 0.0)? % 2 != 0)
+        .ErrorType => {
+            let .Error(error) = v[0] else { fail .Error(.Na) }
+            .Number(match error {
+                .Null => 1.0
+                .Div0 => 2.0
+                .Value => 3.0
+                .Ref => 4.0
+                .Name => 5.0
+                .Num => 6.0
+                .Na => 7.0
+                .GettingData => 8.0
+                .Spill => 9.0
+                .Calc => 14.0
+            })
+        }
+        _ => fail .Error(.Na)
+    }
+}
+
+fn Calc.logic_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
+    match fun {
+        .And | .Or | .Xor => {
+            let seen: u64 = 0
+            let true_ones: u64 = 0
+            for i in 0..args.len() {
+                c.visit_values<Stop>(book, args[i]) { value, typed =>
+                    if value is .Error(error) { fail .Error(error) }
+                    if typed || value is .Number(_) | .Bool(_) {
+                        seen += 1
+                        if to_bool(value)? { true_ones += 1 }
+                    }
+                }?
+            }
+            if seen == 0 { fail .Error(.Value) }
+            .Value(.Bool(if fun == .And { true_ones == seen } else if fun == .Or { true_ones > 0 } else { true_ones % 2 == 1 }))
+        }
+        .Isref => .Value(.Bool(args[0] is .Area(_) | .Union(_)))
+        _ => {
+            if is_many(args[0], true) { return .Value(.Number(64.0)) }
+            .Value(.Number(match c.single(book, e, args[0])? {
+                .Empty | .Number(_) => 1.0
+                .Text(_) => 2.0
+                .Bool(_) => 4.0
+                .Error(_) => 16.0
+            }))
+        }
+    }
+}

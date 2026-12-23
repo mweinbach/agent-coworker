@@ -1,0 +1,247 @@
+/// Rust wrote the cases, see `crates/cowork-office/src/blood_interop/sheet_model.rs`.
+namespace sheet_model
+
+/// The random numbers that the Rust side uses.
+@derive(Copy)
+struct Random { state: u64 }
+
+@overflow(wrap)
+fn Random.next(mut r: Random) -> u64 {
+    r.state = r.state ^ (r.state << 13)
+    r.state = r.state ^ (r.state >> 7)
+    r.state = r.state ^ (r.state << 17)
+    r.state
+}
+
+fn Random.below(mut r: Random, count: u64) -> u64 { r.next() % count }
+
+fn Random.number(mut r: Random) -> f64 {
+    let digits = r.next()
+    let value = match r.below(4) {
+        0 => std.f64.from_bits(digits)
+        1 => (digits % 1_000_000).to_f64() / 100.0
+        2 => (digits >> 11).to_f64() / 1e6
+        _ => (digits % 100_000_000_000_000_000).to_f64() / 1e12
+    }
+    if value.is_finite() { value } else { 0.5 }
+}
+
+/// FNV-1a.
+@derive(Copy)
+struct Hash { state: u64 = 0xcbf2_9ce4_8422_2325 }
+
+@overflow(wrap)
+fn Hash.add(mut h: Hash, text: str) {
+    for i in 0..text.len() { h.state = (h.state ^ text.byte(i).to_u64()) * 0x100_0000_01b3 }
+    h.state = h.state * 0x100_0000_01b3
+}
+
+fn Hash.hex(h: Hash) -> str { std.text.fmt_hex_u64(h.state, 16) }
+
+fn say(f: Formatted) -> str {
+    let text = f.text.clone()
+    if f.color is .Some(c) { text.push("|${c.r},${c.g},${c.b}") }
+    if f.fill is .Some(fill) { text.push("|${fill.at}:${fill.char}") }
+    text
+}
+
+/// Notes where the results differ, as far as they are of use.
+struct Differences { count: u64 = 0, first: str = "" }
+
+fn Differences.check(mut d: Differences, what: str, made: str, wanted: str) {
+    if made == wanted { return }
+    d.count += 1
+    if d.count <= 12 { d.first.push("\n$what: made <$made>, wanted <$wanted>") }
+}
+
+fn Differences.report(d: Differences) -> str { if d.count == 0 { "" } else { "${d.count} differ:${d.first}" } }
+
+/// Rust shows zeros for `0.##` of 0.001, where Excel shows only the point.
+fn is_shown_wrong_in_rust(code: str, value: f64) -> bool {
+    if code == "#,,,.,,#" { return true }
+    value != 0.0 && value.abs() < 0.1 && (code.contains("#") || code.contains("?")) && code.contains(".")
+}
+
+test "number formats show the same as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/sheet_model/number_formats.json")?
+        let d = Differences {}
+        let .Some(head) = all.at_view(0) else { fail std.Malformed { at: 0 } }
+        let numbers: Vec<f64> = []
+        for k in 0..head.get("numbers")?.len() { numbers.push(head.get("numbers")?.at(k)?.as_f64() ?? 0.0) }
+        assert numbers.len() > 50 && all.len() > 200
+        for i in 1..all.len() {
+            let .Some(c) = all.at_view(i) else { continue }
+            let code = c.get("code")?.as_str() ?? "?"
+            let format = NumberFormat.parse(code)
+            let shown = c.get("shown")?
+            let hash = Hash {}
+            for k in 0..numbers.len() {
+                let made = say(format.format_number(numbers[k], false))
+                hash.add(made)
+                if is_shown_wrong_in_rust(code, numbers[k]) { continue }
+                if shown.at_view(k) is .Some(wanted) { d.check("$code of ${numbers[k]}", made, wanted.as_str() ?? "?") }
+            }
+            if shown.as_str() is .Some(wanted) { d.check("a long code", hash.hex(), wanted) }
+            let days: [f64; 4] = [0.0, -0.5, 1.0, 40000.25]
+            for k in 0..4 {
+                if is_shown_wrong_in_rust(code, days[k]) { continue }
+                if c.get("mac")?.at_view(k) is .Some(wanted) {
+                    d.check("$code of ${days[k]} from 1904", say(format.format_number(days[k], true)), wanted.as_str() ?? "?")
+                }
+            }
+            d.check("$code of a text", say(format.format_text("é")), c.get("text")?.as_str() ?? "?")
+            let is = "[${format.is_date()},${format.is_percent()},${format.is_general()},${format.is_text()}]"
+            d.check("kind of $code", is, c.get("is")?.encode())
+        }
+        assert d.report() == ""
+    }
+}
+
+const RANDOM_PARTS: [str; 52] = [
+    "0", "#", "?", ".", ",", "%", "E+", "E-", "/", "1", "300", ";", "@", "General", "[h]", "[m]", "[s]", "[$$-409]", "[Red]", "[>1]",
+    "[<=-5]", "[", "]", "\"", "\"x\"", "\\", "_", "_)", "*", "* ", "y", "yyyy", "m", "mm", "mmmmm", "d", "dddd", "h", "hh", "s", "ss",
+    ".000", "AM/PM", "A/P", " ", "-", "(", ")", "é", "😀", "e", "b",
+]
+
+test "random number formats show the same as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/sheet_model/random_formats.json")?
+        let random = Random { state: 0x9e37_79b9_7f4a_7c15 }
+        let d = Differences {}
+        for i in 0..all.len() {
+            let hash = Hash {}
+            for _ in 0..200 {
+                let code = ""
+                for _ in 0..=random.below(9) {
+                    let part = random.below(53)
+                    code.push(if part == 52 { "g" } else { RANDOM_PARTS[part] })
+                }
+                let format = NumberFormat.parse(code)
+                for _ in 0..6 {
+                    let value = random.number()
+                    if value == 0.0 || value.abs() >= 0.1 { hash.add(say(format.format_number(value, random.below(8) == 0))) }
+                }
+                hash.add(say(format.format_text("x")))
+            }
+            let .Some(wanted) = all.at_view(i) else { continue }
+            d.check("round $i", hash.hex(), wanted.as_str() ?? "?")
+        }
+        assert d.report() == ""
+    }
+}
+
+test "plain numbers have the digits of Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/sheet_model/numbers.json")?
+        let random = Random { state: 77 }
+        let d = Differences {}
+        for i in 0..all.len() {
+            let .Some(c) = all.at_view(i) else { continue }
+            if c.as_str() is .Some(wanted) {
+                let hash = Hash {}
+                for _ in 0..2000 {
+                    let value = random.number()
+                    hash.add(general(value))
+                    hash.add(full_precision(value))
+                }
+                d.check("round $i", hash.hex(), wanted)
+                continue
+            }
+            let value = if i < 200 { random.number() } else { (c.at(0)?).as_f64() ?? 0.0 }
+            d.check("general $value", general(value), c.at(1)?.as_str() ?? "?")
+            d.check("full $value", full_precision(value), c.at(2)?.as_str() ?? "?")
+        }
+        assert d.report() == ""
+    }
+}
+
+fn say_input(input: Input) -> str {
+    match input {
+        .Empty => "\"empty\""
+        .Formula(text) => "[\"formula\",${std.json.encode(text)}]"
+        .Text(text) => "[\"text\",${std.json.encode(text)}]"
+        .Value { value, format } => {
+            let own = if format is .Some(f) { std.json.encode(f) } else { "null" }
+            match value {
+                .Number(v) => "[\"number\",${std.json.encode(v)},$own]"
+                .Bool(v) => "[\"bool\",$v,$own]"
+                .Error(e) => "[\"error\",\"${e.name()}\",$own]"
+                _ => "?"
+            }
+        }
+    }
+}
+
+const TYPED_BITS: [str; 27] = [
+    "1", "2", "12", "30", "2024", "1999", "99", "/", "-", ":", " ", ",", ".", "$$", "%", "(", ")", "e", "Jan", "may", "AM", "pm", "T", "Z", "+", "000",
+    "é",
+]
+
+test "typed texts are read as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/sheet_model/typed.json")?
+        let percent = NumberFormat.parse("0.0%")
+        let text = NumberFormat.parse("@")
+        let d = Differences {}
+        assert all.len() > 140
+        for i in 0..all.len() {
+            let .Some(c) = all.at_view(i) else { continue }
+            let raw = c.get("raw")?.as_str() ?? "?"
+            d.check(raw, say_input(parse_input(raw, false)), c.get("plain")?.encode())
+            d.check("$raw from 1904", say_input(parse_input(raw, true)), c.get("mac")?.encode())
+            d.check("$raw as a percentage", say_input(parse_typed(raw, percent, false)), c.get("percent")?.encode())
+            d.check("$raw as a text", say_input(parse_typed(raw, text, false)), c.get("text")?.encode())
+        }
+        let hashes = office_fixtures.json("interop/sheet_model/random_typed.json")?
+        let random = Random { state: 4711 }
+        for i in 0..hashes.len() {
+            let hash = Hash {}
+            for _ in 0..1000 {
+                let raw = ""
+                for _ in 0..=random.below(8) { raw.push(TYPED_BITS[random.below(27)]) }
+                hash.add(say_input(parse_input(raw, false)))
+            }
+            let .Some(wanted) = hashes.at_view(i) else { continue }
+            d.check("round $i", hash.hex(), wanted.as_str() ?? "?")
+        }
+        assert d.report() == ""
+    }
+}
+
+test "dates are split as in Rust" {
+    provide { std.sys.Host } {
+        let hashes = office_fixtures.json("interop/sheet_model/dates.json")?
+        let random = Random { state: 99 }
+        let d = Differences {}
+        for i in 0..hashes.len() {
+            let hash = Hash {}
+            for _ in 0..1000 {
+                let serial = (random.below(296_000_000_000).to_f64() - 1000.0) / 100_000.0
+                let mac = random.below(2) == 0
+                let decimals = random.below(10)
+                if date_parts(serial, mac, decimals) is .Some(p) {
+                    hash.add("${p.year} ${p.month} ${p.day} ${p.weekday} ${p.hour} ${p.minute} ${p.second} ${p.nanos}")
+                    hash.add("${serial_from_date(p.year, p.month, std.num.max(p.day, 1), mac).to_i64()}")
+                } else {
+                    hash.add("none")
+                }
+                hash.add(date_input(serial, mac) ?? "")
+            }
+            let .Some(wanted) = hashes.at_view(i) else { continue }
+            d.check("round $i", hash.hex(), wanted.as_str() ?? "?")
+        }
+        assert d.report() == ""
+    }
+}
+
+test "errors have the names of Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/sheet_model/errors.json")?
+        for i in 0..all.len() {
+            let .Some(c) = all.at_view(i) else { continue }
+            let made = if ErrorKind.parse(c.at(0)?.as_str() ?? "?") is .Some(e) { std.json.encode(e.name()) } else { "null" }
+            assert made == c.at(1)?.encode()
+        }
+    }
+}

@@ -1,0 +1,511 @@
+/// Changing the references in a formula, and leaving everything else as it was typed.
+///
+/// Each change comes in two forms. The one that ends in `_into` writes the new formula to a text that is used again for
+/// the next one, and says whether it did: false means that the formula stays as it is. That is how all formulas of a
+/// sheet are changed, see [[sheet_model.Rows.change_formulas]]. The other form gives the formula in either case.
+namespace sheet_formulas
+
+/// What stands where a reference was that has nothing to refer to.
+pub const LOST: str = "#REF!"
+
+/// Goes over a formula. `change` gets the references, names, tables and functions, and either writes something in their
+/// place and says so, or writes nothing. A formula that cannot be read stays as it is.
+fn each_token_into(mut out: str, formula: str, change: |mut str, Token| -> bool) -> bool {
+    out.clear()
+    if is_too_long(formula) { return false }
+    let (at, from) = (0u64, 0u64)
+    let is_changed = false
+    while at < formula.len() {
+        let token = (try next_token(formula, at)).ok() ?? {
+            out.clear()
+            return false
+        }
+        at = token.end.to_u64()
+        if !token.has_name() { continue }
+        out.push(formula[from..token.start.to_u64()])
+        from = token.start.to_u64()
+        if change(mut out, token) {
+            from = at
+            is_changed = true
+        }
+    }
+    if !is_changed {
+        out.clear()
+        return false
+    }
+    out.push(formula[from..formula.len()])
+    true
+}
+
+/// Whether the token is a reference, a name, a table or a function.
+@inline
+fn Token.has_name(t: Token) -> bool { t.tok is .Reference(_) | .Name | .Table | .Function }
+
+/// Whether `is_it` finds a token in a formula that can be read.
+fn has_token(formula: str, is_it: |Token| -> bool) -> bool {
+    if is_too_long(formula) { return false }
+    let at: u64 = 0
+    let is_found = false
+    while at < formula.len() {
+        let token = (try next_token(formula, at)).ok() ?? return false
+        at = token.end.to_u64()
+        if !is_found && is_it(token) { is_found = true }
+    }
+    is_found
+}
+
+/// The new formula, or the old one when nothing was written.
+fn changed_or_same(move new: str, is_changed: bool, formula: str) -> str { if is_changed { move new } else { formula.clone() } }
+
+/// The sheet of a token as it was typed, with its exclamation mark.
+fn push_prefix(mut out: str, formula: str, token: Token) { out.push(formula[token.start.to_u64()..token.body.to_u64()]) }
+
+/// Puts a reference in the place of a token, or marks it as lost, and keeps the sheet.
+fn put_reference(mut out: str, formula: str, token: Token, reference: Option<Reference>) {
+    push_prefix(mut out, formula, token)
+    match reference {
+        .Some(new) => new.push(mut out)
+        .None => out.push(LOST)
+    }
+}
+
+// Rows and columns that come and go
+
+/// Rows or columns that were added or removed.
+@derive(Copy, Eq, Show)
+pub struct Shift {
+    /// Whether columns moved instead of rows.
+    pub columns: bool = false
+    /// The first row or column that was added or removed.
+    pub at: u32
+    pub count: u32
+    pub delete: bool = false
+}
+
+@inline
+fn Shift.limit(s: Shift) -> u32 { if s.columns { sheet_model.MAX_COLS } else { sheet_model.MAX_ROWS } }
+
+/// Where a single row or column went, or none when it is gone.
+pub fn Shift.position(s: Shift, index: u32) -> Option<u32> {
+    if index < s.at { return .Some(index) }
+    if s.delete { return if index - s.at >= s.count { .Some(index - s.count) } else { .None } }
+    let new = index.to_u64() + s.count.to_u64()
+    if new < s.limit().to_u64() { .Some(new.to_u32()) } else { .None }
+}
+
+/// Where the row or column that is now at `index` was before.
+pub fn Shift.origin(s: Shift, index: u32) -> u32 {
+    if index < s.at { return index }
+    if s.delete { return std.num.min(index.to_u64() + s.count.to_u64(), s.limit().to_u64() - 1).to_u32() }
+    if index > s.count { index - s.count } else { 0 }
+}
+
+/// The first and last row or column of an area.
+@derive(Copy, Eq, Show)
+pub struct Span { pub first: u32, pub last: u32 }
+
+/// Where a span went, or none when all of it is gone.
+pub fn Shift.span(s: Shift, span: Span) -> Option<Span> {
+    let (first, last) = (span.first, span.last)
+    if first == 0 && last == s.limit() - 1 { return .Some(span) }
+    if !s.delete {
+        let new = s.position(first) ?? return .None
+        return .Some(Span { first: new, last: s.position(last) ?? s.limit() - 1 })
+    }
+    let end = std.num.min(s.at.to_u64() + s.count.to_u64(), std.u32.MAX.to_u64()).to_u32()
+    let new_first = if first < s.at { first } else { std.num.max(first, end) - s.count }
+    let new_last = last
+    if last >= s.at {
+        if last < end {
+            if s.at == 0 { return .None }
+            new_last = s.at - 1
+        } else {
+            new_last = last - s.count
+        }
+    }
+    if new_first <= new_last { .Some(Span { first: new_first, last: new_last }) } else { .None }
+}
+
+/// Where an area went.
+pub fn Shift.area(s: Shift, area: sheet_model.Area) -> Option<sheet_model.Area> {
+    let new = area
+    if s.columns {
+        let span = s.span(Span { first: area.left, last: area.right }) ?? return .None
+        new.left = span.first
+        new.right = span.last
+    } else {
+        let span = s.span(Span { first: area.top, last: area.bottom }) ?? return .None
+        new.top = span.first
+        new.bottom = span.last
+    }
+    .Some(new)
+}
+
+@inline
+fn Shift.of(s: Shift, c: Corner) -> Option<u32> { if s.columns { c.col } else { c.row } }
+
+@inline
+fn Shift.with(s: Shift, c: Corner, value: u32) -> Corner {
+    let new = c
+    if s.columns { new.col = .Some(value) } else { new.row = .Some(value) }
+    new
+}
+
+fn Shift.reference(s: Shift, r: Reference) -> Option<Reference> {
+    // Whole columns do not notice rows moving, and the other way around.
+    let first = s.of(r.first) ?? return .Some(r)
+    let last_corner = r.last ?? {
+        let new = s.position(first) ?? return .None
+        return .Some(Reference { first: s.with(r.first, new) })
+    }
+    let last = s.of(last_corner) ?? return .None
+    let is_down = first <= last
+    let span = s.span(if is_down { Span { first, last } } else { Span { first: last, last: first } }) ?? return .None
+    .Some(Reference {
+        first: s.with(r.first, if is_down { span.first } else { span.last })
+        last: .Some(s.with(last_corner, if is_down { span.last } else { span.first }))
+    })
+}
+
+/// How far relative references go.
+@derive(Copy)
+struct Move {
+    rows: i64
+    cols: i64
+    /// Whether references that leave the sheet come back on the other side.
+    wraps: bool
+}
+
+fn Move.index(m: Move, index: u32, by: i64, limit: u32) -> Option<u32> {
+    let next = index.to_i64().saturating_add(by)
+    if m.wraps { next = next.rem_floor(limit.to_i64()) }
+    if next >= 0 && next < limit.to_i64() { .Some(next.to_u32()) } else { .None }
+}
+
+fn Move.corner(m: Move, c: Corner) -> Option<Corner> {
+    let new = c
+    if c.row is .Some(row) && !c.row_fixed { new.row = .Some(m.index(row, m.rows, sheet_model.MAX_ROWS) ?? return .None) }
+    if c.col is .Some(col) && !c.col_fixed { new.col = .Some(m.index(col, m.cols, sheet_model.MAX_COLS) ?? return .None) }
+    .Some(new)
+}
+
+fn Move.reference(m: Move, r: Reference) -> Option<Reference> {
+    let new = Reference { first: m.corner(r.first) ?? return .None }
+    if r.last is .Some(last) { new.last = .Some(m.corner(last) ?? return .None) }
+    .Some(new)
+}
+
+fn move_relative_into(mut out: str, formula: str, by: Move) -> bool {
+    each_token_into(mut out, formula) {
+        mut out, token => {
+            let is_moved = token.tok is .Reference(_)
+            if token.tok is .Reference(reference) { put_reference(mut out, formula, token, by.reference(reference)) }
+            is_moved
+        }
+    }
+}
+
+/// Moves relative references, as when a formula is copied to another cell.
+pub fn copy_shift_into(mut out: str, formula: str, rows: i64, cols: i64) -> bool {
+    move_relative_into(mut out, formula, Move { rows, cols, wraps: false })
+}
+
+/// Moves relative references, as when a formula is copied to another cell.
+pub fn copy_shift(formula: str, rows: i64, cols: i64) -> str {
+    let out = ""
+    let is_changed = copy_shift_into(mut out, formula, rows, cols)
+    changed_or_same(move out, is_changed, formula)
+}
+
+/// Like [[copy_shift_into]], but references that leave the sheet come back on the other side, as the ones in defined names
+/// do.
+pub fn wrapping_shift_into(mut out: str, formula: str, rows: i64, cols: i64) -> bool {
+    move_relative_into(mut out, formula, Move { rows, cols, wraps: true })
+}
+
+/// Like [[copy_shift]], but references that leave the sheet come back on the other side.
+pub fn wrapping_shift(formula: str, rows: i64, cols: i64) -> str {
+    let out = ""
+    let is_changed = wrapping_shift_into(mut out, formula, rows, cols)
+    changed_or_same(move out, is_changed, formula)
+}
+
+/// Follows rows or columns that were added to or removed from `sheet`. `own_sheet` says whether references without a sheet
+/// name are to that sheet.
+pub fn structure_shift_into(mut out: str, formula: str, sheet: str, own_sheet: bool, shift: Shift) -> bool {
+    out.clear()
+    // Most formulas are before the change, and need no closer look.
+    if !shift.columns && !has_number_after(formula, shift.at) { return false }
+    each_token_into(mut out, formula) {
+        mut out, token => {
+            let is_affected = if token.body == token.start { own_sheet } else { token.is_on(formula, sheet) }
+            let is_moved = is_affected && token.tok is .Reference(_)
+            if is_moved && token.tok is .Reference(reference) { put_reference(mut out, formula, token, shift.reference(reference)) }
+            is_moved
+        }
+    }
+}
+
+/// Follows rows or columns that were added to or removed from `sheet`.
+pub fn structure_shift(formula: str, sheet: str, own_sheet: bool, shift: Shift) -> str {
+    let out = ""
+    let is_changed = structure_shift_into(mut out, formula, sheet, own_sheet, shift)
+    changed_or_same(move out, is_changed, formula)
+}
+
+fn has_number_after(formula: str, at: u32) -> bool {
+    let b: [u8] = formula
+    let n: u64 = 0
+    let is_large = false
+    for i in 0..b.len() {
+        if is_digit(b[i]) {
+            n = n * 10 + (b[i] - '0').to_u64()
+            // No row has this number.
+            if n > std.u32.MAX.to_u64() {
+                is_large = true
+                n = 0
+            }
+            continue
+        }
+        if n > at.to_u64() && !is_large { return true }
+        n = 0
+        is_large = false
+    }
+    n > at.to_u64() && !is_large
+}
+
+fn count_lost(formula: str) -> u64 {
+    let (count, from) = (0u64, 0u64)
+    loop {
+        from = (formula.find_from(LOST, from) catch { NotFound { .. } => return count }) + LOST.len()
+        count += 1
+    }
+}
+
+/// Follows deleted rows or columns in a formula that is written for the first cell of an area, such as the one of a rule.
+/// `row` and `col` are that cell, and `new` is the area afterwards. When the cell goes, the formula counts from the new
+/// first cell, and what it says about neighbors stays true: `A2<>A1` is still about the row above.
+pub fn anchored_shift(formula: str, sheet: str, shift: Shift, row: u32, col: u32, new: sheet_model.Area) -> str {
+    let lost = count_lost(formula)
+    let first = anchored_at(formula, sheet, shift, Anchor { row, col }, Anchor { row: new.top, col: new.left }, new)
+    if count_lost(first) <= lost { return first }
+    // The last cell helps when the formula reads deleted cells next to the first one.
+    let last = anchored_at(formula, sheet, shift, Anchor { row, col }, Anchor { row: new.bottom, col: new.right }, new)
+    if count_lost(last) <= lost { last } else { first }
+}
+
+@derive(Copy)
+struct Anchor { row: u32, col: u32 }
+
+/// The formula as it is in the cell at `at`, told for the first cell of `new` again.
+fn anchored_at(formula: str, sheet: str, shift: Shift, old: Anchor, at: Anchor, new: sheet_model.Area) -> str {
+    let row = if shift.columns { at.row } else { shift.origin(at.row) }
+    let col = if shift.columns { shift.origin(at.col) } else { at.col }
+    let there = wrapping_shift(formula, distance(row, old.row), distance(col, old.col))
+    let moved = structure_shift(there, sheet, true, shift)
+    wrapping_shift(moved, distance(new.top, at.row), distance(new.left, at.col))
+}
+
+fn distance(a: u32, b: u32) -> i64 { a.to_i64() - b.to_i64() }
+
+/// Whether a formula has a reference that depends on the cell it is used in.
+pub fn has_relative(formula: str) -> bool {
+    has_token(formula) {
+        token => {
+            let is_loose = false
+            if token.tok is .Reference(r) { is_loose = r.first.is_loose() || (r.last ?? r.first).is_loose() }
+            is_loose
+        }
+    }
+}
+
+fn Corner.is_loose(c: Corner) -> bool { (c.row.is_some() && !c.row_fixed) || (c.col.is_some() && !c.col_fixed) }
+
+/// Whether a formula uses a defined name or a table.
+pub fn uses_name(formula: str, name: str) -> bool {
+    has_token(formula) { token => token.tok is .Name | .Table && same_name(token.name(formula), name) }
+}
+
+/// Whether a formula has a table reference without the name of the table, which only works inside one.
+pub fn needs_table(formula: str) -> bool { has_token(formula) { token => token.tok is .Table && token.name(formula).is_empty() } }
+
+// Sheets
+
+/// A sheet name as it is written before an exclamation mark.
+pub fn quote_sheet(name: str) -> str {
+    let out = ""
+    push_sheet(mut out, name)
+    out
+}
+
+fn push_sheet(mut out: str, name: str) {
+    if is_plain_sheet(name) {
+        out.push(name)
+        return
+    }
+    out.push("'")
+    let from: u64 = 0
+    for i in 0..name.len() {
+        if name.byte(i) != '\'' { continue }
+        out.push(name[from..i + 1])
+        from = i
+    }
+    out.push(name[from..name.len()])
+    out.push("'")
+}
+
+fn is_plain_sheet(name: str) -> bool {
+    if name.is_empty() || is_digit(name.byte(0)) || name.byte(0) == '.' || is_r1c1(name) { return false }
+    for c in name.chars() {
+        if c != '_' && c != '.' && !std.text.is_alphanumeric(std.text.Char(c)) { return false }
+    }
+    if name.len() > MAX_FORMULA_CHARS * 4 { return false }
+    let only = (try next_token(name, 0)).ok() ?? return true
+    only.end.to_u64() != name.len() || only.tok is .Name
+}
+
+/// Names like R1C1 are references in Excel's other notation and need quotes.
+fn is_r1c1(name: str) -> bool {
+    let b: [u8] = name
+    let at: u64 = 0
+    if sheet_model.ascii_lower(byte_at(b, 0)) == 'r' {
+        at = 1
+        while is_digit(byte_at(b, at)) { at += 1 }
+        if at == b.len() { return true }
+    }
+    if sheet_model.ascii_lower(byte_at(b, at)) != 'c' { return false }
+    at += 1
+    while is_digit(byte_at(b, at)) { at += 1 }
+    at == b.len()
+}
+
+/// Follows a sheet to its new name, or marks references to it as lost when `new` is missing. References across sheets need
+/// the order of the sheets then, see [[delete_sheet]].
+pub fn rename_sheet_into(mut out: str, formula: str, old: str, new: Option<str>) -> bool {
+    each_token_into(mut out, formula) {
+        mut out, token => {
+            let is_changed = false
+            if token.tok is .Reference(_) | .Name {
+                if token.prefix(formula) is .Some(prefix) { is_changed = put_renamed(mut out, formula, token, prefix, old, new) }
+            }
+            is_changed
+        }
+    }
+}
+
+/// Follows a sheet to its new name, or marks references to it as lost when `new` is missing.
+pub fn rename_sheet(formula: str, old: str, new: Option<str>) -> str {
+    let out = ""
+    let is_changed = rename_sheet_into(mut out, formula, old, new)
+    changed_or_same(move out, is_changed, formula)
+}
+
+fn put_renamed(mut out: str, formula: str, token: Token, prefix: SheetPrefix, old: str, new: Option<str>) -> bool {
+    if prefix.external { return false }
+    let .Some(new_name) = new else {
+        if !prefix.is_sheet(old) { return false }
+        out.push(LOST)
+        return true
+    }
+    let is_first = same_name(prefix.name, old)
+    match prefix.last {
+        .None => {
+            if !is_first { return false }
+            push_sheet(mut out, new_name)
+        }
+        .Some(last) => {
+            let is_last = same_name(last, old)
+            if !is_first && !is_last { return false }
+            push_sheets(mut out, if is_first { new_name } else { prefix.name }, if is_last { new_name } else { last })
+        }
+    }
+    push_rest(mut out, formula, token)
+    true
+}
+
+fn push_sheets(mut out: str, first: str, last: str) {
+    let both = first.clone()
+    both.push(":")
+    both.push(last)
+    push_sheet(mut out, both)
+}
+
+/// The exclamation mark and the reference or name after it.
+fn push_rest(mut out: str, formula: str, token: Token) {
+    out.push("!")
+    if token.tok is .Reference(reference) { reference.push(mut out) } else { out.push(token.name(formula)) }
+}
+
+/// Takes a sheet out of a formula. `order` has the names of all sheets as they were. References to the sheet are lost, and
+/// those that run from or to it go on with the next sheet.
+pub fn delete_sheet_into(mut out: str, formula: str, sheet: str, order: [str]) -> bool {
+    let gone = name_at(sheet, order)
+    each_token_into(mut out, formula) {
+        mut out, token => {
+            let is_changed = false
+            if token.tok is .Reference(_) | .Name {
+                if token.prefix(formula) is .Some(prefix) {
+                    is_changed = put_without(mut out, formula, token, prefix, gone, order) || put_renamed(mut out, formula, token, prefix, sheet, .None)
+                }
+            }
+            is_changed
+        }
+    }
+}
+
+/// Takes a sheet out of a formula. `order` has the names of all sheets as they were.
+pub fn delete_sheet(formula: str, sheet: str, order: [str]) -> str {
+    let out = ""
+    let is_changed = delete_sheet_into(mut out, formula, sheet, order)
+    changed_or_same(move out, is_changed, formula)
+}
+
+/// Makes a reference across sheets shorter when it starts or ends with the one that is gone.
+fn put_without(mut out: str, formula: str, token: Token, prefix: SheetPrefix, place: Option<u64>, order: [str]) -> bool {
+    let sheets = sheets_across(prefix, order) ?? return false
+    let gone = place ?? return false
+    let (first, last) = (sheets.first, sheets.last)
+    if first != gone && last != gone { return false }
+    if first == last {
+        out.push(LOST)
+        return true
+    }
+    if first == gone { first = step_to(first, last) } else { last = step_to(last, first) }
+    if first == last { push_sheet(mut out, order[first]) } else { push_sheets(mut out, order[first], order[last]) }
+    push_rest(mut out, formula, token)
+    true
+}
+
+fn step_to(from: u64, to: u64) -> u64 { if from < to { from + 1 } else { from - 1 } }
+
+fn name_at(sheet: str, order: [str]) -> Option<u64> {
+    for i in 0..order.len() {
+        if same_name(order[i], sheet) { return .Some(i) }
+    }
+    .None
+}
+
+/// The places of the first and last sheet of a reference across sheets.
+@derive(Copy)
+struct Across { first: u64, last: u64 }
+
+fn sheets_across(prefix: SheetPrefix, order: [str]) -> Option<Across> {
+    if prefix.external { return .None }
+    let last = prefix.last ?? return .None
+    .Some(Across { first: name_at(prefix.name, order) ?? return .None, last: name_at(last, order) ?? return .None })
+}
+
+/// Whether a formula has a reference across sheets that includes the one at `place`.
+pub fn runs_across(formula: str, place: u64, order: [str]) -> bool {
+    has_token(formula) {
+        token => {
+            let is_in = false
+            if token.tok is .Reference(_) | .Name && token.prefix(formula) is .Some(prefix) {
+                if sheets_across(prefix, order) is .Some(s) {
+                    is_in = place >= std.num.min(s.first, s.last) && place <= std.num.max(s.first, s.last)
+                }
+            }
+            is_in
+        }
+    }
+}

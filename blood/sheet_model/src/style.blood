@@ -1,0 +1,239 @@
+/// How cells look.
+namespace sheet_model
+
+
+@derive(Eq, Show)
+pub struct Font {
+    pub name: str = "Calibri"
+    /// Points.
+    pub size: f64 = 11.0
+    pub bold: bool = false
+    pub italic: bool = false
+    pub underline: bool = false
+    pub strike: bool = false
+    /// Above zero for superscript, below for subscript.
+    pub script: i8 = 0
+    pub color: Option<drawing.Color> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct GradientStop { pub at: f64, pub color: drawing.Color }
+
+@derive(Eq, Show)
+pub enum CellFill {
+    Solid(drawing.Color)
+    /// Degrees clockwise from left to right, then colors with their place from 0 to 1.
+    Gradient { degrees: f64, stops: Vec<GradientStop> }
+}
+
+/// One color that stands for the fill.
+pub fn CellFill.color(fill: CellFill) -> Option<drawing.Color> {
+    match fill {
+        .Solid(color) => .Some(color)
+        .Gradient { stops, .. } => if stops.is_empty() { .None } else { .Some(stops[0].color) }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineStyle {
+    Hair
+    Dotted
+    Dashed
+    DashDot
+    DashDotDot
+    Thin
+    Medium
+    MediumDashed
+    MediumDashDot
+    MediumDashDotDot
+    SlantDashDot
+    Double
+    Thick
+}
+
+const LINE_STYLES: [LineStyle; 13] = [
+    .Hair, .Dotted, .Dashed, .DashDot, .DashDotDot, .Thin, .Medium, .MediumDashed, .MediumDashDot,
+    .MediumDashDotDot, .SlantDashDot, .Double, .Thick,
+]
+
+/// The name in a file, such as `mediumDashDot`.
+pub fn LineStyle.name(style: LineStyle) -> str {
+    match style {
+        .Hair => "hair"
+        .Dotted => "dotted"
+        .Dashed => "dashed"
+        .DashDot => "dashDot"
+        .DashDotDot => "dashDotDot"
+        .Thin => "thin"
+        .Medium => "medium"
+        .MediumDashed => "mediumDashed"
+        .MediumDashDot => "mediumDashDot"
+        .MediumDashDotDot => "mediumDashDotDot"
+        .SlantDashDot => "slantDashDot"
+        .Double => "double"
+        .Thick => "thick"
+    }
+}
+
+pub fn LineStyle.parse(name: str) -> Option<LineStyle> {
+    for style in LINE_STYLES {
+        if style.name() == name { return .Some(style) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct Edge { pub style: LineStyle, pub color: drawing.Color }
+
+@derive(Copy, Eq, Show)
+pub struct Borders {
+    pub left: Option<Edge> = .None
+    pub right: Option<Edge> = .None
+    pub top: Option<Edge> = .None
+    pub bottom: Option<Edge> = .None
+    pub diagonal_up: Option<Edge> = .None
+    pub diagonal_down: Option<Edge> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum HAlign {
+    /// Text to the left, numbers to the right, errors and true/false in the middle.
+    General
+    Left
+    Center
+    Right
+    Fill
+    Justify
+    CenterAcross
+}
+
+@derive(Copy, Eq, Show)
+pub enum VAlign { Top, Center, Bottom }
+
+@derive(Copy, Eq, Show)
+pub struct Alignment {
+    pub horizontal: HAlign = .General
+    pub vertical: VAlign = .Bottom
+    pub wrap: bool = false
+    pub shrink: bool = false
+    pub indent: u8 = 0
+    /// Degrees counterclockwise from -90 to 90, or 255 for letters stacked on each other.
+    pub rotation: i16 = 0
+}
+
+@derive(Eq, Show)
+pub struct Style {
+    pub font: Font = Font {}
+    pub fill: Option<CellFill> = .None
+    pub borders: Borders = Borders {}
+    pub align: Alignment = Alignment {}
+    pub number_format: str = "General"
+    /// Whether the cell can be changed on a protected sheet.
+    pub unlocked: bool = false
+    /// Whether a protected sheet keeps the formula to itself.
+    pub hides_formula: bool = false
+    /// The cell style that it started from, unless that is the usual one.
+    pub cell_style: Option<str> = .None
+}
+
+/// Which parts of a cell a cell style decides about.
+@derive(Copy, Eq, Show)
+pub struct StyleParts {
+    pub number: bool = false
+    pub font: bool = false
+    pub fill: bool = false
+    pub border: bool = false
+    pub alignment: bool = false
+}
+
+/// A cell style that people choose by its name.
+@derive(Eq, Show)
+pub struct NamedStyle {
+    pub name: str = ""
+    pub style: Style = Style {}
+    pub has: StyleParts = StyleParts {}
+}
+
+/// A style that decides about everything.
+pub fn NamedStyle.whole(name: str, move style: Style) -> NamedStyle {
+    NamedStyle {
+        name: name.clone()
+        style: style
+        has: StyleParts { number: true, font: true, fill: true, border: true, alignment: true }
+    }
+}
+
+/// The parts of a style that a conditional format or table style changes.
+@derive(Eq, Show)
+pub struct StyleChange {
+    pub bold: Option<bool> = .None
+    pub italic: Option<bool> = .None
+    pub underline: Option<bool> = .None
+    pub strike: Option<bool> = .None
+    pub color: Option<drawing.Color> = .None
+    pub fill: Option<CellFill> = .None
+    pub borders: Borders = Borders {}
+    pub number_format: Option<str> = .None
+}
+
+pub fn StyleChange.apply(change: StyleChange, mut style: Style) {
+    if change.bold is .Some(on) { style.font.bold = on }
+    if change.italic is .Some(on) { style.font.italic = on }
+    if change.underline is .Some(on) { style.font.underline = on }
+    if change.strike is .Some(on) { style.font.strike = on }
+    if change.color.is_some() { style.font.color = change.color }
+    if change.fill.is_some() { style.fill = change.fill.clone() }
+    if change.number_format is .Some(format) { style.number_format = format.clone() }
+    if change.borders.left.is_some() { style.borders.left = change.borders.left }
+    if change.borders.right.is_some() { style.borders.right = change.borders.right }
+    if change.borders.top.is_some() { style.borders.top = change.borders.top }
+    if change.borders.bottom.is_some() { style.borders.bottom = change.borders.bottom }
+}
+
+/// The colors of a workbook, which cells and drawings can name by their number.
+@derive(Eq, Show)
+pub struct Theme {
+    /// In the order Excel's theme numbers use: light 1, dark 1, light 2, dark 2, accents, links.
+    pub colors: [drawing.Color; 12]
+    pub major_font: str
+    pub minor_font: str
+}
+
+pub fn Theme.usual() -> Theme {
+    Theme {
+        colors: [
+            drawing.Color.rgb(255, 255, 255)
+            drawing.Color.rgb(0, 0, 0)
+            drawing.Color.rgb(0xEE, 0xEC, 0xE1)
+            drawing.Color.rgb(0x1F, 0x49, 0x7D)
+            drawing.Color.rgb(0x4F, 0x81, 0xBD)
+            drawing.Color.rgb(0xC0, 0x50, 0x4D)
+            drawing.Color.rgb(0x9B, 0xBB, 0x59)
+            drawing.Color.rgb(0x80, 0x64, 0xA2)
+            drawing.Color.rgb(0x4B, 0xAC, 0xC6)
+            drawing.Color.rgb(0xF7, 0x96, 0x46)
+            drawing.Color.rgb(0, 0, 0xFF)
+            drawing.Color.rgb(0x80, 0, 0x80)
+        ]
+        major_font: "Calibri Light"
+        minor_font: "Calibri"
+    }
+}
+
+/// The color with a number in Excel's fixed list.
+pub fn indexed_color(index: u64) -> Option<drawing.Color> {
+    if index > 63 { return .None }
+    let c = INDEXED[index]
+    .Some(drawing.Color.rgb((c >> 16).to_u8(), (c >> 8 & 0xff).to_u8(), (c & 0xff).to_u8()))
+}
+
+const INDEXED: [u32; 64] = [
+    0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF,
+    0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF,
+    0x800000, 0x008000, 0x000080, 0x808000, 0x800080, 0x008080, 0xC0C0C0, 0x808080,
+    0x9999FF, 0x993366, 0xFFFFCC, 0xCCFFFF, 0x660066, 0xFF8080, 0x0066CC, 0xCCCCFF,
+    0x000080, 0xFF00FF, 0xFFFF00, 0x00FFFF, 0x800080, 0x800000, 0x008080, 0x0000FF,
+    0x00CCFF, 0xCCFFFF, 0xCCFFCC, 0xFFFF99, 0x99CCFF, 0xFF99CC, 0xCC99FF, 0xFFCC99,
+    0x3366FF, 0x33CCCC, 0x99CC00, 0xFFCC00, 0xFF9900, 0xFF6600, 0x666699, 0x969696,
+    0x003366, 0x339966, 0x003300, 0x333300, 0x993300, 0x993366, 0x333399, 0x333333,
+]

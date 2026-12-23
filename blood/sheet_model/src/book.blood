@@ -1,0 +1,99 @@
+/// A workbook: its sheets and what they share.
+namespace sheet_model
+
+@derive(Eq, Show)
+pub struct DefinedName {
+    pub name: str = ""
+    /// The sheet the name belongs to, or none for the whole workbook.
+    pub sheet: Option<u32> = .None
+    pub formula: str = ""
+    pub hidden: bool = false
+    pub comment: str = ""
+}
+
+pub struct Workbook {
+    pub kind: FileKind = .Xlsx
+    pub date1904: bool = false
+    pub sheets: Vec<Sheet> = []
+    /// The sheet shown when the file opens.
+    pub active: u32 = 0
+    /// The name of the workbook's own module in its macros.
+    pub code_name: Option<str> = .None
+    /// Never empty. The first one is the default.
+    pub styles: Vec<Style> = []
+    /// The cell styles of the workbook, which only macros ask for.
+    pub named_styles: Vec<NamedStyle> = []
+    pub names: Vec<DefinedName> = []
+    /// The data of the pivot tables.
+    pub pivot_caches: Vec<PivotCache> = []
+    pub lock: WorkbookLock = WorkbookLock {}
+    pub properties: Properties = Properties {}
+    pub theme: Theme = Theme.usual()
+    /// What was not read, in plain words.
+    pub notes: Vec<str> = []
+}
+
+pub fn Workbook.new(kind: FileKind) -> Workbook { Workbook { kind: kind, styles: [Style {}], theme: Theme.usual() } }
+
+/// Finds a sheet by its name, also in another case.
+pub fn Workbook.sheet_index(b: Workbook, name: str) -> Option<u32> {
+    for i in 0..b.sheets.len() {
+        if b.sheets[i].name == name { return .Some(i.to_u32()) }
+    }
+    let wanted = std.text.lower(name)
+    for i in 0..b.sheets.len() {
+        if std.text.lower(b.sheets[i].name) == wanted { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// The style with this number, or the default one.
+pub fn Workbook.style(b: Workbook, index: u32) -> view Style {
+    let at = index.to_u64()
+    b.styles[if at < b.styles.len() { at } else { 0 }]
+}
+
+/// A cell's value as the sheet shows it.
+pub fn Workbook.shown(b: Workbook, sheet: Sheet, cell: Cell, mut formats: FormatCache) -> Formatted {
+    if sheet.rows.extra(cell) is .Some(extra) {
+        if extra.shown is .Some(text) { return Formatted { text: text.clone() } }
+    }
+    match cell.kind {
+        .Empty => Formatted {}
+        .Bool => Formatted { text: bool_text(cell.bool() ?? false) }
+        .Error => Formatted { text: (cell.error() ?? ErrorKind.Value).name() }
+        .Number => {
+            let at = formats.place(b.style(cell.style).number_format)
+            formats.formats[at].format_number(cell.number() ?? 0.0, b.date1904)
+        }
+        .Text => {
+            let at = formats.place(b.style(cell.style).number_format)
+            let text = sheet.rows.text(cell).to_owned()
+            if !formats.formats[at].changes_text() { return Formatted { text: text } }
+            formats.formats[at].format_text(text)
+        }
+    }
+}
+
+/// What a person would type to get the cell's content.
+pub fn Workbook.input(b: Workbook, sheet: Sheet, cell: Cell, mut formats: FormatCache) -> str {
+    if sheet.rows.formula(cell) is .Some(formula) { return "=$formula" }
+    match cell.kind {
+        .Empty => ""
+        .Bool => bool_text(cell.bool() ?? false)
+        .Error => (cell.error() ?? ErrorKind.Value).name()
+        .Number => {
+            let number = cell.number() ?? 0.0
+            let at = formats.place(b.style(cell.style).number_format)
+            formatted_input(number, formats.formats[at], b.date1904) ?? full_precision(number)
+        }
+        .Text => {
+            let text = sheet.rows.text(cell).to_owned()
+            let at = formats.place(b.style(cell.style).number_format)
+            if parse_typed(text, formats.formats[at], b.date1904) is .Text(typed) {
+                if typed == text { return text }
+            }
+            "'$text"
+        }
+    }
+}

@@ -1,0 +1,586 @@
+/// Counting, averages, spread, rank and common distributions.
+namespace sheet_formulas
+
+fn Calc.stats_scalar(mut c: Calc, fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    match fun {
+        .Standardize => {
+            let x = to_number(v[0])?
+            let middle = to_number(v[1])?
+            let deviation = to_number(v[2])?
+            if deviation <= 0.0 { fail .Error(.Num) }
+            number((x - middle) / deviation)
+        }
+        .NormDist | .Normdist => {
+            let x = to_number(v[0])?
+            let middle = to_number(v[1])?
+            let deviation = to_number(v[2])?
+            if deviation <= 0.0 { fail .Error(.Num) }
+            let z = (x - middle) / deviation
+            number(if to_bool(v[3])? { normal_below(z) } else { normal_density(z) / deviation })
+        }
+        .NormSDist => {
+            let x = to_number(v[0])?
+            number(if to_bool(v[1])? { normal_below(x) } else { normal_density(x) })
+        }
+        .Normsdist => number(normal_below(to_number(v[0])?))
+        .NormInv | .Norminv => {
+            let deviation = to_number(v[2])?
+            if deviation <= 0.0 { fail .Error(.Num) }
+            let middle = to_number(v[1])?
+            number(middle + deviation * normal_quantile(to_number(v[0])?)?)
+        }
+        .NormSInv | .Normsinv => number(normal_quantile(to_number(v[0])?)?)
+        .ConfidenceNorm | .Confidence => {
+            let alpha = to_number(v[0])?
+            let deviation = to_number(v[1])?
+            let size = to_number(v[2])?
+            if deviation <= 0.0 || size < 1.0 { fail .Error(.Num) }
+            number(normal_quantile(1.0 - alpha / 2.0)? * deviation / std.f64.sqrt(std.f64.trunc(size)))
+        }
+        .ExponDist => {
+            let x = to_number(v[0])?
+            let rate = to_number(v[1])?
+            if x < 0.0 || rate <= 0.0 { fail .Error(.Num) }
+            let below = std.f64.exp(-rate * x)
+            number(if to_bool(v[2])? { 1.0 - below } else { rate * below })
+        }
+        .PoissonDist => {
+            let k = whole_at(v, 0, 0.0)?
+            let average = to_number(v[1])?
+            if k < 0 || average < 0.0 || k > 100_000 { fail .Error(.Num) }
+            if !to_bool(v[2])? { return number(poisson(k, average)) }
+            c.spend(k.to_u64() / STEPS)?
+            let total = 0.0
+            for i in 0..=k { total += poisson(i, average) }
+            number(total)
+        }
+        _ => {
+            let k = whole_at(v, 0, 0.0)?
+            let n = whole_at(v, 1, 0.0)?
+            let p = to_number(v[2])?
+            if k < 0 || k > n || !(p >= 0.0 && p <= 1.0) || n > 100_000 { fail .Error(.Num) }
+            if !to_bool(v[3])? { return number(binomial(k, n, p)) }
+            c.spend(k.to_u64() / STEPS)?
+            let total = 0.0
+            for i in 0..=k { total += binomial(i, n, p) }
+            number(total)
+        }
+    }
+}
+
+fn poisson(k: i64, average: f64) -> f64 {
+    let log = if average == 0.0 && k == 0 { 0.0 } else { k.to_f64() * std.f64.ln(average) }
+    std.f64.exp(log - average - log_factorial(k))
+}
+
+fn binomial(k: i64, n: i64, p: f64) -> f64 {
+    let ways = log_factorial(n) - log_factorial(k) - log_factorial(n - k)
+    std.f64.exp(ways + log_power(k, p) + log_power(n - k, 1.0 - p))
+}
+
+fn log_power(count: i64, p: f64) -> f64 { if count == 0 { 0.0 } else { count.to_f64() * std.f64.ln(p) } }
+
+fn log_factorial(n: i64) -> f64 {
+    if n < 20 {
+        let product = 1.0
+        for i in 1..=n { product *= i.to_f64() }
+        return std.f64.ln(product)
+    }
+    // The series of Stirling is exact to the last digit from here on.
+    let x = n.to_f64() + 1.0
+    let r = 1.0 / (x * x)
+    (x - 0.5) * std.f64.ln(x) - x + 0.5 * std.f64.ln(2.0 * std.f64.PI) + (1.0 / 12.0 - r * (1.0 / 360.0 - r * (1.0 / 1260.0 - r / 1680.0))) / x
+}
+
+fn normal_density(x: f64) -> f64 { std.f64.exp(-x * x / 2.0) / std.f64.sqrt(2.0 * std.f64.PI) }
+
+/// The share of a normal distribution below `x`.
+fn normal_below(x: f64) -> f64 {
+    let size = x.abs()
+    let above = 0.0
+    if size < 3.0 {
+        // The series of Marsaglia around zero.
+        let term = size
+        let total = size
+        let i: f64 = 1.0
+        while term.abs() > 1e-17 {
+            i += 2.0
+            term *= size * size / i
+            total += term
+        }
+        above = 0.5 - total * normal_density(size)
+    } else {
+        // A continued fraction for the tail.
+        let fraction = size
+        let i: f64 = 120.0
+        while i > 0.0 {
+            fraction = size + i / fraction
+            i -= 1.0
+        }
+        above = normal_density(size) / fraction
+    }
+    if x > 0.0 { 1.0 - above } else { above }
+}
+
+fn normal_quantile(p: f64) -> f64 fails { Stop } {
+    if p <= 0.0 || p >= 1.0 { fail .Error(.Num) }
+    if p == 0.5 { return 0.0 }
+    // A rough start, then the method of Newton on the exact distribution.
+    let tail = std.f64.min(p, 1.0 - p)
+    let t = std.f64.sqrt(-2.0 * std.f64.ln(tail))
+    let x = t - (2.515517 + 0.802853 * t + 0.010328 * t * t) / (1.0 + 1.432788 * t + 0.189269 * t * t + 0.001308 * t * t * t)
+    x = -x
+    for _ in 0..20 {
+        let step = (normal_below(x) - tail) / normal_density(x)
+        // The correction of Halley keeps the far tail from going too far.
+        step = step / (1.0 + x * step / 2.0)
+        x -= step
+        if step.abs() < 1e-15 * x.abs() { break }
+    }
+    if p < 0.5 { x } else { -x }
+}
+
+// Numbers in a list
+
+fn mean(numbers: [f64]) -> f64 fails { Stop } {
+    if numbers.is_empty() { fail .Error(.Div0) }
+    let total = 0.0
+    for n in numbers { total += n }
+    total / numbers.len().to_f64()
+}
+
+fn largest(numbers: [f64]) -> f64 {
+    if numbers.is_empty() { return 0.0 }
+    let best = numbers[0]
+    for n in numbers { best = std.f64.max(best, n) }
+    best
+}
+
+fn smallest(numbers: [f64]) -> f64 {
+    if numbers.is_empty() { return 0.0 }
+    let best = numbers[0]
+    for n in numbers { best = std.f64.min(best, n) }
+    best
+}
+
+fn variance(numbers: [f64], sample: bool) -> f64 fails { Stop } {
+    let n = numbers.len().to_f64() - (if sample { 1.0 } else { 0.0 })
+    if n <= 0.0 { fail .Error(.Div0) }
+    squares(numbers, mean(numbers)?) / n
+}
+
+/// The sum of the squares of what is between the numbers and `middle`.
+fn squares(numbers: [f64], middle: f64) -> f64 {
+    let total = 0.0
+    for n in numbers { total += (n - middle) * (n - middle) }
+    total
+}
+
+/// The number that is there most often, or the first of those.
+fn mode(numbers: [f64]) -> f64 fails { Stop } {
+    let sorted = in_order(numbers)
+    let most: u64 = 1
+    let at: u64 = 0
+    while at < sorted.len() {
+        let end = at + 1
+        while end < sorted.len() && sorted[end].to_bits() == sorted[at].to_bits() { end += 1 }
+        most = std.num.max(most, end - at)
+        at = end
+    }
+    if most < 2 { fail .Error(.Na) }
+    for n in numbers {
+        let first = count_below(sorted, n)
+        if first + most <= sorted.len() && sorted[first + most - 1].to_bits() == n.to_bits() { return n }
+    }
+    fail .Error(.Na)
+}
+
+fn in_order(numbers: [f64]) -> Vec<f64> {
+    let sorted: Vec<f64> = []
+    for n in numbers { sorted.push(n) }
+    sort_numbers(mut sorted)
+    sorted
+}
+
+fn sort_numbers(mut numbers: Vec<f64>) {
+    // Many calls get numbers that were sorted by the one before.
+    for i in 1..numbers.len() {
+        if order(numbers[i - 1], numbers[i]) is .Greater {
+            numbers.sort_unstable_by { a, b => order(a, b) }
+            return
+        }
+    }
+}
+
+/// How many numbers of a sorted list are less than `n`.
+fn count_below(sorted: [f64], n: f64) -> u64 {
+    let low: u64 = 0
+    let high = sorted.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if sorted[middle] < n { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+fn nth(mut numbers: Vec<f64>, k: f64, largest: bool) -> f64 fails { Stop } {
+    let place = std.f64.ceil(k)
+    if !(place >= 1.0 && place <= numbers.len().to_f64()) { fail .Error(.Num) }
+    sort_numbers(mut numbers)
+    let at = place.to_u64()
+    numbers[if largest { numbers.len() - at } else { at - 1 }]
+}
+
+fn percentile(mut numbers: Vec<f64>, share: f64, inclusive: bool) -> f64 fails { Stop } {
+    let n = numbers.len().to_f64()
+    let place = if inclusive { share * (n - 1.0) } else { share * (n + 1.0) - 1.0 }
+    if numbers.is_empty() || !(share >= 0.0 && share <= 1.0) || place < 0.0 || place > n - 1.0 { fail .Error(.Num) }
+    sort_numbers(mut numbers)
+    let low = std.f64.floor(place).to_u64()
+    let high = std.num.min(low + 1, numbers.len() - 1)
+    numbers[low] + (numbers[high] - numbers[low]) * (place - std.f64.floor(place))
+}
+
+// Functions of areas
+
+fn Calc.stats_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
+    match fun {
+        .Count => {
+            let count: u64 = 0
+            for i in 0..args.len() {
+                if args[i] is .Area(place) {
+                    c.visit<Stop>(book, place) { _row, cell => if cell.kind == .Number { count += 1 } }?
+                    continue
+                }
+                c.visit_values<Stop>(book, args[i]) { value, typed =>
+                    let counts = value is .Number(_)
+                    if typed && !counts && !(value is .Error(_)) { counts = (try to_number(value)).is_ok() }
+                    if counts { count += 1 }
+                }?
+            }
+            numeric(count.to_f64())
+        }
+        .Counta => {
+            let count: u64 = 0
+            for i in 0..args.len() {
+                if args[i] is .Area(place) {
+                    c.visit<Stop>(book, place) { _row, cell => if !cell.is_empty() { count += 1 } }?
+                    continue
+                }
+                c.visit_values<Stop>(book, args[i]) { value, typed => if typed || !value.is_empty() { count += 1 } }?
+            }
+            numeric(count.to_f64())
+        }
+        .Countblank => {
+            let place = c.area_arg(args[0])?
+            let filled: u64 = 0
+            let rows = c.open(book, place)?
+            c.visit<Stop>(book, place) { _row, cell =>
+                if !cell.is_empty() && !(cell.kind == .Text && rows.text(cell).is_empty()) { filled += 1 }
+            }?
+            numeric((place.area.cells() - filled).to_f64())
+        }
+        .Average => {
+            let total = 0.0
+            let count: u64 = 0
+            c.visit_numbers(book, args) { n =>
+                total += n
+                count += 1
+            }?
+            if count == 0 { fail .Error(.Div0) }
+            numeric(total / count.to_f64())
+        }
+        .Max => {
+            let best = std.f64.NAN
+            c.visit_numbers(book, args) { n => best = std.f64.max(best, n) }?
+            numeric(if best.is_nan() { 0.0 } else { best })
+        }
+        .Min => {
+            let best = std.f64.NAN
+            c.visit_numbers(book, args) { n => best = std.f64.min(best, n) }?
+            numeric(if best.is_nan() { 0.0 } else { best })
+        }
+        .Averagea => numeric(mean(c.collect_all(book, args)?)?)
+        .Maxa => numeric(largest(c.collect_all(book, args)?))
+        .Mina => numeric(smallest(c.collect_all(book, args)?))
+        .Countif | .Countifs => c.count_ifs(book, e, args)?
+        .Sumif | .Averageif => c.one_condition(book, e, fun, args)?
+        .Sumifs | .Averageifs | .Maxifs | .Minifs => c.many_conditions(book, e, fun, args)?
+        .Median => {
+            let numbers = c.collect_numbers(book, args)?
+            numeric(percentile(mut numbers, 0.5, true)?)
+        }
+        .Mode | .ModeSngl => numeric(mode(c.collect_numbers(book, args)?)?)
+        .Stdev | .StdevS => numeric(std.f64.sqrt(variance(c.collect_numbers(book, args)?, true)?))
+        .Stdevp | .StdevP => numeric(std.f64.sqrt(variance(c.collect_numbers(book, args)?, false)?))
+        .Var | .VarS => numeric(variance(c.collect_numbers(book, args)?, true)?)
+        .Varp | .VarP => numeric(variance(c.collect_numbers(book, args)?, false)?)
+        .Large | .Small => {
+            let numbers = c.collect_numbers(book, args[0..1])?
+            c.each(book, e, args[1..2]) { mut c, k => try {
+                c.spend(numbers.len())?
+                number(nth(mut numbers, to_number(k[0])?, fun == .Large)?)
+            } }?
+        }
+        .Percentile | .PercentileInc | .PercentileExc | .Quartile | .QuartileInc | .QuartileExc => {
+            let numbers = c.collect_numbers(book, args[0..1])?
+            let quarters = fun is .Quartile | .QuartileInc | .QuartileExc
+            let inclusive = !(fun is .PercentileExc | .QuartileExc)
+            c.each(book, e, args[1..2]) { mut c, k => try {
+                c.spend(numbers.len())?
+                let share = to_number(k[0])?
+                number(percentile(mut numbers, if quarters { std.f64.trunc(share) / 4.0 } else { share }, inclusive)?)
+            } }?
+        }
+        .Rank | .RankEq | .RankAvg => {
+            let numbers = c.collect_numbers(book, args[1..2])?
+            let ascending = c.number_of(book, e, args, 2, 0.0)? != 0.0
+            c.each(book, e, args[0..1]) { mut c, v => try {
+                c.spend(numbers.len())?
+                let value = to_number(v[0])?
+                let ties: u64 = 0
+                let ahead: u64 = 0
+                for n in numbers {
+                    if n == value { ties += 1 } else if (n < value) == ascending { ahead += 1 }
+                }
+                if ties == 0 { fail .Error(.Na) }
+                let place = ahead.to_f64() + 1.0
+                number(if fun == .RankAvg { place + (ties.to_f64() - 1.0) / 2.0 } else { place })
+            } }?
+        }
+        .Percentrank | .PercentrankInc => c.percent_rank(book, e, args)?
+        .Geomean => {
+            let numbers = c.collect_numbers(book, args)?
+            let total = 0.0
+            for n in numbers {
+                if n <= 0.0 { fail .Error(.Num) }
+                total += std.f64.ln(n)
+            }
+            if numbers.is_empty() { fail .Error(.Num) }
+            numeric(std.f64.exp(total / numbers.len().to_f64()))
+        }
+        .Harmean => {
+            let numbers = c.collect_numbers(book, args)?
+            let total = 0.0
+            for n in numbers {
+                if n <= 0.0 { fail .Error(.Num) }
+                total += 1.0 / n
+            }
+            if numbers.is_empty() { fail .Error(.Num) }
+            numeric(numbers.len().to_f64() / total)
+        }
+        .Trimmean => {
+            let numbers = c.collect_numbers(book, args[0..1])?
+            let share = c.number_of(book, e, args, 1, 0.0)?
+            if !(share >= 0.0 && share < 1.0) { fail .Error(.Num) }
+            sort_numbers(mut numbers)
+            let cut = std.f64.floor(numbers.len().to_f64() * share / 2.0).to_u64()
+            numeric(mean(numbers.view_of()[cut..numbers.len() - cut])?)
+        }
+        .Avedev => {
+            let numbers = c.collect_numbers(book, args)?
+            let middle = mean(numbers)?
+            let total = 0.0
+            for n in numbers { total += (n - middle).abs() }
+            numeric(total / numbers.len().to_f64())
+        }
+        .Devsq => {
+            let numbers = c.collect_numbers(book, args)?
+            numeric(squares(numbers, mean(numbers)?))
+        }
+        .Skew | .Kurt => {
+            let numbers = c.collect_numbers(book, args)?
+            let n = numbers.len().to_f64()
+            let deviation = std.f64.sqrt(variance(numbers, true)?)
+            if n < (if fun == .Skew { 3.0 } else { 4.0 }) || deviation == 0.0 { fail .Error(.Div0) }
+            let middle = mean(numbers)?
+            let total = 0.0
+            for v in numbers { total += sheet_model.powi((v - middle) / deviation, if fun == .Skew { 3 } else { 4 }) }
+            if fun == .Skew { return numeric(n / ((n - 1.0) * (n - 2.0)) * total) }
+            let scale = n * (n + 1.0) / ((n - 1.0) * (n - 2.0) * (n - 3.0))
+            numeric(scale * total - 3.0 * ((n - 1.0) * (n - 1.0)) / ((n - 2.0) * (n - 3.0)))
+        }
+        .Correl | .Pearson => numeric(c.fit(book, args[0], args[1])?.correlation()?)
+        .Rsq => {
+            let r = c.fit(book, args[1], args[0])?.correlation()?
+            numeric(r * r)
+        }
+        .Slope => numeric(c.fit(book, args[1], args[0])?.slope()?)
+        .Intercept => numeric(c.fit(book, args[1], args[0])?.at(0.0)?)
+        .Forecast | .ForecastLinear => {
+            let fit = c.fit(book, args[2], args[1])?
+            c.each(book, e, args[0..1]) { mut _c, v => try { number(fit.at(to_number(v[0])?)?) } }?
+        }
+        .Steyx => {
+            let fit = c.fit(book, args[1], args[0])?
+            if fit.n < 3.0 || fit.xx == 0.0 { fail .Error(.Div0) }
+            numeric(std.f64.sqrt((fit.yy - fit.xy * fit.xy / fit.xx) / (fit.n - 2.0)))
+        }
+        .Covar | .CovarianceP | .CovarianceS => {
+            let fit = c.fit(book, args[0], args[1])?
+            let n = fit.n - (if fun == .CovarianceS { 1.0 } else { 0.0 })
+            if n <= 0.0 { fail .Error(.Div0) }
+            numeric(fit.xy / n)
+        }
+        _ => c.frequency(book, args)?
+    }
+}
+
+/// Every value as a number, where text in cells counts as zero.
+fn Calc.collect_all(mut c: Calc, book: sheet_model.Workbook, args: [Operand]) -> Vec<f64> fails { Stop } {
+    let numbers: Vec<f64> = []
+    for i in 0..args.len() {
+        c.visit_values<Stop>(book, args[i]) { value, typed =>
+            if typed || !(value is .Empty | .Text(_)) { numbers.push(to_number(value)?) } else if value is .Text(_) { numbers.push(0.0) }
+        }?
+    }
+    numbers
+}
+
+fn Calc.percent_rank(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    let numbers = c.collect_numbers(book, args[0..1])?
+    let digits = c.number_of(book, e, args, 2, 3.0)?
+    let value = c.number_of(book, e, args, 1, 0.0)?
+    sort_numbers(mut numbers)
+    if numbers.is_empty() { fail .Error(.Num) }
+    if value < numbers[0] || value > numbers[numbers.len() - 1] || digits < 1.0 { fail .Error(.Na) }
+    if numbers.len() == 1 { return .Value(.Number(1.0)) }
+    let below = count_below(numbers, value)
+    let place = below.to_f64()
+    if numbers[below] != value {
+        let a = numbers[below - 1]
+        let b = numbers[below]
+        place = below.to_f64() - 1.0 + (value - a) / (b - a)
+    }
+    let scale = std.f64.pow(10.0, std.f64.trunc(digits))
+    numeric(std.f64.floor(place / (numbers.len().to_f64() - 1.0) * scale + 1e-9) / scale)
+}
+
+fn Calc.frequency(mut c: Calc, book: sheet_model.Workbook, args: [Operand]) -> Operand fails { Stop } {
+    let data = c.collect_numbers(book, args[0..1])?
+    let bins = c.collect_numbers(book, args[1..2])?
+    let sorted: Vec<Pair> = []
+    for i in 0..bins.len() { sorted.push(Pair { a: bins[i], b: i.to_f64() }) }
+    sorted.sort_by { x, y => order(x.a, y.a) }
+    let limits: Vec<f64> = []
+    for p in sorted { limits.push(p.a) }
+    let counts: Vec<f64> = Vec.filled(bins.len() + 1, 0.0)
+    for n in data {
+        let at = count_below(limits, n)
+        counts[if at < sorted.len() { sorted[at].b.to_u64() } else { bins.len() }] += 1.0
+    }
+    let made: Vec<sheet_model.Value> = Vec.with_capacity(counts.len())
+    for n in counts { made.push(.Number(n)) }
+    of_array(Array { rows: made.len().to_u32(), cols: 1, data: made })
+}
+
+// Conditions
+
+fn Calc.count_ifs(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    if args.len() % 2 != 0 { fail .Error(.Value) }
+    let places: Vec<Place> = []
+    let wanted: Vec<Operand> = []
+    for i in 0..args.len() / 2 {
+        places.push(c.area_arg(args[i * 2])?)
+        wanted.push(args[i * 2 + 1].clone())
+    }
+    c.each(book, e, wanted) { mut c, values => try {
+        let tests = conditions(places, values)
+        let count: u64 = 0
+        let rest = c.matching<Stop>(book, tests, .None) { mut _c, _spot => count += 1 }?
+        number(count.to_f64() + rest.to_f64())
+    } }?
+}
+
+fn conditions(places: [Place], values: [sheet_model.Value]) -> Vec<Condition> {
+    let tests: Vec<Condition> = Vec.with_capacity(places.len())
+    for i in 0..places.len() { tests.push(Condition { place: places[i], criteria: Criteria.new(values[i]) }) }
+    tests
+}
+
+/// What SUMIFS and the others make of the numbers that are picked.
+fn Calc.picked(mut c: Calc, book: sheet_model.Workbook, fun: Fun, tests: [Condition], from: Place) -> sheet_model.Value fails { Stop } {
+    let total = 0.0
+    let best = std.f64.NAN
+    let count: u64 = 0
+    let _ = c.matching<Stop>(book, tests, .Some(from)) { mut c, spot =>
+        match c.cell(book, from.sheet, from.area.top + spot.row, from.area.left + spot.col)? {
+            .Number(n) => {
+                count += 1
+                total += n
+                best = if fun == .Maxifs { std.f64.max(best, n) } else { std.f64.min(best, n) }
+            }
+            .Error(error) => fail .Error(error)
+            _ => {}
+        }
+    }?
+    match fun {
+        .Sumif | .Sumifs => number(total)
+        .Averageif | .Averageifs => {
+            if count == 0 { fail .Error(.Div0) }
+            number(total / count.to_f64())
+        }
+        _ => .Number(if count == 0 { 0.0 } else { best })
+    }
+}
+
+/// SUMIF and AVERAGEIF, whose area to add takes its size from that of the condition.
+fn Calc.one_condition(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
+    let range = c.area_arg(args[0])?
+    let from = if is_missing(args, 2) { range } else { c.area_arg(args[2])? }
+    from.area.bottom = from.area.top + range.area.rows() - 1
+    from.area.right = from.area.left + range.area.cols() - 1
+    c.each(book, e, args[1..2]) { mut c, values => try { c.picked(book, fun, conditions([range], values), from)? } }?
+}
+
+fn Calc.many_conditions(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
+    if args.len() % 2 != 1 { fail .Error(.Value) }
+    let from = c.area_arg(args[0])?
+    let places: Vec<Place> = []
+    let wanted: Vec<Operand> = []
+    for i in 0..args.len() / 2 {
+        places.push(c.area_arg(args[i * 2 + 1])?)
+        wanted.push(args[i * 2 + 2].clone())
+    }
+    for place in places {
+        if place.area.rows() != from.area.rows() || place.area.cols() != from.area.cols() { fail .Error(.Value) }
+    }
+    c.each(book, e, wanted) { mut c, values => try { c.picked(book, fun, conditions(places, values), from)? } }?
+}
+
+// Lines through points
+
+/// Sums behind a straight line through points.
+@derive(Copy)
+struct Fit { n: f64, x: f64, y: f64, xx: f64, yy: f64, xy: f64 }
+
+fn Calc.fit(mut c: Calc, book: sheet_model.Workbook, x: Operand, y: Operand) -> Fit fails { Stop } {
+    let pairs = c.collect_pairs(book, x, y)?
+    if pairs.is_empty() { fail .Error(.Div0) }
+    let n = pairs.len().to_f64()
+    let sum_x = 0.0
+    let sum_y = 0.0
+    for p in pairs {
+        sum_x += p.a
+        sum_y += p.b
+    }
+    let fit = Fit { n, x: sum_x / n, y: sum_y / n, xx: 0.0, yy: 0.0, xy: 0.0 }
+    for p in pairs {
+        fit.xx += (p.a - fit.x) * (p.a - fit.x)
+        fit.yy += (p.b - fit.y) * (p.b - fit.y)
+        fit.xy += (p.a - fit.x) * (p.b - fit.y)
+    }
+    fit
+}
+
+fn Fit.slope(f: Fit) -> f64 fails { Stop } {
+    if f.xx == 0.0 { fail .Error(.Div0) }
+    f.xy / f.xx
+}
+
+fn Fit.at(f: Fit, x: f64) -> f64 fails { Stop } { f.y + f.slope()? * (x - f.x) }
+
+fn Fit.correlation(f: Fit) -> f64 fails { Stop } {
+    if f.xx == 0.0 || f.yy == 0.0 { fail .Error(.Div0) }
+    f.xy / std.f64.sqrt(f.xx * f.yy)
+}

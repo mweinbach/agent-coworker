@@ -1,0 +1,224 @@
+/// Cells, rows and columns by their names, and the limits of a sheet.
+namespace sheet_model
+
+pub const MAX_ROWS: u32 = 1_048_576
+pub const MAX_COLS: u32 = 16_384
+
+/// A rectangle of cells. Rows and columns count from zero and the ends are included.
+@derive(Copy, Eq, Ord, Default)
+pub struct Area {
+    pub top: u32 = 0
+    pub left: u32 = 0
+    pub bottom: u32 = 0
+    pub right: u32 = 0
+}
+
+pub fn Area.cell(row: u32, col: u32) -> Area { Area { top: row, left: col, bottom: row, right: col } }
+
+/// The area between two corners, in any order.
+pub fn Area.new(row: u32, col: u32, other_row: u32, other_col: u32) -> Area {
+    Area {
+        top: std.num.min(row, other_row)
+        left: std.num.min(col, other_col)
+        bottom: std.num.max(row, other_row)
+        right: std.num.max(col, other_col)
+    }
+}
+
+pub fn Area.whole_sheet() -> Area { Area { top: 0, left: 0, bottom: MAX_ROWS - 1, right: MAX_COLS - 1 } }
+
+@inline
+pub fn Area.rows(a: Area) -> u32 { a.bottom - a.top + 1 }
+
+@inline
+pub fn Area.cols(a: Area) -> u32 { a.right - a.left + 1 }
+
+@inline
+pub fn Area.cells(a: Area) -> u64 { a.rows().to_u64() * a.cols().to_u64() }
+
+@inline
+pub fn Area.is_cell(a: Area) -> bool { a.top == a.bottom && a.left == a.right }
+
+@inline
+pub fn Area.contains(a: Area, row: u32, col: u32) -> bool {
+    row >= a.top && row <= a.bottom && col >= a.left && col <= a.right
+}
+
+/// Whether all of `other` is in `a`.
+@inline
+pub fn Area.covers(a: Area, other: Area) -> bool {
+    a.contains(other.top, other.left) && a.contains(other.bottom, other.right)
+}
+
+@inline
+pub fn Area.touches(a: Area, other: Area) -> bool {
+    a.top <= other.bottom && other.top <= a.bottom && a.left <= other.right && other.left <= a.right
+}
+
+pub fn Area.intersect(a: Area, other: Area) -> Option<Area> {
+    if !a.touches(other) { return .None }
+    .Some(Area {
+        top: std.num.max(a.top, other.top)
+        left: std.num.max(a.left, other.left)
+        bottom: std.num.min(a.bottom, other.bottom)
+        right: std.num.min(a.right, other.right)
+    })
+}
+
+/// The smallest area with both.
+pub fn Area.union(a: Area, other: Area) -> Area {
+    Area {
+        top: std.num.min(a.top, other.top)
+        left: std.num.min(a.left, other.left)
+        bottom: std.num.max(a.bottom, other.bottom)
+        right: std.num.max(a.right, other.right)
+    }
+}
+
+/// Whether it reaches from the first to the last row, as `A:C` does.
+@inline
+pub fn Area.is_all_rows(a: Area) -> bool { a.top == 0 && a.bottom == MAX_ROWS - 1 }
+
+@inline
+pub fn Area.is_all_cols(a: Area) -> bool { a.left == 0 && a.right == MAX_COLS - 1 }
+
+/// Parses `B2`, `A1:C9`, `A:C`, or `2:5`, with or without dollar signs.
+pub fn Area.parse(raw: str) -> Option<Area> {
+    let text = raw.trim()
+    let colon = text.find(":") catch { NotFound { .. } => text.len() }
+    let is_pair = colon < text.len()
+    let .Some(first) = parse_corner(text[0..colon]) else { return .None }
+    if !is_pair {
+        if first.row is .Some(row) {
+            if first.col is .Some(col) { return .Some(Area.cell(row, col)) }
+        }
+        return .None
+    }
+    let .Some(last) = parse_corner(text[colon + 1..text.len()]) else { return .None }
+    match (first.row, first.col, last.row, last.col) {
+        (.Some(r0), .Some(c0), .Some(r1), .Some(c1)) => .Some(Area.new(r0, c0, r1, c1))
+        (.None, .Some(c0), .None, .Some(c1)) => .Some(Area.new(0, c0, MAX_ROWS - 1, c1))
+        (.Some(r0), .None, .Some(r1), .None) => .Some(Area.new(r0, 0, r1, MAX_COLS - 1))
+        _ => .None
+    }
+}
+
+@derive(Copy)
+struct Corner { row: Option<u32>, col: Option<u32> }
+
+fn parse_corner(raw: str) -> Option<Corner> {
+    let text = raw.trim().replace("$", "")
+    let letters: u64 = 0
+    while letters < text.len() && is_letter(text.byte(letters)) { letters += 1 }
+    let corner = Corner { row: .None, col: .None }
+    if letters > 0 {
+        let .Some(col) = parse_col(text[0..letters]) else { return .None }
+        corner.col = .Some(col)
+    }
+    if letters < text.len() {
+        if !text.is_char_boundary(letters) { return .None }
+        let .Some(row) = parse_row(text[letters..text.len()]) else { return .None }
+        corner.row = .Some(row)
+    }
+    if corner.row.is_none() && corner.col.is_none() { return .None }
+    .Some(corner)
+}
+
+@inline
+fn is_letter(b: u8) -> bool { (b | 0x20) >= 'a' && (b | 0x20) <= 'z' }
+
+@inline
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// A column from its letters, counted from zero.
+pub fn parse_col(letters: str) -> Option<u32> {
+    if letters.is_empty() || letters.len() > 3 { return .None }
+    let col: u32 = 0
+    for i in 0..letters.len() {
+        let b = letters.byte(i)
+        if !is_letter(b) { return .None }
+        col = col * 26 + ((b | 0x20) - 'a').to_u32() + 1
+    }
+    if col > MAX_COLS { return .None }
+    .Some(col - 1)
+}
+
+/// A row from its number, counted from zero.
+pub fn parse_row(digits: str) -> Option<u32> {
+    if digits.is_empty() || digits.len() > 7 { return .None }
+    let row: u32 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if !is_digit(b) { return .None }
+        row = row * 10 + (b - '0').to_u32()
+    }
+    if row == 0 || row > MAX_ROWS { return .None }
+    .Some(row - 1)
+}
+
+/// `A` for 0, `XFD` for the last column.
+pub fn col_name(col: u32) -> str {
+    let s = ""
+    push_col_name(mut s, col)
+    s
+}
+
+pub fn push_col_name(mut s: str, col: u32) {
+    if col >= 26 { push_col_name(mut s, col / 26 - 1) }
+    let letter = LETTERS[(col % 26).to_u64()..(col % 26).to_u64() + 1]
+    s.push(letter)
+}
+
+const LETTERS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+pub fn cell_name(row: u32, col: u32) -> str {
+    let s = ""
+    push_cell_name(mut s, row, col)
+    s
+}
+
+pub fn push_cell_name(mut s: str, row: u32, col: u32) {
+    push_col_name(mut s, col)
+    std.text.push_u64(mut s, row.to_u64() + 1)
+}
+
+/// `B2`, `A1:C9`, `A:C`, or `2:5`.
+pub impl std.Show for Area {
+    fn show(a: Area, mut s: str) {
+        if a.is_all_rows() {
+            push_col_name(mut s, a.left)
+            s.push(":")
+            push_col_name(mut s, a.right)
+        } else if a.is_all_cols() {
+            std.text.push_u64(mut s, a.top.to_u64() + 1)
+            s.push(":")
+            std.text.push_u64(mut s, a.bottom.to_u64() + 1)
+        } else {
+            push_cell_name(mut s, a.top, a.left)
+            if !a.is_cell() {
+                s.push(":")
+                push_cell_name(mut s, a.bottom, a.right)
+            }
+        }
+    }
+}
+
+const DIGIT_PIXELS: f64 = 7.0
+const PADDING_PIXELS: f64 = 5.0
+const WIDTH_UNITS: f64 = 256.0
+
+/// The width that a file stores for a column of so many pixels.
+pub fn encode_column_width(pixels: f64) -> f64 {
+    ((pixels.round() / DIGIT_PIXELS) * WIDTH_UNITS).trunc() / WIDTH_UNITS
+}
+
+/// The pixels of a column with the width that a file stores, and the characters that fit into it.
+pub fn decode_column_width(width: f64) -> (f64, f64) {
+    let pad = (128.0 / DIGIT_PIXELS).trunc()
+    let pixels = (((WIDTH_UNITS * width + pad) / WIDTH_UNITS) * DIGIT_PIXELS).trunc()
+    let chars = (((pixels - PADDING_PIXELS) / DIGIT_PIXELS) * 100.0).round() / 100.0
+    (pixels, if chars > 0.0 { chars } else { 0.0 })
+}
+
+/// Column widths count digits of the default font, which are seven pixels wide at 96 dpi.
+pub fn chars_to_points(chars: f64) -> f64 { decode_column_width(chars).0 * 0.75 }

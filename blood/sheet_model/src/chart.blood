@@ -1,0 +1,102 @@
+/// Charts on a sheet.
+namespace sheet_model
+
+@derive(Copy, Eq, Show)
+pub enum Stacking { None, Stacked, Percent }
+
+@derive(Copy, Eq, Show)
+pub enum PlotKind {
+    Column(Stacking)
+    Bar(Stacking)
+    Line(Stacking)
+    Area(Stacking)
+    /// The part of the radius that is cut out of the middle, which makes a doughnut.
+    Pie(f64)
+    /// Whether the points are joined.
+    Scatter(bool)
+}
+
+@derive(Copy, Eq, Show)
+pub struct PointColor { pub at: u64, pub color: drawing.Color }
+
+@derive(Eq, Show)
+pub struct Series {
+    pub name: str = ""
+    pub name_ref: Option<str> = .None
+    pub categories: Vec<str> = []
+    pub categories_ref: Option<str> = .None
+    /// Horizontal places of scatter points.
+    pub xs: Vec<Option<f64>> = []
+    pub values: Vec<Option<f64>> = []
+    pub values_ref: Option<str> = .None
+    pub format: str = ""
+    pub color: Option<drawing.Color> = .None
+    /// Colors of single points, by position.
+    pub point_colors: Vec<PointColor> = []
+    pub markers: bool = false
+    pub smooth: bool = false
+    /// How thick its line is, in points.
+    pub width: Option<f64> = .None
+    pub labels: bool = false
+    /// Whether the labels show the part of the whole instead of the value.
+    pub percent_labels: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Plot {
+    pub kind: PlotKind
+    pub series: Vec<Series> = []
+    /// Whether the values are read from the axis on the other side.
+    pub secondary: bool = false
+    /// Percent of a bar's width between groups of bars.
+    pub gap: f64 = 150.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum LegendPlace { Top, Bottom, Left, Right }
+
+@derive(Eq, Show)
+pub struct ChartAxis {
+    pub title: str = ""
+    pub min: Option<f64> = .None
+    pub max: Option<f64> = .None
+    /// The distance between marks.
+    pub step: Option<f64> = .None
+    /// The base of a scale with even factors instead of even steps.
+    pub log: Option<f64> = .None
+    pub format: str = ""
+    pub hidden: bool = false
+    /// Whether it stands there without its labels.
+    pub bare: bool = false
+    pub gridlines: bool = false
+    pub reversed: bool = false
+}
+
+pub fn ChartAxis.has_labels(axis: ChartAxis) -> bool { !axis.hidden && !axis.bare }
+
+@derive(Eq, Show)
+pub struct Chart {
+    pub part: str = ""
+    pub title: str = ""
+    pub plots: Vec<Plot> = []
+    pub legend: Option<LegendPlace> = .None
+    pub category_axis: ChartAxis = ChartAxis {}
+    pub value_axis: ChartAxis = ChartAxis {}
+    pub second_axis: ChartAxis = ChartAxis {}
+    /// Parts of the chart that are not drawn, in plain words.
+    pub missing: Vec<str> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct SeriesArea {
+    /// The cell with the name of the series.
+    pub name: Option<Area> = .None
+    pub values: Area
+}
+
+/// The parts of a block of cells that a chart shows.
+@derive(Eq, Show)
+pub struct ChartData {
+    pub categories: Option<Area> = .None
+    pub series: Vec<SeriesArea> = []
+}

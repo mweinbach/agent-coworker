@@ -1,4 +1,23 @@
 namespace windows_check
 
 /// The biggest entry points of `sheet_model`, so that they are compiled.
-fn check_sheet_model() {}
+fn check_sheet_model() {
+    let rows = sheet_model.Rows {}
+    rows.start_watching()
+    rows.set_value(3, 2, .Number(1.5))
+    let _ = rows.set_formula(3, 3, "C4*2")
+    rows.insert_rows(0, 1)
+    rows.delete_cols(9, 1)
+    let _ = rows.change_formulas { text, new =>
+        new.push(text)
+        false
+    }
+    if rows.stop_watching() is .Some(before) {
+        let _ = rows.go_back(before)
+    }
+    let format = sheet_model.NumberFormat.parse("#,##0.00;[Red]-0")
+    let _ = format.format(.Number(1234.5), false)
+    let _ = sheet_model.parse_typed("12/31/2024", format, false)
+    let _ = sheet_model.parse_input("1.5%", false)
+    let _ = sheet_model.date_parts(45000.0, false, 3)
+}

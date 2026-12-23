@@ -1,0 +1,700 @@
+/// Pivot tables: what a file says about them. Filling them again is the work of the package for pivot tables.
+namespace sheet_model
+
+/// The number the file uses for the place of the values among the rows or columns.
+pub const PIVOT_VALUES: i64 = -2
+/// Rows of data one pivot table may summarize.
+pub const MAX_PIVOT_RECORDS: u64 = 1_048_576
+/// Records times fields.
+pub const MAX_PIVOT_VALUES: u64 = 16_000_000
+/// Different values of one field in the rows, columns, or filters. Excel has the same limit.
+pub const MAX_PIVOT_ITEMS: u64 = 1_048_576
+pub const MAX_PIVOT_FIELDS: u64 = 16_384
+/// Row lines times column lines.
+pub const MAX_PIVOT_CELLS: u64 = 1_000_000
+
+const NO_RECORDS: str = "The file has no copy of its data, which is somewhere else. Refresh it from a file with the data."
+
+/// One value of a field. Records name items by their number.
+@derive(Eq, Show)
+pub enum CacheItem {
+    Blank
+    Number(f64)
+    /// A day and time as Excel counts them.
+    Date(f64)
+    Text(str)
+    Bool(bool)
+    Error(ErrorKind)
+}
+
+pub fn CacheItem.value(item: CacheItem) -> Value {
+    match item {
+        .Blank => .Empty
+        .Number(v) | .Date(v) => .Number(v)
+        .Text(text) => .Text(text.clone())
+        .Bool(v) => .Bool(v)
+        .Error(e) => .Error(e)
+    }
+}
+
+/// The number formats that labels of one field take.
+pub struct LabelFormats { pub plain: NumberFormat, pub date: NumberFormat }
+
+pub fn LabelFormats.new(code: str) -> LabelFormats {
+    LabelFormats { plain: NumberFormat.parse(code), date: NumberFormat.parse(if code == "General" { "m/d/yyyy" } else { code }) }
+}
+
+/// The item as a label shows it.
+pub fn CacheItem.text(item: CacheItem, formats: LabelFormats, date1904: bool) -> str {
+    match item {
+        .Blank => "(blank)"
+        .Text(text) => text.clone()
+        .Number(v) => formats.plain.format_number(v, date1904).text
+        .Date(v) => formats.date.format_number(v, date1904).text
+        .Bool(v) => bool_text(v)
+        .Error(e) => e.name()
+    }
+}
+
+/// Where the rows of a pivot table come from.
+@derive(Eq, Show)
+pub enum PivotSource {
+    Range { sheet: str, area: Area }
+    /// A table or a defined name.
+    Name(str)
+    /// Several places put together.
+    Ranges(Vec<SourcePart>)
+    /// Another workbook, and the cells, table, or name in it when the file says so.
+    File { file: str, place: Option<std.Box<PivotSource>> }
+    /// Something that cannot be read here, in plain words.
+    Other(str)
+}
+
+/// One of several ranges, with the item it has in each page field.
+@derive(Eq, Show)
+pub struct SourcePart {
+    /// Cells or a name in this workbook.
+    pub place: PivotSource
+    pub pages: Vec<Option<str>> = []
+}
+
+/// Whether the rows are not in this workbook. The file mostly has a copy of them.
+pub fn PivotSource.is_outside(s: PivotSource) -> bool { s is .File { .. } || s is .Other(_) }
+
+/// Why the rows cannot be read again without help, if that is so.
+pub fn PivotSource.why_unread(s: PivotSource) -> Option<str> {
+    match s {
+        .File { file, .. } => .Some("Its data comes from another workbook, \"$file\".")
+        .Other(reason) => .Some(reason.clone())
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GroupBy { Range, Seconds, Minutes, Hours, Days, Months, Quarters, Years }
+
+pub const GROUP_STEPS: [GroupBy; 8] = [.Range, .Seconds, .Minutes, .Hours, .Days, .Months, .Quarters, .Years]
+
+pub fn GroupBy.name(by: GroupBy) -> str {
+    match by {
+        .Range => "range"
+        .Seconds => "seconds"
+        .Minutes => "minutes"
+        .Hours => "hours"
+        .Days => "days"
+        .Months => "months"
+        .Quarters => "quarters"
+        .Years => "years"
+    }
+}
+
+pub fn GroupBy.parse(name: str) -> Option<GroupBy> {
+    for by in GROUP_STEPS {
+        if by.name() == name { return .Some(by) }
+    }
+    .None
+}
+
+/// Steps between two ends, for numbers and dates.
+@derive(Copy, Eq, Show)
+pub struct GroupSteps {
+    pub by: GroupBy
+    pub start: f64
+    pub end: f64
+    pub interval: f64 = 1.0
+    /// Whether the ends follow the data.
+    pub auto_start: bool = false
+    pub auto_end: bool = false
+}
+
+@derive(Eq, Show)
+pub enum GroupKind {
+    Steps(GroupSteps)
+    /// The group of each item of the base field.
+    Picked(Vec<u32>)
+}
+
+/// How a field puts the items of another field, or its own, together.
+@derive(Eq, Show)
+pub struct PivotGroup {
+    /// The field with the values that are grouped.
+    pub base: u32
+    pub kind: GroupKind
+    pub items: Vec<CacheItem> = []
+}
+
+/// A column of the data, a group of one, or a calculation.
+@derive(Eq, Show)
+pub struct CacheField {
+    pub name: str = ""
+    pub items: Vec<CacheItem> = []
+    /// The number format of the column.
+    pub format: str = "General"
+    pub formula: Option<str> = .None
+    pub group: Option<PivotGroup> = .None
+    /// Whether the records have a value for it.
+    pub is_stored: bool = false
+    /// Whether the file lists the items. Records of other fields hold the values themselves.
+    pub lists_items: bool = false
+}
+
+/// The items a pivot table shows for the field.
+pub fn CacheField.shown_items(f: CacheField) -> [CacheItem] {
+    match f.group {
+        .Some(group) => group.items
+        .None => f.items
+    }
+}
+
+pub fn CacheField.has_dates(f: CacheField) -> bool {
+    for item in f.items {
+        if item is .Date(_) { return true }
+    }
+    false
+}
+
+/// An item that a formula works out.
+@derive(Eq, Show)
+pub struct CalculatedItem {
+    pub field: u32
+    /// Its number among the items of the field.
+    pub item: u32
+    pub formula: str
+}
+
+/// The data behind pivot tables. Those that show the same data share one, which is why the workbook has them and not the
+/// pivot table.
+@derive(Eq, Show)
+pub struct PivotCache {
+    pub id: u32 = 0
+    pub part: str = ""
+    pub records_part: Option<str> = .None
+    pub source: PivotSource
+    pub fields: Vec<CacheField> = []
+    /// Items that formulas work out, in the order in which that is done.
+    pub calculated: Vec<CalculatedItem> = []
+    /// Why layouts of this data cannot be worked out here, in plain words.
+    pub obstacle: Option<str> = .None
+}
+
+pub fn PivotCache.field(c: PivotCache, name: str) -> Option<u32> {
+    for i in 0..c.fields.len() {
+        if c.fields[i].name == name { return .Some(i.to_u32()) }
+    }
+    let wanted = std.text.lower(trim(name))
+    for i in 0..c.fields.len() {
+        if std.text.lower(trim(c.fields[i].name)) == wanted { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum PivotFunction { Sum, Count, Average, Max, Min, Product, CountNumbers, StdDev, StdDevP, Var, VarP }
+
+struct FunctionNames { function: PivotFunction, data: str, subtotal: str, op: str, caption: str }
+
+const PIVOT_FUNCTIONS: [FunctionNames; 11] = [
+    FunctionNames { function: .Sum, data: "sum", subtotal: "sum", op: "sum", caption: "Sum" },
+    FunctionNames { function: .Count, data: "count", subtotal: "countA", op: "count", caption: "Count" },
+    FunctionNames { function: .Average, data: "average", subtotal: "avg", op: "average", caption: "Average" },
+    FunctionNames { function: .Max, data: "max", subtotal: "max", op: "max", caption: "Max" },
+    FunctionNames { function: .Min, data: "min", subtotal: "min", op: "min", caption: "Min" },
+    FunctionNames { function: .Product, data: "product", subtotal: "product", op: "product", caption: "Product" },
+    FunctionNames { function: .CountNumbers, data: "countNums", subtotal: "count", op: "count_numbers", caption: "Count" },
+    FunctionNames { function: .StdDev, data: "stdDev", subtotal: "stdDev", op: "std_dev", caption: "StdDev" },
+    FunctionNames { function: .StdDevP, data: "stdDevp", subtotal: "stdDevP", op: "std_dev_p", caption: "StdDevp" },
+    FunctionNames { function: .Var, data: "var", subtotal: "var", op: "var", caption: "Var" },
+    FunctionNames { function: .VarP, data: "varp", subtotal: "varP", op: "var_p", caption: "Varp" },
+]
+
+/// How many functions there are, for [[PivotFunction.at]].
+pub const PIVOT_FUNCTION_COUNT: u64 = 11
+
+pub fn PivotFunction.at(index: u64) -> PivotFunction { PIVOT_FUNCTIONS[index].function }
+
+fn PivotFunction.place(f: PivotFunction) -> u64 {
+    for i in 0..PIVOT_FUNCTIONS.len() {
+        if PIVOT_FUNCTIONS[i].function == f { return i }
+    }
+    0
+}
+
+/// As data fields name it.
+pub fn PivotFunction.data_name(f: PivotFunction) -> str { PIVOT_FUNCTIONS[f.place()].data }
+
+/// As subtotals name it.
+pub fn PivotFunction.subtotal_name(f: PivotFunction) -> str { PIVOT_FUNCTIONS[f.place()].subtotal }
+
+/// As operations name it.
+pub fn PivotFunction.op_name(f: PivotFunction) -> str { PIVOT_FUNCTIONS[f.place()].op }
+
+pub fn PivotFunction.caption(f: PivotFunction) -> str { PIVOT_FUNCTIONS[f.place()].caption }
+
+pub fn PivotFunction.from_op(name: str) -> Option<PivotFunction> {
+    for f in PIVOT_FUNCTIONS {
+        if f.op == name { return .Some(f.function) }
+    }
+    .None
+}
+
+/// How a value is shown in relation to others.
+@derive(Copy, Eq, Show)
+pub enum ShowAs {
+    Normal
+    PercentOfTotal
+    PercentOfRow
+    PercentOfColumn
+    PercentOf
+    Difference
+    PercentDifference
+    RunningTotal
+    PercentRunningTotal
+    Index
+    PercentOfParentRow
+    PercentOfParentColumn
+    PercentOfParent
+    RankAscending
+    RankDescending
+}
+
+struct ShowAsNames { show: ShowAs, file: str, op: str, in_extension: bool }
+
+const SHOW_AS: [ShowAsNames; 15] = [
+    ShowAsNames { show: .Normal, file: "normal", op: "normal", in_extension: false },
+    ShowAsNames { show: .PercentOfTotal, file: "percentOfTotal", op: "percent_of_total", in_extension: false },
+    ShowAsNames { show: .PercentOfRow, file: "percentOfRow", op: "percent_of_row", in_extension: false },
+    ShowAsNames { show: .PercentOfColumn, file: "percentOfCol", op: "percent_of_column", in_extension: false },
+    ShowAsNames { show: .PercentOf, file: "percent", op: "percent_of", in_extension: false },
+    ShowAsNames { show: .Difference, file: "difference", op: "difference", in_extension: false },
+    ShowAsNames { show: .PercentDifference, file: "percentDiff", op: "percent_difference", in_extension: false },
+    ShowAsNames { show: .RunningTotal, file: "runTotal", op: "running_total", in_extension: false },
+    ShowAsNames { show: .PercentRunningTotal, file: "percentOfRunningTotal", op: "percent_running_total", in_extension: true },
+    ShowAsNames { show: .Index, file: "index", op: "index", in_extension: false },
+    ShowAsNames { show: .PercentOfParentRow, file: "percentOfParentRow", op: "percent_of_parent_row", in_extension: true },
+    ShowAsNames { show: .PercentOfParentColumn, file: "percentOfParentCol", op: "percent_of_parent_column", in_extension: true },
+    ShowAsNames { show: .PercentOfParent, file: "percentOfParent", op: "percent_of_parent", in_extension: true },
+    ShowAsNames { show: .RankAscending, file: "rankAscending", op: "rank_ascending", in_extension: true },
+    ShowAsNames { show: .RankDescending, file: "rankDescending", op: "rank_descending", in_extension: true },
+]
+
+/// How many ways to show a value there are, for [[ShowAs.at]].
+pub const SHOW_AS_COUNT: u64 = 15
+
+pub fn ShowAs.at(index: u64) -> ShowAs { SHOW_AS[index].show }
+
+fn ShowAs.place(show: ShowAs) -> u64 {
+    for i in 0..SHOW_AS.len() {
+        if SHOW_AS[i].show == show { return i }
+    }
+    0
+}
+
+pub fn ShowAs.file_name(show: ShowAs) -> str { SHOW_AS[show.place()].file }
+
+/// Whether the file keeps it in an extension.
+pub fn ShowAs.is_in_extension(show: ShowAs) -> bool { SHOW_AS[show.place()].in_extension }
+
+pub fn ShowAs.op_name(show: ShowAs) -> str { SHOW_AS[show.place()].op }
+
+pub fn ShowAs.from_file(name: str) -> Option<ShowAs> {
+    for s in SHOW_AS {
+        if s.file == name { return .Some(s.show) }
+    }
+    .None
+}
+
+pub fn ShowAs.from_op(name: str) -> Option<ShowAs> {
+    for s in SHOW_AS {
+        if s.op == name { return .Some(s.show) }
+    }
+    .None
+}
+
+/// Whether it compares with an item of a field that has to be named.
+pub fn ShowAs.needs_field(show: ShowAs) -> bool {
+    show.needs_item()
+        || show is .RunningTotal | .PercentRunningTotal | .PercentOfParent | .RankAscending | .RankDescending
+}
+
+pub fn ShowAs.needs_item(show: ShowAs) -> bool { show is .PercentOf | .Difference | .PercentDifference }
+
+pub fn ShowAs.is_percent(show: ShowAs) -> bool {
+    !(show is .Normal | .Difference | .RunningTotal | .Index | .RankAscending | .RankDescending)
+}
+
+/// The item that others are compared with.
+@derive(Copy, Eq, Show)
+pub enum BaseItem { Previous, Next, Item(u32) }
+
+@derive(Eq, Show)
+pub struct DataField {
+    pub field: u32
+    pub name: str
+    pub function: PivotFunction = .Sum
+    pub show_as: ShowAs = .Normal
+    pub base_field: u32 = 0
+    pub base_item: BaseItem = .Item(0)
+    /// None when cells keep the format they have.
+    pub format: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum PivotOrder {
+    /// The order of the items, which a person can change.
+    Manual
+    Ascending
+    Descending
+}
+
+@derive(Eq, Show)
+pub struct PivotItem {
+    /// Its number among the items the cache shows for the field.
+    pub item: u32
+    pub hidden: bool = false
+    pub collapsed: bool = false
+    /// Whether the data no longer has it.
+    pub gone: bool = false
+    pub caption: Option<str> = .None
+}
+
+/// An item of a field.
+@derive(Copy, Eq, Show)
+pub struct FieldItem { pub field: u32, pub item: u32 }
+
+/// What a pivot table says about one field of its data.
+@derive(Eq, Show)
+pub struct PivotField {
+    pub caption: Option<str> = .None
+    /// Shares its column with the field after it.
+    pub compact: bool = true
+    /// Starts each item on a row of its own.
+    pub outline: bool = true
+    pub subtotal_on_top: bool = true
+    /// Whether it has the subtotal that follows the function of the values.
+    pub default_subtotal: bool = true
+    pub subtotals: Vec<PivotFunction> = []
+    pub items: Vec<PivotItem> = []
+    pub order: PivotOrder = .Manual
+    /// The data field whose values give the order.
+    pub order_by: Option<u32> = .None
+    /// The one column or row whose values count, as fields of the other axis with an item of each, from the outside in. Empty
+    /// for the totals.
+    pub order_in: Vec<FieldItem> = []
+    /// Shows items without data.
+    pub show_empty: bool = false
+    pub blank_line: bool = false
+    pub repeat_labels: bool = false
+    pub include_new: bool = false
+    /// For a filter: whether several items can be chosen.
+    pub several: bool = false
+}
+
+pub fn PivotField.is_compact(f: PivotField) -> bool { f.compact && f.outline }
+
+pub fn PivotField.has_subtotal(f: PivotField) -> bool { f.default_subtotal || !f.subtotals.is_empty() }
+
+/// A place among the rows or columns.
+@derive(Copy, Eq, Show)
+pub enum PivotAxis {
+    Field(u32)
+    /// The names of the data fields, when there are several.
+    Values
+}
+
+@derive(Copy, Eq, Show)
+pub struct PivotPage {
+    pub field: u32
+    /// The one item that is shown, by its number in the cache.
+    pub item: Option<u32> = .None
+}
+
+/// A filter by name, date, value, or rank.
+@derive(Eq, Show)
+pub struct PivotFilter {
+    pub field: u32
+    pub kind: PivotFilterKind
+    /// The data field that is compared.
+    pub measure: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum FilterCompare {
+    Equal
+    NotEqual
+    Greater
+    GreaterOrEqual
+    Less
+    LessOrEqual
+    Between
+    NotBetween
+    BeginsWith
+    NotBeginsWith
+    EndsWith
+    NotEndsWith
+    Contains
+    NotContains
+}
+
+@derive(Eq, Show)
+pub enum PivotFilterKind {
+    Name { compare: FilterCompare, first: str, second: str }
+    /// Compares the dates under a field, whose items may be groups of them. The time of day may not count.
+    Date { compare: FilterCompare, first: f64, second: f64, whole_days: bool }
+    Period(Period)
+    Value { compare: FilterCompare, first: f64, second: f64 }
+    /// The first or last items by their value.
+    Top { count: f64, top: bool }
+    /// The first items that make up a part of the total, in percent.
+    TopPercent { percent: f64, top: bool }
+    /// The first items that add up to a sum.
+    TopSum { sum: f64, top: bool }
+}
+
+pub fn PivotFilterKind.is_by_date(k: PivotFilterKind) -> bool { k is .Date { .. } || k is .Period(_) }
+
+/// Whether it compares a value, which has to be in the pivot table.
+pub fn PivotFilterKind.needs_value(k: PivotFilterKind) -> bool { !k.is_by_date() && !(k is .Name { .. }) }
+
+@derive(Eq, Show)
+pub struct PivotStyle {
+    pub name: Option<str> = .Some("PivotStyleLight16")
+    pub row_headers: bool = true
+    pub column_headers: bool = true
+    pub row_stripes: bool = false
+    pub column_stripes: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineKind {
+    Item
+    /// A subtotal, with its own function unless it follows the values.
+    Subtotal(Option<PivotFunction>)
+    Grand
+    Blank
+}
+
+/// One row below the headers, or one column of values.
+@derive(Eq, Show)
+pub struct PivotLine {
+    pub kind: LineKind = .Item
+    /// For each level the position in the field's items, or the number of the data field. Shorter than the axis for headers
+    /// and totals, and empty for grand totals.
+    pub path: Vec<u32> = []
+    pub data: u32 = 0
+}
+
+@derive(Eq, Show)
+pub struct PivotCaptions {
+    pub values: str = "Values"
+    pub grand: Option<str> = .None
+    pub rows: Option<str> = .None
+    pub columns: Option<str> = .None
+    /// Shown for cells without data.
+    pub missing: Option<str> = .None
+    /// Shown for cells with an error.
+    pub error: Option<str> = .None
+}
+
+/// Where a pivot table stands.
+@derive(Copy, Eq, Show)
+pub struct PivotFrame {
+    /// The cells with headers and values, without the filters above them.
+    pub area: Area
+    pub pages: u32 = 0
+    /// How many filters stand in a row or column before the next one starts. Zero is all of them.
+    pub wrap: u32 = 0
+    pub across: bool = false
+}
+
+/// Rows and blocks of columns that the filters take.
+fn PivotFrame.page_size(f: PivotFrame) -> (u32, u32) {
+    if f.pages == 0 { return (0, 0) }
+    let wrap = if f.wrap == 0 { f.pages } else { std.num.min(f.wrap, f.pages) }
+    let other = (f.pages - 1) / wrap + 1
+    if f.across && f.wrap > 0 { (other, wrap) } else { (wrap, other) }
+}
+
+/// Rows above the headers that belong to the pivot table, with the empty one.
+pub fn PivotFrame.rows_above(f: PivotFrame) -> u32 {
+    let rows = f.page_size().0
+    if rows == 0 { 0 } else { rows + 1 }
+}
+
+/// The cell with the name of a filter, as an area with the cell right of it, which holds what the filter shows.
+pub fn PivotFrame.page_cells(f: PivotFrame, at: u32) -> Area {
+    let (down, across) = f.page_size()
+    let top = f.area.top.saturating_sub(f.rows_above())
+    let (row, block) = if f.across && f.wrap > 0 { (at / across, at % across) } else { (at % down, at / down) }
+    let col = f.area.left + block * 3
+    Area { top: top + row, left: col, bottom: top + row, right: col + 1 }
+}
+
+/// The area of the filters.
+pub fn PivotFrame.page_area(f: PivotFrame) -> Option<Area> {
+    if f.pages == 0 { return .None }
+    let all = f.page_cells(0)
+    for at in 1..f.pages { all = all.union(f.page_cells(at)) }
+    .Some(all)
+}
+
+/// Everything that belongs to the pivot table.
+pub fn PivotFrame.whole(f: PivotFrame) -> Area {
+    let .Some(pages) = f.page_area() else { return f.area }
+    pages.union(f.area)
+}
+
+pub fn PivotFrame.touches(f: PivotFrame, area: Area) -> bool {
+    if f.area.touches(area) { return true }
+    for at in 0..f.pages {
+        if f.page_cells(at).touches(area) { return true }
+    }
+    false
+}
+
+@derive(Eq, Show)
+pub struct Pivot {
+    pub name: str = ""
+    pub part: str = ""
+    /// The place of its data in [[Workbook.pivot_caches]].
+    pub cache: u32 = 0
+    /// Whether the workbook counts days from 1904.
+    pub date1904: bool = false
+    /// The cells with headers and values, without the filters above them.
+    pub area: Area = Area {}
+    pub first_header_row: u32 = 0
+    pub first_data_row: u32 = 0
+    pub first_data_col: u32 = 0
+    /// One for each field of the data.
+    pub fields: Vec<PivotField> = []
+    /// Fields that a slicer or timeline filters, also when they are nowhere in the table.
+    pub sliced: Vec<u32> = []
+    pub rows: Vec<PivotAxis> = []
+    pub columns: Vec<PivotAxis> = []
+    pub pages: Vec<PivotPage> = []
+    /// How many filters stand below each other before the next column starts. Zero is all of them.
+    pub page_wrap: u32 = 0
+    pub page_across: bool = false
+    pub data: Vec<DataField> = []
+    pub filters: Vec<PivotFilter> = []
+    /// The row of grand totals at the bottom.
+    pub total_row: bool = false
+    /// The column of grand totals at the right.
+    pub total_column: bool = false
+    pub show_headers: bool = false
+    pub indent: u32 = 0
+    /// Whether a label is one merged cell beside or above everything that belongs to it.
+    pub merge_labels: bool = false
+    /// The form that new fields take.
+    pub compact: bool = false
+    pub outline: bool = false
+    pub fits_columns: bool = false
+    /// Whether the names of several values stand in the first row, without a heading above them.
+    pub hides_values_row: bool = false
+    pub captions: PivotCaptions = PivotCaptions {}
+    pub style: PivotStyle = PivotStyle {}
+    pub row_lines: Vec<PivotLine> = []
+    pub column_lines: Vec<PivotLine> = []
+    /// Why this layout cannot be worked out here, in plain words.
+    pub obstacle: Option<str> = .None
+}
+
+pub fn Pivot.frame(p: Pivot) -> PivotFrame {
+    PivotFrame { area: p.area, pages: p.pages.len().to_u32(), wrap: p.page_wrap, across: p.page_across }
+}
+
+pub fn Pivot.contains(p: Pivot, row: u32, col: u32) -> bool { p.frame().touches(Area.cell(row, col)) }
+
+pub fn Pivot.is_empty(p: Pivot) -> bool { p.rows.is_empty() && p.columns.is_empty() && p.data.is_empty() }
+
+/// The name of a field as the pivot table shows it.
+pub fn Pivot.field_name(p: Pivot, cache: PivotCache, field: u32) -> str {
+    let at = field.to_u64()
+    if at < p.fields.len() {
+        if p.fields[at].caption is .Some(caption) { return caption.clone() }
+    }
+    if at < cache.fields.len() { cache.fields[at].name.clone() } else { "" }
+}
+
+/// The name an item has in lists and labels. For many items give the formats of the field, which take time to read.
+pub fn Pivot.item_name(p: Pivot, cache: PivotCache, field: u32, item: PivotItem, formats: Option<LabelFormats>) -> str {
+    if item.caption is .Some(caption) { return caption.clone() }
+    let own = cache.fields[field.to_u64()]
+    let items = own.shown_items()
+    if item.item.to_u64() >= items.len() { return "" }
+    let shown = items[item.item.to_u64()]
+    match formats {
+        .Some(given) => shown.text(given, p.date1904)
+        .None => shown.text(LabelFormats.new(own.format), p.date1904)
+    }
+}
+
+/// Finds a field by the name in the data or the one shown here.
+pub fn Pivot.field(p: Pivot, cache: PivotCache, name: str) -> Option<u32> {
+    if cache.field(name) is .Some(field) { return .Some(field) }
+    let wanted = std.text.lower(trim(name))
+    for i in 0..p.fields.len() {
+        if p.fields[i].caption is .Some(caption) {
+            if std.text.lower(trim(caption)) == wanted { return .Some(i.to_u32()) }
+        }
+    }
+    .None
+}
+
+pub fn Pivot.is_on_axis(p: Pivot, field: u32) -> bool {
+    let own = PivotAxis.Field(field)
+    if p.rows.contains(own) || p.columns.contains(own) { return true }
+    p.page_of(field).is_some()
+}
+
+/// The filter above the pivot table for a field.
+pub fn Pivot.page_of(p: Pivot, field: u32) -> Option<PivotPage> {
+    for page in p.pages {
+        if page.field == field { return .Some(page) }
+    }
+    .None
+}
+
+/// Whether something chooses among the items of a field: its place in the table, or a slicer.
+pub fn Pivot.can_filter(p: Pivot, field: u32) -> bool { p.is_on_axis(field) || p.sliced.contains(field) }
+
+/// Whether the choice of items leaves this one in.
+pub fn Pivot.is_chosen(p: Pivot, field: u32, item: PivotItem) -> bool {
+    if p.page_of(field) is .Some(page) {
+        if page.item is .Some(only) { return item.item == only }
+    }
+    !item.hidden
+}
+
+/// Why the pivot table can only show its last values, if that is so.
+pub fn Pivot.why_fixed(p: Pivot, cache: PivotCache) -> Option<str> {
+    if p.why_only_excel(cache) is .Some(reason) { return .Some(reason.clone()) }
+    if cache.lacks_data() { .Some(NO_RECORDS) } else { .None }
+}
+
+/// Why nothing about it can be worked out here, also not with new data.
+pub fn Pivot.why_only_excel(p: Pivot, cache: PivotCache) -> Option<str> {
+    if p.obstacle.is_some() { p.obstacle.clone() } else { cache.obstacle.clone() }
+}
+
+/// Whether the data is somewhere else and the file has no copy of it.
+pub fn PivotCache.lacks_data(c: PivotCache) -> bool { c.source.is_outside() && c.records_part.is_none() }

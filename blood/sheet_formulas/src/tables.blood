@@ -1,0 +1,173 @@
+/// Which cells a part of a table stands for.
+namespace sheet_formulas
+
+/// Parts of tables that were looked up. Those that depend on the cell of the formula are not kept.
+@derive(Default)
+struct Tables {
+    /// By the numbers of the name and of what follows in brackets.
+    known: Vec<KnownTable> = []
+}
+
+@derive(Copy)
+struct KnownTable { name: u32, columns: u32, place: Place, error: Option<sheet_model.ErrorKind> }
+
+/// The cells of a part of a table, whose texts are in [[Code]].
+fn Calc.table(mut c: Calc, book: sheet_model.Workbook, key: Key, name: u32, columns: u32) -> Place fails { sheet_model.ErrorKind } {
+    for k in c.tables.known {
+        if k.name == name && k.columns == columns {
+            if k.error is .Some(error) { fail error }
+            return k.place
+        }
+    }
+    let written = c.code.text(columns).to_owned()
+    let found = try table_place(book, key, c.code.text(name), written)
+    let depends_on_cell = name == 0 || written.contains("@") || std.text.ascii_lower_str(written).contains("#this row")
+    if !depends_on_cell && c.tables.known.len() < 256 {
+        c.tables.known.push(match found {
+            .Ok(place) => KnownTable { name, columns, place, error: .None }
+            .Err(error) => KnownTable { name, columns, place: Place.none(), error: .Some(error) }
+        })
+    }
+    found?
+}
+
+/// Columns in the brackets of a table, from one to another.
+struct ColumnNames { first: str, last: Option<str> }
+
+/// The name of a column without the marks before signs with a meaning.
+fn plain_column(text: str) -> str {
+    let out = ""
+    let is_marked = false
+    for c in text.chars() {
+        if c == '\'' && !is_marked {
+            is_marked = true
+            continue
+        }
+        is_marked = false
+        out.push_scalar(c)
+    }
+    out
+}
+
+/// Where a bracketed part ends that is at the start of a text.
+fn part_end(text: str) -> Option<u64> {
+    let b: [u8] = text
+    let is_marked = false
+    for i in 0..b.len() {
+        if b[i] == ']' && !is_marked { return .Some(i) }
+        is_marked = b[i] == '\'' && !is_marked
+    }
+    .None
+}
+
+/// What is between the brackets behind the name of a table.
+struct TablePart {
+    /// In small letters.
+    specifiers: Vec<str> = []
+    spans: Vec<ColumnNames> = []
+    is_this_row: bool = false
+}
+
+fn read_table_part(columns: str) -> Option<TablePart> {
+    if columns.len() < 2 || !columns.starts_with("[") || !columns.ends_with("]") { return .None }
+    let part = TablePart {}
+    let inner = sheet_model.trim(columns[1..columns.len() - 1])
+    if inner.starts_with("@") {
+        part.is_this_row = true
+        inner = sheet_model.trim(inner[1..inner.len()])
+    }
+    if !inner.is_empty() && !inner.starts_with("[") {
+        if inner.starts_with("#") { part.specifiers.push(std.text.ascii_lower_str(inner.to_owned())) } else { part.spans.push(ColumnNames { first: plain_column(inner), last: .None }) }
+        return .Some(part)
+    }
+    // A list of bracketed parts, where a colon joins two columns.
+    let joins = false
+    while !inner.is_empty() {
+        let end = part_end(inner) ?? return .None
+        if end == 0 { return .None }
+        let own = inner[1..end].clone()
+        if joins {
+            if part.spans.is_empty() { return .None }
+            part.spans[part.spans.len() - 1].last = .Some(plain_column(own))
+        } else if own.starts_with("#") {
+            part.specifiers.push(std.text.ascii_lower_str(own))
+        } else {
+            part.spans.push(ColumnNames { first: plain_column(own), last: .None })
+        }
+        inner = sheet_model.trim_start(inner[end + 1..inner.len()])
+        joins = inner.starts_with(":")
+        while inner.starts_with(",") || inner.starts_with(":") { inner = inner[1..inner.len()] }
+        inner = sheet_model.trim_start(inner)
+        if !inner.is_empty() && !inner.starts_with("[") { return .None }
+    }
+    .Some(part)
+}
+
+fn column_of(table: sheet_model.Table, name: str) -> u32 fails { sheet_model.ErrorKind } {
+    for i in 0..table.columns.len() {
+        if same_name(table.columns[i], name) { return table.area.left + i.to_u32() }
+    }
+    fail .Ref
+}
+
+/// The cells of a part of a table for the formula in the cell `key`. A table without a name is the one around that cell.
+fn table_place(book: sheet_model.Workbook, key: Key, name: str, columns: str) -> Place fails { sheet_model.ErrorKind } {
+    let sheet: u64 = 0
+    let at: Option<u64> = .None
+    while sheet < book.sheets.len() {
+        let tables = book.sheets[sheet].tables.view_of()
+        for i in 0..tables.len() {
+            let is_it = if name.is_empty() { sheet == key.sheet.to_u64() && tables[i].area.contains(key.row, key.col) } else { same_name(tables[i].name, name) }
+            if is_it {
+                at = .Some(i)
+                break
+            }
+        }
+        if at.is_some() { break }
+        sheet += 1
+    }
+    let .Some(found) = at else { fail .Ref }
+    let part = read_table_part(columns) ?? fail .Ref
+    let area = book.sheets[sheet].tables[found].area
+    let data = book.sheets[sheet].tables[found].data_area()
+    if part.spans.len() > 0 {
+        let first = column_of(book.sheets[sheet].tables[found], part.spans[0].first)?
+        let last = if part.spans[0].last is .Some(own) { column_of(book.sheets[sheet].tables[found], own)? } else { first }
+        area.left = std.num.min(first, last)
+        area.right = std.num.max(first, last)
+    }
+    let own_sheet = sheet.to_u32()
+    if part.is_this_row || part.has("#this row") {
+        let inside = data ?? fail .Value
+        if key.sheet != own_sheet || key.row < inside.top || key.row > inside.bottom { fail .Value }
+        area.top = key.row
+        area.bottom = key.row
+        return Place { sheet: own_sheet, area }
+    }
+    if part.has("#all") { return Place { sheet: own_sheet, area } }
+    let whole = book.sheets[sheet].tables[found].area
+    let rows: Option<sheet_model.Area> = .None
+    if part.has("#headers") {
+        if book.sheets[sheet].tables[found].header_rows == 0 { fail .Ref }
+        rows = .Some(sheet_model.Area.cell(whole.top, 0))
+    }
+    if part.has("#data") || part.specifiers.is_empty() {
+        let own = data ?? fail .Ref
+        let inside = sheet_model.Area { top: own.top, left: 0, bottom: own.bottom, right: 0 }
+        rows = .Some(if rows is .Some(before) { before.union(inside) } else { inside })
+    }
+    if part.has("#totals") {
+        if book.sheets[sheet].tables[found].totals_rows == 0 { fail .Ref }
+        let own = sheet_model.Area.cell(whole.bottom, 0)
+        rows = .Some(if rows is .Some(before) { before.union(own) } else { own })
+    }
+    let used = rows ?? fail .Ref
+    area.top = used.top
+    area.bottom = used.bottom
+    Place { sheet: own_sheet, area }
+}
+
+fn TablePart.has(p: TablePart, specifier: str) -> bool {
+    for own in p.specifiers { if own == specifier { return true } }
+    false
+}

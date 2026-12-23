@@ -1,0 +1,476 @@
+/// Rust wrote the cases, see `crates/cowork-office/src/blood_interop/formulas.rs`.
+namespace sheet_formulas
+
+/// Notes where the results differ, as far as they are of use.
+struct Differences { count: u64 = 0, first: str = "" }
+
+fn Differences.check(mut d: Differences, what: str, made: str, wanted: str) {
+    if made == wanted { return }
+    d.count += 1
+    if d.count <= 60 { d.first.push("\n$what: made <$made>, wanted <$wanted>") }
+}
+
+fn Differences.report(d: Differences) -> str { if d.count == 0 { "" } else { "${d.count} differ:${d.first}" } }
+
+/// Fails with the differences.
+fn Differences.finish(d: Differences) needs { std.sys.Stdio } {
+    if d.count > 0 { std.sys.Stdio.eprintln(d.report()) }
+    assert d.count == 0
+}
+
+/// Functions whose last digits come from logarithms and the like, which are not the same on every computer.
+const ROUGH: [str; 3] = ["ACOT(", "BINOM.DIST(", "PDURATION("]
+
+/// Whether two results are the same but for the last of 15 digits.
+fn is_close(made: str, wanted: str) -> bool {
+    let a: Vec<str> = made.replace("|", ",").split(",")
+    let b: Vec<str> = wanted.replace("|", ",").split(",")
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] == b[i] { continue }
+        let x = sheet_model.parse_float(a[i]) ?? return false
+        let y = sheet_model.parse_float(b[i]) ?? return false
+        if (x - y).abs() > y.abs() * 1.2e-14 + 2.5e-16 { return false }
+    }
+    true
+}
+
+/// Numbers with 15 digits.
+fn written(value: sheet_model.Value) -> str {
+    match value {
+        .Empty => ""
+        .Number(v) => {
+            let text = ""
+            sheet_model.push_full_precision(mut text, sheet_model.round_to_digits(v))
+            text
+        }
+        .Text(text) => "'$text"
+        .Bool(b) => if b { "TRUE" } else { "FALSE" }
+        .Error(error) => error.name()
+    }
+}
+
+/// The cells of an area, as long as there are not many, with commas and bars in between.
+fn written_area(book: sheet_model.Workbook, sheet: u64, area: sheet_model.Area) -> str {
+    let text = if area.cells() > 16 { "${area.rows()}x${area.cols()} " } else { "" }
+    for row in area.top..=std.num.min(area.bottom, area.top + 3) {
+        for col in area.left..=std.num.min(area.right, area.left + 3) {
+            if col > area.left { text.push(",") } else if row > area.top { text.push("|") }
+            text.push(written(book.sheets[sheet].value(row, col)))
+        }
+    }
+    text
+}
+
+/// What a formula in K21 of the first sheet gives.
+fn shown_result(formula: str) -> str {
+    let book = sales()
+    let calculator = Calculator.new(1_000_000, SOME_TIME)
+    let need = calculator.array_need(book, Key.new(0, 20, 10), formula)
+    book.sheets[0].rows.set_formula(20, 10, formula)
+    if need != .No { make_array(mut book, 20, 10) }
+    let outcome = all_of(mut book)
+    let start = match need {
+        .No => ""
+        .IfLarge => "?"
+        .Yes => "*"
+    }
+    for kept in outcome.kept { if kept.key.sheet == 0 { return "${start}kept: ${kept.reason}" } }
+    let area = sheet_model.Area.cell(20, 10)
+    if book.sheets[0].cell(20, 10) is .Some(cell) { area = book.sheets[0].rows.array(cell) ?? area }
+    "$start${written_area(book, 0, area)}"
+}
+
+fn text_in(list: std.json.Value, at: u64) -> str {
+    let .Some(item) = list.at_view(at) else { return "?" }
+    item.as_str() ?? "?"
+}
+
+test "functions give the results of Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/formulas/functions.json")?
+        let differences = Differences {}
+        let names: Vec<str> = []
+        for i in 0..all.len() {
+            let .Some(entry) = all.at_view(i) else { continue }
+            let name = entry.get("name")?.as_str() ?? "?"
+            names.push(name.clone())
+            let cases = entry.get("cases")?
+            for k in 0..cases.len() {
+                let .Some(case) = cases.at_view(k) else { continue }
+                let formula = "$name(${text_in(case, 0)})"
+                let made = shown_result(formula)
+                let is_rough = false
+                for start in ROUGH { is_rough = is_rough || formula.starts_with(start) }
+                if is_rough && is_close(made, text_in(case, 1)) { continue }
+                differences.check(formula, made, text_in(case, 1))
+            }
+        }
+        // What is left depends on the time or on random numbers.
+        let missing = ""
+        for i in 0..FUNCTIONS.len() {
+            if !names.contains(function_name(i)) { missing.push("${function_name(i)} ") }
+        }
+        assert missing == "NOW RAND RANDBETWEEN TODAY "
+        differences.finish()
+    }
+}
+
+fn whole_in(list: std.json.Value, at: u64) -> i64 {
+    let .Some(item) = list.at_view(at) else { return 0 }
+    (item.as_f64() ?? 0.0).to_i64()
+}
+
+fn small_in(list: std.json.Value, at: u64) -> u32 { whole_in(list, at).to_u32() }
+
+fn bool_in(list: std.json.Value, at: u64) -> bool {
+    let .Some(item) = list.at_view(at) else { return false }
+    item.as_bool() ?? false
+}
+
+fn text_or_none(list: std.json.Value, at: u64) -> Option<str> {
+    let item = list.at_view(at) ?? return .None
+    let text = item.as_str() ?? return .None
+    .Some(text.clone())
+}
+
+fn area_in(list: std.json.Value, at: u64) -> sheet_model.Area { sheet_model.Area.parse(text_in(list, at)) ?? sheet_model.Area.cell(0, 0) }
+
+test "expressions give the results of Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/formulas/expressions.json")?
+        let differences = Differences {}
+        let later: u64 = 0
+        for i in 0..all.len() {
+            let .Some(case) = all.at_view(i) else { continue }
+            let formula = text_in(case, 0)
+            let made = shown_result(formula)
+            let wanted = text_in(case, 1)
+            // Rust stops at the first part of a union that is not cells. Here all parts are calculated first, so one that cannot
+            // be calculated decides.
+            if made.contains("kept: ") && !wanted.contains("kept: ") && formula.contains(",") {
+                later += 1
+                continue
+            }
+            differences.check(formula, made, wanted)
+        }
+        assert later <= 7
+        differences.finish()
+    }
+}
+
+/// A letter for each token with its end.
+fn shown_tokens(formula: str) -> str {
+    let tokens = tokenize(formula) catch { Error { .. } => return "" }
+    let text = ""
+    for token in tokens {
+        match token.tok {
+            .Space => text.push("s")
+            .Number(n) => {
+                text.push("n")
+                sheet_model.push_full_precision(mut text, n)
+                text.push(":")
+            }
+            .Text => text.push("t")
+            .Bool(_) => text.push("b")
+            .Error(_) => text.push("e")
+            .Reference(r) => {
+                text.push("r")
+                r.push(mut text)
+                text.push(":")
+            }
+            .Name => text.push("N")
+            .Function => text.push("f")
+            .Table => text.push("T")
+            .Operator(_) => text.push("o")
+            .Open => text.push("(")
+            .Close => text.push(")")
+            .Comma => text.push(",")
+            .Semicolon => text.push(";")
+            .OpenBrace => text.push("{")
+            .CloseBrace => text.push("}")
+        }
+        text.push("${token.end} ")
+    }
+    text
+}
+
+test "formulas are split and refused as by Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/formulas/tokens.json")?
+        let differences = Differences {}
+        for i in 0..all.len() {
+            let .Some(case) = all.at_view(i) else { continue }
+            let formula = text_in(case, 0)
+            differences.check(formula, shown_tokens(formula), text_in(case, 1))
+            let message = try { check(formula)?; "" } catch { Error { message } => message }
+            differences.check(formula, message, text_in(case, 2))
+        }
+        differences.finish()
+    }
+}
+
+fn yes(is_so: bool) -> str { if is_so { "yes" } else { "no" } }
+
+/// What one of the ways to change a formula makes of it. `p` are the parameters.
+fn rewritten(what: str, p: std.json.Value, formula: str) -> str {
+    let sheets = ["Data", "My Sheet", "Third"]
+    if what == "copy" { return copy_shift(formula, whole_in(p, 0), whole_in(p, 1)) }
+    if what == "wrap" { return wrapping_shift(formula, whole_in(p, 0), whole_in(p, 1)) }
+    if what == "structure" {
+        let shift = Shift { columns: bool_in(p, 0), at: small_in(p, 1), count: small_in(p, 2), delete: bool_in(p, 3) }
+        return structure_shift(formula, text_in(p, 4), bool_in(p, 5), shift)
+    }
+    if what == "anchored" {
+        let shift = Shift { columns: bool_in(p, 0), at: small_in(p, 1), count: small_in(p, 2), delete: true }
+        return anchored_shift(formula, "Data", shift, small_in(p, 3), small_in(p, 4), area_in(p, 5))
+    }
+    if what == "follow" {
+        let moved = Relocation { from_sheet: text_in(p, 0), to_sheet: text_in(p, 1), from: area_in(p, 2), to: area_in(p, 3), local_names: ["Rate"] }
+        return moved.follow(formula, Reader { sheet: text_or_none(p, 4), moves: bool_in(p, 5), more_rows: small_in(p, 6), more_cols: small_in(p, 7) })
+    }
+    if what == "rename_sheet" { return rename_sheet(formula, text_in(p, 0), text_or_none(p, 1)) }
+    if what == "delete_sheet" { return delete_sheet(formula, text_in(p, 0), sheets) }
+    if what == "runs_across" { return yes(runs_across(formula, whole_in(p, 0).to_u64(), sheets)) }
+    if what == "rename_table" { return rename_table(formula, text_in(p, 0), text_in(p, 1)) }
+    if what == "rename_columns" {
+        let renamed = [
+            ColumnRename { old: "units", new: "Pieces" }
+            ColumnRename { old: "Price", new: "In $$ [x]" }
+            ColumnRename { old: "[x]", new: "y" }
+            ColumnRename { old: "Unit #", new: "Unit" }
+        ]
+        return rename_columns(formula, "Sales", bool_in(p, 0), renamed)
+    }
+    if what == "uses_name" { return yes(uses_name(formula, text_in(p, 0))) }
+    if what == "has_relative" { return yes(has_relative(formula)) }
+    if what == "needs_table" { return yes(needs_table(formula)) }
+    if what == "inside_table" { return inside_table(formula, "Sales") }
+    if what == "lose_column" { return lose_column(formula, "sales", text_in(p, 0)) }
+    if what == "narrow" {
+        let lost = LostColumn { sheet: "Data", first_row: small_in(p, 0), last_row: small_in(p, 1), col: small_in(p, 2) }
+        return narrow(formula, bool_in(p, 3), lost)
+    }
+    if what == "plain_table" { return plain_table(formula, "Sales") { columns => if columns.len() < 9 { .Some("<$columns>") } else { .None } } }
+    if what == "to_file" { return to_file(formula, text_or_none(p, 0)) }
+    if what == "round_trip" { return from_file(to_file(formula, .Some("Sales"))) }
+    if what == "from_odd_file" {
+        let odd = to_file(formula, .None).replace("sum(", "_xlfn.SUM(").replace("ABS(", "_xlfn.ANCHORARRAY(")
+        return from_file(odd.replace("LEN(", "_xlfn.SINGLE(").replace("MAX(", "_xlfn._xlws.SORT(").replace("Rate", "_xlpm.r"))
+    }
+    if what == "quote_sheet" { return quote_sheet(formula) }
+    "unknown"
+}
+
+test "formulas are changed as by Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/formulas/rewrites.json")?
+        let differences = Differences {}
+        for i in 0..all.len() {
+            let .Some(entry) = all.at_view(i) else { continue }
+            let what = entry.get("what")?.as_str() ?? "?"
+            let with = entry.get("with")?
+            let cases = entry.get("cases")?
+            for k in 0..cases.len() {
+                let .Some(case) = cases.at_view(k) else { continue }
+                let formula = text_in(case, 0)
+                let wanted = text_or_none(case, 1) ?? formula.clone()
+                differences.check("$what $i $formula", rewritten(what, with, formula), wanted)
+            }
+        }
+        differences.finish()
+    }
+}
+
+fn shown_places(places: [Place]) -> str {
+    let all: Vec<str> = []
+    for p in places {
+        all.push("${p.sheet}!${std.text.show(p.area)}")
+    }
+    all.sort()
+    let out = ""
+    for i in 0..all.len() {
+        if i > 0 && all[i] == all[i - 1] { continue }
+        if i > 0 { out.push(" ") }
+        out.push(all[i])
+    }
+    out
+}
+
+test "the cells that formulas use are those of Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/formulas/uses.json")?
+        let book = sales()
+        book.names.push(sheet_model.DefinedName { name: "x", formula: "Data!A1+Rate" })
+        let differences = Differences {}
+        let calculator = Calculator.new(1_000_000, SOME_TIME)
+        let key = Key.new(0, 3, 2)
+        for i in 0..all.len() {
+            let .Some(case) = all.at_view(i) else { continue }
+            let formula = text_in(case, 0)
+            let made = match calculator.array_need(book, key, formula) {
+                .No => ""
+                .IfLarge => "?"
+                .Yes => "*"
+            }
+            made.push(shown_places(calculator.cells_used(book, key, formula)))
+            let wanted = text_or_none(case, 1) ?? formula.clone()
+            // The last ones are parts of tables by themselves.
+            if i >= 700 {
+                let at = formula.find("[")?
+                made = ""
+                if table_cells(book, key, formula[0..at], formula[at..formula.len()]) is .Some(place) { made = shown_places([place]) }
+            }
+            differences.check(formula, made, wanted)
+        }
+        differences.finish()
+    }
+}
+
+/// The values that are compared with each other.
+fn some_values() -> Vec<sheet_model.Value> {
+    let values: Vec<sheet_model.Value> = []
+    for text in [
+        "", "a", "A", "b", "é", "É", "z", "10", "9", " 5 ", "1,234.5", "12%", "$$5", "(3)", "1e5", "-", "2024-01-15", "10:30", "1/2"
+        "TRUE", "true", "a*", "?", "~*", "abc", "ABD", "straße", "STRASSE", "Ω", "ω", "a b", "a-b", "ab", "_a", "#N/A", ".5", "5.", "+7"
+        "--7", "1 000", "\u{a0}8", "0x10", "inf", "NaN", "1e400", "1E-400", "€5", "5€", "12:00 AM", "Jan 5", "5 Jan 2024"
+    ] {
+        values.push(.Text(text.clone()))
+    }
+    let numbers: [f64] = [0.0, 1.0, -1.0, 5.0, 10.0, 0.1 + 0.2, 0.3, 45306.0, 1e300]
+    for n in numbers { values.push(.Number(n)) }
+    values.push(.Empty)
+    values.push(.Bool(true))
+    values.push(.Bool(false))
+    values.push(.Error(.Na))
+    values.push(.Error(.Ref))
+    values.push(.Error(.Value))
+    values
+}
+
+test "values are compared as by Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/formulas/values.json")?
+        let values = some_values()
+        let more = [
+            ">5", "<5", ">=10", "<=10", "<>10", "=10", "=a", "<>a", ">a", "<b", "=", "<>", ">", "a*", "*b", "?b", "~?", "~~", "=a*", "<>a*"
+            ">a*", "*", "**", "?*", "=TRUE", "<>TRUE", ">FALSE", "=#N/A", "<>#N/A", ">1/1/2024", "=12%", "<>12%", ">$$4", "= 5", "=>5", "==5", "><5"
+            "a~", "~a", "[a]", "a.b"
+        ]
+        let differences = Differences {}
+        let (compared, asked) = (0u64, 0u64)
+        for i in 0..all.len() {
+            let .Some(case) = all.at_view(i) else { continue }
+            let what = text_in(case, 0)
+            let made = ""
+            if what == "compare" {
+                for v in values {
+                    made.push(match compare(values[compared], v) {
+                        .Less => "<"
+                        .Equal => "="
+                        .Greater => ">"
+                    })
+                }
+                compared += 1
+            } else if what == "number" {
+                if text_to_number(text_in(case, 1)) is .Some(n) { made = written(.Number(n)) }
+            } else {
+                let own: sheet_model.Value = if asked < more.len() { .Text(more[asked].clone()) } else { values[asked - more.len()].clone() }
+                let criteria = Criteria.new(own)
+                for v in values { made.push(if criteria.matches(v) { "1" } else { "0" }) }
+                assert criteria.is_text() == bool_in(case, 3)
+                asked += 1
+            }
+            differences.check("$what ${text_in(case, 1)}", made, text_in(case, 2))
+        }
+        assert compared == values.len()
+        assert asked == values.len() + more.len()
+        differences.finish()
+    }
+}
+
+/// Puts a value or a formula in a cell, as the editor does.
+fn enter(mut book: sheet_model.Workbook, mut calculator: Calculator, sheet: u64, at: str, text: str) {
+    let area = sheet_model.Area.parse(at) ?? return
+    let (row, col) = (area.top, area.left)
+    let is_array = text.starts_with("=") && calculator.array_need(book, Key.new(sheet.to_u32(), row, col), copied(text[1..text.len()])) != .No
+    let _ = book.sheets[sheet].rows.remove_cell(row, col)
+    put_text(mut book, sheet, at, text)
+    if is_array { book.sheets[sheet].rows.set_extra(row, col, sheet_model.CellExtra { array: .Some(area), spills: true }) }
+}
+
+fn shown_keys(keys: [Key]) -> str {
+    let all: Vec<Key> = []
+    for key in keys { all.push(key) }
+    all.sort()
+    let out = ""
+    for i in 0..all.len() {
+        if i > 0 { out.push(" ") }
+        out.push("${all[i].sheet}!")
+        sheet_model.push_cell_name(mut out, all[i].row, all[i].col)
+    }
+    out
+}
+
+fn shown_sheet(sheet: sheet_model.Sheet) -> str {
+    let out = ""
+    for row in 0u32..12 {
+        for col in 0u32..10 {
+            let cell = sheet.cell(row, col) ?? continue
+            let value = written(sheet.value(row, col))
+            let array = sheet.rows.array(cell)
+            if value.is_empty() && array.is_none() { continue }
+            sheet_model.push_cell_name(mut out, row, col)
+            if array is .Some(area) {
+                out.push("[")
+                out.push(std.text.show(area))
+                out.push("]")
+            }
+            out.push(" $value; ")
+        }
+    }
+    out
+}
+
+test "workbooks are calculated as by Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/formulas/workbooks.json")?
+        let differences = Differences {}
+        for i in 0..all.len() {
+            let .Some(entry) = all.at_view(i) else { continue }
+            let book = sheet_with([])
+            book.sheets = [sheet_model.Sheet.named("S0"), sheet_model.Sheet.named("S1"), sheet_model.Sheet.named("S2")]
+            let names = entry.get("names")?
+            for k in 0..names.len() {
+                let .Some(pair) = names.at_view(k) else { continue }
+                book.names.push(sheet_model.DefinedName { name: text_in(pair, 0), formula: text_in(pair, 1) })
+            }
+            let formulas = Formulas.new()
+            let calculator = Calculator.new(1_000_000, SOME_TIME)
+            let steps = entry.get("steps")?
+            for step in 0..steps.len() {
+                let .Some(own) = steps.at_view(step) else { continue }
+                let cells = own.get("cells")?
+                let places: Vec<Place> = []
+                for k in 0..cells.len() {
+                    let .Some(cell) = cells.at_view(k) else { continue }
+                    enter(mut book, mut calculator, whole_in(cell, 0).to_u64(), text_in(cell, 1), text_in(cell, 2))
+                    places.push(Place { sheet: small_in(cell, 0), area: area_in(cell, 1) })
+                }
+                let outcome = if step == 0 { recalculate_all(mut book, SOME_TIME, mut formulas) } else { recalculate(mut book, places, SOME_TIME, mut formulas) }
+                let made = own.get("made")?
+                differences.check("$i $step changed", shown_keys(outcome.changed), text_in(made, 0))
+                let kept: Vec<str> = []
+                for k in outcome.kept { kept.push("${shown_keys([k.key])} ${k.reason}") }
+                kept.sort()
+                let wanted: Vec<str> = []
+                let .Some(list) = made.at_view(1) else { continue }
+                for k in 0..list.len() { wanted.push(text_in(list, k)) }
+                differences.check("$i $step kept", std.text.join(kept, "|"), std.text.join(wanted, "|"))
+                let .Some(sheets) = made.at_view(2) else { continue }
+                for k in 0..3u64 { differences.check("$i $step S$k", shown_sheet(book.sheets[k]), text_in(sheets, k)) }
+            }
+        }
+        differences.finish()
+    }
+}

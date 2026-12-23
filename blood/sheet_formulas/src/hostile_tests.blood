@@ -1,0 +1,232 @@
+/// What somebody could write to break the calculation: nothing here may trap, loop or need much memory.
+namespace sheet_formulas
+
+const ARGUMENTS: [str; 54] = [
+    "", "0", "1", "2", "3", "-1", "0.5", "-2.5", "15", "16", "255", "1E9", "-1E9", "1E15", "1E300", "-1E300", "1E-300", "45292", "2958465"
+    "TRUE", "FALSE", "\"\"", "\"a\"", "\"é😀b\"", "\"12\"", "\"*\"", "\"~\"", "\">1\"", "\"yyyy-mm-dd\"", "\"#,##0.00\"", "\"2024-02-30\""
+    "#N/A", "{1,2,3}", "{1;2}", "{1,2;3,4}", "{1,2,3;4,5,6}", "{\"a\",TRUE;#N/A,0}", "A1", "A1:A6", "B2:B5", "A1:D6", "A2:D2", "Z90:Z95"
+    "F:F", "2:2", "XFD1048576", "LAMBDA(x,x)", "LAMBDA(a,b,a+b)", "SEQUENCE(3)", "SEQUENCE(2,3)", "A:XFD", "1E18", "9.3E18", "-9.3E18"
+]
+
+fn next_random(state: u64) -> u64 {
+    let s = state
+    s = s ^ s << 13
+    s = s ^ s >> 7
+    s ^ s << 17
+}
+
+/// Whatever a function is given, it answers with a value, an error or a reason.
+fn check_arguments(rounds: u64, first: u64, step: u64) {
+    let state: u64 = 0x2545_f491_4f6c_dd1d ^ first << 7
+    let calculated: u64 = 0
+    for at in 0..FUNCTIONS.len() {
+        if at % step != first { continue }
+        let least = FUNCTIONS[at].min
+        let most = std.num.min(FUNCTIONS[at].max, least + 5)
+        for _ in 0..rounds {
+            state = next_random(state)
+            let count = least.to_u64() + state % (most - least + 1).to_u64()
+            let formula = function_name(at)
+            formula.push("(")
+            for i in 0..count {
+                state = next_random(state)
+                if i > 0 { formula.push(",") }
+                formula.push(ARGUMENTS[state % ARGUMENTS.len()])
+            }
+            formula.push(")")
+            let book = sales()
+            let _ = book.sheets[0].rows.set_formula(20, 10, formula)
+            make_array(mut book, 20, 10)
+            calculated += all_of(mut book).calculated
+        }
+    }
+    assert calculated > 0
+}
+
+test "no arguments break a function, first part" { check_arguments(12, 0, 4) }
+
+test "no arguments break a function, second part" { check_arguments(12, 1, 4) }
+
+test "no arguments break a function, third part" { check_arguments(12, 2, 4) }
+
+test "no arguments break a function, fourth part" { check_arguments(12, 3, 4) }
+
+/// Formulas that are as deep or as long as they can be.
+fn deep_formulas() -> Vec<str> {
+    let all: Vec<str> = []
+    for part in ["(", "-", "@", "{", "SUM(", "IF(1,", "A1:", "1+", "1^", "A1 ", "1,", "\"\"&", "LET(x,1,", "LAMBDA(x,", "-@", "[", "'", "#", "INDEX(A:A,", "NOT("] {
+        all.push(repeated(part, 8192 / part.len()))
+        let closed = repeated(part, 90)
+        closed.push("1")
+        if part.contains("(") { closed.push(repeated(")", 90)) }
+        all.push(closed)
+    }
+    for part in ["%", "#", "+1", ":A1", " A1", ",A1", "(1)", "&\"x\"", "=1"] {
+        let long = "A1"
+        long.push(repeated(part, 8100 / part.len()))
+        all.push(long)
+    }
+    let united = "SUM(("
+    united.push(repeated("A:XFD,", 1300))
+    united.push("A1))")
+    all.push(united)
+    all
+}
+
+test "deep and long formulas are calculated or refused" {
+    for formula in deep_formulas() {
+        let book = sales()
+        let _ = book.sheets[0].rows.set_formula(20, 10, formula)
+        let outcome = all_of(mut book)
+        assert outcome.kept.len() <= 1
+        let calculator = Calculator.new(1_000_000, SOME_TIME)
+        let _ = calculator.array_need(book, Key.new(0, 20, 10), formula)
+        let _ = calculator.cells_used(book, Key.new(0, 20, 10), formula)
+        let _ = is_reference(formula)
+    }
+}
+
+test "deep and long formulas are changed" {
+    let shift = Shift { at: 0, count: 3, delete: true }
+    let moved = relocation("Out", "A1:C5", "E4:G8")
+    for formula in deep_formulas() {
+        let stored = to_file(formula, .Some("T"))
+        let _ = from_file(stored)
+        assert from_file(formula) == formula
+        let _ = structure_shift(formula, "S", true, shift)
+        let _ = anchored_shift(formula, "S", shift, 4, 4, sheet_model.Area.new(1, 4, 9, 9))
+        let _ = moved.follow(formula, Reader { sheet: .Some("My data"), moves: true })
+        let _ = delete_sheet(formula, "S", ["S", "T"])
+        let _ = rename_columns(formula, "T", true, [ColumnRename { old: "", new: "]" }])
+        let _ = lose_column(formula, "", "")
+        let _ = quote_sheet(formula)
+    }
+    let signs = repeated("_xlfn.SINGLE(", 600)
+    signs.push("A1")
+    signs.push(repeated(")", 600))
+    assert to_file(from_file(signs), .None) == signs
+}
+
+/// Runs formulas that ask for more than there can be.
+fn check_stops(formulas: [str]) {
+    for formula in formulas {
+        let book = sales()
+        let _ = book.sheets[0].rows.set_formula(20, 10, formula)
+        make_array(mut book, 20, 10)
+        let outcome = all_with_little_work(mut book)
+        // When nothing is left of the work one calculation may do, the other formula keeps its value as well.
+        assert outcome.kept.len() <= 2
+    }
+}
+
+test "formulas over whole sheets stop" {
+    check_stops([
+        "SUM(A:XFD)"
+        "SUM(1:1048576)"
+        "SUMPRODUCT(A:XFD)"
+        "SUMPRODUCT(A:XFD*2)"
+        "SUM(A:XFD*A:XFD)"
+        "MMULT(A:XFD,A:XFD)"
+        "TRANSPOSE(A:XFD)"
+        "SORT(A:XFD)"
+        "UNIQUE(A:XFD)"
+        "TEXTJOIN(\",\",FALSE,A:XFD)"
+        "CONCAT(A:XFD,A:XFD)"
+        "COUNTIF(A:XFD,\"*a*b*c*\")"
+        "COUNTIFS(A:XFD,1,A:XFD,2)"
+        "SUMIFS(A:XFD,A:XFD,\"<>\")"
+        "XLOOKUP(5,A:XFD,A:XFD)"
+        "IRR(A:XFD)"
+        "INDEX(A:XFD,1048576,16384)"
+        "CHOOSECOLS(A:XFD,1,2,3)"
+        "VSTACK(A:XFD,A:XFD)"
+        "FREQUENCY(A:XFD,A:XFD)"
+        "SERIESSUM(2,1,1,A:XFD)"
+        "SUMPRODUCT((A:A<>\"\")/COUNTIF(A:A,A:A&\"\"))"
+        "AGGREGATE(14,6,A:XFD/(A:XFD>1),1)"
+    ])
+}
+
+test "formulas that make too much stop" {
+    check_stops([
+        "SEQUENCE(1048576,16384)"
+        "SEQUENCE(1E300)"
+        "MAKEARRAY(1048576,16384,LAMBDA(a,b,a))"
+        "MUNIT(1048576)"
+        "EXPAND(1,1048576,16384,0)"
+        "REPT(\"x\",1E9)"
+        "REPT(\"xy\",9.3E18)"
+        "REPT(REPT(\"x\",32767),32767)"
+        "LET(a,REPT(\"x\",32767),b,a&a,c,b&b,d,c&c,LEN(d&d))"
+        "REDUCE(\"x\",SEQUENCE(1000),LAMBDA(a,b,a&a))"
+        "LET(f,LAMBDA(f,n,f(f,n+1)),f(f,1))"
+        "LET(f,LAMBDA(f,n,f(f,n+1)+f(f,n+2)),f(f,1))"
+        "SCAN(0,SEQUENCE(1000000),LAMBDA(a,b,a+b))"
+        "SUBSTITUTE(REPT(\"a\",32767),\"a\",REPT(\"b\",32767))"
+        "SEARCH(REPT(\"*a\",1000),REPT(\"a\",32767))"
+        "SEARCH(REPT(\"*a\",1000)&\"b\",REPT(\"a\",32767))"
+        "TEXTSPLIT(REPT(\",\",32767),\",\")"
+        "INDIRECT(REPT(\"(\",8000))"
+        "OFFSET(A1,1E300,-1E300)"
+        "OFFSET(A1,0,0,9E15,9E15)"
+        "MDETERM(SEQUENCE(1000,1000))"
+        "MINVERSE(SEQUENCE(1000,1000))"
+        "SUM(SORT(SEQUENCE(1000000,1,-1,-1)))"
+    ])
+}
+
+test "numbers and dates past every limit stop" {
+    let format = "TEXT(1,\""
+    format.push(repeated("[>=100]0.0#,;yyyy", 440))
+    format.push("\")")
+    let long_format = "TEXT(1,REPT(\"0.0#,;yyyy\",1000))"
+    check_stops([
+        format
+        long_format
+        "TEXT(1E300,\"yyyy-mm-dd hh:mm:ss\")"
+        "TEXT(-1E300,\"[h]:mm:ss.000\")"
+        "TEXT(1E300,\"# ?/??????????\")"
+        "DATE(1E9,1E9,1E9)"
+        "DATE(9999,12,1E15)"
+        "EDATE(45000,1E15)"
+        "EOMONTH(45000,-1E15)"
+        "WORKDAY(45000,1E15)"
+        "WORKDAY.INTL(1,2958465,\"1111110\")"
+        "NETWORKDAYS(0,2958465)"
+        "NETWORKDAYS.INTL(-1E300,1E300,\"0000000\")"
+        "WEEKNUM(1E300)"
+        "YEARFRAC(0,1E300,1)"
+        "DATEDIF(0,2958465,\"MD\")"
+        "FACT(1E300)"
+        "COMBIN(1E15,5E14)"
+        "PERMUT(1E9,1E9)"
+        "GCD(9E15,9007199254740991)"
+        "LCM(9007199254740991,9007199254740881,3)"
+        "BINOM.DIST(5E8,1E9,0.5,TRUE)"
+        "POISSON.DIST(1E9,1E9,TRUE)"
+        "NPER(1E-300,-1,1E300)"
+        "RATE(1E9,-1,1E300)"
+        "CUMIPMT(0.01,1E9,1,1,1E9,0)"
+        "ROMAN(1E300)"
+        "BASE(9007199254740991,2,255)"
+        "DECIMAL(REPT(\"z\",255),36)"
+        "2^1E300"
+        "-1E300^3"
+        "9.99999999999999E307*10"
+        "1E308+1E308"
+    ])
+}
+
+test "a long chain of areas is calculated" {
+    // Each cell uses all cells above it.
+    let book = sheet_with(["A1: 1"])
+    for row in 1u32..3000 {
+        let formula = "SUM(A$$1:A"
+        std.text.push_u64(mut formula, row.to_u64())
+        formula.push(")")
+        let _ = book.sheets[0].rows.set_formula(row, 0, formula)
+    }
+    let outcome = all_of(mut book)
+    assert outcome.kept.is_empty()
+    assert outcome.calculated == 2999
+}

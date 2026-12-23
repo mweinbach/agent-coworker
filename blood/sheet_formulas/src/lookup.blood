@@ -1,0 +1,694 @@
+/// Finding values and working with references.
+namespace sheet_formulas
+
+/// Columns shorter than this are searched directly.
+const MIN_INDEXED_ROWS: u32 = 48
+/// Values that the indexes of columns can hold at the same time.
+const MAX_INDEXED: u64 = 16_000_000
+
+// An index of columns that are searched again and again
+
+/// Where values are in the columns that were searched.
+struct Lookups {
+    known: std.BTreeMap<Place, u32>
+    columns: Vec<ColumnIndex> = []
+    entries: u64 = 0
+}
+
+/// The first place of each value in a column.
+struct ColumnIndex { slots: Vec<IndexSlot> }
+
+/// `row` counts from the top of the area and is one more than that. It is 0 when nothing is here.
+@derive(Copy)
+struct IndexSlot { hash: u32, row: u32 }
+
+fn Lookups.new() -> Lookups { Lookups { known: std.BTreeMap.new() } }
+
+/// A number for a value that is the same for those that count as equal, or nothing for empty cells and errors.
+fn hash_value(value: sheet_model.Value) -> Option<u64> {
+    match value {
+        .Number(n) => .Some(hash_number(n))
+        .Bool(b) => .Some(if b { 0x51ED_270B_1A7B_3C55 } else { 0x2545_F491_4F6C_DD1D })
+        .Text(text) => .Some(hash_text(text))
+        _ => .None
+    }
+}
+
+@inline
+fn hash_number(n: f64) -> u64 {
+    if n == 0.0 { return mix(1, 0) }
+    // A whole number below 15 digits is as it is when it is rounded.
+    let own = if n.abs() < 1e14 && std.f64.trunc(n) == n { n } else { sheet_model.round_to_digits(n) }
+    mix(1, own.to_bits())
+}
+
+fn hash_text(text: str) -> u64 {
+    let b: [u8] = text
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..b.len() {
+        if b[i] >= 128 { return hash_bytes(lower(text)) }
+        h = (h ^ sheet_model.ascii_lower(b[i]).to_u64()).wrapping_mul(0x0000_0100_0000_01b3)
+    }
+    mix(2, h)
+}
+
+fn hash_bytes(text: str) -> u64 {
+    let b: [u8] = text
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..b.len() { h = (h ^ b[i].to_u64()).wrapping_mul(0x0000_0100_0000_01b3) }
+    mix(2, h)
+}
+
+/// Whether a cell has a value that counts as equal.
+@inline
+fn is_cell_like(rows: sheet_model.Rows, cell: sheet_model.Cell, wanted: sheet_model.Value) -> bool {
+    match wanted {
+        .Number(n) => if cell.number() is .Some(own) { compare_numbers(own, n) is .Equal } else { false }
+        .Text(text) => cell.kind == .Text && compare_text(rows.text(cell), text) is .Equal
+        .Bool(b) => if cell.bool() is .Some(own) { own == b } else { false }
+        _ => false
+    }
+}
+
+/// Finds the first row of a column with a value, counted from its top.
+fn Calc.look_up(mut c: Calc, book: sheet_model.Workbook, place: Place, wanted: sheet_model.Value, hash: u64) -> Option<u32> fails { Stop } {
+    let rows = c.open(book, place)?
+    let at = if c.lookups.known.get_cloned(place) is .Some(known) { known.to_u64() } else { c.index_column(book, place)? }
+    let mask = c.lookups.columns[at].slots.len() - 1
+    let slot = hash & mask
+    let probes: u64 = 1
+    let found: Option<u32> = .None
+    loop {
+        let own = c.lookups.columns[at].slots[slot]
+        if own.row == 0 { break }
+        if own.hash == (hash >> 32).to_u32() {
+            let cell = rows.cell(place.area.top + own.row - 1, place.area.left)
+            if cell is .Some(it) {
+                if is_cell_like(rows, it, wanted) {
+                    found = .Some(own.row - 1)
+                    break
+                }
+            }
+        }
+        probes += 1
+        slot = (slot + 1) & mask
+    }
+    c.spend(probes)?
+    found
+}
+
+fn Calc.index_column(mut c: Calc, book: sheet_model.Workbook, place: Place) -> u64 fails { Stop } {
+    let rows = c.open(book, place)?
+    let count: u64 = 0
+    c.visit<Stop>(book, place) { _row, _cell => count += 1 }?
+    let size: u64 = 16
+    while size < count * 2 { size *= 2 }
+    if c.lookups.entries + size > MAX_INDEXED { c.lookups = Lookups.new() }
+    let slots: Vec<IndexSlot> = Vec.filled(size, IndexSlot { hash: 0, row: 0 })
+    let probes: u64 = 0
+    for row in rows.range(place.area.top, place.area.bottom) {
+        let cells = rows.row(row).cells_in(place.area.left, place.area.right)
+        if cells.is_empty() { continue }
+        let cell = cells[0]
+        let hash = (if cell.number() is .Some(n) { hash_number(n) } else { hash_value(rows.value(cell)) ?? continue })
+        let slot = hash & (size - 1)
+        while slots[slot].row != 0 {
+            if slots[slot].hash == (hash >> 32).to_u32() {
+                if rows.cell(place.area.top + slots[slot].row - 1, place.area.left) is .Some(before) {
+                    if is_cell_like(rows, before, rows.value(cell)) { break }
+                }
+            }
+            probes += 1
+            slot = (slot + 1) & (size - 1)
+        }
+        if slots[slot].row == 0 { slots[slot] = IndexSlot { hash: (hash >> 32).to_u32(), row: row.number - place.area.top + 1 } }
+        if probes > 65_536 {
+            // Only values that were made for it fall on the same place so often.
+            c.spend(probes)?
+            probes = 0
+        }
+    }
+    c.lookups.entries += size
+    c.lookups.columns.push(ColumnIndex { slots })
+    c.lookups.known.insert(place, (c.lookups.columns.len() - 1).to_u32())
+    c.lookups.columns.len() - 1
+}
+
+// Rows and columns that are searched
+
+/// Cells or an array, and one of its rows or columns.
+@derive(Copy)
+struct Line {
+    /// The cells, unless it is an array.
+    place: Option<Place>
+    array: view Array
+    index: u32 = 0
+    is_column: bool = true
+}
+
+fn place_in(operand: Operand) -> Option<Place> { if operand is .Area(place) { .Some(place) } else { .None } }
+
+/// What [[Line]] needs besides cells: an array that is not there yet. Reading the values of one that is there costs work
+/// later on.
+fn Calc.fetch_values(mut c: Calc, book: sheet_model.Workbook, operand: Operand) -> Array fails { Stop } {
+    if operand is .Area(_) | .Array(_) { return Array.nothing() }
+    if operand is .Value(.Error(error)) { fail .Error(error) }
+    c.fetch(book, operand)?
+}
+
+@inline
+fn Line.rows(l: Line) -> u32 { if l.place is .Some(place) { place.area.rows() } else { l.array.rows } }
+
+@inline
+fn Line.cols(l: Line) -> u32 { if l.place is .Some(place) { place.area.cols() } else { l.array.cols } }
+
+fn Line.len(l: Line) -> u32 { if l.is_column { l.rows() } else { l.cols() } }
+
+/// Makes it the only row or column there is.
+fn Line.find_way(mut l: Line) fails { Stop } {
+    l.is_column = l.cols() == 1
+    if !l.is_column && l.rows() != 1 { fail .Error(.Na) }
+}
+
+fn Calc.value_in(mut c: Calc, book: sheet_model.Workbook, l: Line, row: u32, col: u32) -> sheet_model.Value fails { Stop } {
+    if l.place is .Some(p) { return c.cell(book, p.sheet, p.area.top + row, p.area.left + col)? }
+    c.spend(1)?
+    l.array.at(row, col).to_owned()
+}
+
+fn Calc.line_value(mut c: Calc, book: sheet_model.Workbook, l: Line, at: u32) -> sheet_model.Value fails { Stop } {
+    if at >= l.len() { fail .Error(.Na) }
+    if l.is_column { c.value_in(book, l, at, l.index)? } else { c.value_in(book, l, l.index, at)? }
+}
+
+/// The cells of the row or column.
+fn Line.cells(l: Line) -> Option<Place> {
+    let own = l.place ?? return .None
+    if l.is_column {
+        own.area.left += l.index
+        own.area.right = own.area.left
+    } else {
+        own.area.top += l.index
+        own.area.bottom = own.area.top
+    }
+    .Some(own)
+}
+
+/// Visits the values of the same kind as `wanted` with their position, until the closure gives false.
+fn Calc.scan(mut c: Calc, book: sheet_model.Workbook, l: Line, wanted: sheet_model.Value, see: |u32, sheet_model.Value| -> bool) fails { Stop } {
+    if l.cells() is .Some(place) {
+        let rows = c.open(book, place)?
+        let kind: sheet_model.CellKind = match wanted {
+            .Number(_) => .Number
+            .Text(_) => .Text
+            _ => .Bool
+        }
+        for row in rows.range(place.area.top, place.area.bottom) {
+            let cells = rows.row(row).cells_in(place.area.left, place.area.right)
+            c.spend(cells.len() + 1)?
+            for i in 0..cells.len() {
+                if cells[i].kind != kind { continue }
+                let at = if l.is_column { row.number - place.area.top } else { cells[i].column() - place.area.left }
+                if !see(at, rows.value(cells[i])) { return }
+            }
+        }
+        return
+    }
+    for at in 0..l.len() {
+        c.spend(1)?
+        let value = if l.is_column { l.array.at(at, l.index) } else { l.array.at(l.index, at) }
+        if same_kind(value, wanted) && !see(at, value) { return }
+    }
+}
+
+/// How a value is searched for in a line.
+@derive(Copy)
+struct Exact { wildcards: bool = false, from_end: bool = false }
+
+/// The first or last value that equals `wanted`.
+fn Calc.find_exact(mut c: Calc, book: sheet_model.Workbook, l: Line, wanted: sheet_model.Value, how: Exact) -> Option<u32> fails { Stop } {
+    let found: Option<u32> = .None
+    if how.wildcards {
+        if wanted is .Text(text) {
+            if text.contains("*") || text.contains("?") || text.contains("~") {
+                let pattern = Pattern.new(text)
+                if pattern.has_wildcards {
+                    let steps: u64 = 0
+                    c.scan(book, l, wanted) { at, value =>
+                        if value is .Text(own) {
+                            steps += own.len()
+                            if pattern.matches(own) { found = .Some(at) }
+                        }
+                        found.is_none() || how.from_end
+                    }?
+                    c.spend(steps / READ_BYTES)?
+                    return found
+                }
+            }
+        }
+    }
+    if l.is_column && !how.from_end && l.place.is_some() && l.rows() >= MIN_INDEXED_ROWS {
+        let place = l.cells() ?? Place.none()
+        if hash_value(wanted) is .Some(hash) { return c.look_up(book, place, wanted, hash)? }
+    }
+    c.scan(book, l, wanted) { at, value =>
+        if compare(value, wanted) is .Equal { found = .Some(at) }
+        found.is_none() || how.from_end
+    }?
+    found
+}
+
+/// Searches values in order for the last one not past `wanted`, halving the line each time.
+fn Calc.find_sorted(mut c: Calc, book: sheet_model.Workbook, l: Line, wanted: sheet_model.Value, order: SortedLine) -> Option<u32> fails { Stop } {
+    let found: Option<u32> = .None
+    let low: u32 = 0
+    let high = l.used_len(book)
+    while low < high {
+        let middle = low + (high - low) / 2
+        // Values of another type do not take part, so look to the left for one that does.
+        let at = middle
+        let value = c.line_value(book, l, at)?
+        while !same_kind(value, wanted) && at > low {
+            at -= 1
+            value = c.line_value(book, l, at)?
+        }
+        if !same_kind(value, wanted) {
+            low = middle + 1
+            continue
+        }
+        let result = compare(value, wanted)
+        if result is .Equal || (result is .Less) == (order == .Ascending) {
+            found = .Some(at)
+            low = middle + 1
+        } else {
+            high = at
+        }
+    }
+    found
+}
+
+@derive(Copy, Eq)
+enum SortedLine { Ascending, Descending }
+
+/// Cells after the last stored one are empty and cannot match.
+fn Line.used_len(l: Line, book: sheet_model.Workbook) -> u32 {
+    let .Some(place) = l.place else { return l.len() }
+    if !l.is_column || place.sheet.to_u64() >= book.sheets.len() { return l.len() }
+    let last = book.sheets[place.sheet.to_u64()].rows.last() ?? return 0
+    std.num.min(l.len(), (last + 1).saturating_sub(place.area.top))
+}
+
+/// The search modes of XLOOKUP and XMATCH.
+fn Calc.search(mut c: Calc, book: sheet_model.Workbook, l: Line, wanted: sheet_model.Value, mode: f64, direction: f64) -> Option<u32> fails { Stop } {
+    let from_end = direction < 0.0
+    let whole = sheet_model.to_i64_sat(mode)
+    if whole == 0 || whole == 2 { return c.find_exact(book, l, wanted, Exact { wildcards: whole == 2, from_end })? }
+    if whole != 1 && whole != -1 { fail .Error(.Value) }
+    let exact = c.find_exact(book, l, wanted, Exact { from_end })?
+    if exact.is_some() { return exact }
+    let takes_smaller = whole < 0
+    let found: Option<u32> = .None
+    let best: sheet_model.Value = .Empty
+    c.scan(book, l, wanted) { at, value =>
+        if (compare(value, wanted) is .Less) == takes_smaller {
+            let is_closer = if found.is_none() { true } else {
+                let order = compare(value, best)
+                if order is .Equal { from_end } else { (order is .Greater) == takes_smaller }
+            }
+            if is_closer {
+                found = .Some(at)
+                best = value.clone()
+            }
+        }
+        true
+    }?
+    found
+}
+
+/// What is searched for: an empty cell counts as zero.
+fn wanted_value(value: sheet_model.Value) -> sheet_model.Value fails { Stop } {
+    match value {
+        .Error(error) => fail .Error(error)
+        .Empty => .Number(0.0)
+        _ => value.clone()
+    }
+}
+
+fn place_number(found: Option<u32>) -> sheet_model.Value fails { Stop } {
+    let at = found ?? fail .Error(.Na)
+    .Number(at.to_f64() + 1.0)
+}
+
+/// The place that an operand has to be.
+fn reference_in(operand: Operand) -> Place fails { Stop } {
+    match operand {
+        .Area(place) => place
+        .Union(places) => if places.is_empty() { fail .Error(.Ref) } else { places[0] }
+        .Value(value) => {
+            if value is .Error(error) { fail .Error(error) }
+            fail .Error(.Value)
+        }
+        _ => fail .Error(.Value)
+    }
+}
+
+/// An area from its first cell and its size, where a negative size goes up or to the left.
+fn area_at(row: i64, col: i64, rows: i64, cols: i64) -> sheet_model.Area fails { Stop } {
+    let (top, height) = side_at(row, rows)
+    let (left, width) = side_at(col, cols)
+    if height == 0 || width == 0 || top < 0 || left < 0 { fail .Error(.Ref) }
+    if top + height > sheet_model.MAX_ROWS.to_i64() || left + width > sheet_model.MAX_COLS.to_i64() { fail .Error(.Ref) }
+    sheet_model.Area.new(top.to_u32(), left.to_u32(), (top + height - 1).to_u32(), (left + width - 1).to_u32())
+}
+
+fn side_at(first: i64, size: i64) -> (i64, i64) {
+    // Far outside any sheet, and small enough to add.
+    let far: i64 = 1 << 40
+    let start = std.num.clamp(first, -far, far)
+    let length = std.num.clamp(size, -far, far)
+    if length < 0 { (start + length + 1, -length) } else { (start, length) }
+}
+
+fn Calc.whole_of(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand], at: u64, default: u32) -> i64 fails { Stop } {
+    sheet_model.to_i64_sat(c.number_of(book, e, args, at, default.to_f64())?)
+}
+
+fn Calc.lookup_scalar(mut c: Calc, fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    if fun == .Hyperlink { return v[v.len() - 1].clone() }
+    // ADDRESS
+    let row = number_or(v, 0, 1.0)?
+    let col = number_or(v, 1, 1.0)?
+    if !(row >= 1.0 && row <= 1_048_576.0) || !(col >= 1.0 && col <= 16_384.0) { fail .Error(.Value) }
+    if v.len() > 3 && !v[3].is_empty() {
+        if !to_bool(v[3])? { fail c.unsupported("ADDRESS with R1C1 references") }
+    }
+    let kind = sheet_model.to_i64_sat(number_or(v, 2, 1.0)?)
+    if kind < 0 || kind > 4 { fail .Error(.Value) }
+    let out = ""
+    if v.len() > 4 && !v[4].is_empty() {
+        out.push(quote_sheet(to_text(v[4])?))
+        out.push("!")
+    }
+    if kind < 2 || kind == 3 { out.push("$$") }
+    sheet_model.push_col_name(mut out, col.to_u32() - 1)
+    if kind < 3 { out.push("$$") }
+    std.text.push_u64(mut out, row.to_u64())
+    sheet_model.Value.text(out)
+}
+
+fn Calc.lookup_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
+    match fun {
+        .Match | .Xmatch => {
+            let own = c.fetch_values(book, args[1])?
+            let line = Line { place: place_in(args[1]), array: array_in(args[1], own) }
+            line.find_way()?
+            if fun == .Match {
+                let kind = c.number_of(book, e, args, 2, 1.0)?
+                return c.each(book, e, args[0..1]) { mut c, v => try {
+                    let wanted = wanted_value(v[0])?
+                    place_number(if kind == 0.0 { c.find_exact(book, line, wanted, Exact { wildcards: true })? } else { c.find_sorted(book, line, wanted, if kind > 0.0 { .Ascending } else { .Descending })? })?
+                } }?
+            }
+            let mode = c.number_of(book, e, args, 2, 0.0)?
+            let direction = c.number_of(book, e, args, 3, 1.0)?
+            c.each(book, e, args[0..1]) { mut c, v => try {
+                let wanted = wanted_value(v[0])?
+                place_number(c.search(book, line, wanted, mode, direction)?)?
+            } }?
+        }
+        .Vlookup | .Hlookup => c.look_in_table(book, e, args, fun)?
+        .Lookup => c.look_in_order(book, e, args)?
+        .Xlookup => c.xlookup(book, e, args)?
+        .Index => c.pick_by_index(book, e, args)?
+        .Offset => {
+            let place = reference_in(args[0])?
+            let row = place.area.top.to_i64().saturating_add(c.whole_of(book, e, args, 1, 0)?)
+            let col = place.area.left.to_i64().saturating_add(c.whole_of(book, e, args, 2, 0)?)
+            let rows = c.whole_of(book, e, args, 3, place.area.rows())?
+            let cols = c.whole_of(book, e, args, 4, place.area.cols())?
+            .Area(Place { sheet: place.sheet, area: area_at(row, col, rows, cols)? })
+        }
+        .Row => {
+            if args.is_empty() { return numeric(e.key.row.to_f64() + 1.0) }
+            let area = clip(book, reference_in(args[0])?).area
+            if !e.arrays || area.rows() == 1 { return numeric(area.top.to_f64() + 1.0) }
+            c.build(area.rows(), 1) { row, _col => .Number((area.top + row).to_f64() + 1.0) }?
+        }
+        .Column => {
+            if args.is_empty() { return numeric(e.key.col.to_f64() + 1.0) }
+            let area = clip(book, reference_in(args[0])?).area
+            if !e.arrays || area.cols() == 1 { return numeric(area.left.to_f64() + 1.0) }
+            c.build(1, area.cols()) { _row, col => .Number((area.left + col).to_f64() + 1.0) }?
+        }
+        .Rows | .Columns => {
+            let own = c.fetch_values(book, args[0])?
+            let table = Line { place: place_in(args[0]), array: array_in(args[0], own) }
+            numeric((if fun == .Rows { table.rows() } else { table.cols() }).to_f64())
+        }
+        .Areas => match args[0] {
+            .Area(_) => numeric(1.0)
+            .Union(places) => numeric(places.len().to_f64())
+            _ => fail .Error(.Value)
+        }
+        .Formulatext => c.each_formula(book, e, args[0]) { formula =>
+            if formula is .Some(own) { sheet_model.Value.text("=$own") } else { .Error(.Na) }
+        }?
+        .Isformula => c.each_formula(book, e, args[0]) { formula => .Bool(formula.is_some()) }?
+        .Sheet => {
+            if args.is_empty() { return numeric(e.key.sheet.to_f64() + 1.0) }
+            if args[0] is .Area(place) { return numeric(place.sheet.to_f64() + 1.0) }
+            let name = to_text(c.single(book, e, args[0])?)?
+            numeric((book.sheet_index(name) ?? fail .Error(.Na)).to_f64() + 1.0)
+        }
+        .Sheets => numeric(book.sheets.len().to_f64())
+        .Cell => c.about_cell(book, e, args)?
+        .Transpose => {
+            let own = c.fetch(book, args[0])?
+            let source = array_in(args[0], own)
+            c.build(source.cols, source.rows) { row, col => source.at(col, row).to_owned() }?
+        }
+        _ => .Value(c.single(book, e, args[0])?)
+    }
+}
+
+/// CELL
+fn Calc.about_cell(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    let place = reference_in(args[1])?
+    let row = place.area.top
+    let col = place.area.left
+    let what = lower(to_text(c.single(book, e, args[0])?)?)
+    if what == "address" {
+        let name = "$$"
+        sheet_model.push_col_name(mut name, col)
+        name.push("$$")
+        std.text.push_u64(mut name, row.to_u64() + 1)
+        return .Value(.Text(name))
+    }
+    if what == "row" { return numeric(row.to_f64() + 1.0) }
+    if what == "col" { return numeric(col.to_f64() + 1.0) }
+    if what == "contents" { return .Value(c.cell(book, place.sheet, row, col)?) }
+    if what == "type" {
+        let value = c.cell(book, place.sheet, row, col)?
+        return .Value(.Text(match value {
+            .Empty => "b"
+            .Text(_) => "l"
+            _ => "v"
+        }))
+    }
+    fail c.unsupported("CELL with \"$what\"")
+}
+
+/// Answers something about the formula of each cell.
+fn Calc.each_formula(mut c: Calc, book: sheet_model.Workbook, e: Env, arg: Operand, answer: |Option<str>| -> sheet_model.Value) -> Operand fails { Stop } {
+    let place = clip(book, reference_in(arg)?)
+    if place.sheet.to_u64() >= book.sheets.len() { fail .Error(.Ref) }
+    let rows = book.sheets[place.sheet.to_u64()].rows
+    let area = place.area
+    if e.arrays && area.cells() > 1 {
+        return c.build(area.rows(), area.cols()) { row, col => answer(formula_at(rows, area.top + row, area.left + col)) }?
+    }
+    let value = answer(formula_at(rows, area.top, area.left))
+    if value is .Error(error) { fail .Error(error) }
+    .Value(value)
+}
+
+fn formula_at(rows: sheet_model.Rows, row: u32, col: u32) -> Option<str> {
+    let cell = rows.cell(row, col) ?? return .None
+    let formula = rows.formula(cell) ?? return .None
+    .Some(formula.to_owned())
+}
+
+/// VLOOKUP and HLOOKUP
+fn Calc.look_in_table(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand], fun: Fun) -> Operand fails { Stop } {
+    let own = c.fetch_values(book, args[1])?
+    let line = Line { place: place_in(args[1]), array: array_in(args[1], own), is_column: fun == .Vlookup }
+    let is_near = args.len() < 4 || to_bool(c.single(book, e, args[3])?)?
+    if !is_many(args[0], e.arrays) && !is_many(args[2], e.arrays) {
+        let wanted = c.value_of(book, e, args[0])?
+        let index = c.value_of(book, e, args[2])?
+        if wanted is .Text(text) { c.spend(text.len() / READ_BYTES)? }
+        return .Value(c.look_in_line(book, line, wanted, index, is_near)?)
+    }
+    let given: Vec<Operand> = [args[0].clone(), args[2].clone()]
+    for i in 0..2 { c.spend_made(given[i])? }
+    c.each(book, e, given) { mut c, v => try { c.look_in_line(book, line, v[0], v[1], is_near)? } }?
+}
+
+/// Finds a value in the first row or column of a table and gives what another one has there.
+fn Calc.look_in_line(mut c: Calc, book: sheet_model.Workbook, l: Line, given: sheet_model.Value, index: sheet_model.Value, is_near: bool) -> sheet_model.Value fails { Stop } {
+    let place = std.f64.trunc(to_number(index)?)
+    let wanted = wanted_value(given)?
+    if place < 1.0 { fail .Error(.Value) }
+    let other = std.f64.min(place, 1e9).to_u32() - 1
+    if other >= (if l.is_column { l.cols() } else { l.rows() }) { fail .Error(.Ref) }
+    let found = if is_near { c.find_sorted(book, l, wanted, .Ascending)? } else { c.find_exact(book, l, wanted, Exact { wildcards: true })? }
+    let at = found ?? fail .Error(.Na)
+    let value = if l.is_column { c.value_in(book, l, at, other)? } else { c.value_in(book, l, other, at)? }
+    if value.is_empty() { .Number(0.0) } else { value }
+}
+
+/// LOOKUP
+fn Calc.look_in_order(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    let last = args.len() - 1
+    let own = c.fetch_values(book, args[1])?
+    let more = if last > 1 { c.fetch_values(book, args[2])? } else { own.clone() }
+    let line = Line { place: place_in(args[1]), array: array_in(args[1], own) }
+    let results = Line { place: place_in(args[last]), array: array_in(args[last], more) }
+    if last > 1 {
+        line.find_way()?
+        results.find_way()?
+    } else {
+        // The first and the last row or column of a table, along its longer side.
+        line.is_column = line.cols() <= line.rows()
+        results.is_column = line.is_column
+        results.index = (if line.is_column { line.cols() } else { line.rows() }) - 1
+    }
+    c.each(book, e, args[0..1]) { mut c, v => try {
+        let wanted = wanted_value(v[0])?
+        let at = c.find_sorted(book, line, wanted, .Ascending)? ?? fail .Error(.Na)
+        c.line_value(book, results, at)?
+    } }?
+}
+
+/// Rows and columns of cells or an array, from the first to the last.
+fn Calc.part_of(mut c: Calc, l: Line, rows: Stretch, cols: Stretch) -> Operand fails { Stop } {
+    if l.place is .Some(p) {
+        let top = p.area.top
+        let left = p.area.left
+        return .Area(Place { sheet: p.sheet, area: sheet_model.Area.new(top + rows.first, left + cols.first, top + rows.last, left + cols.last) })
+    }
+    let array = l.array
+    c.build(rows.last - rows.first + 1, cols.last - cols.first + 1) { row, col => array.at(rows.first + row, cols.first + col).to_owned() }?
+}
+
+@derive(Copy)
+struct Stretch { first: u32, last: u32 }
+
+fn Calc.xlookup(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    let own = c.fetch_values(book, args[1])?
+    let line = Line { place: place_in(args[1]), array: array_in(args[1], own) }
+    line.find_way()?
+    let more = c.fetch_values(book, args[2])?
+    let results = Line { place: place_in(args[2]), array: array_in(args[2], more), is_column: line.is_column }
+    if results.len() != line.len() { fail .Error(.Value) }
+    let mode = c.number_of(book, e, args, 4, 0.0)?
+    let direction = c.number_of(book, e, args, 5, 1.0)?
+    if !is_many(args[0], e.arrays) {
+        let wanted = wanted_value(c.single(book, e, args[0])?)?
+        let found = c.search(book, line, wanted, mode, direction)?
+        let .Some(at) = found else {
+            if is_missing(args, 3) { fail .Error(.Na) }
+            c.spend_made(args[3])?
+            return args[3].clone()
+        }
+        let one = Stretch { first: at, last: at }
+        return if line.is_column { c.part_of(results, one, Stretch { first: 0, last: results.cols() - 1 })? } else { c.part_of(results, Stretch { first: 0, last: results.rows() - 1 }, one)? }
+    }
+    c.each(book, e, args[0..1]) { mut c, v => try {
+        let wanted = wanted_value(v[0])?
+        let found = c.search(book, line, wanted, mode, direction)?
+        if found is .Some(at) {
+            c.line_value(book, results, at)?
+        } else {
+            if is_missing(args, 3) { fail .Error(.Na) }
+            c.single(book, e, args[3])?
+        }
+    } }?
+}
+
+/// A row or column of INDEX from zero, or nothing for all of them.
+fn index_at(given: f64, size: u32) -> Option<u32> fails { Stop } {
+    let at = std.f64.trunc(given)
+    if at < 0.0 { fail .Error(.Value) }
+    if at > size.to_f64() { fail .Error(.Ref) }
+    if at == 0.0 { .None } else { .Some(at.to_u32() - 1) }
+}
+
+fn span_of(at: Option<u32>, size: u32) -> Stretch { if at is .Some(own) { Stretch { first: own, last: own } } else { Stretch { first: 0, last: size - 1 } } }
+
+/// INDEX
+fn Calc.pick_by_index(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    let area_number = c.number_of(book, e, args, 3, 1.0)?
+    let place = place_in(args[0])
+    if args[0] is .Union(places) {
+        let n = std.f64.trunc(area_number)
+        if !(n >= 1.0 && n <= places.len().to_f64()) { fail .Error(.Ref) }
+        place = .Some(places[n.to_u64() - 1])
+    } else if area_number != 1.0 {
+        fail .Error(.Ref)
+    }
+    let own = if place.is_some() { Array.nothing() } else { c.fetch_values(book, args[0])? }
+    let table = Line { place, array: array_in(args[0], own) }
+    // A single number for one row counts columns.
+    let is_one_row = args.len() < 3 && table.rows() == 1 && table.cols() > 1
+    if is_many(args[1], e.arrays) || (args.len() > 2 && is_many(args[2], e.arrays)) {
+        return c.each(book, e, args[1..std.num.min(args.len(), 3)]) { mut c, v => try {
+            let row = if is_one_row { 1.0 } else { to_number(v[0])? }
+            let col = if is_one_row { to_number(v[0])? } else { number_or(v, 1, 1.0)? }
+            let r = index_at(row, table.rows())?
+            let k = index_at(col, table.cols())?
+            c.value_in(book, table, r ?? fail .Error(.Value), k ?? fail .Error(.Value))?
+        } }?
+    }
+    let first = c.number_of(book, e, args, 1, 0.0)?
+    let row = if is_one_row { 1.0 } else { first }
+    let col = if is_one_row { first } else { c.number_of(book, e, args, 2, if table.cols() == 1 { 1.0 } else { 0.0 })? }
+    let rows = span_of(index_at(row, table.rows())?, table.rows())
+    let cols = span_of(index_at(col, table.cols())?, table.cols())
+    c.part_of(table, rows, cols)?
+}
+
+/// INDIRECT
+fn Calc.indirect(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    if !is_missing(args, 1) {
+        if !to_bool(c.single(book, e, args[1])?)? { fail c.unsupported("INDIRECT with R1C1 references") }
+    }
+    let given = to_text(c.single(book, e, args[0])?)?
+    let text = sheet_model.trim(given).to_owned()
+    c.spend(text.len() / READ_BYTES)?
+    if text.is_empty() || text.len() > MAX_FORMULA_CHARS * 4 { fail .Error(.Ref) }
+    let token = next_token(text, 0) catch { wrong => fail .Error(.Ref) }
+    if token.tok is .Reference(reference) {
+        if token.end.to_u64() == text.len() {
+            let prefix = token.prefix(text)
+            if prefix.is_none() { return .Area(Place { sheet: e.key.sheet, area: reference.area() }) }
+            if prefix is .Some(own) {
+                if !own.external && own.last.is_none() {
+                    let sheet = book.sheet_index(own.name) ?? fail .Error(.Ref)
+                    return .Area(Place { sheet, area: reference.area() })
+                }
+            }
+        }
+    }
+    let before = c.code.programs.len()
+    let program = c.code.try_compile(text, e.key.row, e.key.col) catch { wrong => fail .Error(.Ref) }
+    // Each new text stays in memory.
+    if c.code.programs.len() > before { c.spend(1000 + text.len() * 100)? }
+    let p = c.code.programs[program.to_u64()]
+    if p.len != 1 || !(c.code.nodes[p.start.to_u64()].part is .Cell | .Area | .Name | .Table) { fail .Error(.Ref) }
+    let own = e.deeper()?
+    own.origin = .None
+    let found = c.evaluate(mut s, book, own, p.start.to_u64(), p.start.to_u64() + 1)?
+    if found is .Area(_) | .Union(_) { return found }
+    fail .Error(.Ref)
+}

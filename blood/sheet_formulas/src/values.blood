@@ -1,0 +1,199 @@
+/// How formulas turn values into each other and compare them.
+namespace sheet_formulas
+
+/// A number as a cell value. Excel has no infinity.
+@inline
+fn number(value: f64) -> sheet_model.Value {
+    if !value.is_finite() { return .Error(.Num) }
+    .Number(if value == 0.0 { 0.0 } else { value })
+}
+
+/// A value as a number, the way arithmetic uses it.
+@inline
+fn to_number(value: sheet_model.Value) -> f64 fails { Stop } {
+    match value {
+        .Number(n) => n
+        .Empty => 0.0
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        .Error(e) => fail .Error(e)
+        .Text(text) => text_to_number(text) ?? fail .Error(.Value)
+    }
+}
+
+/// The number or date that a text says, as Excel reads it where it needs a number.
+pub fn text_to_number(text: str) -> Option<f64> {
+    if sheet_model.parse_number(text) is .Some(n) { return .Some(n.value) }
+    if sheet_model.parse_date_time(text, false) is .Some(n) { return .Some(n.value) }
+    .None
+}
+
+/// Appends a value as text. A number keeps all its digits.
+fn push_text(mut s: str, value: sheet_model.Value) fails { Stop } {
+    match value {
+        .Empty => {}
+        .Number(n) => sheet_model.push_full_precision(mut s, n)
+        .Bool(b) => s.push(if b { "TRUE" } else { "FALSE" })
+        .Text(text) => s.push(text)
+        .Error(e) => fail .Error(e)
+    }
+}
+
+fn to_text(value: sheet_model.Value) -> str fails { Stop } {
+    let s = ""
+    push_text(mut s, value)?
+    s
+}
+
+fn to_bool(value: sheet_model.Value) -> bool fails { Stop } {
+    match value {
+        .Empty => false
+        .Number(n) => n != 0.0
+        .Bool(b) => b
+        .Error(e) => fail .Error(e)
+        .Text(text) => {
+            if std.text.eq_ignore_ascii_case(text, "true") { return true }
+            if std.text.eq_ignore_ascii_case(text, "false") { return false }
+            fail .Error(.Value)
+        }
+    }
+}
+
+fn rank(v: sheet_model.Value) -> u32 {
+    match v {
+        .Empty => 0
+        .Number(_) => 1
+        .Text(_) => 2
+        .Bool(_) => 3
+        .Error(_) => 4
+    }
+}
+
+/// Whether two values are of the same kind.
+fn same_kind(a: sheet_model.Value, b: sheet_model.Value) -> bool { rank(a) == rank(b) }
+
+/// Orders values as sorting and comparisons do: numbers, then text, then false and true.
+pub fn compare(a: sheet_model.Value, b: sheet_model.Value) -> Ordering {
+    match a {
+        .Number(x) => match b {
+            .Number(y) => compare_numbers(x, y)
+            .Empty => compare_numbers(x, 0.0)
+            _ => .Less
+        }
+        .Text(x) => match b {
+            .Text(y) => compare_text(x, y)
+            .Empty => compare_text(x, "")
+            .Number(_) => .Greater
+            _ => .Less
+        }
+        .Bool(x) => match b {
+            .Bool(y) => compare_ranks(if x { 1 } else { 0 }, if y { 1 } else { 0 })
+            .Empty => if x { .Greater } else { .Equal }
+            .Error(_) => .Less
+            _ => .Greater
+        }
+        .Empty => match b {
+            .Empty => .Equal
+            .Number(y) => compare_numbers(0.0, y)
+            .Text(y) => compare_text("", y)
+            .Bool(y) => if y { .Less } else { .Equal }
+            .Error(_) => .Less
+        }
+        .Error(_) => if b is .Error(_) { .Equal } else { .Greater }
+    }
+}
+
+fn compare_ranks(a: u32, b: u32) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+@inline
+fn compare_numbers(a: f64, b: f64) -> Ordering {
+    if a == b { return .Equal }
+    // Rounding is slow and only matters for numbers that are nearly equal.
+    if (a - b).abs() > std.f64.max(a.abs(), b.abs()) * 1e-13 { return order(a, b) }
+    order(sheet_model.round_to_digits(a), sheet_model.round_to_digits(b))
+}
+
+/// The order of all numbers, also of those that are not a number.
+fn order(a: f64, b: f64) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    if a == b && a != 0.0 { return .Equal }
+    let (x, y) = (place_of(a), place_of(b))
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
+}
+
+fn place_of(n: f64) -> u64 {
+    let bits = n.to_bits()
+    if bits >> 63 != 0 { std.u64.MAX - bits } else { bits | 1u64 << 63 }
+}
+
+/// Compares texts without looking at large and small letters.
+fn compare_text(a: str, b: str) -> Ordering {
+    let x: [u8] = a
+    let y: [u8] = b
+    let n = std.num.min(x.len(), y.len())
+    for i in 0..n {
+        if x[i] >= 128 || y[i] >= 128 { return std.text.cmp(lower(a), lower(b)) }
+        let (c, d) = (sheet_model.ascii_lower(x[i]), sheet_model.ascii_lower(y[i]))
+        if c != d {
+            // A letter that is not ASCII further on can still become one, but none that changes what was found here.
+            return if c < d { .Less } else { .Greater }
+        }
+    }
+    if x.len() < y.len() { .Less } else if x.len() > y.len() { .Greater } else { .Equal }
+}
+
+/// Adds, and drops the noise left when nearly equal numbers cancel out, as Excel does.
+@inline
+fn add(a: f64, b: f64) -> f64 {
+    let sum = a + b
+    if sum.abs() < std.f64.max(a.abs(), b.abs()) * 1e-15 { 0.0 } else { sum }
+}
+
+fn power(a: f64, b: f64) -> sheet_model.Value fails { Stop } {
+    if a == 0.0 && b == 0.0 { fail .Error(.Num) }
+    if a == 0.0 && b < 0.0 { fail .Error(.Div0) }
+    number(std.f64.pow(a, b))
+}
+
+/// What an operator gives for two values.
+fn calculate(operator: Operator, a: sheet_model.Value, b: sheet_model.Value) -> sheet_model.Value fails { Stop } {
+    if a is .Error(e) { fail .Error(e) }
+    if b is .Error(e) { fail .Error(e) }
+    match operator {
+        .Join => {
+            let joined = to_text(a)?
+            push_text(mut joined, b)?
+            if joined.len() > sheet_model.MAX_CELL_CHARS && std.text.char_count(joined) > sheet_model.MAX_CELL_CHARS { fail .Error(.Value) }
+            .Text(joined)
+        }
+        .Equal => .Bool(compare(a, b) is .Equal)
+        .NotEqual => .Bool(!(compare(a, b) is .Equal))
+        .Less => .Bool(compare(a, b) is .Less)
+        .LessOrEqual => .Bool(!(compare(a, b) is .Greater))
+        .Greater => .Bool(compare(a, b) is .Greater)
+        .GreaterOrEqual => .Bool(!(compare(a, b) is .Less))
+        _ => {
+            let x = to_number(a)?
+            let y = to_number(b)?
+            arithmetic(operator, x, y)?
+        }
+    }
+}
+
+@inline
+fn arithmetic(operator: Operator, x: f64, y: f64) -> sheet_model.Value fails { Stop } {
+    match operator {
+        .Add => number(add(x, y))
+        .Subtract => number(add(x, -y))
+        .Multiply => number(x * y)
+        .Divide => {
+            if y == 0.0 { fail .Error(.Div0) }
+            number(x / y)
+        }
+        _ => power(x, y)?
+    }
+}
+
+/// A character as a plain number.
+@inline
+fn scalar_of(c: u32) -> u32 { c }

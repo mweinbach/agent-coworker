@@ -1,0 +1,107 @@
+/// Cells, areas and arrays as formulas see them.
+namespace sheet_formulas
+
+/// A cell anywhere in the workbook.
+@derive(Copy, Eq, Ord, Show, Default)
+pub struct Key {
+    /// The place of the sheet in the workbook.
+    pub sheet: u32
+    pub row: u32
+    pub col: u32
+}
+
+pub fn Key.new(sheet: u32, row: u32, col: u32) -> Key { Key { sheet, row, col } }
+
+/// Cells of a sheet.
+@derive(Copy, Eq, Ord, Show, Default)
+pub struct Place {
+    pub sheet: u32
+    pub area: sheet_model.Area
+}
+
+/// Values in rows and columns. It has at least one.
+@derive(Eq, Show, Default)
+pub struct Array {
+    pub rows: u32
+    pub cols: u32
+    /// Row by row.
+    pub data: Vec<sheet_model.Value>
+}
+
+fn Array.nothing() -> Array { Array { rows: 0, cols: 0, data: [] } }
+
+fn Place.none() -> Place { Place { sheet: 0, area: sheet_model.Area.cell(0, 0) } }
+
+/// Largest array a formula can build.
+pub const MAX_ARRAY_CELLS: u64 = 1_000_000
+
+pub fn Array.single(move value: sheet_model.Value) -> Array { Array { rows: 1, cols: 1, data: [value] } }
+
+@inline
+pub fn Array.at(a: Array, row: u32, col: u32) -> view sheet_model.Value { a.data[row.to_u64() * a.cols.to_u64() + col.to_u64()] }
+
+/// The value at a position when the array is stretched to a larger shape.
+pub fn Array.stretched(a: Array, row: u32, col: u32) -> sheet_model.Value {
+    let r = if a.rows == 1 { 0 } else { row }
+    let c = if a.cols == 1 { 0 } else { col }
+    if r < a.rows && c < a.cols { a.at(r, c).to_owned() } else { .Error(.Na) }
+}
+
+pub fn Array.row(a: Array, row: u32) -> [sheet_model.Value] {
+    let start = row.to_u64() * a.cols.to_u64()
+    a.data.view_of()[start..start + a.cols.to_u64()]
+}
+
+pub fn Array.len(a: Array) -> u64 { a.data.len() }
+
+/// What a part of a formula gives.
+@derive(Default)
+enum Operand {
+    @std.Default(default)
+    Missing
+    Value(sheet_model.Value)
+    Area(Place)
+    Union(Vec<Place>)
+    Array(Array)
+    /// The place of a LAMBDA in [[Calc]].
+    Lambda(u32)
+    /// The array in a variable, by its place in [[Calc]]. It is taken from there for the time of a call, so functions never
+    /// see this.
+    Held(u32)
+}
+
+/// Why a calculation stopped. The words for `Unsupported` are in [[Calc]].
+@derive(Copy, Eq, Show)
+enum Stop {
+    /// The formula's result is this error.
+    Error(sheet_model.ErrorKind)
+    /// Another formula has to be calculated first.
+    Pending(Key)
+    /// The formula uses something that is not known here.
+    Unsupported
+    TooMuchWork
+}
+
+/// The cell that a formula is calculated for, and what its parts can see.
+@derive(Copy)
+struct Env {
+    key: Key
+    /// Whether areas are used as arrays instead of picking the value in line with the cell.
+    arrays: bool = false
+    /// The cell that a formula was written for that is used in another one, where references that leave the sheet are lost.
+    /// Otherwise they come in on the other side.
+    origin: Option<Key> = .None
+    /// The last variable of LET and LAMBDA, as its place in [[Calc]] plus one.
+    variables: u32 = 0
+    /// Calls inside each other.
+    depth: u32 = 0
+}
+
+/// Takes the last item of a list to an earlier place, and those from there on one place further.
+fn take_last_to<T>(mut list: Vec<T>, place: u64) {
+    let at = list.len() - 1
+    while at > place {
+        list.swap(at, at - 1)
+        at -= 1
+    }
+}

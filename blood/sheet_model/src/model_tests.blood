@@ -1,0 +1,173 @@
+namespace sheet_model
+
+test "areas are read and written in every form" {
+    for text in ["A1", "B2:D9", "A:C", "2:5", "XFD1048576"] {
+        let area = Area.parse(text) ?? Area {}
+        assert "$area" == text
+    }
+    let turned = Area.parse("$$D$$9:B2") ?? Area {}
+    assert "$turned" == "B2:D9"
+    for bad in ["", "A", "1", "A0", "XFE1", "A1048577", "A:1", "A1:B", "é1"] { assert Area.parse(bad).is_none() }
+}
+
+test "the used area leaves out cells with nothing but a style" {
+    let s = Sheet.named("S")
+    s.rows.set_style(9, 9, 1)
+    assert s.used_area().is_none()
+    s.rows.set_value(4, 2, .Number(1.0))
+    s.rows.set_value(1, 3, .Text("x"))
+    assert "${s.used_area() ?? Area {}}" == "C2:D5"
+    assert "${s.stored_area() ?? Area {}}" == "C2:J10"
+}
+
+fn show_number(code: str, value: f64) -> str { NumberFormat.parse(code).format_number(value, false).text }
+
+test "digits after the point that a format does not ask for stay away" {
+    // Rust shows 0.00 here.
+    assert show_number("0.##", 0.001) == "0."
+    assert show_number("0.0?", 0.0001) == "0.0 "
+    assert show_number("0.##", 0.01) == "0.01"
+}
+
+test "sections, colors and fillers of formats" {
+    let code = "#,##0;(#,##0);\"zero\";\"text: \"@"
+    assert show_number(code, -5.0) == "(5)"
+    assert show_number(code, 0.0) == "zero"
+    let red = NumberFormat.parse("0;[Red]-0").format_number(-2.0, false)
+    assert red.text == "-2" && red.color == .Some(drawing.Color.rgb(255, 0, 0))
+    let shown = NumberFormat.parse(builtin_format(44) ?? "").format_number(1234.5, false)
+    assert shown.text == " $$1,234.50 "
+    assert shown.fill == .Some(Filler { at: 2, char: ' ' })
+    assert NumberFormat.parse(";;;").format_text("x").text == ""
+}
+
+test "built-in formats keep their numbers" {
+    for id in [0u32, 1, 4, 9, 14, 22, 44, 49] { assert builtin_id(builtin_format(id) ?? "") == .Some(id) }
+    assert builtin_id("0.000").is_none()
+}
+
+test "a cache of formats gives the same as reading them again" {
+    let cache = FormatCache {}
+    for round in 0..3u64 {
+        for i in 0..700u64 {
+            let code = "0.0\"$i\""
+            assert cache.format(code, .Number(1.25), false).text == "1.3$i"
+        }
+        assert cache.formats.len() <= MAX_CACHED_FORMATS && round < 3
+    }
+}
+
+fn day_of(year: i64, month: u32, day: u32) -> f64 { serial_from_date(year, month, day, false) }
+
+fn tile_texts(line: Timeline) -> str {
+    let s = ""
+    for tile in line.tiles() { s.push("${tile.text}/${tile.above ?? ""} ") }
+    s
+}
+
+test "timelines are cut into tiles" {
+    let line = Timeline { first: day_of(2023, 11, 5), end: day_of(2024, 3, 1) }
+    assert tile_texts(line) == "NOV/2023 DEC/ JAN/2024 FEB/ "
+    assert line.tiles()[3].days.last == day_of(2024, 2, 29)
+    line.level = .Quarters
+    assert line.tiles().len() == 2 && line.tiles()[0].days.first == day_of(2023, 10, 1)
+    line.level = .Years
+    assert line.tiles()[1].text == "2024"
+    line.level = .Days
+    assert line.tiles().len() == 117 && line.tiles()[26].above == .Some("DEC 2023")
+    // Ends that make no sense give nothing, and very long ones are cut.
+    line.end = 0.0
+    assert line.tiles().is_empty()
+    line.first = 0.0
+    line.end = 2_900_000.0
+    assert line.tiles().len() == MAX_TILES
+    line.first = -5.0
+    line.end = std.f64.MAX
+    assert line.tiles().is_empty()
+}
+
+test "chosen days have words" {
+    let line = Timeline {}
+    assert line.words() == "All periods"
+    line.chosen = .Some(DaySpan { first: day_of(2024, 1, 1), last: day_of(2024, 3, 31) })
+    assert line.words() == "Jan - Mar 2024"
+    line.level = .Quarters
+    assert line.words() == "Q1 2024"
+    line.level = .Days
+    assert line.words() == "Jan 1 - Mar 31 2024"
+    line.chosen = .Some(DaySpan { first: day_of(2023, 1, 1), last: day_of(2024, 12, 31) })
+    line.level = .Years
+    assert line.words() == "2023 - 2024"
+}
+
+test "slicers say what they do" {
+    let s = Slicer.named("Region")
+    assert s.describe()
+        == "slicer \"Region\" of nothing by , showing everything (nothing can be chosen: The file is missing what this slicer filters.)"
+    s.obstacle = .None
+    s.field = "Region"
+    s.targets = .Table("Sales")
+    s.face = .Buttons(SlicerButtons { items: [SlicerChoice { text: "North", chosen: true }, SlicerChoice { text: "South" }] })
+    assert s.describe() == "slicer \"Region\" of the table Sales by Region, showing North"
+}
+
+test "filters by spans of time" {
+    let now = day_of(2024, 5, 15) + 0.5
+    let day = day_of(2024, 5, 15)
+    assert Period.Today.days(now, false) == .Some((day, day + 1.0))
+    // A Wednesday.
+    assert Period.ThisWeek.days(now, false) == .Some((day - 3.0, day + 4.0))
+    assert Period.LastQuarter.days(now, false) == .Some((day_of(2024, 1, 1), day_of(2024, 4, 1)))
+    assert Period.NextYear.days(now, false) == .Some((day_of(2025, 1, 1), day_of(2026, 1, 1)))
+    assert Period.YearToDate.days(now, false) == .Some((day_of(2024, 1, 1), day + 1.0))
+    assert Period.Month(5).contains(day_of(1999, 5, 31), now, false) && !Period.Quarter(1).contains(day, now, false)
+    assert Period.from_op("last_week") == .Some(Period.LastWeek) && Period.Month(5).file_name() == "M5"
+}
+
+test "filters above a pivot table take their rows" {
+    let frame = PivotFrame { area: Area.new(9, 2, 20, 5), pages: 5, wrap: 2 }
+    assert frame.rows_above() == 3
+    assert frame.page_cells(0) == Area.new(6, 2, 6, 3) && frame.page_cells(3) == Area.new(7, 5, 7, 6)
+    assert frame.whole() == Area.new(6, 2, 20, 9)
+    assert frame.touches(Area.cell(6, 8)) && !frame.touches(Area.cell(7, 8))
+    assert PivotFrame { area: Area.new(9, 2, 20, 5), pages: 5, wrap: 2, across: true }.rows_above() == 4
+}
+
+test "cells are shown and typed" {
+    let book = Workbook.new(.Xlsx)
+    let percent = Style {}
+    percent.number_format = "0%"
+    book.styles.push(percent)
+    let s = Sheet.named("S")
+    s.rows.set_value(0, 0, .Number(0.25))
+    s.rows.set_style(0, 0, 1)
+    s.rows.set_value(0, 1, .Text("007"))
+    s.rows.set_value(0, 2, .Number(3.0))
+    s.rows.set_formula(0, 2, "1+2")
+    s.rows.set_value(0, 3, .Text("x"))
+    book.sheets.push(s)
+    let formats = FormatCache {}
+    let texts: Vec<str> = []
+    for col in 0..4u32 {
+        let cell = book.sheets[0].cell(0, col) ?? Cell.at(col)
+        let shown = book.shown(book.sheets[0], cell, mut formats)
+        texts.push(shown.text.clone())
+        texts.push(book.input(book.sheets[0], cell, mut formats))
+    }
+    assert std.text.join(texts, "|") == "25%|25%|007|'007|3|=1+2|x|x"
+}
+
+test "columns get wide enough for their texts" {
+    let book = Workbook.new(.Xlsx)
+    let s = Sheet.named("S")
+    s.rows.set_value(0, 0, .Text("A title that is very long and runs over"))
+    s.rows.set_value(1, 0, .Text("ab"))
+    s.rows.set_value(1, 1, .Text("abcdefgh\nab"))
+    s.rows.set_value(2, 1, .Number(5.0))
+    s.rows.set_value(3, 2, .Text("alone"))
+    book.sheets.push(s)
+    let widths = fitting_widths(book, 0, Area.whole_sheet()) { text, _ => text.len().to_f64() * 5.25 }
+    let s = ""
+    for w in widths { s.push("${w.col}=${w.chars} ") }
+    assert s == "0=3.71 1=9.71 2=6.71 "
+}

@@ -1,0 +1,667 @@
+/// Arithmetic, rounding, trigonometry and sums.
+namespace sheet_formulas
+
+/// Steps of a series that count as one cell.
+const STEPS: u64 = 16
+const DEGREES: f64 = 57.29577951308232
+const RADIANS: f64 = 0.017453292519943295
+
+fn Calc.math_scalar(mut c: Calc, fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    match fun {
+        .Pi => .Number(std.f64.PI)
+        .Round | .Roundup | .Rounddown | .Trunc => round_with(fun, v)?
+        .Atan2 => {
+            let x = to_number(v[0])?
+            let y = to_number(v[1])?
+            if x == 0.0 && y == 0.0 { fail .Error(.Div0) }
+            number(std.f64.atan2(y, x))
+        }
+        .Log => {
+            let value = to_number(v[0])?
+            let base = number_or(v, 1, 10.0)?
+            if value <= 0.0 || base <= 0.0 { fail .Error(.Num) }
+            if base == 1.0 { fail .Error(.Div0) }
+            number(if base == 10.0 { std.f64.log10(value) } else { std.f64.ln(value) / std.f64.ln(base) })
+        }
+        .Power => {
+            let x = to_number(v[0])?
+            power(x, to_number(v[1])?)?
+        }
+        .Mod | .Quotient => {
+            let a = to_number(v[0])?
+            let b = to_number(v[1])?
+            if b == 0.0 { fail .Error(.Div0) }
+            number(if fun == .Mod { add(a, -(b * std.f64.floor(snap(a / b)))) } else { std.f64.trunc(a / b) })
+        }
+        .Mround => {
+            let value = to_number(v[0])?
+            let step = to_number(v[1])?
+            if step == 0.0 { return .Number(0.0) }
+            if value * step < 0.0 { fail .Error(.Num) }
+            number(tidy(std.f64.floor(snap(value / step) + 0.5) * step))
+        }
+        .Ceiling | .Floor => {
+            let value = to_number(v[0])?
+            let step = to_number(v[1])?
+            if value > 0.0 && step < 0.0 { fail .Error(.Num) }
+            if fun == .Floor && step == 0.0 && value != 0.0 { fail .Error(.Div0) }
+            number(multiple(value, step, fun == .Ceiling))
+        }
+        .CeilingMath | .FloorMath => {
+            let value = to_number(v[0])?
+            let step = number_or(v, 1, 1.0)?.abs()
+            let turns = value < 0.0 && number_or(v, 2, 0.0)? != 0.0
+            number(multiple(value, step, (fun == .CeilingMath) != turns))
+        }
+        .CeilingPrecise | .IsoCeiling | .FloorPrecise => {
+            let step = number_or(v, 1, 1.0)?.abs()
+            number(multiple(to_number(v[0])?, step, fun != .FloorPrecise))
+        }
+        .Fact | .Factdouble => {
+            let n = whole_at(v, 0, 0.0)?
+            let by: i64 = if fun == .Fact { 1 } else { 2 }
+            if n > (if fun == .Fact { 170 } else { 300 }) || n < 1 - by { fail .Error(.Num) }
+            if by == 2 {
+                let product = 1.0
+                let i = n
+                while i >= 1 {
+                    product *= i.to_f64()
+                    i -= 2
+                }
+                return number(product)
+            }
+            let product = 1.0
+            for i in 1..=n { product *= i.to_f64() }
+            number(product)
+        }
+        .Combin => {
+            let n = whole_at(v, 0, 0.0)?
+            c.combinations(n, whole_at(v, 1, 0.0)?)?
+        }
+        .Combina => {
+            let n = whole_at(v, 0, 0.0)?
+            let k = whole_at(v, 1, 0.0)?
+            if n == 0 && k == 0 { return .Number(1.0) }
+            c.combinations(n + k - 1, k)?
+        }
+        .Permut => {
+            let n = whole_at(v, 0, 0.0)?
+            let k = whole_at(v, 1, 0.0)?
+            if n < 0 || k < 0 || n < k || k > 1000 { fail .Error(.Num) }
+            let product = 1.0
+            for i in 0..k { product *= (n - i).to_f64() }
+            number(product)
+        }
+        .Base => {
+            let value = whole_at(v, 0, 0.0)?
+            let radix = whole_at(v, 1, 0.0)?
+            let width = whole_at(v, 2, 0.0)?
+            if value < 0 || radix < 2 || radix > 36 || width < 0 || width > 255 { fail .Error(.Num) }
+            .Text(in_base(value.to_u64(), radix.to_u64(), width.to_u64()))
+        }
+        .Decimal => {
+            let radix = whole_at(v, 1, 10.0)?
+            if radix < 2 || radix > 36 { fail .Error(.Num) }
+            number(from_base(to_text(v[0])?, radix.to_u32())?)
+        }
+        .Bin2dec => signed_from(to_text(v[0])?, 2)?
+        .Oct2dec => signed_from(to_text(v[0])?, 8)?
+        .Hex2dec => signed_from(to_text(v[0])?, 16)?
+        .Dec2bin => signed_to(v, 2)?
+        .Dec2oct => signed_to(v, 8)?
+        .Dec2hex => signed_to(v, 16)?
+        .Bitand | .Bitor | .Bitxor => {
+            let a = whole_at(v, 0, 0.0)?
+            let b = whole_at(v, 1, 0.0)?
+            if a < 0 || b < 0 || a >= 1i64 << 48 || b >= 1i64 << 48 { fail .Error(.Num) }
+            number((if fun == .Bitand { a & b } else if fun == .Bitor { a | b } else { a ^ b }).to_f64())
+        }
+        .Roman => {
+            let n = whole_at(v, 0, 0.0)?
+            if n < 0 || n > 3999 { fail .Error(.Value) }
+            let text = ""
+            for i in 0..ROMAN.len() {
+                while n >= ROMAN[i].value {
+                    text.push(ROMAN[i].letters)
+                    n -= ROMAN[i].value
+                }
+            }
+            .Text(text)
+        }
+        .Arabic => arabic(to_text(v[0])?)?
+        .Csc | .Cot => {
+            let x = to_number(v[0])?
+            let y = if fun == .Csc { std.f64.sin(x) } else { std.f64.tan(x) }
+            if y == 0.0 { fail .Error(.Div0) }
+            number(1.0 / y)
+        }
+        _ => number(of_one(fun, to_number(v[0])?))
+    }
+}
+
+/// Functions of one number. What they cannot take gives something that is not a number.
+fn of_one(fun: Fun, x: f64) -> f64 {
+    match fun {
+        .Abs => x.abs()
+        .Int => std.f64.floor(snap(x))
+        .Sign => if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }
+        .Exp => std.f64.exp(x)
+        .Sqrt => if x < 0.0 { std.f64.NAN } else { std.f64.sqrt(x) }
+        .Sqrtpi => if x < 0.0 { std.f64.NAN } else { std.f64.sqrt(x * std.f64.PI) }
+        .Ln => if x <= 0.0 { std.f64.NAN } else { std.f64.ln(x) }
+        .Log10 => if x <= 0.0 { std.f64.NAN } else { std.f64.log10(x) }
+        .Sin => std.f64.sin(x)
+        .Cos => std.f64.cos(x)
+        .Tan => std.f64.tan(x)
+        .Asin => std.f64.asin(x)
+        .Acos => std.f64.acos(x)
+        .Atan => std.f64.atan(x)
+        .Sinh => std.f64.sinh(x)
+        .Cosh => std.f64.cosh(x)
+        .Tanh => std.f64.tanh(x)
+        .Asinh => {
+            let size = x.abs()
+            if size == 0.0 { return x }
+            let turned = 1.0 / size
+            std.f64.copysign(std.f64.log1p(size + size / (std.f64.hypot(1.0, turned) + turned)), x)
+        }
+        .Acosh => if x < 1.0 { std.f64.NAN } else { std.f64.ln(x + std.f64.sqrt(x - 1.0) * std.f64.sqrt(x + 1.0)) }
+        .Atanh => if x.abs() >= 1.0 { std.f64.NAN } else { std.f64.copysign(0.5 * std.f64.log1p(2.0 * x.abs() / (1.0 - x.abs())), x) }
+        .Sec => 1.0 / std.f64.cos(x)
+        // A large number would lose digits as the difference to a right angle.
+        .Acot => if x.abs() <= 1.0 { std.f64.HALF_PI - std.f64.atan(x) } else { std.f64.atan(1.0 / x) + (if x < 0.0 { std.f64.PI } else { 0.0 }) }
+        .Degrees => x * DEGREES
+        .Radians => x * RADIANS
+        .Even => sign_of(x) * std.f64.ceil((x / 2.0).abs()) * 2.0
+        .Odd => if x == 0.0 { 1.0 } else { sign_of(x) * (std.f64.max(std.f64.ceil((x.abs() - 1.0) / 2.0), 0.0) * 2.0 + 1.0) }
+        _ => std.f64.NAN
+    }
+}
+
+fn sign_of(x: f64) -> f64 { std.f64.copysign(1.0, x) }
+
+struct RomanDigit { value: i64, letters: str }
+
+const ROMAN: [RomanDigit; 13] = [
+    RomanDigit { value: 1000, letters: "M" }
+    RomanDigit { value: 900, letters: "CM" }
+    RomanDigit { value: 500, letters: "D" }
+    RomanDigit { value: 400, letters: "CD" }
+    RomanDigit { value: 100, letters: "C" }
+    RomanDigit { value: 90, letters: "XC" }
+    RomanDigit { value: 50, letters: "L" }
+    RomanDigit { value: 40, letters: "XL" }
+    RomanDigit { value: 10, letters: "X" }
+    RomanDigit { value: 9, letters: "IX" }
+    RomanDigit { value: 5, letters: "V" }
+    RomanDigit { value: 4, letters: "IV" }
+    RomanDigit { value: 1, letters: "I" }
+]
+
+fn arabic(written: str) -> sheet_model.Value fails { Stop } {
+    let given = sheet_model.trim(written).to_owned()
+    let text = std.text.ascii_upper_str(given)
+    let at: u64 = if text.starts_with("-") { 1 } else { 0 }
+    let sign = if at == 1 { -1.0 } else { 1.0 }
+    let total = 0.0
+    while at < text.len() {
+        let found = for i in 0..ROMAN.len() {
+            if std.text.matches_at(text, at, ROMAN[i].letters) {
+                total += ROMAN[i].value.to_f64()
+                at += ROMAN[i].letters.len()
+                break true
+            }
+        } else {
+            false
+        }
+        if !found { fail .Error(.Value) }
+    }
+    number(sign * total)
+}
+
+/// A quotient that should be whole but misses it by the noise of rounding becomes whole.
+fn snap(x: f64) -> f64 {
+    let near = std.f64.round(x)
+    if (x - near).abs() < std.f64.max(near.abs(), 1.0) * 1e-14 { near } else { x }
+}
+
+/// Drops the digits after the fifteenth.
+fn tidy(x: f64) -> f64 { if x == 0.0 || !x.is_finite() { x } else { sheet_model.round_to_digits(x) } }
+
+fn multiple(value: f64, step: f64, up: bool) -> f64 {
+    if step == 0.0 { return 0.0 }
+    let count = snap(value / step)
+    tidy((if up { std.f64.ceil(count) } else { std.f64.floor(count) }) * step)
+}
+
+/// Rounds the size of a number at a decimal place, so both signs behave alike.
+fn round_with(fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    let value = to_number(v[0])?
+    let digits = std.num.clamp(whole_at(v, 1, 0.0)?, -308, 308)
+    let scale = sheet_model.powi(10.0, digits.abs())
+    let scaled = if digits >= 0 { value.abs() * scale } else { value.abs() / scale }
+    // A number has about 15 digits, so there is nothing to round after them.
+    if value == 0.0 || (digits > 0 && scaled >= 1e15) { return number(value) }
+    let exact = tidy(scaled)
+    let rounded = if fun == .Round { std.f64.floor(exact + 0.5) } else if fun == .Roundup { std.f64.ceil(exact) } else { std.f64.floor(exact) }
+    number(sign_of(value) * (if digits >= 0 { rounded / scale } else { rounded * scale }))
+}
+
+fn Calc.combinations(mut c: Calc, n: i64, k: i64) -> sheet_model.Value fails { Stop } {
+    if n < 0 || k < 0 || n < k { fail .Error(.Num) }
+    let few = std.num.min(k, n - k)
+    if few > 10_000 { fail .Error(.Num) }
+    c.spend(few.to_u64() / STEPS)?
+    let product = 1.0
+    for i in 0..few { product = product * (n - i).to_f64() / (i + 1).to_f64() }
+    number(std.f64.round(product))
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    x
+}
+
+fn in_base(value: u64, radix: u64, width: u64) -> str {
+    let digits: Vec<u8> = []
+    let left = value
+    while left > 0 || digits.is_empty() {
+        let digit = (left % radix).to_u8()
+        digits.push(if digit < 10 { '0' + digit } else { 'A' + (digit - 10) })
+        left /= radix
+    }
+    for _ in digits.len()..width { digits.push('0') }
+    let text = ""
+    for i in 0..digits.len() { text.push_scalar(digits[digits.len() - 1 - i].to_u32()) }
+    text
+}
+
+fn from_base(written: str, radix: u32) -> f64 fails { Stop } {
+    let text = sheet_model.trim(written)
+    if text.is_empty() || text.len() > 255 { fail .Error(.Num) }
+    let total = 0.0
+    for c in text.chars() {
+        let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'z' { c - 'a' + 10 } else if c >= 'A' && c <= 'Z' { c - 'A' + 10 } else { 99 }
+        if digit >= radix { fail .Error(.Num) }
+        total = total * radix.to_f64() + digit.to_f64()
+    }
+    total
+}
+
+/// Ten digits, where the highest bit is the sign.
+fn signed_from(text: str, radix: u32) -> sheet_model.Value fails { Stop } {
+    if text.len() > 10 { fail .Error(.Num) }
+    let value = if text.is_empty() { 0.0 } else { from_base(text, radix)? }
+    let span = sheet_model.powi(radix.to_f64(), 10)
+    number(if value >= span / 2.0 { value - span } else { value })
+}
+
+fn signed_to(v: [sheet_model.Value], radix: i64) -> sheet_model.Value fails { Stop } {
+    let value = whole_at(v, 0, 0.0)?
+    let width = whole_at(v, 1, 0.0)?
+    let span: i64 = 1
+    for _ in 0..10 { span *= radix }
+    if value >= span / 2 || value < -(span / 2) || width < 0 || width > 10 { fail .Error(.Num) }
+    let text = in_base((if value < 0 { value + span } else { value }).to_u64(), radix.to_u64(), width.to_u64())
+    if width > 0 && value >= 0 && text.len() > width.to_u64() { fail .Error(.Num) }
+    .Text(text)
+}
+
+// Functions of areas
+
+fn Calc.math_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
+    match fun {
+        .Sum => numeric(c.sum(book, args)?)
+        .Sumproduct => numeric(c.sum_product(book, args)?)
+        .Sumsq => {
+            let total = 0.0
+            c.visit_numbers(book, args) { n => total += n * n }?
+            numeric(total)
+        }
+        .Product => {
+            let product = 1.0
+            let count: u64 = 0
+            c.visit_numbers(book, args) { n =>
+                product *= n
+                count += 1
+            }?
+            numeric(if count == 0 { 0.0 } else { product })
+        }
+        .Sumxmy2 | .Sumx2my2 | .Sumx2py2 => {
+            let total = 0.0
+            for p in c.collect_pairs(book, args[0], args[1])? {
+                total += if fun == .Sumxmy2 { (p.a - p.b) * (p.a - p.b) } else if fun == .Sumx2my2 { p.a * p.a - p.b * p.b } else { p.a * p.a + p.b * p.b }
+            }
+            numeric(total)
+        }
+        .Gcd | .Lcm => {
+            let result: u64 = if fun == .Gcd { 0 } else { 1 }
+            let is_wrong = false
+            c.visit_numbers(book, args) { n =>
+                if !(n >= 0.0 && n < 9.0e15) { is_wrong = true } else {
+                    let own = n.to_u64()
+                    if fun == .Gcd { result = gcd(result, own) } else if result == 0 || own == 0 { result = 0 } else { result = (result / gcd(result, own)).saturating_mul(own) }
+                }
+            }?
+            if is_wrong { fail .Error(.Num) }
+            numeric(result.to_f64())
+        }
+        .Seriessum => {
+            let x = c.number_of(book, e, args, 0, 0.0)?
+            let n = c.number_of(book, e, args, 1, 0.0)?
+            let m = c.number_of(book, e, args, 2, 0.0)?
+            let total = 0.0
+            let i = 0.0
+            c.visit_numbers(book, args[3..args.len()]) { a =>
+                total += a * std.f64.pow(x, n + i * m)
+                i += 1.0
+            }?
+            numeric(total)
+        }
+        .Subtotal => c.subtotal(book, e, args)?
+        .Aggregate => c.aggregate(book, e, args)?
+        .Mmult => c.multiply_matrices(book, args)?
+        .Mdeterm => {
+            let m = c.square(book, args[0])?
+            let inverse = Matrix {}
+            numeric(eliminate(mut m, mut inverse))
+        }
+        .Minverse => {
+            let m = c.square(book, args[0])?
+            let inverse = Matrix.new(m.rows, m.rows)
+            for i in 0..m.rows { inverse.set(i, i, 1.0) }
+            if eliminate(mut m, mut inverse) == 0.0 { fail .Error(.Num) }
+            c.build(m.rows.to_u32(), m.rows.to_u32()) { row, col => number(inverse.at(row.to_u64(), col.to_u64())) }?
+        }
+        _ => {
+            let n = c.number_of(book, e, args, 0, 0.0)?
+            if !(n >= 1.0 && n <= 1000.0) { fail .Error(.Value) }
+            c.build(n.to_u32(), n.to_u32()) { row, col => .Number(if row == col { 1.0 } else { 0.0 }) }?
+        }
+    }
+}
+
+/// Keeps the bits that plain addition loses, so long columns of cents add up.
+fn Calc.sum(mut c: Calc, book: sheet_model.Workbook, args: [Operand]) -> f64 fails { Stop } {
+    let total = 0.0
+    let lost = 0.0
+    c.visit_numbers(book, args) { n =>
+        let next = total + n
+        lost += if total.abs() >= n.abs() { (total - next) + n } else { (n - next) + total }
+        total = next
+    }?
+    if lost.is_finite() { add(total, lost) } else { total }
+}
+
+fn Calc.sum_product(mut c: Calc, book: sheet_model.Workbook, args: [Operand]) -> f64 fails { Stop } {
+    let loaded: Vec<Array> = []
+    let all_large = args.len() > 1
+    let room = MAX_HELD_CELLS
+    for i in 0..args.len() {
+        if args[i] is .Area(place) {
+            let cells = place.area.cells()
+            if args.len() > 1 && cells <= MAX_ARRAY_CELLS {
+                // Areas of the same size have to stay the same size.
+                loaded.push(c.load_all(book, place)?)
+                all_large = false
+                room = room.checked_sub(cells) ?? fail .TooMuchWork
+                continue
+            }
+            if cells <= MAX_ARRAY_CELLS { all_large = false }
+        } else {
+            all_large = false
+        }
+        loaded.push(c.fetch(book, args[i])?)
+        room = room.checked_sub(loaded[i].data.len()) ?? fail .TooMuchWork
+    }
+    let first = array_in(args[0], loaded[0])
+    let count = first.data.len()
+    for i in 1..args.len() {
+        let own = array_in(args[i], loaded[i])
+        if all_large {
+            // Whole columns were cut at the last row of their sheet, so only the rows that all have are left.
+            if own.cols != first.cols { fail .Error(.Value) }
+            count = std.num.min(count, own.data.len())
+        } else if own.rows != first.rows || own.cols != first.cols {
+            fail .Error(.Value)
+        }
+    }
+    let total = 0.0
+    for at in 0..count {
+        let product = 1.0
+        for i in 0..args.len() {
+            match array_in(args[i], loaded[i]).data[at] {
+                .Number(n) => { product *= n }
+                .Error(error) => fail .Error(error)
+                _ => { product *= 0.0 }
+            }
+        }
+        total += product
+    }
+    total
+}
+
+/// What the numbers of SUBTOTAL and AGGREGATE stand for. `extra` is the argument that some of them have.
+fn statistic(code: i64, values: [sheet_model.Value], extra: Option<f64>) -> f64 fails { Stop } {
+    let numbers: Vec<f64> = []
+    let filled: u64 = 0
+    for i in 0..values.len() {
+        match values[i] {
+            .Number(n) => numbers.push(n)
+            .Error(error) => { if code != 2 && code != 3 { fail .Error(error) } }
+            _ => {}
+        }
+        if !values[i].is_empty() { filled += 1 }
+    }
+    match code {
+        1 => mean(numbers)?
+        2 => numbers.len().to_f64()
+        3 => filled.to_f64()
+        4 => largest(numbers)
+        5 => smallest(numbers)
+        6 => {
+            let product = 1.0
+            for n in numbers { product *= n }
+            if numbers.is_empty() { 0.0 } else { product }
+        }
+        7 => std.f64.sqrt(variance(numbers, true)?)
+        8 => std.f64.sqrt(variance(numbers, false)?)
+        9 => {
+            let total = 0.0
+            for n in numbers { total = add(total, n) }
+            total
+        }
+        10 => variance(numbers, true)?
+        11 => variance(numbers, false)?
+        12 => percentile(mut numbers, 0.5, true)?
+        13 => mode(numbers)?
+        14 => nth(mut numbers, extra ?? fail .Error(.Value), true)?
+        15 => nth(mut numbers, extra ?? fail .Error(.Value), false)?
+        16 => percentile(mut numbers, extra ?? fail .Error(.Value), true)?
+        17 => percentile(mut numbers, (extra ?? fail .Error(.Value)) / 4.0, true)?
+        18 => percentile(mut numbers, extra ?? fail .Error(.Value), false)?
+        19 => percentile(mut numbers, (extra ?? fail .Error(.Value)) / 4.0, false)?
+        _ => fail .Error(.Value)
+    }
+}
+
+@derive(Copy)
+struct Skipped { hidden: bool, errors: bool, totals: bool }
+
+/// The values to count, without rows that a filter hides.
+fn Calc.visible_values(mut c: Calc, book: sheet_model.Workbook, args: [Operand], skipped: Skipped) -> Vec<sheet_model.Value> fails { Stop } {
+    let values: Vec<sheet_model.Value> = []
+    for i in 0..args.len() {
+        if args[i] is .Area(place) {
+            c.add_visible(book, place, skipped, mut values)?
+        } else if args[i] is .Union(places) {
+            for place in places { c.add_visible(book, place, skipped, mut values)? }
+        } else {
+            c.visit_values<Stop>(book, args[i]) { value, _typed => if !(skipped.errors && value is .Error(_)) { values.push(value.clone()) } }?
+        }
+    }
+    values
+}
+
+fn Calc.add_visible(
+    mut c: Calc
+    book: sheet_model.Workbook
+    place: Place
+    skipped: Skipped
+    mut values: Vec<sheet_model.Value>
+) fails { Stop } {
+    let rows = c.open(book, place)?
+    let sheet = place.sheet.to_u64()
+    for row in rows.range(place.area.top, place.area.bottom) {
+        let cells = rows.row(row).cells_in(place.area.left, place.area.right)
+        c.spend(cells.len() + 1)?
+        if rows.row(row).hidden && (skipped.hidden || is_filtered(book.sheets[sheet], row.number)) { continue }
+        for i in 0..cells.len() {
+            if skipped.errors && cells[i].kind == .Error { continue }
+            if skipped.totals && cells[i].has_formula() {
+                if rows.formula(cells[i]) is .Some(formula) {
+                    if (has_word(formula, "SUBTOTAL") || has_word(formula, "AGGREGATE")) && c.is_total(formula.to_owned()) { continue }
+                }
+            }
+            values.push(rows.value(cells[i]))
+        }
+    }
+}
+
+fn is_filtered(sheet: sheet_model.Sheet, row: u32) -> bool {
+    if sheet.auto_filter is .Some(area) {
+        if row >= area.top && row <= area.bottom { return true }
+    }
+    for i in 0..sheet.tables.len() {
+        if row >= sheet.tables[i].area.top && row <= sheet.tables[i].area.bottom { return true }
+    }
+    false
+}
+
+/// Whether a formula has a total of its own. The words can also be in a text or the name of a sheet.
+fn Calc.is_total(mut c: Calc, formula: str) -> bool {
+    let program = c.code.compile(formula, 0, 0)
+    c.code.programs[program.to_u64()].traits & TOTALS != 0
+}
+
+/// Whether a word in large letters is in a text, also in small ones.
+fn has_word(text: str, word: str) -> bool {
+    let b: [u8] = text
+    let w: [u8] = word
+    if b.len() < w.len() { return false }
+    for i in 0..=b.len() - w.len() {
+        if b[i] | 32 != w[0] | 32 { continue }
+        let same: u64 = 1
+        while same < w.len() && b[i + same] | 32 == w[same] | 32 { same += 1 }
+        if same == w.len() { return true }
+    }
+    false
+}
+
+fn Calc.subtotal(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    let code = sheet_model.to_i64_sat(c.number_of(book, e, args, 0, 0.0)?)
+    let own = if code > 100 { code - 100 } else { code }
+    if own < 1 || own > 11 { fail .Error(.Value) }
+    let values = c.visible_values(book, args[1..args.len()], Skipped { hidden: code > 100, errors: false, totals: true })?
+    numeric(statistic(own, values, .None)?)
+}
+
+fn Calc.aggregate(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    let code = sheet_model.to_i64_sat(c.number_of(book, e, args, 0, 0.0)?)
+    let option = sheet_model.to_i64_sat(c.number_of(book, e, args, 1, 0.0)?)
+    if code < 1 || code > 19 || option < 0 || option > 7 { fail .Error(.Value) }
+    let extra: Option<f64> = .None
+    let end = args.len()
+    if code >= 14 {
+        let given = c.number_of(book, e, args, 3, std.f64.NAN)?
+        if given.is_finite() { extra = .Some(given) }
+        end = 3
+    }
+    let skipped = Skipped { hidden: option % 2 == 1, errors: option == 2 || option == 3 || option >= 6, totals: option <= 3 }
+    let values = c.visible_values(book, args[2..end], skipped)?
+    numeric(statistic(code, values, extra)?)
+}
+
+// Matrices
+
+@derive(Default)
+struct Matrix { rows: u64 = 0, cols: u64 = 0, data: Vec<f64> = [] }
+
+fn Matrix.new(rows: u64, cols: u64) -> Matrix { Matrix { rows, cols, data: Vec.filled(rows * cols, 0.0) } }
+
+@inline
+fn Matrix.at(m: Matrix, row: u64, col: u64) -> f64 { m.data[row * m.cols + col] }
+
+@inline
+fn Matrix.set(mut m: Matrix, row: u64, col: u64, value: f64) { m.data[row * m.cols + col] = value }
+
+fn Calc.matrix(mut c: Calc, book: sheet_model.Workbook, operand: Operand) -> Matrix fails { Stop } {
+    let own = c.fetch(book, operand)?
+    let array = array_in(operand, own)
+    let data: Vec<f64> = Vec.with_capacity(array.data.len())
+    for i in 0..array.data.len() { data.push(array.data[i].as_number() ?? fail .Error(.Value)) }
+    Matrix { rows: array.rows.to_u64(), cols: array.cols.to_u64(), data }
+}
+
+fn Calc.square(mut c: Calc, book: sheet_model.Workbook, operand: Operand) -> Matrix fails { Stop } {
+    let m = c.matrix(book, operand)?
+    if m.rows != m.cols || m.rows > 200 { fail .Error(.Value) }
+    c.spend(m.rows * m.rows * m.rows)?
+    m
+}
+
+fn Calc.multiply_matrices(mut c: Calc, book: sheet_model.Workbook, args: [Operand]) -> Operand fails { Stop } {
+    let a = c.matrix(book, args[0])?
+    let b = c.matrix(book, args[1])?
+    if a.cols != b.rows { fail .Error(.Value) }
+    c.spend(a.rows * b.rows * b.cols)?
+    c.build(a.rows.to_u32(), b.cols.to_u32()) { row, col =>
+        let total = 0.0
+        for i in 0..a.cols { total += a.at(row.to_u64(), i) * b.at(i, col.to_u64()) }
+        number(total)
+    }?
+}
+
+/// The elimination of Gauss with rows that change places. Gives the determinant, and does the same to `inverse` unless it is
+/// empty.
+fn eliminate(mut m: Matrix, mut inverse: Matrix) -> f64 {
+    let n = m.rows
+    let has_inverse = inverse.rows > 0
+    let determinant: f64 = 1.0
+    for i in 0..n {
+        let pivot = i
+        for row in i..n {
+            // The last of those that are equally large.
+            if !(order(m.at(row, i).abs(), m.at(pivot, i).abs()) is .Less) { pivot = row }
+        }
+        if m.at(pivot, i).abs() < 1e-14 { return 0.0 }
+        if pivot != i {
+            for col in 0..n {
+                m.data.swap(pivot * n + col, i * n + col)
+                if has_inverse { inverse.data.swap(pivot * n + col, i * n + col) }
+            }
+            determinant = -determinant
+        }
+        let scale = m.at(i, i)
+        determinant *= scale
+        for col in 0..n {
+            m.set(i, col, m.at(i, col) / scale)
+            if has_inverse { inverse.set(i, col, inverse.at(i, col) / scale) }
+        }
+        for row in 0..n {
+            let factor = m.at(row, i)
+            if row == i || factor == 0.0 { continue }
+            for col in 0..n {
+                m.set(row, col, m.at(row, col) - factor * m.at(i, col))
+                if has_inverse { inverse.set(row, col, inverse.at(row, col) - factor * inverse.at(i, col)) }
+            }
+        }
+    }
+    tidy(determinant)
+}

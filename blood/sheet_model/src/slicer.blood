@@ -1,0 +1,270 @@
+/// Slicers and timelines: boxes on a sheet with buttons that filter pivot tables or a table.
+namespace sheet_model
+
+/// Slicers read from one workbook.
+pub const MAX_SLICERS: u64 = 2_000
+/// Columns of buttons in one slicer, as in Excel.
+pub const MAX_SLICER_COLUMNS: u32 = 20_000
+/// Tiles shown on one timeline, which is about 80 years of days.
+pub const MAX_TILES: u64 = 30_000
+/// The height of a button in points when the file says nothing about it.
+pub const SLICER_ROW_HEIGHT: f64 = 19.0
+
+@derive(Eq, Show)
+pub struct Slicer {
+    pub name: str = ""
+    pub caption: str = ""
+    pub shows_caption: bool = false
+    pub style: Option<str> = .None
+    /// The field or column that it filters by.
+    pub field: str = ""
+    pub targets: SlicerTargets = .None
+    pub face: SlicerFace = .Buttons(SlicerButtons {})
+    /// The part with its look, and the one with its choices.
+    pub part: str = ""
+    pub cache_part: str = ""
+    /// Why nothing can be chosen here, in plain words.
+    pub obstacle: Option<str> = .None
+}
+
+/// What a slicer filters.
+@derive(Eq, Show)
+pub enum SlicerTargets {
+    None
+    Pivots(Vec<PivotName>)
+    /// The name of a table.
+    Table(str)
+}
+
+@derive(Eq, Show)
+pub struct PivotName { pub sheet: str = "", pub name: str = "" }
+
+@derive(Eq, Show)
+pub enum SlicerFace { Buttons(SlicerButtons), Timeline(Timeline) }
+
+@derive(Eq, Show)
+pub struct SlicerButtons {
+    pub columns: u32 = 0
+    /// In points.
+    pub row_height: f64 = 0.0
+    /// In the order in which they are shown.
+    pub items: Vec<SlicerChoice> = []
+}
+
+@derive(Eq, Show)
+pub struct SlicerChoice {
+    pub text: str = ""
+    pub chosen: bool = false
+    /// Whether other filters leave no data for it.
+    pub empty: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum TimelineLevel { Years, Quarters, Months, Days }
+
+const TIMELINE_LEVELS: [TimelineLevel; 4] = [.Years, .Quarters, .Months, .Days]
+
+/// The name in operations.
+pub fn TimelineLevel.name(level: TimelineLevel) -> str {
+    match level {
+        .Years => "years"
+        .Quarters => "quarters"
+        .Months => "months"
+        .Days => "days"
+    }
+}
+
+pub fn TimelineLevel.parse(name: str) -> Option<TimelineLevel> {
+    for level in TIMELINE_LEVELS {
+        if level.name() == name { return .Some(level) }
+    }
+    .None
+}
+
+/// The number of this level in the file.
+pub fn TimelineLevel.number(level: TimelineLevel) -> u64 {
+    match level {
+        .Years => 0
+        .Quarters => 1
+        .Months => 2
+        .Days => 3
+    }
+}
+
+pub fn TimelineLevel.from_number(number: u64) -> Option<TimelineLevel> { if number < 4 { .Some(TIMELINE_LEVELS[number]) } else { .None } }
+
+/// A first and a last day.
+@derive(Copy, Eq, Show)
+pub struct DaySpan { pub first: f64, pub last: f64 }
+
+/// Days are the numbers that the workbook uses for them.
+@derive(Copy, Eq, Show)
+pub struct Timeline {
+    pub level: TimelineLevel = .Months
+    /// None is all of them.
+    pub chosen: Option<DaySpan> = .None
+    pub first: f64 = 0.0
+    /// The day after the last one.
+    pub end: f64 = 0.0
+    /// The day at the left edge.
+    pub scroll: f64 = 0.0
+    pub date1904: bool = false
+}
+
+/// One tile of a timeline.
+@derive(Eq, Show)
+pub struct TimelineTile {
+    pub days: DaySpan
+    pub text: str
+    /// The year or month it is the first one of.
+    pub above: Option<str> = .None
+}
+
+pub const SHORT_MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+fn short_month(month: u32) -> str { SHORT_MONTHS[(std.num.clamp(month, 1, 12) - 1).to_u64()] }
+
+/// The first day of the tile that a day is in.
+fn Timeline.start_of(t: Timeline, day: f64) -> Option<f64> {
+    let .Some(d) = date_parts(day, t.date1904, 0) else { return .None }
+    let month = match t.level {
+        .Years => 1u32
+        .Quarters => (d.month - 1) / 3 * 3 + 1
+        .Months => d.month
+        .Days => return .Some(day.floor())
+    }
+    .Some(serial_from_date(d.year, month, 1, t.date1904))
+}
+
+/// The first day of the tile after the one that starts on this day.
+fn Timeline.next(t: Timeline, start: f64) -> Option<f64> {
+    let months = match t.level {
+        .Years => 12u32
+        .Quarters => 3
+        .Months => 1
+        .Days => return .Some(start + 1.0)
+    }
+    let .Some(d) = date_parts(start, t.date1904, 0) else { return .None }
+    let month = d.month - 1 + months
+    .Some(serial_from_date(d.year + (month / 12).to_i64(), month % 12 + 1, 1, t.date1904))
+}
+
+/// The tiles from the first to the last day with data.
+pub fn Timeline.tiles(t: Timeline) -> Vec<TimelineTile> {
+    let all: Vec<TimelineTile> = []
+    let above = ""
+    let start = t.start_of(t.first)
+    while all.len() < MAX_TILES {
+        let first = start ?? break
+        if !(first < t.end) { break }
+        let .Some(d) = date_parts(std.f64.max(first, 1.0), t.date1904, 0) else { break }
+        let next = t.next(first) ?? break
+        if next <= first { break }
+        let month = std.text.upper(short_month(d.month))
+        let (text, group) = match t.level {
+            .Years => ("${d.year}", "")
+            .Quarters => ("Q${(d.month + 2) / 3}", "${d.year}")
+            .Months => (month, "${d.year}")
+            .Days => ("${d.day}", "$month ${d.year}")
+        }
+        all.push(TimelineTile {
+            days: DaySpan { first: first, last: next - 1.0 }
+            text: text
+            above: if group == above { .None } else { .Some(group.clone()) }
+        })
+        above = group
+        start = .Some(next)
+    }
+    all
+}
+
+pub fn Timeline.is_chosen(t: Timeline, tile: TimelineTile) -> bool {
+    let .Some(chosen) = t.chosen else { return true }
+    tile.days.last >= chosen.first && tile.days.first <= chosen.last
+}
+
+/// The chosen days in words, such as `Jan - Mar 2024`.
+pub fn Timeline.words(t: Timeline) -> str {
+    let .Some(chosen) = t.chosen else { return "All periods" }
+    let .Some(a) = date_parts(std.f64.max(chosen.first, 1.0), t.date1904, 0) else { return "All periods" }
+    let .Some(b) = date_parts(std.f64.max(chosen.last, 1.0), t.date1904, 0) else { return "All periods" }
+    let (start, end) = (t.level.short(a), t.level.short(b))
+    if a.year != b.year { return "$start${a.year} - $end${b.year}" }
+    if start == end { "$start${a.year}" } else { "$start- $end${b.year}" }
+}
+
+fn TimelineLevel.short(level: TimelineLevel, d: DateParts) -> str {
+    match level {
+        .Years => ""
+        .Quarters => "Q${(d.month + 2) / 3} "
+        .Months => "${short_month(d.month)} "
+        .Days => "${short_month(d.month)} ${d.day} "
+    }
+}
+
+/// One whose settings are not known yet.
+pub fn Slicer.named(name: str) -> Slicer {
+    Slicer {
+        name: name.clone()
+        caption: name.clone()
+        shows_caption: true
+        obstacle: .Some("The file is missing what this slicer filters.")
+    }
+}
+
+pub fn Slicer.is_timeline(s: Slicer) -> bool { s.face is .Timeline(_) }
+
+pub fn Slicer.kind_name(s: Slicer) -> str { if s.is_timeline() { "Timeline" } else { "Slicer" } }
+
+/// Whether it leaves anything out at the moment.
+pub fn Slicer.is_filtering(s: Slicer) -> bool {
+    match s.face {
+        .Buttons(b) => {
+            for item in b.items {
+                if !item.chosen { return true }
+            }
+            false
+        }
+        .Timeline(t) => t.chosen.is_some()
+    }
+}
+
+/// What it filters and what is chosen, in one line.
+pub fn Slicer.describe(s: Slicer) -> str {
+    let targets = match s.targets {
+        .None => "nothing"
+        .Table(name) => "the table $name"
+        .Pivots(list) => {
+            let names = ""
+            for i in 0..std.num.min(list.len(), 20) {
+                if i > 0 { names.push(", ") }
+                names.push(list[i].name)
+            }
+            names
+        }
+    }
+    let chosen = match s.face {
+        .Timeline(t) => t.words()
+        .Buttons(b) => if s.is_filtering() { b.chosen_names() } else { "everything" }
+    }
+    let kind = if s.is_timeline() { "timeline" } else { "slicer" }
+    let text = "$kind \"${s.name}\" of $targets by ${s.field}, showing $chosen"
+    if s.obstacle is .Some(reason) { text.push(" (nothing can be chosen: $reason)") }
+    text
+}
+
+fn SlicerButtons.chosen_names(b: SlicerButtons) -> str {
+    let most: u64 = 40
+    let names = ""
+    let count: u64 = 0
+    for item in b.items {
+        if !item.chosen { continue }
+        if count < most {
+            if count > 0 { names.push(", ") }
+            names.push(item.text)
+        }
+        count += 1
+    }
+    if count > most { names.push(" and ${count - most} more") }
+    names
+}

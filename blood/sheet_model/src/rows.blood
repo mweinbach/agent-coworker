@@ -1,0 +1,851 @@
+/// The rows of a sheet, in blocks of about 512.
+namespace sheet_model
+
+/// Rows in one block, unless they were put in between others.
+const BLOCK_ROWS: u64 = 512
+
+/// The cells of a sheet with their texts. Rows without cells and settings are not stored.
+@derive(Default)
+pub struct Rows {
+    blocks: Vec<Block> = []
+    /// The first row of each block.
+    starts: Vec<u32> = []
+    pub texts: Texts = Texts {}
+    /// Only grows, as the texts do. A [[Cell]] names one by its place plus one.
+    extras: Vec<CellExtra> = []
+    /// The next key of a block.
+    next_key: u64 = 1
+    /// Blocks with this key or a later one were made or changed since [[Rows.start_watching]]. 0 when nothing is watched.
+    watched_from: u64 = 0
+    /// The blocks at that time, and those of them that are not there any more.
+    watched: RowsBefore = RowsBefore {}
+}
+
+@derive(Default)
+pub struct Block {
+    id: u64 = 0
+    /// Names this state of the block in its [[Rows]]. Unlike `id`, no other block ever has it.
+    key: u64 = 0
+    /// How far the block moved since its rows were numbered.
+    by: i64 = 0
+    /// Sorted, never empty.
+    numbers: Vec<u32> = []
+    rows: Vec<Row> = []
+    facts: Facts = Facts {}
+}
+
+/// What is asked about whole sheets again and again. The areas count from where the block was made.
+@derive(Default)
+struct Facts {
+    used: Option<Area> = .None
+    stored: Option<Area> = .None
+    /// Whether the areas are the smallest ones. They can be too large after something was taken away.
+    is_tight: bool = true
+    cells: u64 = 0
+    formulas: u64 = 0
+    errors: u64 = 0
+    extras: u64 = 0
+}
+
+@derive(Copy)
+struct BlockPlace { key: u64, by: i64 }
+
+/// What changed since [[Rows.watch]]. It has only the blocks of rows that are different.
+@derive(Default)
+pub struct RowsBefore {
+    order: Vec<BlockPlace> = []
+    old: Vec<Block> = []
+}
+
+/// Another number whenever the cells of the block change, and the same number only for the same cells and texts. Moving all
+/// rows of the block does not count.
+@inline
+pub fn Block.id(b: Block) -> u64 { b.id }
+
+@inline
+pub fn Block.len(b: Block) -> u64 { b.rows.len() }
+
+@inline
+pub fn Block.number(b: Block, at: u64) -> u32 { shifted(b.numbers[at], b.by) }
+
+@inline
+pub fn Block.row(b: Block, at: u64) -> view Row { b.rows[at] }
+
+@inline
+pub fn Block.first(b: Block) -> u32 { b.number(0) }
+
+@inline
+pub fn Block.last(b: Block) -> u32 { b.number(b.numbers.len() - 1) }
+
+pub fn Block.cell_count(b: Block) -> u64 { b.facts.cells }
+
+pub fn Block.formula_count(b: Block) -> u64 { b.facts.formulas }
+
+pub fn Block.error_count(b: Block) -> u64 { b.facts.errors }
+
+/// Whether a cell has a [[CellExtra]].
+pub fn Block.has_extras(b: Block) -> bool { b.facts.extras > 0 }
+
+/// The area from the first to the last cell with a value or a formula.
+pub fn Block.used(b: Block) -> Option<Area> {
+    let facts = if b.facts.is_tight { b.facts } else { b.count() }
+    moved_area(facts.used, b.by)
+}
+
+/// The same with cells that only have a style.
+pub fn Block.stored(b: Block) -> Option<Area> {
+    let facts = if b.facts.is_tight { b.facts } else { b.count() }
+    moved_area(facts.stored, b.by)
+}
+
+@inline
+fn shifted(row: u32, by: i64) -> u32 { (row.to_i64() + by).to_u32() }
+
+fn moved_area(area: Option<Area>, by: i64) -> Option<Area> {
+    let .Some(a) = area else { return .None }
+    .Some(Area { top: shifted(a.top, by), left: a.left, bottom: shifted(a.bottom, by), right: a.right })
+}
+
+/// The place of the first row that is not above `row`.
+fn Block.place(b: Block, row: u32) -> u64 {
+    let n = b.numbers.len()
+    let wanted = row.to_i64() - b.by
+    let first = b.numbers[0].to_i64()
+    if wanted <= first { return 0 }
+    let guess = (wanted - first).to_u64()
+    if guess < n && b.numbers[guess].to_i64() == wanted { return guess }
+    let (low, high) = (0u64, n)
+    while low < high {
+        let middle = low + (high - low) / 2
+        if b.numbers[middle].to_i64() < wanted { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+fn Facts.grow(mut area: Option<Area>, row: u32, col: u32) {
+    let cell = Area.cell(row, col)
+    area = match area {
+        .Some(a) => .Some(a.union(cell))
+        .None => .Some(cell)
+    }
+}
+
+@inline
+fn Facts.add_cell(mut f: Facts, cell: Cell) {
+    f.cells += 1
+    if cell.formula_id != 0 { f.formulas += 1 }
+    if cell.kind == .Error { f.errors += 1 }
+    if cell.extra_id != 0 { f.extras += 1 }
+}
+
+@inline
+fn Facts.drop_cell(mut f: Facts, cell: Cell) {
+    f.cells -= 1
+    if cell.formula_id != 0 { f.formulas -= 1 }
+    if cell.kind == .Error { f.errors -= 1 }
+    if cell.extra_id != 0 { f.extras -= 1 }
+}
+
+/// `row` counts from where the block was made.
+fn Facts.add_row(mut f: Facts, row: u32, data: Row) {
+    let n = data.cells.len()
+    if n == 0 { return }
+    for cell in data.cells { f.add_cell(cell) }
+    Facts.grow(mut f.stored, row, data.cells[0].column())
+    Facts.grow(mut f.stored, row, data.cells[n - 1].column())
+    let first: u64 = 0
+    while first < n && !data.cells[first].has_content() { first += 1 }
+    if first == n { return }
+    let last = n - 1
+    while !data.cells[last].has_content() { last -= 1 }
+    Facts.grow(mut f.used, row, data.cells[first].column())
+    Facts.grow(mut f.used, row, data.cells[last].column())
+}
+
+fn Block.count(b: Block) -> Facts {
+    let f = Facts {}
+    for i in 0..b.rows.len() { f.add_row(b.numbers[i], b.rows[i]) }
+    f
+}
+
+/// Everything about a cell that counts as its content, the same in every sheet.
+fn Rows.cell_hash(texts: Texts, cell: Cell) -> u64 {
+    let bits = if cell.kind == .Text { texts.hash(cell.bits.to_u32()) } else { cell.bits }
+    let kind: u64 = match cell.kind {
+        .Empty => 0
+        .Number => 1
+        .Text => 2
+        .Bool => 3
+        .Error => 4
+    }
+    let h = mix(mix(cell.col.to_u64() << 8 | kind, bits), cell.style.to_u64() << 32 | cell.extra_id.to_u64())
+    if cell.formula_id == 0 { h } else { mix(h, texts.hash(cell.formula_id)) }
+}
+
+fn Rows.row_hash(texts: Texts, row: u32, data: Row) -> u64 {
+    let flags: u64 = data.level.to_u64() << 8
+    if data.custom_height { flags |= 1 }
+    if data.hidden { flags |= 2 }
+    if data.collapsed { flags |= 4 }
+    let h = mix(row.to_u64() << 32 | flags, if data.height is .Some(height) { height.to_bits() } else { 1 })
+    h = mix(h, if data.style is .Some(style) { style.to_u64() + 2 } else { 1 })
+    for cell in data.cells { h = mix(h, Rows.cell_hash(texts, cell)) }
+    h
+}
+
+// Reading
+
+@inline
+pub fn Rows.is_empty(r: Rows) -> bool { r.blocks.is_empty() }
+
+/// How many rows are stored.
+pub fn Rows.len(r: Rows) -> u64 {
+    let n: u64 = 0
+    for b in r.blocks { n += b.rows.len() }
+    n
+}
+
+pub fn Rows.cell_count(r: Rows) -> u64 {
+    let n: u64 = 0
+    for b in r.blocks { n += b.facts.cells }
+    n
+}
+
+pub fn Rows.formula_count(r: Rows) -> u64 {
+    let n: u64 = 0
+    for b in r.blocks { n += b.facts.formulas }
+    n
+}
+
+pub fn Rows.has_errors(r: Rows) -> bool {
+    for b in r.blocks {
+        if b.facts.errors > 0 { return true }
+    }
+    false
+}
+
+/// The blocks from top to bottom. This is the quickest way to read everything:
+/// `for b in rows.blocks() { for i in 0..b.len() { b.number(i), b.row(i) } }`.
+@inline
+pub fn Rows.blocks(r: Rows) -> [Block] { r.blocks }
+
+/// The block a row is in or belongs to. Zero when it comes before all others.
+@inline
+pub fn Rows.block_of(r: Rows, row: u32) -> u64 {
+    let n = r.starts.len()
+    if n < 2 { return 0 }
+    // Blocks of a full sheet all have the same size.
+    let guess = std.num.min((row >> 9).to_u64(), n - 1)
+    if r.starts[guess] <= row && (guess + 1 == n || r.starts[guess + 1] > row) { return guess }
+    let (low, high) = (0u64, n)
+    while low < high {
+        let middle = low + (high - low) / 2
+        if r.starts[middle] <= row { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { 0 } else { low - 1 }
+}
+
+pub fn Rows.get(r: Rows, row: u32) -> Option<view Row> {
+    if r.blocks.is_empty() { return .None }
+    let b = r.blocks[r.block_of(row)]
+    let at = b.place(row)
+    if at < b.numbers.len() && b.number(at) == row { .Some(b.rows[at]) } else { .None }
+}
+
+@inline
+pub fn Rows.cell(r: Rows, row: u32, col: u32) -> Option<Cell> {
+    let .Some(data) = r.get(row) else { return .None }
+    data.cell(col)
+}
+
+/// The number of the last row that is stored.
+pub fn Rows.last(r: Rows) -> Option<u32> {
+    let n = r.blocks.len()
+    if n == 0 { .None } else { .Some(r.blocks[n - 1].last()) }
+}
+
+/// Where a stored row is, as [[Rows.range]] gives it. It is good until the rows change.
+@derive(Copy, Eq)
+pub struct RowPlace {
+    pub number: u32
+    block: u64
+    at: u64
+}
+
+@inline
+pub fn Rows.row(r: Rows, place: RowPlace) -> view Row {
+    let b = r.blocks[place.block]
+    b.rows[place.at]
+}
+
+@derive(Copy)
+pub struct RowsIter {
+    rows: view Rows
+    block: u64
+    at: u64
+    last: u32
+}
+
+/// The stored rows from `first` to `last`: `for place in rows.range(0, 9) { place.number, rows.row(place) }`.
+pub fn Rows.range(r: Rows, first: u32, last: u32) -> RowsIter {
+    if r.blocks.is_empty() { return RowsIter { rows: r, block: 0, at: 0, last } }
+    let block = r.block_of(first)
+    RowsIter { rows: r, block, at: r.blocks[block].place(first), last }
+}
+
+pub fn Rows.iter(r: Rows) -> RowsIter { RowsIter { rows: r, block: 0, at: 0, last: std.u32.MAX } }
+
+pub impl std.Iter<RowPlace> for RowsIter {
+    fn next(mut s: RowsIter) -> Option<RowPlace> {
+        if s.block < s.rows.blocks.len() && s.at >= s.rows.blocks[s.block].numbers.len() {
+            s.block += 1
+            s.at = 0
+        }
+        if s.block >= s.rows.blocks.len() { return .None }
+        let number = s.rows.blocks[s.block].number(s.at)
+        if number > s.last { return .None }
+        s.at += 1
+        .Some(RowPlace { number, block: s.block, at: s.at - 1 })
+    }
+}
+
+/// The text of a cell, or nothing when it holds something else.
+@inline
+pub fn Rows.text(r: Rows, cell: Cell) -> view str { r.texts.get(cell.text_id()) }
+
+/// Without the equals sign, and without the prefixes files put before newer functions.
+@inline
+pub fn Rows.formula(r: Rows, cell: Cell) -> Option<view str> {
+    if cell.formula_id == 0 { .None } else { .Some(r.texts.get(cell.formula_id)) }
+}
+
+@inline
+pub fn Rows.extra(r: Rows, cell: Cell) -> Option<view CellExtra> {
+    if cell.extra_id == 0 { .None } else { .Some(r.extras[(cell.extra_id - 1).to_u64()]) }
+}
+
+/// The cells that the array formula of a cell fills.
+pub fn Rows.array(r: Rows, cell: Cell) -> Option<Area> {
+    if cell.extra_id == 0 { .None } else { r.extras[(cell.extra_id - 1).to_u64()].array }
+}
+
+pub fn Rows.value(r: Rows, cell: Cell) -> Value {
+    match cell.kind {
+        .Empty => .Empty
+        .Number => .Number(std.f64.from_bits(cell.bits))
+        .Text => .Text(r.text(cell).to_owned())
+        .Bool => .Bool(cell.bits != 0)
+        .Error => .Error(ERRORS[cell.bits])
+    }
+}
+
+pub fn Rows.value_at(r: Rows, row: u32, col: u32) -> Value {
+    let .Some(cell) = r.cell(row, col) else { return .Empty }
+    r.value(cell)
+}
+
+/// A cell with everything that belongs to it.
+pub fn Rows.data(r: Rows, cell: Cell) -> CellData {
+    CellData {
+        value: r.value(cell)
+        style: cell.style
+        formula: if r.formula(cell) is .Some(text) { .Some(text.to_owned()) } else { .None }
+        extra: if r.extra(cell) is .Some(extra) { .Some(extra.to_owned()) } else { .None }
+    }
+}
+
+/// The area from the first to the last cell with a value or a formula.
+pub fn Rows.used_area(r: Rows) -> Option<Area> {
+    let all: Option<Area> = .None
+    for b in r.blocks { all = joined(all, b.used()) }
+    all
+}
+
+/// The same with cells that only have a style.
+pub fn Rows.stored_area(r: Rows) -> Option<Area> {
+    let all: Option<Area> = .None
+    for b in r.blocks { all = joined(all, b.stored()) }
+    all
+}
+
+fn joined(a: Option<Area>, b: Option<Area>) -> Option<Area> {
+    let .Some(first) = a else { return b }
+    let .Some(second) = b else { return a }
+    .Some(first.union(second))
+}
+
+/// Whether two sheets have the same rows. The numbers of their texts can be different.
+pub impl std.Eq for Rows {
+    fn eq(a: Rows, b: Rows) -> bool {
+        if a.len() != b.len() || a.cell_count() != b.cell_count() { return false }
+        let others = b.iter()
+        for place in a.iter() {
+            let .Some(other) = others.next() else { return false }
+            if place.number != other.number || !same_row(a, a.row(place), b, b.row(other)) { return false }
+        }
+        true
+    }
+}
+
+fn same_row(a: Rows, x: Row, b: Rows, y: Row) -> bool {
+    if x.cells.len() != y.cells.len() || x.height != y.height || x.style != y.style || x.level != y.level { return false }
+    if x.hidden != y.hidden || x.custom_height != y.custom_height || x.collapsed != y.collapsed { return false }
+    for i in 0..x.cells.len() {
+        let (c, d) = (x.cells[i], y.cells[i])
+        if c.col != d.col || c.kind != d.kind || c.style != d.style { return false }
+        if c.has_formula() != d.has_formula() || (c.extra_id != 0) != (d.extra_id != 0) { return false }
+        if c.kind == .Text { if a.text(c) != b.text(d) { return false } }
+        else if c.bits != d.bits { return false }
+        if a.texts.get(c.formula_id) != b.texts.get(d.formula_id) { return false }
+        if a.extra(c) is .Some(e) {
+            if b.extra(d) is .Some(f) { if e != f { return false } }
+        }
+    }
+    true
+}
+
+// Changing
+
+/// The number for a text, to put into cells with [[Cell.set_text]] or into `formula_id`.
+@inline
+pub fn Rows.add_text(mut r: Rows, text: str) -> u32 { r.texts.add(text) }
+
+/// The number for `extra_id`, or 0 when there is nothing in it.
+pub fn Rows.add_extra(mut r: Rows, move extra: CellExtra) -> u32 {
+    if extra.is_empty() { return 0 }
+    r.extras.push(extra)
+    r.extras.len().to_u32()
+}
+
+/// A block is about to change: what it was is kept for [[RowsBefore]].
+fn Rows.touch(mut r: Rows, block: u64) {
+    if r.blocks[block].key >= r.watched_from { return }
+    r.watched.old.push(r.blocks[block].clone())
+    r.blocks[block].key = r.new_key()
+}
+
+fn Rows.new_key(mut r: Rows) -> u64 {
+    let key = r.next_key
+    r.next_key += 1
+    key
+}
+
+/// The block and the place of a row, which is added when it is missing.
+fn Rows.make_row(mut r: Rows, row: u32) -> RowPlace {
+    let n = r.blocks.len()
+    let is_past = n == 0 || (r.blocks[n - 1].rows.len() >= BLOCK_ROWS && r.blocks[n - 1].last() < row)
+    if is_past {
+        let key = r.new_key()
+        r.blocks.push(Block { id: mix(MIX_A, row.to_u64()), key, numbers: [row], rows: [Row {}] })
+        r.starts.push(row)
+        return RowPlace { number: row, block: n, at: 0 }
+    }
+    let block = r.block_of(row)
+    let at = r.blocks[block].place(row)
+    let len = r.blocks[block].numbers.len()
+    if at < len && r.blocks[block].number(at) == row { return RowPlace { number: row, block, at } }
+    r.touch(block)
+    // Rows above the place where the block was made have no number in it.
+    if row.to_i64() < r.blocks[block].by { r.blocks[block].settle_numbers() }
+    let own = (row.to_i64() - r.blocks[block].by).to_u32()
+    r.blocks[block].id = mix(r.blocks[block].id, row.to_u64() + 1)
+    insert_at(mut r.blocks[block].numbers, at, own)
+    insert_at(mut r.blocks[block].rows, at, Row {})
+    if at == 0 { r.starts[block] = row }
+    if len + 1 > 2 * BLOCK_ROWS {
+        let half = (len + 1) / 2
+        r.split(block, half)
+        if at >= half { return RowPlace { number: row, block: block + 1, at: at - half } }
+    }
+    RowPlace { number: row, block, at }
+}
+
+/// Numbers the rows from where they are now.
+fn Block.settle_numbers(mut b: Block) {
+    if b.by == 0 { return }
+    let by = b.by
+    for number in mut b.numbers { number = shifted(number, by) }
+    b.facts.used = moved_area(b.facts.used, b.by)
+    b.facts.stored = moved_area(b.facts.stored, b.by)
+    b.by = 0
+}
+
+/// Cuts a block in two. The second one starts with the row at `at`.
+fn Rows.split(mut r: Rows, block: u64, at: u64) {
+    let len = r.blocks[block].rows.len()
+    if at == 0 || at >= len { return }
+    r.touch(block)
+    let key = r.new_key()
+    let below = Block { id: mix(r.blocks[block].id, at << 1 | 1), key, by: r.blocks[block].by }
+    below.numbers.reserve(len - at)
+    below.rows.reserve(len - at)
+    for i in at..len {
+        below.numbers.push(r.blocks[block].numbers[i])
+        below.rows.push(std.mem.take(mut r.blocks[block].rows[i]))
+    }
+    r.blocks[block].numbers.truncate(at)
+    r.blocks[block].rows.truncate(at)
+    r.blocks[block].id = mix(r.blocks[block].id, at << 1)
+    r.blocks[block].facts = r.blocks[block].count()
+    below.facts = below.count()
+    let start = below.first()
+    insert_at(mut r.blocks, block + 1, below)
+    insert_at(mut r.starts, block + 1, start)
+}
+
+/// Puts a cell into a row, in the column that it says.
+pub fn Rows.put(mut r: Rows, row: u32, cell: Cell) {
+    let place = r.make_row(row)
+    let (block, at) = (place.block, place.at)
+    let col = cell.column()
+    let old = r.blocks[block].rows[at].cell(col)
+    if old is .Some(own) {
+        if own == cell { return }
+    }
+    r.touch(block)
+    let hash = mix(row.to_u64(), Rows.cell_hash(r.texts, cell))
+    let own = r.blocks[block].numbers[at]
+    r.blocks[block].id = mix(r.blocks[block].id, hash)
+    r.blocks[block].rows[at].put(cell)
+    let facts = r.blocks[block].facts
+    if old is .Some(before) {
+        facts.drop_cell(before)
+        if before.has_content() && !cell.has_content() { facts.is_tight = false }
+    }
+    facts.add_cell(cell)
+    Facts.grow(mut facts.stored, own, col)
+    if cell.has_content() { Facts.grow(mut facts.used, own, col) }
+    r.blocks[block].facts = facts
+}
+
+/// The cell at a place to change and [[Rows.put]] back, or a new one.
+pub fn Rows.cell_or_new(r: Rows, row: u32, col: u32) -> Cell { r.cell(row, col) ?? Cell.at(col) }
+
+/// Changes the value of a cell. Its style and its formula stay.
+pub fn Rows.set_value(mut r: Rows, row: u32, col: u32, value: Value) {
+    let cell = r.cell_or_new(row, col)
+    r.fill(mut cell, value)
+    r.put(row, cell)
+}
+
+/// Puts a value into a cell that is not in the rows yet.
+pub fn Rows.fill(mut r: Rows, mut cell: Cell, value: Value) {
+    match value {
+        .Empty => cell.clear()
+        .Number(v) => cell.set_number(v)
+        .Text(text) => {
+            let id = r.texts.add(text)
+            cell.set_text(id)
+        }
+        .Bool(v) => cell.set_bool(v)
+        .Error(e) => cell.set_error(e)
+    }
+}
+
+/// `formula` has no equals sign. An empty one takes the formula away.
+pub fn Rows.set_formula(mut r: Rows, row: u32, col: u32, formula: str) {
+    let cell = r.cell_or_new(row, col)
+    cell.formula_id = r.texts.add(formula)
+    r.put(row, cell)
+}
+
+pub fn Rows.set_style(mut r: Rows, row: u32, col: u32, style: u32) {
+    let cell = r.cell_or_new(row, col)
+    cell.style = style
+    r.put(row, cell)
+}
+
+pub fn Rows.set_extra(mut r: Rows, row: u32, col: u32, move extra: CellExtra) {
+    let cell = r.cell_or_new(row, col)
+    cell.extra_id = r.add_extra(extra)
+    r.put(row, cell)
+}
+
+/// Puts a whole cell in place of the one that is there.
+pub fn Rows.set(mut r: Rows, row: u32, col: u32, data: CellData) {
+    let cell = r.pack(col, data)
+    r.put(row, cell)
+}
+
+/// The cell for `data`, to put into a [[Row]].
+pub fn Rows.pack(mut r: Rows, col: u32, data: CellData) -> Cell {
+    let cell = Cell.at(col)
+    cell.style = data.style
+    r.fill(mut cell, data.value)
+    if data.formula is .Some(text) { cell.formula_id = r.texts.add(text) }
+    if data.extra is .Some(extra) { cell.extra_id = r.add_extra(extra.clone()) }
+    cell
+}
+
+/// Takes a cell away with its style.
+pub fn Rows.remove_cell(mut r: Rows, row: u32, col: u32) -> Option<Cell> {
+    let .Some(cell) = r.cell(row, col) else { return .None }
+    r.edit_row(row) { mut data =>
+        let _ = data.remove(col)
+    }
+    .Some(cell)
+}
+
+/// Changes a row in any way, and adds it when it is missing. Its cells have to stay sorted by column.
+pub fn Rows.edit_row(mut r: Rows, row: u32, change: |mut Row| -> ()) {
+    let place = r.make_row(row)
+    r.touch(place.block)
+    r.blocks[place.block].edit(r.texts, place.at) { mut data => change(mut data) }
+}
+
+/// Changes the stored rows from `first` to `last`. `change` gets the number of each.
+pub fn Rows.edit_rows(mut r: Rows, first: u32, last: u32, change: |u32, mut Row| -> ()) {
+    if r.blocks.is_empty() { return }
+    let block = r.block_of(first)
+    while block < r.blocks.len() && r.starts[block] <= last {
+        let at = r.blocks[block].place(first)
+        if at < r.blocks[block].numbers.len() && r.blocks[block].number(at) <= last {
+            r.touch(block)
+            while at < r.blocks[block].numbers.len() && r.blocks[block].number(at) <= last {
+                let number = r.blocks[block].number(at)
+                r.blocks[block].edit(r.texts, at) { mut data => change(number, mut data) }
+                at += 1
+            }
+        }
+        block += 1
+    }
+}
+
+fn Block.edit(mut b: Block, texts: Texts, at: u64, change: |mut Row| -> ()) {
+    let had_cells = !b.rows[at].cells.is_empty()
+    for cell in b.rows[at].cells { b.facts.drop_cell(cell) }
+    change(mut b.rows[at])
+    b.facts.add_row(b.numbers[at], b.rows[at])
+    if had_cells { b.facts.is_tight = false }
+    b.id = mix(b.id, Rows.row_hash(texts, b.number(at), b.rows[at]))
+}
+
+/// Puts a row in place of the one that is there. Its cells have to be sorted by column, with texts of these rows.
+pub fn Rows.put_row(mut r: Rows, row: u32, move data: Row) {
+    let place = r.make_row(row)
+    let (block, at) = (place.block, place.at)
+    r.touch(block)
+    let hash = Rows.row_hash(r.texts, row, data)
+    r.blocks[block].id = mix(r.blocks[block].id, hash)
+    let facts = r.blocks[block].facts
+    let old = std.mem.replace(mut r.blocks[block].rows[at], data)
+    for cell in old.cells { facts.drop_cell(cell) }
+    if !old.cells.is_empty() { facts.is_tight = false }
+    facts.add_row(r.blocks[block].numbers[at], r.blocks[block].rows[at])
+    r.blocks[block].facts = facts
+}
+
+/// Takes a row out.
+pub fn Rows.take_row(mut r: Rows, row: u32) -> Option<Row> {
+    if r.blocks.is_empty() { return .None }
+    let block = r.block_of(row)
+    let at = r.blocks[block].place(row)
+    if at >= r.blocks[block].numbers.len() || r.blocks[block].number(at) != row { return .None }
+    r.touch(block)
+    let data = r.blocks[block].rows.remove(at) catch { NotFound { .. } => return .None }
+    r.blocks[block].numbers.remove_copy(at) catch { NotFound { .. } => return .None }
+    for cell in data.cells { r.blocks[block].facts.drop_cell(cell) }
+    r.blocks[block].facts.is_tight = false
+    r.blocks[block].id = mix(r.blocks[block].id, row.to_u64() << 1 | 1)
+    if r.blocks[block].numbers.is_empty() {
+        r.drop_block(block)
+    } else if at == 0 {
+        r.starts[block] = r.blocks[block].first()
+    }
+    .Some(data)
+}
+
+fn Rows.drop_block(mut r: Rows, block: u64) {
+    let old = r.blocks.remove(block) catch { NotFound { .. } => return }
+    r.starts.remove_copy(block) catch { NotFound { .. } => return }
+    if old.key < r.watched_from { r.watched.old.push(old) }
+}
+
+/// Drops the rows for which `keep` is false.
+pub fn Rows.retain(mut r: Rows, keep: |u32, Row| -> bool) {
+    let gone: Vec<u32> = []
+    for place in r.iter() {
+        if !keep(place.number, r.row(place)) { gone.push(place.number) }
+    }
+    gone.reverse()
+    for row in gone { let _ = r.take_row(row) }
+}
+
+/// The first block that has nothing above `row`. A block with rows on both sides is cut.
+fn Rows.cut(mut r: Rows, row: u32) -> u64 {
+    if r.blocks.is_empty() || r.starts[0] >= row { return 0 }
+    let block = r.block_of(row)
+    let at = r.blocks[block].place(row)
+    if at == 0 { return block }
+    if at < r.blocks[block].numbers.len() { r.split(block, at) }
+    block + 1
+}
+
+fn Rows.move_blocks(mut r: Rows, from: u64, by: i64) {
+    for i in from..r.blocks.len() {
+        r.blocks[i].by += by
+        r.starts[i] = shifted(r.starts[i], by)
+    }
+}
+
+/// Makes room for `count` rows above `at`. Formulas stay as they are. Rows that no longer fit are lost.
+pub fn Rows.insert_rows(mut r: Rows, at: u32, count: u32) {
+    if count == 0 || at >= MAX_ROWS { return }
+    if count >= MAX_ROWS - at {
+        r.delete_rows(at, MAX_ROWS - at)
+        return
+    }
+    r.delete_rows(MAX_ROWS - count, count)
+    let from = r.cut(at)
+    r.move_blocks(from, count.to_i64())
+}
+
+/// Takes `count` rows out from `at` on, and moves up what is below them. Formulas stay as they are.
+pub fn Rows.delete_rows(mut r: Rows, at: u32, count: u32) {
+    if count == 0 || at >= MAX_ROWS { return }
+    let end = at + std.num.min(count, MAX_ROWS - at)
+    let from = r.cut(at)
+    let to = r.cut(end)
+    if to > from {
+        let last = to
+        while last > from {
+            last -= 1
+            r.drop_block(last)
+        }
+    }
+    r.move_blocks(from, -((end - at).to_i64()))
+}
+
+/// Makes room for `count` columns left of `at`. Cells that no longer fit are lost.
+pub fn Rows.insert_cols(mut r: Rows, at: u32, count: u32) {
+    if count == 0 { return }
+    r.edit_rows(0, MAX_ROWS) { _, mut data =>
+        let from = data.place(at)
+        for i in from..data.cells.len() {
+            let col = data.cells[i].column() + std.num.min(count, MAX_COLS)
+            if col >= MAX_COLS {
+                data.cells.truncate(i)
+                break
+            }
+            data.cells[i].col = col.to_u16()
+        }
+    }
+}
+
+/// Takes `count` columns out from `at` on.
+pub fn Rows.delete_cols(mut r: Rows, at: u32, count: u32) {
+    if count == 0 || at >= MAX_COLS { return }
+    let gone = std.num.min(count, MAX_COLS - at)
+    r.edit_rows(0, MAX_ROWS) { _, mut data =>
+        let from = data.place(at)
+        let to = data.place(at + gone)
+        let n = data.cells.len()
+        for i in to..n {
+            let cell = data.cells[i]
+            cell.col = (cell.column() - gone).to_u16()
+            data.cells[from + i - to] = cell
+        }
+        data.cells.truncate(n - (to - from))
+    }
+}
+
+/// Changes formulas. `change` gets each one with an empty text for the new one, and says whether it wrote that. Blocks in
+/// which nothing changes stay as they are.
+pub fn Rows.change_formulas(mut r: Rows, change: |str, mut str| -> bool) {
+    let found: Vec<FormulaChange> = []
+    let (old, text) = ("", "")
+    for block in 0..r.blocks.len() {
+        if r.blocks[block].facts.formulas == 0 { continue }
+        found.clear()
+        for at in 0..r.blocks[block].rows.len() {
+            for place in 0..r.blocks[block].rows[at].cells.len() {
+                let id = r.blocks[block].rows[at].cells[place].formula_id
+                if id == 0 { continue }
+                old.clear()
+                text.clear()
+                old.push(r.texts.get(id))
+                if !change(old, mut text) { continue }
+                let new = r.texts.add(text)
+                if new != id { found.push(FormulaChange { at, place, id: new }) }
+            }
+        }
+        if found.is_empty() { continue }
+        r.touch(block)
+        let id = r.blocks[block].id
+        for f in found {
+            r.blocks[block].rows[f.at].cells[f.place].formula_id = f.id
+            id = mix(mix(id, f.at << 32 | f.place), r.texts.hash(f.id))
+        }
+        r.blocks[block].id = id
+    }
+}
+
+@derive(Copy)
+struct FormulaChange { at: u64, place: u64, id: u32 }
+
+/// Works out what is asked often, such as the used area, once for all. Worth it after a lot was taken away.
+pub fn Rows.settle(mut r: Rows) {
+    for i in 0..r.blocks.len() {
+        if !r.blocks[i].facts.is_tight { r.blocks[i].facts = r.blocks[i].count() }
+    }
+}
+
+// Earlier states
+
+/// From now on keeps what is changed, for [[Rows.stop_watching]].
+pub fn Rows.start_watching(mut r: Rows) {
+    let order: Vec<BlockPlace> = Vec.with_capacity(r.blocks.len())
+    for b in r.blocks { order.push(BlockPlace { key: b.key, by: b.by }) }
+    r.watched = RowsBefore { order }
+    r.watched_from = r.next_key
+}
+
+/// What the rows were at [[Rows.start_watching]], to go back to. None when nothing was watched.
+pub fn Rows.stop_watching(mut r: Rows) -> Option<RowsBefore> {
+    if r.watched_from == 0 { return .None }
+    r.watched_from = 0
+    .Some(std.mem.take(mut r.watched))
+}
+
+/// Goes back to an earlier state and gives what the rows were until now, so that this can be undone too. Earlier states have
+/// to be used in the order in which they came. None, and no change, for one of other rows.
+pub fn Rows.go_back(mut r: Rows, move before: RowsBefore) -> Option<RowsBefore> {
+    let RowsBefore { order, old } = before
+    let places: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    for i in 0..old.len() { places.insert(old[i].key, i << 1) }
+    for i in 0..r.blocks.len() {
+        if !places.contains(r.blocks[i].key) { places.insert(r.blocks[i].key, i << 1 | 1) }
+    }
+    for place in order {
+        if !places.contains(place.key) { return .None }
+    }
+    let now: Vec<BlockPlace> = Vec.with_capacity(r.blocks.len())
+    for b in r.blocks { now.push(BlockPlace { key: b.key, by: b.by }) }
+    let blocks: Vec<Block> = Vec.with_capacity(order.len())
+    let starts: Vec<u32> = Vec.with_capacity(order.len())
+    for place in order {
+        let .Some(at) = places.get_cloned(place.key) else { return .None }
+        let block = if at & 1 == 0 { std.mem.take(mut old[at >> 1]) } else { std.mem.take(mut r.blocks[at >> 1]) }
+        block.by = place.by
+        starts.push(block.first())
+        blocks.push(block)
+    }
+    let rest: Vec<Block> = []
+    for i in 0..r.blocks.len() {
+        if !r.blocks[i].numbers.is_empty() { rest.push(std.mem.take(mut r.blocks[i])) }
+    }
+    r.blocks = blocks
+    r.starts = starts
+    r.watched_from = 0
+    r.watched = RowsBefore {}
+    .Some(RowsBefore { order: now, old: rest })
+}
+
+/// The bytes that an earlier state takes, about.
+pub fn RowsBefore.bytes(b: RowsBefore) -> u64 {
+    let n = b.order.len() * 16
+    for block in b.old {
+        n += block.rows.len() * 80 + block.facts.cells * 24
+    }
+    n
+}

@@ -1,0 +1,879 @@
+/// Calculates one formula against the values in a workbook.
+///
+/// [[Calc.run]] goes through the parts of a program and keeps what they leave on a stack. Only a function that decides which
+/// arguments are calculated, a name, and a LAMBDA run something inside of it.
+namespace sheet_formulas
+
+/// Work of a call to a LAMBDA, next to that of its parts.
+const CALL_WORK: u64 = 10
+/// Bytes of text that count as one cell when a formula makes them, which also limits the memory they take, and when it reads
+/// them.
+const MADE_BYTES: u64 = 2
+const READ_BYTES: u64 = 8
+/// Calls inside each other, as in Excel.
+const MAX_CALL_DEPTH: u32 = 1024
+/// Values that the variables of LET and LAMBDA can hold at the same time.
+const MAX_HELD_CELLS: u64 = 8_000_000
+
+/// A variable of LET or LAMBDA.
+struct Variable {
+    /// The number of its name in small letters.
+    name: u32
+    value: Operand
+    /// The variable around it, as its place plus one.
+    next: u32
+}
+
+struct Lambda {
+    params: Vec<u32>
+    /// Where the parts of its body are.
+    start: u64
+    end: u64
+    variables: u32
+}
+
+/// Everything formulas share while a workbook is calculated.
+struct Calc {
+    code: Code
+    waiting: Waiting = Waiting {}
+    /// The work that is left before the calculation gives up, counted in cells that are read.
+    left: u64
+    /// The current time as a serial of the workbook's date system.
+    now: f64
+    random: Random
+    /// What a formula uses that is not known here.
+    why: str = ""
+    variables: Vec<Variable> = []
+    lambdas: Vec<Lambda> = []
+    /// Values in arrays that variables hold.
+    held: u64 = 0
+    /// Programs of defined names by the sheet they are used on and their name in small letters.
+    names: std.Map<u64, NameCode>
+    /// The last search that got to each program, and the number of this one. See [[Calc.each_use_between]].
+    seen: Vec<u32> = []
+    stamp: u32 = 0
+    /// The sheets of the prefixes plus one, or 0 when one was not looked for yet.
+    sheets: Vec<u32> = []
+    tables: Tables = Tables {}
+    lookups: Lookups
+    /// Number formats that TEXT was given.
+    formats: sheet_model.FormatCache = sheet_model.FormatCache.new()
+    /// Room for the values of a call.
+    spare: Vec<Vec<sheet_model.Value>> = []
+}
+
+@derive(Copy)
+struct NameCode { is_known: bool, program: u32 }
+
+const NO_SHEET: u32 = std.u32.MAX
+
+fn Calc.new(move code: Code, work: u64, moment: Moment) -> Calc {
+    Calc { code, left: work, now: moment.now, random: Random { seed: moment.seed }, names: std.Map.new(), lookups: Lookups.new() }
+}
+
+/// Forgets everything that was found out about the workbook, but not how formulas are compiled.
+fn Calc.forget(mut c: Calc) {
+    c.names.clear()
+    c.sheets.clear()
+    c.tables = Tables {}
+    c.lookups = Lookups.new()
+}
+
+@inline
+fn Calc.spend(mut c: Calc, cells: u64) fails { Stop } {
+    if cells > c.left {
+        c.left = 0
+        fail .TooMuchWork
+    }
+    c.left -= cells
+}
+
+fn Calc.unsupported(mut c: Calc, why: str) -> Stop {
+    c.why = why.clone()
+    .Unsupported
+}
+
+/// Counts what was just made.
+@inline
+fn Calc.spend_made(mut c: Calc, made: Operand) fails { Stop } {
+    match made {
+        .Value(value) => {
+            if value is .Text(text) { c.spend(text.len() / MADE_BYTES)? }
+        }
+        .Array(array) => c.spend(array.data.len())?
+        _ => {}
+    }
+}
+
+fn Calc.spend_read(mut c: Calc, values: [sheet_model.Value]) fails { Stop } {
+    let bytes: u64 = 0
+    for i in 0..values.len() {
+        if values[i] is .Text(text) { bytes += text.len() }
+    }
+    if bytes > 0 { c.spend(bytes / READ_BYTES)? }
+}
+
+/// The value of a cell, once its formula is calculated.
+@inline
+fn Calc.cell(mut c: Calc, book: sheet_model.Workbook, sheet: u32, row: u32, col: u32) -> sheet_model.Value fails { Stop } {
+    c.spend(1)?
+    let key = Key { sheet, row, col }
+    if c.waiting.is_waiting(key) { fail .Pending(key) }
+    if sheet.to_u64() >= book.sheets.len() { return .Empty }
+    book.sheets[sheet.to_u64()].rows.value_at(row, col)
+}
+
+/// Runs a formula or a part of one, and takes what it left.
+fn Calc.evaluate(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, from: u64, to: u64) -> Operand fails { Stop } {
+    c.run(mut s, book, e, from, to)?
+    s.pop() catch { NotFound { .. } => .Missing }
+}
+
+/// Runs the parts from `from` to `to`, which leave one operand on the stack. An error of the formula is a value.
+fn Calc.run(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, from: u64, to: u64) fails { Stop } {
+    let at = from
+    while at < to {
+        let n = c.code.nodes[at]
+        c.spend(1)?
+        match n.part {
+            .Number => s.push(.Value(.Number(n.number())))
+            .Missing => s.push(.Missing)
+            .Cell => {
+                if n.link == 0 && e.origin.is_none() {
+                    let area = n.area(e.key.row, e.key.col)
+                    if n.flags & READS != 0 {
+                        let value = c.cell(book, e.key.sheet, area.top, area.left)?
+                        s.push(.Value(value))
+                    } else {
+                        s.push(.Area(Place { sheet: e.key.sheet, area }))
+                    }
+                } else {
+                    let place = try c.reference(book, e, n)
+                    c.finish(mut s, place)?
+                }
+            }
+            .Area => {
+                if n.link == 0 && e.origin.is_none() {
+                    s.push(.Area(Place { sheet: e.key.sheet, area: n.area(e.key.row, e.key.col) }))
+                } else {
+                    let place = try c.reference(book, e, n)
+                    c.finish(mut s, place)?
+                }
+            }
+            .Binary => c.binary(mut s, book, e, n)?
+            .Call => c.call(mut s, book, e, n)?
+            .Lazy => {
+                let result = try c.lazy(mut s, book, e.with(n), n, at)
+                c.finish(mut s, result)?
+                at += n.size.to_u64()
+            }
+            .Named => {
+                let result = try c.call_name(mut s, book, e.with(n), n, at)
+                c.finish(mut s, result)?
+                at += n.size.to_u64()
+            }
+            .Invoke => {
+                let result = try c.invoke(mut s, book, e.with(n), n, at)
+                c.finish(mut s, result)?
+                at += n.size.to_u64()
+            }
+            .Name => {
+                let result = try c.name(mut s, book, e.with(n), n)
+                c.finish(mut s, result)?
+            }
+            _ => c.run_rare(mut s, book, e, n)?
+        }
+        at += 1
+    }
+}
+
+@inline
+fn Env.with(e: Env, n: Node) -> Env {
+    let own = e
+    if n.is_wide() { own.arrays = true }
+    own
+}
+
+/// Puts a result on the stack. The error of a part is its value, and what stops the formula goes on.
+fn Calc.finish(mut c: Calc, mut s: Vec<Operand>, move result: Result<Operand, Stop>) fails { Stop } {
+    match move result {
+        .Ok(made) => {
+            c.spend_made(made)?
+            s.push(made)
+        }
+        .Err(stop) => {
+            let .Error(error) = stop else { fail stop }
+            s.push(.Value(.Error(error)))
+        }
+    }
+}
+
+/// Takes the last operands from the stack.
+fn take_last(mut s: Vec<Operand>, count: u64) -> Vec<Operand> {
+    let taken: Vec<Operand> = []
+    let start = s.len() - count
+    for i in start..s.len() { taken.push(std.mem.take(mut s[i])) }
+    s.truncate(start)
+    taken
+}
+
+/// The parts that are not in most formulas.
+fn Calc.run_rare(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, n: Node) fails { Stop } {
+    match n.part {
+        .Text => {
+            let text = c.code.text(n.a).to_owned()
+            s.push(.Value(.Text(text)))
+        }
+        .Bool => s.push(.Value(.Bool(n.a != 0)))
+        .Error => s.push(.Value(.Error(n.error)))
+        .Array => {
+            let array = c.code.arrays[n.a.to_u64()].clone()
+            c.spend(array.len())?
+            s.push(of_array(array))
+        }
+        .Table => {
+            let place = try c.table(book, e.key, n.a, n.b)
+            match place {
+                .Ok(p) => s.push(.Area(p))
+                .Err(error) => s.push(.Value(.Error(error)))
+            }
+        }
+        .Negate | .Percent => c.map_last(mut s, book, e, n, 1)?
+        .Range | .Intersect => {
+            let args = take_last(mut s, 2)
+            let result = try join_areas(args[0], args[1], n.part == .Range)
+            c.finish(mut s, result)?
+        }
+        .Union => {
+            let args = take_last(mut s, n.a.to_u64())
+            let result = try unite(args)
+            c.finish(mut s, result)?
+        }
+        .Spill => {
+            let args = take_last(mut s, 1)
+            let result = try spilled(book, args[0])
+            c.finish(mut s, result)?
+        }
+        .Single => {
+            let args = take_last(mut s, 1)
+            let result = try c.single(book, e, args[0])
+            c.finish(mut s, as_operand(result))?
+        }
+        .Bad => fail c.unsupported("${function_name(n.op.to_u64())} with ${n.a} arguments")
+        _ => fail .TooMuchWork
+    }
+}
+
+fn as_operand(move result: Result<sheet_model.Value, Stop>) -> Result<Operand, Stop> {
+    match move result {
+        .Ok(value) => .Ok(.Value(value))
+        .Err(stop) => .Err(stop)
+    }
+}
+
+/// An array with one value is that value.
+fn of_array(move array: Array) -> Operand {
+    if array.data.len() != 1 { return .Array(array) }
+    .Value(std.mem.take(mut array.data[0]))
+}
+
+fn join_areas(a: Operand, b: Operand, is_range: bool) -> Operand fails { Stop } {
+    if a is .Area(first) {
+        if b is .Area(last) {
+            if first.sheet == last.sheet {
+                if is_range { return .Area(Place { sheet: first.sheet, area: first.area.union(last.area) }) }
+                let area = first.area.intersect(last.area) ?? fail .Error(.Null)
+                return .Area(Place { sheet: first.sheet, area })
+            }
+        }
+    }
+    if is_range {
+        if a is .Value(.Error(error)) { fail .Error(error) }
+        if b is .Value(.Error(error)) { fail .Error(error) }
+    }
+    fail .Error(.Value)
+}
+
+fn unite(parts: [Operand]) -> Operand fails { Stop } {
+    let places: Vec<Place> = []
+    for part in parts {
+        match part {
+            .Area(place) => places.push(place)
+            .Union(more) => { for p in more { places.push(p) } }
+            .Value(value) => {
+                if value is .Error(error) { fail .Error(error) }
+                fail .Error(.Value)
+            }
+            _ => fail .Error(.Value)
+        }
+    }
+    .Union(places)
+}
+
+/// The area that the array formula in a cell fills.
+fn spilled(book: sheet_model.Workbook, cell: Operand) -> Operand fails { Stop } {
+    let .Area(place) = cell else { fail .Error(.Ref) }
+    if !place.area.is_cell() || place.sheet.to_u64() >= book.sheets.len() { fail .Error(.Ref) }
+    let rows = book.sheets[place.sheet.to_u64()].rows
+    let found = rows.cell(place.area.top, place.area.left) ?? fail .Error(.Ref)
+    let area = rows.array(found) ?? fail .Error(.Ref)
+    .Area(Place { sheet: place.sheet, area })
+}
+
+/// The sheet of a prefix, or the formula's own for 0.
+fn Calc.sheet_of(mut c: Calc, book: sheet_model.Workbook, e: Env, link: u32) -> u32 fails { Stop } {
+    if link == 0 { return e.key.sheet }
+    let at = (link - 1).to_u64()
+    if c.code.prefixes[at].external { fail c.unsupported("a reference to another file") }
+    if c.code.prefixes[at].last.is_some() { fail c.unsupported("a reference across sheets") }
+    c.known_sheet(book, at) ?? fail .Error(.Ref)
+}
+
+fn Calc.known_sheet(mut c: Calc, book: sheet_model.Workbook, prefix: u64) -> Option<u32> {
+    while c.sheets.len() < c.code.prefixes.len() { c.sheets.push(0) }
+    if c.sheets[prefix] == 0 {
+        let found = book.sheet_index(c.code.prefixes[prefix].name)
+        c.sheets[prefix] = if found is .Some(sheet) { sheet + 1 } else { NO_SHEET }
+    }
+    if c.sheets[prefix] == NO_SHEET { .None } else { .Some(c.sheets[prefix] - 1) }
+}
+
+/// A reference that is to another sheet, or of a formula that is used away from its cell.
+fn Calc.reference(mut c: Calc, book: sheet_model.Workbook, e: Env, n: Node) -> Operand fails { Stop } {
+    if e.origin is .Some(origin) {
+        if !n.stays(origin, e.key) { fail .Error(.Ref) }
+    }
+    let area = n.area(e.key.row, e.key.col)
+    if n.link != 0 {
+        let at = (n.link - 1).to_u64()
+        if !c.code.prefixes[at].external {
+            if c.code.prefixes[at].last is .Some(last) {
+                let first = book.sheet_index(c.code.prefixes[at].name) ?? fail .Error(.Ref)
+                let end = book.sheet_index(last) ?? fail .Error(.Ref)
+                let places: Vec<Place> = []
+                for sheet in std.num.min(first, end)..=std.num.max(first, end) { places.push(Place { sheet, area }) }
+                return .Union(places)
+            }
+        }
+    }
+    let sheet = c.sheet_of(book, e, n.link)?
+    if n.flags & READS != 0 { return .Value(c.cell(book, sheet, area.top, area.left)?) }
+    .Area(Place { sheet, area })
+}
+
+/// The formula of a defined name. Names of the sheet come before those of the workbook.
+pub fn find_name(book: sheet_model.Workbook, sheet: u32, name: str) -> Option<view sheet_model.DefinedName> {
+    let shared: Option<u64> = .None
+    for i in 0..book.names.len() {
+        let own = book.names[i].sheet
+        if own is .Some(s) {
+            if s == sheet && same_name(book.names[i].name, name) { return .Some(book.names[i]) }
+        } else if shared.is_none() && same_name(book.names[i].name, name) {
+            shared = .Some(i)
+        }
+    }
+    if shared is .Some(i) { .Some(book.names[i]) } else { .None }
+}
+
+/// The program of a defined name. References without dollar signs count from the cell that uses the name.
+fn Calc.name_program(mut c: Calc, book: sheet_model.Workbook, sheet: u32, name: u32, small: u32) -> Option<u32> {
+    let key = sheet.to_u64() << 32 | small.to_u64()
+    if c.names.get_cloned(key) is .Some(known) { return if known.is_known { .Some(known.program) } else { .None } }
+    let found = NameCode { is_known: false, program: UNREADABLE }
+    let written = c.code.text(name).to_owned()
+    if find_name(book, sheet, written) is .Some(own) { found = NameCode { is_known: true, program: c.code.compile(own.formula, 0, 0) } }
+    c.names.insert(key, found)
+    if found.is_known { .Some(found.program) } else { .None }
+}
+
+/// What a variable holds. An array stays where it is.
+fn Calc.variable(c: Calc, e: Env, small: u32) -> Option<Operand> {
+    let at = e.variables
+    while at != 0 {
+        let place = (at - 1).to_u64()
+        if c.variables[place].name == small {
+            return .Some(if c.variables[place].value is .Array(_) { .Held(at - 1) } else { c.variables[place].value.clone() })
+        }
+        at = c.variables[place].next
+    }
+    .None
+}
+
+fn Calc.name(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, n: Node) -> Operand fails { Stop } {
+    if n.link == 0 {
+        if c.variable(e, n.b) is .Some(value) { return value }
+    }
+    let sheet = c.sheet_of(book, e, n.link)?
+    let program = c.name_program(book, sheet, n.a, n.b) ?? fail .Error(.Name)
+    if program == UNREADABLE {
+        let name = c.code.text(n.a).to_owned()
+        fail c.unsupported("the name $name, which cannot be read")
+    }
+    // Names can use names, so a few of them can stand for a great many.
+    c.spend(CALL_WORK)?
+    let own = e.deeper()?
+    own.variables = 0
+    own.origin = .None
+    let p = c.code.programs[program.to_u64()]
+    c.evaluate(mut s, book, own, p.start.to_u64(), p.start.to_u64() + p.len.to_u64())?
+}
+
+fn Env.deeper(e: Env) -> Env fails { Stop } {
+    if e.depth >= MAX_CALL_DEPTH { fail .Error(.Num) }
+    let own = e
+    own.depth += 1
+    own
+}
+
+/// Where an argument starts and ends, and where the next one is. `at` is its [[Part.Arg]].
+@derive(Copy)
+struct ArgPlace { from: u64, to: u64 }
+
+@inline
+fn Calc.arg(c: Calc, at: u64) -> ArgPlace { ArgPlace { from: at + 1, to: at + 1 + c.code.nodes[at].size.to_u64() } }
+
+/// Whether an argument was left out.
+fn Calc.is_left_out(c: Calc, arg: ArgPlace) -> bool { arg.to == arg.from + 1 && c.code.nodes[arg.from].part == .Missing }
+
+/// Calculates the arguments that follow a part.
+fn Calc.all_args(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, at: u64, count: u32) -> Vec<Operand> fails { Stop } {
+    let args: Vec<Operand> = []
+    let next = at + 1
+    for _ in 0..count {
+        let arg = c.arg(next)
+        args.push(c.evaluate(mut s, book, e, arg.from, arg.to)?)
+        next = arg.to
+    }
+    args
+}
+
+/// A function that is not known: a variable or a defined name can hold a LAMBDA.
+fn Calc.call_name(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, n: Node, at: u64) -> Operand fails { Stop } {
+    let own = n
+    own.link = 0
+    let callee = try c.name(mut s, book, e, own)
+    if callee is .Ok(.Lambda(lambda)) {
+        let args = c.all_args(mut s, book, e, at, n.c)?
+        return c.apply(mut s, book, e, lambda, args)?
+    }
+    if callee is .Err(stop) {
+        if stop is .Pending(_) | .TooMuchWork { fail stop }
+    }
+    let name = c.code.text(n.a).to_owned()
+    fail c.unsupported("the function $name")
+}
+
+fn Calc.invoke(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, n: Node, at: u64) -> Operand fails { Stop } {
+    let callee = s.pop() catch { NotFound { .. } => .Missing }
+    match callee {
+        .Lambda(lambda) => {
+            let args = c.all_args(mut s, book, e, at, n.a)?
+            c.apply(mut s, book, e, lambda, args)?
+        }
+        .Value(value) => {
+            if value is .Error(error) { fail .Error(error) }
+            fail .Error(.Ref)
+        }
+        _ => fail .Error(.Ref)
+    }
+}
+
+/// Makes a variable and says how it is found from inside.
+fn Calc.bind(mut c: Calc, e: Env, name: u32, move value: Operand) -> u32 fails { Stop } {
+    let own = c.kept(move value)
+    if own is .Array(array) {
+        c.held += array.data.len()
+        if c.held > MAX_HELD_CELLS { fail .TooMuchWork }
+    }
+    // A variable takes memory as well.
+    if c.variables.len() > MAX_HELD_CELLS { fail .TooMuchWork }
+    c.variables.push(Variable { name, value: own, next: e.variables })
+    c.variables.len().to_u32()
+}
+
+/// An operand that does not need its variable any more.
+fn Calc.kept(c: Calc, move value: Operand) -> Operand {
+    if value is .Held(at) { c.variables[at.to_u64()].value.clone() } else { value }
+}
+
+/// Drops the variables from `mark` on, unless the result is a LAMBDA, which can use them.
+fn Calc.release(mut c: Calc, mark: u64, lambdas: u64, move result: Operand) -> Operand {
+    if result is .Lambda(_) { return result }
+    let own = result
+    if own is .Held(at) {
+        if at.to_u64() >= mark { own = std.mem.take(mut c.variables[at.to_u64()].value) }
+        if own is .Array(array) { c.held -= array.data.len() }
+    }
+    for i in mark..c.variables.len() {
+        if c.variables[i].value is .Array(array) { c.held -= array.data.len() }
+    }
+    c.variables.truncate(mark)
+    c.lambdas.truncate(lambdas)
+    own
+}
+
+/// Calls a LAMBDA.
+fn Calc.apply(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, lambda: u32, move args: Vec<Operand>) -> Operand fails { Stop } {
+    let at = lambda.to_u64()
+    if args.len() > c.lambdas[at].params.len() { fail .Error(.Value) }
+    c.spend(CALL_WORK)?
+    let mark = c.variables.len()
+    let lambdas = c.lambdas.len()
+    let own = e.deeper()?
+    own.variables = c.lambdas[at].variables
+    own.origin = .None
+    for i in 0..c.lambdas[at].params.len() {
+        let name = c.lambdas[at].params[i]
+        let value: Operand = if i < args.len() { std.mem.take(mut args[i]) } else { .Missing }
+        own.variables = c.bind(own, name, value)?
+    }
+    let result = c.evaluate(mut s, book, own, c.lambdas[at].start, c.lambdas[at].end)?
+    c.release(mark, lambdas, result)
+}
+
+// Operators and functions
+
+/// Two numbers on the stack are most of what formulas calculate with.
+@inline
+fn Calc.binary(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, n: Node) fails { Stop } {
+    let last = s.len() - 1
+    if s[last - 1] is .Value(.Number(x)) {
+        if s[last] is .Value(.Number(y)) {
+            if n.operator != .Join {
+                let result: sheet_model.Value = match n.operator {
+                    .Add => number(add(x, y))
+                    .Subtract => number(add(x, -y))
+                    .Multiply => number(x * y)
+                    .Divide => if y == 0.0 { .Error(.Div0) } else { number(x / y) }
+                    .Power => (try power(x, y)).ok() ?? .Error(if x == 0.0 && y == 0.0 { .Num } else { .Div0 })
+                    .Equal => .Bool(compare_numbers(x, y) is .Equal)
+                    .NotEqual => .Bool(!(compare_numbers(x, y) is .Equal))
+                    .Less => .Bool(compare_numbers(x, y) is .Less)
+                    .LessOrEqual => .Bool(!(compare_numbers(x, y) is .Greater))
+                    .Greater => .Bool(compare_numbers(x, y) is .Greater)
+                    _ => .Bool(!(compare_numbers(x, y) is .Less))
+                }
+                s.truncate(last)
+                s[last - 1] = .Value(result)
+                return
+            }
+        }
+    }
+    c.map_last(mut s, book, e, n, 2)?
+}
+
+/// Runs an operator on the last operands.
+fn Calc.map_last(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, n: Node, count: u64) fails { Stop } {
+    let start = s.len() - count
+    let lent = c.lend(mut s, start)
+    let result = try c.map(book, e, n, s[start..s.len()])
+    c.give_back(mut s, lent)
+    s.truncate(start)
+    c.finish(mut s, result)?
+}
+
+@derive(Copy)
+struct Lent { slot: u64, variable: u64 }
+
+/// Puts the arrays of variables on the stack for the time of a call, so that they are not copied.
+fn Calc.lend(mut c: Calc, mut s: Vec<Operand>, start: u64) -> Vec<Lent> {
+    let lent: Vec<Lent> = []
+    for i in start..s.len() {
+        let .Held(at) = s[i] else { continue }
+        let variable = at.to_u64()
+        let twice: Option<u64> = .None
+        for l in lent { if l.variable == variable { twice = .Some(l.slot) } }
+        if twice is .Some(slot) {
+            let copy = s[slot].clone()
+            s[i] = copy
+        } else {
+            s[i] = std.mem.take(mut c.variables[variable].value)
+            lent.push(Lent { slot: i, variable })
+        }
+    }
+    lent
+}
+
+fn Calc.give_back(mut c: Calc, mut s: Vec<Operand>, lent: [Lent]) {
+    for l in lent { c.variables[l.variable].value = std.mem.take(mut s[l.slot]) }
+}
+
+fn Calc.call_scalar(mut c: Calc, book: sheet_model.Workbook, e: Env, at: u64, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    let fun = FUNCTIONS[at].fun
+    match FUNCTIONS[at].subject {
+        .Math => c.math_scalar(fun, v)?
+        .Text => c.text_scalar(book, fun, v)?
+        .Logic => logic_scalar(fun, v)?
+        .Stats => c.stats_scalar(fun, v)?
+        .Finance => c.finance_scalar(fun, v)?
+        .Dates => c.dates_scalar(book, fun, v)?
+        .Lookup => c.lookup_scalar(fun, v)?
+        _ => fail .Error(.Name)
+    }
+}
+
+fn Calc.call_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, at: u64, args: [Operand]) -> Operand fails { Stop } {
+    let fun = FUNCTIONS[at].fun
+    match FUNCTIONS[at].subject {
+        .Math => c.math_operands(book, e, fun, args)?
+        .Stats => c.stats_operands(book, e, fun, args)?
+        .Lookup => c.lookup_operands(book, e, fun, args)?
+        .Logic => c.logic_operands(book, e, fun, args)?
+        .Text => c.text_operands(book, e, fun, args)?
+        .Dates => c.dates_operands(book, e, fun, args)?
+        .Finance => c.finance_operands(book, e, fun, args)?
+        .Arrays => c.arrays_operands(book, e, fun, args)?
+        .Pivot => c.pivot_operands(book, e, args)?
+    }
+}
+
+fn Calc.call(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, n: Node) fails { Stop } {
+    let start = s.len() - n.a.to_u64()
+    let kind = FUNCTIONS[n.op.to_u64()].kind
+    let own = e.with(n)
+    if kind == .Calls {
+        let args = take_last(mut s, n.a.to_u64())
+        for i in 0..args.len() {
+            if args[i] is .Held(_) {
+                let value = std.mem.take(mut args[i])
+                args[i] = c.kept(value)
+            }
+        }
+        let result = try c.call_calls(mut s, book, own, FUNCTIONS[n.op.to_u64()].fun, args)
+        c.finish(mut s, result)?
+        return
+    }
+    let lent = c.lend(mut s, start)
+    let result = if kind == .Scalar || kind == .Check {
+        try c.map(book, own, n, s[start..s.len()])
+    } else {
+        if kind == .Arrays { own.arrays = true }
+        try c.call_operands(book, own, n.op.to_u64(), s[start..s.len()])
+    }
+    if !lent.is_empty() { c.give_back(mut s, lent) }
+    s.truncate(start)
+    c.finish(mut s, result)?
+}
+
+/// One value from an operand. Areas give the value in line with the formula's cell.
+fn Calc.single(mut c: Calc, book: sheet_model.Workbook, e: Env, operand: Operand) -> sheet_model.Value fails { Stop } {
+    match operand {
+        .Value(value) => value.clone()
+        .Missing => .Empty
+        .Array(array) => array.data[0].clone()
+        .Union(_) => fail .Error(.Value)
+        .Lambda(_) => fail .Error(.Calc)
+        .Held(at) => {
+            if c.variables[at.to_u64()].value is .Array(array) { array.data[0].clone() } else { .Empty }
+        }
+        .Area(place) => {
+            let a = place.area
+            let row = a.top
+            let col = a.left
+            if !a.is_cell() {
+                if a.left == a.right && e.key.row >= a.top && e.key.row <= a.bottom {
+                    row = e.key.row
+                } else if a.top == a.bottom && e.key.col >= a.left && e.key.col <= a.right {
+                    col = e.key.col
+                } else {
+                    fail .Error(.Value)
+                }
+            }
+            c.cell(book, place.sheet, row, col)?
+        }
+    }
+}
+
+/// The value for a call, where an error is a value as well.
+fn Calc.value_of(mut c: Calc, book: sheet_model.Workbook, e: Env, operand: Operand) -> sheet_model.Value fails { Stop } {
+    c.single(book, e, operand) catch { stop => {
+        let .Error(error) = stop else { fail stop }
+        .Error(error)
+    } }
+}
+
+@inline
+fn is_many(operand: Operand, arrays: bool) -> bool {
+    match operand {
+        .Array(_) => true
+        .Area(place) => arrays && !place.area.is_cell()
+        _ => false
+    }
+}
+
+/// What a part does with single values.
+fn Calc.apply_values(mut c: Calc, book: sheet_model.Workbook, e: Env, n: Node, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    match n.part {
+        .Binary => calculate(n.operator, v[0], v[1])?
+        .Negate => number(-to_number(v[0])?)
+        .Percent => number(to_number(v[0])? / 100.0)
+        .Lazy => pick_value(FUNCTIONS[n.op.to_u64()].fun, v)?
+        _ => {
+            let at = n.op.to_u64()
+            if FUNCTIONS[at].kind == .Scalar {
+                for i in 0..v.len() {
+                    if v[i] is .Error(error) { fail .Error(error) }
+                }
+            }
+            c.call_scalar(book, e, at, v)?
+        }
+    }
+}
+
+/// Runs a part on single values, or on each position when an operand is an array.
+fn Calc.map(mut c: Calc, book: sheet_model.Workbook, e: Env, n: Node, args: [Operand]) -> Operand fails { Stop } {
+    let own = e
+    own.arrays = e.arrays || n.is_wide()
+    c.each(book, own, args) { mut c, v => try { c.apply_values(book, own, n, v)? } }?
+}
+
+/// Calls something with a value of each operand, for each position when one is an array.
+fn Calc.each(
+    mut c: Calc
+    book: sheet_model.Workbook
+    e: Env
+    args: [Operand]
+    run: |mut Calc, [sheet_model.Value]| -> Result<sheet_model.Value, Stop>
+) -> Operand fails { Stop } {
+    let any_many = false
+    for i in 0..args.len() { any_many = any_many || is_many(args[i], e.arrays) }
+    if any_many { return c.each_position(book, e, args, run)? }
+    let values = c.spare.pop() catch { NotFound { .. } => Vec.with_capacity(args.len()) }
+    values.clear()
+    for i in 0..args.len() { values.push(c.value_of(book, e, args[i])?) }
+    c.spend_read(values)?
+    let result = run(mut c, values)
+    c.spare.push(values)
+    .Value(result?)
+}
+
+fn Calc.each_position(
+    mut c: Calc
+    book: sheet_model.Workbook
+    e: Env
+    args: [Operand]
+    run: |mut Calc, [sheet_model.Value]| -> Result<sheet_model.Value, Stop>
+) -> Operand fails { Stop } {
+    let loaded: Vec<Array> = []
+    let rows: u32 = 1
+    let cols: u32 = 1
+    let room = MAX_HELD_CELLS
+    for i in 0..args.len() {
+        // An array that is there already is not copied, see `array_in`.
+        let own = if is_many(args[i], e.arrays) { c.fetch(book, args[i])? } else { Array.single(c.value_of(book, e, args[i])?) }
+        room = room.checked_sub(own.data.len()) ?? fail .TooMuchWork
+        let shape = array_in(args[i], own)
+        rows = std.num.max(rows, shape.rows)
+        cols = std.num.max(cols, shape.cols)
+        loaded.push(own)
+    }
+    let cells = rows.to_u64() * cols.to_u64()
+    if cells > MAX_ARRAY_CELLS { fail .TooMuchWork }
+    c.spend(cells)?
+    let data: Vec<sheet_model.Value> = Vec.with_capacity(cells)
+    let values: Vec<sheet_model.Value> = Vec.with_capacity(args.len())
+    for row in 0..rows {
+        for col in 0..cols {
+            values.clear()
+            for i in 0..args.len() {
+                let array = array_in(args[i], loaded[i])
+                values.push(array.stretched(row, col))
+            }
+            c.spend_read(values)?
+            let value: sheet_model.Value = match run(mut c, values) {
+                .Ok(made) => made
+                .Err(stop) => {
+                    let .Error(error) = stop else { fail stop }
+                    .Error(error)
+                }
+            }
+            if value is .Text(text) { c.spend(text.len() / MADE_BYTES)? }
+            data.push(value)
+        }
+    }
+    of_array(Array { rows, cols, data })
+}
+
+/// The cells or values of an operand as an array, or an empty one when the operand is an array itself: [[array_in]] picks
+/// the right one of the two.
+fn Calc.fetch(mut c: Calc, book: sheet_model.Workbook, operand: Operand) -> Array fails { Stop } {
+    match operand {
+        .Value(value) => Array.single(value.clone())
+        .Array(array) => {
+            c.spend(array.data.len())?
+            Array.nothing()
+        }
+        .Area(place) => c.load(book, place)?
+        .Missing => Array.single(.Empty)
+        .Union(_) => fail .Error(.Value)
+        .Lambda(_) => fail .Error(.Calc)
+        .Held(at) => c.kept_array(at)
+    }
+}
+
+fn Calc.kept_array(c: Calc, at: u32) -> Array {
+    if c.variables[at.to_u64()].value is .Array(array) { array.clone() } else { Array.single(.Empty) }
+}
+
+@inline
+fn array_in(operand: Operand, loaded: Array) -> view Array from { operand, loaded } {
+    if operand is .Array(array) { array } else { loaded }
+}
+
+/// The array of an operand as something of its own.
+fn Calc.array(mut c: Calc, book: sheet_model.Workbook, operand: Operand) -> Array fails { Stop } {
+    let loaded = c.fetch(book, operand)?
+    if operand is .Array(array) { array.clone() } else { loaded }
+}
+
+/// The part of an area that can hold anything, so whole columns stay cheap.
+fn clip(book: sheet_model.Workbook, place: Place) -> Place {
+    let own = place
+    if place.sheet.to_u64() >= book.sheets.len() { return own }
+    let rows = book.sheets[place.sheet.to_u64()].rows
+    if own.area.is_all_rows() { own.area.bottom = std.num.min(own.area.bottom, rows.last() ?? 0) }
+    if place.area.is_all_cols() {
+        let last: u32 = 0
+        for row in rows.range(own.area.top, own.area.bottom) {
+            let cells: [sheet_model.Cell] = rows.row(row).cells
+            if cells.len() > 0 { last = std.num.max(last, cells[cells.len() - 1].column()) }
+        }
+        own.area.right = std.num.min(own.area.right, last)
+    }
+    own
+}
+
+/// The values of an area as an array.
+fn Calc.load(mut c: Calc, book: sheet_model.Workbook, place: Place) -> Array fails { Stop } {
+    let own = clip(book, place)
+    if own.area.cells() > MAX_ARRAY_CELLS { fail .TooMuchWork }
+    c.spend(own.area.cells())?
+    c.load_all(book, own)?
+}
+
+/// The values of an area that is not too large, with those that are empty.
+fn Calc.load_all(mut c: Calc, book: sheet_model.Workbook, place: Place) -> Array fails { Stop } {
+    let a = place.area
+    let data: Vec<sheet_model.Value> = Vec.with_capacity(a.cells())
+    let rows = c.open(book, place)?
+    for row in rows.range(a.top, a.bottom) {
+        let first = (row.number - a.top).to_u64() * a.cols().to_u64()
+        for _ in data.len()..first { data.push(.Empty) }
+        let cells = rows.row(row).cells_in(a.left, a.right)
+        c.spend(cells.len() + 1)?
+        for i in 0..cells.len() {
+            let at = first + (cells[i].column() - a.left).to_u64()
+            for _ in data.len()..at { data.push(.Empty) }
+            data.push(rows.value(cells[i]))
+        }
+    }
+    for _ in data.len()..a.cells() { data.push(.Empty) }
+    Array { rows: a.rows(), cols: a.cols(), data }
+}
+
+/// The rows of the sheet of an area, once nothing in it waits.
+fn Calc.open(c: Calc, book: sheet_model.Workbook, place: Place) -> view sheet_model.Rows from { book } fails { Stop } {
+    if c.waiting.first_in(place) is .Some(key) { fail .Pending(key) }
+    if place.sheet.to_u64() >= book.sheets.len() { fail .Error(.Ref) }
+    book.sheets[place.sheet.to_u64()].rows
+}

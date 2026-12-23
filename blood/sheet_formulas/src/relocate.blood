@@ -1,0 +1,173 @@
+/// Following cells that were cut from one place and put in another.
+namespace sheet_formulas
+
+/// Cells that were cut from one place and put in another.
+pub struct Relocation {
+    pub from_sheet: str
+    pub to_sheet: str
+    pub from: sheet_model.Area
+    pub to: sheet_model.Area
+    /// Names that only the first sheet knows.
+    pub local_names: Vec<str> = []
+}
+
+/// Who reads the cells that move.
+pub struct Reader {
+    /// The sheet of the formula before the move, which defined names and charts do not have.
+    pub sheet: Option<str> = .None
+    /// Whether the formula is among the cells that move.
+    pub moves: bool = false
+    /// The rows and columns after the first cell that share the formula, as in a rule.
+    pub more_rows: u32 = 0
+    pub more_cols: u32 = 0
+}
+
+/// What happens to a reference when cells move.
+@derive(Copy)
+enum Fate {
+    Same
+    /// It follows the cells to their new sheet.
+    Moved(Reference)
+    /// It gets longer, because its end moved away from it.
+    Grown(Reference)
+    Lost
+}
+
+fn Relocation.is_same_sheet(m: Relocation) -> bool { same_name(m.from_sheet, m.to_sheet) }
+
+fn Relocation.fate(m: Relocation, r: Reference, sheet: str, reader: Reader) -> Fate {
+    let area = swept(r, reader)
+    let is_source = same_name(sheet, m.from_sheet)
+    if is_source && m.from.covers(area) {
+        let new = Reference { first: m.moved(r.first) }
+        if r.last is .Some(last) { new.last = .Some(m.moved(last)) }
+        return .Moved(new)
+    }
+    if is_source && reader.more_rows == 0 && reader.more_cols == 0 && m.is_same_sheet() {
+        if m.grow(r, area) is .Some(new) { return .Grown(new) }
+        if m.from.touches(area) { return .Same }
+    }
+    if same_name(sheet, m.to_sheet) && m.to.covers(area) { .Lost } else { .Same }
+}
+
+fn moved_index(index: u32, by: i64) -> Option<u32> {
+    let next = index.to_i64() + by
+    if next >= 0 && next <= std.u32.MAX.to_i64() { .Some(next.to_u32()) } else { .None }
+}
+
+fn Relocation.moved(m: Relocation, c: Corner) -> Corner {
+    let new = c
+    if c.row is .Some(row) { new.row = .Some(moved_index(row, distance(m.to.top, m.from.top)) ?? row) }
+    if c.col is .Some(col) { new.col = .Some(moved_index(col, distance(m.to.left, m.from.left)) ?? col) }
+    new
+}
+
+/// The end of a span that moved away from the rest of it.
+fn cut_end(span: Span, cut: Span, by: i64) -> Option<u32> {
+    if by > 0 && cut.first > span.first && cut.first <= span.last && cut.last >= span.last { return .Some(span.last) }
+    if by < 0 && cut.first <= span.first && cut.last >= span.first && cut.last < span.last { return .Some(span.first) }
+    .None
+}
+
+/// An area whose first or last rows or columns moved away from the rest of it still ends there.
+fn Relocation.grow(m: Relocation, r: Reference, area: sheet_model.Area) -> Option<Reference> {
+    let last = r.last ?? return .None
+    let (rows, cols) = (distance(m.to.top, m.from.top), distance(m.to.left, m.from.left))
+    let from = m.from
+    let new = r
+    if cols == 0 && from.left <= area.left && from.right >= area.right {
+        let old = cut_end(Span { first: area.top, last: area.bottom }, Span { first: from.top, last: from.bottom }, rows) ?? return .None
+        let to = moved_index(old, rows) ?? return .None
+        new.first.row = replaced(r.first.row, old, to)
+        last.row = replaced(last.row, old, to)
+        new.last = .Some(last)
+        return .Some(new)
+    }
+    if rows == 0 && from.top <= area.top && from.bottom >= area.bottom {
+        let old = cut_end(Span { first: area.left, last: area.right }, Span { first: from.left, last: from.right }, cols) ?? return .None
+        let to = moved_index(old, cols) ?? return .None
+        new.first.col = replaced(r.first.col, old, to)
+        last.col = replaced(last.col, old, to)
+        new.last = .Some(last)
+        return .Some(new)
+    }
+    .None
+}
+
+fn replaced(index: Option<u32>, old: u32, new: u32) -> Option<u32> { if index is .Some(i) && i == old { .Some(new) } else { index } }
+
+/// The cells that a reference names from all cells that share its formula.
+fn swept(r: Reference, reader: Reader) -> sheet_model.Area {
+    let area = r.area()
+    for corner in [r.first, r.last ?? r.first] {
+        if corner.row is .Some(row) && !corner.row_fixed { area.bottom = std.num.max(area.bottom, row.saturating_add(reader.more_rows)) }
+        if corner.col is .Some(col) && !corner.col_fixed { area.right = std.num.max(area.right, col.saturating_add(reader.more_cols)) }
+    }
+    area.bottom = std.num.min(area.bottom, sheet_model.MAX_ROWS - 1)
+    area.right = std.num.min(area.right, sheet_model.MAX_COLS - 1)
+    area
+}
+
+/// Writes a formula, in the form files have it, as it is after the cells moved. References to cells that others were put on
+/// are lost.
+pub fn Relocation.follow_into(m: Relocation, mut out: str, formula: str, reader: Reader) -> bool {
+    let leaves = reader.moves && !m.is_same_sheet()
+    each_token_into(mut out, formula) {
+        mut out, token => match token.tok {
+            .Reference(reference) => m.put(mut out, formula, token, reference, reader)
+            .Name => {
+                let is_left = leaves && token.body == token.start && name_at(token.name(formula), m.local_names).is_some()
+                if is_left { m.put_own(mut out, formula, token) }
+                is_left
+            }
+            _ => false
+        }
+    }
+}
+
+/// A formula, in the form files have it, after the cells moved.
+pub fn Relocation.follow(m: Relocation, formula: str, reader: Reader) -> str {
+    let out = ""
+    let is_changed = m.follow_into(mut out, formula, reader)
+    changed_or_same(move out, is_changed, formula)
+}
+
+/// What is still on the first sheet, for a formula that left it.
+fn Relocation.put_own(m: Relocation, mut out: str, formula: str, token: Token) {
+    push_sheet(mut out, m.from_sheet)
+    out.push("!")
+    out.push(token.raw(formula))
+}
+
+fn Relocation.put(m: Relocation, mut out: str, formula: str, token: Token, r: Reference, reader: Reader) -> bool {
+    let is_bare = token.body == token.start
+    let sheet = ""
+    if token.prefix(formula) is .Some(prefix) {
+        if prefix.external || prefix.last.is_some() { return false }
+        sheet.push(prefix.name)
+    } else {
+        sheet.push(reader.sheet ?? return false)
+    }
+    match m.fate(r, sheet, reader) {
+        .Same => {
+            if !is_bare || !reader.moves || m.is_same_sheet() { return false }
+            m.put_own(mut out, formula, token)
+        }
+        .Grown(new) => put_reference(mut out, formula, token, .Some(new))
+        .Lost => put_reference(mut out, formula, token, .None)
+        .Moved(new) => {
+            if m.is_same_sheet() {
+                put_reference(mut out, formula, token, .Some(new))
+                return true
+            }
+            let is_home = reader.moves
+            if reader.sheet is .Some(own) && same_name(own, m.to_sheet) { is_home = true }
+            if !is_home || !is_bare {
+                push_sheet(mut out, m.to_sheet)
+                out.push("!")
+            }
+            new.push(mut out)
+        }
+    }
+    true
+}

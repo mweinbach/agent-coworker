@@ -1,0 +1,306 @@
+/// Dates and times.
+namespace sheet_formulas
+
+/// The first day after the last one that a workbook can show.
+const END_OF_DATES: f64 = 2_958_466.0
+
+fn Calc.dates_scalar(mut c: Calc, book: sheet_model.Workbook, fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    let from_1904 = book.date1904
+    match fun {
+        .Date => {
+            let year = whole_at(v, 0, 0.0)?
+            let month = whole_at(v, 1, 1.0)?
+            let day = whole_at(v, 2, 1.0)?
+            if year >= 0 && year < 1900 { year += 1900 }
+            if month.abs() > 1_000_000 || day.abs() > 10_000_000 { fail .Error(.Num) }
+            dated_value(month_start(from_1904, year, month)? + day.to_f64() - 1.0)?
+        }
+        .Time => {
+            let seconds = whole_at(v, 0, 0.0)? * 3600 + whole_at(v, 1, 0.0)? * 60 + whole_at(v, 2, 0.0)?
+            if seconds < 0 { fail .Error(.Num) }
+            number((seconds % 86_400).to_f64() / 86_400.0)
+        }
+        .Year => number(date_at(from_1904, to_number(v[0])?)?.year.to_f64())
+        .Month => number(date_at(from_1904, to_number(v[0])?)?.month.to_f64())
+        .Day => number(date_at(from_1904, to_number(v[0])?)?.day.to_f64())
+        .Hour => number(date_at(from_1904, to_number(v[0])?)?.hour.to_f64())
+        .Minute => number(date_at(from_1904, to_number(v[0])?)?.minute.to_f64())
+        .Second => number(date_at(from_1904, to_number(v[0])?)?.second.to_f64())
+        .Weekday => {
+            let day = date_at(from_1904, to_number(v[0])?)?.weekday.to_i64()
+            let kind = whole_at(v, 1, 1.0)?
+            let place = if kind == 1 { day + 1 } else if kind == 2 { (day + 6) % 7 + 1 } else if kind == 3 { (day + 6) % 7 } else if kind >= 11 && kind <= 17 { (day - (kind - 10) + 7) % 7 + 1 } else { fail .Error(.Num) }
+            number(place.to_f64())
+        }
+        .Weeknum => {
+            let kind = whole_at(v, 1, 1.0)?
+            if kind == 21 { return iso_week(from_1904, to_number(v[0])?)? }
+            let first = if kind == 1 || kind == 17 { 0i64 } else if kind == 2 || kind == 11 { 1i64 } else if kind >= 12 && kind <= 16 { kind - 10 } else { fail .Error(.Num) }
+            let serial = std.f64.floor(to_number(v[0])?)
+            let start = sheet_model.serial_from_date(date_at(from_1904, to_number(v[0])?)?.year, 1, 1, from_1904)
+            let offset = (date_at(from_1904, start)?.weekday.to_i64() - first).rem_floor(7).to_f64()
+            number(std.f64.floor((serial - start + offset) / 7.0) + 1.0)
+        }
+        .Isoweeknum => iso_week(from_1904, to_number(v[0])?)?
+        .Edate => {
+            let p = date_at(from_1904, to_number(v[0])?)?
+            let months = whole_at(v, 1, 0.0)?
+            // The same day, or the last one of a shorter month.
+            if months.abs() > 200_000 { fail .Error(.Num) }
+            let month = p.month.to_i64() + months
+            let start = month_start(from_1904, p.year, month)?
+            let next = month_start(from_1904, p.year, month + 1)?
+            dated_value(std.f64.min(start + p.day.to_f64() - 1.0, next - 1.0))?
+        }
+        .Eomonth => {
+            let p = date_at(from_1904, to_number(v[0])?)?
+            let months = whole_at(v, 1, 0.0)?
+            dated_value(month_start(from_1904, p.year, p.month.to_i64() + months + 1)? - 1.0)?
+        }
+        .Days => {
+            let end = std.f64.floor(to_number(v[0])?)
+            number(end - std.f64.floor(to_number(v[1])?))
+        }
+        .Days360 => {
+            let is_european = v.len() > 2 && to_bool(v[2])?
+            let start = to_number(v[0])?
+            number(days_360(from_1904, start, to_number(v[1])?, if is_european { .European } else { .American })?)
+        }
+        .Yearfrac => number(year_fraction(from_1904, v)?)
+        .Datedif => number(date_difference(from_1904, v)?)
+        .Rand => .Number(c.random.next())
+        _ => {
+            let low = std.f64.ceil(number_or(v, 0, 0.0)?)
+            let high = std.f64.floor(number_or(v, 1, 0.0)?)
+            if low > high { fail .Error(.Num) }
+            number(low + std.f64.floor(c.random.next() * (high - low + 1.0)))
+        }
+    }
+}
+
+fn Calc.dates_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
+    match fun {
+        .Today => numeric(std.f64.floor(c.now))
+        .Now => numeric(c.now)
+        .Networkdays => {
+            let calendar = c.calendar(book, e, args, .None)?
+            c.net_days(book, e, args, calendar)?
+        }
+        .NetworkdaysIntl => {
+            let calendar = c.calendar(book, e, args, .Some(2))?
+            c.net_days(book, e, args, calendar)?
+        }
+        .Workday => {
+            let calendar = c.calendar(book, e, args, .None)?
+            c.work_day(book, e, args, calendar)?
+        }
+        _ => {
+            let calendar = c.calendar(book, e, args, .Some(2))?
+            c.work_day(book, e, args, calendar)?
+        }
+    }
+}
+
+fn date_at(from_1904: bool, serial: f64) -> sheet_model.DateParts fails { Stop } {
+    sheet_model.date_parts(serial, from_1904, 0) ?? fail .Error(.Num)
+}
+
+fn dated_value(serial: f64) -> sheet_model.Value fails { Stop } {
+    if !(serial >= 0.0 && serial < END_OF_DATES) { fail .Error(.Num) }
+    number(serial)
+}
+
+/// The first day of a month, which can be outside of 1 to 12.
+fn month_start(from_1904: bool, year: i64, month: i64) -> f64 fails { Stop } {
+    let own = year + (month - 1).div_floor(12)
+    if own < 1900 || own > 10_000 { fail .Error(.Num) }
+    sheet_model.serial_from_date(own, (month - 1).rem_floor(12).to_u32() + 1, 1, from_1904)
+}
+
+fn iso_week(from_1904: bool, number_given: f64) -> sheet_model.Value fails { Stop } {
+    let serial = std.f64.floor(number_given)
+    // The week belongs to the year of its Thursday.
+    let thursday = serial - ((date_at(from_1904, serial)?.weekday + 6) % 7).to_f64() + 3.0
+    let start = sheet_model.serial_from_date(date_at(from_1904, thursday)?.year, 1, 1, from_1904)
+    number(std.f64.floor((thursday - start) / 7.0) + 1.0)
+}
+
+/// Whose rules for years of 360 days count.
+@derive(Copy, Eq)
+enum Rules { American, European }
+
+fn days_360(from_1904: bool, start: f64, end: f64, rules: Rules) -> f64 fails { Stop } {
+    let a = date_at(from_1904, start)?
+    let b = date_at(from_1904, end)?
+    let first = a.day.to_i64()
+    let last = b.day.to_i64()
+    if rules == .European {
+        first = std.num.min(first, 30)
+        last = std.num.min(last, 30)
+    } else {
+        let month = a.month.to_i64()
+        let length = month_start(from_1904, a.year, month + 1)? - month_start(from_1904, a.year, month)?
+        if length == a.day.to_f64() { first = 30 }
+        if last == 31 && first >= 30 { last = 30 }
+    }
+    (months_between(a, b) * 30 + last - first).to_f64()
+}
+
+fn months_between(a: sheet_model.DateParts, b: sheet_model.DateParts) -> i64 { (b.year - a.year) * 12 + b.month.to_i64() - a.month.to_i64() }
+
+fn is_leap(year: i64) -> bool { year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) }
+
+fn year_fraction(from_1904: bool, v: [sheet_model.Value]) -> f64 fails { Stop } {
+    let start = std.f64.floor(to_number(v[0])?)
+    let end = std.f64.floor(to_number(v[1])?)
+    if start > end {
+        let later = start
+        start = end
+        end = later
+    }
+    match whole_at(v, 2, 0.0)? {
+        0 => days_360(from_1904, start, end, .American)? / 360.0
+        1 => {
+            let a = date_at(from_1904, start)?
+            let b = date_at(from_1904, end)?
+            (end - start) / year_length(from_1904, a, b, start, end)
+        }
+        2 => (end - start) / 360.0
+        3 => (end - start) / 365.0
+        4 => days_360(from_1904, start, end, .European)? / 360.0
+        _ => fail .Error(.Num)
+    }
+}
+
+fn year_length(from_1904: bool, a: sheet_model.DateParts, b: sheet_model.DateParts, start: f64, end: f64) -> f64 {
+    let is_within_a_year = a.year == b.year || (b.year == a.year + 1 && (b.month < a.month || (b.month == a.month && b.day <= a.day)))
+    if !is_within_a_year {
+        let days: f64 = 0.0
+        for year in a.year..=b.year { days = days + (if is_leap(year) { 366.0 } else { 365.0 }) }
+        return days / (b.year - a.year + 1).to_f64()
+    }
+    if a.year == b.year && is_leap(a.year) { return 366.0 }
+    for year in [a.year, b.year] {
+        let day = sheet_model.serial_from_date(year, 2, 29, from_1904)
+        if is_leap(year) && day >= start && day <= end { return 366.0 }
+    }
+    365.0
+}
+
+/// DATEDIF
+fn date_difference(from_1904: bool, v: [sheet_model.Value]) -> f64 fails { Stop } {
+    let start = std.f64.floor(to_number(v[0])?)
+    let end = std.f64.floor(to_number(v[1])?)
+    if start > end { fail .Error(.Num) }
+    let a = date_at(from_1904, start)?
+    let b = date_at(from_1904, end)?
+    let months = months_between(a, b) - (if b.day < a.day { 1i64 } else { 0i64 })
+    let unit = to_text(v[2])?
+    if same_letters(unit, "D") { return end - start }
+    if same_letters(unit, "M") { return months.to_f64() }
+    if same_letters(unit, "Y") { return (months / 12).to_f64() }
+    if same_letters(unit, "YM") { return (months % 12).to_f64() }
+    if same_letters(unit, "MD") {
+        let month = b.month.to_i64() - (if b.day < a.day { 1i64 } else { 0i64 })
+        return end - (month_start(from_1904, b.year, month)? + a.day.to_f64() - 1.0)
+    }
+    if !same_letters(unit, "YD") { fail .Error(.Num) }
+    let has_passed = b.month > a.month || (b.month == a.month && b.day >= a.day)
+    let year = b.year - (if has_passed { 0i64 } else { 1i64 })
+    end - (month_start(from_1904, year, a.month.to_i64())? + a.day.to_f64() - 1.0)
+}
+
+fn same_letters(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
+
+/// Days that are free: some of each week, and holidays.
+struct Calendar {
+    /// Starting on Monday.
+    free: [bool; 7]
+    /// In order.
+    holidays: Vec<i64>
+}
+
+fn Calc.calendar(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand], weekend: Option<u64>) -> Calendar fails { Stop } {
+    let at = if weekend is .Some(own) { own + 1 } else { 2 }
+    let holidays: Vec<i64> = []
+    if !is_missing(args, at) {
+        c.visit_numbers(book, args[at..at + 1]) { n => holidays.push(sheet_model.to_i64_sat(std.f64.floor(n))) }?
+        holidays.sort_unstable()
+    }
+    let calendar = Calendar { free: [false, false, false, false, false, true, true], holidays }
+    let .Some(place) = weekend else { return calendar }
+    if is_missing(args, place) { return calendar }
+    let value = c.single(book, e, args[place])?
+    if value is .Text(text) {
+        if text.len() != 7 || text == "1111111" { fail .Error(.Value) }
+        for i in 0u64..7 {
+            if text.byte(i) != '0' && text.byte(i) != '1' { fail .Error(.Value) }
+            calendar.free[i] = text.byte(i) == '1'
+        }
+        return calendar
+    }
+    let code = sheet_model.to_i64_sat(to_number(value)?)
+    calendar.free = [false, false, false, false, false, false, false]
+    if code >= 1 && code <= 7 {
+        let first = ((code + 4) % 7).to_u64()
+        calendar.free[first] = true
+        calendar.free[(first + 1) % 7] = true
+    } else if code >= 11 && code <= 17 {
+        calendar.free[((code - 11 + 6) % 7).to_u64()] = true
+    } else {
+        fail .Error(.Num)
+    }
+    calendar
+}
+
+/// `weekday` is the one of the day, starting on Sunday.
+fn Calendar.works(k: Calendar, day: i64, weekday: u64) -> bool {
+    if k.free[(weekday + 6) % 7] { return false }
+    let low: u64 = 0
+    let high = k.holidays.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if k.holidays[middle] < day { low = middle + 1 } else { high = middle }
+    }
+    low == k.holidays.len() || k.holidays[low] != day
+}
+
+fn day_of(value: sheet_model.Value) -> i64 fails { Stop } {
+    let day = std.f64.floor(to_number(value)?)
+    // Far beyond all days, and small enough to count with.
+    if day.abs() > 1e9 { fail .Error(.Num) }
+    day.to_i64()
+}
+
+fn Calc.net_days(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand], calendar: Calendar) -> Operand fails { Stop } {
+    c.each(book, e, args[0..2]) { mut c, v => try {
+        let start = day_of(v[0])?
+        let end = day_of(v[1])?
+        let low = std.num.min(start, end)
+        let high = std.num.max(start, end)
+        // Both ends have to be days, and then everything between them is.
+        let weekday = date_at(book.date1904, low.to_f64())?.weekday.to_u64()
+        let _ = date_at(book.date1904, high.to_f64())?
+        c.spend((high - low).to_u64())?
+        let count: i64 = 0
+        for day in low..=high {
+            if calendar.works(day, weekday) { count += 1 }
+            weekday = if weekday == 6 { 0 } else { weekday + 1 }
+        }
+        number((if start > end { -count } else { count }).to_f64())
+    } }?
+}
+
+fn Calc.work_day(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand], calendar: Calendar) -> Operand fails { Stop } {
+    c.each(book, e, args[0..2]) { mut c, v => try {
+        let day = day_of(v[0])?
+        let left = sheet_model.to_i64_sat(to_number(v[1])?)
+        let step: i64 = if left < 0 { -1 } else { 1 }
+        while left != 0 {
+            c.spend(1)?
+            day += step
+            if calendar.works(day, date_at(book.date1904, day.to_f64())?.weekday.to_u64()) { left -= step }
+        }
+        dated_value(day.to_f64())?
+    } }?
+}

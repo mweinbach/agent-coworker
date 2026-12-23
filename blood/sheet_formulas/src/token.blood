@@ -1,0 +1,595 @@
+/// Splits a formula into pieces that remember their place, so references can be changed without touching the rest of the
+/// text.
+namespace sheet_formulas
+
+/// Excel's limit for the text of one formula.
+pub const MAX_FORMULA_CHARS: u64 = 8192
+
+/// What is wrong with a formula or with a request, in words for the person.
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+/// One end of a reference. A whole column has no row, and a whole row has no column.
+@derive(Copy, Eq, Show)
+pub struct Corner {
+    pub row: Option<u32> = .None
+    pub col: Option<u32> = .None
+    pub row_fixed: bool = false
+    pub col_fixed: bool = false
+}
+
+/// A cell or area as written, with its dollar signs.
+@derive(Copy, Eq, Show)
+pub struct Reference {
+    pub first: Corner
+    pub last: Option<Corner> = .None
+}
+
+pub fn Reference.area(r: Reference) -> sheet_model.Area {
+    let last = r.last ?? r.first
+    sheet_model.Area.new(r.first.row ?? 0, r.first.col ?? 0, last.row ?? sheet_model.MAX_ROWS - 1, last.col ?? sheet_model.MAX_COLS - 1)
+}
+
+pub fn Reference.is_whole_columns(r: Reference) -> bool { r.first.row.is_none() }
+
+pub fn Reference.is_whole_rows(r: Reference) -> bool { r.first.col.is_none() }
+
+pub fn Corner.push(c: Corner, mut s: str) {
+    if c.col is .Some(col) {
+        if c.col_fixed { s.push("$$") }
+        sheet_model.push_col_name(mut s, col)
+    }
+    if c.row is .Some(row) {
+        if c.row_fixed { s.push("$$") }
+        std.text.push_u64(mut s, row.to_u64() + 1)
+    }
+}
+
+/// Appends the reference as a formula writes it.
+pub fn Reference.push(r: Reference, mut s: str) {
+    r.first.push(mut s)
+    if r.last is .Some(last) {
+        s.push(":")
+        last.push(mut s)
+    }
+}
+
+/// The sheet named before an exclamation mark.
+@derive(Eq, Show)
+pub struct SheetPrefix {
+    pub name: str
+    /// The second name of a reference across several sheets, such as `Jan:Dec!A1`.
+    pub last: Option<str> = .None
+    /// Whether the reference is to another file.
+    pub external: bool = false
+}
+
+pub fn SheetPrefix.is_sheet(p: SheetPrefix, name: str) -> bool { !p.external && p.last.is_none() && same_name(p.name, name) }
+
+/// Whether two names of sheets, tables, columns or defined names mean the same.
+pub fn same_name(a: str, b: str) -> bool {
+    if std.text.eq_ignore_ascii_case(a, b) { return true }
+    if is_ascii_only(a) && is_ascii_only(b) { return false }
+    lower(a) == lower(b)
+}
+
+fn is_ascii_only(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] >= 128 { return false }
+    }
+    true
+}
+
+/// Small letters, one for one.
+fn lower(s: str) -> str { std.text.lower(s) }
+
+@derive(Copy, Eq, Show)
+pub enum Operator {
+    Add
+    Subtract
+    Multiply
+    Divide
+    Power
+    Join
+    Equal
+    NotEqual
+    Less
+    LessOrEqual
+    Greater
+    GreaterOrEqual
+    Percent
+    Colon
+    At
+    Hash
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tok {
+    Space
+    Number(f64)
+    /// [[Token.unquoted]] has what is between the quotes.
+    Text
+    Bool(bool)
+    Error(sheet_model.ErrorKind)
+    /// [[Token.prefix]] has its sheet.
+    Reference(Reference)
+    /// A defined name, or a variable of LET and LAMBDA.
+    Name
+    /// A function name. Its opening parenthesis is part of the token.
+    Function
+    /// A table name and what follows it in brackets.
+    Table
+    Operator(Operator)
+    Open
+    Close
+    Comma
+    Semicolon
+    OpenBrace
+    CloseBrace
+}
+
+/// A piece of a formula. It knows only its place, so everything that needs the text takes the formula as well.
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub start: u32
+    pub end: u32
+    /// Where the reference or name starts that follows the sheet, or `start` when there is no sheet.
+    pub body: u32
+    /// Where the brackets of a table start.
+    pub brackets: u32 = 0
+    pub tok: Tok
+}
+
+pub fn Token.raw(t: Token, formula: str) -> view str { formula[t.start.to_u64()..t.end.to_u64()] }
+
+/// A name or function without its sheet and parenthesis, or the table before its brackets, which can be empty.
+pub fn Token.name(t: Token, formula: str) -> view str {
+    let end = match t.tok {
+        .Function => t.end - 1
+        .Table => t.brackets
+        _ => t.end
+    }
+    formula[t.body.to_u64()..end.to_u64()]
+}
+
+/// The brackets after the name of a table.
+pub fn Token.columns(t: Token, formula: str) -> view str { formula[t.brackets.to_u64()..t.end.to_u64()] }
+
+/// The sheet as written, with its quotes and without its exclamation mark, or an empty text.
+pub fn Token.sheet(t: Token, formula: str) -> view str {
+    formula[t.start.to_u64()..if t.body == t.start { t.start.to_u64() } else { t.body.to_u64() - 1 }]
+}
+
+/// Whether the sheet is the one with this name in the same file.
+pub fn Token.is_on(t: Token, formula: str, name: str) -> bool {
+    if t.body == t.start { return false }
+    let raw = t.sheet(formula)
+    for i in 0..raw.len() {
+        if raw.byte(i) is '\'' | '[' | ':' { return read_prefix(raw).is_sheet(name) }
+    }
+    same_name(raw, name)
+}
+
+pub fn Token.prefix(t: Token, formula: str) -> Option<SheetPrefix> {
+    if t.body == t.start { return .None }
+    let raw = t.sheet(formula)
+    .Some(read_prefix(raw))
+}
+
+/// The content of a text, where two quotes stand for one.
+pub fn Token.unquoted(t: Token, formula: str) -> str {
+    let raw = t.raw(formula)
+    unquote(raw, "\"")
+}
+
+/// Reads the sheet before an exclamation mark, with or without quotes.
+fn read_prefix(raw: str) -> SheetPrefix {
+    let text = if raw.starts_with("'") { unquote(raw, "'") } else { copied(raw) }
+    let external = text.contains("[")
+    let bracket = try text.rfind("]")
+    let sheets = text[if bracket is .Ok(at) { at + 1 } else { 0 }..text.len()]
+    let colon = sheets.find(":") catch { NotFound { .. } => return SheetPrefix { name: copied(sheets), external } }
+    SheetPrefix { name: copied(sheets[0..colon]), last: .Some(copied(sheets[colon + 1..sheets.len()])), external }
+}
+
+/// A text of its own from a part of another one.
+fn copied(part: str) -> str {
+    let s = ""
+    s.push(part)
+    s
+}
+
+fn unquote(raw: str, quote: str) -> str {
+    let inner = raw[1..raw.len() - 1]
+    let content = ""
+    let is_second = false
+    let from: u64 = 0
+    for at in 0..inner.len() {
+        if inner.byte(at) != quote.byte(0) || is_second {
+            is_second = false
+            continue
+        }
+        content.push(inner[from..at])
+        from = at + 1
+        is_second = true
+    }
+    content.push(inner[from..inner.len()])
+    content
+}
+
+/// What stops the reading of a formula.
+@derive(Copy, Eq, Show)
+enum Wrong {
+    TooLong
+    OpenText
+    OpenBracket
+    NotAReference { start: u32, end: u32 }
+    Unexpected { at: u32 }
+    UnexpectedToken { start: u32, end: u32 }
+    TooDeep
+    EndsEarly
+    NoValue
+    MissingParenthesis
+    MissingComma
+    MissingBrace
+    TooManyArguments
+    NotAValue
+    RowsDiffer
+}
+
+fn Wrong.message(w: Wrong, formula: str) -> str {
+    match w {
+        .TooLong => "The formula is longer than $MAX_FORMULA_CHARS characters."
+        .OpenText => "The formula has text without a closing quote."
+        .OpenBracket => "The formula has an open bracket."
+        .NotAReference { start, end } => "\"${formula[start.to_u64()..end.to_u64()]}\" is not a reference."
+        .Unexpected { at } => {
+            let c = std.text.decode_char(formula, at.to_u64())
+            "The formula has an unexpected \"${formula[at.to_u64()..at.to_u64() + c.len]}\"."
+        }
+        .UnexpectedToken { start, end } => {
+            let place = std.text.char_count(formula[0..start.to_u64()]) + 1
+            "The formula has an unexpected \"${formula[start.to_u64()..end.to_u64()]}\" at character $place."
+        }
+        .TooDeep => "The formula is nested too deeply."
+        .EndsEarly => "The formula ends too early."
+        .NoValue => "The formula is missing a value between two operators."
+        .MissingParenthesis => "The formula is missing a closing parenthesis."
+        .MissingComma => "The formula is missing a comma or closing parenthesis."
+        .MissingBrace => "The formula is missing a closing brace."
+        .TooManyArguments => "A function has more than 255 arguments."
+        .NotAValue => "An array in braces can only hold plain values."
+        .RowsDiffer => "The rows of an array in braces have different lengths."
+    }
+}
+
+/// Splits a formula without its equals sign.
+pub fn tokenize(formula: str) -> Vec<Token> fails { Error } {
+    let tokens: Vec<Token> = []
+    tokenize_into(formula, mut tokens) catch { w => fail Error { message: w.message(formula) } }
+    tokens
+}
+
+fn tokenize_into(formula: str, mut tokens: Vec<Token>) fails { Wrong } {
+    check_length(formula)?
+    let at: u64 = 0
+    while at < formula.len() {
+        let token = next_token(formula, at)?
+        tokens.push(token)
+        at = token.end.to_u64()
+    }
+}
+
+fn check_length(formula: str) fails { Wrong } { if is_too_long(formula) { fail .TooLong } }
+
+/// A character has at least one byte, so most formulas need no counting.
+@inline
+fn is_too_long(formula: str) -> bool { formula.len() > MAX_FORMULA_CHARS && std.text.char_count(formula) > MAX_FORMULA_CHARS }
+
+/// Which ASCII characters are part of a word: letters, digits and `_ . \ ? $`.
+const WORD_LOW: u64 = 0x83FF_4010_0000_0000
+const WORD_HIGH: u64 = 0x07FF_FFFE_97FF_FFFE
+
+@inline
+fn is_ascii_word(b: u8) -> bool {
+    if b < 64 { WORD_LOW >> b.to_u64() & 1 != 0 } else { WORD_HIGH >> (b - 64).to_u64() & 1 != 0 }
+}
+
+/// The end of the word that starts at `at`.
+@inline
+fn word_end(b: [u8], text: str, start: u64) -> u64 {
+    let at = start
+    while at < b.len() {
+        if b[at] < 128 {
+            if !is_ascii_word(b[at]) { return at }
+            at += 1
+        } else {
+            let next = letter_end(text, at)
+            if next == at { return at }
+            at = next
+        }
+    }
+    at
+}
+
+/// The end of the letter or digit at `at` that is not ASCII, or `at` when it is something else.
+fn letter_end(text: str, at: u64) -> u64 {
+    let c = std.text.decode_char(text, at)
+    if std.text.is_alphanumeric(std.text.Char(c.c)) { at + c.len } else { at }
+}
+
+@inline
+fn byte_at(b: [u8], at: u64) -> u8 { if at < b.len() { b[at] } else { 0 } }
+
+/// The end of a bracketed part that starts at `start`. A single quote escapes the next character.
+fn brackets_end(b: [u8], start: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let at = start
+    while at < b.len() {
+        match b[at] {
+            '\'' => { at += 1 }
+            '[' => { depth += 1 }
+            ']' => {
+                if depth <= 1 { return .Some(at + 1) }
+                depth -= 1
+            }
+            _ => {}
+        }
+        at += 1
+    }
+    .None
+}
+
+/// The end of a quoted part that starts at `start`, where two quotes stand for one.
+fn quoted_end(b: [u8], start: u64) -> Option<u64> {
+    let quote = b[start]
+    let at = start + 1
+    while at < b.len() {
+        if b[at] == quote {
+            if byte_at(b, at + 1) != quote { return .Some(at + 1) }
+            at += 1
+        }
+        at += 1
+    }
+    .None
+}
+
+@inline
+fn is_letter(b: u8) -> bool { (b | 0x20) >= 'a' && (b | 0x20) <= 'z' }
+
+@inline
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Reads the word between two places as a corner of a reference.
+fn read_corner(b: [u8], start: u64, end: u64) -> Option<Corner> {
+    let at = start
+    let first_dollar = at < end && b[at] == '$'
+    if first_dollar { at += 1 }
+    let col: u32 = 0
+    let letters = at
+    while at < end && is_letter(b[at]) {
+        if at - letters >= 3 { return .None }
+        col = col * 26 + ((b[at] | 0x20) - 'a').to_u32() + 1
+        at += 1
+    }
+    if at == letters {
+        // The dollar sign before a lone number belongs to the row.
+        let row = read_row(b, at, end) ?? return .None
+        return .Some(Corner { row: .Some(row), row_fixed: first_dollar })
+    }
+    if col > sheet_model.MAX_COLS { return .None }
+    if at == end { return .Some(Corner { col: .Some(col - 1), col_fixed: first_dollar }) }
+    let row_fixed = b[at] == '$'
+    if row_fixed { at += 1 }
+    if at == end || b[at] == '0' { return .None }
+    let row = read_row(b, at, end) ?? return .None
+    .Some(Corner { row: .Some(row), col: .Some(col - 1), row_fixed, col_fixed: first_dollar })
+}
+
+@inline
+fn read_row(b: [u8], start: u64, end: u64) -> Option<u32> {
+    if end == start || end - start > 7 { return .None }
+    let row: u32 = 0
+    for i in start..end {
+        if !is_digit(b[i]) { return .None }
+        row = row * 10 + (b[i] - '0').to_u32()
+    }
+    if row == 0 || row > sheet_model.MAX_ROWS { return .None }
+    .Some(row - 1)
+}
+
+@derive(Copy)
+struct Found { reference: Reference, end: u64 }
+
+/// What comes after a word that is no reference then.
+@inline
+fn is_continued(b: [u8], at: u64) -> bool { byte_at(b, at) is '(' | '!' | '[' }
+
+/// Reads a reference whose first word goes from `start` to `end`.
+fn reference_at(b: [u8], text: str, start: u64, end: u64) -> Option<Found> {
+    let first = read_corner(b, start, end) ?? return .None
+    if byte_at(b, end) == ':' {
+        let last_end = word_end(b, text, end + 1)
+        if read_corner(b, end + 1, last_end) is .Some(last) {
+            if last.row.is_some() == first.row.is_some() && last.col.is_some() == first.col.is_some() && !is_continued(b, last_end) {
+                return .Some(Found { reference: Reference { first, last: .Some(last) }, end: last_end })
+            }
+        }
+    }
+    if first.row.is_none() || first.col.is_none() || is_continued(b, end) { return .None }
+    .Some(Found { reference: Reference { first }, end })
+}
+
+/// The end of a sheet name with its exclamation mark. `word` is the end of the word at `start`.
+fn prefix_end(b: [u8], text: str, start: u64, word: u64) -> Option<u64> {
+    if b[start] == '\'' {
+        let end = quoted_end(b, start) ?? return .None
+        return if byte_at(b, end) == '!' { .Some(end + 1) } else { .None }
+    }
+    let end = word
+    if b[start] == '[' {
+        end = brackets_end(b, start) ?? return .None
+        end = word_end(b, text, end)
+    }
+    if byte_at(b, end) == ':' {
+        let second = word_end(b, text, end + 1)
+        if byte_at(b, second) == '!' { end = second }
+    }
+    if end > start && byte_at(b, end) == '!' { .Some(end + 1) } else { .None }
+}
+
+fn number_end(b: [u8], start: u64) -> u64 {
+    let end = start
+    while is_digit(byte_at(b, end)) { end += 1 }
+    if byte_at(b, end) == '.' {
+        end += 1
+        while is_digit(byte_at(b, end)) { end += 1 }
+    }
+    if byte_at(b, end) is 'e' | 'E' {
+        let digits = end + 1
+        if byte_at(b, digits) is '+' | '-' { digits += 1 }
+        if is_digit(byte_at(b, digits)) {
+            end = digits
+            while is_digit(byte_at(b, end)) { end += 1 }
+        }
+    }
+    end
+}
+
+@inline
+fn piece(tok: Tok, start: u64, end: u64) -> Token {
+    Token { start: start.to_u32(), end: end.to_u32(), body: start.to_u32(), tok }
+}
+
+/// Reads the piece that starts at `at`, which has to be before the end.
+fn next_token(text: str, at: u64) -> Token fails { Wrong } {
+    let b: [u8] = text
+    let c = b[at]
+    if c < 128 && !is_ascii_word(c) { return sign_at(b, text, at)? }
+    let word = word_end(b, text, at)
+    if word == at {
+        // Not ASCII, and no letter.
+        let end = space_end(b, text, at)
+        if end > at { return piece(.Space, at, end) }
+        fail .Unexpected { at: at.to_u32() }
+    }
+    // A sheet has an exclamation mark after its name, or a colon and another name.
+    if byte_at(b, word) is '!' | ':' {
+        if prefix_end(b, text, at, word) is .Some(end) { return after_prefix(b, text, at, end)? }
+    }
+    if reference_at(b, text, at, word) is .Some(found) { return piece(.Reference(found.reference), at, found.end) }
+    if is_digit(c) || (c == '.' && is_digit(byte_at(b, at + 1))) { return number_at(b, text, at) }
+    let next = byte_at(b, word)
+    if next == '(' { return piece(.Function, at, word + 1) }
+    if next == '[' { return table_at(b, at, word)? }
+    let name = text[at..word]
+    if name.len() == 4 && std.text.eq_ignore_ascii_case(name, "true") { return piece(.Bool(true), at, word) }
+    if name.len() == 5 && std.text.eq_ignore_ascii_case(name, "false") { return piece(.Bool(false), at, word) }
+    piece(.Name, at, word)
+}
+
+fn number_at(b: [u8], text: str, at: u64) -> Token {
+    let end = number_end(b, at)
+    if end - at <= 15 {
+        let n: u64 = 0
+        let i = at
+        while i < end && is_digit(b[i]) {
+            n = n * 10 + (b[i] - '0').to_u64()
+            i += 1
+        }
+        if i == end { return piece(.Number(n.to_f64()), at, end) }
+    }
+    piece(.Number(sheet_model.parse_float(text[at..end]) ?? 0.0), at, end)
+}
+
+fn table_at(b: [u8], at: u64, brackets: u64) -> Token fails { Wrong } {
+    let end = brackets_end(b, brackets) ?? fail .OpenBracket
+    Token { start: at.to_u32(), end: end.to_u32(), body: at.to_u32(), brackets: brackets.to_u32(), tok: .Table }
+}
+
+/// What a sheet name stands before. `body` is where it starts.
+fn after_prefix(b: [u8], text: str, at: u64, body: u64) -> Token fails { Wrong } {
+    if byte_at(b, body) == '#' {
+        if sheet_model.ErrorKind.at_start_of(text[body..text.len()]) is .Some(error) {
+            return piece(.Error(error), at, body + error.name().len())
+        }
+    }
+    let end = word_end(b, text, body)
+    let token = Token { start: at.to_u32(), end: end.to_u32(), body: body.to_u32(), tok: .Name }
+    if reference_at(b, text, body, end) is .Some(found) {
+        token.tok = .Reference(found.reference)
+        token.end = found.end.to_u32()
+        return token
+    }
+    if end == body || byte_at(b, end) == '(' { fail .NotAReference { start: at.to_u32(), end: end.to_u32() } }
+    token
+}
+
+/// The end of the spaces at `at`.
+fn space_end(b: [u8], text: str, start: u64) -> u64 {
+    let at = start
+    while at < b.len() {
+        if b[at] < 128 {
+            if b[at] != ' ' && (b[at] < 9 || b[at] > 13) { return at }
+            at += 1
+        } else {
+            let c = std.text.decode_char(text, at)
+            if !std.text.is_whitespace(std.text.Char(c.c)) { return at }
+            at += c.len
+        }
+    }
+    at
+}
+
+/// Reads a piece that starts with an ASCII character that is not part of words.
+fn sign_at(b: [u8], text: str, at: u64) -> Token fails { Wrong } {
+    let one = at + 1
+    let next = byte_at(b, one)
+    let operator: Operator = match b[at] {
+        ' ' | '\t' | '\n' | '\r' | 11 | 12 => return piece(.Space, at, space_end(b, text, at))
+        '"' => {
+            let end = quoted_end(b, at) ?? fail .OpenText
+            return piece(.Text, at, end)
+        }
+        '(' => return piece(.Open, at, one)
+        ')' => return piece(.Close, at, one)
+        ',' => return piece(.Comma, at, one)
+        ';' => return piece(.Semicolon, at, one)
+        '{' => return piece(.OpenBrace, at, one)
+        '}' => return piece(.CloseBrace, at, one)
+        '#' => {
+            if sheet_model.ErrorKind.at_start_of(text[at..text.len()]) is .Some(error) {
+                return piece(.Error(error), at, at + error.name().len())
+            }
+            .Hash
+        }
+        '<' => {
+            if next == '=' { return piece(.Operator(.LessOrEqual), at, at + 2) }
+            if next == '>' { return piece(.Operator(.NotEqual), at, at + 2) }
+            .Less
+        }
+        '>' => {
+            if next == '=' { return piece(.Operator(.GreaterOrEqual), at, at + 2) }
+            .Greater
+        }
+        '+' => .Add
+        '-' => .Subtract
+        '*' => .Multiply
+        '/' => .Divide
+        '^' => .Power
+        '&' => .Join
+        '=' => .Equal
+        '%' => .Percent
+        ':' => .Colon
+        '@' => .At
+        '\'' | '[' => {
+            if prefix_end(b, text, at, at) is .Some(end) { return after_prefix(b, text, at, end)? }
+            // Inside a table, its own columns are written without its name.
+            if b[at] == '[' { return table_at(b, at, at)? }
+            fail .Unexpected { at: at.to_u32() }
+        }
+        _ => fail .Unexpected { at: at.to_u32() }
+    }
+    piece(.Operator(operator), at, one)
+}

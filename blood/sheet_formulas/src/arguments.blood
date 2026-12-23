@@ -1,0 +1,140 @@
+/// How functions read what they are given.
+namespace sheet_formulas
+
+fn number_or(v: [sheet_model.Value], at: u64, default: f64) -> f64 fails { Stop } {
+    if at < v.len() { to_number(v[at])? } else { default }
+}
+
+/// A whole number, cut off toward zero.
+fn whole_at(v: [sheet_model.Value], at: u64, default: f64) -> i64 fails { Stop } {
+    let n = std.f64.trunc(number_or(v, at, default)?)
+    if n.abs() > 1e15 { fail .Error(.Num) }
+    sheet_model.to_i64_sat(n)
+}
+
+fn is_missing(args: [Operand], at: u64) -> bool { at >= args.len() || args[at] is .Missing }
+
+/// One number from an argument that can be left out.
+fn Calc.number_of(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand], at: u64, default: f64) -> f64 fails { Stop } {
+    if is_missing(args, at) { return default }
+    to_number(c.single(book, e, args[at])?)?
+}
+
+/// Visits the cells of an area that are stored, row by row.
+@inline
+fn Calc.visit<E>(mut c: Calc, book: sheet_model.Workbook, place: Place, see: |u32, sheet_model.Cell| -> () fails E) fails { Stop, E } {
+    let rows = c.open(book, place)?
+    for row in rows.range(place.area.top, place.area.bottom) {
+        let cells = rows.row(row).cells_in(place.area.left, place.area.right)
+        c.spend(cells.len() + 1)?
+        for i in 0..cells.len() { see(row.number, cells[i])? }
+    }
+}
+
+/// Visits the values of an operand. The flag is true for a value written right into the formula.
+fn Calc.visit_values<E>(mut c: Calc, book: sheet_model.Workbook, operand: Operand, see: |sheet_model.Value, bool| -> () fails E) fails { Stop, E } {
+    match operand {
+        .Value(value) => see(value, true)?
+        .Missing | .Held(_) => see(.Empty, true)?
+        .Array(array) => {
+            c.spend(array.data.len())?
+            for i in 0..array.data.len() { see(array.data[i], false)? }
+        }
+        .Area(place) => {
+            let rows = c.open(book, place)?
+            c.visit<Stop>(book, place) { _row, cell => see(rows.value(cell), false)? }?
+        }
+        .Union(places) => {
+            for place in places {
+                let rows = c.open(book, place)?
+                c.visit<Stop>(book, place) { _row, cell => see(rows.value(cell), false)? }?
+            }
+        }
+        .Lambda(_) => fail .Error(.Value)
+    }
+}
+
+/// Visits numbers as SUM does: text and logical values in cells do not count.
+fn Calc.visit_numbers(mut c: Calc, book: sheet_model.Workbook, args: [Operand], see: |f64| -> ()) fails { Stop } {
+    for i in 0..args.len() {
+        match args[i] {
+            .Value(value) => see(to_number(value)?)
+            .Missing | .Held(_) => see(0.0)
+            .Array(array) => {
+                c.spend(array.data.len())?
+                for at in 0..array.data.len() {
+                    if array.data[at] is .Number(n) { see(n) }
+                    if array.data[at] is .Error(error) { fail .Error(error) }
+                }
+            }
+            .Area(place) => c.visit<Stop>(book, place) { _row, cell =>
+                if cell.kind == .Number { see(cell.number() ?? 0.0) } else if cell.error() is .Some(error) { fail .Error(error) }
+            }?
+            .Union(places) => {
+                for place in places {
+                    c.visit<Stop>(book, place) { _row, cell =>
+                        if cell.kind == .Number { see(cell.number() ?? 0.0) } else if cell.error() is .Some(error) { fail .Error(error) }
+                    }?
+                }
+            }
+            .Lambda(_) => fail .Error(.Value)
+        }
+    }
+}
+
+fn Calc.collect_numbers(mut c: Calc, book: sheet_model.Workbook, args: [Operand]) -> Vec<f64> fails { Stop } {
+    let numbers: Vec<f64> = []
+    c.visit_numbers(book, args) { n => numbers.push(n) }?
+    numbers
+}
+
+/// Numbers that belong together.
+@derive(Copy)
+struct Pair { a: f64, b: f64 }
+
+/// Pairs of numbers from two operands of the same size, without those that are not both numbers.
+fn Calc.collect_pairs(mut c: Calc, book: sheet_model.Workbook, a: Operand, b: Operand) -> Vec<Pair> fails { Stop } {
+    let own_a = c.fetch(book, a)?
+    let own_b = c.fetch(book, b)?
+    let x = array_in(a, own_a)
+    let y = array_in(b, own_b)
+    if x.data.len() != y.data.len() { fail .Error(.Na) }
+    let pairs: Vec<Pair> = []
+    for i in 0..x.data.len() {
+        if x.data[i] is .Error(error) { fail .Error(error) }
+        if y.data[i] is .Error(error) { fail .Error(error) }
+        if x.data[i] is .Number(m) {
+            if y.data[i] is .Number(n) { pairs.push(Pair { a: m, b: n }) }
+        }
+    }
+    pairs
+}
+
+/// An operand that has to be an area.
+fn Calc.area_arg(mut c: Calc, operand: Operand) -> Place fails { Stop } {
+    match operand {
+        .Area(place) => place
+        .Value(value) => {
+            if value is .Error(error) { fail .Error(error) }
+            fail c.unsupported("a condition on something other than cells")
+        }
+        _ => fail c.unsupported("a condition on something other than cells")
+    }
+}
+
+/// An array whose values are made one by one.
+fn Calc.build(mut c: Calc, rows: u32, cols: u32, make: |u32, u32| -> sheet_model.Value) -> Operand fails { Stop } {
+    let cells = rows.to_u64() * cols.to_u64()
+    if cells > MAX_ARRAY_CELLS { fail .TooMuchWork }
+    if cells == 0 { fail .Error(.Calc) }
+    c.spend(cells)?
+    let data: Vec<sheet_model.Value> = Vec.with_capacity(cells)
+    for row in 0..rows {
+        for col in 0..cols { data.push(make(row, col)) }
+    }
+    of_array(Array { rows, cols, data })
+}
+
+/// A number as an operand.
+@inline
+fn numeric(n: f64) -> Operand { .Value(number(n)) }

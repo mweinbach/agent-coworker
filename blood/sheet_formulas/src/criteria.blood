@@ -1,0 +1,284 @@
+/// Conditions such as `">=10"` or `"a*"`, and which cells they pick.
+namespace sheet_formulas
+
+/// Not characters, so they are free for the signs with a meaning of their own.
+const ANY_TEXT: u32 = 0xFFFF_FFFF
+const ONE_CHARACTER: u32 = 0xFFFF_FFFE
+
+/// A text to compare others with, where `*` is any text, `?` is one character, and `~` takes the next one as it is. Large
+/// and small letters are the same.
+pub struct Pattern {
+    parts: Vec<u32> = []
+    has_wildcards: bool = false
+}
+
+pub fn Pattern.new(pattern: str) -> Pattern {
+    let p = Pattern {}
+    let small = lower(pattern)
+    let is_quoted = false
+    for c in small.chars() {
+        if is_quoted && (c == '*' || c == '?' || c == '~') {
+            // The sign that said so is already there as a character of its own.
+            p.parts[p.parts.len() - 1] = scalar_of(c)
+            is_quoted = false
+            continue
+        }
+        is_quoted = c == '~'
+        if c == '*' {
+            p.parts.push(ANY_TEXT)
+            p.has_wildcards = true
+        } else if c == '?' {
+            p.parts.push(ONE_CHARACTER)
+            p.has_wildcards = true
+        } else {
+            p.parts.push(scalar_of(c))
+        }
+    }
+    p
+}
+
+/// Whether all of a text is like the pattern.
+pub fn Pattern.matches(p: Pattern, text: str) -> bool {
+    if std.text.is_ascii(text) {
+        let b: [u8] = text
+        if !p.has_wildcards && b.len() != p.parts.len() { return false }
+        return match_length(p.parts, b.len(), true) { i => sheet_model.ascii_lower(b[i]).to_u32() }.is_some()
+    }
+    let chars = small_letters(text)
+    p.length(chars, true).is_some()
+}
+
+/// The characters of a text in small letters.
+fn small_letters(text: str) -> Vec<u32> {
+    let chars: Vec<u32> = []
+    for c in lower(text).chars() { chars.push(scalar_of(c)) }
+    chars
+}
+
+/// How many characters at the start are like the pattern, or all of them when `whole` is set.
+fn Pattern.length(p: Pattern, text: [u32], whole: bool) -> Option<u64> { match_length(p.parts, text.len(), whole) { i => text[i] } }
+
+@inline
+fn match_length(parts: [u32], len: u64, whole: bool, letter: |u64| -> u32) -> Option<u64> {
+    let t: u64 = 0
+    let p: u64 = 0
+    // Where the last `*` was, and what it stands for so far.
+    let any = std.u64.MAX
+    let from: u64 = 0
+    loop {
+        if p == parts.len() && (!whole || t == len) { return .Some(t) }
+        if p < parts.len() {
+            if parts[p] == ANY_TEXT {
+                any = p
+                from = t
+                p += 1
+                continue
+            }
+            if t < len && (parts[p] == ONE_CHARACTER || parts[p] == letter(t)) {
+                t += 1
+                p += 1
+                continue
+            }
+        }
+        if any == std.u64.MAX || from >= len { return .None }
+        from += 1
+        t = from
+        p = any + 1
+    }
+}
+
+/// The first place where a pattern is found in a text, from `start` on.
+fn Pattern.find(p: Pattern, text: [u32], start: u64) -> Option<u64> {
+    // Without wildcards at its start, what comes after the first `*` is looked for once: when it is not after the first place
+    // that fits, it is after none.
+    let head = p.parts.len()
+    for i in 0..p.parts.len() {
+        if p.parts[i] == ANY_TEXT {
+            head = i
+            break
+        }
+    }
+    let first = p.parts.view_of()[0..head]
+    for at in start..=text.len() {
+        let rest = text[at..text.len()]
+        if match_length(first, rest.len(), false, { i => rest[i] }).is_none() { continue }
+        return if head == p.parts.len() || p.length(rest, false).is_some() { .Some(at) } else { .None }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+enum Test {
+    Equal
+    /// An equals sign with nothing after it, which only finds cells without content.
+    Blank
+    NotEqual
+    Less
+    LessOrEqual
+    Greater
+    GreaterOrEqual
+}
+
+/// A condition as COUNTIF and the functions like it read it.
+pub struct Criteria {
+    op: Test
+    value: sheet_model.Value
+    /// For a value that is text.
+    pattern: Option<Pattern>
+}
+
+pub fn Criteria.new(value: sheet_model.Value) -> Criteria {
+    let .Text(text) = value else {
+        return Criteria { op: .Equal, value: if value.is_empty() { .Number(0.0) } else { value.clone() }, pattern: .None }
+    }
+    let op: Test = .Equal
+    let skipped: u64 = 1
+    if text.starts_with("<=") {
+        op = .LessOrEqual
+        skipped = 2
+    } else if text.starts_with(">=") {
+        op = .GreaterOrEqual
+        skipped = 2
+    } else if text.starts_with("<>") {
+        op = .NotEqual
+        skipped = 2
+    } else if text.starts_with("<") {
+        op = .Less
+    } else if text.starts_with(">") {
+        op = .Greater
+    } else if !text.starts_with("=") {
+        skipped = 0
+    }
+    let rest = text[skipped..text.len()].clone()
+    if op == .Equal && rest.is_empty() && !text.is_empty() { op = .Blank }
+    if text_to_number(rest) is .Some(n) { return Criteria { op, value: .Number(n), pattern: .None } }
+    if std.text.eq_ignore_ascii_case(rest, "true") { return Criteria { op, value: .Bool(true), pattern: .None } }
+    if std.text.eq_ignore_ascii_case(rest, "false") { return Criteria { op, value: .Bool(false), pattern: .None } }
+    if sheet_model.ErrorKind.parse(rest) is .Some(error) { return Criteria { op, value: .Error(error), pattern: .None } }
+    Criteria { op, value: sheet_model.Value.text(rest), pattern: .Some(Pattern.new(rest)) }
+}
+
+/// Whether it looks for text, and not for a number, a logical value or an error.
+pub fn Criteria.is_text(c: Criteria) -> bool { c.pattern.is_some() }
+
+fn Criteria.equals(c: Criteria, value: sheet_model.Value) -> bool {
+    match value {
+        .Number(n) => if c.value is .Number(wanted) { compare_numbers(wanted, n) is .Equal } else { false }
+        .Bool(b) => if c.value is .Bool(wanted) { wanted == b } else { false }
+        .Error(error) => if c.value is .Error(wanted) { wanted == error } else { false }
+        .Empty => if c.value is .Text(wanted) { wanted.is_empty() } else { false }
+        .Text(text) => {
+            if c.pattern is .Some(pattern) { return pattern.matches(text) }
+            if c.value is .Number(wanted) {
+                if text_to_number(text) is .Some(n) { return n == wanted }
+            }
+            false
+        }
+    }
+}
+
+pub fn Criteria.matches(c: Criteria, value: sheet_model.Value) -> bool {
+    match c.op {
+        .Equal => c.equals(value)
+        .Blank => value.is_empty()
+        .NotEqual => !c.equals(value)
+        _ => same_kind(c.value, value) && c.is_in_order(compare(value, c.value))
+    }
+}
+
+fn Criteria.is_in_order(c: Criteria, order: Ordering) -> bool {
+    match c.op {
+        .Less => order is .Less
+        .LessOrEqual => !(order is .Greater)
+        .Greater => order is .Greater
+        _ => !(order is .Less)
+    }
+}
+
+/// As `matches`, without making a value of a number.
+@inline
+fn Criteria.matches_cell(c: Criteria, rows: sheet_model.Rows, cell: sheet_model.Cell) -> bool {
+    let .Some(n) = cell.number() else { return c.matches(rows.value(cell)) }
+    let .Number(wanted) = c.value else { return c.op == .NotEqual }
+    match c.op {
+        .Equal => compare_numbers(n, wanted) is .Equal
+        .NotEqual => !(compare_numbers(n, wanted) is .Equal)
+        .Blank => false
+        _ => c.is_in_order(compare_numbers(n, wanted))
+    }
+}
+
+/// A condition on an area.
+struct Condition { place: Place, criteria: Criteria }
+
+/// A position in an area, from its first cell.
+@derive(Copy)
+struct Spot { row: u32, col: u32 }
+
+/// Visits the positions where every condition holds, among those that can have something in `values`. Gives the number of
+/// further ones in the empty space behind the last cell that is stored.
+fn Calc.matching<E>(
+    mut c: Calc
+    book: sheet_model.Workbook
+    tests: [Condition]
+    values: Option<Place>
+    see: |mut Calc, Spot| -> () fails E
+) -> u64 fails { Stop, E } {
+    let first = tests[0].place.area
+    for i in 1..tests.len() {
+        let own = tests[i].place.area
+        if own.rows() != first.rows() || own.cols() != first.cols() { fail .Error(.Value) }
+    }
+    // Without a condition that needs content, empty cells can match as well.
+    let lead = tests.len()
+    for i in 0..tests.len() {
+        if !tests[i].criteria.matches(.Empty) {
+            lead = i
+            break
+        }
+    }
+    if lead < tests.len() {
+        let place = tests[lead].place
+        let rows = c.open(book, place)?
+        for row in rows.range(place.area.top, place.area.bottom) {
+            let cells = rows.row(row).cells_in(place.area.left, place.area.right)
+            c.spend(cells.len() + 1)?
+            for i in 0..cells.len() {
+                if !tests[lead].criteria.matches_cell(rows, cells[i]) { continue }
+                let spot = Spot { row: row.number - place.area.top, col: cells[i].column() - place.area.left }
+                if tests.len() == 1 || c.holds(book, tests, lead, spot)? { see(mut c, spot)? }
+            }
+        }
+        return 0
+    }
+    let rows: u32 = 0
+    let cols: u32 = 0
+    for i in 0..=tests.len() {
+        let place = if i < tests.len() { tests[i].place } else { values ?? break }
+        if place.sheet.to_u64() >= book.sheets.len() { continue }
+        let stored = book.sheets[place.sheet.to_u64()].rows.stored_area() ?? continue
+        let used = stored.intersect(place.area) ?? continue
+        rows = std.num.max(rows, used.bottom - place.area.top + 1)
+        cols = std.num.max(cols, used.right - place.area.left + 1)
+    }
+    let seen = rows.to_u64() * cols.to_u64()
+    c.spend(seen)?
+    for row in 0..rows {
+        for col in 0..cols {
+            let spot = Spot { row, col }
+            if c.holds(book, tests, lead, spot)? { see(mut c, spot)? }
+        }
+    }
+    first.cells().saturating_sub(seen)
+}
+
+/// Whether the conditions hold at a position, except for one that was looked at before.
+fn Calc.holds(mut c: Calc, book: sheet_model.Workbook, tests: [Condition], but: u64, spot: Spot) -> bool fails { Stop } {
+    for i in 0..tests.len() {
+        if i == but { continue }
+        let place = tests[i].place
+        let value = c.cell(book, place.sheet, place.area.top + spot.row, place.area.left + spot.col)?
+        if !tests[i].criteria.matches(value) { return false }
+    }
+    true
+}

@@ -1,0 +1,268 @@
+/// Following what happens to a table in the formulas that use it: other names, columns that are taken out, and a table that
+/// becomes plain cells again.
+namespace sheet_formulas
+
+/// The cells that a part of a table stands for in the cell at `key`.
+pub fn table_cells(book: sheet_model.Workbook, key: Key, table: str, columns: str) -> Option<Place> {
+    let place = try table_place(book, key, table, columns)
+    place.ok()
+}
+
+/// Follows a table to its new name.
+pub fn rename_table_into(mut out: str, formula: str, old: str, new: str) -> bool {
+    each_token_into(mut out, formula) {
+        mut out, token => {
+            let is_it = token.tok is .Table && same_name(token.name(formula), old)
+            if is_it {
+                out.push(new)
+                out.push(token.columns(formula))
+            }
+            is_it
+        }
+    }
+}
+
+/// Follows a table to its new name.
+pub fn rename_table(formula: str, old: str, new: str) -> str {
+    let out = ""
+    let is_changed = rename_table_into(mut out, formula, old, new)
+    changed_or_same(move out, is_changed, formula)
+}
+
+/// A column that got another name.
+@derive(Eq, Show)
+pub struct ColumnRename { pub old: str, pub new: str }
+
+/// Follows columns of a table to their new names. `own` says whether the formula is inside the table, where its name can be
+/// left out.
+pub fn rename_columns_into(mut out: str, formula: str, table: str, own: bool, renamed: [ColumnRename]) -> bool {
+    let columns = ""
+    each_token_into(mut out, formula) {
+        mut out, token => {
+            let is_changed = false
+            if token.tok is .Table {
+                let name = token.name(formula)
+                if same_name(name, table) || (name.is_empty() && own) {
+                    columns.clear()
+                    is_changed = put_renamed_columns(mut columns, token.columns(formula), renamed)
+                    if is_changed {
+                        out.push(name)
+                        out.push(columns)
+                    }
+                }
+            }
+            is_changed
+        }
+    }
+}
+
+/// Follows columns of a table to their new names.
+pub fn rename_columns(formula: str, table: str, own: bool, renamed: [ColumnRename]) -> str {
+    let out = ""
+    let is_changed = rename_columns_into(mut out, formula, table, own, renamed)
+    changed_or_same(move out, is_changed, formula)
+}
+
+/// Writes what follows the name of a table, with the new names of columns, and says whether there were any.
+fn put_renamed_columns(mut out: str, columns: str, renamed: [ColumnRename]) -> bool {
+    let is_changed = false
+    let (at, from) = (0u64, 0u64)
+    while at < columns.len() {
+        let c = columns.byte(at)
+        if c == '\'' {
+            at += 1
+            if at < columns.len() { at += std.text.decode_char(columns, at).len }
+            continue
+        }
+        at += 1
+        if c != '[' && c != ']' { continue }
+        let part = columns[from..at - 1]
+        from = at
+        if c == ']' && put_new_column(mut out, part, renamed) { is_changed = true } else { out.push(part) }
+        out.push(columns[at - 1..at])
+    }
+    out.push(columns[from..columns.len()])
+    is_changed
+}
+
+/// Writes the new name in place of the part in front of a closing bracket.
+fn put_new_column(mut out: str, part: str, renamed: [ColumnRename]) -> bool {
+    let is_row = part.starts_with("@")
+    let column = if is_row { part[1..part.len()] } else { part[0..part.len()] }
+    if column.starts_with("#") { return false }
+    let plain = unescape_column(column)
+    for r in renamed {
+        if !same_name(r.old, plain) { continue }
+        let new = escape_column(r.new)
+        if is_row { out.push("@") }
+        let has_brackets = is_row && !is_simple_column(new)
+        if has_brackets { out.push("[") }
+        out.push(new)
+        if has_brackets { out.push("]") }
+        return true
+    }
+    false
+}
+
+/// Whether the name of a column needs no brackets of its own after an at sign.
+fn is_simple_column(name: str) -> bool {
+    for c in name.chars() {
+        if c != '_' && !std.text.is_alphanumeric(std.text.Char(c)) { return false }
+    }
+    true
+}
+
+fn unescape_column(name: str) -> str {
+    let out = ""
+    let (at, from) = (0u64, 0u64)
+    while at < name.len() {
+        if name.byte(at) != '\'' {
+            at += 1
+            continue
+        }
+        out.push(name[from..at])
+        from = at + 1
+        at += 1
+        if at < name.len() { at += std.text.decode_char(name, at).len }
+    }
+    out.push(name[from..name.len()])
+    out
+}
+
+/// The name of a column as it is written between brackets.
+pub fn escape_column(name: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..name.len() {
+        if name.byte(i) is '[' | ']' | '#' | '\'' {
+            out.push(name[from..i])
+            out.push("'")
+            from = i
+        }
+    }
+    out.push(name[from..name.len()])
+    out
+}
+
+/// Leaves out the name of the table a formula is in where Excel does: `[@Price]`.
+pub fn inside_table_into(mut out: str, formula: str, table: str) -> bool {
+    each_token_into(mut out, formula) {
+        mut out, token => {
+            let is_it = token.tok is .Table && token.columns(formula).starts_with("[@") && same_name(token.name(formula), table)
+            if is_it { out.push(token.columns(formula)) }
+            is_it
+        }
+    }
+}
+
+/// Leaves out the name of the table a formula is in where Excel does: `[@Price]`.
+pub fn inside_table(formula: str, table: str) -> str {
+    let out = ""
+    let is_changed = inside_table_into(mut out, formula, table)
+    changed_or_same(move out, is_changed, formula)
+}
+
+/// Replaces the parts of a table by what `place` says they are. What it does not know stays.
+pub fn plain_table(formula: str, table: str, place: |str| -> Option<str>) -> str {
+    let out = ""
+    let is_changed = each_token_into(mut out, formula) {
+        mut out, token => {
+            let new: Option<str> = .None
+            if token.tok is .Table && same_name(token.name(formula), table) { new = place(copied(token.columns(formula))) }
+            // The name alone is all of its data.
+            if token.tok is .Name && token.body == token.start && same_name(token.name(formula), table) { new = place("[]") }
+            if new is .Some(text) { out.push(text) }
+            new.is_some()
+        }
+    }
+    changed_or_same(move out, is_changed, formula)
+}
+
+/// Marks what a formula takes from a column that is gone as lost.
+pub fn lose_column_into(mut out: str, formula: str, table: str, column: str) -> bool {
+    each_token_into(mut out, formula) {
+        mut out, token => {
+            let is_it = token.tok is .Table && same_name(token.name(formula), table) && names_column(token.columns(formula), column)
+            if is_it { out.push(LOST) }
+            is_it
+        }
+    }
+}
+
+/// Marks what a formula takes from a column that is gone as lost.
+pub fn lose_column(formula: str, table: str, column: str) -> str {
+    let out = ""
+    let is_changed = lose_column_into(mut out, formula, table, column)
+    changed_or_same(move out, is_changed, formula)
+}
+
+fn names_column(columns: str, column: str) -> bool {
+    let (at, from) = (0u64, 0u64)
+    while at < columns.len() {
+        let c = columns.byte(at)
+        if c == '\'' {
+            at += 1
+            if at < columns.len() { at += std.text.decode_char(columns, at).len }
+            continue
+        }
+        if c == '[' { from = at + 1 }
+        if c == ']' {
+            let part = unescape_column(columns[from..at])
+            let start: u64 = 0
+            while start < part.len() && part.byte(start) == '@' { start += 1 }
+            if same_name(sheet_model.trim(part[start..part.len()]), column) { return true }
+        }
+        at += 1
+    }
+    false
+}
+
+/// A column of a table that is about to go.
+pub struct LostColumn {
+    pub sheet: str
+    pub first_row: u32
+    pub last_row: u32
+    pub col: u32
+}
+
+/// Makes areas over a column that is about to go one column narrower. `own_sheet` says whether references without a sheet
+/// are to its sheet.
+pub fn narrow_into(mut out: str, formula: str, own_sheet: bool, lost: LostColumn) -> bool {
+    each_token_into(mut out, formula) {
+        mut out, token => {
+            let is_changed = false
+            if token.tok is .Reference(reference) {
+                let is_here = if token.body == token.start { own_sheet } else { token.is_on(formula, lost.sheet) }
+                if is_here && lost.narrowed(reference) is .Some(new) {
+                    put_reference(mut out, formula, token, .Some(new))
+                    is_changed = true
+                }
+            }
+            is_changed
+        }
+    }
+}
+
+/// Makes areas over a column that is about to go one column narrower.
+pub fn narrow(formula: str, own_sheet: bool, lost: LostColumn) -> str {
+    let out = ""
+    let is_changed = narrow_into(mut out, formula, own_sheet, lost)
+    changed_or_same(move out, is_changed, formula)
+}
+
+fn LostColumn.narrowed(lost: LostColumn, r: Reference) -> Option<Reference> {
+    let area = r.area()
+    if area.top < lost.first_row || area.bottom > lost.last_row || area.left == area.right { return .None }
+    if lost.col < area.left || lost.col > area.right { return .None }
+    // The far side comes closer, or the near side when that is the column that goes.
+    let is_near = area.left == lost.col
+    let old = if is_near { area.left } else { area.right }
+    let to = if is_near { old + 1 } else { old - 1 }
+    let new = r
+    new.first.col = replaced(r.first.col, old, to)
+    if r.last is .Some(last) {
+        last.col = replaced(last.col, old, to)
+        new.last = .Some(last)
+    }
+    .Some(new)
+}

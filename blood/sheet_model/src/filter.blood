@@ -1,0 +1,195 @@
+/// What the columns of a filter show.
+namespace sheet_model
+
+/// Values that a new filter may list, as many as Excel shows.
+pub const MAX_FILTER_VALUES: u64 = 10_000
+
+/// Which cells of a column a filter shows.
+@derive(Eq, Show)
+pub enum Rule {
+    /// The values as the cells show them, and dates such as 2024, 2024-05, or 2024-05-17 9:30, which stand for all in that
+    /// time.
+    Values { values: Vec<str>, dates: Vec<Vec<u32>>, has_blanks: bool }
+    /// One or two conditions such as `>=10` or `North*`, and whether one of them is enough.
+    Conditions { conditions: Vec<str>, is_any: bool }
+    Top { count: u32, is_top: bool, is_percent: bool }
+    /// None is for cells without a fill.
+    Fill(Option<drawing.Color>)
+    /// None is for text in the usual color.
+    FontColor(Option<drawing.Color>)
+    Period(Period)
+    Average { is_above: bool }
+    /// Something that is not understood. It stays in the file, and shows all rows.
+    Other
+}
+
+/// Reads a date that may end early, such as 2024-05.
+pub fn read_filter_date(text: str) -> Option<Vec<u32>> {
+    let limits: [u32; 6] = [9999, 12, 31, 23, 59, 59]
+    let parts: Vec<u32> = []
+    let raw = text.trim()
+    let start: u64 = 0
+    for i in 0..=raw.len() {
+        let is_end = i == raw.len()
+        if !is_end {
+            let b = raw.byte(i)
+            if b != '-' && b != ' ' && b != 'T' && b != ':' { continue }
+        }
+        if i > start {
+            if parts.len() == 6 { return .None }
+            let part = raw[start..i]
+            if part.starts_with("+") { part = part[1..part.len()] }
+            let n = std.num.parse_u32(part) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+            if n > limits[parts.len()] { return .None }
+            parts.push(n)
+        }
+        start = i + 1
+    }
+    if parts.is_empty() || parts[0] < 1900 { return .None }
+    .Some(parts)
+}
+
+/// A span of time that moves with today, or a part of every year.
+@derive(Copy, Eq, Show)
+pub enum Period {
+    Yesterday
+    Today
+    Tomorrow
+    LastWeek
+    ThisWeek
+    NextWeek
+    LastMonth
+    ThisMonth
+    NextMonth
+    LastQuarter
+    ThisQuarter
+    NextQuarter
+    LastYear
+    ThisYear
+    NextYear
+    YearToDate
+    /// A quarter of any year, from 1 to 4.
+    Quarter(u8)
+    /// A month of any year, from 1 to 12.
+    Month(u8)
+}
+
+struct PeriodName { period: Period, file: str, op: str, words: str }
+
+/// All of them with the name in the file, the name in operations, and the name for people.
+const PERIODS: [PeriodName; 32] = [
+    PeriodName { period: .Yesterday, file: "yesterday", op: "yesterday", words: "yesterday" },
+    PeriodName { period: .Today, file: "today", op: "today", words: "today" },
+    PeriodName { period: .Tomorrow, file: "tomorrow", op: "tomorrow", words: "tomorrow" },
+    PeriodName { period: .LastWeek, file: "lastWeek", op: "last_week", words: "last week" },
+    PeriodName { period: .ThisWeek, file: "thisWeek", op: "this_week", words: "this week" },
+    PeriodName { period: .NextWeek, file: "nextWeek", op: "next_week", words: "next week" },
+    PeriodName { period: .LastMonth, file: "lastMonth", op: "last_month", words: "last month" },
+    PeriodName { period: .ThisMonth, file: "thisMonth", op: "this_month", words: "this month" },
+    PeriodName { period: .NextMonth, file: "nextMonth", op: "next_month", words: "next month" },
+    PeriodName { period: .LastQuarter, file: "lastQuarter", op: "last_quarter", words: "last quarter" },
+    PeriodName { period: .ThisQuarter, file: "thisQuarter", op: "this_quarter", words: "this quarter" },
+    PeriodName { period: .NextQuarter, file: "nextQuarter", op: "next_quarter", words: "next quarter" },
+    PeriodName { period: .LastYear, file: "lastYear", op: "last_year", words: "last year" },
+    PeriodName { period: .ThisYear, file: "thisYear", op: "this_year", words: "this year" },
+    PeriodName { period: .NextYear, file: "nextYear", op: "next_year", words: "next year" },
+    PeriodName { period: .YearToDate, file: "yearToDate", op: "year_to_date", words: "this year until today" },
+    PeriodName { period: .Quarter(1), file: "Q1", op: "quarter_1", words: "the first quarter" },
+    PeriodName { period: .Quarter(2), file: "Q2", op: "quarter_2", words: "the second quarter" },
+    PeriodName { period: .Quarter(3), file: "Q3", op: "quarter_3", words: "the third quarter" },
+    PeriodName { period: .Quarter(4), file: "Q4", op: "quarter_4", words: "the fourth quarter" },
+    PeriodName { period: .Month(1), file: "M1", op: "january", words: "January" },
+    PeriodName { period: .Month(2), file: "M2", op: "february", words: "February" },
+    PeriodName { period: .Month(3), file: "M3", op: "march", words: "March" },
+    PeriodName { period: .Month(4), file: "M4", op: "april", words: "April" },
+    PeriodName { period: .Month(5), file: "M5", op: "may", words: "May" },
+    PeriodName { period: .Month(6), file: "M6", op: "june", words: "June" },
+    PeriodName { period: .Month(7), file: "M7", op: "july", words: "July" },
+    PeriodName { period: .Month(8), file: "M8", op: "august", words: "August" },
+    PeriodName { period: .Month(9), file: "M9", op: "september", words: "September" },
+    PeriodName { period: .Month(10), file: "M10", op: "october", words: "October" },
+    PeriodName { period: .Month(11), file: "M11", op: "november", words: "November" },
+    PeriodName { period: .Month(12), file: "M12", op: "december", words: "December" },
+]
+
+/// How many periods there are, for [[Period.at]].
+pub const PERIOD_COUNT: u64 = 32
+
+pub fn Period.at(index: u64) -> Period { PERIODS[index].period }
+
+fn Period.place(p: Period) -> u64 {
+    for i in 0..PERIODS.len() {
+        if PERIODS[i].period == p { return i }
+    }
+    1
+}
+
+/// The name in a file, such as `lastWeek` or `M5`.
+pub fn Period.file_name(p: Period) -> str { PERIODS[p.place()].file }
+
+/// The name in operations, such as `last_week` or `may`.
+pub fn Period.op_name(p: Period) -> str { PERIODS[p.place()].op }
+
+/// The name for people, such as `the first quarter`.
+pub fn Period.words(p: Period) -> str { PERIODS[p.place()].words }
+
+pub fn Period.from_file(name: str) -> Option<Period> {
+    for p in PERIODS {
+        if p.file == name { return .Some(p.period) }
+    }
+    .None
+}
+
+pub fn Period.from_op(name: str) -> Option<Period> {
+    for p in PERIODS {
+        if p.op == name { return .Some(p.period) }
+    }
+    .None
+}
+
+/// The first day, and the day after the last one. None for parts of every year.
+pub fn Period.days(p: Period, now: f64, date1904: bool) -> Option<(f64, f64)> {
+    let today = now.floor()
+    let .Some(parts) = date_parts(today, date1904, 0) else { return .None }
+    let sunday = today - parts.weekday.to_f64()
+    let (size, by): (i64, i64) = match p {
+        .Yesterday => return .Some((today - 1.0, today))
+        .Today => return .Some((today, today + 1.0))
+        .Tomorrow => return .Some((today + 1.0, today + 2.0))
+        .LastWeek => return .Some((sunday - 7.0, sunday))
+        .ThisWeek => return .Some((sunday, sunday + 7.0))
+        .NextWeek => return .Some((sunday + 7.0, sunday + 14.0))
+        .LastMonth => (1, -1)
+        .ThisMonth => (1, 0)
+        .NextMonth => (1, 1)
+        .LastQuarter => (3, -1)
+        .ThisQuarter => (3, 0)
+        .NextQuarter => (3, 1)
+        .LastYear => (12, -1)
+        .ThisYear | .YearToDate => (12, 0)
+        .NextYear => (12, 1)
+        .Quarter(_) | .Month(_) => return .None
+    }
+    // Counts months from the year 0, so that neighbors are one apart.
+    let month = parts.year * 12 + parts.month.to_i64() - 1
+    let first = (month.div_floor(size) + by) * size
+    let end = if p is .YearToDate { today + 1.0 } else { month_start(first + size, date1904) }
+    .Some((month_start(first, date1904), end))
+}
+
+fn month_start(month: i64, date1904: bool) -> f64 {
+    serial_from_date(month.div_floor(12), month.rem_floor(12).to_u32() + 1, 1, date1904)
+}
+
+pub fn Period.contains(p: Period, serial: f64, now: f64, date1904: bool) -> bool {
+    if p is .Quarter(_) || p is .Month(_) {
+        let .Some(parts) = date_parts(serial, date1904, 0) else { return false }
+        return match p {
+            .Quarter(n) => (parts.month - 1) / 3 + 1 == n.to_u32()
+            .Month(n) => parts.month == n.to_u32()
+            _ => false
+        }
+    }
+    let .Some((first, end)) = p.days(now, date1904) else { return false }
+    serial >= first && serial < end
+}

@@ -1,0 +1,331 @@
+/// The way files write formulas: with prefixes before functions that came after Excel 2007, and with functions and names for
+/// `A1#`, `@A1:A3` and `[@Price]`.
+namespace sheet_formulas
+
+const THIS_ROW: str = "[#This Row]"
+
+/// The pieces of a formula, and where its parentheses end.
+struct Pieces {
+    tokens: Vec<Token>
+    /// What each token is written as.
+    texts: Vec<str>
+    /// For each opening parenthesis or brace the place after its end, else zero.
+    ends: Vec<u64>
+}
+
+fn Pieces.read(formula: str) -> Option<Pieces> {
+    let tokens = tokenize(formula) catch { Error { .. } => return .None }
+    let texts: Vec<str> = Vec.with_capacity(tokens.len())
+    let ends: Vec<u64> = Vec.filled(tokens.len(), 0)
+    let open: Vec<u64> = []
+    for i in 0..tokens.len() {
+        texts.push(copied(tokens[i].raw(formula)))
+        match tokens[i].tok {
+            .Open | .OpenBrace | .Function => open.push(i)
+            .Close | .CloseBrace => {
+                let start = open.pop() catch { NotFound { .. } => return .None }
+                ends[start] = i + 1
+            }
+            _ => {}
+        }
+    }
+    if open.is_empty() { .Some(Pieces { tokens, texts, ends }) } else { .None }
+}
+
+fn Pieces.is_at(p: Pieces, at: u64, tok: Tok) -> bool { at < p.tokens.len() && p.tokens[at].tok == tok }
+
+fn Pieces.after_space(p: Pieces, at: u64) -> u64 { if p.is_at(at, .Space) { at + 1 } else { at } }
+
+/// The end of a value: a reference, a name, a call, or something in parentheses.
+fn Pieces.value_end(p: Pieces, start: u64) -> Option<u64> {
+    if start >= p.tokens.len() { return .None }
+    let end = match p.tokens[start].tok {
+        .Open | .OpenBrace | .Function => p.ends[start]
+        .Space | .Operator(_) | .Close | .CloseBrace | .Comma | .Semicolon => return .None
+        _ => start + 1
+    }
+    while end < p.tokens.len() {
+        if p.tokens[end].tok == .Operator(.Hash) {
+            end += 1
+        } else if end > 0 && p.tokens[end].tok == .Open && p.tokens[end - 1].tok == .Close {
+            end = p.ends[end]
+        } else {
+            break
+        }
+    }
+    if end > start { .Some(end) } else { .None }
+}
+
+/// The first place from `start` on that is no sign and no space before one.
+fn Pieces.after_signs(p: Pieces, start: u64) -> u64 {
+    let at = p.after_space(start)
+    while at < p.tokens.len() && p.tokens[at].tok is .Operator(.At) | .Operator(.Add) | .Operator(.Subtract) { at = p.after_space(at + 1) }
+    at
+}
+
+/// The end of what an at sign belongs to, which can be a range or an overlap of ranges. `at` is after all signs.
+fn Pieces.operand_end(p: Pieces, at: u64) -> Option<u64> {
+    let end = p.value_end(at) ?? return .None
+    loop {
+        let next = p.after_space(end)
+        if next >= p.tokens.len() { return .Some(end) }
+        let tok = p.tokens[next].tok
+        if tok == .Operator(.Colon) {
+            end = p.value_end(p.after_space(next + 1)) ?? return .None
+        } else if next > end && p.tokens[next].has_name() {
+            end = p.value_end(next) ?? return .None
+        } else {
+            return .Some(end)
+        }
+    }
+}
+
+fn Token.is_function(t: Token, formula: str, name: str) -> bool {
+    t.tok == .Function && std.text.eq_ignore_ascii_case(t.name(formula), name)
+}
+
+/// Whether anything in a formula is written in another way in files.
+fn differs_in_files(formula: str) -> bool {
+    has_token(formula) {
+        token => match token.tok {
+            .Table | .Operator(.At) | .Operator(.Hash) => true
+            .Function => prefix_of(token.name(formula)).is_some()
+            _ => false
+        }
+    }
+}
+
+/// Writes a formula the way files have it. `table` is the one the formula is in, whose name people can leave out.
+pub fn to_file_into(mut out: str, formula: str, table: Option<str>) -> bool {
+    out.clear()
+    if !differs_in_files(formula) { return false }
+    let pieces = Pieces.read(formula) ?? return false
+    let count = pieces.tokens.len()
+    let variables = variables_of(formula, pieces.tokens)
+    let before: Vec<u32> = Vec.filled(count, 0)
+    let after: Vec<u32> = Vec.filled(count, 0)
+    // Where the value that a number sign can follow begins.
+    let starts: Vec<u64> = []
+    let start: u64 = 0
+    // What the last at sign belongs to starts here. The signs in between belong to the same.
+    let operand: u64 = 0
+    let operand_end: Option<u64> = .None
+    for i in 0..count {
+        let token = pieces.tokens[i]
+        match token.tok {
+            .Function => starts.push(i)
+            .Open => starts.push(if i > 0 && pieces.tokens[i - 1].tok == .Close { start } else { i })
+            .Close => { start = starts.pop() catch { NotFound { .. } => 0 } }
+            .Operator(.Hash) => {}
+            _ => { start = i }
+        }
+        match token.tok {
+            .Function => {
+                if prefix_of(token.name(formula)) is .Some(prefix) {
+                    pieces.texts[i].clear()
+                    pieces.texts[i].push(prefix)
+                    pieces.texts[i].push(token.raw(formula))
+                }
+            }
+            .Name => {
+                if token.body == token.start && has_name_like(variables, token.name(formula)) {
+                    pieces.texts[i].clear()
+                    pieces.texts[i].push("_xlpm.")
+                    pieces.texts[i].push(token.name(formula))
+                }
+            }
+            .Table => {
+                let name = token.name(formula)
+                pieces.texts[i].clear()
+                if name.is_empty() { pieces.texts[i].push(table ?? "") } else { pieces.texts[i].push(name) }
+                pieces.texts[i].push(columns_to_file(token.columns(formula)))
+            }
+            .Operator(.Hash) => {
+                if i == 0 { continue }
+                pieces.texts[i].clear()
+                // The parentheses of a value become those of the function.
+                if pieces.tokens[start].tok != .Open || pieces.ends[start] != i { pieces.texts[i].push(")") }
+                before[start] += 1
+            }
+            .Operator(.At) => {
+                if i >= operand {
+                    operand = pieces.after_signs(i + 1)
+                    operand_end = pieces.operand_end(operand)
+                }
+                let end = operand_end ?? continue
+                pieces.texts[i].clear()
+                pieces.texts[i].push("_xlfn.SINGLE")
+                if !pieces.is_at(i + 1, .Open) || pieces.ends[i + 1] != end {
+                    pieces.texts[i].push("(")
+                    after[end - 1] += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in 0..count {
+        for n in 0..before[i] {
+            out.push("_xlfn.ANCHORARRAY")
+            // The innermost call takes over the parentheses of its value.
+            if n + 1 < before[i] || pieces.tokens[i].tok != .Open { out.push("(") }
+        }
+        out.push(pieces.texts[i])
+        for _ in 0..after[i] { out.push(")") }
+    }
+    true
+}
+
+/// Writes a formula the way files have it. `table` is the one the formula is in, whose name people can leave out.
+pub fn to_file(formula: str, table: Option<str>) -> str {
+    let out = ""
+    let is_changed = to_file_into(mut out, formula, table)
+    changed_or_same(move out, is_changed, formula)
+}
+
+fn has_name_like(names: [str], name: str) -> bool {
+    for n in names {
+        if std.text.eq_ignore_ascii_case(n, name) { return true }
+    }
+    false
+}
+
+/// Turns `[@Price]` into `[[#This Row],[Price]]`.
+fn columns_to_file(columns: str) -> str {
+    if !columns.starts_with("[@") { return copied(columns) }
+    let inner = copied(sheet_model.trim(columns[2..columns.len() - 1]))
+    if inner.is_empty() { return THIS_ROW.clone() }
+    if inner.starts_with("[") { "[$THIS_ROW,$inner]" } else { "[$THIS_ROW,[$inner]]" }
+}
+
+/// Turns `[[#This Row],[Price]]` into `[@Price]`.
+fn columns_from_file(columns: str) -> Option<str> {
+    if columns == THIS_ROW { return .Some("[@]") }
+    let start = THIS_ROW.len() + 2
+    if columns.len() < start + 3 || !columns.starts_with("[$THIS_ROW,[") { return .None }
+    let list = columns[start..columns.len() - 1]
+    if !list.ends_with("]") { return .None }
+    let is_one = brackets_end(list, 0) == .Some(list.len())
+    let name = list[1..list.len() - 1]
+    .Some(if is_one && is_simple_column(name) { "[@$name]" } else { "[@$list]" })
+}
+
+/// Who a comma belongs to.
+@derive(Copy, Eq)
+enum Owner { Let, Lambda, Other }
+
+@derive(Copy)
+struct Call { owner: Owner, commas: u64 = 0 }
+
+/// The names LET and LAMBDA define: the ones right before a comma in their own argument list.
+fn variables_of(formula: str, tokens: [Token]) -> Vec<str> {
+    let variables: Vec<str> = []
+    let calls: Vec<Call> = []
+    for i in 0..tokens.len() {
+        match tokens[i].tok {
+            .Function => {
+                let owner: Owner = if tokens[i].is_function(formula, "LET") { .Let } else if tokens[i].is_function(formula, "LAMBDA") { .Lambda } else { .Other }
+                calls.push(Call { owner })
+            }
+            .Open => calls.push(Call { owner: .Other })
+            .Close => { if !calls.is_empty() { calls.truncate(calls.len() - 1) } }
+            .Comma => { if !calls.is_empty() { calls[calls.len() - 1].commas += 1 } }
+            .Name => {
+                if tokens[i].body != tokens[i].start || calls.is_empty() { continue }
+                let next = if i + 1 < tokens.len() && tokens[i + 1].tok == .Space { i + 2 } else { i + 1 }
+                if next >= tokens.len() || tokens[next].tok != .Comma { continue }
+                let call = calls[calls.len() - 1]
+                if call.owner == .Lambda || (call.owner == .Let && call.commas % 2 == 0) { variables.push(copied(tokens[i].name(formula))) }
+            }
+            _ => {}
+        }
+    }
+    variables
+}
+
+/// Shows a formula from a file the way Excel does, the reverse of [[to_file_into]]. Forms that would not come back the same
+/// stay as they are.
+pub fn from_file_into(mut out: str, formula: str) -> bool {
+    out.clear()
+    if !formula.contains("_xl") && !formula.contains(THIS_ROW) { return false }
+    if shown_form(formula) is .Some(shown) {
+        let is_same = to_file(shown, .None) == formula
+        let read = try check(shown)
+        if is_same && read is .Ok(_) {
+            out.push(shown)
+            return true
+        }
+    }
+    each_token_into(mut out, formula) {
+        mut out, token => {
+            let start: Option<u64> = .None
+            if token.tok == .Function { start = known_function(token.raw(formula)) }
+            if token.tok == .Name && token.body == token.start { start = after_start(token.raw(formula), "_xlpm.") }
+            if start is .Some(at) { out.push(token.raw(formula)[at..(token.end - token.start).to_u64()]) }
+            start.is_some()
+        }
+    }
+}
+
+/// Shows a formula from a file the way Excel does.
+pub fn from_file(formula: str) -> str {
+    let out = ""
+    let is_changed = from_file_into(mut out, formula)
+    changed_or_same(move out, is_changed, formula)
+}
+
+fn after_start(text: str, start: str) -> Option<u64> { if text.starts_with(start) { .Some(start.len()) } else { .None } }
+
+/// Where a function starts after its prefix. Excel shows the prefix of functions it does not know. `raw` can have the
+/// parenthesis after the name.
+fn known_function(raw: str) -> Option<u64> {
+    let start = after_start(raw, "_xlfn._xlws.") ?? after_start(raw, "_xlfn.") ?? after_start(raw, "_xlws.") ?? return .None
+    let end = raw.len()
+    while end > start && raw.byte(end - 1) == '(' { end -= 1 }
+    let bare = raw[start..end]
+    if prefix_of(bare).is_some() || is_supported(bare) { .Some(start) } else { .None }
+}
+
+fn shown_form(formula: str) -> Option<str> {
+    let pieces = Pieces.read(formula) ?? return .None
+    for i in 0..pieces.tokens.len() {
+        let token = pieces.tokens[i]
+        match token.tok {
+            .Function => {
+                let (first, end) = (i + 1, pieces.ends[i] - 1)
+                if token.name(formula) == "_xlfn.ANCHORARRAY" {
+                    let is_bare = match pieces.tokens[first].tok {
+                        .Reference(reference) => reference.last.is_none()
+                        .Name | .Function => true
+                        _ => false
+                    }
+                    if is_bare { is_bare = pieces.value_end(first) == .Some(end) }
+                    pieces.texts[i] = if is_bare { "" } else { "(" }
+                    pieces.texts[end] = if is_bare { "#" } else { ")#" }
+                } else if token.name(formula) == "_xlfn.SINGLE" {
+                    let is_bare = !(pieces.tokens[first].tok is .Space | .Open) && pieces.operand_end(pieces.after_signs(first)) == .Some(end)
+                    pieces.texts[i] = if is_bare { "@" } else { "@(" }
+                    pieces.texts[end] = if is_bare { "" } else { ")" }
+                } else if known_function(pieces.texts[i]) is .Some(start) {
+                    let raw = token.raw(formula)
+                    pieces.texts[i] = copied(raw[start..raw.len()])
+                }
+            }
+            .Name => {
+                if token.body == token.start && after_start(token.raw(formula), "_xlpm.") is .Some(start) {
+                    let raw = token.raw(formula)
+                    pieces.texts[i] = copied(raw[start..raw.len()])
+                }
+            }
+            .Table => {
+                if columns_from_file(token.columns(formula)) is .Some(columns) {
+                    pieces.texts[i] = copied(token.name(formula))
+                    pieces.texts[i].push(columns)
+                }
+            }
+            _ => {}
+        }
+    }
+    let out = ""
+    for t in pieces.texts { out.push(t) }
+    .Some(out)
+}

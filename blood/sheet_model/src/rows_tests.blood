@@ -1,0 +1,162 @@
+/// Tests of the rows of a sheet.
+namespace sheet_model
+
+/// Numbers that look random and are the same in every run.
+fn next_random(mut seed: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    seed >> 33
+}
+
+fn put_number(mut r: Rows, row: u32, col: u32, v: f64) { r.set_value(row, col, .Number(v)) }
+
+/// Compares the rows with a plain list, and what is counted with a new count.
+fn is_right(r: Rows, wanted: std.BTreeMap<u32, f64>) -> bool {
+    if r.len() != wanted.len() { return false }
+    for place in r.iter() {
+        let .Some(v) = wanted.get_cloned(place.number) else { return false }
+        if r.row(place).cell(0) is .Some(cell) {
+            if cell.number() != .Some(v) { return false }
+        } else {
+            return false
+        }
+        if r.get(place.number).is_none() { return false }
+    }
+    if r.starts.len() != r.blocks.len() { return false }
+    for i in 0..r.blocks.len() {
+        let b = r.blocks[i]
+        if b.first() != r.starts[i] || (i > 0 && r.blocks[i - 1].last() >= b.first()) { return false }
+        let facts = b.count()
+        if facts.cells != b.facts.cells || moved_area(facts.used, b.by) != b.used() { return false }
+    }
+    true
+}
+
+test "rows stay sorted whatever happens to them" {
+    let r = Rows {}
+    let wanted: std.BTreeMap<u32, f64> = std.BTreeMap.new()
+    let seed: u64 = 7
+    for step in 0u64..6000 {
+        let row = (next_random(mut seed) % 4000).to_u32()
+        match next_random(mut seed) % 40 {
+            0 => {
+                let count = (next_random(mut seed) % 30).to_u32()
+                r.insert_rows(row, count)
+                let next: std.BTreeMap<u32, f64> = std.BTreeMap.new()
+                wanted.for_each { k, v => next.insert(if k >= row { k + count } else { k }, v) }
+                wanted = next
+            }
+            1 => {
+                let count = (next_random(mut seed) % 30).to_u32()
+                r.delete_rows(row, count)
+                let next: std.BTreeMap<u32, f64> = std.BTreeMap.new()
+                wanted.for_each { k, v =>
+                    if k < row { next.insert(k, v) }
+                    if k >= row + count { next.insert(k - count, v) }
+                }
+                wanted = next
+            }
+            2 => {
+                let had = r.take_row(row)
+                assert had.is_some() == wanted.remove(row).is_some()
+            }
+            _ => {
+                put_number(mut r, row, 0, step.to_f64())
+                wanted.insert(row, step.to_f64())
+            }
+        }
+        if step % 500 == 0 { assert is_right(r, wanted) }
+    }
+    assert is_right(r, wanted)
+}
+
+test "earlier states come back and can be left again" {
+    let r = Rows {}
+    for row in 0u32..5000 { put_number(mut r, row, 0, row.to_f64()) }
+    r.set_value(3, 1, .Text("a text that is longer than what fits into a word"))
+    let first = r.clone()
+    r.start_watching()
+    put_number(mut r, 700, 2, 1.5)
+    r.insert_rows(100, 7)
+    r.delete_rows(2000, 1200)
+    r.set_formula(9, 9, "A1+1")
+    let _ = r.take_row(0)
+    let before = r.stop_watching() ?? RowsBefore {}
+    let second = r.clone()
+    assert first != second
+    // Only the blocks that changed are kept.
+    assert before.old.len() < 7
+    let after = r.go_back(before) ?? RowsBefore {}
+    assert r == first
+    let again = r.go_back(after) ?? RowsBefore {}
+    assert r == second
+    let _ = r.go_back(again)
+    assert r == first
+    let other = Rows {}
+    for row in 0u32..600 { put_number(mut other, row, 1, 1.0) }
+    other.start_watching()
+    put_number(mut other, 1, 1, 2.0)
+    let strange = other.stop_watching() ?? RowsBefore {}
+    let empty = Rows {}
+    assert empty.go_back(strange).is_none()
+}
+
+test "a block has another number only when its cells change" {
+    let r = Rows {}
+    for row in 0u32..1200 { put_number(mut r, row, 1, 1.0) }
+    let ids: Vec<u64> = r.blocks.map { b => b.id }
+    put_number(mut r, 600, 1, 1.0)
+    assert r.blocks.map { b => b.id } == ids
+    put_number(mut r, 600, 1, 2.0)
+    assert r.blocks[0].id == ids[0]
+    assert r.blocks[1].id != ids[1]
+    assert r.blocks[2].id == ids[2]
+    let moved = r.blocks[2].id
+    r.insert_rows(1024, 5)
+    assert r.blocks[2].id == moved
+    assert r.blocks[2].first() == 1029
+}
+
+test "cells keep their order and columns move" {
+    let r = Rows {}
+    let text = r.add_text("late")
+    r.edit_row(4) { mut row =>
+        for col in [7u32, 2, 9, 2, 16383, 0] {
+            let cell = Cell.at(col)
+            cell.set_text(text)
+            row.put(cell)
+        }
+    }
+    assert names_in(r, 4) == "A C H J XFD"
+    r.insert_cols(2, 3)
+    assert names_in(r, 4) == "A F K M"
+    r.delete_cols(5, 1)
+    assert names_in(r, 4) == "A J L"
+    r.delete_cols(0, 20000)
+    assert names_in(r, 4) == ""
+    assert r.used_area().is_none()
+}
+
+/// The columns of a row that have a cell.
+fn names_in(r: Rows, row: u32) -> str {
+    let all: Vec<str> = []
+    if r.get(row) is .Some(data) {
+        for cell in data.cells { all.push(col_name(cell.column())) }
+    }
+    std.text.join(all, " ")
+}
+
+test "texts are stored once" {
+    let t = Texts {}
+    let first = t.add("North")
+    let long = t.add("a text that is longer than what fits into a word")
+    assert t.add("North") == first
+    for i in 0u64..5000 { let _ = t.add("text $i") }
+    assert t.len() == 5003
+    assert t.get(first) == "North"
+    assert t.get(t.add("text 4321")) == "text 4321"
+    assert t.len() == 5003
+    assert t.find("text 9").is_some()
+    assert t.find("text 9999").is_none()
+    assert t.get(long).len() == 48
+    assert t.get(0) == ""
+}

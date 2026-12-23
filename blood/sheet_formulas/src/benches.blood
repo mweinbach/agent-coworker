@@ -1,0 +1,112 @@
+/// How quick 200,000 formulas are. `blood bench -k sheet_formulas`. The `speed` test in
+/// `crates/cowork-office/src/blood_interop/formulas.rs` measures the same in Rust.
+namespace sheet_formulas
+
+const BENCH_ROWS: u32 = 20_000
+
+/// Ten columns of formulas next to three of numbers.
+fn bench_book() -> sheet_model.Workbook {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    let sheet = sheet_model.Sheet.named("Data")
+    for row in 0..BENCH_ROWS {
+        let n = row + 1
+        sheet.rows.set_value(row, 0, .Number(n.to_f64()))
+        sheet.rows.set_value(row, 1, .Number((n * 7 % 100).to_f64()))
+        sheet.rows.set_value(row, 2, .Number((n * 13 % 17).to_f64()))
+        let formulas = [
+            "A$n+B$n*C$n"
+            "D$n*1.1+$$A$$1"
+            "IF(E$n>100,E$n-100,E$n/2)"
+            "SUM(A$n:F$n)"
+            "ROUND(G$n/3,2)"
+            "G$n-H$n"
+            "IF(A$n=\"\",0,LEFT(\"abc\",2)&B$n)"
+            "VLOOKUP(A$n,$$A$$1:$$C$$20000,3,FALSE)"
+            if row == 0 { "D1" } else { "L$row+D$n" }
+            "COUNTIF(B$$1:B$$100,B$n)"
+        ]
+        for i in 0..formulas.len() { let _ = sheet.rows.set_formula(row, 3 + i.to_u32(), formulas[i]) }
+    }
+    book.sheets = [sheet]
+    book
+}
+
+/// Calculates all formulas when nothing is known about them.
+pub fn bench_calculate_all(mut b: std.perf.Bencher) -> u64 {
+    let book = bench_book()
+    let acc: u64 = 0
+    while b.step() {
+        let formulas = Formulas.new()
+        acc = acc.wrapping_add(recalculate_all(mut book, Moment {}, mut formulas).calculated)
+    }
+    acc
+}
+
+/// Calculates all formulas again.
+pub fn bench_calculate_all_again(mut b: std.perf.Bencher) -> u64 {
+    let book = bench_book()
+    let formulas = Formulas.new()
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(recalculate_all(mut book, Moment {}, mut formulas).calculated) }
+    acc
+}
+
+fn bench_change(mut b: std.perf.Bencher, row: u32) -> u64 {
+    let book = bench_book()
+    let formulas = Formulas.new()
+    let _ = recalculate_all(mut book, Moment {}, mut formulas)
+    let acc: u64 = 0
+    let value: f64 = 0.0
+    while b.step() {
+        value += 1.0
+        book.sheets[0].rows.set_value(row, 1, .Number(value))
+        let places = [Place { sheet: 0, area: sheet_model.Area.cell(row, 1) }]
+        acc = acc.wrapping_add(recalculate(mut book, places, Moment {}, mut formulas).calculated)
+    }
+    acc
+}
+
+/// Changes a cell that few formulas use.
+pub fn bench_change_a_cell_at_the_end(mut b: std.perf.Bencher) -> u64 { bench_change(mut b, BENCH_ROWS - 1) }
+
+/// Changes a cell that the running total of every row and every count use.
+pub fn bench_change_a_cell_at_the_start(mut b: std.perf.Bencher) -> u64 { bench_change(mut b, 0) }
+
+fn bench_formulas() -> Vec<str> {
+    let book = bench_book()
+    let all: Vec<str> = []
+    book.sheets[0].rows.change_formulas { text, _new =>
+        all.push(copied(text))
+        false
+    }
+    all
+}
+
+fn bench_each(mut b: std.perf.Bencher, change: |mut str, str| -> bool) -> u64 {
+    let all = bench_formulas()
+    let out = ""
+    let acc: u64 = 0
+    while b.step() {
+        for formula in all { acc += if change(mut out, formula) { out.len() } else { formula.len() } }
+    }
+    acc
+}
+
+/// Rewrites all formulas after rows were inserted above nearly all of them.
+pub fn bench_insert_rows_at_the_start(mut b: std.perf.Bencher) -> u64 {
+    bench_each(mut b) { mut out, formula => structure_shift_into(mut out, formula, "Data", true, Shift { at: 10, count: 2 }) }
+}
+
+pub fn bench_insert_rows_at_the_end(mut b: std.perf.Bencher) -> u64 {
+    bench_each(mut b) { mut out, formula => structure_shift_into(mut out, formula, "Data", true, Shift { at: 19_999, count: 2 }) }
+}
+
+pub fn bench_copy(mut b: std.perf.Bencher) -> u64 { bench_each(mut b) { mut out, formula => copy_shift_into(mut out, formula, 3, 1) } }
+
+pub fn bench_rename_a_sheet(mut b: std.perf.Bencher) -> u64 {
+    bench_each(mut b) { mut out, formula => rename_sheet_into(mut out, formula, "Other", .Some("New")) }
+}
+
+pub fn bench_to_a_file(mut b: std.perf.Bencher) -> u64 { bench_each(mut b) { mut out, formula => to_file_into(mut out, formula, .None) } }
+
+pub fn bench_from_a_file(mut b: std.perf.Bencher) -> u64 { bench_each(mut b) { mut out, formula => from_file_into(mut out, formula) } }

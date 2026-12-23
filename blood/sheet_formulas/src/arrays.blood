@@ -1,0 +1,329 @@
+/// Functions that give back whole areas: filtering, sorting, and reshaping.
+namespace sheet_formulas
+
+/// Whether an array is taken apart into rows or into columns.
+@derive(Copy, Eq)
+enum Way { Rows, Columns }
+
+fn Array.count(a: Array, way: Way) -> u32 { if way == .Rows { a.rows } else { a.cols } }
+
+/// The value in a row or column, by the place of that and the one in it.
+@inline
+fn Array.along(a: Array, way: Way, line: u32, at: u32) -> view sheet_model.Value { if way == .Rows { a.at(line, at) } else { a.at(at, line) } }
+
+fn other_way(way: Way) -> Way { if way == .Rows { .Columns } else { .Rows } }
+
+fn Calc.is_set(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand], at: u64) -> bool fails { Stop } {
+    if is_missing(args, at) { return false }
+    to_bool(c.single(book, e, args[at])?)?
+}
+
+fn Calc.arrays_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
+    match fun {
+        .Filter => c.filter(book, args)?
+        .Sort => c.sort(book, e, args)?
+        .Sortby => c.sort_by(book, e, args)?
+        .Unique => c.unique(book, e, args)?
+        .Sequence => {
+            let rows = std.f64.trunc(c.number_of(book, e, args, 0, 1.0)?)
+            let cols = std.f64.trunc(c.number_of(book, e, args, 1, 1.0)?)
+            let start = c.number_of(book, e, args, 2, 1.0)?
+            let step = c.number_of(book, e, args, 3, 1.0)?
+            if !(rows >= 1.0) || !(cols >= 1.0) || rows * cols > MAX_ARRAY_CELLS.to_f64() { fail .Error(.Calc) }
+            c.build(rows.to_u32(), cols.to_u32()) { row, col => number(start + step * (row.to_f64() * cols + col.to_f64())) }?
+        }
+        .Take | .Drop => c.cut(book, e, fun, args)?
+        .Chooserows => c.choose_lines(book, args, .Rows)?
+        .Choosecols => c.choose_lines(book, args, .Columns)?
+        .Vstack => c.stack(book, args, .Rows)?
+        .Hstack => c.stack(book, args, .Columns)?
+        .Tocol | .Torow => {
+            let data = c.flatten(book, e, args)?
+            let count = data.len().to_u32()
+            if fun == .Tocol { .Array(Array { rows: count, cols: 1, data }) } else { .Array(Array { rows: 1, cols: count, data }) }
+        }
+        .Wraprows => c.wrap(book, e, args, .Rows)?
+        .Wrapcols => c.wrap(book, e, args, .Columns)?
+        _ => {
+            let own = c.fetch(book, args[0])?
+            let source = array_in(args[0], own)
+            let rows = c.number_of(book, e, args, 1, source.rows.to_f64())?
+            let cols = c.number_of(book, e, args, 2, source.cols.to_f64())?
+            if rows < source.rows.to_f64() || cols < source.cols.to_f64() || rows * cols > 1e6 { fail .Error(.Value) }
+            let pad = c.padding(book, e, args, 3)?
+            c.build(rows.to_u32(), cols.to_u32()) { row, col =>
+                if row < source.rows && col < source.cols { source.at(row, col).to_owned() } else { pad.clone() }
+            }?
+        }
+    }
+}
+
+fn Calc.padding(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand], at: u64) -> sheet_model.Value fails { Stop } {
+    if is_missing(args, at) { .Error(.Na) } else { c.single(book, e, args[at])? }
+}
+
+/// Rows or columns of an array, in the given order.
+fn Calc.pick(mut c: Calc, source: Array, kept: [u32], way: Way) -> Operand fails { Stop } {
+    let count = kept.len().to_u32()
+    if way == .Rows { return c.build(count, source.cols) { row, col => source.at(kept[row.to_u64()], col).to_owned() }? }
+    c.build(source.rows, count) { row, col => source.at(row, kept[col.to_u64()]).to_owned() }?
+}
+
+fn Calc.filter(mut c: Calc, book: sheet_model.Workbook, args: [Operand]) -> Operand fails { Stop } {
+    let own = c.fetch(book, args[0])?
+    let source = array_in(args[0], own)
+    let own_keep = c.fetch(book, args[1])?
+    let keep = array_in(args[1], own_keep)
+    let by_row = keep.cols == 1 && keep.rows == source.rows
+    if !by_row && !(keep.rows == 1 && keep.cols == source.cols) { fail .Error(.Value) }
+    let kept: Vec<u32> = []
+    for i in 0..keep.data.len() {
+        if to_bool(keep.data[i])? { kept.push(i.to_u32()) }
+    }
+    if kept.is_empty() {
+        if is_missing(args, 2) { fail .Error(.Calc) }
+        return args[2].clone()
+    }
+    c.pick(source, kept, if by_row { .Rows } else { .Columns })?
+}
+
+/// Values that rows or columns are sorted by.
+struct SortKey { values: Vec<sheet_model.Value>, is_descending: bool }
+
+/// The order of rows or columns by their keys, where those that are alike stay as they are.
+fn Calc.sorted_order(mut c: Calc, count: u32, keys: [SortKey]) -> Vec<u32> fails { Stop } {
+    // Comparing takes longer than reading a cell once there are many.
+    let steps = count.to_u64() * (64 - count.to_u64().leading_zeros()) / 4
+    c.spend(steps)?
+    let order: Vec<u32> = Vec.with_capacity(count.to_u64())
+    for i in 0..count { order.push(i) }
+    order.sort_by() { a, b =>
+        let result: Ordering = .Equal
+        for k in 0..keys.len() {
+            let x = keys[k].values[a.to_u64()]
+            let y = keys[k].values[b.to_u64()]
+            // Empty cells stay at the end in both directions.
+            if x.is_empty() || y.is_empty() {
+                if x.is_empty() && y.is_empty() { continue }
+                result = if x.is_empty() { .Greater } else { .Less }
+            } else {
+                result = if keys[k].is_descending { compare(y, x) } else { compare(x, y) }
+            }
+            if !(result is .Equal) { break }
+        }
+        result
+    }
+    order
+}
+
+fn Calc.sort(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    let own = c.fetch(book, args[0])?
+    let source = array_in(args[0], own)
+    // Rows are sorted unless it is asked for columns.
+    let way: Way = if c.is_set(book, e, args, 3)? { .Columns } else { .Rows }
+    let size = source.count(other_way(way))
+    let count = source.count(way)
+    let columns = if is_missing(args, 1) { Array.single(.Number(1.0)) } else { c.array(book, args[1])? }
+    let orders = if is_missing(args, 2) { Array.single(.Number(1.0)) } else { c.array(book, args[2])? }
+    let keys: Vec<SortKey> = []
+    for i in 0..columns.data.len() {
+        let column = columns.data[i].as_number() ?? fail .Error(.Value)
+        if !(column >= 1.0 && column <= size.to_f64()) { fail .Error(.Value) }
+        let order = orders.data[std.num.min(i, orders.data.len() - 1)].as_number() ?? 0.0
+        c.spend(count.to_u64())?
+        let values: Vec<sheet_model.Value> = Vec.with_capacity(count.to_u64())
+        for line in 0..count { values.push(source.along(way, line, column.to_u32() - 1).to_owned()) }
+        keys.push(SortKey { values, is_descending: order == -1.0 })
+    }
+    c.pick(source, c.sorted_order(count, keys)?, way)?
+}
+
+fn Calc.sort_by(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    let own = c.fetch(book, args[0])?
+    let source = array_in(args[0], own)
+    let keys: Vec<SortKey> = []
+    let way: Way = .Rows
+    let at: u64 = 1
+    while at < args.len() {
+        let by = c.array(book, args[at])?
+        // Every key has to sort the same way as the first.
+        if at == 1 && !(by.cols == 1 && by.rows == source.rows) { way = .Columns }
+        if by.count(way) != source.count(way) || by.count(other_way(way)) != 1 { fail .Error(.Value) }
+        let order = c.number_of(book, e, args, at + 1, 1.0)?
+        keys.push(SortKey { values: by.data, is_descending: order < 0.0 })
+        at += 2
+    }
+    c.pick(source, c.sorted_order(source.count(way), keys)?, way)?
+}
+
+/// Whether two values are one for UNIQUE. Each kind of error is a value of its own, and so is an empty cell.
+fn is_same_value(a: sheet_model.Value, b: sheet_model.Value) -> bool {
+    if a is .Error(x) { return if b is .Error(y) { x == y } else { false } }
+    same_kind(a, b) && compare(a, b) is .Equal
+}
+
+fn Calc.unique(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    let own = c.fetch(book, args[0])?
+    let source = array_in(args[0], own)
+    let way: Way = if c.is_set(book, e, args, 1)? { .Columns } else { .Rows }
+    let only_once = c.is_set(book, e, args, 2)?
+    let count = source.count(way)
+    let width = source.count(other_way(way))
+    let size: u64 = 16
+    while size < count.to_u64() * 2 { size *= 2 }
+    // Rows or columns by the place of their hash, plus one, and how often each of those was there.
+    let slots: Vec<u32> = Vec.filled(size, 0)
+    let hashes: Vec<u64> = Vec.with_capacity(count.to_u64())
+    let times: Vec<u32> = Vec.filled(count.to_u64(), 0)
+    let kept: Vec<u32> = []
+    for line in 0..count {
+        let hash: u64 = 0
+        for at in 0..width {
+            let value = source.along(way, line, at)
+            hash = mix(hash, hash_value(value) ?? (if value is .Error(error) { hash_text(error.name()) } else { 3 }))
+        }
+        hashes.push(hash)
+        let slot = hash & (size - 1)
+        let first = line
+        while slots[slot] != 0 {
+            c.spend(1)?
+            let other = slots[slot] - 1
+            if hashes[other.to_u64()] == hash {
+                let is_same = for at in 0..width {
+                    if !is_same_value(source.along(way, line, at), source.along(way, other, at)) { break false }
+                } else {
+                    true
+                }
+                if is_same {
+                    first = other
+                    break
+                }
+            }
+            slot = (slot + 1) & (size - 1)
+        }
+        if first == line {
+            slots[slot] = line + 1
+            kept.push(line)
+        }
+        times[first.to_u64()] += 1
+    }
+    if only_once {
+        let single: Vec<u32> = []
+        for line in kept { if times[line.to_u64()] == 1 { single.push(line) } }
+        kept = single
+    }
+    if kept.is_empty() { fail .Error(.Calc) }
+    c.pick(source, kept, way)?
+}
+
+/// TAKE and DROP
+fn Calc.cut(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
+    let own = c.fetch(book, args[0])?
+    let source = array_in(args[0], own)
+    let rows = c.cut_span(book, e, fun, args, 1, source.rows)?
+    let cols = c.cut_span(book, e, fun, args, 2, source.cols)?
+    c.build(rows.last - rows.first + 1, cols.last - cols.first + 1) { row, col => source.at(rows.first + row, cols.first + col).to_owned() }?
+}
+
+fn Calc.cut_span(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand], at: u64, size: u32) -> Span fails { Stop } {
+    if is_missing(args, at) { return Span { first: 0, last: size - 1 } }
+    let n = std.f64.trunc(c.number_of(book, e, args, at, 0.0)?)
+    let count = std.f64.min(n.abs(), size.to_f64()).to_u32()
+    let first: u32 = 0
+    let end = size
+    if fun == .Take {
+        if n >= 0.0 { end = count } else { first = size - count }
+    } else {
+        if n >= 0.0 { first = count } else { end = size - count }
+    }
+    if first >= end { fail .Error(.Calc) }
+    Span { first, last: end - 1 }
+}
+
+/// CHOOSEROWS and CHOOSECOLS
+fn Calc.choose_lines(mut c: Calc, book: sheet_model.Workbook, args: [Operand], way: Way) -> Operand fails { Stop } {
+    let own = c.fetch(book, args[0])?
+    let source = array_in(args[0], own)
+    let size = source.count(way).to_f64()
+    let kept: Vec<u32> = []
+    for i in 1..args.len() {
+        let more = c.fetch(book, args[i])?
+        let wanted = array_in(args[i], more)
+        for at in 0..wanted.data.len() {
+            let n = std.f64.trunc(wanted.data[at].as_number() ?? fail .Error(.Value))
+            if n == 0.0 || !(n.abs() <= size) { fail .Error(.Value) }
+            kept.push((if n > 0.0 { n - 1.0 } else { size + n }).to_u32())
+        }
+    }
+    c.pick(source, kept, way)?
+}
+
+/// VSTACK and HSTACK
+fn Calc.stack(mut c: Calc, book: sheet_model.Workbook, args: [Operand], way: Way) -> Operand fails { Stop } {
+    let parts: Vec<Array> = []
+    let length: u64 = 0
+    let width: u32 = 1
+    let held: u64 = 0
+    for i in 0..args.len() {
+        let own = c.array(book, args[i])?
+        held += own.data.len()
+        if held > MAX_HELD_CELLS { fail .TooMuchWork }
+        length += own.count(way).to_u64()
+        width = std.num.max(width, own.count(other_way(way)))
+        parts.push(own)
+    }
+    if length * width.to_u64() > MAX_ARRAY_CELLS { fail .TooMuchWork }
+    let data: Vec<sheet_model.Value> = Vec.with_capacity(length * width.to_u64())
+    let rows = if way == .Rows { length.to_u32() } else { width }
+    let cols = if way == .Rows { width } else { length.to_u32() }
+    if way == .Rows {
+        for part in parts {
+            for row in 0..part.rows {
+                for col in 0..cols { data.push(if col < part.cols { part.at(row, col).to_owned() } else { .Error(.Na) }) }
+            }
+        }
+    } else {
+        for row in 0..rows {
+            for part in parts {
+                for col in 0..part.cols { data.push(if row < part.rows { part.at(row, col).to_owned() } else { .Error(.Na) }) }
+            }
+        }
+    }
+    of_array(Array { rows, cols, data })
+}
+
+/// The values of TOCOL and TOROW.
+fn Calc.flatten(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Vec<sheet_model.Value> fails { Stop } {
+    let own = c.fetch(book, args[0])?
+    let source = array_in(args[0], own)
+    let ignored = sheet_model.to_i64_sat(c.number_of(book, e, args, 1, 0.0)?)
+    let way: Way = if c.is_set(book, e, args, 2)? { .Columns } else { .Rows }
+    let values: Vec<sheet_model.Value> = []
+    for line in 0..source.count(way) {
+        for at in 0..source.count(other_way(way)) {
+            let value = source.along(way, line, at)
+            if value.is_empty() && (ignored == 1 || ignored == 3) { continue }
+            if value is .Error(_) && (ignored == 2 || ignored == 3) { continue }
+            values.push(value.to_owned())
+        }
+    }
+    if values.is_empty() { fail .Error(.Calc) }
+    values
+}
+
+/// WRAPROWS and WRAPCOLS
+fn Calc.wrap(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand], way: Way) -> Operand fails { Stop } {
+    let own = c.fetch(book, args[0])?
+    let source = array_in(args[0], own)
+    let given = std.f64.trunc(c.number_of(book, e, args, 1, 1.0)?)
+    if !(given >= 1.0) || (source.rows > 1 && source.cols > 1) { fail .Error(.Value) }
+    let pad = c.padding(book, e, args, 2)?
+    let count = source.data.len().to_u32()
+    let size = std.f64.min(given, count.to_f64()).to_u32()
+    let lines = (count + size - 1) / size
+    let rows = if way == .Rows { lines } else { size }
+    c.build(rows, if way == .Rows { size } else { lines }) { row, col =>
+        let at = (if way == .Rows { row * size + col } else { col * size + row }).to_u64()
+        if at < source.data.len() { source.data[at].clone() } else { pad.clone() }
+    }?
+}

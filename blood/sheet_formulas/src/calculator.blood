@@ -1,0 +1,339 @@
+/// Calculates single formulas, such as those of conditional formats, against finished values.
+namespace sheet_formulas
+
+/// It is for one workbook that does not change in the meantime. The formulas it is given share an amount of work.
+pub struct Calculator { calc: Calc, stack: Vec<Operand> = [] }
+
+/// `work` is about how many cells may be read. When it is used up nothing is calculated any more.
+pub fn Calculator.new(work: u64, moment: Moment) -> Calculator { Calculator { calc: Calc.new(Code.new(), work, moment) } }
+
+/// What a formula gives: cells, or values row by row.
+@derive(Eq, Show)
+pub enum Answer {
+    Cells(Vec<Place>)
+    Values(Array)
+}
+
+/// What a function is called with.
+@derive(Eq, Show)
+pub enum Argument {
+    Missing
+    Value(sheet_model.Value)
+    Values(Array)
+    /// One area or more.
+    Cells(Vec<Place>)
+}
+
+/// The value of a formula as seen from a cell, or nothing when it cannot be calculated.
+pub fn Calculator.value(mut c: Calculator, book: sheet_model.Workbook, key: Key, formula: str) -> Option<sheet_model.Value> {
+    c.value_in(book, Env { key, arrays: true }, formula, key)
+}
+
+/// The same for a formula that was written for `origin`: its references move along with the cell.
+pub fn Calculator.value_from(mut c: Calculator, book: sheet_model.Workbook, key: Key, origin: Key, formula: str) -> Option<sheet_model.Value> {
+    let e = Env { key, arrays: true }
+    if origin.row != key.row || origin.col != key.col { e.origin = .Some(origin) }
+    c.value_in(book, e, formula, origin)
+}
+
+fn Calculator.value_in(mut c: Calculator, book: sheet_model.Workbook, e: Env, formula: str, origin: Key) -> Option<sheet_model.Value> {
+    let program = c.calc.code.compile(formula, origin.row, origin.col)
+    if program == UNREADABLE { return .None }
+    c.start()
+    let result = try c.calc.value_of_program(mut c.stack, book, e, program)
+    match result {
+        .Ok(value) => .Some(value)
+        .Err(stop) => if stop is .Error(error) { .Some(.Error(error)) } else { .None }
+    }
+}
+
+fn Calc.value_of_program(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, program: u32) -> sheet_model.Value fails { Stop } {
+    let made = c.result(mut s, book, e, program)?
+    c.single(book, e, made)?
+}
+
+fn Calculator.start(mut c: Calculator) {
+    c.stack.clear()
+    c.calc.variables.clear()
+    c.calc.lambdas.clear()
+    c.calc.held = 0
+}
+
+/// The cells or values that a formula stands for, as seen from a cell, or nothing when it cannot be calculated.
+pub fn Calculator.answer(mut c: Calculator, book: sheet_model.Workbook, key: Key, formula: str) -> Option<Answer> {
+    let program = c.calc.code.compile(formula, key.row, key.col)
+    if program == UNREADABLE { return .None }
+    c.start()
+    let e = Env { key, arrays: true }
+    let result = try c.calc.result(mut c.stack, book, e, program)
+    c.answered(book, result)
+}
+
+fn Calculator.answered(mut c: Calculator, book: sheet_model.Workbook, move result: Result<Operand, Stop>) -> Option<Answer> {
+    let stopped = match move result {
+        .Ok(made) => match move made {
+            .Area(place) => return .Some(.Cells([place]))
+            .Union(places) => return .Some(.Cells(places))
+            other => {
+                match (try c.calc.array(book, other)) {
+                    .Ok(array) => return .Some(.Values(array))
+                    .Err(stop) => stop
+                }
+            }
+        }
+        .Err(stop) => stop
+    }
+    if stopped is .Error(error) { .Some(.Values(Array.single(.Error(error)))) } else { .None }
+}
+
+/// Calls a function by its name, as seen from a cell.
+pub fn Calculator.call(
+    mut c: Calculator
+    book: sheet_model.Workbook
+    key: Key
+    function: str
+    move args: Vec<Argument>
+) -> Option<Answer> {
+    c.start()
+    let e = Env { key, arrays: true }
+    let first = c.calc.code.nodes.len()
+    let result = try c.call_with(book, e, function, args)
+    // Its parts were only for this call.
+    c.calc.code.nodes.truncate(first)
+    c.answered(book, result)
+}
+
+/// The arguments are variables whose names cannot be written.
+fn Calculator.call_with(
+    mut c: Calculator
+    book: sheet_model.Workbook
+    e: Env
+    function: str
+    move args: Vec<Argument>
+) -> Operand fails { Stop } {
+    let count = args.len().to_u32()
+    let at = function_at(function) ?? fail c.calc.unsupported("the function $function")
+    let known_kind = FUNCTIONS[at].kind
+    if count < FUNCTIONS[at].min || count > FUNCTIONS[at].max { fail c.calc.unsupported("$function with $count arguments") }
+    let own = e
+    let from = c.calc.code.nodes.len()
+    if known_kind == .Lazy { c.calc.code.nodes.push(Node { part: .Lazy, op: at.to_u16(), a: count, size: count * 2 }) }
+    for i in 0..args.len() {
+        let name = std.u32.MAX - i.to_u32()
+        if known_kind == .Lazy { c.calc.code.nodes.push(Node { part: .Arg, size: 1 }) }
+        let value: Operand = match std.mem.replace(mut args[i], .Missing) {
+            .Missing => .Missing
+            .Value(own_value) => .Value(own_value)
+            .Values(array) => of_array(array)
+            .Cells(places) => if places.len() == 1 { .Area(places[0]) } else { .Union(places) }
+        }
+        if value is .Missing {
+            c.calc.code.nodes.push(Node { part: .Missing })
+            continue
+        }
+        own.variables = c.calc.bind(own, name, value)?
+        c.calc.code.nodes.push(Node { part: .Name, b: name })
+    }
+    if known_kind != .Lazy { c.calc.code.nodes.push(Node { part: .Call, op: at.to_u16(), a: count }) }
+    let made = c.calc.evaluate(mut c.stack, book, own, from, c.calc.code.nodes.len())?
+    c.calc.kept(made)
+}
+
+/// The cells that the formula of a cell names, also those behind defined names.
+pub fn Calculator.cells_used(mut c: Calculator, book: sheet_model.Workbook, key: Key, formula: str) -> Vec<Place> {
+    let places: Vec<Place> = []
+    let program = c.calc.code.compile(formula, key.row, key.col)
+    if program == UNREADABLE { return places }
+    let _ = c.calc.each_use(book, key, program) { mut _calc, place =>
+        places.push(place)
+        true
+    }
+    places
+}
+
+/// How a formula that was just typed has to be calculated.
+@derive(Copy, Eq, Ord, Show)
+pub enum ArrayNeed {
+    No
+    /// Only when its result turns out to have more than one value.
+    IfLarge
+    Yes
+}
+
+/// Whether a formula works on whole areas where a plain formula would use one cell.
+pub fn Calculator.array_need(mut c: Calculator, book: sheet_model.Workbook, key: Key, formula: str) -> ArrayNeed {
+    let program = c.calc.code.compile(formula, key.row, key.col)
+    if program == UNREADABLE { return .No }
+    let p = c.calc.code.programs[program.to_u64()]
+    c.calc.need_between(book, key, p.start.to_u64(), p.start.to_u64() + p.len.to_u64()).one
+}
+
+/// What a part of a formula needs.
+@derive(Copy)
+struct Need {
+    /// When there is room for one value in its place.
+    one: ArrayNeed = .No
+    many: ArrayNeed = .No
+    /// Its only node when it is a reference, a name, a table or nothing.
+    leaf: Option<u64> = .None
+}
+
+fn larger(a: ArrayNeed, b: ArrayNeed) -> ArrayNeed { if a.cmp(b) is .Less { b } else { a } }
+
+fn Calc.need_between(mut c: Calc, book: sheet_model.Workbook, key: Key, from: u64, to: u64) -> Need {
+    let all = c.needs_between(book, key, from, to)
+    pop_need(mut all)
+}
+
+/// The needs of what the parts leave, which is one after the other. Calls inside each other are no deeper than the parser
+/// allows.
+fn Calc.needs_between(mut c: Calc, book: sheet_model.Workbook, key: Key, from: u64, to: u64) -> Vec<Need> {
+    let stack: Vec<Need> = []
+    let at = from
+    while at < to {
+        let n = c.code.nodes[at]
+        let need = Need {}
+        match n.part {
+            .Cell | .Area | .Name | .Table => {
+                need.leaf = .Some(at)
+                need.one = c.need_of_leaf(book, key, n, at)
+            }
+            .Missing => { need.leaf = .Some(at) }
+            .Array => { if c.code.arrays[n.a.to_u64()].data.len() > 1 { need.one = .Yes } }
+            .Spill => {
+                let _ = pop_need(mut stack)
+                need.one = .Yes
+            }
+            .Negate | .Percent => {
+                let one = pop_need(mut stack).one
+                need = Need { one, many: one }
+            }
+            .Binary => {
+                let last = pop_need(mut stack).one
+                let one = larger(pop_need(mut stack).one, last)
+                need = Need { one, many: one }
+            }
+            .Range | .Intersect => {
+                let _ = pop_need(mut stack)
+                let _ = pop_need(mut stack)
+            }
+            .Single => { let _ = pop_need(mut stack) }
+            .Union => { for _ in 0..n.a { let _ = pop_need(mut stack) } }
+            .Call => {
+                let start = stack.len() - std.num.min(n.a.to_u64(), stack.len())
+                need = c.need_of_call(book, key, n.op.to_u64(), stack[start..stack.len()])
+                stack.truncate(start)
+            }
+            .Lazy | .Bad | .Named | .Invoke => {
+                let args: Vec<Need> = []
+                let next = at + 1
+                let end = next + n.size.to_u64()
+                while next < end {
+                    let arg = if c.code.nodes[next].part == .Arg { c.arg(next) } else { break }
+                    args.push(c.need_between(book, key, arg.from, arg.to))
+                    next = arg.to
+                }
+                if next < end { args = c.needs_between(book, key, next, end) }
+                if n.part == .Lazy || n.part == .Bad {
+                    need = c.need_of_call(book, key, n.op.to_u64(), args)
+                } else {
+                    let all: ArrayNeed = .No
+                    if n.part == .Invoke {
+                        let _ = pop_need(mut stack)
+                        all = .IfLarge
+                    } else if c.named(book, key, 0, n.a, n.b).is_some() {
+                        // A name can stand for a LAMBDA, which can give an array.
+                        all = .IfLarge
+                    }
+                    for arg in args { all = larger(all, arg.many) }
+                    need = Need { one: all, many: all }
+                }
+                at = end - 1
+            }
+            _ => {}
+        }
+        stack.push(need)
+        at += 1
+    }
+    stack
+}
+
+fn pop_need(mut s: Vec<Need>) -> Need { s.pop() catch { NotFound { .. } => Need {} } }
+
+fn Calc.need_of_leaf(mut c: Calc, book: sheet_model.Workbook, key: Key, n: Node, at: u64) -> ArrayNeed {
+    let count: u64 = 0
+    let cells: u64 = 0
+    let _ = c.each_use_between(book, key, at, at + 1) { mut _calc, place =>
+        count += 1
+        cells = place.area.cells()
+        count < 2
+    }
+    if count == 1 && cells > 1 { return .Yes }
+    if n.part != .Name { return .No }
+    let program = c.named(book, key, n.link, n.a, n.b) ?? return .No
+    let p = c.code.programs[program.to_u64()]
+    if p.len == 1 && c.code.nodes[p.start.to_u64()].part is .Number | .Text | .Bool | .Error | .Cell | .Area { return .No }
+    .IfLarge
+}
+
+/// Whether a function that describes a cell gets more than one, and so answers for each.
+fn Calc.gives_one_each(mut c: Calc, book: sheet_model.Workbook, key: Key, fun: Fun, args: [Need]) -> bool {
+    if !(fun is .Row | .Column | .Formulatext | .Isformula) || args.is_empty() { return false }
+    // The size of a computed reference is known only once it is calculated.
+    let at = args[0].leaf ?? return true
+    if c.code.nodes[at].part == .Missing { return false }
+    !c.each_use_between(book, key, at, at + 1) { mut _calc, place =>
+        let count = match fun {
+            .Row => place.area.rows().to_u64()
+            .Column => place.area.cols().to_u64()
+            _ => place.area.cells()
+        }
+        count <= 1
+    }
+}
+
+fn Calc.need_of_call(mut c: Calc, book: sheet_model.Workbook, key: Key, at: u64, args: [Need]) -> Need {
+    let fun = FUNCTIONS[at].fun
+    let kind = FUNCTIONS[at].kind
+    let need = Need {}
+    if kind == .Arrays && fun != .Sumproduct {
+        need = Need { one: .Yes, many: .Yes }
+    } else if fun is .Frequency | .Map | .Scan | .Byrow | .Bycol | .Makearray | .Textsplit | .Munit {
+        need = Need { one: .Yes, many: .Yes }
+    } else if c.gives_one_each(book, key, fun, args) {
+        need = Need { one: .Yes, many: .Yes }
+    } else if fun is .Xlookup | .Index | .Offset | .Indirect | .Choose | .Let | .Reduce {
+        need.one = .IfLarge
+    }
+    for i in 0..args.len() {
+        let inner: ArrayNeed = match kind {
+            .Arrays => .No
+            .Scalar | .Check => args[i].one
+            .Lazy => if fun is .Let | .Lambda { args[i].many } else { args[i].one }
+            _ => {
+                if kind == .Mixed && is_wide(fun, i.to_u32()) {
+                    .No
+                } else if takes_one(fun, i) {
+                    args[i].one
+                } else {
+                    args[i].many
+                }
+            }
+        }
+        need.one = larger(need.one, inner)
+        need.many = larger(need.many, inner)
+    }
+    need
+}
+
+/// Arguments of area functions that are single values.
+fn takes_one(fun: Fun, index: u64) -> bool {
+    match fun {
+        .Match | .Xmatch | .Lookup | .Xlookup | .Rank | .RankEq | .RankAvg | .Forecast | .ForecastLinear => index == 0
+        .Vlookup | .Hlookup => index == 0 || index == 2
+        .Index | .Large | .Small | .Percentile | .PercentileInc | .PercentileExc | .Quartile | .QuartileInc | .QuartileExc | .Countif | .Sumif | .Averageif => index == 1
+        .Countifs => index % 2 == 1
+        .Sumifs | .Averageifs | .Maxifs | .Minifs => index > 0 && index % 2 == 0
+        _ => false
+    }
+}

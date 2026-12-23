@@ -1,5 +1,40 @@
 /// `sheet_model`: what a workbook is made of, and how its numbers are shown.
 ///
-/// Different from Rust on purpose:
-/// - Nothing yet.
+/// - [[Workbook]], [[Sheet]], [[Rows]], [[Cell]] and [[Style]] are the model; tables, rules, drawings, charts, pivot tables
+///   and slicers hang on the sheet. Reading, writing and editing them is the work of other packages.
+/// - [[NumberFormat]] shows a value, [[parse_input]] reads what a person typed.
+///
+/// ## How a sheet keeps its cells
+///
+/// A sheet can have a million rows and many millions of cells. In Rust a cell has 64 bytes and points to its text and its
+/// formula, and blocks of rows are shared between copies of a workbook with `Arc`. Blood has no hidden counting of
+/// references: a value has one owner, and what is shared (`std.sync.Shared`) has to be given back by hand. So the parts are
+/// split in another way:
+///
+/// - A [[Cell]] has 24 bytes and copies like a number. Its text, its formula and what few cells have (an array, formatted
+///   runs) are numbers into pools of the [[Rows]]. A text that a sheet repeats, as columns of categories do, is stored
+///   once, and comparing two such cells compares two numbers.
+/// - A row is a sorted list of its cells, so an empty column costs nothing, and a row without gaps finds a cell without
+///   searching. Copying a row copies one stretch of memory and makes no other allocation.
+/// - Rows are in blocks of 512. A block keeps what is asked about whole sheets: the used area, and how many cells, formulas
+///   and errors it has. It keeps its rows by numbers that count from where it was made, so inserting a row above a
+///   million others only moves the blocks.
+/// - Undo does not share the old sheet: [[Rows.start_watching]] makes the rows put aside each block before its first
+///   change, and [[Rows.go_back]] swaps those in again. An edit of one cell copies one block, as it does with `Arc`, and
+///   everything else is neither copied nor counted.
+/// - [[Block.id]] stands for the content of a block, so what others work out from it (the cells that its formulas use, its
+///   layout) can be kept beside the sheet under this number.
+///
+/// The price: the pools only grow while a sheet is open. A text that no cell has any more goes when the sheet is copied to
+/// another one or saved and opened, not before. Earlier states need that, because they name texts by the same numbers.
+///
+/// ## Different from Rust on purpose
+///
+/// - Sizes are `f64` everywhere, where Rust has some `f32`.
+/// - `0.##` shows 0.001 as `0.`, as Excel does. Rust shows `0.00`, because it counts places of digits that were rounded away.
+/// - Large and small letters follow Unicode's mapping of one character to one, as Excel does.
+/// - Pivot tables name their cache by its place in `Workbook.pivot_caches`, and what needs both gets both.
+/// - Formats that were read are kept in a [[FormatCache]] that the caller holds. Rust keeps them for the whole process.
+/// - The width of a text comes from a closure, so that this package knows no fonts.
+/// - What a password is made of is here only as a type. Checking and making one belongs to the package that saves files.
 namespace sheet_model

@@ -1,0 +1,65 @@
+/// How quick the rows of a sheet are. `blood bench -k sheet_model`.
+namespace sheet_model
+
+fn bench_rows(rows: u32, cols: u32) -> Rows {
+    let r = Rows {}
+    for row in 0..rows {
+        for col in 0..cols {
+            let cell = Cell.at(col)
+            if col == 0 {
+                let id = r.add_text(if row % 3 == 0 { "North" } else { "A region with a long name" })
+                cell.set_text(id)
+            } else {
+                cell.set_number((row * col).to_f64())
+            }
+            r.put(row, cell)
+        }
+    }
+    r
+}
+
+/// Puts 1,000,000 cells one by one.
+pub fn bench_put_a_million_cells(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(bench_rows(100_000, 10).cell_count()) }
+    acc
+}
+
+/// Reads 1,000,000 cells in order.
+pub fn bench_read_a_million_cells(mut b: std.perf.Bencher) -> u64 {
+    let r = bench_rows(100_000, 10)
+    let acc = 0.0
+    while b.step() {
+        for place in r.iter() {
+            for cell in r.row(place).cells { acc += cell.number() ?? 0.0 }
+        }
+    }
+    acc.to_bits()
+}
+
+/// Changes one cell of 1,000,000 so that the change can be taken back, and takes it back.
+pub fn bench_change_a_cell_and_undo(mut b: std.perf.Bencher) -> u64 {
+    let r = bench_rows(100_000, 10)
+    let acc: u64 = 0
+    while b.step() {
+        r.start_watching()
+        r.set_value(50_000, 3, .Number(-1.0))
+        if r.stop_watching() is .Some(before) {
+            let _ = r.go_back(before)
+        }
+        acc = acc.wrapping_add(r.len())
+    }
+    acc
+}
+
+/// Inserts a row above 1,000,000 cells.
+pub fn bench_insert_a_row(mut b: std.perf.Bencher) -> u64 {
+    let r = bench_rows(100_000, 10)
+    let acc: u64 = 0
+    while b.step() {
+        r.insert_rows(7, 1)
+        r.delete_rows(7, 1)
+        acc = acc.wrapping_add(r.len())
+    }
+    acc
+}

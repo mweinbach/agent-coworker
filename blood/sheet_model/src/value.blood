@@ -1,0 +1,87 @@
+/// What a cell holds.
+namespace sheet_model
+
+@derive(Copy, Eq, Show)
+pub enum FileKind { Xlsx, Xls, Xlsb, Ods, Csv }
+
+pub fn FileKind.label(kind: FileKind) -> str {
+    match kind {
+        .Xlsx => "XLSX"
+        .Xls => "XLS"
+        .Xlsb => "XLSB"
+        .Ods => "ODS"
+        .Csv => "CSV"
+    }
+}
+
+@derive(Copy, Eq, Ord, Show)
+pub enum ErrorKind { Null, Div0, Value, Ref, Name, Num, Na, Spill, Calc, GettingData }
+
+const ERRORS: [ErrorKind; 10] = [.Null, .Div0, .Value, .Ref, .Name, .Num, .Na, .Spill, .Calc, .GettingData]
+
+pub fn ErrorKind.name(kind: ErrorKind) -> str {
+    match kind {
+        .Null => "#NULL!"
+        .Div0 => "#DIV/0!"
+        .Value => "#VALUE!"
+        .Ref => "#REF!"
+        .Name => "#NAME?"
+        .Num => "#NUM!"
+        .Na => "#N/A"
+        .Spill => "#SPILL!"
+        .Calc => "#CALC!"
+        .GettingData => "#GETTING_DATA"
+    }
+}
+
+/// The error with this name. Case does not matter.
+pub fn ErrorKind.parse(text: str) -> Option<ErrorKind> {
+    if !text.starts_with("#") { return .None }
+    for kind in ERRORS {
+        if kind.name().len() == text.len() && starts_with_ignoring_case(text, kind.name()) { return .Some(kind) }
+    }
+    .None
+}
+
+/// The error whose name starts `text`.
+pub fn ErrorKind.at_start_of(text: str) -> Option<ErrorKind> {
+    if !text.starts_with("#") { return .None }
+    for kind in ERRORS {
+        if starts_with_ignoring_case(text, kind.name()) { return .Some(kind) }
+    }
+    .None
+}
+
+/// Whether `text` starts with `start`. Only the case of ASCII letters is ignored.
+pub fn starts_with_ignoring_case(text: str, start: str) -> bool {
+    if text.len() < start.len() { return false }
+    for i in 0..start.len() {
+        if ascii_lower(text.byte(i)) != ascii_lower(start.byte(i)) { return false }
+    }
+    true
+}
+
+@inline
+pub fn ascii_lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// A value on its own. Cells keep theirs in the smaller form of [[Cell]].
+@derive(Eq, Show, Default)
+pub enum Value {
+    @std.Default(default)
+    Empty
+    Number(f64)
+    Text(str)
+    Bool(bool)
+    Error(ErrorKind)
+}
+
+pub fn Value.text(text: str) -> Value { .Text(text.clone()) }
+
+pub fn Value.is_empty(v: Value) -> bool { v is .Empty }
+
+pub fn Value.as_number(v: Value) -> Option<f64> {
+    match v {
+        .Number(n) => .Some(n)
+        _ => .None
+    }
+}

@@ -1,0 +1,347 @@
+/// What a formula is compiled to: a flat list of parts that is run from left to right.
+///
+/// `A1*2+SUM(B1:B9)` becomes `A1 2 * B1:B9 SUM +`, where each part takes what the ones before it left. References count from
+/// the cell of the formula unless they have a dollar sign, so a formula that was filled down a column is compiled to the
+/// same code in every row and is kept once. Nothing here needs recursion, however long a formula is.
+namespace sheet_formulas
+
+@derive(Copy, Eq)
+enum Part {
+    /// `a` and `b` are the bits.
+    Number
+    /// `a` is the number of the text.
+    Text
+    Bool
+    /// `error` says which one.
+    Error
+    /// An argument left out between two commas.
+    Missing
+    /// An array in braces. `a` is its place in `arrays`.
+    Array
+    /// `a` is the row and `b` the column.
+    Cell
+    /// `c` and `d` are the row and column of the other corner.
+    Area
+    /// `a` is the number of the name as written, `b` that of the name in small letters.
+    Name
+    /// `a` is the name of the table, `b` what follows in brackets.
+    Table
+    Negate
+    Percent
+    /// `operator` says what it does.
+    Binary
+    /// The area from one reference to another, when an end is computed.
+    Range
+    Intersect
+    /// Takes `a` areas.
+    Union
+    /// All cells filled by the array formula in a cell.
+    Spill
+    /// The one value that lines up with the formula's cell.
+    Single
+    /// A function with `a` arguments, which come before it. `op` is its place in [[FUNCTIONS]].
+    Call
+    /// A function that decides which arguments are calculated. They follow in `size` parts, each after an `Arg`.
+    Lazy
+    /// A call of something that is not a function here, such as a variable with a LAMBDA. As `Lazy`, with names as in `Name`.
+    Named
+    /// A function with a number of arguments that it cannot take. They follow in `size` parts and are not calculated.
+    Bad
+    /// A call of what comes before it. Its `a` arguments follow as those of `Lazy`.
+    Invoke
+    /// Starts an argument that has `size` parts.
+    Arg
+}
+
+/// The part is inside an argument that is calculated position by position.
+const WIDE: u8 = 1
+/// Only the value of the cell is wanted, and nothing that comes in between can fail.
+const READS: u8 = 2
+const ROW_FIXED: u8 = 4
+const COL_FIXED: u8 = 8
+const LAST_ROW_FIXED: u8 = 16
+const LAST_COL_FIXED: u8 = 32
+
+@derive(Copy, Eq)
+struct Node {
+    part: Part
+    operator: Operator = .Add
+    error: sheet_model.ErrorKind = .Null
+    flags: u8 = 0
+    op: u16 = 0
+    size: u32 = 0
+    /// The place of the sheet in `prefixes` plus one, or 0 for the own sheet.
+    link: u32 = 0
+    a: u32 = 0
+    b: u32 = 0
+    c: u32 = 0
+    d: u32 = 0
+}
+
+@inline
+fn Node.number(n: Node) -> f64 { std.f64.from_bits(n.a.to_u64() | n.b.to_u64() << 32) }
+
+@inline
+fn Node.is_wide(n: Node) -> bool { n.flags & WIDE != 0 }
+
+/// Where the reference of a `Cell` or `Area` is for the formula of a cell. What leaves the sheet comes in on the other side.
+@inline
+fn Node.area(n: Node, row: u32, col: u32) -> sheet_model.Area {
+    let top = if n.flags & ROW_FIXED != 0 { n.a } else { (n.a + row) & ROW_MASK }
+    let left = if n.flags & COL_FIXED != 0 { n.b } else { (n.b + col) & COL_MASK }
+    if n.part == .Cell { return sheet_model.Area.cell(top, left) }
+    let bottom = if n.flags & LAST_ROW_FIXED != 0 { n.c } else { (n.c + row) & ROW_MASK }
+    let right = if n.flags & LAST_COL_FIXED != 0 { n.d } else { (n.d + col) & COL_MASK }
+    sheet_model.Area.new(top, left, bottom, right)
+}
+
+/// Whether the reference stays on the sheet when the formula is taken from one cell to another.
+fn Node.stays(n: Node, from: Key, to: Key) -> bool {
+    if n.flags & ROW_FIXED == 0 && leaves(n.a, from.row, to.row, ROW_MASK) { return false }
+    if n.flags & COL_FIXED == 0 && leaves(n.b, from.col, to.col, COL_MASK) { return false }
+    if n.part == .Cell { return true }
+    if n.flags & LAST_ROW_FIXED == 0 && leaves(n.c, from.row, to.row, ROW_MASK) { return false }
+    n.flags & LAST_COL_FIXED != 0 || !leaves(n.d, from.col, to.col, COL_MASK)
+}
+
+fn leaves(delta: u32, from: u32, to: u32, mask: u32) -> bool {
+    let place = ((delta + from) & mask).to_i64() + to.to_i64() - from.to_i64()
+    place < 0 || place > mask.to_i64()
+}
+
+const ROW_MASK: u32 = sheet_model.MAX_ROWS - 1
+const COL_MASK: u32 = sheet_model.MAX_COLS - 1
+
+/// The code of a formula: parts from `start` on, which leave one result.
+@derive(Copy)
+struct Program { start: u32, len: u32, hash: u64, traits: u32 }
+
+/// Its result can change although no cell that it names did.
+const VOLATILE: u32 = 1
+/// The same because of random numbers.
+const RANDOM: u32 = 2
+/// It has a name, and what that stands for can have all of these.
+const HAS_NAMES: u32 = 4
+/// Which cells it names depends on more than its text.
+const MOVES: u32 = 8
+/// It calls SUBTOTAL or AGGREGATE.
+const TOTALS: u32 = 16
+
+/// The program of formulas that cannot be read.
+const UNREADABLE: u32 = 0
+
+/// Compiled formulas with what they share.
+struct Code {
+    nodes: Vec<Node> = []
+    texts: sheet_model.Texts = sheet_model.Texts {}
+    prefixes: Vec<SheetPrefix> = []
+    arrays: Vec<Array> = []
+    /// By the number of what was written.
+    known_prefixes: std.BTreeMap<u32, u32>
+    known_arrays: std.BTreeMap<u32, u32>
+    /// The first one is [[UNREADABLE]].
+    programs: Vec<Program>
+    /// Programs by the place of their hash, or 0. Its length is a power of two.
+    slots: Vec<u32> = []
+}
+
+fn Code.new() -> Code {
+    Code {
+        known_prefixes: std.BTreeMap.new()
+        known_arrays: std.BTreeMap.new()
+        programs: [Program { start: 0, len: 0, hash: 0, traits: VOLATILE | MOVES }]
+    }
+}
+
+/// A number for a name in which large and small letters are the same.
+fn hash_name(name: str) -> u64 {
+    let b: [u8] = name
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..b.len() { h = (h ^ sheet_model.ascii_lower(b[i]).to_u64()).wrapping_mul(0x0000_0100_0000_01b3) }
+    h ^ h >> 29
+}
+
+/// The place of a function in [[FUNCTIONS]].
+fn function_at(name: str) -> Option<u64> {
+    let slot = hash_name(name) & (FUNCTION_PLACES.len() - 1)
+    loop {
+        let at = FUNCTION_PLACES[slot].to_u64()
+        if at == 0 { return .None }
+        let (start, end) = (NAME_STARTS[at - 1].to_u64(), NAME_STARTS[at].to_u64())
+        if std.text.eq_ignore_ascii_case(FUNCTION_NAMES[start..end], name) { return .Some(at - 1) }
+        slot = (slot + 1) & (FUNCTION_PLACES.len() - 1)
+    }
+}
+
+/// Compiles the formula of a cell and gives the number of its program.
+fn Code.compile(mut c: Code, formula: str, row: u32, col: u32) -> u32 {
+    (try c.try_compile(formula, row, col)).ok() ?? UNREADABLE
+}
+
+fn Code.try_compile(mut c: Code, formula: str, row: u32, col: u32) -> u32 fails { Wrong } {
+    let start = c.nodes.len()
+    let done = try parse_into(mut c, formula, row, col)
+    if done is .Err(wrong) {
+        c.nodes.truncate(start)
+        fail wrong
+    }
+    c.keep(start)
+}
+
+/// Makes a program of the parts from `start` on, or finds the one that is the same.
+fn Code.keep(mut c: Code, start: u64) -> u32 {
+    let hash = hash_nodes(c.nodes, start)
+    if c.programs.len() * 2 > c.slots.len() { c.grow() }
+    let mask = c.slots.len() - 1
+    let slot = hash & mask
+    let free: Option<u64> = .None
+    let len = c.nodes.len() - start
+    // Formulas that were made to fall on the same place are stored more than once.
+    for _ in 0u64..24 {
+        let id = c.slots[slot]
+        if id == 0 {
+            free = .Some(slot)
+            break
+        }
+        let known = c.programs[id.to_u64()]
+        if known.hash == hash && known.len.to_u64() == len && c.is_same(known.start.to_u64(), start, len) {
+            c.nodes.truncate(start)
+            return id
+        }
+        slot = (slot + 1) & mask
+    }
+    let id = c.programs.len().to_u32()
+    let traits = c.traits_of(start)
+    c.programs.push(Program { start: start.to_u32(), len: len.to_u32(), hash, traits })
+    if free is .Some(at) { c.slots[at] = id }
+    id
+}
+
+fn Code.is_same(c: Code, a: u64, b: u64, len: u64) -> bool {
+    for i in 0..len {
+        if c.nodes[a + i] != c.nodes[b + i] { return false }
+    }
+    true
+}
+
+fn Code.grow(mut c: Code) {
+    let size: u64 = if c.slots.is_empty() { 256 } else { c.slots.len() * 2 }
+    let slots: Vec<u32> = Vec.filled(size, 0)
+    for i in 1..c.programs.len() {
+        let slot = c.programs[i].hash & (size - 1)
+        for _ in 0u64..24 {
+            if slots[slot] == 0 {
+                slots[slot] = i.to_u32()
+                break
+            }
+            slot = (slot + 1) & (size - 1)
+        }
+    }
+    c.slots = slots
+}
+
+/// Numbers for the hash of a program.
+fn Part.number(p: Part) -> u64 {
+    match p {
+        .Number => 0
+        .Text => 1
+        .Bool => 2
+        .Error => 3
+        .Missing => 4
+        .Array => 5
+        .Cell => 6
+        .Area => 7
+        .Name => 8
+        .Table => 9
+        .Negate => 10
+        .Percent => 11
+        .Binary => 12
+        .Range => 13
+        .Intersect => 14
+        .Union => 15
+        .Spill => 16
+        .Single => 17
+        .Call => 18
+        .Lazy => 19
+        .Named => 20
+        .Bad => 21
+        .Invoke => 22
+        .Arg => 23
+    }
+}
+
+fn Operator.number(o: Operator) -> u64 {
+    match o {
+        .Add => 0
+        .Subtract => 1
+        .Multiply => 2
+        .Divide => 3
+        .Power => 4
+        .Join => 5
+        .Equal => 6
+        .NotEqual => 7
+        .Less => 8
+        .LessOrEqual => 9
+        .Greater => 10
+        .GreaterOrEqual => 11
+        .Percent => 12
+        .Colon => 13
+        .At => 14
+        .Hash => 15
+    }
+}
+
+fn hash_nodes(nodes: [Node], start: u64) -> u64 {
+    let h: u64 = 0x9E37_79B9_7F4A_7C15
+    for i in start..nodes.len() {
+        let n = nodes[i]
+        let head = n.part.number() | n.operator.number() << 5 | n.flags.to_u64() << 9 | n.op.to_u64() << 17 | n.size.to_u64() << 33
+        h = mix(mix(mix(h, head), n.a.to_u64() | n.b.to_u64() << 32), n.c.to_u64() | n.d.to_u64() << 32 ^ n.link.to_u64() << 20)
+    }
+    h
+}
+
+@inline
+fn mix(h: u64, x: u64) -> u64 {
+    let v = (h ^ x).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    (v ^ v >> 29).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ v >> 32
+}
+
+fn Code.traits_of(c: Code, start: u64) -> u32 {
+    let traits: u32 = 0
+    for i in start..c.nodes.len() {
+        let n = c.nodes[i]
+        match n.part {
+            .Name | .Named => { traits |= HAS_NAMES | MOVES }
+            .Table | .Invoke => { traits |= MOVES }
+            .Range => { traits |= VOLATILE }
+            .Spill => { traits |= VOLATILE | MOVES }
+            .Call | .Lazy | .Bad => {
+                match FUNCTIONS[n.op.to_u64()].fun {
+                    .Today | .Now | .Offset | .Indirect | .Cell | .Sheet | .Sheets => { traits |= VOLATILE }
+                    .Rand | .Randbetween => { traits |= RANDOM }
+                    .Subtotal | .Aggregate => { traits |= TOTALS }
+                    _ => {}
+                }
+            }
+            // A range of sheets depends on their order.
+            .Cell | .Area => {
+                if n.link != 0 && c.prefixes[(n.link - 1).to_u64()].last.is_some() { traits |= MOVES }
+            }
+            _ => {}
+        }
+    }
+    traits
+}
+
+/// The number for the sheet of a reference, for `link`.
+fn Code.add_prefix(mut c: Code, raw: str) -> u32 {
+    let text = c.texts.add(raw)
+    if c.known_prefixes.get_cloned(text) is .Some(id) { return id }
+    c.prefixes.push(read_prefix(raw))
+    let id = c.prefixes.len().to_u32()
+    c.known_prefixes.insert(text, id)
+    id
+}
+
+fn Code.text(c: Code, id: u32) -> view str { c.texts.get(id) }

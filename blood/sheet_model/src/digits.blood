@@ -1,0 +1,248 @@
+/// Numbers as decimal digits, with the 15 significant digits that Excel keeps.
+namespace sheet_model
+
+const TENS: [u64; 19] = [
+    1, 10, 100, 1000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000, 100_000_000_000,
+    1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000, 1_000_000_000_000_000, 10_000_000_000_000_000,
+    100_000_000_000_000_000, 1_000_000_000_000_000_000,
+]
+
+/// Powers of ten that a float holds exactly.
+const EXACT_TENS: [f64; 23] = [
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21,
+    1e22,
+]
+
+/// A number that is not negative: 0.d1d2d3... times 10 to the `point`. `digits` holds the `count` digits as one number, whose
+/// last digit is not zero.
+@derive(Copy)
+struct Decimal { digits: u64 = 0, count: i32 = 0, point: i32 = 0 }
+
+/// Rounds to 15 significant digits. A number right between two of them takes the even one.
+fn Decimal.new(value: f64) -> Decimal {
+    let size = value.abs()
+    if size == 0.0 || !size.is_finite() { return Decimal {} }
+    let digits: u64 = 0
+    let point: i32 = 15
+    if size < 1e15 && size.trunc() == size {
+        digits = size.to_u64()
+        while digits < 100_000_000_000_000 {
+            digits = digits * 10
+            point -= 1
+        }
+    } else {
+        // Such as 1.23456789012345e-07.
+        let text = ""
+        std.text.push_f64_sci(mut text, size, 14)
+        let raw: [u8] = text
+        digits = (raw[0] - '0').to_u64()
+        for i in 2..16 { digits = digits * 10 + (raw[i] - '0').to_u64() }
+        let exponent: i32 = 0
+        for i in 18..raw.len() { exponent = exponent * 10 + (raw[i] - '0').to_i32() }
+        if raw[17] == '-' { exponent = -exponent }
+        point = exponent + 1
+        // The text rounds up what is right in between.
+        if digits & 1 == 1 && is_between(size, digits, point - 15) { digits -= 1 }
+    }
+    let d = Decimal { digits: digits, count: 15, point: point }
+    d.trim()
+    d
+}
+
+/// Whether `size` is exactly half a step below `digits` times 10 to the `power`.
+fn is_between(size: f64, digits: u64, power: i32) -> bool {
+    let middle = (2 * digits - 1).to_f64() * 0.5
+    // Otherwise so many digits do not end within the bits of a float.
+    if power < -22 || power > 2 { return false }
+    if power <= 0 {
+        let ten = EXACT_TENS[(-power).to_u64()]
+        let product = size * ten
+        return product == middle && std.f64.fma(size, ten, -product) == 0.0
+    }
+    let ten = EXACT_TENS[power.to_u64()]
+    let product = middle * ten
+    product == size && std.f64.fma(middle, ten, -product) == 0.0
+}
+
+fn Decimal.trim(mut d: Decimal) {
+    if d.digits == 0 {
+        d.count = 0
+        return
+    }
+    while d.digits % 1000 == 0 {
+        d.digits = d.digits / 1000
+        d.count -= 3
+    }
+    while d.digits % 10 == 0 {
+        d.digits = d.digits / 10
+        d.count -= 1
+    }
+}
+
+@inline
+fn Decimal.is_zero(d: Decimal) -> bool { d.digits == 0 }
+
+/// Rounds half away from zero, keeping so many digits after the point.
+fn Decimal.round(mut d: Decimal, decimals: i32) {
+    let keep = d.point + decimals
+    if keep < 0 {
+        d.digits = 0
+        d.count = 0
+        return
+    }
+    if keep >= d.count { return }
+    let step = TENS[(d.count - keep).to_u64()]
+    let rest = d.digits % step
+    d.digits = d.digits / step
+    d.count = keep
+    if rest >= step / 2 {
+        d.digits += 1
+        if d.digits == TENS[keep.to_u64()] {
+            d.count += 1
+            d.point += 1
+        }
+    }
+    d.trim()
+}
+
+/// The digit at a place, counted from the first one.
+@inline
+fn Decimal.digit(d: Decimal, at: i32) -> u8 {
+    if at < 0 || at >= d.count { return 0 }
+    (d.digits / TENS[(d.count - 1 - at).to_u64()] % 10).to_u8()
+}
+
+/// The digit at a place after the point, counted from zero.
+@inline
+fn Decimal.decimal(d: Decimal, place: i32) -> u8 { d.digit(d.point + place) }
+
+/// How many digits there are before the point. None for numbers below one.
+@inline
+fn Decimal.whole_digits(d: Decimal) -> i32 { if d.digits == 0 || d.point < 0 { 0 } else { d.point } }
+
+@inline
+fn Decimal.decimals_used(d: Decimal) -> i32 { if d.digits == 0 || d.count < d.point { 0 } else { d.count - d.point } }
+
+/// Appends the digits before the point, without zeros in front.
+fn Decimal.push_whole(d: Decimal, mut s: str) {
+    let whole = d.whole_digits()
+    if whole == 0 { return }
+    if whole >= d.count {
+        std.text.push_u64(mut s, d.digits)
+        for _ in d.count..whole { s.push("0") }
+        return
+    }
+    std.text.push_u64(mut s, d.digits / TENS[(d.count - whole).to_u64()])
+}
+
+/// Appends the point and what stands after it, unless there is nothing.
+fn Decimal.push_decimals(d: Decimal, mut s: str) {
+    let used = d.decimals_used()
+    if used == 0 { return }
+    s.push(".")
+    if d.point < 0 {
+        for _ in d.point..0 { s.push("0") }
+        push_padded(mut s, d.digits, d.count.to_u64())
+        return
+    }
+    push_padded(mut s, d.digits % TENS[used.to_u64()], used.to_u64())
+}
+
+fn push_scientific(mut s: str, value: f64, decimals: i32) {
+    let digits = Decimal.new(value)
+    let shift = digits.point - 1
+    digits.point = 1
+    digits.round(decimals)
+    // Rounding 9.99 up to 10.0 moves the point.
+    let exponent = shift + digits.point - 1
+    digits.point = 1
+    digits.push_whole(mut s)
+    digits.push_decimals(mut s)
+    s.push(if exponent < 0 { "E-" } else { "E+" })
+    push_padded(mut s, exponent.unsigned_abs().to_u64(), 2)
+}
+
+/// A number in the General format, at most 11 characters wide without its sign.
+pub fn general(value: f64) -> str {
+    let s = ""
+    push_general(mut s, value)
+    s
+}
+
+pub fn push_general(mut s: str, value: f64) {
+    if value == 0.0 {
+        s.push("0")
+        return
+    }
+    if !value.is_finite() {
+        s.push("#NUM!")
+        return
+    }
+    if value < 0.0 { s.push("-") }
+    let size = value.abs()
+    if size >= 1e11 {
+        push_scientific(mut s, size, 5)
+        return
+    }
+    let digits = Decimal.new(size)
+    let whole = std.num.max(digits.point, 1)
+    let decimals = std.num.max(10 - whole, 0)
+    if size < 1e-4 && digits.decimals_used() > decimals {
+        push_scientific(mut s, size, 5)
+        return
+    }
+    digits.round(decimals)
+    let count = digits.whole_digits()
+    if count > 11 {
+        s.push("1E+11")
+        return
+    }
+    if count == 0 { s.push("0") }
+    digits.push_whole(mut s)
+    digits.push_decimals(mut s)
+}
+
+/// A number with all the digits Excel keeps, as shown in the formula bar.
+pub fn full_precision(value: f64) -> str {
+    let s = ""
+    push_full_precision(mut s, value)
+    s
+}
+
+pub fn push_full_precision(mut s: str, value: f64) {
+    if !value.is_finite() {
+        s.push("#NUM!")
+        return
+    }
+    let size = value.abs()
+    if value < 0.0 { s.push("-") }
+    if size != 0.0 && !(size >= 1e-9 && size < 1e21) {
+        push_scientific(mut s, size, 14)
+        return
+    }
+    let digits = Decimal.new(size)
+    if digits.whole_digits() == 0 { s.push("0") }
+    digits.push_whole(mut s)
+    digits.push_decimals(mut s)
+}
+
+/// The value with 15 significant digits, which is what Excel compares and shows.
+pub fn round_to_digits(value: f64) -> f64 {
+    if value == 0.0 || !value.is_finite() { return value }
+    let d = Decimal.new(value)
+    let power = d.point - d.count
+    let size = d.digits.to_f64()
+    let rounded = 0.0
+    if power >= 0 && power <= 22 {
+        rounded = size * EXACT_TENS[power.to_u64()]
+    } else if power < 0 && power >= -22 {
+        rounded = size / EXACT_TENS[(-power).to_u64()]
+    } else {
+        let text = ""
+        std.text.push_u64(mut text, d.digits)
+        text.push("e")
+        std.text.push_i64(mut text, power.to_i64())
+        rounded = parse_float(text) ?? value.abs()
+    }
+    if value < 0.0 { -rounded } else { rounded }
+}

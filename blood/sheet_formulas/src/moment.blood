@@ -1,0 +1,29 @@
+/// What a calculation cannot know by itself.
+namespace sheet_formulas
+
+/// The time for `NOW` and `TODAY`, and where the numbers of `RAND` start.
+@derive(Copy, Eq, Show, Default)
+pub struct Moment {
+    /// The local time as a serial number of the workbook, see [[now_serial]].
+    pub now: f64 = 0.0
+    pub seed: u64 = 0
+}
+
+/// A time as a serial number. `seconds` are those since 1970 as a clock on the wall counts them, so with the offset of the
+/// time zone.
+pub fn now_serial(seconds: i64, date1904: bool) -> f64 {
+    let days = seconds.div_floor(86_400) + 25_569
+    let shift = if date1904 { sheet_model.DAYS_1904 } else { 0.0 }
+    days.to_f64() - shift + seconds.rem_floor(86_400).to_f64() / 86_400.0
+}
+
+/// Random numbers that are the same for the same start.
+@derive(Copy)
+struct Random { seed: u64, drawn: u64 = 0 }
+
+/// The next number, from 0 up to but not including 1.
+fn Random.next(mut r: Random) -> f64 {
+    r.drawn += 1
+    let bits = mix(mix(r.seed, r.drawn), 0x517C_C1B7_2722_0A95)
+    (bits >> 11).to_f64() / 9_007_199_254_740_992.0
+}

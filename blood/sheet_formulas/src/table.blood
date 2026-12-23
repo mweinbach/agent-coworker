@@ -1,0 +1,731 @@
+/// The functions that formulas can use. The code of each is found by its [[Fun]].
+namespace sheet_formulas
+
+/// How a function gets its arguments.
+@derive(Copy, Eq)
+enum Kind {
+    /// Works on single values and passes errors on. Arrays give an array of results.
+    Scalar
+    /// Like `Scalar`, but looks at errors itself.
+    Check
+    /// Gets areas and arrays whole.
+    Operands
+    /// Like `Operands`, and calculates its arguments position by position.
+    Arrays
+    /// Like `Operands`, and calculates some of its arguments position by position, see [[is_wide]].
+    Mixed
+    /// Like `Operands`, and calculates something else before its own result: a LAMBDA or a reference in a text.
+    Calls
+    /// Decides which arguments to calculate.
+    Lazy
+}
+
+/// `max` is 255 when there can be any number of arguments.
+@derive(Copy)
+struct Function { min: u32, max: u32, kind: Kind, subject: Subject, fun: Fun }
+
+/// The file that has the code.
+@derive(Copy, Eq)
+enum Subject { Arrays, Dates, Finance, Logic, Lookup, Math, Pivot, Stats, Text }
+
+@derive(Copy, Eq)
+enum Fun {
+    Abs
+    Acos
+    Acosh
+    Acot
+    Address
+    Aggregate
+    And
+    Arabic
+    Areas
+    Asin
+    Asinh
+    Atan
+    Atan2
+    Atanh
+    Avedev
+    Average
+    Averagea
+    Averageif
+    Averageifs
+    Base
+    Bin2dec
+    BinomDist
+    Bitand
+    Bitor
+    Bitxor
+    Bycol
+    Byrow
+    Ceiling
+    CeilingMath
+    CeilingPrecise
+    Cell
+    Char
+    Choose
+    Choosecols
+    Chooserows
+    Clean
+    Code
+    Column
+    Columns
+    Combin
+    Combina
+    Concat
+    Concatenate
+    Confidence
+    ConfidenceNorm
+    Correl
+    Cos
+    Cosh
+    Cot
+    Count
+    Counta
+    Countblank
+    Countif
+    Countifs
+    Covar
+    CovarianceP
+    CovarianceS
+    Csc
+    Cumipmt
+    Cumprinc
+    Date
+    Datedif
+    Datevalue
+    Day
+    Days
+    Days360
+    Db
+    Ddb
+    Dec2bin
+    Dec2hex
+    Dec2oct
+    Decimal
+    Degrees
+    Devsq
+    Dollar
+    Drop
+    Edate
+    Effect
+    Eomonth
+    ErrorType
+    Even
+    Exact
+    Exp
+    Expand
+    ExponDist
+    Fact
+    Factdouble
+    FalseValue
+    Filter
+    Find
+    Fixed
+    Floor
+    FloorMath
+    FloorPrecise
+    Forecast
+    ForecastLinear
+    Formulatext
+    Frequency
+    Fv
+    Gcd
+    Geomean
+    Getpivotdata
+    Harmean
+    Hex2dec
+    Hlookup
+    Hour
+    Hstack
+    Hyperlink
+    If
+    Iferror
+    Ifna
+    Ifs
+    Index
+    Indirect
+    Int
+    Intercept
+    Ipmt
+    Irr
+    Isblank
+    Iserr
+    Iserror
+    Iseven
+    Isformula
+    Islogical
+    Isna
+    Isnontext
+    Isnumber
+    IsoCeiling
+    Isodd
+    Isoweeknum
+    Isref
+    Istext
+    Kurt
+    Lambda
+    Large
+    Lcm
+    Left
+    Len
+    Let
+    Ln
+    Log
+    Log10
+    Lookup
+    Lower
+    Makearray
+    Map
+    Match
+    Max
+    Maxa
+    Maxifs
+    Mdeterm
+    Median
+    Mid
+    Min
+    Mina
+    Minifs
+    Minute
+    Minverse
+    Mirr
+    Mmult
+    Mod
+    Mode
+    ModeSngl
+    Month
+    Mround
+    Munit
+    N
+    Na
+    Networkdays
+    NetworkdaysIntl
+    Nominal
+    NormDist
+    NormInv
+    NormSDist
+    NormSInv
+    Normdist
+    Norminv
+    Normsdist
+    Normsinv
+    Not
+    Now
+    Nper
+    Npv
+    Numbervalue
+    Oct2dec
+    Odd
+    Offset
+    Or
+    Pduration
+    Pearson
+    Percentile
+    PercentileExc
+    PercentileInc
+    Percentrank
+    PercentrankInc
+    Permut
+    Pi
+    Pmt
+    PoissonDist
+    Power
+    Ppmt
+    Product
+    Proper
+    Pv
+    Quartile
+    QuartileExc
+    QuartileInc
+    Quotient
+    Radians
+    Rand
+    Randbetween
+    Rank
+    RankAvg
+    RankEq
+    Rate
+    Reduce
+    Replace
+    Rept
+    Right
+    Roman
+    Round
+    Rounddown
+    Roundup
+    Row
+    Rows
+    Rri
+    Rsq
+    Scan
+    Search
+    Sec
+    Second
+    Sequence
+    Seriessum
+    Sheet
+    Sheets
+    Sign
+    Sin
+    Single
+    Sinh
+    Skew
+    Sln
+    Slope
+    Small
+    Sort
+    Sortby
+    Sqrt
+    Sqrtpi
+    Standardize
+    Stdev
+    StdevP
+    StdevS
+    Stdevp
+    Steyx
+    Substitute
+    Subtotal
+    Sum
+    Sumif
+    Sumifs
+    Sumproduct
+    Sumsq
+    Sumx2my2
+    Sumx2py2
+    Sumxmy2
+    Switch
+    Syd
+    T
+    Take
+    Tan
+    Tanh
+    Text
+    Textafter
+    Textbefore
+    Textjoin
+    Textsplit
+    Time
+    Timevalue
+    Tocol
+    Today
+    Torow
+    Transpose
+    Trim
+    Trimmean
+    TrueValue
+    Trunc
+    Type
+    Unichar
+    Unicode
+    Unique
+    Upper
+    Value
+    Var
+    VarP
+    VarS
+    Varp
+    Vlookup
+    Vstack
+    Weekday
+    Weeknum
+    Workday
+    WorkdayIntl
+    Wrapcols
+    Wraprows
+    Xirr
+    Xlookup
+    Xmatch
+    Xnpv
+    Xor
+    Year
+    Yearfrac
+}
+
+/// Sorted by name.
+/// Their names are in [[FUNCTION_NAMES]].
+const FUNCTIONS: [Function; 309] = [
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Abs }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Acos }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Acosh }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Acot }
+    Function { min: 2, max: 5, kind: .Scalar, subject: .Lookup, fun: .Address }
+    Function { min: 3, max: 255, kind: .Mixed, subject: .Math, fun: .Aggregate }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Logic, fun: .And }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Arabic }
+    Function { min: 1, max: 1, kind: .Operands, subject: .Lookup, fun: .Areas }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Asin }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Asinh }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Atan }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Math, fun: .Atan2 }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Atanh }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .Avedev }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .Average }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .Averagea }
+    Function { min: 2, max: 3, kind: .Operands, subject: .Stats, fun: .Averageif }
+    Function { min: 3, max: 255, kind: .Operands, subject: .Stats, fun: .Averageifs }
+    Function { min: 2, max: 3, kind: .Scalar, subject: .Math, fun: .Base }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Bin2dec }
+    Function { min: 4, max: 4, kind: .Scalar, subject: .Stats, fun: .BinomDist }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Math, fun: .Bitand }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Math, fun: .Bitor }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Math, fun: .Bitxor }
+    Function { min: 2, max: 2, kind: .Calls, subject: .Logic, fun: .Bycol }
+    Function { min: 2, max: 2, kind: .Calls, subject: .Logic, fun: .Byrow }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Math, fun: .Ceiling }
+    Function { min: 1, max: 3, kind: .Scalar, subject: .Math, fun: .CeilingMath }
+    Function { min: 1, max: 2, kind: .Scalar, subject: .Math, fun: .CeilingPrecise }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Lookup, fun: .Cell }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Text, fun: .Char }
+    Function { min: 2, max: 255, kind: .Lazy, subject: .Logic, fun: .Choose }
+    Function { min: 2, max: 255, kind: .Arrays, subject: .Arrays, fun: .Choosecols }
+    Function { min: 2, max: 255, kind: .Arrays, subject: .Arrays, fun: .Chooserows }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Text, fun: .Clean }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Text, fun: .Code }
+    Function { min: 0, max: 1, kind: .Operands, subject: .Lookup, fun: .Column }
+    Function { min: 1, max: 1, kind: .Operands, subject: .Lookup, fun: .Columns }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Math, fun: .Combin }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Math, fun: .Combina }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Text, fun: .Concat }
+    Function { min: 1, max: 255, kind: .Scalar, subject: .Text, fun: .Concatenate }
+    Function { min: 3, max: 3, kind: .Scalar, subject: .Stats, fun: .Confidence }
+    Function { min: 3, max: 3, kind: .Scalar, subject: .Stats, fun: .ConfidenceNorm }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Stats, fun: .Correl }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Cos }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Cosh }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Cot }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .Count }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .Counta }
+    Function { min: 1, max: 1, kind: .Operands, subject: .Stats, fun: .Countblank }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Stats, fun: .Countif }
+    Function { min: 2, max: 255, kind: .Operands, subject: .Stats, fun: .Countifs }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Stats, fun: .Covar }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Stats, fun: .CovarianceP }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Stats, fun: .CovarianceS }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Csc }
+    Function { min: 6, max: 6, kind: .Scalar, subject: .Finance, fun: .Cumipmt }
+    Function { min: 6, max: 6, kind: .Scalar, subject: .Finance, fun: .Cumprinc }
+    Function { min: 3, max: 3, kind: .Scalar, subject: .Dates, fun: .Date }
+    Function { min: 3, max: 3, kind: .Scalar, subject: .Dates, fun: .Datedif }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Text, fun: .Datevalue }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Dates, fun: .Day }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Dates, fun: .Days }
+    Function { min: 2, max: 3, kind: .Scalar, subject: .Dates, fun: .Days360 }
+    Function { min: 4, max: 5, kind: .Scalar, subject: .Finance, fun: .Db }
+    Function { min: 4, max: 5, kind: .Scalar, subject: .Finance, fun: .Ddb }
+    Function { min: 1, max: 2, kind: .Scalar, subject: .Math, fun: .Dec2bin }
+    Function { min: 1, max: 2, kind: .Scalar, subject: .Math, fun: .Dec2hex }
+    Function { min: 1, max: 2, kind: .Scalar, subject: .Math, fun: .Dec2oct }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Math, fun: .Decimal }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Degrees }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .Devsq }
+    Function { min: 1, max: 2, kind: .Scalar, subject: .Text, fun: .Dollar }
+    Function { min: 2, max: 3, kind: .Arrays, subject: .Arrays, fun: .Drop }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Dates, fun: .Edate }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Finance, fun: .Effect }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Dates, fun: .Eomonth }
+    Function { min: 1, max: 1, kind: .Check, subject: .Logic, fun: .ErrorType }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Even }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Text, fun: .Exact }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Exp }
+    Function { min: 2, max: 4, kind: .Arrays, subject: .Arrays, fun: .Expand }
+    Function { min: 3, max: 3, kind: .Scalar, subject: .Stats, fun: .ExponDist }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Fact }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Factdouble }
+    Function { min: 0, max: 0, kind: .Scalar, subject: .Logic, fun: .FalseValue }
+    Function { min: 2, max: 3, kind: .Arrays, subject: .Arrays, fun: .Filter }
+    Function { min: 2, max: 3, kind: .Scalar, subject: .Text, fun: .Find }
+    Function { min: 1, max: 3, kind: .Scalar, subject: .Text, fun: .Fixed }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Math, fun: .Floor }
+    Function { min: 1, max: 3, kind: .Scalar, subject: .Math, fun: .FloorMath }
+    Function { min: 1, max: 2, kind: .Scalar, subject: .Math, fun: .FloorPrecise }
+    Function { min: 3, max: 3, kind: .Operands, subject: .Stats, fun: .Forecast }
+    Function { min: 3, max: 3, kind: .Operands, subject: .Stats, fun: .ForecastLinear }
+    Function { min: 1, max: 1, kind: .Operands, subject: .Lookup, fun: .Formulatext }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Stats, fun: .Frequency }
+    Function { min: 3, max: 5, kind: .Scalar, subject: .Finance, fun: .Fv }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Math, fun: .Gcd }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .Geomean }
+    Function { min: 2, max: 254, kind: .Operands, subject: .Pivot, fun: .Getpivotdata }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .Harmean }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Hex2dec }
+    Function { min: 3, max: 4, kind: .Operands, subject: .Lookup, fun: .Hlookup }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Dates, fun: .Hour }
+    Function { min: 1, max: 255, kind: .Arrays, subject: .Arrays, fun: .Hstack }
+    Function { min: 1, max: 2, kind: .Scalar, subject: .Lookup, fun: .Hyperlink }
+    Function { min: 2, max: 3, kind: .Lazy, subject: .Logic, fun: .If }
+    Function { min: 2, max: 2, kind: .Lazy, subject: .Logic, fun: .Iferror }
+    Function { min: 2, max: 2, kind: .Lazy, subject: .Logic, fun: .Ifna }
+    Function { min: 2, max: 255, kind: .Lazy, subject: .Logic, fun: .Ifs }
+    Function { min: 2, max: 4, kind: .Mixed, subject: .Lookup, fun: .Index }
+    Function { min: 1, max: 2, kind: .Calls, subject: .Lookup, fun: .Indirect }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Int }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Stats, fun: .Intercept }
+    Function { min: 4, max: 6, kind: .Scalar, subject: .Finance, fun: .Ipmt }
+    Function { min: 1, max: 2, kind: .Operands, subject: .Finance, fun: .Irr }
+    Function { min: 1, max: 1, kind: .Check, subject: .Logic, fun: .Isblank }
+    Function { min: 1, max: 1, kind: .Check, subject: .Logic, fun: .Iserr }
+    Function { min: 1, max: 1, kind: .Check, subject: .Logic, fun: .Iserror }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Logic, fun: .Iseven }
+    Function { min: 1, max: 1, kind: .Operands, subject: .Lookup, fun: .Isformula }
+    Function { min: 1, max: 1, kind: .Check, subject: .Logic, fun: .Islogical }
+    Function { min: 1, max: 1, kind: .Check, subject: .Logic, fun: .Isna }
+    Function { min: 1, max: 1, kind: .Check, subject: .Logic, fun: .Isnontext }
+    Function { min: 1, max: 1, kind: .Check, subject: .Logic, fun: .Isnumber }
+    Function { min: 1, max: 2, kind: .Scalar, subject: .Math, fun: .IsoCeiling }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Logic, fun: .Isodd }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Dates, fun: .Isoweeknum }
+    Function { min: 1, max: 1, kind: .Operands, subject: .Logic, fun: .Isref }
+    Function { min: 1, max: 1, kind: .Check, subject: .Logic, fun: .Istext }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .Kurt }
+    Function { min: 1, max: 255, kind: .Lazy, subject: .Logic, fun: .Lambda }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Stats, fun: .Large }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Math, fun: .Lcm }
+    Function { min: 1, max: 2, kind: .Scalar, subject: .Text, fun: .Left }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Text, fun: .Len }
+    Function { min: 3, max: 255, kind: .Lazy, subject: .Logic, fun: .Let }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Ln }
+    Function { min: 1, max: 2, kind: .Scalar, subject: .Math, fun: .Log }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Log10 }
+    Function { min: 2, max: 3, kind: .Mixed, subject: .Lookup, fun: .Lookup }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Text, fun: .Lower }
+    Function { min: 3, max: 3, kind: .Calls, subject: .Logic, fun: .Makearray }
+    Function { min: 2, max: 255, kind: .Calls, subject: .Logic, fun: .Map }
+    Function { min: 2, max: 3, kind: .Operands, subject: .Lookup, fun: .Match }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .Max }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .Maxa }
+    Function { min: 3, max: 255, kind: .Operands, subject: .Stats, fun: .Maxifs }
+    Function { min: 1, max: 1, kind: .Arrays, subject: .Math, fun: .Mdeterm }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .Median }
+    Function { min: 3, max: 3, kind: .Scalar, subject: .Text, fun: .Mid }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .Min }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .Mina }
+    Function { min: 3, max: 255, kind: .Operands, subject: .Stats, fun: .Minifs }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Dates, fun: .Minute }
+    Function { min: 1, max: 1, kind: .Arrays, subject: .Math, fun: .Minverse }
+    Function { min: 3, max: 3, kind: .Operands, subject: .Finance, fun: .Mirr }
+    Function { min: 2, max: 2, kind: .Arrays, subject: .Math, fun: .Mmult }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Math, fun: .Mod }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .Mode }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .ModeSngl }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Dates, fun: .Month }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Math, fun: .Mround }
+    Function { min: 1, max: 1, kind: .Operands, subject: .Math, fun: .Munit }
+    Function { min: 1, max: 1, kind: .Operands, subject: .Text, fun: .N }
+    Function { min: 0, max: 0, kind: .Scalar, subject: .Logic, fun: .Na }
+    Function { min: 2, max: 3, kind: .Operands, subject: .Dates, fun: .Networkdays }
+    Function { min: 2, max: 4, kind: .Operands, subject: .Dates, fun: .NetworkdaysIntl }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Finance, fun: .Nominal }
+    Function { min: 4, max: 4, kind: .Scalar, subject: .Stats, fun: .NormDist }
+    Function { min: 3, max: 3, kind: .Scalar, subject: .Stats, fun: .NormInv }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Stats, fun: .NormSDist }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Stats, fun: .NormSInv }
+    Function { min: 4, max: 4, kind: .Scalar, subject: .Stats, fun: .Normdist }
+    Function { min: 3, max: 3, kind: .Scalar, subject: .Stats, fun: .Norminv }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Stats, fun: .Normsdist }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Stats, fun: .Normsinv }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Logic, fun: .Not }
+    Function { min: 0, max: 0, kind: .Operands, subject: .Dates, fun: .Now }
+    Function { min: 3, max: 5, kind: .Scalar, subject: .Finance, fun: .Nper }
+    Function { min: 2, max: 255, kind: .Operands, subject: .Finance, fun: .Npv }
+    Function { min: 1, max: 3, kind: .Scalar, subject: .Text, fun: .Numbervalue }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Oct2dec }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Odd }
+    Function { min: 3, max: 5, kind: .Operands, subject: .Lookup, fun: .Offset }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Logic, fun: .Or }
+    Function { min: 3, max: 3, kind: .Scalar, subject: .Finance, fun: .Pduration }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Stats, fun: .Pearson }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Stats, fun: .Percentile }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Stats, fun: .PercentileExc }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Stats, fun: .PercentileInc }
+    Function { min: 2, max: 3, kind: .Operands, subject: .Stats, fun: .Percentrank }
+    Function { min: 2, max: 3, kind: .Operands, subject: .Stats, fun: .PercentrankInc }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Math, fun: .Permut }
+    Function { min: 0, max: 0, kind: .Scalar, subject: .Math, fun: .Pi }
+    Function { min: 3, max: 5, kind: .Scalar, subject: .Finance, fun: .Pmt }
+    Function { min: 3, max: 3, kind: .Scalar, subject: .Stats, fun: .PoissonDist }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Math, fun: .Power }
+    Function { min: 4, max: 6, kind: .Scalar, subject: .Finance, fun: .Ppmt }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Math, fun: .Product }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Text, fun: .Proper }
+    Function { min: 3, max: 5, kind: .Scalar, subject: .Finance, fun: .Pv }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Stats, fun: .Quartile }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Stats, fun: .QuartileExc }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Stats, fun: .QuartileInc }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Math, fun: .Quotient }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Radians }
+    Function { min: 0, max: 0, kind: .Scalar, subject: .Dates, fun: .Rand }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Dates, fun: .Randbetween }
+    Function { min: 2, max: 3, kind: .Operands, subject: .Stats, fun: .Rank }
+    Function { min: 2, max: 3, kind: .Operands, subject: .Stats, fun: .RankAvg }
+    Function { min: 2, max: 3, kind: .Operands, subject: .Stats, fun: .RankEq }
+    Function { min: 3, max: 6, kind: .Scalar, subject: .Finance, fun: .Rate }
+    Function { min: 3, max: 3, kind: .Calls, subject: .Logic, fun: .Reduce }
+    Function { min: 4, max: 4, kind: .Scalar, subject: .Text, fun: .Replace }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Text, fun: .Rept }
+    Function { min: 1, max: 2, kind: .Scalar, subject: .Text, fun: .Right }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Roman }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Math, fun: .Round }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Math, fun: .Rounddown }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Math, fun: .Roundup }
+    Function { min: 0, max: 1, kind: .Operands, subject: .Lookup, fun: .Row }
+    Function { min: 1, max: 1, kind: .Operands, subject: .Lookup, fun: .Rows }
+    Function { min: 3, max: 3, kind: .Scalar, subject: .Finance, fun: .Rri }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Stats, fun: .Rsq }
+    Function { min: 3, max: 3, kind: .Calls, subject: .Logic, fun: .Scan }
+    Function { min: 2, max: 3, kind: .Scalar, subject: .Text, fun: .Search }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Sec }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Dates, fun: .Second }
+    Function { min: 1, max: 4, kind: .Arrays, subject: .Arrays, fun: .Sequence }
+    Function { min: 4, max: 4, kind: .Operands, subject: .Math, fun: .Seriessum }
+    Function { min: 0, max: 1, kind: .Operands, subject: .Lookup, fun: .Sheet }
+    Function { min: 0, max: 0, kind: .Operands, subject: .Lookup, fun: .Sheets }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Sign }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Sin }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Lookup, fun: .Single }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Sinh }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .Skew }
+    Function { min: 3, max: 3, kind: .Scalar, subject: .Finance, fun: .Sln }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Stats, fun: .Slope }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Stats, fun: .Small }
+    Function { min: 1, max: 4, kind: .Arrays, subject: .Arrays, fun: .Sort }
+    Function { min: 2, max: 255, kind: .Arrays, subject: .Arrays, fun: .Sortby }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Sqrt }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Sqrtpi }
+    Function { min: 3, max: 3, kind: .Scalar, subject: .Stats, fun: .Standardize }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .Stdev }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .StdevP }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .StdevS }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .Stdevp }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Stats, fun: .Steyx }
+    Function { min: 3, max: 4, kind: .Scalar, subject: .Text, fun: .Substitute }
+    Function { min: 2, max: 255, kind: .Operands, subject: .Math, fun: .Subtotal }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Math, fun: .Sum }
+    Function { min: 2, max: 3, kind: .Operands, subject: .Stats, fun: .Sumif }
+    Function { min: 3, max: 255, kind: .Operands, subject: .Stats, fun: .Sumifs }
+    Function { min: 1, max: 255, kind: .Arrays, subject: .Math, fun: .Sumproduct }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Math, fun: .Sumsq }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Math, fun: .Sumx2my2 }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Math, fun: .Sumx2py2 }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Math, fun: .Sumxmy2 }
+    Function { min: 3, max: 255, kind: .Lazy, subject: .Logic, fun: .Switch }
+    Function { min: 4, max: 4, kind: .Scalar, subject: .Finance, fun: .Syd }
+    Function { min: 1, max: 1, kind: .Operands, subject: .Text, fun: .T }
+    Function { min: 2, max: 3, kind: .Arrays, subject: .Arrays, fun: .Take }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Tan }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Math, fun: .Tanh }
+    Function { min: 2, max: 2, kind: .Scalar, subject: .Text, fun: .Text }
+    Function { min: 2, max: 6, kind: .Scalar, subject: .Text, fun: .Textafter }
+    Function { min: 2, max: 6, kind: .Scalar, subject: .Text, fun: .Textbefore }
+    Function { min: 3, max: 255, kind: .Operands, subject: .Text, fun: .Textjoin }
+    Function { min: 2, max: 6, kind: .Operands, subject: .Text, fun: .Textsplit }
+    Function { min: 3, max: 3, kind: .Scalar, subject: .Dates, fun: .Time }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Text, fun: .Timevalue }
+    Function { min: 1, max: 3, kind: .Arrays, subject: .Arrays, fun: .Tocol }
+    Function { min: 0, max: 0, kind: .Operands, subject: .Dates, fun: .Today }
+    Function { min: 1, max: 3, kind: .Arrays, subject: .Arrays, fun: .Torow }
+    Function { min: 1, max: 1, kind: .Arrays, subject: .Lookup, fun: .Transpose }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Text, fun: .Trim }
+    Function { min: 2, max: 2, kind: .Operands, subject: .Stats, fun: .Trimmean }
+    Function { min: 0, max: 0, kind: .Scalar, subject: .Logic, fun: .TrueValue }
+    Function { min: 1, max: 2, kind: .Scalar, subject: .Math, fun: .Trunc }
+    Function { min: 1, max: 1, kind: .Operands, subject: .Logic, fun: .Type }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Text, fun: .Unichar }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Text, fun: .Unicode }
+    Function { min: 1, max: 3, kind: .Arrays, subject: .Arrays, fun: .Unique }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Text, fun: .Upper }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Text, fun: .Value }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .Var }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .VarP }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .VarS }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Stats, fun: .Varp }
+    Function { min: 3, max: 4, kind: .Operands, subject: .Lookup, fun: .Vlookup }
+    Function { min: 1, max: 255, kind: .Arrays, subject: .Arrays, fun: .Vstack }
+    Function { min: 1, max: 2, kind: .Scalar, subject: .Dates, fun: .Weekday }
+    Function { min: 1, max: 2, kind: .Scalar, subject: .Dates, fun: .Weeknum }
+    Function { min: 2, max: 3, kind: .Operands, subject: .Dates, fun: .Workday }
+    Function { min: 2, max: 4, kind: .Operands, subject: .Dates, fun: .WorkdayIntl }
+    Function { min: 2, max: 3, kind: .Arrays, subject: .Arrays, fun: .Wrapcols }
+    Function { min: 2, max: 3, kind: .Arrays, subject: .Arrays, fun: .Wraprows }
+    Function { min: 2, max: 3, kind: .Operands, subject: .Finance, fun: .Xirr }
+    Function { min: 3, max: 6, kind: .Operands, subject: .Lookup, fun: .Xlookup }
+    Function { min: 2, max: 4, kind: .Operands, subject: .Lookup, fun: .Xmatch }
+    Function { min: 3, max: 3, kind: .Operands, subject: .Finance, fun: .Xnpv }
+    Function { min: 1, max: 255, kind: .Operands, subject: .Logic, fun: .Xor }
+    Function { min: 1, max: 1, kind: .Scalar, subject: .Dates, fun: .Year }
+    Function { min: 2, max: 3, kind: .Scalar, subject: .Dates, fun: .Yearfrac }
+]
+
+/// The names of [[FUNCTIONS]], one after the other. A list of texts is copied as a whole to read one of them.
+const FUNCTION_NAMES: str = "ABSACOSACOSHACOTADDRESSAGGREGATEANDARABICAREASASINASINHATANATAN2ATANHAVEDEVAVERAGEAVERAGEAAVERAGEIFAVERAGEIFSBASEBIN2DECBINOM.DISTBITANDBITORBITXORBYCOLBYROWCEILINGCEILING.MATHCEILING.PRECISECELLCHARCHOOSECHOOSECOLSCHOOSEROWSCLEANCODECOLUMNCOLUMNSCOMBINCOMBINACONCATCONCATENATECONFIDENCECONFIDENCE.NORMCORRELCOSCOSHCOTCOUNTCOUNTACOUNTBLANKCOUNTIFCOUNTIFSCOVARCOVARIANCE.PCOVARIANCE.SCSCCUMIPMTCUMPRINCDATEDATEDIFDATEVALUEDAYDAYSDAYS360DBDDBDEC2BINDEC2HEXDEC2OCTDECIMALDEGREESDEVSQDOLLARDROPEDATEEFFECTEOMONTHERROR.TYPEEVENEXACTEXPEXPANDEXPON.DISTFACTFACTDOUBLEFALSEFILTERFINDFIXEDFLOORFLOOR.MATHFLOOR.PRECISEFORECASTFORECAST.LINEARFORMULATEXTFREQUENCYFVGCDGEOMEANGETPIVOTDATAHARMEANHEX2DECHLOOKUPHOURHSTACKHYPERLINKIFIFERRORIFNAIFSINDEXINDIRECTINTINTERCEPTIPMTIRRISBLANKISERRISERRORISEVENISFORMULAISLOGICALISNAISNONTEXTISNUMBERISO.CEILINGISODDISOWEEKNUMISREFISTEXTKURTLAMBDALARGELCMLEFTLENLETLNLOGLOG10LOOKUPLOWERMAKEARRAYMAPMATCHMAXMAXAMAXIFSMDETERMMEDIANMIDMINMINAMINIFSMINUTEMINVERSEMIRRMMULTMODMODEMODE.SNGLMONTHMROUNDMUNITNNANETWORKDAYSNETWORKDAYS.INTLNOMINALNORM.DISTNORM.INVNORM.S.DISTNORM.S.INVNORMDISTNORMINVNORMSDISTNORMSINVNOTNOWNPERNPVNUMBERVALUEOCT2DECODDOFFSETORPDURATIONPEARSONPERCENTILEPERCENTILE.EXCPERCENTILE.INCPERCENTRANKPERCENTRANK.INCPERMUTPIPMTPOISSON.DISTPOWERPPMTPRODUCTPROPERPVQUARTILEQUARTILE.EXCQUARTILE.INCQUOTIENTRADIANSRANDRANDBETWEENRANKRANK.AVGRANK.EQRATEREDUCEREPLACEREPTRIGHTROMANROUNDROUNDDOWNROUNDUPROWROWSRRIRSQSCANSEARCHSECSECONDSEQUENCESERIESSUMSHEETSHEETSSIGNSINSINGLESINHSKEWSLNSLOPESMALLSORTSORTBYSQRTSQRTPISTANDARDIZESTDEVSTDEV.PSTDEV.SSTDEVPSTEYXSUBSTITUTESUBTOTALSUMSUMIFSUMIFSSUMPRODUCTSUMSQSUMX2MY2SUMX2PY2SUMXMY2SWITCHSYDTTAKETANTANHTEXTTEXTAFTERTEXTBEFORETEXTJOINTEXTSPLITTIMETIMEVALUETOCOLTODAYTOROWTRANSPOSETRIMTRIMMEANTRUETRUNCTYPEUNICHARUNICODEUNIQUEUPPERVALUEVARVAR.PVAR.SVARPVLOOKUPVSTACKWEEKDAYWEEKNUMWORKDAYWORKDAY.INTLWRAPCOLSWRAPROWSXIRRXLOOKUPXMATCHXNPVXORYEARYEARFRAC"
+
+/// Where each name starts in [[FUNCTION_NAMES]], and the end of the last one.
+const NAME_STARTS: [u16; 310] = [
+    0, 3, 7, 12, 16, 23, 32, 35, 41, 46, 50, 55, 59, 64, 69, 75, 82, 90, 99, 109, 113, 120, 130, 136, 141, 147, 152,
+    157, 164, 176, 191, 195, 199, 205, 215, 225, 230, 234, 240, 247, 253, 260, 266, 277, 287, 302, 308, 311, 315,
+    318, 323, 329, 339, 346, 354, 359, 371, 383, 386, 393, 401, 405, 412, 421, 424, 428, 435, 437, 440, 447, 454,
+    461, 468, 475, 480, 486, 490, 495, 501, 508, 518, 522, 527, 530, 536, 546, 550, 560, 565, 571, 575, 580, 585,
+    595, 608, 616, 631, 642, 651, 653, 656, 663, 675, 682, 689, 696, 700, 706, 715, 717, 724, 728, 731, 736, 744,
+    747, 756, 760, 763, 770, 775, 782, 788, 797, 806, 810, 819, 827, 838, 843, 853, 858, 864, 868, 874, 879, 882,
+    886, 889, 892, 894, 897, 902, 908, 913, 922, 925, 930, 933, 937, 943, 950, 956, 959, 962, 966, 972, 978, 986,
+    990, 995, 998, 1002, 1011, 1016, 1022, 1027, 1028, 1030, 1041, 1057, 1064, 1073, 1081, 1092, 1102, 1110, 1117,
+    1126, 1134, 1137, 1140, 1144, 1147, 1158, 1165, 1168, 1174, 1176, 1185, 1192, 1202, 1216, 1230, 1241, 1256,
+    1262, 1264, 1267, 1279, 1284, 1288, 1295, 1301, 1303, 1311, 1323, 1335, 1343, 1350, 1354, 1365, 1369, 1377,
+    1384, 1388, 1394, 1401, 1405, 1410, 1415, 1420, 1429, 1436, 1439, 1443, 1446, 1449, 1453, 1459, 1462, 1468,
+    1476, 1485, 1490, 1496, 1500, 1503, 1509, 1513, 1517, 1520, 1525, 1530, 1534, 1540, 1544, 1550, 1561, 1566,
+    1573, 1580, 1586, 1591, 1601, 1609, 1612, 1617, 1623, 1633, 1638, 1646, 1654, 1661, 1667, 1670, 1671, 1675,
+    1678, 1682, 1686, 1695, 1705, 1713, 1722, 1726, 1735, 1740, 1745, 1750, 1759, 1763, 1771, 1775, 1780, 1784,
+    1791, 1798, 1804, 1809, 1814, 1817, 1822, 1827, 1831, 1838, 1844, 1851, 1858, 1865, 1877, 1885, 1893, 1897,
+    1904, 1910, 1914, 1917, 1921, 1929
+]
+
+/// The name of a function, by its place in [[FUNCTIONS]].
+fn function_name(at: u64) -> str {
+    FUNCTION_NAMES[NAME_STARTS[at].to_u64()..NAME_STARTS[at + 1].to_u64()].clone()
+}
+
+/// The places of [[FUNCTIONS]] by the hash of their name, plus one, or 0. Functions with the same hash follow each other.
+const FUNCTION_PLACES: [u16; 1024] = [
+    61, 0, 0, 0, 10, 0, 157, 0, 0, 0, 0, 0, 207, 0, 0, 0, 0, 0, 268, 0, 0, 81, 174, 0,
+    0, 0, 30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 163, 0, 133, 142, 0, 126, 145, 0, 106, 0, 0, 0,
+    0, 54, 0, 0, 0, 0, 0, 86, 186, 21, 306, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0, 44, 0,
+    0, 0, 0, 290, 238, 0, 0, 124, 93, 259, 0, 80, 0, 0, 0, 0, 0, 0, 273, 0, 198, 51, 261, 0,
+    0, 0, 256, 0, 0, 202, 0, 237, 269, 98, 305, 0, 0, 0, 0, 169, 0, 0, 0, 0, 0, 0, 0, 155,
+    0, 0, 0, 0, 0, 0, 0, 309, 0, 0, 0, 0, 0, 0, 0, 0, 0, 191, 170, 0, 0, 0, 267, 0,
+    223, 0, 0, 8, 36, 63, 0, 308, 0, 119, 76, 26, 37, 188, 0, 108, 203, 0, 0, 0, 162, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 31, 0, 0, 0, 0, 0, 0, 212, 216, 130, 0, 151, 0, 154,
+    0, 0, 0, 0, 0, 0, 0, 266, 77, 0, 0, 0, 195, 0, 0, 83, 0, 0, 0, 65, 217, 0, 165, 143,
+    244, 0, 0, 0, 0, 0, 0, 15, 283, 158, 173, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    42, 0, 0, 24, 0, 0, 0, 23, 115, 141, 0, 0, 0, 275, 0, 12, 39, 240, 0, 0, 0, 177, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 197, 0, 0, 0, 0, 0, 0, 56, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 272, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 201, 253, 303, 0, 0, 0, 0, 0, 0, 102, 0,
+    25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 160, 0, 0, 0, 152, 204, 262, 120, 200, 301, 0, 40, 0, 0,
+    224, 0, 85, 0, 74, 0, 17, 159, 0, 146, 0, 0, 0, 0, 181, 0, 0, 0, 0, 0, 0, 0, 131, 114,
+    11, 210, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 183, 0, 0, 0, 0, 127, 0, 0, 0, 0,
+    0, 0, 0, 274, 0, 0, 0, 0, 0, 0, 0, 251, 232, 0, 0, 226, 132, 214, 35, 255, 94, 0, 0, 184,
+    0, 129, 0, 295, 175, 284, 0, 0, 0, 0, 0, 0, 46, 0, 0, 252, 0, 41, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 89, 0, 0, 82, 0, 0, 215, 72, 0, 0, 0, 0, 0, 0, 70, 0, 0, 0, 0, 0, 225,
+    0, 172, 0, 0, 0, 125, 0, 0, 19, 0, 0, 249, 0, 0, 0, 0, 0, 0, 0, 0, 0, 137, 67, 0,
+    0, 49, 0, 0, 0, 0, 0, 245, 194, 0, 0, 59, 123, 0, 0, 0, 0, 0, 0, 281, 291, 0, 156, 16,
+    278, 97, 0, 0, 0, 0, 0, 0, 0, 271, 0, 0, 95, 0, 50, 0, 0, 0, 187, 0, 0, 0, 0, 0,
+    0, 0, 6, 248, 47, 167, 0, 0, 213, 0, 0, 109, 243, 0, 0, 0, 0, 234, 0, 289, 0, 0, 185, 136,
+    0, 0, 0, 69, 161, 0, 22, 55, 221, 0, 0, 0, 0, 32, 242, 189, 0, 0, 0, 0, 0, 0, 164, 277,
+    0, 218, 5, 0, 91, 206, 250, 0, 0, 0, 0, 0, 0, 0, 7, 78, 0, 0, 0, 260, 0, 0, 171, 0,
+    0, 43, 0, 0, 0, 87, 149, 292, 0, 0, 0, 144, 0, 0, 100, 0, 0, 0, 176, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 29, 239, 0, 0, 0, 233, 0, 0, 0, 0, 0, 0, 0, 0, 209, 0,
+    0, 0, 0, 279, 0, 153, 0, 0, 0, 62, 0, 0, 0, 0, 150, 0, 0, 0, 0, 0, 0, 0, 0, 219,
+    0, 107, 140, 182, 0, 20, 112, 241, 0, 0, 101, 0, 0, 228, 0, 0, 0, 13, 0, 1, 53, 0, 0, 0,
+    0, 4, 0, 0, 38, 0, 0, 211, 0, 0, 0, 0, 0, 34, 0, 103, 0, 0, 0, 0, 105, 0, 247, 52,
+    0, 147, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 90, 0, 0, 282, 0, 0, 0, 0, 0, 0, 0,
+    0, 296, 0, 0, 0, 0, 0, 0, 0, 111, 68, 14, 227, 307, 258, 92, 113, 117, 166, 229, 0, 0, 0, 0,
+    0, 288, 0, 0, 0, 0, 270, 246, 0, 0, 0, 27, 0, 168, 0, 104, 0, 0, 179, 263, 0, 286, 0, 0,
+    0, 0, 0, 0, 0, 134, 0, 298, 128, 0, 0, 0, 0, 75, 0, 0, 0, 0, 0, 0, 0, 280, 0, 0,
+    297, 148, 0, 0, 0, 0, 0, 0, 58, 118, 0, 299, 18, 0, 0, 0, 9, 0, 0, 57, 190, 287, 73, 96,
+    45, 276, 293, 300, 0, 0, 0, 0, 0, 193, 0, 0, 48, 66, 285, 0, 0, 0, 0, 84, 0, 205, 0, 0,
+    99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 71, 0, 0, 0, 88, 0, 0, 265, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 180, 138, 0, 0, 0, 0, 0, 60, 0, 257, 294, 0, 0,
+    0, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 235, 264, 0, 3, 2, 0, 0, 236, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 139, 0, 0, 0, 135, 0, 222, 230, 304, 0, 0, 79, 0, 178,
+    0, 0, 0, 0, 0, 0, 0, 231, 0, 0, 0, 0, 0, 0, 0, 0, 121, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 64, 0, 0, 208, 0, 0, 0, 0, 0, 199, 220, 122, 302, 28, 0, 0, 0, 0, 0, 116, 0, 0,
+    0, 0, 254, 196, 0, 0, 0, 0, 0, 0, 110, 0, 0, 0, 0, 0,
+]

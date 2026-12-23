@@ -1,0 +1,318 @@
+/// Loans, investments and what things lose in value.
+namespace sheet_formulas
+
+/// A loan or a plan to save: `now` is its worth at the start and `later` at the end.
+@derive(Copy)
+struct Loan {
+    rate: f64
+    periods: f64
+    now: f64
+    later: f64
+    /// 1 when payments are made at the start of a period, and 0 for the end.
+    begins: f64
+}
+
+fn begins_at(v: [sheet_model.Value], at: u64) -> f64 fails { Stop } { if number_or(v, at, 0.0)? != 0.0 { 1.0 } else { 0.0 } }
+
+fn Calc.finance_scalar(mut c: Calc, fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    match fun {
+        .Pmt => {
+            let rate = to_number(v[0])?
+            let periods = to_number(v[1])?
+            let now = to_number(v[2])?
+            let later = number_or(v, 3, 0.0)?
+            number(Loan { rate, periods, now, later, begins: begins_at(v, 4)? }.payment()?)
+        }
+        .Ipmt => number(split_payment(v)?.interest)
+        .Ppmt => number(split_payment(v)?.rest)
+        .Pv | .Fv | .Nper | .Rate => c.loan_part(fun, v)?
+        .Sln => {
+            let life = to_number(v[2])?
+            if life == 0.0 { fail .Error(.Div0) }
+            let cost = to_number(v[0])?
+            number((cost - to_number(v[1])?) / life)
+        }
+        .Syd => {
+            let cost = to_number(v[0])?
+            let rest = to_number(v[1])?
+            let life = to_number(v[2])?
+            let period = to_number(v[3])?
+            if life <= 0.0 || period < 1.0 || period > life { fail .Error(.Num) }
+            number((cost - rest) * (life - period + 1.0) * 2.0 / (life * (life + 1.0)))
+        }
+        .Ddb => {
+            let cost = to_number(v[0])?
+            let rest = to_number(v[1])?
+            let life = to_number(v[2])?
+            let period = to_number(v[3])?
+            let factor = number_or(v, 4, 2.0)?
+            if cost < 0.0 || rest < 0.0 || life <= 0.0 || period < 1.0 || period > life || factor <= 0.0 { fail .Error(.Num) }
+            let kept = 1.0 - std.f64.min(factor / life, 1.0)
+            let least = std.f64.min(rest, cost)
+            let before = std.f64.max(cost * std.f64.pow(kept, period - 1.0), least)
+            number(std.f64.max(before - std.f64.max(cost * std.f64.pow(kept, period), least), 0.0))
+        }
+        .Db => c.fixed_decline(v)?
+        .Effect | .Nominal => {
+            let rate = to_number(v[0])?
+            let periods = std.f64.trunc(to_number(v[1])?)
+            if rate <= 0.0 || periods < 1.0 { fail .Error(.Num) }
+            number(if fun == .Effect { std.f64.pow(1.0 + rate / periods, periods) - 1.0 } else { (std.f64.pow(1.0 + rate, 1.0 / periods) - 1.0) * periods })
+        }
+        .Rri => {
+            let periods = to_number(v[0])?
+            let now = to_number(v[1])?
+            let later = to_number(v[2])?
+            if periods <= 0.0 || now == 0.0 { fail .Error(.Num) }
+            number(std.f64.pow(later / now, 1.0 / periods) - 1.0)
+        }
+        .Pduration => {
+            let rate = to_number(v[0])?
+            let now = to_number(v[1])?
+            let later = to_number(v[2])?
+            if rate <= 0.0 || now <= 0.0 || later <= 0.0 { fail .Error(.Num) }
+            number((std.f64.ln(later) - std.f64.ln(now)) / std.f64.ln(1.0 + rate))
+        }
+        _ => c.total_payments(fun, v)?
+    }
+}
+
+/// PV, FV, NPER and RATE, which have most of their arguments in the same order.
+fn Calc.loan_part(mut c: Calc, fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    let first = to_number(v[0])?
+    let second = to_number(v[1])?
+    let third = to_number(v[2])?
+    let later = number_or(v, 3, 0.0)?
+    let begins = begins_at(v, 4)?
+    match fun {
+        .Pv => {
+            if first == 0.0 { return number(-(later + third * second)) }
+            let growth = std.f64.pow(1.0 + first, second)
+            number(-(later + third * (1.0 + first * begins) * (growth - 1.0) / first) / growth)
+        }
+        .Fv => number(future(first, second, third, later, begins))
+        .Nper => {
+            if first == 0.0 {
+                if second == 0.0 { fail .Error(.Num) }
+                return number(-(third + later) / second)
+            }
+            let paid = second * (1.0 + first * begins)
+            number(std.f64.ln((paid - later * first) / (paid + third * first)) / std.f64.ln(1.0 + first))
+        }
+        _ => {
+            if first <= 0.0 { fail .Error(.Num) }
+            let guess = number_or(v, 5, 0.1)?
+            number(c.root(guess, 1) { rate => future(rate, first, second, third, begins) + later }?)
+        }
+    }
+}
+
+/// DB
+fn Calc.fixed_decline(mut c: Calc, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    let cost = to_number(v[0])?
+    let rest = to_number(v[1])?
+    let life = to_number(v[2])?
+    let period = whole_at(v, 3, 1.0)?
+    let months = std.f64.trunc(number_or(v, 4, 12.0)?)
+    let years = sheet_model.to_i64_sat(std.f64.trunc(life))
+    let last = years.saturating_add(if months < 12.0 { 1 } else { 0 })
+    if cost <= 0.0 || rest < 0.0 || life <= 0.0 || period < 1 || period > last || period > 10_000 { fail .Error(.Num) }
+    c.spend(period.to_u64() / STEPS)?
+    let rate = std.f64.round((1.0 - std.f64.pow(rest / cost, 1.0 / life)) * 1000.0) / 1000.0
+    let gone = 0.0
+    let now = 0.0
+    for n in 1..=period {
+        now = if n == 1 { cost * rate * months / 12.0 } else if n > years { (cost - gone) * rate * (12.0 - months) / 12.0 } else { (cost - gone) * rate }
+        gone += now
+    }
+    number(now)
+}
+
+fn Loan.payment(l: Loan) -> f64 fails { Stop } {
+    if l.periods == 0.0 { fail .Error(.Num) }
+    if l.rate == 0.0 { return -(l.now + l.later) / l.periods }
+    let growth = std.f64.pow(1.0 + l.rate, l.periods)
+    -(l.now * growth + l.later) * l.rate / ((growth - 1.0) * (1.0 + l.rate * l.begins))
+}
+
+fn future(rate: f64, periods: f64, paid: f64, now: f64, begins: f64) -> f64 {
+    if rate == 0.0 { return -(now + paid * periods) }
+    let growth = std.f64.pow(1.0 + rate, periods)
+    -(now * growth + paid * (1.0 + rate * begins) * (growth - 1.0) / rate)
+}
+
+/// The interest in one payment, and the rest of it.
+@derive(Copy)
+struct Payment { interest: f64, rest: f64 }
+
+fn Loan.split(l: Loan, period: f64) -> Payment fails { Stop } {
+    if period < 1.0 || period > l.periods { fail .Error(.Num) }
+    let paid = l.payment()?
+    if l.begins == 1.0 && period == 1.0 { return Payment { interest: 0.0, rest: paid } }
+    let interest = future(l.rate, period - 1.0, paid, l.now, l.begins) * l.rate
+    if l.begins == 1.0 { interest = interest / (1.0 + l.rate) }
+    Payment { interest, rest: paid - interest }
+}
+
+fn split_payment(v: [sheet_model.Value]) -> Payment fails { Stop } {
+    let rate = to_number(v[0])?
+    let period = to_number(v[1])?
+    let periods = to_number(v[2])?
+    let now = to_number(v[3])?
+    let later = number_or(v, 4, 0.0)?
+    Loan { rate, periods, now, later, begins: begins_at(v, 5)? }.split(period)?
+}
+
+/// CUMIPMT and CUMPRINC
+fn Calc.total_payments(mut c: Calc, fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    let rate = to_number(v[0])?
+    let periods = to_number(v[1])?
+    let now = to_number(v[2])?
+    let first = whole_at(v, 3, 1.0)?
+    let last = whole_at(v, 4, 1.0)?
+    if rate <= 0.0 || periods <= 0.0 || now <= 0.0 || first < 1 || last < first || last.to_f64() > periods { fail .Error(.Num) }
+    if last - first > 100_000 { fail .Error(.Num) }
+    c.spend((last - first).to_u64() / 2)?
+    let loan = Loan { rate, periods, now, later: 0.0, begins: begins_at(v, 5)? }
+    let total = 0.0
+    for period in first..=last {
+        let parts = loan.split(period.to_f64())?
+        total += if fun == .Cumipmt { parts.interest } else { parts.rest }
+    }
+    number(total)
+}
+
+/// A flow of money and its day.
+@derive(Copy)
+struct Flow { amount: f64, day: f64 }
+
+fn Calc.finance_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
+    match fun {
+        .Npv => {
+            let rate = c.number_of(book, e, args, 0, 0.0)?
+            let flows = c.collect_numbers(book, args[1..args.len()])?
+            if rate == -1.0 { fail .Error(.Div0) }
+            numeric(present(rate, flows) / (1.0 + rate))
+        }
+        .Irr => {
+            let flows = c.collect_numbers(book, args[0..1])?
+            check_signs(flows)?
+            let guess = c.number_of(book, e, args, 1, 0.1)?
+            numeric(c.root(guess, flows.len()) { rate => present(rate, flows) }?)
+        }
+        .Mirr => {
+            let flows = c.collect_numbers(book, args[0..1])?
+            check_signs(flows)?
+            let borrow = c.number_of(book, e, args, 1, 0.0)?
+            let invest = c.number_of(book, e, args, 2, 0.0)?
+            let gains: Vec<f64> = []
+            let costs: Vec<f64> = []
+            for flow in flows {
+                gains.push(if flow > 0.0 { flow } else { 0.0 })
+                costs.push(if flow < 0.0 { flow } else { 0.0 })
+            }
+            let n = flows.len().to_f64() - 1.0
+            let gained = present(invest, gains) * std.f64.pow(1.0 + invest, n)
+            numeric(std.f64.pow(-gained / present(borrow, costs), 1.0 / n) - 1.0)
+        }
+        .Xnpv => {
+            let flows = c.dated_flows(book, args[1], args[2])?
+            let rate = c.number_of(book, e, args, 0, 0.0)?
+            c.spend(flows.len())?
+            numeric(present_dated(rate, flows))
+        }
+        _ => {
+            let flows = c.dated_flows(book, args[0], args[1])?
+            let amounts: Vec<f64> = []
+            for flow in flows { amounts.push(flow.amount) }
+            check_signs(amounts)?
+            let guess = c.number_of(book, e, args, 2, 0.1)?
+            // A power takes longer than what else is done with a cell.
+            numeric(c.root(guess, flows.len() * 4) { rate => present_dated(rate, flows) }?)
+        }
+    }
+}
+
+/// The worth today of flows that are one period apart and start now.
+fn present(rate: f64, flows: [f64]) -> f64 {
+    let total = 0.0
+    for i in 0..flows.len() { total = total / (1.0 + rate) + flows[flows.len() - 1 - i] }
+    total
+}
+
+fn present_dated(rate: f64, flows: [Flow]) -> f64 {
+    let total = 0.0
+    for flow in flows { total += flow.amount / std.f64.pow(1.0 + rate, (flow.day - flows[0].day) / 365.0) }
+    total
+}
+
+fn Calc.dated_flows(mut c: Calc, book: sheet_model.Workbook, amounts: Operand, days: Operand) -> Vec<Flow> fails { Stop } {
+    let flows: Vec<Flow> = []
+    c.visit_values<Stop>(book, amounts) { value, _typed => flows.push(Flow { amount: to_number(value)?, day: 0.0 }) }?
+    let count: u64 = 0
+    let first = 0.0
+    let is_early = false
+    c.visit_values<Stop>(book, days) { value, _typed =>
+        let day = to_number(value)?
+        if count == 0 { first = day }
+        if day < first { is_early = true }
+        if count < flows.len() { flows[count].day = std.f64.floor(day) }
+        count += 1
+    }?
+    if flows.is_empty() || flows.len() != count || is_early { fail .Error(.Num) }
+    flows
+}
+
+/// There is only a rate when money goes both ways.
+fn check_signs(flows: [f64]) fails { Stop } {
+    let gains = false
+    let costs = false
+    for flow in flows {
+        gains = gains || flow > 0.0
+        costs = costs || flow < 0.0
+    }
+    if !gains || !costs { fail .Error(.Num) }
+}
+
+/// The rate where `value` crosses zero: the method of Newton from the guess, and then a search of a wide span. `cells` is the
+/// work of one try, before it is divided by [[STEPS]].
+fn Calc.root(mut c: Calc, guess: f64, cells: u64, value: |f64| -> f64) -> f64 fails { Stop } {
+    let work = cells / STEPS
+    let x = guess
+    for _ in 0..60 {
+        c.spend(work * 3)?
+        let y = value(x)
+        let step = 1e-6 * std.f64.max(x.abs(), 1e-3)
+        let slope = (value(x + step) - value(x - step)) / (2.0 * step)
+        if !y.is_finite() || !slope.is_finite() || slope == 0.0 { break }
+        let next = x - y / slope
+        if next <= -1.0 || !next.is_finite() { break }
+        if (next - x).abs() < 1e-13 * std.f64.max(next.abs(), 1.0) { return next }
+        x = next
+    }
+    let low = -0.999999
+    let high = low
+    let at_low = 0.0
+    let is_found = false
+    for i in 0i64..400 {
+        c.spend(work * 2)?
+        high = -0.999999 + sheet_model.powi(1.05, i) * 0.001
+        let a = value(low)
+        let b = value(high)
+        if a.is_finite() && b.is_finite() && sign_of(a) != sign_of(b) {
+            is_found = true
+            at_low = sign_of(a)
+            break
+        }
+        low = high
+    }
+    if !is_found { fail .Error(.Num) }
+    c.spend(work * 200)?
+    for _ in 0..200 {
+        let middle = (low + high) / 2.0
+        let there = value(middle)
+        // What is not a number has no sign, so it is not that of the low end.
+        if !there.is_nan() && sign_of(there) == at_low { low = middle } else { high = middle }
+    }
+    (low + high) / 2.0
+}

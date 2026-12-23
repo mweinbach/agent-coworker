@@ -371,8 +371,8 @@ sleep 0.2; echo x >stop
         let lines = s.note("heard").lines()
         let last = lines[lines.len() - 3..]
         assert last[0] == "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s1\"}}"
-        assert last[1] == "{\"jsonrpc\":\"2.0\",\"id\":\"q1\",\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}"
-        assert last[2] == "{\"jsonrpc\":\"2.0\",\"id\":\"q2\",\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}"
+        // Both are answered at once, in any order.
+        for id in ["q1", "q2"] { assert lines.slice(lines.len() - 2, lines.len()).contains("{\"jsonrpc\":\"2.0\",\"id\":\"${id}\",\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}") }
         assert s.left_nothing()
         // While it still starts, too.
         s = played(Play { hello: "{}", new: "sleep 60 & echo $$! >pid; echo x >stop; wait" }, asks("Hello"))?

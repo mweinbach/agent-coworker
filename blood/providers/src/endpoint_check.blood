@@ -1,0 +1,41 @@
+/// Asks a server what it can do with our tools itself.
+namespace providers
+
+/// A turn waits for this, so it can't take long.
+priv const CHECK_MS: u64 = 2_500
+/// The most we read of what a server says about a model.
+priv const MOST_CHECK_BYTES: u64 = 1_024 * 1_024
+
+/// Asks the server of `e` about the model. The answer is for `inference.KnownEndpoints.learn_check`, whatever it is.
+///
+/// `key` must be the one that belongs to the address, never a saved one for an address that somebody else chose.
+pub fn check_endpoint(e: inference.Endpoint, key: Option<str>, proxies: model_http.ProxySettings) -> inference.EndpointCheck
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now_ms = std.sys.Clock.wall().ns.div_floor(1_000_000)
+    if !e.can_be_asked() {
+        return inference.EndpointCheck.without(e, .NotAsked, "This is known without asking the server.", now_ms)
+    }
+    let own_key = (key ?? "").trim()
+    // Anthropic allows the token of a Claude subscription only in its own apps.
+    if own_key == "" || !http.is_valid_header("authorization", own_key) || anthropic_messages.is_subscription_token(own_key) {
+        return inference.EndpointCheck.without(e, .NotAsked, "Without an API key the server can't be asked.", now_ms)
+    }
+    let headers: Map<str, str> = if e.provider is .Anthropic { anthropic_messages.headers(own_key, [], Map.new()) } else { Map.new() }
+    if e.provider is .Openai { headers.insert("Authorization", "Bearer ${own_key}") }
+    headers.insert("Accept", "application/json")
+    let ask = model_http.Ask { url: model_address(e), headers, headers_timeout_ms: CHECK_MS, proxies: proxies.clone() }
+    let answer = model_http.fetch(ask, MOST_CHECK_BYTES) catch {
+        inference.CallError { message, .. } => return inference.EndpointCheck.without(e, .Nothing, "The server couldn't be asked. ${message}", now_ms)
+    }
+    inference.EndpointCheck.read(e, answer.status, answer.headers, std.text.from_utf8_lossy(answer.body), now_ms)
+}
+
+/// Where the server tells about the model: next to where the requests go.
+fn model_address(e: inference.Endpoint) -> str {
+    let (requests, last) = if e.provider is .Anthropic { (anthropic_messages.endpoint("", .Some(e.url.clone())), "messages") } else {
+        (openai_responses.endpoint("", .Some(e.url.clone())), "responses")
+    }
+    let out = "${requests[0..requests.len() - last.len()]}models/"
+    std.url.encode_component(mut out, e.model)
+    out
+}

@@ -8,6 +8,12 @@
 /// - A key that can't be in a header fails with a message that doesn't come from a library.
 /// - Anthropic needs an API key. The token of a Claude subscription fails with a message that says so.
 /// - Keys come only from the request. Rust's OpenAI, Anthropic and Google also look in the environment.
+/// - A step returns what the server refused in `StepResult.refused_tools`, and nothing here remembers it. Rust's Anthropic
+///   step asks for it again after every failed try.
+/// - [[check_endpoint]] asks for the model by the name that a request has, next to the address that requests go to. Rust
+///   cuts off a company before it, and gets a wrong address if the user's ends in `/responses` or `/messages`.
+/// - [[refresh_models_dev]] returns the catalog. It doesn't count a last download that lacks a provider, because then
+///   nothing newer would come until models.dev changes. It only follows redirects to the same server.
 /// - Bedrock's logins come from an [[AwsLogin]], and nothing here looks for the environment, the home folder or
 ///   Cowork's saved connection itself.
 /// - `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE` say where AWS's files are, as in AWS's own tools.

@@ -56,6 +56,9 @@ pub struct StepResult {
     pub continuation: Option<Continuation> = .None,
     /// The request's notes with what this step learned.
     pub notes: ModelNotes = ModelNotes {},
+    /// The provider's own tools that the server refused in this step. [[KnownEndpoints]] keeps them, so that later
+    /// steps don't ask for them.
+    pub refused_tools: RefusedTools = RefusedTools {},
 }
 
 /// What only a provider's answers can tell about a model. The caller keeps this for each address and model. It

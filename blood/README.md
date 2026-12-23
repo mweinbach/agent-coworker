@@ -42,7 +42,7 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `config_core/` | `config_core` | Pure slice of `crates/cowork-config` | Done (`caps: []`). Provider specs, models.dev catalog, JSON/time helpers, and bundled JSON snapshots |
 | `config/` | `config` | `crates/cowork-config` | Done. Paths, settings, model overlays, file locks, JSON stores, models.dev disk cache, and `.agent` → `.cowork` migration |
 | `storage/` | `storage` | `crates/cowork-storage` | Done, except for tasks. Chats, snapshots, sections and journals in `sessions.db`, and memories in `memory.sqlite` |
-| `inference/` | `inference` | `crates/cowork-inference` | Done (`caps: [.Clock, .Random]`). Messages, stream events, partial JSON, prices, session costs, turn projector, continuations and retries |
+| `inference/` | `inference` | `crates/cowork-inference` | Done (`caps: [.Clock, .Random]`). Messages, stream events, partial JSON, prices, session costs, turn projector, continuations, retries, and which of its own tools a server gets asked for |
 | `loose/` | `loose` | New | Done (`caps: []`). Reads JSON whose shape isn't certain, for the providers' formats |
 | `interop/` | `interop` | New | Helpers for the tests that compare Blood with Rust. Only tests use it |
 | `chat_completions/` | `chat_completions` | `crates/cowork-providers/src/chat_completions/` | Done (`caps: [.Clock, .Random]`). OpenAI's Chat Completions format, with the differences between the nine providers that speak it. No network |
@@ -57,7 +57,7 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `openai_responses/` | `openai_responses` | `crates/cowork-providers/src/openai_responses.rs` | Done (`caps: [.Clock, .Random]`). OpenAI's Responses format, and what to send when OpenAI has kept the last answer. No network |
 | `bedrock_converse/` | `bedrock_converse` | `crates/cowork-providers/src/bedrock/mod.rs` | Done (`caps: [.Clock, .Random]`). Amazon Bedrock's ConverseStream format, with its binary frames. No network |
 | `google_interactions/` | `google_interactions` | `crates/cowork-providers/src/`: `google_interactions.rs`, `google_reasoning.rs` | Done (`caps: [.Clock, .Random]`). Google's Interactions API, with what to ask instead when Google refuses a part of a request. No network |
-| `providers/` | `providers` | `crates/cowork-providers` | Started. One step with OpenAI, Anthropic, Google, Amazon Bedrock, Together, Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen or Baseten, or a whole turn with Antigravity, Claude Code or Codex |
+| `providers/` | `providers` | `crates/cowork-providers` | Started. One step with OpenAI, Anthropic, Google, Amazon Bedrock, Together, Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen or Baseten, or a whole turn with Antigravity, Claude Code or Codex. Also asks a server what it can do with our tools (`check_endpoint`), and downloads the models.dev catalog (`refresh_models_dev`) |
 | `live_turn/` | `live_turn` | New | A tool to try a provider, described below |
 | `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package for the Linux → Windows `--emit ir` CI check |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |

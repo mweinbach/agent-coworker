@@ -1,0 +1,85 @@
+/// The daily download of the models.dev catalog. It's a plain GET that says nothing about the user.
+namespace providers
+
+/// Another address for the catalog, for tests and mirrors. It must be `https://`, or `http://` on this computer.
+pub const MODELS_DEV_URL_VARIABLE: str = "COWORK_MODELS_DEV_URL"
+
+priv const CATALOG_MS: u64 = 30_000
+priv const MOST_CATALOG_BYTES: u64 = 64 * 1_024 * 1_024
+
+/// The catalog to use from now on, and how we got it. It's never worse than the one before.
+pub struct ModelsDevRefresh { pub catalog: config_core.ModelsDevSnapshot, pub outcome: ModelsDevOutcome }
+
+@derive(Eq)
+pub enum ModelsDevOutcome {
+    /// The user turned the download off.
+    Off,
+    /// The last download is less than a day old.
+    Fresh,
+    /// models.dev has nothing newer than the last download.
+    Unchanged,
+    Updated { models: u64 },
+    /// It's worth another try later.
+    Failed { why: str },
+}
+
+/// Downloads a newer catalog if the last download is more than a day old. `active` is the catalog in use, at first
+/// from `config.load_models_dev`. The server calls this a little after its start, and again every few hours.
+pub fn refresh_models_dev(
+    paths: config.CoworkPaths, env: std.sys.EnvMap, specs: config_core.ProviderSpecs, active: config_core.ModelsDevSnapshot, proxies: model_http.ProxySettings,
+) -> ModelsDevRefresh
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let last = config.read_models_dev_cache(paths)
+    // Another Cowork may have downloaded a newer one.
+    let best = if last is .Some(l) { active.refreshed(l, specs) ?? active.clone() } else { active.clone() }
+    if config_core.models_dev_refresh_disabled(env) { return ModelsDevRefresh { catalog: best, outcome: .Off } }
+    let now = std.sys.Clock.wall()
+    let now_text = config_core.iso_millis(now)
+    // The last download as if it were from now. None if a provider is missing, because an older Cowork made it.
+    let renewed: Option<config_core.ModelsDevSnapshot> = .None
+    if last is .Some(l) {
+        let again = l.clone()
+        again.fetched_at = .Some(now_text.clone())
+        renewed = try best.refreshed(again, specs)
+        if renewed.is_some() && l.is_fresh(now.ns.div_floor(1_000_000)) { return ModelsDevRefresh { catalog: best, outcome: .Fresh } }
+    }
+    let got = download_catalog(catalog_address(env), specs, best, renewed, now_text, proxies, CATALOG_MS) catch { Failure { why } => return ModelsDevRefresh { catalog: best, outcome: .Failed { why } } }
+    let saved: Option<()> = try config.write_models_dev_cache(paths, got.catalog)
+    if saved.is_none() {
+        // It counts until the program ends. Next time it's downloaded again.
+        got.outcome = .Failed { why: "The catalog from models.dev couldn't be saved." }
+    }
+    got
+}
+
+priv struct Failure { why: str }
+
+/// `last` is the last download with the time of now, if it can be used.
+priv fn download_catalog(
+    url: str, specs: config_core.ProviderSpecs, active: config_core.ModelsDevSnapshot, last: Option<config_core.ModelsDevSnapshot>, now: str, proxies: model_http.ProxySettings, most_ms: u64,
+) -> ModelsDevRefresh
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure } {
+    let ask = model_http.Ask { url: url.clone(), headers_timeout_ms: most_ms, proxies: proxies.clone() }
+    ask.headers.insert("Accept", "application/json")
+    ask.headers.insert("User-Agent", "cowork-models-catalog")
+    if last is .Some(l) { if l.etag is .Some(tag) { ask.headers.insert("If-None-Match", tag.clone()) } }
+    let answer = model_http.fetch(ask, MOST_CATALOG_BYTES) catch { inference.CallError { message, .. } => fail Failure { why: message } }
+    if answer.status == 304 {
+        let .Some(same) = last else { fail Failure { why: "models.dev says that nothing changed, but we have no catalog." } }
+        return ModelsDevRefresh { catalog: same.clone(), outcome: .Unchanged }
+    }
+    if !answer.is_ok() { fail Failure { why: "models.dev answered with HTTP ${answer.status}." } }
+    let new = try {
+        let read = config_core.parse_models_dev_api(std.text.from_utf8_lossy(answer.body), now, answer.headers.lookup("etag"), specs)?
+        active.refreshed(read, specs)?
+    } catch { e => fail Failure { why: e.message() } }
+    let models = new.model_count()
+    ModelsDevRefresh { catalog: new, outcome: .Updated { models } }
+}
+
+/// Where the catalog is. An address that we can't use is ignored.
+fn catalog_address(env: std.sys.EnvMap) -> str {
+    let own = (env.get(MODELS_DEV_URL_VARIABLE) ?? "").trim()
+    let url = try model_http.check_endpoint(own)
+    if url.is_ok() { own.clone() } else { config_core.MODELS_DEV_API_URL.clone() }
+}

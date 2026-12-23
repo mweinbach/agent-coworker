@@ -174,6 +174,15 @@ For Bedrock, `providers` also does what `aws_auth` asks for when it looks for cr
 
 Google's answers tell which thinking levels a model takes and what else it refuses. A step gets what is known as `StepRequest.notes` and gives back `StepResult.notes`. The caller has to keep one `inference.ModelNotes` for each address and model. `providers.probe_google` asks Google for the levels. Model discovery will call it and store the notes: levels for about a week, and "no such model" for about an hour, as in Rust.
 
+Some servers look for tools themselves, or let the model's code call ours. `inference.KnownEndpoints` knows which. The caller keeps one for the whole program:
+
+- Before a turn, if `needs_check` says so, give the answer of `providers.check_endpoint` to `learn_check`. It takes at most 2.5 seconds. Never pass it a saved key with an address that a client chose.
+- Put `inference.NativeTools.of(known.tools(…), …)` into the request with `set_native_tools`.
+- After a step, give `StepResult.refused_tools` to `learn_refused`.
+- When the user changes the key or asks to look again, call `forget`. `report` says what to show them.
+
+`providers.refresh_models_dev` downloads the models.dev catalog if the last one is over a day old. Call it a little after the start and every few hours, and use the catalog that it returns. We've seen it work with the real models.dev.
+
 Codex, Claude Code and Antigravity are programs that we start:
 
 - `blood/agent_program` starts one without our keys in its environment, talks to it, offers it Cowork's tools, and keeps the provider's key in a small server of ours.

@@ -1,0 +1,138 @@
+/// Asking a server on this computer what it can do.
+namespace providers
+
+/// What [[check_endpoint]] makes of `answer`, and what the server saw. An empty answer closes the connection.
+priv fn checked(provider: protocol.ProviderId, path: str, model: str, key: Option<str>, answers: Vec<str>) -> (inference.EndpointCheck, Vec<str>)
+    needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let e = inference.Endpoint { provider, url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}${path}", model: model.clone() }
+    scope {
+        let server = fork { serve(listener, answers) }
+        let check = provide { model_http.SystemTls, model_http.KeptConnections } { check_endpoint(e, key, model_http.ProxySettings.none()) }
+        (check, server.join_ok())
+    }
+}
+
+priv fn model_answer(status: str, body: str) -> str {
+    "HTTP/1.1 ${status}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+priv const NOTHING_NATIVE: inference.EndpointTools = inference.EndpointTools {}
+
+test "asks the server about the model" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let body = "{\"id\":\"gpt-6-sol\",\"owned_by\":\"openai\"}"
+        // Wherever the requests go, the models are next to it. The server gets the same name as in a request.
+        for path in ["/v1", "/v1/responses"] {
+            let (check, seen) = checked(.Openai, path, "openai/gpt-6 sol", .Some(" k "), [model_answer("200 OK", body)])?
+            assert check.says is .Something && check.tools.search == .Some(.OpenaiResponses) && check.tools.code_calls == .Some(.OpenaiResponses)
+            assert seen[0].starts_with("GET /v1/models/openai%2Fgpt-6%20sol HTTP/1.1\r\n")
+            let sent = std.text.ascii_lower_str(seen[0])
+            assert sent.contains("authorization: bearer k\r\n") && sent.contains("accept: application/json\r\n")
+        }
+        for path in ["", "/v1", "/v1/messages"] {
+            let (check, seen) = checked(.Anthropic, path, "claude-opus-5-6", .Some("k"), [model_answer("200 OK", "{\"type\":\"model\",\"id\":\"claude-opus-5-6\"}")])?
+            assert check.tools.search == .Some(.AnthropicBm25) && check.tools.code_calls.is_some()
+            assert seen[0].starts_with("GET /v1/models/claude-opus-5-6 HTTP/1.1\r\n")
+            let sent = std.text.ascii_lower_str(seen[0])
+            assert sent.contains("x-api-key: k\r\n") && sent.contains("anthropic-version: 2023-06-01\r\n") && !sent.contains("authorization")
+        }
+    }
+}
+
+test "answers that say nothing about the model" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let too_large = model_answer("200 OK", "{\"owned_by\":\"openai\",\"id\":\"gpt-6\",\"x\":\"${"a".repeat(1_024 * 1_024)}\"}")
+        for answer in [model_answer("401 No", "{}"), model_answer("429 Slow", "{}"), BUSY.clone(), model_answer("200 OK", "{\"id\":"), "", "nonsense\r\n\r\n", too_large] {
+            let (check, seen) = checked(.Openai, "/v1", "gpt-6", .Some("sk-secret"), [answer.clone()])?
+            assert check.says is .Nothing && check.tools == NOTHING_NATIVE
+            assert seen.len() == 1 && check.detail != "" && !check.detail.contains("secret") && check.at_ms > 0
+        }
+        let (gone, _) = checked(.Openai, "/v1", "gpt-6", .Some("k"), [model_answer("404 No", "{}")])?
+        assert gone.says is .Something && gone.tools == NOTHING_NATIVE
+    }
+}
+
+test "a server that takes too long, and one that isn't there" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let e = inference.Endpoint { provider: .Openai, url: "http://127.0.0.1:${port}/v1", model: "gpt-6" }
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            // Nobody accepts the connection.
+            let start = std.sys.Clock.now()
+            let slow = check_endpoint(e, .Some("k"), model_http.ProxySettings.none())
+            let took = (std.sys.Clock.now() - start) / 1_000_000
+            assert slow.says is .Nothing && took >= 2_000 && took < 10_000
+            std.sys.Net.close_quiet(move listener)
+            assert check_endpoint(e, .Some("k"), model_http.ProxySettings.none()).says is .Nothing
+        }
+    }
+}
+
+test "when the server isn't asked" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        for key in [Option<str>.None, .Some(" "), .Some("a\nb"), .Some("sk-ant-oat01-secret")] {
+            let (check, seen) = checked(.Anthropic, "/v1", "claude-opus-5", key, [])?
+            assert check.says is .NotAsked && seen.len() == 0 && !check.detail.contains("secret")
+        }
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            for (provider, url) in [(protocol.ProviderId.Openai, "https://openrouter.ai/api/v1"), (.Google, "https://a.invalid"), (.CodexCli, "")] {
+                let e = inference.Endpoint { provider, url: url.clone(), model: "m" }
+                let check = check_endpoint(e, .Some("k"), model_http.ProxySettings.none())
+                assert check.says is .NotAsked && check.tools == inference.EndpointTools.documented(e)
+            }
+            // A key doesn't go over the network without TLS.
+            let open = inference.Endpoint { provider: .Openai, url: "http://a.invalid/v1", model: "gpt-6" }
+            assert check_endpoint(open, .Some("k"), model_http.ProxySettings.none()).says is .Nothing
+        }
+    }
+}
+
+priv fn endpoint_in(c: std.json.Value) -> inference.Endpoint fails { wire.Invalid, std.json.Bad } {
+    let specs = config_core.ProviderSpecs.bundled()?
+    let provider = wire.decode<protocol.ProviderId>(interop.get(c, "provider"))?
+    inference.Endpoint.of(specs.of(provider), .Some(interop.str_in(c, "url")), interop.str_in(c, "model"))
+}
+
+/// The fixture's words for what a report says.
+priv fn told(r: protocol.ModelCapabilities, host: bool) -> std.json.Value {
+    let all = interop.json_of(r)
+    let out = std.json.object()
+    out.push("search", interop.get(all, "nativeToolSearch"))
+    out.push("code", interop.get(all, "nativeProgrammaticToolCalling"))
+    out.push("host", if host { interop.get(all, "endpointHost") } else { std.json.Value.Null })
+    out.finish()
+}
+
+test "the same tools as in Rust" {
+    provide { std.sys.Host } {
+        for c in interop.cases("endpoint_tools", "known")? {
+            let e = endpoint_in(c)?
+            let known = inference.KnownEndpoints.new()
+            for r in loose.items_of(interop.get(c, "refused")) {
+                let both = loose.items_of(r)
+                known.learn_refused(e, inference.RefusedTools { search: both[0].as_bool() ?? false, code: both[1].as_bool() ?? false })
+            }
+            let report = known.report(e, wire.decode<protocol.ToolCallingStrategy>(interop.get(c, "strategy"))?, 0)
+            let differs = interop.difference(c.encode(), told(report, !(e.provider is .CodexCli)), interop.get(c, "tools"))
+            assert differs == .None
+        }
+        for c in interop.cases("endpoint_tools", "answers")? {
+            let e = endpoint_in(c)?
+            let headers: Map<str, str> = Map.new()
+            if interop.get(c, "header").as_bool() == .Some(true) { headers.insert("openai-processing-ms", "5") }
+            let known = inference.KnownEndpoints.new()
+            known.learn_check(e, inference.EndpointCheck.read(e, (interop.get(c, "status").as_u64() ?? 0).to_u16(), headers, interop.str_in(c, "body"), 1))
+            let differs = interop.difference(c.encode(), told(known.report(e, .Auto, 1), true), interop.get(c, "tools"))
+            assert differs == .None
+        }
+        for c in interop.cases("endpoint_tools", "names")? {
+            let t = wire.decode<inference.ToolDefinition>(interop.get(c, "tool"))?
+            assert interop.get(c, "stays").as_bool() == .Some(t.stays_in_request())
+            assert interop.get(c, "openai").as_bool() == .Some(t.suits_code(.OpenaiResponses))
+            assert interop.get(c, "anthropic").as_bool() == .Some(t.suits_code(.AnthropicCodeExecution20260120))
+        }
+    }
+}

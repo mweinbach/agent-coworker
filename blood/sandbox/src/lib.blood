@@ -13,7 +13,7 @@
 ///   in the workspace. One that isn't there yet is made first, so that a command can't put a link there. If a link is on the
 ///   way to the workspace itself, nothing is writable.
 /// - Commands get their own folder for temporary files, one for each set of rights, which goes when the server closes. Rust
-///   lets them share `/tmp`. They still can, but `TMPDIR` points to their own.
+///   lets them share `/tmp`. They still can, but `TMPDIR` points to their own. uv keeps its packages there too.
 /// - The logins of more programs are hidden: the keychain's files, Git, GitHub, npm, Docker and others. So is the real file
 ///   if one in `~/.ssh` is a link.
 /// - On macOS a command that is stopped takes along what it started, even what left its process group.

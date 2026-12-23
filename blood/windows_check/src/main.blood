@@ -242,7 +242,7 @@ priv fn check_runtimes(env: std.sys.EnvMap) needs { std.sys.Host, std.os.Libc, m
     }
     let shell_env = runtime_core.ShellEnv { base: env.clone(), runtime: made, is_sandboxed: true, scratch: "/nowhere" }
     if (try runtimes.Shell.of("a", shell_env.build(.Windows), "/nowhere")) is .Ok(shell) { shell.close() }
-    let wish = runtimes.PythonWish { home: "/nowhere", uv: .None, base: "python", timeout_ns: 1, env: env.clone(), scratch: "/nowhere" }
+    let wish = runtimes.PythonWish { home: "/nowhere", uv: .None, base: "python", timeout_ns: 1, env: env.clone() }
     if (try runtimes.make_python(wish)) is .Ok(python) { runtimes.remove_python(python) }
 }
 

@@ -18,6 +18,7 @@
 ///     ~/.cowork/runtime/current.json          which version to use
 ///     ~/.cowork/runtime/.staging-*            installs that aren't done
 ///     ~/.cowork/runtime/.replaced-*           what a new install replaces, until it's in place
+///     ~/.cowork/cache/python/python-*         Python environments for one use, only in Blood
 ///
 /// An archive is read twice. First come its checksum, its lists and their signatures, and only then is anything written. After
 /// that every file is compared with the signed list, and the folder moves to its place. While nothing in it changes, later checks
@@ -34,6 +35,9 @@
 /// - Only one process downloads at a time, and the others find its runtime. What a killed download left behind goes after a day.
 /// - The name of a server that a download is redirected to is looked up, and refused if it's in a private network or unknown. The
 ///   connection looks it up once more, so that doesn't stop a server that changes its answers.
+/// - The programs of a new runtime are tried, and Python environments made, where the model's commands can't write. Rust does that
+///   between everyone's temporary files. There a command could change what then runs without a sandbox.
+/// - Python environments that a crash left behind go after a week.
 /// - An install that was stopped is an error. Rust goes on with an older runtime.
 /// - Why another runtime than the right one is used is in [[Ready.warning]], not in the log.
 /// - An empty `COWORK_RUNTIME_DIR` is as good as none, everywhere.
@@ -74,8 +78,6 @@ pub struct Setup {
     pub keys: runtime_core.TrustedKeys,
     /// The server's own environment. It has the settings, see [[ready]], and the proxy.
     pub env: std.sys.EnvMap,
-    /// A folder for temporary files.
-    pub temp: str,
     pub limits: model_http.DownloadLimits = most_download(),
 }
 
@@ -87,7 +89,6 @@ pub fn Setup.of_host(home: str, env: std.sys.EnvMap) -> Setup needs { std.sys.En
     let arch = match std.os.host_arch() { .Some(.X86_64) => "x64", .Some(.Aarch64) => "arm64", .None => "unknown" }
     Setup {
         home: home.clone(), host: runtime_core.Host { platform: config_core.host_platform(), arch }, keys: runtime_core.TrustedKeys.official(), env: env.clone(),
-        temp: std.sys.temp_dir(),
     }
 }
 

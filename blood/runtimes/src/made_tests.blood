@@ -29,9 +29,7 @@ fn setup_in(dir: str, vars: [(str, str)]) -> Setup needs { std.sys.Env, std.sys.
     let s = Setup.of_host(config.join(dir, "home/.cowork"), std.sys.EnvMap.from(env)?)
     s.keys = runtime_core.TrustedKeys.none()
     s.keys.add(runtime_fixtures.KEY_ID, runtime_fixtures.public_key())?
-    s.temp = config.join(dir, "temp")
     s.limits = model_http.DownloadLimits { headers_ms: 5_000, idle_ms: 5_000, total_ms: 20_000, most_bytes: 1_000_000 }
-    std.sys.Fs.make_dir_all(s.temp)?
     std.sys.Fs.make_dir_all(s.root())?
     s
 }

@@ -31,7 +31,8 @@ pub struct ShellEnv {
     pub is_sandboxed: bool,
     /// Such as `~/.cowork`.
     pub cowork_home: Option<str> = .None,
-    /// A folder for temporary files that a sandbox lets commands write to.
+    /// A folder for temporary files that a sandbox lets commands write to. `sandbox.run` puts uv's cache elsewhere again, in a
+    /// folder that only commands with the same rights use.
     pub scratch: str,
 }
 
@@ -57,6 +58,7 @@ pub fn ShellEnv.build(o: ShellEnv, os: std.os.Os) -> std.sys.EnvMap {
     let cache: Option<str> = if o.python is .Some(p) { .Some(p.cache.clone()) } else if o.cowork_home is .Some(home) { .Some(uv_cache(home, os)) } else { .None }
     // A command in a sandbox can't write to Cowork's own.
     if cache is .Some(dir) { env = with(env, "UV_CACHE_DIR", if o.is_sandboxed { join(o.scratch, "cowork-uv-cache-${user_in(o.base)}", os) } else { dir }) }
+    for name in OTHER_WORDS { env = env.unset(name) }
     for (name, value) in NO_OTHER_PYTHON { env = with(env, name, value) }
     if o.python is .Some(p) {
         env = with(env, "UV_PYTHON", p.python)
@@ -72,7 +74,7 @@ pub fn ShellEnv.extra_again(o: ShellEnv) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     for (name, value) in o.extra {
         let is_built = false
-        for n in ["PATH", "NODE_PATH", "NODE_OPTIONS", sandbox_core.PARENT_MANAGED] { is_built = is_built || std.text.eq_ignore_ascii_case(name, n) }
+        for n in ["PATH", "NODE_PATH", "NODE_OPTIONS", OTHER_WORDS[0], OTHER_WORDS[1], sandbox_core.PARENT_MANAGED] { is_built = is_built || std.text.eq_ignore_ascii_case(name, n) }
         if !is_built && !(o.is_sandboxed && is_secret_name(name)) { out.push((name.clone(), value.clone())) }
     }
     out

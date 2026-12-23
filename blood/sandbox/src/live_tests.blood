@@ -225,8 +225,9 @@ test "commands with other rights have other temporary files" {
         if has_no_sandbox() { return }
         let (a, b) = (World.new()?, World.new()?)
         provide { KeptSandboxState(std.sys.Env.snapshot()) } {
-            let first = a.sh(a.scope(), "echo $$TMPDIR; echo x >$$TMPDIR/cache")?
+            let first = a.sh(a.scope(), "echo $$TMPDIR; echo x >$$TMPDIR/cache; echo $$UV_CACHE_DIR >&2")?
             let there = first.stdout.trim()
+            assert first.stderr == "${there}/uv-cache\n"
             assert first.exit_code == 0 && std.sys.Fs.exists("${there}/cache")?
             let looks = Scope { only_looks: true, ..a.scope() }
             for (w, scope) in [(b.clone(), b.scope()), (a.clone(), looks)] {

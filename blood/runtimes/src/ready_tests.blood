@@ -64,7 +64,7 @@ test "settings for a runtime that is already there" {
             assert found(with_var(setup, "COWORK_RUNTIME_DIR", dir)) == "2026-01-02 leased"
             assert moved_in(dir, own)
             assert found(with_var(setup, "COWORK_RUNTIME_DIR", own)) == "2026-01-02"
-            assert found(with_var(setup, "COWORK_RUNTIME_DIR", setup.temp)).starts_with("ErrorKind.Failed: Missing or unreadable runtime.json")
+            assert found(with_var(setup, "COWORK_RUNTIME_DIR", t.path())).starts_with("ErrorKind.Failed: Missing or unreadable runtime.json")
             let _ = is_removed(own)
         }
     }

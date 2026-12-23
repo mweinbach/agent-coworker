@@ -13,7 +13,10 @@ pub struct PythonEnv {
 }
 
 /// uv never downloads a Python, or uses one that it downloaded for the user.
-priv const NO_OTHER_PYTHON: [(str, str); 3] = [("UV_PYTHON_PREFERENCE", "only-system"), ("UV_NO_MANAGED_PYTHON", "1"), ("UV_PYTHON_DOWNLOADS", "never")]
+priv const NO_OTHER_PYTHON: [(str, str); 2] = [("UV_NO_MANAGED_PYTHON", "1"), ("UV_PYTHON_DOWNLOADS", "never")]
+
+/// uv doesn't start if one of these is there too.
+priv const OTHER_WORDS: [str; 2] = ["UV_PYTHON_PREFERENCE", "UV_MANAGED_PYTHON"]
 
 priv const OFFLINE: [(str, str); 2] = [("UV_OFFLINE", "1"), ("UV_NO_INDEX", "1")]
 
@@ -41,9 +44,11 @@ pub fn uv_make_args(env: PythonEnv, base: str, os: std.os.Os) -> Vec<str> {
     ["venv", "--no-project", "--python", base.clone(), "--cache-dir", env.cache.clone(), "--link-mode", link_mode(os), env.dir.clone()]
 }
 
-/// Installs `packages` in it. One that looks like an option is still a package.
+/// Installs `packages` in it. One that looks like an option is still a package. Building one
+/// would run its code.
 pub fn uv_install_args(env: PythonEnv, packages: [str], os: std.os.Os) -> Vec<str> {
     let args: Vec<str> = ["pip", "install", "--python", env.python.clone(), "--cache-dir", env.cache.clone(), "--link-mode", link_mode(os)]
+    args.push("--no-build")
     if env.is_offline {
         args.push("--offline")
         args.push("--no-index")

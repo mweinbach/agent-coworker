@@ -72,9 +72,9 @@ test "the runtime comes first" {
 
 test "a sandbox gets no secrets" {
     let extra: Vec<(str, str)> = [("OPENAI_API_KEY", "k"), ("GH_TOKEN", "t"), ("KUBECONFIG", "c"), ("FINE", "1"), ("MAX_TOKENIZER", "2"), ("TOKEN_A", "3"), ("PATH", "/own")]
-    let o = ShellEnv { base: env_of([("USER", "a b/c"), ("AWS_SECRET_ACCESS_KEY", "s"), ("PATH", "/bin")], .Linux)?, runtime: .None, extra, is_sandboxed: true, scratch: "/tmp", cowork_home: .Some("/home/a/.cowork") }
+    let o = ShellEnv { base: env_of([("UV_PYTHON_PREFERENCE", "managed"), ("USER", "a b/c"), ("AWS_SECRET_ACCESS_KEY", "s"), ("PATH", "/bin")], .Linux)?, runtime: .None, extra, is_sandboxed: true, scratch: "/tmp", cowork_home: .Some("/home/a/.cowork") }
     let env = o.build(.Linux)
-    for gone in ["OPENAI_API_KEY", "GH_TOKEN", "KUBECONFIG", "TOKEN_A", "AWS_SECRET_ACCESS_KEY"] { assert env.get(gone) == .None }
+    for gone in ["UV_PYTHON_PREFERENCE", "OPENAI_API_KEY", "GH_TOKEN", "KUBECONFIG", "TOKEN_A", "AWS_SECRET_ACCESS_KEY"] { assert env.get(gone) == .None }
     assert env.get("FINE") == .Some("1") && env.get("MAX_TOKENIZER") == .Some("2") && env.get("PATH") == .Some("/own")
     assert env.get("UV_CACHE_DIR") == .Some("/tmp/cowork-uv-cache-a_b_c")
     assert o.extra_again() == [("FINE", "1"), ("MAX_TOKENIZER", "2")]
@@ -86,7 +86,7 @@ test "a Python environment comes before the runtime's Python" {
     assert env.get("PATH") == .Some("/v/bin:/rt/bin:/rt/node:/rt/py:/usr/bin:/bin") && env.get("UV_PYTHON") == .Some("/v/bin/python3") && env.get("VIRTUAL_ENV") == .Some("/v")
     assert env.get("UV_OFFLINE") == .Some("1") && env.get("UV_FIND_LINKS") == .Some("/w") && env.get("UV_CACHE_DIR") == .Some("/c")
     assert std.text.join(uv_make_args(python, "/py", .MacOs), " ") == "venv --no-project --python /py --cache-dir /c --link-mode clone /v"
-    assert std.text.join(uv_install_args(python, ["-r/etc/passwd"], .Linux), " ") == "pip install --python /v/bin/python3 --cache-dir /c --link-mode copy --offline --no-index --find-links /w -- -r/etc/passwd"
+    assert std.text.join(uv_install_args(python, ["-r/etc/passwd"], .Linux), " ") == "pip install --python /v/bin/python3 --cache-dir /c --link-mode copy --no-build --offline --no-index --find-links /w -- -r/etc/passwd"
     let own = uv_env(env_of([("PIP_INDEX_URL", "x"), ("PATH", "/evil")], .Linux)?, python, .Linux)
     assert own.get("PIP_INDEX_URL") == .None && own.get("PATH") == .Some("/usr/bin:/bin") && own.get("UV_NO_INDEX") == .Some("1")
 }

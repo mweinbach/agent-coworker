@@ -140,7 +140,8 @@ priv fn with_temp(env: std.sys.EnvMap, plan: sandbox_core.Plan) -> std.sys.EnvMa
         if now.trim() != "" && is_in_ours(config.canonicalize(now), plan) { continue }
         out = with(out, name, own)
     }
-    out
+    // It may not write to the user's. If all commands had one together, one could leave packages there that another runs.
+    with(out, "UV_CACHE_DIR", config.join(own, "uv-cache"))
 }
 
 priv fn is_in_ours(path: str, plan: sandbox_core.Plan) -> bool { plan.writable.any({ w => w.is_ours && !w.is_file && is_in(path, w.path) }) }

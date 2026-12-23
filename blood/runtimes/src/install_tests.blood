@@ -49,7 +49,7 @@ test "a runtime is installed, sealed and checked" {
             assert std.sys.Fs.stat(dir)?.inode == before
             assert forced(a, setup) == "2026-01-02"
             assert std.sys.Fs.stat(dir)?.inode != before
-            assert names_in(setup.temp) == ""
+            assert left_in(setup) == "2026-01-02 2026-01-02.verified.json current.json"
         }
     }
 }
@@ -150,13 +150,15 @@ test "if a new runtime doesn't work, the old one stays" {
         assert tried(good, setup) == "2026-01-02"
         let dir = config.join(setup.root(), "2026-01-02")
         let node = "dependencies/node/bin/node"
-        let bad = zip_in(setup.temp, files_with(runtime_fixtures.program(node, "echo no library TOKEN=abc >&2; exit 3")), "2026-01-02", setup)?
+        let others = config.join(t.path(), "others")
+        std.sys.Fs.make_dir_all(others)?
+        let bad = zip_in(others, files_with(runtime_fixtures.program(node, "echo no library TOKEN=abc >&2; exit 3")), "2026-01-02", setup)?
         assert forced(bad, setup) == "Installed runtime failed executable verification: ${dir}/${node} --version failed: (exit 3) no library TOKEN=[REDACTED]"
         assert left_in(setup) == "2026-01-02 2026-01-02.verified.json current.json" || left_in(setup) == "2026-01-02 current.json"
         assert check_installed(dir, setup, true)?.version == "2026-01-02"
         assert mode_of(dir)? == "555"
         // One that changes itself isn't what was signed.
-        let sly = zip_in(setup.temp, files_with(runtime_fixtures.program(node, "chmod 755 \"$(dirname \"$0\")\"; echo x > \"$(dirname \"$0\")/new\"")), "2026-01-03", setup)?
+        let sly = zip_in(others, files_with(runtime_fixtures.program(node, "chmod 755 \"$(dirname \"$0\")\"; echo x > \"$(dirname \"$0\")/new\"")), "2026-01-03", setup)?
         assert tried(sly, setup).contains("Unexpected extra file in runtime tree: dependencies/node/bin/new")
         assert !std.sys.Fs.exists(config.join(setup.root(), "2026-01-03"))?
         assert text_of(config.join(setup.root(), "current.json")).contains("\"version\": \"2026-01-02\"")

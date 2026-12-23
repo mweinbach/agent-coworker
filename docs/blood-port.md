@@ -289,7 +289,7 @@ The managed runtime is ported, in `blood/runtime_core` and `blood/runtimes`:
 - Provide a `runtimes.ProgressOutput` and call `runtimes.ready` before the first command. Print each `Progress.line()` to stdout, where the desktop app reads it. Log `Ready.warning`, and keep the `Ready` as long as anything may use the runtime. While it's kept, no other process removes that version.
 - If `ready` fails with `.Disabled` or `.NetworkDisabled`, go on without a runtime. Its variables, such as `COWORK_RUNTIME_DIR`, are the same as in Rust and are listed there.
 - For a command, build a `runtime_core.ShellEnv`, make a `runtimes.Shell` with it, give that to `sandbox.run`, and close the shell. `runtimes/src/lib.blood` shows how.
-- `runtimes.make_python` makes a Python environment for one use, and the caller removes it. Put it in `ShellEnv.python`.
+- `runtimes.make_python` makes a Python environment for one use, and the caller removes it. Put it in `ShellEnv.python`. It installs only packages that are already built, because building one runs its code without a sandbox. Commands can use the environment, but not install more into it.
 - Rust and Blood use the same folders, locks and `current.json`, so either can use what the other installed.
 - The signatures and hashes are Blood's own code, which nobody has audited. Have that done before users get their runtimes this way.
 - Blood can't make links on Windows yet, so a runtime with links can't be installed there.

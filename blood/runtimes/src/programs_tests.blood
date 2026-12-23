@@ -35,17 +35,17 @@ test "a Python environment, and what stays if uv fails" {
         let t = std.r#test.TempDir.with_prefix("runtimes")?
         defer std.r#test.TempDir.close_quiet(move t)
         let base = config.canonicalize(t.path())
-        let scratch = config.join(base, "scratch")
+        let place = config.join(base, "home/cache/python")
         let w = PythonWish {
             home: config.join(base, "home"), uv: .None, base: config.join(base, "python3"), timeout_ns: 20_000_000_000, packages: ["-e", "docx"],
-            env: std.sys.EnvMap.from([("SECRET", "x"), ("PATH", "/nowhere")])?, scratch: scratch.clone(),
+            env: std.sys.EnvMap.from([("SECRET", "x"), ("PATH", "/nowhere")])?,
         }
         let none = try make_python(w)
         assert none is .Err(e) && e.message.starts_with("uv Python manager unavailable")
         let uv = config.join(base, "uv")
         config.write_text_atomic(uv, FAKE_UV, .Some(0o755))?
         let made = make_python(w)?
-        assert made.python == config.join(made.bin, "python3") && made.dir.starts_with(config.join(scratch, "cowork-uv-venv-"))
+        assert made.python == config.join(made.bin, "python3") && made.dir.starts_with(config.join(place, "python-"))
         assert made.cache == config.join(base, "home/cache/uv")
         assert text_of("${uv}.log") == "venv --no-project 1 never []\npip install 1 never []\ninstall docx\n"
         remove_python(made)
@@ -56,7 +56,7 @@ test "a Python environment, and what stays if uv fails" {
         w.timeout_ns = 1_000_000_000
         let slow = try make_python(w)
         assert slow is .Err(e) && e.message.ends_with("timed out after 1000ms")
-        assert names_in(scratch) == ""
+        assert names_in(place) == ""
         // It ends with all that it started.
         let pid = std.num.parse_u64(text_of("${uv}.pid").trim())?
         assert ends_soon(pid)

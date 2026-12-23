@@ -2,7 +2,7 @@
 namespace runtimes
 
 pub struct PythonWish {
-    /// `~/.cowork`. uv keeps its packages below it.
+    /// `~/.cowork`. uv keeps its packages below it, and the environment is there too.
     pub home: str,
     /// Without it, the one next to `base`.
     pub uv: Option<str>,
@@ -16,24 +16,31 @@ pub struct PythonWish {
     pub packages: Vec<str> = [],
     /// The server's own environment.
     pub env: std.sys.EnvMap,
-    /// A folder for temporary files that a sandbox lets commands write to.
-    pub scratch: str,
 }
 
+priv const ENVIRONMENT: str = "python-"
+
+/// By then nobody uses an environment anymore that was made for one use.
+priv const UNUSED_NS: i64 = 7 * 24 * 3600 * 1_000_000_000
+
 /// Remove it with [[remove_python]]. If this fails or the scope is cancelled, nothing stays.
+///
+/// uv starts the Python in it without a sandbox, so it's in a folder where commands can't write.
 pub fn make_python(w: PythonWish) -> runtime_core.PythonEnv needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
     let os = std.os.target()
     let uv = uv_of(w, os)?
     let cache = runtime_core.uv_cache(w.home, os)
     std.sys.Fs.make_dir_all(cache) catch { e => fail uv_failed("no folder for its cache: ${std.text.show(e)}") }
-    std.sys.Fs.make_dir_all(w.scratch) catch { e => fail uv_failed("no folder for temporary files: ${std.text.show(e)}") }
-    let dir = new_name(config.canonicalize(w.scratch), "cowork-uv-venv-")
+    let place = config.join(w.home, "cache/python")
+    std.sys.Fs.make_dir_all(place) catch { e => fail uv_failed("no folder for its environments: ${std.text.show(e)}") }
+    remove_old(place, ENVIRONMENT, UNUSED_NS)
+    let dir = new_name(config.canonicalize(place), ENVIRONMENT)
     let bin = config.join(dir, if os is .Windows { "Scripts" } else { "bin" })
     let env = runtime_core.PythonEnv { dir, bin: bin.clone(), python: "", cache, is_offline: w.is_offline, wheelhouse: w.wheelhouse.clone() }
     errdefer remove_python(env)
-    run_uv(uv, runtime_core.uv_make_args(env, w.base, os), env, w)?
+    run_uv(uv, runtime_core.uv_make_args(env, w.base, os), env, w, place)?
     env.python = python_in(bin, os)
-    if !w.packages.is_empty() { run_uv(uv, runtime_core.uv_install_args(env, w.packages, os), env, w)? }
+    if !w.packages.is_empty() { run_uv(uv, runtime_core.uv_install_args(env, w.packages, os), env, w, place)? }
     env
 }
 
@@ -54,9 +61,9 @@ priv fn python_in(bin: str, os: std.os.Os) -> str needs { std.sys.Fs } {
 /// Nobody reads more than this of what it prints.
 priv const MOST_SAID: u64 = 4 * 1024 * 1024
 
-priv fn run_uv(uv: str, args: Vec<str>, env: runtime_core.PythonEnv, w: PythonWish) needs { std.sys.Clock, std.sys.Process } fails { Error } {
+priv fn run_uv(uv: str, args: Vec<str>, env: runtime_core.PythonEnv, w: PythonWish, cwd: str) needs { std.sys.Clock, std.sys.Process } fails { Error } {
     let done = sandbox.execute(sandbox.Start {
-        file: uv.clone(), args: args.clone(), cwd: w.scratch.clone(), env: runtime_core.uv_env(w.env, env, std.os.target()), timeout_ns: w.timeout_ns,
+        file: uv.clone(), args: args.clone(), cwd: cwd.clone(), env: runtime_core.uv_env(w.env, env, std.os.target()), timeout_ns: w.timeout_ns,
         most_output: MOST_SAID,
     })
     let what = std.text.join(args, " ")

@@ -94,15 +94,20 @@ priv fn download_to(path: str, url: std.url.Url, version: str, setup: Setup) -> 
     std.enc.hex_str(hash.finish())
 }
 
+/// Removes the folders in `dir` whose names begin with `start` and that nobody changed for `age`.
+fn remove_old(dir: str, start: str, age: i64) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if !(e.kind is .Dir) || !e.name.starts_with(start) { continue }
+        let path = config.join(dir, e.name)
+        let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
+        if now - st.modified.ns > age { std.sys.Fs.remove_tree(path) ?? () }
+    }
+}
+
 /// A new folder for a download. Removes those of processes that ended before they could do it themselves.
 fn new_download_dir(root: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let now = std.sys.Clock.wall().ns
-    for e in std.sys.Fs.list(root) ?? [] {
-        if !(e.kind is .Dir) || !e.name.starts_with(DOWNLOAD) { continue }
-        let path = config.join(root, e.name)
-        let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
-        if now - st.modified.ns > OLD_NS { std.sys.Fs.remove_tree(path) ?? () }
-    }
+    remove_old(root, DOWNLOAD, OLD_NS)
     let dir = new_name(root, DOWNLOAD)
     std.sys.Fs.create_dir_mode(dir, config.PRIVATE_DIR_MODE)?
     dir

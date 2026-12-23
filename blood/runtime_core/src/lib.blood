@@ -23,7 +23,9 @@
 ///   top of the archive.
 /// - A ZIP file can't have anything before, between or after its entries, and they can't overlap. Names are always UTF-8.
 /// - A mirror in the local network may be the first address, but it needs TLS unless it's this computer.
-/// - Names of packages can't be options of uv.
+/// - `UV_PYTHON_PREFERENCE` is never set. uv 0.13 doesn't start if `UV_NO_MANAGED_PYTHON`, which means the same, is there too.
+/// - Names of packages can't be options of uv, and uv installs only packages that are already built. Building one runs its code,
+///   without a sandbox.
 /// - The import in `NODE_OPTIONS` is added unless exactly this one is there. Rust also takes a longer path for it.
 /// - `COWORK_DESKTOP_PARENT_MANAGED` never gets to a command, in whatever case it's written.
 /// - On Windows the variable is always `PATH`. Rust keeps `Path` if it was that.

@@ -52,6 +52,9 @@ test "commands get the environment that they get in Rust" {
                 let name = std.text.from_utf8_lossy(e.key)
                 made.push((if os is .Windows && name == "PATH" && interop.get(case, "base").encode().contains("Path") { "Path" } else { name }, loose.text(std.text.from_utf8_lossy(e.value))))
             }
+            // uv doesn't start with it.
+            assert !made.any({ m => m.0 == "UV_PYTHON_PREFERENCE" })
+            made.push(("UV_PYTHON_PREFERENCE", loose.text("only-system")))
             if interop.difference("${interop.get(case, "base").encode()} ${interop.get(case, "extra").encode()} ${platform}", loose.object(made), interop.get(case, "env")) is .Some(d) { differ.push(d) }
         }
         if !differ.is_empty() { std.sys.Stdio.eprintln("${differ.len()} differ\n${std.text.join(differ, "\n")}") }

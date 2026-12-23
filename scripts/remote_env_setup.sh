@@ -183,13 +183,14 @@ install_linux_system_deps() {
   echo "[remote-setup] Linux packages installed"
 }
 
-# The packages above only add names like clang-20. Blood runs clang, which runs ld.lld.
+# The packages above only add names like clang-20. Blood runs clang, which runs ld.lld. Link them
+# together or not at all, because two different versions fail at link time.
 link_default_clang() {
+  if command -v clang >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1; then return 0; fi
+  if ! command -v clang-20 >/dev/null 2>&1 || ! command -v ld.lld-20 >/dev/null 2>&1; then return 0; fi
   local name
   for name in clang clang++ ld.lld; do
-    if ! command -v "$name" >/dev/null 2>&1 && command -v "$name-20" >/dev/null 2>&1; then
-      run_privileged ln -s "$(command -v "$name-20")" "/usr/local/bin/$name"
-    fi
+    run_privileged ln -sfn "$(command -v "$name-20")" "/usr/local/bin/$name"
   done
 }
 

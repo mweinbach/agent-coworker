@@ -1,0 +1,128 @@
+/// `runtimes`: installs, checks and finds the managed runtime, starts shells with it, and makes Python environments.
+///
+/// - [[ready]] gives the runtime to use. It installs it first if need be, and nobody removes it until [[Ready.release]].
+/// - [[install]] installs one from files, and [[check_installed]] checks one that is there.
+/// - [[Shell]] is the shell for a command, which `sandbox.run` then runs.
+/// - [[make_python]] makes a Python environment with other packages. The runtime itself never changes.
+///
+/// For a command of the model:
+///
+///     let env = shell_env.build(std.os.target())           // a runtime_core.ShellEnv, with Ready.runtime
+///     let shell = runtimes.Shell.of(command, env, temp)?
+///     let outcome = sandbox.run(sandbox.Request { command: shell.command.clone(), env, extra_env: shell_env.extra_again(), .. }, approved)
+///     shell.close()
+///
+/// Where things are is the same as in Rust, and each can use what the other installed:
+///
+///     ~/.cowork/runtime/<version>/            sealed: nobody can write to it
+///     ~/.cowork/runtime/current.json          which version to use
+///     ~/.cowork/runtime/.staging-*            installs that aren't done
+///     ~/.cowork/runtime/.replaced-*           what a new install replaces, until it's in place
+///
+/// An archive is read twice. First come its checksum, its lists and their signatures, and only then is anything written. After
+/// that every file is compared with the signed list, and the folder moves to its place. While nothing in it changes, later checks
+/// go by its `.verified.json`, which has a fingerprint of names, sizes, times and rights. It isn't signed: whoever can write
+/// to `~/.cowork` as the user can also fake it. `COWORK_RUNTIME_FULL_VERIFY=1` reads every byte again.
+///
+/// Besides what [[runtime_core]] relies on, untrusted bytes go through Blood's gzip and zstd decoders and its `tar` package before
+/// their hashes are known. Nobody has audited those either. The signed list limits how much comes out of them.
+///
+/// Different from Rust on purpose, besides what [[runtime_core]] lists:
+/// - Signatures and lists are checked before anything is unpacked. Rust unpacks first. Then each file is hashed once, not twice.
+/// - An archive is read before waiting for other installs, and not unpacked if that version is there and fine.
+/// - What an archive is, is told by its first bytes, not by its name.
+/// - Only one process downloads at a time, and the others find its runtime. What a killed download left behind goes after a day.
+/// - The name of a server that a download is redirected to is looked up, and refused if it's in a private network or unknown. The
+///   connection looks it up once more, so that doesn't stop a server that changes its answers.
+/// - An install that was stopped is an error. Rust goes on with an older runtime.
+/// - Why another runtime than the right one is used is in [[Ready.warning]], not in the log.
+/// - An empty `COWORK_RUNTIME_DIR` is as good as none, everywhere.
+/// - `.verified.json` is written in one step.
+/// - A program of the runtime that prints too much when it's asked for its version fails the check.
+/// - After a crash, the wait for another install is only for a runtime that was moved away, not for one that was never in place.
+/// - There are no variables to skip the check of the programs, and nothing is remembered from one call to the next.
+///
+/// What it can't do:
+/// - Blood can't make links on Windows, so a runtime with links can't be installed there. That fails before anything is written.
+namespace runtimes
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    /// The user doesn't want a runtime.
+    Disabled,
+    /// There is none, and we may not download one.
+    NetworkDisabled,
+    /// The scope was cancelled.
+    Stopped,
+    Failed,
+}
+
+@derive(Eq, Show)
+pub struct Error { pub kind: ErrorKind = .Failed, pub message: str }
+
+fn failed(message: str) -> Error { Error { message: message.clone() } }
+
+fn stopped() -> Error { Error { kind: .Stopped, message: "The installation of the Cowork runtime was stopped" } }
+
+fn unusable(e: std.sys.IoError) -> Error { failed("The Cowork runtime can't be used: ${std.text.show(e)}") }
+
+/// What the functions here need to know.
+pub struct Setup {
+    /// `~/.cowork`.
+    pub home: str,
+    pub host: runtime_core.Host,
+    pub keys: runtime_core.TrustedKeys,
+    /// The server's own environment. It has the settings, see [[ready]], and the proxy.
+    pub env: std.sys.EnvMap,
+    /// A folder for temporary files.
+    pub temp: str,
+    pub limits: model_http.DownloadLimits = most_download(),
+}
+
+/// A runtime has up to about 1 GiB, and some networks are slow.
+priv fn most_download() -> model_http.DownloadLimits { model_http.DownloadLimits { total_ms: 6 * 3_600_000, most_bytes: 8 * 1024 * 1024 * 1024 } }
+
+/// For this computer, and with the runtimes of Cowork's own releases.
+pub fn Setup.of_host(home: str, env: std.sys.EnvMap) -> Setup needs { std.sys.Env } {
+    let arch = match std.os.host_arch() { .Some(.X86_64) => "x64", .Some(.Aarch64) => "arm64", .None => "unknown" }
+    Setup {
+        home: home.clone(), host: runtime_core.Host { platform: config_core.host_platform(), arch }, keys: runtime_core.TrustedKeys.official(), env: env.clone(),
+        temp: std.sys.temp_dir(),
+    }
+}
+
+/// Where the runtimes are: each in a folder with its version as the name.
+pub fn Setup.root(s: Setup) -> str { config.join(s.home, "runtime") }
+
+/// Gets what happens while [[ready]] or [[install]] works. The desktop app reads [[runtime_core.Progress.line]].
+pub shareable service ProgressOutput { fn show(p: runtime_core.Progress); }
+
+/// For those who don't want to know.
+pub layer NoProgress: ProgressOutput { fn show(_p: runtime_core.Progress) {} }
+
+/// Waits a moment, unless the scope is cancelled.
+fn pause(ms: i64) needs { std.tasks.Tasks } fails { Error } { std.tasks.sleep(std.time.millis(ms)) catch { std.tasks.Cancelled { .. } => fail stopped() } }
+
+/// What is at `path` itself, not behind a link.
+fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(st.kind)
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } { kind_at(path) is .Some(.Dir) }
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } { kind_at(path) is .Some(.File) }
+
+/// A name in `dir` that nobody else uses.
+fn new_name(dir: str, start: str) -> str needs { std.sys.Fs } {
+    let (_, nonce) = std.sys.Fs.temp_seed(start)
+    config.join(dir, "${start}${std.text.fmt_hex_u64(nonce, 16)}")
+}
+
+/// Says whether it worked.
+fn renamed(from: str, to: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.rename(from, to)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}

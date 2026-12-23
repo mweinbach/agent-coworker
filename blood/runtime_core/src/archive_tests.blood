@@ -1,0 +1,132 @@
+/// Archives and links that must not get anything outside of their folder.
+namespace runtime_core
+
+priv fn windows() -> Host { Host { platform: "win32", arch: "x64" } }
+
+priv fn mac() -> Host { Host { platform: "darwin", arch: "arm64" } }
+
+test "paths that stay inside" {
+    assert checked_path("a/b.txt", linux())? == "a/b.txt" && checked_path("./a", linux())? == "a" && checked_path("a..b/...", linux())? == "a..b/..."
+    for bad in ["", ".", "./", "..", "/a", "a/../b", "a/./b", "a/", "//a", "a\\b", "C:a", "C:/a", "a\0b", "././a"] { assert (try checked_path(bad, linux())).is_err() }
+    // Perl's manual has names like this one.
+    assert checked_path("share/man/File::Find.3", linux())? == "share/man/File::Find.3"
+    for bad in ["a/con", "NUL.txt", "a/aux .c", "com1", "lpt¹.x", "a./b", "a /b", "a:b", "a/b?", "conin$"] { assert (try checked_path(bad, windows())).is_err() }
+    for fine in ["console", "com10", "com", "auxiliary/x", "a.con"] { assert checked_path(fine, windows())? == fine }
+}
+
+priv fn links(all: [(str, str)], host: Host) -> str {
+    let list: Vec<Link> = [Link { path: p.clone(), target: t.clone() } for (p, t) in all]
+    why(try check_links(list, host))
+}
+
+test "links that stay inside" {
+    assert links([("a/b", "../c"), ("c", "d/e"), ("d", "x")], linux()) == ""
+    // It leads to nothing, which is fine.
+    assert links([("bin/python3", "python3.12")], linux()) == ""
+    for (path, target) in [("a", "/etc"), ("a", ""), ("a", "C:/x"), ("a", "..\\x"), ("a", "b\0")] { assert links([(path.clone(), target.clone())], linux()).contains("the link a leads to") }
+    assert links([("a", "../x")], linux()).contains("leads out")
+    // It comes back, but only if the folder has the right name.
+    assert links([("a/b", "../../root/x")], linux()).contains("leads out")
+    assert links([("a", "b"), ("b", "a")], linux()).contains("in a circle")
+    assert links([("a", "a/x")], linux()).contains("in a circle")
+    assert links([("a/b", "..")], linux()).contains("own folder")
+    // Behind `d` we are in `deep/er`, so `..` is `deep`.
+    assert links([("d", "deep/er"), ("x", "d/../../y")], linux()) == ""
+    // `D` is the same as `d` where case doesn't matter.
+    assert links([("d", "."), ("a/b", "../D/../../x")], mac()).contains("own folder")
+    assert links([("q", "deep/er"), ("a", "Q/../../../x")], mac()).contains("leads out")
+}
+
+priv fn list() -> Vec<Entry> {
+    [Entry { path: "a", kind: .File, size: 1 }, Entry { path: "b/c", kind: .File, size: 2 }, Entry { path: "l", kind: .Symlink, size: 1 }]
+}
+
+test "only what is on the list comes out" {
+    let c = Contents.new(list(), ["sig"], linux())
+    let file = Item { path: "./a", kind: .File, size: 1 }
+    assert c.place(file)? == .Some("a")
+    assert why(try c.place(file)).contains("twice")
+    assert c.place(Item { path: "sig", kind: .File, size: 9 })? == .None && c.place(Item { path: "./", kind: .Folder })? == .None
+    assert c.place(Item { path: "b/", kind: .Folder })? == .Some("b")
+    assert why(try c.place(Item { path: "../b/", kind: .Folder })).contains("isn't a path below")
+    assert why(try c.place(Item { path: "x", kind: .File, size: 1 })).contains("isn't in the signed list")
+    assert why(try c.place(Item { path: "A", kind: .File, size: 1 })).contains("isn't in the signed list")
+    assert why(try c.place(Item { path: "b/c", kind: .File, size: 3 })).contains("another size")
+    assert why(try c.place(Item { path: "b/c", kind: .Link })).contains("another kind") && why(try c.place(Item { path: "l", kind: .File, size: 1 })).contains("another kind")
+    assert why(try c.finish()).contains("it doesn't have")
+    assert c.place(Item { path: "b/c", kind: .File, size: 2 })? == .Some("b/c") && c.place(Item { path: "l", kind: .Link })? == .Some("l")
+    c.add_link("l", "a")
+    assert c.finish()? == [Link { path: "l", target: "a" }]
+}
+
+priv fn table_of(bytes: [u8]) -> Vec<ZipEntry> fails { Refused } {
+    let from = bytes.len() - std.num.min(bytes.len(), ZIP_TAIL)
+    let t = zip_table(bytes[from..bytes.len()], bytes.len())?
+    let all = t.entries(bytes[t.at..t.at + t.len])?
+    for i in 0..all.len() {
+        let e = all[i].clone()
+        let at = e.bytes_at(bytes[e.at..e.at + e.front_len()], if i + 1 < all.len() { all[i + 1].at } else { t.at })?
+        let packed = bytes[at..at + e.packed].to_vec()
+        if e.is_deflated {
+            let gzip = std.bytes.Bytes.new()
+            gzip.push_bytes(GZIP_START)
+            gzip.push_bytes(packed)
+            gzip.push_bytes(e.gzip_end())
+            let real = std.compress.gzip.decompress(gzip, 1_000_000) catch { _ => fail refused("not packed right") }
+            if real.len() != e.item.size { fail refused("not packed right") }
+        }
+    }
+    all
+}
+
+test "ZIP files" {
+    let made = runtime_fixtures.files()
+    for is_large in [false, true] {
+        let parts: Vec<runtime_fixtures.ZipPart> = [runtime_fixtures.ZipPart { name: "a/", bytes: "", mode: 0o040755, is_stored: true }, runtime_fixtures.ZipPart { name: "a/é", bytes: "x".repeat(100_000), mode: 0o100755 }]
+        let all = table_of(runtime_fixtures.zip_of(parts, is_large))?
+        assert [e.item.clone() for e in all] == [Item { path: "a/", kind: .Folder }, Item { path: "a/é", kind: .File, size: 100_000, is_executable: true }]
+    }
+    let all = table_of(runtime_fixtures.zip(made))?
+    assert all.len() == made.len() && all[2].item == Item { path: "dependencies/python/bin/python3", kind: .Link, size: 10 }
+    let commented = runtime_fixtures.zip(made)
+    let last = commented.len()
+    commented[last - 2] = 4
+    for b in b"PK\x05\x06" { commented.push(b) }
+    assert table_of(commented)?.len() == made.len()
+    assert table_of(runtime_fixtures.zip([]))?.is_empty()
+}
+
+test "ZIP files that two programs could read differently" {
+    let part = runtime_fixtures.ZipPart { name: "a", bytes: "hello" }
+    let cases: Vec<(runtime_fixtures.ZipPart, str)> = []
+    let next = runtime_fixtures.ZipPart { name: "a", bytes: "hello", other_name: .Some("b") }
+    cases.push((next, "isn't the same in its table"))
+    cases.push((runtime_fixtures.ZipPart { name: "a", bytes: "hello", flags: 1 }, "encrypted"))
+    cases.push((runtime_fixtures.ZipPart { name: "a", bytes: "hello", size: .Some(4), is_stored: true }, "differ"))
+    cases.push((runtime_fixtures.ZipPart { name: "a", bytes: "hello", mode: 0o020644 }, "a device"))
+    cases.push((runtime_fixtures.ZipPart { name: "a/", bytes: "hello" }, "named like a folder"))
+    cases.push((runtime_fixtures.ZipPart { name: "a/", bytes: "hello", mode: 0o040755 }, "has bytes"))
+    cases.push((runtime_fixtures.ZipPart { name: "a", bytes: "hello", crc: .Some(1) }, "not packed right"))
+    for (p, expected) in cases { assert why(try table_of(runtime_fixtures.zip_of([p.clone()], false))).contains(expected) }
+    // Two entries with the same bytes.
+    let twice = runtime_fixtures.zip_of([part.clone(), part.clone()], false)
+    let t = zip_table(twice, twice.len())?
+    let second = t.at + 46 + 1
+    for i in 42..46 { twice[second + i] = 0 }
+    assert why(try table_of(twice)).contains("overlaps")
+}
+
+test "no ZIP file makes it trap" {
+    let good = runtime_fixtures.zip(runtime_fixtures.files())
+    let refused: u64 = 0
+    // Cut off anywhere, and with any byte changed that isn't data.
+    for n in 0..good.len() { if (try table_of(good[0..n])).is_err() { refused += 1 } }
+    assert refused == good.len()
+    for i in 0..good.len() {
+        for flip in [0xffu8, 1u8, 0x80u8] {
+            let bad = good.clone()
+            bad[i] = bad[i] ^ flip
+            let _ = try table_of(bad)
+        }
+    }
+}

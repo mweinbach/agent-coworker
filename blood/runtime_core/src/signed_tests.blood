@@ -1,0 +1,133 @@
+/// Signatures and lists that must not pass.
+namespace runtime_core
+
+priv const VERSION: str = "2026-01-02"
+
+fn linux() -> Host { Host { platform: "linux", arch: "x64" } }
+
+fn test_keys() -> TrustedKeys fails { Refused } {
+    let keys = TrustedKeys.none()
+    keys.add(runtime_fixtures.KEY_ID, runtime_fixtures.public_key())?
+    keys
+}
+
+fn why<T>(move r: Result<T, Refused>) -> str { match r { .Ok(_) => "", .Err(e) => e.message.clone() } }
+
+priv fn text_in(files: [runtime_fixtures.Made], name: str) -> str {
+    for f in files { if f.path == name { return f.text.clone() } }
+    ""
+}
+
+priv fn checked(files: [runtime_fixtures.Made]) -> str fails { Refused } {
+    why(try check_runtime(text_in(files, "runtime.json"), text_in(files, "runtime-integrity.json"), text_in(files, "runtime-integrity.sig"), test_keys()?, linux()))
+}
+
+test "the key of the releases" {
+    assert TrustedKeys.official().find(RELEASE_KEY_ID).is_some()
+    let pem = TrustedKeys.none()
+    pem.add("a", "-----BEGIN PUBLIC KEY-----\n${RELEASE_KEY}\n-----END PUBLIC KEY-----\n")?
+    assert pem.find("a") == TrustedKeys.official().find(RELEASE_KEY_ID)
+    for bad in ["", "abc", "AAAA", "0".repeat(63), "zz".repeat(32)] { assert (try parse_key(bad)).is_err() }
+}
+
+test "points that make weak signatures" {
+    for hex in [
+        "00".repeat(32), "${"00".repeat(31)}80", "01${"00".repeat(31)}", "01${"00".repeat(30)}80", "ec${"ff".repeat(30)}7f", "ec${"ff".repeat(31)}",
+        "ed${"ff".repeat(30)}7f", "ee${"ff".repeat(31)}", "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85", "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+    ] {
+        assert why(try parse_key(hex)).contains("small-order")
+        // As the first half of a signature.
+        let signature: Vec<u8> = std.enc.hex_decode_vec("${hex}${"00".repeat(32)}")?
+        let envelope = runtime_fixtures.signature_of("x")
+        let real = wire.parse<Envelope>(envelope)?.signature
+        assert why(try check_signature("x", envelope.replace(real, std.enc.base64_str(signature, .Standard)), test_keys()?)).contains("small-order")
+    }
+}
+
+test "only the signed text passes" {
+    let good = runtime_fixtures.signature_of("message")
+    let keys = test_keys()?
+    assert check_signature("message", good, keys)? == runtime_fixtures.KEY_ID
+    assert why(try check_signature("messagE", good, keys)).contains("mismatch")
+    assert why(try check_signature("message", good, TrustedKeys.official())).contains("untrusted")
+    assert why(try check_signature("message", good.replace("Ed25519", "none"), keys)).contains("algorithm")
+    assert why(try check_signature("message", good.replace("\"schemaVersion\":1", "\"schemaVersion\":2"), keys)).contains("schemaVersion 2")
+    assert why(try check_signature("message", "{}", keys)).contains("Invalid signature")
+}
+
+test "a runtime with one list" {
+    let files = runtime_fixtures.signed(runtime_fixtures.files(), VERSION, "linux-x86")
+    assert checked(files)? == ""
+    let s = check_runtime(text_in(files, "runtime.json"), text_in(files, "runtime-integrity.json"), text_in(files, "runtime-integrity.sig"), test_keys()?, linux())?
+    assert s.files.len() == 7 && s.unlisted == ["runtime-integrity.json", "runtime-integrity.sig"] && s.key_id == runtime_fixtures.KEY_ID
+    // Each of these is what an attacker would change.
+    let changed = [if f.path == "runtime.json" { runtime_fixtures.file(f.path, f.text.replace("node_modules", "node-modules")) } else { f.clone() } for f in files]
+    assert checked(changed)?.contains("runtime.json isn't what was signed")
+    let mac = why(try check_runtime(text_in(files, "runtime.json"), text_in(files, "runtime-integrity.json"), text_in(files, "runtime-integrity.sig"), test_keys()?, Host { platform: "darwin", arch: "arm64" }))
+    assert mac.contains("not compatible with darwin-arm64")
+}
+
+test "lists that can't be right even if they are signed" {
+    let base = runtime_fixtures.files()
+    let cases: [(runtime_fixtures.Made, str); 7] = [
+        (runtime_fixtures.file("../x", ""), "isn't a path below"), (runtime_fixtures.file("/x", ""), "isn't a path below"),
+        (runtime_fixtures.file("a//x", ""), "isn't a path below"), (runtime_fixtures.file("a\\x", ""), "isn't a path below"),
+        (runtime_fixtures.file("dependencies/bin/pdfinfo", ""), "Duplicate"),
+        (runtime_fixtures.file("dependencies/python/bin/python3/x", ""), "below something"), (runtime_fixtures.file("dependencies/bin/pdfinfo/x/y", ""), "below something"),
+    ]
+    for (made, expected) in cases {
+        let files = base.clone()
+        files.push(made.clone())
+        assert checked(runtime_fixtures.signed(files, VERSION, "linux-x86"))?.contains(expected)
+    }
+    // Only Linux can have both.
+    let files = base.clone()
+    files.push(runtime_fixtures.file("dependencies/bin/PDFinfo", ""))
+    assert checked(runtime_fixtures.signed(files, VERSION, "linux-x86"))? == ""
+    let signed = runtime_fixtures.signed(files, VERSION, "macos-arm64")
+    assert why(try check_runtime(text_in(signed, "runtime.json"), text_in(signed, "runtime-integrity.json"), text_in(signed, "runtime-integrity.sig"), test_keys()?, Host { platform: "darwin", arch: "arm64" })).contains("Duplicate")
+}
+
+test "a link must be a trusted one" {
+    let files = runtime_fixtures.files()
+    let manifest = runtime_fixtures.manifest_of(files, VERSION, "linux-x86").replace("[\"dependencies/python/bin/python3\"]", "[\"other\"]")
+    files.push(runtime_fixtures.file("runtime.json", manifest))
+    let list = runtime_fixtures.list_of(files, VERSION, "linux-x86", .None)
+    assert why(try check_runtime(manifest, list, runtime_fixtures.signature_of(list), test_keys()?, linux())).contains("Untrusted symlink")
+}
+
+priv fn pack(id: str, files: [runtime_fixtures.Made], provided: [(str, str)]) -> SignedPack fails { Refused } {
+    let all = runtime_fixtures.signed_pack_files(id, files, VERSION, "linux-x86", provided)
+    check_pack(PackTexts { manifest: text_in(all, "pack.json"), integrity: text_in(all, "pack-integrity.json"), signature: text_in(all, "pack-integrity.sig") }, test_keys()?)?
+}
+
+test "a runtime of packs says what its packs say" {
+    let packs: Vec<SignedPack> = [pack("core", runtime_fixtures.files(), [("uv", "dependencies/bin/uv"), ("unknown", "x")])?, pack("python-wheels", [runtime_fixtures.file("wheels/a.whl", "a")], [("wheelhouse", "wheels")])?]
+    let text = manifest_of(packs, linux(), "2026-01-03T00:00:00.000Z")?
+    let s = check_packs(text, packs, linux())?
+    assert s.manifest.paths.wheelhouse == .Some("wheels") && s.manifest.paths.uv == .Some("dependencies/bin/uv") && s.manifest.paths.others.len() == 0
+    assert s.manifest.installed_packs == ["core", "python-wheels"] && s.files.len() == 7
+    assert s.unlisted.contains(".packs/core/pack-integrity.sig") && s.unlisted.len() == 7
+    // Nobody signed this file, so anyone could write another path, link or pack in it.
+    assert why(try check_packs(text.replace("dependencies/bin/uv", "wheels/a.whl"), packs, linux())).contains("aren't those of the signed packs")
+    assert why(try check_packs(text.replace("\"python-wheels\"", "\"libreoffice\""), packs, linux())).contains("other packs")
+    assert why(try check_packs(text, packs[1..2], linux())).contains("'core'")
+}
+
+test "a pack must sign its own manifest" {
+    let all = runtime_fixtures.signed_pack_files("core", runtime_fixtures.files(), VERSION, "linux-x86", [])
+    let texts = PackTexts { manifest: text_in(all, "pack.json"), integrity: text_in(all, "pack-integrity.json"), signature: text_in(all, "pack-integrity.sig") }
+    let changed = PackTexts { manifest: texts.manifest.replace("trustedSymlinks", "trustedsymlinks"), integrity: texts.integrity.clone(), signature: texts.signature.clone() }
+    assert why(try check_pack(changed, test_keys()?)).contains("pack.json isn't what was signed")
+    let list = runtime_fixtures.list_of(runtime_fixtures.files(), VERSION, "linux-x86", .Some("core"))
+    assert why(try check_pack(PackTexts { manifest: texts.manifest.clone(), integrity: list, signature: runtime_fixtures.signature_of(list) }, test_keys()?)).contains("doesn't have pack.json")
+}
+
+test "versions and assets that can be folders" {
+    assert is_version("2026-12-23") && is_version("2024-02-29")
+    for v in ["2026-02-29", "2026-13-01", "../..", "2026-1-1", "", "2026-12-23 ", "+026-12-23"] { assert !is_version(v) }
+    for a in ["", ".", "..", "a/b", "a..b", " a", "a:b", "é"] { assert (try check_asset(a)).is_err() }
+    assert Host { platform: "win32", arch: "arm64" }.asset()? == "win-x86" && (try Host { platform: "freebsd", arch: "x64" }.asset()).is_err()
+}

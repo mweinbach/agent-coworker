@@ -1,0 +1,193 @@
+/// What is on the disk in the folder of a runtime.
+namespace runtimes
+
+struct Node {
+    /// Below the folder, or `.` for the folder itself.
+    path: str,
+    kind: std.sys.FileKind,
+    /// How many names the file has.
+    names: u64,
+    is_executable: bool,
+    /// Where a link leads.
+    target: str = "",
+    /// Everything that changes if someone changes it.
+    state: str,
+}
+
+priv const FOLDERS_AT_ONCE: u64 = 16
+
+/// All of it, sorted by path. Links aren't followed.
+fn walk(root: str) -> Vec<Node> needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let all: Vec<Node> = [look_at(root, ".")?]
+    if !(all[0].kind is .Dir) { fail failed("${root} isn't a folder") }
+    let todo: Vec<str> = [""]
+    while !todo.is_empty() {
+        let next: Vec<str> = []
+        let looks = std.tasks.par_map_dynamic(todo, FOLDERS_AT_ONCE) { dir => try look_in(root, dir) }
+        for found in looks {
+            match found {
+                .Ok(nodes) => for n in nodes {
+                    if n.kind is .Dir { next.push(n.path.clone()) }
+                    all.push(n.clone())
+                }
+                .Err(e) => fail e.clone()
+            }
+        }
+        if std.tasks.scope_cancelled() { fail stopped() }
+        todo = next
+    }
+    all.sort_by(|a, b| a.path.cmp(b.path))
+    all
+}
+
+priv fn look_in(root: str, dir: str) -> Vec<Node> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let place = if dir == "" { root.clone() } else { config.join(root, dir) }
+    let listing = std.sys.Fs.list_lossless(place)?
+    // No list can have such a name.
+    if !listing.invalid.is_empty() { fail std.sys.io(.Invalid, place) }
+    let out: Vec<Node> = []
+    for e in listing.entries { out.push(look_at(root, if dir == "" { e.name.clone() } else { "${dir}/${e.name}" })?) }
+    out
+}
+
+priv fn look_at(root: str, path: str) -> Node needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let place = if path == "." { root.clone() } else { config.join(root, path) }
+    let st = std.os.lstat(place) catch { std.os.Errno { code } => fail std.sys.io_of(code, place) }
+    let meta = std.sys.stat_meta(st)
+    let mode = std.sys.stat_mode(st).to_u64()
+    let names = std.sys.stat_nlink(st)
+    let word = match meta.kind { .Dir => "D", .Symlink => "L", _ => "F" }
+    let time = std.sys.stat_mtime(st)
+    // As in `integrity.rs`, so that Rust and we can use what the other one checked.
+    let state = if std.os.target() is .Windows {
+        "${path}|${word}|sz=${meta.len}|ro=${mode & 0o200 == 0}|mt=${meta.modified.ns}|vol=${meta.dev & 0xffff_ffff}|idx=${meta.inode}|nl=${names}"
+    } else {
+        "${path}|${word}|dev=${std.sys.stat_dev(st)}|ino=${std.sys.stat_ino(st)}|sz=${meta.len}|nl=${names}|mt=${time.sec}.${time.nsec}|mode=${octal(mode & 0o7777)}"
+    }
+    let target = ""
+    if meta.kind is .Symlink {
+        target = std.sys.Fs.read_link(place)?
+        state.push("|target=${std.enc.hex_str(target)}")
+    }
+    Node { path: path.clone(), kind: meta.kind, names, is_executable: mode & 0o111 != 0, target, state }
+}
+
+priv fn octal(n: u64) -> str {
+    let out = ""
+    let rest = n
+    while rest > 0 || out == "" {
+        out = "${rest & 7}${out}"
+        rest = rest >> 3
+    }
+    out
+}
+
+/// A hash of all states. `nodes` must be sorted.
+fn fingerprint(nodes: [Node]) -> str {
+    let h = std.hash.Blake3.new()
+    for n in nodes {
+        h.update(n.state)
+        h.update("\n")
+    }
+    std.enc.hex_str(h.finish())
+}
+
+/// Whether nothing in the folder changed. The folder itself may have.
+fn is_unchanged(before: [Node], now: [Node]) -> bool {
+    if before.len() != now.len() { return false }
+    for i in 0..now.len() { if now[i].path != before[i].path || (now[i].path != "." && now[i].state != before[i].state) { return false } }
+    true
+}
+
+/// Checks that exactly the signed files are there, and all their bytes.
+fn check_files(root: str, nodes: [Node], s: runtime_core.Signed, host: runtime_core.Host)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error, runtime_core.Refused, std.sys.IoError } {
+    let expected: Map<str, runtime_core.Entry> = Map.new()
+    for e in s.files { expected.insert(e.path.clone(), e.clone()) }
+    let links: Vec<runtime_core.Link> = []
+    let files: Vec<runtime_core.Entry> = []
+    for n in nodes {
+        if n.kind is .Dir { continue }
+        if n.kind is .Other { fail broken("Unsupported special file inside runtime tree: ${n.path}") }
+        // Someone could change the file through its other name.
+        if n.kind is .File && n.names != 1 { fail broken("Hardlinked runtime file is forbidden (${n.path}, nlink=${n.names})") }
+        if n.kind is .File && s.unlisted.contains(n.path) { continue }
+        let .Some(e) = expected.lookup(n.path) else { fail broken("Unexpected extra file in runtime tree: ${n.path}") }
+        if (e.kind is .Symlink) != (n.kind is .Symlink) { fail broken("${n.path} isn't of the kind that was signed") }
+        if n.kind is .File {
+            files.push(e)
+            continue
+        }
+        let target = if host.is_windows() { n.target.replace("\\", "/") } else { n.target.clone() }
+        let hashes = runtime_core.Hashes.new()
+        hashes.add(target)
+        if !hashes.fit(e) { fail broken("Symlink digest mismatch at ${n.path}") }
+        links.push(runtime_core.Link { path: n.path.clone(), target })
+    }
+    if files.len() + links.len() < expected.len() {
+        let there: Set<str> = Set.new()
+        for n in nodes { there.insert(n.path.clone()) }
+        for e in s.files { if !there.contains(e.path) { fail broken("Missing expected file in runtime tree: ${e.path}") } }
+    }
+    runtime_core.check_links(links, host)?
+    let checks = std.tasks.par_map_dynamic(files, 4) { e => try check_file(config.join(root, e.path), e) }
+    for wrong in checks {
+        if wrong is .Err(e) { fail e.clone() }
+        if wrong is .Ok(false) { fail if std.tasks.scope_cancelled() { stopped() } else { broken("A digest or size mismatch in the files of ${root}") } }
+    }
+}
+
+priv const PIECE: u64 = 1024 * 1024
+
+/// Whether the file at `path` is `e`.
+priv fn check_file(path: str, e: runtime_core.Entry) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.size(fd)? != e.size { return false }
+    let hashes = runtime_core.Hashes.new()
+    let buffer = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        if std.tasks.scope_cancelled() { return false }
+        buffer.clear()
+        let got = std.sys.Fs.read_at(fd, at, PIECE, mut buffer)?
+        if got == 0 { return hashes.fit(e) }
+        hashes.add(buffer)
+        at += got
+    }
+}
+
+fn broken(why: str) -> Error { failed("Runtime integrity verification failed: ${why}") }
+
+/// Takes away the right to change anything in the folder. The folder itself stays as it is, so that it can be moved.
+fn seal(root: str, nodes: [Node]) needs { std.sys.Fs, std.tasks.Tasks } {
+    let _ = std.tasks.par_map_dynamic(nodes, 64) { n =>
+        if n.path == "." || n.kind is .Symlink { true } else { config.set_mode(config.join(root, n.path), if n.kind is .Dir || n.is_executable { SEALED } else { 0o444 }) }
+    }
+}
+
+const SEALED: u32 = 0o555
+
+/// Removes a runtime, or what is left of one.
+fn remove_runtime(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = config.removed(verified_file(dir))
+    if !is_dir(dir) { return }
+    unseal(dir)
+    std.sys.Fs.remove_tree(dir)?
+}
+
+/// Says whether it's gone. If not, the next install tries again.
+fn is_removed(dir: str) -> bool needs { std.sys.Fs } { (try remove_runtime(dir)).is_ok() }
+
+/// Never follows a link. A file could have another name outside, so it stays as it is, except on Windows, which removes only
+/// files that can be written.
+priv fn unseal(dir: str) needs { std.sys.Fs } {
+    let _ = config.set_mode(dir, 0o700)
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let path = config.join(dir, e.name)
+        if e.kind is .Dir { unseal(path) } else if e.kind is .File && std.os.target() is .Windows { let _ = config.set_mode(path, 0o600) }
+    }
+}
+
+/// Says what was checked in `dir`, and lies next to it.
+fn verified_file(dir: str) -> str { "${dir}.verified.json" }

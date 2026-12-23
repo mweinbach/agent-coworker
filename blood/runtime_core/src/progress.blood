@@ -1,0 +1,35 @@
+/// What the user sees while a runtime is installed. The desktop app reads these lines from the server's output.
+namespace runtime_core
+
+@derive(Copy, Eq, wire.Json)
+pub enum Phase { Waiting, Downloading, Installing, Ready }
+
+/// What isn't known is `null`.
+@derive(Eq, wire.Json)
+pub struct Progress {
+    pub phase: Phase,
+    pub version: str,
+    pub transferred_bytes: Option<u64> = .None,
+    pub total_bytes: Option<u64> = .None,
+    pub percent: Option<u64> = .None,
+}
+
+@derive(wire.Json)
+priv struct StartupEvent {
+    @wire.Json(name: "type", always: "server_startup_progress") kind: () = (),
+    @wire.Json(always: "cowork-runtime") component: () = (),
+    progress: Progress,
+}
+
+pub fn Progress.of(phase: Phase, version: str) -> Progress {
+    Progress { phase, version: version.clone(), percent: if phase is .Ready { .Some(100) } else { .None } }
+}
+
+/// `total` is None if the server didn't say. A download has all of its bytes at the end, whatever the server said.
+pub fn Progress.downloaded(version: str, got: u64, total: Option<u64>, is_done: bool) -> Progress {
+    let percent: Option<u64> = if is_done { .Some(100) } else if total is .Some(all) && all > 0 { .Some(std.num.min(got, all) * 100 / all) } else { .None }
+    Progress { phase: .Downloading, version: version.clone(), transferred_bytes: .Some(got), total_bytes: if is_done { .Some(got) } else { total }, percent }
+}
+
+/// One line, without its end.
+pub fn Progress.line(p: Progress) -> str { wire.encode<StartupEvent>(StartupEvent { progress: p.clone() }) }

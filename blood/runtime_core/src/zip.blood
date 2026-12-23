@@ -1,0 +1,183 @@
+/// Reads the table at the end of a ZIP file. It takes slices, so that the file can stay on the disk: real ones have up to 900 MB.
+///
+/// Refused: encryption, more than one disk, methods other than Deflate and none, entries that share bytes, and a table that
+/// disagrees with what stands in front of an entry. Another program could see something else in such a file.
+namespace runtime_core
+
+/// Read at least this much from the end, or all of a smaller file.
+pub const ZIP_TAIL: u64 = 22 + 65_535 + 20 + 56
+
+/// The size of what stands in front of an entry, without its name.
+pub const ZIP_HEADER: u64 = 30
+
+priv const END: u64 = 0x06054b50
+priv const END_64: u64 = 0x06064b50
+priv const FIND_64: u64 = 0x07064b50
+priv const IN_TABLE: u64 = 0x02014b50
+priv const IN_FRONT: u64 = 0x04034b50
+priv const MOST_16: u64 = 0xffff
+priv const MOST_32: u64 = 0xffff_ffff
+
+/// Where the table is.
+@derive(Copy, Eq, Show)
+pub struct ZipTable { pub at: u64, pub len: u64, pub count: u64 }
+
+pub struct ZipEntry {
+    pub item: Item,
+    /// Otherwise it's stored as it is.
+    pub is_deflated: bool,
+    pub crc: u32,
+    /// Its bytes in the archive.
+    pub packed: u64,
+    /// Where what stands in front of it begins.
+    pub at: u64,
+    priv raw_name: Vec<u8>,
+    priv flags: u64,
+}
+
+/// `tail` is the end of a file with `len` bytes.
+pub fn zip_table(tail: [u8], len: u64) -> ZipTable fails { Refused } {
+    let base = len - tail.len()
+    if tail.len() < 22 { fail not_a_zip("it is too short") }
+    let end = tail.len() - 22
+    // Behind it there can be a comment of any length.
+    while number(tail, end, 4) != END || end + 22 + number(tail, end + 20, 2) != tail.len() {
+        if end == 0 || tail.len() - end > 22 + MOST_16 { fail not_a_zip("it has no end") }
+        end -= 1
+    }
+    let (count, size, at) = (number(tail, end + 10, 2), number(tail, end + 12, 4), number(tail, end + 16, 4))
+    let is_whole = number(tail, end + 4, 2) == 0 && number(tail, end + 6, 2) == 0 && number(tail, end + 8, 2) == count
+    let limit = base + end
+    if count == MOST_16 || size == MOST_32 || at == MOST_32 {
+        if end < 20 + 56 || number(tail, end - 20, 4) != FIND_64 { fail not_a_zip("the end for large files is missing") }
+        let start = number(tail, end - 20 + 8, 8)
+        if start < base || start - base > end - 20 - 56 || number(tail, start - base, 4) != END_64 { fail not_a_zip("the end for large files is missing") }
+        let e = start - base
+        is_whole = number(tail, e + 16, 4) == 0 && number(tail, e + 20, 4) == 0 && number(tail, e + 24, 8) == number(tail, e + 32, 8)
+        count = number(tail, e + 32, 8)
+        size = number(tail, e + 40, 8)
+        at = number(tail, e + 48, 8)
+        limit = start
+    }
+    if !is_whole { fail not_a_zip("it has more than one part") }
+    if at > limit || size != limit - at { fail not_a_zip("its table isn't where it should be") }
+    // Folders count too.
+    if count > 2 * MOST_FILES || count > size / 46 { fail not_a_zip("it has too many entries") }
+    ZipTable { at, len: size, count }
+}
+
+/// The entries in the order in which their bytes come. `bytes` is what `t` points to.
+pub fn ZipTable.entries(t: ZipTable, bytes: [u8]) -> Vec<ZipEntry> fails { Refused } {
+    let all: Vec<ZipEntry> = []
+    let at: u64 = 0
+    for _ in 0..t.count {
+        if bytes.len() - at < 46 || number(bytes, at, 4) != IN_TABLE { fail not_a_zip("its table is broken") }
+        let (name_len, extra_len, comment_len) = (number(bytes, at + 28, 2), number(bytes, at + 30, 2), number(bytes, at + 32, 2))
+        let size = 46 + name_len + extra_len + comment_len
+        if bytes.len() - at < size { fail not_a_zip("its table is broken") }
+        let name = at + 46
+        all.push(entry_of(bytes[at..name], bytes[name..name + name_len], bytes[name + name_len..name + name_len + extra_len])?)
+        at += size
+    }
+    if at != bytes.len() { fail not_a_zip("its table is broken") }
+    all.sort_by(|a, b| a.at.cmp(b.at))
+    let free: u64 = 0
+    for e in all {
+        if e.at < free || t.at - std.num.min(e.at, t.at) < ZIP_HEADER || e.packed > t.at - e.at - ZIP_HEADER { fail not_a_zip("the entry ${e.item.path} overlaps something") }
+        free = e.at + ZIP_HEADER + e.packed
+    }
+    all
+}
+
+priv fn entry_of(fixed: [u8], name: [u8], extra: [u8]) -> ZipEntry fails { Refused } {
+    let (flags, method) = (number(fixed, 8, 2), number(fixed, 10, 2))
+    let path = std.text.from_utf8_slice(name) catch { std.Malformed { .. } => fail not_a_zip("a name in it isn't UTF-8") }
+    // How well it was packed, sizes that come behind the bytes, and names in UTF-8.
+    if flags & ~0x80e != 0 { fail not_a_zip("${path} is encrypted or of a kind we don't know") }
+    if method != 0 && method != 8 { fail not_a_zip("${path} is packed in a way we don't know") }
+    if number(fixed, 34, 2) != 0 { fail not_a_zip("it has more than one part") }
+    let (packed, size, at) = (number(fixed, 20, 4), number(fixed, 24, 4), number(fixed, 42, 4))
+    if packed == MOST_32 || size == MOST_32 || at == MOST_32 {
+        let more = large_numbers(extra)
+        let i: u64 = 0
+        for which in 0..3 {
+            let now = if which == 0 { size } else if which == 1 { packed } else { at }
+            if now != MOST_32 { continue }
+            if more.len() < i + 8 { fail not_a_zip("the sizes of ${path} are missing") }
+            let real = number(more, i, 8)
+            if which == 0 { size = real } else if which == 1 { packed = real } else { at = real }
+            i += 8
+        }
+    }
+    if method == 0 && packed != size { fail not_a_zip("the sizes of ${path} differ") }
+    let kind = kind_of(path, number(fixed, 5, 1), number(fixed, 38, 4) >> 16)?
+    if kind.0 is .Folder && size != 0 { fail not_a_zip("the folder ${path} has bytes") }
+    ZipEntry {
+        item: Item { path, kind: kind.0, size, is_executable: kind.1 }, is_deflated: method == 8, crc: number(fixed, 16, 4).to_u32(), packed, at,
+        raw_name: name.to_vec(), flags,
+    }
+}
+
+/// Only a system like Unix, which is number 3, says more than whether it's a folder. macOS is 19.
+priv fn kind_of(path: str, system: u64, mode: u64) -> (ItemKind, bool) fails { Refused } {
+    let kind: ItemKind = if path.ends_with("/") { .Folder } else { .File }
+    if system != 3 && system != 19 { return (kind, false) }
+    let is_executable = mode & 0o111 != 0
+    match mode & 0o170000 {
+        0 => (kind, is_executable)
+        0o100000 => if kind is .File { (kind, is_executable) } else { fail not_a_zip("${path} is a file that is named like a folder") }
+        0o040000 => (ItemKind.Folder, false)
+        0o120000 => if kind is .File { (ItemKind.Link, false) } else { fail not_a_zip("${path} is a link that is named like a folder") }
+        _ => fail not_a_zip("${path} is a device or something like that")
+    }
+}
+
+/// Sizes that don't fit where they should be. They come in the order size, packed size and place.
+priv fn large_numbers(extra: [u8]) -> Vec<u8> {
+    let at: u64 = 0
+    while extra.len() - at >= 4 {
+        let len = number(extra, at + 2, 2)
+        if extra.len() - at - 4 < len { break }
+        if number(extra, at, 2) == 1 { return extra[at + 4..at + 4 + len].to_vec() }
+        at += 4 + len
+    }
+    []
+}
+
+/// How many bytes to read from `e.at`: what stands in front of the entry, with its name.
+pub fn ZipEntry.front_len(e: ZipEntry) -> u64 { ZIP_HEADER + e.raw_name.len() }
+
+/// Where its bytes begin. `front` is what [[ZipEntry.front_len]] is about, and `next` is where the next entry or the table begins.
+pub fn ZipEntry.bytes_at(e: ZipEntry, front: [u8], next: u64) -> u64 fails { Refused } {
+    let sizes_come_later = e.flags & 8 != 0
+    let is_same = front.len() == e.front_len() && number(front, 0, 4) == IN_FRONT && number(front, 6, 2) == e.flags
+        && number(front, 8, 2) == (if e.is_deflated { 8 } else { 0 }) && number(front, 26, 2) == e.raw_name.len() && front[ZIP_HEADER..front.len()] == e.raw_name.view_of()
+        && fits(number(front, 14, 4), e.crc.to_u64(), sizes_come_later)
+        && fits(number(front, 18, 4), e.packed, sizes_come_later) && fits(number(front, 22, 4), e.item.size, sizes_come_later)
+    if !is_same { fail not_a_zip("${e.item.path} isn't the same in its table") }
+    let start = e.at + front.len() + number(front, 28, 2)
+    if start > next || e.packed > next - start { fail not_a_zip("the entry ${e.item.path} overlaps something") }
+    start
+}
+
+priv fn fits(in_front: u64, in_table: u64, may_be_zero: bool) -> bool {
+    in_front == in_table || in_front == MOST_32 || (may_be_zero && in_front == 0)
+}
+
+/// With this in front and [[ZipEntry.gzip_end]] behind, the bytes of an entry are a gzip file.
+pub const GZIP_START: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]
+
+pub fn ZipEntry.gzip_end(e: ZipEntry) -> std.bytes.Bytes {
+    let end = std.bytes.Bytes.new()
+    end.push_u32_le(e.crc)
+    end.push_u32_le((e.item.size & MOST_32).to_u32())
+    end
+}
+
+priv fn number(b: [u8], at: u64, len: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..len { n = n | (b[at + i].to_u64() << (8 * i)) }
+    n
+}
+
+fn not_a_zip(why: str) -> Refused { unsafe_archive("the ZIP file can't be used: ${why}") }

@@ -1,0 +1,26 @@
+/// `runtimes`: installs, checks and finds the managed runtime, starts shells with it, and makes Python environments. Ported
+/// from the parts of `crates/cowork-env` that need files, processes or the network.
+///
+/// `runtime_core` has everything else. The `caps` are mostly what `model_http` declares.
+Package {
+    name: "runtimes"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "config_core" }
+        Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "loose" }
+        Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "runtime_core" }
+        Dep { name: "sandbox", caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "sandbox_core" }
+        Dep { name: "tar" }
+        Dep { name: "wire" }
+    ]
+    test_deps: [
+        Dep { name: "interop", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "runtime_fixtures" }
+    ]
+    ffi: Ffi {}
+}

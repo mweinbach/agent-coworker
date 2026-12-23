@@ -31,7 +31,7 @@ The sizes include tests. We counted them on 23 December 2026.
 | 4 | AWS credentials and request signing. Done | 1,700 |
 | 5 | `cowork-config`, `cowork-storage`, `cowork-inference`. Done | 46,600 |
 | 6 | The rest of `cowork-providers` | 83,400 |
-| 7a | `cowork-sandbox` (done), `cowork-env`, `cowork-mcp` | 50,800 |
+| 7a | `cowork-sandbox` (done), `cowork-env` (done), `cowork-mcp` | 50,800 |
 | 7b | `cowork-office`. Needs only step 5, so it can run alongside the rest | 258,800 |
 | 7c | `cowork-tools`. Needs 7a and 7b | 48,000 |
 | 8 | `cowork-harness`, `cowork-server` | 183,400 |
@@ -284,7 +284,17 @@ The sandbox is ported, in `blood/sandbox_core` and `blood/sandbox`:
 - Nobody has run it on Linux yet. CI will, and fails there if `bwrap` is missing.
 - Windows has no sandbox in Blood. Commands need approval, or are refused. That stays so until there is a small Rust program around `mxc-sdk`.
 
-Still to do in step 7a: `cowork-env` and `cowork-mcp`.
+The managed runtime is ported, in `blood/runtime_core` and `blood/runtimes`:
+
+- Provide a `runtimes.ProgressOutput` and call `runtimes.ready` before the first command. Print each `Progress.line()` to stdout, where the desktop app reads it. Log `Ready.warning`, and keep the `Ready` as long as anything may use the runtime. While it's kept, no other process removes that version.
+- If `ready` fails with `.Disabled` or `.NetworkDisabled`, go on without a runtime. Its variables, such as `COWORK_RUNTIME_DIR`, are the same as in Rust and are listed there.
+- For a command, build a `runtime_core.ShellEnv`, make a `runtimes.Shell` with it, give that to `sandbox.run`, and close the shell. `runtimes/src/lib.blood` shows how.
+- `runtimes.make_python` makes a Python environment for one use, and the caller removes it. Put it in `ShellEnv.python`.
+- Rust and Blood use the same folders, locks and `current.json`, so either can use what the other installed.
+- The signatures and hashes are Blood's own code, which nobody has audited. Have that done before users get their runtimes this way.
+- Blood can't make links on Windows yet, so a runtime with links can't be installed there.
+
+Still to do in step 7a: `cowork-mcp`.
 
 Done when the sandbox tests pass on macOS and Linux, the tool tests give the same output, and Office files come out of an edit the same in both versions.
 

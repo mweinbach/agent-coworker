@@ -5,7 +5,7 @@ priv const ANTIGRAVITY_LABEL: str = "Antigravity ACP"
 priv const ANTIGRAVITY_AGENT: str = "agent-coworker-antigravity-acp-runtime"
 
 /// The list of releases has a few hundred bytes.
-priv const MANIFEST_LIMITS: Limits = Limits { idle_ms: 30_000, total_ms: 30_000, most_bytes: 4_194_304 }
+priv const MANIFEST_LIMITS: model_http.DownloadLimits = model_http.DownloadLimits { idle_ms: 30_000, total_ms: 30_000, most_bytes: 4_194_304 }
 
 /// The Antigravity to run for a turn. `roots` are the workspaces. This may download it, or a newer one.
 pub fn ready_antigravity(setup: Setup, env: std.sys.EnvMap, roots: [str], mut known: KnownVersions) -> Ready
@@ -144,12 +144,11 @@ priv fn fetch_release(setup: Setup, source: agent_releases.ManifestSource) -> ag
     needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { inference.CallError } {
     let url = source.url(setup.target) catch { e => fail failed(e.message) }
     let what = "Failed to fetch ${ANTIGRAVITY_LABEL} manifest"
-    let reply = open_allowed(what, url, source.list_rule(), ANTIGRAVITY_AGENT, setup)?
-    defer reply.close()
-    let body = Body.begin(what, MANIFEST_LIMITS)
+    let file = open_allowed(what, url, source.list_rule(), ANTIGRAVITY_AGENT, MANIFEST_LIMITS, setup)?
+    defer file.close()
     let got = std.bytes.Bytes.new()
     loop {
-        let .Some(piece) = body.next(mut reply)? else { break }
+        let .Some(piece) = file.next()? else { break }
         got.push_bytes(piece)
     }
     let release = agent_releases.Release.parse(std.text.from_utf8_lossy(got), source) catch { e => fail failed(e.message) }

@@ -1,0 +1,52 @@
+/// Takes secrets out of text for logs and errors.
+namespace runtime_core
+
+/// A pattern, and which of its groups is the secret. 0 is all of it.
+priv const SECRETS: [(str, u64); 7] = [
+    (r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", 0),
+    (r"[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:([^@\s/]+)@", 1),
+    (r"(?i)\bAuthorization\s*:\s*(?:Bearer|Basic)\s+([^\s,;]+)", 1),
+    (r"(?i)\bBearer\s+(sk-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})", 1),
+    (r"\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b", 0),
+    (r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b", 0),
+    (r"(?i)\b[A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|PASSWD)[A-Z0-9_]*\s*=\s*([^\s&]+)", 1),
+]
+
+pub fn redact_secrets(text: str) -> str {
+    let out = text.clone()
+    for (pattern, group) in SECRETS {
+        // They are all fine, see the tests.
+        let m = regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) catch { regex.Refused { .. } => continue }
+        out = without(out, m, group, if pattern.contains("BEGIN") { "[REDACTED_PRIVATE_KEY]" } else { "[REDACTED]" })
+    }
+    out
+}
+
+priv fn without(text: str, m: regex.Matcher, group: u64, mark: str) -> str {
+    let out = ""
+    let done: u64 = 0
+    loop {
+        let .Some(found) = m.captures_at(text, done) else { break }
+        let .Some((start, end)) = found.group(group) else { break }
+        out.push(text[done..start])
+        out.push(mark)
+        done = end
+    }
+    out.push(text[done..text.len()])
+    out
+}
+
+priv const SECRET_NAMES: [str; 9] = ["API_KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE_KEY", "SENTRY_DSN", "AUTH"]
+
+/// An environment for a log, sorted by name.
+pub fn redact_env(env: std.sys.EnvMap) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    for e in env.entries_bytes() {
+        let (name, value) = (std.text.from_utf8_lossy(e.key), std.text.from_utf8_lossy(e.value))
+        let is_secret = false
+        for word in SECRET_NAMES { is_secret = is_secret || std.text.upper(name).contains(word) }
+        all.push((name, if is_secret { "[REDACTED]" } else { redact_secrets(value) }))
+    }
+    all.sort_by(|a, b| a.0.cmp(b.0))
+    all
+}

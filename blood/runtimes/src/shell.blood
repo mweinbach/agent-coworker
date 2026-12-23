@@ -1,0 +1,55 @@
+/// Prepares the shell for a command that the model wrote.
+namespace runtimes
+
+/// A command for `sandbox.run`. Its file, if it needs one, is there until this is closed.
+pub linear struct Shell { pub command: sandbox_core.Command, priv script: Option<str> }
+
+/// `env` is what the command gets, see [[runtime_core.ShellEnv]]. Its `PATH` says which shell that is. `temp` is a folder for a
+/// command that is too long to pass on, which happens only on Windows.
+pub fn Shell.of(command: str, env: std.sys.EnvMap, temp: str) -> Shell needs { std.sys.Fs } fails { Error } {
+    let os = std.os.target()
+    let plan = runtime_core.shell_plan(command, os)
+    let .Some(file) = shell_in(plan.programs, env, os) else { fail failed("No compatible shell executable was found for platform ${config_core.host_platform()}.") }
+    let args = plan.args.clone()
+    let .Some(text) = plan.script else { return Shell { command: sandbox_core.Command { file, args }, script: .None } }
+    let path = "${new_name(temp, "cowork-shell-")}.ps1"
+    config.write_text_atomic(path, text, .Some(config.PRIVATE_FILE_MODE)) catch { e => fail failed("Failed to write the shell temp script: ${std.text.show(e)}") }
+    args.push(path.clone())
+    Shell { command: sandbox_core.Command { file, args }, script: .Some(path) }
+}
+
+pub fn Shell.close(move s: Shell) needs { std.sys.Fs } {
+    let Shell { script, .. } = move s
+    if script is .Some(path) { let _ = config.removed(path) }
+}
+
+/// The first of `programs` that is there. If none is, the first one, so that starting it says what is missing.
+priv fn shell_in(programs: [str], env: std.sys.EnvMap, os: std.os.Os) -> Option<str> needs { std.sys.Fs } {
+    let missing: Option<str> = .None
+    for p in programs {
+        match program_in(p, env, os) {
+            .Some(path) => if !(os is .Windows && runtime_core.is_batch_file(path)) { return .Some(path) }
+            .None => if missing.is_none() { missing = .Some(p.clone()) }
+        }
+    }
+    missing
+}
+
+/// Where the program is, looked up in the `PATH` of `env`.
+priv fn program_in(name: str, env: std.sys.EnvMap, os: std.os.Os) -> Option<str> needs { std.sys.Fs } {
+    let names = runtime_core.program_names(name, env.get("PATHEXT") ?? "", os)
+    if name.starts_with("/") { return if can_start(name) { .Some(name.clone()) } else { .None } }
+    for dir in runtime_core.split_paths(env.get("PATH") ?? "", os) {
+        if dir.trim() == "" { continue }
+        for n in names {
+            let path = runtime_core.join(dir.trim(), n, os)
+            if can_start(path) { return .Some(path) }
+        }
+    }
+    .None
+}
+
+priv fn can_start(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }
+    st.kind is .File && (std.os.target() is .Windows || st.mode & 0o111 != 0)
+}

@@ -1,0 +1,158 @@
+/// The JSON files of a runtime. `runtime.json`, `pack.json` and the signed lists come from `cowork-runtime`'s releases, and
+/// the installer writes `current.json` and `<runtime>.verified.json`. Rust reads and writes the same ones.
+namespace runtime_core
+
+/// `runtime.json`, as far as we use it.
+@derive(Eq, wire.Json)
+@wire.Json(lenient)
+pub struct Manifest {
+    pub schema_version: u64,
+    pub version: str,
+    @wire.Json(optional) pub platform: Option<str> = .None,
+    @wire.Json(optional) pub arch: Option<str> = .None,
+    pub asset: str,
+    pub created_at: str,
+    /// Empty is any computer that `asset` is for.
+    @wire.Json(default_json: "[]") pub compatible_hosts: Vec<str> = [],
+    /// Those it was put together from, if it wasn't one archive.
+    @wire.Json(default_json: "[]", skip_default: true) pub installed_packs: Vec<str> = [],
+    @wire.Json(optional) pub components: Option<std.json.Value> = .None,
+    pub paths: Paths,
+    @wire.Json(optional) pub integrity: Option<IntegrityFiles> = .None,
+    /// Links that may be in it.
+    @wire.Json(default_json: "[]", skip_default: true) pub trusted_symlinks: Vec<str> = [],
+}
+
+/// Where its programs are, below its folder.
+@derive(Eq, wire.Json)
+@wire.Json(lenient)
+pub struct Paths {
+    pub bin: str,
+    pub node: str,
+    pub python: str,
+    pub node_modules: str,
+    pub node_resolver: str,
+    @wire.Json(optional) pub git: Option<str> = .None,
+    @wire.Json(optional) pub uv: Option<str> = .None,
+    @wire.Json(optional) pub wheelhouse: Option<str> = .None,
+    /// Those that Cowork doesn't use.
+    @wire.Json(rest) pub others: Map<str, std.json.Value> = Map.new(),
+}
+
+/// The ones in `others` that must be safe too. Two have an older spelling.
+priv const OTHER_PATHS: [(str, str); 12] = [
+    ("artifactToolPackage", "artifactToolPackage"), ("pnpm", "pnpm"), ("popplerBin", "popplerBin"), ("pdftoppm", "pdftoppm"), ("pdfinfo", "pdfinfo"),
+    ("heifConvert", "heifConvert"), ("jxrDecApp", "jxrDecApp"), ("libreOffice", "libreOffice"), ("libreoffice", "libreOffice"), ("soffice", "soffice"),
+    ("libreOfficeBinary", "libreOfficeBinary"), ("libreofficeBinary", "libreOfficeBinary"),
+]
+
+/// All of them with their names.
+fn Paths.entries(p: Paths) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = [
+        ("bin", p.bin.clone()), ("node", p.node.clone()), ("python", p.python.clone()), ("nodeModules", p.node_modules.clone()),
+        ("nodeResolver", p.node_resolver.clone()),
+    ]
+    if p.git is .Some(v) { all.push(("git", v.clone())) }
+    if p.uv is .Some(v) { all.push(("uv", v.clone())) }
+    if p.wheelhouse is .Some(v) { all.push(("wheelhouse", v.clone())) }
+    for (key, name) in OTHER_PATHS { if p.others.lookup(key) is .Some(.Str { value }) { all.push((name.clone(), value)) } }
+    all
+}
+
+/// The two files that say what is in it, and that this is signed.
+@derive(Eq, wire.Json)
+@wire.Json(lenient)
+pub struct IntegrityFiles { pub algorithm: str, pub key_id: str, pub manifest: str, pub signature: str }
+
+@derive(Copy, Eq, wire.Json)
+pub enum EntryKind { File, Symlink }
+
+/// A file of a runtime. For a link, `size` and the hashes are those of the path it leads to.
+@derive(Eq, wire.Json)
+@wire.Json(lenient)
+pub struct Entry {
+    pub path: str,
+    pub kind: EntryKind,
+    pub size: u64,
+    @wire.Json(optional) pub sha256: Option<str> = .None,
+    @wire.Json(optional) pub blake3: Option<str> = .None,
+}
+
+/// `runtime-integrity.json` or `pack-integrity.json`.
+@derive(wire.Json)
+@wire.Json(lenient)
+struct Integrity {
+    schema_version: u64,
+    algorithm: str,
+    key_id: str,
+    runtime_version: str,
+    asset: str,
+    @wire.Json(optional) pack_id: Option<str>,
+    files: Vec<Entry>,
+    /// The files that a part of the runtime or a program needs.
+    @wire.Json(default_json: "{}") components: Map<str, Vec<str>>,
+    @wire.Json(default_json: "{}") entrypoints: Map<str, Vec<str>>,
+}
+
+/// `pack.json`: a part of a runtime with an archive of its own.
+@derive(Eq, wire.Json)
+@wire.Json(lenient)
+pub struct PackManifest {
+    pub schema_version: u64,
+    pub pack_id: str,
+    pub version: str,
+    @wire.Json(default_json: "\"\"") pub platform: str,
+    @wire.Json(default_json: "\"\"") pub arch: str,
+    pub asset: str,
+    pub created_at: str,
+    @wire.Json(default_json: "{}") pub components: Map<str, str>,
+    /// Entries for `paths` in `runtime.json`.
+    @wire.Json(default_json: "{}") pub provided_paths: Map<str, str>,
+    @wire.Json(default_json: "[]") pub trusted_symlinks: Vec<str>,
+}
+
+/// `current.json`: the runtime in use.
+@derive(Eq, wire.Json)
+@wire.Json(lenient)
+pub struct Pointer {
+    @wire.Json(default_json: "1") pub schema_version: u64 = 1,
+    pub version: str,
+    pub asset: str,
+    pub installed_at: str,
+    @wire.Json(optional) pub confirmed_at: Option<str> = .None,
+    @wire.Json(optional) pub runtime_dir: Option<str> = .None,
+    @wire.Json(default_json: "[]", skip_default: true) pub installed_packs: Vec<str> = [],
+}
+
+/// `<runtime>.verified.json`: that we have checked every hash, and what the folder looked like then. It isn't signed, and
+/// whoever can write it could change the runtime of this user just as well.
+@derive(Eq, wire.Json)
+@wire.Json(lenient)
+pub struct Verified {
+    pub schema_version: u64 = 1,
+    pub runtime_version: str,
+    pub asset: str,
+    pub key_id: str,
+    pub signature_blake3: str,
+    pub tree_state_blake3: str,
+}
+
+pub fn Manifest.parse(text: str) -> Manifest fails { Refused } { read_json<Manifest>(text, "runtime.json")? }
+
+pub fn PackManifest.parse(text: str) -> PackManifest fails { Refused } { read_json<PackManifest>(text, "pack.json")? }
+
+pub fn Pointer.parse(text: str) -> Pointer fails { Refused } {
+    let p = read_json<Pointer>(text, "current.json")?
+    check_version(p.version)?
+    check_asset(p.asset)?
+    p
+}
+
+pub fn Verified.parse(text: str) -> Verified fails { Refused } { read_json<Verified>(text, ".verified.json")? }
+
+fn read_json<T: wire.Json>(text: str, what: str) -> T fails { Refused } {
+    wire.parse<T>(text) catch {
+        wire.Invalid { path, expected } => fail refused("Invalid ${what}: ${wire.Invalid { path, expected }.message()}")
+        std.json.Bad { .. } => fail refused("Invalid ${what}: it isn't JSON")
+    }
+}

@@ -1,0 +1,103 @@
+namespace runtimes
+
+/// Whether we get the lock at once. If not, why.
+priv fn locked(root: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    provide { NoProgress } {
+        try {
+            let lock = InstallLock.take(root, "2026-01-02", 0)?
+            defer lock.release()
+            "ours ${names_in(config.join(root, ".bootstrap.lock"))}"
+        } catch {
+            Error { message, .. } => message
+            std.sys.IoError { kind, path } => std.text.show(std.sys.io(kind, path))
+        }
+    }
+}
+
+/// Puts another owner's folder in the way.
+priv fn blocked_by(root: str, owner: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = config.join(root, ".bootstrap.lock")
+    std.sys.Fs.make_dir_all(dir)?
+    config.write_text_atomic(config.join(dir, "owner.json"), owner, .None)?
+}
+
+test "the lock for installs, and the folder that older versions look at" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("runtimes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = config.canonicalize(t.path())
+        let taken = "Cowork runtime bootstrap lock timed out at ${root}/.bootstrap.lock"
+        let now = config_core.iso_millis(std.sys.Clock.wall())
+        assert locked(root) == "ours owner.json"
+        assert names_in(root) == ".bootstrap-v2.lock"
+        // Process 1 always runs. 99999999 never does.
+        blocked_by(root, "{\"pid\":1,\"startedAt\":\"${now}\"}")?
+        assert locked(root) == taken
+        blocked_by(root, "{\"pid\":99999999,\"startedAt\":\"${now}\"}")?
+        assert locked(root) == "ours owner.json"
+        blocked_by(root, "{\"pid\":1,\"startedAt\":\"2020-01-01T00:00:00Z\"}")?
+        assert locked(root) == "ours owner.json"
+        // It was written by someone who had the lock that we have now.
+        blocked_by(root, "{\"protocol\":\"cowork-runtime-flock-v1\",\"pid\":1,\"startedAt\":\"${now}\"}")?
+        assert locked(root) == "ours owner.json"
+        // The owner is still writing.
+        blocked_by(root, "{")?
+        assert locked(root) == taken
+        blocked_by(root, "{\"pid\":99999999}")?
+        config.write_text_atomic(config.join(root, ".bootstrap.lock/mine.txt"), "x", .None)?
+        assert locked(root).contains("(unexpected entries). Stop older Cowork processes")
+        assert names_in(config.join(root, ".bootstrap.lock")) == "mine.txt"
+        std.sys.Fs.remove_tree(config.join(root, ".bootstrap.lock"))?
+        config.write_text_atomic(config.join(root, ".bootstrap.lock"), "", .None)?
+        assert locked(root) == "ours owner.json"
+        if !no_scripts() {
+            std.sys.Fs.symlink(t.path(), config.join(root, ".bootstrap.lock"))?
+            assert locked(root).contains("(symlink)")
+        }
+    }
+}
+
+test "only one has the lock" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, NoProgress } {
+        let t = std.r#test.TempDir.with_prefix("runtimes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = config.canonicalize(t.path())
+        let lock = InstallLock.take(root, "2026-01-02", 0)?
+        assert locked(root) == "Cowork runtime bootstrap lock timed out at ${root}/.bootstrap-v2.lock"
+        lock.release()
+        assert locked(root) == "ours owner.json"
+    }
+}
+
+test "a lease keeps a runtime from being replaced" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("runtimes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = config.join(t.path(), "2026-01-02")
+        assert why_not_leased(dir).starts_with("Cannot lease missing runtime")
+        std.sys.Fs.make_dir_all(dir)?
+        let one = Lease.take(dir)?
+        let two = try Lease.take(dir)
+        let first = is_unused(dir)
+        one.release()
+        let second = is_unused(dir)
+        match move two {
+            .Ok(l) => l.release()
+            .Err(e) => fail e
+        }
+        assert (first, second, is_unused(dir)) == ("no", "no", "yes")
+    }
+}
+
+priv fn is_unused(dir: str) -> str needs { std.sys.Fs } {
+    let got = unused(dir) catch { e => return std.text.show(e) }
+    let .Some(fd) = got else { return "no" }
+    std.sys.Fs.close_quiet(move fd)
+    "yes"
+}
+
+priv fn why_not_leased(dir: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let lease = Lease.take(dir) catch { e => return e.message.clone() }
+    lease.release()
+    ""
+}

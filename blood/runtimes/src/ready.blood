@@ -1,0 +1,219 @@
+/// Finds the runtime to use, and installs it if it's missing.
+namespace runtimes
+
+/// A runtime that nobody replaces or removes until it's released.
+pub linear struct Ready {
+    pub runtime: runtime_core.Runtime,
+    /// None for one that isn't ours to replace, see `COWORK_RUNTIME_DIR`.
+    priv lease: Option<Lease>,
+    /// Why this isn't the runtime that it should be. It works anyway, so this belongs in a log.
+    pub warning: Option<str>,
+}
+
+pub fn Ready.release(move r: Ready) needs { std.sys.Fs } {
+    let Ready { lease, .. } = move r
+    match move lease {
+        .Some(l) => l.release()
+        .None => {}
+    }
+}
+
+/// The runtime for this version of Cowork: an installed one, or else one that it downloads. These variables in `Setup.env`
+/// change that:
+/// - `COWORK_DISABLE_RUNTIME=1`: there is no runtime. This fails with [[ErrorKind.Disabled]].
+/// - `COWORK_RUNTIME_DIR`: use the one in this folder, and nothing else. It needs a signature too.
+/// - `COWORK_RUNTIME_ARCHIVE_PATH`: install this file. `COWORK_RUNTIME_ARCHIVE_SHA256`, or a file next to it with `.sha256` at the
+///   end of its name, has its checksum.
+/// - `COWORK_RUNTIME_ALLOW_NETWORK`: whether it may download one. If this isn't set, only the desktop app may
+///   (`COWORK_DESKTOP_BUNDLE=1`).
+/// - `COWORK_RUNTIME_VERSION`, `COWORK_RUNTIME_REPOSITORY`, `COWORK_RUNTIME_RELEASE_TAG`, `COWORK_RUNTIME_BASE_URL` (or
+///   `COWORK_RUNTIME_RELEASE_BASE_URL`): which one, and where it is.
+/// - `COWORK_RUNTIME_FORCE=1`: install it again.
+/// - `COWORK_RUNTIME_FULL_VERIFY=1`: check every byte, even if nothing seems to have changed since the last time.
+///
+/// If the runtime can't be installed, another version that is there will do, unless the user asked for this very one.
+pub fn ready(setup: Setup) -> Ready
+    needs {
+        model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process,
+        std.tasks.Tasks, ProgressOutput
+    } fails { Error } {
+    if config_core.env_flag(setup.env, "COWORK_DISABLE_RUNTIME") == .Some(true) {
+        fail Error { kind: .Disabled, message: "Cowork runtime is disabled via COWORK_DISABLE_RUNTIME=1" }
+    }
+    let w = Wish.of(setup)?
+    let found = if setting(setup, "COWORK_RUNTIME_DIR") is .Some(dir) {
+        Found { runtime: check_installed(dir, setup, w.is_full)? }
+    } else { find(w, setup)? }
+    let r = leased(found, setup)?
+    ProgressOutput.show(runtime_core.Progress.of(.Ready, r.runtime.version))
+    r
+}
+
+/// What the variables say.
+priv struct Wish {
+    /// The version, if the user wants a certain one.
+    asked: Option<str>,
+    version: str,
+    force: bool,
+    is_full: bool,
+}
+
+priv fn Wish.of(setup: Setup) -> Wish fails { Error } {
+    let asked = setting(setup, "COWORK_RUNTIME_VERSION")
+    let version = (asked ?? runtime_core.DEFAULT_VERSION).clone()
+    runtime_core.check_version(version) catch { runtime_core.Refused { message } => fail failed(message) }
+    Wish {
+        asked, version, force: config_core.env_flag(setup.env, "COWORK_RUNTIME_FORCE") == .Some(true),
+        is_full: config_core.env_flag(setup.env, "COWORK_RUNTIME_FULL_VERIFY") == .Some(true),
+    }
+}
+
+priv fn setting(setup: Setup, name: str) -> Option<str> {
+    let value = (setup.env.get(name) ?? "").trim()
+    if value == "" { .None } else { .Some(value) }
+}
+
+priv struct Found { runtime: runtime_core.Runtime, warning: Option<str> = .None }
+
+priv fn find(w: Wish, setup: Setup) -> Found
+    needs {
+        model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process,
+        std.tasks.Tasks, ProgressOutput
+    } fails { Error } {
+    let got = if setting(setup, "COWORK_RUNTIME_ARCHIVE_PATH") is .Some(file) {
+        let a = Archive { file, sha256: .Some(checksum_of(file, setup)?) }
+        try install(Install { archives: [a], version: w.asked.clone(), force: w.force }, setup)
+    } else {
+        recover_if_needed(setup)
+        if !w.force && installed(w, setup) is .Some(r) { return Found { runtime: r } }
+        try download_and_install(w, setup)
+    }
+    match got {
+        .Ok(runtime) => Found { runtime }
+        .Err(e) => {
+            // Another one isn't what the user asked for.
+            if w.force || w.asked.is_some() || e.kind is .Stopped { fail e }
+            recover_if_needed(setup)
+            let .Some(runtime) = any_installed(w, setup) else { fail e }
+            Found { runtime, warning: .Some("Using Cowork runtime ${runtime.version} instead of ${w.version}: ${e.message}") }
+        }
+    }
+}
+
+priv fn checksum_of(file: str, setup: Setup) -> str needs { std.sys.Fs } fails { Error } {
+    if setting(setup, "COWORK_RUNTIME_ARCHIVE_SHA256") is .Some(hex) { return hex }
+    let text = config.read_text_bounded("${file}.sha256", 64 * 1024) catch {
+        std.sys.IoError { .. } => fail failed("COWORK_RUNTIME_ARCHIVE_PATH (${file}) requires COWORK_RUNTIME_ARCHIVE_SHA256 or sibling .sha256 checksum file")
+    }
+    let name = std.path.file_name_in(std.path.host_flavor(), file) catch { NotFound => file.clone() }
+    runtime_core.checksum_in(text, name) catch { runtime_core.Refused { message } => fail failed(message) }
+}
+
+/// The wanted version, if it's there and nobody changed it.
+priv fn installed(w: Wish, setup: Setup) -> Option<runtime_core.Runtime> needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let dirs: Vec<str> = []
+    if current(setup) is .Some(p) && p.version == w.version { dirs.push(current_dir(setup, p)) }
+    dirs.push(config.join(setup.root(), w.version))
+    first_good(dirs, .Some(w.version.clone()), w.is_full, setup)
+}
+
+/// The last one in use, or else the newest.
+priv fn any_installed(w: Wish, setup: Setup) -> Option<runtime_core.Runtime> needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let dirs: Vec<str> = []
+    if current(setup) is .Some(p) { dirs.push(current_dir(setup, p)) }
+    for d in installed_dirs(setup) { dirs.push(d.clone()) }
+    first_good(dirs, .None, w.is_full, setup)
+}
+
+/// From then on it's the current one.
+priv fn first_good(dirs: [str], version: Option<str>, is_full: bool, setup: Setup) -> Option<runtime_core.Runtime>
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let tried: Set<str> = Set.new()
+    for dir in dirs {
+        if !tried.insert(dir.clone()) { continue }
+        let checked = try check_installed(dir, setup, is_full)
+        let .Ok(r) = checked else { continue }
+        if version is .Some(v) && v != r.version { continue }
+        if made_current(r, setup) { return .Some(r) }
+    }
+    .None
+}
+
+priv fn made_current(r: runtime_core.Runtime, setup: Setup) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    if current(setup) is .Some(p) && config.canonicalize(current_dir(setup, p)) == r.dir { return true }
+    provide { NoProgress } {
+        try {
+            let lock = InstallLock.take(config.canonicalize(setup.root()), r.version, LOCK_WAIT_MS)?
+            defer lock.release()
+            set_current(setup, r)?
+            true
+        } catch {
+            Error { .. } => false
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
+priv fn may_download(setup: Setup) -> bool {
+    config_core.env_flag(setup.env, "COWORK_RUNTIME_ALLOW_NETWORK") ?? (setup.env.get("COWORK_DESKTOP_BUNDLE") == .Some("1"))
+}
+
+priv fn download_and_install(w: Wish, setup: Setup) -> runtime_core.Runtime
+    needs {
+        model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process,
+        std.tasks.Tasks, ProgressOutput
+    } fails { Error } {
+    if !may_download(setup) {
+        fail Error {
+            kind: .NetworkDisabled,
+            message: "Cowork runtime is not installed locally and network downloads are disabled (COWORK_RUNTIME_ALLOW_NETWORK=0): No verified runtime found under ${setup.root()}",
+        }
+    }
+    let source = runtime_core.Source {
+        server: setting(setup, "COWORK_RUNTIME_BASE_URL") ?? setting(setup, "COWORK_RUNTIME_RELEASE_BASE_URL") ?? runtime_core.DEFAULT_SERVER,
+        repository: setting(setup, "COWORK_RUNTIME_REPOSITORY") ?? runtime_core.DEFAULT_REPOSITORY, tag: setting(setup, "COWORK_RUNTIME_RELEASE_TAG") ?? "",
+    }
+    let root = setup.root()
+    std.sys.Fs.make_dir_all(root) catch { e => fail unusable(e) }
+    // Whoever comes second would download the same again. The lock of an install isn't held that long, as others give up on it.
+    let turn = open_lock(config.join(root, ".download.lock")) catch { e => fail unusable(e) }
+    defer std.sys.Fs.close_quiet(move turn)
+    let has_waited = false
+    loop {
+        let is_ours = has_locked(turn, .ExclusiveNonBlocking) catch { e => fail unusable(e) }
+        if is_ours { break }
+        if !has_waited { ProgressOutput.show(runtime_core.Progress.of(.Waiting, w.version)) }
+        has_waited = true
+        pause(200)?
+    }
+    if has_waited && installed(w, setup) is .Some(r) { return r }
+    let dir = new_download_dir(root) catch { e => fail unusable(e) }
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    let a = download(source, w.version, dir, setup)?
+    install(Install { archives: [a], version: .Some(w.version.clone()), force: w.force }, setup)?
+}
+
+/// Makes sure that the runtime stays, if an install could replace it.
+priv fn leased(f: Found, setup: Setup) -> Ready needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { Error } {
+    if !is_managed(f.runtime.dir, setup) { return Ready { runtime: f.runtime.clone(), lease: .None, warning: f.warning.clone() } }
+    let lease = Lease.take(f.runtime.dir)?
+    errdefer lease.release()
+    // Someone could have replaced it before we had the lease.
+    let runtime = check_installed(lease.dir, setup, false)?
+    Ready { runtime, lease: .Some(move lease), warning: f.warning.clone() }
+}
+
+/// Whether the folder is one that an install of this or another home made. A runtime in some other folder can be on a disk that
+/// we can't write to, and nobody replaces it.
+priv fn is_managed(dir: str, setup: Setup) -> bool needs { std.sys.Fs } {
+    let dirs: Vec<str> = [dir.clone()]
+    if setting(setup, "COWORK_RUNTIME_DIR") is .Some(given) { dirs.push(given) }
+    let flavor = std.path.host_flavor()
+    for d in dirs {
+        let name = std.path.file_name_in(flavor, d) catch { NotFound => continue }
+        let parent = std.path.parent_in(flavor, d) catch { NotFound => continue }
+        if !runtime_core.is_version(name) { continue }
+        if is_file(lease_file(dir)) || parent == config.canonicalize(setup.root()) || parent.replace("\\", "/").ends_with("/.cowork/runtime") { return true }
+    }
+    false
+}

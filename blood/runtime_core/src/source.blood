@@ -1,0 +1,108 @@
+/// Where a runtime comes from, and which servers we may ask for it.
+namespace runtime_core
+
+pub const DEFAULT_REPOSITORY: str = "mweinbach/cowork-runtime"
+pub const DEFAULT_SERVER: str = "https://github.com"
+
+/// A release on GitHub, or on a server that looks like it.
+@derive(Eq)
+pub struct Source {
+    pub server: str = DEFAULT_SERVER,
+    /// As `owner/name`.
+    pub repository: str = DEFAULT_REPOSITORY,
+    /// Empty is the one of the version.
+    pub tag: str = "",
+}
+
+/// The URL of the archive for `asset`. The one of its checksum has `.sha256` behind it.
+pub fn Source.archive_url(s: Source, version: str, asset: str) -> std.url.Url fails { Refused } {
+    check_version(version)?
+    let parts = s.repository.trim().split("/")
+    if parts.len() != 2 || !is_name(parts[0]) || !is_name(parts[1]) { fail refused("Invalid COWORK_RUNTIME_REPOSITORY \"${s.repository}\"; expected owner/repo") }
+    let tag = if s.tag.trim() == "" { "runtime-${version}" } else { s.tag.trim() }
+    if !is_name(tag) || tag.contains("..") { fail refused("Invalid COWORK_RUNTIME_RELEASE_TAG \"${s.tag}\"") }
+    let raw = "${config_core.without_end_slashes(s.server.trim())}/${parts[0]}/${parts[1]}/releases/download/${tag}/${archive_name(asset)}"
+    let url = std.url.parse(raw) catch { std.Malformed { .. } => fail refused("Invalid runtime download URL ${raw}") }
+    if (url.scheme != "https" && url.scheme != "http") || url.host == "" || url.query.is_some() || url.fragment.is_some() { fail refused("Invalid runtime download URL ${raw}") }
+    if url.userinfo != "" { fail refused("Runtime download URL must not contain embedded credentials") }
+    url
+}
+
+priv fn is_name(s: str) -> bool {
+    let bytes: [u8] = s
+    for b in bytes { if !std.text.is_ascii_alnum(b) && !(b is '_' | '.' | '-' | '+') { return false } }
+    s != "" && s != "." && s != ".."
+}
+
+/// Whether it's this computer.
+pub fn is_loopback(url: std.url.Url) -> bool { config_core.one_of(url.host, ["localhost", "127.0.0.1", "[::1]"]) }
+
+/// Where a redirect to `to` leads. `first` is where the download began. The user chose that, so it can be anywhere, but nobody
+/// may send us from the internet to the user's own network.
+pub fn redirected(first: std.url.Url, from: std.url.Url, to: str) -> std.url.Url fails { Refused } {
+    let next = from.resolve(to) catch { std.Malformed { .. } => fail refused("it was redirected to something that isn't a URL") }
+    if next.scheme != "https" && next.scheme != "http" { fail refused("refused redirect to non-http(s) URL") }
+    if from.scheme == "https" && next.scheme != "https" { fail refused("refused redirect downgrading HTTPS to non-HTTPS") }
+    if next.userinfo != "" { fail refused("refused redirect containing embedded credentials") }
+    if !is_loopback(first) && next.host != first.host && is_private_name(next.host) { fail refused("refused redirect to loopback, private, or link-local host") }
+    next
+}
+
+/// Whether a host is one that only the user's network knows, as far as its name says.
+fn is_private_name(host: str) -> bool {
+    if host == "" { return true }
+    if host.starts_with("[") { return is_private_address(host[1..host.len() - 1]) }
+    let name = std.text.ascii_lower_str(std.text.strip_suffix(host, ".") catch { NotFound => host.clone() })
+    if (try std.sys.IpAddr.parse_bytes(name)).is_ok() { return is_private_address(name) }
+    for end in ["localhost", "local", "internal", "home.arpa"] { if name == end || name.ends_with(".${end}") { return true } }
+    config_core.one_of(name, ["metadata", "metadata.goog", "instance-data", "broadcasthost"])
+}
+
+/// Whether an IP address isn't one of the public internet.
+pub fn is_private_address(text: str) -> bool {
+    let ip = std.sys.IpAddr.parse_bytes(text) catch { std.Malformed { .. } => return true }
+    match ip {
+        .V4(old) => is_private_4(old.addr)
+        .V6(ip) => {
+            let top = ip.hi >> 48
+            // An address of the old kind inside a new one.
+            if ip.hi == 0 && ip.lo >> 32 == 0xffff { return is_private_4((ip.lo & 0xffff_ffff).to_u32()) }
+            (ip.hi == 0 && (ip.lo >> 32 == 0 || ip.lo >> 32 == 0xffff_0000)) || top & 0xfe00 == 0xfc00 || top & 0xffc0 == 0xfe80 || top & 0xffc0 == 0xfec0
+                || top & 0xff00 == 0xff00 || top == 0x2002 || ip.hi == 0x0100_0000_0000_0000 || ip.hi >> 32 == 0x0064_ff9b
+                || ip.hi >> 32 == 0x2001_0000 || ip.hi >> 16 == 0x2001_0002_0000 || ip.hi >> 32 == 0x2001_0db8
+        }
+    }
+}
+
+priv fn is_private_4(ip: u32) -> bool {
+    // The first address of a block and how many bits its addresses share.
+    let blocks: [(u32, u32); 14] = [
+        (0x0000_0000, 8), (0x0a00_0000, 8), (0x6440_0000, 10), (0x7f00_0000, 8), (0xa9fe_0000, 16), (0xac10_0000, 12), (0xc000_0000, 24), (0xc000_0200, 24),
+        (0xc058_6300, 24), (0xc0a8_0000, 16), (0xc612_0000, 15), (0xc633_6400, 24), (0xcb00_7100, 24), (0xe000_0000, 3),
+    ]
+    for (start, bits) in blocks { if ip >> (32 - bits) == start >> (32 - bits) { return true } }
+    false
+}
+
+/// The SHA-256 of `file` in a `.sha256` file: lines with the hash and maybe the name.
+pub fn checksum_in(text: str, file: str) -> str fails { Refused } {
+    let unnamed: Option<str> = .None
+    let other: Option<str> = .None
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line == "" || line.starts_with("#") { continue }
+        let words = std.text.split_whitespace(line)
+        let hex = std.text.ascii_lower_str(words[0])
+        if hex.len() != 64 || !std.enc.is_lower_hex(hex) { fail broken("Invalid SHA-256 digest in checksum file for ${file}") }
+        if words.len() == 1 {
+            if unnamed is .None { unnamed = .Some(hex) }
+            continue
+        }
+        let named = std.text.trim_matches(words[1], "*")
+        let name = std.path.file_name_in(.Posix, named) catch { NotFound => named.clone() }
+        if name == file { return hex }
+        if other is .None { other = .Some(name) }
+    }
+    if unnamed is .Some(hex) { return hex }
+    fail broken(if other is .Some(name) { "Checksum file names ${name}, expected ${file}" } else { "No valid SHA-256 digest found in checksum file for ${file}" })
+}

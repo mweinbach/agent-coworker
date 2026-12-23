@@ -1,0 +1,103 @@
+/// Gets a file from a server that has nothing to do with a model, such as a release on GitHub.
+namespace model_http
+
+@derive(Copy)
+pub struct DownloadLimits {
+    /// How long a server may take to begin its answer.
+    pub headers_ms: u64 = 30_000,
+    /// How long it may then send nothing.
+    pub idle_ms: u64 = 60_000,
+    /// How long all of a download may take.
+    pub total_ms: u64 = 3_600_000,
+    pub most_bytes: u64 = 1_073_741_824,
+}
+
+pub struct DownloadAsk {
+    /// What we are doing, for errors.
+    pub what: str,
+    pub url: std.url.Url,
+    pub user_agent: str,
+    pub proxies: ProxySettings = ProxySettings.none(),
+    pub limits: DownloadLimits = DownloadLimits {},
+}
+
+/// A file as it comes in.
+pub linear struct Download {
+    priv reply: Reply,
+    priv what: str,
+    priv limits: DownloadLimits,
+    priv end: u64,
+    priv got: u64,
+}
+
+/// Waits until the file begins. We send nothing that is secret, so a redirect may lead to another server: `follow` gets where
+/// we are and where the redirect leads, and returns the URL to go to or fails.
+pub fn Download.open(ask: DownloadAsk, follow: |std.url.Url, str| -> Result<std.url.Url, inference.CallError>) -> Download
+    needs { Tls, Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
+    let what = ask.what.clone()
+    let at = ask.url.clone()
+    let headers: Map<str, str> = Map.new()
+    headers.insert("User-Agent", ask.user_agent.clone())
+    for _ in 0..MOST_REDIRECTS + 1 {
+        let reply = Reply.open(Ask { url: at.text.clone(), headers: headers.clone(), headers_timeout_ms: ask.limits.headers_ms, proxies: ask.proxies.clone(), follows: false }) catch {
+            e => fail while_doing(what, e)
+        }
+        let status = reply.status()
+        if reply.is_ok() { return Download { reply: move reply, what, limits: ask.limits, end: std.sys.Clock.now() + ask.limits.total_ms * 1_000_000, got: 0 } }
+        let to = reply.headers().get_cloned("location") ?? ""
+        reply.close()
+        if !(status is 301 | 302 | 303 | 307 | 308) || to == "" {
+            let e = refused("${what}: the server answered with status ${status}")
+            e.status = .Some(status)
+            fail e
+        }
+        match follow(at, to) {
+            .Ok(next) => at = next
+            .Err(e) => fail while_doing(what, e)
+        }
+    }
+    fail refused("${what}: it was redirected more than ${MOST_REDIRECTS} times")
+}
+
+/// How many bytes the server says that there are.
+pub fn Download.promised(d: Download) -> Option<u64> { try { .Some(std.num.parse_u64(d.reply.headers().get_cloned("content-length") ?? "")?) } catch {
+    std.Malformed { .. } => .None
+    std.Overflow => .None
+} }
+
+/// The next part, or None at the end.
+pub fn Download.next(mut d: Download) -> Option<std.bytes.Bytes> needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
+    if d.got == 0 && (d.promised() ?? 0) > d.limits.most_bytes { fail d.too_long() }
+    let now = std.sys.Clock.now()
+    // A server that sends a little all the time would never be idle.
+    if now >= d.end { fail d.too_slow() }
+    let until = std.num.min(now + d.limits.idle_ms * 1_000_000, d.end)
+    let piece = d.reply.next(.Some(until)) catch {
+        e => {
+            if !(e.kind is .TimedOut) { fail while_doing(d.what, e) }
+            if until == d.end { fail d.too_slow() }
+            fail inference.CallError.timed_out("${d.what}: nothing came for ${d.limits.idle_ms} ms")
+        }
+    }
+    if piece is .Some(bytes) {
+        d.got += bytes.len()
+        if d.got > d.limits.most_bytes { fail d.too_long() }
+    }
+    piece
+}
+
+pub fn Download.close(move d: Download) needs { Tls, Connections, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Download { reply, .. } = move d
+    reply.close()
+}
+
+priv fn Download.too_long(d: Download) -> inference.CallError { refused("${d.what}: it has more than ${d.limits.most_bytes} bytes") }
+
+priv fn Download.too_slow(d: Download) -> inference.CallError { inference.CallError.timed_out("${d.what}: it took more than ${d.limits.total_ms} ms") }
+
+/// An error about being cancelled stays as it is.
+fn while_doing(what: str, e: inference.CallError) -> inference.CallError {
+    let out = e.clone()
+    if !(e.kind is .Aborted) { out.message = "${what}: ${e.message}" }
+    out
+}

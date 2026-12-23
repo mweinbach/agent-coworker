@@ -1,0 +1,75 @@
+/// Paths in archives and manifests. They must stay in the folder of the runtime, on every system.
+namespace runtime_core
+
+/// A path in a manifest. It may begin with `./`, which goes. `what` is for the error.
+pub fn safe_path(raw: str, what: str) -> str fails { Refused } {
+    let path = if raw.starts_with("./") { raw[2..raw.len()].clone() } else { raw.clone() }
+    if path == "" || path.starts_with("/") || has_drive(path) || path.contains("\\") || path.contains("\0") { fail unsafe_path(what, raw) }
+    for part in path.split("/") { if part == "" || part == "." || part == ".." { fail unsafe_path(what, raw) } }
+    path
+}
+
+/// A path that `host` makes a file of. Windows has names that are devices, and others that it changes.
+pub fn checked_path(raw: str, host: Host) -> str fails { Refused } {
+    let path = safe_path(raw, "archive entry")?
+    if host.is_windows() { for part in path.split("/") { if is_odd_on_windows(part) { fail unsafe_path("archive entry", raw) } } }
+    path
+}
+
+priv fn unsafe_path(what: str, raw: str) -> Refused { unsafe_archive("${what} \"${raw}\" isn't a path below the runtime's folder") }
+
+pub fn unsafe_archive(why: str) -> Refused { refused("Unsafe or corrupt runtime archive: ${why}") }
+
+priv fn has_drive(path: str) -> bool { path.len() >= 2 && path.byte(1) == ':' && std.text.is_ascii_alpha(path.byte(0)) }
+
+priv fn is_odd_on_windows(name: str) -> bool {
+    let bytes: [u8] = name
+    for b in bytes { if b < 32 || b is '<' | '>' | ':' | '"' | '|' | '?' | '*' { return true } }
+    if name.ends_with(".") || name.ends_with(" ") { return true }
+    // `nul.txt` is the device too, and so is `nul .txt`.
+    let stem = std.text.ascii_lower_str((name.split(".")[0]).trim())
+    if config_core.one_of(stem, ["con", "prn", "aux", "nul", "conin$", "conout$"]) { return true }
+    (stem.starts_with("com") || stem.starts_with("lpt")) && config_core.one_of(stem[3..stem.len()], ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"])
+}
+
+@derive(Eq)
+pub struct Link { pub path: str, pub target: str }
+
+pub const MOST_LINK_BYTES: u64 = 8192
+priv const MOST_HOPS: u64 = 40
+
+/// Follows every link as the system would, and refuses one that leaves the folder, even if it comes back or leads to nothing.
+/// Nothing else in the folder may be a link.
+pub fn check_links(links: [Link], host: Host) fails { Refused } {
+    let targets: Map<str, str> = Map.new()
+    for l in links {
+        let t = l.target
+        if t == "" || t.len() > MOST_LINK_BYTES || t.starts_with("/") || has_drive(t) || t.contains("\\") || t.contains("\0") {
+            fail unsafe_archive("the link ${l.path} leads to \"${t}\"")
+        }
+        targets.insert(host.same_name(l.path), t.clone())
+    }
+    for l in links {
+        let here: Vec<str> = []
+        // The next one is last.
+        let ahead: Vec<str> = l.path.split("/")
+        ahead.reverse()
+        let hops: u64 = 0
+        while (try ahead.pop()) is .Ok(part) {
+            if part == "" || part == "." { continue }
+            if part == ".." {
+                if (try here.pop()).is_err() { fail unsafe_archive("the link ${l.path} leads out of the runtime") }
+                continue
+            }
+            here.push(part)
+            let .Some(target) = targets.lookup(host.same_name(std.text.join(here, "/"))) else { continue }
+            hops += 1
+            if hops > MOST_HOPS { fail unsafe_archive("the link ${l.path} leads in a circle") }
+            here.truncate(here.len() - 1)
+            let parts = target.split("/")
+            parts.reverse()
+            for p in parts { ahead.push(p.clone()) }
+        }
+        if here.is_empty() { fail unsafe_archive("the link ${l.path} leads to the runtime's own folder") }
+    }
+}

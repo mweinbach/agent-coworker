@@ -1,0 +1,135 @@
+/// Finds out whether a folder has a runtime that can be used.
+namespace runtimes
+
+/// The most that a manifest or a signed list may have, and all of them together in an archive.
+const MOST_TEXT: u64 = 64 * 1024 * 1024
+
+/// Checks the signature and every file of the runtime in `dir`. Later checks only look whether something changed since,
+/// unless `is_full`.
+pub fn check_installed(dir: str, setup: Setup, is_full: bool) -> runtime_core.Runtime needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { Error } {
+    try { check_dir(dir, setup, is_full)? } catch {
+        Error { kind, message } => fail Error { kind, message }
+        runtime_core.Refused { message } => fail failed(message)
+        std.sys.IoError { kind, path } => fail failed("The runtime in ${dir} can't be used: ${std.text.show(std.sys.io(kind, path))}")
+    }
+}
+
+priv fn check_dir(dir: str, setup: Setup, is_full: bool) -> runtime_core.Runtime
+    needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { Error, runtime_core.Refused, std.sys.IoError } {
+    let root = config.canonicalize(dir)
+    let signed = read_signed(root, setup)?
+    let nodes = walk(root)?
+    let now = verified_now(signed, nodes)
+    if is_full || saved_check(root) != .Some(now.clone()) {
+        check_files(root, nodes, signed, setup.host)?
+        save_check(root, signed, nodes)?
+    }
+    runtime_at(root, signed.manifest)?
+}
+
+/// Notes that all of `root` was checked, if it's still as it was before that.
+fn save_check(root: str, signed: runtime_core.Signed, before: [Node]) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let now = walk(root)?
+    if !is_unchanged(before, now) {
+        let _ = config.removed(verified_file(root))
+        fail broken("The runtime changed while it was checked")
+    }
+    // Without it, the next check is a full one.
+    config.write_text_atomic(verified_file(root), config_core.pretty(value_of(verified_now(signed, now))), .None) ?? ()
+}
+
+priv fn value_of(v: runtime_core.Verified) -> std.json.Value {
+    std.json.Value.parse(wire.encode<runtime_core.Verified>(v)) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn verified_now(s: runtime_core.Signed, nodes: [Node]) -> runtime_core.Verified {
+    runtime_core.Verified {
+        runtime_version: s.manifest.version.clone(), asset: s.manifest.asset.clone(), key_id: s.key_id.clone(), signature_blake3: s.digest.clone(),
+        tree_state_blake3: fingerprint(nodes),
+    }
+}
+
+priv fn saved_check(root: str) -> Option<runtime_core.Verified> needs { std.sys.Fs } {
+    let text = config.read_text_bounded(verified_file(root), 64 * 1024) catch { std.sys.IoError { .. } => return .None }
+    try { .Some(runtime_core.Verified.parse(text)?) } catch { runtime_core.Refused { .. } => .None }
+}
+
+/// What the signed files in `root` say, once they are found to be right.
+priv fn read_signed(root: str, setup: Setup) -> runtime_core.Signed needs { std.sys.Fs } fails { Error, runtime_core.Refused } {
+    let text = text_in(root, "runtime.json")?
+    let m = runtime_core.read_manifest(text, setup.host)?
+    let (list, signature) = m.integrity_files()?
+    if is_file(config.join(root, list)) && is_file(config.join(root, signature)) {
+        return runtime_core.check_runtime(text, text_in(root, list)?, text_in(root, signature)?, setup.keys, setup.host)?
+    }
+    if m.installed_packs.is_empty() { fail broken("${root} has no ${list} with its signature") }
+    let packs: Vec<runtime_core.SignedPack> = []
+    for name in m.installed_packs {
+        // It becomes part of a path, and nobody has signed it.
+        if !config_core.one_of(name, runtime_core.PACKS) { fail failed("Unsupported runtime v2 pack id: \"${name}\"") }
+        let texts: Vec<str> = []
+        for file in runtime_core.PACK_FILES { texts.push(text_in(root, runtime_core.pack_file(name, file))?) }
+        packs.push(runtime_core.check_pack(runtime_core.PackTexts { manifest: texts[0].clone(), integrity: texts[1].clone(), signature: texts[2].clone() }, setup.keys)?)
+    }
+    runtime_core.check_packs(text, packs, setup.host)?
+}
+
+priv fn text_in(root: str, name: str) -> str needs { std.sys.Fs } fails { Error } {
+    config.read_text_bounded(config.join(root, name), MOST_TEXT) catch { e => fail failed("Missing or unreadable ${name} in ${root}: ${std.text.show(e)}") }
+}
+
+/// The paths of the runtime in `root`. [[check_files]] has seen that no link leads out.
+priv fn runtime_at(root: str, m: runtime_core.Manifest) -> runtime_core.Runtime needs { std.sys.Fs } fails { Error } {
+    let p = m.paths.clone()
+    let bin = config.join(root, p.bin)
+    let own_uv = config.join(bin, if std.os.target() is .Windows { "uv.exe" } else { "uv" })
+    let own_wheels = config.join(root, "wheels")
+    let r = runtime_core.Runtime {
+        version: m.version.clone(), asset: m.asset.clone(), dir: root.clone(), packs: m.installed_packs.filter({ name => name != "libreoffice" }), bin,
+        node: config.join(root, p.node), python: config.join(root, p.python), node_modules: config.join(root, p.node_modules),
+        node_resolver: config.join(root, p.node_resolver),
+    }
+    if p.git is .Some(git) { r.git = .Some(config.join(root, git)) }
+    r.uv = if p.uv is .Some(uv) { .Some(config.join(root, uv)) } else if leads_to(own_uv, .File) { .Some(own_uv) } else { .None }
+    r.wheelhouse = if p.wheelhouse is .Some(w) { .Some(config.join(root, w)) } else if leads_to(own_wheels, .Dir) { .Some(own_wheels) } else { .None }
+    for path in [r.node.clone(), r.python.clone(), r.node_resolver.clone()] {
+        if !leads_to(path, .File) { fail failed("Verified runtime missing entrypoint file: ${path}") }
+    }
+    r
+}
+
+/// Also through links.
+fn leads_to(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }
+    st.kind == kind
+}
+
+/// The runtime that was last in use, as `current.json` says.
+fn current(setup: Setup) -> Option<runtime_core.Pointer> needs { std.sys.Fs } {
+    let text = config.read_text_bounded(config.join(setup.root(), "current.json"), 1024 * 1024) catch { std.sys.IoError { .. } => return .None }
+    let p = runtime_core.Pointer.parse(text) catch { runtime_core.Refused { .. } => return .None }
+    if p.schema_version == 1 { .Some(p) } else { .None }
+}
+
+fn current_dir(setup: Setup, p: runtime_core.Pointer) -> str needs { std.sys.Fs } {
+    if p.runtime_dir is .Some(dir) && dir.trim() != "" { return dir.trim() }
+    let plain = config.join(setup.root(), p.version)
+    let older = config.join(config.join(config.join(setup.root(), "versions"), p.version), p.asset)
+    if !leads_to(plain, .Dir) && leads_to(older, .Dir) { older } else { plain }
+}
+
+fn set_current(setup: Setup, r: runtime_core.Runtime) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let now = config_core.iso_millis(std.sys.Clock.wall())
+    let p = runtime_core.Pointer { version: r.version.clone(), asset: r.asset.clone(), installed_at: now, confirmed_at: .Some(now.clone()), installed_packs: r.packs.clone() }
+    let v = std.json.Value.parse(wire.encode<runtime_core.Pointer>(p)) catch { std.json.Bad { .. } => return }
+    config.write_text_atomic(config.join(setup.root(), "current.json"), config_core.pretty(v), .None)?
+}
+
+/// The folders of installed versions, newest first.
+fn installed_dirs(setup: Setup) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(setup.root()) ?? [] { if e.kind is .Dir && runtime_core.is_version(e.name) { names.push(e.name.clone()) } }
+    names.sort()
+    names.reverse()
+    [config.join(setup.root(), n) for n in names]
+}

@@ -1,0 +1,189 @@
+/// One install at a time, over all processes. Rust takes the same locks.
+namespace runtimes
+
+/// How long to wait for another install.
+const LOCK_WAIT_MS: u64 = 120_000
+
+/// The system ends this lock with the process that holds it. While we have it, a folder with a file about its owner keeps out
+/// versions of Cowork that are older than the lock.
+linear struct InstallLock { priv fd: std.os.Fd, priv barrier: str, priv token: str }
+
+fn InstallLock.take(root: str, version: str, wait_ms: u64) -> InstallLock
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, ProgressOutput } fails { Error, std.sys.IoError } {
+    let path = config.join(root, ".bootstrap-v2.lock")
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    let has_told = false
+    let fd = open_lock(path)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    while !has_locked(fd, .ExclusiveNonBlocking)? { wait_more(path, version, until, 15, mut has_told)? }
+    let barrier = config.join(root, ".bootstrap.lock")
+    loop {
+        match look_at_barrier(barrier)? {
+            .Absent => if put_barrier(barrier)? is .Some(token) { return InstallLock { fd: move fd, barrier, token } }
+            .Abandoned => remove_barrier(barrier)?
+            .InUse => wait_more(barrier, version, until, 100, mut has_told)?
+        }
+    }
+}
+
+fn InstallLock.release(move l: InstallLock) needs { std.sys.Fs } {
+    let InstallLock { fd, barrier, token } = move l
+    let owner = config.join(barrier, OWNER)
+    if owner_in(owner) is .Some(o) && loose.text_at(o, "token") == .Some(token) && config.removed(owner) { let _ = config.removed(barrier) }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn wait_more(path: str, version: str, until: u64, ms: i64, mut has_told: bool) needs { std.sys.Clock, std.tasks.Tasks, ProgressOutput } fails { Error } {
+    if std.sys.Clock.now() >= until { fail failed("Cowork runtime bootstrap lock timed out at ${path}") }
+    if !has_told { ProgressOutput.show(runtime_core.Progress.of(.Waiting, version)) }
+    has_told = true
+    pause(ms)?
+}
+
+/// Nobody ever removes such a file: who waits for it has it open.
+fn open_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, config.PRIVATE_FILE_MODE)?
+}
+
+/// Whether we got the lock. Closing the file ends it.
+fn has_locked(fd: std.os.Fd, how: std.os.FlockMode) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.lock(fd, how)?
+        true
+    } catch { e => if e.kind is .WouldBlock { false } else { fail e } }
+}
+
+priv const OWNER: str = "owner.json"
+
+/// Whoever wrote this in the file had the lock too.
+priv const OUR_PROTOCOL: str = "cowork-runtime-flock-v1"
+
+@derive(Copy)
+priv enum Barrier { Absent, Abandoned, InUse }
+
+/// An owner writes its file right after it made the folder.
+priv const WRITING_NS: i64 = 30 * 1_000_000_000
+
+/// No install takes this long. By then the number of the process may be another one's.
+priv const LONGEST_NS: i64 = 6 * 3600 * 1_000_000_000
+
+/// We have the lock, so nobody else who knows it changes the barrier meanwhile.
+priv fn look_at_barrier(path: str) -> Barrier needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error, std.sys.IoError } {
+    let folder = std.sys.Fs.lstat(path) catch { e => if e.kind is .NotFound { return .Absent } else { fail e } }
+    match folder.kind {
+        .Dir => {}
+        // Early versions of the lock used this name.
+        .File => {
+            let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            return if has_locked(fd, .ExclusiveNonBlocking)? { .Abandoned } else { .InUse }
+        }
+        .Symlink => fail strange_barrier(path, "symlink")
+        .Other => fail strange_barrier(path, "special file")
+    }
+    let owner = config.join(path, OWNER)
+    let written = folder.modified.ns
+    let st = try std.sys.Fs.lstat(owner)
+    match st {
+        .Ok(s) => {
+            if !(s.kind is .File) { fail strange_barrier(path, "owner.json is not a regular file") }
+            written = s.modified.ns
+        }
+        .Err(e) => if !(e.kind is .NotFound) { fail e }
+    }
+    let now = std.sys.Clock.wall().ns
+    let record = owner_in(owner)
+    let .Some(o) = record else { return if now - written < WRITING_NS { .InUse } else { .Abandoned } }
+    if loose.text_at(o, "protocol") == .Some(OUR_PROTOCOL) { return .Abandoned }
+    let .Some(pid) = loose.count_at(o, "pid") else { return if now - written < WRITING_NS { .InUse } else { .Abandoned } }
+    if !is_other_process(pid) { return .Abandoned }
+    let newest: Option<i64> = .None
+    for name in ["startedAt", "updatedAt"] {
+        let t = std.time.parse_rfc3339(loose.text_at(o, name) ?? "") catch { std.Malformed { .. } => continue }
+        if newest is .None || newest is .Some(n) && t.ns > n { newest = .Some(t.ns) }
+    }
+    if newest is .Some(n) && now - n > LONGEST_NS { .Abandoned } else { .InUse }
+}
+
+/// Whether `pid` is a process that runs, and not this one. Windows doesn't tell us, so there it may be.
+priv fn is_other_process(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0 || pid > 2_147_483_647 || pid == std.sys.Process.pid().to_u64() { return false }
+    if std.os.target() is .Windows { return true }
+    match (try std.sys.Process.kill(pid, 0)) {
+        .Ok(_) => true
+        .Err(e) => e.code != std.os.ESRCH
+    }
+}
+
+priv fn owner_in(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let text = config.read_text_bounded(path, 64 * 1024) catch { std.sys.IoError { .. } => return .None }
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    if v is .Object { .. } { .Some(v) } else { .None }
+}
+
+/// Our token, or None if somebody else was faster.
+priv fn put_barrier(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(path, config.PRIVATE_DIR_MODE) catch { e => if e.kind is .Exists { return .None } else { fail e } }
+    let (pid, nonce) = std.sys.Fs.temp_seed(OWNER)
+    let token = "${pid}-${std.text.fmt_hex_u64(nonce, 16)}"
+    let record = Owner { pid: std.sys.Process.pid().to_u64(), token: token.clone(), started_at: config_core.iso_millis(std.sys.Clock.wall()) }
+    let done = try config.write_text_atomic(config.join(path, OWNER), "${wire.encode<Owner>(record)}\n", .Some(config.PRIVATE_FILE_MODE))
+    if done is .Err(e) {
+        let _ = config.removed(path)
+        fail e
+    }
+    .Some(token)
+}
+
+@derive(wire.Json)
+priv struct Owner {
+    @wire.Json(always: "cowork-runtime-flock-v1") protocol: () = (),
+    pid: u64,
+    token: str,
+    started_at: str,
+    @wire.Json(always: "flock-owned") updated_at: () = (),
+}
+
+/// Never removes anything that it doesn't know.
+priv fn remove_barrier(path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if is_file(path) { return std.sys.Fs.remove(path)? }
+    let _ = config.removed(config.join(path, OWNER))
+    if !config.removed(path) && kind_at(path).is_some() { fail strange_barrier(path, "unexpected entries") }
+}
+
+priv fn strange_barrier(path: str, what: str) -> Error {
+    failed("Unrecognized Cowork runtime bootstrap lock at ${path} (${what}). Stop older Cowork processes and remove the obsolete lock before retrying.")
+}
+
+/// Keeps a runtime from being replaced or removed while something uses it, in any process.
+pub linear struct Lease { priv fd: std.os.Fd, pub dir: str }
+
+/// Waits while somebody replaces the runtime in `dir`.
+pub fn Lease.take(dir: str) -> Lease needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let real = config.canonicalize(dir)
+    let fd = open_lock(lease_file(real)) catch { e => fail unusable(e) }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    loop {
+        let is_ours = has_locked(fd, .SharedNonBlocking) catch { e => fail unusable(e) }
+        if is_ours { break }
+        pause(50)?
+    }
+    if !is_dir(real) { fail failed("Cannot lease missing runtime ${real}") }
+    Lease { fd: move fd, dir: real }
+}
+
+pub fn Lease.release(move l: Lease) needs { std.sys.Fs } {
+    let Lease { fd, .. } = move l
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn lease_file(dir: str) -> str { "${dir}.lease.lock" }
+
+/// The lock to change what is in `dir`, or None while something uses it. `dir` doesn't have to be there.
+fn unused(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = open_lock(lease_file(config.canonicalize(dir)))?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if has_locked(fd, .ExclusiveNonBlocking)? { return .Some(move fd) }
+    std.sys.Fs.close_quiet(move fd)
+    .None
+}

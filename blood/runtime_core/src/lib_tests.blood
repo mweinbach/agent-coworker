@@ -1,0 +1,133 @@
+/// Where runtimes come from, and what programs are told about them.
+namespace runtime_core
+
+test "the URL of a release" {
+    assert Source {}.archive_url("2026-12-23", "macos-arm64")?.text == "https://github.com/mweinbach/cowork-runtime/releases/download/runtime-2026-12-23/cowork-runtime-macos-arm64.zip"
+    let own = Source { server: "http://127.0.0.1:9/x//", repository: " a/b ", tag: " t " }
+    assert own.archive_url("2026-12-23", "win-x86")?.text == "http://127.0.0.1:9/x/a/b/releases/download/t/cowork-runtime-win-x86.zip"
+    for s in [Source { repository: "a" }, Source { repository: "a/b/c" }, Source { repository: "../b" }, Source { tag: "a/b" }, Source { tag: "a..b" }, Source { server: "ftp://x" }, Source { server: "https://u:p@x" }, Source { server: "" }, Source { server: "https://x?a=" }] {
+        assert (try s.archive_url("2026-12-23", "win-x86")).is_err()
+    }
+}
+
+priv fn hop(first: str, from: str, to: str) -> str fails { std.Malformed } { why(try redirected(std.url.parse(first)?, std.url.parse(from)?, to)) }
+
+test "redirects" {
+    let github = "https://github.com/a"
+    assert hop(github, github, "https://objects.githubusercontent.com/x")? == "" && hop(github, github, "/b")? == ""
+    assert hop(github, github, "http://github.com/b")?.contains("downgrading")
+    assert hop(github, github, "file:///etc/passwd")?.contains("non-http") && hop(github, github, "https://u@x.example/")?.contains("credentials")
+    for host in ["localhost", "127.0.0.1", "[::1]", "10.0.0.1", "0x7f.1", "2130706433", "169.254.169.254", "metadata.google.internal", "nas.local", "x.localhost.", "[::ffff:127.0.0.1]", "metadata"] {
+        assert hop(github, github, "https://${host}/x")?.contains("private")
+    }
+    // The user chose this one.
+    assert hop("https://10.0.0.1/a", "https://10.0.0.1/a", "https://10.0.0.1/b")? == ""
+    assert hop("https://10.0.0.1/a", "https://10.0.0.1/a", "https://10.0.0.2/b")?.contains("private")
+    assert hop("http://127.0.0.1:1/a", "http://127.0.0.1:1/a", "http://127.0.0.1:2/b")? == ""
+}
+
+test "addresses of the public internet" {
+    for ip in ["140.82.112.3", "8.8.8.8", "100.63.0.1", "172.32.0.1", "192.0.1.1", "198.20.0.1", "2606:50c0:8000::153", "2a00:1450:4001:80b::200e"] { assert !is_private_address(ip) }
+    for ip in [
+        "0.1.2.3", "10.1.1.1", "100.64.0.1", "127.9.9.9", "169.254.1.1", "172.16.0.1", "172.31.255.255", "192.0.0.1", "192.0.2.1", "192.88.99.1", "192.168.1.1", "198.18.0.1", "198.19.0.1",
+        "198.51.100.1", "203.0.113.1", "224.0.0.1", "240.0.0.1", "255.255.255.255", "::", "::1", "::ffff:10.0.0.1", "::7f00:1", "::ffff:0:1.2.3.4", "100::1", "fc00::1", "fdff::1", "fe80::1", "fec0::1", "ff02::1",
+        "64:ff9b::1", "64:ff9b:1::1", "2001::1", "2001:2::1", "2001:db8::1", "2002::1", "nonsense",
+    ] { assert is_private_address(ip) }
+}
+
+test "checksum files" {
+    let (a, b) = ("a".repeat(64), "b".repeat(64))
+    assert checksum_in("${a}  f.zip\n", "f.zip")? == a && checksum_in("${std.text.upper(a)}", "f.zip")? == a
+    assert checksum_in("# x\n\n${b}  other.zip\n${a} *dist/f.zip\n", "f.zip")? == a
+    assert why(try checksum_in("${b}  other.zip", "f.zip")).contains("names other.zip, expected f.zip")
+    assert why(try checksum_in("nonsense", "f.zip")).contains("Invalid SHA-256") && why(try checksum_in("", "f.zip")).contains("No valid SHA-256")
+}
+
+test "progress for the desktop app" {
+    assert Progress.of(.Waiting, "v").line() == r#"{"type":"server_startup_progress","component":"cowork-runtime","progress":{"phase":"waiting","version":"v","transferredBytes":null,"totalBytes":null,"percent":null}}"#
+    assert Progress.of(.Ready, "v").percent == .Some(100)
+    assert Progress.downloaded("v", 5, .Some(20), false).percent == .Some(25) && Progress.downloaded("v", 5, .None, false).percent == .None
+    assert Progress.downloaded("v", 5, .Some(20), true) == Progress { phase: .Downloading, version: "v", transferred_bytes: .Some(5), total_bytes: .Some(5), percent: .Some(100) }
+}
+
+priv fn runtime() -> Runtime {
+    Runtime { version: "2026-01-02", asset: "linux-x86", dir: "/rt", bin: "/rt/bin", node: "/rt/node/node", python: "/rt/py/python3", node_modules: "/rt/node_modules", node_resolver: "/rt/a b.mjs", packs: ["core", "python-wheels"], uv: .Some("/rt/bin/uv") }
+}
+
+priv fn env_of(pairs: [(str, str)], os: std.os.Os) -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from_in(if os is .Windows { .AsciiFold } else { .Exact }, pairs)? }
+
+test "the runtime comes first" {
+    let o = ShellEnv { base: env_of([("PATH", "/usr/bin:/rt/bin:/x"), ("NODE_OPTIONS", "--max-old-space-size=9"), ("NODE_PATH", "/n"), ("SECRET_THING", "1"), ("COWORK_DESKTOP_PARENT_MANAGED", "1")], .Linux)?, runtime: .Some(runtime()), is_sandboxed: false, scratch: "/tmp", cowork_home: .Some("/home/a/.cowork") }
+    let env = o.build(.Linux)
+    assert env.get("PATH") == .Some("/rt/bin:/rt/node:/rt/py:/usr/bin:/x")
+    assert env.get("NODE_PATH") == .Some("/rt/node_modules:/rt/node_modules/.pnpm/node_modules:/n")
+    assert env.get("NODE_OPTIONS") == .Some("--import=file:///rt/a%20b.mjs --max-old-space-size=9")
+    assert env.get("COWORK_RUNTIME_PACKS") == .Some("core,python-wheels") && env.get("COWORK_RUNTIME_UV") == .Some("/rt/bin/uv") && env.get("COWORK_RUNTIME_GIT") == .None
+    assert env.get("UV_CACHE_DIR") == .Some("/home/a/.cowork/cache/uv") && env.get("UV_PYTHON") == .Some("/rt/py/python3") && env.get("UV_PYTHON_DOWNLOADS") == .Some("never")
+    assert env.get("SECRET_THING") == .Some("1") && env.get("COWORK_DESKTOP_PARENT_MANAGED") == .None
+    // Once more changes nothing.
+    let again = ShellEnv { base: env.clone(), runtime: .Some(runtime()), is_sandboxed: false, scratch: "/tmp", cowork_home: .Some("/home/a/.cowork") }.build(.Linux)
+    assert redact_env(again) == redact_env(env)
+}
+
+test "a sandbox gets no secrets" {
+    let extra: Vec<(str, str)> = [("OPENAI_API_KEY", "k"), ("GH_TOKEN", "t"), ("KUBECONFIG", "c"), ("FINE", "1"), ("MAX_TOKENIZER", "2"), ("TOKEN_A", "3"), ("PATH", "/own")]
+    let o = ShellEnv { base: env_of([("USER", "a b/c"), ("AWS_SECRET_ACCESS_KEY", "s"), ("PATH", "/bin")], .Linux)?, runtime: .None, extra, is_sandboxed: true, scratch: "/tmp", cowork_home: .Some("/home/a/.cowork") }
+    let env = o.build(.Linux)
+    for gone in ["OPENAI_API_KEY", "GH_TOKEN", "KUBECONFIG", "TOKEN_A", "AWS_SECRET_ACCESS_KEY"] { assert env.get(gone) == .None }
+    assert env.get("FINE") == .Some("1") && env.get("MAX_TOKENIZER") == .Some("2") && env.get("PATH") == .Some("/own")
+    assert env.get("UV_CACHE_DIR") == .Some("/tmp/cowork-uv-cache-a_b_c")
+    assert o.extra_again() == [("FINE", "1"), ("MAX_TOKENIZER", "2")]
+}
+
+test "a Python environment comes before the runtime's Python" {
+    let python = PythonEnv { dir: "/v", bin: "/v/bin", python: "/v/bin/python3", cache: "/c", is_offline: true, wheelhouse: .Some("/w") }
+    let env = ShellEnv { base: env_of([], .Linux)?, runtime: .Some(runtime()), python: .Some(python.clone()), is_sandboxed: false, scratch: "/tmp" }.build(.Linux)
+    assert env.get("PATH") == .Some("/v/bin:/rt/bin:/rt/node:/rt/py:/usr/bin:/bin") && env.get("UV_PYTHON") == .Some("/v/bin/python3") && env.get("VIRTUAL_ENV") == .Some("/v")
+    assert env.get("UV_OFFLINE") == .Some("1") && env.get("UV_FIND_LINKS") == .Some("/w") && env.get("UV_CACHE_DIR") == .Some("/c")
+    assert std.text.join(uv_make_args(python, "/py", .MacOs), " ") == "venv --no-project --python /py --cache-dir /c --link-mode clone /v"
+    assert std.text.join(uv_install_args(python, ["-r/etc/passwd"], .Linux), " ") == "pip install --python /v/bin/python3 --cache-dir /c --link-mode copy --offline --no-index --find-links /w -- -r/etc/passwd"
+    let own = uv_env(env_of([("PIP_INDEX_URL", "x"), ("PATH", "/evil")], .Linux)?, python, .Linux)
+    assert own.get("PIP_INDEX_URL") == .None && own.get("PATH") == .Some("/usr/bin:/bin") && own.get("UV_NO_INDEX") == .Some("1")
+}
+
+test "PATH on Windows" {
+    let raw = "C:\\Windows;\"C:\\odd;dir\\bin\";;C:\\Tools"
+    assert split_paths(raw, .Windows) == ["C:\\Windows", "C:\\odd;dir\\bin", "C:\\Tools"]
+    assert join_paths(split_paths(raw, .Windows), .Windows) == "C:\\Windows;\"C:\\odd;dir\\bin\";C:\\Tools"
+    assert split_paths("/a::/b", .Linux) == ["/a", "/b"]
+    let r = Runtime { version: "v", asset: "win-x86", dir: "C:\\rt", bin: "C:\\rt\\bin", node: "C:\\rt\\node\\node.exe", python: "C:\\rt\\py\\python.exe", node_modules: "C:\\rt\\nm", node_resolver: "C:\\rt\\r.mjs" }
+    let env = ShellEnv { base: env_of([("Path", "c:\\RT\\bin;C:\\x")], .Windows)?, runtime: .Some(r), is_sandboxed: true, scratch: "C:\\t" }.build(.Windows)
+    assert env.get("PATH") == .Some("C:\\rt\\bin;C:\\rt\\node;C:\\rt\\py;C:\\rt\\py\\Scripts;C:\\x")
+    assert env.get("NODE_OPTIONS") == .Some("--import=file:///C:/rt/r.mjs")
+}
+
+test "shells" {
+    let plan = shell_plan("echo \"$$HOME\"", .Linux)
+    assert plan.programs[0] == "/bin/bash" && plan.args == ["-c", "echo \"$$HOME\""] && plan.script.is_none()
+    let short = shell_plan("Write-Output 'é'", .Windows)
+    assert short.programs == ["pwsh", "powershell.exe"] && short.args[4] == "-EncodedCommand"
+    let bytes = std.enc.base64_decode_vec(short.args[5], .Standard)?
+    let units: Vec<u16> = [bytes[2 * i].to_u16() | (bytes[2 * i + 1].to_u16() << 8) for i in 0..bytes.len() / 2]
+    let script = std.utf16.utf16_to_utf8_strict(units)?
+    assert script.contains("\nWrite-Output 'é'\nif ((Test-Path") && script.starts_with("try { [Console]::OutputEncoding")
+    let long = shell_plan("x".repeat(20_000), .Windows)
+    assert long.args[long.args.len() - 1] == "-File" && (long.script ?? "").starts_with("\u{feff}try")
+    assert program_names("pwsh", "", .Windows) == ["pwsh", "pwsh.com", "pwsh.exe", "pwsh.bat", "pwsh.cmd"] && program_names("sh", ".EXE", .Linux) == ["sh"]
+    assert is_batch_file("C:\\a\\pwsh.CMD") && !is_batch_file("pwsh.exe")
+}
+
+test "secrets in text" {
+    for (pattern, _) in SECRETS { assert (try regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })).is_ok() }
+    let cases: [(str, str); 9] = [
+        ("a -----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY----- b", "a [REDACTED_PRIVATE_KEY] b"),
+        ("git clone https://me:hunter2@host/x", "git clone https://me:[REDACTED]@host/x"),
+        ("authorization: Bearer abc, x", "authorization: Bearer [REDACTED], x"),
+        ("key sk-${"a1".repeat(12)}.", "key [REDACTED]."),
+        ("ghp_abcdefghijklmnopqrstuvwxyz and AKIAABCDEFGHIJKLMNOP", "[REDACTED] and [REDACTED]"),
+        ("OPENAI_API_KEY=abc FOO=1 my_token = x&b", "OPENAI_API_KEY=[REDACTED] FOO=1 my_token = [REDACTED]&b"),
+        ("nothing here: sk-short", "nothing here: sk-short"), ("é PASSWORD=ü é", "é PASSWORD=[REDACTED] é"), ("", ""),
+    ]
+    for (text, expected) in cases { assert redact_secrets(text) == expected }
+    assert redact_env(env_of([("Z", "1"), ("MY_AUTH", "x"), ("A", "https://u:p@h/")], .Linux)?) == [("A", "https://u:[REDACTED]@h/"), ("MY_AUTH", "[REDACTED]"), ("Z", "1")]
+}

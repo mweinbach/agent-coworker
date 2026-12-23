@@ -36,6 +36,7 @@ pub fn main() -> u8 {
                 }
                 if specs is .Some(all) { check_providers(all) }
                 check_agent_runtimes()
+                check_runtimes(env)
             }
         }
     }
@@ -227,6 +228,22 @@ priv fn check_models(specs: config_core.ProviderSpecs, catalog: config_core.Mode
     let _ = from.keep_notes(.Google, "m", from.notes(.Google, "m"))
     let _ = providers.saved_models(from, Set.new(), mut aws)
     aws.wipe()
+}
+
+priv fn check_runtimes(env: std.sys.EnvMap) needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks } {
+    let setup = runtimes.Setup.of_host("/nowhere", env)
+    let made: Option<runtime_core.Runtime> = .None
+    provide { model_http.SystemTls, model_http.KeptConnections, runtimes.NoProgress } {
+        reached(try runtimes.install(runtimes.Install { archives: [runtimes.Archive { file: "a.zip" }] }, setup))
+        if (try runtimes.ready(setup)) is .Ok(r) {
+            made = .Some(r.runtime.clone())
+            r.release()
+        }
+    }
+    let shell_env = runtime_core.ShellEnv { base: env.clone(), runtime: made, is_sandboxed: true, scratch: "/nowhere" }
+    if (try runtimes.Shell.of("a", shell_env.build(.Windows), "/nowhere")) is .Ok(shell) { shell.close() }
+    let wish = runtimes.PythonWish { home: "/nowhere", uv: .None, base: "python", timeout_ns: 1, env: env.clone(), scratch: "/nowhere" }
+    if (try runtimes.make_python(wish)) is .Ok(python) { runtimes.remove_python(python) }
 }
 
 priv fn check_agent_runtimes() needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks } {

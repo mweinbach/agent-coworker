@@ -77,7 +77,7 @@ priv fn asked_path(fd: std.os.Fd) -> str needs { std.sys.Net } {
 /// For the computer that the tests run on, with `home` as `~/.cowork`.
 fn setup_in(home: str) -> Setup needs { std.sys.Env, std.sys.Fs } fails { inference.CallError } {
     let s = Setup.of_host(home, std.sys.EnvMap.empty())?
-    s.limits = Limits { headers_ms: 5_000, idle_ms: 5_000, total_ms: 20_000, most_bytes: 1_000_000 }
+    s.limits = model_http.DownloadLimits { headers_ms: 5_000, idle_ms: 5_000, total_ms: 20_000, most_bytes: 1_000_000 }
     s
 }
 

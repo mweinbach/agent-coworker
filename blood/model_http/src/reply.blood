@@ -31,7 +31,7 @@ pub struct Fetched {
     pub body: Vec<u8>,
 }
 
-priv const MOST_REDIRECTS: u64 = 10
+const MOST_REDIRECTS: u64 = 10
 
 /// The most we read of the body of an error.
 priv const MOST_ERROR_BYTES: u64 = 64 * 1024

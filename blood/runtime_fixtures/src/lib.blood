@@ -1,0 +1,220 @@
+/// `runtime_fixtures`: runtimes for tests. [[files]] is one that works, [[signed_zip]] and [[signed_pack]] put files in archives,
+/// and [[zip]] writes any ZIP file.
+namespace runtime_fixtures
+
+pub const KEY_ID: str = "test-key"
+pub const VERSION: str = "2026-01-02"
+
+priv const SEED: [u8; 32] = [7; 32]
+
+/// In hex.
+pub fn public_key() -> str { std.enc.hex_str(std.crypto.ed25519_public(SEED)) }
+
+@derive(Eq)
+pub struct Made {
+    pub path: str,
+    /// For a link, where it leads.
+    pub text: str = "",
+    pub is_executable: bool = false,
+    pub is_link: bool = false,
+}
+
+pub fn file(path: str, text: str) -> Made { Made { path: path.clone(), text: text.clone() } }
+
+/// `body` is the rest of a shell script.
+pub fn program(path: str, body: str) -> Made { Made { path: path.clone(), text: "#!/bin/sh\n${body}\n", is_executable: true } }
+
+pub fn link(path: str, target: str) -> Made { Made { path: path.clone(), text: target.clone(), is_link: true } }
+
+/// Where the programs of [[files]] are.
+pub fn paths() -> Vec<(str, str)> {
+    [
+        ("bin", "dependencies/bin"), ("node", "dependencies/node/bin/node"), ("python", "dependencies/python/bin/python3"), ("nodeModules", "node_modules"),
+        ("nodeResolver", "cowork/node-resolver/register.mjs"),
+    ]
+}
+
+/// A runtime whose Node and Python say what the real ones do when they are tried out.
+pub fn files() -> Vec<Made> {
+    [
+        program("dependencies/node/bin/node", "case \"$1\" in --version) echo v22.0.0;; *) echo ok;; esac"),
+        program("dependencies/python/bin/python3.12", "case \"$1\" in --version) echo Python 3.12.0;; *) echo ok;; esac"),
+        link("dependencies/python/bin/python3", "python3.12"), program("dependencies/bin/pdfinfo", "echo pdfinfo"), file("node_modules/a/index.js", "1"),
+        file("cowork/node-resolver/register.mjs", "// nothing"),
+    ]
+}
+
+/// The JSON text of a list of `files`.
+pub fn list_of(files: [Made], version: str, asset: str, pack: Option<str>) -> str {
+    let entries: Vec<std.json.Value> = []
+    for f in files {
+        entries.push(loose.object([
+            ("path", loose.text(f.path)), ("kind", loose.text(if f.is_link { "symlink" } else { "file" })), ("size", number(f.text.len())),
+            ("sha256", loose.text(std.enc.hex_str(sha256(f.text)))), ("blake3", loose.text(std.enc.hex_str(std.hash.blake3(f.text)))),
+        ]))
+    }
+    let all: Vec<(str, std.json.Value)> = [
+        ("schemaVersion", number(2)), ("algorithm", loose.text("Ed25519")), ("keyId", loose.text(KEY_ID)), ("runtimeVersion", loose.text(version)),
+        ("asset", loose.text(asset)), ("files", loose.list(entries)),
+    ]
+    if pack is .Some(id) { all.push(("packId", loose.text(id))) }
+    loose.object(all).encode()
+}
+
+/// The `.sig` file for `text`.
+pub fn signature_of(text: str) -> str {
+    let signature = std.enc.base64_str(std.crypto.ed25519_sign_bytes(SEED, text), .Standard)
+    loose.object([("schemaVersion", number(1)), ("algorithm", loose.text("Ed25519")), ("keyId", loose.text(KEY_ID)), ("signature", loose.text(signature))]).encode()
+}
+
+pub fn manifest_of(files: [Made], version: str, asset: str) -> str {
+    let links: Vec<std.json.Value> = [loose.text(f.path) for f in files if f.is_link]
+    loose.object([
+        ("schemaVersion", number(2)), ("version", loose.text(version)), ("asset", loose.text(asset)), ("createdAt", loose.text("2026-01-02T00:00:00.000Z")),
+        ("paths", texts(paths())), ("trustedSymlinks", loose.list(links)),
+    ]).encode()
+}
+
+/// `files` with a `runtime.json`, the list and its signature.
+pub fn signed(files: [Made], version: str, asset: str) -> Vec<Made> {
+    let all = files.to_vec()
+    all.push(file("runtime.json", manifest_of(files, version, asset)))
+    let list = list_of(all, version, asset, .None)
+    all.push(file("runtime-integrity.sig", signature_of(list)))
+    all.push(file("runtime-integrity.json", list))
+    all
+}
+
+pub fn signed_zip(files: [Made], version: str, asset: str) -> Vec<u8> { zip(signed(files, version, asset)) }
+
+/// `files` with a `pack.json`, the list and its signature.
+pub fn signed_pack_files(id: str, files: [Made], version: str, asset: str, provided: [(str, str)]) -> Vec<Made> {
+    let links: Vec<std.json.Value> = [loose.text(f.path) for f in files if f.is_link]
+    let manifest = loose.object([
+        ("schemaVersion", number(2)), ("packId", loose.text(id)), ("version", loose.text(version)), ("asset", loose.text(asset)),
+        ("createdAt", loose.text("2026-01-02T00:00:00.000Z")), ("components", texts([(id.clone(), version.clone())])), ("providedPaths", texts(provided)),
+        ("trustedSymlinks", loose.list(links)),
+    ]).encode()
+    let all = files.to_vec()
+    all.push(file("pack.json", manifest))
+    let list = list_of(all, version, asset, .Some(id.clone()))
+    all.push(file("pack-integrity.json", list))
+    all.push(file("pack-integrity.sig", signature_of(list)))
+    all
+}
+
+pub fn signed_pack(id: str, files: [Made], version: str, asset: str, provided: [(str, str)]) -> Vec<u8> fails { tar.Error } {
+    tar_zst(signed_pack_files(id, files, version, asset, provided))?
+}
+
+pub fn tar_zst(files: [Made]) -> Vec<u8> fails { tar.Error } {
+    let headers: Vec<(tar.Header, str)> = []
+    for f in files {
+        let h = if f.is_link { tar.Header.symlink(f.path, f.text) } else { tar.Header.file(f.path, f.text.len()) }
+        if f.is_executable { h.mode = 0o755 }
+        headers.push((h, if f.is_link { "" } else { f.text.clone() }))
+    }
+    tar_zst_of(headers)?
+}
+
+/// Also with entries that no honest archive has.
+pub fn tar_zst_of(entries: [(tar.Header, str)]) -> Vec<u8> fails { tar.Error } {
+    let out: Vec<u8> = []
+    let w = tar.Writer.with_options(tar.Options.raw())
+    for (h, text) in entries { w.write_entry(h, text, mut out)? }
+    w.finish(mut out)?
+    std.compress.zstd.compress(out)
+}
+
+/// A ZIP file as the release scripts make it.
+pub fn zip(files: [Made]) -> Vec<u8> {
+    let all: Vec<ZipPart> = []
+    for f in files { all.push(ZipPart { name: f.path.clone(), bytes: f.text.clone(), mode: if f.is_link { 0o120777 } else if f.is_executable { 0o100755 } else { 0o100644 } }) }
+    zip_of(all, false)
+}
+
+pub struct ZipPart {
+    pub name: str,
+    pub bytes: str,
+    pub mode: u64 = 0o100644,
+    pub flags: u64 = 0x800,
+    pub is_stored: bool = false,
+    /// What stands in front of the bytes, if it isn't `name`.
+    pub other_name: Option<str> = .None,
+    pub crc: Option<u32> = .None,
+    /// The size in both places, if it isn't the real one.
+    pub size: Option<u64> = .None,
+}
+
+/// With `is_large`, all sizes and places are written like those that need more than 32 bits.
+pub fn zip_of(parts: [ZipPart], is_large: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let table = std.bytes.Bytes.new()
+    for p in parts {
+        let at = out.len()
+        let packed: Vec<u8> = if p.is_stored { std.bytes.of_str(p.bytes) } else { std.compress.deflate.deflate(p.bytes) }
+        let (crc, size) = (p.crc ?? std.hash.crc32(p.bytes), p.size ?? p.bytes.len())
+        let front = p.other_name.clone() ?? p.name.clone()
+        out.push_u32_le(0x04034b50)
+        put_common(mut out, p, crc, packed.len(), size, front.len(), 0, false)
+        out.push_str(front)
+        out.push_bytes(packed)
+        table.push_u32_le(0x02014b50)
+        // Made by a Unix system.
+        table.push_u16_le(0x0314)
+        put_common(mut table, p, crc, packed.len(), size, p.name.len(), if is_large { 28 } else { 0 }, is_large)
+        // No comment, the first disk and no hints.
+        for _ in 0..3 { table.push_u16_le(0) }
+        table.push_u32_le((p.mode << 16).to_u32())
+        table.push_u32_le(if is_large { 0xffff_ffff } else { at.to_u32() })
+        table.push_str(p.name)
+        if is_large {
+            table.push_u16_le(1)
+            table.push_u16_le(24)
+            for n in [size, packed.len(), at] { table.push_u64_le(n) }
+        }
+    }
+    let at = out.len()
+    out.push_bytes(table)
+    let end = out.len()
+    if is_large {
+        out.push_u32_le(0x06064b50)
+        out.push_u64_le(44)
+        for _ in 0..2 { out.push_u16_le(45) }
+        for _ in 0..2 { out.push_u32_le(0) }
+        for n in [parts.len(), parts.len(), table.len(), at] { out.push_u64_le(n) }
+        out.push_u32_le(0x07064b50)
+        out.push_u32_le(0)
+        out.push_u64_le(end)
+        out.push_u32_le(1)
+    }
+    out.push_u32_le(0x06054b50)
+    for _ in 0..2 { out.push_u16_le(0) }
+    for _ in 0..2 { out.push_u16_le(if is_large { 0xffff } else { parts.len().to_u16() }) }
+    out.push_u32_le(if is_large { 0xffff_ffff } else { table.len().to_u32() })
+    out.push_u32_le(if is_large { 0xffff_ffff } else { at.to_u32() })
+    out.push_u16_le(0)
+    out.into_vec()
+}
+
+/// The fields that both places have, from the version to the length of what is extra.
+priv fn put_common(mut out: std.bytes.Bytes, p: ZipPart, crc: u32, packed: u64, size: u64, name: u64, extra: u16, hide: bool) {
+    for n in [20u64, p.flags, if p.is_stored { 0 } else { 8 }, 0, 0x21] { out.push_u16_le(n.to_u16()) }
+    out.push_u32_le(crc)
+    for n in [packed, size] { out.push_u32_le(if hide { 0xffff_ffff } else { n.to_u32() }) }
+    out.push_u16_le(name.to_u16())
+    out.push_u16_le(extra)
+}
+
+pub fn sha256(bytes: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(bytes)
+    h.finish()
+}
+
+priv fn number(n: u64) -> std.json.Value { std.json.Value.parse("$n") catch { std.json.Bad { .. } => std.json.Value.Null } }
+
+priv fn texts(members: [(str, str)]) -> std.json.Value {
+    let all: Vec<(str, std.json.Value)> = [(k.clone(), loose.text(v)) for (k, v) in members]
+    loose.object(all)
+}

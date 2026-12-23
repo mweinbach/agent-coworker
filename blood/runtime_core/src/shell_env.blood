@@ -1,0 +1,165 @@
+/// The environment of the shell and of the programs it starts.
+namespace runtime_core
+
+/// A runtime that was checked and can be used. The paths are absolute.
+@derive(Eq)
+pub struct Runtime {
+    pub version: str,
+    pub asset: str,
+    pub dir: str,
+    pub packs: Vec<str> = [],
+    pub bin: str,
+    pub node: str,
+    pub python: str,
+    pub git: Option<str> = .None,
+    pub node_modules: str,
+    pub node_resolver: str,
+    pub uv: Option<str> = .None,
+    /// Python packages that uv can install without a network.
+    pub wheelhouse: Option<str> = .None,
+}
+
+pub struct ShellEnv {
+    /// The server's own.
+    pub base: std.sys.EnvMap,
+    pub runtime: Option<Runtime> = .None,
+    /// A Python environment that goes before the runtime's Python.
+    pub python: Option<PythonEnv> = .None,
+    /// Goes on top of `base`.
+    pub extra: Vec<(str, str)> = [],
+    /// The command runs in a sandbox, so it gets no secrets, and a cache it can write to.
+    pub is_sandboxed: bool,
+    /// Such as `~/.cowork`.
+    pub cowork_home: Option<str> = .None,
+    /// A folder for temporary files that a sandbox lets commands write to.
+    pub scratch: str,
+}
+
+pub fn ShellEnv.build(o: ShellEnv, os: std.os.Os) -> std.sys.EnvMap {
+    let env = if o.is_sandboxed { sandbox_core.minimal_env(o.base, os) } else { o.base.clone() }
+    for (name, value) in o.extra {
+        if !std.text.eq_ignore_ascii_case(name, sandbox_core.PARENT_MANAGED) && !(o.is_sandboxed && is_secret_name(name)) { env = with(env, name, value) }
+    }
+    let first: Vec<str> = []
+    if o.python is .Some(p) { first.push(p.bin.clone()) }
+    if o.runtime is .Some(r) {
+        first.push(r.bin.clone())
+        first.push(folder_of(r.node, os))
+        first.push(folder_of(r.python, os))
+        if os is .Windows { first.push(join(folder_of(r.python, os), "Scripts", os)) }
+        if r.git is .Some(git) { first.push(folder_of(git, os)) }
+    }
+    if !first.is_empty() {
+        let standard: str = if os is .Windows { "" } else { "/usr/bin:/bin" }
+        env = with(env, "PATH", paths_before(first, env.get("PATH") ?? standard, os))
+    }
+    if o.runtime is .Some(r) { env = with_runtime(env, r, os) }
+    let cache: Option<str> = if o.python is .Some(p) { .Some(p.cache.clone()) } else if o.cowork_home is .Some(home) { .Some(uv_cache(home, os)) } else { .None }
+    // A command in a sandbox can't write to Cowork's own.
+    if cache is .Some(dir) { env = with(env, "UV_CACHE_DIR", if o.is_sandboxed { join(o.scratch, "cowork-uv-cache-${user_in(o.base)}", os) } else { dir }) }
+    for (name, value) in NO_OTHER_PYTHON { env = with(env, name, value) }
+    if o.python is .Some(p) {
+        env = with(env, "UV_PYTHON", p.python)
+        env = with(env, "VIRTUAL_ENV", p.dir)
+        if p.is_offline { for (name, value) in OFFLINE { env = with(env, name, value) } }
+        if p.wheelhouse is .Some(dir) { env = with(env, "UV_FIND_LINKS", dir) }
+    } else if o.runtime is .Some(r) { env = with(env, "UV_PYTHON", r.python) }
+    env.unset(sandbox_core.PARENT_MANAGED)
+}
+
+/// What of `extra` to give to `sandbox.run` once more as `extra_env`, which lets only some names of an environment through.
+pub fn ShellEnv.extra_again(o: ShellEnv) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (name, value) in o.extra {
+        let is_built = false
+        for n in ["PATH", "NODE_PATH", "NODE_OPTIONS", sandbox_core.PARENT_MANAGED] { is_built = is_built || std.text.eq_ignore_ascii_case(name, n) }
+        if !is_built && !(o.is_sandboxed && is_secret_name(name)) { out.push((name.clone(), value.clone())) }
+    }
+    out
+}
+
+priv fn with_runtime(ours: std.sys.EnvMap, r: Runtime, os: std.os.Os) -> std.sys.EnvMap {
+    let env = ours.clone()
+    env = with(env, "NODE_PATH", paths_before([r.node_modules.clone(), join(join(r.node_modules, ".pnpm", os), "node_modules", os)], env.get("NODE_PATH") ?? "", os))
+    let import = "--import=${file_url(r.node_resolver)}"
+    let options = (env.get("NODE_OPTIONS") ?? "").trim()
+    if !std.text.split_whitespace(options).contains(import) { options = if options == "" { import } else { "${import} ${options}" } }
+    env = with(env, "NODE_OPTIONS", options)
+    for (name, value) in [
+        ("DIR", r.dir.clone()), ("VERSION", r.version.clone()), ("ASSET", r.asset.clone()), ("BIN", r.bin.clone()), ("NODE", r.node.clone()),
+        ("PYTHON", r.python.clone()), ("NODE_MODULES", r.node_modules.clone()), ("NODE_RESOLVER", r.node_resolver.clone()),
+        ("PACKS", std.text.join(r.packs, ",")), ("GIT", r.git.clone() ?? ""), ("UV", r.uv.clone() ?? ""), ("WHEELHOUSE", r.wheelhouse.clone() ?? ""),
+    ] { if value != "" { env = with(env, "COWORK_RUNTIME_${name}", value) } }
+    env
+}
+
+/// `env` with one more variable. One that can't exist is left out.
+pub fn with(env: std.sys.EnvMap, name: str, value: str) -> std.sys.EnvMap { env.clone().set(name, value) catch { std.Malformed { .. } => env.clone() } }
+
+/// Splits a value like `PATH`. On Windows a folder can have a `;` if it's in quotes.
+pub fn split_paths(value: str, os: std.os.Os) -> Vec<str> { std.path.split_paths_in(flavor(os), value) }
+
+pub fn join_paths(dirs: [str], os: std.os.Os) -> str {
+    let all: Vec<str> = [if os is .Windows && d.contains(";") { "\"${d}\"" } else { d.clone() } for d in dirs]
+    std.text.join(all, if os is .Windows { ";" } else { ":" })
+}
+
+/// `first` and then what is in `value`, each folder once.
+priv fn paths_before(first: Vec<str>, value: str, os: std.os.Os) -> str {
+    let all: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for list in [first.clone(), split_paths(value, os)] {
+        for raw in list {
+            let dir = raw.trim()
+            if dir != "" && seen.insert(if os is .Windows { std.text.ascii_lower_str(dir) } else { dir.clone() }) { all.push(dir) }
+        }
+    }
+    join_paths(all, os)
+}
+
+fn flavor(os: std.os.Os) -> std.path.PathFlavor { if os is .Windows { .Windows } else { .Posix } }
+
+pub fn join(dir: str, name: str, os: std.os.Os) -> str { std.path.join_in(flavor(os), dir, name) }
+
+fn folder_of(path: str, os: std.os.Os) -> str { std.path.parent_in(flavor(os), path) catch { NotFound => path.clone() } }
+
+fn file_url(path: str) -> str {
+    let out = "file://"
+    let plain = path.replace("\\", "/")
+    if !plain.starts_with("/") { out.push("/") }
+    let bytes: [u8] = if std.path.has_win_prefix(path) { plain } else { path }
+    for b in bytes {
+        if std.text.is_ascii_alnum(b) || (b is '/' | ':' | '-' | '_' | '.' | '~' | '@' | '+' | ',' | '=' | '(' | ')' | '!' | '$' | '&' | '\'' | '*' | ';') { out.push_byte(b & 0x7f) } else { std.enc.push_percent_bytes(mut out, [b], .Component) }
+    }
+    out
+}
+
+/// For the name of a folder.
+priv fn user_in(env: std.sys.EnvMap) -> str {
+    let user = "user"
+    for name in ["LOGNAME", "USERNAME", "USER"] { if (env.get(name) ?? "").trim() != "" { user = (env.get(name) ?? "").trim() } }
+    let out = ""
+    for c in user.chars() { if c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_') { out.push_byte(c.to_u8()) } else { out.push("_") } }
+    out
+}
+
+/// Names that point to logins.
+priv const LOGINS: [str; 10] = [
+    "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_WEB_IDENTITY_TOKEN_FILE", "GOOGLE_APPLICATION_CREDENTIALS",
+    "KUBECONFIG", "NETRC", "SSH_AUTH_SOCK", "GPG_AGENT_INFO",
+]
+
+priv const SECRET_WORDS: [str; 14] = [
+    "API_KEY", "APIKEY", "SECRET", "PASSWORD", "PASSWD", "PASSPHRASE", "CREDENTIAL", "PRIVATE_KEY", "ACCESS_KEY", "SIGNING_KEY", "AUTHORIZATION", "BEARER",
+    "COOKIE", "JWT",
+]
+
+/// Whether a variable may hold a secret, going by its name.
+fn is_secret_name(name: str) -> bool {
+    let upper = std.text.upper(name)
+    if config_core.one_of(upper, LOGINS) { return true }
+    for word in SECRET_WORDS { if upper.contains(word) { return true } }
+    // `MAX_TOKENIZER_SIZE` isn't one.
+    for part in upper.split("_") { if part == "TOKEN" { return true } }
+    upper.ends_with("_TOKENS")
+}

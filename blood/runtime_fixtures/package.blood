@@ -1,0 +1,13 @@
+/// `runtime_fixtures`: small made-up runtimes in archives, for tests. Their programs are shell scripts, and the key that signs
+/// them is no secret.
+///
+/// Only `test_deps` should name it.
+Package {
+    name: "runtime_fixtures"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "loose" }
+        Dep { name: "tar" }
+    ]
+}

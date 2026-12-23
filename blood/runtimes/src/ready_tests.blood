@@ -1,0 +1,161 @@
+namespace runtimes
+
+/// Which runtime there is, whether it has a lease, and the warning. Or why there is none.
+priv fn found(setup: Setup) -> str
+    needs {
+        model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process,
+        std.tasks.Tasks, ProgressOutput
+    } {
+    let r = ready(setup) catch { e => return "${std.text.show(e.kind)}: ${e.message}" }
+    let is_kept = r.lease.is_some()
+    let out = "${r.runtime.version}${if is_kept { " leased" } else { "" }}${if r.warning is .Some(w) { ", ${w}" } else { "" }}"
+    r.release()
+    out
+}
+
+/// What the server for downloads has: a runtime of `version`, with `sum` or its real checksum.
+priv fn release_of(version: str, sum: str, setup: Setup) -> Vec<Page> fails { runtime_core.Refused } {
+    let asset = setup.host.asset()?
+    let path = "/mweinbach/cowork-runtime/releases/download/runtime-${version}/${runtime_core.archive_name(asset)}"
+    let zip = runtime_fixtures.signed_zip(runtime_fixtures.files(), version, asset)
+    let hex = if sum == "" { std.enc.hex_str(runtime_fixtures.sha256(zip)) } else { sum.clone() }
+    [Page { path: path.clone(), body: zip }, Page { path: "${path}.sha256", body: std.bytes.of_str("${hex}  ${runtime_core.archive_name(asset)}\n") }]
+}
+
+priv fn with_var(setup: Setup, name: str, value: str) -> Setup {
+    let s = setup.clone()
+    s.env = runtime_core.with(s.env, name, value)
+    s
+}
+
+test "settings for a runtime that is already there" {
+    if no_scripts() { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, NoProgress } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let t = std.r#test.TempDir.with_prefix("runtimes")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let setup = setup_in(config.canonicalize(t.path()), [])?
+            defer clear(setup)
+            let none = "ErrorKind.NetworkDisabled: Cowork runtime is not installed locally and network downloads are disabled (COWORK_RUNTIME_ALLOW_NETWORK=0): No verified runtime found under ${setup.root()}"
+            assert found(setup) == none
+            assert found(with_var(with_var(setup, "COWORK_DESKTOP_BUNDLE", "1"), "COWORK_RUNTIME_ALLOW_NETWORK", "off")) == none
+            assert found(with_var(setup, "COWORK_DISABLE_RUNTIME", "yes")) == "ErrorKind.Disabled: Cowork runtime is disabled via COWORK_DISABLE_RUNTIME=1"
+            assert found(with_var(setup, "COWORK_RUNTIME_VERSION", "../x")).starts_with("ErrorKind.Failed: ")
+            let a = zip_in(t.path(), runtime_fixtures.files(), "2026-01-02", setup)?
+            let given = with_var(setup, "COWORK_RUNTIME_ARCHIVE_PATH", a.file)
+            assert found(given) == "ErrorKind.Failed: COWORK_RUNTIME_ARCHIVE_PATH (${a.file}) requires COWORK_RUNTIME_ARCHIVE_SHA256 or sibling .sha256 checksum file"
+            let sum = std.enc.hex_str(runtime_fixtures.sha256(std.sys.Fs.read(a.file)?))
+            config.write_text_atomic("${a.file}.sha256", "${sum} *2026-01-02.zip\n", .None)?
+            assert found(given) == "2026-01-02 leased"
+            assert found(with_var(given, "COWORK_RUNTIME_ARCHIVE_SHA256", "ab")).starts_with("2026-01-02 leased, Using Cowork runtime 2026-01-02 instead of ")
+            assert found(with_var(with_var(given, "COWORK_RUNTIME_ARCHIVE_SHA256", "ab"), "COWORK_RUNTIME_FORCE", "1")).contains("Archive SHA-256 mismatch")
+            // Not the version of this Cowork, but the only one.
+            assert found(setup).starts_with("2026-01-02 leased, Using Cowork runtime 2026-01-02 instead of ${runtime_core.DEFAULT_VERSION}: Cowork runtime is not installed")
+            assert found(with_var(with_var(setup, "COWORK_RUNTIME_VERSION", "2026-01-02"), "COWORK_RUNTIME_FULL_VERIFY", "1")) == "2026-01-02 leased"
+            assert found(with_var(setup, "COWORK_RUNTIME_VERSION", "2026-01-03")) == none
+            // `current.json` names a runtime that is gone.
+            let pointer = config.join(setup.root(), "current.json")
+            config.write_text_atomic(pointer, text_of(pointer).replace("2026-01-02\"", "2026-01-09\""), .None)?
+            assert found(with_var(setup, "COWORK_RUNTIME_VERSION", "2026-01-02")) == "2026-01-02 leased"
+            assert text_of(pointer).contains("\"version\": \"2026-01-02\"")
+            // A folder that no install made needs no lease, only the signature.
+            let own = config.join(t.path(), "mine")
+            let dir = config.join(setup.root(), "2026-01-02")
+            assert found(with_var(setup, "COWORK_RUNTIME_DIR", dir)) == "2026-01-02 leased"
+            assert moved_in(dir, own)
+            assert found(with_var(setup, "COWORK_RUNTIME_DIR", own)) == "2026-01-02"
+            assert found(with_var(setup, "COWORK_RUNTIME_DIR", setup.temp)).starts_with("ErrorKind.Failed: Missing or unreadable runtime.json")
+            let _ = is_removed(own)
+        }
+    }
+}
+
+test "a runtime is downloaded" {
+    if no_scripts() { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let t = std.r#test.TempDir.with_prefix("runtimes")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let setup = setup_in(config.canonicalize(t.path()), [("COWORK_DESKTOP_BUNDLE", "1"), ("HTTPS_PROXY", "http://127.0.0.1:1")])?
+            defer clear(setup)
+            let version = runtime_core.DEFAULT_VERSION
+            let seen = config.join(t.path(), "seen")
+            let pages = release_of(version, "", setup)?
+            let zip = pages[0].path.clone()
+            // Of two that start at once, only one downloads.
+            let (both, asked) = with_server({ _ => pages.clone() }, { base =>
+                let s = with_var(setup, "COWORK_RUNTIME_BASE_URL", base)
+                provide { Written(seen) } {
+                    scope {
+                        let other = fork { found(s) }
+                        let mine = found(s)
+                        "${mine}, ${other.join_ok()}, ${found(s)}"
+                    }
+                }
+            })?
+            assert both == "${version} leased, ${version} leased, ${version} leased"
+            assert asked == ["${zip}.sha256", zip.clone()]
+            let shown = text_of(seen)
+            assert shown.contains("\"phase\":\"downloading\"") && shown.contains("\"percent\":100") && shown.contains("\"phase\":\"installing\"")
+            assert phases_in(seen).ends_with("ready")
+            assert !names_in(setup.root()).contains(".download-")
+        }
+    }
+}
+
+test "a download that isn't right" {
+    if no_scripts() { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, NoProgress } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let t = std.r#test.TempDir.with_prefix("runtimes")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let setup = setup_in(config.canonicalize(t.path()), [("COWORK_RUNTIME_ALLOW_NETWORK", "1")])?
+            defer clear(setup)
+            let version = runtime_core.DEFAULT_VERSION
+            // What the user gets if the server has `pages` for this version.
+            let bad = release_of(version, "00".repeat(32), setup)?
+            let (wrong, _) = with_server({ _ => bad.clone() }, { base => found(with_var(setup, "COWORK_RUNTIME_BASE_URL", base)) })?
+            assert wrong.starts_with("ErrorKind.Failed: Downloaded runtime archive SHA-256 mismatch for ")
+            let (missing, _) = with_server({ _ => [] }, { base => found(with_var(setup, "COWORK_RUNTIME_BASE_URL", base)) })?
+            assert missing.contains("the server answered with status 404")
+            let good = release_of(version, "", setup)?
+            let moved: Vec<Page> = [Page { path: good[0].path.clone(), to: "/files/a" }, good[1].clone(), Page { path: "/files/a", body: good[0].body.clone() }]
+            let away: Vec<Page> = [Page { path: good[0].path.clone(), to: "file:///etc/hosts" }, good[1].clone()]
+            let (refused, _) = with_server({ _ => away.clone() }, { base => found(with_var(setup, "COWORK_RUNTIME_BASE_URL", base)) })?
+            assert refused.contains("refused redirect to non-http(s) URL")
+            // Another version is better than none, unless the user named one.
+            let a = zip_in(t.path(), runtime_fixtures.files(), "2026-01-02", setup)?
+            assert install(Install { archives: [a] }, setup)?.version == "2026-01-02"
+            let (instead, _) = with_server({ _ => bad.clone() }, { base => found(with_var(setup, "COWORK_RUNTIME_BASE_URL", base)) })?
+            assert instead.starts_with("2026-01-02 leased, Using Cowork runtime 2026-01-02 instead of ${version}: Downloaded")
+            let (exact, _) = with_server({ _ => bad.clone() }, { base =>
+                found(with_var(with_var(setup, "COWORK_RUNTIME_BASE_URL", base), "COWORK_RUNTIME_VERSION", version))
+            })?
+            assert exact.starts_with("ErrorKind.Failed: Downloaded")
+            let (there, asked) = with_server({ _ => moved.clone() }, { base => found(with_var(setup, "COWORK_RUNTIME_BASE_URL", base)) })?
+            assert (there, asked.len()) == ("${version} leased", 3)
+            assert !names_in(setup.root()).contains(".download-0")
+        }
+    }
+}
+
+test "a redirect can't lead into the user's network" {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("a.example", ["93.184.216.34", "10.0.0.1"])
+        std.sys.DnsTable.set("b.example", ["93.184.216.34"])
+        let inside = try check_public("a.example")
+        assert inside is .Err(e) && e.message == "refused redirect to a.example, which has the address 10.0.0.1"
+        assert (try check_public("b.example")).is_ok()
+        assert (try check_public("c.example")).is_err()
+    }
+}
+
+test "downloads that nobody finished" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("runtimes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(config.join(t.path(), ".download-1"))?
+        let dir = new_download_dir(t.path())?
+        assert is_dir(config.join(t.path(), ".download-1")) && is_dir(dir)
+    }
+}

@@ -2,6 +2,8 @@
 cowork_sandbox::install_sandbox_exec_test_hook!();
 
 #[cfg(unix)]
+mod blood_interop;
+#[cfg(unix)]
 mod runtime_packs_and_uv;
 #[cfg(unix)]
 mod runtime_review_hardening_tests;

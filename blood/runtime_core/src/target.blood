@@ -1,0 +1,53 @@
+/// Which runtimes there are, and what they are called.
+namespace runtime_core
+
+@derive(Eq, Show)
+pub struct Refused { pub message: str }
+
+fn refused(message: str) -> Refused { Refused { message: message.clone() } }
+
+/// The release that Cowork installs unless something asks for another one.
+pub const DEFAULT_VERSION: str = "2026-12-23"
+
+/// A kind of computer. The words are Node's, as in the manifests.
+@derive(Eq)
+pub struct Host { pub platform: str, pub arch: str }
+
+pub fn Host.key(h: Host) -> str { "${h.platform}-${h.arch}" }
+
+/// The runtime for it. Windows on ARM runs the one for x86.
+pub fn Host.asset(h: Host) -> str fails { Refused } {
+    match h.key() {
+        "darwin-arm64" => "macos-arm64"
+        "darwin-x64" => "macos-x86"
+        "linux-x64" => "linux-x86"
+        "linux-arm64" => "linux-arm64"
+        "win32-x64" | "win32-arm64" => "win-x86"
+        _ => fail refused("Unsupported host platform/architecture for Cowork runtime: ${h.key()}")
+    }
+}
+
+pub fn Host.is_windows(h: Host) -> bool { h.platform == "win32" }
+
+/// Two paths are the same file there if this is the same. Only Linux tells apart names that differ in case.
+fn Host.same_name(h: Host, path: str) -> str { if h.platform == "linux" { path.clone() } else { std.text.lower(path) } }
+
+/// The archive of all of a runtime.
+pub fn archive_name(asset: str) -> str { "cowork-runtime-${asset}.zip" }
+
+/// Versions are dates. They are names of folders too.
+pub fn is_version(v: str) -> bool {
+    v.len() == 10 && (try std.time.parse_date(v)).is_ok()
+}
+
+pub fn check_version(v: str) fails { Refused } {
+    if !is_version(v) { fail refused("Runtime version must be a valid YYYY-MM-DD date, received \"${v}\"") }
+}
+
+/// An asset of a manifest is part of a path as well.
+pub fn check_asset(asset: str) fails { Refused } {
+    let is_fine = asset != "" && asset != "." && !asset.contains("..")
+    let bytes: [u8] = asset
+    for b in bytes { is_fine = is_fine && (std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.') }
+    if !is_fine { fail refused("Invalid runtime asset identifier: \"${asset}\"") }
+}

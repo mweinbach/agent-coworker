@@ -1,0 +1,71 @@
+/// Makes Python environments with the runtime's uv, for one use. The runtime itself never changes.
+namespace runtimes
+
+pub struct PythonWish {
+    /// `~/.cowork`. uv keeps its packages below it.
+    pub home: str,
+    /// Without it, the one next to `base`.
+    pub uv: Option<str>,
+    /// The runtime's Python.
+    pub base: str,
+    pub wheelhouse: Option<str> = .None,
+    /// Only packages that are in the cache or the wheelhouse.
+    pub is_offline: bool = true,
+    /// For each run of uv.
+    pub timeout_ns: u64,
+    pub packages: Vec<str> = [],
+    /// The server's own environment.
+    pub env: std.sys.EnvMap,
+    /// A folder for temporary files that a sandbox lets commands write to.
+    pub scratch: str,
+}
+
+/// Remove it with [[remove_python]]. If this fails or the scope is cancelled, nothing stays.
+pub fn make_python(w: PythonWish) -> runtime_core.PythonEnv needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    let os = std.os.target()
+    let uv = uv_of(w, os)?
+    let cache = runtime_core.uv_cache(w.home, os)
+    std.sys.Fs.make_dir_all(cache) catch { e => fail uv_failed("no folder for its cache: ${std.text.show(e)}") }
+    std.sys.Fs.make_dir_all(w.scratch) catch { e => fail uv_failed("no folder for temporary files: ${std.text.show(e)}") }
+    let dir = new_name(config.canonicalize(w.scratch), "cowork-uv-venv-")
+    let bin = config.join(dir, if os is .Windows { "Scripts" } else { "bin" })
+    let env = runtime_core.PythonEnv { dir, bin: bin.clone(), python: "", cache, is_offline: w.is_offline, wheelhouse: w.wheelhouse.clone() }
+    errdefer remove_python(env)
+    run_uv(uv, runtime_core.uv_make_args(env, w.base, os), env, w)?
+    env.python = python_in(bin, os)
+    if !w.packages.is_empty() { run_uv(uv, runtime_core.uv_install_args(env, w.packages, os), env, w)? }
+    env
+}
+
+pub fn remove_python(env: runtime_core.PythonEnv) needs { std.sys.Fs } { std.sys.Fs.remove_tree(env.dir) ?? () }
+
+priv fn uv_of(w: PythonWish, os: std.os.Os) -> str needs { std.sys.Fs } fails { Error } {
+    if w.uv is .Some(path) && leads_to(path, .File) { return path.clone() }
+    let near = config.join(std.path.parent_in(std.path.host_flavor(), w.base) ?? "", if os is .Windows { "uv.exe" } else { "uv" })
+    if leads_to(near, .File) { near } else { fail failed("uv Python manager unavailable: No managed uv binary configured (base_python=${w.base})") }
+}
+
+priv fn python_in(bin: str, os: std.os.Os) -> str needs { std.sys.Fs } {
+    if os is .Windows { return config.join(bin, "python.exe") }
+    let newer = config.join(bin, "python3")
+    if leads_to(newer, .File) { newer } else { config.join(bin, "python") }
+}
+
+/// Nobody reads more than this of what it prints.
+priv const MOST_SAID: u64 = 4 * 1024 * 1024
+
+priv fn run_uv(uv: str, args: Vec<str>, env: runtime_core.PythonEnv, w: PythonWish) needs { std.sys.Clock, std.sys.Process } fails { Error } {
+    let done = sandbox.execute(sandbox.Start {
+        file: uv.clone(), args: args.clone(), cwd: w.scratch.clone(), env: runtime_core.uv_env(w.env, env, std.os.target()), timeout_ns: w.timeout_ns,
+        most_output: MOST_SAID,
+    })
+    let what = std.text.join(args, " ")
+    match done.trouble {
+        .Some(.Stopped) => fail Error { kind: .Stopped, message: "uv was stopped" }
+        .Some(.TimedOut) => fail uv_failed("uv ${what} timed out after ${w.timeout_ns / 1_000_000}ms")
+        .Some(_) => fail uv_failed("uv ${what} printed too much")
+        .None => if done.exit_code != 0 { fail uv_failed("uv ${what} exited with ${done.exit_code}: ${runtime_core.redact_secrets(done.stderr.trim())}") }
+    }
+}
+
+priv fn uv_failed(why: str) -> Error { failed("uv command failed: ${why}") }

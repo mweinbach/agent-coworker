@@ -1,17 +1,17 @@
-/// Starts a program and waits for it, without a sandbox of its own.
+/// Starts a program and waits for it. Whoever calls [[execute]] takes care of the sandbox and the environment.
 namespace sandbox
 
-priv struct Start {
-    file: str,
-    args: Vec<str>,
+pub struct Start {
+    pub file: str,
+    pub args: Vec<str>,
     /// Goes to its standard input, which then ends.
-    input: Vec<u8> = [],
-    cwd: str,
-    env: std.sys.EnvMap,
+    pub input: Vec<u8> = [],
+    pub cwd: str,
+    pub env: std.sys.EnvMap,
     /// 0 is no limit.
-    timeout_ns: u64,
+    pub timeout_ns: u64,
     /// For its output and its errors each, in bytes.
-    most_output: u64,
+    pub most_output: u64,
 }
 
 /// Why a command didn't run to its end.
@@ -38,7 +38,7 @@ pub fn Trouble.code(t: Trouble) -> str {
     }
 }
 
-priv struct Done { stdout: str, stderr: str, exit_code: i32, trouble: Option<Trouble> = .None }
+pub struct Done { pub stdout: str, pub stderr: str, pub exit_code: i32, pub trouble: Option<Trouble> = .None }
 
 /// What it prints on one of its two ways out.
 priv struct Heard { bytes: std.bytes.Bytes, is_open: bool = true, is_over: bool = false }
@@ -48,7 +48,7 @@ priv const LOOK_NS: u64 = 20_000_000
 
 /// Ends when the program has ended and nothing that it started can print anymore. Then what it left running goes on. If
 /// we have to stop it, all of that ends too.
-priv fn execute(s: Start) -> Done needs { std.sys.Process, std.sys.Clock } {
+pub fn execute(s: Start) -> Done needs { std.sys.Process, std.sys.Clock } {
     if std.tasks.scope_cancelled() { return Done { stdout: "", stderr: "", exit_code: STOPPED, trouble: .Some(.Stopped) } }
     let env: Vec<str> = []
     for e in s.env.entries_bytes() { env.push("${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}") }

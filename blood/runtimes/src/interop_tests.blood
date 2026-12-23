@@ -1,0 +1,119 @@
+/// Rust wrote the cases, see `crates/cowork-env/tests/integration/blood_interop.rs`.
+namespace runtimes
+
+priv fn cases(file: str, name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    interop.cases_of("cowork-env", file, name)?
+}
+
+priv fn flag(v: std.json.Value, key: str) -> bool { interop.get(v, key).as_bool() ?? false }
+
+priv fn system(name: str) -> std.os.Os { if name == "win32" { .Windows } else if name == "darwin" { .MacOs } else { .Linux } }
+
+/// The names and values in a list of pairs.
+priv fn pairs_in(v: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in loose.items_of(v) {
+        let both = loose.items_of(p)
+        out.push((both[0].as_str() ?? "", both[1].as_str() ?? ""))
+    }
+    out
+}
+
+/// The runtime that Rust had. It's nowhere on the disk.
+priv fn made_up() -> runtime_core.Runtime {
+    let dir = "/home/a b/.cowork/runtime/2026-01-02"
+    runtime_core.Runtime {
+        version: "2026-01-02", asset: "linux-x86", dir, packs: ["core", "python-wheels"], bin: "${dir}/dependencies/bin", node: "${dir}/dependencies/node/bin/node",
+        python: "${dir}/dependencies/python/bin/python3", git: .Some("${dir}/dependencies/git/bin/git"), node_modules: "${dir}/node_modules",
+        node_resolver: "${dir}/cowork/node-resolver/register.mjs", uv: .Some("${dir}/dependencies/bin/uv"), wheelhouse: .Some("${dir}/wheels"),
+    }
+}
+
+test "commands get the environment that they get in Rust" {
+    provide { std.sys.Host } {
+        let differ: Vec<str> = []
+        for case in cases("environments", "environments")? {
+            let platform = interop.str_in(case, "platform")
+            let os = system(platform)
+            let base = std.sys.EnvMap.empty_in(if os is .Windows { .AsciiFold } else { .Exact })
+            for (k, v) in pairs_in(interop.get(case, "base")) { base = runtime_core.with(base, k, v) }
+            let o = runtime_core.ShellEnv {
+                base, extra: pairs_in(interop.get(case, "extra")), is_sandboxed: flag(case, "sandboxed"), scratch: "/tmp",
+                cowork_home: if platform == "win32" { .None } else { .Some("/home/a/.cowork") }, runtime: if flag(case, "runtime") { .Some(made_up()) } else { .None },
+            }
+            if flag(case, "python") {
+                o.python = .Some(runtime_core.PythonEnv {
+                    dir: "/scratch/venv", bin: "/scratch/venv/bin", python: "/scratch/venv/bin/python3", cache: "/c/cache/uv", is_offline: true, wheelhouse: .Some("/wheels"),
+                })
+            }
+            let made: Vec<(str, std.json.Value)> = []
+            for e in o.build(os).entries_bytes() {
+                // To Windows both are the same. Rust keeps how it was written first.
+                let name = std.text.from_utf8_lossy(e.key)
+                made.push((if os is .Windows && name == "PATH" && interop.get(case, "base").encode().contains("Path") { "Path" } else { name }, loose.text(std.text.from_utf8_lossy(e.value))))
+            }
+            if interop.difference("${interop.get(case, "base").encode()} ${interop.get(case, "extra").encode()} ${platform}", loose.object(made), interop.get(case, "env")) is .Some(d) { differ.push(d) }
+        }
+        if !differ.is_empty() { std.sys.Stdio.eprintln("${differ.len()} differ\n${std.text.join(differ, "\n")}") }
+        assert differ.is_empty()
+    }
+}
+
+test "shells, secrets, checksums and versions are as in Rust" {
+    provide { std.sys.Host } {
+        let differ: Vec<str> = []
+        for case in cases("environments", "plans")? {
+            let plan = runtime_core.shell_plan(interop.str_in(case, "command"), system(interop.str_in(case, "platform")))
+            let args: Vec<std.json.Value> = [loose.text(a) for a in plan.args]
+            let programs: Vec<std.json.Value> = [loose.text(p) for p in plan.programs]
+            for (name, made) in [("args", loose.list(args)), ("programs", loose.list(programs)), ("script", if plan.script is .Some(s) { loose.text(s) } else { std.json.Value.Null })] {
+                if interop.difference(name, made, interop.get(case, name)) is .Some(d) { differ.push(d) }
+            }
+        }
+        for case in cases("environments", "redactions")? {
+            let made = runtime_core.redact_secrets(interop.str_in(case, "text"))
+            if made != interop.str_in(case, "made") { differ.push("${made} instead of ${interop.str_in(case, "made")}") }
+        }
+        for case in cases("environments", "checksums")? {
+            let made = (try runtime_core.checksum_in(interop.str_in(case, "text"), "f.zip")).ok() ?? ""
+            if made != interop.str_in(case, "made") { differ.push("${interop.str_in(case, "text")}: ${made}") }
+        }
+        for case in cases("environments", "versions")? {
+            let made = runtime_core.is_version(interop.str_in(case, "text"))
+            if made != (interop.str_in(case, "made") != "") { differ.push("version ${interop.str_in(case, "text")}: ${made}") }
+        }
+        if !differ.is_empty() { std.sys.Stdio.eprintln(std.text.join(differ, "\n")) }
+        assert differ.is_empty()
+    }
+}
+
+test "runtimes that Rust packed can be installed" {
+    if no_scripts() { return }
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, NoProgress } {
+        let t = std.r#test.TempDir.with_prefix("runtimes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let setup = setup_in(config.canonicalize(t.path()), [])?
+        defer clear(setup)
+        let saved = cases("runtimes", "runtimes")?[0].clone()
+        setup.host = runtime_core.Host { platform: "linux", arch: "x64" }
+        setup.keys = runtime_core.TrustedKeys.none()
+        setup.keys.add(interop.str_in(saved, "keyId"), interop.str_in(saved, "key"))?
+        let files: Vec<Archive> = []
+        for name in ["zip", "core", "wheels"] {
+            let file = config.join(t.path(), name)
+            write_bytes(file, std.enc.base64_decode_vec(interop.str_in(saved, name), .Standard)?)?
+            files.push(Archive { file })
+        }
+        let whole = install(Install { archives: [files[0].clone()] }, setup)?
+        assert (whole.version, names_in(config.join(whole.dir, "node_modules/a"))) == ("2026-01-02", "empty.js index.js ä ö.js")
+        assert whole.uv == .Some(config.join(whole.dir, "dependencies/bin/uv"))
+        assert !is_link(whole.python)
+        let packed = install(Install { archives: [files[1].clone(), files[2].clone()], force: true }, setup)?
+        assert std.text.join(packed.packs, " ") == "core python-wheels"
+        assert is_link(packed.python)
+        assert packed.wheelhouse == .Some(config.join(packed.dir, "wheels"))
+        assert text_of(config.join(packed.dir, "node_modules/a/ä ö.js")) == "2"
+    }
+}
+
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } { kind_at(path) is .Some(.Symlink) }

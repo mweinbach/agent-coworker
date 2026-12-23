@@ -49,7 +49,7 @@ pub struct Setup {
     pub home: str,
     pub target: agent_releases.Target,
     pub proxies: model_http.ProxySettings,
-    pub limits: Limits = Limits {},
+    pub limits: model_http.DownloadLimits = model_http.DownloadLimits {},
 }
 
 /// For this computer. The proxy comes from `env`.

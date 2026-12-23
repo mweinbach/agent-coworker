@@ -1,0 +1,253 @@
+namespace runtimes
+
+priv fn tried(a: Archive, setup: Setup) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks, ProgressOutput } {
+    said(try install(Install { archives: [a.clone()] }, setup))
+}
+
+priv fn forced(a: Archive, setup: Setup) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks, ProgressOutput } {
+    said(try install(Install { archives: [a.clone()], force: true }, setup))
+}
+
+/// The names of what is in the home, without files that only locks need.
+priv fn left_in(setup: Setup) -> str needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for n in names_in(setup.root()).split(" ") { if !n.ends_with(".lock") { names.push(n.clone()) } }
+    std.text.join(names, " ")
+}
+
+/// Changes a file of a sealed runtime, or adds one.
+priv fn change(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent_in(.Posix, path) ?? ""
+    let _ = config.set_mode(dir, 0o755)
+    config.write_text_atomic(path, text, .Some(0o444))?
+    let _ = config.set_mode(dir, SEALED)
+}
+
+test "a runtime is installed, sealed and checked" {
+    if no_scripts() { return }
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("runtimes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let setup = setup_in(config.canonicalize(t.path()), [])?
+        defer clear(setup)
+        let seen = config.join(t.path(), "seen")
+        provide { Written(seen) } {
+            let a = zip_in(t.path(), runtime_fixtures.files(), "2026-01-02", setup)?
+            let r = install(Install { archives: [a.clone()], version: .Some("2026-01-02") }, setup)?
+            let dir = config.join(setup.root(), "2026-01-02")
+            assert r.dir == dir
+            assert r.python == config.join(dir, "dependencies/python/bin/python3")
+            assert r.uv.is_none() && r.packs.is_empty()
+            assert left_in(setup) == "2026-01-02 2026-01-02.verified.json current.json"
+            assert names_in(dir) == "cowork dependencies node_modules runtime-integrity.json runtime-integrity.sig runtime.json"
+            assert (mode_of(dir)?, mode_of(r.node)?, mode_of(config.join(dir, "runtime.json"))?) == ("555", "555", "444")
+            assert std.sys.Fs.read_link(r.python)? == "python3.12"
+            assert text_of(config.join(setup.root(), "current.json")).contains("\"version\": \"2026-01-02\"")
+            assert phases_in(seen) == "installing"
+            let before = std.sys.Fs.stat(dir)?.inode
+            assert tried(a, setup) == "2026-01-02"
+            assert std.sys.Fs.stat(dir)?.inode == before
+            assert forced(a, setup) == "2026-01-02"
+            assert std.sys.Fs.stat(dir)?.inode != before
+            assert names_in(setup.temp) == ""
+        }
+    }
+}
+
+test "a runtime that somebody changed isn't used, and the next install repairs it" {
+    if no_scripts() { return }
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, NoProgress } {
+        let t = std.r#test.TempDir.with_prefix("runtimes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let setup = setup_in(config.canonicalize(t.path()), [])?
+        defer clear(setup)
+        let a = zip_in(t.path(), runtime_fixtures.files(), "2026-01-02", setup)?
+        let dir = config.join(setup.root(), "2026-01-02")
+        assert tried(a, setup) == "2026-01-02"
+        change(config.join(dir, "node_modules/a/index.js"), "2")?
+        assert said(try check_installed(dir, setup, false)).contains("A digest or size mismatch")
+        assert tried(a, setup) == "2026-01-02"
+        assert text_of(config.join(dir, "node_modules/a/index.js")) == "1"
+        change(config.join(dir, "node_modules/a/more.js"), "2")?
+        assert said(try check_installed(dir, setup, false)).ends_with("Unexpected extra file in runtime tree: node_modules/a/more.js")
+        assert tried(a, setup) == "2026-01-02"
+        // Whoever has the other name can change it.
+        std.os.link(config.join(dir, "node_modules/a/index.js"), config.join(t.path(), "other"))?
+        assert said(try check_installed(dir, setup, false)).ends_with("Hardlinked runtime file is forbidden (node_modules/a/index.js, nlink=2)")
+        assert tried(a, setup) == "2026-01-02"
+        let _ = config.set_mode(config.join(dir, "node_modules/a"), 0o755)
+        std.sys.Fs.remove(config.join(dir, "node_modules/a/index.js"))?
+        assert said(try check_installed(dir, setup, false)).ends_with("Missing expected file in runtime tree: node_modules/a/index.js")
+        std.sys.Fs.symlink("/etc/hosts", config.join(dir, "node_modules/a/index.js"))?
+        assert said(try check_installed(dir, setup, false)).ends_with("node_modules/a/index.js isn't of the kind that was signed")
+        assert tried(a, setup) == "2026-01-02"
+        // The note about the last check isn't trusted when something else is there.
+        change(config.join(dir, "runtime.json"), text_of(config.join(dir, "runtime.json")).replace("schemaVersion", "schemaVersion "))?
+        assert said(try check_installed(dir, setup, false)) != "2026-01-02"
+        // Nor is any runtime without the key.
+        assert tried(a, setup) == "2026-01-02"
+        let other = setup_in(t.path(), [])?
+        other.home = setup.home.clone()
+        other.keys = runtime_core.TrustedKeys.official()
+        assert said(try check_installed(dir, other, false)).contains(runtime_fixtures.KEY_ID)
+    }
+}
+
+test "an archive that isn't as it was signed leaves nothing" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, NoProgress } {
+        let t = std.r#test.TempDir.with_prefix("runtimes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let setup = setup_in(config.canonicalize(t.path()), [])?
+        let asset = setup.host.asset()?
+        let good = runtime_fixtures.signed(runtime_fixtures.files(), "2026-01-02", asset)
+        let file = config.join(t.path(), "bad")
+        let cases: Vec<(str, Vec<u8>)> = []
+        let more = good.clone()
+        more.push(runtime_fixtures.file("../out", "x"))
+        cases.push(("..", runtime_fixtures.zip(more)))
+        cases.push(("ParentEscape", runtime_fixtures.tar_zst(more)?))
+        more[more.len() - 1] = runtime_fixtures.file("more.txt", "x")
+        cases.push(("more.txt isn't in the signed list", runtime_fixtures.zip(more)))
+        cases.push(("more.txt isn't in the signed list", runtime_fixtures.tar_zst(more)?))
+        more[more.len() - 1] = runtime_fixtures.file("node_modules/a/index.js", "1")
+        cases.push(("node_modules/a/index.js twice", runtime_fixtures.zip(more)))
+        cases.push(("doesn't have node_modules/a/index.js", runtime_fixtures.zip(good.filter({ f => f.path != "node_modules/a/index.js" }))))
+        let changed: Vec<runtime_fixtures.Made> = [if f.path == "node_modules/a/index.js" { runtime_fixtures.file(f.path, "2") } else { f.clone() } for f in good]
+        cases.push(("A digest or size mismatch", runtime_fixtures.zip(changed)))
+        cases.push(("A digest or size mismatch", runtime_fixtures.tar_zst(changed)?))
+        let outside: Vec<runtime_fixtures.Made> = [if f.is_link { runtime_fixtures.link(f.path, "../../../../out") } else { f.clone() } for f in good]
+        cases.push(("dependencies/python/bin/python3", runtime_fixtures.zip(outside)))
+        cases.push(("LinkRejected", runtime_fixtures.tar_zst(outside)?))
+        cases.push(("The archive has no runtime-integrity.sig", runtime_fixtures.zip(good.filter({ f => !f.path.ends_with(".sig") }))))
+        cases.push(("The archive has no pack.json", runtime_fixtures.zip([])))
+        cases.push(("Unrecognized runtime archive format", std.bytes.of_str("not an archive")))
+        let wrong: Vec<str> = []
+        for (why, bytes) in cases {
+            write_bytes(file, bytes)?
+            let got = tried(Archive { file: file.clone() }, setup)
+            if !got.contains(why) { wrong.push("${why}: ${got}") }
+        }
+        if !wrong.is_empty() { std.sys.Stdio.eprintln(std.text.join(wrong, "\n")) }
+        assert wrong.is_empty()
+        let headers: Vec<(tar.Header, str)> = [(tar.Header.file("a", 0), ""), (tar.Header.hardlink("x", "a"), "")]
+        write_bytes(file, runtime_fixtures.tar_zst_of(headers)?)?
+        assert tried(Archive { file: file.clone() }, setup).contains("x is a hard link")
+        write_bytes(file, runtime_fixtures.zip(good))?
+        assert tried(Archive { file: file.clone(), sha256: .Some("00") }, setup).contains("Archive SHA-256 mismatch")
+        assert left_in(setup) == ""
+        assert !(std.sys.Fs.exists(config.join(t.path(), "out"))? || std.sys.Fs.exists(config.join(setup.home, "out"))?)
+    }
+}
+
+test "if a new runtime doesn't work, the old one stays" {
+    if no_scripts() { return }
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, NoProgress } {
+        let t = std.r#test.TempDir.with_prefix("runtimes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let setup = setup_in(config.canonicalize(t.path()), [])?
+        defer clear(setup)
+        let good = zip_in(t.path(), runtime_fixtures.files(), "2026-01-02", setup)?
+        assert tried(good, setup) == "2026-01-02"
+        let dir = config.join(setup.root(), "2026-01-02")
+        let node = "dependencies/node/bin/node"
+        let bad = zip_in(setup.temp, files_with(runtime_fixtures.program(node, "echo no library TOKEN=abc >&2; exit 3")), "2026-01-02", setup)?
+        assert forced(bad, setup) == "Installed runtime failed executable verification: ${dir}/${node} --version failed: (exit 3) no library TOKEN=[REDACTED]"
+        assert left_in(setup) == "2026-01-02 2026-01-02.verified.json current.json" || left_in(setup) == "2026-01-02 current.json"
+        assert check_installed(dir, setup, true)?.version == "2026-01-02"
+        assert mode_of(dir)? == "555"
+        // One that changes itself isn't what was signed.
+        let sly = zip_in(setup.temp, files_with(runtime_fixtures.program(node, "chmod 755 \"$(dirname \"$0\")\"; echo x > \"$(dirname \"$0\")/new\"")), "2026-01-03", setup)?
+        assert tried(sly, setup).contains("Unexpected extra file in runtime tree: dependencies/node/bin/new")
+        assert !std.sys.Fs.exists(config.join(setup.root(), "2026-01-03"))?
+        assert text_of(config.join(setup.root(), "current.json")).contains("\"version\": \"2026-01-02\"")
+        // Nobody may replace what is in use.
+        let lease = Lease.take(dir)?
+        let while_used = forced(good, setup)
+        let plain = tried(good, setup)
+        lease.release()
+        assert (while_used, plain) == ("Cannot overwrite active leased runtime ${dir}", "2026-01-02")
+        assert left_in(setup).ends_with("current.json")
+        assert said(try install(Install { archives: [good.clone()], version: .Some("2026-01-04") }, setup)) == "Archive version 2026-01-02 does not match expected version 2026-01-04"
+    }
+}
+
+test "packs become one runtime" {
+    if no_scripts() { return }
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, NoProgress } {
+        let t = std.r#test.TempDir.with_prefix("runtimes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let setup = setup_in(config.canonicalize(t.path()), [])?
+        defer clear(setup)
+        let asset = setup.host.asset()?
+        let version = "2026-01-02"
+        let (core, wheels, office) = (config.join(t.path(), "core"), config.join(t.path(), "wheels"), config.join(t.path(), "office"))
+        write_bytes(core, runtime_fixtures.signed_pack("core", runtime_fixtures.files(), version, asset, runtime_fixtures.paths())?)?
+        write_bytes(wheels, runtime_fixtures.signed_pack("python-wheels", [runtime_fixtures.file("wheels/a.whl", "a")], version, asset, [("wheelhouse", "wheels")])?)?
+        write_bytes(office, runtime_fixtures.signed_pack("libreoffice", [runtime_fixtures.file("office/a", "a")], version, asset, [])?)?
+        let all: Vec<Archive> = [Archive { file: core.clone() }, Archive { file: office.clone() }, Archive { file: wheels }]
+        let r = install(Install { archives: all }, setup)?
+        assert std.text.join(r.packs, " ") == "core python-wheels"
+        assert r.wheelhouse == .Some(config.join(r.dir, "wheels"))
+        assert names_in(r.dir) == ".packs cowork dependencies node_modules runtime.json wheels"
+        assert names_in(config.join(r.dir, ".packs/core")) == "pack-integrity.json pack-integrity.sig pack.json"
+        assert check_installed(r.dir, setup, true)?.version == version
+        let zip = zip_in(t.path(), runtime_fixtures.files(), version, setup)?
+        assert said(try install(Install { archives: [zip.clone(), Archive { file: core.clone() }] }, setup)) == "Only packs can be installed together"
+        assert said(try install(Install { archives: [Archive { file: office.clone() }] }, setup)) == "There is no runtime to install"
+        // `runtime.json` has no signature then, so what it says about packs can't be believed.
+        change(config.join(r.dir, "runtime.json"), text_of(config.join(r.dir, "runtime.json")).replace("\"python-wheels\"", "\"../x\""))?
+        assert said(try check_installed(r.dir, setup, false)) == "Unsupported runtime v2 pack id: \"../x\""
+    }
+}
+
+test "old versions go, and an install that was cut off is cleaned up" {
+    if no_scripts() { return }
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, NoProgress } {
+        let t = std.r#test.TempDir.with_prefix("runtimes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let setup = setup_in(config.canonicalize(t.path()), [])?
+        defer clear(setup)
+        for v in ["2026-01-01", "2026-01-02", "2026-01-03"] {
+            let a = zip_in(t.path(), runtime_fixtures.files(), v, setup)?
+            assert tried(a, setup) == v
+        }
+        assert left_in(setup) == "2026-01-02 2026-01-02.verified.json 2026-01-03 2026-01-03.verified.json current.json"
+        // It had moved the old one away, and had not finished the new one.
+        let root = setup.root()
+        assert moved_in(config.join(root, "2026-01-03"), config.join(root, ".replaced-2026-01-03-ab12"))
+        std.sys.Fs.make_dir_all(config.join(root, ".staging-ab12/x"))?
+        recover_if_needed(setup)
+        assert left_in(setup) == "2026-01-02 2026-01-02.verified.json 2026-01-03 2026-01-03.verified.json current.json"
+        assert check_installed(config.join(root, "2026-01-03"), setup, false)?.version == "2026-01-03"
+        // The new one is broken, so the old one comes back.
+        assert moved_in(config.join(root, "2026-01-03"), config.join(root, ".replaced-2026-01-03-ab12"))
+        std.sys.Fs.make_dir_all(config.join(root, "2026-01-03/half"))?
+        recover_if_needed(setup)
+        assert check_installed(config.join(root, "2026-01-03"), setup, false)?.version == "2026-01-03"
+        assert left_in(setup) == "2026-01-02 2026-01-02.verified.json 2026-01-03 2026-01-03.verified.json current.json"
+        // Nothing is lost if both are broken.
+        std.sys.Fs.make_dir_all(config.join(root, ".replaced-..-ab12"))?
+        recover_if_needed(setup)
+        assert left_in(setup).starts_with(".replaced-..-ab12 2026-01-02")
+    }
+}
+
+test "two installs at once" {
+    if no_scripts() { return }
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, NoProgress } {
+        let t = std.r#test.TempDir.with_prefix("runtimes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let setup = setup_in(config.canonicalize(t.path()), [])?
+        defer clear(setup)
+        let a = zip_in(t.path(), runtime_fixtures.files(), "2026-01-02", setup)?
+        let (one, two, three) = scope {
+            let x = fork { forced(a, setup) }
+            let y = fork { forced(a, setup) }
+            let z = tried(a, setup)
+            (x.join_ok(), y.join_ok(), z)
+        }
+        assert (one, two, three) == ("2026-01-02", "2026-01-02", "2026-01-02")
+        assert left_in(setup) == "2026-01-02 2026-01-02.verified.json current.json"
+        assert check_installed(config.join(setup.root(), "2026-01-02"), setup, true)?.version == "2026-01-02"
+    }
+}

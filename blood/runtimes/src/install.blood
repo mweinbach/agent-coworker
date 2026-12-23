@@ -1,0 +1,227 @@
+/// Puts a runtime in place of another one. If anything fails, or the computer stops, the old one stays or comes back.
+namespace runtimes
+
+/// A file with a runtime, or with one pack of it.
+pub struct Archive {
+    pub file: str,
+    /// What its SHA-256 has to be, if somebody said so. The signature is checked anyway.
+    pub sha256: Option<str> = .None,
+}
+
+pub struct Install {
+    /// One ZIP file with all of a runtime, or the packs that make one.
+    pub archives: Vec<Archive>,
+    /// Which version it has to be.
+    pub version: Option<str> = .None,
+    /// Installs it even if it's there already.
+    pub force: bool = false,
+    /// How many versions to keep.
+    pub keep: u64 = 2,
+}
+
+/// Two processes can do this at once: the second one waits, and then finds that it's done.
+pub fn install(i: Install, setup: Setup) -> runtime_core.Runtime
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks, ProgressOutput } fails { Error } {
+    try { install_checked(i, setup)? } catch {
+        Error { kind, message } => fail Error { kind, message }
+        runtime_core.Refused { message } => fail failed(message)
+        std.sys.IoError { kind, path } => fail failed("The Cowork runtime can't be installed: ${std.text.show(std.sys.io(kind, path))}")
+    }
+}
+
+priv fn install_checked(i: Install, setup: Setup) -> runtime_core.Runtime
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks, ProgressOutput }
+    fails { Error, runtime_core.Refused, std.sys.IoError } {
+    let all: Vec<Checked> = []
+    let packs: Vec<runtime_core.SignedPack> = []
+    for a in i.archives {
+        let c = Checked.read(a, setup)?
+        // Cowork doesn't use LibreOffice anymore.
+        if c.what is .Pack { pack } {
+            if pack.manifest.pack_id == "libreoffice" { continue }
+            packs.push(pack.clone())
+        }
+        all.push(c)
+    }
+    if all.is_empty() { fail failed("There is no runtime to install") }
+    if packs.len() != all.len() && all.len() != 1 { fail failed("Only packs can be installed together") }
+    let made = if packs.is_empty() { "" } else { runtime_core.manifest_of(packs, setup.host, config_core.iso_millis(std.sys.Clock.wall()))? }
+    let signed = match all[0].what {
+        .Whole { signed, .. } => signed.clone()
+        .Pack { .. } => runtime_core.check_packs(made, packs, setup.host)?
+    }
+    // Blood's `std` can't make links on Windows.
+    if std.os.target() is .Windows { for e in signed.files { if e.kind is .Symlink { fail failed("This runtime has links, which Cowork can't unpack on Windows: ${e.path}") } } }
+    let version = signed.manifest.version.clone()
+    if i.version is .Some(v) && v != version { fail failed("Archive version ${version} does not match expected version ${v}") }
+
+    std.sys.Fs.make_dir_all(setup.root())?
+    let root = config.canonicalize(setup.root())
+    let lock = InstallLock.take(root, version, LOCK_WAIT_MS)?
+    defer lock.release()
+    ProgressOutput.show(runtime_core.Progress.of(.Installing, version))
+    recover(root, setup)
+    let place = config.join(root, version)
+    if kind_at(place) is .Some(kind) && !(kind is .Dir) { fail failed("Expected runtime directory at ${place}") }
+    if !i.force && (try check_installed(place, setup, false)) is .Ok(there) && there.version == version {
+        set_current(setup, there)?
+        prune(root, setup, i.keep)
+        return there
+    }
+
+    let stage = new_name(root, ".staging-")
+    std.sys.Fs.create_dir_mode(stage, config.PRIVATE_DIR_MODE)?
+    defer { let _ = is_removed(stage) }
+    for c in all {
+        c.unpack(stage, setup.host)?
+        let beside: Vec<(str, str)> = match c.what {
+            .Whole { beside, .. } => beside.clone()
+            .Pack { pack } => [
+                (runtime_core.pack_file(pack.manifest.pack_id, runtime_core.PACK_FILES[0]), pack.texts.manifest.clone()),
+                (runtime_core.pack_file(pack.manifest.pack_id, runtime_core.PACK_FILES[1]), pack.texts.integrity.clone()),
+                (runtime_core.pack_file(pack.manifest.pack_id, runtime_core.PACK_FILES[2]), pack.texts.signature.clone()),
+            ]
+        }
+        for (name, text) in beside { put_text(stage, name, text)? }
+    }
+    if made != "" { put_text(stage, "runtime.json", made)? }
+    // Before the check, so that nothing can change after it.
+    seal(stage, walk(stage)?)
+    let nodes = walk(stage)?
+    check_files(stage, nodes, signed, setup.host)?
+    let ready = replace(root, version, stage, Tree { nodes, signed }, setup)?
+    prune(root, setup, i.keep)
+    ready
+}
+
+priv fn put_text(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = config.join(dir, name)
+    std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), path) ?? dir.clone())?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o644)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// What was unpacked, and is as it was signed.
+priv struct Tree { nodes: Vec<Node>, signed: runtime_core.Signed }
+
+/// Moves `stage` to where the version belongs. What was there comes back if the new one doesn't work.
+priv fn replace(root: str, version: str, stage: str, tree: Tree, setup: Setup) -> runtime_core.Runtime
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let place = config.join(root, version)
+    let .Some(writer) = unused(place)? else { fail failed("Cannot overwrite active leased runtime ${place}") }
+    defer std.sys.Fs.close_quiet(move writer)
+    let backup = ""
+    if is_dir(place) {
+        backup = new_name(root, ".replaced-${version}-")
+        if !moved_in(place, backup) { fail failed("The runtime in ${place} can't be moved to replace it") }
+        let _ = config.removed(verified_file(place))
+    }
+    match (try put_in_place(stage, place, tree, setup)) {
+        .Ok(ready) => {
+            if backup != "" { let _ = is_removed(backup) }
+            ready
+        }
+        .Err(e) => {
+            if !is_dir(stage) { let _ = is_removed(place) }
+            if backup != "" && !moved_in(backup, place) { fail failed("Runtime promotion failed (${e.message}); restoring ${place} from ${backup} failed") }
+            fail e
+        }
+    }
+}
+
+priv fn put_in_place(stage: str, place: str, tree: Tree, setup: Setup) -> runtime_core.Runtime
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Error } {
+    if !moved_in(stage, place) { fail failed("The new runtime can't be moved to ${place}") }
+    try { save_check(place, tree.signed, tree.nodes)? } catch {
+        Error { kind, message } => fail Error { kind, message }
+        std.sys.IoError { kind, path } => fail unusable(std.sys.io(kind, path))
+    }
+    try_programs(check_installed(place, setup, false)?, setup)?
+    // They could have changed something.
+    let ready = check_installed(place, setup, false)?
+    set_current(setup, ready) catch { e => fail unusable(e) }
+    ready
+}
+
+/// Says whether it worked. macOS moves only folders that we may write to.
+priv fn moved_in(from: str, to: str) -> bool needs { std.sys.Fs } {
+    let _ = config.set_mode(from, 0o755)
+    let is_moved = renamed(from, to)
+    let _ = config.set_mode(if is_moved { to } else { from }, SEALED)
+    is_moved
+}
+
+priv const REPLACED: str = ".replaced-"
+priv const STAGING: str = ".staging-"
+
+/// What an install left behind that didn't get to its end, sorted.
+priv fn left_over(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(root) ?? [] { if e.kind is .Dir && (e.name.starts_with(REPLACED) || e.name.starts_with(STAGING)) { names.push(e.name.clone()) } }
+    names.sort()
+    names
+}
+
+/// Brings back runtimes that an install had moved away before it ended. Only for who has the lock.
+priv fn recover(root: str, setup: Setup) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    for name in left_over(root) {
+        let path = config.join(root, name)
+        if name.starts_with(STAGING) {
+            let _ = is_removed(path)
+            continue
+        }
+        // `.replaced-<version>-<random>`
+        let end = std.text.rfind(name, "-") catch { NotFound => continue }
+        let version = if end > REPLACED.len() { name[REPLACED.len()..end].clone() } else { "" }
+        if !runtime_core.is_version(version) { continue }
+        let place = config.join(root, version)
+        let is_there = kind_at(place).is_some()
+        if is_there && (is_good(place, setup) || !is_good(path, setup)) {
+            let _ = is_removed(path)
+            continue
+        }
+        let writer = unused(place) catch { std.sys.IoError { .. } => continue }
+        let .Some(fd) = writer else { continue }
+        if !is_there || is_removed(place) { let _ = moved_in(path, place) }
+        let _ = config.removed(verified_file(path))
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+priv fn is_good(dir: str, setup: Setup) -> bool needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } { (try check_installed(dir, setup, false)).is_ok() }
+
+/// [[recover]] outside of an install, if there is a reason. If it doesn't work, the next install does it.
+fn recover_if_needed(setup: Setup) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let names = left_over(setup.root())
+    if names.is_empty() { return }
+    let root = config.canonicalize(setup.root())
+    provide { NoProgress } {
+        // If another process installs something right now, only a runtime that was moved away is worth waiting for.
+        let lock = InstallLock.take(root, "recovery", if names[0].starts_with(REPLACED) { 5_000 } else { 0 }) catch {
+            Error { .. } => return
+            std.sys.IoError { .. } => return
+        }
+        recover(root, setup)
+        lock.release()
+    }
+}
+
+/// Keeps the current version and the newest others, `keep` in all. What is in use stays too.
+priv fn prune(root: str, setup: Setup, keep: u64) needs { std.sys.Fs } {
+    let now = if current(setup) is .Some(p) { p.version.clone() } else { "" }
+    let dirs = installed_dirs(setup).filter { d => is_file(config.join(d, "runtime.json")) }
+    let left = keep
+    if dirs.contains(config.join(setup.root(), now)) { left = left.saturating_sub(1) }
+    for dir in dirs {
+        if dir == config.join(setup.root(), now) { continue }
+        if left > 0 {
+            left -= 1
+            continue
+        }
+        let writer = unused(dir) catch { std.sys.IoError { .. } => continue }
+        let .Some(fd) = writer else { continue }
+        let _ = is_removed(dir)
+        std.sys.Fs.close_quiet(move fd)
+    }
+}

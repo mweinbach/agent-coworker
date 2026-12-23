@@ -1,0 +1,226 @@
+/// What a signature says about a runtime. All of this happens before anything is unpacked, and again each time that an
+/// installed runtime is used.
+namespace runtime_core
+
+/// Everything that we know of a runtime from its signed files.
+pub struct Signed {
+    pub manifest: Manifest,
+    /// Every file and link that must be in it. Nothing else may.
+    pub files: Vec<Entry>,
+    /// Files that aren't in `files`, because they come with the signature.
+    pub unlisted: Vec<str>,
+    pub key_id: str,
+    /// A hash of the signed lists with their signatures.
+    pub digest: str,
+}
+
+/// A part of a runtime.
+pub struct SignedPack {
+    pub manifest: PackManifest,
+    /// Without `pack.json`.
+    pub files: Vec<Entry>,
+    pub key_id: str,
+    pub texts: PackTexts,
+}
+
+/// `pack.json`, `pack-integrity.json` and `pack-integrity.sig`.
+@derive(Eq)
+pub struct PackTexts { pub manifest: str, pub integrity: str, pub signature: str }
+
+/// What runtimes can be made of. `core` has the programs.
+pub const PACKS: [str; 3] = ["core", "python-wheels", "libreoffice"]
+
+pub const PACK_FILES: [str; 3] = ["pack.json", "pack-integrity.json", "pack-integrity.sig"]
+
+/// Where an installed runtime keeps such a file.
+pub fn pack_file(pack: str, name: str) -> str { ".packs/${pack}/${name}" }
+
+/// The most files, and bytes in them, of a runtime. Real ones have less than half of that.
+priv const MOST_FILES: u64 = 200_000
+priv const MOST_BYTES: u64 = 8 * 1024 * 1024 * 1024
+
+/// The files with the list and its signature.
+pub fn Manifest.integrity_files(m: Manifest) -> (str, str) fails { Refused } {
+    let .Some(i) = m.integrity else { return ("runtime-integrity.json", "runtime-integrity.sig") }
+    if i.algorithm != "Ed25519" { fail not_signed("Unsupported runtime.json integrity algorithm \"${i.algorithm}\"") }
+    (safe_path(i.manifest, "runtime.json integrity.manifest")?, safe_path(i.signature, "runtime.json integrity.signature")?)
+}
+
+/// Whether `text`, a `runtime.json`, is one that this computer can use. It says nothing about who wrote it.
+pub fn read_manifest(text: str, host: Host) -> Manifest fails { Refused } {
+    let m = Manifest.parse(text)?
+    if m.schema_version != 2 { fail refused("Unsupported runtime.json schemaVersion ${m.schema_version} (expected 2)") }
+    check_version(m.version)?
+    check_asset(m.asset)?
+    for (name, path) in m.paths.entries() { let _ = safe_path(path, "runtime.json paths.${name}")? }
+    if m.asset != host.asset()? || (!m.compatible_hosts.is_empty() && !m.compatible_hosts.contains(host.key())) {
+        fail refused("Runtime asset ${m.asset} is not compatible with ${host.key()}")
+    }
+    m
+}
+
+/// Checks a runtime that has one list for all of it.
+pub fn check_runtime(manifest: str, integrity: str, signature: str, keys: TrustedKeys, host: Host) -> Signed fails { Refused } {
+    let m = read_manifest(manifest, host)?
+    let (list_name, signature_name) = m.integrity_files()?
+    let key_id = check_signature(integrity, signature, keys)?
+    if m.integrity is .Some(i) && i.key_id != key_id { fail not_signed("runtime.json names another key than the signature") }
+    let list = read_list(integrity, list_name, key_id, (m.version.clone(), m.asset.clone()))?
+    check_listed(list.files, "runtime.json", manifest)?
+    check_files(list.files, m.trusted_symlinks, host)?
+    let hash = std.hash.Blake3.new()
+    hash.update(integrity)
+    hash.update(signature)
+    Signed { files: list.files, unlisted: [list_name, signature_name], key_id, digest: std.enc.hex_str(hash.finish()), manifest: m }
+}
+
+pub fn check_pack(texts: PackTexts, keys: TrustedKeys) -> SignedPack fails { Refused } {
+    let key_id = check_signature(texts.integrity, texts.signature, keys)?
+    let m = PackManifest.parse(texts.manifest)?
+    if m.schema_version != 2 { fail refused("Unsupported pack.json schemaVersion ${m.schema_version} (expected 2)") }
+    check_version(m.version)?
+    check_asset(m.asset)?
+    if !config_core.one_of(m.pack_id, PACKS) { fail refused("Unsupported runtime v2 pack id: \"${m.pack_id}\"") }
+    let list = read_list(texts.integrity, "pack-integrity.json", key_id, (m.version.clone(), m.asset.clone()))?
+    if list.pack_id != .Some(m.pack_id.clone()) { fail broken("pack-integrity.json and pack.json name different packs") }
+    // It has the paths and the trusted links.
+    check_listed(list.files, "pack.json", texts.manifest)?
+    let files: Vec<Entry> = [f.clone() for f in list.files if f.path != "pack.json"]
+    SignedPack { manifest: m, files, key_id, texts: PackTexts { manifest: texts.manifest.clone(), integrity: texts.integrity.clone(), signature: texts.signature.clone() } }
+}
+
+/// Checks a runtime that was put together from `packs`. Nobody signed its `runtime.json`, so that may only say what theirs do.
+pub fn check_packs(manifest: str, packs: [SignedPack], host: Host) -> Signed fails { Refused } {
+    let m = read_manifest(manifest, host)?
+    let hash = std.hash.Blake3.new()
+    let files: Vec<Entry> = []
+    let unlisted: Vec<str> = ["runtime.json"]
+    let trusted: Vec<str> = []
+    for p in packs {
+        if p.manifest.version != m.version || p.manifest.asset != m.asset { fail broken("The ${p.manifest.pack_id} pack is of another version or for another computer than runtime.json") }
+        for f in p.files { files.push(f.clone()) }
+        for name in PACK_FILES { unlisted.push(pack_file(p.manifest.pack_id, name)) }
+        for link in p.manifest.trusted_symlinks { trusted.push(link.clone()) }
+        hash.update(p.texts.integrity)
+        hash.update(p.texts.signature)
+    }
+    let names: Vec<str> = [p.manifest.pack_id.clone() for p in packs]
+    if !names.contains("core") { fail refused("Modular v2 runtime must include the 'core' pack") }
+    if names != m.installed_packs { fail broken("runtime.json lists other packs than there are") }
+    if sorted(m.paths.entries()) != sorted(paths_of(packs)?.entries()) { fail broken("The paths in runtime.json aren't those of the signed packs") }
+    check_files(files, trusted, host)?
+    Signed { manifest: m, files, unlisted, key_id: packs[0].key_id.clone(), digest: std.enc.hex_str(hash.finish()) }
+}
+
+/// The `runtime.json` for `packs`, which are of the same version.
+pub fn manifest_of(packs: [SignedPack], host: Host, created_at: str) -> str fails { Refused } {
+    let components: Map<str, str> = Map.new()
+    let trusted: Vec<str> = []
+    for p in packs {
+        p.manifest.components.for_each() { k, v => components.insert(k.clone(), v.clone()) }
+        for link in p.manifest.trusted_symlinks { if !trusted.contains(link) { trusted.push(link.clone()) } }
+    }
+    config_core.pretty(value_of(Manifest {
+        schema_version: 2, version: packs[0].manifest.version.clone(), platform: .Some(host.platform.clone()), arch: .Some(host.arch.clone()),
+        asset: packs[0].manifest.asset.clone(), created_at: created_at.clone(), compatible_hosts: [host.key()],
+        installed_packs: [p.manifest.pack_id.clone() for p in packs], components: .Some(value_of(components)), paths: paths_of(packs)?, trusted_symlinks: trusted,
+    }))
+}
+
+/// Where the programs of `packs` are. A later one wins, and what none says is where the first runtimes had it.
+priv fn paths_of(packs: [SignedPack]) -> Paths fails { Refused } {
+    let all: Map<str, str> = Map.new()
+    for (name, path) in [
+        ("bin", "dependencies/bin"), ("node", "dependencies/node/bin/node"), ("python", "dependencies/python/bin/python3"), ("nodeModules", "node_modules"),
+        ("nodeResolver", "cowork/node-resolver/register.mjs"),
+    ] { all.insert(name.clone(), path.clone()) }
+    for p in packs { p.manifest.provided_paths.for_each() { k, v => all.insert(k.clone(), v.clone()) } }
+    let known = read_json<Paths>(wire.encode<Map<str, str>>(all), "providedPaths")?
+    let kept: Map<str, std.json.Value> = Map.new()
+    let named = known.entries()
+    for (_, key) in OTHER_PATHS { for (name, path) in named { if name == key { kept.insert(name.clone(), loose.text(path)) } } }
+    known.others = kept
+    known
+}
+
+priv fn sorted(entries: Vec<(str, str)>) -> Vec<str> {
+    let all: Vec<str> = ["${name}=${path}" for (name, path) in entries]
+    all.sort()
+    all
+}
+
+fn value_of<T: wire.Json>(x: T) -> std.json.Value { std.json.Value.parse(wire.encode<T>(x)) catch { std.json.Bad { .. } => std.json.Value.Null } }
+
+priv fn read_list(text: str, name: str, key_id: str, made: (str, str)) -> Integrity fails { Refused } {
+    let list = read_json<Integrity>(text, name)?
+    if list.schema_version != 2 || list.algorithm != "Ed25519" { fail broken("Unsupported kind of ${name}") }
+    if list.key_id != key_id { fail not_signed("${name} names another key than the signature") }
+    if (list.runtime_version.clone(), list.asset.clone()) != made { fail broken("${name} is of another version or for another computer") }
+    let known: Set<str> = Set.new()
+    for f in list.files { known.insert(f.path.clone()) }
+    for needs in [list.components.clone(), list.entrypoints.clone()] {
+        let missing: Option<str> = .None
+        needs.for_each() { what, paths => for p in paths { if !known.contains(p) { missing = .Some("${what} needs ${p}, which isn't in ${name}") } } }
+        if missing is .Some(why) { fail broken(why) }
+    }
+    list
+}
+
+priv fn check_files(files: [Entry], trusted: [str], host: Host) fails { Refused } {
+    if files.len() > MOST_FILES { fail broken("It has more than ${MOST_FILES} files") }
+    let may_link: Set<str> = Set.new()
+    for t in trusted { may_link.insert(t.clone()) }
+    let seen: Set<str> = Set.new()
+    let bytes: u64 = 0
+    for f in files {
+        let path = checked_path(f.path, host)?
+        if f.sha256.is_none() && f.blake3.is_none() { fail broken("${path} has no hash") }
+        if f.kind is .Symlink && may_link.len() > 0 && !may_link.contains(path) { fail broken("Untrusted symlink in integrity manifest: ${path}") }
+        if !seen.insert(host.same_name(path)) { fail broken("Duplicate integrity entry for ${path}") }
+        // Not added up first, as that could be more than fits.
+        if f.size > MOST_BYTES - bytes { fail broken("Its files have more than ${MOST_BYTES} bytes") }
+        bytes += f.size
+    }
+    // Behind a link the file would be somewhere else.
+    for f in files {
+        let at = f.path.len()
+        while at > 0 {
+            at -= 1
+            if f.path.byte(at) == '/' && seen.contains(host.same_name(f.path[0..at].clone())) { fail broken("${f.path} is below something that isn't a folder") }
+        }
+    }
+}
+
+/// Whether the list has `text` as the file `name`.
+priv fn check_listed(files: [Entry], name: str, text: str) fails { Refused } {
+    for f in files {
+        if f.path != name { continue }
+        if !(f.kind is .File) || (f.sha256.is_none() && f.blake3.is_none()) { break }
+        let hashes = Hashes.new()
+        hashes.add(text)
+        if !hashes.fit(f) { fail broken("${name} isn't what was signed") }
+        return
+    }
+    fail broken("The signed list doesn't have ${name}")
+}
+
+/// The hashes that an [[Entry]] can have.
+pub struct Hashes { priv sha256: std.crypto.Sha256, priv blake3: std.hash.Blake3, priv len: u64 }
+
+pub fn Hashes.new() -> Hashes { Hashes { sha256: std.crypto.Sha256.new(), blake3: std.hash.Blake3.new(), len: 0 } }
+
+pub fn Hashes.add(mut h: Hashes, bytes: [u8]) {
+    h.sha256.update(bytes)
+    h.blake3.update(bytes)
+    h.len += bytes.len()
+}
+
+/// Whether all that was added is `e`. It ends the hashes.
+pub fn Hashes.fit(mut h: Hashes, e: Entry) -> bool {
+    let is_same = h.len == e.size && (e.sha256.is_some() || e.blake3.is_some())
+    if e.sha256 is .Some(hex) { is_same = is_same && std.text.eq_ignore_ascii_case(hex, std.enc.hex_str(h.sha256.finish())) }
+    if e.blake3 is .Some(hex) { is_same = is_same && std.text.eq_ignore_ascii_case(hex, std.enc.hex_str(h.blake3.finish())) }
+    is_same
+}
+
+fn broken(why: str) -> Refused { refused("Runtime integrity verification failed: ${why}") }

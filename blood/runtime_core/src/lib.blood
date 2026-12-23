@@ -1,0 +1,30 @@
+/// `runtime_core`: what makes a managed runtime trustworthy, and how programs are told where it is. A runtime is a folder with
+/// Node, Python, Git, uv and their packages, which Cowork downloads.
+///
+/// - [[Host]] is a kind of computer, and [[Source]] says where its runtimes are.
+/// - [[check_runtime]] checks a runtime's signature and its list of files. [[check_pack]] and [[check_packs]] do that for one that comes
+///   in parts. [[Hashes]] compares a file with the list.
+/// - [[Contents]] decides where each entry of an archive goes, or that the archive is no good. [[ZipTable]] reads ZIP files.
+/// - [[ShellEnv]] is the environment of a command, and [[shell_plan]] the shell for it.
+/// - [[PythonEnv]] is a Python environment, with the arguments that make uv build it.
+/// - [[redact_secrets]] is for what goes to a log.
+///
+/// The signature is Ed25519 over the bytes of the list, and the list has the size, BLAKE3 and SHA-256 of every file. So everything
+/// rests on Blood's own `std.crypto.ed25519_verify_bytes`, `Sha256` and `std.hash.Blake3`, which nobody has audited. The tests
+/// compare them with Rust's.
+///
+/// Different from Rust on purpose:
+/// - `runtime.json` has to match the signed list right away, not only when all files are compared.
+/// - Two packs can't have the same file. In Rust the later one wins.
+/// - Paths that only differ in case are refused everywhere, and so is a path below something that is a file or a link.
+/// - On Windows, so are the names of devices (`NUL`, `COM1.txt`), names that end in a dot or a space, and characters that Windows
+///   doesn't allow.
+/// - Only what the list names comes out of an archive, and only if it's of the same kind and size. The signature has to be at the
+///   top of the archive.
+/// - A ZIP file can't have anything before, between or after its entries, and they can't overlap. Names are always UTF-8.
+/// - A mirror in the local network may be the first address, but it needs TLS unless it's this computer.
+/// - Names of packages can't be options of uv.
+/// - The import in `NODE_OPTIONS` is added unless exactly this one is there. Rust also takes a longer path for it.
+/// - `COWORK_DESKTOP_PARENT_MANAGED` never gets to a command, in whatever case it's written.
+/// - On Windows the variable is always `PATH`. Rust keeps `Path` if it was that.
+namespace runtime_core

@@ -1,0 +1,109 @@
+/// Gets the archive of a runtime from its release.
+namespace runtimes
+
+/// The most that a file with checksums may have.
+priv const MOST_CHECKSUM: u64 = 16 * 1024
+
+/// How often the user sees how far it is.
+priv const SHOW_EVERY: u64 = 1024 * 1024
+
+priv const DOWNLOAD: str = ".download-"
+
+/// Nobody needs a download anymore that began this long ago.
+priv const OLD_NS: i64 = 24 * 3600 * 1_000_000_000
+
+/// Downloads the archive to `dir`, and compares it with the checksum that the release has for it.
+fn download(source: runtime_core.Source, version: str, dir: str, setup: Setup) -> Archive
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, ProgressOutput } fails { Error } {
+    try {
+        let asset = setup.host.asset()?
+        let name = runtime_core.archive_name(asset)
+        let url = source.archive_url(version, asset)?
+        let sums_url = std.url.parse("${url.text}.sha256") catch { std.Malformed { .. } => fail failed("Invalid runtime download URL ${url.text}") }
+        let expected = runtime_core.checksum_in(small_text(sums_url, setup)?, name)?
+        let file = config.join(dir, name)
+        let actual = download_to(file, url, version, setup)?
+        if actual != expected { fail failed("Downloaded runtime archive SHA-256 mismatch for ${name}: expected ${expected}, got ${actual}") }
+        Archive { file }
+    } catch {
+        Error { kind, message } => fail Error { kind, message }
+        runtime_core.Refused { message } => fail failed(message)
+        std.sys.IoError { kind, path } => fail failed("The Cowork runtime can't be downloaded: ${std.text.show(std.sys.io(kind, path))}")
+        inference.CallError { kind, message, .. } => fail if kind is .Aborted { stopped() } else { failed(message) }
+    }
+}
+
+priv fn open_url(url: std.url.Url, limits: model_http.DownloadLimits, setup: Setup) -> model_http.Download
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
+    let proxies = model_http.ProxySettings.from_env(setup.env)
+    let ask = model_http.DownloadAsk { what: "Failed to download ${url.text}", url: url.clone(), user_agent: "cowork", proxies: proxies.clone(), limits }
+    model_http.Download.open(ask) { at, to =>
+        let next = runtime_core.redirected(url, at, to) catch { runtime_core.Refused { message } => return .Err(inference.CallError { message, kind: .Refused }) }
+        // A name of the internet can still have an address in the user's network. A proxy looks up names by itself.
+        if next.host != url.host && !runtime_core.is_loopback(url) && proxies.is_direct(next) {
+            check_public(next.host) catch { e => return .Err(e) }
+        }
+        .Ok(next)
+    }?
+}
+
+/// The connection looks up the name once more, and could then get another answer.
+priv fn check_public(host: str) needs { std.sys.Dns } fails { inference.CallError } {
+    // `redirected` has seen it if it's an address.
+    if host.starts_with("[") { return }
+    let found = std.sys.Dns.resolve(host) catch { e => fail inference.CallError.network("no address for ${host}: ${std.text.show(e)}") }
+    for address in found {
+        if runtime_core.is_private_address(address) { fail inference.CallError { message: "refused redirect to ${host}, which has the address ${address}", kind: .Refused } }
+    }
+}
+
+priv fn small_text(url: std.url.Url, setup: Setup) -> str
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
+    let limits = setup.limits
+    limits.most_bytes = MOST_CHECKSUM
+    let file = open_url(url, limits, setup)?
+    defer file.close()
+    let all = std.bytes.Bytes.new()
+    while file.next()? is .Some(piece) { all.push_bytes(piece) }
+    std.text.from_utf8_lossy(all.view_of())
+}
+
+/// The SHA-256 of what came.
+priv fn download_to(path: str, url: std.url.Url, version: str, setup: Setup) -> str
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, ProgressOutput }
+    fails { inference.CallError, std.sys.IoError } {
+    ProgressOutput.show(runtime_core.Progress.downloaded(version, 0, .None, false))
+    let file = open_url(url, setup.limits, setup)?
+    defer file.close()
+    let total = file.promised()
+    ProgressOutput.show(runtime_core.Progress.downloaded(version, 0, total, false))
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, config.PRIVATE_FILE_MODE)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let hash = std.crypto.Sha256.new()
+    let (got, shown) = (0u64, 0u64)
+    while file.next()? is .Some(piece) {
+        hash.update(piece)
+        std.sys.Fs.write_all(fd, piece)?
+        got += piece.len()
+        if got - shown >= SHOW_EVERY {
+            ProgressOutput.show(runtime_core.Progress.downloaded(version, got, total, false))
+            shown = got
+        }
+    }
+    ProgressOutput.show(runtime_core.Progress.downloaded(version, got, total, true))
+    std.enc.hex_str(hash.finish())
+}
+
+/// A new folder for a download. Removes those of processes that ended before they could do it themselves.
+fn new_download_dir(root: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.wall().ns
+    for e in std.sys.Fs.list(root) ?? [] {
+        if !(e.kind is .Dir) || !e.name.starts_with(DOWNLOAD) { continue }
+        let path = config.join(root, e.name)
+        let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
+        if now - st.modified.ns > OLD_NS { std.sys.Fs.remove_tree(path) ?? () }
+    }
+    let dir = new_name(root, DOWNLOAD)
+    std.sys.Fs.create_dir_mode(dir, config.PRIVATE_DIR_MODE)?
+    dir
+}

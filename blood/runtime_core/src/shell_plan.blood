@@ -1,0 +1,55 @@
+/// How to start a shell for a command that the model wrote. The command stays as it is: what it needs is in the environment.
+namespace runtime_core
+
+pub struct ShellPlan {
+    /// The first one that this computer has is the one to start.
+    pub programs: Vec<str>,
+    pub args: Vec<str>,
+    /// If there is one, write it to a file and add its path to `args`. Then the command is too long for them.
+    pub script: Option<str> = .None,
+}
+
+/// Windows programs get at most 32,767 characters in all.
+priv const MOST_ENCODED: u64 = 30_000
+
+/// Neither shell reads the user's settings.
+pub fn shell_plan(command: str, os: std.os.Os) -> ShellPlan {
+    if !(os is .Windows) { return ShellPlan { programs: ["/bin/bash", "bash", "/bin/sh", "sh"], args: ["-c", command.clone()] } }
+    let script = powershell_script(command)
+    let units = std.bytes.Bytes.new()
+    for u in std.utf16.utf8_to_utf16(script) { units.push_u16_le(u) }
+    // PowerShell reads this without looking at quotes and the like.
+    let encoded = std.enc.base64_str(units, .Standard)
+    let args: Vec<str> = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"]
+    let is_long = encoded.len() > MOST_ENCODED
+    args.push(if is_long { "-File" } else { "-EncodedCommand" })
+    if !is_long { args.push(encoded) }
+    // Without the mark in front, Windows PowerShell 5.1 reads a file in the system's old encoding.
+    ShellPlan { programs: ["pwsh", "powershell.exe"], args, script: if is_long { .Some("\u{feff}${script}") } else { .None } }
+}
+
+/// Prints UTF-8, and ends with the exit code of the last program it ran. Both work in Windows PowerShell 5.1.
+priv fn powershell_script(command: str) -> str {
+    let before = r"try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}; $OutputEncoding = [System.Text.Encoding]::UTF8; $env:PYTHONUTF8 = '1'"
+    let after = r"if ((Test-Path -LiteralPath variable:\LASTEXITCODE)) { exit $LASTEXITCODE }"
+    "${before}\n${command}\n${after}"
+}
+
+/// The file names that `name` can have in a folder of `PATH`. Windows adds the endings in `endings`, its `PATHEXT`.
+pub fn program_names(name: str, endings: str, os: std.os.Os) -> Vec<str> {
+    let all: Vec<str> = [name.clone()]
+    if !(os is .Windows) { return all }
+    for raw in (if endings.trim() == "" { ".COM;.EXE;.BAT;.CMD" } else { endings }).split(";") {
+        let ending = std.text.ascii_lower_str(raw.trim())
+        if ending == "" { continue }
+        let full = if ending.starts_with(".") { "${name}${ending}" } else { "${name}.${ending}" }
+        if !all.contains(full) { all.push(full) }
+    }
+    all
+}
+
+/// Windows runs these only through another shell.
+pub fn is_batch_file(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    lower.ends_with(".cmd") || lower.ends_with(".bat")
+}

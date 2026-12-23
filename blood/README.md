@@ -63,6 +63,9 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `code_mode/` | `code_mode` | `crates/cowork-tools` (`code_mode_prompt`, search in `mcp_tools` and `catalog`) | Done. Tools as TypeScript signatures, the description of `codeMode` within a limit, the search for `tools.search` and `toolSearch`, and the definitions of the four tools. Runs nothing |
 | `sandbox_core/` | `sandbox_core` | Pure parts of `crates/cowork-sandbox` | Done (`caps: []`). Policies, the macOS profile, the arguments and system call filter for Linux, and which commands need approval |
 | `sandbox/` | `sandbox` | `crates/cowork-sandbox` | Done for macOS and Linux. Runs a command so that it only writes where it may. Windows has no sandbox yet, so commands need approval there |
+| `runtime_core/` | `runtime_core` | Pure parts of `crates/cowork-env` | Done (`caps: []`). Signatures and lists of the managed runtime, what may come out of its archive, ZIP files, and the environment of shells and of uv |
+| `runtimes/` | `runtimes` | `crates/cowork-env` | Done. Downloads, installs and checks the managed runtime (Node, Python, Git, uv), picks the shell for a command, and makes Python environments with uv. On Windows it can't install a runtime that has links |
+| `runtime_fixtures/` | `runtime_fixtures` | New | Makes small signed runtimes, packs and archives for tests. Only tests use it |
 | `live_turn/` | `live_turn` | New | A tool to try a provider, described below |
 | `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package for the Linux → Windows `--emit ir` CI check |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |
@@ -118,6 +121,14 @@ COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-sandbox --test integration b
 ```
 
 The tests in `sandbox/src/live_tests.blood` run real commands that try to get out, with made-up files in `/var/tmp`. On Linux they need `bwrap` and pass without testing anything if it's missing. Set `COWORK_TEST_NEEDS_SANDBOX=1` to make them fail then, as CI does.
+
+## Test the managed runtime against Rust
+
+`crates/cowork-env/tests/integration/blood_interop.rs` saves environments, shells, redacted texts, checksums and versions, and a small signed runtime as a ZIP file and as packs, in `crates/cowork-env/tests/fixtures/interop`. `runtimes/src/interop_tests.blood` makes the same and installs the same. After you change a format or a rule in Rust, write them again and make Blood match. From `blood/`:
+
+```sh
+COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-env --test integration blood_
+```
 
 ## Try a provider for real
 

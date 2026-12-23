@@ -1,0 +1,34 @@
+/// Starts the programs of a runtime once. That its bytes are right doesn't say that they run on this computer.
+namespace runtimes
+
+priv const PROGRAM_NS: u64 = 120 * 1_000_000_000
+priv const MOST_OUTPUT: u64 = 4 * 1024 * 1024
+
+priv const PYTHON_IMPORTS: str = "import docx,lxml,PIL,pandas,numpy,pypdf,pdfplumber,reportlab; print('ok')"
+priv const NODE_IMPORT: str = "const m = await import('@oai/artifact-tool'); console.log(Object.keys(m).length > 0 ? 'ok' : 'empty');\n"
+
+fn try_programs(r: runtime_core.Runtime, setup: Setup) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    let cwd = new_name(setup.temp, "cowork-runtime-verify-")
+    std.sys.Fs.create_dir_mode(cwd, config.PRIVATE_DIR_MODE) catch { e => fail unusable(e) }
+    defer { std.sys.Fs.remove_tree(cwd) ?? () }
+    let probe = config.join(cwd, "probe.mjs")
+    config.write_text_atomic(probe, NODE_IMPORT, .Some(config.PRIVATE_FILE_MODE)) catch { e => fail unusable(e) }
+    let env = runtime_core.ShellEnv {
+        base: setup.env.clone(), runtime: .Some(r.clone()), extra: [("PYTHONDONTWRITEBYTECODE", "1")], is_sandboxed: false, scratch: setup.temp.clone(),
+    }.build(std.os.target())
+    try_program(r.node, ["--version"], env, cwd)?
+    try_program(r.python, ["--version"], env, cwd)?
+    try_program(r.python, ["-c", PYTHON_IMPORTS], env, cwd)?
+    try_program(r.node, [probe], env, cwd)?
+    if r.git is .Some(git) { try_program(git, ["--version"], env, cwd)? }
+}
+
+priv fn try_program(file: str, args: Vec<str>, env: std.sys.EnvMap, cwd: str) needs { std.sys.Clock, std.sys.Process } fails { Error } {
+    let done = sandbox.execute(sandbox.Start { file: file.clone(), args: args.clone(), cwd: cwd.clone(), env: env.clone(), timeout_ns: PROGRAM_NS, most_output: MOST_OUTPUT })
+    if done.trouble is .Some(.Stopped) { fail stopped() }
+    if done.trouble.is_none() && done.exit_code == 0 { return }
+    let said = if done.stderr.trim() == "" { done.stdout.trim() } else { done.stderr.trim() }
+    let why = if done.trouble is .Some(.TimedOut) { "timed out after ${PROGRAM_NS / 1_000_000}ms" } else { "(exit ${done.exit_code}) ${said}" }
+    let short = runtime_core.redact_secrets(why)
+    fail failed("Installed runtime failed executable verification: ${file} ${std.text.join(args, " ")} failed: ${short[0..short.floor_char_boundary(2_000)]}")
+}

@@ -1,0 +1,61 @@
+/// What comes out of an archive.
+namespace runtime_core
+
+@derive(Copy, Eq, Show)
+pub enum ItemKind { File, Folder, Link }
+
+/// Something in an archive, as the archive has it.
+@derive(Eq, Show)
+pub struct Item {
+    pub path: str,
+    pub kind: ItemKind,
+    /// Of its bytes. A ZIP file has a link's target there.
+    pub size: u64 = 0,
+    pub is_executable: bool = false,
+}
+
+/// Lets out of an archive exactly what its signed list has, once each. Folders are the exception: they aren't on the list.
+pub struct Contents {
+    priv host: Host,
+    priv sizes: Map<str, (EntryKind, u64)>,
+    priv skipped: Vec<str>,
+    priv seen: Set<str>,
+    priv links: Vec<Link>,
+    priv folders: u64 = 0,
+}
+
+/// `skipped` are the files that carry the signature. We have read those already.
+pub fn Contents.new(files: [Entry], skipped: [str], host: Host) -> Contents {
+    let sizes: Map<str, (EntryKind, u64)> = Map.new()
+    for f in files { sizes.insert(f.path.clone(), (f.kind, f.size)) }
+    Contents { host: host.clone(), sizes, skipped: skipped.to_vec(), seen: Set.new(), links: [] }
+}
+
+/// Where to put `item`, or None to leave it out.
+pub fn Contents.place(mut c: Contents, item: Item) -> Option<str> fails { Refused } {
+    if item.kind is .Folder {
+        let name = std.text.strip_suffix(item.path, "/") catch { NotFound => item.path.clone() }
+        if name == "" || name == "." { return .None }
+        c.folders += 1
+        if c.folders > MOST_FILES { fail unsafe_archive("it has more than ${MOST_FILES} folders") }
+        return .Some(checked_path(name, c.host)?)
+    }
+    let path = checked_path(item.path, c.host)?
+    if c.skipped.contains(path) { return .None }
+    let .Some((kind, size)) = c.sizes.lookup(path) else { fail unsafe_archive("${path} isn't in the signed list") }
+    if (kind is .Symlink) != (item.kind is .Link) { fail unsafe_archive("${path} is of another kind than in the signed list") }
+    if kind is .File && size != item.size { fail unsafe_archive("${path} has another size than in the signed list") }
+    if !c.seen.insert(path.clone()) { fail unsafe_archive("it has ${path} twice") }
+    .Some(path)
+}
+
+pub fn Contents.add_link(mut c: Contents, path: str, target: str) { c.links.push(Link { path: path.clone(), target: target.clone() }) }
+
+/// At the end of the archive. The links come last, so that nothing can be written through one.
+pub fn Contents.finish(c: Contents) -> Vec<Link> fails { Refused } {
+    if c.seen.len() < c.sizes.len() {
+        c.sizes.for_each() { path, _ => if !c.seen.contains(path) { fail unsafe_archive("it doesn't have ${path}") } }
+    }
+    check_links(c.links, c.host)?
+    c.links.clone()
+}

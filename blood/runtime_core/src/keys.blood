@@ -1,0 +1,83 @@
+/// Who may sign a runtime.
+namespace runtime_core
+
+pub const RELEASE_KEY_ID: str = "cowork-runtime-release-1"
+
+/// As in `crates/cowork-env/src/manifest.rs`: an Ed25519 key in SubjectPublicKeyInfo, see RFC 8410.
+priv const RELEASE_KEY: str = "MCowBQYDK2VwAyEA0qoRsFDknvXPqHt2sOibJTPThM7rh/1UyU8g9L+fwIw="
+
+/// What stands in front of the 32 bytes of such a key.
+priv const KEY_INFO: [u8; 12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00]
+
+pub struct TrustedKeys { priv keys: Vec<(str, [u8; 32])> }
+
+/// Only the key of Cowork's own releases.
+pub fn TrustedKeys.official() -> TrustedKeys {
+    // It is fine, see the tests.
+    let key = parse_key(RELEASE_KEY) catch { Refused { .. } => return TrustedKeys.none() }
+    TrustedKeys { keys: [(RELEASE_KEY_ID, key)] }
+}
+
+pub fn TrustedKeys.none() -> TrustedKeys { TrustedKeys { keys: [] } }
+
+/// `key` is PEM, base64 or hex.
+pub fn TrustedKeys.add(mut t: TrustedKeys, id: str, key: str) fails { Refused } { t.keys.push((id.clone(), parse_key(key)?)) }
+
+fn TrustedKeys.find(t: TrustedKeys, id: str) -> Option<[u8; 32]> {
+    for (name, key) in t.keys { if name == id { return .Some(key) } }
+    .None
+}
+
+fn parse_key(raw: str) -> [u8; 32] fails { Refused } {
+    let body = ""
+    for line in raw.lines() { if !line.trim().starts_with("-----") { for part in std.text.split_whitespace(line) { body.push(part) } } }
+    if body == "" { fail refused("Empty Ed25519 public key") }
+    let bytes = try {
+        if body.len() == 64 { std.enc.hex_decode_vec(body)? } else { std.enc.base64_decode_vec(body, .Standard)? }
+    } catch { std.Malformed { .. } => fail refused("Invalid Ed25519 public key: it is neither hex nor base64") }
+    let from: u64 = if bytes.len() == 44 && bytes[0..12] == KEY_INFO { 12 } else { 0 }
+    if bytes.len() - from != 32 { fail refused("Unsupported Ed25519 public key byte length ${bytes.len()} (expected 32 raw or 44 SPKI DER)") }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = bytes[from + i] }
+    if is_weak_point(key) { fail refused("Invalid Ed25519 public key: non-canonical or small-order point") }
+    key
+}
+
+/// The points whose order divides 8, without their sign bits. With such a key, or such a first half of a signature, one
+/// signature can fit many messages.
+priv const SMALL_ORDER: [str; 5] = [
+    "0000000000000000000000000000000000000000000000000000000000000000", "0100000000000000000000000000000000000000000000000000000000000000",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+]
+
+/// Whether it's one of those, or a point written in a way that isn't the normal one.
+fn is_weak_point(point: [u8; 32]) -> bool {
+    let y = point
+    y[31] &= 0x7f
+    let is_too_large = y[31] == 0x7f && y[0] >= 0xed
+    for i in 1..31 { is_too_large = is_too_large && y[i] == 0xff }
+    is_too_large || config_core.one_of(std.enc.hex_str(y), SMALL_ORDER)
+}
+
+@derive(wire.Json)
+@wire.Json(lenient)
+priv struct Envelope { schema_version: u64, algorithm: str, key_id: str, signature: str }
+
+/// Checks the signature of `message`. `envelope` is the `.sig` file next to it. Returns the id of the key.
+fn check_signature(message: [u8], envelope: str, keys: TrustedKeys) -> str fails { Refused } {
+    let e = read_json<Envelope>(envelope, "signature")?
+    if e.schema_version != 1 { fail not_signed("Unsupported runtime signature schemaVersion ${e.schema_version}") }
+    if e.algorithm != "Ed25519" { fail not_signed("Unsupported runtime signature algorithm \"${e.algorithm}\"") }
+    let .Some(key) = keys.find(e.key_id) else { fail not_signed("Unknown or untrusted runtime signing key \"${e.key_id}\"") }
+    let signature = std.enc.base64_decode_vec(e.signature.trim(), .Standard) catch { std.Malformed { .. } => fail not_signed("The signature isn't base64") }
+    if signature.len() != 64 { fail not_signed("The signature has ${signature.len()} bytes, not 64") }
+    let point: [u8; 32] = [0; 32]
+    for i in 0..32 { point[i] = signature[i] }
+    // `ed25519_verify_bytes` doesn't say that it refuses these.
+    if is_weak_point(key) || is_weak_point(point) { fail not_signed("Non-canonical or small-order Ed25519 point") }
+    if !(std.crypto.ed25519_verify_bytes(key, message, signature) is .Valid) { fail not_signed("Ed25519 signature mismatch for key \"${e.key_id}\"") }
+    e.key_id
+}
+
+fn not_signed(why: str) -> Refused { refused("Runtime signature verification failed: ${why}") }

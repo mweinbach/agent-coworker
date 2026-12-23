@@ -1,0 +1,127 @@
+/// What the other tests start from: an empty home, archives of small runtimes, and a server on this computer.
+namespace runtimes
+
+/// Keeps what the user would see in a file.
+layer Written(path: str): ProgressOutput needs { std.sys.Fs } {
+    fn show(p: runtime_core.Progress) {
+        let fd = std.sys.Fs.open(path, .Append) catch { std.sys.IoError { .. } => return }
+        std.sys.Fs.write_all(fd, "${p.line()}\n") ?? ()
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+/// The phases in such a file, each only once in a row.
+fn phases_in(path: str) -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for line in text_of(path).lines() {
+        let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => continue }
+        let .Some(p) = loose.member(v, "progress") else { continue }
+        let phase = loose.text_at(p, "phase") ?? ""
+        if out.is_empty() || out[out.len() - 1] != phase { out.push(phase) }
+    }
+    std.text.join(out, " ")
+}
+
+/// For this computer, with `dir` for everything, and with the key of [[runtime_fixtures]].
+fn setup_in(dir: str, vars: [(str, str)]) -> Setup needs { std.sys.Env, std.sys.Fs } fails { runtime_core.Refused, std.sys.IoError, std.Malformed } {
+    let env: Vec<(str, str)> = [("PATH", "/usr/bin:/bin")]
+    for (k, v) in vars { env.push((k.clone(), v.clone())) }
+    let s = Setup.of_host(config.join(dir, "home/.cowork"), std.sys.EnvMap.from(env)?)
+    s.keys = runtime_core.TrustedKeys.none()
+    s.keys.add(runtime_fixtures.KEY_ID, runtime_fixtures.public_key())?
+    s.temp = config.join(dir, "temp")
+    s.limits = model_http.DownloadLimits { headers_ms: 5_000, idle_ms: 5_000, total_ms: 20_000, most_bytes: 1_000_000 }
+    std.sys.Fs.make_dir_all(s.temp)?
+    std.sys.Fs.make_dir_all(s.root())?
+    s
+}
+
+/// Removes what was installed. A test's folder can't be removed with a sealed one in it.
+fn clear(setup: Setup) needs { std.sys.Fs } { for e in std.sys.Fs.list(setup.root()) ?? [] { if e.kind is .Dir { let _ = is_removed(config.join(setup.root(), e.name)) } } }
+
+fn write_bytes(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
+
+/// An archive of `files` in `dir`.
+fn zip_in(dir: str, files: [runtime_fixtures.Made], version: str, setup: Setup) -> Archive needs { std.sys.Fs } fails { runtime_core.Refused, std.sys.IoError } {
+    let file = config.join(dir, "${version}.zip")
+    write_bytes(file, runtime_fixtures.signed_zip(files, version, setup.host.asset()?))?
+    Archive { file }
+}
+
+/// The files of a runtime, with one more or another one in place of the one with its path.
+fn files_with(f: runtime_fixtures.Made) -> Vec<runtime_fixtures.Made> {
+    let all = runtime_fixtures.files().filter({ x => x.path != f.path })
+    all.push(f.clone())
+    all
+}
+
+fn text_of(path: str) -> str needs { std.sys.Fs } { config.read_text_bounded(path, 1_000_000) ?? "nothing" }
+
+fn names_in(dir: str) -> str needs { std.sys.Fs } {
+    let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(dir) ?? []]
+    names.sort()
+    std.text.join(names, " ")
+}
+
+fn mode_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mode = std.sys.Fs.stat(path)?.mode & 0o777
+    "${mode >> 6}${(mode >> 3) & 7}${mode & 7}"
+}
+
+/// The version, or why there is none.
+fn said(move r: Result<runtime_core.Runtime, Error>) -> str { match move r { .Ok(x) => x.version.clone(), .Err(e) => e.message.clone() } }
+
+fn no_scripts() -> bool { std.os.target() is .Windows }
+
+/// What the server has at `path`.
+struct Page { path: str, body: Vec<u8> = [], to: str = "" }
+
+/// What `work` returns, and the paths that it asked the server for. It can't `assert`.
+fn with_server<T: std.Portable>(pages: |str| -> Vec<Page>, work: |str| -> T) -> (T, Vec<str>) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let base = "http://127.0.0.1:${port}"
+    let all = pages(base)
+    scope {
+        let server = fork { serve(listener, all) }
+        let got = work(base)
+        stop_server(port)
+        (got, server.join_ok())
+    }
+}
+
+priv fn stop_server(port: u16) needs { std.sys.Net } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { std.sys.IoError { .. } => return }
+    std.sys.Net.send(fd, "GET /stop HTTP/1.1\r\n\r\n") ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn serve(listener: std.os.Fd, pages: Vec<Page>) -> Vec<str> needs { std.sys.Net } {
+    let seen: Vec<str> = []
+    loop {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return seen }
+        defer std.sys.Net.close_quiet(move fd)
+        let path = asked_path(fd)
+        if path == "/stop" { return seen }
+        if path != "" { seen.push(path.clone()) }
+        let front = "404 Not Found\r\n"
+        let body: Vec<u8> = []
+        for p in pages {
+            if p.path != path { continue }
+            front = if p.to == "" { "200 OK\r\n" } else { "302 Found\r\nLocation: ${p.to}\r\n" }
+            body = p.body.clone()
+        }
+        std.sys.Net.send(fd, "HTTP/1.1 ${front}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n") ?? ()
+        std.sys.Net.send(fd, body) ?? ()
+    }
+}
+
+priv fn asked_path(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(got.view_of())
+        if text.contains("\r\n\r\n") { return text.split(" ")[1].clone() }
+        if (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) == 0 { return "" }
+    }
+}

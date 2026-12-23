@@ -5,6 +5,7 @@
 /// - [[credential_paths]] is what no command may see.
 /// - [[guard_server]] hides the server's own keys from commands. Call it first of all.
 /// - [[end_commands]] ends what the commands of a chat left running.
+/// - [[execute]] runs a program of our own, without any of that.
 /// - [[SandboxState]] is what the runs share. The server provides one [[KeptSandboxState]].
 ///
 /// Different from Rust on purpose, besides what [[sandbox_core]] lists:

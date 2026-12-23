@@ -1,0 +1,58 @@
+/// Python environments that uv makes from the runtime's own Python.
+namespace runtime_core
+
+@derive(Eq)
+pub struct PythonEnv {
+    pub dir: str,
+    pub bin: str,
+    pub python: str,
+    /// Where uv keeps packages.
+    pub cache: str,
+    pub is_offline: bool,
+    pub wheelhouse: Option<str> = .None,
+}
+
+/// uv never downloads a Python, or uses one that it downloaded for the user.
+priv const NO_OTHER_PYTHON: [(str, str); 3] = [("UV_PYTHON_PREFERENCE", "only-system"), ("UV_NO_MANAGED_PYTHON", "1"), ("UV_PYTHON_DOWNLOADS", "never")]
+
+priv const OFFLINE: [(str, str); 2] = [("UV_OFFLINE", "1"), ("UV_NO_INDEX", "1")]
+
+pub fn uv_cache(cowork_home: str, os: std.os.Os) -> str { join(join(cowork_home, "cache", os), "uv", os) }
+
+/// How uv puts packages from its cache into an environment. macOS can share the bytes until one of them changes.
+priv fn link_mode(os: std.os.Os) -> str { if os is .MacOs { "clone" } else if os is .Windows { "hardlink" } else { "copy" } }
+
+/// What uv itself gets. The rest of the user's environment could send it elsewhere.
+pub fn uv_env(ours: std.sys.EnvMap, env: PythonEnv, os: std.os.Os) -> std.sys.EnvMap {
+    let out = std.sys.EnvMap.empty_in(ours.case_mode())
+    if os is .Windows {
+        for name in ["SystemRoot", "WINDIR", "TEMP", "TMP", "PATHEXT", "ComSpec", "PATH"] { if ours.get(name) is .Some(value) { out = with(out, name, value) } }
+    } else { out = with(out, "PATH", "/usr/bin:/bin") }
+    out = with(out, "UV_CACHE_DIR", env.cache)
+    out = with(out, "UV_LINK_MODE", link_mode(os))
+    for (name, value) in NO_OTHER_PYTHON { out = with(out, name, value) }
+    if env.is_offline { for (name, value) in OFFLINE { out = with(out, name, value) } }
+    if env.wheelhouse is .Some(dir) { out = with(out, "UV_FIND_LINKS", dir) }
+    out
+}
+
+/// Makes the environment `env` for the Python `base`.
+pub fn uv_make_args(env: PythonEnv, base: str, os: std.os.Os) -> Vec<str> {
+    ["venv", "--no-project", "--python", base.clone(), "--cache-dir", env.cache.clone(), "--link-mode", link_mode(os), env.dir.clone()]
+}
+
+/// Installs `packages` in it. One that looks like an option is still a package.
+pub fn uv_install_args(env: PythonEnv, packages: [str], os: std.os.Os) -> Vec<str> {
+    let args: Vec<str> = ["pip", "install", "--python", env.python.clone(), "--cache-dir", env.cache.clone(), "--link-mode", link_mode(os)]
+    if env.is_offline {
+        args.push("--offline")
+        args.push("--no-index")
+    }
+    if env.wheelhouse is .Some(dir) {
+        args.push("--find-links")
+        args.push(dir.clone())
+    }
+    args.push("--")
+    for p in packages { args.push(p.clone()) }
+    args
+}

@@ -1,0 +1,72 @@
+namespace runtimes
+
+test "a shell for a command" {
+    if no_scripts() { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("runtimes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let shell = Shell.of("echo $$0", std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?, t.path())?
+        let command = shell.command.clone()
+        shell.close()
+        assert (command.file, std.text.join(command.args, "|")) == ("/bin/bash", "-c|echo $$0")
+        // The first that is there, as this PATH says.
+        config.write_text_atomic(config.join(t.path(), "b"), "", .Some(0o755))?
+        config.write_text_atomic(config.join(t.path(), "a"), "", .Some(0o644))?
+        let env = std.sys.EnvMap.from([("PATH", ":${t.path()}")])?
+        assert shell_in(["a", "b"], env, .Linux) == .Some(config.join(t.path(), "b"))
+        assert shell_in(["a", "c"], env, .Linux) == .Some("a")
+    }
+}
+
+/// What uv was asked to do, without the places. This stands for the real one, and makes what it would make.
+priv const FAKE_UV: str = """
+    #!/bin/sh
+    echo "$$1 $$2 $$UV_OFFLINE $$UV_PYTHON_DOWNLOADS [$$SECRET]" >> "$$0.log"
+    for last; do :; done
+    if [ "$$1" = venv ]; then mkdir -p "$$last/bin"; echo '#!/bin/sh' > "$$last/bin/python3"; exit 0; fi
+    echo "install $$last" >> "$$0.log"
+    if [ "$$last" = slow ]; then sleep 30 & echo $$! > "$$0.pid"; wait; fi
+    if [ "$$last" = bad ]; then echo "no such package" >&2; exit 2; fi
+    """
+
+test "a Python environment, and what stays if uv fails" {
+    if no_scripts() { return }
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("runtimes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = config.canonicalize(t.path())
+        let scratch = config.join(base, "scratch")
+        let w = PythonWish {
+            home: config.join(base, "home"), uv: .None, base: config.join(base, "python3"), timeout_ns: 20_000_000_000, packages: ["-e", "docx"],
+            env: std.sys.EnvMap.from([("SECRET", "x"), ("PATH", "/nowhere")])?, scratch: scratch.clone(),
+        }
+        let none = try make_python(w)
+        assert none is .Err(e) && e.message.starts_with("uv Python manager unavailable")
+        let uv = config.join(base, "uv")
+        config.write_text_atomic(uv, FAKE_UV, .Some(0o755))?
+        let made = make_python(w)?
+        assert made.python == config.join(made.bin, "python3") && made.dir.starts_with(config.join(scratch, "cowork-uv-venv-"))
+        assert made.cache == config.join(base, "home/cache/uv")
+        assert text_of("${uv}.log") == "venv --no-project 1 never []\npip install 1 never []\ninstall docx\n"
+        remove_python(made)
+        w.packages = ["bad"]
+        let bad = try make_python(w)
+        assert bad is .Err(e) && e.message.contains("exited with 2: no such package")
+        w.packages = ["slow"]
+        w.timeout_ns = 1_000_000_000
+        let slow = try make_python(w)
+        assert slow is .Err(e) && e.message.ends_with("timed out after 1000ms")
+        assert names_in(scratch) == ""
+        // It ends with all that it started.
+        let pid = std.num.parse_u64(text_of("${uv}.pid").trim())?
+        assert ends_soon(pid)
+    }
+}
+
+fn ends_soon(pid: u64) -> bool needs { std.sys.Process, std.tasks.Tasks } {
+    for _ in 0..100 {
+        if (try std.sys.Process.kill(pid, 0)).is_err() { return true }
+        std.tasks.sleep(std.time.millis(20)) ?? ()
+    }
+    false
+}

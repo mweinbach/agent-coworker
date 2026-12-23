@@ -42,6 +42,9 @@ fn proxy_on_way(url: std.url.Url, proxies: ProxySettings) -> Option<view Proxy> 
     if is_loopback(url) { .None } else { proxies.for_host(url.host) }
 }
 
+/// Whether a request to `url` goes to its server itself, and not to a proxy.
+pub fn ProxySettings.is_direct(s: ProxySettings, url: std.url.Url) -> bool { proxy_on_way(url, s).is_none() }
+
 /// Tries the addresses of `host` one after the other.
 priv fn dial_host(host: str, port: u16, deadline: Deadline) -> std.os.Fd
     needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {

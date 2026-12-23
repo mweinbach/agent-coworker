@@ -1,0 +1,35 @@
+namespace office_html
+
+priv fn text_of(text: str, move look: Look) -> Inline { .Text(Span { text: owned(text), look }) }
+
+test "names of fonts can't leave their place" {
+    let look = Look { font: .Some("A';color:red;x:'\"><b>&quot;&amp;"), size: .Some(10.5) }
+    let rich = Rich { blocks: [.Paragraph(Paragraph { inlines: [text_of("a", look)] })] }
+    assert write(rich) == "<p><span style=\"font-family:'Acolor:redx:b&amp;quot&amp;amp';font-size:10.5pt;\">a</span></p>"
+}
+
+test "spaces, tabs and lines stay" {
+    for text in [" a  b ", "\n", "\n\na", "a\n\n", "a \n b", "\ta\t", "   ", "a<b>&amp;\"c\""] {
+        for kind in [Kind.Body, .Code, .Quote, .Heading(6)] {
+            // Code with only blank lines is read as nothing, also in Rust.
+            if kind is .Code && text == "\n" { continue }
+            let rich = Rich { blocks: [.Paragraph(Paragraph { kind, inlines: [text_of(text, Look {})] })] }
+            // A space at an edge becomes one that doesn't break.
+            assert read(write(rich)).text().replace("\u{a0}", " ") == text
+        }
+    }
+}
+
+test "what no reader makes is written too" {
+    // Lists that begin deep, numbers that aren't, and a table with nothing.
+    let deep = Paragraph { list: .Some(ListMark { level: 255, continues: true, start: .Some(std.i64.MIN) }) }
+    let look = Look { size: .Some(std.f64.NAN) }
+    let odd = Paragraph { kind: .Heading(200), inlines: [text_of("", look)] }
+    let picture = Picture { bytes: [], width: .Some(std.f64.INFINITY), height: .Some(-1e300) }
+    let blocks: Vec<Block> = [.Paragraph(deep), .Paragraph(odd), .Table(Table { widths: [std.f64.NAN], header_rows: 9 }), .Table(Table { rows: [[]], header_rows: 9 })]
+    blocks.push(.Paragraph(Paragraph { inlines: [.Picture(picture)] }))
+    let html = write(Rich { blocks })
+    assert html.contains("<table style=\"border-collapse:collapse\"><colgroup><col style=\"width:0pt\"></colgroup></table>")
+    assert html.contains("<thead><tr></tr></thead></table>")
+    let _ = read(html)
+}

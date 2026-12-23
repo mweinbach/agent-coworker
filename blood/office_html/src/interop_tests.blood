@@ -1,0 +1,103 @@
+/// Rust wrote the cases, see `crates/cowork-office/src/blood_interop/office_html.rs`.
+namespace office_html
+
+test "documents are read and written as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/office_html/documents.json")?
+        assert all.len() == 10
+        for i in 0..all.len() {
+            let .Some(document) = all.at_view(i) else { continue }
+            let rich = read(document.get("html")?.as_str() ?? "")
+            assert office_fixtures.difference(description(rich), document.get("read")?.as_str() ?? "?") == ""
+            let written = write(rich)
+            assert office_fixtures.difference(written, document.get("written")?.as_str() ?? "?") == ""
+            assert office_fixtures.difference(description(read(written)), document.get("again")?.as_str() ?? "?") == ""
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn hashed(hash: u64, text: str) -> u64 {
+    let out = hash
+    for b in std.bytes.of_str(text) { out = (out ^ b.to_u64()) * 0x100_0000_01b3 }
+    (out ^ 0xff) * 0x100_0000_01b3
+}
+
+priv struct Random { state: u64, parts: Vec<str>, names: Vec<str>, values: Vec<str> }
+
+@overflow(wrap)
+priv fn Random.next(mut r: Random, count: u64) -> u64 {
+    r.state = r.state ^ r.state << 13
+    r.state = r.state ^ r.state >> 7
+    r.state = r.state ^ r.state << 17
+    r.state % count
+}
+
+priv fn Random.push_rules(mut r: Random, mut out: str) {
+    for _ in 0..=r.next(4) {
+        let name = r.next(r.names.len())
+        let value = r.next(r.values.len())
+        out.push("${r.names[name]}:${r.values[value]};")
+    }
+}
+
+priv const TAGS: [str; 12] = ["p", "span", "td", "li", "div", "b", "u", "s", "a", "sup", "h3", "x"]
+
+/// A document with styles at every element, some from a sheet.
+priv fn Random.styled(mut r: Random) -> str {
+    let out = "<style>"
+    for selector in ["p", ".k", "td.k", "SPAN.k, b", "div p"] {
+        out.push("$selector{")
+        r.push_rules(mut out)
+        out.push("}")
+    }
+    out.push("</style>")
+    for _ in 0..2 + r.next(8) {
+        let tag = TAGS[r.next(TAGS.len())]
+        let class = if r.next(3) == 0 { " class='j k'" } else { "" }
+        let rules = ""
+        r.push_rules(mut rules)
+        out.push("<$tag$class style='${rules.replace("'", "&#39;")}'>x y")
+        if r.next(2) == 0 { out.push("</$tag> z") }
+    }
+    out
+}
+
+priv fn Random.made_of_parts(mut r: Random) -> str {
+    let out = ""
+    for _ in 0..=r.next(60) { out.push(r.parts[r.next(r.parts.len())]) }
+    out
+}
+
+priv fn texts_of(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..value.len() { if value.at_view(i) is .Some(v) { out.push(v.as_str() ?? "?") } }
+    out
+}
+
+test "random documents are read and written as in Rust" {
+    provide { std.sys.Host } {
+        let file = office_fixtures.json("interop/office_html/random.json")?
+        let random = Random {
+            state: 0x9e37_79b9_7f4a_7c15,
+            parts: texts_of(file.get("parts")?),
+            names: texts_of(file.get("names")?),
+            values: texts_of(file.get("values")?),
+        }
+        let hashes = file.get("hashes")?
+        for name in ["parts", "styles"] {
+            let wanted = texts_of(hashes.get(name)?)
+            let made: Vec<str> = []
+            for _ in 0..wanted.len() {
+                let hash: u64 = 0xcbf2_9ce4_8422_2325
+                for _ in 0..100 {
+                    let html = if name == "styles" { random.styled() } else { random.made_of_parts() }
+                    let rich = read(html)
+                    hash = hashed(hashed(hashed(hash, description(rich)), write(rich)), html)
+                }
+                made.push(std.text.fmt_hex_u64(hash, 16))
+            }
+            assert made == wanted
+        }
+    }
+}

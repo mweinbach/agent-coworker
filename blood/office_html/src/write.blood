@@ -1,0 +1,298 @@
+/// Writes the model as HTML that word processors, mail programs, and browsers read.
+namespace office_html
+
+/// The content as an HTML fragment. Pictures are in it.
+pub fn write(rich: Rich) -> str {
+    let out = std.bytes.Bytes.new()
+    write_blocks(mut out, rich.blocks)
+    out.into_str_lossy()
+}
+
+fn push_escaped(mut out: std.bytes.Bytes, text: str) {
+    let bytes: [u8] = text
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        let name = match bytes[i] {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            _ => continue,
+        }
+        out.push_bytes(bytes[from..i])
+        out.push_str(name)
+        from = i + 1
+    }
+    out.push_bytes(bytes[from..])
+}
+
+fn push_color(mut out: std.bytes.Bytes, property: str, color: Option<drawing.Color>) {
+    let .Some(rgb) = color else { return }
+    out.push_str(property)
+    out.push_str(":#")
+    out.push_hex(rgb.r.to_u64() << 16 | rgb.g.to_u64() << 8 | rgb.b.to_u64(), 6, .Lower)
+    out.push_byte(';')
+}
+
+fn push_align(mut out: std.bytes.Bytes, align: Option<Align>) {
+    let .Some(side) = align else { return }
+    out.push_str(match side {
+        .Left => "text-align:left;",
+        .Center => "text-align:center;",
+        .Right => "text-align:right;",
+        .Justify => "text-align:justify;",
+    })
+}
+
+/// A number with at most four decimals.
+fn push_number(mut out: std.bytes.Bytes, value: f64) {
+    let text = ""
+    text.push_f64_trimmed(if drawing.is_finite(value) { value } else { 0.0 }, 4)
+    out.push_str(text)
+}
+
+fn write_blocks(mut out: std.bytes.Bytes, blocks: Vec<Block>) {
+    let lists: Vec<ListMark> = []
+    for block in blocks {
+        match block {
+            .Paragraph(p) => {
+                if p.list is .Some(mark) { begin_item(mut out, mut lists, mark) } else { end_lists(mut out, mut lists, 0) }
+                write_paragraph(mut out, p)
+            },
+            .Table(table) => {
+                end_lists(mut out, mut lists, 0)
+                write_table(mut out, table)
+            },
+            .Rule => {
+                end_lists(mut out, mut lists, 0)
+                out.push_str("<hr>")
+            },
+        }
+    }
+    end_lists(mut out, mut lists, 0)
+}
+
+/// Writes what is between the items of `lists` that are open and a paragraph with this mark.
+fn begin_item(mut out: std.bytes.Bytes, mut lists: Vec<ListMark>, mark: ListMark) {
+    let depth = mark.level.to_u64() + 1
+    if mark.continues && lists.len() == depth { return }
+    end_lists(mut out, mut lists, depth)
+    if lists.len() == depth {
+        let above = lists[depth - 1]
+        let goes_on = above.ordered == mark.ordered && above.list == mark.list && mark.start.is_none()
+        if goes_on { out.push_str("</li>") } else { end_lists(mut out, mut lists, depth - 1) }
+    }
+    while lists.len() < depth {
+        // A level that was skipped has no items of its own.
+        let is_last = lists.len() + 1 == depth
+        out.push_str(if mark.ordered { "<ol" } else { "<ul" })
+        if is_last {
+            if mark.start is .Some(start) {
+                out.push_str(" start=\"")
+                out.push_i64(start)
+                out.push_byte('"')
+            }
+        }
+        out.push_byte('>')
+        if !is_last { out.push_str("<li style=\"list-style-type:none\">") }
+        lists.push(mark)
+    }
+    out.push_str("<li>")
+}
+
+fn end_lists(mut out: std.bytes.Bytes, mut lists: Vec<ListMark>, depth: u64) {
+    while lists.len() > depth {
+        out.push_str(if lists[lists.len() - 1].ordered { "</li></ol>" } else { "</li></ul>" })
+        lists.truncate(lists.len() - 1)
+    }
+}
+
+fn write_paragraph(mut out: std.bytes.Bytes, p: Paragraph) {
+    let (tag, class) = match p.kind {
+        .Body => ("p", ""),
+        .Title => ("p", " class=\"MsoTitle\""),
+        .Subtitle => ("p", " class=\"MsoSubtitle\""),
+        .Heading(1) => ("h1", ""),
+        .Heading(2) => ("h2", ""),
+        .Heading(3) => ("h3", ""),
+        .Heading(4) => ("h4", ""),
+        .Heading(5) => ("h5", ""),
+        .Heading(_) => ("h6", ""),
+        .Quote => ("blockquote", ""),
+        .Code => ("pre", ""),
+    }
+    out.push_str("<$tag$class")
+    if p.right_to_left { out.push_str(" dir=\"rtl\"") }
+    if p.align.is_some() || p.page_break {
+        out.push_str(" style=\"")
+        push_align(mut out, p.align)
+        if p.page_break { out.push_str("page-break-before:always;") }
+        out.push_byte('"')
+    }
+    out.push_byte('>')
+    if p.inlines.len() == 0 { out.push_str("<br>") }
+    let ends_in_break = false
+    for i in 0..p.inlines.len() {
+        match p.inlines[i] {
+            .Text(span) => {
+                begin_link(mut out, span.link)
+                begin_look(mut out, span.look)
+                if p.kind is .Code {
+                    // A line break at the start or end of the element is not read.
+                    if i == 0 && span.text.starts_with("\n") { out.push_byte('\n') }
+                    push_escaped(mut out, span.text)
+                } else { push_spaced(mut out, span.text, i == 0, i + 1 == p.inlines.len()) }
+                end_look(mut out, span.look)
+                if span.link.is_some() { out.push_str("</a>") }
+                ends_in_break = span.text.ends_with("\n")
+            },
+            .Picture(picture) => {
+                begin_link(mut out, picture.link)
+                write_picture(mut out, picture)
+                if picture.link.is_some() { out.push_str("</a>") }
+                ends_in_break = false
+            },
+        }
+    }
+    if ends_in_break { out.push_str("<br>") }
+    out.push_str("</$tag>")
+}
+
+/// Text whose spaces, tabs, and line breaks stay when the HTML is read.
+priv fn push_spaced(mut out: std.bytes.Bytes, text: str, is_first: bool, is_last: bool) {
+    let bytes: [u8] = text
+    let is_after_space = is_first
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if !(b is ' ' | '\n' | '\t') {
+            is_after_space = false
+            continue
+        }
+        push_escaped(mut out, text[from..i])
+        from = i + 1
+        if b == '\n' { out.push_str("<br>") } else if b == '\t' { out.push_str("<span style=\"white-space:pre\">\t</span>") } else {
+            let is_kept = is_after_space || (if from < bytes.len() { bytes[from] == '\n' } else { is_last })
+            out.push_str(if is_kept { "&nbsp;" } else { " " })
+        }
+        is_after_space = b != '\t'
+    }
+    push_escaped(mut out, text[from..])
+}
+
+fn begin_link(mut out: std.bytes.Bytes, link: Option<str>) {
+    let .Some(address) = link else { return }
+    out.push_str("<a href=\"")
+    push_escaped(mut out, address)
+    out.push_str("\">")
+}
+
+fn begin_look(mut out: std.bytes.Bytes, look: Look) {
+    if has_style(look) {
+        out.push_str("<span style=\"")
+        if look.font is .Some(font) {
+            out.push_str("font-family:'")
+            for b in std.bytes.of_str(font) {
+                if b == '&' { out.push_str("&amp;") } else if !(b is '\'' | '"' | ';' | '\\' | '<' | '>') { out.push_byte(b) }
+            }
+            out.push_str("';")
+        }
+        if look.size is .Some(size) {
+            out.push_str("font-size:")
+            push_number(mut out, size)
+            out.push_str("pt;")
+        }
+        push_color(mut out, "color", look.color)
+        push_color(mut out, "background-color", look.highlight)
+        out.push_str("\">")
+    }
+    if look.bold { out.push_str("<b>") }
+    if look.italic { out.push_str("<i>") }
+    if look.underline { out.push_str("<u>") }
+    if look.strike { out.push_str("<s>") }
+    if look.subscript { out.push_str("<sub>") }
+    if look.superscript { out.push_str("<sup>") }
+    if look.code { out.push_str("<code>") }
+}
+
+fn end_look(mut out: std.bytes.Bytes, look: Look) {
+    if look.code { out.push_str("</code>") }
+    if look.superscript { out.push_str("</sup>") }
+    if look.subscript { out.push_str("</sub>") }
+    if look.strike { out.push_str("</s>") }
+    if look.underline { out.push_str("</u>") }
+    if look.italic { out.push_str("</i>") }
+    if look.bold { out.push_str("</b>") }
+    if has_style(look) { out.push_str("</span>") }
+}
+
+fn has_style(look: Look) -> bool { look.font.is_some() || look.size.is_some() || look.color.is_some() || look.highlight.is_some() }
+
+fn write_picture(mut out: std.bytes.Bytes, picture: Picture) {
+    let bytes: [u8] = picture.bytes
+    let is_jpeg = bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xd8
+    let is_gif = bytes.len() >= 3 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F'
+    out.push_str("<img src=\"data:image/")
+    out.push_str(if is_jpeg { "jpeg" } else if is_gif { "gif" } else { "png" })
+    out.push_str(";base64,")
+    out.push_str(std.enc.base64_str(bytes, .Standard))
+    out.push_byte('"')
+    push_pixels(mut out, "width", picture.width)
+    push_pixels(mut out, "height", picture.height)
+    if picture.alt.len() > 0 {
+        out.push_str(" alt=\"")
+        push_escaped(mut out, picture.alt)
+        out.push_byte('"')
+    }
+    out.push_byte('>')
+}
+
+/// Attributes count in pixels, of which there are 96 in an inch.
+fn push_pixels(mut out: std.bytes.Bytes, name: str, points: Option<f64>) {
+    let .Some(value) = points else { return }
+    out.push_str(" $name=\"")
+    push_number(mut out, std.f64.round(value / 0.75))
+    out.push_byte('"')
+}
+
+fn write_table(mut out: std.bytes.Bytes, table: Table) {
+    out.push_str("<table style=\"border-collapse:collapse\">")
+    if table.widths.len() > 0 {
+        out.push_str("<colgroup>")
+        for width in table.widths {
+            out.push_str("<col style=\"width:")
+            push_number(mut out, width)
+            out.push_str("pt\">")
+        }
+        out.push_str("</colgroup>")
+    }
+    for r in 0..table.rows.len() {
+        if r == 0 { out.push_str(if table.header_rows > 0 { "<thead>" } else { "<tbody>" }) }
+        if r > 0 && r == table.header_rows { out.push_str("</thead><tbody>") }
+        out.push_str("<tr>")
+        for cell in table.rows[r] { write_cell(mut out, cell, table.has_borders) }
+        out.push_str("</tr>")
+    }
+    if table.rows.len() > 0 { out.push_str(if table.rows.len() > table.header_rows { "</tbody>" } else { "</thead>" }) }
+    out.push_str("</table>")
+}
+
+fn write_cell(mut out: std.bytes.Bytes, cell: Cell, has_borders: bool) {
+    out.push_str("<td")
+    if cell.columns > 1 { out.push_str(" colspan=\"${cell.columns}\"") }
+    if cell.rows > 1 { out.push_str(" rowspan=\"${cell.rows}\"") }
+    out.push_str(" style=\"padding:2pt 5pt;")
+    if has_borders { out.push_str("border:1px solid #808080;") }
+    push_color(mut out, "background-color", cell.fill)
+    push_align(mut out, cell.align)
+    if cell.vertical_align is .Some(align) {
+        out.push_str(match align {
+            .Top => "vertical-align:top;",
+            .Middle => "vertical-align:middle;",
+            .Bottom => "vertical-align:bottom;",
+        })
+    }
+    out.push_str("\">")
+    write_blocks(mut out, cell.blocks)
+    out.push_str("</td>")
+}

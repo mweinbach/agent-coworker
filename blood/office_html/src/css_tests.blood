@@ -1,0 +1,77 @@
+namespace office_html
+
+priv fn rgb(r: u8, g: u8, b: u8) -> Paint { .Ink(drawing.Color.rgb(r, g, b)) }
+
+test "declarations and shorthands are read" {
+    let css = Css.parse("FONT: italic 700 12.0px/14px 'Helvetica Neue', serif; color:rgb(255 0 0 / 50%); background:#FFF url(x) ; text-align: center !important; font-family: \"A;B\"")
+    assert css.italic == .Some(true)
+    assert css.bold == .Some(true)
+    assert css.size == .Some(Size.Points(9.0))
+    assert css.color == rgb(255, 0, 0)
+    assert css.background == rgb(255, 255, 255)
+    assert css.align == .Some(Align.Center)
+    assert css.font == .Some("A;B")
+    assert color_of("rgba(0, 0, 0, 0)") == .Clear
+    assert color_of("#é") == .Unset
+    assert Css.parse("font-family: -apple-system, system-ui, Arial").font == .Some("Arial")
+}
+
+test "exact rules win" {
+    let sheet = Sheet {}
+    sheet.read("<!-- /* a */ p.a, .b {color: red; font-weight: bold} .a {color: blue} p {color: green} @media print { p { color: black } } div p {color: pink} @list l0:level1 {mso-level-number-format:bullet;} -->")
+    assert sheet.of("p", "a").color == rgb(255, 0, 0)
+    assert sheet.of("p", "").color == rgb(0, 128, 0)
+    assert sheet.of("div", "b x").bold == .Some(true)
+    assert sheet.list_format("l0", "level1") == "bullet"
+    assert sheet.list_format("l0", "level2") == ""
+}
+
+test "colors" {
+    assert color_of("#1af") == rgb(0x11, 0xaa, 0xff)
+    assert color_of("#1af8") == rgb(0x11, 0xaa, 0xff)
+    assert color_of("#12ab34") == rgb(0x12, 0xab, 0x34)
+    assert color_of("#12ab3456") == rgb(0x12, 0xab, 0x34)
+    assert color_of("#12") == .Unset
+    assert color_of("#") == .Unset
+    assert color_of("rgb(50%, 1e9, -4)") == rgb(128, 255, 0)
+    assert color_of("rgb(1,2)") == .Unset
+    assert color_of("rgb(") == .Unset
+    assert color_of("rgb(1,2,3,0%)") == .Clear
+}
+
+test "sizes" {
+    assert size_of("1.5in") == .Some(Size.Points(108.0))
+    assert size_of("12") == .Some(Size.Points(9.0))
+    assert size_of(" 50 % ") == .Some(Size.Times(0.5))
+    assert size_of("1e40em").is_none()
+    assert size_of("5-3px").is_none()
+    assert size_of("").is_none()
+    assert size_of("large") == .Some(Size.Points(13.5))
+}
+
+test "lines" {
+    assert side_of("1px solid rgb(1, 2, 3)") == .Drawn(Line { kind: .Solid, width: 0.75, color: drawing.Color.rgb(1, 2, 3) })
+    assert side_of("windowtext dashed") == .Drawn(Line { kind: .Dashed, width: 1.5 })
+    assert side_of("0 solid") == .Off
+    assert side_of("none") == .Off
+    assert side_of(")(( a") == .Off
+}
+
+/// Every end of a sheet, and each byte of it changed.
+test "damaged sheets" {
+    let text = "<!-- p.p1, .b é {margin: 0.0px; font: bold 12pt/1 \"A b\", serif; color: rgb(1,2,3)} /* x */ @media a { p {} } @list l0 {a:b!c} -->"
+    for end in 0..text.len() {
+        let sheet = Sheet {}
+        sheet.read(text[0..text.floor_char_boundary(end)])
+        assert sheet.rules.len() <= 2
+    }
+    for i in 0..text.len() {
+        let bytes = std.bytes.of_str(text)
+        for b in std.bytes.of_str("{};:,.'\"@/*!() \u{1}") {
+            bytes[i] = b
+            let sheet = Sheet {}
+            sheet.read(std.text.from_utf8_lossy(bytes))
+            assert sheet.rules.len() <= 4
+        }
+    }
+}

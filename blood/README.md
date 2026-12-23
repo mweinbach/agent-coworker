@@ -70,6 +70,9 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `mcp_files/` | `mcp_files` | `crates/cowork-mcp` (registry, credentials, plugins, tasks) | Done. Reads and changes the config, credentials and overrides, finds plugins, and remembers tasks that still run |
 | `mcp/` | `mcp` | `crates/cowork-mcp` | Done. Connects to MCP servers that are programs or on HTTP, keeps the connections between turns, calls their tools, and signs the user in |
 | `drawing/` | `drawing` | `crates/cowork-office/src/render/mod.rs` | Done (`caps: []`). Pages as lists of drawing steps, which every Office format lays out and every output draws |
+| `code_pages/` | `code_pages` | What `cowork-office` uses `encoding_rs` for | Done (`caps: []`). Text in the Windows, DOS, Mac, ISO 8859 and East Asian encodings, as WHATWG defines them. A Rust test writes its table |
+| `office_html/` | `office_html` | `crates/cowork-office/src/html/` | Done (`caps: []`). Reads formatted text that other programs copy as HTML, and writes ours |
+| `office_fixtures/` | `office_fixtures` | New | Reads the files that Rust wrote for the tests of the Office packages. Only tests use it |
 | `live_turn/` | `live_turn` | New | A tool to try a provider, described below |
 | `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package for the Linux → Windows `--emit ir` CI check |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |

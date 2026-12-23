@@ -1,0 +1,42 @@
+namespace office_html
+
+test "tags, text and references are told apart" {
+    let html = "a &lt; b &amp;amp; &eacute;&#8217;&#x2014;&#146;&nope; 1 < 2<!-- <b> --><B Class=\"x y\" title='a>b' hidden data=1>c</B ><style>p>b{}</STYLE>d<script>if(a<b){}</script><![if !x]>e<"
+    let out = ""
+    let at: u64 = 0
+    while next_token(html, mut at) is .Some(token) {
+        match token {
+            .Open(tag) => {
+                assert (tag.attr("class") ?? "?") == "x y"
+                assert (tag.attr("title") ?? "?") == "a>b"
+                assert (tag.attr("hidden") ?? "?") == ""
+                assert tag.number("data") == .Some(1)
+                out.push("[${tag.name}]")
+            },
+            .Close(name) => out.push("[/$name]"),
+            .Text(text) => out.push(text),
+            .Style(css) => out.push("{$css}"),
+        }
+    }
+    assert out == "a < b &amp; é’—’&nope; 1 < 2[b]c[/b]{p>b{}}de<"
+    assert at == html.len()
+    assert decode("&yuml;&nbsp;&euro;") == "ÿ\u{a0}€"
+}
+
+test "references that are none, or name no character" {
+    assert decode("&") == "&"
+    assert decode("&;") == "&;"
+    assert decode("&#;&#x;&#xg") == "&#;&#x;&#xg"
+    assert decode("&#0;&#xD800;&#x110000;&#99999999999999999999999;") == "\u{fffd}\u{fffd}\u{fffd}\u{fffd}"
+    assert decode("&#x10FFFF") == "\u{10ffff}"
+    assert decode("&ampx &amp&amp;") == "&ampx &&"
+    assert decode("&Alpha;&quot;&é") == "&Alpha;\"&é"
+}
+
+test "numbers of attributes" {
+    let tag = Tag { name: "x", attributes: [Attribute { name: "a", value: "\u{a0}-12px" }, Attribute { name: "b", value: "-" }, Attribute { name: "c", value: "99999999999999999999" }] }
+    assert tag.number("a") == .Some(-12)
+    assert tag.number("b").is_none()
+    assert tag.number("c").is_none()
+    assert tag.number("d").is_none()
+}

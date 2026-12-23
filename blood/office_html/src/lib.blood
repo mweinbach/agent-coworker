@@ -1,5 +1,255 @@
-/// `office_html`: text with formatting as HTML, for the clipboard.
+/// `office_html`: formatted text from the clipboard, for the Word, Excel, and PowerPoint editors.
+///
+/// [[read]] turns the HTML that browsers, Word, Excel, Google Docs, Apple's apps, and mail programs put on the clipboard into a
+/// small model that knows no file format, and [[write]] goes the other way. The input is not trusted: nothing in it is run or
+/// fetched, pictures only come from the HTML itself, and size, depth, and counts are bounded. Reading never fails. What isn't
+/// understood is read as text, and what is over a limit is left out ([[Rich]] has `is_cut`).
+///
+/// The reader is not a browser's. It goes over the tags once with a stack of bounded depth, so its work grows with the size of
+/// the input, whatever that is. It knows style rules for a tag or a class, which is what these programs write.
 ///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - Sizes are `f64`, as in `drawing`, and are written with at most four decimals. Colors are [[drawing.Color]].
+/// - Links, fonts and pictures are owned by each piece of text and not shared. So that many pieces with a long link can't take
+///   all memory, there is a limit for them together (`MAX_WEIGHT`), which sets `is_cut`. Rust has none.
+/// - Pieces of text with nothing in them, which Rust leaves behind for a bold space before a line break, are not in a paragraph.
+/// - The name of a font is escaped where it is written. In Rust a font with `&quot;` in its name ends the value of the style.
+/// - A table without rows is written without a stray `</thead>`.
+/// - A line break of Windows right after `<pre>` isn't a blank first line.
+/// - A part of a color such as `50%` is rounded from its exact value, and classes can have any white space between them.
 namespace office_html
+
+/// The content of a clipboard.
+@derive(Eq, Show)
+pub struct Rich {
+    pub blocks: Vec<Block> = []
+    /// Pictures that were left out: they are on the web, in a format no Office file can hold, or too many.
+    pub skipped_pictures: u64 = 0
+    /// Whether the end was left out because of a limit.
+    pub is_cut: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Block {
+    Paragraph(Paragraph)
+    Table(Table)
+    /// A line across the page.
+    Rule
+}
+
+/// What a paragraph is, so that it can take the look the document has for it.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Body
+    Title
+    Subtitle
+    /// From 1 to 6.
+    Heading(u8)
+    Quote
+    Code
+}
+
+@derive(Copy, Eq, Show)
+pub enum Align { Left, Center, Right, Justify }
+
+@derive(Copy, Eq, Show)
+pub enum VerticalAlign { Top, Middle, Bottom }
+
+@derive(Eq, Show)
+pub struct Paragraph {
+    pub kind: Kind = .Body
+    pub align: Option<Align> = .None
+    pub right_to_left: bool = false
+    /// Starts on a new page.
+    pub page_break: bool = false
+    pub list: Option<ListMark> = .None
+    /// Empty for a blank line.
+    pub inlines: Vec<Inline> = []
+}
+
+/// The place of a paragraph in a list.
+@derive(Copy, Eq, Show)
+pub struct ListMark {
+    /// Items with the same number are in one list and count on from each other.
+    pub list: u64 = 0
+    /// From 0 to 8.
+    pub level: u8 = 0
+    pub ordered: bool = false
+    /// The number of this item, when it isn't the next one.
+    pub start: Option<i64> = .None
+    /// Another paragraph of the item above, which has no bullet or number.
+    pub continues: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Inline {
+    Text(Span)
+    Picture(Picture)
+}
+
+/// Text with one look. A line break is `\n` and a tab is `\t`.
+@derive(Eq, Show)
+pub struct Span {
+    pub text: str = ""
+    pub look: Look = Look {}
+    /// A web, mail, or phone address, or `#name`. The usual color and underline of a link are not in its look.
+    pub link: Option<str> = .None
+}
+
+/// How text looks. Fields that are off or `None` are as the text around the paste.
+@derive(Eq, Show)
+pub struct Look {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub underline: bool = false
+    pub strike: bool = false
+    pub superscript: bool = false
+    pub subscript: bool = false
+    /// Program code inside a sentence.
+    pub code: bool = false
+    /// `None` for black too, which nearly every program writes for text without a color.
+    pub color: Option<drawing.Color> = .None
+    pub highlight: Option<drawing.Color> = .None
+    pub font: Option<str> = .None
+    /// Points, in halves.
+    pub size: Option<f64> = .None
+}
+
+/// A PNG, JPEG, or GIF picture.
+@derive(Eq, Show)
+pub struct Picture {
+    pub bytes: Vec<u8>
+    /// Points.
+    pub width: Option<f64> = .None
+    pub height: Option<f64> = .None
+    pub alt: str = ""
+    pub link: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct Table {
+    /// As in HTML: a cell that covers several rows is only in the first of them.
+    pub rows: Vec<Vec<Cell>> = []
+    /// Points, for as many columns from the left as are known.
+    pub widths: Vec<f64> = []
+    /// Rows at the top that are headings.
+    pub header_rows: u64 = 0
+    pub has_borders: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Cell {
+    pub blocks: Vec<Block> = []
+    pub columns: u64 = 1
+    pub rows: u64 = 1
+    pub fill: Option<drawing.Color> = .None
+    pub align: Option<Align> = .None
+    pub vertical_align: Option<VerticalAlign> = .None
+    /// The lines that the cell has by itself.
+    pub lines: Lines = Lines {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineKind { Solid, Dashed, Dotted, Double }
+
+@derive(Copy, Eq, Show)
+pub struct Line {
+    pub kind: LineKind = .Solid
+    /// Points.
+    pub width: f64
+    pub color: drawing.Color = drawing.BLACK
+}
+
+/// The lines around a cell.
+@derive(Eq, Show)
+pub struct Lines {
+    pub top: Option<Line> = .None
+    pub right: Option<Line> = .None
+    pub bottom: Option<Line> = .None
+    pub left: Option<Line> = .None
+}
+
+/// The text without formatting.
+pub fn Paragraph.text(p: Paragraph) -> str {
+    let out = ""
+    push_text_of(mut out, p)
+    out
+}
+
+/// The text without formatting, one line for each paragraph.
+pub fn Cell.text(cell: Cell) -> str {
+    let out = ""
+    push_text(mut out, cell.blocks)
+    out
+}
+
+/// The text without formatting: a line for each paragraph, and tabs between table cells.
+pub fn Rich.text(rich: Rich) -> str {
+    let out = ""
+    push_text(mut out, rich.blocks)
+    out
+}
+
+fn push_text_of(mut out: str, p: Paragraph) {
+    for inline in p.inlines { if inline is .Text(span) { out.push(span.text) } }
+}
+
+fn push_text(mut out: str, blocks: Vec<Block>) {
+    for b in 0..blocks.len() {
+        if b > 0 { out.push("\n") }
+        match blocks[b] {
+            .Paragraph(p) => push_text_of(mut out, p),
+            .Table(table) => for r in 0..table.rows.len() {
+                if r > 0 { out.push("\n") }
+                for c in 0..table.rows[r].len() {
+                    if c > 0 { out.push("\t") }
+                    push_text(mut out, table.rows[r][c].blocks)
+                }
+            },
+            .Rule => {},
+        }
+    }
+}
+
+/// Whether there is anything to paste. HTML of a picture on the web has only its address.
+pub fn Rich.has_content(rich: Rich) -> bool {
+    for block in rich.blocks {
+        let .Paragraph(p) = block else { return true }
+        for inline in p.inlines {
+            let .Text(span) = inline else { return true }
+            if trim_white(span.text).len() > 0 { return true }
+        }
+    }
+    false
+}
+
+/// What didn't come in, for people to read.
+pub fn Rich.left_out(rich: Rich) -> Option<str> {
+    let out = match rich.skipped_pictures {
+        0 => "",
+        1 => "A picture was left out because it wasn't on the clipboard.",
+        n => "$n pictures were left out because they weren't on the clipboard.",
+    }
+    if rich.is_cut {
+        if out.len() > 0 { out.push(" ") }
+        out.push("The end was left out because there was too much to paste.")
+    }
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+/// `text` without white space at its ends, of all kinds that Unicode has.
+fn trim_white(text: str) -> view str {
+    let from: u64 = 0
+    while from < text.len() {
+        let next = std.text.decode_char(text, from)
+        if !std.text.is_whitespace(next.c) { break }
+        from += next.len
+    }
+    let to = text.len()
+    while to > from {
+        let last = text.floor_char_boundary(to - 1)
+        if !std.text.is_whitespace(std.text.decode_char(text, last).c) { break }
+        to = last
+    }
+    text[from..to]
+}

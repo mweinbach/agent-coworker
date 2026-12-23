@@ -1,0 +1,194 @@
+namespace code_pages
+
+/// A character that an encoding doesn't have: the first one in the text.
+@derive(Copy, Eq, Show)
+pub struct Lost { pub char: u32 }
+
+/// Writes text in one encoding.
+pub struct Encoder {
+    priv encoding: Encoding
+    /// For each 256 characters, which 256 of `bytes` are theirs. The first 256 are 0.
+    priv blocks: Vec<u16>
+    /// One or two bytes for each character, or 0.
+    priv bytes: Vec<u16>
+}
+
+/// The characters of the encodings with two bytes are below this.
+const END: u32 = 0x30000
+
+pub fn Encoder.new(encoding: Encoding) -> Encoder {
+    let e = Encoder { encoding, blocks: [], bytes: [] }
+    if encoding is .Utf8 | .Utf16Le | .Utf16Be { return e }
+    for _ in 0..END / 256 { e.blocks.push(0) }
+    grow(mut e)
+    if page_start(encoding) is .Some(start) {
+        for i in 0..SINGLE_PAGE { put(mut e, code_at(start + i), (0x80 + i).to_u16()) }
+        return e
+    }
+    // The first pair that is put for a character stays.
+    match encoding {
+        .ShiftJis => {
+            put(mut e, 0x80, 0x80)
+            for i in 0..63 { put(mut e, 0xff61 + i.to_u32(), 0xa1 + i.to_u16()) }
+            put_japanese(mut e, 0x817c)
+            // The rows from 8272 on are there twice, and those from 8836 on are for private use.
+            for p in 0..11280 { if p < 8272 || p > 10715 { put(mut e, code_at(JIS0208 + p), shift_jis_pair(p)) } }
+        },
+        .EucJp => {
+            for i in 0..63 { put(mut e, 0xff61 + i.to_u32(), 0x8ea1 + i.to_u16()) }
+            put_japanese(mut e, 0xa1dd)
+            for p in 0..8836u64 { put(mut e, code_at(JIS0208 + p), pair(0xa1 + p / 94, 0xa1 + p % 94)) }
+        },
+        .EucKr => for p in 0..23940u64 { put(mut e, code_at(EUC_KR + p), pair(0x81 + p / 190, 0x41 + p % 190)) },
+        .Big5 => {
+            // What Hong Kong added below 0xA1 is only read. Six characters are there twice, and the second is meant.
+            for p in 5024..19782u64 {
+                let code = code_at(BIG5 + p)
+                let column = p % 157
+                let bytes = pair(0x81 + p / 157, column + (if column < 0x3f { 0x40 } else { 0x62 }))
+                let is_second_meant = code is 0x5341 | 0x5345 | 0x2550 | 0x255e | 0x2561 | 0x256a
+                if is_second_meant { set(mut e, code, bytes) } else { put(mut e, code, bytes) }
+            }
+        },
+        _ => {
+            if encoding is .Gbk { put(mut e, 0x20ac, 0x80) }
+            for p in 0..23940u64 {
+                let column = p % 190
+                put(mut e, code_at(GBK + p), pair(0x81 + p / 190, column + (if column < 0x3f { 0x40 } else { 0x41 })))
+            }
+            for i in 0..PRIVATE_CODES.len() { put(mut e, PRIVATE_CODES[i], PRIVATE_PAIRS[i]) }
+        },
+    }
+    e
+}
+
+/// Characters for private use that GB18030 had until 2022 for what Unicode didn't have yet, and their pairs.
+const PRIVATE_CODES: [u32; 18] = [
+    0xe78d, 0xe78e, 0xe78f, 0xe790, 0xe791, 0xe792, 0xe793, 0xe794, 0xe795, 0xe796, 0xe81e, 0xe826, 0xe82b, 0xe82c, 0xe832,
+    0xe843, 0xe854, 0xe864,
+]
+const PRIVATE_PAIRS: [u16; 18] = [
+    0xa6d9, 0xa6da, 0xa6db, 0xa6dc, 0xa6dd, 0xa6de, 0xa6df, 0xa6ec, 0xa6ed, 0xa6f3, 0xfe59, 0xfe61, 0xfe66, 0xfe67, 0xfe6d,
+    0xfe7e, 0xfe90, 0xfea0,
+]
+
+fn pair(lead: u64, trail: u64) -> u16 { (lead << 8 | trail).to_u16() }
+
+fn shift_jis_pair(pointer: u64) -> u16 {
+    let (row, column) = (pointer / 188, pointer % 188)
+    pair(row + (if row < 0x1f { 0x81 } else { 0xc1 }), column + (if column < 0x3f { 0x40 } else { 0x41 }))
+}
+
+/// The yen sign and the overline have the bytes of the backslash and the tilde, and the minus sign those of a wide one.
+fn put_japanese(mut e: Encoder, minus: u16) {
+    put(mut e, 0xa5, '\\')
+    put(mut e, 0x203e, '~')
+    put(mut e, 0x2212, minus)
+}
+
+fn grow(mut e: Encoder) { for _ in 0..256 { e.bytes.push(0) } }
+
+/// Keeps `bytes` for a character that has none yet.
+fn put(mut e: Encoder, code: u32, bytes: u16) { if code != 0 && bytes_of(e, code) == 0 { set(mut e, code, bytes) } }
+
+fn set(mut e: Encoder, code: u32, bytes: u16) {
+    let block = (code >> 8).to_u64()
+    if e.blocks[block] == 0 {
+        e.blocks[block] = (e.bytes.len() / 256).to_u16()
+        grow(mut e)
+    }
+    e.bytes[e.blocks[block].to_u64() * 256 + (code & 0xff).to_u64()] = bytes
+}
+
+fn bytes_of(e: Encoder, code: u32) -> u16 {
+    if code >= END { return 0 }
+    e.bytes[e.blocks[(code >> 8).to_u64()].to_u64() * 256 + (code & 0xff).to_u64()]
+}
+
+/// Adds one character, or returns `false` if the encoding doesn't have it. No encoding has half of a surrogate pair.
+pub fn Encoder.push(e: Encoder, char: u32, mut out: std.bytes.Bytes) -> bool {
+    if char > 0x10ffff || char >= 0xd800 && char < 0xe000 { return false }
+    match e.encoding {
+        .Utf8 => { let _ = out.push_scalar(char) },
+        .Utf16Le | .Utf16Be => {
+            if char < 0x10000 { push_unit(mut out, char, e.encoding) } else {
+                push_unit(mut out, 0xd800 + (char - 0x10000 >> 10), e.encoding)
+                push_unit(mut out, 0xdc00 + (char & 0x3ff), e.encoding)
+            }
+        },
+        _ => {
+            if char < 0x80 {
+                out.push_byte(char.to_u8())
+                return true
+            }
+            let found = bytes_of(e, char)
+            if found > 0xff { out.push_u16_be(found) } else if found > 0 { out.push_byte(found.to_u8()) } else {
+                if !(e.encoding is .Gb18030) || char == 0xe5e5 { return false }
+                let pointer = pointer_of_four(char)
+                out.push_byte((0x81 + pointer / 12600).to_u8())
+                out.push_byte((0x30 + pointer / 1260 % 10).to_u8())
+                out.push_byte((0x81 + pointer / 10 % 126).to_u8())
+                out.push_byte((0x30 + pointer % 10).to_u8())
+            }
+        },
+    }
+    true
+}
+
+fn push_unit(mut out: std.bytes.Bytes, unit: u32, encoding: Encoding) {
+    if encoding is .Utf16Le { out.push_u16_le(unit.to_u16()) } else { out.push_u16_be(unit.to_u16()) }
+}
+
+/// The text in the encoding. Fails with the first character that it doesn't have.
+pub fn Encoder.encode(e: Encoder, text: str) -> Vec<u8> fails { Lost } {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 4)
+    let lost = write_text(e, text, false, mut out)
+    if lost is .Some(char) { fail Lost { char } }
+    out.into_vec()
+}
+
+/// The text in the encoding, with `?` for each character that it doesn't have.
+pub fn Encoder.encode_lossy(e: Encoder, text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 4)
+    let _ = write_text(e, text, true, mut out)
+    out.into_vec()
+}
+
+/// Adds the text. Returns the first character that isn't in the encoding, and stops there if it `is_lossy` isn't set.
+fn write_text(e: Encoder, text: str, is_lossy: bool, mut out: std.bytes.Bytes) -> Option<u32> {
+    let bytes: [u8] = text
+    if e.encoding is .Utf8 {
+        out.push_bytes(bytes)
+        return .None
+    }
+    let is_wide = e.encoding is .Utf16Le | .Utf16Be
+    let lost: Option<u32> = .None
+    let at: u64 = 0
+    while at < bytes.len() {
+        if !is_wide && bytes[at] < 0x80 {
+            let end = ascii_end(bytes, at)
+            out.push_bytes(bytes[at..end])
+            at = end
+            continue
+        }
+        let next = std.text.decode_char(text, at)
+        at += next.len
+        if e.push(next.c, mut out) { continue }
+        if lost is .None { lost = .Some(next.c) }
+        if !is_lossy { return lost }
+        out.push_byte('?')
+    }
+    lost
+}
+
+/// The text in an encoding. Fails with the first character that it doesn't have. Keep an [[Encoder]] for many texts.
+pub fn encode(text: str, encoding: Encoding) -> Vec<u8> fails { Lost } {
+    if is_plain(text, encoding) { std.bytes.of_str(text) } else { Encoder.new(encoding).encode(text)? }
+}
+
+/// The text in an encoding, with `?` for each character that it doesn't have. Keep an [[Encoder]] for many texts.
+pub fn encode_lossy(text: str, encoding: Encoding) -> Vec<u8> {
+    if is_plain(text, encoding) { std.bytes.of_str(text) } else { Encoder.new(encoding).encode_lossy(text) }
+}
+
+fn is_plain(text: str, encoding: Encoding) -> bool { !(encoding is .Utf16Le | .Utf16Be) && std.bytes.is_ascii(text) }

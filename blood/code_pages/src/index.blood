@@ -1,0 +1,112 @@
+// Reads the table of `tables.blood`. It has the characters of all encodings in one row. An encoding has its part of it, where
+// a character is at the number that the standard calls its pointer, or for encodings with one byte at the byte less 128.
+//
+// The row is cut into blocks of 32. `BLOCKS` has for each block a lowest character and a place in `DIGITS`, in slots of 32 digits. If
+// the characters of a block are close to each other, `DIGITS` has one digit for each: 0 for none, or else one more than what it
+// is above the lowest. If not, the lowest is 0, and each character has three digits with 6 bits each. A digit is a printable
+// character from `%` on, without the backslash. Lines have 96 digits. So a character takes two reads, and no search.
+namespace code_pages
+
+const BLOCK: u64 = 32
+const SINGLE_PAGE: u64 = 128
+const WINDOWS_1252: u64 = SINGLE + 4 * SINGLE_PAGE
+
+@inline
+fn digit(c: u8) -> u32 {
+    let value = c.to_u32() - '%'
+    if c > '\\' { value - 1 } else { value }
+}
+
+@inline
+fn three_digits(digits: [u8], at: u64) -> u32 {
+    digit(digits[at]) << 12 | digit(digits[at + 1]) << 6 | digit(digits[at + 2])
+}
+
+/// The character at a place in the row, or 0 if none is there.
+fn code_at(place: u64) -> u32 {
+    let blocks: [u8] = BLOCKS
+    let digits: [u8] = DIGITS
+    let (block, column) = (place / BLOCK, place % BLOCK)
+    let entry = block * 6 + block / 16
+    let lowest = three_digits(blocks, entry)
+    let slot = three_digits(blocks, entry + 3).to_u64()
+    let start = slot * BLOCK + slot / 3
+    if lowest == 0 { return three_digits(digits, start + column * 3) }
+    let value = digit(digits[start + column])
+    if value == 0 { 0 } else { lowest + value - 1 }
+}
+
+/// Where the page of an encoding with one byte for each character starts.
+fn page_start(encoding: Encoding) -> Option<u64> {
+    let page: u64 = match encoding {
+        .Ibm866 => 0,
+        .Windows874 => 1,
+        .Windows1250 => 2,
+        .Windows1251 => 3,
+        .Windows1252 => 4,
+        .Windows1253 => 5,
+        .Windows1254 => 6,
+        .Windows1255 => 7,
+        .Windows1256 => 8,
+        .Windows1257 => 9,
+        .Windows1258 => 10,
+        .Macintosh => 11,
+        .MacCyrillic => 12,
+        .Koi8R => 13,
+        .Koi8U => 14,
+        .Iso8859Part2 => 15,
+        .Iso8859Part3 => 16,
+        .Iso8859Part4 => 17,
+        .Iso8859Part5 => 18,
+        .Iso8859Part6 => 19,
+        .Iso8859Part7 => 20,
+        .Iso8859Part8 => 21,
+        .Iso8859Part10 => 22,
+        .Iso8859Part13 => 23,
+        .Iso8859Part14 => 24,
+        .Iso8859Part15 => 25,
+        .Iso8859Part16 => 26,
+        .Ibm437 => 27,
+        .Ibm850 => 28,
+        .Ibm858 => 29,
+        .Utf8 | .Utf16Le | .Utf16Be | .ShiftJis | .EucJp | .Gbk | .Gb18030 | .EucKr | .Big5 => return .None,
+    }
+    .Some(SINGLE + page * SINGLE_PAGE)
+}
+
+// GB18030 writes what GBK doesn't have with four bytes. Up to `LAST_RUN` these are runs of characters, and from `FIRST_ABOVE` on
+// all characters above U+FFFF.
+const LAST_RUN: u32 = 39419
+const FIRST_ABOVE: u32 = 189000
+/// A character for private use that is where U+1E3F was before GBK got that.
+const ODD_POINTER: u32 = 7457
+const ODD_CODE: u32 = 0xe7c7
+
+/// The last place in a sorted list whose value isn't above `value`. The first one is never above it.
+fn run_of(starts: [u32], value: u32) -> u64 {
+    let (low, high) = (0u64, starts.len())
+    while high - low > 1 {
+        let middle = low + (high - low) / 2
+        if starts[middle] <= value { low = middle } else { high = middle }
+    }
+    low
+}
+
+/// The character with the number `pointer` among those of four bytes, or 0.
+fn code_of_four(pointer: u32) -> u32 {
+    if pointer == ODD_POINTER { return ODD_CODE }
+    if pointer <= LAST_RUN {
+        let run = run_of(RUN_POINTERS, pointer)
+        return RUN_CODES[run] + (pointer - RUN_POINTERS[run])
+    }
+    if pointer < FIRST_ABOVE || pointer - FIRST_ABOVE > 0xfffff { return 0 }
+    pointer - FIRST_ABOVE + 0x10000
+}
+
+/// The number of a character that GBK doesn't have. The first run starts with U+0080.
+fn pointer_of_four(code: u32) -> u32 {
+    if code == ODD_CODE { return ODD_POINTER }
+    if code > 0xffff { return code - 0x10000 + FIRST_ABOVE }
+    let run = run_of(RUN_CODES, code)
+    RUN_POINTERS[run] + (code - RUN_CODES[run])
+}

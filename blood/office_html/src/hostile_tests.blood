@@ -1,0 +1,97 @@
+/// The clipboard holds what any page or program put there.
+namespace office_html
+
+priv fn check_bounded(html: str) needs { std.test.Asserts } {
+    let rich = read(html)
+    assert rich.blocks.len() <= 50_000
+    let _ = rich.text()
+    let _ = write(rich)
+}
+
+test "many of one tag" {
+    for part in ["<div>", "<b>x", "<table><tr><td>", "<ul><li>", "<p>x", "<td>x", "</p>", "<b></b>", "<x>", "</x>"] { check_bounded(part.repeat(300_000)) }
+}
+
+test "endless comments, references and tags" {
+    for part in ["&", "&#", "&#1", "&amp", "<", "</", "<!-- ", "<!", "<style>", "<script>", "<svg></svg", "<a <", "<p a=\"", "=\"'", "&nbsp;", " \n", "\u{0}"] { check_bounded(part.repeat(300_000)) }
+}
+
+test "large attributes and sheets" {
+    check_bounded("<p ${"a=1 ".repeat(500_000)}>x")
+    check_bounded("<p class='${"a ".repeat(500_000)}'>x")
+    check_bounded("<p style='${"font:a b c d ".repeat(200_000)}'>x")
+    check_bounded("<p style='${"border:(".repeat(200_000)}'>x")
+    check_bounded("<p style='${"color:red;".repeat(200_000)}'>x")
+    check_bounded("<p style=\"${"font-family:',;".repeat(100_000)}\">x")
+    check_bounded("<style>${"/**/.a{color:red}".repeat(100_000)}</style><p class=a>x")
+    check_bounded("<style>${"a{".repeat(400_000)}")
+    check_bounded("<style>${"@media{".repeat(200_000)}</style>")
+    check_bounded("<style>${"/*".repeat(400_000)}</style>")
+    check_bounded("<style>${"a,".repeat(400_000)}{color:red}</style>")
+    check_bounded("<p style='mso-list:l0 level1 lfo1'>x".repeat(50_000))
+    check_bounded("<img src='data:image/png;base64,iVBORw0KGgo='>".repeat(50_000))
+}
+
+/// Much that is short in the HTML and long in the model.
+test "what grows is bounded" {
+    // A long link at each of many pieces of text.
+    let link = "<a href='#${"x".repeat(1900)}'>"
+    let pieces = read("$link${"<b>x</b>y".repeat(200_000)}")
+    assert pieces.is_cut
+    let count: u64 = 0
+    for block in pieces.blocks { if block is .Paragraph(p) { count += p.inlines.len() } }
+    assert count > 60_000 && count < 70_000
+    // Columns in each of many tables.
+    let columns = read("<table><col span=512 width=9><col span=512 width=9><tr><td>x</table>".repeat(20_000))
+    assert columns.is_cut
+    assert columns.blocks.len() < 15_000
+    // Cells that cover many columns, and lists with new names.
+    check_bounded("<table><tr><td colspan=512 width=9>".repeat(30_000))
+    let lists = ""
+    for i in 0..5000 { lists.push("<p style='mso-list:l$i level9 x'>a") }
+    check_bounded(lists)
+}
+
+test "one paragraph with very many pieces" {
+    // Each line takes back the space before it, and that must not copy the text.
+    check_bounded("a <br>".repeat(400_000))
+    check_bounded("a <br> \t<i> </i>".repeat(100_000))
+    check_bounded("<pre>${"a \t\n".repeat(400_000)}")
+}
+
+/// Every end of a document, and bytes of it changed.
+test "damaged documents" {
+    let html = "<style>p.a, li {font: bold 9pt/1 'A b'; border: 1px solid red}\n@list l0:level1 {mso-level-number-format:bullet}</style><table border=1><col width=9><thead><tr><th colspan=2 align=right>é&eacute;</thead><tr><td><ol start=3><li value=5>a<p style='mso-list:l0 level1 lfo1'><span style='mso-list:Ignore'>1.&nbsp;</span>b</ol></table><pre>\n 😀</pre><img alt='x' src='data:image/gif;base64,R0lGODdh'><a href=\"#b\">c</a><!-- d --><h1>e<br></h1>"
+    let whole = read(html)
+    assert whole.blocks.len() == 4
+    for end in 0..html.len() {
+        let rich = read(html[0..html.floor_char_boundary(end)])
+        assert rich.blocks.len() <= 5
+        let _ = write(rich)
+    }
+    let bytes = std.bytes.of_str(html)
+    for i in 0..bytes.len() {
+        let was = bytes[i]
+        for b in std.bytes.of_str("<>/='\"&;{}0 \n\u{1}") {
+            bytes[i] = b
+            let rich = read(std.text.from_utf8_lossy(bytes))
+            let again = read(write(rich))
+            assert words(again.text()) == words(rich.text())
+        }
+        bytes[i] = was
+    }
+}
+
+/// The text without any white space.
+priv fn words(text: str) -> str {
+    let out = ""
+    for c in text.chars() { if !std.text.is_whitespace(c) { out.push_char(c) } }
+    out
+}
+
+test "tables too deep are read as text" {
+    let nested = read("${"<table><tr><td>a".repeat(9)}${"</table>b".repeat(9)}")
+    assert nested.is_cut
+    assert words(nested.text()) == "aaaaaaaaabbbbbbbbb"
+    assert read("${"<i>".repeat(150)}<table><tr><td>a</table>b").text() == "a\nb"
+}

@@ -1,0 +1,411 @@
+/// Splits HTML into tags and text. It never fails: what isn't a tag is text.
+namespace office_html
+
+/// Attributes kept for one tag. The rest are read past.
+const MAX_ATTRIBUTES: u64 = 40
+
+enum Token {
+    Open(Tag)
+    Close(str)
+    Text(str)
+    /// What a `<style>` element holds.
+    Style(str)
+}
+
+/// The names are in lower case.
+struct Tag { name: str = "", attributes: Vec<Attribute> = [] }
+
+struct Attribute { name: str, value: str }
+
+fn Tag.attr(tag: Tag, name: str) -> Option<view str> from { tag } {
+    for i in 0..tag.attributes.len() { if tag.attributes[i].name == name { return .Some(tag.attributes[i].value) } }
+    .None
+}
+
+/// A whole number, with whatever follows it left out.
+fn Tag.number(tag: Tag, name: str) -> Option<i64> {
+    let .Some(value) = tag.attr(name) else { return .None }
+    let value = trim_white(value)
+    let from: u64 = if value.starts_with("-") { 1 } else { 0 }
+    let end = from
+    while end < value.len() && is_digit(value.byte(end)) { end += 1 }
+    if end == from { return .None }
+    whole_number(value[0..end])
+}
+
+fn whole_number(text: str) -> Option<i64> {
+    .Some(std.num.parse_i64(text) catch { std.Malformed { .. } | std.Overflow { .. } => return .None })
+}
+
+/// With the letters from A to Z in lower case.
+fn lower(text: str) -> str { owned(std.text.ascii_lower_str(text)) }
+
+/// A copy that can be kept, also of a part of another text.
+fn owned(text: str) -> str {
+    let out = ""
+    out.push(text)
+    out
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn is_letter(b: u8) -> bool { b | 0x20 >= 'a' && b | 0x20 <= 'z' }
+
+/// What HTML and CSS take as white space.
+fn is_space(b: u8) -> bool { b == ' ' || b >= 9 && b <= 13 && b != 11 }
+
+/// The next tag or text from `at` on, which moves past it.
+fn next_token(html: str, mut at: u64) -> Option<Token> {
+    let bytes: [u8] = html
+    while at < bytes.len() {
+        let end = tag_start(bytes, at)
+        if end > at {
+            let text = decode(html[at..end])
+            at = end
+            return .Some(.Text(text))
+        }
+        // A byte that says what kind of tag it is comes after "<".
+        let next = bytes[at + 1]
+        if next == '!' || next == '?' {
+            let is_comment = html[at..].starts_with("<!--")
+            at = if is_comment { past(html, at + 4, "-->") } else { past(html, at, ">") }
+            continue
+        }
+        if next == '/' {
+            let from = at + 2
+            at = std.bytes.find_byte(bytes, from, bytes.len(), '>')
+            let name = trim_white(html[from..at])
+            at = std.num.min(at + 1, bytes.len())
+            let end: u64 = 0
+            while end < name.len() && !is_space(name.byte(end)) && name.byte(end) != '/' { end += 1 }
+            return .Some(.Close(lower(name[0..end])))
+        }
+        at += 1
+        let tag = read_tag(html, mut at)
+        match tag.name {
+            "style" => return .Some(.Style(raw(html, mut at, "style"))),
+            "script" | "title" | "textarea" | "iframe" | "noscript" | "template" | "xml" | "svg" | "math" | "object" => {
+                let _ = raw(html, mut at, tag.name)
+            },
+            _ => return .Some(.Open(tag)),
+        }
+    }
+    .None
+}
+
+/// Where the next tag starts.
+fn tag_start(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    loop {
+        at = std.bytes.find_byte(bytes, at, bytes.len(), '<')
+        if at + 1 >= bytes.len() { return bytes.len() }
+        let next = bytes[at + 1]
+        if next == '/' || next == '!' || next == '?' || is_letter(next) { return at }
+        at += 1
+    }
+}
+
+/// The place after the next `end`, or the end of the text.
+fn past(html: str, from: u64, end: str) -> u64 {
+    if std.text.find_sub_in(html, from, html.len(), end) is .Some(at) { at + end.len() } else { html.len() }
+}
+
+/// What is before the end tag of an element that holds no other tags.
+fn raw(html: str, mut at: u64, name: str) -> str {
+    let from = at
+    let end = html.len()
+    let next = at
+    while std.text.find_sub_in(html, next, html.len(), "</") is .Some(found) {
+        next = found + 2
+        let to = html.floor_char_boundary(std.num.min(next + name.len(), html.len()))
+        if std.text.eq_ignore_ascii_case(html[next..to], name) {
+            end = found
+            break
+        }
+    }
+    at = past(html, end, ">")
+    owned(html[from..end])
+}
+
+/// A tag from its name on.
+fn read_tag(html: str, mut at: u64) -> Tag {
+    let bytes: [u8] = html
+    let from = at
+    while at < bytes.len() && !is_space(bytes[at]) && bytes[at] != '/' && bytes[at] != '>' { at += 1 }
+    let tag = Tag { name: lower(html[from..at]) }
+    loop {
+        while at < bytes.len() && (is_space(bytes[at]) || bytes[at] == '/') { at += 1 }
+        if at >= bytes.len() { return tag }
+        if bytes[at] == '>' {
+            at += 1
+            return tag
+        }
+        // A stray "=" starts a name.
+        let start = at
+        at += 1
+        while at < bytes.len() && !is_space(bytes[at]) && !(bytes[at] is '/' | '>' | '=') { at += 1 }
+        let name = html[start..at]
+        while at < bytes.len() && is_space(bytes[at]) { at += 1 }
+        let (value_from, value_to) = (at, at)
+        if at < bytes.len() && bytes[at] == '=' {
+            at += 1
+            while at < bytes.len() && is_space(bytes[at]) { at += 1 }
+            value_from = at
+            if at < bytes.len() && bytes[at] is '"' | '\'' {
+                value_from += 1
+                value_to = std.bytes.find_byte(bytes, value_from, bytes.len(), bytes[at])
+                at = std.num.min(value_to + 1, bytes.len())
+            } else {
+                while at < bytes.len() && !is_space(bytes[at]) && bytes[at] != '>' { at += 1 }
+                value_to = at
+            }
+        }
+        if tag.attributes.len() < MAX_ATTRIBUTES {
+            tag.attributes.push(Attribute { name: lower(name), value: decode(html[value_from..value_to]) })
+        }
+    }
+}
+
+/// The text that character references stand for.
+fn decode(text: str) -> str {
+    let bytes: [u8] = text
+    let next = std.bytes.find_byte(bytes, 0, bytes.len(), '&')
+    if next == bytes.len() { return owned(text) }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    while next < bytes.len() {
+        out.push_bytes(bytes[at..next])
+        let (code, length) = reference(text, next)
+        let _ = out.push_scalar(code)
+        at = next + length
+        next = std.bytes.find_byte(bytes, at, bytes.len(), '&')
+    }
+    out.push_bytes(bytes[at..])
+    out.into_str_lossy()
+}
+
+/// The character that a reference at `at` stands for, and the length of it. For what is no reference, that is the `&`.
+fn reference(text: str, at: u64) -> (u32, u64) {
+    let bytes: [u8] = text
+    let from = at + 1
+    let end = from
+    let code: u32 = 0
+    if from < bytes.len() && bytes[from] == '#' {
+        from += 1
+        let is_hex = from < bytes.len() && bytes[from] | 0x20 == 'x'
+        if is_hex { from += 1 }
+        end = from
+        while end < bytes.len() {
+            let .Some(digit) = digit_of(bytes[end], is_hex) else { break }
+            // Once it is too large for a character it stays so.
+            if code < 0x110000 { code = code * (if is_hex { 16 } else { 10 }) + digit }
+            end += 1
+        }
+        if end == from { return ('&', 1) }
+        // Old Word and Windows files use these for quotation marks and dashes.
+        if code >= 0x80 && code <= 0x9f { code = WINDOWS[(code - 0x80).to_u64()] }
+        if code == 0 || code > 0x10ffff || code >= 0xd800 && code < 0xe000 { code = 0xfffd }
+    } else {
+        while end < bytes.len() && end - from < 12 && (is_digit(bytes[end]) || is_letter(bytes[end])) { end += 1 }
+        code = named(text[from..end])
+        if code == 0 { return ('&', 1) }
+    }
+    if end < bytes.len() && bytes[end] == ';' { end += 1 }
+    (code, end - at)
+}
+
+fn digit_of(b: u8, is_hex: bool) -> Option<u32> {
+    if is_digit(b) { return .Some((b - '0').to_u32()) }
+    let lower = b | 0x20
+    if is_hex && lower >= 'a' && lower <= 'f' { .Some((lower - 'a').to_u32() + 10) } else { .None }
+}
+
+/// The characters of the bytes from 0x80 to 0x9F in Windows-1252, or 0.
+const WINDOWS: [u32; 32] = [
+    0x20ac, 0, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0, 0x17d, 0, 0, 0x2018, 0x2019,
+    0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0, 0x17e, 0x178,
+]
+
+/// The character that a name stands for, or 0. These are the names that people meet.
+fn named(name: str) -> u32 {
+    match name {
+        "AElig" => 0xc6,
+        "Aacute" => 0xc1,
+        "Acirc" => 0xc2,
+        "Agrave" => 0xc0,
+        "Aring" => 0xc5,
+        "Atilde" => 0xc3,
+        "Auml" => 0xc4,
+        "Ccedil" => 0xc7,
+        "Dagger" => 0x2021,
+        "Delta" => 0x394,
+        "ETH" => 0xd0,
+        "Eacute" => 0xc9,
+        "Ecirc" => 0xca,
+        "Egrave" => 0xc8,
+        "Euml" => 0xcb,
+        "Iacute" => 0xcd,
+        "Icirc" => 0xce,
+        "Igrave" => 0xcc,
+        "Iuml" => 0xcf,
+        "NewLine" => 0xa,
+        "Ntilde" => 0xd1,
+        "OElig" => 0x152,
+        "Oacute" => 0xd3,
+        "Ocirc" => 0xd4,
+        "Ograve" => 0xd2,
+        "Omega" => 0x3a9,
+        "Oslash" => 0xd8,
+        "Otilde" => 0xd5,
+        "Ouml" => 0xd6,
+        "Prime" => 0x2033,
+        "Scaron" => 0x160,
+        "Sigma" => 0x3a3,
+        "THORN" => 0xde,
+        "Tab" => 0x9,
+        "Uacute" => 0xda,
+        "Ucirc" => 0xdb,
+        "Ugrave" => 0xd9,
+        "Uuml" => 0xdc,
+        "Yacute" => 0xdd,
+        "Yuml" => 0x178,
+        "aacute" => 0xe1,
+        "acirc" => 0xe2,
+        "acute" => 0xb4,
+        "aelig" => 0xe6,
+        "agrave" => 0xe0,
+        "alpha" => 0x3b1,
+        "amp" => 0x26,
+        "apos" => 0x27,
+        "aring" => 0xe5,
+        "asymp" => 0x2248,
+        "atilde" => 0xe3,
+        "auml" => 0xe4,
+        "bdquo" => 0x201e,
+        "beta" => 0x3b2,
+        "brvbar" => 0xa6,
+        "bull" => 0x2022,
+        "ccedil" => 0xe7,
+        "cedil" => 0xb8,
+        "cent" => 0xa2,
+        "checkmark" => 0x2713,
+        "circ" => 0x2c6,
+        "copy" => 0xa9,
+        "curren" => 0xa4,
+        "dagger" => 0x2020,
+        "darr" => 0x2193,
+        "deg" => 0xb0,
+        "delta" => 0x3b4,
+        "divide" => 0xf7,
+        "eacute" => 0xe9,
+        "ecirc" => 0xea,
+        "egrave" => 0xe8,
+        "emsp" => 0x2003,
+        "ensp" => 0x2002,
+        "epsilon" => 0x3b5,
+        "equiv" => 0x2261,
+        "eth" => 0xf0,
+        "euml" => 0xeb,
+        "euro" => 0x20ac,
+        "fnof" => 0x192,
+        "frac12" => 0xbd,
+        "frac14" => 0xbc,
+        "frac34" => 0xbe,
+        "gamma" => 0x3b3,
+        "ge" => 0x2265,
+        "gt" => 0x3e,
+        "hArr" => 0x21d4,
+        "harr" => 0x2194,
+        "hearts" => 0x2665,
+        "hellip" => 0x2026,
+        "iacute" => 0xed,
+        "icirc" => 0xee,
+        "iexcl" => 0xa1,
+        "igrave" => 0xec,
+        "infin" => 0x221e,
+        "int" => 0x222b,
+        "iquest" => 0xbf,
+        "iuml" => 0xef,
+        "lambda" => 0x3bb,
+        "laquo" => 0xab,
+        "larr" => 0x2190,
+        "ldquo" => 0x201c,
+        "le" => 0x2264,
+        "lowast" => 0x2217,
+        "loz" => 0x25ca,
+        "lrm" => 0x200e,
+        "lsaquo" => 0x2039,
+        "lsquo" => 0x2018,
+        "lt" => 0x3c,
+        "macr" => 0xaf,
+        "mdash" => 0x2014,
+        "micro" => 0xb5,
+        "middot" => 0xb7,
+        "minus" => 0x2212,
+        "mu" => 0x3bc,
+        "nbsp" => 0xa0,
+        "ndash" => 0x2013,
+        "ne" => 0x2260,
+        "not" => 0xac,
+        "ntilde" => 0xf1,
+        "oacute" => 0xf3,
+        "ocirc" => 0xf4,
+        "oelig" => 0x153,
+        "ograve" => 0xf2,
+        "omega" => 0x3c9,
+        "ordf" => 0xaa,
+        "ordm" => 0xba,
+        "oslash" => 0xf8,
+        "otilde" => 0xf5,
+        "ouml" => 0xf6,
+        "para" => 0xb6,
+        "part" => 0x2202,
+        "permil" => 0x2030,
+        "phi" => 0x3c6,
+        "pi" => 0x3c0,
+        "plusmn" => 0xb1,
+        "pound" => 0xa3,
+        "prime" => 0x2032,
+        "prod" => 0x220f,
+        "quot" => 0x22,
+        "rArr" => 0x21d2,
+        "radic" => 0x221a,
+        "raquo" => 0xbb,
+        "rarr" => 0x2192,
+        "rdquo" => 0x201d,
+        "reg" => 0xae,
+        "rlm" => 0x200f,
+        "rsaquo" => 0x203a,
+        "rsquo" => 0x2019,
+        "sbquo" => 0x201a,
+        "scaron" => 0x161,
+        "sect" => 0xa7,
+        "shy" => 0xad,
+        "sigma" => 0x3c3,
+        "squ" => 0x25a1,
+        "sum" => 0x2211,
+        "sup1" => 0xb9,
+        "sup2" => 0xb2,
+        "sup3" => 0xb3,
+        "szlig" => 0xdf,
+        "tau" => 0x3c4,
+        "theta" => 0x3b8,
+        "thinsp" => 0x2009,
+        "thorn" => 0xfe,
+        "tilde" => 0x2dc,
+        "times" => 0xd7,
+        "trade" => 0x2122,
+        "uacute" => 0xfa,
+        "uarr" => 0x2191,
+        "ucirc" => 0xfb,
+        "ugrave" => 0xf9,
+        "uml" => 0xa8,
+        "uuml" => 0xfc,
+        "yacute" => 0xfd,
+        "yen" => 0xa5,
+        "yuml" => 0xff,
+        "zwj" => 0x200d,
+        "zwnj" => 0x200c,
+        _ => 0,
+    }
+}

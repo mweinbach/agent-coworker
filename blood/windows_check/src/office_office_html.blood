@@ -1,4 +1,10 @@
 namespace windows_check
 
 /// The biggest entry points of `office_html`, so that they are compiled.
-fn check_office_html() {}
+fn check_office_html() {
+    let rich = office_html.read("<table><tr><td>a<ul><li>b</ul></table>")
+    let _ = office_html.write(rich)
+    let _ = rich.text()
+    let _ = rich.left_out()
+    let _ = rich.has_content()
+}

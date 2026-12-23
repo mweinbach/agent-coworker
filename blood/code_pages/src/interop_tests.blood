@@ -1,0 +1,259 @@
+/// Rust wrote the cases with `encoding_rs`, see `crates/cowork-office/src/blood_interop/code_pages.rs`.
+namespace code_pages
+
+/// The encodings with the names that they have in the files.
+priv const NAMED: [(str, Encoding); 33] = [
+    ("Ibm866", .Ibm866),
+    ("Windows874", .Windows874),
+    ("Windows1250", .Windows1250),
+    ("Windows1251", .Windows1251),
+    ("Windows1252", .Windows1252),
+    ("Windows1253", .Windows1253),
+    ("Windows1254", .Windows1254),
+    ("Windows1255", .Windows1255),
+    ("Windows1256", .Windows1256),
+    ("Windows1257", .Windows1257),
+    ("Windows1258", .Windows1258),
+    ("Macintosh", .Macintosh),
+    ("MacCyrillic", .MacCyrillic),
+    ("Koi8R", .Koi8R),
+    ("Koi8U", .Koi8U),
+    ("Iso8859p2", .Iso8859Part2),
+    ("Iso8859p3", .Iso8859Part3),
+    ("Iso8859p4", .Iso8859Part4),
+    ("Iso8859p5", .Iso8859Part5),
+    ("Iso8859p6", .Iso8859Part6),
+    ("Iso8859p7", .Iso8859Part7),
+    ("Iso8859p8", .Iso8859Part8),
+    ("Iso8859p10", .Iso8859Part10),
+    ("Iso8859p13", .Iso8859Part13),
+    ("Iso8859p14", .Iso8859Part14),
+    ("Iso8859p15", .Iso8859Part15),
+    ("Iso8859p16", .Iso8859Part16),
+    ("ShiftJis", .ShiftJis),
+    ("EucJp", .EucJp),
+    ("Gbk", .Gbk),
+    ("Gb18030", .Gb18030),
+    ("EucKr", .EucKr),
+    ("Big5", .Big5),
+]
+
+/// FNV-1a over byte strings with 0xFF after each.
+@overflow(wrap)
+priv fn hashed(hash: u64, bytes: [u8]) -> u64 {
+    let out = hash
+    for b in bytes { out = (out ^ b.to_u64()) * 0x100_0000_01b3 }
+    (out ^ 0xff) * 0x100_0000_01b3
+}
+
+priv const EMPTY: u64 = 0xcbf2_9ce4_8422_2325
+
+priv fn hex(hash: u64) -> str { std.text.fmt_hex_u64(hash, 16) }
+
+priv fn list_of(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..value.len() { if value.at_view(i) is .Some(v) { out.push(v.as_str() ?? "?") } }
+    out
+}
+
+/// Which rows of `rows` differ from `made`.
+priv fn wrong_rows(name: str, made: Vec<str>, rows: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if made.len() != rows.len() { return ["$name has ${rows.len()} rows"] }
+    for i in 0..made.len() { if made[i] != rows[i] { out.push("$name $i") } }
+    out
+}
+
+test "every byte is read as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/code_pages/decoding.json")?
+        let high: Vec<u8> = []
+        for b in 0x80..0x100 { high.push(b.to_u8()) }
+        for (name, encoding) in NAMED {
+            let own = all.get(name)?
+            if own.as_str() is .Some(text) {
+                assert office_fixtures.difference(decode(high, encoding), text) == ""
+                continue
+            }
+            let singles: Vec<str> = []
+            for b in high { singles.push(decode([b], encoding)) }
+            assert wrong_rows(name, singles, list_of(own.get("singles")?)) == []
+        }
+        assert decode(high, .Ibm437) == (all.get("Ibm437")?.as_str() ?? "?")
+        assert decode(high, .Ibm850) == (all.get("Ibm850")?.as_str() ?? "?")
+        assert decode(high, .Ibm858) == (all.get("Ibm858")?.as_str() ?? "?")
+    }
+}
+
+test "every pair is read as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/code_pages/decoding.json")?
+        let tested: u64 = 0
+        for (name, encoding) in NAMED {
+            let own = all.get(name)?
+            if own.as_str().is_some() { continue }
+            tested += 1
+            let made: Vec<str> = []
+            for lead in 0x80..0x100 {
+                let hash = EMPTY
+                for trail in 0..0x100 { hash = hashed(hash, decode([lead.to_u8(), trail.to_u8()], encoding)) }
+                made.push(hex(hash))
+            }
+            assert wrong_rows(name, made, list_of(own.get("rows")?)) == []
+        }
+        assert tested == 6
+    }
+}
+
+test "characters of three and four bytes are read as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/code_pages/decoding.json")?
+        let made: Vec<str> = []
+        for lead in 0x80..0x100 {
+            let hash = EMPTY
+            for trail in 0..0x100 { hash = hashed(hash, decode([0x8f, lead.to_u8(), trail.to_u8()], .EucJp)) }
+            made.push(hex(hash))
+        }
+        assert wrong_rows("EucJp", made, list_of(all.get("EucJp three bytes")?)) == []
+        let four: Vec<str> = []
+        for row in 0..32 {
+            let hash = EMPTY
+            for i in 0..1260 { hash = hashed(hash, decode(four_bytes(row * 1260 + i), .Gb18030)) }
+            four.push(hex(hash))
+        }
+        assert wrong_rows("Gb18030", four, list_of(all.get("Gb18030 four bytes")?)) == []
+        let hash = EMPTY
+        for i in 0..3999u64 { hash = hashed(hash, decode(four_bytes(i * 397), .Gb18030)) }
+        assert hex(hash) == (all.get("Gb18030 every 397th")?.as_str() ?? "?")
+    }
+}
+
+priv fn four_bytes(pointer: u64) -> Vec<u8> {
+    [
+        (0x81 + pointer / 12600).to_u8(),
+        (0x30 + pointer / 1260 % 10).to_u8(),
+        (0x81 + pointer / 10 % 126).to_u8(),
+        (0x30 + pointer % 10).to_u8(),
+    ]
+}
+
+/// The blocks of 256 characters whose bytes aren't those of Rust.
+priv fn wrong_blocks(name: str, encoding: Encoding, blocks: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let encoder = Encoder.new(encoding)
+    let bytes = std.bytes.Bytes.new()
+    for block in 0..0x1100u32 {
+        if block >= 0x300 && (!(encoding is .Gb18030) || block % 0x55 != 0) { continue }
+        let hash = EMPTY
+        let has_some = false
+        for code in block << 8..block + 1 << 8 {
+            bytes.clear()
+            if code < 0xd800 || code > 0xdfff { if encoder.push(code, mut bytes) { has_some = true } }
+            hash = hashed(hash, bytes)
+        }
+        let key = std.text.fmt_hex_u64(block.to_u64(), 3)
+        let wanted = if blocks.get_view(key) is .Some(v) { v.as_str() ?? "?" } else { "" }
+        if wanted != (if has_some { hex(hash) } else { "" }) { out.push("$name $key") }
+    }
+    out
+}
+
+test "every character is written as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/code_pages/encoding.json")?
+        for (name, encoding) in NAMED { assert wrong_blocks(name, encoding, all.get(name)?) == [] }
+    }
+}
+
+test "bytes that are no text are read as in Rust" {
+    provide { std.sys.Host } {
+        let file = office_fixtures.json("interop/code_pages/damaged.json")?
+        let inputs = made_up_bytes()
+        let all = file.get("read")?
+        let first = std.bytes.Bytes.new()
+        for i in 0..100 { first.push_bytes(inputs[i]) }
+        assert std.text.to_hex(first.into_vec()) == (file.get("inputs")?.as_str() ?? "?")
+        check_damaged("Utf8", .Utf8, inputs, all)?
+        check_damaged("Utf16Le", .Utf16Le, inputs, all)?
+        check_damaged("Utf16Be", .Utf16Be, inputs, all)?
+        for (name, encoding) in NAMED { check_damaged(name, encoding, inputs, all)? }
+    }
+}
+
+priv fn check_damaged(name: str, encoding: Encoding, inputs: Vec<Vec<u8>>, all: std.json.Value) needs { std.test.Asserts } fails { NotFound } {
+    let own = all.get(name)?
+    let shown = own.get("shown")?
+    for i in 0..12 {
+        if shown.get_view(std.text.to_hex(inputs[i])) is .Some(text) { assert decode(inputs[i], encoding) == (text.as_str() ?? "?") }
+    }
+    let made: Vec<str> = []
+    for row in 0..inputs.len() / 100 {
+        let hash = EMPTY
+        for i in 0..100 { hash = hashed(hash, decode(inputs[row * 100 + i], encoding)) }
+        made.push(hex(hash))
+    }
+    assert wrong_rows(name, made, list_of(own.get("rows")?)) == []
+}
+
+priv const ODD_BYTES: [u8; 24] = [
+    0x00, 0x0a, 0x30, 0x35, 0x39, 0x3a, 0x40, 0x41, 0x5c, 0x7e, 0x7f, 0x80, 0x81, 0x8e, 0x8f, 0x9f, 0xa0, 0xa1, 0xc8, 0xdc,
+    0xe0, 0xfc, 0xfe, 0xff,
+]
+
+@overflow(wrap)
+priv fn next_random(mut state: u64, count: u64) -> u64 {
+    state = state ^ state << 13
+    state = state ^ state >> 7
+    state = state ^ state << 17
+    state % count
+}
+
+/// The same bytes that Rust made up.
+priv fn made_up_bytes() -> Vec<Vec<u8>> {
+    let state: u64 = 0x9e37_79b9_7f4a_7c15
+    let out: Vec<Vec<u8>> = []
+    for _ in 0..4000 {
+        let bytes: Vec<u8> = []
+        for _ in 0..=next_random(mut state, 12) {
+            if next_random(mut state, 3) == 0 { bytes.push(next_random(mut state, 256).to_u8()) } else { bytes.push(ODD_BYTES[next_random(mut state, 24)]) }
+        }
+        out.push(bytes)
+    }
+    out
+}
+
+test "numbers of pages, fonts and languages are as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/code_pages/pages.json")?
+        let charsets = all.get("charsets")?
+        for c in 0..256u64 {
+            let wanted = if charsets.get_view("$c") is .Some(v) { v.as_u64() } else { Option.None<u64> }
+            let made: Option<u64> = if page_of_charset(c.to_u8()) is .Some(page) { .Some(page.to_u64()) } else { .None }
+            assert (c, made) == (c, wanted)
+        }
+        let names = all.get("names")?
+        let hash = EMPTY
+        for id in 0..65536u64 {
+            hash = hashed(hash, "${page_of_language(id.to_u16())}")
+            let made = language_name(id.to_u16())
+            if made.is_none() && id > 0x2000 { continue }
+            let wanted: Option<str> = if names.get_view("$id") is .Some(v) { v.as_str() } else { Option.None<str> }
+            assert (id, made) == (id, wanted)
+        }
+        assert hex(hash) == (all.get("languages")?.as_str() ?? "?")
+        let every: Vec<u8> = []
+        for b in 0..256 { every.push(b.to_u8()) }
+        let read = all.get("read")?
+        for page in 0..65536u64 {
+            let known = Encoding.of_page(page.to_u16())
+            let .Some(wanted) = read.get_view("$page") else { continue }
+            let text = wanted.as_str() ?? "?"
+            // Rust reads page 858 as 850.
+            assert (page, decode_page(every, page.to_u16())) == (page, if page == 858 { text.replace("ı", "€") } else { text })
+            assert page == 42 || known.is_some()
+        }
+        assert decode_page(every, 1200) == decode(every, .Windows1252)
+        assert decode_page(every, 7) == decode(every, .Windows1252)
+        assert decode_page(every, 28592) == decode(every, .Iso8859Part2)
+    }
+}

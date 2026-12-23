@@ -1,0 +1,110 @@
+namespace code_pages
+
+test "pages have an encoding" {
+    assert Encoding.of_page(1251) == .Some(Encoding.Windows1251)
+    assert Encoding.of_page(936) == .Some(Encoding.Gbk)
+    assert Encoding.of_page(54936) == .Some(Encoding.Gb18030)
+    assert Encoding.of_page(65001) == .Some(Encoding.Utf8)
+    assert Encoding.of_page(SYMBOLS).is_none()
+    assert Encoding.of_page(0).is_none()
+}
+
+test "text of files is read in its page" {
+    assert decode_page([0xcf, 0xf0, 0xe8], 1251) == "При"
+    assert decode_page([0x93, 0xfa, 0x96, 0x7b], 932) == "日本"
+    assert decode_page([0x80], 9999) == "€"
+    assert decode_page([0xd5], 858) == "€"
+    assert decode_page([0xd5], 850) == "ı"
+    // Fonts for pictures have them in a range of their own.
+    assert decode_page([0x09, 0x20, 0xb7], SYMBOLS) == "\t\u{f020}\u{f0b7}"
+    // A mark at the start is a character like others, except in UTF-8 where the text is the same.
+    assert decode([0xff, 0xfe, 0x41, 0x00], .Utf16Le) == "\u{feff}A"
+    assert decode([], .ShiftJis) == ""
+}
+
+test "bytes that are no text become the sign for lost text" {
+    assert decode([0x41, 0xff, 0x42], .Utf8) == "A\u{fffd}B"
+    // A lead byte doesn't take a letter with it.
+    assert decode([0x81, 0x22, 0x41], .ShiftJis) == "\u{fffd}\"A"
+    assert decode([0x81], .ShiftJis) == "\u{fffd}"
+    assert decode([0x81, 0x30, 0x81], .Gb18030) == "\u{fffd}"
+    assert decode([0x00, 0xd8, 0x41, 0x00], .Utf16Le) == "\u{fffd}A"
+    assert decode([0x41], .Utf16Be) == "\u{fffd}"
+}
+
+test "text is written in an encoding" {
+    assert encode("При 1", .Windows1251)? == [0xcf, 0xf0, 0xe8, 0x20, 0x31]
+    assert encode("日本", .ShiftJis)? == [0x93, 0xfa, 0x96, 0x7b]
+    assert encode("a€", .Gbk)? == [0x61, 0x80]
+    assert encode("€", .Gb18030)? == [0xa2, 0xe3]
+    assert encode("😀", .Gb18030)? == [0x94, 0x39, 0xfc, 0x36]
+    assert encode("é😀", .Utf16Le)? == [0xe9, 0x00, 0x3d, 0xd8, 0x00, 0xde]
+    assert encode("é😀", .Utf16Be)? == [0x00, 0xe9, 0xd8, 0x3d, 0xde, 0x00]
+    assert encode("é", .Utf8)? == [0xc3, 0xa9]
+    assert encode("", .Big5)? == []
+}
+
+test "characters that an encoding does not have" {
+    let lost = encode("aж😀", .Windows1252) catch { e => {
+        assert e == Lost { char: 0x436 }
+        []
+    } }
+    assert lost.len() == 0
+    assert encode_lossy("aж😀b", .Windows1252) == ['a', '?', '?', 'b']
+    let encoder = Encoder.new(.Utf16Le)
+    let out = std.bytes.Bytes.new()
+    assert !encoder.push(0xd800, mut out)
+    assert !encoder.push(0x110000, mut out)
+    assert !encoder.push(std.u32.MAX, mut out)
+    assert out.len() == 0
+}
+
+/// Text that every encoding here has some of, cut everywhere and with each byte changed.
+test "cut and changed text" {
+    let text = "Aé Ж日本語 한국 中文 ｶ ß😀\u{e000}"
+    for encoding in [Encoding.Utf8, .Utf16Le, .Utf16Be, .ShiftJis, .EucJp, .Gbk, .Gb18030, .EucKr, .Big5, .Windows1257] {
+        let bytes = encode_lossy(text, encoding)
+        let whole = decode(bytes, encoding)
+        assert encode_lossy(whole, encoding) == bytes
+        for end in 0..bytes.len() {
+            let cut = decode(bytes[0..end], encoding)
+            assert cut.len() <= whole.len() + 3
+        }
+        for i in 0..bytes.len() {
+            let changed = bytes.clone()
+            for b in [0u8, 0x30, 0x41, 0x7f, 0x80, 0x81, 0x8e, 0x8f, 0xa1, 0xc8, 0xdc, 0xfe, 0xff] {
+                changed[i] = b
+                assert decode(changed, encoding).len() <= bytes.len() * 3
+            }
+        }
+    }
+}
+
+test "Windows-1252 has a character for each byte" {
+    for b in 0..256 { assert to_windows(from_windows(b.to_u8())) == .Some(b.to_u8()) }
+    assert from_windows(0x80) == 0x20ac
+    assert from_windows(0x81) == 0x81
+    assert to_windows(0x17d) == .Some(0x8e)
+    assert to_windows(0x436).is_none()
+}
+
+test "UTF-16 with a mark" {
+    assert utf16_units([0xff, 0xfe, 0x41, 0x00, 0x3d]) == .Some([0x41])
+    assert utf16_units([0xfe, 0xff, 0x00, 0x41]) == .Some([0x41])
+    assert utf16_units([0xff, 0xfe]) == .Some([])
+    assert utf16_units([0x41, 0x00]).is_none()
+    assert utf16_units([0xff]).is_none()
+}
+
+test "languages and fonts" {
+    assert page_of_language(0x0419) == 1251
+    assert page_of_language(0x0c1a) == 1251
+    assert page_of_language(0x081a) == 1250
+    assert page_of_language(0x0404) == 950
+    assert page_of_language(0x0804) == 936
+    assert page_of_language(0xffff) == WESTERN
+    assert language_name(0x0407) == .Some("de-DE")
+    assert language_name(0).is_none()
+    assert page_of_charset(204) == .Some(1251)
+    assert page_of_charset(3).is_none()
+}

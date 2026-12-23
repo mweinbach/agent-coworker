@@ -1,0 +1,603 @@
+/// The part of CSS that says how copied text looks.
+namespace office_html
+
+/// Rules kept from the style sheets of one copy.
+const MAX_RULES: u64 = 5000
+/// Selectors looked at for one rule.
+const MAX_SELECTORS: u64 = 64
+/// Classes looked at for one element.
+const MAX_CLASSES: u64 = 12
+
+/// A length as it is written.
+@derive(Copy, Eq, Show)
+enum Size {
+    Points(f64)
+    /// Times the size of the text around it.
+    Times(f64)
+}
+
+@derive(Copy, Eq, Show)
+enum Paint {
+    Unset
+    /// A color that was taken away.
+    Clear
+    Ink(drawing.Color)
+}
+
+fn Paint.ink(paint: Paint) -> Option<drawing.Color> { if paint is .Ink(color) { .Some(color) } else { .None } }
+
+@derive(Copy, Eq, Show)
+enum Side {
+    Unset
+    /// A line that was taken away.
+    Off
+    Drawn(Line)
+}
+
+fn Side.line(side: Side) -> Option<Line> { if side is .Drawn(line) { .Some(line) } else { .None } }
+
+/// What a declaration block sets. Fields that are `None` are not mentioned in it.
+@derive(Eq, Show)
+struct Css {
+    bold: Option<bool> = .None
+    italic: Option<bool> = .None
+    underline: Option<bool> = .None
+    strike: Option<bool> = .None
+    /// 1 for superscript, -1 for subscript, and 0 for neither.
+    raised: Option<i8> = .None
+    vertical: Option<VerticalAlign> = .None
+    color: Paint = .Unset
+    background: Paint = .Unset
+    font: Option<str> = .None
+    size: Option<Size> = .None
+    align: Option<Align> = .None
+    hidden: Option<bool> = .None
+    /// Line breaks and spaces count.
+    pre: Option<bool> = .None
+    width: Option<Size> = .None
+    height: Option<Size> = .None
+    /// `list-style-type`.
+    marker: Option<str> = .None
+    /// `mso-list`, such as `l0 level1 lfo1` or `Ignore`.
+    mso_list: Option<str> = .None
+    right_to_left: Option<bool> = .None
+    page_break: Option<bool> = .None
+    border: Option<bool> = .None
+    top: Side = .Unset
+    right: Side = .Unset
+    bottom: Side = .Unset
+    left: Side = .Unset
+}
+
+fn Css.parse(text: str) -> Css {
+    let css = Css {}
+    let at: u64 = 0
+    while next_declaration(text, mut at) is .Some(found) { css.set(found) }
+    css
+}
+
+/// Adds what a stronger block sets.
+fn Css.add(mut css: Css, over: Css) {
+    if over.bold.is_some() { css.bold = over.bold }
+    if over.italic.is_some() { css.italic = over.italic }
+    if over.underline.is_some() { css.underline = over.underline }
+    if over.strike.is_some() { css.strike = over.strike }
+    if over.raised.is_some() { css.raised = over.raised }
+    if over.vertical.is_some() { css.vertical = over.vertical }
+    if !(over.color is .Unset) { css.color = over.color }
+    if !(over.background is .Unset) { css.background = over.background }
+    if over.font.is_some() { css.font = over.font.clone() }
+    if over.size.is_some() { css.size = over.size }
+    if over.align.is_some() { css.align = over.align }
+    if over.hidden.is_some() { css.hidden = over.hidden }
+    if over.pre.is_some() { css.pre = over.pre }
+    if over.width.is_some() { css.width = over.width }
+    if over.height.is_some() { css.height = over.height }
+    if over.marker.is_some() { css.marker = over.marker.clone() }
+    if over.mso_list.is_some() { css.mso_list = over.mso_list.clone() }
+    if over.right_to_left.is_some() { css.right_to_left = over.right_to_left }
+    if over.page_break.is_some() { css.page_break = over.page_break }
+    if over.border.is_some() { css.border = over.border }
+    if !(over.top is .Unset) { css.top = over.top }
+    if !(over.right is .Unset) { css.right = over.right }
+    if !(over.bottom is .Unset) { css.bottom = over.bottom }
+    if !(over.left is .Unset) { css.left = over.left }
+}
+
+/// `name` is in lower case.
+struct Declaration { name: str, value: str }
+
+/// The next of `a: b; c: d` from `at` on. A semicolon in quotation marks does not end a value.
+fn next_declaration(text: str, mut at: u64) -> Option<Declaration> {
+    while at < text.len() {
+        let from = at
+        let quote: u8 = 0
+        while at < text.len() {
+            let b = text.byte(at)
+            if b == ';' && quote == 0 { break }
+            if b == quote { quote = 0 } else if quote == 0 && (b == '"' || b == '\'') { quote = b }
+            at += 1
+        }
+        let end = at
+        at = std.num.min(at + 1, text.len())
+        let bytes: [u8] = text
+        let colon = std.bytes.find_byte(bytes, from, end, ':')
+        if colon == end { continue }
+        // What follows is "important".
+        let value_end = std.bytes.find_byte(bytes, colon + 1, end, '!')
+        return .Some(Declaration {
+            name: lower(trim_white(text[from..colon])),
+            value: owned(trim_white(text[colon + 1..value_end])),
+        })
+    }
+    .None
+}
+
+fn Css.set(mut css: Css, found: Declaration) {
+    let word = lower(found.value)
+    match found.name {
+        "font-weight" => css.bold = weight(word),
+        "font-style" => css.italic = slant(word),
+        "text-decoration" | "text-decoration-line" => {
+            css.underline = .Some(word.contains("underline"))
+            css.strike = .Some(word.contains("line-through"))
+        },
+        "text-underline" => css.underline = .Some(word != "none"),
+        "text-line-through" => css.strike = .Some(word != "none"),
+        "vertical-align" => match word {
+            "super" | "text-top" => css.raised = .Some(1),
+            "sub" | "text-bottom" => css.raised = .Some(-1),
+            "baseline" => css.raised = .Some(0),
+            "top" => css.vertical = .Some(.Top),
+            "middle" => css.vertical = .Some(.Middle),
+            "bottom" => css.vertical = .Some(.Bottom),
+            _ => {},
+        },
+        "color" => {
+            let paint = color_of(word)
+            if !(paint is .Unset) { css.color = paint }
+        },
+        "background-color" | "background" | "mso-highlight" => {
+            let paint = color_of(word)
+            let at: u64 = 0
+            while paint is .Unset {
+                let part = next_word(word, mut at)
+                if part.len() == 0 { return }
+                paint = color_of(part)
+            }
+            css.background = paint
+        },
+        "font-family" => css.set_font(found.value),
+        "font-size" => {
+            let size = size_of(word)
+            if size.is_some() { css.size = size }
+        },
+        "font" => css.set_font_shorthand(found.value),
+        "text-align" => match word {
+            "left" | "start" => css.align = .Some(.Left),
+            "center" | "-webkit-center" => css.align = .Some(.Center),
+            "right" | "end" => css.align = .Some(.Right),
+            "justify" => css.align = .Some(.Justify),
+            _ => {},
+        },
+        "display" => css.hidden = .Some(word == "none"),
+        "visibility" => css.hidden = .Some(word == "hidden"),
+        "mso-hide" => css.hidden = .Some(word == "all" || word == "screen"),
+        "white-space" | "white-space-collapse" => {
+            css.pre = .Some(word.starts_with("pre") || word.starts_with("break-spaces"))
+        },
+        "width" => css.width = size_of(word),
+        "height" => css.height = size_of(word),
+        "list-style-type" | "list-style" => css.marker = .Some(word),
+        "mso-list" => css.mso_list = .Some(word),
+        "direction" => css.right_to_left = .Some(word == "rtl"),
+        "page-break-before" | "break-before" => css.page_break = .Some(word == "always" || word == "page"),
+        "border" | "border-top" | "border-bottom" | "border-left" | "border-right" | "border-style" => {
+            let is_simple = word.contains("solid") || word.contains("double")
+            let is_drawn = (is_simple || word.contains("dashed") || word.contains("dotted")) && !word.starts_with("0px") && !word.starts_with("0 ")
+            css.border = .Some(is_drawn || (css.border ?? false))
+            let side = side_of(word)
+            let is_all = found.name == "border"
+            if is_all || found.name == "border-top" { css.top = side }
+            if is_all || found.name == "border-right" { css.right = side }
+            if is_all || found.name == "border-bottom" { css.bottom = side }
+            if is_all || found.name == "border-left" { css.left = side }
+        },
+        _ => {},
+    }
+}
+
+/// Sets the first font of a list that is a real one, if there is one.
+fn Css.set_font(mut css: Css, value: str) {
+    let bytes: [u8] = value
+    let from: u64 = 0
+    while from <= bytes.len() {
+        let end = std.bytes.find_byte(bytes, from, bytes.len(), ',')
+        let name = trim_white(value[from..end])
+        let (start, stop) = (0u64, name.len())
+        while start < stop && name.byte(start) is '"' | '\'' { start += 1 }
+        while start < stop && name.byte(stop - 1) is '"' | '\'' { stop -= 1 }
+        while start < stop && name.byte(start) == '.' { start += 1 }
+        if is_real_font(name[start..stop]) {
+            css.font = .Some(owned(name[start..stop]))
+            return
+        }
+        from = end + 1
+    }
+}
+
+fn is_real_font(name: str) -> bool {
+    if name.len() == 0 || name.len() > 80 { return false }
+    for b in std.bytes.of_str(name) { if b is '<' | '>' | '(' | '\\' { return false } }
+    let lower = lower(name)
+    for start in ["apple", "-apple", "sfns", "ui-"] { if lower.starts_with(start) { return false } }
+    match lower {
+        "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui" | "blinkmacsystemfont" => false,
+        "inherit" | "initial" | "unset" | "segoe ui emoji" | "segoe ui symbol" => false,
+        _ => true,
+    }
+}
+
+/// `italic bold 12pt/14pt "Times New Roman", serif`.
+fn Css.set_font_shorthand(mut css: Css, value: str) {
+    let at: u64 = 0
+    loop {
+        while at < value.len() && is_space(value.byte(at)) { at += 1 }
+        let from = at
+        while at < value.len() && !is_space(value.byte(at)) { at += 1 }
+        // The last word is the font and not one of these.
+        if at == value.len() { return }
+        let word = lower(value[from..at])
+        let bytes: [u8] = word
+        // A weight is a number without a unit.
+        if !is_all_digits(word) {
+            let size = size_of(word[0..std.bytes.find_byte(bytes, 0, bytes.len(), '/')])
+            if size.is_some() {
+                css.size = size
+                css.set_font(value[at + 1..])
+                return
+            }
+        }
+        let bold = weight(word)
+        if bold.is_some() { css.bold = bold }
+        let italic = slant(word)
+        if italic.is_some() { css.italic = italic }
+    }
+}
+
+fn is_all_digits(text: str) -> bool {
+    for i in 0..text.len() { if !is_digit(text.byte(i)) { return false } }
+    true
+}
+
+/// The next word from `at` on, or nothing at the end.
+fn next_word(text: str, mut at: u64) -> view str from { text } {
+    while at < text.len() && is_space(text.byte(at)) { at += 1 }
+    let from = at
+    while at < text.len() && !is_space(text.byte(at)) { at += 1 }
+    text[from..at]
+}
+
+fn weight(word: str) -> Option<bool> {
+    match word {
+        "bold" | "bolder" => .Some(true),
+        "normal" | "lighter" => .Some(false),
+        _ => if number_of(word) is .Some(n) { .Some(n >= 600.0) } else { .None },
+    }
+}
+
+fn slant(word: str) -> Option<bool> {
+    match word {
+        "italic" | "oblique" => .Some(true),
+        "normal" => .Some(false),
+        _ => .None,
+    }
+}
+
+fn number_of(text: str) -> Option<f64> {
+    .Some(std.num.parse_f64(text) catch { std.Malformed { .. } => return .None })
+}
+
+/// A length in lower case.
+fn size_of(raw: str) -> Option<Size> {
+    let word = trim_white(raw)
+    let end: u64 = 0
+    while end < word.len() && (is_digit(word.byte(end)) || word.byte(end) is '.' | '-' | '+') { end += 1 }
+    let .Some(number) = number_of(word[0..end]) else {
+        return match word {
+            "xx-small" => .Some(.Points(7.0)),
+            "x-small" => .Some(.Points(7.5)),
+            "small" => .Some(.Points(10.0)),
+            "medium" => .Some(.Points(12.0)),
+            "large" => .Some(.Points(13.5)),
+            "x-large" => .Some(.Points(18.0)),
+            "xx-large" => .Some(.Points(24.0)),
+            "smaller" => .Some(.Times(0.83)),
+            "larger" => .Some(.Times(1.2)),
+            _ => .None,
+        }
+    }
+    let points = match trim_white(word[end..]) {
+        "pt" => number,
+        "px" | "" => number * 0.75,
+        "in" => number * 72.0,
+        "cm" => number * 72.0 / 2.54,
+        "mm" => number * 72.0 / 25.4,
+        "pc" | "rem" => number * 12.0,
+        "em" => return .Some(.Times(number)),
+        "%" => return .Some(.Times(number / 100.0)),
+        _ => return .None,
+    }
+    if drawing.is_finite(points) { .Some(.Points(points)) } else { .None }
+}
+
+/// A color in lower case. `Unset` when it isn't one, and `Clear` for no color.
+fn color_of(raw: str) -> Paint {
+    let word = trim_white(raw)
+    if word.starts_with("#") { return hex_color(word) }
+    if word.starts_with("rgb(") || word.starts_with("rgba(") { return rgb_color(word) }
+    let rgb: u32 = match word {
+        "transparent" | "none" | "auto" | "windowtext" | "initial" | "unset" | "currentcolor" => return .Clear,
+        "black" => 0x000000,
+        "white" => 0xffffff,
+        "red" => 0xff0000,
+        "green" => 0x008000,
+        "blue" => 0x0000ff,
+        "yellow" => 0xffff00,
+        "lime" => 0x00ff00,
+        "aqua" | "cyan" => 0x00ffff,
+        "fuchsia" | "magenta" => 0xff00ff,
+        "silver" => 0xc0c0c0,
+        "gray" | "grey" => 0x808080,
+        "maroon" => 0x800000,
+        "olive" => 0x808000,
+        "purple" => 0x800080,
+        "teal" => 0x008080,
+        "navy" => 0x000080,
+        "orange" => 0xffa500,
+        "pink" => 0xffc0cb,
+        "brown" => 0xa52a2a,
+        "gold" => 0xffd700,
+        "tomato" => 0xff6347,
+        "crimson" => 0xdc143c,
+        "coral" => 0xff7f50,
+        "salmon" => 0xfa8072,
+        "khaki" => 0xf0e68c,
+        "indigo" => 0x4b0082,
+        "violet" => 0xee82ee,
+        "turquoise" => 0x40e0d0,
+        "darkblue" => 0x00008b,
+        "darkcyan" => 0x008b8b,
+        "darkgreen" => 0x006400,
+        "darkmagenta" => 0x8b008b,
+        "darkred" => 0x8b0000,
+        "darkorange" => 0xff8c00,
+        "darkgray" | "darkgrey" => 0xa9a9a9,
+        "dimgray" => 0x696969,
+        "slategray" => 0x708090,
+        "lightgray" | "lightgrey" => 0xd3d3d3,
+        "lightblue" => 0xadd8e6,
+        "lightgreen" => 0x90ee90,
+        "lightyellow" => 0xffffe0,
+        "skyblue" => 0x87ceeb,
+        "steelblue" => 0x4682b4,
+        "royalblue" => 0x4169e1,
+        "dodgerblue" => 0x1e90ff,
+        "forestgreen" => 0x228b22,
+        "seagreen" => 0x2e8b57,
+        "firebrick" => 0xb22222,
+        "chocolate" => 0xd2691e,
+        "sienna" => 0xa0522d,
+        "tan" => 0xd2b48c,
+        "beige" => 0xf5f5dc,
+        "ivory" => 0xfffff0,
+        "lavender" => 0xe6e6fa,
+        "whitesmoke" => 0xf5f5f5,
+        _ => return .Unset,
+    }
+    ink(rgb)
+}
+
+fn ink(rgb: u32) -> Paint {
+    .Ink(drawing.Color.rgb((rgb >> 16 & 0xff).to_u8(), (rgb >> 8 & 0xff).to_u8(), (rgb & 0xff).to_u8()))
+}
+
+/// `#rgb` or `#rrggbb`. How clear it is can follow, and is left out.
+fn hex_color(word: str) -> Paint {
+    let digits = word.len() - 1
+    if digits != 3 && digits != 4 && digits != 6 && digits != 8 { return .Unset }
+    let value: u32 = 0
+    for i in 1..word.len() {
+        let .Some(digit) = digit_of(word.byte(i), true) else { return .Unset }
+        value = value << 4 | digit
+    }
+    if digits > 4 { return ink(if digits == 8 { value >> 8 } else { value }) }
+    if digits == 4 { value = value >> 4 }
+    // Each digit counts for two.
+    ink((value >> 8 & 15) * 0x110000 | (value >> 4 & 15) * 0x1100 | (value & 15) * 0x11)
+}
+
+/// `rgb(1, 2, 3)` or `rgba(1 2 3 / 50%)`.
+fn rgb_color(word: str) -> Paint {
+    let at: u64 = if word.starts_with("rgba(") { 5 } else { 4 }
+    let end = word.len()
+    while end > at && word.byte(end - 1) == ')' { end -= 1 }
+    let inside = word[at..end]
+    at = 0
+    let rgb: u32 = 0
+    for _ in 0..3 {
+        let text = next_channel(inside, mut at)
+        let is_share = text.ends_with("%")
+        let .Some(number) = number_of(text[0..text.len() - (if is_share { 1 } else { 0 })]) else { return .Unset }
+        rgb = rgb << 8 | channel(if is_share { number * 255.0 / 100.0 } else { number })
+    }
+    let alpha = next_channel(inside, mut at)
+    let stop = alpha.len()
+    while stop > 0 && alpha.byte(stop - 1) == '%' { stop -= 1 }
+    if number_of(alpha[0..stop]) == .Some(0.0) { .Clear } else { ink(rgb) }
+}
+
+fn next_channel(text: str, mut at: u64) -> view str from { text } {
+    while at < text.len() && text.byte(at) is ',' | ' ' | '/' { at += 1 }
+    let from = at
+    while at < text.len() && !(text.byte(at) is ',' | ' ' | '/') { at += 1 }
+    text[from..at]
+}
+
+fn channel(value: f64) -> u32 {
+    if value >= 255.0 { 255 } else if value > 0.0 { (value + 0.5).to_u32() } else { 0 }
+}
+
+/// Reads `1px solid rgb(0, 0, 0)` in any order.
+fn side_of(value: str) -> Side {
+    let kind: Option<LineKind> = .None
+    let (width, color) = (1.5f64, drawing.BLACK)
+    let at: u64 = 0
+    while at < value.len() {
+        let from = at
+        // Spaces inside of parentheses do not end a word.
+        let depth: i64 = 0
+        while at < value.len() {
+            let b = value.byte(at)
+            if b == '(' { depth += 1 } else if b == ')' { depth -= 1 }
+            if depth <= 0 && is_space(b) { break }
+            at += 1
+        }
+        let word = value[from..at]
+        at += 1
+        match word {
+            "" => {},
+            "solid" => kind = .Some(.Solid),
+            "dashed" => kind = .Some(.Dashed),
+            "dotted" | "hairline" => kind = .Some(.Dotted),
+            "double" => kind = .Some(.Double),
+            "thin" => width = 0.75,
+            "medium" => width = 1.5,
+            "thick" => width = 2.25,
+            _ => {
+                if size_of(word) is .Some(.Points(points)) { width = points } else {
+                    match color_of(word) {
+                        .Ink(found) => color = found,
+                        .Clear => color = drawing.BLACK,
+                        .Unset => {},
+                    }
+                }
+            },
+        }
+    }
+    let .Some(kind) = kind else { return .Off }
+    if width > 0.0 { .Drawn(Line { kind, width, color }) } else { .Off }
+}
+
+/// Rules for a tag, a class, or a tag with a class. Others don't apply to anything here.
+struct Sheet {
+    /// Where the rules of a tag, `.class` or `tag.class` are in `rules`.
+    places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    rules: Vec<Css> = []
+    /// The number format of each level of Word's lists, by names such as `l0:level1`.
+    lists: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// AppKit writes sizes in points and calls them pixels.
+    is_appkit: bool = false
+}
+
+fn Sheet.read(mut sheet: Sheet, css: str) {
+    let text = without_comments(css.replace("<!--", "").replace("-->", ""))
+    let bytes: [u8] = text
+    let at: u64 = 0
+    loop {
+        let open = std.bytes.find_byte(bytes, at, bytes.len(), '{')
+        if open == bytes.len() || sheet.rules.len() + sheet.lists.len() > MAX_RULES { return }
+        let selectors = trim_white(text[at..open])
+        let is_group = selectors.starts_with("@media") || selectors.starts_with("@supports")
+        let end = if is_group { closing(bytes, open + 1) } else { std.bytes.find_byte(bytes, open + 1, bytes.len(), '}') }
+        let body = text[open + 1..end]
+        at = std.num.min(end + 1, bytes.len())
+        if selectors.starts_with("@list") {
+            let format = "arabic"
+            let from: u64 = 0
+            while next_declaration(body, mut from) is .Some(found) {
+                if found.name == "mso-level-number-format" {
+                    format = lower(found.value)
+                    break
+                }
+            }
+            sheet.lists.insert(lower(trim_white(selectors[5..])), format)
+        } else if !selectors.starts_with("@") { sheet.add_rule(selectors, body) }
+    }
+}
+
+fn Sheet.add_rule(mut sheet: Sheet, selectors: str, body: str) {
+    let css = Css.parse(body)
+    let bytes: [u8] = selectors
+    let from: u64 = 0
+    for _ in 0..MAX_SELECTORS {
+        if from > bytes.len() { return }
+        let end = std.bytes.find_byte(bytes, from, bytes.len(), ',')
+        let selector = trim_white(selectors[from..end])
+        from = end + 1
+        if selector == "p.p1" && trim_white(body).starts_with("margin: 0.0px") { sheet.is_appkit = true }
+        if !is_simple(selector) { continue }
+        let dot = std.bytes.find_byte(selector, 0, selector.len(), '.')
+        let key = lower(selector[0..dot])
+        if dot + 1 < selector.len() { key.push(selector[dot..]) }
+        let place = sheet.places.get_cloned(key) ?? sheet.rules.len()
+        if place == sheet.rules.len() {
+            sheet.places.insert(key, place)
+            sheet.rules.push(Css {})
+        }
+        sheet.rules[place].add(css)
+    }
+}
+
+fn is_simple(selector: str) -> bool {
+    if selector.len() == 0 || selector.len() >= 200 { return false }
+    let dots: u64 = 0
+    for c in selector.chars() {
+        if c == '.' { dots += 1 }
+        if std.text.is_whitespace(c) || c is '#' | ':' | '>' | '[' | '+' | '~' | '*' { return false }
+    }
+    dots <= 1
+}
+
+/// A comment that never ends has no text after it.
+fn without_comments(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while std.text.find_sub_in(text, at, text.len(), "/*") is .Some(open) {
+        out.push(text[at..open])
+        at = past(text, open + 2, "*/")
+    }
+    out.push(text[at..])
+    out
+}
+
+/// Where the block ends that is open at `from`.
+fn closing(bytes: [u8], from: u64) -> u64 {
+    let depth: u64 = 1
+    for i in from..bytes.len() {
+        if bytes[i] == '{' { depth += 1 } else if bytes[i] == '}' {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    bytes.len()
+}
+
+/// What the sheets say about an element, the most exact rule last.
+fn Sheet.of(sheet: Sheet, tag: str, classes: str) -> Css {
+    if sheet.rules.len() == 0 { return Css {} }
+    let out = Css {}
+    if sheet.places.get_cloned(tag) is .Some(place) { out.add(sheet.rules[place]) }
+    for has_tag in [false, true] {
+        let at: u64 = 0
+        for _ in 0..MAX_CLASSES {
+            let class = next_word(classes, mut at)
+            if class.len() == 0 { break }
+            let key = if has_tag { "$tag.$class" } else { ".$class" }
+            if sheet.places.get_cloned(key) is .Some(place) { out.add(sheet.rules[place]) }
+        }
+    }
+    out
+}
+
+fn Sheet.list_format(sheet: Sheet, list: str, level: str) -> str { sheet.lists.get_cloned("$list:$level") ?? "" }

@@ -1,0 +1,138 @@
+/// What a document is read as, as text to compare with.
+namespace office_html
+
+/// A number with at most two decimals.
+priv fn rounded(value: f64) -> str {
+    let out = ""
+    out.push_f64_ties_even(value, 2)
+    while out.ends_with("0") { out = out[0..out.len() - 1].clone() }
+    if out.ends_with(".") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+priv fn rgb_text(color: drawing.Color) -> str {
+    let out = ""
+    out.push_hex_u64(color.r.to_u64() << 16 | color.g.to_u64() << 8 | color.b.to_u64(), 6)
+    out
+}
+
+priv fn line_text(line: Option<Line>) -> str {
+    let .Some(drawn) = line else { return "-" }
+    let kind = match drawn.kind {
+        .Solid => "Solid",
+        .Dashed => "Dashed",
+        .Dotted => "Dotted",
+        .Double => "Double",
+    }
+    "$kind${rounded(drawn.width)}#${rgb_text(drawn.color)}"
+}
+
+priv fn align_text(align: Align) -> str {
+    match align {
+        .Left => "Left",
+        .Center => "Center",
+        .Right => "Right",
+        .Justify => "Justify",
+    }
+}
+
+/// All that is in the blocks, in a form that Rust can make too.
+fn outline(mut out: str, blocks: Vec<Block>) {
+    for block in blocks {
+        match block {
+            .Rule => out.push("---\n"),
+            .Table(table) => {
+                out.push("table head=${table.header_rows} borders=${table.has_borders} widths=")
+                for i in 0..table.widths.len() {
+                    if i > 0 { out.push(",") }
+                    out.push(rounded(table.widths[i]))
+                }
+                out.push("\n")
+                for row in table.rows {
+                    out.push("row\n")
+                    for cell in row { outline_cell(mut out, cell) }
+                }
+                out.push("end table\n")
+            },
+            .Paragraph(p) => {
+                outline_mark(mut out, p)
+                for inline in p.inlines {
+                    match inline {
+                        .Text(span) => {
+                            outline_look(mut out, span.look)
+                            out.push(":${span.text.replace("\n", "\\n").replace("\t", "\\t")}>")
+                            if span.link is .Some(link) { out.push("($link)") }
+                        },
+                        .Picture(picture) => {
+                            let width = if picture.width is .Some(n) { rounded(n) } else { "-" }
+                            let height = if picture.height is .Some(n) { rounded(n) } else { "-" }
+                            out.push("[${picture.alt} ${width}x$height ${picture.bytes.len()}]")
+                            if picture.link is .Some(link) { out.push("($link)") }
+                        },
+                    }
+                }
+                out.push("\n")
+            },
+        }
+    }
+}
+
+priv fn outline_cell(mut out: str, cell: Cell) {
+    out.push("cell ${cell.columns}x${cell.rows}")
+    if cell.fill is .Some(fill) { out.push(" #${rgb_text(fill)}") }
+    if cell.align is .Some(align) { out.push(" ${align_text(align)}") }
+    if cell.vertical_align is .Some(align) {
+        out.push(match align {
+            .Top => " Top",
+            .Middle => " Middle",
+            .Bottom => " Bottom",
+        })
+    }
+    let lines = cell.lines
+    if lines != (Lines {}) { out.push(" ${line_text(lines.top)},${line_text(lines.right)},${line_text(lines.bottom)},${line_text(lines.left)}") }
+    out.push("\n")
+    outline(mut out, cell.blocks)
+    out.push("end cell\n")
+}
+
+priv fn outline_mark(mut out: str, p: Paragraph) {
+    match p.kind {
+        .Body => out.push("Body "),
+        .Title => out.push("Title "),
+        .Subtitle => out.push("Subtitle "),
+        .Heading(level) => out.push("Heading$level "),
+        .Quote => out.push("Quote "),
+        .Code => out.push("Code "),
+    }
+    if p.align is .Some(align) { out.push("${align_text(align)} ") }
+    if p.right_to_left { out.push("rtl ") }
+    if p.page_break { out.push("page ") }
+    let .Some(mark) = p.list else { return }
+    let sign = if mark.ordered { "#" } else { "*" }
+    out.push("${mark.list}${if mark.continues { "+" } else { "" }}$sign${mark.level}")
+    if mark.start is .Some(start) { out.push("=$start") }
+    out.push(" ")
+}
+
+priv fn outline_look(mut out: str, look: Look) {
+    out.push("<")
+    if look.bold { out.push("b") }
+    if look.italic { out.push("i") }
+    if look.underline { out.push("u") }
+    if look.strike { out.push("s") }
+    if look.superscript { out.push("^") }
+    if look.subscript { out.push("_") }
+    if look.code { out.push("c") }
+    if look.color is .Some(color) { out.push("#${rgb_text(color)}") }
+    if look.highlight is .Some(color) { out.push("@${rgb_text(color)}") }
+    if look.font is .Some(font) { out.push(",$font") }
+    if look.size is .Some(size) { out.push(",${rounded(size)}") }
+}
+
+/// What a document is read as, in full.
+fn description(rich: Rich) -> str {
+    let out = ""
+    outline(mut out, rich.blocks)
+    let left_out = if rich.left_out() is .Some(text) { "Some(\"$text\")" } else { "None" }
+    "$out${rich.text()}\n$left_out ${rich.has_content()}"
+}

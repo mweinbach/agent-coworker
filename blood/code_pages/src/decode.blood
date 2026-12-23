@@ -1,0 +1,163 @@
+namespace code_pages
+
+/// Text in an encoding. Bytes that are no text become U+FFFD, as browsers do it. A byte order mark isn't looked at, and becomes
+/// U+FEFF.
+pub fn decode(bytes: [u8], encoding: Encoding) -> str {
+    if encoding is .Utf8 { return std.text.from_utf8_lossy(bytes) }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + bytes.len() / 2 + 4)
+    if encoding is .Utf16Le | .Utf16Be {
+        read_utf16(bytes, encoding is .Utf16Le, mut out)
+        return out.into_str_lossy()
+    }
+    let page = page_start(encoding)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = ascii_end(bytes, at)
+        if end > at { out.push_bytes(bytes[at..end]) }
+        at = end
+        if page is .Some(start) {
+            while at < bytes.len() && bytes[at] >= 0x80 {
+                push_code(mut out, code_at(start + (bytes[at] - 0x80).to_u64()))
+                at += 1
+            }
+        } else {
+            while at < bytes.len() && bytes[at] >= 0x80 { at += read_one(bytes, at, encoding, mut out) }
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Where the ASCII from `from` on ends.
+fn ascii_end(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    while bytes.len() - at >= 8 && std.bytes.load_u64_le(bytes, at) & 0x8080_8080_8080_8080 == 0 { at += 8 }
+    while at < bytes.len() && bytes[at] < 0x80 { at += 1 }
+    at
+}
+
+@inline
+fn push_code(mut out: std.bytes.Bytes, code: u32) { let _ = out.push_scalar(if code == 0 { LOST } else { code }) }
+
+/// Reads the character that starts with a byte from 0x80 on. Returns how many bytes it has.
+fn read_one(bytes: [u8], at: u64, encoding: Encoding, mut out: std.bytes.Bytes) -> u64 {
+    let (code, length) = match encoding {
+        .ShiftJis => shift_jis(bytes, at),
+        .EucJp => euc_jp(bytes, at),
+        .EucKr => euc_kr(bytes, at),
+        .Big5 => big5(bytes, at, mut out),
+        _ => gb18030(bytes, at),
+    }
+    push_code(mut out, code)
+    length
+}
+
+/// For two bytes that are no character: a second one that is ASCII is read again.
+fn bad_pair(trail: u8) -> (u32, u64) { (0, if trail < 0x80 { 1 } else { 2 }) }
+
+fn shift_jis(bytes: [u8], at: u64) -> (u32, u64) {
+    let lead = bytes[at]
+    if lead == 0x80 { return (0x80, 1) }
+    if lead >= 0xa1 && lead <= 0xdf { return (0xff61 + (lead - 0xa1).to_u32(), 1) }
+    if lead == 0xa0 || lead > 0xfc || at + 1 >= bytes.len() { return (0, 1) }
+    let trail = bytes[at + 1]
+    if trail < 0x40 || trail == 0x7f || trail > 0xfc { return bad_pair(trail) }
+    let row = (lead - (if lead < 0xa0 { 0x81 } else { 0xc1 })).to_u64()
+    let column = (trail - (if trail < 0x7f { 0x40 } else { 0x41 })).to_u64()
+    let code = code_at(JIS0208 + row * 188 + column)
+    if code == 0 { bad_pair(trail) } else { (code, 2) }
+}
+
+fn is_94(byte: u8) -> bool { byte >= 0xa1 && byte <= 0xfe }
+
+fn euc_jp(bytes: [u8], at: u64) -> (u32, u64) {
+    let lead = bytes[at]
+    if !(is_94(lead) || lead == 0x8e || lead == 0x8f) || at + 1 >= bytes.len() { return (0, 1) }
+    let trail = bytes[at + 1]
+    if lead == 0x8e {
+        return if trail >= 0xa1 && trail <= 0xdf { (0xff61 + (trail - 0xa1).to_u32(), 2) } else { bad_pair(trail) }
+    }
+    if !is_94(trail) { return bad_pair(trail) }
+    if lead != 0x8f {
+        return (code_at(JIS0208 + (lead - 0xa1).to_u64() * 94 + (trail - 0xa1).to_u64()), 2)
+    }
+    if at + 2 >= bytes.len() { return (0, 2) }
+    let third = bytes[at + 2]
+    if !is_94(third) { return (0, if third < 0x80 { 2 } else { 3 }) }
+    (code_at(JIS0212 + (trail - 0xa1).to_u64() * 94 + (third - 0xa1).to_u64()), 3)
+}
+
+fn euc_kr(bytes: [u8], at: u64) -> (u32, u64) {
+    let lead = bytes[at]
+    if lead < 0x81 || lead > 0xfe || at + 1 >= bytes.len() { return (0, 1) }
+    let trail = bytes[at + 1]
+    if trail < 0x41 || trail > 0xfe { return bad_pair(trail) }
+    let code = code_at(EUC_KR + (lead - 0x81).to_u64() * 190 + (trail - 0x41).to_u64())
+    if code == 0 { bad_pair(trail) } else { (code, 2) }
+}
+
+fn big5(bytes: [u8], at: u64, mut out: std.bytes.Bytes) -> (u32, u64) {
+    let lead = bytes[at]
+    if lead < 0x81 || lead > 0xfe || at + 1 >= bytes.len() { return (0, 1) }
+    let trail = bytes[at + 1]
+    if !(trail >= 0x40 && trail <= 0x7e || is_94(trail)) { return bad_pair(trail) }
+    let pointer = (lead - 0x81).to_u64() * 157 + (trail - (if trail < 0x7f { 0x40 } else { 0x62 })).to_u64()
+    // Four are a letter and a mark above it.
+    if pointer == 1133 || pointer == 1135 || pointer == 1164 || pointer == 1166 {
+        push_code(mut out, if pointer < 1150 { 0xca } else { 0xea })
+        return (if pointer == 1133 || pointer == 1164 { 0x304 } else { 0x30c }, 2)
+    }
+    let code = code_at(BIG5 + pointer)
+    if code == 0 { bad_pair(trail) } else { (code, 2) }
+}
+
+fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+/// GBK is read as GB18030.
+fn gb18030(bytes: [u8], at: u64) -> (u32, u64) {
+    let first = bytes[at]
+    if first == 0x80 { return (0x20ac, 1) }
+    let left = bytes.len() - at
+    if first == 0xff || left < 2 { return (0, 1) }
+    let second = bytes[at + 1]
+    if !is_digit(second) {
+        if second < 0x40 || second == 0x7f || second == 0xff { return bad_pair(second) }
+        let column = (second - (if second < 0x7f { 0x40 } else { 0x41 })).to_u64()
+        let code = code_at(GBK + (first - 0x81).to_u64() * 190 + column)
+        return if code == 0 { bad_pair(second) } else { (code, 2) }
+    }
+    if left < 3 { return (0, 2) }
+    let third = bytes[at + 2]
+    // If a later byte is wrong, only the first is no text. The others are read again.
+    if third < 0x81 || third == 0xff { return (0, 1) }
+    if left < 4 { return (0, 3) }
+    let fourth = bytes[at + 3]
+    if !is_digit(fourth) { return (0, 1) }
+    let high = (first - 0x81).to_u32() * 10 + (second - '0').to_u32()
+    let low = (third - 0x81).to_u32() * 10 + (fourth - '0').to_u32()
+    (code_of_four(high * 1260 + low), 4)
+}
+
+fn read_utf16(bytes: [u8], is_little: bool, mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    while bytes.len() - at >= 2 {
+        let unit = unit_at(bytes, at, is_little)
+        at += 2
+        if unit < 0xd800 || unit > 0xdfff {
+            let _ = out.push_scalar(unit.to_u32())
+            continue
+        }
+        if unit < 0xdc00 {
+            // A half at the end takes a last single byte with it.
+            if bytes.len() - at < 2 { at = bytes.len() } else {
+                let low = unit_at(bytes, at, is_little)
+                if low >= 0xdc00 && low <= 0xdfff {
+                    at += 2
+                    let _ = out.push_scalar(0x10000 + ((unit - 0xd800).to_u32() << 10) + (low - 0xdc00).to_u32())
+                    continue
+                }
+            }
+        }
+        push_code(mut out, 0)
+    }
+    if at < bytes.len() { push_code(mut out, 0) }
+}

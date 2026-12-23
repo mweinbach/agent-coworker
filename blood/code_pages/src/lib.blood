@@ -1,5 +1,260 @@
 /// `code_pages`: text in the encodings that came before UTF-8.
 ///
+/// [[decode]] and [[encode]] take an [[Encoding]], which [[Encoding.of_page]] gives for a number that a file has. They follow
+/// the WHATWG Encoding Standard, as `encoding_rs` does, also for bytes that are no text. [[decode_page]] is for the text of
+/// Office files, where any number can be in the file. A character is a `u32`.
+///
+/// The table is in `tables.blood`, which a Rust test writes, and `index.blood` reads it. The program has no table for the way
+/// back. An [[Encoder]] makes that from the same table, which takes about 0.14 ms for Chinese, so keep one for many texts.
+///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - Page 858 has the euro sign. Rust reads it as page 850, with `ı` in its place.
+/// - [[Encoding.of_page]] knows more pages: ISO 8859, EUC-JP, EUC-KR, GB18030 and UTF-16. Rust reads text in these as
+///   Windows-1252. [[decode_page]] still does so for UTF-16, as a file with that number has text in single bytes too.
+/// - Characters that an encoding doesn't have are an error or `?`. `encoding_rs` writes them as `&#1234;`.
+/// - UTF-16 is written as UTF-16. `encoding_rs` writes UTF-8 for it, as web forms do.
+/// - Text for the page 936 is written in GBK, which is what that page is. Rust writes the names and code of macros on that page in
+///   GB18030, whose four-byte characters Office can't read. [[Encoding.of_page]] gives `.Gb18030` for 54936 only.
 namespace code_pages
+
+@derive(Copy, Eq, Show)
+pub enum Encoding {
+    Utf8
+    Utf16Le
+    Utf16Be
+    /// DOS in the United States.
+    Ibm437
+    /// DOS in Western Europe, and the same with the euro sign.
+    Ibm850
+    Ibm858
+    /// DOS in Russia.
+    Ibm866
+    /// Thai.
+    Windows874
+    Windows1250
+    Windows1251
+    /// Western Europe. ISO 8859-1 is read as this too.
+    Windows1252
+    Windows1253
+    Windows1254
+    Windows1255
+    Windows1256
+    Windows1257
+    Windows1258
+    Macintosh
+    MacCyrillic
+    Koi8R
+    Koi8U
+    Iso8859Part2
+    Iso8859Part3
+    Iso8859Part4
+    Iso8859Part5
+    Iso8859Part6
+    Iso8859Part7
+    Iso8859Part8
+    Iso8859Part10
+    Iso8859Part13
+    Iso8859Part14
+    Iso8859Part15
+    Iso8859Part16
+    ShiftJis
+    EucJp
+    Gbk
+    Gb18030
+    /// With all of Korean, as on the page 949.
+    EucKr
+    Big5
+}
+
+/// The page for Western Europe, which text is in when a file doesn't say.
+pub const WESTERN: u16 = 1252
+/// Fonts whose bytes are pictures and not letters.
+pub const SYMBOLS: u16 = 42
+
+const LOST: u32 = 0xfffd
+
+/// The encoding that Windows has the number `page` for.
+pub fn Encoding.of_page(page: u16) -> Option<Encoding> {
+    .Some(match page {
+        437 => .Ibm437,
+        850 => .Ibm850,
+        858 => .Ibm858,
+        866 => .Ibm866,
+        874 | 28601 => .Windows874,
+        932 => .ShiftJis,
+        936 | 51936 => .Gbk,
+        949 | 51949 => .EucKr,
+        950 => .Big5,
+        1200 => .Utf16Le,
+        1201 => .Utf16Be,
+        1250 => .Windows1250,
+        1251 => .Windows1251,
+        1252 | 20127 | 28591 => .Windows1252,
+        1253 => .Windows1253,
+        1254 | 28599 => .Windows1254,
+        1255 => .Windows1255,
+        1256 => .Windows1256,
+        1257 => .Windows1257,
+        1258 => .Windows1258,
+        10000 => .Macintosh,
+        10007 => .MacCyrillic,
+        20866 => .Koi8R,
+        21866 => .Koi8U,
+        20932 | 51932 => .EucJp,
+        28592 => .Iso8859Part2,
+        28593 => .Iso8859Part3,
+        28594 => .Iso8859Part4,
+        28595 => .Iso8859Part5,
+        28596 => .Iso8859Part6,
+        28597 => .Iso8859Part7,
+        28598 | 38598 => .Iso8859Part8,
+        28600 => .Iso8859Part10,
+        28603 => .Iso8859Part13,
+        28604 => .Iso8859Part14,
+        28605 => .Iso8859Part15,
+        28606 => .Iso8859Part16,
+        54936 => .Gb18030,
+        65001 => .Utf8,
+        _ => return .None,
+    })
+}
+
+/// Text in a page that a file or a font names. A page that isn't known is read as [[WESTERN]]. The bytes of [[SYMBOLS]] become
+/// the characters from U+F020 to U+F0FF, where those fonts have their pictures.
+pub fn decode_page(bytes: [u8], page: u16) -> str {
+    if page == SYMBOLS {
+        let out = std.bytes.Bytes.with_capacity(bytes.len() * 3)
+        for b in bytes { let _ = out.push_scalar(if b < 0x20 { b.to_u32() } else { 0xf000 + b.to_u32() }) }
+        return out.into_str_lossy()
+    }
+    let known = Encoding.of_page(page) ?? .Windows1252
+    decode(bytes, if known is .Utf16Le | .Utf16Be { .Windows1252 } else { known })
+}
+
+/// The page of the character set of a font.
+pub fn page_of_charset(charset: u8) -> Option<u16> {
+    .Some(match charset {
+        0 => WESTERN,
+        2 => SYMBOLS,
+        77 => 10000,
+        128 => 932,
+        129 => 949,
+        134 => 936,
+        136 => 950,
+        161 => 1253,
+        162 => 1254,
+        163 => 1258,
+        177 => 1255,
+        178 => 1256,
+        186 => 1257,
+        204 => 1251,
+        222 => 874,
+        238 => 1250,
+        254 => 437,
+        255 => 850,
+        _ => return .None,
+    })
+}
+
+/// The page that Windows used for a language, by the number of the language.
+pub fn page_of_language(id: u16) -> u16 {
+    match id & 0x3ff {
+        0x01 | 0x20 | 0x29 => 1256,
+        0x02 | 0x19 | 0x22 | 0x23 | 0x2f => 1251,
+        // The lower bits are the same for traditional and simplified Chinese.
+        0x04 => if id == 0x0404 || id == 0x0c04 || id == 0x1404 { 950 } else { 936 },
+        0x05 | 0x0e | 0x15 | 0x18 | 0x1b | 0x1c | 0x24 => 1250,
+        // Serbian is written in both. The higher bits say which.
+        0x1a => if id == 0x0c1a || id == 0x1c1a { 1251 } else { 1250 },
+        0x08 => 1253,
+        0x0d => 1255,
+        0x11 => 932,
+        0x12 => 949,
+        0x1e => 874,
+        0x1f | 0x2c => 1254,
+        0x25 | 0x26 | 0x27 => 1257,
+        0x2a => 1258,
+        _ => WESTERN,
+    }
+}
+
+/// The name of a language that Windows has a number for, such as `en-US`, for those that people meet.
+pub fn language_name(id: u16) -> Option<str> {
+    .Some(match id {
+        0x0401 => "ar-SA",
+        0x0402 => "bg-BG",
+        0x0403 => "ca-ES",
+        0x0404 => "zh-TW",
+        0x0405 => "cs-CZ",
+        0x0406 => "da-DK",
+        0x0407 => "de-DE",
+        0x0807 => "de-CH",
+        0x0c07 => "de-AT",
+        0x0408 => "el-GR",
+        0x0409 => "en-US",
+        0x0809 => "en-GB",
+        0x0c09 => "en-AU",
+        0x1009 => "en-CA",
+        0x040a | 0x0c0a => "es-ES",
+        0x080a => "es-MX",
+        0x040b => "fi-FI",
+        0x040c => "fr-FR",
+        0x080c => "fr-BE",
+        0x0c0c => "fr-CA",
+        0x100c => "fr-CH",
+        0x040d => "he-IL",
+        0x040e => "hu-HU",
+        0x0410 => "it-IT",
+        0x0411 => "ja-JP",
+        0x0412 => "ko-KR",
+        0x0413 => "nl-NL",
+        0x0813 => "nl-BE",
+        0x0414 => "nb-NO",
+        0x0415 => "pl-PL",
+        0x0416 => "pt-BR",
+        0x0816 => "pt-PT",
+        0x0418 => "ro-RO",
+        0x0419 => "ru-RU",
+        0x041a => "hr-HR",
+        0x041b => "sk-SK",
+        0x041d => "sv-SE",
+        0x041e => "th-TH",
+        0x041f => "tr-TR",
+        0x0421 => "id-ID",
+        0x0422 => "uk-UA",
+        0x0424 => "sl-SI",
+        0x0425 => "et-EE",
+        0x0426 => "lv-LV",
+        0x0427 => "lt-LT",
+        0x042a => "vi-VN",
+        0x0804 => "zh-CN",
+        _ => return .None,
+    })
+}
+
+/// The character of a byte in Windows-1252, which old text files and the functions CHAR and CODE use. Every byte has one.
+pub fn from_windows(byte: u8) -> u32 {
+    if byte < 0x80 || byte >= 0xa0 { return byte.to_u32() }
+    code_at(WINDOWS_1252 + (byte - 0x80).to_u64())
+}
+
+/// The byte of a character in Windows-1252.
+pub fn to_windows(char: u32) -> Option<u8> {
+    if char < 0x80 || char >= 0xa0 && char < 0x100 { return .Some(char.to_u8()) }
+    for i in 0..32 { if code_at(WINDOWS_1252 + i) == char { return .Some(0x80 + i.to_u8()) } }
+    .None
+}
+
+/// The units of UTF-16 text, if the bytes start with its byte order mark. A last byte without another is left out.
+pub fn utf16_units(bytes: [u8]) -> Option<Vec<u16>> {
+    if bytes.len() < 2 { return .None }
+    let is_little = bytes[0] == 0xff && bytes[1] == 0xfe
+    if !is_little && !(bytes[0] == 0xfe && bytes[1] == 0xff) { return .None }
+    let units: Vec<u16> = Vec.with_capacity(bytes.len() / 2)
+    for i in 1..bytes.len() / 2 { units.push(unit_at(bytes, i * 2, is_little)) }
+    .Some(units)
+}
+
+fn unit_at(bytes: [u8], at: u64, is_little: bool) -> u16 {
+    if is_little { std.bytes.load_u16_le(bytes, at) } else { std.bytes.load_u16_be(bytes, at) }
+}

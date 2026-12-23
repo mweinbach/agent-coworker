@@ -1,0 +1,990 @@
+/// Reads HTML into the model.
+namespace office_html
+
+const MAX_BYTES: u64 = 32 * 1024 * 1024
+const MAX_DEPTH: u64 = 200
+const MAX_TABLE_DEPTH: u64 = 6
+/// Paragraphs, tables, and table cells together.
+const MAX_ITEMS: u64 = 40_000
+/// What the pieces of text and the columns take besides their text, in bytes, about.
+const MAX_WEIGHT: u64 = 128 * 1024 * 1024
+const MAX_PICTURES: u64 = 300
+const MAX_PICTURE_BYTES: u64 = 24 * 1024 * 1024
+/// Characters of the text for a picture.
+const MAX_ALT: u64 = 1000
+const MAX_LINK: u64 = 2000
+const MAX_LEVEL: u64 = 8
+const MAX_WORD_LISTS: u64 = 1000
+const MAX_MARKER: u64 = 64
+/// Columns or rows that one cell can cover, and columns that one `<col>` can be for.
+const MAX_SPAN: i64 = 512
+const MAX_WIDTHS: u64 = 1024
+
+/// The content of an HTML document or fragment.
+pub fn read(html: str) -> Rich {
+    let end = html.floor_char_boundary(std.num.min(html.len(), MAX_BYTES))
+    let r = Reader { is_cut: end < html.len() }
+    r.containers.push(Container {})
+    let text = html[0..end]
+    let at: u64 = 0
+    while next_token(text, mut at) is .Some(token) {
+        if r.items > MAX_ITEMS || r.weight > MAX_WEIGHT {
+            r.is_cut = true
+            break
+        }
+        match token {
+            .Style(css) => r.sheet.read(css),
+            .Text(text) => r.text(text),
+            .Open(tag) => r.open(tag),
+            .Close(name) => r.close(name),
+        }
+    }
+    r.pop_to(0)
+    r.end_paragraph()
+    Rich { blocks: std.mem.take(mut r.containers[0].blocks), skipped_pictures: r.skipped, is_cut: r.is_cut }
+}
+
+/// The look and the link of text. Fonts and links are numbers here, so that this is quick to copy and to compare.
+@derive(Copy, Eq)
+struct Style {
+    bold: bool = false
+    italic: bool = false
+    underline: bool = false
+    strike: bool = false
+    superscript: bool = false
+    subscript: bool = false
+    code: bool = false
+    color: Option<drawing.Color> = .None
+    highlight: Option<drawing.Color> = .None
+    /// 0 for none.
+    font: u32 = 0
+    size: Option<f64> = .None
+    /// 0 for none.
+    link: u32 = 0
+}
+
+/// What an element passes on to what is in it.
+@derive(Copy)
+struct State {
+    style: Style = Style {}
+    kind: Kind = .Body
+    align: Option<Align> = .None
+    vertical: Option<VerticalAlign> = .None
+    fill: Option<drawing.Color> = .None
+    pre: bool = false
+    hidden: bool = false
+    right_to_left: bool = false
+    /// The bullet or number that Word writes as text.
+    is_marker: bool = false
+    /// Every space is an ordinary one.
+    plain_spaces: bool = false
+}
+
+@derive(Copy)
+struct List { id: u64 = 0, level: u64 = 0, ordered: bool = false, start: Option<i64> = .None }
+
+/// What an element is for the elements in it.
+@derive(Copy)
+enum Role { Table, Cell, List, Other }
+
+fn role_of(name: str) -> Role {
+    match name {
+        "table" => .Table,
+        "td" | "th" => .Cell,
+        "ul" | "ol" => .List,
+        _ => .Other,
+    }
+}
+
+/// The first eight bytes of a name, which are quicker to compare than all of it.
+fn key_of(name: str) -> u64 {
+    let out: u64 = 0
+    for i in 0..std.num.min(name.len(), 8) { out = out << 8 | name.byte(i).to_u64() }
+    out
+}
+
+struct Element {
+    name: str
+    key: u64
+    role: Role
+    state: State
+    list: Option<List> = .None
+    /// For an item that has not begun yet.
+    mark: Option<ListMark> = .None
+    /// For an item: what further paragraphs in it are.
+    rest: Option<ListMark> = .None
+}
+
+/// The document, or a table cell, and the paragraph being read in it.
+struct Container {
+    blocks: Vec<Block> = []
+    cell: Cell = Cell {}
+    is_open: bool = false
+    paragraph: Paragraph = Paragraph {}
+    /// The last text of the paragraph, which more can come to.
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    style: Style = Style {}
+    /// A list item whose kind is only known by its bullet or number, which is `marker`.
+    is_word_item: bool = false
+    marker: str = ""
+    /// Ends in a space that the next one adds nothing to.
+    has_space: bool = false
+    /// Stays when there is nothing in it.
+    is_blank_line: bool = false
+}
+
+struct TableReader {
+    table: Table = Table {}
+    has_row: bool = false
+    row: Vec<Cell> = []
+    /// Whether every cell so far in the row is a heading.
+    is_heading_row: bool = false
+    in_head: bool = false
+    /// Whether the headings at the top have ended.
+    has_body: bool = false
+    /// Widths of the cells of the first row, if all of them are known.
+    cell_widths: Vec<f64> = []
+    has_unknown_width: bool = false
+}
+
+/// Texts with a number for each, from 1 on.
+struct Names { places: std.BTreeMap<str, u32> = std.BTreeMap.new(), all: Vec<str> = [] }
+
+fn Names.number(mut names: Names, name: str) -> u32 {
+    if names.places.get_cloned(name) is .Some(known) { return known }
+    names.all.push(owned(name))
+    let number = names.all.len().to_u32()
+    names.places.insert(owned(name), number)
+    number
+}
+
+fn Names.get(names: Names, number: u32) -> Option<str> {
+    if number == 0 { return .None }
+    .Some(owned(names.all[(number - 1).to_u64()]))
+}
+
+/// One of Word's lists.
+@derive(Copy)
+struct WordList {
+    id: u64
+    /// A bit for each level that has had an item.
+    levels: u64 = 0
+}
+
+struct Reader {
+    sheet: Sheet = Sheet {}
+    stack: Vec<Element> = []
+    containers: Vec<Container> = []
+    tables: Vec<TableReader> = []
+    fonts: Names = Names {}
+    links: Names = Names {}
+    lists: u64 = 0
+    /// Where Word's lists are in `word_lists`, by name.
+    word_places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    word_lists: Vec<WordList> = []
+    page_break: bool = false
+    items: u64 = 0
+    weight: u64 = 0
+    pictures: u64 = 0
+    picture_bytes: u64 = 0
+    skipped: u64 = 0
+    /// Tables inside one another that are too deep to be read as tables.
+    deep_tables: u64 = 0
+    is_cut: bool = false
+}
+
+fn is_block(name: str) -> bool {
+    match name {
+        "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre" | "blockquote" | "center" | "address" | "body" => true,
+        "ul" | "ol" | "li" | "dl" | "dt" | "dd" | "table" | "caption" | "figure" | "figcaption" => true,
+        "article" | "section" | "header" | "footer" | "main" | "nav" | "aside" => true,
+        "details" | "summary" | "fieldset" => true,
+        _ => false,
+    }
+}
+
+fn is_cell(name: str) -> bool { name == "td" || name == "th" }
+
+fn is_table_part(name: str) -> bool { is_cell(name) || name is "tr" | "table" | "tbody" | "thead" | "tfoot" }
+
+fn half_points(size: f64) -> Option<f64> {
+    if !(size > 0.0 && size < 2000.0) { return .None }
+    let half = std.f64.round(size * 2.0) / 2.0
+    if half >= 1.0 && half <= 1638.0 { .Some(half) } else { .None }
+}
+
+fn is_control(c: u32) -> bool { c < 0x20 || c >= 0x7f && c < 0xa0 }
+
+/// The address of a link that can be followed, or nothing.
+fn link_of(raw: str) -> view str from { raw } {
+    let address = trim_white(raw)
+    let lower = lower(address[0..address.floor_char_boundary(std.num.min(address.len(), 8))])
+    let is_web = lower.starts_with("http://") || lower.starts_with("https://")
+    let is_known = is_web || lower.starts_with("mailto:") || lower.starts_with("tel:")
+    let is_place = address.len() > 1 && address.starts_with("#")
+    if !(is_known || is_place) || address.len() > MAX_LINK { return address[0..0] }
+    for c in address.chars() { if is_control(c) { return address[0..0] } }
+    address
+}
+
+/// The bytes of a `data:` address that holds a picture.
+fn embedded_picture(raw: str) -> Option<Vec<u8>> {
+    let source = trim_white(raw)
+    let bytes: [u8] = source
+    let comma = std.bytes.find_byte(bytes, 0, bytes.len(), ',')
+    if comma == bytes.len() { return .None }
+    let kind = lower(source[0..comma])
+    if !kind.starts_with("data:") || !kind.ends_with(";base64") { return .None }
+    let digits = std.bytes.Bytes.with_capacity(bytes.len() - comma)
+    for i in comma + 1..bytes.len() { if !is_space(bytes[i]) && bytes[i] != '=' { digits.push_byte(bytes[i]) } }
+    while digits.len() % 4 != 0 { digits.push_byte('=') }
+    let picture = std.enc.base64_decode_vec_with(digits, .Standard, .Strict) catch { std.Malformed { .. } => return .None }
+    let is_png = picture.len() >= 8 && std.bytes.load_u64_le(picture, 0) == 0x0a1a_0a0d_474e_5089
+    let is_jpeg = picture.len() >= 3 && picture[0] == 0xff && picture[1] == 0xd8 && picture[2] == 0xff
+    let is_gif = picture.len() >= 4 && std.bytes.load_u32_le(picture, 0) == 0x3846_4947
+    if is_png || is_jpeg || is_gif { .Some(picture) } else { .None }
+}
+
+const YELLOW: drawing.Color = drawing.Color { r: 255, g: 255, b: 0 }
+
+/// What a tag does by itself.
+fn Reader.enter(mut r: Reader, mut state: State, tag: Tag) {
+    match tag.name {
+        "b" | "strong" | "th" => state.style.bold = true,
+        "i" | "em" | "cite" | "dfn" | "var" => state.style.italic = true,
+        "u" | "ins" => state.style.underline = true,
+        "s" | "strike" | "del" => state.style.strike = true,
+        "sup" => {
+            state.style.superscript = true
+            state.style.subscript = false
+        },
+        "sub" => {
+            state.style.superscript = false
+            state.style.subscript = true
+        },
+        "code" | "tt" | "kbd" | "samp" => state.style.code = !(state.kind is .Code),
+        "mark" => state.style.highlight = .Some(YELLOW),
+        "pre" => {
+            state.pre = true
+            state.kind = .Code
+        },
+        "blockquote" => state.kind = .Quote,
+        "center" => state.align = .Some(.Center),
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => state.kind = .Heading(tag.name.byte(1) - '0'),
+        "a" => {
+            let address = link_of(tag.attr("href") ?? "")
+            if address.len() > 0 { state.style.link = r.links.number(address) }
+        },
+        "font" => {
+            let face = owned(tag.attr("face") ?? "").replace(";", "")
+            let css = Css.parse("font-family:$face")
+            css.color = color_of(lower(tag.attr("color") ?? ""))
+            css.size = match tag.number("size") ?? 0 {
+                1 => .Some(.Points(7.5)),
+                2 => .Some(.Points(10.0)),
+                3 => .Some(.Points(12.0)),
+                4 => .Some(.Points(13.5)),
+                5 => .Some(.Points(18.0)),
+                6 => .Some(.Points(24.0)),
+                7 => .Some(.Points(36.0)),
+                _ => .None,
+            }
+            r.apply(mut state, css, 1.0)
+        },
+        _ => {},
+    }
+}
+
+/// What style rules do. `scale` turns the points of the rules into real ones.
+fn Reader.apply(mut r: Reader, mut state: State, css: Css, scale: f64) {
+    if css.bold is .Some(bold) { state.style.bold = bold }
+    if css.italic is .Some(italic) { state.style.italic = italic }
+    // A line under an outer element stays under what is in it.
+    if css.underline ?? false { state.style.underline = true }
+    if css.strike ?? false { state.style.strike = true }
+    if css.raised is .Some(raised) {
+        state.style.superscript = raised > 0
+        state.style.subscript = raised < 0
+    }
+    match css.color {
+        .Ink(color) => state.style.color = if color == drawing.BLACK { .None } else { .Some(color) },
+        .Clear => state.style.color = .None,
+        .Unset => {},
+    }
+    if css.font is .Some(font) { state.style.font = r.fonts.number(font) }
+    match css.size {
+        .Some(.Points(points)) => {
+            let size = half_points(points * scale)
+            if size.is_some() { state.style.size = size }
+        },
+        // Raised text is small by itself.
+        .Some(.Times(times)) => if !state.style.superscript && !state.style.subscript {
+            state.style.size = if state.style.size is .Some(size) { half_points(size * times) } else { .None }
+        },
+        .None => {},
+    }
+    if css.align.is_some() { state.align = css.align }
+    if css.vertical.is_some() { state.vertical = css.vertical }
+    if css.pre is .Some(pre) { state.pre = pre }
+    if css.hidden ?? false { state.hidden = true }
+    if css.right_to_left is .Some(right_to_left) { state.right_to_left = right_to_left }
+}
+
+fn Reader.state(r: Reader) -> State { if r.stack.len() > 0 { r.stack[r.stack.len() - 1].state } else { State {} } }
+
+/// The place of the container that content goes in.
+fn Reader.last(r: Reader) -> u64 { r.containers.len() - 1 }
+
+fn Reader.add_block(mut r: Reader, move block: Block) {
+    let last = r.last()
+    r.containers[last].blocks.push(block)
+}
+
+/// Points for a width or height, given by a style or an attribute.
+fn length_of(css: Option<Size>, tag: Tag, name: str) -> Option<f64> {
+    let size = if css is .Some(.Points(_)) { css } else { size_of(tag.attr(name) ?? "x") }
+    if size is .Some(.Points(points)) { if points >= 0.5 && points <= 20_000.0 { return .Some(points) } }
+    .None
+}
+
+fn Reader.open(mut r: Reader, tag: Tag) {
+    let name = tag.name
+    let classes = tag.attr("class") ?? ""
+    let inline = tag.attr("style") ?? ""
+    let css = r.sheet.of(name, classes)
+    if inline.len() > 0 { css.add(Css.parse(inline)) }
+    match name {
+        "br" => {
+            r.line_break(css.page_break ?? false, classes == "Apple-interchange-newline")
+            return
+        },
+        "hr" => {
+            r.close_open("p")
+            r.end_paragraph()
+            r.items += 1
+            r.add_block(.Rule)
+            return
+        },
+        "img" => {
+            r.picture(tag, css)
+            return
+        },
+        "col" => {
+            r.column(tag, css)
+            return
+        },
+        "meta" | "link" | "input" | "wbr" | "base" | "area" | "embed" | "source" | "param" | "track" => return,
+        _ => {},
+    }
+    let is_block = is_block(name)
+    if is_table_part(name) {
+        let is_table = name == "table"
+        let is_deep = is_table && (r.tables.len() >= MAX_TABLE_DEPTH || r.stack.len() + 8 > MAX_DEPTH)
+        if r.deep_tables > 0 || is_deep || r.stack.len() >= MAX_DEPTH {
+            if is_table { r.deep_tables += 1 }
+            r.is_cut = true
+            r.end_paragraph()
+            return
+        }
+        if !r.open_table_part(name) { return }
+    }
+    if is_block {
+        r.close_open("p")
+        if name == "li" { r.close_open("li") }
+        r.end_paragraph()
+    }
+    if r.stack.len() >= MAX_DEPTH { return }
+    let state = r.state()
+    r.enter(mut state, tag)
+    if css.underline == .Some(false) && name is "u" | "ins" { state.style.underline = false }
+    if css.strike == .Some(false) && name is "s" | "strike" | "del" { state.style.strike = false }
+    r.apply(mut state, css, if r.sheet.is_appkit { 4.0 / 3.0 } else { 1.0 })
+    enter_paint(tag, css, mut state)
+    if css.align.is_none() {
+        let side = owned(tag.attr("align") ?? "").replace(";", "")
+        let align = Css.parse("text-align:$side").align
+        if align.is_some() { state.align = align }
+    }
+    match tag.attr("dir") ?? "" {
+        "rtl" => state.right_to_left = true,
+        "ltr" => state.right_to_left = false,
+        _ => {},
+    }
+    let at: u64 = 0
+    while classes.len() > 0 && at < classes.len() {
+        match next_word(classes, mut at) {
+            "MsoTitle" => state.kind = .Title,
+            "MsoSubtitle" => state.kind = .Subtitle,
+            "MsoQuote" | "MsoIntenseQuote" => state.kind = .Quote,
+            "Apple-converted-space" => state.plain_spaces = true,
+            _ => {},
+        }
+    }
+    let element = Element { name: owned(name), key: key_of(name), role: role_of(name), state }
+    match name {
+        "ul" | "ol" => element.list = .Some(r.list(tag)),
+        // Text in a table doesn't follow the side that the table is on.
+        "table" => element.state.align = .None,
+        "li" => if css.marker != .Some("none") { r.item(tag, mut element) },
+        _ => {},
+    }
+    if css.mso_list is .Some(list) {
+        if list == "ignore" { element.state.is_marker = true }
+        if list != "ignore" && is_block && name != "li" { r.word_item(list, mut element) }
+    }
+    if is_block && (css.page_break ?? false) { r.page_break = true }
+    if inline.contains("mso-tab-count") && !element.state.hidden && !element.state.is_marker {
+        r.push(element.state, "\t")
+        element.state.hidden = true
+    }
+    r.stack.push(element)
+    if is_cell(name) { r.open_cell(tag, css) }
+    if name == "table" { r.note_border((tag.number("border") ?? 0) > 0 || (css.border ?? false)) }
+}
+
+/// The background, which is a highlight behind text and a fill in a table.
+fn enter_paint(tag: Tag, css: Css, mut state: State) {
+    let paint = css.background
+    if paint is .Unset { paint = color_of(lower(tag.attr("bgcolor") ?? "")) }
+    if paint is .Unset { return }
+    let color = paint.ink()
+    if color == .Some(drawing.WHITE) { color = .None }
+    if is_table_part(tag.name) {
+        state.fill = color
+        return
+    }
+    if !is_block(tag.name) && tag.name != "html" { state.style.highlight = color }
+}
+
+/// The innermost element that is a list in this table cell.
+fn Reader.list_around(r: Reader) -> Option<u64> {
+    let i = r.stack.len()
+    while i > 0 {
+        i -= 1
+        if r.stack[i].role is .Cell { return .None }
+        if r.stack[i].list.is_some() { return .Some(i) }
+    }
+    .None
+}
+
+fn Reader.list(mut r: Reader, tag: Tag) -> List {
+    let ordered = tag.name == "ol"
+    let out = List { ordered, start: if ordered { tag.number("start") } else { .None } }
+    if r.list_around() is .Some(i) {
+        if r.stack[i].list is .Some(around) {
+            out.level = std.num.min(around.level + 1, MAX_LEVEL)
+            // Numbers of an inner list start again by themselves.
+            if around.ordered == ordered { out.id = around.id }
+        }
+    }
+    // The numbers of the lists start at 1.
+    if out.id == 0 {
+        r.lists += 1
+        out.id = r.lists
+    }
+    out
+}
+
+fn Reader.item(mut r: Reader, tag: Tag, mut element: Element) {
+    // An item copied without its list has this one.
+    let list = List {}
+    if r.list_around() is .Some(i) {
+        if r.stack[i].list is .Some(around) {
+            list = around
+            r.stack[i].list = .Some(List { id: around.id, level: around.level, ordered: around.ordered })
+        }
+    }
+    let value: Option<i64> = if list.ordered { tag.number("value") } else { .None }
+    let start = if value.is_some() { value } else { list.start }
+    let level = list.level.to_u8()
+    element.mark = .Some(ListMark { list: list.id, level, ordered: list.ordered, start })
+    element.rest = .Some(ListMark { list: list.id, level, ordered: list.ordered, continues: true })
+}
+
+/// A paragraph that Word says is in a list, such as `l0 level1 lfo1`.
+fn Reader.word_item(mut r: Reader, text: str, mut element: Element) {
+    let at: u64 = 0
+    let list = next_word(text, mut at)
+    let level = next_word(text, mut at)
+    if !level.starts_with("level") { return }
+    let .Some(number) = whole_number(level[5..]) else { return }
+    if number < 0 { return }
+    let key = "$list ${next_word(text, mut at)}"
+    if r.word_lists.len() >= MAX_WORD_LISTS { key = "" }
+    let place = r.word_places.get_cloned(key) ?? r.word_lists.len()
+    if place == r.word_lists.len() {
+        r.lists += 1
+        r.word_lists.push(WordList { id: r.lists })
+        r.word_places.insert(key, place)
+    }
+    let format = r.sheet.list_format(list, level)
+    element.mark = .Some(ListMark {
+        list: r.word_lists[place].id,
+        level: (std.num.clamp(number, 1, MAX_LEVEL.to_i64() + 1) - 1).to_u8(),
+        ordered: format != "" && format != "bullet" && format != "image",
+    })
+}
+
+fn Reader.close(mut r: Reader, name: str) {
+    // These have no end tag, but `</p>` and `</br>` are written by mistake.
+    if name == "br" {
+        r.line_break(false, false)
+        return
+    }
+    if r.deep_tables > 0 && is_table_part(name) {
+        if name == "table" { r.deep_tables -= 1 }
+        r.end_paragraph()
+        return
+    }
+    r.close_open(name)
+    if is_block(name) { r.end_paragraph() }
+}
+
+/// Ends the innermost element with this name, and all that is in it. Text can't end the table cell it is in, nor a cell the
+/// table.
+fn Reader.close_open(mut r: Reader, name: str) {
+    let is_part = is_table_part(name)
+    let is_item = name == "li"
+    let key = key_of(name)
+    let i = r.stack.len()
+    while i > 0 {
+        i -= 1
+        if r.stack[i].key == key && r.stack[i].name == name {
+            r.pop_to(i)
+            return
+        }
+        match r.stack[i].role {
+            .Table => return,
+            .Cell => if !is_part { return },
+            .List => if is_item { return },
+            .Other => {},
+        }
+    }
+}
+
+fn Reader.pop_to(mut r: Reader, len: u64) {
+    while r.stack.len() > len {
+        let top = r.stack.len() - 1
+        let name = r.stack[top].name.clone()
+        if name == "li" && r.stack[top].mark.is_some() {
+            // An item with nothing in it.
+            r.begin_paragraph()
+            let last = r.last()
+            r.containers[last].is_blank_line = true
+        }
+        if is_block(name) || is_table_part(name) { r.end_paragraph() }
+        r.stack.truncate(top)
+        match name {
+            "td" | "th" => r.end_cell(),
+            "tr" => r.end_row(),
+            "table" => r.end_table(),
+            "thead" => if r.tables.len() > 0 {
+                let table = r.tables.len() - 1
+                r.tables[table].in_head = false
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Makes room for a part of a table. Returns `false` for one that has no table.
+fn Reader.open_table_part(mut r: Reader, name: str) -> bool {
+    if name == "table" {
+        r.close_open("p")
+        r.end_paragraph()
+        r.tables.push(TableReader {})
+        r.items += 1
+        return true
+    }
+    if r.tables.len() == 0 {
+        // Excel can leave out the table around its rows.
+        if name != "tr" && !is_cell(name) { return false }
+        r.open(Tag { name: "table" })
+    }
+    r.close_open("td")
+    r.close_open("th")
+    if !is_cell(name) { r.close_open("tr") }
+    if r.tables.len() == 0 { return true }
+    let table = r.tables.len() - 1
+    if name == "thead" { r.tables[table].in_head = true }
+    if name == "tr" || is_cell(name) && !r.tables[table].has_row {
+        r.end_row()
+        r.tables[table].has_row = true
+        r.tables[table].is_heading_row = true
+    }
+    true
+}
+
+/// How many columns or rows something is for.
+fn span_of(tag: Tag, name: str) -> u64 { std.num.clamp(tag.number(name) ?? 1, 1, MAX_SPAN).to_u64() }
+
+fn vertical_of(word: str) -> Option<VerticalAlign> {
+    match word {
+        "top" => .Some(.Top),
+        "middle" | "center" => .Some(.Middle),
+        "bottom" => .Some(.Bottom),
+        _ => .None,
+    }
+}
+
+fn Reader.open_cell(mut r: Reader, tag: Tag, css: Css) {
+    let state = r.state()
+    let columns = span_of(tag, "colspan")
+    let vertical = state.vertical
+    if vertical.is_none() { vertical = vertical_of(lower(tag.attr("valign") ?? "")) }
+    let cell = Cell {
+        columns,
+        rows: span_of(tag, "rowspan"),
+        fill: state.fill,
+        align: state.align,
+        vertical_align: vertical,
+        lines: Lines { top: css.top.line(), right: css.right.line(), bottom: css.bottom.line(), left: css.left.line() },
+    }
+    if r.tables.len() > 0 {
+        let table = r.tables.len() - 1
+        if tag.name != "th" && !r.tables[table].in_head { r.tables[table].is_heading_row = false }
+        if r.tables[table].table.rows.len() == 0 {
+            let width = length_of(css.width, tag, "width")
+            if width is .Some(points) { if columns == 1 { r.tables[table].cell_widths.push(points) } }
+            if width.is_none() || columns > 1 { r.tables[table].has_unknown_width = true }
+        }
+    }
+    r.note_border(css.border ?? false)
+    r.items += 1
+    r.containers.push(Container { cell })
+    // The fill of the cell is not a highlight, and its side is its own.
+    let top = r.stack.len() - 1
+    r.stack[top].state.fill = .None
+    r.stack[top].state.align = .None
+    r.stack[top].state.style.highlight = .None
+    r.stack[top].state.kind = .Body
+}
+
+fn Reader.note_border(mut r: Reader, has_border: bool) {
+    if r.tables.len() == 0 || !has_border { return }
+    let table = r.tables.len() - 1
+    r.tables[table].table.has_borders = true
+}
+
+fn Reader.column(mut r: Reader, tag: Tag, css: Css) {
+    let .Some(width) = length_of(css.width, tag, "width") else { return }
+    if r.tables.len() == 0 { return }
+    let table = r.tables.len() - 1
+    if r.tables[table].table.widths.len() >= MAX_WIDTHS { return }
+    let count = span_of(tag, "span")
+    r.weight += count * 8
+    for _ in 0..count { r.tables[table].table.widths.push(width) }
+}
+
+fn Reader.end_cell(mut r: Reader) {
+    if r.containers.len() < 2 { return }
+    r.end_paragraph()
+    let done = r.containers.pop() catch { NotFound { .. } => return }
+    if r.tables.len() == 0 { return }
+    let table = r.tables.len() - 1
+    if !r.tables[table].has_row { return }
+    done.cell.blocks = std.mem.take(mut done.blocks)
+    r.tables[table].row.push(std.mem.replace(mut done.cell, Cell {}))
+}
+
+fn Reader.end_row(mut r: Reader) {
+    if r.tables.len() == 0 { return }
+    let table = r.tables.len() - 1
+    if !r.tables[table].has_row { return }
+    r.tables[table].has_row = false
+    let row = std.mem.take(mut r.tables[table].row)
+    if !r.tables[table].is_heading_row || row.len() == 0 { r.tables[table].has_body = true }
+    if !r.tables[table].has_body { r.tables[table].table.header_rows += 1 }
+    r.tables[table].table.rows.push(row)
+}
+
+fn Reader.end_table(mut r: Reader) {
+    r.end_row()
+    let done = r.tables.pop() catch { NotFound { .. } => return }
+    let table = std.mem.replace(mut done.table, Table {})
+    if table.widths.len() == 0 && !done.has_unknown_width { table.widths = std.mem.take(mut done.cell_widths) }
+    // Rows at the end with no cells are only there for their height.
+    while table.rows.len() > 0 && table.rows[table.rows.len() - 1].len() == 0 { table.rows.truncate(table.rows.len() - 1) }
+    if table.rows.len() > 0 { r.add_block(.Table(table)) }
+}
+
+/// Begins the paragraph that content goes in, when there is none.
+fn Reader.begin_paragraph(mut r: Reader) {
+    let last = r.last()
+    if r.containers[last].is_open { return }
+    let state = r.state()
+    let mark: Option<ListMark> = .None
+    let is_word_item = false
+    let i = r.stack.len()
+    while i > 0 {
+        i -= 1
+        if r.stack[i].role is .Cell { break }
+        if r.stack[i].mark.is_some() {
+            mark = r.stack[i].mark
+            r.stack[i].mark = .None
+            is_word_item = r.stack[i].rest.is_none()
+            break
+        }
+        if r.stack[i].rest.is_some() {
+            mark = r.stack[i].rest
+            break
+        }
+    }
+    r.items += 1
+    r.containers[last].paragraph = Paragraph {
+        kind: state.kind,
+        align: state.align,
+        right_to_left: state.right_to_left,
+        page_break: r.page_break,
+        list: mark,
+    }
+    r.page_break = false
+    r.containers[last].is_open = true
+    r.containers[last].is_word_item = is_word_item
+    r.containers[last].marker.clear()
+    r.containers[last].has_space = false
+    r.containers[last].is_blank_line = false
+}
+
+/// Puts the last text in the paragraph.
+fn Reader.end_text(mut r: Reader) {
+    let last = r.last()
+    if r.containers[last].text.len() == 0 { return }
+    let text = std.mem.replace(mut r.containers[last].text, std.bytes.Bytes.new()).into_str_lossy()
+    let style = r.containers[last].style
+    let (font, link) = (r.fonts.get(style.font), r.links.get(style.link))
+    r.weight += 160
+    if font is .Some(font) { r.weight += font.len() }
+    if link is .Some(link) { r.weight += link.len() }
+    let look = Look {
+        bold: style.bold,
+        italic: style.italic,
+        underline: style.underline,
+        strike: style.strike,
+        superscript: style.superscript,
+        subscript: style.subscript,
+        code: style.code,
+        color: style.color,
+        highlight: style.highlight,
+        font,
+        size: style.size,
+    }
+    r.containers[last].paragraph.inlines.push(.Text(Span { text, look, link }))
+}
+
+fn Reader.end_paragraph(mut r: Reader) {
+    let last = r.last()
+    if !r.containers[last].is_open { return }
+    r.containers[last].is_open = false
+    if r.containers[last].is_word_item { r.settle_word_item(last) }
+    // The last line break of a block only ends its line.
+    if r.containers[last].has_space || last_byte(r.containers[last].text) == '\n' { drop_last(mut r.containers[last].text) }
+    r.end_text()
+    if is_filler(r.containers[last].paragraph.inlines) {
+        r.containers[last].paragraph.inlines.clear()
+        r.containers[last].is_blank_line = true
+    }
+    if r.containers[last].paragraph.inlines.len() > 0 || r.containers[last].is_blank_line {
+        let paragraph = std.mem.replace(mut r.containers[last].paragraph, Paragraph {})
+        r.containers[last].blocks.push(.Paragraph(paragraph))
+    }
+}
+
+/// Takes the last byte away, which is a space or a line break.
+fn drop_last(mut text: std.bytes.Bytes) { if text.len() > 0 { text.truncate(text.len() - 1) } }
+
+fn last_byte(text: [u8]) -> u8 { if text.len() > 0 { text[text.len() - 1] } else { 0 } }
+
+/// Whether there is only a space that holds a line open.
+fn is_filler(inlines: Vec<Inline>) -> bool {
+    if inlines.len() != 1 { return false }
+    if inlines[0] is .Text(span) { span.text == "\u{a0}" } else { false }
+}
+
+/// Finds out from its bullet or number what kind of list a Word paragraph is in.
+fn Reader.settle_word_item(mut r: Reader, last: u64) {
+    let .Some(mark) = r.containers[last].paragraph.list else { return }
+    let text = trim_white(r.containers[last].marker)
+    let (from, to) = (0u64, text.len())
+    while from < to && is_bracket(text.byte(from)) { from += 1 }
+    while to > from && is_bracket(text.byte(to - 1)) { to -= 1 }
+    let is_word = from < to
+    for i in from..to { if !is_letter(text.byte(i)) { is_word = false } }
+    let has_number = from < to && is_digit(text.byte(from))
+    if has_number || is_word && to - from < text.len() { mark.ordered = true }
+    // The last number of a label such as 2.1.3 is this level's.
+    let part = to
+    while part > from && text.byte(part - 1) != '.' { part -= 1 }
+    let number = whole_number(text[part..to])
+    for i in 0..r.word_lists.len() {
+        if r.word_lists[i].id != mark.list { continue }
+        let level: u64 = 1 << mark.level.to_u64()
+        if mark.ordered && r.word_lists[i].levels & level == 0 && number != .Some(1) { mark.start = number }
+        r.word_lists[i].levels = r.word_lists[i].levels | level
+        break
+    }
+    r.containers[last].paragraph.list = .Some(mark)
+}
+
+fn is_bracket(b: u8) -> bool { b is '(' | ')' | '.' | '[' | ']' }
+
+priv fn Reader.line_break(mut r: Reader, is_page_break: bool, is_only_an_end: bool) {
+    if is_page_break {
+        r.end_paragraph()
+        r.page_break = true
+        return
+    }
+    let state = r.state()
+    if state.hidden || is_only_an_end { return }
+    r.begin_paragraph()
+    let last = r.last()
+    r.containers[last].is_blank_line = true
+    if r.containers[last].has_space { drop_last(mut r.containers[last].text) }
+    r.push(state, "\n")
+}
+
+fn Reader.text(mut r: Reader, text: str) {
+    let last = r.last()
+    let bytes: [u8] = text
+    // Most text is in an element that is already a paragraph, or is space between blocks.
+    if !r.containers[last].is_open {
+        let has_line = false
+        let at: u64 = 0
+        while at < bytes.len() && is_space(bytes[at]) {
+            if bytes[at] == '\n' || bytes[at] == '\r' { has_line = true }
+            at += 1
+        }
+        if at == bytes.len() && (has_line || !r.state().pre) { return }
+    }
+    let state = r.state()
+    if state.hidden { return }
+    if state.is_marker {
+        r.begin_paragraph()
+        let has_room = r.containers[last].marker.len() < MAX_MARKER
+        if r.containers[last].is_word_item && has_room { r.containers[last].marker.push(text) }
+        return
+    }
+    if state.pre {
+        // A line break right after the tag is not part of the text.
+        let from: u64 = 0
+        if !r.containers[last].is_open {
+            if text.starts_with("\r") { from += 1 }
+            if text[from..].starts_with("\n") { from += 1 }
+        }
+        let clean = clean_code(text, from)
+        if clean.len() > 0 { r.push(state, clean) }
+        return
+    }
+    r.begin_paragraph()
+    let has_space = r.containers[last].has_space
+    let clean = r.clean_text(text, state.plain_spaces, mut has_space)
+    if clean.len() > 0 {
+        r.push(state, clean)
+        r.containers[last].has_space = has_space
+    }
+}
+
+/// Text whose spaces and lines count.
+fn clean_code(text: str, from: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() - from)
+    let at = from
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        let is_line = next.c == '\n' || next.c == '\t'
+        if is_line || !is_control(next.c) { let _ = out.push_scalar(next.c) }
+        at += next.len
+    }
+    out.into_str_lossy()
+}
+
+/// Text with one space for all white space in a row. `has_space` says whether what is before it ends in one, and then whether
+/// this does.
+priv fn Reader.clean_text(r: Reader, text: str, has_plain_spaces: bool, mut has_space: bool) -> str {
+    let bytes: [u8] = text
+    // What the character before is: nothing or a line, a space, or another.
+    let is_start = r.is_at_line_start()
+    let is_after_space = has_space || last_byte(r.containers[r.last()].text) == ' '
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    while at < bytes.len() {
+        let b = bytes[at]
+        if is_space(b) {
+            at += 1
+            if !has_space && !is_start {
+                out.push_byte(' ')
+                has_space = true
+                is_after_space = true
+            }
+            continue
+        }
+        if b < 0x20 || b == 0x7f {
+            at += 1
+            continue
+        }
+        let next = std.text.decode_char(text, at)
+        at += next.len
+        if is_control(next.c) { continue }
+        // Editors write spaces in a row with ones that don't break.
+        let is_before_space = at < bytes.len() && (is_space(bytes[at]) || text[at..].starts_with("\u{a0}"))
+        let is_plain = next.c == 0xa0 && (has_plain_spaces || is_after_space || is_before_space)
+        if is_plain { out.push_byte(' ') } else { let _ = out.push_scalar(next.c) }
+        has_space = false
+        is_start = false
+        is_after_space = is_plain
+    }
+    out.into_str_lossy()
+}
+
+fn Reader.is_at_line_start(r: Reader) -> bool {
+    let last = r.last()
+    if r.containers[last].text.len() == 0 { return r.containers[last].paragraph.inlines.len() == 0 }
+    last_byte(r.containers[last].text) == '\n'
+}
+
+/// Adds text as it is.
+fn Reader.push(mut r: Reader, state: State, text: str) {
+    let style = state.style
+    if style.link != 0 {
+        style.underline = false
+        style.color = .None
+    }
+    r.begin_paragraph()
+    let last = r.last()
+    r.containers[last].has_space = false
+    if style != r.containers[last].style {
+        r.end_text()
+        r.containers[last].style = style
+    }
+    r.containers[last].text.push_str(text)
+}
+
+fn Reader.picture(mut r: Reader, tag: Tag, css: Css) {
+    let state = r.state()
+    if state.hidden || (css.hidden ?? false) { return }
+    let bytes: Option<Vec<u8>> = .None
+    if r.pictures < MAX_PICTURES && r.picture_bytes < MAX_PICTURE_BYTES { bytes = embedded_picture(tag.attr("src") ?? "") }
+    let .Some(bytes) = bytes else {
+        r.skipped += 1
+        return
+    }
+    r.pictures += 1
+    r.picture_bytes += bytes.len()
+    let alt = tag.attr("alt") ?? ""
+    let (end, count) = (0u64, 0u64)
+    while end < alt.len() && count < MAX_ALT {
+        end += std.text.decode_char(alt, end).len
+        count += 1
+    }
+    let picture = Picture {
+        bytes,
+        width: length_of(css.width, tag, "width"),
+        height: length_of(css.height, tag, "height"),
+        alt: owned(alt[0..end]),
+        link: r.links.get(state.style.link),
+    }
+    r.begin_paragraph()
+    r.end_text()
+    let last = r.last()
+    r.containers[last].has_space = false
+    r.containers[last].paragraph.inlines.push(.Picture(picture))
+}

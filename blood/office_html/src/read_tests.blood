@@ -1,0 +1,247 @@
+namespace office_html
+
+priv fn outlined(html: str) -> str {
+    let out = ""
+    outline(mut out, read(html).blocks)
+    out
+}
+
+/// Compares what is read, and sees that what is written of it is read as the same.
+priv fn check(html: str, expected: str) needs { std.test.Asserts } {
+    assert office_fixtures.difference(outlined(html).trim_end(), expected.trim_end()) == ""
+    let rich = read(html)
+    let written = write(rich)
+    let again = read(written)
+    assert again.text() == rich.text()
+    // The lines of a cell are not written, so this compares what comes after.
+    assert write(again) == written
+}
+
+test "a web page keeps its structure" {
+    let html = """
+<html><body><!--StartFragment--><h1 style="color: rgb(0, 0, 0); font-family: -apple-system, 'Segoe UI', serif;">The   title</h1>
+        <p style="background-color: rgb(255, 255, 255); font-size: 16px">One <strong>two</strong><em> three</em>,
+          <a href="https://example.com/?a=1&amp;b=2" style="color:blue;text-decoration:underline">a link</a> and <code>code</code>.<br>Next<br></p>
+        <div><div>Plain</div><div><br></div>loose text <a href="javascript:alert(1)">no link</a></div>
+        <blockquote><p>Said</p></blockquote><hr>
+        <pre>
+fn a() {
+    b
+}</pre><p style="text-align:center"><mark>x</mark><sup>2</sup><sub>3</sub><del>old</del></p><!--EndFragment--></body></html>
+"""
+    check(html, """
+Heading1 <,Segoe UI:The title>
+Body <,12:One ><b,12:two><i,12: three><,12:, ><,12:a link>(https://example.com/?a=1&b=2)<,12: and ><c,12:code><,12:.\\nNext>
+Body <:Plain>
+Body 
+Body <:loose text no link>
+Quote <:Said>
+---
+Code <:fn a() {\\n    b\\n}>
+Body Center <@ffff00:x><^:2><_:3><s:old>
+""")
+}
+
+test "lists nest and count" {
+    let html = """
+<ul><li>a</li><li><p>b</p><p>more b</p><ol start="3"><li>c</li><li>d<ol><li>e</li></ol></li></ol></li><ul><li>f</li></ul></ul>
+        <ol><li value="7">g</li><li></li></ol>
+"""
+    check(html, """
+Body 1*0 <:a>
+Body 1*0 <:b>
+Body 1+*0 <:more b>
+Body 2#1=3 <:c>
+Body 2#1 <:d>
+Body 2#2 <:e>
+Body 1*1 <:f>
+Body 3#0=7 <:g>
+Body 3#0 
+""")
+    // Items without their list are one list.
+    assert outlined("<li>a</li><li>b</li>") == "Body 0*0 <:a>\nBody 0*0 <:b>\n"
+}
+
+test "text of Google Docs is read" {
+    let html = """
+<b style="font-weight:normal;" id="docs-internal-guid-1"><h2 dir="ltr" style="line-height:1.38;"><span style="font-size:16pt;font-family:Arial,sans-serif;color:#000000;background-color:transparent;font-weight:400;">Plan</span></h2><p dir="ltr"><span style="font-size:11pt;font-family:Arial,sans-serif;color:#cc0000;font-weight:700;text-decoration:underline;white-space:pre-wrap;">Red  text</span><a href="https://example.com" style="text-decoration:none;"><span style="font-size:11pt;font-family:Arial,sans-serif;color:#1155cc;text-decoration:underline;">site</span></a></p><br /><ul style="margin-top:0;"><li dir="ltr" style="list-style-type:disc;" aria-level="1"><p dir="ltr" role="presentation"><span style="white-space:pre-wrap;">item</span></p></li></ul><div dir="ltr" align="left"><table style="border:none;"><colgroup><col width="100" /><col width="200" /></colgroup><tbody><tr style="height:0pt"><td style="border-left:solid #000000 1pt;vertical-align:top;background-color:#fff2cc;"><p dir="ltr" style="text-align: right;"><span>1</span></p></td><td><br /></td></tr></tbody></table></div></b>
+"""
+    check(html, """
+Heading2 <,Arial,16:Plan>
+Body <bu#cc0000,Arial,11:Red  text><,Arial,11:site>(https://example.com)
+Body 
+Body 1*0 <:item>
+table head=0 borders=true widths=75,150
+row
+cell 1x1 #fff2cc Top -,-,-,Solid1#000000
+Body Right <:1>
+end cell
+cell 1x1
+Body 
+end cell
+end table
+""")
+}
+
+test "cells of Excel are read" {
+    let html = """
+<html><head><style><!--table {mso-displayed-decimal-separator:"\\.";} .xl65 {font-weight:700; color:white; background:#4472C4; text-align:center;} td {font-size:11.0pt; font-family:Calibri, sans-serif; vertical-align:bottom;}--></style></head><body><table border=0 cellpadding=0 width=174><col width=87 span=2 style='width:65pt'><tr height=20><td class=xl65 width=87>Name</td><td class=xl65>Sum</td></tr><tr><td>a &amp; b</td><td align=right x:num>1,234.50</td></tr></table></body></html>
+"""
+    check(html, """
+table head=0 borders=false widths=65,65
+row
+cell 1x1 #4472c4 Center Bottom
+Body <b#ffffff,Calibri,11:Name>
+end cell
+cell 1x1 #4472c4 Center Bottom
+Body <b#ffffff,Calibri,11:Sum>
+end cell
+row
+cell 1x1 Bottom
+Body <,Calibri,11:a & b>
+end cell
+cell 1x1 Right Bottom
+Body <,Calibri,11:1,234.50>
+end cell
+end table
+""")
+    assert read("<tr><td>1</td><td>2</td></tr><tr><td>3<td>4").text() == "1\t2\n3\t4"
+}
+
+test "text of Apple has its real size" {
+    let html = """
+<style type="text/css">p.p1 {margin: 0.0px 0.0px 0.0px 0.0px; font: 12.0px Helvetica} span.s1 {font: bold 14.0px 'Helvetica Neue'}</style>
+        <p class="p1">Two<span class="Apple-converted-space">&nbsp; </span><span class="s1">spaces</span></p>
+"""
+    check(html, """
+Body <,Helvetica,12:Two  ><b,Helvetica Neue,14:spaces>
+""")
+}
+
+priv const WORD: str = """
+<html xmlns:o="urn:schemas-microsoft-com:office:office"><head><meta charset=utf-8><style>
+<!--
+ /* Style Definitions */
+ p.MsoNormal, li.MsoNormal, div.MsoNormal
+	{mso-style-unhide:no; margin:0in; font-size:12.0pt; font-family:"Aptos",sans-serif;}
+ span.Strong1 {font-weight:bold;}
+ @page WordSection1 {size:8.5in 11.0in;}
+ /* List Definitions */
+ @list l0 {mso-list-id:1;}
+ @list l0:level1 {mso-level-number-format:bullet; mso-level-text:\\F0B7;}
+ @list l1:level2 {mso-level-number-format:alpha-lower;}
+-->
+</style></head><body lang=EN-US><!--StartFragment-->
+<p class=MsoTitle>Report<o:p></o:p></p>
+<p class=MsoNormal>Some <span class=Strong1>bold</span>
+words<span style='mso-tab-count:1'>      </span>end<o:p></o:p></p>
+<p class=MsoNormal><o:p>&nbsp;</o:p></p>
+<p class=MsoListParagraph style='margin-left:.5in;mso-list:l0 level1 lfo1'><![if !supportLists]><span style='font-family:Symbol'><span style='mso-list:Ignore'>·<span style='font:7.0pt "Times New Roman"'>&nbsp;&nbsp; </span></span></span><![endif]>First<o:p></o:p></p>
+<p class=MsoListParagraph style='mso-list:l1 level1 lfo2'><span style='mso-list:Ignore'>4.<span>&nbsp; </span></span>Four</p>
+<p class=MsoListParagraph style='mso-list:l1 level2 lfo2'><span style='mso-list:Ignore'>a.<span>&nbsp; </span></span>Inner</p>
+<p class=MsoListParagraph style='mso-list:l1 level1 lfo2'><span style='mso-list:Ignore'>5.<span>&nbsp; </span></span>Five</p>
+<br clear=all style='page-break-before:always'>
+<p class=MsoNormal><span style='background:yellow;mso-highlight:yellow'>High</span> <span style='display:none;mso-hide:all'>secret</span>light</p>
+<table class=MsoTableGrid border=1 cellspacing=0><tr><td width=100 colspan=2 style='width:75.0pt;border:solid windowtext 1.0pt;background:#D9E2F3'><p class=MsoNormal align=center style='text-align:center'>Wide</p></td></tr><tr><td rowspan=2>a</td><td>b</td></tr><tr><td>c</td></tr></table>
+<!--EndFragment--></body></html>
+"""
+
+test "text of Word is read" {
+    let expected = """
+Title <:Report>
+Body <,Aptos,12:Some ><b,Aptos,12:bold><,Aptos,12: words\\tend>
+Body 
+Body 1*0 <:First>
+Body 2#0=4 <:Four>
+Body 2#1 <:Inner>
+Body 2#0 <:Five>
+Body page <@ffff00,Aptos,12:High><,Aptos,12: light>
+table head=0 borders=true widths=
+row
+cell 2x1 #d9e2f3 Solid1#000000,Solid1#000000,Solid1#000000,Solid1#000000
+Body Center <,Aptos,12:Wide>
+end cell
+row
+cell 1x2
+Body <:a>
+end cell
+cell 1x1
+Body <:b>
+end cell
+row
+cell 1x1
+Body <:c>
+end cell
+end table
+"""
+    check(WORD, expected)
+    // Some clipboards take the comments, and with them the style rules, out.
+    check(WORD.replace("<![if !supportLists]>", "").replace("<![endif]>", ""), expected)
+}
+
+test "tables in tables and headings are read" {
+    let html = """
+<table><caption>Sizes</caption><thead><tr><th>A<th>B</thead><tbody><tr><th>x<td><table><tr><td>in</table>after</tbody></table>end
+"""
+    check(html, """
+Body <:Sizes>
+table head=1 borders=false widths=
+row
+cell 1x1
+Body <b:A>
+end cell
+cell 1x1
+Body <b:B>
+end cell
+row
+cell 1x1
+Body <b:x>
+end cell
+cell 1x1
+table head=0 borders=false widths=
+row
+cell 1x1
+Body <:in>
+end cell
+end table
+Body <:after>
+end cell
+end table
+Body <:end>
+""")
+}
+
+test "pictures come from the HTML only" {
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    let html = "<p>a<img src=\"data:image/png;base64,$png\" width=40 height=\"20px\" alt=\"A &quot;dot&quot;\"><img src=\"https://example.com/track.png\"><img src=\"data:image/svg+xml;base64,PHN2Zz4=\"><img src=\"file:///etc/passwd\"></p>"
+    check(html, "Body <:a>[A \"dot\" 30x15 70]\n")
+    let rich = read(html)
+    assert rich.skipped_pictures == 3
+    assert rich.left_out() == .Some("3 pictures were left out because they weren't on the clipboard.")
+    // A web page can give only an address for a picture.
+    let alone = read("<img src=\"https://example.com/a.png\">")
+    assert !alone.has_content()
+    assert alone.left_out() == .Some("A picture was left out because it wasn't on the clipboard.")
+}
+
+test "links" {
+    check("<a href=' HTTPS://example.com/ü '>a</a><a href='#'>b</a><a href='file:///x'>c</a><a href='tel:1'>d</a>", "Body <:a>(HTTPS://example.com/ü)<:bc><:d>(tel:1)\n")
+    // A place in a character is no end of the first part of the address.
+    check("<a href='ééééé'>a</a>", "Body <:a>\n")
+    check("<a href='#${"x".repeat(2000)}'>a</a><a href='#a&#10;b'>b</a>", "Body <:ab>\n")
+}
+
+test "what is left out is said" {
+    let rich = Rich { is_cut: true, skipped_pictures: 1 }
+    assert rich.left_out() == .Some("A picture was left out because it wasn't on the clipboard. The end was left out because there was too much to paste.")
+    assert Rich {}.left_out().is_none()
+    assert !read("<p>&nbsp; </p>").has_content()
+    assert read("<hr>").has_content()
+}
+
+test "the line break right after <pre> is not a line" {
+    for start in ["", "\n", "\r\n"] {
+        let made = read("<pre>${start}a\n  b</pre>")
+        assert made.text() == "a\n  b"
+    }
+}

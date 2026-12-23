@@ -27,6 +27,7 @@ pub fn main() -> u8 {
             }
             provide { std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
                 check_inference()
+                check_agent_programs()
                 if specs is .Some(all) { check_providers(all) }
             }
         }
@@ -72,6 +73,31 @@ priv fn check_visualization() needs { std.sys.Clock } {
                 p, protocol.genui.UiStateSnapshot {}, protocol.genui.UiTheme.light_default(), 400.0, .None, mut cache, mut guard,
             ))
         }
+    }
+}
+
+priv fn check_agent_programs() needs {
+    model_http.AppleTlsSys, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots,
+    std.tasks.Tasks
+} {
+    let .Ok(ours) = try std.sys.EnvMap.from([("A", "1")]) else { return }
+    let launch = agent_program.Launch { name: "a", command: "a", cwd: "w", env: agent_program.child_env(ours, [], Map.new(), "w") }
+    if (try agent_program.Peer.start(launch, true)) is .Ok(peer) {
+        let outbox = agent_program.Outbox.new(true)
+        reached(try peer.call("a", .Null, 1))
+        reached(try peer.next(outbox))
+        outbox.close()
+        peer.close()
+    }
+    if (try agent_program.ToolServer.open([], "1")) is .Ok(server) {
+        let changes = agent_program.FileChanges.new()
+        provide { agent_program.NoHostTools } { server.serve(changes) }
+        changes.close()
+        server.close()
+    }
+    if (try agent_program.KeyBroker.open("https://a.example", .Gemini { key: std.Redacted.new("k") }, model_http.ProxySettings.none())) is .Ok(broker) {
+        provide { model_http.SystemTls, model_http.KeptConnections } { broker.serve() }
+        broker.close()
     }
 }
 

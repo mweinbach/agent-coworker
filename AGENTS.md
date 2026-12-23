@@ -4,7 +4,7 @@ Local-first AI coworker: Rust harness and JSON-RPC WebSocket server (`crates/`),
 
 Product logic lives in the Rust harness/server (`crates/`), exposed via JSON-RPC (`crates/cowork-protocol/`, documented in `docs/websocket-protocol.md`).
 
-- **Blood port:** `blood/` is an in-progress port of the Rust code. Rust in `crates/` is what ships, so make product changes there. Order of work: [docs/blood-port.md](docs/blood-port.md). Nothing is pinned: run `blood/update.sh` before you start, to get the latest compiler and psychoscript. Checks, from `blood/`: `blood check --all-errors`, `blood lint`, `blood test`.
+- **Blood port:** `blood/` is an in-progress port of the Rust code. Rust in `crates/` is what ships, so make product changes there. Order of work: [docs/blood-port.md](docs/blood-port.md). Nothing is pinned: run `blood/update.sh` before you start, to get the latest compiler and psychoscript. Checks, from `blood/`: `./check.sh` (runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped to first-party packages via `./packages.sh` so `vendor/` and `pkg/` stay out).
 - **Deprecated:** Durable Task mode (`tasks` feature flag, `task/*` routes, `cowork_harness::tasks`, `cowork_tools::task_tools`, and Tasks UI in `crates/cowork-desktop/src/views/shell/tasks.rs`) is deprecated and off by default. Do not build new features on top of it.
 
 ## Commands

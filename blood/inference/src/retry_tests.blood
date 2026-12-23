@@ -152,3 +152,35 @@ test "a step also ends on time on real threads" {
         assert fast.result == .Ok("done") && fast.ms < 30_000
     }
 }
+
+test "retry guards: max_attempts 0, invalid weekday, far-future date cap, and gate bound" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed } {
+        let zero = RequestPolicy { max_attempts: 0 }
+        let o = outcome_of(zero, [Try {}])
+        assert o.result.is_err() && o.tries == 0
+
+        let bad_day: Map<str, str> = Map.new()
+        bad_day.insert("retry-after", "BOGUS 21 Oct 2026 07:28:00 GMT")
+        assert asked_ms(bad_day) is .None
+
+        let far: Map<str, str> = Map.new()
+        far.insert("retry-after", "Wed, 31 Dec 2200 23:59:59 GMT")
+        assert asked_ms(far) == .Some(MAX_SLEEP_MS)
+
+        // Gate bounds invisible buffered events at MAX_HELD_EVENTS without dropping subsequent visible events.
+        provide { Kept(std.sync.Shared.new_mutex<Vec<str>>([])) } {
+            let g = Gate {}
+            for _ in 0u64..(MAX_HELD_EVENTS + 50) { g.send(StreamEvent.TextStart { block_index: 0 }) }
+            assert g.held.len() == MAX_HELD_EVENTS && !g.open
+            g.send(says("hi"))
+            assert g.open && g.held.is_empty()
+        }
+    }
+
+    assert format_cost(-0.5) == "-$0.50"
+    assert format_cost(-0.005) == "-$0.0050"
+    assert format_cost(std.f64.INFINITY) == "$0.00"
+    assert format_cost(0.0 / 0.0) == "$0.00"
+    assert partial_json("[truefalse]").encode() == "[]"
+    assert partial_json("01e999").encode() == "{}"
+}

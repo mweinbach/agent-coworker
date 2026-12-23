@@ -27,7 +27,7 @@ To compare the two versions, we save inputs and outputs from the Rust tests as f
 | 2 | `cowork-protocol`. Done | 7,900 |
 | 3 | `cowork-js-vm`, and the compiler and runtime in `cowork-visualization`. This replaces oxc. Done (standalone packages) | 13,100 for both crates |
 | 4 | AWS credentials and request signing. Done | 1,700 |
-| 5 | `cowork-config`, `cowork-storage`, `cowork-inference` | 44,400 |
+| 5 | `cowork-config`, `cowork-storage`, `cowork-inference`. Done | 44,400 |
 | 6 | `cowork-providers` | 76,300 |
 | 7 | `cowork-sandbox`, `cowork-env`, `cowork-mcp`, `cowork-tools` | 93,900 |
 | 8 | `cowork-harness`, `cowork-server` | 192,800 |
@@ -38,7 +38,7 @@ To compare the two versions, we save inputs and outputs from the Rust tests as f
 
 The `Blood` job in `.github/workflows/ci.yml` installs the latest version and runs `blood check`, `blood lint` and `blood test` on macOS arm64, Linux x86-64 and Linux arm64.
 
-On Linux x86-64 it also compiles for Windows with `blood build --emit ir --target x86_64-pc-windows-msvc`. That doesn't link or run anything, but it fails when code can't compile for Windows, so we find out the day we write it.
+On Linux x86-64 it also compiles the `windows_check` umbrella entry (which references every first-party Blood package) for Windows with `blood build windows_check.main --emit ir --target x86_64-pc-windows-msvc`. That doesn't link or run anything, but it fails when reachable code can't compile for Windows, so we find out the day we write it.
 
 What we know about the platforms that come later:
 
@@ -130,7 +130,7 @@ What works differently from Rust, on purpose:
 - A database has to look damaged twice, 200 ms apart, before Blood moves it aside.
 - The write lock has no heartbeat. Rust writes one, but neither build uses it to decide that an owner is gone.
 
-`blood/config` is done: paths, settings, provider specs, the model catalog, file locks, the JSON stores and the move from `.agent` to `.cowork`. `blood/storage` uses its locks and file helpers. Tests on both sides make the same changes to every store and config file, then read and change what the other build wrote. Its two JSON sources and the models.dev catalog are generated into Blood code by `blood/config/embed.sh`, because Blood can't embed files.
+`blood/config_core` (`caps: []`) holds the pure provider specs, models.dev catalog, JSON/time helpers, and generated `bundled.blood` snapshot (written by `blood/config_core/embed.sh`), so `blood/inference` (`caps: [.Clock, .Random]`) and pure provider codecs don't pull in `.Fs`, `.Stdio`, or `bsqlite`. `blood/config` holds paths, settings, model overlays, file locks, JSON stores, the models.dev disk cache, and the move from `.agent` to `.cowork`. `blood/storage` uses its locks and file helpers.
 
 It has no globals. Provider specs, the models.dev catalog, the model registry and the environment are values that the server loads once and passes in. `blood/config/src/lib.blood` lists what else works differently from Rust.
 

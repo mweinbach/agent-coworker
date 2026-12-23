@@ -3,9 +3,9 @@
 namespace config
 
 /// Every reasoning effort, from least to most.
-pub const REASONING_EFFORTS: [str; 8] = ["none", "minimal", "light", "low", "medium", "high", "xhigh", "max"]
+pub const REASONING_EFFORTS: [str; 8] = config_core.REASONING_EFFORTS
 
-pub fn is_reasoning_effort(word: str) -> bool { one_of(word, REASONING_EFFORTS) }
+pub fn is_reasoning_effort(word: str) -> bool { config_core.is_reasoning_effort(word) }
 
 /// Takes a previous model's reasoning settings out of the user's `options` where the new model, whose
 /// defaults are `defaults`, doesn't have them.

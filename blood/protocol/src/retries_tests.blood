@@ -34,3 +34,25 @@ test "a turn that starts with hidden items starts without them" {
     let .Some(Notice.TurnStarted(n)) = Notice.TurnStarted(TurnStartedNotice { thread_id: "t", turn }).without_retries() else { assert false; return }
     assert n.turn.items.len() == 1 && n.turn.items[0].id() == "l"
 }
+
+test "passthrough notices and replies are preserved and feed/turn items are cleaned" {
+    let delta = Notice.ItemAgentMessageDelta(ItemAgentMessageDeltaNotice { thread_id: "t", turn_id: "u", item_id: "i", delta: "hi" })
+    assert delta.without_retries() is .Some(Notice.ItemAgentMessageDelta(_))
+    assert Notice.into_without_retries(move delta) is .Some(Notice.ItemAgentMessageDelta(_))
+
+    let ping = Reply.decode("ping", std.json.object().finish())? ?? { assert false; return }
+    assert ping.without_retries() is Reply.Ping(_)
+    assert Reply.into_without_retries(move ping) is Reply.Ping(_)
+
+    let raw = r#"{"thread":{"id":"t","title":"","preview":"","modelProvider":"openai","model":"m","cwd":"/","createdAt":"2026-01-31T09:30:00Z","updatedAt":"2026-01-31T09:30:00Z","messageCount":0,"lastEventSeq":0,"status":{"type":"idle"},"unread":false,"turns":[{"id":"u","status":"completed","items":[{"type":"userMessage","id":"m1","content":[],"annotations":[{"type":"cowork.toolRetryTurn"}]},{"type":"log","id":"l1","line":"ok"}]}]},"coworkSnapshot":null}"#
+    let .Some(reply) = Reply.decode("thread/read", std.json.Value.parse(raw)?)? else { assert false; return }
+    let Reply.ThreadRead(cleaned) = reply.without_retries() else { assert false; return }
+    let .Some(turns) = cleaned.thread.turns else { assert false; return }
+    assert turns[0].items.len() == 1 && turns[0].items[0].id() == "l1"
+
+    let hidden_feed = wire.parse<FeedItem>(r#"{"kind":"message","id":"f1","role":"user","ts":"2026-01-31T09:30:00Z","text":"retry","annotations":[{"type":"cowork.toolRetryTurn"}]}"#)?
+    let kept_feed = wire.parse<FeedItem>(r#"{"kind":"tool","id":"f2","ts":"2026-01-31T09:30:00Z","name":"read","state":"output-available","retryOf":"r0"}"#)?
+    assert clean_feed_item(move hidden_feed) is .None
+    let .Some(FeedItem.Tool { retry_of, .. }) = clean_feed_item(move kept_feed) else { assert false; return }
+    assert retry_of == .None
+}

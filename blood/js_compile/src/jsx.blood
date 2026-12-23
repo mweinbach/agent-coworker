@@ -612,7 +612,7 @@ pub fn insert_jsx_semicolons(src: str) -> str {
         }
         // ScanMode.Js
         if b == '/' && i + 1 < len && src.byte(i + 1) == '/' {
-            let end = src.find_from("\n", i) catch { NotFound { .. } => len }
+            let end = find_line_term(src, i + 2, len)
             if prev == PrevTok.ExprEnd && is_stmt_boundary(stack) && next_line_starts_jsx(src, end) {
                 out.push(";")
                 prev = PrevTok.Start
@@ -713,14 +713,15 @@ pub fn insert_jsx_semicolons(src: str) -> str {
             prev = PrevTok.Start
             out.push(";")
             i += 1
-        } else if b == '\n' {
-            if prev == PrevTok.ExprEnd && is_stmt_boundary(stack) && next_line_starts_jsx(src, i + 1) {
+        } else if b == '\n' || b == '\r' || is_unicode_line_term_at(src, i) {
+            let step: u64 = if b < 0x80 { 1 } else { 3 }
+            if prev == PrevTok.ExprEnd && is_stmt_boundary(stack) && next_line_starts_jsx(src, i + step) {
                 out.push(";")
             }
             if prev != PrevTok.ExprOp && prev != PrevTok.KeywordExpr { prev = PrevTok.Newline }
-            out.push("\n")
-            i += 1
-        } else if b == ' ' || b == '\t' || b == '\r' {
+            out.push(src[i..i + step])
+            i += step
+        } else if b == ' ' || b == '\t' {
             out.push(src[i..i + 1])
             i += 1
         } else if b == '=' && i + 1 < len && src.byte(i + 1) == '>' {
@@ -906,13 +907,31 @@ priv fn can_start_jsx(prev: PrevTok, src: str, lt_pos: u64) -> bool {
 
 priv fn is_ascii_ws(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c }
 
+priv fn find_line_term(src: str, start: u64, limit: u64) -> u64 {
+    let i = start
+    while i < limit {
+        if is_line_term_at(src, i) { return i }
+        i += 1
+    }
+    limit
+}
+
 priv fn next_line_starts_jsx(src: str, start: u64) -> bool {
     let pos = start
     let n = src.len()
     loop {
-        while pos < n && is_ascii_ws(src.byte(pos)) { pos += 1 }
+        while pos < n {
+            if is_ascii_ws(src.byte(pos)) {
+                pos += 1
+            } else if is_unicode_line_term_at(src, pos) {
+                pos += 3
+            } else {
+                let sw = unicode_space_len_at(src, pos)
+                if sw > 0 { pos += sw } else { break }
+            }
+        }
         if pos + 1 < n && src.byte(pos) == '/' && src.byte(pos + 1) == '/' {
-            pos = src.find_from("\n", pos) catch { NotFound { .. } => n }
+            pos = find_line_term(src, pos + 2, n)
         } else if pos + 1 < n && src.byte(pos) == '/' && src.byte(pos + 1) == '*' {
             pos = try { src.find_from("*/", pos + 2)? + 2 } catch { NotFound { .. } => n }
         } else {
@@ -1032,12 +1051,14 @@ priv fn is_ascii_punct(b: u8) -> bool {
 // 3. JSX-to-`__h`/`__Frag` compiler (classic runtime, newline-preserving)
 // ---------------------------------------------------------------------------
 
+priv const MAX_JSX_DEPTH: u64 = 128
+
 /// Lowers every JSX element and fragment in `src` to `__h(...)` / `__h(__Frag, ...)` calls while
 /// preserving line counts. Rejects JSX XML namespaces (`<a:b>` / `xml:lang`).
 pub fn lower_jsx(src: str) -> str fails { CompileError } {
     if !src.contains("<") { return src.clone() }
     let out = ""
-    let (end, _) = scan_js_with_jsx(src, 0, src.len(), 0, mut out)?
+    let (end, _) = scan_js_with_jsx(src, 0, src.len(), 0, 0, mut out)?
     let _ = end
     out
 }
@@ -1050,6 +1071,7 @@ priv fn scan_js_with_jsx(
     start: u64,
     limit: u64,
     stop_mode: u8,
+    jsx_depth: u64,
     mut out: str,
 ) -> (u64, bool) fails { CompileError } {
     let i = start
@@ -1067,8 +1089,7 @@ priv fn scan_js_with_jsx(
             continue
         }
         if b == '/' && i + 1 < limit && src.byte(i + 1) == '/' {
-            let end = src.find_from("\n", i) catch { NotFound { .. } => limit }
-            let e = if end < limit { end } else { limit }
+            let e = find_line_term(src, i + 2, limit)
             out.push(src[i..e])
             i = e
             continue
@@ -1138,7 +1159,7 @@ priv fn scan_js_with_jsx(
         }
         // Check JSX start vs `<` comparison vs TSX generic arrow `<T,>` / `<T extends U>`.
         if b == '<' && expr_allowed && !prev_was_dot && is_jsx_element_start(src, i, limit) && !is_tsx_generic_arrow(src, i, limit) {
-            let (next_i, lowered) = parse_jsx_element(src, i, limit)?
+            let (next_i, lowered) = parse_jsx_element(src, i, limit, jsx_depth + 1)?
             out.push(lowered)
             expr_allowed = false
             prev_ctrl = false
@@ -1287,7 +1308,55 @@ priv fn is_jsx_element_start(src: str, lt: u64, limit: u64) -> bool {
     b == '>' || is_ascii_ident_start(b)
 }
 
-/// In TSX, `<T,>(x) => ...` and `<T extends U>(x) => ...` are generic arrows rather than JSX tags.
+/// Skips a balanced `<...>` TSX type argument/parameter list starting at `lt`, ignoring `=>`
+/// arrows, strings, templates, and comments, and decoding multibyte escaped characters safely.
+priv fn skip_tsx_type_args(src: str, lt: u64, limit: u64) -> Option<u64> {
+    if lt >= limit || src.byte(lt) != '<' { return .None }
+    let depth: i64 = 1
+    let tp = lt + 1
+    while tp < limit && depth > 0 {
+        let c = src.byte(tp)
+        if c == '=' && tp + 1 < limit && src.byte(tp + 1) == '>' {
+            tp += 2
+            continue
+        }
+        if c == '<' {
+            depth += 1
+            tp += 1
+        } else if c == '>' {
+            depth -= 1
+            tp += 1
+        } else if c == '"' || c == '\'' {
+            let q = c
+            tp += 1
+            while tp < limit && src.byte(tp) != q {
+                if src.byte(tp) == '\\' && tp + 1 < limit {
+                    let dec = std.text.decode_char(src, tp + 1)
+                    tp = tp + 1 + dec.len
+                } else {
+                    let dec = std.text.decode_char(src, tp)
+                    tp += dec.len
+                }
+            }
+            if tp < limit { tp += 1 }
+        } else if c == '`' {
+            let (end, _) = scan_template_body(src, tp + 1)
+            tp = if end < limit { end } else { limit }
+        } else if c == '/' && tp + 1 < limit && src.byte(tp + 1) == '/' {
+            tp = find_line_term(src, tp + 2, limit)
+        } else if c == '/' && tp + 1 < limit && src.byte(tp + 1) == '*' {
+            let end = try { src.find_from("*/", tp + 2)? + 2 } catch { NotFound { .. } => limit }
+            tp = if end < limit { end } else { limit }
+        } else {
+            let dec = std.text.decode_char(src, tp)
+            tp += dec.len
+        }
+    }
+    if depth == 0 { .Some(tp) } else { .None }
+}
+
+/// In TSX, `<T,>(x) => ...`, `<T extends U>(x) => ...`, and `<T = D>(x) => ...` are generic
+/// arrows rather than JSX tags (while `<Foo extends="bar" />` is a JSX tag).
 priv fn is_tsx_generic_arrow(src: str, lt: u64, limit: u64) -> bool {
     let p = skip_ws_in_jsx(src, lt + 1, limit)
     if p >= limit || !is_ascii_ident_start(src.byte(p)) { return false }
@@ -1301,27 +1370,61 @@ priv fn is_tsx_generic_arrow(src: str, lt: u64, limit: u64) -> bool {
     }
     p = skip_ws_in_jsx(src, p, limit)
     if p >= limit { return false }
-    if src.byte(p) == ',' { return true }
-    if p + 7 <= limit && src[p..p + 7] == "extends" && (p + 7 >= limit || !is_ascii_ident_part(src.byte(p + 7))) {
-        return true
+    let b = src.byte(p)
+    if b == ',' { return true }
+    if b == 'e' && p + 7 <= limit && src[p..p + 7] == "extends" && (p + 7 >= limit || !is_ascii_ident_part(src.byte(p + 7))) {
+        let after_ext = skip_ws_in_jsx(src, p + 7, limit)
+        if after_ext >= limit { return false }
+        let nb = src.byte(after_ext)
+        if nb == '=' || nb == '>' || nb == '/' { return false }
+        if skip_tsx_type_args(src, lt, limit) is .Some(after_gt) {
+            if after_gt >= 2 && src.byte(after_gt - 2) == '/' { return false }
+            let next = skip_ws_in_jsx(src, after_gt, limit)
+            return next < limit && src.byte(next) == '('
+        }
+        return false
+    }
+    if b == '=' && !(p + 1 < limit && (src.byte(p + 1) == '=' || src.byte(p + 1) == '>')) {
+        if skip_tsx_type_args(src, lt, limit) is .Some(after_gt) {
+            if after_gt >= 2 && src.byte(after_gt - 2) == '/' { return false }
+            let next = skip_ws_in_jsx(src, after_gt, limit)
+            return next < limit && src.byte(next) == '('
+        }
+        return false
     }
     false
 }
 
 priv fn skip_ws_in_jsx(src: str, start: u64, limit: u64) -> u64 {
     let i = start
-    while i < limit && is_ascii_ws(src.byte(i)) { i += 1 }
+    loop {
+        while i < limit && is_ascii_ws(src.byte(i)) { i += 1 }
+        if i + 1 < limit && src.byte(i) == '/' && src.byte(i + 1) == '*' {
+            let end = try { src.find_from("*/", i + 2)? + 2 } catch { NotFound { .. } => limit }
+            i = if end < limit { end } else { limit }
+            continue
+        }
+        break
+    }
     i
 }
 
-priv fn parse_jsx_element(src: str, start: u64, limit: u64) -> (u64, str) fails { CompileError } {
+priv fn wrap_jsx_expr_parens(expr: str) -> str {
+    let trimmed = expr.trim()
+    if trimmed.contains("//") { "(${trimmed}\n)" } else { "(${trimmed})" }
+}
+
+priv fn parse_jsx_element(src: str, start: u64, limit: u64, jsx_depth: u64) -> (u64, str) fails { CompileError } {
+    if jsx_depth > MAX_JSX_DEPTH {
+        fail CompileError { message: "line ${line_of(src, start)}: UI syntax error: JSX exceeds maximum nesting depth (${MAX_JSX_DEPTH})" }
+    }
     let i = skip_ws_in_jsx(src, start + 1, limit)
     if i >= limit {
         fail CompileError { message: "line ${line_of(src, start)}: UI syntax error: unterminated JSX tag" }
     }
     // Fragment `<> ... </>`
     if src.byte(i) == '>' {
-        let (next_i, children) = parse_jsx_children(src, i + 1, limit, "", start)?
+        let (next_i, children) = parse_jsx_children(src, i + 1, limit, "", start, jsx_depth)?
         let out = "__h(__Frag, null"
         for ci in 0..children.len() {
             out.push(", ")
@@ -1350,25 +1453,10 @@ priv fn parse_jsx_element(src: str, start: u64, limit: u64) -> (u64, str) fails 
     let is_intrinsic = tag_name.len() > 0 && tag_name.byte(0) >= 'a' && tag_name.byte(0) <= 'z' && !tag_name.contains(".")
     let tag_expr = if is_intrinsic { js_quote(tag_name) } else { tag_name.clone() }
 
-    // Skip optional TSX type arguments on component tag: `<List<Item> ... />`.
+    // Skip optional TSX type arguments on component tag: `<List<(x: number) => void> ... />`.
     let after_name = skip_ws_in_jsx(src, i, limit)
     if !is_intrinsic && after_name < limit && src.byte(after_name) == '<' {
-        let depth: i64 = 1
-        let tp = after_name + 1
-        while tp < limit && depth > 0 {
-            let c = src.byte(tp)
-            if c == '<' { depth += 1 }
-            else if c == '>' { depth -= 1 }
-            else if c == '"' || c == '\'' {
-                let q = c
-                tp += 1
-                while tp < limit && src.byte(tp) != q {
-                    tp += if src.byte(tp) == '\\' { 2 } else { 1 }
-                }
-            }
-            if tp < limit { tp += 1 }
-        }
-        i = tp
+        i = skip_tsx_type_args(src, after_name, limit) ?? limit
     }
 
     // Parse attributes into `Object.assign` segments when spread props are present.
@@ -1396,7 +1484,7 @@ priv fn parse_jsx_element(src: str, start: u64, limit: u64) -> (u64, str) fails 
             let p = skip_ws_in_jsx(src, i + 1, limit)
             if p + 2 < limit && src.byte(p) == '.' && src.byte(p + 1) == '.' && src.byte(p + 2) == '.' {
                 let expr_out = ""
-                let (after_e, closed) = scan_js_with_jsx(src, p + 3, limit, 1, mut expr_out)?
+                let (after_e, closed) = scan_js_with_jsx(src, p + 3, limit, 1, jsx_depth, mut expr_out)?
                 if !closed {
                     fail CompileError { message: "line ${line_of(src, i)}: UI syntax error: unterminated JSX spread attribute" }
                 }
@@ -1404,7 +1492,7 @@ priv fn parse_jsx_element(src: str, start: u64, limit: u64) -> (u64, str) fails 
                     segments.push("{ ${std.text.join(cur_props, ", ")} }")
                     cur_props.clear()
                 }
-                segments.push("(${expr_out.trim()})")
+                segments.push(wrap_jsx_expr_parens(expr_out))
                 has_spread = true
                 i = after_e + 1
                 continue
@@ -1449,7 +1537,7 @@ priv fn parse_jsx_element(src: str, start: u64, limit: u64) -> (u64, str) fails 
                 i = p + 1
             } else if vb == '{' {
                 let expr_out = ""
-                let (after_e, closed) = scan_js_with_jsx(src, val_pos + 1, limit, 1, mut expr_out)?
+                let (after_e, closed) = scan_js_with_jsx(src, val_pos + 1, limit, 1, jsx_depth, mut expr_out)?
                 if !closed {
                     fail CompileError { message: "line ${line_of(src, val_pos)}: UI syntax error: unterminated JSX attribute expression" }
                 }
@@ -1457,10 +1545,10 @@ priv fn parse_jsx_element(src: str, start: u64, limit: u64) -> (u64, str) fails 
                 if trimmed_e == "" {
                     fail CompileError { message: "line ${line_of(src, val_pos)}: UI syntax error: JSX attribute expression cannot be empty" }
                 }
-                cur_props.push("${key_js}: (${trimmed_e})")
+                cur_props.push("${key_js}: ${wrap_jsx_expr_parens(expr_out)}")
                 i = after_e + 1
             } else if vb == '<' {
-                let (after_el, el_js) = parse_jsx_element(src, val_pos, limit)?
+                let (after_el, el_js) = parse_jsx_element(src, val_pos, limit, jsx_depth + 1)?
                 cur_props.push("${key_js}: ${el_js}")
                 i = after_el
             } else {
@@ -1489,7 +1577,7 @@ priv fn parse_jsx_element(src: str, start: u64, limit: u64) -> (u64, str) fails 
         return (i, pad_newlines(src, start, i, out))
     }
 
-    let (next_i, children) = parse_jsx_children(src, i, limit, tag_name, start)?
+    let (next_i, children) = parse_jsx_children(src, i, limit, tag_name, start, jsx_depth)?
     let out = "__h(${tag_expr}, ${props_js}"
     for ci in 0..children.len() {
         out.push(", ")
@@ -1505,6 +1593,7 @@ priv fn parse_jsx_children(
     limit: u64,
     open_tag: str,
     open_pos: u64,
+    jsx_depth: u64,
 ) -> (u64, Vec<str>) fails { CompileError } {
     let children: Vec<str> = []
     let i = start
@@ -1530,20 +1619,20 @@ priv fn parse_jsx_children(
             return (gt + 1, children)
         }
         if b == '<' {
-            let (next_i, el_js) = parse_jsx_element(src, i, limit)?
+            let (next_i, el_js) = parse_jsx_element(src, i, limit, jsx_depth + 1)?
             children.push(el_js)
             i = next_i
             continue
         }
         if b == '{' {
             let expr_out = ""
-            let (after_e, closed) = scan_js_with_jsx(src, i + 1, limit, 1, mut expr_out)?
+            let (after_e, closed) = scan_js_with_jsx(src, i + 1, limit, 1, jsx_depth, mut expr_out)?
             if !closed {
                 fail CompileError { message: "line ${line_of(src, i)}: UI syntax error: unterminated JSX expression" }
             }
             let trimmed_e = strip_comments_and_trim(expr_out)
             if trimmed_e != "" {
-                children.push("(${expr_out.trim()})")
+                children.push(wrap_jsx_expr_parens(expr_out))
             }
             i = after_e + 1
             continue
@@ -1790,7 +1879,7 @@ priv fn compile_candidate(raw: str) -> str fails { CompileError } {
         i = if next > i { next } else { i + 1 }
     }
 
-    let rewritten = apply_edits(js_like, edits)
+    let rewritten = apply_edits(js_like, edits)?
     if has_top_level_return {
         let wrapped = "function __CoworkGenUi(__props) {\n\"use strict\";\nconst { dark, theme, width } = __props;\n${rewritten}\n}"
         return transpile_wrapped_ui(wrapped)?
@@ -1900,10 +1989,12 @@ priv fn transpile_wrapped_ui(wrapped: str) -> str fails { CompileError } {
         if !after_dot && tok_is(wrapped, t, "import") && i + 1 < end && toks[i + 1].kind != TK_DOT {
             fail CompileError { message: "UI blocks may not use imports" }
         }
-        if !after_dot && tok_is(wrapped, t, "with") {
+        let is_prop_key = i + 1 < end && toks[i + 1].kind == TK_COLON
+            && i > 0 && (toks[i - 1].kind == TK_LBRACE || toks[i - 1].kind == TK_COMMA)
+        if !after_dot && !is_prop_key && tok_is(wrapped, t, "with") {
             fail CompileError { message: "UI blocks may not use `with`" }
         }
-        if !after_dot && tok_is(wrapped, t, "debugger") {
+        if !after_dot && !is_prop_key && tok_is(wrapped, t, "debugger") {
             fail CompileError { message: "UI blocks may not use `debugger`" }
         }
         if t.kind == TK_REGEX {
@@ -1920,9 +2011,15 @@ priv fn transpile_wrapped_ui(wrapped: str) -> str fails { CompileError } {
     let stripped = try { ps_strip_plain_ts(desugared)? } catch {
         CompileError { message } => fail CompileError { message: "UI syntax error: $message" }
     }
-    // Re-check regex literals after TS stripping in case a regex followed a stripped `as`/`!`.
+    // Re-check wrapper balance and regex literals after TS stripping.
     let stoks = tokenize(stripped)
     let send = if stoks.len() > 0 { stoks.len() - 1 } else { 0 }
+    let sbrace = find_first_tok(stoks, 0, send, TK_LBRACE)
+    let safter = skip_balanced_tok(stoks, sbrace)
+    if safter == 0 || safter > send || stoks[safter - 1].kind != TK_RBRACE
+        || safter != send || !tok_is(stripped, stoks[0], "function") {
+        fail CompileError { message: "UI block may not break out of its wrapper function" }
+    }
     for i in 0..send {
         if stoks[i].kind == TK_REGEX {
             let pat = regex_pattern(tok_text(stripped, stoks[i]).clone())

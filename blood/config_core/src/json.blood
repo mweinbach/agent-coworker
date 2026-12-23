@@ -1,4 +1,4 @@
-namespace config
+namespace config_core
 
 /// The members of a JSON object, so they can be changed. None for any other value.
 pub fn object_of(v: std.json.Value) -> Option<Map<str, std.json.Value>> {
@@ -15,18 +15,18 @@ pub fn object_value(m: Map<str, std.json.Value>) -> std.json.Value {
     o.finish()
 }
 
-fn text_value(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+pub fn text_value(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
 
-/// JSON as serde's `to_string_pretty` writes it: two spaces, and no newline at the end.
-fn pretty(v: std.json.Value) -> str { std.json.encode_pretty<std.json.Value>(v) }
+/// JSON formatted with two-space indentation and no trailing newline.
+pub fn pretty(v: std.json.Value) -> str { std.json.encode_pretty<std.json.Value>(v) }
 
 /// The object at `key`, or none if it's missing or something else.
-fn section(m: Map<str, std.json.Value>, key: str) -> Option<Map<str, std.json.Value>> {
+pub fn section(m: Map<str, std.json.Value>, key: str) -> Option<Map<str, std.json.Value>> {
     let .Some(v) = m.get_view(key) else { return .None }
     object_of(v)
 }
 
-fn text_at(m: Map<str, std.json.Value>, key: str) -> Option<str> {
+pub fn text_at(m: Map<str, std.json.Value>, key: str) -> Option<str> {
     let .Some(v) = m.get_view(key) else { return .None }
     v.as_str()
 }
@@ -48,7 +48,7 @@ pub fn bool_like_text(raw: str) -> Option<bool> {
     }
 }
 
-fn bool_like_at(m: Map<str, std.json.Value>, key: str) -> Option<bool> {
+pub fn bool_like_at(m: Map<str, std.json.Value>, key: str) -> Option<bool> {
     let .Some(v) = m.get_view(key) else { return .None }
     bool_like(v)
 }

@@ -166,3 +166,17 @@ test "links never lead a workspace to other memories" {
         assert by_log is .None
     }
 }
+
+test "reading memories in an empty workspace creates nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-memory-empty")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let store = MemoryStore { workspace_db: "${root}/ws/.cowork/memory.sqlite", user_db: "${root}/home/.cowork/memory.sqlite" }
+        assert store.list(.None)?.is_empty()
+        assert store.get("hot", .None)? is .None
+        assert store.search("anything", .None)?.is_empty()
+        assert !std.sys.Fs.exists("${root}/ws/.cowork")?
+        assert !std.sys.Fs.exists("${root}/home/.cowork")?
+    }
+}

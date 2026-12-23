@@ -125,3 +125,8 @@ test "feature flags keep names this version doesn't know" {
     let text = r#"{"workspace":{"someFlag":true}}"#
     assert again<FeatureFlags>(text)? == text
 }
+
+test "frame methods are trimmed after decoding" {
+    assert seen(r#"{"id":10,"method":"  thread/list  "}"#) == "request 10 thread/list none"
+    assert seen(r#"{"method":"\tinitialized\n"}"#) == "notification initialized none"
+}

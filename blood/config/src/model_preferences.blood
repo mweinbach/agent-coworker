@@ -54,15 +54,6 @@ pub fn saved_compaction(root: str, p: protocol.ProviderId, model: str) -> protoc
     if store is .Some(s) { s.compaction(p, model) } else { .Disabled }
 }
 
-/// Like `read_model_preferences`, but a broken store fails, so a change can't wipe it.
-priv fn preferences_to_change(paths: CoworkPaths) -> ModelPreferences needs {
-    std.sys.Clock, std.sys.Fs
-} fails { Error, std.sys.IoError } {
-    let path = model_preferences_path(paths.root)
-    let .Some(text) = read_store_text(path)? else { return ModelPreferences { updated_at: now_iso() } }
-    parse_model_preferences(text, path)?
-}
-
 /// Skips entries that make no sense or say nothing.
 fn parse_model_preferences(text: str, path: str) -> ModelPreferences fails { Error } {
     let file = parse_model_store(text, path, "model preferences store")?
@@ -102,9 +93,11 @@ pub fn set_models_enabled(paths: CoworkPaths, p: protocol.ProviderId, models: Ve
 } fails { Error, std.sys.IoError } {
     needs_preferences(p)?
     if models.is_empty() { return }
-    let lock = lock_store(paths, model_preferences_path(paths.root))?
+    let path = model_preferences_path(paths.root)
+    let lock = lock_store(paths, path)?
     defer FileLock.release(move lock)
-    let store = preferences_to_change(paths)?
+    let old = read_store_text(path)?
+    let store = if old is .Some(text) { parse_model_preferences(text, path)? } else { ModelPreferences { updated_at: now_iso() } }
     let by_id = preferences_by_id(store, p)
     let now = now_iso()
     for m in models {
@@ -114,7 +107,7 @@ pub fn set_models_enabled(paths: CoworkPaths, p: protocol.ProviderId, models: Ve
         entry.updated_at = now.clone()
         by_id.insert(id, entry)
     }
-    save_preferences(paths, store, p, by_id, now)?
+    save_preferences(paths, store, old ?? "{}", p, by_id, now)?
 }
 
 /// Sets how one model compacts and keeps whether it's on or off.
@@ -128,9 +121,11 @@ pub fn set_model_compaction(
         fail Error.UnsupportedProvider { provider: p.text(), what: "context compaction" }
     }
     let id = model_id(model)?
-    let lock = lock_store(paths, model_preferences_path(paths.root))?
+    let path = model_preferences_path(paths.root)
+    let lock = lock_store(paths, path)?
     defer FileLock.release(move lock)
-    let store = preferences_to_change(paths)?
+    let old = read_store_text(path)?
+    let store = if old is .Some(text) { parse_model_preferences(text, path)? } else { ModelPreferences { updated_at: now_iso() } }
     let by_id = preferences_by_id(store, p)
     let now = now_iso()
     let entry = by_id.lookup(id) ?? ModelPreference { id: id.clone(), updated_at: "" }
@@ -141,7 +136,7 @@ pub fn set_model_compaction(
     } else {
         by_id.insert(id, entry)
     }
-    save_preferences(paths, store, p, by_id, now)?
+    save_preferences(paths, store, old ?? "{}", p, by_id, now)?
 }
 
 /// Forgets everything the user set for a provider's models.
@@ -149,16 +144,19 @@ pub fn reset_model_preferences(paths: CoworkPaths, p: protocol.ProviderId) needs
     std.sys.Clock, std.sys.Fs
 } fails { Error, std.sys.IoError } {
     needs_preferences(p)?
-    let lock = lock_store(paths, model_preferences_path(paths.root))?
+    let path = model_preferences_path(paths.root)
+    let lock = lock_store(paths, path)?
     defer FileLock.release(move lock)
-    let store = preferences_to_change(paths)?
-    if store.providers.contains(p.text()) { save_preferences(paths, store, p, Map.new(), now_iso())? }
+    let old = read_store_text(path)?
+    let store = if old is .Some(text) { parse_model_preferences(text, path)? } else { ModelPreferences { updated_at: now_iso() } }
+    if store.providers.contains(p.text()) { save_preferences(paths, store, old ?? "{}", p, Map.new(), now_iso())? }
 }
 
-/// Writes `store` with `by_id` as the entries of `p`.
+/// Writes `store` with `by_id` as the entries of `p`, keeping unknown providers from `old`.
 priv fn save_preferences(
     paths: CoworkPaths,
     store: ModelPreferences,
+    old: str,
     p: protocol.ProviderId,
     by_id: Map<str, ModelPreference>,
     now: str,
@@ -170,7 +168,7 @@ priv fn save_preferences(
     } else {
         next.providers.insert(p.text(), sorted_values(by_id))
     }
-    write_store(paths, model_preferences_path(paths.root), wire.encode<ModelPreferences>(next))?
+    write_store(paths, model_preferences_path(paths.root), with_unknown_providers(wire.encode<ModelPreferences>(next), old)?)?
 }
 
 priv fn needs_preferences(p: protocol.ProviderId) fails { Error } {

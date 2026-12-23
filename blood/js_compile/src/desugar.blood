@@ -8,11 +8,20 @@
 /// left intact (or erased inside lowered namespaces) so `psychoscript`'s stripper handles them.
 namespace js_compile
 
+priv const MAX_DESUGAR_DEPTH: u64 = 128
+
 /// Lowers enums, parameter properties, and runtime namespaces in `src` while preserving the exact
 /// number of `\n` characters per rewritten span.
 pub fn desugar_ts(src: str) -> str fails { CompileError } {
+    desugar_with_depth(src, 0)?
+}
+
+priv fn desugar_with_depth(src: str, rec_depth: u64) -> str fails { CompileError } {
+    if rec_depth > MAX_DESUGAR_DEPTH {
+        fail CompileError { message: "maximum TypeScript nesting depth (${MAX_DESUGAR_DEPTH}) exceeded" }
+    }
     if !might_need_desugar(src) { return src.clone() }
-    desugar_inner(src, .None)?
+    desugar_inner(src, rec_depth)?
 }
 
 priv fn might_need_desugar(src: str) -> bool {
@@ -22,12 +31,12 @@ priv fn might_need_desugar(src: str) -> bool {
         || src.contains("constructor")
 }
 
-priv fn desugar_inner(src: str, outer_ns: Option<str>) -> str fails { CompileError } {
+priv fn desugar_inner(src: str, rec_depth: u64) -> str fails { CompileError } {
     let toks = tokenize(src)
     let edits: Vec<Edit> = []
     let end = if toks.len() > 0 { toks.len() - 1 } else { 0 }
-    scan_range(src, toks, 0, end, outer_ns, true, mut edits)?
-    apply_edits(src, edits)
+    scan_range(src, toks, 0, end, true, rec_depth, mut edits)?
+    apply_edits(src, edits)?
 }
 
 /// Scans `toks[lo..hi]` collecting edits for enums, parameter properties, and namespaces.
@@ -37,10 +46,13 @@ priv fn scan_range(
     toks: Vec<Tok>,
     lo: u64,
     hi: u64,
-    outer_ns: Option<str>,
     top_level: bool,
+    rec_depth: u64,
     mut edits: Vec<Edit>,
 ) fails { CompileError } {
+    if rec_depth > MAX_DESUGAR_DEPTH {
+        fail CompileError { message: "maximum TypeScript nesting depth (${MAX_DESUGAR_DEPTH}) exceeded" }
+    }
     let i = lo
     let stmt_pos = true
     let depth: u64 = 0
@@ -75,8 +87,8 @@ priv fn scan_range(
         }
 
         // Class declaration or expression (can appear in expression or statement position).
-        if tok_is(src, t, "class") {
-            let next = process_class(src, toks, i, hi, mut edits)?
+        if is_class_keyword(src, toks, i, hi) {
+            let next = process_class(src, toks, i, hi, rec_depth + 1, mut edits)?
             stmt_pos = true
             i = next
             continue
@@ -107,7 +119,7 @@ priv fn scan_range(
             // `export ...`
             if tok_is(src, t, "export") && i + 1 < hi {
                 let n1 = toks[i + 1]
-                let is_mod_export = top_level && depth == 0 && outer_ns is .None
+                let is_mod_export = top_level && depth == 0
                 if tok_is(src, n1, "declare") && i + 2 < hi && !toks[i + 2].had_newline && toks[i + 2].kind == TK_IDENT {
                     i = skip_ambient(src, toks, i + 2, hi)
                     stmt_pos = true
@@ -134,37 +146,37 @@ priv fn scan_range(
                     }
                 }
                 if is_enum_start(src, toks, i + 1, hi) {
-                    let (next, repl) = lower_enum(src, toks, i, i + 1, hi, is_mod_export, outer_ns, true)?
+                    let (next, repl) = lower_enum(src, toks, i, i + 1, hi, is_mod_export, .None, true, rec_depth + 1)?
                     edits.push(Edit { start: t.start, end: toks[next - 1].end, text: repl })
                     i = next
                     stmt_pos = true
                     continue
                 }
                 if is_namespace_start(src, toks, i + 1, hi) {
-                    let (next, repl) = lower_namespace(src, toks, i, i + 1, hi, is_mod_export, outer_ns, true)?
+                    let (next, repl) = lower_namespace(src, toks, i, i + 1, hi, is_mod_export, .None, true, rec_depth + 1)?
                     edits.push(Edit { start: t.start, end: toks[next - 1].end, text: repl })
                     i = next
                     stmt_pos = true
                     continue
                 }
-                if tok_is(src, n1, "abstract") && i + 2 < hi && tok_is(src, toks[i + 2], "class") {
-                    i = process_class(src, toks, i + 2, hi, mut edits)?
+                if tok_is(src, n1, "abstract") && i + 2 < hi && is_class_keyword(src, toks, i + 2, hi) {
+                    i = process_class(src, toks, i + 2, hi, rec_depth + 1, mut edits)?
                     stmt_pos = true
                     continue
                 }
-                if tok_is(src, n1, "class") {
-                    i = process_class(src, toks, i + 1, hi, mut edits)?
+                if is_class_keyword(src, toks, i + 1, hi) {
+                    i = process_class(src, toks, i + 1, hi, rec_depth + 1, mut edits)?
                     stmt_pos = true
                     continue
                 }
                 if tok_is(src, n1, "default") && i + 2 < hi {
-                    if tok_is(src, toks[i + 2], "class") {
-                        i = process_class(src, toks, i + 2, hi, mut edits)?
+                    if is_class_keyword(src, toks, i + 2, hi) {
+                        i = process_class(src, toks, i + 2, hi, rec_depth + 1, mut edits)?
                         stmt_pos = true
                         continue
                     }
-                    if tok_is(src, toks[i + 2], "abstract") && i + 3 < hi && tok_is(src, toks[i + 3], "class") {
-                        i = process_class(src, toks, i + 3, hi, mut edits)?
+                    if tok_is(src, toks[i + 2], "abstract") && i + 3 < hi && is_class_keyword(src, toks, i + 3, hi) {
+                        i = process_class(src, toks, i + 3, hi, rec_depth + 1, mut edits)?
                         stmt_pos = true
                         continue
                     }
@@ -175,7 +187,7 @@ priv fn scan_range(
             }
             // `enum` / `const enum`
             if is_enum_start(src, toks, i, hi) {
-                let (next, repl) = lower_enum(src, toks, i, i, hi, false, .None, false)?
+                let (next, repl) = lower_enum(src, toks, i, i, hi, false, .None, false, rec_depth + 1)?
                 edits.push(Edit { start: t.start, end: toks[next - 1].end, text: repl })
                 i = next
                 stmt_pos = true
@@ -183,14 +195,14 @@ priv fn scan_range(
             }
             // `namespace` / `module`
             if is_namespace_start(src, toks, i, hi) {
-                let (next, repl) = lower_namespace(src, toks, i, i, hi, false, .None, false)?
+                let (next, repl) = lower_namespace(src, toks, i, i, hi, false, .None, false, rec_depth + 1)?
                 edits.push(Edit { start: t.start, end: toks[next - 1].end, text: repl })
                 i = next
                 stmt_pos = true
                 continue
             }
-            if tok_is(src, t, "abstract") && i + 1 < hi && tok_is(src, toks[i + 1], "class") {
-                i = process_class(src, toks, i + 1, hi, mut edits)?
+            if tok_is(src, t, "abstract") && i + 1 < hi && is_class_keyword(src, toks, i + 1, hi) {
+                i = process_class(src, toks, i + 1, hi, rec_depth + 1, mut edits)?
                 stmt_pos = true
                 continue
             }
@@ -211,7 +223,7 @@ priv fn scan_range(
             let after = skip_balanced_tok(toks, i)
             let inner_hi = if after > 0 && after - 1 < hi { after - 1 } else { hi }
             // Recurse inside parens/brackets (e.g. `const C = (class { constructor(public x: number) {} })`).
-            scan_expr_range(src, toks, i + 1, inner_hi, mut edits)?
+            scan_expr_range(src, toks, i + 1, inner_hi, rec_depth + 1, mut edits)?
             i = if after < hi { after } else { hi }
             stmt_pos = true
             continue
@@ -229,8 +241,12 @@ priv fn scan_expr_range(
     toks: Vec<Tok>,
     lo: u64,
     hi: u64,
+    rec_depth: u64,
     mut edits: Vec<Edit>,
 ) fails { CompileError } {
+    if rec_depth > MAX_DESUGAR_DEPTH {
+        fail CompileError { message: "maximum TypeScript nesting depth (${MAX_DESUGAR_DEPTH}) exceeded" }
+    }
     let i = lo
     while i < hi {
         let t = toks[i]
@@ -238,21 +254,21 @@ priv fn scan_expr_range(
             i += 2
             continue
         }
-        if tok_is(src, t, "class") {
-            i = process_class(src, toks, i, hi, mut edits)?
+        if is_class_keyword(src, toks, i, hi) {
+            i = process_class(src, toks, i, hi, rec_depth + 1, mut edits)?
             continue
         }
         if t.kind == TK_LBRACE {
             let after = skip_balanced_tok(toks, i)
             let inner_hi = if after > 0 && after - 1 < hi { after - 1 } else { hi }
-            scan_range(src, toks, i + 1, inner_hi, .None, false, mut edits)?
+            scan_range(src, toks, i + 1, inner_hi, false, rec_depth + 1, mut edits)?
             i = if after < hi { after } else { hi }
             continue
         }
         if t.kind == TK_LPAREN || t.kind == TK_LBRACKET {
             let after = skip_balanced_tok(toks, i)
             let inner_hi = if after > 0 && after - 1 < hi { after - 1 } else { hi }
-            scan_expr_range(src, toks, i + 1, inner_hi, mut edits)?
+            scan_expr_range(src, toks, i + 1, inner_hi, rec_depth + 1, mut edits)?
             i = if after < hi { after } else { hi }
             continue
         }
@@ -305,7 +321,11 @@ priv fn lower_enum(
     is_mod_export: bool,
     outer_ns: Option<str>,
     is_ns_export: bool,
+    rec_depth: u64,
 ) -> (u64, str) fails { CompileError } {
+    if rec_depth > MAX_DESUGAR_DEPTH {
+        fail CompileError { message: "maximum TypeScript nesting depth (${MAX_DESUGAR_DEPTH}) exceeded" }
+    }
     let p = enum_start
     if tok_is(src, toks[p], "const") { p += 1 }
     p += 1 // `enum`
@@ -345,7 +365,7 @@ priv fn lower_enum(
             if expr_hi <= expr_lo {
                 fail CompileError { message: "line ${line_of(src, mt.start)}: missing initializer for enum member '$name.$key'" }
             }
-            let evaluated = eval_enum_expr(src, toks, expr_lo, expr_hi, name, env)
+            let evaluated = eval_enum_expr(src, toks, expr_lo, expr_hi, name, env)?
             match evaluated {
                 EnumVal.Num { value } => {
                     let ns = format_enum_num(value)
@@ -360,8 +380,8 @@ priv fn lower_enum(
                     prev = .Some(EnumVal.Text { value })
                 }
                 EnumVal.Unknown => {
-                    let expr_raw = rewrite_enum_expr_refs(src, toks, expr_lo, expr_hi, name, env)
-                    let expr_desug = desugar_ts(expr_raw)?
+                    let expr_raw = rewrite_enum_expr_refs(src, toks, expr_lo, expr_hi, name, env)?
+                    let expr_desug = desugar_with_depth(expr_raw, rec_depth + 1)?
                     body.push("${name}[${qkey}] = ${expr_desug}; ")
                     env.insert(key.clone(), EnumVal.Unknown)
                     prev = .Some(EnumVal.Unknown)
@@ -456,17 +476,17 @@ priv fn eval_enum_expr(
     hi: u64,
     enum_name: str,
     env: Map<str, EnumVal>,
-) -> EnumVal {
+) -> EnumVal fails { CompileError } {
     let c = EvalCur { pos: lo }
-    let v = eval_bitor(src, toks, mut c, hi, enum_name, env)
+    let v = eval_bitor(src, toks, mut c, hi, enum_name, env, 0)?
     if c.pos != hi { EnumVal.Unknown } else { v }
 }
 
-priv fn eval_bitor(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, env: Map<str, EnumVal>) -> EnumVal {
-    let left = eval_bitxor(src, toks, mut c, hi, en, env)
+priv fn eval_bitor(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, env: Map<str, EnumVal>, depth: u64) -> EnumVal fails { CompileError } {
+    let left = eval_bitxor(src, toks, mut c, hi, en, env, depth)?
     while c.pos < hi && tok_op_is(src, toks[c.pos], "|") {
         c.pos += 1
-        let right = eval_bitxor(src, toks, mut c, hi, en, env)
+        let right = eval_bitxor(src, toks, mut c, hi, en, env, depth)?
         left = match (left, right) {
             (EnumVal.Num { value: a }, EnumVal.Num { value: b }) => EnumVal.Num { value: i32_wrap(js_to_i32(a) | js_to_i32(b)) }
             _ => EnumVal.Unknown
@@ -475,11 +495,11 @@ priv fn eval_bitor(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, e
     left
 }
 
-priv fn eval_bitxor(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, env: Map<str, EnumVal>) -> EnumVal {
-    let left = eval_bitand(src, toks, mut c, hi, en, env)
+priv fn eval_bitxor(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, env: Map<str, EnumVal>, depth: u64) -> EnumVal fails { CompileError } {
+    let left = eval_bitand(src, toks, mut c, hi, en, env, depth)?
     while c.pos < hi && tok_op_is(src, toks[c.pos], "^") {
         c.pos += 1
-        let right = eval_bitand(src, toks, mut c, hi, en, env)
+        let right = eval_bitand(src, toks, mut c, hi, en, env, depth)?
         left = match (left, right) {
             (EnumVal.Num { value: a }, EnumVal.Num { value: b }) => EnumVal.Num { value: i32_wrap(js_to_i32(a) ^ js_to_i32(b)) }
             _ => EnumVal.Unknown
@@ -488,11 +508,11 @@ priv fn eval_bitxor(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, 
     left
 }
 
-priv fn eval_bitand(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, env: Map<str, EnumVal>) -> EnumVal {
-    let left = eval_shift(src, toks, mut c, hi, en, env)
+priv fn eval_bitand(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, env: Map<str, EnumVal>, depth: u64) -> EnumVal fails { CompileError } {
+    let left = eval_shift(src, toks, mut c, hi, en, env, depth)?
     while c.pos < hi && tok_op_is(src, toks[c.pos], "&") {
         c.pos += 1
-        let right = eval_shift(src, toks, mut c, hi, en, env)
+        let right = eval_shift(src, toks, mut c, hi, en, env, depth)?
         left = match (left, right) {
             (EnumVal.Num { value: a }, EnumVal.Num { value: b }) => EnumVal.Num { value: i32_wrap(js_to_i32(a) & js_to_i32(b)) }
             _ => EnumVal.Unknown
@@ -501,14 +521,14 @@ priv fn eval_bitand(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, 
     left
 }
 
-priv fn eval_shift(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, env: Map<str, EnumVal>) -> EnumVal {
-    let left = eval_add(src, toks, mut c, hi, en, env)
+priv fn eval_shift(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, env: Map<str, EnumVal>, depth: u64) -> EnumVal fails { CompileError } {
+    let left = eval_add(src, toks, mut c, hi, en, env, depth)?
     while c.pos < hi {
         let op = tok_text(src, toks[c.pos])
         if toks[c.pos].kind != TK_OP || !(op == "<<" || op == ">>" || op == ">>>") { break }
         let saved = op.clone()
         c.pos += 1
-        let right = eval_add(src, toks, mut c, hi, en, env)
+        let right = eval_add(src, toks, mut c, hi, en, env, depth)?
         left = match (left, right) {
             (EnumVal.Num { value: a }, EnumVal.Num { value: b }) => {
                 let sh = js_to_u32(b) & 31
@@ -522,12 +542,12 @@ priv fn eval_shift(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, e
     left
 }
 
-priv fn eval_add(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, env: Map<str, EnumVal>) -> EnumVal {
-    let left = eval_mul(src, toks, mut c, hi, en, env)
+priv fn eval_add(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, env: Map<str, EnumVal>, depth: u64) -> EnumVal fails { CompileError } {
+    let left = eval_mul(src, toks, mut c, hi, en, env, depth)?
     while c.pos < hi && (tok_op_is(src, toks[c.pos], "+") || tok_op_is(src, toks[c.pos], "-")) {
         let is_plus = tok_op_is(src, toks[c.pos], "+")
         c.pos += 1
-        let right = eval_mul(src, toks, mut c, hi, en, env)
+        let right = eval_mul(src, toks, mut c, hi, en, env, depth)?
         left = match (left, right) {
             (EnumVal.Num { value: a }, EnumVal.Num { value: b }) => EnumVal.Num { value: if is_plus { a + b } else { a - b } }
             (EnumVal.Text { value: a }, EnumVal.Text { value: b }) if is_plus => EnumVal.Text { value: a.concat(b) }
@@ -539,12 +559,12 @@ priv fn eval_add(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, env
     left
 }
 
-priv fn eval_mul(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, env: Map<str, EnumVal>) -> EnumVal {
-    let left = eval_pow(src, toks, mut c, hi, en, env)
+priv fn eval_mul(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, env: Map<str, EnumVal>, depth: u64) -> EnumVal fails { CompileError } {
+    let left = eval_pow(src, toks, mut c, hi, en, env, depth)?
     while c.pos < hi && (toks[c.pos].kind == TK_STAR || toks[c.pos].kind == TK_SLASH || tok_op_is(src, toks[c.pos], "%")) {
         let op = tok_text(src, toks[c.pos]).clone()
         c.pos += 1
-        let right = eval_pow(src, toks, mut c, hi, en, env)
+        let right = eval_pow(src, toks, mut c, hi, en, env, depth)?
         left = match (left, right) {
             (EnumVal.Num { value: a }, EnumVal.Num { value: b }) => {
                 if op == "*" { EnumVal.Num { value: a * b } }
@@ -557,11 +577,14 @@ priv fn eval_mul(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, env
     left
 }
 
-priv fn eval_pow(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, env: Map<str, EnumVal>) -> EnumVal {
-    let left = eval_unary(src, toks, mut c, hi, en, env)
+priv fn eval_pow(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, env: Map<str, EnumVal>, depth: u64) -> EnumVal fails { CompileError } {
+    if depth > MAX_DESUGAR_DEPTH {
+        fail CompileError { message: "enum expression exceeds maximum nesting depth (${MAX_DESUGAR_DEPTH})" }
+    }
+    let left = eval_unary(src, toks, mut c, hi, en, env, depth)?
     if c.pos < hi && tok_op_is(src, toks[c.pos], "**") {
         c.pos += 1
-        let right = eval_pow(src, toks, mut c, hi, en, env)
+        let right = eval_pow(src, toks, mut c, hi, en, env, depth + 1)?
         return match (left, right) {
             (EnumVal.Num { value: a }, EnumVal.Num { value: b }) => EnumVal.Num { value: std.f64.pow(a, b) }
             _ => EnumVal.Unknown
@@ -570,39 +593,45 @@ priv fn eval_pow(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, env
     left
 }
 
-priv fn eval_unary(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, env: Map<str, EnumVal>) -> EnumVal {
+priv fn eval_unary(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, env: Map<str, EnumVal>, depth: u64) -> EnumVal fails { CompileError } {
+    if depth > MAX_DESUGAR_DEPTH {
+        fail CompileError { message: "enum expression exceeds maximum nesting depth (${MAX_DESUGAR_DEPTH})" }
+    }
     if c.pos < hi {
         if tok_op_is(src, toks[c.pos], "+") {
             c.pos += 1
-            return match eval_unary(src, toks, mut c, hi, en, env) {
+            return match eval_unary(src, toks, mut c, hi, en, env, depth + 1)? {
                 EnumVal.Num { value } => EnumVal.Num { value }
                 _ => EnumVal.Unknown
             }
         }
         if tok_op_is(src, toks[c.pos], "-") {
             c.pos += 1
-            return match eval_unary(src, toks, mut c, hi, en, env) {
+            return match eval_unary(src, toks, mut c, hi, en, env, depth + 1)? {
                 EnumVal.Num { value } => EnumVal.Num { value: -value }
                 _ => EnumVal.Unknown
             }
         }
         if tok_op_is(src, toks[c.pos], "~") {
             c.pos += 1
-            return match eval_unary(src, toks, mut c, hi, en, env) {
+            return match eval_unary(src, toks, mut c, hi, en, env, depth + 1)? {
                 EnumVal.Num { value } => EnumVal.Num { value: i32_wrap(~js_to_i32(value)) }
                 _ => EnumVal.Unknown
             }
         }
     }
-    eval_primary(src, toks, mut c, hi, en, env)
+    eval_primary(src, toks, mut c, hi, en, env, depth)?
 }
 
-priv fn eval_primary(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, env: Map<str, EnumVal>) -> EnumVal {
+priv fn eval_primary(src: str, toks: Vec<Tok>, mut c: EvalCur, hi: u64, en: str, env: Map<str, EnumVal>, depth: u64) -> EnumVal fails { CompileError } {
+    if depth > MAX_DESUGAR_DEPTH {
+        fail CompileError { message: "enum expression exceeds maximum nesting depth (${MAX_DESUGAR_DEPTH})" }
+    }
     if c.pos >= hi { return EnumVal.Unknown }
     let t = toks[c.pos]
     if t.kind == TK_LPAREN {
         c.pos += 1
-        let inner = eval_bitor(src, toks, mut c, hi, en, env)
+        let inner = eval_bitor(src, toks, mut c, hi, en, env, depth + 1)?
         if c.pos < hi && toks[c.pos].kind == TK_RPAREN {
             c.pos += 1
             return inner
@@ -682,38 +711,80 @@ priv fn rewrite_enum_expr_refs(
     hi: u64,
     enum_name: str,
     env: Map<str, EnumVal>,
-) -> str {
+) -> str fails { CompileError } {
     let base = toks[lo].start
     let slice_end = toks[hi - 1].end
     let slice = src[base..slice_end].clone()
     let edits: Vec<Edit> = []
+    let delim: Vec<u8> = []
     let i = lo
     while i < hi {
         let t = toks[i]
-        if t.kind == TK_IDENT {
+        let k = t.kind
+        if k == TK_LBRACE || k == TK_LPAREN || k == TK_LBRACKET || k == TK_TMPL_HEAD {
+            delim.push(if k == TK_TMPL_HEAD { TK_LBRACE } else { k })
+        } else if (k == TK_RBRACE || k == TK_RPAREN || k == TK_RBRACKET || k == TK_TMPL_TAIL) && delim.len() > 0 {
+            let _ = delim.pop() catch { NotFound { .. } => 0u8 }
+        } else if k == TK_IDENT {
             let after_dot = i > lo && (toks[i - 1].kind == TK_DOT || toks[i - 1].kind == TK_QDOT)
             let before_colon = i + 1 < hi && toks[i + 1].kind == TK_COLON
+            let in_brace = delim.len() > 0 && delim[delim.len() - 1] == TK_LBRACE
+            let is_obj_key = before_colon && in_brace && i > lo && (toks[i - 1].kind == TK_LBRACE || toks[i - 1].kind == TK_COMMA)
             let word = tok_text(src, t).clone()
-            if !after_dot && !before_colon && env.contains(word) {
+            if !after_dot && !is_obj_key && env.contains(word) {
                 edits.push(Edit { start: t.start - base, end: t.end - base, text: "${enum_name}[${js_quote(word)}]" })
             }
         }
         i += 1
     }
-    apply_edits(slice, edits)
+    apply_edits(slice, edits)?
 }
 
 // ---------------------------------------------------------------------------
 // 2. Classes & constructor parameter properties
 // ---------------------------------------------------------------------------
 
+/// Returns `true` when `toks[i]` is the `class` keyword starting a declaration or expression
+/// (not a member access like `obj.class` or an object-literal property/method key like `{ class: 1 }`).
+priv fn is_class_keyword(src: str, toks: Vec<Tok>, i: u64, hi: u64) -> bool {
+    if i >= hi || !tok_is(src, toks[i], "class") { return false }
+    if i > 0 && (toks[i - 1].kind == TK_DOT || toks[i - 1].kind == TK_QDOT) { return false }
+    if i + 1 >= hi { return false }
+    let nk = toks[i + 1].kind
+    nk == TK_LBRACE || nk == TK_IDENT || nk == TK_LT
+}
+
+/// Scans past a class (or interface) header starting at `start` to its opening `{`,
+/// skipping generic type argument lists (e.g. `implements Foo<{ a: number }>`) and balanced groups.
+pub fn find_class_body_brace(src: str, toks: Vec<Tok>, start: u64, hi: u64) -> u64 {
+    let i = start
+    while i < hi && toks[i].kind != TK_LBRACE {
+        if toks[i].kind == TK_LT {
+            let after_g = skip_opt_generics(src, toks, i, hi)
+            if after_g > i { i = after_g; continue }
+        }
+        if toks[i].kind == TK_LPAREN || toks[i].kind == TK_LBRACKET {
+            let after = skip_balanced_tok(toks, i)
+            i = if after < hi { after } else { hi }
+            continue
+        }
+        i += 1
+    }
+    i
+}
+
 priv fn process_class(
     src: str,
     toks: Vec<Tok>,
     class_idx: u64,
     hi: u64,
+    rec_depth: u64,
     mut edits: Vec<Edit>,
 ) -> u64 fails { CompileError } {
+    if rec_depth > MAX_DESUGAR_DEPTH {
+        fail CompileError { message: "maximum TypeScript nesting depth (${MAX_DESUGAR_DEPTH}) exceeded" }
+    }
+    if !is_class_keyword(src, toks, class_idx, hi) { return class_idx + 1 }
     let i = class_idx + 1
     // Optional class name and generics.
     if i < hi && toks[i].kind == TK_IDENT && !tok_is(src, toks[i], "extends") && !tok_is(src, toks[i], "implements") {
@@ -725,10 +796,14 @@ priv fn process_class(
         if tok_is(src, toks[i], "extends") {
             has_extends = true
         }
+        if toks[i].kind == TK_LT {
+            let after_g = skip_opt_generics(src, toks, i, hi)
+            if after_g > i { i = after_g; continue }
+        }
         if toks[i].kind == TK_LPAREN || toks[i].kind == TK_LBRACKET {
             let after = skip_balanced_tok(toks, i)
             let inner_hi = if after > 0 && after - 1 < hi { after - 1 } else { hi }
-            scan_expr_range(src, toks, i + 1, inner_hi, mut edits)?
+            scan_expr_range(src, toks, i + 1, inner_hi, rec_depth + 1, mut edits)?
             i = if after < hi { after } else { hi }
             continue
         }
@@ -746,7 +821,7 @@ priv fn process_class(
         if tok_is(src, t, "static") && m + 1 < body_end && toks[m + 1].kind == TK_LBRACE {
             let sb_after = skip_balanced_tok(toks, m + 1)
             let sb_hi = if sb_after > 0 && sb_after - 1 < body_end { sb_after - 1 } else { body_end }
-            scan_range(src, toks, m + 2, sb_hi, .None, false, mut edits)?
+            scan_range(src, toks, m + 2, sb_hi, false, rec_depth + 1, mut edits)?
             m = if sb_after < body_end { sb_after } else { body_end }
             continue
         }
@@ -762,19 +837,19 @@ priv fn process_class(
             mp += 1
         }
         if mp < body_end && !is_static && !is_abstract && !is_declare && tok_is(src, toks[mp], "constructor") && mp + 1 < body_end && toks[mp + 1].kind == TK_LPAREN {
-            m = process_constructor(src, toks, mp + 1, body_end, has_extends, mut edits)?
+            m = process_constructor(src, toks, mp + 1, body_end, has_extends, rec_depth + 1, mut edits)?
             continue
         }
         // Otherwise advance through member (scanning any nested `{ ... }` bodies).
         if t.kind == TK_LBRACE {
             let after = skip_balanced_tok(toks, m)
             let inner_hi = if after > 0 && after - 1 < body_end { after - 1 } else { body_end }
-            scan_range(src, toks, m + 1, inner_hi, .None, false, mut edits)?
+            scan_range(src, toks, m + 1, inner_hi, false, rec_depth + 1, mut edits)?
             m = if after < body_end { after } else { body_end }
         } else if t.kind == TK_LPAREN || t.kind == TK_LBRACKET {
             let after = skip_balanced_tok(toks, m)
             let inner_hi = if after > 0 && after - 1 < body_end { after - 1 } else { body_end }
-            scan_expr_range(src, toks, m + 1, inner_hi, mut edits)?
+            scan_expr_range(src, toks, m + 1, inner_hi, rec_depth + 1, mut edits)?
             m = if after < body_end { after } else { body_end }
         } else {
             m += 1
@@ -812,6 +887,7 @@ priv fn process_constructor(
     lparen: u64,
     body_end: u64,
     has_extends: bool,
+    rec_depth: u64,
     mut edits: Vec<Edit>,
 ) -> u64 fails { CompileError } {
     let rparen_after = skip_balanced_tok(toks, lparen)
@@ -849,12 +925,12 @@ priv fn process_constructor(
             if toks[p].kind == TK_LPAREN || toks[p].kind == TK_LBRACKET || toks[p].kind == TK_LBRACE {
                 let after = skip_balanced_tok(toks, p)
                 let inner_hi = if after > 0 && after - 1 < rparen { after - 1 } else { rparen }
-                scan_expr_range(src, toks, p + 1, inner_hi, mut edits)?
+                scan_expr_range(src, toks, p + 1, inner_hi, rec_depth + 1, mut edits)?
                 p = if after < rparen { after } else { rparen }
                 continue
             }
-            if tok_is(src, toks[p], "class") {
-                p = process_class(src, toks, p, rparen, mut edits)?
+            if is_class_keyword(src, toks, p, rparen) {
+                p = process_class(src, toks, p, rparen, rec_depth + 1, mut edits)?
                 continue
             }
             p += 1
@@ -903,8 +979,28 @@ priv fn process_constructor(
         }
     }
     // Still desugar any nested classes/enums/namespaces inside the constructor body.
-    scan_range(src, toks, after_params + 1, ctor_end, .None, false, mut edits)?
+    scan_range(src, toks, after_params + 1, ctor_end, false, rec_depth + 1, mut edits)?
     if ctor_after < body_end { ctor_after } else { body_end }
+}
+
+priv fn is_unbraced_ctrl_body(src: str, toks: Vec<Tok>, lo: u64, i: u64) -> bool {
+    if i <= lo { return false }
+    let prev = toks[i - 1]
+    if tok_is(src, prev, "else") || tok_is(src, prev, "do") { return true }
+    if prev.kind != TK_RPAREN { return false }
+    let depth: u64 = 1
+    let j = i - 1
+    while j > lo && depth > 0 {
+        j -= 1
+        if toks[j].kind == TK_RPAREN { depth += 1 }
+        else if toks[j].kind == TK_LPAREN { depth -= 1 }
+    }
+    if depth != 0 || j <= lo { return false }
+    let kw = toks[j - 1]
+    if tok_is(src, kw, "if") || tok_is(src, kw, "while") || tok_is(src, kw, "for") || tok_is(src, kw, "with") {
+        return true
+    }
+    tok_is(src, kw, "await") && j >= lo + 2 && tok_is(src, toks[j - 2], "for")
 }
 
 priv fn inject_after_super(
@@ -920,8 +1016,9 @@ priv fn inject_after_super(
     let i = lo
     while i < hi {
         let t = toks[i]
+        let after_dot = i > lo && (toks[i - 1].kind == TK_DOT || toks[i - 1].kind == TK_QDOT)
         // Do not descend into nested `function` or `class` scopes (they have their own `this`).
-        if tok_is(src, t, "function") {
+        if !after_dot && tok_is(src, t, "function") {
             let p = i + 1
             while p < hi && toks[p].kind != TK_LBRACE { p += 1 }
             if p < hi {
@@ -930,24 +1027,48 @@ priv fn inject_after_super(
                 continue
             }
         }
-        if tok_is(src, t, "class") {
-            let p = i + 1
-            while p < hi && toks[p].kind != TK_LBRACE { p += 1 }
+        if !after_dot && is_class_keyword(src, toks, i, hi) {
+            let p = find_class_body_brace(src, toks, i + 1, hi)
             if p < hi {
                 let after = skip_balanced_tok(toks, p)
                 i = if after < hi { after } else { hi }
                 continue
             }
         }
-        if tok_is(src, t, "super") && i + 1 < hi && toks[i + 1].kind == TK_LPAREN {
+        if !after_dot && tok_is(src, t, "super") && i + 1 < hi && toks[i + 1].kind == TK_LPAREN {
             let after_call = skip_balanced_tok(toks, i + 1)
+            // Skip object-literal shorthand methods like `{ super() { ... } }` (not a `super()` call).
+            let is_method_def = after_call < hi && toks[after_call].kind == TK_LBRACE && !toks[after_call].had_newline
+                && i > lo && (toks[i - 1].kind == TK_LBRACE || toks[i - 1].kind == TK_COMMA || toks[i - 1].kind == TK_STAR
+                    || tok_is(src, toks[i - 1], "async") || tok_is(src, toks[i - 1], "get") || tok_is(src, toks[i - 1], "set"))
+            if is_method_def {
+                let after_body = skip_balanced_tok(toks, after_call)
+                i = if after_body < hi { after_body } else { hi }
+                continue
+            }
             let rp = if after_call > 0 && after_call - 1 < hi { after_call - 1 } else { hi - 1 }
+            let ctrl_body = is_unbraced_ctrl_body(src, toks, lo, i)
             let is_stmt_start = i == lo || toks[i - 1].kind == TK_LBRACE || toks[i - 1].kind == TK_SEMI
                 || toks[i - 1].kind == TK_COLON || toks[i - 1].kind == TK_RBRACE
                 || (toks[i].had_newline && can_end_stmt(src, toks[i - 1]))
+            let starts_continuation = after_call < hi && {
+                let ak = toks[after_call].kind
+                ak == TK_DOT || ak == TK_QDOT || ak == TK_LBRACKET || ak == TK_LPAREN
+                    || ak == TK_NO_SUB_TMPL || ak == TK_TMPL_HEAD
+                    || ak == TK_QUESTION || ak == TK_COLON || ak == TK_COMMA
+                    || ak == TK_OP || ak == TK_STAR || ak == TK_SLASH
+                    || ak == TK_EQ || ak == TK_ASSIGN_OP || ak == TK_LT || ak == TK_GT
+            }
             let is_stmt_end = after_call >= hi || toks[after_call].kind == TK_SEMI || toks[after_call].kind == TK_RBRACE
-                || toks[after_call].had_newline
-            if is_stmt_start && is_stmt_end {
+                || (toks[after_call].had_newline && !starts_continuation)
+            if ctrl_body && is_stmt_end {
+                edits.push(Edit { start: t.start, end: t.start, text: "{ " })
+                if after_call < hi && toks[after_call].kind == TK_SEMI {
+                    edits.push(Edit { start: toks[after_call].end, end: toks[after_call].end, text: " ${assigns_semi}}" })
+                } else {
+                    edits.push(Edit { start: toks[rp].end, end: toks[rp].end, text: "; ${assigns_semi}}" })
+                }
+            } else if !ctrl_body && is_stmt_start && is_stmt_end {
                 let pos = if after_call < hi && toks[after_call].kind == TK_SEMI {
                     toks[after_call].end
                 } else {
@@ -993,7 +1114,11 @@ priv fn lower_namespace(
     is_mod_export: bool,
     outer_ns: Option<str>,
     is_ns_export: bool,
+    rec_depth: u64,
 ) -> (u64, str) fails { CompileError } {
+    if rec_depth > MAX_DESUGAR_DEPTH {
+        fail CompileError { message: "maximum TypeScript nesting depth (${MAX_DESUGAR_DEPTH}) exceeded" }
+    }
     let parts: Vec<str> = [tok_text(src, toks[ns_start + 1]).clone()]
     let p = ns_start + 2
     while p + 1 < hi && toks[p].kind == TK_DOT && toks[p + 1].kind == TK_IDENT {
@@ -1007,13 +1132,13 @@ priv fn lower_namespace(
     }
     let body_lo_tok = brace + 1
     let body_hi_tok = after - 1
-    if is_type_only_ns_body(src, toks, body_lo_tok, body_hi_tok) {
+    if is_type_only_ns_body(src, toks, body_lo_tok, body_hi_tok, rec_depth + 1)? {
         return (after, blank_span(src, toks[full_start].start, toks[after - 1].end))
     }
 
     let inner_src = src[toks[brace].end..toks[body_hi_tok].start].clone()
     let leaf_name = parts[parts.len() - 1].clone()
-    let lowered_body = lower_ns_body(inner_src, leaf_name)?
+    let lowered_body = lower_ns_body(inner_src, leaf_name, rec_depth + 1)?
 
     // Wrap from innermost segment outward.
     let wrapped = lowered_body
@@ -1040,9 +1165,13 @@ priv fn lower_namespace(
     (after, padded)
 }
 
-priv fn is_type_only_ns_body(src: str, toks: Vec<Tok>, lo: u64, hi: u64) -> bool {
+priv fn is_type_only_ns_body(src: str, toks: Vec<Tok>, lo: u64, hi: u64, rec_depth: u64) -> bool fails { CompileError } {
+    if rec_depth > MAX_DESUGAR_DEPTH {
+        fail CompileError { message: "maximum TypeScript nesting depth (${MAX_DESUGAR_DEPTH}) exceeded" }
+    }
     let i = lo
     while i < hi {
+        if toks[i].kind == TK_SEMI { i += 1; continue }
         let p = i
         if tok_is(src, toks[p], "export") {
             p += 1
@@ -1068,7 +1197,7 @@ priv fn is_type_only_ns_body(src: str, toks: Vec<Tok>, lo: u64, hi: u64) -> bool
             while q + 1 < hi && toks[q].kind == TK_DOT && toks[q + 1].kind == TK_IDENT { q += 2 }
             let after = skip_balanced_tok(toks, q)
             if after == 0 || after > hi { return false }
-            if !is_type_only_ns_body(src, toks, q + 1, after - 1) { return false }
+            if !is_type_only_ns_body(src, toks, q + 1, after - 1, rec_depth + 1)? { return false }
             i = after
             continue
         }
@@ -1077,7 +1206,10 @@ priv fn is_type_only_ns_body(src: str, toks: Vec<Tok>, lo: u64, hi: u64) -> bool
     true
 }
 
-priv fn lower_ns_body(body_src: str, ns_name: str) -> str fails { CompileError } {
+priv fn lower_ns_body(body_src: str, ns_name: str, rec_depth: u64) -> str fails { CompileError } {
+    if rec_depth > MAX_DESUGAR_DEPTH {
+        fail CompileError { message: "maximum TypeScript nesting depth (${MAX_DESUGAR_DEPTH}) exceeded" }
+    }
     let toks = tokenize(body_src)
     let end = if toks.len() > 0 { toks.len() - 1 } else { 0 }
     let edits: Vec<Edit> = []
@@ -1086,6 +1218,7 @@ priv fn lower_ns_body(body_src: str, ns_name: str) -> str fails { CompileError }
     while i < end {
         let t = toks[i]
         if t.kind == TK_SEMI { i += 1; continue }
+        if t.kind == TK_DOT || t.kind == TK_QDOT { i += 2; continue }
         if tok_is(body_src, t, "export") && i + 1 < end {
             let n1 = toks[i + 1]
             if n1.kind == TK_EQ {
@@ -1113,13 +1246,13 @@ priv fn lower_ns_body(body_src: str, ns_name: str) -> str fails { CompileError }
                 continue
             }
             if is_enum_start(body_src, toks, i + 1, end) {
-                let (next, repl) = lower_enum(body_src, toks, i, i + 1, end, false, .Some(ns_name.clone()), true)?
+                let (next, repl) = lower_enum(body_src, toks, i, i + 1, end, false, .Some(ns_name.clone()), true, rec_depth + 1)?
                 edits.push(Edit { start: t.start, end: toks[next - 1].end, text: repl })
                 i = next
                 continue
             }
             if is_namespace_start(body_src, toks, i + 1, end) {
-                let (next, repl) = lower_namespace(body_src, toks, i, i + 1, end, false, .Some(ns_name.clone()), true)?
+                let (next, repl) = lower_namespace(body_src, toks, i, i + 1, end, false, .Some(ns_name.clone()), true, rec_depth + 1)?
                 edits.push(Edit { start: t.start, end: toks[next - 1].end, text: repl })
                 i = next
                 continue
@@ -1131,7 +1264,7 @@ priv fn lower_ns_body(body_src: str, ns_name: str) -> str fails { CompileError }
                 collect_var_decl_names(body_src, toks, i + 2, stmt_end, mut names)
                 edits.push(Edit { start: t.start, end: n1.start, text: blank_span(body_src, t.start, n1.start) })
                 // Desugar any classes inside initializers.
-                scan_range(body_src, toks, i + 2, stmt_end, .None, false, mut edits)?
+                scan_range(body_src, toks, i + 2, stmt_end, false, rec_depth + 1, mut edits)?
                 let tail = ""
                 let has_semi = stmt_end > 0 && toks[stmt_end - 1].kind == TK_SEMI
                 if !has_semi { tail.push(";") }
@@ -1150,7 +1283,7 @@ priv fn lower_ns_body(body_src: str, ns_name: str) -> str fails { CompileError }
                 let fp = if tok_is(body_src, n1, "async") { i + 3 } else { i + 2 }
                 if fp < fn_end && toks[fp].kind == TK_STAR { fp += 1 }
                 edits.push(Edit { start: t.start, end: n1.start, text: blank_span(body_src, t.start, n1.start) })
-                scan_range(body_src, toks, i + 1, fn_end, .None, false, mut edits)?
+                scan_range(body_src, toks, i + 1, fn_end, false, rec_depth + 1, mut edits)?
                 if fp < fn_end && toks[fp].kind == TK_IDENT && fn_end > 0 && toks[fn_end - 1].kind == TK_RBRACE {
                     let fname = tok_text(body_src, toks[fp]).clone()
                     let at = toks[fn_end - 1].end
@@ -1161,7 +1294,7 @@ priv fn lower_ns_body(body_src: str, ns_name: str) -> str fails { CompileError }
             }
             if tok_is(body_src, n1, "class") || (tok_is(body_src, n1, "abstract") && i + 2 < end && tok_is(body_src, toks[i + 2], "class")) {
                 let ci = if tok_is(body_src, n1, "abstract") { i + 2 } else { i + 1 }
-                let cls_end = process_class(body_src, toks, ci, end, mut edits)?
+                let cls_end = process_class(body_src, toks, ci, end, rec_depth + 1, mut edits)?
                 edits.push(Edit { start: t.start, end: n1.start, text: blank_span(body_src, t.start, n1.start) })
                 if ci + 1 < cls_end && toks[ci + 1].kind == TK_IDENT {
                     let cname = tok_text(body_src, toks[ci + 1]).clone()
@@ -1175,23 +1308,23 @@ priv fn lower_ns_body(body_src: str, ns_name: str) -> str fails { CompileError }
         }
         // Non-exported statement: advance one statement and desugar nested constructs.
         if is_enum_start(body_src, toks, i, end) {
-            let (next, repl) = lower_enum(body_src, toks, i, i, end, false, .None, false)?
+            let (next, repl) = lower_enum(body_src, toks, i, i, end, false, .None, false, rec_depth + 1)?
             edits.push(Edit { start: t.start, end: toks[next - 1].end, text: repl })
             i = next
             continue
         }
         if is_namespace_start(body_src, toks, i, end) {
-            let (next, repl) = lower_namespace(body_src, toks, i, i, end, false, .None, false)?
+            let (next, repl) = lower_namespace(body_src, toks, i, i, end, false, .None, false, rec_depth + 1)?
             edits.push(Edit { start: t.start, end: toks[next - 1].end, text: repl })
             i = next
             continue
         }
-        if tok_is(body_src, t, "class") {
-            i = process_class(body_src, toks, i, end, mut edits)?
+        if is_class_keyword(body_src, toks, i, end) {
+            i = process_class(body_src, toks, i, end, rec_depth + 1, mut edits)?
             continue
         }
-        if tok_is(body_src, t, "abstract") && i + 1 < end && tok_is(body_src, toks[i + 1], "class") {
-            i = process_class(body_src, toks, i + 1, end, mut edits)?
+        if tok_is(body_src, t, "abstract") && i + 1 < end && is_class_keyword(body_src, toks, i + 1, end) {
+            i = process_class(body_src, toks, i + 1, end, rec_depth + 1, mut edits)?
             continue
         }
         if tok_is(body_src, t, "import") && i + 2 < end && toks[i + 2].kind == TK_EQ {
@@ -1215,32 +1348,33 @@ priv fn lower_ns_body(body_src: str, ns_name: str) -> str fails { CompileError }
         if t.kind == TK_LBRACE {
             let after = skip_balanced_tok(toks, i)
             let inner_hi = if after > 0 && after - 1 < end { after - 1 } else { end }
-            scan_range(body_src, toks, i + 1, inner_hi, .None, false, mut edits)?
+            scan_range(body_src, toks, i + 1, inner_hi, false, rec_depth + 1, mut edits)?
             i = if after < end { after } else { end }
             continue
         }
         if t.kind == TK_LPAREN || t.kind == TK_LBRACKET {
             let after = skip_balanced_tok(toks, i)
             let inner_hi = if after > 0 && after - 1 < end { after - 1 } else { end }
-            scan_expr_range(body_src, toks, i + 1, inner_hi, mut edits)?
+            scan_expr_range(body_src, toks, i + 1, inner_hi, rec_depth + 1, mut edits)?
             i = if after < end { after } else { end }
             continue
         }
         i += 1
     }
-    let stage1 = apply_edits(body_src, edits)
+    let stage1 = apply_edits(body_src, edits)?
     if mutable_exports.len() == 0 { return stage1 }
-    sync_mutable_ns_exports(stage1, ns_name, mutable_exports)
+    sync_mutable_ns_exports(stage1, ns_name, mutable_exports)?
 }
 
 /// Keeps `N.x` in sync with direct unshadowed writes (`x = ...`, `x += ...`, `x++`, `++x`) to
 /// `export let`/`export var` bindings inside namespace `N`.
-priv fn sync_mutable_ns_exports(src: str, ns_name: str, mut_names: Set<str>) -> str {
+priv fn sync_mutable_ns_exports(src: str, ns_name: str, mut_names: Set<str>) -> str fails { CompileError } {
     let toks = tokenize(src)
     let end = if toks.len() > 0 { toks.len() - 1 } else { 0 }
     let edits: Vec<Edit> = []
     let scopes: Vec<Set<str>> = []
     let pending_params: Vec<str> = []
+    let decl_lhs_toks = Set.new<u64>()
     let i: u64 = 0
     while i < end {
         let t = toks[i]
@@ -1277,13 +1411,48 @@ priv fn sync_mutable_ns_exports(src: str, ns_name: str, mut_names: Set<str>) -> 
                 continue
             }
         }
-        // Record nested lexical declarations so shadowed names are untouched.
-        if (tok_is(src, t, "let") || tok_is(src, t, "const") || tok_is(src, t, "var")) && scopes.len() > 0 {
+        // Record declarator LHS token indices (so multi-declarator `let a = 1, b = 2;` and
+        // destructuring defaults are not rewritten) and nested lexical shadow bindings.
+        let is_var_kw = !(i > 0 && (toks[i - 1].kind == TK_DOT || toks[i - 1].kind == TK_QDOT))
+            && (tok_is(src, t, "let") || tok_is(src, t, "const") || tok_is(src, t, "var"))
+        if is_var_kw {
             let se = find_var_stmt_end(src, toks, i, end)
-            let names: Vec<str> = []
-            collect_var_decl_names(src, toks, i + 1, se, mut names)
-            let top = scopes.len() - 1
-            for ni in 0..names.len() { let _ = scopes[top].insert(names[ni].clone()) }
+            let d = i + 1
+            while d < se && toks[d].kind != TK_SEMI {
+                let pat_start = d
+                let names: Vec<str> = []
+                let pat_end = collect_pattern_names(src, toks, d, se, mut names)
+                for pi in pat_start..pat_end { let _ = decl_lhs_toks.insert(pi) }
+                if scopes.len() > 0 {
+                    let top = scopes.len() - 1
+                    for ni in 0..names.len() { let _ = scopes[top].insert(names[ni].clone()) }
+                }
+                d = if pat_end > d { pat_end } else { d + 1 }
+                while d < se && toks[d].kind != TK_EQ && toks[d].kind != TK_COMMA && toks[d].kind != TK_SEMI {
+                    if toks[d].kind == TK_LPAREN || toks[d].kind == TK_LBRACKET || toks[d].kind == TK_LBRACE {
+                        let a = skip_balanced_tok(toks, d)
+                        d = if a < se { a } else { se }
+                        continue
+                    }
+                    if toks[d].kind == TK_LT {
+                        let ag = skip_opt_generics(src, toks, d, se)
+                        if ag > d { d = ag; continue }
+                    }
+                    d += 1
+                }
+                if d < se && toks[d].kind == TK_EQ {
+                    d += 1
+                    while d < se && toks[d].kind != TK_COMMA && toks[d].kind != TK_SEMI {
+                        if toks[d].kind == TK_LPAREN || toks[d].kind == TK_LBRACKET || toks[d].kind == TK_LBRACE {
+                            let a = skip_balanced_tok(toks, d)
+                            d = if a < se { a } else { se }
+                            continue
+                        }
+                        d += 1
+                    }
+                }
+                if d < se && toks[d].kind == TK_COMMA { d += 1 }
+            }
             i += 1
             continue
         }
@@ -1300,7 +1469,7 @@ priv fn sync_mutable_ns_exports(src: str, ns_name: str, mut_names: Set<str>) -> 
         if t.kind == TK_IDENT {
             let name = tok_text(src, t).clone()
             let after_dot = i > 0 && (toks[i - 1].kind == TK_DOT || toks[i - 1].kind == TK_QDOT)
-            let is_decl_name = i > 0 && (tok_is(src, toks[i - 1], "let") || tok_is(src, toks[i - 1], "var") || tok_is(src, toks[i - 1], "const") || tok_is(src, toks[i - 1], "function") || tok_is(src, toks[i - 1], "class"))
+            let is_decl_name = decl_lhs_toks.contains(i) || (i > 0 && (tok_is(src, toks[i - 1], "let") || tok_is(src, toks[i - 1], "var") || tok_is(src, toks[i - 1], "const") || tok_is(src, toks[i - 1], "function") || tok_is(src, toks[i - 1], "class")))
             if !after_dot && !is_decl_name && mut_names.contains(name) && !is_shadowed(scopes, name) && i + 1 < end {
                 let nxt = toks[i + 1]
                 if nxt.kind == TK_UPDATE && !nxt.had_newline {
@@ -1325,7 +1494,7 @@ priv fn sync_mutable_ns_exports(src: str, ns_name: str, mut_names: Set<str>) -> 
         }
         i += 1
     }
-    apply_edits(src, edits)
+    apply_edits(src, edits)?
 }
 
 priv fn is_shadowed(scopes: Vec<Set<str>>, name: str) -> bool {
@@ -1446,8 +1615,7 @@ pub fn skip_ambient(src: str, toks: Vec<Tok>, start: u64, hi: u64) -> u64 {
     if tok_is(src, t, "enum") || tok_is(src, t, "interface") || tok_is(src, t, "class")
         || (tok_is(src, t, "const") && start + 1 < hi && tok_is(src, toks[start + 1], "enum"))
         || (tok_is(src, t, "abstract") && start + 1 < hi && tok_is(src, toks[start + 1], "class")) {
-        let p = start + 1
-        while p < hi && toks[p].kind != TK_LBRACE { p += 1 }
+        let p = find_class_body_brace(src, toks, start + 1, hi)
         if p < hi {
             let after = skip_balanced_tok(toks, p)
             return if after < hi { after } else { hi }
@@ -1534,7 +1702,7 @@ pub fn find_var_stmt_end(src: str, toks: Vec<Tok>, start: u64, hi: u64) -> u64 {
     hi
 }
 
-pub fn find_fn_stmt_end(src: str, toks: Vec<Tok>, start: u64, hi: u64) -> u64 {
+pub fn find_fn_stmt_end(_src: str, toks: Vec<Tok>, start: u64, hi: u64) -> u64 {
     let i = start
     while i < hi && toks[i].kind != TK_LPAREN { i += 1 }
     if i >= hi { return hi }
@@ -1570,7 +1738,6 @@ pub fn find_fn_stmt_end(src: str, toks: Vec<Tok>, start: u64, hi: u64) -> u64 {
             break
         }
     }
-    let _ = src
     if p < hi && toks[p].kind == TK_SEMI { return p + 1 }
     if p < hi && toks[p].kind == TK_LBRACE {
         let after = skip_balanced_tok(toks, p)

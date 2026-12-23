@@ -4,7 +4,9 @@ namespace wire
 /// mobile app and the TypeScript tools would round it.
 pub const MAX_SAFE: i64 = 9007199254740991
 
-/// The rules a field puts on its value. See [[Attrs]].
+/// The rules a field puts on its value. String `min` and `max` count Unicode scalar values
+/// (matching JSON Schema, and differing from UTF-8 bytes and from JavaScript's UTF-16 code units
+/// for characters above U+FFFF). See [[Attrs]].
 @derive(Eq)
 pub struct Rules {
     pub min: Option<i64> = Option.None,
@@ -36,28 +38,21 @@ pub fn rules(
     Rules { min, max, above, format, min_items, max_items, unique }
 }
 
-/// Characters as JavaScript and JSON Schema count them differ from bytes, so length rules count
-/// characters.
-priv fn char_count(s: str) -> i64 {
-    let n: i64 = 0
-    for _ in s.chars() { n += 1 }
-    n
-}
-
 /// What `s` breaks, or nothing.
 pub fn Rules.broken_by_text(r: Rules, s: str) -> Option<str> {
     if r.min is .Some(min) {
-        if min > 0 && s.trim() == "" { return .Some("a non-empty string") }
-        if min > 1 && char_count(s) < min { return .Some("a string of at least ${min} characters") }
+        if min > 0 && std.text.trim_view(s).is_empty() { return .Some("a non-empty string") }
+        if min > 1 && std.text.char_count(s).to_i64() < min { return .Some("a string of at least ${min} characters") }
     }
     if r.max is .Some(max) {
-        // A string never has more characters than bytes, so most need no count.
-        if s.len().to_i64() > max && char_count(s) > max { return .Some("a string of at most ${max} characters") }
+        // A string never has more Unicode scalar values than UTF-8 bytes, so most need no count.
+        if s.len().to_i64() > max && std.text.char_count(s).to_i64() > max { return .Some("a string of at most ${max} characters") }
     }
     if r.format.holds(s) { .None } else { .Some(r.format.describe()) }
 }
 
 pub fn Rules.broken_by_number(r: Rules, n: f64) -> Option<str> {
+    if !std.f64.is_finite(n) { return .Some("a finite number") }
     if r.min is .Some(min) { if n < min.to_f64() { return .Some("a number no less than ${min}") } }
     if r.max is .Some(max) { if n > max.to_f64() { return .Some("a number no more than ${max}") } }
     if r.above is .Some(above) { if n <= above.to_f64() { return .Some("a number above ${above}") } }

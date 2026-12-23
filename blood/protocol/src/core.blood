@@ -103,7 +103,7 @@ pub struct SkillsCatalogResult {
 pub struct ErrorNotice {
     @wire.Json(name: "type", always: "error") pub kind: () = (),
     pub message: str,
-    pub code: str,
-    pub source: str,
+    @wire.Json(optional) pub code: Option<str>,
+    @wire.Json(optional) pub source: Option<str>,
     @wire.Json(optional) pub data: Option<std.json.Value>,
 }

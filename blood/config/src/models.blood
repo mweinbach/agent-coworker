@@ -64,6 +64,7 @@ pub fn ModelOverlays.read(models_root: str) -> ModelOverlays needs { std.sys.Fs 
             return out
         }
     }
+    folders.sort_by { (a, b) -> Ordering => a.name.cmp(b.name) }
     let seen: Set<str> = Set.new()
     for folder in folders {
         let dir = join(models_root, folder.name)
@@ -74,6 +75,7 @@ pub fn ModelOverlays.read(models_root: str) -> ModelOverlays needs { std.sys.Fs 
                 continue
             }
         }
+        files.sort_by { (a, b) -> Ordering => a.name.cmp(b.name) }
         for f in files {
             if !f.name.ends_with(".json") || f.name == ".json" { continue }
             let path = join(dir, f.name)
@@ -107,8 +109,7 @@ priv struct BadOverlay { why: str }
 priv fn read_overlay(path: str, folder: str) -> ModelOverlay needs { std.sys.Fs } fails { BadOverlay } {
     let unread = "Failed to read model manifest ${path}"
     let wrong = "Invalid model manifest ${path}"
-    let bytes = try { std.sys.Fs.read(path)? } catch { e => fail BadOverlay { why: "${unread}: ${e.kind.message()}" } }
-    let text = try { std.text.from_utf8(bytes)? } catch { e => fail BadOverlay { why: "${unread}: not UTF-8" } }
+    let text = try { read_text_bounded(path, MAX_STORE_BYTES)? } catch { e => fail BadOverlay { why: "${unread}: ${e.kind.message()}" } }
     let json = try { std.json.Value.parse(text)? } catch {
         e => fail BadOverlay { why: "${wrong}: ${e.format_in(std.bytes.of_str(text))}" }
     }
@@ -121,7 +122,7 @@ priv fn read_overlay(path: str, folder: str) -> ModelOverlay needs { std.sys.Fs 
 }
 
 /// The model a file describes. models.dev fills the gaps.
-pub fn ModelOverlay.resolve(o: ModelOverlay, spec: ProviderSpec, catalog: ModelsDevSnapshot) -> SupportedModel {
+pub fn ModelOverlay.resolve(o: ModelOverlay, spec: config_core.ProviderSpec, catalog: config_core.ModelsDevSnapshot) -> SupportedModel {
     let m = if catalog.model(spec, o.models_dev_id ?? o.id) is .Some(known) { catalog_model(known, spec) } else {
         SupportedModel {
             knowledge_cutoff: UNKNOWN_CUTOFF, supports_image_input: false, is_default: false, ..unlisted_model(o.provider, o.id)
@@ -143,10 +144,10 @@ pub fn ModelOverlay.resolve(o: ModelOverlay, spec: ProviderSpec, catalog: Models
 priv const UNKNOWN_CUTOFF: str = "Unknown"
 
 /// What models.dev alone says about a model.
-priv fn catalog_model(known: ModelsDevModel, spec: ProviderSpec) -> SupportedModel {
+priv fn catalog_model(known: config_core.ModelsDevModel, spec: config_core.ProviderSpec) -> SupportedModel {
     SupportedModel {
         display_name: known.name.clone(),
-        knowledge_cutoff: format_knowledge_cutoff(known.knowledge ?? "") ?? UNKNOWN_CUTOFF,
+        knowledge_cutoff: config_core.format_knowledge_cutoff(known.knowledge ?? "") ?? UNKNOWN_CUTOFF,
         supports_image_input: known.takes_input("image"),
         supported_reasoning_efforts: known.reasoning_efforts(spec),
         is_default: false,
@@ -175,8 +176,8 @@ priv fn unlisted_model(provider: protocol.ProviderId, id: str) -> SupportedModel
 /// `curated` and then every models.dev model a provider offers that none of them covers.
 pub fn with_catalog_models(
     curated: Vec<SupportedModel>,
-    specs: ProviderSpecs,
-    catalog: ModelsDevSnapshot,
+    specs: config_core.ProviderSpecs,
+    catalog: config_core.ModelsDevSnapshot,
 ) -> Vec<SupportedModel> {
     let out = curated.clone()
     for spec in specs.all() {
@@ -263,14 +264,14 @@ pub struct ModelRegistry {
 }
 
 /// The registry for the `config/models` folder in `built_in_dir`. Unusable files are skipped.
-pub fn ModelRegistry.load(built_in_dir: str, specs: ProviderSpecs, catalog: ModelsDevSnapshot) -> ModelRegistry needs {
+pub fn ModelRegistry.load(built_in_dir: str, specs: config_core.ProviderSpecs, catalog: config_core.ModelsDevSnapshot) -> ModelRegistry needs {
     std.sys.Fs
 } {
     let files = ModelOverlays.read(join(join(built_in_dir, "config"), "models"))
     ModelRegistry.of_overlays(files.items, specs, catalog)
 }
 
-pub fn ModelRegistry.of_overlays(items: Vec<ModelOverlay>, specs: ProviderSpecs, catalog: ModelsDevSnapshot) -> ModelRegistry {
+pub fn ModelRegistry.of_overlays(items: Vec<ModelOverlay>, specs: config_core.ProviderSpecs, catalog: config_core.ModelsDevSnapshot) -> ModelRegistry {
     ModelRegistry.of_models(with_catalog_models([o.resolve(specs.of(o.provider), catalog) for o in items], specs, catalog))
 }
 
@@ -309,7 +310,7 @@ pub fn ModelRegistry.get(r: ModelRegistry, provider: protocol.ProviderId, id: st
     r.models.get_view(at)
 }
 
-pub fn ModelRegistry.default_for(r: ModelRegistry, specs: ProviderSpecs, provider: protocol.ProviderId) -> SupportedModel {
+pub fn ModelRegistry.default_for(r: ModelRegistry, specs: config_core.ProviderSpecs, provider: protocol.ProviderId) -> SupportedModel {
     if r.defaults.get_cloned(provider.text()) is .Some(at) { return r.models[at].clone() }
     unlisted_model(provider, specs.of(provider).default_model)
 }
@@ -322,7 +323,7 @@ pub fn ModelRegistry.default_for(r: ModelRegistry, specs: ProviderSpecs, provide
 /// already been taken out.
 pub fn ModelRegistry.default_model(
     r: ModelRegistry,
-    specs: ProviderSpecs,
+    specs: config_core.ProviderSpecs,
     provider: protocol.ProviderId,
     paths: CoworkPaths,
     env: std.sys.EnvMap,
@@ -349,7 +350,7 @@ priv fn saved_api_key(paths: CoworkPaths, provider: protocol.ProviderId) -> Opti
 /// added. The provider's list wins, since it says more. For `options` see `default_model`.
 pub fn ModelRegistry.resolve(
     r: ModelRegistry,
-    specs: ProviderSpecs,
+    specs: config_core.ProviderSpecs,
     provider: protocol.ProviderId,
     requested: Option<str>,
     paths: CoworkPaths,
@@ -375,8 +376,8 @@ pub fn ModelRegistry.resolve(
 
 priv fn ModelRegistry.discovered_model(
     r: ModelRegistry,
-    specs: ProviderSpecs,
-    spec: ProviderSpec,
+    specs: config_core.ProviderSpecs,
+    spec: config_core.ProviderSpec,
     found: CachedModel,
 ) -> SupportedModel {
     let m = unlisted_model(spec.id, found.id)
@@ -392,12 +393,12 @@ priv fn ModelRegistry.discovered_model(
 }
 
 /// Whether the provider's list of models also says which ones reason.
-priv fn lists_reasoning(spec: ProviderSpec) -> bool { spec.discovery == .Api || spec.id is .AntigravityAcp }
+priv fn lists_reasoning(spec: config_core.ProviderSpec) -> bool { spec.discovery == .Api || spec.id is .AntigravityAcp }
 
 /// The default options of any model id, known or not.
 pub fn ModelRegistry.option_defaults(
     r: ModelRegistry,
-    specs: ProviderSpecs,
+    specs: config_core.ProviderSpecs,
     provider: protocol.ProviderId,
     id: str,
     paths: CoworkPaths,
@@ -410,8 +411,8 @@ pub fn ModelRegistry.option_defaults(
 
 priv fn ModelRegistry.unlisted_option_defaults(
     r: ModelRegistry,
-    specs: ProviderSpecs,
-    spec: ProviderSpec,
+    specs: config_core.ProviderSpecs,
+    spec: config_core.ProviderSpec,
     id: str,
     found: Option<CachedModel>,
 ) -> Map<str, std.json.Value> {
@@ -432,14 +433,14 @@ pub fn find_discovered_model(paths: CoworkPaths, provider: protocol.ProviderId, 
     let entries = std.sys.Fs.list(dir) ?? []
     let files: Vec<(std.time.Timestamp, str)> = []
     for e in entries {
-        if !e.name.starts_with("${provider.text()}-") || !e.name.ends_with(".json") { continue }
+        if !e.name.starts_with("${provider.text()}-") || !is_cache_of(provider, e.name) { continue }
         let path = join(dir, e.name)
         if (try std.sys.Fs.lstat(path)) is .Ok(st) { files.push((st.modified, path)) }
     }
     files.sort_by { a, b => b.0.cmp(a.0) }
     for (_, path) in files {
         let .Ok(text) = try read_text_bounded(path, MAX_STORE_BYTES) else { continue }
-        if parse_discovery_cache(text) is .Some(cache) && model_in(cache, wanted) is .Some(m) { return .Some(m) }
+        if parse_discovery_cache(text) is .Some(cache) && cache.provider == provider && model_in(cache, wanted) is .Some(m) { return .Some(m) }
     }
     .None
 }

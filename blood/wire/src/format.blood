@@ -33,11 +33,12 @@ pub fn Format.pattern(f: Format) -> str {
 
 pub fn Format.holds(f: Format, s: str) -> bool {
     match f {
-        .Any | .Uri => true
+        .Any => true
         .DateTime => is_date_time(std.bytes.of_str(s))
         .Sha256 => is_sha256(std.bytes.of_str(s))
         .Sha256Uri => s.starts_with("sha256:") && is_sha256(std.bytes.of_str(s[7..s.len()]))
         .Slug => is_slug(std.bytes.of_str(s))
+        .Uri => is_uri(std.bytes.of_str(s))
     }
 }
 
@@ -59,6 +60,25 @@ priv fn is_slug(b: [u8]) -> bool {
         if !word && (i == 0 || !(c == '.' || c == '_' || c == '-')) { return false }
     }
     true
+}
+
+/// Minimal RFC 3986 syntax check: non-empty `<scheme>:<rest>` with an ASCII scheme and no
+/// whitespace or ASCII control characters.
+priv fn is_uri(b: [u8]) -> bool {
+    if b.len == 0 || !std.text.is_ascii_alpha(b[0]) { return false }
+    let colon: u64 = 0
+    for i in 0..b.len {
+        let c = b[i]
+        if c <= 0x20 || c == 0x7f { return false }
+        if colon == 0 {
+            if c == ':' {
+                colon = i
+            } else if !std.text.is_ascii_alnum(c) && c != '+' && c != '-' && c != '.' {
+                return false
+            }
+        }
+    }
+    colon > 0 && colon + 1 < b.len
 }
 
 priv fn is_digit(c: u8) -> bool { '0' <= c && c <= '9' }

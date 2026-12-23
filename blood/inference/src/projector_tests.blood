@@ -54,3 +54,16 @@ test "steering ends the open text and the turn goes on" {
     assert p.end_step().len() == 0
     assert started_ids(p.add(.TextDelta { block_index: 0, delta: "New" })) == ["agentMessage:t:2"]
 }
+
+test "empty TextEnd closes already-shown message and duplicate ToolResult is ignored" {
+    let p = TurnProjector.new("th", "t")
+    let _ = p.add(.TextDelta { block_index: 0, delta: "Hello" })
+    let ended = p.add(.TextEnd { block_index: 0, text: "" })
+    assert ended.len() == 1 && ended[0] is .ItemCompleted(_)
+
+    let _ = p.add(.ToolCallStart { key: "k1", name: "bash" })
+    let done = p.add(.ToolResult { key: "k1", name: "bash", result: std.json.Value.Null })
+    assert done.len() == 1
+    // Duplicate ToolResult is ignored.
+    assert p.add(.ToolResult { key: "k1", name: "bash", result: std.json.Value.Null }).is_empty()
+}

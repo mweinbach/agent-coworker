@@ -1032,3 +1032,40 @@ test "SvgRasterizer.Unavailable records per-SVG error and cache evicts FIFO" {
         assert !cache.contains("h0") && cache.contains("h1")
     }
 }
+
+test "track B runtime regressions: RunawayGuard bound, __clone __proto__ & depth, cache bytes, hardening" {
+    // 1. RunawayGuard caps at MAX_RUNAWAY_GUARD_ENTRIES with FIFO eviction.
+    let guard = RunawayGuard.new()
+    for i in 0..(MAX_RUNAWAY_GUARD_ENTRIES + 5) {
+        guard.record("h${i}")
+    }
+    assert guard.len() == MAX_RUNAWAY_GUARD_ENTRIES
+    assert !guard.is_blocked("h0") && !guard.is_blocked("h4")
+    assert guard.is_blocked("h5") && guard.is_blocked("h${MAX_RUNAWAY_GUARD_ENTRIES + 4}")
+
+    // 2. "%import" is in STRIPPED_GLOBALS.
+    let has_pct_import = false
+    for name in STRIPPED_GLOBALS {
+        if name == "%import" { has_pct_import = true }
+    }
+    assert has_pct_import
+
+    // 3. __clone defines __proto__ safely as own data property, enforces depth cap, and freezes prototypes.
+    provide { std.sys.Clock.Fixed(), SvgRasterizer.RuntimeTestStub } {
+        let cases: Vec<(str, str)> = [
+            ("(() => { const src = JSON.parse('{\"__proto__\":{\"polluted\":true},\"a\":1}'); const c = structuredClone(src); return [Object.prototype.hasOwnProperty.call(c, '__proto__'), Object.getPrototypeOf(c) === Object.prototype, ({}).polluted === undefined, c.a].join(','); })()", "true,true,true,1"),
+            ("(() => { let o = {}; for (let i = 0; i < 140; i++) o = { n: o }; try { structuredClone(o); return 'ok'; } catch (e) { return 'err:' + e.message.includes('depth'); } })()", "err:true"),
+            ("(() => [Object.isFrozen(Object.getPrototypeOf(function(){})), Object.isFrozen(Map.prototype), Object.isFrozen(Set.prototype), Object.isFrozen(Promise.prototype), Object.isFrozen(Error.prototype)].join(','))()", "true,true,true,true,true"),
+        ]
+        assert check_js_cases(cases) == ""
+
+        // 4. SVG cache evicts down via `while` (both entry cap and MAX_SVG_CACHE_BYTES).
+        let cache: Map<str, RenderedSvg> = Map.new()
+        let big_chunk = 32 * 1024 * 1024
+        cache.insert("big0", RenderedSvg { width: 1, height: 1, rgba: Vec.filled<u8>(big_chunk, 0u8) })
+        cache.insert("big1", RenderedSvg { width: 1, height: 1, rgba: Vec.filled<u8>(big_chunk, 0u8) })
+        let prog = js_compile.compile_ui(r#"<Svg markup="<svg width='2' height='2'/>" />"#, true)?
+        let _ = evaluate_with_svg_cache(prog, protocol.genui.UiStateSnapshot.new(), protocol.genui.UiTheme.light_default(), 720.0, .None, mut cache)?
+        assert !cache.contains("big0") && cache.contains("big1") && cache.len() == 2
+    }
+}

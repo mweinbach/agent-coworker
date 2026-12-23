@@ -38,17 +38,22 @@ fn text_value(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() 
 
 fn list_value(items: Vec<std.json.Value>) -> std.json.Value { std.json.Value.List { items: items.clone().items } }
 
-/// `v` with the keys of every object in order, as Rust writes it.
-fn sorted(v: std.json.Value) -> std.json.Value {
+priv const MAX_SORT_DEPTH: u64 = 128
+
+/// `v` with the keys of every object in order, up to [[MAX_SORT_DEPTH]].
+fn sorted(v: std.json.Value) -> std.json.Value { sorted_at(v, 0) }
+
+priv fn sorted_at(v: std.json.Value, depth: u64) -> std.json.Value {
+    if depth >= MAX_SORT_DEPTH { return v.clone() }
     match v {
-        std.json.Value.List { items } => list_value([sorted(items[i]) for i in 0..items.len()])
+        std.json.Value.List { items } => list_value([sorted_at(items[i], depth + 1) for i in 0..items.len()])
         std.json.Value.Object { keys, values } => {
             let at: Map<str, u64> = Map.new()
             for i in 0..keys.len() { at.insert(keys[i].clone(), i) }
             let names: Vec<str> = [k.clone() for k in at.keys_view()]
             names.sort()
             let o = std.json.object()
-            for name in names { o.push(name, sorted(values[at.get_cloned(name) ?? 0])) }
+            for name in names { o.push(name, sorted_at(values[at.get_cloned(name) ?? 0], depth + 1)) }
             o.finish()
         }
         _ => v.clone()

@@ -1,5 +1,5 @@
 /// What `config/providers.json` says about each provider. Behaviour stays in code.
-namespace config
+namespace config_core
 
 @derive(Copy, Eq, wire.Json)
 @wire.Json(case: "kebab")
@@ -88,9 +88,17 @@ pub fn ProviderSpecs.bundled() -> ProviderSpecs fails { wire.Invalid, std.json.B
 
 pub fn ProviderSpecs.all(s: ProviderSpecs) -> [ProviderSpec] { s.items.view_of() }
 
+pub fn ProviderSpecs.get(s: ProviderSpecs, p: protocol.ProviderId) -> Option<view ProviderSpec> from { s } {
+    for i in 0..s.items.len() {
+        if s.items[i].id == p { return s.items.get_view(i) }
+    }
+    .None
+}
+
 pub fn ProviderSpecs.of(s: ProviderSpecs, p: protocol.ProviderId) -> view ProviderSpec from { s } {
     let at: u64 = 0
-    while s.items[at].id != p { at += 1 }
+    while at < s.items.len() && s.items[at].id != p { at += 1 }
+    assert at < s.items.len()
     s.items[at]
 }
 

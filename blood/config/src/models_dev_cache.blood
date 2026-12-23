@@ -1,0 +1,32 @@
+/// Disk cache helpers for [[config_core.ModelsDevSnapshot]].
+namespace config
+
+/// The catalog a server starts with: the cached download if it can be used, otherwise the built-in one.
+pub fn load_models_dev(paths: CoworkPaths, specs: config_core.ProviderSpecs) -> config_core.ModelsDevSnapshot needs { std.sys.Fs } fails {
+    wire.Invalid, std.json.Bad
+} {
+    let bundled = config_core.ModelsDevSnapshot.bundled()?
+    let .Some(cached) = read_models_dev_cache(paths) else { return bundled }
+    let newer = try bundled.refreshed(cached, specs)
+    if newer is .Ok(catalog) { catalog.clone() } else { bundled }
+}
+
+pub fn models_dev_cache_path(paths: CoworkPaths) -> str { join(join(paths.root, "cache"), "models-dev.json") }
+
+/// The cached download, or none if it's missing or unusable.
+pub fn read_models_dev_cache(paths: CoworkPaths) -> Option<config_core.ModelsDevSnapshot> needs { std.sys.Fs } {
+    let text = try read_text_bounded(models_dev_cache_path(paths), config_core.MAX_MODELS_DEV_CACHE_BYTES)
+    let .Ok(json) = text else { return .None }
+    let snapshot: Option<config_core.ModelsDevSnapshot> = try config_core.ModelsDevSnapshot.parse(json)
+    snapshot
+}
+
+pub fn write_models_dev_cache(paths: CoworkPaths, s: config_core.ModelsDevSnapshot) needs {
+    std.sys.Clock, std.sys.Fs
+} fails { Error, std.sys.IoError } {
+    let path = models_dev_cache_path(paths)
+    ensure_private_dir(join(paths.root, "cache"))?
+    let lock = lock_store(paths, path)?
+    defer FileLock.release(move lock)
+    write_text_atomic(path, config_core.snapshot_json(s), .Some(PRIVATE_FILE_MODE))?
+}

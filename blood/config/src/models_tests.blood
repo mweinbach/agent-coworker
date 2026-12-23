@@ -2,7 +2,7 @@ namespace config
 
 /// The registry of the repository's own files. Tests run in `blood/`.
 fn repo_registry() -> ModelRegistry needs { std.sys.Fs } fails { wire.Invalid, std.json.Bad } {
-    ModelRegistry.load("..", ProviderSpecs.bundled()?, ModelsDevSnapshot.bundled()?)
+    ModelRegistry.load("..", config_core.ProviderSpecs.bundled()?, config_core.ModelsDevSnapshot.bundled()?)
 }
 
 /// What a provider's list of models looks like on disk. `models` is JSON.
@@ -29,7 +29,7 @@ fn write_custom_model_file(paths: CoworkPaths, provider: str, ids: [str]) needs 
 }
 
 priv struct CatalogFixture {
-    specs: ProviderSpecs,
+    specs: config_core.ProviderSpecs,
     registry: ModelRegistry,
     paths: CoworkPaths,
     env: std.sys.EnvMap,
@@ -37,7 +37,7 @@ priv struct CatalogFixture {
 
 priv fn catalog_fixture(home: str) -> CatalogFixture needs { std.sys.Fs } fails { wire.Invalid, std.json.Bad, std.Malformed } {
     CatalogFixture {
-        specs: ProviderSpecs.bundled()?, registry: repo_registry()?, paths: CoworkPaths.of_home(home), env: env_of([])?,
+        specs: config_core.ProviderSpecs.bundled()?, registry: repo_registry()?, paths: CoworkPaths.of_home(home), env: env_of([])?,
     }
 }
 
@@ -55,7 +55,7 @@ test "every default and title model has a file in config/models" {
         let ids: Set<str> = Set.new()
         for o in files.items { ids.insert(model_ref(o.provider, o.id)) }
         let registry = repo_registry()?
-        let specs = ProviderSpecs.bundled()?
+        let specs = config_core.ProviderSpecs.bundled()?
         for spec in specs.all() {
             // LM Studio's models are the user's.
             if spec.discovery == .Local { continue }
@@ -103,8 +103,8 @@ test "models shown at first are ours and the newest successor in each family" {
 }
 
 test "a file that names its models.dev model takes its place" {
-    let specs = ProviderSpecs.bundled()?
-    let catalog = ModelsDevSnapshot.bundled()?
+    let specs = config_core.ProviderSpecs.bundled()?
+    let catalog = config_core.ModelsDevSnapshot.bundled()?
     let overlay = wire.parse<ModelOverlay>(
         r#"{"id":"my-alias","provider":"anthropic","modelsDevId":"claude-opus-5-5","displayName":null,"isDefault":true}"#
     )?
@@ -143,7 +143,7 @@ test "unusable model files are skipped and reported" {
         let none = ModelOverlays.read(tmp.join("none")?)
         assert none.items.is_empty() && none.problems[0].starts_with("Failed to read model registry directory ")
         // What neither the file nor models.dev says.
-        let m = files.items[1].resolve(ProviderSpecs.bundled()?.of(.Openai), ModelsDevSnapshot.bundled()?)
+        let m = files.items[1].resolve(config_core.ProviderSpecs.bundled()?.of(.Openai), config_core.ModelsDevSnapshot.bundled()?)
         assert m.knowledge_cutoff == "Unknown" && !m.supports_image_input && !m.is_default && m.prompt_template == "default"
     }
 }

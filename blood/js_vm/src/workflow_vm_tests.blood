@@ -20,6 +20,8 @@ priv struct WfMockState {
     spent_step: f64 = 0.0,
     spent_total: f64 = 0.0,
     cancel_after_agents: Option<u64> = .None,
+    cancel_on_phase: bool = false,
+    cancel_on_log: bool = false,
     cancelled: bool = false,
     cancel_count: u64 = 0,
     agent_sleep_ms: u64 = 0,
@@ -53,6 +55,7 @@ priv layer WfMockBridge(move st: std.sync.Shared<std.sync.Mutex<WfMockState>>): 
     fn on_phase(title: str) fails { WorkflowBridgeError } {
         let fail_target: Option<str> = std.sync.Shared.with_mutex<WfMockState, Option<str>>(st, { mut s =>
             s.phases.push(title.clone())
+            if s.cancel_on_phase { s.cancelled = true }
             s.fail_phase.clone()
         })
         if fail_target is .Some(bad) && bad == title {
@@ -63,6 +66,7 @@ priv layer WfMockBridge(move st: std.sync.Shared<std.sync.Mutex<WfMockState>>): 
     fn on_log(message: str) {
         std.sync.Shared.with_mutex<WfMockState, ()>(st, { mut s =>
             s.logs.push(message.clone())
+            if s.cancel_on_log { s.cancelled = true }
         })
     }
 
@@ -601,5 +605,69 @@ test "execute_workflow_module handles unknown phase, rejected meta, non-JSON ret
         if r4 is .Err(VmError.Execution { message }) {
             assert message.contains("unresolved promise")
         }
+
+        // Bare console.log works as a no-op during both inspect_workflow_source and execute_workflow_module.
+        let console_src = r#"
+            console.log("inspecting", 1);
+            export const meta = { name: "con", description: "d", phases: ["one"] };
+            export default async function () {
+                console.log("running", { ok: true });
+                console.warn("w");
+                return 42;
+            }
+        "#
+        let inspected = inspect_workflow_source(console_src, DEFAULT_INSPECTION_TIMEOUT_MS) catch {
+            js_compile.CompileIssues { issues } => {
+                assert std.text.join([i.message.clone() for i in issues], "; ") == ""
+                return
+            }
+        }
+        let st5 = std.sync.Shared.new_mutex<WfMockState>(WfMockState {})
+        let fb5 = st5.share()
+        let r5 = provide { WfMockBridge(move fb5) } {
+            try execute_workflow_module(WorkflowVmRunOptions { js: inspected.js })
+        }
+        std.sync.Shared.release_mutex<WfMockState>(move st5)
+        match r5 {
+            .Ok(v) => assert v.as_f64() == .Some(42.0)
+            .Err(e) => assert e.message() == ""
+        }
+
+        // wf_handle_phase and wf_handle_log honor wf_check_stop when cancelled.
+        let st6 = std.sync.Shared.new_mutex<WfMockState>(WfMockState { cancel_on_phase: true })
+        let fb6 = st6.share()
+        let r6 = provide { WfMockBridge(move fb6) } {
+            try execute_workflow_module(WorkflowVmRunOptions {
+                js: wf_compile_ok(r#"
+                    export const meta = { name: "c", description: "d", phases: ["one"] };
+                    export default async function ({ log, phase }) {
+                        phase("one");
+                        log("after-phase");
+                        return 1;
+                    }
+                "#),
+            })
+        }
+        let logs6 = std.sync.Shared.with_mutex<WfMockState, u64>(st6, { s => s.logs.len() })
+        std.sync.Shared.release_mutex<WfMockState>(move st6)
+        assert r6 is .Err(VmError.Cancelled) && logs6 == 0
+
+        let st7 = std.sync.Shared.new_mutex<WfMockState>(WfMockState { cancel_on_log: true })
+        let fb7 = st7.share()
+        let r7 = provide { WfMockBridge(move fb7) } {
+            try execute_workflow_module(WorkflowVmRunOptions {
+                js: wf_compile_ok(r#"
+                    export const meta = { name: "c", description: "d", phases: ["one"] };
+                    export default async function ({ log }) {
+                        log("first");
+                        log("second");
+                        return 1;
+                    }
+                "#),
+            })
+        }
+        let logs7 = std.sync.Shared.with_mutex<WfMockState, u64>(st7, { s => s.logs.len() })
+        std.sync.Shared.release_mutex<WfMockState>(move st7)
+        assert r7 is .Err(VmError.Cancelled) && logs7 == 1
     }
 }

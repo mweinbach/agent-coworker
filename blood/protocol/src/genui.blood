@@ -33,6 +33,7 @@ priv const MAX_PROP_NAME_BYTES: u64 = 64
 priv const MAX_SVG_MARKUP_BYTES: u64 = 65_536
 priv const MAX_STATE_KEY_BYTES: u64 = 256
 priv const MAX_DECODE_DEPTH: u64 = 128
+priv const MAX_ENCODE_DEPTH: u64 = MAX_DECODE_DEPTH
 
 /// Semantic theme snapshot injected into GenUI blocks as `theme` (and `dark`).
 /// Values are sRGB hex strings derived from the active client theme tokens.
@@ -130,7 +131,7 @@ pub impl wire.Json for UiNode {
         decode_node(v, 0)?
     }
     fn encode(x: UiNode, mut w: std.json.Writer) {
-        encode_node(x, mut w)
+        encode_node(x, mut w, 0)
     }
 }
 
@@ -808,7 +809,9 @@ priv fn decode_children(v: std.json.Value, depth: u64) -> Vec<UiNode> fails { wi
     out
 }
 
-priv fn encode_node(x: UiNode, mut w: std.json.Writer) {
+/// Encodes `x`, capping child recursion at [[MAX_ENCODE_DEPTH]] so malformed hand-built trees
+/// cannot overflow the stack and the emitted JSON remains decodable by [[decode_node]].
+priv fn encode_node(x: UiNode, mut w: std.json.Writer, depth: u64) {
     match x {
         .Text { text } => {
             w.begin_object()
@@ -832,8 +835,10 @@ priv fn encode_node(x: UiNode, mut w: std.json.Writer) {
             encode_sorted_str_map(handlers, mut w)
             w.key("children")
             w.begin_array()
-            for child in children {
-                encode_node(child, mut w)
+            if depth < MAX_ENCODE_DEPTH {
+                for child in children {
+                    encode_node(child, mut w, depth + 1)
+                }
             }
             w.end_array()
             w.end_object()
@@ -844,8 +849,10 @@ priv fn encode_node(x: UiNode, mut w: std.json.Writer) {
             w.str("fragment")
             w.key("children")
             w.begin_array()
-            for child in children {
-                encode_node(child, mut w)
+            if depth < MAX_ENCODE_DEPTH {
+                for child in children {
+                    encode_node(child, mut w, depth + 1)
+                }
             }
             w.end_array()
             w.end_object()
@@ -855,12 +862,9 @@ priv fn encode_node(x: UiNode, mut w: std.json.Writer) {
 
 priv fn encode_value_map(m: Map<str, std.json.Value>, mut w: std.json.Writer) {
     w.begin_object()
-    let keys = m.keys_view()
-    for i in 0..keys.len() {
-        if m.get_view(keys[i]) is .Some(value) {
-            w.key(keys[i])
-            w.value<std.json.Value>(value)
-        }
+    m.for_each { key, value =>
+        w.key(key)
+        w.value<std.json.Value>(value)
     }
     w.end_object()
 }

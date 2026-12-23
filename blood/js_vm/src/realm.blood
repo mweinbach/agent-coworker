@@ -1,4 +1,4 @@
-/// Isolated `psychoscript` 0.10.3 evaluation realm, ported from
+/// Isolated `psychoscript` evaluation realm, ported from
 /// `crates/cowork-js-vm/src/realm.rs`.
 ///
 /// Runs transpiled ES modules synchronously in-process via `ps.run_pure` with
@@ -6,7 +6,7 @@
 /// allowlisted null-prototype `globalThis`, optional intrinsic freezing,
 /// bounded console capture, and `Live` / `WorkflowTraps` / `Seeded` determinism.
 ///
-/// Known `psychoscript` 0.10.3 (Blood) vs `0.4.0` (Rust) differences:
+/// Known `psychoscript` (Blood) vs `0.4.0` (Rust) differences:
 /// - `ps.run_pure` executes synchronously on the caller's thread with no
 ///   `execute_async`, detached-thread abort, `ComputeWatchdog`, or mid-run
 ///   `CancellationToken` preemption; `VmEvalOptions.cancelled` is checked
@@ -25,16 +25,16 @@
 ///   `epoch_ms`, `zone_offset()` = 0, `now()` forwarded to the outer monotonic
 ///   clock so `timeout_ms` still works) and patches `Math.random` before
 ///   freezing to a host-backed `Xorshift64Star` PRNG matching Rust bit-for-bit
-///   (since `psychoscript` 0.10.3's internal `vm_next_rand_u64` is seeded from
+///   (since `psychoscript`'s internal `vm_next_rand_u64` is seeded from
 ///   `Clock.now()` and uses plain xorshift64 with shifts 13/7/17). Because
 ///   `std.time.Timestamp.ns` is `i64` nanoseconds, `epoch_ms` is clamped to
 ///   `[-9_223_372_036_854, 9_223_372_036_854]` (roughly years 1677..2262).
-/// - `psychoscript` 0.10.3 adds `Reflect` (including `Reflect.setPrototypeOf`;
+/// - `psychoscript` adds `Reflect` (including `Reflect.setPrototypeOf`;
 ///   `Object.setPrototypeOf` is not registered on `Object`), so `Reflect` is
 ///   included in the allowlist and frozen when `freeze_intrinsics` is true.
 ///   Optional globals such as `Iterator` and `Float16Array` are added only when
 ///   present at runtime.
-/// - `psychoscript` 0.10.3 exposes `ps.Limits.max_steps` (instruction budget),
+/// - `psychoscript` exposes `ps.Limits.max_steps` (instruction budget),
 ///   surfaced as `IsolateLimits.max_steps` and `VmError.StepLimitExceeded`.
 namespace js_vm
 
@@ -51,7 +51,7 @@ pub const DEFAULT_MAX_CONSOLE_LINE_CHARS: u64 = 2_000
 /// `ps.diag_limits_default().max_source_bytes`.
 pub const DEFAULT_MAX_SOURCE_BYTES: u64 = 262_144
 
-/// Maximum host/VM value nesting depth accepted by `psychoscript` 0.10.3.
+/// Maximum host/VM value nesting depth accepted by `psychoscript`.
 pub const MAX_VALUE_DEPTH_LIMIT: u64 = 256
 
 /// Defense-in-depth cap on `psychoscript`'s own internal `vm.logs` byte counter.
@@ -73,9 +73,10 @@ pub const WORKFLOW_CLOCK_DENY_MESSAGE: str = "Date(), new Date(), and Date.now()
 /// Error message thrown on `Math.random()` in `WorkflowTraps` mode.
 pub const WORKFLOW_RANDOM_DENY_MESSAGE: str = "Math.random() is not available in workflow scripts: it would break journal resume. Derive the value from args or the call index instead."
 
-/// Built-in globals exposed by `psychoscript` 0.10.3 that are outside the isolate allowlist.
-pub const STRIPPED_GLOBALS: [str; 12] = [
+/// Built-in globals exposed by `psychoscript` that are outside the isolate allowlist.
+pub const STRIPPED_GLOBALS: [str; 13] = [
     "require",
+    "%import",
     "__ps_module",
     "URL",
     "URLSearchParams",
@@ -129,7 +130,7 @@ pub enum DeterminismMode {
 pub struct IsolateLimits {
     /// Per-isolate heap cap in bytes (`0` disables `max_heap_bytes`).
     pub max_memory_bytes: u64 = DEFAULT_ISOLATE_HEAP_LIMIT_BYTES,
-    /// Retained for API parity with Rust; `psychoscript` 0.10.3 has no separate
+    /// Retained for API parity with Rust; `psychoscript` has no separate
     /// compile-stack knob on `ps.RunSpec`.
     pub max_stack_bytes: u64 = DEFAULT_ISOLATE_MAX_STACK_BYTES,
     /// Wall-clock timeout in milliseconds (clamped to `>= 1`).
@@ -196,7 +197,7 @@ pub fn BoundedConsoleBuffer.push(mut buf: BoundedConsoleBuffer, level: str, mess
         buf.truncated = true
         return
     }
-    let clipped = take_chars(message, buf.max_line_chars)
+    let clipped = clip_str_chars_and_bytes(message, buf.max_line_chars, message.len())
     if level == "log" {
         buf.lines.push(move clipped)
     } else {
@@ -204,9 +205,10 @@ pub fn BoundedConsoleBuffer.push(mut buf: BoundedConsoleBuffer, level: str, mess
     }
 }
 
-/// Returns the prefix of `s` containing at most `max_chars` Unicode scalar values.
-priv fn take_chars(s: str, max_chars: u64) -> str {
-    if max_chars == 0 || s.is_empty() {
+/// Returns the longest prefix of `s` within both `max_chars` Unicode scalar values
+/// and `max_bytes` UTF-8 bytes.
+priv fn clip_str_chars_and_bytes(s: str, max_chars: u64, max_bytes: u64) -> str {
+    if max_chars == 0 || max_bytes == 0 || s.is_empty() {
         return ""
     }
     let count: u64 = 0
@@ -214,6 +216,9 @@ priv fn take_chars(s: str, max_chars: u64) -> str {
     let n = s.len()
     while pos < n && count < max_chars {
         let dec = std.text.decode_char(s, pos)
+        if pos + dec.len > max_bytes {
+            break
+        }
         pos += dec.len
         count += 1
     }
@@ -523,6 +528,11 @@ pub fn realm_seal_js(opts: RealmSealOptions) -> str {
         out.push_str(";\n  Object.defineProperty(Math, \"random\", {\n    value() { return _rng(); },\n    writable: true,\n    enumerable: false,\n    configurable: true,\n  });\n})();\n")
     }
     out.push_str(REALM_SEAL_BODY_JS)
+    out.push_str("  for (const _k of [\"")
+    out.push_str(HOST_LOG_FN)
+    out.push_str("\", \"")
+    out.push_str(HOST_RAND_FN)
+    out.push_str("\"]) {\n    try { globalThis[_k] = undefined; delete globalThis[_k]; } catch {}\n  }\n")
     if opts.freeze_intrinsics {
         out.push_str(REALM_SEAL_FREEZE_JS)
     }
@@ -605,9 +615,7 @@ priv const ISOLATED_EVAL_PREFIX: str = r#"const __cw_stringify = JSON.stringify;
 const __cw_Error = Error;
 const __cw_load = ((globalThis, console) => {
   const __cowork_keepalive = undefined;
-  const __cw_keep = undefined;
   const __cw_log = undefined;
-  const __cw_fmt = undefined;
   const __cw_rand = undefined;
   const __cw_con = undefined;
   const __cw_gt = undefined;
@@ -726,7 +734,7 @@ pub struct RealmRunOutput {
     pub max_steps: Option<u64>,
 }
 
-/// Executes a pre-wrapped JavaScript program in a fresh pure `psychoscript` 0.10.3 VM with
+/// Executes a pre-wrapped JavaScript program in a fresh pure `psychoscript` VM with
 /// stripped globals, bounded console hooks, and configured determinism/limits.
 pub fn run_psychoscript_pure(
     script_name: str,
@@ -811,7 +819,7 @@ pub fn run_psychoscript_pure(
 }
 
 /// Evaluates an isolated TypeScript/JavaScript ES module exporting `default` (function or value)
-/// inside a fresh `psychoscript` 0.10.3 VM.
+/// inside a fresh `psychoscript` VM.
 pub fn eval_isolated_module(
     source: str,
     options: VmEvalOptions,

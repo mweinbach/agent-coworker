@@ -70,10 +70,10 @@ priv fn frame_of(frame: std.json.Value) -> Incoming fails { wire.Invalid } {
     if frame.get_view("method") is .Some(_) {
         if frame.get_view("id") is .Some(_) {
             let RequestFrame { id, method, params } = wire.decode<RequestFrame>(frame)?
-            return Incoming.Request { id, method, params }
+            return Incoming.Request { id, method: method.trim(), params }
         }
         let NotificationFrame { method, params } = wire.decode<NotificationFrame>(frame)?
-        return Incoming.Notification { method, params }
+        return Incoming.Notification { method: method.trim(), params }
     }
     if frame.get_view("error") is .Some(_) {
         let ErrorFrame { id, error } = wire.decode<ErrorFrame>(frame)?

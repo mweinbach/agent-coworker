@@ -195,6 +195,7 @@ if(sheet){
 priv const U32_MAX_I64: i64 = 4_294_967_295
 priv const U32_MAX_U64: u64 = 4_294_967_295
 priv const MAX_SAMPLE_WIDTH: u64 = 10_000
+priv const MAX_REF_JSON_BYTES: u64 = 1_048_576
 priv const MAX_ENTITY_LEN: u64 = 10
 priv const CHARSET_SCAN_LIMIT: u64 = 4_096
 priv const REPLACEMENT_CHAR: u32 = 0xFFFD
@@ -437,6 +438,9 @@ priv fn parse_ref_from_value(val: std.json.Value, depth: u8) -> Option<HtmlRende
 }
 
 priv fn parse_ref_from_json_str(s: str, depth: u8) -> Option<HtmlRenderRef> {
+    if s.len() > MAX_REF_JSON_BYTES {
+        return .None
+    }
     let trimmed: view str = trim_unicode_view(s)
     if !trimmed.starts_with("{") {
         return .None
@@ -535,7 +539,12 @@ pub fn frame_height(reference: HtmlRenderRef, width: f32, content_height: Option
         && std.f32.is_finite(width)
         && width > 0.0
     {
-        let w = std.f32.round(width).to_u32()
+        let rounded = std.f32.round(width)
+        let w: u32 = if rounded.to_f64() >= U32_MAX_U64.to_f64() {
+            std.u32.MAX
+        } else {
+            rounded.to_u32()
+        }
         let n = heights.len()
         if w <= heights[0].width {
             heights[0].height
@@ -574,8 +583,9 @@ pub fn frame_height(reference: HtmlRenderRef, width: f32, content_height: Option
 /// Guards against infinite iframe growth/shrink oscillation. If reported heights reverse direction
 /// 4 or more times within 1 second, holds the taller of the last two values for the frame's life.
 ///
-/// Unlike Rust's `HeightFollower.record`, ignores non-finite `reported` values (`NaN` / infinity)
-/// so they cannot poison `previous` or the returned height.
+/// Unlike Rust's `HeightFollower.record`, ignores non-finite `reported` and `now_secs` values
+/// (`NaN` / infinity) so they cannot poison `previous`, `flips`, or the returned height, and
+/// discards stored flips timestamped in the future when `now_secs` jumps backwards.
 @derive(Default, Show)
 pub struct HeightFollower {
     priv previous: Option<f32> = .None,
@@ -592,7 +602,7 @@ pub fn HeightFollower.record(mut f: HeightFollower, reported: f32, now_secs: f64
     if f.held is .Some(held) {
         return held
     }
-    if !std.f32.is_finite(reported) {
+    if !std.f32.is_finite(reported) || !std.f64.is_finite(now_secs) {
         return f.previous ?? HTML_RENDER_MIN_HEIGHT.to_f32()
     }
     let clamped = std.f32.clamp(
@@ -610,7 +620,7 @@ pub fn HeightFollower.record(mut f: HeightFollower, reported: f32, now_secs: f64
         }
         if dir != 0 {
             if f.direction != 0 && dir != f.direction {
-                f.flips.retain { t => now_secs - t <= 1.0 }
+                f.flips.retain { t => t <= now_secs && now_secs - t <= 1.0 }
                 f.flips.push(now_secs)
                 if f.flips.len() >= 4 {
                     let lock = std.f32.max(prev, clamped)

@@ -1,0 +1,14 @@
+/// `config_core`: pure provider specs, models.dev catalog, JSON helpers and bundled snapshots.
+///
+/// No filesystem, clock, network or SQLite capabilities, so pure packages like `inference` and
+/// provider wire codecs can depend on it without pulling in `.Fs` or `.Stdio`.
+Package {
+    name: "config_core"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "protocol" }
+        Dep { name: "wire" }
+    ]
+    test_caps: [.Clock, .Env, .Fs]
+}

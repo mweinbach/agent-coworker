@@ -279,6 +279,17 @@ pub impl std.Show for SavedBedrockConnection {
     }
 }
 
+pub fn SavedBedrockConnection.wipe(mut conn: SavedBedrockConnection) {
+    conn.is_api_key_mode = false
+    conn.method_id = .None
+    let prev_key = std.mem.replace(mut conn.api_key, .None)
+    if prev_key is .Some(rk) {
+        let owned = move rk
+        wipe_redacted(mut owned)
+    }
+    wipe_str_map(mut conn.values)
+}
+
 /// True when an HTTP header name carries credentials or session material.
 pub fn is_sensitive_header_name(name: str) -> bool {
     std.text.eq_ignore_ascii_case(name, "authorization")
@@ -359,7 +370,7 @@ pub impl std.Show for HttpRequest {
         s.push("HttpRequest { method: ")
         s.push(r.method)
         s.push(", url: ")
-        s.push(r.url)
+        s.push(redact_url(r.url))
         s.push(", headers: [")
         for i in 0..r.headers.len() {
             if i > 0 { s.push(", ") }
@@ -381,6 +392,14 @@ pub fn HttpRequest.empty() -> HttpRequest {
     }
 }
 
+pub fn HttpRequest.wipe(mut r: HttpRequest) {
+    r.method = ""
+    wipe_str(mut r.url)
+    wipe_headers(mut r.headers)
+    wipe_bytes(mut r.body)
+    r.body_sensitive = false
+}
+
 /// HTTP response fed back into [[ResolveSession]].
 pub struct HttpResponse {
     pub status: u16,
@@ -396,6 +415,12 @@ pub impl std.Show for HttpResponse {
         std.text.push_u64(mut s, r.body.len())
         s.push(" }")
     }
+}
+
+pub fn HttpResponse.wipe(mut r: HttpResponse) {
+    r.status = 0
+    wipe_headers(mut r.headers)
+    wipe_bytes(mut r.body)
 }
 
 /// Subprocess execution request for `credential_process`.
@@ -418,6 +443,10 @@ pub fn ProcessRequest.empty() -> ProcessRequest {
     ProcessRequest { command: "" }
 }
 
+pub fn ProcessRequest.wipe(mut p: ProcessRequest) {
+    wipe_str(mut p.command)
+}
+
 /// Subprocess output fed back into [[ResolveSession]].
 pub struct ProcessOutput {
     pub exit_code: i32,
@@ -435,12 +464,19 @@ pub impl std.Show for ProcessOutput {
     }
 }
 
+pub fn ProcessOutput.wipe(mut o: ProcessOutput) {
+    o.exit_code = 0
+    wipe_str(mut o.stdout)
+    wipe_str(mut o.stderr)
+}
+
 /// Request to read a UTF-8 file (e.g. web identity token, container auth token,
 /// or `~/.aws/sso/cache/<sha1>.json`) when absent from the caller's snapshot.
 @derive(Eq, Show)
 pub struct FileReadRequest {
     pub path: str,
     pub sensitive: bool = true,
+    pub max_bytes: u64 = 1_048_576,
 }
 
 pub fn FileReadRequest.empty() -> FileReadRequest {
@@ -470,6 +506,11 @@ pub fn FileWriteRequest.empty() -> FileWriteRequest {
     }
 }
 
+pub fn FileWriteRequest.wipe(mut w: FileWriteRequest) {
+    w.path = ""
+    wipe_redacted(mut w.content)
+}
+
 // ---------------------------------------------------------------------------
 // Internal secret, string, and hashing helpers
 // ---------------------------------------------------------------------------
@@ -479,25 +520,140 @@ priv fn clone_redacted(r: std.Redacted<str>) -> std.Redacted<str> {
     std.Redacted.new(raw.to_owned())
 }
 
-priv fn wipe_redacted(mut r: std.Redacted<str>) {
+priv fn wipe_str(mut s: str) {
+    if !s.is_empty() {
+        let owned = std.mem.replace(mut s, "")
+        std.text.zeroize(mut owned)
+    }
+}
+
+priv fn wipe_opt_str(mut opt: Option<str>) {
+    let prev = std.mem.replace(mut opt, .None)
+    if prev is .Some(v) {
+        let owned = move v
+        std.text.zeroize(mut owned)
+    }
+}
+
+priv fn wipe_str_map(mut m: Map<str, str>) {
+    for i in 0..m.len() {
+        m.with_value_mut(i) { mut v => wipe_str(mut v) }
+    }
+    m.clear()
+}
+
+priv fn wipe_json_value(mut root: std.json.Value) {
+    let work: Vec<std.json.Value> = [std.mem.replace(mut root, .Null)]
+    while !work.is_empty() {
+        let .Ok(cur) = try work.pop() else { break }
+        match cur {
+            .Str { value } => {
+                let s = move value
+                std.text.zeroize(mut s)
+            }
+            .List { items } => {
+                let b = move items
+                while b.len() > 0 {
+                    work.push(b.pop())
+                }
+            }
+            .Object { keys, values } => {
+                let kb = move keys
+                let vb = move values
+                while kb.len() > 0 {
+                    let k = kb.pop()
+                    std.text.zeroize(mut k)
+                }
+                while vb.len() > 0 {
+                    work.push(vb.pop())
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn wipe_redacted(mut r: std.Redacted<str>) {
     let raw = std.mem.replace(mut r, std.Redacted.new("")).into_inner()
     std.text.zeroize(mut raw)
 }
 
-priv fn wipe_bytes(mut b: Vec<u8>) {
+pub fn wipe_bytes(mut b: Vec<u8>) {
     if !b.is_empty() {
         std.Vec.zeroize(mut b)
     }
+    b = []
 }
 
-priv fn wipe_headers(mut hs: Vec<HttpHeader>) {
+pub fn wipe_headers(mut hs: Vec<HttpHeader>) {
     for i in 0..hs.len() {
         if hs[i].sensitive || is_sensitive_header_name(hs[i].name) {
-            let v = std.mem.replace(mut hs[i].value, "")
-            std.text.zeroize(mut v)
+            wipe_str(mut hs[i].value)
         }
     }
     hs = []
+}
+
+priv fn rfind_byte_in(s: str, from: u64, to: u64, needle: u8) -> u64 {
+    let i = to
+    while i > from {
+        i -= 1
+        if s.byte(i) == needle { return i }
+    }
+    to
+}
+
+priv fn redact_url(raw: str) -> str {
+    let n = raw.len()
+    if n == 0 { return "" }
+    let frag_pos = std.text.find_byte_in(raw, 0, n, '#')
+    let rest_start: u64 = match (try raw.find("://")) {
+        .Ok(pos) if pos < frag_pos => pos + 3
+        _ => {
+            let q_pos = std.text.find_byte_in(raw, 0, frag_pos, '?')
+            let slash_pos = std.text.find_byte_in(raw, 0, q_pos, '/')
+            let at_pos = rfind_byte_in(raw, 0, slash_pos, '@')
+            let host_start = if at_pos < slash_pos { at_pos + 1 } else { 0 }
+            let out = std.text.Builder.with_capacity(n)
+            if at_pos < slash_pos { out.push_str("<redacted>@") }
+            out.push_str(raw[host_start..q_pos])
+            if q_pos < frag_pos { out.push_str("?<redacted>") }
+            if frag_pos < n { out.push_str("#<redacted>") }
+            return out.finish()
+        }
+    }
+    let auth_end = rest_start
+    while auth_end < frag_pos && raw.byte(auth_end) != '/' && raw.byte(auth_end) != '?' {
+        auth_end += 1
+    }
+    let at_pos = rfind_byte_in(raw, rest_start, auth_end, '@')
+    let host_start = if at_pos < auth_end { at_pos + 1 } else { rest_start }
+    let q_pos = std.text.find_byte_in(raw, auth_end, frag_pos, '?')
+    let out = std.text.Builder.with_capacity(n)
+    out.push_str(raw[0..rest_start])
+    if at_pos < auth_end {
+        out.push_str("<redacted>@")
+    }
+    out.push_str(raw[host_start..q_pos])
+    if q_pos < frag_pos {
+        out.push_str("?<redacted>")
+    }
+    if frag_pos < n {
+        out.push_str("#<redacted>")
+    }
+    out.finish()
+}
+
+priv fn sat_add_i64(a: i64, b: i64) -> i64 {
+    std.i64.saturating_add(a, b)
+}
+
+priv fn sat_sub_i64(a: i64, b: i64) -> i64 {
+    std.i64.saturating_sub(a, b)
+}
+
+priv fn sat_mul_i64(a: i64, b: i64) -> i64 {
+    std.i64.saturating_mul(a, b)
 }
 
 priv fn sha256_hex_bytes(data: [u8]) -> str {

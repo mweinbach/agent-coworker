@@ -1,0 +1,22 @@
+/// `windows_check`: umbrella entry referencing every first-party Blood package so the Linux CI
+/// `blood build windows_check.main --emit ir --target x86_64-pc-windows-msvc` step checks all of
+/// them (not just `protocol_schema`).
+Package {
+    name: "windows_check"
+    src: "src"
+    entry: "windows_check.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "wire" }
+        Dep { name: "protocol" }
+        Dep { name: "protocol_schema", caps: [.Env, .Fs, .Stdio] }
+        Dep { name: "js_compile" }
+        Dep { name: "js_vm", caps: [.Clock, .Fs] }
+        Dep { name: "visualization" }
+        Dep { name: "aws_auth" }
+        Dep { name: "config_core" }
+        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "storage", caps: [.Clock, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "inference", caps: [.Clock, .Random] }
+    ]
+}

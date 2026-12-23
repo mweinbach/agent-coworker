@@ -40,7 +40,7 @@ pub fn RequestPolicy.from_options(provider: protocol.ProviderId, options: Map<st
 
 priv fn section(options: Map<str, std.json.Value>, name: str) -> Option<Map<str, std.json.Value>> {
     let .Some(v) = options.get_cloned(name) else { return .None }
-    config.object_of(v)
+    config_core.object_of(v)
 }
 
 priv fn in_range(options: Map<str, std.json.Value>, name: str, least: u64, most: u64) -> Option<u64> fails { BadPolicy } {
@@ -61,9 +61,18 @@ pub struct Gate {
     priv open: bool = false,
 }
 
+priv const MAX_HELD_EVENTS: u64 = 1_024
+priv const MAX_SLEEP_MS: u64 = 1_000_000_000
+
 pub fn Gate.send(mut g: Gate, event: StreamEvent) needs { StreamOutput } {
-    if !g.open && !event.is_visible() {
-        g.held.push(event.clone())
+    if g.open {
+        StreamOutput.send(event)
+        return
+    }
+    if !event.is_visible() {
+        // Bound buffered invisible events (e.g. repeated whitespace deltas) so a stuck stream
+        // cannot grow memory without limit while keeping the gate closed for retry safety.
+        if g.held.len() < MAX_HELD_EVENTS { g.held.push(event.clone()) }
         return
     }
     g.release()
@@ -87,14 +96,22 @@ pub fn run_step<T: std.Portable>(
     // This is `with_timeout`, which Blood 0.0.19 can't compile where the result's type is generic. The step
     // comes first, because without a free thread a fork runs to its end right here.
     scope {
-        let both = std.tasks.scope_token()
-        let step = fork { try_until(both, policy, attempt)? }
-        let alarm = fork { rings(both, ms) }
-        let done = step.join()
-        let late = alarm.join_ok()
-        match done {
-            .Ok(value) => value
-            .Err(e) => fail if late { CallError.timed_out("Model step exceeded ${ms}ms budget.") } else { e }
+        let outer = std.tasks.scope_token()
+        scope {
+            let both = std.tasks.scope_token()
+            let step = fork { try_until(both, policy, attempt)? }
+            let alarm = fork { rings(both, ms) }
+            let done = step.join()
+            let late = alarm.join_ok()
+            match done {
+                .Ok(value) => value
+                .Err(e) => {
+                    if outer.is_cancelled() { fail CallError.aborted() }
+                    // Never overwrite a non-retryable refusal (e.g. 401) if the alarm won a simultaneous race.
+                    if late && !(e.kind is .Refused) { fail CallError.timed_out("Model step exceeded ${ms}ms budget.") }
+                    fail e
+                }
+            }
         }
     }
 }
@@ -107,16 +124,22 @@ priv fn try_until<T: std.Portable>(
     try_until_done(policy, attempt)?
 }
 
-/// Cancels `both` after `ms`. False if that happened before.
+/// Cancels `both` after `ms`. True only if this alarm actually fired before `both` was cancelled.
 priv fn rings(both: std.tasks.CancelToken, ms: u64) -> bool needs { std.tasks.Tasks } {
-    let slept = try std.tasks.sleep(std.time.millis(ms.to_i64()))
-    if slept.is_ok() { both.cancel() }
-    slept.is_ok()
+    let clamped = std.num.min(ms, MAX_SLEEP_MS)
+    let slept = try std.tasks.sleep(std.time.millis(clamped.to_i64()))
+    if slept.is_ok() && !both.is_cancelled() {
+        both.cancel()
+        true
+    } else {
+        false
+    }
 }
 
 priv fn try_until_done<T: std.Portable>(
     policy: RequestPolicy, attempt: (u64, mut Gate) -> Result<T, CallError>,
 ) -> T needs { StreamOutput, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { CallError } {
+    if policy.max_attempts == 0 { fail CallError { message: "No model attempts allowed (max_attempts is 0)." } }
     loop (n: u64 = 1) {
         if is_cancelled() { fail CallError.aborted() }
         let gate = Gate {}
@@ -129,17 +152,16 @@ priv fn try_until_done<T: std.Portable>(
                 if is_cancelled() { fail CallError.aborted() }
                 if gate.open || n >= policy.max_attempts || !e.can_retry() { fail e }
                 let wait = retry_delay_ms(policy, n, asked_delay_ms(e, policy.max_retry_delay_ms)?, random_unit())
-                std.tasks.sleep(std.time.millis(wait.to_i64())) catch { std.tasks.Cancelled { .. } => fail CallError.aborted() }
+                std.tasks.sleep(std.time.millis(std.num.min(wait, MAX_SLEEP_MS).to_i64())) catch { std.tasks.Cancelled { .. } => fail CallError.aborted() }
             }
         }
         continue(n + 1)
     }
 }
 
-/// Whether the scope this runs in was cancelled, which a sleep of no time tells.
+/// Whether the scope this runs in was cancelled.
 priv fn is_cancelled() -> bool needs { std.tasks.Tasks } {
-    let slept = try std.tasks.sleep(std.time.millis(0))
-    slept.is_err()
+    scope { std.tasks.scope_token().is_cancelled() }
 }
 
 /// How long the provider asked us to wait, from `retry-after-ms` or `retry-after`, which has seconds or a
@@ -159,8 +181,8 @@ priv fn asked_ms(headers: Map<str, str>) -> Option<u64> needs { std.sys.Clock } 
     let after = (headers.get_cloned("retry-after") ?? "").trim()
     if amount(after) is .Some(seconds) { return .Some(whole_ms(seconds * 1_000.0)) }
     let .Some(at) = http_date(after) else { return .None }
-    let left = at.ns / 1_000_000 - std.sys.Clock.wall().ns / 1_000_000
-    .Some(std.num.max(left, 0).to_u64())
+    let left = at.ns.div_floor(1_000_000) - std.sys.Clock.wall().ns.div_floor(1_000_000)
+    .Some(std.num.min(std.num.max(left, 0).to_u64(), MAX_SLEEP_MS))
 }
 
 priv fn amount(text: str) -> Option<f64> {
@@ -178,10 +200,13 @@ priv fn whole_ms(ms: f64) -> u64 {
 
 const MONTHS: [str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
 
-/// A date as HTTP writes it: `Wed, 21 Oct 2026 07:28:00 GMT`.
+const WEEKDAYS: [str; 7] = ["mon,", "tue,", "wed,", "thu,", "fri,", "sat,", "sun,"]
+
+/// A date as HTTP writes it: `Wed, 21 Oct 2026 07:28:00 GMT` (also accepts `UTC` and `+0000`).
 priv fn http_date(text: str) -> Option<std.time.Timestamp> {
     let words = std.text.split_whitespace(text)
     if words.len() != 6 || words[1].len() != 2 || !(words[5] is "GMT" | "UTC" | "+0000") { return .None }
+    if !config_core.one_of(std.text.ascii_lower_str(words[0]), WEEKDAYS) { return .None }
     let month = ""
     for i in 0..12 { if MONTHS[i] == std.text.ascii_lower_str(words[2]) { month = if i < 9 { "0${i + 1}" } else { "${i + 1}" } } }
     let at = try std.time.parse_rfc3339("${words[3]}-${month}-${words[1]}T${words[4]}Z")

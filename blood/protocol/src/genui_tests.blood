@@ -440,4 +440,16 @@ test "constants, snapshot helpers, validation bounds, and decode guards match co
         wire.Invalid { expected, .. } => expected
     }
     assert depth_err.contains("128 levels")
+
+    // Hand-built deeply nested UiNode caps encoding at MAX_ENCODE_DEPTH (depths 0..=128) with balanced JSON.
+    let deep_node = UiNode.Text { text: "leaf" }
+    for _ in 0..200 {
+        deep_node = UiNode.Fragment { children: [deep_node] }
+    }
+    let encoded_deep = wire.encode<UiNode>(deep_node)
+    assert !encoded_deep.contains("leaf")
+    assert encoded_deep.count(r#""kind":"fragment""#) == MAX_ENCODE_DEPTH + 1
+    assert encoded_deep.count("{") == encoded_deep.count("}")
+    assert encoded_deep.count("[") == encoded_deep.count("]")
+    assert encoded_deep.ends_with(std.text.repeat("]}", MAX_ENCODE_DEPTH + 1))
 }

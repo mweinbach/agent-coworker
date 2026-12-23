@@ -1,7 +1,24 @@
 namespace protocol_schema
 
+const EMPTY_SCHEMA: str = r#"{"properties":{"requests":{"properties":{}},"results":{"properties":{}},"notifications":{"properties":{}},"serverRequests":{"properties":{}}}}"#
+
 test "a second run changes nothing" {
-    let first = updated("{}")?
+    let first = updated(EMPTY_SCHEMA)?
     assert first.ends_with("}\n")
     assert updated(first)? == first
+}
+
+test "updated refuses an existing file missing section properties" {
+    let empty_err = try { let _ = updated("{}")?; "" } catch {
+        InvalidSchema { reason } => reason
+        std.json.Bad { .. } => "bad json"
+    }
+    assert empty_err.contains("properties")
+
+    let missing_section = r#"{"properties":{"requests":{"properties":{}},"results":{"properties":{}},"notifications":{},"serverRequests":{"properties":{}}}}"#
+    let sec_err = try { let _ = updated(missing_section)?; "" } catch {
+        InvalidSchema { reason } => reason
+        std.json.Bad { .. } => "bad json"
+    }
+    assert sec_err.contains("properties.notifications.properties")
 }

@@ -101,7 +101,6 @@ priv fn parse_ini_into(
 ) {
     let kind = SectionKind.None
     let current = ""
-    let in_sub_property = false
     let lines = std.text.lines(raw)
 
     for i in 0..lines.len() {
@@ -119,7 +118,6 @@ priv fn parse_ini_into(
         }
         let indented = clean.byte(0) == ' ' || clean.byte(0) == '\t'
         if trimmed.byte(0) == '[' && trimmed.byte(trimmed.len() - 1) == ']' {
-            in_sub_property = false
             let header: view str = trimmed[1..trimmed.len() - 1].trim_view()
             if header.is_empty() {
                 kind = .Ignored
@@ -148,14 +146,10 @@ priv fn parse_ini_into(
             }
             continue
         }
-        if indented && in_sub_property {
-            continue
-        }
         if indented {
-            // Indented line outside a nested block is ignored (matches AWS INI sub-properties).
+            // Indented lines (nested sub-properties) are ignored.
             continue
         }
-        in_sub_property = false
         let eq = std.text.find_byte_in(trimmed, 0, trimmed.len(), '=')
         if eq >= trimmed.len() { continue }
         let k_raw: view str = trimmed[0..eq].trim_view()
@@ -164,7 +158,6 @@ priv fn parse_ini_into(
         let key = std.text.ascii_lower_str(k_owned)
         if key.is_empty() { continue }
         if v_raw.is_empty() {
-            in_sub_property = true
             continue
         }
         let v_owned = v_raw.to_owned()
@@ -199,6 +192,17 @@ pub fn AwsProfileSet.empty() -> AwsProfileSet {
         profiles: Map.new(),
         sso_sessions: Map.new(),
     }
+}
+
+pub fn AwsProfileSet.wipe(mut ps: AwsProfileSet) {
+    for i in 0..ps.profiles.len() {
+        ps.profiles.with_value_mut(i) { mut inner => wipe_str_map(mut inner) }
+    }
+    ps.profiles.clear()
+    for i in 0..ps.sso_sessions.len() {
+        ps.sso_sessions.with_value_mut(i) { mut inner => wipe_str_map(mut inner) }
+    }
+    ps.sso_sessions.clear()
 }
 
 pub fn AwsProfileSet.has_profile(ps: AwsProfileSet, name: str) -> bool {
@@ -247,6 +251,7 @@ pub fn AwsProfileSet.profile_meta(ps: AwsProfileSet, name: str) -> ProfileMeta {
     let has_proc = profile_has(ps, name, "credential_process")
     let is_sso = profile_has(ps, name, "sso_session")
         || profile_has(ps, name, "sso_start_url")
+        || profile_has(ps, name, "sso_region")
         || profile_has(ps, name, "sso_account_id")
         || profile_has(ps, name, "sso_role_name")
     let has_delegated = is_sso
@@ -335,6 +340,11 @@ pub fn ProfilePlan.empty() -> ProfilePlan {
     }
 }
 
+pub fn ProfilePlan.wipe(mut p: ProfilePlan) {
+    p.static_creds.wipe()
+    wipe_str(mut p.process_command)
+}
+
 priv fn parse_named_source(raw: str) -> NamedCredentialSource fails { AuthError } {
     if raw == "Environment" { .Environment }
     else if raw == "EcsContainer" { .EcsContainer }
@@ -346,7 +356,10 @@ priv fn try_static_creds(ps: AwsProfileSet, name: str) -> Option<Credentials> {
     let .Some(ak) = ps.profile_field(name, "aws_access_key_id") else { return .None }
     let .Some(sk) = ps.profile_field(name, "aws_secret_access_key") else { return .None }
     let st = ps.profile_field(name, "aws_session_token")
-    .Some(Credentials.from_parts(ak, sk, st, .None))
+    let creds = Credentials.from_parts(ak, sk, st, .None)
+    wipe_str(mut sk)
+    wipe_opt_str(mut st)
+    .Some(move creds)
 }
 
 priv fn plan_base_provider(ps: AwsProfileSet, name: str) -> ProfilePlan fails { AuthError } {
@@ -568,6 +581,7 @@ pub fn parse_credential_process_output(output: ProcessOutput) -> Credentials fai
     let val = try { std.json.Value.parse(output.stdout)? } catch {
         std.json.Bad { .. } => fail auth_err("returned invalid JSON")
     }
+    defer { wipe_json_value(mut val) }
     if !val.is_object() {
         fail auth_err("expected a JSON object")
     }
@@ -588,7 +602,9 @@ pub fn parse_credential_process_output(output: ProcessOutput) -> Credentials fai
     let .Some(sk) = json_trimmed_str(val, "SecretAccessKey") else {
         fail auth_err("response is missing `SecretAccessKey`")
     }
+    defer { wipe_str(mut sk) }
     let st = json_trimmed_str(val, "SessionToken")
+    defer { wipe_opt_str(mut st) }
     let exp_ms: Option<i64> = if json_trimmed_str(val, "Expiration") is .Some(raw_exp) {
         let ms = try { parse_rfc3339_ms(raw_exp)? } catch {
             AuthError { message } => fail auth_err("response returned invalid `Expiration`: ${message}")
@@ -602,7 +618,7 @@ pub fn parse_credential_process_output(output: ProcessOutput) -> Credentials fai
 
 priv fn json_trimmed_str(obj: std.json.Value, key: str) -> Option<str> {
     let .Some(v) = obj.get_view(key) else { return .None }
-    let .Some(s) = v.as_str() else { return .None }
+    let .Some(s) = v.as_str_view() else { return .None }
     let t: view str = s.trim_view()
     if t.is_empty() { .None } else { .Some(t.to_owned()) }
 }

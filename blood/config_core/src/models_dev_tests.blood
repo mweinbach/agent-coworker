@@ -1,4 +1,7 @@
-namespace config
+namespace config_core
+
+priv fn env_of(vars: Vec<(str, str)>) -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from(vars)? }
+priv fn invalid(expected: str) -> wire.Invalid { wire.Invalid { expected: expected.clone() } }
 
 /// A snapshot with one provider and one model.
 fn one_model_catalog(provider: str, model: str) -> ModelsDevSnapshot fails { wire.Invalid, std.json.Bad } {
@@ -174,35 +177,3 @@ test "the download can be switched off and is repeated after a day" {
     assert !s.is_fresh(at)
 }
 
-test "the cache is private, and links and broken files count as none" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("models-dev")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let specs = ProviderSpecs.bundled()?
-        let bundled = ModelsDevSnapshot.bundled()?
-        let paths = CoworkPaths.of_home(tmp.path())
-        let path = models_dev_cache_path(paths)
-        assert path.ends_with(".cowork/cache/models-dev.json")
-        assert read_models_dev_cache(paths) is .None
-        assert ModelsDevSnapshot.load(paths, specs)?.fetched_at == bundled.fetched_at
-
-        let newer = bundled.clone()
-        newer.fetched_at = .Some("2099-01-01T00:00:00Z")
-        write_models_dev_cache(paths, newer)?
-        assert std.sys.Fs.lstat(path)?.mode & 0o777 == 0o600
-        let text = std.sys.Fs.read_text(path)?
-        assert !text.contains("null") && text.contains("\"tool_call\":true") && text.contains("\"fetchedAt\":\"2099")
-        assert read_models_dev_cache(paths) is .Some(back) && snapshot_json(back) == text
-        assert ModelsDevSnapshot.load(paths, specs)?.fetched_at == newer.fetched_at
-
-        // An old or partial download doesn't hide the built-in catalog.
-        for bad in [r#"{"fetchedAt":"2099-01-01T00:00:00Z","providers":{}}"#, "{", snapshot_json(bundled)] {
-            write_text_atomic(path, bad, .None)?
-            assert ModelsDevSnapshot.load(paths, specs)?.fetched_at == bundled.fetched_at
-        }
-        write_text_atomic(tmp.join("outside.json")?, text, .None)?
-        std.sys.Fs.remove(path)?
-        std.sys.Fs.symlink(tmp.join("outside.json")?, path)?
-        assert read_models_dev_cache(paths) is .None
-    }
-}

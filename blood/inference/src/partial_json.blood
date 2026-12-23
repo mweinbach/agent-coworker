@@ -6,7 +6,7 @@ const MAX_DEPTH: u64 = 128
 
 /// What is known so far of the object `text` begins. Anything but an object gives an empty one.
 pub fn partial_object(text: str) -> Map<str, std.json.Value> {
-    config.object_of(partial_json(text)) ?? Map.new()
+    config_core.object_of(partial_json(text)) ?? Map.new()
 }
 
 /// What is known so far of the value `text` begins, or `{}` if that is nothing.
@@ -71,7 +71,7 @@ priv fn Partial.object(mut r: Partial, depth: u64) -> std.json.Value {
         let .Some(v) = r.value(depth) else { break }
         out.insert(key, v)
     }
-    config.object_value(out)
+    config_core.object_value(out)
 }
 
 priv fn Partial.list(mut r: Partial, depth: u64) -> std.json.Value {
@@ -184,10 +184,14 @@ priv fn Partial.second_half(r: Partial) -> Hex4 {
     }
 }
 
-/// `v` if what is left begins like `whole`.
+/// `v` if what is left begins like `whole` and isn't immediately continued by an identifier char.
 priv fn Partial.word(mut r: Partial, whole: str, v: std.json.Value) -> Option<std.json.Value> {
     let there = std.num.min(whole.len(), r.text.len() - r.at)
     for i in 0..there { if r.text.byte(r.at + i) != whole.byte(i) { return .None } }
+    if there == whole.len() && r.at + there < r.text.len() {
+        let next = r.text.byte(r.at + there)
+        if is_digit(next) || ('a' <= next && next <= 'z') || ('A' <= next && next <= 'Z') || next == '_' { return .None }
+    }
     r.at += there
     .Some(v.clone())
 }
@@ -199,9 +203,9 @@ priv fn Partial.number(mut r: Partial) -> Option<std.json.Value> {
     while end > from && !is_digit(r.text.byte(end - 1)) { end -= 1 }
     let parsed = try std.json.Value.parse(r.text[from..end])
     if parsed.ok() is .Some(v) { return .Some(v) }
-    // Models also write numbers JSON doesn't allow, such as `01`.
+    // Models also write numbers JSON doesn't allow, such as `01`. Reject non-finite overflows (`1e999`).
     let loose = try std.num.parse_f64(r.text[from..end])
-    loose.ok().map() { move n => std.json.Value.from_f64(n) }
+    if loose is .Ok(n) && std.f64.is_finite(n) { .Some(std.json.Value.from_f64(n)) } else { .None }
 }
 
 priv fn is_digit(c: u8) -> bool { '0' <= c && c <= '9' }

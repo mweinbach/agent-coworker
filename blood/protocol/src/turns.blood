@@ -125,8 +125,12 @@ priv fn OpenTurn.message_delta(mut t: OpenTurn, source: str, delta: str) {
 
 priv fn OpenTurn.reasoning_delta(mut t: OpenTurn, source: str, mode: TurnItemReasoningMode, delta: str) {
     let at = t.source(source)
-    if t.sources[at].started_at is .Some(then) {
-        if t.breaks > then {
+    if t.sources[at].started_at is .Some(then) && t.breaks > then {
+        let prev_is_reasoning = match t.find(t.sources[at].now) {
+            .Some(i) => is_reasoning(t.items[i].item)
+            .None => false
+        }
+        if prev_is_reasoning {
             t.sources[at].split = true
             t.begin(at)
         }
@@ -134,6 +138,7 @@ priv fn OpenTurn.reasoning_delta(mut t: OpenTurn, source: str, mode: TurnItemRea
     let id = t.sources[at].now.clone()
     let item = TurnItem.Reasoning { id: id.clone(), mode, text: "" }
     if t.find(id) is .Some(i) {
+        if !is_reasoning(t.items[i].item) { return }
         t.items[i].item = item
         t.items[i].text.push(delta)
     } else {
@@ -198,11 +203,13 @@ priv fn worth_showing(items: Vec<OpenItem>) -> Vec<TurnItem> {
     for x in items {
         match x.item {
             TurnItem.Reasoning { .. } => {
+                let trimmed = std.text.trim_view(x.text)
+                if trimmed.is_empty() { continue }
                 let text = one_space(x.text)
-                if text == "" || thoughts.contains(x.text.trim()) || text == all_thoughts { continue }
+                if text == "" || thoughts.contains(trimmed) || text == all_thoughts { continue }
                 if all_thoughts != "" { all_thoughts.push(" ") }
                 all_thoughts.push(text)
-                thoughts.push(x.text.trim())
+                thoughts.push(trimmed.to_owned())
             }
             TurnItem.AgentMessage { .. } => {
                 let text = no_space(x.text)

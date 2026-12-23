@@ -56,7 +56,7 @@ pub struct CostTracker {
 }
 
 pub fn CostTracker.new(session_id: str, budget: Budget) -> CostTracker needs { std.sys.Clock } {
-    let now = config.now_iso()
+    let now = now_iso()
     CostTracker { usage: protocol.SessionUsage {
         session_id: session_id.clone(),
         total_turns: 0,
@@ -129,7 +129,7 @@ pub fn CostTracker.is_over(t: CostTracker) -> bool { t.usage.budget_status.stop_
 pub fn CostTracker.record(
     mut t: CostTracker, step: Step, price_of: |str| -> Option<protocol.ModelPricing>,
 ) -> Vec<BudgetAlert> needs { std.sys.Clock } {
-    let now = config.now_iso()
+    let now = now_iso()
     for share in shares_of(step, price_of) {
         let price = price_of(share.model)
         t.add(step, share, price, now)
@@ -145,7 +145,7 @@ pub fn CostTracker.record_other(mut t: CostTracker, usd: f64) -> Vec<BudgetAlert
     if !is_amount(usd) { fail BadBudget { message: "Unattributed cost must be a finite non-negative number." } }
     if usd == 0.0 { return [] }
     t.add_cost(.Some(protocol.CostBreakdown { other_cost_usd: usd }))
-    t.usage.updated_at = config.now_iso()
+    t.usage.updated_at = now_iso()
     t.check_budget()
 }
 
@@ -157,7 +157,7 @@ pub fn CostTracker.set_budget(mut t: CostTracker, budget: Budget) needs { std.sy
         fail BadBudget { message: "Warning threshold must be less than the hard-stop threshold." }
     }
     t.usage.budget_status = status_of(budget, t.usage.estimated_total_cost_usd)
-    t.usage.updated_at = config.now_iso()
+    t.usage.updated_at = now_iso()
 }
 
 /// Changes the limits that `change` mentions. A `null` there removes one.

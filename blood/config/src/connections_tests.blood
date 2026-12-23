@@ -195,3 +195,39 @@ test "stores: a link or an oversized file fails and stays as it is" {
         }
     }
 }
+
+test "connections: no-op edits leave the file untouched" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-conn-noop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = CoworkPaths.of_home(canonicalize(tmp.path()))
+        let _ = remove_connection(paths, .Openai)?
+        assert !std.sys.Fs.exists(paths.connections_file)?
+        let saved = save_connection(paths, anthropic_connection())?
+        let before_text = std.sys.Fs.read_text(paths.connections_file)?
+        let after = remove_connection(paths, .Google)?
+        assert after.updated_at == saved.updated_at
+        assert std.sys.Fs.read_text(paths.connections_file)? == before_text
+        let again = save_connection(paths, anthropic_connection())?
+        assert again.updated_at == saved.updated_at
+        assert std.sys.Fs.read_text(paths.connections_file)? == before_text
+    }
+}
+
+test "custom models and preferences preserve unknown providers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-unknown-prov")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = CoworkPaths.of_home(canonicalize(tmp.path()))
+        let cm_path = join(paths.config, "custom-models.json")
+        write_text_atomic(cm_path, r#"{"version":1,"updatedAt":"2026-01-01T00:00:00Z","providers":{"future-ai":[{"id":"m1","updatedAt":"2026-01-01T00:00:00Z"}]}}"#, .Some(PRIVATE_FILE_MODE))?
+        let _ = add_custom_model(paths, .Openai, "my-model")?
+        assert std.sys.Fs.read_text(cm_path)?.contains("\"future-ai\"")
+
+        let mp_path = join(paths.root, "config/model-preferences.json")
+        write_text_atomic(mp_path, r#"{"version":1,"updatedAt":"2026-01-01T00:00:00Z","providers":{"future-ai":[{"id":"m1","enabled":false,"updatedAt":"2026-01-01T00:00:00Z"}],"openai":[{"id":"gpt-5.4","enabled":true,"updatedAt":"2026-01-01T00:00:00Z"}]}}"#, .Some(PRIVATE_FILE_MODE))?
+        set_models_enabled(paths, .Anthropic, [protocol.ModelToggle { id: "claude-sonnet-4-6", enabled: false }])?
+        let mp_text = std.sys.Fs.read_text(mp_path)?
+        assert mp_text.contains("\"future-ai\"") && mp_text.contains("\"gpt-5.4\"")
+    }
+}

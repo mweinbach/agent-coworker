@@ -1,0 +1,9 @@
+namespace config
+
+test "a stored sandbox policy needs only its mode" {
+    assert wire.parse<Sandbox>("{\"mode\":\"read-only\"}")? == Sandbox { mode: .ReadOnly }
+    assert wire.parse<Sandbox>("{\"mode\":\"workspace-write\",\"network\":false}")? == Sandbox { network: false }
+    let none: Option<Sandbox> = try wire.parse<Sandbox>("{\"network\":false}")
+    assert none is .None
+    assert wire.encode<Sandbox>(Sandbox {}) == "{\"mode\":\"workspace-write\",\"network\":true,\"requireBackend\":false}"
+}

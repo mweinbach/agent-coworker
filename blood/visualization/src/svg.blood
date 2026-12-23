@@ -9,8 +9,6 @@ namespace visualization
 pub const VISUALIZATION_MAX_SIDE: u32 = 1600
 /// Maximum allowed total pixel count (`width * height`) of a sanitized SVG canvas.
 pub const VISUALIZATION_MAX_PIXELS: u32 = 1_200_000
-/// Maximum allowed encoded PNG size in bytes (700 KiB).
-pub const VISUALIZATION_MAX_PNG_BYTES: u64 = 716_800
 /// Canonical default SVG XML namespace URI.
 pub const SVG_NAMESPACE: str = "http://www.w3.org/2000/svg"
 /// Default bundled font family expected for sanitized SVG text rendering.
@@ -1296,12 +1294,16 @@ priv fn parse_svg_number(s: str) -> Option<f64> {
     .Some(res.value)
 }
 
-priv fn skip_comma_wsp(s: str, from: u64) -> u64 {
+priv fn skip_comma_wsp_strict(s: str, from: u64) -> Option<u64> {
     let i = skip_ascii_ws(s, from)
     if i < s.len() && s.byte(i) == ',' {
-        skip_ascii_ws(s, i + 1)
+        let after = skip_ascii_ws(s, i + 1)
+        if after >= s.len() {
+            return .None
+        }
+        .Some(after)
     } else {
-        i
+        .Some(i)
     }
 }
 
@@ -1313,7 +1315,10 @@ priv fn read_list_number(s: str, from: u64) -> Option<NumScan> {
     if !std.f64.is_finite(res.value) {
         return .None
     }
-    .Some(NumScan { value: res.value, next: skip_comma_wsp(s, res.next) })
+    let .Some(next) = skip_comma_wsp_strict(s, res.next) else {
+        return .None
+    }
+    .Some(NumScan { value: res.value, next })
 }
 
 priv fn read_path_flag(s: str, from: u64) -> Option<FlagScan> {
@@ -1325,7 +1330,10 @@ priv fn read_path_flag(s: str, from: u64) -> Option<FlagScan> {
     if b != '0' && b != '1' {
         return .None
     }
-    .Some(FlagScan { next: skip_comma_wsp(s, i + 1) })
+    let .Some(next) = skip_comma_wsp_strict(s, i + 1) else {
+        return .None
+    }
+    .Some(FlagScan { next })
 }
 
 // Reads up to `max_args` SVG numbers inside `(...)`, returning the count read
@@ -1975,6 +1983,8 @@ priv fn walk_paint_node(
             } else if style.opacity_lt_one {
                 charge_area(mut ctx, sbw, sbh, 1.0)?
             }
+        } else if !style.filter_id.is_empty() {
+            charge_filter_layer(mut ctx, style.filter_id, 0.0, 0.0, false, filters)?
         }
         return group_box
     }

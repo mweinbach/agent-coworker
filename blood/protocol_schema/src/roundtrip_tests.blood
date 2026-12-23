@@ -35,7 +35,37 @@ test "every message in ws_jsonrpc_schema.json round-trips through the Blood type
         assert totals.methods == expected
         assert totals.samples > totals.methods
         assert totals.defaults >= 1
+        assert totals.tasks_skipped == 56
     }
+}
+
+test "samples validates const, default, and enum against declared type" {
+    for bad in [
+        r#"{"type":"number","const":null}"#,
+        r#"{"type":"string","default":1}"#,
+        r#"{"type":"string","enum":["a",2]}"#,
+    ] {
+        let failures: Vec<str> = []
+        let _ = samples(std.json.Value.parse(bad)?, "root", mut failures)
+        assert failures.len() >= 1
+    }
+    let ok_failures: Vec<str> = []
+    let _ = samples(std.json.Value.parse(r#"{"type":"null","const":null}"#)?, "root", mut ok_failures)
+    assert ok_failures.is_empty()
+
+    // sample_arrays stops cleanly instead of looping forever when uniqueItems is unsatisfiable.
+    let unsat_failures: Vec<str> = []
+    let _ = samples(std.json.Value.parse(r#"{"type":"array","items":{"type":"boolean"},"minItems":5,"uniqueItems":true}"#)?, "arr", mut unsat_failures)
+    assert unsat_failures.len() >= 1
+}
+
+test "sample_string incorporates salt when minLength >= 2" {
+    let s = std.json.Value.parse(r#"{"type":"string","minLength":4}"#)?
+    let a = sample_string(s, 0).as_str() ?? ""
+    let b = sample_string(s, 1).as_str() ?? ""
+    let c = sample_string(s, 27).as_str() ?? ""
+    assert a.len() == 4 && b.len() == 4 && c.len() == 4
+    assert a != b && b != c && a != c
 }
 
 test "same_or_defaulted rejects dropped keys and unexpected added keys" {
@@ -93,8 +123,14 @@ priv fn check_section<T: wire.Methods>(
         let method = keys[i]
         let schema = values[i]
         if method.starts_with("task/") {
-            let skipped_ok = try { T.decode(method, std.json.object().finish())? is .None } catch { wire.Invalid { .. } => true }
-            if !skipped_ok {
+            let decoded = try { T.decode(method, std.json.object().finish())? } catch {
+                e => {
+                    record(mut failures, "$section.$method is a deprecated task method and failed decode instead of returning None (${e.message()})")
+                    totals.tasks_skipped += 1
+                    continue
+                }
+            }
+            if decoded is .Some(_) {
                 record(mut failures, "$section.$method is a deprecated task method and must not decode")
             }
             totals.tasks_skipped += 1
@@ -102,7 +138,7 @@ priv fn check_section<T: wire.Methods>(
         }
         let _ = seen.insert(method.clone())
         totals.methods += 1
-        let cases = samples(schema)
+        let cases = samples(schema, "$section.$method", mut failures)
         if cases.len() == 0 {
             record(mut failures, "$section.$method produced no samples")
             continue
@@ -144,20 +180,34 @@ priv fn check_section<T: wire.Methods>(
 }
 
 /// Generates a compact set of valid JSON samples covering every `anyOf` branch, every `enum` word,
-/// required-only objects, all-property objects, and each property's alternate variants.
-priv fn samples(schema: std.json.Value) -> Vec<std.json.Value> {
+/// required-only objects, all-property objects, and each property's alternate variants. Also
+/// records a failure if `const`, `default`, or any `enum` entry disagrees with the declared `type`.
+priv fn samples(schema: std.json.Value, path: str, mut failures: Vec<str>) -> Vec<std.json.Value> {
+    if schema.get_view("default") is .Some(d) {
+        if !matches_declared_type(d, schema) {
+            record(mut failures, "$path: default ${d.encode()} does not match declared type")
+        }
+    }
     if schema.get_view("const") is .Some(c) {
+        if !matches_declared_type(c, schema) {
+            record(mut failures, "$path: const ${c.encode()} does not match declared type")
+        }
         return [c.to_owned()]
     }
     if schema.get_view("enum") is .Some(std.json.Value.List { items }) {
         let out: Vec<std.json.Value> = []
-        for i in 0..items.len() { out.push(items[i].clone()) }
+        for i in 0..items.len() {
+            if !matches_declared_type(items[i], schema) {
+                record(mut failures, "$path: enum[$i] ${items[i].encode()} does not match declared type")
+            }
+            out.push(items[i].clone())
+        }
         return out
     }
     if schema.get_view("anyOf") is .Some(std.json.Value.List { items }) {
         let out: Vec<std.json.Value> = []
         for i in 0..items.len() {
-            let branch = samples(items[i])
+            let branch = samples(items[i], "$path.anyOf[$i]", mut failures)
             for j in 0..branch.len() { push_unique(mut out, branch[j]) }
         }
         return out
@@ -168,10 +218,38 @@ priv fn samples(schema: std.json.Value) -> Vec<std.json.Value> {
         "boolean" => [std.json.Value.Bool { value: false }, std.json.Value.Bool { value: true }]
         "integer" | "number" => [sample_number(schema, 0)]
         "string" => [sample_string(schema, 0)]
-        "array" => sample_arrays(schema)
-        "object" => sample_objects(schema)
+        "array" => sample_arrays(schema, path, mut failures)
+        "object" => sample_objects(schema, path, mut failures)
         _ => [std.json.Value.from_i64(1)]
     }
+}
+
+priv fn matches_declared_type(v: std.json.Value, schema: std.json.Value) -> bool {
+    let kind = schema_type(schema)
+    if kind != "" {
+        return match kind {
+            "null" => v.is_null()
+            "boolean" => v.is_bool()
+            "string" => v.is_str()
+            "number" => v.is_number()
+            "integer" => v.as_i64() is .Some(_) || v.as_u64() is .Some(_)
+                || (match v.as_f64() {
+                    .Some(f) => std.f64.is_finite(f) && f.to_i64().to_f64() == f
+                    .None => false
+                })
+            "array" => v.is_array()
+            "object" => v.is_object()
+            _ => false
+        }
+    }
+    if schema.get_view("anyOf") is .Some(std.json.Value.List { items }) {
+        if items.len() == 0 { return false }
+        for i in 0..items.len() {
+            if matches_declared_type(v, items[i]) { return true }
+        }
+        return false
+    }
+    true
 }
 
 /// One deterministic valid sample for `schema`, varying by `salt` so `uniqueItems` stays distinct.
@@ -246,12 +324,14 @@ priv fn sample_string(schema: std.json.Value, salt: u64) -> std.json.Value {
         return std.json.Value.Str { value: "" }
     }
     let need = if min_len > 0 { min_len } else { 1 }
-    if need == 1 {
-        let ch = ('a' + (salt % 26).to_u8())
-        return std.json.Value.Str { value: std.text.from_scalar(ch.to_u32()) }
+    let ch = 'a' + (salt % 26).to_u8()
+    let s = std.text.from_scalar(ch.to_u32())
+    let rem = salt / 26
+    for _ in 1..need {
+        let next = 'a' + (rem % 26).to_u8()
+        s.push(std.text.from_scalar(next.to_u32()))
+        rem = rem / 26
     }
-    let s = "a"
-    for _ in 1..need { s.push("a") }
     std.json.Value.Str { value: s }
 }
 
@@ -264,7 +344,7 @@ priv fn hex64(salt: u64) -> str {
     out
 }
 
-priv fn sample_arrays(schema: std.json.Value) -> Vec<std.json.Value> {
+priv fn sample_arrays(schema: std.json.Value, path: str, mut failures: Vec<str>) -> Vec<std.json.Value> {
     let min_items = get_u64(schema, "minItems") ?? 0
     let max_items = get_u64(schema, "maxItems")
     if max_items is .Some(0) { return [make_list([])] }
@@ -272,14 +352,19 @@ priv fn sample_arrays(schema: std.json.Value) -> Vec<std.json.Value> {
     if min_items == 0 { out.push(make_list([])) }
     let .Some(elem_schema) = schema.get_view("items") else { return out }
     let unique = get_bool(schema, "uniqueItems") ?? false
-    let elem_samples = samples(elem_schema)
+    let elem_samples = samples(elem_schema, "$path[]", mut failures)
+    let max_tries = min_items * 16 + 64
     for i in 0..elem_samples.len() {
         let items: Vec<std.json.Value> = [elem_samples[i].clone()]
         let pad: u64 = 1
-        while items.len() < min_items {
+        while items.len() < min_items && pad <= max_tries {
             let next = minimal(elem_schema, i + pad)
             if !unique || !list_has(items, next) { items.push(next) }
             pad += 1
+        }
+        if items.len() < min_items {
+            record(mut failures, "$path: could not build $min_items unique array items within $max_tries attempts")
+            continue
         }
         push_unique(mut out, make_list(items))
     }
@@ -309,7 +394,7 @@ priv fn minimal_object(schema: std.json.Value, salt: u64) -> std.json.Value {
     o.finish()
 }
 
-priv fn sample_objects(schema: std.json.Value) -> Vec<std.json.Value> {
+priv fn sample_objects(schema: std.json.Value, path: str, mut failures: Vec<str>) -> Vec<std.json.Value> {
     let req = required_set(schema)
     let prop_keys: Vec<str> = []
     let prop_schemas: Vec<std.json.Value> = []
@@ -326,7 +411,7 @@ priv fn sample_objects(schema: std.json.Value) -> Vec<std.json.Value> {
         let out: Vec<std.json.Value> = [std.json.object().finish()]
         if schema.get_view("additionalProperties") is .Some(addl) {
             if addl.is_object() {
-                let vs = samples(addl)
+                let vs = samples(addl, "$path.*", mut failures)
                 for i in 0..vs.len() {
                     let o = std.json.object()
                     o.push("extraKey", vs[i])
@@ -346,7 +431,7 @@ priv fn sample_objects(schema: std.json.Value) -> Vec<std.json.Value> {
     push_unique(mut out, full_obj)
 
     for i in 0..prop_keys.len() {
-        let alts = samples(prop_schemas[i])
+        let alts = samples(prop_schemas[i], step(path, prop_keys[i]), mut failures)
         let base_include_all = !req.contains(prop_keys[i])
         for ai in 0..alts.len() {
             if same_value(alts[ai], min_vals[i]) { continue }

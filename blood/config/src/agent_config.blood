@@ -168,8 +168,7 @@ priv fn parse_config_object(text: str, path: str) -> Map<str, std.json.Value> fa
 /// If the workspace is the home folder, its `.cowork` is the user's own, and they may link it anywhere.
 pub fn is_workspace_config_confined(project_cowork: str, user_root: Option<str>) -> bool needs { std.sys.Fs } {
     let flavor = std.path.host_flavor()
-    let own = std.path.normalize_in(flavor, project_cowork)
-    if user_root is .Some(root) && std.path.normalize_in(flavor, root) == own { return true }
+    if user_root is .Some(root) && same_path(root, project_cowork) { return true }
     let workspace = try { std.path.parent_in(flavor, project_cowork)? } catch { NotFound => return false }
     is_confined_below(workspace, join(project_cowork, "config.json"))
 }
@@ -195,7 +194,7 @@ priv struct Tiers {
 }
 
 /// Loads the settings for a workspace. A malformed file fails, so that nobody saves over it.
-pub fn load_config(o: LoadOptions, specs: ProviderSpecs, registry: ModelRegistry) -> AgentConfig
+pub fn load_config(o: LoadOptions, specs: config_core.ProviderSpecs, registry: ModelRegistry) -> AgentConfig
     needs { std.sys.Clock, std.sys.Fs }
     fails { Error, std.sys.IoError }
 {
@@ -264,7 +263,7 @@ priv fn read_tiers(o: LoadOptions, paths: CoworkPaths, project_cowork: str) -> T
     fails { Error, std.sys.IoError }
 {
     let defaults_file = join(o.built_in_dir, "config/defaults.json")
-    let built_in = (read_config_if_any(defaults_file)?) ?? parse_config_object(DEFAULTS_JSON, "config/defaults.json")?
+    let built_in = (read_config_if_any(defaults_file)?) ?? parse_config_object(config_core.DEFAULTS_JSON, "config/defaults.json")?
     let user = read_config_object(join(paths.config, "config.json"))?
     let project = if is_workspace_config_confined(project_cowork, .Some(paths.root.clone())) {
         read_config_object(join(project_cowork, "config.json"))?

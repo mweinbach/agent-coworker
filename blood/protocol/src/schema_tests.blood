@@ -8,3 +8,33 @@ test "the old task methods pass through and nothing else does" {
     assert methods.get_view("gone") is .None
     assert methods.len() == Request.names().len() + 1
 }
+
+test "with_tasks deduplicates a task method already defined in the table" {
+    let table = std.json.Value.parse(r#"{"properties":{"task/read":{"v":2},"ping":{"v":1}}}"#)?
+    let kept = std.json.Value.parse(r#"{"properties":{"requests":{"properties":{"task/read":{"v":1},"task/list":{"v":1}}}}}"#)?
+    let merged = with_tasks(table, kept, "requests").get("properties")?
+    assert merged.len() == 3
+    assert merged.get("task/read")?.encode() == r#"{"v":2}"#
+    assert merged.get("task/list")?.encode() == r#"{"v":1}"#
+}
+
+test "ALL_PROVIDERS covers every ProviderId once in index order" {
+    let seen: [bool; 16] = [false; 16]
+    for i in 0..ALL_PROVIDERS.len() {
+        let p = ALL_PROVIDERS[i]
+        assert p.index() == i
+        assert !seen[i]
+        seen[i] = true
+        assert ProviderId.parse(p.text()) == .Some(p)
+        assert wire.parse<ProviderId>("\"${p.text()}\"")? == p
+    }
+    let enum_schema = wire.schema<ProviderId>().get("enum")?
+    assert enum_schema.len() == ALL_PROVIDERS.len()
+}
+
+test "ErrorNotice allows omitted code and source" {
+    let err = wire.parse<ErrorNotice>(r#"{"type":"error","message":"boom"}"#)?
+    assert err.message == "boom" && err.code == .None && err.source == .None
+    let full = wire.parse<ErrorNotice>(r#"{"type":"error","message":"boom","code":"internal_error","source":"session"}"#)?
+    assert full.code == .Some("internal_error") && full.source == .Some("session")
+}

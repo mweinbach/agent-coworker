@@ -56,6 +56,7 @@ pub impl Json for f64 {
     }
     fn decode(v: std.json.Value, rules: Rules) -> f64 fails { Invalid } {
         let .Some(n) = v.as_f64() else { fail Invalid { expected: "a number" } }
+        if !std.f64.is_finite(n) { fail Invalid { expected: "a finite number" } }
         if rules.broken_by_number(n) is .Some(expected) { fail Invalid { expected } }
         n
     }
@@ -96,13 +97,13 @@ pub impl<T: Json> Json for Vec<T> {
         if !v.is_array() { fail Invalid { expected: "a list" } }
         let n = v.len()
         if rules.broken_by_count(n) is .Some(expected) { fail Invalid { expected } }
-        if rules.unique && has_repeat(v) { fail Invalid { expected: "a list with no repeats" } }
         let inside = rules.inside()
         let out: Vec<T> = Vec.with_capacity<T>(n)
         for i in 0..n {
             let .Some(item) = v.at_view(i) else { break }
             out.push(at_step("[$i]", item, inside)?)
         }
+        if rules.unique && has_repeat(v) { fail Invalid { expected: "a list with no repeats" } }
         out
     }
     fn encode(x: Vec<T>, mut w: std.json.Writer) {
@@ -129,11 +130,9 @@ pub impl<T: Json> Json for Map<str, T> {
     }
     fn encode(x: Map<str, T>, mut w: std.json.Writer) {
         w.begin_object()
-        for key in x.keys_view() {
-            if x.get_view(key) is .Some(value) {
-                w.key(key)
-                T.encode(value, mut w)
-            }
+        x.for_each { key, value =>
+            w.key(key)
+            T.encode(value, mut w)
         }
         w.end_object()
     }
@@ -160,12 +159,24 @@ priv fn push_bounds(mut o: std.json.ObjectBuilder, rules: Rules) {
     if rules.max is .Some(n) { o.push("maximum", std.json.Value.from_i64(n)) }
 }
 
-/// An integer's schema always states both ends, `least` and [[MAX_SAFE]] where the rules don't.
+/// An integer's schema intersects any declared bounds with `[least, MAX_SAFE]` so it matches
+/// what [[whole]] (and `u64.decode`) actually accepts.
 priv fn integer(rules: Rules, least: i64) -> std.json.Value {
     let o = std.json.object()
     o.push("type", text("integer"))
-    let min: Option<i64> = if rules.min is .None && rules.above is .None { .Some(least) } else { rules.min }
-    push_bounds(mut o, Rules { min, max: .Some(rules.max ?? MAX_SAFE), ..rules })
+    let above: Option<i64> = match rules.above {
+        .Some(a) => if a < least { .None } else { .Some(a) }
+        .None => .None
+    }
+    let min: Option<i64> = match rules.min {
+        .Some(m) => .Some(if m < least { least } else { m })
+        .None => if above is .None { .Some(least) } else { .None }
+    }
+    let max: i64 = match rules.max {
+        .Some(m) => if m > MAX_SAFE { MAX_SAFE } else { m }
+        .None => MAX_SAFE
+    }
+    push_bounds(mut o, Rules { min, max: .Some(max), above, ..rules })
     o.finish()
 }
 
@@ -173,16 +184,19 @@ priv fn integer(rules: Rules, least: i64) -> std.json.Value {
 priv fn whole(v: std.json.Value, rules: Rules) -> i64 fails { Invalid } {
     let max = MAX_SAFE.to_f64()
     let .Some(n) = v.as_f64() else { fail Invalid { expected: "a whole number" } }
-    if n < -max || n > max || n.to_i64().to_f64() != n { fail Invalid { expected: "a whole number" } }
+    if !std.f64.is_finite(n) || n < -max || n > max || n.to_i64().to_f64() != n {
+        fail Invalid { expected: "a whole number" }
+    }
     if rules.broken_by_number(n) is .Some(expected) { fail Invalid { expected } }
     n.to_i64()
 }
 
 priv fn has_repeat(list: std.json.Value) -> bool {
+    if list.len() <= 1 { return false }
     let seen: Set<str> = Set.new<str>()
     for i in 0..list.len() {
         if list.at_view(i) is .Some(item) {
-            if !seen.insert(item.encode()) { return true }
+            if !seen.insert(canonical_key(item)) { return true }
         }
     }
     false

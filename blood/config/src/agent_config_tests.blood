@@ -28,7 +28,7 @@ fn TestHome.load(t: TestHome) -> AgentConfig
 {
     let vars = t.vars.clone()
     vars.push(("HOME", t.home.clone()))
-    let specs = ProviderSpecs.bundled()?
+    let specs = config_core.ProviderSpecs.bundled()?
     let registry = repo_registry()?
     let o = LoadOptions { cwd: t.workspace.clone(), home: t.home.clone(), built_in_dir: "..", env: env_of(vars)? }
     load_config(o, specs, registry)?

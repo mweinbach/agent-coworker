@@ -7,13 +7,7 @@ pub const PROTECTED_DIRS: [str; 2] = [".git", ".cowork"]
 pub const MEMORY_DB_NAME: str = "memory.sqlite"
 
 /// The name Node gives this system, as stored data and prompts use it.
-pub fn host_platform() -> str {
-    match std.os.target() {
-        .Windows => "win32",
-        .MacOs => "darwin",
-        _ => "linux",
-    }
-}
+pub fn host_platform() -> str { config_core.host_platform() }
 
 /// Whether file names on `os` normally ignore case.
 fn ignores_case(os: std.os.Os) -> bool { os is .MacOs | .Windows }
@@ -29,9 +23,12 @@ priv fn is_abs(path: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), p
 /// Makes `path` absolute and folds `.` and `..` without looking at links.
 pub fn absolute(path: str) -> str needs { std.sys.Fs } {
     let flavor = std.path.host_flavor()
-    let full = if is_abs(path) { path.clone() } else { join(try { std.sys.Fs.resolve(".")? } catch {
-        std.sys.IoError { .. } => "/"
-    }, path) }
+    let full = if is_abs(path) { path.clone() } else {
+        match (try std.sys.Fs.resolve(".")) {
+            .Ok(cwd) => join(cwd, path),
+            .Err(_) => if std.os.target() is .Windows { path.clone() } else { join("/", path) },
+        }
+    }
     std.path.normalize_in(flavor, full)
 }
 
@@ -136,7 +133,7 @@ pub fn is_strictly_inside(parent: str, child: str) -> bool needs { std.sys.Fs } 
 
 pub fn same_path(a: str, b: str) -> bool needs { std.sys.Fs } {
     let (x, y) = (canonicalize(a), canonicalize(b))
-    if std.os.target() is .Windows { std.text.eq_ignore_ascii_case(x, y) } else { x == y }
+    if std.os.target() is .Windows { std.text.lower(x) == std.text.lower(y) } else { x == y }
 }
 
 /// `same_path` for workspaces a client names. A blank one matches nothing.
@@ -153,7 +150,7 @@ pub fn canonical_key(path: str) -> str needs { std.sys.Fs } {
 
 /// Whether a link stands anywhere in `path`.
 pub fn has_link(path: str) -> bool needs { std.sys.Fs } {
-    let at = path.clone()
+    let at = absolute(path)
     loop {
         if is_link(at) { return true }
         let .Some(up) = parent(at) else { return false }
@@ -167,14 +164,41 @@ fn is_link(path: str) -> bool needs { std.sys.Fs } {
     if st is .Ok(s) { s.kind is .Symlink } else { false }
 }
 
+priv fn relative_parts_in(root: str, path: str, os: std.os.Os, fold: bool) -> Option<Vec<str>> {
+    let (p_check, r_check) = if fold { (std.text.lower(path), std.text.lower(root)) } else { (path.clone(), root.clone()) }
+    if !starts_at(p_check, r_check, os) { return .None }
+    let flavor = if os is .Windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    let base_parts = parts_of_in(flavor, root)
+    let full_parts = parts_of_in(flavor, path)
+    if full_parts.len() < base_parts.len() { return .None }
+    for i in 0..base_parts.len() {
+        let same = if fold { std.text.lower(base_parts[i]) == std.text.lower(full_parts[i]) } else { base_parts[i] == full_parts[i] }
+        if !same { return .None }
+    }
+    .Some(full_parts.slice(base_parts.len(), full_parts.len()))
+}
+
+priv fn parts_of_in(flavor: std.path.PathFlavor, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..path.len() + 1 {
+        if i < path.len() && !std.path.is_sep_in(flavor, path.byte(i)) { continue }
+        let part = path[from..i].clone()
+        if !part.is_empty() && part != "." { out.push(part) }
+        from = i + 1
+    }
+    out
+}
+
 /// Whether `path` is inside `root` with no link on the way down from it. `root` itself may be reached
 /// through one. Parts that don't exist yet are fine.
 ///
 /// An untrusted project must not point `<cwd>/.cowork` at the user's own settings.
 pub fn is_confined_below(root: str, path: str) -> bool needs { std.sys.Fs } {
-    if !starts_at(path, root, std.os.target()) { return false }
+    let os = std.os.target()
+    let .Some(rest) = relative_parts_in(root, path, os, os is .Windows) else { return false }
     let at = root.clone()
-    for part in parts_of(path[root.len()..]) {
+    for part in rest {
         if part == ".." { return false }
         at = join(at, part)
         match (try std.sys.Fs.lstat(at)) {
@@ -195,10 +219,10 @@ pub fn crosses_protected_dir(base: str, target: str) -> bool needs { std.sys.Fs 
 
 fn crosses_protected_in(base: str, target: str, os: std.os.Os) -> bool {
     let fold = ignores_case(os)
-    let (b, t) = if fold { (std.text.lower(base), std.text.lower(target)) } else { (base.clone(), target.clone()) }
-    if b == t || !starts_at(t, b, os) { return false }
-    for part in parts_of(t[b.len()..]) {
-        if one_of(part, PROTECTED_DIRS) { return true }
+    let .Some(rest) = relative_parts_in(base, target, os, fold) else { return false }
+    for part in rest {
+        let name = if fold { std.text.lower(part) } else { part }
+        if one_of(name, PROTECTED_DIRS) { return true }
     }
     false
 }
@@ -244,7 +268,7 @@ priv fn is_plain_windows_name(name: str) -> bool {
     if name.is_empty() || name.ends_with(".") || name.ends_with(" ") { return false }
     for i in 0..name.len() {
         let c = name.byte(i)
-        if c < 32 || "<>:\"|?*".contains(std.text.from_scalar(c.to_u32())) && c < 128 { return false }
+        if c < 32 || (c < 128 && "<>:\"|?*".contains(std.text.from_scalar(c.to_u32()))) { return false }
     }
     let stem = std.text.ascii_lower_str(name.split(".")[0].trim_end())
     if one_of(stem, ["con", "prn", "aux", "nul", "conin$", "conout$"]) { return false }
@@ -257,8 +281,14 @@ priv fn is_plain_windows_name(name: str) -> bool {
 /// The user's home folder: `COWORK_HOME_OVERRIDE` if set, then `HOME` (`USERPROFILE` on Windows).
 pub fn home_dir(env: std.sys.EnvMap) -> str needs { std.sys.Fs } {
     if env_text(env, HOME_OVERRIDE_ENV) is .Some(dir) { return canonicalize(dir) }
-    let name = if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }
-    if env_text(env, name) is .Some(dir) { return canonicalize(dir) }
+    if std.os.target() is .Windows {
+        if env_text(env, "USERPROFILE") is .Some(dir) { return canonicalize(dir) }
+        if env_text(env, "HOMEDRIVE") is .Some(drive) && env_text(env, "HOMEPATH") is .Some(rest) {
+            return canonicalize(drive.concat(rest))
+        }
+        return "."
+    }
+    if env_text(env, "HOME") is .Some(dir) { return canonicalize(dir) }
     "."
 }
 

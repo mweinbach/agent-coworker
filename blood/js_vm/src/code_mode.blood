@@ -1,4 +1,4 @@
-/// `codeMode` execution on `psychoscript` 0.10.3, ported from `crates/cowork-js-vm/src/code_mode.rs`.
+/// `codeMode` execution on `psychoscript`, ported from `crates/cowork-js-vm/src/code_mode.rs`.
 ///
 /// Runs a TypeScript/JavaScript async body (compiled via [[js_compile.compile_code_mode_function]])
 /// inside a fresh, confined `psychoscript` VM with zero ambient OS/network/FS globals. The program
@@ -10,7 +10,7 @@
 /// ([[CodeModeCatalog]] and [[CodeModeCallEventSink]]) instead of Rust `Arc<dyn ...>` trait objects
 /// and Tokio tasks.
 ///
-/// Known `psychoscript` 0.10.3 (Blood) vs `0.4.0` (Rust) differences:
+/// Known `psychoscript` (Blood) vs `0.4.0` (Rust) differences:
 /// - `ps.run_pure` runs synchronously on the caller's thread with `HOST_FLAG_SYNC | HOST_FLAG_BLOOD`
 ///   host calls (`api.blood:914,933`), and `ps.rt_register_namespace` is `priv` (`runtime.blood:156`),
 ///   so `tools` uses `ps.Global.Namespace` and tool calls execute synchronously (effective concurrency
@@ -19,9 +19,10 @@
 /// - No Tokio runtime, detached VM thread abort, `ComputeWatchdog`, or mid-call preemption:
 ///   `CodeModeOptions.cancelled` is checked before execution and `CodeModeCatalog.is_cancelled()` is
 ///   checked before and after each tool call (interrupting via `ps.Return.Interrupt` between calls).
-///   `timeout_ms`, `slice_ms`, and optional `max_steps` stop bytecode loops at VM fuel checks, while
-///   a blocking catalog call or single native/GC stall cannot be preempted mid-call. Also, `slice_ms`
-///   is not paused during synchronous `ps.Host.call`.
+///   `timeout_ms` and optional `max_steps` stop bytecode loops at VM fuel checks, while
+///   a blocking catalog call or single native/GC stall cannot be preempted mid-call. `slice_ms`
+///   is left `.None` while host calls are synchronous because `psychoscript` does not pause
+///   `slice_ms` across `host_invoke_blood`.
 /// - Unsettled promises (`await new Promise(() => {})`) fail fast with `VmError.Execution`
 ///   ("The program stopped with an unresolved promise.") instead of Rust's "never settle" phrasing.
 /// - `host_ns_keys` returns `[]` for `HOST_BLOOD_NS_TAG` (`host.blood:376`), so the wrapper patches
@@ -30,11 +31,11 @@
 /// - `ps.RunSpec` has no `translate` hook (`diag_translate_default()` refuses functions/promises), so
 ///   the internal JS bridge awaits nested thenables and drops functions/undefined via `JSON.stringify`
 ///   (using intrinsics captured before user code runs) before crossing `ps.Host.call`.
-/// - `psychoscript` 0.10.3 caps VM-to-host `api_slot_to_value` copy-out at `LBL_COPY_BYTES`
-///   (`8_388_608` bytes including a 24-byte root slot, so the final JSON string caps at `8_388_584`
-///   bytes; oversized outputs and arguments are pre-checked in JS against UTF-16 length before
-///   crossing so `maxOutputBytes` / `maxArgumentBytes` errors fire instead of `InvalidDataValue`).
-/// - `psychoscript` 0.10.3 implements `Reflect` (including `Reflect.setPrototypeOf`), while
+/// - `psychoscript` caps VM-to-host `api_slot_to_value` copy-out at `LBL_COPY_BYTES`
+///   (`8_388_608` bytes including a 24-byte root slot, so effective JS copy-out is capped at
+///   `8_388_544` UTF-8 bytes; outputs are pre-checked in JS against UTF-8 byte length before
+///   crossing so `maxOutputBytes` fires cleanly instead of `InvalidDataValue`).
+/// - `psychoscript` implements `Reflect` (including `Reflect.setPrototypeOf`), while
 ///   `Object.setPrototypeOf` is absent (so `Object.setPrototypeOf({}, null)` throws, matching Rust).
 ///   `CodeModeLimits.freeze_intrinsics` stays `true` by default for config parity and is not
 ///   applied to `Object.prototype` (matching Rust `code_mode.rs:152-154`).
@@ -68,6 +69,8 @@ priv const CM_HOST_DIRECT_FN: str = "__cw_tool_direct"
 priv const CM_MAX_SOURCE_BYTES_CAP: u64 = 256 * 1024
 priv const CM_MAX_ARGUMENT_BYTES_CAP: u64 = 256 * 1024
 priv const CM_MAX_OUTPUT_BYTES_CAP: u64 = 8 * 1024 * 1024
+/// Headroom below `psychoscript`'s `LBL_COPY_BYTES` (8 MiB minus 24-byte root slot).
+priv const CM_COPY_OUT_MAX_BYTES: u64 = 8 * 1024 * 1024 - 64
 priv const CM_MAX_MEMORY_BYTES_CAP: u64 = 1024 * 1024 * 1024
 priv const CM_MAX_TRANSPORT_BYTES_CAP: u64 = 64 * 1024 * 1024
 priv const CM_MAX_CALLS_CAP: u64 = 1_024
@@ -213,7 +216,7 @@ pub struct CodeModeOptions {
     pub emit_events: bool = false,
     /// Optional execution identifier embedded in emitted events (synthesized when empty).
     pub execution_id: str = "",
-    /// Optional bytecode instruction budget exposed by `psychoscript` 0.10.3.
+    /// Optional bytecode instruction budget exposed by `psychoscript`.
     pub max_steps: Option<u64> = .None,
 }
 
@@ -329,21 +332,6 @@ priv fn cm_is_blank_unicode(s: str) -> bool {
         i += dec.len
     }
     true
-}
-
-priv fn cm_clip_chars(s: str, max_chars: u64) -> str {
-    if max_chars == 0 || s.is_empty() {
-        return ""
-    }
-    let count: u64 = 0
-    let pos: u64 = 0
-    let n = s.len()
-    while pos < n && count < max_chars {
-        let dec = std.text.decode_char(s, pos)
-        pos += dec.len
-        count += 1
-    }
-    if pos >= n { s.clone() } else { s[0..pos].clone() }
 }
 
 priv fn cm_squash_alnum_lower(s: str) -> str {
@@ -777,7 +765,7 @@ priv fn cm_dispatch(
             ps.Return.Value { value: ps.str(encoded) }
         }
         .Err(message) => {
-            let clipped = cm_clip_chars(message, CM_MAX_TOOL_ERROR_CHARS)
+            let clipped = clip_str_chars_and_bytes(message, CM_MAX_TOOL_ERROR_CHARS, message.len())
             if emit_events {
                 CodeModeCallEventSink.emit(CodeModeCallEvent.End {
                     execution_id: move execution_id,
@@ -901,6 +889,15 @@ priv const CM_BRIDGE_JS_HEAD: str = r#"(() => {
   const _freeze = Object.freeze;
   const _origKeys = Object.keys;
   const _arrSlice = Array.prototype.slice;
+  const _charCodeAt = String.prototype.charCodeAt;
+  const _Set = Set;
+  const _setHas = Set.prototype.has;
+  const _setAdd = Set.prototype.add;
+  const _Map = Map;
+  const _mapHas = Map.prototype.has;
+  const _mapGet = Map.prototype.get;
+  const _mapSet = Map.prototype.set;
+  const _mapDelete = Map.prototype.delete;
   const _fnCall = Function.prototype.call;
   const _toolsRef = tools;
   const _toolCall = __cw_tool_call;
@@ -911,48 +908,98 @@ priv const CM_BRIDGE_JS_HEAD: str = r#"(() => {
 
 priv const CM_BRIDGE_JS_BODY: str = r#"
   const _isObj = (v) => v !== null && typeof v === "object";
-  const _isThenable = (v) => (v !== null && (typeof v === "object" || typeof v === "function") && typeof v.then === "function");
-  const _hasThenable = (v, depth) => {
+  const _hasThenable = (v, depth, seen, noThen, thenMap) => {
     if (depth > _maxDepth || v === null || (typeof v !== "object" && typeof v !== "function")) return false;
-    if (typeof v.then === "function") return true;
+    if (_fnCall.call(_setHas, seen, v)) return false;
+    _fnCall.call(_setAdd, seen, v);
+    const thenFn = v.then;
+    if (typeof thenFn === "function") {
+      _fnCall.call(_mapSet, thenMap, v, thenFn);
+      return true;
+    }
+    _fnCall.call(_setAdd, noThen, v);
     if (_isArray(v)) {
       for (let i = 0; i < v.length; i++) {
-        if (_hasThenable(v[i], depth + 1)) return true;
+        if (_hasThenable(v[i], depth + 1, seen, noThen, thenMap)) return true;
       }
       return false;
     }
     const ks = _origKeys(v);
     for (let i = 0; i < ks.length; i++) {
-      if (_hasThenable(v[ks[i]], depth + 1)) return true;
+      if (_hasThenable(v[ks[i]], depth + 1, seen, noThen, thenMap)) return true;
     }
     return false;
   };
-  const _awaitDeep = async (v, depth) => {
+  const _awaitDeep = async (v, depth, noThen, thenMap, done) => {
     if (depth > _maxDepth) throw new _Error("Value exceeds maximum depth.");
     if (v === null || (typeof v !== "object" && typeof v !== "function")) return v;
-    if (_isThenable(v)) return await _awaitDeep(await v, depth + 1);
+    if (_fnCall.call(_mapHas, thenMap, v)) {
+      const thenFn = _fnCall.call(_mapGet, thenMap, v);
+      _fnCall.call(_mapDelete, thenMap, v);
+      const resolved = await new _Promise((resolve, reject) => _fnCall.call(thenFn, v, resolve, reject));
+      return await _awaitDeep(resolved, depth + 1, noThen, thenMap, done);
+    }
+    if (!_fnCall.call(_setHas, noThen, v)) {
+      const thenFn = v.then;
+      if (typeof thenFn === "function") {
+        const resolved = await new _Promise((resolve, reject) => _fnCall.call(thenFn, v, resolve, reject));
+        return await _awaitDeep(resolved, depth + 1, noThen, thenMap, done);
+      }
+      _fnCall.call(_setAdd, noThen, v);
+    }
     if (typeof v === "function") return v;
+    if (_fnCall.call(_mapHas, done, v)) return _fnCall.call(_mapGet, done, v);
     if (_isArray(v)) {
       const out = [];
+      _fnCall.call(_mapSet, done, v, out);
       for (let i = 0; i < v.length; i++) {
-        const item = v[i];
-        out[i] = _hasThenable(item, depth + 1) ? await _awaitDeep(item, depth + 1) : item;
+        out[i] = await _awaitDeep(v[i], depth + 1, noThen, thenMap, done);
       }
       return out;
     }
     const ks = _origKeys(v);
     const out = _create(null);
+    _fnCall.call(_mapSet, done, v, out);
     for (let i = 0; i < ks.length; i++) {
       const k = ks[i];
-      const val = v[k];
       _defineProperty(out, k, {
-        value: _hasThenable(val, depth + 1) ? await _awaitDeep(val, depth + 1) : val,
+        value: await _awaitDeep(v[k], depth + 1, noThen, thenMap, done),
         writable: true,
         enumerable: true,
         configurable: true,
       });
     }
     return out;
+  };
+  const _tryResolveAsync = (v) => {
+    if (v === null || (typeof v !== "object" && typeof v !== "function")) return null;
+    const seen = new _Set();
+    const noThen = new _Set();
+    const thenMap = new _Map();
+    if (!_hasThenable(v, 0, seen, noThen, thenMap)) return null;
+    return _awaitDeep(v, 0, noThen, thenMap, new _Map());
+  };
+  const _utf8ByteLen = (s) => {
+    let bytes = 0;
+    for (let i = 0; i < s.length; i++) {
+      const c = _fnCall.call(_charCodeAt, s, i);
+      if (c < 0x80) {
+        bytes += 1;
+      } else if (c < 0x800) {
+        bytes += 2;
+      } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+        const next = _fnCall.call(_charCodeAt, s, i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          i += 1;
+        } else {
+          bytes += 3;
+        }
+      } else {
+        bytes += 3;
+      }
+    }
+    return bytes;
   };
   const _safeStringify = (v) => {
     try {
@@ -970,14 +1017,16 @@ priv const CM_BRIDGE_JS_BODY: str = r#"
   };
   const _callFn = async function call(...args) {
     let rawName = args.length > 0 ? args[0] : undefined;
-    if (_hasThenable(rawName, 0)) rawName = await _awaitDeep(rawName, 0);
+    const nameP = _tryResolveAsync(rawName);
+    if (nameP !== null) rawName = await nameP;
     if (typeof rawName !== "string") {
       throw new _Error("tools.call requires a string tool name as its first argument");
     }
     let argsJson = "null";
     if (args.length > 1) {
       let rawArgs = args[1];
-      if (_hasThenable(rawArgs, 0)) rawArgs = await _awaitDeep(rawArgs, 0);
+      const argsP = _tryResolveAsync(rawArgs);
+      if (argsP !== null) rawArgs = await argsP;
       const s = _safeStringify(rawArgs);
       if (s !== null) argsJson = _checkArgLen(s);
     }
@@ -988,7 +1037,8 @@ priv const CM_BRIDGE_JS_BODY: str = r#"
       return _parse(_toolSearch("x", ""));
     }
     let first = args[0];
-    if (_hasThenable(first, 0)) first = await _awaitDeep(first, 0);
+    const firstP = _tryResolveAsync(first);
+    if (firstP !== null) first = await firstP;
     if (typeof first === "string") {
       return _parse(_toolSearch("s", _checkArgLen(first)));
     }
@@ -1009,7 +1059,8 @@ priv const CM_BRIDGE_JS_BODY: str = r#"
       return _parse(_toolDirect(name, "n", ""));
     }
     let first = args[0];
-    if (_hasThenable(first, 0)) first = await _awaitDeep(first, 0);
+    const firstP = _tryResolveAsync(first);
+    if (firstP !== null) first = await firstP;
     if (first === undefined || first === null) {
       return _parse(_toolDirect(name, "n", ""));
     }
@@ -1029,7 +1080,7 @@ priv const CM_BRIDGE_JS_BODY: str = r#"
     if (typeof s !== "string") {
       throw new _Error("return value must be JSON data");
     }
-    if (s.length > _maxOutBytes) {
+    if (s.length > _maxOutBytes || (s.length * 3 > _maxOutBytes && _utf8ByteLen(s) > _maxOutBytes)) {
       throw new _Error("code mode output exceeds maxOutputBytes");
     }
     return s;
@@ -1069,7 +1120,6 @@ const __cw_run = ((globalThis, console, tools) => {
   const __cw_tool_direct = undefined;
   const __cw_run = undefined;
   const __cw_val = undefined;
-  const __cowork_drain = undefined;
 "#
 
 priv const CM_BRIDGE_JS_TAIL: str = r#"
@@ -1079,6 +1129,14 @@ const __cw_val = await __cw_run(tools);
 await __cw_bridge.tick();
 return __cw_bridge.encodeResult(__cw_val);
 "#
+
+priv fn cm_effective_max_output_bytes(limits: CodeModeLimits) -> u64 {
+    if limits.max_output_bytes > CM_COPY_OUT_MAX_BYTES {
+        CM_COPY_OUT_MAX_BYTES
+    } else {
+        limits.max_output_bytes
+    }
+}
 
 priv fn cm_build_program(entry_js: str, direct_tools: [str], limits: CodeModeLimits) -> str {
     let seal = realm_seal_js(RealmSealOptions {
@@ -1098,7 +1156,7 @@ priv fn cm_build_program(entry_js: str, direct_tools: [str], limits: CodeModeLim
     out.push_str(";\n  const _maxArgBytes = ")
     out.push_u64(limits.max_argument_bytes)
     out.push_str(";\n  const _maxOutBytes = ")
-    out.push_u64(limits.max_output_bytes)
+    out.push_u64(cm_effective_max_output_bytes(limits))
     out.push_str(";")
     out.push_str(CM_BRIDGE_JS_BODY)
     out.push_str(entry_js)
@@ -1133,18 +1191,10 @@ priv fn cm_execution_id(provided: str, code_len: u64) -> str needs { std.sys.Clo
 }
 
 /// Compiles `code` as a `codeMode` async body via `js_compile.compile_code_mode_function` and runs
-/// it inside a fresh confined `psychoscript` 0.10.3 VM with heap, time, depth, and host-call caps.
+/// it inside a fresh confined `psychoscript` VM with heap, time, depth, and host-call caps.
 pub fn execute_code_mode(
     code: str,
     options: CodeModeOptions,
-) -> CodeModeExecutionResult needs { CodeModeCatalog, CodeModeCallEventSink, std.sys.Clock } fails { VmError } {
-    execute_code_mode_with_compute_limit(code, options, DEFAULT_WALL_CLOCK_TIMEOUT_MS)?
-}
-
-priv fn execute_code_mode_with_compute_limit(
-    code: str,
-    options: CodeModeOptions,
-    compute_limit_ms: u64,
 ) -> CodeModeExecutionResult needs { CodeModeCatalog, CodeModeCallEventSink, std.sys.Clock } fails { VmError } {
     let limits = options.limits.clone()
     limits.validate()?
@@ -1171,11 +1221,9 @@ priv fn execute_code_mode_with_compute_limit(
     let direct_tools = name_set.keys_cloned()
     let program = cm_build_program(entry_js, direct_tools.view_of(), limits)
 
-    let slice_opt: Option<u64> = if limits.timeout_ms > compute_limit_ms {
-        .Some(compute_limit_ms)
-    } else {
-        .None
-    }
+    // Pass `.None` for `slice_ms` while host calls are synchronous: `psychoscript` does not
+    // pause `slice_ms` across `host_invoke_blood`, so `wall_clock_timeout_ms` + `max_steps`
+    // govern until resumable host calls land.
     let computed = compute_limits(
         IsolateLimits {
             max_memory_bytes: limits.max_memory_bytes,
@@ -1186,7 +1234,7 @@ priv fn execute_code_mode_with_compute_limit(
             max_console_line_chars: limits.max_console_line_chars,
             freeze_intrinsics: false,
         },
-        slice_opt,
+        .None,
         program.len(),
     )
 
@@ -1263,7 +1311,7 @@ priv fn execute_code_mode_with_compute_limit(
             fail cm_map_error(error, computed.timeout_ms, computed.slice_ms, limits.max_memory_bytes, computed.max_steps)
         }
     }
-    if payload.len() > limits.max_output_bytes {
+    if payload.len() > cm_effective_max_output_bytes(limits) {
         fail VmError.Execution { message: "code mode output exceeds maxOutputBytes" }
     }
     let value = try { std.json.Value.parse(payload)? } catch {

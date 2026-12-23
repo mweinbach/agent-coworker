@@ -44,6 +44,10 @@ pub const MAX_WORKFLOW_JOURNAL_BYTES: u64 = 64 * 1024 * 1024
 /// Maximum nesting/ref depth during JSON Schema compilation and validation.
 priv const MAX_SCHEMA_DEPTH: u64 = 64
 
+/// Maximum total subschema evaluations per [[validate_against_json_schema]] call,
+/// preventing exponential blowup on diamond `$ref` graphs.
+priv const MAX_SCHEMA_STEPS: u64 = 100_000
+
 /// Maximum regex pattern length accepted in `pattern` / `patternProperties`.
 priv const MAX_SCHEMA_PATTERN_BYTES: u64 = 65_536
 
@@ -203,6 +207,10 @@ priv fn canonicalize_number_into(text: str, mut out: std.bytes.Bytes) {
         return
     }
     if try_parse_f64(text) is .Some(f) {
+        if !std.f64.is_finite(f) {
+            out.push_str("null")
+            return
+        }
         push_f64_json(f, mut out)
         return
     }
@@ -315,6 +323,36 @@ priv fn refuse_symlink(target: str, what: str) -> JournalError {
     journal_err("refusing to follow symbolic link in workflow path ${target} (at ${what})")
 }
 
+priv fn path_prefix_and_parts(flavor: std.path.PathFlavor, p: str) -> (str, Vec<str>) {
+    let start: u64 = 0
+    let prefix = ""
+    if flavor is std.path.PathFlavor.Windows {
+        let raw_bytes = std.bytes.of_str(p)
+        let wp = std.path.parse_win_prefix(raw_bytes.view_of())
+        start = wp.root_end
+        prefix = p[0..wp.root_end].clone()
+    } else if std.path.is_abs_in(flavor, p) {
+        prefix = "/"
+    }
+    let parts: Vec<str> = []
+    let pos = start
+    let end = p.len()
+    while pos < end {
+        while pos < end && std.path.is_sep_in(flavor, p.byte(pos)) {
+            pos += 1
+        }
+        if pos >= end { break }
+        let seg_start = pos
+        while pos < end && !std.path.is_sep_in(flavor, p.byte(pos)) {
+            pos += 1
+        }
+        let seg: view str = p[seg_start..pos]
+        if seg == "." { continue }
+        parts.push(seg.to_owned())
+    }
+    (prefix, parts)
+}
+
 /// Ensures neither `project_cowork_dir` nor any component below it up to `target`
 /// traverses a symbolic link, rejects `..` components and paths escaping
 /// `project_cowork_dir`, and verifies canonical containment whenever
@@ -332,28 +370,28 @@ pub fn ensure_unlinked_cowork_path(
 
     let components: Vec<str> = []
     if !paths_equal_in(flavor, target_trimmed, base_trimmed) {
-        if !std.path.is_under_in(flavor, target_trimmed, base_trimmed) {
+        let (base_prefix, base_parts) = path_prefix_and_parts(flavor, base_trimmed)
+        let (target_prefix, target_parts) = path_prefix_and_parts(flavor, target_trimmed)
+        if !paths_equal_in(flavor, target_prefix, base_prefix) || target_parts.len() < base_parts.len() {
             fail journal_err("workflow path ${target} escapes ${project_cowork_dir}")
         }
-        let pos: u64 = base_trimmed.len()
-        let end: u64 = target_trimmed.len()
-        while pos < end {
-            while pos < end && std.path.is_sep_in(flavor, target_trimmed.byte(pos)) {
-                pos += 1
+        for k in 0..base_parts.len() {
+            if !paths_equal_in(flavor, target_parts[k], base_parts[k]) {
+                fail journal_err("workflow path ${target} escapes ${project_cowork_dir}")
             }
-            if pos >= end { break }
-            let start = pos
-            while pos < end && !std.path.is_sep_in(flavor, target_trimmed.byte(pos)) {
-                pos += 1
-            }
-            let seg: view str = target_trimmed[start..pos]
-            if seg == "." {
-                continue
-            }
+        }
+        if (flavor is std.path.PathFlavor.Windows) && target_parts.len() > base_parts.len()
+            && !std.path.is_under_in(flavor, target_trimmed, base_trimmed) {
+            fail journal_err("workflow path ${target} escapes ${project_cowork_dir}")
+        }
+        let k = base_parts.len()
+        while k < target_parts.len() {
+            let seg = target_parts[k]
             if seg == ".." {
                 fail journal_err("workflow path ${target} escapes ${project_cowork_dir}")
             }
-            components.push(seg.to_owned())
+            components.push(seg.clone())
+            k += 1
         }
     }
 
@@ -373,7 +411,7 @@ pub fn ensure_unlinked_cowork_path(
             std.sys.IoError { .. } => .None,
         }
         if root_canon_opt is .Some(root_canon) {
-            let probe = target_trimmed.clone()
+            let probe = current.clone()
             while !path_exists_lstat(probe) {
                 if paths_equal_in(flavor, probe, base_trimmed) { break }
                 let parent_opt: Option<str> = try { .Some(std.path.parent_in(flavor, probe)?) } catch {
@@ -559,7 +597,15 @@ pub fn WorkflowJournal.append(
     }
     let write_res: Result<(), std.sys.IoError> = try {
         let end_off = std.sys.Fs.size(fd)?
-        let _ = std.sys.Fs.write_at(fd, end_off, line)?
+        let data = std.bytes.of_str(line)
+        let written_total: u64 = 0
+        while written_total < data.len() {
+            let n = std.sys.Fs.write_at(fd, end_off + written_total, data[written_total..data.len()])?
+            if n == 0 || n > data.len() - written_total {
+                fail std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, path: path.clone() }
+            }
+            written_total += n
+        }
         .Ok(())
     } catch {
         e => .Err(e),
@@ -750,7 +796,14 @@ pub fn validate_against_json_schema(
         }
     }
     let issues: Vec<str> = []
-    validate_subschema(schema, schema, parsed, "", 0, mut issues)
+    let budget = SchemaBudget {}
+    validate_subschema(schema, schema, parsed, "", 0, mut budget, mut issues)
+    if budget.exhausted {
+        if issues.is_empty() {
+            issues.push("(root): validation exceeded maximum schema evaluation budget")
+        }
+        return SchemaValidation.Invalid { issues }
+    }
     if issues.is_empty() {
         SchemaValidation.Ok { value: parsed }
     } else {
@@ -839,6 +892,33 @@ priv fn decode_json_pointer_token(token: view str) -> str fails { JournalError }
     out.into_str_lossy()
 }
 
+priv fn decode_uri_fragment(raw: view str) -> str fails { JournalError } {
+    if !raw.contains("%") {
+        return raw.to_owned()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '%' {
+            if i + 2 >= raw.len() {
+                fail schema_err(r"invalid percent-encoding in $ref")
+            }
+            let .Some(val) = js_compile.parse_hex_u32(raw, i + 1, i + 3) else {
+                fail schema_err(r"invalid percent-encoding in $ref")
+            }
+            out.push_byte(val.to_u8())
+            i += 3
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str() catch {
+        std.Malformed { .. } => fail schema_err(r"invalid UTF-8 in percent-encoded $ref")
+    }
+}
+
 priv fn resolve_local_ref(
     root: std.json.Value,
     ref_str: str,
@@ -849,7 +929,8 @@ priv fn resolve_local_ref(
     if !ref_str.starts_with("#/") {
         fail schema_err("only local JSON Pointer references (#/...) are supported, got \"${ref_str}\"")
     }
-    let tail: view str = ref_str[2..ref_str.len()]
+    let decoded_tail = decode_uri_fragment(ref_str[2..ref_str.len()])?
+    let tail: view str = decoded_tail
     let cur: view std.json.Value = root
     let pos: u64 = 0
     loop {
@@ -1061,14 +1142,6 @@ priv fn child_path(path: str, seg: str) -> str {
     if path.is_empty() { seg.clone() } else { "${path}.${seg}" }
 }
 
-priv fn count_chars(s: str) -> u64 {
-    let n: u64 = 0
-    for _ in s.chars() {
-        n += 1
-    }
-    n
-}
-
 priv fn is_json_integer(v: std.json.Value) -> bool {
     let std.json.Value.Number { value } = v else { return false }
     if try_parse_i64(value.text).is_some() { return true }
@@ -1181,15 +1254,22 @@ priv fn is_multiple_of(n: f64, divisor: f64) -> bool {
     (q - r).abs() <= tol
 }
 
+@derive(Copy)
+priv struct SchemaBudget {
+    steps: u64 = 0,
+    exhausted: bool = false,
+}
+
 priv fn subschema_matches(
     root: std.json.Value,
     node: std.json.Value,
     instance: std.json.Value,
     depth: u64,
+    mut budget: SchemaBudget,
 ) -> bool {
     let probe: Vec<str> = []
-    validate_subschema(root, node, instance, "", depth, mut probe)
-    probe.is_empty()
+    validate_subschema(root, node, instance, "", depth, mut budget, mut probe)
+    !budget.exhausted && probe.is_empty()
 }
 
 priv fn find_obj_field(keys: buf<str>, indices: Vec<u64>, target: str) -> Option<u64> {
@@ -1205,8 +1285,18 @@ priv fn validate_subschema(
     instance: std.json.Value,
     path: str,
     depth: u64,
+    mut budget: SchemaBudget,
     mut issues: Vec<str>,
 ) {
+    if budget.exhausted {
+        return
+    }
+    if budget.steps >= MAX_SCHEMA_STEPS {
+        budget.exhausted = true
+        issues.push("${fmt_path(path)}: validation exceeded maximum schema evaluation budget")
+        return
+    }
+    budget.steps += 1
     if depth > MAX_SCHEMA_DEPTH {
         issues.push("${fmt_path(path)}: validation exceeded maximum schema depth")
         return
@@ -1251,19 +1341,21 @@ priv fn validate_subschema(
     let if_matched = false
     if find_obj_field(keys, indices, "if") is .Some(if_idx) {
         has_if = true
-        if_matched = subschema_matches(root, values[if_idx], instance, depth + 1)
+        if_matched = subschema_matches(root, values[if_idx], instance, depth + 1, mut budget)
+        if budget.exhausted { return }
     }
 
     let props_idx = find_obj_field(keys, indices, "properties")
     let pat_props_idx = find_obj_field(keys, indices, "patternProperties")
 
     for idx in indices {
+        if budget.exhausted { return }
         let k = keys[idx]
         let v = values[idx]
         if k == r"$ref" {
             if v.as_str() is .Some(ref_str) {
                 if (try resolve_local_ref(root, ref_str)) is .Ok(target) {
-                    validate_subschema(root, target, instance, path, depth + 1, mut issues)
+                    validate_subschema(root, target, instance, path, depth + 1, mut budget, mut issues)
                 }
             }
         } else if k == "type" {
@@ -1324,14 +1416,14 @@ priv fn validate_subschema(
         } else if k == "minLength" {
             if instance.as_str_view() is .Some(s) && v.as_f64() is .Some(b) {
                 let bound = b.to_u64()
-                if count_chars(s) < bound {
+                if std.text.char_count(s) < bound {
                     issues.push("${fmt_path(path)}: string is shorter than minLength ${bound}")
                 }
             }
         } else if k == "maxLength" {
             if instance.as_str_view() is .Some(s) && v.as_f64() is .Some(b) {
                 let bound = b.to_u64()
-                if count_chars(s) > bound {
+                if std.text.char_count(s) > bound {
                     issues.push("${fmt_path(path)}: string is longer than maxLength ${bound}")
                 }
             }
@@ -1372,7 +1464,7 @@ priv fn validate_subschema(
             if instance is std.json.Value.List { items: inst_items } && v is std.json.Value.List { items: pitems } {
                 let lim: u64 = if inst_items.len() < pitems.len() { inst_items.len() } else { pitems.len() }
                 for i in 0..lim {
-                    validate_subschema(root, pitems[i], inst_items[i], child_path(path, "${i}"), depth + 1, mut issues)
+                    validate_subschema(root, pitems[i], inst_items[i], child_path(path, "${i}"), depth + 1, mut budget, mut issues)
                 }
             }
         } else if k == "items" {
@@ -1380,13 +1472,13 @@ priv fn validate_subschema(
                 if v is std.json.Value.List { items: titems } {
                     let lim: u64 = if inst_items.len() < titems.len() { inst_items.len() } else { titems.len() }
                     for i in 0..lim {
-                        validate_subschema(root, titems[i], inst_items[i], child_path(path, "${i}"), depth + 1, mut issues)
+                        validate_subschema(root, titems[i], inst_items[i], child_path(path, "${i}"), depth + 1, mut budget, mut issues)
                     }
                 } else {
                     let start: u64 = if has_prefix_items { prefix_len } else { 0 }
                     let i = start
                     while i < inst_items.len() {
-                        validate_subschema(root, v, inst_items[i], child_path(path, "${i}"), depth + 1, mut issues)
+                        validate_subschema(root, v, inst_items[i], child_path(path, "${i}"), depth + 1, mut budget, mut issues)
                         i += 1
                     }
                 }
@@ -1395,7 +1487,7 @@ priv fn validate_subschema(
             if has_tuple_items && instance is std.json.Value.List { items: inst_items } {
                 let i = tuple_items_len
                 while i < inst_items.len() {
-                    validate_subschema(root, v, inst_items[i], child_path(path, "${i}"), depth + 1, mut issues)
+                    validate_subschema(root, v, inst_items[i], child_path(path, "${i}"), depth + 1, mut budget, mut issues)
                     i += 1
                 }
             }
@@ -1403,9 +1495,10 @@ priv fn validate_subschema(
             if instance is std.json.Value.List { items: inst_items } {
                 let matches: u64 = 0
                 for i in 0..inst_items.len() {
-                    if subschema_matches(root, v, inst_items[i], depth + 1) {
+                    if subschema_matches(root, v, inst_items[i], depth + 1, mut budget) {
                         matches += 1
                     }
+                    if budget.exhausted { return }
                 }
                 if matches < min_contains {
                     issues.push("${fmt_path(path)}: array does not contain at least ${min_contains} matching item(s)")
@@ -1450,7 +1543,7 @@ priv fn validate_subschema(
                 let pn: u64 = if pk.len() < pv.len() { pk.len() } else { pv.len() }
                 for pi in sorted_unique_key_indices(pk, pn) {
                     if find_obj_field(ik, iidxs, pk[pi]) is .Some(found) {
-                        validate_subschema(root, pv[pi], iv[found], child_path(path, pk[pi]), depth + 1, mut issues)
+                        validate_subschema(root, pv[pi], iv[found], child_path(path, pk[pi]), depth + 1, mut budget, mut issues)
                     }
                 }
             }
@@ -1464,7 +1557,7 @@ priv fn validate_subschema(
                     if (try compile_schema_regex(pk[pi], "patternProperties")) is .Ok(m) {
                         for ii in iidxs {
                             if regex.is_match(m, ik[ii]) {
-                                validate_subschema(root, pv[pi], iv[ii], child_path(path, ik[ii]), depth + 1, mut issues)
+                                validate_subschema(root, pv[pi], iv[ii], child_path(path, ik[ii]), depth + 1, mut budget, mut issues)
                             }
                         }
                     }
@@ -1499,7 +1592,7 @@ priv fn validate_subschema(
                         if v is std.json.Value.Bool { value: false } {
                             issues.push("${fmt_path(path)}: additional property \"${prop_name}\" is not allowed")
                         } else if !(v is std.json.Value.Bool { value: true }) {
-                            validate_subschema(root, v, iv[ii], child_path(path, prop_name), depth + 1, mut issues)
+                            validate_subschema(root, v, iv[ii], child_path(path, prop_name), depth + 1, mut budget, mut issues)
                         }
                     }
                 }
@@ -1509,7 +1602,7 @@ priv fn validate_subschema(
                 let in_len: u64 = if ik.len() < iv.len() { ik.len() } else { iv.len() }
                 for ii in sorted_unique_key_indices(ik, in_len) {
                     let key_val = std.json.Value.Str { value: ik[ii].clone() }
-                    validate_subschema(root, v, key_val, child_path(path, ik[ii]), depth + 1, mut issues)
+                    validate_subschema(root, v, key_val, child_path(path, ik[ii]), depth + 1, mut budget, mut issues)
                 }
             }
         } else if k == "dependentRequired" {
@@ -1540,7 +1633,7 @@ priv fn validate_subschema(
                 let dn: u64 = if dk.len() < dv.len() { dk.len() } else { dv.len() }
                 for di in sorted_unique_key_indices(dk, dn) {
                     if find_obj_field(ik, iidxs, dk[di]) is .Some(_) {
-                        validate_subschema(root, dv[di], instance, path, depth + 1, mut issues)
+                        validate_subschema(root, dv[di], instance, path, depth + 1, mut budget, mut issues)
                     }
                 }
             }
@@ -1561,7 +1654,7 @@ priv fn validate_subschema(
                                 }
                             }
                         } else {
-                            validate_subschema(root, dv[di], instance, path, depth + 1, mut issues)
+                            validate_subschema(root, dv[di], instance, path, depth + 1, mut budget, mut issues)
                         }
                     }
                 }
@@ -1569,15 +1662,17 @@ priv fn validate_subschema(
         } else if k == "allOf" {
             if v is std.json.Value.List { items } {
                 for i in 0..items.len() {
-                    validate_subschema(root, items[i], instance, path, depth + 1, mut issues)
+                    validate_subschema(root, items[i], instance, path, depth + 1, mut budget, mut issues)
+                    if budget.exhausted { return }
                 }
             }
         } else if k == "anyOf" {
             if v is std.json.Value.List { items } {
                 let matched = for i in 0..items.len() {
-                    if subschema_matches(root, items[i], instance, depth + 1) {
+                    if subschema_matches(root, items[i], instance, depth + 1, mut budget) {
                         break true
                     }
+                    if budget.exhausted { return }
                 } else {
                     false
                 }
@@ -1589,25 +1684,27 @@ priv fn validate_subschema(
             if v is std.json.Value.List { items } {
                 let matches: u64 = 0
                 for i in 0..items.len() {
-                    if subschema_matches(root, items[i], instance, depth + 1) {
+                    if subschema_matches(root, items[i], instance, depth + 1, mut budget) {
                         matches += 1
                     }
+                    if budget.exhausted { return }
                 }
                 if matches != 1 {
                     issues.push("${fmt_path(path)}: value matched ${matches} schemas in oneOf (expected exactly 1)")
                 }
             }
         } else if k == "not" {
-            if subschema_matches(root, v, instance, depth + 1) {
+            if subschema_matches(root, v, instance, depth + 1, mut budget) {
                 issues.push("${fmt_path(path)}: value must not match the \"not\" schema")
             }
+            if budget.exhausted { return }
         } else if k == "then" {
             if has_if && if_matched {
-                validate_subschema(root, v, instance, path, depth + 1, mut issues)
+                validate_subschema(root, v, instance, path, depth + 1, mut budget, mut issues)
             }
         } else if k == "else" {
             if has_if && !if_matched {
-                validate_subschema(root, v, instance, path, depth + 1, mut issues)
+                validate_subschema(root, v, instance, path, depth + 1, mut budget, mut issues)
             }
         }
     }

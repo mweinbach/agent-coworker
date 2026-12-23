@@ -43,7 +43,7 @@ pub struct MessagePage { pub messages: Vec<std.json.Value>, pub total: u64 }
 /// keeps the folder it runs in, so what's stored wins. One that was never saved belongs where it runs.
 pub fn RootThreads.includes_unsaved(list: RootThreads, thread_id: str, cwd: str) -> bool needs { std.sys.Fs } {
     let .Some(workspace) = list.workspace else { return true }
-    !list.elsewhere.contains(thread_id) && (cwd == workspace || config.same_workspace(cwd, workspace))
+    !list.elsewhere.contains(thread_id) && ((!cwd.is_empty() && cwd == workspace) || config.same_workspace(cwd, workspace))
 }
 
 /// Every chat that isn't an agent, most recently changed first. `workspace` keeps only those that ran there.
@@ -85,6 +85,7 @@ pub fn SessionDb.root_threads(mut db: SessionDb, workspace: Option<str>) -> Root
             LEFT JOIN thread_metadata m ON m.thread_id = s.session_id
             WHERE s.session_kind = 'root' AND s.parent_session_id IS NULL AND s.role IS NULL AND s.agent_type IS NULL
               AND NOT EXISTS (SELECT 1 FROM task_threads t WHERE t.session_id = s.session_id)
+            ORDER BY s.updated_at DESC, s.session_id ASC
             """)?
     })?
     let matches = PathMatches.new(workspace)
@@ -187,7 +188,7 @@ fn PathMatches.new(target: Option<str>) -> PathMatches { PathMatches { target: t
 
 fn PathMatches.has(mut m: PathMatches, path: str) -> bool needs { std.sys.Fs } {
     let .Some(target) = m.target else { return true }
-    if path == target { return true }
+    if !path.is_empty() && path == target { return true }
     if m.known.lookup(path) is .Some(answer) { return answer }
     let answer = config.same_workspace(path, target)
     m.known.insert(path.clone(), answer)

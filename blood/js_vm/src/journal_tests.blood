@@ -531,5 +531,76 @@ test "validate_against_json_schema checks malformed schemas, missing envelopes, 
     check_schema_valid(rec, r#"{"v":1,"next":{"v":2}}"#, mut failures)
     check_schema_invalid(rec, r#"{"v":1,"next":{"v":"bad"}}"#, mut failures)
 
+    // Percent-encoded $ref decoding (and rejection of invalid %XX)
+    let pct = r##"{"$defs":{"my item":{"type":"string"},"café":{"type":"integer"}},"type":"object","properties":{"a":{"$ref":"#/$defs/my%20item"},"b":{"$ref":"#/$defs/caf%C3%A9"}}}"##
+    check_schema_valid(pct, r#"{"a":"ok","b":3}"#, mut failures)
+    check_schema_invalid(pct, r#"{"a":1,"b":3}"#, mut failures)
+    let bad_pct = std.json.Value.parse(r##"{"$ref":"#/$defs/bad%ZZ"}"##)?
+    if (try validate_against_json_schema(bad_pct, .Some("1"))).is_ok() {
+        failures.push(r"expected invalid %ZZ $ref to fail")
+    }
+
+    // Diamond $ref graph (2^30 paths) stops promptly under MAX_SCHEMA_STEPS (including inside `not`).
+    let db = std.text.Builder.new()
+    db.push_str(r#"{"$defs":{"#)
+    for i in 0..30 {
+        if i > 0 { db.push_str(",") }
+        if i == 29 {
+            db.push_str(r#""d29":{"type":"integer"}"#)
+        } else {
+            let nxt = i + 1
+            db.push_str("\"d${i}\":{\"allOf\":[{\"$$ref\":\"#/$$defs/d${nxt}\"},{\"$$ref\":\"#/$$defs/d${nxt}\"}]}")
+        }
+    }
+    db.push_str(r##"},"$ref":"#/$defs/d0"}"##)
+    let diamond = std.json.Value.parse(db.finish())?
+    match validate_against_json_schema(diamond, .Some("1"))? {
+        SchemaValidation.Invalid { issues } => {
+            if issues.is_empty() || !issues[0].contains("budget") {
+                failures.push(r"expected budget issue on diamond $ref")
+            }
+        }
+        SchemaValidation.Ok { .. } => failures.push(r"expected diamond $ref to fail budget")
+    }
+    // `not` wrapping a budget-exhausting diamond must also fail closed (not return Ok).
+    let nb = std.text.Builder.new()
+    nb.push_str(r#"{"$defs":{"#)
+    for i in 0..30 {
+        if i > 0 { nb.push_str(",") }
+        if i == 29 {
+            nb.push_str(r#""d29":{"type":"string"}"#)
+        } else {
+            let nxt = i + 1
+            nb.push_str("\"d${i}\":{\"anyOf\":[{\"$$ref\":\"#/$$defs/d${nxt}\"},{\"$$ref\":\"#/$$defs/d${nxt}\"}]}")
+        }
+    }
+    nb.push_str(r##"},"not":{"$ref":"#/$defs/d0"}}"##)
+    let not_diamond = std.json.Value.parse(nb.finish())?
+    if validate_against_json_schema(not_diamond, .Some("1"))? is SchemaValidation.Ok { .. } {
+        failures.push("expected not(diamond) to fail closed")
+    }
+
+    // Non-finite JSON number canonicalizes to null.
+    let big_num = std.json.Value.parse("1e999")?
+    if canonicalize_json(big_num) != "null" {
+        failures.push("expected 1e999 to canonicalize to null")
+    }
+
+    // ensure_unlinked_cowork_path handles repeated slashes without slicing mid-segment.
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-trackb-path-")?
+        defer { let _ = try tmp.close() }
+        let base = std.path.join(tmp.path(), "a/b")
+        std.sys.Fs.make_dir_all(base)?
+        let target = "${tmp.path()}/a//b/c"
+        ensure_unlinked_cowork_path(base, target)?
+        let outside = std.path.join(tmp.path(), "outside")
+        std.sys.Fs.write_atomic(outside, std.bytes.of_str("x"))?
+        std.sys.Fs.symlink(outside, std.path.join(base, "link"))?
+        if (try ensure_unlinked_cowork_path(base, "${tmp.path()}/a//b/link")).is_ok() {
+            failures.push("expected symlink under double-slash path to be rejected")
+        }
+    }
+
     assert std.text.join(failures, "; ") == ""
 }

@@ -1,11 +1,12 @@
 /// `js_vm`: isolated JavaScript/TypeScript runtime and workflow replay journal,
 /// ported from `crates/cowork-js-vm`.
 ///
-/// Wave 1 covers `journal.blood` (canonical JSON, SHA-256 digests, run-id and
+/// Includes `journal.blood` (canonical JSON, SHA-256 digests, run-id and
 /// symlink-safe path checks, append-only replay journal, JSON Schema
-/// validation, and structured-output prompt/envelope helpers) and `realm.blood`
+/// validation, and structured-output prompt/envelope helpers), `realm.blood`
 /// (isolated module evaluation, resource limits, determinism modes, intrinsic
-/// sealing, and bounded console capture on top of `psychoscript` 0.10.3).
+/// sealing, and bounded console capture), `code_mode.blood`, and
+/// `workflow_vm.blood` on top of `psychoscript`.
 namespace js_vm
 
 /// Default per-isolate heap ceiling in bytes (`64 MiB`).

@@ -2,6 +2,7 @@
 namespace protocol.chart
 
 priv const MAX_ABS_VALUE: f64 = 1e12
+priv const TICK_FACTORS: [f64; 15] = [1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 7.5, 8.0, 10.0, 12.5, 15.0, 20.0]
 
 @derive(Copy, Eq, Show)
 pub enum Kind {
@@ -115,9 +116,8 @@ pub fn Chart.bounds(c: Chart) -> (f64, f64) {
     // Pick the smallest readable interval that covers both sides of zero with four divisions.
     let exp = std.f64.max(std.f64.floor(std.f64.log10((hi - lo) / 4.0)), -300.0)
     let magnitude = std.f64.pow(10.0, exp)
-    let factors: Vec<f64> = [1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 7.5, 8.0, 10.0, 12.5, 15.0, 20.0]
-    for i in 0..factors.len() {
-        let step = magnitude * factors[i]
+    for factor in TICK_FACTORS {
+        let step = magnitude * factor
         let below = std.f64.ceil(-lo / step)
         let above = std.f64.ceil(hi / step)
         if below + above <= 4.0 {
@@ -149,7 +149,7 @@ pub fn tick(v: f64) -> str {
 }
 
 priv fn valid_label(s: str, max_chars: u64) -> bool {
-    if s.trim() == "" { return false }
+    if std.text.trim_view(s).is_empty() { return false }
     let count: u64 = 0
     for c in s.chars() {
         if is_control(c) { return false }

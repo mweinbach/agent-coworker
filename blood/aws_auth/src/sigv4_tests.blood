@@ -402,6 +402,53 @@ test "sigv4 redacts custom session_token_name_override in QueryParams and caller
     }
     let out_hdr = sign_v4(p_hdr, [], suite_creds(.None))?
     assert !out_hdr.canonical_request_redacted.contains("custom-hdr-secret-99")
-    assert out_hdr.canonical_request_redacted.contains("x-custom-api-key:<redacted len=")
+    assert out_hdr.canonical_request_redacted.contains("x-custom-api-key:<redacted>\n")
+    assert !out_hdr.canonical_request_redacted.contains("len=")
     assert out_hdr.canonical_request_redacted.contains("x-plain:visible-ok")
+}
+
+test "sigv4 QueryParams validates expires_in_secs, marks authorization sensitive, and supports wipe" {
+    let ts = parse_rfc3339_ms(SUITE_TIME)?
+    let bad_zero = SigningSettings.default_settings()
+    bad_zero.signature_location = .QueryParams
+    bad_zero.expires_in_secs = 0
+    assert (try sign_v4(SigV4Params { method: "GET", url: "https://example.amazonaws.com/", aws_region: "us-east-1", service: "service", timestamp_ms: ts, settings: move bad_zero }, [], suite_creds(.None))).is_err()
+
+    let bad_high = SigningSettings.default_settings()
+    bad_high.signature_location = .QueryParams
+    bad_high.expires_in_secs = 604_801
+    assert (try sign_v4(SigV4Params { method: "GET", url: "https://example.amazonaws.com/", aws_region: "us-east-1", service: "service", timestamp_ms: ts, settings: move bad_high }, [], suite_creds(.None))).is_err()
+
+    let ok_min = SigningSettings.default_settings()
+    ok_min.signature_location = .QueryParams
+    ok_min.expires_in_secs = 1
+    assert (try sign_v4(SigV4Params { method: "GET", url: "https://example.amazonaws.com/", aws_region: "us-east-1", service: "service", timestamp_ms: ts, settings: move ok_min }, [], suite_creds(.None))).is_ok()
+
+    let ok_max = SigningSettings.default_settings()
+    ok_max.signature_location = .QueryParams
+    ok_max.expires_in_secs = 604_800
+    let qp_out = sign_v4(SigV4Params { method: "GET", url: "https://example.amazonaws.com/", aws_region: "us-east-1", service: "service", timestamp_ms: ts, settings: move ok_max }, [], suite_creds(.Some("a-very-long-presigned-session-token-over-23-bytes")))?
+    qp_out.wipe()
+    assert qp_out.signature.is_empty() && qp_out.query_params.is_empty()
+
+    let out = sign_v4(SigV4Params { method: "GET", url: "https://example.amazonaws.com/", aws_region: "us-east-1", service: "service", timestamp_ms: ts }, [], suite_creds(.Some("long-session-token-over-twenty-three-bytes")))?
+    let saw_auth = false
+    for i in 0..out.headers.len() {
+        if out.headers[i].name == "authorization" {
+            assert out.headers[i].sensitive
+            saw_auth = true
+        }
+    }
+    assert saw_auth
+    let hdrs: Vec<HttpHeader> = [
+        HttpHeader { name: "Authorization", value: "Bearer old-long-secret-value-exceeding-23-bytes", sensitive: true },
+        HttpHeader { name: "X-Custom", value: "keep", sensitive: false },
+    ]
+    apply_headers(mut hdrs, out.headers)
+    assert hdrs.len() == 4
+    assert find_header(hdrs, "authorization") != .Some("Bearer old-long-secret-value-exceeding-23-bytes")
+    wipe_headers(mut hdrs)
+    assert hdrs.is_empty()
+    out.wipe()
+    assert out.signature.is_empty() && out.headers.is_empty()
 }

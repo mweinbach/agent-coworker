@@ -159,10 +159,10 @@ priv fn add_task_versions(mut tx: bsqlite.Database) needs { std.sys.Fs } fails {
 
 /// Adds the columns `table` doesn't have yet. Names and types are ours, never input.
 priv fn add_columns(mut tx: bsqlite.Database, table: str, columns: [(str, str)]) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let have = table_columns(mut tx, table)?
+    let have = [std.text.ascii_lower_str(c) for c in table_columns(mut tx, table)?]
     for i in 0..columns.len {
         let (name, kind) = columns[i]
-        if !have.contains(name) { run(mut tx, "ALTER TABLE ${table} ADD COLUMN ${name} ${kind}")? }
+        if !have.contains(std.text.ascii_lower_str(name)) { run(mut tx, "ALTER TABLE ${table} ADD COLUMN ${name} ${kind}")? }
     }
 }
 

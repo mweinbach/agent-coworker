@@ -12,7 +12,7 @@ pub fn SessionDb.delete_tree(mut db: SessionDb, session_id: str, if_archived_at:
     std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
 } fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
     let now = config.now_iso()
-    db.write("delete_session", |mut tx: bsqlite.Database| -> Vec<str> {
+    let deleted = db.write("delete_session", |mut tx: bsqlite.Database| -> Vec<str> {
         if if_archived_at is .Some(expected) {
             let archived = tx.query_params(
                 "SELECT 1 FROM thread_metadata m JOIN sessions s ON s.session_id = m.thread_id
@@ -27,6 +27,8 @@ pub fn SessionDb.delete_tree(mut db: SessionDb, session_id: str, if_archived_at:
         delete_rows(mut tx, tree, now)?
         tree
     })?
+    for id in deleted { let _ = db.unsaved_failures.remove(id) }
+    deleted
 }
 
 /// Deletes rows a late writer added for sessions that are already gone. It never looks for more ids.

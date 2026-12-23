@@ -51,6 +51,10 @@ priv fn lock_one(path: str, started: u64, options: FileLockOptions) -> bsqlite.D
     std.sys.Clock, std.sys.Fs
 } fails { Error, std.sys.IoError } {
     create_private_file(path)?
+    let st = std.sys.Fs.lstat(path)?
+    if !(st.kind is .File) {
+        fail Error.LockFailed { path: path.clone(), message: "lock file is a link or not a regular file" }
+    }
     loop {
         match move (try open_locked(path)) {
             .Ok(db) => return move db,
@@ -58,7 +62,9 @@ priv fn lock_one(path: str, started: u64, options: FileLockOptions) -> bsqlite.D
                 if !(e is .Busy) { fail Error.LockFailed { path: path.clone(), message: std.text.show(e) } }
                 let waited = (std.sys.Clock.now() - started) / 1_000_000
                 if waited >= options.timeout_ms { fail Error.LockTimeout { path: path.clone(), waited_ms: waited } }
-                std.sys.Clock.sleep(std.time.millis(std.num.max(options.retry_ms, 1).to_i64()))
+                let remaining = options.timeout_ms - waited
+                let pause = std.num.min(std.num.clamp(options.retry_ms, 1, 60_000), std.num.max(remaining, 1))
+                std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
             }
         }
     }

@@ -1,7 +1,6 @@
 /// Shared constants, types, and content-hashing helpers for `visualization`.
 ///
-/// Ported from `crates/cowork-visualization` (Wave 1: static SVG/HTML sanitization,
-/// hashing, and rasterizer service boundary; the GenUI runtime joins in Wave 2).
+/// Ported from `crates/cowork-visualization`.
 namespace visualization
 
 /// Maximum UTF-8 byte length accepted by the SVG sanitizer (64 KiB).
@@ -26,12 +25,7 @@ pub struct RenderedSvg {
 /// used to key cached inline SVG rasterizations.
 /// Matches `cowork_visualization::svg_markup_hash`.
 pub fn svg_markup_hash(markup: str) -> str {
-    let digest = std.crypto.sha256(std.bytes.of_str(markup))
-    let out = std.text.Builder.with_capacity(64)
-    for i in 0..32 {
-        out.push_hex(digest[i].to_u64(), 2, .Lower)
-    }
-    out.finish()
+    js_compile.sha256_hex(markup)
 }
 
 priv fn svg_err(message: str) -> SvgError {

@@ -1,16 +1,16 @@
-/// Sandboxed workflow metadata inspection and execution on `psychoscript` 0.10.3, ported from
+/// Sandboxed workflow metadata inspection and execution on `psychoscript`, ported from
 /// `crates/cowork-js-vm/src/workflow_vm.rs`.
 ///
 /// Reuses `js_compile` (`compile_workflow_source`, `prepare_workflow_module_js`) and `js_vm`'s
 /// `realm` helpers (`run_psychoscript_pure`, `realm_seal_js`, `compute_limits`, `parse_json_envelope`,
 /// `STRIPPED_GLOBALS`, `WORKFLOW_CLOCK_DENY_MESSAGE`, `WORKFLOW_RANDOM_DENY_MESSAGE`).
 ///
-/// Known `psychoscript` 0.10.3 (Blood) vs `0.4.0` (Rust) differences (matching `realm.blood`):
+/// Known `psychoscript` (Blood) vs `0.4.0` (Rust) differences (matching `realm.blood`):
 /// - Runs synchronously via `ps.run_pure` with `HOST_FLAG_SYNC` host callbacks (staying within
 ///   `js_vm`'s `caps: [.Fs, .Clock]` with no `.Scheduler` / async task runtime or detached-thread
 ///   abort). `Promise.all`, `parallel`, `pipeline`, and `judge` therefore invoke
 ///   [[WorkflowVmBridge.run_agent]] sequentially in call order rather than concurrently, and a
-///   single blocking `run_agent` call cannot be preempted mid-call. (`psychoscript` 0.10.3 also
+///   single blocking `run_agent` call cannot be preempted mid-call. (`psychoscript` also
 ///   exposes `ps.rt_eval_resumable_batch` / `ps.rt_resume_call` over `ps.OsAbi` for when Step 7/8
 ///   wires concurrent execution with `.Scheduler`.)
 /// - Unsettled promises with no host call (e.g. `await new Promise(() => {})`) fail fast with
@@ -18,9 +18,10 @@
 ///   behind an async keepalive future until `timeout_ms` or cancellation.
 /// - Cooperative cancellation (`WorkflowVmRunOptions.cancelled` and
 ///   `WorkflowVmBridge.is_cancelled`) and the wall-clock `run_timeout_ms` deadline are checked
-///   before start and around every `meta` / `agent` bridge call; any terminal failure invokes
-///   `WorkflowVmBridge.on_cancel` at most once. Bytecode loops are still interrupted by
-///   `ps.Limits.timeout_ms`, `slice_ms`, and optional `max_steps` at VM fuel checks.
+///   before start and around every `meta` / `phase` / `log` / `agent` bridge call; any terminal
+///   failure invokes `WorkflowVmBridge.on_cancel` at most once. Bytecode loops are still
+///   interrupted by `ps.Limits.timeout_ms` and optional `max_steps` at VM fuel checks (`slice_ms`
+///   stays `.None` while host calls are synchronous).
 /// - Because `ps.Value.Function` cannot carry a host-function closure inside an object, the four
 ///   bridge functions (`meta`, `phase`, `log`, `agent`) are registered as globals, captured into
 ///   `__cw_raw`, overwritten/deleted on the real `globalThis`, and shadowed to `undefined` inside
@@ -235,9 +236,8 @@ priv fn wf_validate_meta_text(
 priv const WF_INSPECT_PREFIX: str = r#"
 const __cw_stringify = JSON.stringify;
 const __cw_parse = JSON.parse;
-const __cw_load = ((globalThis) => {
+const __cw_load = ((globalThis, console) => {
   const __cowork_keepalive = undefined;
-  const __cw_keep = undefined;
   const __cw_log = undefined;
   const __cw_rand = undefined;
   const __cw_con = undefined;
@@ -250,7 +250,7 @@ const __cw_load = ((globalThis) => {
 "#
 
 priv const WF_INSPECT_SUFFIX: str = r#";
-})(__cw_gt);
+})(__cw_gt, __cw_con);
 const __cw_ns = await __cw_load();
 const __cw_meta = __cw_ns.meta === undefined ? null : __cw_ns.meta;
 return __cw_stringify({
@@ -369,9 +369,8 @@ let parallel;
 let pipeline;
 let compact;
 let judge;
-const __cw_load = ((globalThis) => {
+const __cw_load = ((globalThis, console) => {
   const __cowork_keepalive = undefined;
-  const __cowork_wf_bootstrap = undefined;
   const __cowork_wf_meta = undefined;
   const __cowork_wf_phase = undefined;
   const __cowork_wf_log = undefined;
@@ -379,14 +378,13 @@ const __cw_load = ((globalThis) => {
   const __cw_log = undefined;
   const __cw_rand = undefined;
   const __cw_con = undefined;
-  const __cw_keep = undefined;
   const __cw_gt = undefined;
   const __cw_raw = undefined;
   const __cw_load = undefined;
 "#
 
 priv const WF_RUN_MID_1: str = r#";
-})(__cw_gt);
+})(__cw_gt, __cw_con);
 return await (async () => {
   const rawMeta = __cw_raw.meta;
   const rawPhase = __cw_raw.phase;
@@ -806,9 +804,12 @@ priv fn wf_handle_meta(
 priv fn wf_handle_phase(
     st: std.sync.Shared<std.sync.Mutex<WfHostState>>,
     args: Vec<ps.Value>,
-) -> ps.Return needs { WorkflowVmBridge } {
+) -> ps.Return needs { WorkflowVmBridge, std.sys.Clock } {
+    if wf_check_stop(st) {
+        return ps.Return.Interrupt
+    }
     let title = wf_arg_string(args, 0)
-    let clipped = wf_clip_event_string(title, WF_MAX_PHASE_CHARS, WF_MAX_PHASE_BYTES)
+    let clipped = clip_str_chars_and_bytes(title, WF_MAX_PHASE_CHARS, WF_MAX_PHASE_BYTES)
     let byte_cost: u64 = if clipped.is_empty() { 1 } else { clipped.len() }
     if !wf_reserve_event(st, WfEventKind.Phase, byte_cost) {
         return ps.Return.Value { value: ps.Value.Undefined }
@@ -827,20 +828,29 @@ priv fn wf_handle_phase(
         wf_notify_cancel_once(st)
         return ps.Return.Interrupt
     }
+    if wf_check_stop(st) {
+        return ps.Return.Interrupt
+    }
     ps.Return.Value { value: ps.Value.Undefined }
 }
 
 priv fn wf_handle_log(
     st: std.sync.Shared<std.sync.Mutex<WfHostState>>,
     args: Vec<ps.Value>,
-) -> ps.Return needs { WorkflowVmBridge } {
+) -> ps.Return needs { WorkflowVmBridge, std.sys.Clock } {
+    if wf_check_stop(st) {
+        return ps.Return.Interrupt
+    }
     let message = wf_arg_string(args, 0)
-    let clipped = wf_clip_event_string(message, WF_MAX_LOG_CHARS, WF_MAX_LOG_BYTES)
+    let clipped = clip_str_chars_and_bytes(message, WF_MAX_LOG_CHARS, WF_MAX_LOG_BYTES)
     let byte_cost: u64 = if clipped.is_empty() { 1 } else { clipped.len() }
     if !wf_reserve_event(st, WfEventKind.Log, byte_cost) {
         return ps.Return.Value { value: ps.Value.Undefined }
     }
     WorkflowVmBridge.on_log(clipped)
+    if wf_check_stop(st) {
+        return ps.Return.Interrupt
+    }
     ps.Return.Value { value: ps.Value.Undefined }
 }
 
@@ -915,7 +925,7 @@ priv layer WfHost(move st: std.sync.Shared<std.sync.Mutex<WfHostState>>): ps.Hos
     fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
 }
 
-/// Executes a pre-compiled workflow module inside an isolated `psychoscript` 0.10.3 runtime with
+/// Executes a pre-compiled workflow module inside an isolated `psychoscript` runtime with
 /// `DeterminismMode.WorkflowTraps`, frozen intrinsics, the `1_000`-agent ceiling, bounded
 /// `phase`/`log` events, and synchronous [[WorkflowVmBridge]] callbacks.
 pub fn execute_workflow_module(
@@ -931,17 +941,15 @@ pub fn execute_workflow_module(
     }
 
     let timeout_ms: u64 = if opts.run_timeout_ms == 0 { 1 } else { opts.run_timeout_ms }
-    let slice_timeout_ms: u64 = if timeout_ms < DEFAULT_WALL_CLOCK_TIMEOUT_MS {
-        timeout_ms
-    } else {
-        DEFAULT_WALL_CLOCK_TIMEOUT_MS
-    }
     let max_memory_bytes: u64 = if opts.max_memory_bytes < WF_MIN_HEAP_BYTES {
         WF_MIN_HEAP_BYTES
     } else {
         opts.max_memory_bytes
     }
     let program = wf_build_workflow_program(module_fn_js, opts.budget_total, opts.args_json)
+    // Pass `.None` for `slice_ms` while host calls are synchronous: `psychoscript` does not
+    // pause `slice_ms` across `host_invoke_blood`, so `wall_clock_timeout_ms` + `max_steps`
+    // govern until resumable host calls land.
     let computed = compute_limits(
         IsolateLimits {
             max_memory_bytes,
@@ -950,7 +958,7 @@ pub fn execute_workflow_module(
             max_steps: opts.max_steps,
             freeze_intrinsics: true,
         },
-        .Some(slice_timeout_ms),
+        .None,
         program.len(),
     )
 
@@ -1020,7 +1028,7 @@ pub fn execute_workflow_module(
         parse_json_envelope(
             outcome,
             timeout_ms,
-            .Some(slice_timeout_ms),
+            .None,
             max_memory_bytes,
             computed.max_steps,
             "workflow returned invalid JSON",
@@ -1045,25 +1053,6 @@ priv fn wf_arg_string(args: Vec<ps.Value>, index: u64) -> str {
     match args.get_view(index) {
         .Some(v) => v.text() ?? "",
         .None => "",
-    }
-}
-
-priv fn wf_clip_event_string(raw: str, max_chars: u64, max_bytes: u64) -> str {
-    let n = raw.len()
-    let pos: u64 = 0
-    let chars: u64 = 0
-    while pos < n && chars < max_chars {
-        let dec = std.text.decode_char(raw, pos)
-        if pos + dec.len > max_bytes {
-            break
-        }
-        pos += dec.len
-        chars += 1
-    }
-    if pos >= n {
-        raw.clone()
-    } else {
-        raw[0..pos].clone()
     }
 }
 

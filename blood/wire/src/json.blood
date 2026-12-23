@@ -30,7 +30,7 @@ pub enum Format {
     Sha256Uri,
     /// Lowercase letters, digits, `.`, `_` and `-`, starting with a letter or a digit.
     Slug,
-    /// Named in the schema and not checked here.
+    /// A URI with an ASCII scheme (`scheme:...`) and no whitespace or control characters.
     Uri,
 }
 
@@ -60,9 +60,11 @@ pub enum Format {
 ///   `Map<str, std.json.Value>`. Without it an open object's unknown keys are dropped.
 ///
 /// Rules on a value reach through `Option`, `Vec` and `Map` to the string or number inside:
-/// - `min` and `max`: bounds on a number, or on a string's length. `above` excludes the bound.
-/// - `non_empty`: short for `min: 1` on a string. A string of only spaces counts as empty, which the
-///   schema doesn't say.
+/// - `min` and `max`: bounds on a number, or on a string's length in Unicode scalar values
+///   (matching JSON Schema; differs from UTF-8 bytes and from JS UTF-16 code units above U+FFFF).
+///   `above` excludes the bound.
+/// - `non_empty`: requires at least one non-whitespace character (and raises `min` to at least `1`
+///   without lowering a larger `min`). The schema writes `minLength` only, not the whitespace rule.
 /// - `format`: see [[Format]].
 /// - `min_items`, `max_items`, `unique`: rules on the outermost `Vec`.
 pub struct Attrs {
@@ -93,8 +95,8 @@ pub struct Attrs {
 @deriver(wire.derive_json, attrs: wire.Attrs, uses: [
     wire.rules, wire.shape, wire.field, wire.finish, wire.constant, wire.choice, wire.union,
     wire.check_keys, wire.required, wire.optional, wire.optional_or_null, wire.defaulted, wire.always, wire.rest_of, wire.word_of, wire.tag_of,
-    wire.attempt, wire.explain, wire.furthest,
-    wire.open_object, wire.close_object, wire.put_key, wire.put_optional, wire.put_unless_default, wire.put_rest, wire.put_text, wire.put_literal,
+    wire.attempt, wire.explain, wire.try_decode, wire.furthest,
+    wire.open_object, wire.close_object, wire.put_key, wire.put_optional, wire.put_unless_default, wire.put_rest, wire.put_rest_except, wire.put_text, wire.put_literal,
     wire.Format,
 ])
 pub trait Json {

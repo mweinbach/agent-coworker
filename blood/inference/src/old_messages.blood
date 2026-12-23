@@ -60,7 +60,7 @@ priv fn old_date(raw: std.json.Value) -> Option<str> {
     let .Some(ms) = first_of(raw, ["timestamp"]) else { return .None }
     let .Some(ms) = ms.as_i64() else { return .None }
     if ms > MAX_MILLIS || ms < -MAX_MILLIS { return .None }
-    .Some(config.iso_millis(std.time.Timestamp { ns: ms * 1_000_000 }))
+    .Some(config_core.iso_millis(std.time.Timestamp { ns: ms * 1_000_000 }))
 }
 
 /// About 285 years from 1970, as far as nanoseconds reach.
@@ -150,9 +150,9 @@ priv fn old_arguments(part: std.json.Value, names: [str]) -> Map<str, std.json.V
     let .Some(v) = first_of(part, names) else { return Map.new() }
     if v.as_str() is .Some(text) {
         let parsed = std.json.Value.parse(text) catch { std.json.Bad { .. } => return Map.new() }
-        return config.object_of(parsed) ?? Map.new()
+        return config_core.object_of(parsed) ?? Map.new()
     }
-    config.object_of(v) ?? Map.new()
+    config_core.object_of(v) ?? Map.new()
 }
 
 // Google's own tools.
@@ -215,12 +215,26 @@ priv fn media_of(part: std.json.Value, kind: str) -> Option<(MediaKind, MediaSou
 /// `data` is a `data:` address, a web address, or base64.
 priv fn media_source(data: str, mime: Option<str>) -> Option<MediaSource> {
     if data == "" { return .None }
-    if data.starts_with("http://") || data.starts_with("https://") { return .Some(MediaSource.Url { url: data.clone(), mime_type: mime.clone() }) }
-    if !data.starts_with("data:") {
+    let lower_prefix = std.bytes.Bytes.with_capacity(8)
+    let raw = std.bytes.of_str(data)
+    for i in 0..std.num.min(raw.len(), 8) {
+        let b = raw[i]
+        if b >= 128 { break }
+        lower_prefix.push_byte(std.text.ascii_lower(b))
+    }
+    let head_lower = lower_prefix.into_str_lossy()
+    if head_lower.starts_with("http://") || head_lower.starts_with("https://") {
+        return .Some(MediaSource.Url { url: data.clone(), mime_type: mime.clone() })
+    }
+    if !head_lower.starts_with("data:") {
         return mime.clone().map() { move mime_type => MediaSource.Base64 { mime_type, data: data.clone() } }
     }
     let comma = data.find(",") catch { NotFound { .. } => return .None }
-    let named = data[5..comma].clone().split(";")[0].clone()
+    let meta = data[5..comma].clone()
+    let parts = meta.split(";")
+    let is_base64 = parts.len() >= 2 && std.text.ascii_lower_str(parts[parts.len() - 1].trim()) == "base64"
+    if !is_base64 { return .None }
+    let named = parts[0].clone()
     let .Some(mime_type) = if named != "" { Option.Some(named) } else { mime.clone() } else { return .None }
     .Some(MediaSource.Base64 { mime_type, data: data[comma + 1..data.len()].clone() })
 }

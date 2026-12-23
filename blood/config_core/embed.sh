@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Writes src/bundled.blood, the JSON files from ../../config that Rust embeds with `include_str!`.
+# Writes src/bundled.blood, the JSON files from ../../config that `config_core` embeds.
 # Blood can't embed a file, so its text becomes a string literal. Git ignores the result, and a test
 # fails when it's out of date.
 set -euo pipefail
@@ -7,16 +7,16 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 
 literal() {
   printf '"'
-  LC_ALL=C sed -e 's/[\\"$]/\\&/g' -e 's/$/\\n/' "$1" | tr -d '\n'
+  LC_ALL=C sed -e 's/[\\"$]/\\&/g' -e $'s/\r/\\\\r/g' -e 's/$/\\n/' "$1" | tr -d '\n'
   printf '"'
 }
 
 {
   echo "// Written by embed.sh from ../../config. Don't edit."
-  echo "namespace config"
+  echo "namespace config_core"
   for name in defaults providers models-dev; do
     printf '\n/// `config/%s.json`.\n' "$name"
-    printf 'const %s_JSON: str = ' "$(tr 'a-z-' 'A-Z_' <<<"$name")"
+    printf 'pub const %s_JSON: str = ' "$(tr 'a-z-' 'A-Z_' <<<"$name")"
     literal "../../config/$name.json"
     echo
   done

@@ -1,0 +1,31 @@
+/// Umbrella entry keeping every first-party Blood package reachable for Windows IR emission.
+namespace windows_check
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 999_999 {
+            let _ = wire.Format.DateTime.describe()
+            let _ = protocol.WEBSOCKET_PROTOCOL_VERSION
+            let _ = protocol_schema.run_cli(args.view_of())
+            let _ = js_compile.sha256_hex("ok")
+            let journal = try js_vm.WorkflowJournal.open(js_vm.WorkflowJournalOpenOptions { project_cowork_dir: "c", run_id: "wf_1" })
+            if journal.is_err() { return 1 }
+            let _ = visualization.svg_markup_hash("<svg/>")
+            let _ = aws_auth.CredentialCache.new()
+            let specs: Option<config_core.ProviderSpecs> = try config_core.ProviderSpecs.bundled()
+            if specs.is_none() { return 1 }
+            let wrote = try config.write_text_atomic("p", "t", .None)
+            if wrote.is_err() { return 1 }
+            let _ = config.is_confined_below("a", "b")
+            let _ = storage.process_alive(1)
+            let opened: Option<storage.SessionDb> = try storage.SessionDb.open(storage.OpenOptions { root_dir: "r" })
+            match move opened {
+                .Some(db) => storage.SessionDb.close(move db)
+                .None => return 1
+            }
+            let _ = inference.format_cost(1.0)
+        }
+    }
+    0
+}

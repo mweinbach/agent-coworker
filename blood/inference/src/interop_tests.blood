@@ -31,9 +31,9 @@ priv fn str_in(v: std.json.Value, key: str) -> str { text_of(v, [key.clone()]) ?
 
 priv fn has(v: std.json.Value, key: str) -> bool { v.get_view(key).is_some() }
 
-priv fn object_in(v: std.json.Value, key: str) -> Map<str, std.json.Value> { config.object_of(get(v, key)) ?? Map.new() }
+priv fn object_in(v: std.json.Value, key: str) -> Map<str, std.json.Value> { config_core.object_of(get(v, key)) ?? Map.new() }
 
-priv fn objects_in(v: std.json.Value, key: str) -> Vec<Map<str, std.json.Value>> { [config.object_of(x) ?? Map.new() for x in items_of(get(v, key))] }
+priv fn objects_in(v: std.json.Value, key: str) -> Vec<Map<str, std.json.Value>> { [config_core.object_of(x) ?? Map.new() for x in items_of(get(v, key))] }
 
 /// Whether two values are equal, whatever the order of their keys and whether `1` is written `1.0`.
 priv fn same(a: std.json.Value, b: std.json.Value) -> bool {
@@ -78,7 +78,7 @@ test "JSON that ends too soon" {
         for c in rows(cases("partialJson")?) {
             let text = str_in(c, "text")
             check_same(text, partial_json(text), get(c, "value"))
-            check_same(text, config.object_value(partial_object(text)), get(c, "object"))
+            check_same(text, config_core.object_value(partial_object(text)), get(c, "object"))
         }
     }
 }
@@ -122,7 +122,7 @@ test "which price a model gets" {
     provide { std.sys.Host } {
         let all = cases("prices")?
         let prices = Prices.load(std.sys.EnvMap.from([(PRICES_ENV.clone(), str_in(all, "own"))])?)
-        let (specs, catalog) = (config.ProviderSpecs.bundled()?, config.ModelsDevSnapshot.bundled()?)
+        let (specs, catalog) = (config_core.ProviderSpecs.bundled()?, config_core.ModelsDevSnapshot.bundled()?)
         for c in rows(get(all, "models")) {
             let model = str_in(c, "model")
             let price = prices.of(provider_in(c)?, model, specs, catalog)
@@ -263,10 +263,10 @@ priv fn event_of(v: std.json.Value) -> StreamEvent fails { NotFound, wire.Invali
         "thinking_start" => .ThinkingStart { stream_id, mode: mode_in(v) }
         "thinking_delta" => .ThinkingDelta { stream_id, mode: mode_in(v), delta }
         "thinking_end" => .ThinkingEnd { stream_id, mode: mode_in(v), text }
-        "tool_call_start" => .ToolCallStart { key, name, initial_args: config.object_of(get(v, "initial_args")) }
+        "tool_call_start" => .ToolCallStart { key, name, initial_args: config_core.object_of(get(v, "initial_args")) }
         "tool_call_delta" => .ToolCallDelta { key, name, delta }
         "tool_call_end" => .ToolCallEnd {
-            key, name, arguments: config.object_of(get(v, "arguments")), retry_of: text_of(v, ["retry_of"]),
+            key, name, arguments: config_core.object_of(get(v, "arguments")), retry_of: text_of(v, ["retry_of"]),
             input_digest: if has(v, "input_digest") { .Some(wire.decode<protocol.InputDigest>(get(v, "input_digest"))?) } else { .None },
         }
         "tool_approval_requested" => .ToolApprovalRequested { key, name, approval: wire.decode<protocol.ToolCallApproval>(get(v, "approval"))? }
@@ -293,7 +293,10 @@ test "what the app is told during a turn" {
                     if n.without_retries() is .Some(old) { old_app.push(json_of_notice(old)) }
                 }
             }
-            for n in p.end_step() { all.push(json_of_notice(n)) }
+            for n in p.end_step() {
+                all.push(json_of_notice(n))
+                if n.without_retries() is .Some(old) { old_app.push(json_of_notice(old)) }
+            }
             assert visible == [x.as_bool() ?? false for x in items_of(get(c, "visible"))]
             check_same("notices", list_value(all), get(c, "notices"))
             check_same("notices without retries", list_value(old_app), get(c, "withoutRetries"))

@@ -12,7 +12,7 @@ You need Clang 16 or newer. Then run this from the repository root, and again wh
 blood/update.sh
 ```
 
-It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `regex` and `verify` packages from the same Blood release in `pkg/`. It also runs `config/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
+It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `regex` and `verify` packages from the same Blood release in `pkg/`. It also runs `config_core/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
 
 On Linux, `clang` and `lld` must be the same major version. Clang 20 with lld 18 fails at link time with `Invalid attribute group entry` (pass `BLOOD_CC=clang-20` if `/usr/bin/clang` is older).
 
@@ -21,14 +21,12 @@ On Linux, `clang` and `lld` must be the same major version. Clang 20 with lld 18
 Run these from `blood/`:
 
 ```sh
-blood check --all-errors
-blood lint wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/ config/ storage/ inference/
-blood test wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/ config/ storage/ inference/
+./check.sh
 ```
 
-`lint` and `test` are scoped to our packages so upstream advice and test suites in `vendor/` and `pkg/` stay out of our run. CI runs the same three (with `--all-reaching` on `blood test`) on macOS and Linux.
+That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped to every first-party package returned by `./packages.sh` (derived directly from `workspace.blood`), so upstream advice and test suites in `vendor/` and `pkg/` stay out of our run. Pass `check`, `lint`, or `test` plus extra flags (e.g. `./check.sh test --all-reaching`) to run one phase. CI uses the same `./check.sh` helper on macOS and Linux.
 
-`.blood/` is the compiler's local store. `vendor/`, `pkg/` and `config/src/bundled.blood` come from `update.sh`. Git ignores all four.
+`.blood/` is the compiler's local store. `vendor/`, `pkg/` and `config_core/src/bundled.blood` come from `update.sh`. Git ignores all four.
 
 ## Packages
 
@@ -41,12 +39,14 @@ blood test wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aw
 | `js_vm/` | `js_vm` | `crates/cowork-js-vm` runtime | Done (`journal`, `realm`, `code_mode`, `workflow_vm`; `caps: [.Fs, .Clock]`) |
 | `visualization/` | `visualization` | `crates/cowork-visualization` (SVG sanitizer + GenUI runtime) | Done (`caps: []`; rasterization behind `SvgRasterizer`) |
 | `aws_auth/` | `aws_auth` | `crates/cowork-providers/src/bedrock/auth.rs` | Done (pure SigV4 + credential state machine; `caps: []`) |
-| `config/` | `config` | `crates/cowork-config` | Done. Paths, settings, provider specs, the model catalog, file locks, the JSON stores and the move from `.agent` to `.cowork` |
+| `config_core/` | `config_core` | Pure slice of `crates/cowork-config` | Done (`caps: []`). Provider specs, models.dev catalog, JSON/time helpers, and bundled JSON snapshots |
+| `config/` | `config` | `crates/cowork-config` | Done. Paths, settings, model overlays, file locks, JSON stores, models.dev disk cache, and `.agent` → `.cowork` migration |
 | `storage/` | `storage` | `crates/cowork-storage` | Done, except for tasks. Chats, snapshots, sections and journals in `sessions.db`, and memories in `memory.sqlite` |
-| `inference/` | `inference` | `crates/cowork-inference` | Done. Messages, stream events, partial JSON, prices, session costs, the turn projector, continuations and retries |
+| `inference/` | `inference` | `crates/cowork-inference` | Done (`caps: [.Clock, .Random]`). Messages, stream events, partial JSON, prices, session costs, turn projector, continuations and retries |
+| `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package for the Linux → Windows `--emit ir` CI check |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |
 
-To add one, create a folder with a `package.blood`, list it in `workspace.blood`, and add a row here. Set `caps` to the least the package needs. Pure code gets `caps: []`, which stops it from touching files, the network or the clock.
+To add one, create a folder with a `package.blood`, list it in `workspace.blood` (which `./packages.sh` and CI pick up automatically), import a reachable entry point in `windows_check/` so Windows cross-compilation checks it, and add a row here. Set `caps` to the least the package needs. Pure code gets `caps: []`, which stops it from touching files, the network or the clock.
 
 ## Test the database against Rust
 
@@ -82,10 +82,10 @@ COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-inference blood_
 
 ## Change the built-in settings, providers or models.dev catalog
 
-Rust embeds `config/defaults.json`, `config/providers.json` and `config/models-dev.json` from the repository root. Blood can't embed files, so `config/embed.sh` writes them into `config/src/bundled.blood`. Run it after you change one of them or run `bun run models:sync`. A test fails if you forget:
+Blood can't embed files, so `config_core/embed.sh` writes `config/defaults.json`, `config/providers.json` and `config/models-dev.json` from the repository root into `config_core/src/bundled.blood`. Run it after you change one of them or run `bun run models:sync`. A test fails if you forget:
 
 ```sh
-config/embed.sh
+config_core/embed.sh
 ```
 
 ## Change the protocol
@@ -105,7 +105,7 @@ A method is one line in an enum in `protocol/src/methods.blood`, and its params 
 @wire.Methods(name: "thread/read") ThreadRead(ThreadReadParams),
 ```
 
-`wire/src/json.blood` lists every attribute a field can have, such as `optional`, `non_empty` and `max_items`. They end up both in the schema and in the check the server runs.
+`wire/src/json.blood` lists every attribute a field can have, such as `optional`, `non_empty` and `max_items`. They end up in both the schema and the decoder check (except where noted in `wire/src/json.blood`, such as `lenient` accepting `null` for missing optional fields, `non_empty` rejecting whitespace-only strings, and `Format.Uri`).
 
 The `task/*` methods are the exception. Task mode is deprecated, so they have no Blood types and the generator copies them from the old file unchanged.
 

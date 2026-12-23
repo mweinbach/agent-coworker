@@ -241,6 +241,13 @@ priv fn check_section(mut tx: bsqlite.Database, section_id: str, project_path: s
     if owner != project_path { fail Error.Conflict { message: "Section belongs to a different project" } }
 }
 
+/// Current organization revision, incremented on every section or metadata mutation.
+pub fn SessionDb.organization_revision(mut db: SessionDb) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.read(|mut tx: bsqlite.Database| -> u64 {
+        count_in(tx.query("SELECT revision FROM thread_organization_revision WHERE singleton = 1")?, 0, "revision")
+    })?
+}
+
 /// Counts a change, so a client can tell that its copy is old.
 priv fn count_organization_change(mut tx: bsqlite.Database) needs { std.sys.Fs } fails { Error, bsqlite.Error } {
     let changed = tx.exec_params("UPDATE thread_organization_revision SET revision = revision + 1 WHERE singleton = 1", [])?

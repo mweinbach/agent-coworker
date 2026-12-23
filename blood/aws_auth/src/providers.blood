@@ -14,9 +14,30 @@ priv fn xml_local_name(name: str) -> view str {
     if colon < name.len() { name[colon + 1..name.len()] } else { name[0..name.len()] }
 }
 
-priv fn xml_unescape(raw: str) -> str fails { AuthError } {
-    if !raw.contains("&") { return raw.clone() }
-    let out = std.text.Builder.with_capacity(raw.len())
+priv fn is_valid_xml_char(cp: u32) -> bool {
+    cp == 9
+        || cp == 10
+        || cp == 13
+        || (cp >= 32 && cp <= 55_295)
+        || (cp >= 57_344 && cp <= 65_533)
+        || (cp >= 65_536 && cp <= 1_114_111)
+}
+
+priv fn is_xml_whitespace(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn xml_unescape_into(raw: str, emit: bool, mut out: std.text.Builder) fails { AuthError } {
+    if !raw.contains("&") {
+        if emit { out.push_str(raw) }
+        return
+    }
     let n = raw.len()
     let i: u64 = 0
     while i < n {
@@ -25,11 +46,11 @@ priv fn xml_unescape(raw: str) -> str fails { AuthError } {
             let semi = std.text.find_byte_in(raw, i + 1, n, ';')
             if semi >= n { fail auth_err("unterminated XML entity reference") }
             let ent: view str = raw[i + 1..semi]
-            if ent == "amp" { out.push_byte('&') }
-            else if ent == "lt" { out.push_byte('<') }
-            else if ent == "gt" { out.push_byte('>') }
-            else if ent == "quot" { out.push_byte('"') }
-            else if ent == "apos" { out.push_byte('\'') }
+            if ent == "amp" { if emit { out.push_byte('&') } }
+            else if ent == "lt" { if emit { out.push_byte('<') } }
+            else if ent == "gt" { if emit { out.push_byte('>') } }
+            else if ent == "quot" { if emit { out.push_byte('"') } }
+            else if ent == "apos" { if emit { out.push_byte('\'') } }
             else if ent.starts_with("#x") || ent.starts_with("#X") {
                 let hex_part: view str = ent[2..ent.len()]
                 if hex_part.is_empty() || hex_part.len() > 6 {
@@ -42,57 +63,67 @@ priv fn xml_unescape(raw: str) -> str fails { AuthError } {
                     }
                     cp = cp * 16 + d.to_u32()
                 }
-                if cp == 0 || cp >= 1_114_112 || (cp >= 55_296 && cp <= 57_343) {
-                    fail auth_err("XML character reference out of Unicode scalar range")
+                if !is_valid_xml_char(cp) {
+                    fail auth_err("XML character reference is not a valid XML 1.0 character")
                 }
-                let _ = out.push_scalar(cp)
+                if emit { let _ = out.push_scalar(cp) }
             } else if ent.starts_with("#") {
                 let dec_part: view str = ent[1..ent.len()]
                 let cp_u = try { std.num.parse_u64(dec_part)? } catch {
                     std.Malformed { .. } => fail auth_err("invalid XML numeric character reference")
                     std.Overflow { .. } => fail auth_err("XML numeric character reference overflow")
                 }
-                if cp_u == 0 || cp_u >= 1_114_112 || (cp_u >= 55_296 && cp_u <= 57_343) {
-                    fail auth_err("XML character reference out of Unicode scalar range")
+                if cp_u > 1_114_111 || !is_valid_xml_char(cp_u.to_u32()) {
+                    fail auth_err("XML character reference is not a valid XML 1.0 character")
                 }
-                let _ = out.push_scalar(cp_u.to_u32())
+                if emit { let _ = out.push_scalar(cp_u.to_u32()) }
             } else {
                 fail auth_err("unsupported XML entity reference")
             }
             i = semi + 1
         } else if b < 128 {
-            out.push_byte(b)
+            if emit { out.push_byte(b) }
             i += 1
         } else {
             let d = std.text.decode_char(raw, i)
             let step = d.len
-            out.push_str(raw[i..i + step])
+            if emit { out.push_str(raw[i..i + step]) }
             i += step
         }
     }
-    out.finish()
 }
 
 /// Finds the inner text of the first XML element matching local-name path
 /// `path` (e.g. `["AssumeRoleResponse", "AssumeRoleResult", "Credentials", "AccessKeyId"]`).
-/// Handles namespace prefixes, attributes, comments, processing instructions,
-/// and CDATA sections.
+/// Handles namespace prefixes (requiring matching prefixes on close tags),
+/// attributes, comments, processing instructions, and CDATA sections, and
+/// validates the entire document.
 pub fn xml_find_text(xml: str, path: [str]) -> Option<str> fails { AuthError } {
     if path.len == 0 { return .None }
     let stack: Vec<str> = []
+    let saw_root = false
     let capturing = false
     let capture_depth: u64 = 0
+    let found = false
+    let found_text = ""
+    errdefer { wipe_str(mut found_text) }
     let buf = std.text.Builder.new()
     let n = xml.len()
     let i: u64 = 0
 
     while i < n {
         let lt = std.text.find_byte_in(xml, i, n, '<')
-        if lt > i && capturing && stack.len() == capture_depth {
+        if lt > i {
             let seg_v: view str = xml[i..lt]
-            let seg = seg_v.to_owned()
-            let unesc = xml_unescape(seg)?
-            buf.push_str(unesc)
+            if stack.is_empty() {
+                if !is_xml_whitespace(seg_v) {
+                    fail auth_err("unexpected non-whitespace text outside XML root element")
+                }
+            } else if capturing && stack.len() == capture_depth {
+                xml_unescape_into(seg_v, true, mut buf)?
+            } else if seg_v.contains("&") {
+                xml_unescape_into(seg_v, false, mut buf)?
+            }
         }
         if lt >= n { break }
 
@@ -106,6 +137,9 @@ pub fn xml_find_text(xml: str, path: [str]) -> Option<str> fails { AuthError } {
         }
         // CDATA <![CDATA[ ... ]]>
         if std.text.matches_at(xml, lt, "<![CDATA[") {
+            if stack.is_empty() {
+                fail auth_err("unexpected XML CDATA outside root element")
+            }
             let .Some(end) = std.text.find_sub_in(xml, lt + 9, n, "]]>") else {
                 fail auth_err("unterminated XML CDATA section")
             }
@@ -137,6 +171,8 @@ pub fn xml_find_text(xml: str, path: [str]) -> Option<str> fails { AuthError } {
                 if c == quote { quote = 0 }
             } else if c == '"' || c == '\'' {
                 quote = c
+            } else if c == '<' {
+                fail auth_err("unexpected '<' inside XML tag")
             } else if c == '>' {
                 break
             }
@@ -148,17 +184,23 @@ pub fn xml_find_text(xml: str, path: [str]) -> Option<str> fails { AuthError } {
 
         if inner.byte(0) == '/' {
             let close_raw: view str = inner[1..inner.len()].trim_view()
-            let close_local: view str = xml_local_name(close_raw)
             if stack.is_empty() { fail auth_err("unexpected XML closing tag") }
             let top_idx = stack.len() - 1
-            if stack[top_idx] != close_local {
+            if stack[top_idx] != close_raw {
                 fail auth_err("mismatched XML closing tag")
             }
             if capturing && stack.len() == capture_depth {
-                return .Some(buf.finish())
+                capturing = false
+                found = true
+                found_text = buf.finish()
+                buf = std.text.Builder.new()
             }
             stack.truncate(top_idx)
         } else {
+            if stack.is_empty() {
+                if saw_root { fail auth_err("multiple XML root elements") }
+                saw_root = true
+            }
             let self_closing = inner.byte(inner.len() - 1) == '/'
             let body_end = if self_closing { inner.len() - 1 } else { inner.len() }
             let name_end: u64 = 0
@@ -166,20 +208,24 @@ pub fn xml_find_text(xml: str, path: [str]) -> Option<str> fails { AuthError } {
                 name_end += 1
             }
             if name_end == 0 { fail auth_err("XML tag missing name") }
-            let local: view str = xml_local_name(inner[0..name_end])
+            let qname: view str = inner[0..name_end]
             if stack.len() >= 64 { fail auth_err("XML nesting depth exceeded") }
-            stack.push(local.to_owned())
-            let matched = !capturing && stack.len() == path.len
+            stack.push(qname.to_owned())
+            let matched = !found && !capturing && stack.len() == path.len
             if matched {
                 let all_eq = for k in 0..path.len {
-                    if stack[k] != path[k] { break false }
+                    if xml_local_name(stack[k]) != path[k] { break false }
                 } else {
                     true
                 }
                 if all_eq {
-                    if self_closing { return .Some("") }
-                    capturing = true
-                    capture_depth = stack.len()
+                    if self_closing {
+                        found = true
+                        found_text = ""
+                    } else {
+                        capturing = true
+                        capture_depth = stack.len()
+                    }
                 }
             }
             if self_closing {
@@ -191,7 +237,7 @@ pub fn xml_find_text(xml: str, path: [str]) -> Option<str> fails { AuthError } {
     if capturing || !stack.is_empty() {
         fail auth_err("unclosed XML element")
     }
-    .None
+    if found { .Some(move found_text) } else { .None }
 }
 
 // ---------------------------------------------------------------------------
@@ -282,6 +328,7 @@ pub fn build_assume_role_request(
     let bv = body_bytes.view_of()
     let signed = sign_v4(sign_params, bv, base_creds)?
     apply_headers(mut headers, signed.headers)
+    signed.wipe()
 
     HttpRequest {
         method: "POST",
@@ -290,7 +337,7 @@ pub fn build_assume_role_request(
         body: move body_bytes,
         body_sensitive: false,
         no_proxy: false,
-        redirect: .SameOrigin,
+        redirect: .None,
         connect_timeout_ms: 5_000,
         timeout_ms: PROFILE_RESOLUTION_TIMEOUT_MS,
         max_body_bytes: CONTAINER_MAX_BODY_BYTES,
@@ -323,8 +370,12 @@ pub fn build_web_identity_request(
     body_b.push_str("&RoleSessionName=")
     body_b.push_str(uri_encode(sn, true))
     body_b.push_str("&WebIdentityToken=")
-    body_b.push_str(uri_encode(tok, true))
-    let body_bytes = std.bytes.of_str(body_b.finish())
+    let enc_tok = uri_encode(tok, true)
+    body_b.push_str(enc_tok)
+    wipe_str(mut enc_tok)
+    let body_str = body_b.finish()
+    let body_bytes = std.bytes.of_str(body_str)
+    wipe_str(mut body_str)
 
     HttpRequest {
         method: "POST",
@@ -335,7 +386,7 @@ pub fn build_web_identity_request(
         body: move body_bytes,
         body_sensitive: true,
         no_proxy: false,
-        redirect: .SameOrigin,
+        redirect: .None,
         connect_timeout_ms: 5_000,
         timeout_ms: PROFILE_RESOLUTION_TIMEOUT_MS,
         max_body_bytes: CONTAINER_MAX_BODY_BYTES,
@@ -353,6 +404,7 @@ pub fn parse_sts_response(
     let body_str = try { std.bytes.to_str(resp.body.view_of())? } catch {
         std.Malformed { .. } => fail auth_err("STS returned invalid UTF-8")
     }
+    defer { wipe_str(mut body_str) }
     if resp.status < 200 || resp.status >= 300 {
         let code_p: Vec<str> = ["ErrorResponse", "Error", "Code"]
         let msg_p: Vec<str> = ["ErrorResponse", "Error", "Message"]
@@ -395,17 +447,22 @@ pub fn parse_sts_response(
     let .Some(sk_raw) = xml_find_text(body_str, sk_p.view_of())? else {
         fail auth_err("STS response is missing SecretAccessKey")
     }
+    defer { wipe_str(mut sk_raw) }
     let ak = ak_raw.trim()
     let sk = sk_raw.trim()
+    defer { wipe_str(mut sk) }
     if ak.is_empty() { fail auth_err("STS response AccessKeyId is empty") }
     if sk.is_empty() { fail auth_err("STS response SecretAccessKey is empty") }
     let st: Option<str> = match xml_find_text(body_str, st_p.view_of())? {
         .Some(v) => {
-            let t = v.trim()
+            let v_owned = move v
+            let t = v_owned.trim()
+            wipe_str(mut v_owned)
             if t.is_empty() { .None } else { .Some(move t) }
         }
         .None => .None
     }
+    defer { wipe_opt_str(mut st) }
     let exp_ms: Option<i64> = match xml_find_text(body_str, ex_p.view_of())? {
         .Some(v) => {
             let t = v.trim()
@@ -450,10 +507,14 @@ priv fn is_allowed_container_ipv6(b: [u8; 16]) -> bool {
 /// (`169.254.170.2`), or EKS Pod Identity (`169.254.170.23`, `fd00:ec2::23`).
 pub fn validate_container_full_uri(full: str) fails { AuthError } {
     let parsed = try { parse_url(full)? } catch {
-        AuthError { message } => fail auth_err("AWS_CONTAINER_CREDENTIALS_FULL_URI '${full}' is not a valid URL: ${message}")
+        AuthError { message } => fail auth_err("AWS_CONTAINER_CREDENTIALS_FULL_URI is not a valid URL: ${message}")
+    }
+    let safe_uri = redact_url(full)
+    if parsed.has_userinfo {
+        fail auth_err("AWS_CONTAINER_CREDENTIALS_FULL_URI '${safe_uri}' must not contain userinfo")
     }
     if parsed.has_fragment {
-        fail auth_err("AWS_CONTAINER_CREDENTIALS_FULL_URI '${full}' must not contain a fragment")
+        fail auth_err("AWS_CONTAINER_CREDENTIALS_FULL_URI '${safe_uri}' must not contain a fragment")
     }
     if parsed.scheme == "https" {
         return
@@ -474,15 +535,23 @@ pub fn validate_container_full_uri(full: str) fails { AuthError } {
         false
     }
     if !allowed {
-        fail auth_err("AWS_CONTAINER_CREDENTIALS_FULL_URI '${full}' must use https, or http with a loopback, ECS (169.254.170.2) or EKS Pod Identity (169.254.170.23 / fd00:ec2::23) address")
+        fail auth_err("AWS_CONTAINER_CREDENTIALS_FULL_URI '${safe_uri}' must use https, or http with a loopback, ECS (169.254.170.2) or EKS Pod Identity (169.254.170.23 / fd00:ec2::23) address")
     }
 }
 
 priv fn resolve_container_uri(env: Map<str, str>) -> str fails { AuthError } {
     if env_trimmed(env, "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") is .Some(rel) {
+        if rel.contains("#") {
+            fail auth_err("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI must not contain a fragment")
+        }
         let sep = if rel.starts_with("/") { "" } else { "/" }
         let full = "${ECS_CONTAINER_CREDENTIALS_HOST}${sep}${rel}"
-        let _ = parse_url(full)?
+        let parsed = try { parse_url(full)? } catch {
+            AuthError { message } => fail auth_err("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI is not a valid URI: ${message}")
+        }
+        if parsed.has_fragment {
+            fail auth_err("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI must not contain a fragment")
+        }
         return full
     }
     if env_trimmed(env, "AWS_CONTAINER_CREDENTIALS_FULL_URI") is .Some(full) {
@@ -845,6 +914,7 @@ priv fn parse_sso_oidc_refresh_response(
     let body_str = try { std.bytes.to_str(resp.body.view_of())? } catch {
         std.Malformed { .. } => fail auth_err("SSO OIDC returned invalid UTF-8")
     }
+    defer { wipe_str(mut body_str) }
     if resp.status < 200 || resp.status >= 300 {
         let st_s = ""
         std.text.push_u64(mut st_s, resp.status.to_u64())
@@ -873,7 +943,7 @@ priv fn parse_sso_oidc_refresh_response(
     }
     let updated = CachedSsoToken.empty()
     updated.access_token = std.Redacted.new(move new_at)
-    updated.expires_at_ms = now_ms + exp_in * 1_000
+    updated.expires_at_ms = sat_add_i64(now_ms, sat_mul_i64(exp_in, 1_000))
     updated.client_id = previous.client_id.clone()
     updated.has_client_id = previous.has_client_id
     updated.client_secret = clone_redacted(previous.client_secret)

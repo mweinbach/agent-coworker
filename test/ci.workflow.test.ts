@@ -222,16 +222,14 @@ describe("main CI workflow", () => {
   test("checks the Blood port and the schema it generates", () => {
     const steps = jobs.blood?.steps.map((step) => step.run ?? "") ?? [];
     expect(steps.join("\n")).toContain("./update.sh");
-    expect(steps).toContain("blood check --all-errors");
-    expect(steps).toContain(
-      "blood lint wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/ config/ storage/ inference/",
-    );
-    expect(steps).toContain(
-      "blood test --all-reaching wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/ config/ storage/ inference/",
-    );
+    expect(steps).toContain("./check.sh check");
+    expect(steps).toContain("./check.sh lint");
+    expect(steps).toContain("./check.sh test --all-reaching");
     expect(steps.join("\n")).toContain(
       "--check ../crates/cowork-protocol/src/ws_jsonrpc_schema.json",
     );
+    expect(steps.join("\n")).toContain("blood build windows_check.main --emit ir");
+    expect(workflow).not.toContain("pull_request.number != 413");
   });
 
   test("runs native shell differential tests with unified workspace features", () => {

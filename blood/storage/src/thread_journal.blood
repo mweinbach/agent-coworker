@@ -68,16 +68,45 @@ pub fn SessionDb.append_journal(mut db: SessionDb, events: [JournalEvent]) -> Ve
 } fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
     if events.len == 0 { return [] }
     db.write("append_thread_journal_events", |mut tx: bsqlite.Database| -> Vec<Option<u64>> { append(mut tx, events)? }) catch {
+        Error.LockTimeout { operation, waited_ms, details } => {
+            let err = Error.LockTimeout { operation, waited_ms, details }
+            record_append_failure(mut db, events, err.message())
+            fail err
+        }
+        Error.InvalidPath { message } => { record_append_failure(mut db, events, "The events could not be saved: ${message}"); fail Error.InvalidPath { message } }
+        Error.Conflict { message } => { record_append_failure(mut db, events, "The events could not be saved: ${message}"); fail Error.Conflict { message } }
+        Error.NotFound { id } => { record_append_failure(mut db, events, "The events could not be saved: missing ${id}"); fail Error.NotFound { id } }
+        Error.Validation { field, message } => { record_append_failure(mut db, events, "The events could not be saved: ${field}: ${message}"); fail Error.Validation { field, message } }
+        std.sys.IoError { kind, path } => {
+            let err = std.sys.IoError { kind, path }
+            record_append_failure(mut db, events, "The events could not be saved: ${err.kind.message()}")
+            fail err
+        }
+        std.os.Errno { code } => {
+            let err = std.os.Errno { code }
+            record_append_failure(mut db, events, "The events could not be saved: ${err.message()}")
+            fail err
+        }
+        bsqlite.Error.Busy => { record_append_failure(mut db, events, "The events could not be saved: database is locked"); fail bsqlite.Error.Busy }
+        bsqlite.Error.Full => { record_append_failure(mut db, events, "The events could not be saved: database or disk is full"); fail bsqlite.Error.Full }
+        bsqlite.Error.Constraint => { record_append_failure(mut db, events, "The events could not be saved: constraint failed"); fail bsqlite.Error.Constraint }
+        bsqlite.Error.Corrupt => { record_append_failure(mut db, events, "The events could not be saved: corrupt database"); fail bsqlite.Error.Corrupt }
         e => {
-            let dropped: Map<str, u64> = Map.new()
-            for i in 0..events.len {
-                let id = events[i].thread_id
-                dropped.insert(id.clone(), (dropped.lookup(id) ?? 0) + 1)
-            }
-            for (id, count) in dropped.entries() { note_failure(mut db, id, count, "The events could not be saved") }
+            record_append_failure(mut db, events, "The events could not be saved: database error")
             fail e
         }
     }
+}
+
+priv fn record_append_failure(mut db: SessionDb, events: [JournalEvent], reason: str) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} {
+    let dropped: Map<str, u64> = Map.new()
+    for i in 0..events.len {
+        let id = events[i].thread_id
+        dropped.insert(id.clone(), (dropped.lookup(id) ?? 0) + 1)
+    }
+    note_failures_batch(mut db, dropped, reason)
 }
 
 /// Entries after `after`, oldest first: at most `limit`, but at least one if there is one.
@@ -110,7 +139,8 @@ pub fn SessionDb.journal_find(mut db: SessionDb, thread_id: str, event_type: str
     std.sys.Fs
 } fails { Error, bsqlite.Error } {
     let (key, value) = field
-    let path = "$.\"${key.replace("\"", "")}\""
+    let safe_key = key.replace("\\", "").replace("\"", "")
+    let path = "$.\"${safe_key}\""
     let found = db.read(|mut tx: bsqlite.Database| -> Vec<JournalEntry> {
         entries_from(tx.query_params(
             """
@@ -136,18 +166,21 @@ pub fn SessionDb.journal_failure(mut db: SessionDb, thread_id: str) -> Option<Jo
 }
 
 pub fn SessionDb.journal_totals(mut db: SessionDb) -> JournalTotals needs { std.sys.Fs } fails { bsqlite.Error } {
-    let ids: Set<str> = Set.new()
-    for id in db.unsaved_failures.keys_view() { let _ = ids.insert(id.clone()) }
-    let rows = db.read(|mut tx: bsqlite.Database| -> bsqlite.RowSet { tx.query("SELECT thread_id FROM thread_journal_failures")? })?
-    for i in 0..rows.len() { if text_at(rows, i, 0) is .Some(id) { let _ = ids.insert(id) } }
-    let totals = JournalTotals { failed_threads: 0, failed_writes: 0, dropped_events: 0 }
-    for id in ids.items_view() {
-        let .Some(failure) = db.journal_failure(id)? else { continue }
-        totals.failed_threads += 1
-        totals.failed_writes += failure.failed_writes
-        totals.dropped_events += failure.dropped_events
-    }
-    totals
+    let unsaved_copy = db.unsaved_failures.clone()
+    db.read(|mut tx: bsqlite.Database| -> JournalTotals {
+        let ids: Set<str> = Set.new()
+        for id in unsaved_copy.keys_view() { let _ = ids.insert(id.clone()) }
+        let rows = tx.query("SELECT thread_id FROM thread_journal_failures")?
+        for i in 0..rows.len() { if text_at(rows, i, 0) is .Some(id) { let _ = ids.insert(id) } }
+        let totals = JournalTotals { failed_threads: 0, failed_writes: 0, dropped_events: 0 }
+        for id in ids.items_view() {
+            let .Some(failure) = failure_of(mut tx, id, unsaved_copy.lookup(id))? else { continue }
+            totals.failed_threads += 1
+            totals.failed_writes += failure.failed_writes
+            totals.dropped_events += failure.dropped_events
+        }
+        totals
+    })?
 }
 
 /// Brings a client that has seen everything up to `after` up to date. If entries are missing or can't
@@ -156,17 +189,21 @@ pub fn SessionDb.replay(mut db: SessionDb, thread_id: str, after: u64) -> Replay
     std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
 } fails { Error, bsqlite.Error } {
     let unsaved = db.unsaved_failures.lookup(thread_id)
-    // One read, so an event saved in between can't look like a gap.
-    let (tail, failure, rows) = db.read(|mut tx: bsqlite.Database| -> (u64, Option<JournalFailure>, bsqlite.RowSet) {
+    // One read so `tail`, `rows`, and any returned `snapshot` come from the same snapshot.
+    let (tail, failure, rows, early_snapshot) = db.read(|mut tx: bsqlite.Database| -> (u64, Option<JournalFailure>, bsqlite.RowSet, Option<std.json.Value>) {
         let tail = tail_of(mut tx, thread_id)?
+        let failure = failure_of(mut tx, thread_id, unsaved)?
         let missed = tx.query_params(
             "SELECT * FROM thread_journal_events WHERE thread_id = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq",
             [text(thread_id), number(after), number(tail)],
         )?
-        (tail, failure_of(mut tx, thread_id, unsaved)?, missed)
+        let snap: Option<std.json.Value> = if failure.is_some() || after > tail { load_snapshot_in(mut tx, thread_id)? } else { .None }
+        (tail, failure, missed, snap)
     })?
     // A number from the future is that client's mistake. The journal itself is fine.
-    if failure.is_some() || after > tail { return whole_chat(mut db, thread_id, tail, failure)? }
+    if failure.is_some() || after > tail {
+        return Replay { tail, failure, entries: [], snapshot_required: true, snapshot: early_snapshot }
+    }
 
     let (dropped, problem) = match (try entries_from(rows, thread_id)) {
         .Err(e) => (0u64, e.message()),
@@ -182,39 +219,58 @@ pub fn SessionDb.replay(mut db: SessionDb, thread_id: str, after: u64) -> Replay
             (1u64, "Entry ${expected} is missing")
         }
     }
-    note_failure(mut db, thread_id, dropped, problem)
-    let noted = db.journal_failure(thread_id)?
-    whole_chat(mut db, thread_id, tail, noted)?
+    let batch: Map<str, u64> = Map.new()
+    batch.insert(thread_id.clone(), dropped)
+    note_failures_batch(mut db, batch, problem)
+    let after_unsaved = db.unsaved_failures.lookup(thread_id)
+    let (noted, snapshot) = db.read(|mut tx: bsqlite.Database| -> (Option<JournalFailure>, Option<std.json.Value>) {
+        (failure_of(mut tx, thread_id, after_unsaved)?, load_snapshot_in(mut tx, thread_id)?)
+    })?
+    Replay { tail, failure: noted, entries: [], snapshot_required: true, snapshot }
 }
 
-priv fn whole_chat(mut db: SessionDb, thread_id: str, tail: u64, failure: Option<JournalFailure>) -> Replay needs { std.sys.Fs } fails {
+priv fn load_snapshot_in(mut tx: bsqlite.Database, thread_id: str) -> Option<std.json.Value> needs { std.sys.Fs } fails {
     Error, bsqlite.Error
 } {
-    let snapshot = db.snapshot(thread_id)?
-    if snapshot is .None {
-        if db.session(thread_id)? is .Some(record) { snapshot = .Some(snapshot_of(record, [])) }
-    }
-    Replay { tail, failure: failure.clone(), entries: [], snapshot_required: true, snapshot }
+    let snap = snapshot_in(mut tx, thread_id)?
+    if snap.is_some() { return snap }
+    if read_record(mut tx, thread_id)? is .Some(record) { .Some(snapshot_of(record, [])) } else { .None }
 }
 
-/// Records that a journal broke. If even that can't be saved, it's kept here and saved with the next
-/// failure, so the thread isn't trusted again in the meantime.
-priv fn note_failure(mut db: SessionDb, thread_id: str, dropped: u64, message: str) needs {
+/// Records journal failures for every thread in `dropped` under a single bounded write transaction,
+/// keeping them in memory if the lock or database is unavailable so threads aren't trusted meanwhile.
+priv fn note_failures_batch(mut db: SessionDb, dropped: Map<str, u64>, message: str) needs {
     std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
 } {
-    let new = JournalFailure { failed_writes: 1, dropped_events: dropped, last_at: config.now_iso(), last_message: message.clone() }
-    let unsaved = with_failure(db.unsaved_failures.lookup(thread_id), new)
+    if dropped.is_empty() { return }
+    let now = config.now_iso()
+    let pending: Map<str, JournalFailure> = Map.new()
+    for (thread_id, count) in dropped.entries() {
+        let new = JournalFailure { failed_writes: 1, dropped_events: count, last_at: now.clone(), last_message: message.clone() }
+        pending.insert(thread_id.clone(), with_failure(db.unsaved_failures.lookup(thread_id), new))
+    }
+    let saved_lock = db.lock
+    db.lock = WriteLockOptions {
+        acquire_timeout_ms: std.num.min(saved_lock.acquire_timeout_ms, 2_000),
+        retry_ms: saved_lock.retry_ms,
+        stale_ms: saved_lock.stale_ms,
+    }
     let saved: Option<()> = try db.write("record_thread_journal_failure", |mut tx: bsqlite.Database| {
-        let .Some(all) = failure_of(mut tx, thread_id, .Some(unsaved.clone()))? else { return }
-        upsert(mut tx, "thread_journal_failures", ["thread_id"], [], [
-            ("thread_id", text(thread_id)),
-            ("failed_write_count", number(all.failed_writes)),
-            ("dropped_event_count", number(all.dropped_events)),
-            ("last_failure_at", text(all.last_at)),
-            ("last_failure_message", text(all.last_message)),
-        ])?
+        for (thread_id, unsaved) in pending.entries() {
+            let .Some(all) = failure_of(mut tx, thread_id, .Some(unsaved.clone()))? else { continue }
+            upsert(mut tx, "thread_journal_failures", ["thread_id"], [], [
+                ("thread_id", text(thread_id)),
+                ("failed_write_count", number(all.failed_writes)),
+                ("dropped_event_count", number(all.dropped_events)),
+                ("last_failure_at", text(all.last_at)),
+                ("last_failure_message", text(all.last_message)),
+            ])?
+        }
     })
-    if saved.is_some() { let _ = db.unsaved_failures.remove(thread_id) } else { db.unsaved_failures.insert(thread_id.clone(), unsaved) }
+    db.lock = saved_lock
+    for (thread_id, unsaved) in pending.entries() {
+        if saved.is_some() { let _ = db.unsaved_failures.remove(thread_id) } else { db.unsaved_failures.insert(thread_id.clone(), unsaved.clone()) }
+    }
 }
 
 priv fn with_failure(old: Option<JournalFailure>, new: JournalFailure) -> JournalFailure {

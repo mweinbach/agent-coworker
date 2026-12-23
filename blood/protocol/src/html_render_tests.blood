@@ -114,6 +114,10 @@ test "extract validates wrappers, depth, clamping, and height dedup" {
     let long_title = std.text.repeat("é", 201)
     let bad_json = r#"{"htmlRender":{"attachmentId":""#.concat(SAMPLE_ID).concat(r#"","title":""#).concat(long_title).concat(r#"","height":200}}"#)
     assert extract_html_render_ref("html_render", .Some(std.json.Value.parse(bad_json)?)) is .None
+
+    // Embedded JSON strings larger than MAX_REF_JSON_BYTES are rejected before parsing.
+    let huge = "{".concat(std.text.repeat(" ", MAX_REF_JSON_BYTES)).concat("}")
+    assert extract_html_render_ref("html_render", .Some(std.json.Value.Str { value: huge })) is .None
 }
 
 test "wire json roundtrips HtmlRenderRef and matches camelCase schema" {
@@ -157,6 +161,19 @@ test "height follower locks on oscillation and ignores non-finite values" {
     assert f.record(400.0, 0.5) == 400.0
     assert f.record(250.0, 2.0) == 400.0
     assert f.record(std.f32.NAN, 3.0) == 400.0
+
+    // Non-finite timestamps are ignored and backwards jumps drop stale future flips.
+    let g = HeightFollower.new()
+    assert g.record(300.0, 10.0) == 300.0
+    assert g.record(400.0, std.f64.NAN) == 300.0
+    assert g.record(400.0, std.f64.INFINITY) == 300.0
+    assert g.record(400.0, 10.1) == 400.0
+    assert g.record(300.0, 10.2) == 300.0
+    assert g.record(400.0, 10.3) == 400.0
+    assert g.record(300.0, 10.4) == 300.0
+    // Backwards jump discards flips from 10.2..=10.4, so this flip does not lock.
+    assert g.record(400.0, 5.0) == 400.0
+    assert g.record(250.0, 6.5) == 250.0
 }
 
 test "rejects viewport height units but ignores comments and urls" {
@@ -222,6 +239,8 @@ test "frame height picks taller neighbor and clamps" {
     assert frame_height(r, 500.0, .None) == 600.0
     assert frame_height(r, 200.0, .None) == 600.0
     assert frame_height(r, 1200.0, .None) == 300.0
+    assert frame_height(r, 1e30, .None) == 300.0
+    assert frame_height(r, 4_294_967_296.0, .None) == 300.0
     assert frame_height(r, 500.0, .Some(2500.0)) == 2500.0
     assert frame_height(r, 500.0, .Some(10.0)) == 80.0
     assert frame_height(r, 500.0, .Some(std.f32.NAN)) == 600.0

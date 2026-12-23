@@ -130,7 +130,7 @@ priv fn connections_json(store: ConnectionStore, old: str) -> str fails { Error 
     pretty(object_value(root))
 }
 
-/// Changes `connections.json` while holding its lock.
+/// Changes `connections.json` while holding its lock. Leaves the file untouched when nothing changed.
 priv fn change_connections(
     paths: CoworkPaths,
     change: (mut ConnectionStore) -> (),
@@ -140,8 +140,17 @@ priv fn change_connections(
     let path = paths.connections_file.clone()
     let old = read_store_text(path)?
     let store = if old is .Some(text) { connections_to_change(text, path)? } else { ConnectionStore.empty() }
-    store.updated_at = now_iso()
+    let before_services = store.services.clone()
+    let before_tools = store.tool_api_keys.clone()
+    let before_updated = store.updated_at.clone()
+    let stamped = now_iso()
+    store.updated_at = stamped.clone()
     change(mut store)
+    let unchanged = store.services == before_services && store.tool_api_keys == before_tools && (store.updated_at == stamped || store.updated_at == before_updated)
+    if unchanged {
+        store.updated_at = before_updated
+        return store
+    }
     write_store(paths, path, connections_json(store, old ?? "{}")?)?
     store
 }

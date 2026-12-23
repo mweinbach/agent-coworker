@@ -74,7 +74,8 @@ pub fn tokenize(src: str) -> Vec<Tok> {
     let i: u64 = 0
     // Skip leading hashbang.
     if n >= 2 && src.byte(0) == '#' && src.byte(1) == '!' {
-        while i < n && src.byte(i) != '\n' { i += 1 }
+        i = 2
+        while i < n && !is_line_term_at(src, i) { i += 1 }
     }
     let expr_allowed = true
     let prev_ctrl = false
@@ -92,24 +93,27 @@ pub fn tokenize(src: str) -> Vec<Tok> {
                 } else if b == '\n' || b == '\r' {
                     had_newline = true
                     i += 1
-                } else if b == 0xe2 && i + 2 < n && src.byte(i + 1) == 0x80 && (src.byte(i + 2) == 0xa8 || src.byte(i + 2) == 0xa9) {
-                    had_newline = true
-                    i += 3
-                } else if b == 0xef && i + 2 < n && src.byte(i + 1) == 0xbb && src.byte(i + 2) == 0xbf {
-                    i += 3
+                } else if b >= 0x80 {
+                    if is_unicode_line_term_at(src, i) {
+                        had_newline = true
+                        i += 3
+                    } else {
+                        let sw = unicode_space_len_at(src, i)
+                        if sw > 0 { i += sw } else { break }
+                    }
                 } else {
                     break
                 }
             }
             if i + 1 < n && src.byte(i) == '/' && src.byte(i + 1) == '/' {
                 i += 2
-                while i < n && src.byte(i) != '\n' && src.byte(i) != '\r' { i += 1 }
+                while i < n && !is_line_term_at(src, i) { i += 1 }
                 continue
             }
             if i + 1 < n && src.byte(i) == '/' && src.byte(i + 1) == '*' {
                 i += 2
                 while i + 1 < n && !(src.byte(i) == '*' && src.byte(i + 1) == '/') {
-                    if src.byte(i) == '\n' || src.byte(i) == '\r' { had_newline = true }
+                    if is_line_term_at(src, i) { had_newline = true }
                     i += 1
                 }
                 i = if i + 1 < n { i + 2 } else { n }
@@ -572,6 +576,50 @@ pub fn is_expr_prefix_kw(w: view str) -> bool {
 
 pub fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
 
+pub fn is_ascii_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Whether `U+2028` (LS) or `U+2029` (PS) starts at `i`.
+pub fn is_unicode_line_term_at(src: str, i: u64) -> bool {
+    i + 2 < src.len()
+        && src.byte(i) == 0xe2
+        && src.byte(i + 1) == 0x80
+        && (src.byte(i + 2) == 0xa8 || src.byte(i + 2) == 0xa9)
+}
+
+/// Whether an ECMAScript line terminator (`\n`, `\r`, `U+2028`, `U+2029`) starts at `i`.
+pub fn is_line_term_at(src: str, i: u64) -> bool {
+    if i >= src.len() { return false }
+    let b = src.byte(i)
+    b == '\n' || b == '\r' || (b >= 0x80 && is_unicode_line_term_at(src, i))
+}
+
+/// Returns the UTF-8 byte length of an ECMAScript Unicode whitespace (`Space_Separator` or BOM)
+/// at `i`, matching `psychoscript`'s `lex_is_unicode_space`, or `0` if none starts there.
+pub fn unicode_space_len_at(src: str, i: u64) -> u64 {
+    let n = src.len()
+    if i >= n { return 0 }
+    let b = src.byte(i)
+    if b < 0x80 { return 0 }
+    // U+00A0
+    if b == 0xc2 && i + 1 < n && src.byte(i + 1) == 0xa0 { return 2 }
+    if i + 2 >= n { return 0 }
+    let b1 = src.byte(i + 1)
+    let b2 = src.byte(i + 2)
+    // U+1680
+    if b == 0xe1 && b1 == 0x9a && b2 == 0x80 { return 3 }
+    // U+2000..=U+200A, U+202F
+    if b == 0xe2 && b1 == 0x80 && ((b2 >= 0x80 && b2 <= 0x8a) || b2 == 0xaf) { return 3 }
+    // U+205F
+    if b == 0xe2 && b1 == 0x81 && b2 == 0x9f { return 3 }
+    // U+3000
+    if b == 0xe3 && b1 == 0x80 && b2 == 0x80 { return 3 }
+    // U+FEFF
+    if b == 0xef && b1 == 0xbb && b2 == 0xbf { return 3 }
+    0
+}
+
 pub fn is_ascii_ident_start(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
 }
@@ -580,12 +628,35 @@ pub fn is_ascii_ident_part(b: u8) -> bool {
     is_ascii_ident_start(b) || is_digit(b)
 }
 
+/// If a syntactically well-formed `\uXXXX` or `\u{H+}` escape starts at `i`, returns the byte offset
+/// just past it; malformed escapes return `.None` so `scan_ident` stops cleanly.
+priv fn scan_ident_unicode_escape(src: str, i: u64) -> Option<u64> {
+    let n = src.len()
+    if i + 1 >= n || src.byte(i) != '\\' || src.byte(i + 1) != 'u' { return .None }
+    if i + 2 < n && src.byte(i + 2) == '{' {
+        let end = i + 3
+        while end < n && is_ascii_hex_digit(src.byte(end)) { end += 1 }
+        if end > i + 3 && end < n && src.byte(end) == '}' {
+            return .Some(end + 1)
+        }
+        return .None
+    }
+    if i + 6 <= n
+        && is_ascii_hex_digit(src.byte(i + 2))
+        && is_ascii_hex_digit(src.byte(i + 3))
+        && is_ascii_hex_digit(src.byte(i + 4))
+        && is_ascii_hex_digit(src.byte(i + 5)) {
+        return .Some(i + 6)
+    }
+    .None
+}
+
 priv fn is_ident_start_at(src: str, i: u64) -> bool {
     let b = src.byte(i)
     if b < 0x80 {
-        is_ascii_ident_start(b) || (b == '\\' && i + 1 < src.len() && src.byte(i + 1) == 'u')
+        is_ascii_ident_start(b) || scan_ident_unicode_escape(src, i).is_some()
     } else {
-        true
+        !is_unicode_line_term_at(src, i) && unicode_space_len_at(src, i) == 0
     }
 }
 
@@ -598,24 +669,14 @@ priv fn scan_ident(src: str, start: u64) -> (u64, bool) {
         if b < 0x80 {
             if is_ascii_ident_part(b) {
                 i += 1
-            } else if b == '\\' && i + 1 < n && src.byte(i + 1) == 'u' {
+            } else if scan_ident_unicode_escape(src, i) is .Some(end) {
                 has_esc = true
-                if i + 2 < n && src.byte(i + 2) == '{' {
-                    let end = i + 3
-                    while end < n && src.byte(end) != '}' { end += 1 }
-                    i = if end < n { end + 1 } else { n }
-                } else if i + 6 <= n {
-                    i += 6
-                } else {
-                    i = n
-                }
+                i = end
             } else {
                 break
             }
         } else {
-            // Stop at U+2028/U+2029 line separators or U+FEFF.
-            if (b == 0xe2 && i + 2 < n && src.byte(i + 1) == 0x80 && (src.byte(i + 2) == 0xa8 || src.byte(i + 2) == 0xa9))
-                || (b == 0xef && i + 2 < n && src.byte(i + 1) == 0xbb && src.byte(i + 2) == 0xbf) {
+            if is_unicode_line_term_at(src, i) || unicode_space_len_at(src, i) > 0 {
                 break
             }
             let dec = std.text.decode_char(src, i)
@@ -673,11 +734,15 @@ pub fn scan_template_body(src: str, start: u64) -> (u64, bool) {
 priv fn scan_number(src: str, start: u64) -> u64 {
     let n = src.len()
     let i = start
+    let is_prefixed = start + 1 < n && src.byte(start) == '0' && {
+        let p = src.byte(start + 1)
+        p == 'x' || p == 'X' || p == 'b' || p == 'B' || p == 'o' || p == 'O'
+    }
     while i < n {
         let b = src.byte(i)
-        if is_ascii_ident_part(b) || b == '.' {
+        if is_ascii_ident_part(b) || (!is_prefixed && b == '.') {
             i += 1
-        } else if (b == '+' || b == '-') && i > start && (src.byte(i - 1) == 'e' || src.byte(i - 1) == 'E') {
+        } else if !is_prefixed && (b == '+' || b == '-') && i > start && (src.byte(i - 1) == 'e' || src.byte(i - 1) == 'E') {
             i += 1
         } else {
             break
@@ -693,10 +758,9 @@ pub fn scan_regex(src: str, start: u64) -> Option<u64> {
     let i = start + 1
     while i < n {
         let b = src.byte(i)
-        if b == '\n' || b == '\r' { return .None }
+        if is_line_term_at(src, i) { return .None }
         if b == '\\' && i + 1 < n {
-            let nxt = src.byte(i + 1)
-            if nxt == '\n' || nxt == '\r' { return .None }
+            if is_line_term_at(src, i + 1) { return .None }
             let dec = std.text.decode_char(src, i + 1)
             i = i + 1 + dec.len
             continue

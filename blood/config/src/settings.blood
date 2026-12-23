@@ -15,7 +15,7 @@ pub enum Runtime {
 
 /// The runtime for a provider. Its transport decides, so a saved runtime name never matters: `pi` is
 /// the only one a provider without its own runtime can use.
-pub fn runtime_for(spec: ProviderSpec) -> Runtime {
+pub fn runtime_for(spec: config_core.ProviderSpec) -> Runtime {
     match spec.transport {
         .CodexAppServer => .CodexAppServer,
         .ClaudeSdk => .ClaudeSdk,

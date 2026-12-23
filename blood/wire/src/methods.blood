@@ -23,7 +23,11 @@ pub trait Methods {
 /// Called by derived code.
 pub fn method_table(names: Vec<str>, move bodies: Vec<std.json.Value>) -> std.json.Value {
     let properties = std.json.object()
-    for i in 0..names.len() { properties.push(names[i], bodies[i]) }
+    let i: u64 = 0
+    bodies.drain_with { move body =>
+        if i < names.len() { put(mut properties, names[i], move body) }
+        i += 1
+    }
     let o = std.json.object()
     put(mut o, "type", text("object"))
     put(mut o, "properties", properties.finish())
@@ -55,7 +59,7 @@ priv fn method_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
         if name == "" { fail refused(v.name, "a method needs a name") }
         let payload = only_payload(v)?
         if !v.positional { fail refused(v.name, "a method's payload has no name: `${v.name}(Params)`") }
-        let none = rules_of(mut b, s, [])?
+        let none = rules_of(mut b, s, v.name, [])?
         schemas.push(std.meta.trait_call_typed(mut b, json, "schema", [payload.ty], [std.meta.read_arg(none)]))
 
         let read = std.meta.trait_call_typed(mut b, json, "decode", [payload.ty], [std.meta.read_arg(body), std.meta.read_arg(none)])

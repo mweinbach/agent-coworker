@@ -118,6 +118,25 @@ pub impl std.Show for SigV4Output {
     }
 }
 
+pub fn SigV4Output.wipe(mut o: SigV4Output) {
+    wipe_str(mut o.signature)
+    wipe_str(mut o.canonical_request_redacted)
+    wipe_str(mut o.string_to_sign)
+    o.signed_headers = ""
+    o.amz_date = ""
+    o.credential_scope = ""
+    wipe_headers(mut o.headers)
+    for i in 0..o.query_params.len() {
+        if o.query_params[i].sensitive
+            || std.text.eq_ignore_ascii_case(o.query_params[i].name, "x-amz-security-token")
+            || std.text.eq_ignore_ascii_case(o.query_params[i].name, "x-amz-signature")
+        {
+            wipe_str(mut o.query_params[i].value)
+        }
+    }
+    o.query_params = []
+}
+
 priv struct CanonicalParts {
     raw: str,
     redacted: str,
@@ -339,6 +358,11 @@ priv fn build_canonical_request(
     if params.service.is_empty() {
         fail auth_err("SigV4 signing service must not be empty")
     }
+    if params.settings.signature_location is .QueryParams {
+        if params.settings.expires_in_secs < 1 || params.settings.expires_in_secs > 604_800 {
+            fail auth_err("SigV4 presigned expires_in_secs must be between 1 and 604800")
+        }
+    }
     let parsed = parse_url(params.url)?
     let (date_stamp, amz_date) = format_amz_datetime(params.timestamp_ms)?
     let credential_scope = "${date_stamp}/${params.aws_region}/${params.service}/aws4_request"
@@ -377,7 +401,11 @@ priv fn build_canonical_request(
         }
         let lower = std.text.ascii_lower_str(h_name.to_owned())
         let norm_val = trim_all_spaces(h_val.to_owned())
+        let hdr_sens = params.headers[i].sensitive || is_sensitive_header_name(lower) || lower == token_header_lower
         append_header_group(mut groups, lower, norm_val, params.headers[i].sensitive)
+        if hdr_sens {
+            wipe_str(mut norm_val)
+        }
     }
 
     // Host header: keep caller-supplied host, else derive from URL (stripping default port).
@@ -541,17 +569,13 @@ priv fn build_canonical_request(
         red_b.push_str(name)
         red_b.push_byte(':')
         let sensitive = groups[g_idx].sensitive || is_sensitive_header_name(name) || name == token_header_lower
-        let total_len: u64 = 0
         for j in 0..groups[g_idx].values.len() {
             let v: view str = groups[g_idx].values[j]
             if j > 0 { raw_b.push_byte(',') }
             raw_b.push_str(v)
-            total_len += v.len()
         }
         if sensitive {
-            red_b.push_str("<redacted len=")
-            red_b.push_u64(total_len)
-            red_b.push_byte('>')
+            red_b.push_str("<redacted>")
         } else {
             for j in 0..groups[g_idx].values.len() {
                 if j > 0 { red_b.push_byte(',') }
@@ -659,7 +683,7 @@ pub fn sign_v4(params: SigV4Params, body: [u8], creds: Credentials) -> SigV4Outp
         .Headers => {
             out_headers.push(HttpHeader { name: "x-amz-date", value: parts.amz_date.clone(), sensitive: false })
             let auth_val = "${AWS4_HMAC_SHA256} Credential=${parts.credential}, SignedHeaders=${parts.signed_headers}, Signature=${signature}"
-            out_headers.push(HttpHeader { name: "authorization", value: move auth_val, sensitive: false })
+            out_headers.push(HttpHeader { name: "authorization", value: move auth_val, sensitive: true })
             if params.settings.payload_checksum_kind is .XAmzSha256 {
                 out_headers.push(HttpHeader { name: "x-amz-content-sha256", value: parts.payload_hash.clone(), sensitive: false })
             }
@@ -719,8 +743,17 @@ pub fn apply_headers(mut target: Vec<HttpHeader>, additions: Vec<HttpHeader>) {
         let write_idx: u64 = 0
         for read_idx in 0..target.len() {
             if std.text.eq_ignore_ascii_case(target[read_idx].name, name) {
+                if target[read_idx].sensitive || is_sensitive_header_name(target[read_idx].name) {
+                    wipe_str(mut target[read_idx].value)
+                }
                 if !replaced {
-                    target[write_idx] = HttpHeader { name: name.to_owned(), value: val.to_owned(), sensitive: sens }
+                    let prev = std.mem.replace(
+                        mut target[write_idx],
+                        HttpHeader { name: name.to_owned(), value: val.to_owned(), sensitive: sens },
+                    )
+                    if prev.sensitive || is_sensitive_header_name(prev.name) {
+                        wipe_str(mut prev.value)
+                    }
                     write_idx += 1
                     replaced = true
                 }
@@ -760,12 +793,14 @@ pub fn sign_bedrock_request(
             if trimmed.is_empty() || !is_valid_header_value(trimmed) {
                 fail auth_err("Invalid Bedrock bearer token: contains disallowed header characters or is empty")
             }
+            let bearer_val = "Bearer ${trimmed}"
             let additions: Vec<HttpHeader> = [HttpHeader {
                 name: "authorization",
-                value: "Bearer ${trimmed}",
+                value: move bearer_val,
                 sensitive: true,
             }]
             apply_headers(mut headers, additions)
+            wipe_headers(mut additions)
         }
         .SigV4 => {
             let settings = SigningSettings.default_settings()
@@ -787,8 +822,14 @@ pub fn sign_bedrock_request(
                 timestamp_ms: timestamp_ms,
                 settings: move settings,
             }
-            let signed = sign_v4(params, body, auth_cfg.credentials)?
+            let signed_res = try sign_v4(params, body, auth_cfg.credentials)
+            wipe_headers(mut params.headers)
+            let signed = match signed_res {
+                .Ok(o) => move o
+                .Err(err) => fail err
+            }
             apply_headers(mut headers, signed.headers)
+            signed.wipe()
         }
     }
 }

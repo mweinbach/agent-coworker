@@ -193,7 +193,149 @@ test "the schema says the same as the decoder" {
     assert schema<Loose>().encode() == r#"{"type":"object","properties":{"a":{"type":"boolean"},"extra":{"type":"object","propertyNames":{"type":"string"},"additionalProperties":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}}},"required":["a","extra"],"additionalProperties":{}}"#
 }
 
+@derive(Copy, Eq, wire.Json)
+struct Constants {
+    @wire.Json(always_json: "null") nothing: () = (),
+    @wire.Json(always_json: "[]") empty_list: () = (),
+    @wire.Json(always_json: "{}") empty_obj: () = (),
+}
+
+@derive(wire.Json)
+struct UniqueValues {
+    @wire.Json(unique) items: Vec<std.json.Value>,
+}
+
+@derive(Eq, wire.Json)
+struct UniqueNums {
+    @wire.Json(unique) items: Vec<f64>,
+}
+
+@derive(Eq, wire.Json)
+struct UniqueInts {
+    @wire.Json(unique) items: Vec<u64>,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(tag: "v")
+enum SpacedTag {
+    @wire.Json(tag_json: " 1 ") One,
+    @wire.Json(tag_json: " 2 ") Two,
+}
+
+@derive(Eq, wire.Json)
+struct MinNonEmpty {
+    @wire.Json(non_empty, min: 5) code: str,
+}
+
+@derive(Eq, wire.Json)
+struct Formatted {
+    @wire.Json(optional, format: .Slug) slug: Option<str> = .None,
+    @wire.Json(optional, format: .Sha256) sha: Option<str> = .None,
+    @wire.Json(optional, format: .Uri) uri: Option<str> = .None,
+}
+
+@derive(Eq, wire.Json)
+struct CanonicalDefault {
+    @wire.Json(default_json: "1", skip_default) ratio: f64,
+    @wire.Json(default_json: " { \"a\" : 1 , \"b\" : 2 } ", skip_default) meta: Map<str, i64>,
+}
+
+@derive(Copy, Eq, wire.Json)
+struct ClampedInts {
+    @wire.Json(min: -10, max: 9007199254740999) u: u64,
+    @wire.Json(min: -9007199254740999, max: 9007199254740999) i: i64,
+}
+
 test "a refusal reads as a sentence" {
     assert Invalid { path: ".a[2].b", expected: "a string" }.message() == "a[2].b must be a string"
     assert Invalid { expected: "an object" }.message() == "the value must be an object"
+}
+
+test "constant schemas cover null, array, and object" {
+    assert schema<Constants>().encode() == r#"{"type":"object","properties":{"nothing":{"type":"null","const":null},"emptyList":{"type":"array","const":[]},"emptyObj":{"type":"object","const":{}}},"required":["nothing","emptyList","emptyObj"],"additionalProperties":false}"#
+    assert again<Constants>(r#"{"nothing":null,"emptyList":[],"emptyObj":{}}"#)? == r#"{"nothing":null,"emptyList":[],"emptyObj":{}}"#
+}
+
+test "unique checks element types first and compares canonically" {
+    assert why<UniqueInts>(r#"{"items":["x","x"]}"#) == ".items[0]: a whole number"
+    assert why<UniqueNums>(r#"{"items":[0,0.0]}"#) == ".items: a list with no repeats"
+    assert why<UniqueNums>(r#"{"items":[-0,0]}"#) == ".items: a list with no repeats"
+    assert why<UniqueNums>(r#"{"items":[10,1e1]}"#) == ".items: a list with no repeats"
+    assert why<UniqueValues>(r#"{"items":[{"a":1,"b":2},{"b":2,"a":1}]}"#) == ".items: a list with no repeats"
+    assert why<UniqueValues>(r#"{"items":[9007199254740992,9007199254740993]}"#) == "ok"
+    assert why<UniqueValues>(r#"{"items":[1,"1"]}"#) == "ok"
+}
+
+test "non-finite numbers are rejected and large integers stay distinct" {
+    for bad in [std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY] {
+        assert Rules.none().broken_by_number(bad) == .Some("a finite number")
+        assert (Rules { min: .Some(0), max: .Some(10) }).broken_by_number(bad) == .Some("a finite number")
+    }
+    for raw in ["NaN", "Infinity", "-Infinity", "1e400"] {
+        let v = std.json.Value.Number { value: std.json.Number { text: raw.clone() } }
+        assert (try { let _ = decode<f64>(v)?; false } catch { Invalid { .. } => true })
+        assert (try { let _ = decode<u64>(v)?; false } catch { Invalid { .. } => true })
+        assert (try { let _ = decode<i64>(v)?; false } catch { Invalid { .. } => true })
+    }
+    let big_a = std.json.Value.Number { value: std.json.Number { text: "9007199254740992" } }
+    let big_b = std.json.Value.Number { value: std.json.Number { text: "9007199254740993" } }
+    assert !same_scalar(big_a, big_b)
+    assert same_scalar(std.json.Value.parse("1")?, std.json.Value.parse("1.0")?)
+}
+
+test "integer schemas clamp bounds to safe decode range" {
+    assert schema<ClampedInts>().encode() == r#"{"type":"object","properties":{"u":{"type":"integer","minimum":0,"maximum":9007199254740991},"i":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}},"required":["u","i"],"additionalProperties":false}"#
+}
+
+test "put_rest skips keys already named on the struct" {
+    let args: Map<str, std.json.Value> = Map.new()
+    args.insert("op", std.json.Value.Str { value: "shadow" })
+    args.insert("keep", std.json.Value.from_i64(2))
+    let edit = Edit { op: "real", args }
+    assert encode<Edit>(edit) == r#"{"op":"real","keep":2}"#
+}
+
+test "put_unless_default matches canonical defaults and emits non-defaults once" {
+    let meta: Map<str, i64> = Map.new()
+    meta.insert("b", 2)
+    meta.insert("a", 1)
+    assert encode<CanonicalDefault>(CanonicalDefault { ratio: 1.0, meta: meta.clone() }) == "{}"
+    meta.insert("c", 3)
+    assert encode<CanonicalDefault>(CanonicalDefault { ratio: 2.5, meta }) == r#"{"ratio":2.5,"meta":{"b":2,"a":1,"c":3}}"#
+}
+
+test "tag_json with whitespace canonicalizes and matches equivalent numbers" {
+    assert parse<SpacedTag>(r#"{"v":1}"#)? == SpacedTag.One
+    assert parse<SpacedTag>(r#"{"v":1.0}"#)? == SpacedTag.One
+    assert parse<SpacedTag>(r#"{"v":2}"#)? == SpacedTag.Two
+    assert encode<SpacedTag>(SpacedTag.One) == r#"{"v":1}"#
+    assert why<SpacedTag>(r#"{"v":3}"#) == ".v: one of 1, 2"
+}
+
+test "non_empty preserves a larger min" {
+    assert why<MinNonEmpty>(r#"{"code":"   "}"#) == ".code: a non-empty string"
+    assert why<MinNonEmpty>(r#"{"code":"abcd"}"#) == ".code: a string of at least 5 characters"
+    assert why<MinNonEmpty>(r#"{"code":"abcde"}"#) == "ok"
+    assert schema<MinNonEmpty>().get("properties")?.get("code")?.get("minLength")?.as_i64() == .Some(5)
+}
+
+test "furthest handles empty lists and prefers deeper paths" {
+    assert furthest([]) == Invalid { expected: "a valid value" }
+    let shallow = Invalid { path: ".veryLongTopLevelField", expected: "a" }
+    let deep = Invalid { path: ".a.b", expected: "b" }
+    assert furthest([shallow, deep.clone()]) == deep
+}
+
+test "slug, sha256, and uri formats are checked" {
+    assert why<Formatted>(r#"{"slug":"ok-1_2.3"}"#) == "ok"
+    assert why<Formatted>(r#"{"slug":"-bad"}"#) != "ok"
+    assert why<Formatted>(r#"{"slug":"Bad"}"#) != "ok"
+    let good_sha = std.text.repeat("a", 64)
+    assert why<Formatted>("{\"sha\":\"$good_sha\"}") == "ok"
+    assert why<Formatted>("{\"sha\":\"${std.text.repeat("A", 64)}\"}") != "ok"
+    assert why<Formatted>(r#"{"sha":"abc"}"#) != "ok"
+    assert why<Formatted>(r#"{"uri":"http://127.0.0.1:1234/v1"}"#) == "ok"
+    assert why<Formatted>(r#"{"uri":"not-a-uri"}"#) != "ok"
+    assert why<Formatted>(r#"{"uri":"http://bad host"}"#) != "ok"
+    assert why<Formatted>(r#"{"uri":"http:"}"#) != "ok"
 }

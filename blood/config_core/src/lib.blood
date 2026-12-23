@@ -1,0 +1,72 @@
+/// Pure configuration types, bundled catalogs, and formatting helpers shared across packages.
+namespace config_core
+
+/// Environment variable set on child processes spawned by the desktop host; stripped before launching
+/// managed external provider runtimes.
+pub const PARENT_MANAGED_ENV_VAR: str = "COWORK_DESKTOP_PARENT_MANAGED"
+
+/// The name Node gives this system, as stored data and prompts use it.
+pub fn host_platform() -> str {
+    match std.os.target() {
+        .Windows => "win32",
+        .MacOs => "darwin",
+        _ => "linux",
+    }
+}
+
+/// UTC timestamp formatted with exactly three fractional digits.
+pub fn iso_millis(t: std.time.Timestamp) -> str {
+    let ms = t.ns.div_floor(1_000_000)
+    let secs = ms.div_floor(1000)
+    let frac = (ms - secs * 1000).to_u64()
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1_000_000_000 })
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${whole[0..whole.len() - 1]}.${pad}${frac}Z"
+}
+
+pub fn is_rfc3339(s: str) -> bool {
+    let t = try std.time.parse_rfc3339(s)
+    t.is_ok()
+}
+
+/// The value without the space around it, or none if nothing is left. A pasted key or model id can end
+/// in a no-break space, which `str.trim` keeps.
+pub fn non_empty(s: str) -> Option<str> {
+    let start: Option<u64> = .None
+    let end: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let next = at + std.text.scalar_len(s.byte(at))
+        if !std.text.is_whitespace(c) {
+            if start is .None { start = .Some(at) }
+            end = next
+        }
+        at = next
+    }
+    start.map() { move from_byte => s[from_byte..end].clone() }
+}
+
+/// `a`, or `b` if there is no `a`.
+pub fn either<T>(move a: Option<T>, move b: Option<T>) -> Option<T> { if a.is_some() { a } else { b } }
+
+pub fn one_of(s: str, words: [str]) -> bool {
+    for w in words {
+        if w == s { return true }
+    }
+    false
+}
+
+/// Every reasoning effort, from least to most.
+pub const REASONING_EFFORTS: [str; 8] = ["none", "minimal", "light", "low", "medium", "high", "xhigh", "max"]
+
+pub fn is_reasoning_effort(word: str) -> bool { one_of(word, REASONING_EFFORTS) }
+
+/// A variable that turns something on or off. Unlike `bool_like_text`, `y` and `n` don't count.
+pub fn env_flag(env: std.sys.EnvMap, name: str) -> Option<bool> {
+    let .Some(raw) = env.get(name) else { return .None }
+    match std.text.ascii_lower_str(raw.trim()) {
+        "1" | "true" | "yes" | "on" => .Some(true),
+        "0" | "false" | "no" | "off" => .Some(false),
+        _ => .None,
+    }
+}

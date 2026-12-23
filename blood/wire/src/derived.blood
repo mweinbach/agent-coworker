@@ -32,21 +32,21 @@ pub fn finish(move s: Shape) -> std.json.Value {
     let o = std.json.object()
     put(mut o, "type", text("object"))
     put(mut o, "properties", std.json.Value.Object { keys: s.properties.keys, values: s.properties.values })
-    if s.required.len() > 0 { put(mut o, "required", list(s.required)) }
+    if s.required.len() > 0 { put(mut o, "required", list(move s.required)) }
     put(mut o, "additionalProperties", if s.open { std.json.object().finish() } else { std.json.Value.Bool { value: false } })
     o.finish()
 }
 
 pub fn choice(words: Vec<str>) -> std.json.Value {
     let o = std.json.object()
-    o.push("type", text("string"))
-    o.push("enum", list([text(word) for word in words]))
+    put(mut o, "type", text("string"))
+    put(mut o, "enum", list([text(word) for word in words]))
     o.finish()
 }
 
 pub fn union(options: Vec<std.json.Value>) -> std.json.Value {
     let o = std.json.object()
-    o.push("anyOf", list(options))
+    put(mut o, "anyOf", list(options.clone()))
     o.finish()
 }
 
@@ -54,18 +54,21 @@ pub fn union(options: Vec<std.json.Value>) -> std.json.Value {
 pub fn constant(always: str) -> std.json.Value {
     let value = literal(always)
     let o = std.json.object()
-    o.push("type", text(match value {
+    put(mut o, "type", text(match value {
         std.json.Value.Str { .. } => "string"
         std.json.Value.Bool { .. } => "boolean"
-        _ => "number"
+        std.json.Value.Null => "null"
+        std.json.Value.List { .. } => "array"
+        std.json.Value.Object { .. } => "object"
+        std.json.Value.Number { .. } => "number"
     }))
-    o.push("const", value)
+    put(mut o, "const", move value)
     o.finish()
 }
 
-priv fn list(items: Vec<std.json.Value>) -> std.json.Value {
+priv fn list(move items: Vec<std.json.Value>) -> std.json.Value {
     let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    for item in items { out.push(item.clone()) }
+    items.drain_with { move item => out.push(move item) }
     std.json.Value.List { items: out }
 }
 
@@ -119,10 +122,162 @@ pub fn always(v: std.json.Value, name: str, always: str, may_miss: bool) fails {
     if !same_scalar(inner, literal(always)) { fail Invalid { path: ".$name", expected: always.clone() } }
 }
 
-/// `1` and `1.0` are the same number.
+/// Exact JSON value equality: `1` and `1.0` match, integers above `2^53` do not collapse through
+/// `f64`, and object key order is ignored.
 priv fn same_scalar(a: std.json.Value, b: std.json.Value) -> bool {
-    if a.as_f64() is .Some(x) { if b.as_f64() is .Some(y) { return x == y } }
-    a == b
+    match a {
+        std.json.Value.Number { value: na } => {
+            let std.json.Value.Number { value: nb } = b else { return false }
+            let .Some(ca) = canonical_number(na.text) else { return false }
+            let .Some(cb) = canonical_number(nb.text) else { return false }
+            ca == cb
+        }
+        std.json.Value.List { items: ia } => {
+            let std.json.Value.List { items: ib } = b else { return false }
+            if ia.len() != ib.len() { return false }
+            for i in 0..ia.len() {
+                if !same_scalar(ia[i], ib[i]) { return false }
+            }
+            true
+        }
+        std.json.Value.Object { keys: ka, values: va } => {
+            let std.json.Value.Object { keys: kb, .. } = b else { return false }
+            if ka.len() != kb.len() { return false }
+            for i in 0..ka.len() {
+                let .Some(vb) = b.get_view(ka[i]) else { return false }
+                if !same_scalar(va[i], vb) { return false }
+            }
+            true
+        }
+        _ => a == b
+    }
+}
+
+/// Normalizes a valid RFC 8259 JSON number lexeme to a unique decimal key so mathematically equal
+/// numbers (such as `0`, `-0`, `0.0`, `1` and `1.0`, `10` and `1e1`) match without losing precision
+/// above `2^53`. Returns `.None` for malformed text or exponents outside `[-1e12, 1e12]`.
+priv fn canonical_number(text: str) -> Option<str> {
+    let b = std.bytes.of_str(text)
+    let n = b.len()
+    if n == 0 { return .None }
+    let i: u64 = 0
+    let neg = false
+    if b[i] == '-' {
+        neg = true
+        i += 1
+        if i >= n { return .None }
+    }
+    let digits: Vec<u8> = []
+    if b[i] == '0' {
+        digits.push('0')
+        i += 1
+        if i < n && '0' <= b[i] && b[i] <= '9' { return .None }
+    } else if '1' <= b[i] && b[i] <= '9' {
+        while i < n && '0' <= b[i] && b[i] <= '9' {
+            digits.push(b[i])
+            i += 1
+        }
+    } else {
+        return .None
+    }
+    let frac_len: i64 = 0
+    if i < n && b[i] == '.' {
+        i += 1
+        let start = i
+        while i < n && '0' <= b[i] && b[i] <= '9' {
+            digits.push(b[i])
+            i += 1
+        }
+        if i == start { return .None }
+        frac_len = (i - start).to_i64()
+    }
+    let exp_val: i64 = 0
+    if i < n && (b[i] == 'e' || b[i] == 'E') {
+        i += 1
+        let exp_neg = false
+        if i < n && (b[i] == '+' || b[i] == '-') {
+            exp_neg = b[i] == '-'
+            i += 1
+        }
+        let start = i
+        while i < n && '0' <= b[i] && b[i] <= '9' {
+            let d = (b[i] - '0').to_i64()
+            if exp_val <= 1_000_000_000_000 { exp_val = exp_val * 10 + d }
+            i += 1
+        }
+        if i == start { return .None }
+        if exp_neg { exp_val = -exp_val }
+    }
+    if i != n { return .None }
+    let first: u64 = 0
+    while first < digits.len() && digits[first] == '0' { first += 1 }
+    if first == digits.len() { return .Some("0") }
+    if exp_val > 1_000_000_000_000 || exp_val < -1_000_000_000_000 { return .None }
+    let last = digits.len()
+    let trailing: i64 = 0
+    while last > first && digits[last - 1] == '0' {
+        last -= 1
+        trailing += 1
+    }
+    let exp = exp_val - frac_len + trailing
+    let out: Vec<u8> = []
+    if neg { out.push('-') }
+    for j in first..last { out.push(digits[j]) }
+    let sig = std.text.from_utf8(out) catch { std.Malformed { .. } => return .None }
+    if exp == 0 { .Some(sig) } else { .Some("${sig}e${exp}") }
+}
+
+/// Canonical string key for a JSON value: normalizes numbers via [[canonical_number]] and sorts
+/// object keys (keeping the last entry if a hand-built object repeats a key).
+priv fn canonical_key(v: std.json.Value) -> str {
+    let out = ""
+    push_canonical_key(mut out, v)
+    out
+}
+
+priv fn push_canonical_key(mut out: str, v: std.json.Value) {
+    match v {
+        std.json.Value.Null => out.push("null")
+        std.json.Value.Bool { value } => out.push(if value { "true" } else { "false" })
+        std.json.Value.Str { value } => out.push(std.json.encode(value))
+        std.json.Value.Number { value } => {
+            if canonical_number(value.text) is .Some(canon) {
+                out.push(canon)
+            } else {
+                out.push("!")
+                out.push(value.text)
+            }
+        }
+        std.json.Value.List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                push_canonical_key(mut out, items[i])
+            }
+            out.push("]")
+        }
+        std.json.Value.Object { keys, values } => {
+            let n = keys.len()
+            let order: Vec<u64> = Vec.with_capacity<u64>(n)
+            for i in 0..n { order.push(i) }
+            order.sort_by { a, b =>
+                let c = keys[a].cmp(keys[b])
+                if c == std.Ordering.Equal { a.cmp(b) } else { c }
+            }
+            out.push("{")
+            let wrote = false
+            for i in 0..n {
+                let idx = order[i]
+                if i + 1 < n && keys[order[i + 1]] == keys[idx] { continue }
+                if wrote { out.push(",") }
+                out.push(std.json.encode(keys[idx]))
+                out.push(":")
+                push_canonical_key(mut out, values[idx])
+                wrote = true
+            }
+            out.push("}")
+        }
+    }
 }
 
 /// The keys of `v` that aren't in `known`, with their values.
@@ -150,6 +305,7 @@ pub fn tag_of(v: std.json.Value, key: str, tags: Vec<str>) -> u64 fails { Invali
     if v.get_view(key) is .Some(tag) {
         let json = tag.encode()
         for i in 0..tags.len() { if tags[i] == json { return i } }
+        for i in 0..tags.len() { if same_scalar(tag, literal(tags[i])) { return i } }
     }
     fail Invalid { path: ".$key", expected: "one of ${std.text.join(tags, ", ")}" }
 }
@@ -159,18 +315,41 @@ pub fn attempt<T: Json>(v: std.json.Value, rules: Rules) -> Option<T> {
     try { .Some(T.decode(v, rules)?) } catch { Invalid { .. } => .None }
 }
 
+/// One try at an untagged enum's payload, keeping the error so callers decode once per variant.
+pub fn try_decode<T: Json>(v: std.json.Value, rules: Rules) -> Result<T, Invalid> {
+    try { .Ok(T.decode(v, rules)?) } catch { e => .Err(e) }
+}
+
 /// Why an untagged enum's payload didn't decode.
 pub fn explain<T: Json>(v: std.json.Value, rules: Rules) -> Invalid {
     try { let _ = T.decode(v, rules)?; Invalid { expected: "" } } catch { e => e }
 }
 
-/// The error of the payload that got furthest into the value, since that's the one the sender most
-/// likely meant. When none got past the root, says so.
+/// The error of the payload that got furthest into the value (preferring more path segments, then
+/// longer paths), since that's the one the sender most likely meant. When none got past the root,
+/// says so.
 pub fn furthest(errors: Vec<Invalid>) -> Invalid {
+    if errors.is_empty() { return Invalid { expected: "a valid value" } }
     let best: u64 = 0
-    for i in 1..errors.len() { if errors[i].path.len() > errors[best].path.len() { best = i } }
+    let best_depth = path_depth(errors[0].path)
+    for i in 1..errors.len() {
+        let depth = path_depth(errors[i].path)
+        if depth > best_depth || (depth == best_depth && errors[i].path.len() > errors[best].path.len()) {
+            best = i
+            best_depth = depth
+        }
+    }
     if errors[best].path != "" { return errors[best].clone() }
     Invalid { expected: std.text.join([e.expected.clone() for e in errors], " or ") }
+}
+
+priv fn path_depth(path: str) -> u64 {
+    if path == "" { return 0 }
+    let depth: u64 = 0
+    for b in std.bytes.of_str(path) {
+        if b == '.' || b == '[' { depth += 1 }
+    }
+    if depth == 0 { 1 } else { depth }
 }
 
 pub fn open_object(mut w: std.json.Writer) { w.begin_object() }
@@ -186,17 +365,46 @@ pub fn put_optional<T: Json>(mut w: std.json.Writer, name: str, x: Option<T>) {
     }
 }
 
-/// Writes the field unless it holds `default`, which is JSON text.
+/// Writes the field unless it holds `default`, which is JSON text. Encodes `x` once so nested
+/// `skip_default` fields stay linear in depth instead of exponential.
 pub fn put_unless_default<T: Json>(mut w: std.json.Writer, name: str, x: T, default: str) {
-    if encode<T>(x) == literal(default).encode() { return }
-    w.key(name)
-    T.encode(x, mut w)
+    let raw = encode<T>(x)
+    if raw == default { return }
+    let def = literal(default)
+    if def.encode() == raw { return }
+    let needs_canonical = match def {
+        std.json.Value.Number { .. } => raw.len() > 0 && (raw.byte(0) == '-' || ('0' <= raw.byte(0) && raw.byte(0) <= '9'))
+        std.json.Value.List { items } => items.len() > 0 && raw.starts_with("[")
+        std.json.Value.Object { keys, .. } => keys.len() > 0 && raw.starts_with("{")
+        _ => false
+    }
+    if needs_canonical {
+        let same = try { same_scalar(std.json.Value.parse(raw)?, def) } catch {
+            std.json.Bad { .. } => false
+        }
+        if same { return }
+    }
+    try {
+        w.field_raw(name, raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            w.key(name)
+            T.encode(x, mut w)
+        }
+    }
 }
 
 pub fn put_rest(mut w: std.json.Writer, rest: Map<str, std.json.Value>) {
+    put_rest_except(mut w, rest, [])
+}
+
+/// Writes `rest` entries whose keys are not in `known`, so `rest` cannot emit duplicate keys.
+pub fn put_rest_except(mut w: std.json.Writer, rest: Map<str, std.json.Value>, known: Vec<str>) {
     rest.for_each { key, value =>
-        w.key(key)
-        w.value<std.json.Value>(value)
+        if !known.contains(key) {
+            w.key(key)
+            w.value<std.json.Value>(value)
+        }
     }
 }
 

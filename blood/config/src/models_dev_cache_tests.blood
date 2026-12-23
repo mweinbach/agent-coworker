@@ -1,0 +1,34 @@
+namespace config
+
+test "the models.dev cache is private, and links and broken files count as none" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("models-dev")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let specs = config_core.ProviderSpecs.bundled()?
+        let bundled = config_core.ModelsDevSnapshot.bundled()?
+        let paths = CoworkPaths.of_home(tmp.path())
+        let path = models_dev_cache_path(paths)
+        assert path.ends_with(".cowork/cache/models-dev.json")
+        assert read_models_dev_cache(paths) is .None
+        assert load_models_dev(paths, specs)?.fetched_at == bundled.fetched_at
+
+        let newer = bundled.clone()
+        newer.fetched_at = .Some("2099-01-01T00:00:00Z")
+        write_models_dev_cache(paths, newer)?
+        assert std.sys.Fs.lstat(path)?.mode & 0o777 == 0o600
+        let text = std.sys.Fs.read_text(path)?
+        assert !text.contains("null") && text.contains("\"tool_call\":true") && text.contains("\"fetchedAt\":\"2099")
+        assert read_models_dev_cache(paths) is .Some(back) && config_core.snapshot_json(back) == text
+        assert load_models_dev(paths, specs)?.fetched_at == newer.fetched_at
+
+        // An old or partial download doesn't hide the built-in catalog.
+        for bad in [r#"{"fetchedAt":"2099-01-01T00:00:00Z","providers":{}}"#, "{", config_core.snapshot_json(bundled)] {
+            write_text_atomic(path, bad, .None)?
+            assert load_models_dev(paths, specs)?.fetched_at == bundled.fetched_at
+        }
+        write_text_atomic(tmp.join("outside.json")?, text, .None)?
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink(tmp.join("outside.json")?, path)?
+        assert read_models_dev_cache(paths) is .None
+    }
+}

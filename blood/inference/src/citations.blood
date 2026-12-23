@@ -1,26 +1,29 @@
 /// Finds the sources in what a provider's own tools return.
 namespace inference
 
-/// Every object in `v` with a `url` or a `uri`, however deep. One that repeats an earlier address, title and
-/// position is left out.
+priv const MAX_CITATION_DEPTH: u64 = 64
+
+/// Every object in `v` with a `url` or a `uri`, up to [[MAX_CITATION_DEPTH]]. One that repeats an
+/// earlier address, title and position is left out.
 pub fn citations_in(v: std.json.Value) -> Vec<Citation> {
     let found = Found { seen: Set.new(), out: [] }
-    found.look(v, .None)
+    found.look(v, .None, 0)
     found.out
 }
 
 priv struct Found { seen: Set<str>, out: Vec<Citation> }
 
 /// `kind` is the `type` of the object around `v`, for objects without their own.
-priv fn Found.look(mut f: Found, v: std.json.Value, kind: Option<str>) {
+priv fn Found.look(mut f: Found, v: std.json.Value, kind: Option<str>, depth: u64) {
+    if depth >= MAX_CITATION_DEPTH { return }
     match v {
-        std.json.Value.List { items } => for i in 0..items.len() { f.look(items[i], kind) }
+        std.json.Value.List { items } => for i in 0..items.len() { f.look(items[i], kind, depth + 1) }
         std.json.Value.Object { keys, values } => {
             let named = text_of(v, ["type"])
             let own = if named is .Some(_) { named } else { kind.clone() }
             f.take(v, own)
             for i in 0..keys.len() {
-                if keys[i] == "exec" { f.look(values[i], .Some("exec_nested_citation")) } else { f.look(values[i], own) }
+                if keys[i] == "exec" { f.look(values[i], .Some("exec_nested_citation"), depth + 1) } else { f.look(values[i], own, depth + 1) }
             }
         }
         _ => {}

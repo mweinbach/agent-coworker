@@ -24,9 +24,13 @@ pub fn SessionDb.save_snapshot(mut db: SessionDb, session_id: str, snapshot: std
 pub fn SessionDb.snapshot(mut db: SessionDb, session_id: str) -> Option<std.json.Value> needs { std.sys.Fs } fails {
     Error, bsqlite.Error
 } {
-    let found = db.read(|mut tx: bsqlite.Database| -> Option<str> {
-        text_at(tx.query_params("SELECT snapshot_json FROM session_snapshots WHERE session_id = ?1", [text(session_id)])?, 0, 0)
-    })?
+    db.read(|mut tx: bsqlite.Database| -> Option<std.json.Value> { snapshot_in(mut tx, session_id)? })?
+}
+
+fn snapshot_in(mut tx: bsqlite.Database, session_id: str) -> Option<std.json.Value> needs { std.sys.Fs } fails {
+    Error, bsqlite.Error
+} {
+    let found = text_at(tx.query_params("SELECT snapshot_json FROM session_snapshots WHERE session_id = ?1", [text(session_id)])?, 0, 0)
     let .Some(raw) = found else { return .None }
     let .Some(stored) = stored_json(raw) else {
         fail .Validation { field: "snapshot_json", message: "the snapshot of session ${session_id} can't be read" }

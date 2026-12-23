@@ -40,7 +40,9 @@ pub fn write_text_atomic(path: str, text: str, mode: Option<u32>) needs { std.sy
     let flavor = std.path.host_flavor()
     let dir = try { std.path.parent_in(flavor, path)? } catch { NotFound => "." }
     let name = try { std.path.file_name_in(flavor, path)? } catch { NotFound => fail std.sys.io(.Invalid, path) }
-    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    if !dir.is_empty() {
+        if mode == .Some(PRIVATE_FILE_MODE) { ensure_private_dir(dir)? } else { std.sys.Fs.make_dir_all(dir)? }
+    }
     let (pid, nonce) = std.sys.Fs.temp_seed(name)
     let tmp = join(dir, ".${name}.${pid}.${std.text.fmt_hex_u64(nonce, 16)}.tmp")
     let done = try {
@@ -58,8 +60,11 @@ priv fn write_new(path: str, text: str, mode: Option<u32>) needs { std.sys.Fs } 
     let wrote = try {
         std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
         std.sys.Fs.sync(fd, .Stable)?
-        // The umask may have taken bits away.
-        if mode is .Some(m) { std.sys.set_file_mode(fd, m)? }
+        // The umask may have taken bits away. Ignore errors on filesystems without POSIX mode bits.
+        if mode is .Some(m) {
+            let applied = try { std.sys.set_file_mode(fd, m)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = applied
+        }
     }
     if wrote is .Err(e) {
         std.sys.Fs.close_quiet(move fd)

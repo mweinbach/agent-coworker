@@ -151,9 +151,9 @@ priv fn LegacyScope.migrate(s: LegacyScope) -> MigrationScopeResult needs { std.
         .Err(e) => out.warnings.push("Skipped MCP migration: ${e.why}"),
     }
     for name in ["skills", "disabled-skills", "memory"] { s.move_folder_entries(name, mut out)? }
-    s.move_file("AGENT.md", .None, mut out)?
-    // The newest memories can still be in the database's log.
-    s.move_file(MEMORY_DB_NAME, .Some(MEMORY_DB_NAME.concat("-wal")), mut out)?
+    s.move_file("AGENT.md", [], mut out)?
+    // The newest memories can still be in the database's WAL or rollback journal.
+    s.move_file(MEMORY_DB_NAME, [MEMORY_DB_NAME.concat("-wal"), MEMORY_DB_NAME.concat("-journal")], mut out)?
 
     if out.warnings.is_empty() { out.archived_path = .Some(archive(s.source)?) }
     out
@@ -446,7 +446,7 @@ priv fn LegacyScope.move_folder_entries(s: LegacyScope, name: str, mut out: Migr
             out.warnings.push("Skipped entry migration: ${a} or ${b} ${s.outside()}")
             continue
         }
-        if std.sys.Fs.exists(b)? {
+        if entry_exists(b)? {
             out.entries_skipped_conflicts += 1
             continue
         }
@@ -458,15 +458,24 @@ priv fn LegacyScope.move_folder_entries(s: LegacyScope, name: str, mut out: Migr
     }
 }
 
-/// Moves one file. `companion` is a second file that only makes sense beside it.
-priv fn LegacyScope.move_file(s: LegacyScope, name: str, companion: Option<str>, mut out: MigrationScopeResult) needs {
+/// Whether `path` exists without following a trailing symlink (so broken links count as present).
+priv fn entry_exists(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(_) => true,
+        .Err(e) => if e.kind is .NotFound { false } else { fail e },
+    }
+}
+
+/// Moves one file. `companions` are sidecar files that only make sense beside it.
+priv fn LegacyScope.move_file(s: LegacyScope, name: str, companions: [str], mut out: MigrationScopeResult) needs {
     std.sys.Fs
 } fails { std.sys.IoError } {
     let (from, to) = (join(s.source, name), join(s.target, name))
-    if !std.sys.Fs.exists(from)? { return }
+    if !entry_exists(from)? { return }
     let pairs: Vec<(str, str)> = [(from.clone(), to.clone())]
-    if companion is .Some(extra) && std.sys.Fs.exists(join(s.source, extra))? {
-        pairs.push((join(s.source, extra), join(s.target, extra)))
+    for extra in companions {
+        let src_extra = join(s.source, extra)
+        if entry_exists(src_extra)? { pairs.push((src_extra, join(s.target, extra))) }
     }
     for (a, b) in pairs {
         if !s.allows(a) || !s.allows(b) {
@@ -475,20 +484,36 @@ priv fn LegacyScope.move_file(s: LegacyScope, name: str, companion: Option<str>,
         }
     }
     // A companion at the target counts even if there is none to move: it belongs to another file.
-    let taken = std.sys.Fs.exists(to)?
-    if companion is .Some(extra) { taken = taken || std.sys.Fs.exists(join(s.target, extra))? }
+    let taken = entry_exists(to)?
+    for extra in companions { taken = taken || entry_exists(join(s.target, extra))? }
     if taken {
         out.entries_skipped_conflicts += 1
         return
     }
-    // The companion goes first. If the file itself then can't follow, the companion goes back.
-    if pairs.len() == 2 { move_entry(pairs[1].0, pairs[1].1)? }
+    // Companions go first. If a later move fails, restore already-moved companions best-effort.
+    let moved_companions: Vec<(str, str)> = []
+    for i in 1..pairs.len() {
+        let step = try move_entry(pairs[i].0, pairs[i].1)
+        if step is .Err(e) {
+            for (src, dst) in moved_companions { let _ = try_move_entry(dst, src) }
+            fail e
+        }
+        moved_companions.push(pairs[i].clone())
+    }
     let moved = try move_entry(from, to)
     if moved is .Err(e) {
-        if pairs.len() == 2 { move_entry(pairs[1].1, pairs[1].0)? }
+        for (src, dst) in moved_companions { let _ = try_move_entry(dst, src) }
         fail e
     }
     out.entries_imported += 1
+}
+
+priv fn try_move_entry(from: str, to: str) -> bool needs { std.sys.Fs } {
+    try { move_entry(from, to)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn try_remove_tree(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 /// Moves a file, folder or link to a place where nothing is yet. A link moves as a link. The source
@@ -498,11 +523,11 @@ fn move_entry(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError }
     let renamed = try std.sys.Fs.rename(from, to)
     if renamed.is_ok() { return }
     // A rename can't reach another disk.
-    if std.sys.Fs.exists(to)? { fail std.sys.io(.Exists, to) }
+    if entry_exists(to)? { fail std.sys.io(.Exists, to) }
     let copied = try copy_entry(from, to)
     if copied is .Err(e) {
-        // The next run would take half a copy for a finished one.
-        std.sys.Fs.remove_tree(to)?
+        // The next run would take half a copy for a finished one. Keep the original error.
+        let _ = try_remove_tree(to)
         fail e
     }
     std.sys.Fs.remove_tree(from)?
@@ -520,7 +545,10 @@ priv fn copy_entry(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoEr
             if !listing.invalid.is_empty() { fail std.sys.io(.Invalid, from) }
             for entry in listing.entries { copy_entry(join(from, entry.name), join(to, entry.name))? }
         }
-        .File => { let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions { overwrite: .FailIfExists })? }
+        .File => {
+            let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions { overwrite: .FailIfExists })?
+            let _ = set_mode(to, st.mode.to_u32() & 0o777)
+        }
         // Reading a pipe could wait forever.
         .Other => fail std.sys.io(.Invalid, from),
     }

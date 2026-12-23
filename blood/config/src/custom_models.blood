@@ -38,15 +38,6 @@ pub fn read_custom_models(paths: CoworkPaths) -> CustomModelStore needs {
     parse_custom_models(text, path) ?? empty
 }
 
-/// Like `read_custom_models`, but a broken store fails, so a change can't wipe it.
-priv fn custom_models_to_change(paths: CoworkPaths) -> CustomModelStore needs {
-    std.sys.Clock, std.sys.Fs
-} fails { Error, std.sys.IoError } {
-    let path = custom_models_path(paths)
-    let .Some(text) = read_store_text(path)? else { return CustomModelStore { updated_at: now_iso() } }
-    parse_custom_models(text, path)?
-}
-
 /// Skips entries that make no sense and providers that can't have custom models.
 fn parse_custom_models(text: str, path: str) -> CustomModelStore fails { Error } {
     let file = parse_model_store(text, path, "custom model store")?
@@ -75,17 +66,19 @@ pub fn add_custom_model(paths: CoworkPaths, p: protocol.ProviderId, id: str) -> 
 } fails { Error, std.sys.IoError } {
     needs_custom_models(p)?
     let wanted = model_id(id)?
-    let lock = lock_store(paths, custom_models_path(paths))?
+    let path = custom_models_path(paths)
+    let lock = lock_store(paths, path)?
     defer FileLock.release(move lock)
-    let store = custom_models_to_change(paths)?
+    let old = read_store_text(path)?
+    let store = if old is .Some(text) { parse_custom_models(text, path)? } else { CustomModelStore { updated_at: now_iso() } }
     let now = now_iso()
     let by_id = models_by_id(store, p)
     let added = CustomModel { id: wanted.clone(), updated_at: now.clone() }
-    if by_id.get_view(wanted) is .Some(old) { added.display_name = old.display_name.clone() }
+    if by_id.get_view(wanted) is .Some(old_m) { added.display_name = old_m.display_name.clone() }
     by_id.insert(wanted, added.clone())
     store.providers.insert(p.text(), sorted_values(by_id))
     store.updated_at = now
-    write_store(paths, custom_models_path(paths), wire.encode<CustomModelStore>(store))?
+    write_store(paths, path, with_unknown_providers(wire.encode<CustomModelStore>(store), old ?? "{}")?)?
     added
 }
 
@@ -94,9 +87,11 @@ pub fn delete_custom_model(paths: CoworkPaths, p: protocol.ProviderId, id: str) 
 } fails { Error, std.sys.IoError } {
     needs_custom_models(p)?
     let unwanted = model_id(id)?
-    let lock = lock_store(paths, custom_models_path(paths))?
+    let path = custom_models_path(paths)
+    let lock = lock_store(paths, path)?
     defer FileLock.release(move lock)
-    let store = custom_models_to_change(paths)?
+    let old = read_store_text(path)?
+    let store = if old is .Some(text) { parse_custom_models(text, path)? } else { CustomModelStore { updated_at: now_iso() } }
     let by_id = models_by_id(store, p)
     if by_id.remove(unwanted) is .None { return }
     if by_id.is_empty() {
@@ -105,7 +100,7 @@ pub fn delete_custom_model(paths: CoworkPaths, p: protocol.ProviderId, id: str) 
         store.providers.insert(p.text(), sorted_values(by_id))
     }
     store.updated_at = now_iso()
-    write_store(paths, custom_models_path(paths), wire.encode<CustomModelStore>(store))?
+    write_store(paths, path, with_unknown_providers(wire.encode<CustomModelStore>(store), old ?? "{}")?)?
 }
 
 /// Drops all of a provider's custom models, so they don't come back after the user disconnects it.
@@ -113,13 +108,31 @@ pub fn delete_custom_model(paths: CoworkPaths, p: protocol.ProviderId, id: str) 
 pub fn remove_custom_models(paths: CoworkPaths, p: protocol.ProviderId) -> bool needs {
     std.sys.Clock, std.sys.Fs
 } fails { Error, std.sys.IoError } {
-    let lock = lock_store(paths, custom_models_path(paths))?
+    let path = custom_models_path(paths)
+    let lock = lock_store(paths, path)?
     defer FileLock.release(move lock)
-    let store = custom_models_to_change(paths)?
+    let old = read_store_text(path)?
+    let store = if old is .Some(text) { parse_custom_models(text, path)? } else { CustomModelStore { updated_at: now_iso() } }
     if store.providers.shift_remove(p.text()) is .None { return false }
     store.updated_at = now_iso()
-    write_store(paths, custom_models_path(paths), wire.encode<CustomModelStore>(store))?
+    write_store(paths, path, with_unknown_providers(wire.encode<CustomModelStore>(store), old ?? "{}")?)?
     true
+}
+
+/// Keeps `providers` entries from `old` whose provider id this build doesn't recognize.
+fn with_unknown_providers(json: str, old: str) -> str fails { Error } {
+    let unknown: Map<str, std.json.Value> = Map.new()
+    if object_of(parse_store_json(old, "")?) is .Some(root) && section(root, "providers") is .Some(saved) {
+        for (key, value) in saved.entries() {
+            if protocol.ProviderId.parse(key) is .None { unknown.insert(key.clone(), value.clone()) }
+        }
+    }
+    if unknown.is_empty() { return json.clone() }
+    let root = object_of(parse_store_json(json, "")?) ?? Map.new()
+    let providers = section(root, "providers") ?? Map.new()
+    for (key, value) in unknown.entries() { providers.insert(key.clone(), value.clone()) }
+    root.insert("providers", object_value(providers))
+    pretty(object_value(root))
 }
 
 priv fn needs_custom_models(p: protocol.ProviderId) fails { Error } {

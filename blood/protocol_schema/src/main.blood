@@ -6,37 +6,80 @@
 /// FILE has to exist, because its `task/*` methods are carried over. See `protocol.schema`.
 namespace protocol_schema
 
+priv const SECTIONS: [str; 4] = ["requests", "results", "notifications", "serverRequests"]
+
+priv struct InvalidSchema {
+    reason: str,
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        let check = args.len() == 2 && args[0] == "--check"
-        if !check && args.len() != 1 || args[args.len() - 1].starts_with("-") {
-            std.sys.Stdio.eprintln("usage: protocol-schema [--check] FILE")
-            return 2
-        }
-        let path = args[args.len() - 1]
-        try { run(path, check)? } catch {
-            std.sys.IoError { .. } => failed("can't read or write $path")
-            std.Malformed { .. } => failed("$path is not UTF-8")
-            std.json.Bad { .. } => failed("$path is not JSON")
-        }
+        run_cli(args.view_of())
     }
 }
 
-priv fn run(path: str, check: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let check = args.len == 2 && args[0] == "--check"
+    if !check && args.len != 1 || args[args.len - 1].starts_with("-") {
+        std.sys.Stdio.eprintln("usage: protocol-schema [--check] FILE")
+        return 2
+    }
+    let path = args[args.len - 1]
+    try { run(path, check)? } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            let target = if err_path == "" { path } else { err_path }
+            failed("can't read or write ${target}: ${kind.message()}")
+        }
+        std.Malformed { at } => failed("$path is not UTF-8 (byte $at)")
+        std.json.Bad { at, field, expected, found } => {
+            let detail = std.json.Bad { at, field, expected, found }.format()
+            failed("$path is not JSON: $detail")
+        }
+        InvalidSchema { reason } => failed("$path has an unexpected schema shape: $reason")
+    }
+}
+
+priv fn run(path: str, check: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, InvalidSchema } {
     let old = std.sys.Fs.read_text(path)?
     let new = updated(old)?
     if new == old { return 0 }
-    if check { return failed("$path is out of date. Run protocol-schema $path.") }
-    std.sys.write_text(path, new)?
+    if check { return failed("$path is out of date. Regenerate it using the commands in blood/README.md (Change the protocol).") }
+    std.sys.Fs.write_durable(path, std.bytes.of_str(new), .Stable)?
     0
 }
 
-/// The schema file's new text, given its old text.
-fn updated(old: str) -> str fails { std.json.Bad } {
-    let text = protocol.schema(std.json.Value.parse(old)?).encode()
+/// The schema file's new text, given its old text. Refuses inputs missing any
+/// `properties.<section>.properties` object so preserved `task/*` entries are never dropped silently.
+fn updated(old: str) -> str fails { std.json.Bad, InvalidSchema } {
+    let kept = std.json.Value.parse(old)?
+    check_existing_shape(kept)?
+    let text = protocol.schema(kept).encode()
     text.push("\n")
     text
+}
+
+priv fn check_existing_shape(kept: std.json.Value) fails { InvalidSchema } {
+    let .Some(props) = kept.get_view("properties") else {
+        fail InvalidSchema { reason: "missing top-level `properties` object (refusing to drop preserved `task/*` entries)" }
+    }
+    if !props.is_object() {
+        fail InvalidSchema { reason: "top-level `properties` must be an object" }
+    }
+    for section in SECTIONS {
+        let .Some(table) = props.get_view(section) else {
+            fail InvalidSchema { reason: "missing `properties.${section}` object (refusing to drop preserved `task/*` entries)" }
+        }
+        if !table.is_object() {
+            fail InvalidSchema { reason: "`properties.${section}` must be an object" }
+        }
+        let .Some(methods) = table.get_view("properties") else {
+            fail InvalidSchema { reason: "missing `properties.${section}.properties` object (refusing to drop preserved `task/*` entries)" }
+        }
+        if !methods.is_object() {
+            fail InvalidSchema { reason: "`properties.${section}.properties` must be an object" }
+        }
+    }
 }
 
 priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {

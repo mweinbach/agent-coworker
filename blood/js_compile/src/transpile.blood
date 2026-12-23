@@ -130,7 +130,7 @@ pub fn strip_typescript(source: str, filename: str) -> str fails { CompileIssues
         i = advance_top_level_stmt(desugared, toks, i, end)
     }
 
-    let masked = apply_edits(desugared, mask_edits)
+    let masked = apply_edits_issues(desugared, mask_edits)?
     let stripped = try { ps_strip_plain_ts(masked)? } catch {
         CompileError { message } => fail CompileIssues {
             issues: [CompileIssue { path: "script", message: "script failed to parse: $message" }],
@@ -138,13 +138,18 @@ pub fn strip_typescript(source: str, filename: str) -> str fails { CompileIssues
     }
     if restores.len() == 0 { return stripped }
 
+    // `ps_lower_esm_to_cjs` returns `""` when `pr.body_len == 0` (e.g. import/re-export-only
+    // modules where every runtime statement was masked out). Blank `masked` while keeping
+    // byte offsets and newlines so any erased TS declarations stay removed and slices stay valid.
+    let base = if stripped.is_empty() { blank_span(masked, 0, masked.len()) } else { stripped }
+
     if !has_export_default_expr {
         let rev_edits: Vec<Edit> = [Edit { start: r.start, end: r.end, text: r.restore.clone() } for r in restores]
-        return apply_edits(stripped, rev_edits)
+        return apply_edits_issues(base, rev_edits)?
     }
     // When `export default` placeholders changed string length, restore via exact-length replacement
     // for same-length spans adjusted by cumulative delta.
-    let out = stripped
+    let out = base
     let delta: i64 = 0
     let mi: u64 = 0
     for ri in 0..restores.len() {
@@ -178,6 +183,14 @@ pub fn strip_typescript(source: str, filename: str) -> str fails { CompileIssues
         }
     }
     out
+}
+
+priv fn apply_edits_issues(src: str, edits: Vec<Edit>) -> str fails { CompileIssues } {
+    try { apply_edits(src, edits)? } catch {
+        CompileError { message } => fail CompileIssues {
+            issues: [CompileIssue { path: "script", message: "script failed to transpile: $message" }],
+        }
+    }
 }
 
 /// Wraps a `codeMode` async function body in `async function __cowork_main(tools)`, rejects
@@ -291,7 +304,11 @@ pub fn compile_workflow_source(source: str) -> WorkflowCompileResult {
     }
 
     let leading_lines = count_leading_newlines(source)
-    let no_exports_ts = apply_edits(desugared, edits)
+    let no_exports_ts = try { apply_edits(desugared, edits)? } catch {
+        CompileError { message } => return WorkflowCompileResult.Err {
+            issues: [CompileIssue { path: "script", message: "script failed to transpile: $message" }],
+        }
+    }
     let stripped = try { ps_strip_plain_ts(no_exports_ts)? } catch {
         CompileError { message } => {
             let early = pre_parse_private_member_issues(no_exports_ts, leading_lines)
@@ -350,7 +367,7 @@ priv fn lower_or_validate_module(js: str, import_deny_message: str, allow_prebui
     if collect_and_rewrite_exports(js, toks, 0, end, default_ident, mut exports, mut edits) is .Some(msg) {
         fail CompileError { message: msg }
     }
-    let rewritten = apply_edits(js, edits)
+    let rewritten = apply_edits(js, edits)?
     // Verify valid JS syntax using psychoscript's parser.
     let _ = try { ps_strip_plain_ts(rewritten)? } catch {
         CompileError { message } => fail CompileError { message: "script failed to parse: $message" }
@@ -491,25 +508,8 @@ pub fn unsupported_syntax_issues(source: str, leading_lines: u64) -> Vec<Compile
     let toks = tokenize(source)
     let end = if toks.len() > 0 { toks.len() - 1 } else { 0 }
 
-    // Pass 1: find globals guarded with `typeof Proxy` / `typeof Symbol` anywhere in the module,
-    // and collect names that are ever reassigned or redeclared so `new f()` avoids false positives.
-    let guarded = Set.new<str>()
-    let i: u64 = 0
-    while i < end {
-        if tok_is(source, toks[i], "typeof") && !(i > 0 && (toks[i - 1].kind == TK_DOT || toks[i - 1].kind == TK_QDOT)) {
-            let p = i + 1
-            while p < end && toks[p].kind == TK_LPAREN { p += 1 }
-            if p < end && toks[p].kind == TK_IDENT {
-                let w = tok_text(source, toks[p]).clone()
-                let _ = guarded.insert(w)
-            }
-        }
-        i += 1
-    }
-
     // Track names assigned or redeclared anywhere (conservative: never mis-flags a reassigned `let P`).
     let mutated = Set.new<str>()
-    let decl_counts = Map.new<str, u64>()
     let scopes: Vec<Scope> = [Scope { bindings: Map.new<str, u8>() }]
     // Pre-scan mutations so forward/hoisted assignments are caught.
     let mi: u64 = 0
@@ -528,9 +528,9 @@ pub fn unsupported_syntax_issues(source: str, leading_lines: u64) -> Vec<Compile
     }
 
     let findings: Vec<Finding> = []
+    let proxy_findings: Vec<Finding> = []
+    let proxy_guarded = false
     let pending_params: Vec<str> = []
-    let pending_is_fn = false
-    let _ = decl_counts
     let p: u64 = 0
     while p < end {
         let t = toks[p]
@@ -543,7 +543,6 @@ pub fn unsupported_syntax_issues(source: str, leading_lines: u64) -> Vec<Compile
                 s.bindings.insert(pending_params[pi].clone(), BIND_OTHER)
             }
             pending_params.clear()
-            pending_is_fn = false
             scopes.push(move s)
             p += 1
             continue
@@ -556,43 +555,10 @@ pub fn unsupported_syntax_issues(source: str, leading_lines: u64) -> Vec<Compile
             continue
         }
 
-        // 1. Private class members `#name`
-        if k == TK_PRIVATE {
-            findings.push(Finding {
-                start: t.start,
-                message: "private class members (#name) are not supported; use a regular property",
-            })
-            p += 1
-            continue
-        }
-
-        // 2. Class `static { ... }` blocks
-        if !after_dot && tok_is(source, t, "static") && p + 1 < end && toks[p + 1].kind == TK_LBRACE {
-            findings.push(Finding {
-                start: t.start,
-                message: "class static blocks are not supported; assign static fields instead",
-            })
-            p += 1
-            continue
-        }
-
-        // 3. `new.target`
-        if !after_dot && tok_is(source, t, "new") && p + 2 < end && toks[p + 1].kind == TK_DOT && tok_is(source, toks[p + 2], "target") {
-            findings.push(Finding {
-                start: t.start,
-                message: "new.target is not supported",
-            })
-            p += 3
-            continue
-        }
-
-        // 4. `using x = ...` / `await using x = ...`
-        if !after_dot && tok_is(source, t, "using") && is_using_decl(source, toks, p, end) {
-            findings.push(Finding {
-                start: t.start,
-                message: "`using` declarations are not supported (the value is never disposed); use try/finally",
-            })
-            p += 1
+        // 1-4. `#name`, `static { ... }`, `new.target`, `using` / `await using`
+        let step = check_syntax_form_at(source, toks, p, end, after_dot, mut findings)
+        if step > 0 {
+            p += step
             continue
         }
 
@@ -614,7 +580,6 @@ pub fn unsupported_syntax_issues(source: str, leading_lines: u64) -> Vec<Compile
                 let after_p = skip_balanced_tok(toks, q)
                 let pe = if after_p > 0 && after_p - 1 < end { after_p - 1 } else { end }
                 collect_param_names(source, toks, q + 1, pe, mut pending_params)
-                pending_is_fn = true
                 p = if after_p < end { after_p } else { end }
                 continue
             }
@@ -651,7 +616,7 @@ pub fn unsupported_syntax_issues(source: str, leading_lines: u64) -> Vec<Compile
                     let s = Scope { bindings: Map.new<str, u8>() }
                     for ai in 0..arrow_params.len() { s.bindings.insert(arrow_params[ai].clone(), BIND_OTHER) }
                     scopes.push(move s)
-                    check_arrow_expr(source, toks, after_p + 1, expr_end, scopes, guarded, mutated, mut findings)
+                    check_arrow_expr(source, toks, after_p + 1, expr_end, scopes, mutated, mut proxy_guarded, mut findings, mut proxy_findings)
                     let _ = scopes.pop() catch { NotFound { .. } => Scope { bindings: Map.new<str, u8>() } }
                     p = expr_end
                     continue
@@ -669,7 +634,7 @@ pub fn unsupported_syntax_issues(source: str, leading_lines: u64) -> Vec<Compile
                 let s = Scope { bindings: Map.new<str, u8>() }
                 s.bindings.insert(pname, BIND_OTHER)
                 scopes.push(move s)
-                check_arrow_expr(source, toks, p + 2, expr_end, scopes, guarded, mutated, mut findings)
+                check_arrow_expr(source, toks, p + 2, expr_end, scopes, mutated, mut proxy_guarded, mut findings, mut proxy_findings)
                 let _ = scopes.pop() catch { NotFound { .. } => Scope { bindings: Map.new<str, u8>() } }
                 p = expr_end
                 continue
@@ -716,10 +681,15 @@ pub fn unsupported_syntax_issues(source: str, leading_lines: u64) -> Vec<Compile
             continue
         }
 
-        // Check `Symbol(...)`, `Proxy`, and `new f(...)`.
-        check_tok_unsupported(source, toks, p, end, scopes, guarded, mutated, mut findings)
-        let _ = pending_is_fn
+        // Check `Symbol(...)`, `Proxy`, `typeof Proxy` guard, and `new f(...)`.
+        check_tok_unsupported(source, toks, p, end, scopes, mutated, mut proxy_guarded, mut findings, mut proxy_findings)
         p += 1
+    }
+
+    if !proxy_guarded {
+        for pf in proxy_findings {
+            findings.push(Finding { start: pf.start, message: pf.message.clone() })
+        }
     }
 
     // Sort by `(start, message)` and keep first occurrence of each distinct message.
@@ -748,19 +718,66 @@ pub fn unsupported_syntax_issues(source: str, leading_lines: u64) -> Vec<Compile
     issues
 }
 
+priv fn check_syntax_form_at(
+    source: str,
+    toks: Vec<Tok>,
+    p: u64,
+    end: u64,
+    after_dot: bool,
+    mut findings: Vec<Finding>,
+) -> u64 {
+    let t = toks[p]
+    if t.kind == TK_PRIVATE {
+        findings.push(Finding {
+            start: t.start,
+            message: "private class members (#name) are not supported; use a regular property",
+        })
+        return 1
+    }
+    if !after_dot && tok_is(source, t, "static") && p + 1 < end && toks[p + 1].kind == TK_LBRACE {
+        findings.push(Finding {
+            start: t.start,
+            message: "class static blocks are not supported; assign static fields instead",
+        })
+        return 1
+    }
+    if !after_dot && tok_is(source, t, "new") && p + 2 < end && toks[p + 1].kind == TK_DOT && tok_is(source, toks[p + 2], "target") {
+        findings.push(Finding {
+            start: t.start,
+            message: "new.target is not supported",
+        })
+        return 3
+    }
+    if !after_dot && tok_is(source, t, "using") && is_using_decl(source, toks, p, end) {
+        findings.push(Finding {
+            start: t.start,
+            message: "`using` declarations are not supported (the value is never disposed); use try/finally",
+        })
+        return 1
+    }
+    0
+}
+
 priv fn check_arrow_expr(
     source: str,
     toks: Vec<Tok>,
     lo: u64,
     hi: u64,
     scopes: Vec<Scope>,
-    guarded: Set<str>,
     mutated: Set<str>,
+    mut proxy_guarded: bool,
     mut findings: Vec<Finding>,
+    mut proxy_findings: Vec<Finding>,
 ) {
     let i = lo
     while i < hi {
-        check_tok_unsupported(source, toks, i, hi, scopes, guarded, mutated, mut findings)
+        let after_dot = i > lo && (toks[i - 1].kind == TK_DOT || toks[i - 1].kind == TK_QDOT)
+        let step = check_syntax_form_at(source, toks, i, hi, after_dot, mut findings)
+        if step > 0 {
+            i += step
+            continue
+        }
+        check_tok_unsupported(source, toks, i, hi, scopes, mutated, mut proxy_guarded, mut findings, mut proxy_findings)
         i += 1
     }
 }
@@ -771,21 +788,41 @@ priv fn check_tok_unsupported(
     p: u64,
     end: u64,
     scopes: Vec<Scope>,
-    guarded: Set<str>,
     mutated: Set<str>,
+    mut proxy_guarded: bool,
     mut findings: Vec<Finding>,
+    mut proxy_findings: Vec<Finding>,
 ) {
     let t = toks[p]
     let after_dot = p > 0 && (toks[p - 1].kind == TK_DOT || toks[p - 1].kind == TK_QDOT)
     if after_dot { return }
 
-    // `Symbol(...)` or `(Symbol)(...)`
+    // Record unshadowed `typeof Proxy` / `typeof (Proxy)` guards (respecting scope shadowing).
+    if tok_is(source, t, "typeof") {
+        let q = p + 1
+        while q < end && toks[q].kind == TK_LPAREN { q += 1 }
+        if q < end && tok_is(source, toks[q], "Proxy") && lookup_binding(scopes, "Proxy") is .None {
+            let after_q = q + 1
+            while after_q < end && toks[after_q].kind == TK_RPAREN { after_q += 1 }
+            if after_q >= end || (toks[after_q].kind != TK_DOT && toks[after_q].kind != TK_LBRACKET && toks[after_q].kind != TK_QDOT) {
+                proxy_guarded = true
+            }
+        }
+        return
+    }
+
+    // `Symbol(...)` or `(Symbol)(...)` (only when `Symbol` is the sole token inside parens)
     if t.kind == TK_LPAREN {
         let inner = p + 1
         while inner < end && toks[inner].kind == TK_LPAREN { inner += 1 }
         if inner < end && tok_is(source, toks[inner], "Symbol") {
             let after_p = skip_balanced_tok(toks, p)
-            if after_p < end && toks[after_p].kind == TK_LPAREN && lookup_binding(scopes, "Symbol") is .None {
+            let depth_in = inner - p
+            let close_i = inner + 1
+            while close_i < after_p && toks[close_i].kind == TK_RPAREN { close_i += 1 }
+            if close_i == after_p && after_p - (inner + 1) == depth_in
+                && after_p < end && toks[after_p].kind == TK_LPAREN
+                && lookup_binding(scopes, "Symbol") is .None {
                 findings.push(Finding {
                     start: p_start(toks, p),
                     message: "Symbol(...) is not supported; only built-in symbols such as Symbol.iterator exist",
@@ -803,12 +840,12 @@ priv fn check_tok_unsupported(
         }
         return
     }
-    // `Proxy` global (unshadowed and not `typeof Proxy`-guarded)
+    // `Proxy` global (unshadowed and not guarded by an unshadowed `typeof Proxy`)
     if tok_is(source, t, "Proxy") && !is_prop_key_or_decl(source, toks, p, end) {
         if !(p > 0 && tok_is(source, toks[p - 1], "typeof"))
             && lookup_binding(scopes, "Proxy") is .None
-            && !guarded.contains("Proxy") {
-            findings.push(Finding {
+            && !proxy_guarded {
+            proxy_findings.push(Finding {
                 start: t.start,
                 message: "Proxy is not available in workflow scripts",
             })
@@ -891,7 +928,7 @@ priv fn is_using_decl(source: str, toks: Vec<Tok>, p: u64, end: u64) -> bool {
         // Distinguish `{ using: 1 }` from `{ using x = ... }`.
         return p + 2 < end && toks[p + 1].kind == TK_IDENT && toks[p + 2].kind == TK_EQ
     }
-    prev.kind == TK_SEMI || prev.kind == TK_RBRACE || tok_is(source, prev, "await") || prev.kind == TK_LPAREN || toks[p].had_newline
+    prev.kind == TK_SEMI || prev.kind == TK_RBRACE || prev.kind == TK_COLON || tok_is(source, prev, "await") || prev.kind == TK_LPAREN || toks[p].had_newline
 }
 
 priv fn is_expr_before_fn(source: str, prev: Tok) -> bool {
@@ -1161,8 +1198,7 @@ priv fn collect_and_rewrite_exports(
                 let is_cls = tok_is(src, n2, "class") || (tok_is(src, n2, "abstract") && i + 3 < hi && tok_is(src, toks[i + 3], "class"))
                 if is_cls {
                     let ci = if tok_is(src, n2, "abstract") { i + 3 } else { i + 2 }
-                    let cp = ci
-                    while cp < hi && toks[cp].kind != TK_LBRACE { cp += 1 }
+                    let cp = find_class_body_brace(src, toks, ci + 1, hi)
                     let cls_after = if cp < hi { skip_balanced_tok(toks, cp) } else { hi }
                     let cls_end = if cls_after < hi { cls_after } else { hi }
                     if ci + 1 < cls_end && toks[ci + 1].kind == TK_IDENT && !tok_is(src, toks[ci + 1], "extends") && !tok_is(src, toks[ci + 1], "implements") {
@@ -1221,8 +1257,7 @@ priv fn collect_and_rewrite_exports(
             }
             if tok_is(src, n1, "class") || (tok_is(src, n1, "abstract") && i + 2 < hi && tok_is(src, toks[i + 2], "class")) {
                 let ci = if tok_is(src, n1, "abstract") { i + 2 } else { i + 1 }
-                let cp = ci
-                while cp < hi && toks[cp].kind != TK_LBRACE { cp += 1 }
+                let cp = find_class_body_brace(src, toks, ci + 1, hi)
                 let cls_after = if cp < hi { skip_balanced_tok(toks, cp) } else { hi }
                 let cls_end = if cls_after < hi { cls_after } else { hi }
                 if ci + 1 < cls_end && toks[ci + 1].kind == TK_IDENT {
@@ -1274,8 +1309,8 @@ pub fn advance_top_level_stmt(src: str, toks: Vec<Tok>, i: u64, hi: u64) -> u64 
         return find_fn_stmt_end(src, toks, i, hi)
     }
     if tok_is(src, t, "class") || (tok_is(src, t, "abstract") && i + 1 < hi && tok_is(src, toks[i + 1], "class")) {
-        let cp = i + 1
-        while cp < hi && toks[cp].kind != TK_LBRACE { cp += 1 }
+        let ci = if tok_is(src, t, "abstract") { i + 1 } else { i }
+        let cp = find_class_body_brace(src, toks, ci + 1, hi)
         if cp < hi {
             let a = skip_balanced_tok(toks, cp)
             return if a < hi { a } else { hi }
@@ -1327,18 +1362,17 @@ pub fn advance_top_level_stmt(src: str, toks: Vec<Tok>, i: u64, hi: u64) -> u64 
 
 pub fn find_expr_stmt_end(src: str, toks: Vec<Tok>, start: u64, hi: u64) -> u64 {
     let i = start
-    let angle: i64 = 0
     while i < hi {
         let t = toks[i]
         let k = t.kind
-        if k == TK_SEMI && angle == 0 { return i + 1 }
-        if k == TK_RBRACE && angle == 0 { return i }
+        if k == TK_SEMI { return i + 1 }
+        if k == TK_RBRACE { return i }
         if k == TK_LPAREN || k == TK_LBRACKET || k == TK_LBRACE {
             let a = skip_balanced_tok(toks, i)
             i = if a < hi { a } else { hi }
             continue
         }
-        if i > start && t.had_newline && angle == 0 && can_end_stmt(src, toks[i - 1]) {
+        if i > start && t.had_newline && can_end_stmt(src, toks[i - 1]) {
             if !(k == TK_DOT || k == TK_QDOT || k == TK_QUESTION || k == TK_COLON || k == TK_COMMA || k == TK_EQ || k == TK_ASSIGN_OP || k == TK_OP || k == TK_STAR || k == TK_SLASH) {
                 if !tok_is(src, t, "as") && !tok_is(src, t, "satisfies") && !tok_is(src, t, "in") && !tok_is(src, t, "of") && !tok_is(src, t, "instanceof") {
                     return i

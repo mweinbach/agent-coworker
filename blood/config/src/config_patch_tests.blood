@@ -123,7 +123,7 @@ test "loaded settings change as the files do" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let t = test_home(tmp)?
         t.write_user(r#"{"toolOutputOverflowChars":50000,"skillImprovementModel":"b"}"#)?
-        let specs = ProviderSpecs.bundled()?
+        let specs = config_core.ProviderSpecs.bundled()?
         let before = t.load()?
         let set = ConfigChanges {
             provider: .Some(.Openai), tool_output_overflow_chars: .Some(.None), workflow_max_concurrent_agents: .Some(99),
@@ -153,5 +153,20 @@ test "a disconnected provider is forgotten and the others stay" {
         assert !forget_provider(dir, .OpencodeGo, t.paths())?
         assert forget_provider(dir, .Google, t.paths())?
         assert t.project_text()? == r#"{"enableMcp":true}"#
+    }
+}
+
+test "with_patch clearing ToolCalling also strips tool-calling keys from providerOptions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-clear-tc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = test_home(tmp)?
+        t.write_project(r#"{"providerOptions":{"codeMode":true,"deferredToolSearch":true,"openai":{"effort":"high"}}}"#)?
+        let specs = config_core.ProviderSpecs.bundled()?
+        let before = t.load()?
+        let after = before.with_patch(ConfigPatch { clear: [.ToolCalling] }, specs)
+        assert !after.provider_options.contains("codeMode")
+        assert !after.provider_options.contains("deferredToolSearch")
+        assert option_text(after, "openai") == r#"{"effort":"high"}"#
     }
 }

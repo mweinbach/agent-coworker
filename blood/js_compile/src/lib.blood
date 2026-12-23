@@ -20,7 +20,8 @@ pub struct CompileIssues {
     pub issues: Vec<CompileIssue>,
 }
 
-/// Result of [[compile_workflow_source]], matching `cowork_js_vm::WorkflowCompileResult`.
+/// Result of [[compile_workflow_source]], tagged with a boolean JSON `ok` field
+/// (`true` / `false`) rather than a string tag (such as Rust `serde`'s `"Ok"` / `"Err"`).
 @derive(Eq, Show, wire.Json)
 @wire.Json(tag: "ok")
 pub enum WorkflowCompileResult {
@@ -39,23 +40,9 @@ pub fn WorkflowCompileResult.is_ok(r: WorkflowCompileResult) -> bool {
     r is WorkflowCompileResult.Ok { .. }
 }
 
-pub fn err_msg(message: str) -> CompileError {
-    CompileError { message: message.clone() }
-}
-
 /// Lowercase 64-character SHA-256 hex digest of `text`'s UTF-8 bytes.
 pub fn sha256_hex(text: str) -> str {
-    let digest = std.crypto.sha256(std.bytes.of_str(text))
-    let hex = "0123456789abcdef"
-    let out = ""
-    for i in 0..32 {
-        let b = digest[i].to_u64()
-        let hi = b / 16
-        let lo = b % 16
-        out.push(hex[hi..hi + 1])
-        out.push(hex[lo..lo + 1])
-    }
-    out
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
 }
 
 /// 1-based line number of byte offset `pos` in `src`.
@@ -100,14 +87,6 @@ pub fn blank_span(src: str, lo: u64, hi: u64) -> str {
     out
 }
 
-/// Keeps only the `\n` bytes from `src[lo..hi]` (preserving line numbers without trailing spaces).
-pub fn keep_newlines(src: str, lo: u64, hi: u64) -> str {
-    let n = count_newlines(src, lo, hi)
-    let out = ""
-    for _ in 0..n { out.push("\n") }
-    out
-}
-
 /// Appends `\n` to `replacement` until it has at least as many newlines as `src[lo..hi]`.
 pub fn pad_newlines(src: str, lo: u64, hi: u64, replacement: str) -> str {
     let want = count_newlines(src, lo, hi)
@@ -126,7 +105,8 @@ pub struct Edit {
 }
 
 /// Applies `edits` (sorted by `start`, then `end`) to `src`. Overlapping later edits are skipped.
-pub fn apply_edits(src: str, edits: Vec<Edit>) -> str {
+/// Fails with [[CompileError]] if the resulting byte buffer is not valid UTF-8.
+pub fn apply_edits(src: str, edits: Vec<Edit>) -> str fails { CompileError } {
     if edits.len() == 0 { return src.clone() }
     let order: Vec<u64> = [i for i in 0..edits.len()]
     // Insertion sort keeps order stable for equal-start zero-width insertions.
@@ -155,6 +135,10 @@ pub fn apply_edits(src: str, edits: Vec<Edit>) -> str {
     for oi in 0..order.len() {
         let e = edits[order[oi]]
         if e.start < cursor { continue }
+        if e.start > src.len() || e.end > src.len() || e.start > e.end
+            || !src.is_char_boundary(e.start) || !src.is_char_boundary(e.end) {
+            fail CompileError { message: "edit span is out of bounds or not on a UTF-8 boundary" }
+        }
         if e.start > cursor {
             out.push_str(src[cursor..e.start])
         }
@@ -164,7 +148,9 @@ pub fn apply_edits(src: str, edits: Vec<Edit>) -> str {
     if cursor < src.len() {
         out.push_str(src[cursor..src.len()])
     }
-    out.to_str() catch { std.Malformed { .. } => src.clone() }
+    out.to_str() catch {
+        std.Malformed { .. } => fail CompileError { message: "rewritten source is not valid UTF-8" }
+    }
 }
 
 /// JSON/JS double-quoted string literal (also escaping U+2028 and U+2029 for JS safety).
@@ -208,7 +194,7 @@ pub fn unescape_js_unicode_escapes(src: str) -> str {
                 let end = i + 3
                 while end < n && src.byte(end) != '}' { end += 1 }
                 let hex_len = end - (i + 3)
-                if end < n && hex_len >= 1 && hex_len <= 6 {
+                if end < n && hex_len >= 1 {
                     if parse_hex_u32(src, i + 3, end) is .Some(cp) {
                         if is_unicode_scalar(cp) {
                             std.text.push_scalar(mut out, cp)
@@ -249,7 +235,11 @@ pub fn parse_hex_u32(src: str, lo: u64, hi: u64) -> Option<u32> {
         } else {
             return .None
         }
-        acc = acc * 16 + d
+        // Reject code points above U+10FFFF (and prevent `u32` overflow) while allowing leading zeros.
+        if acc > 0x0001_0fff { return .None }
+        let next = acc * 16 + d
+        if next > 0x0010_ffff { return .None }
+        acc = next
         i += 1
     }
     .Some(acc)
@@ -270,6 +260,27 @@ pub fn fresh_ident(base: str, raw: str, unescaped: str) -> str {
         }
         suffix += 1
     }
+}
+
+priv fn parse_js_u_escape(s: str, at: u64) -> Option<(u32, u64)> {
+    let n = s.len()
+    if at + 2 > n || s.byte(at) != '\\' || s.byte(at + 1) != 'u' { return .None }
+    if at + 2 < n && s.byte(at + 2) == '{' {
+        let end = at + 3
+        while end < n && s.byte(end) != '}' { end += 1 }
+        if end < n {
+            if parse_hex_u32(s, at + 3, end) is .Some(cp) {
+                return .Some((cp, end + 1))
+            }
+        }
+        return .None
+    }
+    if at + 6 <= n {
+        if parse_hex_u32(s, at + 2, at + 6) is .Some(cp) {
+            return .Some((cp, at + 6))
+        }
+    }
+    .None
 }
 
 /// Decodes a JS string literal (`"..."` or `'...'`) into its string value.
@@ -312,24 +323,18 @@ pub fn unquote_js_string(raw: str) -> str {
                 }
             }
             else if nxt == 'u' {
-                if i + 2 < n && inner.byte(i + 2) == '{' {
-                    let end = i + 3
-                    while end < n && inner.byte(end) != '}' { end += 1 }
-                    if end < n && parse_hex_u32(inner, i + 3, end) is .Some(cp) {
-                        if is_unicode_scalar(cp) { std.text.push_scalar(mut out, cp) }
-                        i = end + 1
-                    } else {
-                        out.push("u")
-                        i += 2
+                if parse_js_u_escape(inner, i) is .Some((cp, next_i)) {
+                    if cp >= 0xd800 && cp <= 0xdbff {
+                        if parse_js_u_escape(inner, next_i) is .Some((lo, after_lo)) && lo >= 0xdc00 && lo <= 0xdfff {
+                            let scalar: u32 = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00)
+                            std.text.push_scalar(mut out, scalar)
+                            i = after_lo
+                            continue
+                        }
+                    } else if is_unicode_scalar(cp) {
+                        std.text.push_scalar(mut out, cp)
                     }
-                } else if i + 6 <= n {
-                    if parse_hex_u32(inner, i + 2, i + 6) is .Some(cp) {
-                        if is_unicode_scalar(cp) { std.text.push_scalar(mut out, cp) }
-                        i += 6
-                    } else {
-                        out.push("u")
-                        i += 2
-                    }
+                    i = next_i
                 } else {
                     out.push("u")
                     i += 2

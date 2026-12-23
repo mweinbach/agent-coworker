@@ -19,8 +19,8 @@ namespace aws_auth
 priv struct CacheEntry {
     key: str,
     credentials: Credentials,
-    refresh_at_ms: i64,
-    inserted_at_ms: i64,
+    refresh_at_mono_ms: i64,
+    inserted_at_mono_ms: i64,
 }
 
 /// Bounded in-memory credential cache keyed by profile/file fingerprint or
@@ -57,11 +57,11 @@ pub fn CredentialCache.contains_key(c: CredentialCache, key: str) -> bool {
 }
 
 /// Returns a cloned copy of cached credentials if present and still before
-/// `refresh_at_ms`.
-pub fn CredentialCache.get(c: CredentialCache, key: str, now_ms: i64) -> Option<Credentials> {
+/// `refresh_at_mono_ms`.
+pub fn CredentialCache.get(c: CredentialCache, key: str, mono_ms: i64) -> Option<Credentials> {
     for i in 0..c.entries.len() {
         if c.entries[i].key == key {
-            if now_ms < c.entries[i].refresh_at_ms {
+            if mono_ms < c.entries[i].refresh_at_mono_ms {
                 return .Some(c.entries[i].credentials.clone_creds())
             }
             return .None
@@ -70,25 +70,26 @@ pub fn CredentialCache.get(c: CredentialCache, key: str, now_ms: i64) -> Option<
     .None
 }
 
-/// Purges expired entries (`now_ms >= refresh_at_ms`), evicts the oldest entry
-/// by `(inserted_at_ms, refresh_at_ms)` if at [[CREDENTIAL_CACHE_MAX_ENTRIES]],
-/// wipes evicted secrets, and inserts or replaces `key`.
+/// Purges expired entries (`mono_ms >= refresh_at_mono_ms`), evicts the oldest
+/// entry by `(inserted_at_mono_ms, refresh_at_mono_ms)` if at
+/// [[CREDENTIAL_CACHE_MAX_ENTRIES]], wipes evicted secrets, and inserts or
+/// replaces `key`.
 pub fn CredentialCache.insert_raw(
     mut c: CredentialCache,
     key: str,
     move credentials: Credentials,
-    refresh_at_ms: i64,
-    inserted_at_ms: i64,
-    now_ms: i64,
+    refresh_at_mono_ms: i64,
+    inserted_at_mono_ms: i64,
+    mono_ms: i64,
 ) {
     // Purge expired entries while wiping their secrets.
     let i: u64 = 0
     while i < c.entries.len() {
-        if now_ms >= c.entries[i].refresh_at_ms {
+        if mono_ms >= c.entries[i].refresh_at_mono_ms {
             c.entries[i].credentials.wipe()
             let last = c.entries.len() - 1
             if i != last {
-                let tail = std.mem.replace(mut c.entries[last], CacheEntry { key: "", credentials: Credentials.empty(), refresh_at_ms: 0, inserted_at_ms: 0 })
+                let tail = std.mem.replace(mut c.entries[last], CacheEntry { key: "", credentials: Credentials.empty(), refresh_at_mono_ms: 0, inserted_at_mono_ms: 0 })
                 c.entries[i] = move tail
             }
             c.entries.truncate(last)
@@ -103,26 +104,26 @@ pub fn CredentialCache.insert_raw(
             c.entries[j] = CacheEntry {
                 key: key.clone(),
                 credentials: move credentials,
-                refresh_at_ms: refresh_at_ms,
-                inserted_at_ms: inserted_at_ms,
+                refresh_at_mono_ms: refresh_at_mono_ms,
+                inserted_at_mono_ms: inserted_at_mono_ms,
             }
             return
         }
     }
-    // Evict oldest by (inserted_at_ms, refresh_at_ms) while at capacity.
+    // Evict oldest by (inserted_at_mono_ms, refresh_at_mono_ms) while at capacity.
     while c.entries.len() >= CREDENTIAL_CACHE_MAX_ENTRIES {
         let oldest: u64 = 0
         for j in 1..c.entries.len() {
-            let a_ins = c.entries[j].inserted_at_ms
-            let b_ins = c.entries[oldest].inserted_at_ms
-            if a_ins < b_ins || (a_ins == b_ins && c.entries[j].refresh_at_ms < c.entries[oldest].refresh_at_ms) {
+            let a_ins = c.entries[j].inserted_at_mono_ms
+            let b_ins = c.entries[oldest].inserted_at_mono_ms
+            if a_ins < b_ins || (a_ins == b_ins && c.entries[j].refresh_at_mono_ms < c.entries[oldest].refresh_at_mono_ms) {
                 oldest = j
             }
         }
         c.entries[oldest].credentials.wipe()
         let last = c.entries.len() - 1
         if oldest != last {
-            let tail = std.mem.replace(mut c.entries[last], CacheEntry { key: "", credentials: Credentials.empty(), refresh_at_ms: 0, inserted_at_ms: 0 })
+            let tail = std.mem.replace(mut c.entries[last], CacheEntry { key: "", credentials: Credentials.empty(), refresh_at_mono_ms: 0, inserted_at_mono_ms: 0 })
             c.entries[oldest] = move tail
         }
         c.entries.truncate(last)
@@ -130,36 +131,42 @@ pub fn CredentialCache.insert_raw(
     c.entries.push(CacheEntry {
         key: key.clone(),
         credentials: move credentials,
-        refresh_at_ms: refresh_at_ms,
-        inserted_at_ms: inserted_at_ms,
+        refresh_at_mono_ms: refresh_at_mono_ms,
+        inserted_at_mono_ms: inserted_at_mono_ms,
     })
 }
 
-/// Validates that `credentials` are not already expired, computes their
-/// `refresh_at_ms` (expiry minus 5-minute safety margin, or `now_ms + 15m`
-/// when non-expiring), stores a copy in `c`, and returns `credentials`.
+/// Validates that `credentials` are not already expired against wall-clock
+/// `now_ms`, computes their monotonic `refresh_at_mono_ms` (TTL minus 5-minute
+/// safety margin, or 15 minutes when non-expiring) relative to `mono_ms`,
+/// stores a copy in `c`, and returns `credentials`. Credentials within the
+/// refresh margin are returned directly without inserting or evicting live entries.
 pub fn CredentialCache.cache_credentials(
     mut c: CredentialCache,
     key: str,
     move credentials: Credentials,
     now_ms: i64,
+    mono_ms: i64,
 ) -> Credentials fails { AuthError } {
-    let refresh_at_ms: i64 = if credentials.has_expiry {
-        let remaining = credentials.expires_at_ms - now_ms
+    let ttl_ms: i64 = if credentials.has_expiry {
+        let remaining = sat_sub_i64(credentials.expires_at_ms, now_ms)
         if remaining <= 0 {
             credentials.wipe()
             fail auth_err("the credential source returned already-expired credentials")
         }
-        if remaining > CREDENTIALS_REFRESH_MARGIN_MS {
-            now_ms + (remaining - CREDENTIALS_REFRESH_MARGIN_MS)
-        } else {
-            now_ms
+        if remaining <= CREDENTIALS_REFRESH_MARGIN_MS {
+            return credentials
         }
+        sat_sub_i64(remaining, CREDENTIALS_REFRESH_MARGIN_MS)
     } else {
-        now_ms + CREDENTIALS_NON_EXPIRING_TTL_MS
+        CREDENTIALS_NON_EXPIRING_TTL_MS
+    }
+    let refresh_at_mono_ms = sat_add_i64(mono_ms, ttl_ms)
+    if refresh_at_mono_ms <= mono_ms {
+        return credentials
     }
     let copy = credentials.clone_creds()
-    c.insert_raw(key, move copy, refresh_at_ms, now_ms, now_ms)
+    c.insert_raw(key, move copy, refresh_at_mono_ms, mono_ms, mono_ms)
     credentials
 }
 
@@ -185,14 +192,53 @@ priv fn push_opt_len_prefixed(mut b: std.bytes.Bytes, opt: Option<str>) {
     }
 }
 
+priv fn push_env_trimmed_len_prefixed(mut b: std.bytes.Bytes, env: Map<str, str>, key: str) {
+    let .Some(v) = env.get_view(key) else {
+        b.push_byte(0)
+        return
+    }
+    let t: view str = v.trim_view()
+    if t.is_empty() {
+        b.push_byte(0)
+    } else {
+        b.push_byte(1)
+        push_len_prefixed(mut b, t)
+    }
+}
+
+priv fn push_profile_env_keys(mut b: std.bytes.Bytes, env: Map<str, str>) {
+    let keys: Vec<str> = [
+        "AWS_ENDPOINT_URL_STS",
+        "AWS_ENDPOINT_URL",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+        "AWS_EC2_METADATA_DISABLED",
+        "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+        "AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+    ]
+    for i in 0..keys.len() {
+        push_env_trimmed_len_prefixed(mut b, env, keys[i])
+    }
+}
+
 /// Deterministic SHA-256 cache key covering `home_dir`, `profile_name`,
-/// `sts_region`, and the exact `~/.aws/config` and `~/.aws/credentials` contents.
+/// `sts_region`, the exact `~/.aws/config` and `~/.aws/credentials` contents,
+/// credential/endpoint-affecting environment variables, and the relevant SSO
+/// cache file contents (when present).
 pub fn profile_cache_key(
     home_dir: str,
     profile_name: str,
     sts_region: str,
     config_ini: Option<str>,
     credentials_ini: Option<str>,
+    env: Map<str, str>,
+    sso_cache_content: Option<str>,
 ) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("profile:")
@@ -201,6 +247,34 @@ pub fn profile_cache_key(
     push_len_prefixed(mut b, sts_region)
     push_opt_len_prefixed(mut b, config_ini)
     push_opt_len_prefixed(mut b, credentials_ini)
+    push_profile_env_keys(mut b, env)
+    push_opt_len_prefixed(mut b, sso_cache_content)
+    let out = sha256_hex_bytes(b.view_of())
+    b.zeroize()
+    out
+}
+
+priv fn session_profile_cache_key(
+    s: ResolveSession,
+    profile_name: str,
+    sts_region: str,
+    sso_present: bool,
+    sso_content: str,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("profile:")
+    push_len_prefixed(mut b, s.home_dir)
+    push_len_prefixed(mut b, profile_name)
+    push_len_prefixed(mut b, sts_region)
+    push_opt_len_prefixed(mut b, s.config_ini)
+    push_opt_len_prefixed(mut b, s.credentials_ini)
+    push_profile_env_keys(mut b, s.env)
+    if sso_present {
+        b.push_byte(1)
+        push_len_prefixed(mut b, sso_content)
+    } else {
+        b.push_byte(0)
+    }
     let out = sha256_hex_bytes(b.view_of())
     b.zeroize()
     out
@@ -227,7 +301,7 @@ pub fn ambient_role_cache_key(env: Map<str, str>, sts_region: str) -> str {
     b.push_str("ambient:")
     push_len_prefixed(mut b, sts_region)
     for i in 0..keys.len() {
-        push_opt_len_prefixed(mut b, env_trimmed(env, keys[i]))
+        push_env_trimmed_len_prefixed(mut b, env, keys[i])
     }
     let out = sha256_hex_bytes(b.view_of())
     b.zeroize()
@@ -325,6 +399,9 @@ pub struct ResolveInput {
     pub files_complete: bool = false,
     /// Current UTC time in Unix epoch milliseconds.
     pub now_ms: i64 = 0,
+    /// Current monotonic clock timestamp in milliseconds (used for cache expiry
+    /// and eviction so backward wall-clock jumps cannot extend credential TTLs).
+    pub mono_ms: i64 = 0,
 }
 
 /// Payload-free result of advancing [[ResolveSession]].
@@ -379,6 +456,7 @@ pub struct ResolveSession {
     priv files: Map<str, str>,
     priv files_complete: bool,
     priv now_ms: i64,
+    priv mono_ms: i64,
 
     // Target mode override for `for_configured_profile`
     priv direct_profile_only: bool,
@@ -424,6 +502,7 @@ pub struct ResolveSession {
     priv sso_token_was_expired: bool,
 
     // Outbox / terminal state
+    priv has_pending: bool,
     priv pending_http: HttpRequest,
     priv pending_process: ProcessRequest,
     priv pending_read: FileReadRequest,
@@ -431,6 +510,7 @@ pub struct ResolveSession {
     priv resolved: BedrockAuthConfig,
     priv has_resolved: bool,
     priv error_msg: str,
+    priv warnings: Vec<str>,
 }
 
 pub impl std.Show for ResolveSession {
@@ -469,6 +549,7 @@ pub fn ResolveSession.new(move input: ResolveInput) -> ResolveSession {
         files: input.files,
         files_complete: input.files_complete,
         now_ms: input.now_ms,
+        mono_ms: input.mono_ms,
         direct_profile_only: false,
         direct_saved_region: .None,
         direct_source: "",
@@ -504,6 +585,7 @@ pub fn ResolveSession.new(move input: ResolveInput) -> ResolveSession {
         sso_path: "",
         sso_token: CachedSsoToken.empty(),
         sso_token_was_expired: false,
+        has_pending: false,
         pending_http: HttpRequest.empty(),
         pending_process: ProcessRequest.empty(),
         pending_read: FileReadRequest.empty(),
@@ -511,6 +593,7 @@ pub fn ResolveSession.new(move input: ResolveInput) -> ResolveSession {
         resolved: BedrockAuthConfig.empty(),
         has_resolved: false,
         error_msg: "",
+        warnings: [],
     }
 }
 
@@ -531,35 +614,42 @@ pub fn ResolveSession.for_configured_profile(
     s
 }
 
-/// Zeroes all transient and pending secret buffers held by `s`.
+priv fn clear_pending(mut s: ResolveSession) {
+    s.pending_http.wipe()
+    s.pending_process.wipe()
+    s.pending_read = FileReadRequest.empty()
+    s.pending_write.wipe()
+    s.has_pending = false
+}
+
+/// Zeroes and clears all secret buffers and input snapshots held by `s`.
 pub fn ResolveSession.wipe(mut s: ResolveSession) {
-    s.plan.static_creds.wipe()
-    s.current_creds.wipe()
-    wipe_redacted(mut s.wi_token)
-    wipe_redacted(mut s.container_token)
-    s.container_has_token = false
-    wipe_redacted(mut s.imds_token)
-    s.sso_token.wipe()
-    wipe_headers(mut s.pending_http.headers)
-    wipe_bytes(mut s.pending_http.body)
-    s.pending_process.command = ""
-    wipe_redacted(mut s.pending_write.content)
+    wipe_transient(mut s)
+    s.profiles.wipe()
+    wipe_opt_str(mut s.config_ini)
+    wipe_opt_str(mut s.credentials_ini)
+    wipe_str_map(mut s.env)
+    let prev_saved = std.mem.replace(mut s.saved, .None)
+    if prev_saved is .Some(conn) {
+        let owned = move conn
+        owned.wipe()
+    }
+    wipe_str_map(mut s.files)
     s.resolved.wipe()
     s.has_resolved = false
+    s.warnings = []
+    s.error_msg = ""
 }
 
 priv fn wipe_transient(mut s: ResolveSession) {
-    s.plan.static_creds.wipe()
+    s.plan.wipe()
     s.current_creds.wipe()
     wipe_redacted(mut s.wi_token)
     wipe_redacted(mut s.container_token)
     s.container_has_token = false
     wipe_redacted(mut s.imds_token)
     s.sso_token.wipe()
-    wipe_headers(mut s.pending_http.headers)
-    wipe_bytes(mut s.pending_http.body)
-    s.pending_process.command = ""
-    wipe_redacted(mut s.pending_write.content)
+    clear_pending(mut s)
 }
 
 pub fn ResolveSession.take_resolved(mut s: ResolveSession) -> BedrockAuthConfig fails { AuthError } {
@@ -570,36 +660,52 @@ pub fn ResolveSession.take_resolved(mut s: ResolveSession) -> BedrockAuthConfig 
     std.mem.replace(mut s.resolved, BedrockAuthConfig.empty())
 }
 
-pub fn ResolveSession.take_http(mut s: ResolveSession) -> HttpRequest fails { AuthError } {
-    if !(s.step is .NeedsHttp) {
-        fail auth_err("ResolveSession is not waiting on an HTTP request")
+pub fn ResolveSession.take_http(mut s: ResolveSession) -> Option<HttpRequest> {
+    if !(s.step is .NeedsHttp) || !s.has_pending {
+        return .None
     }
-    std.mem.replace(mut s.pending_http, HttpRequest.empty())
+    s.has_pending = false
+    .Some(std.mem.replace(mut s.pending_http, HttpRequest.empty()))
 }
 
-pub fn ResolveSession.take_process(mut s: ResolveSession) -> ProcessRequest fails { AuthError } {
-    if !(s.step is .NeedsProcess) {
-        fail auth_err("ResolveSession is not waiting on a subprocess")
+pub fn ResolveSession.take_process(mut s: ResolveSession) -> Option<ProcessRequest> {
+    if !(s.step is .NeedsProcess) || !s.has_pending {
+        return .None
     }
-    std.mem.replace(mut s.pending_process, ProcessRequest.empty())
+    s.has_pending = false
+    .Some(std.mem.replace(mut s.pending_process, ProcessRequest.empty()))
 }
 
-pub fn ResolveSession.take_read_file(mut s: ResolveSession) -> FileReadRequest fails { AuthError } {
-    if !(s.step is .NeedsReadFile) {
-        fail auth_err("ResolveSession is not waiting on a file read")
+pub fn ResolveSession.take_read_file(mut s: ResolveSession) -> Option<FileReadRequest> {
+    if !(s.step is .NeedsReadFile) || !s.has_pending {
+        return .None
     }
-    std.mem.replace(mut s.pending_read, FileReadRequest.empty())
+    s.has_pending = false
+    .Some(std.mem.replace(mut s.pending_read, FileReadRequest.empty()))
 }
 
-pub fn ResolveSession.take_write_file(mut s: ResolveSession) -> FileWriteRequest fails { AuthError } {
-    if !(s.step is .NeedsWriteFile) {
-        fail auth_err("ResolveSession is not waiting on a file write")
+pub fn ResolveSession.take_write_file(mut s: ResolveSession) -> Option<FileWriteRequest> {
+    if !(s.step is .NeedsWriteFile) || !s.has_pending {
+        return .None
     }
-    std.mem.replace(mut s.pending_write, FileWriteRequest.empty())
+    s.has_pending = false
+    .Some(std.mem.replace(mut s.pending_write, FileWriteRequest.empty()))
 }
 
 pub fn ResolveSession.error(s: ResolveSession) -> AuthError {
     auth_err(s.error_msg)
+}
+
+pub fn ResolveSession.warnings(s: ResolveSession) -> Vec<str> {
+    s.warnings.clone()
+}
+
+pub fn ResolveSession.last_warning(s: ResolveSession) -> Option<str> {
+    if s.warnings.is_empty() {
+        .None
+    } else {
+        .Some(s.warnings[s.warnings.len() - 1].clone())
+    }
 }
 
 pub fn ResolveSession.step_kind(s: ResolveSession) -> StepKind {
@@ -631,8 +737,24 @@ priv fn finish_unconfigured(mut s: ResolveSession) -> StepKind {
     .Unconfigured
 }
 
-priv fn finish_failed(mut s: ResolveSession, msg: str) -> StepKind {
-    // Scrub any active transient secrets as defense-in-depth before wiping.
+priv fn update_clock(mut s: ResolveSession, now_ms: i64, mono_ms: i64) {
+    s.now_ms = now_ms
+    if mono_ms > s.mono_ms {
+        s.mono_ms = mono_ms
+    }
+}
+
+priv fn scrub_str_and_trimmed(text: str, secret: str) -> str {
+    let out = scrub_secret(text, secret)
+    let t: view str = secret.trim_view()
+    if t.len() != secret.len() {
+        scrub_secret(out, t)
+    } else {
+        out
+    }
+}
+
+priv fn scrub_session_secrets(s: ResolveSession, msg: str) -> str {
     let safe = msg.clone()
     if s.container_has_token {
         safe = scrub_secret(safe, s.container_token.expose())
@@ -662,7 +784,48 @@ priv fn finish_failed(mut s: ResolveSession, msg: str) -> StepKind {
     if s.current_creds.has_session_token {
         safe = scrub_secret(safe, s.current_creds.session_token.expose())
     }
+    let plan_sk: view str = s.plan.static_creds.secret_access_key.expose()
+    if !plan_sk.is_empty() {
+        safe = scrub_secret(safe, plan_sk)
+    }
+    if s.plan.static_creds.has_session_token {
+        safe = scrub_secret(safe, s.plan.static_creds.session_token.expose())
+    }
+    let env_keys: Vec<str> = [
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    ]
+    for i in 0..env_keys.len() {
+        if s.env.get_view(env_keys[i]) is .Some(v) {
+            safe = scrub_str_and_trimmed(safe, v)
+        }
+    }
+    if s.saved is .Some(conn) {
+        if conn.api_key is .Some(rk) {
+            safe = scrub_str_and_trimmed(safe, rk.expose())
+        }
+        let vkeys = conn.values.keys_view()
+        for i in 0..vkeys.len {
+            let k: view str = vkeys[i]
+            if k == "region" || k == "profile" || k == "accessKeyId" {
+                continue
+            }
+            if conn.values.get_view(k) is .Some(v) {
+                safe = scrub_str_and_trimmed(safe, v)
+            }
+        }
+    }
+    safe
+}
+
+priv fn finish_failed(mut s: ResolveSession, msg: str) -> StepKind {
+    // Scrub any active transient, static-plan, env, or saved secrets as defense-in-depth before wiping.
+    let safe = scrub_session_secrets(s, msg)
     wipe_transient(mut s)
+    s.resolved.wipe()
+    s.has_resolved = false
     s.error_msg = move safe
     s.wait = .Done
     s.step = .Failed
@@ -670,33 +833,41 @@ priv fn finish_failed(mut s: ResolveSession, msg: str) -> StepKind {
 }
 
 priv fn emit_http(mut s: ResolveSession, wait: WaitKind, move req: HttpRequest) -> StepKind {
+    clear_pending(mut s)
     s.wait = wait
     s.pending_http = move req
+    s.has_pending = true
     s.step = .NeedsHttp
     .NeedsHttp
 }
 
 priv fn emit_process(mut s: ResolveSession, move req: ProcessRequest) -> StepKind {
+    clear_pending(mut s)
     s.wait = .Process
     s.pending_process = move req
+    s.has_pending = true
     s.step = .NeedsProcess
     .NeedsProcess
 }
 
 priv fn emit_read_file(mut s: ResolveSession, wait: WaitKind, path: str) -> StepKind {
+    clear_pending(mut s)
     s.wait = wait
     s.pending_read = FileReadRequest { path: path.clone(), sensitive: true }
+    s.has_pending = true
     s.step = .NeedsReadFile
     .NeedsReadFile
 }
 
-priv fn emit_write_file(mut s: ResolveSession, path: str, content: str) -> StepKind {
+priv fn emit_write_file(mut s: ResolveSession, path: str, move content: std.Redacted<str>) -> StepKind {
+    clear_pending(mut s)
     s.wait = .SsoCacheWrite
     s.pending_write = FileWriteRequest {
         path: path.clone(),
-        content: std.Redacted.new(content.clone()),
+        content: move content,
         mode: 384,
     }
+    s.has_pending = true
     s.step = .NeedsWriteFile
     .NeedsWriteFile
 }
@@ -785,14 +956,10 @@ priv fn on_base_credentials_ready(
 
 priv fn advance_assume_role(mut s: ResolveSession, mut cache: CredentialCache) -> StepKind {
     let step_idx = s.chain_idx
-    let sts_region = match s.plan.chain[step_idx].aws_region {
-        .Some(r) => r.clone()
-        .None => s.target_region.clone()
-    }
     let req_res = try build_assume_role_request(
         s.current_creds,
         s.plan.chain[step_idx],
-        sts_region,
+        s.target_region,
         s.env,
         s.now_ms,
     )
@@ -804,7 +971,7 @@ priv fn advance_assume_role(mut s: ResolveSession, mut cache: CredentialCache) -
 
 priv fn finalize_credentials(mut s: ResolveSession, mut cache: CredentialCache) -> StepKind {
     let creds = std.mem.replace(mut s.current_creds, Credentials.empty())
-    let cached_res = try cache.cache_credentials(s.cache_key, move creds, s.now_ms)
+    let cached_res = try cache.cache_credentials(s.cache_key, move creds, s.now_ms, s.mono_ms)
     let final_creds = match cached_res {
         .Ok(c) => move c
         .Err(err) => return fail_current(mut s, err.message, mut cache)
@@ -850,6 +1017,7 @@ priv fn begin_web_identity(
     s.wi_session_name = session_name.clone()
     s.wi_endpoint_override = endpoint_override.clone()
     if snapshot_file(s, token_file) is .Some(content) {
+        defer { wipe_str(mut content) }
         return begin_web_identity_with_token(mut s, content)
     }
     if s.files_complete {
@@ -860,6 +1028,7 @@ priv fn begin_web_identity(
 
 priv fn begin_web_identity_with_token(mut s: ResolveSession, token_content: str) -> Result<StepKind, AuthError> {
     let trimmed = token_content.trim()
+    defer { wipe_str(mut trimmed) }
     wipe_redacted(mut s.wi_token)
     s.wi_token = std.Redacted.new(trimmed.clone())
     let req = try {
@@ -887,7 +1056,8 @@ priv fn begin_container(mut s: ResolveSession) -> Result<StepKind, AuthError> {
 
     if env_trimmed(s.env, "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE") is .Some(path) {
         if snapshot_file(s, path) is .Some(content) {
-            return begin_container_with_token(mut s, .Some(content))
+            defer { wipe_str(mut content) }
+            return begin_container_with_token(mut s, .Some(content.clone()))
         }
         if s.files_complete {
             return .Err(auth_err("could not read AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE '${path}': not found"))
@@ -895,6 +1065,7 @@ priv fn begin_container(mut s: ResolveSession) -> Result<StepKind, AuthError> {
         return .Ok(emit_read_file(mut s, .ContainerTokenFile, path))
     }
     let inline_tok = env_trimmed(s.env, "AWS_CONTAINER_AUTHORIZATION_TOKEN")
+    defer { wipe_opt_str(mut inline_tok) }
     begin_container_with_token(mut s, inline_tok)
 }
 
@@ -910,6 +1081,7 @@ priv fn begin_container_with_token(mut s: ResolveSession, token: Option<str>) ->
     } else {
         .None
     }
+    defer { wipe_opt_str(mut tok_opt) }
     let req = try { build_container_request(s.container_uri, tok_opt, s.attempt)? } catch {
         AuthError { message } => return .Err(auth_err(message))
     }
@@ -939,7 +1111,8 @@ priv fn begin_sso(mut s: ResolveSession, mut cache: CredentialCache) -> StepKind
     s.sso_token.wipe()
     s.sso_token_was_expired = false
     if snapshot_file(s, path) is .Some(content) {
-        return handle_sso_cache_content(mut s, content, mut cache)
+        defer { wipe_str(mut content) }
+        return handle_sso_cache_content(mut s, content, false, mut cache)
     }
     if s.files_complete {
         return fail_current(mut s, "cached SSO token not found at '${path}'", mut cache)
@@ -947,14 +1120,32 @@ priv fn begin_sso(mut s: ResolveSession, mut cache: CredentialCache) -> StepKind
     emit_read_file(mut s, .SsoCacheFile, path)
 }
 
-priv fn handle_sso_cache_content(mut s: ResolveSession, content: str, mut cache: CredentialCache) -> StepKind {
+priv fn handle_sso_cache_content(
+    mut s: ResolveSession,
+    content: str,
+    from_lazy_read: bool,
+    mut cache: CredentialCache,
+) -> StepKind {
+    if from_lazy_read {
+        s.cache_key = session_profile_cache_key(s, s.profile_name, s.target_region, true, content)
+        if cache.get(s.cache_key, s.mono_ms) is .Some(hit) {
+            let cfg = BedrockAuthConfig.sigv4(
+                s.target_method_id,
+                s.target_source,
+                s.target_region,
+                AuthMetaFlags { has_configured_region: s.target_has_region, has_configured_profile: s.target_has_profile },
+                move hit,
+            )
+            return finish_resolved(mut s, move cfg)
+        }
+    }
     let tok = match (try parse_sso_cached_token(content)) {
         .Ok(t) => move t
         .Err(err) => return fail_current(mut s, err.message, mut cache)
     }
     let is_session = s.plan.sso_session_name.is_some()
     let expired = tok.expires_at_ms <= s.now_ms
-    let expires_soon = tok.expires_at_ms - SSO_TOKEN_REFRESH_BUFFER_MS <= s.now_ms
+    let expires_soon = sat_sub_i64(tok.expires_at_ms, SSO_TOKEN_REFRESH_BUFFER_MS) <= s.now_ms
     let refreshable = is_session && tok.can_refresh(s.now_ms)
     s.sso_token.wipe()
     s.sso_token = move tok
@@ -999,20 +1190,37 @@ priv struct ProfileTarget {
     flags: AuthMetaFlags,
 }
 
+priv fn profile_sso_cache_path(home_dir: str, plan: ProfilePlan) -> Option<str> {
+    if !(plan.base_kind is .Sso) { return .None }
+    let identifier = match plan.sso_session_name {
+        .Some(sn) => sn.clone()
+        .None => plan.sso_start_url.clone()
+    }
+    .Some(sso_cache_path(home_dir, identifier))
+}
+
 priv fn start_profile_resolution(
     mut s: ResolveSession,
     target: ProfileTarget,
     mut cache: CredentialCache,
 ) -> StepKind {
     let meta = s.profiles.profile_meta(target.profile_name)
-    let key = profile_cache_key(
-        s.home_dir,
-        target.profile_name,
-        target.aws_region,
-        s.config_ini,
-        s.credentials_ini,
-    )
-    if cache.get(key, s.now_ms) is .Some(hit) {
+    let plan = match (try build_profile_plan(s.profiles, target.profile_name)) {
+        .Ok(p) => move p
+        .Err(err) => {
+            let formatted = format_profile_error(target.profile_name, meta, err.message)
+            return finish_failed(mut s, formatted.message)
+        }
+    }
+    let key = match profile_sso_cache_path(s.home_dir, plan) {
+        .Some(p) => match s.files.get_view(p) {
+            .Some(content) => session_profile_cache_key(s, target.profile_name, target.aws_region, true, content)
+            .None => session_profile_cache_key(s, target.profile_name, target.aws_region, false, "")
+        }
+        .None => session_profile_cache_key(s, target.profile_name, target.aws_region, false, "")
+    }
+    if cache.get(key, s.mono_ms) is .Some(hit) {
+        plan.wipe()
         let cfg = BedrockAuthConfig.sigv4(
             target.method_id,
             target.source,
@@ -1021,13 +1229,6 @@ priv fn start_profile_resolution(
             move hit,
         )
         return finish_resolved(mut s, move cfg)
-    }
-    let plan = match (try build_profile_plan(s.profiles, target.profile_name)) {
-        .Ok(p) => move p
-        .Err(err) => {
-            let formatted = format_profile_error(target.profile_name, meta, err.message)
-            return finish_failed(mut s, formatted.message)
-        }
     }
     s.mode = .Profile
     s.target_method_id = target.method_id.clone()
@@ -1055,10 +1256,13 @@ priv fn start_profile_resolution(
                 .Environment => {
                     let ak = env_trimmed(s.env, "AWS_ACCESS_KEY_ID")
                     let sk = env_trimmed(s.env, "AWS_SECRET_ACCESS_KEY")
+                    defer { wipe_opt_str(mut sk) }
                     let st = env_trimmed(s.env, "AWS_SESSION_TOKEN")
+                    defer { wipe_opt_str(mut st) }
                     if ak is .Some(ak_v) {
                         if sk is .Some(sk_v) {
-                            return on_base_credentials_ready(mut s, Credentials.from_parts(ak_v, sk_v, st, .None), mut cache)
+                            let creds = Credentials.from_parts(ak_v, sk_v, st, .None)
+                            return on_base_credentials_ready(mut s, move creds, mut cache)
                         }
                     }
                     fail_current(mut s, "credential_source=Environment requires AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY", mut cache)
@@ -1121,7 +1325,7 @@ priv fn start_ambient_role_resolution(
     let sources = ambient_role_sources(s.env)
     if sources.is_empty() { return .None }
     let key = ambient_role_cache_key(s.env, aws_region)
-    if cache.get(key, s.now_ms) is .Some(hit) {
+    if cache.get(key, s.mono_ms) is .Some(hit) {
         let cfg = BedrockAuthConfig.sigv4("aws_default", source, aws_region, AuthMetaFlags { has_configured_region: has_configured_region, has_configured_profile: false }, move hit)
         return .Some(finish_resolved(mut s, move cfg))
     }
@@ -1156,6 +1360,9 @@ priv fn first_region(a: Option<str>, b: Option<str>, c: Option<str>) -> str {
 
 /// Starts credential resolution against `cache`.
 pub fn ResolveSession.start(mut s: ResolveSession, mut cache: CredentialCache) -> StepKind {
+    if !(s.wait is .Idle) {
+        return finish_failed(mut s, "ResolveSession.start() cannot be called more than once")
+    }
     if s.direct_profile_only {
         let .Some(prof) = s.configured_profile.clone() else {
             return finish_failed(mut s, "configured AWS profile name is empty")
@@ -1304,7 +1511,15 @@ pub fn ResolveSession.start(mut s: ResolveSession, mut cache: CredentialCache) -
 }
 
 /// Resumes resolution with an HTTP response after [[StepKind.NeedsHttp]].
-pub fn ResolveSession.resume_http(mut s: ResolveSession, resp: HttpResponse, mut cache: CredentialCache) -> StepKind {
+pub fn ResolveSession.resume_http(
+    mut s: ResolveSession,
+    resp: HttpResponse,
+    now_ms: i64,
+    mono_ms: i64,
+    mut cache: CredentialCache,
+) -> StepKind {
+    update_clock(mut s, now_ms, mono_ms)
+    clear_pending(mut s)
     match s.wait {
         .WebIdentityHttp => {
             let parsed = try parse_sts_response(resp, "AssumeRoleWithWebIdentityResponse", "AssumeRoleWithWebIdentityResult")
@@ -1329,6 +1544,7 @@ pub fn ResolveSession.resume_http(mut s: ResolveSession, resp: HttpResponse, mut
                 if is_retryable_status(resp.status) && s.attempt + 1 < CONTAINER_MAX_ATTEMPTS {
                     s.attempt += 1
                     let tok_opt: Option<str> = if s.container_has_token { .Some(tok_scrub.to_owned()) } else { .None }
+                    defer { wipe_opt_str(mut tok_opt) }
                     return match (try build_container_request(s.container_uri, tok_opt, s.attempt)) {
                         .Ok(req) => emit_http(mut s, .ContainerHttp, move req)
                         .Err(err) => fail_current(mut s, err.message, mut cache)
@@ -1340,6 +1556,7 @@ pub fn ResolveSession.resume_http(mut s: ResolveSession, resp: HttpResponse, mut
                 .Ok(t) => move t
                 .Err(_) => return fail_current(mut s, "credentials endpoint returned invalid UTF-8", mut cache)
             }
+            defer { wipe_str(mut body_str) }
             match (try parse_container_credentials(body_str)) {
                 .Ok(creds) => on_base_credentials_ready(mut s, move creds, mut cache)
                 .Err(err) => fail_current(mut s, err.message, mut cache)
@@ -1359,7 +1576,9 @@ pub fn ResolveSession.resume_http(mut s: ResolveSession, resp: HttpResponse, mut
                 .Ok(t) => move t
                 .Err(_) => return fail_current(mut s, "IMDSv2 token response was not valid UTF-8", mut cache)
             }
+            defer { wipe_str(mut raw_tok) }
             let tok = raw_tok.trim()
+            defer { wipe_str(mut tok) }
             if tok.is_empty() || !is_valid_header_value(tok) {
                 return fail_current(mut s, "IMDSv2 returned an empty or invalid session token", mut cache)
             }
@@ -1371,6 +1590,7 @@ pub fn ResolveSession.resume_http(mut s: ResolveSession, resp: HttpResponse, mut
         }
         .ImdsRoleName => {
             let tok_s = s.imds_token.expose().to_owned()
+            defer { wipe_str(mut tok_s) }
             if resp.status == 401 && !s.imds_refreshed_401 {
                 s.imds_refreshed_401 = true
                 s.attempt = 0
@@ -1401,6 +1621,7 @@ pub fn ResolveSession.resume_http(mut s: ResolveSession, resp: HttpResponse, mut
         }
         .ImdsRoleCreds => {
             let tok_s = s.imds_token.expose().to_owned()
+            defer { wipe_str(mut tok_s) }
             if resp.status == 401 && !s.imds_refreshed_401 {
                 s.imds_refreshed_401 = true
                 s.attempt = 0
@@ -1420,6 +1641,7 @@ pub fn ResolveSession.resume_http(mut s: ResolveSession, resp: HttpResponse, mut
                 .Ok(t) => move t
                 .Err(_) => return fail_current(mut s, "IMDS credentials response was not valid UTF-8", mut cache)
             }
+            defer { wipe_str(mut body_str) }
             match (try parse_container_credentials(body_str)) {
                 .Ok(creds) => on_base_credentials_ready(mut s, move creds, mut cache)
                 .Err(err) => fail_current(mut s, err.message, mut cache)
@@ -1437,14 +1659,18 @@ pub fn ResolveSession.resume_http(mut s: ResolveSession, resp: HttpResponse, mut
                 .Ok(updated) => {
                     let encoded = match (try encode_sso_cached_token(updated)) {
                         .Ok(txt) => move txt
-                        .Err(err) => return fail_current(mut s, err.message, mut cache)
+                        .Err(err) => {
+                            let u = move updated
+                            u.wipe()
+                            return fail_current(mut s, err.message, mut cache)
+                        }
                     }
                     s.sso_token.wipe()
                     s.sso_token = move updated
-                    emit_write_file(mut s, s.sso_path.clone(), encoded)
+                    emit_write_file(mut s, s.sso_path.clone(), std.Redacted.new(move encoded))
                 }
                 .Err(err) => {
-                    if !s.sso_token_was_expired {
+                    if !s.sso_token_was_expired && s.sso_token.expires_at_ms > s.now_ms {
                         // Matches aws-config: keep the still-valid cached token when proactive refresh fails.
                         send_sso_get_role_credentials(mut s, mut cache)
                     } else {
@@ -1488,13 +1714,18 @@ pub fn ResolveSession.resume_http_error(
     mut s: ResolveSession,
     message: str,
     retryable: bool,
+    now_ms: i64,
+    mono_ms: i64,
     mut cache: CredentialCache,
 ) -> StepKind {
+    update_clock(mut s, now_ms, mono_ms)
+    clear_pending(mut s)
     match s.wait {
         .ContainerHttp => {
             if retryable && s.attempt + 1 < CONTAINER_MAX_ATTEMPTS {
                 s.attempt += 1
                 let tok_opt: Option<str> = if s.container_has_token { .Some(s.container_token.expose().to_owned()) } else { .None }
+                defer { wipe_opt_str(mut tok_opt) }
                 return match (try build_container_request(s.container_uri, tok_opt, s.attempt)) {
                     .Ok(req) => emit_http(mut s, .ContainerHttp, move req)
                     .Err(err) => fail_current(mut s, err.message, mut cache)
@@ -1513,6 +1744,7 @@ pub fn ResolveSession.resume_http_error(
             if retryable && s.attempt + 1 < CONTAINER_MAX_ATTEMPTS {
                 s.attempt += 1
                 let tok_s = s.imds_token.expose().to_owned()
+                defer { wipe_str(mut tok_s) }
                 return emit_http(mut s, .ImdsRoleName, build_imds_get_request(s.imds_endpoint, "/latest/meta-data/iam/security-credentials/", tok_s, s.attempt))
             }
             fail_current(mut s, "IMDS role lookup failed: ${message}", mut cache)
@@ -1521,13 +1753,14 @@ pub fn ResolveSession.resume_http_error(
             if retryable && s.attempt + 1 < CONTAINER_MAX_ATTEMPTS {
                 s.attempt += 1
                 let tok_s = s.imds_token.expose().to_owned()
+                defer { wipe_str(mut tok_s) }
                 let enc_role = uri_encode(s.imds_role_name, true)
                 return emit_http(mut s, .ImdsRoleCreds, build_imds_get_request(s.imds_endpoint, "/latest/meta-data/iam/security-credentials/${enc_role}", tok_s, s.attempt))
             }
             fail_current(mut s, "IMDS credentials fetch failed: ${message}", mut cache)
         }
         .SsoOidcRefresh => {
-            if !s.sso_token_was_expired {
+            if !s.sso_token_was_expired && s.sso_token.expires_at_ms > s.now_ms {
                 send_sso_get_role_credentials(mut s, mut cache)
             } else {
                 fail_current(mut s, "SSO token refresh failed: ${message}", mut cache)
@@ -1546,7 +1779,15 @@ pub fn ResolveSession.resume_http_error(
 }
 
 /// Resumes resolution with subprocess output after [[StepKind.NeedsProcess]].
-pub fn ResolveSession.resume_process(mut s: ResolveSession, output: ProcessOutput, mut cache: CredentialCache) -> StepKind {
+pub fn ResolveSession.resume_process(
+    mut s: ResolveSession,
+    output: ProcessOutput,
+    now_ms: i64,
+    mono_ms: i64,
+    mut cache: CredentialCache,
+) -> StepKind {
+    update_clock(mut s, now_ms, mono_ms)
+    clear_pending(mut s)
     if !(s.wait is .Process) {
         return finish_failed(mut s, "unexpected process output for current ResolveSession state")
     }
@@ -1557,7 +1798,15 @@ pub fn ResolveSession.resume_process(mut s: ResolveSession, output: ProcessOutpu
 }
 
 /// Resumes resolution when spawning or waiting on `credential_process` failed.
-pub fn ResolveSession.resume_process_error(mut s: ResolveSession, message: str, mut cache: CredentialCache) -> StepKind {
+pub fn ResolveSession.resume_process_error(
+    mut s: ResolveSession,
+    message: str,
+    now_ms: i64,
+    mono_ms: i64,
+    mut cache: CredentialCache,
+) -> StepKind {
+    update_clock(mut s, now_ms, mono_ms)
+    clear_pending(mut s)
     if !(s.wait is .Process) {
         return finish_failed(mut s, "unexpected process error for current ResolveSession state")
     }
@@ -1565,7 +1814,15 @@ pub fn ResolveSession.resume_process_error(mut s: ResolveSession, message: str, 
 }
 
 /// Resumes resolution with UTF-8 file contents after [[StepKind.NeedsReadFile]].
-pub fn ResolveSession.resume_read_file(mut s: ResolveSession, content: str, mut cache: CredentialCache) -> StepKind {
+pub fn ResolveSession.resume_read_file(
+    mut s: ResolveSession,
+    content: str,
+    now_ms: i64,
+    mono_ms: i64,
+    mut cache: CredentialCache,
+) -> StepKind {
+    update_clock(mut s, now_ms, mono_ms)
+    clear_pending(mut s)
     match s.wait {
         .WebIdentityTokenFile => {
             match begin_web_identity_with_token(mut s, content) {
@@ -1574,12 +1831,14 @@ pub fn ResolveSession.resume_read_file(mut s: ResolveSession, content: str, mut 
             }
         }
         .ContainerTokenFile => {
-            match begin_container_with_token(mut s, .Some(content.clone())) {
+            let content_opt: Option<str> = .Some(content.clone())
+            defer { wipe_opt_str(mut content_opt) }
+            match begin_container_with_token(mut s, content_opt) {
                 .Ok(st) => st
                 .Err(err) => fail_current(mut s, err.message, mut cache)
             }
         }
-        .SsoCacheFile => handle_sso_cache_content(mut s, content, mut cache)
+        .SsoCacheFile => handle_sso_cache_content(mut s, content, true, mut cache)
         _ => finish_failed(mut s, "unexpected file read result for current ResolveSession state")
     }
 }
@@ -1588,8 +1847,12 @@ pub fn ResolveSession.resume_read_file(mut s: ResolveSession, content: str, mut 
 pub fn ResolveSession.resume_read_file_error(
     mut s: ResolveSession,
     message: str,
+    now_ms: i64,
+    mono_ms: i64,
     mut cache: CredentialCache,
 ) -> StepKind {
+    update_clock(mut s, now_ms, mono_ms)
+    clear_pending(mut s)
     match s.wait {
         .WebIdentityTokenFile => fail_current(mut s, "could not read web identity token file: ${message}", mut cache)
         .ContainerTokenFile => fail_current(mut s, "could not read AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE: ${message}", mut cache)
@@ -1599,7 +1862,14 @@ pub fn ResolveSession.resume_read_file_error(
 }
 
 /// Resumes resolution after persisting the refreshed SSO cache file.
-pub fn ResolveSession.resume_write_file_ok(mut s: ResolveSession, mut cache: CredentialCache) -> StepKind {
+pub fn ResolveSession.resume_write_file_ok(
+    mut s: ResolveSession,
+    now_ms: i64,
+    mono_ms: i64,
+    mut cache: CredentialCache,
+) -> StepKind {
+    update_clock(mut s, now_ms, mono_ms)
+    clear_pending(mut s)
     if !(s.wait is .SsoCacheWrite) {
         return finish_failed(mut s, "unexpected file write confirmation for current ResolveSession state")
     }
@@ -1607,13 +1877,21 @@ pub fn ResolveSession.resume_write_file_ok(mut s: ResolveSession, mut cache: Cre
 }
 
 /// Resumes resolution when persisting the refreshed SSO cache file failed.
+/// Keeps the refreshed in-memory SSO token, records a scrubbed warning, and
+/// proceeds to fetch role credentials (so read-only `~/.aws` is non-fatal).
 pub fn ResolveSession.resume_write_file_error(
     mut s: ResolveSession,
     message: str,
+    now_ms: i64,
+    mono_ms: i64,
     mut cache: CredentialCache,
 ) -> StepKind {
+    update_clock(mut s, now_ms, mono_ms)
+    clear_pending(mut s)
     if !(s.wait is .SsoCacheWrite) {
         return finish_failed(mut s, "unexpected file write error for current ResolveSession state")
     }
-    fail_current(mut s, "failed to save refreshed SSO token '${s.sso_path}': ${message}", mut cache)
+    let warn = scrub_session_secrets(s, "failed to save refreshed SSO token '${s.sso_path}': ${message}")
+    s.warnings.push(move warn)
+    send_sso_get_role_credentials(mut s, mut cache)
 }

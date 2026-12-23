@@ -358,12 +358,23 @@ async function main() {
   const wsProtocol = await readText(path.join(cwd, "docs/websocket-protocol.md"));
   const manifest = loadRustProtocolSchemaManifest();
 
+  const bloodVersions = await readText(path.join(cwd, "blood/protocol/src/versions.blood"));
+  const bloodWsVersion = bloodVersions.match(
+    /pub const WEBSOCKET_PROTOCOL_VERSION:\s*str\s*=\s*"([^"]+)"/,
+  )?.[1];
+
   const checks: CheckResult[] = [
     manifest.websocketProtocolVersion === WEBSOCKET_PROTOCOL_VERSION
       ? { ok: true }
       : {
           ok: false,
           message: `WEBSOCKET_PROTOCOL_VERSION in src/shared/protocol.ts (${WEBSOCKET_PROTOCOL_VERSION}) drifted from Rust cowork-protocol (${manifest.websocketProtocolVersion})`,
+        },
+    bloodWsVersion === WEBSOCKET_PROTOCOL_VERSION
+      ? { ok: true }
+      : {
+          ok: false,
+          message: `WEBSOCKET_PROTOCOL_VERSION in blood/protocol/src/versions.blood (${bloodWsVersion ?? "missing"}) drifted from src/shared/protocol.ts (${WEBSOCKET_PROTOCOL_VERSION})`,
         },
     assertContains(readme, "docs/websocket-protocol.md", "README.md"),
     assertContains(wsProtocol, "cowork/session/harnessContext/get", "docs/websocket-protocol.md"),

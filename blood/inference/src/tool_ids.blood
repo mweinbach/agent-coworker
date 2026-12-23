@@ -92,16 +92,4 @@ priv fn trim_underscores(s: str) -> str {
     s[0..end].clone()
 }
 
-fn sha256_hex(s: str) -> str {
-    hex(std.crypto.sha256(std.bytes.of_str(s)))
-}
-
-fn hex(bytes: [u8]) -> str {
-    let digits = "0123456789abcdef"
-    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
-    for b in bytes {
-        out.push_byte(digits.byte((b / 16).to_u64()))
-        out.push_byte(digits.byte((b % 16).to_u64()))
-    }
-    out.into_str_lossy()
-}
+fn sha256_hex(s: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(s))) }

@@ -7,9 +7,11 @@ Workspace {
         "js_vm",
         "visualization",
         "aws_auth",
+        "config_core",
         "config",
         "storage",
         "inference",
+        "windows_check",
         "vendor/psychoscript/blood/psychoscript",
         "pkg/*",
     ]

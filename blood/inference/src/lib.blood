@@ -13,8 +13,10 @@
 /// - There is no budget object for a step's time. [[run_step]] cancels the try when the time is up, and
 ///   cancelling the scope around it stops the step.
 /// - A try sends its events through a [[Gate]], which holds them back until the user can see one.
-/// - `Retry-After` dates must be in GMT, as HTTP says.
+/// - `Retry-After` dates accept `GMT`, `UTC`, or `+0000` (with a valid weekday prefix).
 /// - An error text with a number such as 503 right next to a letter outside a to z counts as one that
 ///   passes.
 /// - The incremental parser for tool arguments isn't here, because only its own tests used it.
 namespace inference
+
+fn now_iso() -> str needs { std.sys.Clock } { config_core.iso_millis(std.sys.Clock.wall()) }

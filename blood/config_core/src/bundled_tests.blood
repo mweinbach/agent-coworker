@@ -1,4 +1,4 @@
-namespace config
+namespace config_core
 
 test "the embedded JSON files match the ones in config/" {
     provide { std.sys.Host } {

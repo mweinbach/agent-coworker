@@ -25,7 +25,7 @@ priv fn with_tasks(table: std.json.Value, kept: std.json.Value, section: str) ->
     }
     if methods_of(kept, section) is .Some(std.json.Value.Object { keys, values }) {
         for i in 0..keys.len() {
-            if !keys[i].starts_with("task/") { continue }
+            if !keys[i].starts_with("task/") || names.contains(keys[i]) { continue }
             names.push(keys[i].clone())
             bodies.push(values[i].clone())
         }

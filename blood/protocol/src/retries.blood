@@ -11,71 +11,119 @@ const RETRY_TURN: str = "cowork.toolRetryTurn"
 const RETRY_METADATA: str = "cowork.toolRetryMetadata"
 
 /// `.None` if the whole notification is about something hidden. Don't send it.
+///
+/// Borrows `notice` so callers iterating a slice (or keeping the original) don't need to clone
+/// upfront; hidden retry messages return `.None` without cloning. Prefer [[Notice.into_without_retries]]
+/// when you already own `notice` to avoid cloning passthrough arms.
 pub fn Notice.without_retries(notice: Notice) -> Option<Notice> {
-    match notice.clone() {
+    match notice {
+        Notice.ItemStarted(n) | Notice.ItemCompleted(n) => {
+            if n.item is TurnItem.UserMessage { annotations, .. } && asks_for_retry(annotations) {
+                return .None
+            }
+        }
+        _ => {}
+    }
+    Notice.into_without_retries(notice.clone())
+}
+
+/// Owned form of [[Notice.without_retries]]: moves passthrough notices and kept items without cloning.
+pub fn Notice.into_without_retries(move notice: Notice) -> Option<Notice> {
+    match move notice {
         Notice.TurnStarted(n) => {
-            n.turn = clean_turn(n.turn)
-            .Some(Notice.TurnStarted(n))
+            n.turn = clean_turn(move n.turn)
+            .Some(Notice.TurnStarted(move n))
         }
         Notice.ItemStarted(n) => {
-            n.item = clean_item(n.item) ?? { return .None }
-            .Some(Notice.ItemStarted(n))
+            let .Some(item) = clean_item(move n.item) else { return .None }
+            n.item = item
+            .Some(Notice.ItemStarted(move n))
         }
         Notice.ItemCompleted(n) => {
-            n.item = clean_item(n.item) ?? { return .None }
-            .Some(Notice.ItemCompleted(n))
+            let .Some(item) = clean_item(move n.item) else { return .None }
+            n.item = item
+            .Some(Notice.ItemCompleted(move n))
         }
-        other => .Some(other)
+        other => .Some(move other)
     }
 }
 
+/// Strips retry lineage from `reply`. Prefer [[Reply.into_without_retries]] when you already own
+/// `reply` to avoid cloning passthrough arms.
 pub fn Reply.without_retries(reply: Reply) -> Reply {
-    match reply.clone() {
-        Reply.ThreadRead(r) => Reply.ThreadRead(clean_thread(r))
-        Reply.ThreadHydrate(r) => Reply.ThreadHydrate(clean_thread(r))
-        other => other
+    Reply.into_without_retries(reply.clone())
+}
+
+/// Owned form of [[Reply.without_retries]]: moves passthrough replies and kept items without cloning.
+pub fn Reply.into_without_retries(move reply: Reply) -> Reply {
+    match move reply {
+        Reply.ThreadRead(r) => Reply.ThreadRead(clean_thread(move r))
+        Reply.ThreadHydrate(r) => Reply.ThreadHydrate(clean_thread(move r))
+        other => move other
     }
 }
 
-priv fn clean_thread(r: ThreadReadResult) -> ThreadReadResult {
-    let out = r.clone()
-    if r.thread.turns is .Some(turns) { out.thread.turns = .Some([clean_turn(t) for t in turns]) }
-    if r.cowork_snapshot is .Some(snapshot) {
-        let clean = snapshot.clone()
-        clean.feed = []
-        for item in snapshot.feed { if clean_feed_item(item) is .Some(kept) { clean.feed.push(kept.clone()) } }
-        out.cowork_snapshot = .Some(clean)
+priv fn clean_thread(move r: ThreadReadResult) -> ThreadReadResult {
+    let turns: Option<Vec<Turn>> = match move r.thread.turns {
+        .Some(ts) => {
+            let cleaned: Vec<Turn> = Vec.with_capacity<Turn>(ts.len())
+            ts.drain_with { move t => cleaned.push(clean_turn(move t)) }
+            .Some(move cleaned)
+        }
+        .None => .None
     }
-    out
+    r.thread.turns = turns
+    let cowork_snapshot: Option<CoworkSnapshot> = match move r.cowork_snapshot {
+        .Some(snapshot) => {
+            let feed: Vec<FeedItem> = []
+            snapshot.feed.drain_with { move item =>
+                match clean_feed_item(move item) {
+                    .Some(kept) => feed.push(move kept)
+                    .None => {}
+                }
+            }
+            snapshot.feed = feed
+            .Some(move snapshot)
+        }
+        .None => .None
+    }
+    r.cowork_snapshot = cowork_snapshot
+    r
 }
 
-priv fn clean_turn(t: Turn) -> Turn {
-    let out = Turn { id: t.id.clone(), status: t.status.clone(), items: [] }
-    for item in t.items { if clean_item(item) is .Some(kept) { out.items.push(kept.clone()) } }
-    out
+priv fn clean_turn(move t: Turn) -> Turn {
+    let items: Vec<TurnItem> = []
+    t.items.drain_with { move item =>
+        match clean_item(move item) {
+            .Some(kept) => items.push(move kept)
+            .None => {}
+        }
+    }
+    t.items = items
+    t
 }
 
-priv fn clean_item(item: TurnItem) -> Option<TurnItem> {
-    .Some(match item.clone() {
+priv fn clean_item(move item: TurnItem) -> Option<TurnItem> {
+    .Some(match move item {
         TurnItem.UserMessage { id, content, client_message_id, steer_request_id, annotations } => {
             if asks_for_retry(annotations) { return .None }
-            TurnItem.UserMessage { id, content, client_message_id, steer_request_id, annotations: clean_annotations(annotations) }
+            TurnItem.UserMessage { id, content, client_message_id, steer_request_id, annotations: clean_annotations(move annotations) }
         }
         TurnItem.ToolCall { id, tool_name, state, args, result, approval, .. } =>
             TurnItem.ToolCall { id, tool_name, state, args, result, retry_of: .None, input_digest: .None, approval }
-        other => other
+        other => move other
     })
 }
 
-priv fn clean_feed_item(item: FeedItem) -> Option<FeedItem> {
-    .Some(match item.clone() {
+priv fn clean_feed_item(move item: FeedItem) -> Option<FeedItem> {
+    .Some(match move item {
         FeedItem.Message { id, role, ts, text, annotations } => {
             if role == MessageRole.User && asks_for_retry(annotations) { return .None }
-            FeedItem.Message { id, role, ts, text, annotations: clean_annotations(annotations) }
+            FeedItem.Message { id, role, ts, text, annotations: clean_annotations(move annotations) }
         }
         FeedItem.Tool { id, ts, name, state, args, result, completed_at, approval, .. } =>
             FeedItem.Tool { id, ts, name, state, args, result, retry_of: .None, input_digest: .None, completed_at, approval }
-        other => other
+        other => move other
     })
 }
 
@@ -86,11 +134,14 @@ priv fn asks_for_retry(annotations: Option<Vec<Map<str, std.json.Value>>>) -> bo
 }
 
 /// `.None` when none are left, so the key goes too.
-priv fn clean_annotations(annotations: Option<Vec<Map<str, std.json.Value>>>) -> Option<Vec<Map<str, std.json.Value>>> {
+priv fn clean_annotations(move annotations: Option<Vec<Map<str, std.json.Value>>>) -> Option<Vec<Map<str, std.json.Value>>> {
     let .Some(all) = annotations else { return .None }
     let kept: Vec<Map<str, std.json.Value>> = []
-    for a in all { if kind_of(a) != RETRY_TURN && kind_of(a) != RETRY_METADATA { kept.push(a.clone()) } }
-    if kept.is_empty() { .None } else { .Some(kept) }
+    all.drain_with { move a =>
+        let k = kind_of(a)
+        if k != RETRY_TURN && k != RETRY_METADATA { kept.push(move a) }
+    }
+    if kept.is_empty() { .None } else { .Some(move kept) }
 }
 
 priv fn kind_of(annotation: Map<str, std.json.Value>) -> str {

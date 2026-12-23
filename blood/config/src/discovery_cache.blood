@@ -115,7 +115,9 @@ pub fn write_discovery_cache(
         models: tidy_models(found.models),
     }
     if cache.expires_at is .None && ttl_ms > 0 {
-        cache.expires_at = .Some(iso_millis(std.time.Timestamp { ns: now.ns + ttl_ms * 1_000_000 }))
+        let max_ms = (std.i64.MAX - now.ns).div_floor(1_000_000)
+        let clamped_ms = std.num.min(ttl_ms, std.num.max(max_ms, 0))
+        cache.expires_at = .Some(iso_millis(std.time.Timestamp { ns: now.ns + clamped_ms * 1_000_000 }))
     }
     ensure_private_dir(discovery_dir(paths))?
     let text = pretty_text(wire.encode<DiscoveryCache>(cache))?
@@ -133,7 +135,7 @@ pub fn clear_discovery_cache(paths: CoworkPaths, p: protocol.ProviderId) -> u64 
     count
 }
 
-priv fn is_cache_of(p: protocol.ProviderId, name: str) -> bool {
+fn is_cache_of(p: protocol.ProviderId, name: str) -> bool {
     if name == "${p.text()}.json" { return true }
     let prefix = "${p.text()}-"
     if !name.starts_with(prefix) || !name.ends_with(".json") { return false }

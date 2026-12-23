@@ -231,3 +231,50 @@ test "JSX compiler rejects invalid syntax, namespaces, disallowed statements, an
         assert !p.complete && p.code.contains("function __CoworkGenUi")
     }
 }
+
+test "track B JSX regressions: line terminators, trailing //, TSX generics, comments, prop keys, depth" {
+    let ls = "\u{2028}"
+    let nbsp = "\u{00a0}"
+    // U+2028 / \r end // comments before JSX.
+    assert insert_jsx_semicolons("const a = 1 // c${ls}<Text />") == "const a = 1 ;// c${ls}<Text />"
+    assert insert_jsx_semicolons("const a = 1 // c\r<Text />") == "const a = 1 ;// c\r<Text />"
+    let ls_out = unwrap_ok(render_ui_json("const a = 7 // c${ls}<span>{a}</span>"))
+    assert ls_out.contains("[7]")
+
+    // Unicode whitespace cannot bypass `with` / `debugger` rejection.
+    let bad_with = try { let _ = compile_ui("with${nbsp}({}) {}\n<Text />", true)?; false } catch { CompileError { .. } => true }
+    assert bad_with
+    let bad_dbg = try { let _ = compile_ui("debugger${nbsp};\n<Text />", true)?; false } catch { CompileError { .. } => true }
+    assert bad_dbg
+
+    // Object property keys `{ with: 1, debugger: 2 }` are allowed.
+    let prop_ok = unwrap_ok(render_ui_json("const o = { with: 1, debugger: 2 };\n<span>{o.with + o.debugger}</span>"))
+    assert prop_ok.contains("[3]")
+
+    // Trailing `//` comments inside JSX spread, attribute, and child expressions.
+    let trail_src = "const p = { k: 1 };\n<div {...p // spread\n} a={2 // attr\n}>{3 // child\n}</div>"
+    let trail_out = unwrap_ok(render_ui_json(trail_src))
+    assert trail_out.contains(r#""k":1"#) && trail_out.contains(r#""a":2"#) && trail_out.contains("[3]")
+
+    // TSX generic default `<T = string>(x: T) => x` and JSX `<Foo extends="bar" />`.
+    let tsx_src = """
+        const id = <T = string>(x: T): T => x;
+        function Foo(p) { return p.extends; }
+        function List(p) { return p.children; }
+        <>
+          <Foo extends="bar" />
+          <List<(x: number) => void> /* comment */ >{id("ok")}</List>
+        </>
+    """
+    let tsx_out = unwrap_ok(render_ui_json(tsx_src))
+    assert tsx_out.contains(r#""bar""#) && tsx_out.contains(r#""ok""#)
+
+    // JSX comment inside tag header and multibyte escaped string in TSX type arg.
+    let cmt_out = unwrap_ok(render_ui_json("function Box(p) { return p.id; }\n<Box<'\\é'> /* c */ id=\"z\" />"))
+    assert cmt_out.contains(r#""z""#)
+
+    // Recursion depth limit in parse_jsx_element.
+    let deep = std.text.repeat("<div>", 135).concat("x").concat(std.text.repeat("</div>", 135))
+    let deep_err = try { let _ = compile_ui(deep, true)?; false } catch { CompileError { .. } => true }
+    assert deep_err
+}

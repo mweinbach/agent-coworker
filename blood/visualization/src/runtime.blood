@@ -44,8 +44,9 @@
 namespace visualization
 
 /// Built-in `psychoscript` globals stripped to `undefined` before each GenUI evaluation.
-pub const STRIPPED_GLOBALS: [str; 12] = [
+pub const STRIPPED_GLOBALS: [str; 13] = [
     "require",
+    "%import",
     "__ps_module",
     "URL",
     "URLSearchParams",
@@ -67,6 +68,10 @@ pub const TIME_LIMIT_MS: u64 = 100
 pub const OVERRUN_GRACE_MS: u64 = 1500
 /// Maximum entries retained in a caller-supplied SVG rasterization cache.
 pub const MAX_SVG_CACHE_ENTRIES: u64 = 64
+/// Maximum total cached RGBA bytes retained across a caller-supplied SVG rasterization cache (64 MiB).
+pub const MAX_SVG_CACHE_BYTES: u64 = 64 * 1024 * 1024
+/// Maximum hashes retained in a [[RunawayGuard]] (evicts oldest FIFO).
+pub const MAX_RUNAWAY_GUARD_ENTRIES: u64 = 1024
 /// Maximum host/VM value nesting depth accepted by `psychoscript` 0.10.3.
 pub const MAX_VALUE_DEPTH_LIMIT: u64 = 256
 
@@ -111,7 +116,15 @@ pub fn RunawayGuard.is_blocked(g: RunawayGuard, source_hash: str) -> bool {
 }
 
 /// Records `source_hash` so future [[evaluate_with_guard]] calls reject it immediately.
+/// Evicts the oldest entry (FIFO) once [[MAX_RUNAWAY_GUARD_ENTRIES]] is reached.
 pub fn RunawayGuard.record(mut g: RunawayGuard, source_hash: str) {
+    if g.blocked.contains(source_hash) {
+        return
+    }
+    while g.blocked.len() >= MAX_RUNAWAY_GUARD_ENTRIES && g.blocked.items_view().len() > 0 {
+        let oldest = g.blocked.items_view()[0].clone()
+        let _ = g.blocked.shift_remove(oldest)
+    }
     let _ = g.blocked.insert(source_hash.clone())
 }
 
@@ -187,17 +200,24 @@ pub fn evaluate_with_guard(
     let input_json = encode_input_json(state, theme, clamped_width, event, program)
     let harness = build_harness(program.code)
 
+    let overrun_ns = (TIME_LIMIT_MS + OVERRUN_GRACE_MS) * NS_PER_MS
     let started_ns = std.sys.Clock.now()
     let encoded = try { execute_harness(harness, input_json)? } catch {
         err => {
             let now_ns = std.sys.Clock.now()
             let elapsed_ns = if now_ns >= started_ns { now_ns - started_ns } else { 0 }
-            let overrun_ns = (TIME_LIMIT_MS + OVERRUN_GRACE_MS) * NS_PER_MS
+            // Keep `err.timed_out` alongside `elapsed_ns >= overrun_ns` because callers/tests
+            // expect 100 ms `TimeoutExceeded` programs to be blocked on retry.
             if err.timed_out || elapsed_ns >= overrun_ns {
                 runaway.record(program.source_hash)
             }
             fail RuntimeError { message: err.message }
         }
+    }
+    let done_ns = std.sys.Clock.now()
+    let ok_elapsed_ns = if done_ns >= started_ns { done_ns - started_ns } else { 0 }
+    if ok_elapsed_ns >= overrun_ns {
+        runaway.record(program.source_hash)
     }
 
     if encoded.len() > protocol.genui.MAX_GENUI_OUTPUT_BYTES {
@@ -362,6 +382,14 @@ priv fn take_chars(s: str, limit: u64, max_chars: u64) -> str {
     s[0..pos].clone()
 }
 
+priv fn svg_cache_total_bytes(cache: Map<str, RenderedSvg>) -> u64 {
+    let total: u64 = 0
+    for bmp in cache.values_view() {
+        total += bmp.rgba.len()
+    }
+    total
+}
+
 priv fn collect_and_rasterize_svgs(
     node: protocol.genui.UiNode,
     mut cache: Map<str, RenderedSvg>,
@@ -389,11 +417,20 @@ priv fn collect_and_rasterize_svgs(
                                 e => .Err(e)
                             }
                             if rendered is .Ok(ok_bmp) {
-                                if cache.len() >= MAX_SVG_CACHE_ENTRIES && cache.keys_view().len() > 0 {
-                                    let oldest = cache.keys_view()[0].clone()
-                                    let _ = cache.shift_remove(oldest)
+                                let bmp_bytes = ok_bmp.rgba.len()
+                                if bmp_bytes <= MAX_SVG_CACHE_BYTES {
+                                    let total_bytes = svg_cache_total_bytes(cache)
+                                    while (cache.len() >= MAX_SVG_CACHE_ENTRIES
+                                        || total_bytes > MAX_SVG_CACHE_BYTES - bmp_bytes)
+                                        && cache.keys_view().len() > 0 {
+                                        let oldest = cache.keys_view()[0].clone()
+                                        if cache.shift_remove(oldest) is .Some(evicted) {
+                                            let ev_len = evicted.rgba.len()
+                                            total_bytes = if total_bytes >= ev_len { total_bytes - ev_len } else { 0 }
+                                        }
+                                    }
+                                    cache.insert(hash.clone(), ok_bmp.clone())
                                 }
-                                cache.insert(hash.clone(), ok_bmp.clone())
                             }
                             out.insert(move hash, move rendered)
                         }
@@ -669,8 +706,8 @@ function __formatDate(value, options, defaults) {
 
 function __defineMethod(proto, name, value) {
   const desc = Object.getOwnPropertyDescriptor(proto, name);
-  if (desc && !desc.configurable && desc.writable) {
-    __defineProperty(proto, name, { value });
+  if (desc && !desc.configurable) {
+    if (desc.writable) __defineProperty(proto, name, { value });
     return;
   }
   __defineProperty(proto, name, { value, writable: true, configurable: true, enumerable: false });
@@ -758,7 +795,9 @@ function __clickEvent() {
   return { type: "click", target, currentTarget: target, preventDefault() {}, stopPropagation() {} };
 }
 
-function __clone(value, seen) {
+function __clone(value, seen, depth) {
+  const d = depth || 0;
+  if (d > 128) throw new RangeError("structuredClone exceeded maximum nesting depth");
   if (value === null || typeof value !== "object") {
     if (typeof value === "function") throw new TypeError("structuredClone can't copy a function");
     return value;
@@ -769,22 +808,30 @@ function __clone(value, seen) {
   if (value instanceof Map) {
     const out = new Map();
     known.set(value, out);
-    for (const [k, v] of value) out.set(__clone(k, known), __clone(v, known));
+    for (const [k, v] of value) out.set(__clone(k, known, d + 1), __clone(v, known, d + 1));
     return out;
   }
   if (value instanceof Set) {
     const out = new Set();
     known.set(value, out);
-    for (const v of value) out.add(__clone(v, known));
+    for (const v of value) out.add(__clone(v, known, d + 1));
     return out;
   }
   const out = __isArray(value) ? [] : {};
   known.set(value, out);
-  for (const k of __keys(value)) out[k] = __clone(value[k], known);
+  for (const k of __keys(value)) {
+    __defineProperty(out, k, {
+      value: __clone(value[k], known, d + 1),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
   return out;
 }
 
 function __harden() {
+  const fnProto = __getProto(function(){});
   try { delete globalThis.eval; } catch (_) {}
   try { __defineProperty(globalThis, "eval", { value: undefined, writable: false, configurable: false }); } catch (_) {}
   try { __defineProperty(globalThis, "Function", { value: undefined, writable: false, configurable: false }); } catch (_) {}
@@ -810,6 +857,7 @@ function __harden() {
   } catch (_) {}
   for (const obj of [
     Object.prototype,
+    fnProto,
     Array.prototype,
     String.prototype,
     Number.prototype,
@@ -817,10 +865,14 @@ function __harden() {
     Boolean.prototype,
     RegExp.prototype,
     Date.prototype,
+    Map.prototype,
+    Set.prototype,
+    Promise.prototype,
+    Error.prototype,
     Math,
     JSON,
   ]) {
-    try { __freeze(obj); } catch (_) {}
+    if (obj) { try { __freeze(obj); } catch (_) {} }
   }
 }
 

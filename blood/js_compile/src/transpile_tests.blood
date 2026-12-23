@@ -82,7 +82,13 @@ test "enums compile with auto-increment, folding, reverse mappings, strings, com
             dyn: [Dyn.Base, Dyn.Plus],
         };
     """
-    let js = compile_code_mode_function(ts)?
+    let js = match (try compile_code_mode_function(ts)) {
+        .Ok(v) => v
+        .Err(CompileError { message }) => {
+            assert message == ""
+            ""
+        }
+    }
     assert !js.contains("declare enum")
     let res = unwrap_ok(eval_async_js_json("${js}\nreturn await __cowork_main({});"))
     assert res == r#"{"c":[0,5,6,7,"Green","light-blue"],"b":[1,2,3,7,-1,3],"d":["UP","UP-DOWN",true],"f":[10,11,"B"],"m":[1,2],"dyn":[40,42]}"#
@@ -128,7 +134,13 @@ test "parameter properties lower for base and derived classes and reject invalid
             np: new NotProp(true, 3).val,
         };
     """
-    let js = compile_code_mode_function(ts)?
+    let js = match (try compile_code_mode_function(ts)) {
+        .Ok(v) => v
+        .Err(CompileError { message }) => {
+            assert message == ""
+            ""
+        }
+    }
     let res = unwrap_ok(eval_async_js_json("${js}\nreturn await __cowork_main({});"))
     assert res == r#"{"base":[7,"hi",true],"sub":[9,"sub",true,42],"b1":[1,"t"],"b2":[2,"f"],"np":true}"#
 
@@ -186,7 +198,13 @@ test "namespaces lower runtime code, nesting, dotted names, merging, enums, and 
             legacy: Legacy.v,
         };
     """
-    let js = compile_code_mode_function(ts)?
+    let js = match (try compile_code_mode_function(ts)) {
+        .Ok(v) => v
+        .Err(CompileError { message }) => {
+            assert message == ""
+            ""
+        }
+    }
     assert !js.contains("TypeOnly")
     assert !js.contains("AmbientNs")
     let res = unwrap_ok(eval_async_js_json("${js}\nreturn await __cowork_main({});"))
@@ -439,4 +457,139 @@ test "strip_typescript and workflow compiler handle imports, missing exports, ex
             }
         }
     }
+}
+
+test "track B lexer, unicode escape, strip_typescript, syntax-check, and desugar regressions" {
+    // 1. U+2028 / U+2029 line terminators in //, #!, /* ... */, and regex rejection.
+    let ls = "\u{2028}"
+    let ps_sep = "\u{2029}"
+    let nbsp = "\u{00a0}"
+    let t_line = tokenize("// hi${ls}import('x')")
+    assert t_line.len() >= 2 && tok_is("// hi${ls}import('x')", t_line[0], "import") && t_line[0].had_newline
+    let t_hb = tokenize("#!/usr/bin/env node${ps_sep}const a = 1")
+    assert tok_is("#!/usr/bin/env node${ps_sep}const a = 1", t_hb[0], "const") && t_hb[0].had_newline
+    let t_blk = tokenize("a /* x${ls}y */ b")
+    assert t_blk.len() >= 3 && t_blk[1].had_newline
+    assert scan_regex("/a${ls}b/", 0) is .None
+    assert scan_regex("/a\\${ps_sep}b/", 0) is .None
+
+    // 2. Unicode Space_Separator breaks identifiers so security/syntax checks cannot be bypassed.
+    let ws_imp = compile_workflow_source("export const meta = { name: 'a', description: 'b', phases: ['c'] };\nexport default async function run() { return import${nbsp}('fs'); }")
+    assert ws_imp is WorkflowCompileResult.Err { .. }
+    assert compile_issues("export default async function run() { using${nbsp}x = 1; }").len() == 1
+    assert compile_issues("export default async function run() { return Proxy${nbsp}; }").len() == 1
+    assert compile_issues("export default async function run() { return Symbol${nbsp}('x'); }").len() == 1
+    assert compile_issues("export default async function run() { function f() { return new${nbsp}.target; } }").len() == 1
+    let ws_ideog = tokenize("import\u{3000}('x')")
+    assert tok_is("import\u{3000}('x')", ws_ideog[0], "import") && ws_ideog[1].kind == TK_LPAREN
+
+    // 3. Hex literal `0x1e-2` does not swallow `-2` as an exponent.
+    let hex_src = "0x1e-2"
+    let hex_toks = tokenize(hex_src)
+    assert hex_toks.len() == 4 && tok_text(hex_src, hex_toks[0]) == "0x1e" && tok_text(hex_src, hex_toks[1]) == "-" && tok_text(hex_src, hex_toks[2]) == "2"
+
+    // 4. Malformed `\u{...}` stops cleanly without swallowing to EOF or looping.
+    let bad_u1 = "foo\\u{xyz} bar"
+    let u1_toks = tokenize(bad_u1)
+    assert tok_text(bad_u1, u1_toks[0]) == "foo" && u1_toks.len() > 2
+    let bad_u2 = "\\u{unterminated"
+    let u2_toks = tokenize(bad_u2)
+    assert u2_toks[0].kind == TK_ERROR && u2_toks.len() > 2
+
+    // 5. strip_typescript on import/re-export-only modules (body_len == 0).
+    let imp_only = try { strip_typescript("import { a, type T } from 'mod';\ntype Only = number;\nexport { a };\n", "only.ts")? } catch { CompileIssues { .. } => { assert false; "" } }
+    assert imp_only.contains("import { a } from 'mod'") && imp_only.contains("export { a }") && !imp_only.contains("Only")
+
+    // 6. parse_hex_u32 overflow, leading zeros in \u{...}, surrogate pairing, and apply_edits UTF-8 error.
+    assert parse_hex_u32("10ffff", 0, 6) == .Some(0x10ffff)
+    assert parse_hex_u32("110000", 0, 6) is .None
+    assert parse_hex_u32("100000041", 0, 9) is .None
+    assert parse_hex_u32("0000000000005f", 0, 14) == .Some(0x5f)
+    assert unescape_js_unicode_escapes("\\u{0000005f}_cowork_ns") == "__cowork_ns"
+    assert unquote_js_string("\"\\uD83D\\uDE00\"") == "😀"
+    assert unquote_js_string("\"\\u{00d83d}\\u{de00}\"") == "😀"
+    let bad_utf8 = try { let _ = apply_edits("é", [Edit { start: 0, end: 1, text: "" }])?; false } catch { CompileError { .. } => true }
+    assert bad_utf8
+
+    // 7. unsupported_syntax_issues edge cases.
+    assert compile_issues("export default async function run() { const f = () => new.target; return f; }").len() == 1
+    assert compile_issues("export default async function run() { const f = () => class { static { } }; return f; }").len() == 1
+    assert compile_issues("export default async function run() { const f = () => class { #x = 1; }; return f; }").len() == 1
+    assert compile_issues("export default async function run() { const s = (Symbol.iterator); return (Symbol.iterator).toString(); }").len() == 0
+    assert compile_issues("export default async function run() { const x: any = null; return (Symbol.iterator)(); }").len() == 0
+    assert compile_issues("export default async function run() { return ((Symbol))(); }").len() == 1
+    assert compile_issues("export default async function run() { switch (1) { case 1: using y = {}; break; } }").len() == 1
+    assert compile_issues("export default async function run() { lbl: using x = {}; }").len() == 1
+    assert compile_issues("function f(Proxy: any) { return typeof Proxy; }\nexport default async function run() { return new Proxy({}, {}); }").len() == 1
+
+    // 8. desugar regressions: `{ class: 1 }`, `implements Foo<{ a: number }>`, multi-decl mutable ns export,
+    //    `obj.super()`, unbraced `if/else` multiline `super()`, `super()\n.foo`, ternary enum ref,
+    //    `obj.export` in ns, `;` in type-only ns, and recursion depth limit.
+    let ts = """
+        const obj = { class: 1 };
+        enum E { A = 0x1e-2 }
+        interface Foo<T> { get(): T; }
+        class C implements Foo<{ a: number }> {
+            constructor(public x: number) {}
+            get() { return { a: this.x }; }
+        }
+        class Base {
+            constructor(public a: number) {}
+            bump() { this.a += 1; return this.a; }
+        }
+        class Derived extends Base {
+            constructor(flag: boolean, public b: number) {
+                const helper = { super() { return 0; } };
+                helper.super();
+                if (flag)
+                    super(10);
+                else
+                    super(20);
+            }
+        }
+        class Chained extends Base {
+            constructor(public b: number) {
+                super(5)
+                    .bump();
+            }
+        }
+        function dynFlag() { return true; }
+        enum Tern { A = 3, B = 4, C = dynFlag() ? A : B, D = ({ A: 9 } as any).A }
+        namespace Multi {
+            export let a = 1, b = 2;
+            const o = { export: 7 };
+            export const oe = o.export;
+            export function setB(v: number) { b = v; }
+        }
+        namespace EmptySemi { ; type T = number;; }
+        Multi.setB(99);
+        return {
+            cls: obj.class,
+            e: E.A,
+            c: new C(42).get().a,
+            d1: [new Derived(true, 1).a, new Derived(true, 1).b],
+            d2: [new Derived(false, 2).a, new Derived(false, 2).b],
+            ch: [new Chained(7).b, new Chained(7).a],
+            tern: [Tern.C, Tern.D],
+            multi: [Multi.a, Multi.b, Multi.oe],
+        };
+    """
+    let js = match (try compile_code_mode_function(ts)) {
+        .Ok(v) => v
+        .Err(CompileError { message }) => {
+            assert message == ""
+            ""
+        }
+    }
+    assert !js.contains("EmptySemi")
+    let res = unwrap_ok(eval_async_js_json("${js}\nreturn await __cowork_main({});"))
+    assert res == r#"{"cls":1,"e":28,"c":42,"d1":[10,1],"d2":[20,2],"ch":[7,6],"tern":[3,9],"multi":[1,99,7]}"#
+
+    // Recursion depth limits in eval_pow and lower_namespace.
+    let deep_pow = "enum P { X = ".concat(std.text.repeat("2 ** ", 140)).concat("1 }")
+    let pow_err = try { let _ = desugar_ts(deep_pow)?; false } catch { CompileError { .. } => true }
+    assert pow_err
+    let deep_ns = std.text.repeat("namespace N { ", 140).concat("export const x = 1;").concat(std.text.repeat(" }", 140))
+    let ns_err = try { let _ = desugar_ts(deep_ns)?; false } catch { CompileError { .. } => true }
+    assert ns_err
 }

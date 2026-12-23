@@ -42,43 +42,36 @@ pub fn now_iso() -> str needs { std.sys.Clock } {
     iso_millis(std.sys.Clock.wall())
 }
 
-pub fn iso_millis(t: std.time.Timestamp) -> str {
-    let ms = t.ns.div_floor(1_000_000)
-    let secs = ms.div_floor(1000)
-    let frac = (ms - secs * 1000).to_u64()
-    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1_000_000_000 })
-    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
-    "${whole[0..whole.len() - 1]}.${pad}${frac}Z"
-}
+pub fn iso_millis(t: std.time.Timestamp) -> str { config_core.iso_millis(t) }
 
-fn is_rfc3339(s: str) -> bool {
-    let t = try std.time.parse_rfc3339(s)
-    t.is_ok()
-}
+fn is_rfc3339(s: str) -> bool { config_core.is_rfc3339(s) }
 
-/// The value without the space around it, or none if nothing is left. A pasted key or model id can end
-/// in a no-break space, which `str.trim` keeps.
-fn non_empty(s: str) -> Option<str> {
-    let start: Option<u64> = .None
-    let end: u64 = 0
-    let at: u64 = 0
-    for c in s.chars() {
-        let next = at + std.text.scalar_len(s.byte(at))
-        if !std.text.is_whitespace(c) {
-            if start is .None { start = .Some(at) }
-            end = next
-        }
-        at = next
-    }
-    start.map() { move from_byte => s[from_byte..end].clone() }
-}
+fn non_empty(s: str) -> Option<str> { config_core.non_empty(s) }
 
-/// `a`, or `b` if there is no `a`.
-fn either<T>(move a: Option<T>, move b: Option<T>) -> Option<T> { if a.is_some() { a } else { b } }
+fn either<T>(move a: Option<T>, move b: Option<T>) -> Option<T> { config_core.either(move a, move b) }
 
-fn one_of(s: str, words: [str]) -> bool {
-    for w in words {
-        if w == s { return true }
-    }
-    false
-}
+fn one_of(s: str, words: [str]) -> bool { config_core.one_of(s, words) }
+
+pub fn object_of(v: std.json.Value) -> Option<Map<str, std.json.Value>> { config_core.object_of(v) }
+
+pub fn object_value(m: Map<str, std.json.Value>) -> std.json.Value { config_core.object_value(m) }
+
+fn text_value(s: str) -> std.json.Value { config_core.text_value(s) }
+
+fn pretty(v: std.json.Value) -> str { config_core.pretty(v) }
+
+fn section(m: Map<str, std.json.Value>, key: str) -> Option<Map<str, std.json.Value>> { config_core.section(m, key) }
+
+fn text_at(m: Map<str, std.json.Value>, key: str) -> Option<str> { config_core.text_at(m, key) }
+
+pub fn bool_like(v: std.json.Value) -> Option<bool> { config_core.bool_like(v) }
+
+pub fn bool_like_text(raw: str) -> Option<bool> { config_core.bool_like_text(raw) }
+
+fn bool_like_at(m: Map<str, std.json.Value>, key: str) -> Option<bool> { config_core.bool_like_at(m, key) }
+
+pub fn supports_custom_models(p: protocol.ProviderId) -> bool { config_core.supports_custom_models(p) }
+
+pub fn supports_model_preferences(p: protocol.ProviderId) -> bool { config_core.supports_model_preferences(p) }
+
+pub fn supports_compaction(p: protocol.ProviderId) -> bool { config_core.supports_compaction(p) }

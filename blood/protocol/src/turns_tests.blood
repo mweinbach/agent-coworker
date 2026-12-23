@@ -71,3 +71,17 @@ test "an item keeps everything but its id" {
     let turns = log.turns()
     assert turns.len() == 1 && wire.encode<Vec<TurnItem>>(turns[0].items) == "[$tool]"
 }
+
+test "reasoning_delta does not split or overwrite a non-reasoning item" {
+    let log = TurnLog.new()
+    log.add(starts(message("m", "")))
+    log.add(says("m", "hi"))
+    log.add(thinks("m", "stray"))
+    log.add(says("m", "!"))
+    let turns = log.turns()
+    assert turns.len() == 1 && turns[0].items.len() == 1
+    assert turns[0].items[0] is TurnItem.AgentMessage { id: "m", text: "hi!", .. }
+
+    // Same-break collision (no intervening non-reasoning delta) also leaves the message intact.
+    assert after([starts(message("k", "keep")), thinks("k", "stray")]) == "k=keep"
+}

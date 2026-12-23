@@ -28,6 +28,29 @@ pub const ALL_PROVIDERS: [ProviderId; 16] = [
     .Nvidia, .Lmstudio, .Minimax, .OpencodeGo, .OpencodeZen, .CodexCli, .ClaudeSdk, .AntigravityAcp,
 ]
 
+/// Zero-based index of `p` in [[ALL_PROVIDERS]]. Exhaustive so adding a [[ProviderId]] fails to
+/// compile until `ALL_PROVIDERS` and its index are updated together.
+pub fn ProviderId.index(p: ProviderId) -> u64 {
+    match p {
+        .Google => 0,
+        .Openai => 1,
+        .Anthropic => 2,
+        .Bedrock => 3,
+        .Baseten => 4,
+        .Together => 5,
+        .Fireworks => 6,
+        .Firepass => 7,
+        .Nvidia => 8,
+        .Lmstudio => 9,
+        .Minimax => 10,
+        .OpencodeGo => 11,
+        .OpencodeZen => 12,
+        .CodexCli => 13,
+        .ClaudeSdk => 14,
+        .AntigravityAcp => 15,
+    }
+}
+
 /// The id as it is written in JSON and in `provider:model` references.
 pub fn ProviderId.text(p: ProviderId) -> str {
     match p {

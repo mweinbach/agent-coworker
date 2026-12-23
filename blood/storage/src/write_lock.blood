@@ -23,6 +23,7 @@ priv struct LockOwner {
 ///
 /// It isn't reentrant. Taking it twice in one process waits for the timeout.
 pub linear struct WriteLock {
+    priv locks: str,
     priv dir: str,
     priv owner_id: str,
 }
@@ -44,31 +45,51 @@ pub fn WriteLock.acquire(root_dir: str, operation: str, options: WriteLockOption
                     let _ = config.removed(dir)
                     fail e
                 }
-                return WriteLock { dir, owner_id }
+                return WriteLock { locks, dir, owner_id }
             }
-            .Err(e) => if !(e.kind is .Exists) && !(e.kind is .Denied) { fail e },
+            .Err(e) => if !(e.kind is .Exists) && !(std.os.target() is .Windows && e.kind is .Denied) { fail e },
         }
         if clear_abandoned(locks, dir, options) { continue }
         let waited = elapsed_ms(started)
         if waited >= options.acquire_timeout_ms {
             fail Error.LockTimeout { operation: operation.clone(), waited_ms: waited, details: blocking_owner(dir) }
         }
-        std.sys.Clock.sleep(std.time.millis(std.num.max(options.retry_ms, 1).to_i64()))
+        let remaining = options.acquire_timeout_ms - waited
+        let pause = std.num.min(std.num.clamp(options.retry_ms, 1, 60_000), std.num.max(remaining, 1))
+        std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
     }
 }
 
-/// Removes the lock if it's still this one. Moving it aside first means a new owner's directory
-/// can't be deleted by mistake.
-pub fn WriteLock.release(move lock: WriteLock) needs { std.sys.Fs } {
-    let WriteLock { dir, owner_id } = move lock
-    let .Some(owner) = read_owner(dir) else { return }
-    if owner.owner_id != .Some(owner_id.clone()) { return }
-    let _ = moved_away(dir, "${dir}.release.${owner_id}")
+/// Removes the lock if it's still this one, coordinating with `clear_abandoned` via the recovery
+/// lock so a concurrent eviction can't race with release.
+pub fn WriteLock.release(move lock: WriteLock) needs { std.sys.Clock, std.sys.Fs } {
+    let WriteLock { locks, dir, owner_id } = move lock
+    let recovery: Option<config.FileLock> = try config.FileLock.acquire(
+        config.join(locks, "session-db-write.recovery"),
+        config.join(locks, "files"),
+        config.FileLockOptions { timeout_ms: 5_000, retry_ms: 10 },
+    )
+    match move recovery {
+        .Some(held) => {
+            defer config.FileLock.release(move held)
+            if read_owner(dir) is .Some(owner) && owner.owner_id == .Some(owner_id.clone()) {
+                let _ = moved_away(dir, "${dir}.release.${owner_id}")
+            }
+        }
+        .None => {
+            if read_owner(dir) is .Some(owner) && owner.owner_id == .Some(owner_id.clone()) {
+                let _ = moved_away(dir, "${dir}.release.${owner_id}")
+            }
+        }
+    }
 }
 
 /// Whether a process with this id exists. One we may not signal still counts.
+/// On Windows, signal 0 is unsupported in Blood 0.0.19, so `process_alive` returns `true` for the
+/// current process and falls back to `false` only via [[is_abandoned]]'s `stale_ms` timeout.
 pub fn process_alive(pid: u64) -> bool needs { std.sys.Process } {
     if pid == 0 || pid > 2_147_483_647 { return false }
+    if std.os.target() is .Windows { return pid == std.sys.Process.pid().to_u64() }
     match (try std.sys.Process.kill(pid, 0)) {
         .Ok(_) => true,
         .Err(e) => e.code != std.os.ESRCH,
@@ -100,10 +121,24 @@ priv fn clear_abandoned(locks: str, dir: str, options: WriteLockOptions) -> bool
 }
 
 priv fn is_abandoned(dir: str, stale_ms: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
-    if read_owner(dir) is .Some(owner) { return !process_alive(owner.pid) }
-    match (try std.sys.Fs.stat(dir)) {
+    if read_owner(dir) is .Some(owner) {
+        if std.os.target() is .Windows && owner.pid != std.sys.Process.pid().to_u64() {
+            return mtime_stale(dir, stale_ms)
+        }
+        return !process_alive(owner.pid)
+    }
+    mtime_stale(dir, stale_ms)
+}
+
+priv fn mtime_stale(dir: str, stale_ms: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let max_ms = (std.i64.MAX / 1_000_000).to_u64()
+    let limit_ns = std.num.min(stale_ms, max_ms).to_i64() * 1_000_000
+    match (try std.sys.Fs.lstat(dir)) {
         .Err(_) => false,
-        .Ok(st) => std.sys.Clock.wall().ns - st.modified.ns >= stale_ms.to_i64() * 1_000_000,
+        .Ok(st) => {
+            let now = std.sys.Clock.wall().ns
+            now >= st.modified.ns && (now - st.modified.ns) >= limit_ns
+        }
     }
 }
 

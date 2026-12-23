@@ -114,7 +114,7 @@ pub fn TurnProjector.add(mut p: TurnProjector, event: StreamEvent) -> Vec<protoc
                 p.tools.try_remove(old)
             }
             let at = p.open_tool(key, name)
-            if initial_args is .Some(args) { p.tools[at].args = .Some(config.object_value(args)) }
+            if initial_args is .Some(args) { p.tools[at].args = .Some(config_core.object_value(args)) }
             p.show_tool(at, mut out)
         }
         .ToolCallDelta { key, name, delta } => {
@@ -130,8 +130,9 @@ pub fn TurnProjector.add(mut p: TurnProjector, event: StreamEvent) -> Vec<protoc
             let at = p.open_tool(key, name)
             if p.tools[at].is_done() { return out }
             if arguments is .Some(args) {
-                p.tools[at].args = .Some(config.object_value(args))
-                p.tools[at].read = p.tools[at].raw.len()
+                p.tools[at].args = .Some(config_core.object_value(args))
+                p.tools[at].raw = ""
+                p.tools[at].read = 0
             }
             if retry_of is .Some(_) { p.tools[at].retry_of = retry_of.clone() }
             if input_digest is .Some(_) { p.tools[at].input_digest = input_digest.clone() }
@@ -262,7 +263,11 @@ priv fn TurnProjector.add_text(mut p: TurnProjector, delta: str, mut out: Vec<pr
 priv fn TurnProjector.end_text(mut p: TurnProjector, text: Option<str>, annotations: Vec<Map<str, std.json.Value>>, mut out: Vec<protocol.Notice>) {
     let .Some(open) = std.mem.take(mut p.text) else { return }
     let all = text ?? open.text
-    if all.trim() == "" { return }
+    if std.text.trim_view(all).is_empty() {
+        if !open.shown { return }
+        p.completed(message_item(open.id, if !open.text.is_empty() { open.text } else { all }, annotations), mut out)
+        return
+    }
     if !open.shown { p.started(message_item(open.id, "", []), mut out) }
     p.completed(message_item(open.id, all, annotations), mut out)
 }
@@ -337,7 +342,7 @@ priv fn TurnProjector.open_tool(mut p: TurnProjector, key: str, name: str) -> u6
 /// Tells the app how a tool call is now.
 priv fn TurnProjector.show_tool(mut p: TurnProjector, at: u64, mut out: Vec<protocol.Notice>) {
     if p.tools[at].read != p.tools[at].raw.len() {
-        p.tools[at].args = .Some(config.object_value(partial_object(p.tools[at].raw)))
+        p.tools[at].args = .Some(config_core.object_value(partial_object(p.tools[at].raw)))
         p.tools[at].read = p.tools[at].raw.len()
     }
     let t = p.tools[at].clone()
@@ -357,10 +362,13 @@ priv fn TurnProjector.show_tool(mut p: TurnProjector, at: u64, mut out: Vec<prot
 
 /// Ends a tool call. The app hears that it started first, if it hasn't yet.
 priv fn TurnProjector.finish_tool(mut p: TurnProjector, at: u64, state: protocol.ToolCallState, result: std.json.Value, mut out: Vec<protocol.Notice>) {
+    if p.tools[at].is_done() { return }
     p.tools[at].state = state
     p.tools[at].result = .Some(result.clone())
     if !p.tools[at].shown { p.show_tool(at, mut out) }
     p.show_tool(at, mut out)
+    p.tools[at].raw = ""
+    p.tools[at].read = 0
 }
 
 /// Ends the tool calls that have no result with `error`. Without one, only shows what wasn't shown yet.

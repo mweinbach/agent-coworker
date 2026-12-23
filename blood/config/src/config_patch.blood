@@ -188,14 +188,17 @@ priv fn with_sections(
 
 /// The settings as they are once the patch applies, without reading the files again. They match what
 /// the next `load_config` returns, except for what `clear` lets through from the user's config.
-pub fn AgentConfig.with_patch(c: AgentConfig, patch: ConfigPatch, specs: ProviderSpecs) -> AgentConfig {
+pub fn AgentConfig.with_patch(c: AgentConfig, patch: ConfigPatch, specs: config_core.ProviderSpecs) -> AgentConfig {
     let s = patch.set.clone()
     let d = c.clone()
     let provider = s.provider ?? c.provider
     let routing = c.child_routing.clone()
     let options = c.provider_options.clone()
     let tools = c.tool_calling
-    if patch.clear.contains(.ToolCalling) { tools = ToolCalling {} }
+    if patch.clear.contains(.ToolCalling) {
+        tools = ToolCalling {}
+        options = without_tool_calling(options)
+    }
     if patch.clear.contains(.ProviderOptions) { options = without_sections(options) }
     let tool_patch = s.tool_calling ?? ToolCallingPatch {}
     let profile = s.user_profile ?? ProfilePatch {}

@@ -882,3 +882,22 @@ test "unstroked lines are skipped by static paint budget while stroked lines are
     }
     assert msg.contains("rendering work limit")
 }
+
+test "track B SVG regressions: filtered empty/text groups and trailing commas" {
+    let huge_def = "<defs><filter id='huge' filterUnits='userSpaceOnUse' x='0' y='0' width='4096' height='4096'><feGaussianBlur stdDeviation='4'/></filter></defs>"
+    let bads: Vec<str> = [
+        "<svg width='100' height='100'>${huge_def}<g filter='url(#huge)'><text>hi</text></g></svg>",
+        "<svg width='100' height='100'>${huge_def}<g filter='url(#huge)'/></svg>",
+        "<svg viewBox='0 0 10 10,'/>",
+        "<svg width='10' height='10'><polyline points='0,0 10,10,'/></svg>",
+        "<svg width='10' height='10'><defs><filter id='f'><feGaussianBlur stdDeviation='2,'/></filter></defs></svg>",
+        "<svg width='10' height='10'><path d='M 0 0 L 10 10,'/></svg>",
+    ]
+    let failures: Vec<str> = []
+    for i in 0..bads.len() {
+        if validate_err(bads[i]) is .None {
+            failures.push("expected rejection for case ${i}")
+        }
+    }
+    assert_no_failures(failures)
+}

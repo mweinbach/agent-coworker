@@ -23,7 +23,7 @@ pub fn Prices.load(env: std.sys.EnvMap) -> Prices {
 /// 4. the models.dev catalog, for providers that bill by the token
 /// 5. the built-in price for the longest beginning of its name
 pub fn Prices.of(
-    p: Prices, provider: protocol.ProviderId, model: str, specs: config.ProviderSpecs, catalog: config.ModelsDevSnapshot,
+    p: Prices, provider: protocol.ProviderId, model: str, specs: config_core.ProviderSpecs, catalog: config_core.ModelsDevSnapshot,
 ) -> Option<protocol.ModelPricing> {
     if provider is .OpencodeGo { return .None }
     let key = "${provider.text()}:${model}"
@@ -41,7 +41,7 @@ priv fn longest(prices: Map<str, protocol.ModelPricing>, key: str) -> Option<pro
     prices.get_cloned(best)
 }
 
-priv fn catalog_price(provider: protocol.ProviderId, model: str, specs: config.ProviderSpecs, catalog: config.ModelsDevSnapshot) -> Option<protocol.ModelPricing> {
+priv fn catalog_price(provider: protocol.ProviderId, model: str, specs: config_core.ProviderSpecs, catalog: config_core.ModelsDevSnapshot) -> Option<protocol.ModelPricing> {
     let spec = specs.of(provider)
     let .Some(source) = spec.models_dev else { return .None }
     if !source.list_models { return .None }
@@ -84,10 +84,13 @@ pub fn cost_at(price: protocol.ModelPricing, usage: protocol.TurnUsage) -> proto
 
 priv fn millions(tokens: u64) -> f64 { tokens.to_f64() / 1_000_000.0 }
 
-/// `$1.25`, or `$0.0042` for less than a cent.
+/// `$1.25`, `-$0.50`, or `$0.0042` for less than a cent. Non-finite values render as `$0.00`.
 pub fn format_cost(usd: f64) -> str {
-    let out = "$"
-    std.text.push_f64_ties_even(mut out, usd, if usd != 0.0 && usd < 0.01 { 4 } else { 2 })
+    if !std.f64.is_finite(usd) { return "$0.00" }
+    let neg = usd < 0.0
+    let mag = if neg { -usd } else { usd }
+    let out = if neg { "-$" } else { "$" }
+    std.text.push_f64_ties_even(mut out, mag, if mag != 0.0 && mag < 0.01 { 4 } else { 2 })
     out
 }
 

@@ -290,7 +290,7 @@ test "code_mode constants, tool_expression, string_parameter, limits validation,
     assert std.text.join(failures, "; ") == ""
 }
 
-test "code_mode enforces heap limit, timeout, compute slice, step limit, and pre-cancellation" {
+test "code_mode enforces heap limit, timeout, step limit, and pre-cancellation" {
     provide { CmEchoCatalog, CodeModeCallEventSink.Ignore, std.sys.Clock.Live } {
         let failures: Vec<str> = []
 
@@ -350,15 +350,7 @@ test "code_mode enforces heap limit, timeout, compute slice, step limit, and pre
         if !(to is .Err(VmError.TimedOut { timeout_ms: 80 })) { failures.push("expected TimedOut(80), got ${cm_err_msg(to)}") }
         if elapsed_ms >= 3_000 { failures.push("timeout took too long: ${elapsed_ms}ms") }
 
-        // Compute slice limit when timeout_ms > compute_limit_ms.
-        let sl = try execute_code_mode_with_compute_limit(
-            "while (true) {}",
-            CodeModeOptions { limits: CodeModeLimits { timeout_ms: 10_000 } },
-            60,
-        )
-        if !(sl is .Err(VmError.TimedOut { timeout_ms: 60 })) { failures.push("expected slice TimedOut(60), got ${cm_err_msg(sl)}") }
-
-        // Deterministic instruction step limit.
+        // Deterministic instruction step limit (`slice_ms` stays `.None` while host calls are sync).
         let st = try execute_code_mode("while (true) {}", CodeModeOptions { max_steps: .Some(5_000) })
         if !(st is .Err(VmError.StepLimitExceeded { max_steps: 5_000, .. })) { failures.push("expected StepLimitExceeded") }
 
@@ -832,6 +824,86 @@ test "code_mode emits lifecycle events, handles mid-run cancellation, and links 
             }
         })
         std.sync.Shared.release_mutex<CmCountState>(move cst)
+
+        assert std.text.join(failures, "; ") == ""
+    }
+}
+
+test "code_mode guards cyclic objects, single .then reads, UTF-8 output limit, and realm sealing" {
+    let has_pct_import = false
+    for name in STRIPPED_GLOBALS {
+        if name == "%import" { has_pct_import = true }
+    }
+    assert has_pct_import
+    let seal = realm_seal_js(RealmSealOptions { freeze_intrinsics: true, seed_random: true })
+    assert seal.contains("__cw_log") && seal.contains("__cw_rand") && seal.contains("delete globalThis[_k]")
+
+    provide { CmEchoCatalog, CodeModeCallEventSink.Ignore, std.sys.Clock.Live } {
+        let failures: Vec<str> = []
+        // Deep branching DAG (would blow up 2^60 without visited Set) finishes quickly.
+        let r_cyc = try execute_code_mode(
+            r#"
+            let x: any = { toJSON() { throw 1; } };
+            for (let i = 0; i < 60; i++) x = { a: x, b: x };
+            const res = await tools.call("echo", x);
+            return res.arguments === null ? "ok" : "bad";
+            "#,
+            CodeModeOptions { limits: CodeModeLimits { timeout_ms: 2_000 } },
+        )
+        match r_cyc {
+            .Ok(cyc) => if cyc.value.as_str() != .Some("ok") { failures.push("dag val=${cyc.value.encode()}") }
+            .Err(e) => failures.push("dag err=${e.message()}")
+        }
+
+        // Deep branching DAG containing a thenable also finishes quickly via `done` Map.
+        let r_cycp = try execute_code_mode(
+            r#"
+            let x: any = { p: Promise.resolve({ toJSON() { throw 1; } }) };
+            for (let i = 0; i < 60; i++) x = { a: x, b: x };
+            const res = await tools.call("echo", x);
+            return res.arguments === null ? "ok" : "bad";
+            "#,
+            CodeModeOptions { limits: CodeModeLimits { timeout_ms: 2_000 } },
+        )
+        match r_cycp {
+            .Ok(cyc_p) => if cyc_p.value.as_str() != .Some("ok") { failures.push("dag thenable val=${cyc_p.value.encode()}") }
+            .Err(e) => failures.push("dag thenable err=${e.message()}")
+        }
+
+        // `.then` getter is read only once per object.
+        let r_then = try execute_code_mode(
+            r#"
+            let reads = 0;
+            const box: any = {};
+            Object.defineProperty(box, "then", {
+              get() { reads += 1; return (resolve: (v: unknown) => void) => resolve({ v: 7 }); },
+            });
+            const res = await tools.call("echo", box);
+            return { reads, v: res.arguments.v };
+            "#,
+            CodeModeOptions.default(),
+        )
+        match r_then {
+            .Ok(then_once) => {
+                let reads_ok = match then_once.value.get_view("reads") {
+                    .Some(v) => v.as_f64() == .Some(1.0),
+                    .None => false,
+                }
+                let val_ok = match then_once.value.get_view("v") {
+                    .Some(v) => v.as_f64() == .Some(7.0),
+                    .None => false,
+                }
+                if !reads_ok || !val_ok { failures.push("then_once val=${then_once.value.encode()}") }
+            }
+            .Err(e) => failures.push("then_once err=${e.message()}")
+        }
+
+        // Multibyte UTF-8: "é".repeat(40) is 42 UTF-16 units with quotes (<= 64), but 82 UTF-8 bytes (> 64).
+        let mb = cm_err_msg(try execute_code_mode(
+            "return \"é\".repeat(40);",
+            CodeModeOptions { limits: CodeModeLimits { max_output_bytes: 64 } },
+        ))
+        if !mb.contains("code mode output exceeds maxOutputBytes") { failures.push("multibyte err: ${mb}") }
 
         assert std.text.join(failures, "; ") == ""
     }

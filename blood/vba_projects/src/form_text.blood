@@ -1,0 +1,112 @@
+/// The text next to a form that has its caption, its size, and how it opens.
+namespace vba_projects
+
+/// The stream with the text.
+priv const FRAME_TEXT: str = "\u{3}VBFrame"
+/// No frame has as much to say as this.
+priv const MAX_FRAME_TEXT: u64 = 1 << 20
+
+/// Takes over what the text says. What it does not say stays.
+fn read_frame_text(text: str, mut form: Form) {
+    let has_begun = false
+    for raw in lines_of(text) {
+        let line = space_free(raw)
+        if !has_begun {
+            // `Begin {C62A69F0-16DC-11CE-9E98-00AA00574A4F} UserForm1`
+            if !line.starts_with("Begin") { continue }
+            has_begun = true
+            let words = words_in(line)
+            if words.len() > 2 { form.name = words[2].clone() }
+            continue
+        }
+        if line == "End" { return }
+        let .Some((key, rest)) = split_at(line, "=") else { continue }
+        let value = space_free_start(rest)
+        let words = match split_at(value, "'") { .Some((before, _)) => space_free(before), .None => space_free(value) }
+        match std.text.ascii_lower_str(space_free(key)) {
+            "caption" => form.caption = quoted_text(value)
+            "tag" => form.tag = quoted_text(value)
+            "clientwidth" => form.width = std.f32.max(twips_or(words, form.width), 0.0)
+            "clientheight" => form.height = std.f32.max(twips_or(words, form.height), 0.0)
+            "clientleft" => form.left = twips_or(words, form.left)
+            "clienttop" => form.top = twips_or(words, form.top)
+            "showmodal" => form.is_modal = is_true_word(words)
+            "enabled" => form.is_enabled = form.is_enabled && is_true_word(words)
+            "righttoleft" => form.is_right_to_left = is_true_word(words)
+            "startupposition" => {
+                let number = std.num.parse_i64(words) catch {
+                    std.Malformed { .. } => continue
+                    std.Overflow { .. } => continue
+                }
+                form.start_up_position = StartUpPosition.of_number(number) ?? form.start_up_position
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_true_word(words: str) -> bool {
+    let small = std.text.ascii_lower_str(words)
+    small != "0" && small != "false"
+}
+
+/// Twentieths of a point as points, or the old value when it is no number.
+fn twips_or(words: str, old: f32) -> f32 {
+    let number = std.num.parse_f32(words) catch { std.Malformed { .. } => return old }
+    if number.is_finite() { (number / 20.0).clamp(-MAX_POINTS, MAX_POINTS) } else { old }
+}
+
+/// The text between quotes, where a quote inside is written twice.
+fn quoted_text(value: str) -> str {
+    let from: u64 = if value.starts_with("\"") { 1 } else { 0 }
+    let out = std.text.Builder.new()
+    let at = from
+    while at < value.len() {
+        if value.byte(at) != '"' {
+            at += 1
+            continue
+        }
+        out.push_str(value[from..at])
+        if at + 1 >= value.len() || value.byte(at + 1) != '"' { return out.finish() }
+        // One of the two quotes comes with the text after it.
+        from = at + 1
+        at += 2
+    }
+    out.push_str(value[from..])
+    out.finish()
+}
+
+/// The text for a form, with the values that are not as usual.
+fn frame_text_of(form: Form) -> str fails { Error } {
+    let out = "VERSION 5.00\r\nBegin {C62A69F0-16DC-11CE-9E98-00AA00574A4F} ${form.name} \r\n"
+    // A caption with more lines is in the area of the form too, and this text would end it at the first.
+    if !has_line_end(form.caption) { push_setting(mut out, "Caption", in_quotes(form.caption)) }
+    push_setting(mut out, "ClientHeight", "${twips_of(form.height)}")
+    push_setting(mut out, "ClientLeft", "${twips_of(form.left)}")
+    push_setting(mut out, "ClientTop", "${twips_of(form.top)}")
+    push_setting(mut out, "ClientWidth", "${twips_of(form.width)}")
+    if !form.is_enabled { push_setting(mut out, "Enabled", "0   'False") }
+    if form.is_right_to_left { push_setting(mut out, "RightToLeft", "-1  'True") }
+    if !form.is_modal { push_setting(mut out, "ShowModal", "0   'False") }
+    push_setting(mut out, "StartUpPosition", "${form.start_up_position.number()}")
+    if form.tag != "" {
+        if has_line_end(form.tag) { fail error("The tag of a form cannot have more than one line.") }
+        push_setting(mut out, "Tag", in_quotes(form.tag))
+    }
+    out.push("End\r\n")
+    out
+}
+
+fn has_line_end(text: str) -> bool { text.contains("\n") || text.contains("\r") }
+
+fn in_quotes(text: str) -> str { "\"${text.replace("\"", "\"\"")}\"" }
+
+fn twips_of(points: f32) -> i64 { (points * 20.0).round().to_f64().to_i32_sat().to_i64() }
+
+fn push_setting(mut out: str, key: str, value: str) {
+    out.push("   ")
+    std.text.push_pad_end(mut out, key, 16, std.text.Char(' '))
+    out.push("=   ")
+    out.push(value)
+    out.push("\r\n")
+}

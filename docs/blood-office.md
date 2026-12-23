@@ -22,7 +22,7 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `vba` | `sheets/vba/`: the language itself (lexer, parser, values, statements, functions, limits), without anything of Excel or forms | 1 |
 | `drawing_text` | `render/text.rs`, and glyphs in `drawing_raster` and `drawing_pdf` | 2 |
 | `drawing_pictures` | `render/metafile.rs`, `pict.rs`, `svg.rs`, and what `resvg` does | 2 |
-| `vba_projects` | `vba/` (the folder beside `sheets/`), and `code`, `project`, `designer`, `record_bytes` in `sheets/vba/` | 2 |
+| `vba_projects` | `vba/` (the folder beside `sheets/`), and `code`, `project`, `designer` in `sheets/vba/` | Done |
 | `sheet_files` | The rest of `sheets/*.rs`: reading and writing `.xlsx`, styles, CSV, notes, filters, looks, charts, slicers, and `sheets/vba/buttons.rs` | 2 |
 | `doc_files` | `docs/`: `wml`, `content`, `document`, `props`, `styles`, `numbering`, `theme`, `look`, `reading`, `shared`, `macros` | 2 |
 | `slide_files` | `slides/`: `deck`, `theme`, `themes`, `geometry`, `number`, `macros`, and what `text`, `table`, `paint`, `words`, `chart` and `draw` read from a file before they draw it | 2 |

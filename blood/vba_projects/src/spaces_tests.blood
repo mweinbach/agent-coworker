@@ -1,0 +1,19 @@
+namespace vba_projects
+
+test "spaces of all kinds go from both ends" {
+    assert space_free("\t \u{a0}a\u{a0}b\u{2003}\r\n") == "a\u{a0}b"
+    assert space_free("\u{a0}") == ""
+    assert space_free("") == ""
+    assert space_free_start("\u{a0} ä ") == "ä "
+    assert space_free_end(" ä\u{a0}") == " ä"
+    assert words_in(" a\u{a0}b  ß\t") == ["a", "b", "ß"]
+    assert words_in(" ") == []
+}
+
+test "a line keeps the end that is not one" {
+    assert lines_of("a\r\nb\r") == ["a", "b\r"]
+    assert lines_of("\r") == ["\r"]
+    assert lines_of("a\n\r") == ["a", "\r"]
+    assert lines_of("a\r\n") == ["a"]
+    assert lines_of("") == []
+}

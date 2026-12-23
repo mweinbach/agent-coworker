@@ -1,0 +1,45 @@
+/// Makes a project from its modules, for the tests of this package and of those that use it, and for the scenes of the app.
+namespace vba_projects
+
+/// The bytes of a project with these modules: name, kind and source text.
+///
+/// It is as small as a project can be. [[new_project]] makes one for a file of a person.
+pub fn sample_project(modules: [(str, ModuleKind, str)]) -> Vec<u8> fails { Error } { sample_storage(modules).write()? }
+
+/// The same with forms. The code of a form is the module of [[ModuleKind.Form]] with its name.
+pub fn sample_project_with_forms(modules: [(str, ModuleKind, str)], forms: Vec<Form>) -> Vec<u8> fails { Error } {
+    let storage = sample_storage(modules)
+    for form in forms { write_form(mut storage, form, .Windows1252)? }
+    storage.write()?
+}
+
+fn sample_storage(modules: [(str, ModuleKind, str)]) -> Storage {
+    let records: Vec<Record> = [
+        Record { id: CODE_PAGE, data: [0xe4, 4] },
+        Record { id: PROJECT_NAME, data: std.bytes.of_str("VBAProject") },
+        Record { id: VERSION, data: [1, 0, 0, 0, 1, 0] },
+    ]
+    let encoder = code_pages.Encoder.new(.Windows1252)
+    let storage = Storage.new()
+    let list: Vec<u8> = []
+    for (name, kind, source) in modules {
+        let word: Listed = match kind { .Standard => .Module, .Class => .Class, .Document => .Document, .Form => .Form }
+        let own = encoder.encode_lossy(name)
+        list.push_str("${word.word()}=")
+        list.push_bytes(own)
+        list.push_str("\r\n")
+        records.push(Record { id: MODULE_NAME, data: own.clone() })
+        records.push(Record { id: MODULE_STREAM, data: own })
+        records.push(Record { id: MODULE_OFFSET, data: [0, 0, 0, 0] })
+        records.push(Record { id: if kind == .Standard { IS_PLAIN } else { IS_CLASS } })
+        records.push(Record { id: MODULE_END })
+        // Code can use a form by its name without making one first.
+        let predeclared = if kind == .Form { "Attribute VB_PredeclaredId = True\r\n" } else { "" }
+        let text = "Attribute VB_Name = \"$name\"\r\n$predeclared${source.replace("\n", "\r\n")}"
+        storage.set("VBA/$name", pack(encoder.encode_lossy(text)))
+    }
+    records.push(Record { id: DIRECTORY_END })
+    storage.set("VBA/dir", pack(Directory { records, encoding: .Windows1252, encoder }.write()))
+    storage.set("PROJECT", list)
+    storage
+}

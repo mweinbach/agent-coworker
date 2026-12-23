@@ -1,0 +1,20 @@
+namespace vba_projects
+
+/// Why macros cannot be read or changed, in words for the person who opened the file.
+@derive(Eq)
+pub struct Error { pub message: str }
+
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) { out.push(e.message) }
+}
+
+/// The message for macros that make no sense.
+pub const DAMAGED: str = "The macros in this file are damaged and cannot be read."
+/// The message for macros that need more memory than any real ones.
+pub const TOO_LARGE: str = "The macros in this file are too large to read."
+
+fn error(message: str) -> Error { Error { message: message.clone() } }
+
+fn damaged() -> Error { error(DAMAGED) }
+
+fn too_large() -> Error { error(TOO_LARGE) }

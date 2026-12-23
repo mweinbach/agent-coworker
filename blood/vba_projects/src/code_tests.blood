@@ -1,0 +1,337 @@
+/// Changed code reads back as it was written, and everything around it stays.
+namespace vba_projects
+
+fn open_storage(move bytes: Vec<u8>) -> Storage fails { Error } {
+    let .Some(s) = Storage.open(bytes)? else { fail error("no project") }
+    s
+}
+
+fn stream_of(s: Storage, path: str) -> Vec<u8> {
+    match s.stream(path) { .Some(data) => copy_of(data[..]), .None => std.bytes.of_str("(none)") }
+}
+
+fn unpacked(s: Storage, path: str) -> Vec<u8> fails { Error } {
+    let left: u64 = 1 << 20
+    unpack(stream_of(s, path), mut left)?
+}
+
+/// Where the text starts in a sample of what Office leaves.
+priv const COMPILED: str = "\x01compiled!!"
+
+/// A project as Office leaves it: with compiled code before the text and beside it, a form, and lines that nobody here reads.
+fn office_project(protection: str) -> Vec<u8> fails { Error } {
+    let s = sample_storage([
+        ("ThisWorkbook", .Document, "Private Sub Workbook_Open()\nEnd Sub"),
+        ("Module1", .Standard, "Sub Hello()\nAttribute Hello.VB_ProcData.VB_Invoke_Func = \"q\\n14\"\nEnd Sub"),
+        ("UserForm1", .Form, "Sub Click()\nEnd Sub"),
+        ("Größe", .Class, "Public Name"),
+    ])
+    let dir = Directory.parse(unpacked(s, "VBA/dir")?)?
+    for i in 0..dir.records.len() { if dir.records[i].id == MODULE_OFFSET { dir.records[i].data = [11, 0, 0, 0] } }
+    s.set("VBA/dir", pack(dir.write()))
+    for entry in dir.modules() {
+        let data = std.bytes.of_str(COMPILED)
+        data.push_bytes(stream_of(s, "VBA/${entry.stream}"))
+        s.set("VBA/${entry.stream}", data)
+    }
+    s.set("VBA/_VBA_PROJECT", std.bytes.of_str("compiled for one version"))
+    s.set("VBA/__SRP_0", std.bytes.of_str("more"))
+    s.set("UserForm1x", std.bytes.of_str("not of the form"))
+    s.set("PROJECTlk", std.bytes.of_str("licenses"))
+    let list = std.bytes.of_str("ID=\"$SAMPLE_ID\"\r\n")
+    list.push_bytes(stream_of(s, "PROJECT"))
+    list.push_str("Name=\"VBAProject\"\r\n$protection\r\n[Workspace]\r\nThisWorkbook=1, 2, 3, 4, \r\nModule1=5, 6, 7, 8, Z\r\n")
+    s.set("PROJECT", list)
+    s.write()?
+}
+
+fn change_set(module: str, code: str) -> CodeChange { .Set { module: "$module", code: "$code" } }
+
+fn change_add(name: str, kind: ModuleKind, code: str) -> CodeChange { .Add { name: "$name", kind, code: "$code" } }
+
+fn change_rename(module: str, name: str) -> CodeChange { .Rename { module: "$module", name: "$name" } }
+
+fn change_remove(module: str) -> CodeChange { .Remove { module: "$module" } }
+
+fn modules_in(project: Vec<u8>) -> Vec<Module> fails { Error } {
+    let .Some(own) = parse_project(project.clone())? else { fail error("no project") }
+    own.modules
+}
+
+/// Changes code without a password, where something has to change.
+fn changed(project: Vec<u8>, changes: Vec<CodeChange>) -> Vec<u8> fails { Error } {
+    let .Some(made) = change_code(project.clone(), changes, .None)? else { fail error("nothing changed") }
+    made
+}
+
+test "a changed module is the only thing that changes" {
+    let old = office_project("")?
+    let code = "Sub Hello()\n    MsgBox \"Größe\"\nEnd Sub\n\nSub Two()\nEnd Sub"
+    let made = changed(old, [change_set("module1", code)])?
+    let before = modules_in(old)?
+    let after = modules_in(made)?
+    assert after[1].source == code
+    for at in [0u64, 2, 3] { assert before[at] == after[at] }
+    let old_parts = open_storage(old)?
+    let parts = open_storage(made)?
+    // The shortcut of the macro is still there, and the compiled code is not.
+    let own = std.text.from_windows_1252(unpacked(parts, "VBA/Module1")?)
+    assert own.contains("Sub Hello()\r\nAttribute Hello.VB_ProcData.VB_Invoke_Func = \"q\\n14\"\r\n    MsgBox")
+    assert stream_of(parts, "VBA/_VBA_PROJECT") == [0xcc, 0x61, 0xff, 0xff, 0, 0, 0]
+    assert !parts.has("VBA/__SRP_0")
+    for same in ["PROJECT", "PROJECTlk", "UserForm1x"] { assert stream_of(parts, same) == stream_of(old_parts, same) }
+    let names = stream_of(parts, "PROJECTwm")
+    assert std.bytes.starts_with(names, b"ThisWorkbook\0T\0h\0")
+    assert names[names.len() - 7..] == [0, 'e', 0, 0, 0, 0, 0]
+}
+
+test "the same code changes nothing" {
+    let old = office_project("")?
+    let same = [change_set(m.name, "${m.source}\n") for m in modules_in(old)?]
+    assert change_code(old.clone(), same, .None)? is .None
+    assert change_code(old, [change_rename("Module1", "Module1")], .None)? is .None
+}
+
+test "modules are added, renamed and removed" {
+    let made = changed(office_project("")?, [
+        change_add("Tools", .Standard, "Sub A()\nEnd Sub"),
+        change_add("dir", .Class, "Public X"),
+        change_rename("Größe", "Person"),
+        change_rename("module1", "MODULE1"),
+        change_remove("UserForm1"),
+        change_set("tools", "Sub B()\nEnd Sub"),
+    ])?
+    let all = modules_in(made)?
+    assert ["${m.name} ${m.kind.word()}" for m in all]
+        == ["ThisWorkbook document", "MODULE1 standard", "Person class", "Tools standard", "dir class"]
+    assert all[3].source == "Sub B()\nEnd Sub"
+    assert all[4].source == "Public X"
+    let s = open_storage(made)?
+    assert !s.has("VBA/UserForm1")
+    assert s.has("UserForm1x")
+    let list = std.text.from_utf8(stream_of(s, "PROJECT"))?
+    assert list.contains("Module=MODULE1\r\nClass=Person\r\nModule=Tools\r\nClass=dir\r\nName=")
+    assert list.contains("ThisWorkbook=1, 2, 3, 4, \r\nMODULE1=5, 6, 7, 8, Z\r\nTools=0,")
+    assert std.bytes.starts_with(unpacked(s, "VBA/Person")?, b"Attribute VB_Name = \"Person\"\r\n")
+}
+
+test "a form goes with its design, and nothing else does" {
+    let s = open_storage(office_project("")?)?
+    s.kept.insert("userform1", Kept { path: "UserForm1", is_storage: true })
+    s.set("UserForm1/f", [1])
+    let made = open_storage(changed(s.write()?, [change_remove("userform1")])?)?
+    assert !made.has("UserForm1")
+    assert !made.has("UserForm1/f")
+    assert made.has("UserForm1x")
+    // A form that has the name of the folder with all the code.
+    let bad = sample_project([("VBA", .Form, ""), ("Module1", .Standard, "")])?
+    assert modules_in(changed(bad, [change_remove("VBA")])?)?.len() == 1
+}
+
+fn refusal_of(project: Vec<u8>, change: CodeChange) -> str {
+    error_of(try { change_code(project.clone(), [change.clone()], .None)? })
+}
+
+test "what VBA does not allow is refused with a reason" {
+    let old = office_project("")?
+    let long = std.text.repeat("x", 1024)
+    let cases: Vec<(CodeChange, str)> = [
+        (change_add("1a", .Standard, ""), "Start with a letter"),
+        (change_add("a b", .Standard, ""), "Start with a letter"),
+        (change_add("", .Standard, ""), "Start with a letter"),
+        (change_add("../a", .Standard, ""), "Start with a letter"),
+        (change_add("Sub", .Standard, ""), "word of VBA"),
+        (change_add("MODULE1", .Standard, ""), "already in use"),
+        (change_add("vbaproject", .Standard, ""), "already in use"),
+        (change_add(std.text.repeat("a", 32), .Standard, ""), "31 characters"),
+        (change_add("表", .Standard, ""), "cannot store"),
+        (change_add("A", .Form, ""), "Only modules and classes"),
+        (change_rename("ThisWorkbook", "A"), "belongs to the workbook"),
+        (change_rename("UserForm1", "A"), "is a form"),
+        (change_rename("Module1", "größe"), "already in use"),
+        (change_remove("ThisWorkbook"), "cannot be deleted"),
+        (change_remove("Module9"), "no module named"),
+        (change_set("Module1", "Sub A()\n' 表\nEnd Sub"), "Line 2 has the character “表”, which the macros in this file cannot store. In VBA, ChrW(34920) gives it."),
+        (change_set("Module1", "' 😀"), "In VBA, ChrW(55357) & ChrW(56832) gives it."),
+        (change_set("Module1", "' \0"), "the character “\\0”"),
+        (change_set("Module1", "\n\n$long"), "Line 3 is too long"),
+        (change_set("Module1", std.text.repeat("\n", 70000)), "65534 lines"),
+        (.Replace { module: "Module1", find: "", replace: "" }, "0 times"),
+        (.Replace { module: "Module1", find: "Sub", replace: "" }, "2 times"),
+    ]
+    for (change, reason) in cases { assert refusal_of(old, change).contains(reason) }
+}
+
+test "a piece of a module is replaced" {
+    let old = office_project("")?
+    let made = changed(old, [.Replace { module: "Module1", find: "Hello()\r\nEnd", replace: "Hello()\r\n    Beep\r\nEnd" }])?
+    assert modules_in(made)?[1].source == "Sub Hello()\n    Beep\nEnd Sub"
+    assert std.text.from_utf8(unpacked(open_storage(made)?, "VBA/Module1")?)?.contains("VB_Invoke_Func")
+}
+
+test "a protected project stays closed without its password" {
+    let closed = office_project(protection_lines(SAMPLE_ID, Protection { state: 1, password: .Some("open me") }))?
+    let change = change_set("Module1", "Sub A()\nEnd Sub")
+    assert refusal_of(closed, change).contains("is protected with a password")
+    assert error_of(try { change_code(closed.clone(), [change.clone()], .Some("Open me"))? }).contains("is not the password")
+    let .Some(made) = change_code(closed, [change.clone()], .Some("open me"))? else { fail error("nothing changed") }
+    // It is still protected, with the same password.
+    assert refusal_of(made, change).contains("is protected with a password")
+    assert read_lock(made.clone())? is .Password(_)
+    assert change_code(made.clone(), [change.clone()], .Some("open me"))? is .None
+    assert modules_in(made)?[1].source == "Sub A()\nEnd Sub"
+    let sealed = office_project(protection_lines(SAMPLE_ID, Protection { is_shown: false }))?
+    assert error_of(try { change_code(sealed, [change], .Some(""))? }).contains("closed for everyone")
+}
+
+test "a new project has the modules of its workbook" {
+    let id = std.Uuid.parse("917ded54-440b-4fd1-a5c1-74acf261e600")?
+    let made = new_project([("ThisWorkbook", .Workbook), ("Sheet1", .Worksheet), ("Chart1", .Chart)], id)?
+    let list = std.text.from_utf8(stream_of(open_storage(made.clone())?, "PROJECT"))?
+    assert list.starts_with("ID=\"$SAMPLE_ID\"\r\nDocument=ThisWorkbook/&H00000000\r\n")
+    let all = modules_in(made)?
+    assert [m.name.clone() for m in all] == ["ThisWorkbook", "Sheet1", "Chart1"]
+    for m in all {
+        assert m.kind == .Document
+        assert m.source == ""
+        assert m.is_predeclared
+    }
+    let more = changed(made, [change_add("Module1", .Standard, "Sub Hello()\nEnd Sub")])?
+    assert modules_in(more)?.len() == 4
+    assert has_bytes(unpacked(open_storage(more)?, "VBA/dir")?, [0x0f, 0, 2, 0, 0, 0, 4, 0])
+    assert error_of(try { new_project([("A", .Workbook), ("a", .Chart)], id)? }).contains("already in use")
+}
+
+test "streams that modules share are changed once, or not at all" {
+    let s = sample_storage([("A", .Standard, "Sub A()\nEnd Sub"), ("B", .Standard, "")])
+    let dir = Directory.parse(unpacked(s, "VBA/dir")?)?
+    dir.rename(1, "B", "A")?
+    for i in 0..dir.records.len() { if dir.records[i].id == MODULE_OFFSET { dir.records[i].data = [11, 0, 0, 0] } }
+    let data = std.bytes.of_str(COMPILED)
+    data.push_bytes(stream_of(s, "VBA/A"))
+    s.set("VBA/A", data)
+    s.set("VBA/dir", pack(dir.write()))
+    let made = modules_in(changed(s.write()?, [change_add("C", .Standard, "")])?)?
+    assert made[0].source == "Sub A()\nEnd Sub"
+    assert made[1].source == "Sub A()\nEnd Sub"
+    // One of them says that the text starts elsewhere.
+    for i in 0..dir.records.len() { if dir.records[i].id == MODULE_OFFSET { dir.records[i].data[0] = (i % 7).to_u8() } }
+    s.set("VBA/dir", pack(dir.write()))
+    assert refusal_of(s.write()?, change_add("C", .Standard, "")) == DAMAGED
+}
+
+test "names that are doubled in a project" {
+    let s = sample_storage([("A", .Standard, "' first"), ("B", .Standard, "' second")])
+    let dir = Directory.parse(unpacked(s, "VBA/dir")?)?
+    dir.rename(1, "a", "B")?
+    s.set("VBA/dir", pack(dir.write()))
+    let made = modules_in(changed(s.write()?, [change_set("A", "' changed")])?)?
+    assert made[0].source == "' changed"
+    assert made[1].source == "' second"
+    let left = modules_in(changed(s.write()?, [change_remove("A")])?)?
+    assert [m.source.clone() for m in left] == ["' second"]
+}
+
+test "text of all modules together has a limit" {
+    let big = std.text.repeat("' ${std.text.repeat("x", 1000)}\n", 9000)
+    let one = sample_project([("A", .Standard, big.clone())])?
+    assert modules_in(one)?[0].source.len() > 9000000
+    assert error_of(try { parse_project(sample_project([("A", .Standard, big.clone()), ("B", .Standard, big)])?)? }) == TOO_LARGE
+}
+
+test "damaged projects are changed or refused and do no harm" {
+    let good = office_project(protection_lines(SAMPLE_ID, Protection {}))?
+    let dice = Dice { seed: 11 }
+    let changes: Vec<CodeChange> = [
+        change_set("Module1", "Sub A()\nEnd Sub"), change_add("Tools", .Class, "Public X"), change_rename("Größe", "Person"),
+        change_remove("UserForm1"),
+    ]
+    let done: u64 = 0
+    let failed: u64 = 0
+    for round in 0..1200u64 {
+        let bad = good.clone()
+        for _ in 0..round % 6 {
+            let at = dice.next() % bad.len()
+            bad[at] = (dice.next() & 0xff).to_u8()
+        }
+        // Damage inside the packed list of modules too.
+        if round % 3 == 0 {
+            let s = open_storage(good.clone())?
+            let dir = unpacked(s, "VBA/dir")?
+            for _ in 0..1 + round % 4 {
+                let at = dice.next() % dir.len()
+                dir[at] = (dice.next() & 0xff).to_u8()
+            }
+            s.set("VBA/dir", pack(dir))
+            bad = s.write()?
+        }
+        let result = try { change_code(bad, changes.slice(dice.next() % 4, 4), .None)? }
+        if result is .Err(_) { failed += 1 }
+        if result is .Ok(.Some(made)) {
+            assert parse_project(made)? is .Some(_)
+            done += 1
+        }
+    }
+    assert done > 100
+    assert failed > 100
+}
+
+test "projects that are cut anywhere do no harm" {
+    let whole = office_project("")?
+    let good: u64 = 0
+    for end in 0..whole.len() / 3 {
+        let result = try { change_code(copy_of(whole[..end * 3]), [change_set("Module1", "' x")], .None)? }
+        if result is .Ok(_) { good += 1 }
+    }
+    assert good < 200
+    // The lists inside are cut too.
+    let s = open_storage(whole)?
+    let dir = unpacked(s, "VBA/dir")?
+    for end in 0..dir.len() {
+        let cut = open_storage(s.write()?)?
+        cut.set("VBA/dir", pack(dir[..end]))
+        let _ = try { change_code(cut.write()?, [change_add("X", .Standard, "")], .None)? }
+    }
+}
+
+test "mistakes in changed modules are told" {
+    let .Some(project) = parse_project(office_project("")?)? else { fail error("no project") }
+    let changes: Vec<CodeChange> = [change_set("GRÖßE", ""), change_add(" module1 ", .Standard, ""), change_remove("ThisWorkbook")]
+    let found = find_mistakes(project, changes) { module, constants =>
+        if module.kind == .Class { .Some((3, "${module.source}$constants?")) } else { .None }
+    }
+    assert found == [Mistake { module: "Größe", line: 3, text: "Public Name?" }]
+}
+
+test "words of VBA are no names" {
+    assert is_keyword("double")
+    assert is_keyword("True")
+    for word in ["Date", "any", "Name", "", "sub then", "Su"] { assert !is_keyword(word) }
+    assert is_reserved("date")
+}
+
+test "changes tell what they did" {
+    assert change_set("A", "x").done() == "Changed the code of A."
+    assert change_add("A", .Class, "").done() == "Added the module A."
+    assert change_rename("A", "B").done() == "Renamed the module A to B."
+    assert change_remove("A").done() == "Deleted the module A."
+}
+
+test "changes are read from JSON" {
+    let all = read_changes(std.json.Value.parse("[{\"action\":\"set\",\"module\":\"A\",\"code\":\"x\"},{\"name\":\"B\",\"action\":\"add\"},{\"action\":\"add\",\"name\":\"C\",\"kind\":\"class\",\"code\":\"y\"},{\"action\":\"remove\",\"module\":\"D\"}]")?)?
+    assert all == [change_set("A", "x"), change_add("B", .Standard, ""), change_add("C", .Class, "y"), change_remove("D")]
+}
+
+test "changes in JSON that are not right tell why" {
+    for (json, reason) in [
+        ("[]", "invalid type: sequence, expected internally tagged"), ("{}", "missing field `action`"), ("{\"action\":1}", "invalid type: integer `1`, expected variant"),
+        ("{\"action\":\"run\"}", "unknown variant `run`"), ("{\"action\":\"set\",\"module\":\"A\"}", "missing field `code`"),
+        ("{\"action\":\"remove\",\"module\":\"A\",\"code\":\"\"}", "unknown field `code`"),
+        ("{\"action\":\"remove\",\"module\":\"A\",\"module\":\"B\"}", "duplicate field `module`"),
+        ("{\"action\":\"add\",\"name\":\"A\",\"kind\":\"sheet\"}", "unknown variant `sheet`"),
+        ("{\"action\":\"add\",\"name\":\"A\",\"kind\":null}", "invalid type: null, expected string or map"),
+    ] {
+        let value = std.json.Value.parse(json)?
+        assert error_of(try { read_change(value)? }).contains(reason)
+    }
+}

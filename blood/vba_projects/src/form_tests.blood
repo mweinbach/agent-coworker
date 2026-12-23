@@ -1,0 +1,600 @@
+/// Forms are written and read again, and read from the bytes that the format's description shows.
+namespace vba_projects
+
+fn entry_module() -> [(str, ModuleKind, str); 1] { [("Entry", .Form, "Sub A()\nEnd Sub")] }
+
+/// Writes a form and reads it again.
+fn round_trip(form: Form) -> Form fails { Error } {
+    let forms = read_forms(sample_project_with_forms(entry_module()[..], [form.clone()])?)?
+    assert forms.len() == 1
+    forms[0].clone()
+}
+
+fn form_with(move controls: Vec<Control>) -> Form { Form { name: "Entry", width: 270.0, height: 180.0, controls } }
+
+/// A place and a size that the file can hold exactly, and the usual fields filled in.
+fn filled(name: str, move kind: ControlKind) -> Control {
+    let control = Control.new(name, kind)
+    control.left = 18.0
+    control.top = 36.0
+    control.width = 180.0
+    control.height = 54.0
+    control.tag = "für später"
+    control.tab_index = 3
+    control.is_tab_stop = false
+    control.is_visible = false
+    control.is_enabled = false
+    control.control_tip = "Tipp: 地球"
+    control.look.back_color = .Rgb { red: 1, green: 2, blue: 3 }
+    control.look.mouse_pointer = 2
+    control
+}
+
+fn heavy_font() -> Font {
+    Font { name: "Segoe UI", size: 11.25, weight: 700, is_italic: true, is_underlined: true, is_struck: true, char_set: 0 }
+}
+
+fn with_text(move control: Control) -> Control {
+    control.look.fore_color = .Rgb { red: 250, green: 0, blue: 128 }
+    control.look.font = heavy_font()
+    control.text_align = .Right
+    control
+}
+
+fn filled_list() -> List {
+    List {
+        is_drop_down_list: false, match_required: true, recalls_selection: true, max_length: 12, list_style: .Option,
+        match_entry: .FirstLetter, column_count: -1, column_widths: [.Some(36.0), .None, .Some(0.0)], bound_column: 2,
+        text_column: 3, list_rows: 20, list_width: 270.0, column_heads: true, multi_select: .Extended,
+        show_drop_button: .Always, integral_height: false,
+    }
+}
+
+fn filled_choice() -> Choice { Choice { group_name: "Größe", is_triple_state: true, is_caption_left: true } }
+
+fn filled_tabs() -> TabLook {
+    TabLook {
+        selected: .Some(1), side: .Left, style: .Buttons, is_multi_row: true, tab_width: 54.0, tab_height: 18.0, shows_tips: false,
+    }
+}
+
+fn filled_surface() -> Surface {
+    Surface {
+        scroll_bars: .Vertical, keep_scroll_bars: .Horizontal, is_scroll_bar_left: true, scroll_width: 360.0, scroll_height: 720.0,
+        scroll_left: 18.0, scroll_top: 90.0, zoom: 150, is_tab_kept_inside: true,
+        picture_fit: PictureFit { align: .BottomRight, size_mode: .Zoom, is_tiled: true },
+    }
+}
+
+fn picture_with(start: [u8]) -> Option<Picture> {
+    let bytes = copy_of(start)
+    bytes.push_str(" and more")
+    .Some(Picture.new(bytes))
+}
+
+fn filled_page(name: str, move children: Vec<Control>) -> Control {
+    let control = filled(name, .Page(Page { surface: filled_surface(), transition_effect: 4, transition_period: 250 }))
+    control.caption = "Seite $name"
+    control.accelerator = .Some('S')
+    control.look.font = heavy_font()
+    control.look.picture = picture_with(b"BM")
+    control.children = children
+    control
+}
+
+fn filled_box(name: str, move kind: ControlKind, value: str) -> Control {
+    let control = with_text(filled(name, kind))
+    control.caption = "Ja"
+    control.value = "$value"
+    control.accelerator = .Some('J')
+    control.look.picture = picture_with(b"GIF89a")
+    control.picture_position = .Center
+    control
+}
+
+/// One control of each kind, with nothing left as it usually is.
+fn all_kinds() -> Vec<Control> {
+    let label = with_text(filled("Label1", .Label))
+    label.caption = "Straße & Ort"
+    label.accelerator = .Some(0xdf)
+    label.word_wrap = false
+    label.auto_size = true
+    label.look.is_opaque = false
+    label.look.has_border = true
+    label.look.border_color = .System(13)
+    label.look.special_effect = .Etched
+    label.look.picture = picture_with(b"\x89PNG")
+    label.picture_position = .RightBottom
+
+    let text = with_text(filled("TextBox1", .TextBox(TextBox {
+        is_multi_line: true, password_char: .Some('*'), max_length: 70000, scroll_bars: .Both, enter_makes_line: true,
+        recalls_selection: true, tab_types_tab: true, auto_tab: true, hide_selection: false, integral_height: false,
+    })))
+    text.value = "Zeile 1\r\nZeile 2 – 地球 🌍"
+    text.control_source = "Sheet1!A1"
+    text.is_locked = true
+    text.word_wrap = false
+    text.look.has_border = true
+    text.look.special_effect = .Flat
+    text.look.border_color = .Rgb { red: 9, green: 9, blue: 9 }
+
+    let combo = with_text(filled("ComboBox1", .ComboBox(filled_list())))
+    combo.value = "Two"
+    combo.row_source = "Sheet1!A1:C9"
+
+    let button = with_text(filled("CommandButton1", .CommandButton(CommandButton {
+        is_default: true, is_cancel: true, take_focus_on_click: false,
+    })))
+    button.caption = "OK"
+    button.accelerator = .Some('O')
+    button.is_locked = true
+    button.look.picture = picture_with(b"\xff\xd8")
+    button.picture_position = .LeftTop
+
+    let range = Range {
+        min: 100, max: -5, value: 50, small_change: 2, large_change: 10, orientation: .Horizontal, delay: 75, is_thumb_proportional: false,
+    }
+    let bar = filled("ScrollBar1", .ScrollBar(range))
+    bar.look.fore_color = .System(0)
+    range.large_change = 1
+    range.is_thumb_proportional = true
+
+    let image = filled("Image1", .Image(filled_surface().picture_fit))
+    image.auto_size = true
+    image.look.has_border = false
+    image.look.special_effect = .Bump
+    image.look.border_color = .System(1)
+    image.look.picture = picture_with(b"\xd7\xcd\xc6\x9a")
+
+    let tabs: Vec<Tab> = [
+        Tab { name: "Tab1", caption: "地球" }, Tab { name: "Tab2", control_tip: "Second", tag: "2" },
+        Tab { name: "Tab3", accelerator: .Some('3'), is_visible: false, is_enabled: false },
+    ]
+    let unknown = Control.new("Calendar1", .Unknown("{8E27C92B-1264-101C-8A2F-040224009C02}"))
+    unknown.left = 72.0
+    unknown.control_source = "A1"
+    let cells = with_text(filled("RefEdit1", .Unknown(REF_EDIT)))
+    cells.value = "Sheet1!$$A$$1"
+
+    [
+        label,
+        text,
+        combo,
+        filled("ComboBox2", .ComboBox(List { is_drop_down_list: true })),
+        filled("ListBox1", .ListBox(filled_list())),
+        filled_box("CheckBox1", .CheckBox(filled_choice()), "1"),
+        filled_box("OptionButton1", .OptionButton(filled_choice()), "0"),
+        filled_box("ToggleButton1", .ToggleButton(filled_choice()), ""),
+        button,
+        bar,
+        filled("SpinButton1", .SpinButton(range)),
+        image,
+        with_text(filled("TabStrip1", .TabStrip(TabStrip { tabs, look: filled_tabs() }))),
+        unknown,
+        cells,
+    ]
+}
+
+fn frame_around(name: str, move children: Vec<Control>) -> Control {
+    let control = filled(name, .Frame(filled_surface()))
+    control.caption = "Rahmen"
+    control.look.font = heavy_font()
+    control.look.fore_color = .System(9)
+    control.look.has_border = true
+    control.look.border_color = .System(10)
+    control.look.special_effect = .Raised
+    control.look.picture = picture_with(b"GIF87a")
+    control.children = children
+    control
+}
+
+fn multi_page(name: str, move pages: Vec<Control>) -> Control {
+    let tabs = filled_tabs()
+    tabs.selected = .Some(pages.len() - 1)
+    let control = filled(name, .MultiPage(MultiPage { tabs }))
+    control.look.font = heavy_font()
+    control.look.fore_color = .Rgb { red: 5, green: 6, blue: 7 }
+    control.children = pages
+    control
+}
+
+/// A form with each kind of control, on itself, in a frame, and on a page.
+fn full_form() -> Form {
+    let inner = multi_page("MultiPage2", [filled_page("Page4", all_kinds())])
+    let pages: Vec<Control> = [
+        filled_page("Page1", [frame_around("Frame2", all_kinds())]), filled_page("Page2", []), filled_page("Page3", [inner]),
+    ]
+    let form = form_with(all_kinds())
+    form.controls.push(frame_around("Frame1", [frame_around("Frame3", all_kinds())]))
+    form.controls.push(multi_page("MultiPage1", pages))
+    form.caption = "Eingabe \"Größe\""
+    form.tag = "It's 1 = 1"
+    form.width = 360.0
+    form.height = 270.0
+    form.left = -10.0
+    form.top = 12.5
+    form.start_up_position = .Manual
+    form.is_modal = false
+    form.is_enabled = false
+    form.is_right_to_left = true
+    form.look = frame_around("", []).look
+    form.surface = filled_surface()
+    form
+}
+
+test "each kind of control keeps all its properties" {
+    for control in all_kinds() {
+        let read = round_trip(form_with([control.clone()]))?
+        assert read.error is .None
+        assert read.controls == [control.clone()]
+    }
+}
+
+test "controls without settings have the usual ones" {
+    let kinds: Vec<ControlKind> = [
+        .Label, .TextBox(TextBox {}), .ComboBox(List {}), .ListBox(List {}), .CheckBox(Choice {}), .OptionButton(Choice {}),
+        .ToggleButton(Choice {}), .CommandButton(CommandButton {}), .ScrollBar(Range {}), .SpinButton(Range.spin_button()),
+        .Image(PictureFit {}), .TabStrip(TabStrip {}), .Frame(Surface {}), .MultiPage(MultiPage {}),
+    ]
+    let controls: Vec<Control> = []
+    for kind in kinds { controls.push(Control.new("A", kind.clone())) }
+    let form = form_with(controls)
+    assert round_trip(form)? == form
+}
+
+test "frames and pages keep what is inside" {
+    let form = full_form()
+    assert round_trip(form)? == form
+}
+
+test "forms stand next to the code" {
+    let bytes = sample_project_with_forms(entry_module()[..], [full_form()])?
+    let .Some(project) = parse_project(bytes.clone())? else { fail NotFound {} }
+    assert project.modules[0].kind == .Form
+    assert project.modules[0].is_predeclared
+    assert read_forms(bytes)? == [full_form()]
+    assert read_forms(sample_project([])?)?.is_empty()
+    assert error_of(try { read_forms(std.bytes.of_str("no project"))? }) == DAMAGED
+}
+
+test "a changed module leaves the forms as they are" {
+    let bytes = sample_project_with_forms([("Entry", .Form, "Sub A()\nEnd Sub"), ("Other", .Standard, "")], [full_form()])?
+    let changes: [CodeChange; 1] = [.Set { module: "Entry", code: "Sub B()\nEnd Sub" }]
+    let .Some(after) = change_code(bytes.clone(), changes[..], .None)? else { fail NotFound {} }
+    assert read_forms(after.clone())? == [full_form()]
+    let (old, new) = (open_storage(bytes)?, open_storage(after)?)
+    for path in ["Entry/f", "Entry/o", "Entry/i16/f", "Entry/i17/x", "Entry/\u{3}VBFrame"] {
+        assert stream_of(old, path) == stream_of(new, path)
+    }
+}
+
+test "colors have the numbers of VBA" {
+    let red: OleColor = .Rgb { red: 255, green: 0, blue: 0 }
+    assert OleColor.of_ole(0x000000ff) == .Some(red)
+    assert OleColor.of_ole(0x020000ff) == .Some(red)
+    assert OleColor.of_ole(0x8000000f) == .Some(BUTTON_FACE)
+    assert BUTTON_FACE.to_ole() == 0x8000000f
+    // A place in a palette that nobody has any more.
+    assert OleColor.of_ole(0x01000003) is .None
+    assert OleColor.of_ole(0x800000ff) is .None
+}
+
+/// A project with the streams of one form given as they are.
+fn project_with(streams: [(str, Vec<u8>)]) -> Vec<u8> fails { Error } {
+    let storage = sample_storage(entry_module()[..])
+    storage.add_storage("Entry")
+    for (path, bytes) in streams {
+        let parts = path.split("/")
+        let folder = "Entry"
+        for i in 0..parts.len() - 1 {
+            folder.push("/")
+            folder.push(parts[i])
+            storage.add_storage(folder)
+        }
+        storage.set("Entry/$path", bytes.clone())
+    }
+    storage.write()?
+}
+
+fn bytes_of(hex: str) -> Vec<u8> fails { std.Malformed } { std.text.from_hex(hex.replace(" ", "").replace("\n", ""))? }
+
+/// What the list of an area says about a control: its number, its kind, and its bytes in the "o" stream. A control without
+/// bytes has a storage.
+@derive(Copy)
+struct AreaEntry { id: u32, class: u16, size: u32 }
+
+/// An "f" stream with nothing but controls.
+fn plain_area(sites: [AreaEntry]) -> Vec<u8> fails { std.Malformed } {
+    let out = bytes_of("00 04 08 00 00 00 00 08 00 7D 00 00 00 00")?
+    let list: Vec<u8> = []
+    for _ in sites { list.push_bytes([0, 1]) }
+    while list.len() % 4 != 0 { list.push(0x9d) }
+    for s in sites {
+        list.push_bytes(bytes_of("00 00 14 00 B4 00 00 00")?)
+        list.push_u32_le(s.id)
+        list.push_u32_le(if s.size == 0 { 0x00040023 } else { 0x33 })
+        list.push_u32_le(s.size)
+        list.push_u16_le(s.class)
+        list.push_bytes([0, 0])
+    }
+    out.push_u32_le(sites.len.to_u32())
+    out.push_u32_le(list.len().to_u32())
+    out.push_bytes(list)
+    out
+}
+
+/// "Tahoma" with 8.25 points.
+priv const TAHOMA: str = "00 02 18 00 35 00 00 00 06 00 00 80 A5 00 00 00 00 02 00 00 54 61 68 6F 6D 61 00 00"
+
+fn only_control(streams: [(str, Vec<u8>)]) -> Control fails { Error } {
+    let forms = read_forms(project_with(streams)?)?
+    assert forms.len() == 1
+    if forms[0].error is .Some(message) { fail error(message) }
+    assert forms[0].controls.len() == 1
+    forms[0].controls[0].clone()
+}
+
+fn is_near(a: f32, b: f32) -> bool { a - b < 0.01 && b - a < 0.01 }
+
+/// The example of section 3.2 of [MS-OFORMS].
+test "the button of the specification is read" {
+    let own = bytes_of("00 02 24 00 68 04 00 00 0E 00 00 80 63 00 FF FF
+        43 6F 6D 6D 61 6E 64 42 75 74 74 6F 6E 31 00 00 5D 11 00 00 F6 04 00 00
+        04 52 E3 0B 91 8F CE 11 9D E3 00 AA 00 4B B8 51 6C 74 00 00 FE 02 00 00 00 00 02 00 01 00 20 20")?
+    while own.len() < 0x33e { own.push(0) }
+    own.push_bytes(bytes_of(TAHOMA)?)
+    let area = plain_area([AreaEntry { id: 1, class: 17, size: own.len().to_u32() }])?
+    let button = only_control([("f", area), ("o", own)])?
+    assert button.caption == "CommandButton1"
+    assert is_near(button.width, 126.0) && is_near(button.height, 36.0)
+    assert button.look.mouse_pointer == 99
+    // The picture in the example is for the pointer.
+    assert button.look.picture is .None
+    assert button.look.font.name == "Tahoma" && button.look.font.size == 8.25
+    assert button.kind == .CommandButton(CommandButton {})
+}
+
+/// The example of section 3.3: a multipage whose two pages have the numbers 3 and 4.
+test "the pages of the specification are read" {
+    let order = bytes_of("00 02 04 00 00 00 00 00
+        00 02 0C 00 06 00 00 00 01 00 00 00 0A 00 00 00
+        00 02 04 00 00 00 00 00
+        00 02 0C 00 06 00 00 00 02 00 00 00 02 00 00 00 03 00 00 00 04 00 00 00")?
+    let strip = bytes_of("00 02 24 00 30 00 08 00 14 00 00 00 00 00 00 00 00 00 00 00
+        05 00 00 80 46 69 72 73 74 00 00 00 03 00 00 80 45 6E 64 00")?
+    strip.push_bytes(bytes_of(TAHOMA)?)
+    // The pages are listed the other way around.
+    let inner = plain_area([
+        AreaEntry { id: 4, class: 7, size: 0 }, AreaEntry { id: 1, class: 18, size: strip.len().to_u32() },
+        AreaEntry { id: 3, class: 7, size: 0 },
+    ])?
+    let control = only_control([
+        ("f", plain_area([AreaEntry { id: 2, class: 57, size: 0 }])?), ("o", []), ("i02/f", inner), ("i02/o", strip), ("i02/x", order),
+        ("i02/i03/f", plain_area([])?), ("i02/i03/o", []), ("i02/i04/f", plain_area([])?), ("i02/i04/o", []),
+    ])?
+    assert control.children.len() == 2
+    let first = control.children[0].clone()
+    let last = control.children[1].clone()
+    assert first.caption == "First" && last.caption == "End"
+    assert first.kind == .Page(Page { transition_effect: 1, transition_period: 10 })
+    assert last.kind == .Page(Page {})
+}
+
+/// The example of section 3.4: a form with a box for a range, which is from the table of classes. The example names the top of
+/// the box first. This has the left side first, which is what the definition of a place says.
+test "the form of the specification is read" {
+    let area = bytes_of("00 04 24 00 08 0C 10 0C 01 00 00 00 FF FF 00 00 01 00 00 00 00 7D 00 00
+        F2 16 00 00 31 12 00 00 9C 13 01 00 CE 89 00 00
+        03 52 E3 0B 91 8F CE 11 9D E3 00 AA 00 4B B8 51
+        01 00 00 00 90 01 44 42 01 00 07 56 65 72 64 61 6E 61
+        01 00 00 00 38 00 4B 00 00 00 00 00 00 00
+        12 45 02 00 00 00 00 00 C0 00 00 00 00 00 00 46
+        12 1D D2 8B 42 EC CE 11 9E 0D 00 AA 00 60 02 F3
+        18 45 02 00 00 00 00 00 C0 00 00 00 00 00 00 46
+        01 00 00 00 2C 00 00 00 00 01 9D 9D
+        00 00 24 00 E5 01 00 00 08 00 00 80 01 00 00 00 38 00 00 00 00 00 00 80
+        52 65 66 45 64 69 74 31 9D 06 00 00 45 08 00 00")?
+    assert area.len() == 0xbc
+    let object = bytes_of("00 02 18 00 41 01 04 80 00 00 00 00 1B 48 80 2C 03 02 00 00 38 18 00 00 7B 02 00 00")?
+    object.push_bytes(bytes_of(TAHOMA)?)
+    // The text next to the form is from section 3.1.7 of [MS-OVBA].
+    let text = "VERSION 5.00\r\nBegin {C62A69F0-16DC-11CE-9E98-00AA00574A4F} UserForm1 \r\n   Caption         =   \"UserForm1\"\r\n   ClientHeight    =   3210\r\n   ClientLeft      =   45\r\n   ClientTop       =   345\r\n   ClientWidth     =   4710\r\n   StartUpPosition =   1  'CenterOwner\r\n   TypeInfoVer     =   1\r\nEnd\r\n"
+    let forms = read_forms(project_with([("f", area), ("o", object), (FRAME_TEXT, std.bytes.of_str(text))])?)?
+    let form = forms[0].clone()
+    assert form.error is .None
+    assert form.name == "UserForm1" && form.caption == "UserForm1"
+    assert form.width == 235.5 && form.height == 160.5
+    assert form.left == 2.25 && form.top == 17.25
+    assert form.start_up_position == .CenterOwner
+    assert form.is_modal && form.is_enabled
+    assert form.look.font.name == "Verdana" && form.look.font.size == 8.25
+    assert form.surface.scroll_width.round() == 2000.0
+    assert form.surface.scroll_height.round() == 1000.0
+    let control = form.controls[0].clone()
+    assert control.name == "RefEdit1"
+    assert control.kind == .Unknown(REF_EDIT)
+    assert control.left.round() == 48.0 && control.top.round() == 60.0
+    assert control.width.round() == 176.0 && control.height.round() == 18.0
+    assert control.tab_index == 0
+}
+
+/// The example of section 3.5.
+test "the tabs of the specification are read" {
+    let own = bytes_of("00 02 B0 00 31 80 FA 00")?
+    let numbers: [u32; 10] = [0, 0x18, 0x30, 0x18, 3, 0x0c, 3, 0x18, 0x1727, 0x0fb5]
+    for n in numbers { own.push_u32_le(n) }
+    for text in [
+        "Tab1", "Tab2", "Tab3", "Select Tab1", "Select Tab2", "Select Tab3", "Tab1", "Tab2", "Tab3", "", "", "", "1", "2", "3",
+    ] {
+        own.push_u32_le(if text == "" { 0 } else { text.len().to_u32() | ONE_BYTE })
+        own.push_str(text)
+        while own.len() % 4 != 0 { own.push(0xbd) }
+    }
+    assert own.len() == 0xb4
+    own.push_bytes(bytes_of(TAHOMA)?)
+    own.push_bytes(bytes_of("03 00 00 00 03 00 00 00 03 00 00 00")?)
+    assert own.len() == 0xdc
+    let control = only_control([("f", plain_area([AreaEntry { id: 1, class: 18, size: 0xdc }])?), ("o", own)])?
+    assert control.width.round() == 168.0 && control.height.round() == 114.0
+    let .TabStrip(strip) = control.kind else { fail NotFound {} }
+    let wanted: Vec<Tab> = []
+    for n in 1..4u32 {
+        wanted.push(Tab { name: "Tab$n", caption: "Tab$n", control_tip: "Select Tab$n", accelerator: .Some('0' + n) })
+    }
+    // The example has the names where the captions are too.
+    assert strip.tabs == wanted
+    assert strip.look.selected == .Some(0)
+}
+
+test "a damaged form leaves the others as they are" {
+    let second = form_with(all_kinds())
+    second.name = "Second"
+    second.caption = "Still here"
+    let storage = open_storage(sample_project_with_forms(entry_module()[..], [full_form(), second.clone()])?)?
+    storage.set("Entry/i16/f", [])
+    let forms = read_forms(storage.write()?)?
+    assert forms.len() == 2
+    assert forms[0].error == .Some(FORM_DAMAGED)
+    assert forms[0].caption == "Eingabe \"Größe\"" && forms[0].controls.is_empty()
+    assert forms[1] == second
+}
+
+fn frames_inside(depth: u64) -> Form {
+    let inner = Control.new("A", .Label)
+    for _ in 0..depth {
+        let frame = Control.new("F", .Frame(Surface {}))
+        frame.children = [inner]
+        inner = frame
+    }
+    form_with([inner])
+}
+
+fn labels(count: u64) -> Form {
+    let all: Vec<Control> = []
+    for _ in 0..count { all.push(Control.new("A", .Label)) }
+    form_with(all)
+}
+
+test "too many controls and too deep frames are refused" {
+    assert round_trip(labels(2000))?.controls.len() == 2000
+    assert (round_trip(labels(2001))?.error ?? "").contains("too many controls")
+    assert round_trip(frames_inside(16))? == frames_inside(16)
+    assert (round_trip(frames_inside(17))?.error ?? "").contains("too many frames")
+    let storage = sample_storage([])
+    assert error_of(try { write_form(mut storage, frames_inside(40), .Windows1252)? }).contains("too many frames")
+    // Nothing is left of a form that could not be saved.
+    assert !storage.has("Entry")
+}
+
+/// Many controls that all name the same storage would be read again and again.
+test "a storage that is used again counts each time" {
+    let forty: Vec<AreaEntry> = []
+    for _ in 0..40u64 { forty.push(AreaEntry { id: 1, class: 14, size: 0 }) }
+    let same = plain_area(forty)?
+    let form = read_forms(project_with([
+        ("f", same.clone()), ("o", []), ("i01/f", same.clone()), ("i01/o", []), ("i01/i01/f", same), ("i01/i01/o", []),
+        ("i01/i01/i01/f", plain_area([])?), ("i01/i01/i01/o", []),
+    ])?)?
+    assert (form[0].error ?? "").contains("too many controls")
+}
+
+test "tabs count for all controls together" {
+    // 16,000 tabs with empty names take 64 KB of the file each time.
+    let own = bytes_of("00 02 0C FA 20 00 00 00 00 FA 00 00")?
+    for _ in 0..16000u64 { own.push_u32_le(0) }
+    own.push_bytes([0, 0, 0, 0])
+    let sites: Vec<AreaEntry> = []
+    let objects: Vec<u8> = []
+    for i in 0..10u32 {
+        sites.push(AreaEntry { id: i + 1, class: 18, size: own.len().to_u32() })
+        objects.push_bytes(own)
+    }
+    let one = read_forms(project_with([("f", plain_area(sites[..1])?), ("o", own)])?)?
+    assert one[0].error is .None
+    let many = read_forms(project_with([("f", plain_area(sites)?), ("o", objects)])?)?
+    assert many[0].error == .Some(FORMS_TOO_LARGE)
+}
+
+fn refusal_of_form(form: Form) -> str { error_of(try { sample_project_with_forms([], [form.clone()])? }) }
+
+test "forms that cannot be saved are refused" {
+    for name in ["", "..", "a/b", "a b", "VBA"] {
+        let form = form_with([])
+        form.name = "$name"
+        assert refusal_of_form(form) != ""
+    }
+    let form = form_with([])
+    form.caption = "地球"
+    assert refusal_of_form(form).contains("“地”")
+    form.caption = "A\r\n   ClientWidth = 1"
+    assert round_trip(form)? == form
+    form.tag = "a\nb"
+    assert refusal_of_form(form).contains("one line")
+    let long = Control.new("A", .Label)
+    for _ in 0..70000u64 { long.caption.push("a") }
+    assert refusal_of_form(form_with([long])) == "A control has too much text."
+    assert refusal_of_form(form_with([Control.new("A", .Unknown("no class"))])).contains("class id")
+}
+
+test "names of fonts are in the encoding of the project" {
+    let form = form_with([])
+    form.look.font.name = "Größer als einunddreißig Zeichen lang"
+    let read = round_trip(form)?
+    assert read.look.font.name == "Größer als einunddreißig Zeiche"
+    assert form.look.font.name.starts_with(read.look.font.name)
+}
+
+test "damaged and cut projects with forms never trap" {
+    let good = sample_project_with_forms(entry_module()[..], [full_form()])?
+    let dice = Dice { seed: 7 }
+    for round in 0..600u64 {
+        let bad = good.clone()
+        for _ in 0..=round % 8 {
+            let at = dice.next() % bad.len()
+            bad[at] = (dice.next() & 0xff).to_u8()
+        }
+        if round % 5 == 0 { bad.truncate(dice.next() % good.len()) }
+        let _ = try { read_forms(bad)? }
+    }
+}
+
+/// Damage inside the streams gets further than damage to the file around them.
+test "damaged and cut streams of forms never trap" {
+    let good = open_storage(sample_project_with_forms(entry_module()[..], [full_form()])?)?
+    let dice = Dice { seed: 11 }
+    let paths = ["Entry/f", "Entry/o", "Entry/i16/f", "Entry/i17/f", "Entry/i17/o", "Entry/i17/x", "Entry/i17/i02/f", "Entry/\u{3}VBFrame"]
+    let damaged_count: u64 = 0
+    for round in 0..1500u64 {
+        let path = paths[dice.next() % paths.len()]
+        let old = stream_of(good, path)
+        let bytes = old.clone()
+        for _ in 0..=round % 4 {
+            let at = dice.next() % bytes.len()
+            // Large and small numbers find more than any others.
+            let likely: [u8; 6] = [0, 1, 0x7f, 0x80, 0xff, (dice.next() & 0xff).to_u8()]
+            bytes[at] = likely[dice.next() % 6]
+        }
+        if round % 5 == 0 { bytes.truncate(dice.next() % bytes.len()) }
+        good.set(path, bytes)
+        let form = Form { name: "Entry" }
+        let reader = FormReader { encoding: .Windows1252 }
+        let read = try { reader.form(good, "Entry", mut form)? }
+        if read is .Err(_) { damaged_count += 1 }
+        good.set(path, old)
+    }
+    assert damaged_count > 150 && damaged_count < 1500
+}
+
+test "each stream of a form can end anywhere" {
+    let good = open_storage(sample_project_with_forms(entry_module()[..], [full_form()])?)?
+    for path in ["Entry/f", "Entry/i17/o", "Entry/i17/x"] {
+        let old = stream_of(good, path)
+        for length in 0..old.len() {
+            good.set(path, old.slice(0, length))
+            let form = Form { name: "Entry" }
+            let reader = FormReader { encoding: .Windows1252 }
+            assert try { reader.form(good, "Entry", mut form)? } is .Err(_)
+        }
+        good.set(path, old)
+    }
+}

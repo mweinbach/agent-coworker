@@ -1,0 +1,293 @@
+/// The `dir` stream: the settings, references and modules of a project ([MS-OVBA] 2.3.4.2).
+namespace vba_projects
+
+/// More modules than this are refused.
+pub const MAX_MODULES: u64 = 2000
+
+priv const CODE_PAGE: u16 = 0x0003
+priv const PROJECT_NAME: u16 = 0x0004
+priv const VERSION: u16 = 0x0009
+priv const CONSTANTS: u16 = 0x000c
+priv const REFERENCE_REGISTERED: u16 = 0x000d
+priv const MODULE_COUNT: u16 = 0x000f
+priv const DIRECTORY_END: u16 = 0x0010
+priv const COOKIE: u16 = 0x0013
+priv const REFERENCE_NAME: u16 = 0x0016
+priv const MODULE_NAME: u16 = 0x0019
+priv const MODULE_STREAM: u16 = 0x001a
+priv const DESCRIPTION: u16 = 0x001c
+priv const HELP_CONTEXT: u16 = 0x001e
+priv const IS_PLAIN: u16 = 0x0021
+priv const IS_CLASS: u16 = 0x0022
+priv const MODULE_END: u16 = 0x002b
+priv const MODULE_COOKIE: u16 = 0x002c
+priv const MODULE_OFFSET: u16 = 0x0031
+priv const MODULE_STREAM_WIDE: u16 = 0x0032
+priv const MODULE_NAME_WIDE: u16 = 0x0047
+priv const DESCRIPTION_WIDE: u16 = 0x0048
+
+/// One entry of the stream. What isn't understood is kept.
+struct Record { id: u16, data: Vec<u8> = [] }
+
+/// What the directory says about a module.
+@derive(Eq, Show)
+pub struct Entry {
+    pub name: str,
+    pub stream: str,
+    /// Where the packed text starts in the module's stream. Before it is compiled code.
+    pub offset: u64 = 0,
+    /// Whether it is a class, a form, or belongs to a document, and not a plain module.
+    pub is_class: bool = false,
+}
+
+/// The directory of a project.
+pub struct Directory {
+    priv records: Vec<Record>,
+    priv encoding: code_pages.Encoding,
+    priv encoder: code_pages.Encoder,
+}
+
+/// Where the records of a module are, from its name to its end.
+@derive(Copy)
+struct Rows { from: u64, to: u64 }
+
+/// Reads an unpacked `dir` stream. Another kind of record is no mistake, but one that goes beyond the end is.
+pub fn Directory.parse(bytes: [u8]) -> Directory fails { Error } {
+    let records: Vec<Record> = []
+    let encoding: code_pages.Encoding = .Windows1252
+    let modules: u64 = 0
+    let at: u64 = 0
+    while bytes.len - at >= 6 {
+        let id = std.bytes.load_u16_le(bytes, at)
+        // The version says it has four bytes and has six.
+        let size = if id == VERSION { 6 } else { std.bytes.load_u32_le(bytes, at + 2).to_u64() }
+        at += 6
+        if bytes.len - at < size { fail damaged() }
+        if id == CODE_PAGE && size >= 2 { encoding = encoding_of(std.bytes.load_u16_le(bytes, at)) }
+        if id == MODULE_NAME { modules += 1 }
+        if modules > MAX_MODULES { fail too_many_modules() }
+        records.push(Record { id, data: copy_of(bytes[at..at + size]) })
+        at += size
+        if id == DIRECTORY_END { break }
+    }
+    Directory { records, encoding, encoder: code_pages.Encoder.new(encoding) }
+}
+
+fn too_many_modules() -> Error { error("The file has too many macro modules.") }
+
+/// The text of a project is in single or double bytes, whatever its number says.
+fn encoding_of(page: u16) -> code_pages.Encoding {
+    match code_pages.Encoding.of_page(page) {
+        .Some(encoding) => if encoding is .Utf16Le | .Utf16Be { .Windows1252 } else { encoding }
+        .None => .Windows1252
+    }
+}
+
+fn copy_of(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len)
+    out.push_bytes(bytes)
+    out
+}
+
+/// Text as UTF-16.
+fn wide(text: str) -> Vec<u8> { code_pages.encode_lossy(text, .Utf16Le) }
+
+fn cannot_store(lost: u32) -> Error {
+    error("The macros in this file cannot store the character “${std.text.from_scalar(lost)}” in a name.")
+}
+
+/// The encoding of the names and the code.
+pub fn Directory.encoding(d: Directory) -> code_pages.Encoding { d.encoding }
+
+fn Directory.decode(d: Directory, bytes: [u8]) -> str { code_pages.decode(bytes, d.encoding) }
+
+/// The text as the project stores it. Fails with the first character that it cannot store.
+fn Directory.encode(d: Directory, text: str) -> Vec<u8> fails { code_pages.Lost } { d.encoder.encode(text)? }
+
+fn Directory.encode_name(d: Directory, name: str) -> Vec<u8> fails { Error } {
+    d.encoder.encode(name) catch { code_pages.Lost { char } => fail cannot_store(char) }
+}
+
+/// The texts of one kind.
+fn Directory.texts(d: Directory, id: u16) -> Vec<str> { [d.decode(r.data) for r in d.records if r.id == id] }
+
+fn Directory.first_text(d: Directory, id: u16) -> str {
+    for r in d.records { if r.id == id { return d.decode(r.data) } }
+    ""
+}
+
+/// The name of the project.
+pub fn Directory.name(d: Directory) -> str { d.first_text(PROJECT_NAME) }
+
+/// The constants for the compiler, such as `Debug = 1 : Test = 0`.
+pub fn Directory.constants(d: Directory) -> str { d.first_text(CONSTANTS) }
+
+/// The names of the libraries and projects that this one uses.
+pub fn Directory.references(d: Directory) -> Vec<str> { d.texts(REFERENCE_NAME) }
+
+/// The modules in their order.
+pub fn Directory.modules(d: Directory) -> Vec<Entry> {
+    let all: Vec<Entry> = []
+    for r in d.records {
+        if r.id == MODULE_NAME {
+            let name = d.decode(r.data)
+            all.push(Entry { name: "$name", stream: name })
+        }
+        if all.is_empty() { continue }
+        let last = all.len() - 1
+        if r.id == MODULE_NAME_WIDE { all[last].name = code_pages.decode(r.data, .Utf16Le) }
+        if r.id == MODULE_STREAM { all[last].stream = d.decode(r.data) }
+        if r.id == MODULE_STREAM_WIDE { all[last].stream = code_pages.decode(r.data, .Utf16Le) }
+        if r.id == MODULE_OFFSET && r.data.len() >= 4 { all[last].offset = std.bytes.load_u32_le(r.data, 0).to_u64() }
+        if r.id == IS_CLASS { all[last].is_class = true }
+    }
+    all
+}
+
+fn Directory.rows(d: Directory, module: u64) -> Rows fails { Error } {
+    let from: Option<u64> = .None
+    let seen: u64 = 0
+    for i in 0..d.records.len() {
+        let id = d.records[i].id
+        if from is .Some(start) {
+            if id == MODULE_END { return Rows { from: start, to: i + 1 } }
+            // A module without an end would take the next one with it.
+            if id == MODULE_NAME { return Rows { from: start, to: i } }
+        } else if id == MODULE_NAME {
+            if seen == module { from = .Some(i) }
+            seen += 1
+        }
+    }
+    fail damaged()
+}
+
+/// Gives a module another name, and says in which stream its text is now.
+pub fn Directory.rename(mut d: Directory, module: u64, name: str, stream: str) fails { Error } {
+    let short = d.encode_name(name)?
+    let short_stream = d.encode_name(stream)?
+    let rows = d.rows(module)?
+    for i in rows.from..rows.to {
+        let id = d.records[i].id
+        if id == MODULE_NAME { d.records[i].data = short.clone() }
+        if id == MODULE_STREAM { d.records[i].data = short_stream.clone() }
+        if id == MODULE_NAME_WIDE { d.records[i].data = wide(name) }
+        if id == MODULE_STREAM_WIDE { d.records[i].data = wide(stream) }
+    }
+}
+
+/// Says that the streams of the modules have no compiled code before their text.
+pub fn Directory.forget_offsets(mut d: Directory) {
+    for i in 0..d.records.len() { if d.records[i].id == MODULE_OFFSET { d.records[i].data = [0, 0, 0, 0] } }
+}
+
+pub fn Directory.remove(mut d: Directory, module: u64) fails { Error } {
+    let rows = d.rows(module)?
+    let kept: Vec<Record> = Vec.with_capacity(d.records.len())
+    let old = std.mem.take(mut d.records)
+    let i: u64 = 0
+    for r in move old {
+        if i < rows.from || i >= rows.to { kept.push(r) }
+        i += 1
+    }
+    d.records = kept
+}
+
+/// Adds a module after the others. `stream` is where its text will be.
+pub fn Directory.add(mut d: Directory, name: str, stream: str, is_class: bool) fails { Error } {
+    let count: u64 = 0
+    for r in d.records { if r.id == MODULE_NAME { count += 1 } }
+    if count >= MAX_MODULES { fail too_many_modules() }
+    let made: Vec<Record> = [
+        Record { id: MODULE_NAME, data: d.encode_name(name)? },
+        Record { id: MODULE_NAME_WIDE, data: wide(name) },
+        Record { id: MODULE_STREAM, data: d.encode_name(stream)? },
+        Record { id: MODULE_STREAM_WIDE, data: wide(stream) },
+        Record { id: DESCRIPTION },
+        Record { id: DESCRIPTION_WIDE },
+        Record { id: MODULE_OFFSET, data: [0, 0, 0, 0] },
+        Record { id: HELP_CONTEXT, data: [0, 0, 0, 0] },
+        Record { id: MODULE_COOKIE, data: [0xff, 0xff] },
+        Record { id: if is_class { IS_CLASS } else { IS_PLAIN } },
+        Record { id: MODULE_END },
+    ]
+    // What comes after the end isn't read, so there is one end at most, and it is last.
+    let end: Option<Record> = .None
+    if d.records.len() > 0 && d.records[d.records.len() - 1].id == DIRECTORY_END { end = d.records.try_pop() }
+    for r in move made { d.records.push(r) }
+    if end is .Some(r) { d.records.push(r) }
+}
+
+/// The stream, still to be packed.
+pub fn Directory.write(d: Directory) -> Vec<u8> {
+    let count: u64 = 0
+    for r in d.records { if r.id == MODULE_NAME { count += 1 } }
+    let out: Vec<u8> = []
+    for r in d.records {
+        out.push_u16_le(r.id)
+        if r.id == MODULE_COUNT {
+            out.push_u32_le(2)
+            out.push_u16_le(count.to_u16())
+        } else if r.id == COOKIE || r.id == MODULE_COOKIE {
+            out.push_u32_le(2)
+            out.push_u16_le(0xffff)
+        } else {
+            out.push_u32_le(if r.id == VERSION { 4 } else { r.data.len().to_u32() })
+            out.push_bytes(r.data)
+        }
+    }
+    out
+}
+
+/// The stream `PROJECTwm`: the names of the modules once more, in the old and the new way to write text.
+pub fn Directory.write_names(d: Directory) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    for module in d.modules() {
+        out.push_bytes(d.encode_name(module.name)?)
+        out.push(0)
+        out.push_bytes(wide(module.name))
+        out.push_u16_le(0)
+    }
+    out.push_u16_le(0)
+    out
+}
+
+/// The start of a new project, with the references that Office gives every one.
+pub fn Directory.new() -> Directory {
+    let all: Vec<Record> = [
+        Record { id: 0x0001, data: [1, 0, 0, 0] },
+        Record { id: 0x0002, data: [9, 4, 0, 0] },
+        Record { id: 0x0014, data: [9, 4, 0, 0] },
+        Record { id: CODE_PAGE, data: [0xe4, 4] },
+        Record { id: PROJECT_NAME, data: std.bytes.of_str("VBAProject") },
+        Record { id: 0x0005 },
+        Record { id: 0x0040 },
+        Record { id: 0x0006 },
+        Record { id: 0x003d },
+        Record { id: 0x0007, data: [0, 0, 0, 0] },
+        Record { id: 0x0008, data: [0, 0, 0, 0] },
+        Record { id: VERSION, data: [1, 0, 0, 0, 1, 0] },
+        Record { id: CONSTANTS },
+        Record { id: 0x003c },
+    ]
+    for (name, library) in LIBRARIES {
+        all.push(Record { id: REFERENCE_NAME, data: std.bytes.of_str(name) })
+        all.push(Record { id: 0x003e, data: wide(name) })
+        let data: Vec<u8> = []
+        data.push_u32_le(library.len().to_u32())
+        data.push_str(library)
+        data.push_bytes([0, 0, 0, 0, 0, 0])
+        all.push(Record { id: REFERENCE_REGISTERED, data })
+    }
+    all.push(Record { id: MODULE_COUNT, data: [0, 0] })
+    all.push(Record { id: COOKIE, data: [0xff, 0xff] })
+    all.push(Record { id: DIRECTORY_END })
+    Directory { records: all, encoding: .Windows1252, encoder: code_pages.Encoder.new(.Windows1252) }
+}
+
+priv const LIBRARIES: [(str, str); 2] = [
+    ("stdole", r"*\G{00020430-0000-0000-C000-000000000046}#2.0#0#C:\Windows\System32\stdole2.tlb#OLE Automation"),
+    (
+        "Office",
+        r"*\G{2DF8D04C-5BFA-101B-BDE5-00AA0044DE52}#2.0#0#C:\Program Files\Common Files\Microsoft Shared\OFFICE16\MSO.DLL#Microsoft Office 16.0 Object Library",
+    ),
+]

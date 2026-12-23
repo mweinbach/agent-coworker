@@ -1,0 +1,380 @@
+/// Rust wrote the cases, see `crates/cowork-office/src/blood_interop/vba_projects.rs`.
+namespace vba_projects
+
+const INTEROP: str = "interop/vba_projects/"
+
+fn short_hash(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes))[..12].clone() }
+
+/// The value, or the error, as JSON.
+fn encoded_error(message: str) -> str { "{\"error\":${std.json.encode(message)}}" }
+
+fn encoded_texts(texts: Vec<str>) -> str { "[${std.text.join([std.json.encode(t) for t in texts], ",")}]" }
+
+fn encoded_or_null(text: Option<str>) -> str { match text { .Some(t) => std.json.encode(t), .None => "null" } }
+
+/// The same numbers as in the Rust test.
+fn noise(seed: u64, count: u64, letters: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let number = seed
+    for _ in 0..count {
+        number = (number * 1103515245 + 12345) & 0x7fffffff
+        out.push(((number >> 12) % letters).to_u8())
+    }
+    out
+}
+
+fn unpacked_outcome(bytes: [u8]) -> str {
+    let left: u64 = 100000
+    match try { unpack(bytes, mut left)? } {
+        .Ok(made) => "[${made.len()},\"${short_hash(made)}\"]"
+        .Err(e) => encoded_error(e.message)
+    }
+}
+
+/// Compares the outcomes for one place after the other with `[[count, outcome], …]`, and tells the first that differs.
+fn runs_differ(made: Vec<str>, wanted: std.json.Value) -> str fails { NotFound } {
+    let at: u64 = 0
+    for i in 0..wanted.len() {
+        let run = wanted.at(i)?
+        let outcome = run.at(1)?.encode()
+        for _ in 0..run.at(0)?.as_u64() ?? 0 {
+            if at >= made.len() { return "There are only ${made.len()}." }
+            if made[at] != outcome { return "$at: made ${made[at]}, wanted $outcome" }
+            at += 1
+        }
+    }
+    if at == made.len() { "" } else { "There are ${made.len()} instead of $at." }
+}
+
+test "containers are packed and unpacked as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}packs.json")?
+        let packs = all.get("packed")?
+        for i in 0..packs.len() {
+            let one = packs.at(i)?
+            let source = noise(one.at(0)?.as_u64() ?? 0, one.at(1)?.as_u64() ?? 0, one.at(2)?.as_u64() ?? 1)
+            let packed = pack(source)
+            assert packed.len() == (one.at(3)?.as_u64() ?? 0)
+            assert short_hash(packed) == (one.at(4)?.as_str() ?? "")
+        }
+        let source = noise(9, 4096, 256)
+        source.push_bytes(noise(10, 300, 3))
+        let long = pack(source)
+        let short: Vec<u8> = [1]
+        short.push_bytes(long[long.len() - 200..])
+        assert unpacked_outcome(short) == all.get("short")?.encode()
+        let whole = pack(noise(11, 500, 3))
+        let made: Vec<str> = []
+        for i in 0..whole.len() { for change in [0xffu8, 1, 0x80] {
+            whole[i] = whole[i] ^ change
+            made.push(unpacked_outcome(whole))
+            whole[i] = whole[i] ^ change
+        } }
+        assert runs_differ(made, all.get("damaged")?)? == ""
+        made.clear()
+        for end in 0..=long.len() { made.push(unpacked_outcome(long[..end])) }
+        assert runs_differ(made, all.get("cut")?)? == ""
+    }
+}
+
+fn hex8(n: u32) -> str {
+    let out = ""
+    std.text.push_hex_u64(mut out, n.to_u64(), 8)
+    out
+}
+
+fn bits_text(number: f32) -> str { hex8((number + 0.0).to_bits()) }
+
+fn format_word(format: PictureFormat) -> str {
+    match format { .Bmp => "Bmp", .Jpeg => "Jpeg", .Gif => "Gif", .Png => "Png", .Unknown => "Unknown" }
+}
+
+fn look_text(look: Look) -> str {
+    let picture = match look.picture { .Some(p) => "${format_word(p.format)}:${short_hash(p.bytes)}", .None => "-" }
+    let colors = "${hex8(look.back_color.to_ole())} ${hex8(look.fore_color.to_ole())} ${hex8(look.border_color.to_ole())}"
+    let rest = "${look.has_border} ${look.special_effect.number()} ${look.is_opaque} ${look.mouse_pointer}"
+    let font = "[${look.font.name}] ${bits_text(look.font.size)} ${look.font.weight} ${look.font.is_italic} ${look.font.is_underlined}"
+    "$colors $rest $picture $font ${look.font.is_struck} ${look.font.char_set}"
+}
+
+fn fit_text(fit: PictureFit) -> str { "${fit.align.number()} ${fit.size_mode.number()} ${fit.is_tiled}" }
+
+fn surface_text(s: Surface) -> str {
+    let bars = "${s.scroll_bars.number()} ${s.keep_scroll_bars.number()} ${s.is_scroll_bar_left}"
+    let size = "${bits_text(s.scroll_width)} ${bits_text(s.scroll_height)} ${bits_text(s.scroll_left)} ${bits_text(s.scroll_top)}"
+    "$bars $size ${s.zoom} ${s.is_tab_kept_inside} ${fit_text(s.picture_fit)}"
+}
+
+fn tabs_text(t: TabLook) -> str {
+    let selected = match t.selected { .Some(n) => "$n", .None => "-1" }
+    "$selected ${t.side.number()} ${t.style.number()} ${t.is_multi_row} ${bits_text(t.tab_width)} ${bits_text(t.tab_height)} ${t.shows_tips}"
+}
+
+fn list_text(l: List) -> str {
+    let widths = [match w { .Some(points) => bits_text(points), .None => "-" } for w in l.column_widths]
+    let first = "${l.is_drop_down_list} ${l.match_required} ${l.recalls_selection} ${l.max_length} ${l.list_style.number()} ${l.match_entry.number()}"
+    let columns = "${l.column_count} [${std.text.join(widths, " ")}] ${l.bound_column} ${l.text_column}"
+    let last = "${l.list_rows} ${bits_text(l.list_width)} ${l.column_heads} ${l.multi_select.number()} ${l.show_drop_button.number()}"
+    "$first $columns $last ${l.integral_height}"
+}
+
+fn letter_number(letter: Option<u32>) -> u32 { letter ?? 0 }
+
+fn kind_text(kind: ControlKind) -> str {
+    match kind {
+        .Label | .Unknown(_) => ""
+        .TextBox(t) => {
+            let first = "${t.is_multi_line} ${letter_number(t.password_char)} ${t.max_length} ${t.scroll_bars.number()} ${t.enter_makes_line}"
+            "$first ${t.recalls_selection} ${t.tab_types_tab} ${t.auto_tab} ${t.hide_selection} ${t.integral_height}"
+        }
+        .ComboBox(list) | .ListBox(list) => list_text(list)
+        .CheckBox(c) | .OptionButton(c) | .ToggleButton(c) => "[${c.group_name}] ${c.is_triple_state} ${c.is_caption_left}"
+        .CommandButton(b) => "${b.is_default} ${b.is_cancel} ${b.take_focus_on_click}"
+        .Frame(surface) => surface_text(surface)
+        .MultiPage(m) => "${tabs_text(m.tabs)} | ${surface_text(m.surface)}"
+        .Page(p) => "${p.transition_effect} ${p.transition_period} | ${surface_text(p.surface)}"
+        .TabStrip(strip) => {
+            let out = tabs_text(strip.look)
+            for t in strip.tabs {
+                out.push(" | [${t.name}] [${t.caption}] [${t.control_tip}] [${t.tag}] ${letter_number(t.accelerator)} ${t.is_visible} ${t.is_enabled}")
+            }
+            out
+        }
+        .ScrollBar(r) | .SpinButton(r) => {
+            let first = "${r.min} ${r.max} ${r.value} ${r.small_change} ${r.large_change}"
+            "$first ${r.orientation.number()} ${r.delay} ${r.is_thumb_proportional}"
+        }
+        .Image(fit) => fit_text(fit)
+    }
+}
+
+fn push_control_lines(c: Control, depth: u64, mut out: Vec<str>) {
+    let line = ""
+    for _ in 0..depth { line.push("  ") }
+    line.push("${c.kind.type_name()} [${c.name}] [${c.tag}] ${bits_text(c.left)} ${bits_text(c.top)} ${bits_text(c.width)} ${bits_text(c.height)}")
+    line.push(" ${c.tab_index} ${c.is_tab_stop} ${c.is_visible} ${c.is_enabled} ${c.is_locked}")
+    line.push(" [${c.control_tip}] [${c.control_source}] [${c.row_source}] / [${c.caption}] ${letter_number(c.accelerator)} [${c.value}]")
+    line.push(" ${c.text_align.number()} ${c.word_wrap} ${c.auto_size} ${c.picture_position.number()}")
+    line.push(" / ${look_text(c.look)} / ${kind_text(c.kind)}")
+    out.push(line)
+    for child in c.children { push_control_lines(child, depth + 1, mut out) }
+}
+
+/// All that is known of a form, as the Rust test writes it.
+fn form_lines(form: Form) -> Vec<str> {
+    if form.error is .Some(message) { return ["[${form.name}] [${form.caption}] $message"] }
+    let place = "${bits_text(form.width)} ${bits_text(form.height)} ${bits_text(form.left)} ${bits_text(form.top)}"
+    let marks = "${form.start_up_position.number()} ${form.is_modal} ${form.is_enabled} ${form.is_right_to_left}"
+    let out: Vec<str> = ["[${form.name}] [${form.caption}] [${form.tag}] $place $marks / ${look_text(form.look)} / ${surface_text(form.surface)}"]
+    for control in form.controls { push_control_lines(control, 1, mut out) }
+    out
+}
+
+fn all_form_lines(move project: Vec<u8>) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for form in read_forms(project)? { for line in form_lines(form) { out.push("$line") } }
+    out
+}
+
+/// All that is in a file: paths, class ids, state bits, and hashes.
+fn file_tree(move bytes: Vec<u8>) -> str {
+    let file = office_files.CompoundFile.open(bytes) catch { office_files.Error { message } => return encoded_error(message) }
+    let lines: Vec<str> = []
+    for e in file.walk("") {
+        let data = "storage"
+        if !e.is_storage {
+            let content = file.read(e.path) catch { office_files.Error { message } => return encoded_error(message) }
+            data = "${content.len()} ${short_hash(content)}"
+        }
+        lines.push("${e.path} ${class_text(e.clsid)} ${e.state_bits} $data")
+    }
+    lines.sort()
+    encoded_texts(lines)
+}
+
+/// A class id as Rust shows it.
+fn class_text(id: [u8; 16]) -> str {
+    let out = ""
+    for place in CLASS_ORDER {
+        std.text.push_hex_u64(mut out, id[place].to_u64(), 2)
+        if place == 0 || place == 4 || place == 6 || place == 9 { out.push("-") }
+    }
+    out
+}
+
+fn project_outcome(bytes: Vec<u8>) -> str {
+    let made = try {
+        let .Some(project) = parse_project(bytes.clone())? else { return "null" }
+        let lock = match read_lock(bytes.clone())? { .Open => "open", .Password(_) => "password", .Sealed => "sealed" }
+        let modules: Vec<str> = []
+        for m in project.modules {
+            let first = "[${std.json.encode(m.name)},${std.json.encode(m.kind.label())},${std.json.encode(m.source)},${m.is_predeclared}"
+            modules.push("$first,${encoded_or_null(m.default_member)},${encoded_or_null(m.enumerator)}]")
+        }
+        "[${std.json.encode(project.name)},${std.json.encode(project.constants)},\"$lock\",[${std.text.join(modules, ",")}]]"
+    }
+    match made { .Ok(text) => text, .Err(e) => encoded_error(e.message) }
+}
+
+test "projects are read as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}projects.json")?
+        let report = ""
+        for i in 0..all.len() {
+            let one = all.at(i)?
+            let name = one.at(0)?.as_str() ?? ""
+            let bytes = office_fixtures.bytes(name)?
+            let part = match try { extract_project(bytes.clone())? } {
+                .Ok(.Some(project)) => file_tree(project)
+                .Ok(.None) => "null"
+                .Err(e) => encoded_error(e.message)
+            }
+            let forms = match try { all_form_lines(bytes.clone())? } { .Ok(lines) => encoded_texts(lines), .Err(e) => encoded_error(e.message) }
+            // Rust looks into folders of any depth. Here a file with too many levels cannot be opened at all.
+            let is_found = has_project(bytes.clone()) || name.ends_with("deep.bin")
+            let made = "[${std.json.encode(name)},$is_found,${is_signed(bytes.clone())},$part,${project_outcome(bytes)},$forms]"
+            report.push(office_fixtures.difference(made, one.encode()))
+        }
+        assert report == ""
+    }
+}
+
+test "changed projects are the same as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}changes.json")?
+        let report = ""
+        for i in 0..all.len() {
+            let one = all.at(i)?
+            let bytes = office_fixtures.bytes("$INTEROP${one.at(0)?.as_str() ?? ""}.bin")?
+            let changes = read_changes(one.at(2)?)?
+            assert encoded_texts([c.done() for c in changes]) == one.at(3)?.encode()
+            let password = one.at(1)?.as_str()
+            let made = match try { change_code(bytes, changes, password)? } {
+                .Ok(.Some(project)) => "[${file_tree(project.clone())},${project_outcome(project)}]"
+                .Ok(.None) => "null"
+                .Err(e) => encoded_error(e.message)
+            }
+            let wanted = one.at(4)?.encode()
+            if made != wanted { report.push("${one.at(2)?.encode()[..80]}: ${office_fixtures.difference(made, wanted)}\n") }
+        }
+        assert report == ""
+    }
+}
+
+fn kind_word(kind: ModuleKind) -> str {
+    match kind { .Standard => "Standard", .Class => "Class", .Document => "Document", .Form => "Form" }
+}
+
+fn change_text(change: CodeChange) -> str {
+    match change {
+        .Set { module, code } => "Set { module: \"$module\", code: \"$code\" }"
+        .Replace { module, find, replace } => "Replace { module: \"$module\", find: \"$find\", replace: \"$replace\" }"
+        .Add { name, kind, code } => "Add { name: \"$name\", kind: ${kind_word(kind)}, code: \"$code\" }"
+        .Rename { module, name } => "Rename { module: \"$module\", name: \"$name\" }"
+        .Remove { module } => "Remove { module: \"$module\" }"
+    }
+}
+
+test "changes in JSON are read as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}change-json.json")?
+        for i in 0..all.len() {
+            let text = all.at(i)?.at(0)?.as_str() ?? ""
+            let wanted = all.at(i)?.at(1)?
+            // Rust says for some where in the text they are. Lists in the place of objects are only read there.
+            if text.starts_with("[") { continue }
+            let value = std.json.Value.parse(text)?
+            match try { read_change(value)? } {
+                .Ok(change) => assert change_text(change) == (wanted.as_str() ?? "")
+                .Err(e) => {
+                    let message = e.message
+                    let message_there = wanted.get("error")?.as_str() ?? ""
+                    assert message_there == message || message_there.starts_with("$message at line 1")
+                }
+            }
+        }
+    }
+}
+
+/// How a form is read from a project that one byte was changed in.
+fn forms_outcome(bytes: Vec<u8>) -> str {
+    match try { all_form_lines(bytes.clone())? } { .Ok(lines) => std.text.join(lines, "\n"), .Err(e) => e.message }
+}
+
+/// The places where a changed byte of a stream leads to something else than in Rust.
+fn damage_differs(
+    bytes: Vec<u8>, wanted: std.json.Value, is_packed: bool, read: Vec<u8> -> str,
+) -> str fails { NotFound, Error } {
+    let report = ""
+    let whole = open_storage(bytes.clone())?
+    for i in 0..wanted.len() {
+        let path = wanted.at(i)?.at(0)?.as_str() ?? ""
+        let hashes = (wanted.at(i)?.at(1)?.as_str() ?? "").split(" ")
+        let stored = stream_of(whole, path)
+        let source = if is_packed { unpacked(whole, path)? } else { stored.clone() }
+        assert hashes.len() == (source.len() + 3) / 4
+        for part in 0..hashes.len() {
+            let all = ""
+            for at in part * 4..std.num.min(part * 4 + 4, source.len()) { for change in [0xffu8, 1, 0x80] {
+                source[at] = source[at] ^ change
+                whole.set(path, if is_packed { pack(source) } else { source.clone() })
+                all.push(read(whole.write()?))
+                all.push("\n")
+                source[at] = source[at] ^ change
+            } }
+            if short_hash(all)[..6] != hashes[part] { report.push("$path ${part * 4}: ${all[..all.floor_char_boundary(300)]}\n") }
+        }
+        whole.set(path, stored)
+    }
+    report
+}
+
+test "damaged directories and lists are read as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}damaged.json")?
+        let office = office_fixtures.bytes("${INTEROP}office.bin")?
+        assert damage_differs(office, all.get("directory")?, true, project_outcome)? == ""
+        assert damage_differs(office, all.get("listing")?, false, project_outcome)? == ""
+    }
+}
+
+test "damaged forms are read as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}damaged.json")?
+        let forms = office_fixtures.bytes("${INTEROP}small-forms.bin")?
+        assert damage_differs(forms, all.get("forms")?, false, forms_outcome)? == ""
+    }
+}
+
+/// Rust opens the files in this folder, so what is written has to stay the same as they are. To replace one, write `made` to
+/// it here, and run the test in Rust again.
+fn check_made(name: str, made: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert made == office_fixtures.bytes("${INTEROP}made-by-blood/$name")?
+}
+
+test "forms that Rust wrote are written the same" {
+    provide { std.sys.Host } {
+        let bytes = office_fixtures.bytes("${INTEROP}forms.bin")?
+        let storage = open_storage(bytes.clone())?
+        let forms = read_forms(bytes.clone())?
+        assert forms.len() == 2
+        for form in forms {
+            storage.remove(form.name)
+            write_form(mut storage, form, .Windows1252)?
+        }
+        let made = storage.write()?
+        assert office_fixtures.difference(file_tree(made.clone()), office_fixtures.json("${INTEROP}forms-again.json")?.encode()) == ""
+        check_made("forms.bin", made)?
+    }
+}
+
+test "projects that Rust opens are still written the same" {
+    provide { std.sys.Host } {
+        let id = std.Uuid.parse("917ded54-440b-4fd1-a5c1-74acf261e600")?
+        check_made("new.bin", new_project([("ThisWorkbook", .Workbook), ("Größe", .Worksheet), ("Chart1", .Chart)], id)?)?
+        let office = office_fixtures.bytes("${INTEROP}office.bin")?
+        let changes = [change_add("Extra", .Standard, "Sub A()\n    MsgBox \"Größe\"\nEnd Sub"), change_set("Größe", "' new")]
+        let .Some(changed) = change_code(office, changes, .Some("Straße"))? else { fail NotFound {} }
+        check_made("changed.bin", changed)?
+    }
+}

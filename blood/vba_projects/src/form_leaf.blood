@@ -1,0 +1,373 @@
+/// Reads the controls that have no others inside.
+namespace vba_projects
+
+// The bits of the settings that many controls keep in one number.
+priv const BIT_ENABLED: u32 = 1 << 1
+priv const BIT_LOCKED: u32 = 1 << 2
+priv const BIT_OPAQUE: u32 = 1 << 3
+priv const BIT_COLUMN_HEADS: u32 = 1 << 10
+priv const BIT_INTEGRAL_HEIGHT: u32 = 1 << 11
+priv const BIT_MATCH_REQUIRED: u32 = 1 << 12
+priv const BIT_CAPTION_LEFT: u32 = 1 << 13
+priv const BIT_EDITABLE: u32 = 1 << 14
+priv const BIT_ENTER_MAKES_LINE: u32 = 1 << 20
+priv const BIT_RECALLS_SELECTION: u32 = 1 << 21
+priv const BIT_TAB_TYPES_TAB: u32 = 1 << 22
+priv const BIT_WORD_WRAP: u32 = 1 << 23
+priv const BIT_AUTO_SIZE: u32 = 1 << 28
+priv const BIT_HIDE_SELECTION: u32 = 1 << 29
+priv const BIT_AUTO_TAB: u32 = 1 << 30
+priv const BIT_MULTI_LINE: u32 = 1 << 31
+
+/// How the pictures next to a caption are saved, by the number of the [[PicturePosition]].
+priv const PICTURE_POSITIONS: [u32; 13] = [
+    0x20000, 0x50003, 0x80006, 0x00002, 0x30005, 0x60008, 0x60000, 0x70001, 0x80002, 0x00006, 0x10007, 0x20008, 0x40004,
+]
+
+/// The settings that a control of the same kind has when its file says nothing.
+fn usual_settings(kind: ControlKind) -> u32 {
+    if kind is .Label { 0x0080001b } else if kind.is_text() { 0x2c80081b } else { 0x1b }
+}
+
+/// Fills in a control from its part of the "o" stream. The kind of the control is known, except that `is_any_text` leaves it to
+/// the bytes which of the text controls it is. `texts_left` is how many tabs may still come.
+fn read_leaf(mut control: Control, bytes: [u8], is_any_text: bool, mut texts_left: u64) fails { Error } {
+    let what: LeafKind = match control.kind {
+        .Label => .Label
+        .CommandButton(_) => .Button
+        .Image(_) => .Image
+        .ScrollBar(_) => .ScrollBar
+        .SpinButton(_) => .SpinButton
+        .TabStrip(_) => .Tabs
+        _ => .Text
+    }
+    match what {
+        .Label => read_label(mut control, bytes)?
+        .Button => read_button(mut control, bytes)?
+        .Image => read_image(mut control, bytes)?
+        .ScrollBar => read_scroll_bar(mut control, bytes)?
+        .SpinButton => read_spin_button(mut control, bytes)?
+        .Tabs => read_tabs(mut control, bytes, mut texts_left)?
+        .Text => read_text_control(mut control, bytes, is_any_text)?
+    }
+}
+
+@derive(Copy, Eq)
+enum LeafKind { Label, Button, Image, ScrollBar, SpinButton, Tabs, Text }
+
+/// The settings that all of these controls have.
+fn set_settings(mut control: Control, number: Option<u32>) {
+    let .Some(bits) = number else { return }
+    control.is_enabled = bits & BIT_ENABLED != 0
+    control.is_locked = bits & BIT_LOCKED != 0
+    control.look.is_opaque = bits & BIT_OPAQUE != 0
+    control.word_wrap = bits & BIT_WORD_WRAP != 0
+    control.auto_size = bits & BIT_AUTO_SIZE != 0
+}
+
+fn set_size(mut control: Control, found: Option<Pair>) {
+    if found is .Some(size) {
+        control.width = size_of(size.x)
+        control.height = size_of(size.y)
+    }
+}
+
+fn set_font(mut control: Control, bytes: [u8], mut at: u64) fails { Error } {
+    let found = read_text_font(bytes, mut at)?
+    control.text_align = found.align
+    control.look.font = found.font
+}
+
+fn set_position(mut control: Control, number: Option<u32>) {
+    for place in 0..PICTURE_POSITIONS.len() {
+        if number == .Some(PICTURE_POSITIONS[place]) {
+            control.picture_position = PicturePosition.of_number(place.to_i64()) ?? control.picture_position
+        }
+    }
+}
+
+/// The picture of the control, and an icon for the pointer that nobody shows.
+fn set_picture(mut control: Control, bytes: [u8], mut at: u64, block: Block, own: u64, icon: u64) fails { Error } {
+    if block.has(own) { control.look.picture = read_picture(bytes, mut at)? }
+    if block.has(icon) { let _ = read_picture(bytes, mut at)? }
+}
+
+fn read_button(mut control: Control, bytes: [u8]) fails { Error } {
+    let at: u64 = 0
+    let block = Block.open(bytes, mut at, CONTROL_BLOCK, 4)?
+    control.look.fore_color = color_or(block.long(bytes, 0)?, control.look.fore_color)
+    control.look.back_color = color_or(block.long(bytes, 1)?, control.look.back_color)
+    set_settings(mut control, block.long(bytes, 2)?)
+    let caption = block.long(bytes, 3)?
+    set_position(mut control, block.long(bytes, 4)?)
+    control.look.mouse_pointer = (block.byte(bytes, 6)? ?? 0).to_u8()
+    let _ = block.short(bytes, 7)?
+    control.accelerator = letter_of(block.short(bytes, 8)?)
+    if control.kind is .CommandButton(old) {
+        // The bit alone says that it is not as usual.
+        control.kind = .CommandButton(CommandButton {
+            is_default: old.is_default, is_cancel: old.is_cancel, take_focus_on_click: !block.has(9),
+        })
+    }
+    let _ = block.short(bytes, 10)?
+    control.caption = block.text(bytes, caption)?
+    set_size(mut control, block.pair(bytes, 5)?)
+    set_picture(mut control, bytes, mut at, block, 7, 10)?
+    set_font(mut control, bytes, mut at)?
+}
+
+fn read_label(mut control: Control, bytes: [u8]) fails { Error } {
+    let at: u64 = 0
+    let block = Block.open(bytes, mut at, CONTROL_BLOCK, 4)?
+    control.look.fore_color = color_or(block.long(bytes, 0)?, control.look.fore_color)
+    control.look.back_color = color_or(block.long(bytes, 1)?, control.look.back_color)
+    set_settings(mut control, block.long(bytes, 2)?)
+    let caption = block.long(bytes, 3)?
+    set_position(mut control, block.long(bytes, 4)?)
+    control.look.mouse_pointer = (block.byte(bytes, 6)? ?? 0).to_u8()
+    control.look.border_color = color_or(block.long(bytes, 7)?, control.look.border_color)
+    if block.short(bytes, 8)? is .Some(border) { control.look.has_border = border != 0 }
+    control.look.special_effect = SpecialEffect.of_number(code_of(block.short(bytes, 9)?)) ?? control.look.special_effect
+    let _ = block.short(bytes, 10)?
+    control.accelerator = letter_of(block.short(bytes, 11)?)
+    let _ = block.short(bytes, 12)?
+    control.caption = block.text(bytes, caption)?
+    set_size(mut control, block.pair(bytes, 5)?)
+    set_picture(mut control, bytes, mut at, block, 10, 12)?
+    set_font(mut control, bytes, mut at)?
+}
+
+fn read_image(mut control: Control, bytes: [u8]) fails { Error } {
+    let at: u64 = 0
+    let block = Block.open(bytes, mut at, CONTROL_BLOCK, 4)?
+    control.look.border_color = color_or(block.long(bytes, 3)?, control.look.border_color)
+    control.look.back_color = color_or(block.long(bytes, 4)?, control.look.back_color)
+    if block.byte(bytes, 5)? is .Some(border) { control.look.has_border = border != 0 }
+    control.look.mouse_pointer = (block.byte(bytes, 6)? ?? 0).to_u8()
+    let size_mode = PictureSizeMode.of_number(code_of(block.byte(bytes, 7)?)) ?? .Clip
+    control.look.special_effect = SpecialEffect.of_number(code_of(block.byte(bytes, 8)?)) ?? control.look.special_effect
+    let _ = block.short(bytes, 10)?
+    let align = PictureAlign.of_number(code_of(block.byte(bytes, 11)?)) ?? .Center
+    set_settings(mut control, block.long(bytes, 13)?)
+    // An image keeps this apart from the other settings.
+    control.auto_size = block.has(2)
+    let _ = block.short(bytes, 14)?
+    set_size(mut control, block.pair(bytes, 9)?)
+    control.kind = .Image(PictureFit { align, size_mode, is_tiled: block.has(12) })
+    set_picture(mut control, bytes, mut at, block, 10, 14)?
+}
+
+/// Scroll bars and spin buttons have the same values under different bits.
+fn read_scroll_bar(mut control: Control, bytes: [u8]) fails { Error } {
+    let at: u64 = 0
+    let block = Block.open(bytes, mut at, CONTROL_BLOCK, 4)?
+    let range = Range {}
+    control.look.fore_color = color_or(block.long(bytes, 0)?, control.look.fore_color)
+    control.look.back_color = color_or(block.long(bytes, 1)?, control.look.back_color)
+    set_settings(mut control, block.long(bytes, 2)?)
+    control.look.mouse_pointer = (block.byte(bytes, 4)? ?? 0).to_u8()
+    range.min = signed_or(block.long(bytes, 5)?, range.min)
+    range.max = signed_or(block.long(bytes, 6)?, range.max)
+    range.value = signed_or(block.long(bytes, 7)?, range.value)
+    // Whether each of the two buttons is on, which the settings above say already.
+    let _ = block.long(bytes, 9)?
+    let _ = block.long(bytes, 10)?
+    range.small_change = signed_or(block.long(bytes, 11)?, range.small_change)
+    range.large_change = signed_or(block.long(bytes, 12)?, range.large_change)
+    range.orientation = orientation_of(block.long(bytes, 13)?)
+    range.is_thumb_proportional = block.short(bytes, 14)? != .Some(0)
+    range.delay = block.long(bytes, 15)? ?? range.delay
+    let _ = block.short(bytes, 16)?
+    set_size(mut control, block.pair(bytes, 3)?)
+    if block.has(16) { let _ = read_picture(bytes, mut at)? }
+    range.value = value_inside(range)
+    control.kind = .ScrollBar(range)
+}
+
+fn read_spin_button(mut control: Control, bytes: [u8]) fails { Error } {
+    let at: u64 = 0
+    let block = Block.open(bytes, mut at, CONTROL_BLOCK, 4)?
+    let range = Range.spin_button()
+    control.look.fore_color = color_or(block.long(bytes, 0)?, control.look.fore_color)
+    control.look.back_color = color_or(block.long(bytes, 1)?, control.look.back_color)
+    set_settings(mut control, block.long(bytes, 2)?)
+    range.min = signed_or(block.long(bytes, 5)?, range.min)
+    range.max = signed_or(block.long(bytes, 6)?, range.max)
+    range.value = signed_or(block.long(bytes, 7)?, range.value)
+    let _ = block.long(bytes, 8)?
+    let _ = block.long(bytes, 9)?
+    range.small_change = signed_or(block.long(bytes, 10)?, range.small_change)
+    range.orientation = orientation_of(block.long(bytes, 11)?)
+    range.delay = block.long(bytes, 12)? ?? range.delay
+    let _ = block.short(bytes, 13)?
+    control.look.mouse_pointer = (block.byte(bytes, 14)? ?? 0).to_u8()
+    set_size(mut control, block.pair(bytes, 3)?)
+    if block.has(13) { let _ = read_picture(bytes, mut at)? }
+    range.value = value_inside(range)
+    control.kind = .SpinButton(range)
+}
+
+fn signed_or(number: Option<u32>, old: i32) -> i32 { match number { .Some(n) => n.cast_signed(), .None => old } }
+
+fn orientation_of(number: Option<u32>) -> Orientation {
+    match number { .Some(n) => Orientation.of_number(n.cast_signed().to_i64()) ?? .Auto, .None => .Auto }
+}
+
+/// The value between the ends. The least is more than the most in a range that is turned around.
+fn value_inside(range: Range) -> i32 {
+    std.num.clamp(range.value, std.num.min(range.min, range.max), std.num.max(range.min, range.max))
+}
+
+fn read_tabs(mut control: Control, bytes: [u8], mut texts_left: u64) fails { Error } {
+    let at: u64 = 0
+    let block = Block.open(bytes, mut at, CONTROL_BLOCK, 4)?
+    let look = TabLook { is_multi_row: block.has(10), shows_tips: !block.has(13) }
+    let selected = block.long(bytes, 0)?
+    control.look.back_color = color_or(block.long(bytes, 1)?, control.look.back_color)
+    control.look.fore_color = color_or(block.long(bytes, 2)?, control.look.fore_color)
+    let caption_size = block.long(bytes, 5)?
+    control.look.mouse_pointer = (block.byte(bytes, 6)? ?? 0).to_u8()
+    look.side = TabSide.of_number(code_of(block.long(bytes, 8)?)) ?? .Top
+    look.style = TabStyle.of_number(code_of(block.long(bytes, 9)?)) ?? .Tabs
+    look.tab_width = length_of(block.long(bytes, 11)?)
+    look.tab_height = length_of(block.long(bytes, 12)?)
+    let tip_size = block.long(bytes, 15)?
+    let name_size = block.long(bytes, 17)?
+    set_settings(mut control, block.long(bytes, 18)?)
+    let _ = block.long(bytes, 20)?
+    let tag_size = block.long(bytes, 21)?
+    let flag_count = (block.long(bytes, 22)? ?? 0).to_u64()
+    let letter_size = block.long(bytes, 23)?
+    let _ = block.short(bytes, 24)?
+    set_size(mut control, block.pair(bytes, 4)?)
+    let captions = block.texts(bytes, caption_size, mut texts_left)?
+    let tips = block.texts(bytes, tip_size, mut texts_left)?
+    let names = block.texts(bytes, name_size, mut texts_left)?
+    let tags = block.texts(bytes, tag_size, mut texts_left)?
+    let letters = block.texts(bytes, letter_size, mut texts_left)?
+    if block.has(24) { let _ = read_picture(bytes, mut at)? }
+    if block.has(19) { set_font(mut control, bytes, mut at)? }
+
+    let tabs: Vec<Tab> = []
+    for i in 0..std.num.max(captions.len(), names.len()) {
+        let tab = Tab { name: text_at(names, i), caption: text_at(captions, i) }
+        tab.control_tip = text_at(tips, i)
+        tab.tag = text_at(tags, i)
+        if i < letters.len() { for c in letters[i].chars() {
+            tab.accelerator = .Some(c)
+            break
+        } }
+        if i < flag_count {
+            let flags = next_u32(bytes, mut at)?
+            tab.is_visible = flags & 1 != 0
+            tab.is_enabled = flags & 2 != 0
+        }
+        tabs.push(tab)
+    }
+    if selected is .Some(place) { if place.to_u64() < tabs.len() { look.selected = .Some(place.to_u64()) } }
+    control.kind = .TabStrip(TabStrip { tabs, look })
+}
+
+fn text_at(texts: Vec<str>, i: u64) -> str { if i < texts.len() { texts[i].clone() } else { "" } }
+
+/// Text boxes, lists, check boxes, option buttons, and toggle buttons.
+fn read_text_control(mut control: Control, bytes: [u8], is_any_text: bool) fails { Error } {
+    let at: u64 = 0
+    let block = Block.open(bytes, mut at, CONTROL_BLOCK, 8)?
+    let settings = block.long(bytes, 0)?
+    let bits = settings ?? usual_settings(control.kind)
+    control.look.back_color = color_or(block.long(bytes, 1)?, control.look.back_color)
+    control.look.fore_color = color_or(block.long(bytes, 2)?, control.look.fore_color)
+    let max_length = block.long(bytes, 3)? ?? 0
+    if block.byte(bytes, 4)? is .Some(border) { control.look.has_border = border != 0 }
+    let bars = ScrollBars.of_number(code_of(block.byte(bytes, 5)?)) ?? .None
+    let style = block.byte(bytes, 6)? ?? 1
+    control.look.mouse_pointer = (block.byte(bytes, 7)? ?? 0).to_u8()
+    let password_char = letter_of(block.short(bytes, 9)?)
+    let list = List { max_length, is_drop_down_list: style == 7 }
+    list.list_width = length_of(block.long(bytes, 10)?)
+    if block.short(bytes, 11)? is .Some(n) { list.bound_column = n.to_u16() }
+    list.text_column = column_or(block.short(bytes, 12)?, -1)
+    list.column_count = column_or(block.short(bytes, 13)?, 1)
+    if block.short(bytes, 14)? is .Some(n) { list.list_rows = n.to_u16() }
+    let width_count = block.short(bytes, 15)? ?? 0
+    list.match_entry = MatchEntry.of_number(code_of(block.byte(bytes, 16)?)) ?? .None
+    list.list_style = ListStyle.of_number(code_of(block.byte(bytes, 17)?)) ?? .Plain
+    list.show_drop_button = ShowDropButton.of_number(code_of(block.byte(bytes, 18)?)) ?? .Never
+    let _ = block.byte(bytes, 20)?
+    list.multi_select = MultiSelect.of_number(code_of(block.byte(bytes, 21)?)) ?? .Single
+    let value = block.long(bytes, 22)?
+    let caption = block.long(bytes, 23)?
+    set_position(mut control, block.long(bytes, 24)?)
+    control.look.border_color = color_or(block.long(bytes, 25)?, control.look.border_color)
+    control.look.special_effect = SpecialEffect.of_number(code_of(block.long(bytes, 26)?)) ?? control.look.special_effect
+    let _ = block.short(bytes, 27)?
+    let _ = block.short(bytes, 28)?
+    control.accelerator = letter_of(block.short(bytes, 29)?)
+    let group = block.long(bytes, 32)?
+    set_size(mut control, block.pair(bytes, 8)?)
+    set_settings(mut control, settings)
+    control.value = block.text(bytes, value)?
+    control.caption = block.text(bytes, caption)?
+    // The number for lists has this meaning for a check box.
+    let choice = Choice {
+        group_name: block.text(bytes, group)?,
+        is_triple_state: list.multi_select == .Multi,
+        is_caption_left: bits & BIT_CAPTION_LEFT != 0,
+    }
+    // The icon comes first here.
+    if block.has(27) { let _ = read_picture(bytes, mut at)? }
+    if block.has(28) { control.look.picture = read_picture(bytes, mut at)? }
+    set_font(mut control, bytes, mut at)?
+
+    list.column_heads = bits & BIT_COLUMN_HEADS != 0
+    list.match_required = bits & BIT_MATCH_REQUIRED != 0
+    list.recalls_selection = bits & BIT_RECALLS_SELECTION != 0
+    list.integral_height = bits & BIT_INTEGRAL_HEIGHT != 0
+    let kind = if is_any_text { std.num.max(style, 1) } else { style_of(control.kind) }
+    if kind == 2 || kind == 3 || kind == 7 {
+        for _ in 0..width_count {
+            let column = Block.open(bytes, mut at, CONTROL_BLOCK, 4)?
+            let width = signed_or(column.long(bytes, 0)?, -1)
+            list.column_widths.push(if width < 0 { .None } else { .Some(points_of(width)) })
+        }
+    }
+    match kind {
+        0 => {}
+        2 => control.kind = .ListBox(list)
+        3 | 7 => control.kind = .ComboBox(list)
+        4 => control.kind = .CheckBox(choice)
+        5 => control.kind = .OptionButton(choice)
+        6 => control.kind = .ToggleButton(choice)
+        _ => control.kind = .TextBox(TextBox {
+            is_multi_line: bits & BIT_MULTI_LINE != 0,
+            password_char,
+            max_length,
+            scroll_bars: bars,
+            enter_makes_line: bits & BIT_ENTER_MAKES_LINE != 0,
+            recalls_selection: bits & BIT_RECALLS_SELECTION != 0,
+            tab_types_tab: bits & BIT_TAB_TYPES_TAB != 0,
+            auto_tab: bits & BIT_AUTO_TAB != 0,
+            hide_selection: bits & BIT_HIDE_SELECTION != 0,
+            integral_height: bits & BIT_INTEGRAL_HEIGHT != 0,
+        })
+    }
+}
+
+/// The number that the file has for the style of a text control, or 0 for one of another maker.
+fn style_of(kind: ControlKind) -> u32 {
+    match kind {
+        .TextBox(_) => 1
+        .ListBox(_) => 2
+        .ComboBox(_) => 3
+        .CheckBox(_) => 4
+        .OptionButton(_) => 5
+        .ToggleButton(_) => 6
+        _ => 0
+    }
+}
+
+/// The number of a column, or -1 for one that the control finds itself.
+fn column_or(number: Option<u32>, old: i16) -> i16 {
+    match number { .Some(n) => if n > 0x7fff { -1 } else { n.to_i16() }, .None => old }
+}

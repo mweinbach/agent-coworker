@@ -1,0 +1,161 @@
+namespace vba_projects
+
+/// All that is in a folder of a compound file, in lines.
+fn tree_of(move bytes: Vec<u8>, folder: str) -> str fails { office_files.Error } {
+    let f = office_files.CompoundFile.open(bytes)?
+    let from = if folder == "" { 0 } else { folder.len() + 1 }
+    let out = ""
+    for e in f.walk(folder) {
+        out.push("${e.path[from..]} ${e.state_bits} ")
+        for i in 0..16 { out.push("${e.clsid[i]},") }
+        out.push(if e.is_storage { "folder\n" } else { "${std.hash.crc32(f.read(e.path)?)}\n" })
+    }
+    out
+}
+
+/// Puts a project into a folder of an older file.
+fn older_file(project: Vec<u8>, folder: str, own: str, content: [u8]) -> Vec<u8> fails { office_files.Error } {
+    let from = office_files.CompoundFile.open(project.clone())?
+    let to = office_files.CompoundFile.new(.Large)
+    if own != "" { to.put(own, content)? }
+    to.make_storage(folder)?
+    for e in from.walk("") {
+        let path = "$folder/${e.path}"
+        if e.is_storage {
+            to.make_storage(path)?
+            to.set_clsid(path, e.clsid)?
+        } else {
+            to.put(path, from.read(e.path)?)?
+        }
+        to.set_state_bits(path, e.state_bits)?
+    }
+    to.write()?
+}
+
+/// The start of a stream of properties with a signature in it.
+fn signed_properties() -> Vec<u8> {
+    let out = Vec.filled(44, 0u8)
+    for number in [48u32, 24, 1, 0x18, 16, 0x41, 4] { out.push_u32_le(number) }
+    out
+}
+
+/// A project with a form, whose folder has a class and a name that starts with a control character.
+fn project_with_form() -> Vec<u8> fails { Error } {
+    let s = sample_storage([("Module1", .Standard, "Sub Hello()\nEnd Sub"), ("UserForm1", .Form, "Sub Click()\nEnd Sub")])
+    s.set("VBA/_VBA_PROJECT", std.bytes.of_str("compiled"))
+    let folder = Kept { path: "UserForm1", is_storage: true }
+    for i in 0..16u64 { folder.clsid[i] = (i * 13 + 1).to_u8() }
+    s.kept.insert("userform1", folder)
+    s.kept.insert("userform1/\x03vbframe", Kept { path: "UserForm1/\x03VBFrame", is_storage: false, data: std.bytes.of_str("VERSION 5.00\r\n"), state_bits: 3 })
+    s.kept.insert("userform1/f", Kept { path: "UserForm1/f", is_storage: false, data: Vec.filled(90, 7u8), state_bits: 3 })
+    s.kept.insert("userform1/o", Kept { path: "UserForm1/o", is_storage: false, data: Vec.filled(9000, 9u8), state_bits: 3 })
+    s.write()?
+}
+
+test "a project in an older file becomes a part of a newer one" {
+    let project = project_with_form()?
+    for (folder, own) in [("_VBA_PROJECT_CUR", "Workbook"), ("Macros", "WordDocument")] {
+        let old = older_file(project, folder, own, "content")?
+        assert has_project(old.clone())
+        let .Some(made) = extract_project(old.clone())? else { fail error("no project") }
+        assert tree_of(made.clone(), "")? == tree_of(project.clone(), "")?
+        assert tree_of(made.clone(), "")? == tree_of(old.clone(), folder)?
+        assert parse_project(made.clone())? == parse_project(project.clone())?
+        assert parse_project(old)? == parse_project(project.clone())?
+        assert office_files.CompoundFile.open(made.clone())?.sectors() == .Small
+        // Doing it again changes nothing.
+        assert extract_project(made.clone())? == .Some(made)
+    }
+}
+
+test "macros of an embedded file are not those of the file around it" {
+    let old = older_file(project_with_form()?, "MBD0001/_VBA_PROJECT_CUR", "Workbook", "content")?
+    assert !has_project(old.clone())
+    assert extract_project(old)? is .None
+}
+
+test "damaged files are refused and do no harm" {
+    let old = older_file(project_with_form()?, "Macros", "WordDocument", "content")?
+    assert error_of(try { extract_project([])? }) == DAMAGED
+    assert try { extract_project(copy_of(old[..600]))? } is .Err(_)
+    let dice = Dice {}
+    let good: u64 = 0
+    for _ in 0..1500 {
+        let bytes = old.clone()
+        for _ in 0..1 + dice.next() % 6 {
+            let at = dice.next() % bytes.len()
+            bytes[at] = (dice.next() & 0xff).to_u8()
+        }
+        let result = try { extract_project(bytes)? }
+        if result is .Ok(.Some(made)) {
+            good += 1
+            assert extract_project(made.clone())? is .Some(_)
+            let _ = try { parse_project(made)? }
+        }
+    }
+    assert good > 100
+}
+
+test "signatures are found among the properties" {
+    let project = project_with_form()?
+    let name = "\x05DocumentSummaryInformation"
+    let properties = signed_properties()
+    assert is_signed(older_file(project, "Macros", name, properties)?)
+    let empty = properties.clone()
+    for i in empty.len() - 4..empty.len() { empty[i] = 0 }
+    assert !is_signed(older_file(project, "Macros", name, empty)?)
+    assert !is_signed(older_file(project, "Macros", name, "")?)
+    assert !is_signed(['x'])
+    for end in 0..properties.len() { let _ = signature_size(properties[..end]) }
+    // Numbers that lead far away.
+    for at in 0..properties.len() / 4 {
+        let bad = properties.clone()
+        bad.put_u32_le(at * 4, 0xffffffff)
+        assert !(at == 11 && signature_size(bad) is .Some(_))
+    }
+}
+
+test "folders without end are refused" {
+    let file = office_files.CompoundFile.open(project_with_form()?)?
+    let path = "deeper"
+    for _ in 1..office_files.MAX_COMPOUND_DEPTH { path.push("/deeper") }
+    file.make_storage(path)?
+    let deep = file.write()?
+    // As deep as the format goes is fine.
+    assert extract_project(deep.clone())? is .Some(_)
+    // One more can't be written. The tests against Rust have a file with more.
+    let s = Storage.new()
+    s.kept.insert("deeper", Kept { path: "$path/deeper", is_storage: true })
+    assert error_of(try { s.write()? }) == DAMAGED
+}
+
+test "names that lead elsewhere are refused" {
+    for name in ["..", "."] {
+        let file = office_files.CompoundFile.open(project_with_form()?)?
+        file.put("UserForm1/$name", "x")?
+        let bytes = file.write()?
+        assert error_of(try { extract_project(bytes)? }) == DAMAGED
+    }
+    // The names of modules are followed by their stream only.
+    for stream in ["../PROJECT", "..", "", "a/b", "a\\b", "C:x"] {
+        assert error_of(try { module_path(stream)? }) == DAMAGED
+    }
+}
+
+test "storages take changes without regard to case" {
+    let s = Storage.new()
+    s.set("VBA/One", [1])
+    s.set("vba/ONE", [2])
+    s.set("VBA/Onetwo", [3])
+    assert s.stream("Vba/one") is .Some(_)
+    s.rename("VBA/one", "VBA/Three")
+    assert s.stream("VBA/one") is .None
+    assert s.stream("VBA") is .None
+    assert s.has_storage("vba")
+    assert s.storages() == ["VBA"]
+    s.remove("VBA/On")
+    assert s.has("VBA/Onetwo")
+    s.remove("vba")
+    assert !s.has("VBA/Onetwo")
+    assert s.storages().is_empty()
+}

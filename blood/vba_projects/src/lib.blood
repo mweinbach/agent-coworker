@@ -1,5 +1,41 @@
-/// `vba_projects`: the container of macros in Office files: its modules, its forms, and changes to their code.
+/// `vba_projects`: the container of macros in Office files: its modules, its forms, and changes to their code. It never runs a
+/// macro.
+///
+/// - [[workbook_project]] takes the project out of a newer file, and [[extract_project]] out of a `.doc` or `.xls`, or out of
+///   what a `.ppt` has packed. [[is_signed]] tells whether an older file is signed.
+/// - [[parse_project]] gives the [[Module]]s with the code that the editor shows, and [[read_lock]] who may see and change it.
+///   [[read_workbook_project]] and [[read_workbook_lock]] do the same for a whole newer file.
+/// - [[change_code]] adds, changes, renames and removes modules. [[read_changes]] reads the [[CodeChange]]s from JSON, and
+///   [[find_mistakes]] asks a parser of the language about the code after them. [[new_project]] is for a file without macros.
+/// - [[read_forms]] gives the [[Form]]s with all [[Control]]s, and [[write_form]] saves one.
+/// - Below them are [[Storage]] (all streams of a project), [[Directory]] (the stream `VBA/dir`), [[Listing]] (the stream
+///   `PROJECT`), and [[pack]] and [[unpack]].
+/// - [[sample_project]] and [[sample_project_with_forms]] make projects for tests, also of other packages.
+///
+/// Streams, records, lines and references that aren't understood stay as they are when code changes. A form that is saved with
+/// [[write_form]] is written anew.
 ///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - Whether code has a mistake is a parameter of [[find_mistakes]], and the id of a new project one of [[new_project]]. The
+///   functions for whole workbooks have names of their own.
+/// - The limits of `office_files` for compound files apply. A file with more levels of folders than those has no project for
+///   [[has_project]], and all others tell that it is too large. A stream outside the project that is damaged is no reason to
+///   refuse the project.
+/// - A packed chunk that gives nothing costs one byte of the limit. In Rust such chunks are free, however many there are.
+/// - A `PROJECT` stream of more than 4 MB is refused, and kinds are looked up in a map. In Rust each module goes through all
+///   lines, and the merge of hidden lines with new code does so for each line too.
+/// - When two modules share a stream, its compiled code is cut off once. Rust cuts it twice, so the code is lost.
+/// - Text in page 936 is read as GBK, and more code pages are known, see `code_pages`.
+/// - A scrambled value with a `+` in it makes the protection sealed. Rust takes `+5` for a byte.
+/// - Mistakes are found for a module that is named in another case also with letters such as `Ä`, or with spaces around the name.
+/// - The advice to use `ChrW` for letters beyond U+FFFF has two calls. The number in Rust is one that VBA doesn't take.
+/// - The name of a stream for a module is cut between letters, and by the units that the file counts.
+/// - A form that is removed takes only its own folder along. In Rust one that is named `VBA` takes all code with it.
+/// - Changes in JSON are objects. Rust also reads lists such as `["remove","Module1"]`. Messages don't tell the line.
+/// - Forms of one project have at most 100,000 texts on tabs, and the text next to a form at most 1 MB.
+/// - [[write_form]] writes the name of a font and the text next to the form in the code page of the project, in which they are
+///   read. Rust writes UTF-8 and page 1252. A key for a letter beyond U+FFFF is left out and not cut to another one.
+/// - [[write_form]] refuses a name that leads elsewhere, is taken or has spaces, a tag with more than one line, and frames in
+///   more than 28 levels. A caption with more than one line is only in the form itself. In Rust its other lines would become
+///   settings. When it fails, nothing of the form is left.
 namespace vba_projects

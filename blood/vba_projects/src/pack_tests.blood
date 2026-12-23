@@ -1,0 +1,98 @@
+namespace vba_projects
+
+/// Numbers that look random and are the same in every run.
+@derive(Copy)
+struct Dice { seed: u32 = 0x9e3779b9 }
+
+@overflow(wrap)
+fn Dice.next(mut d: Dice) -> u64 {
+    d.seed = d.seed ^ d.seed << 13
+    d.seed = d.seed ^ d.seed >> 17
+    d.seed = d.seed ^ d.seed << 5
+    d.seed.to_u64()
+}
+
+fn check_round_trip(bytes: [u8]) -> Vec<u8> fails { Error } {
+    let packed = pack(bytes)
+    let left = bytes.len + CHUNK
+    let back = unpack(packed, mut left)?
+    // A last chunk that would grow is filled up.
+    for i in bytes.len..back.len() { assert back[i] == 0 }
+    back.truncate(bytes.len)
+    assert back == bytes
+    packed
+}
+
+fn unpack_error(bytes: [u8], left: u64) -> str {
+    let rest = left
+    let result = try { unpack(bytes, mut rest)? }
+    match result.err() { .Some(e) => e.message, .None => "" }
+}
+
+test "the examples of the specification are packed as described" {
+    assert check_round_trip(b"abcdefghijklmnopqrstuv.")? == b"\x01\x19\xB0\x00abcdefgh\x00ijklmnop\x00qrstuv."
+    let normal = b"#aaabcdefaaaaghijaaaaaklaaamnopqaaaaaaaaaaaarstuvwxyzaaa"
+    let expected = b"\x01\x2F\xB0\x00#aaabcde\x82f\x00\x70aghij\x01\x38\x08akl\x00\x30mnop\x06q\x02\x70\x04\x10rstuv\x10wxyz\x00\x3C\x00"
+    let left = CHUNK
+    assert unpack(expected, mut left)? == normal
+    assert left == CHUNK - normal.len()
+    let _ = check_round_trip(normal)?
+    assert check_round_trip(Vec.filled(73, 97u8))? == b"\x01\x03\xB0\x02a\x45\x00"
+}
+
+test "everything comes back from its packing" {
+    let dice = Dice {}
+    assert pack("") == [1]
+    for size in [1u64, 2, 3, 4, 3700, 4095, 4096, 4097, 9000, 20000] {
+        for letters in [1u64, 2, 5, 60, 256] {
+            let bytes: Vec<u8> = []
+            for _ in 0..size { bytes.push((dice.next() % letters).to_u8()) }
+            let _ = check_round_trip(bytes)?
+        }
+    }
+    let code = std.text.repeat("    Cells(row, 1).Value = Cells(row, 2).Value\r\n", 400)
+    assert check_round_trip(code)?.len() < code.len() / 10
+}
+
+test "packed streams with changed bytes and cut ones do no harm" {
+    let packed = pack(std.text.repeat("Sub Hello()\r\nEnd Sub\r\n", 300))
+    let dice = Dice { seed: 7 }
+    for _ in 0..3000 {
+        let bytes = packed.clone()
+        for _ in 0..4 {
+            let at = dice.next() % bytes.len()
+            bytes[at] = (dice.next() & 0xff).to_u8()
+        }
+        bytes.truncate(dice.next() % (packed.len() * 2))
+        let left: u64 = 65536
+        let out = unpack(bytes, mut left) catch { Error { .. } => continue }
+        assert out.len() + left <= 65536
+    }
+    for end in 0..packed.len() {
+        let left: u64 = 65536
+        let _ = try { unpack(packed[..end], mut left)? }
+    }
+    assert unpack_error(packed, 100) == TOO_LARGE
+}
+
+test "packed streams that lie are refused" {
+    assert unpack_error("", 100) == DAMAGED
+    assert unpack_error([2, 0, 0xb0], 100) == DAMAGED
+    // A copy from before the start of the chunk, at once and after one byte.
+    assert unpack_error([1, 2, 0xb0, 1, 0, 0], 100) == DAMAGED
+    assert unpack_error([1, 3, 0xb0, 2, 'a', 0, 0x10], 100) == DAMAGED
+    // Not from the chunk before either.
+    assert unpack_error([1, 1, 0xb0, 0, 'a', 2, 0xb0, 1, 0, 0], 100) == DAMAGED
+    // Half of a copy.
+    assert unpack_error([1, 2, 0xb0, 2, 'a', 0], 100) == DAMAGED
+    // One chunk gives 4096 bytes at most: the second copy is one too many.
+    assert unpack_error([1, 5, 0xb0, 6, 'a', 0xff, 0x0f, 0xff, 0x0f], 100000) == DAMAGED
+    // A size beyond the end of the stream takes what is there.
+    let left: u64 = 100
+    assert unpack([1, 0xff, 0xbf, 0, 'a', 'b'], mut left)? == ['a', 'b']
+    assert unpack([1, 0xff, 0x3f, 'a', 'b'], mut left)? == ['a', 'b']
+    // Chunks that give nothing still come to an end.
+    let empty: Vec<u8> = [1]
+    for _ in 0..200 { empty.push_bytes([0, 0xb0, 0]) }
+    assert unpack_error(empty, 100) == TOO_LARGE
+}

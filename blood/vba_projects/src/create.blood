@@ -1,0 +1,29 @@
+/// A project for a workbook that has no macros yet.
+namespace vba_projects
+
+/// Something that has a module of its own from the start.
+@derive(Copy, Eq, Show)
+pub enum Owner { Workbook, Worksheet, Chart }
+
+/// The kind of object that the module extends.
+fn Owner.base(owner: Owner) -> str {
+    match owner { .Workbook => "00020819", .Worksheet => "00020820", .Chart => "00020821" }
+}
+
+/// An empty project for a workbook and its sheets, by their code names. `id` has to be new for each project, as
+/// `std.Uuid.v4()` gives it.
+pub fn new_project(owners: [(str, Owner)], id: std.Uuid) -> Vec<u8> fails { Error } {
+    let braced = "{${std.text.ascii_upper_str(id.text())}}"
+    let list = "ID=\"$braced\"\r\nName=\"VBAProject\"\r\nHelpContextID=\"0\"\r\nVersionCompatible32=\"393222000\"\r\n"
+    list.push(protection_lines(braced, Protection {}))
+    list.push("\r\n[Host Extender Info]\r\n&H00000001={3832D640-CF90-11CF-8E43-00A0C911005A};VBE;&H00000000\r\n\r\n[Workspace]\r\n")
+    let dir = Directory.new()
+    let parts = Parts { storage: Storage.new(), list: Listing.parse(list, dir.encoding())?, dir }
+    let coder = Coder.new(parts)?
+    for (name, owner) in owners {
+        let own = coder.free_name(name, .None)?
+        let base = "Attribute VB_Base = \"0{${owner.base()}-0000-0000-C000-000000000046}\""
+        coder.add_module(own, .Document, "$base\nAttribute VB_PredeclaredId = True\nAttribute VB_Exposed = True\nAttribute VB_Customizable = True")?
+    }
+    coder.write()?
+}

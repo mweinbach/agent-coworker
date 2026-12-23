@@ -1,0 +1,419 @@
+/// What a form is made of: the form, its controls, and how they look.
+///
+/// Sizes and places are in points. A new [[Control]] has the values that the file format gives to everything that a file
+/// leaves out.
+namespace vba_projects
+
+/// 4000 by 3000 hundredths of a millimeter, the size of what holds controls when a file doesn't say.
+pub const USUAL_WIDTH: f32 = 113.385826
+pub const USUAL_HEIGHT: f32 = 85.03937
+
+/// A UserForm of a project.
+@derive(Eq)
+pub struct Form {
+    /// The name of the form and of the module with its code.
+    pub name: str,
+    pub caption: str = "",
+    pub tag: str = "",
+    /// The size inside the frame of the window.
+    pub width: f32 = USUAL_WIDTH,
+    pub height: f32 = USUAL_HEIGHT,
+    /// The place on the screen, for a form with [[StartUpPosition.Manual]].
+    pub left: f32 = 0.0,
+    pub top: f32 = 0.0,
+    pub start_up_position: StartUpPosition = .CenterOwner,
+    /// Whether the macro waits until the form is closed.
+    pub is_modal: bool = true,
+    pub is_enabled: bool = true,
+    pub is_right_to_left: bool = false,
+    pub look: Look = Look.surface(),
+    pub surface: Surface = Surface {},
+    /// From back to front.
+    pub controls: Vec<Control> = [],
+    /// Why the form could not be read. It has no controls then.
+    pub error: Option<str> = .None,
+}
+
+/// A control on a form, a frame, or a page. [[Control.new]] makes one with the usual values of its kind.
+@derive(Eq)
+pub struct Control {
+    pub name: str,
+    pub tag: str = "",
+    /// The place inside the form, frame, or page that the control is on.
+    pub left: f32 = 0.0,
+    pub top: f32 = 0.0,
+    pub width: f32 = 0.0,
+    pub height: f32 = 0.0,
+    /// The place in the order of the Tab key, or -1.
+    pub tab_index: i16 = -1,
+    pub is_tab_stop: bool = true,
+    pub is_visible: bool = true,
+    pub is_enabled: bool = true,
+    /// Whether the content can only be read.
+    pub is_locked: bool = false,
+    /// The text that shows when the pointer rests on the control.
+    pub control_tip: str = "",
+    /// The cell that holds the value, such as `Sheet1!A1`.
+    pub control_source: str = "",
+    /// The cells that fill a list, such as `Sheet1!A1:B9`.
+    pub row_source: str = "",
+    pub caption: str = "",
+    /// The letter that goes to the control together with Alt.
+    pub accelerator: Option<u32> = .None,
+    /// The text of a text box, the chosen value of a list, or `1`, `0`, or nothing for a check box, an option button, and a
+    /// toggle button.
+    pub value: str = "",
+    pub text_align: TextAlign = .Left,
+    pub word_wrap: bool = false,
+    pub auto_size: bool = false,
+    pub look: Look = Look {},
+    /// Where the picture is next to the caption.
+    pub picture_position: PicturePosition = .AboveCenter,
+    pub kind: ControlKind,
+    /// The controls of a frame or a page, or the pages of a multipage, each of [[ControlKind.Page]].
+    pub children: Vec<Control> = [],
+}
+
+/// A control with the defaults of the file format for its kind.
+pub fn Control.new(name: str, move kind: ControlKind) -> Control {
+    let is_text = kind.is_text()
+    let is_label = kind is .Label
+    let is_image = kind is .Image(_)
+    let holds = kind.surface() is .Some(_)
+    let made = Control { name: "$name", kind, word_wrap: is_text || is_label }
+    if holds {
+        made.look = Look.surface()
+        made.width = USUAL_WIDTH
+        made.height = USUAL_HEIGHT
+    }
+    if is_text {
+        made.look.back_color = WINDOW
+        made.look.fore_color = WINDOW_TEXT
+        made.look.special_effect = .Sunken
+    }
+    if is_image { made.look.has_border = true }
+    made
+}
+
+/// The class id of the box for a cell range, which Excel adds to the controls. It is saved like a text box, so its size, look,
+/// and text are known.
+pub const REF_EDIT: str = "{00024512-0000-0000-C000-000000000046}"
+
+/// What a control is, with the settings that only its kind has.
+@derive(Eq)
+pub enum ControlKind {
+    Label,
+    TextBox(TextBox),
+    ComboBox(List),
+    ListBox(List),
+    CheckBox(Choice),
+    OptionButton(Choice),
+    ToggleButton(Choice),
+    CommandButton(CommandButton),
+    Frame(Surface),
+    MultiPage(MultiPage),
+    /// A page of a multipage, which is never anywhere else.
+    Page(Page),
+    TabStrip(TabStrip),
+    ScrollBar(Range),
+    SpinButton(Range),
+    Image(PictureFit),
+    /// A control from another maker, with its class id, such as [[REF_EDIT]].
+    Unknown(str),
+}
+
+/// The name that VBA has for the type, as TypeName gives it.
+pub fn ControlKind.type_name(kind: ControlKind) -> str {
+    match kind {
+        .Label => "Label"
+        .TextBox(_) => "TextBox"
+        .ComboBox(_) => "ComboBox"
+        .ListBox(_) => "ListBox"
+        .CheckBox(_) => "CheckBox"
+        .OptionButton(_) => "OptionButton"
+        .ToggleButton(_) => "ToggleButton"
+        .CommandButton(_) => "CommandButton"
+        .Frame(_) => "Frame"
+        .MultiPage(_) => "MultiPage"
+        .Page(_) => "Page"
+        .TabStrip(_) => "TabStrip"
+        .ScrollBar(_) => "ScrollBar"
+        .SpinButton(_) => "SpinButton"
+        .Image(_) => "Image"
+        .Unknown(class) => "$class"
+    }
+}
+
+/// The area of a control that has others inside.
+pub fn ControlKind.surface(kind: ControlKind) -> Option<Surface> {
+    match kind {
+        .Frame(surface) => .Some(surface)
+        .MultiPage(pages) => .Some(pages.surface)
+        .Page(page) => .Some(page.surface)
+        _ => .None
+    }
+}
+
+/// The kinds that the file keeps as one control with many styles.
+fn ControlKind.is_text(kind: ControlKind) -> bool {
+    match kind {
+        .TextBox(_) | .ComboBox(_) | .ListBox(_) | .CheckBox(_) | .OptionButton(_) | .ToggleButton(_) => true
+        .Unknown(class) => class == REF_EDIT
+        _ => false
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TextBox {
+    pub is_multi_line: bool = false,
+    /// What shows in place of each letter.
+    pub password_char: Option<u32> = .None,
+    /// 0 for no limit.
+    pub max_length: u32 = 0,
+    pub scroll_bars: ScrollBars = .None,
+    /// Whether Return makes a new line instead of going to the next control.
+    pub enter_makes_line: bool = false,
+    /// Whether going to the box with the keyboard keeps what was selected in it, instead of selecting all of its text.
+    pub recalls_selection: bool = false,
+    /// Whether Tab types a tab instead of going to the next control.
+    pub tab_types_tab: bool = false,
+    /// Whether a full box goes on to the next control.
+    pub auto_tab: bool = false,
+    /// Whether the selection is hidden while another control has the focus.
+    pub hide_selection: bool = true,
+    /// Whether only whole lines are shown.
+    pub integral_height: bool = true,
+}
+
+/// The settings of a list box or a combo box.
+@derive(Eq)
+pub struct List {
+    /// Whether a combo box only takes what is in its list.
+    pub is_drop_down_list: bool = false,
+    /// Whether text that is typed into a combo box must be in its list to be kept.
+    pub match_required: bool = false,
+    /// The same as for text boxes.
+    pub recalls_selection: bool = false,
+    /// The longest text for a combo box, 0 for no limit.
+    pub max_length: u32 = 0,
+    pub list_style: ListStyle = .Plain,
+    pub match_entry: MatchEntry = .None,
+    /// -1 for all columns of the source.
+    pub column_count: i16 = 1,
+    /// In points, for the first columns. A column without a width gets one that fits.
+    pub column_widths: Vec<Option<f32>> = [],
+    /// The column of the value, from 1 on. 0 stands for the number of the row.
+    pub bound_column: u16 = 1,
+    /// The column of the text, from 1 on. 0 stands for the number of the row, and -1 for the first column that is not hidden.
+    pub text_column: i16 = -1,
+    /// How many rows the open list of a combo box shows.
+    pub list_rows: u16 = 8,
+    /// The width of the open list of a combo box, or 0 for the width of the box.
+    pub list_width: f32 = 0.0,
+    pub column_heads: bool = false,
+    pub multi_select: MultiSelect = .Single,
+    pub show_drop_button: ShowDropButton = .Never,
+    pub integral_height: bool = true,
+}
+
+/// The settings of a check box, an option button, or a toggle button.
+@derive(Eq, Show)
+pub struct Choice {
+    /// Option buttons with the same name turn each other off, on top of those that share a frame.
+    pub group_name: str = "",
+    /// Whether a click also reaches the state that is neither on nor off.
+    pub is_triple_state: bool = false,
+    /// Whether the caption is before the box instead of after it.
+    pub is_caption_left: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CommandButton {
+    /// Whether Return presses it.
+    pub is_default: bool = false,
+    /// Whether Escape presses it.
+    pub is_cancel: bool = false,
+    pub take_focus_on_click: bool = true,
+}
+
+/// The settings of a scroll bar or a spin button.
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub min: i32 = 0,
+    /// Can be less than `min`, which turns the control around.
+    pub max: i32 = 32767,
+    pub value: i32 = 0,
+    pub small_change: i32 = 1,
+    /// For a click beside the thumb of a scroll bar.
+    pub large_change: i32 = 1,
+    pub orientation: Orientation = .Auto,
+    /// Milliseconds between two steps while a button is held.
+    pub delay: u32 = 50,
+    /// Whether the thumb of a scroll bar shows how much is in view.
+    pub is_thumb_proportional: bool = true,
+}
+
+/// The usual settings of a spin button. Those of a scroll bar are `Range {}`.
+pub fn Range.spin_button() -> Range { Range { max: 100 } }
+
+/// The tabs of a multipage. The pages are the children of the control.
+@derive(Copy, Eq)
+pub struct MultiPage { pub tabs: TabLook = TabLook {}, pub surface: Surface = Surface {} }
+
+@derive(Copy, Eq)
+pub struct Page {
+    pub surface: Surface = Surface {},
+    /// How the page appears: 0 for at once, or 1 to 12 for a direction.
+    pub transition_effect: u32 = 0,
+    /// In milliseconds.
+    pub transition_period: u32 = 0,
+}
+
+@derive(Eq)
+pub struct TabStrip { pub tabs: Vec<Tab> = [], pub look: TabLook = TabLook {} }
+
+/// A tab of a tab strip, which has no controls of its own.
+@derive(Eq, Show)
+pub struct Tab {
+    pub name: str,
+    pub caption: str = "",
+    pub control_tip: str = "",
+    pub tag: str = "",
+    pub accelerator: Option<u32> = .None,
+    pub is_visible: bool = true,
+    pub is_enabled: bool = true,
+}
+
+/// How the tabs of a tab strip or a multipage look.
+@derive(Copy, Eq)
+pub struct TabLook {
+    /// The place of the open tab, from 0 on.
+    pub selected: Option<u64> = .None,
+    pub side: TabSide = .Top,
+    pub style: TabStyle = .Tabs,
+    /// Whether tabs that do not fit go to another row.
+    pub is_multi_row: bool = false,
+    /// In points, or 0 for as much as the caption needs.
+    pub tab_width: f32 = 0.0,
+    pub tab_height: f32 = 0.0,
+    pub shows_tips: bool = true,
+}
+
+/// The area of a form, a frame, or a page that the controls are on.
+@derive(Copy, Eq)
+pub struct Surface {
+    pub scroll_bars: ScrollBars = .None,
+    /// The bars that show even when there is nothing to scroll.
+    pub keep_scroll_bars: ScrollBars = .Both,
+    pub is_scroll_bar_left: bool = false,
+    /// The size of what can be scrolled to, or 0 for the size of the area.
+    pub scroll_width: f32 = USUAL_WIDTH,
+    pub scroll_height: f32 = USUAL_HEIGHT,
+    pub scroll_left: f32 = 0.0,
+    pub scroll_top: f32 = 0.0,
+    /// In percent, from 10 to 400.
+    pub zoom: u16 = 100,
+    /// Whether Tab stays inside after the last control, instead of going on to the next one outside.
+    pub is_tab_kept_inside: bool = false,
+    pub picture_fit: PictureFit = PictureFit {},
+}
+
+/// How a picture fills an image control or the area of a form.
+@derive(Copy, Eq, Show)
+pub struct PictureFit {
+    pub align: PictureAlign = .Center,
+    pub size_mode: PictureSizeMode = .Clip,
+    pub is_tiled: bool = false,
+}
+
+/// What forms and controls have in common to be drawn with.
+@derive(Eq)
+pub struct Look {
+    pub back_color: OleColor = BUTTON_FACE,
+    pub fore_color: OleColor = BUTTON_TEXT,
+    pub border_color: OleColor = WINDOW_FRAME,
+    pub has_border: bool = false,
+    pub special_effect: SpecialEffect = .Flat,
+    /// Whether the back color is drawn. What is behind shows through otherwise.
+    pub is_opaque: bool = true,
+    pub font: Font = Font {},
+    pub picture: Option<Picture> = .None,
+    /// The number that VBA has for the pointer over the control, 0 for the usual one.
+    pub mouse_pointer: u8 = 0,
+}
+
+/// The usual look of what holds controls.
+fn Look.surface() -> Look { Look { border_color: BUTTON_TEXT } }
+
+@derive(Eq)
+pub struct Font {
+    pub name: str = "MS Sans Serif",
+    /// In points.
+    pub size: f32 = 8.0,
+    /// 400 for normal and 700 for bold.
+    pub weight: u16 = 400,
+    pub is_italic: bool = false,
+    pub is_underlined: bool = false,
+    pub is_struck: bool = false,
+    /// The number that Windows has for the character set.
+    pub char_set: u8 = 1,
+}
+
+pub fn Font.is_bold(font: Font) -> bool { font.weight > 550 }
+
+/// A color as the forms have it: fixed, or one that the person chose for their computer.
+@derive(Copy, Eq, Show)
+pub enum OleColor {
+    Rgb { red: u8, green: u8, blue: u8 },
+    /// The number that Windows has for a color of its windows, such as 15 for the face of a button.
+    System(u8),
+}
+
+pub const WINDOW: OleColor = .System(5)
+pub const WINDOW_FRAME: OleColor = .System(6)
+pub const WINDOW_TEXT: OleColor = .System(8)
+pub const BUTTON_FACE: OleColor = .System(15)
+pub const BUTTON_TEXT: OleColor = .System(18)
+
+/// The color for a number of VBA, such as `&H8000000F`, or nothing when it means none. Red is in the lowest byte, as everywhere
+/// in Windows. The description of the format has it the other way around in one place.
+pub fn OleColor.of_ole(number: u32) -> Option<OleColor> {
+    let low = (number & 0xff).to_u8()
+    match number >> 24 {
+        0 | 2 => .Some(.Rgb { red: low, green: (number >> 8 & 0xff).to_u8(), blue: (number >> 16 & 0xff).to_u8() })
+        // Windows has 31 of them.
+        0x80 => if number & 0xffffff <= 30 { .Some(.System(low)) } else { .None }
+        _ => .None
+    }
+}
+
+pub fn OleColor.to_ole(color: OleColor) -> u32 {
+    match color {
+        .Rgb { red, green, blue } => red.to_u32() | green.to_u32() << 8 | blue.to_u32() << 16
+        .System(index) => 0x80000000 | index.to_u32()
+    }
+}
+
+/// A picture as it is in the file.
+@derive(Eq)
+pub struct Picture { pub format: PictureFormat, pub bytes: Vec<u8> }
+
+@derive(Copy, Eq, Show)
+pub enum PictureFormat {
+    Bmp,
+    Jpeg,
+    Gif,
+    Png,
+    /// Drawings (`.wmf` and `.emf`), icons, and what is none of these.
+    Unknown,
+}
+
+/// A picture whose format its first bytes tell.
+pub fn Picture.new(move bytes: Vec<u8>) -> Picture {
+    let format: PictureFormat = .Unknown
+    if std.bytes.starts_with(bytes, b"BM") { format = .Bmp }
+    if std.bytes.starts_with(bytes, b"\xff\xd8") { format = .Jpeg }
+    if std.bytes.starts_with(bytes, b"GIF8") { format = .Gif }
+    if std.bytes.starts_with(bytes, b"\x89PNG") { format = .Png }
+    Picture { format, bytes }
+}

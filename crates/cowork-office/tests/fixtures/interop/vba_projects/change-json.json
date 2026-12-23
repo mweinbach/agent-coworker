@@ -1,0 +1,190 @@
+[
+  [
+    "{\"action\":\"set\",\"module\":\"A\",\"code\":\"B\"}",
+    "Set { module: \"A\", code: \"B\" }"
+  ],
+  [
+    "{\"module\":\"A\",\"code\":\"B\",\"action\":\"set\"}",
+    "Set { module: \"A\", code: \"B\" }"
+  ],
+  [
+    "{\"action\":\"replace\",\"module\":\"A\",\"find\":\"B\",\"replace\":\"C\"}",
+    "Replace { module: \"A\", find: \"B\", replace: \"C\" }"
+  ],
+  [
+    "{\"action\":\"add\",\"name\":\"A\"}",
+    "Add { name: \"A\", kind: Standard, code: \"\" }"
+  ],
+  [
+    "{\"action\":\"add\",\"name\":\"A\",\"kind\":\"class\",\"code\":\"C\"}",
+    "Add { name: \"A\", kind: Class, code: \"C\" }"
+  ],
+  [
+    "{\"action\":\"add\",\"name\":\"A\",\"kind\":\"form\"}",
+    "Add { name: \"A\", kind: Form, code: \"\" }"
+  ],
+  [
+    "{\"action\":\"add\",\"name\":\"A\",\"kind\":\"document\"}",
+    "Add { name: \"A\", kind: Document, code: \"\" }"
+  ],
+  [
+    "{\"action\":\"add\",\"name\":\"A\",\"kind\":\"standard\"}",
+    "Add { name: \"A\", kind: Standard, code: \"\" }"
+  ],
+  [
+    "{\"action\":\"rename\",\"module\":\"A\",\"name\":\"B\"}",
+    "Rename { module: \"A\", name: \"B\" }"
+  ],
+  [
+    "{\"action\":\"remove\",\"module\":\"A\"}",
+    "Remove { module: \"A\" }"
+  ],
+  [
+    "{}",
+    {
+      "error": "missing field `action` at line 1 column 2"
+    }
+  ],
+  [
+    "[]",
+    {
+      "error": "missing field `action` at line 1 column 2"
+    }
+  ],
+  [
+    "[\"remove\",\"A\"]",
+    "Remove { module: \"A\" }"
+  ],
+  [
+    "\"remove\"",
+    {
+      "error": "invalid type: string \"remove\", expected internally tagged enum CodeChange at line 1 column 8"
+    }
+  ],
+  [
+    "null",
+    {
+      "error": "invalid type: null, expected internally tagged enum CodeChange at line 1 column 4"
+    }
+  ],
+  [
+    "{\"action\":\"run\"}",
+    {
+      "error": "unknown variant `run`, expected one of `set`, `replace`, `add`, `rename`, `remove` at line 1 column 15"
+    }
+  ],
+  [
+    "{\"action\":1}",
+    {
+      "error": "invalid type: integer `1`, expected variant identifier at line 1 column 11"
+    }
+  ],
+  [
+    "{\"action\":null}",
+    {
+      "error": "invalid type: null, expected variant identifier at line 1 column 14"
+    }
+  ],
+  [
+    "{\"action\":\"Set\",\"module\":\"A\",\"code\":\"B\"}",
+    {
+      "error": "unknown variant `Set`, expected one of `set`, `replace`, `add`, `rename`, `remove` at line 1 column 15"
+    }
+  ],
+  [
+    "{\"action\":\"set\",\"module\":\"A\"}",
+    {
+      "error": "missing field `code`"
+    }
+  ],
+  [
+    "{\"action\":\"set\",\"code\":\"A\"}",
+    {
+      "error": "missing field `module`"
+    }
+  ],
+  [
+    "{\"action\":\"set\",\"module\":1,\"code\":\"B\"}",
+    {
+      "error": "invalid type: integer `1`, expected a string"
+    }
+  ],
+  [
+    "{\"action\":\"set\",\"module\":null,\"code\":\"B\"}",
+    {
+      "error": "invalid type: null, expected a string"
+    }
+  ],
+  [
+    "{\"action\":\"set\",\"module\":\"A\",\"code\":[\"B\"]}",
+    {
+      "error": "invalid type: sequence, expected a string"
+    }
+  ],
+  [
+    "{\"action\":\"remove\",\"module\":\"A\",\"code\":\"B\"}",
+    {
+      "error": "unknown field `code`, expected `module`"
+    }
+  ],
+  [
+    "{\"action\":\"remove\",\"module\":\"A\",\"module\":\"B\"}",
+    {
+      "error": "duplicate field `module`"
+    }
+  ],
+  [
+    "{\"action\":\"add\",\"name\":\"A\",\"kind\":\"Class\"}",
+    {
+      "error": "unknown variant `Class`, expected one of `standard`, `class`, `document`, `form`"
+    }
+  ],
+  [
+    "{\"action\":\"add\",\"name\":\"A\",\"kind\":null}",
+    {
+      "error": "invalid type: null, expected string or map"
+    }
+  ],
+  [
+    "{\"action\":\"add\",\"name\":\"A\",\"code\":null}",
+    {
+      "error": "invalid type: null, expected a string"
+    }
+  ],
+  [
+    "{\"action\":\"add\",\"kind\":\"class\"}",
+    {
+      "error": "missing field `name`"
+    }
+  ],
+  [
+    "{\"action\":\"remove\",\"module\":\"A\",\"action\":\"remove\"}",
+    {
+      "error": "duplicate field `action` at line 1 column 40"
+    }
+  ],
+  [
+    "{\"action\":\"remove\",\"module\":{}}",
+    {
+      "error": "invalid type: map, expected a string"
+    }
+  ],
+  [
+    "{\"action\":\"remove\",\"module\":true}",
+    {
+      "error": "invalid type: boolean `true`, expected a string"
+    }
+  ],
+  [
+    "{\"action\":\"remove\",\"module\":1.5}",
+    {
+      "error": "invalid type: floating point `1.5`, expected a string"
+    }
+  ],
+  [
+    "{\"action\":\"remove\",\"module\":-1}",
+    {
+      "error": "invalid type: integer `-1`, expected a string"
+    }
+  ]
+]

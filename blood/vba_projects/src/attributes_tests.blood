@@ -1,0 +1,41 @@
+namespace vba_projects
+
+priv const OLD_CODE: str = "Attribute VB_Name = \"Person\"\r\nAttribute VB_PredeclaredId = True\r\nPublic WithEvents App As Object, Other As Long\r\nAttribute App.VB_VarHelpID = -1\r\nPublic Property Get Item(ByVal _\r\n    at As Long)\r\nAttribute Item.VB_UserMemId = 0\r\nEnd Property\r\nPublic Property Let Item(at As Long, v)\r\nAttribute Item.VB_Description = \"a = 'b'\"\r\nEnd Property\r\nSub Gone()\r\nAttribute Gone.VB_ProcData.VB_Invoke_Func = \"q\\n14\"\r\nEnd Sub\r\n"
+
+test "hidden lines stay with what they are about" {
+    assert merge_code(OLD_CODE, shown_text(OLD_CODE)) == OLD_CODE
+    let code = "' Sub Item()\nPublic x\nPublic WithEvents app As Object\nPublic Property Let ITEM(at As Long, v)\nItem = \"Sub Gone()\"\nEnd Property\nPublic Property Get Item(ByVal at As Long)\nEnd Property\nAttribute VB_Name = \"Other\"\nAttribute Item.VB_UserMemId = 5"
+    assert merge_code(OLD_CODE, code) == "Attribute VB_Name = \"Person\"\r\nAttribute VB_PredeclaredId = True\r\n' Sub Item()\r\nPublic x\r\nPublic WithEvents app As Object\r\nAttribute App.VB_VarHelpID = -1\r\nPublic Property Let ITEM(at As Long, v)\r\nAttribute Item.VB_Description = \"a = 'b'\"\r\nItem = \"Sub Gone()\"\r\nEnd Property\r\nPublic Property Get Item(ByVal at As Long)\r\nAttribute Item.VB_UserMemId = 0\r\nEnd Property\r\n"
+}
+
+test "exported files become modules" {
+    let exported = "VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1  'True\nEND\nAttribute VB_Name = \"Old\"\nAttribute VB_PredeclaredId = True\nFunction Item()\nAttribute Item.VB_UserMemId = 0\nEnd Function"
+    let made = new_module_text("Person", true, exported)
+    assert made.starts_with("Attribute VB_Name = \"Person\"\r\n")
+    assert std.text.count(made, "VB_PredeclaredId") == 1
+    assert made.contains("VB_PredeclaredId = True")
+    assert made.contains("VB_Exposed = False")
+    for gone in ["VERSION", "MultiUse", "Old"] { assert !made.contains(gone) }
+    assert made.ends_with("Function Item()\r\nAttribute Item.VB_UserMemId = 0\r\nEnd Function\r\n")
+    let plain = new_module_text("Tools", false, "Sub A()\nEnd Sub\n")
+    assert plain == "Attribute VB_Name = \"Tools\"\r\nSub A()\r\nEnd Sub\r\n"
+    assert renamed_text(plain, "Kit") == plain.replace("Tools", "Kit")
+}
+
+test "only lines of the editor are hidden" {
+    assert is_hidden("  ATTRIBUTE Item.VB_UserMemId = 0")
+    for line in ["", "Attribute", "Attribute x", "Attribute = 1", "attributé VB_ = 1", "' Attribute VB_Name = 1"] { assert !is_hidden(line) }
+}
+
+test "what a module says about its class" {
+    let m = module_of("A", .Class, "Attribute VB_PredeclaredId = True \r\nAttribute Item.VB_UserMemId = 0\r\nAttribute Other.VB_UserMemId = 0\r\nAttribute All.VB_UserMemId = -4\r\nx = 1\r\n\r\n")
+    assert m == Module { name: "A", kind: .Class, source: "x = 1\n", is_predeclared: true, default_member: .Some("Item"), enumerator: .Some("All") }
+}
+
+test "a module of hidden lines only takes no time" {
+    let old = "Sub b()\n"
+    for _ in 0..60000 { old.push("Attribute b.vb_=\nSub c()\n") }
+    let made = merge_code(old, std.text.repeat("Property Get b()\n", 60000))
+    assert !made.contains("vb_")
+    assert std.text.count(merge_code(old, "Sub b()"), "vb_") == 60000
+}

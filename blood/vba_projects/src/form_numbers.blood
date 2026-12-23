@@ -1,0 +1,267 @@
+/// The settings of forms that the file and VBA have the same numbers for.
+namespace vba_projects
+
+/// Where the window of a form opens.
+@derive(Copy, Eq, Show)
+pub enum StartUpPosition {
+    /// At the place that the form names.
+    Manual,
+    CenterOwner,
+    CenterScreen,
+    WindowsDefault,
+}
+
+/// The number that VBA has for it.
+pub fn StartUpPosition.number(v: StartUpPosition) -> i32 {
+    match v { .Manual => 0, .CenterOwner => 1, .CenterScreen => 2, .WindowsDefault => 3 }
+}
+
+pub fn StartUpPosition.of_number(number: i64) -> Option<StartUpPosition> {
+    for v in [StartUpPosition.Manual, .CenterOwner, .CenterScreen, .WindowsDefault] { if v.number().to_i64() == number { return .Some(v) } }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// The number that VBA has for it.
+pub fn TextAlign.number(v: TextAlign) -> i32 {
+    match v { .Left => 1, .Center => 2, .Right => 3 }
+}
+
+pub fn TextAlign.of_number(number: i64) -> Option<TextAlign> {
+    for v in [TextAlign.Left, .Center, .Right] { if v.number().to_i64() == number { return .Some(v) } }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum SpecialEffect {
+    Flat,
+    Raised,
+    Sunken,
+    Etched,
+    Bump,
+}
+
+/// The number that VBA has for it.
+pub fn SpecialEffect.number(v: SpecialEffect) -> i32 {
+    match v { .Flat => 0, .Raised => 1, .Sunken => 2, .Etched => 3, .Bump => 6 }
+}
+
+pub fn SpecialEffect.of_number(number: i64) -> Option<SpecialEffect> {
+    for v in [SpecialEffect.Flat, .Raised, .Sunken, .Etched, .Bump] { if v.number().to_i64() == number { return .Some(v) } }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScrollBars {
+    None,
+    Horizontal,
+    Vertical,
+    Both,
+}
+
+/// The number that VBA has for it.
+pub fn ScrollBars.number(v: ScrollBars) -> i32 {
+    match v { .None => 0, .Horizontal => 1, .Vertical => 2, .Both => 3 }
+}
+
+pub fn ScrollBars.of_number(number: i64) -> Option<ScrollBars> {
+    for v in [ScrollBars.None, .Horizontal, .Vertical, .Both] { if v.number().to_i64() == number { return .Some(v) } }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum ListStyle {
+    Plain,
+    /// Each row has an option button or a check box.
+    Option,
+}
+
+/// The number that VBA has for it.
+pub fn ListStyle.number(v: ListStyle) -> i32 {
+    match v { .Plain => 0, .Option => 1 }
+}
+
+pub fn ListStyle.of_number(number: i64) -> Option<ListStyle> {
+    for v in [ListStyle.Plain, .Option] { if v.number().to_i64() == number { return .Some(v) } }
+    .None
+}
+
+/// How typing finds a row.
+@derive(Copy, Eq, Show)
+pub enum MatchEntry {
+    FirstLetter,
+    Complete,
+    None,
+}
+
+/// The number that VBA has for it.
+pub fn MatchEntry.number(v: MatchEntry) -> i32 {
+    match v { .FirstLetter => 0, .Complete => 1, .None => 2 }
+}
+
+pub fn MatchEntry.of_number(number: i64) -> Option<MatchEntry> {
+    for v in [MatchEntry.FirstLetter, .Complete, .None] { if v.number().to_i64() == number { return .Some(v) } }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum MultiSelect {
+    Single,
+    /// A click or Space turns a row on or off.
+    Multi,
+    /// With Shift and Control, as in a list of files.
+    Extended,
+}
+
+/// The number that VBA has for it.
+pub fn MultiSelect.number(v: MultiSelect) -> i32 {
+    match v { .Single => 0, .Multi => 1, .Extended => 2 }
+}
+
+pub fn MultiSelect.of_number(number: i64) -> Option<MultiSelect> {
+    for v in [MultiSelect.Single, .Multi, .Extended] { if v.number().to_i64() == number { return .Some(v) } }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShowDropButton {
+    Never,
+    Focus,
+    Always,
+}
+
+/// The number that VBA has for it.
+pub fn ShowDropButton.number(v: ShowDropButton) -> i32 {
+    match v { .Never => 0, .Focus => 1, .Always => 2 }
+}
+
+pub fn ShowDropButton.of_number(number: i64) -> Option<ShowDropButton> {
+    for v in [ShowDropButton.Never, .Focus, .Always] { if v.number().to_i64() == number { return .Some(v) } }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Orientation {
+    /// Along the longer side.
+    Auto,
+    Vertical,
+    Horizontal,
+}
+
+/// The number that VBA has for it.
+pub fn Orientation.number(v: Orientation) -> i32 {
+    match v { .Auto => -1, .Vertical => 0, .Horizontal => 1 }
+}
+
+pub fn Orientation.of_number(number: i64) -> Option<Orientation> {
+    for v in [Orientation.Auto, .Vertical, .Horizontal] { if v.number().to_i64() == number { return .Some(v) } }
+    .None
+}
+
+/// The side that the tabs are on.
+@derive(Copy, Eq, Show)
+pub enum TabSide {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+/// The number that VBA has for it.
+pub fn TabSide.number(v: TabSide) -> i32 {
+    match v { .Top => 0, .Bottom => 1, .Left => 2, .Right => 3 }
+}
+
+pub fn TabSide.of_number(number: i64) -> Option<TabSide> {
+    for v in [TabSide.Top, .Bottom, .Left, .Right] { if v.number().to_i64() == number { return .Some(v) } }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum TabStyle {
+    Tabs,
+    Buttons,
+    None,
+}
+
+/// The number that VBA has for it.
+pub fn TabStyle.number(v: TabStyle) -> i32 {
+    match v { .Tabs => 0, .Buttons => 1, .None => 2 }
+}
+
+pub fn TabStyle.of_number(number: i64) -> Option<TabStyle> {
+    for v in [TabStyle.Tabs, .Buttons, .None] { if v.number().to_i64() == number { return .Some(v) } }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum PictureAlign {
+    TopLeft,
+    TopRight,
+    Center,
+    BottomLeft,
+    BottomRight,
+}
+
+/// The number that VBA has for it.
+pub fn PictureAlign.number(v: PictureAlign) -> i32 {
+    match v { .TopLeft => 0, .TopRight => 1, .Center => 2, .BottomLeft => 3, .BottomRight => 4 }
+}
+
+pub fn PictureAlign.of_number(number: i64) -> Option<PictureAlign> {
+    for v in [PictureAlign.TopLeft, .TopRight, .Center, .BottomLeft, .BottomRight] { if v.number().to_i64() == number { return .Some(v) } }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum PictureSizeMode {
+    /// In its own size, cut off at the edges.
+    Clip,
+    Stretch,
+    /// As large as fits without changing its shape.
+    Zoom,
+}
+
+/// The number that VBA has for it.
+pub fn PictureSizeMode.number(v: PictureSizeMode) -> i32 {
+    match v { .Clip => 0, .Stretch => 1, .Zoom => 3 }
+}
+
+pub fn PictureSizeMode.of_number(number: i64) -> Option<PictureSizeMode> {
+    for v in [PictureSizeMode.Clip, .Stretch, .Zoom] { if v.number().to_i64() == number { return .Some(v) } }
+    .None
+}
+
+/// The side of the caption that the picture is on, and how the two line up.
+@derive(Copy, Eq, Show)
+pub enum PicturePosition {
+    LeftTop,
+    LeftCenter,
+    LeftBottom,
+    RightTop,
+    RightCenter,
+    RightBottom,
+    AboveLeft,
+    AboveCenter,
+    AboveRight,
+    BelowLeft,
+    BelowCenter,
+    BelowRight,
+    Center,
+}
+
+/// The number that VBA has for it.
+pub fn PicturePosition.number(v: PicturePosition) -> i32 {
+    match v { .LeftTop => 0, .LeftCenter => 1, .LeftBottom => 2, .RightTop => 3, .RightCenter => 4, .RightBottom => 5, .AboveLeft => 6, .AboveCenter => 7, .AboveRight => 8, .BelowLeft => 9, .BelowCenter => 10, .BelowRight => 11, .Center => 12 }
+}
+
+pub fn PicturePosition.of_number(number: i64) -> Option<PicturePosition> {
+    for v in [PicturePosition.LeftTop, .LeftCenter, .LeftBottom, .RightTop, .RightCenter, .RightBottom, .AboveLeft, .AboveCenter, .AboveRight, .BelowLeft, .BelowCenter, .BelowRight, .Center] { if v.number().to_i64() == number { return .Some(v) } }
+    .None
+}

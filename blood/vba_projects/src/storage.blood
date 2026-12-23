@@ -1,0 +1,181 @@
+/// The compound file that a project is, and the folders in older Office files that hold one.
+namespace vba_projects
+
+/// A project becomes a part of a newer file, and those aren't larger than this.
+pub const MAX_PROJECT_BYTES: u64 = office_files.MAX_BINARY_PART
+priv const MAX_STORED: u64 = 20000
+
+/// A storage or a stream of a project.
+struct Kept {
+    /// Such as `VBA/dir`.
+    path: str,
+    is_storage: bool,
+    data: Vec<u8> = [],
+    clsid: [u8; 16] = [0; 16],
+    state_bits: u32 = 0,
+    created: u64 = 0,
+    modified: u64 = 0,
+}
+
+/// Everything in the compound file of a project. Paths are followed without regard to case.
+pub struct Storage {
+    priv root: Kept,
+    /// By the path in small letters.
+    priv kept: std.BTreeMap<str, Kept>,
+}
+
+fn key_of_path(path: str) -> str { std.text.lower(path) }
+
+/// Opens a compound file, which has [[office_files.MAX_COMPOUND_DEPTH]] levels at most. Forms may hold frames that hold frames.
+fn open_file(move bytes: Vec<u8>) -> office_files.CompoundFile fails { Error } {
+    office_files.CompoundFile.open(bytes) catch {
+        office_files.Error { message } => fail if message.contains("too many") { too_large() } else { damaged() }
+    }
+}
+
+/// The folder with the project: the file itself, or a folder at its top such as `_VBA_PROJECT_CUR` of a workbook or `Macros`
+/// of a document. Folders further in belong to files that are embedded in this one.
+fn project_folder(file: office_files.CompoundFile) -> Option<str> {
+    if file.is_stream("VBA/dir") { return .Some("") }
+    for entry in file.children("") {
+        if entry.is_storage && file.is_stream("${entry.name}/VBA/dir") { return .Some("${entry.name}") }
+    }
+    .None
+}
+
+/// Whether a compound file is or holds a project.
+pub fn has_project(move bytes: Vec<u8>) -> bool {
+    let file = office_files.CompoundFile.open(bytes) catch { office_files.Error { .. } => return false }
+    project_folder(file).is_some()
+}
+
+/// The `vbaProject.bin` for a newer file, made from the project in an older `.doc` or `.xls`. None when the file has no macros.
+/// A `.ppt` packs its project once more, so that has to be unpacked first.
+///
+/// The content is copied as it is, with forms, references, passwords and compiled code.
+pub fn extract_project(move ole: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
+    match Storage.open(ole)? { .Some(storage) => .Some(storage.write()?), .None => .None }
+}
+
+/// Whether a name would lead elsewhere when a path with it is followed.
+fn is_bad_name(name: str) -> bool {
+    name == "" || name == "." || name == ".." || name.contains("/") || name.contains("\\") || name.contains(":")
+}
+
+fn keep_entry(e: office_files.CompoundEntry, move path: str) -> Kept {
+    Kept { path, is_storage: e.is_storage, clsid: e.clsid, state_bits: e.state_bits, created: e.created, modified: e.modified }
+}
+
+/// Reads the project of a compound file, which may be a `vbaProject.bin` or an older Office file. None when there is no
+/// project.
+pub fn Storage.open(move bytes: Vec<u8>) -> Option<Storage> fails { Error } {
+    let file = open_file(bytes)?
+    let .Some(folder) = project_folder(file) else { return .None }
+    let .Some(top) = file.entry(folder) else { fail damaged() }
+    let storage = Storage { root: keep_entry(top, ""), kept: std.BTreeMap.new() }
+    let from = if top.path == "" { 0 } else { top.path.len() + 1 }
+    let left = MAX_PROJECT_BYTES
+    let entries = file.walk(folder)
+    if entries.len() > MAX_STORED { fail too_large() }
+    for e in entries {
+        if is_bad_name(e.name) { fail damaged() }
+        let path = e.path[from..].clone()
+        let kept = keep_entry(e, path)
+        if !e.is_storage {
+            if e.size > left { fail too_large() }
+            left -= e.size
+            kept.data = file.read(e.path) catch { office_files.Error { .. } => fail damaged() }
+        }
+        storage.kept.insert(key_of_path(kept.path), kept)
+    }
+    .Some(storage)
+}
+
+/// An empty project.
+pub fn Storage.new() -> Storage {
+    let storage = Storage { root: Kept { path: "", is_storage: true }, kept: std.BTreeMap.new() }
+    storage.kept.insert("vba", Kept { path: "VBA", is_storage: true })
+    storage
+}
+
+/// The content of a stream such as `VBA/dir`.
+pub fn Storage.stream(s: Storage, path: str) -> Option<view Vec<u8>> {
+    let found = s.kept.get_view(key_of_path(path))?
+    if found.is_storage { .None } else { .Some(found.data) }
+}
+
+/// Whether there is a stream or a storage with this path.
+pub fn Storage.has(s: Storage, path: str) -> bool { s.kept.contains(key_of_path(path)) }
+
+pub fn Storage.has_storage(s: Storage, path: str) -> bool {
+    match s.kept.get_view(key_of_path(path)) { .Some(found) => found.is_storage, .None => false }
+}
+
+/// The names of the storages at the top, such as those of the forms.
+pub fn Storage.storages(s: Storage) -> Vec<str> {
+    let out: Vec<str> = []
+    s.kept.for_each() { _, kept => if kept.is_storage && !kept.path.contains("/") { out.push("${kept.path}") } }
+    out
+}
+
+/// Changes a stream, or adds one to a storage that is there.
+pub fn Storage.set(mut s: Storage, path: str, move data: Vec<u8>) {
+    let key = key_of_path(path)
+    let kept = s.kept.remove(key) ?? Kept { path: "$path", is_storage: false }
+    kept.is_storage = false
+    kept.data = data
+    s.kept.insert(key, kept)
+}
+
+/// Adds a storage to one that is there.
+pub fn Storage.add_storage(mut s: Storage, path: str) {
+    if !s.has(path) { s.kept.insert(key_of_path(path), Kept { path: "$path", is_storage: true }) }
+}
+
+/// Gives a stream another path, and nothing else in the project.
+pub fn Storage.rename(mut s: Storage, path: str, new: str) {
+    let .Some(kept) = s.kept.remove(key_of_path(path)) else { return }
+    kept.path = "$new"
+    s.kept.insert(key_of_path(new), kept)
+}
+
+/// Takes out a stream, or a storage with everything in it.
+pub fn Storage.remove(mut s: Storage, path: str) {
+    let own = key_of_path(path)
+    s.remove_where() { key => key == own || key.starts_with(own) && key.byte(own.len()) == '/' }
+}
+
+/// Takes out what Office compiled.
+fn Storage.remove_compiled(mut s: Storage) { s.remove_where() { key => key.starts_with("vba/__srp_") } }
+
+/// Takes out what has such a path. `is_gone` gets it in small letters.
+fn Storage.remove_where(mut s: Storage, is_gone: str -> bool) {
+    for key in s.kept.keys_cloned() { if is_gone(key) { let _ = s.kept.remove(key) } }
+}
+
+/// The project as a file of its own, as newer Office files hold it.
+pub fn Storage.write(s: Storage) -> Vec<u8> fails { Error } {
+    let bytes = try { s.build()?.write()? } catch { office_files.Error { .. } => fail damaged() }
+    if bytes.len() > MAX_PROJECT_BYTES { fail too_large() }
+    bytes
+}
+
+/// Office itself writes the older version of the format, with small sectors.
+fn Storage.build(s: Storage) -> office_files.CompoundFile fails { office_files.Error } {
+    let file = office_files.CompoundFile.new(.Small)
+    write_marks(mut file, s.root)?
+    // A storage comes before what is in it, as its path is the start of theirs.
+    s.kept.for_each() { _, kept =>
+        if kept.is_storage { file.make_storage(kept.path)? } else { file.put(kept.path, kept.data)? }
+        write_marks(mut file, kept)?
+    }
+    file
+}
+
+fn write_marks(mut file: office_files.CompoundFile, kept: Kept) fails { office_files.Error } {
+    if kept.is_storage {
+        file.set_clsid(kept.path, kept.clsid)?
+        file.set_times(kept.path, kept.created, kept.modified)?
+    }
+    if kept.state_bits != 0 { file.set_state_bits(kept.path, kept.state_bits)? }
+}

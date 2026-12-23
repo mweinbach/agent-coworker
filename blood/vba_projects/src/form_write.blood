@@ -1,0 +1,413 @@
+/// Saves the controls of a form in the way that [[read_forms]] reads them.
+namespace vba_projects
+
+/// The settings that a number for several of them always has.
+priv const FIXED_BITS: u32 = 1 | 1 << 4
+/// These keep selections as they usually are.
+priv const SELECTION_BITS: u32 = 1 << 26 | 1 << 27
+priv const USUAL_POSITION: u32 = 0x70001
+
+fn hundredths_of(points: f32) -> i32 { (points.to_f64() * 2540.0 / 72.0).round().to_i32_sat() }
+
+fn bits_of(number: i16) -> u16 { (number.to_i32() & 0xffff).to_u16() }
+
+/// The values of one block. They must be given in the order of the file, and those that are as usual are left out.
+struct Fields { mask: u64 = 0, short: Vec<u8> = [], long: Vec<u8> = [] }
+
+fn Fields.flag(mut f: Fields, bit: u64, is_set: bool) { if is_set { f.mask |= 1 << bit } }
+
+fn Fields.byte(mut f: Fields, bit: u64, value: i32, usual: i32) {
+    if value == usual { return }
+    f.flag(bit, true)
+    f.short.push((value & 0xff).to_u8())
+}
+
+fn Fields.short(mut f: Fields, bit: u64, value: u16, usual: u16) {
+    if value == usual { return }
+    f.flag(bit, true)
+    if f.short.len() % 2 != 0 { f.short.push(0) }
+    f.short.push_u16_le(value)
+}
+
+fn Fields.long(mut f: Fields, bit: u64, value: u32, usual: u32) { if value != usual { f.put_long(bit, value) } }
+
+fn Fields.put_long(mut f: Fields, bit: u64, value: u32) {
+    f.flag(bit, true)
+    fill_up(mut f.short)
+    f.short.push_u32_le(value)
+}
+
+fn Fields.color(mut f: Fields, bit: u64, value: OleColor, usual: OleColor) { f.long(bit, value.to_ole(), usual.to_ole()) }
+
+/// The mark for a picture or a font that follows the block.
+fn Fields.mark(mut f: Fields, bit: u64, is_there: bool) { f.short(bit, if is_there { 0xffff } else { 0 }, 0) }
+
+/// The length of a text. The text itself comes later, with [[Fields.text]].
+fn Fields.length(mut f: Fields, bit: u64, text: str) {
+    let made = letters_in(text)
+    f.long(bit, made.bytes.len().to_u32() | if made.is_one_byte { ONE_BYTE } else { 0 }, 0)
+}
+
+fn Fields.text(mut f: Fields, text: str) {
+    f.long.push_bytes(letters_in(text).bytes)
+    fill_up(mut f.long)
+}
+
+fn Fields.pair(mut f: Fields, bit: u64, x: f32, y: f32) {
+    f.flag(bit, true)
+    f.long.push_u32_le(hundredths_of(x).cast_unsigned())
+    f.long.push_u32_le(hundredths_of(y).cast_unsigned())
+}
+
+fn Fields.finish(mut f: Fields, version: u16, mask_size: u64) -> Vec<u8> fails { Error } {
+    fill_up(mut f.short)
+    let size = mask_size + f.short.len() + f.long.len()
+    if size > 0xffff { fail error("A control has too much text.") }
+    let out: Vec<u8> = []
+    out.push_u16_le(version)
+    out.push_u16_le(size.to_u16())
+    out.push_u32_le((f.mask & 0xffffffff).to_u32())
+    if mask_size == 8 { out.push_u32_le((f.mask >> 32).to_u32()) }
+    out.push_bytes(f.short)
+    out.push_bytes(f.long)
+    out
+}
+
+/// Adds zeros up to a multiple of four.
+fn fill_up(mut bytes: Vec<u8>) { while bytes.len() % 4 != 0 { bytes.push(0) } }
+
+/// The bytes of a text, and whether each letter has only one.
+struct Letters { bytes: Vec<u8>, is_one_byte: bool }
+
+fn letters_in(text: str) -> Letters {
+    let bytes: Vec<u8> = []
+    for c in text.chars() {
+        if c > 0xff { return Letters { bytes: wide(text), is_one_byte: false } }
+        bytes.push(c.to_u8())
+    }
+    let is_one_byte = !bytes.is_empty()
+    Letters { bytes, is_one_byte }
+}
+
+/// Texts in a row, each with its own length.
+fn letters_in_all(texts: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for text in texts {
+        let made = letters_in(text)
+        let count = made.bytes.len().to_u32()
+        out.push_u32_le(if made.is_one_byte { count | ONE_BYTE } else { count / 2 })
+        out.push_bytes(made.bytes)
+        fill_up(mut out)
+    }
+    out
+}
+
+/// A letter as a number of two bytes, or 0 for none and for one that needs more.
+fn number_of_letter(letter: Option<u32>) -> u16 {
+    match letter { .Some(c) => if c <= 0xffff && is_char(c) { c.to_u16() } else { 0 }, .None => 0 }
+}
+
+fn push_picture(mut out: Vec<u8>, look: Look) {
+    let .Some(picture) = look.picture else { return }
+    out.push_bytes(PICTURE_ID[..])
+    out.push_u32_le(PICTURE_MARK)
+    out.push_u32_le(picture.bytes.len().to_u32())
+    out.push_bytes(picture.bytes)
+}
+
+fn font_flags(font: Font) -> u32 {
+    (if font.is_italic { 2 } else { 0 }) | (if font.is_underlined { 4 } else { 0 }) | (if font.is_struck { 8 } else { 0 })
+}
+
+/// The font of a form. Its name is in the encoding of the project.
+fn push_form_font(mut out: Vec<u8>, font: Font, encoder: code_pages.Encoder) fails { Error } {
+    let name: Vec<u8> = []
+    for c in font.name.chars() {
+        let bytes = encoder.encode(std.text.from_scalar(c)) catch { code_pages.Lost { char } => fail form_cannot_store(char) }
+        // A name has no more letters than this in a file.
+        if name.len() + bytes.len() > 31 { break }
+        name.push_bytes(bytes)
+    }
+    out.push_bytes(FONT_ID[..])
+    out.push(1)
+    out.push_u16_le(font.char_set.to_u16())
+    out.push(font_flags(font).to_u8())
+    out.push_u16_le(font.weight)
+    out.push_u32_le((font.size * 10000.0).round().to_f64().to_u32_sat())
+    out.push(name.len().to_u8())
+    out.push_bytes(name)
+}
+
+fn form_cannot_store(lost: u32) -> Error {
+    error("The macros in this file cannot store the character “${std.text.from_scalar(lost)}” in a form.")
+}
+
+fn push_text_font(mut out: Vec<u8>, control: Control) fails { Error } {
+    let usual = Font {}
+    let name = if control.look.font.name == usual.name { "" } else { control.look.font.name.clone() }
+    let fields = Fields {}
+    // A name that is empty is another name too, and it has no letters.
+    if control.look.font.name != usual.name { fields.length(0, name) }
+    fields.long(1, font_flags(control.look.font) | if control.look.font.is_bold() { 1 } else { 0 }, 0)
+    fields.long(2, (control.look.font.size * 20.0).round().to_f64().to_u32_sat(), 160)
+    fields.byte(4, control.look.font.char_set.to_i32(), usual.char_set.to_i32())
+    fields.byte(6, match control.text_align { .Left => 1, .Right => 2, .Center => 3 }, 1)
+    fields.short(7, control.look.font.weight, usual.weight)
+    fields.text(name)
+    out.push_bytes(fields.finish(CONTROL_BLOCK, 4)?)
+}
+
+fn bit_if(bit: u32, is_set: bool) -> u32 { if is_set { bit } else { 0 } }
+
+/// The settings that a control keeps in one number.
+fn settings_of(control: Control) -> u32 {
+    let shared = FIXED_BITS | bit_if(BIT_ENABLED, control.is_enabled) | bit_if(BIT_LOCKED, control.is_locked)
+        | bit_if(BIT_OPAQUE, control.look.is_opaque) | bit_if(BIT_WORD_WRAP, control.word_wrap)
+        | bit_if(BIT_AUTO_SIZE, control.auto_size && !(control.kind is .Image(_)))
+        | bit_if(SELECTION_BITS, control.kind.is_text())
+    let is_combo = control.kind is .ComboBox(_)
+    shared | match control.kind {
+        .TextBox(text) => BIT_EDITABLE | bit_if(BIT_MULTI_LINE, text.is_multi_line)
+            | bit_if(BIT_ENTER_MAKES_LINE, text.enter_makes_line) | bit_if(BIT_RECALLS_SELECTION, text.recalls_selection)
+            | bit_if(BIT_TAB_TYPES_TAB, text.tab_types_tab) | bit_if(BIT_AUTO_TAB, text.auto_tab)
+            | bit_if(BIT_HIDE_SELECTION, text.hide_selection) | bit_if(BIT_INTEGRAL_HEIGHT, text.integral_height)
+        .ComboBox(list) | .ListBox(list) => BIT_HIDE_SELECTION | bit_if(BIT_EDITABLE, is_combo && !list.is_drop_down_list)
+            | bit_if(BIT_COLUMN_HEADS, list.column_heads) | bit_if(BIT_MATCH_REQUIRED, list.match_required)
+            | bit_if(BIT_RECALLS_SELECTION, list.recalls_selection) | bit_if(BIT_INTEGRAL_HEIGHT, list.integral_height)
+        .CheckBox(choice) | .OptionButton(choice) | .ToggleButton(choice) =>
+            BIT_HIDE_SELECTION | BIT_INTEGRAL_HEIGHT | bit_if(BIT_CAPTION_LEFT, choice.is_caption_left)
+        _ => 0
+    }
+}
+
+fn Fields.settings(mut f: Fields, bit: u64, control: Control) { f.long(bit, settings_of(control), usual_settings(control.kind)) }
+
+fn usual_look(control: Control) -> Look { Control.new("", control.kind.clone()).look }
+
+/// The bytes of a control that has no others inside.
+fn leaf_bytes(control: Control) -> Vec<u8> fails { Error } {
+    match control.kind {
+        .Label => label_bytes(control)?
+        .CommandButton(button) => button_bytes(control, button.take_focus_on_click)?
+        .Image(fit) => image_bytes(control, fit)?
+        .ScrollBar(range) => scroll_bar_bytes(control, range)?
+        .SpinButton(range) => spin_button_bytes(control, range)?
+        .TabStrip(strip) => tab_strip_bytes(control, strip)?
+        _ => text_control_bytes(control)?
+    }
+}
+
+fn button_bytes(control: Control, takes_focus: bool) -> Vec<u8> fails { Error } {
+    let usual = usual_look(control)
+    let f = Fields {}
+    f.color(0, control.look.fore_color, usual.fore_color)
+    f.color(1, control.look.back_color, usual.back_color)
+    f.settings(2, control)
+    f.length(3, control.caption)
+    f.long(4, PICTURE_POSITIONS[control.picture_position.number().to_u64()], USUAL_POSITION)
+    f.byte(6, control.look.mouse_pointer.to_i32(), 0)
+    f.mark(7, control.look.picture is .Some(_))
+    f.short(8, number_of_letter(control.accelerator), 0)
+    f.flag(9, !takes_focus)
+    f.text(control.caption)
+    f.pair(5, control.width, control.height)
+    let out = f.finish(CONTROL_BLOCK, 4)?
+    push_picture(mut out, control.look)
+    push_text_font(mut out, control)?
+    out
+}
+
+fn label_bytes(control: Control) -> Vec<u8> fails { Error } {
+    let usual = usual_look(control)
+    let f = Fields {}
+    f.color(0, control.look.fore_color, usual.fore_color)
+    f.color(1, control.look.back_color, usual.back_color)
+    f.settings(2, control)
+    f.length(3, control.caption)
+    f.long(4, PICTURE_POSITIONS[control.picture_position.number().to_u64()], USUAL_POSITION)
+    f.byte(6, control.look.mouse_pointer.to_i32(), 0)
+    f.color(7, control.look.border_color, usual.border_color)
+    f.short(8, if control.look.has_border { 1 } else { 0 }, 0)
+    f.short(9, control.look.special_effect.number().to_u16(), 0)
+    f.mark(10, control.look.picture is .Some(_))
+    f.short(11, number_of_letter(control.accelerator), 0)
+    f.text(control.caption)
+    f.pair(5, control.width, control.height)
+    let out = f.finish(CONTROL_BLOCK, 4)?
+    push_picture(mut out, control.look)
+    push_text_font(mut out, control)?
+    out
+}
+
+fn image_bytes(control: Control, fit: PictureFit) -> Vec<u8> fails { Error } {
+    let usual = usual_look(control)
+    let f = Fields {}
+    f.flag(2, control.auto_size)
+    f.color(3, control.look.border_color, usual.border_color)
+    f.color(4, control.look.back_color, usual.back_color)
+    f.byte(5, if control.look.has_border { 1 } else { 0 }, 1)
+    f.byte(6, control.look.mouse_pointer.to_i32(), 0)
+    f.byte(7, fit.size_mode.number(), PictureSizeMode.Clip.number())
+    f.byte(8, control.look.special_effect.number(), 0)
+    f.mark(10, control.look.picture is .Some(_))
+    f.byte(11, fit.align.number(), PictureAlign.Center.number())
+    f.flag(12, fit.is_tiled)
+    f.settings(13, control)
+    f.pair(9, control.width, control.height)
+    let out = f.finish(CONTROL_BLOCK, 4)?
+    push_picture(mut out, control.look)
+    out
+}
+
+fn scroll_bar_bytes(control: Control, range: Range) -> Vec<u8> fails { Error } {
+    let usual = usual_look(control)
+    let on: u32 = if control.is_enabled { 1 } else { 0 }
+    let f = Fields {}
+    f.color(0, control.look.fore_color, usual.fore_color)
+    f.color(1, control.look.back_color, usual.back_color)
+    f.settings(2, control)
+    f.byte(4, control.look.mouse_pointer.to_i32(), 0)
+    f.long(5, range.min.cast_unsigned(), 0)
+    f.long(6, range.max.cast_unsigned(), Range {}.max.cast_unsigned())
+    f.long(7, range.value.cast_unsigned(), 0)
+    f.long(9, on, 1)
+    f.long(10, on, 1)
+    f.long(11, range.small_change.cast_unsigned(), 1)
+    f.long(12, range.large_change.cast_unsigned(), 1)
+    f.long(13, range.orientation.number().cast_unsigned(), Orientation.Auto.number().cast_unsigned())
+    f.short(14, if range.is_thumb_proportional { 0xffff } else { 0 }, 0xffff)
+    f.long(15, range.delay, 50)
+    f.pair(3, control.width, control.height)
+    f.finish(CONTROL_BLOCK, 4)?
+}
+
+fn spin_button_bytes(control: Control, range: Range) -> Vec<u8> fails { Error } {
+    let usual = usual_look(control)
+    let on: u32 = if control.is_enabled { 1 } else { 0 }
+    let f = Fields {}
+    f.color(0, control.look.fore_color, usual.fore_color)
+    f.color(1, control.look.back_color, usual.back_color)
+    f.settings(2, control)
+    f.long(5, range.min.cast_unsigned(), 0)
+    f.long(6, range.max.cast_unsigned(), Range.spin_button().max.cast_unsigned())
+    f.long(7, range.value.cast_unsigned(), 0)
+    f.long(8, on, 1)
+    f.long(9, on, 1)
+    f.long(10, range.small_change.cast_unsigned(), 1)
+    f.long(11, range.orientation.number().cast_unsigned(), Orientation.Auto.number().cast_unsigned())
+    f.long(12, range.delay, 50)
+    f.byte(14, control.look.mouse_pointer.to_i32(), 0)
+    f.pair(3, control.width, control.height)
+    f.finish(CONTROL_BLOCK, 4)?
+}
+
+/// A list of texts, or nothing when all of them are empty.
+fn list_bytes(move texts: Vec<str>) -> Vec<u8> {
+    for text in texts { if text != "" { return letters_in_all(texts) } }
+    []
+}
+
+fn letter_text(letter: Option<u32>) -> str {
+    match letter { .Some(c) => if is_char(c) { std.text.from_scalar(c) } else { "" }, .None => "" }
+}
+
+fn tab_strip_bytes(control: Control, strip: TabStrip) -> Vec<u8> fails { Error } {
+    let usual = usual_look(control)
+    let count = strip.tabs.len().to_u32()
+    let captions = letters_in_all([tab.caption.clone() for tab in strip.tabs])
+    let tips = list_bytes([tab.control_tip.clone() for tab in strip.tabs])
+    let names = list_bytes([tab.name.clone() for tab in strip.tabs])
+    let tags = list_bytes([tab.tag.clone() for tab in strip.tabs])
+    let letters = list_bytes([letter_text(tab.accelerator) for tab in strip.tabs])
+
+    let f = Fields {}
+    f.long(0, match strip.look.selected { .Some(n) => std.num.min(n, 0xffffffff).to_u32(), .None => 0xffffffff }, 0xffffffff)
+    f.color(1, control.look.back_color, usual.back_color)
+    f.color(2, control.look.fore_color, usual.fore_color)
+    f.long(5, captions.len().to_u32(), 0)
+    f.byte(6, control.look.mouse_pointer.to_i32(), 0)
+    f.long(8, strip.look.side.number().to_u32(), 0)
+    f.long(9, strip.look.style.number().to_u32(), 0)
+    f.flag(10, strip.look.is_multi_row)
+    f.long(11, hundredths_of(strip.look.tab_width).cast_unsigned(), 0)
+    f.long(12, hundredths_of(strip.look.tab_height).cast_unsigned(), 0)
+    f.flag(13, !strip.look.shows_tips)
+    f.long(15, tips.len().to_u32(), 0)
+    f.long(17, names.len().to_u32(), 0)
+    f.settings(18, control)
+    // The font is saved with the control.
+    f.flag(19, true)
+    f.long(20, count, 0)
+    f.long(21, tags.len().to_u32(), 0)
+    f.long(22, count, 0)
+    f.long(23, letters.len().to_u32(), 0)
+    f.pair(4, control.width, control.height)
+    f.long.push_bytes(captions)
+    f.long.push_bytes(tips)
+    f.long.push_bytes(names)
+    f.long.push_bytes(tags)
+    f.long.push_bytes(letters)
+    let out = f.finish(CONTROL_BLOCK, 4)?
+    push_text_font(mut out, control)?
+    for tab in strip.tabs { out.push_u32_le(bit_if(1, tab.is_visible) | bit_if(2, tab.is_enabled)) }
+    out
+}
+
+/// Text boxes, lists, check boxes, option buttons, and toggle buttons.
+fn text_control_bytes(control: Control) -> Vec<u8> fails { Error } {
+    let usual = usual_look(control)
+    let list = match control.kind { .ListBox(own) | .ComboBox(own) => own.clone(), _ => List {} }
+    let text = match control.kind {
+        .TextBox(own) => TextBox { ..own }
+        _ => TextBox { max_length: list.max_length }
+    }
+    let choice = match control.kind { .CheckBox(own) | .OptionButton(own) | .ToggleButton(own) => own.clone(), _ => Choice {} }
+    let style = std.num.max(style_of(control.kind), 1).to_i32()
+    let multi_select: MultiSelect = if choice.is_triple_state { .Multi } else { list.multi_select }
+
+    let f = Fields {}
+    f.settings(0, control)
+    f.color(1, control.look.back_color, usual.back_color)
+    f.color(2, control.look.fore_color, usual.fore_color)
+    f.long(3, text.max_length, 0)
+    f.byte(4, if control.look.has_border { 1 } else { 0 }, 0)
+    f.byte(5, text.scroll_bars.number(), 0)
+    f.byte(6, if style == 3 && list.is_drop_down_list { 7 } else { style }, 1)
+    f.byte(7, control.look.mouse_pointer.to_i32(), 0)
+    f.short(9, number_of_letter(text.password_char), 0)
+    f.long(10, hundredths_of(list.list_width).cast_unsigned(), 0)
+    f.short(11, list.bound_column, 1)
+    f.short(12, bits_of(list.text_column), 0xffff)
+    f.short(13, bits_of(list.column_count), 1)
+    f.short(14, list.list_rows, 8)
+    if list.column_widths.len() > 0xffff { fail error("A list has too many columns.") }
+    f.short(15, list.column_widths.len().to_u16(), 0)
+    f.byte(16, list.match_entry.number(), 2)
+    f.byte(17, list.list_style.number(), 0)
+    f.byte(18, list.show_drop_button.number(), 0)
+    f.byte(21, multi_select.number(), 0)
+    f.length(22, control.value)
+    f.length(23, control.caption)
+    f.long(24, PICTURE_POSITIONS[control.picture_position.number().to_u64()], USUAL_POSITION)
+    f.color(25, control.look.border_color, usual.border_color)
+    f.long(26, control.look.special_effect.number().to_u32(), SpecialEffect.Sunken.number().to_u32())
+    f.mark(28, control.look.picture is .Some(_))
+    f.short(29, number_of_letter(control.accelerator), 0)
+    // Always there, and without a meaning.
+    f.flag(31, true)
+    f.length(32, choice.group_name)
+    f.pair(8, control.width, control.height)
+    f.text(control.value)
+    f.text(control.caption)
+    f.text(choice.group_name)
+    let out = f.finish(CONTROL_BLOCK, 8)?
+    push_picture(mut out, control.look)
+    push_text_font(mut out, control)?
+    for width in list.column_widths {
+        let column = Fields {}
+        let number = match width { .Some(points) => hundredths_of(points), .None => -1 }
+        column.long(0, number.cast_unsigned(), 0xffffffff)
+        out.push_bytes(column.finish(CONTROL_BLOCK, 4)?)
+    }
+    out
+}

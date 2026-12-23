@@ -1,0 +1,226 @@
+/// The lines of a module that the VBA editor hides. They hold its name, how a class can be used, and descriptions and
+/// keyboard shortcuts of its procedures.
+namespace vba_projects
+
+priv const ATTRIBUTE: str = "attribute "
+priv const CLASS_BASE: str = "Attribute VB_Base = \"0{FCFB3D2A-A0FA-1068-A738-08002B3371B5}\""
+
+/// Whether the VBA editor hides a line.
+pub fn is_hidden(line: str) -> bool {
+    let own = space_free_start(line)
+    if own.len() < ATTRIBUTE.len() || !own.is_char_boundary(ATTRIBUTE.len()) { return false }
+    if !std.text.eq_ignore_ascii_case(own[..ATTRIBUTE.len()], ATTRIBUTE) { return false }
+    let small = std.text.ascii_lower_str(line)
+    small.contains("=") && small.contains("vb_")
+}
+
+/// What a hidden line is about, in small letters: `hello` in `Attribute Hello.VB_Description = "…"`, or nothing for the module
+/// itself.
+fn member_of(line: str) -> Option<str> {
+    let own = space_free(line)
+    if own.len() < ATTRIBUTE.len() { return .None }
+    let (name, _) = split_at(own[ATTRIBUTE.len()..], "=")?
+    let (member, _) = split_at(name, ".")?
+    .Some(std.text.lower(space_free(member)))
+}
+
+/// The text that the VBA editor shows. A file that was exported from it starts with more lines that are not code.
+fn shown_text(source: str) -> str {
+    let lines = lines_of(source)
+    let head: u64 = 0
+    if source.starts_with("VERSION ") {
+        for i in 0..lines.len() {
+            if std.text.eq_ignore_ascii_case(space_free(lines[i]), "END") {
+                head = i + 1
+                break
+            }
+        }
+    }
+    let out = std.text.Builder.with_capacity(source.len())
+    let is_first = true
+    for i in head..lines.len() {
+        if is_hidden(lines[i]) { continue }
+        if !is_first { out.push_byte('\n') }
+        is_first = false
+        out.push_str(lines[i])
+    }
+    out.finish()
+}
+
+/// The words of a line of code, in small letters, without texts and comments.
+fn words_of(line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    let is_text = false
+    for c in line.chars() {
+        if c == '"' {
+            is_text = !is_text
+            continue
+        }
+        if is_text { continue }
+        if c == '\'' { break }
+        if c == '_' || std.text.is_alphanumeric(c) {
+            word.push_scalar(c)
+            continue
+        }
+        if word != "" && word != "_" { words.push(std.text.lower(word)) }
+        word = ""
+    }
+    if word != "" && word != "_" { words.push(std.text.lower(word)) }
+    words
+}
+
+/// What a line of code declares.
+@derive(Eq, Show)
+enum Declared {
+    Nothing,
+    /// The kind of procedure and its name, as in `property get item`.
+    Procedure(str),
+    /// Variables, among other words.
+    Variables(Vec<str>),
+}
+
+fn is_modifier(word: str) -> bool {
+    word == "public" || word == "private" || word == "friend" || word == "static" || word == "global" || word == "dim"
+}
+
+fn declared_in(line: str) -> Declared {
+    let words = words_of(line)
+    let start: u64 = 0
+    while start < words.len() && is_modifier(words[start]) { start += 1 }
+    if start == words.len() { return .Nothing }
+    let kind = words[start].clone()
+    if (kind == "sub" || kind == "function") && start + 1 < words.len() { return .Procedure("$kind ${words[start + 1]}") }
+    if kind == "property" && start + 2 < words.len() { return .Procedure("$kind ${words[start + 1]} ${words[start + 2]}") }
+    if start > 0 { .Variables(words) } else { .Nothing }
+}
+
+/// The name in the text of a [[Declared.Procedure]].
+fn name_of_procedure(text: str) -> str { text[(text.rfind(" ") ?? 0) + 1..].clone() }
+
+/// Lines of code that belong together, as each but the last goes on in the next.
+@derive(Copy)
+struct Statement { from: u64, to: u64 }
+
+fn statements_of(lines: Vec<str>) -> Vec<Statement> {
+    let out: Vec<Statement> = []
+    let from: u64 = 0
+    for i in 0..lines.len() {
+        let end = space_free_end(lines[i])
+        if i + 1 < lines.len() && (end.ends_with(" _") || end.ends_with("\t_")) { continue }
+        out.push(Statement { from, to: i + 1 })
+        from = i + 1
+    }
+    out
+}
+
+fn text_of(lines: Vec<str>, s: Statement) -> str {
+    if s.to == s.from + 1 { return lines[s.from].clone() }
+    std.text.join(lines.slice(s.from, s.to), " ")
+}
+
+/// Puts changed code between the hidden lines of the old text. A hidden line about a procedure or a variable stays with it,
+/// and goes when that is gone.
+fn merge_code(old: str, code: str) -> str {
+    let lines = lines_of(old)
+    let header = [line.clone() for line in lines if is_hidden(line) && member_of(line) is .None]
+    build_text(header, lines, code)
+}
+
+/// Takes the line about `key` out of the header of a module.
+fn take_line(mut header: Vec<str>, key: str) -> Option<str> {
+    for i in 0..header.len() {
+        if words_of(header[i]).contains(std.text.lower(key)) { return try { header.remove(i)? }.ok() }
+    }
+    .None
+}
+
+/// The text of a new module. Hidden lines in the code count, so exported code keeps its meaning.
+fn new_module_text(name: str, is_class: bool, code: str) -> str {
+    let lines = lines_of(code)
+    let own = [space_free(line) for line in lines if is_hidden(line) && member_of(line) is .None]
+    let _ = take_line(mut own, "VB_Name")
+    let header: Vec<str> = [name_line(name)]
+    if is_class {
+        header.push(take_line(mut own, "VB_Base") ?? CLASS_BASE.clone())
+        for key in ["VB_GlobalNameSpace", "VB_Creatable", "VB_PredeclaredId", "VB_Exposed", "VB_TemplateDerived", "VB_Customizable"] {
+            header.push(take_line(mut own, key) ?? "Attribute $key = False")
+        }
+    }
+    header.append_cloned(own)
+    build_text(header, lines, code)
+}
+
+fn name_line(name: str) -> str { "Attribute VB_Name = \"$name\"" }
+
+/// The same text with another name for the module.
+fn renamed_text(source: str, name: str) -> str {
+    let out = std.text.Builder.with_capacity(source.len() + 64)
+    push_line(mut out, name_line(name))
+    for line in lines_of(source) {
+        if is_hidden(line) && member_of(line) is .None && words_of(line).contains("vb_name") { continue }
+        push_line(mut out, line)
+    }
+    out.finish()
+}
+
+fn push_line(mut out: std.text.Builder, line: str) {
+    out.push_str(line)
+    out.push_str("\r\n")
+}
+
+/// The hidden lines about what is declared in a text.
+struct Hidden {
+    /// By what they are about: a procedure such as `sub hello`, or `= name` for a variable. Each has its lines by number.
+    owners: std.BTreeMap<str, Vec<u64>>,
+}
+
+fn key_of_variable(name: str) -> str { "= $name" }
+
+/// Finds for each hidden line the last declaration before it that has its name.
+fn hidden_members(source: Vec<str>) -> Hidden {
+    let out = Hidden { owners: std.BTreeMap.new() }
+    let latest: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for s in statements_of(source) {
+        if is_hidden(source[s.from]) {
+            let .Some(member) = member_of(source[s.from]) else { continue }
+            let .Some(owner) = latest.get_cloned(member) else { continue }
+            let own = out.owners.remove(owner) ?? []
+            own.push(s.from)
+            out.owners.insert(owner, own)
+            continue
+        }
+        match declared_in(text_of(source, s)) {
+            .Nothing => {}
+            .Procedure(text) => latest.insert(name_of_procedure(text), text)
+            .Variables(words) => for word in words { latest.insert("$word", key_of_variable(word)) }
+        }
+    }
+    out
+}
+
+/// The lines about what a statement declares. They are given once.
+fn Hidden.take(mut h: Hidden, declared: Declared) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match declared {
+        .Nothing => {}
+        .Procedure(text) => return h.owners.remove(text) ?? []
+        .Variables(words) => for word in words { out.append_copy(h.owners.remove(key_of_variable(word)) ?? []) }
+    }
+    out.sort()
+    out
+}
+
+/// `source` is where the hidden lines about members come from.
+fn build_text(header: Vec<str>, source: Vec<str>, code: str) -> str {
+    let hidden = hidden_members(source)
+    let lines = lines_of(shown_text(code))
+    let out = std.text.Builder.with_capacity(code.len() + 256)
+    for line in header { push_line(mut out, line) }
+    for s in statements_of(lines) {
+        for i in s.from..s.to { push_line(mut out, lines[i]) }
+        if hidden.owners.is_empty() { continue }
+        for at in hidden.take(declared_in(text_of(lines, s))) { push_line(mut out, source[at]) }
+    }
+    out.finish()
+}

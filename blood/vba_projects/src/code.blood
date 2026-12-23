@@ -1,0 +1,330 @@
+/// Changes to the code of a project: the text of its modules, and which modules there are.
+///
+/// Only the text of the modules is written. The compiled code that Office keeps beside it is left out, as [MS-OVBA] 2.3.4.1
+/// asks of other programs, and Office makes it again. Everything else, such as references, forms and the protection, stays
+/// as it is.
+namespace vba_projects
+
+/// What VBA takes in one line, and in one module.
+priv const MAX_LINE: u64 = 1023
+priv const MAX_LINES: u64 = 65534
+priv const MAX_NAME: u64 = 31
+/// Says that there is no compiled code.
+priv const NOT_COMPILED: [u8; 7] = [0xcc, 0x61, 0xff, 0xff, 0, 0, 0]
+
+/// One change to the code of a project. [[read_change]] makes one from JSON.
+@derive(Eq, Show)
+pub enum CodeChange {
+    /// Gives a module new text, without the lines that the VBA editor hides.
+    Set { module: str, code: str },
+    /// Changes a piece of text that is in a module once.
+    Replace { module: str, find: str, replace: str },
+    /// Adds a plain module or a class.
+    Add { name: str, kind: ModuleKind, code: str },
+    Rename { module: str, name: str },
+    Remove { module: str },
+}
+
+/// What it did, for the report.
+pub fn CodeChange.done(change: CodeChange) -> str {
+    match change {
+        .Set { module, .. } | .Replace { module, .. } => "Changed the code of $module."
+        .Add { name, .. } => "Added the module $name."
+        .Rename { module, name } => "Renamed the module $module to $name."
+        .Remove { module } => "Deleted the module $module."
+    }
+}
+
+/// The module that a change gives code to, if it does.
+fn CodeChange.target(change: CodeChange) -> Option<str> {
+    match change {
+        .Set { module, .. } | .Replace { module, .. } => .Some("$module")
+        .Add { name, .. } => .Some("$name")
+        .Rename { .. } | .Remove { .. } => .None
+    }
+}
+
+/// A mistake in the code of a module.
+@derive(Eq, Show)
+pub struct Mistake {
+    pub module: str,
+    pub line: u32,
+    pub text: str,
+}
+
+/// The first mistake in each module that the changes gave code to. `check` reads the text of a module as the language does:
+/// it gets the module and the constants of the project, and gives the line and the text of the first mistake, or none.
+pub fn find_mistakes(project: Project, changes: [CodeChange], check: (Module, str) -> Option<(u32, str)>) -> Vec<Mistake> {
+    let out: Vec<Mistake> = []
+    for i in 0..project.modules.len() {
+        let is_changed = false
+        for change in changes {
+            if change.target() is .Some(name) && is_same_name(space_free(name), project.modules[i].name) { is_changed = true }
+        }
+        if !is_changed { continue }
+        if check(project.modules[i], project.constants) is .Some((line, text)) {
+            out.push(Mistake { module: "${project.modules[i].name}", line, text })
+        }
+    }
+    out
+}
+
+/// Changes the code of a `vbaProject.bin`. None when nothing is different afterwards. A project that is protected needs its
+/// password.
+///
+/// Mistakes in the code don't stop a change, as Excel saves such code too. [[find_mistakes]] tells them afterwards.
+pub fn change_code(move project: Vec<u8>, changes: [CodeChange], password: Option<str>) -> Option<Vec<u8>> fails { Error } {
+    let .Some(parts) = Parts.read(project)? else { fail damaged() }
+    if parts.lock().refusal(password) is .Some(reason) { fail error(reason) }
+    let coder = Coder.new(parts)?
+    for change in changes { coder.apply(change)? }
+    if !coder.is_changed { return .None }
+    let made = coder.write()?
+    // Macros that cannot be read back must not replace those that can.
+    if parse_project(made.clone())? is .None { fail damaged() }
+    .Some(made)
+}
+
+struct Coder {
+    parts: Parts,
+    is_changed: bool = false,
+    /// How much text all modules together may still have.
+    left: u64 = MAX_SOURCE_BYTES,
+}
+
+/// Takes the compiled code away from every module, so that only text is left.
+fn Coder.new(move parts: Parts) -> Coder fails { Error } {
+    // A stream that two modules share is cut once. When they disagree on where the text starts, one of them is wrong.
+    let done: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for entry in parts.dir.modules() {
+        let path = module_path(entry.stream)?
+        let .Some(own) = parts.storage.stream(path) else { fail damaged() }
+        if done.get_cloned(key_of_path(path)) is .Some(offset) {
+            if offset != entry.offset { fail damaged() }
+            continue
+        }
+        done.insert(key_of_path(path), entry.offset)
+        if entry.offset > own.len() { fail damaged() }
+        if entry.offset == 0 { continue }
+        let text = copy_of(own[entry.offset..])
+        parts.storage.set(path, text)
+    }
+    parts.dir.forget_offsets()
+    Coder { parts }
+}
+
+fn Coder.write(mut coder: Coder) -> Vec<u8> fails { Error } {
+    coder.parts.storage.remove_compiled()
+    coder.parts.storage.set("VBA/_VBA_PROJECT", copy_of(NOT_COMPILED))
+    coder.parts.storage.set("VBA/dir", pack(coder.parts.dir.write()))
+    coder.parts.storage.set("PROJECT", coder.parts.list.write())
+    coder.parts.storage.set("PROJECTwm", coder.parts.dir.write_names()?)
+    coder.parts.storage.write()?
+}
+
+/// A module and its place in the directory.
+struct Found { at: u64, entry: Entry }
+
+fn Coder.find(coder: Coder, module: str) -> Found fails { Error } {
+    let all = coder.parts.dir.modules()
+    for at in 0..all.len() { if is_same_name(all[at].name, module) { return Found { at, entry: all[at].clone() } } }
+    fail error("There is no module named “$module”.")
+}
+
+fn Coder.apply(mut coder: Coder, change: CodeChange) fails { Error } {
+    match change {
+        .Set { module, code } => coder.set(module, code)?
+        .Replace { module, find, replace } => coder.replace(module, find, replace)?
+        .Add { name, kind, code } => coder.add(name, kind, code)?
+        .Rename { module, name } => coder.rename(module, name)?
+        .Remove { module } => coder.remove(module)?
+    }
+}
+
+/// How a message shows a character that may be invisible.
+fn show_char(c: u32) -> str {
+    if c == 0 { return "\\0" }
+    let is_plain = c >= 0x20 && !(c >= 0x7f && c < 0xa0) && !(c >= 0x300 && c < 0x370) && !(c >= 0x200b && c < 0x2010)
+        && !(c >= 0x2028 && c < 0x2030) && !(c >= 0x2060 && c < 0x2070) && !(c >= 0xe000 && c < 0xf900) && c != 0xfeff
+    if is_plain { return std.text.from_scalar(c) }
+    let hex = ""
+    std.text.push_hex_u64(mut hex, c.to_u64(), 1)
+    "\\u{$hex}"
+}
+
+/// What gives a character in VBA. `ChrW` takes one unit of UTF-16.
+fn show_call(c: u32) -> str {
+    if c < 0x10000 { return "ChrW($c)" }
+    "ChrW(${0xd7c0 + (c >> 10)}) & ChrW(${0xdc00 + (c & 0x3ff)})"
+}
+
+fn Coder.check_line(coder: Coder, at: u64, line: str) fails { Error } {
+    if at > MAX_LINES { fail error("A module can have $MAX_LINES lines.") }
+    let count: u64 = 0
+    for _ in line.chars() { count += 1 }
+    if count > MAX_LINE { fail error("Line $at is too long. VBA allows $MAX_LINE characters in a line.") }
+    let lost: Option<u32> = if line.contains("\0") { .Some(0) } else { .None }
+    let encoded = try { coder.parts.dir.encode(line)? }
+    if encoded is .Err(e) { lost = .Some(e.char) }
+    if lost is .Some(c) {
+        fail error("Line $at has the character “${show_char(c)}”, which the macros in this file cannot store. In VBA, ${show_call(c)} gives it.")
+    }
+}
+
+/// Writes the whole text of a module, with the hidden lines.
+fn Coder.store(mut coder: Coder, path: str, source: str) fails { Error } {
+    // Lines are counted as the person sees them.
+    let at: u64 = 0
+    for line in lines_of(source) {
+        if is_hidden(line) { continue }
+        at += 1
+        coder.check_line(at, line)?
+    }
+    let bytes = coder.parts.dir.encode(source) catch { code_pages.Lost { .. } => fail error("The macros would be too long.") }
+    if bytes.len() > coder.left { fail error("The macros would be too long.") }
+    coder.left -= bytes.len()
+    coder.parts.storage.set(path, pack(bytes))
+    coder.is_changed = true
+}
+
+/// The code of a module without empty lines at its end.
+fn text_to_compare(source: str) -> str {
+    let text = shown_text(source)
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '\n' { end -= 1 }
+    text[..end].clone()
+}
+
+fn Coder.source(mut coder: Coder, entry: Entry) -> str fails { Error } { coder.parts.source(entry, mut coder.left)? }
+
+fn Coder.set(mut coder: Coder, module: str, code: str) fails { Error } {
+    let entry = coder.find(module)?.entry
+    let old = coder.source(entry)?
+    if text_to_compare(old) == text_to_compare(code) { return }
+    coder.store(module_path(entry.stream)?, merge_code(old, code))?
+}
+
+fn Coder.replace(mut coder: Coder, module: str, find: str, with: str) fails { Error } {
+    let entry = coder.find(module)?.entry
+    let code = shown_text(coder.source(entry)?)
+    let wanted = find.replace("\r\n", "\n")
+    let count = if wanted == "" { 0 } else { std.text.count(code, wanted) }
+    if count != 1 { fail error("The text to replace is in “${entry.name}” $count times. It has to be there exactly once.") }
+    coder.set(module, code.replace(wanted, with))?
+}
+
+fn Coder.add(mut coder: Coder, name: str, kind: ModuleKind, code: str) fails { Error } {
+    if kind != .Standard && kind != .Class { fail error("Only modules and classes can be added.") }
+    let own = coder.free_name(name, .None)?
+    coder.add_module(own, if kind == .Class { .Class } else { .Module }, code)?
+}
+
+/// Adds a module whose name is free.
+fn Coder.add_module(mut coder: Coder, name: str, kind: Listed, code: str) fails { Error } {
+    let stream = coder.free_stream(name, "")
+    coder.parts.dir.add(name, stream, kind != .Module)?
+    coder.parts.list.add(coder.parts.dir.encode_name(name)?, kind)
+    coder.store(module_path(stream)?, new_module_text(name, kind != .Module, code))?
+}
+
+fn Coder.rename(mut coder: Coder, module: str, name: str) fails { Error } {
+    let found = coder.find(module)?
+    let entry = found.entry.clone()
+    match coder.parts.kind(entry) {
+        .Document => fail error("“${entry.name}” belongs to the workbook or a sheet and cannot be renamed here.")
+        .Form => fail error("“${entry.name}” is a form. Rename it in the VBA editor of Excel.")
+        .Standard | .Class => {}
+    }
+    if entry.name == space_free(name) { return }
+    let own = coder.free_name(name, .Some("${entry.name}"))?
+    let source = coder.source(entry)?
+    let stream = coder.free_stream(own, entry.stream)
+    coder.parts.dir.rename(found.at, own, stream)?
+    coder.parts.list.rename(entry.name, coder.parts.dir.encode_name(own)?)
+    let path = module_path(stream)?
+    coder.parts.storage.rename(module_path(entry.stream)?, path)
+    coder.store(path, renamed_text(source, own))?
+}
+
+fn Coder.remove(mut coder: Coder, module: str) fails { Error } {
+    let found = coder.find(module)?
+    let entry = found.entry.clone()
+    let kind = coder.parts.kind(entry)
+    if kind == .Document {
+        fail error("“${entry.name}” belongs to the workbook or a sheet and cannot be deleted. Its code can be emptied.")
+    }
+    coder.parts.dir.remove(found.at)?
+    coder.parts.list.remove(entry.name)
+    coder.parts.storage.remove(module_path(entry.stream)?)
+    // The design of a form is a storage of its own. A name that leads elsewhere isn't followed.
+    if kind == .Form && !is_bad_name(entry.name) && !is_same_name(entry.name, "VBA") { coder.parts.storage.remove(entry.name) }
+    coder.is_changed = true
+}
+
+/// How long a text is in UTF-16.
+fn count_units(text: str) -> u64 {
+    let count: u64 = 0
+    for c in text.chars() { count += if c > 0xffff { 2 } else { 1 } }
+    count
+}
+
+fn is_name(text: str) -> bool {
+    let is_first = true
+    for c in text.chars() {
+        if is_first && !std.text.is_alphabetic(c) { return false }
+        if c != '_' && !std.text.is_alphanumeric(c) { return false }
+        is_first = false
+    }
+    !is_first
+}
+
+/// The name of a new or renamed module, when VBA allows it. `old` is the name that the module has now.
+fn Coder.free_name(coder: Coder, wanted: str, old: Option<str>) -> str fails { Error } {
+    let name = space_free(wanted)
+    if !is_name(name) {
+        fail error("“$name” cannot be the name of a module. Start with a letter, and use only letters, digits, and underscores.")
+    }
+    if count_units(name) > MAX_NAME { fail error("The name of a module can have $MAX_NAME characters.") }
+    if is_reserved(name) { fail error("“$name” is a word of VBA. Choose another name.") }
+    let taken = coder.parts.dir.references()
+    taken.push(coder.parts.dir.name())
+    for entry in coder.parts.dir.modules() {
+        let is_own = if old is .Some(own) { is_same_name(entry.name, own) } else { false }
+        if !is_own { taken.push("${entry.name}") }
+    }
+    for own in taken { if is_same_name(own, name) { fail error("The name “$name” is already in use. Choose another name.") } }
+    name
+}
+
+/// The stream for a module, which has the name of the module unless that is in use.
+fn Coder.free_stream(coder: Coder, name: str, old: str) -> str {
+    if coder.is_free_stream(name, old) { return name.clone() }
+    let short = ""
+    let units: u64 = 0
+    for c in name.chars() {
+        units += if c > 0xffff { 2 } else { 1 }
+        if units > MAX_NAME - 5 { break }
+        short.push_scalar(c)
+    }
+    let n: u64 = 1
+    while !coder.is_free_stream("$short$n", old) { n += 1 }
+    "$short$n"
+}
+
+fn Coder.is_free_stream(coder: Coder, stream: str, old: str) -> bool {
+    is_same_name(stream, old) || !coder.parts.storage.has("VBA/$stream")
+}
+
+/// Whether a procedure or a variable cannot have this name. The VBA editor takes some words that it does not take for
+/// modules, and brackets make a name of any word.
+pub fn is_keyword(word: str) -> bool {
+    is_reserved(word) && !std.text.eq_ignore_ascii_case(word, "Any") && !std.text.eq_ignore_ascii_case(word, "Date")
+}
+
+fn is_reserved(word: str) -> bool {
+    let small = " ${std.text.ascii_lower_str(word)} "
+    word != "" && !word.contains(" ") && RESERVED.contains(small)
+}
+
+/// Words that cannot name a module.
+priv const RESERVED: str = " and any as boolean byref byte byval call case close const currency date declare dim do double each else elseif empty end enum eqv erase event exit false for friend function get global gosub goto if imp implements in integer is let like long loop me mod new next not nothing null on open option optional or paramarray preserve print private public redim resume select set single static stop string sub then to true "

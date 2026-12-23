@@ -1,0 +1,30 @@
+namespace vba_projects
+
+/// The property that holds the signature.
+priv const SIGNATURE: u32 = 0x18
+
+fn number_at(data: [u8], at: u64) -> Option<u64> {
+    if at > data.len || data.len - at < 4 { return .None }
+    .Some(std.bytes.load_u32_le(data, at).to_u64())
+}
+
+/// Whether the macros of an older file (`.doc`, `.xls`, `.ppt`) carry a digital signature.
+///
+/// It is among the properties of the file rather than in the project. Nothing says whether it is a good one.
+pub fn is_signed(move ole: Vec<u8>) -> bool {
+    let file = office_files.CompoundFile.open(ole) catch { office_files.Error { .. } => return false }
+    let data = file.read("\x05DocumentSummaryInformation") catch { office_files.Error { .. } => return false }
+    (signature_size(data) ?? 0) > 0
+}
+
+fn signature_size(data: [u8]) -> Option<u64> {
+    let start = number_at(data, 44)?
+    let count = std.num.min(number_at(data, start + 4)?, 1000)
+    for i in 0..count {
+        let at = start + 8 + i * 8
+        if number_at(data, at)? != SIGNATURE.to_u64() { continue }
+        // The type and size come before the content.
+        return number_at(data, start + number_at(data, at + 4)? + 4)
+    }
+    .None
+}

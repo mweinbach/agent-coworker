@@ -1,0 +1,426 @@
+[
+  [
+    "interop/vba_projects/forms.bin",
+    true,
+    false,
+    [
+      "Entry 00000000-0000-0000-0000-000000000000 0 storage",
+      "Entry/\u0003VBFrame 00000000-0000-0000-0000-000000000000 0 398 468931594d36",
+      "Entry/f 00000000-0000-0000-0000-000000000000 0 1502 8c9e6a4ae3c2",
+      "Entry/i16 00000000-0000-0000-0000-000000000000 0 storage",
+      "Entry/i16/f 00000000-0000-0000-0000-000000000000 0 334 8df70ddf8d1b",
+      "Entry/i16/i02 00000000-0000-0000-0000-000000000000 0 storage",
+      "Entry/i16/i02/f 00000000-0000-0000-0000-000000000000 0 254 a22c984ef579",
+      "Entry/i16/i02/i01 00000000-0000-0000-0000-000000000000 0 storage",
+      "Entry/i16/i02/i01/f 00000000-0000-0000-0000-000000000000 0 1418 1ca3f11db515",
+      "Entry/i16/i02/i01/o 00000000-0000-0000-0000-000000000000 0 1731 c10eeb961136",
+      "Entry/i16/i02/o 00000000-0000-0000-0000-000000000000 0 0 e3b0c44298fc",
+      "Entry/i16/i03 00000000-0000-0000-0000-000000000000 0 storage",
+      "Entry/i16/i03/f 00000000-0000-0000-0000-000000000000 0 170 2c2e872f0663",
+      "Entry/i16/i03/o 00000000-0000-0000-0000-000000000000 0 0 e3b0c44298fc",
+      "Entry/i16/o 00000000-0000-0000-0000-000000000000 0 256 a3ef59cb05a9",
+      "Entry/i16/x 00000000-0000-0000-0000-000000000000 0 64 e76af147a941",
+      "Entry/o 00000000-0000-0000-0000-000000000000 0 1731 c10eeb961136",
+      "PROJECT 00000000-0000-0000-0000-000000000000 0 87 29443f86a5b7",
+      "Plain 00000000-0000-0000-0000-000000000000 0 storage",
+      "Plain/\u0003VBFrame 00000000-0000-0000-0000-000000000000 0 235 5ab2bfc985eb",
+      "Plain/f 00000000-0000-0000-0000-000000000000 0 422 d7b87fea2e9f",
+      "Plain/i13 00000000-0000-0000-0000-000000000000 0 storage",
+      "Plain/i13/f 00000000-0000-0000-0000-000000000000 0 22 3e0e4c3e59da",
+      "Plain/i13/o 00000000-0000-0000-0000-000000000000 0 0 e3b0c44298fc",
+      "Plain/i14 00000000-0000-0000-0000-000000000000 0 storage",
+      "Plain/i14/f 00000000-0000-0000-0000-000000000000 0 62 7499eea41d3e",
+      "Plain/i14/o 00000000-0000-0000-0000-000000000000 0 24 c082f1032664",
+      "Plain/i14/x 00000000-0000-0000-0000-000000000000 0 20 a4756da0d112",
+      "Plain/o 00000000-0000-0000-0000-000000000000 0 316 98b004cf3b45",
+      "VBA 00000000-0000-0000-0000-000000000000 0 storage",
+      "VBA/Class1 00000000-0000-0000-0000-000000000000 0 98 3b6b854b37f1",
+      "VBA/Entry 00000000-0000-0000-0000-000000000000 0 77 f07e7b31841e",
+      "VBA/Module1 00000000-0000-0000-0000-000000000000 0 169 f4ebad875f07",
+      "VBA/Plain 00000000-0000-0000-0000-000000000000 0 60 895c457c7bc1",
+      "VBA/ThisWorkbook 00000000-0000-0000-0000-000000000000 0 52 044f471bc267",
+      "VBA/dir 00000000-0000-0000-0000-000000000000 0 139 77e182e23c4b"
+    ],
+    [
+      "VBAProject",
+      "",
+      "open",
+      [
+        [
+          "ThisWorkbook",
+          "Sheet or workbook",
+          "' opens",
+          false,
+          null,
+          null
+        ],
+        [
+          "Module1",
+          "Module",
+          "Option Explicit\nPrivate count As Long\n\nSub Hello()\n    MsgBox \"Größe\"\nEnd Sub",
+          false,
+          null,
+          null
+        ],
+        [
+          "Class1",
+          "Class",
+          "Public Item As Long",
+          false,
+          "Item",
+          null
+        ],
+        [
+          "Entry",
+          "Form",
+          "Sub A()\nEnd Sub",
+          true,
+          null,
+          null
+        ],
+        [
+          "Plain",
+          "Form",
+          "",
+          true,
+          null,
+          null
+        ]
+      ]
+    ],
+    [
+      "[Entry] [Eingabe \"Größe\"] [It's 1 = 1] 43b40000 43870000 c1200000 41480000 0 false false true / 00030201 008000fa 8000000d true 3 true 2 Png:746187564f0b [Segoe UI] 41340000 700 true true true 0 / 2 1 true 43b40000 44340000 41900000 42b40000 150 true 4 3 true",
+      "  Label [Label1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [Straße & Ort] 223 [] 3 true false 5 / 00030201 008000fa 8000000d true 3 true 2 Png:746187564f0b [Segoe UI] 41340000 700 true true true 0 / ",
+      "  TextBox [TextBox1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [Straße & Ort] 223 [Zeile 1\r\nZeile 2 – 地球 🌍] 3 true false 5 / 00030201 008000fa 8000000d true 3 true 2 Png:746187564f0b [Segoe UI] 41340000 700 true true true 0 / true 42 70000 3 true true true true false false",
+      "  ComboBox [ComboBox1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [Straße & Ort] 223 [Zeile 1\r\nZeile 2 – 地球 🌍] 3 true false 5 / 00030201 008000fa 8000000d true 3 true 2 Png:746187564f0b [Segoe UI] 41340000 700 true true true 0 / false true true 12 1 0 -1 [42100000 - 00000000] 2 3 20 43870000 true 2 2 false",
+      "  ComboBox [ComboBox2] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [] 0 [] 1 true false 7 / 00030201 80000008 80000006 false 2 true 2 - [MS Sans Serif] 41000000 400 false false false 1 / true false false 0 0 2 1 [] 1 -1 8 00000000 false 0 0 true",
+      "  ListBox [ListBox1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [] 0 [] 1 true false 7 / 00030201 80000008 80000006 false 2 true 2 - [MS Sans Serif] 41000000 400 false false false 1 / false true true 12 1 0 -1 [42100000 - 00000000] 2 3 20 43870000 true 2 2 false",
+      "  CheckBox [CheckBox1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [Straße & Ort] 223 [Zeile 1\r\nZeile 2 – 地球 🌍] 3 true false 5 / 00030201 008000fa 8000000d true 3 true 2 Png:746187564f0b [Segoe UI] 41340000 700 true true true 0 / [Größe] true true",
+      "  OptionButton [OptionButton1] [] 00000000 00000000 00000000 00000000 -1 true true true false [] [] [] / [] 0 [] 1 true false 7 / 80000005 80000008 80000006 false 2 true 0 - [MS Sans Serif] 41000000 400 false false false 1 / [Größe] true true",
+      "  ToggleButton [ToggleButton1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [] 0 [] 1 true false 7 / 00030201 80000008 80000006 false 2 true 2 - [MS Sans Serif] 41000000 400 false false false 1 / [Größe] true true",
+      "  CommandButton [Button1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [Straße & Ort] 223 [] 3 false false 5 / 00030201 008000fa 80000006 false 0 true 2 Png:746187564f0b [Segoe UI] 41340000 700 true true true 0 / true true false",
+      "  ScrollBar [ScrollBar1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [] 0 [] 1 false false 7 / 00030201 80000012 80000006 false 0 true 2 - [MS Sans Serif] 41000000 400 false false false 1 / 100 -5 50 2 10 1 75 false",
+      "  SpinButton [SpinButton1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [] 0 [] 1 false false 7 / 00030201 80000012 80000006 false 0 true 2 - [MS Sans Serif] 41000000 400 false false false 1 / 100 -5 50 2 1 1 75 true",
+      "  Image [Image1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [] 0 [] 1 false false 7 / 00030201 80000012 8000000d true 3 true 2 Png:746187564f0b [MS Sans Serif] 41000000 400 false false false 1 / 4 3 true",
+      "  TabStrip [TabStrip1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [] 0 [] 3 false false 7 / 00030201 008000fa 80000006 false 0 true 2 - [Segoe UI] 41340000 700 true true true 0 / 1 2 1 true 42580000 41900000 false | [Tab1] [地球] [] [] 0 true true | [Tab2] [Tab2] [Second] [] 0 true true | [Tab3] [Tab3] [] [] 51 false true",
+      "  {8E27C92B-1264-101C-8A2F-040224009C02} [Calendar1] [für später] 41900000 42100000 00000000 00000000 3 false false true false [Tipp: 地球] [] [] / [] 0 [] 1 false false 7 / 8000000f 80000012 80000006 false 0 true 0 - [MS Sans Serif] 41000000 400 false false false 1 / ",
+      "  {00024512-0000-0000-C000-000000000046} [RefEdit1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [Straße & Ort] 223 [Zeile 1\r\nZeile 2 – 地球 🌍] 3 true false 5 / 00030201 008000fa 8000000d true 3 true 2 Png:746187564f0b [Segoe UI] 41340000 700 true true true 0 / ",
+      "  MultiPage [MultiPage1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [Straße & Ort] 0 [] 1 false false 7 / 00030201 008000fa 8000000d true 3 true 2 Png:746187564f0b [Segoe UI] 41340000 700 true true true 0 / 1 2 1 true 42580000 41900000 false | 0 3 false 42e2c58b 42aa1428 00000000 00000000 100 false 2 0 false",
+      "    Page [Page1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [Straße & Ort] 223 [] 1 false false 7 / 00030201 008000fa 8000000d true 3 true 2 Png:746187564f0b [Segoe UI] 41340000 700 true true true 0 / 4 250 | 2 1 true 43b40000 44340000 41900000 42b40000 150 true 4 3 true",
+      "      Frame [Frame1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [Straße & Ort] 0 [] 1 false false 7 / 00030201 008000fa 8000000d true 3 true 2 Png:746187564f0b [Segoe UI] 41340000 700 true true true 0 / 2 1 true 43b40000 44340000 41900000 42b40000 150 true 4 3 true",
+      "        Label [Label1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [Straße & Ort] 223 [] 3 true false 5 / 00030201 008000fa 8000000d true 3 true 2 Png:746187564f0b [Segoe UI] 41340000 700 true true true 0 / ",
+      "        TextBox [TextBox1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [Straße & Ort] 223 [Zeile 1\r\nZeile 2 – 地球 🌍] 3 true false 5 / 00030201 008000fa 8000000d true 3 true 2 Png:746187564f0b [Segoe UI] 41340000 700 true true true 0 / true 42 70000 3 true true true true false false",
+      "        ComboBox [ComboBox1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [Straße & Ort] 223 [Zeile 1\r\nZeile 2 – 地球 🌍] 3 true false 5 / 00030201 008000fa 8000000d true 3 true 2 Png:746187564f0b [Segoe UI] 41340000 700 true true true 0 / false true true 12 1 0 -1 [42100000 - 00000000] 2 3 20 43870000 true 2 2 false",
+      "        ComboBox [ComboBox2] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [] 0 [] 1 true false 7 / 00030201 80000008 80000006 false 2 true 2 - [MS Sans Serif] 41000000 400 false false false 1 / true false false 0 0 2 1 [] 1 -1 8 00000000 false 0 0 true",
+      "        ListBox [ListBox1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [] 0 [] 1 true false 7 / 00030201 80000008 80000006 false 2 true 2 - [MS Sans Serif] 41000000 400 false false false 1 / false true true 12 1 0 -1 [42100000 - 00000000] 2 3 20 43870000 true 2 2 false",
+      "        CheckBox [CheckBox1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [Straße & Ort] 223 [Zeile 1\r\nZeile 2 – 地球 🌍] 3 true false 5 / 00030201 008000fa 8000000d true 3 true 2 Png:746187564f0b [Segoe UI] 41340000 700 true true true 0 / [Größe] true true",
+      "        OptionButton [OptionButton1] [] 00000000 00000000 00000000 00000000 -1 true true true false [] [] [] / [] 0 [] 1 true false 7 / 80000005 80000008 80000006 false 2 true 0 - [MS Sans Serif] 41000000 400 false false false 1 / [Größe] true true",
+      "        ToggleButton [ToggleButton1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [] 0 [] 1 true false 7 / 00030201 80000008 80000006 false 2 true 2 - [MS Sans Serif] 41000000 400 false false false 1 / [Größe] true true",
+      "        CommandButton [Button1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [Straße & Ort] 223 [] 3 false false 5 / 00030201 008000fa 80000006 false 0 true 2 Png:746187564f0b [Segoe UI] 41340000 700 true true true 0 / true true false",
+      "        ScrollBar [ScrollBar1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [] 0 [] 1 false false 7 / 00030201 80000012 80000006 false 0 true 2 - [MS Sans Serif] 41000000 400 false false false 1 / 100 -5 50 2 10 1 75 false",
+      "        SpinButton [SpinButton1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [] 0 [] 1 false false 7 / 00030201 80000012 80000006 false 0 true 2 - [MS Sans Serif] 41000000 400 false false false 1 / 100 -5 50 2 1 1 75 true",
+      "        Image [Image1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [] 0 [] 1 false false 7 / 00030201 80000012 8000000d true 3 true 2 Png:746187564f0b [MS Sans Serif] 41000000 400 false false false 1 / 4 3 true",
+      "        TabStrip [TabStrip1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [] 0 [] 3 false false 7 / 00030201 008000fa 80000006 false 0 true 2 - [Segoe UI] 41340000 700 true true true 0 / 1 2 1 true 42580000 41900000 false | [Tab1] [地球] [] [] 0 true true | [Tab2] [Tab2] [Second] [] 0 true true | [Tab3] [Tab3] [] [] 51 false true",
+      "        {8E27C92B-1264-101C-8A2F-040224009C02} [Calendar1] [für später] 41900000 42100000 00000000 00000000 3 false false true false [Tipp: 地球] [] [] / [] 0 [] 1 false false 7 / 8000000f 80000012 80000006 false 0 true 0 - [MS Sans Serif] 41000000 400 false false false 1 / ",
+      "        {00024512-0000-0000-C000-000000000046} [RefEdit1] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [Straße & Ort] 223 [Zeile 1\r\nZeile 2 – 地球 🌍] 3 true false 5 / 00030201 008000fa 8000000d true 3 true 2 Png:746187564f0b [Segoe UI] 41340000 700 true true true 0 / ",
+      "    Page [Page2] [für später] 41900000 42100000 43340000 42580000 3 false false false false [Tipp: 地球] [] [] / [Straße & Ort] 223 [] 1 false false 7 / 00030201 008000fa 8000000d true 3 true 2 Png:746187564f0b [Segoe UI] 41340000 700 true true true 0 / 4 250 | 2 1 true 43b40000 44340000 41900000 42b40000 150 true 4 3 true",
+      "[Plain] [] [] 42e2cccd 42aa199a 00000000 00000000 1 true true false / 8000000f 80000012 80000012 false 0 true 0 - [MS Sans Serif] 41000000 400 false false false 1 / 0 3 false 42e2c58b 42aa1428 00000000 00000000 100 false 2 0 false",
+      "  Label [A] [] 00000000 00000000 00000000 00000000 -1 true true true false [] [] [] / [] 0 [] 1 true false 7 / 8000000f 80000012 80000006 false 0 true 0 - [MS Sans Serif] 41000000 400 false false false 1 / ",
+      "  TextBox [A] [] 00000000 00000000 00000000 00000000 -1 true true true false [] [] [] / [] 0 [] 1 true false 7 / 80000005 80000008 80000006 false 2 true 0 - [MS Sans Serif] 41000000 400 false false false 1 / false 0 0 0 false false false false true true",
+      "  ComboBox [A] [] 00000000 00000000 00000000 00000000 -1 true true true false [] [] [] / [] 0 [] 1 true false 7 / 80000005 80000008 80000006 false 2 true 0 - [MS Sans Serif] 41000000 400 false false false 1 / false false false 0 0 2 1 [] 1 -1 8 00000000 false 0 0 true",
+      "  ListBox [A] [] 00000000 00000000 00000000 00000000 -1 true true true false [] [] [] / [] 0 [] 1 true false 7 / 80000005 80000008 80000006 false 2 true 0 - [MS Sans Serif] 41000000 400 false false false 1 / false false false 0 0 2 1 [] 1 -1 8 00000000 false 0 0 true",
+      "  CheckBox [A] [] 00000000 00000000 00000000 00000000 -1 true true true false [] [] [] / [] 0 [] 1 true false 7 / 80000005 80000008 80000006 false 2 true 0 - [MS Sans Serif] 41000000 400 false false false 1 / [] false false",
+      "  OptionButton [A] [] 00000000 00000000 00000000 00000000 -1 true true true false [] [] [] / [] 0 [] 1 true false 7 / 80000005 80000008 80000006 false 2 true 0 - [MS Sans Serif] 41000000 400 false false false 1 / [] false false",
+      "  ToggleButton [A] [] 00000000 00000000 00000000 00000000 -1 true true true false [] [] [] / [] 0 [] 1 true false 7 / 80000005 80000008 80000006 false 2 true 0 - [MS Sans Serif] 41000000 400 false false false 1 / [] false false",
+      "  CommandButton [A] [] 00000000 00000000 00000000 00000000 -1 true true true false [] [] [] / [] 0 [] 1 false false 7 / 8000000f 80000012 80000006 false 0 true 0 - [MS Sans Serif] 41000000 400 false false false 1 / false false true",
+      "  ScrollBar [A] [] 00000000 00000000 00000000 00000000 -1 true true true false [] [] [] / [] 0 [] 1 false false 7 / 8000000f 80000012 80000006 false 0 true 0 - [MS Sans Serif] 41000000 400 false false false 1 / 0 32767 0 1 1 -1 50 true",
+      "  SpinButton [A] [] 00000000 00000000 00000000 00000000 -1 true true true false [] [] [] / [] 0 [] 1 false false 7 / 8000000f 80000012 80000006 false 0 true 0 - [MS Sans Serif] 41000000 400 false false false 1 / 0 100 0 1 1 -1 50 true",
+      "  Image [A] [] 00000000 00000000 00000000 00000000 -1 true true true false [] [] [] / [] 0 [] 1 false false 7 / 8000000f 80000012 80000006 true 0 true 0 - [MS Sans Serif] 41000000 400 false false false 1 / 2 0 false",
+      "  TabStrip [A] [] 00000000 00000000 00000000 00000000 -1 true true true false [] [] [] / [] 0 [] 1 false false 7 / 8000000f 80000012 80000006 false 0 true 0 - [MS Sans Serif] 41000000 400 false false false 1 / -1 0 0 false 00000000 00000000 true",
+      "  Frame [A] [] 00000000 00000000 42e2c58b 42aa1428 -1 true true true false [] [] [] / [] 0 [] 1 false false 7 / 8000000f 80000012 80000012 false 0 true 0 - [MS Sans Serif] 41000000 400 false false false 1 / 0 3 false 42e2c58b 42aa1428 00000000 00000000 100 false 2 0 false",
+      "  MultiPage [A] [] 00000000 00000000 42e2c58b 42aa1428 -1 true true true false [] [] [] / [] 0 [] 1 false false 7 / 8000000f 80000012 80000012 false 0 true 0 - [MS Sans Serif] 41000000 400 false false false 1 / -1 0 0 false 00000000 00000000 true | 0 3 false 42e2c58b 42aa1428 00000000 00000000 100 false 2 0 false"
+    ]
+  ],
+  [
+    "interop/vba_projects/form-in-folder.bin",
+    true,
+    false,
+    [
+      "PROJECT 00000000-0000-0000-0000-000000000000 0 37 74e9e41a191a",
+      "UserForm1 c62a69f0-16dc-11ce-9e98-00aa00574a4f 0 storage",
+      "UserForm1/\u0003VBFrame 00000000-0000-0000-0000-000000000000 3 14 753e955da7ac",
+      "UserForm1/f 00000000-0000-0000-0000-000000000000 3 90 e6b6b2b90593",
+      "UserForm1/o 00000000-0000-0000-0000-000000000000 3 9000 10d340aa99ef",
+      "VBA 00000000-0000-0000-0000-000000000000 0 storage",
+      "VBA/Module1 00000000-0000-0000-0000-000000000000 0 60 6ff9386bf68e",
+      "VBA/UserForm1 00000000-0000-0000-0000-000000000000 0 86 52cef93b3e84",
+      "VBA/_VBA_PROJECT 00000000-0000-0000-0000-000000000000 0 8 64ebd2677178",
+      "VBA/dir 00000000-0000-0000-0000-000000000000 0 94 d3ab24ccd137"
+    ],
+    [
+      "VBAProject",
+      "",
+      "open",
+      [
+        [
+          "Module1",
+          "Module",
+          "Sub Hello()\nEnd Sub",
+          false,
+          null,
+          null
+        ],
+        [
+          "UserForm1",
+          "Form",
+          "Sub Click()\nEnd Sub",
+          true,
+          null,
+          null
+        ]
+      ]
+    ],
+    [
+      "[UserForm1] [] The form is damaged and cannot be read."
+    ]
+  ],
+  [
+    "interop/vba_projects/deep.bin",
+    true,
+    false,
+    {
+      "error": "The macros in this file are too large to read."
+    },
+    {
+      "error": "The macros in this file are too large to read."
+    },
+    {
+      "error": "The macros in this file are too large to read."
+    }
+  ],
+  [
+    "interop/vba_projects/no-directory.bin",
+    true,
+    false,
+    [
+      "Entry 00000000-0000-0000-0000-000000000000 0 storage",
+      "Entry/\u0003VBFrame 00000000-0000-0000-0000-000000000000 0 398 468931594d36",
+      "Entry/f 00000000-0000-0000-0000-000000000000 0 1502 8c9e6a4ae3c2",
+      "Entry/i16 00000000-0000-0000-0000-000000000000 0 storage",
+      "Entry/i16/f 00000000-0000-0000-0000-000000000000 0 334 8df70ddf8d1b",
+      "Entry/i16/i02 00000000-0000-0000-0000-000000000000 0 storage",
+      "Entry/i16/i02/f 00000000-0000-0000-0000-000000000000 0 254 a22c984ef579",
+      "Entry/i16/i02/i01 00000000-0000-0000-0000-000000000000 0 storage",
+      "Entry/i16/i02/i01/f 00000000-0000-0000-0000-000000000000 0 1418 1ca3f11db515",
+      "Entry/i16/i02/i01/o 00000000-0000-0000-0000-000000000000 0 1731 c10eeb961136",
+      "Entry/i16/i02/o 00000000-0000-0000-0000-000000000000 0 0 e3b0c44298fc",
+      "Entry/i16/i03 00000000-0000-0000-0000-000000000000 0 storage",
+      "Entry/i16/i03/f 00000000-0000-0000-0000-000000000000 0 170 2c2e872f0663",
+      "Entry/i16/i03/o 00000000-0000-0000-0000-000000000000 0 0 e3b0c44298fc",
+      "Entry/i16/o 00000000-0000-0000-0000-000000000000 0 256 a3ef59cb05a9",
+      "Entry/i16/x 00000000-0000-0000-0000-000000000000 0 64 e76af147a941",
+      "Entry/o 00000000-0000-0000-0000-000000000000 0 1731 c10eeb961136",
+      "PROJECT 00000000-0000-0000-0000-000000000000 0 87 29443f86a5b7",
+      "Plain 00000000-0000-0000-0000-000000000000 0 storage",
+      "Plain/\u0003VBFrame 00000000-0000-0000-0000-000000000000 0 235 5ab2bfc985eb",
+      "Plain/f 00000000-0000-0000-0000-000000000000 0 422 d7b87fea2e9f",
+      "Plain/i13 00000000-0000-0000-0000-000000000000 0 storage",
+      "Plain/i13/f 00000000-0000-0000-0000-000000000000 0 22 3e0e4c3e59da",
+      "Plain/i13/o 00000000-0000-0000-0000-000000000000 0 0 e3b0c44298fc",
+      "Plain/i14 00000000-0000-0000-0000-000000000000 0 storage",
+      "Plain/i14/f 00000000-0000-0000-0000-000000000000 0 62 7499eea41d3e",
+      "Plain/i14/o 00000000-0000-0000-0000-000000000000 0 24 c082f1032664",
+      "Plain/i14/x 00000000-0000-0000-0000-000000000000 0 20 a4756da0d112",
+      "Plain/o 00000000-0000-0000-0000-000000000000 0 316 98b004cf3b45",
+      "VBA 00000000-0000-0000-0000-000000000000 0 storage",
+      "VBA/Class1 00000000-0000-0000-0000-000000000000 0 98 3b6b854b37f1",
+      "VBA/Entry 00000000-0000-0000-0000-000000000000 0 77 f07e7b31841e",
+      "VBA/Module1 00000000-0000-0000-0000-000000000000 0 169 f4ebad875f07",
+      "VBA/Plain 00000000-0000-0000-0000-000000000000 0 60 895c457c7bc1",
+      "VBA/ThisWorkbook 00000000-0000-0000-0000-000000000000 0 52 044f471bc267",
+      "VBA/dir 00000000-0000-0000-0000-000000000000 0 0 e3b0c44298fc"
+    ],
+    {
+      "error": "The macros in this file are damaged and cannot be read."
+    },
+    {
+      "error": "The macros in this file are damaged and cannot be read."
+    }
+  ],
+  [
+    "interop/vba_projects/signed.bin",
+    true,
+    true,
+    [
+      "PROJECT 00000000-0000-0000-0000-000000000000 0 37 74e9e41a191a",
+      "UserForm1 c62a69f0-16dc-11ce-9e98-00aa00574a4f 0 storage",
+      "UserForm1/\u0003VBFrame 00000000-0000-0000-0000-000000000000 3 14 753e955da7ac",
+      "UserForm1/f 00000000-0000-0000-0000-000000000000 3 90 e6b6b2b90593",
+      "UserForm1/o 00000000-0000-0000-0000-000000000000 3 9000 10d340aa99ef",
+      "VBA 00000000-0000-0000-0000-000000000000 0 storage",
+      "VBA/Module1 00000000-0000-0000-0000-000000000000 0 60 6ff9386bf68e",
+      "VBA/UserForm1 00000000-0000-0000-0000-000000000000 0 86 52cef93b3e84",
+      "VBA/_VBA_PROJECT 00000000-0000-0000-0000-000000000000 0 8 64ebd2677178",
+      "VBA/dir 00000000-0000-0000-0000-000000000000 0 94 d3ab24ccd137"
+    ],
+    [
+      "VBAProject",
+      "",
+      "open",
+      [
+        [
+          "Module1",
+          "Module",
+          "Sub Hello()\nEnd Sub",
+          false,
+          null,
+          null
+        ],
+        [
+          "UserForm1",
+          "Form",
+          "Sub Click()\nEnd Sub",
+          true,
+          null,
+          null
+        ]
+      ]
+    ],
+    [
+      "[UserForm1] [] The form is damaged and cannot be read."
+    ]
+  ],
+  [
+    "interop/vba_projects/office.bin",
+    true,
+    false,
+    [
+      "PROJECT 00000000-0000-0000-0000-000000000000 0 363 c7790965d464",
+      "PROJECTwm 00000000-0000-0000-0000-000000000000 0 59 6c73cfe95ea3",
+      "VBA 00000000-0000-0000-0000-000000000000 0 storage",
+      "VBA/Größe 00000000-0000-0000-0000-000000000000 0 166 dae463fabc34",
+      "VBA/ThisWorkbook 00000000-0000-0000-0000-000000000000 0 175 df89e25e5879",
+      "VBA/_VBA_PROJECT 00000000-0000-0000-0000-000000000000 0 7 4bc03d883e84",
+      "VBA/__SRP_0 00000000-0000-0000-0000-000000000000 0 3 039058c6f2c0",
+      "VBA/dir 00000000-0000-0000-0000-000000000000 0 474 18e5838e1bae",
+      "other 00000000-0000-0000-0000-000000000000 0 4 79f076abdd19"
+    ],
+    [
+      "VBAProject",
+      "",
+      "password",
+      [
+        [
+          "ThisWorkbook",
+          "Sheet or workbook",
+          "",
+          true,
+          null,
+          null
+        ],
+        [
+          "Größe",
+          "Sheet or workbook",
+          "",
+          true,
+          null,
+          null
+        ]
+      ]
+    ],
+    []
+  ],
+  [
+    "macros.doc",
+    true,
+    false,
+    [
+      "PROJECT 00000000-0000-0000-0000-000000000000 0 16 d561e69adb6f",
+      "VBA 00000000-0000-0000-0000-000000000000 0 storage",
+      "VBA/Module1 00000000-0000-0000-0000-000000000000 0 81 e70c8dc7acc7",
+      "VBA/dir 00000000-0000-0000-0000-000000000000 0 105 500bd8891d19"
+    ],
+    [
+      "VBAProject",
+      "",
+      "open",
+      [
+        [
+          "Module1",
+          "Module",
+          "Sub Hello()\nMsgBox \"Hello\"\nEnd Sub",
+          false,
+          null,
+          null
+        ]
+      ]
+    ],
+    []
+  ],
+  [
+    "macros.xls",
+    true,
+    false,
+    [
+      "PROJECT 00000000-0000-0000-0000-000000000000 0 39 2a3419aea582",
+      "VBA 00000000-0000-0000-0000-000000000000 0 storage",
+      "VBA/Module1 00000000-0000-0000-0000-000000000000 0 143 532b18be804c",
+      "VBA/ThisWorkbook 00000000-0000-0000-0000-000000000000 0 213 2df6c67b675a",
+      "VBA/dir 00000000-0000-0000-0000-000000000000 0 97 d24782cda258"
+    ],
+    [
+      "VBAProject",
+      "",
+      "open",
+      [
+        [
+          "ThisWorkbook",
+          "Sheet or workbook",
+          "Private Sub Workbook_Open()\n    Worksheets(1).Unprotect\n    Worksheets(1).Range(\"J1\").Value = \"opened\"\nEnd Sub\n\nPrivate Sub Workbook_SheetChange(ByVal Sh As Object, ByVal Target As Range)\n    If Target.Column = 1 Then Sh.Range(\"J2\").Value = Target.Value\nEnd Sub",
+          false,
+          null,
+          null
+        ],
+        [
+          "Module1",
+          "Module",
+          "Sub Fill()\n    Worksheets(1).Unprotect\n    Worksheets(1).Range(\"A1\").Value = 41 + 1\n    MsgBox ThisWorkbook.Name\nEnd Sub",
+          false,
+          null,
+          null
+        ]
+      ]
+    ],
+    []
+  ],
+  [
+    "workbook.xls",
+    false,
+    false,
+    null,
+    null,
+    []
+  ],
+  [
+    "deck.ppt",
+    false,
+    false,
+    null,
+    null,
+    []
+  ],
+  [
+    "macros.xlsb",
+    false,
+    false,
+    {
+      "error": "The macros in this file are damaged and cannot be read."
+    },
+    {
+      "error": "The macros in this file are damaged and cannot be read."
+    },
+    {
+      "error": "The macros in this file are damaged and cannot be read."
+    }
+  ]
+]

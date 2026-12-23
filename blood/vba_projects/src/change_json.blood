@@ -1,0 +1,101 @@
+/// Reads changes to code from JSON, as the tools and the app write them.
+namespace vba_projects
+
+/// Reads a change such as `{"action": "set", "module": "Module1", "code": "…"}`. A field too many or too few is an error.
+///
+/// - `set`: `module`, `code`
+/// - `replace`: `module`, `find`, `replace`
+/// - `add`: `name`, and maybe `kind` (`standard`, `class`, `document`, `form`) and `code`
+/// - `rename`: `module`, `name`
+/// - `remove`: `module`
+pub fn read_change(value: std.json.Value) -> CodeChange fails { Error } {
+    if !value.is_object() { fail error("invalid type: ${kind_in_words(value)}, expected internally tagged enum CodeChange") }
+    let .Some(action) = value.get_view("action") else { fail missing("action") }
+    let .Some(word) = action.as_str() else { fail error("invalid type: ${kind_in_words(action)}, expected variant identifier") }
+    match word {
+        "set" => {
+            check_fields(value, ["module", "code"])?
+            .Set { module: text_field(value, "module")?, code: text_field(value, "code")? }
+        }
+        "replace" => {
+            check_fields(value, ["module", "find", "replace"])?
+            .Replace { module: text_field(value, "module")?, find: text_field(value, "find")?, replace: text_field(value, "replace")? }
+        }
+        "add" => {
+            check_fields(value, ["name", "kind", "code"])?
+            let kind: ModuleKind = if value.get_view("kind") is .Some(_) { read_kind(text_field(value, "kind")?)? } else { .Standard }
+            let code = if value.get_view("code") is .Some(_) { text_field(value, "code")? } else { "" }
+            .Add { name: text_field(value, "name")?, kind, code }
+        }
+        "rename" => {
+            check_fields(value, ["module", "name"])?
+            .Rename { module: text_field(value, "module")?, name: text_field(value, "name")? }
+        }
+        "remove" => {
+            check_fields(value, ["module"])?
+            .Remove { module: text_field(value, "module")? }
+        }
+        _ => fail error("unknown variant `$word`, expected one of `set`, `replace`, `add`, `rename`, `remove`")
+    }
+}
+
+/// Reads a list of changes.
+pub fn read_changes(value: std.json.Value) -> Vec<CodeChange> fails { Error } {
+    if !value.is_array() { fail error("invalid type: ${kind_in_words(value)}, expected a sequence") }
+    let out: Vec<CodeChange> = []
+    for i in 0..value.len() { if value.at_view(i) is .Some(item) { out.push(read_change(item)?) } }
+    out
+}
+
+fn missing(name: str) -> Error { error("missing field `$name`") }
+
+fn text_field(value: std.json.Value, name: str) -> str fails { Error } {
+    let .Some(field) = value.get_view(name) else { fail missing(name) }
+    let .Some(text) = field.as_str() else { fail error("invalid type: ${kind_in_words(field)}, expected a string") }
+    text
+}
+
+fn read_kind(word: str) -> ModuleKind fails { Error } {
+    for kind in [ModuleKind.Standard, .Class, .Document, .Form] { if kind.word() == word { return kind } }
+    fail error("unknown variant `$word`, expected one of `standard`, `class`, `document`, `form`")
+}
+
+/// What a value is, for the messages about one of the wrong kind.
+fn kind_in_words(value: std.json.Value) -> str {
+    if value.is_object() { return "map" }
+    if value.is_array() { return "sequence" }
+    if value.as_str() is .Some(text) { return "string ${std.json.encode(text)}" }
+    let text = value.encode()
+    if text == "null" { return text }
+    if text == "true" || text == "false" { return "boolean `$text`" }
+    if text.contains(".") || text.contains("e") || text.contains("E") { "floating point `$text`" } else { "integer `$text`" }
+}
+
+/// Goes through the fields in their order, and refuses those that a change doesn't have, that are there twice, or that are no
+/// text.
+fn check_fields(value: std.json.Value, names: [str]) fails { Error } {
+    let .Object { keys, .. } = value else { return }
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let is_known = key == "action"
+        for name in names { if name == key { is_known = true } }
+        if !is_known {
+            let known = ["`$name`" for name in names]
+            let listed = match known.len() {
+                1 => known[0].clone()
+                2 => "${known[0]} or ${known[1]}"
+                _ => "one of ${std.text.join(known, ", ")}"
+            }
+            fail error("unknown field `$key`, expected $listed")
+        }
+        if seen.contains(key) { fail error("duplicate field `$key`") }
+        if key == "kind" { if value.get_view(key) is .Some(kind) { if kind.as_str() is .None {
+            fail error("invalid type: ${kind_in_words(kind)}, expected string or map")
+        } } }
+        if value.get_view(key) is .Some(field) { if field.as_str() is .None {
+            fail error("invalid type: ${kind_in_words(field)}, expected a string")
+        } }
+        seen.push(key)
+    }
+}

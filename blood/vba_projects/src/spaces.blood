@@ -1,0 +1,47 @@
+/// Text without the spaces around it. Other than in `std.text`, a space that does not break (U+00A0) counts too: it comes
+/// with code from web pages.
+namespace vba_projects
+
+fn space_free_start(text: str) -> view str {
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        if !std.text.is_whitespace(next.c) { break }
+        at += next.len
+    }
+    text[at..]
+}
+
+fn space_free_end(text: str) -> view str {
+    let end = text.len()
+    while end > 0 {
+        let start = std.text.char_start_before(text, end)
+        if !std.text.is_whitespace(std.text.decode_char(text, start).c) { break }
+        end = start
+    }
+    text[..end]
+}
+
+fn space_free(text: str) -> str { space_free_end(space_free_start(text)).clone() }
+
+/// The words between spaces of all kinds.
+fn words_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in text.chars() {
+        if !std.text.is_whitespace(c) {
+            word.push_char(c)
+            continue
+        }
+        if word != "" { out.push(std.mem.take(mut word)) }
+    }
+    if word != "" { out.push(word) }
+    out
+}
+
+/// The lines of a text. A `\r` at the end of all that no `\n` follows stays, so that the text can be put together again.
+fn lines_of(text: str) -> Vec<str> {
+    let lines = text.lines()
+    if text.ends_with("\r") { lines[lines.len() - 1].push("\r") }
+    lines
+}

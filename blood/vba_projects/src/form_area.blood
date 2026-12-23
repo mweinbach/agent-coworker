@@ -1,0 +1,407 @@
+/// Reads what holds other controls: a form, a frame, a multipage, or a page.
+///
+/// Each has a storage of its own. The "f" stream describes the area and lists the controls on it, and the "o" stream has those
+/// controls one after the other. Controls that hold others again have a storage inside, named by their number. A multipage is
+/// an area with a tab strip and its pages, and an "x" stream with the order of the pages.
+namespace vba_projects
+
+priv const MAX_FORMS: u64 = 500
+// These are for all forms of a project together.
+priv const MAX_CONTROLS: u64 = 2000
+priv const MAX_FORM_BYTES: u64 = 32 << 20
+/// The texts of tabs. A few bytes of the file make one, and it takes far more memory than that.
+priv const MAX_TAB_TEXTS: u64 = 100000
+priv const MAX_FRAMES: u64 = 16
+priv const FORMS_TOO_LARGE: str = "The forms in this file are too large to be read."
+priv const TOO_MANY_CONTROLS: str = "The forms in this file have too many controls to be read."
+priv const TOO_MANY_FRAMES: str = "The form has too many frames inside each other to be read."
+
+// Settings of an area and of a control on it, which are bits of one number.
+priv const AREA_ENABLED: u32 = 1 << 2
+priv const HAS_NO_CLASSES: u32 = 1 << 15
+priv const TAB_STOP: u32 = 1
+priv const VISIBLE: u32 = 1 << 1
+priv const DEFAULT_BUTTON: u32 = 1 << 2
+priv const CANCEL_BUTTON: u32 = 1 << 3
+/// The control is in the "o" stream, and not in a storage of its own.
+priv const IN_STREAM: u32 = 1 << 4
+priv const USUAL_SITE: u32 = 0x33
+/// Numbers from here on are places in the table of classes.
+priv const FIRST_CLASS: u32 = 0x8000
+/// The number for any of the text controls.
+priv const ANY_TEXT: u32 = 15
+
+/// The forms of a project on its own, such as the content of `xl/vbaProject.bin`. A form that cannot be read has an error in
+/// place of its controls.
+pub fn read_forms(move project: Vec<u8>) -> Vec<Form> fails { Error } {
+    let forms: Vec<Form> = []
+    let .Some(parts) = Parts.read(project)? else { return forms }
+    let reader = FormReader { encoding: parts.dir.encoding() }
+    for name in parts.storage.storages() {
+        if forms.len() == MAX_FORMS { break }
+        if parts.storage.stream("$name/f") is .None && parts.storage.stream("$name/$FRAME_TEXT") is .None { continue }
+        let form = Form { name: name.clone() }
+        reader.form(parts.storage, name, mut form) catch {
+            Error { message } => {
+                form.controls = []
+                form.error = .Some(message)
+            }
+        }
+        forms.push(form)
+    }
+    forms
+}
+
+/// Reads the forms of one project, up to the limits for all of them together.
+@derive(Copy)
+struct FormReader {
+    encoding: code_pages.Encoding,
+    controls_left: u64 = MAX_CONTROLS,
+    bytes_left: u64 = MAX_FORM_BYTES,
+    texts_left: u64 = MAX_TAB_TEXTS,
+}
+
+/// An area with its controls, each with its number.
+struct Area {
+    caption: str = "",
+    width: f32 = USUAL_WIDTH,
+    height: f32 = USUAL_HEIGHT,
+    is_enabled: bool = true,
+    has_classes: bool = true,
+    look: Look = Look.surface(),
+    surface: Surface = Surface {},
+    ids: Vec<i32> = [],
+    controls: Vec<Control> = [],
+}
+
+/// What the list of an area says about one control.
+struct Site { id: i32, is_in_stream: bool, stream_size: u64, is_any_text: bool, control: Control }
+
+fn FormReader.form(mut r: FormReader, file: Storage, storage: str, mut form: Form) fails { Error } {
+    let text = match file.stream("$storage/$FRAME_TEXT") {
+        .Some(bytes) => {
+            if bytes.len() > MAX_FRAME_TEXT { fail error(FORMS_TOO_LARGE) }
+            code_pages.decode(bytes[..], r.encoding)
+        }
+        .None => ""
+    }
+    // The name and the caption are useful even when the rest cannot be read.
+    read_frame_text(text, mut form)
+    let area = r.area(file, storage, 0)?
+    form.width = area.width
+    form.height = area.height
+    form.is_enabled = area.is_enabled
+    form.caption = area.caption
+    form.look = area.look
+    form.surface = area.surface
+    form.controls = area.controls
+    // The text has the last word on what both of them have.
+    read_frame_text(text, mut form)
+}
+
+/// Takes the size of a stream from what may still be read.
+fn FormReader.count(mut r: FormReader, bytes: Vec<u8>) fails { Error } {
+    if bytes.len() > r.bytes_left { fail error(FORMS_TOO_LARGE) }
+    r.bytes_left -= bytes.len()
+}
+
+fn FormReader.area(mut r: FormReader, file: Storage, storage: str, depth: u64) -> Area fails { Error } {
+    if depth > MAX_FRAMES { fail error(TOO_MANY_FRAMES) }
+    let .Some(bytes) = file.stream("$storage/f") else { fail form_damaged() }
+    r.count(bytes)?
+    let at: u64 = 0
+    let area = read_area(bytes[..], mut at, r.encoding)?
+    let sites = r.sites(bytes[..], at, area.has_classes)?
+    let .Some(objects) = file.stream("$storage/o") else { fail form_damaged() }
+    r.count(objects)?
+    let from: u64 = 0
+    for site in move sites {
+        let count = if site.is_in_stream { site.stream_size } else { 0 }
+        let start = skip(objects[..], mut from, count)?
+        area.ids.push(site.id)
+        area.controls.push(r.control(file, storage, site, objects[start..start + count], depth)?)
+    }
+    area
+}
+
+fn FormReader.control(
+    mut r: FormReader, file: Storage, parent: str, move site: Site, own: [u8], depth: u64,
+) -> Control fails { Error } {
+    let control = site.control
+    let storage = storage_of(parent, site.id)
+    if control.kind.surface() is .Some(_) {
+        let area = r.area(file, storage, depth + 1)?
+        if control.kind is .MultiPage(_) {
+            let .Some(order) = file.stream("$storage/x") else { fail form_damaged() }
+            r.count(order)?
+            fill_pages(mut control, area, order[..])?
+        } else {
+            let surface = area.surface
+            let is_page = control.kind is .Page(_)
+            control.kind = if is_page { .Page(Page { surface }) } else { .Frame(surface) }
+            fill_from_area(mut control, area)
+        }
+        return control
+    }
+    // Only its maker knows what is in there. It is left without a size.
+    if control.kind is .Unknown(_) && !control.kind.is_text() { return control }
+    if site.is_in_stream {
+        read_leaf(mut control, own, site.is_any_text, mut r.texts_left)?
+    } else {
+        let .Some(bytes) = file.stream("$storage/contents") else { fail form_damaged() }
+        r.count(bytes)?
+        read_leaf(mut control, bytes[..], site.is_any_text, mut r.texts_left)?
+    }
+    control
+}
+
+/// The storage of a control with this number, such as `UserForm1/i02`. A number that isn't one has a sign.
+fn storage_of(parent: str, id: i32) -> str {
+    if id >= 0 && id < 10 { "$parent/i0$id" } else { "$parent/i$id" }
+}
+
+/// The list of the controls of an area, from `at` on.
+fn FormReader.sites(mut r: FormReader, bytes: [u8], start: u64, has_classes: bool) -> Vec<Site> fails { Error } {
+    let at = start
+    let classes: Vec<str> = []
+    if has_classes { for _ in 0..next_u16(bytes, mut at)? { classes.push(read_class(bytes, mut at)?) } }
+    let count = next_u32(bytes, mut at)?.to_u64()
+    if count > r.controls_left { fail error(TOO_MANY_CONTROLS) }
+    r.controls_left -= count
+    let size = next_u32(bytes, mut at)?.to_u64()
+    let from = skip(bytes, mut at, size)?
+    let all = bytes[from..from + size]
+    at = 0
+    // How deep each control is and what it is. Both are the same for all of them.
+    let described: u64 = 0
+    while described < count {
+        let _ = next_u8(all, mut at)?
+        let number = next_u8(all, mut at)?
+        if number & 0x80 == 0 {
+            described += 1
+        } else {
+            let _ = next_u8(all, mut at)?
+            described += (number & 0x7f).to_u64()
+        }
+    }
+    let _ = skip(all, mut at, (at + 3) / 4 * 4 - at)?
+    let sites: Vec<Site> = []
+    for _ in 0..count { sites.push(read_site(all, mut at, classes)?) }
+    sites
+}
+
+/// The class id of one entry of the table of classes, such as `{8E27C92B-1264-101C-8A2F-040224009C02}`.
+fn read_class(bytes: [u8], mut at: u64) -> str fails { Error } {
+    let block = Block.open(bytes, mut at, SITE_BLOCK, 4)?
+    if block.has(4) { let _ = block.skip(4, 2)? }
+    let _ = block.long(bytes, 5)?
+    let _ = block.long(bytes, 6)?
+    for bit in 7..13u64 { let _ = block.short(bytes, bit)? }
+    let _ = block.long(bytes, 13)?
+    let _ = block.short(bytes, 14)?
+    if !block.has(0) { return "" }
+    let from = block.skip(16, 4)?
+    let out = "{"
+    // The first three numbers are saved from their lowest byte on.
+    for place in CLASS_ORDER {
+        std.text.push_hex_u64_upper(mut out, bytes[from + place].to_u64(), 2)
+        if place == 0 || place == 4 || place == 6 || place == 9 { out.push("-") }
+    }
+    out.push("}")
+    out
+}
+
+/// Where the bytes of a class id are, in the order that people write them.
+priv const CLASS_ORDER: [u64; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15]
+
+fn read_site(bytes: [u8], mut at: u64, classes: Vec<str>) -> Site fails { Error } {
+    let block = Block.open(bytes, mut at, SITE_BLOCK, 4)?
+    let name = block.long(bytes, 0)?
+    let tag = block.long(bytes, 1)?
+    let id = signed_or(block.long(bytes, 2)?, 0)
+    let _ = block.long(bytes, 3)?
+    let flags = block.long(bytes, 4)? ?? USUAL_SITE
+    let stream_size = (block.long(bytes, 5)? ?? 0).to_u64()
+    let tab_index = column_or(block.short(bytes, 6)?, -1)
+    let class = block.short(bytes, 7)? ?? FIRST_CLASS - 1
+    let _ = block.short(bytes, 9)?
+    let tip = block.long(bytes, 11)?
+    let license = block.long(bytes, 12)?
+    let source = block.long(bytes, 13)?
+    let rows = block.long(bytes, 14)?
+
+    let kind: ControlKind = match kind_of_number(class) {
+        .Some(known) => known
+        .None => .Unknown(if class >= FIRST_CLASS { text_at(classes, (class - FIRST_CLASS).to_u64()) } else { "" })
+    }
+    if kind is .CommandButton(_) {
+        kind = .CommandButton(CommandButton { is_default: flags & DEFAULT_BUTTON != 0, is_cancel: flags & CANCEL_BUTTON != 0 })
+    }
+    let control = Control.new(block.text(bytes, name)?, kind)
+    control.tag = block.text(bytes, tag)?
+    if block.pair(bytes, 8)? is .Some(place) {
+        control.left = points_of(place.x)
+        control.top = points_of(place.y)
+    }
+    control.control_tip = block.text(bytes, tip)?
+    let _ = block.text(bytes, license)?
+    control.control_source = block.text(bytes, source)?
+    control.row_source = block.text(bytes, rows)?
+    control.tab_index = tab_index
+    control.is_tab_stop = flags & TAB_STOP != 0
+    control.is_visible = flags & VISIBLE != 0
+    Site { id, is_in_stream: flags & IN_STREAM != 0, stream_size, is_any_text: class == ANY_TEXT, control }
+}
+
+/// The kinds that the file has numbers for.
+fn kind_of_number(number: u32) -> Option<ControlKind> {
+    match number {
+        7 => .Some(.Page(Page {}))
+        12 => .Some(.Image(PictureFit {}))
+        14 => .Some(.Frame(Surface {}))
+        15 | 23 => .Some(.TextBox(TextBox {}))
+        16 => .Some(.SpinButton(Range.spin_button()))
+        17 => .Some(.CommandButton(CommandButton {}))
+        18 => .Some(.TabStrip(TabStrip {}))
+        21 => .Some(.Label)
+        24 => .Some(.ListBox(List {}))
+        25 => .Some(.ComboBox(List {}))
+        26 => .Some(.CheckBox(Choice {}))
+        27 => .Some(.OptionButton(Choice {}))
+        28 => .Some(.ToggleButton(Choice {}))
+        47 => .Some(.ScrollBar(Range {}))
+        57 => .Some(.MultiPage(MultiPage {}))
+        _ => .None
+    }
+}
+
+/// The area itself. The list of the controls follows.
+fn read_area(bytes: [u8], mut at: u64, encoding: code_pages.Encoding) -> Area fails { Error } {
+    let block = Block.open(bytes, mut at, AREA_BLOCK, 4)?
+    let look = Look.surface()
+    let surface = Surface {}
+    look.back_color = color_or(block.long(bytes, 1)?, look.back_color)
+    look.fore_color = color_or(block.long(bytes, 2)?, look.fore_color)
+    let _ = block.long(bytes, 3)?
+    let settings = block.long(bytes, 6)? ?? AREA_ENABLED
+    look.has_border = (block.byte(bytes, 7)? ?? 0) != 0
+    look.mouse_pointer = (block.byte(bytes, 8)? ?? 0).to_u8()
+    if block.byte(bytes, 9)? is .Some(bars) {
+        surface.scroll_bars = ScrollBars.of_number((bars & 3).to_i64()) ?? .None
+        surface.keep_scroll_bars = ScrollBars.of_number((bars >> 2 & 3).to_i64()) ?? .Both
+        surface.is_scroll_bar_left = bars & 16 != 0
+    }
+    let _ = block.long(bytes, 13)?
+    let _ = block.short(bytes, 15)?
+    surface.is_tab_kept_inside = block.byte(bytes, 16)? == .Some(2)
+    look.special_effect = SpecialEffect.of_number(code_of(block.byte(bytes, 17)?)) ?? .Flat
+    look.border_color = color_or(block.long(bytes, 18)?, look.border_color)
+    let caption = block.long(bytes, 19)?
+    let _ = block.short(bytes, 20)?
+    let _ = block.short(bytes, 21)?
+    if block.long(bytes, 22)? is .Some(zoom) { surface.zoom = std.num.clamp(zoom, 10, 400).to_u16() }
+    let align = PictureAlign.of_number(code_of(block.byte(bytes, 23)?)) ?? .Center
+    let size_mode = PictureSizeMode.of_number(code_of(block.byte(bytes, 25)?)) ?? .Clip
+    surface.picture_fit = PictureFit { align, size_mode, is_tiled: block.has(24) }
+    let _ = block.long(bytes, 26)?
+    let _ = block.long(bytes, 27)?
+    let area = Area { is_enabled: settings & AREA_ENABLED != 0, has_classes: settings & HAS_NO_CLASSES == 0 }
+    if block.pair(bytes, 10)? is .Some(size) {
+        area.width = size_of(size.x)
+        area.height = size_of(size.y)
+    }
+    if block.pair(bytes, 11)? is .Some(size) {
+        surface.scroll_width = size_of(size.x)
+        surface.scroll_height = size_of(size.y)
+    }
+    if block.pair(bytes, 12)? is .Some(place) {
+        surface.scroll_left = size_of(place.x)
+        surface.scroll_top = size_of(place.y)
+    }
+    area.caption = block.text(bytes, caption)?
+    if block.has(15) { let _ = read_picture(bytes, mut at)? }
+    if block.has(20) { look.font = read_form_font(bytes, mut at, encoding)? }
+    if block.has(21) { look.picture = read_picture(bytes, mut at)? }
+    area.look = look
+    area.surface = surface
+    area
+}
+
+/// Turns the area of a frame, a page, or a multipage into the control.
+fn fill_from_area(mut control: Control, move area: Area) {
+    control.width = area.width
+    control.height = area.height
+    control.is_enabled = area.is_enabled
+    control.caption = area.caption
+    control.look = area.look
+    control.children = area.controls
+}
+
+/// Puts the pages of a multipage in order, and gives them what the tab strip has for each.
+fn fill_pages(mut control: Control, move area: Area, order: [u8]) fails { Error } {
+    let surface = area.surface
+    let ids: Vec<i32> = []
+    let pages: Vec<Option<Control>> = []
+    let strip: Option<Control> = .None
+    let i: u64 = 0
+    for one in move std.mem.take(mut area.controls) {
+        if strip is .None && one.kind is .TabStrip(_) { strip = .Some(one) } else {
+            ids.push(area.ids[i])
+            pages.push(.Some(one))
+        }
+        i += 1
+    }
+    fill_from_area(mut control, area)
+    let .Some(drawn) = strip else { fail form_damaged() }
+    // The strip draws the tabs, so its text and colors are those that VBA gives to the control.
+    control.look.font = drawn.look.font
+    control.look.back_color = drawn.look.back_color
+    control.look.fore_color = drawn.look.fore_color
+    let .TabStrip(tabs) = drawn.kind else { fail form_damaged() }
+    control.kind = .MultiPage(MultiPage { tabs: tabs.look, surface })
+
+    let at: u64 = 0
+    // The first entry is for no page.
+    let moves: Vec<Page> = []
+    for _ in 0..=pages.len() {
+        let block = Block.open(order, mut at, CONTROL_BLOCK, 4)?
+        let effect = block.long(order, 1)? ?? 0
+        let period = block.long(order, 2)? ?? 0
+        moves.push(Page { transition_effect: if effect > 12 { 0 } else { effect }, transition_period: std.num.min(period, 10000) })
+    }
+    let block = Block.open(order, mut at, CONTROL_BLOCK, 4)?
+    if (block.long(order, 1)? ?? 0).to_u64() != pages.len() { fail form_damaged() }
+    // The bit alone says that the control is off.
+    if block.has(3) { control.is_enabled = false }
+    for place in 0..pages.len() {
+        let id = next_u32(order, mut at)?.cast_signed()
+        let child = take_page(ids, mut pages, id)?
+        let .Page(page) = child.kind else { fail form_damaged() }
+        child.kind = .Page(Page {
+            surface: page.surface,
+            transition_effect: moves[place + 1].transition_effect,
+            transition_period: moves[place + 1].transition_period,
+        })
+        if place < tabs.tabs.len() {
+            let tab = tabs.tabs[place]
+            child.caption = tab.caption.clone()
+            child.control_tip = tab.control_tip.clone()
+            child.tag = tab.tag.clone()
+            child.accelerator = tab.accelerator
+            child.is_visible = tab.is_visible
+            child.is_enabled = tab.is_enabled
+        }
+        control.children.push(child)
+    }
+}
+
+/// The first page with this number that no other place has yet.
+fn take_page(ids: Vec<i32>, mut pages: Vec<Option<Control>>, id: i32) -> Control fails { Error } {
+    for i in 0..ids.len() {
+        if ids[i] == id && pages[i] is .Some(_) {
+            let taken = std.mem.replace(mut pages[i], .None)
+            if taken is .Some(page) { return page }
+        }
+    }
+    fail form_damaged()
+}

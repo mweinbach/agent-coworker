@@ -1,0 +1,192 @@
+/// The `PROJECT` stream: the modules once more with their kinds, the protection, and the windows of the VBA editor, as lines
+/// of text ([MS-OVBA] 2.3.1).
+namespace vba_projects
+
+/// A listing longer than this is refused. The largest project needs about a tenth.
+priv const MAX_LISTING_BYTES: u64 = 4 << 20
+
+/// What the listing says about a module.
+@derive(Copy, Eq, Show)
+pub enum Listed { Document, Module, Class, Form }
+
+/// The word that lines about modules of this kind start with.
+fn Listed.word(kind: Listed) -> str {
+    match kind { .Document => "Document", .Module => "Module", .Class => "Class", .Form => "BaseClass" }
+}
+
+fn listed_of(word: str) -> Option<Listed> {
+    for kind in [Listed.Document, .Module, .Class, .Form] {
+        if std.text.eq_ignore_ascii_case(kind.word(), word) { return .Some(kind) }
+    }
+    .None
+}
+
+/// The lines as they are stored. Those that aren't understood stay as they are.
+pub struct Listing {
+    priv lines: Vec<Vec<u8>>,
+    priv encoding: code_pages.Encoding,
+    /// Of the modules in small letters. A name that is there twice has the first kind.
+    priv kinds: std.BTreeMap<str, Listed>,
+}
+
+/// Names of modules are compared without regard to case.
+fn is_same_name(a: str, b: str) -> bool { std.text.lower(a) == std.text.lower(b) }
+
+/// The text before the first `mark` and the one after it.
+fn split_at(text: str, mark: str) -> Option<(view str, view str)> from { text } {
+    let at = text.find(mark) catch { NotFound { .. } => return .None }
+    .Some((text[..at], text[at + mark.len()..]))
+}
+
+/// The key and the name in `Module=Module1` or `Document=Sheet1/&H00000000`.
+fn parts_of_line(line: str) -> Option<(str, str)> {
+    let (key, value) = split_at(line, "=")?
+    let name: view str = match split_at(value, "/") { .Some((name, _)) => name, .None => value }
+    .Some((space_free(key), space_free(name)))
+}
+
+pub fn Listing.parse(bytes: [u8], encoding: code_pages.Encoding) -> Listing fails { Error } {
+    if bytes.len > MAX_LISTING_BYTES { fail too_large() }
+    let lines: Vec<Vec<u8>> = []
+    let start: u64 = 0
+    for at in 0..bytes.len + 1 {
+        if at < bytes.len && bytes[at] != '\n' { continue }
+        let end = if at > start && bytes[at - 1] == '\r' { at - 1 } else { at }
+        lines.push(copy_of(bytes[start..end]))
+        start = at + 1
+    }
+    let list = Listing { lines, encoding, kinds: std.BTreeMap.new() }
+    list.read_kinds()
+    list
+}
+
+pub fn Listing.write(list: Listing) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..list.lines.len() {
+        if i > 0 { out.push_str("\r\n") }
+        out.push_bytes(list.lines[i])
+    }
+    out
+}
+
+fn Listing.line(list: Listing, at: u64) -> str { code_pages.decode(list.lines[at], list.encoding) }
+
+/// Where the first group in brackets starts, which is after all settings.
+fn Listing.end_of_settings(list: Listing) -> u64 {
+    for i in 0..list.lines.len() { if !list.lines[i].is_empty() && list.lines[i][0] == '[' { return i } }
+    list.lines.len()
+}
+
+/// The kind and the name in one line, if it is about a module.
+fn Listing.listed_in(list: Listing, at: u64) -> Option<(Listed, str)> {
+    let (key, name) = parts_of_line(list.line(at))?
+    .Some((listed_of(key)?, name))
+}
+
+fn Listing.read_kinds(mut list: Listing) {
+    list.kinds = std.BTreeMap.new()
+    for at in 0..list.end_of_settings() {
+        let .Some((kind, name)) = list.listed_in(at) else { continue }
+        let key = std.text.lower(name)
+        if !list.kinds.contains(key) { list.kinds.insert(key, kind) }
+    }
+}
+
+/// What the listing says about a module. None when it isn't there.
+pub fn Listing.kind(list: Listing, module: str) -> Option<Listed> { list.kinds.get_cloned(std.text.lower(module)) }
+
+/// The line that lists a module.
+fn Listing.find(list: Listing, module: str) -> Option<u64> {
+    for at in 0..list.end_of_settings() {
+        if list.listed_in(at) is .Some((_, name)) && is_same_name(name, module) { return .Some(at) }
+    }
+    .None
+}
+
+/// A setting, without the quotes around it.
+pub fn Listing.setting(list: Listing, key: str) -> Option<str> {
+    for at in 0..list.end_of_settings() {
+        let line = list.line(at)
+        let .Some((own, value)) = split_at(line, "=") else { continue }
+        if std.text.eq_ignore_ascii_case(space_free(own), key) { return .Some(std.text.trim_matches(space_free(value), "\"")) }
+    }
+    .None
+}
+
+/// Where the lines about windows start.
+fn Listing.windows(list: Listing) -> Option<u64> {
+    for at in 0..list.lines.len() {
+        if list.lines[at].len() == 11 && std.text.eq_ignore_ascii_case(list.line(at), "[Workspace]") { return .Some(at + 1) }
+    }
+    .None
+}
+
+/// The line that places the module's window.
+fn Listing.window(list: Listing, module: str) -> Option<u64> {
+    for at in list.windows()?..list.lines.len() {
+        if parts_of_line(list.line(at)) is .Some((name, _)) && is_same_name(name, module) { return .Some(at) }
+    }
+    .None
+}
+
+fn Listing.insert(mut list: Listing, at: u64, move line: Vec<u8>) {
+    let place = list.lines.len()
+    list.lines.push(line)
+    while place > at {
+        list.lines.swap(place, place - 1)
+        place -= 1
+    }
+}
+
+/// Adds a module that has these bytes as its name.
+pub fn Listing.add(mut list: Listing, name: [u8], kind: Listed) {
+    let place: u64 = 0
+    for at in 0..list.end_of_settings() {
+        let line = list.line(at)
+        let key = match split_at(line, "=") { .Some((key, _)) => space_free(key), .None => space_free(line) }
+        let is_item = listed_of(key).is_some() || std.text.eq_ignore_ascii_case(key, "Package") || std.text.eq_ignore_ascii_case(key, "ID")
+        if is_item { place = at + 1 }
+    }
+    let line = std.bytes.of_str("${kind.word()}=")
+    line.push_bytes(name)
+    if kind == .Document { line.push_str("/&H00000000") }
+    list.insert(place, line)
+    if list.windows() is .Some(start) {
+        let end = start
+        for at in start..list.lines.len() { if list.lines[at].contains('=') { end = at + 1 } }
+        // Closed, and with no place yet.
+        let window = copy_of(name)
+        window.push_str("=0, 0, 0, 0, C")
+        list.insert(end, window)
+    }
+    list.read_kinds()
+}
+
+/// Gives a module the name that these bytes are.
+pub fn Listing.rename(mut list: Listing, module: str, name: [u8]) {
+    let window = list.window(module)
+    if list.find(module) is .Some(at) {
+        let line = copy_of(before_equals(list.lines[at]))
+        line.push('=')
+        line.push_bytes(name)
+        list.lines[at] = line
+    }
+    if window is .Some(at) {
+        let line = copy_of(name)
+        line.push_bytes(list.lines[at][before_equals(list.lines[at]).len..])
+        list.lines[at] = line
+    }
+    list.read_kinds()
+}
+
+fn before_equals(line: [u8]) -> [u8] {
+    for i in 0..line.len { if line[i] == '=' { return line[..i] } }
+    line
+}
+
+/// Takes out what is said about a module.
+pub fn Listing.remove(mut list: Listing, module: str) {
+    if list.window(module) is .Some(at) { let _ = list.lines.try_remove(at) }
+    if list.find(module) is .Some(at) { let _ = list.lines.try_remove(at) }
+    list.read_kinds()
+}

@@ -1,0 +1,216 @@
+/// The pieces that every control is saved with: a block of values, texts, pictures, and fonts.
+///
+/// A block starts with a version, its size, and a mask that tells which values follow. Values of up to four bytes come first,
+/// each at a multiple of its own size. Longer ones come after them, each at a multiple of four.
+namespace vba_projects
+
+/// The message for a form that makes no sense.
+pub const FORM_DAMAGED: str = "The form is damaged and cannot be read."
+
+fn form_damaged() -> Error { error(FORM_DAMAGED) }
+
+// Versions of the blocks.
+priv const CONTROL_BLOCK: u16 = 0x0200
+priv const AREA_BLOCK: u16 = 0x0400
+priv const SITE_BLOCK: u16 = 0
+
+priv const PICTURE_ID: [u8; 16] = [4, 0x52, 0xe3, 0x0b, 0x91, 0x8f, 0xce, 0x11, 0x9d, 0xe3, 0, 0xaa, 0, 0x4b, 0xb8, 0x51]
+priv const FONT_ID: [u8; 16] = [3, 0x52, 0xe3, 0x0b, 0x91, 0x8f, 0xce, 0x11, 0x9d, 0xe3, 0, 0xaa, 0, 0x4b, 0xb8, 0x51]
+priv const TEXT_FONT_ID: [u8; 16] = [0x20, 9, 0xc2, 0xaf, 0x4e, 0xda, 0xce, 0x11, 0xb9, 0x43, 0, 0xaa, 0, 0x68, 0x87, 0xb4]
+priv const PICTURE_MARK: u32 = 0x746c
+/// A text has this bit when it is saved with one byte for each letter.
+priv const ONE_BYTE: u32 = 0x80000000
+/// Nothing on a screen is larger or further away, in points.
+priv const MAX_POINTS: f32 = 20000.0
+priv const MAX_FONT_SIZE: f32 = 1638.0
+
+/// Hundredths of a millimeter to points.
+fn points_of(hundredths: i32) -> f32 { (hundredths.to_f64() * 72.0 / 2540.0).to_f32().clamp(-MAX_POINTS, MAX_POINTS) }
+
+/// The width or height of something, which is never less than nothing.
+fn size_of(hundredths: i32) -> f32 { points_of(if hundredths < 0 { 0 } else { hundredths }) }
+
+/// A length that is no size when it is too large to be one.
+fn length_of(number: Option<u32>) -> f32 {
+    match number { .Some(n) => if n > 0x7fffffff { 0.0 } else { points_of(n.to_i32()) }, .None => 0.0 }
+}
+
+/// Goes past the next bytes, and gives where they start. `at` never gets past the end.
+fn skip(bytes: [u8], mut at: u64, count: u64) -> u64 fails { Error } {
+    let start = at
+    if bytes.len - start < count { fail form_damaged() }
+    at = start + count
+    start
+}
+
+fn next_u8(bytes: [u8], mut at: u64) -> u32 fails { Error } { bytes[skip(bytes, mut at, 1)?].to_u32() }
+
+fn next_u16(bytes: [u8], mut at: u64) -> u32 fails { Error } { std.bytes.load_u16_le(bytes, skip(bytes, mut at, 2)?).to_u32() }
+
+fn next_u32(bytes: [u8], mut at: u64) -> u32 fails { Error } { std.bytes.load_u32_le(bytes, skip(bytes, mut at, 4)?) }
+
+/// A place or a size as the file has it.
+@derive(Copy)
+struct Pair { x: i32, y: i32 }
+
+/// The values of one block. They must be asked for in the order of the file.
+@derive(Copy)
+struct Block {
+    start: u64,
+    size: u64,
+    /// The place of the next value, from `start` on.
+    at: u64,
+    mask: u64,
+}
+
+/// Takes a block out of a stream. The mask has four or eight bytes.
+fn Block.open(bytes: [u8], mut at: u64, version: u16, mask_size: u64) -> Block fails { Error } {
+    let start = at
+    if next_u16(bytes, mut at)? != version.to_u32() { fail form_damaged() }
+    let size = next_u16(bytes, mut at)?.to_u64()
+    let from = skip(bytes, mut at, size)?
+    if size < mask_size { fail form_damaged() }
+    let mask = std.bytes.load_u32_le(bytes, from).to_u64()
+    if mask_size == 8 { mask |= std.bytes.load_u32_le(bytes, from + 4).to_u64() << 32 }
+    Block { start, size: size + 4, at: 4 + mask_size, mask }
+}
+
+fn Block.has(b: Block, bit: u64) -> bool { b.mask >> bit & 1 == 1 }
+
+/// Goes past the next bytes, from a multiple of `step` on, and gives where they start.
+fn Block.skip(mut b: Block, count: u64, step: u64) -> u64 fails { Error } {
+    let from = (b.at + step - 1) / step * step
+    if from > b.size || b.size - from < count { fail form_damaged() }
+    b.at = from + count
+    b.start + from
+}
+
+fn Block.byte(mut b: Block, bytes: [u8], bit: u64) -> Option<u32> fails { Error } {
+    if !b.has(bit) { return .None }
+    .Some(bytes[b.skip(1, 1)?].to_u32())
+}
+
+fn Block.short(mut b: Block, bytes: [u8], bit: u64) -> Option<u32> fails { Error } {
+    if !b.has(bit) { return .None }
+    .Some(std.bytes.load_u16_le(bytes, b.skip(2, 2)?).to_u32())
+}
+
+fn Block.long(mut b: Block, bytes: [u8], bit: u64) -> Option<u32> fails { Error } {
+    if !b.has(bit) { return .None }
+    .Some(std.bytes.load_u32_le(bytes, b.skip(4, 4)?))
+}
+
+/// Two numbers: a size or a place.
+fn Block.pair(mut b: Block, bytes: [u8], bit: u64) -> Option<Pair> fails { Error } {
+    if !b.has(bit) { return .None }
+    let at = b.skip(8, 4)?
+    .Some(Pair { x: std.bytes.load_u32_le(bytes, at).cast_signed(), y: std.bytes.load_u32_le(bytes, at + 4).cast_signed() })
+}
+
+/// A text whose length was among the short values.
+fn Block.text(mut b: Block, bytes: [u8], length: Option<u32>) -> str fails { Error } {
+    let .Some(number) = length else { return "" }
+    let count = (number & ~ONE_BYTE).to_u64()
+    let at = b.skip(count, 4)?
+    letters_of(bytes[at..at + count], number & ONE_BYTE != 0)
+}
+
+/// Texts in a row, each with its own length. `size` is how many bytes they have together. Takes what they are from `left`.
+fn Block.texts(mut b: Block, bytes: [u8], size: Option<u32>, mut left: u64) -> Vec<str> fails { Error } {
+    let count = (size ?? 0).to_u64()
+    let start = b.skip(count, 4)?
+    let all = bytes[start..start + count]
+    let texts: Vec<str> = []
+    let at: u64 = 0
+    while at < all.len {
+        // The length counts letters here, not bytes.
+        let number = next_u32(all, mut at)?
+        let is_one_byte = number & ONE_BYTE != 0
+        let length = (number & ~ONE_BYTE).to_u64() * if is_one_byte { 1 } else { 2 }
+        let from = skip(all, mut at, length)?
+        if left == 0 { fail error(FORMS_TOO_LARGE) }
+        left -= 1
+        texts.push(letters_of(all[from..from + length], is_one_byte))
+        at = std.num.min((at + 3) / 4 * 4, all.len)
+    }
+    texts
+}
+
+/// The text of UTF-16 letters, or of their lower bytes when all the upper ones are zero.
+fn letters_of(bytes: [u8], is_one_byte: bool) -> str {
+    if !is_one_byte { return code_pages.decode(bytes[..bytes.len / 2 * 2], .Utf16Le) }
+    let out = std.text.Builder.new()
+    for b in bytes { out.push_char(std.text.Char(b.to_u32())) }
+    out.finish()
+}
+
+/// The letter that a number stands for, unless it is half of one.
+fn letter_of(number: Option<u32>) -> Option<u32> {
+    match number { .Some(n) => if n != 0 && is_char(n) { .Some(n) } else { .None }, .None => .None }
+}
+
+fn is_char(n: u32) -> bool { n < 0xd800 || n > 0xdfff && n < 0x110000 }
+
+/// The color of the file, or the old one when it has none that means something.
+fn color_or(number: Option<u32>, old: OleColor) -> OleColor {
+    match number { .Some(n) => OleColor.of_ole(n) ?? old, .None => old }
+}
+
+/// The number of a setting, or one that no setting has.
+fn code_of(number: Option<u32>) -> i64 { match number { .Some(n) => n.to_i64(), .None => std.i64.MIN } }
+
+/// A picture. None when it has no bytes.
+fn read_picture(bytes: [u8], mut at: u64) -> Option<Picture> fails { Error } {
+    let id = skip(bytes, mut at, 16)?
+    if bytes[id..id + 16] != PICTURE_ID[..] || next_u32(bytes, mut at)? != PICTURE_MARK { fail form_damaged() }
+    let size = next_u32(bytes, mut at)?.to_u64()
+    let from = skip(bytes, mut at, size)?
+    if size == 0 { .None } else { .Some(Picture.new(copy_of(bytes[from..from + size]))) }
+}
+
+/// The font of a form, which is saved in one of two ways.
+fn read_form_font(bytes: [u8], mut at: u64, encoding: code_pages.Encoding) -> Font fails { Error } {
+    let id = skip(bytes, mut at, 16)?
+    if bytes[id..id + 16] == TEXT_FONT_ID[..] { return read_text_font(bytes, mut at)?.font }
+    if bytes[id..id + 16] != FONT_ID[..] || next_u8(bytes, mut at)? != 1 { fail form_damaged() }
+    let char_set = (next_u16(bytes, mut at)? & 0xff).to_u8()
+    let flags = next_u8(bytes, mut at)?
+    let weight = next_u16(bytes, mut at)?
+    let size = next_u32(bytes, mut at)?.to_f32() / 10000.0
+    let length = next_u8(bytes, mut at)?.to_u64()
+    let from = skip(bytes, mut at, length)?
+    font_of(code_pages.decode(bytes[from..from + length], encoding), size, weight, flags, char_set)
+}
+
+/// The font and the side of the text of a control.
+struct TextFont { font: Font, align: TextAlign }
+
+fn read_text_font(bytes: [u8], mut at: u64) -> TextFont fails { Error } {
+    let block = Block.open(bytes, mut at, CONTROL_BLOCK, 4)?
+    let name = block.long(bytes, 0)?
+    let flags = block.long(bytes, 1)? ?? 0
+    let twips = block.long(bytes, 2)?
+    let char_set = (block.byte(bytes, 4)? ?? 1).to_u8()
+    let _ = block.byte(bytes, 5)?
+    let align: TextAlign = match block.byte(bytes, 6)? { .Some(2) => .Right, .Some(3) => .Center, _ => .Left }
+    let weight = block.short(bytes, 7)? ?? 400
+    let named = if name is .Some(_) { block.text(bytes, name)? } else { Font {}.name }
+    let size: f32 = match twips { .Some(n) => n.to_f32() / 20.0, .None => 8.0 }
+    TextFont { font: font_of(named, size, weight, flags, char_set), align }
+}
+
+fn font_of(move name: str, size: f32, weight: u32, flags: u32, char_set: u8) -> Font {
+    let known = std.num.min(weight, 1000)
+    // 0 leaves the choice to the app.
+    if known == 0 { known = 400 }
+    if flags & 1 != 0 && known < 700 { known = 700 }
+    Font {
+        name,
+        size: size.clamp(1.0, MAX_FONT_SIZE),
+        weight: known.to_u16(),
+        is_italic: flags & 2 != 0,
+        is_underlined: flags & 4 != 0,
+        is_struck: flags & 8 != 0,
+        char_set,
+    }
+}

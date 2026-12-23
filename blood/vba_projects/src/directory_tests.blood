@@ -1,0 +1,121 @@
+namespace vba_projects
+
+priv const SAMPLE_ID: str = "{917DED54-440B-4FD1-A5C1-74ACF261E600}"
+
+fn error_of<T>(move result: Result<T, Error>) -> str {
+    match move result { .Err(e) => e.message, .Ok(_) => "" }
+}
+
+fn has_bytes(all: [u8], part: [u8]) -> bool {
+    for i in 0..all.len + 1 - std.num.min(part.len, all.len + 1) { if std.bytes.starts_with(all[i..], part) { return true } }
+    false
+}
+
+fn push_record(mut out: Vec<u8>, id: u16, data: [u8]) {
+    out.push_u16_le(id)
+    out.push_u32_le(data.len.to_u32())
+    out.push_bytes(data)
+}
+
+test "a directory keeps what it does not know" {
+    let bytes: Vec<u8> = []
+    push_record(mut bytes, CODE_PAGE, [0xe3, 4])
+    push_record(mut bytes, 0x7777, "odd")
+    push_record(mut bytes, MODULE_NAME, [0xcc, 0xee, 0xe4])
+    push_record(mut bytes, MODULE_STREAM, "Stream1")
+    push_record(mut bytes, MODULE_OFFSET, [1, 2, 0, 0])
+    push_record(mut bytes, 0x7778, "more")
+    push_record(mut bytes, IS_CLASS, "")
+    push_record(mut bytes, MODULE_END, "")
+    push_record(mut bytes, DIRECTORY_END, "")
+    let d = Directory.parse(bytes)?
+    assert d.encoding() == .Windows1251
+    assert d.modules() == [Entry { name: "Мод", stream: "Stream1", offset: 513, is_class: true }]
+    assert d.write() == bytes
+    d.add("Имя", "Имя", false)?
+    d.rename(0, "Лист", "Лист")?
+    let again = Directory.parse(d.write())?
+    assert [e.name.clone() for e in again.modules()] == ["Лист", "Имя"]
+    assert has_bytes(d.write(), "more")
+    d.remove(1)?
+    d.remove(0)?
+    assert d.modules().is_empty()
+    assert error_of(try { d.remove(0)? }) == DAMAGED
+    // What comes after the end is of no interest.
+    bytes.push_bytes([1, 2, 3])
+    assert Directory.parse(bytes)?.modules().len() == 1
+}
+
+test "a module without an end does not take the next one with it" {
+    let bytes: Vec<u8> = []
+    push_record(mut bytes, MODULE_NAME, "A")
+    push_record(mut bytes, IS_CLASS, "")
+    push_record(mut bytes, MODULE_NAME, "B")
+    push_record(mut bytes, MODULE_END, "")
+    let d = Directory.parse(bytes)?
+    d.remove(0)?
+    assert [e.name.clone() for e in d.modules()] == ["B"]
+}
+
+test "directories that are cut or lie about a size are refused" {
+    let whole = Directory.new().write()
+    assert Directory.parse(whole)?.references() == ["stdole", "Office"]
+    let refused: u64 = 0
+    for end in 0..whole.len() { if try { Directory.parse(whole[..end])? } is .Err(_) { refused += 1 } }
+    assert refused > whole.len() / 2
+    assert error_of(try { Directory.parse([0x19, 0, 0xff, 0xff, 0xff, 0xff, 'a'])? }) == DAMAGED
+    let many: Vec<u8> = []
+    for _ in 0..MAX_MODULES { push_record(mut many, MODULE_NAME, "A") }
+    assert Directory.parse(many)?.modules().len() == MAX_MODULES
+    push_record(mut many, MODULE_NAME, "A")
+    assert error_of(try { Directory.parse(many)? }) == "The file has too many macro modules."
+}
+
+test "names that the project cannot store are refused" {
+    let d = Directory.new()
+    assert error_of(try { d.add("Größe", "表", false)? }) == "The macros in this file cannot store the character “表” in a name."
+    assert d.modules().is_empty()
+}
+
+priv const LISTING_TEXT: str = "ID=\"{1}\"\r\nDocument=ThisWorkbook/&H00000000\r\nPackage={2}\r\nBaseClass=Form1\r\nName=\"Class1\"\r\nOdd line\r\n\r\n[Host Extender Info]\r\nModule=NotThis\r\n\r\n[Workspace]\r\nThisWorkbook=1, 2, 3, 4, \r\nForm1=0, 0, 0, 0, C, 5, 6, 7, 8, \r\n"
+
+test "lines about modules change and the others stay" {
+    let list = Listing.parse(LISTING_TEXT, .Windows1252)?
+    assert list.write() == std.bytes.of_str(LISTING_TEXT)
+    assert list.kind("thisworkbook") == .Some(.Document)
+    assert list.kind("FORM1") == .Some(.Form)
+    assert list.kind("Class1") is .None
+    assert list.kind("NotThis") is .None
+    assert list.setting("name") == .Some("Class1")
+
+    list.add("Tools", .Module)
+    let added = std.text.from_utf8(list.write())?
+    assert added.contains("BaseClass=Form1\r\nModule=Tools\r\nName=")
+    assert added.ends_with("7, 8, \r\nTools=0, 0, 0, 0, C\r\n")
+    list.rename("TOOLS", "Kit")
+    let renamed = std.text.from_utf8(list.write())?
+    assert renamed.contains("\r\nModule=Kit\r\n")
+    assert renamed.ends_with("\r\nKit=0, 0, 0, 0, C\r\n")
+    list.remove("kit")
+    assert list.write() == std.bytes.of_str(LISTING_TEXT)
+
+    let empty = Listing.parse("", .Windows1252)?
+    empty.add("A", .Class)
+    assert empty.kind("a") == .Some(.Class)
+    empty.remove("A")
+    assert empty.write().is_empty()
+}
+
+test "a listing that is too long is refused" {
+    let text = std.text.repeat("a\n", MAX_LISTING_BYTES / 2)
+    let _ = Listing.parse(text, .Windows1252)?
+    text.push("a")
+    assert error_of(try { Listing.parse(text, .Windows1252)? }) == TOO_LARGE
+}
+
+test "a directory takes no more modules than can be read again" {
+    let d = Directory.new()
+    for i in 0..MAX_MODULES { d.add("M$i", "M$i", false)? }
+    assert Directory.parse(d.write())?.modules().len() == MAX_MODULES
+    assert error_of(try { d.add("Last", "Last", false)? }) == "The file has too many macro modules."
+}

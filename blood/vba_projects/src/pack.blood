@@ -1,0 +1,148 @@
+/// The packing of [MS-OVBA] 2.4.1, which the streams of a project use for code and lists.
+namespace vba_projects
+
+/// A packed chunk holds this much at most.
+priv const CHUNK: u64 = 4096
+/// How many earlier places with the same three bytes are compared.
+priv const MAX_TRIES: u64 = 64
+
+/// How many bits of a copy are for the distance. It is more the further the chunk has come.
+fn distance_bits(done: u64) -> u64 {
+    let bits: u64 = 4
+    while 1u64 << bits < done { bits += 1 }
+    bits
+}
+
+/// Unpacks a stream. `left` is how many bytes all streams together may still give. A chunk that gives nothing costs one of
+/// them, so that `left` limits the time too.
+pub fn unpack(bytes: [u8], mut left: u64) -> Vec<u8> fails { Error } {
+    if bytes.len == 0 || bytes[0] != 1 { fail damaged() }
+    let out: Vec<u8> = []
+    let at: u64 = 1
+    while bytes.len - at >= 2 {
+        let head = std.bytes.load_u16_le(bytes, at).to_u64()
+        if head >> 12 & 7 != 3 { break }
+        at += 2
+        // The size counts from the head on, and the last chunk of a cut file is short.
+        let end = at + std.num.min((head & 0xfff) + 1, bytes.len - at)
+        let start = out.len()
+        if head >> 15 == 0 {
+            out.push_bytes(bytes[at..std.num.min(end, at + CHUNK)])
+        } else {
+            unpack_chunk(bytes[at..end], mut out)?
+        }
+        let cost = std.num.max(out.len() - start, 1)
+        if cost > left { fail too_large() }
+        left -= cost
+        at = end
+    }
+    out
+}
+
+fn unpack_chunk(chunk: [u8], mut out: Vec<u8>) fails { Error } {
+    let start = out.len()
+    let at: u64 = 0
+    while at < chunk.len {
+        let flags = chunk[at].to_u64()
+        at += 1
+        for bit in 0..8u64 {
+            if at >= chunk.len { return }
+            let done = out.len() - start
+            if flags >> bit & 1 == 0 {
+                if done >= CHUNK { fail damaged() }
+                out.push(chunk[at])
+                at += 1
+                continue
+            }
+            if chunk.len - at < 2 { fail damaged() }
+            let token = std.bytes.load_u16_le(chunk, at).to_u64()
+            at += 2
+            let bits = distance_bits(done)
+            let length = (token & 0xffff >> bits) + 3
+            let distance = (token >> 16 - bits) + 1
+            if distance > done || done + length > CHUNK { fail damaged() }
+            // A copy may run into what it makes itself.
+            for _ in 0..length { out.push(out[out.len() - distance]) }
+        }
+    }
+}
+
+/// Packs a stream.
+pub fn pack(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len / 2 + 16)
+    out.push(1)
+    let at: u64 = 0
+    while at < bytes.len {
+        let end = std.num.min(at + CHUNK, bytes.len)
+        let packed = pack_chunk(bytes[at..end])
+        if packed.len() <= CHUNK {
+            // The size is of the head and the chunk, less three.
+            out.push_u16_le((0xb000 | packed.len() - 1).to_u16())
+            out.push_bytes(packed)
+        } else {
+            // One that would grow is stored as it is, and always whole.
+            out.push_u16_le((0x3000 | CHUNK - 1).to_u16())
+            out.push_bytes(bytes[at..end])
+            for _ in end - at..CHUNK { out.push(0) }
+        }
+        at = end
+    }
+    out
+}
+
+priv const NO_PLACE: u16 = 0xffff
+
+/// A number for three bytes, which some others share.
+fn key_of_three(chunk: [u8], at: u64) -> u64 {
+    (chunk[at].to_u64() << 6 ^ chunk[at + 1].to_u64() << 3 ^ chunk[at + 2].to_u64()) & 0xfff
+}
+
+fn pack_chunk(chunk: [u8]) -> Vec<u8> {
+    // The last place with each key, and before each place the one before it.
+    let last = Vec.filled(0x1000, NO_PLACE)
+    let before = Vec.filled(CHUNK, NO_PLACE)
+    let out: Vec<u8> = Vec.with_capacity(chunk.len / 2)
+    let at: u64 = 0
+    while at < chunk.len {
+        let flags_at = out.len()
+        out.push(0)
+        for bit in 0..8u64 {
+            if at >= chunk.len { break }
+            let bits = distance_bits(at)
+            let most = std.num.min((0xffffu64 >> bits) + 3, chunk.len - at)
+            let length: u64 = 0
+            let distance: u64 = 0
+            if at + 3 <= chunk.len {
+                let from = last[key_of_three(chunk, at)]
+                for _ in 0..MAX_TRIES {
+                    if from == NO_PLACE || length == most { break }
+                    let place = from.to_u64()
+                    let same: u64 = 0
+                    while same < most && chunk[at + same] == chunk[place + same] { same += 1 }
+                    if same > length {
+                        length = same
+                        distance = at - place
+                    }
+                    from = before[place]
+                }
+            }
+            let step: u64 = 1
+            if length >= 3 {
+                out[flags_at] = out[flags_at] | (1u64 << bit).to_u8()
+                out.push_u16_le((distance - 1 << 16 - bits | length - 3).to_u16())
+                step = length
+            } else {
+                out.push(chunk[at])
+            }
+            for place in at..at + step {
+                if place + 3 <= chunk.len {
+                    let key = key_of_three(chunk, place)
+                    before[place] = last[key]
+                    last[key] = place.to_u16()
+                }
+            }
+            at += step
+        }
+    }
+    out
+}

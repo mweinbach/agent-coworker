@@ -1,0 +1,75 @@
+namespace vba_projects
+
+fn lock_in(text: str) -> Lock fails { Error } { Lock.of(Listing.parse(text, .Windows1252)?, .Windows1252) }
+
+test "values are scrambled as Office does" {
+    // The example of the specification.
+    let examples: [(str, str); 3] = [
+        ("0705D8E3D8EDDBF1DBF1DBF1DBF1", "00000000"), ("0E0CD1ECDFF4E7F5E7F5E7", "00"), ("1517CAF1D6F9D7F9D706", "ff"),
+    ]
+    for (text, hex) in examples {
+        let data = std.text.from_hex(hex)?
+        assert unscramble(text) == .Some(data.clone())
+        // The filler is random, so only the meaning is the same.
+        assert unscramble(scramble(std.text.from_hex(text[..2])?[0], SAMPLE_ID, data)) == .Some(data.clone())
+    }
+    let data: Vec<u8> = []
+    for seed in 0..256u64 {
+        assert unscramble(scramble(seed.to_u8(), SAMPLE_ID, data)) == .Some(data.clone())
+        data.push(seed.to_u8())
+    }
+    assert lock_in(protection_lines(SAMPLE_ID, Protection {}))? is .Open
+}
+
+test "only the right password opens a project" {
+    let closed = lock_in(protection_lines(SAMPLE_ID, Protection { state: 1, password: .Some("Größe 7") }))?
+    assert closed is .Password(_)
+    assert closed.opens_with(.Some("Größe 7"))
+    assert closed.refusal(.Some("Größe 7")) is .None
+    let wrong: Vec<Option<str>> = [.None, .Some(""), .Some("größe 7"), .Some("Größe 7 "), .Some("日本")]
+    for password in wrong {
+        assert !closed.opens_with(password)
+        assert closed.refusal(password) is .Some(_)
+    }
+    assert "$closed" == "Password"
+    // Older versions store the password itself.
+    let text = protection_lines(SAMPLE_ID, Protection { state: 1 })
+    let plain = lock_in(text.replace(scramble(0x0e, SAMPLE_ID, [0]), scramble(0x0e, SAMPLE_ID, "open me\0")))?
+    assert plain.opens_with(.Some("open me"))
+    assert !plain.opens_with(.Some("open"))
+    // Without the lock, a password guards the settings only.
+    assert lock_in(protection_lines(SAMPLE_ID, Protection { password: .Some("a") }))? is .Open
+}
+
+test "a project without a way to check stays closed" {
+    let good = protection_lines(SAMPLE_ID, Protection { state: 1, password: .Some("a") })
+    let bad: Vec<str> = [
+        protection_lines(SAMPLE_ID, Protection { state: 1, password: .Some("a"), is_shown: false }),
+        protection_lines(SAMPLE_ID, Protection { state: 2 }),
+        protection_lines(SAMPLE_ID, Protection { state: 4, password: .Some("a") }),
+        good.replace("DPB=", "DPx="),
+    ]
+    for line in good.lines() {
+        bad.push(good.replace(line, ""))
+        bad.push(good.replace(line, line[..line.len() - 3]))
+        bad.push(good.replace(line, "${line[..line.find("=")?]}=\"é\""))
+    }
+    for text in bad {
+        let lock = lock_in(text)?
+        assert !lock.opens_with(.None)
+        assert !lock.opens_with(.Some(""))
+    }
+    assert lock_in("Name=\"VBAProject\"")? is .Open
+}
+
+test "damaged protection does no harm" {
+    let good = protection_lines(SAMPLE_ID, Protection { state: 1, password: .Some("a") })
+    let letters = "0123456789ABCDEF\"=\r"
+    let dice = Dice { seed: 99 }
+    for _ in 0..4000 {
+        let bytes = std.bytes.of_str(good)
+        let at = dice.next() % bytes.len()
+        bytes[at] = letters.byte(dice.next() % letters.len())
+        let _ = lock_in(std.text.from_utf8(bytes)?)?.opens_with(.Some("b"))
+    }
+}

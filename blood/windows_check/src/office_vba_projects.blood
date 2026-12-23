@@ -1,4 +1,34 @@
 namespace windows_check
 
 /// The biggest entry points of `vba_projects`, so that they are compiled.
-fn check_vba_projects() {}
+fn check_vba_projects() {
+    check_macro_code() catch { vba_projects.Error { .. } => return }
+    check_macro_forms() catch { vba_projects.Error { .. } => return }
+    check_macro_files() catch { vba_projects.Error { .. } => return }
+}
+
+priv fn check_macro_code() fails { vba_projects.Error } {
+    let bytes = vba_projects.new_project([("ThisWorkbook", .Workbook)], std.Uuid.nil())?
+    let changes: Vec<vba_projects.CodeChange> = [.Add { name: "Module1", kind: .Standard, code: "Sub A()\nEnd Sub" }]
+    let .Some(changed) = vba_projects.change_code(bytes, changes, .None)? else { return }
+    let _ = vba_projects.read_lock(changed.clone())?.refusal(.None)
+    let .Some(project) = vba_projects.parse_project(changed)? else { return }
+    let _ = vba_projects.find_mistakes(project, changes) { _, _ => .None }
+    let _ = vba_projects.read_changes(.Null)?
+}
+
+priv fn check_macro_forms() fails { vba_projects.Error } {
+    let form = vba_projects.Form { name: "Entry" }
+    form.controls.push(vba_projects.Control.new("Label1", .Label))
+    let bytes = vba_projects.sample_project_with_forms([("Entry", .Form, "")], [form])?
+    let _ = vba_projects.read_forms(bytes)?
+}
+
+priv fn check_macro_files() fails { vba_projects.Error } {
+    let bytes = vba_projects.sample_project([("Module1", .Standard, "")])?
+    let _ = vba_projects.extract_project(bytes.clone())?
+    let _ = vba_projects.is_signed(bytes.clone())
+    let _ = vba_projects.read_workbook_lock(bytes.clone())?
+    let _ = vba_projects.read_workbook_project(bytes.clone())?
+    let _ = vba_projects.workbook_project(bytes)?
+}

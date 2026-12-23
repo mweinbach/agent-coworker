@@ -1,0 +1,173 @@
+/// The modules of a project and their source text.
+///
+/// The `dir` stream lists the modules, and each module has a stream with the source text at a known place. Both are packed.
+namespace vba_projects
+
+/// Text of all modules together, unpacked.
+pub const MAX_SOURCE_BYTES: u64 = 16 << 20
+
+@derive(Copy, Eq, Show)
+pub enum ModuleKind {
+    Standard,
+    Class,
+    /// The code of the workbook or of one sheet, or of a document.
+    Document,
+    Form,
+}
+
+/// The name of the kind for people.
+pub fn ModuleKind.label(kind: ModuleKind) -> str {
+    match kind { .Standard => "Module", .Class => "Class", .Document => "Sheet or workbook", .Form => "Form" }
+}
+
+/// The name of the kind in JSON.
+pub fn ModuleKind.word(kind: ModuleKind) -> str {
+    match kind { .Standard => "standard", .Class => "class", .Document => "document", .Form => "form" }
+}
+
+@derive(Eq, Show)
+pub struct Module {
+    pub name: str,
+    pub kind: ModuleKind = .Standard,
+    /// Without the attribute lines that the VBA editor hides. Lines end with `\n`.
+    pub source: str = "",
+    /// Whether the class can be used by its name, without making an object of it.
+    pub is_predeclared: bool = false,
+    /// The member that is used when only the object is named.
+    pub default_member: Option<str> = .None,
+    /// The member that For Each uses.
+    pub enumerator: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct Project {
+    pub name: str,
+    pub modules: Vec<Module>,
+    /// The constants for `#If` that the settings of the project give, as in `a = 1 : b = 2`.
+    pub constants: str,
+}
+
+/// The macros of an Excel file, or none when it has no macros.
+pub fn read_workbook_project(move bytes: Vec<u8>) -> Option<Project> fails { Error } {
+    match workbook_project(bytes)? { .Some(project) => parse_project(project)?, .None => .None }
+}
+
+/// Whether the macro code of an Excel file may be shown and changed.
+pub fn read_workbook_lock(move bytes: Vec<u8>) -> Lock fails { Error } {
+    match workbook_project(bytes)? { .Some(project) => read_lock(project)?, .None => .Open }
+}
+
+/// The file with the project of an Excel file, for [[parse_project]], [[read_forms]] and [[change_code]]. An older workbook is
+/// that file itself, and in a newer one it is a part. A compound file isn't looked into, so it may still have no macros.
+pub fn workbook_project(move bytes: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
+    if office_files.is_compound(bytes) { return .Some(bytes) }
+    if !std.bytes.starts_with(bytes, b"PK") { return .None }
+    try {
+        let package = office_files.Package.open(bytes, .Sheet)?
+        match project_part(package)? { .Some(part) => .Some(package.read(part)?), .None => .None }
+    } catch {
+        office_files.Error { message } => fail Error { message }
+    }
+}
+
+/// Whether an Excel file has macros, without reading them.
+pub fn workbook_has_project(move bytes: Vec<u8>) -> bool {
+    if office_files.is_compound(bytes) { return has_project(bytes) }
+    let part = try { workbook_project(bytes)? }
+    part is .Ok(.Some(_))
+}
+
+/// The part of a workbook that holds its project.
+pub fn project_part(package: office_files.Package) -> Option<str> fails { office_files.Error } {
+    if package.related("", "officeDocument")? is .Some(workbook) {
+        for link in package.relations(workbook)? {
+            if link.is("vbaProject") && !link.is_external { return if package.has(link.path) { .Some("${link.path}") } else { .None } }
+        }
+    }
+    let usual = "xl/vbaProject.bin"
+    if package.has(usual) { .Some(usual) } else { .None }
+}
+
+/// The parts of a project that say which modules it has.
+struct Parts {
+    storage: Storage,
+    dir: Directory,
+    /// The list of kinds is text. Without it, the directory still tells modules from classes.
+    list: Listing,
+}
+
+fn Parts.read(move bytes: Vec<u8>) -> Option<Parts> fails { Error } {
+    let .Some(storage) = Storage.open(bytes)? else { return .None }
+    let left = MAX_SOURCE_BYTES
+    let .Some(packed) = storage.stream("VBA/dir") else { fail damaged() }
+    let dir = Directory.parse(unpack(packed[..], mut left)?)?
+    let list = match storage.stream("PROJECT") {
+        .Some(text) => Listing.parse(text[..], dir.encoding())?
+        .None => Listing.parse("", dir.encoding())?
+    }
+    .Some(Parts { storage, dir, list })
+}
+
+fn Parts.lock(p: Parts) -> Lock { Lock.of(p.list, p.dir.encoding()) }
+
+fn Parts.kind(p: Parts, entry: Entry) -> ModuleKind {
+    if !entry.is_class { return .Standard }
+    match p.list.kind(entry.name) { .Some(.Document) => .Document, .Some(.Form) => .Form, _ => .Class }
+}
+
+/// The path of a module's stream. A name that would lead elsewhere is none.
+fn module_path(stream: str) -> str fails { Error } {
+    if is_bad_name(stream) { fail damaged() }
+    "VBA/$stream"
+}
+
+/// The text of a module as it is stored, with the lines that the VBA editor hides. `left` is how much text all modules
+/// together may still give.
+fn Parts.source(p: Parts, entry: Entry, mut left: u64) -> str fails { Error } {
+    let .Some(bytes) = p.storage.stream(module_path(entry.stream)?) else { fail damaged() }
+    if entry.offset > bytes.len() { fail damaged() }
+    let text = unpack(bytes[entry.offset..], mut left)?
+    // Text that did not get smaller is filled up with zeros.
+    let end = text.len()
+    while end > 0 && text[end - 1] == 0 { end -= 1 }
+    p.dir.decode(text[..end])
+}
+
+/// Whether the code of a project, such as the content of `xl/vbaProject.bin`, may be shown and changed. Open without macros.
+pub fn read_lock(move bytes: Vec<u8>) -> Lock fails { Error } {
+    match Parts.read(bytes)? { .Some(parts) => parts.lock(), .None => .Open }
+}
+
+/// Reads a project on its own, such as the content of `xl/vbaProject.bin`, or the one in an older Office file.
+pub fn parse_project(move bytes: Vec<u8>) -> Option<Project> fails { Error } {
+    let .Some(parts) = Parts.read(bytes)? else { return .None }
+    let left = MAX_SOURCE_BYTES
+    let modules: Vec<Module> = []
+    for entry in parts.dir.modules() {
+        let source = parts.source(entry, mut left)?
+        modules.push(module_of(entry.name, parts.kind(entry), source))
+    }
+    .Some(Project { name: parts.dir.name(), modules, constants: parts.dir.constants() })
+}
+
+/// A module from its stored text.
+fn module_of(name: str, kind: ModuleKind, source: str) -> Module {
+    let module = Module { name: "$name", kind }
+    let shown: Vec<str> = []
+    for line in lines_of(source) {
+        if !is_hidden(line) {
+            shown.push("$line")
+            continue
+        }
+        let small = std.text.ascii_lower_str(line)
+        if small.contains("vb_predeclaredid") && space_free_end(small).ends_with("true") { module.is_predeclared = true }
+        // `Attribute Item.VB_UserMemId = 0`
+        let .Some((member, rest)) = split_at(space_free(line)[ATTRIBUTE.len()..], ".") else { continue }
+        let .Some((key, value)) = split_at(rest, "=") else { continue }
+        if !std.text.eq_ignore_ascii_case(space_free(key), "vb_usermemid") { continue }
+        if space_free(value) == "0" && module.default_member is .None { module.default_member = .Some(space_free(member)) }
+        if space_free(value) == "-4" && module.enumerator is .None { module.enumerator = .Some(space_free(member)) }
+    }
+    module.source = std.text.join(shown, "\n")
+    module
+}

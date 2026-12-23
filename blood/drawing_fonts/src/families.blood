@@ -1,0 +1,43 @@
+namespace drawing_fonts
+
+/// What stands in for a family that isn't installed, with how much to stretch it so that text takes about the same room.
+/// The best comes first. The names on the left are in lower case.
+fn substitutes(family: str) -> Vec<(str, f64)> {
+    match family {
+        "calibri" | "calibri light" => [("Carlito", 1.0), ("Helvetica Neue", 0.91), ("Arial", 0.91), ("Liberation Sans", 0.91)]
+        "aptos" => [("Helvetica Neue", 0.98), ("Segoe UI", 1.0), ("Arial", 0.98)]
+        "aptos display" => [("Helvetica Neue", 0.95), ("Segoe UI", 0.97), ("Arial", 0.95)]
+        "aptos narrow" => [("Arial Narrow", 1.05), ("Helvetica Neue", 0.88), ("Arial", 0.88)]
+        "cambria" => [("Caladea", 1.0), ("Georgia", 0.93), ("Times New Roman", 1.07), ("Liberation Serif", 1.07)]
+        "arial" => [("Liberation Sans", 1.0), ("Helvetica", 1.0), ("Arimo", 1.0)]
+        "helvetica" => [("Arial", 1.0), ("Liberation Sans", 1.0)]
+        "times new roman" => [("Liberation Serif", 1.0), ("Times", 1.0), ("Tinos", 1.0)]
+        "courier new" => [("Liberation Mono", 1.0), ("Courier", 1.0), ("Cousine", 1.0)]
+        "consolas" => [("Menlo", 0.91), ("DejaVu Sans Mono", 0.91), ("Courier New", 0.91)]
+        "segoe ui" => [("Helvetica Neue", 0.98), ("Arial", 0.98)]
+        "century gothic" => [("Avenir", 1.0), ("Futura", 1.0)]
+        "garamond" => [("EB Garamond", 1.0), ("Times New Roman", 0.95)]
+        "book antiqua" => [("Palatino", 1.0), ("Palatino Linotype", 1.0)]
+        "wingdings" => [("Zapf Dingbats", 1.0)]
+        _ => []
+    }
+}
+
+/// Families that together cover most writing systems and symbols, in order of preference.
+const FALLBACKS: [str; 25] = [
+    "Helvetica Neue", "Segoe UI", "Arial", "Noto Sans", "DejaVu Sans", "Hiragino Sans", "Yu Gothic", "PingFang SC",
+    "Microsoft YaHei", "Noto Sans CJK SC", "Apple SD Gothic Neo", "Malgun Gothic", "Geeza Pro", "Arial Hebrew", "Nirmala UI",
+    "Kohinoor Devanagari", "Thonburi", "Leelawadee UI", "Apple Symbols", "Segoe UI Symbol", "Zapf Dingbats",
+    "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Arial Unicode MS"
+]
+
+/// A common family of the same kind as one that nobody knows. `family` is in lower case.
+fn generic_family(family: str) -> str {
+    for word in ["mono", "code", "courier", "console"] { if family.contains(word) { return "Courier New" } }
+    if !family.contains("sans") {
+        for word in ["serif", "roman", "times", "georgia", "garamond", "minion"] {
+            if family.contains(word) { return "Times New Roman" }
+        }
+    }
+    "Arial"
+}

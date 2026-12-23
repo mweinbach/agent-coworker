@@ -1,4 +1,4 @@
-/// `system_fonts`: the fonts that are installed on the computer.
+/// `system_fonts`: the fonts that are installed on the computer, and reading their files.
 ///
 /// See docs/blood-office.md.
 Package {
@@ -7,9 +7,11 @@ Package {
     caps: [.Fs]
     deps: [
         Dep { name: "drawing_fonts" }
+        Dep { name: "xml" }
     ]
-    test_caps: [.Fs]
+    test_caps: [.Clock, .Env, .Fs, .Stdio]
     test_deps: [
+        Dep { name: "drawing" }
         Dep { name: "office_fixtures", caps: [.Fs] }
     ]
 }

@@ -1,4 +1,15 @@
 namespace windows_check
 
 /// The biggest entry points of `drawing_fonts`, so that they are compiled.
-fn check_drawing_fonts() {}
+fn check_drawing_fonts() {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let installed = drawing_fonts.list_fonts("none.ttf")
+        let book = drawing_fonts.FontBook.new(installed)
+        let id = book.fallback('a', drawing_fonts.BOLD_ITALIC) ?? book.face("Calibri", drawing_fonts.BOLD)
+        let glyph = book.glyph_of(id, 'a') ?? 0
+        if book.outline(id, glyph) is .Some(p) { assert !p.is_empty() }
+        assert book.advance(id, glyph) > 0.0
+        assert book.picture(id, glyph).is_none()
+        assert drawing_fonts.Font.open(book.font(id).bytes().to_vec(), 0).is_some()
+    }
+}

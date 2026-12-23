@@ -1,0 +1,421 @@
+namespace drawing_fonts
+
+/// An axis of a variable font, such as `wght` from 100 to 900.
+@derive(Copy, Eq, Show)
+pub struct Axis { pub tag: u64, pub min: f64, pub default: f64, pub max: f64 }
+
+/// Fonts have a few axes. More than this is no real font, and would only cost time.
+const MAX_AXES: u64 = 64
+
+fn read_axes(d: [u8], fvar: Span) -> Vec<Axis> {
+    let all: Vec<Axis> = []
+    let (.Some(first), .Some(count), .Some(size)) = (be16(d, fvar.at + 4), be16(d, fvar.at + 8), be16(d, fvar.at + 10)) else {
+        return all
+    }
+    if count > MAX_AXES || size < 20 || first + count * size > fvar.len { return all }
+    for i in 0..count {
+        let r = fvar.at + first + i * size
+        let min = be16dot16(d, r + 4) ?? 0.0
+        all.push(Axis {
+            tag: be32(d, r) ?? 0
+            min
+            default: be16dot16(d, r + 8) ?? 0.0
+            max: (be16dot16(d, r + 12) ?? 0.0).max(min)
+        })
+    }
+    all
+}
+
+/// Where `value` is on the axis, from -1 to 1 with the default at 0.
+fn Axis.normalize(a: Axis, value: f64) -> f64 {
+    let v = value.max(a.min).min(a.max)
+    let n = if v < a.default && a.default > a.min {
+        (v - a.default) / (a.default - a.min)
+    } else if v > a.default && a.max > a.default {
+        (v - a.default) / (a.max - a.default)
+    } else {
+        0.0
+    }
+    n.max(-1.0).min(1.0)
+}
+
+/// Places on axes have 14 bits after the point in a font, so they are rounded to that before they are compared.
+fn round2dot14(x: f64) -> f64 { (x * 16384.0 + 0.5).floor() / 16384.0 }
+
+/// The places on the axes, from -1 to 1, after the font bent them. `wanted` has the tag of an axis and a value on it.
+fn read_coords(d: [u8], axes: [Axis], avar: Span, wanted: [(u64, f64)]) -> Vec<f64> {
+    let coords: Vec<f64> = Vec.with_capacity<f64>(axes.len())
+    for a in axes {
+        let value = a.default
+        for (tag, v) in wanted { if tag == a.tag { value = v } }
+        coords.push(a.normalize(value))
+    }
+    if avar.len > 0 { bend(d, avar, mut coords) }
+    for x in mut coords { x = round2dot14(x) }
+    coords
+}
+
+fn bend(d: [u8], avar: Span, mut coords: Vec<f64>) {
+    let major = be16(d, avar.at) ?? 0
+    let count = be16(d, avar.at + 6) ?? 0
+    let at = avar.at + 8
+    for i in 0..count {
+        let pairs = be16(d, at) ?? 0
+        if !holds(d, at, 2 + pairs * 4) { return }
+        if i < coords.len() { coords[i] = bend_one(d, at + 2, pairs, coords[i]) }
+        at += 2 + pairs * 4
+    }
+    if major != 2 { return }
+    // The second version adds a change of each axis that depends on where all of them are.
+    let map_at = be32(d, at) ?? 0
+    let store_at = be32(d, at + 4) ?? 0
+    if store_at == 0 { return }
+    let .Some(store) = read_store(d, avar.at + store_at) else { return }
+    for x in mut coords { x = round2dot14(x) }
+    let scalars = store.scalars(d, coords)
+    let moved = coords.clone()
+    for i in 0..coords.len() {
+        let (outer, inner) = if map_at == 0 { (0u64, i) } else { delta_index(d, avar.at + map_at, i) ?? (0xffffu64, 0xffffu64) }
+        moved[i] = (coords[i] + store.delta(d, scalars, outer, inner) / 16384.0).max(-1.0).min(1.0)
+    }
+    coords = moved
+}
+
+fn bend_one(d: [u8], at: u64, pairs: u64, x: f64) -> f64 {
+    if pairs == 0 { return x }
+    let last_from: f64 = 0.0
+    let last_to: f64 = 0.0
+    for i in 0..pairs {
+        let from = be2dot14(d, at + i * 4) ?? 0.0
+        let to = be2dot14(d, at + i * 4 + 2) ?? 0.0
+        if x == from { return to }
+        if x < from {
+            if i == 0 { return x - from + to }
+            return last_to + (to - last_to) * (x - last_from) / (from - last_from)
+        }
+        last_from = from
+        last_to = to
+    }
+    x - last_from + last_to
+}
+
+/// How much of a change counts at `x` on one axis, for a change that is full at `peak` and gone at `start` and `end`.
+@inline
+fn axis_scalar(x: f64, start: f64, peak: f64, end: f64) -> f64 {
+    if peak == 0.0 || x == peak || start > peak || peak > end || (start < 0.0 && end > 0.0) { return 1.0 }
+    if x < start || x > end { return 0.0 }
+    if x < peak { (x - start) / (peak - start) } else { (end - x) / (end - peak) }
+}
+
+/// Changes of numbers of a font, such as the widths of its glyphs, for places on the axes.
+@derive(Copy, Eq, Show)
+struct VarStore { at: u64 = 0, regions: u64 = 0, axes: u64 = 0, count: u64 = 0, sets: u64 = 0 }
+
+fn read_store(d: [u8], at: u64) -> Option<VarStore> {
+    if be16(d, at)? != 1 { return .None }
+    let regions = at + be32(d, at + 2)?
+    let sets = be16(d, at + 6)?
+    if !holds(d, at + 8, sets * 4) { return .None }
+    let axes = be16(d, regions)?
+    let count = be16(d, regions + 2)?
+    if axes > MAX_AXES || !holds(d, regions + 4, count * axes * 6) { return .None }
+    .Some(VarStore { at, regions: regions + 4, axes, count, sets })
+}
+
+/// How much each region of the store counts at `coords`.
+fn VarStore.scalars(s: VarStore, d: [u8], coords: [f64]) -> Vec<f64> {
+    let all: Vec<f64> = Vec.with_capacity<f64>(s.count)
+    for i in 0..s.count {
+        let scalar: f64 = 1.0
+        for a in 0..s.axes {
+            let r = s.regions + (i * s.axes + a) * 6
+            let (start, peak, end) = (be2dot14(d, r) ?? 0.0, be2dot14(d, r + 2) ?? 0.0, be2dot14(d, r + 4) ?? 0.0)
+            scalar *= axis_scalar(if a < coords.len() { coords[a] } else { 0.0 }, start, peak, end)
+        }
+        all.push(scalar)
+    }
+    all
+}
+
+/// The change that a font names by two numbers, at the place for which `scalars` was made.
+fn VarStore.delta(s: VarStore, d: [u8], scalars: [f64], outer: u64, inner: u64) -> f64 {
+    let .Some(set) = s.set(d, outer) else { return 0.0 }
+    if inner >= set.items { return 0.0 }
+    let sum: f64 = 0.0
+    for i in 0..set.regions {
+        let nth = be16(d, set.at + 6 + i * 2) ?? 0xffff
+        if nth >= scalars.len() { return 0.0 }
+        if scalars[nth] != 0.0 { sum += scalars[nth] * (set.delta(d, inner, i) ?? 0).to_f64() }
+    }
+    sum
+}
+
+/// A set of changes in a store. The first `wide` numbers of a row take twice the room of the others.
+@derive(Copy)
+struct VarSet { at: u64, items: u64, regions: u64, wide: u64, unit: u64 }
+
+fn VarStore.set(s: VarStore, d: [u8], outer: u64) -> Option<VarSet> {
+    if outer >= s.sets { return .None }
+    let offset = be32(d, s.at + 8 + outer * 4)?
+    if offset == 0 { return .None }
+    let at = s.at + offset
+    let wide = be16(d, at + 2)?
+    let unit: u64 = if wide & 0x8000 != 0 { 2 } else { 1 }
+    .Some(VarSet { at, items: be16(d, at)?, regions: be16(d, at + 4)?, wide: wide & 0x7fff, unit })
+}
+
+fn VarSet.delta(s: VarSet, d: [u8], item: u64, nth: u64) -> Option<i64> {
+    let row = s.at + 6 + s.regions * 2 + item * (s.regions + std.num.min(s.wide, s.regions)) * s.unit
+    if nth < s.wide {
+        let at = row + nth * 2 * s.unit
+        return if s.unit == 2 { sbe32(d, at) } else { sbe16(d, at) }
+    }
+    let at = row + (s.wide + nth) * s.unit
+    if s.unit == 2 { sbe16(d, at) } else { sbe8(d, at) }
+}
+
+/// The two numbers that name the change of item `index`, such as a glyph. The last one counts for all after it.
+fn delta_index(d: [u8], at: u64, index: u64) -> Option<(u64, u64)> {
+    let format = be8(d, at)?
+    let entry = be8(d, at + 1)?
+    let (count, rows) = if format == 0 { (be16(d, at + 2)?, at + 4) } else { (be32(d, at + 2)?, at + 6) }
+    if count == 0 { return .Some((0, index)) }
+    let size = ((entry >> 4) & 3) + 1
+    let bits = (entry & 15) + 1
+    let r = rows + std.num.min(index, count - 1) * size
+    let packed: u64 = 0
+    for i in 0..size { packed = (packed << 8) | be8(d, r + i)? }
+    .Some((packed >> bits, packed & ((1 << bits) - 1)))
+}
+
+/// The changes of the points of glyphs.
+@derive(Copy, Eq, Show)
+struct GlyphVariations { table: Span = NOWHERE, axes: u64 = 0, shared: u64 = 0, shared_count: u64 = 0, long: bool = false, glyphs: u64 = 0, data: u64 = 0 }
+
+fn read_gvar(d: [u8], gvar: Span) -> Option<GlyphVariations> {
+    let at = gvar.at
+    let axes = be16(d, at + 4)?
+    let shared_count = be16(d, at + 6)?
+    let shared = at + be32(d, at + 8)?
+    let glyphs = be16(d, at + 12)?
+    let long = be16(d, at + 14)? & 1 != 0
+    let data = at + be32(d, at + 16)?
+    if axes == 0 || axes > MAX_AXES || !holds(d, shared, shared_count * axes * 2) { return .None }
+    if !holds(d, at + 20, (glyphs + 1) * (if long { 4 } else { 2 })) { return .None }
+    .Some(GlyphVariations { table: gvar, axes, shared, shared_count, long, glyphs, data })
+}
+
+/// The bytes with the changes of one glyph.
+fn GlyphVariations.of(v: GlyphVariations, d: [u8], glyph: u64) -> Option<Span> {
+    if glyph >= v.glyphs { return .None }
+    let at = v.table.at + 20
+    let (from, to) = if v.long {
+        (be32(d, at + glyph * 4)?, be32(d, at + glyph * 4 + 4)?)
+    } else {
+        (be16(d, at + glyph * 2)? * 2, be16(d, at + glyph * 2 + 2)? * 2)
+    }
+    if to <= from || !holds(d, v.data + from, to - from) { return .None }
+    .Some(Span { at: v.data + from, len: to - from })
+}
+
+/// A point of an outline.
+@derive(Copy, Eq, Show)
+struct Spot { x: f64, y: f64, on: bool = false, cubic: bool = false }
+
+/// Points times changes of one glyph. The biggest real glyphs need a few hundred thousand.
+const MAX_CHANGE_WORK: u64 = 16000000
+
+/// How far each point moves at `coords`. The last four of `points` stand for the edges of the glyph. `ends` has the last
+/// point of each contour. Without it, points that a change doesn't name stay where they are, as for parts of a glyph.
+fn GlyphVariations.moves(v: GlyphVariations, d: [u8], glyph: u64, coords: [f64], points: [Spot], ends: [u64]) -> Vec<(f64, f64)> {
+    let total = Vec.filled<(f64, f64)>(points.len(), (0.0, 0.0))
+    if v.of(d, glyph) is .Some(span) { v.add_moves(d, span, coords, points, ends, mut total) ?? () }
+    total
+}
+
+fn GlyphVariations.add_moves(v: GlyphVariations, d: [u8], span: Span, coords: [f64], points: [Spot], ends: [u64], mut total: Vec<(f64, f64)>) -> Option<()> {
+    let count = be16(d, span.at)?
+    let serialized = span.at + be16(d, span.at + 2)?
+    let shared: Vec<u64> = []
+    let all_shared = true
+    if count & 0x8000 != 0 { all_shared = read_point_numbers(d, mut serialized, span.end(), mut shared)? }
+    let own: Vec<u64> = []
+    let xs: Vec<i64> = []
+    let ys: Vec<i64> = []
+    let header = span.at + 4
+    let work: u64 = 0
+    for _ in 0..(count & 0xfff) {
+        let size = be16(d, header)?
+        let index = be16(d, header + 2)?
+        let at = header + 4
+        let peak = v.shared + (index & 0xfff) * v.axes * 2
+        if index & 0x8000 != 0 {
+            peak = at
+            at += v.axes * 2
+        } else if index & 0xfff >= v.shared_count {
+            return .None
+        }
+        let range = at
+        let ranged = index & 0x4000 != 0
+        if ranged { at += v.axes * 4 }
+        header = at
+        let data = serialized
+        serialized += size
+        let scalar = v.scalar(d, coords, peak, range, ranged)?
+        if scalar == 0.0 { continue }
+        work += points.len() + 64
+        if work > MAX_CHANGE_WORK { return .None }
+        let end = std.num.min(serialized, span.end())
+        own.clear()
+        let private = index & 0x2000 != 0
+        let every = if private { read_point_numbers(d, mut data, end, mut own)? } else { all_shared }
+        let wanted = if every { points.len() } else if private { own.len() } else { shared.len() }
+        xs.clear()
+        ys.clear()
+        read_changes(d, mut data, end, wanted, mut xs)
+        read_changes(d, mut data, end, wanted, mut ys)
+        if every {
+            for i in 0..ys.len() {
+                let (x, y) = total[i]
+                total[i] = (x + xs[i].to_f64() * scalar, y + ys[i].to_f64() * scalar)
+            }
+        } else if private {
+            add_named(points, ends, own, xs, ys, scalar, mut total)
+        } else {
+            add_named(points, ends, shared, xs, ys, scalar, mut total)
+        }
+    }
+    .Some(())
+}
+
+fn GlyphVariations.scalar(v: GlyphVariations, d: [u8], coords: [f64], peak: u64, range: u64, ranged: bool) -> Option<f64> {
+    let scalar: f64 = 1.0
+    for a in 0..v.axes {
+        let p = be2dot14(d, peak + a * 2)?
+        if p == 0.0 { continue }
+        let x = if a < coords.len() { coords[a] } else { 0.0 }
+        if x == 0.0 { return .Some(0.0) }
+        let (start, end) = if ranged {
+            (be2dot14(d, range + a * 2)?, be2dot14(d, range + (v.axes + a) * 2)?)
+        } else {
+            (p.min(0.0), p.max(0.0))
+        }
+        scalar *= axis_scalar(x, start, p, end)
+    }
+    .Some(scalar)
+}
+
+/// Reads which points a change names into `out`, and says whether it's about all of them instead.
+fn read_point_numbers(d: [u8], mut at: u64, end: u64, mut out: Vec<u64>) -> Option<bool> {
+    let count = be8(d, at)?
+    at += 1
+    if count == 0 { return .Some(true) }
+    if count & 0x80 != 0 {
+        count = ((count & 0x7f) << 8) | be8(d, at)?
+        at += 1
+    }
+    let point: u64 = 0
+    while out.len() < count {
+        if at >= end { return .None }
+        let control = be8(d, at)?
+        at += 1
+        for _ in 0..(control & 0x7f) + 1 {
+            if out.len() == count { break }
+            if control & 0x80 != 0 {
+                point += be16(d, at)?
+                at += 2
+            } else {
+                point += be8(d, at)?
+                at += 1
+            }
+            out.push(point)
+        }
+    }
+    .Some(false)
+}
+
+/// Reads up to `count` changes into `out`, and fewer when the data ends before that.
+fn read_changes(d: [u8], mut at: u64, end: u64, count: u64, mut out: Vec<i64>) {
+    while out.len() < count && at < end {
+        let control = be8(d, at) ?? 0
+        at += 1
+        let run = std.num.min((control & 0x3f) + 1, count - out.len())
+        for _ in 0..run {
+            let value = match control >> 6 {
+                0 => { at += 1; sbe8(d, at - 1) }
+                1 => { at += 2; sbe16(d, at - 2) }
+                2 => Option.Some(0i64)
+                _ => { at += 4; sbe32(d, at - 4) }
+            }
+            let .Some(v) = value else { return }
+            out.push(v)
+        }
+    }
+}
+
+/// Adds a change that names some points. Those between two named ones of a contour move along with them.
+fn add_named(points: [Spot], ends: [u64], named: [u64], xs: [i64], ys: [i64], scalar: f64, mut total: Vec<(f64, f64)>) {
+    let count = std.num.min(named.len(), ys.len())
+    if ends.is_empty() {
+        for i in 0..count {
+            if named[i] < total.len() {
+                let (x, y) = total[named[i]]
+                total[named[i]] = (x + xs[i].to_f64() * scalar, y + ys[i].to_f64() * scalar)
+            }
+        }
+        return
+    }
+    let move_x = Vec.filled<f64>(points.len(), 0.0)
+    let move_y = Vec.filled<f64>(points.len(), 0.0)
+    let known = Vec.filled<bool>(points.len(), false)
+    for i in 0..count {
+        let p = named[i]
+        if p < points.len() {
+            move_x[p] += xs[i].to_f64() * scalar
+            move_y[p] += ys[i].to_f64() * scalar
+            known[p] = true
+        }
+    }
+    let start: u64 = 0
+    for end in ends {
+        if end < start || end >= points.len() { continue }
+        fill_between(points, known, start, end, mut move_x, mut move_y)
+        start = end + 1
+    }
+    for i in 0..points.len() {
+        let (x, y) = total[i]
+        total[i] = (x + move_x[i], y + move_y[i])
+    }
+}
+
+/// Moves the points from `start` to `end` that aren't known like their neighbors that are.
+fn fill_between(points: [Spot], known: [bool], start: u64, end: u64, mut move_x: Vec<f64>, mut move_y: Vec<f64>) {
+    let first = start
+    while first <= end && !known[first] { first += 1 }
+    if first > end { return }
+    let before = first
+    let at = first
+    while true {
+        // The next known point, around the end.
+        let next = if at == end { start } else { at + 1 }
+        while !known[next] { next = if next == end { start } else { next + 1 } }
+        let i = if at == end { start } else { at + 1 }
+        while i != next {
+            move_x[i] = between(points[i].x, points[before].x, move_x[before], points[next].x, move_x[next])
+            move_y[i] = between(points[i].y, points[before].y, move_y[before], points[next].y, move_y[next])
+            i = if i == end { start } else { i + 1 }
+        }
+        if next == first { return }
+        before = next
+        at = next
+    }
+}
+
+/// How far a point at `x` moves between two that are at `a` and `b`.
+fn between(x: f64, a: f64, move_a: f64, b: f64, move_b: f64) -> f64 {
+    if a == b { return if move_a == move_b { move_a } else { 0.0 } }
+    let (low, move_low, high, move_high) = if a < b { (a, move_a, b, move_b) } else { (b, move_b, a, move_a) }
+    if x <= low { return move_low }
+    if x >= high { return move_high }
+    move_low + (x - low) * (move_high - move_low) / (high - low)
+}

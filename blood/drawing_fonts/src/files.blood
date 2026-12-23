@@ -1,0 +1,35 @@
+namespace drawing_fonts
+
+/// A piece of a file.
+@derive(Copy, Eq, Show)
+pub struct Part { pub at: u64, pub len: u64 }
+
+/// Reads the files of fonts. `system_fonts` has the layer for real ones.
+pub service FontFiles {
+    /// Adds the parts of the file to `into`, one after the other, and gives the size of the whole file. A part that goes past
+    /// the end of the file gives what there is of it. None when the file can't be read, and `into` doesn't matter then.
+    fn read(path: str, parts: [Part], mut into: std.bytes.Bytes) -> Option<u64>;
+}
+
+/// Fonts in memory by their path, for tests.
+pub layer FontFiles.Memory(files: view std.BTreeMap<str, Vec<u8>>): FontFiles {
+    fn read(path: str, parts: [Part], mut into: std.bytes.Bytes) -> Option<u64> {
+        let file = files.get_view(path)?
+        for p in parts {
+            let from = std.num.min(p.at, file.len())
+            into.push_bytes(file[from..from + std.num.min(p.len, file.len() - from)])
+        }
+        .Some(file.len())
+    }
+}
+
+/// No files, for a book with only the fonts of the program.
+pub layer FontFiles.Nothing: FontFiles {
+    fn read(_path: str, _parts: [Part], mut _into: std.bytes.Bytes) -> Option<u64> { .None }
+}
+
+fn read_exactly(path: str, s: Span) -> Option<Vec<u8>> needs { FontFiles } {
+    let into = std.bytes.Bytes.new()
+    FontFiles.read(path, [Part { at: s.at, len: s.len }], mut into)?
+    if into.len() == s.len { .Some(into.into_vec()) } else { .None }
+}

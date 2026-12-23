@@ -10,10 +10,10 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | --- | --- | --- |
 | `drawing` | `render/mod.rs`. Pages, steps, paths, pictures. The contract between layouts and outputs | Done |
 | `office_files` | `zip_guard.rs`, the three `xml.rs` and three `package.rs` of `docs/`, `sheets/` and `slides/`, `sheets/packed.rs`, `progress.rs`, and what the `cfb` crate does (compound files, read and written) | 1 |
-| `code_pages` | What `encoding_rs` does, `codepage.rs` in `docs/`, `from_windows`/`to_windows` in `sheets/package.rs` | 1 |
-| `office_html` | `html.rs`, `html/` | 1 |
-| `drawing_fonts` | `render/fonts.rs`, and what `skrifa` and `fontdb` do | 1 |
-| `system_fonts` | The font folders of each system | 1 |
+| `code_pages` | What `encoding_rs` does, `codepage.rs` in `docs/`, `from_windows`/`to_windows` in `sheets/package.rs` | Done |
+| `office_html` | `html.rs`, `html/` | Done |
+| `drawing_fonts` | `render/fonts.rs`, and what `skrifa` and `fontdb` do | Done |
+| `system_fonts` | The font folders of each system | Done |
 | `drawing_shaping` | What `harfrust`, `unicode-bidi`, `unicode-linebreak` and `unicode-segmentation` do | 1 |
 | `drawing_raster` | `render/raster.rs`, `image.rs`, `pattern.rs`, `symbols.rs`, `bounds.rs`, and what `tiny-skia` does | 1 |
 | `drawing_pdf` | `render/pdf.rs`, and what `krilla` does | 1 |
@@ -62,7 +62,7 @@ A worktree has none of the files that Git ignores. Copy them from the main check
 
 ```sh
 main=$(git worktree list --porcelain | sed -n '1s/^worktree //p')
-for d in blood/pkg blood/vendor blood/.blood blood/config_core/src/bundled.blood; do [ -e "$d" ] || cp -Rc "$main/$d" "$d"; done
+for d in blood/pkg blood/vendor blood/.blood blood/config_core/src/bundled.blood blood/drawing_fonts/src/noto_sans.blood; do [ -e "$d" ] || cp -Rc "$main/$d" "$d"; done
 ```
 
 `cp -c` makes copies that take no room on APFS. Never share `target/` or `.blood/` with another checkout.

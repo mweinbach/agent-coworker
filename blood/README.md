@@ -12,7 +12,7 @@ You need Clang 16 or newer. Then run this from the repository root, and again wh
 blood/update.sh
 ```
 
-It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `http`, `image`, `regex`, `schedule`, `tar`, `tls`, `verify`, `xml`, `yaml` and `zip` packages from the same Blood release in `pkg/`. It also runs `config_core/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
+It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `http`, `image`, `regex`, `schedule`, `tar`, `tls`, `verify`, `xml`, `yaml` and `zip` packages from the same Blood release in `pkg/`. It also runs `config_core/embed.sh` and `drawing_fonts/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
 
 On Linux, `clang` and `lld` must be the same major version. Clang 20 with lld 18 fails at link time with `Invalid attribute group entry` (pass `BLOOD_CC=clang-20` if `/usr/bin/clang` is older).
 
@@ -72,6 +72,8 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `drawing/` | `drawing` | `crates/cowork-office/src/render/mod.rs` | Done (`caps: []`). Pages as lists of drawing steps, which every Office format lays out and every output draws |
 | `code_pages/` | `code_pages` | What `cowork-office` uses `encoding_rs` for | Done (`caps: []`). Text in the Windows, DOS, Mac, ISO 8859 and East Asian encodings, as WHATWG defines them. A Rust test writes its table |
 | `office_html/` | `office_html` | `crates/cowork-office/src/html/` | Done (`caps: []`). Reads formatted text that other programs copy as HTML, and writes ours |
+| `drawing_fonts/` | `drawing_fonts` | `crates/cowork-office/src/render/fonts.rs`, `skrifa`, `fontdb` | Done (`caps: []`). Finds a font for a family or a character, and reads its glyphs and pictures. Has Noto Sans, which `embed.sh` writes |
+| `system_fonts/` | `system_fonts` | `crates/cowork-office/src/render/fonts.rs`, `fontdb` | Done (`caps: [.Fs]`). Lists the installed fonts and reads their files |
 | `office_fixtures/` | `office_fixtures` | New | Reads the files that Rust wrote for the tests of the Office packages. Only tests use it |
 | `live_turn/` | `live_turn` | New | A tool to try a provider, described below |
 | `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package for the Linux → Windows `--emit ir` CI check |
@@ -172,6 +174,8 @@ Blood can't embed files, so `config_core/embed.sh` writes `config/defaults.json`
 ```sh
 config_core/embed.sh
 ```
+
+`drawing_fonts/embed.sh` writes Noto Sans into `drawing_fonts/src/noto_sans.blood` in the same way. The fonts come from the crate `ttf-noto-sans`, and the script checks them. A new checkout needs it once.
 
 ## Change the protocol
 

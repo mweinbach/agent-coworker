@@ -1,0 +1,116 @@
+namespace system_fonts
+
+/// Files of settings that name each other. Real ones have about a hundred.
+const MAX_CONFIGS: u64 = 1000
+const MAX_CONFIG_BYTES: u64 = 4194304
+const MAX_INCLUDE_DEPTH: u64 = 16
+
+struct Reader { places: Places, seen: std.BTreeSet<str>, folders: Vec<str> }
+
+/// The folders in the settings of fontconfig, which most Linux systems use to find fonts. Empty when there are none.
+fn fontconfig_folders(p: Places) -> Vec<str> needs { std.sys.Fs } {
+    let r = Reader { places: p.clone(), seen: std.BTreeSet.new<str>(), folders: [] }
+    if p.fontconfig_file is .Some(file) {
+        r.read_config(file, 0)
+    } else {
+        let own = false
+        if p.config_home is .Some(config) {
+            own = r.read_config("$config/fontconfig/fonts.conf", 0)
+        } else if p.home is .Some(home) {
+            own = r.read_config("$home/.config/fontconfig/fonts.conf", 0)
+        }
+        if !own { r.read_config("/etc/fonts/local.conf", 0) }
+        r.read_config("/etc/fonts/fonts.conf", 0)
+    }
+    std.mem.take(mut r.folders)
+}
+
+/// Reads one file, and says whether it could.
+fn Reader.read_config(mut r: Reader, path: str, depth: u64) -> bool needs { std.sys.Fs } {
+    if depth > MAX_INCLUDE_DEPTH || r.seen.len() >= MAX_CONFIGS { return false }
+    let .Some(real) = resolved(path) else { return false }
+    if r.seen.contains(real) { return true }
+    let bytes = try { std.sys.Fs.read_regular_bounded(real, MAX_CONFIG_BYTES)? } catch { std.sys.IoError { .. } => return false }
+    r.seen.insert(real)
+    for item in read_items(bytes) {
+        let full = r.full_path(item, path)
+        match item.kind {
+            .Folder => r.folders.push(full)
+            .Reset => r.folders.clear()
+            .Include => r.include(full, depth + 1)
+        }
+    }
+    true
+}
+
+/// Reads a file that another one names, or all of a folder whose names start with a digit and end with `.conf`.
+fn Reader.include(mut r: Reader, path: str, depth: u64) needs { std.sys.Fs } {
+    let entries = try { sorted_names(path)? } catch { std.sys.IoError { .. } => {
+        r.read_config(path, depth)
+        return
+    } }
+    for e in entries {
+        if e.kind != .File && e.kind != .Symlink { continue }
+        let first: u8 = if e.name.is_empty() { 0 } else { e.name.byte(0) }
+        if first >= '0' && first <= '9' && e.name.ends_with(".conf") { r.read_config("$path/${e.name}", depth) }
+    }
+}
+
+@derive(Copy, Eq)
+enum ItemKind { Folder, Reset, Include }
+
+/// An element of the settings that matters for where fonts are.
+struct Item { kind: ItemKind, prefix: str, path: str }
+
+/// Finds the elements `dir`, `include` and `reset-dirs`. A file that's broken gives what is before that.
+fn read_items(bytes: [u8]) -> Vec<Item> {
+    let all: Vec<Item> = []
+    let s = xml.Scanner.new()
+    s.push(bytes)
+    s.finish()
+    // The element that's open, and its text so far.
+    let open: Option<Item> = .None
+    let text = ""
+    while true {
+        let .Token { token } = s.next() ?? xml.Step.Eof else { return all }
+        let b = s.buffer()
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                if token.named(b, "reset-dirs") { all.push(Item { kind: .Reset, prefix: "", path: "" }) }
+                let folder = token.named(b, "dir")
+                if token.kind == .StartTag && (folder || token.named(b, "include")) {
+                    let prefix = if token.attr(b, "prefix") is .Some(a) { a.value(b) } else { "" }
+                    open = .Some(Item { kind: if folder { .Folder } else { .Include }, prefix, path: "" })
+                    text.clear()
+                }
+            }
+            .Text => text.push(xml.decode(token.content(b)))
+            .EndTag => {
+                if std.mem.replace(mut open, .None) is .Some(item) {
+                    let path = text.trim()
+                    if !path.is_empty() { all.push(Item { path, ..item }) }
+                }
+            }
+            _ => {}
+        }
+    }
+    all
+}
+
+/// The whole path that an element in the file `config` means.
+fn Reader.full_path(r: Reader, item: Item, config: str) -> str {
+    let home = r.places.home ?? "/"
+    if item.path == "~" { return home.clone() }
+    if item.path.starts_with("~/") { return "$home${item.path[1..]}" }
+    if item.path.starts_with("/") { return item.path.clone() }
+    match item.prefix {
+        "xdg" => {
+            let base = if item.kind == .Folder { r.places.data_home } else { r.places.config_home }
+            if base is .Some(b) && b.starts_with("/") { return "$b/${item.path}" }
+            "$home/${if item.kind == .Folder { ".local/share" } else { ".config" }}/${item.path}"
+        }
+        "relative" => std.path.join(std.path.parent(config) ?? ".", item.path)
+        "cwd" => "./${item.path}"
+        _ => if item.kind == .Folder { "./${item.path}" } else { "${r.places.fontconfig_path ?? "/etc/fonts"}/${item.path}" }
+    }
+}

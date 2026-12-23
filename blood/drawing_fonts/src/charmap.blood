@@ -1,0 +1,196 @@
+namespace drawing_fonts
+
+/// The table that a font uses to find the glyph of a character.
+@derive(Copy, Eq, Show)
+enum CharmapKind { None, Bytes, Segments, Trimmed, TrimmedLong, Groups, SameGlyph }
+
+@derive(Copy, Eq, Show)
+struct Charmap {
+    kind: CharmapKind = .None
+    /// Where the table is in the data.
+    at: u64 = 0
+    /// Segments, groups or glyphs in it.
+    count: u64 = 0
+    /// The first character of trimmed tables.
+    first: u64 = 0
+    symbols: bool = false
+    mac_roman: bool = false
+    /// The table for characters followed by a variation selector, and how many selectors it has.
+    variants: u64 = 0
+    selectors: u64 = 0
+}
+
+/// The best table comes first: platform and encoding.
+const CHARMAP_ORDER: [(u64, u64); 10] = [(3, 0), (3, 10), (0, 6), (0, 4), (3, 1), (0, 3), (0, 2), (0, 1), (0, 0), (1, 0)]
+
+fn read_charmap(d: [u8], cmap: Span) -> Charmap {
+    let best = Charmap {}
+    let best_rank: u64 = 10
+    let count = be16(d, cmap.at + 2) ?? 0
+    for i in 0..count {
+        let r = cmap.at + 4 + i * 8
+        let (.Some(platform), .Some(encoding), .Some(offset)) = (be16(d, r), be16(d, r + 2), be32(d, r + 4)) else { break }
+        let at = cmap.at + offset
+        if platform == 0 && encoding == 5 {
+            if (be16(d, at) ?? 0) == 14 {
+                best.variants = at
+                best.selectors = be32(d, at + 6) ?? 0
+            }
+            continue
+        }
+        let rank: u64 = 0
+        while rank < best_rank {
+            let (p, e) = CHARMAP_ORDER[rank]
+            if p == platform && e == encoding { break }
+            rank += 1
+        }
+        if rank >= best_rank { continue }
+        let .Some(found) = read_subtable(d, at) else { continue }
+        best_rank = rank
+        best = Charmap { symbols: rank == 0, mac_roman: rank == 9, variants: best.variants, selectors: best.selectors, ..found }
+    }
+    best
+}
+
+fn read_subtable(d: [u8], at: u64) -> Option<Charmap> {
+    match be16(d, at)? {
+        0 => if holds(d, at + 6, 256) { .Some(Charmap { kind: .Bytes, at, count: 256 }) } else { .None }
+        4 => {
+            let count = be16(d, at + 6)? / 2
+            if holds(d, at + 14, count * 8 + 2) { .Some(Charmap { kind: .Segments, at, count }) } else { .None }
+        }
+        6 => trimmed(d, .Trimmed, at, be16(d, at + 6)?, be16(d, at + 8)?, 10)
+        10 => trimmed(d, .TrimmedLong, at, be32(d, at + 12)?, be32(d, at + 16)?, 20)
+        12 => groups(d, .Groups, at)
+        13 => groups(d, .SameGlyph, at)
+        _ => .None
+    }
+}
+
+fn trimmed(d: [u8], kind: CharmapKind, at: u64, first: u64, count: u64, header: u64) -> Option<Charmap> {
+    if !holds(d, at + header, count * 2) { return .None }
+    .Some(Charmap { kind, at, count, first })
+}
+
+fn groups(d: [u8], kind: CharmapKind, at: u64) -> Option<Charmap> {
+    let count = be32(d, at + 12)?
+    if !holds(d, at + 16, count * 12) { return .None }
+    .Some(Charmap { kind, at, count })
+}
+
+/// The glyph of a character. A font that lacks it gives none, never glyph 0.
+fn Charmap.glyph(m: Charmap, d: [u8], char: u32) -> Option<u64> {
+    let c = char.to_u64()
+    if m.mac_roman && c > 0x7f { c = to_mac_roman(c)? }
+    if m.find(d, c) is .Some(g) { return .Some(g) }
+    // Symbol fonts have their characters in a private place, and files name them by the plain ones.
+    if m.symbols && c <= 0xff { return m.find(d, 0xf000 + c) }
+    .None
+}
+
+fn Charmap.find(m: Charmap, d: [u8], c: u64) -> Option<u64> {
+    let glyph = match m.kind {
+        .None => 0
+        .Bytes => if c < 256 { be8(d, m.at + 6 + c)? } else { 0 }
+        .Segments => m.find_segment(d, c)?
+        .Trimmed => if c >= m.first && c - m.first < m.count { be16(d, m.at + 10 + (c - m.first) * 2)? } else { 0 }
+        .TrimmedLong => if c >= m.first && c - m.first < m.count { be16(d, m.at + 20 + (c - m.first) * 2)? } else { 0 }
+        .Groups | .SameGlyph => m.find_group(d, c)?
+    }
+    if glyph == 0 { .None } else { .Some(glyph) }
+}
+
+fn Charmap.find_segment(m: Charmap, d: [u8], c: u64) -> Option<u64> {
+    if c > 0xffff { return .None }
+    let ends = m.at + 14
+    let starts = ends + m.count * 2 + 2
+    let lo: u64 = 0
+    let hi = m.count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if be16(d, ends + mid * 2)? < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == m.count { return .None }
+    let start = be16(d, starts + lo * 2)?
+    if c < start { return .None }
+    let delta = be16(d, starts + (m.count + lo) * 2)?
+    let offsets = starts + m.count * 4
+    let offset = be16(d, offsets + lo * 2)?
+    if offset == 0 { return .Some((c + delta) & 0xffff) }
+    let glyph = be16(d, offsets + lo * 2 + offset + (c - start) * 2)?
+    if glyph == 0 { .None } else { .Some((glyph + delta) & 0xffff) }
+}
+
+fn Charmap.find_group(m: Charmap, d: [u8], c: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = m.count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if be32(d, m.at + 16 + mid * 12 + 4)? < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == m.count { return .None }
+    let r = m.at + 16 + lo * 12
+    let start = be32(d, r)?
+    if c < start { return .None }
+    let glyph = be32(d, r + 8)?
+    .Some(if m.kind == .Groups { glyph + (c - start) } else { glyph })
+}
+
+/// The glyph of a character with a variation selector after it, such as the one that asks for a picture. None when the font
+/// doesn't know the pair.
+fn Charmap.variant(m: Charmap, d: [u8], char: u32, selector: u32) -> Option<u64> {
+    if m.selectors == 0 { return .None }
+    let c = char.to_u64()
+    let s = selector.to_u64()
+    let lo: u64 = 0
+    let hi = m.selectors
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if be24(d, m.variants + 10 + mid * 11)? < s { lo = mid + 1 } else { hi = mid }
+    }
+    let r = m.variants + 10 + lo * 11
+    if lo == m.selectors || be24(d, r)? != s { return .None }
+    let plain = be32(d, r + 3)?
+    if plain != 0 && in_plain_ranges(d, m.variants + plain, c)? { return m.glyph(d, char) }
+    let special = be32(d, r + 7)?
+    if special == 0 { return .None }
+    let at = m.variants + special
+    let count = be32(d, at)?
+    lo = 0
+    hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if be24(d, at + 4 + mid * 5)? < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == count || be24(d, at + 4 + lo * 5)? != c { return .None }
+    let glyph = be16(d, at + 4 + lo * 5 + 3)?
+    if glyph == 0 { .None } else { .Some(glyph) }
+}
+
+/// Whether the selector changes nothing for this character.
+fn in_plain_ranges(d: [u8], at: u64, c: u64) -> Option<bool> {
+    let count = be32(d, at)?
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r = at + 4 + mid * 4
+        if be24(d, r)? + be8(d, r + 3)? < c { lo = mid + 1 } else { hi = mid }
+    }
+    .Some(lo < count && be24(d, at + 4 + lo * 4)? <= c)
+}
+
+/// The characters from 128 to 255 in the old encoding of the Mac.
+const MAC_ROMAN: [u32; 128] = [
+    196, 197, 199, 201, 209, 214, 220, 225, 224, 226, 228, 227, 229, 231, 233, 232, 234, 235, 237, 236, 238, 239, 241, 243,
+    242, 244, 246, 245, 250, 249, 251, 252, 8224, 176, 162, 163, 167, 8226, 182, 223, 174, 169, 8482, 180, 168, 8800, 198,
+    216, 8734, 177, 8804, 8805, 165, 181, 8706, 8721, 8719, 960, 8747, 170, 186, 937, 230, 248, 191, 161, 172, 8730, 402,
+    8776, 8710, 171, 187, 8230, 160, 192, 195, 213, 338, 339, 8211, 8212, 8220, 8221, 8216, 8217, 247, 9674, 255, 376, 8260,
+    8364, 8249, 8250, 64257, 64258, 8225, 183, 8218, 8222, 8240, 194, 202, 193, 203, 200, 205, 206, 207, 204, 211, 212, 63743,
+    210, 218, 219, 217, 305, 710, 732, 175, 728, 729, 730, 184, 733, 731, 711
+]
+
+fn to_mac_roman(c: u64) -> Option<u64> {
+    for i in 0..128 { if MAC_ROMAN[i].to_u64() == c { return .Some(i + 128) } }
+    .None
+}

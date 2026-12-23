@@ -1,5 +1,36 @@
-/// `drawing_fonts`: finds a face for a family, and reads fonts.
+/// `drawing_fonts`: finds a font for a family and a character, and reads glyphs from fonts. Ported from
+/// `crates/cowork-office/src/render/fonts.rs`, with what the crates `skrifa` and `fontdb` do for it.
 ///
-/// Different from Rust on purpose:
-/// - Nothing yet.
+/// ```blood
+/// let book = FontBook.bundled_only()
+/// let id = book.face("Calibri", BOLD)
+/// if book.glyph_of(id, 'a') is .Some(glyph) {
+///     let path = book.outline(id, glyph)
+///     let width = book.advance(id, glyph) * book.get(id).x_scale / book.units_per_em(id) * font_size
+/// }
+/// ```
+///
+/// [[FontBook]] has the installed fonts and Noto Sans, and gives a [[drawing.FaceId]] for a family. [[FontBook.get]] says how
+/// to draw the face: how much to stretch it, and whether to make it bold or slant it. [[Font]] is an opened font, with its
+/// raw tables for shaping ([[Font.table]]) and its bytes for a PDF ([[Font.bytes]]). Its tables were checked and found once,
+/// so asking for a glyph is quick. Outlines are worked out each time: keep them if you need them again.
+///
+/// Files are read through [[FontFiles]], and only when a font is needed. `system_fonts` lists what is installed. Noto Sans is
+/// part of the program: `embed.sh` writes `noto_sans.blood`, which Git ignores, and its license is in
+/// `LICENSE-NotoSans.txt`.
+///
+/// Fonts may be damaged. A glyph that can't be read has no outline, and nothing else goes wrong.
+///
+/// # Different from Rust on purpose
+///
+/// - The name of a family counts in any case. In Rust "arial" isn't found when "Arial" is installed, and which of the two is
+///   asked for first decides what both get.
+/// - When a variable font can be bold, it is, by its axis. Rust draws its normal weight with thicker strokes. The bytes of
+///   such a font draw the normal weight, so a PDF needs [[Face.look]] or outlines.
+/// - A font from a file is given as a file of its own, without the others in a collection and without its pictures. Rust maps
+///   the whole file into memory. Pictures are read from the file one by one.
+/// - Points aren't rounded to whole units in scaled parts of glyphs and in variable fonts.
+/// - The last glyph of a list of pictures in the fourth format is found. Rust misses it.
+/// - Noto Sans of the program is the last resort even when a broken font with that name is installed. Rust panics then.
+/// - Pictures in black and white don't count in [[Font.has_pictures]], as nothing draws them.
 namespace drawing_fonts

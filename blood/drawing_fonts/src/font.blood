@@ -1,0 +1,252 @@
+namespace drawing_fonts
+
+/// One font, opened. Everything that is the same for all glyphs was looked up already, so a glyph takes no search for tables.
+pub struct Font {
+    /// The bytes that [[Font.bytes]] gives.
+    priv data: Vec<u8>
+    priv at: u64
+    priv tables: Vec<Table>
+    pub units_per_em: u64
+    /// How many glyphs it has.
+    pub glyphs: u64
+    pub axes: Vec<Axis>
+    priv charmap: Charmap
+    priv widths: Span
+    /// How many glyphs have a width of their own. The others are as wide as the last of these.
+    priv own_widths: u64
+    priv outlines: Outlines
+    priv gvar: Option<GlyphVariations>
+    /// The changes of widths, and which one a glyph has.
+    priv width_store: Option<VarStore>
+    priv width_map: u64
+    priv lines: Lines
+    priv pictures: PictureTable
+}
+
+enum Outlines { None, TrueType(TrueType), Cff(Cff) }
+
+/// A place on the axes of a variable font, such as bold. Empty for how the font is without any choice.
+pub struct Look {
+    /// From -1 to 1 for each axis, as `GSUB`, `GPOS` and `GDEF` use them.
+    pub coords: Vec<f64> = []
+    priv width_scalars: Vec<f64> = []
+    priv outline_scalars: Vec<f64> = []
+}
+
+pub fn Look.is_varied(l: Look) -> bool { !l.coords.is_empty() }
+
+/// Distances from the baseline as fractions of the font size. The descent is positive.
+@derive(Copy, Eq, Show)
+pub struct LineMetrics { pub ascent: f64, pub descent: f64, pub line_gap: f64 }
+
+/// The three ways that a font has to say how high its lines are, in font units.
+struct Lines { hhea: Option<(f64, f64, f64)> = .None, typo: Option<(f64, f64, f64)> = .None, win: Option<(f64, f64, f64)> = .None }
+
+const HEAD: u64 = 0x68656164
+const MAXP: u64 = 0x6d617870
+const HHEA: u64 = 0x68686561
+const HMTX: u64 = 0x686d7478
+const OS2: u64 = 0x4f532f32
+const NAME: u64 = 0x6e616d65
+const POST: u64 = 0x706f7374
+const CMAP: u64 = 0x636d6170
+const GLYF: u64 = 0x676c7966
+const LOCA: u64 = 0x6c6f6361
+const CFF1: u64 = 0x43464620
+const CFF2: u64 = 0x43464632
+const FVAR: u64 = 0x66766172
+const AVAR: u64 = 0x61766172
+const GVAR: u64 = 0x67766172
+const HVAR: u64 = 0x48564152
+const MVAR: u64 = 0x4d564152
+const SBIX: u64 = 0x73626978
+const CBLC: u64 = 0x43424c43
+const CBDT: u64 = 0x43424454
+const EBDT: u64 = 0x45424454
+const WGHT: u64 = 0x77676874
+
+/// Opens a font that is in memory. `index` is its number in a file with several. None when it's no font, or damaged in a way
+/// that leaves nothing to use.
+pub fn Font.open(move data: Vec<u8>, index: u64) -> Option<Font> {
+    let at = font_start(data, index)?
+    let tables = read_tables(data, at, data.len())?
+    open_tables(move data, at, move tables, .None)
+}
+
+/// `far` is where the pictures of the glyphs are when they aren't in `data`.
+fn open_tables(move data: Vec<u8>, at: u64, move tables: Vec<Table>, far: Option<FarTable>) -> Option<Font> {
+    let head = table_of(tables, HEAD)
+    let em: u64 = 1000
+    if head is .Some(h) {
+        let raw = be16(data, h.at + 18) ?? 0
+        if raw >= 16 && raw <= 16384 { em = raw }
+    }
+    let glyphs = be16(data, table_of(tables, MAXP)?.at + 4)?
+    let widths = table_of(tables, HMTX) ?? NOWHERE
+    let hhea = table_of(tables, HHEA)
+    let own_widths = if hhea is .Some(h) { std.num.min(be16(data, h.at + 34) ?? 0, widths.len / 4) } else { 0 }
+    let axes = if table_of(tables, FVAR) is .Some(v) { read_axes(data, v) } else { [] }
+    let varied = !axes.is_empty()
+    let gvar: Option<GlyphVariations> = if varied && table_of(tables, GVAR) is .Some(v) { read_gvar(data, v) } else { .None }
+    let width_store: Option<VarStore> = .None
+    let width_map: u64 = 0
+    if varied && table_of(tables, HVAR) is .Some(v) {
+        width_store = read_store(data, v.at + (be32(data, v.at + 4) ?? 0))
+        let map = be32(data, v.at + 8) ?? 0
+        if map != 0 { width_map = v.at + map }
+    }
+    let charmap = if table_of(tables, CMAP) is .Some(c) { read_charmap(data, c) } else { Charmap {} }
+    let outlines = read_outlines(data, tables, head)
+    let lines = read_lines(data, tables)
+    let pictures = read_picture_table(data, tables, glyphs, far)
+    .Some(Font {
+        data, at, tables, units_per_em: em, glyphs, axes, charmap, widths, own_widths, outlines, gvar, width_store, width_map, lines, pictures
+    })
+}
+
+fn read_outlines(d: [u8], tables: [Table], head: Option<Span>) -> Outlines {
+    if table_of(tables, GLYF) is .Some(glyf) && table_of(tables, LOCA) is .Some(loca) && head is .Some(h) {
+        return .TrueType(TrueType { glyf, loca, long: (be16(d, h.at + 50) ?? 0) != 0 })
+    }
+    if table_of(tables, CFF2) is .Some(t) && read_cff(d, t, true) is .Some(c) { return .Cff(c) }
+    if table_of(tables, CFF1) is .Some(t) && read_cff(d, t, false) is .Some(c) { return .Cff(c) }
+    .None
+}
+
+fn read_lines(d: [u8], tables: [Table]) -> Lines {
+    let l = Lines {}
+    if table_of(tables, HHEA) is .Some(t) { l.hhea = three(sbe16(d, t.at + 4), sbe16(d, t.at + 6), sbe16(d, t.at + 8)) }
+    if table_of(tables, OS2) is .Some(t) && t.len >= 78 {
+        // The font says which of its measures count.
+        if (be16(d, t.at + 62) ?? 0) & 0x80 != 0 { l.typo = three(sbe16(d, t.at + 68), sbe16(d, t.at + 70), sbe16(d, t.at + 72)) }
+        l.win = three(.Some((be16(d, t.at + 74) ?? 0).to_i64()), .Some((be16(d, t.at + 76) ?? 0).to_i64()), .Some(0))
+    }
+    l
+}
+
+fn three(up: Option<i64>, down: Option<i64>, gap: Option<i64>) -> Option<(f64, f64, f64)> { .Some((up?.to_f64(), down?.to_f64(), gap?.to_f64())) }
+
+/// A font file with this font: the bytes, in which it's number [[Font.index]]. A font that was loaded for a [[FontBook]] is
+/// alone in a file that was made for it, without the pictures of its glyphs.
+pub fn Font.bytes(f: Font) -> [u8] { f.data }
+
+/// The number of the font in [[Font.bytes]].
+pub fn Font.index(f: Font) -> u64 {
+    if (be32(f.data, 0) ?? 0) != TTCF_TAG { return 0 }
+    for i in 0..(be32(f.data, 8) ?? 0) { if (be32(f.data, 12 + i * 4) ?? 0) == f.at { return i } }
+    0
+}
+
+/// A table of the font by its name, such as `GSUB`. None when it has none.
+pub fn Font.table(f: Font, tag: str) -> Option<[u8]> {
+    let s = table_of(f.tables, tag_of(tag))?
+    .Some(f.data[s.at..s.end()])
+}
+
+/// The glyph of a character, or none when the font lacks it.
+pub fn Font.glyph_of(f: Font, char: u32) -> Option<u32> { .Some(f.charmap.glyph(f.data, char)?.to_u32()) }
+
+/// The glyph of a character with a variation selector after it. None when the font has no special one for the pair, and then
+/// the character alone is right.
+pub fn Font.variant_of(f: Font, char: u32, selector: u32) -> Option<u32> { .Some(f.charmap.variant(f.data, char, selector)?.to_u32()) }
+
+/// The width of a glyph and the space to its left as the font has them without changes.
+fn Font.plain_metrics(f: Font, glyph: u64) -> (u64, i64) {
+    if glyph >= f.glyphs || f.own_widths == 0 { return (0, 0) }
+    let at = f.widths.at
+    if glyph < f.own_widths { return (be16(f.data, at + glyph * 4) ?? 0, sbe16(f.data, at + glyph * 4 + 2) ?? 0) }
+    let left = f.own_widths * 4 + (glyph - f.own_widths) * 2
+    let bearing = if left + 2 <= f.widths.len { sbe16(f.data, at + left) ?? 0 } else { 0 }
+    (be16(f.data, at + (f.own_widths - 1) * 4) ?? 0, bearing)
+}
+
+/// How far the next glyph is from this one, in font units.
+pub fn Font.advance(f: Font, look: Look, glyph: u32) -> f64 {
+    let g = glyph.to_u64()
+    if g >= f.glyphs { return 0.0 }
+    // Without widths any guess will do, and half the size of the font is a good one.
+    if f.own_widths == 0 { return f.units_per_em.to_f64() / 2.0 }
+    let (width, _) = f.plain_metrics(g)
+    let w = width.to_f64()
+    if !look.is_varied() { return w }
+    if f.width_store is .Some(s) {
+        let (outer, inner) = if f.width_map == 0 { (0u64, g) } else { delta_index(f.data, f.width_map, g) ?? (0xffffu64, 0xffffu64) }
+        return (w + s.delta(f.data, look.width_scalars, outer, inner)).max(0.0)
+    }
+    if f.outlines is .TrueType(t) {
+        let c = Contours { spots: [], ends: [], parts: 0, left: 0.0, right: 0.0 }
+        if f.add_glyph(t, look, g, 0, mut c) is .Some(_) { return (c.right - c.left).max(0.0) }
+    }
+    w
+}
+
+/// The outline of a glyph in font units with y up. Empty for a space. None when the font has no such glyph, or it's damaged.
+pub fn Font.outline(f: Font, look: Look, glyph: u32) -> Option<drawing.Path> {
+    if glyph.to_u64() >= f.glyphs { return .None }
+    match f.outlines {
+        .TrueType(t) => f.truetype_outline(t, look, glyph.to_u64())
+        .Cff(c) => f.cff_outline(c, look, glyph.to_u64())
+        .None => .None
+    }
+}
+
+/// The place on the axes of a variable font for these values, such as 700 for `wght`. A font without such axes gives an
+/// empty one.
+pub fn Font.look(f: Font, wanted: [(u64, f64)]) -> Look {
+    if f.axes.is_empty() { return Look {} }
+    let d: [u8] = f.data
+    let coords = read_coords(d, f.axes, table_of(f.tables, AVAR) ?? NOWHERE, wanted)
+    let changed = false
+    for c in coords { if c != 0.0 { changed = true } }
+    if !changed { return Look {} }
+    let width_scalars = if f.width_store is .Some(s) { s.scalars(d, coords) } else { [] }
+    let outline_scalars: Vec<f64> = []
+    if f.outlines is .Cff(c) && c.store is .Some(s) { outline_scalars = s.scalars(d, coords) }
+    Look { coords, width_scalars, outline_scalars }
+}
+
+/// How high a line is. Office uses the measures for print unless they are missing, or the font asks for others.
+pub fn Font.line_metrics(f: Font, look: Look) -> LineMetrics {
+    let em = f.units_per_em.to_f64()
+    let changes: [f64; 5] = [0.0; 5]
+    if look.is_varied() && table_of(f.tables, MVAR) is .Some(t) { f.line_changes(t, look, mut changes) ?? () }
+    let picked: Option<(f64, f64, f64)> = .None
+    if f.lines.typo is .Some(l) { picked = .Some(moved(l, changes[0], changes[1], changes[2])) }
+    if picked.is_none() && f.lines.hhea is .Some(l) { picked = some_height(moved(l, changes[0], changes[1], changes[2])) }
+    if picked.is_none() && f.lines.win is .Some(l) { picked = some_height(moved(l, changes[3], changes[4], 0.0)) }
+    let (up, down, gap) = picked ?? (em * 0.9, em * 0.25, 0.0)
+    LineMetrics { ascent: up / em, descent: down / em, line_gap: gap / em }
+}
+
+fn moved(l: (f64, f64, f64), by_up: f64, by_down: f64, by_gap: f64) -> (f64, f64, f64) {
+    let (up, down, gap) = l
+    // Some fonts have the wrong sign in one of them.
+    ((up + by_up).abs(), (down + by_down).abs(), gap + by_gap)
+}
+
+fn some_height(l: (f64, f64, f64)) -> Option<(f64, f64, f64)> {
+    let (up, down, _) = l
+    if up + down > 0.0 { .Some(l) } else { .None }
+}
+
+/// How the measures of lines change: up, down and gap, and up and down for Windows.
+fn Font.line_changes(f: Font, mvar: Span, look: Look, mut changes: [f64; 5]) -> Option<()> {
+    let d: [u8] = f.data
+    let size = be16(d, mvar.at + 6)?
+    let count = be16(d, mvar.at + 8)?
+    let store = read_store(d, mvar.at + be16(d, mvar.at + 10)?)?
+    let scalars = store.scalars(d, look.coords)
+    for i in 0..count {
+        let r = mvar.at + 12 + i * size
+        let which: u64 = match be32(d, r)? {
+            0x68617363 => 0
+            0x68647363 => 1
+            0x686c6770 => 2
+            0x68636c61 => 3
+            0x68636c64 => 4
+            _ => continue
+        }
+        changes[which] = store.delta(d, scalars, be16(d, r + 4)?, be16(d, r + 6)?).round()
+    }
+    .Some(())
+}

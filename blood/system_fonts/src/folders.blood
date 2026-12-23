@@ -1,0 +1,143 @@
+namespace system_fonts
+
+@derive(Copy, Eq, Show)
+pub enum System { Mac, Linux, Windows }
+
+/// Where the system and the user keep things. The names are those of the environment variables.
+pub struct Places {
+    pub system: System
+    /// `HOME`, or `USERPROFILE` on Windows.
+    pub home: Option<str> = .None
+    /// `SYSTEMROOT`, on Windows.
+    pub system_root: Option<str> = .None
+    /// `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `FONTCONFIG_FILE` and `FONTCONFIG_PATH`, on Linux.
+    pub config_home: Option<str> = .None
+    pub data_home: Option<str> = .None
+    pub fontconfig_file: Option<str> = .None
+    pub fontconfig_path: Option<str> = .None
+}
+
+/// The places of this user, from the variables of the environment. `variable` gives one by its name.
+pub fn Places.from_env(system: System, variable: (view str) -> Option<str>) -> Places {
+    let p = Places { system }
+    if system == .Windows {
+        p.home = variable("USERPROFILE")
+        p.system_root = variable("SYSTEMROOT")
+        return p
+    }
+    p.home = variable("HOME")
+    if system == .Linux {
+        p.config_home = variable("XDG_CONFIG_HOME")
+        p.data_home = variable("XDG_DATA_HOME")
+        p.fontconfig_file = variable("FONTCONFIG_FILE")
+        p.fontconfig_path = variable("FONTCONFIG_PATH")
+    }
+    p
+}
+
+/// Folders in folders. Real ones have a few levels.
+const MAX_DEPTH: u64 = 16
+/// Files in all folders, so that a link to a huge folder can't keep us busy.
+const MAX_FILES: u64 = 20000
+
+/// The fonts of the system and the user, and those that Office for Mac brings along. The order matters for fonts that are
+/// equally good.
+pub fn list(places: Places) -> Vec<drawing_fonts.Installed> needs { std.sys.Fs } { list_folders(folders(places)) }
+
+/// The fonts in these folders and the folders in them.
+pub fn list_folders(all: [str]) -> Vec<drawing_fonts.Installed> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let seen = std.BTreeSet.new<str>()
+    for folder in all { add_files(folder, 0, mut seen, mut files) }
+    let fonts: Vec<drawing_fonts.Installed> = []
+    provide { Files } {
+        for path in files { for font in drawing_fonts.list_fonts(path) { fonts.push(font.clone()) } }
+    }
+    fonts
+}
+
+/// The folders that have fonts, in the order in which they count.
+pub fn folders(p: Places) -> Vec<str> needs { std.sys.Fs } {
+    match p.system {
+        .Mac => mac_folders(p)
+        .Windows => windows_folders(p)
+        .Linux => linux_folders(p)
+    }
+}
+
+fn mac_folders(p: Places) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = ["/Library/Fonts", "/System/Library/Fonts"]
+    // Fonts that the system downloads when they are needed. The number at the end changes with its version.
+    let assets = "/System/Library/AssetsV2"
+    for entry in names_in(assets) { if entry.name.starts_with("com_apple_MobileAsset_Font") { all.push("$assets/${entry.name}") } }
+    all.push("/Network/Library/Fonts")
+    if p.home is .Some(home) { all.push("$home/Library/Fonts") }
+    // Office keeps its fonts inside each app. They are the same in all of them.
+    for app in ["Word", "Excel", "PowerPoint"] {
+        let folder = "/Applications/Microsoft $app.app/Contents/Resources/DFonts"
+        if !names_in(folder).is_empty() {
+            all.push(folder)
+            break
+        }
+    }
+    all
+}
+
+fn windows_folders(p: Places) -> Vec<str> {
+    let all: Vec<str> = ["${p.system_root ?? "C:\\Windows"}\\Fonts"]
+    if p.home is .Some(home) {
+        for kind in ["Local", "Roaming"] { all.push("$home\\AppData\\$kind\\Microsoft\\Windows\\Fonts") }
+    }
+    all
+}
+
+fn linux_folders(p: Places) -> Vec<str> needs { std.sys.Fs } {
+    let all = fontconfig_folders(p)
+    if !all.is_empty() { return all }
+    all = ["/usr/share/fonts", "/usr/local/share/fonts"]
+    if p.home is .Some(home) { for folder in [".fonts", ".local/share/fonts"] { all.push("$home/$folder") } }
+    all
+}
+
+/// What a folder holds, by name, or nothing when it can't be read. The system gives them in any order.
+fn names_in(folder: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } { try { sorted_names(folder)? } catch { std.sys.IoError { .. } => [] } }
+
+fn sorted_names(folder: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = std.sys.Fs.list(folder)?
+    all.sort_by { a, b => a.name.cmp(b.name) }
+    all
+}
+
+fn resolved(path: str) -> Option<str> needs { std.sys.Fs } { try { .Some(std.sys.Fs.resolve(path)?) } catch { std.sys.IoError { .. } => .None } }
+
+/// Adds the files of fonts in a folder. `seen` has the real paths of the folders and of the files behind links, so that
+/// nothing is listed twice and a link to a folder around it ends.
+fn add_files(folder: str, depth: u64, mut seen: std.BTreeSet<str>, mut files: Vec<str>) needs { std.sys.Fs } {
+    if depth > MAX_DEPTH { return }
+    let .Some(real) = resolved(folder) else { return }
+    if !seen.insert(real) { return }
+    for entry in names_in(folder) {
+        if files.len() >= MAX_FILES { return }
+        let path = std.path.join(folder, entry.name)
+        match entry.kind {
+            .File => if is_font_name(entry.name) && !seen.contains(path) { files.push(path) }
+            .Dir => add_files(path, depth + 1, mut seen, mut files)
+            .Symlink => {
+                let .Some(target) = resolved(path) else { continue }
+                // Only a folder can be listed. Anything else is read as a file, and a list of its fonts is empty when it's none.
+                if is_font_name(target) {
+                    if seen.insert(target.clone()) && !files.contains(target) { files.push(target) }
+                } else {
+                    add_files(target, depth + 1, mut seen, mut files)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// By the end of the name, as `fontdb` has it.
+fn is_font_name(name: str) -> bool {
+    for end in [".ttf", ".ttc", ".otf", ".otc", ".TTF", ".TTC", ".OTF", ".OTC"] { if name.ends_with(end) { return true } }
+    false
+}

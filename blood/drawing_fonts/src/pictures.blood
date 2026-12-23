@@ -1,0 +1,255 @@
+namespace drawing_fonts
+
+/// The table with the pictures of glyphs, which is far bigger than the rest of an emoji font. It stays in the file, and one
+/// picture is read when it's needed.
+struct FarTable { path: str, span: Span }
+
+/// Pictures of one size. `at` is from the start of the table that lists them.
+@derive(Copy)
+struct Strike { ppem: u64, ppem_y: u64, at: u64, lists: u64 }
+
+/// The two formats that fonts have for pictures with colors.
+@derive(Copy, Eq)
+enum PictureFormat { None, Sbix, Cbdt }
+
+struct PictureTable {
+    format: PictureFormat = .None
+    /// The table with the pictures, when it's in the data of the font.
+    span: Span = NOWHERE
+    far: Option<FarTable> = .None
+    /// The table that lists the pictures of the format `Cbdt`.
+    list: Span = NOWHERE
+    /// Empty until [[Font.find_strikes]] ran for a table in a file. The biggest pictures come first.
+    strikes: Vec<Strike> = []
+}
+
+/// The picture of a glyph.
+pub enum PictureData {
+    /// The bytes of a PNG file.
+    Png(Vec<u8>)
+    Pixels(drawing.Picture)
+}
+
+/// A glyph that is a picture, as in fonts with emoji.
+pub struct GlyphPicture {
+    pub data: PictureData
+    /// Where it goes, as fractions of the font size from the start of the baseline, with y down.
+    pub place: drawing.Rect
+}
+
+const MAX_STRIKES: u64 = 256
+const PNG_SIGNATURE: u64 = 0x89504e47
+
+fn read_picture_table(d: [u8], tables: [Table], glyphs: u64, far: Option<FarTable>) -> PictureTable {
+    let near = table_of(tables, SBIX)
+    let list = table_of(tables, CBLC)
+    if near.is_some() || (far.is_some() && list.is_none()) {
+        return PictureTable { format: .Sbix, span: near ?? NOWHERE, far: far.clone() }
+    }
+    let .Some(l) = list else { return PictureTable {} }
+    let t = PictureTable { format: .Cbdt, span: table_of(tables, CBDT) ?? NOWHERE, far: far.clone(), list: l }
+    for i in 0..std.num.min(be32(d, l.at + 4) ?? 0, MAX_STRIKES) {
+        let r = l.at + 8 + i * 48
+        let (.Some(at), .Some(lists), .Some(x), .Some(y), .Some(depth)) = (be32(d, r), be32(d, r + 8), be8(d, r + 44), be8(d, r + 45), be8(d, r + 46)) else {
+            break
+        }
+        // Pictures in black and white are for small text on a screen. The outlines look better.
+        if depth == 32 && x > 0 && y > 0 { t.strikes.push(Strike { ppem: x, ppem_y: y, at: l.at + at, lists }) }
+    }
+    order_strikes(mut t.strikes)
+    t
+}
+
+fn order_strikes(mut all: Vec<Strike>) { all.sort_by { a, b => b.ppem.cmp(a.ppem) } }
+
+/// Whether glyphs may be pictures, as in most emoji fonts.
+pub fn Font.has_pictures(f: Font) -> bool { f.pictures.format != .None }
+
+/// `len` bytes from `at` of the table with the pictures.
+fn Font.picture_bytes(f: Font, at: u64, len: u64) -> Option<Vec<u8>> needs { FontFiles } {
+    if f.pictures.far is .Some(far) {
+        if at > far.span.len || len > far.span.len - at { return .None }
+        return read_exactly(far.path, Span { at: far.span.at + at, len })
+    }
+    let s = f.pictures.span
+    if at > s.len || len > s.len - at { return .None }
+    .Some(f.data[s.at + at..s.at + at + len].to_vec())
+}
+
+/// Finds the sizes of the pictures of the format `Sbix`, once.
+fn Font.find_strikes(mut f: Font) needs { FontFiles } {
+    if f.pictures.format != .Sbix || !f.pictures.strikes.is_empty() { return }
+    let all = f.read_strikes() ?? []
+    if all.is_empty() { f.pictures.format = .None }
+    f.pictures.strikes = all
+}
+
+fn Font.read_strikes(f: Font) -> Option<Vec<Strike>> needs { FontFiles } {
+    let count = std.num.min(be32(f.picture_bytes(0, 8)?, 4)?, MAX_STRIKES)
+    let offsets = f.picture_bytes(8, count * 4)?
+    let all: Vec<Strike> = []
+    for i in 0..count {
+        let at = be32(offsets, i * 4)?
+        let .Some(head) = f.picture_bytes(at, 4) else { continue }
+        let ppem = be16(head, 0)?
+        if ppem > 0 { all.push(Strike { ppem, ppem_y: ppem, at, lists: 0 }) }
+    }
+    order_strikes(mut all)
+    .Some(all)
+}
+
+/// A picture that was found: where its bytes are in the table, and its place in font units.
+struct FoundPicture { bytes: Span, png: bool, width: u64, height: u64, x: f64, y: f64, w: f64, h: f64 }
+
+fn Font.find_picture(f: Font, glyph: u32) -> Option<FoundPicture> needs { FontFiles } {
+    if glyph.to_u64() >= f.glyphs { return .None }
+    for s in f.pictures.strikes {
+        let found = if f.pictures.format == .Sbix { f.find_sbix(s, glyph.to_u64()) } else { f.find_cbdt(s, glyph.to_u64()) }
+        if found.is_some() { return found }
+    }
+    .None
+}
+
+fn Font.find_sbix(f: Font, s: Strike, glyph: u64) -> Option<FoundPicture> needs { FontFiles } {
+    let g = glyph
+    // A glyph can name another one whose picture it has.
+    for _ in 0..8 {
+        if g >= f.glyphs { return .None }
+        let offsets = f.picture_bytes(s.at + 4 + g * 4, 8)?
+        let (from, to) = (be32(offsets, 0)?, be32(offsets, 4)?)
+        if to < from + 8 { return .None }
+        let at = s.at + from
+        let head = f.picture_bytes(at, std.num.min(to - from, 32))?
+        let kind = be32(head, 4)?
+        if kind == 0x64757065 {
+            g = be16(head, 8)?
+            continue
+        }
+        if kind != 0x706e6720 || be32(head, 8)? != PNG_SIGNATURE { return .None }
+        let (width, height) = (be32(head, 24)?, be32(head, 28)?)
+        if width == 0 || height == 0 || width > 0xffff || height > 0xffff { return .None }
+        let bytes = Span { at: at + 8, len: to - from - 8 }
+        let up = sbe16(head, 2)? + height.to_i64()
+        return .Some(f.placed(s, bytes, true, width, height, sbe16(head, 0)?, up))
+    }
+    .None
+}
+
+/// `x` and `up` are pixels from the start of the baseline to the left and the top of the picture.
+fn Font.placed(f: Font, s: Strike, bytes: Span, png: bool, width: u64, height: u64, x: i64, up: i64) -> FoundPicture {
+    let em = f.units_per_em.to_f64()
+    let across = em / s.ppem.to_f64()
+    let down = em / s.ppem_y.to_f64()
+    FoundPicture {
+        bytes, png, width, height
+        x: (x.to_f64() * across).round()
+        y: -(up.to_f64() * down).round()
+        w: (width.to_f64() * across).round()
+        h: (height.to_f64() * down).round()
+    }
+}
+
+/// The measures of a picture of the format `Cbdt`, which it has before it, or its list has for all.
+@derive(Copy)
+struct Measures { height: u64, width: u64, x: i64, up: i64 }
+
+fn read_measures(d: [u8], at: u64) -> Option<Measures> {
+    .Some(Measures { height: be8(d, at)?, width: be8(d, at + 1)?, x: sbe8(d, at + 2)?, up: sbe8(d, at + 3)? })
+}
+
+fn Font.find_cbdt(f: Font, s: Strike, glyph: u64) -> Option<FoundPicture> needs { FontFiles } {
+    let d: [u8] = f.data
+    for i in 0..std.num.min(s.lists, 65536) {
+        let r = s.at + i * 8
+        let first = be16(d, r)?
+        if glyph < first || glyph > be16(d, r + 2)? { continue }
+        let list = s.at + be32(d, r + 4)?
+        let nth = glyph - first
+        let start = be32(d, list + 4)?
+        let shared: Option<Measures> = .None
+        let (from, to) = match be16(d, list)? {
+            1 => (be32(d, list + 8 + nth * 4)?, be32(d, list + 12 + nth * 4)?)
+            2 => {
+                let size = be32(d, list + 8)?
+                shared = read_measures(d, list + 12)
+                (nth * size, nth * size + size)
+            }
+            3 => (be16(d, list + 8 + nth * 2)?, be16(d, list + 10 + nth * 2)?)
+            4 => {
+                let .Some(at) = find_glyph(d, list + 12, be32(d, list + 8)?, 4, glyph) else { continue }
+                (be16(d, list + 12 + at * 4 + 2)?, be16(d, list + 12 + at * 4 + 6)?)
+            }
+            5 => {
+                let size = be32(d, list + 8)?
+                shared = read_measures(d, list + 12)
+                let .Some(at) = find_glyph(d, list + 24, be32(d, list + 20)?, 2, glyph) else { continue }
+                (at * size, at * size + size)
+            }
+            _ => continue
+        }
+        if to <= from { continue }
+        return f.read_cbdt(s, be16(d, list + 2)?, Span { at: start + from, len: to - from }, shared)
+    }
+    .None
+}
+
+/// The place of `glyph` in a sorted list, whose entries take `size` bytes each.
+fn find_glyph(d: [u8], at: u64, count: u64, size: u64, glyph: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if be16(d, at + mid * size)? < glyph { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < count && be16(d, at + lo * size)? == glyph { .Some(lo) } else { .None }
+}
+
+fn Font.read_cbdt(f: Font, s: Strike, format: u64, span: Span, shared: Option<Measures>) -> Option<FoundPicture> needs { FontFiles } {
+    let own: u64 = match format {
+        1 | 2 | 17 => 5
+        6 | 7 | 18 => 8
+        5 | 19 => 0
+        _ => return .None
+    }
+    let png = format >= 17
+    let head = f.picture_bytes(span.at, std.num.min(span.len, 12))?
+    let m = if own == 0 { shared? } else { read_measures(head, 0)? }
+    if m.width == 0 || m.height == 0 { return .None }
+    let bytes = Span { at: span.at + own, len: m.width * m.height * 4 }
+    if png { bytes = Span { at: span.at + own + 4, len: be32(head, own)? } }
+    if bytes.end() > span.end() { return .None }
+    .Some(f.placed(s, bytes, png, m.width, m.height, m.x, m.up))
+}
+
+fn FoundPicture.place(p: FoundPicture, em: u64) -> drawing.Rect {
+    let e = em.to_f64()
+    drawing.Rect.new(p.x / e, p.y / e, p.w / e, p.h / e)
+}
+
+/// The place of the picture of a glyph, as in [[GlyphPicture]], without reading the picture. None when the glyph isn't a
+/// picture.
+pub fn Font.picture_place(mut f: Font, glyph: u32) -> Option<drawing.Rect> needs { FontFiles } {
+    f.find_strikes()
+    .Some(f.find_picture(glyph)?.place(f.units_per_em))
+}
+
+/// The picture of a glyph and its place. None when the glyph isn't a picture.
+pub fn Font.picture(mut f: Font, glyph: u32) -> Option<GlyphPicture> needs { FontFiles } {
+    f.find_strikes()
+    let p = f.find_picture(glyph)?
+    let bytes = f.picture_bytes(p.bytes.at, p.bytes.len)?
+    let place = p.place(f.units_per_em)
+    if p.png { return .Some(GlyphPicture { data: .Png(bytes), place }) }
+    let rgba: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    for i in 0..p.width * p.height {
+        // The colors were multiplied by the alpha.
+        let a = bytes[i * 4 + 3].to_u64()
+        for c in [2u64, 1, 0] { rgba.push(std.num.min(bytes[i * 4 + c].to_u64() * 255 / std.num.max(a, 1), 255).to_u8()) }
+        rgba.push(a.to_u8())
+    }
+    .Some(GlyphPicture { data: .Pixels(drawing.Picture { width: p.width, height: p.height, rgba }), place })
+}
+
+/// How far the next glyph is from one that is a picture, as a fraction of the font size. Emoji fonts give far more room than
+/// the picture needs.
+pub fn advance_of_picture(place: drawing.Rect) -> f64 { place.x.max(0.0) * 2.0 + place.w + 0.06 }

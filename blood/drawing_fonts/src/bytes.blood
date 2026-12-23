@@ -1,0 +1,62 @@
+namespace drawing_fonts
+
+/// A piece of a font, in bytes from the start of its data.
+@derive(Copy, Eq, Show)
+struct Span { at: u64, len: u64 }
+
+const NOWHERE: Span = Span { at: 0, len: 0 }
+
+fn Span.end(s: Span) -> u64 { s.at + s.len }
+
+// Every number comes from a file that may be damaged, so each read says when it's outside. Offsets are sums of a few numbers
+// of at most 32 bits, which can't overflow.
+
+@inline
+fn be8(d: [u8], at: u64) -> Option<u64> {
+    if at < d.len() { .Some(d[at].to_u64()) } else { .None }
+}
+
+@inline
+fn be16(d: [u8], at: u64) -> Option<u64> {
+    if d.len() < 2 || at > d.len() - 2 { return .None }
+    .Some((d[at].to_u64() << 8) | d[at + 1].to_u64())
+}
+
+@inline
+fn be24(d: [u8], at: u64) -> Option<u64> {
+    if d.len() < 3 || at > d.len() - 3 { return .None }
+    .Some((d[at].to_u64() << 16) | (d[at + 1].to_u64() << 8) | d[at + 2].to_u64())
+}
+
+@inline
+fn be32(d: [u8], at: u64) -> Option<u64> {
+    if d.len() < 4 || at > d.len() - 4 { return .None }
+    .Some((d[at].to_u64() << 24) | (d[at + 1].to_u64() << 16) | (d[at + 2].to_u64() << 8) | d[at + 3].to_u64())
+}
+
+@inline
+fn signed8(x: u64) -> i64 { if x >= 0x80 { x.to_i64() - 0x100 } else { x.to_i64() } }
+
+@inline
+fn signed16(x: u64) -> i64 { if x >= 0x8000 { x.to_i64() - 0x10000 } else { x.to_i64() } }
+
+@inline
+fn signed32(x: u64) -> i64 { if x >= 0x80000000 { x.to_i64() - 0x100000000 } else { x.to_i64() } }
+
+@inline
+fn sbe8(d: [u8], at: u64) -> Option<i64> { .Some(signed8(be8(d, at)?)) }
+
+@inline
+fn sbe16(d: [u8], at: u64) -> Option<i64> { .Some(signed16(be16(d, at)?)) }
+
+@inline
+fn sbe32(d: [u8], at: u64) -> Option<i64> { .Some(signed32(be32(d, at)?)) }
+
+/// A number with 14 bits after the point, such as a place on an axis of a variable font.
+fn be2dot14(d: [u8], at: u64) -> Option<f64> { .Some(sbe16(d, at)?.to_f64() / 16384.0) }
+
+/// A number with 16 bits after the point.
+fn be16dot16(d: [u8], at: u64) -> Option<f64> { .Some(sbe32(d, at)?.to_f64() / 65536.0) }
+
+/// Whether `len` bytes from `at` are inside.
+fn holds(d: [u8], at: u64, len: u64) -> bool { at <= d.len() && len <= d.len() - at }

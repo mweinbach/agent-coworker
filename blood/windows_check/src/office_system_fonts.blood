@@ -1,4 +1,12 @@
 namespace windows_check
 
 /// The biggest entry points of `system_fonts`, so that they are compiled.
-fn check_system_fonts() {}
+fn check_system_fonts() {
+    provide { std.sys.MemFs } {
+        for system in [system_fonts.System.Windows, system_fonts.System.Linux, system_fonts.System.Mac] {
+            let places = system_fonts.Places.from_env(system) { _ => .None }
+            // This reads files through the layer `Files`, too.
+            let _ = system_fonts.list(places)
+        }
+    }
+}

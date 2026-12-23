@@ -1,0 +1,249 @@
+namespace drawing_fonts
+
+@derive(Copy, Eq, Show)
+pub enum Style { Normal, Italic, Oblique }
+
+/// A font that is installed, as far as it takes to choose one. Its file isn't loaded.
+@derive(Eq, Show)
+pub struct Installed {
+    pub path: str
+    /// The number of the font in a file with several.
+    pub index: u64
+    /// The names of its family, in English first.
+    pub families: Vec<str>
+    /// From 100 for thin to 900 for black, with 400 for normal text and 700 for bold.
+    pub weight: u64
+    pub style: Style
+    /// From 1 for the narrowest to 9 for the widest, with 5 for normal.
+    pub width: u64
+    /// The weights that a variable font can have.
+    pub weights: Option<(u64, u64)> = .None
+    /// Where the table with its characters is in the file.
+    pub characters: Part
+}
+
+/// The start of a file has the list of tables of its fonts, almost always in this many bytes.
+const FIRST_BYTES: u64 = 4096
+/// More fonts than any file has.
+const MAX_FONTS: u64 = 512
+/// The biggest real fonts have a few ten million bytes without their pictures.
+const MAX_FONT_BYTES: u64 = 1073741824
+/// A real table of names has a few kilobytes, and tens of them with all languages.
+const MAX_NAMES: u64 = 1048576
+
+/// The fonts in a file, from its first bytes and the few tables that matter. A font without a name can't be asked for, so
+/// it's left out. Empty for files that aren't fonts.
+pub fn list_fonts(path: str) -> Vec<Installed> needs { FontFiles } {
+    let all: Vec<Installed> = []
+    let start = std.bytes.Bytes.new()
+    let .Some(size) = FontFiles.read(path, [Part { at: 0, len: FIRST_BYTES }], mut start) else { return all }
+    let count = std.num.min(count_fonts(start) ?? 0, MAX_FONTS)
+    let parts: Vec<Part> = []
+    let lists: Vec<(u64, Vec<Table>)> = []
+    for i in 0..count {
+        if tables_in_file(path, start, i, size) is .Some(tables) {
+            for tag in [NAME, OS2, POST, FVAR] {
+                let s = table_of(tables, tag) ?? NOWHERE
+                // The start of `post` has all that is needed, and the rest is big.
+                parts.push(Part { at: s.at, len: std.num.min(s.len, if tag == NAME { MAX_NAMES } else if tag == POST { 16 } else { 4096 }) })
+            }
+            lists.push((i, tables))
+        }
+    }
+    let data = std.bytes.Bytes.new()
+    if FontFiles.read(path, parts, mut data).is_none() { return all }
+    let at: u64 = 0
+    for i in 0..lists.len() {
+        let p = parts[i * 4..i * 4 + 4]
+        let spans: [Span; 4] = [NOWHERE; 4]
+        for k in 0..4 {
+            spans[k] = Span { at, len: p[k].len }
+            at += p[k].len
+        }
+        if at > data.len() { return all }
+        let (index, tables) = lists[i]
+        if describe(data, spans[0], spans[1], spans[2], spans[3]) is .Some(found) {
+            let c = table_of(tables, CMAP) ?? NOWHERE
+            all.push(Installed { path: path.clone(), index, characters: Part { at: c.at, len: c.len }, ..found })
+        }
+    }
+    all
+}
+
+/// The tables of the font with this number. `start` is the start of the file, and more of it is read if that's not enough.
+fn tables_in_file(path: str, start: [u8], index: u64, size: u64) -> Option<Vec<Table>> needs { FontFiles } {
+    let at = font_start(start, index)?
+    if read_tables(start, at, size) is .Some(tables) { return .Some(tables) }
+    if at >= size { return .None }
+    // The list is further back. It starts with 12 bytes, and each table takes 16.
+    let head = read_exactly(path, Span { at, len: 12 })?
+    let list = read_exactly(path, Span { at, len: 12 + be16(head, 4)? * 16 })?
+    read_tables(list, 0, size)
+}
+
+/// Reads the names and the kind of a font.
+fn describe(d: [u8], name: Span, os2: Span, post: Span, fvar: Span) -> Option<Installed> {
+    let families = read_families(d[name.at..name.end()])?
+    let i = Installed { path: "", index: 0, families, weight: 400, style: .Normal, width: 5, characters: Part { at: 0, len: 0 } }
+    let version = be16(d, os2.at) ?? 0
+    let least: [u64; 6] = [78, 86, 96, 96, 96, 100]
+    if os2.len >= 78 && version <= 5 && os2.len >= least[version] {
+        i.weight = be16(d, os2.at + 4)?
+        let width = be16(d, os2.at + 6)?
+        if width >= 1 && width <= 9 { i.width = width }
+        let flags = be16(d, os2.at + 62)?
+        if flags & 1 != 0 {
+            i.style = .Italic
+        } else if version >= 4 && flags & 0x200 != 0 {
+            i.style = .Oblique
+        }
+    }
+    if i.style == .Normal && post.len >= 8 && be32(d, post.at + 4)? != 0 { i.style = .Italic }
+    if fvar.len > 0 {
+        for a in read_axes(d, fvar) {
+            if a.tag == WGHT { i.weights = .Some((a.min.max(1.0).min(1000.0).to_u64(), a.max.max(1.0).min(1000.0).to_u64())) }
+        }
+    }
+    .Some(i)
+}
+
+/// The names of the family, with the English one first. None when there's none, or when the font lacks the name that
+/// programs use, as such fonts aren't meant to be found.
+fn read_families(d: [u8]) -> Option<Vec<str>> {
+    if be16(d, 0)? > 1 { return .None }
+    let families = names_with(d, 16)
+    if families.is_empty() { families = names_with(d, 1) }
+    if families.is_empty() || !has_program_name(d) { return .None }
+    .Some(families)
+}
+
+@derive(Copy)
+struct NameRecord { platform: u64, encoding: u64, language: u64, id: u64, text: Span }
+
+fn name_record(d: [u8], nth: u64) -> Option<NameRecord> {
+    let r = 6 + nth * 12
+    let text = Span { at: be16(d, 4)? + be16(d, r + 10)?, len: be16(d, r + 8)? }
+    if !holds(d, text.at, text.len) { return .None }
+    .Some(NameRecord { platform: be16(d, r)?, encoding: be16(d, r + 2)?, language: be16(d, r + 4)?, id: be16(d, r + 6)?, text })
+}
+
+fn NameRecord.is_unicode(r: NameRecord) -> bool { r.platform == 0 || (r.platform == 3 && r.encoding <= 1) }
+
+fn NameRecord.is_mac_roman(r: NameRecord) -> bool { r.platform == 1 && r.encoding == 0 }
+
+/// Fonts have a name for each language. More than this many isn't real.
+const MAX_FAMILY_NAMES: u64 = 256
+
+fn names_with(d: [u8], id: u64) -> Vec<str> {
+    let all: Vec<str> = []
+    let count = be16(d, 2) ?? 0
+    let english: Option<str> = .None
+    for i in 0..count {
+        if all.len() == MAX_FAMILY_NAMES { break }
+        let .Some(r) = name_record(d, i) else { continue }
+        if r.id != id || !r.is_unicode() { continue }
+        let .Some(text) = read_utf16(d[r.text.at..r.text.end()]) else { continue }
+        if english.is_none() && r.platform == 3 && r.language == 0x409 { english = .Some(text.clone()) }
+        if !all.contains(text) { all.push(text) }
+    }
+    if english is .Some(name) {
+        put_first(mut all, name)
+        return all
+    }
+    // Old fonts have only the names for the Mac.
+    for i in 0..count {
+        let .Some(r) = name_record(d, i) else { continue }
+        if r.id == id && r.is_mac_roman() {
+            let text = read_mac_roman(d[r.text.at..r.text.end()])
+            if !all.contains(text) { all.push(text.clone()) }
+            if r.language == 0 { put_first(mut all, text) }
+            break
+        }
+    }
+    all
+}
+
+fn put_first(mut all: Vec<str>, name: str) { for i in 1..all.len() { if all[i] == name { all.swap(0, i) } } }
+
+fn has_program_name(d: [u8]) -> bool {
+    for i in 0..(be16(d, 2) ?? 0) {
+        let .Some(r) = name_record(d, i) else { continue }
+        if r.id == 6 && (r.is_mac_roman() || (r.is_unicode() && read_utf16(d[r.text.at..r.text.end()]).is_some())) { return true }
+    }
+    false
+}
+
+/// Text of two bytes for each character, or four for rare ones. None when it's broken.
+fn read_utf16(d: [u8]) -> Option<str> {
+    let out = ""
+    let at: u64 = 0
+    while at + 2 <= d.len() {
+        let c = be16(d, at)?
+        at += 2
+        if c >= 0xd800 && c < 0xe000 {
+            let low = be16(d, at)?
+            at += 2
+            if c >= 0xdc00 || low < 0xdc00 || low >= 0xe000 { return .None }
+            c = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00)
+        }
+        out.push_scalar(c.to_u32())
+    }
+    .Some(out)
+}
+
+fn read_mac_roman(d: [u8]) -> str {
+    let out = ""
+    for b in d { out.push_scalar(if b < 128 { b.to_u32() } else { MAC_ROMAN[b.to_u64() - 128] }) }
+    out
+}
+
+/// Loads a font from a file, without the pictures of its glyphs. The font comes in a file of its own: the tables that belong
+/// to it, one after the other. So a small part of a file with many fonts takes little room, and what embeds the font
+/// doesn't carry the others along.
+fn load_font(path: str, index: u64) -> Option<Font> needs { FontFiles } {
+    let start = std.bytes.Bytes.new()
+    let size = FontFiles.read(path, [Part { at: 0, len: FIRST_BYTES }], mut start)?
+    let tables = tables_in_file(path, start, index, size)?
+    let far: Option<FarTable> = .None
+    let parts: Vec<Part> = []
+    let kept: Vec<Table> = []
+    let total: u64 = 0
+    for t in tables {
+        if t.tag == SBIX || t.tag == CBDT {
+            far = .Some(FarTable { path: path.clone(), span: t.span })
+            continue
+        }
+        if t.tag == EBDT { continue }
+        kept.push(t)
+        // Tables start at every fourth byte, so what fills up the last one comes along.
+        let len = std.num.min((t.span.len + 3) / 4 * 4, size - t.span.at)
+        parts.push(Part { at: t.span.at, len })
+        total += len
+    }
+    // The tables of a real font don't share their bytes.
+    if total > size * 2 || total > MAX_FONT_BYTES { return .None }
+    let head = 12 + kept.len() * 16
+    let out = std.bytes.Bytes.with_capacity(head + total)
+    out.push_u32_be((be32(start, font_start(start, index)?) ?? (if table_of(tables, GLYF).is_some() { TRUETYPE } else { OTTO_TAG })).to_u32())
+    out.push_u16_be(kept.len().to_u16())
+    let power: u64 = 1
+    let log: u64 = 0
+    while power * 2 <= kept.len() {
+        power *= 2
+        log += 1
+    }
+    out.push_u16_be((power * 16).to_u16())
+    out.push_u16_be(log.to_u16())
+    out.push_u16_be(((kept.len() - std.num.min(power, kept.len())) * 16).to_u16())
+    let at = head
+    let nth: u64 = 0
+    for t in mut kept {
+        t.span = Span { at, len: t.span.len }
+        for n in [t.tag, t.sum, at, t.span.len] { out.push_u32_be(n.to_u32()) }
+        at += parts[nth].len
+        nth += 1
+    }
+    FontFiles.read(path, parts, mut out)?
+    if out.len() != head + total { return .None }
+    open_tables(out.into_vec(), 0, kept, far)
+}

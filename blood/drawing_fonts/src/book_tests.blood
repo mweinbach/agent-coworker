@@ -1,0 +1,259 @@
+namespace drawing_fonts
+
+/// A font of `small.json`, which Rust wrote.
+priv fn small_font(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let all = small_fonts()?
+    for (n, data) in all { if n == name { return data.clone() } }
+    []
+}
+
+/// The same font with more tables.
+priv fn with_tables(data: Vec<u8>, more: Vec<(u64, Vec<u8>)>) -> Vec<u8> {
+    let all: Vec<(u64, Vec<u8>)> = []
+    for t in read_tables(data, 0, data.len()) ?? [] { all.push((t.tag, data[t.span.at..t.span.end()].to_vec())) }
+    for (tag, bytes) in more { all.push((tag, bytes.clone())) }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(data[0..4])
+    out.push_u16_be(all.len().to_u16())
+    for _ in 0..3 { out.push_u16_be(0) }
+    let at = 12 + all.len() * 16
+    for (tag, bytes) in all {
+        out.push_u32_be(tag.to_u32())
+        out.push_u32_be(0)
+        out.push_u32_be(at.to_u32())
+        out.push_u32_be(bytes.len().to_u32())
+        at += bytes.len()
+    }
+    for (_, bytes) in all { out.push_bytes(bytes) }
+    out.into_vec()
+}
+
+/// Names by platform, encoding, language and what they are.
+priv fn name_table(names: Vec<(u16, u16, u16, u16, str)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let texts = std.bytes.Bytes.new()
+    out.push_u16_be(0)
+    out.push_u16_be(names.len().to_u16())
+    out.push_u16_be((6 + names.len() * 12).to_u16())
+    for (platform, encoding, language, id, text) in names {
+        let from = texts.len()
+        for c in text.chars() {
+            if platform == 1 { texts.push_byte(c.to_u8()) } else { texts.push_u16_be(c.to_u16()) }
+        }
+        for n in [platform, encoding, language, id] { out.push_u16_be(n) }
+        out.push_u16_be((texts.len() - from).to_u16())
+        out.push_u16_be(from.to_u16())
+    }
+    out.push_bytes(texts)
+    out.into_vec()
+}
+
+priv fn os2_table(weight: u16, width: u16, flags: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..48 {
+        out.push_u16_be(match i { 0 => 4, 2 => weight, 3 => width, 31 => flags, 34 => 700, 35 => 65236, 36 => 20, 37 => 900, 38 => 100, _ => 0 })
+    }
+    out.into_vec()
+}
+
+priv fn named(data: Vec<u8>, family: str, weight: u16, flags: u16) -> Vec<u8> {
+    with_tables(data, [(NAME, name_table([(3, 1, 0x409, 1, family.clone()), (3, 1, 0x409, 6, "Any")])), (OS2, os2_table(weight, 5, flags))])
+}
+
+priv fn collection(fonts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for n in [0x74746366u32, 0x10000, fonts.len().to_u32()] { out.push_u32_be(n) }
+    let start = 12 + fonts.len() * 4
+    for f in fonts {
+        out.push_u32_be(start.to_u32())
+        start += f.len()
+    }
+    let base = 12 + fonts.len() * 4
+    for f in fonts {
+        // Tables count from the start of the file.
+        let moved = f.clone()
+        for i in 0..be16(f, 4) ?? 0 {
+            let r = 12 + i * 16 + 8
+            let at = (be32(f, r) ?? 0) + base
+            for k in 0..4 { moved[r + k] = ((at >> (24 - k * 8)) & 255).to_u8() }
+        }
+        out.push_bytes(moved)
+        base += f.len()
+    }
+    out.into_vec()
+}
+
+test "a font has the names of its family with the English one first" {
+    provide { std.sys.Host } {
+        let plain = small_font("composites")?
+        let files = std.BTreeMap.new<str, Vec<u8>>()
+        files.insert("windows", with_tables(plain, [(NAME, name_table([
+            (0, 3, 0, 1, "Fraktur"), (3, 1, 0x407, 1, "Schrift"), (3, 1, 0x409, 1, "Script"), (3, 1, 0x409, 6, "S"), (3, 1, 0x409, 4, "Script Bold")
+        ]))]))
+        files.insert("newer name", with_tables(plain, [(NAME, name_table([(3, 1, 0x409, 1, "Script Light"), (3, 1, 0x409, 16, "Script"), (1, 0, 0, 6, "S")]))]))
+        files.insert("mac", with_tables(plain, [(NAME, name_table([(0, 3, 0, 1, "Alt"), (1, 0, 0, 1, "Osaka\u{8e}"), (1, 0, 0, 6, "O")]))]))
+        files.insert("no name for programs", with_tables(plain, [(NAME, name_table([(3, 1, 0x409, 1, "Script")]))]))
+        files.insert("no name", plain.clone())
+        files.insert("no font", std.bytes.of_str("Just a text that is no font at all."))
+        files.insert("empty", [])
+        provide { FontFiles.Memory(files) } {
+            assert list_fonts("windows")[0].families == ["Script", "Schrift", "Fraktur"]
+            assert list_fonts("newer name")[0].families == ["Script"]
+            assert list_fonts("mac")[0].families == ["Osaka\u{e9}", "Alt"]
+            for none in ["no name for programs", "no name", "no font", "empty", "missing"] { assert list_fonts(none).is_empty() }
+        }
+    }
+}
+
+test "a file with several fonts, their weights and styles, and only the one that is needed" {
+    provide { std.sys.Host } {
+        let plain = small_font("characters 12")?
+        let files = std.BTreeMap.new<str, Vec<u8>>()
+        files.insert("all.ttc", collection([named(plain, "Many", 300, 0), named(small_font("characters 6")?, "Many", 700, 1), named(small_font("composites")?, "Many", 400, 0x280)]))
+        provide { FontFiles.Memory(files) } {
+            let all = list_fonts("all.ttc")
+            assert all.len() == 3
+            assert all[0].weight == 300 && all[0].style == .Normal && all[0].index == 0
+            assert all[1].weight == 700 && all[1].style == .Italic && all[1].index == 1
+            assert all[2].weight == 400 && all[2].style == .Oblique
+            let book = FontBook.new(all)
+            assert book.has_family(" MANY ")
+            assert !book.has_family("Few")
+            let id = book.face("many", BOLD_ITALIC)
+            let face = book.get(id)
+            assert face.family == "Many" && !face.fake_bold && !face.fake_italic
+            assert book.glyph_of(id, 0x3b1) == .Some(1)
+            assert book.face("Many", BOLD_ITALIC) == id
+            // The upright one is light, and stands in for bold.
+            let bold = book.get(book.face("Many", BOLD))
+            assert bold.fake_bold && !bold.fake_italic
+            // The font comes in a file of its own.
+            let font = book.font(id)
+            assert font.index() == 0
+            assert font.bytes().len() < 1000
+            let again = Font.open(font.bytes().to_vec(), 0)
+            assert again.is_some()
+            assert (font.table("OS/2") ?? []).len() == 96
+            assert font.table("GSUB").is_none()
+        }
+    }
+}
+
+test "a variable font is really bold" {
+    provide { std.sys.Host } {
+        let files = std.BTreeMap.new<str, Vec<u8>>()
+        files.insert("v.otf", named(small_font("postscript with weights")?, "Var", 400, 0))
+        provide { FontFiles.Memory(files) } {
+            let book = FontBook.new(list_fonts("v.otf"))
+            let (plain, bold) = (book.face("Var", PLAIN), book.face("Var", BOLD))
+            assert !book.get(plain).look.is_varied()
+            assert book.get(bold).look.is_varied()
+            assert !book.get(bold).fake_bold
+            assert book.get(bold).axis_values.len() == 1
+            assert book.advance(plain, 1) == 510.0
+            assert (book.advance(bold, 1) - 546.0).abs() < 0.1
+            assert book.outline(plain, 1) != book.outline(bold, 1)
+        }
+    }
+}
+
+test "pictures of glyphs are read from the file when they are needed" {
+    provide { std.sys.Host } {
+        let files = std.BTreeMap.new<str, Vec<u8>>()
+        files.insert("a.ttf", named(small_font("pictures")?, "Emoji", 400, 0))
+        files.insert("b.ttf", named(small_font("listed pixels")?, "Pixels", 400, 0))
+        provide { FontFiles.Memory(files) } {
+            let installed = list_fonts("a.ttf")
+            for i in list_fonts("b.ttf") { installed.push(i.clone()) }
+            let book = FontBook.new(installed)
+            let id = book.face("Emoji", PLAIN)
+            assert book.font(id).table("sbix").is_none()
+            assert book.picture_place(id, 0) == .Some(drawing.Rect.new(0.03, -0.86, 1.0, 0.9))
+            // The space at its left twice, its width, and a little more.
+            assert ((book.picture_advance(id, 0) ?? 0.0) - 1.12).abs() < 0.0001
+            let .Some(p) = book.picture(id, 0) else {
+                assert false
+                return
+            }
+            assert p.data is .Png(bytes) && bytes.len() == 33 && bytes[1] == 'P'
+            assert book.picture(id, 7).is_none()
+            let other = book.face("Pixels", PLAIN)
+            let .Some(q) = book.picture(other, 1) else {
+                assert false
+                return
+            }
+            // Blue, green and red come first, multiplied by the alpha.
+            assert q.data is .Pixels(x) && x.width == 2 && x.height == 1 && x.rgba == [30, 20, 10, 255, 13, 11, 9, 128]
+            // Text isn't a picture.
+            let text = book.face("Noto Sans", PLAIN)
+            assert book.picture_place(text, 5).is_none()
+        }
+    }
+}
+
+test "a character that the font lacks comes from another one, and broken files are passed over" {
+    provide { std.sys.Host } {
+        let files = std.BTreeMap.new<str, Vec<u8>>()
+        files.insert("greek.ttf", named(small_font("characters 6")?, "Greek", 400, 0))
+        files.insert("smile.ttf", named(small_font("characters 12")?, "Smile", 400, 0))
+        provide { FontFiles.Memory(files) } {
+            let installed: Vec<Installed> = [Installed { path: "gone.ttf", index: 0, families: ["Gone"], weight: 400, style: .Normal, width: 5, characters: Part { at: 0, len: 900 } }]
+            for path in ["greek.ttf", "smile.ttf"] { for i in list_fonts(path) { installed.push(i.clone()) } }
+            let book = FontBook.new(installed)
+            let id = book.fallback(0x1f600, PLAIN)
+            assert id.is_some()
+            assert book.get(id ?? drawing.FaceId { at: 0 }).family == "Smile"
+            assert book.fallback(0x1f600, PLAIN) == id
+            assert book.fallback(0xe000, PLAIN).is_none()
+            assert book.fallback(7, PLAIN).is_none()
+            // The family is known, but its file is gone.
+            assert book.has_family("Gone")
+            assert book.get(book.face("Gone", PLAIN)).family == "Noto Sans"
+        }
+    }
+}
+
+/// The same font with this table under a name that nobody asks for.
+priv fn without(data: Vec<u8>, tag: u64) -> Vec<u8> {
+    let out = data.clone()
+    for i in 0..be16(data, 4) ?? 0 { if be32(data, 12 + i * 16) == .Some(tag) { out[12 + i * 16] = 'x' } }
+    out
+}
+
+test "lines are as high as the font says" {
+    provide { std.sys.Host } {
+        let plain = small_font("composites")?
+        for (data, ascent, descent, gap) in [
+            (plain.clone(), 0.8f64, 0.2f64, 0.09f64), (named(plain, "A", 400, 0), 0.8, 0.2, 0.09)
+            // The font asks for the measures for print.
+            (named(plain, "A", 400, 0x80), 0.7, 0.3, 0.02), (without(named(plain, "A", 400, 0), HHEA), 0.9, 0.1, 0.0)
+            (without(plain, HHEA), 0.9, 0.25, 0.0)
+        ] {
+            let .Some(f) = Font.open(data.clone(), 0) else {
+                assert ascent == 0.0
+                continue
+            }
+            let l = f.line_metrics(Look {})
+            assert (l.ascent - ascent).abs() + (l.descent - descent).abs() + (l.line_gap - gap).abs() < 0.0001
+        }
+    }
+}
+
+test "the fonts of the program aren't copied" {
+    provide { FontFiles.Nothing } {
+        let book = FontBook.bundled_only()
+        for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] { book.face("Noto Sans", Emphasis { bold, italic }) }
+        let before = std.perf.heap_bytes()
+        let again = FontBook.bundled_only()
+        let id = again.face("Noto Sans", BOLD_ITALIC)
+        assert again.font(id).bytes().len() > 200000
+        assert std.perf.heap_bytes() - before < 100000
+        // Asking for a face, a glyph and a width takes no memory.
+        assert again.glyph_of(id, 'a').is_some()
+        let allocs = std.perf.heap_allocs()
+        let total: f64 = 0.0
+        for c in 0x20u32..0x500 { if again.glyph_of(id, c) is .Some(g) { total += again.advance(id, g) } }
+        assert std.perf.heap_allocs() == allocs
+        assert total > 100000.0
+    }
+}

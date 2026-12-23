@@ -1,0 +1,297 @@
+namespace drawing_fonts
+
+/// A list of pieces of data in a font with outlines in the format of PostScript. `sizes` is the bytes of each offset, and
+/// `data` is one before the first piece, as offsets count from 1.
+@derive(Copy, Eq, Show)
+struct CffIndex { offsets: u64 = 0, size: u64 = 1, count: u64 = 0, data: u64 = 0, end: u64 = 0 }
+
+/// Reads an index at `at`, which has a longer count in the second version.
+fn read_index(d: [u8], at: u64, two: bool) -> Option<CffIndex> {
+    let (count, head) = if two { (be32(d, at)?, at + 4) } else { (be16(d, at)?, at + 2) }
+    if count == 0 { return .Some(CffIndex { end: head }) }
+    let size = be8(d, head)?
+    if size == 0 || size > 4 || !holds(d, head + 1, (count + 1) * size) { return .None }
+    let i = CffIndex { offsets: head + 1, size, count, data: head + (count + 1) * size }
+    i.end = i.data + i.offset(d, count)?
+    .Some(i)
+}
+
+fn CffIndex.offset(i: CffIndex, d: [u8], nth: u64) -> Option<u64> {
+    let at = i.offsets + nth * i.size
+    match i.size {
+        1 => be8(d, at)
+        2 => be16(d, at)
+        3 => be24(d, at)
+        _ => be32(d, at)
+    }
+}
+
+fn CffIndex.get(i: CffIndex, d: [u8], nth: u64) -> Option<Span> {
+    if nth >= i.count { return .None }
+    let (from, to) = (i.offset(d, nth)?, i.offset(d, nth + 1)?)
+    if from == 0 || to < from || !holds(d, i.data + from, to - from) { return .None }
+    .Some(Span { at: i.data + from, len: to - from })
+}
+
+/// An entry of a dictionary. Operators of two bytes have 0x0c00 added.
+struct CffEntry { op: u64, args: Vec<f64> }
+
+/// Real dictionaries are small. This keeps a damaged font from taking long.
+const MAX_DICT: u64 = 65536
+
+fn read_dict(d: [u8], span: Span) -> Vec<CffEntry> {
+    let all: Vec<CffEntry> = []
+    let args: Vec<f64> = []
+    let at = span.at
+    let end = at + std.num.min(span.len, MAX_DICT)
+    while at < end {
+        let b = be8(d, at) ?? 0
+        at += 1
+        if b <= 21 || b == OP_VARSTORE {
+            let op = b
+            if b == 12 {
+                op = 0x0c00 | (be8(d, at) ?? 0)
+                at += 1
+            }
+            all.push(CffEntry { op, args: std.mem.take(mut args) })
+        } else if b == 22 || b == 23 {
+            // `vsindex` and `blend`, which here only change numbers for hinting.
+            args.clear()
+        } else {
+            let .Some(value) = read_dict_number(d, b, mut at) else { return all }
+            if args.len() < MAX_STACK { args.push(value) }
+        }
+    }
+    all
+}
+
+fn read_dict_number(d: [u8], b: u64, mut at: u64) -> Option<f64> {
+    if b == 28 { at += 2; return .Some(sbe16(d, at - 2)?.to_f64()) }
+    if b == 29 { at += 4; return .Some(sbe32(d, at - 4)?.to_f64()) }
+    if b == 30 { return read_real(d, mut at) }
+    if b >= 32 && b <= 246 { return .Some(b.to_f64() - 139.0) }
+    if b >= 247 && b <= 250 { at += 1; return .Some(((b - 247) * 256 + be8(d, at - 1)? + 108).to_f64()) }
+    if b >= 251 && b <= 254 { at += 1; return .Some(-(((b - 251) * 256 + be8(d, at - 1)? + 108).to_f64())) }
+    .None
+}
+
+/// A number that is written out in half bytes.
+fn read_real(d: [u8], mut at: u64) -> Option<f64> {
+    let text = ""
+    while text.len() < 64 {
+        let b = be8(d, at)?
+        at += 1
+        for half in [b >> 4, b & 15] {
+            match half {
+                10 => text.push(".")
+                11 => text.push("E")
+                12 => text.push("E-")
+                14 => text.push("-")
+                15 => return .Some(std.num.parse_f64(text) ?? 0.0)
+                13 => return .None
+                _ => std.text.push_u64(mut text, half)
+            }
+        }
+    }
+    .None
+}
+
+/// What glyphs that belong together share.
+struct CffPrivate {
+    subrs: CffIndex = CffIndex {}
+    /// Which set of changes `blend` uses at first.
+    set: u64 = 0
+    matrix: Option<drawing.Transform> = .None
+}
+
+/// The outlines of a font in the format of PostScript.
+struct Cff {
+    two: bool
+    chars: CffIndex
+    globals: CffIndex
+    /// Which character each glyph is, for accents that are put together. 0 to 2 are lists that everybody knows.
+    charset: u64 = 0
+    cid: bool = false
+    /// Which of `privates` each glyph uses. 0 when there's only one.
+    select: u64 = 0
+    privates: Vec<CffPrivate> = []
+    matrix: Option<drawing.Transform> = .None
+    store: Option<VarStore> = .None
+    table: Span
+}
+
+const OP_CHARSET: u64 = 15
+const OP_CHARS: u64 = 17
+const OP_PRIVATE: u64 = 18
+const OP_SUBRS: u64 = 19
+const OP_VARSTORE: u64 = 24
+const OP_MATRIX: u64 = 0x0c07
+const OP_ROS: u64 = 0x0c1e
+const OP_FDARRAY: u64 = 0x0c24
+const OP_FDSELECT: u64 = 0x0c25
+
+/// More than any font has.
+const MAX_PRIVATES: u64 = 1024
+
+fn arg(e: CffEntry, nth: u64) -> u64 {
+    match e.args.get_view(nth) {
+        .Some(x) => whole(x) ?? 0
+        .None => 0
+    }
+}
+
+fn read_cff(d: [u8], table: Span, two: bool) -> Option<Cff> {
+    let at = table.at
+    let head = at + be8(d, at + 2)?
+    let (top, globals) = if two {
+        let len = be16(d, at + 3)?
+        (Span { at: head, len }, read_index(d, head + len, true)?)
+    } else {
+        let names = read_index(d, head, false)?
+        let tops = read_index(d, names.end, false)?
+        let strings = read_index(d, tops.end, false)?
+        (tops.get(d, 0)?, read_index(d, strings.end, false)?)
+    }
+    let c = Cff { two, chars: CffIndex {}, globals, table }
+    let private = NOWHERE
+    let fonts: u64 = 0
+    for e in read_dict(d, top) {
+        match e.op {
+            OP_CHARSET => c.charset = arg(e, 0)
+            OP_CHARS => c.chars = read_index(d, at + arg(e, 0), two)?
+            OP_PRIVATE => private = Span { at: arg(e, 1), len: arg(e, 0) }
+            OP_VARSTORE => c.store = read_store(d, at + arg(e, 0) + 2)
+            OP_MATRIX => c.matrix = matrix_of(e.args)
+            OP_ROS => c.cid = true
+            OP_FDARRAY => fonts = arg(e, 0)
+            OP_FDSELECT => c.select = arg(e, 0)
+            _ => {}
+        }
+    }
+    if c.chars.count == 0 { return .None }
+    if two || c.cid {
+        let all = read_index(d, at + fonts, two)?
+        if fonts == 0 || all.count == 0 || all.count > MAX_PRIVATES { return .None }
+        for i in 0..all.count {
+            let p = CffPrivate {}
+            let own = NOWHERE
+            if all.get(d, i) is .Some(span) {
+                for e in read_dict(d, span) {
+                    if e.op == OP_PRIVATE { own = Span { at: arg(e, 1), len: arg(e, 0) } }
+                    if e.op == OP_MATRIX { p.matrix = matrix_of(e.args) }
+                }
+            }
+            read_private(d, table, own, two, mut p)
+            c.privates.push(move p)
+        }
+        if c.select != 0 { c.select += at }
+    } else {
+        let p = CffPrivate {}
+        read_private(d, table, private, two, mut p)
+        c.privates.push(move p)
+    }
+    if c.charset > 2 { c.charset += at }
+    .Some(c)
+}
+
+fn read_private(d: [u8], table: Span, own: Span, two: bool, mut p: CffPrivate) {
+    if own.len == 0 || own.end() > table.len { return }
+    let at = table.at + own.at
+    for e in read_dict(d, Span { at, len: own.len }) {
+        if e.op == OP_SUBRS && arg(e, 0) != 0 { p.subrs = read_index(d, at + arg(e, 0), two) ?? CffIndex {} }
+    }
+    // `vsindex`, which `read_dict` leaves out as it has its number before it like an operator.
+    if two { p.set = first_set(d, Span { at, len: own.len }) }
+}
+
+/// The number before the operator `vsindex`.
+fn first_set(d: [u8], span: Span) -> u64 {
+    let at = span.at
+    let end = at + std.num.min(span.len, MAX_DICT)
+    let last: f64 = 0.0
+    while at < end {
+        let b = be8(d, at) ?? 0
+        at += 1
+        if b == 22 { return if last > 0.0 && last <= 65535.0 { last.to_u64() } else { 0 } }
+        if b == 12 {
+            at += 1
+        } else if b > 23 {
+            let .Some(value) = read_dict_number(d, b, mut at) else { return 0 }
+            last = value
+        }
+    }
+    0
+}
+
+/// The matrix of a font, or none when it's the usual one or useless.
+fn matrix_of(args: [f64]) -> Option<drawing.Transform> {
+    if args.len() < 6 { return .None }
+    let t = drawing.Transform { sx: args[0], ky: args[1], kx: args[2], sy: args[3], tx: args[4], ty: args[5] }
+    let det = t.sx * t.sy - t.kx * t.ky
+    if !drawing.is_finite(det) || det.abs() < 0.000000000001 || !drawing.is_finite(t.tx + t.ty) { return .None }
+    .Some(t)
+}
+
+/// Which private data a glyph uses.
+fn Cff.private_of(c: Cff, d: [u8], glyph: u64) -> Option<u64> {
+    if c.select == 0 { return .Some(0) }
+    let at = c.select
+    match be8(d, at)? {
+        0 => be8(d, at + 1 + glyph)
+        3 => find_range(d, at + 3, be16(d, at + 1)?, 2, 1, glyph)
+        4 => find_range(d, at + 5, be32(d, at + 1)?, 4, 2, glyph)
+        _ => .None
+    }
+}
+
+/// Finds the last range that starts at or before `glyph`, and gives its value.
+fn find_range(d: [u8], at: u64, count: u64, first: u64, value: u64, glyph: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r = at + mid * (first + value)
+        let start = if first == 2 { be16(d, r)? } else { be32(d, r)? }
+        if start <= glyph { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .None }
+    let r = at + (lo - 1) * (first + value) + first
+    if value == 1 { be8(d, r) } else { be16(d, r) }
+}
+
+/// The glyph of a character in the oldest encoding, for a glyph that is an accent on a letter.
+fn Cff.standard_glyph(c: Cff, d: [u8], code: u64) -> Option<u64> {
+    if code > 255 { return .None }
+    let name = STANDARD_NAMES[code].to_u64()
+    if name == 0 || c.charset == 0 { return if name < c.chars.count { .Some(name) } else { .None } }
+    if c.charset <= 2 { return .None }
+    let format = be8(d, c.charset)?
+    let at = c.charset + 1
+    let glyph: u64 = 1
+    while glyph < c.chars.count {
+        let first = be16(d, at)?
+        let more: u64 = match format {
+            0 => { at += 2; 0 }
+            1 => { at += 3; be8(d, at - 1)? }
+            _ => { at += 4; be16(d, at - 2)? }
+        }
+        if name >= first && name - first <= more {
+            let g = glyph + (name - first)
+            return if g < c.chars.count { .Some(g) } else { .None }
+        }
+        glyph += more + 1
+    }
+    .None
+}
+
+/// The number of the name of each character in Adobe's standard encoding.
+const STANDARD_NAMES: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+    33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64,
+    65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 0, 111, 112, 113, 114, 0, 115, 116, 117, 118, 119, 120, 121, 122, 0, 123,
+    0, 124, 125, 126, 127, 128, 129, 130, 131, 0, 132, 133, 0, 134, 135, 136, 137, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 138, 0, 139, 0, 0, 0, 0, 140, 141, 142, 143, 0, 0, 0, 0, 0, 144, 0, 0, 0, 145, 0, 0, 146, 147, 148, 149, 0, 0, 0, 0
+]

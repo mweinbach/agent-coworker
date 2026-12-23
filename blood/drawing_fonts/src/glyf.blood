@@ -1,0 +1,323 @@
+namespace drawing_fonts
+
+/// Where the outlines of a TrueType font are.
+@derive(Copy, Eq, Show)
+struct TrueType { glyf: Span, loca: Span, long: bool }
+
+/// Limits on a glyph that is made of others, which may be made of others again.
+const MAX_GLYPH_DEPTH: u64 = 64
+const MAX_GLYPH_PARTS: u64 = 2048
+const MAX_GLYPH_POINTS: u64 = 65536
+
+/// The bytes of a glyph. An empty one, such as a space, has none.
+fn TrueType.of(t: TrueType, d: [u8], glyph: u64) -> Option<Span> {
+    let (from, to) = if t.long {
+        if glyph * 4 + 8 > t.loca.len { return .None }
+        (be32(d, t.loca.at + glyph * 4)?, be32(d, t.loca.at + glyph * 4 + 4)?)
+    } else {
+        if glyph * 2 + 4 > t.loca.len { return .None }
+        (be16(d, t.loca.at + glyph * 2)? * 2, be16(d, t.loca.at + glyph * 2 + 2)? * 2)
+    }
+    if from == to { return .Some(NOWHERE) }
+    if to < from || to > t.glyf.len { return .None }
+    .Some(Span { at: t.glyf.at + from, len: to - from })
+}
+
+/// The points of a glyph while it's put together. `ends` has the last point of each contour. `left` and `right` are the
+/// edges of the glyph, from which its width comes.
+struct Contours { spots: Vec<Spot>, ends: Vec<u64>, parts: u64, left: f64, right: f64 }
+
+/// The outline of a TrueType glyph. None when it's damaged or missing.
+fn Font.truetype_outline(f: Font, t: TrueType, look: Look, glyph: u64) -> Option<drawing.Path> {
+    let c = Contours { spots: [], ends: [], parts: 0, left: 0.0, right: 0.0 }
+    f.add_glyph(t, look, glyph, 0, mut c)?
+    let left = c.left
+    if left != 0.0 { for s in mut c.spots { s.x -= left } }
+    let path = drawing.Path {}
+    path.segments.reserve(c.spots.len() + c.ends.len() * 2)
+    let start: u64 = 0
+    for end in c.ends {
+        walk_contour(c.spots[start..end + 1], mut path)?
+        start = end + 1
+    }
+    .Some(path)
+}
+
+fn Font.add_glyph(f: Font, t: TrueType, look: Look, glyph: u64, depth: u64, mut c: Contours) -> Option<()> {
+    if depth > MAX_GLYPH_DEPTH || glyph >= f.glyphs { return .None }
+    let d: [u8] = f.data
+    let span = t.of(d, glyph)?
+    let count: i64 = if span.len == 0 { 0 } else { sbe16(d, span.at)? }
+    let left_edge: f64 = if span.len == 0 { 0.0 } else { sbe16(d, span.at + 2)?.to_f64() }
+    let (width, bearing) = f.plain_metrics(glyph)
+    c.left = left_edge - bearing.to_f64()
+    c.right = c.left + width.to_f64()
+    if span.len == 0 {
+        if f.gvar is .Some(v) && look.is_varied() {
+            move_edges(v.moves(d, glyph, look.coords, edges(c), []), 0, mut c)
+        }
+        return .Some(())
+    }
+    if count >= 0 { return f.add_simple(look, glyph, span, count.to_u64(), mut c) }
+    f.add_parts(t, look, glyph, span, depth, mut c)
+}
+
+/// The four points that stand for the edges of a glyph in the changes of a variable font. Text runs from left to right, so
+/// those at the top and the bottom don't matter.
+fn edges(c: Contours) -> Vec<Spot> {
+    [Spot { x: c.left, y: 0.0 }, Spot { x: c.right, y: 0.0 }, Spot { x: 0.0, y: 0.0 }, Spot { x: 0.0, y: 0.0 }]
+}
+
+fn move_edges(moves: [(f64, f64)], at: u64, mut c: Contours) {
+    if at + 1 >= moves.len() { return }
+    let (left, _) = moves[at]
+    let (right, _) = moves[at + 1]
+    c.left += left
+    c.right += right
+}
+
+fn Font.add_simple(f: Font, look: Look, glyph: u64, span: Span, count: u64, mut c: Contours) -> Option<()> {
+    if count == 0 { return .Some(()) }
+    let d = f.data[span.at..span.end()]
+    let base = c.spots.len()
+    let first_end = c.ends.len()
+    let next: u64 = 0
+    for i in 0..count {
+        let end = be16(d, 10 + i * 2)?
+        if end + 1 < next { return .None }
+        next = end + 1
+        c.ends.push(base + end)
+    }
+    if base + next > MAX_GLYPH_POINTS { return .None }
+    let at = 10 + count * 2
+    at += 2 + be16(d, at)?
+    let flags: Vec<u8> = Vec.with_capacity<u8>(next)
+    while flags.len() < next {
+        let flag = be8(d, at)?
+        at += 1
+        flags.push(flag.to_u8())
+        if flag & 8 != 0 {
+            let more = std.num.min(be8(d, at)?, next - flags.len())
+            at += 1
+            for _ in 0..more { flags.push(flag.to_u8()) }
+        }
+    }
+    let value: i64 = 0
+    for flag in flags {
+        if flag & 2 != 0 {
+            let by = be8(d, at)?.to_i64()
+            at += 1
+            value += if flag & 16 != 0 { by } else { -by }
+        } else if flag & 16 == 0 {
+            value += sbe16(d, at)?
+            at += 2
+        }
+        c.spots.push(Spot { x: value.to_f64(), y: 0.0, on: flag & 1 != 0, cubic: flag & 0x80 != 0 })
+    }
+    value = 0
+    for i in 0..next {
+        let flag = flags[i]
+        if flag & 4 != 0 {
+            let by = be8(d, at)?.to_i64()
+            at += 1
+            value += if flag & 32 != 0 { by } else { -by }
+        } else if flag & 32 == 0 {
+            value += sbe16(d, at)?
+            at += 2
+        }
+        c.spots[base + i].y = value.to_f64()
+    }
+    if f.gvar is .Some(v) && look.is_varied() {
+        let points = c.spots[base..].to_vec()
+        for e in edges(c) { points.push(e) }
+        let ends: Vec<u64> = Vec.with_capacity<u64>(count)
+        for i in first_end..c.ends.len() { ends.push(c.ends[i] - base) }
+        let moves = v.moves(f.data, glyph, look.coords, points, ends)
+        for i in 0..next {
+            let (x, y) = moves[i]
+            c.spots[base + i].x += x
+            c.spots[base + i].y += y
+        }
+        move_edges(moves, next, mut c)
+    }
+    .Some(())
+}
+
+/// One glyph in another.
+@derive(Copy)
+struct GlyphPart {
+    flags: u64
+    glyph: u64
+    /// An offset, or the numbers of two points that must meet.
+    a: i64
+    b: i64
+    xx: f64 = 1.0
+    yx: f64 = 0.0
+    xy: f64 = 0.0
+    yy: f64 = 1.0
+}
+
+const PART_WORDS: u64 = 1
+const PART_OFFSET: u64 = 2
+const PART_SCALE: u64 = 8
+const PART_MORE: u64 = 0x20
+const PART_TWO_SCALES: u64 = 0x40
+const PART_MATRIX: u64 = 0x80
+const PART_METRICS: u64 = 0x200
+const PART_SCALED_OFFSET: u64 = 0x800
+const PART_PLAIN_OFFSET: u64 = 0x1000
+
+fn read_part(d: [u8], mut at: u64) -> Option<GlyphPart> {
+    let flags = be16(d, at)?
+    let p = GlyphPart { flags, glyph: be16(d, at + 2)?, a: 0, b: 0 }
+    at += 4
+    let signed = flags & PART_OFFSET != 0
+    if flags & PART_WORDS != 0 {
+        let (a, b) = (be16(d, at)?, be16(d, at + 2)?)
+        p.a = if signed { signed16(a) } else { a.to_i64() }
+        p.b = if signed { signed16(b) } else { b.to_i64() }
+        at += 4
+    } else {
+        let (a, b) = (be8(d, at)?, be8(d, at + 1)?)
+        p.a = if signed { signed8(a) } else { a.to_i64() }
+        p.b = if signed { signed8(b) } else { b.to_i64() }
+        at += 2
+    }
+    if flags & PART_SCALE != 0 {
+        p.xx = be2dot14(d, at)?
+        p.yy = p.xx
+        at += 2
+    } else if flags & PART_TWO_SCALES != 0 {
+        p.xx = be2dot14(d, at)?
+        p.yy = be2dot14(d, at + 2)?
+        at += 4
+    } else if flags & PART_MATRIX != 0 {
+        p.xx = be2dot14(d, at)?
+        p.yx = be2dot14(d, at + 2)?
+        p.xy = be2dot14(d, at + 4)?
+        p.yy = be2dot14(d, at + 6)?
+        at += 8
+    }
+    .Some(p)
+}
+
+fn Font.add_parts(f: Font, t: TrueType, look: Look, glyph: u64, span: Span, depth: u64, mut c: Contours) -> Option<()> {
+    let d = f.data[span.at..span.end()]
+    let parts: Vec<GlyphPart> = []
+    let at: u64 = 10
+    while true {
+        let p = read_part(d, mut at)?
+        parts.push(p)
+        c.parts += 1
+        if c.parts > MAX_GLYPH_PARTS { return .None }
+        if p.flags & PART_MORE == 0 { break }
+    }
+    let moves: Vec<(f64, f64)> = []
+    if f.gvar is .Some(v) && look.is_varied() {
+        // Each part counts as one point here.
+        let points = Vec.filled<Spot>(parts.len(), Spot { x: 0.0, y: 0.0 })
+        for e in edges(c) { points.push(e) }
+        moves = v.moves(f.data, glyph, look.coords, points, [])
+        move_edges(moves, parts.len(), mut c)
+    }
+    let whole = c.spots.len()
+    for i in 0..parts.len() {
+        let p = parts[i]
+        let (left, right) = (c.left, c.right)
+        let start = c.spots.len()
+        f.add_glyph(t, look, p.glyph, depth + 1, mut c)?
+        if p.flags & PART_METRICS == 0 {
+            c.left = left
+            c.right = right
+        }
+        let bent = p.flags & (PART_SCALE | PART_TWO_SCALES | PART_MATRIX) != 0
+        if bent {
+            for k in start..c.spots.len() {
+                let s = c.spots[k]
+                c.spots[k].x = s.x * p.xx + s.y * p.xy
+                c.spots[k].y = s.x * p.yx + s.y * p.yy
+            }
+        }
+        let x: f64 = 0.0
+        let y: f64 = 0.0
+        if p.flags & PART_OFFSET != 0 {
+            x = p.a.to_f64()
+            y = p.b.to_f64()
+            if bent && p.flags & PART_SCALED_OFFSET != 0 && p.flags & PART_PLAIN_OFFSET == 0 {
+                x *= p.xx.hypot(p.xy)
+                y *= p.yx.hypot(p.yy)
+            }
+            if i < moves.len() {
+                let (by_x, by_y) = moves[i]
+                x += by_x
+                y += by_y
+            }
+        } else {
+            let base = whole + p.a.to_u64()
+            let own = start + p.b.to_u64()
+            if base >= c.spots.len() || own >= c.spots.len() { return .None }
+            x = c.spots[base].x - c.spots[own].x
+            y = c.spots[base].y - c.spots[own].y
+        }
+        if x != 0.0 || y != 0.0 {
+            for k in start..c.spots.len() {
+                c.spots[k].x += x
+                c.spots[k].y += y
+            }
+        }
+    }
+    .Some(())
+}
+
+/// Turns the points of one closed contour into curves. Between two points that aren't on the outline there's one that is,
+/// halfway.
+fn walk_contour(spots: [Spot], mut path: drawing.Path) -> Option<()> {
+    let count = spots.len()
+    if count == 0 { return .Some(()) }
+    let first = spots[0]
+    let last = spots[count - 1]
+    let from: u64 = if first.on { 1 } else { 0 }
+    let to = if !first.on && last.on { count - 1 } else { count }
+    let start = if first.on { first } else if last.on { last } else if first.cubic == last.cubic { halfway(last, first) } else { return .None }
+    path.move_to(start.x, start.y)
+    let held: u64 = 0
+    let a = start
+    let b = start
+    for i in from..to {
+        let s = spots[i]
+        if s.on {
+            match held {
+                0 => path.line_to(s.x, s.y)
+                1 => { if a.cubic { return .None }; path.quad_to(place(a), place(s)) }
+                _ => path.cubic_to(place(a), place(b), place(s))
+            }
+            held = 0
+        } else if held == 0 {
+            a = s
+            held = 1
+        } else if a.cubic != s.cubic {
+            return .None
+        } else if !s.cubic {
+            path.quad_to(place(a), place(halfway(a, s)))
+            a = s
+        } else if held == 1 {
+            b = s
+            held = 2
+        } else {
+            path.cubic_to(place(a), place(b), place(halfway(b, s)))
+            a = s
+            held = 1
+        }
+    }
+    match held {
+        0 => {}
+        1 => { if a.cubic { return .None }; path.quad_to(place(a), place(start)) }
+        _ => path.cubic_to(place(a), place(b), place(start))
+    }
+    path.close()
+    .Some(())
+}
+
+fn halfway(a: Spot, b: Spot) -> Spot { Spot { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0, on: true } }
+
+fn place(s: Spot) -> drawing.Point { drawing.Point.at(s.x, s.y) }

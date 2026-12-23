@@ -1,0 +1,117 @@
+namespace system_fonts
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+/// Which files are found in these folders.
+priv fn found(all: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let seen = std.BTreeSet.new<str>()
+    for folder in all { add_files(folder, 0, mut seen, mut files) }
+    files
+}
+
+test "each system has its folders" {
+    provide { std.sys.MemFs } {
+        assert folders(Places { system: .Mac, home: .Some("/Users/a") }) == ["/Library/Fonts", "/System/Library/Fonts", "/Network/Library/Fonts", "/Users/a/Library/Fonts"]
+        put("/System/Library/AssetsV2/com_apple_MobileAsset_Font7/a.asset/AssetData/x.ttc", "")?
+        put("/System/Library/AssetsV2/com_apple_MobileAsset_Voices/a.ttf", "")?
+        put("/Applications/Microsoft Excel.app/Contents/Resources/DFonts/calibri.ttf", "")?
+        put("/Applications/Microsoft PowerPoint.app/Contents/Resources/DFonts/calibri.ttf", "")?
+        let mac = folders(Places { system: .Mac })
+        assert mac == [
+            "/Library/Fonts", "/System/Library/Fonts", "/System/Library/AssetsV2/com_apple_MobileAsset_Font7", "/Network/Library/Fonts"
+            "/Applications/Microsoft Excel.app/Contents/Resources/DFonts"
+        ]
+        assert found(mac) == [
+            "/System/Library/AssetsV2/com_apple_MobileAsset_Font7/a.asset/AssetData/x.ttc", "/Applications/Microsoft Excel.app/Contents/Resources/DFonts/calibri.ttf"
+        ]
+        assert folders(Places { system: .Windows, home: .Some("C:\\Users\\a"), system_root: .Some("D:\\Win") }) == [
+            "D:\\Win\\Fonts", "C:\\Users\\a\\AppData\\Local\\Microsoft\\Windows\\Fonts", "C:\\Users\\a\\AppData\\Roaming\\Microsoft\\Windows\\Fonts"
+        ]
+        assert folders(Places { system: .Windows }) == ["C:\\Windows\\Fonts"]
+        assert folders(Places { system: .Linux, home: .Some("/home/a") }) == ["/usr/share/fonts", "/usr/local/share/fonts", "/home/a/.fonts", "/home/a/.local/share/fonts"]
+    }
+}
+
+test "places come from the variables of each system" {
+    let linux = Places.from_env(.Linux) { name => if name == "XDG_DATA_HOME" { .None } else { .Some(name.to_owned()) } }
+    assert linux.home == .Some("HOME") && linux.data_home.is_none() && linux.fontconfig_path == .Some("FONTCONFIG_PATH")
+    let windows = Places.from_env(.Windows) { name => .Some(name.to_owned()) }
+    assert windows.home == .Some("USERPROFILE") && windows.system_root == .Some("SYSTEMROOT") && windows.config_home.is_none()
+}
+
+test "only files of fonts are taken, and each once" {
+    provide { std.sys.MemFs } {
+        for name in ["b.ttf", "a.OTF", "c.Ttf", "d.txt", "deep/er/e.otc", "f.ttf.gz"] { put("/f/$name", "")? }
+        put("/other/linked.ttf", "")?
+        std.sys.Fs.symlink("/other/linked.ttf", "/f/z.ttf")?
+        std.sys.Fs.symlink("/f", "/f/deep/loop")?
+        std.sys.Fs.symlink("/nowhere", "/f/broken")?
+        std.sys.Fs.symlink("/f/b.ttf", "/f/twice.ttf")?
+        assert found(["/f", "/f/deep", "/missing"]) == ["/f/a.OTF", "/f/b.ttf", "/f/deep/er/e.otc", "/other/linked.ttf"]
+        assert found(["/other", "/f/deep"]) == ["/other/linked.ttf", "/f/deep/er/e.otc", "/f/a.OTF", "/f/b.ttf"]
+        assert list_folders(["/f"]).is_empty()
+    }
+}
+
+test "fontconfig says where fonts are on Linux" {
+    provide { std.sys.MemFs } {
+        put("/etc/fonts/fonts.conf", """
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+  <!-- <dir>/not/this</dir> -->
+  <dir> /usr/share/fonts </dir>
+  <dir prefix="xdg">fonts</dir>
+  <dir>~/.fonts</dir>
+  <dir prefix="relative">near</dir>
+  <dir>/a&amp;b</dir>
+  <dir></dir>
+  <include ignore_missing="yes">conf.d</include>
+  <include ignore_missing="yes">/gone.conf</include>
+  <cachedir>/var/cache</cachedir>
+  <dir>/last</dir>
+</fontconfig>
+""")?
+        put("/etc/fonts/conf.d/10-more.conf", "<fontconfig><dir>/more</dir><include>/etc/fonts/fonts.conf</include></fontconfig>")?
+        put("/etc/fonts/conf.d/05-first.conf", "<fontconfig><dir>/first</dir><match><edit name=\"a\"/></match></fontconfig>")?
+        put("/etc/fonts/conf.d/README", "<fontconfig><dir>/readme</dir></fontconfig>")?
+        put("/etc/fonts/conf.d/more.conf", "<fontconfig><dir>/no-number</dir></fontconfig>")?
+        let linux = Places { system: .Linux, home: .Some("/home/a") }
+        assert folders(linux) == ["/usr/share/fonts", "/home/a/.local/share/fonts", "/home/a/.fonts", "/etc/fonts/near", "/a&b", "/first", "/more", "/last"]
+        assert folders(Places { data_home: .Some("/data"), ..linux.clone() })[1] == "/data/fonts"
+        // The user's settings come first, and can clear what was found.
+        put("/home/a/.config/fontconfig/fonts.conf", "<fontconfig><dir>/mine</dir></fontconfig>")?
+        assert folders(linux)[0] == "/mine"
+        put("/etc/fonts/conf.d/20-reset.conf", "<fontconfig><reset-dirs/><dir>/only</dir></fontconfig>")?
+        assert folders(linux) == ["/only", "/last"]
+        // One file can replace them all. What's before a mistake counts.
+        put("/one.conf", "<fontconfig><dir>/one</dir><dir>/two</dirx><dir>/three</dir>")?
+        assert folders(Places { fontconfig_file: .Some("/one.conf"), ..linux.clone() })[0] == "/one"
+        put("/none.conf", "not XML")?
+        assert folders(Places { fontconfig_file: .Some("/none.conf"), ..linux.clone() })[0] == "/usr/share/fonts"
+    }
+}
+
+test "settings of fontconfig that name each other end" {
+    provide { std.sys.MemFs } {
+        for i in 0..40 { put("/c/$i.conf", "<fontconfig><dir>/$i</dir><include>/c/${i + 1}.conf</include><include>/c</include></fontconfig>")? }
+        assert folders(Places { system: .Linux, fontconfig_file: .Some("/c/0.conf") }).len() >= 16
+    }
+}
+
+test "parts of a file are read" {
+    provide { std.sys.MemFs } {
+        put("/a", "0123456789")?
+        provide { Files } {
+            let into = std.bytes.Bytes.new()
+            let parts = [drawing_fonts.Part { at: 8, len: 100 }, drawing_fonts.Part { at: 1, len: 3 }, drawing_fonts.Part { at: 50, len: 3 }]
+            assert drawing_fonts.FontFiles.read("/a", parts, mut into) == .Some(10)
+            assert into.to_str()? == "89123"
+            assert drawing_fonts.FontFiles.read("/b", parts, mut into).is_none()
+        }
+    }
+}

@@ -1,0 +1,423 @@
+namespace drawing_fonts
+
+/// Numbers that wait for an operator. The second version of the format allows this many.
+const MAX_STACK: u64 = 513
+const MAX_CALLS: u64 = 10
+/// Steps for one glyph. The longest real ones take a few ten thousand.
+const MAX_STEPS: u64 = 1000000
+
+/// Draws the outline of one glyph from its little program.
+struct Pen {
+    path: drawing.Path
+    /// The last step waits here, as a line that goes nowhere is left out, and so is one that only closes the contour.
+    waiting: Option<drawing.Segment> = .None
+    open: bool = false
+    start: drawing.Point = drawing.Point {}
+    stack: Vec<f64> = []
+    x: f64 = 0.0
+    y: f64 = 0.0
+    /// Whether the width was read, which may stand before the numbers of the first operator.
+    width_seen: bool
+    hints: u64 = 0
+    steps: u64 = 0
+    memory: [f64; 32] = [0.0; 32]
+    set: u64
+}
+
+fn Font.cff_outline(f: Font, c: Cff, look: Look, glyph: u64) -> Option<drawing.Path> {
+    let d: [u8] = f.data
+    let which = c.private_of(d, glyph)?
+    let private = c.privates.get_view(which)?
+    let pen = Pen { path: drawing.Path {}, width_seen: c.two, set: private.set }
+    pen.run(d, c, private, look, c.chars.get(d, glyph)?, 0, true)?
+    pen.finish()
+    let path = std.mem.replace(mut pen.path, drawing.Path {})
+    let em = f.units_per_em.to_f64()
+    let own = private.matrix.is_some() || c.matrix.is_some()
+    if own {
+        // Without a matrix of its own, a part of the font leaves it to the matrix of the whole font.
+        let t = drawing.Transform.scale(em, em)
+        if c.matrix is .Some(m) { t = m.then(t) }
+        if private.matrix is .Some(m) { t = m.then(t) }
+        if !near(t.sx, 1.0) || !near(t.sy, 1.0) || !near(t.kx, 0.0) || !near(t.ky, 0.0) || !near(t.tx, 0.0) || !near(t.ty, 0.0) {
+            path = path.transformed(t)
+        }
+    }
+    if all_finite(path) { .Some(path) } else { .None }
+}
+
+fn near(a: f64, b: f64) -> bool { (a - b).abs() < 0.00001 }
+
+fn all_finite(path: drawing.Path) -> bool {
+    for s in path.segments {
+        let sum = match s {
+            .Move(a) | .Line(a) => a.x + a.y
+            .Quad(a, b) => a.x + a.y + b.x + b.y
+            .Cubic(a, b, c) => a.x + a.y + b.x + b.y + c.x + c.y
+            .Close => 0.0
+        }
+        if !drawing.is_finite(sum) { return false }
+    }
+    true
+}
+
+fn Pen.flush(mut p: Pen, closing: bool) {
+    match std.mem.replace(mut p.waiting, .None) {
+        .Some(.Move(to)) => {
+            if !closing {
+                p.open = true
+                p.path.move_to(to.x, to.y)
+                p.start = to
+            }
+        }
+        .Some(.Line(to)) => if !closing || !p.open || to != p.start { p.path.line_to(to.x, to.y) }
+        .Some(s) => p.path.segments.push(s)
+        .None => {}
+    }
+}
+
+fn Pen.finish(mut p: Pen) {
+    p.flush(true)
+    if p.open {
+        p.path.close()
+        p.open = false
+    }
+}
+
+fn Pen.move_by(mut p: Pen, x: f64, y: f64) {
+    p.finish()
+    p.x += x
+    p.y += y
+    p.waiting = .Some(.Move(p.here()))
+}
+
+fn Pen.here(p: Pen) -> drawing.Point { drawing.Point.at(p.x, p.y) }
+
+fn Pen.line_by(mut p: Pen, x: f64, y: f64) {
+    p.x += x
+    p.y += y
+    let to = p.here()
+    match p.waiting {
+        .Some(.Move(at)) | .Some(.Line(at)) => if at == to { return }
+        .Some(.Cubic(_, _, at)) => if at == to { return }
+        _ => {}
+    }
+    p.flush(false)
+    p.waiting = .Some(.Line(to))
+}
+
+fn Pen.curve_by(mut p: Pen, ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) {
+    let a = drawing.Point.at(p.x + ax, p.y + ay)
+    let b = drawing.Point.at(a.x + bx, a.y + by)
+    p.x = b.x + cx
+    p.y = b.y + cy
+    p.flush(false)
+    p.waiting = .Some(.Cubic(a, b, p.here()))
+}
+
+fn Pen.pop(mut p: Pen) -> Option<f64> {
+    p.stack.try_pop()
+}
+
+fn Pen.push(mut p: Pen, x: f64) -> Option<()> {
+    if p.stack.len() >= MAX_STACK { return .None }
+    p.stack.push(x)
+    .Some(())
+}
+
+/// A number from a program that names something, such as a subroutine.
+fn whole(x: f64) -> Option<u64> { if x >= 0.0 && x <= 4294967295.0 { .Some(x.to_u64()) } else { .None } }
+
+/// Drops the width when the first operator has one more number than it needs.
+fn Pen.drop_width(mut p: Pen, extra: bool) {
+    if !p.width_seen && extra && !p.stack.is_empty() { p.stack = p.stack[1..].to_vec() }
+    p.width_seen = true
+}
+
+fn Pen.count_hints(mut p: Pen) {
+    p.drop_width(p.stack.len() % 2 == 1)
+    p.hints += p.stack.len() / 2
+    p.stack.clear()
+}
+
+/// Runs a program, and says whether the glyph is done. `accents` allows a glyph that is made of two others.
+fn Pen.run(mut p: Pen, d: [u8], c: Cff, private: CffPrivate, look: Look, span: Span, depth: u64, accents: bool) -> Option<bool> {
+    if depth > MAX_CALLS { return .None }
+    let at = span.at
+    let end = span.end()
+    while at < end {
+        p.steps += 1
+        if p.steps > MAX_STEPS { return .None }
+        let b = be8(d, at)?
+        at += 1
+        if b >= 32 || b == 28 {
+            p.push(read_program_number(d, b, mut at)?)?
+            continue
+        }
+        match b {
+            1 | 3 | 18 | 23 => p.count_hints()
+            19 | 20 => {
+                p.count_hints()
+                at += (p.hints + 7) / 8
+            }
+            21 => {
+                p.drop_width(p.stack.len() > 2)
+                let y = p.pop()?
+                let x = p.pop()?
+                p.move_by(x, y)
+                p.stack.clear()
+            }
+            22 | 4 => {
+                p.drop_width(p.stack.len() > 1)
+                let by = p.pop()?
+                if b == 22 { p.move_by(by, 0.0) } else { p.move_by(0.0, by) }
+                p.stack.clear()
+            }
+            10 | 29 => {
+                let subrs = if b == 10 { private.subrs } else { c.globals }
+                let bias: f64 = if subrs.count < 1240 { 107.0 } else if subrs.count < 33900 { 1131.0 } else { 32768.0 }
+                let nth = whole(p.pop()? + bias)?
+                if p.run(d, c, private, look, subrs.get(d, nth)?, depth + 1, accents)? { return .Some(true) }
+            }
+            11 => return .Some(false)
+            14 => {
+                if !c.two { p.drop_width(p.stack.len() == 1 || p.stack.len() == 5) }
+                if accents && p.stack.len() >= 4 { p.draw_accent(d, c, private, look, depth)? }
+                p.finish()
+                return .Some(true)
+            }
+            15 => {
+                p.set = whole(p.pop()?)?
+                p.stack.clear()
+            }
+            16 => p.blend(d, c, look)?
+            12 => {
+                let op = be8(d, at)?
+                at += 1
+                p.escape(op)?
+            }
+            _ => p.draw(b)
+        }
+    }
+    .Some(false)
+}
+
+fn read_program_number(d: [u8], b: u64, mut at: u64) -> Option<f64> {
+    if b == 28 { at += 2; return .Some(sbe16(d, at - 2)?.to_f64()) }
+    if b <= 246 { return .Some(b.to_f64() - 139.0) }
+    if b <= 250 { at += 1; return .Some(((b - 247) * 256 + be8(d, at - 1)? + 108).to_f64()) }
+    if b <= 254 { at += 1; return .Some(-(((b - 251) * 256 + be8(d, at - 1)? + 108).to_f64())) }
+    at += 4
+    be16dot16(d, at - 4)
+}
+
+/// A glyph that is a letter with an accent, given by their characters in the oldest encoding.
+fn Pen.draw_accent(mut p: Pen, d: [u8], c: Cff, private: CffPrivate, look: Look, depth: u64) -> Option<()> {
+    let accent = c.standard_glyph(d, whole(p.pop()?)?)?
+    let base = c.standard_glyph(d, whole(p.pop()?)?)?
+    let y = p.pop()?
+    let x = p.pop()?
+    let (old_x, old_y) = (p.x, p.y)
+    for (glyph, at_x, at_y) in [(accent, x, y), (base, old_x, old_y)] {
+        p.finish()
+        p.stack.clear()
+        p.hints = 0
+        p.width_seen = false
+        p.x = at_x
+        p.y = at_y
+        p.run(d, c, private, look, c.chars.get(d, glyph)?, depth + 1, false)?
+    }
+    .Some(())
+}
+
+/// The lines and curves. Every operator takes as many numbers as there are.
+fn Pen.draw(mut p: Pen, op: u64) {
+    let s = std.mem.take(mut p.stack)
+    let n = s.len()
+    let i: u64 = 0
+    match op {
+        5 => while i + 2 <= n { p.line_by(s[i], s[i + 1]); i += 2 }
+        6 | 7 => {
+            let across = op == 6
+            while i < n {
+                if across { p.line_by(s[i], 0.0) } else { p.line_by(0.0, s[i]) }
+                across = !across
+                i += 1
+            }
+        }
+        8 | 24 => {
+            while i + 6 <= n {
+                p.curve_by(s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5])
+                i += 6
+            }
+            if op == 24 && i + 2 <= n { p.line_by(s[i], s[i + 1]) }
+        }
+        25 => {
+            while i + 8 <= n { p.line_by(s[i], s[i + 1]); i += 2 }
+            if i + 6 <= n { p.curve_by(s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5]) }
+        }
+        26 | 27 => {
+            // Two numbers too many are left out at the front.
+            if n % 4 >= 2 { i = 2 }
+            let side: f64 = 0.0
+            if n % 2 == 1 { side = s[i]; i += 1 }
+            while i + 4 <= n {
+                if op == 26 {
+                    p.curve_by(side, s[i], s[i + 1], s[i + 2], 0.0, s[i + 3])
+                } else {
+                    p.curve_by(s[i], side, s[i + 1], s[i + 2], s[i + 3], 0.0)
+                }
+                side = 0.0
+                i += 4
+            }
+        }
+        30 | 31 => {
+            if n % 4 >= 2 { i = 2 }
+            let across = op == 31
+            while i + 4 <= n {
+                let last = if n - i == 5 { s[i + 4] } else { 0.0 }
+                if across {
+                    p.curve_by(s[i], 0.0, s[i + 1], s[i + 2], last, s[i + 3])
+                } else {
+                    p.curve_by(0.0, s[i], s[i + 1], s[i + 2], s[i + 3], last)
+                }
+                across = !across
+                i += 4
+            }
+        }
+        _ => {}
+    }
+    s.clear()
+    // The room for the numbers is used again.
+    p.stack = s
+}
+
+fn Pen.escape(mut p: Pen, op: u64) -> Option<()> {
+    if op >= 34 && op <= 37 {
+        let s = std.mem.take(mut p.stack)
+        match op {
+            34 => {
+                if s.len() < 7 { return .None }
+                p.curve_by(s[0], 0.0, s[1], s[2], s[3], 0.0)
+                p.curve_by(s[4], 0.0, s[5], -s[2], s[6], 0.0)
+            }
+            35 => {
+                if s.len() < 12 { return .None }
+                p.curve_by(s[0], s[1], s[2], s[3], s[4], s[5])
+                p.curve_by(s[6], s[7], s[8], s[9], s[10], s[11])
+            }
+            36 => {
+                if s.len() < 9 { return .None }
+                p.curve_by(s[0], s[1], s[2], s[3], s[4], 0.0)
+                p.curve_by(s[5], 0.0, s[6], s[7], s[8], -(s[1] + s[3] + s[7]))
+            }
+            _ => {
+                if s.len() < 11 { return .None }
+                let x = s[0] + s[2] + s[4] + s[6] + s[8]
+                let y = s[1] + s[3] + s[5] + s[7] + s[9]
+                p.curve_by(s[0], s[1], s[2], s[3], s[4], s[5])
+                if x.abs() > y.abs() {
+                    p.curve_by(s[6], s[7], s[8], s[9], s[10], -y)
+                } else {
+                    p.curve_by(s[6], s[7], s[8], s[9], -x, s[10])
+                }
+            }
+        }
+        return .Some(())
+    }
+    match op {
+        3 | 4 | 10 | 11 | 12 | 15 | 24 => {
+            let b = p.pop()?
+            let a = p.pop()?
+            p.push(match op {
+                3 => truth(a != 0.0 && b != 0.0)
+                4 => truth(a != 0.0 || b != 0.0)
+                10 => a + b
+                11 => a - b
+                12 => if b == 0.0 { 0.0 } else { a / b }
+                15 => truth(a == b)
+                _ => a * b
+            })?
+        }
+        5 | 9 | 14 | 26 => {
+            let a = p.pop()?
+            p.push(match op {
+                5 => truth(a == 0.0)
+                9 => a.abs()
+                14 => -a
+                _ => a.max(0.0).sqrt()
+            })?
+        }
+        18 => { p.pop()? }
+        20 => {
+            let to = whole(p.pop()?)?
+            let value = p.pop()?
+            if to >= 32 { return .None }
+            p.memory[to] = value
+        }
+        21 => {
+            let from = whole(p.pop()?)?
+            if from >= 32 { return .None }
+            p.push(p.memory[from])?
+        }
+        22 => {
+            let (d, c, b, a) = (p.pop()?, p.pop()?, p.pop()?, p.pop()?)
+            p.push(if c <= d { a } else { b })?
+        }
+        // Any number would do for a random one. This way a page always looks the same.
+        23 => p.push(1.0)?
+        27 => {
+            let a = p.pop()?
+            p.push(a)?
+            p.push(a)?
+        }
+        28 => {
+            let b = p.pop()?
+            let a = p.pop()?
+            p.push(b)?
+            p.push(a)?
+        }
+        29 => {
+            let back = whole(p.pop()?.max(0.0))?
+            if back >= p.stack.len() { return .None }
+            p.push(p.stack[p.stack.len() - 1 - back])?
+        }
+        30 => {
+            let by = p.pop()?
+            let count = whole(p.pop()?)?
+            if count > p.stack.len() || !(by.abs() <= 1000000.0) { return .None }
+            if count > 0 {
+                let from = p.stack.len() - count
+                let old = p.stack[from..].to_vec()
+                let turn = by.floor().to_i64() % count.to_i64()
+                let shift = if turn < 0 { (turn + count.to_i64()).to_u64() } else { turn.to_u64() }
+                for i in 0..count { p.stack[from + (i + shift) % count] = old[i] }
+            }
+        }
+        _ => p.stack.clear()
+    }
+    .Some(())
+}
+
+fn truth(yes: bool) -> f64 { if yes { 1.0 } else { 0.0 } }
+
+/// Adds what the place on the axes of a variable font changes to the last numbers.
+fn Pen.blend(mut p: Pen, d: [u8], c: Cff, look: Look) -> Option<()> {
+    let .Some(store) = c.store else { return .None }
+    let set = store.set(d, p.set)?
+    let count = whole(p.pop()?)?
+    let need = count * (set.regions + 1)
+    if need > p.stack.len() { return .None }
+    let from = p.stack.len() - need
+    if !look.outline_scalars.is_empty() {
+        for r in 0..set.regions {
+            let nth = be16(d, set.at + 6 + r * 2)?
+            if nth >= look.outline_scalars.len() { return .None }
+            let scalar = look.outline_scalars[nth]
+            if scalar == 0.0 { continue }
+            for i in 0..count { p.stack[from + i] += p.stack[from + count + i * set.regions + r] * scalar }
+        }
+    }
+    p.stack.truncate(from + count)
+    .Some(())
+}

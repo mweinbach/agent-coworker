@@ -5,7 +5,7 @@ fn check_code_pages() {
     let page = code_pages.page_of_charset(204) ?? code_pages.page_of_language(0x419)
     let text = code_pages.decode_page([0xcf, 0xf0], page)
     let _ = code_pages.decode(code_pages.encode_lossy(text, .Gb18030), .Utf16Le)
-    let _ = code_pages.encode(text, .Big5) catch { _ => [] }
+    let _ = code_pages.encode(text, .Big5) catch { code_pages.Lost { .. } => [] }
     let _ = code_pages.utf16_units([0xff, 0xfe])
     let _ = code_pages.to_windows(code_pages.from_windows(0x80))
     let _ = code_pages.language_name(0x409)

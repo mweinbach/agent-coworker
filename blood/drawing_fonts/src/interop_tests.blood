@@ -1,0 +1,245 @@
+/// Rust wrote the cases, see `crates/cowork-office/src/blood_interop/fonts.rs`.
+namespace drawing_fonts
+
+/// An outline as text, with every number in half units, as those are what whole points give.
+priv fn outline_text(p: drawing.Path) -> str {
+    let out = std.bytes.Bytes.new()
+    for s in p.segments {
+        match s {
+            .Move(a) => add_points(mut out, "M", [a])
+            .Line(a) => add_points(mut out, "L", [a])
+            .Quad(a, b) => add_points(mut out, "Q", [a, b])
+            .Cubic(a, b, c) => add_points(mut out, "C", [a, b, c])
+            .Close => out.push_str("Z")
+        }
+    }
+    out.to_str() ?? "?"
+}
+
+priv fn add_points(mut out: std.bytes.Bytes, step: str, points: [drawing.Point]) {
+    out.push_str(step)
+    for p in points {
+        for n in [p.x, p.y] {
+            out.push_i64((n * 2.0).round().to_i64())
+            out.push_str(" ")
+        }
+    }
+}
+
+/// FNV-1a.
+@overflow(wrap)
+priv fn hash(text: str) -> u32 {
+    let h: u32 = 0x811c9dc5
+    for i in 0..text.len() { h = (h ^ text.byte(i).to_u32()) * 0x01000193 }
+    h
+}
+
+/// Every character with its glyph, in one line for each run of characters.
+priv fn characters(f: Font) -> Vec<str> {
+    let runs: Vec<str> = []
+    let run = std.bytes.Bytes.new()
+    let last: u32 = 0xffffffff
+    for c in 0u32..0x110000 {
+        if c >= 0xd800 && c < 0xe000 { continue }
+        let .Some(glyph) = f.glyph_of(c) else { continue }
+        if run.is_empty() || c != last + 1 {
+            if !run.is_empty() { runs.push(run.to_str() ?? "?") }
+            run.clear()
+            run.push_u64(c.to_u64())
+        }
+        run.push_str(" ")
+        run.push_u64(glyph.to_u64())
+        last = c
+    }
+    if !run.is_empty() { runs.push(run.to_str() ?? "?") }
+    runs
+}
+
+priv fn is_near(a: f64, b: f64) -> bool { (a - b).abs() < 0.001 }
+
+test "every glyph and character of the fonts of the program is as in Rust" {
+    provide { std.sys.Host } {
+        for (nth, name) in [(0u64, "regular"), (1u64, "bold"), (2u64, "italic"), (3u64, "bold-italic")] {
+            let c = office_fixtures.json("interop/fonts/$name.json")?
+            let .Some(f) = open_bundled(nth) else {
+                assert false
+                continue
+            }
+            assert f.units_per_em == (c.get("unitsPerEm")?.as_u64() ?? 0)
+            assert f.glyphs == (c.get("glyphs")?.as_u64() ?? 0)
+            let advances = c.get("advances")?
+            let outlines = c.get("outlines")?
+            assert advances.len() == f.glyphs + 2
+            let look = Look {}
+            let wrong: Vec<u64> = []
+            for g in 0..advances.len() {
+                let glyph = g.to_u32()
+                let made = f.outline(look, glyph)
+                let wanted = outlines.at(g)?.as_u64()
+                let same = if made is .Some(p) { wanted == Option.Some(hash(outline_text(p)).to_u64()) } else { wanted.is_none() }
+                if !same || !is_near(f.advance(look, glyph), advances.at(g)?.as_f64() ?? -1.0) { wrong.push(g) }
+            }
+            assert wrong == []
+            let sample = f.outline(look, f.glyph_of(0xe4) ?? 0) ?? drawing.Path {}
+            assert outline_text(sample) == (c.get("sample")?.as_str() ?? "?")
+            let runs = c.get("characters")?
+            let made = characters(f)
+            assert made.len() == runs.len()
+            for i in 0..made.len() { assert Option.Some(made[i].clone()) == runs.at(i)?.as_str() }
+        }
+    }
+}
+
+test "without installed fonts the same faces are used as in Rust" {
+    provide { std.sys.Host, FontFiles.Nothing } {
+        let book = FontBook.bundled_only()
+        let all = office_fixtures.json("interop/fonts/faces.json")?
+        assert all.len() == 28
+        for i in 0..all.len() {
+            let c = all.at(i)?
+            let id = book.face(c.get("asked")?.as_str() ?? "?", Emphasis { bold: c.get("bold")?.as_bool() ?? false, italic: c.get("italic")?.as_bool() ?? false })
+            let f = book.get(id)
+            assert Option.Some(f.family.clone()) == c.get("family")?.as_str()
+            assert is_near(f.x_scale, c.get("xScale")?.as_f64() ?? -1.0)
+            assert Option.Some(f.fake_bold) == c.get("fakeBold")?.as_bool()
+            assert Option.Some(f.fake_italic) == c.get("fakeItalic")?.as_bool()
+            assert book.units_per_em(id) == (c.get("unitsPerEm")?.as_f64() ?? -1.0)
+            let lines = c.get("lines")?
+            assert is_near(f.lines.ascent, lines.at(0)?.as_f64() ?? -1.0)
+            assert is_near(f.lines.descent, lines.at(1)?.as_f64() ?? -1.0)
+            assert is_near(f.lines.line_gap, lines.at(2)?.as_f64() ?? -1.0)
+            assert is_near(book.advance(id, book.glyph_of(id, 'a') ?? 0), c.get("a")?.as_f64() ?? -1.0)
+        }
+    }
+}
+
+test "of some installed fonts the same one is chosen as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/fonts/choices.json")?
+        assert all.len() == 300
+        for i in 0..all.len() {
+            let c = all.at(i)?
+            let fonts = c.get("fonts")?
+            let installed: Vec<Installed> = []
+            for k in 0..fonts.len() {
+                let f = fonts.at(k)?
+                installed.push(Installed {
+                    path: "none.ttf", index: k, families: ["Any"], weight: f.at(0)?.as_u64() ?? 0
+                    style: match f.at(1)?.as_u64() ?? 0 { 0 => .Normal, 1 => .Italic, _ => .Oblique }
+                    width: f.at(2)?.as_u64() ?? 0, characters: Part { at: 0, len: 0 }
+                })
+            }
+            let book = FontBook.new(installed)
+            let made: Vec<Option<u64>> = [book.find("any", PLAIN), book.find("any", BOLD), book.find("any", ITALIC), book.find("any", BOLD_ITALIC)]
+            let picked = c.get("picked")?
+            for k in 0..4 { assert made[k] == picked.at(k)?.as_u64() }
+        }
+    }
+}
+
+priv fn digit(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
+
+priv fn from_hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(text.len() / 2)
+    for i in 0..text.len() / 2 { out.push(digit(text.byte(i * 2)) * 16 + digit(text.byte(i * 2 + 1))) }
+    out
+}
+
+/// Whether two outlines are the same as text, with numbers that are at most `slack` half units apart.
+priv fn is_same_outline(a: str, b: str, slack: i64) -> bool {
+    let (x, y) = (a.split(" "), b.split(" "))
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() {
+        if x[i] == y[i] { continue }
+        let (p, step) = number_in(x[i])
+        let (q, other) = number_in(y[i])
+        if step != other || (p - q).abs() > slack { return false }
+    }
+    true
+}
+
+/// The number at the end of a word, and the letters before it.
+priv fn number_in(word: str) -> (i64, str) {
+    let at: u64 = 0
+    while at < word.len() && word.byte(at) >= 'A' { at += 1 }
+    (std.num.parse_i64(word[at..word.len()]) ?? 0, word[0..at].clone())
+}
+
+/// What is not as in Rust for glyphs of a font.
+priv fn problems(f: Font, look: Look, wanted: std.json.Value) -> str fails { NotFound } {
+    let out = ""
+    let advances = wanted.get("advances")?
+    let outlines = wanted.get("outlines")?
+    for g in 0..advances.len() {
+        let glyph = g.to_u32()
+        let advance = f.advance(look, glyph)
+        if (advance - (advances.at(g)?.as_f64() ?? -1.0)).abs() > 0.01 { out.push("$g is $advance wide, not ${advances.at(g)?.encode()}\n") }
+        let made = if f.outline(look, glyph) is .Some(p) { outline_text(p) } else { "none" }
+        let text = outlines.at(g)?.as_str() ?? "none"
+        // Rust rounds the points of parts that are scaled, and twice in variable fonts.
+        if !is_same_outline(made, text, if look.is_varied() { 2 } else { 1 }) { out.push("$g\n  is  $made\n  not $text\n") }
+    }
+    out
+}
+
+test "small fonts with everything that is rare are read as in Rust" {
+    provide { std.sys.Host, FontFiles.Nothing } {
+        let all = office_fixtures.json("interop/fonts/small.json")?
+        assert all.len() == 19
+        let wrong: u64 = 0
+        for i in 0..all.len() {
+            let c = all.at(i)?
+            let name = c.get("name")?.as_str() ?? "?"
+            let .Some(f) = Font.open(from_hex(c.get("font")?.as_str() ?? ""), 0) else {
+                assert name == "opened"
+                continue
+            }
+            let out = problems(f, Look {}, c.get("plain")?)?
+            for weight in [100u64, 250, 650, 700, 900] {
+                if c.get_view("weight $weight").is_some() {
+                    let found = problems(f, f.look([(WGHT, weight.to_f64())]), c.get("weight $weight")?)?
+                    if !found.is_empty() { out.push("at $weight: $found") }
+                }
+            }
+            let made = std.text.join(characters(f), "|")
+            let runs = c.get("characters")?
+            let wanted: Vec<str> = []
+            for k in 0..runs.len() { wanted.push(runs.at(k)?.as_str() ?? "?") }
+            if made != std.text.join(wanted, "|") { out.push("characters $made, not ${runs.encode()}\n") }
+            let variants = c.get("variants")?
+            for k in 0..variants.len() {
+                let v = variants.at(k)?
+                let char = (v.at(0)?.as_u64() ?? 0).to_u32()
+                let found = f.variant_of(char, (v.at(1)?.as_u64() ?? 0).to_u32())
+                // Rust gives the plain glyph when the font says that it's the right one.
+                let glyph = v.at(2)?.as_u64()
+                let ours = if found is .Some(g) { Option.Some(g.to_u64()) } else { Option<u64>.None }
+                let plain = if f.glyph_of(char) is .Some(g) { Option.Some(g.to_u64()) } else { Option<u64>.None }
+                if ours != glyph && !(ours.is_none() && glyph == plain) { out.push("variant ${v.encode()} is ${ours ?? 0}\n") }
+            }
+            let pictures = c.get("pictures")?
+            let em = f.units_per_em.to_f64()
+            for k in 0..pictures.len() {
+                // Rust doesn't find the last glyph of such a list, whose count leaves out the entry that ends it.
+                if name == "listed pictures 4" && k == 5 { continue }
+                let ours = "null"
+                if f.picture(k.to_u32()) is .Some(p) {
+                    let r = p.place
+                    let (kind, len) = match p.data {
+                        .Png(bytes) => ("png", bytes.len())
+                        .Pixels(x) => ("pixels", x.rgba.len() / 4)
+                    }
+                    let numbers: Vec<std.json.Value> = []
+                    for n in [r.x * em, 0.0 - r.y * em, r.w * em, r.h * em] { numbers.push(std.json.Value.from_i64(n.round().to_i64())) }
+                    ours = "[${numbers[0].encode()}.0,${numbers[1].encode()}.0,${numbers[2].encode()}.0,${numbers[3].encode()}.0,\"$kind\",$len]"
+                }
+                if ours != pictures.at(k)?.encode() { out.push("picture $k is $ours, not ${pictures.at(k)?.encode()}\n") }
+            }
+            if !out.is_empty() {
+                wrong += 1
+                std.sys.Stdio.eprintln("$name:\n$out")
+            }
+        }
+        assert wrong == 0
+    }
+}

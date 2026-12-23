@@ -1,0 +1,450 @@
+[
+  {
+    "a": 1149.0,
+    "asked": "Noto Sans",
+    "bold": false,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": false,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1237.0,
+    "asked": "Noto Sans",
+    "bold": true,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": false,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1163.0,
+    "asked": "Noto Sans",
+    "bold": false,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": true,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1217.0,
+    "asked": "Noto Sans",
+    "bold": true,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": true,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1149.0,
+    "asked": " noto sans ",
+    "bold": false,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": false,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1237.0,
+    "asked": " noto sans ",
+    "bold": true,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": false,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1163.0,
+    "asked": " noto sans ",
+    "bold": false,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": true,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1217.0,
+    "asked": " noto sans ",
+    "bold": true,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": true,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1149.0,
+    "asked": "Calibri",
+    "bold": false,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": false,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1237.0,
+    "asked": "Calibri",
+    "bold": true,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": false,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1163.0,
+    "asked": "Calibri",
+    "bold": false,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": true,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1217.0,
+    "asked": "Calibri",
+    "bold": true,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": true,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1149.0,
+    "asked": "Aptos Narrow",
+    "bold": false,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": false,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1237.0,
+    "asked": "Aptos Narrow",
+    "bold": true,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": false,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1163.0,
+    "asked": "Aptos Narrow",
+    "bold": false,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": true,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1217.0,
+    "asked": "Aptos Narrow",
+    "bold": true,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": true,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1149.0,
+    "asked": "Times New Roman",
+    "bold": false,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": false,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1237.0,
+    "asked": "Times New Roman",
+    "bold": true,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": false,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1163.0,
+    "asked": "Times New Roman",
+    "bold": false,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": true,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1217.0,
+    "asked": "Times New Roman",
+    "bold": true,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": true,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1149.0,
+    "asked": "Whatever Mono",
+    "bold": false,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": false,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1237.0,
+    "asked": "Whatever Mono",
+    "bold": true,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": false,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1163.0,
+    "asked": "Whatever Mono",
+    "bold": false,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": true,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1217.0,
+    "asked": "Whatever Mono",
+    "bold": true,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": true,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1149.0,
+    "asked": "",
+    "bold": false,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": false,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1237.0,
+    "asked": "",
+    "bold": true,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": false,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1163.0,
+    "asked": "",
+    "bold": false,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": true,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  },
+  {
+    "a": 1217.0,
+    "asked": "",
+    "bold": true,
+    "fakeBold": false,
+    "fakeItalic": false,
+    "family": "Noto Sans",
+    "italic": true,
+    "lines": [
+      1.06884765625,
+      0.29296875,
+      0.0
+    ],
+    "unitsPerEm": 2048.0,
+    "xScale": 1.0
+  }
+]

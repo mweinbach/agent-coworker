@@ -1,0 +1,53 @@
+namespace drawing_fonts
+
+/// A table of a font: its name, such as `glyf`, as a number, the sum of its bytes that the font gives, and where it is.
+@derive(Copy, Eq, Show)
+struct Table { tag: u64, sum: u64, span: Span }
+
+const TRUETYPE: u64 = 0x00010000
+const TRUE_TAG: u64 = 0x74727565
+const OTTO_TAG: u64 = 0x4f54544f
+const TTCF_TAG: u64 = 0x74746366
+
+/// The number of a tag of four letters.
+pub fn tag_of(name: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..4 { n = (n << 8) | (if i < name.len() { name.byte(i).to_u64() } else { 0x20 }) }
+    n
+}
+
+/// How many fonts a file has, or none when it's no font. `d` is its start.
+fn count_fonts(d: [u8]) -> Option<u64> {
+    let magic = be32(d, 0)?
+    if magic == TTCF_TAG { return be32(d, 8) }
+    if is_font_magic(magic) { .Some(1) } else { .None }
+}
+
+fn is_font_magic(magic: u64) -> bool { magic == TRUETYPE || magic == TRUE_TAG || magic == OTTO_TAG }
+
+/// Where the list of the tables of a font starts. `d` is the start of the file.
+fn font_start(d: [u8], index: u64) -> Option<u64> {
+    if be32(d, 0)? != TTCF_TAG { return if index == 0 { .Some(0) } else { .None } }
+    if index >= be32(d, 8)? { return .None }
+    be32(d, 12 + index * 4)
+}
+
+/// The list of the tables of a font that starts at `at`. `size` is the size of the whole file, of which `d` is the start.
+/// Tables that aren't fully inside are left out.
+fn read_tables(d: [u8], at: u64, size: u64) -> Option<Vec<Table>> {
+    if !is_font_magic(be32(d, at)?) { return .None }
+    let count = be16(d, at + 4)?
+    if !holds(d, at + 12, count * 16) { return .None }
+    let all: Vec<Table> = Vec.with_capacity<Table>(count)
+    for i in 0..count {
+        let r = at + 12 + i * 16
+        let span = Span { at: be32(d, r + 8)?, len: be32(d, r + 12)? }
+        if span.end() <= size { all.push(Table { tag: be32(d, r)?, sum: be32(d, r + 4)?, span }) }
+    }
+    .Some(all)
+}
+
+fn table_of(all: [Table], tag: u64) -> Option<Span> {
+    for t in all { if t.tag == tag { return .Some(t.span) } }
+    .None
+}

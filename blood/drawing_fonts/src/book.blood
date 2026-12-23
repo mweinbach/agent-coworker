@@ -1,0 +1,313 @@
+namespace drawing_fonts
+
+/// A font as it's used for a family that was asked for, with what makes it stand in for that.
+pub struct Face {
+    /// The family that was found, which may be another one than was asked for.
+    pub family: str
+    /// How much to stretch glyphs and advances sideways.
+    pub x_scale: f64
+    /// Whether to make strokes thicker, as there's no bold font.
+    pub fake_bold: bool
+    /// Whether to slant glyphs, as there's no italic font.
+    pub fake_italic: bool
+    pub lines: LineMetrics
+    /// The place on the axes of a variable font. When [[Look.is_varied]], the bytes of the font alone draw other glyphs than
+    /// [[FontBook.outline]].
+    pub look: Look
+    /// The values of the axes for `look`, by their tags, such as 700 for `wght`.
+    pub axis_values: Vec<(u64, f64)>
+    priv font: u64
+}
+
+/// How text stands out from the text around it.
+@derive(Copy, Eq, Show)
+pub struct Emphasis { pub bold: bool = false, pub italic: bool = false }
+
+pub const PLAIN: Emphasis = Emphasis {}
+pub const BOLD: Emphasis = Emphasis { bold: true }
+pub const ITALIC: Emphasis = Emphasis { italic: true }
+pub const BOLD_ITALIC: Emphasis = Emphasis { bold: true, italic: true }
+
+/// A number for each of the four, from 0 to 3.
+fn Emphasis.nth(e: Emphasis) -> u64 { (if e.bold { 1 } else { 0 }) + (if e.italic { 2 } else { 0 }) }
+
+@derive(Copy)
+enum Loaded { NotYet, Broken, At(u64) }
+
+/// The characters of a font whose file isn't loaded.
+struct Characters { table: Vec<u8>, map: Charmap }
+
+/// The fonts that are installed and those of the program, and which one to use for what. It loads a file when a font of it is
+/// needed for the first time.
+pub struct FontBook {
+    /// The four of the program are at the end.
+    priv installed: Vec<Installed>
+    priv by_family: std.BTreeMap<str, Vec<u64>>
+    priv loaded: Vec<Loaded>
+    priv fonts: Vec<Font>
+    priv characters: std.BTreeMap<u64, Characters>
+    priv faces: Vec<Face>
+    /// Faces by the font and how it's used, so that no two are the same.
+    priv made: std.BTreeMap<u64, drawing.FaceId>
+    priv by_name: std.BTreeMap<str, drawing.FaceId>
+    priv by_character: std.BTreeMap<u64, Option<drawing.FaceId>>
+    priv places: std.BTreeMap<u64, Option<drawing.Rect>>
+}
+
+const BUNDLED_FAMILY: str = "Noto Sans"
+const BUNDLED: u64 = 4
+
+/// A book with these fonts, such as those of `system_fonts`, and with Noto Sans.
+pub fn FontBook.new(move installed: Vec<Installed>) -> FontBook {
+    for (bold, style) in [(false, Style.Normal), (true, Style.Normal), (false, Style.Italic), (true, Style.Italic)] {
+        installed.push(Installed {
+            path: "", index: 0, families: [BUNDLED_FAMILY], weight: if bold { 700 } else { 400 }, style, width: 5
+            characters: Part { at: 0, len: 0 }
+        })
+    }
+    let by_family = std.BTreeMap.new<str, Vec<u64>>()
+    for i in 0..installed.len() {
+        for f in installed[i].families {
+            let key = std.text.lower(f)
+            let all = by_family.get_cloned(key) ?? []
+            if !all.contains(i) { all.push(i) }
+            by_family.insert(key, all)
+        }
+    }
+    let count = installed.len()
+    let book = FontBook {
+        installed, by_family, loaded: Vec.filled<Loaded>(count, .NotYet), fonts: [], characters: std.BTreeMap.new<u64, Characters>()
+        faces: [], made: std.BTreeMap.new<u64, drawing.FaceId>(), by_name: std.BTreeMap.new<str, drawing.FaceId>()
+        by_character: std.BTreeMap.new<u64, Option<drawing.FaceId>>(), places: std.BTreeMap.new<u64, Option<drawing.Rect>>()
+    }
+    // The last resort is always there as the first face.
+    provide { FontFiles.Nothing } { book.use_font(count - BUNDLED, PLAIN, 1.0) }
+    book
+}
+
+/// Only the fonts of the program, so that pictures of pages are the same on every computer.
+pub fn FontBook.bundled_only() -> FontBook { FontBook.new([]) }
+
+/// Whether this family is installed. When it isn't, another one stands in for it.
+pub fn FontBook.has_family(b: FontBook, family: str) -> bool { b.by_family.contains(std.text.lower(family.trim())) }
+
+/// The best installed font of a family for normal or bold, and upright or italic, by the rules of CSS.
+fn FontBook.find(b: FontBook, family: str, emphasis: Emphasis) -> Option<u64> {
+    let all = b.by_family.get_view(std.text.lower(family))?
+    let want: u64 = if emphasis.bold { 700 } else { 400 }
+    let best: Option<u64> = .None
+    let best_rank: (u64, u64, u64) = (0, 0, 0)
+    for i in all.view_of() {
+        let f = b.installed[i]
+        let rank = (width_rank(f.width), style_rank(f.style, emphasis.italic), weight_rank(f.weight_near(want), want))
+        if best.is_none() || is_less(rank, best_rank) {
+            best = .Some(i)
+            best_rank = rank
+        }
+    }
+    best
+}
+
+/// The weight that the font can have that is closest to `want`.
+fn Installed.weight_near(f: Installed, want: u64) -> u64 {
+    match f.weights {
+        .Some((from, to)) if from <= want && want <= to => want
+        _ => f.weight
+    }
+}
+
+fn is_less(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
+    let (a1, a2, a3) = a
+    let (b1, b2, b3) = b
+    a1 < b1 || (a1 == b1 && (a2 < b2 || (a2 == b2 && a3 < b3)))
+}
+
+/// Normal is best, then narrower ones, and then wider ones, each with the closest first.
+fn width_rank(width: u64) -> u64 { if width <= 5 { 5 - width } else { width } }
+
+fn style_rank(style: Style, italic: bool) -> u64 {
+    match style {
+        .Oblique => 1
+        .Italic => if italic { 0 } else { 2 }
+        .Normal => if italic { 2 } else { 0 }
+    }
+}
+
+/// For normal text 400, 500, and then the closest lighter one before heavier ones. For bold the closest heavier one before
+/// lighter ones.
+fn weight_rank(weight: u64, want: u64) -> u64 {
+    if weight == want { return 0 }
+    if want < 450 && weight == 500 { return 1 }
+    if want <= 500 { return if weight < want { 2 + want - weight } else { 100000 + weight } }
+    if weight > want { 2 + weight - want } else { 100000 + want - weight }
+}
+
+/// The face for a family. There always is one, as the fonts of the program are the last resort.
+pub fn FontBook.face(mut b: FontBook, family: str, emphasis: Emphasis) -> drawing.FaceId needs { FontFiles } {
+    let name = std.text.lower(family.trim())
+    let key = "${emphasis.nth()}$name"
+    if b.by_name.get_cloned(key) is .Some(id) { return id }
+    let id = b.find_face(name, emphasis)
+    b.by_name.insert(key, id)
+    id
+}
+
+fn FontBook.find_face(mut b: FontBook, name: str, emphasis: Emphasis) -> drawing.FaceId needs { FontFiles } {
+    if b.try_family(name, emphasis, 1.0) is .Some(id) { return id }
+    for (other, x_scale) in substitutes(name) {
+        if b.try_family(other, emphasis, x_scale) is .Some(id) { return id }
+    }
+    for other in [generic_family(name), BUNDLED_FAMILY] {
+        if b.try_family(other, emphasis, 1.0) is .Some(id) { return id }
+    }
+    b.bundled(emphasis)
+}
+
+fn FontBook.try_family(mut b: FontBook, family: str, emphasis: Emphasis, x_scale: f64) -> Option<drawing.FaceId> needs { FontFiles } {
+    b.use_font(b.find(family, emphasis)?, emphasis, x_scale)
+}
+
+/// The face of the program, whatever is installed under the same name.
+fn FontBook.bundled(mut b: FontBook, emphasis: Emphasis) -> drawing.FaceId needs { FontFiles } {
+    let nth = b.installed.len() - BUNDLED + emphasis.nth()
+    b.use_font(nth, emphasis, 1.0) ?? drawing.FaceId { at: 0 }
+}
+
+/// The place of an installed font in `fonts`, after it was loaded. None when its file can't be read.
+fn FontBook.load(mut b: FontBook, nth: u64) -> Option<u64> needs { FontFiles } {
+    match b.loaded[nth] {
+        .At(at) => return .Some(at)
+        .Broken => return .None
+        .NotYet => {}
+    }
+    let first_bundled = b.installed.len() - BUNDLED
+    let font = if nth >= first_bundled {
+        open_bundled(nth - first_bundled)
+    } else {
+        load_font(b.installed[nth].path, b.installed[nth].index)
+    }
+    let .Some(f) = font else {
+        b.loaded[nth] = .Broken
+        return .None
+    }
+    let at = b.fonts.len()
+    b.fonts.push(f)
+    b.loaded[nth] = .At(at)
+    .Some(at)
+}
+
+fn FontBook.use_font(mut b: FontBook, nth: u64, emphasis: Emphasis, x_scale: f64) -> Option<drawing.FaceId> needs { FontFiles } {
+    let key = ((nth * 4096 + (x_scale * 100.0).round().to_u64()) << 2) | emphasis.nth()
+    if b.made.get_cloned(key) is .Some(id) { return .Some(id) }
+    let font = b.load(nth)?
+    let info = b.installed[nth]
+    let near = info.weight_near(if emphasis.bold { 700 } else { 400 })
+    // A variable font can be as bold as we want, which looks better than thicker strokes.
+    let axis_values: Vec<(u64, f64)> = []
+    if emphasis.bold && near != info.weight { axis_values.push((WGHT, near.to_f64())) }
+    let f = b.fonts[font]
+    let look = f.look(axis_values)
+    let lines = f.line_metrics(look)
+    let id = drawing.FaceId { at: b.faces.len() }
+    b.faces.push(Face {
+        family: info.families[0].clone(), x_scale, fake_bold: emphasis.bold && near < 600, fake_italic: emphasis.italic && info.style == .Normal
+        lines, look, axis_values, font
+    })
+    b.made.insert(key, id)
+    .Some(id)
+}
+
+/// A face that has a character that the face of the text lacks. None when no font has it.
+pub fn FontBook.fallback(mut b: FontBook, char: u32, emphasis: Emphasis) -> Option<drawing.FaceId> needs { FontFiles } {
+    let key = (char.to_u64() << 2) | emphasis.nth()
+    if b.by_character.get_cloned(key) is .Some(known) { return known }
+    let found = b.find_fallback(char, emphasis)
+    b.by_character.insert(key, found)
+    found
+}
+
+fn FontBook.find_fallback(mut b: FontBook, char: u32, emphasis: Emphasis) -> Option<drawing.FaceId> needs { FontFiles } {
+    for family in FALLBACKS {
+        let .Some(nth) = b.find(family, emphasis) else { continue }
+        if b.has_character(nth, char) && b.use_font(nth, emphasis, 1.0) is .Some(id) { return .Some(id) }
+    }
+    if char < 32 || (char >= 127 && char < 160) { return .None }
+    for nth in 0..b.installed.len() {
+        if b.has_character(nth, char) && b.use_font(nth, emphasis, 1.0) is .Some(id) { return .Some(id) }
+    }
+    .None
+}
+
+/// Whether an installed font has a character. This reads only the table of its characters, as asking all fonts would
+/// otherwise load every file.
+fn FontBook.has_character(mut b: FontBook, nth: u64, char: u32) -> bool needs { FontFiles } {
+    match b.loaded[nth] {
+        .At(at) => return b.fonts[at].glyph_of(char).is_some()
+        .Broken => return false
+        .NotYet => {}
+    }
+    if nth >= b.installed.len() - BUNDLED { return b.load(nth) is .Some(at) && b.fonts[at].glyph_of(char).is_some() }
+    // The fonts of one file often share the table. It's kept for the first of them.
+    let first = nth
+    while first > 0 && b.installed[first - 1].path == b.installed[nth].path && b.installed[first - 1].characters == b.installed[nth].characters {
+        first -= 1
+    }
+    if !b.characters.contains(first) {
+        let part = b.installed[nth].characters
+        let table = read_exactly(b.installed[nth].path, Span { at: part.at, len: part.len }) ?? []
+        let map = read_charmap(table, Span { at: 0, len: table.len() })
+        b.characters.insert(first, Characters { table, map })
+    }
+    let .Some(c) = b.characters.get_view(first) else { return false }
+    c.map.glyph(c.table, char).is_some()
+}
+
+/// A face of this book.
+pub fn FontBook.get(b: FontBook, id: drawing.FaceId) -> view Face { b.faces[if id.at < b.faces.len() { id.at } else { 0 }] }
+
+/// The font of a face, for its tables and its bytes.
+pub fn FontBook.font(b: FontBook, id: drawing.FaceId) -> view Font { b.fonts[b.get(id).font] }
+
+pub fn FontBook.units_per_em(b: FontBook, id: drawing.FaceId) -> f64 { b.font(id).units_per_em.to_f64() }
+
+/// The glyph of a character, or none when the font lacks it.
+pub fn FontBook.glyph_of(b: FontBook, id: drawing.FaceId, char: u32) -> Option<u32> { b.font(id).glyph_of(char) }
+
+/// How far the next glyph is from this one, in font units, before [[Face.x_scale]].
+pub fn FontBook.advance(b: FontBook, id: drawing.FaceId, glyph: u32) -> f64 { b.font(id).advance(b.get(id).look, glyph) }
+
+/// The outline of a glyph in font units with y up, before [[Face.x_scale]] and anything faked. Empty for a space, and none
+/// for a glyph that the font doesn't have or that is damaged.
+pub fn FontBook.outline(b: FontBook, id: drawing.FaceId, glyph: u32) -> Option<drawing.Path> { b.font(id).outline(b.get(id).look, glyph) }
+
+/// The place of the picture of a glyph, as in [[GlyphPicture]]. None when the glyph isn't a picture.
+pub fn FontBook.picture_place(mut b: FontBook, id: drawing.FaceId, glyph: u32) -> Option<drawing.Rect> needs { FontFiles } {
+    let at = b.get(id).font
+    if !b.fonts[at].has_pictures() { return .None }
+    let key = (at << 32) | glyph.to_u64()
+    if b.places.get_cloned(key) is .Some(known) { return known }
+    let place = b.fonts[at].picture_place(glyph)
+    b.places.insert(key, place)
+    place
+}
+
+/// How far the next glyph is from one that is a picture, as a fraction of the font size. None when the glyph isn't a
+/// picture, and then [[FontBook.advance]] is right.
+pub fn FontBook.picture_advance(mut b: FontBook, id: drawing.FaceId, glyph: u32) -> Option<f64> needs { FontFiles } {
+    .Some(advance_of_picture(b.picture_place(id, glyph)?))
+}
+
+/// The picture of a glyph. None when the glyph isn't a picture.
+pub fn FontBook.picture(mut b: FontBook, id: drawing.FaceId, glyph: u32) -> Option<GlyphPicture> needs { FontFiles } {
+    b.fonts[b.get(id).font].picture(glyph)
+}
+
+/// Opens one of the fonts of the program: regular, bold, italic or both. Their bytes aren't copied.
+fn open_bundled(nth: u64) -> Option<Font> {
+    match nth {
+        0 => Font.open(NOTO_REGULAR.clone(), 0)
+        1 => Font.open(NOTO_BOLD.clone(), 0)
+        2 => Font.open(NOTO_ITALIC.clone(), 0)
+        _ => Font.open(NOTO_BOLD_ITALIC.clone(), 0)
+    }
+}

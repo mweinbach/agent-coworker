@@ -1,0 +1,229 @@
+/// Compares with what Rust says about the fonts of this computer. Those of others can't be in the repository, so this is
+/// skipped unless Rust wrote its answers to a folder first:
+///
+/// ```sh
+/// export COWORK_FONTS_OF_THIS_COMPUTER=/tmp/cowork-fonts-of-this-computer
+/// mkdir -p $COWORK_FONTS_OF_THIS_COMPUTER
+/// cargo test -p cowork-office --lib blood_interop::fonts
+/// cd blood && blood test system_fonts --show-output
+/// ```
+namespace system_fonts
+
+priv fn answers(name: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = "/tmp/cowork-fonts-of-this-computer/$name"
+    if std.sys.Fs.exists(path)? { .Some(std.sys.Fs.read_text(path)?) } else { .None }
+}
+
+priv fn mac() -> Places needs { std.sys.Env } { Places { system: .Mac, home: std.sys.Env.var("HOME") } }
+
+/// The next number of an outline of Rust, which are in half units.
+priv fn next_number(text: str, mut at: u64) -> f64 {
+    let negative = at < text.len() && text.byte(at) == '-'
+    if negative { at += 1 }
+    let v: f64 = 0.0
+    while at < text.len() && text.byte(at) != ' ' {
+        v = v * 10.0 + (text.byte(at) - '0').to_f64()
+        at += 1
+    }
+    at += 1
+    if negative { 0.0 - v / 2.0 } else { v / 2.0 }
+}
+
+/// How far an outline is from the one of Rust. None when the steps differ. Rust rounds the points of variable fonts, so a
+/// line without a length can be there in only one of them.
+priv fn distance(p: drawing.Path, wanted: str) -> Option<f64> {
+    let most: f64 = 0.0
+    let last = drawing.Point.at(0.0, 0.0)
+    let at: u64 = 0
+    for s in p.segments {
+        let (step, points): (u8, Vec<drawing.Point>) = match s {
+            .Move(a) => ('M', [a])
+            .Line(a) => ('L', [a])
+            .Quad(a, b) => ('Q', [a, b])
+            .Cubic(a, b, c) => ('C', [a, b, c])
+            .Close => ('Z', [])
+        }
+        if at >= wanted.len() { return .None }
+        let there = at + 1
+        let worst: f64 = 0.0
+        for q in points {
+            for n in [q.x, q.y] { worst = worst.max((n - next_number(wanted, mut there)).abs()) }
+        }
+        let tiny = step == 'L' && (points[0].x - last.x).abs() <= 0.5 && (points[0].y - last.y).abs() <= 0.5
+        if tiny && (wanted.byte(at) != step || worst > 2.0) { continue }
+        if wanted.byte(at) != step { return .None }
+        if !points.is_empty() { last = points[points.len() - 1] }
+        most = most.max(worst)
+        at = there
+    }
+    if at == wanted.len() { .Some(most) } else { .None }
+}
+
+/// What differs in glyphs of a face, in words.
+priv fn compare(book: drawing_fonts.FontBook, id: drawing.FaceId, sample: std.json.Value, wanted: std.json.Value, slack: f64) -> str fails { NotFound } {
+    let f = book.font(id)
+    let out = ""
+    if Option.Some(f.units_per_em) != wanted.get("unitsPerEm")?.as_u64() { out.push(" unitsPerEm") }
+    if Option.Some(f.glyphs) != wanted.get("glyphs")?.as_u64() { out.push(" glyphs") }
+    let advances = wanted.get("advances")?
+    let outlines = wanted.get("outlines")?
+    for i in 0..sample.len() {
+        let glyph = (sample.at(i)?.as_u64() ?? 0).to_u32()
+        let advance = advances.at(i)?.as_f64() ?? 0.0
+        if (book.advance(id, glyph) - advance).abs() > slack { out.push(" advance of $glyph: ${book.advance(id, glyph)} for $advance;") }
+        let made = book.outline(id, glyph)
+        let text = outlines.at(i)?
+        let apart: Option<f64> = match (made, text.as_str_view()) {
+            (.Some(p), .Some(t)) => distance(p, t)
+            (.None, .None) => .Some(0.0)
+            _ => .None
+        }
+        if apart is .Some(d) {
+            if d > slack { out.push(" outline of $glyph is $d away;") }
+        } else {
+            out.push(" outline of $glyph${if made.is_none() { " (none)" } else if text.is_null() { " (Rust has none)" } else { "" }};")
+        }
+    }
+    out
+}
+
+test "the fonts of this computer are listed and read as in Rust" {
+    provide { std.sys.Host } {
+        let .Some(text) = answers("fonts.jsonl")? else {
+            std.sys.Stdio.eprintln("skipped, as Rust wrote no answers")
+            return
+        }
+        let clock = std.time.Timer.start()
+        let all = list(mac())
+        std.sys.Stdio.eprintln("listed ${all.len()} fonts in ${clock.elapsed_ms()} ms")
+        let by_place = std.BTreeMap.new<str, u64>()
+        for i in 0..all.len() { by_place.insert("${all[i].path}#${all[i].index}", i) }
+        assert by_place.len() == all.len()
+        let count: u64 = 0
+        let wrong: u64 = 0
+        provide { Files } {
+            for line in text.lines() {
+                let c = std.json.Value.parse(line)?
+                count += 1
+                let place = "${c.get("path")?.as_str() ?? "?"}#${c.get("index")?.as_u64() ?? 0}"
+                let problems = ""
+                let .Some(at) = by_place.get_cloned(place) else {
+                    std.sys.Stdio.eprintln("$place: not listed")
+                    wrong += 1
+                    continue
+                }
+                let i = all[at]
+                let names = c.get("families")?
+                // Rust can have a name twice.
+                let distinct: Vec<str> = []
+                for k in 0..names.len() {
+                    let name = names.at(k)?.as_str() ?? "?"
+                    if !distinct.contains(name) { distinct.push(name) }
+                }
+                if i.families != distinct { problems.push(" families ${std.text.join(i.families, "|")} for ${names.encode()}") }
+                if Option.Some(i.weight) != c.get("weight")?.as_u64() { problems.push(" weight ${i.weight}") }
+                if Option.Some(i.width) != c.get("width")?.as_u64() { problems.push(" width ${i.width}") }
+                if Option.Some("${i.style}") != Option.Some("Style.${c.get("style")?.as_str() ?? "?"}") { problems.push(" style ${i.style}") }
+                if c.get_view("font").is_some() {
+                    let book = drawing_fonts.FontBook.new([i.clone()])
+                    let id = book.face(i.families[0], drawing_fonts.PLAIN)
+                    if id.at == 0 {
+                        problems.push(" not opened")
+                    } else {
+                        let sample = c.get("sample")?
+                        problems.push(compare(book, id, sample, c.get("font")?, 1.01)?)
+                        let characters = c.get("characters")?
+                        let codes: [u32; 14] = [0x20, 0x41, 0xe9, 0xf0, 0x3b1, 0x430, 0x5d0, 0x627, 0x915, 0x3042, 0x4e2d, 0xac00, 0x2713, 0x1f600]
+                        for k in 0..14 {
+                            let glyph = (book.glyph_of(id, codes[k]) ?? 0).to_u64()
+                            if Option.Some(glyph) != characters.at(k)?.as_u64() { problems.push(" character ${codes[k]}: $glyph for ${characters.at(k)?.encode()};") }
+                        }
+                        if c.get_view("bold").is_some() && i.weights is .Some((from, to)) && from <= 700 && to >= 700 {
+                            let bold = book.face(i.families[0], drawing_fonts.BOLD)
+                            let words = compare(book, bold, sample, c.get("bold")?, 2.01)?
+                            if !words.is_empty() { problems.push(" BOLD:$words") }
+                        }
+                        if c.get_view("pictures").is_some() {
+                            let places = c.get("pictures")?
+                            for k in 0..sample.len() {
+                                let made = book.picture_place(id, (sample.at(k)?.as_u64() ?? 0).to_u32())
+                                let p = places.at(k)?
+                                // Black and white pictures are left out, as Rust doesn't draw them.
+                                if !book.font(id).has_pictures() { continue }
+                                let em = book.units_per_em(id)
+                                let same = if made is .Some(r) {
+                                    let there: Vec<f64> = []
+                                    for n in 0..p.len() { there.push(p.at(n)?.as_f64() ?? 0.0) }
+                                    let ours: [f64; 4] = [r.x * em, 0.0 - r.y * em, r.w * em, r.h * em]
+                                    let near = there.len() == 4
+                                    if near { for n in 0..4 { if (there[n] - ours[n]).abs() > 0.01 { near = false } } }
+                                    near
+                                } else {
+                                    p.is_null()
+                                }
+                                if !same { problems.push(" picture ${sample.at(k)?.encode()}: ${if made is .Some(r) { "$r" } else { "none" }} for ${p.encode()};") }
+                            }
+                        }
+                    }
+                }
+                if !problems.is_empty() {
+                    wrong += 1
+                    std.sys.Stdio.eprintln("$place:$problems")
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("$wrong of $count differ, in ${clock.elapsed_ms()} ms")
+        assert count == all.len()
+        assert wrong == 0
+    }
+}
+
+test "families and characters get the faces of this computer that they get in Rust" {
+    provide { std.sys.Host } {
+        let .Some(text) = answers("faces.json")? else { return }
+        let all = std.json.Value.parse(text)?
+        let clock = std.time.Timer.start()
+        let book = drawing_fonts.FontBook.new(list(mac()))
+        std.sys.Stdio.eprintln("a book in ${clock.elapsed_ms()} ms")
+        let wrong: u64 = 0
+        provide { Files } {
+            for i in 0..all.len() {
+                let c = all.at(i)?
+                let bold = c.get("bold")?.as_bool() ?? false
+                let problems = ""
+                let asked = ""
+                if c.get_view("asked").is_some() {
+                    asked = c.get("asked")?.as_str() ?? "?"
+                    let id = book.face(asked, drawing_fonts.Emphasis { bold, italic: c.get("italic")?.as_bool() ?? false })
+                    let f = book.get(id)
+                    if Option.Some(f.family.clone()) != c.get("family")?.as_str() { problems.push(" family ${f.family} for ${c.get("family")?.encode()}") }
+                    if (f.x_scale - (c.get("xScale")?.as_f64() ?? 0.0)).abs() > 0.001 { problems.push(" xScale ${f.x_scale}") }
+                    // A variable font is really bold here, and thicker in Rust.
+                    let fakes = f.fake_bold || !f.axis_values.is_empty()
+                    if Option.Some(fakes) != c.get("fakeBold")?.as_bool() { problems.push(" fakeBold ${f.fake_bold}") }
+                    if Option.Some(f.fake_italic) != c.get("fakeItalic")?.as_bool() { problems.push(" fakeItalic ${f.fake_italic}") }
+                    let lines = c.get("lines")?
+                    let ours: [f64; 3] = [f.lines.ascent, f.lines.descent, f.lines.line_gap]
+                    for k in 0..3 { if (ours[k] - (lines.at(k)?.as_f64() ?? -1.0)).abs() > 0.001 { problems.push(" lines ${ours[k]}") } }
+                } else {
+                    let char = (c.get("character")?.as_u64() ?? 0).to_u32()
+                    asked = "character $char"
+                    let found = book.fallback(char, drawing_fonts.Emphasis { bold })
+                    let family = if found is .Some(id) { Option.Some(book.get(id).family.clone()) } else { Option<str>.None }
+                    if family != c.get("family")?.as_str() { problems.push(" family ${family ?? "none"} for ${c.get("family")?.encode()}") }
+                    if found is .Some(id) {
+                        let made = book.picture_advance(id, book.glyph_of(id, char) ?? 0)
+                        let wanted = c.get("pictureAdvance")?.as_f64()
+                        if (made ?? -1.0) - (wanted ?? -1.0) > 0.001 || (wanted ?? -1.0) - (made ?? -1.0) > 0.001 { problems.push(" picture advance ${made ?? -1.0}") }
+                    }
+                }
+                if !problems.is_empty() {
+                    wrong += 1
+                    std.sys.Stdio.eprintln("$asked, bold $bold:$problems")
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("$wrong of ${all.len()} differ, in ${clock.elapsed_ms()} ms")
+        assert wrong == 0
+    }
+}

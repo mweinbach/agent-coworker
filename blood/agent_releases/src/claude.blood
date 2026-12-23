@@ -1,0 +1,34 @@
+namespace agent_releases
+
+/// The one release of Claude Code that Cowork installs. Its checksums are below, so that nobody who takes over the
+/// server can change what we run.
+pub const CLAUDE_VERSION: str = "2.1.330"
+
+pub const CLAUDE_RELEASES: str = "https://downloads.claude.ai/claude-code-releases"
+
+/// SHA-256, from https://downloads.claude.ai/claude-code-releases/2.1.330/manifest.json.
+priv const CLAUDE_CHECKSUMS: [(str, str); 8] = [
+    ("darwin-arm64", "f7c5093b9dd6560d08af28bc27b123fb55091deae3180ac39df199522da86815"),
+    ("darwin-x64", "bbed99bb8a39bb3f94389c5c99d3d02cb75f3f983b5d1bc40b1b0d1efca84713"),
+    ("linux-arm64", "6016f90cac783e367fb1aa97c768a2efb94a0128a5b46b70fb3d8fcbbd9dd444"),
+    ("linux-x64", "f390eaa0814e6a1bff74cbb47acb74cb9c89d30ced809fe0af5af00c7bfe8ebb"),
+    ("linux-arm64-musl", "986b83557cbd428273c37f35fc08a44fc786077deeb391660884833bc581348a"),
+    ("linux-x64-musl", "510d57bbf077b49288b9f3b53b11324048f4c2da5dcb980563be82534980d621"),
+    ("win32-x64", "fa797c1bc7d4a3511da42622bae53a2b7f1276ae328c668f2bfef44635301caa"),
+    ("win32-arm64", "782519c6241a2bedfd4c0d225d59d5095b895037ae7cd2a14a12f5bc5dcba1c3"),
+]
+
+/// The checksum of [[CLAUDE_VERSION]] for `target`.
+pub fn claude_checksum(target: Target) -> str fails { Refused } {
+    let key = target.claude_key()
+    for (k, sum) in CLAUDE_CHECKSUMS { if k == key { return sum.clone() } }
+    fail refused("Refusing to install Claude SDK ${CLAUDE_VERSION}: no pinned SHA-256 checksum for ${key}.")
+}
+
+/// Where the release is on the server `base`. It's the program itself, not an archive.
+pub fn claude_url(base: str, target: Target) -> str {
+    "${config_core.without_end_slashes(base.trim())}/${CLAUDE_VERSION}/${target.claude_key()}/${target.program_name("claude")}"
+}
+
+/// Whether Anthropic takes the secret as a login token rather than an API key.
+pub fn is_claude_login(secret: str) -> bool { secret.trim().starts_with("sk-ant-oat") }

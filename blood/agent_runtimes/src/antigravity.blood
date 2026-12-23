@@ -1,0 +1,193 @@
+/// Antigravity, Google's agent. Cowork uses one that the user installed, or else downloads the latest.
+namespace agent_runtimes
+
+priv const ANTIGRAVITY_LABEL: str = "Antigravity ACP"
+priv const ANTIGRAVITY_AGENT: str = "agent-coworker-antigravity-acp-runtime"
+
+/// The list of releases has a few hundred bytes.
+priv const MANIFEST_LIMITS: Limits = Limits { idle_ms: 30_000, total_ms: 30_000, most_bytes: 4_194_304 }
+
+/// The Antigravity to run for a turn. `roots` are the workspaces. This may download it, or a newer one.
+pub fn ready_antigravity(setup: Setup, env: std.sys.EnvMap, roots: [str], mut known: KnownVersions) -> Ready
+    needs {
+        model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks
+    } fails { inference.CallError } {
+    if agent_releases.antigravity_override(env) is .Some(o) { return Ready { command: o.command, args: o.args } }
+    let mode = agent_releases.antigravity_mode(env)
+    if !(mode is .Managed) {
+        if find_antigravity(setup, env, roots, mut known) is .Some(f) { return Ready { command: f.command, version: .Some(f.version) } }
+    }
+    if mode is .System { fail failed(no_system_antigravity()) }
+    ready_managed(setup, manifest_source(env)?, agent_releases.wanted_antigravity(env))?
+}
+
+/// Cowork's own Antigravity, which is the latest or `wanted`.
+priv fn ready_managed(setup: Setup, source: agent_releases.ManifestSource, wanted: Option<str>) -> Ready
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { inference.CallError } {
+    let listed = cached_release(setup, source)
+    let version = if listed is .Some(r) { r.version.clone() } else { "latest" }
+    let .Some(here) = antigravity_store(setup).installed(wanted ?? version) else {
+        let i = try { install_release(setup, source, release_for(setup, source, wanted)?, false)? } catch {
+            e => fail while_doing("Failed to install the Cowork-managed ${ANTIGRAVITY_LABEL} runtime", e)
+        }
+        return i.ready(.None)
+    }
+    let is_right = if wanted.is_some() { here.version == wanted } else { here.version == .Some(version) && !is_stale(listed) }
+    if is_right { return here.ready(.None) }
+    try {
+        let release = release_for(setup, source, wanted)?
+        let is_better = wanted.is_some() || agent_releases.is_older(here.version ?? "", release.version)
+        if is_better { install_release(setup, source, release, false)?.ready(.None) } else { here.ready(.None) }
+    } catch {
+        e => {
+            if e.kind is .Aborted { fail e }
+            here.ready(.Some("Could not update the Cowork-managed ${ANTIGRAVITY_LABEL} runtime, so the installed ${here.version ?? "one"} is used: ${e.message}"))
+        }
+    }
+}
+
+/// Whether there may be a newer release than the one in our copy of the list.
+priv fn is_stale(listed: Option<agent_releases.Release>) -> bool needs { std.sys.Clock } { if listed is .Some(r) { r.is_stale(now_s()) } else { true } }
+
+/// In seconds since 1970.
+priv fn now_s() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() / 1_000_000_000 }
+
+/// What the settings say about Antigravity. This doesn't ask Google, see [[refresh_antigravity]].
+pub fn antigravity_status(setup: Setup, env: std.sys.EnvMap, roots: [str], mut known: KnownVersions) -> protocol.CodexStatus needs { std.sys.Fs, std.sys.Process } {
+    let store = antigravity_store(setup)
+    let newest = config_core.either(agent_releases.wanted_antigravity(env), latest_known(setup, env))
+    let status = if agent_releases.antigravity_override(env) is .Some(o) { overridden(o, ANTIGRAVITY_LABEL) } else {
+        let mode = agent_releases.antigravity_mode(env)
+        let found: Option<Found> = if mode is .Managed { .None } else { find_antigravity(setup, env, roots, mut known) }
+        if found is .Some(f) {
+            let s = present(.System, f.command, [], .Some(f.version.clone()), "Using installed Antigravity CLI ${f.version} at ${f.command}.")
+            if newest is .Some(n) { s.pin_matches_current = .Some(n == f.version) }
+            s
+        } else if mode is .System {
+            let s = missing(no_system_antigravity())
+            s.pin_matches_current = .Some(false)
+            s
+        } else if store.installed(newest ?? "latest") is .Some(i) { return i.status(newest, i.using(ANTIGRAVITY_LABEL)) } else {
+            let release = if newest is .Some(n) { "release ${n}" } else { "the latest release" }
+            missing("Cowork-managed ${ANTIGRAVITY_LABEL} has not been downloaded yet. Cowork will fetch and SHA-512 verify ${release} before the first turn.")
+        }
+    }
+    status.pinned_version = newest
+    status.managed_path = .Some(store.current_path())
+    status
+}
+
+priv fn latest_known(setup: Setup, env: std.sys.EnvMap) -> Option<str> needs { std.sys.Fs } {
+    let source = manifest_source(env) catch { inference.CallError { .. } => return .None }
+    if cached_release(setup, source) is .Some(r) { .Some(r.version.clone()) } else { .None }
+}
+
+/// Asks which release is the latest, for [[antigravity_status]].
+pub fn refresh_antigravity(setup: Setup, env: std.sys.EnvMap)
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { inference.CallError } {
+    if agent_releases.antigravity_override(env).is_none() { let _ = newest_release(setup, manifest_source(env)?)? }
+}
+
+/// Installs the latest release, or the one that the environment asks for. With `force` it's downloaded even if it's
+/// there, and even if a newer one is. Without it a newer one stays.
+pub fn update_antigravity(setup: Setup, env: std.sys.EnvMap, roots: [str], mut known: KnownVersions, force: bool) -> protocol.CodexStatus
+    needs {
+        model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks
+    } fails { inference.CallError } {
+    if agent_releases.antigravity_override(env).is_some() { return antigravity_status(setup, env, roots, mut known) }
+    let source = manifest_source(env)?
+    let wanted = agent_releases.wanted_antigravity(env)
+    let release = release_for(setup, source, wanted)?
+    if !force && wanted.is_none() {
+        if antigravity_store(setup).installed(release.version) is .Some(i) {
+            if agent_releases.is_older(release.version, i.version ?? "") {
+                let message = "Keeping Cowork-managed ${ANTIGRAVITY_LABEL} runtime ${i.version ?? ""}; it is newer than the latest published release (${release.version})."
+                return i.status(.Some(release.version), message)
+            }
+        }
+    }
+    let i = install_release(setup, source, release, force)?
+    i.status(.Some(release.version.clone()), "Installed Cowork-managed ${ANTIGRAVITY_LABEL} runtime ${release.version}.")
+}
+
+priv fn install_release(setup: Setup, source: agent_releases.ManifestSource, release: agent_releases.Release, force: bool) -> Installed
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { inference.CallError } {
+    let names: Vec<str> = if release.is_archive(setup.target) { ["antigravity", "agy"] } else { [] }
+    let artifact = Artifact {
+        version: release.version.clone()
+        download: Download {
+            label: ANTIGRAVITY_LABEL, url: release.url.clone(), rule: source.program_rule(), checksum: .Sha512 { hex: release.sha512.clone() }, user_agent: ANTIGRAVITY_AGENT,
+        }
+        names
+    }
+    antigravity_store(setup).install(artifact, force, setup)?
+}
+
+/// The list only has the latest one. The one before may still be in our copy.
+priv fn release_for(setup: Setup, source: agent_releases.ManifestSource, wanted: Option<str>) -> agent_releases.Release
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { inference.CallError } {
+    let before = cached_release(setup, source)
+    let latest = newest_release(setup, source)?
+    let .Some(version) = wanted else { return latest }
+    if latest.version == version { return latest }
+    if before is .Some(r) { if r.version == version { return r } }
+    fail failed("${ANTIGRAVITY_LABEL} ${version} is no longer served by the ${source.word()} manifest (latest is ${latest.version}).")
+}
+
+/// The latest release that `source` lists, or our copy of the list if it can't be reached.
+priv fn newest_release(setup: Setup, source: agent_releases.ManifestSource) -> agent_releases.Release
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { inference.CallError } {
+    fetch_release(setup, source) catch { e => if e.kind is .Aborted { fail e } else { cached_release(setup, source) ?? fail e } }
+}
+
+priv fn fetch_release(setup: Setup, source: agent_releases.ManifestSource) -> agent_releases.Release
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { inference.CallError } {
+    let url = source.url(setup.target) catch { e => fail failed(e.message) }
+    let what = "Failed to fetch ${ANTIGRAVITY_LABEL} manifest"
+    let reply = open_allowed(what, url, source.list_rule(), ANTIGRAVITY_AGENT, setup)?
+    defer reply.close()
+    let body = Body.begin(what, MANIFEST_LIMITS)
+    let got = std.bytes.Bytes.new()
+    loop {
+        let .Some(piece) = body.next(mut reply)? else { break }
+        got.push_bytes(piece)
+    }
+    let release = agent_releases.Release.parse(std.text.from_utf8_lossy(got), source) catch { e => fail failed(e.message) }
+    release.fetched_at = .Some(now_s())
+    let copy = manifest_copy(setup)?
+    config.write_text_atomic(copy, release.encode(), .Some(config.PRIVATE_FILE_MODE)) catch { e => fail file_failure("Failed to write ${copy}", e) }
+    release
+}
+
+/// The release in our copy of the list. The copy counts only if it may be from `source`.
+priv fn cached_release(setup: Setup, source: agent_releases.ManifestSource) -> Option<agent_releases.Release> needs { std.sys.Fs } {
+    let copy = manifest_copy(setup) catch { inference.CallError { .. } => return .None }
+    let text = config.read_text_bounded(copy, MANIFEST_LIMITS.most_bytes) catch { std.sys.IoError { .. } => return .None }
+    try { .Some(agent_releases.Release.parse(text, source)?) } catch { agent_releases.Refused { .. } => .None }
+}
+
+priv fn manifest_copy(setup: Setup) -> str fails { inference.CallError } {
+    let key = setup.target.antigravity_key() catch { e => fail failed(e.message) }
+    config.join(antigravity_store(setup).root, "manifests/${key}.json")
+}
+
+priv fn manifest_source(env: std.sys.EnvMap) -> agent_releases.ManifestSource fails { inference.CallError } {
+    agent_releases.ManifestSource.of(env) catch { e => fail failed(e.message) }
+}
+
+fn antigravity_store(setup: Setup) -> Store { Store.new(setup, "antigravity-acp", "antigravity", ANTIGRAVITY_LABEL) }
+
+priv fn no_system_antigravity() -> str {
+    "No compatible Antigravity CLI (agy >= ${agent_releases.ANTIGRAVITY_MIN_VERSION}) was found. Install it from https://antigravity.google/cli/install.sh, or set COWORK_ANTIGRAVITY_ACP_RUNTIME=auto to let Cowork download it."
+}
+
+/// The `agy` that the user installed, if it's new enough.
+priv fn find_antigravity(setup: Setup, env: std.sys.EnvMap, roots: [str], mut known: KnownVersions) -> Option<Found> needs { std.sys.Fs, std.sys.Process } {
+    let dirs = path_dirs(env, roots)
+    if user_home(env) is .Some(h) { dirs.push(config.join(h, ".local/bin")) }
+    if dir_in(env, "LOCALAPPDATA") is .Some(d) { dirs.push(config.join(d, "agy/bin")) }
+    if !setup.target.is_windows() { for d in SYSTEM_DIRS { dirs.push(d.clone()) } }
+    let programs = [config.join(d, setup.target.program_name("agy")) for d in dirs]
+    let ask = VersionQuestion { within_ms: 3_000, must_succeed: false, env: env.clone(), roots: [r.clone() for r in roots] }
+    first_with_version(programs, ask, mut known, { printed => agent_releases.antigravity_version_in(printed) }, { v => !agent_releases.is_older(v, agent_releases.ANTIGRAVITY_MIN_VERSION) })
+}

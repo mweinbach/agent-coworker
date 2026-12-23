@@ -1,0 +1,241 @@
+/// Where the programs that Cowork installs are, and how they get there.
+namespace agent_runtimes
+
+/// The place of one program.
+struct Store {
+    /// `~/.cowork`.
+    home: str,
+    /// `~/.cowork/<program>`.
+    root: str,
+    /// The file name of the program.
+    name: str,
+    /// What to call it in messages.
+    label: str,
+    target: agent_releases.Target,
+}
+
+struct Installed { command: str, version: Option<str> }
+
+/// A release to install.
+struct Artifact {
+    version: str,
+    download: Download,
+    /// The download is an archive, and the program has one of these names in it. An earlier one wins. If there are
+    /// none, the download is the program.
+    names: Vec<str> = [],
+}
+
+/// How many versions stay.
+priv const KEPT: u64 = 3
+
+/// A download of Rust's takes an hour at most. None of ours runs while we have the lock.
+priv const ABANDONED_NS: i64 = 2 * 60 * 60 * 1_000_000_000
+
+priv const LOCK_RETRY_MS: i64 = 100
+
+/// How long another process may take to copy a program.
+priv const PLACE_LOCK_MS: u64 = 60_000
+
+fn Store.new(setup: Setup, dir: str, name: str, label: str) -> Store {
+    Store { home: setup.home.clone(), root: config.join(setup.home, dir), name: setup.target.program_name(name), label: label.clone(), target: setup.target }
+}
+
+fn Store.path_in(s: Store, folder: str) -> str { config.join(config.join(config.join(s.root, folder), s.target.dir_name()), s.name) }
+
+fn Store.version_path(s: Store, version: str) -> str { s.path_in("versions/${version}") }
+
+fn Store.current_path(s: Store) -> str { s.path_in("current") }
+
+priv fn marker_of(program: str) -> str { "${program}.version" }
+
+/// The version that the file next to `program` names.
+priv fn marked_version(program: str) -> Option<str> needs { std.sys.Fs } {
+    let text = config.read_text_bounded(marker_of(program), 1_000) catch { std.sys.IoError { .. } => return .None }
+    config_core.non_empty(text)
+}
+
+/// The program to run: `wanted` if it's there, or else the one that was in use last.
+fn Store.installed(s: Store, wanted: str) -> Option<Installed> needs { std.sys.Fs } {
+    let current = s.current_path()
+    let current_version = marked_version(current)
+    let path = s.version_path(wanted)
+    if agent_releases.is_safe_version(wanted) && is_program(path) {
+        // Windows can't replace a program that runs, so `current` may be older there than it says.
+        let is_current = !s.target.is_windows() && current_version == .Some(wanted.clone()) && is_program(current)
+        return .Some(Installed { command: if is_current { current } else { path }, version: .Some(wanted.clone()) })
+    }
+    if is_program(current) { .Some(Installed { command: current, version: current_version }) } else { .None }
+}
+
+/// Makes `a` the version in use. It's only downloaded if it isn't there, or with `force`.
+fn Store.install(s: Store, a: Artifact, force: bool, setup: Setup) -> Installed
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { inference.CallError } {
+    if !agent_releases.is_safe_version(a.version) { fail failed("Invalid ${s.label} version: ${a.version}") }
+    let lock = s.wait_for_turn()?
+    defer config.FileLock.release(move lock)
+    s.remove_abandoned()
+    let staging = s.create_staging()?
+    defer {
+        let _ = removed_tree(staging)
+    }
+    if force || !is_program(s.version_path(a.version)) {
+        let program = config.join(staging, "download")
+        download(a.download, program, setup)?
+        if !a.names.is_empty() { program = s.unpack(program, a.names, staging, setup.limits.most_bytes)? }
+        if !config.set_mode(program, 0o755) && !s.target.is_windows() { fail failed("Failed to make ${program} executable") }
+        s.put_in_place(program, a.version)?
+    }
+    let command = s.make_current(a.version, force, staging)?
+    s.prune(a.version)
+    Installed { command, version: .Some(a.version.clone()) }
+}
+
+/// Waits until no other install of this program runs, in this process or another. The system ends the lock of a
+/// process that died.
+priv fn Store.wait_for_turn(s: Store) -> config.FileLock needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { inference.CallError } {
+    loop {
+        match move s.lock(config.join(s.root, "install"), 0)? {
+            .Some(lock) => return move lock
+            .None => {}
+        }
+        std.tasks.sleep(std.time.millis(LOCK_RETRY_MS)) catch { std.tasks.Cancelled { .. } => fail inference.CallError.aborted() }
+    }
+}
+
+/// None if someone else still has it after `wait_ms`.
+priv fn Store.lock(s: Store, place: str, wait_ms: u64) -> Option<config.FileLock> needs { std.sys.Clock, std.sys.Fs } fails { inference.CallError } {
+    try { .Some(config.FileLock.acquire(place, config.file_lock_root(s.home), config.FileLockOptions { timeout_ms: wait_ms })?) } catch {
+        config.Error.LockTimeout { .. } => .None
+        config.Error.LockFailed { message, .. } => fail failed("Failed to install ${s.label}: ${message}")
+        std.sys.IoError { kind, path } => fail file_failure("Failed to install ${s.label}", std.sys.io(kind, path))
+        _ => fail failed("Failed to install ${s.label}: there is no lock for it")
+    }
+}
+
+priv fn Store.staging_root(s: Store) -> str { config.join(s.root, ".staging") }
+
+/// A folder that nobody else uses.
+priv fn Store.create_staging(s: Store) -> str needs { std.sys.Fs } fails { inference.CallError } {
+    let root = s.staging_root()
+    let (pid, nonce) = std.sys.Fs.temp_seed("install")
+    let dir = config.join(root, "${pid}-${std.text.fmt_hex_u64(nonce, 16)}")
+    try {
+        config.ensure_private_dir(root)?
+        std.sys.Fs.create_dir_mode(dir, config.PRIVATE_DIR_MODE)?
+    } catch { e => fail file_failure("Failed to create ${dir}", e) }
+    dir
+}
+
+priv fn Store.remove_abandoned(s: Store) needs { std.sys.Clock, std.sys.Fs } {
+    let root = s.staging_root()
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return }
+    let now = std.sys.Clock.wall()
+    for e in entries {
+        let dir = config.join(root, e.name)
+        let st = std.sys.Fs.lstat(dir) catch { std.sys.IoError { .. } => continue }
+        if st.kind is .Dir && now.ns - st.modified.ns > ABANDONED_NS { let _ = removed_tree(dir) }
+    }
+}
+
+/// Says whether it's gone. If not, a later install tries again.
+priv fn removed_tree(dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(dir)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Takes the program out of the archive and returns its path.
+priv fn Store.unpack(s: Store, archive: str, names: Vec<str>, staging: str, most: u64) -> str needs { std.sys.Fs } fails { inference.CallError } {
+    let reader = agent_releases.ProgramReader.new(s.label, names, most)
+    let out = config.join(staging, "program")
+    try {
+        let from = std.sys.Fs.open(archive, .Read)?
+        defer std.sys.Fs.close_quiet(move from)
+        let to = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(out), .CreateNew, config.PRIVATE_FILE_MODE)?
+        defer std.sys.Fs.close_quiet(move to)
+        let at: u64 = 0
+        let buffer = std.bytes.Bytes.new()
+        let is_last = false
+        while !is_last {
+            buffer.clear()
+            is_last = std.sys.Fs.read_some(from, mut buffer)? == 0
+            if is_last { reader.finish() } else { reader.add(buffer)? }
+            loop {
+                match reader.next()? {
+                    .None => break
+                    .Some(.Start) => {
+                        std.sys.Fs.truncate(to, 0)?
+                        at = 0
+                    }
+                    .Some(.Bytes { bytes }) => {
+                        let done: u64 = 0
+                        while done < bytes.len() { done += std.sys.Fs.write_at(to, at + done, bytes[done..])? }
+                        at += done
+                    }
+                }
+            }
+        }
+        std.sys.Fs.sync(to, .Stable)?
+    } catch {
+        agent_releases.Refused { message } => fail failed(message)
+        std.sys.IoError { kind, path } => fail file_failure("Failed to extract ${s.label} archive", std.sys.io(kind, path))
+    }
+    if !reader.has_found() { fail failed("Unable to find ${std.text.join(names, " or ")} executable inside ${s.label} archive.") }
+    out
+}
+
+/// Moves `program` to the place of `version`.
+priv fn Store.put_in_place(s: Store, program: str, version: str) needs { std.sys.Clock, std.sys.Fs } fails { inference.CallError } {
+    let place = s.version_path(version)
+    let lock = s.lock_place(place)?
+    defer config.FileLock.release(move lock)
+    s.replace(program, place, version) catch { e => fail file_failure("Failed to install ${s.label} at ${place}", e) }
+}
+
+/// Copies `version` to `current`, unless it is there already. Returns the program to run.
+priv fn Store.make_current(s: Store, version: str, force: bool, staging: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { inference.CallError } {
+    let (place, current) = (s.version_path(version), s.current_path())
+    if !force && marked_version(current) == .Some(version.clone()) && is_program(current) { return if s.target.is_windows() { place } else { current } }
+    let lock = s.lock_place(current)?
+    defer config.FileLock.release(move lock)
+    let copy = config.join(staging, "current")
+    let done = try {
+        std.sys.Fs.copy_file(place, copy)?
+        let fd = std.sys.Fs.open(copy, .WriteOnly)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    let moved = if done is .Ok(_) { try s.replace(copy, current, version) } else { done }
+    // Windows can't replace a program that runs. There, `current` is only for when the version is gone.
+    if s.target.is_windows() { return place }
+    if moved is .Err(e) { fail file_failure("Failed to install ${s.label} at ${current}", e) }
+    current
+}
+
+/// Puts `program` in the place of `to`. While the two differ no version is named, so nobody takes one for the other.
+priv fn Store.replace(_s: Store, program: str, to: str, version: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent_in(std.path.host_flavor(), to) catch { NotFound => fail std.sys.io(.Invalid, to) }
+    std.sys.Fs.make_dir_all(dir)?
+    let _ = config.removed(marker_of(to))
+    std.sys.Fs.rename(program, to)?
+    config.write_text_atomic(marker_of(to), "${version}\n", .None)?
+}
+
+/// Rust takes the same lock while it writes there.
+priv fn Store.lock_place(s: Store, place: str) -> config.FileLock needs { std.sys.Clock, std.sys.Fs } fails { inference.CallError } {
+    match move s.lock(place, PLACE_LOCK_MS)? {
+        .Some(lock) => move lock
+        .None => fail failed("Failed to install ${s.label}: another process is still writing ${place}")
+    }
+}
+
+/// Removes the oldest versions, but not `used`.
+priv fn Store.prune(s: Store, used: str) needs { std.sys.Fs } {
+    let dir = config.join(s.root, "versions")
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    let others: Vec<str> = []
+    for e in entries { if e.kind is .Dir && e.name != used { others.push(e.name.clone()) } }
+    others.sort_by { a, b => agent_releases.compare_versions(a, b) }
+    for i in 0..others.len() { if i + KEPT <= others.len() { let _ = removed_tree(config.join(dir, others[i])) } }
+}

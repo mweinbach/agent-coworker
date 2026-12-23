@@ -1,0 +1,69 @@
+/// Claude Code. Cowork runs one release of it, which it downloads itself.
+namespace agent_runtimes
+
+priv const CLAUDE_LABEL: str = "Claude SDK"
+
+/// The Claude Code to run for a turn. The first time this downloads it.
+pub fn ready_claude(setup: Setup, env: std.sys.EnvMap) -> Ready
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { inference.CallError } {
+    if agent_releases.claude_override(env) is .Some(o) { return Ready { command: o.command, args: o.args } }
+    claude_store(setup).ready(claude_artifact(setup, env)?, setup)?
+}
+
+/// What the settings say about Claude Code.
+pub fn claude_status(setup: Setup, env: std.sys.EnvMap) -> protocol.CodexStatus needs { std.sys.Fs } {
+    let store = claude_store(setup)
+    let wanted = agent_releases.CLAUDE_VERSION
+    let status = if agent_releases.claude_override(env) is .Some(o) { overridden(o, CLAUDE_LABEL) } else if store.installed(wanted) is .Some(i) {
+        let s = i.status(.Some(wanted.clone()), i.using(CLAUDE_LABEL))
+        s.pin_matches_current = .Some(i.version == .Some(wanted))
+        return s
+    } else {
+        let s = missing("Cowork-managed ${CLAUDE_LABEL} runtime ${wanted} has not been downloaded yet. Cowork will download and verify it before the first turn.")
+        s.pin_matches_current = .Some(false)
+        s
+    }
+    status.pinned_version = .Some(wanted)
+    status.managed_path = .Some(store.current_path())
+    status
+}
+
+/// Installs the release that belongs to this Cowork. With `force` it's downloaded even if it's there.
+pub fn update_claude(setup: Setup, env: std.sys.EnvMap, force: bool) -> protocol.CodexStatus
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { inference.CallError } {
+    if agent_releases.claude_override(env).is_some() { return claude_status(setup, env) }
+    let i = claude_store(setup).install(claude_artifact(setup, env)?, force, setup)?
+    i.status(.Some(agent_releases.CLAUDE_VERSION), "Installed Cowork-managed ${CLAUDE_LABEL} runtime ${agent_releases.CLAUDE_VERSION}.")
+}
+
+fn claude_store(setup: Setup) -> Store { Store.new(setup, "claude-sdk", "claude", CLAUDE_LABEL) }
+
+/// The environment can name another server, but not another checksum.
+priv fn claude_artifact(setup: Setup, env: std.sys.EnvMap) -> Artifact fails { inference.CallError } {
+    let base = config_core.non_empty(env.get("COWORK_CLAUDE_RELEASE_BASE_URL") ?? "") ?? agent_releases.CLAUDE_RELEASES
+    let checksum = agent_releases.claude_checksum(setup.target) catch { e => fail failed(e.message) }
+    Artifact {
+        version: agent_releases.CLAUDE_VERSION
+        download: Download {
+            label: CLAUDE_LABEL, url: agent_releases.claude_url(base, setup.target), rule: .Anywhere { or_here: true }, checksum: .Sha256 { hex: checksum },
+            user_agent: "agent-coworker-claude-sdk-runtime",
+        }
+    }
+}
+
+/// `a` if it can be had, or else what is there.
+fn Store.ready(s: Store, a: Artifact, setup: Setup) -> Ready
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { inference.CallError } {
+    let here = s.installed(a.version)
+    if here is .Some(i) { if i.version == .Some(a.version.clone()) { return i.ready(.None) } }
+    let done = try s.install(a, false, setup)
+    match done {
+        .Ok(i) => i.ready(.None)
+        .Err(e) => {
+            let what = "Failed to install the Cowork-managed ${s.label} runtime ${a.version}"
+            if e.kind is .Aborted { fail e }
+            let .Some(i) = here else { fail while_doing(what, e) }
+            i.ready(.Some("${what}, so the installed ${i.version ?? "one"} is used: ${e.message}"))
+        }
+    }
+}

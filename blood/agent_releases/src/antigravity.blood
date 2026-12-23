@@ -1,0 +1,92 @@
+/// Antigravity's releases. Google lists the latest one for each kind of computer, with its checksum.
+namespace agent_releases
+
+/// The first release that has `agy acp`.
+pub const ANTIGRAVITY_MIN_VERSION: str = "1.5.0"
+
+const ANTIGRAVITY_MANIFESTS: str = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app"
+
+/// How long a list counts as new.
+priv const MANIFEST_TTL_S: u64 = 6 * 60 * 60
+
+/// Where the releases are listed: at Google, or on another server that the environment names.
+@derive(Eq)
+pub struct ManifestSource {
+    priv base: str,
+    pub is_official: bool,
+    /// The other server is this computer, without TLS.
+    priv here: bool,
+}
+
+pub fn ManifestSource.official() -> ManifestSource { ManifestSource { base: ANTIGRAVITY_MANIFESTS, is_official: true, here: false } }
+
+pub fn ManifestSource.of(env: std.sys.EnvMap) -> ManifestSource fails { Refused } {
+    let base = config_core.without_end_slashes(set_in(env, "COWORK_ANTIGRAVITY_MANIFEST_BASE_URL") ?? "")
+    if base == "" || base == ANTIGRAVITY_MANIFESTS { return ManifestSource.official() }
+    let .Some(url) = checked_url(base, .None, .Anywhere { or_here: true }) else {
+        fail refused("Antigravity ACP manifest base URL must use https:// (or loopback http://) without userinfo.")
+    }
+    ManifestSource { base: config_core.without_end_slashes(url.text), is_official: false, here: url.scheme == "http" }
+}
+
+/// What to call it in messages.
+pub fn ManifestSource.word(s: ManifestSource) -> str { if s.is_official { "official" } else { "configured" } }
+
+pub fn ManifestSource.url(s: ManifestSource, target: Target) -> str fails { Refused } { "${s.base}/manifests/${target.antigravity_key()?}.json" }
+
+/// Where the list may come from.
+pub fn ManifestSource.list_rule(s: ManifestSource) -> Rule { if s.is_official { .GoogleManifests } else { .Anywhere { or_here: s.here } } }
+
+/// Where the program may come from.
+pub fn ManifestSource.program_rule(s: ManifestSource) -> Rule { if s.is_official { .GoogleReleases } else { .Anywhere { or_here: s.here } } }
+
+/// One release of Antigravity for one kind of computer.
+@derive(Eq, Show)
+pub struct Release {
+    pub version: str,
+    pub url: str,
+    pub sha512: str,
+    /// When we got it, in seconds since 1970.
+    pub fetched_at: Option<u64> = .None,
+}
+
+/// The release that `text` lists, if it may come from `source`.
+pub fn Release.parse(text: str, source: ManifestSource) -> Release fails { Refused } {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail refused("Failed to parse Antigravity ACP manifest: it isn't JSON.") }
+    let (.Some(version), .Some(url), .Some(sum)) = (loose.string_at(v, "version"), loose.string_at(v, "url"), loose.string_at(v, "sha512")) else {
+        fail refused("Failed to parse Antigravity ACP manifest: it has no version, url or sha512.")
+    }
+    if !is_safe_version(version.trim()) { fail refused("Antigravity ACP manifest returned an invalid version: '${version.trim()}'.") }
+    if checked_url(url, .None, .Anywhere { or_here: source.here }).is_none() { fail refused("Antigravity ACP manifest returned an invalid download URL.") }
+    if !is_hex(sum.trim(), 128) { fail refused("Antigravity ACP manifest did not include a valid SHA-512 checksum.") }
+    // So nobody who can change the list, or our copy of it, can send us to another server.
+    if checked_url(url, .None, source.program_rule()).is_none() { fail refused("Antigravity ACP manifest returned a download URL outside Google's release hosts.") }
+    Release { version: version.trim(), url: url.trim(), sha512: sum.trim(), fetched_at: loose.count_at(v, "fetched_at") }
+}
+
+priv fn is_hex(s: str, digits: u64) -> bool {
+    if s.len() != digits { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+    }
+    true
+}
+
+pub fn Release.encode(r: Release) -> str {
+    let o: Map<str, std.json.Value> = Map.new()
+    o.insert("version", loose.text(r.version))
+    o.insert("url", loose.text(r.url))
+    o.insert("sha512", loose.text(r.sha512))
+    if r.fetched_at is .Some(at) { o.insert("fetched_at", std.json.Value.from_u64(at)) }
+    config_core.pretty(config_core.object_value(o))
+}
+
+/// Whether there may be a newer one by now. `now` is in seconds since 1970.
+pub fn Release.is_stale(r: Release, now: u64) -> bool {
+    let .Some(at) = r.fetched_at else { return true }
+    now >= at && now - at >= MANIFEST_TTL_S
+}
+
+/// Whether the URL leads to an archive and not to the program itself.
+pub fn Release.is_archive(r: Release, target: Target) -> bool { r.url.ends_with(".tar.gz") || !target.is_windows() }

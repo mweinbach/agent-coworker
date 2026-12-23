@@ -1,0 +1,37 @@
+/// What the settings say about a program.
+namespace agent_runtimes
+
+fn missing(message: str) -> protocol.CodexStatus {
+    protocol.CodexStatus {
+        available: false, source: .Missing, command: .None, args: .None, version: .None, pinned_version: .None, pin_matches_current: .None, managed_path: .None,
+        message: message.clone(),
+    }
+}
+
+/// For a program that is there.
+fn present(source: protocol.CodexStatusSource, command: str, args: [str], version: Option<str>, message: str) -> protocol.CodexStatus {
+    let s = missing(message)
+    s.available = true
+    s.source = source
+    s.command = .Some(command.clone())
+    s.args = .Some([a.clone() for a in args])
+    s.version = version.clone()
+    s
+}
+
+fn overridden(o: agent_releases.Override, label: str) -> protocol.CodexStatus {
+    present(.Override, o.command, o.args, .None, "Using overridden ${label} binary at ${o.command}.")
+}
+
+/// For a program that Cowork installed. `newest` is the version we would like to have.
+fn Installed.status(i: Installed, newest: Option<str>, message: str) -> protocol.CodexStatus {
+    let s = present(.Managed, i.command, [], i.version, message)
+    s.pinned_version = newest.clone()
+    if newest.is_some() && i.version.is_some() { s.pin_matches_current = .Some(newest == i.version) }
+    s.managed_path = .Some(i.command.clone())
+    s
+}
+
+fn Installed.using(i: Installed, label: str) -> str { "Using Cowork-managed ${label} runtime ${i.version ?? "(unknown version)"}." }
+
+fn Installed.ready(i: Installed, warning: Option<str>) -> Ready { Ready { command: i.command.clone(), version: i.version.clone(), warning: warning.clone() } }

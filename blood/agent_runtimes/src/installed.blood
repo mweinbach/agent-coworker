@@ -1,0 +1,104 @@
+/// Programs that the user installed, and what they say about their version.
+///
+/// Whatever we find is run with `--version` before anybody approved anything. So nothing may come from a workspace,
+/// where the files are from a repository.
+namespace agent_runtimes
+
+/// What programs said about their version. It counts until the file changes. A file that only starts another one, like
+/// those of mise and Volta, doesn't change with an update: begin with [[KnownVersions.none]] again when the user asks
+/// to look anew.
+pub struct KnownVersions { priv of: Map<str, KnownVersion> }
+
+priv struct KnownVersion { file: std.sys.Stat, version: str }
+
+pub fn KnownVersions.none() -> KnownVersions { KnownVersions { of: Map.new() } }
+
+/// A program that the user installed.
+struct Found { command: str, version: str }
+
+/// How to ask a program for its version.
+struct VersionQuestion {
+    within_ms: u64,
+    /// Whether a program that failed has said nothing.
+    must_succeed: bool,
+    env: std.sys.EnvMap,
+    /// No program from in here runs.
+    roots: Vec<str>,
+}
+
+/// The most that we read of what a program prints.
+priv const MOST_PRINTED: u64 = 64 * 1024
+
+/// All that a program gets of our environment for this. There may be keys in the rest.
+priv const PASSED_ON: [str; 11] = ["HOME", "USERPROFILE", "SystemRoot", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP", "LANG", "PATHEXT", "LOCALAPPDATA", "APPDATA"]
+
+/// Where package managers put programs on macOS and Linux. An app that didn't start from a shell has a `PATH` without
+/// most of these.
+const SYSTEM_DIRS: [str; 4] = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/home/linuxbrew/.linuxbrew/bin"]
+
+/// Whether `path` is one of `roots` or in there, either as it's written or once links are followed.
+fn is_in_any(path: str, roots: [str]) -> bool needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let physical = config.canonicalize_physical(path)
+    for root in roots {
+        for r in [root.clone(), config.canonicalize(root)] { if path == r || std.path.is_under_in(flavor, path, r) { return true } }
+        if config.is_inside(root, path) || config.is_inside(root, physical) { return true }
+    }
+    false
+}
+
+/// The folder that the variable `name` has, if it's absolute. A relative one would depend on where we run.
+fn dir_in(env: std.sys.EnvMap, name: str) -> Option<str> {
+    let dir = (env.get(name) ?? "").trim()
+    if std.path.is_abs_in(std.path.host_flavor(), dir) { .Some(dir.clone()) } else { .None }
+}
+
+fn user_home(env: std.sys.EnvMap) -> Option<str> { config_core.either(dir_in(env, "HOME"), dir_in(env, "USERPROFILE")) }
+
+/// The folders of `PATH` that a program may come from.
+fn path_dirs(env: std.sys.EnvMap, roots: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for entry in std.path.split_paths(env.get("PATH") ?? "") {
+        let dir = entry.trim()
+        if std.path.is_abs_in(std.path.host_flavor(), dir) && !is_in_any(dir, roots) { out.push(dir.clone()) }
+    }
+    out
+}
+
+/// Whether we may run it.
+fn may_run(path: str, roots: [str]) -> bool needs { std.sys.Fs } { is_program(path) && !is_in_any(path, roots) }
+
+/// The first of `programs` that may run and has a version that is `good`.
+fn first_with_version(programs: [str], ask: VersionQuestion, mut known: KnownVersions, read: |str| -> Option<str>, good: |str| -> bool) -> Option<Found>
+    needs { std.sys.Fs, std.sys.Process } {
+    let seen: Set<str> = Set.new()
+    for p in programs {
+        // Several folders may lead to the same file.
+        if !may_run(p, ask.roots) || !seen.insert(config.canonicalize(p)) { continue }
+        let .Some(file) = file_at(p) else { continue }
+        let version: Option<str> = .None
+        if known.of.get_view(p) is .Some(k) { if k.file == file { version = .Some(k.version.clone()) } }
+        if version.is_none() {
+            version = read(printed_by(p, ask))
+            if version is .Some(v) { known.of.insert(p.clone(), KnownVersion { file, version: v.clone() }) }
+        }
+        if version is .Some(v) { if good(v) { return .Some(Found { command: p.clone(), version: v.clone() }) } }
+    }
+    .None
+}
+
+/// What `program --version` prints. Nothing if it doesn't start or isn't done in time.
+priv fn printed_by(program: str, ask: VersionQuestion) -> str needs { std.sys.Fs, std.sys.Process } {
+    let env: Vec<str> = []
+    // It may look for other programs there, such as Node.
+    env.push("PATH=${std.text.join(path_dirs(ask.env, ask.roots), if std.os.target() is .Windows { ";" } else { ":" })}")
+    for name in PASSED_ON { if ask.env.get(name) is .Some(v) { env.push("${name}=${v}") } }
+    // Not where we run, which may be a workspace.
+    let cwd = std.path.parent_in(std.path.host_flavor(), program) catch { NotFound => return "" }
+    let command = std.sys.Command {
+        program: program.clone(), args: ["--version"], cwd, env: .Some(env), stdout: .Capture, stderr: .Capture, timeout_ns: ask.within_ms * 1_000_000,
+    }
+    let out = std.sys.run_bytes(command, MOST_PRINTED) catch { std.sys.IoError { .. } => return "" }
+    if out.timed_out || (ask.must_succeed && out.status != .Code { code: 0 }) { return "" }
+    "${std.text.from_utf8_lossy(out.stdout)}\n${std.text.from_utf8_lossy(out.stderr)}"
+}

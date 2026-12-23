@@ -1,0 +1,106 @@
+/// The versions of the programs, and what they print about them.
+namespace agent_releases
+
+priv const LONGEST_VERSION: u64 = 64
+
+/// Whether `v` can be the name of a folder on every system, and nothing else.
+pub fn is_safe_version(v: str) -> bool {
+    if v.is_empty() || v.len() > LONGEST_VERSION || v.contains("..") || v.ends_with(".") || !is_alphanumeric(v.byte(0)) { return false }
+    for i in 0..v.len() { if !is_alphanumeric(v.byte(i)) && !(v.byte(i) is '.' | '+' | '_' | '-') { return false } }
+    true
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_alphanumeric(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// The order of `1.9.0`, `1.10.0-beta.1` and `1.10.0`.
+pub fn compare_versions(a: str, b: str) -> std.Ordering {
+    let (left, right) = (a.replace("-", ".").split("."), b.replace("-", ".").split("."))
+    for i in 0..std.num.max(left.len(), right.len()) {
+        // What comes before a release has the longer name.
+        if i >= left.len() { return .Greater }
+        if i >= right.len() { return .Less }
+        let (l, r) = (number(left[i]), number(right[i]))
+        match (l, r) {
+            (.Some(x), .Some(y)) => if x != y { return if x < y { .Less } else { .Greater } }
+            (.None, .None) => if left[i] != right[i] { return if left[i] < right[i] { .Less } else { .Greater } }
+            (.Some(_), .None) => return .Greater
+            (.None, .Some(_)) => return .Less
+        }
+    }
+    .Equal
+}
+
+priv fn number(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(if s.starts_with("+") { s[1..] } else { s })?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+/// The first `1.2.3` that Antigravity printed, without what follows it.
+pub fn antigravity_version_in(printed: str) -> Option<str> {
+    for word in words_of(printed) {
+        if three_numbers(leading_numbers(without_start(word, "v"))) is .Some((a, b, c)) { return .Some("${a}.${b}.${c}") }
+    }
+    .None
+}
+
+/// The digits and dots at the start of `word`.
+priv fn leading_numbers(word: str) -> Vec<str> {
+    let end: u64 = 0
+    while end < word.len() && (is_digit(word.byte(end)) || word.byte(end) == '.') { end += 1 }
+    [p.clone() for p in word[0..end].clone().split(".") if p != ""]
+}
+
+priv fn three_numbers(parts: Vec<str>) -> Option<(u64, u64, u64)> {
+    if parts.len() < 3 { return .None }
+    let (.Some(a), .Some(b), .Some(c)) = (number(parts[0]), number(parts[1]), number(parts[2])) else { return .None }
+    .Some((a, b, c))
+}
+
+/// Whether both are versions and `installed` is the older one. What comes after the third number doesn't count.
+pub fn is_older(installed: str, latest: str) -> bool {
+    let (.Some(a), .Some(b)) = (antigravity_version_in(installed), antigravity_version_in(latest)) else { return false }
+    compare_versions(a, b) is .Less
+}
+
+/// The version that Codex printed. None if it isn't Codex that printed it.
+pub fn codex_version_in(printed: str) -> Option<str> {
+    if !std.text.ascii_lower_str(printed).contains("codex") { return .None }
+    for word in words_of(printed) { if codex_version(word) is .Some(v) { return .Some(v) } }
+    .None
+}
+
+priv fn codex_version(word: str) -> Option<str> {
+    let v = without_start(without_start(word, "rust-v"), "v")
+    let end = v.len()
+    while end > 0 && !is_alphanumeric(v.byte(end - 1)) { end = v.floor_char_boundary(end - 1) }
+    v = v[0..end].clone()
+    v = v[0..v.find("+") ?? v.len()].clone()
+    let dash = v.find("-") ?? v.len()
+    let parts = v[0..dash].clone().split(".")
+    if parts.len() != 3 { return .None }
+    let .Some((a, b, c)) = three_numbers(parts) else { return .None }
+    let suffix = if dash < v.len() { v[dash + 1..].clone() } else { "" }
+    let is_plain = suffix != ""
+    for i in 0..suffix.len() { if !is_alphanumeric(suffix.byte(i)) && !(suffix.byte(i) is '.' | '-') { is_plain = false } }
+    .Some(if is_plain { "${a}.${b}.${c}-${suffix}" } else { "${a}.${b}.${c}" })
+}
+
+priv fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in text.chars() {
+        if std.text.is_whitespace(c) {
+            if word != "" { out.push(std.mem.take(mut word)) }
+        } else { std.text.push_char(mut word, c) }
+    }
+    if word != "" { out.push(word) }
+    out
+}
+
+/// `s` without `start`, however often it's there.
+priv fn without_start(s: str, start: str) -> str {
+    let at: u64 = 0
+    while s[at..].starts_with(start) { at += start.len() }
+    s[at..].clone()
+}

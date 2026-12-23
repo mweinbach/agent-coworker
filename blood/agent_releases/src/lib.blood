@@ -1,0 +1,22 @@
+/// `agent_releases`: which releases of the agent programs Cowork runs, and what it checks before it does.
+///
+/// - [[Target]] is a kind of computer, with the names that each vendor has for it.
+/// - [[claude_checksum]] has the checksums of the one release of Claude Code that Cowork installs.
+/// - [[ManifestSource]] says where Antigravity's releases are listed, and [[Release]] is one of them.
+/// - [[Rule]] decides which servers a download may come from.
+/// - [[ProgramReader]] takes the program out of an archive.
+///
+/// Different from Rust on purpose:
+/// - A version may only have letters, digits and `.+_-`, because it becomes the name of a folder. Rust refuses only
+///   slashes and `..`.
+/// - An archive is refused if any entry in it is absolute, has a `..` or links out of it, even though only the
+///   program is ever written. Rust skips such entries. Bytes after its end are refused too.
+/// - Google has no Antigravity for Linux with musl. Rust asks for one all the same, and the user sees a 404.
+/// - Another server for Claude Code needs TLS, or has to be this computer. Rust takes any `http://`.
+namespace agent_releases
+
+/// Why something isn't good enough to use.
+@derive(Eq, Show)
+pub struct Refused { pub message: str }
+
+fn refused(message: str) -> Refused { Refused { message: message.clone() } }

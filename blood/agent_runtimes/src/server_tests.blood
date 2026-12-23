@@ -1,0 +1,113 @@
+/// A server on this computer for the other tests, and a home that is empty.
+namespace agent_runtimes
+
+/// What the server has at `path`.
+struct Page {
+    path: str,
+    status: str = "200 OK",
+    /// More headers, each with its end of line.
+    headers: str = "",
+    body: Vec<u8> = [],
+    /// How much of the body it sends. The rest never comes.
+    sends: u64 = std.u64.MAX,
+    /// Whether it says how long the body is.
+    has_length: bool = true,
+    /// How long it waits before the body, and before it closes.
+    pause_ms: i64 = 0,
+}
+
+fn page(path: str, body: str) -> Page { Page { path: path.clone(), body: std.bytes.of_str(body) } }
+
+fn moved(path: str, to: str) -> Page { Page { path: path.clone(), status: "302 Found", headers: "Location: ${to}\r\n" } }
+
+/// What `work` returns, and the paths that it asked the server for. Both closures get the server's address. They can't
+/// `assert`.
+fn with_server<T: std.Portable>(pages: |str| -> Vec<Page>, work: |str| -> T) -> (T, Vec<str>)
+    needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let base = "http://127.0.0.1:${port}"
+    let all = pages(base)
+    scope {
+        let server = fork { serve(listener, all) }
+        let got = work(base)
+        stop_server(port)
+        (got, server.join_ok())
+    }
+}
+
+priv fn stop_server(port: u16) needs { std.sys.Net } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { std.sys.IoError { .. } => return }
+    std.sys.Net.send(fd, "GET /stop HTTP/1.1\r\n\r\n") ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Answers one connection after the other.
+priv fn serve(listener: std.os.Fd, pages: Vec<Page>) -> Vec<str> needs { std.sys.Net, std.tasks.Tasks } {
+    let seen: Vec<str> = []
+    loop {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return seen }
+        let path = asked_path(fd)
+        if path == "/stop" {
+            std.sys.Net.close_quiet(move fd)
+            return seen
+        }
+        let answer = Page { path: "", status: "404 Not Found" }
+        for p in pages { if p.path == path { answer = p.clone() } }
+        if path != "" { seen.push(path) }
+        let length = if answer.has_length { "Content-Length: ${answer.body.len()}\r\n" } else { "" }
+        std.sys.Net.send(fd, "HTTP/1.1 ${answer.status}\r\n${answer.headers}${length}Connection: close\r\n\r\n") ?? ()
+        std.tasks.sleep(std.time.millis(answer.pause_ms)) ?? ()
+        std.sys.Net.send(fd, answer.body[0..std.num.min(answer.sends, answer.body.len())]) ?? ()
+        std.tasks.sleep(std.time.millis(answer.pause_ms)) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn asked_path(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(got.view_of())
+        if text.contains("\r\n\r\n") { return text.split(" ")[1].clone() }
+        if (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) == 0 { return "" }
+    }
+}
+
+/// For the computer that the tests run on, with `home` as `~/.cowork`.
+fn setup_in(home: str) -> Setup needs { std.sys.Env, std.sys.Fs } fails { inference.CallError } {
+    let s = Setup.of_host(home, std.sys.EnvMap.empty())?
+    s.limits = Limits { headers_ms: 5_000, idle_ms: 5_000, total_ms: 20_000, most_bytes: 1_000_000 }
+    s
+}
+
+fn sha256(text: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(text))
+    std.enc.hex_str(h.finish())
+}
+
+fn sha512(bytes: [u8]) -> str {
+    let h = std.crypto.Sha512.new()
+    h.update(bytes)
+    std.enc.hex_str(h.finish())
+}
+
+/// A program that prints `text`.
+fn script(text: str) -> str { "#!/bin/sh\necho '${text}'\n" }
+
+/// Puts a program at `path`.
+fn put_program(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { config.write_text_atomic(path, text, .Some(0o755))? }
+
+fn text_of(path: str) -> str needs { std.sys.Fs } { config.read_text_bounded(path, 1_000_000) ?? "nothing" }
+
+fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return [] }
+    let out: Vec<str> = [e.name.clone() for e in entries]
+    out.sort()
+    out
+}
+
+fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? true }
+
+fn no_shell() -> bool { std.os.target() is .Windows }

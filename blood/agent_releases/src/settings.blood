@@ -1,0 +1,108 @@
+/// What the environment says about the programs.
+namespace agent_releases
+
+/// The program to run in place of the one that Cowork would choose.
+@derive(Eq)
+pub struct Override { pub command: str, pub args: Vec<str> }
+
+/// `<prefix>_BIN` or else `<prefix>_COMMAND`, with the arguments in `<prefix>_ARGS`.
+priv fn override_in(env: std.sys.EnvMap, prefix: str) -> Option<Override> {
+    let command = (env.get("${prefix}_BIN") ?? env.get("${prefix}_COMMAND") ?? "").trim()
+    if command == "" { return .None }
+    .Some(Override { command: command.clone(), args: override_args(env.get("${prefix}_ARGS") ?? "") })
+}
+
+pub fn codex_override(env: std.sys.EnvMap) -> Option<Override> { override_in(env, "COWORK_CODEX_APP_SERVER") }
+
+pub fn claude_override(env: std.sys.EnvMap) -> Option<Override> { override_in(env, "COWORK_CLAUDE_SDK") }
+
+pub fn antigravity_override(env: std.sys.EnvMap) -> Option<Override> { override_in(env, "COWORK_ANTIGRAVITY_ACP") }
+
+/// The value of `name` without space around it, unless that leaves nothing.
+priv fn set_in(env: std.sys.EnvMap, name: str) -> Option<str> { config_core.non_empty(env.get(name) ?? "") }
+
+/// Which Antigravity to run.
+@derive(Copy, Eq)
+pub enum AntigravityMode {
+    /// One that the user installed if it's new enough, or else Cowork's own.
+    Auto,
+    /// Only one that the user installed.
+    System,
+    /// Only Cowork's own.
+    Managed,
+}
+
+pub fn antigravity_mode(env: std.sys.EnvMap) -> AntigravityMode {
+    match std.text.ascii_lower_str(set_in(env, "COWORK_ANTIGRAVITY_ACP_RUNTIME") ?? "") {
+        "system" => .System
+        "managed" | "download" => .Managed
+        _ => .Auto
+    }
+}
+
+/// The one release of Antigravity that the user wants, if they don't want the latest.
+pub fn wanted_antigravity(env: std.sys.EnvMap) -> Option<str> {
+    let .Some(v) = set_in(env, "COWORK_ANTIGRAVITY_ACP_VERSION") else { return .None }
+    if std.text.eq_ignore_ascii_case(v, "latest") { .None } else { .Some(v) }
+}
+
+/// Whether Antigravity should log in with the credentials of the Google Cloud CLI.
+pub fn wants_google_cloud(env: std.sys.EnvMap) -> bool { is_on(env, "AGY_ADC_AUTH") || is_on(env, "COWORK_ANTIGRAVITY_ADC") }
+
+priv fn is_on(env: std.sys.EnvMap, name: str) -> bool { config_core.one_of(std.text.ascii_lower_str(set_in(env, name) ?? ""), ["1", "true", "yes", "on"]) }
+
+/// The arguments in `raw`, which is a list in JSON, or words as in a shell. In quotes a backslash only counts before
+/// the quote and before another one.
+pub fn override_args(raw: str) -> Vec<str> {
+    let text = raw.trim()
+    if json_texts(text) is .Some(args) { return args }
+    let out: Vec<str> = []
+    let word = ""
+    let quote: Option<u32> = .None
+    let escaped = false
+    for c in text.chars() {
+        if quote is .Some(q) {
+            if escaped {
+                if c != q && c != '\\' { word.push("\\") }
+                std.text.push_char(mut word, c)
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == q {
+                quote = .None
+            } else { std.text.push_char(mut word, c) }
+        } else if c == '"' || c == '\'' {
+            quote = .Some(c)
+        } else if std.text.is_whitespace(c) {
+            if word != "" { out.push(std.mem.take(mut word)) }
+        } else { std.text.push_char(mut word, c) }
+    }
+    if escaped { word.push("\\") }
+    if word != "" { out.push(word) }
+    out
+}
+
+/// The texts in a list of nothing else.
+priv fn json_texts(text: str) -> Option<Vec<str>> {
+    if !text.starts_with("[") { return .None }
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    if !(v is .List { .. }) { return .None }
+    let out: Vec<str> = []
+    for item in loose.items_of(v) {
+        let .Some(s) = item.as_str() else { return .None }
+        out.push(s)
+    }
+    .Some(out)
+}
+
+/// `NO_PROXY` with this computer in it, so that no proxy gets what is meant for a server of Cowork's own.
+pub fn no_proxy_with_loopback(existing: str) -> str {
+    let out: Vec<str> = []
+    for part in existing.split(",") { if part.trim() != "" { out.push(part.trim()) } }
+    for host in ["127.0.0.1", "localhost", "::1"] {
+        let there = false
+        for part in out { if std.text.eq_ignore_ascii_case(part, host) { there = true } }
+        if !there { out.push(host.clone()) }
+    }
+    std.text.join(out, ",")
+}

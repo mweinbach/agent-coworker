@@ -1,0 +1,289 @@
+/// Installs, from a server on this computer.
+namespace agent_runtimes
+
+priv fn agent(version: str, url: str, text: str) -> Artifact {
+    Artifact {
+        version: version.clone()
+        download: Download { label: "Agent", url: url.clone(), rule: .Anywhere { or_here: true }, checksum: .Sha256 { hex: sha256(text) }, user_agent: "test" }
+    }
+}
+
+priv fn agent_store(setup: Setup) -> Store { Store.new(setup, "agent", "agent", "Agent") }
+
+/// What is left of installs that aren't done.
+priv fn leftovers(s: Store) -> Vec<str> needs { std.sys.Fs } { names_in(config.join(s.root, ".staging")) }
+
+test "the first install, and the next turn" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let t = std.r#test.TempDir.with_prefix("runtimes")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let setup = setup_in(t.path())?
+            let s = agent_store(setup)
+            let (got, seen) = with_server({ _b => [page("/agent", "one")] }, { base =>
+                let a = agent("1.2.3", "${base}/agent", "one")
+                (try s.ready(a, setup), try s.ready(a, setup))
+            })?
+            assert seen == ["/agent"]
+            let (first, second) = (got.0?, got.1?)
+            assert first.command == second.command && first.version == .Some("1.2.3") && first.warning.is_none() && first.args.is_empty()
+            assert text_of(first.command) == "one" && is_program(first.command)
+            for p in [s.version_path("1.2.3"), s.current_path()] {
+                assert text_of(p) == "one"
+                assert text_of("${p}.version") == "1.2.3\n"
+            }
+            assert leftovers(s) == []
+        }
+    }
+}
+
+test "what isn't what it should be is not installed" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let t = std.r#test.TempDir.with_prefix("runtimes")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let setup = setup_in(t.path())?
+            setup.limits.idle_ms = 300
+            setup.limits.most_bytes = 1_000
+            let s = agent_store(setup)
+            let whole = "whole".repeat(100)
+            let long = "x".repeat(2_000)
+            let pages: Vec<Page> = [
+                page("/wrong", "another program")
+                Page { path: "/cut", body: std.bytes.of_str(whole), sends: 100 }
+                Page { path: "/cut-without-length", body: std.bytes.of_str(whole), sends: 100, has_length: false }
+                Page { path: "/stops", body: std.bytes.of_str(whole), sends: 100, pause_ms: 700 }
+                page("/long", long)
+                Page { path: "/long-without-length", body: std.bytes.of_str(long), has_length: false }
+                moved("/away", "http://example.invalid/agent")
+                moved("/file", "file:///etc/passwd")
+                moved("/round", "/round")
+                Page { path: "/broken", status: "503 Service Unavailable" }
+            ]
+            let cases: [(str, str); 11] = [
+                ("/wrong", "failed SHA-256 checksum verification"),
+                ("/cut", "Failed to download Agent: "),
+                ("/cut-without-length", "failed SHA-256 checksum verification"),
+                ("/stops", "nothing came for 300 ms"),
+                ("/long", "more than 1000 bytes"),
+                ("/long-without-length", "more than 1000 bytes"),
+                ("/away", "a server we don't trust"),
+                ("/file", "a server we don't trust"),
+                ("/round", "more than 10 times"),
+                ("/broken", "status 503"),
+                ("/missing", "status 404"),
+            ]
+            for (path, says) in cases {
+                let (got, _) = with_server({ _b => pages.clone() }, { base => try s.ready(agent("1.0.0", "${base}${path}", whole), setup) })?
+                let .Err(e) = got else { fail std.Malformed { at: 0 } }
+                assert e.message.starts_with("Failed to install the Cowork-managed Agent runtime 1.0.0: ") && e.message.contains(says)
+                assert !is_there(s.version_path("1.0.0")) && !is_there(s.current_path())
+                assert leftovers(s) == [] && s.installed("1.0.0").is_none()
+            }
+        }
+    }
+}
+
+test "a download that never ends, and one that is cancelled" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let t = std.r#test.TempDir.with_prefix("runtimes")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            for (cancel_ms, total_ms, kind) in [(3_000i64, 200u64, inference.CallErrorKind.TimedOut), (150, 10_000, inference.CallErrorKind.Aborted)] {
+                let setup = setup_in(t.path())?
+                setup.limits.total_ms = total_ms
+                let s = agent_store(setup)
+                let slow = Page { path: "/agent", body: std.bytes.of_str("whole"), sends: 2, pause_ms: 800 }
+                let began = std.sys.Clock.now()
+                let (got, _) = with_server({ _b => [slow.clone()] }, { base => kind_of_failure(s, agent("1.0.0", "${base}/agent", "whole"), setup, std.num.min(cancel_ms, 600)) })?
+                assert got == .Some(kind)
+                assert std.sys.Clock.now() - began < 5_000_000_000
+                assert leftovers(s) == [] && s.installed("1.0.0").is_none()
+            }
+        }
+    }
+}
+
+/// How the install fails if it's cancelled after `cancel_ms`.
+priv fn kind_of_failure(s: Store, a: Artifact, setup: Setup, cancel_ms: i64) -> Option<inference.CallErrorKind>
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let kind: std.sync.Mutex<Option<inference.CallErrorKind>> = std.sync.Mutex.new(.None)
+    scope {
+        let token = std.tasks.scope_token()
+        let call = fork { note_failure(s, a, setup, kind) }
+        let stop = fork { cancel_after(token, cancel_ms) }
+        call.join_ok()
+        stop.join_ok()
+    }
+    std.sync.Mutex.into_inner(move kind)
+}
+
+priv fn note_failure(s: Store, a: Artifact, setup: Setup, kind: std.sync.Mutex<Option<inference.CallErrorKind>>)
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if (try s.ready(a, setup)) is .Err(e) { kind.with { mut k => k = .Some(e.kind) } }
+}
+
+priv fn cancel_after(token: std.tasks.CancelToken, ms: i64) needs { std.tasks.Tasks } {
+    std.tasks.sleep(std.time.millis(ms)) ?? ()
+    token.cancel()
+}
+
+test "two installs at once download it once" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let t = std.r#test.TempDir.with_prefix("runtimes")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let setup = setup_in(t.path())?
+            let s = agent_store(setup)
+            let slow = Page { path: "/agent", body: std.bytes.of_str("one"), pause_ms: 300 }
+            let (both, seen) = with_server({ _b => [slow.clone()] }, { base =>
+                let a = agent("1.0.0", "${base}/agent", "one")
+                scope {
+                    let x = fork { command_of(s, a, setup) }
+                    let y = fork { command_of(s, a, setup) }
+                    (x.join_ok(), y.join_ok())
+                }
+            })?
+            assert seen == ["/agent"]
+            let (x, y) = both
+            assert x == y && text_of(x) == "one" && leftovers(s) == []
+        }
+    }
+}
+
+priv fn command_of(s: Store, a: Artifact, setup: Setup) -> str
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    match (try s.ready(a, setup)) { .Ok(r) => r.command, .Err(e) => e.message }
+}
+
+test "a newer version replaces the old one, and stays away if it can't be had" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let t = std.r#test.TempDir.with_prefix("runtimes")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let setup = setup_in(t.path())?
+            let s = agent_store(setup)
+            let pages: Vec<Page> = [page("/old", "old"), page("/new", "new"), page("/again", "again")]
+            let (commands, _) = with_server({ _b => pages.clone() }, { base =>
+                // What each step runs, and what `current` and the new version are then.
+                let out: Vec<str> = []
+                for (version, path, text, force) in [
+                    ("1.0.0", "old", "old", false), ("2.0.0", "gone", "new", false), ("2.0.0", "new", "new", false), ("2.0.0", "again", "again", false),
+                    ("2.0.0", "again", "again", true), ("1.0.0", "gone", "old", false),
+                ] {
+                    let a = agent(version, "${base}/${path}", text)
+                    let done: Result<Ready, inference.CallError> = try { if force { s.install(a, true, setup)?.ready(.None) } else { s.ready(a, setup)? } }
+                    let .Ok(r) = done else { continue }
+                    out.push("${text_of(r.command)} ${r.version ?? ""} ${text_of(s.current_path())} ${text_of(s.version_path("2.0.0"))} ${r.warning ?? "fine"}")
+                }
+                out
+            })?
+            let failed_step = commands[1].clone()
+            assert failed_step.starts_with("old 1.0.0 old nothing Failed to install the Cowork-managed Agent runtime 2.0.0, so the installed 1.0.0 is used: ")
+            assert failed_step.contains("status 404")
+            assert commands[0] == "old 1.0.0 old nothing fine" && commands[2] == "new 2.0.0 new new fine" && commands[3] == commands[2]
+            assert commands[4] == "again 2.0.0 again again fine"
+            // The old one was still there to go back to.
+            assert commands[5].starts_with("old 1.0.0 ")
+        }
+    }
+}
+
+test "old versions go, but not the one in use" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let t = std.r#test.TempDir.with_prefix("runtimes")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let setup = setup_in(t.path())?
+            let s = agent_store(setup)
+            let versions = config.join(s.root, "versions")
+            for v in ["1.9.0", "1.10.0", "1.11.0", "1.12.0"] { put_program(s.version_path(v), v)? }
+            let (got, _) = with_server({ _b => [page("/agent", "x")] }, { base => try s.install(agent("1.2.0", "${base}/agent", "x"), false, setup) })?
+            assert got.is_ok()
+            assert names_in(versions) == ["1.11.0", "1.12.0", "1.2.0"]
+            assert text_of(s.current_path()) == "x"
+        }
+    }
+}
+
+test "what a killed install left behind" {
+    if no_shell() { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let t = std.r#test.TempDir.with_prefix("runtimes")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let setup = setup_in(t.path())?
+            let s = agent_store(setup)
+            for name in ["dead", "alive"] { put_program(config.join(s.root, ".staging/${name}/download"), "part")? }
+            let old = std.sys.Command {
+                program: "/usr/bin/touch", args: ["-t", "202001010000", config.join(s.root, ".staging/dead")], cwd: "/", stdout: .Capture, stderr: .Capture, timeout_ns: 0,
+            }
+            assert std.sys.run_bytes(old, 100)?.status == .Code { code: 0 }
+            // An empty place and a marker without a program are no install either.
+            config.write_text_atomic("${s.current_path()}.version", "1.0.0\n", .None)?
+            assert s.installed("1.0.0").is_none()
+            let (got, seen) = with_server({ _b => [page("/agent", "x")] }, { base => try s.ready(agent("1.0.0", "${base}/agent", "x"), setup) })?
+            assert got.is_ok() && seen == ["/agent"]
+            // Rust may be busy with the other one.
+            assert leftovers(s) == ["alive"]
+        }
+    }
+}
+
+test "archives, honest and not" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let t = std.r#test.TempDir.with_prefix("runtimes")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let setup = setup_in(config.join(t.path(), "home/.cowork"))?
+            let s = agent_store(setup)
+            let cases: [(str, str, bool); 5] = [
+                ("bin/agent", "good", true), ("../../../../agent", "bad", false), ("${t.path()}/agent", "bad", false), ("a/../../agent", "bad", false), ("other", "none", false),
+            ]
+            for (name, text, is_good) in cases {
+                let archive = packed(name, text)?
+                let p = Page { path: "/agent.tar.gz", body: archive.clone() }
+                let (got, _) = with_server({ _b => [p.clone()] }, { base =>
+                    let a = agent("1.0.0", "${base}/agent.tar.gz", "")
+                    a.names = ["agent"]
+                    a.download.checksum = .Sha512 { hex: sha512(archive) }
+                    try s.install(a, true, setup)
+                })?
+                assert got.is_ok() == is_good
+                assert text_of(s.version_path("1.0.0")) == "good" && leftovers(s) == []
+                assert names_in(t.path()) == ["home"] && names_in(config.join(t.path(), "home")) == [".cowork"]
+            }
+        }
+    }
+}
+
+/// A `.tar.gz` with one file.
+fn packed(name: str, text: str) -> Vec<u8> fails { tar.Error } {
+    let out: Vec<u8> = []
+    let w = tar.Writer.with_options(tar.Options.raw())
+    let header = tar.Header.file(name, 0)
+    header.size = text.len()
+    w.write_entry(header, std.bytes.of_str(text), mut out)?
+    w.finish(mut out)?
+    std.compress.gzip.compress(out)
+}
+
+test "Windows runs the version itself, and names that aren't versions" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let t = std.r#test.TempDir.with_prefix("runtimes")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let setup = setup_in(t.path())?
+            setup.target = agent_releases.Target.parse("win32", "x64", false)?
+            let s = agent_store(setup)
+            for v in ["", "..", "a/b", "1.0.0/../..", "C:x"] {
+                let .Err(e) = try s.install(agent(v, "http://127.0.0.1:1/agent", "x"), false, setup) else { fail std.Malformed { at: 0 } }
+                assert e.message == "Invalid Agent version: ${v}"
+            }
+            let (got, _) = with_server({ _b => [page("/agent", "x")] }, { base => try s.ready(agent("1.0.0", "${base}/agent", "x"), setup) })?
+            let r = got?
+            assert r.command == s.version_path("1.0.0") && r.command.ends_with("agent.exe") && r.command.contains("win32-x64")
+            assert text_of(s.current_path()) == "x"
+        }
+    }
+}

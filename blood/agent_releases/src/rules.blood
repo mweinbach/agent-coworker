@@ -1,0 +1,41 @@
+/// Which servers a download may come from.
+namespace agent_releases
+
+@derive(Copy, Eq)
+pub enum Rule {
+    /// Any server with TLS. With `or_here` also this computer without it.
+    Anywhere { or_here: bool },
+    /// Google's servers for releases.
+    GoogleReleases,
+    /// Those, and the server that lists Antigravity's releases.
+    GoogleManifests,
+}
+
+/// Whether a request may go to `url`. That goes for where a redirect leads, too.
+pub fn Rule.allows(r: Rule, url: std.url.Url) -> bool {
+    if url.userinfo != "" || url.host == "" { return false }
+    match r {
+        .Anywhere { or_here } => url.scheme == "https" || (or_here && url.scheme == "http" && is_here(url))
+        .GoogleReleases => url.scheme == "https" && has_google_releases(url.host)
+        .GoogleManifests => url.scheme == "https" && (has_google_releases(url.host) || is_manifest_server(url))
+    }
+}
+
+priv fn has_google_releases(host: str) -> bool {
+    config_core.one_of(host, ["storage.googleapis.com", "dl.google.com", "antigravity.google"]) || host.ends_with(".antigravity.google") || host.ends_with(".gvt1.com")
+}
+
+priv fn is_manifest_server(url: std.url.Url) -> bool {
+    let base = std.url.parse(ANTIGRAVITY_MANIFESTS) catch { std.Malformed { .. } => return false }
+    url.host == base.host && url.port == base.port
+}
+
+priv fn is_here(url: std.url.Url) -> bool { config_core.one_of(url.host, ["127.0.0.1", "[::1]", "localhost"]) }
+
+/// `raw` as a URL, if `rule` allows it. A redirect is relative to `from`.
+pub fn checked_url(raw: str, from: Option<std.url.Url>, rule: Rule) -> Option<std.url.Url> {
+    let text = raw.trim()
+    for c in text.chars() { if c < 32 || (c >= 127 && c < 160) { return .None } }
+    let url = try { if from is .Some(base) { base.resolve(text)? } else { std.url.parse(text)? } } catch { std.Malformed { .. } => return .None }
+    if rule.allows(url) { .Some(url) } else { .None }
+}

@@ -1,0 +1,23 @@
+/// `agent_runtimes`: downloads, installs and finds the agent programs, Codex, Claude Code and Antigravity. Ported
+/// from `managed_runtime.rs`, `claude_sdk/installer.rs`, `antigravity_acp/installer.rs` and
+/// `codex_app_server/isolation.rs` in `crates/cowork-providers/src`.
+///
+/// `agent_releases` has everything that needs no files, network or processes. The `caps` are mostly what
+/// `model_http` declares.
+Package {
+    name: "agent_runtimes"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Tty]
+    deps: [
+        Dep { name: "agent_program", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "agent_releases" }
+        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "config_core" }
+        Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "protocol" }
+    ]
+    test_deps: [Dep { name: "loose" }, Dep { name: "tar" }]
+    ffi: Ffi {}
+}

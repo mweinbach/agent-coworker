@@ -29,6 +29,7 @@ pub fn main() -> u8 {
                 check_inference()
                 check_agent_programs()
                 if specs is .Some(all) { check_providers(all) }
+                check_agent_runtimes()
             }
         }
     }
@@ -127,6 +128,27 @@ priv fn check_providers(specs: config_core.ProviderSpecs) needs { std.sys.Host, 
         reached(try providers.step(specs.of(.Lmstudio), request, catalog, model_http.ProxySettings.from_env(env), mut providers.AwsLogin.from_env("", env)))
         let _ = providers.probe_google(specs.of(.Google), "m", "k", .None, model_http.ProxySettings.none(), 1_000)
     }
+}
+
+priv fn check_agent_runtimes() needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks } {
+    let env = std.sys.Env.snapshot()
+    let setup = agent_runtimes.Setup.of_host("/nowhere", env) catch { inference.CallError { .. } => return }
+    let known = agent_runtimes.KnownVersions.none()
+    provide { model_http.SystemTls, model_http.KeptConnections } {
+        reached(try agent_runtimes.ready_codex(setup, env, [], mut known))
+        reached(try agent_runtimes.ready_claude(setup, env))
+        reached(try agent_runtimes.ready_antigravity(setup, env, [], mut known))
+        reached(try agent_runtimes.update_claude(setup, env, true))
+        reached(try agent_runtimes.update_antigravity(setup, env, [], mut known, true))
+        reached(try agent_runtimes.refresh_antigravity(setup, env))
+    }
+    let _ = agent_runtimes.codex_status(setup, env, [], mut known)
+    let _ = agent_runtimes.claude_status(setup, env)
+    let _ = agent_runtimes.antigravity_status(setup, env, [], mut known)
+    reached(try agent_runtimes.codex_env("/nowhere", env, "/"))
+    reached(try agent_runtimes.claude_env("/nowhere", env, .None, "/"))
+    reached(try agent_runtimes.antigravity_env("/nowhere", env, .None, "/"))
+    reached(try agent_runtimes.prepare_gemini_dir("/nowhere", false))
 }
 
 priv layer NoStream: inference.StreamOutput {

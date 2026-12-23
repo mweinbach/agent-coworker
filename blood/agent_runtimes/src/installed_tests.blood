@@ -1,0 +1,176 @@
+/// Finding what the user installed. The programs are shell scripts.
+namespace agent_runtimes
+
+/// A place for tests with a workspace, a user's home and a folder on `PATH`.
+priv struct Place { dir: str, setup: Setup, env: std.sys.EnvMap, roots: Vec<str> }
+
+priv fn place(dir: str) -> Place needs { std.sys.Env, std.sys.Fs } fails { inference.CallError, std.Malformed } {
+    let at = config.canonicalize(dir)
+    let env = std.sys.EnvMap.from([
+        ("PATH", "${at}/work/bin:.:node_modules/.bin:${at}/bin:/usr/bin:/bin"), ("HOME", "${at}/home"), ("OPENAI_API_KEY", "k"), ("LANG", "C"),
+    ])?
+    Place { dir: at.clone(), setup: setup_in("${at}/home/.cowork")?, env, roots: ["${at}/work"] }
+}
+
+/// What is found, without the start of the path.
+priv fn codex_in(p: Place, mut known: KnownVersions) -> str needs { std.sys.Fs, std.sys.Process } {
+    let s = codex_status(p.setup, p.env, p.roots, mut known)
+    if s.available { "${(s.command ?? "").replace(p.dir, "")} ${s.version ?? ""}" } else { "none" }
+}
+
+priv fn agy_in(p: Place) -> str needs { std.sys.Fs, std.sys.Process } {
+    match find_antigravity(p.setup, p.env, p.roots, mut KnownVersions.none()) { .Some(f) => "${f.command.replace(p.dir, "")} ${f.version}", .None => "none" }
+}
+
+/// Whether this computer has a Codex or Antigravity where every user would find it. Then these tests can't say that
+/// none is there.
+priv fn has_own(name: str) -> bool needs { std.sys.Fs } {
+    for d in SYSTEM_DIRS { if is_there("${d}/${name}") { return true } }
+    name == "codex" && is_there("/Applications/Codex.app")
+}
+
+test "nothing from the workspace is run" {
+    if no_shell() { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("runtimes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = place(t.path())?
+        let trap = "#!/bin/sh\ntouch '${p.dir}/ran'\necho codex-cli 9.9.9\n"
+        for at in ["work/bin/codex", "work/bin/agy", "work/tools/codex", "work/tools/agy", "home/.cowork/codex/codex"] { put_program("${p.dir}/${at}", trap)? }
+        std.sys.Fs.make_dir_all("${p.dir}/bin")?
+        std.sys.Fs.make_dir_all("${p.dir}/home/.local")?
+        // Links that lead into the workspace, and one in it that leads out.
+        std.sys.Fs.symlink("${p.dir}/work/tools/codex", "${p.dir}/bin/codex")?
+        std.sys.Fs.symlink("${p.dir}/work/tools/agy", "${p.dir}/bin/agy")?
+        std.sys.Fs.symlink("${p.dir}/work/tools", "${p.dir}/home/.local/bin")?
+        std.sys.Fs.symlink("${p.dir}/home/.cowork/codex", "${p.dir}/home/.bun")?
+        let (codex, agy) = (codex_in(p, mut KnownVersions.none()), agy_in(p))
+        assert !codex.contains("9.9.9") && !agy.contains("9.9.9") && !is_there("${p.dir}/ran")
+        if !has_own("codex") {
+            assert codex == "none"
+            let .Err(e) = try ready_codex(p.setup, p.env, p.roots, mut KnownVersions.none()) else { fail std.Malformed { at: 0 } }
+            assert e.message == CODEX_MISSING
+        }
+        if !has_own("agy") { assert agy == "none" }
+        assert is_in_any("${p.dir}/work/link/x", p.roots) && !is_in_any("${p.dir}/works", p.roots) && is_in_any("${p.dir}/work", p.roots)
+    }
+}
+
+test "Codex on PATH, and what is remembered about it" {
+    if no_shell() { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("runtimes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = place(t.path())?
+        let known = KnownVersions.none()
+        put_program("${p.dir}/bin/codex", "#!/bin/sh\necho x >> '${p.dir}/asked'\necho codex-cli 1.2.3\n")?
+        put_program("${p.dir}/home/.bun/bin/codex", script("codex-cli 5.0.0"))?
+        assert codex_in(p, mut known) == "/bin/codex 1.2.3" && codex_in(p, mut known) == "/bin/codex 1.2.3"
+        assert text_of("${p.dir}/asked") == "x\n"
+        // An update. It has another length, for file systems with coarse times.
+        put_program("${p.dir}/bin/codex", "#!/bin/sh\necho x >> '${p.dir}/asked'\necho codex-cli 1.10.0-alpha.2\n")?
+        assert codex_in(p, mut known) == "/bin/codex 1.10.0-alpha.2" && text_of("${p.dir}/asked") == "x\nx\n"
+        let r = ready_codex(p.setup, p.env, p.roots, mut known)?
+        assert r.args == ["app-server", "--listen", "stdio://"] && r.version == .Some("1.10.0-alpha.2")
+        // These aren't it, or don't work.
+        for bad in [script("other 1.2.3"), "#!/bin/sh\necho codex-cli 1.2.3\nexit 1\n", "#!/nowhere/sh\n", "", script("codex-cli")] {
+            put_program("${p.dir}/bin/codex", bad)?
+            assert codex_in(p, mut known) == "/home/.bun/bin/codex 5.0.0"
+        }
+        config.write_text_atomic("${p.dir}/bin/codex", script("codex-cli 1.2.3"), .Some(0o644))?
+        assert codex_in(p, mut known) == "/home/.bun/bin/codex 5.0.0"
+        let own = Place { dir: p.dir, setup: p.setup, env: std.sys.EnvMap.from([("COWORK_CODEX_APP_SERVER_BIN", "/x/codex")])?, roots: [] }
+        assert codex_status(own.setup, own.env, own.roots, mut known).message == "Using overridden Codex app-server binary at /x/codex."
+    }
+}
+
+test "a program that is asked for its version gets no keys, and not for long" {
+    if no_shell() { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("runtimes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = place(t.path())?
+        put_program("${p.dir}/bin/codex", "#!/bin/sh\n/usr/bin/env > '${p.dir}/env'\npwd > '${p.dir}/cwd'\necho codex-cli 1.2.3 >&2\n")?
+        assert codex_in(p, mut KnownVersions.none()) == "/bin/codex 1.2.3"
+        let env = text_of("${p.dir}/env")
+        assert !env.contains("OPENAI_API_KEY") && env.contains("HOME=${p.dir}/home\n") && env.contains("LANG=C\n")
+        assert env.contains("PATH=${p.dir}/bin:/usr/bin:/bin\n") && text_of("${p.dir}/cwd") == "${p.dir}/bin\n"
+        put_program("${p.dir}/bin/codex", "#!/bin/sh\necho codex-cli 1.2.3\nsleep 30\n")?
+        put_program("${p.dir}/home/.bun/bin/codex", script("codex-cli 5.0.0"))?
+        let began = std.sys.Clock.now()
+        assert codex_in(p, mut KnownVersions.none()) == "/home/.bun/bin/codex 5.0.0"
+        assert std.sys.Clock.now() - began < 15_000_000_000
+    }
+}
+
+test "Codex from npm, nvm and mise" {
+    if no_shell() { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("runtimes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = place(t.path())?
+        let (name, triple) = p.setup.target.codex_package()
+        let nvm = "${p.dir}/home/.nvm/versions/node"
+        for v in ["v9.0.0", "v22.1.0"] {
+            let scope = "${nvm}/${v}/lib/node_modules/@openai"
+            put_program("${scope}/codex/bin/codex.js", "#!/nowhere/node\n")?
+            put_program("${scope}/${name}/vendor/${triple}/bin/codex", script("codex-cli 0.${if v == "v9.0.0" { "9" } else { "22" }}.0"))?
+            std.sys.Fs.make_dir_all("${nvm}/${v}/bin")?
+            std.sys.Fs.symlink("../lib/node_modules/@openai/codex/bin/codex.js", "${nvm}/${v}/bin/codex")?
+        }
+        let inside = "/home/.nvm/versions/node/v22.1.0/lib/node_modules/@openai"
+        assert codex_in(p, mut KnownVersions.none()) == "${inside}/${name}/vendor/${triple}/bin/codex 0.22.0"
+        put_program("${p.dir}${inside}/codex/vendor/${triple}/bin/codex", script("codex-cli 0.23.0"))?
+        assert codex_in(p, mut KnownVersions.none()) == "${inside}/codex/vendor/${triple}/bin/codex 0.23.0"
+        // Like mise, which does what its name says.
+        put_program("${p.dir}/mise", "#!/bin/sh\ncase \"$$0\" in */codex) echo codex-cli 0.30.0;; *) echo mise 1.0.0;; esac\n")?
+        std.sys.Fs.make_dir_all("${p.dir}/home/.local/share/mise/shims")?
+        std.sys.Fs.symlink("${p.dir}/mise", "${p.dir}/home/.local/share/mise/shims/codex")?
+        assert codex_in(p, mut KnownVersions.none()) == "/home/.local/share/mise/shims/codex 0.30.0"
+    }
+}
+
+test "where Codex is on Windows" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("runtimes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = config.canonicalize(t.path())
+        let target = agent_releases.Target.parse("win32", "arm64", false)?
+        let env = std.sys.EnvMap.from([("USERPROFILE", "${dir}/me"), ("APPDATA", "${dir}/roaming"), ("LOCALAPPDATA", "${dir}/local")])?
+        let places = codex_places(target, env, [])
+        assert config_core.one_of(config.join(dir, "roaming/npm/codex.cmd"), places) && config_core.one_of(config.join(dir, "me/scoop/shims/codex.exe"), places)
+        assert !config_core.one_of("/usr/bin/codex", places)
+        let package = config.join(dir, "roaming/npm/node_modules/@openai/codex")
+        put_program(config.join(dir, "roaming/npm/codex.cmd"), "@echo off")?
+        assert codex_in_npm(config.join(dir, "roaming/npm/codex.cmd"), target, []).is_none()
+        put_program(config.join(package, "bin/codex.js"), "")?
+        let native = config.join(package, "node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc/bin/codex.exe")
+        put_program(native, "")?
+        assert codex_in_npm(config.join(dir, "roaming/npm/codex.cmd"), target, []) == .Some(native.clone())
+        assert codex_in_npm(config.join(dir, "roaming/npm/codex.cmd"), target, [package]).is_none()
+    }
+}
+
+test "an Antigravity that is new enough" {
+    if no_shell() { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let t = std.r#test.TempDir.with_prefix("runtimes")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let p = place(t.path())?
+            put_program("${p.dir}/bin/agy", script("1.4.9"))?
+            put_program("${p.dir}/home/.local/bin/agy", "#!/bin/sh\necho agy v1.5.0-rc.1\nexit 3\n")?
+            assert agy_in(p) == "/home/.local/bin/agy 1.5.0"
+            let r = ready_antigravity(p.setup, p.env, p.roots, mut KnownVersions.none())?
+            assert r.version == .Some("1.5.0") && r.args.is_empty()
+            let s = antigravity_status(p.setup, p.env, p.roots, mut KnownVersions.none())
+            assert s.source is .System && s.message == "Using installed Antigravity CLI 1.5.0 at ${p.dir}/home/.local/bin/agy."
+            put_program("${p.dir}/home/.local/bin/agy", script("1.0.0"))?
+            if has_own("agy") { return }
+            let only = p.env.set("COWORK_ANTIGRAVITY_ACP_RUNTIME", "system")?
+            let .Err(e) = try ready_antigravity(p.setup, only, p.roots, mut KnownVersions.none()) else { fail std.Malformed { at: 0 } }
+            assert e.message.starts_with("No compatible Antigravity CLI (agy >= 1.5.0) was found.")
+            assert antigravity_status(p.setup, only, p.roots, mut KnownVersions.none()).message == e.message
+        }
+    }
+}

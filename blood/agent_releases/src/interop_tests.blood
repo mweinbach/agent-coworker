@@ -1,0 +1,120 @@
+/// Rust and Blood must do the same with the same input. `fixtures/interop` in `crates/cowork-providers/tests` has the
+/// inputs and what Rust makes of them, see `blood_interop_tests.rs` in `src/managed_runtime`,
+/// `src/antigravity_acp/installer` and `src/codex_app_server/isolation` there.
+namespace agent_releases
+
+priv fn managed(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    interop.cases("managed_runtime", name)?
+}
+
+priv fn antigravity(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    interop.cases("antigravity_releases", name)?
+}
+
+priv fn check_same(c: std.json.Value, blood: std.json.Value, key: str) { assert interop.difference(c.encode(), blood, interop.get(c, key)) == .None }
+
+priv fn text_or_null(s: Option<str>) -> std.json.Value { if s is .Some(v) { loose.text(v) } else { std.json.Value.Null } }
+
+priv fn is_true(v: std.json.Value, key: str) -> bool { interop.get(v, key).as_bool() ?? false }
+
+priv fn env_in(c: std.json.Value) -> std.sys.EnvMap fails { std.Malformed } {
+    let env = std.sys.EnvMap.empty()
+    let set = config_core.object_of(interop.get(c, "env")) ?? Map.new()
+    for k in set.keys_view() { env = env.set(k, (set.get_cloned(k) ?? std.json.Value.Null).as_str() ?? "")? }
+    env
+}
+
+test "targets and checksums are the same" {
+    provide { std.sys.Host } {
+        for c in managed("targets")? {
+            let input = interop.get(c, "input")
+            match (try Target.parse(interop.str_in(input, "platform"), interop.str_in(input, "arch"), is_true(input, "musl"))) {
+                .Err(e) => check_same(c, loose.text(e.message), "error")
+                .Ok(t) => {
+                    check_same(c, loose.text(t.dir_name()), "dir")
+                    check_same(c, loose.text(t.program_name("claude")), "program")
+                    check_same(c, loose.text(t.claude_key()), "claude")
+                    check_same(c, loose.text(claude_checksum(t)?), "checksum")
+                    check_same(c, loose.text(CLAUDE_VERSION), "version")
+                }
+            }
+        }
+        for c in antigravity("keys")? {
+            check_same(c, loose.text(Target.parse(interop.str_in(c, "platform"), interop.str_in(c, "arch"), false)?.antigravity_key()?), "key")
+        }
+    }
+}
+
+test "arguments are the same" {
+    provide { std.sys.Host } {
+        for c in managed("args")? { check_same(c, loose.list([loose.text(a) for a in override_args(interop.str_in(c, "raw"))]), "args") }
+        for c in managed("overrides")? {
+            let command: Option<str> = if claude_override(env_in(c)?) is .Some(o) { .Some(o.command.clone()) } else { .None }
+            check_same(c, text_or_null(command), "command")
+        }
+        for c in managed("no_proxy")? { check_same(c, loose.text(no_proxy_with_loopback(interop.str_in(c, "raw"))), "merged") }
+        for c in managed("logins")? { check_same(c, loose.flag(is_claude_login(interop.str_in(c, "secret"))), "login") }
+    }
+}
+
+test "the order of versions is the same" {
+    provide { std.sys.Host } {
+        for c in managed("order")? {
+            let order: i64 = match compare_versions(interop.str_in(c, "a"), interop.str_in(c, "b")) { .Less => -1, .Equal => 0, .Greater => 1 }
+            check_same(c, std.json.Value.from_i64(order), "order")
+        }
+        for c in antigravity("older")? { check_same(c, loose.flag(is_older(interop.str_in(c, "installed"), interop.str_in(c, "latest"))), "older") }
+    }
+}
+
+test "printed versions are the same" {
+    provide { std.sys.Host } {
+        for c in antigravity("versions")? { check_same(c, text_or_null(antigravity_version_in(interop.str_in(c, "printed"))), "version") }
+        for c in interop.cases("codex_releases", "versions")? { check_same(c, text_or_null(codex_version_in(interop.str_in(c, "printed"))), "version") }
+    }
+}
+
+test "the servers are the same" {
+    provide { std.sys.Host } {
+        let rules: [(str, Rule); 4] = [
+            ("tls", .Anywhere { or_here: false }), ("tls_or_here", .Anywhere { or_here: true }), ("releases", .GoogleReleases), ("manifests", .GoogleManifests),
+        ]
+        for c in antigravity("urls")? {
+            for (name, rule) in rules { check_same(c, loose.flag(checked_url(interop.str_in(c, "url"), .None, rule).is_some()), name) }
+        }
+    }
+}
+
+test "settings are the same" {
+    provide { std.sys.Host } {
+        for c in antigravity("settings")? {
+            let env = env_in(c)?
+            check_same(c, loose.text(match antigravity_mode(env) { .Auto => "auto", .System => "system", .Managed => "managed" }), "mode")
+            check_same(c, text_or_null(wanted_antigravity(env)), "version")
+            check_same(c, loose.flag(wants_google_cloud(env)), "adc")
+            let source = try ManifestSource.of(env)
+            let url: Option<str> = .None
+            if source is .Ok(s) {
+                url = .Some(s.url(Target { platform: .Linux, arch: .X64 })?)
+                check_same(c, loose.flag(s.is_official), "official")
+            }
+            check_same(c, text_or_null(url), "url")
+        }
+    }
+}
+
+test "manifests are the same" {
+    provide { std.sys.Host } {
+        let here = ManifestSource.of(std.sys.EnvMap.from([("COWORK_ANTIGRAVITY_MANIFEST_BASE_URL", "http://127.0.0.1:9")])?)?
+        let unreadable = "Failed to parse Antigravity ACP manifest: "
+        for c in antigravity("manifests")? {
+            match (try Release.parse(interop.str_in(c, "text"), if is_true(c, "official") { ManifestSource.official() } else { here })) {
+                .Err(e) => check_same(c, loose.text(if e.message.starts_with(unreadable) { unreadable } else { e.message }), "error")
+                .Ok(r) => check_same(c, loose.object([
+                    ("version", loose.text(r.version)), ("url", loose.text(r.url)), ("sha512", loose.text(r.sha512)),
+                    ("fetched_at", if r.fetched_at is .Some(at) { std.json.Value.from_u64(at) } else { std.json.Value.Null }),
+                ]), "release")
+            }
+        }
+    }
+}

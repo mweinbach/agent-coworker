@@ -1,0 +1,180 @@
+/// Antigravity, whose releases another server lists.
+namespace agent_runtimes
+
+/// The list of a server at `base`, which says that `version` is the latest, and the program.
+priv fn release_pages(base: str, version: str, program: str, setup: Setup) -> Vec<Page> {
+    let archive = packed("antigravity", program) ?? []
+    let list = "{\"version\":\"${version}\",\"url\":\"${base}/${version}.tar.gz\",\"sha512\":\"${sha512(archive)}\"}"
+    let key = setup.target.antigravity_key() ?? ""
+    [page("/manifests/${key}.json", list), Page { path: "/${version}.tar.gz", body: archive }]
+}
+
+/// An environment in which nobody has installed anything.
+priv fn bare_env(base: str, more: [(str, str)]) -> std.sys.EnvMap {
+    let all: Vec<(str, str)> = [("COWORK_ANTIGRAVITY_MANIFEST_BASE_URL", base.clone()), ("COWORK_ANTIGRAVITY_ACP_RUNTIME", "managed")]
+    for (k, v) in more { all.push((k.clone(), v.clone())) }
+    std.sys.EnvMap.from(all) ?? std.sys.EnvMap.empty()
+}
+
+/// One turn, in words: what it runs, its version and the warning, and what it asked the server for.
+priv fn turn(setup: Setup, latest: str, more: [(str, str)]) -> (str, Vec<str>)
+    needs {
+        model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks
+    } fails { std.sys.IoError } {
+    let (got, seen) = with_server({ base => if latest == "" { [] } else { release_pages(base, latest, "program ${latest}", setup) } }, { base =>
+        try ready_antigravity(setup, bare_env(base, more), [], mut KnownVersions.none())
+    })?
+    let words = match got {
+        .Ok(r) => "${text_of(r.command)}, ${r.version ?? "?"}, ${r.warning ?? "fine"}"
+        .Err(e) => e.message
+    }
+    (words, seen)
+}
+
+/// Makes our copy of the list `hours` old, and says that it's from the server at `base`.
+priv fn age_copy(setup: Setup, hours: u64) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, inference.CallError, agent_releases.Refused } {
+    let copy = manifest_copy(setup)?
+    let r = agent_releases.Release.parse(text_of(copy), agent_releases.ManifestSource.of(bare_env("http://127.0.0.1:1", []))?)?
+    r.fetched_at = .Some(std.sys.Clock.wall().ns.to_u64() / 1_000_000_000 - hours * 3_600)
+    config.write_text_atomic(copy, r.encode(), .Some(config.PRIVATE_FILE_MODE))?
+}
+
+test "Antigravity follows the latest release" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let t = std.r#test.TempDir.with_prefix("runtimes")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let setup = setup_in(t.path())?
+            let list = "/manifests/${setup.target.antigravity_key()?}.json"
+            let missing = turn(setup, "", [])?
+            assert missing.0.starts_with("Failed to install the Cowork-managed Antigravity ACP runtime: Failed to fetch Antigravity ACP manifest: ")
+            assert turn(setup, "2.0.0", [])? == ("program 2.0.0, 2.0.0, fine", [list.clone(), "/2.0.0.tar.gz"])
+            if !setup.target.is_windows() { assert std.sys.Fs.stat(manifest_copy(setup)?)?.mode & 0o777 == 0o600 }
+            // The list is still new.
+            assert turn(setup, "2.1.0", [])? == ("program 2.0.0, 2.0.0, fine", [])
+            age_copy(setup, 7)?
+            assert turn(setup, "2.1.0", [])? == ("program 2.1.0, 2.1.0, fine", [list.clone(), "/2.1.0.tar.gz"])
+            // Without a connection the copy does.
+            age_copy(setup, 7)?
+            assert turn(setup, "", [])? == ("program 2.1.0, 2.1.0, fine", [list.clone()])
+            // An older release is no update.
+            assert turn(setup, "2.0.5", [])? == ("program 2.1.0, 2.1.0, fine", [list.clone()])
+        }
+    }
+}
+
+test "the version of Antigravity that the user asks for" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let t = std.r#test.TempDir.with_prefix("runtimes")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let setup = setup_in(t.path())?
+            let gone = turn(setup, "2.1.0", [("COWORK_ANTIGRAVITY_ACP_VERSION", "1.9.0")])?
+            assert gone.0.ends_with("Antigravity ACP 1.9.0 is no longer served by the configured manifest (latest is 2.1.0).")
+            assert turn(setup, "2.0.0", [])?.0 == "program 2.0.0, 2.0.0, fine"
+            age_copy(setup, 7)?
+            assert turn(setup, "2.1.0", [])?.0 == "program 2.1.0, 2.1.0, fine"
+            let back = turn(setup, "2.1.0", [("COWORK_ANTIGRAVITY_ACP_VERSION", "2.0.0")])?
+            assert back == ("program 2.0.0, 2.0.0, fine", [])
+            let instead = turn(setup, "2.1.0", [("COWORK_ANTIGRAVITY_ACP_VERSION", "1.9.0")])?.0
+            assert instead.starts_with("program 2.1.0, 2.1.0, Could not update the Cowork-managed Antigravity ACP runtime, so the installed 2.1.0 is used: ")
+            assert turn(setup, "2.1.0", [("COWORK_ANTIGRAVITY_ACP_VERSION", "Latest")])?.0 == "program 2.1.0, 2.1.0, fine"
+        }
+    }
+}
+
+test "what the settings say about Antigravity" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let t = std.r#test.TempDir.with_prefix("runtimes")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let setup = setup_in(t.path())?
+            let (steps, _) = with_server({ base => release_pages(base, "2.1.0", "new", setup) }, { base =>
+                let env = bare_env(base, [])
+                let known = KnownVersions.none()
+                let out: Vec<Result<protocol.CodexStatus, inference.CallError>> = []
+                out.push(.Ok(antigravity_status(setup, env, [], mut known)))
+                let refreshed = try refresh_antigravity(setup, env)
+                if refreshed is .Ok(_) { out.push(.Ok(antigravity_status(setup, env, [], mut known))) }
+                out.push(try update_antigravity(setup, env, [], mut known, false))
+                out.push(.Ok(antigravity_status(setup, env, [], mut known)))
+                out
+            })?
+            let said: Vec<str> = []
+            for s in steps { if s is .Ok(v) { said.push("${v.available} ${v.version ?? "-"} ${v.pinned_version ?? "-"} ${v.message}") } }
+            assert said == [
+                "false - - Cowork-managed Antigravity ACP has not been downloaded yet. Cowork will fetch and SHA-512 verify the latest release before the first turn."
+                "false - 2.1.0 Cowork-managed Antigravity ACP has not been downloaded yet. Cowork will fetch and SHA-512 verify release 2.1.0 before the first turn."
+                "true 2.1.0 2.1.0 Installed Cowork-managed Antigravity ACP runtime 2.1.0."
+                "true 2.1.0 2.1.0 Using Cowork-managed Antigravity ACP runtime 2.1.0."
+            ]
+            let (kept, _) = with_server({ base => release_pages(base, "2.0.0", "old", setup) }, { base =>
+                let env = bare_env(base, [])
+                let first = try update_antigravity(setup, env, [], mut KnownVersions.none(), false)
+                (first, try update_antigravity(setup, env, [], mut KnownVersions.none(), true))
+            })?
+            let (first, forced) = (kept.0?, kept.1?)
+            assert first.message == "Keeping Cowork-managed Antigravity ACP runtime 2.1.0; it is newer than the latest published release (2.0.0)."
+            assert first.version == .Some("2.1.0") && first.pin_matches_current == .Some(false)
+            assert forced.version == .Some("2.0.0") && forced.pin_matches_current == .Some(true) && text_of(forced.command ?? "") == "old"
+            // Google's own list doesn't lead to this computer, so our copy of the other one doesn't count for it.
+            let official = std.sys.EnvMap.from([("COWORK_ANTIGRAVITY_ACP_RUNTIME", "managed")])?
+            assert antigravity_status(setup, official, [], mut KnownVersions.none()).pinned_version.is_none()
+        }
+    }
+}
+
+test "Antigravity isn't for musl, and an override needs nothing" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let t = std.r#test.TempDir.with_prefix("runtimes")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let setup = setup_in(t.path())?
+            setup.target = agent_releases.Target.parse("linux", "x64", true)?
+            let env = std.sys.EnvMap.from([("COWORK_ANTIGRAVITY_ACP_RUNTIME", "managed")])?
+            let .Err(e) = try ready_antigravity(setup, env, [], mut KnownVersions.none()) else { fail std.Malformed { at: 0 } }
+            assert e.message.contains("musl")
+            let bad = std.sys.EnvMap.from([("COWORK_ANTIGRAVITY_ACP_RUNTIME", "managed"), ("COWORK_ANTIGRAVITY_MANIFEST_BASE_URL", "http://example.com")])?
+            let .Err(f) = try ready_antigravity(setup, bad, [], mut KnownVersions.none()) else { fail std.Malformed { at: 0 } }
+            assert f.message.contains("must use https://")
+            let own = std.sys.EnvMap.from([("COWORK_ANTIGRAVITY_ACP_BIN", "/x/agy"), ("COWORK_ANTIGRAVITY_ACP_ARGS", "--a 'b c'")])?
+            let r = ready_antigravity(setup, own, [], mut KnownVersions.none())?
+            assert r.command == "/x/agy" && r.args == ["--a", "b c"]
+            assert antigravity_status(setup, own, [], mut KnownVersions.none()).message == "Using overridden Antigravity ACP binary at /x/agy."
+            assert update_antigravity(setup, own, [], mut KnownVersions.none(), true)?.source is .Override
+        }
+    }
+}
+
+test "Claude Code has to be the one release" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let t = std.r#test.TempDir.with_prefix("runtimes")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let setup = setup_in(t.path())?
+            let version = agent_releases.CLAUDE_VERSION
+            let path = "/${version}/${setup.target.claude_key()}/${setup.target.program_name("claude")}"
+            let (got, seen) = with_server({ _b => [page(path, "another program")] }, { base =>
+                let env = std.sys.EnvMap.from([("COWORK_CLAUDE_RELEASE_BASE_URL", "${base}/")]) ?? std.sys.EnvMap.empty()
+                try ready_claude(setup, env)
+            })?
+            let .Err(e) = got else { fail std.Malformed { at: 0 } }
+            assert seen == [path] && e.message.contains("Claude SDK failed SHA-256 checksum verification")
+            let none = claude_status(setup, std.sys.EnvMap.empty())
+            assert !none.available && none.pin_matches_current == .Some(false) && none.pinned_version == .Some(version.clone())
+            assert none.message == "Cowork-managed Claude SDK runtime ${version} has not been downloaded yet. Cowork will download and verify it before the first turn."
+            // As Rust left it.
+            let s = claude_store(setup)
+            put_program(s.current_path(), "older")?
+            assert claude_status(setup, std.sys.EnvMap.empty()).message == "Using Cowork-managed Claude SDK runtime (unknown version)."
+            config.write_text_atomic("${s.current_path()}.version", "2.0.0\n", .None)?
+            let older = claude_status(setup, std.sys.EnvMap.empty())
+            assert older.version == .Some("2.0.0") && older.pin_matches_current == .Some(false)
+            put_program(s.version_path(version), "whole")?
+            let r = ready_claude(setup, std.sys.EnvMap.empty())?
+            assert text_of(r.command) == "whole" && r.version == .Some(version.clone())
+            let own = std.sys.EnvMap.from([("COWORK_CLAUDE_SDK_COMMAND", " /x/claude ")])?
+            assert ready_claude(setup, own)?.command == "/x/claude" && update_claude(setup, own, true)?.message == "Using overridden Claude SDK binary at /x/claude."
+        }
+    }
+}

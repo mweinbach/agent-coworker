@@ -1,0 +1,95 @@
+/// Archives that a vendor would make, and ones that someone else would.
+namespace agent_releases
+
+/// A `.tar.gz` of `entries`, which may be ones that no honest archive has.
+priv fn packed(entries: [(tar.Header, str)]) -> Vec<u8> fails { tar.Error } {
+    let out: Vec<u8> = []
+    let w = tar.Writer.with_options(tar.Options.raw())
+    for (h, data) in entries {
+        let header = h.clone()
+        header.size = data.len()
+        w.write_entry(header, std.bytes.of_str(data), mut out)?
+    }
+    w.finish(mut out)?
+    std.compress.gzip.compress(out)
+}
+
+priv fn file(path: str) -> tar.Header { tar.Header.file(path, 0) }
+
+/// The program in `archive`, which arrives in parts of `size` bytes, or why there is none.
+priv fn program_in(archive: Vec<u8>, size: u64, most: u64) -> Result<Option<str>, Refused> {
+    try {
+        let r = ProgramReader.new("Agent", ["antigravity", "agy"], most)
+        let got: Vec<u8> = []
+        let at: u64 = 0
+        loop {
+            let end = std.num.min(at + size, archive.len())
+            if at < end { r.add(archive[at..end])? } else { r.finish() }
+            loop {
+                match r.next()? {
+                    .Some(.Start) => got = []
+                    .Some(.Bytes { bytes }) => got.push_bytes(bytes)
+                    .None => break
+                }
+            }
+            if at == end { break }
+            at = end
+        }
+        if r.has_found() { .Some(std.text.from_utf8_lossy(got)) } else { .None }
+    }
+}
+
+priv const PLENTY: u64 = 1 << 20
+
+test "the program, wherever it is" {
+    let long = "0123456789".repeat(5_000)
+    let cases: [([(tar.Header, str)], Option<str>); 7] = [
+        ([(file("antigravity"), "a")], .Some("a")),
+        ([(file("README"), "r"), (tar.Header.dir("bin"), ""), (file("bin/agy"), long.clone())], .Some(long)),
+        ([(file("agy"), "worse"), (file("x/antigravity"), "better"), (file("y/antigravity"), "later"), (file("z/agy"), "worse")], .Some("better")),
+        ([(file("antigravity"), "better"), (file("agy"), "worse")], .Some("better")),
+        ([(tar.Header.dir("agy"), ""), (file("agy/other"), "x")], .None),
+        ([(file("real"), "x"), (tar.Header.symlink("agy", "real"), "")], .None),
+        ([(file("antigravity"), "")], .Some("")),
+    ]
+    for (entries, expected) in cases {
+        let archive = packed(entries)?
+        let sizes: [u64; 3] = [1, 100, archive.len()]
+        for size in sizes { assert program_in(archive, size, PLENTY) == .Ok(expected.clone()) }
+    }
+}
+
+test "an archive that reaches out of its folder is refused whole" {
+    for bad in [
+        file("/etc/agy"), file("../agy"), file("a/../../agy"), file("..\\agy"), file("C:\\agy"), file("C:/agy"), tar.Header.symlink("x", "/etc"),
+        tar.Header.symlink("x", "../../etc"), tar.Header.hardlink("x", "../secret"), tar.Header.hardlink("x", "/etc/passwd"),
+    ] {
+        for entries in [[(bad.clone(), ""), (file("antigravity"), "a")], [(file("antigravity"), "a"), (bad.clone(), "")]] {
+            let got = program_in(packed(entries)?, 1_000, PLENTY)
+            assert got is .Err(_)
+        }
+    }
+    // One that would be written through a link.
+    let through = program_in(packed([(tar.Header.symlink("x", "y"), ""), (file("x/agy"), "a")])?, 1_000, PLENTY)
+    assert through is .Err(_)
+}
+
+test "an archive that is cut off, damaged or no archive" {
+    let whole = packed([(file("antigravity"), "a program".repeat(100))])?
+    let ends: [u64; 6] = [0, 5, 20, whole.len() / 2, whole.len() - 8, whole.len() - 1]
+    for end in ends { assert program_in(whole[0..end].to_vec(), 64, PLENTY) is .Err(_) }
+    let damaged = whole.clone()
+    damaged[whole.len() / 2] = whole[whole.len() / 2] ^ 0x10
+    assert program_in(damaged, 64, PLENTY) is .Err(_)
+    assert program_in(std.bytes.of_str("<html>Not found</html>"), 64, PLENTY) is .Err(_)
+    let more = whole.clone()
+    more.push_bytes(std.compress.gzip.compress(std.bytes.of_str("more")))
+    assert program_in(more, 64, PLENTY) is .Err(_)
+}
+
+test "an archive that unpacks to too much" {
+    let bomb = packed([(file("antigravity"), "0".repeat(300_000))])?
+    assert bomb.len() < 10_000
+    let got = program_in(bomb, 1_000, 200_000)
+    assert got is .Err(e) && e.message == "Agent archive is too large once it's unpacked."
+}

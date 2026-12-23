@@ -1,0 +1,121 @@
+namespace agent_runtimes
+
+@derive(Copy)
+pub struct Limits {
+    /// How long a server may take to begin its answer.
+    pub headers_ms: u64 = 30_000,
+    /// How long it may then send nothing.
+    pub idle_ms: u64 = 60_000,
+    /// How long all of a download may take.
+    pub total_ms: u64 = 3_600_000,
+    /// The most bytes of a download, and of what is in an archive.
+    pub most_bytes: u64 = 1_073_741_824,
+}
+
+@derive(Eq)
+enum Checksum { Sha256 { hex: str }, Sha512 { hex: str } }
+
+/// A file on a server, and what we know about it.
+struct Download {
+    /// What to call it in errors.
+    label: str,
+    url: str,
+    rule: agent_releases.Rule,
+    checksum: Checksum,
+    user_agent: str,
+}
+
+priv const MOST_REDIRECTS: u64 = 10
+
+/// The answer to a GET. A redirect may lead to another server, but only where `rule` allows it, and never from TLS to
+/// none. We send nothing that is secret.
+fn open_allowed(what: str, url: str, rule: agent_releases.Rule, user_agent: str, setup: Setup) -> model_http.Reply
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
+    let .Some(at) = agent_releases.checked_url(url, .None, rule) else { fail failed("${what}: its URL isn't one we may use") }
+    let headers: Map<str, str> = Map.new()
+    headers.insert("User-Agent", user_agent.clone())
+    for _ in 0..MOST_REDIRECTS + 1 {
+        let ask = model_http.Ask { url: at.text.clone(), headers: headers.clone(), headers_timeout_ms: setup.limits.headers_ms, proxies: setup.proxies.clone(), follows: false }
+        let reply = model_http.Reply.open(ask) catch { e => fail while_doing(what, e) }
+        let status = reply.status()
+        if reply.is_ok() { return reply }
+        let to = reply.headers().get_cloned("location") ?? ""
+        reply.close()
+        if !(status is 301 | 302 | 303 | 307 | 308) || to == "" {
+            let e = failed("${what}: the server answered with status ${status}")
+            e.status = .Some(status)
+            fail e
+        }
+        let next = agent_releases.checked_url(to, .Some(at.clone()), rule)
+        let .Some(there) = next else { fail failed("${what}: it was redirected to a server we don't trust") }
+        if at.scheme == "https" && there.scheme != "https" { fail failed("${what}: it was redirected to a server without TLS") }
+        at = there
+    }
+    fail failed("${what}: it was redirected more than ${MOST_REDIRECTS} times")
+}
+
+/// The body of an answer, which may be too long or take too long.
+struct Body {
+    what: str,
+    limits: Limits,
+    end: u64,
+    got: u64 = 0,
+}
+
+fn Body.begin(what: str, limits: Limits) -> Body needs { std.sys.Clock } { Body { what: what.clone(), limits, end: std.sys.Clock.now() + limits.total_ms * 1_000_000 } }
+
+/// The next part, or None at the end.
+fn Body.next(mut b: Body, mut reply: model_http.Reply) -> Option<std.bytes.Bytes>
+    needs { model_http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
+    let promised = std.num.parse_u64(reply.headers().get_cloned("content-length") ?? "") ?? 0
+    if b.got == 0 && promised > b.limits.most_bytes { fail b.too_long() }
+    let now = std.sys.Clock.now()
+    // A server that sends a little all the time would never be idle.
+    if now >= b.end { fail b.too_slow() }
+    let until = std.num.min(now + b.limits.idle_ms * 1_000_000, b.end)
+    let piece = reply.next(.Some(until)) catch {
+        e => {
+            if !(e.kind is .TimedOut) { fail while_doing(b.what, e) }
+            if until == b.end { fail b.too_slow() }
+            fail inference.CallError.timed_out("${b.what}: nothing came for ${b.limits.idle_ms} ms")
+        }
+    }
+    if piece is .Some(bytes) {
+        b.got += bytes.len()
+        if b.got > b.limits.most_bytes { fail b.too_long() }
+    }
+    piece
+}
+
+priv fn Body.too_long(b: Body) -> inference.CallError { failed("${b.what}: it has more than ${b.limits.most_bytes} bytes") }
+
+priv fn Body.too_slow(b: Body) -> inference.CallError { inference.CallError.timed_out("${b.what}: it took more than ${b.limits.total_ms} ms") }
+
+/// Writes the file to `path`, which must not exist. If this fails there may be a part of it, and nothing may use that.
+fn download(d: Download, path: str, setup: Setup)
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { inference.CallError } {
+    let what = "Failed to download ${d.label}"
+    let reply = open_allowed(what, d.url, d.rule, d.user_agent, setup)?
+    defer reply.close()
+    let body = Body.begin(what, setup.limits)
+    let fd = create_private(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let is_short = d.checksum is .Sha256 { .. }
+    let (short, long) = (std.crypto.Sha256.new(), std.crypto.Sha512.new())
+    loop {
+        let .Some(piece) = body.next(mut reply)? else { break }
+        if is_short { short.update(piece) } else { long.update(piece) }
+        std.sys.Fs.write_all(fd, piece) catch { e => fail file_failure("Failed to write ${path}", e) }
+    }
+    let (name, expected, actual) = match d.checksum {
+        .Sha256 { hex } => ("SHA-256", hex.trim(), std.enc.hex_str(short.finish()))
+        .Sha512 { hex } => ("SHA-512", hex.trim(), std.enc.hex_str(long.finish()))
+    }
+    if !std.text.eq_ignore_ascii_case(expected, actual) { fail failed("${d.label} failed ${name} checksum verification (expected ${expected}, got ${actual}).") }
+    // Or it could be in place and still be empty after the power fails.
+    std.sys.Fs.sync(fd, .Stable) catch { e => fail file_failure("Failed to write ${path}", e) }
+}
+
+fn create_private(path: str) -> std.os.Fd needs { std.sys.Fs } fails { inference.CallError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, config.PRIVATE_FILE_MODE) catch { e => fail file_failure("Failed to create ${path}", e) }
+}

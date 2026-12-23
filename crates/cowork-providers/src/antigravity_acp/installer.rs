@@ -1664,3 +1664,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod blood_interop_tests;

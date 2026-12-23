@@ -20,6 +20,8 @@ Workspace {
         "google_interactions",
         "model_http",
         "agent_program",
+        "agent_releases",
+        "agent_runtimes",
         "providers",
         "live_turn",
         "windows_check",

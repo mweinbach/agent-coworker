@@ -1,0 +1,110 @@
+/// Codex, which Cowork finds but doesn't install.
+namespace agent_runtimes
+
+/// `codex` as a server that we talk to over its input and output, see https://developers.openai.com/codex/app-server.
+priv const CODEX_ARGS: [str; 3] = ["app-server", "--listen", "stdio://"]
+
+priv const CODEX_MISSING_WINDOWS: str = "System Codex CLI was not found. Install it with `powershell -ExecutionPolicy ByPass -c \"irm https://chatgpt.com/codex/install.ps1 | iex\"` or `npm install -g @openai/codex`, then ensure `codex` is on PATH (or set COWORK_CODEX_APP_SERVER_BIN)."
+priv const CODEX_MISSING: str = "System Codex CLI was not found. Install it with `curl -fsSL https://chatgpt.com/codex/install.sh | sh`, `npm install -g @openai/codex`, or `brew install --cask codex`, then ensure `codex` is on PATH (or set COWORK_CODEX_APP_SERVER_BIN)."
+
+/// Where installers put it below the user's home.
+priv const CODEX_HOME_DIRS: [str; 10] = [
+    ".local/bin", ".codex/packages/standalone/current/bin", ".bun/bin", ".npm-global/bin", ".volta/bin", ".cargo/bin", ".local/share/mise/shims", ".asdf/shims",
+    "Library/pnpm", ".local/share/pnpm",
+]
+
+priv const CODEX_APP: str = "Applications/Codex.app/Contents/Resources/codex"
+
+/// The Codex to run for a turn. `roots` are the workspaces.
+pub fn ready_codex(setup: Setup, env: std.sys.EnvMap, roots: [str], mut known: KnownVersions) -> Ready needs { std.sys.Fs, std.sys.Process } fails { inference.CallError } {
+    if agent_releases.codex_override(env) is .Some(o) { return Ready { command: o.command, args: o.args } }
+    let .Some(found) = find_codex(setup, env, roots, mut known) else { fail failed(codex_missing(setup)) }
+    Ready { command: found.command, args: codex_args(), version: .Some(found.version) }
+}
+
+/// What the settings say about Codex.
+pub fn codex_status(setup: Setup, env: std.sys.EnvMap, roots: [str], mut known: KnownVersions) -> protocol.CodexStatus needs { std.sys.Fs, std.sys.Process } {
+    if agent_releases.codex_override(env) is .Some(o) { return overridden(o, "Codex app-server") }
+    let .Some(found) = find_codex(setup, env, roots, mut known) else { return missing(codex_missing(setup)) }
+    present(.System, found.command, CODEX_ARGS, .Some(found.version.clone()), "Using system Codex CLI ${found.version} at ${found.command}.")
+}
+
+priv fn codex_args() -> Vec<str> { [a.clone() for a in CODEX_ARGS] }
+
+priv fn codex_missing(setup: Setup) -> str { if setup.target.is_windows() { CODEX_MISSING_WINDOWS } else { CODEX_MISSING } }
+
+priv fn find_codex(setup: Setup, env: std.sys.EnvMap, roots: [str], mut known: KnownVersions) -> Option<Found> needs { std.sys.Fs, std.sys.Process } {
+    let off_limits: Vec<str> = [r.clone() for r in roots]
+    off_limits.push(setup.home.clone())
+    let programs: Vec<str> = []
+    for p in codex_places(setup.target, env, off_limits) {
+        if may_run(p, off_limits) { programs.push(codex_in_npm(p, setup.target, off_limits) ?? p.clone()) }
+    }
+    let ask = VersionQuestion { within_ms: 4_000, must_succeed: true, env: env.clone(), roots: off_limits }
+    first_with_version(programs, ask, mut known, { printed => agent_releases.codex_version_in(printed) }, { _v => true })
+}
+
+/// Where Codex may be, the best places first.
+priv fn codex_places(target: agent_releases.Target, env: std.sys.EnvMap, off_limits: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let dirs = path_dirs(env, off_limits)
+    if dir_in(env, "PNPM_HOME") is .Some(d) { dirs.push(d) }
+    let home = user_home(env)
+    if home is .Some(h) {
+        for d in CODEX_HOME_DIRS { dirs.push(config.join(h, d)) }
+        if target.is_windows() { dirs.push(config.join(h, "scoop/shims")) }
+        for d in nvm_dirs(h) { dirs.push(d.clone()) }
+    }
+    if target.is_windows() {
+        if dir_in(env, "APPDATA") is .Some(d) { dirs.push(config.join(d, "npm")) }
+        if dir_in(env, "LOCALAPPDATA") is .Some(d) { for sub in ["Programs/codex", "codex/bin", "pnpm"] { dirs.push(config.join(d, sub)) } }
+    } else { for d in SYSTEM_DIRS { dirs.push(d.clone()) } }
+    let out: Vec<str> = []
+    for d in dirs {
+        if target.is_windows() {
+            out.push(config.join(d, "codex.exe"))
+            out.push(config.join(d, "codex.cmd"))
+        } else { out.push(config.join(d, "codex")) }
+    }
+    if target.platform is .MacOs {
+        out.push("/${CODEX_APP}")
+        if home is .Some(h) { out.push(config.join(h, CODEX_APP)) }
+    }
+    out
+}
+
+/// The programs of each Node that nvm installed, the newest first.
+priv fn nvm_dirs(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let root = config.join(home, ".nvm/versions/node")
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return [] }
+    let names: Vec<str> = []
+    for e in entries { if e.kind is .Dir { names.push(e.name.clone()) } }
+    names.sort_by { a, b => agent_releases.compare_versions(without_v(b), without_v(a)) }
+    [config.join(root, "${n}/bin") for n in names]
+}
+
+priv fn without_v(name: str) -> str { if name.starts_with("v") { name[1..].clone() } else { name.clone() } }
+
+/// What npm puts on `PATH` is a script for Node, and an app that didn't start from a shell may not find Node. This is
+/// the program that the script would start.
+priv fn codex_in_npm(found: str, target: agent_releases.Target, off_limits: [str]) -> Option<str> needs { std.sys.Fs } {
+    let .Some(package) = npm_package_of(found) else { return .None }
+    let (name, triple) = target.codex_package()
+    let inside = "vendor/${triple}/bin/${target.program_name("codex")}"
+    // npm puts it next to the package if it can.
+    for p in [config.join(package, inside), config.join(up(package) ?? package, "${name}/${inside}"), config.join(package, "node_modules/@openai/${name}/${inside}")] { if may_run(p, off_limits) { return .Some(p.clone()) } }
+    .None
+}
+
+/// The folder of the package `@openai/codex` that `found` starts.
+priv fn npm_package_of(found: str) -> Option<str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let real = config.canonicalize_physical(found)
+    if real.replace("\\", "/").ends_with("/bin/codex.js") { return if up(real) is .Some(bin) { up(bin) } else { .None } }
+    let extension = std.path.extension_in(flavor, found) catch { NotFound => return .None }
+    if !std.text.eq_ignore_ascii_case(extension.replace(".", ""), "cmd") { return .None }
+    let .Some(dir) = up(found) else { return .None }
+    let package = config.join(dir, "node_modules/@openai/codex")
+    if is_file(config.join(package, "bin/codex.js")) { .Some(config.canonicalize(package)) } else { .None }
+}
+
+priv fn up(path: str) -> Option<str> { try std.path.parent_in(std.path.host_flavor(), path) }

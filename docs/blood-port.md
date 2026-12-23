@@ -170,6 +170,12 @@ For Bedrock, `providers` also does what `aws_auth` asks for when it looks for cr
 
 Google's answers tell which thinking levels a model takes and what else it refuses. A step gets what is known as `StepRequest.notes` and gives back `StepResult.notes`. The caller has to keep one `inference.ModelNotes` for each address and model. `providers.probe_google` asks Google for the levels. Model discovery will call it and store the notes: levels for about a week, and "no such model" for about an hour, as in Rust.
 
+Codex, Claude Code and Antigravity are programs that we start:
+
+- `blood/agent_program` starts one without our keys in its environment, talks to it, offers it Cowork's tools, and keeps the provider's key in a small server of ours.
+- `blood/agent_runtimes` downloads or finds the program and gives it a home of its own. A download can take longer than the 5 minutes that a step has, so call `ready_*` before the step's time starts. The caller keeps one `KnownVersions`, and starts a new one when the user asks to look for updates.
+- On macOS, Claude Code 2.1.330 and Antigravity 1.6.3 were really downloaded, checked, installed and asked for their version. On Windows and Linux this only compiles.
+
 With OpenAI, a step sends only what is new since the last answer, as in Rust. If the server doesn't have that answer, the step sends the whole conversation.
 
 What we've seen work for real:

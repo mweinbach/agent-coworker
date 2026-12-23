@@ -1,0 +1,94 @@
+/// `agent_runtimes`: downloads, installs and finds the agent programs.
+///
+/// - Claude Code: Cowork installs one release, whose checksums are in `agent_releases`. See [[ready_claude]].
+/// - Antigravity: one that the user installed, or else the latest from Google. See [[ready_antigravity]].
+/// - Codex: only one that the user installed. See [[ready_codex]].
+///
+/// `ready_*` gives what `agent_program.Launch` needs to start the program, and `*_env` gives the environment that
+/// keeps it away from the user's own login. `*_status` and `update_*` are for the settings. Everything a function
+/// needs to know is in [[Setup]] or its other parameters. What a program said about its version is in
+/// [[KnownVersions]], which the caller keeps.
+///
+/// A download goes into a folder that only this install uses, and moves to its place once its checksum is right. So
+/// whatever is in place is whole. The places are the same as in Rust, and Rust can go on with what is there:
+///
+///     ~/.cowork/<program>/versions/<version>/<computer>/<name>    and next to it <name>.version
+///     ~/.cowork/<program>/current/<computer>/<name>               a copy of the version in use
+///     ~/.cowork/<program>/.staging/                               downloads that aren't done
+///
+/// Different from Rust on purpose:
+/// - One install at a time for each program, over all processes. Who waited finds the program there and doesn't
+///   download it again. Rust only does that within one process.
+/// - A download may have 1 GiB, not 512 MiB.
+/// - What an install that was killed left behind is removed by the next one.
+/// - A version of Antigravity that the user asks for is used even if a newer one is there, and without asking Google
+///   if it is installed.
+/// - The list of Antigravity's releases is fetched once for an update, not twice. A wrong URL for it is an error even
+///   if Antigravity is installed.
+/// - A program without the permission to run counts as missing.
+/// - Codex is asked for its version under the name it was found by. Rust follows links first, and what mise and Volta
+///   link to doesn't know that it should be Codex.
+/// - A program that is asked for its version runs in its own folder, and without the folders of `PATH` that are in a
+///   workspace or relative. Codex from npm is a script that would start the `node` from there.
+/// - Only a version is remembered, not that a program had none to say. It may have been slow to start.
+/// - A home for a program that can't be created is an error. Rust starts the program anyway.
+/// - Antigravity's settings are replaced in one step.
+/// - What went wrong while an installed program could still be used is in [[Ready.warning]], not in the log.
+namespace agent_runtimes
+
+/// What the installs need to know.
+pub struct Setup {
+    /// `~/.cowork`.
+    pub home: str,
+    pub target: agent_releases.Target,
+    pub proxies: model_http.ProxySettings,
+    pub limits: Limits = Limits {},
+}
+
+/// For this computer. The proxy comes from `env`.
+pub fn Setup.of_host(home: str, env: std.sys.EnvMap) -> Setup needs { std.sys.Env, std.sys.Fs } fails { inference.CallError } {
+    let arch = match std.os.host_arch() { .Some(.X86_64) => "x64", .Some(.Aarch64) => "arm64", .None => "unknown" }
+    let target = agent_releases.Target.parse(config_core.host_platform(), arch, has_musl()) catch { e => fail failed(e.message) }
+    Setup { home: home.clone(), target, proxies: model_http.ProxySettings.from_env(env) }
+}
+
+priv fn has_musl() -> bool needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return false }
+    if is_file("/etc/alpine-release") { return true }
+    let names = std.sys.Fs.list("/lib") catch { std.sys.IoError { .. } => return false }
+    for e in names { if e.name.starts_with("ld-musl-") { return true } }
+    false
+}
+
+/// How to start a program.
+pub struct Ready {
+    pub command: str,
+    pub args: Vec<str> = [],
+    pub version: Option<str> = .None,
+    /// Why this isn't the program we would rather have used.
+    pub warning: Option<str> = .None,
+}
+
+fn failed(message: str) -> inference.CallError { inference.CallError { message: message.clone() } }
+
+/// `e` with what we were doing in front of its message. An error about being cancelled stays as it is.
+fn while_doing(what: str, e: inference.CallError) -> inference.CallError {
+    let out = e.clone()
+    if !(e.kind is .Aborted) { out.message = "${what}: ${e.message}" }
+    out
+}
+
+fn file_failure(what: str, e: std.sys.IoError) -> inference.CallError { failed("${what}: ${std.text.show(e)}") }
+
+/// The file at `path`, or the one that a link there leads to.
+fn file_at(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return .None }
+    if st.kind is .File { .Some(st) } else { .None }
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } { file_at(path).is_some() }
+
+/// Whether it is a file that may run.
+fn is_program(path: str) -> bool needs { std.sys.Fs } {
+    if file_at(path) is .Some(st) { std.os.target() is .Windows || st.mode & 0o111 != 0 } else { false }
+}

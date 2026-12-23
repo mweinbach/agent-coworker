@@ -1,0 +1,41 @@
+/// What Rust doesn't do, or not in this way.
+namespace agent_releases
+
+test "versions that can be folders" {
+    for v in ["2.1.330", "1.6.3-1", "1.0.0+build_7", "7", "0".repeat(64)] { assert is_safe_version(v) }
+    for v in ["", ".", "..", ".hidden", "-x", "1..2", "1.", "a/b", "a\\b", "a b", "1\n", "C:", "é", "0".repeat(65)] { assert !is_safe_version(v) }
+}
+
+test "Google has nothing for musl" {
+    let alpine = Target.parse("linux", "x64", true)?
+    let key = try alpine.antigravity_key()
+    assert key is .Err(e) && e.message.contains("musl")
+    assert alpine.claude_key() == "linux-x64-musl" && alpine.dir_name() == "linux-x64"
+    assert !Target.parse("darwin", "x64", true)?.musl
+}
+
+test "where releases are" {
+    let windows = Target { platform: .Windows, arch: .Arm64 }
+    assert claude_url(" https://mirror.example/x/ ", windows) == "https://mirror.example/x/${CLAUDE_VERSION}/win32-arm64/claude.exe"
+    assert ManifestSource.official().url(windows)? == "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/windows_arm64.json"
+    assert windows.codex_package() == ("codex-win32-arm64", "aarch64-pc-windows-msvc")
+    assert Target { platform: .Linux, arch: .X64 }.codex_package() == ("codex-linux-x64", "x86_64-unknown-linux-musl")
+}
+
+test "a release that is kept" {
+    let r = Release { version: "1.6.3", url: "https://dl.google.com/a.tar.gz", sha512: "0".repeat(128), fetched_at: .Some(1_000) }
+    assert Release.parse(r.encode(), ManifestSource.official())? == r
+    assert !r.is_stale(1_000) && !r.is_stale(1_000 + 6 * 3600 - 1) && r.is_stale(1_000 + 6 * 3600)
+    // The clock was set back.
+    assert !r.is_stale(5)
+    r.fetched_at = .None
+    assert r.is_stale(0)
+}
+
+test "redirects are relative to where they come from" {
+    let base = std.url.parse("https://dl.google.com/a/b")?
+    let to = checked_url("../c", .Some(base.clone()), .GoogleReleases)
+    assert to is .Some(u) && u.text == "https://dl.google.com/c"
+    assert checked_url("//evil.example/c", .Some(base.clone()), .GoogleReleases).is_none()
+    assert checked_url("http://localhost/c", .Some(base.clone()), .Anywhere { or_here: false }).is_none()
+}

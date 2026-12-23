@@ -724,3 +724,6 @@ mod tests {
         assert!(!candidates.iter().any(|p| p.is_relative()));
     }
 }
+
+#[cfg(test)]
+mod blood_interop_tests;

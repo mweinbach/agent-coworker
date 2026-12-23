@@ -1,0 +1,92 @@
+/// The folders and environments that keep the programs away from the user's own logins.
+namespace agent_runtimes
+
+/// Cowork's own server on this computer, which adds the real key to what a program sends. The program only gets
+/// `token`, which is worth nothing elsewhere.
+pub struct ProxyLogin {
+    pub base_url: str,
+    pub token: str,
+    /// Anthropic only: the real one is a login token and not an API key.
+    pub is_login_token: bool = false,
+}
+
+/// Where Claude Code keeps its login and settings, in place of `~/.claude`.
+pub fn claude_home(home: str) -> str { config.join(home, "auth/claude-sdk") }
+
+/// Where Codex keeps its login and settings, in place of `~/.codex`.
+pub fn codex_home(home: str) -> str { config.join(home, "auth/codex-cli") }
+
+pub fn antigravity_home(home: str) -> str { config.join(home, "auth/antigravity-acp") }
+
+/// What `agy --gemini-dir` gets, in place of `~/.gemini`. No variable can name it.
+pub fn gemini_dir(home: str) -> str { config.join(antigravity_home(home), "gemini") }
+
+/// The environment for Claude Code, made from `ours`. `home` is `~/.cowork`.
+pub fn claude_env(home: str, ours: std.sys.EnvMap, login: Option<ProxyLogin>, workspace: str) -> std.sys.EnvMap needs { std.sys.Fs } fails { inference.CallError } {
+    let dir = claude_home(home)
+    create_home(dir)?
+    let set: Map<str, str> = Map.new()
+    set.insert("CLAUDE_CONFIG_DIR", dir)
+    for name in ["DISABLE_AUTOUPDATER", "DISABLE_TELEMETRY", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] { set.insert(name.clone(), "1") }
+    if login is .Some(l) {
+        // Or the settings in a workspace could send the program to another server.
+        set.insert("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1")
+        set.insert("ANTHROPIC_BASE_URL", l.base_url.clone())
+        set.insert(if l.is_login_token { "CLAUDE_CODE_OAUTH_TOKEN" } else { "ANTHROPIC_API_KEY" }, l.token.clone())
+        go_directly(mut set, ours)
+    }
+    agent_program.child_env(ours, ["CLAUDE_", "ANTHROPIC_"], set, workspace)
+}
+
+/// The environment for Codex. It logs in by itself, so there is no key in it.
+pub fn codex_env(home: str, ours: std.sys.EnvMap, workspace: str) -> std.sys.EnvMap needs { std.sys.Fs } fails { inference.CallError } {
+    let dir = codex_home(home)
+    create_home(dir)?
+    let set: Map<str, str> = Map.new()
+    set.insert("CODEX_HOME", dir)
+    agent_program.child_env(ours, ["CODEX_"], set, workspace)
+}
+
+/// The environment for Antigravity. Call [[prepare_gemini_dir]] too.
+pub fn antigravity_env(home: str, ours: std.sys.EnvMap, login: Option<ProxyLogin>, workspace: str) -> std.sys.EnvMap needs { std.sys.Fs } fails { inference.CallError } {
+    create_home(antigravity_home(home))?
+    let set: Map<str, str> = Map.new()
+    if login is .Some(l) {
+        set.insert("GOOGLE_GEMINI_BASE_URL", l.base_url.clone())
+        set.insert("GEMINI_API_KEY", l.token.clone())
+        go_directly(mut set, ours)
+    }
+    if agent_releases.wants_google_cloud(ours) { set.insert("AGY_ADC_AUTH", "true") }
+    agent_program.child_env(ours, ["ANTIGRAVITY_", "AGY_", "GEMINI_", "GOOGLE_API_KEY", "GOOGLE_GEMINI_"], set, workspace)
+}
+
+/// Cowork's server is on this computer, where no proxy may come between.
+priv fn go_directly(mut set: Map<str, str>, ours: std.sys.EnvMap) {
+    let list = agent_releases.no_proxy_with_loopback(ours.get("NO_PROXY") ?? ours.get("no_proxy") ?? "")
+    set.insert("NO_PROXY", list.clone())
+    set.insert("no_proxy", list)
+}
+
+priv fn create_home(dir: str) needs { std.sys.Fs } fails { inference.CallError } {
+    config.ensure_private_dir(dir) catch { e => fail file_failure("Failed to create ${dir}", e) }
+}
+
+/// Creates the folder for `agy --gemini-dir` and returns it. Antigravity only looks at `GEMINI_API_KEY` if its
+/// settings name Gemini as the provider, and at a login only if they don't.
+pub fn prepare_gemini_dir(home: str, with_key: bool) -> str needs { std.sys.Fs } fails { inference.CallError } {
+    let dir = gemini_dir(home)
+    create_home(antigravity_home(home))?
+    create_home(dir)?
+    let path = config.join(dir, "antigravity-cli/settings.json")
+    let settings = read_settings(path)
+    if with_key { settings.insert("modelProvider", config_core.text_value("gemini")) } else { let _ = settings.shift_remove("modelProvider") }
+    let text = config_core.pretty(config_core.object_value(settings))
+    config.write_text_atomic(path, text, .Some(config.PRIVATE_FILE_MODE)) catch { e => fail file_failure("Failed to write Antigravity ACP settings ${path}", e) }
+    dir
+}
+
+/// Empty if there are none that anybody could read.
+priv fn read_settings(path: str) -> Map<str, std.json.Value> needs { std.sys.Fs } {
+    let v = try { std.json.Value.parse(config.read_text_bounded(path, 1_048_576)?)? } catch { std.sys.IoError { .. } => return Map.new(), std.json.Bad { .. } => return Map.new() }
+    config_core.object_of(v) ?? Map.new()
+}

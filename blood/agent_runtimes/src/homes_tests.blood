@@ -1,0 +1,56 @@
+namespace agent_runtimes
+
+priv fn login() -> ProxyLogin { ProxyLogin { base_url: "http://127.0.0.1:9", token: "placeholder" } }
+
+priv fn mode_of(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode & 0o777 }
+
+test "each program gets a home and a login of its own" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("runtimes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = config.canonicalize(t.path())
+        let ours = std.sys.EnvMap.from([
+            ("PATH", "/bin"), ("ANTHROPIC_API_KEY", "secret"), ("CLAUDE_CONFIG_DIR", "/me/.claude"), ("CODEX_HOME", "/me/.codex"), ("AGY_X", "1"), ("GOOGLE_API_KEY", "secret"),
+            ("no_proxy", "a.example"), ("COWORK_ANTIGRAVITY_ADC", "yes"),
+        ])?
+        let claude = claude_env(home, ours, .Some(login()), "/work")?
+        assert claude.get("CLAUDE_CONFIG_DIR") == .Some(claude_home(home)) && claude.get("ANTHROPIC_API_KEY") == .Some("placeholder")
+        assert claude.get("ANTHROPIC_BASE_URL") == .Some("http://127.0.0.1:9") && claude.get("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST") == .Some("1")
+        assert claude.get("NO_PROXY") == .Some("a.example,127.0.0.1,localhost,::1") && claude.get("no_proxy") == claude.get("NO_PROXY")
+        assert claude.get("DISABLE_AUTOUPDATER") == .Some("1") && claude.get("PATH") == .Some("/bin") && claude.get("CODEX_HOME") == .Some("/me/.codex")
+        let with_token = login()
+        with_token.is_login_token = true
+        let token = claude_env(home, ours, .Some(with_token), "/work")?
+        assert token.get("CLAUDE_CODE_OAUTH_TOKEN") == .Some("placeholder") && token.get("ANTHROPIC_API_KEY").is_none()
+        let bare = claude_env(home, ours, .None, "/work")?
+        assert bare.get("ANTHROPIC_API_KEY").is_none() && bare.get("ANTHROPIC_BASE_URL").is_none() && bare.get("NO_PROXY").is_none()
+        let codex = codex_env(home, ours, "/work")?
+        assert codex.get("CODEX_HOME") == .Some(codex_home(home)) && codex.get("ANTHROPIC_API_KEY").is_none()
+        let agy = antigravity_env(home, ours, .Some(login()), "/work")?
+        assert agy.get("GEMINI_API_KEY") == .Some("placeholder") && agy.get("GOOGLE_GEMINI_BASE_URL") == .Some("http://127.0.0.1:9")
+        assert agy.get("AGY_ADC_AUTH") == .Some("true") && agy.get("AGY_X").is_none() && agy.get("GOOGLE_API_KEY").is_none()
+        if no_shell() { return }
+        for dir in [claude_home(home), codex_home(home), antigravity_home(home)] { assert mode_of(dir)? == 0o700 }
+    }
+}
+
+test "Antigravity's settings name the provider only if there is a key" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("runtimes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = prepare_gemini_dir(t.path(), true)?
+        let path = config.join(dir, "antigravity-cli/settings.json")
+        assert dir == gemini_dir(t.path()) && text_of(path).contains("\"modelProvider\": \"gemini\"")
+        config.write_text_atomic(path, "{\"theme\":\"dark\",\"modelProvider\":\"x\",\"list\":[1]}", .Some(0o644))?
+        let _ = prepare_gemini_dir(t.path(), true)?
+        assert std.json.Value.parse(text_of(path))? == std.json.Value.parse("{\"theme\":\"dark\",\"modelProvider\":\"gemini\",\"list\":[1]}")?
+        if !no_shell() { assert mode_of(path)? == 0o600 && mode_of(dir)? == 0o700 && mode_of(config.join(dir, "antigravity-cli"))? == 0o700 }
+        let _ = prepare_gemini_dir(t.path(), false)?
+        assert std.json.Value.parse(text_of(path))? == std.json.Value.parse("{\"theme\":\"dark\",\"list\":[1]}")?
+        for broken in ["", "[1]", "{"] {
+            config.write_text_atomic(path, broken, .None)?
+            let _ = prepare_gemini_dir(t.path(), false)?
+            assert text_of(path).trim() == "{}"
+        }
+    }
+}

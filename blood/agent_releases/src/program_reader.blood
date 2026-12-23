@@ -1,0 +1,106 @@
+namespace agent_releases
+
+/// Takes one program out of a `.tar.gz`. The archive isn't trusted: everything in it is looked at, but nothing else
+/// gets out, and never a path.
+///
+/// Give it all of the archive with [[ProgramReader.add]], call [[ProgramReader.next]] after each part until it
+/// returns None, then the same once more after [[ProgramReader.finish]].
+pub struct ProgramReader {
+    /// What to call the program in errors.
+    priv label: str,
+    /// The names it can have. An earlier one wins.
+    priv names: Vec<str>,
+    priv gzip: std.compress.gzip.Decoder,
+    priv tar: tar.Reader,
+    /// The place in `names` of the program we have, or the length of `names`.
+    priv found: u64,
+    /// We are inside the program.
+    priv inside: bool,
+    priv is_last: bool,
+}
+
+pub enum Piece {
+    /// The program begins. What came before was another one with a worse name.
+    Start,
+    Bytes { bytes: Vec<u8> },
+}
+
+/// How much we unpack at once.
+priv const STEP: u64 = 256 * 1024
+
+/// With `most`, the archive can't have more bytes than that once it's unpacked.
+pub fn ProgramReader.new(label: str, names: Vec<str>, most: u64) -> ProgramReader {
+    ProgramReader {
+        label: label.clone(), found: names.len(), names: names.clone(), inside: false, is_last: false,
+        gzip: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: most }),
+        tar: tar.Reader.with_options(tar.Options.extract()),
+    }
+}
+
+pub fn ProgramReader.add(mut r: ProgramReader, chunk: [u8]) fails { Refused } {
+    let out: Vec<u8> = []
+    r.gzip.push_bounded(chunk, STEP, mut out) catch { e => fail r.not_a_gzip(e) }
+    r.tar.push(out)
+}
+
+/// There is no more of the archive.
+pub fn ProgramReader.finish(mut r: ProgramReader) { r.is_last = true }
+
+pub fn ProgramReader.next(mut r: ProgramReader) -> Option<Piece> fails { Refused } {
+    loop {
+        let step = r.tar.next() catch { e => fail r.not_a_tar(e) }
+        match step {
+            .Entry { header } => {
+                let place = r.place_of(header)
+                r.inside = place < r.found
+                if r.inside {
+                    r.found = place
+                    return .Some(.Start)
+                }
+            }
+            .Data { at, len } => if r.inside { return .Some(.Bytes { bytes: r.tar.buffer()[at..at + len].to_vec() }) }
+            .EntryEnd => r.inside = false
+            .NeedMore | .End => if !r.unpack()? {
+                if r.is_last { r.tar.expect_end() catch { e => fail r.not_a_tar(e) } }
+                return .None
+            }
+        }
+    }
+}
+
+/// Whether the program was in the archive.
+pub fn ProgramReader.has_found(r: ProgramReader) -> bool { r.found < r.names.len() }
+
+/// The place of the entry's name in `names`, or the length of `names`.
+priv fn ProgramReader.place_of(r: ProgramReader, h: tar.Header) -> u64 {
+    if !(h.kind is .Regular) { return r.names.len() }
+    let name = std.path.file_name_in(.Posix, h.path) catch { NotFound => return r.names.len() }
+    for i in 0..r.names.len() { if r.names[i] == name { return i } }
+    r.names.len()
+}
+
+/// Unpacks a little more of what we have, and says whether there was anything.
+priv fn ProgramReader.unpack(mut r: ProgramReader) -> bool fails { Refused } {
+    let out: Vec<u8> = []
+    try {
+        if r.is_last {
+            let _ = r.gzip.finish_bounded(STEP, mut out)?
+            if out.is_empty() && !r.gzip.is_finished() { fail std.compress.gzip.Error.Truncated }
+        } else { let _ = r.gzip.push_bounded(b"", STEP, mut out)? }
+    } catch { e => fail r.not_a_gzip(e) }
+    r.tar.push(out)
+    !out.is_empty()
+}
+
+priv fn ProgramReader.not_a_gzip(r: ProgramReader, e: std.compress.gzip.Error) -> Refused {
+    refused(if e is .OutputTooLarge { "${r.label} archive is too large once it's unpacked." } else { "Failed to extract ${r.label} archive: ${std.text.show(e)}" })
+}
+
+priv fn ProgramReader.not_a_tar(r: ProgramReader, e: tar.Error) -> Refused {
+    let why = match e {
+        .PathRejected { .. } => "it has a file that would land outside of it"
+        .LinkRejected { .. } => "it has a link that leads out of it"
+        _ => std.text.show(e)
+    }
+    refused("Failed to extract ${r.label} archive: ${why}")
+}

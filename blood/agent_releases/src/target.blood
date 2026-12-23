@@ -1,0 +1,61 @@
+namespace agent_releases
+
+@derive(Copy, Eq)
+pub enum Platform { MacOs, Linux, Windows }
+
+@derive(Copy, Eq)
+pub enum Arch { X64, Arm64 }
+
+/// A kind of computer that programs are built for.
+@derive(Copy, Eq)
+pub struct Target {
+    pub platform: Platform,
+    pub arch: Arch,
+    /// Its C library is musl, as on Alpine Linux. Programs built for glibc don't start there.
+    pub musl: bool = false,
+}
+
+/// The words are Node's, as everywhere in Cowork. Only Linux can have musl.
+pub fn Target.parse(platform: str, arch: str, musl: bool) -> Target fails { Refused } {
+    let p: Platform = match platform {
+        "darwin" => .MacOs
+        "linux" => .Linux
+        "win32" => .Windows
+        _ => fail refused("Unsupported managed runtime platform: ${platform}")
+    }
+    let a: Arch = match arch {
+        "x64" => .X64
+        "arm64" => .Arm64
+        _ => fail refused("Unsupported managed runtime architecture: ${arch}")
+    }
+    Target { platform: p, arch: a, musl: p is .Linux && musl }
+}
+
+pub fn Target.is_windows(t: Target) -> bool { t.platform is .Windows }
+
+/// The name of its folder in `versions/<version>` and `current`.
+pub fn Target.dir_name(t: Target) -> str {
+    let platform = match t.platform { .MacOs => "darwin", .Linux => "linux", .Windows => "win32" }
+    "${platform}-${if t.arch is .X64 { "x64" } else { "arm64" }}"
+}
+
+/// The file name of the program `name`.
+pub fn Target.program_name(t: Target, name: str) -> str { if t.is_windows() { "${name}.exe" } else { name.clone() } }
+
+/// What Anthropic calls it.
+pub fn Target.claude_key(t: Target) -> str { if t.musl { "${t.dir_name()}-musl" } else { t.dir_name() } }
+
+/// What Google calls it.
+pub fn Target.antigravity_key(t: Target) -> str fails { Refused } {
+    // https://antigravity.google/cli/install.sh refuses it too.
+    if t.musl { fail refused("Google publishes no Antigravity CLI for Linux with musl libc, such as Alpine Linux. It needs a Linux with glibc.") }
+    let platform = match t.platform { .MacOs => "darwin", .Linux => "linux", .Windows => "windows" }
+    "${platform}_${if t.arch is .X64 { "amd64" } else { "arm64" }}"
+}
+
+/// The npm package that has Codex for it, and the name of the folder in there.
+pub fn Target.codex_package(t: Target) -> (str, str) {
+    let cpu = if t.arch is .X64 { "x86_64" } else { "aarch64" }
+    let system = match t.platform { .MacOs => "apple-darwin", .Linux => "unknown-linux-musl", .Windows => "pc-windows-msvc" }
+    ("codex-${t.dir_name()}", "${cpu}-${system}")
+}

@@ -26,7 +26,7 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `sheet_files` | The rest of `sheets/*.rs`: reading and writing `.xlsx`, styles, CSV, notes, filters, looks, charts, slicers, and `sheets/vba/buttons.rs` | 2 |
 | `doc_files` | `docs/`: `wml`, `content`, `document`, `props`, `styles`, `numbering`, `theme`, `look`, `reading`, `shared`, `macros` | 2 |
 | `slide_files` | `slides/`: `deck`, `theme`, `themes`, `geometry`, `number`, `macros`, and what `text`, `table`, `paint`, `words`, `chart` and `draw` read from a file before they draw it | 2 |
-| `office_previews` | `xlsx.rs`, `docx.rs`, `pptx.rs`, `office_edit.rs`, `office_edit/` | 2 |
+| `office_previews` | `xlsx.rs`, `docx.rs`, `pptx.rs`, `office_edit.rs`, `office_edit/` | Done |
 | `sheet_edit`, `sheet_pivots`, `sheet_layout`, `sheet_older` | The folders of the same name in `sheets/` | 3 |
 | `doc_edit`, `doc_layout`, `doc_older`, `doc_rtf`, `doc_odt` | The folders `edit` and `session`, `layout`, `doc`, `rtf`, `odt` in `docs/`. `create` and `markdown` are in `doc_edit` | 3 |
 | `slide_edit`, `slide_layout`, `slide_motion`, `slide_older` | `slides/edit` and `create`; `draw`, `chart`, `paint`, `text`, `table`, `words` and `check`; `motion`, `morph`, `stage` and `letters`; `ppt` | 3 |

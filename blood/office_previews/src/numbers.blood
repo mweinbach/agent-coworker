@@ -1,0 +1,191 @@
+namespace office_previews
+
+priv const DAY_MS: f64 = 86400000.0
+/// 1899-12-30, which is day 0, in milliseconds since 1970.
+priv const DAY_0_MS: f64 = -2209161600000.0
+
+/// Which day a workbook counts from.
+@derive(Copy, Eq, Show)
+pub enum DateSystem {
+    /// 1 is 1900-01-01, as in nearly all files.
+    From1900,
+    /// 0 is 1904-01-01, from old Excel for Mac.
+    From1904,
+}
+
+fn DateSystem.offset(system: DateSystem) -> f64 { match system { .From1900 => 0.0, .From1904 => 1462.0 } }
+
+/// The number that a workbook has for a time, given in milliseconds since 1970.
+pub fn date_number(ms: i64, system: DateSystem) -> f64 { (ms.to_f64() - DAY_0_MS) / DAY_MS - system.offset() }
+
+/// The time that a number in a workbook means, such as `2024-01-15T00:00:00.000Z`. A number for no such time stays one.
+pub fn date_text(number: f64, system: DateSystem) -> str {
+    let ms = std.f64.round((number + system.offset()) * DAY_MS + DAY_0_MS)
+    // The days that the calendar of Rust can name, from the year -262143 to 262142.
+    if !(ms >= -8334601228800000.0 && ms < 8210266876800000.0) { return plain_number(number) }
+    let whole = ms.to_i64()
+    let day = floor_div(whole, 86400000)
+    let rest = (whole - day * 86400000).to_u64()
+    let date = std.time.civil_from_days(day)
+    let out = ""
+    push_year(mut out, date.year.to_i64())
+    out.push("-")
+    push_padded(mut out, date.month.to_u64(), 2)
+    out.push("-")
+    push_padded(mut out, date.day.to_u64(), 2)
+    out.push("T")
+    push_padded(mut out, rest / 3600000, 2)
+    out.push(":")
+    push_padded(mut out, rest / 60000 % 60, 2)
+    out.push(":")
+    push_padded(mut out, rest / 1000 % 60, 2)
+    out.push(".")
+    push_padded(mut out, rest % 1000, 3)
+    out.push("Z")
+    out
+}
+
+/// A year with four digits, and with a sign if it needs one.
+fn push_year(mut out: str, year: i64) {
+    if year < 0 { out.push("-") } else if year > 9999 { out.push("+") }
+    push_padded(mut out, year.abs().to_u64(), 4)
+}
+
+fn push_padded(mut out: str, number: u64, width: u64) {
+    let limit: u64 = 10
+    for _ in 1..width {
+        if number < limit { out.push("0") }
+        limit *= 10
+    }
+    std.text.push_u64(mut out, number)
+}
+
+/// Whether a number is written without a point.
+fn is_whole(number: f64) -> bool { std.f64.trunc(number) == number }
+
+/// A number as people write it, without an exponent.
+pub fn plain_number(number: f64) -> str {
+    if is_whole(number) && std.f64.abs(number) < 1e15 { return "${number.to_i64()}" }
+    let scratch: [u8; 32] = [0u8; 32]
+    let end: u64 = 0
+    std.json.put_f64(mut scratch, mut end, number)
+    let written: [u8] = scratch[0..end]
+    let digits = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    // Where the point is, counted in digits from the first one.
+    let point: i64 = 0
+    let has_point = false
+    let at: u64 = 0
+    if at < end && written[at] == '-' {
+        out.push_byte('-')
+        at += 1
+    }
+    while at < end && written[at] != 'e' {
+        if written[at] == '.' { has_point = true } else {
+            digits.push_byte(written[at])
+            if !has_point { point += 1 }
+        }
+        at += 1
+    }
+    if at + 1 < end {
+        let is_small = written[at + 1] == '-'
+        let exponent: i64 = 0
+        for i in at + 1..end { if is_digit(written[i]) { exponent = exponent * 10 + (written[i] - '0').to_i64() } }
+        point += if is_small { -exponent } else { exponent }
+    }
+    push_digits(mut out, digits, point)
+    out.to_str() catch { std.Malformed { .. } => std.text.show(number) }
+}
+
+/// Adds digits with a point after `point` of them, and zeros where digits are missing.
+fn push_digits(mut out: std.bytes.Bytes, digits: [u8], point: i64) {
+    let last = digits.len
+    while last > 1 && last.to_i64() > point && digits[last - 1] == '0' { last -= 1 }
+    if point <= 0 {
+        out.push_str("0.")
+        for _ in 0..(-point).to_u64() { out.push_byte('0') }
+        out.push_bytes(digits[..last])
+        return
+    }
+    let whole = point.to_u64()
+    if last <= whole {
+        out.push_bytes(digits[..last])
+        for _ in last..whole { out.push_byte('0') }
+        return
+    }
+    out.push_bytes(digits[..whole])
+    out.push_byte('.')
+    out.push_bytes(digits[whole..last])
+}
+
+/// Reads digits from `b[at..]`, no more than `most`, and moves `at` after them.
+fn take_number(b: [u8], mut at: u64, most: u64) -> Option<i64> {
+    let from = at
+    let number: i64 = 0
+    while at < b.len && at - from < most && is_digit(b[at]) {
+        number = number * 10 + (b[at] - '0').to_i64()
+        at += 1
+    }
+    if at == from { .None } else { .Some(number) }
+}
+
+fn take_byte(b: [u8], mut at: u64, wanted: [u8]) -> Option<()> {
+    if at >= b.len || std.bytes.find_byte(wanted, 0, wanted.len, b[at]) == wanted.len { return .None }
+    at += 1
+    .Some(())
+}
+
+/// Milliseconds since 1970 of a cell with a date in words, such as `2024-01-15` or `2024-01-15T10:30:00+01:00`.
+fn time_in_text(text: str) -> Option<i64> {
+    let b: [u8] = text
+    let at: u64 = 0
+    let year = take_number(b, mut at, 4)?
+    take_byte(b, mut at, b"-")?
+    let month = take_number(b, mut at, 2)?
+    take_byte(b, mut at, b"-")?
+    let day = take_number(b, mut at, 2)?
+    if month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) { return .None }
+    let from_march = (month + 9) % 12
+    let years = if month <= 2 { year - 1 } else { year }
+    let days = years * 365 + floor_div(years, 4) - floor_div(years, 100) + floor_div(years, 400)
+        + (153 * from_march + 2) / 5 + day - 719469
+    let start = days * 86400000
+    if at == b.len { return .Some(start) }
+    if at != 10 { return .None }
+    take_byte(b, mut at, b"Tt ")?
+    let hour = take_number(b, mut at, 2)?
+    take_byte(b, mut at, b":")?
+    let minute = take_number(b, mut at, 2)?
+    take_byte(b, mut at, b":")?
+    let second = take_number(b, mut at, 2)?
+    if at != 19 || hour > 23 || minute > 59 || second > 60 { return .None }
+    let ms: i64 = 0
+    if at < b.len && b[at] == '.' {
+        at += 1
+        let from = at
+        ms = take_number(b, mut at, 3)?
+        for _ in at - from..3 { ms *= 10 }
+        while at < b.len && is_digit(b[at]) { at += 1 }
+    }
+    let time = start + ((hour * 60 + minute) * 60 + second) * 1000 + ms
+    if at + 1 == b.len && (b[at] == 'Z' || b[at] == 'z') { return .Some(time) }
+    let is_behind = at < b.len && b[at] == '-'
+    take_byte(b, mut at, b"+-")?
+    let from = at
+    let hours = take_number(b, mut at, 2)?
+    take_byte(b, mut at, b":")?
+    let minutes = take_number(b, mut at, 2)?
+    if at != b.len || at - from != 5 || hours > 23 || minutes > 59 { return .None }
+    let offset = (hours * 60 + minutes) * 60000
+    .Some(if is_behind { time + offset } else { time - offset })
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 => if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 }
+        4 | 6 | 9 | 11 => 30
+        _ => 31
+    }
+}
+
+fn floor_div(a: i64, b: i64) -> i64 { if a >= 0 { a / b } else { (a - b + 1) / b } }

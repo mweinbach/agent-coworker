@@ -1,0 +1,246 @@
+[
+  {
+    "name": "memo before",
+    "parts": [
+      [
+        "word/document.xml",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:body>\n    <w:p><w:pPr><w:pStyle w:val=\"Title\"/></w:pPr><w:r><w:t>Board Memo</w:t></w:r></w:p>\n    <w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t>Q1 Plan</w:t></w:r></w:p>\n    <w:p><w:r><w:t>Visible intro</w:t></w:r><w:del w:author=\"Alice\"><w:r><w:delText>removed words</w:delText></w:r></w:del></w:p>\n    <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Metric</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>100</w:t></w:r></w:p></w:tc></w:tr></w:tbl>\n  </w:body></w:document>"
+      ],
+      [
+        "word/header1.xml",
+        "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:p><w:r><w:t>Confidential v1</w:t></w:r></w:p></w:hdr>"
+      ],
+      [
+        "word/footer1.xml",
+        "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:p><w:r><w:t>Page v1</w:t></w:r></w:p></w:hdr>"
+      ],
+      [
+        "word/media/image1.png",
+        "picture v1"
+      ]
+    ],
+    "preview": {
+      "json": "{\"paragraphs\":[{\"index\":2,\"text\":\"Visible intro\",\"style\":null}],\"headings\":[{\"index\":0,\"text\":\"Board Memo\",\"style\":\"Title\",\"level\":null},{\"index\":1,\"text\":\"Q1 Plan\",\"style\":\"Heading1\",\"level\":1}],\"tables\":[{\"index\":0,\"rows\":[[\"Metric\",\"100\"]]}],\"headers\":[{\"part\":\"word/header1.xml\",\"text\":\"Confidential v1\"}],\"footers\":[{\"part\":\"word/footer1.xml\",\"text\":\"Page v1\"}],\"trackedChanges\":[{\"type\":\"deletion\",\"id\":null,\"author\":\"Alice\",\"date\":null,\"text\":\"removed words\"}],\"media\":[{\"path\":\"word/media/image1.png\",\"mimeType\":\"image/png\",\"sizeBytes\":10,\"sha256\":\"24fc6e6940571eb994956f8830851c3ed84eb3ddfcf29659a2903ed1ebd54ef0\"}]}"
+    }
+  },
+  {
+    "name": "memo after",
+    "parts": [
+      [
+        "word/document.xml",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:body>\n    <w:p><w:pPr><w:pStyle w:val=\"Title\"/></w:pPr><w:r><w:t>Board Memo</w:t></w:r></w:p>\n    <w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t>Q2 Plan</w:t></w:r></w:p>\n    <w:p><w:r><w:t>Visible intro</w:t></w:r><w:ins w:author=\"Bob\" w:date=\"2026-04-01T00:00:00Z\"><w:r><w:t>approved</w:t></w:r></w:ins></w:p>\n    <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Metric</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>250</w:t></w:r></w:p></w:tc></w:tr></w:tbl>\n  </w:body></w:document>"
+      ],
+      [
+        "word/header1.xml",
+        "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:p><w:r><w:t>Confidential v2</w:t></w:r></w:p></w:hdr>"
+      ],
+      [
+        "word/footer1.xml",
+        "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:p><w:r><w:t>Page v2</w:t></w:r></w:p></w:hdr>"
+      ],
+      [
+        "word/media/image1.png",
+        "picture v2"
+      ]
+    ],
+    "preview": {
+      "json": "{\"paragraphs\":[{\"index\":2,\"text\":\"Visible intro approved\",\"style\":null}],\"headings\":[{\"index\":0,\"text\":\"Board Memo\",\"style\":\"Title\",\"level\":null},{\"index\":1,\"text\":\"Q2 Plan\",\"style\":\"Heading1\",\"level\":1}],\"tables\":[{\"index\":0,\"rows\":[[\"Metric\",\"250\"]]}],\"headers\":[{\"part\":\"word/header1.xml\",\"text\":\"Confidential v2\"}],\"footers\":[{\"part\":\"word/footer1.xml\",\"text\":\"Page v2\"}],\"trackedChanges\":[{\"type\":\"insertion\",\"id\":null,\"author\":\"Bob\",\"date\":\"2026-04-01T00:00:00Z\",\"text\":\"approved\"}],\"media\":[{\"path\":\"word/media/image1.png\",\"mimeType\":\"image/png\",\"sizeBytes\":10,\"sha256\":\"a4075892279bcf94480de34df4a45697cdfa902ee5cdd6a7ef94b78c6db17091\"}]}"
+    }
+  },
+  {
+    "name": "places of paragraphs",
+    "parts": [
+      [
+        "word/document.xml",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:body><w:p><w:pPr><w:pStyle w:val=\"heading 1\"/></w:pPr><w:r><w:t>heading 1</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val=\"Heading 01\"/></w:pPr><w:r><w:t>Heading 01</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val=\"HEADING99999999999\"/></w:pPr><w:r><w:t>HEADING99999999999</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val=\"Heading4294967295\"/></w:pPr><w:r><w:t>Heading4294967295</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val=\"Heading0\"/></w:pPr><w:r><w:t>Heading0</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val=\"Heading1a\"/></w:pPr><w:r><w:t>Heading1a</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val=\"Heading\"/></w:pPr><w:r><w:t>Heading</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val=\"heading 2\"/></w:pPr><w:r><w:t>heading 2</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val=\"Subtitle\"/></w:pPr><w:r><w:t>Subtitle</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val=\"title \"/></w:pPr><w:r><w:t>title </w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val=\"Überschrift 1\"/></w:pPr><w:r><w:t>Überschrift 1</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val=\"Headin&#x67;3\"/></w:pPr><w:r><w:t>Headin&#x67;3</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val=\"\"/></w:pPr><w:r><w:t></w:t></w:r></w:p><w:p/><w:p w:x=\"1\"></w:p><w:p><w:pPr><w:pStyle w:val=\"A\"></w:pStyle></w:pPr></w:p>\n<w:p><w:pPr><w:pStyle w:val=\"A\"/><w:pStyle w:val=\"B\"/><w:pStyle/></w:pPr><w:r><w:t>last  style </w:t><w:tab/><w:t/><w:t></w:t><w:t xml:space=\"preserve\"> a&amp;b&#160;c </w:t><w:br/><w:t>x<!-- no -->y</w:t></w:r></w:p>\n<w:p><w:r><w:instrText>PAGE</w:instrText></w:r><w:del><w:r><w:t>gone</w:t><w:delText>gone</w:delText></w:r></w:del><w:hyperlink><w:r><w:t>link</w:t></w:r></w:hyperlink></w:p>\n<w:sdt><w:sdtContent><w:p><w:r><w:t>in a control</w:t></w:r></w:p><w:p/><w:tbl><w:tr><w:tc><w:p><w:r><w:t>table in a control</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:sdtContent></w:sdt>\n<w:p><w:pPr><w:pStyle w:val=\"Outer\"/></w:pPr><w:r><w:t>before</w:t><mc:AlternateContent><mc:Choice><w:txbxContent><w:p><w:pPr><w:pStyle w:val=\"Inner\"/></w:pPr><w:r><w:t>box</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>table in a box</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:txbxContent></mc:Choice><mc:Fallback><w:p><w:r><w:t>box again</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent><w:t>after</w:t></w:r></w:p>\n<w:p><w:r><w:t>before</w:t><x><w:p><w:pPr><w:pStyle w:val=\"Deep\"></w:pStyle></w:pPr></w:p></x></w:r></w:p>\n<w:tbl><w:tblPr/><w:tr/><w:tr></w:tr><w:tr><w:tc/><w:tc></w:tc><w:tc><w:p/></w:tc><w:tc><w:p><w:r><w:t>one</w:t></w:r></w:p><w:p><w:r><w:t> </w:t></w:r></w:p><w:p><w:r><w:t>two</w:t></w:r></w:p></w:tc></w:tr>\n<w:tr><w:tc><w:p><w:r><w:t>outer</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>nested</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>end</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>lost</w:t><x><w:p><w:r><w:t>box in a cell</w:t></w:r></w:p></x><w:t>lost too</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>keeps</w:t><x><w:tbl><w:tr><w:tc><w:p><w:r><w:t>table in a cell text</w:t></w:r></w:p></w:tc></w:tr></w:tbl></x><w:t>all</w:t></w:r></w:p></w:tc></w:tr>\n<w:sdt><w:sdtContent><w:tr><w:sdt><w:tc><w:p><w:del><w:r><w:t>gone</w:t></w:r></w:del><w:ins><w:r><w:t>new</w:t></w:r></w:ins></w:p></w:tc></w:sdt></w:tr></w:sdtContent></w:sdt></w:tbl>\n<w:del><w:tbl><w:tr><w:tc><w:p><w:r><w:t>gone</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:del><p><r><t>no prefix</t></r></p><w:sectPr/></w:body></w:document>"
+      ]
+    ],
+    "preview": {
+      "json": "{\"paragraphs\":[{\"index\":5,\"text\":\"Heading1a\",\"style\":\"Heading1a\"},{\"index\":6,\"text\":\"Heading\",\"style\":\"Heading\"},{\"index\":9,\"text\":\"title\",\"style\":\"title \"},{\"index\":10,\"text\":\"Überschrift 1\",\"style\":\"Überschrift 1\"},{\"index\":12,\"text\":\"\",\"style\":\"\"},{\"index\":13,\"text\":\"\",\"style\":null},{\"index\":14,\"text\":\"\",\"style\":null},{\"index\":15,\"text\":\"\",\"style\":\"A\"},{\"index\":16,\"text\":\"last style a&b c xy\",\"style\":\"B\"},{\"index\":17,\"text\":\"PAGE link\",\"style\":null},{\"index\":18,\"text\":\"before box box again after\",\"style\":\"Inner\"},{\"index\":19,\"text\":\"before\",\"style\":null},{\"index\":20,\"text\":\"no prefix\",\"style\":null}],\"headings\":[{\"index\":0,\"text\":\"heading 1\",\"style\":\"heading 1\",\"level\":1},{\"index\":1,\"text\":\"Heading 01\",\"style\":\"Heading 01\",\"level\":1},{\"index\":2,\"text\":\"HEADING99999999999\",\"style\":\"HEADING99999999999\",\"level\":null},{\"index\":3,\"text\":\"Heading4294967295\",\"style\":\"Heading4294967295\",\"level\":4294967295},{\"index\":4,\"text\":\"Heading0\",\"style\":\"Heading0\",\"level\":null},{\"index\":7,\"text\":\"heading 2\",\"style\":\"heading 2\",\"level\":2},{\"index\":8,\"text\":\"Subtitle\",\"style\":\"Subtitle\",\"level\":null},{\"index\":11,\"text\":\"Heading3\",\"style\":\"Heading3\",\"level\":3}],\"tables\":[{\"index\":0,\"rows\":[[\"table in a control\"]]},{\"index\":1,\"rows\":[[\"table in a box\"]]},{\"index\":2,\"rows\":[[],[\"\",\"\",\"one two\"],[\"outer end\",\"box in a cell\",\"keeps table in a cell text all\"],[\"new\"]]},{\"index\":3,\"rows\":[[\"\"]]}],\"headers\":[],\"footers\":[],\"trackedChanges\":[{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"new\"},{\"type\":\"deletion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"gone gone\"},{\"type\":\"deletion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"gone\"},{\"type\":\"deletion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"gone\"}],\"media\":[]}"
+    }
+  },
+  {
+    "name": "headers and changes",
+    "parts": [
+      [
+        "word/header2.xml",
+        "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:p/><w:p><w:r><w:t>first</w:t></w:r><w:p><w:r><w:t>inner</w:t></w:r></w:p></w:p><w:t>no</w:t><w:p><w:del><w:r><w:t>gone</w:t></w:r></w:del></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>second</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:hdr>"
+      ],
+      [
+        "word/header10.xml",
+        "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:p><w:pPr><w:rPr><w:ins w:id=\"0\" w:author=\"Mark\"/><w:del/></w:rPr></w:pPr><w:t>no</w:t><w:ins w:id=\"1\" w:author=\"A &amp; B\" w:date=\"2026-04-01T00:00:00Z\"><w:r><w:t>one</w:t><w:instrText> two </w:instrText></w:r><w:ins w:id=\"2\"><w:r><w:t>inner</w:t></w:r><w:del w:id=\"3\" author=\"plain\"><w:r><w:delText>both</w:delText></w:r></w:del></w:ins><w:r><w:t/><w:t></w:t><w:t>three</w:t></w:r></w:ins><w:del><w:r><w:delText xml:space=\"preserve\"> old  text</w:delText><w:delInstrText>no</w:delInstrText></w:r></w:del></w:p></w:hdr>"
+      ],
+      [
+        "word/HEADER1.XML",
+        "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:p><w:r><w:t>big</w:t></w:r></w:p></w:hdr>"
+      ],
+      [
+        "word/header/part.xml",
+        "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:p><w:t>no</w:t></w:p></w:hdr>"
+      ],
+      [
+        "word/headers.xml",
+        "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"></w:hdr>"
+      ],
+      [
+        "word/footer.xml",
+        "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:p><w:t>foot</w:t></w:p></w:hdr>"
+      ],
+      [
+        "word/footnotes.xml",
+        "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:p><w:pPr><w:rPr><w:ins w:id=\"0\" w:author=\"Mark\"/><w:del/></w:rPr></w:pPr><w:t>no</w:t><w:ins w:id=\"1\" w:author=\"A &amp; B\" w:date=\"2026-04-01T00:00:00Z\"><w:r><w:t>one</w:t><w:instrText> two </w:instrText></w:r><w:ins w:id=\"2\"><w:r><w:t>inner</w:t></w:r><w:del w:id=\"3\" author=\"plain\"><w:r><w:delText>both</w:delText></w:r></w:del></w:ins><w:r><w:t/><w:t></w:t><w:t>three</w:t></w:r></w:ins><w:del><w:r><w:delText xml:space=\"preserve\"> old  text</w:delText><w:delInstrText>no</w:delInstrText></w:r></w:del></w:p></w:hdr>"
+      ],
+      [
+        "word/endnotes.xml",
+        "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:p><w:pPr><w:rPr><w:ins w:id=\"0\" w:author=\"Mark\"/><w:del/></w:rPr></w:pPr><w:t>no</w:t><w:ins w:id=\"1\" w:author=\"A &amp; B\" w:date=\"2026-04-01T00:00:00Z\"><w:r><w:t>one</w:t><w:instrText> two </w:instrText></w:r><w:ins w:id=\"2\"><w:r><w:t>inner</w:t></w:r><w:del w:id=\"3\" author=\"plain\"><w:r><w:delText>both</w:delText></w:r></w:del></w:ins><w:r><w:t/><w:t></w:t><w:t>three</w:t></w:r></w:ins><w:del><w:r><w:delText xml:space=\"preserve\"> old  text</w:delText><w:delInstrText>no</w:delInstrText></w:r></w:del></w:p></w:hdr>"
+      ],
+      [
+        "word/comments.xml",
+        "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:p><w:pPr><w:rPr><w:ins w:id=\"0\" w:author=\"Mark\"/><w:del/></w:rPr></w:pPr><w:t>no</w:t><w:ins w:id=\"1\" w:author=\"A &amp; B\" w:date=\"2026-04-01T00:00:00Z\"><w:r><w:t>one</w:t><w:instrText> two </w:instrText></w:r><w:ins w:id=\"2\"><w:r><w:t>inner</w:t></w:r><w:del w:id=\"3\" author=\"plain\"><w:r><w:delText>both</w:delText></w:r></w:del></w:ins><w:r><w:t/><w:t></w:t><w:t>three</w:t></w:r></w:ins><w:del><w:r><w:delText xml:space=\"preserve\"> old  text</w:delText><w:delInstrText>no</w:delInstrText></w:r></w:del></w:p></w:hdr>"
+      ],
+      [
+        "word/header1.xml.bak",
+        "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:p><w:pPr><w:rPr><w:ins w:id=\"0\" w:author=\"Mark\"/><w:del/></w:rPr></w:pPr><w:t>no</w:t><w:ins w:id=\"1\" w:author=\"A &amp; B\" w:date=\"2026-04-01T00:00:00Z\"><w:r><w:t>one</w:t><w:instrText> two </w:instrText></w:r><w:ins w:id=\"2\"><w:r><w:t>inner</w:t></w:r><w:del w:id=\"3\" author=\"plain\"><w:r><w:delText>both</w:delText></w:r></w:del></w:ins><w:r><w:t/><w:t></w:t><w:t>three</w:t></w:r></w:ins><w:del><w:r><w:delText xml:space=\"preserve\"> old  text</w:delText><w:delInstrText>no</w:delInstrText></w:r></w:del></w:p></w:hdr>"
+      ],
+      [
+        "word/document.xml",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:body><w:p><w:pPr><w:rPr><w:ins w:id=\"0\" w:author=\"Mark\"/><w:del/></w:rPr></w:pPr><w:t>no</w:t><w:ins w:id=\"1\" w:author=\"A &amp; B\" w:date=\"2026-04-01T00:00:00Z\"><w:r><w:t>one</w:t><w:instrText> two </w:instrText></w:r><w:ins w:id=\"2\"><w:r><w:t>inner</w:t></w:r><w:del w:id=\"3\" author=\"plain\"><w:r><w:delText>both</w:delText></w:r></w:del></w:ins><w:r><w:t/><w:t></w:t><w:t>three</w:t></w:r></w:ins><w:del><w:r><w:delText xml:space=\"preserve\"> old  text</w:delText><w:delInstrText>no</w:delInstrText></w:r></w:del></w:p></w:body></w:document>"
+      ],
+      [
+        "word/media/a.jpeg",
+        "a"
+      ],
+      [
+        "word/media/b.unknown",
+        "b"
+      ],
+      [
+        "word/media/",
+        ""
+      ],
+      [
+        "other/media/c.png",
+        "c"
+      ]
+    ],
+    "preview": {
+      "json": "{\"paragraphs\":[{\"index\":0,\"text\":\"no one two inner three\",\"style\":null}],\"headings\":[],\"tables\":[],\"headers\":[{\"part\":\"word/HEADER1.XML\",\"text\":\"big\"},{\"part\":\"word/header10.xml\",\"text\":\"no one two inner three\"},{\"part\":\"word/header2.xml\",\"text\":\"first inner\\nsecond\"},{\"part\":\"word/headers.xml\",\"text\":\"\"}],\"footers\":[{\"part\":\"word/footer.xml\",\"text\":\"foot\"}],\"trackedChanges\":[{\"type\":\"insertion\",\"id\":\"0\",\"author\":\"Mark\",\"date\":null,\"text\":\"\"},{\"type\":\"insertion\",\"id\":\"2\",\"author\":null,\"date\":null,\"text\":\"inner both\"},{\"type\":\"insertion\",\"id\":\"1\",\"author\":\"A & B\",\"date\":\"2026-04-01T00:00:00Z\",\"text\":\"one two inner both three\"},{\"type\":\"deletion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"\"},{\"type\":\"deletion\",\"id\":\"3\",\"author\":\"plain\",\"date\":null,\"text\":\"both\"},{\"type\":\"deletion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"old text\"},{\"type\":\"insertion\",\"id\":\"0\",\"author\":\"Mark\",\"date\":null,\"text\":\"\"},{\"type\":\"insertion\",\"id\":\"2\",\"author\":null,\"date\":null,\"text\":\"inner both\"},{\"type\":\"insertion\",\"id\":\"1\",\"author\":\"A & B\",\"date\":\"2026-04-01T00:00:00Z\",\"text\":\"one two inner both three\"},{\"type\":\"deletion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"\"},{\"type\":\"deletion\",\"id\":\"3\",\"author\":\"plain\",\"date\":null,\"text\":\"both\"},{\"type\":\"deletion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"old text\"},{\"type\":\"insertion\",\"id\":\"0\",\"author\":\"Mark\",\"date\":null,\"text\":\"\"},{\"type\":\"insertion\",\"id\":\"2\",\"author\":null,\"date\":null,\"text\":\"inner both\"},{\"type\":\"insertion\",\"id\":\"1\",\"author\":\"A & B\",\"date\":\"2026-04-01T00:00:00Z\",\"text\":\"one two inner both three\"},{\"type\":\"deletion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"\"},{\"type\":\"deletion\",\"id\":\"3\",\"author\":\"plain\",\"date\":null,\"text\":\"both\"},{\"type\":\"deletion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"old text\"},{\"type\":\"insertion\",\"id\":\"0\",\"author\":\"Mark\",\"date\":null,\"text\":\"\"},{\"type\":\"insertion\",\"id\":\"2\",\"author\":null,\"date\":null,\"text\":\"inner both\"},{\"type\":\"insertion\",\"id\":\"1\",\"author\":\"A & B\",\"date\":\"2026-04-01T00:00:00Z\",\"text\":\"one two inner both three\"},{\"type\":\"deletion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"\"},{\"type\":\"deletion\",\"id\":\"3\",\"author\":\"plain\",\"date\":null,\"text\":\"both\"},{\"type\":\"deletion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"old text\"},{\"type\":\"deletion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"gone\"}],\"media\":[{\"path\":\"word/media/a.jpeg\",\"mimeType\":\"image/jpeg\",\"sizeBytes\":1,\"sha256\":\"ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb\"},{\"path\":\"word/media/b.unknown\",\"mimeType\":\"application/octet-stream\",\"sizeBytes\":1,\"sha256\":\"3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d\"}]}"
+    }
+  },
+  {
+    "name": "deepest change",
+    "parts": [
+      [
+        "word/document.xml",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:body><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:t>x</w:t></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:body></w:document>"
+      ]
+    ],
+    "preview": {
+      "json": "{\"paragraphs\":[],\"headings\":[],\"tables\":[],\"headers\":[],\"footers\":[],\"trackedChanges\":[{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"},{\"type\":\"insertion\",\"id\":null,\"author\":null,\"date\":null,\"text\":\"x\"}],\"media\":[]}"
+    }
+  },
+  {
+    "name": "change too deep",
+    "parts": [
+      [
+        "word/document.xml",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:body><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:ins><w:t>x</w:t></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:ins></w:body></w:document>"
+      ]
+    ],
+    "preview": {
+      "error": "DOCX tracked changes exceed the 64-level nesting limit."
+    }
+  },
+  {
+    "name": "no document",
+    "parts": [
+      [
+        "word/header1.xml",
+        "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"></w:hdr>"
+      ]
+    ],
+    "preview": {
+      "error": "DOCX package is missing word/document.xml content."
+    }
+  },
+  {
+    "name": "no body",
+    "parts": [
+      [
+        "word/document.xml",
+        "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:p/></w:document>"
+      ]
+    ],
+    "preview": {
+      "error": "DOCX package is missing word/document.xml content."
+    }
+  },
+  {
+    "name": "empty body",
+    "parts": [
+      [
+        "word/document.xml",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:body></w:body></w:document>"
+      ]
+    ],
+    "preview": {
+      "json": "{\"paragraphs\":[],\"headings\":[],\"tables\":[],\"headers\":[],\"footers\":[],\"trackedChanges\":[],\"media\":[]}"
+    }
+  },
+  {
+    "name": "body without content",
+    "parts": [
+      [
+        "word/document.xml",
+        "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:body/></w:document>"
+      ]
+    ],
+    "preview": {
+      "error": "DOCX package is missing word/document.xml content."
+    }
+  },
+  {
+    "name": "damaged document",
+    "parts": [
+      [
+        "word/document.xml",
+        "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:p></w:q></w:hdr>"
+      ]
+    ],
+    "preview": {
+      "error": "DOCX XML parse error: ill-formed document: expected `</w:p>`, but `</w:q>` was found"
+    }
+  },
+  {
+    "name": "damaged header",
+    "parts": [
+      [
+        "word/document.xml",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:body></w:body></w:document>"
+      ],
+      [
+        "word/header1.xml",
+        "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:p></w:q></w:hdr>"
+      ]
+    ],
+    "preview": {
+      "error": "DOCX section XML parse error: ill-formed document: expected `</w:p>`, but `</w:q>` was found"
+    }
+  },
+  {
+    "name": "damaged notes",
+    "parts": [
+      [
+        "word/document.xml",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:body></w:body></w:document>"
+      ],
+      [
+        "word/footnotes.xml",
+        "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:mc=\"mc\"><w:p></w:q></w:hdr>"
+      ]
+    ],
+    "preview": {
+      "error": "DOCX tracked changes XML parse error: ill-formed document: expected `</w:p>`, but `</w:q>` was found"
+    }
+  }
+]

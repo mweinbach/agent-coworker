@@ -1,5 +1,36 @@
 /// `office_previews`: short summaries of Office files for the app, and small edits of their text.
 ///
-/// Different from Rust on purpose:
-/// - Nothing yet.
+/// - [[preview_workbook]], [[preview_document]] and [[preview_slides]] read a file for a preview. `to_json` gives what the
+///   app gets, byte for byte as in Rust.
+/// - [[read_workbook]] gives the cells in the order of the file, for packages that show or change a workbook. Text that many
+///   cells share is there once, see [[Workbook.text_of]].
+/// - [[read_office]] gives the paragraphs that can be edited, and [[edit_office]] changes some of them. All other XML stays
+///   as it is, byte for byte.
+/// - [[parse_cell]], [[cell_name]], [[parse_range]], [[range_name]], [[shown_width]], [[width_from_pixels]], [[read_color]],
+///   [[date_text]], [[date_number]], [[plain_number]] and [[expand_shared]] are the rules of a workbook on their own.
+///
+/// Different from Rust on purpose, in all previews:
+/// - XML that is damaged is an error in more cases, as the reader is stricter. The words after the start of such a message
+///   are those of [[office_files.XmlReader]].
+/// - Text in CDATA counts. Rust leaves it out of documents and slides.
+/// - The JSON of one preview has a limit, [[MAX_PREVIEW_BYTES]], and so has the text of all slides together. In Rust one
+///   long text in a million cells, or in many slides, can take all of the memory.
+///
+/// In workbooks:
+/// - A part with cells may be as big as [[office_files]] allows, where Rust stops at 8,388,608 characters. A million cells
+///   in one sheet are more than that.
+/// - An empty `<row/>` counts as a row for the rows after it that have no number.
+/// - A cell that is there twice counts twice for [[MAX_CELLS]].
+/// - The formats of all looks together have a limit of 16 MiB.
+/// - A comment in a value does not cut it off, and a `#place` after the target of a link does not matter.
+///
+/// In documents:
+/// - Only a style with the digits 0 to 9 is a heading. With those of another script, Rust gives a heading without a level.
+///
+/// In edits:
+/// - The search for text that stayed has a limit for its work, for one paragraph and for the whole save. Rust stops it after
+///   12 milliseconds, so a slow computer gives another file.
+/// - All text of a `t` element is read. Rust reads up to the first comment in it, and an edit then loses the rest.
+/// - New elements get the prefix of the paragraph they are in, and not the first one for the same namespace.
+/// - The kind of file and the style are enums, so the errors about unknown ones are not there.
 namespace office_previews

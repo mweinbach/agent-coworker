@@ -1,0 +1,180 @@
+namespace office_previews
+
+// Cells of a shared formula only name their group, and the first cell of the group has the text. Excel moves the references
+// in it by as many rows and columns as the cells are apart.
+
+/// How far a formula moves.
+@derive(Copy, Eq, Show)
+pub struct Shift { pub rows: i64, pub cols: i64 }
+
+/// A row or column in a reference, and whether a `$$` holds it in place.
+@derive(Copy, Eq)
+struct Axis { at: u64 = 0, is_fixed: bool = false }
+
+/// One side of a reference.
+@derive(Copy, Eq)
+enum Operand {
+    Cell { col: Axis, row: Axis },
+    Column(Axis),
+    Row(Axis),
+}
+
+fn is_word_byte(c: u8) -> bool {
+    is_letter(c) || is_digit(c) || c == '_' || c == '.' || c == '$' || c == '\\' || c == '?'
+}
+
+fn word_end(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len && is_word_byte(b[at]) { at += 1 }
+    at
+}
+
+fn operand_of(word: [u8]) -> Option<Operand> {
+    let is_fixed = word.len > 0 && word[0] == '$'
+    let from: u64 = if is_fixed { 1 } else { 0 }
+    let to = letters_end(word, from)
+    if to == from { return .Some(.Row(Axis { at: row_of(word, from)?, is_fixed })) }
+    let col = Axis { at: column_of(word, from, to)?, is_fixed }
+    if to == word.len { return .Some(.Column(col)) }
+    let is_row_fixed = word[to] == '$'
+    let row = row_of(word, if is_row_fixed { to + 1 } else { to })?
+    .Some(.Cell { col, row: Axis { at: row, is_fixed: is_row_fixed } })
+}
+
+fn Axis.moved(axis: Axis, by: i64, count: u64) -> Option<Axis> {
+    if axis.is_fixed { return .Some(axis) }
+    let at = axis.at.to_i64().saturating_add(by)
+    if at < 0 || at >= count.to_i64() { .None } else { .Some(Axis { at: at.to_u64(), is_fixed: false }) }
+}
+
+fn Operand.moved(operand: Operand, by: Shift) -> Option<Operand> {
+    .Some(match operand {
+        .Cell { col, row } => .Cell { col: col.moved(by.cols, MAX_COLUMNS)?, row: row.moved(by.rows, MAX_ROWS)? }
+        .Column(col) => .Column(col.moved(by.cols, MAX_COLUMNS)?)
+        .Row(row) => .Row(row.moved(by.rows, MAX_ROWS)?)
+    })
+}
+
+fn push_operand(mut out: str, operand: Operand) {
+    match operand {
+        .Cell { col, row } => {
+            push_operand(mut out, .Column(col))
+            push_operand(mut out, .Row(row))
+        }
+        .Column(col) => {
+            if col.is_fixed { out.push_byte('$') }
+            push_column(mut out, col.at)
+        }
+        .Row(row) => {
+            if row.is_fixed { out.push_byte('$') }
+            std.text.push_u64(mut out, row.at + 1)
+        }
+    }
+}
+
+/// After the text or the name of a sheet that starts at `from`. A quote inside is written twice.
+fn quoted_end(b: [u8], from: u64) -> u64 {
+    let quote = b[from]
+    let at = from + 1
+    while at < b.len {
+        at = std.bytes.find_byte(b, at, b.len, quote)
+        if at + 1 < b.len && b[at + 1] == quote { at += 2 } else { return std.num.min(at + 1, b.len) }
+    }
+    b.len
+}
+
+/// After the brackets of a table that start at `from`, with those inside of them. A `'` makes the next character plain.
+fn brackets_end(b: [u8], from: u64) -> u64 {
+    let depth: u64 = 0
+    let at = from
+    while at < b.len {
+        let c = b[at]
+        if c == '\'' {
+            at += 2
+            continue
+        }
+        if c == '[' { depth += 1 } else if c == ']' {
+            depth -= 1
+            if depth == 0 { return at + 1 }
+        }
+        at += 1
+    }
+    b.len
+}
+
+/// Whether a word that ends here is a reference. Before `(` it names a function, before `!` a sheet and before `[` a table.
+fn is_reference_end(b: [u8], at: u64) -> bool { at >= b.len || (b[at] != '(' && b[at] != '!' && b[at] != '[') }
+
+fn is_same_kind(a: Operand, b: Operand) -> bool {
+    match (a, b) {
+        (.Cell { .. }, .Cell { .. }) | (.Column(_), .Column(_)) | (.Row(_), .Row(_)) => true
+        _ => false
+    }
+}
+
+/// Moves the references of a formula, such as `A1`, `A:B` and `1:3`. Those with a `$$` stay where they are, and so does
+/// everything in text, in the name of a sheet and in the brackets of a table. A reference that leaves the sheet is `#REF!`.
+pub fn shift_formula(formula: str, by: Shift) -> str {
+    if by.rows == 0 && by.cols == 0 { return formula.clone() }
+    let b: [u8] = formula
+    let out = std.text.with_capacity(b.len + 8)
+    let at: u64 = 0
+    while at < b.len {
+        let from = at
+        let c = b[at]
+        if c == '"' || c == '\'' {
+            at = quoted_end(b, at)
+        } else if c == '[' {
+            at = brackets_end(b, at)
+        } else if is_word_byte(c) {
+            at = word_end(b, at)
+            let one = operand_of(b[from..at])
+            // Both ends of a range move together, so that a range with one end outside of the sheet is one `#REF!`.
+            if one.is_some() && at + 1 < b.len && b[at] == ':' && is_word_byte(b[at + 1]) {
+                let end = word_end(b, at + 1)
+                if is_reference_end(b, end) && push_moved_range(mut out, one, operand_of(b[at + 1..end]), by) {
+                    at = end
+                    continue
+                }
+            }
+            if one is .Some(cell) {
+                if is_same_kind(cell, .Cell { col: Axis {}, row: Axis {} }) && is_reference_end(b, at) {
+                    push_moved(mut out, cell, by)
+                    continue
+                }
+            }
+        } else {
+            while at < b.len && !is_word_byte(b[at]) && b[at] != '"' && b[at] != '\'' && b[at] != '[' { at += 1 }
+        }
+        out.push(formula[from..at])
+    }
+    out
+}
+
+fn push_moved(mut out: str, operand: Operand, by: Shift) {
+    match operand.moved(by) { .Some(moved) => push_operand(mut out, moved), .None => out.push("#REF!") }
+}
+
+/// Adds a range, or gives false if these are not the two ends of one.
+fn push_moved_range(mut out: str, one: Option<Operand>, other: Option<Operand>, by: Shift) -> bool {
+    let .Some(start) = one else { return false }
+    let .Some(end) = other else { return false }
+    if !is_same_kind(start, end) { return false }
+    match (start.moved(by), end.moved(by)) {
+        (.Some(first), .Some(last)) => {
+            push_operand(mut out, first)
+            out.push(":")
+            push_operand(mut out, last)
+        }
+        _ => out.push("#REF!")
+    }
+    true
+}
+
+/// The formula of a cell that shares the one of `first`.
+pub fn expand_shared(formula: str, first: CellAt, cell: CellAt) -> str {
+    shift_formula(formula, Shift {
+        rows: cell.row.to_i64() - first.row.to_i64(),
+        cols: cell.col.to_i64() - first.col.to_i64(),
+    })
+}

@@ -1,4 +1,18 @@
 namespace windows_check
 
 /// The biggest entry points of `office_previews`, so that they are compiled.
-fn check_office_previews() {}
+fn check_office_previews() {
+    check_previews() catch {
+        office_previews.Error { .. } => return
+        office_files.Error { .. } => return
+    }
+}
+
+priv fn check_previews() fails { office_previews.Error, office_files.Error } {
+    let bytes = office_files.build_package([("word/document.xml", "<a><b/></a>")])?
+    let _ = office_previews.preview_workbook(bytes.clone())?.to_json()?
+    let _ = office_previews.preview_document(bytes.clone())?.to_json()?
+    let _ = office_previews.preview_slides(bytes.clone(), office_previews.SlidesOptions {})?.to_json()?
+    let _ = office_previews.read_office(bytes.clone(), .Word)?
+    let _ = office_previews.edit_office(bytes, .Slides, [], .Some([0]))?
+}

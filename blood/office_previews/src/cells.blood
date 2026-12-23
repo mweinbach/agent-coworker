@@ -1,0 +1,131 @@
+namespace office_previews
+
+/// Rows of a sheet.
+pub const MAX_ROWS: u64 = 1048576
+/// Columns of a sheet, up to `XFD`.
+pub const MAX_COLUMNS: u64 = 16384
+
+/// The place of a cell. Both numbers start at 0.
+@derive(Copy, Eq, Show)
+pub struct CellAt { pub row: u64, pub col: u64 }
+
+/// A rectangle of cells, with both corners in it.
+@derive(Copy, Eq, Show)
+pub struct CellRange { pub start: CellAt, pub end: CellAt }
+
+/// In reading order: by row, and then by column.
+fn CellAt.is_before(a: CellAt, b: CellAt) -> bool { a.row < b.row || (a.row == b.row && a.col < b.col) }
+
+fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The number of a column from `b[from..to]`, which are letters. None when there is no such column.
+fn column_of(b: [u8], from: u64, to: u64) -> Option<u64> {
+    if from == to || to - from > 3 { return .None }
+    let number: u64 = 0
+    for i in from..to { number = number * 26 + ((b[i] | 0x20) - 'a').to_u64() + 1 }
+    if number > MAX_COLUMNS { .None } else { .Some(number - 1) }
+}
+
+/// The number of a row from `b[from..]`, which may be anything.
+fn row_of(b: [u8], from: u64) -> Option<u64> {
+    if from >= b.len || b.len - from > 7 || b[from] == '0' { return .None }
+    let number: u64 = 0
+    for i in from..b.len {
+        if !is_digit(b[i]) { return .None }
+        number = number * 10 + (b[i] - '0').to_u64()
+    }
+    if number > MAX_ROWS { .None } else { .Some(number - 1) }
+}
+
+fn letters_end(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len && is_letter(b[at]) { at += 1 }
+    at
+}
+
+fn dollars_end(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len && b[at] == '$' { at += 1 }
+    at
+}
+
+/// The cell that an address such as `B2` or `$$B$$2` means. None for one that isn't on a sheet.
+pub fn parse_cell(address: str) -> Option<CellAt> {
+    let b: [u8] = address.trim_view()
+    let from = dollars_end(b, 0)
+    let to = letters_end(b, from)
+    let col = column_of(b, from, to)?
+    let row = row_of(b, dollars_end(b, to))?
+    .Some(CellAt { row, col })
+}
+
+/// The same without dollar signs, as addresses in a file and from the app are.
+pub fn parse_plain_cell(address: str) -> Option<CellAt> { if address.contains("$$") { .None } else { parse_cell(address) } }
+
+/// The rectangle of `A1:B2` or `A1`, with its corners in order.
+pub fn parse_range(text: str) -> Option<CellRange> {
+    let found: Vec<CellAt> = []
+    let b: [u8] = text
+    let at: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(b, at, b.len, ':')
+        if text[at..end].trim_view().len() > 0 {
+            if found.len() == 2 { return .None }
+            found.push(parse_plain_cell(text[at..end])?)
+        }
+        if end == b.len { break }
+        at = end + 1
+    }
+    let one = found.get_cloned(0)?
+    let other = found.get_cloned(1) ?? one
+    .Some(CellRange {
+        start: CellAt { row: std.num.min(one.row, other.row), col: std.num.min(one.col, other.col) },
+        end: CellAt { row: std.num.max(one.row, other.row), col: std.num.max(one.col, other.col) },
+    })
+}
+
+/// Adds the letters of a column.
+fn push_column(mut out: str, col: u64) {
+    if col >= 26 { push_column(mut out, col / 26 - 1) }
+    out.push_byte('A' + (col % 26).to_u8())
+}
+
+fn push_cell_name(mut out: str, at: CellAt) {
+    push_column(mut out, at.col)
+    std.text.push_u64(mut out, at.row.saturating_add(1))
+}
+
+/// The letters of a column: `A` for 0, `AA` for 26.
+pub fn column_name(col: u64) -> str {
+    let out = ""
+    push_column(mut out, col)
+    out
+}
+
+/// The address of a cell, such as `B2`.
+pub fn cell_name(at: CellAt) -> str {
+    let out = ""
+    push_cell_name(mut out, at)
+    out
+}
+
+/// The address of a rectangle, `A1:B2`, or `A1` for one cell.
+pub fn range_name(range: CellRange) -> str {
+    let out = cell_name(range.start)
+    if range.start != range.end {
+        out.push(":")
+        push_cell_name(mut out, range.end)
+    }
+    out
+}
+
+/// A whole number as Rust reads a `usize`.
+fn whole_of(text: str) -> Option<u64> {
+    let b: [u8] = text
+    let from: u64 = if b.len > 1 && b[0] == '+' { 1 } else { 0 }
+    if from == b.len { return .None }
+    for i in from..b.len { if !is_digit(b[i]) { return .None } }
+    try { .Some(std.num.parse_u64(text[from..])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}

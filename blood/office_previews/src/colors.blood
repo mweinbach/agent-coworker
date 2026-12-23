@@ -1,0 +1,110 @@
+namespace office_previews
+
+/// How a file names a color. It can have several at once, and the first of these in the order of the fields counts.
+pub struct ColorSource {
+    /// `RRGGBB`, or `AARRGGBB`.
+    pub rgb: Option<str> = .None,
+    /// A place in the old palette.
+    pub indexed: Option<u64> = .None,
+    /// A place in the colors of the theme.
+    pub theme: Option<u64> = .None,
+    /// How much lighter (up to 1) or darker (down to -1) the color of the theme is.
+    pub tint: Option<f64> = .None,
+}
+
+/// The color as `#RRGGBB`. Colors of a theme are those of the usual one.
+pub fn read_color(source: ColorSource) -> Option<str> {
+    if source.rgb is .Some(rgb) {
+        let b: [u8] = rgb
+        for i in 0..b.len { if std.enc.hex_nibble(b[i]).is_none() { return .None } }
+        if b.len != 6 && b.len != 8 { return .None }
+        return .Some("#${std.text.ascii_upper_str("${rgb[b.len - 6..]}")}")
+    }
+    if source.indexed is .Some(at) { return palette_color(at) }
+    let base = theme_color(source.theme?)?
+    let .Some(tint) = source.tint else { return .Some(base) }
+    .Some(if std.f64.is_finite(tint) { tinted(base, tint) } else { base })
+}
+
+fn theme_color(at: u64) -> Option<str> {
+    .Some(match at {
+        0 => "#FFFFFF"
+        1 => "#000000"
+        2 => "#EEECE1"
+        3 => "#1F497D"
+        4 => "#4F81BD"
+        5 => "#C0504D"
+        6 => "#9BBB59"
+        7 => "#8064A2"
+        8 => "#4BACC6"
+        9 => "#F79646"
+        _ => return .None
+    })
+}
+
+fn tinted(color: str, tint: f64) -> str {
+    let b: [u8] = color
+    let out = std.bytes.Bytes.new()
+    out.push_byte('#')
+    for i in 0..3 {
+        let high = std.enc.hex_nibble(b[1 + i * 2]) ?? 0
+        let low = std.enc.hex_nibble(b[2 + i * 2]) ?? 0
+        let part = (high * 16 + low).to_f64()
+        let next = if tint < 0.0 { part * (1.0 + tint) } else { part + (255.0 - part) * tint }
+        out.push_hex(std.f64.clamp(std.f64.round(next), 0.0, 255.0).to_u64(), 2, .Upper)
+    }
+    out.to_str() catch { std.Malformed { .. } => color.clone() }
+}
+
+/// A color of the palette that every old workbook has, by its number. 0 to 7 are the same as 8 to 15.
+pub fn palette_color(at: u64) -> Option<str> {
+    .Some(match at {
+        0 | 8 => "#000000"
+        1 | 9 => "#FFFFFF"
+        2 | 10 => "#FF0000"
+        3 | 11 => "#00FF00"
+        4 | 12 | 39 => "#0000FF"
+        5 | 13 | 34 => "#FFFF00"
+        6 | 14 | 33 => "#FF00FF"
+        7 | 15 | 35 => "#00FFFF"
+        16 | 37 => "#800000"
+        17 => "#008000"
+        18 | 32 => "#000080"
+        19 => "#808000"
+        20 | 36 => "#800080"
+        21 | 38 => "#008080"
+        22 => "#C0C0C0"
+        23 => "#808080"
+        24 => "#9999FF"
+        25 | 61 => "#993366"
+        26 => "#FFFFCC"
+        27 | 41 => "#CCFFFF"
+        28 => "#660066"
+        29 => "#FF8080"
+        30 => "#0066CC"
+        31 => "#CCCCFF"
+        40 => "#00CCFF"
+        42 => "#CCFFCC"
+        43 => "#FFFF99"
+        44 => "#99CCFF"
+        45 => "#FF99CC"
+        46 => "#CC99FF"
+        47 => "#FFCC99"
+        48 => "#3366FF"
+        49 => "#33CCCC"
+        50 => "#99CC00"
+        51 => "#FFCC00"
+        52 => "#FF9900"
+        53 => "#FF6600"
+        54 => "#666699"
+        55 => "#969696"
+        56 => "#003366"
+        57 => "#339966"
+        58 => "#003300"
+        59 => "#333300"
+        60 => "#993300"
+        62 => "#333399"
+        63 => "#333333"
+        _ => return .None
+    })
+}

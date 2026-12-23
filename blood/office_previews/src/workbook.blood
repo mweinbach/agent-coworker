@@ -1,0 +1,431 @@
+namespace office_previews
+
+/// Cells that one workbook may have, written twice or not.
+pub const MAX_CELLS: u64 = 1000000
+/// Bytes that the formulas of all cells that share one may have together.
+pub const MAX_SHARED_FORMULA_BYTES: u64 = 16777216
+
+/// A workbook as a preview needs it: values, formulas and looks of cells, and where its tables and charts are.
+pub struct Workbook {
+    pub dates: DateSystem,
+    /// Text that many cells can have, see [[CellValue.Shared]].
+    pub strings: Vec<str>,
+    /// Looks that cells can have, see [[Cell.style]].
+    pub styles: Vec<protocol.SheetCellStyle>,
+    pub sheets: Vec<Sheet>,
+}
+
+pub struct Sheet {
+    pub name: str,
+    /// The place in the list of the file. A sheet that isn't there leaves a gap.
+    pub index: u64,
+    /// The part of the package that has it.
+    pub part: str,
+    pub is_hidden: bool,
+    /// The cells in use, as the file states it. It can be wrong.
+    pub stated_size: Option<CellRange>,
+    /// All cells with a value, a formula or a look, by row and then by column.
+    pub cells: Vec<Cell>,
+    pub merges: Vec<CellRange>,
+    /// The columns with a width of their own, from left to right.
+    pub widths: Vec<ColumnWidth>,
+    pub tables: Vec<protocol.SheetTable>,
+    pub charts: Vec<protocol.SheetChart>,
+}
+
+/// The width of a column as in the file, in digits with some room beside them. See [[shown_width]].
+@derive(Copy, Eq, Show)
+pub struct ColumnWidth { pub col: u64, pub width: f64 }
+
+pub struct Cell {
+    pub at: CellAt,
+    pub value: CellValue,
+    pub formula: Option<str>,
+    /// The place in [[Workbook.styles]]. None for a cell without a look.
+    pub style: Option<u32>,
+}
+
+@derive(Eq, Show)
+pub enum CellValue {
+    Empty,
+    /// The place of the text in [[Workbook.strings]].
+    Shared(u32),
+    Text(str),
+    Number(f64),
+    /// A number that is shown as a date. [[date_text]] has it in words.
+    Date(f64),
+    Flag(bool),
+    /// Such as `#REF!`.
+    Failure(str),
+}
+
+/// The letter that a preview gives for the type of a cell: `s`, `n`, `d`, `b` or `e`. None for an empty one.
+pub fn CellValue.letter(value: CellValue) -> Option<str> {
+    match value {
+        .Empty => .None
+        .Shared(_) | .Text(_) => .Some("s")
+        .Number(_) => .Some("n")
+        .Date(_) => .Some("d")
+        .Flag(_) => .Some("b")
+        .Failure(_) => .Some("e")
+    }
+}
+
+/// The value of a cell in words, without its number format.
+pub fn Workbook.text_of(book: Workbook, cell: Cell) -> str {
+    match cell.value {
+        .Empty => ""
+        .Shared(at) => book.strings[at.to_u64()].clone()
+        .Text(text) | .Failure(text) => text.clone()
+        .Number(number) => plain_number(number)
+        .Date(number) => date_text(number, book.dates)
+        .Flag(is_true) => if is_true { "TRUE" } else { "FALSE" }
+    }
+}
+
+/// The look of a cell.
+pub fn Workbook.style_of(book: Workbook, cell: Cell) -> Option<view protocol.SheetCellStyle> {
+    book.styles.get_view(cell.style?.to_u64())
+}
+
+fn Cell.is_blank(cell: Cell) -> bool { cell.value is .Empty && cell.formula.is_none() && cell.style.is_none() }
+
+/// A sheet as the list of the workbook has it.
+struct SheetEntry { name: str, link: Option<str>, is_hidden: bool }
+
+/// What all sheets together may still use.
+@derive(Copy)
+struct Budget { cells: u64, formula_bytes: u64 }
+
+fn too_many_cells() -> Error { error("XLSX package exceeds the $MAX_CELLS-cell parsing limit.") }
+
+fn no_sheets() -> Error { error("XLSX package does not contain any worksheets.") }
+
+/// Reads a workbook. Sheets whose part is missing are left out, and so is the second one of two with the same part.
+pub fn read_workbook(move bytes: Vec<u8>) -> Workbook fails { Error } {
+    let a = open_archive(move bytes)?
+    let list = try { read_part(mut a, "xl/workbook.xml")? } catch { Error { .. } => .None }
+    let .Some(text) = list else { fail error("XLSX package is missing xl/workbook.xml.") }
+    let book = Workbook { dates: .From1900, strings: [], styles: [], sheets: [] }
+    let entries = read_sheet_list(text, mut book) catch {
+        office_files.Error { message } => fail error("Workbook XML parse error: $message")
+    }
+    if entries.is_empty() { fail no_sheets() }
+    let links = read_links(mut a, "xl/workbook.xml")?
+    if read_cells_part(mut a, "xl/sharedStrings.xml")? is .Some(strings) {
+        book.strings = read_strings(strings) catch {
+            office_files.Error { message } => fail error("Shared strings XML parse error: $message")
+        }
+    }
+    let looks = if read_part(mut a, "xl/styles.xml")? is .Some(styles) { read_looks(styles)? } else { Looks {} }
+    let budget = Budget { cells: MAX_CELLS, formula_bytes: MAX_SHARED_FORMULA_BYTES }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..entries.len() {
+        let part = "xl/worksheets/sheet${i + 1}.xml"
+        if entries[i].link is .Some(id) { if links.get_view(id) is .Some(link) { part = link.path.clone() } }
+        if !seen.insert(part.clone()) { continue }
+        let .Some(content) = read_cells_part(mut a, part)? else { continue }
+        let scan = SheetScan.new()
+        try { scan.read(content, book.strings, looks, book.dates, mut budget)? } catch {
+            office_files.Error { message } => fail error("Worksheet XML parse error: $message")
+            Error { message } => fail error(message)
+        }
+        budget.cells -= scan.cells.len()
+        let own = try { read_links(mut a, part)? } catch { Error { .. } => std.BTreeMap.new() }
+        book.sheets.push(Sheet {
+            name: entries[i].name.clone(), index: i, part: part.clone(), is_hidden: entries[i].is_hidden,
+            tables: read_tables(mut a, own, scan.tables), charts: read_charts(mut a, own, scan.drawings),
+            widths: column_widths(scan.widths), stated_size: scan.stated_size,
+            cells: std.mem.take(mut scan.cells), merges: std.mem.take(mut scan.merges),
+        })
+    }
+    if book.sheets.is_empty() { fail no_sheets() }
+    book.styles = move looks.styles
+    book
+}
+
+fn read_sheet_list(text: str, mut book: Workbook) -> Vec<SheetEntry> fails { office_files.Error } {
+    let out: Vec<SheetEntry> = []
+    let r = office_files.XmlReader.new(text)
+    loop {
+        let event = r.next()?
+        if event == .Done { return out }
+        if event != .Start && event != .Empty { continue }
+        match r.local() {
+            "workbookPr" => {
+                if r.attr("date1904") is .Some(flag) { book.dates = if is_true(flag) { .From1904 } else { .From1900 } }
+            }
+            "sheet" => {
+                let .Some(name) = r.attr("name") else { continue }
+                let state = r.attr("state") ?? ""
+                let link = r.rel_id("id")
+                if link.is_none() { link = r.attr("id") }
+                out.push(SheetEntry { name, link, is_hidden: state == "hidden" || state == "veryHidden" })
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_true(flag: str) -> bool { flag == "1" || flag.eq_ignore_ascii_case("true") }
+
+/// The texts that cells share, without the hints for how to say them.
+fn read_strings(text: str) -> Vec<str> fails { office_files.Error } {
+    let out: Vec<str> = []
+    let r = office_files.XmlReader.new(text)
+    loop {
+        match r.next()? {
+            .Done => return out
+            .Empty if r.local() == "si" => out.push("")
+            .Start if r.local() == "si" => out.push(read_string(mut r)?)
+            _ => {}
+        }
+    }
+}
+
+fn read_string(mut r: office_files.XmlReader) -> str fails { office_files.Error } {
+    let out = ""
+    let depth = r.depth()
+    while r.depth() >= depth {
+        match r.next()? {
+            .Start if r.local() == "t" => push_inner_text(mut r, mut out)?
+            .Start if r.local() == "rPh" => r.skip()?
+            .Done => return out
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The first cell of a group that shares a formula.
+struct SharedFormula { at: CellAt, formula: str }
+
+/// A cell of such a group that came before the first one.
+struct Follower { cell: u64, group: str }
+
+/// What was read of a sheet so far.
+struct SheetScan {
+    cells: Vec<Cell>,
+    merges: Vec<CellRange>,
+    widths: Vec<WidthRule>,
+    tables: Vec<str>,
+    drawings: Vec<str>,
+    stated_size: Option<CellRange>,
+    /// Where a row or cell without an address goes.
+    row: u64,
+    col: u64,
+    shared: std.BTreeMap<str, SharedFormula>,
+    waiting: Vec<Follower>,
+    /// The cells are in order, and each is there once.
+    is_in_order: bool,
+    // The words of the cell that is being read. They are here so that a cell needs no memory of its own.
+    value: str,
+    inline: str,
+    formula: str,
+}
+
+fn SheetScan.new() -> SheetScan {
+    SheetScan {
+        cells: [], merges: [], widths: [], tables: [], drawings: [], stated_size: .None, row: 0, col: 0,
+        shared: std.BTreeMap.new(), waiting: [], is_in_order: true, value: "", inline: "", formula: "",
+    }
+}
+
+fn SheetScan.read(
+    mut scan: SheetScan, text: str, strings: [str], looks: Looks, dates: DateSystem, mut budget: Budget,
+) fails { Error, office_files.Error } {
+    let r = office_files.XmlReader.new(text)
+    loop {
+        let event = r.next()?
+        match event {
+            .Done => break
+            .End => {
+                if r.local() == "row" { scan.row += 1 }
+                continue
+            }
+            .Start | .Empty => {}
+            _ => continue
+        }
+        match r.local() {
+            "c" => scan.read_cell(mut r, event == .Empty, strings, looks, dates, mut budget)?
+            "row" => {
+                scan.col = 0
+                if r.raw_attr("r") is .Some(number) {
+                    // A row that no sheet has. Its cells without an address are left out.
+                    scan.row = MAX_ROWS
+                    if whole_of(number) is .Some(row) { if row > 0 && row <= MAX_ROWS { scan.row = row - 1 } }
+                }
+                if event == .Empty { scan.row += 1 }
+            }
+            "col" => scan.add_width(r)
+            "mergeCell" => {
+                if r.raw_attr("ref") is .Some(ref) { if parse_range(ref) is .Some(range) { scan.merges.push(range) } }
+            }
+            "dimension" => { if r.raw_attr("ref") is .Some(ref) { scan.stated_size = parse_range(ref) } }
+            "tablePart" => { if link_id(r) is .Some(id) { scan.tables.push(id) } }
+            "drawing" => { if link_id(r) is .Some(id) { scan.drawings.push(id) } }
+            _ => {}
+        }
+    }
+    scan.finish_formulas(mut budget)?
+    scan.put_in_order()
+}
+
+fn SheetScan.add_width(mut scan: SheetScan, r: office_files.XmlReader) {
+    let .Some(first) = whole_of(r.raw_attr("min") ?? "") else { return }
+    let .Some(last) = whole_of(r.raw_attr("max") ?? "") else { return }
+    let .Some(width) = office_files.number_of(r.raw_attr("width") ?? "") else { return }
+    if first == 0 || last < first || first > MAX_COLUMNS { return }
+    scan.widths.push(WidthRule { first: first - 1, last: std.num.min(last, MAX_COLUMNS) - 1, width })
+}
+
+/// Reads a cell to its end.
+fn SheetScan.read_cell(
+    mut scan: SheetScan, mut r: office_files.XmlReader, is_empty: bool, strings: [str], looks: Looks, dates: DateSystem, mut budget: Budget,
+) fails { Error, office_files.Error } {
+    let at = CellAt { row: scan.row, col: scan.col }
+    if r.raw_attr("r") is .Some(address) { if parse_cell(address) is .Some(own) { at = own } }
+    scan.col = at.col.saturating_add(1)
+    if at.row >= MAX_ROWS || at.col >= MAX_COLUMNS {
+        if !is_empty { r.skip()? }
+        return
+    }
+    let look = whole_of(r.raw_attr("s") ?? "")
+    let style = looks.style_at(look)
+    if is_empty {
+        if style.is_some() { scan.add_cell(Cell { at, value: .Empty, formula: .None, style }, budget)? }
+        return
+    }
+    let kind = CellType.of(r.raw_attr("t") ?? "")
+    let words = Words {}
+    let group: Option<str> = .None
+    scan.value.clear()
+    scan.inline.clear()
+    scan.formula.clear()
+    let depth = r.depth()
+    while r.depth() >= depth {
+        let event = r.next()?
+        if event == .Done { break }
+        if event != .Start && event != .Empty { continue }
+        match r.local() {
+            "v" if event == .Start => {
+                words.has_value = true
+                push_inner_text(mut r, mut scan.value)?
+            }
+            "f" => {
+                group = if (r.raw_attr("t") ?? "") == "shared" { r.attr("si") } else { .None }
+                if event == .Start { push_inner_text(mut r, mut scan.formula)? }
+            }
+            "rPh" if event == .Start => r.skip()?
+            "t" if event == .Start => {
+                words.has_inline = true
+                push_inner_text(mut r, mut scan.inline)?
+            }
+            _ => {}
+        }
+    }
+    let value = scan.value_of(kind, words, strings, looks.is_date(look), dates)
+    let formula: Option<str> = if scan.formula == "" { .None } else { .Some(scan.formula.clone()) }
+    if group is .Some(id) {
+        let id = id.trim()
+        if formula is .Some(text) {
+            scan.shared.insert(id, SharedFormula { at, formula: text.clone() })
+        } else if scan.shared.get_view(id) is .Some(first) {
+            formula = .Some(expand_within(first.formula, first.at, at, mut budget)?)
+        } else {
+            scan.waiting.push(Follower { cell: scan.cells.len(), group: id })
+            scan.add_cell(Cell { at, value: move value, formula: .None, style }, budget)?
+            return
+        }
+    }
+    let cell = Cell { at, value: move value, formula: move formula, style }
+    if !cell.is_blank() { scan.add_cell(move cell, budget)? }
+}
+
+fn SheetScan.add_cell(mut scan: SheetScan, move cell: Cell, budget: Budget) fails { Error } {
+    let count = scan.cells.len()
+    if count >= budget.cells { fail too_many_cells() }
+    if count > 0 && !scan.cells[count - 1].at.is_before(cell.at) { scan.is_in_order = false }
+    scan.cells.push(move cell)
+}
+
+fn expand_within(formula: str, first: CellAt, cell: CellAt, mut budget: Budget) -> str fails { Error } {
+    let limit = error("XLSX shared formula expansion exceeds the $MAX_SHARED_FORMULA_BYTES-byte limit.")
+    if budget.formula_bytes == 0 { fail move limit }
+    let expanded = expand_shared(formula, first, cell)
+    if expanded.len() > budget.formula_bytes { fail move limit }
+    budget.formula_bytes -= expanded.len()
+    expanded
+}
+
+/// Gives the cells that came before the first one of their group its formula.
+fn SheetScan.finish_formulas(mut scan: SheetScan, mut budget: Budget) fails { Error } {
+    for i in 0..scan.waiting.len() {
+        let at = scan.waiting[i].cell
+        match scan.shared.get_view(scan.waiting[i].group) {
+            .Some(first) => scan.cells[at].formula = .Some(expand_within(first.formula, first.at, scan.cells[at].at, mut budget)?)
+            // It has a value or a look, or it is nothing.
+            .None => if scan.cells[at].is_blank() { scan.is_in_order = false }
+        }
+    }
+}
+
+/// Sorts the cells if the file does not. Of two cells in one place, the later one counts.
+fn SheetScan.put_in_order(mut scan: SheetScan) {
+    if scan.is_in_order { return }
+    let cells = std.mem.take(mut scan.cells)
+    cells.sort_by { a, b => if a.at.is_before(b.at) { .Less } else if b.at.is_before(a.at) { .Greater } else { .Equal } }
+    let backwards: Vec<Cell> = []
+    while !cells.is_empty() {
+        let cell = cells.pop() catch { NotFound => break }
+        let count = backwards.len()
+        if cell.is_blank() || (count > 0 && backwards[count - 1].at == cell.at) { continue }
+        backwards.push(move cell)
+    }
+    backwards.reverse()
+    scan.cells = move backwards
+}
+
+/// What the value of a cell is written as.
+@derive(Copy, Eq)
+enum CellType { Number, Shared, Inline, Formula, Failure, Flag, Date }
+
+fn CellType.of(letter: str) -> CellType {
+    match letter {
+        "s" => .Shared
+        "inlineStr" => .Inline
+        "str" => .Formula
+        "e" => .Failure
+        "b" => .Flag
+        "d" => .Date
+        _ => .Number
+    }
+}
+
+/// Which words a cell has, even if they are empty.
+@derive(Copy)
+struct Words { has_value: bool = false, has_inline: bool = false }
+
+fn SheetScan.value_of(
+    scan: SheetScan, kind: CellType, words: Words, strings: [str], is_date: bool, dates: DateSystem,
+) -> CellValue {
+    if kind == .Inline && words.has_inline { return .Text(scan.inline.clone()) }
+    let trimmed = scan.value.trim_view()
+    if kind == .Number && words.has_inline && trimmed.len() == 0 { return .Text(scan.inline.clone()) }
+    if !words.has_value { return .Empty }
+    match kind {
+        .Shared => {
+            if whole_of(trimmed) is .Some(at) { if at < strings.len { return .Shared(at.to_u32()) } }
+            .Text("")
+        }
+        .Inline | .Formula => .Text(scan.value.clone())
+        .Failure => .Failure(scan.value.clone())
+        .Flag => .Flag(is_true(trimmed))
+        .Date => match time_in_text(trimmed) { .Some(ms) => .Date(date_number(ms, dates)), .None => .Text("$trimmed") }
+        .Number => {
+            if trimmed.len() == 0 { return .Empty }
+            let .Some(number) = office_files.number_of(trimmed) else { return .Text("$trimmed") }
+            if is_date { .Date(number) } else { .Number(number) }
+        }
+    }
+}

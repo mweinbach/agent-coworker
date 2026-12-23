@@ -1,0 +1,478 @@
+[
+  {
+    "hasMedia": true,
+    "maxSlides": null,
+    "name": "deck before",
+    "parts": [
+      [
+        "ppt/presentation.xml",
+        "<p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId2\"/></p:sldIdLst></p:presentation>"
+      ],
+      [
+        "ppt/_rels/presentation.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide2.xml\"/></Relationships>"
+      ],
+      [
+        "ppt/slides/slide2.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title 1\"/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"100\" y=\"200\"/><a:ext cx=\"3000\" cy=\"800\"/></a:xfrm></p:spPr><p:txBody><a:p><a:r><a:t>Opening Slide</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+      ],
+      [
+        "ppt/slides/_rels/slide2.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide\" Target=\"../notesSlides/notesSlide1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/logo.png\"/></Relationships>"
+      ],
+      [
+        "ppt/notesSlides/notesSlide1.xml",
+        "<p:notes xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Speaker note v1</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"
+      ],
+      [
+        "ppt/media/logo.png",
+        "logo v1"
+      ]
+    ],
+    "preview": {
+      "json": "{\"slides\":[{\"id\":\"256\",\"part\":\"ppt/slides/slide2.xml\",\"index\":0,\"text\":\"Opening Slide\",\"notes\":\"Speaker note v1\",\"shapes\":[{\"type\":\"shape\",\"id\":\"2\",\"name\":\"Title 1\",\"text\":\"Opening Slide\",\"x\":100.0,\"y\":200.0,\"width\":3000.0,\"height\":800.0}],\"media\":[{\"path\":\"ppt/media/logo.png\",\"mimeType\":\"image/png\",\"sizeBytes\":7,\"sha256\":\"d6e89575a613536f5ad691f867ddc749fe41a4ddfe7a3b170a57c93dc075aad2\"}],\"fingerprint\":\"5e1cfbe64b62958691ee234c02fa62b2a6d1e4a91f7f90ed1211d47c4e8a89dc\"}],\"media\":[{\"path\":\"ppt/media/logo.png\",\"mimeType\":\"image/png\",\"sizeBytes\":7,\"sha256\":\"d6e89575a613536f5ad691f867ddc749fe41a4ddfe7a3b170a57c93dc075aad2\"}]}"
+    }
+  },
+  {
+    "hasMedia": true,
+    "maxSlides": null,
+    "name": "deck after",
+    "parts": [
+      [
+        "ppt/presentation.xml",
+        "<p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId2\"/></p:sldIdLst></p:presentation>"
+      ],
+      [
+        "ppt/_rels/presentation.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide2.xml\"/></Relationships>"
+      ],
+      [
+        "ppt/slides/slide2.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title 1\"/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"500\" y=\"200\"/><a:ext cx=\"3000\" cy=\"800\"/></a:xfrm></p:spPr><p:txBody><a:p><a:r><a:t>Updated Opening Slide</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+      ],
+      [
+        "ppt/slides/_rels/slide2.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide\" Target=\"../notesSlides/notesSlide1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/logo.png\"/></Relationships>"
+      ],
+      [
+        "ppt/notesSlides/notesSlide1.xml",
+        "<p:notes xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Speaker note v2</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"
+      ],
+      [
+        "ppt/media/logo.png",
+        "logo v2"
+      ]
+    ],
+    "preview": {
+      "json": "{\"slides\":[{\"id\":\"256\",\"part\":\"ppt/slides/slide2.xml\",\"index\":0,\"text\":\"Updated Opening Slide\",\"notes\":\"Speaker note v2\",\"shapes\":[{\"type\":\"shape\",\"id\":\"2\",\"name\":\"Title 1\",\"text\":\"Updated Opening Slide\",\"x\":500.0,\"y\":200.0,\"width\":3000.0,\"height\":800.0}],\"media\":[{\"path\":\"ppt/media/logo.png\",\"mimeType\":\"image/png\",\"sizeBytes\":7,\"sha256\":\"20eb4ac6c863e3b0b5acbc56caa57387c58d57697d2e8dc91af2d239e87b8853\"}],\"fingerprint\":\"d43f5aa5542b8a79397cccbaa38b3461b80229842017f123aa8d59e079b8a9eb\"}],\"media\":[{\"path\":\"ppt/media/logo.png\",\"mimeType\":\"image/png\",\"sizeBytes\":7,\"sha256\":\"20eb4ac6c863e3b0b5acbc56caa57387c58d57697d2e8dc91af2d239e87b8853\"}]}"
+    }
+  },
+  {
+    "hasMedia": false,
+    "maxSlides": 5,
+    "name": "without media",
+    "parts": [
+      [
+        "ppt/presentation.xml",
+        "<p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId2\"/></p:sldIdLst></p:presentation>"
+      ],
+      [
+        "ppt/_rels/presentation.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide2.xml\"/></Relationships>"
+      ],
+      [
+        "ppt/slides/slide2.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title 1\"/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"100\" y=\"200\"/><a:ext cx=\"3000\" cy=\"800\"/></a:xfrm></p:spPr><p:txBody><a:p><a:r><a:t>Opening Slide</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+      ],
+      [
+        "ppt/slides/_rels/slide2.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide\" Target=\"../notesSlides/notesSlide1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/logo.png\"/></Relationships>"
+      ],
+      [
+        "ppt/notesSlides/notesSlide1.xml",
+        "<p:notes xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Speaker note v1</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"
+      ],
+      [
+        "ppt/media/logo.png",
+        "logo v1"
+      ]
+    ],
+    "preview": {
+      "json": "{\"slides\":[{\"id\":\"256\",\"part\":\"ppt/slides/slide2.xml\",\"index\":0,\"text\":\"Opening Slide\",\"notes\":\"Speaker note v1\",\"shapes\":[{\"type\":\"shape\",\"id\":\"2\",\"name\":\"Title 1\",\"text\":\"Opening Slide\",\"x\":100.0,\"y\":200.0,\"width\":3000.0,\"height\":800.0}],\"media\":[],\"fingerprint\":\"5bf1f1baad43fb8466452ac30ffa4170b6fcdccf2b6cad79bf51496dfd7aedf8\"}],\"media\":[]}"
+    }
+  },
+  {
+    "hasMedia": true,
+    "maxSlides": null,
+    "name": "media of slides",
+    "parts": [
+      [
+        "ppt/presentation.xml",
+        "<p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId2\"/></p:sldIdLst></p:presentation>"
+      ],
+      [
+        "ppt/_rels/presentation.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide2.xml\"/></Relationships>"
+      ],
+      [
+        "ppt/slides/slide2.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title 1\"/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"1\" y=\"200\"/><a:ext cx=\"3000\" cy=\"800\"/></a:xfrm></p:spPr><p:txBody><a:p><a:r><a:t>Media</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+      ],
+      [
+        "ppt/slides/_rels/slide2.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId9\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/z.gif\"/><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/video\" Target=\"../media/movie.mp4\"/><Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/audio\" Target=\"/ppt/media/z.gif\"/><Relationship Id=\"rId4\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/gone.png\"/><Relationship Id=\"rId5\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../other/logo.png\"/><Relationship Id=\"rId6\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hdphoto/media\" Target=\"../media/logo.png\"/><Relationship Id=\"rId7\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide\" Target=\"../notesSlides/gone.xml\"/><Relationship Id=\"rId8\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/></Relationships>"
+      ],
+      [
+        "ppt/notesSlides/notesSlide1.xml",
+        "<p:notes xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Speaker note v1</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"
+      ],
+      [
+        "ppt/media/logo.png",
+        "logo v1"
+      ],
+      [
+        "ppt/media/z.gif",
+        "GIF89a"
+      ],
+      [
+        "ppt/media/movie.mp4",
+        "movie"
+      ],
+      [
+        "ppt/media/unused.svg",
+        "<svg/>"
+      ]
+    ],
+    "preview": {
+      "json": "{\"slides\":[{\"id\":\"256\",\"part\":\"ppt/slides/slide2.xml\",\"index\":0,\"text\":\"Media\",\"notes\":\"\",\"shapes\":[{\"type\":\"shape\",\"id\":\"2\",\"name\":\"Title 1\",\"text\":\"Media\",\"x\":1.0,\"y\":200.0,\"width\":3000.0,\"height\":800.0}],\"media\":[{\"path\":\"ppt/media/logo.png\",\"mimeType\":\"image/png\",\"sizeBytes\":7,\"sha256\":\"d6e89575a613536f5ad691f867ddc749fe41a4ddfe7a3b170a57c93dc075aad2\"},{\"path\":\"ppt/media/movie.mp4\",\"mimeType\":\"video/mp4\",\"sizeBytes\":5,\"sha256\":\"8a6ba32c9bed6ce703f999f9af6ec23686d44e144e4da572d94c8daca4a9cbab\"},{\"path\":\"ppt/media/z.gif\",\"mimeType\":\"image/gif\",\"sizeBytes\":6,\"sha256\":\"610f5ae4d76e332636a17bd357fd6ce99029316a99d320280d4d77a746bf29e8\"}],\"fingerprint\":\"98718a0520ec7a4b51ac48845b54b251dfb018c132baa74a57813f17487cafa7\"}],\"media\":[{\"path\":\"ppt/media/logo.png\",\"mimeType\":\"image/png\",\"sizeBytes\":7,\"sha256\":\"d6e89575a613536f5ad691f867ddc749fe41a4ddfe7a3b170a57c93dc075aad2\"},{\"path\":\"ppt/media/movie.mp4\",\"mimeType\":\"video/mp4\",\"sizeBytes\":5,\"sha256\":\"8a6ba32c9bed6ce703f999f9af6ec23686d44e144e4da572d94c8daca4a9cbab\"},{\"path\":\"ppt/media/unused.svg\",\"mimeType\":\"image/svg+xml\",\"sizeBytes\":6,\"sha256\":\"d4dc56669143034f31aa309635d4113d9ad76a02b1739da22c965ed2049be9e6\"},{\"path\":\"ppt/media/z.gif\",\"mimeType\":\"image/gif\",\"sizeBytes\":6,\"sha256\":\"610f5ae4d76e332636a17bd357fd6ce99029316a99d320280d4d77a746bf29e8\"}]}"
+    }
+  },
+  {
+    "hasMedia": true,
+    "maxSlides": null,
+    "name": "slides and notes twice",
+    "parts": [
+      [
+        "ppt/presentation.xml",
+        "<p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/><p:sldId id=\"257\" r:id=\"rId1\"/><p:sldId id=\"258\" r:id=\"rId2\"/><p:sldId id=\"259\" r:id=\"rId3\"/></p:sldIdLst></p:presentation>"
+      ],
+      [
+        "ppt/_rels/presentation.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"./slides/slide1.xml\"/><Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide2.xml\"/></Relationships>"
+      ],
+      [
+        "ppt/slides/slide1.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>One</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+      ],
+      [
+        "ppt/slides/slide2.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Two</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+      ],
+      [
+        "ppt/slides/_rels/slide1.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide\" Target=\"../notesSlides/notesSlide1.xml\"/></Relationships>"
+      ],
+      [
+        "ppt/slides/_rels/slide2.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide\" Target=\"../notesSlides/notesSlide1.xml\"/></Relationships>"
+      ],
+      [
+        "ppt/notesSlides/notesSlide1.xml",
+        "<p:notes xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Shared note</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"
+      ]
+    ],
+    "preview": {
+      "json": "{\"slides\":[{\"id\":\"256\",\"part\":\"ppt/slides/slide1.xml\",\"index\":0,\"text\":\"One\",\"notes\":\"Shared note\",\"shapes\":[{\"type\":\"shape\",\"id\":null,\"name\":null,\"text\":\"One\",\"x\":null,\"y\":null,\"width\":null,\"height\":null}],\"media\":[],\"fingerprint\":\"7223c6ae51612ab368ccc61c872c76f92850afd5a151f74033f5a6068828bad0\"},{\"id\":\"259\",\"part\":\"ppt/slides/slide2.xml\",\"index\":1,\"text\":\"Two\",\"notes\":\"\",\"shapes\":[{\"type\":\"shape\",\"id\":null,\"name\":null,\"text\":\"Two\",\"x\":null,\"y\":null,\"width\":null,\"height\":null}],\"media\":[],\"fingerprint\":\"a230219a67639754a1dd6941d02198d1a5d5286741d1157f8db486c266e7e0e7\"}],\"media\":[]}"
+    }
+  },
+  {
+    "hasMedia": true,
+    "maxSlides": null,
+    "name": "shapes of all kinds",
+    "parts": [
+      [
+        "ppt/slides/slide1.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"0\" name=\"no\"/></p:nvGrpSpPr><a:t>no</a:t><a:off x=\"1\" y=\"1\"/>\n<p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"Group &amp; co\"></p:cNvPr><p:cNvPr id=\"9\" name=\"second\"/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"-5\" y=\"1.5\"/><a:ext cx=\"1e3\" cy=\"2\"/><a:chOff x=\"7\" y=\"7\"/><a:chExt cx=\"7\" cy=\"7\"/></a:xfrm></p:grpSpPr><p:pic><p:nvPicPr><p:cNvPr name=\"only a name\"/></p:nvPicPr><p:spPr><a:xfrm/><a:off x=\"3\" y=\"3\"/></p:spPr></p:pic><p:sp><p:nvSpPr><p:cNvPr id=\"7\" name=\"Box\"/><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>hi</a:t></a:r><a:r><a:t xml:space=\"preserve\"> there </a:t></a:r><a:fld><a:t>3</a:t></a:fld></a:p><a:p><a:r><a:t/></a:r><a:r><a:t>&lt;b&gt;</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp>\n<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"\" name=\"\"/></p:nvGraphicFramePr><p:xfrm><a:off x=\"\" y=\" 4 \"/><a:ext cx=\"NaN\" cy=\"inf\"/></p:xfrm><a:graphic><a:graphicData><a:tbl><a:tr><a:tc><a:txBody><a:p><a:r><a:t>cell</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>\n<p:cxnSp><p:nvCxnSpPr><p:cNvPr id=\"12\" name=\"Line\"/></p:nvCxnSpPr><p:spPr><a:xfrm flipH=\"1\"><a:off x=\"0.1\" y=\"1e400\"></a:off><a:ext cx=\"123456789012345680\" cy=\"-0\"/></a:xfrm></p:spPr></p:cxnSp>\n<p:sp/><p:pic/><p:sp><x><p:nvSpPr><p:cNvPr id=\"5\" name=\"too deep\"/></p:nvSpPr><y><a:xfrm><a:off x=\"1\" y=\"1\"/></a:xfrm></y></x></p:sp>\n<p:sp><p:nvSpPr><p:cNvPr id=\"6\"/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"1\" y=\"2\"/><a:off x=\"bad\"/></a:xfrm></p:spPr></p:sp><p:sp><p:txBody><a:p><a:r><a:t>last  \n one</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+      ]
+    ],
+    "preview": {
+      "json": "{\"slides\":[{\"id\":\"slide1\",\"part\":\"ppt/slides/slide1.xml\",\"index\":0,\"text\":\"hi there 3 <b> last one cell hi there 3 <b>\",\"notes\":\"\",\"shapes\":[{\"type\":\"shape\",\"id\":\"7\",\"name\":\"Box\",\"text\":\"hi there 3 <b>\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"shape\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"shape\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"shape\",\"id\":\"6\",\"name\":null,\"text\":\"\",\"x\":null,\"y\":2.0,\"width\":null,\"height\":null},{\"type\":\"shape\",\"id\":null,\"name\":null,\"text\":\"last one\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"picture\",\"id\":null,\"name\":\"only a name\",\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"picture\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"graphic\",\"id\":\"\",\"name\":\"\",\"text\":\"cell\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"connector\",\"id\":\"12\",\"name\":\"Line\",\"text\":\"\",\"x\":0.1,\"y\":null,\"width\":1.2345678901234568e+17,\"height\":-0.0},{\"type\":\"group\",\"id\":\"1\",\"name\":\"Group & co\",\"text\":\"hi there 3 <b>\",\"x\":-5.0,\"y\":1.5,\"width\":1000.0,\"height\":2.0}],\"media\":[],\"fingerprint\":\"d3fef9dc95196d1a3e26485c191e5cfe507087ee71c779c994eb9c0a7b137d30\"}],\"media\":[]}"
+    }
+  },
+  {
+    "hasMedia": true,
+    "maxSlides": null,
+    "name": "deepest groups",
+    "parts": [
+      [
+        "ppt/slides/slide1.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:spTree></p:cSld></p:sld>"
+      ]
+    ],
+    "preview": {
+      "json": "{\"slides\":[{\"id\":\"slide1\",\"part\":\"ppt/slides/slide1.xml\",\"index\":0,\"text\":\"\",\"notes\":\"\",\"shapes\":[{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null},{\"type\":\"group\",\"id\":null,\"name\":null,\"text\":\"\",\"x\":null,\"y\":null,\"width\":null,\"height\":null}],\"media\":[],\"fingerprint\":\"6a9feb4fce2a5063f13176e94375addfe983851109096aef49b19b3d4bf9fc17\"}],\"media\":[]}"
+    }
+  },
+  {
+    "hasMedia": true,
+    "maxSlides": null,
+    "name": "groups too deep",
+    "parts": [
+      [
+        "ppt/slides/slide1.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp><p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:grpSp></p:spTree></p:cSld></p:sld>"
+      ]
+    ],
+    "preview": {
+      "error": "PPTX slide exceeds the 64-level nested shape limit: ppt/slides/slide1.xml"
+    }
+  },
+  {
+    "hasMedia": true,
+    "maxSlides": null,
+    "name": "slides without a list",
+    "parts": [
+      [
+        "ppt/slides/slide10.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Ten</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+      ],
+      [
+        "ppt/slides/slide2.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Two</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+      ],
+      [
+        "ppt/slides/slide99999999999999999999999.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree></p:spTree></p:cSld></p:sld>"
+      ],
+      [
+        "ppt/slides/Slide3.XML",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Three</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+      ],
+      [
+        "ppt/slides/slide02.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Two again</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+      ],
+      [
+        "ppt/slides/slide.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree></p:spTree></p:cSld></p:sld>"
+      ],
+      [
+        "ppt/slides/slidex.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree></p:spTree></p:cSld></p:sld>"
+      ],
+      [
+        "ppt/slides/slide1.xml.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree></p:spTree></p:cSld></p:sld>"
+      ],
+      [
+        "ppt/slides/more/slide1.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree></p:spTree></p:cSld></p:sld>"
+      ]
+    ],
+    "preview": {
+      "json": "{\"slides\":[{\"id\":\"slide2\",\"part\":\"ppt/slides/slide2.xml\",\"index\":0,\"text\":\"Two\",\"notes\":\"\",\"shapes\":[{\"type\":\"shape\",\"id\":null,\"name\":null,\"text\":\"Two\",\"x\":null,\"y\":null,\"width\":null,\"height\":null}],\"media\":[],\"fingerprint\":\"a230219a67639754a1dd6941d02198d1a5d5286741d1157f8db486c266e7e0e7\"},{\"id\":\"slide02\",\"part\":\"ppt/slides/slide02.xml\",\"index\":1,\"text\":\"Two again\",\"notes\":\"\",\"shapes\":[{\"type\":\"shape\",\"id\":null,\"name\":null,\"text\":\"Two again\",\"x\":null,\"y\":null,\"width\":null,\"height\":null}],\"media\":[],\"fingerprint\":\"40fd11dd7f6f14ef279548f198ebb1c8604279c4979625603393087913d903cf\"},{\"id\":\"Slide3\",\"part\":\"ppt/slides/Slide3.XML\",\"index\":2,\"text\":\"Three\",\"notes\":\"\",\"shapes\":[{\"type\":\"shape\",\"id\":null,\"name\":null,\"text\":\"Three\",\"x\":null,\"y\":null,\"width\":null,\"height\":null}],\"media\":[],\"fingerprint\":\"bf17b94e0da88bf8b30bc1f09b69c5c98323d8222f755b3268326e6812b3f515\"},{\"id\":\"slide10\",\"part\":\"ppt/slides/slide10.xml\",\"index\":3,\"text\":\"Ten\",\"notes\":\"\",\"shapes\":[{\"type\":\"shape\",\"id\":null,\"name\":null,\"text\":\"Ten\",\"x\":null,\"y\":null,\"width\":null,\"height\":null}],\"media\":[],\"fingerprint\":\"016576383cd40e6c93f923511c269a7b0b8851aabfb2a99de73b02ec878234d4\"},{\"id\":\"slide99999999999999999999999\",\"part\":\"ppt/slides/slide99999999999999999999999.xml\",\"index\":4,\"text\":\"\",\"notes\":\"\",\"shapes\":[],\"media\":[],\"fingerprint\":\"38453d5663d7c05f708059d36e654812569abe39d50bad9487b17e6e38311029\"}],\"media\":[]}"
+    }
+  },
+  {
+    "hasMedia": true,
+    "maxSlides": null,
+    "name": "list that leads nowhere",
+    "parts": [
+      [
+        "ppt/presentation.xml",
+        "<p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:sldId id=\"1\"/><p:sldId id=\"2\" r:id=\"none\"/><p:sldId id=\"3\" r:id=\"rId1\"/></p:presentation>"
+      ],
+      [
+        "ppt/_rels/presentation.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme\" Target=\"slides/slide1.xml\"/></Relationships>"
+      ],
+      [
+        "ppt/slides/slide1.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>One</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+      ]
+    ],
+    "preview": {
+      "json": "{\"slides\":[{\"id\":\"slide1\",\"part\":\"ppt/slides/slide1.xml\",\"index\":0,\"text\":\"One\",\"notes\":\"\",\"shapes\":[{\"type\":\"shape\",\"id\":null,\"name\":null,\"text\":\"One\",\"x\":null,\"y\":null,\"width\":null,\"height\":null}],\"media\":[],\"fingerprint\":\"44b1a527bced20af24360ce4f6e733036870cb0c3d273d107d433375bedb555a\"}],\"media\":[]}"
+    }
+  },
+  {
+    "hasMedia": true,
+    "maxSlides": null,
+    "name": "slide without a number of its own",
+    "parts": [
+      [
+        "ppt/presentation.xml",
+        "<p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:sldId r:id=\"rId1\"></p:sldId></p:presentation>"
+      ],
+      [
+        "ppt/_rels/presentation.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster\" Target=\"slides/slide1.xml\"/></Relationships>"
+      ],
+      [
+        "ppt/slides/slide1.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>One</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+      ]
+    ],
+    "preview": {
+      "json": "{\"slides\":[{\"id\":\"rId1\",\"part\":\"ppt/slides/slide1.xml\",\"index\":0,\"text\":\"One\",\"notes\":\"\",\"shapes\":[{\"type\":\"shape\",\"id\":null,\"name\":null,\"text\":\"One\",\"x\":null,\"y\":null,\"width\":null,\"height\":null}],\"media\":[],\"fingerprint\":\"44b1a527bced20af24360ce4f6e733036870cb0c3d273d107d433375bedb555a\"}],\"media\":[]}"
+    }
+  },
+  {
+    "hasMedia": true,
+    "maxSlides": null,
+    "name": "missing slide",
+    "parts": [
+      [
+        "ppt/presentation.xml",
+        "<p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/></p:sldIdLst></p:presentation>"
+      ],
+      [
+        "ppt/_rels/presentation.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide7.xml\"/></Relationships>"
+      ],
+      [
+        "ppt/slides/slide1.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>One</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+      ]
+    ],
+    "preview": {
+      "error": "Missing Office package part: ppt/slides/slide7.xml"
+    }
+  },
+  {
+    "hasMedia": true,
+    "maxSlides": null,
+    "name": "no slides",
+    "parts": [
+      [
+        "ppt/presentation.xml",
+        "<p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:sldIdLst></p:sldIdLst></p:presentation>"
+      ]
+    ],
+    "preview": {
+      "error": "PPTX package does not contain any slides."
+    }
+  },
+  {
+    "hasMedia": true,
+    "maxSlides": null,
+    "name": "not a slide",
+    "parts": [
+      [
+        "ppt/slides/slide1.xml",
+        "<p:other xmlns:p=\"p\"/>"
+      ]
+    ],
+    "preview": {
+      "error": "PPTX slide part is invalid: ppt/slides/slide1.xml"
+    }
+  },
+  {
+    "hasMedia": true,
+    "maxSlides": null,
+    "name": "damaged slide",
+    "parts": [
+      [
+        "ppt/slides/slide1.xml",
+        "<sld><a></b></sld>"
+      ]
+    ],
+    "preview": {
+      "error": "PPTX slide XML parse error (ppt/slides/slide1.xml): ill-formed document: expected `</a>`, but `</b>` was found"
+    }
+  },
+  {
+    "hasMedia": true,
+    "maxSlides": null,
+    "name": "damaged list",
+    "parts": [
+      [
+        "ppt/presentation.xml",
+        "<sld><a></b></sld>"
+      ],
+      [
+        "ppt/slides/slide1.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>One</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+      ]
+    ],
+    "preview": {
+      "error": "PPTX presentation.xml parse error: ill-formed document: expected `</a>`, but `</b>` was found"
+    }
+  },
+  {
+    "hasMedia": true,
+    "maxSlides": null,
+    "name": "damaged notes",
+    "parts": [
+      [
+        "ppt/slides/slide1.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>One</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+      ],
+      [
+        "ppt/slides/_rels/slide1.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide\" Target=\"../notes.xml\"/></Relationships>"
+      ],
+      [
+        "ppt/notes.xml",
+        "<n><a></b></n>"
+      ]
+    ],
+    "preview": {
+      "error": "PPTX notes XML parse error: ill-formed document: expected `</a>`, but `</b>` was found"
+    }
+  },
+  {
+    "hasMedia": true,
+    "maxSlides": 0,
+    "name": "limit of none",
+    "parts": [
+      [
+        "ppt/slides/slide1.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>One</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+      ],
+      [
+        "ppt/slides/slide2.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Two</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+      ]
+    ],
+    "preview": {
+      "error": "PPTX slide limit must be a positive integer."
+    }
+  },
+  {
+    "hasMedia": true,
+    "maxSlides": 1,
+    "name": "limit of one",
+    "parts": [
+      [
+        "ppt/slides/slide1.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>One</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+      ],
+      [
+        "ppt/slides/slide2.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Two</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+      ]
+    ],
+    "preview": {
+      "error": "PPTX package exceeds the 1-slide limit."
+    }
+  },
+  {
+    "hasMedia": true,
+    "maxSlides": 2,
+    "name": "limit of two",
+    "parts": [
+      [
+        "ppt/slides/slide1.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>One</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+      ],
+      [
+        "ppt/slides/slide2.xml",
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Two</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+      ]
+    ],
+    "preview": {
+      "json": "{\"slides\":[{\"id\":\"slide1\",\"part\":\"ppt/slides/slide1.xml\",\"index\":0,\"text\":\"One\",\"notes\":\"\",\"shapes\":[{\"type\":\"shape\",\"id\":null,\"name\":null,\"text\":\"One\",\"x\":null,\"y\":null,\"width\":null,\"height\":null}],\"media\":[],\"fingerprint\":\"44b1a527bced20af24360ce4f6e733036870cb0c3d273d107d433375bedb555a\"},{\"id\":\"slide2\",\"part\":\"ppt/slides/slide2.xml\",\"index\":1,\"text\":\"Two\",\"notes\":\"\",\"shapes\":[{\"type\":\"shape\",\"id\":null,\"name\":null,\"text\":\"Two\",\"x\":null,\"y\":null,\"width\":null,\"height\":null}],\"media\":[],\"fingerprint\":\"a230219a67639754a1dd6941d02198d1a5d5286741d1157f8db486c266e7e0e7\"}],\"media\":[]}"
+    }
+  }
+]

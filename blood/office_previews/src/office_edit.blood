@@ -1,0 +1,398 @@
+namespace office_previews
+
+/// Paragraphs that a file may have for the editor.
+pub const MAX_BLOCKS: u64 = 50000
+/// Pieces of text with other marks than their paragraph.
+pub const MAX_RANGES: u64 = 100000
+/// What comparing old and new texts may cost in one save.
+priv const MAX_SAVE_WORK: u64 = 100000000
+priv const PRESENTATION: str = "ppt/presentation.xml"
+
+/// Reads the paragraphs of a `.docx` or `.pptx` file that can be edited.
+///
+/// The id of a block has the kind of its part (`w`, `s` for a slide, `n` for notes), the number of the slide and that of
+/// the paragraph in the part, as in `s0-3`. It holds for these bytes only.
+pub fn read_office(move bytes: Vec<u8>, kind: protocol.OfficeKind) -> protocol.OfficeContent fails { Error } {
+    let a = open_archive(move bytes)?
+    let s = EditSession.new([], kind)
+    s.read(mut a, [], .None)?
+    s.content.clone()
+}
+
+/// Changes blocks of a `.docx` or `.pptx` file, and the order of slides if `order` has the old place of each new one.
+///
+/// Only the paragraphs that `changes` names are written again. All other parts, and all other XML in the parts that change,
+/// stay as they are, and a file that nothing changes is given back byte for byte.
+pub fn edit_office(
+    bytes: [u8], kind: protocol.OfficeKind, changes: [protocol.OfficeSaveChange], order: Option<Vec<u64>>,
+) -> Vec<u8> fails { Error } {
+    let a = open_archive(bytes.to_vec())?
+    let s = EditSession.new(changes, kind)
+    s.check(a, changes, order.is_some())?
+    s.read(mut a, changes, order)?
+    if !s.pending.is_empty() { fail error("The requested text block is unavailable. Reopen the file.") }
+    if s.new_parts.is_empty() { return bytes.to_vec() }
+    s.write(a)?
+}
+
+/// A file while its paragraphs are read and changed.
+struct EditSession {
+    content: protocol.OfficeContent,
+    /// Changes whose block has not come yet, by id.
+    pending: std.BTreeMap<str, u64>,
+    new_parts: std.BTreeMap<str, str>,
+    text_bytes: u64,
+    ranges: u64,
+    /// What comparing texts may still cost.
+    work: u64,
+}
+
+/// What a part is.
+@derive(Copy)
+enum EditPart {
+    Document,
+    Slide { page: u64, size: Option<(f64, f64)> },
+    Notes(u64),
+}
+
+fn EditSession.new(changes: [protocol.OfficeSaveChange], kind: protocol.OfficeKind) -> EditSession {
+    let pending: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..changes.len { pending.insert(changes[i].id.clone(), i) }
+    EditSession {
+        content: protocol.OfficeContent { kind, page_count: 1, blocks: [] }, pending, new_parts: std.BTreeMap.new(), text_bytes: 0,
+        ranges: 0, work: MAX_SAVE_WORK,
+    }
+}
+
+fn EditSession.check(
+    s: EditSession, a: office_files.Archive, changes: [protocol.OfficeSaveChange], has_order: bool,
+) fails { Error } {
+    if changes.len > 0 || has_order {
+        for name in a.names() {
+            if name.starts_with("_xmlsignatures/") { fail error("Editing a digitally signed file would invalidate its signature.") }
+        }
+    }
+    let bytes: u64 = 0
+    let ranges: u64 = 0
+    for i in 0..changes.len {
+        if changes[i].text is .Some(text) { bytes += text.len() }
+        if changes[i].ranges is .Some(list) { ranges += list.len() }
+    }
+    if bytes > MAX_EDIT_BYTES || ranges > MAX_RANGES || changes.len > MAX_BLOCKS { fail error("Too many Office changes in one save.") }
+    if s.pending.len() < changes.len { fail error("A block can only be changed once in a save.") }
+    if has_order && s.content.kind == .Word { fail error("Only PowerPoint decks have a slide order.") }
+}
+
+fn EditSession.read(
+    mut s: EditSession, mut a: office_files.Archive, changes: [protocol.OfficeSaveChange], order: Option<Vec<u64>>,
+) fails { Error } {
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    for name in a.names() { if !names.insert(name.clone()) { fail error("The Office file contains duplicate package parts.") } }
+    if s.content.kind == .Word { s.read_part(mut a, "word/document.xml", .Document, changes)? } else {
+        s.read_slides(mut a, changes, order)?
+    }
+}
+
+fn must_read(mut a: office_files.Archive, name: str) -> str fails { Error } {
+    let .Some(text) = read_part(mut a, name)? else { fail error("Missing Office package part: $name") }
+    text
+}
+
+fn EditSession.read_slides(
+    mut s: EditSession, mut a: office_files.Archive, changes: [protocol.OfficeSaveChange], order: Option<Vec<u64>>,
+) fails { Error } {
+    let slides = read_slide_parts(mut a)?
+    if slides.is_empty() || slides.len() > MAX_SLIDES { fail error("The PowerPoint file has an invalid slide count.") }
+    s.content.page_count = slides.len()
+    let size: Option<(f64, f64)> = .None
+    if a.contains(PRESENTATION) {
+        let p = Places.read(must_read(mut a, PRESENTATION)?)?
+        if p.child(0, "sldSz") is .Some(area) { size = p.pair(area, "cx", "cy") }
+        if order is .Some(places) { s.move_slides(p, places)? }
+    } else if order.is_some() {
+        fail error("This deck has no editable slide list.")
+    }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for page in 0..slides.len() {
+        let part: str = slides[page].part.clone()
+        if !part.starts_with("ppt/slides/") || !seen.insert(part.clone()) {
+            fail error("Unexpected or duplicate PowerPoint slide relationship.")
+        }
+        s.read_part(mut a, part, .Slide { page, size }, changes)?
+        let notes: Option<str> = .None
+        read_links(mut a, part)?.for_each() { _, link =>
+            if notes.is_none() && link.kind.ends_with("/notesSlide") { notes = .Some(link.path.clone()) }
+        }
+        let .Some(path) = notes else { continue }
+        if path.starts_with("ppt/notesSlides/") && a.contains(path) && seen.insert(path.clone()) {
+            s.read_part(mut a, path, .Notes(page), changes)?
+        }
+    }
+}
+
+/// Puts the slides in another order, by moving the text of their entries.
+fn EditSession.move_slides(mut s: EditSession, p: Places, order: Vec<u64>) fails { Error } {
+    let count = s.content.page_count
+    let seen: Vec<bool> = Vec.filled(count, false)
+    for from in order {
+        if from >= count || seen[from] { fail error("Slide order must contain every slide exactly once.") }
+        seen[from] = true
+    }
+    if order.len() != count { fail error("Slide order must contain every slide exactly once.") }
+    let .Some(list) = p.child(0, "sldIdLst") else { fail error("The slide order cannot be edited.") }
+    let entries: Vec<u64> = []
+    let own = list + 1
+    while own < p.all[list].after {
+        if p.name(own) == "sldId" { entries.push(own) }
+        own = p.all[own].after
+    }
+    if entries.len() != count { fail error("Slide relationships are incomplete.") }
+    let edits: Vec<Edit> = []
+    for i in 0..count {
+        if order[i] != i { edits.push(Edit { from: p.all[entries[i]].from, to: p.all[entries[i]].to, text: "${p.source(entries[order[i]])}" }) }
+    }
+    if !edits.is_empty() { s.new_parts.insert(PRESENTATION.clone(), apply_edits(p.text, edits)?) }
+}
+
+/// New text for a range of a part.
+struct Edit { from: u64, to: u64, text: str }
+
+/// The text of a part with all edits, which come in the order of their places. It is read again, so that a mistake here
+/// never gets into a file.
+fn apply_edits(text: str, edits: Vec<Edit>) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    for i in 0..edits.len() {
+        if edits[i].from < at { fail error("Overlapping Office edits.") }
+        out.push_str(text[at..edits[i].from])
+        out.push_str(edits[i].text)
+        if out.len() > MAX_EDIT_BYTES { fail error("Updated Office part is too large.") }
+        at = edits[i].to
+    }
+    out.push_str(text[at..])
+    if out.len() > MAX_EDIT_BYTES { fail error("Updated Office part is too large.") }
+    let checked = Places.read(finished(move out)?)?
+    checked.text.clone()
+}
+
+/// A cell of a table, each number from 1.
+@derive(Copy)
+struct CellPlace { table: u64, row: u64, col: u64 }
+
+/// What a paragraph takes from the shape around it.
+struct ShapeFacts { name: Option<str>, is_notes: bool, rect: Option<protocol.OfficeRect> }
+
+fn EditSession.read_part(
+    mut s: EditSession, mut a: office_files.Archive, path: str, part: EditPart, changes: [protocol.OfficeSaveChange],
+) fails { Error } {
+    let p = Places.read(must_read(mut a, path)?)?
+    if with_new_text(p, part)? is .Some(prepared) { p = Places.read(prepared)? }
+    let (root, page, letter) = match part {
+        .Document => ("document", 0u64, "w")
+        .Slide { page, .. } => ("sld", page, "s")
+        .Notes(page) => ("notes", page, "n")
+    }
+    if p.name(0) != root { fail error("Invalid Office part: $path") }
+    let kind = s.content.kind
+    let is_notes = part is .Notes(_)
+    let edits: Vec<Edit> = []
+    let cells: std.BTreeMap<u64, CellPlace> = std.BTreeMap.new()
+    let shapes: std.BTreeMap<u64, ShapeFacts> = std.BTreeMap.new()
+    let tables: u64 = 0
+    let index: u64 = 0
+    for at in 0..p.all.len() {
+        let name = p.name(at)
+        if name == "tbl" {
+            tables += 1
+            p.note_cells(at, tables, mut cells)
+            continue
+        }
+        if name != "p" || (kind == .Word && p.all[at].space != p.all[0].space) { continue }
+        let id = "$letter$page-$index"
+        index += 1
+        if kind == .Slides && (at == 0 || p.name(p.all[at].parent) != "txBody") { continue }
+        if p.has_above(at, ["p", "del", "moveFrom", "AlternateContent", "sdt"]) { continue }
+        let facts = ShapeFacts { name: .None, is_notes: false, rect: .None }
+        if p.above(at, "sp") is .Some(shape) {
+            if shapes.get_cloned(shape) is .Some(known) { facts = known } else {
+                facts = p.shape_facts(shape, part)
+                shapes.insert(shape, facts.clone())
+            }
+        }
+        if is_notes && !facts.is_notes { continue }
+        let .Some(paragraph) = read_paragraph(p, at, kind) else { continue }
+        if s.pending.remove(id) is .Some(change) {
+            let text = paragraph.rewrite(p, changes[change], mut s.work)?
+            if text != p.source(at) { edits.push(Edit { from: p.all[at].from, to: p.all[at].to, text }) }
+        }
+        let label = if p.cell_of(at, cells) is .Some(cell) { "Table ${cell.table} · Cell ${cell.row},${cell.col}" } else if is_notes {
+            "Notes"
+        } else if facts.name is .Some(own) { own.clone() } else if kind == .Word { "Paragraph $index" } else { "Text $index" }
+        let block = paragraph.block(p, id, page, label, facts.rect)
+        s.text_bytes += block.text.len() + block.label.len()
+        if block.ranges is .Some(ranges) { s.ranges += ranges.len() }
+        if s.content.blocks.len() >= MAX_BLOCKS || s.text_bytes > MAX_EDIT_BYTES || s.ranges > MAX_RANGES {
+            fail error("Document exceeds the editable text limit.")
+        }
+        s.content.blocks.push(block)
+    }
+    if !edits.is_empty() { s.new_parts.insert(path.clone(), apply_edits(p.text, edits)?) }
+}
+
+/// Notes the cells of a table, without those of tables inside of it.
+fn Places.note_cells(p: Places, table: u64, number: u64, mut cells: std.BTreeMap<u64, CellPlace>) {
+    let row: u64 = 0
+    let at = table + 1
+    while at < p.all[table].after {
+        if p.name(at) == "tr" {
+            row += 1
+            let col: u64 = 0
+            let own = at + 1
+            while own < p.all[at].after {
+                if p.name(own) == "tc" {
+                    col += 1
+                    cells.insert(own, CellPlace { table: number, row, col })
+                }
+                own = p.all[own].after
+            }
+        }
+        at = p.all[at].after
+    }
+}
+
+fn Places.cell_of(p: Places, at: u64, cells: std.BTreeMap<u64, CellPlace>) -> Option<CellPlace> {
+    if cells.is_empty() { return .None }
+    let own = at
+    loop {
+        if cells.get_cloned(own) is .Some(cell) { return .Some(cell) }
+        if own == 0 { return .None }
+        own = p.all[own].parent
+    }
+}
+
+/// The next element of a name around an element.
+fn Places.above(p: Places, at: u64, name: str) -> Option<u64> {
+    let own = at
+    while own != 0 {
+        own = p.all[own].parent
+        if p.name(own) == name { return .Some(own) }
+    }
+    .None
+}
+
+/// A number that a program wrote: without spaces around it.
+fn exact_number(text: str) -> Option<f64> { if text.trim_view().len() != text.len() { .None } else { office_files.number_of(text) } }
+
+fn Places.pair(p: Places, at: u64, x: str, y: str) -> Option<(f64, f64)> {
+    .Some((exact_number(p.attribute(at, x)?)?, exact_number(p.attribute(at, y)?)?))
+}
+
+fn Places.shape_facts(p: Places, shape: u64, part: EditPart) -> ShapeFacts {
+    let placeholder = p.placeholder(shape) ?? ""
+    let name: Option<str> = match placeholder {
+        "title" | "ctrTitle" => .Some("Title")
+        "subTitle" => .Some("Subtitle")
+        _ => p.shape_name(shape)
+    }
+    let rect: Option<protocol.OfficeRect> = .None
+    if part is .Slide { size: .Some(size), .. } { if !p.has_above(shape, ["grpSp"]) { rect = p.shape_rect(shape, size) } }
+    ShapeFacts { name, is_notes: placeholder == "body", rect }
+}
+
+fn Places.placeholder(p: Places, shape: u64) -> Option<str> { p.attribute(p.inside(shape, ["nvSpPr", "nvPr", "ph"])?, "type") }
+
+/// The name of a shape, at most 128 characters of it.
+fn Places.shape_name(p: Places, shape: u64) -> Option<str> {
+    let name = p.attribute(p.inside(shape, ["nvSpPr", "cNvPr"])?, "name")?
+    if name.trim_view().len() == 0 { return .None }
+    let end: u64 = 0
+    let count: u64 = 0
+    while end < name.len() && count < 128 {
+        end += std.text.decode_char(name, end).len
+        count += 1
+    }
+    .Some("${name[..end]}")
+}
+
+fn part_of_slide(x: f64) -> f64 { if x > 1.0 { 1.0 } else if x < 0.0 { 0.0 } else { x } }
+
+/// Where a shape is, as parts of the slide.
+fn Places.shape_rect(p: Places, shape: u64, size: (f64, f64)) -> Option<protocol.OfficeRect> {
+    let frame = p.inside(shape, ["spPr", "xfrm"])?
+    let (x, y) = p.pair(p.child(frame, "off")?, "x", "y")?
+    let (w, h) = p.pair(p.child(frame, "ext")?, "cx", "cy")?
+    let (width, height) = size
+    if w <= 0.0 || h <= 0.0 || width <= 0.0 || height <= 0.0 { return .None }
+    let (left, top) = (part_of_slide(x / width), part_of_slide(y / height))
+    let (right, bottom) = (part_of_slide((x + w) / width), part_of_slide((y + h) / height))
+    if right <= left || bottom <= top { return .None }
+    .Some(protocol.OfficeRect { x: left, y: top, width: right - left, height: bottom - top })
+}
+
+/// The text of a part with an empty paragraph to write in, if it has none yet. The file only gets it with an edit.
+fn with_new_text(p: Places, part: EditPart) -> Option<str> fails { Error } {
+    match part {
+        .Document => {
+            for at in 0..p.all.len() { if p.name(at) == "p" && p.all[at].space == p.all[0].space { return .None } }
+            let .Some(body) = p.child(0, "body") else { fail error("Missing Word document body.") }
+            .Some(p.insert_before_tail(body, "sectPr", "<${p.prefix(body)}p/>"))
+        }
+        .Slide { size, .. } => with_new_shape(p, size)?
+        .Notes(_) => .None
+    }
+}
+
+/// The text of a slide with a place to write in, if it has only pictures: the empty title if there is one, or else a new
+/// text box.
+fn with_new_shape(p: Places, size: Option<(f64, f64)>) -> Option<str> fails { Error } {
+    let .Some(tree) = p.inside(0, ["cSld", "spTree"]) else { return .None }
+    for at in tree..p.all[tree].after {
+        if p.name(at) == "p" && p.name(p.all[at].parent) == "txBody" && p.child(at, "fld").is_none() { return .None }
+    }
+    let spaces = if p.spaces[p.all[0].space].starts_with("http://purl.oclc.org/") {
+        "xmlns:p=\"http://purl.oclc.org/ooxml/presentationml/main\" xmlns:a=\"http://purl.oclc.org/ooxml/drawingml/main\""
+    } else {
+        "xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\""
+    }
+    let id: Option<u64> = .None
+    for at in tree..p.all[tree].after {
+        if p.name(at) != "cNvPr" { continue }
+        let own = whole_of(p.attribute(at, "id") ?? "") ?? continue
+        if own <= std.u32.MAX.to_u64() && own >= (id ?? 0) { id = .Some(own) }
+    }
+    let shape = tree + 1
+    while shape < p.all[tree].after {
+        let is_text_place = match p.placeholder(shape) ?? "" { "title" | "ctrTitle" | "subTitle" | "body" => true, _ => false }
+        if p.name(shape) == "sp" && is_text_place && p.child(shape, "txBody").is_none() {
+            return .Some(p.insert_before_tail(shape, "extLst", "<p:txBody $spaces><a:bodyPr/><a:lstStyle/><a:p/></p:txBody>"))
+        }
+        shape = p.all[shape].after
+    }
+    let next = (id ?? 1) + 1
+    if next > std.u32.MAX.to_u64() { fail error("No available PowerPoint shape ID.") }
+    let (width, height) = (9144000.0f64, 6858000.0f64)
+    if size is .Some((w, h)) {
+        if w > 0.0 && h > 0.0 {
+            width = w
+            height = h
+        }
+    }
+    let place = "<a:off x=\"${whole_part(width * 0.08)}\" y=\"${whole_part(height * 0.12)}\"/><a:ext cx=\"${whole_part(width * 0.84)}\" cy=\"${whole_part(height * 0.25)}\"/>"
+    .Some(p.insert_before_tail(tree, "extLst", "<p:sp $spaces><p:nvSpPr><p:cNvPr id=\"$next\" name=\"Text box\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm>$place</a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz=\"2800\"/></a:pPr></a:p></p:txBody></p:sp>"))
+}
+
+/// The whole part of a number that isn't negative.
+fn whole_part(number: f64) -> i64 { if number >= 9223372036854775807.0 { std.i64.MAX } else { number.to_i64() } }
+
+/// The file with its new parts. All others are copied as they are, packed or not.
+fn EditSession.write(mut s: EditSession, a: office_files.Archive) -> Vec<u8> fails { Error } {
+    let w = office_files.ArchiveWriter.new()
+    let entries = a.entries()
+    for at in 0..entries.len {
+        if s.new_parts.remove(entries[at].name) is .Some(text) { w.add(entries[at].name, text, true) } else { w.add_entry(a, at) }
+    }
+    if !s.new_parts.is_empty() { fail error("An edited Office part is missing.") }
+    let out = w.finish(a.comment()) catch { office_files.Error { message } => fail error("Cannot write Office file: $message") }
+    let _ = open_archive(out.clone())?
+    out
+}

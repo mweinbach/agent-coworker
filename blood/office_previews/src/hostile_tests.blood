@@ -1,0 +1,163 @@
+/// Files that someone made to do harm, and files that are damaged.
+namespace office_previews
+
+/// Runs all that reads a file. An error is fine, a trap is not.
+fn read_all(bytes: Vec<u8>) {
+    let _ = try { preview_workbook(bytes.clone())?.to_json()? }
+    let _ = try { preview_document(bytes.clone())?.to_json()? }
+    let _ = try { preview_slides(bytes.clone(), SlidesOptions {})?.to_json()? }
+    for kind in [protocol.OfficeKind.Word, .Slides] {
+        let .Ok(content) = try { read_office(bytes.clone(), kind)? } else { continue }
+        let changes: Vec<protocol.OfficeSaveChange> = []
+        for block in content.blocks {
+            let change = new_text(block.id, "${block.text}\nnew")
+            change.bold = .Some(true)
+            changes.push(change)
+        }
+        let _ = try { edit_office(bytes, kind, changes, .None)? }
+    }
+}
+
+const ODD_DOCUMENT: str = "<w:p a='&lt;'><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>é🚲</w:t><w:tab/></w:r><!-- c --><w:hyperlink r:id=\"r\"><w:r><w:t>b<![CDATA[c]]></w:t></w:r></w:hyperlink></w:p><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:ins w:id='1'><w:r><w:t>x</w:t></w:r></w:ins>"
+const ODD_SHAPE: str = "<p:grpSp><p:sp><p:nvSpPr><p:cNvPr id=\"1\" name=\"é\"/><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"1\" y=\"2\"/><a:ext cx=\"3\" cy=\"4\"/></a:xfrm></p:spPr><p:txBody><a:p><a:r><a:rPr b=\"1\"/><a:t>é🚲</a:t></a:r><a:br/></a:p></p:txBody></p:sp></p:grpSp>"
+const ODD_SHEET: str = "<worksheet><dimension ref=\"A1:C3\"/><cols><col min=\"1\" max=\"3\" width=\"9.5\"/></cols><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" s=\"1\"><f t=\"shared\" ref=\"B1:B2\" si=\"0\">$$A1+'é'!B2</f><v>1e3</v></c></row><row><c r=\"B2\"><f t=\"shared\" si=\"0\"/></c><c t=\"d\"><v>2026-01-01T00:00:00Z</v></c></row></sheetData><mergeCells><mergeCell ref=\"A1:B2\"/></mergeCells></worksheet>"
+
+/// A file that is a document, a workbook and a deck at once, with one part that is not as it was.
+fn odd_file(name: str, text: str) -> Vec<u8> fails { office_files.Error } {
+    let parts: Vec<(str, str)> = [
+        ("word/document.xml", "$WORD_START$ODD_DOCUMENT$WORD_END"), ("ppt/slides/slide1.xml", test_slide(ODD_SHAPE)),
+        ("xl/workbook.xml", SHEET_LIST), ("xl/worksheets/sheet1.xml", ODD_SHEET),
+        ("xl/sharedStrings.xml", "<sst><si><t>é</t></si></sst>"),
+        ("xl/styles.xml", "<styleSheet><numFmts><numFmt numFmtId=\"200\" formatCode=\"yyyy\"/></numFmts><fonts><font><b/><color rgb=\"FF112233\"/></font></fonts><fills><fill><patternFill><fgColor theme=\"4\" tint=\"-0.5\"/></patternFill></fill></fills><cellXfs><xf/><xf numFmtId=\"200\" fontId=\"0\" fillId=\"0\"><alignment horizontal=\"center\"/></xf></cellXfs></styleSheet>"),
+    ]
+    for i in 0..parts.len() { if parts[i].0 == name { parts[i] = ("$name", "$text") } }
+    office_files.build_package(parts)?
+}
+
+const ODD_PARTS: [str; 4] = ["word/document.xml", "ppt/slides/slide1.xml", "xl/worksheets/sheet1.xml", "xl/styles.xml"]
+
+test "parts that are cut off anywhere do no harm" {
+    let whole = odd_file("", "")?
+    read_all(whole)
+    for name in ODD_PARTS {
+        let text = part_text(whole, name)?
+        for end in 0..text.len() { if text.is_char_boundary(end) { read_all(odd_file(name, text[..end])?) } }
+    }
+}
+
+test "changed bytes do no harm" {
+    let whole = odd_file("", "")?
+    let seed: u64 = 12345
+    for name in ODD_PARTS {
+        let text = part_text(whole, name)?
+        for _ in 0..500 {
+            let b = std.bytes.of_str(text)
+            for _ in 0..3 {
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                let at = seed / 7 % b.len()
+                b[at] = "<>/\"'=&; 09-:!$$AZw".byte(seed / 5 % 18)
+            }
+            let changed = std.text.from_utf8(b) catch { std.Malformed { .. } => continue }
+            read_all(odd_file(name, changed)?)
+        }
+    }
+    // The archive itself, too.
+    for _ in 0..1000 {
+        let b = whole.clone()
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let at = seed / 7 % b.len()
+        b[at] = (seed / 5 % 256).to_u8()
+        read_all(b)
+    }
+}
+
+test "numbers that are too big for their place do no harm" {
+    for number in ["18446744073709551615", "18446744073709551616", "-1", "1e999", "-1e999", "NaN", "", "9223372036854775807", "99999999999999999999999999999999"] {
+        let sheet = "<worksheet><dimension ref=\"A$number:B$number\"/><cols><col min=\"$number\" max=\"$number\" width=\"$number\"/><col min=\"1\" max=\"$number\" width=\"5\"/></cols><sheetData><row r=\"$number\" ht=\"$number\"><c r=\"A$number\" s=\"$number\"><v>$number</v></c><c s=\"1\"><v>$number</v></c><c t=\"s\"><v>$number</v></c><c><f t=\"shared\" si=\"$number\">A$number+$number:$number</f></c></row><row r=\"1048576\"><c r=\"XFD1048576\"><f t=\"shared\" si=\"$number\"/></c></row></sheetData><mergeCells><mergeCell ref=\"A$number:B1\"/></mergeCells></worksheet>"
+        let _ = preview_workbook(odd_file("xl/worksheets/sheet1.xml", sheet)?)?.to_json()?
+        let styles = "<styleSheet><numFmts><numFmt numFmtId=\"$number\" formatCode=\"yyyy\"/></numFmts><fonts><font><sz val=\"$number\"/><color indexed=\"$number\" theme=\"$number\" tint=\"$number\"/></font></fonts><cellXfs><xf/><xf numFmtId=\"$number\" fontId=\"$number\" fillId=\"$number\"/></cellXfs></styleSheet>"
+        let _ = preview_workbook(odd_file("xl/styles.xml", styles)?)?.to_json()?
+        let shape = ODD_SHAPE.replace("x=\"1\"", "x=\"$number\"").replace("cx=\"3\"", "cx=\"$number\"").replace("cy=\"4\"", "cy=\"$number\"")
+        let deck = office_files.build_package([
+            ("ppt/presentation.xml", "<p:presentation xmlns:p=\"p\" xmlns:r=\"r\"><p:sldIdLst><p:sldId id=\"$number\" r:id=\"a\"/></p:sldIdLst><p:sldSz cx=\"$number\" cy=\"$number\"/></p:presentation>"),
+            ("ppt/_rels/presentation.xml.rels", "<Relationships><Relationship Id=\"a\" Type=\"rel/slide\" Target=\"slides/slide1.xml\"/></Relationships>"),
+            ("ppt/slides/slide1.xml", test_slide(shape)),
+        ])?
+        read_all(deck)
+        let heading = "<w:p><w:pPr><w:pStyle w:val=\"heading $number\"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p>"
+        read_all(test_docx(heading)?)
+    }
+}
+
+test "ranges that are backwards, too big or over each other do no harm" {
+    let merges = ""
+    for range in ["B2:A1", "A1:XFD1048576", "A1:XFE1", "A0:A1", "A1", "A:A", "1:1", "", ":", "A1:", "A1:B2:C3", "A1:B2", "A1:B2", "B1:C9"] {
+        merges.push("<mergeCell ref=\"$range\"/>")
+    }
+    let cols = "<cols><col min=\"9\" max=\"3\" width=\"1\"/><col min=\"0\" max=\"3\" width=\"1\"/><col min=\"16380\" max=\"99999\" width=\"2\"/></cols>"
+    let sheet = "<worksheet>$cols<sheetData/><mergeCells>$merges</mergeCells></worksheet>"
+    let book = preview_workbook(odd_file("xl/worksheets/sheet1.xml", sheet)?)?
+    assert book.sheets[0].widths.len() == 5
+    let _ = book.to_json()?
+}
+
+test "many rules for all columns are quick" {
+    let cols = std.text.repeat("<col min=\"1\" max=\"16384\" width=\"9\"/>", 200000)
+    let book = read_workbook(odd_file("xl/worksheets/sheet1.xml", "<worksheet><cols>$cols</cols><sheetData/></worksheet>")?)?
+    assert book.sheets[0].widths.len() == 16384
+}
+
+test "one long text in many cells is an error and not all of the memory" {
+    let cells = std.text.repeat("<c t=\"s\"><v>0</v></c>", 2000)
+    let bytes = office_files.build_package([
+        ("xl/workbook.xml", SHEET_LIST), ("xl/worksheets/sheet1.xml", "<worksheet><sheetData><row>$cells</row></sheetData></worksheet>"),
+        ("xl/sharedStrings.xml", "<sst><si><t>${std.text.repeat("long text ", 100000)}</t></si></sst>"),
+    ])?
+    let book = read_workbook(move bytes)?
+    assert book.sheets[0].cells.len() == 2000
+    match try { book.to_json()? } {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message == "The preview exceeds the $MAX_PREVIEW_BYTES-byte limit."
+    }
+}
+
+test "more cells than the limit are an error" {
+    let row = "<row>${std.text.repeat("<c><v>1</v></c>", 10000)}</row>"
+    let bytes = test_book("${std.text.repeat(row, 100)}<row><c><v>1</v></c></row>")?
+    match try { read_workbook(move bytes)? } {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message == "XLSX package exceeds the $MAX_CELLS-cell parsing limit."
+    }
+}
+
+test "xml that nests without end is an error or read, but never a trap" {
+    for (open, close) in [("<w:p>", "</w:p>"), ("<w:tbl><w:tr><w:tc>", "</w:tc></w:tr></w:tbl>"), ("<w:ins>", "</w:ins>"), ("<w:r>", "</w:r>")] {
+        let body = "${std.text.repeat(open, 20000)}<w:p><w:r><w:t>x</w:t></w:r></w:p>${std.text.repeat(close, 20000)}"
+        read_all(test_docx(body)?)
+    }
+    let shapes = "${std.text.repeat("<p:grpSp>", 20000)}$ODD_SHAPE${std.text.repeat("</p:grpSp>", 20000)}"
+    read_all(odd_file("ppt/slides/slide1.xml", test_slide(shapes))?)
+    let cells = "${std.text.repeat("<c><v>", 20000)}1${std.text.repeat("</v></c>", 20000)}"
+    read_all(test_book(cells)?)
+}
+
+test "links and lists that point nowhere do no harm" {
+    for target in ["missing.xml", "../../../../x", "", "/", "#", "http://x/", "worksheets/sheet1.xml#a", "slides/slide1.xml?"] {
+        let links = "<Relationships><Relationship Id=\"rId1\" Type=\"rel/slide\" Target=\"$target\"/></Relationships>"
+        read_all(office_files.build_package([
+            ("xl/workbook.xml", SHEET_LIST), ("xl/_rels/workbook.xml.rels", links.clone()), ("xl/worksheets/sheet1.xml", ODD_SHEET),
+            ("ppt/presentation.xml", "<p:presentation xmlns:r=\"r\"><p:sldIdLst><p:sldId id=\"1\" r:id=\"rId1\"/><p:sldId r:id=\"none\"/><p:sldId/></p:sldIdLst></p:presentation>"),
+            ("ppt/_rels/presentation.xml.rels", links), ("ppt/slides/slide1.xml", test_slide(ODD_SHAPE)),
+        ])?)
+    }
+}
+
+test "a save with long texts in many runs ends soon" {
+    let run = "<w:r><w:t>${std.text.repeat("ab", 1500)}</w:t></w:r>"
+    let paragraph = "<w:p>${std.text.repeat(run, 10)}</w:p>"
+    let input = test_docx(std.text.repeat(paragraph, 60))?
+    let changes: Vec<protocol.OfficeSaveChange> = []
+    for i in 0..60 { changes.push(new_text("w0-$i", std.text.repeat("cd", 15000))) }
+    let out = edit_office(input, .Word, changes, .None)?
+    assert read_office(move out, .Word)?.blocks[59].text == std.text.repeat("cd", 15000)
+}

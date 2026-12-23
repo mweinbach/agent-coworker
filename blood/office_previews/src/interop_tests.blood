@@ -1,0 +1,316 @@
+/// Rust wrote the cases, see `crates/cowork-office/src/blood_interop/previews.rs`.
+namespace office_previews
+
+const INTEROP: str = "interop/previews/"
+
+/// A text in a fixture, or `null` for none, so that nothing is taken for an empty text.
+fn text_of(v: std.json.Value, key: str) -> str {
+    let .Some(item) = v.get_view(key) else { return "?" }
+    "${item.as_str() ?? "null"}"
+}
+
+fn item_text(v: std.json.Value, at: u64) -> str {
+    let .Some(item) = v.at_view(at) else { return "?" }
+    "${item.as_str() ?? "null"}"
+}
+
+fn item_number(v: std.json.Value, at: u64) -> f64 {
+    let .Some(item) = v.at_view(at) else { return 0.0 }
+    item.as_f64() ?? 0.0
+}
+
+/// The file with the parts of a case.
+fn build_case(v: std.json.Value) -> Vec<u8> fails { std.NotFound, office_files.Error } {
+    let parts: Vec<(str, str)> = []
+    let list = v.get("parts")?
+    for i in 0..list.len() { parts.push((item_text(list.at(i)?, 0), item_text(list.at(i)?, 1))) }
+    office_files.build_package(parts)?
+}
+
+/// Where two results differ, or nothing. The words about damaged XML are those of another reader, so only their start counts.
+fn compare(made: Result<str, Error>, wanted: std.json.Value) -> str {
+    match made {
+        .Ok(json) => office_fixtures.difference(json, text_of(wanted, "json"))
+        .Err(e) => {
+            let told = text_of(wanted, "error")
+            let end = try { told.find_from(": ", told.find(" parse error")?)? + 1 } catch {
+                NotFound => return office_fixtures.difference(e.message, told)
+            }
+            office_fixtures.difference("${e.message[..std.num.min(end, e.message.len())]}", "${told[..end]}")
+        }
+    }
+}
+
+/// What the grid of the app reads, as Rust wrote it: with the names in the order of the alphabet.
+fn describe_book(book: Workbook) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(if book.dates == .From1904 { "{\"date1904\":true,\"sheets\":" } else { "{\"date1904\":false,\"sheets\":" })
+    push_list(mut out, book.sheets) { mut out, sheet =>
+        out.push_str("{\"cells\":")
+        push_list(mut out, sheet.cells) { mut out, cell =>
+            out.push_byte('[')
+            let name = cell_name(cell.at)
+            std.json.push_str(mut out, name)
+            out.push_byte(',')
+            push_text_or_null(mut out, cell.value.letter())
+            out.push_byte(',')
+            let raw = std.bytes.Bytes.new()
+            match cell.value {
+                .Date(number) => push_number(mut raw, number)
+                .Empty => raw.push_str("null")
+                .Flag(is_true) => raw.push_str(if is_true { "true" } else { "false" })
+                .Number(number) => push_number(mut raw, number)
+                _ => {
+                    let text = book.text_of(cell)
+                    std.json.push_str(mut raw, text)
+                }
+            }
+            let written = raw.to_str() catch { std.Malformed { .. } => "?" }
+            std.json.push_str(mut out, written)
+            out.push_byte(',')
+            let shown = book.text_of(cell)
+            std.json.push_str(mut out, shown)
+            out.push_str(if cell.value is .Date(_) { ",true]" } else { ",false]" })
+        }
+        out.push_str(",\"merges\":")
+        push_list(mut out, sheet.merges) { mut out, range =>
+            let name = range_name(range)
+            std.json.push_str(mut out, name)
+        }
+        out.push_str(",\"part\":")
+        std.json.push_str(mut out, sheet.part)
+        out.push_str(",\"size\":")
+        let size: Option<str> = if sheet.stated_size is .Some(range) { .Some(range_name(range)) } else { .None }
+        push_text_or_null(mut out, size)
+        out.push_str(",\"widths\":")
+        push_list(mut out, sheet.widths) { mut out, column =>
+            out.push_byte('[')
+            out.push_u64(column.col)
+            out.push_byte(',')
+            let width = plain_number(column.width)
+            std.json.push_str(mut out, width)
+            out.push_byte(']')
+        }
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+    out.to_str() catch { std.Malformed { .. } => "?" }
+}
+
+test "workbooks are the same as in Rust" {
+    provide { std.sys.Host } {
+        let cases = office_fixtures.json("${INTEROP}workbooks.json")?
+        assert cases.len() > 10
+        for i in 0..cases.len() {
+            let one = cases.at(i)?
+            let bytes = build_case(one)?
+            let name = text_of(one, "name")
+            let made = try { preview_workbook(bytes.clone())?.to_json()? }
+            let difference = compare(made, one.get("preview")?)
+            assert "$name: $difference" == "$name: "
+            let parsed = try { describe_book(read_workbook(move bytes)?) }
+            let wanted = one.get("parsed")?
+            if wanted.get_view("error").is_none() {
+                let book = parsed.ok() ?? "none"
+                assert "$name: ${office_fixtures.difference(book, wanted.encode())}" == "$name: "
+            }
+        }
+    }
+}
+
+/// A place as `[row,col]`, or `null`.
+fn place_json(at: Option<CellAt>) -> str { match at { .Some(cell) => "[${cell.row},${cell.col}]", .None => "null" } }
+
+test "addresses, widths, colors and dates are the same as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}numbers.json")?
+        let addresses = all.get("addresses")?
+        for i in 0..addresses.len() {
+            let own = addresses.at(i)?
+            let address = item_text(own, 0)
+            assert "$address ${place_json(parse_cell(address))}" == "$address ${own.at(1)?.encode()}"
+            assert "$address ${place_json(parse_plain_cell(address))}" == "$address ${own.at(2)?.encode()}"
+        }
+        let ranges = all.get("ranges")?
+        for i in 0..ranges.len() {
+            let own = ranges.at(i)?
+            let range = item_text(own, 0)
+            let made = match parse_range(range) { .Some(found) => range_name(found), .None => "null" }
+            assert "$range $made" == "$range ${item_text(own, 1)}"
+        }
+        let columns = all.get("columns")?
+        for i in 0..columns.len() {
+            let own = columns.at(i)?
+            let col = item_number(own, 0).to_u64()
+            assert column_name(col) == item_text(own, 1)
+            assert cell_name(CellAt { row: col, col }) == item_text(own, 2)
+        }
+        let widths = all.get("widths")?
+        for i in 0..widths.len() {
+            let own = widths.at(i)?
+            let shown = shown_width(item_number(own, 0))
+            assert shown.pixels == item_number(own, 1)
+            assert shown.chars == item_number(own, 2)
+        }
+        let pixels = all.get("pixels")?
+        for i in 0..pixels.len() { assert width_from_pixels(item_number(pixels.at(i)?, 0)) == item_number(pixels.at(i)?, 1) }
+        let colors = all.get("colors")?
+        for i in 0..colors.len() {
+            let own = colors.at(i)?
+            let source = ColorSource {}
+            if own.at(0)?.as_str() is .Some(rgb) { source.rgb = .Some("$rgb") }
+            if own.at(1)?.as_u64() is .Some(at) { source.indexed = .Some(at) }
+            if own.at(2)?.as_u64() is .Some(at) { source.theme = .Some(at) }
+            if own.at(3)?.as_f64() is .Some(tint) { source.tint = .Some(tint) }
+            assert "$i ${read_color(source) ?? "null"}" == "$i ${item_text(own, 4)}"
+        }
+        let palette = all.get("palette")?
+        for i in 0..palette.len() { assert (palette_color(i) ?? "null") == item_text(palette, i) }
+        let days = all.get("days")?
+        for i in 0..days.len() {
+            let own = days.at(i)?
+            assert date_text(item_number(own, 0), .From1900) == item_text(own, 1)
+            assert date_text(item_number(own, 0), .From1904) == item_text(own, 2)
+        }
+        let times = all.get("times")?
+        for i in 0..times.len() {
+            let own = times.at(i)?
+            let ms = item_number(own, 0).to_i64()
+            assert date_number(ms, .From1900) == item_number(own, 1)
+            assert date_number(ms, .From1904) == item_number(own, 2)
+        }
+    }
+}
+
+test "formulas move as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}formulas.json")?
+        let shifts = all.get("shifts")?
+        let formulas = all.get("formulas")?
+        for i in 0..formulas.len() {
+            let formula = item_text(formulas.at(i)?, 0)
+            let wanted = formulas.at(i)?.at(1)?
+            for k in 0..shifts.len() {
+                let by = Shift { rows: item_number(shifts.at(k)?, 0).to_i64(), cols: item_number(shifts.at(k)?, 1).to_i64() }
+                assert "$formula -> ${shift_formula(formula, by)}" == "$formula -> ${item_text(wanted, k)}"
+            }
+        }
+    }
+}
+
+test "documents are the same as in Rust" {
+    provide { std.sys.Host } {
+        let cases = office_fixtures.json("${INTEROP}documents.json")?
+        assert cases.len() > 10
+        for i in 0..cases.len() {
+            let one = cases.at(i)?
+            let bytes = build_case(one)?
+            let name = text_of(one, "name")
+            let made = try { preview_document(move bytes)?.to_json()? }
+            assert "$name: ${compare(made, one.get("preview")?)}" == "$name: "
+        }
+    }
+}
+
+test "slides are the same as in Rust" {
+    provide { std.sys.Host } {
+        let cases = office_fixtures.json("${INTEROP}slides.json")?
+        assert cases.len() > 10
+        for i in 0..cases.len() {
+            let one = cases.at(i)?
+            let bytes = build_case(one)?
+            let name = text_of(one, "name")
+            let options = SlidesOptions {}
+            if one.get("maxSlides")?.as_u64() is .Some(max) { options.max_slides = max }
+            if one.get("hasMedia")?.as_bool() is .Some(false) { options.media = .Skip }
+            let made = try { preview_slides(move bytes, options)?.to_json()? }
+            assert "$name: ${compare(made, one.get("preview")?)}" == "$name: "
+        }
+    }
+}
+
+fn kind_of(v: std.json.Value) -> protocol.OfficeKind { if text_of(v, "kind") == "word" { .Word } else { .Slides } }
+
+/// The parts that an edit changed, one after the other, with the names before them.
+fn changed_parts(old: std.json.Value, new: Vec<u8>) -> str fails { office_files.Error, std.NotFound } {
+    let out = ""
+    let a = office_files.Archive.open(new.clone(), .Office)?
+    for i in 0..old.len() {
+        let name = item_text(old.at(i)?, 0)
+        let text = a.read_text(name)? ?? "none"
+        if text != item_text(old.at(i)?, 1) { out.push("$name\n$text\n") }
+    }
+    out
+}
+
+test "edits are the same as in Rust" {
+    provide { std.sys.Host } {
+        let cases = office_fixtures.json("${INTEROP}edits.json")?
+        assert cases.len() > 10
+        for i in 0..cases.len() {
+            let one = cases.at(i)?
+            let bytes = build_case(one)?
+            let name = text_of(one, "name")
+            let kind = kind_of(one)
+            let content = try { wire.encode(read_office(bytes.clone(), kind)?) }
+            assert "$name: ${compare(content, one.get("content")?)}" == "$name: "
+            let edits = one.get("edits")?
+            for k in 0..edits.len() {
+                let edit = edits.at(k)?
+                let changes: Vec<protocol.OfficeSaveChange> = wire.decode(edit.get("changes")?)?
+                let order: Option<Vec<u64>> = .None
+                if !edit.get("order")?.is_null() { order = .Some(wire.decode(edit.get("order")?)?) }
+                let wanted = edit.get("result")?
+                match try { edit_office(bytes, kind, changes, order)? } {
+                    .Err(e) => assert "$name $k: ${e.message}" == "$name $k: ${text_of(wanted, "error")}"
+                    .Ok(new) => {
+                        assert text_of(wanted, "error") == "?"
+                        let text = ""
+                        let parts = wanted.get("parts")?
+                        for p in 0..parts.len() { text.push("${item_text(parts.at(p)?, 0)}\n${item_text(parts.at(p)?, 1)}\n") }
+                        let made = changed_parts(one.get("parts")?, new)?
+                        assert "$name $k: ${office_fixtures.difference(made, text)}" == "$name $k: "
+                        if wanted.get("isSame")?.as_bool() ?? false { assert new.view_of() == bytes.view_of() }
+                        let after = try { wire.encode(read_office(move new, kind)?) }
+                        assert "$name $k: ${compare(after, wanted.get("content")?)}" == "$name $k: "
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "new texts go to the same runs as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}texts.json")?
+        let bytes = build_case(all)?
+        let texts = all.get("texts")?
+        let changes: Vec<protocol.OfficeSaveChange> = []
+        for i in 0..texts.len() { changes.push(new_text("s0-$i", item_text(texts, i))) }
+        let new = edit_office(bytes, .Slides, changes, .None)?
+        let a = office_files.Archive.open(move new, .Office)?
+        let made = (a.read_text("ppt/slides/slide1.xml")? ?? "").split("</a:p>")
+        let wanted = text_of(all, "new").split("</a:p>")
+        assert made.len() == wanted.len()
+        let differ = ""
+        for i in 0..wanted.len() { if made[i] != wanted[i] { differ.push("$i\n${made[i]}\n${wanted[i]}\n") } }
+        assert differ == ""
+
+        // More characters than the search takes: only the same start and end count.
+        let long = all.get("long")?
+        let before = "<p:sld xmlns:p=\"ppt\" xmlns:a=\"drawing\"><p:sp><p:txBody><a:p><a:r><a:t>"
+        let slide = "$before${std.text.repeat("a", 30000)}</a:t></a:r><a:r><a:t>${std.text.repeat("bc", 10000)}</a:t></a:r><a:r><a:t>${std.text.repeat("d", 20000)}</a:t></a:r></a:p></p:txBody></p:sp></p:sld>"
+        let text = "${std.text.repeat("a", 29000)}${std.text.repeat("x", 7001)}${std.text.repeat("d", 15000)}"
+        let changed = edit_office(office_files.build_package([("ppt/slides/slide1.xml", slide)])?, .Slides, [new_text("s0-0", text)], .None)?
+        let b = office_files.Archive.open(move changed, .Office)?
+        let runs = (b.read_text("ppt/slides/slide1.xml")? ?? "").split("<a:t>")
+        assert runs.len() == long.len() + 1
+        for i in 0..long.len() { assert runs[i + 1].find("</a:t>")?.to_f64() == item_number(long, i) }
+    }
+}
+
+fn new_text(id: str, text: str) -> protocol.OfficeSaveChange {
+    protocol.OfficeSaveChange {
+        id: "$id", text: .Some("$text"), style: .None, bold: .None, italic: .None, underline: .None, ranges: .None,
+    }
+}

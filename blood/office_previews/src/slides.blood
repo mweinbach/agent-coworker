@@ -1,0 +1,376 @@
+namespace office_previews
+
+/// Slides that a presentation may have.
+pub const MAX_SLIDES: u64 = 10000
+/// Shapes that one slide may have, with those in groups.
+pub const MAX_SHAPES: u64 = 50000
+/// Groups inside of each other, with the shape in the last one.
+pub const MAX_SHAPE_DEPTH: u64 = 64
+/// Bytes of text on one slide. The text of a shape in groups counts for each of them.
+pub const MAX_SHAPE_TEXT_BYTES: u64 = 16777216
+
+/// Whether a preview of slides has pictures, sounds and films.
+@derive(Copy, Eq, Show)
+pub enum SlideMedia { Read, Skip }
+
+@derive(Copy)
+pub struct SlidesOptions {
+    /// More slides than this are an error. Never more than [[MAX_SLIDES]].
+    pub max_slides: u64 = MAX_SLIDES,
+    pub media: SlideMedia = .Read,
+}
+
+/// What the slides of a presentation say and where their shapes are.
+pub struct SlidesPreview {
+    pub slides: Vec<SlidePreview>,
+    pub media: Vec<office_files.Media>,
+}
+
+pub struct SlidePreview {
+    /// The number that the presentation gives the slide. It stays when slides move.
+    pub id: str,
+    pub part: str,
+    pub index: u64,
+    pub text: str,
+    pub notes: str,
+    pub shapes: Vec<SlideShape>,
+    pub media: Vec<office_files.Media>,
+    /// The same for two slides with the same words, notes, shapes and media.
+    pub fingerprint: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShapeKind { Shape, Picture, Graphic, Connector, Group }
+
+@derive(Eq)
+pub struct SlideShape {
+    pub kind: ShapeKind,
+    pub id: Option<str>,
+    pub name: Option<str>,
+    pub text: str,
+    /// The place in the units of the file, 914400 to an inch.
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+}
+
+/// A slide in the order of the presentation.
+@derive(Eq, Show)
+pub struct SlidePart { pub id: str, pub part: str }
+
+/// Reads a `.pptx` file for a preview.
+pub fn preview_slides(move bytes: Vec<u8>, options: SlidesOptions) -> SlidesPreview fails { Error } {
+    let a = open_archive(move bytes)?
+    let parts = read_slide_parts(mut a)?
+    if parts.is_empty() { fail error("PPTX package does not contain any slides.") }
+    let limit = std.num.min(options.max_slides, MAX_SLIDES)
+    if limit == 0 { fail error("PPTX slide limit must be a positive integer.") }
+    if parts.len() > limit { fail error("PPTX package exceeds the $limit-slide limit.") }
+    let media: Vec<office_files.Media> = if options.media == .Read { read_media(mut a, "ppt/media/")? } else { [] }
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..media.len() { places.insert(media[i].path.clone(), i) }
+    let seen_notes: std.BTreeSet<str> = std.BTreeSet.new()
+    let slides: Vec<SlidePreview> = []
+    let text_bytes: u64 = 0
+    for i in 0..parts.len() {
+        let slide = read_slide(mut a, parts[i], mut seen_notes)?
+        slide.preview.index = i
+        slide.preview.shapes.for_each() { shape => text_bytes += shape.text.len() }
+        if text_bytes > MAX_PREVIEW_BYTES { fail error("PPTX package exceeds the $MAX_PREVIEW_BYTES-byte text budget.") }
+        slide.media.sort()
+        slide.media.dedup()
+        for path in slide.media {
+            if places.get_cloned(path) is .Some(at) { slide.preview.media.push(media[at].clone()) }
+        }
+        slide.preview.fingerprint = slide.preview.make_fingerprint()
+        slides.push(slide.preview.clone())
+    }
+    SlidesPreview { slides, media }
+}
+
+/// The slides in their order, each part once. A presentation without a usable list has those in its folder, by their numbers.
+fn read_slide_parts(mut a: office_files.Archive) -> Vec<SlidePart> fails { Error } {
+    if read_part(mut a, "ppt/presentation.xml")? is .Some(text) {
+        let links = read_links(mut a, "ppt/presentation.xml")?
+        let listed = read_slide_list(text, links) catch {
+            office_files.Error { message } => fail error("PPTX presentation.xml parse error: $message")
+        }
+        if !listed.is_empty() { return listed }
+    }
+    let numbered: Vec<(u64, str)> = []
+    for name in a.names() {
+        let lower = std.text.ascii_lower_str(name)
+        if !lower.starts_with("ppt/slides/slide") || !lower.ends_with(".xml") || lower.len() < 21 { continue }
+        let digits: [u8] = lower[16..lower.len() - 4]
+        let is_number = true
+        for i in 0..digits.len { if !is_digit(digits[i]) { is_number = false } }
+        if is_number { numbered.push((whole_of(lower[16..lower.len() - 4]) ?? std.u64.MAX, name.clone())) }
+    }
+    numbered.sort_by { a, b => a.0.cmp(b.0) }
+    numbered.map { item => SlidePart { id: "${item.1[11..item.1.len() - 4]}", part: item.1.clone() } }
+}
+
+fn read_slide_list(text: str, links: std.BTreeMap<str, office_files.Relation>) -> Vec<SlidePart> fails { office_files.Error } {
+    let out: Vec<SlidePart> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let r = office_files.XmlReader.new(text)
+    loop {
+        let event = r.next()?
+        if event == .Done { return out }
+        if (event != .Start && event != .Empty) || r.local() != "sldId" { continue }
+        let .Some(id) = r.rel_id("id") else { continue }
+        let .Some(link) = links.get_view(id) else { continue }
+        if !link.kind.contains("/slide") || !seen.insert(link.path.clone()) { continue }
+        out.push(SlidePart { id: r.attr("id") ?? id, part: link.path.clone() })
+    }
+}
+
+/// A slide, and the paths of the media that it uses.
+struct ReadSlide { preview: SlidePreview, media: Vec<str> }
+
+fn read_slide(mut a: office_files.Archive, slide: SlidePart, mut seen_notes: std.BTreeSet<str>) -> ReadSlide fails { Error } {
+    let part: str = slide.part.clone()
+    let .Some(content) = read_part(mut a, part)? else { fail error("Missing Office package part: $part") }
+    let links = read_links(mut a, part)?
+    let media: Vec<str> = []
+    let notes_part: Option<str> = .None
+    links.for_each() { _, link =>
+        if link.kind.contains("/notesSlide") {
+            notes_part = .Some(link.path.clone())
+        } else if link.kind.contains("/image") || link.kind.contains("/audio") || link.kind.contains("/video")
+            || link.kind.contains("/media") {
+            media.push(link.path.clone())
+        }
+    }
+    let shapes = try { read_shapes(content, part)? } catch {
+        office_files.Error { message } => fail error("PPTX slide XML parse error ($part): $message")
+        Error { message } => fail error(message)
+    }
+    let notes = ""
+    if notes_part is .Some(path) {
+        if seen_notes.insert(path.clone()) {
+            let text = read_part(mut a, path)? ?? ""
+            notes = read_words(text) catch { office_files.Error { message } => fail error("PPTX notes XML parse error: $message") }
+        }
+    }
+    let words = ""
+    for i in 0..shapes.len() {
+        words.push(shapes[i].text)
+        words.push("\n")
+    }
+    ReadSlide {
+        preview: SlidePreview {
+            id: slide.id.clone(), part, index: 0, text: office_files.normalize_whitespace(words), notes, shapes, media: [],
+            fingerprint: "",
+        }, media,
+    }
+}
+
+/// All text of drawings in a part.
+fn read_words(text: str) -> str fails { office_files.Error } {
+    let out = ""
+    let r = office_files.XmlReader.new(text)
+    loop {
+        match r.next()? {
+            .Done => return office_files.normalize_whitespace(out)
+            .Start if r.local() == "t" => {
+                push_inner_text(mut r, mut out)?
+                out.push(" ")
+            }
+            _ => {}
+        }
+    }
+}
+
+fn kind_of_shape(tag: str) -> Option<ShapeKind> {
+    match tag {
+        "sp" => .Some(.Shape)
+        "pic" => .Some(.Picture)
+        "graphicFrame" => .Some(.Graphic)
+        "cxnSp" => .Some(.Connector)
+        "grpSp" => .Some(.Group)
+        _ => .None
+    }
+}
+
+fn ShapeKind.word(kind: ShapeKind) -> str {
+    match kind { .Shape => "shape", .Picture => "picture", .Graphic => "graphic", .Connector => "connector", .Group => "group" }
+}
+
+/// Shapes, pictures, graphics, connectors and groups follow each other in a preview.
+fn ShapeKind.place(kind: ShapeKind) -> u64 {
+    match kind { .Shape => 0, .Picture => 1, .Graphic => 2, .Connector => 3, .Group => 4 }
+}
+
+/// A shape whose end has not come yet.
+struct OpenShape {
+    shape: SlideShape,
+    /// How deep the element of the shape is.
+    depth: u64,
+    /// The reader is in the part with the name of the shape, or in the one with its place.
+    is_in_name: bool,
+    is_in_place: bool,
+}
+
+fn new_shape(kind: ShapeKind) -> SlideShape {
+    SlideShape { kind, id: .None, name: .None, text: "", x: .None, y: .None, width: .None, height: .None }
+}
+
+/// The shapes of a slide: first all that aren't groups, by their kinds, and each kind in the order of the ends.
+fn read_shapes(text: str, part: str) -> Vec<SlideShape> fails { Error, office_files.Error } {
+    let done: Vec<SlideShape> = []
+    let open: Vec<OpenShape> = []
+    let words = ""
+    let text_bytes: u64 = 0
+    let is_slide = false
+    let r = office_files.XmlReader.new(text)
+    loop {
+        let event = r.next()?
+        let count = open.len()
+        match event {
+            .Done => break
+            .End => {
+                if count == 0 { continue }
+                if r.depth() < open[count - 1].depth {
+                    let last = open.pop() catch { NotFound => break }
+                    last.shape.text = office_files.normalize_whitespace(last.shape.text)
+                    done.push(last.shape.clone())
+                    continue
+                }
+                match r.local() {
+                    "nvSpPr" | "nvPicPr" | "nvGraphicFramePr" | "nvCxnSpPr" | "nvGrpSpPr" => open[count - 1].is_in_name = false
+                    "xfrm" => open[count - 1].is_in_place = false
+                    _ => {}
+                }
+            }
+            .Start | .Empty => {
+                let name = r.local()
+                if name == "sld" { is_slide = true }
+                if kind_of_shape(name) is .Some(kind) {
+                    if event == .Start && count >= MAX_SHAPE_DEPTH {
+                        fail error("PPTX slide exceeds the $MAX_SHAPE_DEPTH-level nested shape limit: $part")
+                    }
+                    if done.len() + count >= MAX_SHAPES { fail error("PPTX slide exceeds the $MAX_SHAPES-shape limit: $part") }
+                    if event == .Empty { done.push(new_shape(kind)) } else {
+                        open.push(OpenShape { shape: new_shape(kind), depth: r.depth(), is_in_name: false, is_in_place: false })
+                    }
+                } else if count > 0 && name == "t" && event == .Start {
+                    words.clear()
+                    push_inner_text(mut r, mut words)?
+                    text_bytes += words.len() * count
+                    if text_bytes > MAX_SHAPE_TEXT_BYTES {
+                        fail error("PPTX slide exceeds the $MAX_SHAPE_TEXT_BYTES-byte text budget: $part")
+                    }
+                    for i in 0..count {
+                        open[i].shape.text.push(words)
+                        open[i].shape.text.push(" ")
+                    }
+                } else if count > 0 {
+                    open[count - 1].read_detail(r, name, event == .Start)
+                }
+            }
+            _ => {}
+        }
+    }
+    if !is_slide { fail error("PPTX slide part is invalid: $part") }
+    done.sort_by { a, b => a.kind.place().cmp(b.kind.place()) }
+    done
+}
+
+/// Reads what an element in a shape says about its name and place.
+fn OpenShape.read_detail(mut s: OpenShape, r: office_files.XmlReader, name: str, has_content: bool) {
+    match name {
+        "nvSpPr" | "nvPicPr" | "nvGraphicFramePr" | "nvCxnSpPr" | "nvGrpSpPr" if has_content && r.depth() == s.depth + 1 => {
+            s.is_in_name = true
+        }
+        "cNvPr" if s.is_in_name && s.shape.id.is_none() && s.shape.name.is_none() => {
+            s.shape.id = r.attr("id")
+            s.shape.name = r.attr("name")
+        }
+        "xfrm" if has_content && r.depth() <= s.depth + 2 => s.is_in_place = true
+        "off" if s.is_in_place => {
+            if r.attr("x") is .Some(x) { s.shape.x = exact_number(x) }
+            if r.attr("y") is .Some(y) { s.shape.y = exact_number(y) }
+        }
+        "ext" if s.is_in_place => {
+            if r.attr("cx") is .Some(width) { s.shape.width = exact_number(width) }
+            if r.attr("cy") is .Some(height) { s.shape.height = exact_number(height) }
+        }
+        _ => {}
+    }
+}
+
+fn push_shape(mut out: std.bytes.Bytes, shape: SlideShape) {
+    out.push_str("{\"type\":\"")
+    out.push_str(shape.kind.word())
+    out.push_str("\",\"id\":")
+    push_text_or_null(mut out, shape.id)
+    out.push_str(",\"name\":")
+    push_text_or_null(mut out, shape.name)
+    out.push_str(",\"text\":")
+    std.json.push_str(mut out, shape.text)
+    out.push_str(",\"x\":")
+    push_float_or_null(mut out, shape.x)
+    out.push_str(",\"y\":")
+    push_float_or_null(mut out, shape.y)
+    out.push_str(",\"width\":")
+    push_float_or_null(mut out, shape.width)
+    out.push_str(",\"height\":")
+    push_float_or_null(mut out, shape.height)
+    out.push_byte('}')
+}
+
+fn push_float_or_null(mut out: std.bytes.Bytes, number: Option<f64>) {
+    match number { .Some(n) => push_float(mut out, n), .None => out.push_str("null") }
+}
+
+fn SlidePreview.make_fingerprint(slide: SlidePreview) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"text\":")
+    std.json.push_str(mut out, slide.text)
+    out.push_str(",\"notes\":")
+    std.json.push_str(mut out, slide.notes)
+    out.push_str(",\"shapes\":")
+    push_list(mut out, slide.shapes) { mut out, shape => push_shape(mut out, shape) }
+    out.push_str(",\"media\":")
+    push_list(mut out, slide.media) { mut out, item =>
+        out.push_str("{\"path\":")
+        std.json.push_str(mut out, item.path)
+        out.push_str(",\"sha256\":")
+        std.json.push_str(mut out, item.sha256)
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+    std.enc.hex_32(std.crypto.sha256(out))
+}
+
+/// The slides as the app gets them.
+pub fn SlidesPreview.to_json(p: SlidesPreview) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"slides\":")
+    push_list(mut out, p.slides) { mut out, slide =>
+        check_size(out)?
+        out.push_str("{\"id\":")
+        std.json.push_str(mut out, slide.id)
+        out.push_str(",\"part\":")
+        std.json.push_str(mut out, slide.part)
+        out.push_str(",\"index\":")
+        out.push_u64(slide.index)
+        out.push_str(",\"text\":")
+        std.json.push_str(mut out, slide.text)
+        out.push_str(",\"notes\":")
+        std.json.push_str(mut out, slide.notes)
+        out.push_str(",\"shapes\":")
+        push_list(mut out, slide.shapes) { mut out, shape => push_shape(mut out, shape) }
+        out.push_str(",\"media\":")
+        push_media(mut out, slide.media)
+        out.push_str(",\"fingerprint\":")
+        std.json.push_str(mut out, slide.fingerprint)
+        out.push_byte('}')
+    }?
+    out.push_str(",\"media\":")
+    push_media(mut out, p.media)
+    out.push_byte('}')
+    finished(move out)?
+}

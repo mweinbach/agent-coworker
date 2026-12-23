@@ -1,0 +1,187 @@
+/// Ported from the unit tests of `xlsx.rs`, `docx.rs` and `pptx.rs`, and from the tests of the harness that read previews.
+namespace office_previews
+
+const SHEET_LIST: str = "<workbook xmlns:r=\"r\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+
+fn test_book(cells: str) -> Vec<u8> fails { office_files.Error } {
+    office_files.build_package([
+        ("xl/workbook.xml", SHEET_LIST), ("xl/worksheets/sheet1.xml", "<worksheet><sheetData>$cells</sheetData></worksheet>"),
+    ])?
+}
+
+fn formula_in(book: Workbook, name: str) -> str {
+    for cell in book.sheets[0].cells { if cell_name(cell.at) == name { return "${cell.formula ?? "none"}" } }
+    "no cell"
+}
+
+test "empty shared texts keep their place" {
+    let strings = read_strings("<sst><si><t>alpha</t></si><si/><si><r><t>be</t></r><r><t>ta</t></r></si><x:si xmlns:x=\"x\"/><si><t>gamma</t></si></sst>")?
+    assert std.text.join(strings, "|") == "alpha||beta||gamma"
+}
+
+test "wrong colors are none" {
+    assert read_color(ColorSource { rgb: .Some("FF1a2B3c") }) == .Some("#1A2B3C")
+    assert read_color(ColorSource { rgb: .Some("00ff00") }) == .Some("#00FF00")
+    for bad in ["0é12345", "ééé12", "FFGG0000", "FF00", "", "€€"] { assert read_color(ColorSource { rgb: .Some("$bad") }) == .None }
+    assert read_color(ColorSource { theme: .Some(std.u64.MAX) }) == .None
+    assert read_color(ColorSource { indexed: .Some(std.u64.MAX) }) == .None
+}
+
+/// Reads one sheet with a limit for its shared formulas, and tells what is left or what went wrong.
+fn formula_bytes_left(cells: str, limit: u64) -> str {
+    let budget = Budget { cells: MAX_CELLS, formula_bytes: limit }
+    let scan = SheetScan.new()
+    try { scan.read("<worksheet><sheetData>$cells</sheetData></worksheet>", [], Looks {}, .From1900, mut budget)? } catch {
+        office_files.Error { message } => return message
+        Error { message } => return message
+    }
+    "${budget.formula_bytes} left"
+}
+
+test "shared formulas stop at their limit" {
+    let first = "<row r=\"1\"><c r=\"E1\"><f t=\"shared\" ref=\"E1:E3\" si=\"0\">A1+B1+C1+D1</f></c></row>"
+    let others = "<row r=\"2\"><c r=\"E2\"><f t=\"shared\" si=\"0\"/></c></row><row r=\"3\"><c r=\"E3\"><f t=\"shared\" si=\"0\"/></c></row>"
+    let refused = "XLSX shared formula expansion exceeds the $MAX_SHARED_FORMULA_BYTES-byte limit."
+    assert formula_bytes_left("$first$others", 22) == "0 left"
+    assert formula_bytes_left("$first$others", 21) == refused
+    assert formula_bytes_left("$others$first", 22) == "0 left"
+    assert formula_bytes_left("$others$first", 21) == refused
+}
+
+test "sheets, tables and charts that are named twice come once" {
+    let sheets = "<workbook xmlns:r=\"r\"><sheets><sheet name=\"S1\" r:id=\"rId1\"/><sheet name=\"S2\" r:id=\"rId1\"/><sheet name=\"S3\" r:id=\"rId2\"/></sheets></workbook>"
+    let bytes = office_files.build_package([
+        ("xl/workbook.xml", sheets),
+        ("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id=\"rId1\" Type=\"rel/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"rel/worksheet\" Target=\"./worksheets/sheet1.xml\"/></Relationships>"),
+        ("xl/worksheets/sheet1.xml", "<worksheet xmlns:r=\"r\"><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData><drawing r:id=\"d1\"/><drawing r:id=\"d2\"/><tableParts count=\"2\"><tablePart r:id=\"t1\"/><tablePart r:id=\"t2\"/></tableParts></worksheet>"),
+        ("xl/worksheets/_rels/sheet1.xml.rels", "<Relationships><Relationship Id=\"t1\" Type=\"rel/table\" Target=\"../tables/table1.xml\"/><Relationship Id=\"t2\" Type=\"rel/table\" Target=\"../tables/table1.xml\"/><Relationship Id=\"d1\" Type=\"rel/drawing\" Target=\"../drawings/drawing1.xml\"/><Relationship Id=\"d2\" Type=\"rel/drawing\" Target=\"../drawings/drawing1.xml\"/></Relationships>"),
+        ("xl/tables/table1.xml", "<table name=\"T1\" ref=\"A1:A1\"/>"),
+        ("xl/drawings/drawing1.xml", "<wsDr xmlns:r=\"r\"><twoCellAnchor><chart r:id=\"c1\"/></twoCellAnchor><twoCellAnchor><chart r:id=\"c2\"/></twoCellAnchor></wsDr>"),
+        ("xl/drawings/_rels/drawing1.xml.rels", "<Relationships><Relationship Id=\"c1\" Type=\"rel/chart\" Target=\"../charts/chart1.xml\"/><Relationship Id=\"c2\" Type=\"rel/chart\" Target=\"../charts/chart1.xml\"/></Relationships>"),
+        ("xl/charts/chart1.xml", "<chartSpace><chart><plotArea><barChart/></plotArea></chart></chartSpace>"),
+    ])?
+    let book = read_workbook(move bytes)?
+    assert book.sheets.len() == 1
+    assert book.sheets[0].tables.len() == 1
+    assert book.sheets[0].charts.len() == 1
+}
+
+test "rows out of range do no harm" {
+    let book = read_workbook(test_book("<row r=\"1\"><c r=\"A1\"><v>1</v></c></row><row r=\"18446744073709551615\"><c><v>2</v></c><c s=\"0\"/></row><row><c><v>3</v></c></row><row r=\"1048576\"><c><v>4</v></c></row><row><c><v>5</v></c></row><row r=\"2\"><c><v>6</v></c></row>")?)?
+    let names = ""
+    for cell in book.sheets[0].cells { names.push("${cell_name(cell.at)} ") }
+    assert names == "A1 A2 A1048576 "
+    assert cell_name(CellAt { row: std.u64.MAX - 1, col: 0 }) == "A${std.u64.MAX}"
+}
+
+test "cells that share a formula have it with their own references" {
+    let book = read_workbook(test_book("<row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><v>10</v></c><c r=\"C1\"><f t=\"shared\" ref=\"C1:C4\" si=\"0\">A1*$$B$$1</f><v>10</v></c><c r=\"D1\"><f t=\"shared\" ref=\"D1:E3\" si=\"1\">SUM(A$$1:A1)+Sheet1!B1+'My Sheet'!$$A1+LOG10(A1)&amp;\"A1\"</f><v>0</v></c><c r=\"E1\"><f t=\"shared\" si=\"1\"/><v>0</v></c></row><row r=\"3\"><c r=\"C3\"><f t=\"shared\" si=\"0\"/><v>30</v></c><c r=\"E3\"><f t=\"shared\" si=\"1\"/><v>0</v></c></row><row r=\"4\"><c r=\"C4\"><f t=\"shared\" si=\"0\"/></c></row>")?)?
+    assert formula_in(book, "C1") == "A1*$$B$$1"
+    assert formula_in(book, "C3") == "A3*$$B$$1"
+    // Without a value and without a look, the formula is still there.
+    assert formula_in(book, "C4") == "A4*$$B$$1"
+    assert formula_in(book, "E1") == "SUM(B$$1:B1)+Sheet1!C1+'My Sheet'!$$A1+LOG10(B1)&\"A1\""
+    assert formula_in(book, "E3") == "SUM(B$$1:B3)+Sheet1!C3+'My Sheet'!$$A3+LOG10(B3)&\"A1\""
+}
+
+test "whole rows and columns move, and a reference over the edge is lost" {
+    let formula = "SUM(B:B)+SUM($$C:C)+SUM(2:2)+SUM($$3:3)+Table1[[#This Row],[A1]]+XFD1"
+    assert shift_formula(formula, Shift { rows: 0, cols: 1 }) == "SUM(C:C)+SUM($$C:D)+SUM(2:2)+SUM($$3:3)+Table1[[#This Row],[A1]]+#REF!"
+    assert shift_formula(formula, Shift { rows: 1, cols: 0 }) == "SUM(B:B)+SUM($$C:C)+SUM(3:3)+SUM($$3:4)+Table1[[#This Row],[A1]]+XFD2"
+    assert shift_formula(formula, Shift { rows: 1, cols: 1 }) == "SUM(C:C)+SUM($$C:D)+SUM(3:3)+SUM($$3:4)+Table1[[#This Row],[A1]]+#REF!"
+}
+
+test "an array formula stays with its first cell" {
+    let book = read_workbook(test_book("<row r=\"1\"><c r=\"C1\"><f t=\"array\" ref=\"C1:C2\">A1:A2*2</f><v>2</v></c></row><row r=\"2\"><c r=\"C2\"><v>4</v></c></row>")?)?
+    assert formula_in(book, "C1") == "A1:A2*2"
+    assert formula_in(book, "C2") == "none"
+}
+
+test "a document has headings, paragraphs, tables and changes" {
+    let bytes = office_files.build_package([
+        ("word/document.xml", "$WORD_START<w:p><w:pPr><w:pStyle w:val=\"Title\"/></w:pPr><w:r><w:t>Board Memo</w:t></w:r></w:p> <w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t>Q1 Plan</w:t></w:r></w:p><w:p><w:r><w:t>Visible intro</w:t></w:r><w:del w:author=\"Alice\"><w:r><w:delText>removed words</w:delText></w:r></w:del></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Metric</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>100</w:t></w:r></w:p></w:tc></w:tr></w:tbl>$WORD_END"),
+        ("word/header1.xml", "<w:hdr xmlns:w=\"w\"><w:p><w:r><w:t>Confidential v1</w:t></w:r></w:p></w:hdr>"),
+        ("word/media/image1.png", "png"),
+    ])?
+    let d = preview_document(move bytes)?
+    assert d.headings[0].text == "Board Memo" && d.headings[0].level == .None
+    assert d.headings[1].text == "Q1 Plan" && d.headings[1].level == .Some(1)
+    assert d.paragraphs[0].text == "Visible intro" && d.paragraphs[0].index == 2
+    assert d.tables[0].rows[0][1] == "100"
+    assert d.headers[0].text == "Confidential v1"
+    assert d.changes.len() == 1 && d.changes[0].kind == .Deletion && d.changes[0].text == "removed words"
+    assert d.media[0].mime_type == "image/png"
+}
+
+fn changes_error(text: str, limits: ChangeBudget) -> str {
+    let budget = ChangeBudget { depth: limits.depth, items: limits.items, bytes: limits.bytes }
+    let out: Vec<TrackedChange> = []
+    try { read_changes_of(text, .Insertion, mut budget, mut out)? } catch {
+        office_files.Error { message } => return message
+        Error { message } => return message
+    }
+    "${out.len()} changes"
+}
+
+test "tracked changes have limits for depth, text and number" {
+    let deep = "<w:body>${std.text.repeat("<w:ins>", 4)}<w:t>x</w:t>${std.text.repeat("</w:ins>", 4)}</w:body>"
+    assert changes_error(deep, ChangeBudget { depth: 3, items: 100, bytes: 1024 }).contains("nesting limit")
+    assert changes_error(deep, ChangeBudget { depth: 4, items: 100, bytes: 1024 }) == "4 changes"
+    // Three changes around four bytes are twelve bytes.
+    let nested = "<w:ins><w:ins><w:ins><w:t>abcd</w:t></w:ins></w:ins></w:ins>"
+    assert changes_error(nested, ChangeBudget { depth: 10, items: 100, bytes: 11 }).contains("-byte limit")
+    assert changes_error(nested, ChangeBudget { depth: 10, items: 100, bytes: 12 }) == "3 changes"
+    assert changes_error(nested, ChangeBudget { depth: 10, items: 2, bytes: 1024 }).contains("-item limit")
+    assert changes_error("<a><w:ins/><w:ins/><w:ins/></a>", ChangeBudget { depth: 10, items: 2, bytes: 1024 }).contains("-item limit")
+}
+
+test "slides and notes that are named twice come once" {
+    let slide = test_slide("<p:sp><p:txBody><a:p><a:r><a:t>One</a:t></a:r></a:p></p:txBody></p:sp>")
+    let notes_link = "<Relationships><Relationship Id=\"rId1\" Type=\"rel/notesSlide\" Target=\"../notesSlides/notesSlide1.xml\"/></Relationships>"
+    let bytes = office_files.build_package([
+        ("ppt/presentation.xml", "<p:presentation xmlns:p=\"p\" xmlns:r=\"r\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/><p:sldId id=\"257\" r:id=\"rId1\"/><p:sldId id=\"258\" r:id=\"rId2\"/><p:sldId id=\"259\" r:id=\"rId3\"/></p:sldIdLst></p:presentation>"),
+        ("ppt/_rels/presentation.xml.rels", "<Relationships><Relationship Id=\"rId1\" Type=\"rel/slide\" Target=\"slides/slide1.xml\"/><Relationship Id=\"rId2\" Type=\"rel/slide\" Target=\"./slides/slide1.xml\"/><Relationship Id=\"rId3\" Type=\"rel/slide\" Target=\"slides/slide2.xml\"/></Relationships>"),
+        ("ppt/slides/slide1.xml", slide.clone()), ("ppt/slides/slide2.xml", slide),
+        ("ppt/slides/_rels/slide1.xml.rels", notes_link.clone()), ("ppt/slides/_rels/slide2.xml.rels", notes_link),
+        ("ppt/notesSlides/notesSlide1.xml", "<p:notes xmlns:p=\"p\" xmlns:a=\"a\"><a:t>Shared note</a:t></p:notes>"),
+    ])?
+    let p = preview_slides(move bytes, SlidesOptions {})?
+    assert p.slides.len() == 2
+    assert p.slides[0].part == "ppt/slides/slide1.xml" && p.slides[0].notes == "Shared note"
+    assert p.slides[1].part == "ppt/slides/slide2.xml" && p.slides[1].notes == ""
+}
+
+fn shapes_error(shapes: str) -> str {
+    let made = try { read_shapes(test_slide(shapes), "slide")? } catch {
+        office_files.Error { message } => return message
+        Error { message } => return message
+    }
+    "${made.len()} shapes"
+}
+
+test "shapes in groups are read, up to limits" {
+    let text = test_slide("<p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"Grp\"/></p:nvGrpSpPr><p:sp><p:nvSpPr><p:cNvPr id=\"7\" name=\"Box\"/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"10\" y=\"20\"/><a:ext cx=\"30\" cy=\"40\"/></a:xfrm></p:spPr><p:txBody><a:p><a:r><a:t>hi</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp>")
+    let shapes = read_shapes(text, "slide")?
+    assert shapes.len() == 2
+    let wanted = SlideShape {
+        kind: .Shape, id: .Some("7"), name: .Some("Box"), text: "hi", x: .Some(10.0), y: .Some(20.0), width: .Some(30.0),
+        height: .Some(40.0),
+    }
+    assert shapes[0] == wanted
+    assert shapes[1].kind == .Group && shapes[1].id == .Some("1") && shapes[1].text == "hi"
+    let open = "<p:grpSp>"
+    let close = "</p:grpSp>"
+    assert shapes_error("${std.text.repeat(open, 64)}${std.text.repeat(close, 64)}") == "64 shapes"
+    assert shapes_error("${std.text.repeat(open, 65)}${std.text.repeat(close, 65)}").contains("nested shape limit")
+    let long = "<p:sp><p:txBody><a:p><a:r><a:t>${std.text.repeat("a", 300000)}</a:t></a:r></a:p></p:txBody></p:sp>"
+    assert shapes_error("${std.text.repeat(open, 63)}$long${std.text.repeat(close, 63)}").contains("text budget")
+    assert shapes_error(std.text.repeat("<p:sp/>", MAX_SHAPES + 1)).contains("-shape limit")
+}
+
+test "CDATA is text" {
+    // Rust leaves it out of previews.
+    let d = preview_document(test_docx("<w:p><w:r><w:t>a<![CDATA[ & b]]></w:t></w:r></w:p>")?)?
+    assert d.paragraphs[0].text == "a & b"
+    let shapes = read_shapes(test_slide("<p:sp><p:txBody><a:p><a:r><a:t>a<![CDATA[ & b]]></a:t></a:r></a:p></p:txBody></p:sp>"), "slide")?
+    assert shapes[0].text == "a & b"
+}

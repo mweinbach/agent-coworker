@@ -1,0 +1,449 @@
+namespace office_previews
+
+/// Paragraphs, headings, tables, headers, footers and tracked changes that a document may have together.
+pub const MAX_DOCUMENT_ITEMS: u64 = 100000
+priv const MAX_CHANGE_DEPTH: u64 = 64
+/// Bytes of text in tracked changes. Text in a change inside of another one counts for both.
+priv const MAX_CHANGE_BYTES: u64 = 16777216
+
+/// What a text document says, without its looks.
+pub struct DocumentPreview {
+    pub paragraphs: Vec<DocumentParagraph>,
+    pub headings: Vec<DocumentHeading>,
+    pub tables: Vec<DocumentTable>,
+    pub headers: Vec<PartText>,
+    pub footers: Vec<PartText>,
+    pub changes: Vec<TrackedChange>,
+    pub media: Vec<office_files.Media>,
+}
+
+@derive(Eq)
+pub struct DocumentParagraph {
+    /// The place among all paragraphs of the text, headings too.
+    pub index: u64,
+    pub text: str,
+    pub style: Option<str>,
+}
+
+@derive(Eq)
+pub struct DocumentHeading {
+    pub index: u64,
+    pub text: str,
+    pub style: Option<str>,
+    /// None for a title.
+    pub level: Option<u32>,
+}
+
+@derive(Eq)
+pub struct DocumentTable {
+    pub index: u64,
+    /// The text of each cell.
+    pub rows: Vec<Vec<str>>,
+}
+
+/// The text of a header or footer.
+@derive(Eq)
+pub struct PartText { pub part: str, pub text: str }
+
+@derive(Copy, Eq, Show)
+pub enum ChangeKind { Insertion, Deletion }
+
+@derive(Eq)
+pub struct TrackedChange {
+    pub kind: ChangeKind,
+    pub id: Option<str>,
+    pub author: Option<str>,
+    pub date: Option<str>,
+    pub text: str,
+}
+
+fn too_many_items() -> Error { error("DOCX structure exceeds the $MAX_DOCUMENT_ITEMS-item limit.") }
+
+/// Reads a `.docx` file for a preview.
+pub fn preview_document(move bytes: Vec<u8>) -> DocumentPreview fails { Error } {
+    let a = open_archive(move bytes)?
+    let body = try { read_part(mut a, "word/document.xml")? } catch { Error { .. } => .None }
+    let .Some(text) = body else { fail error("DOCX package is missing word/document.xml content.") }
+    let out = DocumentPreview { paragraphs: [], headings: [], tables: [], headers: [], footers: [], changes: [], media: [] }
+    let has_body = out.read_body(text) catch { office_files.Error { message } => fail error("DOCX XML parse error: $message") }
+    if !has_body { fail error("DOCX package is missing word/document.xml content.") }
+    out.headers = read_part_texts(mut a, "word/header")?
+    out.footers = read_part_texts(mut a, "word/footer")?
+    let count = out.paragraphs.len() + out.headings.len() + out.tables.len() + out.headers.len() + out.footers.len()
+    if count > MAX_DOCUMENT_ITEMS { fail too_many_items() }
+    out.changes = read_changes(mut a, MAX_DOCUMENT_ITEMS - count)?
+    out.media = read_media(mut a, "word/media/")?
+    out
+}
+
+fn read_media(mut a: office_files.Archive, folder: str) -> Vec<office_files.Media> fails { Error } {
+    a.read_media(folder) { _ => true } catch { office_files.Error { message } => fail error(message) }
+}
+
+/// Where the reader is in the text of a document.
+struct BodyScan {
+    /// Paragraphs so far, headings too.
+    index: u64,
+    /// How deep the paragraph is that stands straight in the body, or 0 outside of one.
+    paragraph: u64,
+    style: Option<str>,
+    words: str,
+    /// Tables inside of each other. Only the outer ones are read.
+    tables: u64,
+    rows: Vec<Vec<str>>,
+    row: Vec<str>,
+    is_in_cell: bool,
+    cell: str,
+    is_in_cell_paragraph: bool,
+    cell_words: str,
+    /// Deletions inside of each other. Their text does not count.
+    deletions: u64,
+}
+
+/// Reads paragraphs and tables, or gives false if there is no text at all.
+fn DocumentPreview.read_body(mut d: DocumentPreview, text: str) -> bool fails { office_files.Error } {
+    let r = office_files.XmlReader.new(text)
+    loop {
+        match r.next()? {
+            .Done => return false
+            .Start if r.local() == "body" => break
+            _ => {}
+        }
+    }
+    let s = BodyScan {
+        index: 0, paragraph: 0, style: .None, words: "", tables: 0, rows: [], row: [], is_in_cell: false, cell: "",
+        is_in_cell_paragraph: false, cell_words: "", deletions: 0,
+    }
+    let depth = r.depth()
+    loop {
+        match r.next()? {
+            .Done => return true
+            .Start => s.start(mut r, depth)?
+            .Empty => {
+                if r.local() == "pStyle" && s.paragraph > 0 { s.read_style(r) }
+                if r.local() == "p" && s.tables == 0 && r.depth() == depth {
+                    d.paragraphs.push(DocumentParagraph { index: s.index, text: "", style: .None })
+                    s.index += 1
+                }
+            }
+            .End => {
+                if r.depth() < depth { return true }
+                s.end(r, mut d)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// An attribute by its name without a prefix.
+fn any_attr(r: office_files.XmlReader, name: str) -> Option<str> { .Some(r.rel_id(name) ?? r.attr(name)?) }
+
+fn BodyScan.read_style(mut s: BodyScan, r: office_files.XmlReader) {
+    if any_attr(r, "val") is .Some(style) { s.style = .Some(style) }
+}
+
+fn BodyScan.start(mut s: BodyScan, mut r: office_files.XmlReader, body: u64) fails { office_files.Error } {
+    match r.local() {
+        "del" => s.deletions += 1
+        "tbl" => s.tables += 1
+        "tr" if s.tables == 1 => s.row.clear()
+        "tc" if s.tables == 1 => {
+            s.is_in_cell = true
+            s.cell.clear()
+        }
+        "p" => {
+            if s.is_in_cell && s.tables == 1 {
+                s.is_in_cell_paragraph = true
+                s.cell_words.clear()
+            } else if s.tables == 0 && r.depth() == body + 1 {
+                s.paragraph = r.depth()
+                s.style = .None
+                s.words.clear()
+            }
+        }
+        "pStyle" if s.paragraph > 0 && r.depth() <= s.paragraph + 2 => s.read_style(r)
+        "t" | "instrText" if s.deletions == 0 => {
+            if s.is_in_cell_paragraph {
+                push_inner_text(mut r, mut s.cell_words)?
+                s.cell_words.push(" ")
+            } else if s.paragraph > 0 {
+                push_inner_text(mut r, mut s.words)?
+                s.words.push(" ")
+            }
+        }
+        _ => {}
+    }
+}
+
+fn BodyScan.end(mut s: BodyScan, r: office_files.XmlReader, mut d: DocumentPreview) {
+    match r.local() {
+        "del" if s.deletions > 0 => s.deletions -= 1
+        "p" => {
+            if s.is_in_cell_paragraph && s.tables == 1 {
+                s.is_in_cell_paragraph = false
+                s.cell.push(s.cell_words)
+            } else if s.paragraph > 0 && s.tables == 0 && r.depth() < s.paragraph {
+                s.paragraph = 0
+                let index = s.index
+                let text = office_files.normalize_whitespace(s.words)
+                let style = std.mem.replace(mut s.style, .None)
+                if is_heading(style ?? "") {
+                    d.headings.push(DocumentHeading { index, text, level: heading_level(style ?? ""), style })
+                } else {
+                    d.paragraphs.push(DocumentParagraph { index, text, style })
+                }
+                s.index += 1
+            }
+        }
+        "tc" if s.is_in_cell && s.tables == 1 => {
+            s.is_in_cell = false
+            s.row.push(office_files.normalize_whitespace(s.cell))
+        }
+        "tr" if s.tables == 1 => s.rows.push(std.mem.take(mut s.row))
+        "tbl" if s.tables > 0 => {
+            if s.tables == 1 { d.tables.push(DocumentTable { index: d.tables.len(), rows: std.mem.take(mut s.rows) }) }
+            s.tables -= 1
+        }
+        _ => {}
+    }
+}
+
+/// The number after `heading` in the name of a style, however it is spelled. None for another name.
+fn heading_number(style: str) -> Option<str> {
+    if style.len() < 7 || !style.is_char_boundary(7) || !"${style[..7]}".eq_ignore_ascii_case("heading") { return .None }
+    let at: u64 = 7
+    while at < style.len() {
+        let c = std.text.decode_char(style, at)
+        if !std.text.is_whitespace(c.c) { break }
+        at += c.len
+    }
+    let number: str = style[at..].clone()
+    let b: [u8] = number
+    if b.len == 0 { return .None }
+    for i in 0..b.len { if !is_digit(b[i]) { return .None } }
+    .Some(number)
+}
+
+fn is_heading(style: str) -> bool {
+    heading_number(style).is_some() || style.eq_ignore_ascii_case("title") || style.eq_ignore_ascii_case("subtitle")
+}
+
+fn heading_level(style: str) -> Option<u32> {
+    let level = whole_of(heading_number(style)?)?
+    if level == 0 || level > std.u32.MAX.to_u64() { .None } else { .Some(level.to_u32()) }
+}
+
+/// The names of the parts that `wants` picks by their names in small letters, sorted.
+fn pick_parts(a: office_files.Archive, wants: |str| -> bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in a.names() { if wants(std.text.ascii_lower_str(name)) { out.push(name.clone()) } }
+    out.sort()
+    out
+}
+
+/// Whether a part is `<start><anything>.xml` in the folder of `start`.
+fn is_part_like(name: str, start: str) -> bool {
+    name.starts_with(start) && name.ends_with(".xml") && !name[start.len()..].contains("/")
+}
+
+/// The texts of all headers or footers.
+fn read_part_texts(mut a: office_files.Archive, start: str) -> Vec<PartText> fails { Error } {
+    let out: Vec<PartText> = []
+    let parts = pick_parts(a) { name => is_part_like(name, start) }
+    for part in parts {
+        let .Some(content) = read_part(mut a, part)? else { continue }
+        let text = read_lines(content) catch { office_files.Error { message } => fail error("DOCX section XML parse error: $message") }
+        out.push(PartText { part: part.clone(), text })
+    }
+    out
+}
+
+/// The paragraphs that say something, each on a line.
+fn read_lines(text: str) -> str fails { office_files.Error } {
+    let out = ""
+    let words = ""
+    let paragraphs: u64 = 0
+    let deletions: u64 = 0
+    let r = office_files.XmlReader.new(text)
+    loop {
+        match r.next()? {
+            .Done => return out
+            .Start => match r.local() {
+                "p" => paragraphs += 1
+                "del" => deletions += 1
+                "t" | "instrText" if paragraphs > 0 && deletions == 0 => {
+                    push_inner_text(mut r, mut words)?
+                    words.push(" ")
+                }
+                _ => {}
+            }
+            .End => match r.local() {
+                "del" => deletions -= 1
+                "p" => {
+                    paragraphs -= 1
+                    if paragraphs == 0 {
+                        let line = office_files.normalize_whitespace(words)
+                        words.clear()
+                        if line != "" && out != "" { out.push("\n") }
+                        out.push(line)
+                    }
+                }
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What the tracked changes of all parts may still use.
+@derive(Copy)
+struct ChangeBudget { depth: u64, items: u64, bytes: u64 }
+
+fn read_changes(mut a: office_files.Archive, max_items: u64) -> Vec<TrackedChange> fails { Error } {
+    let out: Vec<TrackedChange> = []
+    let budget = ChangeBudget { depth: MAX_CHANGE_DEPTH, items: max_items, bytes: MAX_CHANGE_BYTES }
+    let parts = pick_parts(a) { name =>
+        name == "word/document.xml" || name == "word/footnotes.xml" || name == "word/endnotes.xml"
+            || is_part_like(name, "word/header") || is_part_like(name, "word/footer")
+    }
+    for part in parts {
+        let .Some(text) = read_part(mut a, part)? else { continue }
+        for kind in [ChangeKind.Insertion, .Deletion] {
+            try { read_changes_of(text, kind, mut budget, mut out)? } catch {
+                office_files.Error { message } => fail error("DOCX tracked changes XML parse error: $message")
+                Error { message } => fail error(message)
+            }
+        }
+    }
+    out
+}
+
+fn change_of(r: office_files.XmlReader, kind: ChangeKind) -> TrackedChange {
+    TrackedChange {
+        kind, id: any_attr(r, "id"), author: any_attr(r, "author"),
+        date: any_attr(r, "date"), text: "",
+    }
+}
+
+/// Adds the changes of one kind in the order of their ends.
+fn read_changes_of(
+    text: str, kind: ChangeKind, mut budget: ChangeBudget, mut out: Vec<TrackedChange>,
+) fails { Error, office_files.Error } {
+    let tag = match kind { .Insertion => "ins", .Deletion => "del" }
+    let open: Vec<TrackedChange> = []
+    let words = ""
+    let r = office_files.XmlReader.new(text)
+    loop {
+        let event = r.next()?
+        match event {
+            .Done => return
+            .Start | .Empty => {
+                let name = r.local()
+                if name == tag {
+                    if event == .Start && open.len() >= budget.depth {
+                        fail error("DOCX tracked changes exceed the $MAX_CHANGE_DEPTH-level nesting limit.")
+                    }
+                    if budget.items == 0 { fail too_many_items() }
+                    budget.items -= 1
+                    if event == .Start { open.push(change_of(r, kind)) } else { out.push(change_of(r, kind)) }
+                } else if event == .Start && !open.is_empty() && (name == "t" || name == "instrText" || name == "delText") {
+                    words.clear()
+                    push_inner_text(mut r, mut words)?
+                    let size = words.len() * open.len()
+                    if size > budget.bytes {
+                        fail error("DOCX tracked changes text exceeds the $MAX_CHANGE_BYTES-byte limit.")
+                    }
+                    budget.bytes -= size
+                    for change in mut open {
+                        change.text.push(words)
+                        change.text.push(" ")
+                    }
+                }
+            }
+            .End if r.local() == tag => {
+                let done = open.pop() catch { NotFound => continue }
+                done.text = office_files.normalize_whitespace(done.text)
+                out.push(move done)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The document as the app gets it.
+pub fn DocumentPreview.to_json(d: DocumentPreview) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"paragraphs\":")
+    push_list(mut out, d.paragraphs) { mut out, p =>
+        push_indexed(mut out, p.index, p.text)
+        out.push_str(",\"style\":")
+        push_text_or_null(mut out, p.style)
+        out.push_byte('}')
+    }
+    out.push_str(",\"headings\":")
+    push_list(mut out, d.headings) { mut out, h =>
+        push_indexed(mut out, h.index, h.text)
+        out.push_str(",\"style\":")
+        push_text_or_null(mut out, h.style)
+        out.push_str(",\"level\":")
+        match h.level { .Some(level) => out.push_u64(level.to_u64()), .None => out.push_str("null") }
+        out.push_byte('}')
+    }
+    out.push_str(",\"tables\":")
+    push_list(mut out, d.tables) { mut out, table =>
+        out.push_str("{\"index\":")
+        out.push_u64(table.index)
+        out.push_str(",\"rows\":")
+        push_list(mut out, table.rows) { mut out, row => push_list(mut out, row) { mut out, cell => std.json.push_str(mut out, cell) } }
+        out.push_byte('}')
+    }
+    out.push_str(",\"headers\":")
+    push_list(mut out, d.headers) { mut out, text => push_part_text(mut out, text) }
+    out.push_str(",\"footers\":")
+    push_list(mut out, d.footers) { mut out, text => push_part_text(mut out, text) }
+    out.push_str(",\"trackedChanges\":")
+    push_list(mut out, d.changes) { mut out, change =>
+        out.push_str(if change.kind == .Insertion { "{\"type\":\"insertion\",\"id\":" } else { "{\"type\":\"deletion\",\"id\":" })
+        push_text_or_null(mut out, change.id)
+        out.push_str(",\"author\":")
+        push_text_or_null(mut out, change.author)
+        out.push_str(",\"date\":")
+        push_text_or_null(mut out, change.date)
+        out.push_str(",\"text\":")
+        std.json.push_str(mut out, change.text)
+        out.push_byte('}')
+    }
+    out.push_str(",\"media\":")
+    push_media(mut out, d.media)
+    out.push_byte('}')
+    finished(move out)?
+}
+
+fn push_indexed(mut out: std.bytes.Bytes, index: u64, text: str) {
+    out.push_str("{\"index\":")
+    out.push_u64(index)
+    out.push_str(",\"text\":")
+    std.json.push_str(mut out, text)
+}
+
+fn push_part_text(mut out: std.bytes.Bytes, text: PartText) {
+    out.push_str("{\"part\":")
+    std.json.push_str(mut out, text.part)
+    out.push_str(",\"text\":")
+    std.json.push_str(mut out, text.text)
+    out.push_byte('}')
+}
+
+fn push_media(mut out: std.bytes.Bytes, media: [office_files.Media]) {
+    push_list(mut out, media) { mut out, item =>
+        out.push_str("{\"path\":")
+        std.json.push_str(mut out, item.path)
+        out.push_str(",\"mimeType\":")
+        std.json.push_str(mut out, item.mime_type)
+        out.push_str(",\"sizeBytes\":")
+        out.push_u64(item.size_bytes)
+        out.push_str(",\"sha256\":")
+        std.json.push_str(mut out, item.sha256)
+        out.push_byte('}')
+    }
+}

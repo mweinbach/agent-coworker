@@ -1,0 +1,58 @@
+namespace office_previews
+
+fn open_archive(move bytes: Vec<u8>) -> office_files.Archive fails { Error } {
+    office_files.Archive.open(move bytes, .Office) catch { office_files.Error { message } => fail error(message) }
+}
+
+/// The text of a part, or none if there is no such part.
+fn read_part(mut a: office_files.Archive, name: str) -> Option<str> fails { Error } {
+    a.read_text(name) catch { office_files.Error { message } => fail error(message) }
+}
+
+/// The same for a part with cells, whose text may be as long as the part may be large.
+fn read_cells_part(mut a: office_files.Archive, name: str) -> Option<str> fails { Error } {
+    if !office_files.has_cells(name) { return read_part(mut a, name)? }
+    if !a.contains(name) { return .None }
+    try { .Some(office_files.decode_text(a.read(name)?)?) } catch { office_files.Error { message } => fail error(message) }
+}
+
+/// What a part leads to inside of the package, by id. Of two relations with one id, the later one counts.
+fn read_links(mut a: office_files.Archive, owner: str) -> std.BTreeMap<str, office_files.Relation> fails { Error } {
+    let out: std.BTreeMap<str, office_files.Relation> = std.BTreeMap.new()
+    let list = office_files.relations_path(owner)
+    let .Some(text) = read_part(mut a, list)? else { return out }
+    let all = office_files.read_relations(text, owner) catch {
+        office_files.Error { message } => fail error("Relationships XML parse error ($list): $message")
+    }
+    for link in all { if !link.is_external && link.kind != "" { out.insert(link.id.clone(), link.clone()) } }
+    out
+}
+
+/// The id of a relation that a tag names, with any prefix or none.
+fn link_id(r: office_files.XmlReader) -> Option<str> {
+    let id = r.rel_id("id") ?? r.attr("id")?
+    if id == "" { .None } else { .Some(id) }
+}
+
+/// Adds all text inside of the element that just started, and goes to its end.
+fn push_inner_text(mut r: office_files.XmlReader, mut out: str) fails { office_files.Error } {
+    let depth = r.depth()
+    while r.depth() >= depth {
+        match r.next()? {
+            .Text => {
+                let raw = r.raw()
+                if is_plain(raw) { out.push(raw) } else { out.push(r.plain()) }
+            }
+            .CData => out.push(r.plain())
+            .Done => return
+            _ => {}
+        }
+    }
+}
+
+/// Whether text says what is written.
+fn is_plain(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len { if b[i] == '&' || b[i] == '\r' { return false } }
+    true
+}

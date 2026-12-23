@@ -1,0 +1,251 @@
+/// Ported from `crates/cowork-office/src/office_edit/tests.rs`, with cases of our own after them.
+namespace office_previews
+
+const WORD_START: str = "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"rel\"><w:body>"
+const WORD_END: str = "</w:body></w:document>"
+
+fn test_docx(body: str) -> Vec<u8> fails { office_files.Error } {
+    office_files.build_package([
+        ("word/document.xml", "$WORD_START$body$WORD_END"), ("word/media/sample.png", "binary-image"),
+        ("word/_rels/document.xml.rels", "<Relationships/>"),
+    ])?
+}
+
+fn test_slide(shapes: str) -> str {
+    "<p:sld xmlns:p=\"ppt\" xmlns:a=\"drawing\"><p:cSld><p:spTree>$shapes</p:spTree></p:cSld></p:sld>"
+}
+
+fn part_text(bytes: Vec<u8>, name: str) -> str fails { office_files.Error } {
+    let a = office_files.Archive.open(bytes.clone(), .Office)?
+    a.read_text(name)? ?? "none"
+}
+
+fn edit_error(bytes: [u8], kind: protocol.OfficeKind, changes: [protocol.OfficeSaveChange], order: Option<Vec<u64>>) -> str {
+    match try { edit_office(bytes, kind, changes, order)? } { .Ok(_) => "none", .Err(e) => e.message }
+}
+
+fn marks_from(start: u64, end: u64, marks: Marks) -> protocol.OfficeRange {
+    protocol.OfficeRange { start, end, bold: marks.bold, italic: marks.italic, underline: marks.underline }
+}
+
+fn joined_texts(content: protocol.OfficeContent) -> str {
+    let out = ""
+    for block in content.blocks { out.push("[${block.text}]") }
+    out
+}
+
+test "document edits keep marks, links, pictures and tables" {
+    let input = test_docx("<w:p><w:pPr><w:pStyle w:val=\"Title\"/><w:jc w:val=\"center\"/></w:pPr><w:r><w:t>See </w:t></w:r><w:hyperlink r:id=\"rId7\"><w:r><w:rPr><w:b/><w:color w:val=\"E24547\"/></w:rPr><w:t>link</w:t></w:r></w:hyperlink><w:r><w:t> now.</w:t></w:r></w:p><w:p><w:r><w:drawing><image r:id=\"rId5\"/></w:drawing></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>X</w:t></w:r></w:p></w:tc></w:tr></w:tbl>")?
+    let old = read_office(input.clone(), .Word)?.blocks
+    assert old.len() == 3
+    assert old[0].style == .Some("Title")
+    assert wire.encode(old[0].ranges) == "[{\"start\":4,\"end\":8,\"bold\":true}]"
+    assert old[1].text == ""
+    assert old[2].label == "Table 1 · Cell 1,1"
+    let title = new_text("w0-0", "Please see link now.")
+    title.style = .Some(.Heading2)
+    let changes = [title, new_text("w0-1", "Caption"), new_text("w0-2", " Café & <tea>\t🚲 ")]
+    let out = edit_office(input, .Word, changes, .None)?
+    let blocks = read_office(out.clone(), .Word)?.blocks
+    assert blocks[0].style == .Some("Heading2")
+    assert blocks[0].text == "Please see link now."
+    assert wire.encode(blocks[0].ranges) == "[{\"start\":11,\"end\":15,\"bold\":true}]"
+    assert blocks[1].text == "Caption"
+    assert blocks[2].text == " Café & <tea>\t🚲 "
+    let xml = part_text(out, "word/document.xml")?
+    assert xml.contains("<w:jc w:val=\"center\"/>")
+    assert xml.contains("<w:hyperlink r:id=\"rId7\"><w:r><w:rPr><w:b/><w:color w:val=\"E24547\"/></w:rPr><w:t>link</w:t></w:r></w:hyperlink>")
+    assert xml.contains("<w:drawing><image r:id=\"rId5\"/></w:drawing>")
+    for name in ["word/media/sample.png", "word/_rels/document.xml.rels"] { assert part_text(input, name)? == part_text(out, name)? }
+}
+
+test "blank documents and empty paragraphs take text of many lines" {
+    let inputs = [
+        test_docx("")?, test_docx("<w:sectPr><w:pgSz w:w='6000'/></w:sectPr>")?, test_docx("<w:p/>")?,
+        office_files.build_package([("word/document.xml", "<b:document xmlns:b=\"ns\"><b:body/></b:document>")])?,
+    ]
+    for input in inputs {
+        assert read_office(input.clone(), .Word)?.blocks[0].id == "w0-0"
+        let change = new_text("w0-0", "First\n\nLast")
+        change.bold = .Some(true)
+        let out = edit_office(input, .Word, [change], .None)?
+        let content = read_office(out.clone(), .Word)?
+        assert joined_texts(content) == "[First][][Last]"
+        for block in content.blocks { assert block.bold }
+        if part_text(input, "word/document.xml")?.contains("pgSz") {
+            assert part_text(out, "word/document.xml")?.split("pgSz").len() == 2
+        }
+    }
+}
+
+test "places of marks are those of the new text, and come before the marks of the block" {
+    let input = test_docx("<w:p><w:r><w:rPr><w:rFonts w:ascii=\"Arial\"/><w:b/><w:color w:val=\"FF0000\"/></w:rPr><w:t>old</w:t></w:r></w:p>")?
+    let change = new_text("w0-0", "é🚲 wow")
+    change.bold = .Some(false)
+    change.italic = .Some(true)
+    let own = Marks { bold: .Some(true), italic: .Some(false), underline: .Some(true) }
+    change.ranges = .Some([marks_from(2, 6, own)])
+    let out = edit_office(input, .Word, [change.clone()], .None)?
+    let block = read_office(out.clone(), .Word)?.blocks[0].clone()
+    assert block.text == "é🚲 wow"
+    assert block.italic && !block.bold && !block.underline
+    assert wire.encode(block.ranges) == "[{\"start\":2,\"end\":6,\"bold\":true,\"italic\":false,\"underline\":true}]"
+    assert part_text(out, "word/document.xml")?.split("Arial").len() == 4
+    let wrong = "Invalid or overlapping text formatting range."
+    // In a character, twice the same, over the end, backwards, and as far as a number goes.
+    let cases: Vec<Vec<protocol.OfficeRange>> = [
+        [marks_from(1, 6, own)], [marks_from(2, 6, own), marks_from(2, 6, own)], [marks_from(2, 99, own)], [marks_from(6, 2, own)],
+        [marks_from(0, std.u64.MAX, own)], [marks_from(std.u64.MAX, std.u64.MAX, own)], [marks_from(2, 6, Marks {})],
+    ]
+    for ranges in cases {
+        change.ranges = .Some(ranges.clone())
+        assert edit_error(input, .Word, [change.clone()], .None) == wrong
+    }
+}
+
+test "unknown blocks, wrong changes and signed files are errors" {
+    let input = test_docx("<w:p><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r></w:p><w:p><w:r><w:t>OK</w:t></w:r></w:p>")?
+    assert read_office(input.clone(), .Word)?.blocks.len() == 1
+    let good = new_text("w0-1", "Updated")
+    assert edit_error(input, .Word, [new_text("w0-0", "field")], .None) == "The requested text block is unavailable. Reopen the file."
+    assert edit_error(input, .Word, [new_text("w0-1", "bad\0xml")], .None) == "Text contains a character that Office XML cannot store."
+    assert edit_error(input, .Word, [good.clone(), good.clone()], .None) == "A block can only be changed once in a save."
+    assert edit_office(input, .Word, [], .None)? == input
+    assert edit_error(input, .Word, [], .Some([])) == "Only PowerPoint decks have a slide order."
+    assert (try { read_office(input.clone(), .Slides)? }).is_err()
+    assert (try { read_office(std.bytes.of_str("bogus"), .Word)? }).is_err()
+    let signed = office_files.build_package([
+        ("word/document.xml", part_text(input, "word/document.xml")?), ("_xmlsignatures/sig1.xml", "<signature/>"),
+    ])?
+    assert edit_error(signed, .Word, [good.clone()], .None) == "Editing a digitally signed file would invalidate its signature."
+}
+
+fn test_deck() -> Vec<u8> fails { office_files.Error } {
+    office_files.build_package([
+        ("ppt/presentation.xml", "<p:presentation xmlns:p=\"ppt\" xmlns:r=\"rel\"><p:sldIdLst><p:sldId id=\"345\" r:id=\"rId4\"/><p:sldId id=\"299\" r:id=\"rId3\"/></p:sldIdLst><p:sldSz cx=\"1000\" cy=\"500\"/></p:presentation>"),
+        ("ppt/_rels/presentation.xml.rels", "<Relationships><Relationship Id=\"rId4\" Type=\"rel/slide\" Target=\"slides/slide2.xml\"/><Relationship Id=\"rId3\" Type=\"rel/slide\" Target=\"slides/slide1.xml\"/></Relationships>"),
+        ("ppt/slides/slide2.xml", test_slide("<p:sp><p:nvSpPr><p:cNvPr name=\"Heading 1\"/><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"100\" y=\"100\"/><a:ext cx=\"300\" cy=\"250\"/></a:xfrm></p:spPr><p:txBody><a:p><a:pPr><a:defRPr b=\"1\"/></a:pPr><a:r><a:rPr lang=\"en\" i=\"1\"><a:latin typeface=\"Calibri\"/></a:rPr><a:t>First slide</a:t></a:r><a:endParaRPr/></a:p></p:txBody></p:sp>")),
+        ("ppt/slides/slide1.xml", test_slide("<p:sp><p:nvSpPr><p:cNvPr name=\"My textbox\"/></p:nvSpPr><p:txBody><a:p><a:r><a:t>Second slide</a:t></a:r></a:p><a:p><a:endParaRPr lang=\"en\"/></a:p></p:txBody></p:sp>")),
+        ("ppt/slides/_rels/slide2.xml.rels", "<Relationships><Relationship Id=\"rId1\" Type=\"rel/notesSlide\" Target=\"../notesSlides/notesSlide1.xml\"/></Relationships>"),
+        ("ppt/notesSlides/notesSlide1.xml", "<p:notes xmlns:p=\"ppt\" xmlns:a=\"drawing\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type=\"body\"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Presenter notes</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"),
+        ("ppt/media/image1.png", "image data"),
+    ])?
+}
+
+test "slides change and move without new names, and keep their notes" {
+    let input = test_deck()?
+    let old = read_office(input.clone(), .Slides)?
+    assert old.page_count == 2
+    assert old.blocks[0].label == "Title"
+    assert old.blocks[0].bold && old.blocks[0].italic
+    let .Some(rect) = old.blocks[0].rect else { assert false; return }
+    assert rect.x == 0.1 && rect.y == 0.2
+    assert (rect.width - 0.3).abs() < 0.0000000001 && (rect.height - 0.5).abs() < 0.0000000001
+    assert old.blocks[1].label == "Notes"
+    assert old.blocks[2].label == "My textbox"
+    assert old.blocks[2].rect.is_none()
+    let title = new_text(old.blocks[0].id, "New title\nQ&A")
+    title.italic = .Some(false)
+    title.ranges = .Some([marks_from(0, 3, Marks { underline: .Some(true) })])
+    let changes = [title, new_text(old.blocks[1].id, "New notes"), new_text(old.blocks[3].id, "Last line")]
+    let out = edit_office(input, .Slides, changes, .Some([1, 0]))?
+    let new = read_office(out.clone(), .Slides)?
+    assert joined_texts(new) == "[Second slide][Last line][New title\nQ&A][New notes]"
+    assert !new.blocks[2].italic && new.blocks[2].underline
+    assert wire.encode(new.blocks[2].ranges) == "[{\"start\":3,\"end\":13,\"underline\":false}]"
+    assert new.blocks[3].page == 1
+    let links = "ppt/_rels/presentation.xml.rels"
+    assert part_text(out, links)? == part_text(input, links)?
+    assert part_text(out, "ppt/slides/slide2.xml")?.contains("Calibri")
+    assert part_text(out, "ppt/slides/slide2.xml")?.contains("<a:br/>")
+    assert part_text(out, "ppt/slides/slide1.xml")?.contains("</a:r><a:endParaRPr lang=\"en\"/>")
+    let orders: Vec<Vec<u64>> = [[0, 0], [1], [1, 2], [0, 1, 2], [], [0, std.u64.MAX]]
+    for order in orders {
+        assert edit_error(input, .Slides, changes, .Some(order.clone())) == "Slide order must contain every slide exactly once."
+    }
+    assert edit_office(input, .Slides, [], .Some([0, 1]))? == input
+}
+
+test "blank slides and empty titles get text only by an edit" {
+    let input = office_files.build_package([
+        ("ppt/slides/slide1.xml", "<p:sld xmlns:p=\"ppt\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"7\"/></p:nvGrpSpPr><p:grpSpPr/><p:extLst/></p:spTree></p:cSld></p:sld>"),
+        ("ppt/slides/slide2.xml", "<p:sld xmlns:p=\"ppt\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type=\"ctrTitle\"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp></p:spTree></p:cSld></p:sld>"),
+        ("ppt/slides/slide3.xml", test_slide("<p:sp><p:nvSpPr><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:endParaRPr lang=\"en\"/></a:p></p:txBody></p:sp>")),
+    ])?
+    let blocks = read_office(input.clone(), .Slides)?.blocks
+    assert blocks.len() == 3
+    assert blocks[0].label == "Text box" && blocks[1].label == "Title" && blocks[2].label == "Title"
+    assert edit_office(input, .Slides, [], .None)? == input
+    let out = edit_office(input, .Slides, [new_text(blocks[0].id, "Hello"), new_text(blocks[1].id, "New title")], .None)?
+    assert joined_texts(read_office(out.clone(), .Slides)?) == "[Hello][New title][]"
+    let slide = part_text(out, "ppt/slides/slide1.xml")?
+    assert slide.contains("id=\"8\"")
+    assert slide.contains("</p:sp><p:extLst/>")
+    assert part_text(out, "ppt/slides/slide3.xml")? == part_text(input, "ppt/slides/slide3.xml")?
+}
+
+test "marks on a line break do not split a numbered paragraph" {
+    let input = test_docx("<w:p><w:pPr><w:numPr><w:numId w:val='1'/></w:numPr></w:pPr><w:r><w:t>First</w:t><w:br/><w:t>later</w:t></w:r></w:p>")?
+    let change = new_text("w0-0", "First\nsecond")
+    change.italic = .Some(true)
+    let out = edit_office(input, .Word, [change], .None)?
+    let content = read_office(out.clone(), .Word)?
+    assert joined_texts(content) == "[First\nsecond]"
+    assert content.blocks[0].italic
+    let xml = part_text(out, "word/document.xml")?
+    assert xml.split("<w:numPr>").len() == 2
+    assert xml.split("<w:br/>").len() == 2
+}
+
+test "text after a comment and in CDATA is not lost" {
+    // Rust reads `one` here and loses the rest in an edit.
+    let input = test_docx("<w:p><w:r><w:t>one<!-- note --> two<![CDATA[ <three>]]></w:t></w:r></w:p>")?
+    assert joined_texts(read_office(input.clone(), .Word)?) == "[one two <three>]"
+    let change = new_text("w0-0", "one two <three>")
+    change.bold = .Some(true)
+    let out = edit_office(input, .Word, [change], .None)?
+    assert joined_texts(read_office(move out, .Word)?) == "[one two <three>]"
+}
+
+test "an unknown element is as before, byte for byte" {
+    let odd = "<w:p  w:rsidR='00\"1' ><w:r><w:t>keep</w:t></w:r><x:new xmlns:x=\"urn:x\" a = '1'>  <x:b/> &#65; </x:new></w:p>"
+    let input = test_docx("$odd<w:p><w:r><w:t>change</w:t></w:r></w:p>")?
+    let out = edit_office(input, .Word, [new_text("w0-1", "done")], .None)?
+    let xml = part_text(out, "word/document.xml")?
+    assert xml == "$WORD_START$odd<w:p><w:r><w:t xml:space=\"preserve\">done</w:t></w:r></w:p>$WORD_END"
+}
+
+/// The old and new characters that stand for each other, as a check of the search.
+fn matched_chars(old: str, new: str, mut work: u64) -> u64 {
+    let a: Vec<u32> = []
+    let b: Vec<u32> = []
+    push_chars(mut a, old)
+    push_chars(mut b, new)
+    let count: u64 = 0
+    let at: u64 = 0
+    for m in match_texts(a, b, mut work) {
+        // They cover the old text without a gap and stay in the new one.
+        if m.old_from != at || m.old_to <= m.old_from || m.new_to < m.new_from || m.new_to > b.len() { return std.u64.MAX }
+        at = m.old_to
+        if a[m.old_from..m.old_to] == b[m.new_from..m.new_to] { count += m.old_to - m.old_from }
+    }
+    if at == a.len() { count } else { std.u64.MAX }
+}
+
+test "the search for equal text finds the most and keeps to its limit" {
+    let work: u64 = 1000000
+    assert matched_chars("", "", mut work) == 0
+    assert matched_chars("", "new", mut work) == 0
+    assert matched_chars("old", "", mut work) == 0
+    assert matched_chars("same", "same", mut work) == 4
+    assert matched_chars("abcabba", "cbabac", mut work) == 4
+    assert matched_chars("one two three", "one too three", mut work) == 12
+    assert work < 1000000
+    // Nothing in common, and no work left: what is left counts as replaced.
+    let old = std.text.repeat("ab", 10000)
+    let new = std.text.repeat("cd", 10000)
+    let before = work
+    assert matched_chars("x$old", "x$new", mut work) != std.u64.MAX
+    assert work == 0 && before > 0
+    assert matched_chars("x${old}y", "x${new}y", mut work) != std.u64.MAX
+}

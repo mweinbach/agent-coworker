@@ -1,0 +1,170 @@
+namespace office_previews
+
+/// The tables of a sheet. One that cannot be read is left out, as the cells are there without it.
+fn read_tables(mut a: office_files.Archive, links: std.BTreeMap<str, office_files.Relation>, ids: [str]) -> Vec<protocol.SheetTable> {
+    let out: Vec<protocol.SheetTable> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..ids.len {
+        let .Some(link) = links.get_view(ids[i]) else { continue }
+        if !link.kind.contains("/table") || !seen.insert(link.path.clone()) { continue }
+        let text = try { read_part(mut a, link.path)? } catch { Error { .. } => .None } ?? continue
+        let table = try { read_table(text, link.path)? } catch { office_files.Error { .. } => .None }
+        if table is .Some(found) { out.push(found.clone()) }
+    }
+    out
+}
+
+fn read_table(text: str, part: str) -> Option<protocol.SheetTable> fails { office_files.Error } {
+    let r = office_files.XmlReader.new(text)
+    loop {
+        let event = r.next()?
+        if event == .Done { return .None }
+        if (event != .Start && event != .Empty) || r.local() != "table" { continue }
+        let ref = r.attr("ref") ?? ""
+        let .Some(range) = parse_range(ref) else { return .None }
+        let name = r.attr("displayName") ?? ""
+        if name == "" { name = r.attr("name") ?? "" }
+        if name == "" { name = "${office_files.file_of(part)}" }
+        return .Some(protocol.SheetTable {
+            name, ref, start_row: range.start.row, start_col: range.start.col, end_row: range.end.row, end_col: range.end.col,
+        })
+    }
+}
+
+/// The charts of a sheet, with the cells that they cover.
+fn read_charts(mut a: office_files.Archive, links: std.BTreeMap<str, office_files.Relation>, ids: [str]) -> Vec<protocol.SheetChart> {
+    let out: Vec<protocol.SheetChart> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..ids.len {
+        let .Some(link) = links.get_view(ids[i]) else { continue }
+        if !link.kind.contains("/drawing") || !seen.insert(link.path.clone()) { continue }
+        let text = try { read_part(mut a, link.path)? } catch { Error { .. } => .None } ?? continue
+        let own = try { read_links(mut a, link.path)? } catch { Error { .. } => continue }
+        for frame in read_frames(text) {
+            let .Some(chart) = own.get_view(frame.link) else { continue }
+            if !chart.kind.contains("/chart") || !seen.insert(chart.path.clone()) { continue }
+            let file = office_files.file_of(chart.path)
+            let id = if file.ends_with(".xml") { "${file[..file.len() - 4]}" } else { chart.path.clone() }
+            let content = try { read_part(mut a, chart.path)? } catch { Error { .. } => .None }
+            let words = read_chart(content ?? "")
+            out.push(protocol.SheetChart { id, title: words.title.clone(), kind: words.kind.clone(), anchor: frame.anchor })
+        }
+    }
+    out
+}
+
+/// A chart in a drawing.
+struct Frame { link: str, anchor: Option<protocol.ChartAnchor> }
+
+/// Which corner of a frame is being read.
+@derive(Copy, Eq)
+enum Corner { None, From, To }
+
+/// The charts of a drawing. In a damaged one, those before the damage.
+fn read_frames(text: str) -> Vec<Frame> {
+    let out: Vec<Frame> = []
+    try { read_frames_into(text, mut out)? } catch { office_files.Error { .. } => return out }
+    out
+}
+
+fn read_frames_into(text: str, mut out: Vec<Frame>) fails { office_files.Error } {
+    let r = office_files.XmlReader.new(text)
+    loop {
+        match r.next()? {
+            .Done => return
+            .Start => match r.local() {
+                "twoCellAnchor" | "oneCellAnchor" | "absoluteAnchor" => { if read_frame(mut r)? is .Some(frame) { out.push(frame.clone()) } }
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+}
+
+fn read_frame(mut r: office_files.XmlReader) -> Option<Frame> fails { office_files.Error } {
+    let corner = Corner.None
+    let anchor = protocol.ChartAnchor { from_row: .None, from_col: .None, to_row: .None, to_col: .None }
+    let link: Option<str> = .None
+    let depth = r.depth()
+    while r.depth() >= depth {
+        let event = r.next()?
+        match event {
+            .Done => break
+            .End => match r.local() { "from" | "to" => corner = .None, _ => {} }
+            .Start | .Empty => match r.local() {
+                "from" if event == .Start => corner = .From
+                "to" if event == .Start => corner = .To
+                "row" if event == .Start => {
+                    let number = whole_of(r.inner_text()?.trim())
+                    if number.is_some() { match corner { .From => anchor.from_row = number, .To => anchor.to_row = number, .None => {} } }
+                }
+                "col" if event == .Start => {
+                    let number = whole_of(r.inner_text()?.trim())
+                    if number.is_some() { match corner { .From => anchor.from_col = number, .To => anchor.to_col = number, .None => {} } }
+                }
+                "chart" => if link.is_none() { link = link_id(r) }
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+    let is_placed = anchor.from_row.is_some() || anchor.from_col.is_some() || anchor.to_row.is_some() || anchor.to_col.is_some()
+    .Some(Frame { link: link?, anchor: if is_placed { .Some(anchor) } else { .None } })
+}
+
+/// What a chart says about itself.
+struct ChartWords { title: Option<str> = .None, kind: Option<str> = .None }
+
+/// The title and the type of a chart, such as `bar`. In a damaged one, what stands before the damage.
+fn read_chart(text: str) -> ChartWords {
+    let words = ChartWords {}
+    let title = ""
+    try { read_chart_into(text, mut title, mut words)? } catch { office_files.Error { .. } => return words.titled(title) }
+    words.titled(title)
+}
+
+fn ChartWords.titled(move words: ChartWords, title: str) -> ChartWords {
+    let line = office_files.normalize_whitespace(title)
+    if line != "" { words.title = .Some(line) }
+    words
+}
+
+fn read_chart_into(text: str, mut title: str, mut words: ChartWords) fails { office_files.Error } {
+    let r = office_files.XmlReader.new(text)
+    // How deep the chart is, once it started.
+    let top: u64 = 0
+    // The same for the title and for the area with the bars or lines.
+    let title_at: u64 = 0
+    let area_at: u64 = 0
+    loop {
+        let event = r.next()?
+        match event {
+            .Done => return
+            .End => {
+                if r.depth() < top { top = 0 }
+                if r.depth() < title_at { title_at = 0 }
+                if r.depth() < area_at { area_at = 0 }
+            }
+            .Start | .Empty => {
+                let name = r.local()
+                let depth = if event == .Start { r.depth() } else { r.depth() + 1 }
+                if top == 0 {
+                    if name == "chart" && event == .Start { top = depth }
+                } else if title_at > 0 {
+                    if name == "t" && event == .Start {
+                        title.push(" ")
+                        push_inner_text(mut r, mut title)?
+                    }
+                } else if depth == top + 1 {
+                    if name == "title" && event == .Start { title_at = depth }
+                    if name == "plotArea" && event == .Start { area_at = depth }
+                } else if area_at > 0 && depth == area_at + 1 && words.kind.is_none() && name.ends_with("Chart") {
+                    let end = name.len() - 5
+                    while name[..end].ends_with("Chart") { end -= 5 }
+                    words.kind = .Some("${name[..end]}")
+                }
+            }
+            _ => {}
+        }
+    }
+}

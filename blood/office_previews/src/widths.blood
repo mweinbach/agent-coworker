@@ -1,0 +1,69 @@
+namespace office_previews
+
+/// Pixels of the widest digit in the font of a new workbook.
+pub const DIGIT_PIXELS: f64 = 7.0
+/// Pixels beside the text of a cell.
+pub const PADDING_PIXELS: f64 = 5.0
+/// The widest column that a file may ask for, in digits.
+pub const MAX_COLUMN_WIDTH: f64 = 255.0
+/// The same in pixels.
+pub const MAX_COLUMN_PIXELS: f64 = 1785.0
+priv const WIDTH_UNITS: f64 = 256.0
+
+/// How wide a column is on the screen.
+@derive(Copy, Eq, Show)
+pub struct ShownWidth {
+    /// Digits that fit into it.
+    pub chars: f64,
+    pub pixels: f64,
+}
+
+/// The width that a file writes for a column of so many pixels.
+pub fn width_from_pixels(pixels: f64) -> f64 {
+    std.f64.trunc(std.f64.round(pixels) / DIGIT_PIXELS * WIDTH_UNITS) / WIDTH_UNITS
+}
+
+/// How a width in a file looks.
+pub fn shown_width(width: f64) -> ShownWidth {
+    let pixels = std.f64.trunc((WIDTH_UNITS * width + std.f64.trunc(128.0 / DIGIT_PIXELS)) / WIDTH_UNITS * DIGIT_PIXELS)
+    let chars = std.f64.round((pixels - PADDING_PIXELS) / DIGIT_PIXELS * 100.0) / 100.0
+    ShownWidth { chars: if chars > 0.0 { chars } else { 0.0 }, pixels }
+}
+
+/// The widths of the columns of a sheet, from rules that each hold for many columns.
+@derive(Copy)
+struct WidthRule { first: u64, last: u64, width: f64 }
+
+/// The width of each column that has one. A later rule wins. Files can have a million rules for all columns, so each column
+/// is looked at once and not once for each rule.
+fn column_widths(rules: [WidthRule]) -> Vec<ColumnWidth> {
+    if rules.len == 0 { return [] }
+    let widths: Vec<Option<f64>> = Vec.filled(MAX_COLUMNS, .None)
+    // From a column to the next one without a width, or some way towards it.
+    let free: Vec<u64> = Vec.from_fn(MAX_COLUMNS + 1) { i => i }
+    let i = rules.len
+    while i > 0 {
+        i -= 1
+        let col = next_free(mut free, rules[i].first)
+        while col <= rules[i].last {
+            widths[col] = .Some(rules[i].width)
+            free[col] = col + 1
+            col = next_free(mut free, col)
+        }
+    }
+    let out: Vec<ColumnWidth> = []
+    for col in 0..MAX_COLUMNS { if widths[col] is .Some(width) { out.push(ColumnWidth { col, width }) } }
+    out
+}
+
+fn next_free(mut free: Vec<u64>, from: u64) -> u64 {
+    let end = from
+    while free[end] != end { end = free[end] }
+    let at = from
+    while free[at] != end && at != end {
+        let next = free[at]
+        free[at] = end
+        at = next
+    }
+    end
+}

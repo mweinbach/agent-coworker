@@ -1,0 +1,304 @@
+namespace office_previews
+
+/// Steps that the search may take for one text. More than this only happens for long texts with little in common, and then
+/// what is left counts as replaced.
+priv const MAX_DIFF_STEPS: u64 = 5000000
+
+@derive(Copy, Eq, Show)
+enum StepKind { Same, Removed, Added }
+
+/// A step from the old text to the new one, in characters.
+@derive(Copy)
+struct DiffStep { kind: StepKind, old: u64, new: u64, len: u64 }
+
+/// Old characters and the new ones that stand for them.
+@derive(Copy, Eq)
+struct Match { old_from: u64, old_to: u64, new_from: u64, new_to: u64 }
+
+/// Part of both texts.
+@derive(Copy)
+struct Area { old_from: u64, old_to: u64, new_from: u64, new_to: u64 }
+
+/// Finds the shortest way from one text to another, by the algorithm of Eugene W. Myers.
+struct Differ {
+    old: [u32],
+    new: [u32],
+    /// How far the search came on each diagonal, from the start and from the end. The middle is diagonal 0.
+    ahead: Vec<i64>,
+    back: Vec<i64>,
+    middle: i64,
+    steps: Vec<DiffStep>,
+    /// Steps that the search may still take.
+    work: u64,
+}
+
+fn same_start(old: [u32], new: [u32], box: Area) -> u64 {
+    let most = std.num.min(box.old_to - box.old_from, box.new_to - box.new_from)
+    let count: u64 = 0
+    while count < most && old[box.old_from + count] == new[box.new_from + count] { count += 1 }
+    count
+}
+
+fn same_end(old: [u32], new: [u32], box: Area) -> u64 {
+    let most = std.num.min(box.old_to - box.old_from, box.new_to - box.new_from)
+    let count: u64 = 0
+    while count < most && old[box.old_to - 1 - count] == new[box.new_to - 1 - count] { count += 1 }
+    count
+}
+
+/// What stands for what in two texts. The matches cover the old text without a gap, and only new characters that replace
+/// nothing are left out. `work` is what the search may use, and gets less.
+fn match_texts(old: [u32], new: [u32], mut work: u64) -> Vec<Match> {
+    let most = (old.len + new.len + 1) / 2 + 1
+    let own = std.num.min(work, MAX_DIFF_STEPS)
+    let d = Differ {
+        old, new, ahead: Vec.filled(2 * most, 0), back: Vec.filled(2 * most, 0), middle: most.to_i64(), steps: [], work: own,
+    }
+    d.search(Area { old_from: 0, old_to: old.len, new_from: 0, new_to: new.len })
+    d.join_added()
+    work -= own - d.work
+    d.matches()
+}
+
+fn Differ.pay(mut d: Differ, cost: u64) { d.work = if d.work > cost { d.work - cost } else { 0 } }
+
+fn Differ.push(mut d: Differ, kind: StepKind, old: u64, new: u64, len: u64) {
+    if len > 0 { d.steps.push(DiffStep { kind, old, new, len }) }
+}
+
+fn Differ.search(mut d: Differ, whole: Area) {
+    let box = whole
+    let start = same_start(d.old, d.new, box)
+    d.push(.Same, box.old_from, box.new_from, start)
+    box.old_from += start
+    box.new_from += start
+    let end = same_end(d.old, d.new, box)
+    box.old_to -= end
+    box.new_to -= end
+    d.pay(start + end)
+    let is_replaced = true
+    if box.old_from < box.old_to && box.new_from < box.new_to {
+        if d.find_middle(box) is .Some((old, new)) {
+            is_replaced = false
+            d.search(Area { old_from: box.old_from, old_to: old, new_from: box.new_from, new_to: new })
+            d.search(Area { old_from: old, old_to: box.old_to, new_from: new, new_to: box.new_to })
+        }
+    }
+    if is_replaced {
+        d.push(.Removed, box.old_from, box.new_from, box.old_to - box.old_from)
+        d.push(.Added, box.old_from, box.new_from, box.new_to - box.new_from)
+    }
+    d.push(.Same, box.old_to, box.new_to, end)
+}
+
+/// A place on the best way, found from both ends at once. None if that takes too long.
+fn Differ.find_middle(mut d: Differ, box: Area) -> Option<(u64, u64)> {
+    let n = (box.old_to - box.old_from).to_i64()
+    let m = (box.new_to - box.new_from).to_i64()
+    let delta = n - m
+    let is_odd = delta % 2 != 0
+    let zero = d.middle
+    d.ahead[(zero + 1).to_u64()] = 0
+    d.back[(zero + 1).to_u64()] = 0
+    let most = (n + m + 1) / 2 + 1
+    let round: i64 = 0
+    while round < most {
+        if d.work == 0 { return .None }
+        d.pay(2 * round.to_u64() + 2)
+        let k = round
+        while k >= -round {
+            let at = (zero + k).to_u64()
+            let x = if k == -round || (k != round && d.ahead[at - 1] < d.ahead[at + 1]) { d.ahead[at + 1] } else { d.ahead[at - 1] + 1 }
+            let (x0, y0) = (x, x - k)
+            if x0 < n && y0 >= 0 && y0 < m {
+                let same = same_start(d.old, d.new, Area {
+                    old_from: box.old_from + x0.to_u64(), old_to: box.old_to, new_from: box.new_from + y0.to_u64(), new_to: box.new_to,
+                })
+                d.pay(same)
+                x += same.to_i64()
+            }
+            d.ahead[at] = x
+            if is_odd && (k - delta).abs() <= round - 1 && x + d.back[(zero - (k - delta)).to_u64()] >= n {
+                return box.place(x0, y0)
+            }
+            k -= 2
+        }
+        k = round
+        while k >= -round {
+            let at = (zero + k).to_u64()
+            let x = if k == -round || (k != round && d.back[at - 1] < d.back[at + 1]) { d.back[at + 1] } else { d.back[at - 1] + 1 }
+            let y = x - k
+            if x < n && y >= 0 && y < m {
+                let same = same_end(d.old, d.new, Area {
+                    old_from: box.old_from, old_to: box.old_to - x.to_u64(), new_from: box.new_from, new_to: box.new_to - y.to_u64(),
+                })
+                d.pay(same)
+                x += same.to_i64()
+                y += same.to_i64()
+            }
+            d.back[at] = x
+            if !is_odd && (k - delta).abs() <= round && x + d.ahead[(zero - (k - delta)).to_u64()] >= n {
+                return box.place(n - x, m - y)
+            }
+            k -= 2
+        }
+        round += 1
+    }
+    .None
+}
+
+/// A place in the box as one in the whole texts, if it lies in it.
+fn Area.place(box: Area, x: i64, y: i64) -> Option<(u64, u64)> {
+    if x < 0 || y < 0 { return .None }
+    let (old, new) = (box.old_from + x.to_u64(), box.new_from + y.to_u64())
+    if old > box.old_to || new > box.new_to { .None } else { .Some((old, new)) }
+}
+
+fn Differ.kind_at(d: Differ, at: u64) -> Option<StepKind> { if at < d.steps.len() { .Some(d.steps[at].kind) } else { .None } }
+
+/// Moves added text up and down through equal text, where that joins it with another change. `ab` in `abab` can be the first
+/// or the last one, and one change is better than two.
+fn Differ.join_added(mut d: Differ) {
+    for kind in [StepKind.Removed, .Added] {
+        let at: u64 = 0
+        while at < d.steps.len() && d.work > 0 {
+            if d.steps[at].kind == kind {
+                at = d.move_up(at)
+                at = d.move_down(at)
+            }
+            at += 1
+        }
+    }
+}
+
+fn Differ.remove(mut d: Differ, at: u64) {
+    d.pay((d.steps.len() - at) / 16 + 1)
+    let _ = d.steps.remove(at) catch { NotFound => return }
+}
+
+fn Differ.insert(mut d: Differ, at: u64, step: DiffStep) {
+    d.pay((d.steps.len() - at) / 16 + 1)
+    d.steps.insert(at, step) catch { NotFound => return }
+}
+
+fn Differ.swap(mut d: Differ, at: u64) {
+    let first = d.steps[at]
+    d.steps[at] = d.steps[at + 1]
+    d.steps[at + 1] = first
+}
+
+/// Moves a change up and gives its new place.
+fn Differ.move_up(mut d: Differ, start: u64) -> u64 {
+    let at = start
+    while at > 0 && d.work > 0 {
+        d.pay(1)
+        let (own, before) = (d.steps[at], d.steps[at - 1])
+        if before.kind != .Same {
+            if before.kind == own.kind {
+                d.steps[at - 1].len += own.len
+                d.remove(at)
+            } else {
+                d.swap(at - 1)
+            }
+            at -= 1
+            continue
+        }
+        if own.kind == .Removed { return at }
+        let same = same_end(d.old, d.new, Area {
+            old_from: before.old, old_to: before.old + before.len, new_from: own.new, new_to: own.new + own.len,
+        })
+        if same == 0 { return at }
+        d.pay(same)
+        if d.kind_at(at + 1) == .Some(.Same) {
+            d.steps[at + 1].old -= same
+            d.steps[at + 1].new -= same
+            d.steps[at + 1].len += same
+        } else {
+            d.insert(at + 1, DiffStep { kind: .Same, old: before.old + before.len - same, new: own.new + own.len - same, len: same })
+        }
+        d.steps[at].old -= same
+        d.steps[at].new -= same
+        d.steps[at - 1].len -= same
+        if d.steps[at - 1].len == 0 {
+            d.remove(at - 1)
+            at -= 1
+        }
+    }
+    at
+}
+
+fn Differ.move_down(mut d: Differ, start: u64) -> u64 {
+    let at = start
+    while at + 1 < d.steps.len() && d.work > 0 {
+        d.pay(1)
+        let (own, next) = (d.steps[at], d.steps[at + 1])
+        if next.kind != .Same {
+            if next.kind == own.kind {
+                d.steps[at].len += next.len
+                d.remove(at + 1)
+            } else {
+                d.swap(at)
+                at += 1
+            }
+            continue
+        }
+        if own.kind == .Removed { return at }
+        let same = same_start(d.old, d.new, Area {
+            old_from: next.old, old_to: next.old + next.len, new_from: own.new, new_to: own.new + own.len,
+        })
+        if same == 0 { return at }
+        d.pay(same)
+        if at > 0 && d.steps[at - 1].kind == .Same {
+            d.steps[at - 1].len += same
+        } else {
+            d.insert(at, DiffStep { kind: .Same, old: next.old, new: own.new, len: same })
+            at += 1
+        }
+        d.steps[at].old += same
+        d.steps[at].new += same
+        d.steps[at + 1].old += same
+        d.steps[at + 1].new += same
+        d.steps[at + 1].len -= same
+        if d.steps[at + 1].len == 0 { d.remove(at + 1) }
+    }
+    at
+}
+
+fn Differ.matches(d: Differ) -> Vec<Match> {
+    let out: Vec<Match> = []
+    let at: u64 = 0
+    let new: u64 = 0
+    while at < d.steps.len() {
+        // The steps between two equal texts are one change.
+        let is_same = d.steps[at].kind == .Same
+        let found = Match { old_from: d.steps[at].old, old_to: d.steps[at].old, new_from: new, new_to: new }
+        // Where text was removed when the search found it. Added text that moved later may stand before it now, and as in
+        // Rust it then belongs to the run before.
+        let place = new
+        let has_removed = is_same
+        let has_added = is_same
+        while at < d.steps.len() && (d.steps[at].kind == .Same) == is_same {
+            let step = d.steps[at]
+            if step.kind != .Added {
+                if !has_removed {
+                    found.old_from = step.old
+                    place = step.new
+                }
+                has_removed = true
+                found.old_to = step.old + step.len
+            }
+            if step.kind != .Removed {
+                found.new_to += step.len
+                has_added = true
+            }
+            at += 1
+        }
+        new = found.new_to
+        if !has_added {
+            found.new_from = place
+            found.new_to = place
+        }
+        if has_removed { out.push(found) }
+    }
+    out
+}

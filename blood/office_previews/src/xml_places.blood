@@ -1,0 +1,263 @@
+namespace office_previews
+
+/// Pieces that a part may have for an edit.
+priv const MAX_PLACES: u64 = 400000
+
+/// Where an element stands in the text of a part.
+struct Place {
+    from: u64,
+    to: u64,
+    /// The end of the start tag.
+    tag_to: u64,
+    /// Where the end tag starts, or `to` for an element without one.
+    end: u64,
+    /// The name without its prefix.
+    name_from: u64,
+    name_to: u64,
+    parent: u64,
+    /// The first element after this one and all in it.
+    after: u64,
+    /// The number of its namespace. 0 is none.
+    space: u64,
+}
+
+/// The elements of a part in their order, each with the place of its text. An edit cuts such places out of the text and puts
+/// others in, so all else stays as it is, byte for byte.
+struct Places { text: str, all: Vec<Place>, spaces: Vec<str> }
+
+/// An attribute in a tag: `name="value"`, from the start of the tag.
+@derive(Copy)
+struct AttributePlace { from: u64, name_to: u64, value: u64, to: u64 }
+
+fn is_xml_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+/// The next attribute in a tag that was read before, so it is well-formed.
+fn next_attribute(tag: [u8], from: u64) -> Option<AttributePlace> {
+    let at = from
+    while at < tag.len && is_xml_blank(tag[at]) { at += 1 }
+    if at >= tag.len || tag[at] == '>' || tag[at] == '/' || tag[at] == '?' { return .None }
+    let start = at
+    while at < tag.len && tag[at] != '=' && !is_xml_blank(tag[at]) { at += 1 }
+    let name_to = at
+    while at < tag.len && tag[at] != '"' && tag[at] != '\'' { at += 1 }
+    if at >= tag.len { return .None }
+    let end = std.bytes.find_byte(tag, at + 1, tag.len, tag[at])
+    if end >= tag.len { return .None }
+    .Some(AttributePlace { from: start, name_to, value: at + 1, to: end + 1 })
+}
+
+/// Which namespaces the prefixes mean, while a part is read.
+struct SpaceScope {
+    /// The numbers of namespaces for each prefix, the current one last.
+    open: std.BTreeMap<str, Vec<u64>>,
+    /// The prefixes that were declared, with the depth of their element.
+    declared: Vec<(u64, str)>,
+    numbers: std.BTreeMap<str, u64>,
+}
+
+fn SpaceScope.find(s: SpaceScope, prefix: str) -> Option<u64> {
+    let .Some(list) = s.open.get_view(prefix) else { return .None }
+    if list.is_empty() { .None } else { .Some(list[list.len() - 1]) }
+}
+
+fn SpaceScope.declare(mut s: SpaceScope, prefix: str, space: u64, depth: u64) {
+    let list = s.open.remove(prefix) ?? []
+    list.push(space)
+    s.open.insert(prefix.clone(), list)
+    s.declared.push((depth, prefix.clone()))
+}
+
+/// Forgets what elements at `depth` and deeper declared.
+fn SpaceScope.leave(mut s: SpaceScope, depth: u64) {
+    while !s.declared.is_empty() && s.declared[s.declared.len() - 1].0 >= depth {
+        let last = s.declared.pop() catch { NotFound => return }
+        let list = s.open.remove(last.1) ?? []
+        list.truncate(list.len() - 1)
+        s.open.insert(last.1.clone(), list)
+    }
+}
+
+fn bad_xml(why: str) -> Error { error("Cannot parse Office XML: $why") }
+
+/// The part of a name before its `:`, or nothing.
+fn prefix_part(name: str) -> view str { match std.bytes.find_byte(name, 0, name.len(), ':') { at if at < name.len() => name[..at], _ => name[..0] } }
+
+fn Places.read(move text: str) -> Places fails { Error } {
+    let p = Places { text: "", all: [], spaces: [""] }
+    try { p.fill(text)? } catch {
+        office_files.Error { message } => fail bad_xml(message)
+        Error { message } => fail error(message)
+    }
+    if p.all.is_empty() { fail bad_xml("the file has no element.") }
+    p.text = text
+    p
+}
+
+fn Places.fill(mut p: Places, text: str) fails { Error, office_files.Error } {
+    let scope = SpaceScope { open: std.BTreeMap.new(), declared: [], numbers: std.BTreeMap.new() }
+    scope.open.insert("xml", [p.number_of_space(mut scope, "http://www.w3.org/XML/1998/namespace")])
+    scope.open.insert("", [0])
+    let parents: Vec<u64> = []
+    let pieces: u64 = 0
+    let r = office_files.XmlReader.new(text)
+    loop {
+        let event = r.next()?
+        pieces += 1
+        if pieces > MAX_PLACES + parents.len() { fail bad_xml("it has more than $MAX_PLACES pieces.") }
+        match event {
+            .Done => return
+            .Start | .Empty => {
+                let depth = parents.len()
+                let space = p.read_spaces(mut scope, r, depth)?
+                let name = r.name()
+                let local = r.local()
+                let name_to = r.from + 1 + name.len()
+                let own = p.all.len()
+                p.all.push(Place {
+                    from: r.from, to: r.to, tag_to: r.to, end: r.to, name_from: name_to - local.len(), name_to,
+                    parent: if depth > 0 { parents[depth - 1] } else { own }, after: own + 1, space,
+                })
+                if event == .Start { parents.push(own) } else { scope.leave(depth) }
+            }
+            .End => {
+                pieces -= 1
+                let own = parents.pop() catch { NotFound => return }
+                p.all[own].end = r.from
+                p.all[own].to = r.to
+                p.all[own].after = p.all.len()
+                scope.leave(parents.len())
+            }
+            _ => {}
+        }
+    }
+}
+
+fn Places.number_of_space(mut p: Places, mut scope: SpaceScope, uri: str) -> u64 {
+    if uri == "" { return 0 }
+    if scope.numbers.get_cloned(uri) is .Some(known) { return known }
+    p.spaces.push(uri.clone())
+    scope.numbers.insert(uri.clone(), p.spaces.len() - 1)
+    p.spaces.len() - 1
+}
+
+/// Reads what a tag declares and gives the namespace of its element. Each prefix has to be known.
+fn Places.read_spaces(mut p: Places, mut scope: SpaceScope, r: office_files.XmlReader, depth: u64) -> u64 fails { Error } {
+    let tag = r.raw()
+    let bytes: [u8] = tag
+    let first = r.name().len() + 1
+    let at = first
+    while next_attribute(bytes, at) is .Some(a) {
+        at = a.to
+        let name = tag[a.from..a.name_to]
+        if !name.starts_with("xmlns") || (name.len() > 5 && name.byte(5) != ':') { continue }
+        let uri = office_files.unescape(tag[a.value..a.to - 1])
+        let space = p.number_of_space(mut scope, uri)
+        let from = a.from + std.num.min(name.len(), 6)
+        scope.declare("${tag[from..a.name_to]}", space, depth)
+    }
+    at = first
+    while next_attribute(bytes, at) is .Some(a) {
+        at = a.to
+        let prefix = prefix_part(tag[a.from..a.name_to])
+        if prefix.len() > 0 && prefix != "xmlns" && scope.find(prefix).is_none() { fail bad_xml("nothing declares the prefix `$prefix`.") }
+    }
+    let prefix = prefix_part(r.name())
+    let .Some(space) = scope.find(prefix) else { fail bad_xml("nothing declares the prefix `$prefix`.") }
+    space
+}
+
+fn Places.name(p: Places, at: u64) -> view str { p.text[p.all[at].name_from..p.all[at].name_to] }
+
+fn Places.source(p: Places, at: u64) -> view str { p.text[p.all[at].from..p.all[at].to] }
+
+fn Places.start_tag(p: Places, at: u64) -> view str { p.text[p.all[at].from..p.all[at].tag_to] }
+
+fn Places.has_end_tag(p: Places, at: u64) -> bool { p.all[at].end < p.all[at].to }
+
+/// The start tag, also for an element that has none of its own.
+fn Places.open_tag(p: Places, at: u64) -> str {
+    let tag = p.start_tag(at)
+    if p.has_end_tag(at) { "$tag" } else { "${tag[..tag.len() - 2]}>" }
+}
+
+fn Places.end_tag(p: Places, at: u64) -> str { "</${p.text[p.all[at].from + 1..p.all[at].name_to]}>" }
+
+/// The prefix of an element with its `:`, or nothing.
+fn Places.prefix(p: Places, at: u64) -> view str { p.text[p.all[at].from + 1..p.all[at].name_from] }
+
+fn Places.child(p: Places, at: u64, name: str) -> Option<u64> {
+    let own = at + 1
+    while own < p.all[at].after {
+        if p.name(own) == name { return .Some(own) }
+        own = p.all[own].after
+    }
+    .None
+}
+
+/// The element at the end of a way of names.
+fn Places.inside(p: Places, at: u64, way: [str]) -> Option<u64> {
+    let own = at
+    for i in 0..way.len { own = p.child(own, way[i])? }
+    .Some(own)
+}
+
+fn Places.has_above(p: Places, at: u64, names: [str]) -> bool {
+    let own = at
+    while own != 0 {
+        own = p.all[own].parent
+        let name = p.name(own)
+        for i in 0..names.len { if name == names[i] { return true } }
+    }
+    false
+}
+
+/// The value of an attribute by its full name.
+fn Places.attribute(p: Places, at: u64, name: str) -> Option<str> {
+    let tag = p.start_tag(at)
+    let from = p.all[at].name_to - p.all[at].from
+    while next_attribute(tag, from) is .Some(a) {
+        if tag[a.from..a.name_to] == name { return .Some(office_files.unescape(tag[a.value..a.to - 1])) }
+        from = a.to
+    }
+    .None
+}
+
+/// The value of an attribute whatever its prefix is.
+fn Places.any_attribute(p: Places, at: u64, name: str) -> Option<str> {
+    let tag = p.start_tag(at)
+    let from = p.all[at].name_to - p.all[at].from
+    while next_attribute(tag, from) is .Some(a) {
+        let own = tag[a.from..a.name_to]
+        let prefix = prefix_part(own)
+        let is_same = if prefix.len() == 0 { own == name } else { prefix != "xmlns" && own[prefix.len() + 1..] == name }
+        if is_same { return .Some(office_files.unescape(tag[a.value..a.to - 1])) }
+        from = a.to
+    }
+    .None
+}
+
+/// All text in an element.
+fn Places.push_text(p: Places, at: u64, mut out: str) {
+    let place = p.all[at]
+    if !p.has_end_tag(at) { return }
+    let r = office_files.XmlReader.from_place(p.text, place.tag_to)
+    while r.to < place.end {
+        match r.next() catch { office_files.Error { .. } => return } {
+            .Text => if is_plain(r.raw()) { out.push(r.raw()) } else { out.push(r.plain()) }
+            .CData => out.push(r.plain())
+            .Done => return
+            _ => {}
+        }
+    }
+}
+
+/// The text of the part with a piece more in an element: before its last child of the name `tail`, where Office wants that
+/// one to stay last, or at its end.
+fn Places.insert_before_tail(p: Places, at: u64, tail: str, piece: str) -> str {
+    let place = p.all[at]
+    if !p.has_end_tag(at) {
+        return "${p.text[..place.from]}${p.open_tag(at)}$piece${p.end_tag(at)}${p.text[place.to..]}"
+    }
+    let to = if p.child(at, tail) is .Some(last) { p.all[last].from } else { place.end }
+    "${p.text[..to]}$piece${p.text[to..]}"
+}

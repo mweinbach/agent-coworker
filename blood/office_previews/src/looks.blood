@@ -1,0 +1,241 @@
+namespace office_previews
+
+/// Bytes that the number formats of all looks may have together. Real ones have up to 255 characters each.
+priv const MAX_FORMAT_BYTES: u64 = 16777216
+
+struct Font { is_bold: bool = false, is_italic: bool = false, size: Option<f64> = .None, color: Option<str> = .None }
+
+/// The looks that cells of a workbook can have, by the number that a cell names.
+struct Looks {
+    styles: Vec<protocol.SheetCellStyle> = [],
+    /// Whether the look says anything.
+    is_used: Vec<bool> = [],
+    /// Whether numbers with the look are dates.
+    are_dates: Vec<bool> = [],
+}
+
+fn Looks.style_at(looks: Looks, at: Option<u64>) -> Option<u32> {
+    let index = at?
+    if index < looks.is_used.len() && looks.is_used[index] { .Some(index.to_u32()) } else { .None }
+}
+
+fn Looks.is_date(looks: Looks, at: Option<u64>) -> bool {
+    let .Some(index) = at else { return false }
+    index < looks.are_dates.len() && looks.are_dates[index]
+}
+
+/// One entry of the list that cells name.
+struct Look { format: Option<u64>, font: Option<u64>, fill: Option<u64>, align: Option<str> }
+
+/// Which list of the styles is being read.
+@derive(Copy, Eq)
+enum StyleList { None, Formats, Fonts, Fills, Looks }
+
+/// The lists of the styles as they stand in the file.
+struct StyleLists {
+    formats: std.BTreeMap<u64, str>,
+    fonts: Vec<Font>,
+    fills: Vec<Option<str>>,
+    looks: Vec<Look>,
+}
+
+fn read_looks(text: str) -> Looks fails { Error } {
+    let lists = StyleLists { formats: std.BTreeMap.new(), fonts: [], fills: [], looks: [] }
+    lists.read(text) catch { office_files.Error { message } => fail error("Styles XML parse error: $message") }
+    lists.resolve()?
+}
+
+fn StyleLists.read(mut lists: StyleLists, text: str) fails { office_files.Error } {
+    let r = office_files.XmlReader.new(text)
+    let list = StyleList.None
+    loop {
+        let event = r.next()?
+        if event == .Done { return }
+        if event == .End {
+            match r.local() { "numFmts" | "fonts" | "fills" | "cellXfs" => list = .None, _ => {} }
+            continue
+        }
+        if event != .Start && event != .Empty { continue }
+        let is_empty = event == .Empty
+        match r.local() {
+            "numFmts" if !is_empty => list = .Formats
+            "fonts" if !is_empty => list = .Fonts
+            "fills" if !is_empty => list = .Fills
+            "cellXfs" if !is_empty => list = .Looks
+            "numFmt" if list == .Formats => {
+                if whole_of(r.attr("numFmtId") ?? "") is .Some(id) {
+                    if r.attr("formatCode") is .Some(code) { if code != "" { lists.formats.insert(id, code) } }
+                }
+            }
+            "font" if list == .Fonts => lists.fonts.push(if is_empty { Font {} } else { read_font(mut r)? })
+            "fill" if list == .Fills => lists.fills.push(if is_empty { .None } else { read_fill(mut r)? })
+            "xf" if list == .Looks => lists.looks.push(read_look(mut r, is_empty)?)
+            _ => {}
+        }
+    }
+}
+
+fn read_font(mut r: office_files.XmlReader) -> Font fails { office_files.Error } {
+    let font = Font {}
+    let depth = r.depth()
+    while r.depth() >= depth {
+        let event = r.next()?
+        if event == .Done { break }
+        if event != .Start && event != .Empty { continue }
+        match r.local() {
+            "b" => font.is_bold = is_switched_on(r)
+            "i" => font.is_italic = is_switched_on(r)
+            "sz" => {
+                if office_files.number_of(r.attr("val") ?? "") is .Some(size) { if size > 0.0 { font.size = .Some(size) } }
+            }
+            "color" => font.color = color_of(r)
+            _ => {}
+        }
+    }
+    font
+}
+
+/// A switch such as `<b/>` is on unless it says otherwise.
+fn is_switched_on(r: office_files.XmlReader) -> bool {
+    let value = r.attr("val") ?? "1"
+    value != "0" && !value.eq_ignore_ascii_case("false")
+}
+
+/// The color of a pattern, or the one behind it.
+fn read_fill(mut r: office_files.XmlReader) -> Option<str> fails { office_files.Error } {
+    let front: Option<str> = .None
+    let back: Option<str> = .None
+    let depth = r.depth()
+    while r.depth() >= depth {
+        let event = r.next()?
+        if event == .Done { break }
+        if event != .Start && event != .Empty { continue }
+        match r.local() {
+            "fgColor" => front = color_of(r)
+            "bgColor" => back = color_of(r)
+            _ => {}
+        }
+    }
+    if front.is_some() { front } else { back }
+}
+
+fn read_look(mut r: office_files.XmlReader, is_empty: bool) -> Look fails { office_files.Error } {
+    let look = Look {
+        format: whole_of(r.attr("numFmtId") ?? ""), font: whole_of(r.attr("fontId") ?? ""),
+        fill: whole_of(r.attr("fillId") ?? ""), align: .None,
+    }
+    if is_empty { return look }
+    let depth = r.depth()
+    while r.depth() >= depth {
+        let event = r.next()?
+        if event == .Done { break }
+        if (event == .Start || event == .Empty) && r.local() == "alignment" {
+            if r.attr("horizontal") is .Some(align) { if align != "" { look.align = .Some(align) } }
+        }
+    }
+    look
+}
+
+fn color_of(r: office_files.XmlReader) -> Option<str> {
+    read_color(ColorSource {
+        rgb: r.attr("rgb"), indexed: whole_of((r.attr("indexed") ?? "").trim()), theme: whole_of((r.attr("theme") ?? "").trim()),
+        tint: office_files.number_of(r.attr("tint") ?? ""),
+    })
+}
+
+/// Puts together what the lists say about each look.
+fn StyleLists.resolve(lists: StyleLists) -> Looks fails { Error } {
+    let out = Looks {}
+    let format_bytes: u64 = 0
+    for look in lists.looks {
+        let style = protocol.SheetCellStyle {
+            bold: .None, italic: .None, font_size: .None, horizontal_align: look.align.clone(), fill_color: .None,
+            text_color: .None, number_format: .None,
+        }
+        if look.font is .Some(at) {
+            if lists.fonts.get_view(at) is .Some(font) {
+                if font.is_bold { style.bold = .Some(true) }
+                if font.is_italic { style.italic = .Some(true) }
+                style.font_size = font.size
+                style.text_color = font.color.clone()
+            }
+        }
+        if look.fill is .Some(at) { style.fill_color = lists.fills.get_cloned(at) ?? .None }
+        if look.format is .Some(id) {
+            style.number_format = lists.formats.get_cloned(id)
+            if style.number_format.is_none() { style.number_format = usual_format(id) }
+        }
+        let code = style.number_format.clone() ?? ""
+        format_bytes += code.len()
+        if format_bytes > MAX_FORMAT_BYTES { fail error("Styles XML parse error: the number formats are too long.") }
+        out.are_dates.push(is_date_id(look.format ?? 0) || is_date_format(code))
+        out.is_used.push(style.bold.is_some() || style.italic.is_some() || style.font_size.is_some() || code != ""
+            || style.horizontal_align.is_some() || style.fill_color.is_some() || style.text_color.is_some())
+        out.styles.push(move style)
+    }
+    out
+}
+
+/// The formats that every workbook has.
+fn usual_format(id: u64) -> Option<str> {
+    .Some(match id {
+        1 => "0"
+        2 => "0.00"
+        3 => "#,##0"
+        4 => "#,##0.00"
+        9 => "0%"
+        10 => "0.00%"
+        11 => "0.00E+00"
+        12 => "# ?/?"
+        13 => "# ??/??"
+        14 => "m/d/yy"
+        15 => "d-mmm-yy"
+        16 => "d-mmm"
+        17 => "mmm-yy"
+        18 => "h:mm AM/PM"
+        19 => "h:mm:ss AM/PM"
+        20 => "h:mm"
+        21 => "h:mm:ss"
+        22 => "m/d/yy h:mm"
+        37 => "#,##0 ;(#,##0)"
+        38 => "#,##0 ;[Red](#,##0)"
+        39 => "#,##0.00;(#,##0.00)"
+        40 => "#,##0.00;[Red](#,##0.00)"
+        45 => "mm:ss"
+        46 => "[h]:mm:ss"
+        47 => "mmss.0"
+        48 => "##0.0E+0"
+        49 => "@"
+        _ => return .None
+    })
+}
+
+/// Formats that are dates or times in every workbook, some of them only in Asian ones.
+fn is_date_id(id: u64) -> bool {
+    (id >= 14 && id <= 22) || (id >= 27 && id <= 36) || (id >= 45 && id <= 47) || (id >= 50 && id <= 58)
+}
+
+/// Whether a number format is for dates: it has a letter for years, days, hours or seconds and no digits, both outside of
+/// quotes and brackets.
+fn is_date_format(code: str) -> bool {
+    let b: [u8] = code
+    let has_date = false
+    let at: u64 = 0
+    while at < b.len {
+        let c = b[at]
+        if c == '\\' {
+            at = std.num.min(at + 2, b.len)
+            continue
+        }
+        if c == '"' || c == '[' {
+            // Without an end it is a character like any other.
+            let end = std.bytes.find_byte(b, at + 1, b.len, if c == '"' { '"' } else { ']' })
+            at = if end < b.len { end + 1 } else { at + 1 }
+            continue
+        }
+        if c == '0' || c == '#' || c == '@' { return false }
+        match c | 0x20 { 'y' | 'd' | 'h' | 's' => has_date = true, _ => {} }
+        at += 1
+    }
+    has_date
+}

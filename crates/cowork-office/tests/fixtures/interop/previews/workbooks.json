@@ -1,0 +1,1970 @@
+[
+  {
+    "name": "cells of all types",
+    "parsed": {
+      "date1904": false,
+      "sheets": [
+        {
+          "cells": [
+            [
+              "A1",
+              "n",
+              "1",
+              "1",
+              false
+            ],
+            [
+              "B1",
+              "n",
+              "1.5",
+              "1.5",
+              false
+            ],
+            [
+              "C1",
+              "n",
+              "0",
+              "0",
+              false
+            ],
+            [
+              "D1",
+              "n",
+              "1000",
+              "1000",
+              false
+            ],
+            [
+              "E1",
+              "n",
+              "1e+300",
+              "1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+              false
+            ],
+            [
+              "F1",
+              "n",
+              "1.5e-7",
+              "0.00000015",
+              false
+            ],
+            [
+              "G1",
+              "n",
+              "0.1",
+              "0.1",
+              false
+            ],
+            [
+              "H1",
+              "n",
+              "42",
+              "42",
+              false
+            ],
+            [
+              "I1",
+              "n",
+              "7",
+              "7",
+              false
+            ],
+            [
+              "J1",
+              "n",
+              "0.5",
+              "0.5",
+              false
+            ],
+            [
+              "K1",
+              "n",
+              "5",
+              "5",
+              false
+            ],
+            [
+              "L1",
+              "s",
+              "\"1e999\"",
+              "1e999",
+              false
+            ],
+            [
+              "M1",
+              "s",
+              "\"NaN\"",
+              "NaN",
+              false
+            ],
+            [
+              "N1",
+              "s",
+              "\"inf\"",
+              "inf",
+              false
+            ],
+            [
+              "O1",
+              "s",
+              "\"0x10\"",
+              "0x10",
+              false
+            ],
+            [
+              "P1",
+              "s",
+              "\"1_000\"",
+              "1_000",
+              false
+            ],
+            [
+              "Q1",
+              "s",
+              "\"12abc\"",
+              "12abc",
+              false
+            ],
+            [
+              "R1",
+              "n",
+              "9007199254740992",
+              "9007199254740992",
+              false
+            ],
+            [
+              "S1",
+              "n",
+              "9223372036854775807",
+              "9223372036854776000",
+              false
+            ],
+            [
+              "T1",
+              "n",
+              "1e+19",
+              "10000000000000000000",
+              false
+            ],
+            [
+              "U1",
+              "n",
+              "1000000000000000",
+              "1000000000000000",
+              false
+            ],
+            [
+              "V1",
+              "n",
+              "10000000000000000",
+              "10000000000000000",
+              false
+            ],
+            [
+              "W1",
+              "n",
+              "123456789012345680",
+              "123456789012345680",
+              false
+            ],
+            [
+              "X1",
+              "n",
+              "0.30000000000000004",
+              "0.30000000000000004",
+              false
+            ],
+            [
+              "Y1",
+              "n",
+              "100000",
+              "100000",
+              false
+            ],
+            [
+              "Z1",
+              "n",
+              "-1.25e-10",
+              "-0.000000000125",
+              false
+            ],
+            [
+              "AC1",
+              "s",
+              "\"1 2\"",
+              "1 2",
+              false
+            ],
+            [
+              "AD1",
+              "n",
+              "4.35",
+              "4.35",
+              false
+            ],
+            [
+              "AE1",
+              "n",
+              "100000.5",
+              "100000.5",
+              false
+            ],
+            [
+              "A2",
+              "s",
+              "\"alpha <1>\"",
+              "alpha <1>",
+              false
+            ],
+            [
+              "B2",
+              "s",
+              "\"\"",
+              "",
+              false
+            ],
+            [
+              "C2",
+              "s",
+              "\"\"",
+              "",
+              false
+            ],
+            [
+              "D2",
+              "s",
+              "\"\"",
+              "",
+              false
+            ],
+            [
+              "E2",
+              "s",
+              "\"\"",
+              "",
+              false
+            ],
+            [
+              "H2",
+              "s",
+              "\"a & b\"",
+              "a & b",
+              false
+            ],
+            [
+              "I2",
+              "s",
+              "\"\"",
+              "",
+              false
+            ],
+            [
+              "J2",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "K2",
+              "e",
+              "\"#REF!\"",
+              "#REF!",
+              false
+            ],
+            [
+              "L2",
+              "b",
+              "true",
+              "TRUE",
+              false
+            ],
+            [
+              "M2",
+              "b",
+              "true",
+              "TRUE",
+              false
+            ],
+            [
+              "N2",
+              "b",
+              "false",
+              "FALSE",
+              false
+            ],
+            [
+              "O2",
+              "b",
+              "false",
+              "FALSE",
+              false
+            ],
+            [
+              "Q2",
+              "s",
+              "\"one\"",
+              "one",
+              false
+            ],
+            [
+              "R2",
+              "s",
+              "\"a b\"",
+              "a b",
+              false
+            ],
+            [
+              "S2",
+              "s",
+              "\"only v\"",
+              "only v",
+              false
+            ],
+            [
+              "U2",
+              "s",
+              "\"text of a number\"",
+              "text of a number",
+              false
+            ],
+            [
+              "V2",
+              "n",
+              "12",
+              "12",
+              false
+            ],
+            [
+              "W2",
+              "s",
+              "\"AB<€ c\"",
+              "AB<€ c",
+              false
+            ],
+            [
+              "X2",
+              "n",
+              "3",
+              "3",
+              false
+            ],
+            [
+              "Y2",
+              "s",
+              "\"line\\nline\\nline\"",
+              "line\nline\nline",
+              false
+            ],
+            [
+              "Z2",
+              "s",
+              "\"tab\\t\\\"quote\\\" \\\\ /    é 😀\"",
+              "tab\t\"quote\" \\ /    é 😀",
+              false
+            ]
+          ],
+          "merges": [],
+          "part": "xl/worksheets/sheet1.xml",
+          "size": null,
+          "widths": []
+        }
+      ]
+    },
+    "parts": [
+      [
+        "xl/workbook.xml",
+        "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+      ],
+      [
+        "xl/_rels/workbook.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+      ],
+      [
+        "xl/worksheets/sheet1.xml",
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheetData><row r=\"1\"><c><v>1</v></c><c><v>1.5</v></c><c><v>-0</v></c><c><v>1e3</v></c><c><v>1e300</v></c><c><v>1.5e-7</v></c><c><v>0.1</v></c><c><v> 42 </v></c><c><v>+7</v></c><c><v>.5</v></c><c><v>5.</v></c><c><v>1e999</v></c><c><v>NaN</v></c><c><v>inf</v></c><c><v>0x10</v></c><c><v>1_000</v></c><c><v>12abc</v></c><c><v>9007199254740993</v></c><c><v>9223372036854775807</v></c><c><v>1e19</v></c><c><v>1e15</v></c><c><v>1e16</v></c><c><v>123456789012345678</v></c><c><v>0.30000000000000004</v></c><c><v>1E5</v></c><c><v>-1.25e-10</v></c><c><v></v></c><c><v> </v></c><c><v>1 2</v></c><c><v>4.35</v></c><c><v>100000.5</v></c></row><row><c t=\"s\"><v>0</v></c><c t=\"s\"><v> 1 </v></c><c t=\"s\"><v>99</v></c><c t=\"s\"><v>-1</v></c><c t=\"s\"><v></v></c><c t=\"s\"></c><c t=\"s\"><v/></c><c t=\"str\"><v>a &amp; b</v></c><c t=\"str\"><v></v></c><c t=\"str\"><f>&quot;x&quot;&amp;A1</f></c><c t=\"e\"><v>#REF!</v></c><c t=\"b\"><v>1</v></c><c t=\"b\"><v>TRUE</v></c><c t=\"b\"><v>0</v></c><c t=\"b\"><v>yes</v></c><c t=\"b\"></c><c t=\"inlineStr\"><is><t>one</t></is></c><c t=\"inlineStr\"><is><r><t>a</t></r><r><t xml:space=\"preserve\"> b</t></r><rPh sb=\"0\" eb=\"1\"><t>no</t></rPh></is></c><c t=\"inlineStr\"><v>only v</v></c><c t=\"inlineStr\"><is/></c><c t=\"n\"><is><t>text of a number</t></is></c><c><v><![CDATA[12]]></v></c><c t=\"str\"><v>&#65;&#x42;&lt;&#8364;<!-- no --> c</v></c><c t=\"wrong\"><v>3</v></c><c t=\"str\"><v>line\r\nline\rline</v></c><c t=\"str\"><v>tab\t\"quote\" \\ /    é 😀</v></c></row></sheetData></worksheet>"
+      ],
+      [
+        "xl/sharedStrings.xml",
+        "<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><si><t>alpha &lt;1&gt;</t></si><si/><si><r><t>be</t></r><r><t xml:space=\"preserve\"> ta</t></r><rPh sb=\"0\" eb=\"1\"><t>no</t></rPh><phoneticPr fontId=\"1\"/></si></sst>"
+      ]
+    ],
+    "preview": {
+      "json": "{\"sheets\":[{\"name\":\"Sheet1\",\"index\":0,\"hidden\":false,\"cells\":[{\"address\":\"A1\",\"value\":1,\"formula\":null,\"style\":null},{\"address\":\"B1\",\"value\":1.5,\"formula\":null,\"style\":null},{\"address\":\"C1\",\"value\":0,\"formula\":null,\"style\":null},{\"address\":\"D1\",\"value\":1000,\"formula\":null,\"style\":null},{\"address\":\"E1\",\"value\":1e+300,\"formula\":null,\"style\":null},{\"address\":\"F1\",\"value\":1.5e-7,\"formula\":null,\"style\":null},{\"address\":\"G1\",\"value\":0.1,\"formula\":null,\"style\":null},{\"address\":\"H1\",\"value\":42,\"formula\":null,\"style\":null},{\"address\":\"I1\",\"value\":7,\"formula\":null,\"style\":null},{\"address\":\"J1\",\"value\":0.5,\"formula\":null,\"style\":null},{\"address\":\"K1\",\"value\":5,\"formula\":null,\"style\":null},{\"address\":\"L1\",\"value\":\"1e999\",\"formula\":null,\"style\":null},{\"address\":\"M1\",\"value\":\"NaN\",\"formula\":null,\"style\":null},{\"address\":\"N1\",\"value\":\"inf\",\"formula\":null,\"style\":null},{\"address\":\"O1\",\"value\":\"0x10\",\"formula\":null,\"style\":null},{\"address\":\"P1\",\"value\":\"1_000\",\"formula\":null,\"style\":null},{\"address\":\"Q1\",\"value\":\"12abc\",\"formula\":null,\"style\":null},{\"address\":\"R1\",\"value\":9007199254740992,\"formula\":null,\"style\":null},{\"address\":\"S1\",\"value\":9223372036854775807,\"formula\":null,\"style\":null},{\"address\":\"T1\",\"value\":1e+19,\"formula\":null,\"style\":null},{\"address\":\"U1\",\"value\":1000000000000000,\"formula\":null,\"style\":null},{\"address\":\"V1\",\"value\":10000000000000000,\"formula\":null,\"style\":null},{\"address\":\"W1\",\"value\":123456789012345680,\"formula\":null,\"style\":null},{\"address\":\"X1\",\"value\":0.30000000000000004,\"formula\":null,\"style\":null},{\"address\":\"Y1\",\"value\":100000,\"formula\":null,\"style\":null},{\"address\":\"Z1\",\"value\":-1.25e-10,\"formula\":null,\"style\":null},{\"address\":\"AC1\",\"value\":\"1 2\",\"formula\":null,\"style\":null},{\"address\":\"AD1\",\"value\":4.35,\"formula\":null,\"style\":null},{\"address\":\"AE1\",\"value\":100000.5,\"formula\":null,\"style\":null},{\"address\":\"A2\",\"value\":\"alpha <1>\",\"formula\":null,\"style\":null},{\"address\":\"B2\",\"value\":\"\",\"formula\":null,\"style\":null},{\"address\":\"C2\",\"value\":\"\",\"formula\":null,\"style\":null},{\"address\":\"D2\",\"value\":\"\",\"formula\":null,\"style\":null},{\"address\":\"E2\",\"value\":\"\",\"formula\":null,\"style\":null},{\"address\":\"H2\",\"value\":\"a & b\",\"formula\":null,\"style\":null},{\"address\":\"I2\",\"value\":\"\",\"formula\":null,\"style\":null},{\"address\":\"J2\",\"value\":null,\"formula\":\"\\\"x\\\"&A1\",\"style\":null},{\"address\":\"K2\",\"value\":\"#REF!\",\"formula\":null,\"style\":null},{\"address\":\"L2\",\"value\":true,\"formula\":null,\"style\":null},{\"address\":\"M2\",\"value\":true,\"formula\":null,\"style\":null},{\"address\":\"N2\",\"value\":false,\"formula\":null,\"style\":null},{\"address\":\"O2\",\"value\":false,\"formula\":null,\"style\":null},{\"address\":\"Q2\",\"value\":\"one\",\"formula\":null,\"style\":null},{\"address\":\"R2\",\"value\":\"a b\",\"formula\":null,\"style\":null},{\"address\":\"S2\",\"value\":\"only v\",\"formula\":null,\"style\":null},{\"address\":\"U2\",\"value\":\"text of a number\",\"formula\":null,\"style\":null},{\"address\":\"V2\",\"value\":12,\"formula\":null,\"style\":null},{\"address\":\"W2\",\"value\":\"AB<€ c\",\"formula\":null,\"style\":null},{\"address\":\"X2\",\"value\":3,\"formula\":null,\"style\":null},{\"address\":\"Y2\",\"value\":\"line\\nline\\nline\",\"formula\":null,\"style\":null},{\"address\":\"Z2\",\"value\":\"tab\\t\\\"quote\\\" \\\\ /    é 😀\",\"formula\":null,\"style\":null}],\"merges\":[],\"columnWidths\":[],\"tables\":[],\"charts\":[]}]}"
+    }
+  },
+  {
+    "name": "styles",
+    "parsed": {
+      "date1904": false,
+      "sheets": [
+        {
+          "cells": [
+            [
+              "A1",
+              "n",
+              "45000.75",
+              "45000.75",
+              false
+            ],
+            [
+              "B1",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "C1",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "D1",
+              "s",
+              "\"text\"",
+              "text",
+              false
+            ],
+            [
+              "A2",
+              "d",
+              "45000.75",
+              "2023-03-15T18:00:00.000Z",
+              true
+            ],
+            [
+              "B2",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "C2",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "D2",
+              "s",
+              "\"text\"",
+              "text",
+              false
+            ],
+            [
+              "A3",
+              "d",
+              "45000.75",
+              "2023-03-15T18:00:00.000Z",
+              true
+            ],
+            [
+              "B3",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "C3",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "D3",
+              "s",
+              "\"text\"",
+              "text",
+              false
+            ],
+            [
+              "A4",
+              "n",
+              "45000.75",
+              "45000.75",
+              false
+            ],
+            [
+              "B4",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "C4",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "D4",
+              "s",
+              "\"text\"",
+              "text",
+              false
+            ],
+            [
+              "A5",
+              "n",
+              "45000.75",
+              "45000.75",
+              false
+            ],
+            [
+              "B5",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "C5",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "D5",
+              "s",
+              "\"text\"",
+              "text",
+              false
+            ],
+            [
+              "A6",
+              "n",
+              "45000.75",
+              "45000.75",
+              false
+            ],
+            [
+              "B6",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "C6",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "D6",
+              "s",
+              "\"text\"",
+              "text",
+              false
+            ],
+            [
+              "A7",
+              "n",
+              "45000.75",
+              "45000.75",
+              false
+            ],
+            [
+              "B7",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "C7",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "D7",
+              "s",
+              "\"text\"",
+              "text",
+              false
+            ],
+            [
+              "A8",
+              "n",
+              "45000.75",
+              "45000.75",
+              false
+            ],
+            [
+              "D8",
+              "s",
+              "\"text\"",
+              "text",
+              false
+            ],
+            [
+              "A9",
+              "d",
+              "45000.75",
+              "2023-03-15T18:00:00.000Z",
+              true
+            ],
+            [
+              "B9",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "C9",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "D9",
+              "s",
+              "\"text\"",
+              "text",
+              false
+            ],
+            [
+              "A10",
+              "d",
+              "45000.75",
+              "2023-03-15T18:00:00.000Z",
+              true
+            ],
+            [
+              "D10",
+              "s",
+              "\"text\"",
+              "text",
+              false
+            ],
+            [
+              "A11",
+              "n",
+              "45000.75",
+              "45000.75",
+              false
+            ],
+            [
+              "B11",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "C11",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "D11",
+              "s",
+              "\"text\"",
+              "text",
+              false
+            ],
+            [
+              "A12",
+              "n",
+              "45000.75",
+              "45000.75",
+              false
+            ],
+            [
+              "D12",
+              "s",
+              "\"text\"",
+              "text",
+              false
+            ],
+            [
+              "A13",
+              "n",
+              "45000.75",
+              "45000.75",
+              false
+            ],
+            [
+              "D13",
+              "s",
+              "\"text\"",
+              "text",
+              false
+            ],
+            [
+              "A14",
+              "n",
+              "45000.75",
+              "45000.75",
+              false
+            ],
+            [
+              "B14",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "C14",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "D14",
+              "s",
+              "\"text\"",
+              "text",
+              false
+            ],
+            [
+              "A15",
+              "d",
+              "45000.75",
+              "2023-03-15T18:00:00.000Z",
+              true
+            ],
+            [
+              "B15",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "C15",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "D15",
+              "s",
+              "\"text\"",
+              "text",
+              false
+            ],
+            [
+              "A16",
+              "n",
+              "45000.75",
+              "45000.75",
+              false
+            ],
+            [
+              "D16",
+              "s",
+              "\"text\"",
+              "text",
+              false
+            ],
+            [
+              "A17",
+              "n",
+              "45000.75",
+              "45000.75",
+              false
+            ],
+            [
+              "D17",
+              "s",
+              "\"text\"",
+              "text",
+              false
+            ],
+            [
+              "A18",
+              "n",
+              "45000.75",
+              "45000.75",
+              false
+            ],
+            [
+              "D18",
+              "s",
+              "\"text\"",
+              "text",
+              false
+            ]
+          ],
+          "merges": [],
+          "part": "xl/worksheets/sheet1.xml",
+          "size": null,
+          "widths": []
+        }
+      ]
+    },
+    "parts": [
+      [
+        "xl/workbook.xml",
+        "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+      ],
+      [
+        "xl/_rels/workbook.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+      ],
+      [
+        "xl/worksheets/sheet1.xml",
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheetData><row><c s=\"0\"><v>45000.75</v></c><c s=\"0\"/><c s=\"0\"></c><c s=\"0\" t=\"str\"><v>text</v></c></row><row><c s=\"1\"><v>45000.75</v></c><c s=\"1\"/><c s=\"1\"></c><c s=\"1\" t=\"str\"><v>text</v></c></row><row><c s=\"2\"><v>45000.75</v></c><c s=\"2\"/><c s=\"2\"></c><c s=\"2\" t=\"str\"><v>text</v></c></row><row><c s=\"3\"><v>45000.75</v></c><c s=\"3\"/><c s=\"3\"></c><c s=\"3\" t=\"str\"><v>text</v></c></row><row><c s=\"4\"><v>45000.75</v></c><c s=\"4\"/><c s=\"4\"></c><c s=\"4\" t=\"str\"><v>text</v></c></row><row><c s=\"5\"><v>45000.75</v></c><c s=\"5\"/><c s=\"5\"></c><c s=\"5\" t=\"str\"><v>text</v></c></row><row><c s=\"6\"><v>45000.75</v></c><c s=\"6\"/><c s=\"6\"></c><c s=\"6\" t=\"str\"><v>text</v></c></row><row><c s=\"7\"><v>45000.75</v></c><c s=\"7\"/><c s=\"7\"></c><c s=\"7\" t=\"str\"><v>text</v></c></row><row><c s=\"8\"><v>45000.75</v></c><c s=\"8\"/><c s=\"8\"></c><c s=\"8\" t=\"str\"><v>text</v></c></row><row><c s=\"9\"><v>45000.75</v></c><c s=\"9\"/><c s=\"9\"></c><c s=\"9\" t=\"str\"><v>text</v></c></row><row><c s=\"10\"><v>45000.75</v></c><c s=\"10\"/><c s=\"10\"></c><c s=\"10\" t=\"str\"><v>text</v></c></row><row><c s=\"11\"><v>45000.75</v></c><c s=\"11\"/><c s=\"11\"></c><c s=\"11\" t=\"str\"><v>text</v></c></row><row><c s=\"12\"><v>45000.75</v></c><c s=\"12\"/><c s=\"12\"></c><c s=\"12\" t=\"str\"><v>text</v></c></row><row><c s=\"13\"><v>45000.75</v></c><c s=\"13\"/><c s=\"13\"></c><c s=\"13\" t=\"str\"><v>text</v></c></row><row><c s=\"14\"><v>45000.75</v></c><c s=\"14\"/><c s=\"14\"></c><c s=\"14\" t=\"str\"><v>text</v></c></row><row><c s=\"15\"><v>45000.75</v></c><c s=\"15\"/><c s=\"15\"></c><c s=\"15\" t=\"str\"><v>text</v></c></row><row><c s=\"16\"><v>45000.75</v></c><c s=\"16\"/><c s=\"16\"></c><c s=\"16\" t=\"str\"><v>text</v></c></row><row><c s=\"17\"><v>45000.75</v></c><c s=\"17\"/><c s=\"17\"></c><c s=\"17\" t=\"str\"><v>text</v></c></row></sheetData></worksheet>"
+      ],
+      [
+        "xl/styles.xml",
+        "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><numFmts count=\"6\"><numFmt numFmtId=\"164\" formatCode=\"yyyy\\-mm\\-dd\"/><numFmt numFmtId=\"165\" formatCode=\"&quot;day &quot;0\"/><numFmt numFmtId=\"166\" formatCode=\"[$-409]mmmm\\ d;@\"/><numFmt numFmtId=\"167\" formatCode=\"&quot;s&quot;General\"/><numFmt numFmtId=\"168\" formatCode=\"[h]:mm\"/><numFmt numFmtId=\"169\" formatCode=\"\"/><numFmt numFmtId=\"170\" formatCode=\"d &quot;of&quot; mmm\"/></numFmts>\n<fonts count=\"7\"><font><sz val=\"11\"/></font><font><b/><i val=\"1\"/><sz val=\"12.5\"/><color rgb=\"FF112233\"/></font><font/><font><b val=\"0\"/><i val=\"false\"/><sz val=\"0\"/><color theme=\"4\" tint=\"-0.25\"/></font><font><color indexed=\"10\"/></font><font><color theme=\"1\" tint=\"0.5\"/></font><font><sz val=\"11\"></sz><color auto=\"1\"></color></font></fonts>\n<fills count=\"6\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFFFFF00\"/><bgColor indexed=\"64\"/></patternFill></fill><fill><patternFill><bgColor rgb=\"ff00aa\"/></patternFill></fill><fill/><fill><gradientFill><stop position=\"0\"><color rgb=\"FF000000\"/></stop></gradientFill></fill></fills>\n<cellStyleXfs count=\"1\"><xf numFmtId=\"9\" fontId=\"1\"/></cellStyleXfs>\n<cellXfs count=\"16\"><xf fontId=\"0\" fillId=\"0\" numFmtId=\"0\"/><xf fontId=\"1\" fillId=\"2\" numFmtId=\"14\" applyFont=\"1\"><alignment horizontal=\"center\" wrapText=\"1\"/></xf><xf fontId=\"2\" fillId=\"3\" numFmtId=\"164\"/><xf fontId=\"3\" fillId=\"4\" numFmtId=\"165\"/><xf fontId=\"4\" fillId=\"5\" numFmtId=\"166\"/><xf fontId=\"5\" fillId=\"1\" numFmtId=\"167\"/><xf fontId=\"6\" fillId=\"99\" numFmtId=\"168\"><alignment/></xf><xf fontId=\"99\" numFmtId=\"169\"/><xf numFmtId=\"46\"/><xf numFmtId=\"27\"/><xf numFmtId=\"4\"/><xf/><xf numFmtId=\"99999999999999999999\" fontId=\"-1\"/><xf numFmtId=\"49\"/><xf numFmtId=\"170\"/><xf fontId=\"2\"><alignment horizontal=\"\"/></xf></cellXfs>\n<dxfs><dxf><font><b/></font><fill><patternFill><bgColor rgb=\"FF00FF00\"/></patternFill></fill></dxf></dxfs></styleSheet>"
+      ]
+    ],
+    "preview": {
+      "json": "{\"sheets\":[{\"name\":\"Sheet1\",\"index\":0,\"hidden\":false,\"cells\":[{\"address\":\"A1\",\"value\":45000.75,\"formula\":null,\"style\":{\"fontSize\":11.0}},{\"address\":\"B1\",\"value\":null,\"formula\":null,\"style\":{\"fontSize\":11.0}},{\"address\":\"C1\",\"value\":null,\"formula\":null,\"style\":{\"fontSize\":11.0}},{\"address\":\"D1\",\"value\":\"text\",\"formula\":null,\"style\":{\"fontSize\":11.0}},{\"address\":\"A2\",\"value\":\"2023-03-15T18:00:00.000Z\",\"formula\":null,\"style\":{\"bold\":true,\"italic\":true,\"fontSize\":12.5,\"horizontalAlign\":\"center\",\"fillColor\":\"#FFFF00\",\"textColor\":\"#112233\",\"numberFormat\":\"m/d/yy\"}},{\"address\":\"B2\",\"value\":null,\"formula\":null,\"style\":{\"bold\":true,\"italic\":true,\"fontSize\":12.5,\"horizontalAlign\":\"center\",\"fillColor\":\"#FFFF00\",\"textColor\":\"#112233\",\"numberFormat\":\"m/d/yy\"}},{\"address\":\"C2\",\"value\":null,\"formula\":null,\"style\":{\"bold\":true,\"italic\":true,\"fontSize\":12.5,\"horizontalAlign\":\"center\",\"fillColor\":\"#FFFF00\",\"textColor\":\"#112233\",\"numberFormat\":\"m/d/yy\"}},{\"address\":\"D2\",\"value\":\"text\",\"formula\":null,\"style\":{\"bold\":true,\"italic\":true,\"fontSize\":12.5,\"horizontalAlign\":\"center\",\"fillColor\":\"#FFFF00\",\"textColor\":\"#112233\",\"numberFormat\":\"m/d/yy\"}},{\"address\":\"A3\",\"value\":\"2023-03-15T18:00:00.000Z\",\"formula\":null,\"style\":{\"fillColor\":\"#FF00AA\",\"numberFormat\":\"yyyy\\\\-mm\\\\-dd\"}},{\"address\":\"B3\",\"value\":null,\"formula\":null,\"style\":{\"fillColor\":\"#FF00AA\",\"numberFormat\":\"yyyy\\\\-mm\\\\-dd\"}},{\"address\":\"C3\",\"value\":null,\"formula\":null,\"style\":{\"fillColor\":\"#FF00AA\",\"numberFormat\":\"yyyy\\\\-mm\\\\-dd\"}},{\"address\":\"D3\",\"value\":\"text\",\"formula\":null,\"style\":{\"fillColor\":\"#FF00AA\",\"numberFormat\":\"yyyy\\\\-mm\\\\-dd\"}},{\"address\":\"A4\",\"value\":45000.75,\"formula\":null,\"style\":{\"textColor\":\"#3B618E\",\"numberFormat\":\"\\\"day \\\"0\"}},{\"address\":\"B4\",\"value\":null,\"formula\":null,\"style\":{\"textColor\":\"#3B618E\",\"numberFormat\":\"\\\"day \\\"0\"}},{\"address\":\"C4\",\"value\":null,\"formula\":null,\"style\":{\"textColor\":\"#3B618E\",\"numberFormat\":\"\\\"day \\\"0\"}},{\"address\":\"D4\",\"value\":\"text\",\"formula\":null,\"style\":{\"textColor\":\"#3B618E\",\"numberFormat\":\"\\\"day \\\"0\"}},{\"address\":\"A5\",\"value\":45000.75,\"formula\":null,\"style\":{\"textColor\":\"#FF0000\",\"numberFormat\":\"[$-409]mmmm\\\\ d;@\"}},{\"address\":\"B5\",\"value\":null,\"formula\":null,\"style\":{\"textColor\":\"#FF0000\",\"numberFormat\":\"[$-409]mmmm\\\\ d;@\"}},{\"address\":\"C5\",\"value\":null,\"formula\":null,\"style\":{\"textColor\":\"#FF0000\",\"numberFormat\":\"[$-409]mmmm\\\\ d;@\"}},{\"address\":\"D5\",\"value\":\"text\",\"formula\":null,\"style\":{\"textColor\":\"#FF0000\",\"numberFormat\":\"[$-409]mmmm\\\\ d;@\"}},{\"address\":\"A6\",\"value\":45000.75,\"formula\":null,\"style\":{\"textColor\":\"#808080\",\"numberFormat\":\"\\\"s\\\"General\"}},{\"address\":\"B6\",\"value\":null,\"formula\":null,\"style\":{\"textColor\":\"#808080\",\"numberFormat\":\"\\\"s\\\"General\"}},{\"address\":\"C6\",\"value\":null,\"formula\":null,\"style\":{\"textColor\":\"#808080\",\"numberFormat\":\"\\\"s\\\"General\"}},{\"address\":\"D6\",\"value\":\"text\",\"formula\":null,\"style\":{\"textColor\":\"#808080\",\"numberFormat\":\"\\\"s\\\"General\"}},{\"address\":\"A7\",\"value\":45000.75,\"formula\":null,\"style\":{\"fontSize\":11.0,\"numberFormat\":\"[h]:mm\"}},{\"address\":\"B7\",\"value\":null,\"formula\":null,\"style\":{\"fontSize\":11.0,\"numberFormat\":\"[h]:mm\"}},{\"address\":\"C7\",\"value\":null,\"formula\":null,\"style\":{\"fontSize\":11.0,\"numberFormat\":\"[h]:mm\"}},{\"address\":\"D7\",\"value\":\"text\",\"formula\":null,\"style\":{\"fontSize\":11.0,\"numberFormat\":\"[h]:mm\"}},{\"address\":\"A8\",\"value\":45000.75,\"formula\":null,\"style\":null},{\"address\":\"D8\",\"value\":\"text\",\"formula\":null,\"style\":null},{\"address\":\"A9\",\"value\":\"2023-03-15T18:00:00.000Z\",\"formula\":null,\"style\":{\"numberFormat\":\"[h]:mm:ss\"}},{\"address\":\"B9\",\"value\":null,\"formula\":null,\"style\":{\"numberFormat\":\"[h]:mm:ss\"}},{\"address\":\"C9\",\"value\":null,\"formula\":null,\"style\":{\"numberFormat\":\"[h]:mm:ss\"}},{\"address\":\"D9\",\"value\":\"text\",\"formula\":null,\"style\":{\"numberFormat\":\"[h]:mm:ss\"}},{\"address\":\"A10\",\"value\":\"2023-03-15T18:00:00.000Z\",\"formula\":null,\"style\":null},{\"address\":\"D10\",\"value\":\"text\",\"formula\":null,\"style\":null},{\"address\":\"A11\",\"value\":45000.75,\"formula\":null,\"style\":{\"numberFormat\":\"#,##0.00\"}},{\"address\":\"B11\",\"value\":null,\"formula\":null,\"style\":{\"numberFormat\":\"#,##0.00\"}},{\"address\":\"C11\",\"value\":null,\"formula\":null,\"style\":{\"numberFormat\":\"#,##0.00\"}},{\"address\":\"D11\",\"value\":\"text\",\"formula\":null,\"style\":{\"numberFormat\":\"#,##0.00\"}},{\"address\":\"A12\",\"value\":45000.75,\"formula\":null,\"style\":null},{\"address\":\"D12\",\"value\":\"text\",\"formula\":null,\"style\":null},{\"address\":\"A13\",\"value\":45000.75,\"formula\":null,\"style\":null},{\"address\":\"D13\",\"value\":\"text\",\"formula\":null,\"style\":null},{\"address\":\"A14\",\"value\":45000.75,\"formula\":null,\"style\":{\"numberFormat\":\"@\"}},{\"address\":\"B14\",\"value\":null,\"formula\":null,\"style\":{\"numberFormat\":\"@\"}},{\"address\":\"C14\",\"value\":null,\"formula\":null,\"style\":{\"numberFormat\":\"@\"}},{\"address\":\"D14\",\"value\":\"text\",\"formula\":null,\"style\":{\"numberFormat\":\"@\"}},{\"address\":\"A15\",\"value\":\"2023-03-15T18:00:00.000Z\",\"formula\":null,\"style\":{\"numberFormat\":\"d \\\"of\\\" mmm\"}},{\"address\":\"B15\",\"value\":null,\"formula\":null,\"style\":{\"numberFormat\":\"d \\\"of\\\" mmm\"}},{\"address\":\"C15\",\"value\":null,\"formula\":null,\"style\":{\"numberFormat\":\"d \\\"of\\\" mmm\"}},{\"address\":\"D15\",\"value\":\"text\",\"formula\":null,\"style\":{\"numberFormat\":\"d \\\"of\\\" mmm\"}},{\"address\":\"A16\",\"value\":45000.75,\"formula\":null,\"style\":null},{\"address\":\"D16\",\"value\":\"text\",\"formula\":null,\"style\":null},{\"address\":\"A17\",\"value\":45000.75,\"formula\":null,\"style\":null},{\"address\":\"D17\",\"value\":\"text\",\"formula\":null,\"style\":null},{\"address\":\"A18\",\"value\":45000.75,\"formula\":null,\"style\":null},{\"address\":\"D18\",\"value\":\"text\",\"formula\":null,\"style\":null}],\"merges\":[],\"columnWidths\":[],\"tables\":[],\"charts\":[]}]}"
+    }
+  },
+  {
+    "name": "shared formulas",
+    "parsed": {
+      "date1904": false,
+      "sheets": [
+        {
+          "cells": [
+            [
+              "A1",
+              "n",
+              "1",
+              "1",
+              false
+            ],
+            [
+              "B1",
+              "n",
+              "10",
+              "10",
+              false
+            ],
+            [
+              "C1",
+              "n",
+              "10",
+              "10",
+              false
+            ],
+            [
+              "D1",
+              "n",
+              "0",
+              "0",
+              false
+            ],
+            [
+              "E1",
+              "n",
+              "0",
+              "0",
+              false
+            ],
+            [
+              "A2",
+              "n",
+              "2",
+              "2",
+              false
+            ],
+            [
+              "C2",
+              "n",
+              "20",
+              "20",
+              false
+            ],
+            [
+              "D2",
+              "n",
+              "0",
+              "0",
+              false
+            ],
+            [
+              "E2",
+              "n",
+              "0",
+              "0",
+              false
+            ],
+            [
+              "A3",
+              "n",
+              "3",
+              "3",
+              false
+            ],
+            [
+              "C3",
+              "n",
+              "30",
+              "30",
+              false
+            ],
+            [
+              "D3",
+              "n",
+              "0",
+              "0",
+              false
+            ],
+            [
+              "E3",
+              "n",
+              "0",
+              "0",
+              false
+            ],
+            [
+              "A4",
+              "n",
+              "4",
+              "4",
+              false
+            ],
+            [
+              "C4",
+              null,
+              "null",
+              "",
+              false
+            ]
+          ],
+          "merges": [],
+          "part": "xl/worksheets/sheet1.xml",
+          "size": null,
+          "widths": []
+        }
+      ]
+    },
+    "parts": [
+      [
+        "xl/workbook.xml",
+        "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+      ],
+      [
+        "xl/_rels/workbook.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+      ],
+      [
+        "xl/worksheets/sheet1.xml",
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><v>10</v></c><c r=\"C1\"><f t=\"shared\" ref=\"C1:C4\" si=\"0\">A1*$B$1</f><v>10</v></c><c r=\"D1\"><f t=\"shared\" ref=\"D1:E3\" si=\"1\">SUM(A$1:A1)+Sheet1!B1+'My Sheet'!$A1+LOG10(A1)&amp;\"A1\"</f><v>0</v></c><c r=\"E1\"><f t=\"shared\" si=\"1\"/><v>0</v></c></row>\n<row r=\"2\"><c r=\"A2\"><v>2</v></c><c r=\"C2\"><f t=\"shared\" si=\"0\"/><v>20</v></c><c r=\"D2\"><f t=\"shared\" si=\"1\"></f><v>0</v></c><c r=\"E2\"><f t=\"shared\" si=\"1\"/><v>0</v></c></row>\n<row r=\"3\"><c r=\"A3\"><v>3</v></c><c r=\"C3\"><f t=\"shared\" si=\"0\"/><v>30</v></c><c r=\"D3\"><f t=\"shared\" si=\"1\"/><v>0</v></c><c r=\"E3\"><f t=\"shared\" si=\"1\"/><v>0</v></c></row>\n<row r=\"4\"><c r=\"A4\"><v>4</v></c><c r=\"C4\"><f t=\"shared\" si=\"0\"/></c></row></sheetData></worksheet>"
+      ]
+    ],
+    "preview": {
+      "json": "{\"sheets\":[{\"name\":\"Sheet1\",\"index\":0,\"hidden\":false,\"cells\":[{\"address\":\"A1\",\"value\":1,\"formula\":null,\"style\":null},{\"address\":\"B1\",\"value\":10,\"formula\":null,\"style\":null},{\"address\":\"C1\",\"value\":10,\"formula\":\"A1*$B$1\",\"style\":null},{\"address\":\"D1\",\"value\":0,\"formula\":\"SUM(A$1:A1)+Sheet1!B1+'My Sheet'!$A1+LOG10(A1)&\\\"A1\\\"\",\"style\":null},{\"address\":\"E1\",\"value\":0,\"formula\":\"SUM(B$1:B1)+Sheet1!C1+'My Sheet'!$A1+LOG10(B1)&\\\"A1\\\"\",\"style\":null},{\"address\":\"A2\",\"value\":2,\"formula\":null,\"style\":null},{\"address\":\"C2\",\"value\":20,\"formula\":\"A2*$B$1\",\"style\":null},{\"address\":\"D2\",\"value\":0,\"formula\":\"SUM(A$1:A2)+Sheet1!B2+'My Sheet'!$A2+LOG10(A2)&\\\"A1\\\"\",\"style\":null},{\"address\":\"E2\",\"value\":0,\"formula\":\"SUM(B$1:B2)+Sheet1!C2+'My Sheet'!$A2+LOG10(B2)&\\\"A1\\\"\",\"style\":null},{\"address\":\"A3\",\"value\":3,\"formula\":null,\"style\":null},{\"address\":\"C3\",\"value\":30,\"formula\":\"A3*$B$1\",\"style\":null},{\"address\":\"D3\",\"value\":0,\"formula\":\"SUM(A$1:A3)+Sheet1!B3+'My Sheet'!$A3+LOG10(A3)&\\\"A1\\\"\",\"style\":null},{\"address\":\"E3\",\"value\":0,\"formula\":\"SUM(B$1:B3)+Sheet1!C3+'My Sheet'!$A3+LOG10(B3)&\\\"A1\\\"\",\"style\":null},{\"address\":\"A4\",\"value\":4,\"formula\":null,\"style\":null},{\"address\":\"C4\",\"value\":null,\"formula\":\"A4*$B$1\",\"style\":null}],\"merges\":[],\"columnWidths\":[],\"tables\":[],\"charts\":[]}]}"
+    }
+  },
+  {
+    "name": "shared formulas before their first cell",
+    "parsed": {
+      "date1904": false,
+      "sheets": [
+        {
+          "cells": [
+            [
+              "A1",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "C1",
+              "n",
+              "2",
+              "2",
+              false
+            ],
+            [
+              "B2",
+              null,
+              "null",
+              "",
+              false
+            ],
+            [
+              "D2",
+              "n",
+              "4",
+              "4",
+              false
+            ]
+          ],
+          "merges": [],
+          "part": "xl/worksheets/sheet1.xml",
+          "size": null,
+          "widths": []
+        }
+      ]
+    },
+    "parts": [
+      [
+        "xl/workbook.xml",
+        "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+      ],
+      [
+        "xl/_rels/workbook.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+      ],
+      [
+        "xl/worksheets/sheet1.xml",
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheetData><row r=\"2\"><c r=\"B2\"><f t=\"shared\" si=\"3\"/></c><c r=\"C2\"><f t=\"shared\" si=\"none\"/></c><c r=\"D2\"><f t=\"shared\" si=\"none\"/><v>4</v></c></row>\n<row r=\"1\"><c r=\"A1\"><f t=\"shared\" ref=\"A1:B2\" si=\"3\">IF(A1=\"say \"\"B2\"\"\",'Fünf Ü''s'!A1,SUM(Sheet1:Sheet3!A1)+[1]Data!A1+#REF!+_xlfn.XLOOKUP(A1,C:C,D:D))</f></c><c r=\"C1\"><f t=\"array\" ref=\"C1:C2\">A1:A2*2</f><v>2</v></c></row></sheetData></worksheet>"
+      ]
+    ],
+    "preview": {
+      "json": "{\"sheets\":[{\"name\":\"Sheet1\",\"index\":0,\"hidden\":false,\"cells\":[{\"address\":\"A1\",\"value\":null,\"formula\":\"IF(A1=\\\"say \\\"\\\"B2\\\"\\\"\\\",'Fünf Ü''s'!A1,SUM(Sheet1:Sheet3!A1)+[1]Data!A1+#REF!+_xlfn.XLOOKUP(A1,C:C,D:D))\",\"style\":null},{\"address\":\"C1\",\"value\":2,\"formula\":\"A1:A2*2\",\"style\":null},{\"address\":\"B2\",\"value\":null,\"formula\":\"IF(B2=\\\"say \\\"\\\"B2\\\"\\\"\\\",'Fünf Ü''s'!B2,SUM(Sheet1:Sheet3!B2)+[1]Data!B2+#REF!+_xlfn.XLOOKUP(B2,D:D,E:E))\",\"style\":null},{\"address\":\"D2\",\"value\":4,\"formula\":null,\"style\":null}],\"merges\":[],\"columnWidths\":[],\"tables\":[],\"charts\":[]}]}"
+    }
+  },
+  {
+    "name": "dates in words",
+    "parsed": {
+      "date1904": false,
+      "sheets": [
+        {
+          "cells": [
+            [
+              "A1",
+              "d",
+              "45306",
+              "2024-01-15T00:00:00.000Z",
+              true
+            ],
+            [
+              "B1",
+              "d",
+              "45296",
+              "2024-01-05T00:00:00.000Z",
+              true
+            ],
+            [
+              "C1",
+              "d",
+              "45306.4375",
+              "2024-01-15T10:30:00.000Z",
+              true
+            ],
+            [
+              "D1",
+              "d",
+              "45306.437501423614",
+              "2024-01-15T10:30:00.123Z",
+              true
+            ],
+            [
+              "E1",
+              "d",
+              "45306.39583912037",
+              "2024-01-15T09:30:00.500Z",
+              true
+            ],
+            [
+              "F1",
+              "d",
+              "45306.114583333336",
+              "2024-01-15T02:45:00.000Z",
+              true
+            ],
+            [
+              "G1",
+              "d",
+              "45306.4375",
+              "2024-01-15T10:30:00.000Z",
+              true
+            ],
+            [
+              "H1",
+              "d",
+              "45306.4375",
+              "2024-01-15T10:30:00.000Z",
+              true
+            ],
+            [
+              "I1",
+              "s",
+              "\"2024-02-30\"",
+              "2024-02-30",
+              false
+            ],
+            [
+              "J1",
+              "d",
+              "45351",
+              "2024-02-29T00:00:00.000Z",
+              true
+            ],
+            [
+              "K1",
+              "s",
+              "\"2023-02-29\"",
+              "2023-02-29",
+              false
+            ],
+            [
+              "L1",
+              "s",
+              "\"2024-13-01\"",
+              "2024-13-01",
+              false
+            ],
+            [
+              "M1",
+              "s",
+              "\"2024-01-15T10:30:00\"",
+              "2024-01-15T10:30:00",
+              false
+            ],
+            [
+              "N1",
+              "s",
+              "\"2024-01-15T24:00:00Z\"",
+              "2024-01-15T24:00:00Z",
+              false
+            ],
+            [
+              "O1",
+              "d",
+              "0",
+              "1899-12-30T00:00:00.000Z",
+              true
+            ],
+            [
+              "P1",
+              "d",
+              "-109511.95690967592",
+              "1600-02-29T01:02:03.004Z",
+              true
+            ],
+            [
+              "Q1",
+              "d",
+              "-693593",
+              "0001-01-01T00:00:00.000Z",
+              true
+            ],
+            [
+              "R1",
+              "d",
+              "-693959",
+              "0000-01-01T00:00:00.000Z",
+              true
+            ],
+            [
+              "S1",
+              "d",
+              "2958465.9999999884",
+              "9999-12-31T23:59:59.999Z",
+              true
+            ],
+            [
+              "T1",
+              "d",
+              "45306",
+              "2024-01-15T00:00:00.000Z",
+              true
+            ],
+            [
+              "U1",
+              "s",
+              "\"soon\"",
+              "soon",
+              false
+            ],
+            [
+              "V1",
+              "s",
+              "\"\"",
+              "",
+              false
+            ],
+            [
+              "W1",
+              "s",
+              "\"2024-01-15T10:30Z\"",
+              "2024-01-15T10:30Z",
+              false
+            ],
+            [
+              "X1",
+              "d",
+              "-685189",
+              "0024-01-05T00:00:00.000Z",
+              true
+            ],
+            [
+              "Y1",
+              "s",
+              "\"2024-01-15T10:30:00.Z\"",
+              "2024-01-15T10:30:00.Z",
+              false
+            ],
+            [
+              "Z1",
+              "s",
+              "\"2024-01-15T10:30:00+0100\"",
+              "2024-01-15T10:30:00+0100",
+              false
+            ]
+          ],
+          "merges": [],
+          "part": "xl/worksheets/sheet1.xml",
+          "size": null,
+          "widths": []
+        }
+      ]
+    },
+    "parts": [
+      [
+        "xl/workbook.xml",
+        "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+      ],
+      [
+        "xl/_rels/workbook.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+      ],
+      [
+        "xl/worksheets/sheet1.xml",
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheetData><row><c t=\"d\"><v>2024-01-15</v></c><c t=\"d\"><v>2024-1-5</v></c><c t=\"d\"><v>2024-01-15T10:30:00Z</v></c><c t=\"d\"><v>2024-01-15T10:30:00.1239Z</v></c><c t=\"d\"><v>2024-01-15T10:30:00.5+01:00</v></c><c t=\"d\"><v>2024-01-15T00:15:00-02:30</v></c><c t=\"d\"><v>2024-01-15t10:30:00z</v></c><c t=\"d\"><v>2024-01-15 10:30:00Z</v></c><c t=\"d\"><v>2024-02-30</v></c><c t=\"d\"><v>2024-02-29</v></c><c t=\"d\"><v>2023-02-29</v></c><c t=\"d\"><v>2024-13-01</v></c><c t=\"d\"><v>2024-01-15T10:30:00</v></c><c t=\"d\"><v>2024-01-15T24:00:00Z</v></c><c t=\"d\"><v>1899-12-30</v></c><c t=\"d\"><v>1600-02-29T01:02:03.004Z</v></c><c t=\"d\"><v>0001-01-01</v></c><c t=\"d\"><v>0000-01-01T00:00:00Z</v></c><c t=\"d\"><v>9999-12-31T23:59:59.999Z</v></c><c t=\"d\"><v> 2024-01-15 </v></c><c t=\"d\"><v>soon</v></c><c t=\"d\"><v></v></c><c t=\"d\"><v>2024-01-15T10:30Z</v></c><c t=\"d\"><v>24-1-5</v></c><c t=\"d\"><v>2024-01-15T10:30:00.Z</v></c><c t=\"d\"><v>2024-01-15T10:30:00+0100</v></c></row></sheetData></worksheet>"
+      ]
+    ],
+    "preview": {
+      "json": "{\"sheets\":[{\"name\":\"Sheet1\",\"index\":0,\"hidden\":false,\"cells\":[{\"address\":\"A1\",\"value\":\"2024-01-15T00:00:00.000Z\",\"formula\":null,\"style\":null},{\"address\":\"B1\",\"value\":\"2024-01-05T00:00:00.000Z\",\"formula\":null,\"style\":null},{\"address\":\"C1\",\"value\":\"2024-01-15T10:30:00.000Z\",\"formula\":null,\"style\":null},{\"address\":\"D1\",\"value\":\"2024-01-15T10:30:00.123Z\",\"formula\":null,\"style\":null},{\"address\":\"E1\",\"value\":\"2024-01-15T09:30:00.500Z\",\"formula\":null,\"style\":null},{\"address\":\"F1\",\"value\":\"2024-01-15T02:45:00.000Z\",\"formula\":null,\"style\":null},{\"address\":\"G1\",\"value\":\"2024-01-15T10:30:00.000Z\",\"formula\":null,\"style\":null},{\"address\":\"H1\",\"value\":\"2024-01-15T10:30:00.000Z\",\"formula\":null,\"style\":null},{\"address\":\"I1\",\"value\":\"2024-02-30\",\"formula\":null,\"style\":null},{\"address\":\"J1\",\"value\":\"2024-02-29T00:00:00.000Z\",\"formula\":null,\"style\":null},{\"address\":\"K1\",\"value\":\"2023-02-29\",\"formula\":null,\"style\":null},{\"address\":\"L1\",\"value\":\"2024-13-01\",\"formula\":null,\"style\":null},{\"address\":\"M1\",\"value\":\"2024-01-15T10:30:00\",\"formula\":null,\"style\":null},{\"address\":\"N1\",\"value\":\"2024-01-15T24:00:00Z\",\"formula\":null,\"style\":null},{\"address\":\"O1\",\"value\":\"1899-12-30T00:00:00.000Z\",\"formula\":null,\"style\":null},{\"address\":\"P1\",\"value\":\"1600-02-29T01:02:03.004Z\",\"formula\":null,\"style\":null},{\"address\":\"Q1\",\"value\":\"0001-01-01T00:00:00.000Z\",\"formula\":null,\"style\":null},{\"address\":\"R1\",\"value\":\"0000-01-01T00:00:00.000Z\",\"formula\":null,\"style\":null},{\"address\":\"S1\",\"value\":\"9999-12-31T23:59:59.999Z\",\"formula\":null,\"style\":null},{\"address\":\"T1\",\"value\":\"2024-01-15T00:00:00.000Z\",\"formula\":null,\"style\":null},{\"address\":\"U1\",\"value\":\"soon\",\"formula\":null,\"style\":null},{\"address\":\"V1\",\"value\":\"\",\"formula\":null,\"style\":null},{\"address\":\"W1\",\"value\":\"2024-01-15T10:30Z\",\"formula\":null,\"style\":null},{\"address\":\"X1\",\"value\":\"0024-01-05T00:00:00.000Z\",\"formula\":null,\"style\":null},{\"address\":\"Y1\",\"value\":\"2024-01-15T10:30:00.Z\",\"formula\":null,\"style\":null},{\"address\":\"Z1\",\"value\":\"2024-01-15T10:30:00+0100\",\"formula\":null,\"style\":null}],\"merges\":[],\"columnWidths\":[],\"tables\":[],\"charts\":[]}]}"
+    }
+  },
+  {
+    "name": "far dates",
+    "parsed": {
+      "date1904": false,
+      "sheets": [
+        {
+          "cells": [
+            [
+              "A1",
+              "d",
+              "0",
+              "1899-12-30T00:00:00.000Z",
+              true
+            ],
+            [
+              "B1",
+              "d",
+              "-1",
+              "1899-12-29T00:00:00.000Z",
+              true
+            ],
+            [
+              "C1",
+              "d",
+              "60",
+              "1900-02-28T00:00:00.000Z",
+              true
+            ],
+            [
+              "D1",
+              "d",
+              "1.9999999999",
+              "1900-01-01T00:00:00.000Z",
+              true
+            ],
+            [
+              "E1",
+              "d",
+              "2958466",
+              "+10000-01-01T00:00:00.000Z",
+              true
+            ],
+            [
+              "F1",
+              "d",
+              "-693960",
+              "-0001-12-31T00:00:00.000Z",
+              true
+            ],
+            [
+              "G1",
+              "d",
+              "100000000",
+              "100000000",
+              true
+            ],
+            [
+              "H1",
+              "d",
+              "-100000000",
+              "-100000000",
+              true
+            ],
+            [
+              "I1",
+              "d",
+              "1e+20",
+              "100000000000000000000",
+              true
+            ],
+            [
+              "J1",
+              "d",
+              "-1e+300",
+              "-1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+              true
+            ],
+            [
+              "K1",
+              "d",
+              "95051839.5",
+              "95051839.5",
+              true
+            ],
+            [
+              "L1",
+              "d",
+              "95052000.5",
+              "95052000.5",
+              true
+            ],
+            [
+              "M1",
+              "d",
+              "45000.123456789",
+              "2023-03-15T02:57:46.667Z",
+              true
+            ],
+            [
+              "N1",
+              "d",
+              "0.5",
+              "1899-12-30T12:00:00.000Z",
+              true
+            ]
+          ],
+          "merges": [],
+          "part": "xl/worksheets/sheet1.xml",
+          "size": null,
+          "widths": []
+        }
+      ]
+    },
+    "parts": [
+      [
+        "xl/workbook.xml",
+        "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+      ],
+      [
+        "xl/_rels/workbook.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+      ],
+      [
+        "xl/worksheets/sheet1.xml",
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheetData><row><c s=\"1\"><v>0</v></c><c s=\"1\"><v>-1</v></c><c s=\"1\"><v>60</v></c><c s=\"1\"><v>1.9999999999</v></c><c s=\"1\"><v>2958466</v></c><c s=\"1\"><v>-693960</v></c><c s=\"1\"><v>1e8</v></c><c s=\"1\"><v>-1e8</v></c><c s=\"1\"><v>1e20</v></c><c s=\"1\"><v>-1e300</v></c><c s=\"1\"><v>95051839.5</v></c><c s=\"1\"><v>95052000.5</v></c><c s=\"1\"><v>45000.123456789</v></c><c s=\"8\"><v>0.5</v></c></row></sheetData></worksheet>"
+      ],
+      [
+        "xl/styles.xml",
+        "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><numFmts count=\"6\"><numFmt numFmtId=\"164\" formatCode=\"yyyy\\-mm\\-dd\"/><numFmt numFmtId=\"165\" formatCode=\"&quot;day &quot;0\"/><numFmt numFmtId=\"166\" formatCode=\"[$-409]mmmm\\ d;@\"/><numFmt numFmtId=\"167\" formatCode=\"&quot;s&quot;General\"/><numFmt numFmtId=\"168\" formatCode=\"[h]:mm\"/><numFmt numFmtId=\"169\" formatCode=\"\"/><numFmt numFmtId=\"170\" formatCode=\"d &quot;of&quot; mmm\"/></numFmts>\n<fonts count=\"7\"><font><sz val=\"11\"/></font><font><b/><i val=\"1\"/><sz val=\"12.5\"/><color rgb=\"FF112233\"/></font><font/><font><b val=\"0\"/><i val=\"false\"/><sz val=\"0\"/><color theme=\"4\" tint=\"-0.25\"/></font><font><color indexed=\"10\"/></font><font><color theme=\"1\" tint=\"0.5\"/></font><font><sz val=\"11\"></sz><color auto=\"1\"></color></font></fonts>\n<fills count=\"6\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFFFFF00\"/><bgColor indexed=\"64\"/></patternFill></fill><fill><patternFill><bgColor rgb=\"ff00aa\"/></patternFill></fill><fill/><fill><gradientFill><stop position=\"0\"><color rgb=\"FF000000\"/></stop></gradientFill></fill></fills>\n<cellStyleXfs count=\"1\"><xf numFmtId=\"9\" fontId=\"1\"/></cellStyleXfs>\n<cellXfs count=\"16\"><xf fontId=\"0\" fillId=\"0\" numFmtId=\"0\"/><xf fontId=\"1\" fillId=\"2\" numFmtId=\"14\" applyFont=\"1\"><alignment horizontal=\"center\" wrapText=\"1\"/></xf><xf fontId=\"2\" fillId=\"3\" numFmtId=\"164\"/><xf fontId=\"3\" fillId=\"4\" numFmtId=\"165\"/><xf fontId=\"4\" fillId=\"5\" numFmtId=\"166\"/><xf fontId=\"5\" fillId=\"1\" numFmtId=\"167\"/><xf fontId=\"6\" fillId=\"99\" numFmtId=\"168\"><alignment/></xf><xf fontId=\"99\" numFmtId=\"169\"/><xf numFmtId=\"46\"/><xf numFmtId=\"27\"/><xf numFmtId=\"4\"/><xf/><xf numFmtId=\"99999999999999999999\" fontId=\"-1\"/><xf numFmtId=\"49\"/><xf numFmtId=\"170\"/><xf fontId=\"2\"><alignment horizontal=\"\"/></xf></cellXfs>\n<dxfs><dxf><font><b/></font><fill><patternFill><bgColor rgb=\"FF00FF00\"/></patternFill></fill></dxf></dxfs></styleSheet>"
+      ]
+    ],
+    "preview": {
+      "json": "{\"sheets\":[{\"name\":\"Sheet1\",\"index\":0,\"hidden\":false,\"cells\":[{\"address\":\"A1\",\"value\":\"1899-12-30T00:00:00.000Z\",\"formula\":null,\"style\":{\"bold\":true,\"italic\":true,\"fontSize\":12.5,\"horizontalAlign\":\"center\",\"fillColor\":\"#FFFF00\",\"textColor\":\"#112233\",\"numberFormat\":\"m/d/yy\"}},{\"address\":\"B1\",\"value\":\"1899-12-29T00:00:00.000Z\",\"formula\":null,\"style\":{\"bold\":true,\"italic\":true,\"fontSize\":12.5,\"horizontalAlign\":\"center\",\"fillColor\":\"#FFFF00\",\"textColor\":\"#112233\",\"numberFormat\":\"m/d/yy\"}},{\"address\":\"C1\",\"value\":\"1900-02-28T00:00:00.000Z\",\"formula\":null,\"style\":{\"bold\":true,\"italic\":true,\"fontSize\":12.5,\"horizontalAlign\":\"center\",\"fillColor\":\"#FFFF00\",\"textColor\":\"#112233\",\"numberFormat\":\"m/d/yy\"}},{\"address\":\"D1\",\"value\":\"1900-01-01T00:00:00.000Z\",\"formula\":null,\"style\":{\"bold\":true,\"italic\":true,\"fontSize\":12.5,\"horizontalAlign\":\"center\",\"fillColor\":\"#FFFF00\",\"textColor\":\"#112233\",\"numberFormat\":\"m/d/yy\"}},{\"address\":\"E1\",\"value\":\"+10000-01-01T00:00:00.000Z\",\"formula\":null,\"style\":{\"bold\":true,\"italic\":true,\"fontSize\":12.5,\"horizontalAlign\":\"center\",\"fillColor\":\"#FFFF00\",\"textColor\":\"#112233\",\"numberFormat\":\"m/d/yy\"}},{\"address\":\"F1\",\"value\":\"-0001-12-31T00:00:00.000Z\",\"formula\":null,\"style\":{\"bold\":true,\"italic\":true,\"fontSize\":12.5,\"horizontalAlign\":\"center\",\"fillColor\":\"#FFFF00\",\"textColor\":\"#112233\",\"numberFormat\":\"m/d/yy\"}},{\"address\":\"G1\",\"value\":\"100000000\",\"formula\":null,\"style\":{\"bold\":true,\"italic\":true,\"fontSize\":12.5,\"horizontalAlign\":\"center\",\"fillColor\":\"#FFFF00\",\"textColor\":\"#112233\",\"numberFormat\":\"m/d/yy\"}},{\"address\":\"H1\",\"value\":\"-100000000\",\"formula\":null,\"style\":{\"bold\":true,\"italic\":true,\"fontSize\":12.5,\"horizontalAlign\":\"center\",\"fillColor\":\"#FFFF00\",\"textColor\":\"#112233\",\"numberFormat\":\"m/d/yy\"}},{\"address\":\"I1\",\"value\":\"100000000000000000000\",\"formula\":null,\"style\":{\"bold\":true,\"italic\":true,\"fontSize\":12.5,\"horizontalAlign\":\"center\",\"fillColor\":\"#FFFF00\",\"textColor\":\"#112233\",\"numberFormat\":\"m/d/yy\"}},{\"address\":\"J1\",\"value\":\"-1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\",\"formula\":null,\"style\":{\"bold\":true,\"italic\":true,\"fontSize\":12.5,\"horizontalAlign\":\"center\",\"fillColor\":\"#FFFF00\",\"textColor\":\"#112233\",\"numberFormat\":\"m/d/yy\"}},{\"address\":\"K1\",\"value\":\"95051839.5\",\"formula\":null,\"style\":{\"bold\":true,\"italic\":true,\"fontSize\":12.5,\"horizontalAlign\":\"center\",\"fillColor\":\"#FFFF00\",\"textColor\":\"#112233\",\"numberFormat\":\"m/d/yy\"}},{\"address\":\"L1\",\"value\":\"95052000.5\",\"formula\":null,\"style\":{\"bold\":true,\"italic\":true,\"fontSize\":12.5,\"horizontalAlign\":\"center\",\"fillColor\":\"#FFFF00\",\"textColor\":\"#112233\",\"numberFormat\":\"m/d/yy\"}},{\"address\":\"M1\",\"value\":\"2023-03-15T02:57:46.667Z\",\"formula\":null,\"style\":{\"bold\":true,\"italic\":true,\"fontSize\":12.5,\"horizontalAlign\":\"center\",\"fillColor\":\"#FFFF00\",\"textColor\":\"#112233\",\"numberFormat\":\"m/d/yy\"}},{\"address\":\"N1\",\"value\":\"1899-12-30T12:00:00.000Z\",\"formula\":null,\"style\":{\"numberFormat\":\"[h]:mm:ss\"}}],\"merges\":[],\"columnWidths\":[],\"tables\":[],\"charts\":[]}]}"
+    }
+  },
+  {
+    "name": "rows and cells without a place",
+    "parsed": {
+      "date1904": false,
+      "sheets": [
+        {
+          "cells": [
+            [
+              "A1",
+              "n",
+              "1",
+              "1",
+              false
+            ],
+            [
+              "A2",
+              "n",
+              "6",
+              "6",
+              false
+            ],
+            [
+              "D2",
+              "n",
+              "7",
+              "7",
+              false
+            ],
+            [
+              "E2",
+              "n",
+              "8",
+              "8",
+              false
+            ],
+            [
+              "XFD2",
+              "n",
+              "9",
+              "9",
+              false
+            ],
+            [
+              "C9",
+              "n",
+              "14",
+              "14",
+              false
+            ],
+            [
+              "A1048576",
+              "n",
+              "4",
+              "4",
+              false
+            ]
+          ],
+          "merges": [],
+          "part": "xl/worksheets/sheet1.xml",
+          "size": null,
+          "widths": []
+        }
+      ]
+    },
+    "parts": [
+      [
+        "xl/workbook.xml",
+        "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+      ],
+      [
+        "xl/_rels/workbook.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+      ],
+      [
+        "xl/worksheets/sheet1.xml",
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row><row r=\"18446744073709551615\"><c><v>2</v></c><c s=\"0\"/></row><row><c><v>3</v></c></row><row r=\"1048576\"><c><v>4</v></c></row><row><c><v>5</v></c></row><row r=\"2\"><c><v>6</v></c><c r=\"$D$2\"><v>7</v></c><c><v>8</v></c><c r=\"XFD2\"><v>9</v></c><c><v>10</v></c><c r=\"nowhere\"><v>11</v></c><c r=\"B07\"><v>12</v></c></row><row r=\"0\"><c><v>13</v></c></row><row r=\"x\"><c r=\"C9\"><v>14</v></c></row></sheetData></worksheet>"
+      ]
+    ],
+    "preview": {
+      "json": "{\"sheets\":[{\"name\":\"Sheet1\",\"index\":0,\"hidden\":false,\"cells\":[{\"address\":\"A1\",\"value\":1,\"formula\":null,\"style\":null},{\"address\":\"A2\",\"value\":6,\"formula\":null,\"style\":null},{\"address\":\"D2\",\"value\":7,\"formula\":null,\"style\":null},{\"address\":\"E2\",\"value\":8,\"formula\":null,\"style\":null},{\"address\":\"XFD2\",\"value\":9,\"formula\":null,\"style\":null},{\"address\":\"C9\",\"value\":14,\"formula\":null,\"style\":null},{\"address\":\"A1048576\",\"value\":4,\"formula\":null,\"style\":null}],\"merges\":[],\"columnWidths\":[],\"tables\":[],\"charts\":[]}]}"
+    }
+  },
+  {
+    "name": "cells out of order and twice",
+    "parsed": {
+      "date1904": false,
+      "sheets": [
+        {
+          "cells": [
+            [
+              "B1",
+              "n",
+              "4",
+              "4",
+              false
+            ],
+            [
+              "A3",
+              "n",
+              "2",
+              "2",
+              false
+            ],
+            [
+              "B3",
+              "s",
+              "\"5\"",
+              "5",
+              false
+            ]
+          ],
+          "merges": [],
+          "part": "xl/worksheets/sheet1.xml",
+          "size": null,
+          "widths": []
+        }
+      ]
+    },
+    "parts": [
+      [
+        "xl/workbook.xml",
+        "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+      ],
+      [
+        "xl/_rels/workbook.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+      ],
+      [
+        "xl/worksheets/sheet1.xml",
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheetData><row r=\"3\"><c r=\"B3\"><v>1</v></c><c r=\"A3\"><v>2</v></c></row><row r=\"1\"><c r=\"B1\"><v>3</v></c><c r=\"B1\"><v>4</v></c><c r=\"B1\"/></row><row r=\"3\"><c r=\"B3\" t=\"str\"><v>5</v></c></row></sheetData></worksheet>"
+      ]
+    ],
+    "preview": {
+      "json": "{\"sheets\":[{\"name\":\"Sheet1\",\"index\":0,\"hidden\":false,\"cells\":[{\"address\":\"B1\",\"value\":4,\"formula\":null,\"style\":null},{\"address\":\"A3\",\"value\":2,\"formula\":null,\"style\":null},{\"address\":\"B3\",\"value\":\"5\",\"formula\":null,\"style\":null}],\"merges\":[],\"columnWidths\":[],\"tables\":[],\"charts\":[]}]}"
+    }
+  },
+  {
+    "name": "everything",
+    "parsed": {
+      "date1904": true,
+      "sheets": [
+        {
+          "cells": [
+            [
+              "A1",
+              "n",
+              "1",
+              "1",
+              false
+            ]
+          ],
+          "merges": [
+            "A2:B3",
+            "A10:B12",
+            "A1",
+            "A2:C2"
+          ],
+          "part": "xl/worksheets/sheet1.xml",
+          "size": "A1:B2",
+          "widths": [
+            [
+              0,
+              "14"
+            ],
+            [
+              1,
+              "8.7109375"
+            ],
+            [
+              2,
+              "8.7109375"
+            ],
+            [
+              3,
+              "8.7109375"
+            ],
+            [
+              5,
+              "0"
+            ],
+            [
+              6,
+              "-3"
+            ],
+            [
+              9,
+              "300"
+            ],
+            [
+              16383,
+              "2.5"
+            ]
+          ]
+        },
+        {
+          "cells": [],
+          "merges": [],
+          "part": "xl/worksheets/other.xml",
+          "size": "A1",
+          "widths": []
+        },
+        {
+          "cells": [
+            [
+              "A1",
+              "d",
+              "43844",
+              "2024-01-15T00:00:00.000Z",
+              true
+            ]
+          ],
+          "merges": [],
+          "part": "xl/worksheets/sheet5.xml",
+          "size": null,
+          "widths": []
+        }
+      ]
+    },
+    "parts": [
+      [
+        "xl/workbook.xml",
+        "<?xml version=\"1.0\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><workbookPr date1904=\"true\"/><sheets><sheet name=\"Revenue &amp; more\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"Hidden\" sheetId=\"2\" state=\"hidden\" r:id=\"rId2\"/><sheet name=\"Gone\" sheetId=\"3\" state=\"veryHidden\" r:id=\"rId3\"/><sheet name=\"Same\" sheetId=\"4\" r:id=\"rId1\"/><sheet name=\"By place\" sheetId=\"5\"/><sheet sheetId=\"6\" r:id=\"rId2\"/></sheets></workbook>"
+      ],
+      [
+        "xl/_rels/workbook.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"/xl/worksheets/../worksheets/other.xml\"/><Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/gone.xml\"/></Relationships>"
+      ],
+      [
+        "xl/worksheets/sheet1.xml",
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><dimension ref=\"B2:A1\"/><cols><col min=\"1\" max=\"2\" width=\"14\"/><col min=\"2\" max=\"4\" width=\"8.7109375\"/><col min=\"6\" max=\"6\" width=\"0\"/><col min=\"0\" max=\"3\" width=\"1\"/><col min=\"9\" max=\"8\" width=\"1\"/><col min=\"7\" max=\"7\" width=\"-3\"/><col min=\"8\" max=\"8\"/><col min=\"10\" max=\"10\" width=\"300\"/><col min=\"99999\" max=\"99999999999\" width=\"3\"/><col min=\"16384\" max=\"99999\" width=\"2.5\"></col></cols><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData><mergeCells><mergeCell ref=\"B3:A2\"/><mergeCell ref=\"A10:B12\"/><mergeCell ref=\"A1\"/><mergeCell ref=\"A2:Z99999999\"/><mergeCell ref=\"$A$1:B2\"/><mergeCell ref=\"A2:C2\"></mergeCell></mergeCells><drawing r:id=\"d1\"/><drawing r:id=\"d2\"/><drawing r:id=\"none\"/><tableParts><tablePart r:id=\"t2\"/><tablePart r:id=\"t1\"/><tablePart r:id=\"t3\"/><tablePart r:id=\"t4\"/><tablePart r:id=\"t5\"/></tableParts></worksheet>"
+      ],
+      [
+        "xl/worksheets/_rels/sheet1.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"t1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/table1.xml\"/><Relationship Id=\"t2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/table2.xml\"/><Relationship Id=\"t3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/bad.xml\"/><Relationship Id=\"t4\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/gone.xml\"/><Relationship Id=\"t5\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/./table2.xml\"/><Relationship Id=\"d1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing1.xml\"/><Relationship Id=\"d2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing1.xml\"/></Relationships>"
+      ],
+      [
+        "xl/tables/table1.xml",
+        "<table name=\"Zed\" displayName=\"Abc\" ref=\"A1:B2\"/>"
+      ],
+      [
+        "xl/tables/table2.xml",
+        "<table displayName=\"\" ref=\"D5:C1\"><autoFilter/></table>"
+      ],
+      [
+        "xl/tables/bad.xml",
+        "<table name=\"Bad\" ref=\"A1:B2:C3\"/>"
+      ],
+      [
+        "xl/drawings/drawing1.xml",
+        "<xdr:wsDr xmlns:xdr=\"x\" xmlns:c=\"c\" xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>9</xdr:colOff><xdr:row> 4 </xdr:row></xdr:from><xdr:to><xdr:col>5</xdr:col><xdr:row>x</xdr:row></xdr:to><xdr:graphicFrame><c:chart r:id=\"c2\"/></xdr:graphicFrame></xdr:twoCellAnchor><xdr:absoluteAnchor><c:chart r:id=\"c1\"/></xdr:absoluteAnchor><xdr:oneCellAnchor><xdr:from><xdr:col>18446744073709551616</xdr:col><xdr:row>18446744073709551615</xdr:row></xdr:from><xdr:pic/></xdr:oneCellAnchor><xdr:oneCellAnchor><c:chart r:id=\"c3\"/></xdr:oneCellAnchor><xdr:oneCellAnchor><c:chart r:id=\"c1\"/></xdr:oneCellAnchor></xdr:wsDr>"
+      ],
+      [
+        "xl/drawings/_rels/drawing1.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"c1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"../charts/chart1.xml\"/><Relationship Id=\"c2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"../charts/chart2.xml\"/><Relationship Id=\"c3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"../charts/gone.bin\"/></Relationships>"
+      ],
+      [
+        "xl/charts/chart1.xml",
+        "<c:chartSpace xmlns:c=\"c\" xmlns:a=\"a\"><c:date1904/><c:chart><c:title><c:tx><c:rich><a:p><a:r><a:t>ARR\n  Growth</a:t></a:r><a:r><a:t> &amp; more</a:t></a:r><a:r><a:t/></a:r></a:p></c:rich></c:tx></c:title><c:plotArea><c:layout/><c:line3DChart><c:ser><c:title><a:t>no</a:t></c:title></c:ser></c:line3DChart><c:barChart/></c:plotArea></c:chart></c:chartSpace>"
+      ],
+      [
+        "xl/charts/chart2.xml",
+        "<chartSpace><chart><plotArea><layout/><barChartChart/></plotArea><legend/></chart></chartSpace>"
+      ],
+      [
+        "xl/worksheets/other.xml",
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><dimension ref=\"A1\"/><sheetData/></worksheet>"
+      ],
+      [
+        "xl/worksheets/sheet5.xml",
+        "<x:worksheet xmlns:x=\"x\" xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><x:sheetData><x:row><x:c t=\"d\"><x:v>2024-01-15</x:v></x:c></x:row></x:sheetData></x:worksheet>"
+      ]
+    ],
+    "preview": {
+      "json": "{\"sheets\":[{\"name\":\"Revenue & more\",\"index\":0,\"hidden\":false,\"cells\":[{\"address\":\"A1\",\"value\":1,\"formula\":null,\"style\":null}],\"merges\":[\"A1\",\"A10:B12\",\"A2:B3\",\"A2:C2\"],\"columnWidths\":[{\"column\":0,\"widthChars\":13.29,\"widthPixels\":98.0},{\"column\":1,\"widthChars\":8.0,\"widthPixels\":61.0},{\"column\":2,\"widthChars\":8.0,\"widthPixels\":61.0},{\"column\":3,\"widthChars\":8.0,\"widthPixels\":61.0},{\"column\":5,\"widthChars\":0.0,\"widthPixels\":0.0},{\"column\":9,\"widthChars\":299.29,\"widthPixels\":2100.0},{\"column\":16383,\"widthChars\":1.71,\"widthPixels\":17.0}],\"tables\":[{\"name\":\"Abc\",\"ref\":\"A1:B2\",\"startRow\":0,\"startCol\":0,\"endRow\":1,\"endCol\":1},{\"name\":\"table2.xml\",\"ref\":\"D5:C1\",\"startRow\":0,\"startCol\":2,\"endRow\":4,\"endCol\":3}],\"charts\":[{\"id\":\"chart1\",\"title\":\"ARR Growth & more\",\"type\":\"line3D\"},{\"id\":\"chart2\",\"type\":\"bar\",\"anchor\":{\"fromRow\":4,\"fromCol\":0,\"toCol\":5}},{\"id\":\"xl/charts/gone.bin\"}]},{\"name\":\"Hidden\",\"index\":1,\"hidden\":true,\"cells\":[],\"merges\":[],\"columnWidths\":[],\"tables\":[],\"charts\":[]},{\"name\":\"By place\",\"index\":4,\"hidden\":false,\"cells\":[{\"address\":\"A1\",\"value\":\"2024-01-15T00:00:00.000Z\",\"formula\":null,\"style\":null}],\"merges\":[],\"columnWidths\":[],\"tables\":[],\"charts\":[]}]}"
+    }
+  },
+  {
+    "name": "a chart without an end",
+    "parsed": {
+      "date1904": true,
+      "sheets": [
+        {
+          "cells": [
+            [
+              "A1",
+              "n",
+              "1",
+              "1",
+              false
+            ]
+          ],
+          "merges": [
+            "A2:B3",
+            "A10:B12",
+            "A1",
+            "A2:C2"
+          ],
+          "part": "xl/worksheets/sheet1.xml",
+          "size": "A1:B2",
+          "widths": [
+            [
+              0,
+              "14"
+            ],
+            [
+              1,
+              "8.7109375"
+            ],
+            [
+              2,
+              "8.7109375"
+            ],
+            [
+              3,
+              "8.7109375"
+            ],
+            [
+              5,
+              "0"
+            ],
+            [
+              6,
+              "-3"
+            ],
+            [
+              9,
+              "300"
+            ],
+            [
+              16383,
+              "2.5"
+            ]
+          ]
+        },
+        {
+          "cells": [],
+          "merges": [],
+          "part": "xl/worksheets/other.xml",
+          "size": "A1",
+          "widths": []
+        },
+        {
+          "cells": [
+            [
+              "A1",
+              "d",
+              "43844",
+              "2024-01-15T00:00:00.000Z",
+              true
+            ]
+          ],
+          "merges": [],
+          "part": "xl/worksheets/sheet5.xml",
+          "size": null,
+          "widths": []
+        }
+      ]
+    },
+    "parts": [
+      [
+        "xl/workbook.xml",
+        "<?xml version=\"1.0\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><workbookPr date1904=\"true\"/><sheets><sheet name=\"Revenue &amp; more\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"Hidden\" sheetId=\"2\" state=\"hidden\" r:id=\"rId2\"/><sheet name=\"Gone\" sheetId=\"3\" state=\"veryHidden\" r:id=\"rId3\"/><sheet name=\"Same\" sheetId=\"4\" r:id=\"rId1\"/><sheet name=\"By place\" sheetId=\"5\"/><sheet sheetId=\"6\" r:id=\"rId2\"/></sheets></workbook>"
+      ],
+      [
+        "xl/_rels/workbook.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"/xl/worksheets/../worksheets/other.xml\"/><Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/gone.xml\"/></Relationships>"
+      ],
+      [
+        "xl/worksheets/sheet1.xml",
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><dimension ref=\"B2:A1\"/><cols><col min=\"1\" max=\"2\" width=\"14\"/><col min=\"2\" max=\"4\" width=\"8.7109375\"/><col min=\"6\" max=\"6\" width=\"0\"/><col min=\"0\" max=\"3\" width=\"1\"/><col min=\"9\" max=\"8\" width=\"1\"/><col min=\"7\" max=\"7\" width=\"-3\"/><col min=\"8\" max=\"8\"/><col min=\"10\" max=\"10\" width=\"300\"/><col min=\"99999\" max=\"99999999999\" width=\"3\"/><col min=\"16384\" max=\"99999\" width=\"2.5\"></col></cols><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData><mergeCells><mergeCell ref=\"B3:A2\"/><mergeCell ref=\"A10:B12\"/><mergeCell ref=\"A1\"/><mergeCell ref=\"A2:Z99999999\"/><mergeCell ref=\"$A$1:B2\"/><mergeCell ref=\"A2:C2\"></mergeCell></mergeCells><drawing r:id=\"d1\"/><drawing r:id=\"d2\"/><drawing r:id=\"none\"/><tableParts><tablePart r:id=\"t2\"/><tablePart r:id=\"t1\"/><tablePart r:id=\"t3\"/><tablePart r:id=\"t4\"/><tablePart r:id=\"t5\"/></tableParts></worksheet>"
+      ],
+      [
+        "xl/worksheets/_rels/sheet1.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"t1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/table1.xml\"/><Relationship Id=\"t2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/table2.xml\"/><Relationship Id=\"t3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/bad.xml\"/><Relationship Id=\"t4\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/gone.xml\"/><Relationship Id=\"t5\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/./table2.xml\"/><Relationship Id=\"d1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing1.xml\"/><Relationship Id=\"d2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing1.xml\"/></Relationships>"
+      ],
+      [
+        "xl/tables/table1.xml",
+        "<table name=\"Zed\" displayName=\"Abc\" ref=\"A1:B2\"/>"
+      ],
+      [
+        "xl/tables/table2.xml",
+        "<table displayName=\"\" ref=\"D5:C1\"><autoFilter/></table>"
+      ],
+      [
+        "xl/tables/bad.xml",
+        "<table name=\"Bad\" ref=\"A1:B2:C3\"/>"
+      ],
+      [
+        "xl/drawings/drawing1.xml",
+        "<xdr:wsDr xmlns:xdr=\"x\" xmlns:c=\"c\" xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>9</xdr:colOff><xdr:row> 4 </xdr:row></xdr:from><xdr:to><xdr:col>5</xdr:col><xdr:row>x</xdr:row></xdr:to><xdr:graphicFrame><c:chart r:id=\"c2\"/></xdr:graphicFrame></xdr:twoCellAnchor><xdr:absoluteAnchor><c:chart r:id=\"c1\"/></xdr:absoluteAnchor><xdr:oneCellAnchor><xdr:from><xdr:col>18446744073709551616</xdr:col><xdr:row>18446744073709551615</xdr:row></xdr:from><xdr:pic/></xdr:oneCellAnchor><xdr:oneCellAnchor><c:chart r:id=\"c3\"/></xdr:oneCellAnchor><xdr:oneCellAnchor><c:chart r:id=\"c1\"/></xdr:oneCellAnchor></xdr:wsDr>"
+      ],
+      [
+        "xl/drawings/_rels/drawing1.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"c1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"../charts/chart1.xml\"/><Relationship Id=\"c2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"../charts/chart2.xml\"/><Relationship Id=\"c3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"../charts/gone.bin\"/></Relationships>"
+      ],
+      [
+        "xl/charts/chart1.xml",
+        "<c:chartSpace xmlns:c=\"c\" xmlns:a=\"a\"><c:date1904/><c:chart><c:title><c:tx><c:rich><a:p><a:r><a:t>ARR\n  Growth</a:t></a:r><a:r><a:t> &amp; more</a:t></a:r><a:r><a:t/></a:r></a:p></c:rich></c:tx></c:title><c:plotArea><c:layout/><c:line3DChart><"
+      ],
+      [
+        "xl/charts/chart2.xml",
+        "<chartSpace><chart><plotArea><layout/><barChartChart/></plotArea><legend/></chart></chartSpace>"
+      ],
+      [
+        "xl/worksheets/other.xml",
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><dimension ref=\"A1\"/><sheetData/></worksheet>"
+      ],
+      [
+        "xl/worksheets/sheet5.xml",
+        "<x:worksheet xmlns:x=\"x\" xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><x:sheetData><x:row><x:c t=\"d\"><x:v>2024-01-15</x:v></x:c></x:row></x:sheetData></x:worksheet>"
+      ]
+    ],
+    "preview": {
+      "json": "{\"sheets\":[{\"name\":\"Revenue & more\",\"index\":0,\"hidden\":false,\"cells\":[{\"address\":\"A1\",\"value\":1,\"formula\":null,\"style\":null}],\"merges\":[\"A1\",\"A10:B12\",\"A2:B3\",\"A2:C2\"],\"columnWidths\":[{\"column\":0,\"widthChars\":13.29,\"widthPixels\":98.0},{\"column\":1,\"widthChars\":8.0,\"widthPixels\":61.0},{\"column\":2,\"widthChars\":8.0,\"widthPixels\":61.0},{\"column\":3,\"widthChars\":8.0,\"widthPixels\":61.0},{\"column\":5,\"widthChars\":0.0,\"widthPixels\":0.0},{\"column\":9,\"widthChars\":299.29,\"widthPixels\":2100.0},{\"column\":16383,\"widthChars\":1.71,\"widthPixels\":17.0}],\"tables\":[{\"name\":\"Abc\",\"ref\":\"A1:B2\",\"startRow\":0,\"startCol\":0,\"endRow\":1,\"endCol\":1},{\"name\":\"table2.xml\",\"ref\":\"D5:C1\",\"startRow\":0,\"startCol\":2,\"endRow\":4,\"endCol\":3}],\"charts\":[{\"id\":\"chart1\",\"title\":\"ARR Growth & more\",\"type\":\"line3D\"},{\"id\":\"chart2\",\"type\":\"bar\",\"anchor\":{\"fromRow\":4,\"fromCol\":0,\"toCol\":5}},{\"id\":\"xl/charts/gone.bin\"}]},{\"name\":\"Hidden\",\"index\":1,\"hidden\":true,\"cells\":[],\"merges\":[],\"columnWidths\":[],\"tables\":[],\"charts\":[]},{\"name\":\"By place\",\"index\":4,\"hidden\":false,\"cells\":[{\"address\":\"A1\",\"value\":\"2024-01-15T00:00:00.000Z\",\"formula\":null,\"style\":null}],\"merges\":[],\"columnWidths\":[],\"tables\":[],\"charts\":[]}]}"
+    }
+  },
+  {
+    "name": "no list of sheets",
+    "parsed": {
+      "error": "XLSX package is missing xl/workbook.xml."
+    },
+    "parts": [
+      [
+        "xl/_rels/workbook.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+      ],
+      [
+        "xl/worksheets/sheet1.xml",
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"></worksheet>"
+      ]
+    ],
+    "preview": {
+      "error": "XLSX package is missing xl/workbook.xml."
+    }
+  },
+  {
+    "name": "no relations",
+    "parsed": {
+      "date1904": false,
+      "sheets": [
+        {
+          "cells": [
+            [
+              "A1",
+              "n",
+              "1",
+              "1",
+              false
+            ]
+          ],
+          "merges": [],
+          "part": "xl/worksheets/sheet1.xml",
+          "size": null,
+          "widths": []
+        }
+      ]
+    },
+    "parts": [
+      [
+        "xl/workbook.xml",
+        "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+      ],
+      [
+        "xl/worksheets/sheet1.xml",
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheetData><row><c><v>1</v></c></row></sheetData></worksheet>"
+      ]
+    ],
+    "preview": {
+      "json": "{\"sheets\":[{\"name\":\"Sheet1\",\"index\":0,\"hidden\":false,\"cells\":[{\"address\":\"A1\",\"value\":1,\"formula\":null,\"style\":null}],\"merges\":[],\"columnWidths\":[],\"tables\":[],\"charts\":[]}]}"
+    }
+  },
+  {
+    "name": "no sheet",
+    "parsed": {
+      "error": "XLSX package does not contain any worksheets."
+    },
+    "parts": [
+      [
+        "xl/workbook.xml",
+        "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+      ],
+      [
+        "xl/_rels/workbook.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+      ]
+    ],
+    "preview": {
+      "error": "XLSX package does not contain any worksheets."
+    }
+  },
+  {
+    "name": "an empty list of sheets",
+    "parsed": {
+      "error": "XLSX package does not contain any worksheets."
+    },
+    "parts": [
+      [
+        "xl/workbook.xml",
+        "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets/></workbook>"
+      ]
+    ],
+    "preview": {
+      "error": "XLSX package does not contain any worksheets."
+    }
+  },
+  {
+    "name": "a damaged sheet",
+    "parsed": {
+      "error": "Worksheet XML parse error: ill-formed document: expected `</a>`, but `</b>` was found"
+    },
+    "parts": [
+      [
+        "xl/workbook.xml",
+        "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+      ],
+      [
+        "xl/_rels/workbook.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+      ],
+      [
+        "xl/worksheets/sheet1.xml",
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><a></b></worksheet>"
+      ]
+    ],
+    "preview": {
+      "error": "Worksheet XML parse error: ill-formed document: expected `</a>`, but `</b>` was found"
+    }
+  },
+  {
+    "name": "damaged styles",
+    "parsed": {
+      "error": "Styles XML parse error: ill-formed document: expected `</a>`, but `</b>` was found"
+    },
+    "parts": [
+      [
+        "xl/workbook.xml",
+        "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+      ],
+      [
+        "xl/_rels/workbook.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+      ],
+      [
+        "xl/worksheets/sheet1.xml",
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"></worksheet>"
+      ],
+      [
+        "xl/styles.xml",
+        "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><a></b></styleSheet>"
+      ]
+    ],
+    "preview": {
+      "error": "Styles XML parse error: ill-formed document: expected `</a>`, but `</b>` was found"
+    }
+  },
+  {
+    "name": "damaged strings",
+    "parsed": {
+      "error": "Shared strings XML parse error: ill-formed document: expected `</a>`, but `</b>` was found"
+    },
+    "parts": [
+      [
+        "xl/workbook.xml",
+        "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+      ],
+      [
+        "xl/_rels/workbook.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+      ],
+      [
+        "xl/worksheets/sheet1.xml",
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"></worksheet>"
+      ],
+      [
+        "xl/sharedStrings.xml",
+        "<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><a></b></sst>"
+      ]
+    ],
+    "preview": {
+      "error": "Shared strings XML parse error: ill-formed document: expected `</a>`, but `</b>` was found"
+    }
+  }
+]

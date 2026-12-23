@@ -1,0 +1,165 @@
+namespace office_previews
+
+/// Bytes that the JSON of one preview may have. Cells only name a text that they share, and here each has all of it.
+pub const MAX_PREVIEW_BYTES: u64 = 536870912
+
+/// Reads a workbook for a preview: with its merged cells, tables and charts in a fixed order, so that two versions of a file
+/// can be compared.
+pub fn preview_workbook(move bytes: Vec<u8>) -> Workbook fails { Error } {
+    let book = read_workbook(move bytes)?
+    for sheet in mut book.sheets {
+        let named: Vec<(str, CellRange)> = []
+        for range in sheet.merges { named.push((range_name(range), range)) }
+        named.sort_by { a, b => a.0.cmp(b.0) }
+        sheet.merges = named.map { item => item.1 }
+        sheet.tables.sort_by { a, b => a.name.cmp(b.name) }
+        sheet.charts.sort_by { a, b => a.id.cmp(b.id) }
+    }
+    book
+}
+
+/// A number as Rust writes it in JSON: whole ones without a point if they fit into 64 bits.
+fn push_number(mut out: std.bytes.Bytes, number: f64) {
+    if is_whole(number) && number >= -9223372036854775808.0 && number <= 9223372036854775807.0 {
+        // The largest number is one too many, and Rust takes the one below it.
+        out.push_i64(if number >= 9223372036854775807.0 { std.i64.MAX } else { number.to_i64() })
+        return
+    }
+    push_float(mut out, number)
+}
+
+fn push_float(mut out: std.bytes.Bytes, number: f64) {
+    let scratch: [u8; 32] = [0u8; 32]
+    let end: u64 = 0
+    std.json.put_f64(mut scratch, mut end, number)
+    out.push_bytes(scratch[0..end])
+}
+
+fn push_text_or_null(mut out: std.bytes.Bytes, text: Option<str>) {
+    match text { .Some(t) => std.json.push_str(mut out, t), .None => out.push_str("null") }
+}
+
+/// Adds the JSON of each item with commas between them, in brackets.
+fn push_list<T>(mut out: std.bytes.Bytes, items: [T], add: |mut std.bytes.Bytes, T| -> () fails E) fails E {
+    out.push_byte('[')
+    for i in 0..items.len {
+        if i > 0 { out.push_byte(',') }
+        add(mut out, items[i])?
+    }
+    out.push_byte(']')
+}
+
+/// Adds a cell as `{"address":"A1","value":1,"formula":null,"style":null}`.
+pub fn Workbook.push_cell(book: Workbook, mut out: std.bytes.Bytes, cell: Cell) {
+    out.push_str("{\"address\":\"")
+    let name = cell_name(cell.at)
+    out.push_str(name)
+    out.push_str("\",\"value\":")
+    match cell.value {
+        .Empty => out.push_str("null")
+        .Shared(at) => std.json.push_str(mut out, book.strings[at.to_u64()])
+        .Text(text) | .Failure(text) => std.json.push_str(mut out, text)
+        .Number(number) => push_number(mut out, number)
+        .Date(number) => {
+            let time = date_text(number, book.dates)
+            std.json.push_str(mut out, time)
+        }
+        .Flag(is_true) => out.push_str(if is_true { "true" } else { "false" })
+    }
+    out.push_str(",\"formula\":")
+    push_text_or_null(mut out, cell.formula)
+    out.push_str(",\"style\":")
+    match book.style_of(cell) { .Some(style) => push_style(mut out, style), .None => out.push_str("null") }
+    out.push_byte('}')
+}
+
+fn push_style(mut out: std.bytes.Bytes, style: protocol.SheetCellStyle) {
+    let from = out.len()
+    out.push_byte('{')
+    if style.bold is .Some(is_on) { out.push_str(if is_on { "\"bold\":true," } else { "\"bold\":false," }) }
+    if style.italic is .Some(is_on) { out.push_str(if is_on { "\"italic\":true," } else { "\"italic\":false," }) }
+    if style.font_size is .Some(size) {
+        out.push_str("\"fontSize\":")
+        push_float(mut out, size)
+        out.push_byte(',')
+    }
+    push_field(mut out, "horizontalAlign", style.horizontal_align)
+    push_field(mut out, "fillColor", style.fill_color)
+    push_field(mut out, "textColor", style.text_color)
+    push_field(mut out, "numberFormat", style.number_format)
+    if out.len() > from + 1 { out.truncate(out.len() - 1) }
+    out.push_byte('}')
+}
+
+fn push_field(mut out: std.bytes.Bytes, name: str, text: Option<str>) {
+    let .Some(value) = text else { return }
+    out.push_byte('"')
+    out.push_str(name)
+    out.push_str("\":")
+    std.json.push_str(mut out, value)
+    out.push_byte(',')
+}
+
+/// The workbook as the app gets it. Fails if a small file would give a huge answer, as one long text in a million cells does.
+pub fn Workbook.to_json(book: Workbook) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"sheets\":[")
+    for i in 0..book.sheets.len() {
+        if i > 0 { out.push_byte(',') }
+        book.push_sheet(mut out, book.sheets[i])?
+    }
+    out.push_str("]}")
+    finished(move out)?
+}
+
+fn finished(move out: std.bytes.Bytes) -> str fails { Error } {
+    out.into_str() catch { std.Malformed { .. } => fail error("The preview is not valid text.") }
+}
+
+fn check_size(out: std.bytes.Bytes) fails { Error } {
+    if out.len() > MAX_PREVIEW_BYTES { fail error("The preview exceeds the $MAX_PREVIEW_BYTES-byte limit.") }
+}
+
+fn Workbook.push_sheet(book: Workbook, mut out: std.bytes.Bytes, sheet: Sheet) fails { Error } {
+    out.push_str("{\"name\":")
+    std.json.push_str(mut out, sheet.name)
+    out.push_str(",\"index\":")
+    out.push_u64(sheet.index)
+    out.push_str(if sheet.is_hidden { ",\"hidden\":true,\"cells\":" } else { ",\"hidden\":false,\"cells\":" })
+    push_list(mut out, sheet.cells) { mut out, cell =>
+        check_size(out)?
+        book.push_cell(mut out, cell)
+    }?
+    out.push_str(",\"merges\":")
+    push_list(mut out, sheet.merges) { mut out, range =>
+        out.push_byte('"')
+        let name = range_name(range)
+        out.push_str(name)
+        out.push_byte('"')
+    }
+    out.push_str(",\"columnWidths\":")
+    push_list(mut out, sheet.shown_widths()) { mut out, column =>
+        let shown = shown_width(column.width)
+        out.push_str("{\"column\":")
+        out.push_u64(column.col)
+        out.push_str(",\"widthChars\":")
+        push_float(mut out, shown.chars)
+        out.push_str(",\"widthPixels\":")
+        push_float(mut out, shown.pixels)
+        out.push_byte('}')
+    }
+    out.push_str(",\"tables\":")
+    push_list(mut out, sheet.tables) { mut out, table =>
+        let text = wire.encode(table)
+        out.push_str(text)
+    }
+    out.push_str(",\"charts\":")
+    push_list(mut out, sheet.charts) { mut out, chart =>
+        let text = wire.encode(chart)
+        out.push_str(text)
+    }
+    out.push_byte('}')
+}
+
+/// The widths that a preview shows. A file can have some below zero.
+fn Sheet.shown_widths(sheet: Sheet) -> Vec<ColumnWidth> { sheet.widths.filter { column => column.width >= 0.0 } }

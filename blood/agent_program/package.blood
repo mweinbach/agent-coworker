@@ -4,14 +4,17 @@
 Package {
     name: "agent_program"
     src: "src"
-    caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "config_core" }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "inference", caps: [.Clock, .Random] }
         Dep { name: "loose" }
+        Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "protocol" }
         Dep { name: "wire" }
     ]
-    test_caps: [.Env]
+    test_caps: [.Env, .Tty]
+    ffi: Ffi {}
 }

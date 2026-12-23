@@ -1,0 +1,237 @@
+/// A small HTTP server for a program on this computer. The program that we start for a turn reaches our tools and
+/// its provider through one.
+namespace model_http
+
+/// Listens on 127.0.0.1, on a port that was free. Its socket makes it linear. It isn't declared so, because tasks
+/// can't share a type that is.
+pub struct Loopback {
+    priv listener: std.os.Fd,
+    pub port: u16,
+}
+
+/// Someone who connected. A connection is for one request.
+pub struct Caller {
+    priv fd: std.os.Fd,
+    /// Read, but not used yet.
+    priv got: std.bytes.Bytes,
+    priv body: AskedBody,
+}
+
+@derive(Copy)
+priv struct AskedBody { sized: u64 = 0, chunked: bool = false, expects: bool = false }
+
+/// The head of a request.
+pub struct Asked {
+    pub method: http.Method,
+    /// Starts with a slash.
+    pub path: str,
+    /// What comes after the question mark.
+    pub query: Option<str>,
+    /// The names are in lower case, in order. One can be there more than once.
+    pub headers: Vec<(str, str)>,
+}
+
+/// How long a request may take to arrive, and how long the caller may leave an answer unread.
+priv const HEAD_NS: u64 = 30_000_000_000
+priv const BODY_NS: u64 = 300_000_000_000
+priv const WRITE_NS: u64 = 300_000_000_000
+
+/// Errors of the caller's: what to tell it.
+pub struct BadRequest { pub status: u16, pub why: str }
+
+pub fn Loopback.open() -> Loopback needs { std.sys.Net } fails { inference.CallError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { e => fail cannot_listen(e) }
+    let ready = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        std.sys.Net.local_port(listener)?
+    }
+    match ready {
+        .Ok(port) => Loopback { listener, port }
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail cannot_listen(e)
+        }
+    }
+}
+
+priv fn cannot_listen(e: std.sys.IoError) -> inference.CallError { refused("Cannot open a port on this computer: ${std.text.show(e)}") }
+
+pub fn Loopback.close(move l: Loopback) needs { std.sys.Net } {
+    let Loopback { listener, .. } = move l
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// The next one to connect. Waits until the scope is cancelled, and then returns None. Handle each in a `fork`.
+pub fn Loopback.next(l: Loopback) -> Option<Caller> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        match (try std.sys.Net.accept_nonblocking(l.listener)) {
+            .Ok(fd) => return .Some(Caller { fd, got: std.bytes.Bytes.new(), body: AskedBody {} })
+            // Another error is about the one who connected, who is gone already, or we have too many open files. That
+            // passes, so we wait a little and go on.
+            .Err(e) => if !can_wait(e) { std.sys.Clock.sleep(std.time.millis(50)) }
+        }
+        if (try wait_for(l.listener.borrow(), READABLE, .None)) is .Err(_) { return .None }
+    }
+}
+
+/// Handles each caller with `each`, many at once, until the scope is cancelled.
+pub fn Loopback.serve(l: Loopback, each: |mut Caller| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    // A task can't be given a connection directly, so each takes one from here.
+    let waiting: std.sync.Channel<Caller> = std.sync.Channel.unbounded()
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            let .Some(c) = l.next() else { break }
+            match waiting.try_send(move c) {
+                .Ok(_) => {}
+                // It has no limit and nobody closes it.
+                .Err(.Full { item } | .Closed { item }) => item.close()
+            }
+            tasks.push(fork {
+                if waiting.try_recv() is .Ok(c) {
+                    each(mut c)
+                    c.close()
+                }
+            })
+        }
+        tasks.drain_with { move t => t.join_ok() }
+    }
+    std.sync.Channel.close_drain(move waiting) { move c => c.close() }
+}
+
+pub fn Caller.close(move c: Caller) needs { std.sys.Net } {
+    let Caller { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Reads the head of the request. None if the caller left without a word.
+pub fn Caller.head(mut c: Caller) -> Option<Asked> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { BadRequest } {
+    let until = std.sys.Clock.now() + HEAD_NS
+    let scanned: u64 = 0
+    let end = loop {
+        if (try http.scan_head(c.got, mut scanned)) is .Ok(n) { break n }
+        if c.got.len() > http.MAX_HEAD { fail BadRequest { status: 431, why: "The head of the request is too long." } }
+        if !c.more(until) { return .None }
+    }
+    let h = http.parse_head(c.got, end) catch { http.Rejected { status, .. } => fail BadRequest { status, why: "The request isn't valid HTTP." } }
+    let target = std.text.from_utf8_lossy(c.got.view_span(h.target))
+    let headers: Vec<(str, str)> = []
+    let lines = std.text.from_utf8_lossy(c.got.view_span(h.headers))
+    for line in lines.split("\r\n") {
+        let colon = line.find(":") ?? { continue }
+        headers.push((std.text.ascii_lower_str(line[0..colon].clone()), line[colon + 1..].trim().clone()))
+    }
+    c.body = AskedBody { sized: h.content_length, chunked: h.chunked, expects: h.expect_continue }
+    c.drop_first(end)
+    let mark = target.find("?") ?? target.len()
+    if !target.starts_with("/") { fail BadRequest { status: 400, why: "The request isn't valid HTTP." } }
+    let query: Option<str> = if mark < target.len() { .Some(target[mark + 1..].clone()) } else { .None }
+    .Some(Asked { method: h.method, path: target[0..mark].clone(), query, headers })
+}
+
+priv fn Caller.drop_first(mut c: Caller, n: u64) {
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(c.got.view_of()[n..])
+    c.got = rest
+}
+
+/// Reads on. False if the caller left or took too long.
+priv fn Caller.more(mut c: Caller, until: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    (try socket_read(c.fd, mut c.got, .Some(until))) is .Ok(true)
+}
+
+/// The first header with this name, which is in lower case.
+pub fn Asked.header(a: Asked, name: str) -> Option<str> {
+    for (n, value) in a.headers { if n == name { return .Some(value.clone()) } }
+    .None
+}
+
+/// The token of `Authorization: Bearer …`.
+pub fn Asked.bearer(a: Asked) -> Option<str> {
+    let .Some(value) = a.header("authorization") else { return .None }
+    let space = value.find(" ") ?? { return .None }
+    if std.text.eq_ignore_ascii_case(value[0..space], "bearer") { .Some(value[space + 1..].trim().clone()) } else { .None }
+}
+
+/// Reads the body, after [[Caller.head]].
+pub fn Caller.body(mut c: Caller, most: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { BadRequest } {
+    let too_long = BadRequest { status: 413, why: "The request is too long." }
+    let cut = BadRequest { status: 400, why: "The request ended too early." }
+    if c.body.sized > most { fail too_long }
+    let until = std.sys.Clock.now() + BODY_NS
+    if c.body.expects && c.got.is_empty() { socket_write(c.fd, bytes_of("HTTP/1.1 100 Continue\r\n\r\n"), until) catch { _ => fail cut } }
+    if !c.body.chunked {
+        while c.got.len() < c.body.sized { if !c.more(until) { fail cut } }
+        let out: Vec<u8> = []
+        out.push_bytes(c.got.view_of()[0..c.body.sized])
+        c.drop_first(c.body.sized)
+        return out
+    }
+    let decoder = http.ChunkedDecoder.new()
+    let out = std.bytes.Bytes.new()
+    loop {
+        let used = decoder.feed_bounded(c.got, mut out, most) catch {
+            http.BodyTooLarge { .. } => fail too_long
+            http.BadReply { .. } => fail BadRequest { status: 400, why: "The request isn't valid HTTP." }
+        }
+        c.drop_first(used)
+        if decoder.is_done() { return std.bytes.Bytes.into_vec(move out) }
+        if !c.more(until) { fail cut }
+    }
+}
+
+priv fn bytes_of(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+/// Answers with all of `body`. Whether the caller still listens doesn't matter.
+pub fn Caller.answer(c: Caller, status: u16, headers: [(str, str)], body: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = head_of(status, headers)
+    if status != 204 { out.push_str("Content-Length: ${body.len()}\r\n") }
+    out.push_str("\r\n")
+    out.push_bytes(body)
+    socket_write(c.fd, out, std.sys.Clock.now() + WRITE_NS) ?? ()
+}
+
+/// Begins an answer whose parts come with [[Caller.send]]. One that doesn't get to [[Caller.finish]] looks cut off to the caller. False if it is gone.
+pub fn Caller.begin(c: Caller, status: u16, headers: [(str, str)]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = head_of(status, headers)
+    out.push_str("Transfer-Encoding: chunked\r\n\r\n")
+    c.wrote(out)
+}
+
+/// False if the caller is gone.
+pub fn Caller.send(c: Caller, piece: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    if piece.len() > 0 { http.encode_chunk(mut out, piece) }
+    c.wrote(out)
+}
+
+pub fn Caller.finish(c: Caller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    http.encode_final_chunk(mut out)
+    let _ = c.wrote(out)
+}
+
+priv fn Caller.wrote(c: Caller, out: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    (try socket_write(c.fd, out, std.sys.Clock.now() + WRITE_NS)) is .Ok(_)
+}
+
+/// Waits until the caller hangs up, or the scope is cancelled. Race it against the work for the answer, after
+/// [[Caller.body]].
+pub fn Caller.gone(c: Caller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let more = std.bytes.Bytes.new()
+    while (try socket_read(c.fd, mut more, .None)) is .Ok(true) { more.clear() }
+}
+
+/// Headers that aren't valid are left out, and so are the ones about the connection.
+priv fn head_of(status: u16, headers: [(str, str)]) -> std.bytes.Bytes {
+    let out = bytes_of("HTTP/1.1 ${status} ${http.reason(status)}\r\n")
+    for (name, value) in headers {
+        if http.is_valid_header(name, value) && !config_core.one_of(std.text.ascii_lower_str(name), OURS) { out.push_str("${name}: ${value}\r\n") }
+    }
+    out.push_str("Connection: close\r\n")
+    out
+}

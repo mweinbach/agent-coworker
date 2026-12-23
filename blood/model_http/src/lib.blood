@@ -1,6 +1,7 @@
 /// `model_http`: the way to a model provider and back. [[EventStream.open]] posts a request and
 /// [[EventStream.next]] gives the events of the answer. [[Reply]] and [[fetch]] are for answers of any other
-/// kind. [[KeptConnections]] keeps the connection for the next request.
+/// kind. [[KeptConnections]] keeps the connection for the next request. [[Loopback]] is a small server for programs
+/// on this computer that we start.
 ///
 /// Different from Rust on purpose:
 /// - Proxies come in as a value, from [[ProxySettings.from_env]]. One that is itself reached over TLS or

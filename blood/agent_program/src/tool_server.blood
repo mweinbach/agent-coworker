@@ -1,0 +1,213 @@
+/// Offers Cowork's tools to the program, as an MCP server on this computer. It takes MCP's "Streamable HTTP", and
+/// answers each request with one JSON message.
+namespace agent_program
+
+/// What the server is called. The programs put it in front of the names of the tools.
+pub const SERVER_NAME: str = "cowork"
+
+/// Its socket makes it linear. It isn't declared so, because tasks can't share a type that is.
+pub struct ToolServer {
+    priv server: model_http.Loopback,
+    priv tools: Vec<inference.ToolDefinition>,
+    priv token: str,
+    priv session: str,
+    /// Cowork's version.
+    priv version: str,
+}
+
+priv const MOST_REQUEST_BYTES: u64 = 16 * 1024 * 1024
+
+/// The first is what we answer to a client that wants one we don't know.
+priv const MCP_VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+
+/// The tools that the program gets from us: those the turn may use, except the ones that the programs have
+/// themselves. `webFetch` is not one of those, because ours can't be tricked into reaching the local network.
+/// `allowed` limits them to some names.
+pub fn tools_to_offer(tools: Vec<inference.ToolDefinition>, allowed: Option<Vec<str>>) -> Vec<inference.ToolDefinition> {
+    let out: Vec<inference.ToolDefinition> = []
+    let seen: Set<str> = Set.new()
+    for tool in tools {
+        let name = tool.name.trim().clone()
+        if name == "" || config_core.one_of(std.text.ascii_lower_str(name), THEIRS) { continue }
+        if allowed is .Some(names) { if !has_name(names, name) { continue } }
+        if !seen.insert(name.clone()) { continue }
+        out.push(inference.ToolDefinition { name, description: tool.description.clone(), parameters: tool.parameters.clone() })
+    }
+    out
+}
+
+priv const THEIRS: [str; 8] = ["bash", "read", "write", "edit", "glob", "grep", "websearch", "web_search"]
+
+/// Whether `names` has `name`, in upper or lower case.
+pub fn has_name(names: Vec<str>, name: str) -> bool {
+    for n in names { if std.text.eq_ignore_ascii_case(n.trim(), name) { return true } }
+    false
+}
+
+/// What the system prompt says about these tools, or None without any.
+pub fn tool_note(tools: Vec<inference.ToolDefinition>) -> Option<str> {
+    if tools.is_empty() { return .None }
+    let names: Vec<str> = []
+    for t in tools { names.push("`mcp__${SERVER_NAME}__${t.name}` (`${t.name}`)") }
+    .Some("""
+    ## Cowork Harness MCP Tools
+
+    Cowork exposes its harness tools for this turn via the `${SERVER_NAME}` MCP server: ${std.text.join(names, ", ")}.
+    Use these `${SERVER_NAME}` MCP tools whenever instructions refer to Cowork harness tools (for example, call `mcp__${SERVER_NAME}__taskUpdate` for `taskUpdate` and `mcp__${SERVER_NAME}__reviewTask` for `reviewTask`).
+    """)
+}
+
+/// The tool of ours that the program means by `raw`, such as `mcp__cowork__todoWrite`. A bare name is never ours, because then
+/// a tool of the program's could pass for one. `loosely` also takes the other ways in which programs put the
+/// server's name in front.
+pub fn our_tool(tools: Vec<inference.ToolDefinition>, raw: str, loosely: bool) -> Option<str> {
+    let text = raw.trim()
+    let fronts: Vec<str> = if loosely { ["mcp__cowork__", "cowork/", "cowork:", "cowork__"] } else { ["mcp__cowork__"] }
+    for front in fronts {
+        if text.len() <= front.len() || !text.is_char_boundary(front.len()) || !std.text.eq_ignore_ascii_case(text[0..front.len()], front) { continue }
+        for t in tools { if t.name == text[front.len()..] { return .Some(t.name.clone()) } }
+        return .None
+    }
+    .None
+}
+
+/// Offers `tools`, which come from [[tools_to_offer]]. Run [[ToolServer.serve]] in a `fork` for as long as the program runs.
+pub fn ToolServer.open(tools: Vec<inference.ToolDefinition>, version: str) -> ToolServer needs { std.sys.Net, std.sys.Random } fails { inference.CallError } {
+    let token = new_secret()?
+    let session = new_secret()?
+    ToolServer { server: model_http.Loopback.open()?, tools: tools.clone(), token, session: session[0..32].clone(), version: version.clone() }
+}
+
+pub fn ToolServer.close(move s: ToolServer) needs { std.sys.Net } {
+    let ToolServer { server, .. } = move s
+    server.close()
+}
+
+priv fn ToolServer.url(s: ToolServer) -> std.json.Value { loose.text("http://127.0.0.1:${s.server.port}/mcp") }
+
+/// The settings for Claude Code's `--mcp-config`. They hold the token, so they belong in a private file and not
+/// in the arguments, which everyone on the computer can see.
+pub fn ToolServer.claude_config(s: ToolServer) -> str {
+    let headers = loose.object([("Authorization", loose.text("Bearer ${s.token}"))])
+    let server = loose.object([("type", loose.text("http")), ("url", s.url()), ("headers", headers)])
+    loose.object([("mcpServers", loose.object([(SERVER_NAME, server)]))]).encode()
+}
+
+/// The `mcpServers` of a session in the Agent Client Protocol.
+pub fn ToolServer.acp_servers(s: ToolServer) -> std.json.Value {
+    let header = loose.object([("name", loose.text("Authorization")), ("value", loose.text("Bearer ${s.token}"))])
+    loose.list([loose.object([("type", loose.text("http")), ("name", loose.text(SERVER_NAME)), ("url", s.url()), ("headers", loose.list([header]))])])
+}
+
+/// Answers the program until the scope is cancelled. Tools that may change files take turns with the decisions in
+/// `changes`.
+pub fn ToolServer.serve(s: ToolServer, changes: FileChanges) needs { HostTools, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    s.server.serve() { mut c => s.handle(mut c, changes) }
+}
+
+priv fn ToolServer.handle(s: ToolServer, mut c: model_http.Caller, changes: FileChanges) needs { HostTools, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        let .Some(asked) = c.head()? else { return }
+        s.admit(asked)?
+        let session = [("Mcp-Session-Id", s.session.clone())]
+        match asked.method {
+            .Post => {}
+            .Delete => {
+                c.answer(204, session, [])
+                return
+            }
+            _ => {
+                c.answer(405, [("Allow", "POST, DELETE")], [])
+                return
+            }
+        }
+        let message = std.text.from_utf8_lossy(c.body(MOST_REQUEST_BYTES)?)
+        race {
+            // The program no longer wants the answer, so the tool should stop too.
+            c.gone()
+            {
+                let (status, answer) = s.answer_to(message, changes)
+                if answer is .Some(v) {
+                    c.answer(status, [("Content-Type", "application/json"), ("Mcp-Session-Id", s.session.clone())], std.bytes.of_str(v.encode()))
+                } else { c.answer(status, session, []) }
+            }
+        }
+    } catch { model_http.BadRequest { status, why } => c.answer(status, [], why) }
+}
+
+/// Lets only the program in. A web page could make a browser on this computer send requests here. It can't know the
+/// token, and `Origin` or the host would give it away.
+priv fn ToolServer.admit(s: ToolServer, asked: model_http.Asked) fails { model_http.BadRequest } {
+    let host = std.text.ascii_lower_str(asked.header("host") ?? "")
+    if asked.header("origin") is .Some(_) || (host != "127.0.0.1:${s.server.port}" && host != "localhost:${s.server.port}") {
+        fail model_http.BadRequest { status: 403, why: "Forbidden MCP bridge request" }
+    }
+    if !is_secret(asked.bearer(), s.token) { fail model_http.BadRequest { status: 401, why: "Unauthorized MCP bridge request" } }
+    if asked.path != "/mcp" { fail model_http.BadRequest { status: 404, why: "Not found" } }
+}
+
+/// The status and the message to answer with. A notice gets no message.
+priv fn ToolServer.answer_to(s: ToolServer, message: str, changes: FileChanges) -> (u16, Option<std.json.Value>) needs { HostTools, std.tasks.Tasks } {
+    let v = std.json.Value.parse(message) catch { std.json.Bad { .. } => return (400, .Some(refusal(.Null, -32700, "Parse error"))) }
+    if !v.is_object() { return (400, .Some(refusal(.Null, -32600, "Invalid JSON-RPC request object"))) }
+    let id = loose.member(v, "id")
+    let .Some(method) = loose.string_at(v, "method") else { return (400, .Some(refusal(id ?? .Null, -32600, "Missing JSON-RPC method"))) }
+    let .Some(number) = id else { return (202, .None) }
+    let result = s.result_of(method, loose.value_at(v, "params") ?? loose.object([]), changes) catch {
+        Refusal { code, why } => return (200, .Some(refusal(number, code, why)))
+    }
+    (200, .Some(loose.object([("jsonrpc", loose.text("2.0")), ("id", number), ("result", result)])))
+}
+
+priv struct Refusal { code: i64, why: str }
+
+priv fn refusal(id: std.json.Value, code: i64, why: str) -> std.json.Value {
+    loose.object([("jsonrpc", loose.text("2.0")), ("id", id.clone()), ("error", loose.object([("code", std.json.Value.from_i64(code)), ("message", loose.text(why))]))])
+}
+
+priv fn ToolServer.result_of(s: ToolServer, method: str, params: std.json.Value, changes: FileChanges) -> std.json.Value needs { HostTools, std.tasks.Tasks } fails { Refusal } {
+    match method {
+        "initialize" => {
+            let asks = (loose.string_at(params, "protocolVersion") ?? "").trim().clone()
+            let version = if config_core.one_of(asks, MCP_VERSIONS) { asks } else { MCP_VERSIONS[0].clone() }
+            let info = loose.object([("name", loose.text(SERVER_NAME)), ("version", loose.text(s.version))])
+            let can = loose.object([("tools", loose.object([("listChanged", loose.flag(false))]))])
+            loose.object([("protocolVersion", loose.text(version)), ("capabilities", can), ("serverInfo", info)])
+        }
+        "ping" => loose.object([])
+        "tools/list" => loose.object([("tools", loose.list([listed(t) for t in s.tools]))])
+        "resources/list" => loose.object([("resources", loose.list([]))])
+        "prompts/list" => loose.object([("prompts", loose.list([]))])
+        "tools/call" => s.call(params, changes)?
+        _ => fail Refusal { code: -32601, why: "Method not found: ${method}" }
+    }
+}
+
+priv fn listed(t: inference.ToolDefinition) -> std.json.Value {
+    let schema = std.json.object()
+    // Every tool needs an object here, and MCP wants it to say so.
+    if t.parameters is .Object { keys, values } {
+        for i in 0..keys.len() { schema.push(keys[i], values[i].clone()) }
+        if t.parameters.get_view("type").is_none() { schema.push("type", loose.text("object")) }
+    } else {
+        schema.push("type", loose.text("object"))
+        schema.push("properties", loose.object([]))
+    }
+    loose.object([("name", loose.text(t.name)), ("description", loose.text(t.description)), ("inputSchema", schema.finish())])
+}
+
+priv fn ToolServer.call(s: ToolServer, params: std.json.Value, changes: FileChanges) -> std.json.Value needs { HostTools, std.tasks.Tasks } fails { Refusal } {
+    let name = (loose.string_at(params, "name") ?? "").trim().clone()
+    if name == "" { fail Refusal { code: -32602, why: "tools/call requires a non-empty tool name." } }
+    let ours = false
+    for t in s.tools { if t.name == name { ours = true } }
+    if !ours { fail Refusal { code: -32602, why: "Tool '${name}' is not available in this turn's Cowork harness bridge." } }
+    let args = loose.value_at(params, "arguments") ?? loose.object([])
+    if !args.is_object() { fail Refusal { code: -32602, why: "tools/call arguments must be a JSON object." } }
+    let out = if may_change_files(name) { changes.run_ours() { HostTools.run(name, args) } ?? ToolOutput.failed("The turn was stopped.") } else { HostTools.run(name, args) }
+    let content = out.items(
+        { t => loose.object([("type", loose.text("text")), ("text", loose.text(t))]) },
+        { mime, data => loose.object([("type", loose.text("image")), ("mimeType", loose.text(mime)), ("data", loose.text(data))]) },
+    )
+    loose.object([("content", loose.list(content)), ("isError", loose.flag(out.is_error))])
+}

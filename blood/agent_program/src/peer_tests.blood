@@ -158,14 +158,17 @@ test "a call that gets no answer" {
 
 test "what others put into the outbox" {
     if no_shell() { return }
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let p = Program.start(sh("cat")?)?
         let peer = Peer { program: move p, versioned: true }
         defer peer.close()
         let outbox = Outbox.new(true)
         defer outbox.close()
+        scope {
+            let other = fork { outbox.tell("session/cancel", loose.object([])) }
+            other.join_ok()
+        }
         outbox.refuse(std.json.Value.from_u64(7), -32603, "no")
-        outbox.tell("session/cancel", loose.object([]))
         // The script sends it back. An answer to nothing that we asked is dropped.
         let heard: Option<Message> = .None
         for _ in 0..200 {

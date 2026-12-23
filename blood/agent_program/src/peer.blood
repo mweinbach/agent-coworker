@@ -144,7 +144,8 @@ priv fn line_of(versioned: bool, members: [(str, std.json.Value)]) -> str {
 }
 
 /// What other tasks want to send to the program. They put it here, and the owner of the [[Peer]] sends it.
-pub linear struct Outbox {
+/// The channel makes it linear. It isn't declared so, because tasks can't share a type that is.
+pub struct Outbox {
     priv lines: std.sync.Channel<str>,
     priv versioned: bool,
 }

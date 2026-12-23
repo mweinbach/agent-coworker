@@ -5,10 +5,19 @@
 /// - [[Program]] is the running program, and [[Peer]] speaks JSON-RPC with it. One task owns both. Whoever else has
 ///   something to send puts it into an [[Outbox]].
 /// - [[HostTools]] is what the program may ask Cowork for: to run a tool, to let it do something, or to ask the user.
+/// - [[ToolServer]] offers Cowork's tools to a program that speaks MCP.
+/// - [[KeyBroker]] sends the program's requests to its provider, so that the program never sees the key.
+/// - [[FileChanges]] keeps files still while we decide whether the program may touch them.
+///
+/// The two servers listen on this computer only, and only for as long as a `fork` runs their `serve`.
 ///
 /// Different from Rust on purpose:
 /// - No task only copies lines. The one that runs the turn reads and writes, and what others send leaves within
 ///   [[PAUSE_NS]].
 /// - A line that isn't UTF-8 has its bad bytes replaced. In Rust it ends the turn.
 /// - Entries inside the workspace are taken out of search paths in the same go as the relative ones.
+/// - The broker refuses a path that is encoded more often than it checks. Rust stops looking after four times and
+///   lets it through.
+/// - The broker says why the provider couldn't be reached.
+/// - The programs open a connection for each request.
 namespace agent_program

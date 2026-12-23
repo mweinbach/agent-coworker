@@ -1,0 +1,124 @@
+/// The small server, against sockets.
+namespace model_http
+
+/// What a client gets that sends `pieces` one after the other. It hangs up `hold_ms` later, or once the answer ends.
+priv fn heard_after(port: u16, pieces: Vec<str>) -> str needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    for piece in pieces {
+        std.sys.Net.send(fd, piece)?
+        std.tasks.sleep(std.time.millis(30)) ?? ()
+    }
+    let got = std.bytes.Bytes.new()
+    while (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) > 0 {}
+    std.text.from_utf8_lossy(got)
+}
+
+/// Answers each caller with what it asked.
+priv fn echo(l: Loopback) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    l.serve() { mut c => echo_one(mut c) }
+}
+
+priv fn echo_one(mut c: Caller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let .Some(asked) = c.head()? else { return }
+        let body = c.body(10)?
+        let text = "${asked.path}|${asked.query ?? "-"}|${asked.bearer() ?? "-"}|${std.text.from_utf8_lossy(body)}"
+        if asked.path == "/parts" {
+            if c.begin(200, [("X-A", "1"), ("Connection", "keep-alive"), ("Bad\r\n", "x")]) && c.send(text) && c.send("") && c.send("!") { c.finish() }
+        } else { c.answer(200, [("X-A", "1")], text) }
+    } catch { BadRequest { status, why } => c.answer(status, [], why) }
+}
+
+priv fn asked_of(pieces: Vec<str>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, inference.CallError } {
+    let l = Loopback.open()?
+    defer l.close()
+    scope {
+        let server = fork { echo(l) }
+        let got = try heard_after(l.port, pieces)
+        server.cancel()
+        match got { .Ok(text) => text, .Err(e) => fail e }
+    }
+}
+
+priv fn body_of(answer: str) -> str { answer[(answer.find("\r\n\r\n") ?? answer.len() - 4) + 4..].clone() }
+
+test "requests in one piece and in many" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let whole = asked_of(["POST /a/b?x=1&y HTTP/1.1\r\nHost: h\r\nauthorization: bearer  tok \r\nContent-Length: 3\r\n\r\nabc"])?
+        assert whole == "HTTP/1.1 200 OK\r\nX-A: 1\r\nConnection: close\r\nContent-Length: 18\r\n\r\n/a/b|x=1&y|tok|abc"
+        let split: Vec<Vec<str>> = [
+            ["POST /a HT", "TP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r", "\nab", "c"],
+            ["POST /a HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r", "\n2\r\nbc\r\n0\r\n\r\n"],
+        ]
+        for pieces in split { assert body_of(asked_of(pieces)?) == "/a|-|-|abc" }
+        let waits = asked_of(["PUT /a HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n", "z"])?
+        assert waits.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n") && waits.ends_with("/a|-|-|z")
+    }
+}
+
+test "an answer in parts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = asked_of(["GET /parts HTTP/1.1\r\nHost: h\r\n\r\n"])?
+        assert got == "HTTP/1.1 200 OK\r\nX-A: 1\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n/parts|-|-|\r\n1\r\n!\r\n0\r\n\r\n"
+    }
+}
+
+test "requests we refuse" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (ask, status) in [
+            ("nonsense\r\n\r\n", "400"),
+            ("GET http://h/a HTTP/1.1\r\nHost: h\r\n\r\n", "400"),
+            ("POST /a HTTP/1.1\r\nHost: h\r\nContent-Length: 11\r\n\r\nabcdefghijk", "413"),
+            ("POST /a HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\nb\r\nabcdefghijk\r\n0\r\n\r\n", "413"),
+            ("POST /a HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab", "400"),
+        ] {
+            let got = asked_of([ask.clone()])?
+            assert got.starts_with("HTTP/1.1 ${status} ")
+        }
+    }
+}
+
+test "many callers, and an end while one is quiet" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = Loopback.open()?
+        defer l.close()
+        let quiet = std.sys.Net.connect(std.sys.SocketAddr.localhost(l.port), .None)?
+        defer std.sys.Net.close_quiet(move quiet)
+        let before = std.sys.Clock.now()
+        scope {
+            let server = fork { echo(l) }
+            let asks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+            for path in ["/a", "/b"] { asks.push(fork { heard_after(l.port, ["GET ${path} HTTP/1.1\r\nHost: h\r\n\r\n"]) ?? "" }) }
+            let all: Vec<str> = []
+            asks.drain_with { move a => all.push(a.join_ok()) }
+            server.cancel()
+            assert all.len() == 2 && all[0].ends_with("/a|-|-|") && all[1].ends_with("/b|-|-|")
+        }
+        assert std.sys.Clock.now() - before < 5_000_000_000
+    }
+}
+
+/// Whether the first caller hangs up.
+priv fn hangs_up(l: Loopback) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(c) = l.next() else { return false }
+    defer c.close()
+    if !((try c.head()) is .Ok(.Some(_))) { return false }
+    c.gone()
+    !std.tasks.scope_cancelled()
+}
+
+test "a caller that hangs up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = Loopback.open()?
+        defer l.close()
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(l.port), .None)?
+        std.sys.Net.send(fd, "GET /a HTTP/1.1\r\nHost: h\r\n\r\n") ?? ()
+        scope {
+            let server = fork { hangs_up(l) }
+            std.sys.Net.close_quiet(move fd)
+            assert server.join_ok()
+        }
+    }
+}

@@ -1,0 +1,93 @@
+/// Decides one at a time whether the program may touch files, and never while something is changing them.
+namespace agent_program
+
+/// We check a path before the program uses it. If another tool could change files in between, it could turn the path
+/// into a link that leads elsewhere. So a decision waits until all changes are done, and new ones wait for it.
+pub struct FileChanges { priv state: std.sync.Mutex<Changes> }
+
+priv struct Changes {
+    deciding: bool = false,
+    /// Approved calls of the program's own tools that haven't ended, and how often.
+    calls: Map<str, u64> = Map.new(),
+    /// Cowork's tools that are running for the program.
+    ours: u64 = 0,
+}
+
+priv fn Changes.start_deciding(mut s: Changes) -> bool {
+    if s.deciding || !s.calls.is_empty() || s.ours > 0 { return false }
+    s.deciding = true
+    true
+}
+
+priv fn Changes.start_ours(mut s: Changes) -> bool {
+    if s.deciding { return false }
+    s.ours += 1
+    true
+}
+
+/// How often we look whether it's our turn.
+priv const LOOK_MS: i64 = 5
+
+pub fn FileChanges.new() -> FileChanges { FileChanges { state: std.sync.Mutex.new(Changes {}) } }
+
+pub fn FileChanges.close(move f: FileChanges) {
+    let FileChanges { state } = move f
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+/// Whether the call may go ahead: runs `allows` when it's our turn. If it's allowed and `changes` files, nothing else is decided until
+/// [[FileChanges.ended]] gets the same `call`. A change without an ID can't be waited for, so it is refused.
+/// Also false if the scope is cancelled first.
+pub fn FileChanges.decide(f: FileChanges, call: str, changes: bool, allows: || -> bool) -> bool needs { std.tasks.Tasks } {
+    let id = call.trim()
+    if changes && id == "" { return false }
+    let my_turn = f.wait_until() { mut s => s.start_deciding() }
+    if !my_turn { return false }
+    defer f.state.with { mut s => s.deciding = false }
+    let yes = allows()
+    if yes && changes { f.state.with { mut s => s.calls.insert(id.clone(), (s.calls.lookup(id) ?? 0) + 1) } }
+    yes
+}
+
+/// The program says that this call has ended, however it did.
+pub fn FileChanges.ended(f: FileChanges, call: str) {
+    let id = call.trim()
+    f.state.with { mut s =>
+        let n = s.calls.lookup(id) ?? 0
+        if n > 1 { s.calls.insert(id.clone(), n - 1) } else { let _ = s.calls.remove(id) }
+    }
+}
+
+/// Runs one of Cowork's tools that may change files. None if the scope was cancelled before its turn came.
+pub fn FileChanges.run_ours<T>(f: FileChanges, tool: || -> T) -> Option<T> needs { std.tasks.Tasks } {
+    let started = f.wait_until() { mut s => s.start_ours() }
+    if !started { return .None }
+    defer f.state.with { mut s => s.ours -= 1 }
+    .Some(tool())
+}
+
+/// The program has ended, and so have its calls.
+pub fn FileChanges.all_ended(f: FileChanges) { f.state.with { mut s => s.calls.clear() } }
+
+priv fn FileChanges.wait_until(f: FileChanges, takes: |mut Changes| -> bool) -> bool needs { std.tasks.Tasks } {
+    loop {
+        if std.tasks.scope_cancelled() { return false }
+        let taken = f.state.with { mut s => takes(mut s) }
+        if taken { return true }
+        std.tasks.sleep(std.time.millis(LOOK_MS)) ?? ()
+    }
+}
+
+/// Whether this tool of Cowork's reads or changes files when the program has its own version of it.
+pub fn touches_files(tool: str) -> bool { config_core.one_of(tool, ["bash", "read", "write", "edit", "grep", "glob"]) }
+
+pub fn changes_files(tool: str) -> bool { config_core.one_of(tool, ["bash", "write", "edit"]) }
+
+/// Whether this tool of Cowork's may change files, itself or through tools and agents that it starts. An MCP server
+/// can do anything.
+pub fn may_change_files(tool: str) -> bool {
+    let name = std.text.ascii_lower_str(tool.trim().clone())
+    name.starts_with("mcp__") || config_core.one_of(name, [
+        "codemode", "code_mode", "spawnagent", "spawn_agent", "worktree", "mcpcall", "mcp_call", "toolcall", "tool_call", "bash", "write", "edit",
+    ])
+}

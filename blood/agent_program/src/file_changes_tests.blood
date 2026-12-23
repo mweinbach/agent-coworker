@@ -1,0 +1,93 @@
+namespace agent_program
+
+test "a decision waits for approved changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = FileChanges.new()
+        defer f.close()
+        let over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        assert f.decide("w1", true) { true }
+        scope {
+            // It gets a yes only if it was asked after the change was over.
+            let second = fork { f.decide("r1", false) { over.load(.SeqCst) } }
+            over.store(true, .SeqCst)
+            f.ended(" w1 ")
+            assert second.join_ok()
+        }
+        // One that was refused changes nothing, so nobody waits for it.
+        assert !f.decide("w2", true) { false }
+        assert f.decide("w2", true) { true }
+        f.all_ended()
+        assert f.decide("r", false) { true }
+        assert !f.decide("  ", true) { true }
+    }
+}
+
+test "two calls with the same ID" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = FileChanges.new()
+        defer f.close()
+        f.state.with { mut s => s.calls.insert("w", 2) }
+        f.ended("w")
+        assert f.state.with { mut s => s.calls.lookup("w") == .Some(1) }
+        f.ended("w")
+        f.ended("w")
+        assert f.decide("r", false) { true }
+    }
+}
+
+/// Looks for a while whether something is changing files.
+priv fn stays_quiet(busy: std.sync.Atomic<u32>) -> bool {
+    for _ in 0..20_000 { if busy.load(.SeqCst) != 0 { return false } }
+    true
+}
+
+test "Cowork's own changes and decisions keep out of each other's way" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = FileChanges.new()
+        defer f.close()
+        let busy: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+        let deciding: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+        scope {
+            let all = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for i in 0..12 {
+                all.push(fork {
+                    if i % 3 == 0 {
+                        f.decide("r", false) {
+                            let _ = deciding.fetch_add(1, .SeqCst)
+                            let quiet = stays_quiet(busy)
+                            deciding.fetch_sub(1, .SeqCst) == 1 && quiet
+                        }
+                    } else {
+                        f.run_ours() {
+                            let _ = busy.fetch_add(1, .SeqCst)
+                            let quiet = stays_quiet(deciding)
+                            let _ = busy.fetch_sub(1, .SeqCst)
+                            quiet
+                        } ?? false
+                    }
+                })
+            }
+            let good: u64 = 0
+            all.drain_with { move t => if t.join_ok() { good += 1 } }
+            assert good == 12
+        }
+    }
+}
+
+test "waiting ends with the turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = FileChanges.new()
+        defer f.close()
+        assert f.decide("w", true) { true }
+        scope {
+            let waits = fork { f.decide("r", false) { true } }
+            waits.cancel()
+        }
+        assert f.state.with { mut s => !s.deciding }
+    }
+}
+
+test "which tools change files" {
+    assert touches_files("read") && !touches_files("webFetch") && changes_files("bash") && !changes_files("read")
+    assert may_change_files(" spawnAgent ") && may_change_files("MCP__x__y") && may_change_files("codeMode") && !may_change_files("todoWrite") && !may_change_files("")
+}

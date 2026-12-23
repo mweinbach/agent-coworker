@@ -1,0 +1,274 @@
+/// The two servers for the program, asked over real sockets.
+namespace agent_program
+
+/// The provider: says what it got.
+priv fn provider(mut c: model_http.Caller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let .Some(asked) = c.head()? else { return }
+        let body = std.text.from_utf8_lossy(c.body(1_000_000)?)
+        let seen: Vec<str> = ["${asked.path}?${asked.query ?? ""}"]
+        for (name, value) in asked.headers {
+            if !config_core.one_of(name, ["host", "accept", "content-length", "connection", "user-agent"]) { seen.push("${name}=${value}") }
+        }
+        seen.push(body)
+        let text = std.text.join(seen, "\n")
+        match asked.path {
+            "/v1/moved" => c.answer(302, [("Location", "https://elsewhere.example/")], [])
+            "/v1/broken" => if c.begin(200, []) { let _ = c.send("half") }
+            _ => c.answer(if asked.path == "/v1/busy" { 529 } else { 200 }, [("X-Request-Id", "r1"), ("Set-Cookie", "a=b")], std.bytes.of_str(text))
+        }
+    } catch { model_http.BadRequest { status, why } => c.answer(status, [], why) }
+}
+
+priv fn ask(url: str, headers: [(str, str)]) -> model_http.Ask {
+    let all: Map<str, str> = Map.new()
+    for (name, value) in headers { all.insert(name.clone(), value.clone()) }
+    model_http.Ask { method: .Post, url: url.clone(), headers: all, body: std.bytes.of_str("hi"), headers_timeout_ms: 5_000 }
+}
+
+/// What the program gets through the broker for each of `asks`. In their URLs `BROKER` is its address, and `TOKEN` in
+/// a header is its token.
+priv fn through(key: ProviderKey, asks: Vec<model_http.Ask>) -> Vec<Result<model_http.Fetched, inference.CallError>>
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { inference.CallError } {
+    let far = model_http.Loopback.open()?
+    defer far.close()
+    let broker = KeyBroker.open("http://127.0.0.1:${far.port}/v1/", key, model_http.ProxySettings.none())?
+    defer broker.close()
+    scope {
+        let a = fork { far.serve() { mut c => provider(mut c) } }
+        let b = fork { broker.serve() }
+        let out: Vec<Result<model_http.Fetched, inference.CallError>> = []
+        for x in asks {
+            let one = x.clone()
+            one.url = x.url.replace("BROKER", broker.url()).replace("TOKEN", broker.token)
+            for name in ["x-api-key", "authorization", "x-goog-api-key"] {
+                if x.headers.lookup(name) is .Some(v) { one.headers.insert(name.clone(), v.replace("TOKEN", broker.token)) }
+            }
+            out.push(try model_http.fetch(one, 1_000_000))
+        }
+        b.cancel()
+        a.cancel()
+        out
+    }
+}
+
+priv fn text_of(r: Result<model_http.Fetched, inference.CallError>) -> str {
+    match r { .Ok(f) => "${f.status} ${std.text.from_utf8_lossy(f.body)}", .Err(e) => "failed: ${e.message}" }
+}
+
+priv fn secret(s: str) -> std.Redacted<str> { std.Redacted.new(s.clone()) }
+
+test "the broker puts the key in" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections } {
+        let got = through(.Anthropic { key: secret("real") }, [
+            ask("BROKER/messages?beta=true", [("x-api-key", "TOKEN"), ("anthropic-version", "1"), ("Cookie", "c=1")]),
+            ask("BROKER/messages", [("authorization", "Bearer TOKEN")]), ask("BROKER/busy", [("x-api-key", "TOKEN")]),
+        ])?
+        assert text_of(got[0]) == "200 /v1/messages?beta=true\nanthropic-version=1\nx-api-key=real\nhi"
+        let .Ok(first) = got[0] else { fail std.Malformed { at: 0 } }
+        assert first.headers.lookup("x-request-id") == .Some("r1") && first.headers.lookup("set-cookie").is_none()
+        assert text_of(got[1]) == "200 /v1/messages?\nx-api-key=real\nhi"
+        assert text_of(got[2]).starts_with("529 /v1/busy?")
+
+        let login = through(.ClaudeLogin { token: secret("real") }, [ask("BROKER/messages", [("authorization", "Bearer TOKEN")])])?
+        assert text_of(login[0]) == "200 /v1/messages?\nauthorization=Bearer real\nhi"
+
+        let gemini = through(.Gemini { key: secret("real") }, [
+            ask("BROKER/models/a:generate?alt=sse&key=TOKEN&x=1", []), ask("BROKER/models?k%65y=TOKEN", [("x-goog-api-key", "TOKEN")]),
+        ])?
+        assert text_of(gemini[0]) == "200 /v1/models/a:generate?alt=sse&x=1\nx-goog-api-key=real\nhi"
+        assert text_of(gemini[1]) == "200 /v1/models?\nx-goog-api-key=real\nhi"
+    }
+}
+
+test "the broker refuses strangers and ways out" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections } {
+        let mine = [("x-api-key", "TOKEN")]
+        let strangers = through(.Anthropic { key: secret("real") }, [
+            ask("BROKER/messages", []), ask("BROKER/messages", [("x-api-key", "real")]), ask("BROKER/messages", [("x-api-key", "TOKEN1")]),
+            ask("BROKER/messages?key=TOKEN", []), ask("BROKER/messages", [("x-goog-api-key", "TOKEN")]),
+        ])?
+        for r in strangers { assert text_of(r).starts_with("401 ") }
+        for path in [
+            "/%2e%2e/admin", "/%2E%2E/admin", "/.%2e/admin", "/%252e%252e/admin", "/v1/%2e/messages", "/a%2f..%2fadmin", "/a%5c..%5cadmin", "/a%00", "//evil.example/a",
+            "/%2525252525252e%2525252525252e/a", "/a%zz",
+        ] {
+            assert (try check_path(path)) is .Err(_)
+        }
+        check_path("/v1/messages/a%20b:x") catch { model_http.BadRequest { .. } => fail std.Malformed { at: 0 } }
+        let odd = through(.Anthropic { key: secret("real") }, [ask("BROKER/%252e%252e/admin", mine), ask("BROKER/moved", mine), ask("BROKER/broken", mine)])?
+        assert text_of(odd[0]) == "400 Invalid proxy request path."
+        // A redirect goes back to the program. We don't follow it with the key.
+        assert text_of(odd[1]).starts_with("302 ")
+        assert odd[2] is .Err(_)
+    }
+}
+
+/// Starts an answer and never ends it. True once the other side hangs up.
+priv fn endless(l: model_http.Loopback) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(c) = l.next() else { return false }
+    defer c.close()
+    if !((try c.head()) is .Ok(.Some(_))) || (try c.body(10)).is_err() || !c.begin(200, []) || !c.send("first") { return false }
+    c.gone()
+    !std.tasks.scope_cancelled()
+}
+
+test "the broker hangs up when the program does" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections } {
+        let far = model_http.Loopback.open()?
+        defer far.close()
+        let broker = KeyBroker.open("http://127.0.0.1:${far.port}", .Anthropic { key: secret("real") }, model_http.ProxySettings.none())?
+        defer broker.close()
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(broker.server.port), .None)?
+        std.sys.Net.send(fd, "POST /a HTTP/1.1\r\nHost: h\r\nx-api-key: ${broker.token}\r\nContent-Length: 0\r\n\r\n") ?? ()
+        scope {
+            let a = fork { endless(far) }
+            let b = fork { broker.serve() }
+            let got = std.bytes.Bytes.new()
+            while !std.text.from_utf8_lossy(got).contains("first") && (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) > 0 {}
+            std.sys.Net.close_quiet(move fd)
+            assert a.join_ok()
+            b.cancel()
+        }
+    }
+}
+
+test "the broker needs a safe address" {
+    provide { std.sys.Host } {
+        for base in ["http://api.anthropic.com", "http://127.0.0.2:1", "http://127.0.0.1@evil.example", "ftp://127.0.0.1", "https://a.example/?x=1"] {
+            match (try KeyBroker.open(base, .Anthropic { key: secret("k") }, model_http.ProxySettings.none())) {
+                .Ok(b) => {
+                    b.close()
+                    assert false
+                }
+                .Err(e) => assert !e.message.contains("evil")
+            }
+        }
+        assert no_proxy_here(.None) == "127.0.0.1,localhost,::1"
+        assert no_proxy_here(.Some("corp.internal, LOCALHOST , ::1")) == "corp.internal,LOCALHOST,::1,127.0.0.1"
+    }
+}
+
+/// Says what it was asked to run.
+priv layer EchoTools: HostTools {
+    fn run(name: str, args: std.json.Value) -> ToolOutput {
+        if name == "fails" { ToolOutput.failed("no") } else { ToolOutput.text("${name} ${args.encode()}") }
+    }
+    fn approves(_method: str, _params: std.json.Value) -> bool { true }
+    fn ask_user(_method: str, _params: std.json.Value) -> std.json.Value { .Null }
+}
+
+priv fn tool(name: str, parameters: str) -> inference.ToolDefinition fails { std.json.Bad } {
+    inference.ToolDefinition { name: name.clone(), description: "Does ${name}", parameters: std.json.Value.parse(parameters)? }
+}
+
+/// Status and body of the answers to `messages`.
+priv fn tool_answers(messages: Vec<str>) -> Vec<str>
+    needs { HostTools, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { inference.CallError, std.json.Bad } {
+    let tools: Vec<inference.ToolDefinition> = [tool("todoWrite", "{\"properties\":{}}")?, tool("spawnAgent", "null")?, tool("fails", "{\"type\":\"object\"}")?]
+    let s = ToolServer.open(tools, "1.2.3")?
+    defer s.close()
+    let changes = FileChanges.new()
+    defer changes.close()
+    scope {
+        let server = fork { s.serve(changes) }
+        let out: Vec<str> = []
+        for m in messages {
+            let one = ask("http://127.0.0.1:${s.server.port}/mcp", [("Authorization", "Bearer ${s.token}")])
+            one.body = std.bytes.of_str(m)
+            out.push(text_of(try model_http.fetch(one, 1_000_000)))
+        }
+        server.cancel()
+        out
+    }
+}
+
+priv fn call(name: str, args: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":\"c\",\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${args}}}" }
+
+priv fn result(r: str) -> str { "200 {\"jsonrpc\":\"2.0\",\"id\":\"c\",\"result\":${r}}" }
+
+test "the tool server speaks MCP" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections, EchoTools } {
+        let got = tool_answers([
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\" 2025-03-26 \"}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":\"c\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2099-01-01\"}}",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":\"c\",\"method\":\"tools/list\"}",
+            call("todoWrite", "{\"a\":[1]}"), call("spawnAgent", "null"), call("fails", "{}"),
+            call("bash", "{}"), call(" ", "{}"), call("todoWrite", "[]"),
+            "{\"id\":\"c\",\"method\":\"nope\"}", "{", "[]", "{\"id\":4}",
+        ])?
+        assert got[0] == "200 {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"cowork\",\"version\":\"1.2.3\"}}}"
+        assert got[1].contains("\"protocolVersion\":\"2025-11-25\"")
+        assert got[2] == "202 "
+        assert got[3] == result("{\"tools\":[{\"name\":\"todoWrite\",\"description\":\"Does todoWrite\",\"inputSchema\":{\"properties\":{},\"type\":\"object\"}},{\"name\":\"spawnAgent\",\"description\":\"Does spawnAgent\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"fails\",\"description\":\"Does fails\",\"inputSchema\":{\"type\":\"object\"}}]}")
+        assert got[4] == result("{\"content\":[{\"type\":\"text\",\"text\":\"todoWrite {\\\"a\\\":[1]}\"}],\"isError\":false}")
+        assert got[5].contains("spawnAgent {}")
+        assert got[6].contains("\"isError\":true")
+        assert got[7].contains("-32602") && got[7].contains("'bash'") && got[8].contains("-32602") && got[9].contains("-32602")
+        assert got[10].contains("-32601") && got[11].starts_with("400 ") && got[11].contains("-32700") && got[12].starts_with("400 ") && got[13].starts_with("400 ")
+    }
+}
+
+/// The first line of the answer to these bytes.
+priv fn raw(port: u16, bytes: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, bytes)?
+    let got = std.bytes.Bytes.new()
+    while (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) > 0 {}
+    let text = std.text.from_utf8_lossy(got)
+    text[0..text.find("\r\n") ?? text.len()].clone()
+}
+
+test "the tool server lets only the program in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, NoHostTools } {
+        let s = ToolServer.open([], "1")?
+        defer s.close()
+        let changes = FileChanges.new()
+        defer changes.close()
+        let host = "127.0.0.1:${s.server.port}"
+        let auth = "Authorization: Bearer ${s.token}\r\n"
+        let got: Vec<str> = []
+        scope {
+            let server = fork { s.serve(changes) }
+            for (method, path, name, more) in [
+                ("GET", "/mcp", host.clone(), auth.clone()), ("DELETE", "/mcp", "LOCALHOST:${s.server.port}", auth.clone()), ("POST", "/other", host.clone(), auth.clone()),
+                ("POST", "/mcp", host.clone(), ""), ("POST", "/mcp", host.clone(), "Authorization: Bearer x\r\n"), ("POST", "/mcp", host.clone(), "Authorization: ${s.token}\r\n"),
+                ("POST", "/mcp", "evil.example", auth.clone()), ("POST", "/mcp", host.clone(), "${auth}Origin: http://${host}\r\n"),
+            ] {
+                got.push(raw(s.server.port, "${method} ${path} HTTP/1.1\r\nHost: ${name}\r\n${more}\r\n") ?? "")
+            }
+            server.cancel()
+        }
+        let codes = [line[9..12].clone() for line in got]
+        assert codes == ["405", "204", "404", "401", "401", "401", "403", "403"]
+    }
+}
+
+test "how the program learns of the tool server" {
+    provide { std.sys.Host } {
+        let s = ToolServer.open([], "1")?
+        defer s.close()
+        let url = "http://127.0.0.1:${s.server.port}/mcp"
+        assert s.token.len() == 64
+        assert s.claude_config() == "{\"mcpServers\":{\"cowork\":{\"type\":\"http\",\"url\":\"${url}\",\"headers\":{\"Authorization\":\"Bearer ${s.token}\"}}}}"
+        assert s.acp_servers().encode() == "[{\"type\":\"http\",\"name\":\"cowork\",\"url\":\"${url}\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer ${s.token}\"}]}]"
+    }
+}
+
+test "which tools the program gets, and their names" {
+    let all: Vec<inference.ToolDefinition> = [tool("bash", "{}")?, tool(" todoWrite ", "{}")?, tool("WebSearch", "{}")?, tool("webFetch", "{}")?, tool("todoWrite", "{}")?, tool("", "{}")?]
+    let offered = tools_to_offer(all, .None)
+    assert [t.name.clone() for t in offered] == ["todoWrite", "webFetch"]
+    assert [t.name.clone() for t in tools_to_offer(all, .Some(["TODOWRITE ", "bash"]))] == ["todoWrite"]
+    assert tools_to_offer(all, .Some([])).is_empty()
+    assert tool_note([]).is_none()
+    let .Some(note) = tool_note(offered) else { fail std.Malformed { at: 0 } }
+    assert note.starts_with("## Cowork Harness MCP Tools\n\n") && note.contains("`mcp__cowork__todoWrite` (`todoWrite`), `mcp__cowork__webFetch` (`webFetch`).\nUse these")
+    assert our_tool(offered, " MCP__Cowork__todoWrite", false) == .Some("todoWrite")
+    for raw in ["todoWrite", "mcp__other__todoWrite", "mcp__cowork__todowrite", "mcp__cowork__", "cowork/todoWrite"] { assert our_tool(offered, raw, false).is_none() }
+    for raw in ["cowork/todoWrite", "cowork:todoWrite", "cowork__todoWrite", "mcp__cowork__todoWrite"] { assert our_tool(offered, raw, true) == .Some("todoWrite") }
+    assert our_tool(offered, "todoWrite", true).is_none()
+}

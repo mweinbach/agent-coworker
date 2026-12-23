@@ -48,7 +48,7 @@ fn request(url: std.url.Url, method: http.Method, headers: Map<str, str>, body: 
 }
 
 /// Headers about the connection and the length of the body.
-priv const OURS: [str; 10] = [
+const OURS: [str; 10] = [
     "host", "content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade", "expect",
 ]
 

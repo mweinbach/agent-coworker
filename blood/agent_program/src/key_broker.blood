@@ -1,0 +1,190 @@
+/// Keeps the key of a provider from the program. The program, and with it every command that it runs, only gets a
+/// token for this server, which puts the key in its place and passes the request on.
+namespace agent_program
+
+/// A key, and how its provider wants it.
+pub enum ProviderKey {
+    /// For Anthropic, in `x-api-key`.
+    Anthropic { key: std.Redacted<str> },
+    /// The token of a Claude account, in `Authorization`.
+    ClaudeLogin { token: std.Redacted<str> },
+    /// For Google, in `x-goog-api-key`.
+    Gemini { key: std.Redacted<str> },
+}
+
+/// Its socket makes it linear. It isn't declared so, because tasks can't share a type that is.
+pub struct KeyBroker {
+    priv server: model_http.Loopback,
+    /// The provider's address, without a slash at the end.
+    priv base: str,
+    priv key: ProviderKey,
+    priv proxies: model_http.ProxySettings,
+    /// What the program gets instead of the key.
+    pub token: str,
+}
+
+/// How long the provider may take until its answer begins.
+priv const ANSWER_MS: u64 = 600_000
+
+priv const MOST_REQUEST: u64 = 64 * 1024 * 1024
+
+/// `base` is the address of the provider. Run [[KeyBroker.serve]] in a `fork` for as long as the program runs.
+pub fn KeyBroker.open(base: str, key: ProviderKey, proxies: model_http.ProxySettings) -> KeyBroker
+    needs { std.sys.Net, std.sys.Random } fails { inference.CallError } {
+    let url = model_http.check_endpoint(base)?
+    if url.query is .Some(_) || url.fragment is .Some(_) { fail protocol_error("Provider endpoint URL must not have a query") }
+    let secret = new_secret()?
+    // The programs check that a key looks like one.
+    let token = match key {
+        .Anthropic { .. } => "sk-ant-api03-cowork-proxy-${secret}"
+        .ClaudeLogin { .. } => "sk-ant-oat01-cowork-proxy-${secret}"
+        .Gemini { .. } => "AIzaSyCoworkProxy${secret[0..48]}"
+    }
+    let server = model_http.Loopback.open()?
+    let clean = url.text
+    while clean.ends_with("/") { clean = clean[0..clean.len() - 1].clone() }
+    KeyBroker { server, base: clean, key: key.clone(), proxies: proxies.clone(), token }
+}
+
+/// 256 random bits.
+fn new_secret() -> str needs { std.sys.Random } fails { inference.CallError } {
+    std.enc.hex_str(std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail protocol_error("The system has no random numbers.") })
+}
+
+pub fn KeyBroker.close(move b: KeyBroker) needs { std.sys.Net } {
+    let KeyBroker { server, .. } = move b
+    server.close()
+}
+
+/// The address to give the program instead of the provider's.
+pub fn KeyBroker.url(b: KeyBroker) -> str { "http://127.0.0.1:${b.server.port}" }
+
+/// Answers the program until the scope is cancelled.
+pub fn KeyBroker.serve(b: KeyBroker) needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    b.server.serve() { mut c => b.handle(mut c) }
+}
+
+priv fn KeyBroker.handle(b: KeyBroker, mut c: model_http.Caller)
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        let .Some(asked) = c.head()? else { return }
+        if !b.knows(asked) { fail model_http.BadRequest { status: 401, why: "Unauthorized proxy request" } }
+        let ask = model_http.Ask {
+            method: asked.method, url: b.target(asked)?, headers: b.headers_for(asked), body: c.body(MOST_REQUEST)?, headers_timeout_ms: ANSWER_MS,
+            proxies: b.proxies.clone(),
+            // The program can follow them itself. We would take the key along.
+            follows: false,
+        }
+        race {
+            // Once nobody waits for the answer it only costs money.
+            c.gone()
+            pass_on(c, ask)
+        }
+    } catch { model_http.BadRequest { status, why } => c.answer(status, [], why) }
+}
+
+/// Whether the program sent our token, in one of the places where the provider would look for the key.
+priv fn KeyBroker.knows(b: KeyBroker, asked: model_http.Asked) -> bool {
+    match b.key {
+        .Anthropic { .. } | .ClaudeLogin { .. } => is_secret(asked.header("x-api-key"), b.token) || is_secret(asked.bearer(), b.token)
+        .Gemini { .. } => is_secret(asked.header("x-goog-api-key"), b.token) || is_secret((try std.url.query_param(asked.query ?? "", "key")).ok(), b.token)
+    }
+}
+
+/// Takes the same time however much of it is right.
+fn is_secret(got: Option<str>, want: str) -> bool { got is .Some(g) && std.crypto.ct_eq(std.bytes.of_str(g), std.bytes.of_str(want)) }
+
+/// Ones about the connection to us, and ones that hold a secret.
+priv const NOT_PASSED: [str; 5] = ["authorization", "x-api-key", "x-goog-api-key", "cookie", "proxy-authorization"]
+
+priv fn KeyBroker.headers_for(b: KeyBroker, asked: model_http.Asked) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for (name, value) in asked.headers {
+        if config_core.one_of(name, NOT_PASSED) { continue }
+        let all = if out.lookup(name) is .Some(before) { "${before}, ${value}" } else { value.clone() }
+        out.insert(name.clone(), all)
+    }
+    match b.key {
+        .Anthropic { key } => out.insert("x-api-key", key.expose().to_owned())
+        .ClaudeLogin { token } => out.insert("authorization", "Bearer ${token.expose()}")
+        .Gemini { key } => out.insert("x-goog-api-key", key.expose().to_owned())
+    }
+    out
+}
+
+/// Where the request goes. It can't get out of the path in `base`.
+priv fn KeyBroker.target(b: KeyBroker, asked: model_http.Asked) -> str fails { model_http.BadRequest } {
+    check_path(asked.path)?
+    let query: Vec<str> = []
+    if asked.query is .Some(q) {
+        for part in q.split("&") {
+            // Google also takes the key from here.
+            if b.key is .Gemini { .. } && decoded(part[0..part.find("=") ?? part.len()])? == "key" { continue }
+            query.push(part.clone())
+        }
+    }
+    let url = "${b.base}${asked.path}"
+    if !query.is_empty() { url.push("?${std.text.join(query, "&")}") }
+    url
+}
+
+/// Refuses paths that some server on the way could read as leading elsewhere, even if it decodes them more than once.
+fn check_path(path: str) fails { model_http.BadRequest } {
+    if !path.starts_with("/") || path.starts_with("//") { fail bad_path() }
+    for part in path.split("/") {
+        let plain = part.clone()
+        let again = true
+        for _ in 0..4 {
+            let next = decoded(plain)?
+            again = next != plain
+            if !again { break }
+            plain = next
+        }
+        if again || plain is "." | ".." || plain.contains("/") || plain.contains("\\") || plain.contains("\0") { fail bad_path() }
+    }
+}
+
+priv fn bad_path() -> model_http.BadRequest { model_http.BadRequest { status: 400, why: "Invalid proxy request path." } }
+
+priv fn decoded(text: str) -> str fails { model_http.BadRequest } {
+    let out = ""
+    std.url.decode_segment(text, mut out) catch { std.Malformed { .. } => fail bad_path() }
+    out
+}
+
+/// Sends the request and passes the answer on as it comes.
+priv fn pass_on(c: model_http.Caller, ask: model_http.Ask) needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let reply = model_http.Reply.open(ask) catch { e => {
+        c.answer(502, [], "Upstream provider request failed: ${e.message}")
+        return
+    } }
+    defer reply.close()
+    let headers: Vec<(str, str)> = []
+    reply.headers().for_each { name, value => if name != "set-cookie" && name != "proxy-authenticate" { headers.push((name.clone(), value.clone())) } }
+    if ask.method is .Head || reply.status() is 204 | 304 {
+        c.answer(reply.status(), headers, [])
+        return
+    }
+    if !c.begin(reply.status(), headers) { return }
+    loop {
+        match (try reply.next(.None)) {
+            .Ok(.Some(piece)) => if !c.send(piece) { return }
+            .Ok(.None) => break
+            // The program must see that the answer isn't whole, so it gets no end.
+            .Err(_) => return
+        }
+    }
+    c.finish()
+}
+
+/// `NO_PROXY` for the program, so that it reaches this server directly. `before` is what it was.
+pub fn no_proxy_here(before: Option<str>) -> str {
+    let all: Vec<str> = []
+    for part in (before ?? "").split(",") { if part.trim() != "" { all.push(part.trim()) } }
+    for here in ["127.0.0.1", "localhost", "::1"] {
+        let known = false
+        for x in all { if std.text.eq_ignore_ascii_case(x, here) { known = true } }
+        if !known { all.push(here.clone()) }
+    }
+    std.text.join(all, ",")
+}

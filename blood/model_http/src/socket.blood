@@ -65,4 +65,4 @@ fn socket_write(fd: std.os.Fd, data: std.bytes.Bytes, until: u64) needs { std.sy
     }
 }
 
-priv fn can_wait(e: std.sys.IoError) -> bool { e.kind is .WouldBlock || e.kind.is_interrupted() }
+fn can_wait(e: std.sys.IoError) -> bool { e.kind is .WouldBlock || e.kind.is_interrupted() }

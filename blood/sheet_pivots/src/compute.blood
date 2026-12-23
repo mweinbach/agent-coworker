@@ -1,0 +1,561 @@
+/// Lays a pivot table out: the lines of its rows and columns, the labels, and the values.
+namespace sheet_pivots
+
+/// The size of the frame that stands for a pivot table without fields.
+const EMPTY_ROWS: u32 = 18
+const EMPTY_COLS: u32 = 3
+/// Numbers in the paths of all lines.
+const MAX_LINE_PARTS: u64 = 32_000_000
+
+/// What a cell of a pivot table is for.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    /// The name of a field, with a button to filter it.
+    Heading
+    /// The name of a value above its cells.
+    ValueName
+    RowLabel { indent: u32 }
+    ColumnLabel
+    Value
+}
+
+/// A cell, counted from the first cell of the pivot table.
+@derive(Eq, Show)
+pub struct Placed {
+    pub row: u32
+    pub col: u32
+    pub value: sheet_model.Value
+    pub format: Option<str> = .None
+    pub role: Role
+}
+
+/// The name and the choice of a filter above the table.
+@derive(Eq, Show)
+pub struct PlacedPage { pub name: Placed, pub choice: Placed }
+
+@derive(Eq, Show, Default)
+pub struct Layout {
+    pub rows: u32 = 0
+    pub cols: u32 = 0
+    pub cells: Vec<Placed> = []
+    pub pages: Vec<PlacedPage> = []
+    /// Cells that a label takes together, counted like the cells.
+    pub merges: Vec<sheet_model.Area> = []
+}
+
+/// A line with what is needed to fill it.
+struct Row {
+    line: sheet_model.PivotLine
+    node: u32
+    data: Option<u32>
+    /// Whether it has values. Headers of groups with a subtotal below have none.
+    has_values: bool
+}
+
+/// Which items of a field have data. Steps of a group always count as if they had.
+fn items_present(cache: sheet_model.PivotCache, data: Data, field: u32, date1904: bool) -> Vec<bool> {
+    let own = cache.fields[field.to_u64()]
+    let count = own.shown_items().len()
+    let present: Vec<bool> = Vec.filled(count, is_in_steps(own))
+    if !is_in_steps(own) && has_column(cache, data, field) {
+        let shown = shown_numbers(cache, field, date1904)
+        let column = data.columns[shown.base.to_u64()].view_of()
+        if shown.numbers is .Some(numbers) {
+            for item in column { present[numbers[item.to_u64()].to_u64()] = true }
+        } else {
+            for item in column { present[item.to_u64()] = true }
+        }
+    }
+    for item in cache.calculated { if item.field == field && item.item.to_u64() < count { present[item.item.to_u64()] = true } }
+    present
+}
+
+/// Brings the items of the fields in line with the data and puts them in order.
+fn settle(mut pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, data: Data) {
+    for i in 0..pivot.fields.len() {
+        let is_used = !pivot.fields[i].items.is_empty() || pivot.is_on_axis(i.to_u32())
+        if !is_used || cache.fields[i].formula.is_some() { continue }
+        let shown = cache.fields[i].shown_items()
+        let is_stepped = is_in_steps(cache.fields[i])
+        let present = items_present(cache, data, i.to_u32(), pivot.date1904)
+        // A filter by hand keeps showing only what was chosen.
+        let hides_new = false
+        let known: Vec<bool> = Vec.filled(shown.len(), false)
+        let is_new = true
+        let items = std.mem.take(mut pivot.fields[i].items)
+        items.retain { item => item.item.to_u64() < shown.len() }
+        for item in mut items {
+            is_new = false
+            hides_new = hides_new || item.hidden
+            known[item.item.to_u64()] = true
+            item.gone = !present[item.item.to_u64()]
+        }
+        if pivot.fields[i].include_new { hides_new = false }
+        for n in 0..shown.len() {
+            if !known[n] { items.push(sheet_model.PivotItem { item: n.to_u32(), hidden: hides_new, gone: !present[n] }) }
+        }
+        let order = pivot.fields[i].order
+        if is_new || order != .Manual {
+            if is_stepped {
+                // Steps follow each other in time or size, not by their names.
+                items.sort_by_key { item => item.item }
+                if order == .Descending { items.reverse() }
+            } else if pivot.fields[i].order_by.is_none() {
+                let keys: Vec<SortKey> = Vec.with_capacity(shown.len())
+                for item in shown { keys.push(SortKey.of(item)) }
+                let is_down = order == .Descending
+                items.sort_by { a, b => keys[a.item.to_u64()].compare(keys[b.item.to_u64()], is_down) }
+            }
+        }
+        pivot.fields[i].items = items
+    }
+}
+
+/// Goes through the levels of one side and makes its lines.
+struct Walk { side: Side, lines: Vec<Row> = [], path: Vec<u32> = [], parts: u64 = 0 }
+
+fn Walk.push(mut w: Walk, kind: sheet_model.LineKind, node: u32, data: Option<u32>, has_values: bool) {
+    w.parts += w.path.len()
+    let path = if kind == .Grand { [] } else { w.path.clone() }
+    w.lines.push(Row { line: sheet_model.PivotLine { kind, path, data: if kind == .Blank { 0 } else { data ?? 0 } }, node, data, has_values })
+}
+
+fn Walk.check(w: Walk) fails { Error } {
+    if w.lines.len() > sheet_model.MAX_ROWS.to_u64() || w.parts > MAX_LINE_PARTS { fail error(TOO_MANY_VALUES) }
+}
+
+fn Walk.walk(mut w: Walk, pivot: sheet_model.Pivot, tree: Tree, levels: Vec<sheet_model.PivotAxis>, level: u64, node: u32, data: Option<u32>) fails { Error } {
+    w.check()?
+    if level >= levels.len() { return }
+    let rest = levels.view_of()[level + 1..levels.len()]
+    let .Field(own) = levels[level] else {
+        for i in 0..pivot.data.len() {
+            w.path.push(i.to_u32())
+            if rest.is_empty() || (w.side == .Rows && pivot.outline) { w.push(.Item, node, .Some(i.to_u32()), rest.is_empty()) }
+            w.walk(pivot, tree, levels, level + 1, node, .Some(i.to_u32()))?
+            let _ = w.path.try_pop()
+        }
+        return
+    }
+    let field = pivot.fields[own.to_u64()]
+    let values_below = has_values(rest)
+    for child in tree.nodes[node.to_u64()].children {
+        let place = tree.item(child)
+        w.path.push(place)
+        let is_collapsed = place.to_u64() < field.items.len() && field.items[place.to_u64()].collapsed
+        if rest.is_empty() || (is_collapsed && !values_below) {
+            w.push(.Item, child, data, true)
+        } else {
+            let follows = field.default_subtotal && field.subtotals.is_empty()
+            let is_outline = w.side == .Rows && field.outline
+            let on_top = is_outline && follows && field.subtotal_on_top && !values_below
+            if is_outline { w.push(.Item, child, data, on_top) }
+            w.walk(pivot, tree, levels, level + 1, child, data)?
+            // Below a single level with the names of the values, a subtotal would repeat them.
+            let has_only_values = rest.len() == 1 && rest[0] is .Values
+            if !on_top && field.has_subtotal() && !has_only_values { w.subtotals(pivot, field, child, data, values_below) }
+        }
+        if w.side == .Rows && field.blank_line && !rest.is_empty() { w.push(.Blank, child, data, false) }
+        let _ = w.path.try_pop()
+        w.check()?
+    }
+}
+
+fn Walk.subtotals(mut w: Walk, pivot: sheet_model.Pivot, field: sheet_model.PivotField, node: u32, data: Option<u32>, values_below: bool) {
+    let functions: Vec<Option<sheet_model.PivotFunction>> = []
+    for function in field.subtotals { functions.push(.Some(function)) }
+    if functions.is_empty() { functions.push(.None) }
+    for function in functions {
+        if values_below {
+            for i in 0..pivot.data.len() { w.push(.Subtotal(function), node, .Some(i.to_u32()), true) }
+        } else { w.push(.Subtotal(function), node, data, true) }
+    }
+}
+
+fn lines_of(pivot: sheet_model.Pivot, tree: Tree, side: Side) -> Vec<Row> fails { Error } {
+    let levels = if side == .Rows { pivot.rows.clone() } else { pivot.columns.clone() }
+    let has_total = if side == .Rows { pivot.total_row } else { pivot.total_column }
+    let w = Walk { side }
+    if levels.is_empty() {
+        // One line with everything.
+        if !pivot.data.is_empty() { w.push(.Item, 0, .None, true) }
+        return w.lines
+    }
+    w.walk(pivot, tree, levels, 0, 0, .None)?
+    if has_total && !tree.fields.is_empty() {
+        if has_values(levels) {
+            for i in 0..pivot.data.len() { w.push(.Grand, 0, .Some(i.to_u32()), true) }
+        } else { w.push(.Grand, 0, .None, true) }
+    }
+    w.check()?
+    w.lines
+}
+
+/// Where the labels of a level of the rows stand.
+@derive(Copy, Eq, Show)
+pub struct RowPlace {
+    pub col: u32
+    /// How far they are moved in.
+    pub indent: u32
+}
+
+/// For each level of the rows its column and how far it is moved in.
+pub fn row_places(pivot: sheet_model.Pivot) -> Vec<RowPlace> {
+    // The file counts from one step, and the last number stands for none.
+    let step = pivot.indent.saturating_add(1) % 128
+    let at = RowPlace { col: 0, indent: 0 }
+    let places: Vec<RowPlace> = Vec.with_capacity(pivot.rows.len())
+    for level in pivot.rows {
+        places.push(at)
+        if is_compact(pivot, level) { at.indent += step } else { at = RowPlace { col: at.col + 1, indent: 0 } }
+    }
+    places
+}
+
+fn is_compact(pivot: sheet_model.Pivot, level: sheet_model.PivotAxis) -> bool {
+    match level {
+        .Field(field) => pivot.fields[field.to_u64()].is_compact()
+        .Values => pivot.compact && pivot.outline
+    }
+}
+
+fn is_outline(pivot: sheet_model.Pivot, level: sheet_model.PivotAxis) -> bool {
+    match level {
+        .Field(field) => pivot.fields[field.to_u64()].outline
+        .Values => pivot.outline
+    }
+}
+
+struct Painter {
+    cells: Vec<Placed> = []
+    /// The names of the items of each field that is used.
+    labels: Vec<Labels> = []
+    /// For each field its place in that list and one more, or zero.
+    known: Vec<u32>
+}
+
+fn Painter.new(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache) -> Painter {
+    let own = Painter { known: Vec.filled(cache.fields.len(), 0) }
+    for field in fields_of(pivot.rows) { own.learn(pivot, cache, field) }
+    for field in fields_of(pivot.columns) { own.learn(pivot, cache, field) }
+    for page in pivot.pages { own.learn(pivot, cache, page.field) }
+    own
+}
+
+fn Painter.learn(mut p: Painter, pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32) {
+    if p.known[field.to_u64()] > 0 { return }
+    p.labels.push(Labels.new(pivot, cache, field))
+    p.known[field.to_u64()] = p.labels.len().to_u32()
+}
+
+fn Painter.labels_of(p: Painter, field: u32) -> view Labels { p.labels[p.known[field.to_u64()].to_u64() - 1] }
+
+fn Painter.text(mut p: Painter, row: u32, col: u32, text: str, role: Role) {
+    p.cells.push(Placed { row, col, value: .Text(text.clone()), role })
+}
+
+/// What a label shows, and its number format.
+struct Shown { value: sheet_model.Value, format: Option<str> = .None }
+
+fn data_name(pivot: sheet_model.Pivot, data: u32) -> str { if data.to_u64() < pivot.data.len() { pivot.data[data.to_u64()].name.clone() } else { "" } }
+
+/// The label of an item: a number or date where the data has one, otherwise text.
+fn Painter.label(p: Painter, pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, level: sheet_model.PivotAxis, place: u32) -> Shown {
+    let .Field(field) = level else { return Shown { value: .Text(data_name(pivot, place)) } }
+    let items = pivot.fields[field.to_u64()].items.view_of()
+    let own = cache.fields[field.to_u64()]
+    let shown = own.shown_items()
+    if place.to_u64() < items.len() && items[place.to_u64()].caption.is_none() && items[place.to_u64()].item.to_u64() < shown.len() {
+        let value = shown[items[place.to_u64()].item.to_u64()]
+        if value is .Number(_) || value is .Date(_) {
+            let format = item_format(value, own.format)
+            return Shown { value: value.value(), format: if format == "General" { .None } else { .Some(format) } }
+        }
+        if value is .Bool(_) || value is .Error(_) { return Shown { value: value.value() } }
+    }
+    Shown { value: .Text(p.labels_of(field).text(pivot, cache, place)) }
+}
+
+/// The number format of an item in a label.
+fn item_format(item: sheet_model.CacheItem, format: str) -> str {
+    if item is .Date(_) && format == "General" { "m/d/yyyy" } else { format.clone() }
+}
+
+/// What a total is called.
+fn Painter.total(p: Painter, pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, row: Row, levels: Vec<sheet_model.PivotAxis>) -> str {
+    let depth = row.line.path.len()
+    let with_data: Option<u32> = if has_values(levels.view_of()[std.num.min(depth, levels.len())..levels.len()]) { row.data } else { .None }
+    let .Subtotal(function) = row.line.kind else {
+        if with_data is .Some(data) { return "Total ${data_name(pivot, data)}" }
+        return pivot.captions.grand.clone() ?? "Grand Total"
+    }
+    let place = row.line.path[depth - 1]
+    let item = match levels[depth - 1] { .Field(field) => p.labels_of(field).text(pivot, cache, place), .Values => data_name(pivot, place) }
+    if with_data is .Some(data) { return "$item ${data_name(pivot, data)}" }
+    match function { .Some(own) => "$item ${own.caption()}", .None => "$item Total" }
+}
+
+/// Where the label of a level stands on a line.
+@derive(Copy)
+struct Corner { row: u32, col: u32, role: Role }
+
+/// Writes the labels of the line `at`. `place` gives the cell of a level.
+fn Painter.line(
+    mut p: Painter
+    pivot: sheet_model.Pivot
+    cache: sheet_model.PivotCache
+    rows: Vec<Row>
+    at: u64
+    levels: Vec<sheet_model.PivotAxis>
+    place: |u64| -> Corner
+) {
+    let row = rows[at]
+    match row.line.kind {
+        .Blank => {}
+        .Grand | .Subtotal(_) => {
+            let corner = place(row.line.path.len().saturating_sub(1))
+            p.text(corner.row, corner.col, p.total(pivot, cache, row, levels), corner.role)
+        }
+        .Item => {
+            let shared: u64 = if at > 0 { shared_levels(rows[at - 1].line, row.line) } else { 0 }
+            for level in 0..row.line.path.len() {
+                let repeats = match levels[level] {
+                    .Field(field) => pivot.fields[field.to_u64()].repeat_labels && !pivot.fields[field.to_u64()].is_compact()
+                    .Values => false
+                }
+                if level < shared && !repeats { continue }
+                let label = p.label(pivot, cache, levels[level], row.line.path[level])
+                let corner = place(level)
+                p.cells.push(Placed { row: corner.row, col: corner.col, value: label.value, format: label.format, role: corner.role })
+            }
+        }
+    }
+}
+
+/// How many levels a line shares with the one before it, which are not written again.
+pub fn shared_levels(before: sheet_model.PivotLine, line: sheet_model.PivotLine) -> u64 {
+    let most = std.num.min(before.path.len(), line.path.len().saturating_sub(1))
+    let shared: u64 = 0
+    while shared < most && before.path[shared] == line.path[shared] { shared += 1 }
+    shared
+}
+
+/// Works the pivot table out: settles its items, and sets its lines and the size of its area. `moment` is what formulas and
+/// filters such as "last week" count from.
+pub fn lay_out(mut pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, data: Data, moment: sheet_formulas.Moment) -> Layout fails { Error } {
+    if pivot.why_only_excel(cache) is .Some(reason) { fail error(reason) }
+    settle(mut pivot, cache, data)
+    if why_not(pivot, cache) is .Some(reason) { fail error(reason) }
+    let painter = Painter.new(pivot, cache)
+    let layout = Layout { pages: painter.pages(pivot, cache) }
+    if pivot.is_empty() {
+        pivot.first_header_row = 0
+        pivot.first_data_row = 0
+        pivot.first_data_col = 0
+        pivot.row_lines.clear()
+        pivot.column_lines.clear()
+        layout.rows = EMPTY_ROWS
+        layout.cols = EMPTY_COLS
+        return layout
+    }
+    let needs = needs_of(pivot, cache)?
+    let sums = add_up(pivot, cache, data, needs.measures, moment)?
+    let rows = lines_of(pivot, sums.rows, .Rows)?
+    let columns = lines_of(pivot, sums.columns, .Columns)?
+    if rows.len() * columns.len() > sheet_model.MAX_PIVOT_CELLS || columns.len() > sheet_model.MAX_COLS.to_u64() { fail error(TOO_MANY_VALUES) }
+    let values = Values.new(pivot, sums, needs.formulas, moment)?
+
+    let places = row_places(pivot)
+    // Values of columns without rows still have a name in front.
+    let label_cols: u32 = if !places.is_empty() { places[places.len() - 1].col + 1 } else if has_field(pivot.columns) { 1 } else { 0 }
+    let only_values = pivot.columns.len() == 1 && has_values(pivot.columns) && pivot.hides_values_row
+    let has_column_fields = !pivot.columns.is_empty() && !only_values
+    let first_data_row: u32 = if has_column_fields { 1 + pivot.columns.len().to_u32() } else { 1 }
+
+    if pivot.show_headers { painter.headings(pivot, cache, places, first_data_row, has_column_fields, label_cols, columns.len()) }
+    if pivot.data.len() == 1 {
+        let name = pivot.data[0].name.clone()
+        if !has_column_fields { painter.text(0, label_cols, name, .ValueName) } else if pivot.rows.is_empty() {
+            painter.text(first_data_row, 0, name, .ValueName)
+        } else { painter.text(0, 0, name, .ValueName) }
+    }
+
+    for at in 0..rows.len() {
+        painter.line(pivot, cache, rows, at, pivot.rows) { level =>
+            let own = if level < places.len() { places[level] } else { RowPlace { col: 0, indent: 0 } }
+            Corner { row: first_data_row + at.to_u32(), col: own.col, role: .RowLabel { indent: own.indent } }
+        }
+    }
+    if !pivot.columns.is_empty() {
+        for at in 0..columns.len() {
+            painter.line(pivot, cache, columns, at, pivot.columns) { level =>
+                let role: Role = if pivot.columns[level] is .Values { .ValueName } else { .ColumnLabel }
+                Corner { row: if only_values { 0 } else { 1 + level.to_u32() }, col: label_cols + at.to_u32(), role }
+            }
+        }
+    }
+
+    let missing: Option<sheet_model.Value> = match pivot.captions.missing {
+        .Some(text) => .Some(missing_value(text))
+        .None => .None
+    }
+    painter.cells.reserve(rows.len() * columns.len())
+    for r in 0..rows.len() {
+        if !rows[r].has_values { continue }
+        for c in 0..columns.len() {
+            let own = (rows[r].data ?? columns[c].data ?? 0).to_u64()
+            if own >= pivot.data.len() { continue }
+            let function = own_function(rows[r].line)
+            if function.is_none() { function = own_function(columns[c].line) }
+            let value = values.value(pivot, Spot { row: rows[r].node, column: columns[c].node }, own, function)?
+            if value is .Error(_) && pivot.captions.error is .Some(text) { value = .Text(text.clone()) }
+            if value is .Empty && missing is .Some(other) { value = other.clone() }
+            painter.cells.push(Placed { row: first_data_row + r.to_u32(), col: label_cols + c.to_u32(), value, format: pivot.data[own].format.clone(), role: .Value })
+        }
+    }
+
+    if pivot.merge_labels {
+        merge_labels(pivot, rows, pivot.rows, mut layout.merges) { level, first, last =>
+            let col = places[level].col
+            // A label that shares its column stands above the others, not beside them.
+            let is_alone = (level + 1 >= places.len() || places[level + 1].col != col) && (level == 0 || places[level - 1].col != col)
+            if !is_alone || is_outline(pivot, pivot.rows[level]) { return .None }
+            let end = if last.is_some() { col } else { label_cols - 1 }
+            .Some(sheet_model.Area.new(first_data_row + first.to_u32(), col, first_data_row + (last ?? first).to_u32(), end))
+        }
+        if !only_values {
+            merge_labels(pivot, columns, pivot.columns, mut layout.merges) { level, first, last =>
+                let row = 1 + level.to_u32()
+                let end = if last.is_some() { row } else { first_data_row - 1 }
+                .Some(sheet_model.Area.new(row, label_cols + first.to_u32(), end, label_cols + (last ?? first).to_u32()))
+            }
+        }
+    }
+    layout.rows = first_data_row + rows.len().to_u32()
+    layout.cols = std.num.max(label_cols + columns.len().to_u32(), 1)
+    layout.cells = std.mem.take(mut painter.cells)
+    pivot.first_header_row = if only_values { 0 } else { 1 }
+    pivot.first_data_row = first_data_row
+    pivot.first_data_col = label_cols
+    pivot.row_lines = only_lines(move rows)
+    pivot.column_lines = only_lines(move columns)
+    layout
+}
+
+fn only_lines(move rows: Vec<Row>) -> Vec<sheet_model.PivotLine> {
+    let out: Vec<sheet_model.PivotLine> = Vec.with_capacity(rows.len())
+    for row in move rows { out.push(row.line) }
+    out
+}
+
+fn has_field(axis: [sheet_model.PivotAxis]) -> bool {
+    for level in axis { if level is .Field(_) { return true } }
+    false
+}
+
+/// What stands in cells without a value: a number, or text.
+fn missing_value(text: str) -> sheet_model.Value {
+    if sheet_model.parse_float(sheet_model.trim(text)) is .Some(v) { if std.f64.is_finite(v) { return .Number(v) } }
+    .Text(text.clone())
+}
+
+/// The names of the fields above the labels.
+fn Painter.headings(
+    mut p: Painter
+    pivot: sheet_model.Pivot
+    cache: sheet_model.PivotCache
+    places: Vec<RowPlace>
+    first_data_row: u32
+    has_column_fields: bool
+    label_cols: u32
+    columns: u64
+) {
+    for level in 0..places.len() {
+        let col = places[level].col
+        if level > 0 && places[level - 1].col == col { continue }
+        let text = match pivot.rows[level] { .Field(field) => pivot.field_name(cache, field), .Values => pivot.captions.values.clone() }
+        if is_compact(pivot, pivot.rows[level]) && col == 0 { text = pivot.captions.rows.clone() ?? "Row Labels" }
+        p.text(first_data_row - 1, col, text, .Heading)
+    }
+    if !has_column_fields { return }
+    // A heading past the last column would lie outside of the table.
+    for level in 0..std.num.min(pivot.columns.len(), columns) {
+        let own = pivot.columns[level]
+        let col = label_cols + level.to_u32()
+        match own {
+            .Field(field) => {
+                if is_compact(pivot, own) {
+                    if level == 0 { p.text(0, col, pivot.captions.columns.clone() ?? "Column Labels", .Heading) }
+                    return
+                }
+                p.text(0, col, pivot.field_name(cache, field), .Heading)
+            }
+            .Values => p.text(0, col, pivot.captions.values, .Heading)
+        }
+    }
+}
+
+/// Finds the cells that labels take together. `area` gives them for a level from the first to the last line of an item, or for
+/// the one line of a total.
+fn merge_labels(
+    pivot: sheet_model.Pivot
+    lines: Vec<Row>
+    levels: Vec<sheet_model.PivotAxis>
+    mut out: Vec<sheet_model.Area>
+    area: |u64, u64, Option<u64>| -> Option<sheet_model.Area>
+) {
+    let found: Vec<(u64, u64, Option<u64>)> = []
+    for at in 0..lines.len() {
+        let line = lines[at].line
+        if line.kind is .Grand || line.kind is .Subtotal(_) { found.push((line.path.len().saturating_sub(1), at, .None)) }
+        if line.kind != .Item { continue }
+        for level in 0..std.num.min(line.path.len(), levels.len()) {
+            let repeats = match levels[level] { .Field(field) => pivot.fields[field.to_u64()].repeat_labels, .Values => false }
+            if repeats || level + 1 == levels.len() || (at > 0 && is_same_item_line(lines[at - 1].line, line, level)) { continue }
+            let last = at
+            while last + 1 < lines.len() && is_same_item_line(lines[last + 1].line, line, level) { last += 1 }
+            found.push((level, at, .Some(last)))
+        }
+    }
+    for own in found {
+        if area(own.0, own.1, own.2) is .Some(cells) { if cells.cells() > 1 { out.push(cells) } }
+    }
+}
+
+/// Whether another line is about the same item of a level.
+fn is_same_item_line(other: sheet_model.PivotLine, line: sheet_model.PivotLine, level: u64) -> bool {
+    if other.kind != .Item || other.path.len() <= level { return false }
+    for i in 0..=level { if other.path[i] != line.path[i] { return false } }
+    true
+}
+
+fn own_function(line: sheet_model.PivotLine) -> Option<sheet_model.PivotFunction> { if line.kind is .Subtotal(function) { function } else { .None } }
+
+/// The names of the filters and what they show.
+fn Painter.pages(p: Painter, pivot: sheet_model.Pivot, cache: sheet_model.PivotCache) -> Vec<PlacedPage> {
+    let out: Vec<PlacedPage> = []
+    for page in pivot.pages {
+        let items = pivot.fields[page.field.to_u64()].items.view_of()
+        let shown_count: u64 = 0
+        let only: Option<u32> = .None
+        for item in items {
+            if item.hidden { continue }
+            shown_count += 1
+            only = .Some(item.item)
+        }
+        // One item that is left of several is shown by its name.
+        let chosen: Option<u32> = if page.item.is_some() { page.item } else if shown_count == 1 && items.len() > 1 { only } else { .None }
+        let label = Shown { value: .Text(if shown_count < items.len() { "(Multiple Items)" } else { "(All)" }) }
+        if chosen is .Some(item) {
+            label = if place_of_item(pivot, page.field, item) is .Some(place) { p.label(pivot, cache, .Field(page.field), place) } else {
+                let own = cache.fields[page.field.to_u64()].shown_items()
+                Shown { value: .Text(if item.to_u64() < own.len() { own[item.to_u64()].text(p.labels_of(page.field).formats, pivot.date1904) } else { "" }) }
+            }
+        }
+        out.push(PlacedPage {
+            name: Placed { row: 0, col: 0, value: .Text(pivot.field_name(cache, page.field)), role: .RowLabel { indent: 0 } }
+            choice: Placed { row: 0, col: 0, value: label.value, format: label.format, role: .Heading }
+        })
+    }
+    out
+}

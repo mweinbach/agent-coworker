@@ -1,5 +1,60 @@
 /// `sheet_pivots`: pivot tables: what a file says about them, and the work of filling them again.
 ///
-/// Different from Rust on purpose:
-/// - Nothing yet.
+/// - [[read_all]] adds the pivot tables of a file to a workbook. Each names its cache by its place in
+///   [[sheet_model.Workbook.pivot_caches]], so most functions take a pivot table and its cache. [[all]] and [[find]] say where
+///   they are.
+/// - [[from_records]] takes the rows from the file's own copy, and [[from_source]] from the cells they came from. The second is
+///   a refresh: [[moves]] and [[rebase]] bring the pivot table in line with the new lists of items.
+/// - [[apply]] changes a pivot table in the way of a [[Wish]], which operations give as JSON. [[choose_like]] and [[let_go]]
+///   are for slicers.
+/// - [[lay_out]] works everything out and says what each cell shows. It also puts the items in order and sets the lines, so
+///   the pivot table can be written after it.
+/// - [[write_table]], [[write_cache]] and [[write_records]] write the three parts. What they do not understand stays there.
+/// - [[find_rows]], [[align_dates]] and [[check_fields]] are for rows from another workbook that somebody chose.
+/// - [[describe]] says in words what a pivot table shows, [[PivotParts]] how its style looks, and [[items_with_data]] which
+///   items a slicer shows as empty.
+///
+/// This is how a change goes. Nothing here touches the cells of the pivot table: that is for whoever edits the workbook.
+///
+/// ```text
+/// from_records or from_source, moves, rebase -> apply -> lay_out -> area and cells -> write_table, write_cache, write_records
+/// ```
+///
+/// ## How it is worked out
+///
+/// - Records are columns of numbers, each the place of an item in the list of its field ([[Data]]). A part with a million
+///   records is read as a stream and never becomes a tree.
+/// - The records are looked at once to find which of them the filters keep, and once to find the line and column of each and
+///   to add it up. Nothing searches in a list for each record. Totals of outer groups are put together from inner ones where
+///   a function allows it.
+/// - The clock is not read. What depends on today takes a [[sheet_formulas.Moment]] or the number of the day.
+///
+/// ## Limits
+///
+/// Records, items, fields and cells have the limits of [[sheet_model]]. An axis has at most 256 levels, its lines as many as a
+/// sheet has rows and 32 million numbers in all. Filters, formulas and values that look at others have an amount of work.
+/// More than that is refused in words.
+///
+/// ## Different from Rust on purpose
+///
+/// - Pivot tables are named by their place ([[PivotPlace]]), and writing and [[items_with_data]] can fail.
+/// - A records part that is cut off or empty is refused. Rust quietly takes the records before the end.
+/// - A pivot table with a field in two places keeps its values and says why. Rust stops the program or shows wrong sums.
+/// - Numbers of items that are 2^32 or more name nothing. Rust cuts them off, and they name another item.
+/// - What stands inside of a value of a record belongs to it, and is not counted as a value.
+/// - A cache part that cannot be read is not read again for every pivot table that uses it.
+/// - An item that is named twice in "order" is there once. In Rust its lines are there twice.
+/// - Calculated items are also shown when the pivot table has no values.
+/// - A field whose records have no values counts as empty. Rust stops the program for a few of them.
+/// - Large and small letters follow Unicode's mapping of one character to one.
+/// - Items are looked up in an index, also for running totals, ranks and headings, where Rust searches lists for each of them.
+/// - Names in the formulas of calculated fields count as at least two characters toward their limit.
 namespace sheet_pivots
+
+/// Why something about a pivot table cannot be read or done, in words for the person who uses the app.
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+fn error(message: str) -> Error { Error { message: message.clone() } }
+
+const TOO_LARGE: str = "The data of the pivot table is too large to work out here."

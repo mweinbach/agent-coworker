@@ -1,0 +1,128 @@
+/// How quick a pivot table of 1,000,000 records is. `blood bench -k sheet_pivots --samples 5`. The `speed` test in
+/// `crates/cowork-office/src/blood_interop/sheet_pivots.rs` measures the same in Rust.
+namespace sheet_pivots
+
+const BENCH_RECORDS: u32 = 1_000_000
+
+/// Xorshift, as in the Rust test.
+@overflow(wrap)
+fn bench_below(mut state: u64, count: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    state % count
+}
+
+fn bench_book(records: u32) -> sheet_model.Workbook {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    book.styles.push(sheet_model.Style { number_format: "m/d/yyyy" })
+    let sheet = sheet_model.Sheet { name: "My data" }
+    let heads: [str; 8] = ["Region", "Product", "Item", "Day", "Customer", "Sales", "Units", "Price"]
+    for col in 0..heads.len { sheet.rows.set_value(0, col.to_u32(), .Text(heads[col].clone())) }
+    let state: u64 = 0x9e37_79b9_7f4a_7c15
+    for row in 1..=records {
+        sheet.rows.set_value(row, 0, .Text("Region ${bench_below(mut state, 12)}"))
+        sheet.rows.set_value(row, 1, .Text("Product ${bench_below(mut state, 30)}"))
+        sheet.rows.set_value(row, 2, .Text("Item ${bench_below(mut state, 40)}"))
+        sheet.rows.set(row, 3, sheet_model.CellData { value: .Number(45_292.0 + bench_below(mut state, 366).to_f64()), style: 1 })
+        sheet.rows.set_value(row, 4, .Text("Customer ${bench_below(mut state, 100_000)}"))
+        sheet.rows.set_value(row, 5, .Number(bench_below(mut state, 1_000_000).to_f64() / 4.0))
+        sheet.rows.set_value(row, 6, .Number(bench_below(mut state, 100).to_f64()))
+        sheet.rows.set_value(row, 7, .Number(bench_below(mut state, 5000).to_f64() / 8.0))
+    }
+    book.sheets.push(sheet)
+    book
+}
+
+const BENCH_WISH: str = """
+{"rows": ["Region", "Product", "Item"], "columns": ["Day"], "filters": ["Customer"],
+"values": ["Sales", {"field": "Units", "function": "average"}, {"field": "Customer", "function": "count"}, {"field": "Price", "function": "max"}],
+"fields": {"Day": {"group": {"by": "months"}},
+"Product": {"filter": {"by": "label", "is": "not_contains", "value": "Product 1"}},
+"Item": {"filter": {"by": "value", "is": ">", "value": 1000, "of": "Sum of Sales"}},
+"Customer": {"hide": ["Customer 5", "Customer 77", "Customer 9999"]}}}
+"""
+
+struct BenchTable { pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, data: Data }
+
+fn bench_source(book: sheet_model.Workbook) -> sheet_model.PivotCache {
+    sheet_model.PivotCache { id: 7, source: .Range { sheet: "My data", area: book.sheets[0].used_area() ?? sheet_model.Area.cell(0, 0) } }
+}
+
+/// Three fields in the rows, one in the columns, four values and three kinds of filters.
+fn bench_table(records: u32) -> BenchTable fails { Error, std.json.Bad } {
+    let book = bench_book(records)
+    let fresh = from_source(bench_source(book), book) { _field => false }?
+    let cache = fresh.cache.clone()
+    let pivot = sheet_model.Pivot {
+        name: "Pivot", part: "table", area: sheet_model.Area.cell(9, 1), fields: Vec.filled(cache.fields.len(), sheet_model.PivotField {})
+        total_row: true, total_column: true, show_headers: true, compact: true, outline: true, fits_columns: true, hides_values_row: true
+    }
+    apply(mut pivot, mut cache, Wish.from_json(std.json.Value.parse(BENCH_WISH)?)?)?
+    let data = fresh.data.clone()
+    while data.columns.len() < cache.fields.len() { data.columns.push([]) }
+    for field in mut cache.fields { field.lists_items = field.is_stored }
+    BenchTable { pivot, cache, data }
+}
+
+fn bench_records(known: sheet_model.PivotCache, book: sheet_model.Workbook) -> u64 {
+    let fresh = from_source(known, book) { _field => false } catch { Error { .. } => return 0 }
+    fresh.data.records
+}
+
+fn bench_cells(mut t: BenchTable) -> u64 {
+    let layout = lay_out(mut t.pivot, t.cache, t.data, sheet_formulas.Moment {}) catch { Error { .. } => return 0 }
+    layout.cells.len()
+}
+
+fn bench_read(cache: sheet_model.PivotCache, records: str) -> u64 {
+    let filled = from_records(cache.clone(), records, false) catch { Error { .. } => return 0 }
+    filled.data.records
+}
+
+fn bench_items(t: BenchTable) -> u64 {
+    let items = items_with_data(t.pivot, t.cache, t.data, 4, 0.0) catch { Error { .. } => return 0 }
+    items.len()
+}
+
+/// Takes the records from the cells.
+pub fn bench_from_cells(mut b: std.perf.Bencher) -> u64 {
+    let book = bench_book(BENCH_RECORDS)
+    let known = bench_source(book)
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(bench_records(known, book)) }
+    acc
+}
+
+/// Adds everything up and lays it out.
+pub fn bench_lay_out(mut b: std.perf.Bencher) -> u64 {
+    let t = bench_table(BENCH_RECORDS) catch { Error { .. } => return 0, std.json.Bad { .. } => return 0 }
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(bench_cells(mut t)) }
+    acc
+}
+
+/// Writes the part with the records.
+pub fn bench_write_records(mut b: std.perf.Bencher) -> u64 {
+    let t = bench_table(BENCH_RECORDS) catch { Error { .. } => return 0, std.json.Bad { .. } => return 0 }
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add((write_records(t.cache, t.data, false, 1 << 30) ?? "").len()) }
+    acc
+}
+
+/// Reads the part with the records.
+pub fn bench_read_records(mut b: std.perf.Bencher) -> u64 {
+    let t = bench_table(BENCH_RECORDS) catch { Error { .. } => return 0, std.json.Bad { .. } => return 0 }
+    let records = write_records(t.cache, t.data, false, 1 << 30) ?? ""
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(bench_read(t.cache, records)) }
+    acc
+}
+
+/// Finds the items of the field with the most of them that have records.
+pub fn bench_items_with_data(mut b: std.perf.Bencher) -> u64 {
+    let t = bench_table(BENCH_RECORDS) catch { Error { .. } => return 0, std.json.Bad { .. } => return 0 }
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(bench_items(t)) }
+    acc
+}

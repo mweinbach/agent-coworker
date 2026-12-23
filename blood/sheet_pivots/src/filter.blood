@@ -1,0 +1,423 @@
+/// Filters by name, date, value, and rank: how the file stores them, how they are asked for, and which items they keep.
+namespace sheet_pivots
+
+const NEWEST: str = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/main"
+/// The extension that says that a filter by date looks at whole days.
+const DAY_EXTENSION: str = "{0605FD5F-26C8-4aeb-8148-2DB25E43C511}"
+
+struct CompareNames {
+    compare: sheet_model.FilterCompare
+    /// The name in the file after "caption" or "value".
+    file: str
+    /// The name in the file after "date", or nothing for what looks at the letters of a name.
+    date: str = ""
+    op: str
+    words: str
+}
+
+const COMPARES: [CompareNames; 14] = [
+    CompareNames { compare: .Equal, file: "Equal", date: "Equal", op: "=", words: "is" },
+    CompareNames { compare: .NotEqual, file: "NotEqual", date: "NotEqual", op: "<>", words: "is not" },
+    CompareNames { compare: .Greater, file: "GreaterThan", date: "NewerThan", op: ">", words: "is greater than" },
+    CompareNames { compare: .GreaterOrEqual, file: "GreaterThanOrEqual", date: "NewerThanOrEqual", op: ">=", words: "is at least" },
+    CompareNames { compare: .Less, file: "LessThan", date: "OlderThan", op: "<", words: "is less than" },
+    CompareNames { compare: .LessOrEqual, file: "LessThanOrEqual", date: "OlderThanOrEqual", op: "<=", words: "is at most" },
+    CompareNames { compare: .Between, file: "Between", date: "Between", op: "between", words: "is between" },
+    CompareNames { compare: .NotBetween, file: "NotBetween", date: "NotBetween", op: "not_between", words: "is not between" },
+    CompareNames { compare: .BeginsWith, file: "BeginsWith", op: "begins_with", words: "begins with" },
+    CompareNames { compare: .NotBeginsWith, file: "NotBeginsWith", op: "not_begins_with", words: "does not begin with" },
+    CompareNames { compare: .EndsWith, file: "EndsWith", op: "ends_with", words: "ends with" },
+    CompareNames { compare: .NotEndsWith, file: "NotEndsWith", op: "not_ends_with", words: "does not end with" },
+    CompareNames { compare: .Contains, file: "Contains", op: "contains", words: "contains" },
+    CompareNames { compare: .NotContains, file: "NotContains", op: "not_contains", words: "does not contain" },
+]
+
+fn names_of(compare: sheet_model.FilterCompare) -> CompareNames {
+    for names in COMPARES { if names.compare == compare { return names.clone() } }
+    COMPARES[0].clone()
+}
+
+/// How operations name a comparison.
+pub fn compare_op_name(compare: sheet_model.FilterCompare) -> str { names_of(compare).op }
+
+/// How people say it.
+pub fn compare_words(compare: sheet_model.FilterCompare) -> str { names_of(compare).words }
+
+/// Whether it needs a second value.
+fn is_range(compare: sheet_model.FilterCompare) -> bool { compare is .Between | .NotBetween }
+
+fn number_fits(compare: sheet_model.FilterCompare, value: f64, first: f64, second: f64) -> bool {
+    match compare {
+        .Equal => value == first
+        .NotEqual => value != first
+        .Greater => value > first
+        .GreaterOrEqual => value >= first
+        .Less => value < first
+        .LessOrEqual => value <= first
+        .Between => value >= first && value <= second
+        .NotBetween => value < first || value > second
+        _ => true
+    }
+}
+
+/// What a filter by date makes of a value: whether it stays. None for other filters.
+pub fn keeps_date(kind: sheet_model.PivotFilterKind, date: Option<f64>, now: f64, date1904: bool) -> Option<bool> {
+    match kind {
+        .Date { compare, first, second, whole_days } => {
+            let v = date ?? return .Some(false)
+            .Some(if whole_days { number_fits(compare, v.floor(), first.floor(), second.floor()) } else { number_fits(compare, v, first, second) })
+        }
+        .Period(period) => .Some(if date is .Some(v) { period.contains(v, now, date1904) } else { false })
+        _ => .None
+    }
+}
+
+fn compare_named(name: str, by_date: bool) -> Option<sheet_model.FilterCompare> {
+    for names in COMPARES { if name == (if by_date { names.date } else { names.file }) { return .Some(names.compare) } }
+    .None
+}
+
+/// The numbers a filter compares with. A list stands for one that has to be equal.
+fn read_filter_numbers(x: office_files.Xml, column: Option<office_files.NodeId>) -> Option<(f64, f64)> {
+    let own = column?
+    let list = (x.child(own, "customFilters") ?? x.child(own, "filters")?)
+    let first = x.first_element(list)?
+    let number = x.number(first, "val")?
+    let second = x.next_element(first) ?? return .Some((number, number))
+    .Some((number, x.number(second, "val") ?? number))
+}
+
+/// Reads a filter. None for one that is not understood here.
+fn read_filter(x: office_files.Xml, e: office_files.NodeId, fields: u64, data: u64) -> Option<sheet_model.PivotFilter> {
+    let field = place_in_list(x, e, "fld", fields)?
+    let name = x.attr(e, "type")?
+    let column = x.path(e, ["autoFilter", "filterColumn"])
+    let kind: sheet_model.PivotFilterKind = if name.starts_with("caption") {
+        .Name { compare: compare_named(name[7..name.len()], false)?, first: own_text(x, e, "stringValue1")?, second: own_text(x, e, "stringValue2") ?? "" }
+    } else if name.starts_with("value") {
+        let (first, second) = read_filter_numbers(x, column)?
+        .Value { compare: compare_named(name[5..name.len()], false)?, first, second }
+    } else if name.starts_with("date") {
+        let (first, second) = read_filter_numbers(x, column)?
+        let is_whole_days = false
+        for ext in all_in(x, x.child(e, "extLst"), "ext") {
+            if x.child(ext, "pivotFilter") is .Some(own) { is_whole_days = is_whole_days || flag_or(x, own, "useWholeDay", false) }
+        }
+        .Date { compare: compare_named(name[4..name.len()], true)?, first, second, whole_days: is_whole_days }
+    } else if sheet_model.Period.from_file(name) is .Some(period) {
+        .Period(period)
+    } else {
+        let rank = x.child(column?, "top10")?
+        let v = x.number(rank, "val")?
+        let top = flag_or(x, rank, "top", true)
+        match name {
+            "count" => .Top { count: v, top }
+            "percent" => .TopPercent { percent: v, top }
+            "sum" => .TopSum { sum: v, top }
+            _ => return .None
+        }
+    }
+    let measure = count_or(x, e, "iMeasureFld", 0)
+    if kind.needs_value() && measure.to_u64() >= data { return .None }
+    .Some(sheet_model.PivotFilter { field, kind, measure })
+}
+
+/// Text in a pattern where * and ? stand for others.
+fn escape_pattern(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        // The bytes of other characters are never these.
+        if text.byte(i) == '*' || text.byte(i) == '?' || text.byte(i) == '~' { out.push("~") }
+        if text.is_char_boundary(i) { out.push(text[i..i + std.text.decode_char(text, i).len]) }
+    }
+    out
+}
+
+fn push_condition(mut m: Markup, operator: str, value: str) {
+    m.start("customFilter")
+    if operator != "equal" { m.attr("operator", operator) }
+    m.attr("val", value)
+    m.end()
+}
+
+/// The conditions of a comparison, as the filters of cells store them.
+fn push_conditions(mut m: Markup, compare: sheet_model.FilterCompare, first: str, second: str) {
+    m.start("customFilters")
+    if compare == .Between { m.attr("and", "1") }
+    match compare {
+        .Equal => push_condition(mut m, "equal", first)
+        .NotEqual => push_condition(mut m, "notEqual", first)
+        .Greater => push_condition(mut m, "greaterThan", first)
+        .GreaterOrEqual => push_condition(mut m, "greaterThanOrEqual", first)
+        .Less => push_condition(mut m, "lessThan", first)
+        .LessOrEqual => push_condition(mut m, "lessThanOrEqual", first)
+        .Between => {
+            push_condition(mut m, "greaterThanOrEqual", first)
+            push_condition(mut m, "lessThanOrEqual", second)
+        }
+        .NotBetween => {
+            push_condition(mut m, "lessThan", first)
+            push_condition(mut m, "greaterThan", second)
+        }
+        .BeginsWith => push_condition(mut m, "equal", "${escape_pattern(first)}*")
+        .NotBeginsWith => push_condition(mut m, "notEqual", "${escape_pattern(first)}*")
+        .EndsWith => push_condition(mut m, "equal", "*${escape_pattern(first)}")
+        .NotEndsWith => push_condition(mut m, "notEqual", "*${escape_pattern(first)}")
+        .Contains => push_condition(mut m, "equal", "*${escape_pattern(first)}*")
+        .NotContains => push_condition(mut m, "notEqual", "*${escape_pattern(first)}*")
+    }
+    m.end()
+}
+
+@derive(Copy)
+struct Rank { value: f64, top: bool, percent: bool = false }
+
+fn push_rank(mut m: Markup, rank: Rank) {
+    m.start("top10")
+    if !rank.top { m.attr("top", "0") }
+    if rank.percent { m.attr("percent", "1") }
+    m.number("val", rank.value)
+    m.number("filterVal", rank.value)
+    m.end()
+}
+
+fn filter_type(kind: sheet_model.PivotFilterKind) -> str {
+    match kind {
+        .Name { compare, .. } => "caption${names_of(compare).file}"
+        .Value { compare, .. } => "value${names_of(compare).file}"
+        .Date { compare, .. } => "date${names_of(compare).date}"
+        .Period(period) => period.file_name()
+        .Top { .. } => "count"
+        .TopPercent { .. } => "percent"
+        .TopSum { .. } => "sum"
+    }
+}
+
+/// Writes a new filter for the file. `id` tells it from the others of the pivot table.
+fn push_filter(mut m: Markup, filter: sheet_model.PivotFilter, id: u64, now: f64, date1904: bool) {
+    m.start("filter")
+    m.count("fld", filter.field.to_u64())
+    if filter.kind is .Name { compare, first, second } {
+        m.attr("stringValue1", sheet_parts.escape_text(first))
+        if is_range(compare) { m.attr("stringValue2", sheet_parts.escape_text(second)) }
+    }
+    m.attr("type", filter_type(filter.kind))
+    m.attr("evalOrder", "-1")
+    m.count("id", id)
+    if filter.kind.needs_value() { m.count("iMeasureFld", filter.measure.to_u64()) }
+    m.start("autoFilter")
+    m.attr("ref", "A1")
+    m.start("filterColumn")
+    m.count("colId", 0)
+    let is_whole_days = false
+    match filter.kind {
+        .Name { compare, first, second } => push_conditions(mut m, compare, sheet_parts.escape_text(first), sheet_parts.escape_text(second))
+        .Value { compare, first, second } => push_conditions(mut m, compare, sheet_parts.format_number(first), sheet_parts.format_number(second))
+        .Date { compare, first, second, whole_days } => {
+            is_whole_days = whole_days
+            push_conditions(mut m, compare, sheet_parts.format_number(first), sheet_parts.format_number(second))
+        }
+        .Period(period) => {
+            m.start("dynamicFilter")
+            m.attr("type", period.file_name())
+            if period.days(now, date1904) is .Some((first, end)) {
+                m.number("val", first)
+                m.number("maxVal", end)
+            }
+            m.end()
+        }
+        .Top { count, top } => push_rank(mut m, Rank { value: count, top })
+        .TopPercent { percent, top } => push_rank(mut m, Rank { value: percent, top, percent: true })
+        .TopSum { sum, top } => push_rank(mut m, Rank { value: sum, top })
+    }
+    m.end()
+    m.end()
+    if is_whole_days {
+        m.start("extLst")
+        m.start("ext")
+        m.attr("uri", DAY_EXTENSION)
+        m.attr("xmlns:x15", NEWEST)
+        m.start_full("x15:pivotFilter")
+        m.count("useWholeDay", 1)
+        m.end()
+        m.end()
+        m.end()
+    }
+    m.end()
+}
+
+fn end_name(top: bool) -> str { if top { "top" } else { "bottom" } }
+
+fn compared(kind: str, compare: sheet_model.FilterCompare, move first: Label, move second: Label) -> FilterWish {
+    FilterWish { by: kind.clone(), is: .Some(compare_op_name(compare)), value: .Some(first), and: if is_range(compare) { .Some(second) } else { .None } }
+}
+
+/// What to ask for to get a filter that is there.
+pub fn FilterWish.of(pivot: sheet_model.Pivot, filter: sheet_model.PivotFilter) -> FilterWish {
+    let wish = match filter.kind {
+        .Name { compare, first, second } => compared("label", compare, .Text(first.clone()), .Text(second.clone()))
+        .Date { compare, first, second, .. } => compared("date", compare, date_text(first, pivot.date1904), date_text(second, pivot.date1904))
+        .Period(period) => FilterWish { by: "date", is: .Some(period.op_name()) }
+        .Value { compare, first, second } => compared("value", compare, .Number(first), .Number(second))
+        .Top { count, top } => FilterWish { by: end_name(top), count: .Some(count) }
+        .TopPercent { percent, top } => FilterWish { by: end_name(top), percent: .Some(percent) }
+        .TopSum { sum, top } => FilterWish { by: end_name(top), sum: .Some(sum) }
+    }
+    if filter.kind.needs_value() && filter.measure.to_u64() < pivot.data.len() { wish.of = .Some(pivot.data[filter.measure.to_u64()].name.clone()) }
+    wish
+}
+
+/// A date as operations write it.
+pub fn date_text(serial: f64, date1904: bool) -> Label {
+    let format = if serial == serial.trunc() { "yyyy-mm-dd" } else { "yyyy-mm-dd hh:mm:ss" }
+    .Text(sheet_model.format_value(format, .Number(serial), date1904).text)
+}
+
+/// Names in quotes, with commas between them. Long lists end early.
+fn quoted_list(names: [str]) -> str {
+    let out = ""
+    for i in 0..std.num.min(names.len(), 40) {
+        if i > 0 { out.push(", ") }
+        out.push("\"${names[i]}\"")
+    }
+    out
+}
+
+fn is_same_word(a: str, b: str) -> bool { std.text.lower(sheet_model.trim(a)) == std.text.lower(sheet_model.trim(b)) }
+
+/// The value of the pivot table with this name, or the only one.
+fn value_named(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, name: Option<str>) -> u32 fails { Error } {
+    let names: Vec<str> = []
+    for i in 0..std.num.min(pivot.data.len(), 40) { names.push(pivot.data[i].name.clone()) }
+    let .Some(wanted) = name else {
+        if pivot.data.len() == 1 { return 0 }
+        if pivot.data.is_empty() { fail error("The pivot table has no values to compare. Put a field among the values first.") }
+        fail error("Say which value to compare, as \"of\": one of ${quoted_list(names)}.")
+    }
+    for i in 0..pivot.data.len() { if is_same_word(pivot.data[i].name, wanted) { return i.to_u32() } }
+    // The name of the field is enough when only one value reads it.
+    if pivot.field(cache, wanted) is .Some(field) {
+        let count: u64 = 0
+        let at: u64 = 0
+        for i in 0..pivot.data.len() {
+            if pivot.data[i].field != field { continue }
+            count += 1
+            at = i
+        }
+        if count == 1 { return at.to_u32() }
+    }
+    fail error("There is no value \"$wanted\". The values are ${quoted_list(names)}.")
+}
+
+fn number_from(label: Label) -> f64 fails { Error } {
+    let found: Option<f64> = if label is .Number(v) { .Some(v) } else { sheet_model.parse_float(sheet_model.trim(label.text())) }
+    if found is .Some(v) { if std.f64.is_finite(v) { return v } }
+    fail error("\"${label.text()}\" is not a number.")
+}
+
+/// The day and time that a label means.
+pub fn date_from(label: Label, date1904: bool) -> f64 fails { Error } {
+    if label is .Number(v) { return v }
+    let text = label.text()
+    if sheet_model.parse_date_time(text, date1904) is .Some(found) { if found.value >= 1.0 { return found.value } }
+    fail error("\"$text\" is not a date. Write dates such as \"2026-01-31\".")
+}
+
+/// The comparison that a wish names. Dates are earlier or later rather than smaller or larger.
+fn compare_of(wish: FilterWish) -> sheet_model.FilterCompare fails { Error } {
+    let given_name = sheet_model.trim(wish.is ?? "=").to_owned()
+    let name = match given_name { "==" | "equals" => "=", "!=" => "<>", "before" => "<", "after" => ">", _ => given_name.clone() }
+    let is_label = wish.by == "label"
+    let known: Vec<str> = []
+    for names in COMPARES {
+        if !is_label && names.date.is_empty() { continue }
+        if names.op == name { return names.compare }
+        known.push(names.op.clone())
+    }
+    if wish.by == "date" {
+        known.push("before")
+        known.push("after")
+        for i in 0..sheet_model.PERIOD_COUNT { known.push(sheet_model.Period.at(i).op_name()) }
+    }
+    fail error("\"$name\" is not a way to compare. Use one of ${std.text.join(known, ", ")}.")
+}
+
+struct Ends { compare: sheet_model.FilterCompare, first: Label, second: Label }
+
+fn ends_of(wish: FilterWish) -> Ends fails { Error } {
+    let compare = compare_of(wish)?
+    let first = wish.value.clone() ?? fail error("The filter needs a \"value\" to compare with, and \"and\" for the other end of \"between\".")
+    if !is_range(compare) { return Ends { compare, first: first.clone(), second: first } }
+    Ends { compare, first, second: wish.and.clone() ?? fail error("\"between\" needs the other end as \"and\".") }
+}
+
+fn is_between_zero_and(v: f64, most: f64) -> bool { v > 0.0 && v <= most }
+
+fn kind_of_wish(pivot: sheet_model.Pivot, wish: FilterWish) -> sheet_model.PivotFilterKind fails { Error } {
+    match wish.by {
+        "label" => {
+            let ends = ends_of(wish)?
+            .Name { compare: ends.compare, first: ends.first.text(), second: if is_range(ends.compare) { ends.second.text() } else { "" } }
+        }
+        "date" => {
+            if sheet_model.Period.from_op(sheet_model.trim(wish.is ?? "")) is .Some(period) { return .Period(period) }
+            let ends = ends_of(wish)?
+            let first = date_from(ends.first, pivot.date1904)?
+            let second = date_from(ends.second, pivot.date1904)?
+            let is_whole_days = first == first.trunc() && second == second.trunc()
+            .Date { compare: ends.compare, first: std.f64.min(first, second), second: std.f64.max(first, second), whole_days: is_whole_days }
+        }
+        "value" => {
+            let ends = ends_of(wish)?
+            let first = number_from(ends.first)?
+            let second = number_from(ends.second)?
+            .Value { compare: ends.compare, first: std.f64.min(first, second), second: std.f64.max(first, second) }
+        }
+        "top" | "bottom" => {
+            let top = wish.by == "top"
+            let given_count = (if wish.count.is_some() { 1u8 } else { 0 }) + (if wish.percent.is_some() { 1u8 } else { 0 }) + (if wish.sum.is_some() { 1u8 } else { 0 })
+            if given_count == 1 {
+                if wish.count is .Some(count) && is_between_zero_and(count, 1e6) { return .Top { count: std.f64.max(count.floor(), 1.0), top } }
+                if wish.percent is .Some(percent) && is_between_zero_and(percent, 100.0) { return .TopPercent { percent, top } }
+                if wish.sum is .Some(sum) && std.f64.is_finite(sum) { return .TopSum { sum, top } }
+            }
+            fail error("A filter by \"${wish.by}\" needs one of \"count\" (a number of items), \"percent\" (more than 0, up to 100), or \"sum\".")
+        }
+        _ => fail error("A filter cannot be by \"${wish.by}\". Use \"label\", \"date\", \"value\", \"top\", or \"bottom\".")
+    }
+}
+
+/// Replaces the filters of a field, and removes them when none are wanted.
+fn set_filters(mut pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32, wishes: [FilterWish]) fails { Error } {
+    let axis = sheet_model.PivotAxis.Field(field)
+    let is_placed = pivot.rows.contains(axis) || pivot.columns.contains(axis)
+    let is_all_dates = true
+    for wish in wishes { is_all_dates = is_all_dates && wish.by == "date" }
+    // A timeline filters by the dates of any field.
+    if !wishes.is_empty() && !is_placed && !(pivot.sliced.contains(field) && is_all_dates) {
+        fail error("\"${pivot.field_name(cache, field)}\" has to be in the rows or columns for such a filter. For a field in the filters, choose its items with \"show\" or \"hide\".")
+    }
+    let made: Vec<sheet_model.PivotFilter> = []
+    for wish in wishes {
+        let kind = kind_of_wish(pivot, wish)?
+        let measure: u32 = if kind.needs_value() { value_named(pivot, cache, wish.of)? } else { 0 }
+        if kind.is_by_date() && !has_dates(cache, field) {
+            fail error("\"${pivot.field_name(cache, field)}\" has no dates, so it cannot be filtered by date.")
+        }
+        // The file has room for one filter by what an item is and one by its value.
+        for own in made {
+            if own.kind.needs_value() == kind.needs_value() {
+                fail error("A field can have one filter by label or date and one by value, top, or bottom at the same time.")
+            }
+        }
+        made.push(sheet_model.PivotFilter { field, kind, measure })
+    }
+    pivot.filters.retain { own => own.field != field }
+    for own in move made { pivot.filters.push(own) }
+}
+
+/// Whether the values under a field are dates, also when they are grouped.
+pub fn has_dates(cache: sheet_model.PivotCache, field: u32) -> bool {
+    let base = match cache.fields[field.to_u64()].group { .Some(group) => group.base, .None => field }
+    base.to_u64() < cache.fields.len() && cache.fields[base.to_u64()].has_dates()
+}

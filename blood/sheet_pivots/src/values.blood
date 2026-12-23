@@ -1,0 +1,336 @@
+/// The value of each cell: the function, calculated fields, and comparisons with other cells.
+namespace sheet_pivots
+
+/// Numbers that are kept to compare values with those of other items.
+const MAX_COMPARED: u64 = 20_000_000
+
+struct Values {
+    sums: Sums
+    /// For each value of the table the results of its formula by group.
+    calculated: Vec<Vec<Number>>
+    bases: Vec<Base>
+    /// For each node its place among those with the same parent.
+    row_places: Vec<u32>
+    column_places: Vec<u32>
+    twins: Vec<Twins> = []
+    spots: Pairs = Pairs.new()
+    keys: Pairs = Pairs.new()
+    series: Vec<Series> = []
+    /// Numbers in the series.
+    compared: u64 = 0
+}
+
+/// What a value is compared with.
+@derive(Copy)
+struct Base {
+    /// Its place among the sums.
+    measure: Option<u64>
+    side: Side = .Rows
+    /// The level of the field on that side. None when it is on none.
+    level: Option<u64> = .None
+    /// The place of the item in the list of its field.
+    item: Option<u32> = .None
+}
+
+/// Nodes that differ only in the item of one level, in the order of these items.
+struct Twins {
+    side: Side
+    level: u64
+    /// For each node the list it is in, and its place there.
+    list: Vec<u32>
+    place: Vec<u32>
+    starts: Vec<u32>
+    nodes: Vec<u32>
+}
+
+/// What the values of such nodes add up to one after the other, or their different values in order.
+enum Series { Sums(Vec<Number>), Ranks(Vec<f64>) }
+
+/// The group of a cell.
+@derive(Copy)
+struct Spot { row: u32, column: u32 }
+
+fn Spot.moved(spot: Spot, side: Side, node: u32) -> Spot {
+    if side == .Rows { Spot { row: node, column: spot.column } } else { Spot { row: spot.row, column: node } }
+}
+
+fn Spot.on(spot: Spot, side: Side) -> u32 { if side == .Rows { spot.row } else { spot.column } }
+
+fn places_in(tree: Tree) -> Vec<u32> {
+    let places: Vec<u32> = Vec.filled(tree.nodes.len(), 0)
+    for node in tree.nodes { for i in 0..node.children.len() { places[node.children[i].to_u64()] = i.to_u32() } }
+    places
+}
+
+fn Values.new(pivot: sheet_model.Pivot, move sums: Sums, formulas: Vec<Option<Vec<FieldPiece>>>, moment: sheet_formulas.Moment) -> Values fails { Error } {
+    let calculated = calculate(sums, formulas, moment)?
+    let bases: Vec<Base> = []
+    let needs_places = false
+    for data in pivot.data {
+        let base = Base { measure: sums.measure_of(data.field) }
+        if data.show_as.needs_field() {
+            needs_places = true
+            base.level = sums.rows.level_of(data.base_field)
+            if base.level.is_none() {
+                base.side = .Columns
+                base.level = sums.columns.level_of(data.base_field)
+            }
+            if data.base_item is .Item(item) { base.item = place_of_item(pivot, data.base_field, item) }
+        }
+        bases.push(base)
+    }
+    let row_places = if needs_places { places_in(sums.rows) } else { [] }
+    let column_places = if needs_places { places_in(sums.columns) } else { [] }
+    Values { sums, calculated, bases, row_places, column_places }
+}
+
+fn Twins.new(tree: Tree, side: Side, level: u64) -> Twins {
+    // The nodes from the level on, each item with all that is under it before the next one.
+    let order: Vec<u32> = []
+    let chain = Pairs.new()
+    let list: Vec<u32> = Vec.filled(tree.nodes.len(), 0)
+    let stack: Vec<u32> = []
+    for i in 0..tree.nodes.len() {
+        if tree.nodes[i].depth.to_u64() != level { continue }
+        let own = chain.number(i.to_u32(), std.u32.MAX)
+        for child in tree.nodes[i].children {
+            list[child.to_u64()] = own
+            stack.push(child)
+            while stack.try_pop() is .Some(node) {
+                order.push(node)
+                for below in tree.nodes[node.to_u64()].children {
+                    list[below.to_u64()] = chain.number(list[node.to_u64()], tree.item(below))
+                    stack.push(below)
+                }
+            }
+        }
+    }
+    let starts: Vec<u32> = Vec.filled(chain.len() + 1, 0)
+    for node in order { starts[list[node.to_u64()].to_u64() + 1] += 1 }
+    for i in 1..starts.len() { starts[i] += starts[i - 1] }
+    let filled = starts.clone()
+    let nodes: Vec<u32> = Vec.filled(order.len(), 0)
+    let place: Vec<u32> = Vec.filled(tree.nodes.len(), 0)
+    for node in order {
+        let own = list[node.to_u64()].to_u64()
+        nodes[filled[own].to_u64()] = node
+        place[node.to_u64()] = filled[own] - starts[own]
+        filled[own] += 1
+    }
+    Twins { side, level, list, place, starts, nodes }
+}
+
+fn Values.plain(v: Values, pivot: sheet_model.Pivot, at: Spot, data: u64, function: Option<sheet_model.PivotFunction>) -> Option<Number> {
+    if !v.calculated[data].is_empty() { return .Some(v.calculated[data][v.sums.places.find(at.row, at.column)?.to_u64()]) }
+    let measure = v.bases[data].measure?
+    let totals = v.sums.totals[v.sums.at(at.row, at.column)? + measure]
+    let own = function ?? pivot.data[data].function
+    // Without a single value there is nothing to show, unless values are counted.
+    if totals.count == 0 && !is_count(own) { return .None }
+    .Some(totals.value(own))
+}
+
+/// The value of a cell. `function` is the one of its subtotal, if that has its own.
+fn Values.value(mut v: Values, pivot: sheet_model.Pivot, at: Spot, data: u64, function: Option<sheet_model.PivotFunction>) -> sheet_model.Value fails { Error } {
+    match v.shown(pivot, at, data, function)? {
+        .None => .Empty
+        .Some(.Is(n)) => if std.f64.is_finite(n) { .Number(n) } else { .Error(.Num) }
+        .Some(.Error(error)) => .Error(error)
+    }
+}
+
+/// One number divided by another. Zero counts for what is missing.
+fn quotient(part: Number, whole: Number) -> Number {
+    match part {
+        .Error(_) => part
+        .Is(a) => match whole {
+            .Error(_) => whole
+            .Is(b) => if b == 0.0 { .Error(.Div0) } else { .Is(a / b) }
+        }
+    }
+}
+
+fn distance_of(own: Number, whole: Number) -> Number {
+    match own {
+        .Error(_) => own
+        .Is(a) => match whole { .Error(_) => whole, .Is(b) => .Is(a - b) }
+    }
+}
+
+const NOTHING: Number = .Is(0.0)
+
+fn Values.shown(mut v: Values, pivot: sheet_model.Pivot, at: Spot, data: u64, function: Option<sheet_model.PivotFunction>) -> Option<Number> fails { Error } {
+    let own = v.plain(pivot, at, data, function)
+    let whole: Spot = match pivot.data[data].show_as {
+        .Normal => return own
+        .PercentOfTotal => Spot { row: 0, column: 0 }
+        .PercentOfRow => at.moved(.Columns, 0)
+        .PercentOfColumn => at.moved(.Rows, 0)
+        .PercentOfParentRow => at.moved(.Rows, v.sums.rows.parent(at.row))
+        .PercentOfParentColumn => at.moved(.Columns, v.sums.columns.parent(at.column))
+        .Index => return v.index_of(pivot, at, data, function)
+        _ => return v.against_items(pivot, at, data, function, own)?
+    }
+    .Some(quotient(own ?? NOTHING, v.plain(pivot, whole, data, function) ?? NOTHING))
+}
+
+fn Values.index_of(v: Values, pivot: sheet_model.Pivot, at: Spot, data: u64, function: Option<sheet_model.PivotFunction>) -> Option<Number> {
+    let own = v.plain(pivot, at, data, function)?
+    let all = v.plain(pivot, Spot { row: 0, column: 0 }, data, function) ?? NOTHING
+    let row = v.plain(pivot, at.moved(.Columns, 0), data, function) ?? NOTHING
+    let column = v.plain(pivot, at.moved(.Rows, 0), data, function) ?? NOTHING
+    let .Is(a) = own else { return .Some(own) }
+    let .Is(b) = all else { return .Some(all) }
+    let .Is(c) = row else { return .Some(row) }
+    let .Is(d) = column else { return .Some(column) }
+    .Some(if c * d == 0.0 { .Error(.Div0) } else { .Is(a * b / (c * d)) })
+}
+
+/// The same group with another item of the base field.
+fn swapped(tree: Tree, line: Vec<u32>, level: u64, node: u32) -> Option<u32> {
+    let at = node
+    for i in level + 2..line.len() { at = tree.find(at, tree.item(line[i]))? }
+    .Some(at)
+}
+
+fn Values.against_items(
+    mut v: Values
+    pivot: sheet_model.Pivot
+    at: Spot
+    data: u64
+    function: Option<sheet_model.PivotFunction>
+    own: Option<Number>
+) -> Option<Number> fails { Error } {
+    let field = pivot.data[data]
+    let side = v.bases[data].side
+    let level = v.bases[data].level ?? return .Some(.Error(.Na))
+    let line = v.sums.tree(side).line(at.on(side))
+    // Totals above the base field have no item to compare with.
+    if level + 1 >= line.len() { return .None }
+    let node = line[level + 1]
+    match field.show_as {
+        .PercentOfParent => {
+            let whole = v.plain(pivot, at.moved(side, node), data, function) ?? return .None
+            return .Some(quotient(own ?? NOTHING, whole))
+        }
+        .RunningTotal | .PercentRunningTotal | .RankAscending | .RankDescending => {
+            return v.in_series(pivot, at, data, function, own)?
+        }
+        _ => {}
+    }
+    let siblings = v.sums.tree(side).nodes[line[level].to_u64()].children.view_of()
+    let place = (if side == .Rows { v.row_places[node.to_u64()] } else { v.column_places[node.to_u64()] }).to_u64()
+    let base: u32 = match field.base_item {
+        // The first item has none before it, and the last none after it.
+        .Previous => if place == 0 { return .None } else { siblings[place - 1] }
+        .Next => if place + 1 >= siblings.len() { return .None } else { siblings[place + 1] }
+        .Item(_) => {
+            let item = v.bases[data].item ?? return .Some(.Error(.Na))
+            v.sums.tree(side).find(line[level], item) ?? return .Some(.Error(.Na))
+        }
+    }
+    let whole: Option<Number> = match swapped(v.sums.tree(side), line, level, base) {
+        .Some(other) => v.plain(pivot, at.moved(side, other), data, function)
+        .None => .None
+    }
+    if field.show_as == .PercentOf { return .Some(quotient(own ?? NOTHING, whole ?? .Error(.Null))) }
+    if base == node { return .None }
+    if field.show_as == .Difference {
+        if own.is_none() && whole.is_none() { return .None }
+        return .Some(distance_of(own ?? NOTHING, whole ?? NOTHING))
+    }
+    let other = whole ?? .Error(.Null)
+    .Some(quotient(distance_of(own ?? NOTHING, other), other))
+}
+
+fn Values.twins_of(mut v: Values, side: Side, level: u64) -> u64 {
+    for i in 0..v.twins.len() { if v.twins[i].side == side && v.twins[i].level == level { return i } }
+    let made = Twins.new(v.sums.tree(side), side, level)
+    v.twins.push(made)
+    v.twins.len() - 1
+}
+
+fn function_number(function: Option<sheet_model.PivotFunction>) -> u32 {
+    let own = function ?? return 0
+    for i in 0..sheet_model.PIVOT_FUNCTION_COUNT { if sheet_model.PivotFunction.at(i) == own { return i.to_u32() + 1 } }
+    0
+}
+
+/// A value as a part of those of the other items: running totals and ranks.
+fn Values.in_series(
+    mut v: Values
+    pivot: sheet_model.Pivot
+    at: Spot
+    data: u64
+    function: Option<sheet_model.PivotFunction>
+    own: Option<Number>
+) -> Option<Number> fails { Error } {
+    let show = pivot.data[data].show_as
+    let side = v.bases[data].side
+    let which = v.twins_of(side, v.bases[data].level ?? 0)
+    let node = at.on(side).to_u64()
+    let list = v.twins[which].list[node]
+    let place = v.twins[which].place[node].to_u64()
+    let is_rank = show is .RankAscending | .RankDescending
+    let spot = v.spots.number(list, at.on(side.other()))
+    // A pair of numbers has the number of the value and the function in its second half.
+    let key = v.keys.number(spot, data.to_u32() * (sheet_model.PIVOT_FUNCTION_COUNT.to_u32() + 1) + function_number(function)).to_u64()
+    if key == v.series.len() {
+        let made = v.make_series(pivot, at, data, function, which, list.to_u64(), is_rank)?
+        v.series.push(made)
+    }
+    match v.series[key] {
+        .Sums(sums) => .Some(if show == .RunningTotal { sums[place] } else { quotient(sums[place], sums[sums.len() - 1]) })
+        .Ranks(ranks) => {
+            // Equal values share a rank, and the next value has the next rank.
+            let value = own ?? return .None
+            let .Is(n) = value else { return .Some(value) }
+            let low: u64 = 0
+            let high = ranks.len()
+            while low < high {
+                let middle = (low + high) / 2
+                if ranks[middle] < n { low = middle + 1 } else { high = middle }
+            }
+            if show == .RankAscending { return .Some(.Is(low.to_f64() + 1.0)) }
+            if low < ranks.len() && ranks[low] == n { low += 1 }
+            .Some(.Is((ranks.len() - low).to_f64() + 1.0))
+        }
+    }
+}
+
+fn Values.make_series(
+    mut v: Values
+    pivot: sheet_model.Pivot
+    at: Spot
+    data: u64
+    function: Option<sheet_model.PivotFunction>
+    which: u64
+    list: u64
+    is_rank: bool
+) -> Series fails { Error } {
+    let first = v.twins[which].starts[list].to_u64()
+    let end = v.twins[which].starts[list + 1].to_u64()
+    let side = v.twins[which].side
+    v.compared += end - first
+    if v.compared > MAX_COMPARED { fail error(TOO_MANY_VALUES) }
+    let sums: Vec<Number> = []
+    let ranks: Vec<f64> = []
+    let sum: Number = NOTHING
+    for i in first..end {
+        if v.plain(pivot, at.moved(side, v.twins[which].nodes[i]), data, function) is .Some(own) {
+            if sum is .Is(before) { sum = match own { .Is(n) => .Is(before + n), .Error(_) => own } }
+            if is_rank && own is .Is(n) { if n == n { ranks.push(n) } }
+        }
+        if !is_rank { sums.push(sum) }
+    }
+    if !is_rank { return .Sums(sums) }
+    ranks.sort_by_key { n => order_bits(n) }
+    ranks.dedup()
+    .Ranks(ranks)
+}
+
+/// Whether the values of an axis are told apart by a level of their own.
+fn has_values(axis: [sheet_model.PivotAxis]) -> bool {
+    for level in axis { if level is .Values { return true } }
+    false
+}

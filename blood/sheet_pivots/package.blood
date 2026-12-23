@@ -6,12 +6,13 @@ Package {
     src: "src"
     caps: []
     deps: [
+        Dep { name: "drawing" }
         Dep { name: "office_files" }
         Dep { name: "sheet_model" }
         Dep { name: "sheet_formulas" }
         Dep { name: "sheet_parts" }
     ]
-    test_caps: [.Fs]
+    test_caps: [.Fs, .Stdio]
     test_deps: [
         Dep { name: "office_fixtures", caps: [.Fs] }
     ]

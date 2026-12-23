@@ -1,0 +1,135 @@
+/// Everything that the functions need to know about a set of values.
+namespace sheet_pivots
+
+/// A number, or the error that is shown instead.
+@derive(Copy, Eq, Show)
+enum Number { Is(f64), Error(sheet_model.ErrorKind) }
+
+@derive(Eq, Show, Default)
+struct Totals {
+    count: u64 = 0
+    numbers: u64 = 0
+    sum: f64 = 0.0
+    min: f64 = 0.0
+    max: f64 = 0.0
+    product: f64 = 0.0
+    mean: f64 = 0.0
+    /// The sum of the squared distances from the mean.
+    spread: f64 = 0.0
+    error: Option<sheet_model.ErrorKind> = .None
+}
+
+/// What an item adds to the totals.
+@derive(Copy, Eq, Show)
+enum Part { Nothing, Other, Number(f64), Error(sheet_model.ErrorKind) }
+
+fn Part.of(item: sheet_model.CacheItem) -> Part {
+    match item {
+        .Blank => .Nothing
+        .Number(v) | .Date(v) => .Number(v)
+        .Text(_) | .Bool(_) => .Other
+        .Error(e) => .Error(e)
+    }
+}
+
+fn is_count(function: sheet_model.PivotFunction) -> bool { function is .Count | .CountNumbers }
+
+/// Whether a function looks at how far values are from each other.
+fn is_spread(function: sheet_model.PivotFunction) -> bool { function is .StdDev | .StdDevP | .Var | .VarP }
+
+/// The totals of a single value that a formula gave, as the result of a function.
+fn Totals.one(value: Number, function: sheet_model.PivotFunction) -> Totals {
+    let own = Totals {}
+    match value {
+        .Error(error) => own.add(.Error(error))
+        .Is(v) => {
+            if is_count(function) {
+                own.count = sheet_model.to_u64_sat(std.f64.max(v.round(), 0.0))
+                own.numbers = own.count
+            } else {
+                own.add(.Number(v))
+            }
+        }
+    }
+    own
+}
+
+/// Adds the totals of other records. The distances from the mean are not kept, because no function that needs them goes
+/// together with calculated items.
+fn Totals.merge(mut t: Totals, other: Totals) {
+    t.count = t.count.saturating_add(other.count)
+    t.sum += other.sum
+    if t.error.is_none() { t.error = other.error }
+    if other.numbers == 0 { return }
+    if t.numbers == 0 {
+        t.min = other.min
+        t.max = other.max
+        t.product = other.product
+    } else {
+        t.min = std.f64.min(t.min, other.min)
+        t.max = std.f64.max(t.max, other.max)
+        t.product *= other.product
+    }
+    t.numbers = t.numbers.saturating_add(other.numbers)
+}
+
+/// Adds a value, but nothing that only the functions need for which [[is_spread]] says yes.
+@inline
+fn Totals.add_quick(mut t: Totals, part: Part) {
+    match part {
+        .Number(v) => {
+            t.count += 1
+            t.numbers += 1
+            t.sum += v
+            if t.numbers == 1 {
+                t.min = v
+                t.max = v
+                t.product = v
+            } else {
+                if v < t.min { t.min = v }
+                if v > t.max { t.max = v }
+                t.product *= v
+            }
+        }
+        .Nothing => {}
+        .Other => { t.count += 1 }
+        .Error(error) => {
+            t.count += 1
+            if t.error.is_none() { t.error = .Some(error) }
+        }
+    }
+}
+
+@inline
+fn Totals.add(mut t: Totals, part: Part) {
+    t.add_quick(part)
+    if part is .Number(v) {
+        let distance = v - t.mean
+        t.mean += distance / t.numbers.to_f64()
+        t.spread += distance * (v - t.mean)
+    }
+}
+
+fn divided(part: f64, whole: f64) -> Number { if whole > 0.0 { .Is(part / whole) } else { .Error(.Div0) } }
+
+fn root_of(value: Number) -> Number { if value is .Is(v) { .Is(std.f64.sqrt(v)) } else { value } }
+
+fn Totals.value(t: Totals, function: sheet_model.PivotFunction) -> Number {
+    if function == .Count { return .Is(t.count.to_f64()) }
+    if function == .CountNumbers { return .Is(t.numbers.to_f64()) }
+    if t.error is .Some(error) { return .Error(error) }
+    let count = t.numbers.to_f64()
+    let found: Number = match function {
+        .Sum => .Is(t.sum)
+        .Average => divided(t.sum, count)
+        .Max => .Is(t.max)
+        .Min => .Is(t.min)
+        .Product => .Is(t.product)
+        .StdDev => root_of(divided(t.spread, count - 1.0))
+        .StdDevP => root_of(divided(t.spread, count))
+        .Var => divided(t.spread, count - 1.0)
+        _ => divided(t.spread, count)
+    }
+    if found is .Is(v) { if !std.f64.is_finite(v) { return .Error(.Num) } }
+    found
+}

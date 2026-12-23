@@ -1,0 +1,247 @@
+/// The formulas of calculated fields and items, which use names in the place of cells.
+namespace sheet_pivots
+
+/// A calculated field can use another one, and a broken file can make a circle of them.
+const MAX_DEPTH: u64 = 8
+/// Characters of a formula with those of the fields it uses.
+const MAX_FIELD_FORMULA: u64 = 32_768
+/// Characters that may be read for all formulas of a pivot table together.
+const MAX_FORMULA_WORK: u64 = 16_000_000
+/// Cells that the formulas of a pivot table may read.
+const FORMULA_WORK: u64 = 50_000_000
+
+/// A part of a formula: a name that is no function, or what is between such names.
+struct NamePiece { text: str, is_name: bool }
+
+fn is_name_start(c: u32) -> bool { c == '_' || std.text.is_alphabetic(std.text.Char(c)) }
+
+fn is_name_part(c: u32) -> bool { c == '_' || c == '.' || std.text.is_alphanumeric(std.text.Char(c)) }
+
+fn find_or_end(text: str, from: u64, byte: u8) -> u64 { std.bytes.find_byte(text, std.num.min(from, text.len()), text.len(), byte) }
+
+/// Splits a formula at its names. A name can have another one behind it, as in Region[East]. None when it does not end.
+fn split_names(given: str) -> Option<Vec<NamePiece>> {
+    let trimmed = sheet_model.trim(given)
+    let at: u64 = 0
+    while at < trimmed.len() && trimmed.byte(at) == '=' { at += 1 }
+    let out: Vec<NamePiece> = []
+    let plain = ""
+    while at < trimmed.len() {
+        let first = trimmed.byte(at)
+        let end = at
+        if first == '"' {
+            end = std.num.min(find_or_end(trimmed, at + 1, '"') + 1, trimmed.len())
+            plain.push(trimmed[at..end])
+            at = end
+            continue
+        }
+        if first >= '0' && first <= '9' {
+            // The E in 1E5 is no name.
+            while end < trimmed.len() && (std.text.is_ascii_alnum(trimmed.byte(end)) || trimmed.byte(end) == '.') { end += 1 }
+            plain.push(trimmed[at..end])
+            at = end
+            continue
+        }
+        let name = ""
+        if first == '\'' {
+            end = find_or_end(trimmed, at + 1, '\'')
+            if end == trimmed.len() { return .None }
+            name.push(trimmed[at + 1..end])
+            at = end + 1
+        } else {
+            let c = std.text.decode_char(trimmed, at)
+            if !is_name_start(c.c) {
+                plain.push(trimmed[at..at + c.len])
+                at += c.len
+                continue
+            }
+            while end < trimmed.len() {
+                let next = std.text.decode_char(trimmed, end)
+                if !is_name_part(next.c) { break }
+                end += next.len
+            }
+            name.push(trimmed[at..end])
+            at = end
+        }
+        if sheet_model.trim_start(trimmed[at..trimmed.len()]).starts_with("(") {
+            plain.push(name)
+            continue
+        }
+        if at < trimmed.len() && trimmed.byte(at) == '[' {
+            end = find_or_end(trimmed, at, ']')
+            if end == trimmed.len() { return .None }
+            name.push(trimmed[at..end + 1])
+            at = end + 1
+        }
+        if !plain.is_empty() { out.push(NamePiece { text: std.mem.replace(mut plain, ""), is_name: false }) }
+        out.push(NamePiece { text: name, is_name: true })
+    }
+    if !plain.is_empty() { out.push(NamePiece { text: plain, is_name: false }) }
+    .Some(out)
+}
+
+/// A part of the formula of a calculated field, with the formulas of other such fields put in.
+enum FieldPiece {
+    Text(str)
+    /// A field with values.
+    Field(u32)
+    /// A name that is no field.
+    Unknown(str)
+}
+
+/// Puts formulas of fields into each other.
+struct Expander { names: FieldNames, work: u64 = MAX_FORMULA_WORK }
+
+/// Adds the parts of a formula. False when it is too large, is in itself, or cannot be read. `size` counts its characters.
+fn Expander.expand(mut e: Expander, cache: sheet_model.PivotCache, formula: str, depth: u64, mut out: Vec<FieldPiece>, mut size: u64) -> bool {
+    if formula.len() >= e.work { return false }
+    e.work -= formula.len() + 1
+    let pieces = split_names(formula) ?? return false
+    for piece in pieces {
+        size += if piece.is_name { 2 } else { piece.text.len() }
+        if size > MAX_FIELD_FORMULA { return false }
+        if !piece.is_name {
+            out.push(.Text(piece.text.clone()))
+            continue
+        }
+        let .Some(field) = e.names.find(piece.text) else {
+            out.push(.Unknown(piece.text.clone()))
+            continue
+        }
+        if cache.fields[field.to_u64()].formula is .Some(inner) {
+            if depth >= MAX_DEPTH { return false }
+            out.push(.Text("("))
+            if !e.expand(cache, inner, depth + 1, mut out, mut size) { return false }
+            out.push(.Text(")"))
+        } else { out.push(.Field(field)) }
+    }
+    true
+}
+
+/// The first name in a formula that is no field and no constant.
+pub fn unknown_name(cache: sheet_model.PivotCache, formula: str) -> Option<str> {
+    let e = Expander { names: FieldNames.new(cache) }
+    let pieces: Vec<FieldPiece> = []
+    let size: u64 = 0
+    let _ = e.expand(cache, formula, 0, mut pieces, mut size)
+    for piece in pieces {
+        if piece is .Unknown(name) {
+            let upper = std.text.ascii_lower_str(name)
+            if upper != "true" && upper != "false" { return .Some(name.clone()) }
+        }
+    }
+    .None
+}
+
+/// The fields whose sums the values of a pivot table need.
+struct Needs {
+    measures: Vec<u32> = []
+    /// For each value the formula of its field.
+    formulas: Vec<Option<Vec<FieldPiece>>> = []
+}
+
+fn needs_of(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache) -> Needs fails { Error } {
+    let needs = Needs {}
+    let is_known: Vec<bool> = Vec.filled(cache.fields.len(), false)
+    let e = Expander { names: FieldNames.new(cache) }
+    for data in pivot.data {
+        let own = data.field.to_u64()
+        let .Some(formula) = cache.fields[own].formula else {
+            needs.formulas.push(.None)
+            if !is_known[own] { needs.measures.push(data.field) }
+            is_known[own] = true
+            continue
+        }
+        let pieces: Vec<FieldPiece> = []
+        let size: u64 = 0
+        if !e.expand(cache, formula, 0, mut pieces, mut size) {
+            fail error("The calculated field \"${pivot.field_name(cache, data.field)}\" cannot be worked out here.")
+        }
+        for piece in pieces {
+            if piece is .Field(field) {
+                if !is_known[field.to_u64()] { needs.measures.push(field) }
+                is_known[field.to_u64()] = true
+            }
+        }
+        needs.formulas.push(.Some(pieces))
+    }
+    needs
+}
+
+/// What a formula gave, as a number.
+fn number_of_value(value: Option<sheet_model.Value>) -> Number {
+    match value {
+        .Some(.Number(v)) => .Is(v)
+        .Some(.Bool(v)) => .Is(if v { 1.0 } else { 0.0 })
+        .Some(.Empty) => .Is(0.0)
+        .Some(.Error(error)) => .Error(error)
+        _ => .Error(.Value)
+    }
+}
+
+/// Rows of numbers for the formula engine, which reads cells.
+struct Desk { book: sheet_model.Workbook, count: u64 = 0 }
+
+fn Desk.new() -> Desk { Desk { book: sheet_model.Workbook.new(.Xlsx) } }
+
+/// Where a row is.
+fn desk_key(row: u64, col: u64) -> sheet_formulas.Key {
+    let rows = sheet_model.MAX_ROWS.to_u64()
+    sheet_formulas.Key.new((row / rows).to_u32(), (row % rows).to_u32(), col.to_u32())
+}
+
+/// Adds a row and returns its number.
+fn Desk.add_row(mut d: Desk) -> u64 {
+    let row = d.count
+    if desk_key(row, 0).sheet.to_u64() >= d.book.sheets.len() { d.book.sheets.push(sheet_model.Sheet.named("Sheet${d.book.sheets.len() + 1}")) }
+    d.count += 1
+    row
+}
+
+fn Desk.put(mut d: Desk, row: u64, col: u64, number: Number) {
+    let key = desk_key(row, col)
+    d.book.sheets[key.sheet.to_u64()].rows.set_value(key.row, key.col, match number { .Is(v) => .Number(v), .Error(error) => .Error(error) })
+}
+
+/// Works out a formula that was written for the first row in another one.
+fn Desk.answer(d: Desk, mut calculator: sheet_formulas.Calculator, row: u64, col: u64, formula: str) -> Number {
+    let key = desk_key(row, col)
+    number_of_value(calculator.value_from(d.book, key, sheet_formulas.Key.new(key.sheet, 0, key.col), formula))
+}
+
+/// Works out the calculated fields for every group: for each value a number per group, or nothing when it has no formula.
+fn calculate(sums: Sums, formulas: Vec<Option<Vec<FieldPiece>>>, moment: sheet_formulas.Moment) -> Vec<Vec<Number>> fails { Error } {
+    let found: Vec<Vec<Number>> = []
+    let count: u64 = 0
+    for own in formulas { if own.is_some() { count += 1 } }
+    if count == 0 {
+        for _ in 0..formulas.len() { found.push([]) }
+        return found
+    }
+    let groups = sums.places.len()
+    if count * groups > MAX_TOTALS { fail error(TOO_MANY_VALUES) }
+    let desk = Desk.new()
+    let width = sums.measures.len()
+    for group in 0..groups {
+        let row = desk.add_row()
+        for col in 0..width { desk.put(row, col, sums.totals[group * width + col].value(.Sum)) }
+    }
+    let calculator = sheet_formulas.Calculator.new(FORMULA_WORK, moment)
+    for own in formulas {
+        let numbers: Vec<Number> = []
+        if own is .Some(pieces) {
+            let formula = ""
+            for piece in pieces {
+                match piece {
+                    .Text(text) | .Unknown(text) => formula.push(text)
+                    .Field(field) => formula.push(sheet_model.cell_name(0, (sums.measure_of(field) ?? 0).to_u32()))
+                }
+            }
+            for group in 0..groups {
+                numbers.push(if formula.len() > MAX_FIELD_FORMULA { .Error(.Value) } else { desk.answer(mut calculator, group, 0, formula) })
+            }
+        }
+        found.push(numbers)
+    }
+    found
+}

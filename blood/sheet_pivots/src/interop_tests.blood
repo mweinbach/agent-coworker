@@ -1,0 +1,740 @@
+/// Repeats what Rust did with pivot tables, see `crates/cowork-office/src/blood_interop/sheet_pivots.rs`.
+namespace sheet_pivots
+
+/// FNV-1a, folded to 32 bits.
+@overflow(wrap)
+fn short_hash(text: str) -> str {
+    let own: u64 = 0xcbf2_9ce4_8422_2325
+    let b: [u8] = text
+    for i in 0..b.len { own = (own ^ b[i].to_u64()) * 0x100_0000_01b3 }
+    let folded = (own ^ (own >> 32)) & 0xffff_ffff
+    let out = ""
+    for i in 0..8 {
+        let digit = (folded >> ((7 - i) * 4)) & 15
+        out.push("0123456789abcdef"[digit..digit + 1])
+    }
+    out
+}
+
+fn say_float(v: f64) -> str { sheet_parts.format_number(v + 0.0) }
+
+fn say_item(item: sheet_model.CacheItem) -> str {
+    match item {
+        .Blank => "-"
+        .Number(v) => "n${say_float(v)}"
+        .Date(v) => "d${say_float(v)}"
+        .Text(text) => "s$text"
+        .Bool(v) => "b$v"
+        .Error(e) => "e${e.name()}"
+    }
+}
+
+fn say_items(items: [sheet_model.CacheItem]) -> str {
+    let all: Vec<str> = []
+    for item in items { all.push(say_item(item)) }
+    std.text.join(all, "|")
+}
+
+fn say_text(own: Option<str>) -> str { if own is .Some(text) { "=$text" } else { "-" } }
+
+fn say_count(own: Option<u32>) -> str { if own is .Some(n) { "=$n" } else { "-" } }
+
+fn say_number(own: Option<f64>) -> str { if own is .Some(v) { "=${say_float(v)}" } else { "-" } }
+
+fn say_flags(all: Vec<bool>) -> str {
+    let out = ""
+    for v in all { out.push(if v { "1" } else { "0" }) }
+    out
+}
+
+fn say_list(all: Vec<u32>) -> str {
+    let parts: Vec<str> = []
+    for n in all { parts.push("$n") }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+fn say_places(all: Vec<Option<u32>>) -> str {
+    let parts: Vec<str> = []
+    for n in all { parts.push(say_count(n)) }
+    std.text.join(parts, " ")
+}
+
+fn say_source(source: sheet_model.PivotSource) -> str {
+    match source {
+        .Range { sheet, area } => "range $sheet!$area"
+        .Name(name) => "name $name"
+        .Ranges(parts) => {
+            let out = "ranges"
+            for part in parts {
+                out.push(" [${say_source(part.place)}")
+                for page in part.pages { out.push(",${say_text(page)}") }
+                out.push("]")
+            }
+            out
+        }
+        .File { file, place } => {
+            let own: Option<str> = match place { .Some(p) => .Some(say_source(p.view())), .None => .None }
+            "file $file ${say_text(own)}"
+        }
+        .Other(why) => "other $why"
+    }
+}
+
+fn say_cache(cache: sheet_model.PivotCache) -> str {
+    let out = "cache ${cache.id} ${say_text(cache.obstacle)}\n${say_source(cache.source)}\n"
+    for field in cache.fields {
+        out.push("field ${field.name} ${field.format} ${say_text(field.formula)} ${say_flags([field.is_stored, field.lists_items])} [${say_items(field.items)}]")
+        if field.group is .Some(group) {
+            out.push(" group ${group.base}")
+            match group.kind {
+                .Steps(s) => out.push(" ${s.by.name()} ${say_float(s.start)} ${say_float(s.end)} ${say_float(s.interval)} ${say_flags([s.auto_start, s.auto_end])}")
+                .Picked(places) => out.push(" ${say_list(places)}")
+            }
+            out.push(" [${say_items(group.items)}]")
+        }
+        out.push("\n")
+    }
+    for own in cache.calculated { out.push("calculated ${own.field} ${own.item} ${own.formula}\n") }
+    out
+}
+
+fn say_axis(axis: Vec<sheet_model.PivotAxis>) -> str {
+    let parts: Vec<str> = []
+    for level in axis { parts.push(match level { .Field(field) => "$field", .Values => "v" }) }
+    std.text.join(parts, ",")
+}
+
+fn say_lines(lines: Vec<sheet_model.PivotLine>) -> str {
+    let parts: Vec<str> = []
+    for line in lines {
+        let kind = match line.kind {
+            .Item => "i"
+            .Subtotal(own) => match own { .Some(f) => "s=${f.op_name()}", .None => "s-" }
+            .Grand => "g"
+            .Blank => "b"
+        }
+        parts.push("$kind ${line.data} ${say_list(line.path)}")
+    }
+    std.text.join(parts, "; ")
+}
+
+fn say_field(field: sheet_model.PivotField) -> str {
+    let flags = say_flags([
+        field.compact, field.outline, field.subtotal_on_top, field.default_subtotal, field.show_empty, field.blank_line, field.repeat_labels
+        field.include_new, field.several
+    ])
+    let order = match field.order { .Manual => "0", .Ascending => "1", .Descending => "2" }
+    let within: Vec<str> = []
+    for own in field.order_in { within.push("(${own.field}, ${own.item})") }
+    let out = "${say_text(field.caption)} $flags $order ${say_count(field.order_by)} [${std.text.join(within, ", ")}]"
+    for f in field.subtotals { out.push(" ${f.op_name()}") }
+    for item in field.items {
+        out.push(" ${item.item}/${say_flags([item.hidden, item.collapsed, item.gone])}")
+        if item.caption is .Some(caption) { out.push("=$caption") }
+    }
+    out
+}
+
+fn say_label(label: Option<Label>) -> str {
+    let .Some(own) = label else { return "-" }
+    match own {
+        .Bool(v) => "=b$v"
+        .Number(v) => "=n${say_float(v)}"
+        .Text(text) => "=s$text"
+    }
+}
+
+fn say_pivot(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache) -> str {
+    let flags = say_flags([
+        pivot.date1904, pivot.page_across, pivot.total_row, pivot.total_column, pivot.show_headers, pivot.merge_labels, pivot.compact, pivot.outline
+        pivot.fits_columns, pivot.hides_values_row
+    ])
+    let out = "pivot ${pivot.name} ${pivot.area} ${pivot.first_header_row} ${pivot.first_data_row} ${pivot.first_data_col} ${pivot.page_wrap} ${pivot.indent} $flags\n"
+    for field in pivot.fields { out.push("field ${say_field(field)}\n") }
+    let pages: Vec<str> = []
+    for page in pivot.pages { pages.push("${page.field}${say_count(page.item)}") }
+    out.push("axes ${say_axis(pivot.rows)} / ${say_axis(pivot.columns)} / ${std.text.join(pages, ",")}\n")
+    for data in pivot.data {
+        let base = match data.base_item { .Previous => "previous", .Next => "next", .Item(item) => "$item" }
+        out.push("data ${data.field} ${data.name} ${data.function.op_name()} ${data.show_as.op_name()} ${data.base_field} $base ${say_text(data.format)}\n")
+    }
+    for filter in pivot.filters {
+        let own = FilterWish.of(pivot, filter)
+        out.push("filter ${filter.field} ${filter.measure} ${own.by} is${say_text(own.is)} value${say_label(own.value)} and${say_label(own.and)}")
+        out.push(" of${say_text(own.of)} count${say_number(own.count)} percent${say_number(own.percent)} sum${say_number(own.sum)}\n")
+    }
+    let c = pivot.captions
+    out.push("captions ${c.values} ${say_text(c.grand)} ${say_text(c.rows)} ${say_text(c.columns)} ${say_text(c.missing)} ${say_text(c.error)}\n")
+    let s = pivot.style
+    out.push("style ${say_text(s.name)} ${say_flags([s.row_headers, s.column_headers, s.row_stripes, s.column_stripes])}\n")
+    out.push("rows ${say_lines(pivot.row_lines)}\ncolumns ${say_lines(pivot.column_lines)}\n")
+    out.push("why ${say_text(pivot.obstacle)} ${say_text(pivot.why_fixed(cache))}\n")
+    out
+}
+
+fn say_value(value: sheet_model.Value, digits: sheet_model.NumberFormat) -> str {
+    match value {
+        .Empty => ""
+        .Number(v) => if v.abs() < 1e-9 { "0" } else { digits.format_number(v, false).text }
+        .Text(text) => "'$text"
+        .Bool(v) => "$v"
+        .Error(e) => e.name()
+    }
+}
+
+fn say_placed(cell: Placed, digits: sheet_model.NumberFormat) -> str {
+    let role = match cell.role {
+        .Heading => "h"
+        .ValueName => "n"
+        .RowLabel { indent } => "r$indent"
+        .ColumnLabel => "c"
+        .Value => "v"
+    }
+    "${cell.row},${cell.col} $role ${say_text(cell.format)} ${say_value(cell.value, digits)}"
+}
+
+fn say_layout(layout: Layout) -> str {
+    let digits = sheet_model.NumberFormat.parse("0.0000000000E+00")
+    let out = "${layout.rows}x${layout.cols}\n"
+    for cell in layout.cells { out.push("${say_placed(cell, digits)}\n") }
+    for page in layout.pages { out.push("page ${say_placed(page.name, digits)} / ${say_placed(page.choice, digits)}\n") }
+    for area in layout.merges { out.push("merge $area\n") }
+    out
+}
+
+fn say_xml(x: office_files.Xml, id: office_files.NodeId, mut out: str) {
+    out.push("<${x.full_name(id)}")
+    let attrs = x.attrs(id)
+    attrs.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for a in attrs { out.push(" ${a.name}=\"${a.value}\"") }
+    out.push(">\n")
+    for child in x.elements(id) { say_xml(x, child, mut out) }
+    out.push("</>\n")
+}
+
+fn canonical(x: office_files.Xml) -> str {
+    let out = ""
+    say_xml(x, x.root(), mut out)
+    out
+}
+
+fn say_edge(edge: Option<sheet_model.Edge>) -> str {
+    let .Some(own) = edge else { return "-" }
+    let style = "${own.style}"
+    let at = 0
+    for i in 0..style.len() { if style.byte(i) == '.' { at = i + 1 } }
+    "=${style[at..style.len()]} ${sheet_parts.to_hex(own.color)}"
+}
+
+fn say_change(change: sheet_model.StyleChange) -> str {
+    let bold = match change.bold { .Some(v) => "=$v", .None => "-" }
+    let color = match change.color { .Some(c) => "=${sheet_parts.to_hex(c)}", .None => "-" }
+    let fill = match change.fill {
+        .None => "-"
+        .Some(own) => match own { .Solid(c) => sheet_parts.to_hex(c), .Gradient { .. } => "gradient" }
+    }
+    let b = change.borders
+    "$bold $color $fill ${say_edge(b.left)} ${say_edge(b.top)} ${say_edge(b.right)} ${say_edge(b.bottom)}"
+}
+
+/// The number formats of a workbook that starts without own ones.
+struct TestFormats { own: Vec<str> = [] }
+
+impl Formats for TestFormats {
+    fn code(formats: TestFormats, id: u32) -> str {
+        if id >= 164 && id.to_u64() - 164 < formats.own.len() { return formats.own[id.to_u64() - 164].clone() }
+        sheet_model.builtin_format(id) ?? "General"
+    }
+
+    fn id(mut formats: TestFormats, code: str) -> u32 {
+        for n in 0..50 {
+            let id: u32 = n.to_u32()
+            if id >= 27 && id <= 36 { continue }
+            if sheet_model.builtin_format(id) is .Some(known) && known == code { return id }
+        }
+        for i in 0..formats.own.len() { if formats.own[i] == code { return 164 + i.to_u32() } }
+        formats.own.push(code.clone())
+        163 + formats.own.len().to_u32()
+    }
+}
+
+fn value_of_json(v: std.json.Value) -> sheet_model.Value {
+    if v.as_f64() is .Some(n) { return .Number(n) }
+    if v.as_str() is .Some(text) { return .Text(text.clone()) }
+    if v.as_bool() is .Some(b) { return .Bool(b) }
+    if v.get_view("error") is .Some(name) { return .Error(sheet_model.ErrorKind.parse(name.as_str() ?? "") ?? .Value) }
+    .Empty
+}
+
+const DATA_COLUMNS: u32 = 9
+
+fn put_row(mut book: sheet_model.Workbook, row: u32, values: std.json.Value) {
+    for col in 0..DATA_COLUMNS {
+        let .Some(v) = values.at_view(col.to_u64()) else { continue }
+        book.sheets[0].rows.set(row, col, sheet_model.CellData { value: value_of_json(v), style: if row == 0 { 0 } else { col + 1 } })
+    }
+}
+
+fn test_book(rows: std.json.Value, kind: u64) -> sheet_model.Workbook {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    book.date1904 = kind == 1
+    let day = if kind == 2 { "yyyy-mm-dd" } else { "m/d/yyyy" }
+    let money = if kind == 0 { "General" } else { "#,##0.00" }
+    let formats: [str; 9] = ["General", "General", "0.0", day, money, "General", "General", "General", "@"]
+    for format in formats { book.styles.push(sheet_model.Style { number_format: format.clone() }) }
+    book.sheets.push(sheet_model.Sheet { name: "My data" })
+    for row in 0..rows.len() {
+        if rows.at_view(row) is .Some(values) { put_row(mut book, row.to_u32(), values) }
+    }
+    book
+}
+
+/// The parts of a pivot table as text.
+@derive(Default)
+struct TestParts { table: str = "", cache: str = "", records: str = "" }
+
+struct TestTable {
+    formats: TestFormats = TestFormats {}
+    parts: TestParts = TestParts {}
+    other: Option<sheet_model.Pivot> = .None
+    last: Option<sheet_model.Pivot> = .None
+    layout: Layout = Layout {}
+}
+
+struct StepResult { name: str, text: str }
+
+const TEST_MOMENT: sheet_formulas.Moment = sheet_formulas.Moment { now: 46_000.5, seed: 1 }
+
+fn new_test_pivot(cache: sheet_model.PivotCache, date1904: bool) -> sheet_model.Pivot {
+    sheet_model.Pivot {
+        name: "Pivot & 1", part: "table", date1904, area: sheet_model.Area.cell(9, 1), fields: Vec.filled(cache.fields.len(), sheet_model.PivotField {})
+        total_row: true, total_column: true, show_headers: true, compact: true, outline: true, fits_columns: true, hides_values_row: true
+    }
+}
+
+struct KnownTable { cache: sheet_model.PivotCache, pivot: Option<sheet_model.Pivot> }
+
+fn read_parts(t: TestTable, date1904: bool) -> KnownTable fails { office_files.Error } {
+    let around = Around { links: [], connections: std.BTreeMap.new() }
+    let cache = read_cache(office_files.Xml.parse(t.parts.cache.clone(), .Sheet)?, "cache", 7, .Some("records"), around, t.formats, date1904)
+    let pivot = read_pivot(office_files.Xml.parse(t.parts.table.clone(), .Sheet)?, "table", cache, 0, t.formats, date1904)
+    KnownTable { cache, pivot }
+}
+
+/// Whether refreshing keeps the items of a field.
+fn keeps_items(pivot: Option<sheet_model.Pivot>, cache: sheet_model.PivotCache, field: u32) -> bool {
+    if pivot is .Some(p) && !p.fields[field.to_u64()].items.is_empty() { return true }
+    for f in cache.fields {
+        if f.group is .Some(g) && g.base == field && g.kind is .Picked(_) { return true }
+    }
+    false
+}
+
+/// What the editor does for one change, see `sheets/edit/pivots.rs` of the Rust crate.
+fn TestTable.step(mut t: TestTable, book: sheet_model.Workbook, given: std.json.Value, refresh: bool) -> Vec<StepResult> fails { Error, office_files.Error } {
+    let out: Vec<StepResult> = []
+    let wish = Wish.from_json(given) catch { Error { message } => fail error("wish: $message") }
+    let date1904 = book.date1904
+    let is_new = t.parts.table.is_empty()
+    let source = sheet_model.PivotSource.Range { sheet: "My data", area: book.sheets[0].used_area() ?? sheet_model.Area.cell(0, 0) }
+    let known = sheet_model.PivotCache { id: 7, part: "cache", source }
+    let old: Option<sheet_model.Pivot> = .None
+    if !is_new {
+        let own = read_parts(t, date1904)?
+        let .Some(pivot) = own.pivot else { fail error("The pivot table cannot be read.") }
+        out.push(StepResult { name: "read", text: "${say_cache(own.cache)}${say_pivot(pivot, own.cache)}" })
+        if pivot.why_fixed(own.cache) is .Some(why) { fail error(why) }
+        known = own.cache.clone()
+        old = .Some(pivot.clone())
+    }
+    let before = known.clone()
+    let cache = known.clone()
+    let data = Data {}
+    let origin: Vec<Option<u32>> = []
+    if !is_new && !refresh {
+        let filled = from_records(known.clone(), t.parts.records, date1904)?
+        before = filled.cache.clone()
+        cache = filled.cache.clone()
+        data = filled.data.clone()
+        for i in 0..cache.fields.len() { origin.push(.Some(i.to_u32())) }
+    } else {
+        let fresh = from_source(known, book) { field => keeps_items(old, known, field) }?
+        cache = fresh.cache.clone()
+        data = fresh.data.clone()
+        origin = fresh.origin.clone()
+    }
+    let moved = moves(before, cache, origin)
+    let pivot = new_test_pivot(cache, date1904)
+    let gone: Vec<str> = []
+    if old is .Some(own) {
+        let rebased = rebase(own, before, origin, moved)
+        pivot = rebased.pivot.clone()
+        gone = rebased.gone.clone()
+    }
+    let text = "${std.text.join(gone, "|")}\n${say_places(origin)}\n"
+    for places in moved { text.push(match places { .Some(own) => "=${say_places(own)}\n", .None => "-\n" }) }
+    out.push(StepResult { name: "gone", text })
+    apply(mut pivot, mut cache, wish)?
+    for i in 0..cache.fields.len() {
+        if i >= origin.len() { origin.push(.None) }
+        if i >= data.columns.len() { data.columns.push([]) }
+        let field = i.to_u32()
+        let is_listed = pivot.is_on_axis(field) || !pivot.fields[i].items.is_empty()
+        for f in cache.fields { if f.group is .Some(g) && g.base == field { is_listed = true } }
+        if is_listed && cache.fields[i].is_stored { cache.fields[i].lists_items = true }
+    }
+    out.push(StepResult { name: "changed", text: "${say_cache(cache)}${say_pivot(pivot, cache)}" })
+    let layout = lay_out(mut pivot, cache, data, TEST_MOMENT)?
+    out.push(StepResult { name: "layout", text: say_layout(layout) })
+    pivot.area.bottom = pivot.area.top + std.num.max(layout.rows, 1) - 1
+    pivot.area.right = pivot.area.left + std.num.max(layout.cols, 1) - 1
+    out.push(StepResult { name: "settled", text: say_pivot(pivot, cache) })
+    out.push(StepResult { name: "words", text: describe(pivot, cache) })
+    out.push(StepResult { name: "looks", text: say_looks(pivot) })
+    out.push(StepResult { name: "items", text: t.say_choices(pivot, cache, data)? })
+    // Writing.
+    let table = if is_new { new_table()? } else { office_files.Xml.parse(t.parts.table.clone(), .Sheet)? }
+    let definition = if is_new { new_cache()? } else { office_files.Xml.parse(t.parts.cache.clone(), .Sheet)? }
+    let changes: Option<Changes> = match old { .Some(own) => .Some(Changes { old: own.clone(), origin: origin.clone(), moved: moved.clone() }), .None => .None }
+    let dropped = write_table(mut table, pivot, cache, changes, TEST_MOMENT.now, mut t.formats)?
+    out.push(StepResult { name: "table", text: "${std.text.join(dropped, "|")}\n${canonical(table)}" })
+    set_source(mut definition, cache.source)?
+    write_cache(mut definition, cache, data, origin, date1904, mut t.formats)?
+    out.push(StepResult { name: "cache", text: canonical(definition) })
+    let records = write_records(cache, data, date1904, 1 << 26) ?? fail error("too large")
+    out.push(StepResult { name: "records", text: records.clone() })
+    t.parts = TestParts { table: table.write()?, cache: definition.write()?, records }
+    t.other = t.last.clone()
+    t.last = .Some(pivot)
+    t.layout = layout
+    out
+}
+
+fn say_looks(pivot: sheet_model.Pivot) -> str {
+    let .Some(parts) = PivotParts.named(pivot.style.name ?? "", sheet_model.Theme.usual()) else { return "" }
+    let out = ""
+    let area = pivot.area
+    for row in area.top.saturating_sub(1)..=std.num.min(area.bottom, area.top + 12) {
+        for col in area.left..=std.num.min(area.right, area.left + 5) { out.push("${say_change(parts.at(pivot, row, col))}\n") }
+    }
+    out
+}
+
+fn TestTable.say_choices(t: TestTable, pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, data: Data) -> str fails { Error } {
+    let out = ""
+    for i in 0..pivot.fields.len() {
+        let field = i.to_u32()
+        if !pivot.fields[i].items.is_empty() && cache.fields[i].formula.is_none() {
+            out.push("$field ${say_flags(items_with_data(pivot, cache, data, field, TEST_MOMENT.now)?)}\n")
+        }
+        let .Some(other) = t.other else { continue }
+        if other.fields.len() != pivot.fields.len() { continue }
+        let own = pivot.clone()
+        let done = try { "${choose_like(mut own, cache, field, other)?}" } catch { Error { message } => message }
+        out.push("$done ${say_field(own.fields[i])}\n")
+    }
+    out
+}
+
+test "chains of changes give what Rust gives" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/sheet_pivots/chains.json")?
+        let wrong: u64 = 0
+        for i in 0..all.len() {
+            let .Some(chain) = all.at_view(i) else { continue }
+            let kind = chain.get("kind")?.as_u64() ?? 0
+            let book = test_book(chain.get("rows")?, kind)
+            let steps = chain.get("steps")?
+            let table = TestTable {}
+            for k in 0..steps.len() {
+                let .Some(step) = steps.at_view(k) else { continue }
+                let changed = step.get("rows")?
+                for r in 0..changed.len() {
+                    let .Some(own) = changed.at_view(r) else { continue }
+                    let .Some(values) = own.at_view(1) else { continue }
+                    let .Some(at) = own.at_view(0) else { continue }
+                    put_row(mut book, (at.as_u64() ?? 0).to_u32(), values)
+                }
+                let made = ""
+                let text = ""
+                let wish = step.get("wish")?
+                let refresh = step.get("refresh")?.as_bool() ?? false
+                try {
+                    for own in table.step(book, wish, refresh)? {
+                        if !made.is_empty() { made.push(" ") }
+                        made.push(short_hash(own.text))
+                        text.push("=== ${own.name}\n${own.text}\n")
+                    }
+                } catch {
+                    Error { message } => { made = "error: $message" }
+                    office_files.Error { message } => { made = "broken: $message" }
+                }
+                let wanted = step.get("made")?
+                let expected = if wanted.as_str() is .Some(own) { own.clone() } else { "error: ${wanted.get("error")?.as_str() ?? ""}" }
+                if made != expected {
+                    wrong += 1
+                    if wrong < 30 { std.sys.Stdio.eprintln("chain $i step $k: made <$made>, wanted <$expected>") }
+                    break
+                }
+            }
+        }
+        assert wrong == 0
+    }
+}
+
+/// The message without how XML is broken, which is said in other words.
+fn short_message(message: str) -> str { if message.contains("cannot be read.") { "error: broken\n" } else { "error: $message\n" } }
+
+fn all_places(count: u64) -> Vec<Option<u32>> {
+    let all: Vec<Option<u32>> = []
+    for i in 0..count { all.push(.Some(i.to_u32())) }
+    all
+}
+
+/// Fills a pivot table from the copy of its data, and writes it.
+fn say_copied(package: office_files.Package, pivot: sheet_model.Pivot, known: sheet_model.PivotCache, records: str, date1904: bool, mut formats: TestFormats) -> str fails { Error, office_files.Error } {
+    let filled = from_records(known.clone(), records, date1904)?
+    let cache = filled.cache.clone()
+    let own = pivot.clone()
+    let layout = lay_out(mut own, cache, filled.data, TEST_MOMENT)?
+    let text = "${say_cache(cache)}${say_pivot(own, cache)}${say_layout(layout)}"
+    let x = package.read_xml(pivot.part)?
+    let origin = all_places(cache.fields.len())
+    let changes = Changes { old: pivot.clone(), origin: origin.clone(), moved: Vec.filled(cache.fields.len(), .None) }
+    let dropped = write_table(mut x, own, cache, .Some(changes), TEST_MOMENT.now, mut formats)?
+    text.push("${std.text.join(dropped, "|")}\n${canonical(x)}")
+    let y = package.read_xml("xl/pivotCache/pivotCacheDefinition1.xml")?
+    set_source(mut y, cache.source)?
+    write_cache(mut y, cache, filled.data, origin, date1904, mut formats)?
+    text.push(canonical(y))
+    text.push(write_records(cache, filled.data, date1904, 1 << 26) ?? "")
+    text
+}
+
+/// Fills a pivot table from the cells.
+fn say_fresh(pivot: sheet_model.Pivot, known: sheet_model.PivotCache, cells: sheet_model.Workbook) -> str fails { Error } {
+    let fresh = from_source(known, cells) { field => !pivot.fields[field.to_u64()].items.is_empty() }?
+    let moved = moves(known, fresh.cache, fresh.origin)
+    let rebased = rebase(pivot, known, fresh.origin, moved)
+    let own = rebased.pivot.clone()
+    let text = "${std.text.join(rebased.gone, "|")}\n${say_places(fresh.origin)}\n${say_cache(fresh.cache)}${say_pivot(own, fresh.cache)}"
+    text.push(say_layout(lay_out(mut own, fresh.cache, fresh.data, TEST_MOMENT)?))
+    text
+}
+
+/// Everything that is done with the pivot tables of a file.
+fn say_file(package: office_files.Package, cells: sheet_model.Workbook, given: Vec<str>) -> Vec<StepResult> fails { Error, office_files.Error } {
+    let out: Vec<StepResult> = []
+    let formats = TestFormats { own: given.clone() }
+    let book = sheet_model.Workbook.new(.Xlsx)
+    book.date1904 = cells.date1904
+    book.sheets.push(sheet_model.Sheet { name: "My data", part: "xl/worksheets/sheet1.xml" })
+    book.sheets.push(sheet_model.Sheet { name: "Pivot", part: "xl/worksheets/sheet2.xml" })
+    let workbook = package.read_xml("xl/workbook.xml")?
+    read_all(package, workbook, "xl/workbook.xml", formats, mut book)?
+    out.push(StepResult { name: "notes", text: std.text.join(book.notes, "\n") })
+    for sheet in book.sheets {
+        for pivot in sheet.pivots {
+            let known = book.pivot_caches[pivot.cache.to_u64()].clone()
+            out.push(StepResult { name: "read", text: "${say_cache(known)}${say_pivot(pivot, known)}" })
+            out.push(StepResult { name: "words", text: describe(pivot, known) })
+            if known.records_part is .Some(part) {
+                let records = package.text(part)?
+                let text = say_copied(package, pivot, known, records, cells.date1904, mut formats) catch {
+                    Error { message } => short_message(message)
+                    office_files.Error { .. } => "error: broken\n"
+                }
+                out.push(StepResult { name: "copied", text })
+            }
+            let text = say_fresh(pivot, known, cells) catch { Error { message } => short_message(message) }
+            out.push(StepResult { name: "fresh", text })
+        }
+    }
+    out
+}
+
+struct PackedPart { name: str, text: str }
+
+fn package_of(parts: Vec<PackedPart>) -> office_files.Package fails { office_files.Error } {
+    let all: Vec<(str, str)> = []
+    for part in parts { all.push((part.name.clone(), part.text.clone())) }
+    office_files.Package.open(office_files.build_package(all)?, .Sheet)?
+}
+
+fn json_number(list: std.json.Value, at: u64) -> u64 { if list.at_view(at) is .Some(v) { v.as_u64() ?? 0 } else { 0 } }
+
+fn json_text(list: std.json.Value, at: u64) -> str { if list.at_view(at) is .Some(v) { v.as_str() ?? "?" } else { "?" } }
+
+test "whole and damaged files are read as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/sheet_pivots/files.json")?
+        let wrong: u64 = 0
+        for i in 0..all.len() {
+            let .Some(base) = all.at_view(i) else { continue }
+            let cells = test_book(base.get("rows")?, base.get("kind")?.as_u64() ?? 0)
+            let formats: Vec<str> = []
+            let list = base.get("formats")?
+            for k in 0..list.len() { formats.push(json_text(list, k)) }
+            let parts: Vec<PackedPart> = []
+            let given = base.get("parts")?
+            for k in 0..given.len() { if given.at_view(k) is .Some(own) { parts.push(PackedPart { name: json_text(own, 0), text: json_text(own, 1) }) } }
+            let cases = base.get("cases")?
+            for k in 0..cases.len() {
+                let .Some(edit) = cases.at_view(k) else { continue }
+                let changed = parts.clone()
+                let at = json_number(edit, 0)
+                let old = parts[at].text.clone()
+                let from = json_number(edit, 1)
+                changed[at].text = "${old[0..from]}${json_text(edit, 3)}${old[from + json_number(edit, 2)..old.len()]}"
+                let made = ""
+                let text = ""
+                let package = package_of(changed)?
+                try {
+                    for own in say_file(package, cells, formats)? {
+                        if !made.is_empty() { made.push(" ") }
+                        made.push(short_hash(own.text))
+                        text.push("=== ${own.name}\n${own.text}\n")
+                    }
+                } catch {
+                    Error { message } => { made = "error: $message" }
+                    office_files.Error { message } => { made = "broken: $message" }
+                }
+                // Rust stopped there, or it takes a table with a field in two places.
+                if edit.at_view(4) is .Some(own) && own.as_str().is_none() { continue }
+                if text.contains("It has a field in two places at once.") { continue }
+                if made != json_text(edit, 4) {
+                    wrong += 1
+                }
+            }
+        }
+        if wrong > 0 { std.sys.Stdio.eprintln("$wrong differ") }
+        assert wrong == 0
+    }
+}
+
+/// Notes what differs, with the first few in full.
+struct Differences { count: u64 = 0, first: str = "" }
+
+fn Differences.check(mut d: Differences, what: str, made: str, wanted: str) {
+    if made == wanted { return }
+    d.count += 1
+    if d.count <= 20 { d.first.push("\n$what: made <$made>, wanted <$wanted>") }
+}
+
+fn Differences.finish(d: Differences) needs { std.sys.Stdio } {
+    if d.count > 0 { std.sys.Stdio.eprintln("${d.count} differ:${d.first}") }
+    assert d.count == 0
+}
+
+fn float_at(list: std.json.Value, at: u64) -> f64 { if list.at_view(at) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 } }
+
+fn json_bool(list: std.json.Value, at: u64) -> bool { if list.at_view(at) is .Some(v) { v.as_bool() ?? false } else { false } }
+
+/// The pivot table that the small pieces are tried with.
+fn table_of_pieces(all: std.json.Value) -> KnownTable fails { Error, office_files.Error, NotFound } {
+    let .Some(first) = all.at_view(0) else { fail NotFound {} }
+    let table = TestTable {}
+    let start = first.get("start")?
+    let _ = table.step(test_book(first.get("rows")?, 0), start, false)?
+    KnownTable { cache: read_parts(table, false)?.cache, pivot: table.last.clone() }
+}
+
+fn say_periods(all: std.json.Value, pivot: sheet_model.Pivot, mut d: Differences) fails { Error } {
+    let .Some(list) = all.at_view(1) else { return }
+    assert list.len() == 512
+    for i in 0..list.len() {
+        let .Some(own) = list.at_view(i) else { continue }
+        let name = json_text(own, 0)
+        let kind = kind_of_wish(pivot, FilterWish { by: "date", is: .Some(name.clone()) })?
+        let now = float_at(own, 1)
+        let kept: Vec<bool> = []
+        for n in 0..840 {
+            let date = (n.to_f64() - 420.0) / 2.0 * 3.5 + 0.25 + now.floor()
+            kept.push(keeps_date(kind, .Some(date), now, json_bool(own, 2)) ?? false)
+        }
+        d.check("$name $now", short_hash(say_flags(kept)), json_text(own, 3))
+    }
+}
+
+/// Sets a filter, writes it and reads it again.
+fn say_filter(given: std.json.Value, first: sheet_model.Pivot, cache: sheet_model.PivotCache) -> str fails { Error, office_files.Error } {
+    let own = first.clone()
+    let day = 3
+    set_filters(mut own, cache, day, [FilterWish.from_json(given)?])?
+    let m = Markup.new("x:")
+    push_filter(mut m, own.filters[0], 3, 45_658.6, false)
+    let x = office_files.Xml.parse("<x:a xmlns:x=\"${MAIN}\">${m.finish()}</x:a>", .Sheet)?
+    let e = x.first_element(x.root()) ?? fail error("nothing was written")
+    let text = ""
+    say_xml(x, e, mut text)
+    text.push(filter_words(own, own.filters[0]))
+    own.filters = match read_filter(x, e, own.fields.len(), 2) { .Some(filter) => [filter], .None => [] }
+    text.push(say_pivot(own, cache))
+    text
+}
+
+test "filters, styles, dates and wrong wishes are as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/sheet_pivots/pieces.json")?
+        let known = table_of_pieces(all)?
+        let .Some(pivot) = known.pivot else { fail NotFound {} }
+        let d = Differences {}
+        say_periods(all, pivot, mut d)?
+        if all.at_view(2) is .Some(list) {
+            for i in 0..list.len() {
+                let .Some(own) = list.at_view(i) else { continue }
+                let .Some(wish) = own.at_view(0) else { continue }
+                let text = try { say_filter(wish, pivot, known.cache)? } catch {
+                    Error { message } => "error: $message"
+                    office_files.Error { message } => "broken: $message"
+                }
+                d.check("filter $i", if text.starts_with("error: ") { text } else { short_hash(text) }, json_text(own, 1))
+            }
+        }
+        if all.at_view(3) is .Some(list) {
+            assert list.len() == 95
+            for i in 0..list.len() {
+                let .Some(pair) = list.at_view(i) else { continue }
+                let own = pivot.clone()
+                own.style.name = .Some(json_text(pair, 0))
+                let text = ""
+                for way in 0..4 {
+                    own.style.row_stripes = way % 2 == 1
+                    own.style.column_stripes = way >= 2
+                    own.style.row_headers = !own.style.row_stripes
+                    own.style.column_headers = !own.style.column_stripes
+                    text.push(say_looks(own))
+                }
+                d.check("style ${json_text(pair, 0)}", short_hash(text), json_text(pair, 1))
+            }
+        }
+        if all.at_view(4) is .Some(list) {
+            for i in 0..list.len() {
+                let .Some(own) = list.at_view(i) else { continue }
+                let .Some(wanted) = own.at_view(1) else { continue }
+                for k in 0..2 {
+                    let made = match serial(json_text(own, 0), k == 1) { .Some(v) => say_float(v), .None => "?" }
+                    d.check("serial of ${json_text(own, 0)}", made, json_text(wanted, k))
+                }
+            }
+        }
+        if all.at_view(5) is .Some(list) {
+            for i in 0..list.len() {
+                let .Some(own) = list.at_view(i) else { continue }
+                let .Some(wanted) = own.at_view(1) else { continue }
+                let v = float_at(own, 0)
+                for k in 0..2 { d.check("date $v", "${iso_date(v, k == 1)} ${date_text(v, k == 1).text()}", json_text(wanted, k)) }
+            }
+        }
+        if all.at_view(6) is .Some(list) {
+            for i in 0..list.len() {
+                let .Some(own) = list.at_view(i) else { continue }
+                let .Some(given) = own.at_view(0) else { continue }
+                let made = try { let _ = Wish.from_json(given)?
+                    "ok" } catch { Error { message } => message }
+                d.check("wish $i", made, json_text(own, 1))
+            }
+        }
+        d.finish()
+    }
+}

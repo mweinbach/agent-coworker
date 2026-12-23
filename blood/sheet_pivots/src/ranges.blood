@@ -1,0 +1,86 @@
+/// Data put together from several ranges ("multiple consolidation ranges"). Every cell with a number becomes a record with
+/// the heading of its row and of its column, and with the pages of its range.
+namespace sheet_pivots
+
+/// Ranges and pages read from one file.
+const MAX_PARTS: u64 = 1_000
+const MAX_PAGES: u64 = 4
+const RANGE_NAMES: [str; 3] = ["Row", "Column", "Value"]
+/// The sheet that the records are gathered on.
+const GATHERED: str = "Data"
+
+/// Reads the ranges. None when one of them is not in this workbook any more.
+fn read_ranges(x: office_files.Xml, source: office_files.NodeId) -> Option<Vec<sheet_model.SourcePart>> {
+    let own = x.child(source, "consolidation")?
+    let pages: Vec<Vec<str>> = []
+    for page in all_in(x, x.child(own, "pages"), "page") {
+        if pages.len() == MAX_PAGES { break }
+        let items: Vec<str> = []
+        for item in x.all(page, "pageItem") {
+            if items.len() == MAX_PARTS { break }
+            items.push(x.attr(item, "name") ?? "")
+        }
+        pages.push(items)
+    }
+    let parts: Vec<sheet_model.SourcePart> = []
+    for set in x.all(x.child(own, "rangeSets")?, "rangeSet") {
+        if x.rel_id(set, "id").is_some() || parts.len() == MAX_PARTS { return .None }
+        let place = read_cells(x, set)
+        if !(place is .Range { .. } || place is .Name(_)) { return .None }
+        let chosen: Vec<Option<str>> = []
+        for at in 0..pages.len() {
+            let number = x.whole(set, "i${at + 1}")
+            chosen.push(if number is .Some(n) { pages[at].get_cloned(n) } else { .None })
+        }
+        parts.push(sheet_model.SourcePart { place, pages: chosen })
+    }
+    if parts.is_empty() { .None } else { .Some(parts) }
+}
+
+/// The records of several ranges on a sheet of their own.
+struct Gathered { book: sheet_model.Workbook, source: sheet_model.PivotSource }
+
+/// Copies a cell with its number format.
+fn copy_cell(from: sheet_model.Sheet, row: u32, col: u32, mut to: sheet_model.Sheet, to_row: u32, to_col: u32) {
+    let cell = from.cell(row, col) ?? return
+    to.rows.set_value(to_row, to_col, from.rows.value(cell))
+    to.rows.set_style(to_row, to_col, cell.style)
+}
+
+fn gather(book: sheet_model.Workbook, parts: [sheet_model.SourcePart], cache: sheet_model.PivotCache) -> Gathered fails { Error } {
+    let pages: u64 = 0
+    for part in parts { pages = std.num.max(pages, part.pages.len()) }
+    let count = RANGE_NAMES.len() + pages
+    let sheet = sheet_model.Sheet.named(GATHERED)
+    let names: Vec<str> = []
+    for field in cache.fields { if field.is_stored && names.len() < count { names.push(field.name.clone()) } }
+    for col in names.len()..count { names.push(if col < RANGE_NAMES.len() { RANGE_NAMES[col].clone() } else { "Page${col - RANGE_NAMES.len() + 1}" }) }
+    for col in 0..count { sheet.rows.set_value(0, col.to_u32(), .Text(names[col].clone())) }
+    let last: u32 = 0
+    for part in parts {
+        let place = source_area(book, part.place)?
+        let area = place.area
+        let own = sheet_at(book, place.sheet)
+        let cells = (area.rows() - 1).to_u64() * (area.cols() - 1).to_u64()
+        if cells == 0 {
+            fail error("The data in ${own.name}!$area needs a row and a column of headings, and values next to them.")
+        }
+        check_size(last.to_u64() + cells, count)?
+        for row in area.top + 1..=area.bottom {
+            for col in area.left + 1..=area.right {
+                last += 1
+                copy_cell(own, row, area.left, mut sheet, last, 0)
+                copy_cell(own, area.top, col, mut sheet, last, 1)
+                copy_cell(own, row, col, mut sheet, last, 2)
+                for at in 0..part.pages.len() {
+                    if part.pages[at] is .Some(page) { sheet.rows.set_value(last, (RANGE_NAMES.len() + at).to_u32(), .Text(page.clone())) }
+                }
+            }
+        }
+    }
+    let gathered = sheet_model.Workbook.new(.Xlsx)
+    gathered.date1904 = book.date1904
+    gathered.styles = book.styles.clone()
+    gathered.sheets.push(sheet)
+    Gathered { book: gathered, source: .Range { sheet: GATHERED, area: sheet_model.Area.new(0, 0, last, count.to_u32() - 1) } }
+}

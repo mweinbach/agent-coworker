@@ -1,0 +1,200 @@
+/// Parts that somebody broke, by accident or not. Nothing may trap, run for long or need much memory.
+namespace sheet_pivots
+
+/// Reads, fills and writes a pivot table, and says whether that went well.
+fn try_all(parts: TestParts, book: sheet_model.Workbook) -> bool {
+    let formats = TestFormats {}
+    let around = Around { links: [], connections: std.BTreeMap.new() }
+    try {
+        let definition = office_files.Xml.parse(parts.cache.clone(), .Sheet)?
+        let table = office_files.Xml.parse(parts.table.clone(), .Sheet)?
+        let _ = read_frame(table)
+        let known = read_cache(definition, "cache", 7, .Some("records"), around, formats, false)
+        let first = read_pivot(table, "table", known, 0, formats, false) ?? return false
+        let _ = describe(first, known)
+        for filter in first.filters { let _ = FilterWish.of(first, filter) }
+        if first.why_fixed(known).is_some() { return false }
+        let filled = from_records(known.clone(), parts.records, false)?
+        let pivot = first.clone()
+        let cache = filled.cache.clone()
+        let _ = lay_out(mut pivot, cache, filled.data, TEST_MOMENT)?
+        for i in 0..cache.fields.len() { if !pivot.fields[i].items.is_empty() { let _ = items_with_data(pivot, cache, filled.data, i.to_u32(), 45_000.0)? } }
+        let origin = all_places(cache.fields.len())
+        let changes = Changes { old: first.clone(), origin: origin.clone(), moved: Vec.filled(cache.fields.len(), .None) }
+        let _ = write_table(mut table, pivot, cache, .Some(changes), 45_000.0, mut formats)?
+        write_cache(mut definition, cache, filled.data, origin, false, mut formats)?
+        let _ = write_records(cache, filled.data, false, 1 << 24)
+        let fresh = from_source(known, book) { field => !first.fields[field.to_u64()].items.is_empty() }?
+        let rebased = rebase(first, known, fresh.origin, moves(known, fresh.cache, fresh.origin))
+        let own = rebased.pivot.clone()
+        let _ = lay_out(mut own, fresh.cache, fresh.data, TEST_MOMENT)?
+        true
+    } catch { Error { .. } => false, office_files.Error { .. } => false }
+}
+
+/// A pivot table with some of everything.
+fn rich_sample() -> Sample fails { std.json.Bad } {
+    let s = Sample { book: book_of(SALES)? }
+    let message = s.error("""
+    {"rows": ["Region", "Day"], "columns": ["Product"], "filters": ["Units"], "calculated": {"Each": "=Sales/Units"},
+    "values": ["Sales", {"field": "Units", "name": "Share", "show_as": "percent_of", "base_field": "Region", "base_item": "South"}],
+    "fields": {"Day": {"group": {"by": ["months", "years"]}, "filter": {"by": "date", "is": "after", "value": "2024-01-05"}},
+    "Region": {"calculated": {"Gap": "South-North"}, "sort": "descending", "sort_by": "Sum of Sales", "filter": {"by": "top", "of": "Sum of Sales", "count": 5}},
+    "Product": {"group": {"groups": {"Home": ["Lamp"]}}}, "Units": {"hide": [5]}}}
+    """)
+    assert message == "it worked"
+    assert outcome(s.table.parts) == "fine"
+    assert try_all(s.table.parts, s.book)
+    s
+}
+
+/// The parts with another text in the place of one of them.
+fn with_part(parts: TestParts, which: u64, text: str) -> TestParts {
+    let own = parts.clone()
+    match which { 0 => { own.table = text.clone() }, 1 => { own.cache = text.clone() }, _ => { own.records = text.clone() } }
+    own
+}
+
+fn part_at(parts: TestParts, which: u64) -> str { match which { 0 => parts.table.clone(), 1 => parts.cache.clone(), _ => parts.records.clone() } }
+
+test "parts that end anywhere are refused" {
+    let s = rich_sample()?
+    for which in 0..3 {
+        let text = part_at(s.table.parts, which)
+        for end in 0..text.len() {
+            if !text.is_char_boundary(end) { continue }
+            assert !try_all(with_part(s.table.parts, which, text[0..end].clone()), s.book)
+        }
+    }
+}
+
+const ODD_VALUES: [str; 9] = ["", "-1", "0", "2", "4294967295", "99999999999999999999", "NaN", "1e308", "A1:XFD1048576"]
+
+/// Tries every attribute of a part with odd values.
+fn try_values(s: Sample, which: u64) -> u64 {
+    let text = part_at(s.table.parts, which)
+    let worked: u64 = 0
+    let from: u64 = 0
+    loop {
+        let start = (text.find_from("=\"", from) catch { NotFound { .. } => return worked }) + 2
+        let end = text.find_from("\"", start) catch { NotFound { .. } => return worked }
+        from = end + 1
+        for value in ODD_VALUES {
+            let changed = "${text[0..start]}$value${text[end..text.len()]}"
+            if try_all(with_part(s.table.parts, which, changed), s.book) { worked += 1 }
+        }
+    }
+}
+
+test "every attribute of a table can have odd values" { assert try_values(rich_sample()?, 0) > 100 }
+
+test "every attribute of a cache can have odd values" { assert try_values(rich_sample()?, 1) > 100 }
+
+test "every attribute of records can have odd values" { assert try_values(rich_sample()?, 2) > 100 }
+
+test "elements can be missing or there twice" {
+    let s = rich_sample()?
+    let worked: u64 = 0
+    for which in 0..3 {
+        let text = part_at(s.table.parts, which)
+        let from: u64 = 0
+        loop {
+            let end = (text.find_from("/>", from) catch { NotFound { .. } => break }) + 2
+            let start = end - 2
+            while text.byte(start) != '<' { start -= 1 }
+            from = end
+            let own = text[start..end]
+            for changed in ["", "$own$own", "<n v=\"1\"/>", "<x/>"] {
+                if try_all(with_part(s.table.parts, which, "${text[0..start]}$changed${text[end..text.len()]}"), s.book) { worked += 1 }
+            }
+        }
+    }
+    assert worked > 100
+}
+
+/// What reading the parts of a table and filling it says.
+fn outcome(parts: TestParts) -> str {
+    try {
+        let table = TestTable { parts: parts.clone() }
+        let known = read_parts(table, false)?
+        let pivot = known.pivot ?? return "unreadable"
+        if pivot.why_fixed(known.cache) is .Some(why) { return why }
+        let filled = from_records(known.cache.clone(), parts.records, false)?
+        let _ = lay_out(mut pivot, filled.cache, filled.data, TEST_MOMENT)?
+        "fine"
+    } catch { Error { message } => message, office_files.Error { message } => message }
+}
+
+test "what does not fit together says so" {
+    let s = Sample.sales("{\"rows\": [\"Region\"], \"filters\": [\"Product\"], \"values\": [\"Sales\"]}")?
+    let parts = s.table.parts
+    assert outcome(parts) == "fine"
+    // An item that no list has.
+    let other = with_part(parts, 2, parts.records.replace("<x v=\"1\"/>", "<x v=\"77\"/>"))
+    assert outcome(other) == "The data of the pivot table is damaged."
+    // Records that are cut off between two of them.
+    let half = parts.records.find("</r><r>")? + 4
+    assert outcome(with_part(parts, 2, parts.records[0..half].clone())).starts_with("The data of the pivot table cannot be read.")
+    // A field in the rows and in the filters.
+    let twice = with_part(parts, 0, parts.table.replace("<rowFields count=\"1\"><field x=\"0\"/></rowFields>", "<rowFields count=\"2\"><field x=\"0\"/><field x=\"0\"/></rowFields>"))
+    assert outcome(twice) == "It has a field in two places at once."
+    // Counts that lie do not matter.
+    let lie = with_part(parts, 1, parts.cache.replace("count=\"", "count=\"9"))
+    assert lie.cache != parts.cache && outcome(lie) == "fine"
+}
+
+test "groups that lead in a circle are no trouble" {
+    let s = Sample.sales("{\"rows\": [\"Day\"], \"values\": [\"Sales\"], \"fields\": {\"Day\": {\"group\": {\"by\": [\"months\", \"years\"]}}}}")?
+    let parts = s.table.parts
+    let tried: u64 = 0
+    for base in 0..8 {
+        for par in 0..8 {
+            let at = parts.cache.find("<fieldGroup")?
+            let end = parts.cache.find_from(">", at)?
+            let text = "${parts.cache[0..at]}<fieldGroup base=\"$base\" par=\"$par\"${parts.cache[end..parts.cache.len()]}"
+            let _ = try_all(with_part(parts, 1, text), s.book)
+            tried += 1
+        }
+    }
+    assert tried == 64
+}
+
+test "formulas that grow without end are given up" {
+    let s = Sample.sales(BY_REGION)?
+    // Each field uses the one before twice.
+    let wish = "{\"calculated\": {\"F0\": \"Sales+Units\""
+    for i in 1..30 { wish.push(", \"F$i\": \"F${i - 1}*F${i - 1}+F${i - 1}*F${i - 1}\"") }
+    wish.push("}, \"values\": [\"F7\", \"F29\"]}")
+    let started = s.error(wish)
+    assert !started.is_empty()
+}
+
+test "a table with more cells than a sheet is refused" {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    book.sheets.push(sheet_model.Sheet { name: "My data" })
+    for col in 0..3 { book.sheets[0].rows.set_value(0, col.to_u32(), .Text("H$col")) }
+    for row in 1..6000 { for col in 0..3 { book.sheets[0].rows.set_value(row.to_u32(), col.to_u32(), .Number(row.to_f64())) } }
+    let s = Sample { book }
+    let message = s.error("{\"rows\": [\"H0\"], \"columns\": [\"H1\"], \"values\": [\"H2\"]}")
+    assert message == TOO_MANY_VALUES
+}
+
+test "an item that is named twice in an order is there once" {
+    let s = Sample.sales("{\"rows\": [\"Region\"], \"values\": [\"Sales\"]}")?
+    s.change("{\"fields\": {\"Region\": {\"order\": [\"South\", \"North\", \"South\"]}}}")?
+    assert s.lines() == "South|240 North|180"
+}
+
+test "calculated items are there without values" {
+    let s = Sample.sales("{\"rows\": [\"Region\"], \"fields\": {\"Region\": {\"calculated\": {\"Gap\": \"South-North\"}}}}")?
+    assert std.text.join(s.rows(), " ").contains("Gap")
+}
+
+test "wrong wishes are refused in words" {
+    let kinds = ["null", "true", "-1", "1e300", "\"x\"", "[]", "[[]]", "{}", "{\"x\": 1}", "[null]", "[{\"field\": 5}]"]
+    let names = ["rows", "columns", "filters", "values", "fields", "calculated", "layout", "subtotals", "blank_lines", "style", "merge_labels", "captions", "nothing"]
+    let s = Sample.sales(BY_REGION)?
+    for name in names { for value in kinds { assert !s.error("{\"$name\": $value}").is_empty() } }
+    let inner = ["group", "sort", "sort_by", "sort_in", "hide", "show", "order", "filter", "calculated", "names", "subtotal", "collapse", "name"]
+    for name in inner { for value in kinds { assert !s.error("{\"fields\": {\"Region\": {\"$name\": $value}}}").is_empty() } }
+}

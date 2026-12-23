@@ -1,0 +1,116 @@
+/// The order of items, and whether a name fits a filter.
+namespace sheet_pivots
+
+/// Days and months in the order of the calendar, the short names before the long ones.
+const CALENDAR: [str; 4] = [
+    "sun mon tue wed thu fri sat",
+    "sunday monday tuesday wednesday thursday friday saturday",
+    "jan feb mar apr may jun jul aug sep oct nov dec",
+    "january february march april may june july august september october november december",
+]
+/// The names of the calendar have at most so many letters.
+const MAX_CALENDAR_NAME: u64 = 9
+const NOT_IN_CALENDAR: u8 = 255
+
+/// A number whose order is that of the floats, with minus zero before zero.
+fn order_bits(v: f64) -> u64 {
+    let bits = v.to_bits()
+    if bits >> 63 == 1 { bits ^ std.u64.MAX } else { bits | 1 << 63 }
+}
+
+/// Where a day or month is in the calendar, or [[NOT_IN_CALENDAR]]. "May" is in both lists of months, so a list is only told apart
+/// by what it is about.
+fn calendar_place(text: str) -> u8 {
+    if text.len() < 3 || text.len() > MAX_CALENDAR_NAME { return NOT_IN_CALENDAR }
+    for list in 0..CALENDAR.len() {
+        let place: u8 = 0
+        for name in CALENDAR[list].split(" ") {
+            if name == text { return (list / 2).to_u8() * 12 + place }
+            place += 1
+        }
+    }
+    NOT_IN_CALENDAR
+}
+
+/// What the order of an item depends on.
+struct SortKey { class: u8, calendar: u8 = NOT_IN_CALENDAR, bits: u64 = 0, text: str = "" }
+
+const BLANK_CLASS: u8 = 4
+
+fn SortKey.of(item: sheet_model.CacheItem) -> SortKey {
+    match item {
+        .Number(v) | .Date(v) => SortKey { class: 0, bits: order_bits(v) }
+        .Text(text) => {
+            let lower = std.text.lower(text)
+            SortKey { class: 1, calendar: calendar_place(lower), text: lower }
+        }
+        .Bool(v) => SortKey { class: 2, bits: if v { 1 } else { 0 } }
+        .Error(_) => SortKey { class: 3 }
+        .Blank => SortKey { class: BLANK_CLASS }
+    }
+}
+
+fn SortKey.compare(a: SortKey, b: SortKey, descending: bool) -> Ordering {
+    let order = std.Ord.cmp(a.class, b.class)
+    // Blanks are the last in both directions.
+    if a.class == BLANK_CLASS || b.class == BLANK_CLASS { return order }
+    if order == .Equal { order = std.Ord.cmp(a.calendar, b.calendar) }
+    if order == .Equal { order = std.Ord.cmp(a.bits, b.bits) }
+    if order == .Equal { order = std.text.cmp(a.text, b.text) }
+    if descending { order.reverse() } else { order }
+}
+
+/// Which way items are sorted.
+@derive(Copy, Eq, Show)
+pub enum Direction { Up, Down }
+
+/// Compares items for the order from small to large, or the other way. Blanks are the last in both.
+pub fn compare_items(a: sheet_model.CacheItem, b: sheet_model.CacheItem, direction: Direction) -> Ordering {
+    SortKey.of(a).compare(SortKey.of(b), direction == .Down)
+}
+
+/// A filter by name, with what is the same for all names.
+struct NameTest {
+    compare: sheet_model.FilterCompare
+    first: str
+    second: str
+    first_number: Option<f64>
+    second_number: Option<f64>
+}
+
+fn NameTest.new(compare: sheet_model.FilterCompare, first: str, second: str) -> NameTest {
+    let low = std.text.lower(first)
+    let high = std.text.lower(second)
+    let first_number = sheet_model.parse_float(low)
+    let second_number = sheet_model.parse_float(high)
+    NameTest { compare, first: low, second: high, first_number, second_number }
+}
+
+fn NameTest.fits(t: NameTest, given: str) -> bool {
+    let name = std.text.lower(given)
+    match t.compare {
+        .BeginsWith => return name.starts_with(t.first)
+        .NotBeginsWith => return !name.starts_with(t.first)
+        .EndsWith => return name.ends_with(t.first)
+        .NotEndsWith => return !name.ends_with(t.first)
+        .Contains => return name.contains(t.first)
+        .NotContains => return !name.contains(t.first)
+        _ => {}
+    }
+    if t.first_number is .Some(first) {
+        if sheet_model.parse_float(name) is .Some(value) { return number_fits(t.compare, value, first, t.second_number ?? first) }
+    }
+    let low = std.text.cmp(name, t.first)
+    let high = std.text.cmp(name, t.second)
+    match t.compare {
+        .Equal => low == .Equal
+        .NotEqual => low != .Equal
+        .Greater => low == .Greater
+        .GreaterOrEqual => low != .Less
+        .Less => low == .Less
+        .LessOrEqual => low != .Greater
+        .Between => low != .Less && high != .Greater
+        .NotBetween => low == .Less || high == .Greater
+        _ => true
+    }
+}

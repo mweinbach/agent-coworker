@@ -1,0 +1,71 @@
+/// Numbers for pairs of numbers, such as a group of rows and one of columns.
+namespace sheet_pivots
+
+/// Each pair gets the next number when it comes for the first time.
+struct Pairs {
+    keys: Vec<u64> = []
+    /// The upper half of a slot is a part of the hash, the lower one the number of the pair and one more. Zero is free.
+    slots: Vec<u64> = []
+    seed: u64 = 0x2545_f491
+}
+
+fn Pairs.new() -> Pairs { Pairs { slots: Vec.filled(64, 0) } }
+
+@inline
+fn pair_key(a: u32, b: u32) -> u64 { a.to_u64() << 32 | b.to_u64() }
+
+fn Pairs.len(p: Pairs) -> u64 { p.keys.len() }
+
+fn Pairs.first(p: Pairs, number: u64) -> u32 { (p.keys[number] >> 32).to_u32() }
+
+fn Pairs.second(p: Pairs, number: u64) -> u32 { (p.keys[number] & 0xffff_ffff).to_u32() }
+
+@inline
+fn Pairs.find(p: Pairs, a: u32, b: u32) -> Option<u32> {
+    let key = pair_key(a, b)
+    let hash = mixed(key, p.seed)
+    let mask = p.slots.len() - 1
+    let slot = slot_of(hash, mask)
+    loop {
+        let own = p.slots[slot]
+        if own == 0 { return .None }
+        if tag_of(own) == tag_of(hash) && p.keys[(own & 0xffff_ffff) - 1] == key { return .Some((own & 0xffff_ffff).to_u32() - 1) }
+        slot = (slot + 1) & mask
+    }
+}
+
+/// The number of a pair, which is the count of pairs so far when it is new.
+@inline
+fn Pairs.number(mut p: Pairs, a: u32, b: u32) -> u32 {
+    let key = pair_key(a, b)
+    let hash = mixed(key, p.seed)
+    let mask = p.slots.len() - 1
+    let slot = slot_of(hash, mask)
+    let tries: u64 = 0
+    loop {
+        let own = p.slots[slot]
+        if own == 0 { break }
+        if tag_of(own) == tag_of(hash) && p.keys[(own & 0xffff_ffff) - 1] == key { return (own & 0xffff_ffff).to_u32() - 1 }
+        slot = (slot + 1) & mask
+        tries += 1
+    }
+    let at = p.keys.len()
+    p.keys.push(key)
+    p.slots[slot] = tag_of(hash) | (at + 1)
+    if p.keys.len() * 2 > p.slots.len() || (tries > MAX_TRIES && p.slots.len() < MAX_SLOTS) { p.grow() }
+    at.to_u32()
+}
+
+@cold
+fn Pairs.grow(mut p: Pairs) {
+    let size = p.slots.len() * 2
+    p.seed = mixed(p.seed, 0x7f4a_7c15)
+    p.slots = Vec.filled(size, 0)
+    let mask = size - 1
+    for i in 0..p.keys.len() {
+        let hash = mixed(p.keys[i], p.seed)
+        let slot = slot_of(hash, mask)
+        while p.slots[slot] != 0 { slot = (slot + 1) & mask }
+        p.slots[slot] = tag_of(hash) | (i + 1)
+    }
+}

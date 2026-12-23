@@ -1,0 +1,157 @@
+/// Data that is not in this workbook. A pivot table can still use the copy that its file has of it, and take new rows from
+/// another workbook or text file that somebody chose for it. Nothing here follows an address in a file, or asks a server.
+namespace sheet_pivots
+
+/// How the message ends when somebody has to say where the rows are.
+pub const WHICH_PLACE: str = " Say which one with \"source\"."
+/// Connections whose names are read from one workbook.
+const MAX_CONNECTIONS: u64 = 1_000
+
+/// The first part of a kind that a part leads to.
+fn first_target(relations: [office_files.Relation], kind: str) -> Option<str> {
+    for r in relations { if r.is(kind) && !r.is_external { return .Some(r.path.clone()) } }
+    .None
+}
+
+fn relations_or_none(package: office_files.Package, owner: str) -> Vec<office_files.Relation> {
+    package.relations(owner) catch { office_files.Error { .. } => [] }
+}
+
+/// The names of the connections by their numbers. What they connect to is of no use here.
+fn read_connections(package: office_files.Package, workbook_part: str) -> std.BTreeMap<u64, str> {
+    let names: std.BTreeMap<u64, str> = std.BTreeMap.new()
+    let part = first_target(relations_or_none(package, workbook_part), "connections") ?? return names
+    let x = package.read_xml(part) catch { office_files.Error { .. } => return names }
+    let left = MAX_CONNECTIONS
+    for own in x.all(x.root(), "connection") {
+        if left == 0 { break }
+        left -= 1
+        let id = x.whole(own, "id") ?? continue
+        names.insert(id, x.attr(own, "name") ?? continue)
+    }
+    names
+}
+
+/// The name at the end of an address, without its codes such as `%20`.
+fn file_of_address(address: str) -> str {
+    let b: [u8] = address
+    let from = b.len
+    while from > 0 && b[from - 1] != '/' && b[from - 1] != '\\' { from -= 1 }
+    let out = std.bytes.Bytes.new()
+    let at = from
+    while at < b.len {
+        if b[at] == '%' && at + 2 < b.len {
+            let high = std.enc.hex_nibble(b[at + 1])
+            let low = std.enc.hex_nibble(b[at + 2])
+            if high is .Some(h) {
+                if low is .Some(l) {
+                    out.push_byte(h << 4 | l)
+                    at += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(b[at])
+        at += 1
+    }
+    out.into_str_lossy()
+}
+
+/// The other workbook that a source names by a link.
+fn linked_source(x: office_files.Xml, place: office_files.NodeId, links: [office_files.Relation], move cells: sheet_model.PivotSource) -> sheet_model.PivotSource {
+    let id = x.rel_id(place, "id") ?? ""
+    for link in links {
+        if link.id != id { continue }
+        let file = file_of_address(link.target)
+        if file.is_empty() { break }
+        let is_place = cells is .Range { .. } || cells is .Name(_)
+        return .File { file, place: if is_place { .Some(std.Box.new(cells)) } else { .None } }
+    }
+    .Other("Its data comes from another workbook.")
+}
+
+fn has_name(book: sheet_model.Workbook, name: str) -> bool {
+    for sheet in book.sheets { for table in sheet.tables { if sheet_formulas.same_name(table.name, name) { return true } } }
+    for own in book.names { if sheet_formulas.same_name(own.name, name) { return true } }
+    false
+}
+
+fn filled_sheets(book: sheet_model.Workbook) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..book.sheets.len() { if book.sheets[i].used_area().is_some() { out.push(i.to_u32()) } }
+    out
+}
+
+fn whole_sheet(book: sheet_model.Workbook, sheet: u32) -> Option<sheet_model.PivotSource> {
+    let own = sheet_at(book, sheet)
+    // A table knows better where its rows end.
+    if own.tables.len() == 1 { return .Some(.Name(own.tables[0].name.clone())) }
+    .Some(.Range { sheet: own.name.clone(), area: own.used_area()? })
+}
+
+/// The place that somebody wrote for rows of a workbook.
+fn place_named(book: sheet_model.Workbook, text: str) -> Option<sheet_model.PivotSource> {
+    if has_name(book, text) { return .Some(.Name(text.clone())) }
+    if book.sheet_index(text) is .Some(at) { return whole_sheet(book, at) }
+    let parts = sheet_parts.split_range(text) catch { sheet_parts.Error { .. } => return .None }
+    let sheet = if parts.sheet is .Some(name) { book.sheet_index(name)? } else { filled_sheets(book).get_cloned(0)? }
+    .Some(.Range { sheet: book.sheets[sheet.to_u64()].name.clone(), area: sheet_model.Area.parse(parts.cells)? })
+}
+
+/// Where the rows are in a file that was chosen: at the place that was named, at the one the pivot table had, or on the only
+/// sheet with something on it.
+pub fn find_rows(book: sheet_model.Workbook, wanted: Option<str>, known: sheet_model.PivotSource, file: str) -> sheet_model.PivotSource fails { Error } {
+    let text = sheet_model.trim(wanted ?? "").to_owned()
+    if text != "" {
+        return place_named(book, text) ?? fail error("There is nothing at \"$text\" in $file. Write cells such as \"Data!A1:F40\", a sheet, or the name of a table.")
+    }
+    if known is .File { place: .Some(place), .. } {
+        let is_there = match place.view() {
+            .Range { sheet, .. } => book.sheet_index(sheet).is_some()
+            .Name(name) => has_name(book, name)
+            _ => false
+        }
+        if is_there { return place.view().to_owned() }
+    }
+    let filled = filled_sheets(book)
+    if filled.is_empty() { fail error("$file is empty.") }
+    if filled.len() == 1 { return whole_sheet(book, filled[0]) ?? fail error("$file is empty.") }
+    let names: Vec<str> = []
+    for sheet in filled { if names.len() < 20 { names.push(book.sheets[sheet.to_u64()].name.clone()) } }
+    fail error("$file has several sheets with data: ${std.text.join(names, ", ")}.$WHICH_PLACE")
+}
+
+/// Counts the days of another workbook in the way of this one.
+pub fn align_dates(mut book: sheet_model.Workbook, place: SourceArea, date1904: bool) {
+    if book.date1904 == date1904 { return }
+    let shift = if date1904 { -sheet_model.DAYS_1904 } else { sheet_model.DAYS_1904 }
+    let area = place.area
+    let sheet = place.sheet.to_u64()
+    let days: Vec<(u32, u32, f64)> = []
+    let formats = sheet_model.FormatCache.new()
+    for step in book.sheets[sheet].rows.range(area.top, area.bottom) {
+        for cell in book.sheets[sheet].rows.row(step).cells_in(area.left, area.right) {
+            let day = cell.number() ?? continue
+            let at = formats.place(book.style(cell.style).number_format)
+            if formats.at(at).is_date() { days.push((step.number, cell.column(), day + shift)) }
+        }
+    }
+    for (row, col, day) in days { book.sheets[sheet].rows.set_value(row, col, .Number(day)) }
+    book.date1904 = date1904
+}
+
+/// Refuses a file without a column that a pivot table shows. It is most likely the wrong file.
+pub fn check_fields(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, file: str, has: |str| -> bool) fails { Error } {
+    for i in 0..cache.fields.len() {
+        let field = i.to_u32()
+        let is_used = pivot.is_on_axis(field)
+        for data in pivot.data { is_used = is_used || data.field == field }
+        if !is_used { continue }
+        let base = match cache.fields[i].group { .Some(group) => group.base.to_u64(), .None => i }
+        if base >= cache.fields.len() || !cache.fields[base].is_stored { continue }
+        let name = cache.fields[base].name.clone()
+        if !has(name) {
+            fail error("$file has no column \"$name\", which the pivot table \"${pivot.name}\" uses. Choose the file with its data.")
+        }
+    }
+}

@@ -1,0 +1,560 @@
+/// Reads the pivot parts of an .xlsx into the model.
+namespace sheet_pivots
+
+/// Pivot tables read from one workbook.
+const MAX_PIVOTS: u64 = 2_000
+/// The number the file uses for the values field in references.
+const VALUES_REFERENCE: str = "4294967294"
+const PREVIOUS_ITEM: u64 = 1_048_828
+const NEXT_ITEM: u64 = 1_048_829
+/// Numbers in the paths of all lines of one pivot table. A file can ask for many more with few bytes.
+const MAX_PATH_PARTS: u64 = 32_000_000
+
+/// The number formats of a workbook, which are a part of its styles.
+pub trait Formats {
+    /// The code of a format. A number that isn't known is `General`.
+    fn code(formats: Self, id: u32) -> str
+    /// The number of a code, which is added when it is new.
+    fn id(mut formats: Self, code: str) -> u32
+}
+
+fn small_number(text: str) -> Option<u32> {
+    let n = sheet_model.parse_count(text)?
+    if n <= std.u32.MAX.to_u64() { .Some(n.to_u32()) } else { .None }
+}
+
+/// Reads `2024-02-29T13:30:00` as the number Excel uses for that time.
+pub fn serial(text: str, date1904: bool) -> Option<f64> {
+    let raw = sheet_model.trim(text)
+    let split = std.bytes.find_byte(raw, 0, raw.len(), 'T')
+    let first = std.bytes.find_byte(raw, 0, split, '-')
+    if first == split { return .None }
+    let second = std.bytes.find_byte(raw, first + 1, split, '-')
+    if second == split { return .None }
+    let year = small_number(raw[0..first])?
+    let month = small_number(raw[first + 1..second])?
+    let day = small_number(raw[second + 1..split])?
+    if year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let seconds = 0.0
+    if split < raw.len() {
+        let end = raw.len()
+        while end > split + 1 && raw.byte(end - 1) == 'Z' { end -= 1 }
+        let from = split + 1
+        for size in [3600.0f64, 60.0, 1.0] {
+            let to = std.bytes.find_byte(raw, from, end, ':')
+            let part = sheet_model.parse_float(raw[from..to]) ?? 0.0
+            seconds += (if std.f64.is_finite(part) { part } else { 0.0 }) * size
+            if to == end { break }
+            from = to + 1
+        }
+    }
+    .Some(sheet_model.serial_from_date(year.to_i64(), month, day, date1904) + seconds / 86_400.0)
+}
+
+/// One value, in the lists of a field or in a record. `name` is that of its element, and `text` its attribute `v`.
+fn item_from(name: str, text: str, date1904: bool) -> sheet_model.CacheItem {
+    match name {
+        "n" => { if office_files.number_of(text) is .Some(v) { .Number(v) } else { .Blank } }
+        "s" => .Text(sheet_parts.unescape_text(text))
+        "d" => {
+            let own = sheet_parts.unescape_text(text)
+            if serial(own, date1904) is .Some(v) { .Date(v) } else { .Text(own) }
+        }
+        "b" => .Bool(office_files.flag_of(text) ?? false)
+        "e" => .Error(sheet_model.ErrorKind.parse(sheet_parts.unescape_text(text)) ?? .Value)
+        _ => .Blank
+    }
+}
+
+fn read_items(x: office_files.Xml, list: Option<office_files.NodeId>, date1904: bool) -> Vec<sheet_model.CacheItem> {
+    let out: Vec<sheet_model.CacheItem> = []
+    let own = list ?? return out
+    let at = x.first_element(own)
+    while at is .Some(e) {
+        if is_item_name(x.tag(e)) {
+            if out.len() == sheet_model.MAX_PIVOT_ITEMS { break }
+            out.push(item_from(x.tag(e), x.attr(e, "v") ?? "", date1904))
+        }
+        at = x.next_element(e)
+    }
+    out
+}
+
+const NO_CUBE: str = "Its data is in a data model or an OLAP cube, and the file has no copy of the rows. Its fields, filters, and values can only be changed in Excel."
+const NO_PLACE: str = "The file does not say where its data comes from."
+
+/// What a cache needs to know about the rest of the file.
+struct Around {
+    /// The links of the part itself.
+    links: Vec<office_files.Relation>
+    /// The names of the connections by their numbers.
+    connections: std.BTreeMap<u64, str>
+}
+
+/// The cells or the name that a source gives, when both are complete.
+fn read_cells(x: office_files.Xml, place: office_files.NodeId) -> sheet_model.PivotSource {
+    let sheet = x.attr(place, "sheet")
+    if x.attr(place, "name") is .Some(name) {
+        return .Name(if sheet is .Some(own) { "${sheet_formulas.quote_sheet(own)}!$name" } else { name })
+    }
+    let own = sheet ?? return .Other(NO_PLACE)
+    let area = sheet_model.Area.parse(x.attr(place, "ref") ?? "") ?? return .Other("The cells with its data were deleted. Give it another source.")
+    .Range { sheet: own, area }
+}
+
+fn read_source(x: office_files.Xml, root: office_files.NodeId, around: Around) -> sheet_model.PivotSource {
+    let e = x.child(root, "cacheSource") ?? return .Other(NO_PLACE)
+    let kind = x.attr(e, "type") ?? ""
+    if kind == "consolidation" {
+        if read_ranges(x, e) is .Some(parts) { return .Ranges(parts) }
+        return .Other("Its data is put together from several ranges, and some of them are not in this workbook.")
+    }
+    if kind != "worksheet" {
+        if around.connections.get_cloned(x.whole(e, "connectionId") ?? std.u64.MAX) is .Some(name) {
+            return .Other("Its data comes from a connection outside the workbook, \"$name\".")
+        }
+        return .Other("Its data comes from a connection outside the workbook.")
+    }
+    let place = x.child(e, "worksheetSource") ?? return .Other(NO_PLACE)
+    if x.rel_id(place, "id").is_some() { return linked_source(x, place, around.links, read_cells(x, place)) }
+    read_cells(x, place)
+}
+
+/// The end of a group: a date, or else a number.
+fn read_end(x: office_files.Xml, range: office_files.NodeId, number: str, date: str, date1904: bool) -> f64 {
+    if serial(x.attr(range, date) ?? "", date1904) is .Some(v) { return v }
+    x.number(range, number) ?? 0.0
+}
+
+fn read_group(x: office_files.Xml, e: office_files.NodeId, own: u32, date1904: bool) -> Option<sheet_model.PivotGroup> {
+    let items = read_items(x, x.child(e, "groupItems"), date1904)
+    if items.is_empty() { return .None }
+    let base = count_or(x, e, "base", own)
+    if x.child(e, "rangePr") is .Some(range) {
+        let steps = sheet_model.GroupSteps {
+            by: sheet_model.GroupBy.parse(x.attr(range, "groupBy") ?? "range")?
+            start: read_end(x, range, "startNum", "startDate", date1904), end: read_end(x, range, "endNum", "endDate", date1904)
+            interval: x.number(range, "groupInterval") ?? 1.0, auto_start: flag_or(x, range, "autoStart", true)
+            auto_end: flag_or(x, range, "autoEnd", true)
+        }
+        return .Some(sheet_model.PivotGroup { base, kind: .Steps(steps), items })
+    }
+    let last = items.len().to_u32() - 1
+    let places: Vec<u32> = []
+    for place in x.all(x.child(e, "discretePr")?, "x") {
+        if places.len() == sheet_model.MAX_PIVOT_ITEMS { break }
+        places.push(std.num.min(count_or(x, place, "v", 0), last))
+    }
+    .Some(sheet_model.PivotGroup { base, kind: .Picked(places), items })
+}
+
+fn has_elements(x: office_files.Xml, parent: office_files.NodeId, name: str) -> bool {
+    match x.child(parent, name) { .Some(e) => x.first_element(e).is_some(), .None => false }
+}
+
+fn read_cache_fields<F: Formats>(x: office_files.Xml, formats: F, date1904: bool) -> Vec<sheet_model.CacheField> {
+    let fields: Vec<sheet_model.CacheField> = []
+    for e in all_in(x, x.child(x.root(), "cacheFields"), "cacheField") {
+        if fields.len() == sheet_model.MAX_PIVOT_FIELDS { break }
+        let items = read_items(x, x.child(e, "sharedItems"), date1904)
+        let group: Option<sheet_model.PivotGroup> = match x.child(e, "fieldGroup") {
+            .Some(own) => read_group(x, own, fields.len().to_u32(), date1904)
+            .None => .None
+        }
+        fields.push(sheet_model.CacheField {
+            name: own_text(x, e, "name") ?? "", lists_items: !items.is_empty(), items, format: formats.code(count_or(x, e, "numFmtId", 0))
+            formula: x.attr(e, "formula"), group, is_stored: flag_or(x, e, "databaseField", true)
+        })
+    }
+    fields
+}
+
+/// Whether a group has no values of its own to put together.
+fn points_nowhere(fields: [sheet_model.CacheField]) -> bool {
+    for field in fields {
+        let .Some(group) = field.group else { continue }
+        if group.base.to_u64() >= fields.len() || !fields[group.base.to_u64()].is_stored { return true }
+    }
+    false
+}
+
+fn read_cache<F: Formats>(
+    x: office_files.Xml
+    part: str
+    id: u32
+    records_part: Option<str>
+    around: Around
+    formats: F
+    date1904: bool
+) -> sheet_model.PivotCache {
+    let root = x.root()
+    let cache = sheet_model.PivotCache {
+        id, part: part.clone(), records_part: records_part.clone(), source: read_source(x, root, around), fields: read_cache_fields(x, formats, date1904)
+    }
+    if has_elements(x, root, "cacheHierarchies") || has_elements(x, root, "dimensions") {
+        cache.obstacle = .Some(NO_CUBE)
+    } else if points_nowhere(cache.fields) {
+        cache.obstacle = .Some("It groups a field in a way that only Excel can calculate.")
+    }
+    if read_calculated_items(x, cache) is .Some(items) {
+        cache.calculated = items
+    } else if cache.obstacle.is_none() {
+        cache.obstacle = .Some("It has a calculated item for a part of the table, which only Excel can calculate.")
+    }
+    cache
+}
+
+/// The values that give the order of a field's items.
+struct Sorting {
+    by: Option<u32> = .None
+    /// Fields of the other axis with the place of the item whose values count.
+    within: Vec<sheet_model.FieldItem> = []
+}
+
+/// Reads what a field is sorted by. None when it is something that is not understood here.
+fn read_sorting(x: office_files.Xml, e: office_files.NodeId) -> Option<Sorting> {
+    let sorting = Sorting {}
+    let scope = x.child(e, "autoSortScope") ?? return .Some(sorting)
+    let count: u64 = 0
+    for reference in x.all(x.path(scope, ["pivotArea", "references"])?, "reference") {
+        if count == sheet_model.MAX_PIVOT_FIELDS { break }
+        count += 1
+        let chosen = x.all(reference, "x")
+        if chosen.len() != 1 { return .None }
+        let place = count_or(x, chosen[0], "v", 0)
+        if x.attr_is(reference, "field", VALUES_REFERENCE) {
+            sorting.by = .Some(place)
+        } else {
+            sorting.within.push(sheet_model.FieldItem { field: place_in_list(x, reference, "field", std.u32.MAX.to_u64())?, item: place })
+        }
+    }
+    // Without a value there is only one, and that is not worth naming.
+    if sorting.by.is_none() { sorting.by = .Some(0) }
+    .Some(sorting)
+}
+
+/// The type of an item or a line, which the file leaves out for data.
+fn is_data(x: office_files.Xml, e: office_files.NodeId) -> bool {
+    match x.attr(e, "t") { .Some(kind) => kind == "data", .None => true }
+}
+
+fn read_pivot_field(x: office_files.Xml, e: office_files.NodeId, shown: u64, sorting: Option<Sorting>) -> sheet_model.PivotField {
+    let field = sheet_model.PivotField {
+        caption: own_text(x, e, "name"), compact: flag_or(x, e, "compact", true), outline: flag_or(x, e, "outline", true)
+        subtotal_on_top: flag_or(x, e, "subtotalTop", true), default_subtotal: flag_or(x, e, "defaultSubtotal", true)
+        show_empty: flag_or(x, e, "showAll", true), blank_line: flag_or(x, e, "insertBlankRow", false)
+        include_new: flag_or(x, e, "includeNewItemsInFilter", false), several: flag_or(x, e, "multipleItemSelectionAllowed", false)
+    }
+    if sorting is .Some(own) {
+        field.order_by = own.by
+        field.order = match x.attr(e, "sortType") ?? "" { "ascending" => .Ascending, "descending" => .Descending, _ => .Manual }
+    }
+    for i in 0..sheet_model.PIVOT_FUNCTION_COUNT {
+        let f = sheet_model.PivotFunction.at(i)
+        if flag_or(x, e, "${f.subtotal_name()}Subtotal", false) { field.subtotals.push(f) }
+    }
+    if extension(x, e, "pivotField") is .Some(own) { field.repeat_labels = flag_or(x, own, "fillDownLabels", false) }
+    let items = x.child(e, "items") ?? return field
+    let known: Vec<bool> = Vec.filled(shown, false)
+    let at = x.first_element(items)
+    while at is .Some(item) {
+        at = x.next_element(item)
+        if !x.is(item, "item") || !is_data(x, item) { continue }
+        let number = place_in_list(x, item, "x", shown) ?? continue
+        if known[number.to_u64()] { continue }
+        known[number.to_u64()] = true
+        field.items.push(sheet_model.PivotItem {
+            item: number, hidden: flag_or(x, item, "h", false), collapsed: !flag_or(x, item, "sd", true), gone: flag_or(x, item, "m", false)
+            caption: own_text(x, item, "n")
+        })
+    }
+    field
+}
+
+/// Reads the fields of the rows or columns. None when one of them isn't there.
+fn read_axis(x: office_files.Xml, name: str, fields: u64) -> Option<Vec<sheet_model.PivotAxis>> {
+    let out: Vec<sheet_model.PivotAxis> = []
+    for e in all_in(x, x.child(x.root(), name), "field") {
+        let n = x.number(e, "x")?.trunc()
+        if n == sheet_model.PIVOT_VALUES.to_f64() {
+            out.push(.Values)
+        } else if n >= 0.0 && n < fields.to_f64() {
+            out.push(.Field(n.to_u32()))
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+fn line_kind(name: Option<str>) -> sheet_model.LineKind {
+    match name ?? "data" {
+        "data" => .Item
+        "grand" => .Grand
+        "blank" => .Blank
+        own => {
+            for i in 0..sheet_model.PIVOT_FUNCTION_COUNT {
+                if sheet_model.PivotFunction.at(i).subtotal_name() == own { return .Subtotal(.Some(sheet_model.PivotFunction.at(i))) }
+            }
+            .Subtotal(.None)
+        }
+    }
+}
+
+/// Reads the lines below or beside the headers. None when they are too many to be true.
+fn read_lines(x: office_files.Xml, name: str, depth: u64) -> Option<Vec<sheet_model.PivotLine>> {
+    let out: Vec<sheet_model.PivotLine> = []
+    let list = x.child(x.root(), name) ?? return .Some(out)
+    let parts: u64 = 0
+    let at = x.first_element(list)
+    while at is .Some(e) {
+        at = x.next_element(e)
+        if !x.is(e, "i") { continue }
+        if out.len() == sheet_model.MAX_ROWS.to_u64() { break }
+        let line = sheet_model.PivotLine { kind: line_kind(x.attr(e, "t")), data: count_or(x, e, "i", 0) }
+        // The end of a grand total has no path, and the next line repeats nothing of it.
+        if line.kind != .Grand {
+            if !out.is_empty() {
+                let last = out[out.len() - 1].path.view_of()
+                for i in 0..std.num.min(count_or(x, e, "r", 0).to_u64(), last.len()) { line.path.push(last[i]) }
+            }
+            let inner = x.first_element(e)
+            while inner is .Some(own) {
+                if line.path.len() >= depth { break }
+                if x.is(own, "x") { line.path.push(count_or(x, own, "v", 0)) }
+                inner = x.next_element(own)
+            }
+        }
+        parts += line.path.len()
+        if parts > MAX_PATH_PARTS { return .None }
+        out.push(line)
+    }
+    .Some(out)
+}
+
+/// Where a pivot table stands, without reading the rest of it.
+pub fn read_frame(x: office_files.Xml) -> Option<sheet_model.PivotFrame> {
+    let root = x.root()
+    let area = sheet_model.Area.parse(x.attr(x.child(root, "location")?, "ref")?)?
+    let pages = std.num.min(all_in(x, x.child(root, "pageFields"), "pageField").len(), sheet_model.MAX_PIVOT_FIELDS).to_u32()
+    .Some(sheet_model.PivotFrame { area, pages, wrap: count_or(x, root, "pageWrap", 0), across: flag_or(x, root, "pageOverThenDown", false) })
+}
+
+fn read_data_field<F: Formats>(x: office_files.Xml, e: office_files.NodeId, formats: F, fields: u64) -> Option<sheet_model.DataField> {
+    let field = place_in_list(x, e, "fld", fields)?
+    let name = x.attr(e, "subtotal") ?? "sum"
+    let function: Option<sheet_model.PivotFunction> = .None
+    for i in 0..sheet_model.PIVOT_FUNCTION_COUNT {
+        if sheet_model.PivotFunction.at(i).data_name() == name { function = .Some(sheet_model.PivotFunction.at(i)) }
+    }
+    let show = x.attr(e, "showDataAs") ?? "normal"
+    if extension(x, e, "dataField") is .Some(own) { show = x.attr(own, "pivotShowAs") ?? show }
+    let place = x.whole(e, "baseItem") ?? 0
+    .Some(sheet_model.DataField {
+        field, name: own_text(x, e, "name") ?? "", function: function?, show_as: sheet_model.ShowAs.from_file(show)?
+        // Files write -1 for no field.
+        base_field: place_in_list(x, e, "baseField", fields) ?? 0
+        base_item: if place == PREVIOUS_ITEM { .Previous } else if place == NEXT_ITEM { .Next } else { .Item(count_or(x, e, "baseItem", 0)) }
+        format: if x.whole(e, "numFmtId").is_some() { .Some(formats.code(count_or(x, e, "numFmtId", 0))) } else { .None }
+    })
+}
+
+/// Whether a field is in the rows, columns and filters more than once.
+fn is_in_two_places(pivot: sheet_model.Pivot) -> bool {
+    let seen: Vec<bool> = Vec.filled(pivot.fields.len() + 1, false)
+    let places: Vec<u64> = []
+    for list in [pivot.rows.view_of(), pivot.columns.view_of()] {
+        for axis in list { places.push(match axis { .Field(field) => field.to_u64(), .Values => pivot.fields.len() }) }
+    }
+    for page in pivot.pages { places.push(page.field.to_u64()) }
+    for place in places {
+        if seen[place] { return true }
+        seen[place] = true
+    }
+    false
+}
+
+/// Reads the part of a pivot table. None when it is damaged.
+fn read_pivot<F: Formats>(
+    x: office_files.Xml
+    part: str
+    cache: sheet_model.PivotCache
+    cache_place: u32
+    formats: F
+    date1904: bool
+) -> Option<sheet_model.Pivot> {
+    let root = x.root()
+    let frame = read_frame(x)?
+    let place = x.child(root, "location")?
+    let count = cache.fields.len()
+    let pivot = sheet_model.Pivot {
+        name: own_text(x, root, "name") ?? "", part: part.clone(), cache: cache_place, date1904, area: frame.area, page_wrap: frame.wrap
+        page_across: frame.across, first_header_row: count_or(x, place, "firstHeaderRow", 1), first_data_row: count_or(x, place, "firstDataRow", 1)
+        first_data_col: count_or(x, place, "firstDataCol", 1)
+    }
+    let sorted: Vec<(u64, Vec<sheet_model.FieldItem>)> = []
+    for e in all_in(x, x.child(root, "pivotFields"), "pivotField") {
+        let at = pivot.fields.len()
+        if at == count { break }
+        let sorting = read_sorting(x, e)
+        pivot.fields.push(read_pivot_field(x, e, cache.fields[at].shown_items().len(), sorting))
+        match move sorting {
+            .Some(own) => { if !own.within.is_empty() { sorted.push((at, own.within)) } }
+            .None => { pivot.obstacle = .Some("It is sorted in a way that only Excel can do.") }
+        }
+    }
+    for (at, within) in sorted { pivot.fields[at].order_in = items_at(pivot, within) ?? [] }
+    // The cache may have been refreshed for another pivot table since.
+    pivot.fields.reserve(count.saturating_sub(pivot.fields.len()))
+    while pivot.fields.len() < count { pivot.fields.push(sheet_model.PivotField {}) }
+    pivot.rows = read_axis(x, "rowFields", count)?
+    pivot.columns = read_axis(x, "colFields", count)?
+    for e in all_in(x, x.child(root, "dataFields"), "dataField") { pivot.data.push(read_data_field(x, e, formats, count)?) }
+    for e in all_in(x, x.child(root, "pageFields"), "pageField") {
+        let field = place_in_list(x, e, "fld", count)?
+        let items = pivot.fields[field.to_u64()].items.view_of()
+        let item = place_in_list(x, e, "item", items.len())
+        pivot.pages.push(sheet_model.PivotPage { field, item: if item is .Some(at) { .Some(items[at.to_u64()].item) } else { .None } })
+    }
+    for e in all_in(x, x.child(root, "filters"), "filter") {
+        if read_filter(x, e, count, pivot.data.len()) is .Some(filter) { pivot.filters.push(filter) } else {
+            pivot.obstacle = .Some("It has a filter that only Excel can work out.")
+        }
+    }
+    if pivot.obstacle == .Some("It has a filter that only Excel can work out.") { pivot.filters = [] }
+    if x.child(root, "pivotHierarchies").is_some() { pivot.obstacle = .Some(NO_CUBE) }
+    if pivot.obstacle.is_none() && is_in_two_places(pivot) { pivot.obstacle = .Some("It has a field in two places at once.") }
+    read_settings(x, place, mut pivot)
+    let depth = std.num.max(pivot.rows.len(), pivot.columns.len())
+    pivot.row_lines = read_lines(x, "rowItems", depth)?
+    pivot.column_lines = read_lines(x, "colItems", depth)?
+    .Some(pivot)
+}
+
+/// The items at places in the lists of their fields. None when one of them isn't there.
+fn items_at(pivot: sheet_model.Pivot, places: [sheet_model.FieldItem]) -> Option<Vec<sheet_model.FieldItem>> {
+    let out: Vec<sheet_model.FieldItem> = []
+    for own in places {
+        if own.field.to_u64() >= pivot.fields.len() { return .None }
+        let items = pivot.fields[own.field.to_u64()].items.view_of()
+        // Excel goes back to the totals as well when the column is gone.
+        if own.item.to_u64() >= items.len() { return .None }
+        out.push(sheet_model.FieldItem { field: own.field, item: items[own.item.to_u64()].item })
+    }
+    .Some(out)
+}
+
+/// Reads what holds for the whole pivot table.
+fn read_settings(x: office_files.Xml, place: office_files.NodeId, mut pivot: sheet_model.Pivot) {
+    let root = x.root()
+    pivot.total_row = flag_or(x, root, "rowGrandTotals", true)
+    pivot.total_column = flag_or(x, root, "colGrandTotals", true)
+    pivot.show_headers = flag_or(x, root, "showHeaders", true)
+    pivot.indent = std.num.min(count_or(x, root, "indent", 1), 127)
+    pivot.merge_labels = flag_or(x, root, "mergeItem", false)
+    pivot.compact = flag_or(x, root, "compact", true)
+    pivot.outline = flag_or(x, root, "outline", false)
+    pivot.fits_columns = flag_or(x, root, "useAutoFormatting", false)
+    pivot.hides_values_row = x.whole(place, "firstDataRow") == .Some(1)
+    if extension(x, root, "pivotTableDefinition") is .Some(own) { pivot.hides_values_row = pivot.hides_values_row || flag_or(x, own, "hideValuesRow", false) }
+    pivot.captions = sheet_model.PivotCaptions {
+        values: own_text(x, root, "dataCaption") ?? "Values", grand: own_text(x, root, "grandTotalCaption")
+        rows: own_text(x, root, "rowHeaderCaption"), columns: own_text(x, root, "colHeaderCaption")
+        missing: if flag_or(x, root, "showMissing", true) { own_text(x, root, "missingCaption") } else { .Some("0") }
+        error: if flag_or(x, root, "showError", false) { .Some(own_text(x, root, "errorCaption") ?? "") } else { .None }
+    }
+    pivot.style = match x.child(root, "pivotTableStyleInfo") {
+        .Some(e) => sheet_model.PivotStyle {
+            name: own_text(x, e, "name"), row_headers: flag_or(x, e, "showRowHeaders", false), column_headers: flag_or(x, e, "showColHeaders", false)
+            row_stripes: flag_or(x, e, "showRowStripes", false), column_stripes: flag_or(x, e, "showColStripes", false)
+        }
+        .None => sheet_model.PivotStyle { name: .None }
+    }
+}
+
+/// The parts of the pivot caches with their numbers, as the workbook lists them.
+pub fn cache_ids(workbook: office_files.Xml, links: [office_files.Relation]) -> std.BTreeMap<str, u32> {
+    let targets: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for link in links { if !link.is_external && !targets.contains(link.id) { targets.insert(link.id.clone(), link.path.clone()) } }
+    let ids: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    for e in all_in(workbook, workbook.child(workbook.root(), "pivotCaches"), "pivotCache") {
+        let target = targets.get_cloned(workbook.rel_id(e, "id") ?? continue) ?? continue
+        ids.insert(move target, place_in_list(workbook, e, "cacheId", std.u32.MAX.to_u64()) ?? continue)
+    }
+    ids
+}
+
+/// Reads all pivot tables into the sheets of the workbook, which know their parts by now, and their data into
+/// `book.pivot_caches`. One that cannot be read is only noted.
+pub fn read_all<F: Formats>(
+    package: office_files.Package
+    workbook: office_files.Xml
+    workbook_part: str
+    formats: F
+    mut book: sheet_model.Workbook
+) fails { Error } {
+    let links = package.relations(workbook_part) catch { office_files.Error { message } => fail Error { message } }
+    let ids = cache_ids(workbook, links)
+    let around = Around { links: [], connections: std.BTreeMap.new() }
+    if !ids.is_empty() { around.connections = read_connections(package, workbook_part) }
+    // The place of the caches that were read, and nothing for those that cannot be read.
+    let caches: std.BTreeMap<str, Option<u32>> = std.BTreeMap.new()
+    let left = MAX_PIVOTS
+    for i in 0..book.sheets.len() {
+        let owner = book.sheets[i].part.clone()
+        if owner.is_empty() { continue }
+        for link in package.relations(owner) catch { office_files.Error { message } => fail Error { message } } {
+            if link.is_external || !link.is("pivotTable") || left == 0 { continue }
+            left -= 1
+            let name = book.sheets[i].name.clone()
+            let .Some(pivot) = read_one(package, link.path, ids, mut around, mut caches, formats, mut book) else {
+                book.notes.push("Sheet \"$name\" has a pivot table that cannot be read. Its cells show the values from its last update.")
+                continue
+            }
+            if pivot.why_fixed(book.pivot_caches[pivot.cache.to_u64()]) is .Some(reason) {
+                book.notes.push("The pivot table \"${pivot.name}\" on the sheet \"$name\" shows the values from its last update. $reason")
+            }
+            book.sheets[i].pivots.push(pivot)
+        }
+    }
+}
+
+fn read_one<F: Formats>(
+    package: office_files.Package
+    part: str
+    ids: std.BTreeMap<str, u32>
+    mut around: Around
+    mut caches: std.BTreeMap<str, Option<u32>>
+    formats: F
+    mut book: sheet_model.Workbook
+) -> Option<sheet_model.Pivot> {
+    let x = package.read_xml(part) catch { office_files.Error { .. } => return .None }
+    let target = first_target(relations_or_none(package, part), "pivotCacheDefinition")?
+    if !caches.contains(target) {
+        let made = read_cache_part(package, target, ids, mut around, formats, book.date1904)
+        if made is .Some(cache) {
+            caches.insert(target.clone(), .Some(book.pivot_caches.len().to_u32()))
+            book.pivot_caches.push(cache)
+        } else {
+            caches.insert(target.clone(), .None)
+        }
+    }
+    let place = (caches.get_cloned(target) ?? .None)?
+    read_pivot(x, part, book.pivot_caches[place.to_u64()], place, formats, book.date1904)
+}
+
+fn read_cache_part<F: Formats>(
+    package: office_files.Package
+    part: str
+    ids: std.BTreeMap<str, u32>
+    mut around: Around
+    formats: F
+    date1904: bool
+) -> Option<sheet_model.PivotCache> {
+    let id = ids.get_cloned(part)?
+    let x = package.read_xml(part) catch { office_files.Error { .. } => return .None }
+    around.links = package.relations(part) catch { office_files.Error { .. } => return .None }
+    let records = first_target(around.links, "pivotCacheRecords")
+    if records is .Some(own) { if !package.has(own) { records = .None } }
+    .Some(read_cache(x, part, id, records, around, formats, date1904))
+}

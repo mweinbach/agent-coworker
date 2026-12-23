@@ -1,0 +1,1008 @@
+/// Changes to the layout of a pivot table, as a person or a model asks for them.
+namespace sheet_pivots
+
+/// The word for the names of the values among the rows or columns.
+pub const VALUES_NAME: str = "Values"
+const PERCENT: str = "0.00%"
+
+fn unknown_field(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, name: str) -> Error {
+    let names: Vec<str> = []
+    for i in 0..std.num.min(pivot.fields.len(), 40) { names.push(pivot.field_name(cache, i.to_u32())) }
+    error("There is no field \"$name\". The fields are ${quoted_list(names)}.")
+}
+
+fn find_field(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, name: str) -> u32 fails { Error } {
+    pivot.field(cache, name) ?? fail unknown_field(pivot, cache, name)
+}
+
+/// Whether a name stands for the names of the values.
+fn is_values_name(name: str) -> bool { std.text.ascii_lower_str(sheet_model.trim(name).to_owned()) == "values" }
+
+fn axes_of(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, names: Vec<str>) -> Vec<sheet_model.PivotAxis> fails { Error } {
+    let out: Vec<sheet_model.PivotAxis> = []
+    for name in names {
+        let axis: sheet_model.PivotAxis = if pivot.field(cache, name) is .Some(field) {
+            if cache.fields[field.to_u64()].formula.is_some() { fail error("\"$name\" is a calculated field, which can only be among the values.") }
+            .Field(field)
+        } else if is_values_name(name) { .Values } else { fail unknown_field(pivot, cache, name) }
+        if out.contains(axis) { fail error("\"$name\" is in the same list twice.") }
+        out.push(axis)
+    }
+    out
+}
+
+fn some_axes(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, names: Option<Vec<str>>) -> Option<Vec<sheet_model.PivotAxis>> fails { Error } {
+    match names { .Some(own) => .Some(axes_of(pivot, cache, own)?), .None => .None }
+}
+
+/// All items of a field in their natural order, for a field that had none listed.
+fn fill_items(mut pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32) {
+    let at = field.to_u64()
+    if !pivot.fields[at].items.is_empty() { return }
+    let shown = cache.fields[at].shown_items()
+    let items: Vec<sheet_model.PivotItem> = Vec.with_capacity(shown.len())
+    for i in 0..shown.len() { items.push(sheet_model.PivotItem { item: i.to_u32() }) }
+    if !is_in_steps(cache.fields[at]) {
+        let keys: Vec<SortKey> = Vec.with_capacity(shown.len())
+        for item in shown { keys.push(SortKey.of(item)) }
+        items.sort_by { a, b => keys[a.item.to_u64()].compare(keys[b.item.to_u64()], false) }
+    }
+    pivot.fields[at].items = items
+}
+
+/// Hides all items but one, when there is one.
+fn show_only(mut field: sheet_model.PivotField, only: Option<u32>) {
+    if only is .Some(own) { for item in mut field.items { item.hidden = item.item != own } }
+}
+
+/// The new list of an axis. The names of the values stay where they were when nothing is said about them.
+fn replace_axis(mut axis: Vec<sheet_model.PivotAxis>, given: Option<Vec<sheet_model.PivotAxis>>) {
+    if given is .Some(new) {
+        let keeps = has_values(axis)
+        axis = new.clone()
+        if keeps { axis.push(.Values) }
+    }
+}
+
+fn old_page(pages: Vec<sheet_model.PivotPage>, field: u32) -> Option<sheet_model.PivotPage> {
+    for page in pages { if page.field == field { return .Some(page) } }
+    .None
+}
+
+/// Puts fields among the rows, columns, and filters, and takes them away from where they were.
+fn place_fields(mut pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, wish: Wish) fails { Error } {
+    let rows = some_axes(pivot, cache, wish.rows)?
+    let columns = some_axes(pivot, cache, wish.columns)?
+    let filters = some_axes(pivot, cache, wish.filters)?
+    if filters is .Some(list) {
+        if has_values(list) { fail error("The names of the values can be in the rows or the columns, not in the filters.") }
+    }
+    let given: Vec<sheet_model.PivotAxis> = []
+    for list in [rows.clone(), columns.clone(), filters.clone()] {
+        for axis in list ?? [] {
+            if given.contains(axis) {
+                let name = match axis { .Field(field) => pivot.field_name(cache, field), .Values => VALUES_NAME }
+                fail error("\"$name\" can only be in one place: the rows, the columns, or the filters.")
+            }
+            given.push(axis)
+        }
+    }
+    let before: Vec<bool> = []
+    for i in 0..pivot.fields.len() { before.push(pivot.is_on_axis(i.to_u32())) }
+    let old_pages = pivot.pages.clone()
+    pivot.rows.retain { axis => !given.contains(axis) }
+    pivot.columns.retain { axis => !given.contains(axis) }
+    pivot.pages.retain { page => !given.contains(sheet_model.PivotAxis.Field(page.field)) }
+    replace_axis(mut pivot.rows, rows)
+    replace_axis(mut pivot.columns, columns)
+    if filters is .Some(list) {
+        pivot.pages.clear()
+        for field in fields_of(list) { pivot.pages.push(old_page(old_pages, field) ?? sheet_model.PivotPage { field }) }
+    }
+    for i in 0..before.len() { settle_place(mut pivot, cache, i.to_u32(), before[i], old_page(old_pages, i.to_u32())) }
+}
+
+/// Brings a field in line with where it is now. `page` is the filter it had.
+fn settle_place(mut pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32, was_on_axis: bool, page: Option<sheet_model.PivotPage>) {
+    let at = field.to_u64()
+    let is_page = pivot.page_of(field).is_some()
+    let only: Option<u32> = match page { .Some(own) => own.item, .None => .None }
+    let is_sliced = pivot.sliced.contains(field)
+    if pivot.is_on_axis(field) {
+        if was_on_axis {
+            // One chosen item of a filter stays chosen as the only one that is shown.
+            if !is_page { show_only(mut pivot.fields[at], only) }
+        } else {
+            pivot.fields[at].compact = pivot.compact
+            pivot.fields[at].outline = pivot.outline
+            if pivot.fields[at].order == .Manual && pivot.fields[at].items.is_empty() { pivot.fields[at].order = .Ascending }
+            fill_items(mut pivot, cache, field)
+        }
+    } else if was_on_axis {
+        if is_sliced {
+            // Its slicer goes on filtering by it.
+            show_only(mut pivot.fields[at], only)
+            pivot.filters.retain { own => own.field != field || !own.kind.needs_value() }
+        } else {
+            pivot.fields[at].items.clear()
+            pivot.filters.retain { own => own.field != field }
+        }
+        pivot.fields[at].order_by = .None
+        pivot.fields[at].order_in.clear()
+    }
+    if is_page {
+        let is_any = pivot.fields[at].several
+        for item in pivot.fields[at].items { is_any = is_any || item.hidden }
+        pivot.fields[at].several = is_any
+        pivot.filters.retain { own => own.field != field || (is_sliced && own.kind.is_by_date()) }
+    }
+}
+
+/// The names of several values need a place, and a single one has its name in a heading.
+fn place_values(mut pivot: sheet_model.Pivot) {
+    if pivot.data.len() < 2 {
+        pivot.rows.retain { axis => !(axis is .Values) }
+        pivot.columns.retain { axis => !(axis is .Values) }
+    } else if !has_values(pivot.rows) && !has_values(pivot.columns) { pivot.columns.push(.Values) }
+}
+
+/// Whether a field is added up or counted when nobody says how.
+pub fn usual_function(cache: sheet_model.PivotCache, field: u32) -> sheet_model.PivotFunction {
+    let own = cache.fields[field.to_u64()]
+    if own.formula.is_some() { return .Sum }
+    let has_number = false
+    for item in if own.is_stored { own.items.view_of() } else { own.shown_items() } {
+        if item is .Number(_) { has_number = true } else if !(item is .Blank) { return .Count }
+    }
+    if has_number { .Sum } else { .Count }
+}
+
+fn has_value_name(data: Vec<sheet_model.DataField>, name: str) -> bool {
+    let lower = std.text.lower(name)
+    for own in data { if std.text.lower(own.name) == lower { return true } }
+    false
+}
+
+/// The name Excel gives a value, with a number when it is taken.
+fn value_name(function: sheet_model.PivotFunction, field: str, used: Vec<sheet_model.DataField>, cache: sheet_model.PivotCache) -> str {
+    let name = "${function.caption()} of $field"
+    let free = name.clone()
+    let count: u64 = 1
+    while has_value_name(used, free) || cache.field(free).is_some() {
+        count += 1
+        free = "$name$count"
+    }
+    free
+}
+
+/// A value of the table that a wish goes on from.
+fn known_value(old: Vec<sheet_model.DataField>, new: Vec<sheet_model.DataField>, full: FullValue, field: u32, function: Option<sheet_model.PivotFunction>) -> Option<sheet_model.DataField> {
+    let found: Option<sheet_model.DataField> = .None
+    if full.name is .Some(name) {
+        for own in old {
+            if own.name != name { continue }
+            if own.field == field { found = .Some(own.clone()) }
+            break
+        }
+    } else {
+        for own in old {
+            let is_same = own.field == field && (match function { .Some(wanted) => wanted == own.function, .None => true })
+            if is_same && found.is_none() { found = .Some(own.clone()) }
+        }
+        // Another function in the same place keeps the look and the order.
+        if found.is_none() && new.len() < old.len() && old[new.len()].field == field { found = .Some(old[new.len()].clone()) }
+    }
+    let known = found?
+    for own in new { if own.name == known.name { return .None } }
+    .Some(known)
+}
+
+fn parse_function(name: str) -> sheet_model.PivotFunction fails { Error } {
+    if sheet_model.PivotFunction.from_op(name) is .Some(function) { return function }
+    let names: Vec<str> = []
+    for i in 0..sheet_model.PIVOT_FUNCTION_COUNT { names.push(sheet_model.PivotFunction.at(i).op_name()) }
+    fail error("There is no function \"$name\". Use one of ${quoted_list(names)}.")
+}
+
+fn place_data(mut pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, values: Vec<ValueWish>) fails { Error } {
+    let old = std.mem.take(mut pivot.data)
+    let new: Vec<sheet_model.DataField> = []
+    for value in values {
+        let full = FullValue {}
+        match value {
+            .Name(name) => {
+                if known_name(old, name) is .Some(known) {
+                    if !new.contains(known) {
+                        new.push(known)
+                        continue
+                    }
+                }
+                full.field = name.clone()
+            }
+            .Full(own) => { full = own.clone() }
+        }
+        let made = make_value(mut pivot, cache, old, new, full)?
+        new.push(made)
+    }
+    // What points to a value by its number follows it.
+    let moved: Vec<Option<u32>> = []
+    for i in 0..old.len() {
+        let to: Option<u32> = if i < new.len() && new[i].field == old[i].field { .Some(i.to_u32()) } else { .None }
+        for j in 0..new.len() { if new[new.len() - 1 - j].name == old[i].name { to = .Some((new.len() - 1 - j).to_u32()) } }
+        moved.push(to)
+    }
+    follow_values(mut pivot, moved)
+    pivot.data = new
+}
+
+fn known_name(old: Vec<sheet_model.DataField>, name: str) -> Option<sheet_model.DataField> {
+    let lower = std.text.lower(name)
+    for own in old { if std.text.lower(own.name) == lower { return .Some(own.clone()) } }
+    .None
+}
+
+fn moved_to(moved: Vec<Option<u32>>, at: u32) -> Option<u32> { if at.to_u64() < moved.len() { moved[at.to_u64()] } else { .None } }
+
+/// Changes the numbers of the values in orders and filters, and removes filters that lost theirs.
+fn follow_values(mut pivot: sheet_model.Pivot, moved: Vec<Option<u32>>) {
+    for field in mut pivot.fields { if field.order_by is .Some(at) { field.order_by = moved_to(moved, at) } }
+    pivot.filters.retain { own => !own.kind.needs_value() || moved_to(moved, own.measure).is_some() }
+    for own in mut pivot.filters { own.measure = moved_to(moved, own.measure) ?? 0 }
+}
+
+fn make_value(
+    mut pivot: sheet_model.Pivot
+    cache: sheet_model.PivotCache
+    old: Vec<sheet_model.DataField>
+    new: Vec<sheet_model.DataField>
+    full: FullValue
+) -> sheet_model.DataField fails { Error } {
+    let field = find_field(pivot, cache, full.field)?
+    let wanted: Option<sheet_model.PivotFunction> = match full.function { .Some(name) => .Some(parse_function(name)?), .None => .None }
+    let known = known_value(old, new, full, field, wanted)
+    let function: sheet_model.PivotFunction = if cache.fields[field.to_u64()].formula.is_some() { .Sum } else if wanted is .Some(own) { own } else if known is .Some(own) {
+        own.function
+    } else { usual_function(cache, field) }
+    let name = ""
+    if full.name is .Some(given_name) {
+        if sheet_model.trim(given_name).is_empty() { fail error("A value needs a name.") }
+        if has_value_name(new, sheet_model.trim_end(given_name)) { fail error("Two values cannot both have the name \"$given_name\".") }
+        let lower = std.text.lower(given_name)
+        for own in cache.fields {
+            if std.text.lower(own.name) == lower { fail error("A value cannot have the name of a field, \"$given_name\". Choose another name.") }
+        }
+        name = given_name.clone()
+    } else if known is .Some(own) { if own.function == function { name = own.name.clone() } }
+    if name.is_empty() { name = value_name(function, pivot.field_name(cache, field), new, cache) }
+    let own = known ?? sheet_model.DataField { field, name: name.clone() }
+    own.name = name
+    own.function = function
+    change_show_as(mut pivot, cache, mut own, full)?
+    if full.number_format is .Some(format) { own.format = format.clone() }
+    own
+}
+
+fn change_show_as(mut pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, mut own: sheet_model.DataField, wish: FullValue) fails { Error } {
+    let before = own.show_as
+    if wish.show_as is .Some(name) {
+        let found = sheet_model.ShowAs.from_op(name)
+        let names: Vec<str> = []
+        for i in 0..sheet_model.SHOW_AS_COUNT { names.push(sheet_model.ShowAs.at(i).op_name()) }
+        own.show_as = found ?? fail error("Values cannot be shown as \"$name\". Use one of ${quoted_list(names)}.")
+    }
+    let is_new = own.show_as != before
+    if wish.base_field is .Some(name) {
+        own.base_field = find_field(pivot, cache, name)?
+    } else if is_new && own.show_as.needs_field() {
+        let fields = fields_of(pivot.rows)
+        for field in fields_of(pivot.columns) { fields.push(field) }
+        if fields.is_empty() { fail error("Comparing values needs a field in the rows or columns. Put one there first.") }
+        own.base_field = fields[0]
+    }
+    if own.show_as.needs_field() && !is_in_table(pivot, own.base_field) {
+        fail error("\"${pivot.field_name(cache, own.base_field)}\" has to be in the rows or columns to compare values with it.")
+    }
+    if wish.base_item is .Some(item) {
+        let lower = std.text.lower(item.text())
+        if lower == "previous" { own.base_item = .Previous } else if lower == "next" { own.base_item = .Next } else {
+            fill_items(mut pivot, cache, own.base_field)
+            let place = item_places(pivot, cache, own.base_field, [item.clone()])?[0]
+            own.base_item = .Item(pivot.fields[own.base_field.to_u64()].items[place].item)
+        }
+    } else if is_new && own.show_as.needs_item() { own.base_item = .Previous }
+    if is_new && wish.number_format.is_none() {
+        if own.show_as.is_percent() { own.format = .Some(PERCENT) } else if is_percent_format(own.format) { own.format = .None }
+    }
+}
+
+fn is_percent_format(format: Option<str>) -> bool { match format { .Some(own) => own == PERCENT, .None => false } }
+
+/// Whether a field is in the rows or columns.
+fn is_in_table(pivot: sheet_model.Pivot, field: u32) -> bool {
+    let axis = sheet_model.PivotAxis.Field(field)
+    pivot.rows.contains(axis) || pivot.columns.contains(axis)
+}
+
+/// The places of items in the list of a field.
+fn item_places(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32, labels: Vec<Label>) -> Vec<u64> fails { Error } {
+    let own = Labels.new(pivot, cache, field)
+    let items = pivot.fields[field.to_u64()].items.view_of()
+    let shown = cache.fields[field.to_u64()].shown_items()
+    let names: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let numbers: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    let needs_numbers = false
+    for label in labels { needs_numbers = needs_numbers || label is .Number(_) }
+    for i in 0..items.len() {
+        let name = std.text.lower(own.text(pivot, cache, i.to_u32()))
+        if !names.contains(name) { names.insert(move name, i) }
+        if !needs_numbers || items[i].item.to_u64() >= shown.len() { continue }
+        if number_of_item(shown[items[i].item.to_u64()]) is .Some(v) {
+            let bits = number_bits(v)
+            if !numbers.contains(bits) { numbers.insert(bits, i) }
+        }
+    }
+    let out: Vec<u64> = []
+    for label in labels {
+        let name = label.text()
+        let at = names.get_cloned(std.text.lower(name))
+        if at.is_none() { if label is .Number(v) { at = numbers.get_cloned(number_bits(v)) } }
+        if at is .Some(place) {
+            out.push(place)
+            continue
+        }
+        let known: Vec<str> = []
+        for i in 0..items.len() { if !items[i].gone && known.len() < 40 { known.push(own.text(pivot, cache, i.to_u32())) } }
+        fail error("\"${pivot.field_name(cache, field)}\" has no item \"$name\". Its items are ${quoted_list(known)}.")
+    }
+    out
+}
+
+fn change_field(mut pivot: sheet_model.Pivot, mut cache: sheet_model.PivotCache, name: str, wish: FieldWish) fails { Error } {
+    let field = find_field(pivot, cache, name)?
+    let at = field.to_u64()
+    change_form(mut pivot.fields[at], wish)?
+    if wish.caption is .Some(given) {
+        let caption: Option<str> = .None
+        if given is .Some(text) {
+            if pivot.field(cache, text) is .Some(other) { if other != field { fail error("Another field already has the name \"$text\".") } }
+            if !sheet_model.trim(text).is_empty() && text != cache.fields[at].name { caption = .Some(text.clone()) }
+        }
+        pivot.fields[at].caption = caption
+    }
+    match wish.subtotals {
+        .Some(.Flag(on)) => {
+            pivot.fields[at].default_subtotal = on
+            pivot.fields[at].subtotals.clear()
+        }
+        .Some(.Functions(names)) => {
+            let functions: Vec<sheet_model.PivotFunction> = []
+            for own in names { functions.push(sheet_model.PivotFunction.from_op(own) ?? fail error("There is no function \"$own\".")) }
+            pivot.fields[at].subtotals = functions
+            pivot.fields[at].default_subtotal = false
+        }
+        .None => {}
+    }
+    if wish.show_empty is .Some(show) { pivot.fields[at].show_empty = show }
+    if wish.calculated is .Some(items) {
+        change_calculated_items(mut pivot, mut cache, field, items)?
+        settle_calculated(mut pivot, cache, field)
+    }
+    let needs_items = wish.show.is_some() || wish.hide.is_some() || wish.order.is_some() || wish.collapsed.is_some() || wish.sort.is_some() || wish.sort_by.is_some() || wish.sort_in.is_some() || wish.filter.is_some()
+    if !needs_items { return }
+    if !pivot.can_filter(field) { fail error("\"$name\" is not in the rows, columns, or filters. Put it there first.") }
+    fill_items(mut pivot, cache, field)
+    change_order(mut pivot, cache, field, wish)?
+    choose_items(mut pivot, cache, field, wish)?
+    match wish.collapsed {
+        .Some(.All(all)) => { for item in mut pivot.fields[at].items { item.collapsed = all } }
+        .Some(.Items(labels)) => {
+            let places = item_places(pivot, cache, field, labels)?
+            for item in mut pivot.fields[at].items { item.collapsed = false }
+            for place in places { pivot.fields[at].items[place].collapsed = true }
+        }
+        .None => {}
+    }
+}
+
+/// Changes how the items of a field are sorted.
+fn change_order(mut pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32, wish: FieldWish) fails { Error } {
+    let at = field.to_u64()
+    if wish.sort is .Some(sort) {
+        pivot.fields[at].order = match sort {
+            "ascending" => .Ascending
+            "descending" => .Descending
+            "manual" => .Manual
+            _ => fail error("\"sort\" is \"ascending\", \"descending\", or \"manual\".")
+        }
+        if pivot.fields[at].order == .Manual || wish.sort_by.is_none() { pivot.fields[at].order_by = .None }
+    }
+    if wish.sort_by is .Some(by) {
+        let value: Option<u32> = if by.is_some() { .Some(value_named(pivot, cache, by)?) } else { .None }
+        pivot.fields[at].order_by = value
+        if pivot.fields[at].order == .Manual && value.is_some() { pivot.fields[at].order = .Descending }
+    }
+    if wish.sort.is_some() || wish.sort_by.is_some() || wish.sort_in.is_some() {
+        pivot.fields[at].order_in = one_line_of(mut pivot, cache, field, wish.sort_in ?? [])?
+    }
+    if wish.order is .Some(labels) {
+        let places = item_places(pivot, cache, field, labels)?
+        let items = std.mem.take(mut pivot.fields[at].items)
+        let is_taken: Vec<bool> = Vec.filled(items.len(), false)
+        let sorted: Vec<sheet_model.PivotItem> = Vec.with_capacity(items.len())
+        for place in places {
+            // An item that is named twice stands where it is named first.
+            if is_taken[place] { continue }
+            is_taken[place] = true
+            sorted.push(items[place].clone())
+        }
+        for i in 0..items.len() { if !is_taken[i] { sorted.push(items[i].clone()) } }
+        pivot.fields[at].items = sorted
+        pivot.fields[at].order = .Manual
+        pivot.fields[at].order_by = .None
+        pivot.fields[at].order_in.clear()
+    }
+}
+
+/// Changes which items of a field are shown, by hand or by a filter.
+fn choose_items(mut pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32, wish: FieldWish) fails { Error } {
+    let at = field.to_u64()
+    if wish.show.is_some() && wish.hide.is_some() { fail error("Give \"show\" or \"hide\", not both.") }
+    if wish.show is .Some(show) {
+        let hidden: Vec<bool> = Vec.filled(pivot.fields[at].items.len(), !show.is_empty())
+        for place in item_places(pivot, cache, field, show)? { hidden[place] = false }
+        choose(mut pivot, cache, field, hidden)?
+    } else if wish.hide is .Some(hide) {
+        let hidden: Vec<bool> = Vec.filled(pivot.fields[at].items.len(), false)
+        for place in item_places(pivot, cache, field, hide)? { hidden[place] = true }
+        choose(mut pivot, cache, field, hidden)?
+    }
+    if wish.filter is .Some(filters) {
+        set_filters(mut pivot, cache, field, filters ?? [])?
+        // A new filter starts from all items, as in Excel.
+        if wish.show.is_none() && wish.hide.is_none() && filters.is_some() { for item in mut pivot.fields[at].items { item.hidden = false } }
+    }
+}
+
+/// Lists new calculated items in the table, so that the same change can already choose them.
+fn settle_calculated(mut pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32) {
+    if pivot.fields[field.to_u64()].items.is_empty() { return }
+    for own in cache.calculated {
+        if own.field == field && place_of_item(pivot, field, own.item).is_none() {
+            pivot.fields[field.to_u64()].items.push(sheet_model.PivotItem { item: own.item })
+        }
+    }
+}
+
+/// The column or row that gives the order, from the outside in.
+fn one_line_of(mut pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32, within: Vec<NamedLabel>) -> Vec<sheet_model.FieldItem> fails { Error } {
+    if within.is_empty() { return [] }
+    if pivot.fields[field.to_u64()].order_by.is_none() { fail error("Say which value to sort by as \"sort_by\".") }
+    let is_row = pivot.rows.contains(sheet_model.PivotAxis.Field(field))
+    let levels = fields_of(if is_row { pivot.columns.clone() } else { pivot.rows.clone() })
+    let items: Vec<Option<sheet_model.FieldItem>> = Vec.filled(levels.len(), .None)
+    for wanted in within {
+        let own = find_field(pivot, cache, wanted.name)?
+        let level = levels.find_index { other => other == own } ?? {
+            let names: Vec<str> = []
+            for other in levels { names.push(pivot.field_name(cache, other)) }
+            fail error("\"${wanted.name}\" is not in the ${if is_row { "columns" } else { "rows" }}. Fields there are ${quoted_list(names)}.")
+        }
+        fill_items(mut pivot, cache, own)
+        let place = item_places(pivot, cache, own, [wanted.label.clone()])?[0]
+        items[level] = .Some(sheet_model.FieldItem { field: own, item: pivot.fields[own.to_u64()].items[place].item })
+    }
+    let out: Vec<sheet_model.FieldItem> = []
+    for item in items { if item is .Some(own) { out.push(own) } else { break } }
+    if out.len() < within.len() {
+        fail error("Name an item of \"${pivot.field_name(cache, levels[std.num.min(out.len(), levels.len() - 1)])}\" as well, because it stands outside of the others.")
+    }
+    out
+}
+
+/// Goes back to the order of the totals when the column that gave the order is no longer there.
+fn check_orders(mut pivot: sheet_model.Pivot) {
+    let rows = fields_of(pivot.rows)
+    let columns = fields_of(pivot.columns)
+    for i in 0..pivot.fields.len() {
+        let within = pivot.fields[i].order_in.view_of()
+        if within.is_empty() { continue }
+        let others = if rows.contains(i.to_u32()) { columns.view_of() } else { rows.view_of() }
+        let is_good = pivot.fields[i].order_by.is_some() && within.len() <= others.len
+        if is_good { for level in 0..within.len() { is_good = is_good && others[level] == within[level].field } }
+        if !is_good { pivot.fields[i].order_in.clear() }
+    }
+}
+
+/// Hides items of a field, or chooses the item of a filter.
+fn choose(mut pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32, hidden: Vec<bool>) fails { Error } {
+    let shown: Vec<u64> = []
+    for i in 0..hidden.len() { if !hidden[i] && shown.len() < 2 { shown.push(i) } }
+    if shown.is_empty() { fail error("At least one item of \"${pivot.field_name(cache, field)}\" has to be shown.") }
+    let at = field.to_u64()
+    let is_page = pivot.page_of(field).is_some()
+    let is_single = is_page && shown.len() == 1 && hidden.len() > 1
+    if is_page {
+        let item: Option<u32> = if is_single { .Some(pivot.fields[at].items[shown[0]].item) } else { .None }
+        for page in mut pivot.pages { if page.field == field { page.item = item } }
+        pivot.fields[at].several = !is_single && hidden.contains(true)
+    }
+    for i in 0..hidden.len() { pivot.fields[at].items[i].hidden = hidden[i] && !is_single }
+    // A choice by hand replaces filters by name or value.
+    pivot.filters.retain { own => own.field != field }
+}
+
+/// Chooses the items of a field that another pivot table of the same data has chosen. Returns whether that changes anything.
+pub fn choose_like(mut pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32, other: sheet_model.Pivot) -> bool fails { Error } {
+    fill_items(mut pivot, cache, field)
+    let at = field.to_u64()
+    // For each item of the data whether the other table shows it: 0 when it doesn't say, 1 for no and 2 for yes.
+    let chosen: Vec<u8> = Vec.filled(cache.fields[at].shown_items().len(), 0)
+    let other_page = other.page_of(field)
+    for item in other.fields[at].items { if item.item.to_u64() < chosen.len() { chosen[item.item.to_u64()] = if is_chosen_on(other_page, item) { 2 } else { 1 } } }
+    let page = pivot.page_of(field)
+    let hidden: Vec<bool> = []
+    let is_changed = false
+    for item in pivot.fields[at].items {
+        let was = is_chosen_on(page, item)
+        let own: u8 = if item.item.to_u64() < chosen.len() { chosen[item.item.to_u64()] } else { 0 }
+        let is_shown = if own == 0 { was } else { own == 2 }
+        is_changed = is_changed || is_shown != was
+        hidden.push(!is_shown)
+    }
+    if !is_changed { return false }
+    choose(mut pivot, cache, field, hidden)?
+    true
+}
+
+/// Whether the choice of items leaves this one in. `page` is the filter above the table for its field.
+fn is_chosen_on(page: Option<sheet_model.PivotPage>, item: sheet_model.PivotItem) -> bool {
+    if page is .Some(own) { if own.item is .Some(only) { return item.item == only } }
+    !item.hidden
+}
+
+/// Lets all items of a field in again that is nowhere in the table and no longer has a slicer.
+pub fn let_go(mut pivot: sheet_model.Pivot, field: u32) {
+    if !pivot.can_filter(field) { pivot.fields[field.to_u64()].items.clear() }
+    if !is_in_table(pivot, field) { pivot.filters.retain { own => own.field != field } }
+}
+
+fn free_field_name(cache: sheet_model.PivotCache, name: str) -> str {
+    let free = name.clone()
+    let count: u64 = 1
+    while cache.field(free).is_some() {
+        count += 1
+        free = "$name$count"
+    }
+    free
+}
+
+/// Adds a field to the cache that the source does not have.
+fn add_field(mut pivot: sheet_model.Pivot, mut cache: sheet_model.PivotCache, move field: sheet_model.CacheField) -> u32 fails { Error } {
+    if cache.fields.len() >= sheet_model.MAX_PIVOT_FIELDS { fail error("The pivot table has too many fields already.") }
+    cache.fields.push(field)
+    pivot.fields.push(sheet_model.PivotField { compact: pivot.compact, outline: pivot.outline, order: .Ascending })
+    (cache.fields.len() - 1).to_u32()
+}
+
+fn insert_before(mut axis: Vec<sheet_model.PivotAxis>, field: u32, new: Vec<u32>) {
+    let out: Vec<sheet_model.PivotAxis> = []
+    for own in axis {
+        if own == sheet_model.PivotAxis.Field(field) { for other in new { out.push(.Field(other)) } }
+        out.push(own)
+    }
+    axis = out
+}
+
+/// Puts new fields in front of the field they group.
+fn put_before(mut pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32, new: Vec<u32>) {
+    insert_before(mut pivot.rows, field, new)
+    insert_before(mut pivot.columns, field, new)
+    for own in new { fill_items(mut pivot, cache, own) }
+}
+
+/// The field whose values one shows.
+fn base_of(cache: sheet_model.PivotCache, field: u32) -> u32 {
+    match cache.fields[field.to_u64()].group { .Some(group) => group.base, .None => field }
+}
+
+/// Takes groups out of an axis. The first one makes place for the field with the values if that was nowhere.
+fn without_groups(mut axis: Vec<sheet_model.PivotAxis>, groups: Vec<bool>, stand_in: Option<u32>) {
+    let out: Vec<sheet_model.PivotAxis> = []
+    let left = stand_in
+    for own in axis {
+        if own is .Field(field) && groups[field.to_u64()] {
+            if left is .Some(base) { out.push(.Field(base)) }
+            left = .None
+        } else { out.push(own) }
+    }
+    axis = out
+}
+
+fn ungroup(mut pivot: sheet_model.Pivot, mut cache: sheet_model.PivotCache, field: u32) {
+    let base = base_of(cache, field)
+    // Other pivot tables may use the fields that group this one, so those only leave this table.
+    let groups: Vec<bool> = []
+    for i in 0..cache.fields.len() { groups.push(i.to_u32() != base && base_of(cache, i.to_u32()) == base) }
+    let stand_in: Option<u32> = if pivot.is_on_axis(base) { .None } else { .Some(base) }
+    let had_group = false
+    for level in fields_of(pivot.rows) { had_group = had_group || groups[level.to_u64()] }
+    without_groups(mut pivot.rows, groups, stand_in)
+    without_groups(mut pivot.columns, groups, if had_group { .None } else { stand_in })
+    pivot.pages.retain { page => !groups[page.field.to_u64()] }
+    for i in 0..groups.len() { if groups[i] { pivot.fields[i].items.clear() } }
+    cache.fields[base.to_u64()].group = .None
+    pivot.fields[base.to_u64()].items.clear()
+    if pivot.is_on_axis(base) { fill_items(mut pivot, cache, base) }
+}
+
+const NO_DATE_STEP: str = "Dates are grouped with \"by\": \"months\", \"quarters\", \"years\", \"days\", \"hours\", \"minutes\", or \"seconds\", several of them, or a number of days."
+
+/// Whether the values are all dates or all numbers, apart from blanks.
+@derive(Copy, Eq)
+enum Kind { Dates, Numbers, Mixed }
+
+fn kind_of_items(items: Vec<sheet_model.CacheItem>) -> Kind {
+    let dates: u64 = 0
+    let numbers: u64 = 0
+    for item in items {
+        match item {
+            .Date(_) => { dates += 1 }
+            .Number(_) => { numbers += 1 }
+            .Blank => {}
+            _ => return .Mixed
+        }
+    }
+    if dates > 0 && numbers == 0 { .Dates } else if numbers > 0 && dates == 0 { .Numbers } else { .Mixed }
+}
+
+/// An end of the steps, or 0 when it follows the data.
+fn end_of(label: Option<Label>, kind: Kind, date1904: bool) -> f64 fails { Error } {
+    match label {
+        .Some(own) => if kind == .Dates { date_from(own, date1904)? } else { number_from(own)? }
+        .None => 0.0
+    }
+}
+
+fn date_step(name: str) -> sheet_model.GroupBy fails { Error } {
+    if sheet_model.GroupBy.parse(name) is .Some(by) { if by != .Range { return by } }
+    let names: Vec<str> = []
+    for by in sheet_model.GROUP_STEPS { if by != .Range { names.push(by.name()) } }
+    fail error("Dates cannot be grouped by \"$name\". Use one of ${quoted_list(names)}.")
+}
+
+/// The steps that a wish asks for, from the smallest to the largest, each once.
+fn steps_of_wish(name: str, wish: GroupWish, kind: Kind, date1904: bool) -> Vec<sheet_model.GroupSteps> fails { Error } {
+    let usual = sheet_model.GroupSteps {
+        by: .Range, start: end_of(wish.start, kind, date1904)?, end: end_of(wish.end, kind, date1904)?
+        auto_start: wish.start.is_none(), auto_end: wish.end.is_none()
+    }
+    if kind == .Mixed { fail error("\"$name\" has other values than dates or numbers. Give \"groups\" with a name and the items of each group.") }
+    if wish.by is .Some(.Step(size)) {
+        if kind == .Numbers && size > 0.0 {
+            usual.interval = size
+            return [usual]
+        }
+        if kind == .Dates && size >= 1.0 {
+            usual.by = .Days
+            usual.interval = size.floor()
+            return [usual]
+        }
+    }
+    if kind == .Numbers { fail error("Numbers are grouped with \"by\": the size of each step.") }
+    let wanted: Vec<sheet_model.GroupBy> = []
+    if wish.by is .Some(.One(own)) { wanted.push(date_step(own)?) }
+    if wish.by is .Some(.Several(names)) { for own in names { wanted.push(date_step(own)?) } }
+    if wanted.is_empty() { fail error(NO_DATE_STEP) }
+    let out: Vec<sheet_model.GroupSteps> = []
+    for by in sheet_model.GROUP_STEPS {
+        if !wanted.contains(by) { continue }
+        usual.by = by
+        out.push(usual)
+    }
+    out
+}
+
+fn step_title(by: sheet_model.GroupBy) -> str {
+    match by {
+        .Years => "Years"
+        .Quarters => "Quarters"
+        .Months => "Months"
+        .Days => "Days"
+        .Hours => "Hours"
+        _ => "Minutes"
+    }
+}
+
+/// A field that was made before for the same steps and isn't in the table.
+fn unused_steps(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, base: u32, by: sheet_model.GroupBy) -> Option<u32> {
+    for i in 0..pivot.fields.len() {
+        if i.to_u32() == base || pivot.is_on_axis(i.to_u32()) { continue }
+        if cache.fields[i].group is .Some(group) && group.base == base && group.kind is .Steps(steps) && steps.by == by { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+fn change_group(mut pivot: sheet_model.Pivot, mut cache: sheet_model.PivotCache, name: str, given: Option<GroupWish>) fails { Error } {
+    let named = find_field(pivot, cache, name)?
+    let field = base_of(cache, named)
+    ungroup(mut pivot, mut cache, named)
+    let .Some(wish) = given else { return }
+    let at = field.to_u64()
+    if !cache.fields[at].is_stored { fail error("\"$name\" cannot be grouped.") }
+    if wish.groups is .Some(groups) { return pick_groups(mut pivot, mut cache, field, groups)? }
+    let made: Vec<u32> = []
+    let is_first = true
+    for steps in steps_of_wish(name, wish, kind_of_items(cache.fields[at].items), pivot.date1904)? {
+        let fitted = steps
+        fit_steps(mut fitted, cache.fields[at].items)
+        if fitted.end < fitted.start || is_too_fine(fitted) { fail error("These steps would make too many groups. Use larger ones.") }
+        let group = sheet_model.PivotGroup { base: field, kind: .Steps(steps) }
+        refill_group(mut group, cache.fields[at].items, pivot.date1904)
+        if is_first {
+            is_first = false
+            cache.fields[at].group = .Some(group)
+            continue
+        }
+        if unused_steps(pivot, cache, field, steps.by) is .Some(known) {
+            cache.fields[known.to_u64()].group = .Some(group)
+            made.push(known)
+            continue
+        }
+        let title = free_field_name(cache, "${step_title(steps.by)} (${cache.fields[at].name})")
+        made.push(add_field(mut pivot, mut cache, sheet_model.CacheField { name: title, group: .Some(group) })?)
+    }
+    pivot.fields[at].items.clear()
+    // The largest step stands outside of the others.
+    made.reverse()
+    put_before(mut pivot, cache, field, made)
+    if pivot.is_on_axis(field) { fill_items(mut pivot, cache, field) }
+}
+
+fn pick_groups(mut pivot: sheet_model.Pivot, mut cache: sheet_model.PivotCache, field: u32, groups: Vec<NamedItems>) fails { Error } {
+    fill_items(mut pivot, cache, field)
+    let at = field.to_u64()
+    let items = cache.fields[at].items.clone()
+    let picked: Vec<Option<u32>> = Vec.filled(items.len(), .None)
+    let list = Interner.new([])
+    for group in groups {
+        let number = list.number(.Text(group.name.clone()))
+        for place in item_places(pivot, cache, field, group.items)? {
+            let item = pivot.fields[at].items[place].item.to_u64()
+            if picked[item].is_some() { fail error("An item can only be in one group, and one is in \"${group.name}\" and another.") }
+            picked[item] = .Some(number)
+        }
+    }
+    let places: Vec<u32> = Vec.with_capacity(items.len())
+    for i in 0..items.len() { places.push(picked[i] ?? list.number(items[i].clone())) }
+    let name = free_field_name(cache, "${cache.fields[at].name}2")
+    let group = sheet_model.PivotGroup { base: field, kind: .Picked(places), items: std.mem.take(mut list.items) }
+    let new = add_field(mut pivot, mut cache, sheet_model.CacheField { name, group: .Some(group) })?
+    put_before(mut pivot, cache, field, [new])
+}
+
+fn add_calculated_field(mut pivot: sheet_model.Pivot, mut cache: sheet_model.PivotCache, name: str, given: str) fails { Error } {
+    let known = pivot.field(cache, name)
+    let is_calculated = match known { .Some(field) => cache.fields[field.to_u64()].formula.is_some(), .None => false }
+    if sheet_model.trim(name).is_empty() || (known.is_some() && !is_calculated) { fail error("There already is a field \"$name\", or the name is empty.") }
+    let formula = formula_text(given)
+    if formula.is_empty() { fail error("The calculated field \"$name\" needs a formula.") }
+    if unknown_name(cache, formula) is .Some(unknown) { fail unknown_field(pivot, cache, unknown) }
+    if known is .Some(field) {
+        cache.fields[field.to_u64()].formula = .Some(formula)
+        return
+    }
+    let _ = add_field(mut pivot, mut cache, sheet_model.CacheField { name: sheet_model.trim(name).to_owned(), formula: .Some(formula) })?
+}
+
+/// Whether labels share a column, and whether groups start on a row of their own.
+@derive(Copy)
+struct Form { compact: bool, outline: bool }
+
+fn form_named(layout: str) -> Form fails { Error } {
+    match layout {
+        "compact" => Form { compact: true, outline: true }
+        "outline" => Form { compact: false, outline: true }
+        "tabular" => Form { compact: false, outline: false }
+        _ => fail error("\"layout\" is \"compact\", \"outline\", or \"tabular\".")
+    }
+}
+
+/// Changes how the labels and subtotals of one field stand.
+fn change_form(mut own: sheet_model.PivotField, wish: FieldWish) fails { Error } {
+    if wish.layout is .Some(layout) {
+        let form = form_named(layout)?
+        own.compact = form.compact
+        own.outline = form.outline
+    }
+    if wish.subtotals_at is .Some(place) {
+        if place != "top" && place != "bottom" { fail error("\"subtotals_at\" is \"top\" or \"bottom\".") }
+        own.subtotal_on_top = place == "top"
+    }
+    own.repeat_labels = wish.repeat_labels ?? own.repeat_labels
+    own.blank_line = wish.blank_lines ?? own.blank_line
+}
+
+/// Applies a wish. Fields may be added to the cache, always at the end. After an error both can be half changed, so change
+/// copies of them.
+pub fn apply(mut pivot: sheet_model.Pivot, mut cache: sheet_model.PivotCache, wish: Wish) fails { Error } {
+    // Those that go are taken out of the shared data before this.
+    for own in wish.calculated { if own.formula is .Some(formula) { add_calculated_field(mut pivot, mut cache, own.name, formula)? } }
+    if wish.layout is .Some(layout) {
+        let form = form_named(layout)?
+        pivot.compact = form.compact
+        pivot.outline = form.outline
+        for field in mut pivot.fields {
+            field.compact = form.compact
+            field.outline = form.outline
+        }
+    }
+    place_fields(mut pivot, cache, wish)?
+    for i in 0..pivot.sliced.len() { fill_items(mut pivot, cache, pivot.sliced[i]) }
+    for own in wish.fields { if own.wish.group is .Some(group) { change_group(mut pivot, mut cache, own.name, group)? } }
+    if wish.values is .Some(values) { place_data(mut pivot, cache, values)? }
+    place_values(mut pivot)
+    for own in wish.fields { change_field(mut pivot, mut cache, own.name, own.wish)? }
+    pivot.total_row = wish.total_row ?? pivot.total_row
+    pivot.total_column = wish.total_column ?? pivot.total_column
+    pivot.merge_labels = wish.merge_labels ?? pivot.merge_labels
+    if wish.subtotals is .Some(place) {
+        if place != "none" && place != "top" && place != "bottom" { fail error("\"subtotals\" is \"none\", \"top\", or \"bottom\".") }
+        for field in mut pivot.fields {
+            field.default_subtotal = place != "none"
+            field.subtotals.clear()
+            if place != "none" { field.subtotal_on_top = place == "top" }
+        }
+    }
+    for field in mut pivot.fields {
+        field.repeat_labels = wish.repeat_labels ?? field.repeat_labels
+        field.blank_line = wish.blank_lines ?? field.blank_line
+    }
+    if wish.style is .Some(style) {
+        let is_own = match pivot.style.name { .Some(name) => name == style, .None => false }
+        if !style.is_empty() && !is_own && !is_known_style(style) {
+            fail error("There is no pivot table style \"$style\". Use names such as \"PivotStyleLight16\" or \"PivotStyleMedium2\".")
+        }
+        pivot.style.name = if style.is_empty() { .None } else { .Some(style.clone()) }
+    }
+    check_orders(mut pivot)
+    pivot.style.row_stripes = wish.row_stripes ?? pivot.style.row_stripes
+    pivot.style.column_stripes = wish.column_stripes ?? pivot.style.column_stripes
+    // Values that are compared with a field need it in the table.
+    for i in 0..pivot.data.len() {
+        if !pivot.data[i].show_as.needs_field() || is_in_table(pivot, pivot.data[i].base_field) { continue }
+        pivot.data[i].show_as = .Normal
+        if is_percent_format(pivot.data[i].format) { pivot.data[i].format = .None }
+    }
+}
+
+/// A pivot table with other data.
+pub struct Rebased {
+    pub pivot: sheet_model.Pivot
+    /// The names of the fields it used that are gone.
+    pub gone: Vec<str>
+}
+
+/// Moves a pivot table to a cache whose fields have other numbers. `old` is the cache it had, and `origin` and `moved` come from
+/// [[from_source]] and [[moves]]. Its number of the cache stays.
+pub fn rebase(pivot: sheet_model.Pivot, old: sheet_model.PivotCache, origin: Vec<Option<u32>>, moved: Vec<Option<Vec<Option<u32>>>>) -> Rebased {
+    let r = Rebaser { places: Vec.filled(std.num.max(old.fields.len(), pivot.fields.len()), .None), moved: moved.clone() }
+    for i in 0..origin.len() {
+        if origin[i] is .Some(field) && field.to_u64() < r.places.len() && r.places[field.to_u64()].is_none() { r.places[field.to_u64()] = .Some(i.to_u32()) }
+    }
+    let new = pivot.clone()
+    new.fields.clear()
+    for i in 0..origin.len() {
+        let field = sheet_model.PivotField { compact: pivot.compact, outline: pivot.outline }
+        if origin[i] is .Some(was) && was.to_u64() < pivot.fields.len() {
+            field = pivot.fields[was.to_u64()].clone()
+            r.move_items(mut field, i.to_u32())
+        }
+        new.fields.push(field)
+    }
+    new.rows = r.move_axis(pivot, old, pivot.rows)
+    new.columns = r.move_axis(pivot, old, pivot.columns)
+    new.pages.clear()
+    for page in pivot.pages {
+        if r.place(page.field) is .Some(to) {
+            let item: Option<u32> = if page.item is .Some(own) { r.item(to, own) } else { .None }
+            new.pages.push(sheet_model.PivotPage { field: to, item })
+        } else { r.lose(pivot, old, page.field) }
+    }
+    new.data.clear()
+    let data_places: Vec<Option<u32>> = []
+    for data in pivot.data {
+        let .Some(field) = r.place(data.field) else {
+            r.lose(pivot, old, data.field)
+            data_places.push(.None)
+            continue
+        }
+        let own = data.clone()
+        own.field = field
+        if r.place(data.base_field) is .Some(base) {
+            own.base_field = base
+            if data.base_item is .Item(item) { own.base_item = if r.item(base, item) is .Some(to) { .Item(to) } else { .Previous } }
+        } else {
+            own.base_field = 0
+            own.show_as = .Normal
+        }
+        data_places.push(.Some(new.data.len().to_u32()))
+        new.data.push(own)
+    }
+    for field in mut new.fields { r.move_order(mut field) }
+    new.filters.clear()
+    for filter in pivot.filters {
+        if r.place(filter.field) is .Some(field) {
+            let own = filter.clone()
+            own.field = field
+            new.filters.push(own)
+        }
+    }
+    follow_values(mut new, data_places)
+    new.sliced.clear()
+    for field in pivot.sliced { if r.place(field) is .Some(to) { new.sliced.push(to) } }
+    place_values(mut new)
+    Rebased { pivot: new, gone: r.gone.clone() }
+}
+
+struct Rebaser {
+    /// For each old field its new number.
+    places: Vec<Option<u32>>
+    moved: Vec<Option<Vec<Option<u32>>>>
+    gone: Vec<str> = []
+}
+
+fn Rebaser.place(r: Rebaser, field: u32) -> Option<u32> { if field.to_u64() < r.places.len() { r.places[field.to_u64()] } else { .None } }
+
+/// The new number of an item of a field, which has its new number already.
+fn Rebaser.item(r: Rebaser, field: u32, item: u32) -> Option<u32> {
+    if field.to_u64() >= r.moved.len() { return .Some(item) }
+    match r.moved[field.to_u64()] {
+        .Some(list) => if item.to_u64() < list.len() { list[item.to_u64()] } else { .None }
+        .None => .Some(item)
+    }
+}
+
+fn Rebaser.lose(mut r: Rebaser, pivot: sheet_model.Pivot, old: sheet_model.PivotCache, field: u32) {
+    let name = pivot.field_name(old, field)
+    if !r.gone.contains(name) { r.gone.push(name) }
+}
+
+fn Rebaser.move_axis(mut r: Rebaser, pivot: sheet_model.Pivot, old: sheet_model.PivotCache, axis: Vec<sheet_model.PivotAxis>) -> Vec<sheet_model.PivotAxis> {
+    let out: Vec<sheet_model.PivotAxis> = []
+    for own in axis {
+        match own {
+            .Values => out.push(.Values)
+            .Field(field) => { if r.place(field) is .Some(to) { out.push(.Field(to)) } else { r.lose(pivot, old, field) } }
+        }
+    }
+    out
+}
+
+fn Rebaser.move_items(r: Rebaser, mut field: sheet_model.PivotField, at: u32) {
+    if at.to_u64() >= r.moved.len() || r.moved[at.to_u64()].is_none() { return }
+    // Two items can turn out to be the same one.
+    let known: Map<u32, bool> = Map.new()
+    let items: Vec<sheet_model.PivotItem> = []
+    for item in field.items {
+        let to = r.item(at, item.item) ?? continue
+        if known.contains(to) { continue }
+        known.insert(to, true)
+        let own = item.clone()
+        own.item = to
+        items.push(own)
+    }
+    field.items = items
+}
+
+fn Rebaser.move_order(r: Rebaser, mut field: sheet_model.PivotField) {
+    let within: Vec<sheet_model.FieldItem> = []
+    for own in field.order_in {
+        let to: Option<sheet_model.FieldItem> = .None
+        if r.place(own.field) is .Some(other) { if r.item(other, own.item) is .Some(item) { to = .Some(sheet_model.FieldItem { field: other, item }) } }
+        if to is .Some(new) { within.push(new) } else {
+            within.clear()
+            break
+        }
+    }
+    field.order_in = within
+}

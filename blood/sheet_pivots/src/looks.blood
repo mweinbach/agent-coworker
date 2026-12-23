@@ -1,0 +1,141 @@
+/// How the built-in pivot table styles look, in the parts that Excel's gallery shows.
+namespace sheet_pivots
+
+@derive(Copy, Default)
+struct LookPart {
+    fill: Option<drawing.Color> = .None
+    text: Option<drawing.Color> = .None
+    bold: bool = false
+    top: Option<sheet_model.Edge> = .None
+    bottom: Option<sheet_model.Edge> = .None
+}
+
+fn LookPart.change(part: LookPart) -> sheet_model.StyleChange {
+    let change = sheet_model.StyleChange { color: part.text }
+    if part.fill is .Some(color) { change.fill = .Some(.Solid(color)) }
+    if part.bold { change.bold = .Some(true) }
+    change.borders.top = part.top
+    change.borders.bottom = part.bottom
+    change
+}
+
+/// What a style changes for each part of a pivot table.
+pub struct PivotParts {
+    header: LookPart = LookPart {}
+    /// The filters above the table.
+    page: LookPart = LookPart {}
+    /// The rows of the outermost field, and of those inside of it.
+    outer: LookPart = LookPart {}
+    inner: LookPart = LookPart {}
+    body: LookPart = LookPart {}
+    stripe: Option<drawing.Color> = .None
+    total: LookPart = LookPart {}
+}
+
+@derive(Copy, Eq)
+enum Family { Light, Medium, Dark }
+
+/// The family, the group of seven in it, and the color of a style.
+@derive(Copy)
+struct StyleName { family: Family, kind: u64, color: u64 }
+
+fn StyleName.parse(name: str) -> Option<StyleName> {
+    if !name.starts_with("PivotStyle") { return .None }
+    let rest = name[10..name.len()]
+    for (word, family) in [("Light", Family.Light), ("Medium", Family.Medium), ("Dark", Family.Dark)] {
+        if !rest.starts_with(word) { continue }
+        let number = sheet_model.parse_count(rest[word.len()..rest.len()])?
+        if number < 1 || number > 28 { return .None }
+        return .Some(StyleName { family, kind: (number - 1) / 7, color: (number - 1) % 7 })
+    }
+    .None
+}
+
+pub fn is_known_style(name: str) -> bool { StyleName.parse(name).is_some() }
+
+/// A color with a share of white. Tints of black lie between the two.
+fn shade(accent: drawing.Color, amount: f64, is_black: bool) -> drawing.Color {
+    if is_black { sheet_parts.tint(drawing.WHITE, -(1.0 - amount) * 0.75) } else { sheet_parts.tint(accent, amount) }
+}
+
+fn filled(fill: drawing.Color, bold: bool) -> LookPart { LookPart { fill: .Some(fill), text: .Some(drawing.WHITE), bold } }
+
+/// The look of a built-in style. None for names of other styles.
+pub fn PivotParts.named(name: str, theme: sheet_model.Theme) -> Option<PivotParts> {
+    let style = StyleName.parse(name)?
+    let dark = theme.colors[1]
+    let is_black = style.color == 0
+    let accent = if is_black { dark } else { theme.colors[3 + style.color] }
+    let bold = LookPart { bold: true }
+    let soft = LookPart { bold: true, fill: .Some(shade(accent, 0.8, is_black)) }
+    let edge = sheet_model.Edge { style: .Thin, color: accent }
+    let light_edge = sheet_model.Edge { style: .Thin, color: shade(accent, 0.4, is_black) }
+    let parts = PivotParts { header: bold, outer: bold, inner: bold, total: bold, stripe: .Some(shade(accent, 0.8, is_black)) }
+    match style.family {
+        .Light => {
+            if style.kind < 2 {
+                parts.header.bottom = .Some(edge)
+                if style.kind == 1 { parts.outer.bottom = .Some(edge) }
+                parts.total.top = .Some(edge)
+            } else {
+                parts.header = soft
+                parts.header.bottom = .Some(light_edge)
+                parts.page = soft
+                parts.page.bold = false
+                parts.stripe = .Some(shade(accent, 0.9, is_black))
+                parts.total = soft
+                parts.total.top = .Some(light_edge)
+            }
+        }
+        .Medium => {
+            parts.header = filled(accent, true)
+            if style.kind == 0 {
+                parts.outer = soft
+                parts.total.top = .Some(sheet_model.Edge { style: .Double, color: accent })
+            } else if style.kind == 2 {
+                parts.header = filled(dark, true)
+                parts.outer = filled(accent, true)
+                parts.inner = soft
+                parts.total = filled(dark, true)
+            } else {
+                parts.body.fill = .Some(shade(accent, 0.8, is_black))
+                parts.outer.fill = .Some(shade(accent, 0.6, is_black))
+                parts.inner = soft
+                parts.stripe = .Some(shade(accent, 0.6, is_black))
+                parts.total.fill = .Some(shade(accent, 0.4, is_black))
+            }
+        }
+        .Dark => {
+            let body = if is_black { shade(accent, 0.35, true) } else { sheet_parts.tint(accent, -0.25) }
+            parts.header = filled(if is_black { dark } else { sheet_parts.tint(accent, -0.5) }, true)
+            parts.body = filled(body, false)
+            parts.outer = filled(accent, true)
+            parts.inner = filled(body, true)
+            parts.stripe = .Some(accent)
+            parts.total = parts.header
+        }
+    }
+    .Some(parts)
+}
+
+/// What the style changes for a cell of the pivot table.
+pub fn PivotParts.at(parts: PivotParts, pivot: sheet_model.Pivot, row: u32, col: u32) -> sheet_model.StyleChange {
+    if !pivot.area.contains(row, col) { return parts.page.change() }
+    let style = pivot.style
+    let down = row - pivot.area.top
+    let right = col - pivot.area.left
+    if down < pivot.first_data_row { return if style.column_headers { parts.header.change() } else { parts.body.change() } }
+    let step = down - pivot.first_data_row
+    if step.to_u64() >= pivot.row_lines.len() { return parts.body.change() }
+    let line = pivot.row_lines[step.to_u64()]
+    if line.kind is .Grand { return parts.total.change() }
+    let is_label = right < pivot.first_data_col
+    if !style.row_headers && is_label { return parts.body.change() }
+    if line.kind is .Subtotal(_) || (line.kind is .Item && line.path.len() < pivot.rows.len()) {
+        return if line.path.len() == 1 { parts.outer.change() } else { parts.inner.change() }
+    }
+    let has_stripe = (style.row_stripes && step % 2 == 0) || (style.column_stripes && !is_label && (right - pivot.first_data_col) % 2 == 0)
+    let part = parts.body
+    if has_stripe && parts.stripe.is_some() { part.fill = parts.stripe }
+    part.change()
+}

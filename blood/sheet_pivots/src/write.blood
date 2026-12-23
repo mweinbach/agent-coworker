@@ -1,0 +1,978 @@
+/// Stores pivot tables in the parts of a workbook. Elements that were there keep what is not understood here, so a file that
+/// Excel wrote stays close to what it was.
+namespace sheet_pivots
+
+/// The main namespace of workbooks.
+pub const MAIN: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+const RELATIONS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+const NEWER: str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"
+const EXCEL_TYPES: str = "http://schemas.microsoft.com/office/excel/2006/main"
+// The extensions with what Excel 2010 added.
+const TABLE_EXTENSION: str = "{962EF5D1-5CA2-4c93-8EF4-DBF5C05439D2}"
+const FIELD_EXTENSION: str = "{2946ED86-A175-432a-8AC1-64E0C546D7DE}"
+const DATA_EXTENSION: str = "{E15A36E0-9728-4e99-A89B-3F7291B0FE68}"
+/// Text that is longer has to be announced.
+const LONG_TEXT: u64 = 255
+
+const TABLE_ORDER: [str; 17] = [
+    "location", "pivotFields", "rowFields", "rowItems", "colFields", "colItems", "pageFields", "dataFields", "formats", "conditionalFormats"
+    "chartFormats", "pivotHierarchies", "pivotTableStyleInfo", "filters", "rowHierarchiesUsage", "colHierarchiesUsage", "extLst"
+]
+const FIELD_ORDER: [str; 3] = ["items", "autoSortScope", "extLst"]
+const DEFINITION_ORDER: [str; 11] = [
+    "cacheSource", "cacheFields", "cacheHierarchies", "kpis", "tupleCache", "calculatedItems", "calculatedMembers", "dimensions", "measureGroups"
+    "maps", "extLst"
+]
+const CACHE_ORDER: [str; 4] = ["sharedItems", "fieldGroup", "mpMap", "extLst"]
+
+/// How the numbers in a definition changed.
+pub struct Changes {
+    /// The pivot table that the part has now.
+    pub old: sheet_model.Pivot
+    /// For each field its number before.
+    pub origin: Vec<Option<u32>>
+    /// For each field the new numbers of its old items in the cache, when they changed.
+    pub moved: Vec<Option<Vec<Option<u32>>>>
+}
+
+fn Changes.origin_of(c: Changes, field: u32) -> Option<u32> { place_of_origin(c.origin, field) }
+
+/// Where an old filter stands in the file.
+@derive(Copy)
+struct OldFilter { place: u64, element: office_files.NodeId, is_taken: bool = false }
+
+/// The prefix of an element, with the colon.
+fn prefix_of(x: office_files.Xml, id: office_files.NodeId) -> str {
+    let full = x.full_name(id)
+    let end = std.bytes.find_byte(full, 0, full.len(), ':')
+    if end == full.len() { "" } else { full[0..end + 1].clone() }
+}
+
+/// New XML in the document. None when the text is empty.
+fn made(mut x: office_files.Xml, move m: Markup) -> Option<office_files.NodeId> fails { Error } {
+    let text = m.finish()
+    if text.is_empty() { return .None }
+    .Some(x.fragment(text) catch { office_files.Error { message } => fail error(message) })
+}
+
+/// Replaces a child, or removes it when there is nothing to say.
+fn put_part(mut x: office_files.Xml, parent: office_files.NodeId, name: str, move m: Markup, order: [str]) fails { Error } {
+    let new = made(mut x, move m)?
+    x.remove_all(parent, [name.clone()])
+    if new is .Some(id) { x.insert_ordered(parent, id, order) }
+}
+
+/// Sets a setting that is off when the file doesn't say.
+fn set_flag(mut x: office_files.Xml, id: office_files.NodeId, name: str, on: bool) { if on { x.set_attr(id, name, "1") } else { x.remove_attr(id, name) } }
+
+/// Sets a setting that is on when the file doesn't say.
+fn set_usual(mut x: office_files.Xml, id: office_files.NodeId, name: str, on: bool) { if on { x.remove_attr(id, name) } else { x.set_attr(id, name, "0") } }
+
+fn set_or_remove(mut x: office_files.Xml, id: office_files.NodeId, name: str, value: Option<str>) {
+    match value { .Some(own) => x.set_attr(id, name, own), .None => x.remove_attr(id, name) }
+}
+
+fn set_words(mut x: office_files.Xml, id: office_files.NodeId, name: str, value: Option<str>) {
+    match value { .Some(own) => x.set_attr(id, name, sheet_parts.escape_text(own)), .None => x.remove_attr(id, name) }
+}
+
+fn set_count(mut x: office_files.Xml, id: office_files.NodeId, name: str, value: u32) { x.set_attr(id, name, "$value") }
+
+/// An attribute that newer versions keep in an extension.
+struct Newer { uri: str, element: str, name: str }
+
+fn Markup.newer(mut m: Markup, own: Newer, value: str) {
+    m.start("ext")
+    m.attr("uri", own.uri)
+    m.attr("xmlns:x14", NEWER)
+    m.start_full("x14:${own.element}")
+    m.attr(own.name, value)
+    m.attr("xmlns:xm", EXCEL_TYPES)
+    m.end()
+    m.end()
+}
+
+/// Sets or removes one attribute in an extension.
+fn set_newer(mut x: office_files.Xml, id: office_files.NodeId, own: Newer, value: Option<str>) fails { Error } {
+    let list = x.child(id, "extLst")
+    for ext in all_in(x, list, "ext") {
+        if std.text.ascii_lower_str(x.attr(ext, "uri") ?? "") != std.text.ascii_lower_str(own.uri) { continue }
+        if x.child(ext, own.element) is .Some(known) {
+            set_or_remove(mut x, known, own.name, value)
+            return
+        }
+        break
+    }
+    let .Some(text) = value else { return }
+    let m = Markup.new(prefix_of(x, x.root()))
+    if list.is_none() { m.start("extLst") }
+    m.newer(own, text)
+    if list.is_none() { m.end() }
+    if made(mut x, move m)? is .Some(new) { x.append(list ?? id, new) }
+}
+
+/// Finds the place of an item in the list of its field, for many of them.
+struct ItemPlaces {
+    /// For each field that was asked for, and each number of an item, its place and one.
+    tables: Vec<Vec<u32>> = []
+    /// The table of each field, and one.
+    known: Vec<u32>
+}
+
+fn ItemPlaces.new(pivot: sheet_model.Pivot) -> ItemPlaces { ItemPlaces { known: Vec.filled(pivot.fields.len(), 0) } }
+
+fn ItemPlaces.find(mut p: ItemPlaces, pivot: sheet_model.Pivot, field: u32, item: u32) -> Option<u32> {
+    let at = field.to_u64()
+    if at >= p.known.len() { return .None }
+    if p.known[at] == 0 {
+        let size: u64 = 0
+        for own in pivot.fields[at].items { if own.item.to_u64() < sheet_model.MAX_PIVOT_ITEMS { size = std.num.max(size, own.item.to_u64() + 1) } }
+        let table: Vec<u32> = Vec.filled(size, 0)
+        for i in 0..pivot.fields[at].items.len() {
+            let own = pivot.fields[at].items[i].item.to_u64()
+            if own < size && table[own] == 0 { table[own] = i.to_u32() + 1 }
+        }
+        p.tables.push(table)
+        p.known[at] = p.tables.len().to_u32()
+    }
+    let table = p.tables[p.known[at].to_u64() - 1].view_of()
+    if item.to_u64() >= table.len() || table[item.to_u64()] == 0 { return .None }
+    .Some(table[item.to_u64()] - 1)
+}
+
+/// What the whole table says about each field, so that it is looked for only once.
+struct FieldUses {
+    /// `axisRow`, `axisCol`, `axisPage`, or nothing.
+    axis: Vec<str>
+    is_data: Vec<bool>
+    is_measured: Vec<bool>
+    /// Items that formulas work out, by the number of the field and of the item.
+    calculated: std.BTreeSet<u64>
+}
+
+fn item_key(field: u32, item: u32) -> u64 { (field.to_u64() << 32) | item.to_u64() }
+
+fn FieldUses.new(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache) -> FieldUses {
+    let count = pivot.fields.len()
+    let u = FieldUses { axis: Vec.filled(count, ""), is_data: Vec.filled(count, false), is_measured: Vec.filled(count, false), calculated: calculated_keys(cache) }
+    for page in pivot.pages { u.axis[page.field.to_u64()] = "axisPage" }
+    for field in fields_of(pivot.columns) { u.axis[field.to_u64()] = "axisCol" }
+    for field in fields_of(pivot.rows) { u.axis[field.to_u64()] = "axisRow" }
+    for data in pivot.data { u.is_data[data.field.to_u64()] = true }
+    for filter in pivot.filters { if filter.kind.needs_value() { u.is_measured[filter.field.to_u64()] = true } }
+    u
+}
+
+fn calculated_keys(cache: sheet_model.PivotCache) -> std.BTreeSet<u64> {
+    let out: std.BTreeSet<u64> = std.BTreeSet.new()
+    for own in cache.calculated { let _ = out.insert(item_key(own.field, own.item)) }
+    out
+}
+
+/// The items of a field, and its subtotals.
+fn push_items(mut m: Markup, field: sheet_model.PivotField, number: u32, calculated: std.BTreeSet<u64>) {
+    if field.items.is_empty() { return }
+    m.start("items")
+    m.count("count", field.items.len() + field.subtotals.len() + (if field.default_subtotal { 1 } else { 0 }))
+    for item in field.items {
+        m.start("item")
+        if item.caption is .Some(text) { m.attr("n", sheet_parts.escape_text(text)) }
+        if item.hidden { m.flag("h", true) }
+        if item.collapsed { m.flag("sd", false) }
+        if item.gone { m.flag("m", true) }
+        if !calculated.is_empty() && calculated.contains(item_key(number, item.item)) { m.flag("f", true) }
+        m.count("x", item.item.to_u64())
+        m.end()
+    }
+    if field.default_subtotal { m.total("default") }
+    for function in field.subtotals { m.total(function.subtotal_name()) }
+    m.end()
+}
+
+fn Markup.total(mut m: Markup, name: str) {
+    m.start("item")
+    m.attr("t", name)
+    m.end()
+}
+
+fn Markup.reference(mut m: Markup, field: str, place: u32) {
+    m.start("reference")
+    m.attr("field", field)
+    m.count("count", 1)
+    m.count("selected", 0)
+    m.start("x")
+    m.count("v", place.to_u64())
+    m.end()
+    m.end()
+}
+
+/// The value that the items are sorted by, and the column or row in which it counts.
+fn push_sorting(mut m: Markup, pivot: sheet_model.Pivot, field: sheet_model.PivotField, mut places: ItemPlaces) {
+    let .Some(data) = field.order_by else { return }
+    if field.order == .Manual { return }
+    let within: Vec<(u32, u32)> = []
+    for own in field.order_in { if places.find(pivot, own.field, own.item) is .Some(place) { within.push((own.field, place)) } }
+    m.start("autoSortScope")
+    m.start("pivotArea")
+    m.count("dataOnly", 0)
+    m.count("outline", 0)
+    m.count("fieldPosition", 0)
+    m.start("references")
+    m.count("count", within.len() + 1)
+    m.reference(VALUES_REFERENCE, data)
+    for (other, place) in within { m.reference("$other", place) }
+    for _ in 0..3 { m.end() }
+}
+
+fn write_field<F: Formats>(
+    mut x: office_files.Xml
+    e: office_files.NodeId
+    pivot: sheet_model.Pivot
+    cache: sheet_model.PivotCache
+    index: u32
+    uses: FieldUses
+    mut places: ItemPlaces
+    mut formats: F
+) fails { Error } {
+    let at = index.to_u64()
+    let field = pivot.fields[at]
+    let axis = uses.axis[at]
+    set_words(mut x, e, "name", field.caption)
+    set_or_remove(mut x, e, "axis", if axis.is_empty() { .None } else { .Some(axis.clone()) })
+    set_flag(mut x, e, "dataField", uses.is_data[at])
+    if !axis.is_empty() && cache.fields[at].format != "General" && x.attr(e, "numFmtId").is_none() {
+        set_count(mut x, e, "numFmtId", formats.id(cache.fields[at].format))
+    }
+    if cache.fields[at].formula.is_some() { for place in ["dragToRow", "dragToCol", "dragToPage"] { x.set_attr(e, place, "0") } }
+    set_flag(mut x, e, "multipleItemSelectionAllowed", field.several)
+    set_usual(mut x, e, "compact", field.compact)
+    set_usual(mut x, e, "outline", field.outline)
+    set_usual(mut x, e, "subtotalTop", field.subtotal_on_top)
+    set_usual(mut x, e, "showAll", field.show_empty)
+    set_flag(mut x, e, "insertBlankRow", field.blank_line)
+    set_flag(mut x, e, "includeNewItemsInFilter", field.include_new)
+    set_flag(mut x, e, "measureFilter", uses.is_measured[at])
+    set_or_remove(mut x, e, "sortType", match field.order { .Manual => .None, .Ascending => .Some("ascending"), .Descending => .Some("descending") })
+    set_usual(mut x, e, "defaultSubtotal", field.default_subtotal)
+    for i in 0..sheet_model.PIVOT_FUNCTION_COUNT {
+        let function = sheet_model.PivotFunction.at(i)
+        set_flag(mut x, e, "${function.subtotal_name()}Subtotal", field.subtotals.contains(function))
+    }
+    let prefix = prefix_of(x, x.root())
+    let items = Markup.new(prefix)
+    push_items(mut items, field, index, uses.calculated)
+    put_part(mut x, e, "items", move items, FIELD_ORDER)?
+    let sorting = Markup.new(prefix)
+    push_sorting(mut sorting, pivot, field, mut places)
+    put_part(mut x, e, "autoSortScope", move sorting, FIELD_ORDER)?
+    let repeats: Option<str> = if field.repeat_labels { .Some("1") } else { .None }
+    set_newer(mut x, e, Newer { uri: FIELD_EXTENSION, element: "pivotField", name: "fillDownLabels" }, repeats)?
+}
+
+fn push_axis_fields(mut m: Markup, name: str, axis: [sheet_model.PivotAxis]) {
+    if axis.is_empty() { return }
+    m.start(name)
+    m.count("count", axis.len())
+    for own in axis {
+        m.start("field")
+        match own { .Field(field) => m.count("x", field.to_u64()), .Values => m.attr("x", "${sheet_model.PIVOT_VALUES}") }
+        m.end()
+    }
+    m.end()
+}
+
+fn push_lines(mut m: Markup, name: str, lines: [sheet_model.PivotLine]) {
+    if lines.is_empty() { return }
+    m.start(name)
+    m.count("count", lines.len())
+    for at in 0..lines.len() {
+        let line = lines[at]
+        m.start("i")
+        match line.kind {
+            .Item => {}
+            .Grand => m.attr("t", "grand")
+            .Blank => m.attr("t", "blank")
+            .Subtotal(.None) => m.attr("t", "default")
+            .Subtotal(.Some(function)) => m.attr("t", function.subtotal_name())
+        }
+        let shared = if at == 0 { 0u64 } else { shared_levels(lines[at - 1], line) }
+        if shared > 0 { m.count("r", shared) }
+        if line.data > 0 { m.count("i", line.data.to_u64()) }
+        if line.kind is .Grand { m.line_place(0) } else { for level in shared..line.path.len() { m.line_place(line.path[level]) } }
+        m.end()
+    }
+    m.end()
+}
+
+fn Markup.line_place(mut m: Markup, place: u32) {
+    m.start("x")
+    if place > 0 { m.count("v", place.to_u64()) }
+    m.end()
+}
+
+fn push_data_field<F: Formats>(mut m: Markup, field: sheet_model.DataField, mut formats: F) {
+    m.start("dataField")
+    m.attr("name", sheet_parts.escape_text(field.name))
+    m.count("fld", field.field.to_u64())
+    if field.function != .Sum { m.attr("subtotal", field.function.data_name()) }
+    let is_newer = field.show_as.is_in_extension()
+    if !is_newer && field.show_as != .Normal { m.attr("showDataAs", field.show_as.file_name()) }
+    m.count("baseField", field.base_field.to_u64())
+    m.count("baseItem", match field.base_item { .Previous => PREVIOUS_ITEM, .Next => NEXT_ITEM, .Item(item) => item.to_u64() })
+    if field.format is .Some(format) { m.count("numFmtId", formats.id(format).to_u64()) }
+    if is_newer {
+        m.start("extLst")
+        m.newer(Newer { uri: DATA_EXTENSION, element: "dataField", name: "pivotShowAs" }, field.show_as.file_name())
+        m.end()
+    }
+    m.end()
+}
+
+/// The start of a new definition of a pivot table.
+pub fn new_table() -> office_files.Xml fails { Error } {
+    start_of("<pivotTableDefinition xmlns=\"$MAIN\" applyNumberFormats=\"0\" applyBorderFormats=\"0\" applyFontFormats=\"0\" applyPatternFormats=\"0\" applyAlignmentFormats=\"0\" applyWidthHeightFormats=\"1\" updatedVersion=\"6\" minRefreshableVersion=\"3\" itemPrintTitles=\"1\" createdVersion=\"6\" multipleFieldFilters=\"0\"/>")?
+}
+
+/// The start of a new cache.
+pub fn new_cache() -> office_files.Xml fails { Error } {
+    start_of("<pivotCacheDefinition xmlns=\"$MAIN\" xmlns:r=\"$RELATIONS\" refreshedBy=\"Cowork\" createdVersion=\"6\" refreshedVersion=\"6\" minRefreshableVersion=\"3\"/>")?
+}
+
+fn start_of(root: str) -> office_files.Xml fails { Error } {
+    office_files.Xml.parse("${office_files.XML_START}$root", .Sheet) catch { office_files.Error { message } => fail error(message) }
+}
+
+/// The elements of a list, taken out of it so that they can be put into a new one.
+fn taken_out(mut x: office_files.Xml, root: office_files.NodeId, list: str, name: str) -> Vec<Option<office_files.NodeId>> {
+    let out: Vec<Option<office_files.NodeId>> = []
+    for e in all_in(x, x.child(root, list), name) {
+        x.detach(e)
+        out.push(.Some(e))
+    }
+    out
+}
+
+/// The element of a field from before, or a new one.
+fn kept_or_new(mut x: office_files.Xml, mut old: Vec<Option<office_files.NodeId>>, origin: Option<u32>, name: str) -> office_files.NodeId fails { Error } {
+    if origin is .Some(was) && was.to_u64() < old.len() {
+        if old[was.to_u64()] is .Some(e) {
+            old[was.to_u64()] = .None
+            return e
+        }
+    }
+    let m = Markup.new(prefix_of(x, x.root()))
+    m.start(name)
+    m.end()
+    made(mut x, move m)? ?? fail error("The pivot table cannot be written.")
+}
+
+/// A list with elements that are there already.
+fn put_list(mut x: office_files.Xml, root: office_files.NodeId, name: str, elements: Vec<office_files.NodeId>, order: [str]) fails { Error } {
+    x.remove_all(root, [name.clone()])
+    if elements.is_empty() { return }
+    let m = Markup.new(prefix_of(x, root))
+    m.start(name)
+    m.count("count", elements.len())
+    m.end()
+    let .Some(list) = made(mut x, move m)? else { return }
+    for e in elements { x.append(list, e) }
+    x.insert_ordered(root, list, order)
+}
+
+/// Brings the definition of a pivot table in line with the model. `changes` is None for a new one, and `now` is a serial. Returns
+/// the priorities of the conditional formats that no longer belong to the pivot table.
+pub fn write_table<F: Formats>(
+    mut x: office_files.Xml
+    pivot: sheet_model.Pivot
+    cache: sheet_model.PivotCache
+    changes: Option<Changes>
+    now: f64
+    mut formats: F
+) -> Vec<str> fails { Error } {
+    let root = x.root()
+    let is_new = changes.is_none()
+    write_settings(mut x, root, pivot, cache, is_new)
+    let dropped: Vec<str> = []
+    if changes is .Some(own) { dropped = renumber(mut x, root, pivot, own) }
+    write_location(mut x, root, pivot)
+
+    // Fields keep their element when they move.
+    let old = taken_out(mut x, root, "pivotFields", "pivotField")
+    let uses = FieldUses.new(pivot, cache)
+    let places = ItemPlaces.new(pivot)
+    let fields: Vec<office_files.NodeId> = Vec.with_capacity(pivot.fields.len())
+    for i in 0..pivot.fields.len() {
+        let origin: Option<u32> = match changes { .Some(own) => own.origin_of(i.to_u32()), .None => .None }
+        let e = kept_or_new(mut x, mut old, origin, "pivotField")?
+        write_field(mut x, e, pivot, cache, i.to_u32(), uses, mut places, mut formats)?
+        fields.push(e)
+    }
+    put_list(mut x, root, "pivotFields", fields, TABLE_ORDER)?
+
+    let prefix = prefix_of(x, root)
+    let rows = Markup.new(prefix)
+    push_axis_fields(mut rows, "rowFields", pivot.rows)
+    put_part(mut x, root, "rowFields", move rows, TABLE_ORDER)?
+    let row_lines = Markup.new(prefix)
+    push_lines(mut row_lines, "rowItems", pivot.row_lines)
+    put_part(mut x, root, "rowItems", move row_lines, TABLE_ORDER)?
+    let columns = Markup.new(prefix)
+    push_axis_fields(mut columns, "colFields", pivot.columns)
+    put_part(mut x, root, "colFields", move columns, TABLE_ORDER)?
+    let column_lines = Markup.new(prefix)
+    push_lines(mut column_lines, "colItems", pivot.column_lines)
+    put_part(mut x, root, "colItems", move column_lines, TABLE_ORDER)?
+    let pages = Markup.new(prefix)
+    push_pages(mut pages, pivot, mut places)
+    put_part(mut x, root, "pageFields", move pages, TABLE_ORDER)?
+    let data = Markup.new(prefix)
+    if !pivot.data.is_empty() {
+        data.start("dataFields")
+        data.count("count", pivot.data.len())
+        for own in pivot.data { push_data_field(mut data, own, mut formats) }
+        data.end()
+    }
+    put_part(mut x, root, "dataFields", move data, TABLE_ORDER)?
+    write_filters(mut x, root, pivot, changes, now)?
+    let has_new_style = match changes { .Some(own) => own.old.style != pivot.style, .None => true }
+    if has_new_style { write_style(mut x, root, pivot.style) }
+    if is_new {
+        let hides: Option<str> = if pivot.hides_values_row { .Some("1") } else { .None }
+        set_newer(mut x, root, Newer { uri: TABLE_EXTENSION, element: "pivotTableDefinition", name: "hideValuesRow" }, hides)?
+    }
+    dropped
+}
+
+/// Writes what holds for the whole pivot table.
+fn write_settings(mut x: office_files.Xml, root: office_files.NodeId, pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, is_new: bool) {
+    x.set_attr(root, "name", sheet_parts.escape_text(pivot.name))
+    set_count(mut x, root, "cacheId", cache.id)
+    x.set_attr(root, "dataCaption", sheet_parts.escape_text(pivot.captions.values))
+    set_words(mut x, root, "grandTotalCaption", pivot.captions.grand)
+    set_words(mut x, root, "rowHeaderCaption", pivot.captions.rows)
+    set_words(mut x, root, "colHeaderCaption", pivot.captions.columns)
+    set_usual(mut x, root, "rowGrandTotals", pivot.total_row)
+    set_usual(mut x, root, "colGrandTotals", pivot.total_column)
+    set_usual(mut x, root, "compact", pivot.compact)
+    set_flag(mut x, root, "outline", pivot.outline)
+    set_flag(mut x, root, "useAutoFormatting", pivot.fits_columns)
+    set_count(mut x, root, "indent", pivot.indent)
+    set_flag(mut x, root, "mergeItem", pivot.merge_labels)
+    if is_new {
+        // The settings of cells without fields follow the form as well.
+        set_usual(mut x, root, "compactData", pivot.compact)
+        set_flag(mut x, root, "outlineData", pivot.outline)
+    }
+    set_flag(mut x, root, "dataOnRows", has_values(pivot.rows))
+    let place: Option<str> = .None
+    for axis in [pivot.columns.view_of(), pivot.rows.view_of()] {
+        // The usual place is behind all fields.
+        for i in 0..axis.len { if axis[i] is .Values && i + 1 < axis.len { place = .Some("$i") } }
+    }
+    set_or_remove(mut x, root, "dataPosition", place)
+}
+
+fn write_location(mut x: office_files.Xml, root: office_files.NodeId, pivot: sheet_model.Pivot) {
+    let place = x.ensure(root, "location", TABLE_ORDER)
+    x.set_attr(place, "ref", "${pivot.area}")
+    set_count(mut x, place, "firstHeaderRow", pivot.first_header_row)
+    set_count(mut x, place, "firstDataRow", pivot.first_data_row)
+    set_count(mut x, place, "firstDataCol", pivot.first_data_col)
+    if pivot.frame().page_area() is .Some(area) {
+        set_count(mut x, place, "rowPageCount", area.rows())
+        set_count(mut x, place, "colPageCount", (area.cols() + 2) / 3)
+    } else {
+        x.remove_attr(place, "rowPageCount")
+        x.remove_attr(place, "colPageCount")
+    }
+}
+
+fn push_pages(mut m: Markup, pivot: sheet_model.Pivot, mut places: ItemPlaces) {
+    if pivot.pages.is_empty() { return }
+    m.start("pageFields")
+    m.count("count", pivot.pages.len())
+    for page in pivot.pages {
+        m.start("pageField")
+        m.count("fld", page.field.to_u64())
+        if page.item is .Some(item) { if places.find(pivot, page.field, item) is .Some(place) { m.count("item", place.to_u64()) } }
+        m.attr("hier", "-1")
+        m.end()
+    }
+    m.end()
+}
+
+fn write_style(mut x: office_files.Xml, root: office_files.NodeId, style: sheet_model.PivotStyle) {
+    let e = x.ensure(root, "pivotTableStyleInfo", TABLE_ORDER)
+    set_words(mut x, e, "name", style.name)
+    for (name, on) in [
+        ("showRowHeaders", style.row_headers), ("showColHeaders", style.column_headers), ("showRowStripes", style.row_stripes)
+        ("showColStripes", style.column_stripes)
+    ] { x.set_attr(e, name, if on { "1" } else { "0" }) }
+    if x.attr(e, "showLastColumn").is_none() { x.set_attr(e, "showLastColumn", "1") }
+}
+
+/// A field that is still shown: its new number, and the new place of each old item in its list.
+struct FieldMove { to: u32, places: Vec<Option<u32>> }
+
+/// For each old field where it went.
+fn field_moves(pivot: sheet_model.Pivot, changes: Changes) -> Vec<Option<FieldMove>> {
+    let found: Vec<Option<FieldMove>> = []
+    for _ in 0..changes.old.fields.len() { found.push(.None) }
+    let is_shown = shown_fields(pivot)
+    let was_shown = shown_fields(changes.old)
+    let places = ItemPlaces.new(pivot)
+    for i in 0..pivot.fields.len() {
+        let origin = changes.origin_of(i.to_u32()) ?? continue
+        if origin.to_u64() >= found.len() || !is_shown[i] || !was_shown[origin.to_u64()] { continue }
+        let own: Vec<Option<u32>> = Vec.with_capacity(changes.old.fields[origin.to_u64()].items.len())
+        for item in changes.old.fields[origin.to_u64()].items {
+            let to: Option<u32> = .Some(item.item)
+            if i < changes.moved.len() {
+                if changes.moved[i] is .Some(moved) { to = if item.item.to_u64() < moved.len() { moved[item.item.to_u64()] } else { .None } }
+            }
+            own.push(match to { .Some(new) => places.find(pivot, i.to_u32(), new), .None => .None })
+        }
+        found[origin.to_u64()] = .Some(FieldMove { to: i.to_u32(), places: own })
+    }
+    found
+}
+
+/// For each field whether it is among the rows, columns, or filters.
+fn shown_fields(pivot: sheet_model.Pivot) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(pivot.fields.len(), false)
+    for axis in [pivot.rows.view_of(), pivot.columns.view_of()] { for own in axis { if own is .Field(field) { out[field.to_u64()] = true } } }
+    for page in pivot.pages { out[page.field.to_u64()] = true }
+    out
+}
+
+fn is_same_axis(old: Vec<sheet_model.PivotAxis>, new: Vec<sheet_model.PivotAxis>, changes: Changes) -> bool {
+    if old.len() != new.len() { return false }
+    for i in 0..old.len() {
+        let is_same = match new[i] {
+            .Values => old[i] is .Values
+            .Field(field) => if changes.origin_of(field) is .Some(was) { old[i] == sheet_model.PivotAxis.Field(was) } else { false }
+        }
+        if !is_same { return false }
+    }
+    true
+}
+
+/// What formats and charts point to, before and after.
+struct Renumbered {
+    fields: Vec<Option<FieldMove>>
+    data: Vec<Option<u32>>
+    /// Whether the rows, columns and filters are the same fields in the same order.
+    same_axes: bool
+}
+
+/// The new places of the values.
+fn data_moves(pivot: sheet_model.Pivot, changes: Changes) -> Vec<Option<u32>> {
+    let known: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    for i in 0..pivot.data.len() {
+        let origin = changes.origin_of(pivot.data[i].field) ?? continue
+        let key = "$origin ${pivot.data[i].name}"
+        if !known.contains(key) { known.insert(move key, i.to_u32()) }
+    }
+    let out: Vec<Option<u32>> = []
+    for old in changes.old.data { out.push(known.get_cloned("${old.field} ${old.name}")) }
+    out
+}
+
+/// Brings formats in line with fields and items that have other numbers now, and drops those of fields that are gone.
+fn renumber(mut x: office_files.Xml, root: office_files.NodeId, pivot: sheet_model.Pivot, changes: Changes) -> Vec<str> {
+    let r = Renumbered {
+        fields: field_moves(pivot, changes), data: data_moves(pivot, changes)
+        same_axes: is_same_axis(changes.old.rows, pivot.rows, changes) && is_same_axis(changes.old.columns, pivot.columns, changes)
+            && changes.old.pages.len() == pivot.pages.len()
+    }
+    let dropped: Vec<str> = []
+    for name in ["formats", "conditionalFormats", "chartFormats"] {
+        let list = x.child(root, name) ?? continue
+        for e in x.elements(list) {
+            if r.still_fits(mut x, e) { continue }
+            if name == "conditionalFormats" { if x.attr(e, "priority") is .Some(priority) { dropped.push(priority) } }
+            x.detach(e)
+        }
+        let count = x.elements(list).len()
+        if count == 0 { x.remove_all(root, [name.clone()]) } else { x.set_attr(list, "count", "$count") }
+    }
+    dropped
+}
+
+/// Gives the areas in an element their new numbers. False when one of them is gone.
+fn Renumbered.still_fits(r: Renumbered, mut x: office_files.Xml, top: office_files.NodeId) -> bool {
+    let fits = true
+    let left: Vec<office_files.NodeId> = [top]
+    while left.try_pop() is .Some(e) {
+        for inner in x.elements(e) { left.push(inner) }
+        if x.tag(e) == "pivotArea" { fits = r.area_fits(mut x, e) && fits }
+    }
+    fits
+}
+
+fn Renumbered.move_of(r: Renumbered, x: office_files.Xml, e: office_files.NodeId) -> Option<u64> {
+    let field = place_in_list(x, e, "field", r.fields.len())?
+    if r.fields[field.to_u64()].is_some() { .Some(field.to_u64()) } else { .None }
+}
+
+fn Renumbered.area_fits(r: Renumbered, mut x: office_files.Xml, area: office_files.NodeId) -> bool {
+    let fits = true
+    // The button of a field also says where the field stands.
+    if x.attr(area, "axis").is_some() {
+        let own = r.move_of(x, area)
+        if r.same_axes && own is .Some(field) { if r.fields[field] is .Some(new) { set_count(mut x, area, "field", new.to) } } else { fits = false }
+    }
+    let references = x.child(area, "references") ?? return fits
+    for reference in x.all(references, "reference") {
+        let is_values = x.attr_is(reference, "field", VALUES_REFERENCE)
+        let known = r.move_of(x, reference)
+        let places: Vec<Option<u32>> = if is_values { r.data.clone() } else { [] }
+        if !is_values {
+            if known is .Some(field) {
+                if r.fields[field] is .Some(new) {
+                    set_count(mut x, reference, "field", new.to)
+                    places = new.places.clone()
+                }
+            } else { fits = false }
+        }
+        for e in x.all(reference, "x") {
+            let to = moved_to(places, count_or(x, e, "v", 0))
+            if to is .Some(new) { set_count(mut x, e, "v", new) } else { fits = false }
+        }
+    }
+    fits
+}
+
+/// Stores the filters by name, date, value, and rank. Those that were there keep their element.
+fn write_filters(mut x: office_files.Xml, root: office_files.NodeId, pivot: sheet_model.Pivot, changes: Option<Changes>, now: f64) fails { Error } {
+    let last: u64 = 0
+    // The filters from before, by the field they had.
+    let old: std.BTreeMap<u32, Vec<OldFilter>> = std.BTreeMap.new()
+    if changes is .Some(own) {
+        let elements = all_in(x, x.child(root, "filters"), "filter")
+        for i in 0..std.num.min(elements.len(), own.old.filters.len()) {
+            last = std.num.max(last, x.whole(elements[i], "id") ?? 0)
+            x.detach(elements[i])
+            let list = old.get_cloned(own.old.filters[i].field) ?? []
+            list.push(OldFilter { place: i, element: elements[i] })
+            old.insert(own.old.filters[i].field, move list)
+        }
+    }
+    last = std.num.min(last, std.u32.MAX.to_u64())
+    let all: Vec<office_files.NodeId> = []
+    for new in pivot.filters {
+        let known: Option<office_files.NodeId> = .None
+        if changes is .Some(own) {
+            if own.origin_of(new.field) is .Some(origin) {
+                let list = old.remove(origin) ?? []
+                for was in mut list {
+                    if was.is_taken || known.is_some() || own.old.filters[was.place].kind != new.kind { continue }
+                    was.is_taken = true
+                    known = .Some(was.element)
+                }
+                old.insert(origin, move list)
+            }
+        }
+        if known is .Some(e) {
+            set_count(mut x, e, "fld", new.field)
+            if new.kind.needs_value() || x.attr(e, "iMeasureFld").is_some() { set_count(mut x, e, "iMeasureFld", new.measure) }
+            all.push(e)
+            continue
+        }
+        last += 1
+        let m = Markup.new(prefix_of(x, root))
+        push_filter(mut m, new, last, now, pivot.date1904)
+        if made(mut x, move m)? is .Some(e) { all.push(e) }
+    }
+    put_list(mut x, root, "filters", all, TABLE_ORDER)?
+    // Without this, a program may keep only one filter of each field.
+    let is_filtered: Vec<bool> = Vec.filled(pivot.fields.len(), false)
+    let has_several = false
+    for own in pivot.filters {
+        let at = own.field.to_u64()
+        if is_filtered[at] { has_several = true } else { for item in pivot.fields[at].items { has_several = has_several || item.hidden } }
+        is_filtered[at] = true
+    }
+    if has_several { x.remove_attr(root, "multipleFieldFilters") }
+}
+
+fn digits(mut out: str, n: u32, width: u64) {
+    let text = "$n"
+    for _ in text.len()..std.num.max(width, text.len()) { out.push("0") }
+    out.push(text)
+}
+
+/// A date as pivot tables write it.
+pub fn iso_date(serial: f64, date1904: bool) -> str {
+    let .Some(d) = sheet_model.date_parts(serial, date1904, 0) else { return "1900-01-01T00:00:00" }
+    let out = ""
+    digits(mut out, d.year.to_u32(), 4)
+    out.push("-")
+    digits(mut out, d.month, 2)
+    out.push("-")
+    // The day before January 1, 1900 has no number of its own.
+    digits(mut out, std.num.max(d.day, 1), 2)
+    out.push("T")
+    digits(mut out, d.hour, 2)
+    out.push(":")
+    digits(mut out, d.minute, 2)
+    out.push(":")
+    digits(mut out, d.second, 2)
+    out
+}
+
+/// Whether an item of the file's list is a calculation, or one that no record has.
+@derive(Copy, Eq)
+enum ItemUse { Usual, Calculated, Unused }
+
+/// Writes a value the way lists and records hold it.
+fn push_item(mut m: Markup, item: sheet_model.CacheItem, use_of: ItemUse, date1904: bool) {
+    match item {
+        .Blank => m.start("m")
+        .Number(v) => {
+            m.start("n")
+            m.number("v", v)
+        }
+        .Date(v) => {
+            m.start("d")
+            m.attr("v", iso_date(v, date1904))
+        }
+        .Text(text) => {
+            m.start("s")
+            m.attr("v", sheet_parts.escape_text(text))
+        }
+        .Bool(v) => {
+            m.start("b")
+            m.flag("v", v)
+        }
+        .Error(e) => {
+            m.start("e")
+            m.attr("v", e.name())
+        }
+    }
+    match use_of {
+        .Usual => {}
+        .Calculated => m.flag("f", true)
+        .Unused => m.flag("u", true)
+    }
+    m.end()
+}
+
+fn whole_number(v: f64) -> bool { v == v.trunc() }
+
+/// The list of a field's values, with what kinds of values there are. Excel repairs a file in which these do not match.
+fn push_shared_items(mut m: Markup, field: sheet_model.CacheField, number: u32, calculated: std.BTreeSet<u64>, used: Vec<bool>, date1904: bool) {
+    m.start("sharedItems")
+    let has_blank = false
+    let has_text = false
+    let is_long = false
+    let is_whole = true
+    let numbers: Option<(f64, f64)> = .None
+    let dates: Option<(f64, f64)> = .None
+    for item in field.items {
+        match item {
+            .Blank => { has_blank = true }
+            .Number(v) => {
+                numbers = wider(numbers, v)
+                is_whole = is_whole && whole_number(v)
+            }
+            .Date(v) => { dates = wider(dates, v) }
+            .Text(text) => {
+                has_text = true
+                is_long = is_long || (text.len() > LONG_TEXT && count_chars(text) > LONG_TEXT)
+            }
+            _ => { has_text = true }
+        }
+    }
+    if !field.items.is_empty() {
+        let kinds: u32 = 0
+        for has in [has_text, numbers.is_some(), dates.is_some()] { if has { kinds += 1 } }
+        if !has_blank && !has_text { m.flag("containsSemiMixedTypes", false) }
+        if !has_text && numbers.is_none() { m.flag("containsNonDate", false) }
+        if dates.is_some() { m.flag("containsDate", true) }
+        if !has_text { m.flag("containsString", false) }
+        if has_blank { m.flag("containsBlank", true) }
+        if kinds > 1 { m.flag("containsMixedTypes", true) }
+        if numbers.is_some() { m.flag("containsNumber", true) }
+    }
+    if numbers is .Some((low, high)) {
+        if is_whole { m.flag("containsInteger", true) }
+        m.number("minValue", low)
+        m.number("maxValue", high)
+    }
+    if dates is .Some((low, high)) {
+        m.attr("minDate", iso_date(low, date1904))
+        m.attr("maxDate", iso_date(high, date1904))
+    }
+    if field.lists_items { m.count("count", field.items.len()) }
+    if is_long { m.flag("longText", true) }
+    if field.lists_items {
+        for i in 0..field.items.len() {
+            let is_calculated = !calculated.is_empty() && calculated.contains(item_key(number, i.to_u32()))
+            push_item(mut m, field.items[i], if is_calculated { .Calculated } else if used[i] { .Usual } else { .Unused }, date1904)
+        }
+    }
+    m.end()
+}
+
+fn count_chars(text: str) -> u64 {
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    count
+}
+
+fn wider(ends: Option<(f64, f64)>, v: f64) -> Option<(f64, f64)> {
+    match ends {
+        .Some((low, high)) => .Some((if v < low { v } else { low }, if v > high { v } else { high }))
+        .None => .Some((v, v))
+    }
+}
+
+/// For each field the last one that groups it.
+fn parents_of(cache: sheet_model.PivotCache) -> Vec<Option<u32>> {
+    let out: Vec<Option<u32>> = Vec.filled(cache.fields.len(), .None)
+    for i in 0..cache.fields.len() {
+        if cache.fields[i].group is .Some(group) && group.base.to_u64() != i && group.base.to_u64() < out.len() { out[group.base.to_u64()] = .Some(i.to_u32()) }
+    }
+    out
+}
+
+fn push_group(mut m: Markup, field: sheet_model.CacheField, parent: Option<u32>, date1904: bool) {
+    if parent.is_none() && field.group.is_none() { return }
+    m.start("fieldGroup")
+    if parent is .Some(own) { m.count("par", own.to_u64()) }
+    if field.group is .Some(group) {
+        m.count("base", group.base.to_u64())
+        match group.kind {
+            .Steps(steps) => push_steps(mut m, steps, date1904)
+            .Picked(places) => {
+                if !places.is_empty() {
+                    m.start("discretePr")
+                    m.count("count", places.len())
+                    for place in places {
+                        m.start("x")
+                        m.count("v", place.to_u64())
+                        m.end()
+                    }
+                    m.end()
+                }
+            }
+        }
+        if !group.items.is_empty() {
+            m.start("groupItems")
+            m.count("count", group.items.len())
+            for item in group.items { push_item(mut m, item, .Usual, date1904) }
+            m.end()
+        }
+    }
+    m.end()
+}
+
+fn push_steps(mut m: Markup, steps: sheet_model.GroupSteps, date1904: bool) {
+    m.start("rangePr")
+    if !steps.auto_start { m.flag("autoStart", false) }
+    if !steps.auto_end { m.flag("autoEnd", false) }
+    if steps.by == .Range {
+        m.number("startNum", steps.start)
+        m.number("endNum", steps.end)
+    } else {
+        m.attr("groupBy", steps.by.name())
+        m.attr("startDate", iso_date(steps.start, date1904))
+        m.attr("endDate", iso_date(steps.end, date1904))
+    }
+    if steps.interval != 1.0 { m.number("groupInterval", steps.interval) }
+    m.end()
+}
+
+/// Writes where the data comes from. Places that only another program can read stay as they were.
+pub fn set_source(mut x: office_files.Xml, source: sheet_model.PivotSource) fails { Error } {
+    let root = x.root()
+    let m = Markup.new(prefix_of(x, root))
+    m.start("cacheSource")
+    m.attr("type", "worksheet")
+    m.start("worksheetSource")
+    match source {
+        .Range { sheet, area } => {
+            m.attr("ref", "$area")
+            m.attr("sheet", sheet_parts.escape_text(sheet))
+        }
+        .Name(name) => {
+            // A name that belongs to one sheet is stored with the sheet apart.
+            let parts = sheet_parts.split_range(name) catch { sheet_parts.Error { .. } => sheet_parts.RangeText { sheet: .None, cells: "" } }
+            m.attr("name", sheet_parts.escape_text(if parts.sheet.is_some() { parts.cells } else { name.clone() }))
+            if parts.sheet is .Some(sheet) { m.attr("sheet", sheet_parts.escape_text(sheet)) }
+        }
+        _ => return
+    }
+    m.end()
+    m.end()
+    put_part(mut x, root, "cacheSource", move m, DEFINITION_ORDER)?
+}
+
+/// Brings the definition of a cache in line with the model. `origin` has the number each field had before.
+pub fn write_cache<F: Formats>(
+    mut x: office_files.Xml
+    cache: sheet_model.PivotCache
+    data: Data
+    origin: Vec<Option<u32>>
+    date1904: bool
+    mut formats: F
+) fails { Error } {
+    let root = x.root()
+    let prefix = prefix_of(x, root)
+    x.set_attr(root, "recordCount", "${data.records}")
+    x.remove_attr(root, "saveData")
+    x.remove_attr(root, "invalid")
+    let old = taken_out(mut x, root, "cacheFields", "cacheField")
+    let parents = parents_of(cache)
+    let calculated = calculated_keys(cache)
+    let fields: Vec<office_files.NodeId> = Vec.with_capacity(cache.fields.len())
+    for i in 0..cache.fields.len() {
+        let field = cache.fields[i]
+        let e = kept_or_new(mut x, mut old, place_of_origin(origin, i.to_u32()), "cacheField")?
+        x.set_attr(e, "name", sheet_parts.escape_text(field.name))
+        if field.is_stored || x.attr(e, "numFmtId").is_none() { set_count(mut x, e, "numFmtId", formats.id(field.format)) }
+        set_words(mut x, e, "formula", field.formula)
+        set_usual(mut x, e, "databaseField", field.is_stored)
+        if field.is_stored {
+            let used: Vec<bool> = Vec.filled(field.items.len(), i >= data.columns.len())
+            if i < data.columns.len() { for item in data.columns[i] { if item.to_u64() < used.len() { used[item.to_u64()] = true } } }
+            let items = Markup.new(prefix)
+            push_shared_items(mut items, field, i.to_u32(), calculated, used, date1904)
+            put_part(mut x, e, "sharedItems", move items, CACHE_ORDER)?
+        }
+        let group = Markup.new(prefix)
+        push_group(mut group, field, parents[i], date1904)
+        put_part(mut x, e, "fieldGroup", move group, CACHE_ORDER)?
+        fields.push(e)
+    }
+    put_list(mut x, root, "cacheFields", fields, DEFINITION_ORDER)?
+    let items = Markup.new(prefix)
+    push_calculated_items(mut items, cache)
+    put_part(mut x, root, "calculatedItems", move items, DEFINITION_ORDER)?
+}
+
+/// The part with the records. None when it would be larger than `limit`, which is what a part may be.
+pub fn write_records(cache: sheet_model.PivotCache, data: Data, date1904: bool, limit: u64) -> Option<str> {
+    let m = Markup.new("")
+    m.out.push_str("${office_files.XML_START}<pivotCacheRecords xmlns=\"$MAIN\" xmlns:r=\"$RELATIONS\" count=\"${data.records}\">")
+    let stored: Vec<u64> = []
+    for i in 0..cache.fields.len() { if cache.fields[i].is_stored && i < data.columns.len() { stored.push(i) } }
+    for record in 0..data.records {
+        m.out.push_str("<r>")
+        for i in stored {
+            let column = data.columns[i].view_of()
+            if record >= column.len() {
+                m.out.push_str("<m/>")
+            } else if cache.fields[i].lists_items {
+                m.out.push_str("<x v=\"")
+                m.out.push_u64(column[record].to_u64())
+                m.out.push_str("\"/>")
+            } else { push_item(mut m, cache.fields[i].items[column[record].to_u64()], .Usual, date1904) }
+        }
+        m.out.push_str("</r>")
+        if m.out.len() > limit { return .None }
+    }
+    m.out.push_str("</pivotCacheRecords>")
+    .Some(m.finish())
+}

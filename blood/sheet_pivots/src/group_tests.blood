@@ -1,0 +1,46 @@
+namespace sheet_pivots
+
+fn steps_by(by: sheet_model.GroupBy, start: f64, end: f64, interval: f64) -> sheet_model.GroupSteps {
+    sheet_model.GroupSteps { by, start, end, interval, auto_start: true, auto_end: true }
+}
+
+fn day_item(year: i64, month: u32, day: u32) -> sheet_model.CacheItem {
+    .Date(sheet_model.serial_from_date(year, month, day, false))
+}
+
+fn text_at(items: [sheet_model.CacheItem], at: u32) -> str {
+    match items[at.to_u64()] { .Text(text) => text.clone(), other => "$other" }
+}
+
+test "dates fall into months, quarters and years" {
+    let items = [day_item(2023, 11, 5), day_item(2024, 2, 29), day_item(2025, 1, 1)]
+    let cases: [(sheet_model.GroupBy, [str; 3]); 4] = [
+        (.Months, ["Nov", "Feb", "Jan"]), (.Quarters, ["Qtr4", "Qtr1", "Qtr1"]), (.Years, ["2023", "2024", "2025"])
+        (.Days, ["5-Nov", "29-Feb", "1-Jan"])
+    ]
+    for (by, expected) in cases {
+        let group = steps_by(by, 0.0, 0.0, 1.0)
+        fit_steps(mut group, items)
+        let names = step_names(group, items, false)
+        for i in 0..3 { assert text_at(names, step_of(group, items[i], names.len(), false)) == expected[i] }
+    }
+}
+
+test "numbers fall into ranges with their ends apart" {
+    let items: [sheet_model.CacheItem; 4] = [.Number(3.0), .Number(12.0), .Number(19.0), .Number(45.0)]
+    let group = steps_by(.Range, 10.0, 40.0, 10.0)
+    let names = step_names(group, items, false)
+    let expected = ["<10", "10-19", "10-19", ">40"]
+    for i in 0..4 { assert text_at(names, step_of(group, items[i], names.len(), false)) == expected[i] }
+}
+
+test "a useless or broken step stays small" {
+    let none: Vec<sheet_model.CacheItem> = []
+    for interval in [0.0f64, -1.0, 1e-300, 1e300 * 1e300] {
+        let group = steps_by(.Range, 0.0, 1e300, interval)
+        let names = step_names(group, none, false)
+        assert names.len() <= 10_002
+        assert step_of(group, .Number(5.0), names.len(), false).to_u64() < names.len()
+    }
+    assert is_too_fine(steps_by(.Range, 0.0, 1e9, 1.0))
+}

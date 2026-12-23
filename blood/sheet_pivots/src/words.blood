@@ -1,0 +1,134 @@
+/// A pivot table in words, for a model that decides what to read or change.
+namespace sheet_pivots
+
+const MAX_FIELD_WORDS: u64 = 40
+const MAX_ITEM_WORDS: u64 = 12
+
+/// Text on one line.
+fn one_line(text: str) -> str { text.replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\n").replace("\t", " ") }
+
+fn quoted(name: str) -> str { "\"${one_line(name)}\"" }
+
+/// Names one after the other, of which long lists only show the first.
+struct NameList { most: u64, shown: str = "", count: u64 = 0 }
+
+fn NameList.add(mut s: NameList, name: str) {
+    s.count += 1
+    if s.count > s.most { return }
+    if s.count > 1 { s.shown.push(", ") }
+    s.shown.push(name)
+}
+
+/// Whether the text of one more is needed.
+fn NameList.is_open(s: NameList) -> bool { s.count < s.most }
+
+fn NameList.text(s: NameList) -> str { if s.count > s.most { "${s.shown}, and ${s.count - s.most} more" } else { s.shown.clone() } }
+
+/// Where the data comes from, as an operation writes it.
+pub fn source_words(source: sheet_model.PivotSource) -> str {
+    match source {
+        .Range { sheet, area } => "${sheet_formulas.quote_sheet(sheet)}!$area"
+        .Name(name) => name.clone()
+        _ => ""
+    }
+}
+
+/// Where the data comes from, for a person. Empty when nobody knows.
+pub fn data_words(source: sheet_model.PivotSource) -> str {
+    match source {
+        .Ranges(parts) => {
+            let names = NameList { most: 4 }
+            for part in parts { names.add(source_words(part.place)) }
+            names.text()
+        }
+        .File { file, place: .Some(place) } => "${source_words(place.view())} in $file"
+        .File { file, .. } => file.clone()
+        _ => source_words(source)
+    }
+}
+
+fn ends_text(compare: sheet_model.FilterCompare, first: str, second: str) -> str { if is_range(compare) { "$first and $second" } else { first.clone() } }
+
+fn date_words(v: f64, date1904: bool) -> str {
+    sheet_model.format_value(if v == v.trunc() { "m/d/yyyy" } else { "m/d/yyyy h:mm" }, .Number(v), date1904).text
+}
+
+/// A filter as part of a sentence that starts with its field, such as "is before 1/31/2026".
+pub fn filter_words(pivot: sheet_model.Pivot, filter: sheet_model.PivotFilter) -> str {
+    let of = if filter.measure.to_u64() < pivot.data.len() { quoted(pivot.data[filter.measure.to_u64()].name) } else { "" }
+    match filter.kind {
+        .Name { compare, first, second } => "${compare_words(compare)} ${ends_text(compare, quoted(first), quoted(second))}"
+        .Date { compare, first, second, .. } => {
+            let words = match compare {
+                .Less => "is before"
+                .LessOrEqual => "is on or before"
+                .Greater => "is after"
+                .GreaterOrEqual => "is on or after"
+                _ => compare_words(compare)
+            }
+            "$words ${ends_text(compare, date_words(first, pivot.date1904), date_words(second, pivot.date1904))}"
+        }
+        .Period(period) => {
+            let words = period.words()
+            if words == "today" { "is today" } else { "is in $words" }
+        }
+        .Value { compare, first, second } => "has $of that ${compare_words(compare)} ${ends_text(compare, sheet_model.general(first), sheet_model.general(second))}"
+        .Top { count, top } => "is in the ${end_name(top)} ${sheet_model.general(count)} by $of"
+        .TopPercent { percent, top } => "is in the ${end_name(top)} ${sheet_model.general(percent)}% by $of"
+        .TopSum { sum, top } => "is in the ${end_name(top)} items that add up to ${sheet_model.general(sum)} of $of"
+    }
+}
+
+/// The parts of a pivot table in one line: where it is, what it reads, and how it is laid out.
+pub fn describe(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache) -> str {
+    let parts: Vec<str> = ["${quoted(pivot.name)} ${pivot.frame().whole()}"]
+    let source = data_words(cache.source)
+    if !source.is_empty() { parts.push("source ${one_line(source)}") }
+    if cache.source.is_outside() && pivot.why_fixed(cache).is_none() { parts.push("its data is outside this file, which has a copy of it") }
+    let pages: Vec<sheet_model.PivotAxis> = []
+    for page in pivot.pages { pages.push(.Field(page.field)) }
+    push_axis(mut parts, pivot, cache, "rows", pivot.rows)
+    push_axis(mut parts, pivot, cache, "columns", pivot.columns)
+    push_axis(mut parts, pivot, cache, "filters", pages)
+    let values = NameList { most: MAX_FIELD_WORDS }
+    let is_value: Vec<bool> = Vec.filled(pivot.fields.len(), false)
+    for data in pivot.data {
+        if data.field.to_u64() < is_value.len() { is_value[data.field.to_u64()] = true }
+        let show = if data.show_as == .Normal { "" } else { ", ${data.show_as.op_name()}" }
+        values.add("${quoted(data.name)} (${data.function.op_name()} of ${quoted(pivot.field_name(cache, data.field))}$show)")
+    }
+    parts.push("values ${values.text()}")
+    let unused = NameList { most: MAX_FIELD_WORDS }
+    for i in 0..pivot.fields.len() {
+        let own = quoted(pivot.field_name(cache, i.to_u32()))
+        if !is_value[i] && !pivot.is_on_axis(i.to_u32()) { unused.add(own) }
+        if choice_words(pivot, cache, i.to_u32()) is .Some(words) { parts.push("$own $words") }
+    }
+    for filter in pivot.filters { parts.push("${quoted(pivot.field_name(cache, filter.field))} is filtered: ${one_line(filter_words(pivot, filter))}") }
+    if unused.count > 0 { parts.push("unused fields ${unused.text()}") }
+    std.text.join(parts, "; ")
+}
+
+fn push_axis(mut parts: Vec<str>, pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, name: str, levels: Vec<sheet_model.PivotAxis>) {
+    if levels.is_empty() { return }
+    let names = NameList { most: MAX_FIELD_WORDS }
+    for level in levels { names.add(match level { .Field(field) => quoted(pivot.field_name(cache, field)), .Values => VALUES_NAME }) }
+    parts.push("$name ${names.text()}")
+}
+
+/// Which items of a field are chosen or hidden.
+fn choice_words(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32) -> Option<str> {
+    let items = pivot.fields[field.to_u64()].items.view_of()
+    if items.is_empty() { return .None }
+    let only: Option<u32> = match pivot.page_of(field) { .Some(page) => page.item, .None => .None }
+    let chosen = NameList { most: MAX_ITEM_WORDS }
+    let hidden = NameList { most: MAX_ITEM_WORDS }
+    let labels = Labels.new(pivot, cache, field)
+    for i in 0..items.len() {
+        if items[i].gone { continue }
+        if only is .Some(own) && own == items[i].item { chosen.add(quoted(labels.text(pivot, cache, i.to_u32()))) }
+        if items[i].hidden { hidden.add(if hidden.is_open() { quoted(labels.text(pivot, cache, i.to_u32())) } else { "" }) }
+    }
+    if chosen.count > 0 { return .Some("shows only ${chosen.text()}") }
+    if hidden.count > 0 { .Some("hides ${hidden.text()}") } else { .None }
+}

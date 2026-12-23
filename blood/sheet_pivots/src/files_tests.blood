@@ -1,0 +1,296 @@
+/// Pivot tables as other programs write them, and those whose data is in another workbook, in a database, or in several ranges.
+/// They are the tests of `sheets/edit/tests/pivot_files.rs` and `pivot_outside.rs` of the Rust crate that need only this package.
+namespace sheet_pivots
+
+const RELATION: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+/// What Excel writes for sales by region with a filter for the year, where one region is hidden and one is no longer in the data.
+const EXCEL_TABLE: str = """
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="PivotTable1" cacheId="1" applyNumberFormats="0" applyWidthHeightFormats="1" dataCaption="Values" updatedVersion="8" minRefreshableVersion="3" useAutoFormatting="1" itemPrintTitles="1" createdVersion="8" indent="0" outline="1" outlineData="1" multipleFieldFilters="0" chartFormat="1">
+<location ref="A3:B6" firstHeaderRow="1" firstDataRow="1" firstDataCol="1" rowPageCount="1" colPageCount="1"/>
+<pivotFields count="3"><pivotField axis="axisRow" showAll="0"><items count="5"><item x="0"/><item h="1" x="2"/><item x="1"/><item m="1" x="3"/><item t="default"/></items></pivotField>
+<pivotField axis="axisPage" showAll="0"><items count="3"><item x="0"/><item x="1"/><item t="default"/></items></pivotField><pivotField dataField="1" showAll="0"/></pivotFields>
+<rowFields count="1"><field x="0"/></rowFields><rowItems count="3"><i><x/></i><i><x v="2"/></i><i t="grand"><x/></i></rowItems><colItems count="1"><i/></colItems>
+<pageFields count="1"><pageField fld="1" item="1" hier="-1"/></pageFields><dataFields count="1"><dataField name="Sum of Sales" fld="2" baseField="0" baseItem="0"/></dataFields>
+<pivotTableStyleInfo name="PivotStyleMedium9" showRowHeaders="1" showColHeaders="1" showRowStripes="0" showColStripes="0" showLastColumn="1"/>
+<extLst><ext uri="{962EF5D1-5CA2-4c93-8EF4-DBF5C05439D2}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:pivotTableDefinition hideValuesRow="1"/></ext></extLst></pivotTableDefinition>
+"""
+
+const EXCEL_CACHE: str = """
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="xr" xmlns:xr="http://schemas.microsoft.com/office/spreadsheetml/2014/revision" r:id="rId1" xr:uid="{00000000-000A-0000-FFFF-FFFF00000000}" refreshedBy="Somebody" refreshedDate="45292.5" createdVersion="8" refreshedVersion="8" minRefreshableVersion="3" recordCount="5">
+<cacheSource type="worksheet"><worksheetSource ref="A1:C6" sheet="Data"/></cacheSource>
+<cacheFields count="3"><cacheField name="Region" numFmtId="0"><sharedItems count="4"><s v="East"/><s v="West"/><s v="North"/><s v="Gone"/></sharedItems></cacheField>
+<cacheField name="Year" numFmtId="0"><sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1" containsInteger="1" minValue="2023" maxValue="2024" count="2"><n v="2023"/><n v="2024"/></sharedItems></cacheField>
+<cacheField name="Sales" numFmtId="0"><sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1" minValue="5.5" maxValue="40"/></cacheField></cacheFields>
+<extLst><ext uri="{725AE2AE-9491-48be-B2B4-4EB974FC3084}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:pivotCacheDefinition pivotCacheId="123"/></ext></extLst></pivotCacheDefinition>
+"""
+
+const EXCEL_RECORDS: str = """
+<pivotCacheRecords xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="5"><r><x v="0"/><x v="0"/><n v="10"/></r><r><x v="1"/><x v="1"/><n v="20"/></r>
+<r><x v="0"/><x v="1"/><n v="30"/></r><r><x v="2"/><x v="1"/><n v="40"/></r><r><x v="1"/><x v="1"/><n v="5.5"/></r></pivotCacheRecords>
+"""
+
+const EXCEL_ROWS: str = """
+[["Region", "Year", "Sales"], ["East", 2023, 10], ["West", 2024, 20], ["East", 2024, 30], ["North", 2024, 40], ["West", 2024, 5.5]]
+"""
+
+const EXCEL_SOURCE: str = "<cacheSource type=\"worksheet\"><worksheetSource ref=\"A1:C6\" sheet=\"Data\"/></cacheSource>"
+
+fn relation(id: str, kind: str, target: str) -> str { "<Relationship Id=\"$id\" Type=\"$RELATION/$kind\" Target=\"$target\"/>" }
+
+fn relations_part(all: str) -> str { "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">$all</Relationships>" }
+
+/// The parts of a file with one pivot table on its second sheet.
+struct ExcelFile { table: str, cache: str, records: Option<str>, outside: str = "" }
+
+fn ExcelFile.new() -> ExcelFile { ExcelFile { table: EXCEL_TABLE.trim(), cache: EXCEL_CACHE.trim(), records: .Some(EXCEL_RECORDS.trim()) } }
+
+/// Puts another element in the place of where the data is.
+fn ExcelFile.with_source(source: str) -> ExcelFile {
+    let file = ExcelFile.new()
+    file.cache = file.cache.replace(EXCEL_SOURCE, source)
+    file
+}
+
+fn ExcelFile.package(file: ExcelFile) -> office_files.Package fails { office_files.Error } {
+    let main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    let parts: Vec<PackedPart> = [
+        PackedPart { name: "xl/pivotTables/pivotTable1.xml", text: file.table.clone() }
+        PackedPart { name: "xl/pivotCache/pivotCacheDefinition1.xml", text: file.cache.clone() }
+        PackedPart { name: "xl/pivotTables/_rels/pivotTable1.xml.rels", text: relations_part(relation("rId1", "pivotCacheDefinition", "../pivotCache/pivotCacheDefinition1.xml")) }
+        PackedPart { name: "xl/connections.xml", text: "<connections xmlns=\"$main\"><connection id=\"4\" name=\"Orders\" type=\"1\"><dbPr connection=\"DSN=x;PWD=hidden\" command=\"SELECT *\"/></connection></connections>" }
+        PackedPart { name: "[Content_Types].xml", text: "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/></Types>" }
+        PackedPart { name: "_rels/.rels", text: relations_part(relation("rId1", "officeDocument", "xl/workbook.xml")) }
+        PackedPart { name: "xl/workbook.xml", text: "<workbook xmlns=\"$main\" xmlns:r=\"$RELATION\"><sheets><sheet name=\"Data\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"Pivot\" sheetId=\"2\" r:id=\"rId2\"/></sheets><pivotCaches><pivotCache cacheId=\"1\" r:id=\"rId3\"/></pivotCaches></workbook>" }
+        PackedPart {
+            name: "xl/_rels/workbook.xml.rels"
+            text: relations_part("${relation("rId1", "worksheet", "worksheets/sheet1.xml")}${relation("rId2", "worksheet", "worksheets/sheet2.xml")}${relation("rId3", "pivotCacheDefinition", "pivotCache/pivotCacheDefinition1.xml")}${relation("rId5", "connections", "connections.xml")}")
+        }
+        PackedPart { name: "xl/worksheets/sheet1.xml", text: "<worksheet xmlns=\"$main\"/>" }
+        PackedPart { name: "xl/worksheets/sheet2.xml", text: "<worksheet xmlns=\"$main\"/>" }
+        PackedPart { name: "xl/worksheets/_rels/sheet2.xml.rels", text: relations_part(relation("rId1", "pivotTable", "../pivotTables/pivotTable1.xml")) }
+    ]
+    let links = file.outside.clone()
+    if file.records is .Some(records) {
+        links.push(relation("rId1", "pivotCacheRecords", "pivotCacheRecords1.xml"))
+        parts.push(PackedPart { name: "xl/pivotCache/pivotCacheRecords1.xml", text: records.clone() })
+    }
+    parts.push(PackedPart { name: "xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels", text: relations_part(links) })
+    package_of(parts)?
+}
+
+/// The workbook with its pivot table and the cells that it was made from.
+fn ExcelFile.read(file: ExcelFile) -> sheet_model.Workbook fails { Error, office_files.Error, std.json.Bad } {
+    let package = file.package()?
+    let book = book_of(EXCEL_ROWS)?
+    book.sheets[0].name = "Data"
+    book.sheets[0].part = "xl/worksheets/sheet1.xml"
+    for row in 1..6 { book.sheets[0].rows.set_style(row.to_u32(), 2, 0) }
+    book.sheets.push(sheet_model.Sheet { name: "Pivot", part: "xl/worksheets/sheet2.xml" })
+    read_all(package, package.read_xml("xl/workbook.xml")?, "xl/workbook.xml", TestFormats {}, mut book)?
+    book
+}
+
+/// What the pivot table of a workbook shows with its cells, after a change.
+fn Sample.refreshed(book: sheet_model.Workbook, known: sheet_model.PivotCache, wish: str) -> Sample fails { Error, std.json.Bad } {
+    let first = book.sheets[1].pivots[0].clone()
+    let fresh = from_source(known, book) { field => !first.fields[field.to_u64()].items.is_empty() }?
+    let pivot = rebase(first, known, fresh.origin, moves(known, fresh.cache, fresh.origin)).pivot.clone()
+    let cache = fresh.cache.clone()
+    apply(mut pivot, mut cache, Wish.from_json(std.json.Value.parse(wish)?)?)?
+    let s = Sample { book: sheet_model.Workbook.new(.Xlsx) }
+    s.table.layout = lay_out(mut pivot, cache, fresh.data, TEST_MOMENT)?
+    s.table.last = .Some(pivot)
+    s
+}
+
+/// The message when the rows cannot be read again.
+fn refresh_error(book: sheet_model.Workbook) -> str {
+    try {
+        let _ = Sample.refreshed(book, book.pivot_caches[0], "{}")?
+        "it worked"
+    } catch { Error { message } => message, std.json.Bad { .. } => "no JSON" }
+}
+
+test "a file from Excel is understood and refreshed" {
+    let file = ExcelFile.new()
+    let book = file.read()?
+    let own = book.sheets[1].pivots[0].clone()
+    let cache = book.pivot_caches[0].clone()
+    assert own.why_fixed(cache).is_none() && book.notes.is_empty()
+    assert "${own.frame().whole()}" == "A1:B6"
+    assert own.pages[0].item == .Some(1)
+    let hidden: Vec<bool> = []
+    for item in own.fields[0].items { hidden.push(item.hidden) }
+    assert hidden == [false, true, false, false]
+    let wanted = ["Year|2024", "", "Row Labels|Sum of Sales", "East|30", "West|25.5", "Grand Total|55.5"]
+    let s = Sample.refreshed(book, cache, "{}")?
+    s.shows(wanted)
+    // The copy in the file has the same rows.
+    let filled = from_records(cache.clone(), file.records ?? "", false)?
+    let copied = Sample { book: book.clone() }
+    copied.table.layout = lay_out(mut own, filled.cache, filled.data, TEST_MOMENT)?
+    copied.shows(wanted)
+    // What is not understood stays in the file.
+    let table = office_files.Xml.parse(file.table.clone(), .Sheet)?
+    let formats = TestFormats {}
+    let origin = all_places(3)
+    let changes = Changes { old: book.sheets[1].pivots[0].clone(), origin: origin.clone(), moved: [.None, .None, .None] }
+    let _ = write_table(mut table, own, filled.cache, .Some(changes), 45_000.0, mut formats)?
+    let text = table.write()?
+    assert text.contains("chartFormat=\"1\"") && text.contains("PivotStyleMedium9") && text.contains("hideValuesRow=\"1\"")
+    let definition = office_files.Xml.parse(file.cache.clone(), .Sheet)?
+    write_cache(mut definition, filled.cache, filled.data, origin, false, mut formats)?
+    let made = definition.write()?
+    assert made.contains("pivotCacheId=\"123\"") && made.contains("xr:uid")
+}
+
+test "a file without its own copy of the data reads the source" {
+    let file = ExcelFile.new()
+    file.records = .None
+    let book = file.read()?
+    assert book.pivot_caches[0].records_part.is_none() && book.notes.is_empty()
+    let s = Sample.refreshed(book, book.pivot_caches[0], "{\"values\": [{\"field\": \"Sales\", \"function\": \"count\"}]}")?
+    assert s.lines() == "East|1 West|2"
+}
+
+test "what cannot be calculated keeps its values and says why" {
+    let cube = ExcelFile.new()
+    cube.cache = cube.cache.replace("</cacheFields>", "</cacheFields><cacheHierarchies count=\"1\"><cacheHierarchy uniqueName=\"[Region]\"/></cacheHierarchies>")
+    let items = ExcelFile.new()
+    items.cache = items.cache.replace("</cacheFields>", "</cacheFields><calculatedItems count=\"1\"><calculatedItem formula=\"East+West\"/></calculatedItems>")
+    let external = ExcelFile.with_source("<cacheSource type=\"external\" connectionId=\"1\"/>")
+    let workbook = ExcelFile.with_source("<cacheSource type=\"worksheet\"><worksheetSource r:id=\"rId9\" ref=\"A1:C6\" sheet=\"Data\"/></cacheSource>")
+    let cases = [(external, "connection outside", false), (workbook, "another workbook", false), (cube, "OLAP", true), (items, "calculated item", true)]
+    for (file, reason, is_fixed) in cases {
+        let book = file.read()?
+        let own = book.sheets[1].pivots[0]
+        // The copy of data that is somewhere else is enough for changes.
+        assert own.why_fixed(book.pivot_caches[0]).is_some() == is_fixed
+        assert std.text.join(book.notes, " ").contains(reason) == is_fixed
+        if !is_fixed { assert refresh_error(book).contains(reason) }
+    }
+}
+
+test "the copy in the file is enough to change the layout" {
+    let file = ExcelFile.with_source("<cacheSource type=\"external\" connectionId=\"4\"/>")
+    let book = file.read()?
+    let own = book.sheets[1].pivots[0].clone()
+    assert own.why_fixed(book.pivot_caches[0]).is_none()
+    let text = describe(own, book.pivot_caches[0])
+    assert text.contains("has a copy of it")
+    let message = refresh_error(book)
+    assert message.contains("\"Orders\"") && !message.contains("PWD") && !text.contains("PWD")
+    let filled = from_records(book.pivot_caches[0].clone(), file.records ?? "", false)?
+    let cache = filled.cache.clone()
+    let wish = "{\"rows\": [\"Region\"], \"columns\": [\"Year\"], \"filters\": [], \"fields\": {\"Region\": {\"show\": [], \"sort\": \"descending\", \"sort_by\": \"Sum of Sales\"}, \"Year\": {\"filter\": {\"by\": \"label\", \"is\": \">\", \"value\": 2023}}}}"
+    apply(mut own, mut cache, Wish.from_json(std.json.Value.parse(wish)?)?)?
+    let s = Sample { book }
+    s.table.layout = lay_out(mut own, cache, filled.data, TEST_MOMENT)?
+    assert s.lines() == "North|40|40 East|30|30 West|25.5|25.5"
+    // Without the copy nothing can be worked out.
+    file.records = .None
+    let bare = file.read()?
+    assert std.text.join(bare.notes, " ").contains("no copy of its data")
+}
+
+test "another workbook is named by its file" {
+    let file = ExcelFile.with_source("<cacheSource type=\"worksheet\"><worksheetSource ref=\"A1:C4\" sheet=\"Data\" r:id=\"rId9\"/></cacheSource>")
+    file.outside = "<Relationship Id=\"rId9\" Type=\"$RELATION/externalLinkPath\" Target=\"file:///C:\\Reports\\My%20sales.xlsx\" TargetMode=\"External\"/>"
+    let source = file.read()?.pivot_caches[0].source
+    assert data_words(source) == "Data!A1:C4 in My sales.xlsx"
+    assert source.is_outside()
+    let other = sheet_model.Workbook.new(.Xlsx)
+    let empty = try { "${find_rows(other, .None, source, "May.xlsx")?}" } catch { Error { message } => message }
+    assert empty == "May.xlsx is empty."
+    other.sheets.push(sheet_model.Sheet { name: "Notes" })
+    other.sheets.push(sheet_model.Sheet { name: "Data" })
+    for sheet in mut other.sheets { sheet.rows.set_value(3, 1, .Number(1.0)) }
+    // The cells are the ones that the file names.
+    let area = sheet_model.Area { top: 0, left: 0, bottom: 3, right: 2 }
+    assert find_rows(other, .None, source, "May.xlsx")? == .Range { sheet: "Data", area }
+    // When that sheet is not there, somebody has to say which one it is.
+    other.sheets[1].name = "May"
+    let message = try { "${find_rows(other, .None, source, "May.xlsx")?}" } catch { Error { message } => message }
+    assert message.contains("Notes, May") && message.contains(WHICH_PLACE)
+    assert find_rows(other, .Some("May"), source, "May.xlsx")? == .Range { sheet: "May", area: sheet_model.Area.cell(3, 1) }
+    assert find_rows(other, .Some("May!A1:C4"), source, "May.xlsx")? == .Range { sheet: "May", area }
+    let june = try { "${find_rows(other, .Some("June!A1:C5"), source, "May.xlsx")?}" } catch { Error { message } => message }
+    assert june.contains("nothing at \"June!A1:C5\"")
+}
+
+test "only a file with the right columns is taken" {
+    let book = ExcelFile.new().read()?
+    let own = book.sheets[1].pivots[0]
+    let message = try {
+        check_fields(own, book.pivot_caches[0], "may.csv") { name => name != "Sales" }?
+        ""
+    } catch { Error { message } => message }
+    assert message == "may.csv has no column \"Sales\", which the pivot table \"PivotTable1\" uses. Choose the file with its data."
+    check_fields(own, book.pivot_caches[0], "may.csv") { _name => true }?
+}
+
+test "days of a workbook that counts from 1904 stay the same days" {
+    let book = book_of("[[\"Region\", \"Sales\", \"Day\"], [\"East\", 40000, 40000]]")?
+    book.date1904 = true
+    let place = SourceArea { sheet: 0, area: book.sheets[0].used_area() ?? sheet_model.Area.cell(0, 0) }
+    align_dates(mut book, place, false)
+    // Only what is shown as a day is one.
+    let rows = book.sheets[0].rows
+    assert rows.value_at(1, 2) == .Number(41_462.0) && rows.value_at(1, 1) == .Number(40_000.0)
+    assert !book.date1904
+}
+
+test "several ranges are put together" {
+    let file = ExcelFile.with_source("<cacheSource type=\"consolidation\"><consolidation autoPage=\"0\"><pages count=\"1\"><page count=\"2\"><pageItem name=\"N\"/><pageItem name=\"S\"/></page></pages><rangeSets count=\"2\"><rangeSet i1=\"0\" ref=\"A1:C3\" sheet=\"North\"/><rangeSet i1=\"1\" ref=\"B2:D3\" sheet=\"Deep south\"/></rangeSets></consolidation></cacheSource>")
+    let known = file.read()?.pivot_caches[0].clone()
+    assert data_words(known.source) == "North!A1:C3, 'Deep south'!B2:D3"
+    known.fields.clear()
+    let book = sheet_model.Workbook.new(.Xlsx)
+    let north = book_of("[[\"\", \"Jan\", \"Feb\"], [\"Tea\", 1, 2], [\"Rice\", 3, 4]]")?
+    let south = book_of("[[\"\"], [\"\", \"\", \"Jan\", \"Mar\"], [\"\", \"Tea\", 100, 20]]")?
+    book.sheets.push(north.sheets[0].clone())
+    book.sheets.push(south.sheets[0].clone())
+    book.sheets[0].name = "North"
+    book.sheets[1].name = "Deep south"
+    let fresh = from_source(known, book) { _field => false }?
+    let cache = fresh.cache.clone()
+    let pivot = new_test_pivot(cache, false)
+    let wish = "{\"rows\": [\"Row\"], \"columns\": [\"Column\"], \"values\": [\"Value\"], \"filters\": [\"Page1\"]}"
+    apply(mut pivot, mut cache, Wish.from_json(std.json.Value.parse(wish)?)?)?
+    let s = Sample { book }
+    s.table.layout = lay_out(mut pivot, cache, fresh.data, TEST_MOMENT)?
+    assert std.text.join(s.rows(), " ").contains("Rice|3|4||7 Tea|101|2|20|123 Grand Total|104|6|20|130")
+}
+
+test "every built-in style has a look" {
+    for family in ["Light", "Medium", "Dark"] {
+        for number in 1..=28 { assert PivotParts.named("PivotStyle$family$number", sheet_model.Theme.usual()).is_some() }
+    }
+    for bad in ["PivotStyleLight0", "PivotStyleLight29", "PivotStyleé1", "Light16", ""] { assert !is_known_style(bad) }
+}
+
+test "every filter is read as it was written" {
+    let kinds: Vec<sheet_model.PivotFilterKind> = [.Top { count: 10.0, top: true }, .TopPercent { percent: 12.5, top: false }, .TopSum { sum: 1e6, top: true }]
+    for name in ["today", "last_week", "next_quarter", "this_year", "year_to_date", "quarter_3", "february"] {
+        kinds.push(.Period(sheet_model.Period.from_op(name) ?? sheet_model.Period.Today))
+    }
+    for names in COMPARES {
+        let compare = names.compare
+        kinds.push(.Name { compare, first: "a*b?~", second: if is_range(compare) { "z" } else { "" } })
+        if names.date.is_empty() { continue }
+        let second = if is_range(compare) { 7.5 } else { 2.0 }
+        kinds.push(.Value { compare, first: 2.0, second })
+        for whole_days in [false, true] { kinds.push(.Date { compare, first: 2.0, second, whole_days }) }
+    }
+    for kind in kinds {
+        let filter = sheet_model.PivotFilter { field: 1, measure: if kind.needs_value() { 1 } else { 0 }, kind: kind.clone() }
+        let m = Markup.new("")
+        push_filter(mut m, filter, 1, 45_000.0, false)
+        let x = office_files.Xml.parse("<a xmlns=\"$MAIN\">${m.finish()}</a>", .Sheet)?
+        let e = x.first_element(x.root()) ?? fail error("nothing was written")
+        assert read_filter(x, e, 2, 2) == .Some(filter)
+    }
+}

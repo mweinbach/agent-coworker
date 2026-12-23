@@ -1,0 +1,98 @@
+/// Small helpers to read elements, and to write new ones.
+namespace sheet_pivots
+
+/// The elements with a name in one that may be missing.
+fn all_in(x: office_files.Xml, parent: Option<office_files.NodeId>, tag: str) -> Vec<office_files.NodeId> {
+    match parent { .Some(id) => x.all(id, tag), .None => [] }
+}
+
+/// A true or false attribute. `usual` counts when it is missing, and anything that isn't true is false.
+fn flag_or(x: office_files.Xml, id: office_files.NodeId, name: str, usual: bool) -> bool {
+    match x.attr(id, name) { .Some(text) => office_files.flag_of(text) ?? false, .None => usual }
+}
+
+/// A whole number that fits a field of the model. Larger ones become the largest.
+fn count_or(x: office_files.Xml, id: office_files.NodeId, name: str, usual: u32) -> u32 {
+    match x.whole(id, name) { .Some(n) => std.num.min(n, std.u32.MAX.to_u64()).to_u32(), .None => usual }
+}
+
+/// A number below `limit`.
+fn place_in_list(x: office_files.Xml, id: office_files.NodeId, name: str, limit: u64) -> Option<u32> {
+    let n = x.whole(id, name)?
+    if n < limit { .Some(n.to_u32()) } else { .None }
+}
+
+fn own_text(x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<str> {
+    .Some(sheet_parts.unescape_text(x.attr(id, name)?))
+}
+
+/// The settings that newer versions keep in an extension with this element inside.
+fn extension(x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<office_files.NodeId> {
+    for ext in x.all(x.child(id, "extLst")?, "ext") {
+        let own = x.child(ext, name)
+        if own.is_some() { return own }
+    }
+    .None
+}
+
+/// New XML as text. Its elements get the prefix that the file uses for the main namespace.
+struct Markup {
+    out: std.bytes.Bytes
+    prefix: str
+    /// The names of the elements that aren't closed.
+    open: Vec<str> = []
+    /// Whether the last tag can still get attributes.
+    in_tag: bool = false
+}
+
+fn Markup.new(prefix: str) -> Markup { Markup { out: std.bytes.Bytes.new(), prefix: prefix.clone() } }
+
+fn Markup.end_tag(mut m: Markup) {
+    if m.in_tag { m.out.push_byte('>') }
+    m.in_tag = false
+}
+
+/// Starts an element by its whole name.
+fn Markup.start_full(mut m: Markup, name: str) {
+    m.end_tag()
+    m.out.push_byte('<')
+    m.out.push_str(name)
+    m.open.push(name.clone())
+    m.in_tag = true
+}
+
+fn Markup.start(mut m: Markup, name: str) {
+    if m.prefix.is_empty() { m.start_full(name) } else { m.start_full("${m.prefix}$name") }
+}
+
+fn Markup.end(mut m: Markup) {
+    let name = m.open.pop() catch { NotFound { .. } => return }
+    if m.in_tag { m.out.push_str("/>") } else {
+        m.out.push_str("</")
+        m.out.push_str(name)
+        m.out.push_byte('>')
+    }
+    m.in_tag = false
+}
+
+fn Markup.attr(mut m: Markup, name: str, value: str) {
+    m.out.push_byte(' ')
+    m.out.push_str(name)
+    m.out.push_str("=\"")
+    office_files.push_escaped(mut m.out, value, .Sheet, true)
+    m.out.push_byte('"')
+}
+
+fn Markup.count(mut m: Markup, name: str, value: u64) {
+    m.out.push_byte(' ')
+    m.out.push_str(name)
+    m.out.push_str("=\"")
+    m.out.push_u64(value)
+    m.out.push_byte('"')
+}
+
+fn Markup.number(mut m: Markup, name: str, value: f64) { m.attr(name, sheet_parts.format_number(value)) }
+
+fn Markup.flag(mut m: Markup, name: str, value: bool) { m.count(name, if value { 1 } else { 0 }) }
+
+fn Markup.finish(move m: Markup) -> str { m.out.into_str_lossy() }

@@ -1,0 +1,297 @@
+/// Calculated items: items of a field that a formula works out from other items of the same field.
+///
+/// They are worked out for every combination of the other fields in the table, and then count in the totals like a record of
+/// their own, as in Excel.
+namespace sheet_pivots
+
+/// Calculated items of one cache.
+const MAX_CALCULATED: u64 = 1_000
+const MAX_ITEM_FORMULA: u64 = 8_192
+
+/// Reads the list in a cache definition. None when one of them is only for a part of the table.
+fn read_calculated_items(x: office_files.Xml, cache: sheet_model.PivotCache) -> Option<Vec<sheet_model.CalculatedItem>> {
+    let out: Vec<sheet_model.CalculatedItem> = []
+    for e in all_in(x, x.child(x.root(), "calculatedItems"), "calculatedItem") {
+        if out.len() == MAX_CALCULATED { break }
+        let references = x.all(x.path(e, ["pivotArea", "references"])?, "reference")
+        if references.len() != 1 { return .None }
+        let items = x.all(references[0], "x")
+        if items.len() != 1 { return .None }
+        let field = place_in_list(x, references[0], if x.whole(references[0], "field").is_some() { "field" } else { "" }, cache.fields.len()) ?? place_in_list(x, e, "field", cache.fields.len())?
+        let own = cache.fields[field.to_u64()]
+        let item = count_or(x, items[0], "v", 0)
+        if !own.is_stored || own.group.is_some() || item.to_u64() >= own.items.len() { return .None }
+        out.push(sheet_model.CalculatedItem { field, item, formula: x.attr(e, "formula")? })
+    }
+    .Some(out)
+}
+
+fn push_calculated_items(mut m: Markup, cache: sheet_model.PivotCache) {
+    if cache.calculated.is_empty() { return }
+    m.start("calculatedItems")
+    m.count("count", cache.calculated.len())
+    for own in cache.calculated {
+        m.start("calculatedItem")
+        m.attr("formula", own.formula)
+        m.start("pivotArea")
+        m.count("cacheIndex", 1)
+        m.count("outline", 0)
+        m.count("fieldPosition", 0)
+        m.start("references")
+        m.count("count", 1)
+        m.start("reference")
+        m.count("field", own.field.to_u64())
+        m.count("count", 1)
+        m.start("x")
+        m.count("v", own.item.to_u64())
+        for _ in 0..5 { m.end() }
+    }
+    m.end()
+}
+
+/// Whether an item is worked out from others.
+pub fn is_calculated(cache: sheet_model.PivotCache, field: u32, item: u32) -> bool {
+    for own in cache.calculated { if own.field == field && own.item == item { return true } }
+    false
+}
+
+/// Why calculated items do not go together with the layout. Excel has the same limits.
+fn why_not(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache) -> Option<str> {
+    let is_used: Vec<bool> = Vec.filled(cache.fields.len(), false)
+    let is_any = false
+    for own in cache.calculated {
+        if own.field.to_u64() >= is_used.len() || is_used[own.field.to_u64()] { continue }
+        is_used[own.field.to_u64()] = true
+        is_any = is_any || pivot.is_on_axis(own.field)
+    }
+    if !is_any { return .None }
+    for page in pivot.pages {
+        if is_used[page.field.to_u64()] { return .Some("\"${pivot.field_name(cache, page.field)}\" has calculated items, so it can only be in the rows or columns.") }
+    }
+    let is_value: Vec<bool> = Vec.filled(cache.fields.len(), false)
+    for data in pivot.data {
+        if data.function == .Average || is_spread(data.function) {
+            return .Some("Averages, standard deviations, and variances cannot be shown next to calculated items. Choose another function, or remove the calculated items.")
+        }
+        if is_value[data.field.to_u64()] {
+            return .Some("\"${pivot.field_name(cache, data.field)}\" can only be among the values once, because the pivot table has calculated items.")
+        }
+        is_value[data.field.to_u64()] = true
+    }
+    .None
+}
+
+/// Finds the items of a field by the names that formulas give them.
+struct ItemNames { field: str, items: std.BTreeMap<str, u32> }
+
+fn low_name(text: str) -> str { std.text.lower(sheet_model.trim(text)) }
+
+fn ItemNames.new(cache: sheet_model.PivotCache, field: u32, date1904: bool) -> ItemNames {
+    let own = cache.fields[field.to_u64()]
+    let formats = sheet_model.LabelFormats.new(own.format)
+    let names = ItemNames { field: low_name(own.name), items: std.BTreeMap.new() }
+    for i in 0..own.items.len() {
+        let name = low_name(own.items[i].text(formats, date1904))
+        if !names.items.contains(name) { names.items.insert(move name, i.to_u32()) }
+    }
+    names
+}
+
+/// The item that a name in a formula means: the name alone, or after the field as in Region[East].
+fn ItemNames.find(n: ItemNames, name: str) -> Option<u32> {
+    if name.ends_with("]") {
+        let open = std.bytes.find_byte(name, 0, name.len(), '[')
+        if open < name.len() {
+            if low_name(name[0..open]) != n.field { return .None }
+            let inner = sheet_model.trim(name[open + 1..name.len() - 1])
+            let from: u64 = 0
+            let to = inner.len()
+            while from < to && inner.byte(from) == '\'' { from += 1 }
+            while to > from && inner.byte(to - 1) == '\'' { to -= 1 }
+            return n.items.get_cloned(low_name(inner[from..to]))
+        }
+    }
+    n.items.get_cloned(low_name(name))
+}
+
+/// Adds, changes, and removes calculated items of a field.
+fn change_calculated_items(mut pivot: sheet_model.Pivot, mut cache: sheet_model.PivotCache, field: u32, wishes: [NamedFormula]) fails { Error } {
+    let title = pivot.field_name(cache, field)
+    let at = field.to_u64()
+    let is_grouped = !cache.fields[at].is_stored || cache.fields[at].group.is_some()
+    for own in cache.fields { if own.group is .Some(group) { is_grouped = is_grouped || group.base == field } }
+    if is_grouped { fail error("\"$title\" is grouped or calculated, so it cannot have calculated items.") }
+    let names = ItemNames.new(cache, field, pivot.date1904)
+    for wish in wishes {
+        let name = sheet_model.trim(wish.name).to_owned()
+        let known = names.find(name)
+        let is_there = match known { .Some(item) => is_calculated(cache, field, item), .None => false }
+        let .Some(given) = wish.formula else {
+            if !is_there { fail error("\"$title\" has no calculated item \"$name\".") }
+            // The item stays in the list like one that the data no longer has, so that the others keep their numbers.
+            let item = known ?? 0
+            cache.calculated.retain { own => own.field != field || own.item != item }
+            continue
+        }
+        let is_gone = false
+        if known is .Some(item) { for own in pivot.fields[at].items { is_gone = is_gone || (own.item == item && own.gone) } }
+        if name.is_empty() || (known.is_some() && !is_there && !is_gone) {
+            fail error("\"$title\" already has an item \"$name\", or the name is empty.")
+        }
+        let formula = formula_text(given)
+        if formula.is_empty() || formula.len() > MAX_ITEM_FORMULA { fail error("The calculated item \"$name\" needs a formula.") }
+        for piece in split_names(formula) ?? [] {
+            if !piece.is_name { continue }
+            let used = names.find(piece.text)
+            if used.is_none() || used == known {
+                fail error("A calculated item can only use the other items of \"$title\", and \"${piece.text}\" is none of them. They are ${item_list(cache, field, pivot.date1904)}. Put names with spaces between single quotes.")
+            }
+        }
+        if is_there {
+            for own in mut cache.calculated { if own.field == field && known == Option.Some(own.item) { own.formula = formula.clone() } }
+            continue
+        }
+        if cache.calculated.len() >= MAX_CALCULATED { fail error("There are too many calculated items already.") }
+        let item = match known {
+            .Some(old) => old
+            .None => {
+                cache.fields[at].items.push(.Text(name.clone()))
+                let made = cache.fields[at].items.len().to_u32() - 1
+                names.items.insert(low_name(name), made)
+                made
+            }
+        }
+        cache.fields[at].lists_items = true
+        cache.calculated.push(sheet_model.CalculatedItem { field, item, formula })
+    }
+}
+
+/// A formula without the equals signs in front.
+fn formula_text(given: str) -> str {
+    let trimmed = sheet_model.trim(given)
+    let at: u64 = 0
+    while at < trimmed.len() && trimmed.byte(at) == '=' { at += 1 }
+    sheet_model.trim(trimmed[at..trimmed.len()]).to_owned()
+}
+
+/// The first items of a field for a message.
+fn item_list(cache: sheet_model.PivotCache, field: u32, date1904: bool) -> str {
+    let own = cache.fields[field.to_u64()]
+    let formats = sheet_model.LabelFormats.new(own.format)
+    let names: Vec<str> = []
+    for i in 0..std.num.min(own.items.len(), 40) { names.push(own.items[i].text(formats, date1904)) }
+    quoted_list(names)
+}
+
+/// Works out the calculated items for every group and adds them to the totals.
+fn add_calculated_items(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, mut sums: Sums, moment: sheet_formulas.Moment) fails { Error } {
+    let functions: Vec<sheet_model.PivotFunction> = []
+    for field in sums.measures { functions.push(function_of(pivot, field)) }
+    let names: Vec<(u32, ItemNames)> = []
+    // Values that formulas read or give.
+    let work: u64 = 0
+    for own in cache.calculated {
+        let side: Side = if sums.rows.level_of(own.field).is_some() { .Rows } else { .Columns }
+        let level = sums.tree(side).level_of(own.field) ?? continue
+        let own_place = place_of_item(pivot, own.field, own.item) ?? continue
+        let which: u64 = 0
+        while which < names.len() && names[which].0 != own.field { which += 1 }
+        if which == names.len() { names.push((own.field, ItemNames.new(cache, own.field, pivot.date1904))) }
+        let Written { formula, used } = write_item_formula(pivot, own, names[which].1) ?? {
+            let label = Labels.new(pivot, cache, own.field).text(pivot, cache, own_place)
+            fail error("The calculated item \"$label\" of \"${pivot.field_name(cache, own.field)}\" cannot be worked out here.")
+        }
+        let others = sums.tree(side.other()).leaves()
+        // Every place in the other levels where one of the items has data.
+        let places = Tree.new(sums.tree(side).fields)
+        for leaf in sums.tree(side).leaves() {
+            let path = sums.tree(side).path(leaf)
+            if !used.is_empty() && !used.contains(path[level]) { continue }
+            path[level] = own_place
+            let at: u32 = 0
+            for item in path { at = places.child(at, item) }
+        }
+        let paths = places.leaves()
+        let count = paths.len() * others.len() * std.num.max(functions.len(), 1)
+        if count > MAX_TOTALS { fail error(TOO_MANY_VALUES) }
+        work += count * (used.len() + 1)
+        if work > FORMULA_WORK { fail error(TOO_MANY_VALUES) }
+        // The formula engine reads cells, so the values of each place become a row.
+        let desk = Desk.new()
+        let jobs: Vec<Job> = []
+        for leaf in paths {
+            let path = places.path(leaf)
+            let nodes: Vec<Option<u32>> = []
+            for item in used {
+                path[level] = item
+                nodes.push(find_path(sums.tree(side), path))
+            }
+            for other in others {
+                let starts: Vec<Option<u64>> = []
+                let has_data = used.is_empty()
+                for node in nodes {
+                    let start: Option<u64> = match node { .Some(at) => sums.on(side, at, other), .None => .None }
+                    has_data = has_data || start.is_some()
+                    starts.push(start)
+                }
+                if !has_data { continue }
+                jobs.push(Job { leaf, other })
+                for m in 0..functions.len() {
+                    let row = desk.add_row()
+                    for col in 0..starts.len() { if starts[col] is .Some(start) { desk.put(row, col, sums.totals[start + m].value(functions[m])) } }
+                }
+            }
+        }
+        let calculator = sheet_formulas.Calculator.new(FORMULA_WORK, moment)
+        let results: Vec<Totals> = []
+        for row in 0..desk.count {
+            // Beside the values, so that no formula reads its own cell.
+            results.push(Totals.one(desk.answer(mut calculator, row, used.len(), formula), functions[row % functions.len()]))
+        }
+        for i in 0..jobs.len() {
+            let at: u32 = 0
+            for item in places.path(jobs[i].leaf) { at = if side == .Rows { sums.rows.child(at, item) } else { sums.columns.child(at, item) } }
+            let row = if side == .Rows { at } else { jobs[i].other }
+            let column = if side == .Rows { jobs[i].other } else { at }
+            sums.add_around(row, column, 0, results.view_of()[i * functions.len()..(i + 1) * functions.len()])?
+        }
+    }
+}
+
+/// A place that a calculated item is worked out for.
+@derive(Copy)
+struct Job { leaf: u32, other: u32 }
+
+/// A formula with cells for the items it uses, and their places in the list of the field.
+struct Written { formula: str, used: Vec<u32> }
+
+fn write_item_formula(pivot: sheet_model.Pivot, own: sheet_model.CalculatedItem, names: ItemNames) -> Option<Written> {
+    if own.formula.len() > MAX_FIELD_FORMULA { return .None }
+    let columns: Map<u32, u32> = Map.new()
+    let out = Written { formula: "", used: [] }
+    for piece in split_names(own.formula)? {
+        if !piece.is_name {
+            out.formula.push(piece.text)
+            continue
+        }
+        let item = names.find(piece.text)?
+        if columns.lookup(item).is_none() {
+            columns.insert(item, out.used.len().to_u32())
+            out.used.push(place_of_item(pivot, own.field, item)?)
+        }
+        out.formula.push(sheet_model.cell_name(0, columns.lookup(item)?))
+    }
+    if out.formula.len() > MAX_FIELD_FORMULA { .None } else { .Some(out) }
+}
+
+fn find_path(tree: Tree, path: Vec<u32>) -> Option<u32> {
+    let at: u32 = 0
+    for item in path { at = tree.find(at, item)? }
+    .Some(at)
+}
+
+/// How the values of a field are put together. Only one value of the table reads each field.
+fn function_of(pivot: sheet_model.Pivot, field: u32) -> sheet_model.PivotFunction {
+    for data in pivot.data { if data.field == field { return data.function } }
+    .Sum
+}

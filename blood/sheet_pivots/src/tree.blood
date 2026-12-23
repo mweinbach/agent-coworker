@@ -1,0 +1,623 @@
+/// Adds up the records for every group of rows and columns.
+namespace sheet_pivots
+
+/// Groups of rows times groups of columns times values. Each takes 80 bytes.
+const MAX_TOTALS: u64 = 3_000_000
+const TOO_MANY_VALUES: str = "The pivot table would be too large. Use fields with fewer different values."
+/// Rows or columns inside of each other.
+const MAX_LEVELS: u64 = 256
+/// How often a record may be looked at for filters and choices.
+const MAX_LOOKS: u64 = 256_000_000
+/// Numbers of groups that are kept for the innermost ones.
+const MAX_AROUND: u64 = 16_000_000
+
+/// One item under the items of the fields before it. The first node is the total of everything.
+struct Node {
+    parent: u32 = 0
+    /// How many fields it has, counting its own.
+    depth: u32 = 0
+    /// The place of the item in the list of its field.
+    item: u32 = 0
+    /// In the order they are shown.
+    children: Vec<u32> = []
+}
+
+struct Tree {
+    /// The fields of the levels, from the outside in.
+    fields: Vec<u32>
+    /// Those above come before those below.
+    nodes: Vec<Node>
+    /// The parent and the item of each node but the first.
+    known: Pairs
+}
+
+fn Tree.new(fields: [u32]) -> Tree { Tree { fields: fields.to_vec(), nodes: [Node {}], known: Pairs.new() } }
+
+/// The node of an item under another one, which is added when it is new.
+@inline
+fn Tree.child(mut t: Tree, parent: u32, item: u32) -> u32 {
+    let node = t.known.number(parent, item) + 1
+    if node.to_u64() == t.nodes.len() {
+        let depth = t.nodes[parent.to_u64()].depth + 1
+        t.nodes.push(Node { parent, depth, item })
+        t.nodes[parent.to_u64()].children.push(node)
+    }
+    node
+}
+
+fn Tree.find(t: Tree, parent: u32, item: u32) -> Option<u32> { .Some(t.known.find(parent, item)? + 1) }
+
+fn Tree.parent(t: Tree, node: u32) -> u32 { t.nodes[node.to_u64()].parent }
+
+fn Tree.item(t: Tree, node: u32) -> u32 { t.nodes[node.to_u64()].item }
+
+fn Tree.is_leaf(t: Tree, node: u32) -> bool { t.nodes[node.to_u64()].depth.to_u64() == t.fields.len() }
+
+/// The nodes of the innermost level.
+fn Tree.leaves(t: Tree) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..t.nodes.len() { if t.is_leaf(i.to_u32()) { out.push(i.to_u32()) } }
+    out
+}
+
+/// The node and those above it, down from the total of everything.
+fn Tree.line(t: Tree, node: u32) -> Vec<u32> {
+    let depth = t.nodes[node.to_u64()].depth.to_u64()
+    let line: Vec<u32> = Vec.filled(depth + 1, 0)
+    let at = node
+    for i in 0..=depth {
+        line[depth - i] = at
+        at = t.parent(at)
+    }
+    line
+}
+
+/// The places of the items of a node, from the outside in.
+fn Tree.path(t: Tree, node: u32) -> Vec<u32> {
+    let line = t.line(node)
+    let out: Vec<u32> = Vec.with_capacity(line.len())
+    for i in 1..line.len() { out.push(t.item(line[i])) }
+    out
+}
+
+fn Tree.level_of(t: Tree, field: u32) -> Option<u64> {
+    for i in 0..t.fields.len() { if t.fields[i] == field { return .Some(i) } }
+    .None
+}
+
+/// The totals of all groups.
+struct Sums {
+    rows: Tree
+    columns: Tree
+    /// The fields that are added up.
+    measures: Vec<u32>
+    /// The groups: a node of the rows and one of the columns.
+    places: Pairs = Pairs.new()
+    /// For each group one for each measure.
+    totals: Vec<Totals> = []
+}
+
+/// Where the totals of a group start. None when no record belongs to it.
+@inline
+fn Sums.at(s: Sums, row: u32, column: u32) -> Option<u64> { .Some(s.places.find(row, column)?.to_u64() * s.measures.len()) }
+
+/// The number of a group, which is made when it is new.
+@inline
+fn Sums.group(mut s: Sums, row: u32, column: u32) -> u32 fails { Error } {
+    let place = s.places.number(row, column)
+    let width = s.measures.len()
+    if place.to_u64() * width == s.totals.len() && (width > 0 || place.to_u64() + 1 == s.places.len()) {
+        if (s.places.len() + 1) * std.num.max(width, 1) > MAX_TOTALS { fail error(TOO_MANY_VALUES) }
+        for _ in 0..width { s.totals.push(Totals {}) }
+    }
+    place
+}
+
+/// The place of a field among those that are added up.
+fn Sums.measure_of(s: Sums, field: u32) -> Option<u64> {
+    for i in 0..s.measures.len() { if s.measures[i] == field { return .Some(i) } }
+    .None
+}
+
+/// Adds totals to a group and to all around it. The first belongs to the measure `from`.
+fn Sums.add_around(mut s: Sums, row: u32, column: u32, from: u64, totals: [Totals]) fails { Error } {
+    let columns = s.columns.line(column)
+    for r in s.rows.line(row) {
+        for c in columns {
+            let start = s.group(r, c)?.to_u64() * s.measures.len() + from
+            for i in 0..totals.len() { s.totals[start + i].merge(totals[i]) }
+        }
+    }
+}
+
+/// The nodes of the innermost level that are shown: those without hidden items above, and nothing that filters left out.
+fn shown_leaves(pivot: sheet_model.Pivot, tree: Tree, gone: Vec<bool>) -> Vec<bool> {
+    // A node is shown when the one above it is.
+    let shown: Vec<bool> = Vec.filled(tree.nodes.len(), true)
+    for i in 1..tree.nodes.len() {
+        let node = tree.nodes[i]
+        let items = pivot.fields[tree.fields[node.depth.to_u64() - 1].to_u64()].items.view_of()
+        let is_hidden = node.item.to_u64() < items.len() && items[node.item.to_u64()].hidden
+        shown[i] = shown[node.parent.to_u64()] && !is_hidden && !gone[i]
+    }
+    shown
+}
+
+/// The nodes of another tree for those that are shown in this one, which are made when a group needs them.
+fn move_node(tree: Tree, mut to: Tree, mut moved: Vec<u32>, node: u32) -> u32 {
+    if node == 0 { return 0 }
+    if moved[node.to_u64()] != 0 { return moved[node.to_u64()] }
+    let at: u32 = 0
+    for item in tree.path(node) { at = to.child(at, item) }
+    moved[node.to_u64()] = at
+    at
+}
+
+/// The same without hidden items and what filters left out.
+fn Sums.without(s: Sums, pivot: sheet_model.Pivot, gone_rows: Vec<bool>, gone_columns: Vec<bool>) -> Sums fails { Error } {
+    let rows = shown_leaves(pivot, s.rows, gone_rows)
+    let columns = shown_leaves(pivot, s.columns, gone_columns)
+    let new = Sums { rows: Tree.new(s.rows.fields), columns: Tree.new(s.columns.fields), measures: s.measures.clone() }
+    let moved_rows: Vec<u32> = Vec.filled(s.rows.nodes.len(), 0)
+    let moved_columns: Vec<u32> = Vec.filled(s.columns.nodes.len(), 0)
+    let width = s.measures.len()
+    for place in 0..s.places.len() {
+        let row = s.places.first(place)
+        let column = s.places.second(place)
+        if !s.rows.is_leaf(row) || !s.columns.is_leaf(column) || !rows[row.to_u64()] || !columns[column.to_u64()] { continue }
+        let c = move_node(s.columns, mut new.columns, mut moved_columns, column)
+        let r = move_node(s.rows, mut new.rows, mut moved_rows, row)
+        new.add_around(r, c, 0, s.totals.view_of()[place * width..(place + 1) * width])?
+    }
+    new
+}
+
+/// A field as the records see it.
+struct Lens {
+    /// The field that has the values. None when the records have none for it.
+    base: Option<u32>
+    /// The place in the list of the pivot field for each item of the base.
+    places: Vec<u32> = []
+}
+
+fn Lens.new(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, data: Data, field: u32) -> Lens {
+    if !has_column(cache, data, field) { return Lens { base: .None } }
+    let shown = shown_numbers(cache, field, pivot.date1904)
+    let by_item: Vec<u32> = Vec.filled(cache.fields[field.to_u64()].shown_items().len(), 0)
+    let items = pivot.fields[field.to_u64()].items.view_of()
+    for place in 0..items.len() { if items[place].item.to_u64() < by_item.len() { by_item[items[place].item.to_u64()] = place.to_u32() } }
+    let .Some(numbers) = shown.numbers else { return Lens { base: .Some(shown.base), places: by_item } }
+    let places: Vec<u32> = Vec.with_capacity(numbers.len())
+    for n in numbers { places.push(if n.to_u64() < by_item.len() { by_item[n.to_u64()] } else { 0 }) }
+    Lens { base: .Some(shown.base), places }
+}
+
+/// Whether the records have a value for a field, or for the one that it groups.
+fn has_column(cache: sheet_model.PivotCache, data: Data, field: u32) -> bool {
+    let base = match cache.fields[field.to_u64()].group { .Some(group) => group.base.to_u64(), .None => field.to_u64() }
+    base < cache.fields.len() && base < data.columns.len() && data.columns[base].len() == data.records
+}
+
+fn Lens.place(l: Lens, data: Data, record: u64) -> u32 {
+    match l.base { .Some(base) => l.places[data.columns[base.to_u64()][record].to_u64()], .None => 0 }
+}
+
+fn fields_of(axis: [sheet_model.PivotAxis]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for level in axis { if level is .Field(field) { out.push(field) } }
+    out
+}
+
+/// What each value of a measure adds. Nothing at all when the records have no values for the field.
+struct Addend { base: u64 = 0, parts: Vec<Part> = [] }
+
+fn Addend.new(cache: sheet_model.PivotCache, data: Data, field: u32, date1904: bool) -> Addend {
+    if !has_column(cache, data, field) { return Addend {} }
+    let own = cache.fields[field.to_u64()]
+    let parts: Vec<Part> = []
+    if own.is_stored {
+        for item in own.items { parts.push(Part.of(item)) }
+        return Addend { base: field.to_u64(), parts }
+    }
+    let shown = shown_numbers(cache, field, date1904)
+    let items = own.shown_items()
+    if shown.numbers is .Some(numbers) {
+        for n in numbers { parts.push(if n.to_u64() < items.len() { Part.of(items[n.to_u64()]) } else { .Nothing }) }
+    }
+    Addend { base: shown.base.to_u64(), parts }
+}
+
+/// Everything that is the same each time the records are added up.
+struct Summing { rows: Vec<Lens>, columns: Vec<Lens>, addends: Vec<Addend>, has_spread: bool }
+
+/// The innermost row and column of each record.
+struct Leaves { rows: Vec<u32>, columns: Vec<u32> }
+
+fn needs_spread(pivot: sheet_model.Pivot) -> bool {
+    for data in pivot.data { if is_spread(data.function) { return true } }
+    for field in pivot.fields { for function in field.subtotals { if is_spread(function) { return true } } }
+    false
+}
+
+/// Finds the node of every visible record, level by level.
+fn place_records(mut tree: Tree, lenses: Vec<Lens>, data: Data, visible: Vec<bool>) -> Vec<u32> fails { Error } {
+    let nodes: Vec<u32> = Vec.filled(data.records, 0)
+    for lens in lenses {
+        if lens.base is .Some(base) {
+            let column = data.columns[base.to_u64()].view_of()
+            for r in 0..nodes.len() { if visible[r] { nodes[r] = tree.child(nodes[r], lens.places[column[r].to_u64()]) } }
+        } else {
+            for r in 0..nodes.len() { if visible[r] { nodes[r] = tree.child(nodes[r], 0) } }
+        }
+        if tree.nodes.len() > MAX_TOTALS { fail error(TOO_MANY_VALUES) }
+    }
+    nodes
+}
+
+fn push_groups(mut sums: Sums, row: u32, column: u32, mut out: Vec<u32>) fails { Error } {
+    let columns = sums.columns.line(column)
+    for r in sums.rows.line(row) { for c in columns { out.push(sums.group(r, c)?) } }
+}
+
+/// Adds up the visible records. The values are added in the order of the records, as rounding depends on it.
+fn Summing.run(s: Summing, mut sums: Sums, data: Data, visible: Vec<bool>) -> Leaves fails { Error } {
+    let leaves = Leaves { rows: place_records(mut sums.rows, s.rows, data, visible)?, columns: place_records(mut sums.columns, s.columns, data, visible)? }
+    // The groups around each innermost one.
+    let stride = (s.rows.len() + 1) * (s.columns.len() + 1)
+    let innermost = Pairs.new()
+    let around: Vec<u32> = []
+    let own: Vec<u32> = []
+    let width = s.addends.len()
+    for r in 0..data.records {
+        if !visible[r] { continue }
+        let from = innermost.number(leaves.rows[r], leaves.columns[r]).to_u64() * stride
+        let is_kept = from + stride <= MAX_AROUND
+        if is_kept {
+            if from == around.len() { push_groups(mut sums, leaves.rows[r], leaves.columns[r], mut around)? }
+        } else {
+            own.clear()
+            push_groups(mut sums, leaves.rows[r], leaves.columns[r], mut own)?
+        }
+        for m in 0..width {
+            let addend = s.addends[m]
+            if addend.parts.is_empty() { continue }
+            let part = addend.parts[data.columns[addend.base][r].to_u64()]
+            if part is .Nothing { continue }
+            for i in 0..stride {
+                let at = (if is_kept { around[from + i] } else { own[i] }).to_u64() * width + m
+                if s.has_spread { sums.totals[at].add(part) } else { sums.totals[at].add_quick(part) }
+            }
+        }
+    }
+    leaves
+}
+
+fn check_looks(count: u64, records: u64) fails { Error } { if count * std.num.max(records, 1) > MAX_LOOKS { fail error(TOO_MANY_VALUES) } }
+
+/// Adds up all records that the filters let through.
+fn add_up(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, data: Data, measures: Vec<u32>, moment: sheet_formulas.Moment) -> Sums fails { Error } {
+    if pivot.rows.len() > MAX_LEVELS || pivot.columns.len() > MAX_LEVELS { fail error(TOO_MANY_VALUES) }
+    let row_fields = fields_of(pivot.rows)
+    let column_fields = fields_of(pivot.columns)
+    let summing = Summing { rows: [], columns: [], addends: [], has_spread: needs_spread(pivot) }
+    for field in row_fields { summing.rows.push(Lens.new(pivot, cache, data, field)) }
+    for field in column_fields { summing.columns.push(Lens.new(pivot, cache, data, field)) }
+    for field in measures { summing.addends.push(Addend.new(cache, data, field, pivot.date1904)) }
+    // Calculated items also work with items that are hidden, which are left out later.
+    let has_formulas = false
+    let ignored: Vec<u32> = []
+    for own in cache.calculated {
+        if !row_fields.contains(own.field) && !column_fields.contains(own.field) { continue }
+        has_formulas = true
+        if !ignored.contains(own.field) { ignored.push(own.field) }
+    }
+    let visible = chosen_records(pivot, cache, data, ignored, moment.now)?
+    let sums = Sums { rows: Tree.new(row_fields), columns: Tree.new(column_fields), measures: measures.clone() }
+    let leaves = summing.run(mut sums, data, visible)?
+    if has_formulas {
+        add_calculated_items(pivot, cache, mut sums, moment)?
+        return filter_sums(pivot, cache, sums)?
+    }
+    let count: u64 = 0
+    for filter in pivot.filters {
+        if filter.kind.is_by_date() { continue }
+        let is_row = row_fields.contains(filter.field)
+        if !is_row && !column_fields.contains(filter.field) { continue }
+        count += 1
+        check_looks(count, data.records)?
+        let axis: Side = if is_row { .Rows } else { .Columns }
+        let out = left_out(pivot, cache, sums, axis, filter)
+        let tree = sums.tree(axis)
+        // What is under a node that is left out is left out as well.
+        for i in 1..out.len() { out[i] = out[i] || out[tree.parent(i.to_u32()).to_u64()] }
+        for r in 0..data.records { if visible[r] { visible[r] = !out[(if is_row { leaves.rows[r] } else { leaves.columns[r] }).to_u64()] } }
+        sums = Sums { rows: Tree.new(row_fields), columns: Tree.new(column_fields), measures: measures.clone() }
+        leaves = summing.run(mut sums, data, visible)?
+    }
+    settle_trees(pivot, mut sums)?
+    sums
+}
+
+/// With calculated items everything is kept, and filters only choose from it.
+fn filter_sums(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, all: Sums) -> Sums fails { Error } {
+    let gone_rows: Vec<bool> = Vec.filled(all.rows.nodes.len(), false)
+    let gone_columns: Vec<bool> = Vec.filled(all.columns.nodes.len(), false)
+    let sums = all.without(pivot, gone_rows, gone_columns)?
+    let count: u64 = 0
+    for filter in pivot.filters {
+        if filter.kind.is_by_date() { continue }
+        let axis: Side = if all.rows.level_of(filter.field).is_some() { .Rows } else { .Columns }
+        if axis == .Columns && all.columns.level_of(filter.field).is_none() { continue }
+        count += 1
+        check_looks(count, all.places.len())?
+        let out = left_out(pivot, cache, sums, axis, filter)
+        for i in 1..out.len() {
+            if !out[i] { continue }
+            let node: Option<u32> = .Some(0)
+            for item in sums.tree(axis).path(i.to_u32()) { node = match node { .Some(at) => all.tree(axis).find(at, item), .None => .None } }
+            if node is .Some(at) { if axis == .Rows { gone_rows[at.to_u64()] = true } else { gone_columns[at.to_u64()] = true } }
+        }
+        sums = all.without(pivot, gone_rows, gone_columns)?
+    }
+    settle_trees(pivot, mut sums)?
+    sums
+}
+
+/// Rows or columns.
+@derive(Copy, Eq, Show)
+enum Side { Rows, Columns }
+
+fn Side.other(side: Side) -> Side { if side == .Rows { .Columns } else { .Rows } }
+
+fn Sums.tree(s: Sums, side: Side) -> view Tree { if side == .Rows { s.rows } else { s.columns } }
+
+/// Where the totals of a group start, by its node on one side and that of the other.
+fn Sums.on(s: Sums, side: Side, node: u32, other: u32) -> Option<u64> { if side == .Rows { s.at(node, other) } else { s.at(other, node) } }
+
+fn settle_trees(pivot: sheet_model.Pivot, mut sums: Sums) fails { Error } {
+    let rows = std.mem.replace(mut sums.rows, Tree.new([]))
+    add_empty(pivot, mut rows)?
+    // The order of the rows can follow the items of the columns, and the other way round.
+    put_in_order(pivot, sums, mut rows, .Rows)
+    sums.rows = rows
+    let columns = std.mem.replace(mut sums.columns, Tree.new([]))
+    add_empty(pivot, mut columns)?
+    put_in_order(pivot, sums, mut columns, .Columns)
+    sums.columns = columns
+}
+
+/// Which records the chosen items and the dates let through. A slicer can also filter by a field that is nowhere in the table.
+/// The choice of the `ignored` fields does not count.
+fn chosen_records(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, data: Data, ignored: Vec<u32>, now: f64) -> Vec<bool> fails { Error } {
+    let visible: Vec<bool> = Vec.filled(data.records, true)
+    let count: u64 = 0
+    for i in 0..pivot.fields.len() {
+        let field = i.to_u32()
+        let items = pivot.fields[i].items.view_of()
+        let only: Option<u32> = match pivot.page_of(field) { .Some(page) => page.item, .None => .None }
+        let hidden: Vec<bool> = Vec.with_capacity(items.len())
+        let is_any = false
+        for item in items {
+            let is_hidden = if only is .Some(own) { item.item != own } else { item.hidden }
+            is_any = is_any || is_hidden
+            hidden.push(is_hidden)
+        }
+        if !is_any || ignored.contains(field) { continue }
+        count += 1
+        check_looks(count, data.records)?
+        let lens = Lens.new(pivot, cache, data, field)
+        for r in 0..data.records {
+            let place = lens.place(data, r).to_u64()
+            if hidden[place] { visible[r] = false }
+        }
+    }
+    hide_dates(pivot, cache, data, mut visible, ignored, now)?
+    visible
+}
+
+/// Which items of a field, by their place in its list, have data that the choices in other fields let through.
+pub fn items_with_data(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, data: Data, field: u32, now: f64) -> Vec<bool> fails { Error } {
+    let found: Vec<bool> = Vec.filled(pivot.fields[field.to_u64()].items.len(), false)
+    if found.is_empty() { return found }
+    let visible = chosen_records(pivot, cache, data, [field], now)?
+    let lens = Lens.new(pivot, cache, data, field)
+    for r in 0..data.records { if visible[r] { found[lens.place(data, r).to_u64()] = true } }
+    found
+}
+
+/// Leaves out the records whose date a filter does not let through. The dates themselves count, also when the field shows
+/// groups of them.
+fn hide_dates(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, data: Data, mut visible: Vec<bool>, ignored: Vec<u32>, now: f64) fails { Error } {
+    let count: u64 = 0
+    for filter in pivot.filters {
+        if !filter.kind.is_by_date() || ignored.contains(filter.field) || !has_column(cache, data, filter.field) { continue }
+        count += 1
+        check_looks(count, data.records)?
+        let base = (match cache.fields[filter.field.to_u64()].group { .Some(group) => group.base, .None => filter.field }).to_u64()
+        let kept: Vec<bool> = []
+        for item in cache.fields[base].items {
+            let date: Option<f64> = if item is .Date(v) { .Some(v) } else { .None }
+            kept.push(keeps_date(filter.kind, date, now, pivot.date1904) ?? true)
+        }
+        let column = data.columns[base].view_of()
+        for r in 0..data.records { if !kept[column[r].to_u64()] { visible[r] = false } }
+    }
+}
+
+/// Adds the items without data for the fields that show them.
+fn add_empty(pivot: sheet_model.Pivot, mut tree: Tree) fails { Error } {
+    for depth in 0..tree.fields.len() {
+        let own = tree.fields[depth]
+        let field = pivot.fields[own.to_u64()]
+        if !field.show_empty { continue }
+        let is_filtered = false
+        for filter in pivot.filters { is_filtered = is_filtered || filter.field == own }
+        if is_filtered { continue }
+        for parent in 0..tree.nodes.len() {
+            if tree.nodes[parent].depth.to_u64() != depth { continue }
+            for place in 0..field.items.len() {
+                if !field.items[place].hidden && !field.items[place].gone { let _ = tree.child(parent.to_u32(), place.to_u32()) }
+            }
+            if tree.nodes.len() > sheet_model.MAX_PIVOT_CELLS { fail error(TOO_MANY_VALUES) }
+        }
+    }
+}
+
+/// The group of the other axis whose values give the order. None when it has no data.
+fn sorted_within(pivot: sheet_model.Pivot, tree: Tree, within: [sheet_model.FieldItem]) -> Option<u32> {
+    let node: u32 = 0
+    for own in within { node = tree.find(node, place_of_item(pivot, own.field, own.item)?)? }
+    .Some(node)
+}
+
+/// The place of an item in the list of its field.
+fn place_of_item(pivot: sheet_model.Pivot, field: u32, item: u32) -> Option<u32> {
+    if field.to_u64() >= pivot.fields.len() { return .None }
+    let items = pivot.fields[field.to_u64()].items.view_of()
+    for i in 0..items.len() { if items[i].item == item { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// A value for sorting and filters: a data field, by its place among those that are added up.
+@derive(Copy)
+struct Measured { place: u64, function: sheet_model.PivotFunction }
+
+fn Measured.new(pivot: sheet_model.Pivot, sums: Sums, data: u32) -> Option<Measured> {
+    if data.to_u64() >= pivot.data.len() { return .None }
+    let field = pivot.data[data.to_u64()]
+    .Some(Measured { place: sums.measure_of(field.field)?, function: field.function })
+}
+
+/// Its value in one group of an axis and one of the other, where 0 is all of it.
+fn Measured.value(m: Measured, sums: Sums, side: Side, node: u32, other: u32) -> Option<f64> {
+    let start = sums.on(side, node, other)?
+    if sums.totals[start + m.place].value(m.function) is .Is(v) { .Some(v) } else { .None }
+}
+
+/// A node with what its place among others depends on.
+@derive(Copy)
+struct Ranked { node: u32, item: u32, has_value: bool, bits: u64 }
+
+/// What the order of the items of a field is by, when that is a value.
+@derive(Copy)
+struct OrderBy { measured: Measured, other: u32, is_down: bool }
+
+fn put_in_order(pivot: sheet_model.Pivot, sums: Sums, mut tree: Tree, side: Side) {
+    let orders: Vec<Option<OrderBy>> = []
+    // Fields that are sorted by a value that isn't there.
+    for own in tree.fields {
+        let field = pivot.fields[own.to_u64()]
+        let order: Option<OrderBy> = .None
+        if field.order != .Manual && field.order_by is .Some(data) {
+            let other = sorted_within(pivot, sums.tree(side.other()), field.order_in)
+            if other is .Some(at) && Measured.new(pivot, sums, data) is .Some(measured) {
+                order = .Some(OrderBy { measured, other: at, is_down: field.order != .Ascending })
+            }
+        }
+        orders.push(order)
+    }
+    for at in 0..tree.nodes.len() {
+        let depth = tree.nodes[at].depth.to_u64()
+        if depth >= tree.fields.len() || tree.nodes[at].children.is_empty() { continue }
+        let children = std.mem.take(mut tree.nodes[at].children)
+        if orders[depth] is .Some(order) {
+            let ranked: Vec<Ranked> = []
+            for node in children {
+                let bits: u64 = 0
+                let value = order.measured.value(sums, side, node, order.other)
+                if value is .Some(v) { bits = if order.is_down { order_bits(v) ^ std.u64.MAX } else { order_bits(v) } }
+                ranked.push(Ranked { node, item: tree.item(node), has_value: value.is_some(), bits })
+            }
+            // Groups without a value come last.
+            ranked.sort_by { a, b =>
+                if a.has_value != b.has_value { return if a.has_value { .Less } else { .Greater } }
+                if a.bits != b.bits { std.Ord.cmp(a.bits, b.bits) } else { std.Ord.cmp(a.item, b.item) }
+            }
+            children.clear()
+            for own in ranked { children.push(own.node) }
+        } else {
+            children.sort_by_key { node => tree.item(node) }
+        }
+        tree.nodes[at].children = children
+    }
+}
+
+/// Which nodes a filter leaves out.
+fn left_out(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, sums: Sums, side: Side, filter: sheet_model.PivotFilter) -> Vec<bool> {
+    let tree = sums.tree(side)
+    let out: Vec<bool> = Vec.filled(tree.nodes.len(), false)
+    let depth = tree.level_of(filter.field) ?? return out
+    let measured = Measured.new(pivot, sums, filter.measure)
+    match filter.kind {
+        .Name { compare, first, second } => {
+            let wanted = NameTest.new(compare, first, second)
+            let names = Labels.new(pivot, cache, filter.field)
+            for i in 1..tree.nodes.len() {
+                if tree.nodes[i].depth.to_u64() == depth + 1 { out[i] = !wanted.fits(names.text(pivot, cache, tree.nodes[i].item)) }
+            }
+        }
+        .Value { compare, first, second } => {
+            for i in 1..tree.nodes.len() {
+                if tree.nodes[i].depth.to_u64() == depth + 1 { out[i] = !number_fits(compare, value_or_zero(measured, sums, side, i.to_u32()), first, second) }
+            }
+        }
+        .Date { .. } | .Period(_) => {}
+        .Top { top, .. } | .TopPercent { top, .. } | .TopSum { top, .. } => {
+            for parent in tree.nodes {
+                if parent.depth.to_u64() == depth { leave_out_low(sums, side, parent.children, measured, filter.kind, top, mut out) }
+            }
+        }
+    }
+    out
+}
+
+fn value_or_zero(measured: Option<Measured>, sums: Sums, side: Side, node: u32) -> f64 {
+    match measured { .Some(m) => m.value(sums, side, node, 0) ?? 0.0, .None => 0.0 }
+}
+
+/// Leaves out the nodes that aren't among the first or last by their value.
+fn leave_out_low(sums: Sums, side: Side, nodes: Vec<u32>, measured: Option<Measured>, kind: sheet_model.PivotFilterKind, top: bool, mut out: Vec<bool>) {
+    let ranked: Vec<Ranked> = []
+    let total = 0.0
+    for i in 0..nodes.len() {
+        let bits = order_bits(value_or_zero(measured, sums, side, nodes[i]))
+        // Equal values stay in the order of the records.
+        ranked.push(Ranked { node: nodes[i], item: i.to_u32(), has_value: true, bits: if top { bits ^ std.u64.MAX } else { bits } })
+    }
+    ranked.sort_by { a, b => if a.bits != b.bits { std.Ord.cmp(a.bits, b.bits) } else { std.Ord.cmp(a.item, b.item) } }
+    for own in ranked { total += value_or_zero(measured, sums, side, own.node) }
+    let before = 0.0
+    let last: Option<f64> = .None
+    for rank in 0..ranked.len() {
+        let value = value_or_zero(measured, sums, side, ranked[rank].node)
+        let fits = match kind {
+            // Items with the same value as the last one stay too.
+            .Top { count, .. } => rank.to_f64() < count || (match last { .Some(v) => v == value, .None => false })
+            .TopPercent { percent, .. } => before < total * percent / 100.0
+            .TopSum { sum, .. } => before < sum
+            _ => true
+        }
+        before += value
+        if fits { last = .Some(value) } else {
+            last = .None
+            out[ranked[rank].node.to_u64()] = true
+        }
+    }
+}
+
+/// The names of the items of one field, whose formats are read once.
+struct Labels { field: u32, formats: sheet_model.LabelFormats }
+
+fn Labels.new(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32) -> Labels {
+    Labels { field, formats: sheet_model.LabelFormats.new(cache.fields[field.to_u64()].format) }
+}
+
+/// The text of an item, by its place in the list of the field.
+fn Labels.text(l: Labels, pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, place: u32) -> str {
+    let items = pivot.fields[l.field.to_u64()].items.view_of()
+    if place.to_u64() >= items.len() { return "" }
+    let item = items[place.to_u64()]
+    if item.caption is .Some(caption) { return caption.clone() }
+    let shown = cache.fields[l.field.to_u64()].shown_items()
+    if item.item.to_u64() < shown.len() { shown[item.item.to_u64()].text(l.formats, pivot.date1904) } else { "" }
+}

@@ -1,0 +1,459 @@
+/// What pivot tables show after changes, as the tests of `sheets/edit/tests/pivot*.rs` of the Rust crate say it.
+namespace sheet_pivots
+
+/// Rows of cells with the pivot table of them.
+struct Sample { book: sheet_model.Workbook, table: TestTable = TestTable {} }
+
+/// Sales by region, product, and day.
+const SALES: str = """
+[["Region", "Product", "Day", "Sales", "Units"],
+["North", "Desk", 45296, 100, 1], ["South", "Desk", 45311, 200, 2], ["North", "Lamp", 45325, 30, 3],
+["South", "Lamp", 45393, 40, 4], ["North", "Desk", 45759, 50, 5]]
+"""
+
+const BY_REGION: str = "{\"rows\": [\"Region\"], \"columns\": [\"Product\"], \"values\": [\"Sales\"]}"
+
+/// A workbook with rows of values, whose third column has days.
+fn book_of(rows: str) -> sheet_model.Workbook fails { std.json.Bad } {
+    let given = std.json.Value.parse(rows)?
+    let book = sheet_model.Workbook.new(.Xlsx)
+    book.styles.push(sheet_model.Style { number_format: "m/d/yyyy" })
+    book.sheets.push(sheet_model.Sheet { name: "My data" })
+    for row in 0..given.len() {
+        let .Some(own) = given.at_view(row) else { continue }
+        for col in 0..own.len() {
+            let .Some(v) = own.at_view(col) else { continue }
+            let style: u32 = if col == 2 && row > 0 { 1 } else { 0 }
+            book.sheets[0].rows.set(row.to_u32(), col.to_u32(), sheet_model.CellData { value: value_of_json(v), style })
+        }
+    }
+    book
+}
+
+fn Sample.of(rows: str, wish: str) -> Sample fails { Error, office_files.Error, std.json.Bad } {
+    let s = Sample { book: book_of(rows)? }
+    s.change(wish)?
+    s
+}
+
+fn Sample.sales(wish: str) -> Sample fails { Error, office_files.Error, std.json.Bad } { Sample.of(SALES, wish)? }
+
+fn Sample.change(mut s: Sample, wish: str) fails { Error, office_files.Error, std.json.Bad } {
+    let _ = s.table.step(s.book, std.json.Value.parse(wish)?, false)?
+}
+
+fn Sample.refresh(mut s: Sample) fails { Error, office_files.Error, std.json.Bad } {
+    let _ = s.table.step(s.book, std.json.Value.parse("{}")?, true)?
+}
+
+fn Sample.set(mut s: Sample, row: u32, col: u32, value: sheet_model.Value) { s.book.sheets[0].rows.set_value(row, col, value) }
+
+/// The message for a wish that cannot be done. The pivot table stays as it was.
+fn Sample.error(mut s: Sample, wish: str) -> str {
+    try {
+        s.change(wish)?
+        "it worked"
+    } catch {
+        Error { message } => message
+        office_files.Error { message } => "broken: $message"
+        std.json.Bad { .. } => "no JSON"
+    }
+}
+
+fn Sample.pivot(s: Sample) -> sheet_model.Pivot {
+    if s.table.last is .Some(pivot) { return pivot.clone() }
+    new_test_pivot(sheet_model.PivotCache { source: .Other("") }, false)
+}
+
+fn placed_text(cell: Placed) -> str {
+    match cell.value {
+        .Number(v) => sheet_model.NumberFormat.parse(cell.format ?? "General").format_number(v, false).text
+        .Text(text) => text.clone()
+        .Error(e) => e.name()
+        _ => ""
+    }
+}
+
+/// The rows with the filters above, with the cells of each separated by |.
+fn Sample.rows(s: Sample) -> Vec<str> {
+    let layout = s.table.layout
+    let out: Vec<str> = []
+    for page in layout.pages { out.push("${placed_text(page.name)}|${placed_text(page.choice)}") }
+    if !layout.pages.is_empty() { out.push("") }
+    let grid: Vec<Vec<str>> = Vec.filled(layout.rows.to_u64(), Vec.filled(layout.cols.to_u64(), ""))
+    for cell in layout.cells { grid[cell.row.to_u64()][cell.col.to_u64()] = placed_text(cell) }
+    for line in mut grid {
+        while line.len() > 0 && line[line.len() - 1] == "" { line.truncate(line.len() - 1) }
+        out.push(std.text.join(line, "|"))
+    }
+    out
+}
+
+fn Sample.shows(s: Sample, wanted: [str]) { assert std.text.join(s.rows(), "\n") == std.text.join(wanted.to_vec(), "\n") }
+
+/// The rows between the headings and the grand total.
+fn Sample.lines(s: Sample) -> str {
+    let all = s.rows()
+    let out: Vec<str> = []
+    let is_in = false
+    for i in 0..all.len() {
+        if is_in && i + 1 < all.len() { out.push(all[i].clone()) }
+        is_in = is_in || all[i].starts_with("Row Labels")
+    }
+    std.text.join(out, " ")
+}
+
+/// The rows with a filter for a field, also after the file was read and written once more.
+fn Sample.filtered(s: Sample, field: str, filter: str) -> str fails { Error, office_files.Error, std.json.Bad } {
+    let own = Sample { book: s.book.clone(), table: s.table.clone() }
+    own.change("{\"fields\": {\"$field\": {\"filter\": $filter}}}")?
+    let filters = own.pivot().filters
+    let lines = own.lines()
+    own.change("{}")?
+    assert own.pivot().filters == filters
+    assert own.lines() == lines
+    lines
+}
+
+test "a new pivot table adds up its data" {
+    let s = Sample.sales(BY_REGION)?
+    s.shows(["Sum of Sales|Column Labels", "Row Labels|Desk|Lamp|Grand Total", "North|150|30|180", "South|200|40|240", "Grand Total|350|70|420"])
+    assert s.pivot().area == sheet_model.Area { top: 9, left: 1, bottom: 13, right: 4 }
+    assert s.pivot().obstacle.is_none()
+    assert s.table.parts.records.split("<r>").len() == 6
+    assert s.table.parts.table.contains("ref=\"B10:E14\"")
+}
+
+test "a file keeps what was asked for when it is read again" {
+    let s = Sample.sales("""
+    {"rows": ["Region", "Product"], "filters": ["Day"], "layout": "tabular",
+    "values": ["Sales", {"field": "Units", "function": "average", "name": "Mean", "number_format": "0.00"}],
+    "fields": {"Region": {"sort": "descending"}}}
+    """)?
+    let first = s.pivot()
+    let rows = s.rows()
+    s.change("{}")?
+    assert s.pivot() == first
+    assert first.data.len() == 2
+    assert s.rows() == rows
+    s.shows([
+        "Day|(All)", "", "Region|Product|Sum of Sales|Mean", "South|Desk|200|2.00", "|Lamp|40|4.00", "South Total||240|3.00"
+        "North|Desk|150|3.00", "|Lamp|30|3.00", "North Total||180|3.00", "Grand Total||420|3.00"
+    ])
+}
+
+test "fields can be moved, filtered and grouped" {
+    let s = Sample.sales(BY_REGION)?
+    s.change("{\"rows\": [\"Day\"], \"columns\": [], \"fields\": {\"Day\": {\"group\": {\"by\": [\"months\", \"years\"]}}}}")?
+    let text = std.text.join(s.rows(), "\n")
+    assert text.contains("Jan|300") && text.ends_with("420")
+    let other = Sample.sales(BY_REGION)?
+    other.change("{\"columns\": [], \"filters\": [\"Product\"], \"fields\": {\"Product\": {\"show\": [\"Lamp\"]}}}")?
+    other.shows(["Product|Lamp", "", "Row Labels|Sum of Sales", "North|30", "South|40", "Grand Total|70"])
+}
+
+test "values can be shown in relation to others" {
+    let s = Sample.sales(BY_REGION)?
+    s.change("""
+    {"columns": [], "values": [{"field": "Sales", "name": "Share", "show_as": "percent_of_total"},
+    {"field": "Sales", "name": "Running", "show_as": "running_total", "base_field": "Region"}]}
+    """)?
+    s.shows(["Row Labels|Share|Running", "North|42.86%|180", "South|57.14%|420", "Grand Total|100.00%"])
+}
+
+test "a refresh reads the data again" {
+    let s = Sample.sales(BY_REGION)?
+    s.set(3, 0, .Text("West"))
+    s.set(4, 3, .Number(1000.0))
+    s.change("{}")?
+    assert s.rows()[4] == "Grand Total|350|70|420"
+    s.refresh()?
+    s.shows([
+        "Sum of Sales|Column Labels", "Row Labels|Desk|Lamp|Grand Total", "North|150||150", "South|200|1000|1200", "West||30|30"
+        "Grand Total|350|1030|1380"
+    ])
+}
+
+test "calculated fields can be changed" {
+    let s = Sample.sales("""
+    {"rows": ["Region"], "calculated": {"Each": "=Sales/Units", "Twice": "Each*2"}, "values": ["Each", "Units"],
+    "fields": {"Day": {"group": {"by": ["years", "months"]}}}}
+    """)?
+    s.change("{\"calculated\": {\"each\": \"Sales-Units\"}}")?
+    assert s.rows()[1] == "North|171|9"
+    assert s.error("{\"calculated\": {\"Each\": \"Each+1\"}}").contains("calculat")
+    assert s.error("{\"calculated\": {\"Each\": \"Nothing\"}}").contains("Nothing")
+    // The groups still know the field that they were made for.
+    s.refresh()?
+    s.change("{\"rows\": [\"Years (Day)\"], \"values\": [\"Units\"]}")?
+    s.shows(["Row Labels|Sum of Units", "2024|10", "2025|5", "Grand Total|15"])
+}
+
+test "a calculated field works with the sums" {
+    let s = Sample.sales(BY_REGION)?
+    s.change("{\"columns\": [], \"calculated\": {\"Each\": \"=Sales/Units\"}, \"values\": [\"Sales\", \"Each\"]}")?
+    let wanted = ["Row Labels|Sum of Sales|Sum of Each", "North|180|20", "South|240|40", "Grand Total|420|28"]
+    s.shows(wanted)
+    assert s.table.parts.cache.contains("formula=\"Sales/Units\"")
+    s.refresh()?
+    s.shows(wanted)
+}
+
+test "dates are grouped between two days" {
+    let s = Sample.sales("""
+    {"rows": ["Day"], "values": ["Units"], "fields": {"Day": {"group": {"by": "years", "start": "2024-01-01", "end": "2025-01-01"}}}}
+    """)?
+    s.shows(["Row Labels|Sum of Units", "2024|10", ">1/1/2025|5", "Grand Total|15"])
+}
+
+test "a model learns what a pivot table shows" {
+    let s = Sample.sales("""
+    {"rows": ["Region"], "columns": ["Product"], "filters": ["Units"],
+    "values": [{"field": "Sales", "show_as": "percent_of_total", "name": "Share"}], "fields": {"Region": {"hide": ["North"]}}}
+    """)?
+    let known = read_parts(s.table, false)?
+    let text = describe(s.pivot(), known.cache)
+    assert text.contains("source 'My data'!A1:E6; rows \"Region\"; columns \"Product\"; filters \"Units\"; values \"Share\" (sum of \"Sales\", percent_of_total); \"Region\" hides \"North\"; unused fields \"Day\"")
+}
+
+test "dates are filtered by their place in the calendar" {
+    let s = Sample.sales("{\"rows\": [\"Day\"], \"values\": [\"Sales\"]}")?
+    let cases = [
+        ("{\"by\": \"date\", \"is\": \"before\", \"value\": \"2024-02-03\"}", "100 200")
+        ("{\"by\": \"date\", \"is\": \"<=\", \"value\": \"2024-02-03\"}", "100 200 30")
+        ("{\"by\": \"date\", \"is\": \"after\", \"value\": \"2/3/2024\"}", "40 50")
+        ("{\"by\": \"date\", \"is\": \"between\", \"value\": \"2024-04-11\", \"and\": \"2024-01-20\"}", "200 30 40")
+        ("{\"by\": \"date\", \"is\": \"not_between\", \"value\": \"2024-01-20\", \"and\": \"2024-04-11\"}", "100 50")
+        ("{\"by\": \"date\", \"is\": \"january\"}", "100 200")
+        ("{\"by\": \"date\", \"is\": \"quarter_2\"}", "40 50")
+    ]
+    for (filter, expected) in cases {
+        let found: Vec<str> = []
+        for line in s.filtered("Day", filter)?.split(" ") { found.push(line.split("|")[1].clone()) }
+        assert std.text.join(found, " ") == expected
+    }
+}
+
+test "dates are filtered by how far they are from today" {
+    let s = Sample.sales("{\"rows\": [\"Day\"], \"values\": [\"Sales\"]}")?
+    let today = TEST_MOMENT.now.floor()
+    let moved: [f64; 5] = [0.0, -1.0, 400.0, -400.0, 1.0]
+    for i in 0..moved.len { s.set(i.to_u32() + 1, 2, .Number(today + moved[i])) }
+    s.refresh()?
+    for (is, expected) in [("today", "|100"), ("yesterday", "|200"), ("tomorrow", "|50")] {
+        let found = s.filtered("Day", "{\"by\": \"date\", \"is\": \"$is\"}")?
+        assert found.ends_with(expected) && !found.contains(" ")
+    }
+    let near = "${s.filtered("Day", "{\"by\": \"date\", \"is\": \"this_year\"}")?} "
+    assert near.contains("|100 ") && !near.contains("|30 ") && !near.contains("|40 ")
+}
+
+test "a filter by date looks under groups of dates" {
+    let s = Sample.sales("{\"rows\": [\"Day\"], \"values\": [\"Sales\"]}")?
+    s.change("{\"fields\": {\"Day\": {\"group\": {\"by\": \"months\"}, \"filter\": {\"by\": \"date\", \"is\": \"after\", \"value\": \"2024-01-05\"}}}}")?
+    // January keeps only the day that the filter lets through.
+    assert s.lines() == "Jan|200 Feb|30 Apr|90"
+}
+
+test "labels, values and ranks are filtered" {
+    let s = Sample.sales("{\"rows\": [\"Product\"], \"values\": [\"Sales\", \"Units\"]}")?
+    s.set(3, 1, .Text("Lamp*"))
+    s.set(4, 1, .Text("Chair"))
+    // Desk 350 and 8, Lamp* 30 and 3, Chair 40 and 4.
+    s.refresh()?
+    let cases = [
+        ("{\"by\": \"label\", \"is\": \"begins_with\", \"value\": \"d\"}", "Desk")
+        ("{\"by\": \"label\", \"is\": \"contains\", \"value\": \"*\"}", "Lamp*")
+        ("{\"by\": \"label\", \"is\": \">\", \"value\": \"Chair\"}", "Desk Lamp*")
+        ("{\"by\": \"value\", \"of\": \"Sum of Sales\", \"is\": \">=\", \"value\": 40}", "Chair Desk")
+        ("{\"by\": \"value\", \"of\": \"Units\", \"is\": \"between\", \"value\": 3, \"and\": 4}", "Chair Lamp*")
+        ("{\"by\": \"top\", \"of\": \"Sum of Sales\", \"count\": 1}", "Desk")
+        ("{\"by\": \"bottom\", \"of\": \"Sum of Sales\", \"count\": 2}", "Chair Lamp*")
+        ("{\"by\": \"top\", \"of\": \"Sum of Sales\", \"percent\": 90}", "Chair Desk")
+        ("{\"by\": \"bottom\", \"of\": \"Sum of Sales\", \"sum\": 50}", "Chair Lamp*")
+        ("[{\"by\": \"label\", \"is\": \"<>\", \"value\": \"Desk\"}, {\"by\": \"top\", \"of\": \"Sum of Sales\", \"count\": 1}]", "Chair")
+    ]
+    for (filter, expected) in cases {
+        let names: Vec<str> = []
+        for line in s.filtered("Product", filter)?.split(" ") { names.push(line.split("|")[0].clone()) }
+        assert std.text.join(names, " ") == expected
+    }
+}
+
+test "a filter replaces a choice by hand and the other way around" {
+    let s = Sample.sales("{\"rows\": [\"Region\"], \"values\": [\"Sales\"]}")?
+    s.change("{\"fields\": {\"Region\": {\"hide\": [\"North\"]}}}")?
+    s.change("{\"fields\": {\"Region\": {\"filter\": {\"by\": \"bottom\", \"count\": 1}}}}")?
+    assert s.lines() == "North|180"
+    assert s.table.parts.table.contains("measureFilter=\"1\"") && s.table.parts.table.contains("<top10 top=\"0\"")
+    s.change("{\"fields\": {\"Region\": {\"hide\": [\"North\"]}}}")?
+    assert s.lines() == "South|240"
+    assert s.pivot().filters.is_empty()
+    assert !s.table.parts.table.contains("measureFilter") && !s.table.parts.table.contains("<filters")
+    // Both at once are kept.
+    s.change("{\"fields\": {\"Region\": {\"show\": [\"South\"], \"filter\": {\"by\": \"top\", \"count\": 2}}}}")?
+    assert s.lines() == "South|240"
+    assert !s.table.parts.table.contains("multipleFieldFilters")
+    s.change("{\"fields\": {\"Region\": {\"filter\": null, \"show\": []}}}")?
+    assert s.lines() == "North|180 South|240"
+}
+
+test "filters that make no sense say what to do" {
+    let s = Sample.sales("{\"rows\": [\"Day\"], \"filters\": [\"Region\"], \"values\": [\"Sales\", \"Units\"]}")?
+    let cases = [
+        ("Region", "{\"by\": \"label\", \"value\": \"N\"}", "rows or columns")
+        ("Day", "{\"by\": \"top\", \"count\": 3}", "Say which value")
+        ("Day", "{\"by\": \"top\", \"of\": \"Sales\"}", "\"count\"")
+        ("Day", "{\"by\": \"date\", \"is\": \"someday\", \"value\": 1}", "this_week")
+        ("Day", "{\"by\": \"date\", \"is\": \"<\", \"value\": \"soon\"}", "is not a date")
+        ("Day", "{\"by\": \"value\", \"of\": \"Units\", \"is\": \"begins_with\", \"value\": 1}", "not a way to compare")
+        ("Day", "[{\"by\": \"date\", \"is\": \"today\"}, {\"by\": \"label\", \"value\": \"x\"}]", "one filter by label or date")
+    ]
+    for (field, filter, expected) in cases { assert s.error("{\"fields\": {\"$field\": {\"filter\": $filter}}}").contains(expected) }
+    let other = Sample.sales("{\"rows\": [\"Region\"], \"values\": [\"Sales\"]}")?
+    assert other.error("{\"fields\": {\"Region\": {\"filter\": {\"by\": \"date\", \"is\": \"today\"}}}}").contains("has no dates")
+}
+
+test "rows can be sorted by the values of one column" {
+    let s = Sample.sales("""
+    {"rows": ["Region"], "columns": ["Product"], "values": ["Sales"],
+    "fields": {"Region": {"sort": "ascending", "sort_by": "Sum of Sales", "sort_in": {"Product": "Lamp"}}}}
+    """)?
+    assert s.lines() == "North|150|30|180 South|200|40|240"
+    // Make the order of the columns differ from the order of the totals.
+    s.set(3, 3, .Number(90.0))
+    s.refresh()?
+    let by_desk = Sample { book: s.book.clone(), table: s.table.clone() }
+    by_desk.change("{\"fields\": {\"Region\": {\"sort\": \"descending\", \"sort_by\": \"Sales\", \"sort_in\": {\"Product\": \"Desk\"}}}}")?
+    assert by_desk.lines() == "South|200|40|240 North|150|90|240"
+    s.change("{\"fields\": {\"Region\": {\"sort\": \"descending\", \"sort_by\": \"Sales\", \"sort_in\": {\"Product\": \"Lamp\"}}}}")?
+    assert s.lines() == "North|150|90|240 South|200|40|240"
+    // The file names the column, and it stays the same one when the columns change their order.
+    assert s.table.parts.table.contains("<reference field=\"1\" count=\"1\" selected=\"0\"><x v=\"1\"/></reference>")
+    let before = s.pivot().fields[0].order_in
+    s.change("{\"fields\": {\"Product\": {\"sort\": \"descending\"}}}")?
+    assert s.lines() == "North|90|150|240 South|40|200|240"
+    assert s.pivot().fields[0].order_in == before
+    assert s.error("{\"fields\": {\"Region\": {\"sort_by\": \"Sales\", \"sort_in\": {\"Units\": 1}}}}").contains("not in the columns")
+    // Without the column the totals decide.
+    s.change("{\"columns\": []}")?
+    assert s.pivot().fields[0].order_in.is_empty()
+}
+
+test "columns can be sorted by the values of one row below another" {
+    let s = Sample.sales("""
+    {"rows": ["Product", "Region"], "columns": ["Units"], "values": ["Sales"],
+    "fields": {"Units": {"sort": "descending", "sort_by": "Sales", "sort_in": {"Product": "Desk", "Region": "North"}}}}
+    """)?
+    // Desks in the north sold 50 with 5 units and 100 with 1 unit.
+    assert s.rows()[1] == "Row Labels|1|5|2|3|4|Grand Total"
+    s.change("{}")?
+    assert s.pivot().fields[4].order_in.len() == 2
+    assert s.error("{\"fields\": {\"Units\": {\"sort_by\": \"Sales\", \"sort_in\": {\"Region\": \"North\"}}}}").contains("\"Product\" as well")
+}
+
+test "a calculated item counts like one of the data" {
+    let s = Sample.sales(BY_REGION)?
+    s.change("{\"fields\": {\"Region\": {\"calculated\": {\"Gap\": \"=South-North\"}}}}")?
+    assert s.lines() == "Gap|50|10|60 North|150|30|180 South|200|40|240"
+    assert s.rows()[5] == "Grand Total|400|80|480"
+    assert s.table.parts.cache.contains("<s v=\"Gap\" f=\"1\"/>")
+    assert s.table.parts.cache.contains("<calculatedItem formula=\"South-North\"><pivotArea cacheIndex=\"1\"")
+    assert s.table.parts.table.contains("<item f=\"1\" x=\"2\"/>")
+    // It follows the data, and other items can use it.
+    s.set(1, 3, .Number(0.0))
+    s.refresh()?
+    s.change("{\"fields\": {\"Region\": {\"calculated\": {\"Double gap\": \"2*Region[Gap]\"}, \"order\": [\"North\", \"South\", \"Gap\"]}}}")?
+    s.shows([
+        "Sum of Sales|Column Labels", "Row Labels|Desk|Lamp|Grand Total", "North|50|30|80", "South|200|40|240", "Gap|150|10|160"
+        "Double gap|300|20|320", "Grand Total|700|100|800"
+    ])
+    // Without the first one the other has nothing to work with.
+    s.change("{\"fields\": {\"Region\": {\"calculated\": {\"Double gap\": null}}}}")?
+    s.change("{\"fields\": {\"Region\": {\"calculated\": {\"Gap\": null}}}}")?
+    assert s.lines() == "North|50|30|80 South|200|40|240"
+    assert !s.table.parts.cache.contains("calculatedItem")
+}
+
+test "a calculated item works below and beside other fields" {
+    let s = Sample.sales("""
+    {"rows": ["Product", "Region"], "columns": ["Units"], "values": ["Sales"], "fields": {
+    "Region": {"calculated": {"Both": "'North'+South"}}, "Product": {"calculated": {"All": "SUM(Desk, Lamp)"}}, "Units": {"hide": [2, 3, 4, 5]}}}
+    """)?
+    // Only the desk that was sold in the north with one unit is left.
+    assert s.lines() == "All|200|200 Both|100|100 North|100|100 Desk|200|200 Both|100|100 North|100|100"
+    // Filters by value look at calculated items as well.
+    let large = Sample.sales(BY_REGION)?
+    large.change("{\"fields\": {\"Region\": {\"calculated\": {\"Gap\": \"South-North\"}, \"filter\": {\"by\": \"value\", \"is\": \">\", \"value\": 100}}}}")?
+    assert large.lines() == "North|150|30|180 South|200|40|240"
+    let least = Sample.sales(BY_REGION)?
+    least.change("{\"fields\": {\"Region\": {\"calculated\": {\"Gap\": \"South-North\"}, \"filter\": {\"by\": \"bottom\", \"count\": 1}}}}")?
+    assert least.lines() == "Gap|50|10|60"
+}
+
+test "calculated items that cannot work say why" {
+    let s = Sample.sales(BY_REGION)?
+    let cases = [
+        ("{\"fields\": {\"Region\": {\"calculated\": {\"Gap\": \"South-East\"}}}}", "\"East\" is none of them")
+        ("{\"fields\": {\"Region\": {\"calculated\": {\"North\": \"South\"}}}}", "already has an item")
+        ("{\"fields\": {\"Region\": {\"calculated\": {\"Gap\": \" = \"}}}}", "needs a formula")
+        ("{\"fields\": {\"Region\": {\"calculated\": {\"Gap\": null}}}}", "no calculated item")
+        ("{\"values\": [{\"field\": \"Sales\", \"function\": \"average\"}], \"fields\": {\"Region\": {\"calculated\": {\"Gap\": \"South\"}}}}", "Averages")
+        ("{\"columns\": [], \"filters\": [\"Product\"], \"fields\": {\"Product\": {\"calculated\": {\"Both\": \"Desk+Lamp\"}}}}", "only be in the rows or columns")
+        ("{\"rows\": [\"Day\"], \"fields\": {\"Day\": {\"group\": {\"by\": \"months\"}, \"calculated\": {\"X\": \"Jan\"}}}}", "is grouped")
+    ]
+    for (wish, expected) in cases { assert s.error(wish).contains(expected) }
+}
+
+test "labels can be merged and taken apart again" {
+    let s = Sample.sales("""
+    {"rows": ["Region", "Product"], "columns": ["Day", "Units"], "values": ["Sales"], "layout": "tabular", "merge_labels": true,
+    "fields": {"Day": {"group": {"by": "years"}}, "Units": {"hide": [4]}}}
+    """)?
+    s.shows([
+        "Sum of Sales||Day|Units", "||2024|||2024 Total|2025|2025 Total|Grand Total", "Region|Product|1|2|3||5"
+        "North|Desk|100|||100|50|50|150", "|Lamp|||30|30|||30", "North Total||100||30|130|50|50|180", "South|Desk||200||200|||200"
+        "South Total|||200||200|||200", "Grand Total||100|200|30|330|50|50|380"
+    ])
+    let merges: Vec<str> = []
+    for area in s.table.layout.merges { merges.push("$area") }
+    merges.sort()
+    // Counted from the first cell of the pivot table.
+    assert std.text.join(merges, " ") == "A4:A5 A6:B6 A8:B8 A9:B9 C2:E2 F2:F3 H2:H3 I2:I3"
+    s.change("{\"columns\": [], \"fields\": {\"Region\": {\"hide\": [\"South\"]}}}")?
+    assert s.table.layout.merges.len() == 3
+    s.change("{\"merge_labels\": false}")?
+    assert s.table.layout.merges.is_empty() && !s.pivot().merge_labels
+}
+
+test "a pivot table is found by its name" {
+    let s = Sample.sales("{\"rows\": [\"Region\"], \"values\": [\"Sales\"]}")?
+    let book = sheet_model.Workbook.new(.Xlsx)
+    let message = try { find(book, "Sales", .None)?
+        "" } catch { Error { message } => message }
+    assert message == "The workbook has no pivot tables."
+    let pivot = s.pivot()
+    pivot.name = "Sales"
+    book.sheets.push(sheet_model.Sheet { name: "Data" })
+    book.sheets.push(sheet_model.Sheet { name: "Sums" })
+    book.sheets[1].pivots.push(pivot.clone())
+    assert find(book, "sales", .None)? == PivotPlace { sheet: 1, pivot: 0 }
+    assert all(book).len() == 1
+    let missing = try { find(book, "Costs", .None)?
+        "" } catch { Error { message } => message }
+    assert missing == "There is no pivot table \"Costs\" there. There are \"Sales\" on \"Sums\"."
+    book.sheets[0].pivots.push(pivot.clone())
+    let twice = try { find(book, "Sales", .None)?
+        "" } catch { Error { message } => message }
+    assert twice.contains("Say which sheet")
+    assert find(book, "Sales", .Some(0))?.sheet == 0
+    // A change that is only tried out.
+    let cache = read_parts(s.table, false)?.cache
+    apply(mut pivot, mut cache, Wish.from_json(std.json.Value.parse("{\"fields\": {\"Region\": {\"hide\": [\"North\"]}}}")?)?)?
+    assert pivot.fields[0].items[0].hidden
+}
+
+test "the number for the values is the one Excel uses" {
+    let s = Sample.sales("{\"rows\": [\"Region\"], \"values\": [\"Sales\", \"Units\"]}")?
+    assert s.table.parts.table.contains("<colFields count=\"1\"><field x=\"-2\"/></colFields>")
+}

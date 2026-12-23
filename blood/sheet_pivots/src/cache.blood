@@ -1,0 +1,487 @@
+/// The rows a pivot table summarizes, as numbers of items: read from the file's own copy or from the cells they came from.
+namespace sheet_pivots
+
+/// For every stored field the item of each record. Fields without values have an empty list.
+@derive(Eq, Show, Default)
+pub struct Data {
+    pub columns: Vec<Vec<u32>> = []
+    pub records: u64 = 0
+}
+
+/// Data with its values in the lists of the fields.
+pub struct Filled { pub cache: sheet_model.PivotCache, pub data: Data }
+
+fn check_size(records: u64, columns: u64) fails { Error } {
+    if records > sheet_model.MAX_PIVOT_RECORDS || columns > sheet_model.MAX_PIVOT_FIELDS || records * columns > sheet_model.MAX_PIVOT_VALUES {
+        fail error(TOO_LARGE)
+    }
+}
+
+/// The kinds of values in a record.
+fn is_item_name(name: str) -> bool {
+    let b: [u8] = name
+    b.len == 1 && (b[0] == 'n' || b[0] == 's' || b[0] == 'd' || b[0] == 'b' || b[0] == 'e' || b[0] == 'm')
+}
+
+/// The cache with every value in its lists, and the records of the file's own copy, which are the text of a part.
+pub fn from_records(move cache: sheet_model.PivotCache, records: str, date1904: bool) -> Filled fails { Error } {
+    let full = cache
+    let stored: Vec<u64> = []
+    let lists: Vec<Interner> = Vec.with_capacity(full.fields.len())
+    let listed: Vec<u32> = Vec.with_capacity(full.fields.len())
+    let columns: Vec<Vec<u32>> = Vec.with_capacity(full.fields.len())
+    for i in 0..full.fields.len() {
+        if full.fields[i].is_stored { stored.push(i) }
+        listed.push(full.fields[i].items.len().to_u32())
+        lists.push(Interner.new(std.mem.take(mut full.fields[i].items)))
+        columns.push([])
+    }
+    let count: u64 = 0
+    let is_open = false
+    let is_empty = true
+    // The place in the record that is being read.
+    let at: u64 = 0
+    let r = office_files.XmlReader.new(records)
+    loop {
+        let event = r.next() catch { office_files.Error { message } => fail error("The data of the pivot table cannot be read. $message") }
+        if event == .Done { break }
+        let is_start = event == .Start
+        if is_start || event == .Empty {
+            is_empty = false
+            let name = r.local()
+            if !is_open {
+                if name != "r" { continue }
+                count += 1
+                check_size(count, stored.len())?
+                at = 0
+                if is_start { is_open = true } else { fill_up(mut columns, stored, mut lists, 0) }
+                continue
+            }
+            if name != "x" && !is_item_name(name) { continue }
+            if at < stored.len() {
+                let field = stored[at]
+                columns[field].push(record_item(r, name, listed[field], mut lists[field], date1904)?)
+                at += 1
+            }
+            // What is inside of a value belongs to it.
+            if is_start { r.skip() catch { office_files.Error { message } => fail error("The data of the pivot table cannot be read. $message") } }
+        } else if event == .End && is_open && r.local() == "r" {
+            fill_up(mut columns, stored, mut lists, at)
+            is_open = false
+        }
+    }
+    if is_empty { fail error("The data of the pivot table cannot be read. Its part is empty.") }
+    for i in 0..full.fields.len() { full.fields[i].items = std.mem.take(mut lists[i].items) }
+    Filled { cache: full, data: Data { columns, records: count } }
+}
+
+/// The number of one value of a record.
+fn record_item(r: office_files.XmlReader, name: str, listed: u32, mut list: Interner, date1904: bool) -> u32 fails { Error } {
+    let kind = name.byte(0)
+    if kind == 'x' {
+        let number = place_of_text(r.raw_attr("v") ?? r.slice(0, 0))
+        if number >= listed.to_u64() { fail error("The data of the pivot table is damaged.") }
+        return number.to_u32()
+    }
+    if kind == 'n' {
+        if r.raw_attr("v") is .Some(raw) {
+            if office_files.number_of(raw) is .Some(v) { return list.number_of_float(v) }
+        }
+        return list.number(.Blank)
+    }
+    let text = r.attr("v") ?? ""
+    if kind == 's' { return list.number_of_text(sheet_parts.unescape_text(text)) }
+    list.number(item_from(name, text, date1904))
+}
+
+/// A whole number, or one that is too large for every list.
+fn place_of_text(text: str) -> u64 {
+    let b: [u8] = text
+    let n: u64 = 0
+    if b.len == 0 || b.len > 15 { return other_place(text) }
+    for i in 0..b.len {
+        if b[i] < '0' || b[i] > '9' { return other_place(text) }
+        n = n * 10 + (b[i] - '0').to_u64()
+    }
+    n
+}
+
+@cold
+fn other_place(text: str) -> u64 { sheet_model.parse_count(sheet_model.trim(text)) ?? std.u64.MAX }
+
+/// Fills a record that ended after `from` values with blanks, so that all columns have the same length.
+fn fill_up(mut columns: Vec<Vec<u32>>, stored: Vec<u64>, mut lists: Vec<Interner>, from: u64) {
+    for i in from..stored.len() { columns[stored[i]].push(lists[stored[i]].number(.Blank)) }
+}
+
+fn sheet_at(book: sheet_model.Workbook, at: u32) -> view sheet_model.Sheet { book.sheets[at.to_u64()] }
+
+/// Where the rows of a pivot table are in a workbook, with their headings.
+@derive(Copy, Eq, Show)
+pub struct SourceArea { pub sheet: u32, pub area: sheet_model.Area }
+
+/// The cells with the headings and rows of a source.
+pub fn source_area(book: sheet_model.Workbook, source: sheet_model.PivotSource) -> SourceArea fails { Error } {
+    let own = match source {
+        .Range { sheet, area } => {
+            let index = book.sheet_index(sheet) ?? fail error("The data of the pivot table was on the sheet \"$sheet\", which is gone. Choose other cells for it.")
+            SourceArea { sheet: index, area }
+        }
+        .Name(name) => named_area(book, name) ?? fail error("The data of the pivot table was in \"$name\", which is gone. Choose other cells for it.")
+        _ => fail error(source.why_unread() ?? "Its data is in several ranges.")
+    }
+    // Whole columns end where the data does.
+    let area = own.area
+    let used = book.sheets[own.sheet.to_u64()].used_area()
+    if area.is_all_rows() || area.rows().to_u64() > sheet_model.MAX_PIVOT_RECORDS {
+        own.area.bottom = match used { .Some(u) => std.num.clamp(u.bottom, area.top, area.bottom), .None => area.top }
+    }
+    if area.is_all_cols() {
+        own.area.right = match used { .Some(u) => std.num.min(std.num.max(u.right, area.left), area.right), .None => area.left }
+    }
+    own
+}
+
+fn named_area(book: sheet_model.Workbook, name: str) -> Option<SourceArea> {
+    let wanted = std.text.lower(name)
+    for i in 0..book.sheets.len() {
+        for table in book.sheets[i].tables {
+            if std.text.lower(table.name) != wanted { continue }
+            let area = table.area
+            if table.data_area() is .Some(data) { area = sheet_model.Area { top: area.top, left: data.left, bottom: data.bottom, right: data.right } }
+            return .Some(SourceArea { sheet: i.to_u32(), area })
+        }
+    }
+    let owner: Option<u32> = .None
+    if (try sheet_parts.split_range(name)) is .Ok(parts) {
+        if parts.sheet is .Some(sheet) {
+            owner = book.sheet_index(sheet)
+            wanted = std.text.lower(parts.cells)
+        }
+    }
+    for known in book.names {
+        if std.text.lower(known.name) != wanted || (known.sheet.is_some() && known.sheet != owner) { continue }
+        let place = sheet_parts.split_range(known.formula) catch { sheet_parts.Error { .. } => return .None }
+        let sheet = book.sheet_index(place.sheet ?? return .None) ?? return .None
+        let area = sheet_model.Area.parse(place.cells) ?? return .None
+        return .Some(SourceArea { sheet, area })
+    }
+    .None
+}
+
+/// The headings of the fields, each with its own name.
+fn headings(book: sheet_model.Workbook, sheet: sheet_model.Sheet, area: sheet_model.Area) -> Vec<str> fails { Error } {
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    // How far the numbers after a name are taken.
+    let counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let names: Vec<str> = []
+    let formats = sheet_model.FormatCache.new()
+    for col in area.left..=area.right {
+        let name = match sheet.cell(area.top, col) { .Some(cell) => book.shown(sheet, cell, mut formats).text, .None => "" }
+        if sheet_model.trim(name).is_empty() {
+            fail error("The column ${sheet_model.col_name(col)} of the data has no heading. Give every column a heading in the first row.")
+        }
+        let own = std.text.lower(name)
+        let free = name.clone()
+        if used.contains(own) {
+            let count = counts.get_cloned(own) ?? 1
+            loop {
+                count += 1
+                free = "$name$count"
+                if !used.contains(std.text.lower(free)) { break }
+            }
+            counts.insert(move own, count)
+        }
+        used.insert(std.text.lower(free))
+        names.push(free)
+    }
+    names
+}
+
+/// A cache filled again from its source.
+pub struct Fresh {
+    pub cache: sheet_model.PivotCache
+    pub data: Data
+    /// For each field its number before.
+    pub origin: Vec<Option<u32>>
+}
+
+/// Reads the source again. `keeps` says for a field whether a pivot table still names its items, so that they keep their
+/// numbers.
+pub fn from_source(old: sheet_model.PivotCache, book: sheet_model.Workbook, keeps: |u32| -> bool) -> Fresh fails { Error } {
+    let .Ranges(parts) = old.source else { return from_cells(old, old.source, book, keeps)? }
+    let gathered = gather(book, parts, old)?
+    from_cells(old, gathered.source, gathered.book, keeps)?
+}
+
+/// Finds the fields of a cache by their names, as [[sheet_model.PivotCache.field]] does.
+struct FieldNames { exact: std.BTreeMap<str, u32>, folded: std.BTreeMap<str, u32> }
+
+fn FieldNames.new(cache: sheet_model.PivotCache) -> FieldNames {
+    let own = FieldNames { exact: std.BTreeMap.new(), folded: std.BTreeMap.new() }
+    for i in 0..cache.fields.len() {
+        let name = cache.fields[i].name.clone()
+        let lower = std.text.lower(sheet_model.trim(name))
+        if !own.exact.contains(name) { own.exact.insert(move name, i.to_u32()) }
+        if !own.folded.contains(lower) { own.folded.insert(move lower, i.to_u32()) }
+    }
+    own
+}
+
+fn FieldNames.find(n: FieldNames, name: str) -> Option<u32> {
+    let exact = n.exact.get_cloned(name)
+    if exact.is_some() { exact } else { n.folded.get_cloned(std.text.lower(sheet_model.trim(name))) }
+}
+
+fn has_calculated(cache: sheet_model.PivotCache, field: u32) -> bool {
+    for own in cache.calculated { if own.field == field { return true } }
+    false
+}
+
+fn from_cells(old: sheet_model.PivotCache, source: sheet_model.PivotSource, book: sheet_model.Workbook, keeps: |u32| -> bool) -> Fresh fails { Error } {
+    let place = source_area(book, source)?
+    let area = place.area
+    let sheet = sheet_at(book, place.sheet)
+    if area.rows() < 2 {
+        fail error("The data of the pivot table needs a row of headings and at least one row below it.")
+    }
+    let records = area.rows().to_u64() - 1
+    let count = area.cols().to_u64()
+    check_size(records, count)?
+    let known = FieldNames.new(old)
+    let is_taken: Vec<bool> = Vec.filled(old.fields.len(), false)
+    let origin: Vec<Option<u32>> = []
+    let fields: Vec<sheet_model.CacheField> = []
+    let lists: Vec<Interner> = []
+    for name in headings(book, sheet, area)? {
+        let field = sheet_model.CacheField { name: name.clone(), is_stored: true }
+        let items: Vec<sheet_model.CacheItem> = []
+        let own = known.find(name)
+        if own is .Some(at) { if !old.fields[at.to_u64()].is_stored || is_taken[at.to_u64()] { own = .None } }
+        if own is .Some(at) {
+            is_taken[at.to_u64()] = true
+            let before = old.fields[at.to_u64()]
+            field.format = before.format.clone()
+            field.group = before.group.clone()
+            field.lists_items = before.lists_items
+            // Calculated items are only in the list, so it has to stay.
+            if has_calculated(old, at) || keeps(at) {
+                field.lists_items = true
+                items = before.items.clone()
+            }
+        }
+        lists.push(Interner.new(items))
+        fields.push(field)
+        origin.push(own)
+    }
+    let columns: Vec<Vec<u32>> = []
+    for _ in 0..count { columns.push(Vec.with_capacity(records)) }
+    let formats = sheet_model.FormatCache.new()
+    // Whether a style shows dates: 0 when that isn't known yet, 1 for no and 2 for yes.
+    let dates: Vec<u8> = Vec.filled(std.num.max(book.styles.len(), 1), 0)
+    let done: u32 = area.top
+    for step in sheet.rows.range(area.top + 1, area.bottom) {
+        blank_rows(mut columns, mut lists, step.number - done - 1)
+        done = step.number
+        let at: u64 = 0
+        for cell in sheet.rows.row(step).cells_in(area.left, area.right) {
+            let to = (cell.column() - area.left).to_u64()
+            while at < to {
+                columns[at].push(lists[at].number(.Blank))
+                at += 1
+            }
+            columns[at].push(cell_number(book, sheet, cell, mut fields[at], mut lists[at], mut dates, mut formats))
+            at += 1
+        }
+        while at < count {
+            columns[at].push(lists[at].number(.Blank))
+            at += 1
+        }
+        for list in lists { if list.items.len() > sheet_model.MAX_PIVOT_ITEMS { fail error(TOO_LARGE) } }
+    }
+    blank_rows(mut columns, mut lists, area.bottom - done)
+    for i in 0..fields.len() {
+        let items = std.mem.take(mut lists[i].items)
+        // Only plain numbers and dates may stand in the records themselves.
+        for item in items { if item is .Text(_) || item is .Bool(_) || item is .Error(_) { fields[i].lists_items = true } }
+        fields[i].items = items
+    }
+    let cache = sheet_model.PivotCache {
+        id: old.id, part: old.part.clone(), records_part: old.records_part.clone(), source: old.source.clone(), fields
+        calculated: [], obstacle: old.obstacle.clone()
+    }
+    keep_calculated(old, mut cache, columns, origin)
+    add_derived(old, mut cache, mut columns, mut origin)
+    for i in 0..cache.fields.len() {
+        let .Some(group) = std.mem.take(mut cache.fields[i].group) else { continue }
+        if group.base.to_u64() < cache.fields.len() { refill_group(mut group, cache.fields[group.base.to_u64()].items, book.date1904) }
+        cache.fields[i].group = .Some(group)
+    }
+    Fresh { cache, data: Data { columns, records }, origin }
+}
+
+fn blank_rows(mut columns: Vec<Vec<u32>>, mut lists: Vec<Interner>, count: u32) {
+    if count == 0 { return }
+    for i in 0..columns.len() {
+        let blank = lists[i].number(.Blank)
+        for _ in 0..count { columns[i].push(blank) }
+    }
+}
+
+/// The number of the value of a cell.
+fn cell_number(
+    book: sheet_model.Workbook
+    sheet: sheet_model.Sheet
+    cell: sheet_model.Cell
+    mut field: sheet_model.CacheField
+    mut list: Interner
+    mut dates: Vec<u8>
+    mut formats: sheet_model.FormatCache
+) -> u32 {
+    match cell.kind {
+        .Number => {
+            let v = cell.number() ?? 0.0
+            let style = if cell.style.to_u64() < dates.len() { cell.style.to_u64() } else { 0 }
+            if dates[style] == 0 {
+                let at = formats.place(book.style(cell.style).number_format)
+                dates[style] = if formats.at(at).is_date() { 2 } else { 1 }
+            }
+            if dates[style] == 1 { return list.number_of_float(v) }
+            if field.format == "General" { field.format = book.style(cell.style).number_format.clone() }
+            list.number(.Date(v))
+        }
+        .Text => {
+            let text = sheet.rows.text(cell).to_owned()
+            list.number_of_text(text)
+        }
+        .Empty => list.number(.Blank)
+        .Bool => list.number(.Bool(cell.bool() ?? false))
+        .Error => list.number(.Error(cell.error() ?? .Value))
+    }
+}
+
+fn place_of_origin(origin: [Option<u32>], field: u32) -> Option<u32> {
+    for i in 0..origin.len() { if origin[i] == .Some(field) { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// Takes over the calculated items whose field is still there.
+fn keep_calculated(old: sheet_model.PivotCache, mut cache: sheet_model.PivotCache, columns: Vec<Vec<u32>>, origin: Vec<Option<u32>>) {
+    // The items of the records, by field.
+    let present: Map<u32, Vec<bool>> = Map.new()
+    for own in old.calculated {
+        let field = place_of_origin(origin, own.field) ?? continue
+        if !present.contains(field) { present.insert(field, items_of_records(columns[field.to_u64()], cache.fields[field.to_u64()].items.len())) }
+        // The data can have an item of the same name by now, and then that one counts.
+        let is_there = match present.get_view(field) { .Some(list) => own.item.to_u64() < list.len() && list[own.item.to_u64()], .None => false }
+        if !is_there { cache.calculated.push(sheet_model.CalculatedItem { field, item: own.item, formula: own.formula.clone() }) }
+    }
+}
+
+/// Which items the records have.
+fn items_of_records(column: [u32], count: u64) -> Vec<bool> {
+    let present: Vec<bool> = Vec.filled(count, false)
+    for item in column { present[item.to_u64()] = true }
+    present
+}
+
+/// Adds the groups and calculations of the old cache, which the source does not have.
+fn add_derived(old: sheet_model.PivotCache, mut cache: sheet_model.PivotCache, mut columns: Vec<Vec<u32>>, mut origin: Vec<Option<u32>>) {
+    let places: Vec<Option<u32>> = Vec.filled(old.fields.len(), .None)
+    for i in 0..origin.len() { if origin[i] is .Some(field) { places[field.to_u64()] = .Some(i.to_u32()) } }
+    for i in 0..old.fields.len() {
+        if old.fields[i].is_stored { continue }
+        if old.fields[i].group is .Some(group) {
+            if group.base.to_u64() >= places.len() || places[group.base.to_u64()].is_none() { continue }
+        }
+        places[i] = .Some(cache.fields.len().to_u32())
+        cache.fields.push(old.fields[i].clone())
+        columns.push([])
+        origin.push(.Some(i.to_u32()))
+    }
+    for field in mut cache.fields {
+        let .Some(group) = std.mem.take(mut field.group) else { continue }
+        group.base = if group.base.to_u64() < places.len() { places[group.base.to_u64()] ?? 0 } else { 0 }
+        field.group = .Some(group)
+    }
+}
+
+fn starts_with_items(all: [sheet_model.CacheItem], start: [sheet_model.CacheItem]) -> bool {
+    if all.len() < start.len() { return false }
+    for i in 0..start.len() { if all[i] != start[i] { return false } }
+    true
+}
+
+fn is_in_steps(field: sheet_model.CacheField) -> bool {
+    match field.group { .Some(group) => group.kind is .Steps(_), .None => false }
+}
+
+/// For each field the new number of each item it showed before, or nothing when they stayed the same.
+pub fn moves(old: sheet_model.PivotCache, new: sheet_model.PivotCache, origin: [Option<u32>]) -> Vec<Option<Vec<Option<u32>>>> {
+    let out: Vec<Option<Vec<Option<u32>>>> = []
+    for i in 0..new.fields.len() {
+        let was: Option<u32> = if i < origin.len() { origin[i] } else { .None }
+        if was is .Some(at) && at.to_u64() < old.fields.len() {
+            out.push(item_moves(old.fields[at.to_u64()].shown_items(), new.fields[i].shown_items(), is_in_steps(new.fields[i])))
+        } else {
+            out.push(.None)
+        }
+    }
+    out
+}
+
+fn item_moves(before: [sheet_model.CacheItem], after: [sheet_model.CacheItem], in_steps: bool) -> Option<Vec<Option<u32>>> {
+    if starts_with_items(after, before) { return .None }
+    let known = Interner.new(after.to_vec())
+    let out: Vec<Option<u32>> = Vec.with_capacity(before.len())
+    for i in 0..before.len() {
+        // The ends of a group keep their place, whatever they are called.
+        if in_steps && i == 0 {
+            out.push(.Some(0))
+        } else if in_steps && i + 1 == before.len() {
+            out.push(.Some(after.len().saturating_sub(1).to_u32()))
+        } else {
+            out.push(known.find(before[i]))
+        }
+    }
+    .Some(out)
+}
+
+/// Brings a group in line with the values of its field.
+fn refill_group(mut group: sheet_model.PivotGroup, items: [sheet_model.CacheItem], date1904: bool) {
+    match move group.kind {
+        .Steps(steps) => {
+            let own = steps
+            fit_steps(mut own, items)
+            group.items = step_names(own, items, date1904)
+            group.kind = .Steps(own)
+        }
+        .Picked(places) => {
+            // Values that came later are not in a group with others yet.
+            let own = places
+            let list = Interner.new(std.mem.take(mut group.items))
+            for i in own.len()..items.len() { own.push(list.number(items[i].clone())) }
+            group.items = std.mem.take(mut list.items)
+            group.kind = .Picked(own)
+        }
+    }
+}
+
+/// What a field shows for the values of the field that has them.
+struct ShownNumbers {
+    base: u32
+    /// For each item of the base the item that is shown for it. None when they are the same.
+    numbers: Option<Vec<u32>>
+}
+
+fn shown_numbers(cache: sheet_model.PivotCache, field: u32, date1904: bool) -> ShownNumbers {
+    let .Some(group) = cache.fields[field.to_u64()].group else { return ShownNumbers { base: field, numbers: .None } }
+    let base = cache.fields[group.base.to_u64()].items.view_of()
+    let numbers: Vec<u32> = Vec.with_capacity(base.len())
+    let last = group.items.len().saturating_sub(1).to_u32()
+    match group.kind {
+        .Steps(steps) => { for item in base { numbers.push(step_of(steps, item, group.items.len(), date1904)) } }
+        .Picked(places) => { for i in 0..base.len() { numbers.push(if i < places.len() { std.num.min(places[i], last) } else { last }) } }
+    }
+    ShownNumbers { base: group.base, numbers: .Some(numbers) }
+}

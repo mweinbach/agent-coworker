@@ -1,0 +1,404 @@
+/// What a person or a model asks for, as the operations write it in JSON.
+///
+/// The names of the settings are those of the operations. A setting that is `null` counts as not given, unless its type is an
+/// option in an option: there `null` takes away what is set, and is `.Some(.None)`.
+namespace sheet_pivots
+
+/// The name of an item, which may be written as a number.
+@derive(Eq, Show)
+pub enum Label {
+    Bool(bool)
+    Number(f64)
+    Text(str)
+}
+
+pub fn Label.text(label: Label) -> str {
+    match label {
+        .Bool(v) => sheet_model.bool_text(v)
+        .Number(v) => sheet_model.general(v)
+        .Text(text) => text.clone()
+    }
+}
+
+@derive(Eq, Show)
+pub enum ValueWish {
+    /// The name of a value that is there, or of a field.
+    Name(str)
+    Full(FullValue)
+}
+
+@derive(Eq, Show, Default)
+pub struct FullValue {
+    pub field: str = ""
+    pub function: Option<str> = .None
+    pub name: Option<str> = .None
+    pub show_as: Option<str> = .None
+    pub base_field: Option<str> = .None
+    pub base_item: Option<Label> = .None
+    pub number_format: Option<Option<str>> = .None
+}
+
+@derive(Eq, Show)
+pub enum Subtotals { Flag(bool), Functions(Vec<str>) }
+
+@derive(Eq, Show)
+pub enum Collapsed { All(bool), Items(Vec<Label>) }
+
+@derive(Eq, Show)
+pub enum GroupSize { Step(f64), One(str), Several(Vec<str>) }
+
+@derive(Eq, Show, Default)
+pub struct GroupWish {
+    pub by: Option<GroupSize> = .None
+    /// Where the steps start and end, as numbers or dates. Values from the end on are not grouped.
+    pub start: Option<Label> = .None
+    pub end: Option<Label> = .None
+    /// Groups by name with their items.
+    pub groups: Option<Vec<NamedItems>> = .None
+}
+
+/// A group with its items. They come in the order of their names, each once.
+@derive(Eq, Show)
+pub struct NamedItems { pub name: str, pub items: Vec<Label> }
+
+/// An item of a field, by their names.
+@derive(Eq, Show)
+pub struct NamedLabel { pub name: str, pub label: Label }
+
+/// Something that calculates with others, by its name. No formula removes it.
+@derive(Eq, Show)
+pub struct NamedFormula { pub name: str, pub formula: Option<str> }
+
+/// A filter as a person or a model asks for it.
+@derive(Eq, Show, Default)
+pub struct FilterWish {
+    /// "label", "date", "value", "top", or "bottom".
+    pub by: str = ""
+    /// How to compare, or the span of time.
+    pub is: Option<str> = .None
+    pub value: Option<Label> = .None
+    /// The other end for "between".
+    pub and: Option<Label> = .None
+    /// The value of the pivot table that is compared.
+    pub of: Option<str> = .None
+    pub count: Option<f64> = .None
+    pub percent: Option<f64> = .None
+    pub sum: Option<f64> = .None
+}
+
+@derive(Eq, Show, Default)
+pub struct FieldWish {
+    pub sort: Option<str> = .None
+    pub sort_by: Option<Option<str>> = .None
+    /// The one column or row that `sort_by` looks at: fields of the other axis with an item of each.
+    pub sort_in: Option<Vec<NamedLabel>> = .None
+    /// Filters by label, date, value, or rank. The JSON has one, or a list of them.
+    pub filter: Option<Option<Vec<FilterWish>>> = .None
+    /// Exactly these items are shown.
+    pub show: Option<Vec<Label>> = .None
+    /// Exactly these items are hidden.
+    pub hide: Option<Vec<Label>> = .None
+    /// The items in the order they should have.
+    pub order: Option<Vec<Label>> = .None
+    pub collapsed: Option<Collapsed> = .None
+    pub subtotals: Option<Subtotals> = .None
+    pub caption: Option<Option<str>> = .None
+    pub show_empty: Option<bool> = .None
+    /// Items that calculate with others of the field.
+    pub calculated: Option<Vec<NamedFormula>> = .None
+    pub group: Option<Option<GroupWish>> = .None
+    /// The form of its labels, as for the whole table.
+    pub layout: Option<str> = .None
+    /// Whether its subtotals stand at the "top" or "bottom" of their items.
+    pub subtotals_at: Option<str> = .None
+    pub repeat_labels: Option<bool> = .None
+    pub blank_lines: Option<bool> = .None
+}
+
+/// What should be different about one field.
+@derive(Eq, Show)
+pub struct NamedField { pub name: str, pub wish: FieldWish }
+
+/// What should be different. What is not given stays as it is.
+@derive(Eq, Show, Default)
+pub struct Wish {
+    pub rows: Option<Vec<str>> = .None
+    pub columns: Option<Vec<str>> = .None
+    pub filters: Option<Vec<str>> = .None
+    pub values: Option<Vec<ValueWish>> = .None
+    /// In the order of their names, each once.
+    pub fields: Vec<NamedField> = []
+    /// Fields that calculate with others, in the order of their names.
+    pub calculated: Vec<NamedFormula> = []
+    pub layout: Option<str> = .None
+    pub total_row: Option<bool> = .None
+    pub total_column: Option<bool> = .None
+    pub subtotals: Option<str> = .None
+    pub repeat_labels: Option<bool> = .None
+    pub blank_lines: Option<bool> = .None
+    pub merge_labels: Option<bool> = .None
+    pub style: Option<str> = .None
+    pub row_stripes: Option<bool> = .None
+    pub column_stripes: Option<bool> = .None
+}
+
+const WISH_KEYS: [str; 16] = ["rows", "columns", "filters", "values", "fields", "calculated", "layout", "total_row", "total_column", "subtotals", "repeat_labels", "blank_lines", "merge_labels", "style", "row_stripes", "column_stripes"]
+const FIELD_KEYS: [str; 17] = ["sort", "sort_by", "sort_in", "filter", "show", "hide", "order", "collapsed", "subtotals", "caption", "show_empty", "calculated", "group", "layout", "subtotals_at", "repeat_labels", "blank_lines"]
+const GROUP_KEYS: [str; 4] = ["by", "start", "end", "groups"]
+const FILTER_KEYS: [str; 8] = ["by", "is", "value", "and", "of", "count", "percent", "sum"]
+const VALUE_KEYS: [str; 7] = ["field", "function", "name", "show_as", "base_field", "base_item", "number_format"]
+
+fn is_known(key: str, known: [str]) -> bool {
+    for own in known { if own == key { return true } }
+    false
+}
+
+fn unknown_key(key: str, known: [str]) -> Error {
+    let names = ""
+    for i in 0..known.len() {
+        if i > 0 { names.push(", ") }
+        names.push("`${known[i]}`")
+    }
+    error("unknown field `$key`, expected one of $names")
+}
+
+/// What JSON is, in a message.
+fn words_of_json(v: std.json.Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool { value } => "boolean `$value`"
+        .Number { .. } => {
+            let text = v.encode()
+            if text.contains(".") || text.contains("e") || text.contains("E") { "floating point `$text`" } else { "integer `$text`" }
+        }
+        .Str { value } => "string \"$value\""
+        .List { .. } => "sequence"
+        .Object { .. } => "map"
+    }
+}
+
+fn wrong_type(v: std.json.Value, wanted: str) -> Error { error("invalid type: ${words_of_json(v)}, expected $wanted") }
+
+fn no_variant(name: str) -> Error { error("data did not match any variant of untagged enum $name") }
+
+/// Refuses what isn't an object, and keys that aren't known.
+fn check_object(v: std.json.Value, name: str, known: [str]) fails { Error } {
+    let .Object { keys, .. } = v else { fail wrong_type(v, "struct $name") }
+    for i in 0..keys.len() { if !is_known(keys[i], known) { fail unknown_key(keys[i], known) } }
+}
+
+fn text_from(v: std.json.Value) -> str fails { Error } { v.as_str() ?? fail wrong_type(v, "a string") }
+
+fn bool_from(v: std.json.Value) -> bool fails { Error } { v.as_bool() ?? fail wrong_type(v, "a boolean") }
+
+fn float_from(v: std.json.Value) -> f64 fails { Error } { v.as_f64() ?? fail wrong_type(v, "f64") }
+
+/// A setting that is there and isn't `null`.
+fn given(v: std.json.Value, key: str) -> Option<view std.json.Value> {
+    let own = v.get_view(key)?
+    if own.is_null() { .None } else { .Some(own) }
+}
+
+fn some_text(v: std.json.Value, key: str) -> Option<str> fails { Error } {
+    match given(v, key) { .Some(own) => .Some(text_from(own)?), .None => .None }
+}
+
+fn some_bool(v: std.json.Value, key: str) -> Option<bool> fails { Error } {
+    match given(v, key) { .Some(own) => .Some(bool_from(own)?), .None => .None }
+}
+
+fn some_float(v: std.json.Value, key: str) -> Option<f64> fails { Error } {
+    match given(v, key) { .Some(own) => .Some(float_from(own)?), .None => .None }
+}
+
+fn some_label(v: std.json.Value, key: str) -> Option<Label> fails { Error } {
+    match given(v, key) { .Some(own) => .Some(Label.from_json(own)?), .None => .None }
+}
+
+/// A text for which `null` means something.
+fn text_or_null(v: std.json.Value, key: str) -> Option<Option<str>> fails { Error } {
+    if v.get_view(key).is_none() { .None } else { .Some(some_text(v, key)?) }
+}
+
+fn check_list(v: std.json.Value) -> u64 fails { Error } {
+    if !v.is_array() { fail wrong_type(v, "a sequence") }
+    v.len()
+}
+
+fn texts_from(v: std.json.Value) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for i in 0..check_list(v)? { if v.at_view(i) is .Some(own) { out.push(text_from(own)?) } }
+    out
+}
+
+fn some_texts(v: std.json.Value, key: str) -> Option<Vec<str>> fails { Error } {
+    match given(v, key) { .Some(own) => .Some(texts_from(own)?), .None => .None }
+}
+
+fn labels_from(v: std.json.Value) -> Vec<Label> fails { Error } {
+    let out: Vec<Label> = []
+    for i in 0..check_list(v)? { if v.at_view(i) is .Some(own) { out.push(Label.from_json(own)?) } }
+    out
+}
+
+fn some_labels(v: std.json.Value, key: str) -> Option<Vec<Label>> fails { Error } {
+    match given(v, key) { .Some(own) => .Some(labels_from(own)?), .None => .None }
+}
+
+/// The keys of an object in their order, each once.
+fn sorted_keys(v: std.json.Value) -> Vec<str> fails { Error } {
+    let .Object { keys, .. } = v else { fail wrong_type(v, "a map") }
+    let out: Vec<str> = []
+    for i in 0..keys.len() { out.push(keys[i].clone()) }
+    out.sort()
+    out.dedup()
+    out
+}
+
+fn formulas_from(v: std.json.Value) -> Vec<NamedFormula> fails { Error } {
+    let out: Vec<NamedFormula> = []
+    for name in sorted_keys(v)? { out.push(NamedFormula { name: name.clone(), formula: some_text(v, name)? }) }
+    out
+}
+
+pub fn Label.from_json(v: std.json.Value) -> Label fails { Error } {
+    match v {
+        .Bool { value } => .Bool(value)
+        .Number { .. } => .Number(v.as_f64() ?? fail no_variant("Label"))
+        .Str { value } => .Text(value.clone())
+        _ => fail no_variant("Label")
+    }
+}
+
+fn ValueWish.from_json(v: std.json.Value) -> ValueWish fails { Error } {
+    if v.as_str() is .Some(name) { return .Name(name) }
+    .Full(FullValue.from_json(v) catch { Error { .. } => fail no_variant("ValueWish") })
+}
+
+fn FullValue.from_json(v: std.json.Value) -> FullValue fails { Error } {
+    check_object(v, "FullValue", VALUE_KEYS)?
+    FullValue {
+        field: text_from(v.get_view("field") ?? fail error("missing field `field`"))?, function: some_text(v, "function")?
+        name: some_text(v, "name")?, show_as: some_text(v, "show_as")?, base_field: some_text(v, "base_field")?
+        base_item: some_label(v, "base_item")?, number_format: text_or_null(v, "number_format")?
+    }
+}
+
+fn group_size_from(v: std.json.Value) -> GroupSize fails { Error } {
+    if v.is_number() { return .Step(float_from(v)?) }
+    if v.as_str() is .Some(name) { return .One(name) }
+    .Several(texts_from(v) catch { Error { .. } => fail no_variant("GroupSize") })
+}
+
+pub fn GroupWish.from_json(v: std.json.Value) -> GroupWish fails { Error } {
+    check_object(v, "GroupWish", GROUP_KEYS)?
+    let wish = GroupWish { start: some_label(v, "start")?, end: some_label(v, "end")? }
+    if given(v, "by") is .Some(own) { wish.by = .Some(group_size_from(own)?) }
+    if given(v, "groups") is .Some(groups) {
+        let list: Vec<NamedItems> = []
+        for name in sorted_keys(groups)? { if groups.get_view(name) is .Some(own) { list.push(NamedItems { name: name.clone(), items: labels_from(own)? }) } }
+        wish.groups = .Some(list)
+    }
+    wish
+}
+
+pub fn FilterWish.from_json(v: std.json.Value) -> FilterWish fails { Error } {
+    check_object(v, "FilterWish", FILTER_KEYS)?
+    FilterWish {
+        by: text_from(v.get_view("by") ?? fail error("missing field `by`"))?, is: some_text(v, "is")?, value: some_label(v, "value")?
+        and: some_label(v, "and")?, of: some_text(v, "of")?, count: some_float(v, "count")?, percent: some_float(v, "percent")?
+        sum: some_float(v, "sum")?
+    }
+}
+
+/// One filter, or a list of them.
+pub fn filters_from_json(v: std.json.Value) -> Vec<FilterWish> fails { Error } {
+    if v.is_object() { return [FilterWish.from_json(v) catch { Error { .. } => fail no_variant("FilterWishes") }] }
+    if !v.is_array() { fail no_variant("FilterWishes") }
+    let out: Vec<FilterWish> = []
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(own) { out.push(FilterWish.from_json(own) catch { Error { .. } => fail no_variant("FilterWishes") }) }
+    }
+    out
+}
+
+fn push_label(mut out: std.bytes.Bytes, label: Option<Label>) {
+    match label {
+        .Some(.Bool(v)) => out.push_str(if v { "true" } else { "false" })
+        .Some(.Number(v)) => out.push_str(std.json.Value.from_f64(v).encode())
+        .Some(.Text(text)) => std.json.push_str(mut out, text)
+        .None => out.push_str("null")
+    }
+}
+
+/// Adds the filter as JSON, with all its keys.
+pub fn FilterWish.push_json(wish: FilterWish, mut out: std.bytes.Bytes) {
+    out.push_str("{\"by\":")
+    push_label(mut out, .Some(.Text(wish.by.clone())))
+    let texts = [("is", wish.is.clone()), ("of", wish.of.clone())]
+    let numbers = [("count", wish.count), ("percent", wish.percent), ("sum", wish.sum)]
+    for i in 0..2 {
+        out.push_str(",\"${texts[i].0}\":")
+        push_label(mut out, match texts[i].1 { .Some(text) => .Some(.Text(text.clone())), .None => .None })
+        if i > 0 { break }
+        out.push_str(",\"value\":")
+        push_label(mut out, wish.value)
+        out.push_str(",\"and\":")
+        push_label(mut out, wish.and)
+    }
+    for (name, number) in numbers {
+        out.push_str(",\"$name\":")
+        push_label(mut out, match number { .Some(v) => .Some(.Number(v)), .None => .None })
+    }
+    out.push_byte('}')
+}
+
+pub fn FieldWish.from_json(v: std.json.Value) -> FieldWish fails { Error } {
+    check_object(v, "FieldWish", FIELD_KEYS)?
+    let wish = FieldWish {
+        sort: some_text(v, "sort")?, sort_by: text_or_null(v, "sort_by")?, show: some_labels(v, "show")?, hide: some_labels(v, "hide")?
+        order: some_labels(v, "order")?, caption: text_or_null(v, "caption")?, show_empty: some_bool(v, "show_empty")?
+        layout: some_text(v, "layout")?, subtotals_at: some_text(v, "subtotals_at")?, repeat_labels: some_bool(v, "repeat_labels")?
+        blank_lines: some_bool(v, "blank_lines")?
+    }
+    if given(v, "sort_in") is .Some(own) {
+        let list: Vec<NamedLabel> = []
+        for name in sorted_keys(own)? { if own.get_view(name) is .Some(label) { list.push(NamedLabel { name: name.clone(), label: Label.from_json(label)? }) } }
+        wish.sort_in = .Some(list)
+    }
+    if v.get_view("filter").is_some() {
+        wish.filter = .Some(match given(v, "filter") { .Some(own) => .Some(filters_from_json(own)?), .None => .None })
+    }
+    if v.get_view("group").is_some() {
+        wish.group = .Some(match given(v, "group") { .Some(own) => .Some(GroupWish.from_json(own)?), .None => .None })
+    }
+    if given(v, "collapsed") is .Some(own) {
+        wish.collapsed = .Some(if own.as_bool() is .Some(all) { .All(all) } else { .Items(labels_from(own) catch { Error { .. } => fail no_variant("Collapsed") }) })
+    }
+    if given(v, "subtotals") is .Some(own) {
+        wish.subtotals = .Some(if own.as_bool() is .Some(flag) { .Flag(flag) } else { .Functions(texts_from(own) catch { Error { .. } => fail no_variant("Subtotals") }) })
+    }
+    if given(v, "calculated") is .Some(own) { wish.calculated = .Some(formulas_from(own)?) }
+    wish
+}
+
+/// Reads a wish. The texts of the errors are those that Rust's readers give.
+pub fn Wish.from_json(v: std.json.Value) -> Wish fails { Error } {
+    check_object(v, "Wish", WISH_KEYS)?
+    let wish = Wish {
+        rows: some_texts(v, "rows")?, columns: some_texts(v, "columns")?, filters: some_texts(v, "filters")?, layout: some_text(v, "layout")?
+        total_row: some_bool(v, "total_row")?, total_column: some_bool(v, "total_column")?, subtotals: some_text(v, "subtotals")?
+        repeat_labels: some_bool(v, "repeat_labels")?, blank_lines: some_bool(v, "blank_lines")?, merge_labels: some_bool(v, "merge_labels")?
+        style: some_text(v, "style")?, row_stripes: some_bool(v, "row_stripes")?, column_stripes: some_bool(v, "column_stripes")?
+    }
+    if given(v, "values") is .Some(own) {
+        let list: Vec<ValueWish> = []
+        for i in 0..check_list(own)? { if own.at_view(i) is .Some(value) { list.push(ValueWish.from_json(value)?) } }
+        wish.values = .Some(list)
+    }
+    if v.get_view("fields") is .Some(own) {
+        for name in sorted_keys(own)? { if own.get_view(name) is .Some(field) { wish.fields.push(NamedField { name: name.clone(), wish: FieldWish.from_json(field)? }) } }
+    }
+    if v.get_view("calculated") is .Some(own) { wish.calculated = formulas_from(own)? }
+    wish
+}

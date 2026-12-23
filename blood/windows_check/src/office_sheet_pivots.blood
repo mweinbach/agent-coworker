@@ -1,4 +1,44 @@
 namespace windows_check
 
+@derive(Copy)
+struct NoFormats {}
+
+impl sheet_pivots.Formats for NoFormats {
+    fn code(_formats: NoFormats, _id: u32) -> str { "General" }
+
+    fn id(mut _formats: NoFormats, _code: str) -> u32 { 0 }
+}
+
+fn fill_pivots() -> u64 fails { sheet_pivots.Error, office_files.Error } {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    let formats = NoFormats {}
+    let package = office_files.Package.open([], .Sheet)?
+    let _ = sheet_pivots.read_all(package, package.read_xml("xl/workbook.xml")?, "xl/workbook.xml", formats, mut book)?
+    let place = sheet_pivots.find(book, "PivotTable1", .None)?
+    let pivot = book.sheets[place.sheet.to_u64()].pivots[place.pivot.to_u64()].clone()
+    let known = book.pivot_caches[pivot.cache.to_u64()].clone()
+    let filled = sheet_pivots.from_records(known.clone(), "<r/>", false)?
+    let fresh = sheet_pivots.from_source(known, book) { _field => true }?
+    let moved = sheet_pivots.moves(known, fresh.cache, fresh.origin)
+    let _ = sheet_pivots.rebase(pivot, known, fresh.origin, moved)
+    let cache = filled.cache.clone()
+    let wish = sheet_pivots.Wish.from_json(.Null)?
+    let _ = sheet_pivots.apply(mut pivot, mut cache, wish)?
+    let _ = sheet_pivots.lay_out(mut pivot, cache, filled.data, sheet_formulas.Moment {})?
+    let _ = sheet_pivots.items_with_data(pivot, cache, filled.data, 0, 45_000.0)?
+    let other = pivot.clone()
+    let _ = sheet_pivots.choose_like(mut pivot, cache, 0, other)?
+    let _ = sheet_pivots.describe(pivot, cache)
+    let _ = sheet_pivots.PivotParts.named("PivotStyleLight16", sheet_model.Theme.usual())
+    let _ = sheet_pivots.find_rows(book, .None, cache.source, "a.xlsx")?
+    let table = sheet_pivots.new_table()?
+    let changes: Option<sheet_pivots.Changes> = .None
+    let _ = sheet_pivots.write_table(mut table, pivot, cache, changes, 45_000.0, mut formats)?
+    let definition = sheet_pivots.new_cache()?
+    let _ = sheet_pivots.write_cache(mut definition, cache, filled.data, fresh.origin, false, mut formats)?
+    let _ = sheet_pivots.write_records(cache, filled.data, false, 1_000)
+    cache.fields.len()
+}
+
 /// The biggest entry points of `sheet_pivots`, so that they are compiled.
-fn check_sheet_pivots() {}
+fn check_sheet_pivots() { let _ = fill_pivots() catch { sheet_pivots.Error { .. } => 0, office_files.Error { .. } => 0 } }

@@ -1,0 +1,29 @@
+/// The pivot tables of a workbook.
+namespace sheet_pivots
+
+/// Where a pivot table is: its sheet, and its number there.
+@derive(Copy, Eq, Show)
+pub struct PivotPlace { pub sheet: u32, pub pivot: u32 }
+
+/// The places of all pivot tables, sheet by sheet.
+pub fn all(book: sheet_model.Workbook) -> Vec<PivotPlace> {
+    let out: Vec<PivotPlace> = []
+    for i in 0..book.sheets.len() { for j in 0..book.sheets[i].pivots.len() { out.push(PivotPlace { sheet: i.to_u32(), pivot: j.to_u32() }) } }
+    out
+}
+
+/// The pivot table with a name. Several sheets can have one with the same name.
+pub fn find(book: sheet_model.Workbook, name: str, sheet: Option<u32>) -> PivotPlace fails { Error } {
+    let found: Option<PivotPlace> = .None
+    let names: Vec<str> = []
+    for place in all(book) {
+        let pivot = book.sheets[place.sheet.to_u64()].pivots[place.pivot.to_u64()]
+        if names.len() < 40 { names.push("\"${pivot.name}\" on \"${book.sheets[place.sheet.to_u64()].name}\"") }
+        if (sheet ?? place.sheet) != place.sheet || !sheet_formulas.same_name(pivot.name, name) { continue }
+        if found.is_some() { fail error("Several pivot tables have the name \"$name\". Say which sheet with \"sheet\".") }
+        found = .Some(place)
+    }
+    if found is .Some(place) { return place }
+    if names.is_empty() { fail error("The workbook has no pivot tables.") }
+    fail error("There is no pivot table \"$name\" there. There are ${std.text.join(names, ", ")}.")
+}

@@ -1,0 +1,204 @@
+/// Numbers for the different values of a field.
+namespace sheet_pivots
+
+/// Slots that are looked at before the table gets a new shape. Usual data needs a few.
+const MAX_TRIES: u64 = 48
+/// The table grows no more for values that were chosen to land on the same slot.
+const MAX_SLOTS: u64 = 33_554_432
+
+/// Items with a number for each. Text is compared without upper and lower case, and zero with a minus sign is zero.
+///
+/// The values come from strangers, so a table that fills badly is made anew with another start for its hashes.
+struct Interner {
+    items: Vec<sheet_model.CacheItem> = []
+    /// The upper half of a slot is a part of the hash, the lower one the number of the item and one more. Zero is free.
+    slots: Vec<u64> = []
+    /// Items in the table. Later ones that are the same as others aren't.
+    count: u64 = 0
+    seed: u64 = 0
+}
+
+fn Interner.new(move items: Vec<sheet_model.CacheItem>) -> Interner {
+    let own = Interner { items: items }
+    let size: u64 = 64
+    while size < own.items.len() * 2 { size *= 2 }
+    own.build(size)
+    own
+}
+
+/// The part of a slot that is the hash.
+@inline
+fn tag_of(hash: u64) -> u64 { hash & 0xffff_ffff_0000_0000 }
+
+@inline
+fn slot_of(hash: u64, mask: u64) -> u64 { (hash >> 32) & mask }
+
+@inline
+fn mixed(value: u64, seed: u64) -> u64 {
+    let h = (value ^ seed).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    h = (h ^ (h >> 32)).wrapping_mul(0xd6e8_feb8_6659_fd93)
+    h ^ (h >> 32)
+}
+
+@inline
+fn number_bits(v: f64) -> u64 { (v + 0.0).to_bits() }
+
+/// What two texts have in common when only their case differs.
+fn folded(text: str) -> str { std.text.lower(text) }
+
+fn is_plain(b: [u8]) -> bool {
+    for i in 0..b.len { if b[i] >= 0x80 { return false } }
+    true
+}
+
+fn text_hash(text: str, seed: u64) -> u64 {
+    let b: [u8] = text
+    if !is_plain(b) {
+        let own = folded(text)
+        return folded_hash(own, seed)
+    }
+    folded_hash(b, seed)
+}
+
+/// The hash of bytes, of which A to Z count as a to z.
+fn folded_hash(b: [u8], seed: u64) -> u64 {
+    let h = mixed(b.len, seed ^ 0x51)
+    let word: u64 = 0
+    let size: u64 = 0
+    for i in 0..b.len {
+        word = word << 8 | sheet_model.ascii_lower(b[i]).to_u64()
+        size += 1
+        if size == 8 {
+            h = mixed(word, h)
+            word = 0
+            size = 0
+        }
+    }
+    if size > 0 { h = mixed(word, h) }
+    h
+}
+
+fn is_same_text(a: str, b: str) -> bool {
+    let x: [u8] = a
+    let y: [u8] = b
+    if x.len == y.len {
+        let is_same = true
+        for i in 0..x.len { is_same = is_same && sheet_model.ascii_lower(x[i]) == sheet_model.ascii_lower(y[i]) }
+        if is_same { return true }
+    }
+    if is_plain(x) && is_plain(y) { return false }
+    folded(a) == folded(b)
+}
+
+fn item_hash(item: sheet_model.CacheItem, seed: u64) -> u64 {
+    match item {
+        .Number(v) => mixed(number_bits(v), seed)
+        .Date(v) => mixed(number_bits(v), seed ^ 0xd)
+        .Text(text) => text_hash(text, seed)
+        .Blank => mixed(1, seed ^ 0xb)
+        .Bool(v) => mixed(if v { 3 } else { 2 }, seed ^ 0xb)
+        .Error(e) => text_hash(e.name(), seed ^ 0xe)
+    }
+}
+
+/// Whether two values count as the same item.
+fn is_same_item(a: sheet_model.CacheItem, b: sheet_model.CacheItem) -> bool {
+    match a {
+        .Number(v) => { if b is .Number(w) { number_bits(v) == number_bits(w) } else { false } }
+        .Date(v) => { if b is .Date(w) { number_bits(v) == number_bits(w) } else { false } }
+        .Text(text) => { if b is .Text(other) { is_same_text(text, other) } else { false } }
+        .Blank => b is .Blank
+        .Bool(v) => { if b is .Bool(w) { v == w } else { false } }
+        .Error(e) => { if b is .Error(other) { e == other } else { false } }
+    }
+}
+
+/// Puts all items into a new table with at least so many slots.
+fn Interner.build(mut n: Interner, size: u64) {
+    let wanted = size
+    loop {
+        n.slots = Vec.filled(wanted, 0)
+        n.count = 0
+        let is_good = for i in 0..n.items.len() { if !n.place(item_hash(n.items[i], n.seed), i) { break false } } else { true }
+        if is_good { return }
+        n.seed = mixed(n.seed, 0x7f4a_7c15)
+        if wanted < MAX_SLOTS { wanted *= 2 }
+    }
+}
+
+/// Puts one item into the table unless the same is there. False when there is no slot nearby.
+fn Interner.place(mut n: Interner, hash: u64, at: u64) -> bool {
+    let mask = n.slots.len() - 1
+    let slot = slot_of(hash, mask)
+    let most = if n.slots.len() < MAX_SLOTS { MAX_TRIES } else { n.slots.len() }
+    for _ in 0..most {
+        let own = n.slots[slot]
+        if own == 0 {
+            n.slots[slot] = tag_of(hash) | (at + 1)
+            n.count += 1
+            return true
+        }
+        if tag_of(own) == tag_of(hash) && is_same_item(n.items[(own & 0xffff_ffff) - 1], n.items[at]) { return true }
+        slot = (slot + 1) & mask
+    }
+    false
+}
+
+/// What is known about a value: its number, or a free slot, or that the table is too full there.
+@derive(Copy)
+enum Known { Number(u32), Free(u64), Crowded }
+
+fn Interner.look(n: Interner, hash: u64, is_it: |sheet_model.CacheItem| -> bool) -> Known {
+    let mask = n.slots.len() - 1
+    let slot = slot_of(hash, mask)
+    let most = if n.slots.len() < MAX_SLOTS { MAX_TRIES } else { n.slots.len() }
+    for _ in 0..most {
+        let own = n.slots[slot]
+        if own == 0 { return .Free(slot) }
+        if tag_of(own) == tag_of(hash) && is_it(n.items[(own & 0xffff_ffff) - 1]) { return .Number((own & 0xffff_ffff).to_u32() - 1) }
+        slot = (slot + 1) & mask
+    }
+    .Crowded
+}
+
+/// The number of a value that is there.
+fn Interner.find(n: Interner, item: sheet_model.CacheItem) -> Option<u32> {
+    let known = n.look(item_hash(item, n.seed)) { own => is_same_item(own, item) }
+    if known is .Number(at) { .Some(at) } else { .None }
+}
+
+/// Adds an item that is not there yet.
+fn Interner.push(mut n: Interner, move item: sheet_model.CacheItem, hash: u64, known: Known) -> u32 {
+    let at = n.items.len()
+    n.items.push(item)
+    if known is .Free(slot) && (n.count + 1) * 2 <= n.slots.len() {
+        n.slots[slot] = tag_of(hash) | (at + 1)
+        n.count += 1
+    } else {
+        n.build(n.slots.len() * 2)
+    }
+    at.to_u32()
+}
+
+/// The number of a value, which is added when it is new.
+fn Interner.number(mut n: Interner, move item: sheet_model.CacheItem) -> u32 {
+    let hash = item_hash(item, n.seed)
+    let known = n.look(hash) { own => is_same_item(own, item) }
+    if known is .Number(at) { return at }
+    n.push(item, hash, known)
+}
+
+fn Interner.number_of_text(mut n: Interner, text: str) -> u32 {
+    let hash = text_hash(text, n.seed)
+    let known = n.look(hash) { own => if own is .Text(other) { is_same_text(other, text) } else { false } }
+    if known is .Number(at) { return at }
+    n.push(.Text(text.clone()), hash, known)
+}
+
+fn Interner.number_of_float(mut n: Interner, v: f64) -> u32 {
+    let bits = number_bits(v)
+    let hash = mixed(bits, n.seed)
+    let known = n.look(hash) { own => if own is .Number(other) { number_bits(other) == bits } else { false } }
+    if known is .Number(at) { return at }
+    n.push(.Number(v), hash, known)
+}

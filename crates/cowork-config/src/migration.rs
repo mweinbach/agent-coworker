@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::error::{ConfigError, Result};
+use crate::file_lock::{FileLockOptions, file_lock_root_for_cowork_home, with_file_lock_sync};
 use crate::paths::{
     env_map_from_process, host_platform, is_confined_below, resolve_home_dir,
     write_text_file_atomic,
@@ -54,6 +55,22 @@ struct ScopePaths {
     target_config_file: PathBuf,
     source_mcp_file: PathBuf,
     target_mcp_file: PathBuf,
+    /// `0600` for the user's config, which can hold credentials.
+    config_mode: Option<u32>,
+    lock_root: PathBuf,
+}
+
+/// Runs `change` under the lock a running app takes for `target_file`.
+fn with_target_lock<T>(
+    target_file: &Path,
+    lock_root: &Path,
+    change: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let options = FileLockOptions {
+        lock_root: Some(lock_root.to_path_buf()),
+        ..Default::default()
+    };
+    with_file_lock_sync(target_file, change, options)
 }
 
 fn read_json_object_if_exists(path: &Path) -> Result<Option<Map<String, Value>>> {
@@ -104,18 +121,29 @@ fn merge_json_preserving_target(
     (out, imported, skipped_conflicts)
 }
 
-fn migrate_json_config(source_file: &Path, target_file: &Path) -> Result<(usize, usize)> {
-    let Some(source) = read_json_object_if_exists(source_file)? else {
+fn migrate_json_config(paths: &ScopePaths) -> Result<(usize, usize)> {
+    let Some(source) = read_json_object_if_exists(&paths.source_config_file)? else {
         return Ok((0, 0));
     };
+    let target_file = &paths.target_config_file;
+    with_target_lock(target_file, &paths.lock_root, || {
+        merge_json_config(&source, target_file, paths.config_mode)
+    })
+}
+
+fn merge_json_config(
+    source: &Map<String, Value>,
+    target_file: &Path,
+    mode: Option<u32>,
+) -> Result<(usize, usize)> {
     let target = read_json_object_if_exists(target_file)?.unwrap_or_default();
-    let (merged, imported, skipped) = merge_json_preserving_target(&source, &target);
+    let (merged, imported, skipped) = merge_json_preserving_target(source, &target);
     let payload = format!(
         "{}\n",
         serde_json::to_string_pretty(&Value::Object(merged))
             .map_err(|e| ConfigError::Validation(e.to_string()))?
     );
-    write_text_file_atomic(target_file, &payload, None)?;
+    write_text_file_atomic(target_file, &payload, mode)?;
     Ok((imported, skipped))
 }
 
@@ -278,10 +306,17 @@ fn read_mcp_servers_if_exists(path: &Path) -> Result<Option<Vec<Value>>> {
     Ok(Some(servers))
 }
 
-fn migrate_mcp_servers(source_file: &Path, target_file: &Path) -> Result<(usize, usize)> {
-    let Some(source_servers) = read_mcp_servers_if_exists(source_file)? else {
+fn migrate_mcp_servers(paths: &ScopePaths) -> Result<(usize, usize)> {
+    let Some(source_servers) = read_mcp_servers_if_exists(&paths.source_mcp_file)? else {
         return Ok((0, 0));
     };
+    let target_file = &paths.target_mcp_file;
+    with_target_lock(target_file, &paths.lock_root, || {
+        merge_mcp_servers(source_servers, target_file)
+    })
+}
+
+fn merge_mcp_servers(source_servers: Vec<Value>, target_file: &Path) -> Result<(usize, usize)> {
     let target_servers = read_mcp_servers_if_exists(target_file)?.unwrap_or_default();
     let mut existing_names: HashSet<String> = target_servers
         .iter()
@@ -382,6 +417,23 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Copies a file with `copy`. If that fails, nothing stays at `target`: a rerun would take half a
+/// copy for an already migrated file.
+fn copy_file_with(
+    source: &Path,
+    target: &Path,
+    copy: impl Fn(&Path, &Path) -> std::io::Result<u64>,
+) -> Result<()> {
+    if let Err(copy_err) = copy(source, target) {
+        let _ = fs::remove_file(target);
+        return Err(ConfigError::Io {
+            path: target.to_path_buf(),
+            source: copy_err,
+        });
+    }
+    Ok(())
+}
+
 fn move_path(source: &Path, target: &Path) -> Result<()> {
     move_path_with(source, target, |from, to| fs::rename(from, to))
 }
@@ -432,10 +484,7 @@ fn move_path_with(
             source: s,
         })?;
     } else {
-        fs::copy(source, target).map_err(|s| ConfigError::Io {
-            path: target.to_path_buf(),
-            source: s,
-        })?;
+        copy_file_with(source, target, |from, to| fs::copy(from, to))?;
         fs::remove_file(source).map_err(|s| ConfigError::Io {
             path: source.to_path_buf(),
             source: s,
@@ -464,6 +513,11 @@ fn merge_directory_entries(
                 return Ok((0, 0));
             }
             if !meta.file_type().is_dir() {
+                // Without a warning, `.agent` would be archived with it.
+                warnings.push(format!(
+                    "Skipped directory migration: {} is not a directory",
+                    source_dir.display()
+                ));
                 return Ok((0, 0));
             }
         }
@@ -546,8 +600,9 @@ fn archive_source_dir(source_dir: &Path) -> Result<Option<String>> {
     Ok(Some(candidate.to_string_lossy().into_owned()))
 }
 
-fn migrate_scope(paths: ScopePaths) -> Result<AgentConfigMigrationScopeResult> {
-    let mut res = AgentConfigMigrationScopeResult {
+/// The result for a scope in which nothing was done.
+fn untouched(paths: &ScopePaths) -> AgentConfigMigrationScopeResult {
+    AgentConfigMigrationScopeResult {
         scope: paths.scope.to_string(),
         source_dir: paths.source_dir.to_string_lossy().into_owned(),
         target_dir: paths.target_dir.to_string_lossy().into_owned(),
@@ -559,8 +614,71 @@ fn migrate_scope(paths: ScopePaths) -> Result<AgentConfigMigrationScopeResult> {
         entries_imported: 0,
         entries_skipped_conflicts: 0,
         warnings: Vec::new(),
-    };
+    }
+}
 
+/// Moves the file `name` and, with it, `companion`, which only makes sense beside it.
+fn migrate_file(
+    paths: &ScopePaths,
+    name: &str,
+    companion: Option<&str>,
+    res: &mut AgentConfigMigrationScopeResult,
+) -> Result<()> {
+    let mut moves = Vec::new();
+    for file_name in std::iter::once(name).chain(companion) {
+        let src_file = paths.source_dir.join(file_name);
+        match fs::symlink_metadata(&src_file) {
+            Ok(_) => moves.push((src_file, paths.target_dir.join(file_name))),
+            // Without the file itself there is nothing to move.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && file_name == name => {
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(ConfigError::Io {
+                    path: src_file,
+                    source,
+                });
+            }
+        }
+    }
+    if let Some(root) = &paths.confine_root {
+        for (src_file, dst_file) in &moves {
+            if !is_confined_below(root, src_file) || !is_confined_below(root, dst_file) {
+                res.warnings.push(format!(
+                    "Skipped file migration: {} or {} is a link or resolves outside {}",
+                    src_file.display(),
+                    dst_file.display(),
+                    root.display()
+                ));
+                return Ok(());
+            }
+        }
+    }
+    // A companion at the target counts even if there is none to move: it belongs to another file.
+    let taken = std::iter::once(name)
+        .chain(companion)
+        .any(|file_name| fs::symlink_metadata(paths.target_dir.join(file_name)).is_ok());
+    if taken {
+        res.entries_skipped_conflicts += 1;
+        return Ok(());
+    }
+    // The companion goes first. If the file itself then can't follow, the companion goes back.
+    if let Some((src_file, dst_file)) = moves.get(1) {
+        move_path(src_file, dst_file)?;
+    }
+    if let Err(err) = move_path(&moves[0].0, &moves[0].1) {
+        if let Some((src_file, dst_file)) = moves.get(1) {
+            move_path(dst_file, src_file)?;
+        }
+        return Err(err);
+    }
+    res.entries_imported += 1;
+    Ok(())
+}
+
+fn migrate_scope(paths: ScopePaths) -> Result<AgentConfigMigrationScopeResult> {
+    let mut res = untouched(&paths);
     if !paths.source_dir.exists() {
         return Ok(res);
     }
@@ -592,7 +710,7 @@ fn migrate_scope(paths: ScopePaths) -> Result<AgentConfigMigrationScopeResult> {
         }
     }
 
-    match migrate_json_config(&paths.source_config_file, &paths.target_config_file) {
+    match migrate_json_config(&paths) {
         Ok((imp, skip)) => {
             res.config_imported = imp;
             res.config_skipped_conflicts = skip;
@@ -600,7 +718,7 @@ fn migrate_scope(paths: ScopePaths) -> Result<AgentConfigMigrationScopeResult> {
         Err(e) => res.warnings.push(format!("Skipped config migration: {e}")),
     }
 
-    match migrate_mcp_servers(&paths.source_mcp_file, &paths.target_mcp_file) {
+    match migrate_mcp_servers(&paths) {
         Ok((imp, skip)) => {
             res.mcp_imported = imp;
             res.mcp_skipped_conflicts = skip;
@@ -619,37 +737,15 @@ fn migrate_scope(paths: ScopePaths) -> Result<AgentConfigMigrationScopeResult> {
         res.entries_skipped_conflicts += skip;
     }
 
-    for file_name in ["AGENT.md", crate::paths::MEMORY_DB_FILE_NAME] {
-        let src_file = paths.source_dir.join(file_name);
-        let dst_file = paths.target_dir.join(file_name);
-        match fs::symlink_metadata(&src_file) {
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(source) => {
-                return Err(ConfigError::Io {
-                    path: src_file,
-                    source,
-                });
-            }
-        }
-        if let Some(root) = &paths.confine_root
-            && (!is_confined_below(root, &src_file) || !is_confined_below(root, &dst_file))
-        {
-            res.warnings.push(format!(
-                "Skipped file migration: {} or {} is a link or resolves outside {}",
-                src_file.display(),
-                dst_file.display(),
-                root.display()
-            ));
-            continue;
-        }
-        if fs::symlink_metadata(&dst_file).is_ok() {
-            res.entries_skipped_conflicts += 1;
-            continue;
-        }
-        move_path(&src_file, &dst_file)?;
-        res.entries_imported += 1;
-    }
+    migrate_file(&paths, "AGENT.md", None, &mut res)?;
+    // The newest memories can still be in the database's write-ahead log.
+    let memory_db = crate::paths::MEMORY_DB_FILE_NAME;
+    migrate_file(
+        &paths,
+        memory_db,
+        Some(&format!("{memory_db}-wal")),
+        &mut res,
+    )?;
 
     if res.warnings.is_empty() {
         res.archived_path = archive_source_dir(&paths.source_dir)?;
@@ -670,6 +766,7 @@ pub async fn migrate_agent_config(
         .homedir
         .unwrap_or_else(|| resolve_home_dir(&env, host_platform()));
 
+    let lock_root = file_lock_root_for_cowork_home(&homedir.join(".cowork"));
     let ws_source = cwd.join(".agent");
     let ws_target = cwd.join(".cowork");
     let workspace_paths = ScopePaths {
@@ -679,6 +776,8 @@ pub async fn migrate_agent_config(
         target_config_file: ws_target.join("config.json"),
         source_mcp_file: ws_source.join("mcp-servers.json"),
         target_mcp_file: ws_target.join("mcp-servers.json"),
+        config_mode: None,
+        lock_root: lock_root.clone(),
         source_dir: ws_source,
         target_dir: ws_target,
     };
@@ -692,23 +791,20 @@ pub async fn migrate_agent_config(
         target_config_file: user_target.join("config").join("config.json"),
         source_mcp_file: user_source.join("mcp-servers.json"),
         target_mcp_file: user_target.join("config").join("mcp-servers.json"),
+        config_mode: Some(0o600),
+        lock_root,
         source_dir: user_source,
         target_dir: user_target,
     };
 
-    // When `cwd` IS the user's home directory, `~/.agent` belongs to user-tier config
-    // (`~/.cowork/config/{config,mcp-servers}.json`). Migrate user-tier first so the workspace
-    // pass cannot move `~/.agent/config.json` to the wrong `~/.cowork/config.json` path and
-    // archive `~/.agent` before user-tier migration runs.
-    let (ws_res, user_res) = if crate::paths::same_path(&cwd, &homedir, host_platform()) {
-        let user_res = migrate_scope(user_paths)?;
-        let ws_res = migrate_scope(workspace_paths)?;
-        (ws_res, user_res)
+    // In the home folder both scopes are the same `.agent`, and it holds the user's settings. The
+    // workspace pass would take what the user's pass left behind to files nobody reads.
+    let ws_res = if crate::paths::same_path(&cwd, &homedir, host_platform()) {
+        untouched(&workspace_paths)
     } else {
-        let ws_res = migrate_scope(workspace_paths)?;
-        let user_res = migrate_scope(user_paths)?;
-        (ws_res, user_res)
+        migrate_scope(workspace_paths)?
     };
+    let user_res = migrate_scope(user_paths)?;
 
     Ok(AgentConfigMigrationResult {
         scopes: vec![ws_res, user_res],
@@ -871,6 +967,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_failed_file_copy_leaves_nothing_at_the_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, target) = (tmp.path().join("a"), tmp.path().join("b"));
+        fs::write(&source, "whole").unwrap();
+        let disk_full = |_: &Path, to: &Path| {
+            fs::write(to, "wh")?;
+            Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+        };
+        assert!(copy_file_with(&source, &target, disk_full).is_err());
+        assert!(!target.exists());
+        assert_eq!(fs::read_to_string(&source).unwrap(), "whole");
+    }
+
     fn write_json(path: &Path, value: &Value) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, serde_json::to_string_pretty(value).unwrap()).unwrap();
@@ -886,6 +996,8 @@ mod tests {
             target_config_file: target.join("config.json"),
             source_mcp_file: source.join("mcp-servers.json"),
             target_mcp_file: target.join("mcp-servers.json"),
+            config_mode: None,
+            lock_root: cwd.join("locks"),
             source_dir: source,
             target_dir: target,
         }
@@ -1006,5 +1118,145 @@ mod tests {
                 other => panic!("expected InvalidInput Io error, got {other:?}"),
             }
         }
+    }
+
+    async fn migrate(cwd: &Path, home: &Path) -> AgentConfigMigrationResult {
+        migrate_agent_config(MigrateAgentConfigOptions {
+            cwd: Some(cwd.to_path_buf()),
+            homedir: Some(home.to_path_buf()),
+        })
+        .await
+        .unwrap()
+    }
+
+    /// A home and a project next to each other.
+    fn home_and_project() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (home, project) = (root.join("home"), root.join("project"));
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        (tmp, home, project)
+    }
+
+    #[tokio::test]
+    async fn memory_database_and_its_wal_move_together_or_not_at_all() {
+        let (_tmp, home, project) = home_and_project();
+        for dir in [&home, &project] {
+            fs::create_dir_all(dir.join(".agent")).unwrap();
+            fs::write(dir.join(".agent/memory.sqlite"), "database").unwrap();
+            fs::write(dir.join(".agent/memory.sqlite-wal"), "latest").unwrap();
+        }
+        // Another database's log is already where the project's would go.
+        fs::create_dir_all(project.join(".cowork")).unwrap();
+        fs::write(project.join(".cowork/memory.sqlite-wal"), "other").unwrap();
+
+        let res = migrate(&project, &home).await;
+        let moved = |name: &str| fs::read_to_string(home.join(".cowork").join(name)).unwrap();
+        assert_eq!(moved("memory.sqlite"), "database");
+        assert_eq!(moved("memory.sqlite-wal"), "latest");
+        assert_eq!(res.scopes[1].entries_imported, 1);
+
+        assert!(!project.join(".cowork/memory.sqlite").exists());
+        assert_eq!(res.scopes[0].entries_skipped_conflicts, 1);
+        let kept = PathBuf::from(res.scopes[0].archived_path.as_ref().unwrap());
+        assert_eq!(
+            fs::read_to_string(kept.join("memory.sqlite-wal")).unwrap(),
+            "latest"
+        );
+    }
+
+    /// The user's pass leaves `.agent` in place when it had to skip something. The project's pass
+    /// must not then take the user's settings to a file nobody reads.
+    #[tokio::test]
+    async fn home_as_project_is_only_the_users() {
+        let (_tmp, home, _) = home_and_project();
+        write_json(
+            &home.join(".agent/config.json"),
+            &json!({ "userName": "Home" }),
+        );
+        write_json(
+            &home.join(".agent/mcp-servers.json"),
+            &json!({ "servers": [{ "name": "broken" }] }),
+        );
+
+        let res = migrate(&home, &home).await;
+        assert_eq!(res.scopes[1].config_imported, 1);
+        assert_eq!(res.scopes[1].warnings.len(), 1);
+        assert!(!home.join(".cowork/config.json").exists());
+        assert!(res.scopes[0].warnings.is_empty());
+        assert_eq!(res.scopes[0].config_imported, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn migrated_user_config_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, home, project) = home_and_project();
+        write_json(
+            &home.join(".agent/config.json"),
+            &json!({ "providerOptions": { "openai": { "apiKey": "k" } } }),
+        );
+        migrate(&project, &home).await;
+        let mode = fs::metadata(home.join(".cowork/config/config.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[tokio::test]
+    async fn migration_waits_for_an_app_that_is_changing_the_config() {
+        let (_tmp, home, project) = home_and_project();
+        write_json(&home.join(".agent/config.json"), &json!({ "fromAgent": 1 }));
+        let config = home.join(".cowork/config/config.json");
+        let lock_root = file_lock_root_for_cowork_home(&home.join(".cowork"));
+        let (locked, wait_for_lock) = std::sync::mpsc::channel();
+        let app = std::thread::spawn(move || {
+            crate::file_lock::with_file_lock_sync::<_, ConfigError, _>(
+                &config,
+                || {
+                    locked.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    // The app read the file before the migration started.
+                    write_json(&config, &json!({ "fromApp": 1 }));
+                    Ok(())
+                },
+                FileLockOptions {
+                    lock_root: Some(lock_root),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        });
+        wait_for_lock.recv().unwrap();
+        migrate(&project, &home).await;
+        app.join().unwrap();
+        let config: Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".cowork/config/config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config, json!({ "fromAgent": 1, "fromApp": 1 }));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_skipped_folder_keeps_agent_dir_and_is_reported() {
+        let (_tmp, home, project) = home_and_project();
+        let shared = home.join("dotfiles/skills");
+        fs::create_dir_all(shared.join("mine")).unwrap();
+        fs::create_dir_all(home.join(".agent")).unwrap();
+        std::os::unix::fs::symlink(&shared, home.join(".agent/skills")).unwrap();
+
+        let res = migrate(&project, &home).await;
+        assert_eq!(
+            res.scopes[1].warnings.len(),
+            1,
+            "{:?}",
+            res.scopes[1].warnings
+        );
+        assert!(res.scopes[1].warnings[0].contains("is not a directory"));
+        assert!(res.scopes[1].archived_path.is_none());
+        assert!(home.join(".agent/skills/mine").exists());
     }
 }

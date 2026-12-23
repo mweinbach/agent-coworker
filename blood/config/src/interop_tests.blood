@@ -37,7 +37,7 @@ test "reads and changes what Rust wrote" {
             std.sys.write_text(path, std.sys.Fs.read_text(interop_fixture("rust/${name}")?)?)?
         }
 
-        let store = connections_to_change(paths)?
+        let store = connections_to_change(std.sys.Fs.read_text(paths.connections_file)?, paths.connections_file)?
         assert store.services.len() == 3
         assert store.api_key(.Openai) == .Some("openai-test-key")
         assert (store.services.get("bedrock")?.values ?? Map.new()).lookup("note") == .Some(NOTE)

@@ -127,7 +127,13 @@ test "connections: a change keeps the rest of the store" {
         assert after.api_key(.Anthropic) == .Some("sk-ant-new")
         assert after.services.len() == 2
         assert after.tool_api_keys == .Some(ToolApiKeys { exa: .Some("exa-key"), perplexity: .Some("pplx") })
-        assert std.sys.Fs.read_text(paths.connections_file)?.contains("\"service\": \"openai\"")
+        let text = std.sys.Fs.read_text(paths.connections_file)?
+        assert text.contains("\"service\": \"openai\"")
+        // Another version of Cowork may know the providers we don't.
+        let root = object_of(parse_store_json(text, "c.json")?) ?? Map.new()
+        let services = section(root, "services") ?? Map.new()
+        let .Some(retired) = services.get_view("retired-provider") else { fail invalid("lost") }
+        assert retired.encode() == r#"{"service":"retired-provider","apiKey":7}"#
     }
 }
 

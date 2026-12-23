@@ -316,6 +316,13 @@ test "the memory database and its log move together or not at all" {
         let again = migrate_agent_config(root, "${root}/home")?.scopes[0].clone()
         assert again.entries_skipped_conflicts == 1 && again.archived_path is .Some(_)
         assert std.sys.Fs.read_text(new)? == "db" && !std.sys.Fs.exists("${new}-wal")?
+
+        // Nor may a database end up beside another one's log.
+        mig_put(old, "db3")?
+        std.sys.Fs.remove(new)?
+        mig_put("${new}-wal", "other")?
+        assert migrate_agent_config(root, "${root}/home")?.scopes[0].entries_skipped_conflicts == 1
+        assert !std.sys.Fs.exists(new)? && std.sys.Fs.read_text("${new}-wal")? == "other"
     }
 }
 

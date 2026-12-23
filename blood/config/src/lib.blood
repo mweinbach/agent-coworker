@@ -9,8 +9,6 @@
 ///   place of a removed one. A change that changes nothing doesn't write the file.
 /// - Changing `providerOptions` gives the same result in memory as after loading the file again.
 /// - Forgetting a provider also removes its models from `preferredChildModel` and `subAgentModel`.
-/// - A connection with a bad `updatedAt` isn't saved, because it would make every saved key unreadable.
-/// - `migration.blood` lists what the move from `.agent` to `.cowork` does better.
 namespace config
 
 /// The failures this package adds to `std.sys.IoError`. The messages are Rust's.

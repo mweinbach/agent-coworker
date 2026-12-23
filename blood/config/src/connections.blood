@@ -51,8 +51,8 @@ pub fn ConnectionStore.api_key(s: ConnectionStore, p: protocol.ProviderId) -> Op
     non_empty(key)
 }
 
-/// Reads the text of `connections.json`. Providers we don't know are skipped. Anything else that's
-/// wrong fails the whole store.
+/// Reads the text of `connections.json`. Providers we don't know are skipped, but a change to the
+/// file keeps them. Anything else that's wrong fails the whole store.
 pub fn parse_connections(text: str, path: str) -> ConnectionStore fails { Error } {
     let root = object_of(parse_store_json(text, path)?) ?? { fail bad_connections("root must be object") }
     for key in root.keys_view() {
@@ -104,16 +104,30 @@ pub fn read_connections(paths: CoworkPaths) -> ConnectionStore needs {
     parse_connections(text, paths.connections_file) ?? ConnectionStore.empty()
 }
 
-/// Reads `connections.json` to change it. A broken store fails here, because writing an empty one back
-/// would lose every key it still holds.
-priv fn connections_to_change(paths: CoworkPaths) -> ConnectionStore needs {
-    std.sys.Clock, std.sys.Fs
-} fails { Error, std.sys.IoError } {
-    let path = paths.connections_file.clone()
-    let .Some(text) = read_store_text(path)? else { return ConnectionStore.empty() }
+/// Reads the text of `connections.json` to change it. A broken store fails here, because writing an
+/// empty one back would lose every key it still holds.
+priv fn connections_to_change(text: str, path: str) -> ConnectionStore fails { Error } {
     try { parse_connections(text, path)? } catch {
         e => fail invalid("Refusing to update unreadable connection store at ${path}: ${e.message()}"),
     }
+}
+
+/// `store` as JSON, with the entries of `old` for providers we don't know. Another version of Cowork
+/// saved those, and still needs their keys.
+priv fn connections_json(store: ConnectionStore, old: str) -> str fails { Error } {
+    let json = wire.encode<ConnectionStore>(store)
+    let unknown: Map<str, std.json.Value> = Map.new()
+    if object_of(parse_store_json(old, "")?) is .Some(root) && section(root, "services") is .Some(saved) {
+        for (key, value) in saved.entries() {
+            if protocol.ProviderId.parse(key) is .None { unknown.insert(key.clone(), value.clone()) }
+        }
+    }
+    if unknown.is_empty() { return json }
+    let root = object_of(parse_store_json(json, "")?) ?? Map.new()
+    let services = section(root, "services") ?? Map.new()
+    for (key, value) in unknown.entries() { services.insert(key.clone(), value.clone()) }
+    root.insert("services", object_value(services))
+    pretty(object_value(root))
 }
 
 /// Changes `connections.json` while holding its lock.
@@ -123,10 +137,12 @@ priv fn change_connections(
 ) -> ConnectionStore needs { std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
     let lock = lock_store(paths, paths.connections_file)?
     defer FileLock.release(move lock)
-    let store = connections_to_change(paths)?
+    let path = paths.connections_file.clone()
+    let old = read_store_text(path)?
+    let store = if old is .Some(text) { connections_to_change(text, path)? } else { ConnectionStore.empty() }
     store.updated_at = now_iso()
     change(mut store)
-    write_store(paths, paths.connections_file, wire.encode<ConnectionStore>(store))?
+    write_store(paths, path, connections_json(store, old ?? "{}")?)?
     store
 }
 

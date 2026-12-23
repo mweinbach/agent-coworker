@@ -131,7 +131,7 @@ What works differently from Rust, on purpose:
 
 `blood/config` is done: paths, settings, provider specs, the model catalog, file locks, the JSON stores and the move from `.agent` to `.cowork`. `blood/storage` uses its locks and file helpers. Tests on both sides make the same changes to every store and config file, then read and change what the other build wrote. Its two JSON sources and the models.dev catalog are generated into Blood code by `blood/config/embed.sh`, because Blood can't embed files.
 
-It has no globals. Provider specs, the models.dev catalog, the model registry and the environment are values that the server loads once and passes in. `blood/config/src/lib.blood` and `migration.blood` list what else works differently from Rust.
+It has no globals. Provider specs, the models.dev catalog, the model registry and the environment are values that the server loads once and passes in. `blood/config/src/lib.blood` lists what else works differently from Rust.
 
 Next are the session records, migration 2, the thread journal and the memory store. The task tables exist, but Blood has no code for them. `cowork-inference` can start alongside them.
 

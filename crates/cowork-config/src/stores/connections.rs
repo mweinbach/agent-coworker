@@ -4,7 +4,7 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::read_store_file_to_string;
 use crate::error::{ConfigError, Result};
@@ -262,13 +262,70 @@ pub async fn read_connection_store(paths: &AiCoworkerPaths) -> Result<Connection
     read_connection_store_sync(paths)
 }
 
+/// The entries in `connections.json` for providers this version doesn't know, as they are.
+fn unknown_services(path: &Path) -> Result<Map<String, Value>> {
+    let raw = match read_store_file_to_string(path) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let mut file: Value = serde_json::from_str(&raw).unwrap_or_default();
+    let Some(Value::Object(services)) = file.get_mut("services").map(Value::take) else {
+        return Ok(Map::new());
+    };
+    Ok(services
+        .into_iter()
+        .filter(|(key, _)| ProviderName::parse(key).is_none())
+        .collect())
+}
+
+/// `connections.json` with the entries of unknown providers beside those of `ConnectionStore`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectionStoreFile<'a> {
+    version: u8,
+    updated_at: &'a str,
+    services: BTreeMap<&'a str, ServiceEntry<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_api_keys: Option<&'a ToolApiKeys>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ServiceEntry<'a> {
+    Known(&'a StoredConnection),
+    Unknown(&'a Value),
+}
+
+/// Replaces `connections.json`. Another version of Cowork may have saved providers this one doesn't
+/// know, and their entries stay. Call it while holding the file's lock.
 pub async fn write_connection_store(
     paths: &AiCoworkerPaths,
     store: &ConnectionStore,
 ) -> Result<()> {
     ensure_ai_coworker_home(paths)?;
+    let unknown = unknown_services(&paths.connections_file)?;
+    let known = store.services.iter();
+    let file = ConnectionStoreFile {
+        version: store.version,
+        updated_at: &store.updated_at,
+        services: known
+            .map(|(provider, entry)| (provider.as_str(), ServiceEntry::Known(entry)))
+            .chain(
+                unknown
+                    .iter()
+                    .map(|(key, entry)| (key.as_str(), ServiceEntry::Unknown(entry))),
+            )
+            .collect(),
+        tool_api_keys: store.tool_api_keys.as_ref(),
+    };
     let serialized =
-        serde_json::to_string_pretty(store).map_err(|e| ConfigError::Validation(e.to_string()))?;
+        serde_json::to_string_pretty(&file).map_err(|e| ConfigError::Validation(e.to_string()))?;
     write_text_file_atomic(&paths.connections_file, &serialized, Some(0o600))?;
     harden_private_file_sync(&paths.connections_file);
     Ok(())
@@ -278,6 +335,13 @@ pub async fn save_provider_connection(
     paths: &AiCoworkerPaths,
     connection: StoredConnection,
 ) -> Result<ConnectionStore> {
+    // One bad date would make the whole store unreadable.
+    if !validate_iso_timestamp(&connection.updated_at) {
+        return Err(ConfigError::Validation(format!(
+            "Invalid updatedAt for {}",
+            connection.service.as_str()
+        )));
+    }
     let lock_root = file_lock_root_for_cowork_home(&paths.root_dir);
     with_file_lock(
         &paths.connections_file,
@@ -495,5 +559,55 @@ mod tests {
         }
         assert!(rendered.contains("secretAccessKey"));
         assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn a_connection_with_a_bad_date_is_refused_and_the_store_stays_readable() {
+        let (_tmp, paths) = temp_paths();
+        save_provider_connection(&paths, anthropic_connection())
+            .await
+            .unwrap();
+        let before = fs::read_to_string(&paths.connections_file).unwrap();
+
+        let mut bad = anthropic_connection();
+        bad.service = ProviderName::Openai;
+        bad.updated_at = "yesterday".to_string();
+        let err = save_provider_connection(&paths, bad).await.unwrap_err();
+        assert!(
+            err.to_string().contains("Invalid updatedAt for openai"),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(&paths.connections_file).unwrap(), before);
+    }
+
+    /// Another version of Cowork may know providers this one doesn't. Their keys must survive.
+    #[tokio::test]
+    async fn changes_keep_connections_of_unknown_providers() {
+        let (_tmp, paths) = temp_paths();
+        let future = serde_json::json!({
+            "service": "future-provider", "mode": "device_code", "apiKey": "future-key", "extra": { "a": [1, null] }
+        });
+        let store = serde_json::json!({
+            "version": 1, "updatedAt": "2026-01-01T00:00:00.000Z", "services": { "future-provider": future }
+        });
+        fs::write(&paths.connections_file, store.to_string()).unwrap();
+        let on_disk = || -> Value {
+            serde_json::from_str(&fs::read_to_string(&paths.connections_file).unwrap()).unwrap()
+        };
+
+        let saved = save_provider_connection(&paths, anthropic_connection())
+            .await
+            .unwrap();
+        assert_eq!(saved.services.len(), 1);
+        assert_eq!(on_disk()["services"]["future-provider"], future);
+        assert_eq!(on_disk()["services"]["anthropic"]["apiKey"], "sk-ant-new");
+
+        remove_provider_connection(&paths, ProviderName::Anthropic)
+            .await
+            .unwrap();
+        assert_eq!(
+            on_disk()["services"],
+            serde_json::json!({ "future-provider": future })
+        );
     }
 }

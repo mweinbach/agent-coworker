@@ -3,9 +3,8 @@
 /// What `.cowork` already has always wins. The old folder is renamed, not deleted, and only once
 /// everything in it was dealt with. Otherwise it stays, and the next run tries the rest again.
 ///
-/// Different from Rust on purpose:
-/// - If the project is the home folder, only the user's settings move. Rust can put them where nobody
-///   reads them.
+/// Rules that are easy to break, here and in Rust's `migration.rs`:
+/// - If the project is the home folder, only the user's settings move.
 /// - The user's `config.json` becomes readable only by its owner.
 /// - The memory database moves together with its `-wal` file, which can hold the latest memories.
 /// - Files are changed under their lock, and a failed copy to another disk leaves nothing half done.
@@ -475,11 +474,12 @@ priv fn LegacyScope.move_file(s: LegacyScope, name: str, companion: Option<str>,
             return
         }
     }
-    for (_, b) in pairs {
-        if std.sys.Fs.exists(b)? {
-            out.entries_skipped_conflicts += 1
-            return
-        }
+    // A companion at the target counts even if there is none to move: it belongs to another file.
+    let taken = std.sys.Fs.exists(to)?
+    if companion is .Some(extra) { taken = taken || std.sys.Fs.exists(join(s.target, extra))? }
+    if taken {
+        out.entries_skipped_conflicts += 1
+        return
     }
     // The companion goes first. If the file itself then can't follow, the companion goes back.
     if pairs.len() == 2 { move_entry(pairs[1].0, pairs[1].1)? }

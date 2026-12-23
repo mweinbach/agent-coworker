@@ -174,6 +174,8 @@ For Bedrock, `providers` also does what `aws_auth` asks for when it looks for cr
 
 Google's answers tell which thinking levels a model takes and what else it refuses. A step gets what is known as `StepRequest.notes` and gives back `StepResult.notes`. The caller has to keep one `inference.ModelNotes` for each address and model. `providers.probe_google` asks Google for the levels. Model discovery will call it and store the notes: levels for about a week, and "no such model" for about an hour, as in Rust.
 
+[Code mode and tool search in Blood](blood-tool-calling.md) is the plan for how each provider's models reach our tools.
+
 Some servers look for tools themselves, or let the model's code call ours. `inference.KnownEndpoints` knows which. The caller keeps one for the whole program:
 
 - Before a turn, if `needs_check` says so, give the answer of `providers.check_endpoint` to `learn_check`. It takes at most 2.5 seconds. Never pass it a saved key with an address that a client chose.

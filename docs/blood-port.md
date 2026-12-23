@@ -2,7 +2,7 @@
 
 This is the order we'll move Cowork from Rust to [Blood](https://github.com/anomalyco/blood). The Blood code lives in `blood/`, next to `crates/`. We're porting all of it, desktop app included. It's a rewrite, so we improve things as we go. Rust keeps shipping until the Blood version is ready to replace it.
 
-It's a big bet. `crates/` holds about 658,000 lines of Rust including tests, and Blood is a pre-alpha language with no compatibility promise before 1.0. So each step below ends in something we can check.
+It's a big bet. `crates/` holds about 958,000 lines of Rust including tests, and Blood is a pre-alpha language with no compatibility promise before 1.0. So each step below ends in something we can check.
 
 ## Rules
 
@@ -21,18 +21,22 @@ To compare the two versions, we save inputs and outputs from the Rust tests as f
 
 ## The order
 
-| Step | What moves | Rust lines today |
+The sizes include tests. We counted them on 23 December 2026.
+
+| Step | What moves | Rust lines |
 | --- | --- | --- |
 | 1 | Nothing. Set up CI. Done | 0 |
 | 2 | `cowork-protocol`. Done | 7,900 |
 | 3 | `cowork-js-vm`, and the compiler and runtime in `cowork-visualization`. This replaces oxc. Done (standalone packages) | 13,100 for both crates |
 | 4 | AWS credentials and request signing. Done | 1,700 |
-| 5 | `cowork-config`, `cowork-storage`, `cowork-inference`. Done | 44,400 |
-| 6 | `cowork-providers` | 76,300 |
-| 7 | `cowork-sandbox`, `cowork-env`, `cowork-mcp`, `cowork-tools` | 93,900 |
-| 8 | `cowork-harness`, `cowork-server` | 192,800 |
-| 9 | `cowork-cli`, `cowork-release` | 7,400 |
-| 10 | `cowork-desktop`. Starts after step 2 and runs alongside the rest | 222,600 |
+| 5 | `cowork-config`, `cowork-storage`, `cowork-inference`. Done | 46,600 |
+| 6 | The rest of `cowork-providers` | 83,400 |
+| 7a | `cowork-sandbox`, `cowork-env`, `cowork-mcp` | 50,800 |
+| 7b | `cowork-office`. Needs only step 5, so it can run alongside the rest | 258,800 |
+| 7c | `cowork-tools`. Needs 7a and 7b | 48,000 |
+| 8 | `cowork-harness`, `cowork-server` | 183,400 |
+| 9 | `cowork-cli`, `cowork-release` | 7,500 |
+| 10 | `cowork-desktop`. Starts after step 2 and runs alongside the rest, except the Office editors, which need 7b | 257,100 |
 
 ### 1. Set up CI
 
@@ -178,6 +182,10 @@ Codex, Claude Code and Antigravity are programs that we start:
 - Each of these programs runs a whole turn as one step. Set `RequestPolicy.step_timeout_ms` to `.None` for them, as Rust does, or a long turn ends after 5 minutes.
 - They run Cowork's tools and ask for permission through `agent_program.HostTools`. Provide `agent_program.NoHostTools` where there are none.
 - Antigravity is ported. We ran a step with the real `agy` 1.6.3 against a made-up Gemini server: it used one of Cowork's tools, asked for permission, and went on with the session in the next step.
+- `agy` on its own writes files in the project without asking, and a project's settings can switch off more of its questions. So we give it a hook that makes it ask before every tool, also in its subagents. We saw the real `agy` stop for a command and for a file. Reading inside the project gets a yes without asking the user. On Windows nobody has run the hook yet.
+- A project can bring its own hooks, MCP servers and plugins for `agy`, which start as soon as the session does and without asking. We found no way to switch them off. So a step asks through `HostTools.approves` before it starts `agy` in such a project. A caller that has already asked sets `trusts_project`.
+- `agy` writes an error from Google's API as if it were the answer. The step ends with an error instead.
+- Pictures, PDFs and other attachments go to Antigravity and Claude Code as far as each takes them. For the rest the model gets a note, so it can say that it didn't see the file.
 - The Claude SDK is ported. We ran steps with the real Claude Code 2.1.330 against a made-up Anthropic server: it used one of Cowork's tools, was refused another, reported a wrong key, got over a broken answer, and went on with the session in the next step.
 - When Claude has questions for the user, `HostTools.ask_user` gets `claude/can_use_tool` with Claude Code's request. It has to return `{"answers": {"<question>": "<answer>"}}`.
 - Without an API key, Claude Code uses the user's own profile: `~/.claude`, or `CLAUDE_CONFIG_DIR` in our own environment. We never look into it, and hooks and servers from its settings stay off. Claude Code keeps the sessions of Cowork's turns there. If nobody has signed in, the step's error says how. Nobody has tried it with a real sign-in yet. With an API key, it gets a profile of Cowork's.
@@ -209,11 +217,13 @@ Still to do: model discovery and sign-in.
 
 Done when recorded streams from every provider produce the same events in both versions, and each provider has completed a live turn.
 
-### 7. Sandbox, environment, MCP and tools
+### 7. Sandbox, environment, MCP, Office and tools
 
 The sandbox is what stops a model's shell command from writing where it shouldn't, so it gets its own security review. On Windows we use Microsoft's `mxc-sdk`, which is a Rust crate. When Windows comes up, keep that part as a small Rust program that Blood starts, unless Microsoft ships a C library.
 
-Done when the sandbox tests pass on macOS and Linux and the tool tests give the same output.
+`cowork-office` reads, edits, draws and writes Word, Excel and PowerPoint files. It's the biggest crate we have, and more than half of it (146,000 lines) is spreadsheets. `cowork-tools`, `cowork-harness`, `cowork-server` and the desktop's editors all use it. Port it format by format, each with the same sample files in both versions, and start with what the tools need. The formats are the user's own documents, so what we don't understand in a file has to survive an edit.
+
+Done when the sandbox tests pass on macOS and Linux, the tool tests give the same output, and Office files come out of an edit the same in both versions.
 
 ### 8. Harness and server
 
@@ -231,7 +241,7 @@ These are small and depend on everything above.
 
 ### 10. Desktop
 
-This is the biggest piece, a third of the codebase. It only talks to the server through the protocol, so it doesn't have to wait for the server. Start it once step 2 gives us the protocol types, and run it against the Rust server until step 8.
+This is as big as `cowork-office`, and each is more than a quarter of the codebase. It only talks to the server through the protocol, so it doesn't have to wait for the server. Start it once step 2 gives us the protocol types, and run it against the Rust server until step 8.
 
 Build it in this order:
 
@@ -239,7 +249,7 @@ Build it in this order:
 2. The sidebar and a chat you can read, with streaming Markdown in a virtual list.
 3. The composer, approvals and attachments. From here we can use it ourselves.
 4. Settings, onboarding and provider sign-in.
-5. File previews and Office viewers.
+5. File previews, and the Office viewers and editors, on top of the Office package from step 7.
 6. Generated UI and visualizations, using the compiler from step 3.
 7. Updater, crash reports and packaging.
 
@@ -276,7 +286,7 @@ Names in the right column exist in Blood 0.0.19. We haven't tested most of them 
 ## Pull requests that affect this
 
 - [mweinbach/agent-coworker#409](https://github.com/mweinbach/agent-coworker/pull/409) moves HTML visualizations to a web view. Its branch predates the current generated UI compiler, so merge or close it before step 3 touches `cowork-visualization`.
-- [mweinbach/agent-coworker#412](https://github.com/mweinbach/agent-coworker/pull/412) merged and added about 312,000 lines, including native Office editors. The sizes above don't count it. Redo them, and add that code to steps 7 and 10.
+- [mweinbach/agent-coworker#412](https://github.com/mweinbach/agent-coworker/pull/412) merged and added about 312,000 lines, including native Office editors. The sizes above count it: the formats in step 7 and the editors in step 10.
 
 ## When to pause
 

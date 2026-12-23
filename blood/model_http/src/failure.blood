@@ -2,21 +2,13 @@
 /// in it.
 namespace model_http
 
-fn failure_of(e: http.ClientError, deadline: Deadline) -> inference.CallError {
+fn failure_of(e: Stop, deadline: Deadline) -> inference.CallError {
     match e {
-        .Request { kind, .. } => match kind {
-            .Cancelled => inference.CallError.aborted()
-            .Timeout { .. } => deadline.missed()
-            .Tls { kind: why, detail } => {
-                let message = "TLS error: ${detail}"
-                // Trying again would find the same certificate.
-                if why is .BadCert | .UnknownCa | .HostnameMismatch | .Expired | .Disabled { refused(message) } else { inference.CallError.network(message) }
-            }
-            .InvalidUrl { detail } => refused("Invalid provider endpoint URL: ${detail}")
-            .Transport { detail } | .BodyRead { detail } | .Connect { detail } => inference.CallError.network("HTTP transport error: ${detail}")
-            other => refused("HTTP request error: ${std.text.show(other)}")
-        }
-        .Response { kind, .. } => inference.CallError.network("HTTP transport error: ${std.text.show(kind)}")
+        .TimedOut => deadline.missed()
+        .Cancelled => inference.CallError.aborted()
+        .Closed => inference.CallError.network("HTTP transport error: the server closed the connection")
+        .Refused { why } => refused("HTTP request error: ${why}")
+        .Broken { why } => inference.CallError.network("HTTP transport error: ${why}")
     }
 }
 

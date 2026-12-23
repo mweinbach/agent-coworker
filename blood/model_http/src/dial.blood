@@ -16,13 +16,6 @@ fn Deadline.after(ms: u64) -> Deadline needs { std.sys.Clock } {
     Deadline { at_ns: std.sys.Clock.now() + most * 1_000_000, ms }
 }
 
-/// Rounded up, because 0 would mean no limit.
-fn Deadline.left_ms(d: Deadline) -> u64 needs { std.sys.Clock } fails { inference.CallError } {
-    let now = std.sys.Clock.now()
-    if now >= d.at_ns { fail d.missed() }
-    (d.at_ns - now + 999_999) / 1_000_000
-}
-
 fn Deadline.missed(d: Deadline) -> inference.CallError {
     inference.CallError.timed_out("Provider response headers timed out after ${d.ms}ms")
 }
@@ -36,8 +29,7 @@ priv const MOST_PROXY_BYTES: u64 = 16 * 1024
 /// A connection to the server of `url`, or to that server through `proxies`.
 fn dial(url: std.url.Url, proxies: ProxySettings, deadline: Deadline) -> std.os.Fd
     needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
-    if is_loopback(url) { return dial_host(bare_host(url.host), port_of(url), deadline)? }
-    let .Some(proxy) = proxies.for_host(url.host) else { return dial_host(bare_host(url.host), port_of(url), deadline)? }
+    let .Some(proxy) = proxy_on_way(url, proxies) else { return dial_host(bare_host(url.host), port_of(url), deadline)? }
     if proxy.scheme != "http" {
         fail refused("Can't use the ${proxy.scheme}:// proxy from the environment. Only http:// proxies work.")
     }
@@ -45,6 +37,11 @@ fn dial(url: std.url.Url, proxies: ProxySettings, deadline: Deadline) -> std.os.
     errdefer std.sys.Net.close_quiet(move fd)
     open_tunnel(fd, "${url.host}:${port_of(url)}", proxy.login, deadline)?
     fd
+}
+
+/// The proxy to reach `url` through, if any. Our own computer never needs one.
+fn proxy_on_way(url: std.url.Url, proxies: ProxySettings) -> Option<view Proxy> from { proxies } {
+    if is_loopback(url) { .None } else { proxies.for_host(url.host) }
 }
 
 /// Tries the addresses of `host` one after the other.
@@ -60,6 +57,8 @@ priv fn dial_host(host: str, port: u16, deadline: Deadline) -> std.os.Fd
             .Ok(fd) => return fd
             .Err(Stop.Cancelled) => fail inference.CallError.aborted()
             .Err(Stop.TimedOut) => problem = "no answer"
+            .Err(Stop.Closed) => problem = "it closed the connection"
+            .Err(Stop.Refused { why }) => problem = why
             .Err(Stop.Broken { why }) => problem = why
         }
     }
@@ -76,36 +75,16 @@ priv fn addresses_of(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { st
     }
 }
 
-/// Why a step on the way ended.
-priv enum Stop { TimedOut, Cancelled, Broken { why: str } }
-
-priv fn broken(e: std.sys.IoError) -> Stop { Stop.Broken { why: std.text.show(e) } }
-
 priv fn connect(to: std.sys.SocketAddr, until: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
-    let begun = std.sys.Net.connect_start(to) catch { e => fail broken(e) }
+    let begun = std.sys.Net.connect_start(to) catch { e => fail stop_of(e) }
     match move begun {
         .Connected { fd } => fd
         .InProgress { fd } => {
             errdefer std.sys.Net.close_quiet(move fd)
-            wait_for(fd, .Writable, until)?
-            std.sys.Net.connect_finish(fd) catch { e => fail broken(e) }
+            wait_for(fd.borrow(), WRITABLE, .Some(until))?
+            std.sys.Net.connect_finish(fd) catch { e => fail stop_of(e) }
             fd
         }
-    }
-}
-
-priv fn wait_for(fd: std.os.Fd, what: std.sys.InterestFlag, until: u64) needs { std.sys.Poll, std.sys.Clock } fails { Stop } {
-    let poll = std.sys.Poll.open() catch { e => fail broken(e) }
-    defer std.sys.Poll.close(mut poll) ?? ()
-    let events: Vec<std.sys.PollEvent> = []
-    let end = try {
-        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(what))?
-        http.poll.wait_until(mut poll, mut events, .Some(until))?
-    } catch { e => fail broken(e) }
-    match end {
-        .Ready => {}
-        .TimedOut => fail .TimedOut
-        .Cancelled => fail .Cancelled
     }
 }
 
@@ -119,7 +98,8 @@ priv fn open_tunnel(fd: std.os.Fd, target: str, login: Option<std.Redacted<str>>
     let head = exchange(fd, ask, deadline.at_ns) catch {
         Stop.TimedOut => fail deadline.missed()
         Stop.Cancelled => fail inference.CallError.aborted()
-        Stop.Broken { why } => fail inference.CallError.network("The HTTP proxy broke the connection: ${why}")
+        Stop.Closed => fail inference.CallError.network("The HTTP proxy closed the connection.")
+        Stop.Refused { why } | Stop.Broken { why } => fail inference.CallError.network("The HTTP proxy broke the connection: ${why}")
     }
     let words = head.split(" ")
     let status = if words.len() > 1 && words[0].starts_with("HTTP/1.") { words[1].clone() } else { "" }
@@ -130,44 +110,12 @@ priv fn open_tunnel(fd: std.os.Fd, target: str, login: Option<std.Redacted<str>>
 
 /// Sends `ask` and reads up to the end of the answer's head. The other side has nothing more to say then.
 priv fn exchange(fd: std.os.Fd, ask: std.bytes.Bytes, until: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
-    let sent: u64 = 0
-    while sent < ask.len() {
-        wait_for(fd, .Writable, until)?
-        sent += std.sys.Net.send_from(fd, ask, sent) catch { e => if can_wait(e) { 0 } else { fail broken(e) } }
-    }
+    socket_write(fd, ask, until)?
     let got = std.bytes.Bytes.new()
-    loop {
-        wait_for(fd, .Readable, until)?
-        let n = std.sys.Net.recv_upto(fd, mut got, MOST_PROXY_BYTES) catch { e => if can_wait(e) { continue } else { fail broken(e) } }
-        if n == 0 { fail .Broken { why: "it closed without an answer" } }
+    while socket_read(fd, mut got, .Some(until))? {
         let head = std.text.from_utf8_lossy(got.view_of())
         if (head.find("\r\n\r\n") ?? head.len()) + 4 <= head.len() { return head }
         if got.len() > MOST_PROXY_BYTES { fail .Broken { why: "its answer is too long" } }
     }
-}
-
-priv fn can_wait(e: std.sys.IoError) -> bool { e.kind is .WouldBlock || e.kind.is_interrupted() }
-
-/// Starts TLS on `fd`, with a certificate for `host`.
-fn start_tls(move fd: std.os.Fd, host: str, deadline: Deadline) -> http.TlsStream needs { http.Tls, std.sys.Net, std.sys.Clock } fails { inference.CallError } {
-    let ms = deadline.left_ms() catch { e => {
-        std.sys.Net.close_quiet(move fd)
-        fail e
-    } }
-    let raw = std.os.into_raw(move fd)
-    let stream = http.Tls.connect_start(raw.to_u64(), http.TlsConnectConfig { server_name: host.clone(), alpn_h2: false, timeout_ms: ms }) catch { e => {
-        // The descriptor stays ours when this fails.
-        std.sys.Net.close_quiet(std.os.from_raw(raw))
-        fail failure_of(e, deadline)
-    } }
-    errdefer http.Tls.close(move stream)
-    loop {
-        let left = deadline.left_ms()?
-        let done = http.Tls.handshake_within(stream, .Some(left * 1_000_000)) catch { e => {
-            // It has the same deadline as we do and may be the first to notice.
-            let _ = deadline.left_ms()?
-            fail failure_of(e, deadline)
-        } }
-        if done is .Some(_) { return stream }
-    }
+    fail .Broken { why: "it closed without an answer" }
 }

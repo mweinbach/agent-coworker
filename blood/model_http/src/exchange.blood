@@ -1,0 +1,169 @@
+/// One request and its answer, in HTTP/1.1. `http.HttpStream` can't do this, because it closes the connection
+/// after each answer.
+namespace model_http
+
+linear struct Answer {
+    status: u16,
+    /// The names are in lower case. Of several with the same name we keep the first.
+    headers: Map<str, str>,
+    priv c: Connection,
+    /// Read, but not yet decoded.
+    priv got: std.bytes.Bytes,
+    priv rest: Rest,
+    /// Whether the server lets us use the connection again.
+    priv keep: bool,
+}
+
+/// What is still to come of the body.
+@derive(Copy)
+priv enum Rest { Sized { left: u64 }, Chunked { decoder: http.ChunkedDecoder }, UntilClose, Done }
+
+/// How many answers like `103 Early Hints` may come before the real one.
+priv const MOST_INTERIM: u64 = 8
+
+/// The most we decode at once. It only has to be more than we ever read.
+priv const MOST_PIECE: u64 = 1 << 40
+
+/// What [[Answer.close]] does to be able to use the connection again. A stream often ends a moment after its
+/// last event.
+priv const SETTLE_NS: u64 = 50_000_000
+priv const SETTLE_BYTES: u64 = 64 * 1024
+
+/// The bytes of a POST with JSON.
+fn request(url: std.url.Url, headers: Map<str, str>, body: str) -> std.bytes.Bytes fails { inference.CallError } {
+    let all = http.ClientHeaders.new()
+    all.set("Accept", "text/event-stream") ?? ()
+    all.set("Content-Type", "application/json") ?? ()
+    headers.for_each { name, value =>
+        if http.is_valid_header(name, value) && !config_core.one_of(std.text.ascii_lower_str(name), OURS) { all.set(name, value) ?? () }
+    }
+    let lines = ""
+    for h in all.entries() { lines.push("${h.name}: ${std.text.from_utf8_lossy(h.value)}\r\n") }
+    let out = std.bytes.Bytes.new()
+    let head = try { http.format_request_head(.Post, http.parse_url(url.text)?, "text/event-stream", lines, body.len(), true)? } catch {
+        http.BadUrl { .. } => fail refused("Invalid provider endpoint URL")
+    }
+    out.push_str(head)
+    out.push_str(body)
+    out
+}
+
+/// Headers about the connection and the length of the body.
+priv const OURS: [str; 10] = [
+    "host", "content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade", "expect",
+]
+
+/// Sends `ask` over `c` and waits for the head of the answer. Fails with [[Stop.Closed]] if the server ended
+/// the connection without a word.
+fn Answer.await(move c: Connection, ask: std.bytes.Bytes, until: u64) -> Answer needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    let got = std.bytes.Bytes.new()
+    let head = try {
+        c.write(ask, until)?
+        read_head(mut c, mut got, until)?
+    } catch { e => {
+        c.close()
+        fail e
+    } }
+    let keep = head.minor == 1 && head.status != 101
+    let headers: Map<str, str> = Map.new()
+    for line in head.headers.split("\r\n") {
+        let colon = line.find(":") ?? line.len()
+        if colon == line.len() { continue }
+        let name = std.text.ascii_lower_str(line[0..colon].clone())
+        let value = line[colon + 1..].trim().clone()
+        if name == "connection" { for word in value.split(",") { if std.text.eq_ignore_ascii_case(word.trim(), "close") { keep = false } } }
+        if !headers.contains(name) { headers.insert(name, value) }
+    }
+    let rest: Rest = match head.framing {
+        .Empty => .Done
+        .Sized { len } => if len == 0 { .Done } else { .Sized { left: len } }
+        .Chunked => .Chunked { decoder: http.ChunkedDecoder.new() }
+        .UntilClose => .UntilClose
+    }
+    if rest is .UntilClose { keep = false }
+    Answer { status: head.status, headers, c, got, rest, keep }
+}
+
+/// Leaves what comes after the head in `got`.
+priv fn read_head(mut c: Connection, mut got: std.bytes.Bytes, until: u64) -> http.ReplyHead needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    let heard = false
+    for _ in 0..MOST_INTERIM + 1 {
+        let scanned: u64 = 0
+        while (try http.scan_head(got, mut scanned)).is_err() {
+            if got.len() > http.MAX_REPLY_HEAD { fail .Broken { why: "the head of the answer is too long" } }
+            match (try c.read(mut got, .Some(until))) {
+                .Ok(true) => heard = true
+                .Ok(false) | .Err(Stop.Closed) => fail if heard { Stop.Broken { why: "the answer ended too early" } } else { Stop.Closed }
+                .Err(e) => fail e
+            }
+        }
+        let head = http.parse_reply_head(got, false) catch { http.BadReply { .. } => fail .Broken { why: "the answer isn't valid HTTP" } }
+        let after = std.bytes.Bytes.new()
+        after.push_bytes(got.view_of()[head.body_start..])
+        got = after
+        if head.status >= 200 || head.status == 101 { return head }
+    }
+    fail .Broken { why: "the answer never begins" }
+}
+
+/// The next part of the body, or None at the end.
+fn Answer.next(mut a: Answer, until: Option<u64>) -> Option<std.bytes.Bytes> needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    loop {
+        let piece = a.decode()?
+        if !piece.is_empty() { return .Some(piece) }
+        if a.rest is .Done { return .None }
+        if !a.c.read(mut a.got, until)? {
+            if !(a.rest is .UntilClose) { fail .Broken { why: "the answer ended too early" } }
+            a.rest = .Done
+            return .None
+        }
+    }
+}
+
+/// The part of the body that `got` has.
+priv fn Answer.decode(mut a: Answer) -> std.bytes.Bytes fails { Stop } {
+    let got = std.mem.replace(mut a.got, std.bytes.Bytes.new())
+    let out = std.bytes.Bytes.new()
+    match a.rest {
+        // The server says something we didn't ask for.
+        .Done => if !got.is_empty() { a.keep = false }
+        .UntilClose => return got
+        .Sized { left } => {
+            let n = std.num.min(left, got.len())
+            if n < got.len() { a.keep = false }
+            a.rest = if n == left { .Done } else { .Sized { left: left - n } }
+            out.push_bytes(got.view_of()[0..n])
+        }
+        .Chunked { decoder } => {
+            let d = decoder
+            let used = d.feed_bounded(got, mut out, MOST_PIECE) catch {
+                http.BadReply { .. } | http.BodyTooLarge { .. } => fail .Broken { why: "the answer isn't valid HTTP" }
+            }
+            if d.is_done() {
+                a.rest = .Done
+                if used < got.len() { a.keep = false }
+            } else {
+                a.rest = .Chunked { decoder: d }
+                a.got.push_bytes(got.view_of()[used..])
+            }
+        }
+    }
+    out
+}
+
+/// Keeps the connection for the next request if the answer has ended, or closes it.
+fn Answer.close(move a: Answer) needs { Tls, Connections, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if a.keep { settle(mut a) ?? () }
+    let ended = a.rest is .Done && a.got.is_empty()
+    let Answer { c, keep, .. } = move a
+    if keep && ended { Connections.give(move c) } else { c.close() }
+}
+
+priv fn settle(mut a: Answer) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    let until = std.sys.Clock.now() + SETTLE_NS
+    let read: u64 = 0
+    while read < SETTLE_BYTES {
+        let .Some(piece) = a.next(.Some(until))? else { return }
+        read += piece.len()
+    }
+}

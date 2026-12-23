@@ -1,5 +1,6 @@
 /// `model_http`: the way to a model provider and back. [[EventStream.open]] posts a request and
-/// [[EventStream.next]] gives the events of the answer.
+/// [[EventStream.next]] gives the events of the answer. [[KeptConnections]] keeps the connection for the next
+/// request.
 ///
 /// Different from Rust on purpose:
 /// - Proxies come in as a value, from [[ProxySettings.from_env]]. One that is itself reached over TLS or
@@ -10,7 +11,10 @@
 ///   again.
 /// - An address that doesn't answer within 5 seconds is passed over if the name has more.
 /// - An event can have at most 64 MiB.
+/// - A connection isn't used again after the computer slept for long or changed networks. In return there is no
+///   TCP keepalive, because Blood's `std.sys.Net` can't turn it on. If the way to the server breaks without
+///   either, the request waits for its whole time limit.
+/// - The system's root certificates are read again after 10 minutes, or after a certificate was refused.
 ///
-/// Not here yet: every request makes a new connection. Looking up a name can't be cancelled or timed out,
-/// because the system's function for it can't.
+/// Not here yet: looking up a name can't be cancelled or timed out, because the system's function for it can't.
 namespace model_http

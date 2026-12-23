@@ -11,7 +11,6 @@ Package {
         Dep { name: "chat_completions", caps: [.Clock, .Random] }
         Dep { name: "config_core" }
         Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "http.tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "inference", caps: [.Clock, .Random] }
         Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "protocol" }

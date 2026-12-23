@@ -55,7 +55,7 @@ priv struct Outcome { events: Vec<str>, error: Option<inference.CallError>, requ
 /// Sends `post` to a server that does what `plays` say. In its URL and proxy `PORT` is the server's port.
 priv fn outcome_of(
     plays: Vec<Play>, url: str, headers_timeout_ms: u64, proxy: str, on: std.sys.SocketAddr,
-) -> Outcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+) -> Outcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let listener = std.sys.Net.listen(on, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
@@ -70,7 +70,7 @@ priv fn outcome_of(
     scope {
         let server = fork { serve(listener, plays) }
         let error: Option<inference.CallError> = .None
-        provide { http.TlsNone } {
+        provide { BloodTls, KeptConnections } {
             match (try EventStream.open(post)) {
                 .Err(e) => error = .Some(e)
                 .Ok(stream) => {
@@ -175,7 +175,7 @@ test "a broken stream passes, and so does a server that isn't there" {
         let cut = outcome_of(once("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100\r\n\r\ndata: a\n\n"), URL, 5_000, "", local())?
         assert cut.events == ["a"]
         assert message_of(cut).starts_with("SSE stream decode error: ") && kind_of(cut) == .Some(.Passing)
-        provide { http.TlsNone } {
+        provide { BloodTls, KeptConnections } {
             // Nothing listens on port 1.
             let e = (try EventStream.open(Post { url: "http://127.0.0.1:1/", body: "{}", headers_timeout_ms: 5_000 }))
             match e {
@@ -199,7 +199,7 @@ test "redirects that keep the request are followed on the same server" {
 }
 
 test "IPv6, and an address that doesn't answer" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Dns.Memory } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.tasks.PoolTasks, std.sys.Dns.Memory } {
         let six = outcome_of(once("${STREAM_HEAD}data: a\n\n"), "http://[::1]:PORT/", 5_000, "", std.sys.SocketAddr.localhost_v6(0))?
         assert six.events == ["a"] && message_of(six) == ""
         std.sys.DnsTable.set("localhost", ["::1", "127.0.0.1"])
@@ -210,7 +210,7 @@ test "IPv6, and an address that doesn't answer" {
 
 test "HTTPS goes through the proxy" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        // There is no TLS in these tests, so getting that far means the tunnel is open.
+        // This server knows no TLS, so getting that far means the tunnel is open.
         let open = outcome_of(once("HTTP/1.1 200 Connection established\r\nVia: x\r\n\r\n"), "https://a.test/v1", 5_000, "http://me:pw@127.0.0.1:PORT", local())?
         assert open.requests == ["CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\nProxy-Authorization: Basic bWU6cHc=\r\n\r\n"]
         assert message_of(open).starts_with("TLS error: ")
@@ -246,7 +246,7 @@ test "cancelling ends the wait for an answer and for the next event" {
 }
 
 /// [[read_all]], cancelled after `ms`.
-priv fn cut_off(url: str, ms: i64) -> inference.CallErrorKind needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } {
+priv fn cut_off(url: str, ms: i64) -> inference.CallErrorKind needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     let end: std.sync.Mutex<inference.CallErrorKind> = std.sync.Mutex.new(inference.CallErrorKind.Refused)
     scope {
         let token = std.tasks.scope_token()
@@ -258,7 +258,7 @@ priv fn cut_off(url: str, ms: i64) -> inference.CallErrorKind needs { std.sys.Ne
     std.sync.Mutex.into_inner(move end)
 }
 
-priv fn note_end(url: str, end: std.sync.Mutex<inference.CallErrorKind>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+priv fn note_end(url: str, end: std.sync.Mutex<inference.CallErrorKind>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
     let kind = read_all(url)
     end.with { mut e => e = kind }
 }
@@ -269,8 +269,8 @@ priv fn cancel_after(token: std.tasks.CancelToken, ms: i64) needs { std.tasks.Ta
 }
 
 /// How reading everything from `url` ends.
-priv fn read_all(url: str) -> inference.CallErrorKind needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
-    provide { http.TlsNone } {
+priv fn read_all(url: str) -> inference.CallErrorKind needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    provide { BloodTls, KeptConnections } {
         let stream = EventStream.open(Post { url: url.clone(), body: "{}", headers_timeout_ms: 5_000 }) catch { e => return e.kind }
         defer stream.close()
         loop {

@@ -9,9 +9,10 @@ namespace providers
 
 /// Asks `spec`'s model for one answer. Its events go to `inference.StreamOutput` as they come in.
 ///
-/// `request.api_key` has to be there already if the provider needs one.
+/// `request.api_key` has to be there already if the provider needs one. Provide `model_http.KeptConnections` and
+/// `model_http.BloodTls` once for the whole program, so that all steps share their connections.
 pub fn step(spec: config_core.ProviderSpec, request: inference.StepRequest, proxies: model_http.ProxySettings) -> inference.StepResult
-    needs { inference.StreamOutput, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    needs { inference.StreamOutput, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { inference.CallError } {
     if chat_completions.Quirks.of(spec.id) is .Some(quirks) { return chat_step(spec, quirks, request, proxies)? }
     fail inference.CallError { message: "The Blood build has no ${spec.display_name} yet." }

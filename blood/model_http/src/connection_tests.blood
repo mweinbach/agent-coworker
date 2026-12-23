@@ -1,0 +1,355 @@
+/// Tests that connections are used again, against a server on this computer, over real sockets.
+namespace model_http
+
+/// What the server does with one connection: it gives an answer to each request, and then closes it.
+priv struct Line {
+    answers: Vec<str>,
+    /// It closes it only once all the others are over.
+    stays: bool = false,
+}
+
+priv const SHORT: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 9\r\n\r\ndata: a\n\n"
+
+priv fn chunks(body: str) -> str { "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n${body}" }
+
+/// Takes a connection for each of `lines`, one after the other. The number of requests on each.
+priv fn serve_lines(listener: std.os.Fd, lines: Vec<Line>) -> Vec<u64> needs { std.sys.Net } {
+    let counts: Vec<u64> = []
+    let open: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    for line in lines {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+        let n: u64 = 0
+        for answer in line.answers {
+            if read_request(fd) == "" { break }
+            n += 1
+            std.sys.Net.send(fd, answer) ?? ()
+        }
+        counts.push(n)
+        if line.stays { open.push(fd) } else { std.sys.Net.close_quiet(move fd) }
+    }
+    open.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    counts
+}
+
+/// The events' data, or the error.
+priv fn ask(url: str) -> str needs { Tls, Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let stream = EventStream.open(Post { url: url.clone(), body: "{}", headers_timeout_ms: 5_000 }) catch { e => return e.message.clone() }
+    defer stream.close()
+    let all = ""
+    loop {
+        match (try stream.next()) {
+            .Ok(.Some(e)) => all.push(e.data)
+            .Ok(.None) => return all
+            .Err(e) => return e.message.clone()
+        }
+    }
+}
+
+/// Asks `times` times, a little apart. The answers, and the number of requests on each connection.
+priv fn ask_lines(lines: Vec<Line>, times: u64) -> (Vec<str>, Vec<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+    scope {
+        let server = fork { serve_lines(listener, lines) }
+        let answers: Vec<str> = []
+        provide { BloodTls, KeptConnections } {
+            for _ in 0..times {
+                answers.push(ask(url))
+                std.tasks.sleep(std.time.millis(20)) ?? ()
+            }
+        }
+        (answers, server.join_ok())
+    }
+}
+
+test "requests to the same server share a connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let whole = chunks("9\r\ndata: b\n\n\r\n0\r\n\r\n")
+        let (answers, counts) = ask_lines([Line { answers: [SHORT, whole, SHORT] }], 3)?
+        assert answers == ["a", "b", "a"]
+        assert counts == [3]
+    }
+}
+
+test "errors and redirects leave the connection usable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let busy = "HTTP/1.1 503 Busy\r\nContent-Length: 4\r\n\r\nbusy"
+        let moved = "HTTP/1.1 307 Moved\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n"
+        let hint = "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n"
+        let (answers, counts) = ask_lines([Line { answers: [busy, moved, "${hint}${SHORT}"] }], 2)?
+        assert answers == ["HTTP 503: busy", "a"]
+        assert counts == [3]
+    }
+}
+
+test "answers after which the connection can't be used again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (answer, says) in [
+            (SHORT.replace("OK\r\n", "OK\r\nConnection: Keep-Alive, Close\r\n"), "a"),
+            (SHORT.replace("HTTP/1.1", "HTTP/1.0"), "a"),
+            // More than the length says.
+            ("${SHORT}x", "a"),
+            // The end never comes.
+            (chunks("9\r\ndata: a\n\n\r\nzz\r\n"), "SSE stream decode error: HTTP transport error: the answer isn't valid HTTP"),
+        ] {
+            let (answers, counts) = ask_lines([Line { answers: [answer.clone()], stays: true }, Line { answers: [SHORT] }], 2)?
+            assert answers == [says.clone(), "a"]
+            assert counts == [1, 1]
+        }
+    }
+}
+
+/// Reads one event and closes the stream. Whether there was one and closing took no time.
+priv fn leave_early(url: str) -> bool needs { Tls, Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let stream = EventStream.open(Post { url: url.clone(), body: "{}", headers_timeout_ms: 5_000 }) catch { inference.CallError { .. } => return false }
+    let event = try stream.next()
+    let began = std.sys.Clock.now()
+    stream.close()
+    event is .Ok(.Some(_)) && std.sys.Clock.now() - began < 500_000_000
+}
+
+test "a stream that is left early" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Nobody reads on after the last event, but the end that follows it still counts.
+        let once_more: Vec<u64> = [2]
+        let anew: Vec<u64> = [1, 1]
+        for (rest, counts) in [("\r\n0\r\n\r\n", once_more), ("", anew)] {
+            let first = chunks("9\r\ndata: a\n\n${rest}")
+            let lines: Vec<Line> = if counts.len() == 1 { [Line { answers: [first, SHORT] }] } else { [Line { answers: [first], stays: true }, Line { answers: [SHORT] }] }
+            let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+            scope {
+                let server = fork { serve_lines(listener, lines) }
+                provide { BloodTls, KeptConnections } {
+                    assert leave_early(url)
+                    assert ask(url) == "a"
+                }
+                assert server.join_ok() == counts
+            }
+        }
+    }
+}
+
+test "a connection that the server has closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // We notice before we send anything.
+        let (answers, counts) = ask_lines([Line { answers: [SHORT] }, Line { answers: [SHORT] }], 2)?
+        assert answers == ["a", "a"] && counts == [1, 1]
+        // The server closes it when it sees the request, which is then sent again on a new one.
+        let (again, on_each) = ask_lines([Line { answers: [SHORT, ""] }, Line { answers: [SHORT] }], 2)?
+        assert again == ["a", "a"] && on_each == [2, 1]
+        // A new connection gets no second chance here. That is up to the retries.
+        let (new, _) = ask_lines([Line { answers: [""] }], 1)?
+        assert new == ["HTTP transport error: the server closed the connection"]
+        // Nor does one on which an answer began.
+        let (half, on_half) = ask_lines([Line { answers: [SHORT, "HTTP/1.1 200"] }], 2)?
+        assert half == ["a", "HTTP transport error: the answer ended too early"] && on_half == [2]
+    }
+}
+
+priv fn later(m: Moment, clock_ns: u64, wall_ns: i64) -> Moment {
+    Moment { clock_ns: m.clock_ns + clock_ns, wall_ns: m.wall_ns + wall_ns, addresses: m.addresses.clone() }
+}
+
+test "how long a connection is kept" {
+    let home = std.sys.Ipv4Addr.from_bits(0xc0a8_0002)
+    let since = Moment { clock_ns: 5, wall_ns: 1_000, addresses: [home] }
+    assert !since.is_over(later(since, KEEP_NS, KEEP_NS.to_i64()))
+    assert since.is_over(later(since, KEEP_NS + 1, 0))
+    // The computer slept.
+    assert since.is_over(later(since, 0, KEEP_NS.to_i64() + 1))
+    // Another task put it back while we came here.
+    assert !later(since, 1, 0).is_over(since)
+    // Somebody set the clock back.
+    assert !since.is_over(later(since, 0, -1_000_000_000_000))
+    assert since.is_over(Moment { clock_ns: 5, wall_ns: 1_000, addresses: [std.sys.Ipv4Addr.from_bits(0x0a00_0002)] })
+}
+
+test "an old connection isn't used" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+        scope {
+            let server = fork { serve_lines(listener, [Line { answers: [SHORT, SHORT], stays: true }, Line { answers: [SHORT] }]) }
+            provide { BloodTls, KeptConnections } {
+                assert ask(url) == "a"
+                std.sys.Clock.sleep(std.time.seconds(80))
+                assert ask(url) == "a"
+                std.sys.Clock.sleep(std.time.seconds(91))
+                assert ask(url) == "a"
+            }
+            assert server.join_ok() == [2, 1]
+        }
+    }
+}
+
+test "many tasks at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+        let left: std.sync.Atomic<u64> = std.sync.Atomic.new(4 * 25)
+        let opened: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        scope {
+            let servers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..4 { servers.push(fork { serve_until(listener, left, opened) }) }
+            provide { BloodTls, KeptConnections } {
+                scope {
+                    let askers = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+                    for _ in 0..4 { askers.push(fork { ask_often(url, 25) }) }
+                    let good: u64 = 0
+                    askers.drain_with { move a => good += a.join_ok() }
+                    assert good == 100
+                }
+            }
+            servers.drain_with { move s => s.join_ok() }
+        }
+        assert left.load(.SeqCst) == 0
+        assert opened.load(.SeqCst) <= 4
+    }
+}
+
+/// Answers whoever comes until `left` requests are answered.
+priv fn serve_until(listener: std.os.Fd, left: std.sync.Atomic<u64>, opened: std.sync.Atomic<u64>) needs { std.sys.Net, std.tasks.Tasks } {
+    while left.load(.SeqCst) > 0 {
+        match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Err(_) => std.tasks.sleep(std.time.millis(1)) ?? ()
+            .Ok(fd) => {
+                std.sys.Net.set_nonblocking(fd, false) ?? ()
+                opened.fetch_add(1, .SeqCst)
+                while read_request(fd) != "" {
+                    std.sys.Net.send(fd, SHORT) ?? ()
+                    left.fetch_sub(1, .SeqCst)
+                }
+                std.sys.Net.close_quiet(move fd)
+            }
+        }
+    }
+}
+
+/// How many of `times` requests got their answer.
+priv fn ask_often(url: str, times: u64) -> u64 needs { Tls, Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let good: u64 = 0
+    for _ in 0..times { if ask(url) == "a" { good += 1 } }
+    good
+}
+
+/// A certificate for `example.test`, valid until 2036, and the root it comes from. Both are from the tests of
+/// Blood's `http.tls`.
+priv const LEAF: str = "308201443081f7a00302010202146445f627b57a94948f3c64131e6e214494fef625300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a30173115301306035504030c0c6578616d706c652e74657374302a300506032b65700321009da9a7e9e477a5c0f9dda42ba089c15e3c37b6d9fda81bf09f1aa0c904a2c073a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b6570034100d0ca78eaf02afe051646863b2688b30a07a7f6f2eca414957ada67647d2260bea69e1ebbe157661ca9ee736e763d033e3cb9b9db3e589c14c8e47c54714b530a"
+priv const LEAF_KEY: str = "fe342124635834258ddf04d2975d9b352672b8546cfa440f384eedfa1ea9c19a"
+priv const ROOT: str = "3082013f3081f2a003020102021462cd07d49c852b7668efda18059855616aa4603d300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74302a300506032b657003210058c62fda4dfd055e3c2e597f4d5c9c6358c2eb6662cd0d73780363301e285f9aa3423040301d0603551d0e04160414076157fd2fba4741d3bb0cc313d07d5c6c430b4b300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300506032b65700341009bdf2f5288f5744bd3286f127905bed991649367463a4c28f7fb678aedd9bcfc786a69fbcffe4c786514a66b0145b191b19e6642e3830e57f5be43ab44421a0c"
+
+/// Like [[serve_lines]], over TLS.
+priv fn serve_tls(listener: std.os.Fd, lines: Vec<Line>) -> Vec<u64> needs { std.sys.Net } fails { tls.ServerConfigError } {
+    let key: [u8; 32] = [0; 32]
+    let raw = std.text.from_hex(LEAF_KEY) ?? []
+    for i in 0..32 { key[i] = raw[i] }
+    let server = tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [std.text.from_hex(LEAF) ?? []], key: tls.ServerKey.ed25519(key), names: ["example.test"] }],
+        fallback: .Some(0), alpn: ["http/1.1"],
+    })?
+    defer server.close()
+    let counts: Vec<u64> = []
+    for line in lines {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+        counts.push(serve_tls_line(server, move fd, line))
+    }
+    counts
+}
+
+/// The socket blocks, so nothing here has to wait.
+priv fn serve_tls_line(server: tls.TlsServer, move fd: std.os.Fd, line: Line) -> u64 needs { std.sys.Net } {
+    let hands = tls.io.Handshake.server_manual(server, move fd, [7; 32])
+    let stream = loop {
+        let step = hands.advance() ?? { return 0 }
+        match move step {
+            .Open { stream } => break stream
+            .Waiting { hs } => hands = hs
+        }
+    }
+    let n: u64 = 0
+    for answer in line.answers {
+        let got = std.bytes.Bytes.new()
+        while !std.text.from_utf8_lossy(got.view_of()).ends_with("\r\n\r\n{}") {
+            let (after, flow) = stream.read(mut got)
+            stream = after
+            if flow is .Ended | .Failed { .. } {
+                stream.close()
+                return n
+            }
+        }
+        n += 1
+        let (after, _) = stream.write(std.bytes.of_str(answer))
+        stream = after
+    }
+    let _ = stream.shutdown_write().close()
+    n
+}
+
+/// Counts how often the root certificates are read.
+priv layer CountedRoots(root: str, move reads: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.TlsRoots {
+    defer let_go(move reads)
+
+    fn system_roots() -> std.sys.RootSource {
+        reads.with_mutex { mut n => n += 1 }
+        let certs: Vec<Vec<u8>> = if root == "" { [] } else { [std.text.from_hex(root) ?? []] }
+        .Der { certs, ca_only: false, denied: [] }
+    }
+}
+
+priv fn let_go(move reads: std.sync.Shared<std.sync.Mutex<u64>>) { std.sync.Shared.release_mutex(move reads) }
+
+priv fn total(reads: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 { reads.with_mutex { mut n => n } }
+
+test "TLS connections are used again" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Memory, std.tasks.PoolTasks } {
+        std.sys.DnsTable.set("example.test", ["127.0.0.1"])
+        let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "https://example.test:${std.sys.Net.local_port(listener)?}/"
+        let reads = std.sync.Shared.new_mutex<u64>(0)
+        defer let_go(move reads)
+        scope {
+            let server = fork { try serve_tls(listener, [Line { answers: [SHORT, SHORT, SHORT] }, Line { answers: [SHORT] }]) }
+            provide { CountedRoots(ROOT, reads.share()), BloodTls, KeptConnections } {
+                for _ in 0..4 { assert ask(url) == "a" }
+            }
+            assert server.join_ok()? == [3, 1]
+        }
+        assert total(reads) == 1
+    }
+}
+
+test "a certificate that isn't valid ends the step" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Memory, std.tasks.PoolTasks } {
+        std.sys.DnsTable.set("example.test", ["127.0.0.1"])
+        std.sys.DnsTable.set("other.test", ["127.0.0.1"])
+        for (host, root, why) in [("other.test", ROOT, "it is for another name"), ("example.test", "", "this computer doesn't trust its issuer")] {
+            let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let reads = std.sync.Shared.new_mutex<u64>(0)
+            defer let_go(move reads)
+            scope {
+                let server = fork { try serve_tls(listener, [Line { answers: [SHORT] }, Line { answers: [SHORT] }]) }
+                provide { CountedRoots(root, reads.share()), BloodTls, KeptConnections } {
+                    for _ in 0..2 {
+                        match (try EventStream.open(Post { url: "https://${host}:${port}/", body: "{}", headers_timeout_ms: 5_000 })) {
+                            .Ok(s) => { s.close(); assert false }
+                            .Err(e) => assert e.message == "TLS error: the server's certificate isn't valid: ${why}" && !e.can_retry()
+                        }
+                    }
+                }
+                assert server.join_ok()? == [0, 0]
+            }
+            // Somebody may have just added the certificate.
+            assert total(reads) == 2
+        }
+    }
+}

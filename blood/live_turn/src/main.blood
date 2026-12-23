@@ -29,7 +29,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
     let question = args.get_cloned(2) ?? "What is 17 + 25? Use the tool."
     try {
-        provide { std.tasks.PoolTasks } { ask(args[0], args[1], question)? }
+        provide { std.tasks.PoolTasks, model_http.BloodTls, model_http.KeptConnections } { ask(args[0], args[1], question)? }
         0
     } catch {
         Problem { why } => {
@@ -41,7 +41,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
 
 priv struct Problem { why: str }
 
-priv fn ask(provider: str, model: str, question: str) needs { std.sys.Host, std.tasks.Tasks } fails { Problem } {
+priv fn ask(provider: str, model: str, question: str) needs { std.sys.Host, std.tasks.Tasks, model_http.Tls, model_http.Connections } fails { Problem } {
     let .Some(id) = protocol.ProviderId.parse(provider) else { fail Problem { why: "there is no provider ${provider}" } }
     let specs = config_core.ProviderSpecs.bundled() catch { wire.Invalid { .. } => fail Problem { why: "bad provider specs" }, std.json.Bad { .. } => fail Problem { why: "bad provider specs" } }
     let spec = specs.of(id)

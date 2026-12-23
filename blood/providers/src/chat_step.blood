@@ -4,7 +4,7 @@ namespace providers
 fn chat_step(
     spec: config_core.ProviderSpec, quirks: chat_completions.Quirks, request: inference.StepRequest, proxies: model_http.ProxySettings,
 ) -> inference.StepResult
-    needs { inference.StreamOutput, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    needs { inference.StreamOutput, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { inference.CallError } {
     let headers: Map<str, str> = Map.new()
     let key = (request.api_key ?? "").trim()
@@ -21,19 +21,11 @@ fn chat_step(
         url, headers, body: chat_completions.body(quirks, request, url).encode(),
         headers_timeout_ms: std.num.max(request.policy.headers_timeout_ms, 1), proxies: proxies.clone(),
     }
-    inference.run_step<inference.StepResult>(request.policy) { _, gate => try chat_try(quirks, request, post, mut gate) }?
-}
-
-/// One try. It makes its own `http.Tls`, because that service can't be shared between threads. Nothing else
-/// says whose TLS we use.
-priv fn chat_try(quirks: chat_completions.Quirks, request: inference.StepRequest, post: model_http.Post, mut gate: inference.Gate) -> inference.StepResult
-    needs { inference.StreamOutput, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
-    fails { inference.CallError } {
-    provide { http.tls.Live } { read_answer(quirks, request, post, mut gate)? }
+    inference.run_step<inference.StepResult>(request.policy) { _, gate => try read_answer(quirks, request, post, mut gate) }?
 }
 
 priv fn read_answer(quirks: chat_completions.Quirks, request: inference.StepRequest, post: model_http.Post, mut gate: inference.Gate) -> inference.StepResult
-    needs { inference.StreamOutput, http.Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { inference.StreamOutput, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { inference.CallError } {
     let stream = model_http.EventStream.open(post)?
     defer stream.close()

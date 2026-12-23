@@ -1,0 +1,175 @@
+/// Connections to servers, which stay open between requests. Opening one to a provider takes a few trips back
+/// and forth, and every step of a turn needs one.
+namespace model_http
+
+pub linear struct Connection {
+    priv way: Way,
+    /// Where it leads, see [[place_of]].
+    priv place: str,
+}
+
+priv enum Way { Plain { fd: std.os.Fd }, Secure { link: TlsLink } }
+
+/// The server of `url` and the proxy on the way there. Two requests with the same place can share a
+/// connection.
+fn place_of(url: std.url.Url, proxies: ProxySettings) -> str {
+    let server = "${url.scheme}://${url.host}:${port_of(url)}"
+    let .Some(proxy) = proxy_on_way(url, proxies) else { return server }
+    "${server} through ${proxy.host}:${proxy.port}"
+}
+
+fn Connection.open(url: std.url.Url, proxies: ProxySettings, deadline: Deadline) -> Connection
+    needs { Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
+    let place = place_of(url, proxies)
+    let fd = dial(url, proxies, deadline)?
+    // `check_endpoint` only lets this through for our own computer.
+    if url.scheme == "http" { return Connection { way: .Plain { fd }, place } }
+    let link = Tls.start(move fd, url.host, deadline.at_ns) catch {
+        Stop.Closed => fail inference.CallError.network("TLS error: the server closed the connection")
+        Stop.Refused { why } => fail refused("TLS error: ${why}")
+        Stop.Broken { why } => fail inference.CallError.network("TLS error: ${why}")
+        other => fail failure_of(other, deadline)
+    }
+    Connection { way: .Secure { link }, place }
+}
+
+/// Adds what arrives to `into`. False at the end.
+fn Connection.read(mut c: Connection, mut into: std.bytes.Bytes, until: Option<u64>) -> bool
+    needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    let Connection { way, place } = move c
+    match move way {
+        .Plain { fd } => {
+            let more = try socket_read(fd, mut into, until)
+            c = Connection { way: .Plain { fd }, place }
+            more?
+        }
+        .Secure { link } => {
+            let more = try Tls.read(mut link, mut into, until)
+            c = Connection { way: .Secure { link }, place }
+            more?
+        }
+    }
+}
+
+fn Connection.write(mut c: Connection, data: std.bytes.Bytes, until: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    let Connection { way, place } = move c
+    match move way {
+        .Plain { fd } => {
+            let done = try socket_write(fd, data, until)
+            c = Connection { way: .Plain { fd }, place }
+            done?
+        }
+        .Secure { link } => {
+            let done = try Tls.write(mut link, data, until)
+            c = Connection { way: .Secure { link }, place }
+            done?
+        }
+    }
+}
+
+fn Connection.close(move c: Connection) needs { Tls, std.sys.Net } {
+    let Connection { way, .. } = move c
+    match move way {
+        .Plain { fd } => std.sys.Net.close_quiet(move fd)
+        .Secure { link } => Tls.close(move link)
+    }
+}
+
+/// Whether the server is still there and has said nothing since its last answer. A connection it has closed
+/// fails this, unless that news is still on its way.
+priv fn Connection.is_quiet(mut c: Connection) -> bool needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let got = std.bytes.Bytes.new()
+    match (try c.read(mut got, .Some(0))) {
+        .Err(Stop.TimedOut) => got.is_empty()
+        _ => false
+    }
+}
+
+/// The connections that no request is using. Many tasks may use it at once.
+pub shareable service Connections {
+    /// One that leads to `place` and still works, as far as we can tell.
+    fn take(place: str) -> Option<Connection>;
+    /// Keeps `c` for the next request. It must be between two requests.
+    fn give(move c: Connection);
+}
+
+priv linear struct Idle { c: Connection, since: Moment }
+
+/// The first clock may stand still while the computer sleeps, and the other can be set.
+struct Moment { clock_ns: u64, wall_ns: i64, addresses: Vec<std.sys.Ipv4Addr> }
+
+priv fn Moment.now() -> Moment needs { std.sys.Clock, std.sys.Net } {
+    // Without them we only miss a change.
+    Moment { clock_ns: std.sys.Clock.now(), wall_ns: std.sys.Clock.wall().ns, addresses: std.sys.Net.local_addrs() ?? [] }
+}
+
+/// As long as Rust keeps them.
+const KEEP_NS: u64 = 90_000_000_000
+
+/// How many we keep, for all servers together.
+priv const MOST_IDLE: u64 = 32
+
+/// Whether a connection that is idle since `m` is of no more use. After a change of network its packets go
+/// nowhere, and nothing says so. Another task may have been quicker, so `m` can be a little after `now`.
+fn Moment.is_over(m: Moment, now: Moment) -> bool {
+    now.clock_ns > m.clock_ns + KEEP_NS || now.wall_ns - m.wall_ns > KEEP_NS.to_i64() || now.addresses != m.addresses
+}
+
+/// Keeps connections for 90 seconds. It has no thread of its own, so one that is older stays open until the
+/// next request to anywhere.
+pub layer KeptConnections: Connections needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let idle: std.sync.Mutex<Vec<Idle>> = std.sync.Mutex.new(Vec.new_linear<Idle>())
+    defer close_all(move idle)
+
+    fn take(place: str) -> Option<Connection> {
+        let now = Moment.now()
+        loop {
+            let found = idle.with { mut all => newest(mut all, place, now) }
+            let .Some(c) = found else { return .None }
+            if c.is_quiet() { return .Some(c) }
+            c.close()
+        }
+    }
+
+    fn give(move c: Connection) {
+        let now = Moment.now()
+        idle.with { mut all =>
+            close_old(mut all, now)
+            if all.len() >= MOST_IDLE { close_at(mut all, 0) }
+            all.push(Idle { c, since: now })
+        }
+    }
+}
+
+/// Takes the last one for `place` out of `all`, which has the oldest first.
+priv fn newest(mut all: Vec<Idle>, place: str, now: Moment) -> Option<Connection> needs { Tls, std.sys.Net } {
+    close_old(mut all, now)
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        if all[i].c.place == place {
+            let .Some(Idle { c, .. }) = all.try_remove(i) else { return .None }
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+priv fn close_old(mut all: Vec<Idle>, now: Moment) needs { Tls, std.sys.Net } {
+    let i: u64 = 0
+    while i < all.len() { if all[i].since.is_over(now) { close_at(mut all, i) } else { i += 1 } }
+}
+
+priv fn close_at(mut all: Vec<Idle>, i: u64) needs { Tls, std.sys.Net } {
+    if all.try_remove(i) is .Some(one) {
+        let Idle { c, .. } = one
+        c.close()
+    }
+}
+
+priv fn close_all(move idle: std.sync.Mutex<Vec<Idle>>) needs { Tls, std.sys.Net } {
+    std.sync.Mutex.into_inner(move idle).drain_with { move one =>
+        let Idle { c, .. } = one
+        c.close()
+    }
+}

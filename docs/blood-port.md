@@ -154,21 +154,21 @@ Blood 0.0.19 can't compile `with_timeout` where the type of the result is generi
 
 We use Blood's own TLS for now. Its docs call it unaudited and say not to use it in production, so treat it as a stand-in. Later we replace it with each system's TLS, through a small shim per platform: Apple's on macOS, Schannel on Windows and OpenSSL on Linux.
 
-To make that swap easy, reach TLS only through the `http.Tls` service, which `http.HttpStream` uses. We then write a new layer for that service and nothing else changes. Blood's simpler client, `http.ClientFetch`, and its HTTP/2 socket call Blood's TLS directly, so avoid both.
+To make that swap easy, reach TLS only through the `Tls` service of `blood/model_http`. We then write a new layer for that service, and nothing outside its file changes. Blood has a service for this too, `http.Tls`, but tasks can't share it, so they couldn't share connections either.
 
-Blood's HTTP client also dials IPv4 only and knows no proxies, so `blood/model_http` opens its own connections and gives them to `http.HttpStream`.
+Don't use Blood's HTTP clients for requests to providers. `http.HttpStream` closes the connection after each answer, `http.ClientFetch` and the HTTP/2 socket call Blood's TLS directly, and none of them knows IPv6 or proxies. `blood/model_http` uses only their parts that read and write HTTP.
 
 Started. The nine providers that speak OpenAI's Chat Completions are ported: Together, Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen and Baseten.
 
 - `blood/chat_completions` makes the requests and reads the answers, without the network. It gives the same requests, events and messages as Rust for the sample inputs and answers in `crates/cowork-providers/tests/fixtures/interop`.
-- `blood/model_http` sends them. It dials IPv4 and IPv6, follows `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` through `http://` proxies, and says so when a proxy is of another kind.
+- `blood/model_http` sends them. It dials IPv4 and IPv6, follows `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` through `http://` proxies, and says so when a proxy is of another kind. All steps share their connections, which stay open for 90 seconds as in Rust. A program provides `BloodTls` and `KeptConnections` once, in `main`.
 - `blood/providers` joins the two with the retries from step 5. [`live_turn`](../blood/README.md#try-a-provider-for-real) runs a turn with it.
 
-What we've seen work for real: whole turns with a tool call against a local `llama-server`, with the settings of LM Studio and of OpenCode Zen, and an answer of 5,600 pieces over 42 seconds. Over HTTPS, only an error from OpenCode Zen (HTTP 429). **None of the nine has completed a turn with its own service yet**, because that needs a key for each.
+What we've seen work for real: whole turns with a tool call against a local `llama-server`, with the settings of LM Studio and of OpenCode Zen, and an answer of 5,600 pieces over 42 seconds. Over HTTPS, only errors: from OpenCode Zen (HTTP 429), and from Together, Fireworks and NVIDIA for requests without a key. Those three answered the first request after 46 to 174 ms and the next ones, on the same connection, after 11 to 26 ms. **None of the nine has completed a turn with its own service yet**, because that needs a key for each.
 
 Known gaps in `model_http`:
 
-- It opens a new connection for each request, so every step pays for a new TLS handshake. Fix this before the Blood server is the default.
+- It has no TCP keepalive, because `std.sys.Net` can't turn it on. If the way to the server breaks and the computer neither slept nor changed networks, a request waits for its whole time limit. Rust notices earlier.
 - Blood's TLS speaks TLS 1.3 only. A company proxy or a server of the user's own that stops at 1.2 won't work until we have system TLS.
 - Looking up a host name can't be cancelled.
 

@@ -44,7 +44,7 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `storage/` | `storage` | `crates/cowork-storage` | Done, except for tasks. Chats, snapshots, sections and journals in `sessions.db`, and memories in `memory.sqlite` |
 | `inference/` | `inference` | `crates/cowork-inference` | Done (`caps: [.Clock, .Random]`). Messages, stream events, partial JSON, prices, session costs, turn projector, continuations and retries |
 | `chat_completions/` | `chat_completions` | `crates/cowork-providers/src/chat_completions/` | Done (`caps: [.Clock, .Random]`). OpenAI's Chat Completions format, with the differences between the nine providers that speak it. No network |
-| `model_http/` | `model_http` | `crates/cowork-providers/src/sse.rs` | Done, except for reusing connections. Sends a request over HTTP or HTTPS, through a proxy if there is one, and reads the events of the answer |
+| `model_http/` | `model_http` | `crates/cowork-providers/src/sse.rs` | Done. Sends a request over HTTP or HTTPS, through a proxy if there is one, reads the events of the answer, and keeps the connection for the next request |
 | `providers/` | `providers` | `crates/cowork-providers` | Started. One step with Together, Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen or Baseten |
 | `live_turn/` | `live_turn` | New | A tool to try a provider, described below |
 | `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package for the Linux → Windows `--emit ir` CI check |

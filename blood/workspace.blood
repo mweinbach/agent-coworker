@@ -18,7 +18,6 @@ Workspace {
         "windows_check",
         "vendor/psychoscript/blood/psychoscript",
         "pkg/*",
-        "pkg/http/tls",
         "pkg/tls/io",
     ]
 }

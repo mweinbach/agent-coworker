@@ -95,7 +95,7 @@ priv fn check_inference() needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks
 /// Reaches `chat_completions` and `model_http` too.
 priv fn check_providers(specs: config_core.ProviderSpecs) needs { std.sys.Host, std.tasks.Tasks } {
     let request = inference.StepRequest { model: "m", turn_id: "t" }
-    provide { NoStream } {
+    provide { NoStream, model_http.BloodTls, model_http.KeptConnections } {
         reached(try providers.step(specs.of(.Lmstudio), request, model_http.ProxySettings.from_env(std.sys.Env.snapshot())))
     }
 }

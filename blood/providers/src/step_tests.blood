@@ -59,7 +59,7 @@ priv fn outcome_of(provider: protocol.ProviderId, key: Option<str>, answers: Vec
     let sent = std.sync.Shared.new_mutex<Vec<str>>([])
     let (result, requests) = scope {
         let server = fork { serve(listener, answers) }
-        let result = provide { Kept(sent.share()) } { try step(specs.of(provider), request, model_http.ProxySettings.none()) }
+        let result = provide { Kept(sent.share()), model_http.BloodTls, model_http.KeptConnections } { try step(specs.of(provider), request, model_http.ProxySettings.none()) }
         (result, server.join_ok())
     }
     let all = sent.with_mutex { mut all => std.mem.take(mut all) }

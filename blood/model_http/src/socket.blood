@@ -1,0 +1,68 @@
+/// Sockets that never block. Every wait ends when its time is up or the scope it runs in is cancelled.
+namespace model_http
+
+/// Why a step on the way to a server ended.
+pub enum Stop {
+    TimedOut,
+    Cancelled,
+    /// The other side ended the connection when it shouldn't.
+    Closed,
+    /// Trying again won't help.
+    Refused { why: str },
+    Broken { why: str },
+}
+
+fn stop_of(e: std.sys.IoError) -> Stop {
+    match e.kind {
+        .BrokenPipe | .UnexpectedEof => .Closed
+        .Other { code } => if code == std.os.ECONNRESET { .Closed } else { .Broken { why: std.text.show(e) } }
+        _ => .Broken { why: std.text.show(e) }
+    }
+}
+
+const READABLE: std.sys.Interest = std.sys.Interest.of(.Readable)
+const WRITABLE: std.sys.Interest = std.sys.Interest.of(.Writable)
+const BOTH_WAYS: std.sys.Interest = std.sys.Interest.of(.Readable).with(.Writable)
+
+fn wait_for(fd: std.os.BorrowedFd, what: std.sys.Interest, until: Option<u64>) needs { std.sys.Poll, std.sys.Clock } fails { Stop } {
+    let poll = std.sys.Poll.open() catch { e => fail stop_of(e) }
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let events: Vec<std.sys.PollEvent> = []
+    let end = try {
+        std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: 1 }, what)?
+        http.poll.wait_until(mut poll, mut events, until)?
+    } catch { e => fail stop_of(e) }
+    match end {
+        .Ready => {}
+        .TimedOut => fail .TimedOut
+        .Cancelled => fail .Cancelled
+    }
+}
+
+priv const MOST_READ: u64 = 64 * 1024
+
+/// Adds what arrives to `into`. False at the end.
+fn socket_read(fd: std.os.Fd, mut into: std.bytes.Bytes, until: Option<u64>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    loop {
+        match (try std.sys.Net.recv_upto(fd, mut into, MOST_READ)) {
+            .Ok(n) => return n > 0
+            .Err(e) => if !can_wait(e) { fail stop_of(e) }
+        }
+        wait_for(fd.borrow(), READABLE, until)?
+    }
+}
+
+fn socket_write(fd: std.os.Fd, data: std.bytes.Bytes, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    let sent: u64 = 0
+    while sent < data.len() {
+        match (try std.sys.Net.send_from(fd, data, sent)) {
+            .Ok(n) => sent += n
+            .Err(e) => {
+                if !can_wait(e) { fail stop_of(e) }
+                wait_for(fd.borrow(), WRITABLE, .Some(until))?
+            }
+        }
+    }
+}
+
+priv fn can_wait(e: std.sys.IoError) -> bool { e.kind is .WouldBlock || e.kind.is_interrupted() }

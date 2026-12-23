@@ -5,11 +5,13 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use axum::{Json, Router, routing::get};
 use cowork_config::{AgentConfig, LoadConfigOptions, load_config};
 use cowork_harness::extensions::ExtensionManager;
 use cowork_harness::resolve_turn_references;
 use cowork_tools::{SkillScope, discover_skills_for_config};
-use serde_json::json;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
 
 struct Fixture {
     _tmp: tempfile::TempDir,
@@ -186,4 +188,101 @@ fn an_old_skill_stays_until_its_successor_is_there() {
             "workspace-tools:spreadsheets"
         ]
     );
+}
+
+/// Serves a marketplace with `workspace-tools` and one more plugin, for every repository.
+async fn marketplace() -> ExtensionManager {
+    let app = Router::new().route(
+        "/{*path}",
+        get(|| async {
+            Json(json!({
+                "name": "cowork-personal",
+                "plugins": [
+                    { "name": "workspace-tools", "sourceHash": "sha256:new" },
+                    { "name": "charts", "sourceHash": "sha256:new" },
+                ],
+            }))
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    ExtensionManager::new(HashMap::from([
+        ("COWORK_GITHUB_API_BASE_URL".to_owned(), url.clone()),
+        ("COWORK_GITHUB_RAW_BASE_URL".to_owned(), url),
+    ]))
+}
+
+async fn plugins(manager: &ExtensionManager, f: &Fixture) -> Value {
+    let catalog = manager.read_plugins_catalog(&f.cfg, false).await.unwrap();
+    serde_json::to_value(catalog).unwrap()
+}
+
+fn offered(catalog: &Value) -> Vec<&str> {
+    let offers = catalog["availablePlugins"].as_array().unwrap();
+    offers.iter().map(|p| p["name"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn a_plugin_that_is_built_in_is_not_offered() {
+    let manager = marketplace().await;
+    let f = fixture(&BUILT_IN);
+    assert_eq!(offered(&plugins(&manager, &f).await), ["charts"]);
+
+    // The details of the marketplace still list it, and say why it cannot be installed there.
+    let detail = manager.read_marketplace_detail(&f.cfg, MARKETPLACE).await;
+    let detail = serde_json::to_value(detail.unwrap()).unwrap();
+    assert_eq!(detail["plugins"][0]["name"], "workspace-tools");
+    assert_eq!(detail["plugins"][0]["builtIn"], true);
+    assert!(detail["plugins"][1].get("builtIn").is_none());
+
+    let f = fixture(&["documents"]);
+    assert_eq!(
+        offered(&plugins(&manager, &f).await),
+        ["workspace-tools", "charts"]
+    );
+}
+
+#[tokio::test]
+async fn an_installed_plugin_names_its_built_in_skills_and_needs_no_update() {
+    let manager = marketplace().await;
+    let f = fixture(&BUILT_IN);
+    f.install_plugin("workspace-tools", MARKETPLACE, &OLD);
+    let install = f
+        .home
+        .join(".cowork/plugins/workspace-tools/.cowork-plugin/install.json");
+    fs::write(
+        &install,
+        json!({
+            "version": 1,
+            "installedAt": "2026-06-22T00:00:00Z",
+            "updatedAt": "2026-06-22T00:00:00Z",
+            "source": { "kind": "github", "repo": MARKETPLACE },
+            "sourceHash": "sha256:old",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let catalog = plugins(&manager, &f).await;
+    let plugin = &catalog["plugins"][0];
+    let replaced: Vec<&str> = plugin["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|skill| skill["replacedBy"].as_str().unwrap())
+        .collect();
+    assert_eq!(replaced, BUILT_IN);
+    assert_eq!(plugin["latestSourceHash"], "sha256:new");
+    assert_eq!(plugin["updateAvailable"], false);
+    assert_eq!(offered(&catalog), ["charts"]);
+
+    // With an old skill turned on by hand, the plugin is in use again.
+    ExtensionManager::new(HashMap::new())
+        .set_skill_installation_enabled(&f.cfg, "plugin:user:workspace-tools:pdf", true)
+        .unwrap();
+    let catalog = plugins(&manager, &f).await;
+    let plugin = &catalog["plugins"][0];
+    assert!(plugin["skills"][1].get("replacedBy").is_none());
+    assert_eq!(plugin["updateAvailable"], true);
 }

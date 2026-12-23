@@ -1025,6 +1025,9 @@ fn render_plugin_row(
     if plugin.update_available {
         header = header.child(status_badge(k, t, "Update available", Tone::Warning));
     }
+    if plugin.is_built_in() {
+        header = header.child(status_badge(k, t, "Built into Cowork", Tone::Neutral));
+    }
     if !plugin.enabled {
         header = header.child(status_badge(k, t, "Disabled", Tone::Neutral));
     }
@@ -1226,8 +1229,32 @@ fn append_plugin_detail_dialog(
     }
 
     content = content.child(stats_row);
-    let (check, checked_update) = extensions::check_update(s, ws_id, Some(plugin), None, k, t);
-    content = content.child(check);
+    let mut checked_update = false;
+    if plugin.is_built_in() {
+        content = content.child(
+            Banner::new(
+                Tone::Info,
+                "Cowork now has these skills built in and uses its own. You can remove this plugin.",
+            )
+            .build(k, t),
+        );
+    } else {
+        if plugin.built_in_skill_count > 0 {
+            content = content.child(
+                Banner::new(
+                    Tone::Info,
+                    format!(
+                        "Cowork uses its own built-in skills instead of {} of the {} in this plugin.",
+                        plugin.built_in_skill_count, plugin.skill_count
+                    ),
+                )
+                .build(k, t),
+            );
+        }
+        let (check, available) = extensions::check_update(s, ws_id, Some(plugin), None, k, t);
+        checked_update = available;
+        content = content.child(check);
+    }
 
     if let Some(err) = plugin.error.as_deref().filter(|e| !e.trim().is_empty()) {
         content = content.child(Banner::new(Tone::Danger, err).build(k, t));

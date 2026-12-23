@@ -1380,7 +1380,7 @@ const EXECUTABLE_CHECK_TIMEOUT: Duration = Duration::from_secs(120);
 /// TS `execFileCompat` `maxBuffer`.
 const MAX_PROBE_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 const PYTHON_LIBRARY_IMPORT_CHECK: &str =
-    "import docx,lxml,PIL,pandas,numpy,pypdf,pdfplumber,reportlab,pdf2image; print('ok')";
+    "import docx,lxml,PIL,pandas,numpy,pypdf,pdfplumber,reportlab; print('ok')";
 const ARTIFACT_TOOL_IMPORT_PROBE: &str = "const m = await import('@oai/artifact-tool'); console.log(Object.keys(m).length > 0 ? 'ok' : 'empty');\n";
 
 struct ProbeScratchDir(PathBuf);

@@ -1,0 +1,5 @@
+/// `drawing_pictures`: pictures made of shapes: metafiles of Windows, PICT of the Mac, and SVG.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace drawing_pictures

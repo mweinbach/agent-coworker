@@ -18,4 +18,6 @@ priv fn check_office() {
     check_office_previews()
     check_slide_motion()
     check_slide_older()
+    check_drawing_text()
+    check_drawing_pictures()
 }

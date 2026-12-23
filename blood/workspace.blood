@@ -57,6 +57,8 @@ Workspace {
         "office_previews",
         "slide_motion",
         "slide_older",
+        "drawing_text",
+        "drawing_pictures",
         "windows_check",
         "vendor/psychoscript/blood/psychoscript",
         "pkg/*",
